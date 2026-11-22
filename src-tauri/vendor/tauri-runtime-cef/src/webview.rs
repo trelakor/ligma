@@ -549,6 +549,8 @@ pub(crate) struct AppWebview {
   pub(crate) bounds_rate: Option<BoundsRate>,
   pub(crate) offscreen: Option<crate::OffscreenView>,
   pub(crate) page_fullscreen: PageFullscreen,
+  /// The zoom level `set_zoom` gave, which every page it loads gets
+  pub(crate) zoom_level: Arc<Mutex<Option<f64>>>,
 }
 
 /// Whether the page shows an element through the HTML Fullscreen API, as CEF reports it to
@@ -816,7 +818,9 @@ impl<T: UserEvent> WinitCefApp<T> {
       .runtime_specific_attributes
       .frame_event_handler
       .clone();
+    let zoom_level: Arc<Mutex<Option<f64>>> = Default::default();
     let handlers = browser_client::TauriCefBrowserClientHandlers {
+      zoom_level: zoom_level.clone(),
       // The internal navigation observer must see every notification this client
       // receives; the app observer is bound to this exact native browser. CEF can
       // route a browser this webview does not own through the same client — a
@@ -1028,6 +1032,7 @@ impl<T: UserEvent> WinitCefApp<T> {
             bounds_rate,
             offscreen,
             page_fullscreen: Default::default(),
+            zoom_level: zoom_level.clone(),
           })
           .expect("failed to send initialized CEF browser");
       }
@@ -1361,6 +1366,7 @@ impl<T: UserEvent> WinitCefApp<T> {
         } else {
           0.0
         };
+        *child.zoom_level.lock().unwrap() = Some(zoom_level);
         child.host.set_zoom_level(zoom_level);
       }
       WebviewMessage::SetBackgroundColor(color) => child.set_background_color(color),

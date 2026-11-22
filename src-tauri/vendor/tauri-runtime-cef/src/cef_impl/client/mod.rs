@@ -63,6 +63,8 @@ pub(crate) struct TauriCefBrowserClientHandlers<T: UserEvent> {
   pub(crate) download_handler: Option<Arc<tauri_runtime::webview::DownloadHandler>>,
   pub(crate) console_message_handler: Option<Arc<crate::ConsoleMessageHandler>>,
   pub(crate) pre_key_event_handler: Option<Arc<crate::PreKeyEventHandler>>,
+  /// The webview's zoom level, which every page it loads gets (see `set_zoom`)
+  pub(crate) zoom_level: Arc<Mutex<Option<f64>>>,
   pub(crate) permission_request_handler: Option<Arc<PermissionRequestHandler>>,
   pub(crate) web_content_process_terminate_handler:
     Option<Arc<tauri_runtime::webview::OnWebContentProcessTerminateHandler>>,
@@ -80,6 +82,7 @@ impl<T: UserEvent> Clone for TauriCefBrowserClientHandlers<T> {
       download_handler: self.download_handler.clone(),
       console_message_handler: self.console_message_handler.clone(),
       pre_key_event_handler: self.pre_key_event_handler.clone(),
+      zoom_level: self.zoom_level.clone(),
       permission_request_handler: self.permission_request_handler.clone(),
       web_content_process_terminate_handler: self.web_content_process_terminate_handler.clone(),
     }
@@ -215,6 +218,7 @@ wrap_with_args! {
             // own content.
             console_message_handler: None,
             pre_key_event_handler: None,
+            zoom_level: Default::default(),
             ipc_handler: None,
             on_page_load_handler: None,
             document_title_changed_handler: None,
@@ -241,6 +245,7 @@ wrap_with_args! {
       Some(TauriCefLoadHandler::new(
         self.handlers.on_page_load_handler.clone(),
         self.handlers.frame_event_handler.clone(),
+        self.handlers.zoom_level.clone(),
       ))
     }
 

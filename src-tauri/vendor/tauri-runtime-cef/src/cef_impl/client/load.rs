@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-License-Identifier: MIT
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use cef::*;
 
@@ -10,6 +10,7 @@ wrap_load_handler! {
   pub struct TauriCefLoadHandler {
     on_page_load_handler: Option<Arc<tauri_runtime::webview::OnPageLoadHandler>>,
     frame_event_handler: Option<Arc<crate::FrameEventHandler>>,
+    zoom_level: Arc<Mutex<Option<f64>>>,
   }
 
   impl LoadHandler {
@@ -40,6 +41,16 @@ wrap_load_handler! {
       let Some(frame) = frame else {
         return;
       };
+      // The webview's zoom, which CEF would otherwise take from what was last set
+      // for the page's host: in place as the page loads, before its scripts read
+      // `devicePixelRatio`, as a webview's zoom is in WebView2 and WKWebView
+      if frame.is_main() != 0
+        && let Some(level) = *self.zoom_level.lock().unwrap()
+        && let Some(host) = browser.as_ref().and_then(|browser| browser.host())
+        && host.zoom_level() != level
+      {
+        host.set_zoom_level(level);
+      }
       let url = cef::CefString::from(&frame.url()).to_string();
       if let Ok(url) = url::Url::parse(&url) {
         let is_main = frame.is_main() != 0;
