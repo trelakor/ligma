@@ -501,6 +501,8 @@ pub(crate) struct AppWindow {
 pub(crate) struct AppWindowAttrs {
   pub(crate) inner: WindowAttributes,
   pub(crate) center: bool,
+  /// Never takes the keyboard (`focusable(false)`)
+  pub(crate) unfocusable: bool,
   pub(crate) background_color: Option<Color>,
   pub(crate) prevent_overflow: Option<Size>,
   #[cfg(target_os = "macos")]
@@ -856,6 +858,9 @@ impl<T: UserEvent> WinitCefApp<T> {
         appwindow.window.is_decorated(),
         appwindow.window.is_resizable(),
       );
+      if appwindow.attrs.unfocusable {
+        crate::platform::linux::frame::set_focusable(appwindow.xid() as _, false);
+      }
     }
 
     #[cfg(windows)]
@@ -1042,7 +1047,18 @@ impl<T: UserEvent> WinitCefApp<T> {
         let _ = tx.send(Ok(is_on_top));
       }
       WindowMessage::Title(tx) => _ = tx.send(Ok(window.title())),
-      WindowMessage::InnerPosition(tx) => _ = tx.send(Ok(window.surface_position())),
+      // On screen: winit's `surface_position` is only where the surface is
+      // in the window, past its frame
+      WindowMessage::InnerPosition(tx) => {
+        let pos = window
+          .outer_position()
+          .map(|outer| {
+            let surface = window.surface_position();
+            PhysicalPosition::new(outer.x + surface.x, outer.y + surface.y)
+          })
+          .map_err(|_| Error::FailedToGetMonitor);
+        let _ = tx.send(pos);
+      }
       WindowMessage::OuterPosition(tx) => {
         let pos = window
           .outer_position()
@@ -1323,8 +1339,15 @@ impl<T: UserEvent> WinitCefApp<T> {
         window.set_max_surface_size(max_size);
       }
 
-      WindowMessage::SetFocusable(_) => {
-        // TODO
+      WindowMessage::SetFocusable(_focusable) => {
+        #[cfg(any(
+          target_os = "linux",
+          target_os = "dragonfly",
+          target_os = "freebsd",
+          target_os = "netbsd",
+          target_os = "openbsd"
+        ))]
+        crate::platform::linux::frame::set_focusable(appwindow.xid() as _, _focusable);
       }
       WindowMessage::SetProgressBar(state) => {
         #[cfg(target_os = "macos")]

@@ -4,3 +4,7 @@
 - `tauri-runtime-cef/` and `tauri-winit-gtk4/`: Tauri's CEF runtime (3.0.0-alpha.7) and its GTK 4 windowing (0.31.0-beta.3), as published, applied through `[patch.crates-io]` in `Cargo.toml`. Linux only. Ligma's changes are commits of their own on top, each a fix for upstream; once Tauri releases them, drop the copies and the patch:
   - The runtime gives windows on Linux what a frame does, as browsers there are X11 children GTK sees no events of (`src/platform/linux/frame.rs`): Tauri's drag regions move the window and maximize it on a double-click, through CEF's draggable regions; undecorated resizable windows resize from their edges, with the cursor theme's cursors; and the keyboard follows the focused browser (`CefFocusHandler`)
   - `on_pre_key_event` on the CEF webview builders: the key events before the page sees them, for an app's keyboard shortcuts, as WebView2's `AcceleratorKeyPressed`
+  - `inner_position` is where the window's content is on screen, not only where it is in the window
+  - `focusable(false)` on X11: the window never takes the keyboard, as GTK 4 keeps it from its popovers and tooltips, by leaving it to the app rather than the window manager (override-redirect)
+  - The page load, title change and `eval_with_callback` callbacks run from the event loop, so they can call getters, which from CEF's message pump wait on themselves
+  - `tauri-winit-gtk4`: `set_size` resizes a window that can't be resized by the user on X11, where GTK holds it to its default size

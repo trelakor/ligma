@@ -1484,6 +1484,17 @@ impl<T: UserEvent> RuntimeContext<T> {
   /// from winit's `can_create_surfaces`; posting the closure instead of running
   /// it inline would deadlock because the loop cannot drain the task while the
   /// main thread blocks on `rx.recv()`.
+  /// Runs `f` on the main thread from the event loop, even when called on the main
+  /// thread. For the application's callbacks: CEF calls in on the main thread outside
+  /// the event loop's callbacks, from its message pump, where a getter the application
+  /// calls could only queue its request and then wait on the thread that would answer it.
+  /// From the event loop the runtime answers it right away.
+  pub(crate) fn post_task<F: FnOnce() + Send + 'static>(&self, f: F) {
+    if self.sender.send(Message::Task(Box::new(f))).is_ok() {
+      self.wake_event_loop();
+    }
+  }
+
   pub(crate) fn run_on_main_thread<F: FnOnce() + Send + 'static>(&self, f: F) -> Result<()> {
     if self.is_main_thread() {
       f();

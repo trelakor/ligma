@@ -257,8 +257,8 @@ impl WindowBuilder for WindowBuilderWrapper {
     self
   }
 
-  fn focusable(self, _focusable: bool) -> Self {
-    // TODO
+  fn focusable(mut self, focusable: bool) -> Self {
+    self.attrs.unfocusable = !focusable;
     self
   }
 

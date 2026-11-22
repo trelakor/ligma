@@ -777,9 +777,24 @@ impl<T: UserEvent> WinitCefApp<T> {
         .map(|(scheme, handler)| (scheme, Arc::new(handler)))
         .collect(),
     );
-    let on_page_load_handler = pending.on_page_load_handler.take().map(Arc::from);
+    // Run from the event loop, so they can call getters (see `RuntimeContext::post_task`)
+    let on_page_load_handler = pending.on_page_load_handler.take().map(|handler| {
+      let handler = Arc::new(Mutex::new(handler));
+      let context = context.clone();
+      Arc::new(move |url, event| {
+        let handler = handler.clone();
+        context.post_task(move || (handler.lock().unwrap())(url, event));
+      }) as Arc<tauri_runtime::webview::OnPageLoadHandler>
+    });
     let document_title_changed_handler =
-      pending.document_title_changed_handler.take().map(Arc::from);
+      pending.document_title_changed_handler.take().map(|handler| {
+        let handler = Arc::new(Mutex::new(handler));
+        let context = context.clone();
+        Arc::new(move |title| {
+          let handler = handler.clone();
+          context.post_task(move || (handler.lock().unwrap())(title));
+        }) as Arc<tauri_runtime::webview::DocumentTitleChangedHandler>
+      });
     let zoom_hotkeys_enabled = pending.webview_attributes.zoom_hotkeys_enabled;
     let allowed_chrome_commands = pending
       .runtime_specific_attributes
@@ -2019,6 +2034,13 @@ impl<T: UserEvent> WebviewDispatch<T> for CefWebviewDispatcher<T> {
     script: S,
     callback: impl Fn(String) + Send + 'static,
   ) -> Result<()> {
+    // Run from the event loop, so it can call getters (see `RuntimeContext::post_task`)
+    let callback = Arc::new(Mutex::new(callback));
+    let context = self.context.clone();
+    let callback = move |result: String| {
+      let callback = callback.clone();
+      context.post_task(move || (callback.lock().unwrap())(result));
+    };
     self.context.send_message(Message::Webview {
       window_id: *self.window_id.lock().unwrap(),
       webview_id: self.webview_id,

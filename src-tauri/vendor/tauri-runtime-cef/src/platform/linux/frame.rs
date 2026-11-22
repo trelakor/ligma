@@ -262,6 +262,21 @@ pub(crate) fn set_frame(window: Window, decorated: bool, resizable: bool) {
   let _ = x.connection.flush();
 }
 
+/// Whether toplevel `window` may take the keyboard, from when it's next
+/// shown. GTK 4 has no toplevel that declines it on X11 (its `WM_HINTS`
+/// always accept input); the surfaces it keeps the keyboard from, popovers,
+/// menus and tooltips, are override-redirect windows the window manager
+/// leaves alone, shown exactly where they're placed, and so is a window
+/// that isn't focusable
+pub(crate) fn set_focusable(window: Window, focusable: bool) {
+  let Some(x) = connection() else {
+    return;
+  };
+  let attributes = xproto::ChangeWindowAttributesAux::new().override_redirect(u32::from(!focusable));
+  let _ = x.connection.change_window_attributes(window, &attributes);
+  let _ = x.connection.flush();
+}
+
 /// The draggable regions of `browser`, a browser window in one of the
 /// attached toplevels
 pub(crate) fn set_draggable_regions(browser: Window, regions: Regions) {
