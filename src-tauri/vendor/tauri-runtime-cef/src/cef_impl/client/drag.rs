@@ -94,7 +94,9 @@ const DRAG_DROP_INIT_SCRIPT: &str = r#"
 /// Tauri's drag regions as Chromium's own, for `on_draggable_regions_changed`
 /// on Linux: `data-tauri-drag-region` as `app-region`, with the meaning
 /// Tauri's `drag.js` gives its values. A bare or `"true"` region drags by
-/// itself, not by what's in it; `"deep"` drags by everything in it but
+/// itself, not by what's in it, but for what clicks pass through
+/// (`pointer-events: none`, with all between it and the region too), as a
+/// click there is the region's; `"deep"` drags by everything in it but
 /// clickable elements; `"false"` doesn't drag
 #[cfg(any(
   target_os = "linux",
@@ -116,9 +118,41 @@ const DRAG_REGION_INIT_SCRIPT: &str = r#"
     [data-tauri-drag-region="deep"] * { app-region: drag; }
     [data-tauri-drag-region="deep"] :where(${clickable}) { app-region: no-drag; }
     [data-tauri-drag-region="false"], [data-tauri-drag-region="false"] * { app-region: no-drag; }
+    [data-tauri-drag-region] [data-tauri-drag-through] { app-region: drag; }
     [data-tauri-drag-region]:not([data-tauri-drag-region="false"]) { app-region: drag; }
   `);
   document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+  // What clicks pass through, which computed styles alone tell
+  const through = (element) => getComputedStyle(element).pointerEvents === "none";
+  const mark = () => {
+    for (const element of document.querySelectorAll("[data-tauri-drag-region] *")) {
+      let all = through(element);
+      for (let parent = element.parentElement; all && !parent.hasAttribute("data-tauri-drag-region"); parent = parent.parentElement) {
+        all = through(parent);
+      }
+      if (all !== element.hasAttribute("data-tauri-drag-through")) {
+        element.toggleAttribute("data-tauri-drag-through", all);
+      }
+    }
+  };
+  let queued = false;
+  const queue = () => {
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(() => {
+      queued = false;
+      mark();
+    });
+  };
+  addEventListener("DOMContentLoaded", () => {
+    mark();
+    new MutationObserver(queue).observe(document.documentElement, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ["class", "style", "data-tauri-drag-region"],
+    });
+  });
 })();
 "#;
 

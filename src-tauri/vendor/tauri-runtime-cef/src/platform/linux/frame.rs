@@ -405,16 +405,18 @@ impl Connection {
       .translate_coordinates(browser, window, 0, 0)
       .ok()
       .and_then(|cookie| cookie.reply().ok());
-    let viewable = self
+    // Mapped, if not yet viewable in a window that isn't shown yet: the input
+    // window, in the same window, is shown with it
+    let mapped = self
       .connection
       .get_window_attributes(browser)
       .ok()
       .and_then(|cookie| cookie.reply().ok())
-      .is_some_and(|attributes| attributes.map_state == xproto::MapState::VIEWABLE);
+      .is_some_and(|attributes| attributes.map_state != xproto::MapState::UNMAPPED);
     let (Some(geometry), Some(offset)) = (geometry, offset) else {
       return;
     };
-    if regions.drag.is_empty() || !viewable {
+    if regions.drag.is_empty() || !mapped {
       if let Some(input) = input {
         let _ = self.connection.unmap_window(input);
       }
