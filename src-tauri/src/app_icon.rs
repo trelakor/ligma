@@ -385,11 +385,13 @@ mod shortcuts {
 }
 
 #[cfg(target_os = "linux")]
-fn apply(app: &AppHandle, png: Option<Vec<u8>>, _changed: bool) {
+fn apply(app: &AppHandle, png: Option<Vec<u8>>, changed: bool) {
     linux::set(png.as_deref());
     for window in app.webview_windows().values() {
         apply_to(window);
     }
+    // Ligma's desktop entry carries it too, for the taskbar
+    crate::desktop_entry::set_icon(app, png.as_ref().and_then(|_| path(app)), changed);
     std::thread::spawn(move || linux::set_theme_icon(png.as_deref()));
 }
 

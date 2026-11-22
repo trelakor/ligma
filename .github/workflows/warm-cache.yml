@@ -33,9 +33,9 @@ jobs:
           - platform: windows-latest
             args: ""
             rust-targets: ""
-          # The oldest Ubuntu GitHub runs, so the AppImage and packages run
-          # on the oldest glibc
-          - platform: ubuntu-22.04
+          # The oldest Ubuntu with the GTK 4.14 Tauri's CEF runtime needs, so
+          # the packages run on the oldest glibc they can
+          - platform: ubuntu-24.04
             args: --bundles appimage,deb,rpm
             rust-targets: ""
     runs-on: ${{ matrix.platform }}
@@ -47,11 +47,11 @@ jobs:
           node-version: lts/*
           cache: npm
 
-      # WebKitGTK and GTK for Tauri, and patchelf for the AppImage
+      # GTK 4 for Tauri's CEF runtime, and patchelf for the AppImage
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev patchelf
+          sudo apt-get install -y libgtk-4-dev libssl-dev patchelf
 
       - uses: dtolnay/rust-toolchain@stable
         with:

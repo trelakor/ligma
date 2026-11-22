@@ -1,14 +1,14 @@
 # Memory
 
-Ligma itself uses a few MB. Nearly all of its memory is Figma: every loaded file keeps its whole editor (WASM engine, canvas, document) in a WebView2, WKWebView or WebKitGTK renderer, hundreds of MB to several GB each. So Ligma winds down tabs you aren't looking at.
+Ligma itself uses a few MB. Nearly all of its memory is Figma: every loaded file keeps its whole editor (WASM engine, canvas, document) in a WebView2, WKWebView or Chromium renderer, hundreds of MB to several GB each. So Ligma winds down tabs you aren't looking at.
 
 ## How hidden tabs wind down
 
 - **On hide (Windows):** WebView2 is asked to trim the tab's memory (`MemoryUsageTargetLevel` low). The page keeps running.
-- **After 5 minutes hidden:** the page is frozen and resumes when you switch back. Figma reconnects to its servers. On Windows that's `TrySuspend`, which also trims memory. On macOS it's WebKit's private `_suspendPage:`, which saves CPU but not memory. WebKitGTK has no way to freeze a page, so on Linux hidden tabs stay running, with timers slowed by WebKit, until they sleep.
+- **After 5 minutes hidden:** the page is frozen and resumes when you switch back. Figma reconnects to its servers. On Windows that's `TrySuspend`, which also trims memory. On macOS it's WebKit's private `_suspendPage:`, which saves CPU but not memory. On Linux it's Chromium's own page freezing (`Page.setWebLifecycleState` through CEF), which saves CPU but not memory.
 - **Hidden tab limit (optional, all platforms, `maxHiddenTabsLoaded`):** past the limit, switching away from a tab puts the oldest hidden one to sleep right away. Home, which reloads quickly, always goes first.
 - **After 30 minutes hidden (all platforms):** the tab goes to sleep. Its webview is closed, the tab is dimmed, and it reloads when selected. With `reloadSnapshots` on macOS and Linux, a file tab shows its last image, with a soft shimmer passing over it, until Figma has drawn the file again (up to 20 seconds).
-- **While macOS or Linux is short of memory:** tabs go to sleep sooner, after 10 minutes hidden when macOS warns of memory pressure, or on Linux when less than a tenth of memory is available (`MemAvailable`), and at once when pressure is critical, or less than a twentieth is available. WKWebView and WebKitGTK have no way to trim a page, so sleeping is the only step that frees a hidden file's memory there. WebKit already slows timers in hidden tabs on its own.
+- **While macOS or Linux is short of memory:** tabs go to sleep sooner, after 10 minutes hidden when macOS warns of memory pressure, or on Linux when less than a tenth of memory is available (`MemAvailable`), and at once when pressure is critical, or less than a twentieth is available. WKWebView and CEF have no way to trim a page, so sleeping is the only step that frees a hidden file's memory there. WebKit already slows timers in hidden tabs on its own.
 
 ## Game mode
 
@@ -47,7 +47,7 @@ On Windows, summed over Ligma and its WebView2 processes:
 ./scripts/measure-memory.ps1 -Name Figma   # Figma desktop, to compare
 ```
 
-On Linux, summed over Ligma and the WebKitGTK processes it starts, as proportional set size:
+On Linux, summed over Ligma and the Chromium processes it starts, as proportional set size:
 
 ```sh
 ./scripts/measure-memory-linux.sh             # Ligma

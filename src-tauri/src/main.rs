@@ -217,6 +217,8 @@ fn shut_down(app: &tauri::AppHandle) {
     }
     #[cfg(windows)]
     figma_scheme::restore();
+    #[cfg(target_os = "linux")]
+    desktop_entry::restore();
 }
 
 /// The engine Ligma's webviews run on: the system webview on macOS
@@ -240,6 +242,10 @@ fn engine() -> tauri_runtime_wry::Wry {
 
 #[cfg_attr(target_os = "linux", tauri_runtime_cef::cef_entry_point)]
 fn main() {
+    // The name GTK gives Ligma's windows (`WM_CLASS`), which the taskbar
+    // matches to Ligma's desktop entry (see desktop_entry.rs)
+    #[cfg(target_os = "linux")]
+    glib::set_prgname(Some("ligma"));
     let builder = tauri::Builder::default().runtime(engine());
     #[cfg(target_os = "macos")]
     let builder = builder.menu(build_menu);

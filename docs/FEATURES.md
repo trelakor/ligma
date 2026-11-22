@@ -29,7 +29,7 @@ Continue with Google signs in the way the Figma desktop app does, because Google
 
 - **macOS:** the approval page opens in Apple's sign-in sheet, which shares Safari's cookies and catches the `figma://` link itself, so it works alongside the Figma desktop app (`web_auth.rs`).
 - **Windows:** the page opens in your browser. Without the Figma desktop app, Ligma registers itself for `figma://` and also opens Figma's "Open in desktop app" links in a tab. With it, Ligma borrows `figma://` only while a sign-in waits (up to 15 minutes) and then puts Figma's entry back, also at the next launch if Ligma quit in between (`figma_scheme.rs`). A second Ligma started by a link passes it on and exits.
-- **Linux:** the page opens in your browser. There's no Figma desktop app for Linux, so Ligma registers itself for `figma://` for your user, with a hidden desktop entry made the scheme's default (`desktop_entry.rs`), and also opens Figma's "Open in desktop app" links in a tab. A second Ligma started by a link passes it on and exits.
+- **Linux:** the page opens in your browser. Ligma registers itself for `figma://` for your user, with a hidden desktop entry (`desktop_entry.rs`), made the default when no other app handles the scheme, and then also opens Figma's "Open in desktop app" links in a tab. When another app, like figma-linux, handles it, Ligma borrows it only while a sign-in waits and gives it back once the link arrives, the sign-in expires or Ligma quits, also at the next launch if Ligma quit in between. A second Ligma started by a link passes it on and exits.
 - A sign-in link is only accepted while a sign-in Ligma started is waiting, so a link from anywhere else can't sign you into another account.
 
 ## Local fonts
@@ -150,10 +150,10 @@ Figma pages have no access to Tauri IPC. Only the local tab bar has permissions 
 
 ## Linux
 
-Ligma runs on Linux on x86_64, from an AppImage or a .deb or .rpm package, in WebKitGTK 4.1, the same WebKit as macOS (see `src-tauri/src/webkitgtk.rs`).
+Ligma runs on Linux on x86_64, from an AppImage or a .deb or .rpm package, in Chromium, through CEF and Tauri's CEF runtime. Linux has no system Chromium webview, as Windows has WebView2, so Ligma brings its own (see `engine` in `src-tauri/src/main.rs` and `src-tauri/src/cef.rs`). The .deb and .rpm need GTK 4.14 or later (Ubuntu 24.04, Debian 13, Fedora 40 and later); the AppImage carries its own.
 
-- **Wayland:** Ligma runs through XWayland, as Wayland doesn't let an app place its own windows, and the tab menu, tab previews, prompts and tab dragging need to. WebKitGTK then renders without GPU buffers (`WEBKIT_DISABLE_DMABUF_RENDERER`), which otherwise leave pages blank on some drivers, NVIDIA's among them. Setting `GDK_BACKEND` yourself, such as `GDK_BACKEND=wayland`, runs Ligma your way instead.
-- **Tabs:** Tauri gives every webview in a window an equal share of it on Linux, so Ligma places the tab bar and tabs itself. The window has no frame of its own and resizes from its edges, over the tabs as well as the tab bar.
+- **Wayland:** Ligma runs through XWayland, as CEF draws its pages in X windows.
+- **The window** has no frame of its own, as on Windows. Its tab bar moves it, its edges resize it and a double-click on the tab bar maximizes it, all through the window manager, so it snaps and tiles like any other window (`src-tauri/src/x11_frame.rs`).
 - **Shortcuts:** as on Windows, `Ctrl+T` opens a tab, `Ctrl+W` closes one (or Settings, when it has focus), and `Ctrl+Tab` and `Ctrl+Shift+Tab` switch tabs, on any keyboard layout.
 - **Downloads** ask where to save through your desktop's file chooser (the XDG portal).
 - **Notifications** show through your desktop's notification server, and a click opens the file.

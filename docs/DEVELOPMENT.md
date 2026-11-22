@@ -4,7 +4,7 @@
 
 - [Rust](https://rustup.rs) (stable)
 - Node.js (only for the Tauri CLI)
-- On Linux, WebKitGTK and GTK's development packages, as in [Tauri's prerequisites](https://v2.tauri.app/start/prerequisites/#linux). On Fedora: `sudo dnf install webkit2gtk4.1-devel gtk3-devel libappindicator-gtk3-devel librsvg2-devel libxdo-devel openssl-devel`
+- On Linux, GTK 4.14 or later and OpenSSL's development packages. On Fedora: `sudo dnf install gtk4-devel openssl-devel`. On Ubuntu 24.04 and later: `sudo apt install libgtk-4-dev libssl-dev`. The first build downloads CEF, Chromium for Ligma's webviews
 
 ## Build and run
 
@@ -14,7 +14,7 @@ npm run dev     # debug build, opens the app
 npm run build   # release bundle in src-tauri/target/release/bundle/
 ```
 
-On Linux, `npm run build -- --bundles appimage,deb,rpm` builds the Linux packages, as `tauri.conf.json` lists only the macOS and Windows ones, the same as the release workflow. Without the update signing key, add `--config '{"bundle":{"createUpdaterArtifacts":false}}'`. On Wayland Ligma runs through XWayland, as Wayland doesn't let it place its tab menu, previews and prompts (see `pick_display_backend` in `src-tauri/src/main.rs`). Set `GDK_BACKEND=wayland` to run it natively
+On Linux, `npm run build -- --bundles appimage,deb,rpm` builds the Linux packages, as `tauri.conf.json` lists only the macOS and Windows ones, the same as the release workflow. Without the update signing key, add `--config '{"bundle":{"createUpdaterArtifacts":false}}'`. On Wayland Ligma runs through XWayland, as CEF draws its pages in X windows (see `engine` in `src-tauri/src/main.rs`)
 
 The macOS icon is `assets/Ligma.icon`, an Icon Composer document, so it follows macOS 26's dark, tinted and clear icon styles. Edit it in Icon Composer (Xcode 26 or later, in Xcode > Open Developer Tool). The Windows icon is `assets/icon-windows.png`. Regenerate the icons after editing either, on macOS with Xcode 26 or later:
 

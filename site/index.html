@@ -1468,7 +1468,7 @@
     </details>
     <details class="qa">
       <summary><h3>Why is it lighter than Figma desktop?</h3><span class="chev" aria-hidden="true"><svg><use href="#i-chev-down"/></svg></span></summary>
-      <p>Figma desktop ships its own copy of Chromium. Ligma uses the webview your system already has, WebView2 on Windows, WKWebView on macOS and WebKitGTK on Linux, so it's 16 MB installed on macOS against 305 MB. Tabs you aren't looking at are trimmed, frozen and put to sleep to keep memory down. <a href="https://github.com/trelakor/ligma/blob/main/docs/MEMORY.md">Compare memory use on your own machine</a>.</p>
+      <p>Figma desktop ships its own copy of Chromium. Ligma uses the webview your system already has, WebView2 on Windows and WKWebView on macOS, so it's 16 MB installed on macOS against 305 MB. Tabs you aren't looking at are trimmed, frozen and put to sleep to keep memory down. <a href="https://github.com/trelakor/ligma/blob/main/docs/MEMORY.md">Compare memory use on your own machine</a>.</p>
     </details>
     <details class="qa">
       <summary><h3>Can I open Figma files in tabs, or side by side?</h3><span class="chev" aria-hidden="true"><svg><use href="#i-chev-down"/></svg></span></summary>
@@ -1492,7 +1492,7 @@
     </details>
     <details class="qa">
       <summary><h3>Does Ligma run on Linux?</h3><span class="chev" aria-hidden="true"><svg><use href="#i-chev-down"/></svg></span></summary>
-      <p>Yes. Ligma runs on Linux on x86_64, as an AppImage or a .deb or .rpm package, and on macOS, Apple silicon and Intel, and Windows. On Linux it uses WebKitGTK, which most desktops already have.</p>
+      <p>Yes. Ligma runs on Linux on x86_64, as an AppImage or a .deb or .rpm package, and on macOS, Apple silicon and Intel, and Windows. Linux has no system Chromium webview, so there Ligma brings Chromium along.</p>
     </details>
     <details class="qa">
       <summary><h3>How does it update?</h3><span class="chev" aria-hidden="true"><svg><use href="#i-chev-down"/></svg></span></summary>

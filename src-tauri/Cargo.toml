@@ -65,6 +65,8 @@ raw-window-handle = "0.6"
 # The X server, the same version as the windowing library's (src/x11.rs)
 x11rb = { version = "0.13", features = ["xfixes", "shape"] }
 libc = "0.2"
+# The program name GTK names windows after (src/main.rs)
+glib = "0.22"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "api-22"] }
 reqwest = { version = "0.13", default-features = false, features = ["native-tls"] }
 sha2 = "0.10"

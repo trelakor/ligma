@@ -3256,6 +3256,7 @@ dependencies = [
  "cef",
  "discord-rich-presence",
  "flate2",
+ "glib 0.22.11",
  "image",
  "libc",
  "log",
