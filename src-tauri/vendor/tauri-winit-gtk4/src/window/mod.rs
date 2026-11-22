@@ -66,6 +66,9 @@ pub struct UnownedWindow {
     wayland: Mutex<Option<crate::wayland::GtkWaylandWindow>>,
     pointer_device: Mutex<Option<gtk4::gdk::Device>>,
     pointer_button_press: Mutex<Option<PointerButtonPressState>>,
+    /// Where the window was asked to be while hidden, on X11: GTK places a toplevel
+    /// where it last put it when it presents it, so it's placed there again once shown
+    pending_position: Mutex<Option<PhysicalPosition<i32>>>,
 
     display_handle: OwnedDisplayHandle,
     window_handle: Mutex<Option<rwh_06::RawWindowHandle>>,
@@ -305,6 +308,7 @@ impl UnownedWindow {
             wayland: Mutex::new(None),
             pointer_device: Mutex::new(None),
             pointer_button_press: Mutex::new(None),
+            pending_position: Mutex::new(surface_attributes.position),
             state,
         });
 
@@ -590,6 +594,8 @@ impl UnownedWindow {
             if let Some(xwindow) = window.xwindow.lock().unwrap().as_ref() {
                 xwindow.set_window_level(window_level);
             }
+            // Shown where it was asked to be, or placed from now on by the user
+            window.pending_position.lock().unwrap().take();
         });
     }
 
@@ -1454,6 +1460,9 @@ impl WindowCommand {
             WindowCommand::SetOuterPosition { position, scale_factor } => {
                 if let Some(xwindow) = window.xwindow.lock().unwrap().as_ref() {
                     let position = position.to_physical::<i32>(scale_factor);
+                    if !window.gtk_window.is_mapped() {
+                        *window.pending_position.lock().unwrap() = Some(position);
+                    }
                     xwindow.set_position(position);
                 } else {
                     // GDK Wayland does not support client-driven toplevel positioning.
@@ -1466,7 +1475,15 @@ impl WindowCommand {
             },
             WindowCommand::SetTitle(title) => window.gtk_window.set_title(Some(&title)),
             WindowCommand::SetTransparent(transparent) => window.set_transparent(transparent),
-            WindowCommand::SetVisible(visible) => window.gtk_window.set_visible(visible),
+            WindowCommand::SetVisible(visible) => {
+                let pending = visible.then(|| window.pending_position.lock().unwrap().take()).flatten();
+                window.gtk_window.set_visible(visible);
+                // After GTK's own placement, which its requests carry, so they go first
+                if let (Some(position), Some(xwindow)) = (pending, window.xwindow.lock().unwrap().as_ref()) {
+                    gtk4::prelude::DisplayExt::flush(&WidgetExt::display(&window.gtk_window));
+                    xwindow.set_position(position);
+                }
+            },
             WindowCommand::SetResizable(resizable) => window.gtk_window.set_resizable(resizable),
             WindowCommand::SetEnabledButtons(buttons) => {
                 // GTK4 only exposes the close button through the native toplevel API.

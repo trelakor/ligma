@@ -10,3 +10,4 @@
   - A launch CEF hands to the running instance (its process singleton) exits, rather than failing to build
   - A webview's zoom (`set_zoom`) applies to every page it loads, from as the page loads, as in WebView2 and WKWebView, rather than to the page's host after the fact. Figma sets up its canvas text for the pixel ratio it starts with
   - `tauri-winit-gtk4`: `set_size` resizes a window that can't be resized by the user on X11, where GTK holds it to its default size
+  - `tauri-winit-gtk4`: a window shown after it was positioned, like a centered one built hidden, shows there on X11, rather than where GTK last placed it
