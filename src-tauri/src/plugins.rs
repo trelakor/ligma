@@ -27,6 +27,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{AppHandle, Manager, Url, Webview, Window};
+
+use crate::tabs::EvalThen;
 use tauri_plugin_opener::OpenerExt;
 
 const FILE: &str = "plugins.json";
@@ -324,7 +326,7 @@ fn run(app: &AppHandle, tab: u32, manifest_path: &Path, command: Option<String>)
         return;
     };
     let (handle, name) = (app.clone(), manifest.name.clone());
-    let result = webview.eval_with_callback(script, move |result| {
+    let result = webview.eval_then(script, move |result| {
         let message = match serde_json::from_str::<Value>(&result).ok().as_ref().and_then(Value::as_str) {
             Some("ok") => return,
             Some("unavailable") => "Plugins run in files you can edit, once they've loaded, and not while another plugin is running.",
@@ -587,8 +589,8 @@ const RUNNER_JS: &str = r#"(spec, main) => {
 /// from a row on screen when there is one). The Development filter hides
 /// Figma's rows and relabels the filter button with CSS, leaving Figma's
 /// nodes alone. Clicks go to Ligma as `SIGNAL_HOST` links: through
-/// `window.open` (`on_new_window`) on Windows, and on macOS and Linux as an
-/// iframe load, which WebKit reports to `on_navigation`
+/// `window.open` (`on_new_window`) on Windows and Linux, and on macOS as an iframe
+/// load, which WKWebView reports to `on_navigation`
 ///
 /// The editor's left rail gets a button under Figma's for each of these
 /// plugins and each plugin and widget saved to the user's account. Clicking
@@ -603,7 +605,7 @@ const PAGE_JS: &str = r##"(() => {
   const TOKEN = "__LIGMA_TOKEN__";
   const signal = (action, params = {}) => {
     const url = `https://plugins.ligma.invalid/${action}?` + new URLSearchParams({ token: TOKEN, ...params });
-    if (!navigator.userAgent.includes("Windows")) {
+    if (navigator.userAgent.includes("Mac")) {
       const frame = document.createElement("iframe");
       frame.style.display = "none";
       frame.src = url;

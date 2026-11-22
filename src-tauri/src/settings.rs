@@ -340,6 +340,11 @@ pub fn open_window_at(app: &AppHandle, section: Option<&str>) -> tauri::Result<(
     {
         builder = builder.decorations(false);
     }
+    #[cfg(target_os = "linux")]
+    {
+        use tauri_runtime_cef::WebviewWindowBuilderCefExt;
+        builder = builder.initialization_script(crate::cef::SHORTCUTS_JS).browser_runtime_style(crate::cef::STYLE);
+    }
     let window = builder.build()?;
     // The app icon picked in settings, on the taskbar (see app_icon.rs)
     #[cfg(any(windows, target_os = "linux"))]
@@ -365,13 +370,8 @@ pub fn open_window_at(app: &AppHandle, section: Option<&str>) -> tauri::Result<(
             }
         })?;
     }
-    #[cfg(target_os = "linux")]
-    {
-        let _ = window;
-        if let Some(webview) = app.get_webview(WINDOW) {
-            crate::webkitgtk::add_tab_shortcuts(&webview);
-        }
-    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = window;
     Ok(())
 }
 

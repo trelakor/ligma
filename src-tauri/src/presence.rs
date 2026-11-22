@@ -32,6 +32,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 
+use crate::tabs::EvalThen;
+
 use crate::discord_ipc::Ipc;
 
 /// Application ID from the Discord Developer Portal. Empty: presence off
@@ -452,7 +454,7 @@ pub fn sync(app: &AppHandle) {
         if show_subtext { format!("{SUBTEXT_JS}({:?})", active.view) } else { "null".to_owned() },
         if invite.is_some() { format!("{SHARED_JS}({:?})", active.key) } else { "null".to_owned() },
     );
-    let _ = active.webview.eval_with_callback(script, move |json| {
+    let _ = active.webview.eval_then(script, move |json| {
         let (tool, people, subtext, shared) =
             serde_json::from_str::<(Option<String>, i32, Option<String>, Option<bool>)>(&json)
                 .unwrap_or((None, 1, None, None));

@@ -161,8 +161,8 @@ const PAGE_JS: &str = r##"(() => {
   };
 
   // Right-clicking the switch asks Ligma for its menu (see `on_signal`):
-  // through `window.open` on Windows, and on macOS and Linux as an iframe
-  // load, which WebKit reports to `on_navigation`
+  // through `window.open` on Windows and Linux, and on macOS as an iframe load,
+  // which WKWebView reports to `on_navigation`
   const SWITCH = `[class*="toolbelt_mode_segmented_control--container"], [data-testid="toolbelt-mode-segmented-control"], ${TOGGLE}`;
   addEventListener(
     "contextmenu",
@@ -171,7 +171,7 @@ const PAGE_JS: &str = r##"(() => {
       event.preventDefault();
       event.stopPropagation();
       const url = "https://toolbar.ligma.invalid/menu";
-      if (!navigator.userAgent.includes("Windows")) {
+      if (navigator.userAgent.includes("Mac")) {
         const frame = document.createElement("iframe");
         frame.style.display = "none";
         frame.src = url;

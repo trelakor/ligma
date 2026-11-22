@@ -101,6 +101,9 @@ unsafe extern "C-unwind" fn perform_key_equivalent(view: *mut AnyObject, selecto
 pub fn pass_undo_to_pages(webview: &Webview) {
     static PATCHED: Once = Once::new();
     let _ = webview.with_webview(|platform| unsafe {
+        let Some(platform) = platform.downcast_ref::<tauri_runtime_wry::Webview>() else {
+            return;
+        };
         let view = platform.inner() as *mut AnyObject;
         if view.is_null() {
             return;
@@ -155,6 +158,9 @@ fn bool_block(done: impl FnOnce(bool) + Send + 'static) -> RcBlock<dyn Fn(Bool)>
 /// Not called if the SPI is missing
 pub fn try_suspend(webview: &Webview, done: impl FnOnce(bool) + Send + 'static) {
     let _ = webview.with_webview(move |platform| unsafe {
+        let Some(platform) = platform.downcast_ref::<tauri_runtime_wry::Webview>() else {
+            return;
+        };
         let view = platform.inner() as *mut AnyObject;
         if responds(view, sel!(_suspendPage:)) {
             let block = bool_block(done);
@@ -169,6 +175,9 @@ pub fn try_suspend(webview: &Webview, done: impl FnOnce(bool) + Send + 'static) 
 /// again, and only then may it `eval`. Not called if WebKit threw
 pub fn resume(webview: &Webview, done: impl FnOnce() + Send + 'static) {
     let _ = webview.with_webview(move |platform| unsafe {
+        let Some(platform) = platform.downcast_ref::<tauri_runtime_wry::Webview>() else {
+            return;
+        };
         let view = platform.inner() as *mut AnyObject;
         if responds(view, sel!(_resumePage:)) {
             let block = bool_block(move |_| done());
@@ -185,6 +194,9 @@ pub fn resume(webview: &Webview, done: impl FnOnce() + Send + 'static) {
 /// couldn't take one. `done` runs on the main thread
 pub fn snapshot(webview: &Webview, done: impl FnOnce(Option<String>) + Send + 'static) {
     let _ = webview.with_webview(move |platform| unsafe {
+        let Some(platform) = platform.downcast_ref::<tauri_runtime_wry::Webview>() else {
+            return;
+        };
         let view = platform.inner() as *mut AnyObject;
         if view.is_null() {
             return;
@@ -288,6 +300,9 @@ extern "C" {
 /// background color, which leaves the window's showing through
 pub fn set_background(webview: &Webview, color: tauri::window::Color) {
     let _ = webview.with_webview(move |platform| unsafe {
+        let Some(platform) = platform.downcast_ref::<tauri_runtime_wry::Webview>() else {
+            return;
+        };
         let view = platform.inner() as *mut AnyObject;
         if view.is_null() {
             return;
@@ -362,6 +377,9 @@ unsafe fn patch_hit_test(view: *mut AnyObject) {
 /// points from its top left, or all of it with None (see split.rs)
 pub fn clip(webview: &Webview, rects: Option<Vec<[f64; 4]>>) {
     let _ = webview.with_webview(move |platform| unsafe {
+        let Some(platform) = platform.downcast_ref::<tauri_runtime_wry::Webview>() else {
+            return;
+        };
         let view = platform.inner() as *mut AnyObject;
         if view.is_null() {
             return;

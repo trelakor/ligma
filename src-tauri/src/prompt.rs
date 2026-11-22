@@ -126,10 +126,8 @@ fn build(app: &AppHandle, label: &str) -> tauri::Result<()> {
         {
             builder = builder.parent_raw(main.ns_window()?);
         }
-        #[cfg(target_os = "linux")]
-        {
-            builder = builder.transient_for_raw(&main.gtk_window()?);
-        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let _ = main;
     }
     let window = builder.build()?;
     #[cfg(windows)]
@@ -137,8 +135,6 @@ fn build(app: &AppHandle, label: &str) -> tauri::Result<()> {
         crate::frame::refresh(&window);
         crate::frame::match_theme(&window);
     }
-    #[cfg(target_os = "linux")]
-    crate::webkitgtk::prepare_popup(&window, crate::webkitgtk::Popup::Dialog);
     #[cfg(target_os = "macos")]
     {
         let ns_window = window.clone();

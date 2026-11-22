@@ -24,6 +24,8 @@ use tauri::{
     AppHandle, LogicalSize, Manager, PhysicalPosition, Webview, WebviewUrl, WebviewWindowBuilder, Window, WindowEvent,
 };
 
+use crate::tabs::EvalThen;
+
 pub const WINDOW: &str = "emoji-picker";
 
 /// Space between the tab bar and the picker, in CSS pixels
@@ -143,8 +145,7 @@ fn show(app: &AppHandle, tab: u32, left: f64, current: String) -> tauri::Result<
             }
         })?;
     }
-    #[cfg(target_os = "linux")]
-    crate::webkitgtk::prepare_popup(&window, crate::webkitgtk::Popup::Menu);
+
     let handle = app.clone();
     let picker = window.clone();
     window.on_window_event(move |event| {
@@ -226,7 +227,7 @@ fn rename(app: AppHandle, tab: u32, emoji: String) {
         }
         let (tx, rx) = std::sync::mpsc::channel();
         let read = format!("window.__ligmaRenames?.[{seq}] ?? null");
-        if webview.eval_with_callback(read, move |json| drop(tx.send(json))).is_err() {
+        if webview.eval_then(read, move |json| drop(tx.send(json))).is_err() {
             break None;
         }
         let reply = rx.recv_timeout(Duration::from_secs(2)).ok();

@@ -5,15 +5,14 @@
 //! Hidden tabs are wound down to save memory, since every loaded Figma file
 //! keeps its whole editor in RAM. On hide (Windows) WebView2 is asked to trim
 //! memory. After `SUSPEND_AFTER` the page is frozen (on macOS that saves
-//! CPU, not memory; WebKitGTK has no way to freeze a page, and like WebKit
-//! on macOS throttles hidden ones itself). After the
+//! CPU, not memory). After the
 //! user's `sleepTabsAfterMinutes` the webview is closed ("asleep") and
 //! reloads from its last URL when selected. Only the user's
 //! `maxHiddenTabsLoaded` most recently hidden tabs stay loaded, Home counting
 //! as the oldest; the rest go to sleep right away. On macOS and Linux, which have no trimming, tabs go to
 //! sleep sooner while the system is short of memory.
 //! Freezing and closing only happen when `CAN_REST_JS` says no work would be
-//! lost. With `reloadSnapshots` on macOS and Linux, a tab's last image is kept when
+//! lost. With `reloadSnapshots` on macOS, a tab's last image is kept when
 //! it's hidden and shown in its place while it reloads after sleep, until
 //! `READY_JS` says Figma has drawn the file. With `tabPreviews` the image
 //! is kept too, for the card hovering a tab shows (see preview.rs)
@@ -58,11 +57,11 @@ const WINDOW_PREFIX: &str = "window-";
 const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 
 // Figma only asks its font agent for local fonts once Local Network Access
-// is "granted". WebView2 doesn't enforce that permission (loopback requests
+// is "granted". WebView2 (and CEF) doesn't enforce that permission (loopback requests
 // already go through) but still reports "prompt" and never shows a prompt,
 // so Figma would wait forever. Report "prompt" as "granted"; a real "denied"
 // is left alone
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 const LOCAL_NETWORK_ACCESS_JS: &str = r#"(() => {
   const names = new Set(["loopback-network", "local-network", "local-network-access"]);
   const query = Permissions.prototype.query;
@@ -78,7 +77,7 @@ const LOCAL_NETWORK_ACCESS_JS: &str = r#"(() => {
 /// Outside Safari, Figma moves a file name's leading emoji out of the page
 /// title and into the favicon (`#custom-emoji-favicon`). Put it back, so
 /// the tab bar can show it like on macOS
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 const TITLE_EMOJI_JS: &str = r#"(() => {
   const title = Object.getOwnPropertyDescriptor(Document.prototype, "title");
   Object.defineProperty(Document.prototype, "title", {
@@ -94,10 +93,9 @@ const TITLE_EMOJI_JS: &str = r#"(() => {
 /// Figma's "Open in new tab" makes a `target="_blank"` link and clicks it
 /// from script, which WKWebView drops without asking `on_new_window`. Send
 /// those links to `on_navigation` instead, as a hidden iframe load of
-/// `NEW_TAB_HOST`, which macOS and Linux report there. `NEW_WINDOW_JS`
-/// opens tabs the same way, through `__ligmaOpenTab`. WebKitGTK blocks
-/// windows opened from script without a click, as WKWebView drops them
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+/// `NEW_TAB_HOST`, which macOS reports there. `NEW_WINDOW_JS` opens tabs
+/// the same way, through `__ligmaOpenTab`
+#[cfg(target_os = "macos")]
 const NEW_TAB_JS: &str = r#"(() => {
   const openTab = (url) => {
     const frame = document.createElement("iframe");
@@ -177,7 +175,7 @@ const NEW_WINDOW_JS: &str = r#"(() => {
     return open.call(this, url, target, ...rest) ?? standIn();
   };
 })();"#;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(target_os = "macos")]
 const NEW_TAB_HOST: &str = "open.ligma.invalid";
 
 /// Takes "Back to files" and "Open in desktop app" out of the main menu (the
@@ -316,8 +314,7 @@ const REVEAL_TIMEOUT: Duration = Duration::from_secs(20);
 /// no AI tool has used its file lately (see mcp_bridge.rs)
 const CAN_REST_JS: &str = "(window.__ligmaCanRest?.() ?? false) && !window.__ligmaMcp?.busy()";
 
-/// How long a tab stays hidden before it's frozen (Windows, macOS)
-#[cfg(any(windows, target_os = "macos"))]
+/// How long a tab stays hidden before it's frozen
 const SUSPEND_AFTER: Duration = Duration::from_secs(5 * 60);
 
 /// Longest a tab stays hidden before it's put to sleep while macOS or Linux
@@ -714,9 +711,9 @@ pub fn is_figma(url: &Url) -> bool {
 }
 
 /// Content Figma serves from its own domains inside its pages, like the
-/// `*.figma.site` previews of Make and Sites. On macOS and Linux
-/// `on_navigation` also sees iframe loads, so these must stay in the page
-/// rather than go to the browser
+/// `*.figma.site` previews of Make and Sites. On macOS `on_navigation` also
+/// sees iframe loads, so these must stay in the page rather than go to the
+/// browser
 fn is_figma_content(url: &Url) -> bool {
     url.scheme() == "https"
         && url
@@ -809,6 +806,44 @@ pub fn open(app: &AppHandle, url: Url) -> tauri::Result<()> {
     select(app, id)
 }
 
+/// Runs `f`, which reads the webview it's for, after the webview's callback
+/// on Linux. CEF runs its callbacks on the main thread and answers getters
+/// like `Webview::url` there too, so one asked inside a callback would wait
+/// on itself. Elsewhere `f` runs right away
+fn after_callback(f: impl FnOnce() + Send + 'static) {
+    #[cfg(target_os = "linux")]
+    std::thread::spawn(f);
+    #[cfg(not(target_os = "linux"))]
+    f();
+}
+
+/// `eval_with_callback` whose callback may read the webview or its window:
+/// on Linux it runs just after CEF's callback (see `after_callback`)
+pub trait EvalThen {
+    fn eval_then(&self, script: impl Into<String>, callback: impl Fn(String) + Send + Sync + 'static) -> tauri::Result<()>;
+}
+
+impl EvalThen for Webview {
+    fn eval_then(&self, script: impl Into<String>, callback: impl Fn(String) + Send + Sync + 'static) -> tauri::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let callback = std::sync::Arc::new(callback);
+            self.eval_with_callback(script, move |result| {
+                let callback = callback.clone();
+                after_callback(move || callback(result));
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        self.eval_with_callback(script, callback)
+    }
+}
+
+impl EvalThen for tauri::WebviewWindow {
+    fn eval_then(&self, script: impl Into<String>, callback: impl Fn(String) + Send + Sync + 'static) -> tauri::Result<()> {
+        self.as_ref().eval_then(script, callback)
+    }
+}
+
 /// Loads tab `id`'s webview, for a new tab or one waking from sleep or
 /// reopened from the last session
 fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
@@ -828,16 +863,19 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
         })
         .on_download(crate::downloads::on_download)
         .on_document_title_changed(move |webview, title| {
-            on_title_changed(&title_app, id, &webview, &title)
+            let app = title_app.clone();
+            after_callback(move || on_title_changed(&app, id, &webview, &title));
         })
         // In case a new page starts at the default zoom
         .on_page_load(move |webview, payload| {
             if let PageLoadEvent::Finished = payload.event() {
-                let _ = webview.set_zoom(scale(webview.app_handle()));
-                crate::plugins::push_to(&webview);
-                crate::appearance::push_to(&webview);
-                crate::effects::on_page_load(&webview, id);
-                finish_loading(webview.app_handle(), id);
+                after_callback(move || {
+                    let _ = webview.set_zoom(scale(webview.app_handle()));
+                    crate::plugins::push_to(&webview);
+                    crate::appearance::push_to(&webview);
+                    crate::effects::on_page_load(&webview, id);
+                    finish_loading(webview.app_handle(), id);
+                });
             }
         })
         .initialization_script(BEFOREUNLOAD_JS)
@@ -876,7 +914,8 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
             .initialization_script(NEW_TAB_JS)
             .initialization_script(TEXT_UNDO_JS);
     }
-    #[cfg(windows)]
+    // Chromium on Windows (WebView2) and Linux (CEF)
+    #[cfg(not(target_os = "macos"))]
     {
         builder = builder
             .initialization_script(LOCAL_NETWORK_ACCESS_JS)
@@ -884,21 +923,15 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
     }
     #[cfg(target_os = "linux")]
     {
-        builder = builder.initialization_script(NEW_TAB_JS);
+        use tauri_runtime_cef::WebviewBuilderCefExt;
+        builder = builder.initialization_script(crate::cef::SHORTCUTS_JS).browser_runtime_style(crate::cef::STYLE);
     }
     let background = page_background(app, with_tab(app, id, |tab| tab.kind).unwrap_or("page"));
-    let webview = window.add_child(
-        builder.background_color(background),
-        LogicalPosition::new(0.0, bar_height(app)),
-        content_size(app, &window)?,
-    )?;
+    let webview = window.add_child(builder.background_color(background).bounds(tab_bounds(app, &window)?))?;
     #[cfg(target_os = "macos")]
     crate::wkwebview::set_background(&webview, background);
     #[cfg(target_os = "linux")]
-    {
-        set_bounds(&webview, tab_bounds(app, &window)?)?;
-        crate::webkitgtk::prepare_tab(&webview)?;
-    }
+    crate::cef::prepare_tab(&webview);
     webview.set_zoom(scale(app))?;
     #[cfg(target_os = "macos")]
     crate::wkwebview::pass_undo_to_pages(&webview);
@@ -920,19 +953,6 @@ fn open_later(app: &AppHandle, url: Url) {
     });
 }
 
-/// Tab `webview`'s page is about to show `url`, which isn't Figma's: opens
-/// it in the browser instead and says so. Linux only, where `on_navigation`
-/// lets those through, not knowing a page from an iframe (see
-/// `webkitgtk::prepare_tab`)
-#[cfg(target_os = "linux")]
-pub fn leaves_figma(app: &AppHandle, url: &Url) -> bool {
-    if !matches!(url.scheme(), "http" | "https") || is_figma(url) || is_figma_content(url) {
-        return false;
-    }
-    open_in_browser(app, url);
-    true
-}
-
 fn open_in_browser(app: &AppHandle, url: &Url) {
     let _ = app.opener().open_url(url.as_str(), None::<&str>);
 }
@@ -951,7 +971,7 @@ pub fn set_home_url(app: &AppHandle, url: Url) {
 }
 
 fn on_navigation(app: &AppHandle, id: u32, url: &Url) -> bool {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     if url.host_str() == Some(NEW_TAB_HOST) {
         let target = url.query_pairs().find(|(key, _)| key == "url");
         if let Some(Ok(target)) = target.map(|(_, target)| Url::parse(&target)) {
@@ -1002,13 +1022,6 @@ fn on_navigation(app: &AppHandle, id: u32, url: &Url) -> bool {
     if is_figma_content(url) {
         return true;
     }
-    // WebKitGTK reports iframe loads here too, like Figma's ad trackers on
-    // its sign-in page, and can't say which ones are. They load in place, and
-    // `leaves_figma` sends the page itself to the browser once WebKit knows
-    #[cfg(target_os = "linux")]
-    if !is_figma(url) {
-        return true;
-    }
     if !is_figma(url) {
         open_in_browser(app, url);
         return false;
@@ -1046,6 +1059,11 @@ fn figma_link_later(app: &AppHandle, url: Url) {
 }
 
 fn on_new_window(app: &AppHandle, id: u32, url: Url) {
+    #[cfg(target_os = "linux")]
+    if url.host_str() == Some(crate::cef::SHORTCUT_HOST) {
+        crate::cef::on_signal(app, &url);
+        return;
+    }
     if url.host_str() == Some(crate::plugins::SIGNAL_HOST) {
         crate::plugins::on_signal(app, id, &url);
     } else if url.host_str() == Some(crate::toolbar::SIGNAL_HOST) {
@@ -1219,6 +1237,10 @@ pub fn select(app: &AppHandle, id: u32) -> tauri::Result<()> {
         }
         #[cfg(windows)]
         crate::webview2::on_shown(&webview);
+        #[cfg(target_os = "linux")]
+        if resume {
+            crate::cef::resume(&webview);
+        }
         crate::effects::on_shown(&webview, id);
         #[cfg(target_os = "macos")]
         if resume {
@@ -1231,9 +1253,10 @@ pub fn select(app: &AppHandle, id: u32) -> tauri::Result<()> {
     sync_theme(app);
     for &previous in &previous {
         if let Some(webview) = app.get_webview(&label(previous)) {
-            // WebView2 can't be relied on to capture a webview it's hiding;
-            // on Windows the tab bar has `capture_active` take it beforehand
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            // Chromium can't be relied on to capture a webview it's hiding;
+            // on Windows and Linux the tab bar has `capture_active` take it
+            // beforehand
+            #[cfg(target_os = "macos")]
             capture(app, previous, &webview);
             webview.hide()?;
             #[cfg(windows)]
@@ -1388,12 +1411,6 @@ fn fit_tab_bar(app: &AppHandle, label: &str) {
         state.snapshot_shown.iter().any(|shown| shown == label) || state.splits.contains_key(label)
     };
     let height = if full { size.height } else { bar_height(app).min(size.height) };
-    #[cfg(target_os = "linux")]
-    let _ = set_bounds(
-        &bar,
-        tauri::Rect { position: LogicalPosition::new(0.0, 0.0).into(), size: LogicalSize::new(size.width, height).into() },
-    );
-    #[cfg(not(target_os = "linux"))]
     let _ = bar.set_size(LogicalSize::new(size.width, height));
 }
 
@@ -1415,7 +1432,7 @@ fn capture(app: &AppHandle, id: u32, webview: &Webview) {
     // Measured alongside, not first: on macOS the image must be taken
     // before the webview is hidden
     let crop_app = app.clone();
-    let _ = webview.eval_with_callback(CROP_JS, move |json| {
+    let _ = webview.eval_then(CROP_JS, move |json| {
         let crop = serde_json::from_str::<Option<[f64; 4]>>(&json).ok().flatten();
         with_tab(&crop_app, id, |tab| tab.crop = crop);
     });
@@ -1432,7 +1449,7 @@ fn capture(app: &AppHandle, id: u32, webview: &Webview) {
     #[cfg(windows)]
     crate::webview2::capture(webview, keep);
     #[cfg(target_os = "linux")]
-    crate::webkitgtk::capture(webview, keep);
+    crate::cef::capture(webview, keep);
 }
 
 /// Finds the open canvas in a Figma editor, as `[left, top, width, height]`
@@ -1550,7 +1567,7 @@ fn finish_loading(app: &AppHandle, id: u32) {
                         return;
                     };
                     let (tx, rx) = std::sync::mpsc::channel();
-                    let _ = webview.eval_with_callback(READY_JS, move |json| {
+                    let _ = webview.eval_then(READY_JS, move |json| {
                         let _ = tx.send(json == "true");
                     });
                     let ready = rx.recv_timeout(Duration::from_secs(1)).unwrap_or(false);
@@ -1583,7 +1600,7 @@ fn reveal_when_ready(app: &AppHandle, id: u32) {
                 return;
             };
             let (tx, rx) = std::sync::mpsc::channel();
-            let _ = webview.eval_with_callback(READY_JS, move |json| {
+            let _ = webview.eval_then(READY_JS, move |json| {
                 let _ = tx.send(json == "true");
             });
             let ready = rx.recv_timeout(Duration::from_secs(1)).unwrap_or(false);
@@ -1741,7 +1758,7 @@ fn move_to_window(app: &AppHandle, id: u32, target: &str, index: usize, back: bo
             let _ = tx.send(moving.reparent(&to));
         })?;
         rx.recv().map_err(|_| tauri::Error::FailedToReceiveMessage)??;
-        set_bounds(&webview, tab_bounds(app, &target_window)?)?;
+        webview.set_bounds(tab_bounds(app, &target_window)?)?;
         #[cfg(windows)]
         crate::webview2::on_moved(&webview);
     }
@@ -2028,7 +2045,7 @@ fn drop_on_bar(app: &AppHandle, id: u32, from: &str, target: &str, x: f64) {
     };
     let (handle, target_label, from_label) = (app.clone(), target.to_owned(), from.to_owned());
     let script = format!("(() => {{ window.dragOver?.(null); return window.dropIndex?.({x}, {pinned}) ?? 1e9; }})()");
-    let sent = bar.eval_with_callback(script, move |json| {
+    let sent = bar.eval_then(script, move |json| {
         let index = json.parse::<f64>().map_or(usize::MAX, |index| index.max(0.0) as usize);
         // Not from inside the webview's own callback
         let (app, target, from) = (handle.clone(), target_label.clone(), from_label.clone());
@@ -2082,7 +2099,6 @@ fn reload(app: &AppHandle, id: u32) {
 /// callback, which throws and aborts Ligma when the tab is frozen. Here a
 /// hidden tab is put to sleep, so it loads afresh when selected, and the
 /// rest reload. Off the main thread, so it all runs after the callback.
-/// On Linux from `webkitgtk::reload_when_terminated`
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn on_process_terminated(webview: &Webview) {
     let app = webview.app_handle().clone();
@@ -2354,6 +2370,35 @@ pub fn cycle(app: &AppHandle, offset: isize) -> tauri::Result<()> {
     select(app, id)
 }
 
+/// Runs tab shortcut `action` ("new", "close", "next" or "previous"), off
+/// the main thread, as opening or waking a tab creates a webview. Linux's
+/// come from pages (see `cef::SHORTCUTS_JS`)
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn run_shortcut(app: &AppHandle, action: &str) {
+    let action: fn(&AppHandle) -> tauri::Result<()> = match action {
+        "new" => new_tab,
+        "close" => |app| match crate::settings::close_if_focused(app) {
+            true => Ok(()),
+            false => close_active(app),
+        },
+        "next" => |app| cycle(app, 1),
+        "previous" => |app| cycle(app, -1),
+        _ => return,
+    };
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let _ = action(&app);
+    });
+}
+
+/// A tab shortcut from the tab bar or settings (see `run_shortcut`)
+#[tauri::command]
+pub async fn tab_shortcut(app: AppHandle, webview: Webview, action: String) {
+    if from_tab_bar(&webview) || crate::settings::from_settings_window(&webview) {
+        run_shortcut(&app, &action);
+    }
+}
+
 pub fn new_tab(app: &AppHandle) -> tauri::Result<()> {
     open(app, HOME_URL.parse().unwrap())
 }
@@ -2481,7 +2526,6 @@ fn with_tab<T>(app: &AppHandle, id: u32, f: impl FnOnce(&mut Tab) -> T) -> Optio
 
 #[derive(Clone, Copy)]
 enum Rest {
-    #[cfg(any(windows, target_os = "macos"))]
     Suspend,
     Sleep,
 }
@@ -2533,7 +2577,6 @@ pub fn rest_idle(app: &AppHandle) {
                 if over_limit(tab.id, since) || sleep_after.is_some_and(|after| hidden >= after) {
                     return Some((tab.id, since, Rest::Sleep, tab.suspended));
                 }
-                #[cfg(any(windows, target_os = "macos"))]
                 if !tab.suspended && hidden >= SUSPEND_AFTER {
                     return Some((tab.id, since, Rest::Suspend, false));
                 }
@@ -2552,7 +2595,7 @@ pub fn rest_idle(app: &AppHandle) {
             continue;
         }
         let app = app.clone();
-        let _ = webview.eval_with_callback(CAN_REST_JS, move |json| {
+        let _ = webview.eval_then(CAN_REST_JS, move |json| {
             if json == "true" {
                 // Not from inside the webview's own callback
                 let app = app.clone();
@@ -2577,10 +2620,7 @@ fn rest_now(app: &AppHandle, id: u32, since: Instant, rest: Rest) {
         return;
     };
     let still_hidden = move |tab: &Tab| tab.hidden_since == Some(since) && !tab.asleep;
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let _ = (webview, still_hidden);
     match rest {
-        #[cfg(any(windows, target_os = "macos"))]
         Rest::Suspend => {
             // Marked before freezing, so nothing evals in the page meanwhile
             let marked = with_tab(app, id, |tab| {
@@ -2596,6 +2636,8 @@ fn rest_now(app: &AppHandle, id: u32, since: Instant, rest: Rest) {
             use crate::webview2::try_suspend;
             #[cfg(target_os = "macos")]
             use crate::wkwebview::try_suspend;
+            #[cfg(target_os = "linux")]
+            use crate::cef::try_suspend;
             try_suspend(&webview, move |ok| {
                 // Once shown again, `select` owns the flag
                 with_tab(&app, id, |tab| {
@@ -2652,7 +2694,7 @@ pub fn sleep_all(app: &AppHandle) {
             continue;
         }
         let app = app.clone();
-        let _ = webview.eval_with_callback(CAN_REST_JS, move |json| {
+        let _ = webview.eval_then(CAN_REST_JS, move |json| {
             if json == "true" {
                 let app = app.clone();
                 std::thread::spawn(move || sleep_now(&app, id, since));
@@ -2701,7 +2743,7 @@ pub fn sync_theme(app: &AppHandle) {
         return;
     };
     let app = app.clone();
-    let _ = webview.eval_with_callback(THEME_JS, move |json| {
+    let _ = webview.eval_then(THEME_JS, move |json| {
         // null until Figma has rendered its UI
         let Ok(theme @ serde_json::Value::Object(_)) = serde_json::from_str(&json) else {
             return;
@@ -2792,14 +2834,6 @@ pub fn tab_bounds(app: &AppHandle, window: &Window) -> tauri::Result<tauri::Rect
     })
 }
 
-/// `Webview::set_bounds`, which Tauri ignores on Linux (see webkitgtk.rs)
-pub fn set_bounds(webview: &Webview, bounds: tauri::Rect) -> tauri::Result<()> {
-    #[cfg(target_os = "linux")]
-    return crate::webkitgtk::set_bounds(webview, bounds);
-    #[cfg(not(target_os = "linux"))]
-    webview.set_bounds(bounds)
-}
-
 /// Zooms the tab bar, Figma tabs and open prompts to the interface scale,
 /// and fits the tabs under the bar at its new height
 pub fn apply_scale(app: &AppHandle) {
@@ -2827,7 +2861,7 @@ pub fn layout(app: &AppHandle) {
         };
         for webview in window.webviews() {
             if webview.label().starts_with("tab-") {
-                let _ = set_bounds(&webview, bounds);
+                let _ = webview.set_bounds(bounds);
             }
         }
         fit_tab_bar(app, window.label());
@@ -2899,6 +2933,11 @@ pub fn build_window(app: &AppHandle, label: &str, size: LogicalSize<f64>, visibl
     {
         builder = builder.decorations(false);
     }
+    #[cfg(target_os = "linux")]
+    {
+        use tauri_runtime_cef::WebviewWindowBuilderCefExt;
+        builder = builder.initialization_script(crate::cef::SHORTCUTS_JS).browser_runtime_style(crate::cef::STYLE);
+    }
     let window = builder.build()?;
     // The app icon picked in settings, on the taskbar (see app_icon.rs)
     #[cfg(any(windows, target_os = "linux"))]
@@ -2923,12 +2962,6 @@ pub fn build_window(app: &AppHandle, label: &str, size: LogicalSize<f64>, visibl
     if let Some(bar) = app.get_webview(label) {
         bar.set_auto_resize(false)?;
         bar.set_zoom(scale(app))?;
-        #[cfg(target_os = "linux")]
-        {
-            fit_tab_bar(app, label);
-            crate::webkitgtk::add_tab_shortcuts(&bar);
-            crate::webkitgtk::reload_when_terminated(&bar);
-        }
         #[cfg(windows)]
         crate::webview2::add_tab_shortcuts(&bar);
     }

@@ -91,9 +91,7 @@ fn show(app: &AppHandle, tab: u32, left: f64) -> tauri::Result<()> {
     #[cfg(not(windows))]
     let _ = main;
     let window = builder.build()?;
-    // Clicks and hovers go to whatever is under the card. On Linux Tauri
-    // needs the window shown once first (see `webkitgtk::prepare_popup`)
-    #[cfg(not(target_os = "linux"))]
+    // Clicks and hovers go to whatever is under the card
     window.set_ignore_cursor_events(true)?;
     #[cfg(windows)]
     crate::frame::refresh(&window);
@@ -106,8 +104,6 @@ fn show(app: &AppHandle, tab: u32, left: f64) -> tauri::Result<()> {
             }
         })?;
     }
-    #[cfg(target_os = "linux")]
-    crate::webkitgtk::prepare_popup(&window, crate::webkitgtk::Popup::Card);
     Ok(())
 }
 

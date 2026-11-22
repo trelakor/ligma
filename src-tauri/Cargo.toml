@@ -7,22 +7,25 @@ license = "MIT"
 publish = false
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "=3.0.0-alpha.4", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["unstable"] }
+# Tauri 3 runs each platform on the engine picked in main.rs: Chromium
+# (CEF) on Linux, which has no system Chromium webview, and the system
+# webview on macOS and Windows
+tauri = { version = "=3.0.0-alpha.6", features = ["unstable", "image-png"] }
 serde = { version = "1", features = ["derive"] }
 # preserve_order keeps the order of keys in AI tools' MCP settings that
 # src/mcp_clients.rs edits
 serde_json = { version = "1", features = ["preserve_order"] }
-tauri-plugin-opener = "2"
-tauri-plugin-window-state = "2"
+tauri-plugin-opener = "=3.0.0-alpha.3"
+tauri-plugin-window-state = "=3.0.0-alpha.2"
 discord-rich-presence = "1.1"
-tauri-plugin-updater = "2"
-tauri-plugin-clipboard-manager = "2"
+tauri-plugin-updater = "=3.0.0-alpha.3"
+tauri-plugin-clipboard-manager = "=3.0.0-alpha.3"
 # On Windows a figma:// link starts a second Ligma, which hands it to the
 # running one (src/figma_scheme.rs)
-tauri-plugin-single-instance = "2"
+tauri-plugin-single-instance = "=3.0.0-alpha.3"
 # Native save and folder pickers, synchronous as downloads need in
 # src/downloads.rs. Prompts are Ligma's own (src/prompt.rs). On Linux
 # through the desktop's file chooser portal, whose D-Bus calls async-std
@@ -31,7 +34,7 @@ rfd = { version = "0.16", default-features = false, features = ["common-controls
 # The updater's zip, to unpack multi-image exports in src/downloads.rs
 zip = { version = "4", default-features = false, features = ["deflate"] }
 # ligma.log, for problem reports in src/report.rs
-tauri-plugin-log = "2"
+tauri-plugin-log = "=3.0.0-alpha.3"
 log = "0.4"
 # Vectorize in src/vectorize.rs: reading the image and tracing it
 image = { version = "0.25", default-features = false, features = ["png"] }
@@ -46,24 +49,27 @@ base64 = "0.22"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 rmp-serde = "1.3"
 
-# On Linux: the notifications Figma's show as (src/notifications.rs); GTK,
-# WebKitGTK and cairo, the same versions as Tauri's, for placing webviews,
-# the tab shortcuts, tab preview images and split view's clipping in
-# src/webkitgtk.rs; Xlib, loaded at runtime as wry does, for the pointer
-# and the app in front (src/webkitgtk.rs, src/game_mode.rs); libc to trim
+# On Linux: Chromium through CEF (src/cef.rs); the notifications Figma's
+# show as (src/notifications.rs); Xlib, loaded at runtime, for the pointer,
+# the app in front and split view's clipping (src/xlib.rs); libc to trim
 # Ligma's memory for game mode. Remove background, Select object and
 # Upscale run with ONNX Runtime linked in, on the CPU, as on Windows
 [target.'cfg(target_os = "linux")'.dependencies]
+tauri-runtime-cef = { version = "=3.0.0-alpha.7", features = ["unstable"] }
+# The same CEF as the runtime's, for the native window split tabs are
+# clipped through
+cef = { version = "=154.5.0", default-features = false }
 notify-rust = { version = "4", default-features = false, features = ["d"] }
-gtk = "0.18"
-webkit2gtk = { version = "2.0", features = ["v2_40"] }
-cairo-rs = "0.18"
 x11-dl = "2"
 libc = "0.2"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "api-22"] }
 reqwest = { version = "0.13", default-features = false, features = ["native-tls"] }
 sha2 = "0.10"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+
+# The system webview on macOS and Windows
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+tauri-runtime-wry = { version = "=3.0.0-alpha.6", features = ["unstable", "common-controls-v6"] }
 
 # Same versions Tauri's WebView2 backend uses, for the memory APIs and tab
 # shortcuts in src/webview2.rs

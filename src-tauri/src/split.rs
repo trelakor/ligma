@@ -49,6 +49,8 @@ use tauri::{
     Window,
 };
 
+use crate::tabs::EvalThen;
+
 /// In every tab. Ligma marks the tab in the half that isn't focused
 /// (`__ligmaSplit`), which hides its toolbar and image bar; pressing in it
 /// asks Ligma to focus it. Asking is leaving a request for `watch` to take:
@@ -491,7 +493,7 @@ fn clip(id: u32, webview: &Webview, region: Option<Region>) {
     #[cfg(target_os = "macos")]
     crate::wkwebview::clip(webview, region.map(|region| region.rects()));
     #[cfg(target_os = "linux")]
-    crate::webkitgtk::clip(webview, region);
+    crate::cef::clip(webview, region);
 }
 
 /// Halves tab webviews were last placed in, by tab, without uniform
@@ -523,7 +525,7 @@ fn place(id: u32, webview: &Webview, half: Option<Rect>) {
             Err(_) => return,
         },
     };
-    let _ = crate::tabs::set_bounds(webview, bounds);
+    let _ = webview.set_bounds(bounds);
 }
 
 /// Forgets where tab webviews were placed, once they've all been fit to
@@ -558,7 +560,7 @@ pub fn layout(app: &AppHandle, focused: u32, other: u32, other_first: bool, rati
     place(focused, &focused_view, None);
     place(other, &other_view, None);
     let zoom = crate::tabs::scale(app);
-    let _ = focused_view.clone().eval_with_callback(GEOMETRY_JS, move |json| {
+    let _ = focused_view.clone().eval_then(GEOMETRY_JS, move |json| {
         let geometry = serde_json::from_str::<Option<Geometry>>(&json).ok().flatten();
         let Ok(size) = focused_view.size() else {
             return;
@@ -637,7 +639,7 @@ pub fn canvas_on_screen(app: &AppHandle, window: &Window, active: u32) -> Option
     let webview = crate::tabs::scriptable(app, active)?;
     let (tx, rx) = std::sync::mpsc::channel();
     webview
-        .eval_with_callback(GEOMETRY_JS, move |json| {
+        .eval_then(GEOMETRY_JS, move |json| {
             let _ = tx.send(serde_json::from_str::<Option<Geometry>>(&json).ok().flatten());
         })
         .ok()?;
@@ -669,13 +671,13 @@ pub fn show_hint(app: &AppHandle, owner: &Window, rect: Rect) {
                 .resizable(false)
                 .skip_taskbar(true)
                 .shadow(false);
-            // See-through on Windows; macOS needs private API for that, so
-            // there the window is faded instead, as on Linux
-            #[cfg(windows)]
+            // See-through on Windows and Linux; macOS needs private API for
+            // that, so there the window is faded instead
+            #[cfg(not(target_os = "macos"))]
             {
                 builder = builder.transparent(true);
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "macos")]
             {
                 let brand = crate::tabs::theme(app).and_then(|theme| crate::settings::theme_color(&theme, "brand"));
                 builder = builder.background_color(brand.unwrap_or(tauri::window::Color(13, 153, 255, 255)));
@@ -683,12 +685,7 @@ pub fn show_hint(app: &AppHandle, owner: &Window, rect: Rect) {
             let Ok(window) = builder.build() else {
                 return;
             };
-            // On Linux in `prepare_popup`, as Tauri would need the window
-            // shown first
-            #[cfg(not(target_os = "linux"))]
             let _ = window.set_ignore_cursor_events(true);
-            #[cfg(target_os = "linux")]
-            crate::webkitgtk::prepare_popup(&window, crate::webkitgtk::Popup::Hint);
             #[cfg(windows)]
             crate::frame::refresh(&window);
             #[cfg(target_os = "macos")]
@@ -755,7 +752,7 @@ pub fn watch(app: AppHandle) {
                 continue;
             };
             let app = app.clone();
-            let _ = webview.eval_with_callback("window.__ligmaSplitTake?.() ?? null", move |json| {
+            let _ = webview.eval_then("window.__ligmaSplitTake?.() ?? null", move |json| {
                 // Not from inside the webview's own callback
                 let app = app.clone();
                 match json.as_str() {
@@ -786,7 +783,7 @@ fn carry(app: &AppHandle, from: u32) {
     };
     // Through a channel: the page's answer comes on the main thread
     let (tx, rx) = std::sync::mpsc::channel();
-    let _ = source.eval_with_callback("window.__ligmaCarryOut?.() ?? null", move |json| {
+    let _ = source.eval_then("window.__ligmaCarryOut?.() ?? null", move |json| {
         let _ = tx.send(json);
     });
     let Ok(json) = rx.recv_timeout(std::time::Duration::from_secs(2)) else {
@@ -837,7 +834,7 @@ fn carry(app: &AppHandle, from: u32) {
         let (tx, rx) = std::sync::mpsc::channel();
         // Not `?? false`: null is the page's "not yet"
         let script = format!("window.__ligmaCarryEnd ? window.__ligmaCarryEnd({there}) : false");
-        let _ = target.eval_with_callback(script, move |json| {
+        let _ = target.eval_then(script, move |json| {
             let _ = tx.send(json);
         });
         match rx.recv_timeout(std::time::Duration::from_secs(2)).as_deref() {

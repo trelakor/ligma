@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 
 use log::LevelFilter;
 use tauri::plugin::TauriPlugin;
-use tauri::{AppHandle, Manager, Url, Wry};
+use tauri::{AppHandle, Manager, Runtime, Url};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_log::{RotationStrategy, Target, TargetKind, TimezoneStrategy};
 use tauri_plugin_opener::OpenerExt;
@@ -28,7 +28,7 @@ const MAX_URL: usize = 2000;
 /// Where a panic is remembered, set once the app's folders are known
 static CRASH_PATH: OnceLock<PathBuf> = OnceLock::new();
 
-pub fn log_plugin() -> TauriPlugin<Wry> {
+pub fn log_plugin<R: Runtime>() -> TauriPlugin<R> {
     let mut builder = tauri_plugin_log::Builder::new()
         .clear_targets()
         .target(Target::new(TargetKind::LogDir { file_name: Some(LOG_NAME.into()) }))

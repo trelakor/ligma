@@ -1322,9 +1322,8 @@
   const SCALES = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200];
   const macos = navigator.userAgent.includes("Mac");
   document.documentElement.classList.toggle("macos", macos);
-  // Snapshots only exist on macOS and Linux, where a tab's image is taken
-  // as it's hidden
-  $("snapshots-row").hidden = navigator.userAgent.includes("Windows");
+  // Snapshots only exist on macOS
+  $("snapshots-row").hidden = !macos;
   // Removing backgrounds uses macOS's Vision, or on Windows and Linux a
   // model downloaded the first time
   if (!macos) {

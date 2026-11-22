@@ -6096,11 +6096,11 @@ function applyTheme() {
 darkQuery.addEventListener("change", applyTheme);
 
 // Asks Ligma for something it does itself (new_home.rs): through
-// window.open on Windows, and on macOS and Linux as an iframe load, which
-// WebKit reports to on_navigation
+// window.open on Windows and Linux, and on macOS as an iframe load, which
+// WKWebView reports to on_navigation
 function signal(action, params = {}) {
   const url = `https://home.ligma.invalid/${action}?${new URLSearchParams(params)}`;
-  if (/Windows/.test(navigator.userAgent)) return void window.open(url, "_blank");
+  if (!MAC) return void window.open(url, "_blank");
   const frame = document.createElement("iframe");
   frame.style.display = "none";
   frame.src = url;

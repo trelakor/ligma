@@ -108,8 +108,6 @@ pub fn show(app: &AppHandle, tab: u32, items: Vec<Item>, extras: Extras, pick: P
             }
         })?;
     }
-    #[cfg(target_os = "linux")]
-    crate::webkitgtk::prepare_popup(&window, crate::webkitgtk::Popup::Menu);
     let handle = app.clone();
     let menu = window.clone();
     window.on_window_event(move |event| {
@@ -250,8 +248,8 @@ pub fn set_owner(window: &WebviewWindow, owner: &Window) {
             }
         });
     }
-    #[cfg(target_os = "linux")]
-    crate::webkitgtk::set_owner(window, owner);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let _ = (window, owner);
 }
 
 /// Undoes `set_owner`, for a window about to be hidden. On macOS a hidden

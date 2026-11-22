@@ -55,7 +55,7 @@ mod view_state;
 #[cfg(windows)]
 mod webview2;
 #[cfg(target_os = "linux")]
-mod webkitgtk;
+mod cef;
 #[cfg(target_os = "macos")]
 mod web_auth;
 mod whats_new;
@@ -217,29 +217,27 @@ fn shut_down(app: &tauri::AppHandle) {
     figma_scheme::restore();
 }
 
-/// Runs Ligma through XWayland on Wayland, unless `GDK_BACKEND` says
-/// otherwise: Wayland doesn't let apps place their own windows, and the tab
-/// menu, tab previews, prompts and tab dragging all need to. WebKitGTK's
-/// GPU buffers then fail on some drivers (NVIDIA's), leaving pages blank,
-/// so it renders without them. Before GTK starts
+/// The engine Ligma's webviews run on: the system webview on macOS
+/// (WKWebView) and Windows (WebView2), and Chromium through CEF on Linux,
+/// which has no system Chromium webview to borrow. CEF runs under X11
+/// (XWayland on Wayland), as it embeds webviews as X windows
 #[cfg(target_os = "linux")]
-fn pick_display_backend() {
-    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty());
-    if !wayland || std::env::var_os("GDK_BACKEND").is_some() || std::env::var_os("DISPLAY").is_none() {
-        return;
-    }
-    std::env::set_var("GDK_BACKEND", "x11");
-    if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
-        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
-    }
+fn engine() -> tauri_runtime_cef::Cef {
+    tauri_runtime_cef::Cef::default()
 }
 
+#[cfg(not(target_os = "linux"))]
+fn engine() -> tauri_runtime_wry::Wry {
+    tauri_runtime_wry::Wry::default()
+}
+
+#[cfg_attr(target_os = "linux", tauri_runtime_cef::cef_entry_point)]
 fn main() {
-    #[cfg(target_os = "linux")]
-    pick_display_backend();
-    let builder = tauri::Builder::default();
+    let builder = tauri::Builder::default().runtime(engine());
     #[cfg(target_os = "macos")]
-    let builder = builder.menu(build_menu).on_web_content_process_terminate(tabs::on_process_terminated);
+    let builder = builder.menu(build_menu);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let builder = builder.on_web_content_process_terminate(|webview, _| tabs::on_process_terminated(webview));
 
     builder
         // First, so a second launch exits before anything else starts. It
@@ -294,6 +292,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             tabs::tab_bar_ready,
+            tabs::tab_shortcut,
             tabs::select_tab,
             tabs::close_tab,
             tabs::open_new_tab,
