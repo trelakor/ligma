@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use serde_json::{json, Value};
-use tauri::{AppHandle, Url, Webview};
+use tauri::{AppHandle, Manager, Url, Webview};
 use tauri_runtime_cef::{DevToolsProtocol, WebviewCefExt};
 
 /// CEF's lighter style, without Chrome's own shortcuts. Chrome style takes
@@ -31,6 +31,10 @@ pub const SHORTCUT_HOST: &str = "shortcuts.ligma.invalid";
 ///   taken (see `tabs::drag_window`). Double-clicks still go to Tauri
 pub const PAGE_JS: &str = r#"(() => {
   if (window.top !== window) return;
+  // Figma pages see Tauri's IPC too, but may not use it: they signal
+  // through `window.open` instead
+  const ipc = /^https?:$/.test(location.protocol) && location.hostname !== "tauri.localhost" ? null : window.__TAURI_INTERNALS__;
+  const signal = (path) => window.open(`https://shortcuts.ligma.invalid/${path}`, "_blank");
   const SHORTCUTS = { KeyT: "new", KeyW: "close", Tab: "next" };
   let held = false;
   addEventListener("keydown", (e) => {
@@ -44,21 +48,47 @@ pub const PAGE_JS: &str = r#"(() => {
     // which would take every tab with it
     if (action === "close" && (e.repeat || held)) return;
     held = action === "close";
-    // Figma pages see Tauri's IPC too, but may not use it
-    const ipc = /^https?:$/.test(location.protocol) && location.hostname !== "tauri.localhost" ? null : window.__TAURI_INTERNALS__;
     if (ipc) ipc.invoke("tab_shortcut", { action });
-    else window.open(`https://shortcuts.ligma.invalid/${action}`, "_blank");
+    else signal(action);
   }, true);
   addEventListener("keyup", (e) => { if (e.code === "KeyW") held = false; }, true);
+  // Within this of the page's edge, a press resizes the window, if that's
+  // the window's edge too (see `tabs::resize_window`)
+  const EDGE = 5;
+  const edgeAt = (e) =>
+    (e.clientY < EDGE ? "n" : e.clientY >= innerHeight - EDGE ? "s" : "") +
+    (e.clientX < EDGE ? "w" : e.clientX >= innerWidth - EDGE ? "e" : "");
+  const CURSORS = { n: "ns-resize", s: "ns-resize", e: "ew-resize", w: "ew-resize", ne: "nesw-resize", sw: "nesw-resize", nw: "nwse-resize", se: "nwse-resize" };
+  let cursorSet = false;
+  addEventListener("mousemove", (e) => {
+    const edge = e.buttons ? "" : edgeAt(e);
+    if (!edge && !cursorSet) return;
+    document.documentElement.style.setProperty("cursor", edge ? CURSORS[edge] : "", edge ? "important" : "");
+    cursorSet = !!edge;
+  }, true);
   addEventListener("mousedown", (e) => {
-    const ipc = /^https?:$/.test(location.protocol) && location.hostname !== "tauri.localhost" ? null : window.__TAURI_INTERNALS__;
-    if (ipc && e.button === 0 && e.detail === 1 && e.target.hasAttribute?.("data-tauri-drag-region")) ipc.invoke("drag_window");
+    if (e.button !== 0) return;
+    const edge = edgeAt(e);
+    if (edge) {
+      if (ipc) ipc.invoke("resize_window", { edge });
+      else signal(`resize/${edge}`);
+      return;
+    }
+    if (ipc && e.detail === 1 && e.target.hasAttribute?.("data-tauri-drag-region")) ipc.invoke("drag_window");
   }, true);
 })();"#;
 
-/// A shortcut from a Figma page
-pub fn on_signal(app: &AppHandle, url: &Url) {
-    crate::tabs::run_shortcut(app, url.path().trim_start_matches('/'));
+/// A shortcut, or a press on the window's edge, from tab `id`'s Figma page
+pub fn on_signal(app: &AppHandle, id: u32, url: &Url) {
+    let path = url.path().trim_start_matches('/');
+    match path.strip_prefix("resize/") {
+        Some(edge) => {
+            if let Some(webview) = app.get_webview(&crate::tabs::label(id)) {
+                crate::tabs::resize_with_pointer(app, &webview, edge);
+            }
+        }
+        None => crate::tabs::run_shortcut(app, path),
+    }
 }
 
 type Reply = Box<dyn FnOnce(bool, Value) + Send>;

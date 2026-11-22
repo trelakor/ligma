@@ -299,6 +299,7 @@ fn main() {
             tabs::tab_bar_ready,
             tabs::tab_shortcut,
             tabs::drag_window,
+            tabs::resize_window,
             tabs::select_tab,
             tabs::close_tab,
             tabs::open_new_tab,
