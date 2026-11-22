@@ -448,16 +448,7 @@ fn main() {
             Ok(())
         })
         .build(tauri::generate_context!())
-        .unwrap_or_else(|error| {
-            // A second Ligma on Linux, whose links Chromium has handed to the
-            // running one (see `engine`)
-            #[cfg(target_os = "linux")]
-            if std::env::args().skip(1).any(|arg| arg.contains("://")) {
-                log::info!("Another Ligma is running: {error}");
-                std::process::exit(0);
-            }
-            panic!("error while building Ligma: {error}")
-        })
+        .expect("error while building Ligma")
         .run(|app, event| match event {
             RunEvent::Exit => {
                 shut_down(app);
