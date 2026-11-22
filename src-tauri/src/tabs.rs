@@ -699,7 +699,7 @@ const THEME_JS: &str = r#"(() => {
   };
 })()"#;
 
-pub fn label(id: u32) -> String {
+fn label(id: u32) -> String {
     format!("tab-{id}")
 }
 
@@ -1061,7 +1061,7 @@ fn figma_link_later(app: &AppHandle, url: Url) {
 fn on_new_window(app: &AppHandle, id: u32, url: Url) {
     #[cfg(target_os = "linux")]
     if url.host_str() == Some(crate::cef::SHORTCUT_HOST) {
-        crate::cef::on_signal(app, id, &url);
+        crate::cef::on_signal(app, &url);
         return;
     }
     if url.host_str() == Some(crate::plugins::SIGNAL_HOST) {
@@ -1952,7 +1952,7 @@ impl Zone {
 
 /// Where tabs go in `window`, in screen pixels
 fn tabs_on_screen(app: &AppHandle, window: &Window) -> Option<crate::split::Rect> {
-    let origin = crate::tabs::content_origin(&window).ok()?;
+    let origin = crate::tabs::content_origin(window).ok()?;
     let factor = window.scale_factor().ok()?;
     let size = content_size(app, window).ok()?;
     let (left, top) = (origin.x as f64, origin.y as f64 + bar_height(app) * factor);
@@ -2952,6 +2952,10 @@ pub fn build_window(app: &AppHandle, label: &str, size: LogicalSize<f64>, visibl
         builder = builder.initialization_script(crate::cef::PAGE_JS).browser_runtime_style(crate::cef::STYLE);
     }
     let window = builder.build()?;
+    // Moved and resized by the window manager, and the keyboard for its
+    // tabs (see x11_frame.rs)
+    #[cfg(target_os = "linux")]
+    crate::cef::frame(&window.as_ref().window(), true);
     // The app icon picked in settings, on the taskbar (see app_icon.rs)
     #[cfg(any(windows, target_os = "linux"))]
     crate::app_icon::apply_to(&window);
@@ -3197,135 +3201,19 @@ pub async fn update_now(app: AppHandle, webview: Webview) {
     }
 }
 
+/// Where the title bars of a page of Ligma's are, on Linux (see
+/// `cef::PAGE_JS`): rects in device pixels from its top left, each with the
+/// rects of what's on it
+#[tauri::command]
+pub async fn set_title_bars(webview: Webview, bars: Vec<([i32; 4], Vec<[i32; 4]>)>) {
+    #[cfg(target_os = "linux")]
+    crate::cef::set_title_bars(&webview, bars);
+    #[cfg(not(target_os = "linux"))]
+    let _ = (webview, bars);
+}
+
 /// Minimize, maximize and close buttons the tab bar draws where the window
 /// has no native title bar (Windows, Linux)
-/// A press on one of Ligma's own title bars on Linux (see `cef::PAGE_JS`):
-/// moves its window with the pointer while the button is held. Tauri's
-/// window drag can't start there, as CEF's window has taken the press. A
-/// maximized window is restored first, under the pointer. Elsewhere,
-/// Tauri's own drag
-#[tauri::command]
-pub async fn drag_window(app: AppHandle, webview: Webview) {
-    let window = webview.window();
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = app;
-        let _ = window.start_dragging();
-    }
-    #[cfg(target_os = "linux")]
-    std::thread::spawn(move || {
-        let (Ok(start), Ok(origin)) = (app.cursor_position(), window.outer_position()) else {
-            return;
-        };
-        let (mut dx, mut dy) = (start.x - origin.x as f64, start.y - origin.y as f64);
-        let mut last = start;
-        // Once more after the button's let go, for where it ended
-        let mut down = true;
-        while down {
-            std::thread::sleep(Duration::from_millis(8));
-            down = crate::x11::left_button_down();
-            let Ok(at) = app.cursor_position() else {
-                continue;
-            };
-            if at == last {
-                continue;
-            }
-            last = at;
-            if window.is_maximized().unwrap_or(false) {
-                let width = window.inner_size().map_or(1.0, |size| size.width as f64);
-                let fraction = (dx / width).clamp(0.0, 1.0);
-                let _ = window.unmaximize();
-                let restored = window.inner_size().map_or(width, |size| size.width as f64);
-                dx = restored * fraction;
-                dy = dy.min(TAB_BAR_HEIGHT);
-            }
-            let _ = window.set_position(PhysicalPosition::new((at.x - dx).round() as i32, (at.y - dy).round() as i32));
-        }
-    });
-}
-
-/// A press on the edge of one of Ligma's pages on Linux (see
-/// `cef::PAGE_JS`): "n", "se" and so on
-#[tauri::command]
-pub async fn resize_window(app: AppHandle, webview: Webview, edge: String) {
-    resize_with_pointer(&app, &webview, &edge);
-}
-
-/// Resizes `webview`'s window from `edge` of the page with the pointer
-/// while the button is held, for the edges that are the window's own: the
-/// window has no frame, and CEF's window takes the press. Linux only
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn resize_with_pointer(app: &AppHandle, webview: &Webview, edge: &str) {
-    #[cfg(not(target_os = "linux"))]
-    let _ = (app, webview, edge);
-    #[cfg(target_os = "linux")]
-    {
-        let (app, webview, edge) = (app.clone(), webview.clone(), edge.to_owned());
-        std::thread::spawn(move || {
-            let window = webview.window();
-            if !window.is_resizable().unwrap_or(false) || window.is_maximized().unwrap_or(false) {
-                return;
-            }
-            let (Ok(start), Ok(origin), Ok(size), Ok(page)) =
-                (app.cursor_position(), window.outer_position(), window.inner_size(), webview.bounds())
-            else {
-                return;
-            };
-            let factor = window.scale_factor().unwrap_or(1.0);
-            let page_position = page.position.to_physical::<f64>(factor);
-            let page_size = page.size.to_physical::<f64>(factor);
-            // Only the page's edges that are the window's
-            let near = |value: f64, target: f64| (value - target).abs() < 2.0;
-            let north = edge.contains('n') && near(page_position.y, 0.0);
-            let south = edge.contains('s') && near(page_position.y + page_size.height, size.height as f64);
-            let west = edge.contains('w') && near(page_position.x, 0.0);
-            let east = edge.contains('e') && near(page_position.x + page_size.width, size.width as f64);
-            if !(north || south || west || east) {
-                return;
-            }
-            let (min_width, min_height) = (800.0 * factor, 600.0 * factor);
-            let mut last = start;
-            // Once more after the button's let go, for where it ended
-            let mut down = true;
-            while down {
-                std::thread::sleep(Duration::from_millis(8));
-                down = crate::x11::left_button_down();
-                let Ok(at) = app.cursor_position() else {
-                    continue;
-                };
-                if at == last {
-                    continue;
-                }
-                last = at;
-                // The edge follows the pointer, so a press that reaches
-                // here late costs nothing
-                let (left, top) = (origin.x as f64, origin.y as f64);
-                let (right, bottom) = (left + size.width as f64, top + size.height as f64);
-                let (mut x, mut y) = (left, top);
-                let (mut width, mut height) = (size.width as f64, size.height as f64);
-                if east {
-                    width = (at.x - left).max(min_width);
-                }
-                if south {
-                    height = (at.y - top).max(min_height);
-                }
-                if west {
-                    width = (right - at.x).max(min_width);
-                    x = right - width;
-                }
-                if north {
-                    height = (bottom - at.y).max(min_height);
-                    y = bottom - height;
-                }
-                if west || north {
-                    let _ = window.set_position(PhysicalPosition::new(x.round() as i32, y.round() as i32));
-                }
-                let _ = window.set_size(tauri::PhysicalSize::new(width.round() as u32, height.round() as u32));
-            }
-        });
-    }
-}
-
 #[tauri::command]
 pub async fn window_control(webview: Webview, action: String) {
     if !from_tab_bar(&webview) {

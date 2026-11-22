@@ -1,6 +1,6 @@
 //! The X server (Linux only): whether the mouse button is down, for
-//! dragging tabs, the app in front, for game mode, the shape of split tabs,
-//! and which window has the keyboard (see `cef::keep_keyboard_on_pages`).
+//! dragging tabs, the app in front, for game mode, and the shape of split
+//! tabs. The window frame is x11_frame.rs.
 //! Ligma runs under X11, through XWayland on Wayland, as CEF embeds webviews
 //! as X windows (see `engine` in main.rs). There this sees the apps that run
 //! through XWayland too, which is most games
@@ -110,39 +110,6 @@ pub fn shape(window: Window, shape: Option<(Vec<[i32; 4]>, Vec<[i32; 4]>)>) {
         }
         c.flush().ok()
     });
-}
-
-/// The window with the keyboard focus, unless it's none or the root
-pub fn focused() -> Option<Window> {
-    with(|x| {
-        let focus = x.connection.get_input_focus().ok()?.reply().ok()?.focus;
-        (focus > 1 && focus != x.root).then_some(focus)
-    })
-}
-
-/// Gives X window `window` the keyboard focus
-pub fn focus(window: Window) {
-    with(|x| {
-        x.connection.set_input_focus(xproto::InputFocus::PARENT, window, x11rb::CURRENT_TIME).ok()?;
-        x.connection.flush().ok()
-    });
-}
-
-/// `window` and the windows it's in, innermost first, up to the root. None
-/// if it's gone
-pub fn ancestors(window: Window) -> Option<Vec<Window>> {
-    with(|x| {
-        let mut chain = vec![window];
-        let mut current = window;
-        loop {
-            let parent = x.connection.query_tree(current).ok()?.reply().ok()?.parent;
-            if parent == x.root || parent == x11rb::NONE {
-                return Some(chain);
-            }
-            chain.push(parent);
-            current = parent;
-        }
-    })
 }
 
 /// Has the window manager leave `window` alone from when it's next shown

@@ -249,7 +249,7 @@ fn over_tab_bar(app: &AppHandle, main: &Window) -> bool {
         return false;
     }
     let (Ok(at), Ok(origin), Ok(size), Ok(scale)) =
-        (app.cursor_position(), crate::tabs::content_origin(&main), main.inner_size(), main.scale_factor())
+        (app.cursor_position(), crate::tabs::content_origin(main), main.inner_size(), main.scale_factor())
     else {
         return false;
     };

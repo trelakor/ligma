@@ -644,7 +644,7 @@ pub fn canvas_on_screen(app: &AppHandle, window: &Window, active: u32) -> Option
         })
         .ok()?;
     let geometry = rx.recv_timeout(std::time::Duration::from_millis(400)).ok()??;
-    let origin = crate::tabs::content_origin(&window).ok()?;
+    let origin = crate::tabs::content_origin(window).ok()?;
     let factor = window.scale_factor().ok()?;
     let px = factor * crate::tabs::scale(app);
     let top = origin.y as f64 + crate::tabs::bar_height(app) * factor;
