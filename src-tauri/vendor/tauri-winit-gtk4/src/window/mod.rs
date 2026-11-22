@@ -1431,6 +1431,13 @@ impl WindowCommand {
             WindowCommand::SetSurfaceSize { size, scale_factor } => {
                 // On X11, using set_default_size causes the window position to shift downwards
                 if let Some(xwindow) = window.xwindow.lock().unwrap().as_ref() {
+                    // Except a window that can't be resized: GTK holds it to its
+                    // default size, in its size hints, so the window manager would
+                    // keep it there
+                    if !window.gtk_window.is_resizable() {
+                        let (width, height): (i32, i32) = size.to_logical::<i32>(scale_factor).into();
+                        window.gtk_window.set_default_size(width, height);
+                    }
                     let surface_size = size.to_physical::<u32>(scale_factor);
                     xwindow.request_surface_size(surface_size);
                 } else {
