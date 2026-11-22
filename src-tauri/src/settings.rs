@@ -343,9 +343,11 @@ pub fn open_window_at(app: &AppHandle, section: Option<&str>) -> tauri::Result<(
     #[cfg(target_os = "linux")]
     {
         use tauri_runtime_cef::WebviewWindowBuilderCefExt;
-        builder = builder.initialization_script(crate::cef::SHORTCUTS_JS).browser_runtime_style(crate::cef::STYLE);
+        builder = builder.initialization_script(crate::cef::PAGE_JS).browser_runtime_style(crate::cef::STYLE);
     }
     let window = builder.build()?;
+    #[cfg(target_os = "linux")]
+    crate::cef::pass_focus_to_page(&window);
     // The app icon picked in settings, on the taskbar (see app_icon.rs)
     #[cfg(any(windows, target_os = "linux"))]
     crate::app_icon::apply_to(&window);

@@ -924,7 +924,7 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
     #[cfg(target_os = "linux")]
     {
         use tauri_runtime_cef::WebviewBuilderCefExt;
-        builder = builder.initialization_script(crate::cef::SHORTCUTS_JS).browser_runtime_style(crate::cef::STYLE);
+        builder = builder.initialization_script(crate::cef::PAGE_JS).browser_runtime_style(crate::cef::STYLE);
     }
     let background = page_background(app, with_tab(app, id, |tab| tab.kind).unwrap_or("page"));
     let webview = window.add_child(builder.background_color(background).bounds(tab_bounds(app, &window)?))?;
@@ -1234,6 +1234,8 @@ pub fn select(app: &AppHandle, id: u32) -> tauri::Result<()> {
         } else {
             webview.show()?;
             webview.set_focus()?;
+            #[cfg(target_os = "linux")]
+            crate::cef::focus(&webview);
         }
         #[cfg(windows)]
         crate::webview2::on_shown(&webview);
@@ -1861,7 +1863,7 @@ pub fn mouse_down() -> bool {
 
 #[cfg(target_os = "linux")]
 pub fn mouse_down() -> bool {
-    crate::xlib::left_button_down()
+    crate::x11::left_button_down()
 }
 
 /// A window's tab bar, as `follow_cursor` finds it under the cursor
@@ -2372,7 +2374,7 @@ pub fn cycle(app: &AppHandle, offset: isize) -> tauri::Result<()> {
 
 /// Runs tab shortcut `action` ("new", "close", "next" or "previous"), off
 /// the main thread, as opening or waking a tab creates a webview. Linux's
-/// come from pages (see `cef::SHORTCUTS_JS`)
+/// come from pages (see `cef::PAGE_JS`)
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn run_shortcut(app: &AppHandle, action: &str) {
     let action: fn(&AppHandle) -> tauri::Result<()> = match action {
@@ -2936,7 +2938,7 @@ pub fn build_window(app: &AppHandle, label: &str, size: LogicalSize<f64>, visibl
     #[cfg(target_os = "linux")]
     {
         use tauri_runtime_cef::WebviewWindowBuilderCefExt;
-        builder = builder.initialization_script(crate::cef::SHORTCUTS_JS).browser_runtime_style(crate::cef::STYLE);
+        builder = builder.initialization_script(crate::cef::PAGE_JS).browser_runtime_style(crate::cef::STYLE);
     }
     let window = builder.build()?;
     // The app icon picked in settings, on the taskbar (see app_icon.rs)
@@ -2989,6 +2991,14 @@ pub fn build_window(app: &AppHandle, label: &str, size: LogicalSize<f64>, visibl
             };
             if changed {
                 sync_theme(&handle);
+            }
+            // The keyboard goes to the active tab's page (see `cef::focus`)
+            #[cfg(target_os = "linux")]
+            {
+                let active = handle.state::<Tabs>().inner().0.lock().unwrap().active_in(&label);
+                if let Some(webview) = handle.get_webview(&self::label(active)) {
+                    crate::cef::focus(&webview);
+                }
             }
         }
         WindowEvent::Destroyed => forget_window(&handle, &label),
@@ -3178,6 +3188,48 @@ pub async fn update_now(app: AppHandle, webview: Webview) {
 
 /// Minimize, maximize and close buttons the tab bar draws where the window
 /// has no native title bar (Windows, Linux)
+/// A press on one of Ligma's own title bars on Linux (see `cef::PAGE_JS`):
+/// moves its window with the pointer while the button is held. Tauri's
+/// window drag can't start there, as CEF's window has taken the press. A
+/// maximized window is restored first, under the pointer. Elsewhere,
+/// Tauri's own drag
+#[tauri::command]
+pub async fn drag_window(app: AppHandle, webview: Webview) {
+    let window = webview.window();
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = app;
+        let _ = window.start_dragging();
+    }
+    #[cfg(target_os = "linux")]
+    std::thread::spawn(move || {
+        let (Ok(start), Ok(origin)) = (app.cursor_position(), window.outer_position()) else {
+            return;
+        };
+        let (mut dx, mut dy) = (start.x - origin.x as f64, start.y - origin.y as f64);
+        let mut last = start;
+        while crate::x11::left_button_down() {
+            std::thread::sleep(Duration::from_millis(8));
+            let Ok(at) = app.cursor_position() else {
+                continue;
+            };
+            if at == last {
+                continue;
+            }
+            last = at;
+            if window.is_maximized().unwrap_or(false) {
+                let width = window.inner_size().map_or(1.0, |size| size.width as f64);
+                let fraction = (dx / width).clamp(0.0, 1.0);
+                let _ = window.unmaximize();
+                let restored = window.inner_size().map_or(width, |size| size.width as f64);
+                dx = restored * fraction;
+                dy = dy.min(TAB_BAR_HEIGHT);
+            }
+            let _ = window.set_position(PhysicalPosition::new((at.x - dx).round() as i32, (at.y - dy).round() as i32));
+        }
+    });
+}
+
 #[tauri::command]
 pub async fn window_control(webview: Webview, action: String) {
     if !from_tab_bar(&webview) {

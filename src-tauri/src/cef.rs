@@ -18,12 +18,18 @@ pub const STYLE: tauri_runtime_cef::RuntimeStyle = tauri_runtime_cef::RuntimeSty
 /// Where Figma pages send the tab shortcuts, as they have no IPC
 pub const SHORTCUT_HOST: &str = "shortcuts.ligma.invalid";
 
-/// The tab shortcuts macOS has in its menu bar, as on Windows: `Ctrl+T` new
-/// tab, `Ctrl+W` close tab (or the settings window, when that has focus),
-/// `Ctrl+Tab` / `Ctrl+Shift+Tab` switch tabs. Taken before the page sees
-/// them, by the key's position so any layout works. Ligma's own pages ask
-/// through IPC, Figma pages through `window.open` (see `on_signal`)
-pub const SHORTCUTS_JS: &str = r#"(() => {
+/// What Ligma's pages and Figma's need on Linux:
+///
+/// - The tab shortcuts macOS has in its menu bar, as on Windows: `Ctrl+T`
+///   new tab, `Ctrl+W` close tab (or the settings window, when that has
+///   focus), `Ctrl+Tab` / `Ctrl+Shift+Tab` switch tabs. Taken before the
+///   page sees them, by the key's position so any layout works. Ligma's own
+///   pages ask through IPC, Figma pages through `window.open` (see
+///   `on_signal`)
+/// - Moving the window by its `data-tauri-drag-region`s, Ligma's own title
+///   bars, as Tauri's window drag can't start from a press CEF's window has
+///   taken (see `tabs::drag_window`). Double-clicks still go to Tauri
+pub const PAGE_JS: &str = r#"(() => {
   if (window.top !== window) return;
   const SHORTCUTS = { KeyT: "new", KeyW: "close", Tab: "next" };
   let held = false;
@@ -44,6 +50,10 @@ pub const SHORTCUTS_JS: &str = r#"(() => {
     else window.open(`https://shortcuts.ligma.invalid/${action}`, "_blank");
   }, true);
   addEventListener("keyup", (e) => { if (e.code === "KeyW") held = false; }, true);
+  addEventListener("mousedown", (e) => {
+    const ipc = /^https?:$/.test(location.protocol) && location.hostname !== "tauri.localhost" ? null : window.__TAURI_INTERNALS__;
+    if (ipc && e.button === 0 && e.detail === 1 && e.target.hasAttribute?.("data-tauri-drag-region")) ipc.invoke("drag_window");
+  }, true);
 })();"#;
 
 /// A shortcut from a Figma page
@@ -128,9 +138,9 @@ pub fn clip(webview: &Webview, region: Option<crate::split::Region>) {
         let Some(host) = cef.browser().host() else {
             return;
         };
-        let window = host.window_handle() as std::ffi::c_ulong;
+        let window = host.window_handle() as crate::x11::Window;
         if window != 0 {
-            crate::xlib::shape(window, region.as_ref().map(rects));
+            crate::x11::shape(window, region.as_ref().map(rects));
         }
     });
 }
@@ -155,4 +165,91 @@ fn rects(region: &crate::split::Region) -> (Vec<[i32; 4]>, Vec<[i32; 4]>) {
         rects
     }
     (region.add.iter().flat_map(rows).collect(), region.cut.iter().flat_map(rows).collect())
+}
+
+/// The windows CEF draws Ligma's pages in, with when each was last chosen
+/// to have the keyboard (see `keep_keyboard_on_pages`)
+static PAGES: Mutex<Vec<(crate::x11::Window, u64)>> = Mutex::new(Vec::new());
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_micros() as u64)
+}
+
+/// Gives `webview` the keyboard, now and whenever its window gets it next:
+/// a tab once it's selected, and the pages of Settings, prompts, the tab
+/// menu and the emoji picker
+pub fn focus(webview: &Webview) {
+    let _ = webview.with_cef_webview(|cef| {
+        use cef::{ImplBrowser, ImplBrowserHost};
+        let Some(host) = cef.browser().host() else {
+            return;
+        };
+        host.set_focus(1);
+        let page = host.window_handle() as crate::x11::Window;
+        if page == 0 {
+            return;
+        }
+        {
+            let mut pages = PAGES.lock().unwrap();
+            pages.retain(|(window, _)| *window != page);
+            pages.push((page, now()));
+        }
+        crate::x11::focus(page);
+    });
+}
+
+/// A small window's page has the keyboard (see `focus`)
+pub fn pass_focus_to_page(window: &tauri::WebviewWindow) {
+    focus(window.as_ref());
+}
+
+/// Keeps the keyboard on Ligma's pages. X gives it to the window, which GTK
+/// passes to a focus window of its own on every click, while CEF draws each
+/// page in a child window, which never sees a key unless the X focus is
+/// there. So whenever the keyboard is in one of Ligma's windows but not in
+/// a page, it goes to the page of that window last chosen (`focus`), or
+/// last clicked into, like the other half of a split. Checked every few
+/// milliseconds, as GTK moves it without a sign Ligma could catch
+pub fn keep_keyboard_on_pages() {
+    std::thread::spawn(|| loop {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let Some(focused) = crate::x11::focused() else {
+            continue;
+        };
+        let Some(inside) = crate::x11::ancestors(focused) else {
+            continue;
+        };
+        let pages: Vec<(crate::x11::Window, u64)> = PAGES.lock().unwrap().clone();
+        let mut gone = Vec::new();
+        let mut best: Option<(crate::x11::Window, u64)> = None;
+        let mut in_page = None;
+        for (page, chosen) in pages {
+            let Some(around) = crate::x11::ancestors(page) else {
+                gone.push(page);
+                continue;
+            };
+            if inside.contains(&page) {
+                in_page = Some(page);
+                break;
+            }
+            // In the same window: they share a window short of the root
+            let same_window = around.iter().any(|window| inside.contains(window));
+            if same_window && best.is_none_or(|(_, latest)| chosen > latest) {
+                best = Some((page, chosen));
+            }
+        }
+        let mut list = PAGES.lock().unwrap();
+        list.retain(|(window, _)| !gone.contains(window));
+        if let Some(page) = in_page {
+            // Clicked into, or chosen: this one has it from now on
+            if let Some(entry) = list.iter_mut().find(|(window, _)| *window == page) {
+                entry.1 = now();
+            }
+            continue;
+        }
+        drop(list);
+        if let Some((page, _)) = best {
+            crate::x11::focus(page);
+        }
+    });
 }

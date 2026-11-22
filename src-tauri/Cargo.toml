@@ -60,7 +60,8 @@ tauri-runtime-cef = { version = "=3.0.0-alpha.7", features = ["unstable"] }
 # clipped through
 cef = { version = "=154.5.0", default-features = false }
 notify-rust = { version = "4", default-features = false, features = ["d"] }
-x11-dl = "2"
+# The X server, the same version as the windowing library's (src/x11.rs)
+x11rb = { version = "0.13", features = ["xfixes", "shape"] }
 libc = "0.2"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "api-22"] }
 reqwest = { version = "0.13", default-features = false, features = ["native-tls"] }

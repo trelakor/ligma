@@ -62,7 +62,7 @@ mod whats_new;
 #[cfg(target_os = "macos")]
 mod wkwebview;
 #[cfg(target_os = "linux")]
-mod xlib;
+mod x11;
 
 use std::process::Child;
 use std::sync::Mutex;
@@ -298,6 +298,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             tabs::tab_bar_ready,
             tabs::tab_shortcut,
+            tabs::drag_window,
             tabs::select_tab,
             tabs::close_tab,
             tabs::open_new_tab,
@@ -360,7 +361,10 @@ fn main() {
                 figma_scheme::claim_if_free();
             }
             #[cfg(target_os = "linux")]
-            desktop_entry::register(app.handle());
+            {
+                desktop_entry::register(app.handle());
+                cef::keep_keyboard_on_pages();
+            }
             // Before settings::load writes the settings file on first launch
             whats_new::init(app.handle());
             let settings = settings::load(app.handle());

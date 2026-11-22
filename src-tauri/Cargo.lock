@@ -3286,7 +3286,7 @@ dependencies = [
  "windows",
  "windows-core",
  "windows-registry",
- "x11-dl",
+ "x11rb",
  "zip",
 ]
 

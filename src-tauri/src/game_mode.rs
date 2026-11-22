@@ -290,7 +290,7 @@ mod platform {
 
     /// The window in front, from the X server (see xlib.rs)
     pub(super) fn front(_: &tauri::AppHandle) -> Option<super::Front> {
-        let pid = crate::xlib::front_pid()?;
+        let pid = crate::x11::front_pid()?;
         Some(super::Front { pid, exe: exe_path(pid), game: started_by_steam(pid) })
     }
 
