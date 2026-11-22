@@ -139,3 +139,9 @@ lto = "thin"
 opt-level = "s"
 panic = "abort"
 strip = true
+
+# Tauri's CEF runtime and its GTK 4 windowing, with Linux fixes not yet in a
+# release (see vendor/README.md)
+[patch.crates-io]
+tauri-runtime-cef = { path = "vendor/tauri-runtime-cef" }
+tauri-winit-gtk4 = { path = "vendor/tauri-winit-gtk4" }
