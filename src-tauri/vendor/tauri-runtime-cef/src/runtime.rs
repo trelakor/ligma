@@ -3514,6 +3514,14 @@ impl<T: UserEvent> CefRuntime<T> {
       std::ptr::null_mut(),
     ) != 1
     {
+      // An early exit rather than a failure: another instance of the app holds the
+      // profile, and CEF handed it this launch's command line (its deep links arrive
+      // there through `on_already_running_app_relaunch`). This process is done, as
+      // cefclient's is when `CefInitialize` returns false
+      let notified = cef::sys::cef_resultcode_t::CEF_RESULT_CODE_NORMAL_EXIT_PROCESS_NOTIFIED;
+      if cef::get_exit_code() == notified as i32 {
+        std::process::exit(0);
+      }
       return Err(Error::WebviewRuntimeNotInstalled);
     }
 
