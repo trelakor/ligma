@@ -143,6 +143,8 @@ fn show(app: &AppHandle, tab: u32, left: f64, current: String) -> tauri::Result<
             }
         })?;
     }
+    #[cfg(target_os = "linux")]
+    crate::webkitgtk::prepare_popup(&window, crate::webkitgtk::Popup::Menu);
     let handle = app.clone();
     let picker = window.clone();
     window.on_window_event(move |event| {

@@ -469,8 +469,8 @@ fn regions(size: (f64, f64), geometry: Option<Geometry>, zoom: f64, ratio: f64, 
 /// repaints the page
 static APPLIED: Mutex<Option<HashMap<u32, Option<Region>>>> = Mutex::new(None);
 
-/// Clips tab `id`'s `webview` to `region`, or unclips it. On Windows with
-/// its rounded corners; on macOS square
+/// Clips tab `id`'s `webview` to `region`, or unclips it. On Windows and
+/// Linux with its rounded corners; on macOS square
 fn clip(id: u32, webview: &Webview, region: Option<Region>) {
     {
         let mut applied = APPLIED.lock().unwrap();
@@ -490,8 +490,8 @@ fn clip(id: u32, webview: &Webview, region: Option<Region>) {
     }
     #[cfg(target_os = "macos")]
     crate::wkwebview::clip(webview, region.map(|region| region.rects()));
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let _ = (webview, region);
+    #[cfg(target_os = "linux")]
+    crate::webkitgtk::clip(webview, region);
 }
 
 /// Halves tab webviews were last placed in, by tab, without uniform
@@ -670,7 +670,7 @@ pub fn show_hint(app: &AppHandle, owner: &Window, rect: Rect) {
                 .skip_taskbar(true)
                 .shadow(false);
             // See-through on Windows; macOS needs private API for that, so
-            // there the window is faded instead
+            // there the window is faded instead, as on Linux
             #[cfg(windows)]
             {
                 builder = builder.transparent(true);
@@ -683,7 +683,12 @@ pub fn show_hint(app: &AppHandle, owner: &Window, rect: Rect) {
             let Ok(window) = builder.build() else {
                 return;
             };
+            // On Linux in `prepare_popup`, as Tauri would need the window
+            // shown first
+            #[cfg(not(target_os = "linux"))]
             let _ = window.set_ignore_cursor_events(true);
+            #[cfg(target_os = "linux")]
+            crate::webkitgtk::prepare_popup(&window, crate::webkitgtk::Popup::Hint);
             #[cfg(windows)]
             crate::frame::refresh(&window);
             #[cfg(target_os = "macos")]

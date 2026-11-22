@@ -342,7 +342,7 @@ pub fn open_window_at(app: &AppHandle, section: Option<&str>) -> tauri::Result<(
     }
     let window = builder.build()?;
     // The app icon picked in settings, on the taskbar (see app_icon.rs)
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     crate::app_icon::apply_to(&window);
     // The size it was built with, and no accent-colored border
     #[cfg(windows)]
@@ -365,8 +365,13 @@ pub fn open_window_at(app: &AppHandle, section: Option<&str>) -> tauri::Result<(
             }
         })?;
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let _ = window;
+    #[cfg(target_os = "linux")]
+    {
+        let _ = window;
+        if let Some(webview) = app.get_webview(WINDOW) {
+            crate::webkitgtk::add_tab_shortcuts(&webview);
+        }
+    }
     Ok(())
 }
 

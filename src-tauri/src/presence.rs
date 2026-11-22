@@ -378,6 +378,10 @@ fn register_launch(_app: &AppHandle) {
             .create(format!(r"{key}\shell\open\command"))
             .and_then(|key| key.set_string("", format!("\"{exe}\"")));
     }
+    // A `discord-<id>://` handler, as Discord's RPC library registers on
+    // Linux (see desktop_entry.rs)
+    #[cfg(target_os = "linux")]
+    crate::desktop_entry::register_discord(CLIENT_ID);
     // Discord reads the command from its games folder, if it's installed
     #[cfg(target_os = "macos")]
     {

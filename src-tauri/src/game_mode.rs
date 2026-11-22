@@ -7,7 +7,8 @@
 //! (Steam, Epic, GOG and others), or on Windows when it runs in exclusive
 //! full screen or Windows knows it as a game (`GameConfigStore`, the list
 //! Windows' own Game Mode goes by), or on macOS when its bundle's category
-//! is a game one (what macOS' own Game Mode goes by). Game mode lasts while
+//! is a game one (what macOS' own Game Mode goes by), or on Linux when Steam
+//! started it. Game mode lasts while
 //! that game runs and Ligma isn't in front, so switching to another app
 //! mid-game doesn't wake anything. A tab with work that leaving would lose,
 //! or that's offline, stays loaded (see `tabs::sleep_all`)
@@ -29,8 +30,9 @@ const RETRY_EVERY: u32 = 5;
 
 /// Parts of a path, lowercase, that put an executable in a game library,
 /// and parts that make it the library's launcher instead
-const LIBRARIES: [&str; 8] = [
+const LIBRARIES: [&str; 9] = [
     "/steamapps/common/",
+    "/games/heroic/",
     "/epic games/",
     "/gog galaxy/games/",
     "/gog games/",
@@ -282,21 +284,39 @@ mod platform {
     }
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "linux")]
 mod platform {
     use std::path::{Path, PathBuf};
 
+    /// The window in front, from the X server (see xlib.rs)
     pub(super) fn front(_: &tauri::AppHandle) -> Option<super::Front> {
-        None
+        let pid = crate::xlib::front_pid()?;
+        Some(super::Front { pid, exe: exe_path(pid), game: started_by_steam(pid) })
     }
 
-    pub(super) fn exe_path(_: u32) -> Option<PathBuf> {
-        None
+    /// Steam starts its games, through Proton too, with `SteamGameId` set
+    fn started_by_steam(pid: u32) -> bool {
+        let Ok(environment) = std::fs::read(format!("/proc/{pid}/environ")) else {
+            return false;
+        };
+        environment.split(|&byte| byte == 0).any(|variable| {
+            variable.strip_prefix(b"SteamGameId=").is_some_and(|id| !id.is_empty() && id != b"0")
+        })
     }
 
+    pub(super) fn exe_path(pid: u32) -> Option<PathBuf> {
+        std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+    }
+
+    /// Linux has no list of games besides the libraries
     pub(super) fn known_game(_: &Path) -> bool {
         false
     }
 
-    pub(super) fn trim() {}
+    /// Gives back the memory Ligma's own process isn't using
+    pub(super) fn trim() {
+        unsafe {
+            libc::malloc_trim(0);
+        }
+    }
 }

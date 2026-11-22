@@ -1,4 +1,5 @@
-# Builds Ligma for macOS (universal) and Windows and publishes a GitHub
+# Builds Ligma for macOS (universal), Windows and Linux (an AppImage, a .deb
+# and an .rpm, for x86_64) and publishes a GitHub
 # release named after the version in src-tauri/tauri.conf.json.
 # Run it by pushing a tag like v0.1.0, or manually from the Actions tab.
 # The TAURI_SIGNING_PRIVATE_KEY secret signs the update packages, and the
@@ -56,6 +57,11 @@ jobs:
           - platform: windows-latest
             args: ""
             rust-targets: ""
+          # The oldest Ubuntu GitHub runs, so the AppImage and packages run
+          # on the oldest glibc
+          - platform: ubuntu-22.04
+            args: --bundles appimage,deb,rpm
+            rust-targets: ""
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
@@ -64,6 +70,12 @@ jobs:
         with:
           node-version: lts/*
           cache: npm
+
+      # WebKitGTK and GTK for Tauri, and patchelf for the AppImage
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev patchelf
 
       - uses: dtolnay/rust-toolchain@stable
         with:

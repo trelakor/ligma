@@ -230,15 +230,15 @@ const PAGE_JS: &str = r##"(() => {
   };
 
   // Asks Ligma for the menu (see `on_signal`): through `window.open` on
-  // Windows, and on macOS as an iframe load, which WKWebView reports to
-  // `on_navigation`. Copy then reads the fill at `index`
+  // Windows, and on macOS and Linux as an iframe load, which WebKit reports
+  // to `on_navigation`. Copy then reads the fill at `index`
   let menuPaint;
   const openMenu = (at) => {
     menuPaint = at;
     const value = copied();
     const params = { copied: value ? 1 : 0, armed: value?.armed ? 1 : 0, open: adjustments() ? 1 : 0 };
     const url = `https://adjustments.ligma.invalid/menu?${new URLSearchParams(params)}`;
-    if (MAC) {
+    if (!navigator.userAgent.includes("Windows")) {
       const frame = document.createElement("iframe");
       frame.style.display = "none";
       frame.src = url;

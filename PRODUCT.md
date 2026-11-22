@@ -8,11 +8,11 @@ web
 
 ## Users
 
-People who use Figma all day on macOS or Windows and want a desktop app lighter than the official one. They're designers, so they judge a site by its craft. (Inferred from README.md "Who it's for"; not separately confirmed.)
+People who use Figma all day on macOS, Windows or Linux and want a desktop app lighter than the official one. They're designers, so they judge a site by its craft. (Inferred from README.md "Who it's for"; not separately confirmed.)
 
 ## Product Purpose
 
-Ligma is a desktop app for Figma, about 4 MB. It opens figma.com in the system webview (WebView2 on Windows, WKWebView on macOS) instead of bundling a browser engine. It adds what the web version lacks: tabs like the desktop app, Google sign-in, low memory use, color themes, plugins in the left sidebar, development plugins, Discord Rich Presence, local fonts and automatic updates. The landing page succeeds when a visitor downloads it.
+Ligma is a desktop app for Figma, about 4 MB. It opens figma.com in the system webview (WebView2 on Windows, WKWebView on macOS, WebKitGTK on Linux) instead of bundling a browser engine. It adds what the web version lacks: tabs like the desktop app, Google sign-in, low memory use, color themes, plugins in the left sidebar, development plugins, Discord Rich Presence, local fonts and automatic updates. The landing page succeeds when a visitor downloads it.
 
 ## Positioning
 
@@ -20,7 +20,7 @@ It's the same Figma in a much smaller shell: 16 MB installed on macOS against 30
 
 ## Capabilities and Constraints
 
-- Builds aren't signed yet. macOS needs the quarantine flag removed (or Open Anyway). Windows may show SmartScreen.
+- Builds aren't signed yet. macOS needs the quarantine flag removed (or Open Anyway). Windows may show SmartScreen. Linux runs x86_64 only, as an AppImage, .deb or .rpm.
 - Themes: Figma, Grove, Lagoon, Ocean, Midnight, Iris, Rose, Ember and Amber, each with a light and a dark variant (dist/themes.js is the source of truth). They recolor Figma's interface, never your designs.
 - Not affiliated with Figma or Discord. MIT licensed.
 

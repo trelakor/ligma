@@ -5,14 +5,15 @@
 //! Hidden tabs are wound down to save memory, since every loaded Figma file
 //! keeps its whole editor in RAM. On hide (Windows) WebView2 is asked to trim
 //! memory. After `SUSPEND_AFTER` the page is frozen (on macOS that saves
-//! CPU, not memory). After the
+//! CPU, not memory; WebKitGTK has no way to freeze a page, and like WebKit
+//! on macOS throttles hidden ones itself). After the
 //! user's `sleepTabsAfterMinutes` the webview is closed ("asleep") and
 //! reloads from its last URL when selected. Only the user's
 //! `maxHiddenTabsLoaded` most recently hidden tabs stay loaded, Home counting
-//! as the oldest; the rest go to sleep right away. On macOS, which has no trimming, tabs go to
+//! as the oldest; the rest go to sleep right away. On macOS and Linux, which have no trimming, tabs go to
 //! sleep sooner while the system is short of memory.
 //! Freezing and closing only happen when `CAN_REST_JS` says no work would be
-//! lost. With `reloadSnapshots` on macOS, a tab's last image is kept when
+//! lost. With `reloadSnapshots` on macOS and Linux, a tab's last image is kept when
 //! it's hidden and shown in its place while it reloads after sleep, until
 //! `READY_JS` says Figma has drawn the file. With `tabPreviews` the image
 //! is kept too, for the card hovering a tab shows (see preview.rs)
@@ -93,9 +94,10 @@ const TITLE_EMOJI_JS: &str = r#"(() => {
 /// Figma's "Open in new tab" makes a `target="_blank"` link and clicks it
 /// from script, which WKWebView drops without asking `on_new_window`. Send
 /// those links to `on_navigation` instead, as a hidden iframe load of
-/// `NEW_TAB_HOST`, which macOS reports there. `NEW_WINDOW_JS` opens tabs
-/// the same way, through `__ligmaOpenTab`
-#[cfg(target_os = "macos")]
+/// `NEW_TAB_HOST`, which macOS and Linux report there. `NEW_WINDOW_JS`
+/// opens tabs the same way, through `__ligmaOpenTab`. WebKitGTK blocks
+/// windows opened from script without a click, as WKWebView drops them
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const NEW_TAB_JS: &str = r#"(() => {
   const openTab = (url) => {
     const frame = document.createElement("iframe");
@@ -175,7 +177,7 @@ const NEW_WINDOW_JS: &str = r#"(() => {
     return open.call(this, url, target, ...rest) ?? standIn();
   };
 })();"#;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const NEW_TAB_HOST: &str = "open.ligma.invalid";
 
 /// Takes "Back to files" and "Open in desktop app" out of the main menu (the
@@ -318,9 +320,10 @@ const CAN_REST_JS: &str = "(window.__ligmaCanRest?.() ?? false) && !window.__lig
 #[cfg(any(windows, target_os = "macos"))]
 const SUSPEND_AFTER: Duration = Duration::from_secs(5 * 60);
 
-/// Longest a tab stays hidden before it's put to sleep while macOS warns of
-/// memory pressure. Under critical pressure every hidden tab sleeps at once
-#[cfg(target_os = "macos")]
+/// Longest a tab stays hidden before it's put to sleep while macOS or Linux
+/// warns of memory pressure. Under critical pressure every hidden tab sleeps
+/// at once
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const PRESSURE_SLEEP_AFTER: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Serialize)]
@@ -711,9 +714,9 @@ pub fn is_figma(url: &Url) -> bool {
 }
 
 /// Content Figma serves from its own domains inside its pages, like the
-/// `*.figma.site` previews of Make and Sites. On macOS `on_navigation` also
-/// sees iframe loads, so these must stay in the page rather than go to the
-/// browser
+/// `*.figma.site` previews of Make and Sites. On macOS and Linux
+/// `on_navigation` also sees iframe loads, so these must stay in the page
+/// rather than go to the browser
 fn is_figma_content(url: &Url) -> bool {
     url.scheme() == "https"
         && url
@@ -879,6 +882,10 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
             .initialization_script(LOCAL_NETWORK_ACCESS_JS)
             .initialization_script(TITLE_EMOJI_JS);
     }
+    #[cfg(target_os = "linux")]
+    {
+        builder = builder.initialization_script(NEW_TAB_JS);
+    }
     let background = page_background(app, with_tab(app, id, |tab| tab.kind).unwrap_or("page"));
     let webview = window.add_child(
         builder.background_color(background),
@@ -890,7 +897,7 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
     #[cfg(target_os = "linux")]
     {
         set_bounds(&webview, tab_bounds(app, &window)?)?;
-        crate::webkitgtk::allow_resizing(&webview)?;
+        crate::webkitgtk::prepare_tab(&webview)?;
     }
     webview.set_zoom(scale(app))?;
     #[cfg(target_os = "macos")]
@@ -913,6 +920,19 @@ fn open_later(app: &AppHandle, url: Url) {
     });
 }
 
+/// Tab `webview`'s page is about to show `url`, which isn't Figma's: opens
+/// it in the browser instead and says so. Linux only, where `on_navigation`
+/// lets those through, not knowing a page from an iframe (see
+/// `webkitgtk::prepare_tab`)
+#[cfg(target_os = "linux")]
+pub fn leaves_figma(app: &AppHandle, url: &Url) -> bool {
+    if !matches!(url.scheme(), "http" | "https") || is_figma(url) || is_figma_content(url) {
+        return false;
+    }
+    open_in_browser(app, url);
+    true
+}
+
 fn open_in_browser(app: &AppHandle, url: &Url) {
     let _ = app.opener().open_url(url.as_str(), None::<&str>);
 }
@@ -931,7 +951,7 @@ pub fn set_home_url(app: &AppHandle, url: Url) {
 }
 
 fn on_navigation(app: &AppHandle, id: u32, url: &Url) -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     if url.host_str() == Some(NEW_TAB_HOST) {
         let target = url.query_pairs().find(|(key, _)| key == "url");
         if let Some(Ok(target)) = target.map(|(_, target)| Url::parse(&target)) {
@@ -980,6 +1000,13 @@ fn on_navigation(app: &AppHandle, id: u32, url: &Url) -> bool {
         _ => return true,
     }
     if is_figma_content(url) {
+        return true;
+    }
+    // WebKitGTK reports iframe loads here too, like Figma's ad trackers on
+    // its sign-in page, and can't say which ones are. They load in place, and
+    // `leaves_figma` sends the page itself to the browser once WebKit knows
+    #[cfg(target_os = "linux")]
+    if !is_figma(url) {
         return true;
     }
     if !is_figma(url) {
@@ -1206,7 +1233,7 @@ pub fn select(app: &AppHandle, id: u32) -> tauri::Result<()> {
         if let Some(webview) = app.get_webview(&label(previous)) {
             // WebView2 can't be relied on to capture a webview it's hiding;
             // on Windows the tab bar has `capture_active` take it beforehand
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             capture(app, previous, &webview);
             webview.hide()?;
             #[cfg(windows)]
@@ -1404,8 +1431,8 @@ fn capture(app: &AppHandle, id: u32, webview: &Webview) {
     });
     #[cfg(windows)]
     crate::webview2::capture(webview, keep);
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let _ = (webview, keep);
+    #[cfg(target_os = "linux")]
+    crate::webkitgtk::capture(webview, keep);
 }
 
 /// Finds the open canvas in a Figma editor, as `[left, top, width, height]`
@@ -1815,9 +1842,9 @@ pub fn mouse_down() -> bool {
     buttons & 1 != 0
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+#[cfg(target_os = "linux")]
 pub fn mouse_down() -> bool {
-    false
+    crate::xlib::left_button_down()
 }
 
 /// A window's tab bar, as `follow_cursor` finds it under the cursor
@@ -2054,8 +2081,9 @@ fn reload(app: &AppHandle, id: u32) {
 /// over its memory limit. Tauri's own handler reloads right inside WebKit's
 /// callback, which throws and aborts Ligma when the tab is frozen. Here a
 /// hidden tab is put to sleep, so it loads afresh when selected, and the
-/// rest reload. Off the main thread, so it all runs after the callback
-#[cfg(target_os = "macos")]
+/// rest reload. Off the main thread, so it all runs after the callback.
+/// On Linux from `webkitgtk::reload_when_terminated`
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn on_process_terminated(webview: &Webview) {
     let app = webview.app_handle().clone();
     let name = webview.label().to_string();
@@ -2462,7 +2490,7 @@ enum Rest {
 /// macOS while memory is short, but a user who turned sleeping off still
 /// never gets tabs closed
 fn sleep_after(setting: Option<Duration>) -> Option<Duration> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use crate::pressure::Pressure;
         match crate::pressure::current() {
@@ -2537,9 +2565,9 @@ pub fn rest_idle(app: &AppHandle) {
 /// True while macOS reports memory pressure, when `rest_idle` should run
 /// more often than usual
 pub fn under_pressure() -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     return crate::pressure::current() != crate::pressure::Pressure::Normal;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     false
 }
 
@@ -2873,7 +2901,7 @@ pub fn build_window(app: &AppHandle, label: &str, size: LogicalSize<f64>, visibl
     }
     let window = builder.build()?;
     // The app icon picked in settings, on the taskbar (see app_icon.rs)
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     crate::app_icon::apply_to(&window);
     // Built hidden, it would keep a title bar's worth of frame until shown
     // (see frame.rs)
@@ -2896,7 +2924,11 @@ pub fn build_window(app: &AppHandle, label: &str, size: LogicalSize<f64>, visibl
         bar.set_auto_resize(false)?;
         bar.set_zoom(scale(app))?;
         #[cfg(target_os = "linux")]
-        fit_tab_bar(app, label);
+        {
+            fit_tab_bar(app, label);
+            crate::webkitgtk::add_tab_shortcuts(&bar);
+            crate::webkitgtk::reload_when_terminated(&bar);
+        }
         #[cfg(windows)]
         crate::webview2::add_tab_shortcuts(&bar);
     }

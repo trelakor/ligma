@@ -198,8 +198,16 @@ fn system() -> String {
             .unwrap_or_default();
         format!("macOS {version} {arch}")
     }
+    // The distribution's name and version, like "Fedora Linux 44 (KDE
+    // Plasma Desktop Edition)", from os-release
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        format!("{} {arch}", std::env::consts::OS)
+        let release = std::fs::read_to_string("/etc/os-release").or_else(|_| std::fs::read_to_string("/usr/lib/os-release"));
+        let name = release.ok().and_then(|release| {
+            let line = release.lines().find(|line| line.starts_with("PRETTY_NAME="))?;
+            Some(line["PRETTY_NAME=".len()..].trim_matches('"').to_owned())
+        });
+        let session = std::env::var("XDG_SESSION_TYPE").map(|session| format!(", {session}")).unwrap_or_default();
+        format!("{}{session} {arch}", name.unwrap_or_else(|| "Linux".to_owned()))
     }
 }

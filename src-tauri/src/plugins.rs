@@ -587,8 +587,8 @@ const RUNNER_JS: &str = r#"(spec, main) => {
 /// from a row on screen when there is one). The Development filter hides
 /// Figma's rows and relabels the filter button with CSS, leaving Figma's
 /// nodes alone. Clicks go to Ligma as `SIGNAL_HOST` links: through
-/// `window.open` (`on_new_window`) on Windows, and on macOS as an iframe
-/// load, which WKWebView reports to `on_navigation`
+/// `window.open` (`on_new_window`) on Windows, and on macOS and Linux as an
+/// iframe load, which WebKit reports to `on_navigation`
 ///
 /// The editor's left rail gets a button under Figma's for each of these
 /// plugins and each plugin and widget saved to the user's account. Clicking
@@ -603,7 +603,7 @@ const PAGE_JS: &str = r##"(() => {
   const TOKEN = "__LIGMA_TOKEN__";
   const signal = (action, params = {}) => {
     const url = `https://plugins.ligma.invalid/${action}?` + new URLSearchParams({ token: TOKEN, ...params });
-    if (navigator.userAgent.includes("Mac")) {
+    if (!navigator.userAgent.includes("Windows")) {
       const frame = document.createElement("iframe");
       frame.style.display = "none";
       frame.src = url;

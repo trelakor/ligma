@@ -15,6 +15,10 @@
 //! On Windows the icon goes on Ligma's windows, for the title bar and
 //! Alt+Tab, and on its Start menu, desktop and pinned taskbar shortcuts,
 //! which Windows 11's taskbar takes the button's icon from (`shortcuts`)
+//!
+//! On Linux it goes on Ligma's windows, and in the user's own icon theme
+//! as `ligma`, which the app launcher and taskbar show for Ligma's desktop
+//! entry (`linux::set_theme_icon`)
 
 use std::path::PathBuf;
 
@@ -380,5 +384,91 @@ mod shortcuts {
     }
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
-fn apply(_app: &AppHandle, _png: Option<Vec<u8>>, _changed: bool) {}
+#[cfg(target_os = "linux")]
+fn apply(app: &AppHandle, png: Option<Vec<u8>>, _changed: bool) {
+    linux::set(png.as_deref());
+    for window in app.webview_windows().values() {
+        apply_to(window);
+    }
+    std::thread::spawn(move || linux::set_theme_icon(png.as_deref()));
+}
+
+/// Gives a new window the picked icon
+#[cfg(target_os = "linux")]
+pub fn apply_to(window: &tauri::WebviewWindow) {
+    linux::apply_to(window);
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    use image::imageops::FilterType;
+    use tauri::image::Image;
+    use tauri::Manager;
+
+    /// Sizes the icon is put in the icon theme at
+    const SIZES: [u32; 6] = [32, 48, 64, 128, 256, 512];
+
+    static CURRENT: Mutex<Option<Image<'static>>> = Mutex::new(None);
+
+    pub fn set(png: Option<&[u8]>) {
+        let icon = png.and_then(|png| image::load_from_memory(png).ok()).map(|picture| {
+            Image::new_owned(picture.resize_exact(256, 256, FilterType::Lanczos3).into_rgba8().into_raw(), 256, 256)
+        });
+        *CURRENT.lock().unwrap() = icon;
+    }
+
+    pub fn apply_to(window: &tauri::WebviewWindow) {
+        let icon = CURRENT.lock().unwrap().clone().or_else(|| window.app_handle().default_window_icon().cloned());
+        if let Some(icon) = icon {
+            let _ = window.set_icon(icon);
+        }
+    }
+
+    /// The user's own icon theme folder, which comes before the one Ligma's
+    /// package installs its icon in
+    fn theme_dir() -> Option<PathBuf> {
+        let data = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".local/share")))?;
+        Some(data.join("icons/hicolor"))
+    }
+
+    /// Puts the picked icon in the user's icon theme as `ligma`, the icon
+    /// Ligma's desktop entry names, so the app launcher and taskbar show it
+    /// too. The default takes it out again. Only writes what changed
+    pub fn set_theme_icon(png: Option<&[u8]>) {
+        let Some(theme) = theme_dir() else {
+            return;
+        };
+        let picture = png.and_then(|png| image::load_from_memory(png).ok());
+        let mut changed = false;
+        for size in SIZES {
+            let file = theme.join(format!("{size}x{size}/apps/{}.png", super::DEFAULT));
+            let Some(picture) = &picture else {
+                changed |= std::fs::remove_file(&file).is_ok();
+                continue;
+            };
+            let mut bytes = Vec::new();
+            let encoded = picture
+                .resize_exact(size, size, FilterType::Lanczos3)
+                .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png);
+            if encoded.is_err() || std::fs::read(&file).is_ok_and(|old| old == bytes) {
+                continue;
+            }
+            if std::fs::create_dir_all(file.parent().unwrap()).is_ok() && std::fs::write(&file, &bytes).is_ok() {
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = std::process::Command::new("gtk-update-icon-cache")
+                .args(["--force", "--ignore-theme-index", "--quiet"])
+                .arg(&theme)
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+}

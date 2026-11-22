@@ -37,7 +37,7 @@ mod page_avatars;
 mod plugins;
 mod presence;
 mod preview;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod pressure;
 mod prompt;
 mod report;
@@ -61,6 +61,8 @@ mod web_auth;
 mod whats_new;
 #[cfg(target_os = "macos")]
 mod wkwebview;
+#[cfg(target_os = "linux")]
+mod xlib;
 
 use std::process::Child;
 use std::sync::Mutex;
@@ -84,9 +86,15 @@ fn font_agent_path() -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("FigmaAgent/figma_agent.exe"))
 }
 
+/// Figma has no font agent for Linux; figma-agent-linux, which stands in
+/// for it, installs here when it isn't run as a service
 #[cfg(not(any(target_os = "macos", windows)))]
 fn font_agent_path() -> Option<std::path::PathBuf> {
-    None
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| Some(std::path::PathBuf::from(std::env::var_os("HOME")?).join(".local/share")))?;
+    Some(data.join("figma-agent/figma-agent"))
 }
 
 /// Starts Figma's local font helper if it isn't already running. figma.com
@@ -348,7 +356,7 @@ fn main() {
                 figma_scheme::claim_if_free();
             }
             #[cfg(target_os = "linux")]
-            std::thread::spawn(desktop_entry::register);
+            desktop_entry::register(app.handle());
             // Before settings::load writes the settings file on first launch
             whats_new::init(app.handle());
             let settings = settings::load(app.handle());

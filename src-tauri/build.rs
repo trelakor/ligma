@@ -1,10 +1,11 @@
 fn main() {
     // BiRefNet, for Remove background (src/background.rs), runs where ONNX
-    // Runtime does: Windows, and Macs with Apple silicon
+    // Runtime does: Windows, Macs with Apple silicon and Linux on x86_64 and
+    // ARM
     println!("cargo::rustc-check-cfg=cfg(birefnet)");
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    if os == "windows" || (os == "macos" && arch == "aarch64") {
+    if os == "windows" || (os == "macos" && arch == "aarch64") || (os == "linux" && matches!(arch.as_str(), "x86_64" | "aarch64")) {
         println!("cargo:rustc-cfg=birefnet");
     }
     // ONNX Runtime, linked in on Windows, links to DirectML, which isn't on
