@@ -134,8 +134,6 @@ fn show(app: &AppHandle, tab: u32, left: f64, current: String) -> tauri::Result<
     #[cfg(not(windows))]
     let _ = main;
     let window = builder.build()?;
-    #[cfg(target_os = "linux")]
-    crate::cef::pass_focus_to_page(&window);
     #[cfg(windows)]
     crate::frame::refresh(&window);
     #[cfg(target_os = "macos")]

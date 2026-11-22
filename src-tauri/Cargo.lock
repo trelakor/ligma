@@ -6071,6 +6071,7 @@ dependencies = [
  "url",
  "windows",
  "x11-dl",
+ "x11rb",
 ]
 
 [[package]]

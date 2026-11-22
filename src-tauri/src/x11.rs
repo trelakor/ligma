@@ -1,6 +1,6 @@
 //! The X server (Linux only): whether the mouse button is down, for
 //! dragging tabs, the app in front, for game mode, and the shape of split
-//! tabs. The window frame is x11_frame.rs.
+//! tabs.
 //! Ligma runs under X11, through XWayland on Wayland, as CEF embeds webviews
 //! as X windows (see `engine` in main.rs). There this sees the apps that run
 //! through XWayland too, which is most games

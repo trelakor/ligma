@@ -1,94 +1,50 @@
 //! Chromium (CEF) on Linux: the tab shortcuts, tab preview images, freezing
 //! hidden tabs, and split view's clipping. What WebView2 does natively on
-//! Windows (see webview2.rs), CEF does through the DevTools protocol, and
-//! the shortcuts through a page script, as the runtime has no keyboard hook
+//! Windows (see webview2.rs), CEF does through its key events and the
+//! DevTools protocol
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 
 use serde_json::{json, Value};
-use tauri::{AppHandle, Url, Webview};
-use tauri_runtime_cef::{DevToolsProtocol, WebviewCefExt};
+use tauri::{AppHandle, Webview};
+use tauri_runtime_cef::{DevToolsProtocol, PreKeyEvent, PreKeyEventKind, WebviewCefExt};
 
 // Ligma's small windows (settings, prompts, menus, the preview card) are
 // built resizable on Linux, though nothing lets users resize them: under
 // GTK 4 a window that isn't keeps the size it was built with, and those
 // windows are sized to their content once it's drawn
 
-/// CEF's lighter style, without Chrome's own shortcuts. Chrome style takes
-/// `Ctrl+T`, `Ctrl+W` and `Ctrl+Tab` for its tab strip before the page sees
-/// them, and the runtime drops them, as an app window has no tab strip
+/// CEF's embedded style, as WebView2 and WKWebView are: a page in Ligma's
+/// window, without Chrome's own UI and accelerators
 pub const STYLE: tauri_runtime_cef::RuntimeStyle = tauri_runtime_cef::RuntimeStyle::Alloy;
 
-/// Where Figma pages send the tab shortcuts, as they have no IPC
-pub const SHORTCUT_HOST: &str = "shortcuts.ligma.invalid";
-
-/// What Ligma's pages and Figma's need on Linux:
-///
-/// - The tab shortcuts macOS has in its menu bar, as on Windows: `Ctrl+T`
-///   new tab, `Ctrl+W` close tab (or the settings window, when that has
-///   focus), `Ctrl+Tab` / `Ctrl+Shift+Tab` switch tabs. Taken before the
-///   page sees them, by the key's position so any layout works. Ligma's own
-///   pages ask through IPC, Figma pages through `window.open` (see
-///   `on_signal`)
-/// - Where Ligma's own pages' title bars are, their `data-tauri-drag-region`s
-///   less what's on them, whenever that changes, for the window frame
-///   (`tabs::set_title_bars`, x11_frame.rs)
-pub const PAGE_JS: &str = r#"(() => {
-  if (window.top !== window) return;
-  // Figma pages see Tauri's IPC too, but may not use it: they signal
-  // through `window.open` instead
-  const ipc = /^https?:$/.test(location.protocol) && location.hostname !== "tauri.localhost" ? null : window.__TAURI_INTERNALS__;
-  const SHORTCUTS = { KeyT: "new", KeyW: "close", Tab: "next" };
-  let held = false;
-  addEventListener("keydown", (e) => {
-    if (!e.ctrlKey || e.altKey || e.metaKey) return;
-    let action = SHORTCUTS[e.code];
-    if (!action || (e.shiftKey && action !== "next")) return;
-    if (action === "next" && e.shiftKey) action = "previous";
-    e.preventDefault();
-    e.stopImmediatePropagation();
-    // Held keys repeat, as menu shortcuts do on macOS, except closing,
-    // which would take every tab with it
-    if (action === "close" && (e.repeat || held)) return;
-    held = action === "close";
-    if (ipc) ipc.invoke("tab_shortcut", { action });
-    else window.open(`https://shortcuts.ligma.invalid/${action}`, "_blank");
-  }, true);
-  addEventListener("keyup", (e) => { if (e.code === "KeyW") held = false; }, true);
-  if (!ipc) return;
-  // In device pixels from the page's top left
-  const rect = (element) => {
-    const r = element.getBoundingClientRect();
-    return [r.left, r.top, r.width, r.height].map((v) => Math.round(v * devicePixelRatio));
-  };
-  let sent = "";
-  const report = () => {
-    const bars = [...document.querySelectorAll("[data-tauri-drag-region]")]
-      .filter((bar) => bar.getClientRects().length)
-      .map((bar) => [rect(bar), [...bar.children].filter((child) => !child.hasAttribute("data-tauri-drag-region")).map(rect)]);
-    const json = JSON.stringify(bars);
-    if (json === sent) return;
-    sent = json;
-    ipc.invoke("set_title_bars", { bars });
-  };
-  let queued = false;
-  const queue = () => {
-    if (queued) return;
-    queued = true;
-    requestAnimationFrame(() => { queued = false; report(); });
-  };
-  addEventListener("resize", queue);
-  addEventListener("DOMContentLoaded", () => {
-    new MutationObserver(queue).observe(document.documentElement, { subtree: true, childList: true, attributes: true });
-    new ResizeObserver(queue).observe(document.documentElement);
-    queue();
-  });
-})();"#;
-
-/// A shortcut from a Figma page
-pub fn on_signal(app: &AppHandle, url: &Url) {
-    crate::tabs::run_shortcut(app, url.path().trim_start_matches('/'));
+/// The tab shortcuts macOS has in its menu bar, as `webview2::add_tab_shortcuts`
+/// adds them on Windows: `Ctrl+T` new tab, `Ctrl+W` close tab (or the
+/// settings window, when that has focus), `Ctrl+Tab` / `Ctrl+Shift+Tab`
+/// switch tabs. Taken before the page sees them. Held keys repeat, as menu
+/// shortcuts do on macOS, except closing, which would take every tab with it
+pub fn tab_shortcuts(app: &AppHandle) -> impl Fn(PreKeyEvent) -> bool + Send + Sync + 'static {
+    const VK_TAB: i32 = 0x09;
+    const VK_T: i32 = 0x54;
+    const VK_W: i32 = 0x57;
+    let app = app.clone();
+    move |event| {
+        if event.kind != PreKeyEventKind::KeyDown || !event.ctrl || event.alt || event.meta {
+            return false;
+        }
+        let action = match event.key_code {
+            VK_T if !event.shift => "new",
+            VK_W if !event.shift => "close",
+            VK_TAB if event.shift => "previous",
+            VK_TAB => "next",
+            _ => return false,
+        };
+        if !(event.repeat && action == "close") {
+            crate::tabs::run_shortcut(&app, action);
+        }
+        true
+    }
 }
 
 type Reply = Box<dyn FnOnce(bool, Value) + Send>;
@@ -197,33 +153,6 @@ fn rects(region: &crate::split::Region) -> (Vec<[i32; 4]>, Vec<[i32; 4]>) {
     (region.add.iter().flat_map(rows).collect(), region.cut.iter().flat_map(rows).collect())
 }
 
-/// The X window CEF draws `webview`'s page in, given to `f` on the main
-/// thread
-fn with_page(webview: &Webview, f: impl FnOnce(crate::x11::Window) + Send + 'static) {
-    let _ = webview.with_cef_webview(|cef| {
-        use cef::{ImplBrowser, ImplBrowserHost};
-        if let Some(host) = cef.browser().host() {
-            let page = host.window_handle() as crate::x11::Window;
-            if page != 0 {
-                f(page);
-            }
-        }
-    });
-}
-
-/// Gives `webview` the keyboard, now and whenever its window gets it next
-/// (see x11_frame.rs): a tab once it's selected, and the pages of Settings,
-/// prompts, the tab menu and the emoji picker
-pub fn focus(webview: &Webview) {
-    let _ = webview.with_cef_webview(|cef| {
-        use cef::{ImplBrowser, ImplBrowserHost};
-        if let Some(host) = cef.browser().host() {
-            host.set_focus(1);
-        }
-    });
-    with_page(webview, crate::x11_frame::set_page);
-}
-
 /// The X window of a Tauri window
 pub fn x_window(window: &tauri::Window) -> Option<crate::x11::Window> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -231,27 +160,6 @@ pub fn x_window(window: &tauri::Window) -> Option<crate::x11::Window> {
         RawWindowHandle::Xlib(handle) => Some(handle.window as crate::x11::Window),
         _ => None,
     }
-}
-
-/// Gives `window` what a frame does (see x11_frame.rs): moving by its
-/// title bars, resizing by its edges if `resizable`, and the keyboard for
-/// its pages
-pub fn frame(window: &tauri::Window, resizable: bool) {
-    if let Some(window) = x_window(window) {
-        crate::x11_frame::attach(window, resizable);
-    }
-}
-
-/// A small window, its page with the keyboard and its title bar moving it
-/// (see `frame`)
-pub fn pass_focus_to_page(window: &tauri::WebviewWindow) {
-    frame(&window.as_ref().window(), false);
-    focus(window.as_ref());
-}
-
-/// Where the title bars of `webview`'s page are (see `PAGE_JS`)
-pub fn set_title_bars(webview: &Webview, bars: Vec<([i32; 4], Vec<[i32; 4]>)>) {
-    with_page(webview, move |page| crate::x11_frame::set_title_bars(page, bars));
 }
 
 /// Leaves `window`, still hidden, to Ligma rather than the window manager,

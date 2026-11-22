@@ -132,11 +132,9 @@ fn build(app: &AppHandle, label: &str) -> tauri::Result<()> {
     #[cfg(target_os = "linux")]
     {
         use tauri_runtime_cef::WebviewWindowBuilderCefExt;
-        builder = builder.initialization_script(crate::cef::PAGE_JS).browser_runtime_style(crate::cef::STYLE);
+        builder = builder.browser_runtime_style(crate::cef::STYLE);
     }
     let window = builder.build()?;
-    #[cfg(target_os = "linux")]
-    crate::cef::pass_focus_to_page(&window);
     #[cfg(windows)]
     {
         crate::frame::refresh(&window);

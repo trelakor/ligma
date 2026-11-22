@@ -924,7 +924,7 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
     #[cfg(target_os = "linux")]
     {
         use tauri_runtime_cef::WebviewBuilderCefExt;
-        builder = builder.initialization_script(crate::cef::PAGE_JS).browser_runtime_style(crate::cef::STYLE);
+        builder = builder.on_pre_key_event(crate::cef::tab_shortcuts(app)).browser_runtime_style(crate::cef::STYLE);
     }
     let background = page_background(app, with_tab(app, id, |tab| tab.kind).unwrap_or("page"));
     let webview = window.add_child(builder.background_color(background).bounds(tab_bounds(app, &window)?))?;
@@ -1059,11 +1059,6 @@ fn figma_link_later(app: &AppHandle, url: Url) {
 }
 
 fn on_new_window(app: &AppHandle, id: u32, url: Url) {
-    #[cfg(target_os = "linux")]
-    if url.host_str() == Some(crate::cef::SHORTCUT_HOST) {
-        crate::cef::on_signal(app, &url);
-        return;
-    }
     if url.host_str() == Some(crate::plugins::SIGNAL_HOST) {
         crate::plugins::on_signal(app, id, &url);
     } else if url.host_str() == Some(crate::toolbar::SIGNAL_HOST) {
@@ -1234,8 +1229,6 @@ pub fn select(app: &AppHandle, id: u32) -> tauri::Result<()> {
         } else {
             webview.show()?;
             webview.set_focus()?;
-            #[cfg(target_os = "linux")]
-            crate::cef::focus(&webview);
         }
         #[cfg(windows)]
         crate::webview2::on_shown(&webview);
@@ -2373,8 +2366,8 @@ pub fn cycle(app: &AppHandle, offset: isize) -> tauri::Result<()> {
 }
 
 /// Runs tab shortcut `action` ("new", "close", "next" or "previous"), off
-/// the main thread, as opening or waking a tab creates a webview. Linux's
-/// come from pages (see `cef::PAGE_JS`)
+/// the main thread, as opening or waking a tab creates a webview (see
+/// `cef::tab_shortcuts`)
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn run_shortcut(app: &AppHandle, action: &str) {
     let action: fn(&AppHandle) -> tauri::Result<()> = match action {
@@ -2391,14 +2384,6 @@ pub fn run_shortcut(app: &AppHandle, action: &str) {
     std::thread::spawn(move || {
         let _ = action(&app);
     });
-}
-
-/// A tab shortcut from the tab bar or settings (see `run_shortcut`)
-#[tauri::command]
-pub async fn tab_shortcut(app: AppHandle, webview: Webview, action: String) {
-    if from_tab_bar(&webview) || crate::settings::from_settings_window(&webview) {
-        run_shortcut(&app, &action);
-    }
 }
 
 pub fn new_tab(app: &AppHandle) -> tauri::Result<()> {
@@ -2949,13 +2934,9 @@ pub fn build_window(app: &AppHandle, label: &str, size: LogicalSize<f64>, visibl
     #[cfg(target_os = "linux")]
     {
         use tauri_runtime_cef::WebviewWindowBuilderCefExt;
-        builder = builder.initialization_script(crate::cef::PAGE_JS).browser_runtime_style(crate::cef::STYLE);
+        builder = builder.on_pre_key_event(crate::cef::tab_shortcuts(app)).browser_runtime_style(crate::cef::STYLE);
     }
     let window = builder.build()?;
-    // Moved and resized by the window manager, and the keyboard for its
-    // tabs (see x11_frame.rs)
-    #[cfg(target_os = "linux")]
-    crate::cef::frame(&window.as_ref().window(), true);
     // The app icon picked in settings, on the taskbar (see app_icon.rs)
     #[cfg(any(windows, target_os = "linux"))]
     crate::app_icon::apply_to(&window);
@@ -3006,14 +2987,6 @@ pub fn build_window(app: &AppHandle, label: &str, size: LogicalSize<f64>, visibl
             };
             if changed {
                 sync_theme(&handle);
-            }
-            // The keyboard goes to the active tab's page (see `cef::focus`)
-            #[cfg(target_os = "linux")]
-            {
-                let active = handle.state::<Tabs>().inner().0.lock().unwrap().active_in(&label);
-                if let Some(webview) = handle.get_webview(&self::label(active)) {
-                    crate::cef::focus(&webview);
-                }
             }
         }
         WindowEvent::Destroyed => forget_window(&handle, &label),
@@ -3199,17 +3172,6 @@ pub async fn update_now(app: AppHandle, webview: Webview) {
     if from_tab_bar(&webview) {
         std::thread::spawn(move || crate::updater::install_now(&app));
     }
-}
-
-/// Where the title bars of a page of Ligma's are, on Linux (see
-/// `cef::PAGE_JS`): rects in device pixels from its top left, each with the
-/// rects of what's on it
-#[tauri::command]
-pub async fn set_title_bars(webview: Webview, bars: Vec<([i32; 4], Vec<[i32; 4]>)>) {
-    #[cfg(target_os = "linux")]
-    crate::cef::set_title_bars(&webview, bars);
-    #[cfg(not(target_os = "linux"))]
-    let _ = (webview, bars);
 }
 
 /// Minimize, maximize and close buttons the tab bar draws where the window

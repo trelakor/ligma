@@ -63,8 +63,6 @@ mod whats_new;
 mod wkwebview;
 #[cfg(target_os = "linux")]
 mod x11;
-#[cfg(target_os = "linux")]
-mod x11_frame;
 
 use std::process::Child;
 use std::sync::Mutex;
@@ -305,8 +303,6 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             tabs::tab_bar_ready,
-            tabs::tab_shortcut,
-            tabs::set_title_bars,
             tabs::select_tab,
             tabs::close_tab,
             tabs::open_new_tab,
