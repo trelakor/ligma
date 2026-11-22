@@ -110,6 +110,9 @@ pub(crate) struct WindowState {
     visible: bool,
     resizable: bool,
     minimized: bool,
+    /// Whether the window can't be seen, being unmapped or minimized, as last
+    /// reported through `WindowEvent::Occluded`
+    occluded: bool,
     maximized: bool,
     fullscreen: Option<Fullscreen>,
     decorated: bool,
@@ -272,6 +275,7 @@ impl UnownedWindow {
             visible,
             resizable,
             minimized: false,
+            occluded: true,
             maximized,
             fullscreen: fullscreen.clone(),
             decorated,
@@ -559,7 +563,7 @@ impl UnownedWindow {
             Self::connect_scale_factor(&shared, &surface, window.clone());
             Self::connect_surface_layout(&shared, &surface, window.clone());
             Self::connect_moved(&shared, &surface, window.clone());
-            Self::connect_toplevel_state(&surface, window.clone());
+            Self::connect_toplevel_state(&shared, &surface, window.clone());
 
             let Some(window) = window.upgrade() else {
                 return;
@@ -653,7 +657,11 @@ impl UnownedWindow {
         });
     }
 
-    fn connect_toplevel_state(surface: &gtk4::gdk::Surface, window: Weak<UnownedWindow>) {
+    fn connect_toplevel_state(
+        shared: &Rc<RefCell<SharedState>>,
+        surface: &gtk4::gdk::Surface,
+        window: Weak<UnownedWindow>,
+    ) {
         let Ok(toplevel) = surface.clone().downcast::<gtk4::gdk::Toplevel>() else {
             return;
         };
@@ -661,16 +669,46 @@ impl UnownedWindow {
         if let Some(window) = window.upgrade() {
             let is_minimized = toplevel.state().contains(gtk4::gdk::ToplevelState::MINIMIZED);
             window.state.lock().unwrap().minimized = is_minimized;
+            Self::update_occluded(shared, surface, &window);
         }
 
+        let window_on_state = window.clone();
+        let shared_on_state = shared.clone();
         toplevel.connect_state_notify(move |toplevel| {
-            let Some(window) = window.upgrade() else {
+            let Some(window) = window_on_state.upgrade() else {
                 return;
             };
 
             let is_minimized = toplevel.state().contains(gtk4::gdk::ToplevelState::MINIMIZED);
             window.state.lock().unwrap().minimized = is_minimized;
+            Self::update_occluded(&shared_on_state, toplevel.upcast_ref(), &window);
         });
+
+        // GDK marks the surface mapped once the server has mapped it, so what
+        // draws into it from then on is seen
+        let shared = shared.clone();
+        surface.connect_mapped_notify(move |surface| {
+            if let Some(window) = window.upgrade() {
+                Self::update_occluded(&shared, surface, &window);
+            }
+        });
+    }
+
+    fn update_occluded(
+        shared: &Rc<RefCell<SharedState>>,
+        surface: &gtk4::gdk::Surface,
+        window: &UnownedWindow,
+    ) {
+        let occluded = {
+            let mut state = window.state.lock().unwrap();
+            let occluded = !surface.is_mapped() || state.minimized;
+            if state.occluded == occluded {
+                return;
+            }
+            state.occluded = occluded;
+            occluded
+        };
+        shared.borrow_mut().events_sink.push_window_event(WindowEvent::Occluded(occluded), window.id());
     }
 
     fn connect_surface_layout(

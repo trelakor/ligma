@@ -486,6 +486,17 @@ pub(crate) struct AppWindow {
   /// X11 parent for CEF browser children, sized to the GTK content area so
   /// GTK UI like menus stays outside the native CEF child-window stack.
   pub(crate) cef_host: crate::platform::linux::CefX11Host,
+  #[cfg(any(
+    target_os = "linux",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd"
+  ))]
+  /// Whether the window can't be seen, being hidden, not yet mapped or
+  /// minimized. Its browsers are hidden meanwhile, so Chromium stops presenting
+  /// into windows the X server isn't showing
+  pub(crate) occluded: bool,
   /// Deadline for the initial raise of a window created focused, see
   /// [`WinitCefApp::apply_pending_activations`]. `None` once it has been
   /// raised or given up on.
@@ -537,6 +548,23 @@ pub(crate) struct AppWindowAttrs {
 }
 
 impl AppWindow {
+  #[cfg(any(
+    target_os = "linux",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd"
+  ))]
+  pub(crate) fn set_occluded(&mut self, occluded: bool) {
+    if self.occluded == occluded {
+      return;
+    }
+    self.occluded = occluded;
+    for child in &self.children {
+      child.set_window_shown(!occluded);
+    }
+  }
+
   pub(crate) fn center(&self) {
     let monitor = self.window.current_monitor();
     let monitor = monitor.or_else(|| self.window.primary_monitor());
@@ -827,6 +855,14 @@ impl<T: UserEvent> WinitCefApp<T> {
         target_os = "openbsd"
       ))]
       cef_host,
+      #[cfg(any(
+        target_os = "linux",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+      ))]
+      occluded: true,
       pending_activation,
       #[cfg(target_os = "macos")]
       fullscreen_transition,
@@ -1174,7 +1210,18 @@ impl<T: UserEvent> WinitCefApp<T> {
       WindowMessage::Minimize => window.set_minimized(true),
       WindowMessage::Unminimize => window.set_minimized(false),
       WindowMessage::Show => window.set_visible(true),
-      WindowMessage::Hide => window.set_visible(false),
+      WindowMessage::Hide => {
+        // Before the window goes, not once its unmapping is reported
+        #[cfg(any(
+          target_os = "linux",
+          target_os = "dragonfly",
+          target_os = "freebsd",
+          target_os = "netbsd",
+          target_os = "openbsd"
+        ))]
+        appwindow.set_occluded(true);
+        appwindow.window.set_visible(false);
+      }
       WindowMessage::SetDecorations(value) => {
         window.set_decorations(value);
         #[cfg(any(

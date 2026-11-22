@@ -551,6 +551,10 @@ pub(crate) struct AppWebview {
   pub(crate) page_fullscreen: PageFullscreen,
   /// The zoom level `set_zoom` gave, which every page it loads gets
   pub(crate) zoom_level: Arc<Mutex<Option<f64>>>,
+  /// Whether the webview was shown, apart from its window
+  pub(crate) visible: AtomicBool,
+  /// Whether the window it's in can be seen
+  pub(crate) window_shown: AtomicBool,
 }
 
 /// Whether the page shows an element through the HTML Fullscreen API, as CEF reports it to
@@ -607,12 +611,27 @@ impl AppWebview {
   }
 
   pub(crate) fn set_visible(&self, visible: bool) {
-    self.host.was_hidden(if visible { 0 } else { 1 });
+    self.visible.store(visible, Ordering::Relaxed);
     if let Some(view) = &self.offscreen {
       view.visible.store(visible, Ordering::Relaxed);
       view.request_redraw();
-    } else {
-      self.apply_visible(visible);
+    }
+    self.apply_shown();
+  }
+
+  /// Hides a windowed browser while its window can't be seen, like CEF's own
+  /// samples do, and shows it again as it was
+  pub(crate) fn set_window_shown(&self, shown: bool) {
+    self.window_shown.store(shown, Ordering::Relaxed);
+    self.apply_shown();
+  }
+
+  fn apply_shown(&self) {
+    let shown = self.visible.load(Ordering::Relaxed)
+      && (self.offscreen.is_some() || self.window_shown.load(Ordering::Relaxed));
+    self.host.was_hidden(if shown { 0 } else { 1 });
+    if self.offscreen.is_none() {
+      self.apply_visible(shown);
     }
   }
 
@@ -723,6 +742,17 @@ impl<T: UserEvent> WinitCefApp<T> {
       child.raise_to_top();
     } else {
       appwindow.background_surface = None;
+    }
+
+    #[cfg(any(
+      target_os = "linux",
+      target_os = "dragonfly",
+      target_os = "freebsd",
+      target_os = "netbsd",
+      target_os = "openbsd"
+    ))]
+    if appwindow.occluded {
+      child.set_window_shown(false);
     }
 
     *live_browsers += 1;
@@ -1033,6 +1063,8 @@ impl<T: UserEvent> WinitCefApp<T> {
             offscreen,
             page_fullscreen: Default::default(),
             zoom_level: zoom_level.clone(),
+            visible: AtomicBool::new(true),
+            window_shown: AtomicBool::new(true),
           })
           .expect("failed to send initialized CEF browser");
       }
@@ -1237,6 +1269,14 @@ impl<T: UserEvent> WinitCefApp<T> {
         });
         child.reparent(target_appwindow);
         child.set_bounds(parent_size, target_appwindow.window.scale_factor(), bounds);
+        #[cfg(any(
+          target_os = "linux",
+          target_os = "dragonfly",
+          target_os = "freebsd",
+          target_os = "netbsd",
+          target_os = "openbsd"
+        ))]
+        child.set_window_shown(!target_appwindow.occluded);
         // Re-parenting does not preserve z-order: a view docked back into a
         // window that already owns a full-window main webview must be put back
         // on top, or it lands behind it and renders nothing.

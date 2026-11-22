@@ -9,5 +9,6 @@
   - The page load, title change and `eval_with_callback` callbacks run from the event loop, so they can call getters, which from CEF's message pump wait on themselves
   - A launch CEF hands to the running instance (its process singleton) exits, rather than failing to build
   - A webview's zoom (`set_zoom`) applies to every page it loads, from as the page loads, as in WebView2 and WKWebView, rather than to the page's host after the fact. Figma sets up its canvas text for the pixel ratio it starts with
+  - Browsers are hidden while their window can't be seen, being hidden, not yet shown or minimized, as in CEF's own samples, and shown again as they were. Chromium otherwise keeps presenting into X11 windows that aren't viewable, which crashes Xwayland (24.1 and older with NVIDIA's explicit sync). `tauri-winit-gtk4` reports this through `WindowEvent::Occluded`
   - `tauri-winit-gtk4`: `set_size` resizes a window that can't be resized by the user on X11, where GTK holds it to its default size
   - `tauri-winit-gtk4`: a window shown after it was positioned, like a centered one built hidden, shows there on X11, rather than where GTK last placed it

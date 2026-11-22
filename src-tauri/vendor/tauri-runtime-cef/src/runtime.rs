@@ -2413,6 +2413,14 @@ impl<T: UserEvent> ApplicationHandler for WinitCefApp<T> {
           WindowEvent::Moved(PhysicalPosition::new(pos.x, pos.y)),
         );
       }
+      #[cfg(any(
+        target_os = "linux",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+      ))]
+      WinitWindowEvent::Occluded(occluded) => appwindow.set_occluded(occluded),
       WinitWindowEvent::Focused(focused) => {
         self.emit_window_event(window_id, WindowEvent::Focused(focused));
       }
