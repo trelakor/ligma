@@ -24,8 +24,6 @@ use tauri::{
     AppHandle, LogicalSize, Manager, PhysicalPosition, Webview, WebviewUrl, WebviewWindowBuilder, Window, WindowEvent,
 };
 
-use crate::tabs::EvalThen;
-
 pub const WINDOW: &str = "emoji-picker";
 
 /// Space between the tab bar and the picker, in CSS pixels
@@ -117,7 +115,7 @@ fn show(app: &AppHandle, tab: u32, left: f64, current: String) -> tauri::Result<
         .decorations(false)
         // Rounded corners on Windows 11, like Figma's menus
         .shadow(true)
-        .resizable(cfg!(target_os = "linux"))
+        .resizable(false)
         .maximizable(false)
         .minimizable(false)
         .skip_taskbar(true);
@@ -145,7 +143,6 @@ fn show(app: &AppHandle, tab: u32, left: f64, current: String) -> tauri::Result<
             }
         })?;
     }
-
     let handle = app.clone();
     let picker = window.clone();
     window.on_window_event(move |event| {
@@ -227,7 +224,7 @@ fn rename(app: AppHandle, tab: u32, emoji: String) {
         }
         let (tx, rx) = std::sync::mpsc::channel();
         let read = format!("window.__ligmaRenames?.[{seq}] ?? null");
-        if webview.eval_then(read, move |json| drop(tx.send(json))).is_err() {
+        if webview.eval_with_callback(read, move |json| drop(tx.send(json))).is_err() {
             break None;
         }
         let reply = rx.recv_timeout(Duration::from_secs(2)).ok();
@@ -300,7 +297,7 @@ pub async fn emoji_picker_ready(app: AppHandle, webview: Webview, width: f64, he
     let Some(window) = app.get_webview_window(WINDOW) else {
         return;
     };
-    let (Ok(origin), Ok(size), Ok(scale)) = (crate::tabs::content_origin(&main), main.inner_size(), main.scale_factor()) else {
+    let (Ok(origin), Ok(size), Ok(scale)) = (main.inner_position(), main.inner_size(), main.scale_factor()) else {
         return;
     };
     // CSS pixels at the interface scale, to screen pixels

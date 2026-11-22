@@ -37,8 +37,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager, Webview};
-
-use crate::tabs::EvalThen;
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::protocol::CloseFrame;
@@ -458,7 +456,7 @@ fn eval(app: &AppHandle, tab: u32, script: &str) -> Option<String> {
     let webview: Webview = crate::tabs::scriptable(app, tab)?;
     let (send, receive) = mpsc::channel();
     webview
-        .eval_then(script, move |result| {
+        .eval_with_callback(script, move |result| {
             let _ = send.send(result);
         })
         .ok()?;

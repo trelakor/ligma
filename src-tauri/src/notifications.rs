@@ -18,8 +18,6 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use tauri::{AppHandle, Url, Webview};
 
-use crate::tabs::EvalThen;
-
 use crate::settings::Settings;
 
 const CHECK_EVERY: Duration = Duration::from_secs(30);
@@ -141,7 +139,7 @@ fn figma_tab(app: &AppHandle) -> Option<Webview> {
 fn eval(webview: &Webview, script: &str) -> Option<String> {
     let (tx, rx) = std::sync::mpsc::channel();
     webview
-        .eval_then(script, move |json| {
+        .eval_with_callback(script, move |json| {
             let _ = tx.send(json);
         })
         .ok()?;

@@ -152,22 +152,3 @@ fn rects(region: &crate::split::Region) -> (Vec<[i32; 4]>, Vec<[i32; 4]>) {
     }
     (region.add.iter().flat_map(rows).collect(), region.cut.iter().flat_map(rows).collect())
 }
-
-/// The X window of a Tauri window
-pub fn x_window(window: &tauri::Window) -> Option<crate::x11::Window> {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    match window.window_handle().ok()?.as_raw() {
-        RawWindowHandle::Xlib(handle) => Some(handle.window as crate::x11::Window),
-        _ => None,
-    }
-}
-
-/// Leaves `window`, still hidden, to Ligma rather than the window manager,
-/// as a tooltip is: it never takes the keyboard, which would close it (a
-/// tab's preview card follows its window's focus), and shows exactly where
-/// Ligma puts it. Under GTK 4 a window can't just decline the keyboard
-pub fn unmanaged(window: &tauri::WebviewWindow) {
-    if let Some(window) = x_window(&window.as_ref().window()) {
-        crate::x11::set_override_redirect(window);
-    }
-}

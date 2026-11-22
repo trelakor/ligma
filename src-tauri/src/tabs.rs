@@ -806,44 +806,6 @@ pub fn open(app: &AppHandle, url: Url) -> tauri::Result<()> {
     select(app, id)
 }
 
-/// Runs `f`, which reads the webview it's for, after the webview's callback
-/// on Linux. CEF runs its callbacks on the main thread and answers getters
-/// like `Webview::url` there too, so one asked inside a callback would wait
-/// on itself. Elsewhere `f` runs right away
-fn after_callback(f: impl FnOnce() + Send + 'static) {
-    #[cfg(target_os = "linux")]
-    std::thread::spawn(f);
-    #[cfg(not(target_os = "linux"))]
-    f();
-}
-
-/// `eval_with_callback` whose callback may read the webview or its window:
-/// on Linux it runs just after CEF's callback (see `after_callback`)
-pub trait EvalThen {
-    fn eval_then(&self, script: impl Into<String>, callback: impl Fn(String) + Send + Sync + 'static) -> tauri::Result<()>;
-}
-
-impl EvalThen for Webview {
-    fn eval_then(&self, script: impl Into<String>, callback: impl Fn(String) + Send + Sync + 'static) -> tauri::Result<()> {
-        #[cfg(target_os = "linux")]
-        {
-            let callback = std::sync::Arc::new(callback);
-            self.eval_with_callback(script, move |result| {
-                let callback = callback.clone();
-                after_callback(move || callback(result));
-            })
-        }
-        #[cfg(not(target_os = "linux"))]
-        self.eval_with_callback(script, callback)
-    }
-}
-
-impl EvalThen for tauri::WebviewWindow {
-    fn eval_then(&self, script: impl Into<String>, callback: impl Fn(String) + Send + Sync + 'static) -> tauri::Result<()> {
-        self.as_ref().eval_then(script, callback)
-    }
-}
-
 /// Loads tab `id`'s webview, for a new tab or one waking from sleep or
 /// reopened from the last session
 fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
@@ -863,19 +825,16 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
         })
         .on_download(crate::downloads::on_download)
         .on_document_title_changed(move |webview, title| {
-            let app = title_app.clone();
-            after_callback(move || on_title_changed(&app, id, &webview, &title));
+            on_title_changed(&title_app, id, &webview, &title)
         })
         // In case a new page starts at the default zoom
         .on_page_load(move |webview, payload| {
             if let PageLoadEvent::Finished = payload.event() {
-                after_callback(move || {
-                    let _ = webview.set_zoom(scale(webview.app_handle()));
-                    crate::plugins::push_to(&webview);
-                    crate::appearance::push_to(&webview);
-                    crate::effects::on_page_load(&webview, id);
-                    finish_loading(webview.app_handle(), id);
-                });
+                let _ = webview.set_zoom(scale(webview.app_handle()));
+                crate::plugins::push_to(&webview);
+                crate::appearance::push_to(&webview);
+                crate::effects::on_page_load(&webview, id);
+                finish_loading(webview.app_handle(), id);
             }
         })
         .initialization_script(BEFOREUNLOAD_JS)
@@ -1427,7 +1386,7 @@ fn capture(app: &AppHandle, id: u32, webview: &Webview) {
     // Measured alongside, not first: on macOS the image must be taken
     // before the webview is hidden
     let crop_app = app.clone();
-    let _ = webview.eval_then(CROP_JS, move |json| {
+    let _ = webview.eval_with_callback(CROP_JS, move |json| {
         let crop = serde_json::from_str::<Option<[f64; 4]>>(&json).ok().flatten();
         with_tab(&crop_app, id, |tab| tab.crop = crop);
     });
@@ -1562,7 +1521,7 @@ fn finish_loading(app: &AppHandle, id: u32) {
                         return;
                     };
                     let (tx, rx) = std::sync::mpsc::channel();
-                    let _ = webview.eval_then(READY_JS, move |json| {
+                    let _ = webview.eval_with_callback(READY_JS, move |json| {
                         let _ = tx.send(json == "true");
                     });
                     let ready = rx.recv_timeout(Duration::from_secs(1)).unwrap_or(false);
@@ -1595,7 +1554,7 @@ fn reveal_when_ready(app: &AppHandle, id: u32) {
                 return;
             };
             let (tx, rx) = std::sync::mpsc::channel();
-            let _ = webview.eval_then(READY_JS, move |json| {
+            let _ = webview.eval_with_callback(READY_JS, move |json| {
                 let _ = tx.send(json == "true");
             });
             let ready = rx.recv_timeout(Duration::from_secs(1)).unwrap_or(false);
@@ -1877,7 +1836,7 @@ impl Bar {
             }
             Some(Bar {
                 label: window.label().to_owned(),
-                origin: crate::tabs::content_origin(&window).ok()?,
+                origin: window.inner_position().ok()?,
                 width: window.inner_size().ok()?.width as f64,
                 px: window.scale_factor().ok()? * scale(app),
             })
@@ -1945,7 +1904,7 @@ impl Zone {
 
 /// Where tabs go in `window`, in screen pixels
 fn tabs_on_screen(app: &AppHandle, window: &Window) -> Option<crate::split::Rect> {
-    let origin = crate::tabs::content_origin(window).ok()?;
+    let origin = window.inner_position().ok()?;
     let factor = window.scale_factor().ok()?;
     let size = content_size(app, window).ok()?;
     let (left, top) = (origin.x as f64, origin.y as f64 + bar_height(app) * factor);
@@ -2040,7 +1999,7 @@ fn drop_on_bar(app: &AppHandle, id: u32, from: &str, target: &str, x: f64) {
     };
     let (handle, target_label, from_label) = (app.clone(), target.to_owned(), from.to_owned());
     let script = format!("(() => {{ window.dragOver?.(null); return window.dropIndex?.({x}, {pinned}) ?? 1e9; }})()");
-    let sent = bar.eval_then(script, move |json| {
+    let sent = bar.eval_with_callback(script, move |json| {
         let index = json.parse::<f64>().map_or(usize::MAX, |index| index.max(0.0) as usize);
         // Not from inside the webview's own callback
         let (app, target, from) = (handle.clone(), target_label.clone(), from_label.clone());
@@ -2321,7 +2280,7 @@ pub fn on_menu(app: &AppHandle, item: &str) -> tauri::Result<()> {
         "new-window" => {
             // A little right of and below the window it leaves
             if let Some(window) = window_of(app, id) {
-                let (origin, px) = (crate::tabs::content_origin(&window)?, window.scale_factor()? * scale(app));
+                let (origin, px) = (window.inner_position()?, window.scale_factor()? * scale(app));
                 let at = PhysicalPosition::new(
                     origin.x as f64 + (GRIP.0 + 32.0) * px,
                     origin.y as f64 + (GRIP.1 + 32.0) * px,
@@ -2582,7 +2541,7 @@ pub fn rest_idle(app: &AppHandle) {
             continue;
         }
         let app = app.clone();
-        let _ = webview.eval_then(CAN_REST_JS, move |json| {
+        let _ = webview.eval_with_callback(CAN_REST_JS, move |json| {
             if json == "true" {
                 // Not from inside the webview's own callback
                 let app = app.clone();
@@ -2681,7 +2640,7 @@ pub fn sleep_all(app: &AppHandle) {
             continue;
         }
         let app = app.clone();
-        let _ = webview.eval_then(CAN_REST_JS, move |json| {
+        let _ = webview.eval_with_callback(CAN_REST_JS, move |json| {
             if json == "true" {
                 let app = app.clone();
                 std::thread::spawn(move || sleep_now(&app, id, since));
@@ -2730,7 +2689,7 @@ pub fn sync_theme(app: &AppHandle) {
         return;
     };
     let app = app.clone();
-    let _ = webview.eval_then(THEME_JS, move |json| {
+    let _ = webview.eval_with_callback(THEME_JS, move |json| {
         // null until Figma has rendered its UI
         let Ok(theme @ serde_json::Value::Object(_)) = serde_json::from_str(&json) else {
             return;
@@ -2793,17 +2752,6 @@ fn repaint_page_backgrounds(app: &AppHandle) {
         #[cfg(target_os = "macos")]
         crate::wkwebview::set_background(&webview, background);
     }
-}
-
-/// Where `window`'s content starts on screen. On Linux that's its outer
-/// position, as Ligma's windows have no frame there, and the inner one
-/// reads as the screen's corner under CEF's windowing (GTK 4 doesn't say
-/// where a window's content is)
-pub fn content_origin(window: &Window) -> tauri::Result<PhysicalPosition<i32>> {
-    #[cfg(target_os = "linux")]
-    return window.outer_position();
-    #[cfg(not(target_os = "linux"))]
-    window.inner_position()
 }
 
 /// The interface scale (`interfaceScale`), 1 at 100%

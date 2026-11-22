@@ -27,8 +27,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{AppHandle, Manager, Url, Webview, Window};
-
-use crate::tabs::EvalThen;
 use tauri_plugin_opener::OpenerExt;
 
 const FILE: &str = "plugins.json";
@@ -326,7 +324,7 @@ fn run(app: &AppHandle, tab: u32, manifest_path: &Path, command: Option<String>)
         return;
     };
     let (handle, name) = (app.clone(), manifest.name.clone());
-    let result = webview.eval_then(script, move |result| {
+    let result = webview.eval_with_callback(script, move |result| {
         let message = match serde_json::from_str::<Value>(&result).ok().as_ref().and_then(Value::as_str) {
             Some("ok") => return,
             Some("unavailable") => "Plugins run in files you can edit, once they've loaded, and not while another plugin is running.",

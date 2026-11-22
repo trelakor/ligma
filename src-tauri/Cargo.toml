@@ -60,8 +60,6 @@ tauri-runtime-cef = { version = "=3.0.0-alpha.7", features = ["unstable"] }
 # clipped through
 cef = { version = "=154.5.0", default-features = false }
 notify-rust = { version = "4", default-features = false, features = ["d"] }
-# The X window of a Tauri window (src/cef.rs)
-raw-window-handle = "0.6"
 # The X server, the same version as the windowing library's (src/x11.rs)
 x11rb = { version = "0.13", features = ["xfixes", "shape"] }
 libc = "0.2"

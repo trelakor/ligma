@@ -109,7 +109,7 @@ fn build(app: &AppHandle, label: &str) -> tauri::Result<()> {
         .decorations(false)
         // Rounded corners and a shadow on Windows 11
         .shadow(true)
-        .resizable(cfg!(target_os = "linux"))
+        .resizable(false)
         .maximizable(false)
         .minimizable(false)
         .skip_taskbar(main.is_some());

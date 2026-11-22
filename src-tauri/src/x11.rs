@@ -111,12 +111,3 @@ pub fn shape(window: Window, shape: Option<(Vec<[i32; 4]>, Vec<[i32; 4]>)>) {
         c.flush().ok()
     });
 }
-
-/// Has the window manager leave `window` alone from when it's next shown
-pub fn set_override_redirect(window: Window) {
-    with(|x| {
-        let attributes = xproto::ChangeWindowAttributesAux::new().override_redirect(1);
-        x.connection.change_window_attributes(window, &attributes).ok()?;
-        x.connection.flush().ok()
-    });
-}

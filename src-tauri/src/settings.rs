@@ -318,7 +318,7 @@ pub fn open_window_at(app: &AppHandle, section: Option<&str>) -> tauri::Result<(
         .title("Settings")
         .inner_size(size.width, size.height)
         .visible(false)
-        .resizable(cfg!(target_os = "linux"))
+        .resizable(false)
         .maximizable(false)
         .minimizable(false)
         .center();

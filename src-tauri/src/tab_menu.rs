@@ -77,7 +77,7 @@ pub fn show(app: &AppHandle, tab: u32, items: Vec<Item>, extras: Extras, pick: P
         .decorations(false)
         // Rounded corners on Windows 11, like Figma's menus
         .shadow(true)
-        .resizable(cfg!(target_os = "linux"))
+        .resizable(false)
         .maximizable(false)
         .minimizable(false)
         .skip_taskbar(true);
