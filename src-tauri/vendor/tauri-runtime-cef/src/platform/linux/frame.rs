@@ -17,8 +17,8 @@
 //!   `_NET_WM_MOVERESIZE`, the way GTK and Chromium start a move or resize,
 //!   so the window manager moves and resizes the window, snapping and tiling
 //!   it as any other. A press that moves starts a move, a double-click
-//!   toggles maximization. The edges use the resize cursors of the cursor
-//!   theme.
+//!   toggles maximization. The edges have the resize cursors GTK has for its
+//!   own window edges, from the cursor theme the desktop set for GTK.
 //! - Keyboard focus: X gives the focus to the toplevel (or the GTK focus
 //!   window inside it) when the window is activated or clicked, never to the
 //!   browser child, which then never sees a key. Whenever the focus lands in
@@ -47,16 +47,16 @@ const EDGE: i32 = 5;
 const MOVE: u32 = 8;
 
 /// The edges, clockwise from the top left corner: their
-/// `_NET_WM_MOVERESIZE` direction and cursor
-const EDGES: [(u32, &str); 8] = [
-  (0, "top_left_corner"),
-  (1, "top_side"),
-  (2, "top_right_corner"),
-  (3, "right_side"),
-  (4, "bottom_right_corner"),
-  (5, "bottom_side"),
-  (6, "bottom_left_corner"),
-  (7, "left_side"),
+/// `_NET_WM_MOVERESIZE` direction and the cursor GTK shows there
+pub(crate) const EDGES: [(u32, &str); 8] = [
+  (0, "nw-resize"),
+  (1, "n-resize"),
+  (2, "ne-resize"),
+  (3, "e-resize"),
+  (4, "se-resize"),
+  (5, "s-resize"),
+  (6, "sw-resize"),
+  (7, "w-resize"),
 ];
 
 /// The longest gap between the presses of a double-click, in milliseconds
@@ -80,8 +80,6 @@ struct Connection {
   move_resize: u32,
   wm_state: u32,
   maximized: [u32; 2],
-  /// Cursors for `EDGES`
-  cursors: [u32; 8],
 }
 
 #[derive(Default)]
@@ -98,6 +96,8 @@ struct Frame {
   resizable: bool,
   /// Undecorated and resizable: the edges resize it
   resizable_edges: bool,
+  /// Cursors for `EDGES`, from GTK, so from the desktop's cursor theme
+  cursors: [u32; 8],
   edges: Vec<Window>,
   browsers: HashMap<Window, Browser>,
   /// The browser that has the keyboard, or gets it next
@@ -145,23 +145,12 @@ fn connection() -> Option<Arc<Connection>> {
         atom("_NET_WM_STATE_MAXIMIZED_VERT")?,
         atom("_NET_WM_STATE_MAXIMIZED_HORZ")?,
       ];
-      let mut cursors = [x11rb::NONE; 8];
-      let database = x11rb::resource_manager::new_from_default(&connection).ok()?;
-      let handle = x11rb::cursor::Handle::new(&connection, screen, &database)
-        .ok()
-        .and_then(|cookie| cookie.reply().ok());
-      if let Some(handle) = handle {
-        for (cursor, (_, name)) in cursors.iter_mut().zip(EDGES) {
-          *cursor = handle.load_cursor(&connection, name).unwrap_or(x11rb::NONE);
-        }
-      }
       let connection = Arc::new(Connection {
         connection,
         root,
         move_resize,
         wm_state,
         maximized,
-        cursors,
       });
       let events = connection.clone();
       std::thread::Builder::new()
@@ -180,7 +169,13 @@ fn with_state<T>(f: impl FnOnce(&mut State) -> T) -> T {
 
 /// Gives toplevel `window`, whose browsers are children of `host`, a frame's
 /// moving, resizing and keyboard handling
-pub(crate) fn attach(window: Window, host: Window, decorated: bool, resizable: bool) {
+pub(crate) fn attach(
+  window: Window,
+  host: Window,
+  decorated: bool,
+  resizable: bool,
+  cursors: [u32; 8],
+) {
   let Some(x) = connection() else {
     return;
   };
@@ -194,6 +189,7 @@ pub(crate) fn attach(window: Window, host: Window, decorated: bool, resizable: b
         host,
         resizable,
         resizable_edges: false,
+        cursors,
         edges: Vec::new(),
         browsers: HashMap::new(),
         focused: None,
@@ -234,12 +230,13 @@ pub(crate) fn set_frame(window: Window, decorated: bool, resizable: bool) {
     let frame = state.frames.get_mut(&window)?;
     frame.resizable = resizable;
     frame.resizable_edges = resizable_edges;
-    Some(!frame.edges.is_empty())
+    Some((!frame.edges.is_empty(), frame.cursors))
   });
   match (resizable_edges, had_edges) {
-    (true, Some(false)) => {
-      let edges: Vec<Window> = (0..EDGES.len())
-        .filter_map(|edge| x.input_window(window, x.cursors[edge]))
+    (true, Some((false, cursors))) => {
+      let edges: Vec<Window> = cursors
+        .into_iter()
+        .filter_map(|cursor| x.input_window(window, cursor))
         .collect();
       with_state(|state| {
         if let Some(frame) = state.frames.get_mut(&window) {
@@ -247,7 +244,7 @@ pub(crate) fn set_frame(window: Window, decorated: bool, resizable: bool) {
         }
       });
     }
-    (false, Some(true)) => {
+    (false, Some((true, _))) => {
       let edges = with_state(|state| {
         let frame = state.frames.get_mut(&window)?;
         Some(std::mem::take(&mut frame.edges))

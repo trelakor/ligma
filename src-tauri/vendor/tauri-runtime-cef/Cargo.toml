@@ -148,7 +148,10 @@ version = "2.21"
 
 [target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))'.dependencies.x11rb]
 version = "0.13"
-features = ["xfixes", "shape", "cursor", "resource_manager"]
+features = ["xfixes", "shape"]
+
+[target.'cfg(any(target_os = "linux", target_os = "dragonfly", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))'.dependencies.gdk4-x11]
+version = "0.11"
 
 [target.'cfg(target_os = "macos")'.dependencies.libc]
 version = "0.2"

@@ -175,6 +175,44 @@ impl AppWindow {
     window_xid(self.window.as_ref())
   }
 
+  /// The cursors GTK shows on a window's edges, as X11 cursors for the frame's
+  /// (see `frame::EDGES`). GTK loads them from the cursor theme and size the
+  /// desktop set for it. GDK frees an X11 cursor with its `GdkCursor`, so these
+  /// are kept for as long as the app runs
+  pub(crate) fn resize_cursors(&self) -> [u32; 8] {
+    use gtk::prelude::*;
+    thread_local! {
+      static CURSORS: std::cell::OnceCell<(Vec<gtk::gdk::Cursor>, [u32; 8])> = const { std::cell::OnceCell::new() };
+    }
+    let Some(display) = self
+      .window
+      .gtk_window()
+      .map(|window| WidgetExt::display(&window))
+      .and_then(|display| display.downcast::<gdk4_x11::X11Display>().ok())
+    else {
+      return [0; 8];
+    };
+    CURSORS.with(|cursors| {
+      cursors
+        .get_or_init(|| {
+          let kept: Vec<gtk::gdk::Cursor> = super::frame::EDGES
+            .iter()
+            .filter_map(|(_, name)| gtk::gdk::Cursor::from_name(name, None))
+            .collect();
+          let mut ids = [0; 8];
+          if kept.len() == ids.len() {
+            for (id, cursor) in ids.iter_mut().zip(&kept) {
+              *id = display.xcursor(cursor) as u32;
+            }
+          }
+          // Made on GDK's own connection: they exist before the frame's uses them
+          display.sync();
+          (kept, ids)
+        })
+        .1
+    })
+  }
+
   pub(crate) fn raise_native(&self) {
     super::utils::activate_window(self.xid());
   }

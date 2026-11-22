@@ -857,6 +857,7 @@ impl<T: UserEvent> WinitCefApp<T> {
         appwindow.cef_host_handle() as _,
         appwindow.window.is_decorated(),
         appwindow.window.is_resizable(),
+        appwindow.resize_cursors(),
       );
       if appwindow.attrs.unfocusable {
         crate::platform::linux::frame::set_focusable(appwindow.xid() as _, false);
