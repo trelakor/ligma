@@ -15,7 +15,7 @@ use tauri_runtime::dynamic::{DynWebviewAttributes, DynWebviewDispatcher, DynWind
 
 use crate::{
   CefWebviewAttributes, CefWebviewDispatcher, ChromeCommandGroup, ConsoleMessage, DevToolsProtocol,
-  FrameEvent, NewWindowOpener, RuntimeStyle,
+  FrameEvent, NewWindowOpener, PreKeyEvent, RuntimeStyle,
 };
 
 type Result<T> = std::result::Result<T, tauri::Error>;
@@ -294,6 +294,16 @@ pub trait WebviewWindowBuilderCefExt {
   #[must_use]
   fn on_console_message<F: Fn(ConsoleMessage) + Send + Sync + 'static>(self, handler: F) -> Self;
 
+  /// Sees the webview's key events before the page does, for the
+  /// application's keyboard shortcuts. Returning `true` takes the event, so
+  /// the page never sees it.
+  ///
+  /// The callback runs synchronously on CEF's UI thread, so it must return
+  /// promptly and must not wait for an event-loop operation. It is scoped to
+  /// this webview's own native browser.
+  #[must_use]
+  fn on_pre_key_event<F: Fn(PreKeyEvent) -> bool + Send + Sync + 'static>(self, handler: F) -> Self;
+
   /// Keeps the named families of Chrome commands rather than swallowing them.
   ///
   /// A Chrome style browser keeps its whole accelerator table live even hosted as a
@@ -386,6 +396,17 @@ where
     self
   }
 
+  fn on_pre_key_event<F: Fn(PreKeyEvent) -> bool + Send + Sync + 'static>(
+    mut self,
+    handler: F,
+  ) -> Self {
+    let handler = Arc::new(handler);
+    with_cef_webview_attributes(self.runtime_specific_attributes_mut(), |attributes| {
+      attributes.pre_key_event_handler = Some(handler);
+    });
+    self
+  }
+
   fn allow_chrome_commands<I: IntoIterator<Item = ChromeCommandGroup>>(
     mut self,
     groups: I,
@@ -439,6 +460,16 @@ pub trait WebviewBuilderCefExt {
   /// of a DevTools window opened on this webview is reported here.
   #[must_use]
   fn on_console_message<F: Fn(ConsoleMessage) + Send + Sync + 'static>(self, handler: F) -> Self;
+
+  /// Sees the webview's key events before the page does, for the
+  /// application's keyboard shortcuts. Returning `true` takes the event, so
+  /// the page never sees it.
+  ///
+  /// The callback runs synchronously on CEF's UI thread, so it must return
+  /// promptly and must not wait for an event-loop operation. It is scoped to
+  /// this webview's own native browser.
+  #[must_use]
+  fn on_pre_key_event<F: Fn(PreKeyEvent) -> bool + Send + Sync + 'static>(self, handler: F) -> Self;
 
   /// Keeps the named families of Chrome commands rather than swallowing them.
   ///
@@ -496,6 +527,17 @@ where
     let handler = Arc::new(handler);
     with_cef_webview_attributes(self.runtime_specific_attributes_mut(), |attributes| {
       attributes.console_message_handler = Some(handler);
+    });
+    self
+  }
+
+  fn on_pre_key_event<F: Fn(PreKeyEvent) -> bool + Send + Sync + 'static>(
+    mut self,
+    handler: F,
+  ) -> Self {
+    let handler = Arc::new(handler);
+    with_cef_webview_attributes(self.runtime_specific_attributes_mut(), |attributes| {
+      attributes.pre_key_event_handler = Some(handler);
     });
     self
   }

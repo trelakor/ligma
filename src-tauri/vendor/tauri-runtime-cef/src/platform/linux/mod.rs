@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: MIT
 
 mod event_loop;
+pub(crate) mod frame;
 mod monitor;
 mod taskbar;
 mod utils;

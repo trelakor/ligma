@@ -14,6 +14,7 @@ type CefOsEvent<'a> = Option<&'a mut cef::sys::MSG>;
 wrap_keyboard_handler! {
   pub struct TauriCefKeyboardHandler {
     devtools_enabled: bool,
+    pre_key_event_handler: Option<std::sync::Arc<crate::PreKeyEventHandler>>,
   }
 
   impl KeyboardHandler {
@@ -24,6 +25,12 @@ wrap_keyboard_handler! {
       _os_event: CefOsEvent<'_>,
       _is_keyboard_shortcut: Option<&mut ::std::os::raw::c_int>,
     ) -> ::std::os::raw::c_int {
+      if let (Some(handler), Some(event)) = (&self.pre_key_event_handler, event)
+        && handler(pre_key_event(event))
+      {
+        return 1;
+      }
+
       // If devtools is disabled, block devtools keyboard shortcuts.
       if !self.devtools_enabled {
         let Some(event) = event else {
@@ -84,5 +91,30 @@ wrap_keyboard_handler! {
 
       0
     }
+  }
+}
+
+fn pre_key_event(event: &KeyEvent) -> crate::PreKeyEvent {
+  use cef::sys::{cef_event_flags_t, cef_key_event_type_t};
+  #[cfg(windows)]
+  let modifiers = event.modifiers as u32;
+  #[cfg(not(windows))]
+  let modifiers = event.modifiers;
+  let flag = |flag: cef_event_flags_t| modifiers & (flag.0 as u32) != 0;
+  let kind = if event.type_ == cef_key_event_type_t::KEYEVENT_KEYUP.into() {
+    crate::PreKeyEventKind::KeyUp
+  } else if event.type_ == cef_key_event_type_t::KEYEVENT_CHAR.into() {
+    crate::PreKeyEventKind::Char
+  } else {
+    crate::PreKeyEventKind::KeyDown
+  };
+  crate::PreKeyEvent {
+    kind,
+    key_code: event.windows_key_code,
+    ctrl: flag(cef_event_flags_t::EVENTFLAG_CONTROL_DOWN),
+    shift: flag(cef_event_flags_t::EVENTFLAG_SHIFT_DOWN),
+    alt: flag(cef_event_flags_t::EVENTFLAG_ALT_DOWN),
+    meta: flag(cef_event_flags_t::EVENTFLAG_COMMAND_DOWN),
+    repeat: flag(cef_event_flags_t::EVENTFLAG_IS_REPEAT),
   }
 }

@@ -91,6 +91,51 @@ const DRAG_DROP_INIT_SCRIPT: &str = r#"
 })();
 "#;
 
+/// Tauri's drag regions as Chromium's own, for `on_draggable_regions_changed`
+/// on Linux: `data-tauri-drag-region` as `app-region`, with the meaning
+/// Tauri's `drag.js` gives its values. A bare or `"true"` region drags by
+/// itself, not by what's in it; `"deep"` drags by everything in it but
+/// clickable elements; `"false"` doesn't drag
+#[cfg(any(
+  target_os = "linux",
+  target_os = "dragonfly",
+  target_os = "freebsd",
+  target_os = "netbsd",
+  target_os = "openbsd"
+))]
+const DRAG_REGION_INIT_SCRIPT: &str = r#"
+(function () {
+  if (window.__TAURI_CEF_DRAG_REGIONS__) {
+    return;
+  }
+  window.__TAURI_CEF_DRAG_REGIONS__ = true;
+  const clickable = 'a, button, input, select, textarea, label, summary, [contenteditable]:not([contenteditable="false"]), [tabindex]:not([tabindex="-1"]), [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="checkbox"], [role="radio"], [role="switch"], [role="option"]';
+  const sheet = new CSSStyleSheet();
+  sheet.replaceSync(`
+    [data-tauri-drag-region] * { app-region: no-drag; }
+    [data-tauri-drag-region="deep"] * { app-region: drag; }
+    [data-tauri-drag-region="deep"] :where(${clickable}) { app-region: no-drag; }
+    [data-tauri-drag-region="false"], [data-tauri-drag-region="false"] * { app-region: no-drag; }
+    [data-tauri-drag-region]:not([data-tauri-drag-region="false"]) { app-region: drag; }
+  `);
+  document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+})();
+"#;
+
+#[cfg(any(
+  target_os = "linux",
+  target_os = "dragonfly",
+  target_os = "freebsd",
+  target_os = "netbsd",
+  target_os = "openbsd"
+))]
+pub(crate) fn drag_region_initialization_script() -> InitializationScript {
+  InitializationScript {
+    script: DRAG_REGION_INIT_SCRIPT.to_string(),
+    for_main_frame_only: true,
+  }
+}
+
 pub(crate) fn drag_drop_initialization_script() -> InitializationScript {
   InitializationScript {
     script: DRAG_DROP_INIT_SCRIPT.to_string(),
@@ -144,6 +189,7 @@ fn collect_drag_data_paths(drag_data: &mut DragData) -> Vec<PathBuf> {
 wrap_drag_handler! {
   pub struct TauriCefDragHandler {
     drag_drop_state: Arc<Mutex<DragDropState>>,
+    drag_drop_enabled: bool,
   }
 
   impl DragHandler {
@@ -153,6 +199,9 @@ wrap_drag_handler! {
       drag_data: Option<&mut DragData>,
       _mask: DragOperationsMask,
     ) -> ::std::os::raw::c_int {
+      if !self.drag_drop_enabled {
+        return 0;
+      }
       let mut state = self.drag_drop_state.lock().unwrap();
       state.entered = false;
       state.paths = drag_data
@@ -163,6 +212,58 @@ wrap_drag_handler! {
       // Let Chromium continue with the drag operation so the injected script can
       // report over/drop/leave with accurate viewport positions.
       0
+    }
+
+    /// The page's `app-region: drag` areas, which move the window on Linux,
+    /// where the browser is an X11 child GTK sees no events of (see
+    /// `platform::linux::frame`). Elsewhere the browser handles them itself
+    fn on_draggable_regions_changed(
+      &self,
+      browser: Option<&mut Browser>,
+      _frame: Option<&mut Frame>,
+      regions: Option<&[DraggableRegion]>,
+    ) {
+      #[cfg(any(
+        target_os = "linux",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+      ))]
+      {
+        let Some(host) = browser.and_then(|browser| browser.host()) else {
+          return;
+        };
+        let browser = host.window_handle() as crate::platform::linux::frame::Window;
+        if browser == 0 {
+          return;
+        }
+        // Regions are in DIPs; X11 has one device scale factor for every display
+        let scale = cef::display_get_primary()
+          .map(|display| display.device_scale_factor() as f64)
+          .filter(|scale| *scale > 0.0)
+          .unwrap_or(1.0);
+        let mut found = crate::platform::linux::frame::Regions::default();
+        for region in regions.unwrap_or_default() {
+          let bounds = &region.bounds;
+          let rect = [bounds.x, bounds.y, bounds.width, bounds.height]
+            .map(|value| (value as f64 * scale).round() as i32);
+          if region.draggable != 0 {
+            found.drag.push(rect);
+          } else {
+            found.no_drag.push(rect);
+          }
+        }
+        crate::platform::linux::frame::set_draggable_regions(browser, found);
+      }
+      #[cfg(not(any(
+        target_os = "linux",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+      )))]
+      let _ = (browser, regions);
     }
   }
 }

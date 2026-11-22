@@ -402,6 +402,43 @@ pub enum ConsoleMessageLevel {
 /// Synchronous observer of renderer console output.
 pub type ConsoleMessageHandler = dyn Fn(ConsoleMessage) + Send + Sync + 'static;
 
+/// What kind of key event a [`PreKeyEvent`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreKeyEventKind {
+  /// A key went down.
+  KeyDown,
+  /// A key went up.
+  KeyUp,
+  /// A character was typed.
+  Char,
+}
+
+/// A key event in a webview, before the page sees it: what an application's
+/// keyboard shortcuts are matched against, as WebView2's
+/// `AcceleratorKeyPressed` is on Windows.
+#[derive(Debug, Clone, Copy)]
+pub struct PreKeyEvent {
+  /// What kind of event it is.
+  pub kind: PreKeyEventKind,
+  /// The key's Windows virtual-key code, which CEF gives on every platform
+  /// (`0x54` for T, `0x09` for Tab and so on).
+  pub key_code: i32,
+  /// Control was down.
+  pub ctrl: bool,
+  /// Shift was down.
+  pub shift: bool,
+  /// Alt (Option on macOS) was down.
+  pub alt: bool,
+  /// Command on macOS, the Super key elsewhere, was down.
+  pub meta: bool,
+  /// The key is held down and repeating.
+  pub repeat: bool,
+}
+
+/// Sees a webview's key events before the page does, see [`PreKeyEvent`].
+/// Returning `true` takes the event, so the page never sees it.
+pub type PreKeyEventHandler = dyn Fn(PreKeyEvent) -> bool + Send + Sync + 'static;
+
 /// Last look at a webview's [`cef::BrowserSettings`] before its browser is created.
 pub type BrowserSettingsCallback = dyn Fn(&mut cef::BrowserSettings) + Send + Sync + 'static;
 
@@ -787,6 +824,10 @@ impl<T: UserEvent> WinitCefApp<T> {
       console_message_handler: pending
         .runtime_specific_attributes
         .console_message_handler
+        .clone(),
+      pre_key_event_handler: pending
+        .runtime_specific_attributes
+        .pre_key_event_handler
         .clone(),
       permission_request_handler: pending.permission_request_handler.take().map(Arc::from),
       web_content_process_terminate_handler,
@@ -1516,6 +1557,10 @@ pub struct CefWebviewAttributes {
   /// Scoped to this webview's own native browser, so neither a CEF-owned popup's
   /// output nor that of a DevTools window opened on this webview is reported here.
   pub console_message_handler: Option<Arc<ConsoleMessageHandler>>,
+  /// Sees the key events before the page does, see [`PreKeyEvent`].
+  ///
+  /// Scoped to this webview's own native browser, like `console_message_handler`.
+  pub pre_key_event_handler: Option<Arc<PreKeyEventHandler>>,
   /// Families of Chrome commands this webview keeps rather than swallows.
   ///
   /// Empty by default, which blocks every group in [`ChromeCommandGroup`].
@@ -1540,6 +1585,7 @@ impl std::fmt::Debug for CefWebviewAttributes {
         "console_message_handler",
         &self.console_message_handler.is_some(),
       )
+      .field("pre_key_event_handler", &self.pre_key_event_handler.is_some())
       .field("allowed_chrome_commands", &self.allowed_chrome_commands)
       .field(
         "browser_settings_callback",
@@ -1594,6 +1640,17 @@ fn is_alloy_style(runtime_style: Option<RuntimeStyle>) -> bool {
 
 pub(crate) fn initialization_scripts(attrs: &mut WebviewAttributes) -> Arc<Vec<CefInitScript>> {
   let mut initialization_scripts = Vec::new();
+
+  #[cfg(any(
+    target_os = "linux",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd"
+  ))]
+  initialization_scripts.push(CefInitScript::new(
+    browser_client::drag_region_initialization_script(),
+  ));
 
   if attrs.drag_drop_handler_enabled {
     let drag_script = browser_client::drag_drop_initialization_script();

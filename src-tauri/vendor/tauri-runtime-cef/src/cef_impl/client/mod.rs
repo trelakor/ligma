@@ -18,6 +18,7 @@ mod context_menu;
 mod display;
 mod download;
 mod drag;
+mod focus;
 mod frame;
 mod keyboard;
 mod life_span;
@@ -29,11 +30,20 @@ use command::{TauriCefCommandHandler, TauriCefCommandHandlerArgs};
 use context_menu::TauriCefContextMenuHandler;
 use display::{TauriCefDisplayHandler, TauriCefDisplayHandlerArgs};
 use download::TauriCefDownloadHandler;
+use focus::TauriCefFocusHandler;
 use drag::TauriCefDragHandler;
 pub(crate) use drag::{
   DragDropEventTarget, DragDropScriptEvent, DragDropState, WebDragDropResourceRequestHandler,
   WebDragDropResourceRequestHandlerArgs, drag_drop_initialization_script, event_from_script_event,
 };
+#[cfg(any(
+  target_os = "linux",
+  target_os = "dragonfly",
+  target_os = "freebsd",
+  target_os = "netbsd",
+  target_os = "openbsd"
+))]
+pub(crate) use drag::drag_region_initialization_script;
 use keyboard::TauriCefKeyboardHandler;
 use life_span::{TauriCefChildLifeSpanHandler, TauriCefChildLifeSpanHandlerArgs};
 use load::TauriCefLoadHandler;
@@ -52,6 +62,7 @@ pub(crate) struct TauriCefBrowserClientHandlers<T: UserEvent> {
     Option<Arc<tauri_runtime::webview::NewWindowHandler<T, CefRuntime<T>>>>,
   pub(crate) download_handler: Option<Arc<tauri_runtime::webview::DownloadHandler>>,
   pub(crate) console_message_handler: Option<Arc<crate::ConsoleMessageHandler>>,
+  pub(crate) pre_key_event_handler: Option<Arc<crate::PreKeyEventHandler>>,
   pub(crate) permission_request_handler: Option<Arc<PermissionRequestHandler>>,
   pub(crate) web_content_process_terminate_handler:
     Option<Arc<tauri_runtime::webview::OnWebContentProcessTerminateHandler>>,
@@ -68,6 +79,7 @@ impl<T: UserEvent> Clone for TauriCefBrowserClientHandlers<T> {
       new_window_handler: self.new_window_handler.clone(),
       download_handler: self.download_handler.clone(),
       console_message_handler: self.console_message_handler.clone(),
+      pre_key_event_handler: self.pre_key_event_handler.clone(),
       permission_request_handler: self.permission_request_handler.clone(),
       web_content_process_terminate_handler: self.web_content_process_terminate_handler.clone(),
     }
@@ -110,9 +122,10 @@ wrap_with_args! {
     }
 
     fn drag_handler(&self) -> Option<DragHandler> {
-      self
-        .drag_drop_handler_enabled
-        .then(|| TauriCefDragHandler::new(self.drag_drop_state.clone()))
+      Some(TauriCefDragHandler::new(
+        self.drag_drop_state.clone(),
+        self.drag_drop_handler_enabled,
+      ))
     }
 
     fn request_handler(&self) -> Option<RequestHandler> {
@@ -201,6 +214,7 @@ wrap_with_args! {
             // SSO or OAuth window's URLs to an observer registered for the app's
             // own content.
             console_message_handler: None,
+            pre_key_event_handler: None,
             ipc_handler: None,
             on_page_load_handler: None,
             document_title_changed_handler: None,
@@ -254,8 +268,15 @@ wrap_with_args! {
       Some(TauriCefContextMenuHandler::new(self.devtools_enabled))
     }
 
+    fn focus_handler(&self) -> Option<FocusHandler> {
+      Some(TauriCefFocusHandler::new())
+    }
+
     fn keyboard_handler(&self) -> Option<KeyboardHandler> {
-      Some(TauriCefKeyboardHandler::new(self.devtools_enabled))
+      Some(TauriCefKeyboardHandler::new(
+        self.devtools_enabled,
+        self.handlers.pre_key_event_handler.clone(),
+      ))
     }
 
     fn command_handler(&self) -> Option<CommandHandler> {

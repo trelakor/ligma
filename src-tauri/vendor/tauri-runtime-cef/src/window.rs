@@ -850,6 +850,12 @@ impl<T: UserEvent> WinitCefApp<T> {
       appwindow.set_visible_on_all_workspaces(appwindow.attrs.visible_on_all_workspaces);
       appwindow.set_skip_taskbar(appwindow.attrs.skip_taskbar);
       appwindow.apply_transient_for();
+      crate::platform::linux::frame::attach(
+        appwindow.xid() as _,
+        appwindow.cef_host_handle() as _,
+        appwindow.window.is_decorated(),
+        appwindow.window.is_resizable(),
+      );
     }
 
     #[cfg(windows)]
@@ -1130,7 +1136,21 @@ impl<T: UserEvent> WinitCefApp<T> {
         })
       }
       WindowMessage::SetEnabled(value) => appwindow.set_enabled(value),
-      WindowMessage::SetResizable(value) => window.set_resizable(value),
+      WindowMessage::SetResizable(value) => {
+        window.set_resizable(value);
+        #[cfg(any(
+          target_os = "linux",
+          target_os = "dragonfly",
+          target_os = "freebsd",
+          target_os = "netbsd",
+          target_os = "openbsd"
+        ))]
+        crate::platform::linux::frame::set_frame(
+          appwindow.xid() as _,
+          window.is_decorated(),
+          window.is_resizable(),
+        );
+      }
       WindowMessage::SetTitle(title) => window.set_title(&title),
       WindowMessage::Maximize => window.set_maximized(true),
       WindowMessage::Unmaximize => window.set_maximized(false),
@@ -1140,6 +1160,18 @@ impl<T: UserEvent> WinitCefApp<T> {
       WindowMessage::Hide => window.set_visible(false),
       WindowMessage::SetDecorations(value) => {
         window.set_decorations(value);
+        #[cfg(any(
+          target_os = "linux",
+          target_os = "dragonfly",
+          target_os = "freebsd",
+          target_os = "netbsd",
+          target_os = "openbsd"
+        ))]
+        crate::platform::linux::frame::set_frame(
+          appwindow.xid() as _,
+          window.is_decorated(),
+          window.is_resizable(),
+        );
         #[cfg(target_os = "macos")]
         appwindow.apply_movability();
       }
