@@ -221,9 +221,14 @@ fn shut_down(app: &tauri::AppHandle) {
 /// (WKWebView) and Windows (WebView2), and Chromium through CEF on Linux,
 /// which has no system Chromium webview to borrow. CEF runs under X11
 /// (XWayland on Wayland), as it embeds webviews as X windows
+///
+/// A second Ligma on Linux stops in Chromium, which finds its profile in
+/// use, before `tauri_plugin_single_instance` could run. Chromium hands its
+/// command line to the running Ligma instead, where the links with these
+/// schemes arrive as `RunEvent::Opened` (see `main`)
 #[cfg(target_os = "linux")]
 fn engine() -> tauri_runtime_cef::Cef {
-    tauri_runtime_cef::Cef::default()
+    tauri_runtime_cef::Cef::default().deep_link_schemes(["figma".to_owned(), presence::launch_scheme()])
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -438,11 +443,31 @@ fn main() {
             Ok(())
         })
         .build(tauri::generate_context!())
-        .expect("error while building Ligma")
-        .run(|app, event| {
-            if let RunEvent::Exit = event {
+        .unwrap_or_else(|error| {
+            // A second Ligma on Linux, whose links Chromium has handed to the
+            // running one (see `engine`)
+            #[cfg(target_os = "linux")]
+            if std::env::args().skip(1).any(|arg| arg.contains("://")) {
+                log::info!("Another Ligma is running: {error}");
+                std::process::exit(0);
+            }
+            panic!("error while building Ligma: {error}")
+        })
+        .run(|app, event| match event {
+            RunEvent::Exit => {
                 shut_down(app);
                 updater::install_on_quit(app);
             }
+            // A link a second Ligma was started with, on Linux
+            #[cfg(target_os = "linux")]
+            RunEvent::Opened { urls } => {
+                if let Some(window) = tabs::focused_window(app) {
+                    let _ = window.unminimize();
+                    let _ = window.set_focus();
+                }
+                let app = app.clone();
+                std::thread::spawn(move || auth::on_args(&app, urls.into_iter().map(String::from)));
+            }
+            _ => {}
         });
 }
