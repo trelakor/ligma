@@ -1884,7 +1884,7 @@ impl Bar {
             }
             Some(Bar {
                 label: window.label().to_owned(),
-                origin: window.inner_position().ok()?,
+                origin: crate::tabs::content_origin(&window).ok()?,
                 width: window.inner_size().ok()?.width as f64,
                 px: window.scale_factor().ok()? * scale(app),
             })
@@ -1952,7 +1952,7 @@ impl Zone {
 
 /// Where tabs go in `window`, in screen pixels
 fn tabs_on_screen(app: &AppHandle, window: &Window) -> Option<crate::split::Rect> {
-    let origin = window.inner_position().ok()?;
+    let origin = crate::tabs::content_origin(&window).ok()?;
     let factor = window.scale_factor().ok()?;
     let size = content_size(app, window).ok()?;
     let (left, top) = (origin.x as f64, origin.y as f64 + bar_height(app) * factor);
@@ -2328,7 +2328,7 @@ pub fn on_menu(app: &AppHandle, item: &str) -> tauri::Result<()> {
         "new-window" => {
             // A little right of and below the window it leaves
             if let Some(window) = window_of(app, id) {
-                let (origin, px) = (window.inner_position()?, window.scale_factor()? * scale(app));
+                let (origin, px) = (crate::tabs::content_origin(&window)?, window.scale_factor()? * scale(app));
                 let at = PhysicalPosition::new(
                     origin.x as f64 + (GRIP.0 + 32.0) * px,
                     origin.y as f64 + (GRIP.1 + 32.0) * px,
@@ -2808,6 +2808,17 @@ fn repaint_page_backgrounds(app: &AppHandle) {
         #[cfg(target_os = "macos")]
         crate::wkwebview::set_background(&webview, background);
     }
+}
+
+/// Where `window`'s content starts on screen. On Linux that's its outer
+/// position, as Ligma's windows have no frame there, and the inner one
+/// reads as the screen's corner under CEF's windowing (GTK 4 doesn't say
+/// where a window's content is)
+pub fn content_origin(window: &Window) -> tauri::Result<PhysicalPosition<i32>> {
+    #[cfg(target_os = "linux")]
+    return window.outer_position();
+    #[cfg(not(target_os = "linux"))]
+    window.inner_position()
 }
 
 /// The interface scale (`interfaceScale`), 1 at 100%

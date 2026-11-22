@@ -117,7 +117,7 @@ fn show(app: &AppHandle, tab: u32, left: f64, current: String) -> tauri::Result<
         .decorations(false)
         // Rounded corners on Windows 11, like Figma's menus
         .shadow(true)
-        .resizable(false)
+        .resizable(cfg!(target_os = "linux"))
         .maximizable(false)
         .minimizable(false)
         .skip_taskbar(true);
@@ -302,7 +302,7 @@ pub async fn emoji_picker_ready(app: AppHandle, webview: Webview, width: f64, he
     let Some(window) = app.get_webview_window(WINDOW) else {
         return;
     };
-    let (Ok(origin), Ok(size), Ok(scale)) = (main.inner_position(), main.inner_size(), main.scale_factor()) else {
+    let (Ok(origin), Ok(size), Ok(scale)) = (crate::tabs::content_origin(&main), main.inner_size(), main.scale_factor()) else {
         return;
     };
     // CSS pixels at the interface scale, to screen pixels

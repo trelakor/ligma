@@ -62,7 +62,7 @@ fn show(app: &AppHandle, tab: u32, left: f64) -> tauri::Result<()> {
         .focused(false)
         .focusable(false)
         .decorations(false)
-        .resizable(false)
+        .resizable(cfg!(target_os = "linux"))
         .maximizable(false)
         .minimizable(false)
         .skip_taskbar(true);
@@ -93,6 +93,8 @@ fn show(app: &AppHandle, tab: u32, left: f64) -> tauri::Result<()> {
     let window = builder.build()?;
     // Clicks and hovers go to whatever is under the card
     window.set_ignore_cursor_events(true)?;
+    #[cfg(target_os = "linux")]
+    crate::cef::unmanaged(&window);
     #[cfg(windows)]
     crate::frame::refresh(&window);
     #[cfg(target_os = "macos")]
@@ -196,7 +198,7 @@ pub async fn tab_preview_ready(app: AppHandle, webview: Webview, seq: u64, width
     let Some(window) = app.get_webview_window(WINDOW) else {
         return;
     };
-    let (Ok(origin), Ok(size), Ok(scale)) = (main.inner_position(), main.inner_size(), main.scale_factor()) else {
+    let (Ok(origin), Ok(size), Ok(scale)) = (crate::tabs::content_origin(&main), main.inner_size(), main.scale_factor()) else {
         return;
     };
     // CSS pixels at the interface scale, to screen pixels
@@ -247,7 +249,7 @@ fn over_tab_bar(app: &AppHandle, main: &Window) -> bool {
         return false;
     }
     let (Ok(at), Ok(origin), Ok(size), Ok(scale)) =
-        (app.cursor_position(), main.inner_position(), main.inner_size(), main.scale_factor())
+        (app.cursor_position(), crate::tabs::content_origin(&main), main.inner_size(), main.scale_factor())
     else {
         return false;
     };

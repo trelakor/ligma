@@ -3263,6 +3263,7 @@ dependencies = [
  "notify-rust",
  "objc2",
  "ort",
+ "raw-window-handle",
  "reqwest",
  "rfd",
  "rmp-serde",

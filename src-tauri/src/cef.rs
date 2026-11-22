@@ -10,6 +10,11 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Manager, Url, Webview};
 use tauri_runtime_cef::{DevToolsProtocol, WebviewCefExt};
 
+// Ligma's small windows (settings, prompts, menus, the preview card) are
+// built resizable on Linux, though nothing lets users resize them: under
+// GTK 4 a window that isn't keeps the size it was built with, and those
+// windows are sized to their content once it's drawn
+
 /// CEF's lighter style, without Chrome's own shortcuts. Chrome style takes
 /// `Ctrl+T`, `Ctrl+W` and `Ctrl+Tab` for its tab strip before the page sees
 /// them, and the runtime drops them, as an app window has no tab strip
@@ -282,4 +287,18 @@ pub fn keep_keyboard_on_pages() {
             crate::x11::focus(page);
         }
     });
+}
+
+/// Leaves `window`, still hidden, to Ligma rather than the window manager,
+/// as a tooltip is: it never takes the keyboard, which would close it (a
+/// tab's preview card follows its window's focus), and shows exactly where
+/// Ligma puts it. Under GTK 4 a window can't just decline the keyboard
+pub fn unmanaged(window: &tauri::WebviewWindow) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    if let RawWindowHandle::Xlib(handle) = handle.as_raw() {
+        crate::x11::set_override_redirect(handle.window as crate::x11::Window);
+    }
 }

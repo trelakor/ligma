@@ -644,7 +644,7 @@ pub fn canvas_on_screen(app: &AppHandle, window: &Window, active: u32) -> Option
         })
         .ok()?;
     let geometry = rx.recv_timeout(std::time::Duration::from_millis(400)).ok()??;
-    let origin = window.inner_position().ok()?;
+    let origin = crate::tabs::content_origin(&window).ok()?;
     let factor = window.scale_factor().ok()?;
     let px = factor * crate::tabs::scale(app);
     let top = origin.y as f64 + crate::tabs::bar_height(app) * factor;
@@ -668,7 +668,7 @@ pub fn show_hint(app: &AppHandle, owner: &Window, rect: Rect) {
                 .focused(false)
                 .focusable(false)
                 .decorations(false)
-                .resizable(false)
+                .resizable(cfg!(target_os = "linux"))
                 .skip_taskbar(true)
                 .shadow(false);
             // See-through on Windows and Linux; macOS needs private API for
@@ -686,6 +686,8 @@ pub fn show_hint(app: &AppHandle, owner: &Window, rect: Rect) {
                 return;
             };
             let _ = window.set_ignore_cursor_events(true);
+            #[cfg(target_os = "linux")]
+            crate::cef::unmanaged(&window);
             #[cfg(windows)]
             crate::frame::refresh(&window);
             #[cfg(target_os = "macos")]
@@ -804,7 +806,7 @@ fn carry(app: &AppHandle, from: u32) {
     // In the target's half, or else the source's
     let mut there = true;
     while crate::tabs::mouse_down() {
-        let (Ok(at), Ok(origin), Ok(factor)) = (app.cursor_position(), window.inner_position(), window.scale_factor()) else {
+        let (Ok(at), Ok(origin), Ok(factor)) = (app.cursor_position(), crate::tabs::content_origin(&window), window.scale_factor()) else {
             break;
         };
         if last != Some(at) {
