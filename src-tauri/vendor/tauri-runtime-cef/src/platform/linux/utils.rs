@@ -26,26 +26,15 @@ thread_local! {
   static DISPLAY: RefCell<Option<Display>> = const { RefCell::new(None) };
 }
 
-pub(super) fn with_cef_display<R>(
-  default: R,
-  f: impl FnOnce(&xlib::Xlib, *mut xlib::Display) -> R,
-) -> R {
-  let Some(xlib) = XLIB.as_ref() else {
-    return default;
-  };
-  let display = cef::get_xdisplay() as *mut xlib::Display;
-  if display.is_null() {
-    return default;
-  }
-
-  let result = f(xlib, display);
-  unsafe {
-    (xlib.XFlush)(display);
-  }
-  result
-}
-
+/// Runs `f` on an X11 connection of our own, when GTK is on X11. Under Wayland `DISPLAY`
+/// is Xwayland's, which has none of our windows
 pub(super) fn with_x11<R>(default: R, f: impl FnOnce(&xlib::Xlib, *mut xlib::Display) -> R) -> R {
+  use gtk::prelude::Cast;
+  let on_x11 = gtk::gdk::Display::default()
+    .is_some_and(|display| display.downcast::<gdk4_x11::X11Display>().is_ok());
+  if !on_x11 {
+    return default;
+  }
   let Some(xlib) = XLIB.as_ref() else {
     return default;
   };

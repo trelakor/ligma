@@ -483,9 +483,8 @@ pub(crate) struct AppWindow {
     target_os = "netbsd",
     target_os = "openbsd"
   ))]
-  /// X11 parent for CEF browser children, sized to the GTK content area so
-  /// GTK UI like menus stays outside the native CEF child-window stack.
-  pub(crate) cef_host: crate::platform::linux::CefX11Host,
+  /// Where the window's webviews are, the GTK content area
+  pub(crate) cef_host: crate::platform::linux::CefHost,
   #[cfg(any(
     target_os = "linux",
     target_os = "dragonfly",
@@ -548,6 +547,23 @@ pub(crate) struct AppWindowAttrs {
 }
 
 impl AppWindow {
+  #[cfg(any(
+    target_os = "linux",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd"
+  ))]
+  /// Whether the window's webviews can take the keyboard
+  pub(crate) fn set_focusable(&mut self, focusable: bool) {
+    use gtk::prelude::WidgetExt;
+    self.attrs.unfocusable = !focusable;
+    for child in &self.children {
+      child.view.set_focusable(focusable);
+      child.view.set_focus_on_click(focusable);
+    }
+  }
+
   #[cfg(any(
     target_os = "linux",
     target_os = "dragonfly",
@@ -817,8 +833,8 @@ impl<T: UserEvent> WinitCefApp<T> {
       target_os = "netbsd",
       target_os = "openbsd"
     ))]
-    let cef_host = crate::platform::linux::CefX11Host::new(window.as_ref()).ok_or_else(|| {
-      Error::CreateWindow("failed to create the X11 host for the CEF browser".into())
+    let cef_host = crate::platform::linux::CefHost::new(window.as_ref()).ok_or_else(|| {
+      Error::CreateWindow("failed to create the GTK host for the CEF browser".into())
     })?;
 
     let winit_id = window.id();
@@ -888,16 +904,6 @@ impl<T: UserEvent> WinitCefApp<T> {
       appwindow.set_visible_on_all_workspaces(appwindow.attrs.visible_on_all_workspaces);
       appwindow.set_skip_taskbar(appwindow.attrs.skip_taskbar);
       appwindow.apply_transient_for();
-      crate::platform::linux::frame::attach(
-        appwindow.xid() as _,
-        appwindow.cef_host_handle() as _,
-        appwindow.window.is_decorated(),
-        appwindow.window.is_resizable(),
-        appwindow.resize_cursors(),
-      );
-      if appwindow.attrs.unfocusable {
-        crate::platform::linux::frame::set_focusable(appwindow.xid() as _, false);
-      }
     }
 
     #[cfg(windows)]
@@ -1191,18 +1197,6 @@ impl<T: UserEvent> WinitCefApp<T> {
       WindowMessage::SetEnabled(value) => appwindow.set_enabled(value),
       WindowMessage::SetResizable(value) => {
         window.set_resizable(value);
-        #[cfg(any(
-          target_os = "linux",
-          target_os = "dragonfly",
-          target_os = "freebsd",
-          target_os = "netbsd",
-          target_os = "openbsd"
-        ))]
-        crate::platform::linux::frame::set_frame(
-          appwindow.xid() as _,
-          window.is_decorated(),
-          window.is_resizable(),
-        );
       }
       WindowMessage::SetTitle(title) => window.set_title(&title),
       WindowMessage::Maximize => window.set_maximized(true),
@@ -1224,18 +1218,6 @@ impl<T: UserEvent> WinitCefApp<T> {
       }
       WindowMessage::SetDecorations(value) => {
         window.set_decorations(value);
-        #[cfg(any(
-          target_os = "linux",
-          target_os = "dragonfly",
-          target_os = "freebsd",
-          target_os = "netbsd",
-          target_os = "openbsd"
-        ))]
-        crate::platform::linux::frame::set_frame(
-          appwindow.xid() as _,
-          window.is_decorated(),
-          window.is_resizable(),
-        );
         #[cfg(target_os = "macos")]
         appwindow.apply_movability();
       }
@@ -1395,7 +1377,7 @@ impl<T: UserEvent> WinitCefApp<T> {
           target_os = "netbsd",
           target_os = "openbsd"
         ))]
-        crate::platform::linux::frame::set_focusable(appwindow.xid() as _, _focusable);
+        appwindow.set_focusable(_focusable);
       }
       WindowMessage::SetProgressBar(state) => {
         #[cfg(target_os = "macos")]

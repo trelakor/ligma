@@ -17,95 +17,91 @@ use crate::window::AppWindow;
 
 use super::{taskbar, utils::set_wm_state};
 
-/// 24-bit X11 parent for CEF browser children.
-///
-/// GTK owns the toplevel layout and menu widgets, while CEF creates native X11
-/// child windows. This host is kept sized to GTK's content box so CEF renders
-/// below GTK UI instead of covering it. The host uses a 24-bit TrueColor visual
-/// because CEF does not render correctly with the inherited GTK window visual on
-/// all X11 setups.
+/// Where a window's webviews are: GTK widgets showing what CEF renders off screen, each at
+/// its bounds, over the window's content area.
 ///
 /// Hierarchy:
 /// - GtkApplicationWindow
 ///   - GtkBox
 ///     - menu
-///     - content GtkBox
-///   - CefX11Host, positioned over the content GtkBox
-///     - CEF webview
-///     - CEF webview
-///     - CEF webview
-pub(crate) struct CefX11Host {
+///     - GtkOverlay, the content area
+///       - GtkDrawingArea, reporting the content area's size
+///       - GtkFixed
+///         - webview
+///         - webview
+pub(crate) struct CefHost {
   default_vbox: gtk::Box,
-  xid: c_ulong,
-  colormap: c_ulong,
+  area: gtk::Fixed,
   geometry: Rc<HostGeometry>,
   /// CSS provider currently backing this window's background color, kept so it can be removed
   /// from the display instead of accumulating one provider per `set_background_color` call.
   background_color_provider: RefCell<Option<gtk::CssProvider>>,
-  /// Whether the host is mapped; created mapped, unmapped while it only hosts offscreen webviews.
-  mapped: Cell<bool>,
+  id: usize,
 }
 
-/// Geometry of the X11 host, shared with the GTK `layout` handler that keeps it up to date.
+/// Size of the content area, kept up to date as GTK lays the window out
 #[derive(Default)]
 struct HostGeometry {
   size: Cell<PhysicalSize<u32>>,
-  /// Set when [`Self::size`] changed and the CEF children have not been laid out against it yet.
+  /// Set when [`Self::size`] changed and the webviews have not been laid out against it yet.
   needs_relayout: Cell<bool>,
 }
 
-impl CefX11Host {
+impl CefHost {
   pub(crate) fn new(window: &dyn winit::window::Window) -> Option<Self> {
     use gtk::prelude::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static IDS: AtomicUsize = AtomicUsize::new(0);
 
     let gtk_window = window.gtk_window()?;
     let default_vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
     default_vbox.set_hexpand(true);
     default_vbox.set_vexpand(true);
 
-    let webview_area = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    webview_area.set_hexpand(true);
-    webview_area.set_vexpand(true);
+    let content = gtk::Overlay::new();
+    content.set_hexpand(true);
+    content.set_vexpand(true);
+    let sizer = gtk::DrawingArea::new();
+    sizer.set_hexpand(true);
+    sizer.set_vexpand(true);
+    sizer.set_can_target(false);
+    content.set_child(Some(&sizer));
+    let area = gtk::Fixed::new();
+    area.set_overflow(gtk::Overflow::Hidden);
+    content.add_overlay(&area);
 
-    default_vbox.append(&webview_area);
+    default_vbox.append(&content);
     gtk_window.set_child(Some(&default_vbox));
 
-    let parent_xid = window_xid(window);
-    let initial_size = window.surface_size();
-    let (xid, colormap) = create_cef_container(parent_xid, initial_size)?;
-
     let geometry = Rc::new(HostGeometry {
-      size: Cell::new(initial_size),
+      size: Cell::new(window.surface_size()),
       needs_relayout: Cell::new(false),
     });
-
-    if let Some(surface) = gtk_window.surface() {
-      let gtk_window = gtk_window.clone();
-      let layout_webview_area = webview_area.clone();
-      let layout_geometry = geometry.clone();
-      surface.connect_layout(move |surface, _, _| {
-        let size = set_cef_container_bounds(
-          xid,
-          &gtk_window,
-          &layout_webview_area,
-          surface.scale_factor().max(1) as f64,
-        );
-        if layout_geometry.size.replace(size) != size {
-          // The content area changed without the toplevel being resized - a menu bar was
-          // attached, hidden or shown - so winit emits no `SurfaceResized` and the CEF children
-          // would keep the bounds computed against the previous host size.
-          layout_geometry.needs_relayout.set(true);
-        }
-      });
-    }
+    let resize_geometry = geometry.clone();
+    sizer.connect_resize(move |sizer, width, height| {
+      let scale = sizer
+        .native()
+        .and_then(|native| native.surface())
+        .map(|surface| surface.scale())
+        .filter(|scale| *scale > 0.0)
+        .unwrap_or(1.0);
+      let size = PhysicalSize::new(
+        (width as f64 * scale).round() as u32,
+        (height as f64 * scale).round() as u32,
+      );
+      if resize_geometry.size.replace(size) != size {
+        // The content area can change without the window being resized - a menu bar was
+        // attached, hidden or shown - in which case winit emits no `SurfaceResized`
+        resize_geometry.needs_relayout.set(true);
+      }
+    });
 
     Some(Self {
       default_vbox,
-      xid,
-      colormap,
+      area,
       geometry,
       background_color_provider: RefCell::new(None),
-      mapped: Cell::new(true),
+      id: IDS.fetch_add(1, Ordering::Relaxed),
     })
   }
 
@@ -113,30 +109,22 @@ impl CefX11Host {
     self.default_vbox.clone()
   }
 
-  /// CSS class carrying this window's background color. The X11 host id makes it unique per
-  /// window, since the providers below are registered display-wide.
-  fn background_color_class(&self) -> String {
-    format!("tauri-cef-window-background-{}", self.xid)
+  /// The container webviews are placed in, in logical pixels
+  pub(crate) fn area(&self) -> &gtk::Fixed {
+    &self.area
   }
 
-  pub(crate) fn set_visible(&self, visible: bool) {
-    if self.mapped.replace(visible) == visible {
-      return;
-    }
-    super::utils::with_cef_display((), |xlib, display| unsafe {
-      if visible {
-        (xlib.XMapWindow)(display, self.xid);
-      } else {
-        (xlib.XUnmapWindow)(display, self.xid);
-      }
-    });
+  /// CSS class carrying this window's background color, unique per window, since the
+  /// providers below are registered display-wide.
+  fn background_color_class(&self) -> String {
+    format!("tauri-cef-window-background-{}", self.id)
   }
 
   pub(crate) fn size(&self) -> PhysicalSize<u32> {
     self.geometry.size.get()
   }
 
-  /// Whether the host was resized by GTK since the last time the CEF children were laid out.
+  /// Whether the content area was resized by GTK since the webviews were last laid out.
   pub(crate) fn take_needs_relayout(&self) -> bool {
     self.geometry.needs_relayout.replace(false)
   }
@@ -150,7 +138,7 @@ impl CefX11Host {
   }
 }
 
-impl Drop for CefX11Host {
+impl Drop for CefHost {
   fn drop(&mut self) {
     if let Some(provider) = self.background_color_provider.borrow_mut().take() {
       gtk::style_context_remove_provider_for_display(
@@ -158,63 +146,28 @@ impl Drop for CefX11Host {
         &provider,
       );
     }
-
-    super::utils::with_x11((), |xlib, display| unsafe {
-      (xlib.XDestroyWindow)(display, self.xid);
-      (xlib.XFreeColormap)(display, self.colormap);
-    });
   }
 }
 
 impl AppWindow {
+  /// Webviews on Linux are drawn by GTK, so CEF has no native parent for them
   pub(crate) fn cef_host_handle(&self) -> cef::sys::cef_window_handle_t {
-    self.cef_host.xid as cef::sys::cef_window_handle_t
+    0 as cef::sys::cef_window_handle_t
   }
 
+  /// The window's X11 id, 0 when GTK isn't on X11
   pub(crate) fn xid(&self) -> c_ulong {
     window_xid(self.window.as_ref())
   }
 
-  /// The cursors GTK shows on a window's edges, as X11 cursors for the frame's
-  /// (see `frame::EDGES`). GTK loads them from the cursor theme and size the
-  /// desktop set for it. GDK frees an X11 cursor with its `GdkCursor`, so these
-  /// are kept for as long as the app runs
-  pub(crate) fn resize_cursors(&self) -> [u32; 8] {
-    use gtk::prelude::*;
-    thread_local! {
-      static CURSORS: std::cell::OnceCell<(Vec<gtk::gdk::Cursor>, [u32; 8])> = const { std::cell::OnceCell::new() };
-    }
-    let Some(display) = self
-      .window
-      .gtk_window()
-      .map(|window| WidgetExt::display(&window))
-      .and_then(|display| display.downcast::<gdk4_x11::X11Display>().ok())
-    else {
-      return [0; 8];
-    };
-    CURSORS.with(|cursors| {
-      cursors
-        .get_or_init(|| {
-          let kept: Vec<gtk::gdk::Cursor> = super::frame::EDGES
-            .iter()
-            .filter_map(|(_, name)| gtk::gdk::Cursor::from_name(name, None))
-            .collect();
-          let mut ids = [0; 8];
-          if kept.len() == ids.len() {
-            for (id, cursor) in ids.iter_mut().zip(&kept) {
-              *id = display.xcursor(cursor) as u32;
-            }
-          }
-          // Made on GDK's own connection: they exist before the frame's uses them
-          display.sync();
-          (kept, ids)
-        })
-        .1
-    })
-  }
-
   pub(crate) fn raise_native(&self) {
-    super::utils::activate_window(self.xid());
+    use gtk::prelude::*;
+    let xid = self.xid();
+    if xid != 0 {
+      super::utils::activate_window(xid);
+    } else if let Some(window) = self.window.gtk_window() {
+      window.present();
+    }
   }
 
   /// Applies the transient parent recorded by the window builder, if any.
@@ -229,8 +182,6 @@ impl AppWindow {
     }
   }
 
-  /// Note that this only covers the GTK widget tree: the CEF browsers are foreign X11 children
-  /// that GTK does not dispatch events for, so the web contents stay interactive.
   pub(crate) fn set_enabled(&self, enabled: bool) {
     use gtk::prelude::*;
 
@@ -288,12 +239,20 @@ impl AppWindow {
     self.cef_host.set_background_color_provider(provider);
   }
 
+  /// X11 only: Wayland leaves taskbars to the compositor
   pub(crate) fn set_skip_taskbar(&self, skip: bool) {
-    set_wm_state(self.xid(), skip, "_NET_WM_STATE_SKIP_TASKBAR", None);
+    let xid = self.xid();
+    if xid != 0 {
+      set_wm_state(xid, skip, "_NET_WM_STATE_SKIP_TASKBAR", None);
+    }
   }
 
+  /// X11 only: Wayland leaves workspaces to the compositor
   pub(crate) fn set_visible_on_all_workspaces(&self, visible: bool) {
-    set_wm_state(self.xid(), visible, "_NET_WM_STATE_STICKY", None);
+    let xid = self.xid();
+    if xid != 0 {
+      set_wm_state(xid, visible, "_NET_WM_STATE_STICKY", None);
+    }
   }
 
   pub(crate) fn set_progress_bar(&self, state: ProgressBarState) {
@@ -302,95 +261,9 @@ impl AppWindow {
 }
 
 fn window_xid(window: &dyn winit::window::Window) -> c_ulong {
-  let handle = window.window_handle().expect("failed to get window handle");
-  match handle.as_raw() {
-    RawWindowHandle::Xlib(handle) => handle.window as c_ulong,
-    RawWindowHandle::Xcb(handle) => handle.window.get() as c_ulong,
-    other => panic!("expected X11 window handle, got {other:?}"),
+  match window.window_handle().map(|handle| handle.as_raw()) {
+    Ok(RawWindowHandle::Xlib(handle)) => handle.window as c_ulong,
+    Ok(RawWindowHandle::Xcb(handle)) => handle.window.get() as c_ulong,
+    _ => 0,
   }
-}
-
-fn create_cef_container(
-  parent_xid: c_ulong,
-  initial_size: PhysicalSize<u32>,
-) -> Option<(c_ulong, c_ulong)> {
-  use x11_dl::xlib::*;
-
-  super::utils::with_x11(None, |xlib, display| unsafe {
-    let screen = (xlib.XDefaultScreen)(display);
-    let root = (xlib.XRootWindow)(display, screen);
-    let mut visual_info: x11_dl::xlib::XVisualInfo = std::mem::zeroed();
-
-    if (xlib.XMatchVisualInfo)(
-      display,
-      screen,
-      24,
-      x11_dl::xlib::TrueColor,
-      &mut visual_info,
-    ) == 0
-    {
-      return None;
-    }
-
-    let colormap = (xlib.XCreateColormap)(display, root, visual_info.visual, AllocNone);
-    if colormap == 0 {
-      return None;
-    }
-
-    let mut attrs: XSetWindowAttributes = std::mem::zeroed();
-    attrs.event_mask = ExposureMask | StructureNotifyMask;
-    attrs.colormap = colormap;
-    attrs.border_pixel = 0;
-
-    let xid = (xlib.XCreateWindow)(
-      display,
-      parent_xid as Window,
-      0,
-      0,
-      initial_size.width,
-      initial_size.height,
-      0,
-      visual_info.depth,
-      InputOutput as _,
-      visual_info.visual,
-      CWEventMask | CWColormap | CWBorderPixel,
-      &mut attrs,
-    );
-    if xid == 0 {
-      (xlib.XFreeColormap)(display, colormap);
-      return None;
-    }
-
-    (xlib.XMapWindow)(display, xid);
-    Some((xid, colormap))
-  })
-}
-
-/// Moves and resizes the X11 host over the GTK content area, returning its new size.
-///
-/// GTK4 widget geometry is in logical units while the X11 toplevel GDK creates is sized in device
-/// pixels (logical * scale), so every value handed to `XMoveResizeWindow` must be scaled - without
-/// it the host covers only 1/scale of the window on HiDPI screens.
-fn set_cef_container_bounds(
-  xid: c_ulong,
-  gtk_window: &gtk::ApplicationWindow,
-  webview_area: &gtk::Box,
-  scale_factor: f64,
-) -> PhysicalSize<u32> {
-  use gtk::prelude::*;
-
-  let width = (webview_area.width() as f64 * scale_factor).round() as u32;
-  let height = (webview_area.height() as f64 * scale_factor).round() as u32;
-  let point = gtk::graphene::Point::new(0.0, 0.0);
-  let point = webview_area
-    .compute_point(gtk_window, &point)
-    .unwrap_or_else(|| gtk::graphene::Point::new(0.0, 0.0));
-  let x = (point.x() as f64 * scale_factor).round() as i32;
-  let y = (point.y() as f64 * scale_factor).round() as i32;
-
-  super::utils::with_x11((), |xlib, display| unsafe {
-    (xlib.XMoveResizeWindow)(display, xid as _, x, y, width, height);
-  });
-
-  PhysicalSize::new(width, height)
 }

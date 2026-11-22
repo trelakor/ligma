@@ -3329,7 +3329,8 @@ impl<T: UserEvent> CefRuntime<T> {
     // CEF call that opens anything in the directory, which is `cef::initialize` below.
     crate::downgrade::prepare_root_cache_path(&cache_path, downgrade_policy);
 
-    // Force X11 usage on Linux.
+    // Chromium talks to the display server GTK is on, Wayland or X11, for what isn't drawing:
+    // pages are rendered off screen into GTK widgets, so it makes no windows of its own there.
     //
     // Applied to every process type rather than only the browser one: it is not certain
     // that Chromium propagates `ozone-platform` to the GPU process, and getting it wrong
@@ -3342,18 +3343,10 @@ impl<T: UserEvent> CefRuntime<T> {
       target_os = "openbsd"
     ))]
     {
-      internal_command_line_args.push(("--ozone-platform".to_string(), Some("x11".to_string())));
-      // CEF integration below uses XIDs for child windows/reparenting, so GDK must not honor an
-      // inherited `GDK_BACKEND=wayland`. `set_allowed_backends` alone is not enough: GDK reads
-      // `GDK_BACKEND` first and only intersects it with the allowed list, so an inherited
-      // `wayland` would leave no backend to open a display with.
-      //
-      // SAFETY: `std::env::set_var` is only unsafe because another thread may be reading the
-      // environment concurrently. This runs during runtime initialization, before any GTK, CEF or
-      // Tauri thread that could read it has been spawned. Note the value is inherited by child
-      // processes the app spawns later, which is intended for CEF's own subprocesses.
-      unsafe { std::env::set_var("GDK_BACKEND", "x11") };
-      gtk::gdk::set_allowed_backends("x11");
+      internal_command_line_args.push((
+        "--ozone-platform".to_string(),
+        Some(crate::platform::linux::display_server().to_string()),
+      ));
       event_loop_builder.with_gtk4();
 
       // the GTK pointers this runtime hands out are GTK 4 objects, whichever bindings the `tauri`
@@ -3472,6 +3465,18 @@ impl<T: UserEvent> CefRuntime<T> {
 
     if let Some(log_items) = log_items {
       settings.log_items = log_items;
+    }
+
+    // Pages on Linux are rendered off screen into GTK widgets
+    #[cfg(any(
+      target_os = "linux",
+      target_os = "dragonfly",
+      target_os = "freebsd",
+      target_os = "netbsd",
+      target_os = "openbsd"
+    ))]
+    {
+      settings.windowless_rendering_enabled = 1;
     }
 
     // Left at CEF's defaults unless the application asked for something else: the bundler

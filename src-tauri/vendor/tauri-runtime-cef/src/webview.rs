@@ -555,6 +555,31 @@ pub(crate) struct AppWebview {
   pub(crate) visible: AtomicBool,
   /// Whether the window it's in can be seen
   pub(crate) window_shown: AtomicBool,
+  #[cfg(any(
+    target_os = "linux",
+    target_os = "dragonfly",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd"
+  ))]
+  /// The GTK widget showing the page
+  pub(crate) view: crate::platform::linux::view::CefView,
+}
+
+#[cfg(any(
+  target_os = "linux",
+  target_os = "dragonfly",
+  target_os = "freebsd",
+  target_os = "netbsd",
+  target_os = "openbsd"
+))]
+impl Drop for AppWebview {
+  fn drop(&mut self) {
+    use gtk::prelude::*;
+    if let Some(area) = self.view.parent().and_then(|area| area.downcast::<gtk::Fixed>().ok()) {
+      area.remove(&self.view);
+    }
+  }
 }
 
 /// Whether the page shows an element through the HTML Fullscreen API, as CEF reports it to
@@ -712,6 +737,21 @@ impl<T: UserEvent> WinitCefApp<T> {
     let parent = appwindow.cef_host_handle();
     let parent_size = appwindow.safe_surface_size();
     let scale = appwindow.window.scale_factor();
+    #[cfg(any(
+      target_os = "linux",
+      target_os = "dragonfly",
+      target_os = "freebsd",
+      target_os = "netbsd",
+      target_os = "openbsd"
+    ))]
+    let initial_bounds = pending
+      .webview_attributes
+      .bounds
+      .unwrap_or_else(|| Rect {
+        position: PhysicalPosition::new(0, 0).into(),
+        size: parent_size.into(),
+      })
+      .to_logical::<f64, f64>(scale);
     let app_wide_theme = *context.app_wide_theme.lock().unwrap();
     let theme = appwindow.resolved_theme(app_wide_theme);
     let Some(child) = Self::build_browser_child(
@@ -751,8 +791,24 @@ impl<T: UserEvent> WinitCefApp<T> {
       target_os = "netbsd",
       target_os = "openbsd"
     ))]
-    if appwindow.occluded {
-      child.set_window_shown(false);
+    {
+      use gtk::prelude::*;
+      appwindow.cef_host.area().put(
+        &child.view,
+        initial_bounds.position.x,
+        initial_bounds.position.y,
+      );
+      child.view.set_size(
+        initial_bounds.size.width.round() as i32,
+        initial_bounds.size.height.round() as i32,
+      );
+      if appwindow.attrs.unfocusable {
+        child.view.set_focusable(false);
+        child.view.set_focus_on_click(false);
+      }
+      if appwindow.occluded {
+        child.set_window_shown(false);
+      }
     }
 
     *live_browsers += 1;
@@ -882,6 +938,35 @@ impl<T: UserEvent> WinitCefApp<T> {
       web_content_process_terminate_handler,
     };
 
+    // Pages on Linux are rendered off screen into a GTK widget
+    #[cfg(any(
+      target_os = "linux",
+      target_os = "dragonfly",
+      target_os = "freebsd",
+      target_os = "netbsd",
+      target_os = "openbsd"
+    ))]
+    let view = crate::platform::linux::view::CefView::new();
+    #[cfg(any(
+      target_os = "linux",
+      target_os = "dragonfly",
+      target_os = "freebsd",
+      target_os = "netbsd",
+      target_os = "openbsd"
+    ))]
+    let (view_render_handler, view_cursor_handler) = (
+      offscreen.is_none().then(|| view.render_handler()),
+      offscreen.is_none().then(|| view.cursor_handler()),
+    );
+    #[cfg(not(any(
+      target_os = "linux",
+      target_os = "dragonfly",
+      target_os = "freebsd",
+      target_os = "netbsd",
+      target_os = "openbsd"
+    )))]
+    let (view_render_handler, view_cursor_handler) = (None, None);
+
     let mut client =
       browser_client::TauriCefBrowserClient::build(browser_client::TauriCefBrowserClientArgs {
         context: context.clone(),
@@ -901,12 +986,14 @@ impl<T: UserEvent> WinitCefApp<T> {
         render_handler: offscreen
           .as_ref()
           .zip(pending.runtime_specific_attributes.offscreen.as_ref())
-          .map(|(view, options)| (options.render_handler)(view.clone())),
+          .map(|(view, options)| (options.render_handler)(view.clone()))
+          .or(view_render_handler),
         cursor_handler: pending
           .runtime_specific_attributes
           .offscreen
           .as_ref()
-          .and_then(|options| options.cursor_handler.clone()),
+          .and_then(|options| options.cursor_handler.clone())
+          .or(view_cursor_handler),
         handlers,
         sender: context.sender.clone(),
       });
@@ -937,6 +1024,19 @@ impl<T: UserEvent> WinitCefApp<T> {
 
     let window_info = if let Some(options) = &pending.runtime_specific_attributes.offscreen {
       options.window_info(parent)
+    } else if cfg!(any(
+      target_os = "linux",
+      target_os = "dragonfly",
+      target_os = "freebsd",
+      target_os = "netbsd",
+      target_os = "openbsd"
+    )) {
+      // Off screen rendering only has the Alloy style. Frames come through the CPU: Chromium
+      // can't yet draw into buffers shared with GTK on Wayland
+      let mut info = cef::WindowInfo::default().set_as_windowless(parent);
+      info.runtime_style = cef::RuntimeStyle::ALLOY;
+      let _ = (&bounds, cef_runtime_style);
+      info
     } else {
       let mut info = cef::WindowInfo::default().set_as_child(parent, &bounds);
       info.runtime_style = cef_runtime_style;
@@ -1000,6 +1100,14 @@ impl<T: UserEvent> WinitCefApp<T> {
           return;
         };
         let browser_id = browser.identifier();
+        #[cfg(any(
+          target_os = "linux",
+          target_os = "dragonfly",
+          target_os = "freebsd",
+          target_os = "netbsd",
+          target_os = "openbsd"
+        ))]
+        view.set_host(host.clone(), browser_id);
 
         {
           let mut registry = scheme_registry.lock().unwrap();
@@ -1065,6 +1173,14 @@ impl<T: UserEvent> WinitCefApp<T> {
             zoom_level: zoom_level.clone(),
             visible: AtomicBool::new(true),
             window_shown: AtomicBool::new(true),
+            #[cfg(any(
+              target_os = "linux",
+              target_os = "dragonfly",
+              target_os = "freebsd",
+              target_os = "netbsd",
+              target_os = "openbsd"
+            ))]
+            view: view.clone(),
           })
           .expect("failed to send initialized CEF browser");
       }
@@ -2177,17 +2293,6 @@ impl<T: UserEvent> WebviewDispatch<T> for CefWebviewDispatcher<T> {
 /// from the current window size; children with fixed bounds keep whatever bounds
 /// they were last given.
 pub(crate) fn layout_app_window(appwindow: &AppWindow) {
-  // An offscreen webview paints into the toplevel itself, so the X11 host the
-  // windowed browsers live in would only cover it. Unmap the host while every
-  // webview of the window is offscreen.
-  #[cfg(target_os = "linux")]
-  appwindow.cef_host.set_visible(
-    appwindow.children.is_empty()
-      || appwindow
-        .children
-        .iter()
-        .any(|child| child.offscreen.is_none()),
-  );
   let parent_size = appwindow.safe_surface_size();
   let win_w = parent_size.width as f32;
   let win_h = parent_size.height as f32;
