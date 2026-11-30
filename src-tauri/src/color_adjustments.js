@@ -1989,7 +1989,7 @@
     ${S} .note { margin: 4px 0 0; padding: 0 var(--right) 8px var(--left); color: var(--color-text-secondary); }
     ${S} .file { height: 24px; display: flex; align-items: center; color: var(--color-text-secondary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     ${S} input[type="color"] { width: 100%; height: 24px; padding: 0; border: 0; border-radius: 5px; background: none; }
-    ${S}[data-ligma-color="menu"] { position: fixed; z-index: 2147483000; min-width: 200px; max-height: 70vh; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: #b3b3b380 transparent; padding: 8px; box-sizing: border-box; border-radius: 13px; background: var(--color-bg-menu, #1e1e1e); color: var(--color-text-menu, #fff); box-shadow: var(--elevation-400-menu-panel, 0 5px 17px rgb(0 0 0 / 0.2), 0 2px 7px rgb(0 0 0 / 0.15)); outline: 0; }
+    ${S}[data-ligma-color="menu"] { position: fixed; z-index: 2147483000; min-width: 200px; max-height: min(304px, 70vh); overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: #b3b3b380 transparent; padding: 8px; box-sizing: border-box; border-radius: 13px; background: var(--color-bg-menu, #1e1e1e); color: var(--color-text-menu, #fff); box-shadow: var(--elevation-400-menu-panel, 0 5px 17px rgb(0 0 0 / 0.2), 0 2px 7px rgb(0 0 0 / 0.15)); outline: 0; }
     ${S} .mi { display: grid; grid-template-columns: 16px 1fr auto; align-items: center; gap: 8px; height: 24px; padding: 0 8px; border-radius: 5px; white-space: nowrap; }
     ${S} .mi[data-on="true"] { background: var(--color-bg-menu-selected, #0d99ff); color: var(--color-text-menu, #fff); }
     ${S} .mh { display: flex; align-items: center; height: 24px; padding: 0 8px 0 32px; color: var(--color-text-menu-secondary, #ffffffb3); white-space: nowrap; }
@@ -2297,6 +2297,7 @@
         const by = { ArrowDown: 1, ArrowUp: -1 }[event.key];
         if (by === undefined) return false;
         light((lit + by + items.length) % items.length);
+        items[lit].scrollIntoView({ block: "nearest" });
       }
       return true;
     };
@@ -2307,6 +2308,7 @@
     const left = clamp(box.right - own.width, 8, innerWidth - own.width - 8);
     const top = box.bottom + 4 + own.height <= innerHeight - 8 ? box.bottom + 4 : Math.max(8, box.top - 4 - own.height);
     Object.assign(holder.style, { left: `${left}px`, top: `${top}px` });
+    items.find((row) => row.entry.checked)?.scrollIntoView({ block: "center" });
     holder.focus({ preventScroll: true });
     const back = document.activeElement === holder ? anchor : null;
     menu = {
