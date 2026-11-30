@@ -2605,7 +2605,7 @@
         <p class="adj-note">Made by Ligma as a new image, with the original kept hidden below it</p>
       </div>
     </div>`;
-  // Its + menu, grouped as Photoshop's Adjustments menu, in a window too
+  // Its + menu, grouped as the app's, in a window too
   // short for all of it, so it scrolls
   const ADJUST_MENU = `<div class="adj-menu">${[["Levels"], ["Curves"], "-", ["Presence", "Texture, Clarity, Dehaze"], ["Sharpen"], "-", ["Vibrance"], ["Hue/Saturation"], ["Color Balance"]]
     .map((entry) => (entry === "-" ? '<i class="adj-sep"></i>' : `<span class="adj-mi${entry[0] === "Vibrance" ? " adj-vib" : ""}"><span></span><span>${entry[0]}</span>${entry[1] ? `<span class="adj-hint">${entry[1]}</span>` : ""}</span>`))
@@ -2660,7 +2660,7 @@
     title: "Adjustments",
     size: [540, 300],
     steps: [
-      { caption: "Photoshop's adjustments, under Figma's sliders", ms: 1600, at: [170, 230] },
+      { caption: "Adjustments for images, under Figma's sliders", ms: 1600, at: [170, 230] },
       { caption: "Add one from the + menu", ms: 750, at: [500, 105], move: 800 },
       { caption: "Add one from the + menu", ms: 900, click: true },
       { caption: "Add one from the + menu", ms: 650, at: [330, 279], move: 600 },
@@ -2708,7 +2708,7 @@
     title: "Adjustment order",
     size: [540, 300],
     steps: [
-      { caption: "Made from the bottom up, as in Photoshop", ms: 1700, at: [170, 230] },
+      { caption: "The image is made from the bottom up", ms: 1700, at: [170, 230] },
       { caption: "Hide one to see the image without it", ms: 750, at: [476, 141], move: 800 },
       { caption: "Hide one to see the image without it", ms: 1600, click: true },
       { caption: "Hide one to see the image without it", ms: 1000, click: true },

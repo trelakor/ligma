@@ -4,11 +4,11 @@ Every release needs a section here, headed `## <version> - <date>`, before it's 
 
 ## 0.47.0 - 2026-11-29
 
-- Ligma adjustments, in Settings > Images > Adjustments, adds Photoshop's adjustments to image fills and strokes, in a section of their own under the sliders of Figma's image picker: Levels, Curves, Presence (Texture, Clarity, Dehaze), Sharpen, Vibrance, Hue/Saturation, Color Balance, Black & White, Photo Filter, Channel Mixer, Color Lookup, Selective Color, Vignette, Invert and Gradient Map. It's on until you switch it off.
+- Ligma adjustments, in Settings > Images > Adjustments, adds adjustments to image fills and strokes, in a section of their own under the sliders of Figma's image picker: Levels, Curves, Presence (Texture, Clarity, Dehaze), Sharpen, Vibrance, Hue/Saturation, Color Balance, Black & White, Photo Filter, Channel Mixer, Color Lookup, Selective Color, Vignette, Invert and Gradient Map. It's on until you switch it off.
 - A change shows on the canvas as you drag, and the file follows, so others in it see it move. The image is made again on your GPU, and the original is kept as a hidden paint right below it, so the layer stays a plain image fill anyone can edit, with or without Ligma.
-- Adjustments stack, and the image is made from the bottom of the list up, as in Photoshop's Layers. Drag one to change the order, hide it to see the image without it, or remove it.
+- Adjustments stack, and the image is made from the bottom of the list up. Drag one to change the order, hide it to see the image without it, or remove it.
 - Each slider's value is a field: type in it, or drag across it or its name, as Figma's own. Hold Shift to move it ten times as fast.
-- Color Lookup has 24 looks of Ligma's own, Photoshop's 3D LUTs if Photoshop is installed, and Load 3D LUT for a .cube, .3dl or .look file.
+- Color Lookup has 24 looks, and Load 3D LUT for a .cube, .3dl or .look file.
 - `Ctrl+C` (`Cmd+C` on macOS) copies the adjustments you've picked, Shift-click to pick more than one, and `Ctrl+V` pastes them onto every image selected. Copy and paste adjustments carries them too.
 - Everyone in the file with Ligma sees the adjustments left on an image and can carry on editing them, and undo puts them back as they were.
 
