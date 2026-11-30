@@ -12,7 +12,8 @@
 //! in others
 //!
 //! Repeater repeats the selected layer: along a trail, each copy a step
-//! on, turned and curving as it goes; around a ring; or in a grid. The
+//! on, turned and curving as it goes; around a ring; or in a grid. A trail
+//! or ring goes out to one side of the original, or both, mirrored. The
 //! copies can grow or shrink, fade and blend toward a color from the first
 //! to the last, evenly or easing in or out. With Keep editable, the
 //! original and its copies are kept in a group Repeater knows: select it
@@ -1646,6 +1647,9 @@ const PAGE_JS: &str = r##"(() => {
     rows: 3,
     gapX: 16,
     gapY: 16,
+    // Copies out to both sides of the original, mirrored, rather than
+    // one, `copies` then counting each side's
+    both: false,
     endScale: 100,
     endOpacity: 100,
     ease: "even",
@@ -1662,6 +1666,7 @@ const PAGE_JS: &str = r##"(() => {
     ["Fade out", (u) => ({ mode: "trail", copies: 6, stepX: u * 0.2, stepY: u * 0.1, curve: 0, turn: 0, endScale: 100, endOpacity: 0 })],
     ["Spiral", (u) => ({ mode: "trail", copies: 30, stepX: u * 0.45, stepY: 0, curve: 20, turn: 20, endScale: 25, endOpacity: 100, ease: "out" })],
     ["Arc", (u) => ({ mode: "trail", copies: 10, stepX: u * 0.5, stepY: 0, curve: 8, turn: 8, endScale: 100, endOpacity: 100 })],
+    ["Centered", (u) => ({ mode: "trail", both: true, copies: 2, stepX: u * 1.1, stepY: 0, curve: 8, turn: 8, endScale: 100, endOpacity: 100 })],
     ["Ring", (u) => ({ mode: "radial", copies: 11, radius: u * 1.2, start: 0, sweep: 360, orient: true, endScale: 100, endOpacity: 100 })],
     ["Fan", (u) => ({ mode: "radial", copies: 6, radius: u * 2, start: -90, sweep: 90, orient: true, endScale: 100, endOpacity: 100 })],
     ["Grid", (u) => ({ mode: "grid", columns: 4, rows: 3, gapX: u * 0.15, gapY: u * 0.15, endScale: 100, endOpacity: 100 })],
@@ -1763,6 +1768,20 @@ const PAGE_JS: &str = r##"(() => {
   // and its opacity, each a fraction of the original's
   const layout = (settings, width, height) => {
     const s = settings;
+    if (s.both && s.mode !== "grid") {
+      // The other side is the first walked the other way, so the two
+      // mirror each other, and a copy from each side in turn, so the
+      // nearest stack next to the original. A ring's sweep is shared
+      // between its sides, a full one spaced evenly all round
+      const copies = Math.min(s.copies, MAX_COPIES / 2);
+      const one = { ...s, both: false, copies, centered: true };
+      const sweep = Math.abs(s.sweep) >= 360 ? (Math.sign(s.sweep) * 360 * copies) / (copies * 2 + 1) : s.sweep / 2;
+      const [a, b] =
+        s.mode === "trail"
+          ? [layout(one, width, height), layout({ ...one, stepX: -s.stepX, stepY: -s.stepY, curve: -s.curve, turn: -s.turn }, width, height)]
+          : [layout({ ...one, sweep }, width, height), layout({ ...one, sweep: -sweep }, width, height)];
+      return a.flatMap((spot, i) => [spot, b[i]]);
+    }
     const count = s.mode === "grid" ? Math.max(0, s.columns * s.rows - 1) : s.copies;
     const ease = EASES[s.ease] ?? EASES.even;
     const placed = [];
@@ -1776,7 +1795,8 @@ const PAGE_JS: &str = r##"(() => {
       if (s.mode === "trail") {
         // Each step turns by the curve, so the trail bends, and is as much
         // smaller or larger as the copies are, so shrinking copies spiral in
-        const angle = ((s.curve * (i - 1)) * Math.PI) / 180;
+        // a half step on for both sides, so the original is the curve's middle
+        const angle = ((s.curve * (i - (s.centered ? 0.5 : 1))) * Math.PI) / 180;
         const size = Math.max(0.01, 1 + (s.endScale / 100 - 1) * ease(count === 1 ? 1 : (i - 1) / count));
         x += (s.stepX * Math.cos(angle) - s.stepY * Math.sin(angle)) * size;
         y += (s.stepX * Math.sin(angle) + s.stepY * Math.cos(angle)) * size;
@@ -2134,7 +2154,7 @@ const PAGE_JS: &str = r##"(() => {
 
     // Presets, as chips
     const presets = makeChips(PRESETS, (values) => {
-      Object.assign(s, { ease: "even" }, fit(values(unit)));
+      Object.assign(s, { ease: "even", both: false }, fit(values(unit)));
       schedule(current, s.blend);
       show();
     });
@@ -2156,7 +2176,19 @@ const PAGE_JS: &str = r##"(() => {
     const orient = element("input", { type: "checkbox" });
     orient.addEventListener("change", () => change("orient", orient.checked));
     groups.radial.append(checkRow("Turn copies with the ring", orient));
-    const repeat = element("section", {}, element("label", { className: "row" }, element("span", { className: "label", textContent: "Repeat as" }), mode), groups.trail, groups.radial, groups.grid);
+    const sides = segments(
+      "Spread",
+      [
+        ["one", "One side", "Copies out to one side of the original"],
+        ["both", "Both sides", "Copies out to both sides of the original, mirrored, so it's in the middle"],
+      ],
+      () => (s.both ? "both" : "one"),
+      (value) => change("both", value === "both", s.blend),
+    );
+    const spread = element("div", { className: "row" }, element("span", { className: "label", textContent: "Spread" }), sides);
+    // Copies counts each side's when there are two
+    const counts = [groups.trail, groups.radial].map((group) => group.firstChild.querySelector(".label"));
+    const repeat = element("section", {}, element("label", { className: "row" }, element("span", { className: "label", textContent: "Repeat as" }), mode), groups.trail, groups.radial, groups.grid, spread);
 
     // Toward the last copy
     const ease = select(
@@ -2225,6 +2257,9 @@ const PAGE_JS: &str = r##"(() => {
     const show = () => {
       mode.show();
       for (const [key, group] of Object.entries(groups)) group.hidden = s.mode !== key;
+      spread.hidden = s.mode === "grid";
+      sides.show();
+      for (const label of counts) label.textContent = s.both ? "Copies each side" : "Copies";
       for (const row of rows) row.show();
       orient.checked = s.orient;
       ease.show();

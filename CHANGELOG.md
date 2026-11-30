@@ -2,6 +2,10 @@
 
 Every release needs a section here, headed `## <version> - <date>`, before it's tagged. The release workflow puts that section in the GitHub release notes and fails without it.
 
+## 0.47.0 - 2026-11-29
+
+- Repeater can spread copies out to both sides of the original, mirrored, so arcs come out centered rather than leaning one way. Pick Both sides under Spread, or the new Centered preset for a row of cards fanned like a hand.
+
 ## 0.46.3 - 2026-11-26
 
 - Exporting one image from inside a group saves just that image, where it asked for a folder and made a folder and subfolder with the image in it.
