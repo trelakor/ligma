@@ -716,7 +716,7 @@
     elevation: Number.isFinite(value.elevation) ? clamp(value.elevation, -90, 90) : 35,
     position: Array.isArray(value.position) && value.position.length === 3 && value.position.every(Number.isFinite) ? value.position.map((each) => clamp(each, -20, 20)) : [...KEY_LIGHT.position],
   });
-  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fit: true, fitScale: 100, fov: 40, alpha: "cutout", lights: [KEY_LIGHT], ambient: 35, ambientColor: "#ffffff", rim: 0, rimWidth: 50, rimColor: "#ffffff", edge: 0, edgeWidth: 30, edgeColor: "#ffffff", glow: 0, glowSize: 40, quality: "standard", softness: 35, specular: 40, shininess: 50, textures: {}, resolution: 2 };
+  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fit: true, fitScale: 100, fov: 40, alpha: "cutout", lights: [KEY_LIGHT], ambient: 35, ambientColor: "#ffffff", rim: 0, rimWidth: 50, rimColor: "#ffffff", env: 0, envColor: "#ffffff", envAzimuth: 160, envElevation: 20, envSize: 50, envSoftness: 40, edge: 0, edgeWidth: 30, edgeColor: "#ffffff", glow: 0, glowSize: 40, quality: "standard", softness: 35, specular: 40, shininess: 50, metalness: 0, textures: {}, resolution: 2 };
   const settingsOf = (node) => {
     try {
       const saved = JSON.parse(node.getSharedPluginData(PLUGIN, SETTINGS) || "null");
@@ -855,6 +855,10 @@
     uniform mat4 projection;
     uniform vec3 kernel[16];
     uniform float aoRadius;
+    uniform vec3 envDir;
+    uniform vec3 envColor;
+    uniform float envEdge;
+    uniform float envSoft;
     out vec4 outColor;
     const vec2 DISK[16] = vec2[16](${DISK.map(([x, y]) => `vec2(${x}, ${y})`).join(", ")});
     // Light i's shadow map is a tile of one atlas. lightClip is its near
@@ -987,9 +991,26 @@
       vec3 ambient = ambientColor * (0.8 + 0.2 * n.y) * ao;
       float rim = pow(1.0 - max(dot(n, v), 0.0), mix(8.0, 1.5, rimWidth));
       vec3 tint = mix(vec3(1.0), albedo.rgb, metal);
-      vec3 color = albedo.rgb * (1.0 - 0.8 * metal) * (ambient + lit)
+      // The environment light: a bright stretch of the surroundings, as a
+      // white backdrop behind the model or a softbox above it, seen in its
+      // surface. Glossy surfaces reflect it most at grazing angles, so faces
+      // turned to the camera stay dark and only the rims, bevels and curves
+      // that turn toward it light up, blurrier the rougher they are
+      vec3 reflected = vec3(0.0);
+      vec3 bathed = vec3(0.0);
+      if (dot(envColor, envColor) > 0.0) {
+        vec3 r = reflect(-v, n);
+        float blur = envSoft + 0.03 + (1.0 - shininess) * 0.3 + rough * 0.15;
+        float seen = smoothstep(envEdge - blur, envEdge + blur, dot(r, envDir));
+        float fresnel = pow(1.0 - max(dot(n, v), 0.0), 5.0);
+        vec3 base = mix(vec3(0.04), albedo.rgb, metal);
+        reflected = envColor * seen * (base + (tint - base) * fresnel) * (0.4 + 0.6 * ao);
+        bathed = envColor * smoothstep(envEdge, envEdge + 0.6 + envSoft, dot(n, envDir)) * 0.35 * ao;
+      }
+      vec3 color = albedo.rgb * (1.0 - 0.8 * metal) * (ambient + lit + bathed)
         + albedo.rgb * metal * 0.8 * (ambient * 0.7 + lit * 0.5)
         + tint * shine
+        + reflected
         + rimColor * rim * (0.35 + 0.65 * ao)
         + emissive;
       // Strong light rolls off into white rather than clipping flat; below
@@ -1757,6 +1778,13 @@
       gl.uniform1f(at.rimWidth, clamp(settings.rimWidth, 0, 100) / 100);
       gl.uniform1f(at.specular, settings.specular / 100);
       gl.uniform1f(at.shininess, settings.shininess / 100);
+      // Where the environment light is, as a sun's, how far round it
+      // reaches and how softly it fades
+      gl.uniform3fv(at.envDir, sunDirection({ azimuth: settings.envAzimuth ?? 160, elevation: settings.envElevation ?? 20 }));
+      gl.uniform3fv(at.envColor, hexToLinear(settings.envColor ?? "#ffffff").map((value) => (value * clamp(settings.env ?? 0, 0, 400)) / 100));
+      gl.uniform1f(at.envEdge, Math.cos(((10 + (clamp(settings.envSize ?? 50, 0, 100) / 100) * 160) * Math.PI) / 180));
+      gl.uniform1f(at.envSoft, 0.02 + (clamp(settings.envSoftness ?? 40, 0, 100) / 100) * 0.5);
+      const metalness = clamp(settings.metalness ?? 0, 0, 100) / 100;
       const picked = pickedTextures(scene, entry);
       gl.activeTexture(gl.TEXTURE0);
       // Opaque first, then see-through ones over them without hiding what's
@@ -1780,7 +1808,7 @@
           gl.uniform4fv(at.base, chosen ? [1, 1, 1, look.color[3]] : look.color);
           gl.uniform1i(at.textured, texture ? 1 : 0);
           gl.bindTexture(gl.TEXTURE_2D, texture);
-          gl.uniform1f(at.metal, look.metal);
+          gl.uniform1f(at.metal, Math.max(look.metal, metalness));
           gl.uniform1f(at.rough, look.rough);
           gl.uniform3fv(at.emissive, look.emissive);
           gl.uniform1f(at.cutoff, look.cutoff);
@@ -2074,8 +2102,14 @@
     { section: "Rim light", mode: "lights" },
     { key: "rim", label: "Intensity", min: 0, max: 400, unit: "%", color: "rimColor", colorLabel: "Rim light color", mode: "lights", hint: "Light round the model's edges, as from behind it" },
     { key: "rimWidth", label: "Width", min: 0, max: 100, unit: "%", mode: "lights" },
-    { section: "Edge light", mode: "lights" },
-    { key: "edge", label: "Intensity", min: 0, max: 400, unit: "%", color: "edgeColor", colorLabel: "Edge light color", mode: "lights", hint: "A thin bright line along every ridge and round the outline, leaving the faces as they are" },
+    { section: "Environment light", mode: "lights" },
+    { key: "env", label: "Intensity", min: 0, max: 400, unit: "%", color: "envColor", colorLabel: "Environment light color", mode: "lights", hint: "A bright backdrop round the model, seen in its surface: faces turned to the camera stay dark, and the rims and curves turned toward it light up" },
+    { key: "envAzimuth", label: "Angle", min: -180, max: 180, unit: "°", wrap: true, mode: "lights", hint: "Where the backdrop is. 180° is straight behind the model" },
+    { key: "envElevation", label: "Elevation", min: -90, max: 90, unit: "°", mode: "lights" },
+    { key: "envSize", label: "Size", min: 0, max: 100, unit: "%", mode: "lights", hint: "How far round the model the backdrop reaches" },
+    { key: "envSoftness", label: "Softness", min: 0, max: 100, unit: "%", mode: "lights", hint: "How softly the backdrop's reflection fades at its edge" },
+    { section: "Outline", mode: "lights" },
+    { key: "edge", label: "Intensity", min: 0, max: 400, unit: "%", color: "edgeColor", colorLabel: "Outline color", mode: "lights", hint: "A thin bright line along every ridge and round the outline, leaving the faces as they are" },
     { key: "edgeWidth", label: "Width", min: 0, max: 100, unit: "%", mode: "lights" },
     { section: "Glow", mode: "lights" },
     { key: "glow", label: "Intensity", min: 0, max: 200, unit: "%", mode: "lights", hint: "Bright parts of the model bloom out past its edges" },
@@ -2093,6 +2127,7 @@
     { section: "Material" },
     { key: "specular", label: "Specular", min: 0, max: 100, unit: "%" },
     { key: "shininess", label: "Shininess", min: 0, max: 100, unit: "%" },
+    { key: "metalness", label: "Metalness", min: 0, max: 100, unit: "%", hint: "How much reflections take the surface's color, as metal's do. The model's own metal parts stay metal" },
     {
       key: "alpha",
       label: "Transparency",
@@ -2129,13 +2164,18 @@
   // the model mostly from behind, so it's dark with bright edges that glow,
   // as product shots on white are
   const sun = (azimuth, elevation, intensity, size = 0, color = "#ffffff") => lightOf({ type: "sun", azimuth, elevation, intensity, size, color });
+  // Each sets every light, so a preset's the same whatever came before
+  const lighting = (settings) => ({ lights: [], ambient: 0, ambientColor: "#ffffff", rim: 0, rimWidth: 50, rimColor: "#ffffff", env: 0, envColor: "#ffffff", envAzimuth: 160, envElevation: 20, envSize: 50, envSoftness: 40, edge: 0, edgeWidth: 30, edgeColor: "#ffffff", glow: 0, glowSize: 40, specular: 40, shininess: 50, ...settings });
   const PRESETS = [
-    { name: "Studio", title: "One light from the front left, as a new model has", settings: { lights: [KEY_LIGHT], ambient: 35, ambientColor: "#ffffff", rim: 0, rimWidth: 50, rimColor: "#ffffff", edge: 0, edgeWidth: 30, edgeColor: "#ffffff", glow: 0, glowSize: 40, specular: 40, shininess: 50 } },
-    { name: "Soft", title: "Large, even lights, with little shadow", settings: { lights: [sun(-35, 40, 75, 70), sun(60, 10, 35, 80, "#e3ebff")], ambient: 55, ambientColor: "#ffffff", rim: 15, rimWidth: 60, rimColor: "#ffffff", edge: 0, edgeWidth: 30, edgeColor: "#ffffff", glow: 0, glowSize: 40, specular: 25, shininess: 30 } },
-    { name: "Backlit", title: "Lit from behind: dark and glossy, with every edge lit and glowing", settings: { lights: [sun(150, 25, 160, 10), sun(-145, 35, 140, 10), sun(-20, 25, 15, 40)], ambient: 5, ambientColor: "#ffffff", rim: 25, rimWidth: 5, rimColor: "#ffffff", edge: 200, edgeWidth: 30, edgeColor: "#ffffff", glow: 60, glowSize: 30, specular: 90, shininess: 80 } },
-    { name: "Golden", title: "Warm light from above and behind, with a warm glow", settings: { lights: [sun(165, 55, 420, 35, "#ffb547"), sun(-25, 15, 22, 30, "#ffd9a0")], ambient: 8, ambientColor: "#4a3318", rim: 80, rimWidth: 35, rimColor: "#ffc15e", edge: 60, edgeWidth: 25, edgeColor: "#ffc15e", glow: 55, glowSize: 45, specular: 75, shininess: 65 } },
-    { name: "Silhouette", title: "Almost black, every ridge and the outline drawn in glowing light", settings: { lights: [sun(180, 15, 100, 20)], ambient: 3, ambientColor: "#ffffff", rim: 0, rimWidth: 10, rimColor: "#ffffff", edge: 300, edgeWidth: 25, edgeColor: "#ffffff", glow: 90, glowSize: 40, specular: 50, shininess: 70 } },
-    { name: "Dramatic", title: "One close light from above, deep shadows", settings: { lights: [lightOf({ type: "point", position: [-1.4, 1.3, 0.9], intensity: 260, size: 10 })], ambient: 6, ambientColor: "#ffffff", rim: 30, rimWidth: 30, rimColor: "#ffffff", edge: 0, edgeWidth: 30, edgeColor: "#ffffff", glow: 20, glowSize: 25, specular: 70, shininess: 70 } },
+    { name: "Studio", title: "One light from the front left, as a new model has", settings: lighting({ lights: [KEY_LIGHT], ambient: 35 }) },
+    { name: "Soft", title: "Large, even lights, with little shadow", settings: lighting({ lights: [sun(-35, 40, 75, 70), sun(60, 10, 35, 80, "#e3ebff")], ambient: 45, env: 60, envAzimuth: 0, envElevation: 60, envSize: 80, envSoftness: 80, specular: 25, shininess: 30 }) },
+    { name: "Backdrop", title: "A bright backdrop behind the model: the faces stay dark and the rims and curves turned toward it light up", settings: lighting({ ambient: 3, env: 260, envAzimuth: 150, envElevation: 25, envSize: 40, envSoftness: 45, glow: 25, glowSize: 30, specular: 30, shininess: 85 }) },
+    { name: "Overhead", title: "A softbox above and behind, glossy highlights along the top", settings: lighting({ lights: [sun(-20, 20, 30, 50)], ambient: 15, env: 220, envAzimuth: 170, envElevation: 55, envSize: 35, envSoftness: 55, glow: 20, glowSize: 30, specular: 30, shininess: 80 }) },
+    { name: "Golden", title: "Warm light from above and behind, with a warm glow", settings: lighting({ lights: [sun(165, 55, 160, 35, "#ffb547"), sun(-25, 15, 18, 30, "#ffd9a0")], ambient: 6, ambientColor: "#4a3318", env: 220, envColor: "#ffc46b", envAzimuth: 160, envElevation: 45, envSize: 35, envSoftness: 45, glow: 35, glowSize: 40, specular: 60, shininess: 75 }) },
+    { name: "Silhouette", title: "Almost black, every edge turned away from the camera bright", settings: lighting({ ambient: 2, env: 320, envAzimuth: 180, envElevation: 10, envSize: 45, envSoftness: 25, glow: 35, glowSize: 35, specular: 20, shininess: 85 }) },
+    { name: "Outline", title: "Almost black, every ridge and the outline drawn in glowing light", settings: lighting({ lights: [sun(180, 15, 100, 20)], ambient: 3, edge: 300, edgeWidth: 25, glow: 90, glowSize: 40, specular: 50, shininess: 70 }) },
+    { name: "Dramatic", title: "One close light from above, deep shadows", settings: lighting({ lights: [lightOf({ type: "point", position: [-1.4, 1.3, 0.9], intensity: 260, size: 10 })], ambient: 6, rim: 30, rimWidth: 30, glow: 20, glowSize: 25, specular: 70, shininess: 70 }) },
+    { name: "Rim", title: "Front lit, with a bright rim round the whole model", settings: lighting({ lights: [sun(-35, 30, 70, 20)], ambient: 20, rim: 180, rimWidth: 25, glow: 30, glowSize: 30 }) },
   ];
   const presetOf = (settings) => PRESETS.find(({ settings: preset }) => Object.entries(preset).every(([key, value]) => JSON.stringify(settings[key]) === JSON.stringify(value)));
 
