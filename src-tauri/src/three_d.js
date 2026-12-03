@@ -1371,6 +1371,8 @@
   };
 
   const ICONS = {
+    replace: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M16.5 10A4.5 4.5 0 0 0 8 8.3M7.5 14a4.5 4.5 0 0 0 8.5 1.7" stroke="currentColor" stroke-linecap="round"/><path d="M8.5 5.5V8.5H11.5M15.5 18.5V15.5H12.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+    remove: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M7.5 12h9" stroke="currentColor" stroke-linecap="round"/></svg>`,
     close: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="m7.5 7.5 9 9m0-9-9 9" stroke="currentColor" stroke-linecap="round"/></svg>`,
     cube: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M12 5.5 18 9v6l-6 3.5L6 15V9l6-3.5Zm0 0v0M6 9l6 3.5m0 0L18 9m-6 3.5v6" stroke="var(--fpl-icon-color, var(--color-icon, currentColor))" stroke-linejoin="round"/></svg>`,
   };
@@ -1411,6 +1413,88 @@
     await setTexture(current, `texture-${baseName(file.name)}`, bytes, image);
   };
 
+  // OBJ and STL files don't carry their textures, so the list starts with
+  // one to pick, drawn as a row of Figma's Fill section: a swatch, its name
+  // and size, and buttons to replace or remove it. The row opens the file
+  // picker, and takes an image dropped on it
+  const IMAGE_TYPES = "image/png,image/jpeg,image/webp,image/gif,image/bmp";
+  const buildTexture = (current, controls) => {
+    const heading = controls.appendChild(document.createElement("div"));
+    heading.className = "section";
+    heading.textContent = "Texture";
+    const row = controls.appendChild(document.createElement("div"));
+    row.className = "texture";
+    const input = row.appendChild(Object.assign(document.createElement("input"), { type: "file", accept: IMAGE_TYPES, hidden: true }));
+    const pick = row.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "pick" }));
+    const swatch = pick.appendChild(document.createElement("canvas"));
+    swatch.className = "swatch-image";
+    const words = pick.appendChild(document.createElement("span"));
+    words.className = "words";
+    const name = words.appendChild(document.createElement("span"));
+    name.className = "name";
+    const meta = words.appendChild(document.createElement("span"));
+    meta.className = "meta";
+    const replace = row.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "icon", title: "Replace texture", innerHTML: ICONS.replace }));
+    replace.setAttribute("aria-label", "Replace texture");
+    const remove = row.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "icon", title: "Remove texture", innerHTML: ICONS.remove }));
+    remove.setAttribute("aria-label", "Remove texture");
+    const choose = () => input.click();
+    pick.addEventListener("click", choose);
+    replace.addEventListener("click", choose);
+    remove.addEventListener("click", () => setTexture(current, "", null, null));
+    input.addEventListener("change", () => {
+      const [file] = input.files;
+      input.value = "";
+      if (file) pickTexture(current, file);
+    });
+    const image = (event) => [...(event.dataTransfer?.items ?? [])].some((item) => item.kind === "file" && (!item.type || item.type.startsWith("image/")));
+    row.addEventListener("dragover", (event) => {
+      if (!image(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      row.classList.add("dropping");
+    });
+    row.addEventListener("dragleave", (event) => {
+      if (!row.contains(event.relatedTarget)) row.classList.remove("dropping");
+    });
+    row.addEventListener("drop", (event) => {
+      row.classList.remove("dropping");
+      const file = [...(event.dataTransfer?.files ?? [])].find((each) => each.type.startsWith("image/"));
+      if (!file) return;
+      event.preventDefault();
+      event.stopPropagation();
+      pickTexture(current, file);
+    });
+    let shown = null;
+    current.syncTexture = () => {
+      const picked = current.settings.texture;
+      const bitmap = picked ? current.scene.texture?.bitmap : null;
+      row.classList.toggle("empty", !picked);
+      replace.hidden = remove.hidden = !picked;
+      name.textContent = picked ? picked.replace(/^texture-/, "") : "Add texture";
+      meta.textContent = picked ? (bitmap ? `${bitmap.width} × ${bitmap.height}` : "") : "PNG, JPG or WebP";
+      pick.title = picked ? `${name.textContent}, click to replace` : "Choose an image for the model's surface";
+      pick.setAttribute("aria-label", picked ? `Texture ${name.textContent}, replace` : "Add texture");
+      if (shown === bitmap) return;
+      shown = bitmap;
+      // The image cropped to fill the swatch, over a checkerboard for its
+      // see-through parts
+      const ratio = devicePixelRatio || 1;
+      const side = Math.round(24 * ratio);
+      Object.assign(swatch, { width: side, height: side });
+      const context = swatch.getContext("2d");
+      context.clearRect(0, 0, side, side);
+      if (!bitmap) return;
+      const cell = side / 4;
+      for (let y = 0; y < 4; y++) for (let x = 0; x < 4; x++) {
+        context.fillStyle = (x + y) % 2 ? "#e6e6e6" : "#ffffff";
+        context.fillRect(x * cell, y * cell, cell, cell);
+      }
+      const crop = Math.min(bitmap.width, bitmap.height);
+      context.drawImage(bitmap, (bitmap.width - crop) / 2, (bitmap.height - crop) / 2, crop, crop, 0, 0, side, side);
+    };
+  };
+
   const build = (current) => {
     const panel = document.createElement("div");
     panel.setAttribute(ROOT, "panel");
@@ -1428,37 +1512,6 @@
     const closeButton = head.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "icon", title: "Close", innerHTML: ICONS.close }));
     closeButton.setAttribute("aria-label", "Close");
     closeButton.addEventListener("click", () => dismiss());
-
-    // OBJ and STL files don't carry their textures, so one can be picked
-    if (current.scene.kind === "obj" || current.scene.kind === "stl") {
-      const row = panel.appendChild(document.createElement("div"));
-      row.className = "texture";
-      const label = row.appendChild(document.createElement("span"));
-      label.className = "label";
-      label.textContent = "Texture";
-      const name = row.appendChild(document.createElement("span"));
-      name.className = "name";
-      const input = row.appendChild(Object.assign(document.createElement("input"), { type: "file", accept: "image/png,image/jpeg,image/webp,image/gif,image/bmp", hidden: true }));
-      const choose = row.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "text" }));
-      const remove = row.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "icon", title: "Remove texture", innerHTML: ICONS.close }));
-      remove.setAttribute("aria-label", "Remove texture");
-      choose.addEventListener("click", () => input.click());
-      input.addEventListener("change", () => {
-        const [file] = input.files;
-        input.value = "";
-        if (file) pickTexture(current, file);
-      });
-      remove.addEventListener("click", () => setTexture(current, "", null, null));
-      current.syncTexture = () => {
-        const picked = current.settings.texture;
-        name.textContent = picked ? picked.replace(/^texture-/, "") : "None";
-        name.title = name.textContent;
-        name.classList.toggle("none", !picked);
-        choose.textContent = picked ? "Replace" : "Choose image";
-        remove.hidden = !picked;
-      };
-      current.syncTexture();
-    }
 
     const stage = panel.appendChild(document.createElement("div"));
     stage.className = "stage";
@@ -1548,6 +1601,7 @@
     const controls = panel.appendChild(document.createElement("div"));
     controls.className = "controls";
     current.fields = [];
+    if (current.scene.kind === "obj" || current.scene.kind === "stl") buildTexture(current, controls);
     for (const control of CONTROLS) {
       if (control.section) {
         const heading = controls.appendChild(document.createElement("div"));
@@ -1822,6 +1876,7 @@
               .then((scene) => {
                 if (edit !== current) return;
                 current.scene = scene;
+                syncControls();
                 drawPreview();
               })
               .catch(() => {});
@@ -1903,10 +1958,26 @@
     [${ROOT}="panel"] .file { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-text-secondary, #b3b3b3); }
     [${ROOT}="panel"] button.icon { display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 5px; background: none; color: var(--color-icon, #fff); }
     [${ROOT}="panel"] button.icon:hover { background: var(--color-bg-hover, #383838); }
-    [${ROOT}="panel"] .texture { display: flex; align-items: center; gap: 6px; height: 40px; padding: 0 8px 0 16px; border-bottom: 1px solid var(--color-border, #444); }
-    [${ROOT}="panel"] .texture .label { width: 52px; flex: none; cursor: default; }
-    [${ROOT}="panel"] .texture .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    [${ROOT}="panel"] .texture .name.none { color: var(--color-text-tertiary, #8a8a8a); }
+    [${ROOT}="panel"] .texture { display: flex; align-items: center; gap: 2px; height: 32px; margin: 0 -8px 0 -6px; padding: 0 0 0 2px; border-radius: 5px; }
+    [${ROOT}="panel"] .texture:hover, [${ROOT}="panel"] .texture:focus-within { background: var(--color-bg-hover, #383838); }
+    [${ROOT}="panel"] .texture.dropping { background: var(--color-bg-selected, rgb(13 153 255 / 0.15)); box-shadow: inset 0 0 0 1px var(--color-border-selected, #0d99ff); }
+    [${ROOT}="panel"] .texture .pick {
+      display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; height: 32px; padding: 0 4px; border: 0; border-radius: 5px;
+      background: none; color: inherit; font: inherit; text-align: left; cursor: pointer;
+    }
+    [${ROOT}="panel"] .texture .pick:focus-visible, [${ROOT}="panel"] .texture .icon:focus-visible { outline: 2px solid var(--color-border-selected, #0d99ff); outline-offset: -2px; }
+    [${ROOT}="panel"] .swatch-image { flex: none; width: 24px; height: 24px; border-radius: 3px; box-shadow: inset 0 0 0 1px rgb(0 0 0 / 0.1); background: var(--color-bg-secondary, #383838); }
+    [${ROOT}="panel"] .texture.empty .swatch-image {
+      background: none; box-shadow: none; outline: 1px dashed var(--color-border-strong, #6b6b6b); outline-offset: -1px;
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='%23999'%3E%3Cpath d='M12 8.5v7M8.5 12h7' stroke-linecap='round'/%3E%3C/svg%3E");
+    }
+    [${ROOT}="panel"] .texture .words { display: flex; flex-direction: column; min-width: 0; line-height: 14px; }
+    [${ROOT}="panel"] .texture .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-text, #fff); }
+    [${ROOT}="panel"] .texture .meta { color: var(--color-text-tertiary, #8a8a8a); font-variant-numeric: tabular-nums; white-space: nowrap; }
+    [${ROOT}="panel"] .texture.empty .name { color: var(--color-text-secondary, #b3b3b3); }
+    [${ROOT}="panel"] .texture.empty:hover .name { color: var(--color-text, #fff); }
+    [${ROOT}="panel"] .texture .icon { flex: none; color: var(--color-icon-secondary, var(--color-icon, #b3b3b3)); }
+    [${ROOT}="panel"] .texture .icon:hover { color: var(--color-icon, #fff); background: var(--color-bg-tertiary, #444); }
     [${ROOT}="panel"] .texture [hidden] { display: none; }
     [${ROOT}="panel"] .stage { position: relative; margin: 12px 16px 4px; }
     [${ROOT}="panel"] .ring { position: absolute; box-sizing: border-box; border: 1px dashed rgb(255 255 255 / 0.35); border-radius: 50%; pointer-events: none; opacity: 0; transition: opacity 120ms; }

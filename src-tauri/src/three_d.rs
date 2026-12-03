@@ -15,7 +15,8 @@
 //! Selecting a 3D layer opens a panel, as After Effects' Effect Controls
 //! do, until its X or Escape closes it; Edit 3D in the image bar opens or
 //! closes it too. For OBJ and STL files, which don't carry their textures,
-//! its top row picks an image as the model's texture, kept with it. The
+//! its list starts with a Texture row to pick or drop an image as the
+//! model's texture, kept with it. The
 //! panel has a preview, dragged to orbit the model, with a handle for the
 //! light, dragged around it independently of the model, and After
 //! Effects' controls: X, Y and Z Rotation and Scale (with Keep in frame,
