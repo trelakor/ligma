@@ -1105,6 +1105,7 @@
     edit = null;
     clearTimeout(current.timer);
     if (current.dirty) commit(current);
+    else showImage(current);
     current.panel.remove();
     hideOverlay(current, 0);
   };
@@ -1123,6 +1124,35 @@
     clearTimeout(current.timer);
     if (current.dragging) return;
     current.timer = setTimeout(() => commit(current), 300);
+  };
+
+  // The paint showing the model's image: the one last made, else the top
+  // image
+  const paintIndex = (fills, hash) => {
+    const index = fills.findIndex((paint) => paint.type === "IMAGE" && paint.imageHash === hash);
+    return index < 0 ? fills.findLastIndex((paint) => paint.type === "IMAGE") : index;
+  };
+  // While the model's drawn over its layer, the image it was is hidden, so
+  // it doesn't show through around the model as it turns. It's shown again
+  // with the new image, in the same undo step
+  const setImageVisible = (current, visible) => {
+    const { node } = current;
+    try {
+      if (node.removed || !Array.isArray(node.fills)) return;
+      const index = paintIndex(node.fills, current.hash);
+      if (index < 0 || (node.fills[index].visible !== false) !== visible) return;
+      node.fills = node.fills.map((paint, i) => (i === index ? { ...paint, visible: !visible } : paint));
+    } catch {}
+  };
+  const hideImage = (current) => {
+    if (current.hidden) return;
+    current.hidden = true;
+    setImageVisible(current, true);
+  };
+  const showImage = (current) => {
+    if (!current.hidden) return;
+    current.hidden = false;
+    setImageVisible(current, false);
   };
 
   // Makes the image again and puts it in the layer's fill in place of the
@@ -1145,11 +1175,11 @@
       if (!png || node.removed) return;
       const hash = figma.createImage(png).hash;
       const fills = Array.isArray(node.fills) ? node.fills.map((paint) => ({ ...paint })) : [];
-      let index = fills.findIndex((paint) => paint.type === "IMAGE" && paint.imageHash === current.hash);
-      if (index < 0) index = fills.findLastIndex((paint) => paint.type === "IMAGE");
+      const index = paintIndex(fills, current.hash);
       if (index < 0) fills.push({ type: "IMAGE", imageHash: hash, scaleMode: "FILL" });
-      else fills[index] = { ...fills[index], imageHash: hash };
+      else fills[index] = { ...fills[index], imageHash: hash, visible: true };
       node.fills = fills;
+      current.hidden = false;
       delete settings.hash;
       delete settings.size;
       node.setSharedPluginData(PLUGIN, SETTINGS, JSON.stringify({ ...settings, hash, size: [width, height] }));
@@ -1163,7 +1193,8 @@
     } finally {
       current.committing = null;
       finished();
-      if (current === edit) hideOverlay(current, 500);
+      if (!current.dirty && !current.again) showImage(current);
+      hideOverlay(current, 1200);
       if (current.again) {
         current.again = false;
         commit(current);
@@ -1182,6 +1213,7 @@
       const layer = document.createElement("div");
       layer.setAttribute(ROOT, "overlay");
       const picture = layer.appendChild(document.createElement("canvas"));
+      picture.style.setProperty("background", "none", "important");
       canvas.after(layer);
       current.overlay = { layer, picture, canvas, frame: 0 };
     }
@@ -1208,6 +1240,7 @@
       if (picture.width !== width || picture.height !== height) Object.assign(picture, { width, height });
       const context = picture.getContext("2d");
       context.putImageData(drawn, 0, 0);
+      if (current.dirty || current.dragging) hideImage(current);
       Object.assign(picture.style, {
         width: `${node.width * zoom}px`,
         height: `${node.height * zoom}px`,
@@ -1573,7 +1606,8 @@
   const style = document.createElement("style");
   style.textContent = `
     [${ROOT}="overlay"] { position: absolute; overflow: hidden; pointer-events: none; }
-    [${ROOT}="overlay"] canvas { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+    [${ROOT}="overlay"] { background: none !important; }
+    [${ROOT}="overlay"] canvas { position: absolute; left: 0; top: 0; transform-origin: 0 0; background: none !important; }
     [${ROOT}="panel"] {
       position: fixed; z-index: 20; width: 256px; max-height: calc(100vh - 96px); display: flex; flex-direction: column; box-sizing: border-box;
       border-radius: 13px; background: var(--color-bg, #2c2c2c); color: var(--color-text, #fff);
