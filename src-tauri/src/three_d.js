@@ -871,11 +871,14 @@
   // light a little brighter from above, a rim light round the edges, and
   // with the enhanced renderer, ambient occlusion in the creases
   const MAX_LIGHTS = 8;
+  // How many texels wide the ray tracer's data textures are
+  const TRACE_WIDTH = 2048;
   // Points spread evenly over a disc, turned a different way at each pixel,
   // for soft shadows without bands
   const DISK = [[-0.613, 0.617], [0.17, -0.04], [-0.299, -0.792], [0.646, 0.494], [-0.651, -0.212], [0.421, 0.028], [0.193, 0.966], [-0.193, 0.317], [0.791, -0.597], [-0.947, 0.14], [0.304, -0.428], [-0.033, -0.33], [0.94, 0.18], [-0.48, 0.21], [0.08, 0.56], [-0.11, -0.97]];
   const FRAGMENT = `#version 300 es
     precision highp float;
+    precision highp int;
     precision highp sampler2D;
     precision highp sampler2DShadow;
     in vec3 vPosition;
@@ -1002,6 +1005,134 @@
       }
       return 1.0 - covered / 16.0;
     }
+#ifdef TRACED
+    // Shadows and ambient occlusion found by rays against the model itself,
+    // in its own space, through the ray tracer's tree of boxes: sharp where
+    // parts touch, as soft as the light is large further off, and no gaps
+    // or bands as shadow maps have
+    uniform sampler2D traceTris;
+    uniform sampler2D traceNodes;
+    uniform sampler2D traceMats;
+    uniform mat3 turn;
+    uniform float distance;
+    uniform float traceScale;
+    uniform float lightSpread[${MAX_LIGHTS}];
+    vec4 fetch(sampler2D t, int i) {
+      return texelFetch(t, ivec2(i % ${TRACE_WIDTH}, i / ${TRACE_WIDTH}), 0);
+    }
+    // How far along a ray it meets the model, or far if it doesn't. The
+    // nearest only when asked, any will do otherwise
+    float hitAlong(vec3 o, vec3 d, float far, bool nearest, out int tri) {
+      tri = -1;
+      vec3 inv = 1.0 / d;
+      int stack[40];
+      int top = 0;
+      stack[top++] = 0;
+      while (top > 0) {
+        int node = stack[--top];
+        vec4 a = fetch(traceNodes, node * 2);
+        vec4 b = fetch(traceNodes, node * 2 + 1);
+        vec3 t0 = (a.xyz - o) * inv;
+        vec3 t1 = (b.xyz - o) * inv;
+        vec3 lo = min(t0, t1);
+        vec3 hi = max(t0, t1);
+        if (max(max(lo.x, lo.y), max(lo.z, 0.0)) > min(min(hi.x, hi.y), min(hi.z, far))) continue;
+        int first = int(a.w);
+        int count = int(b.w);
+        if (count > 0) {
+          for (int i = first; i < first + count; i++) {
+            vec3 p0 = fetch(traceTris, i * 3).xyz;
+            vec3 e1 = fetch(traceTris, i * 3 + 1).xyz - p0;
+            vec3 e2 = fetch(traceTris, i * 3 + 2).xyz - p0;
+            vec3 pv = cross(d, e2);
+            float det = dot(e1, pv);
+            if (abs(det) < 1e-12) continue;
+            float f = 1.0 / det;
+            vec3 tv = o - p0;
+            float u = dot(tv, pv) * f;
+            if (u < 0.0 || u > 1.0) continue;
+            vec3 qv = cross(tv, e1);
+            float v = dot(d, qv) * f;
+            if (v < 0.0 || u + v > 1.0) continue;
+            float t = dot(e2, qv) * f;
+            if (t > 1e-4 && t < far) {
+              far = t;
+              tri = i;
+              if (!nearest) return far;
+            }
+          }
+        } else if (top < 38) {
+          stack[top++] = first + 1;
+          stack[top++] = first;
+        }
+      }
+      return far;
+    }
+    // The light that gets along a ray: none past a solid part, tinted by
+    // each glass one it goes through
+    vec3 along(vec3 o, vec3 d, float far) {
+      vec3 through = vec3(1.0);
+      for (int k = 0; k < 4; k++) {
+        int tri;
+        float t = hitAlong(o, d, far, glass > 0.0, tri);
+        if (tri < 0) return through;
+        if (glass <= 0.0) return vec3(0.0);
+        through *= sqrt(fetch(traceMats, int(fetch(traceTris, tri * 3).w) * 3).rgb) * 0.92 * glass;
+        if (dot(through, through) < 1e-6) return vec3(0.0);
+        o += d * (t + 1e-4);
+        far -= t + 1e-4;
+      }
+      return through;
+    }
+    vec3 modelPoint(vec3 ng) {
+      return transpose(turn) * (vPosition + vec3(0.0, 0.0, distance) + ng * 0.0015 * traceScale) / traceScale;
+    }
+    // How much of light i reaches here, from rays to points across it.
+    // Four first, and only if they disagree, here being at a shadow's
+    // edge, twelve more
+    vec3 tracedShadow(int i, vec3 ng, mat2 spin) {
+      mat3 back = transpose(turn);
+      vec3 o = modelPoint(ng);
+      bool point = lightVec[i].w > 0.5;
+      vec3 center = point ? back * (lightVec[i].xyz + vec3(0.0, 0.0, distance)) / traceScale : back * normalize(lightVec[i].xyz);
+      vec3 axis = point ? normalize(center - o) : center;
+      vec3 t = normalize(abs(axis.x) > 0.5 ? cross(axis, vec3(0.0, 1.0, 0.0)) : cross(axis, vec3(1.0, 0.0, 0.0)));
+      vec3 b = cross(axis, t);
+      float spread = lightSpread[i];
+      int rays = spread < 1e-4 ? 1 : 16;
+      vec3 sum = vec3(0.0);
+      int k = 0;
+      for (; k < rays; k++) {
+        if (k == 4 && (sum == vec3(0.0) || sum == vec3(4.0))) break;
+        vec2 q = spin * DISK[k] * spread;
+        if (point) {
+          vec3 to = center + t * q.x + b * q.y - o;
+          float far = length(to);
+          sum += along(o, to / far, far);
+        } else sum += along(o, normalize(axis + t * q.x + b * q.y), 3.0);
+      }
+      return sum / float(k);
+    }
+    // How much of the half-sphere above here the model covers near by,
+    // closer parts more
+    float tracedOcclusion(vec3 n, vec3 ng, mat2 spin) {
+      vec3 o = modelPoint(ng);
+      vec3 m = transpose(turn) * n;
+      vec3 g = transpose(turn) * ng;
+      vec3 t = normalize(abs(m.x) > 0.5 ? cross(m, vec3(0.0, 1.0, 0.0)) : cross(m, vec3(1.0, 0.0, 0.0)));
+      vec3 b = cross(m, t);
+      float covered = 0.0;
+      for (int k = 0; k < 10; k++) {
+        vec2 q = spin * DISK[k];
+        vec3 d = normalize(t * q.x + b * q.y + m * sqrt(max(0.02, 1.0 - dot(q, q))));
+        if (dot(d, g) < 0.0) d = reflect(d, g);
+        int tri;
+        float hit = hitAlong(o, d, 0.3, false, tri);
+        if (tri >= 0) covered += 1.0 - (hit / 0.3) * (hit / 0.3);
+      }
+      return 1.0 - covered / 10.0;
+    }
+#endif
     void main() {
       vec4 albedo = base * vColor;
       float clear = 1.0;
@@ -1035,6 +1166,13 @@
       vec3 lit = vec3(0.0);
       vec3 shine = vec3(0.0);
       vec3 behind = vec3(0.0);
+#ifdef TRACED
+      // The face's own normal, for starting rays just off it
+      vec3 ng = normalize(cross(dFdx(vPosition), dFdy(vPosition)));
+      if (dot(ng, n) < 0.0) ng = -ng;
+      float turnBy = 6.2831853 * fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+      mat2 spin = mat2(cos(turnBy), sin(turnBy), -sin(turnBy), cos(turnBy));
+#endif
       for (int i = 0; i < ${MAX_LIGHTS}; i++) {
         if (i >= lightCount) break;
         vec3 l;
@@ -1051,13 +1189,21 @@
         float diffuse = max((facing + wrap) / (1.0 + wrap), 0.0);
         float power = mix(4.0, 512.0, shininess * gloss * gloss) / (1.0 + lightSize[i] * 24.0);
         float highlight = facing > 0.0 ? pow(max(dot(n, normalize(l + v)), 0.0), power) * specular * (0.15 + 0.85 * gloss) : 0.0;
+#ifdef TRACED
+        vec3 shade = enhanced && facing + wrap > 0.0 ? tracedShadow(i, ng, spin) : vec3(1.0);
+#else
         float shade = enhanced && lightShadow[i] > 0.5 && facing + wrap > 0.0 ? shadowOf(i, n, l) : 1.0;
+#endif
         vec3 c = lightCol[i] * falloff * shade;
         lit += c * diffuse;
         shine += c * highlight;
         behind += lightCol[i] * falloff * max(-facing, 0.0);
       }
+#ifdef TRACED
+      float ao = enhanced ? tracedOcclusion(n, ng, spin) : 1.0;
+#else
       float ao = enhanced ? occlusion(n) : 1.0;
+#endif
       vec3 ambient = ambientColor * (0.8 + 0.2 * n.y) * ao;
       float rim = pow(1.0 - max(dot(n, v), 0.0), mix(8.0, 1.5, rimWidth));
       vec3 tint = mix(vec3(1.0), albedo.rgb, metal);
@@ -1275,7 +1421,6 @@
   // sample a pixel to the last, so the image clears the longer it's drawn.
   // The model's triangles and a tree of boxes round them are kept in
   // textures, in the model's own space, sized to fit a sphere of 1
-  const TRACE_WIDTH = 2048;
   const TRACE_FRAGMENT = `#version 300 es
     precision highp float;
     precision highp int;
@@ -1409,7 +1554,7 @@
         vec4 c01 = fetch(coords, hit.tri * 2);
         vec4 c2 = fetch(coords, hit.tri * 2 + 1);
         vec2 uv = c01.xy * w + c01.zw * hit.uv.x + c2.xy * hit.uv.y;
-        s.albedo *= pow(texture(maps, vec3(fract(uv), m2.y)).rgb, vec3(2.2));
+        s.albedo *= pow(textureLod(maps, vec3(fract(uv), m2.y), 0.0).rgb, vec3(2.2));
       }
       s.metal = max(m1.x, metalness);
       s.rough = clamp(mix(m1.y, 1.0 - shininess, 0.6), 0.02, 1.0);
@@ -1717,6 +1862,9 @@
     let depthProgram = null;
     let depthAt = null;
     let at = null;
+    // The main program as it is, and with shadows and occlusion found by
+    // rays for the enhanced renderer, when the GPU can link it
+    let variants = null;
     // The lights' shadow maps, tiles of one atlas read through two samplers,
     // one comparing for the shadow and one as it is to find what casts it;
     // the depth drawn for ambient occlusion; the textures bound in their
@@ -1765,6 +1913,7 @@
         return [made, locations];
       };
       const main = link(FRAGMENT);
+      const rays = main && link(FRAGMENT.replace("#version 300 es", "#version 300 es\n#define TRACED"));
       const depth = link(DEPTH_FRAGMENT);
       const down = link(DOWN_FRAGMENT, POST_VERTEX);
       const up = link(UP_FRAGMENT, POST_VERTEX);
@@ -1779,7 +1928,7 @@
         gl = null;
         return false;
       }
-      [program, at] = main;
+      variants = { plain: main, traced: rays };
       [depthProgram, depthAt] = depth;
       post = { down, up, composite, normal, edge, trace: trace && settle ? trace : null, settle };
       if (post.trace) {
@@ -1795,14 +1944,19 @@
       gl.activeTexture(gl.TEXTURE0);
       // Samplers of different kinds can't share a unit, so each has its own:
       // 0 the model's texture, 1 and 2 the shadow atlas, 3 the camera's depth
-      gl.useProgram(program);
-      gl.uniform1i(at.map, 0);
-      gl.uniform1i(at.shadowAtlas, 1);
-      gl.uniform1i(at.shadowDepth, 2);
-      gl.uniform1i(at.depthMap, 3);
-      gl.uniform1i(at.insideMap, 5);
-      gl.uniform1i(at.backDepth, 6);
-      gl.uniform3fv(at.kernel, KERNEL);
+      for ([program, at] of [rays, main].filter(Boolean)) {
+        gl.useProgram(program);
+        gl.uniform1i(at.map, 0);
+        gl.uniform1i(at.shadowAtlas, 1);
+        gl.uniform1i(at.shadowDepth, 2);
+        gl.uniform1i(at.depthMap, 3);
+        gl.uniform1i(at.insideMap, 5);
+        gl.uniform1i(at.backDepth, 6);
+        gl.uniform1i(at.traceTris, 7);
+        gl.uniform1i(at.traceNodes, 10);
+        gl.uniform1i(at.traceMats, 11);
+        gl.uniform3fv(at.kernel, KERNEL);
+      }
       const sampler = (filter, compare) => {
         const made = gl.createSampler();
         gl.samplerParameteri(made, gl.TEXTURE_MIN_FILTER, filter);
@@ -2603,6 +2757,8 @@
       const entry = upload(scene);
       const { parts } = entry;
       const enhanced = settings.quality === "enhanced";
+      const rays = enhanced && !!variants.traced;
+      [program, at] = rays ? variants.traced : variants.plain;
       let samples = 0;
       if (raytraced) samples = tracePixels(scene, settings, width, height, options.samples ?? 1, view, frame.scene, options.reset);
       else {
@@ -2619,6 +2775,7 @@
       const tiles = new Float32Array(MAX_LIGHTS * 4);
       const clips = new Float32Array(MAX_LIGHTS * 4);
       const biases = new Float32Array(MAX_LIGHTS);
+      const spreads = new Float32Array(MAX_LIGHTS);
       const reach = size * 1.05;
       const soft = clamp(settings.softness ?? DEFAULTS.softness, 0, 100) / 100;
       // Each light's view for its shadow map, set out before drawing any
@@ -2632,7 +2789,9 @@
           const at3 = [middle[0] + light.position[0], middle[1] + light.position[1], middle[2] + light.position[2]];
           vectors.set([...at3, 1], i * 4);
           const far = Math.hypot(...light.position);
-          if (enhanced && far > reach * 1.02) {
+          // How wide the bulb is, in the model's sizes, for rays
+          spreads[i] = 0.03 + lightSize * 0.5 + soft * 0.2;
+          if (enhanced && !rays && far > reach * 1.02) {
             const spread = Math.min(2.9, 2 * Math.asin(Math.min(1, reach / far)) * 1.15);
             const [lightNear, lightFar] = [Math.max(0.01, far - reach * 1.1), far + reach * 1.1];
             // How wide the bulb is, in model sizes
@@ -2643,7 +2802,9 @@
         } else {
           const direction = sunDirection(light);
           vectors.set([...direction, 0], i * 4);
-          if (enhanced) {
+          // How wide the sun looks, as the tangent of half its angle
+          spreads[i] = Math.tan(0.015 + lightSize * 0.35 + soft * 0.12);
+          if (enhanced && !rays) {
             // How wide the sun looks, as the tangent of its angle
             const angle = 0.01 + lightSize * 0.35 + soft * 0.22;
             casts.push({ i, eye: middle.map((value, axis) => value + direction[axis] * reach * 3), projection: orthographic(reach, reach * 1.8, reach * 4.2), clip: [reach * 1.8, reach * 4.2, 0, angle / (2 * reach)], texel: 2 * reach });
@@ -2668,7 +2829,7 @@
         sheet.scene = scene;
       }
       // The depth the camera sees, for ambient occlusion
-      if (enhanced) {
+      if (enhanced && !rays) {
         if (!prepass || prepass.width !== inner || prepass.height !== innerHeight) {
           freeDepthTarget(prepass);
           prepass = depthTarget(inner, innerHeight, false);
@@ -2695,7 +2856,16 @@
         gl.bindTexture(gl.TEXTURE_2D, casts.length ? atlas.texture : blank.shadow);
       }
       gl.activeTexture(gl.TEXTURE3);
-      gl.bindTexture(gl.TEXTURE_2D, enhanced ? prepass.texture : blank.depth);
+      gl.bindTexture(gl.TEXTURE_2D, enhanced && !rays ? prepass.texture : blank.depth);
+      if (rays) {
+        const data = traceDataOf(scene);
+        for (const [unit, texture] of [[7, data.tris], [10, data.nodes], [11, data.mats]]) {
+          gl.activeTexture(gl.TEXTURE0 + unit);
+          gl.bindTexture(gl.TEXTURE_2D, texture);
+        }
+        gl.uniform1fv(at.lightSpread, spreads);
+        gl.uniform1f(at.traceScale, size);
+      }
       gl.uniform1i(at.enhanced, enhanced ? 1 : 0);
       gl.uniform2f(at.screenSize, inner, innerHeight);
       gl.uniform2f(at.clip, clipNear, clipFar);
