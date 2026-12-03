@@ -1,0 +1,1589 @@
+(() => {
+  if (location.hostname !== "www.figma.com" || window.top !== window) return;
+  const KEY = "ligma-3d";
+  let state = __LIGMA_3D__;
+  try {
+    const stored = JSON.parse(localStorage.getItem(KEY));
+    if (stored?.rev > state.rev) state = stored;
+  } catch {}
+
+  // The plugin API, if the file can be edited
+  const api = () => {
+    const figma = window.figma;
+    try {
+      return figma?.currentPage && figma.editorType === "figma" ? figma : null;
+    } catch {
+      return null;
+    }
+  };
+  const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
+  const notify = (figma, message, timeout = 3000) => {
+    try {
+      return figma.notify(message, { timeout });
+    } catch {
+      return null;
+    }
+  };
+  const mainCanvas = () =>
+    [...document.querySelectorAll("canvas")].reduce(
+      (best, canvas) => (canvas.offsetWidth * canvas.offsetHeight > (best ? best.offsetWidth * best.offsetHeight : 0) ? canvas : best),
+      null,
+    );
+
+  // ---------- Files ----------
+
+  const MODEL = /\.(glb|gltf|obj|stl)$/i;
+  // Files a model may name: glTF's buffers and images, OBJ's materials and
+  // their textures
+  const COMPANION = /\.(bin|mtl|png|jpe?g|webp|gif|bmp|tga)$/i;
+  const MIME = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", gif: "image/gif", bmp: "image/bmp" };
+  // The most a model and the files it names may take on a layer, packed
+  const MAX_PACKED = 24 << 20;
+  const baseName = (path) => {
+    const name = String(path).split(/[\\/]/).pop() ?? "";
+    try {
+      return decodeURIComponent(name).toLowerCase();
+    } catch {
+      return name.toLowerCase();
+    }
+  };
+  const extension = (name) => name.split(".").pop().toLowerCase();
+  const text = (bytes) => new TextDecoder().decode(bytes);
+
+  class ModelError extends Error {}
+
+  // Reads `name` from `files`, a Map of lowercase base names to bytes, and
+  // notes it in `used` so it's kept with the model
+  const resolver = (files, used) => (name) => {
+    const key = baseName(name);
+    const bytes = files.get(key);
+    if (bytes) used.add(key);
+    return bytes ?? null;
+  };
+
+  const fromDataUri = (uri) => {
+    const comma = uri.indexOf(",");
+    const head = uri.slice(5, comma);
+    const body = uri.slice(comma + 1);
+    if (head.endsWith(";base64")) return Uint8Array.from(atob(body), (char) => char.charCodeAt(0));
+    return new TextEncoder().encode(decodeURIComponent(body));
+  };
+
+  const bitmap = async (bytes, mime) => {
+    try {
+      return await createImageBitmap(new Blob([bytes], { type: mime || "image/png" }), { imageOrientation: "none", premultiplyAlpha: "none", colorSpaceConversion: "none" });
+    } catch {
+      return null;
+    }
+  };
+
+  // ---------- Geometry ----------
+
+  // Area-weighted vertex normals
+  const computeNormals = (positions, indices) => {
+    const normals = new Float32Array(positions.length);
+    for (let i = 0; i + 2 < indices.length; i += 3) {
+      const [a, b, c] = [indices[i] * 3, indices[i + 1] * 3, indices[i + 2] * 3];
+      const [ux, uy, uz] = [positions[b] - positions[a], positions[b + 1] - positions[a + 1], positions[b + 2] - positions[a + 2]];
+      const [vx, vy, vz] = [positions[c] - positions[a], positions[c + 1] - positions[a + 1], positions[c + 2] - positions[a + 2]];
+      const [nx, ny, nz] = [uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx];
+      for (const at of [a, b, c]) {
+        normals[at] += nx;
+        normals[at + 1] += ny;
+        normals[at + 2] += nz;
+      }
+    }
+    for (let i = 0; i < normals.length; i += 3) {
+      const length = Math.hypot(normals[i], normals[i + 1], normals[i + 2]) || 1;
+      normals[i] /= length;
+      normals[i + 1] /= length;
+      normals[i + 2] /= length;
+    }
+    return normals;
+  };
+
+  const linear = (value) => Math.pow(clamp(value, 0, 1), 2.2);
+  const hexToLinear = (hex) => [1, 3, 5].map((at) => linear(parseInt(hex.slice(at, at + 2), 16) / 255));
+
+  const material = (fields = {}) => ({ color: [0.6, 0.6, 0.6, 1], texture: null, metal: 0, rough: 0.6, emissive: [0, 0, 0], doubleSided: true, blend: false, cutoff: -1, ...fields });
+
+  // A mesh as the renderer takes it. Every list is per vertex
+  const mesh = (positions, indices, { normals, uvs, colors, material: look } = {}) => ({
+    positions,
+    indices,
+    normals: normals ?? computeNormals(positions, indices),
+    uvs: uvs ?? null,
+    colors: colors ?? null,
+    material: look ?? material(),
+  });
+
+  // The middle of the model and the radius of a sphere around it, so it
+  // fits the image at any angle
+  const finish = (meshes) => {
+    meshes = meshes.filter((each) => each.indices.length >= 3);
+    if (!meshes.length) throw new ModelError("empty");
+    const low = [Infinity, Infinity, Infinity];
+    const high = [-Infinity, -Infinity, -Infinity];
+    for (const { positions } of meshes) {
+      for (let i = 0; i < positions.length; i += 3) {
+        for (let axis = 0; axis < 3; axis++) {
+          const value = positions[i + axis];
+          if (value < low[axis]) low[axis] = value;
+          if (value > high[axis]) high[axis] = value;
+        }
+      }
+    }
+    const center = low.map((value, axis) => (value + high[axis]) / 2);
+    let radius = 0;
+    for (const { positions } of meshes) {
+      for (let i = 0; i < positions.length; i += 3) {
+        const distance = (positions[i] - center[0]) ** 2 + (positions[i + 1] - center[1]) ** 2 + (positions[i + 2] - center[2]) ** 2;
+        if (distance > radius) radius = distance;
+      }
+    }
+    return { meshes, center, radius: Math.sqrt(radius) || 1 };
+  };
+
+  // ---------- Matrices, column-major as WebGL takes them ----------
+
+  const identity = () => new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+  const multiply = (a, b) => {
+    const out = new Float32Array(16);
+    for (let column = 0; column < 4; column++) {
+      for (let row = 0; row < 4; row++) {
+        let sum = 0;
+        for (let k = 0; k < 4; k++) sum += a[k * 4 + row] * b[column * 4 + k];
+        out[column * 4 + row] = sum;
+      }
+    }
+    return out;
+  };
+  const rotation = (axis, degrees) => {
+    const [c, s] = [Math.cos((degrees * Math.PI) / 180), Math.sin((degrees * Math.PI) / 180)];
+    const m = identity();
+    if (axis === "x") [m[5], m[6], m[9], m[10]] = [c, s, -s, c];
+    else if (axis === "y") [m[0], m[2], m[8], m[10]] = [c, -s, s, c];
+    else [m[0], m[1], m[4], m[5]] = [c, s, -s, c];
+    return m;
+  };
+  const scaling = (x, y = x, z = x) => {
+    const m = identity();
+    [m[0], m[5], m[10]] = [x, y, z];
+    return m;
+  };
+  const translation = (x, y, z) => {
+    const m = identity();
+    [m[12], m[13], m[14]] = [x, y, z];
+    return m;
+  };
+  const fromTRS = (t = [0, 0, 0], [x, y, z, w] = [0, 0, 0, 1], s = [1, 1, 1]) => {
+    const m = new Float32Array([
+      (1 - 2 * (y * y + z * z)) * s[0], 2 * (x * y + z * w) * s[0], 2 * (x * z - y * w) * s[0], 0,
+      2 * (x * y - z * w) * s[1], (1 - 2 * (x * x + z * z)) * s[1], 2 * (y * z + x * w) * s[1], 0,
+      2 * (x * z + y * w) * s[2], 2 * (y * z - x * w) * s[2], (1 - 2 * (x * x + y * y)) * s[2], 0,
+      t[0], t[1], t[2], 1,
+    ]);
+    return m;
+  };
+  // The inverse transpose of `m`'s upper 3×3, for normals, and whether it
+  // mirrors, which turns triangles inside out
+  const normalMatrix = (m) => {
+    const [a, b, c, d, e, f, g, h, i] = [m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]];
+    const det = a * (e * i - f * h) - d * (b * i - c * h) + g * (b * f - c * e);
+    const n = new Float32Array([e * i - f * h, g * f - d * i, d * h - g * e, h * c - b * i, a * i - g * c, g * b - a * h, b * f - e * c, d * c - a * f, a * e - d * b]);
+    return { n, mirrored: det < 0 };
+  };
+  const perspective = (fov, aspect, near, far) => {
+    const f = 1 / Math.tan(fov / 2);
+    const m = new Float32Array(16);
+    m[0] = f / aspect;
+    m[5] = f;
+    m[10] = (far + near) / (near - far);
+    m[11] = -1;
+    m[14] = (2 * far * near) / (near - far);
+    return m;
+  };
+
+  // ---------- glTF and GLB ----------
+
+  const COMPONENTS = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4, MAT2: 4, MAT3: 9, MAT4: 16 };
+  const SIZES = { 5120: 1, 5121: 1, 5122: 2, 5123: 2, 5125: 4, 5126: 4 };
+  const READERS = {
+    5120: (view, at) => view.getInt8(at),
+    5121: (view, at) => view.getUint8(at),
+    5122: (view, at) => view.getInt16(at, true),
+    5123: (view, at) => view.getUint16(at, true),
+    5125: (view, at) => view.getUint32(at, true),
+    5126: (view, at) => view.getFloat32(at, true),
+  };
+  const NORMALIZERS = { 5120: 127, 5121: 255, 5122: 32767, 5123: 65535 };
+
+  const parseGlb = (bytes, resolve) => {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    if (view.getUint32(0, true) !== 0x46546c67) throw new ModelError("failed");
+    if (view.getUint32(4, true) !== 2) throw new ModelError("version");
+    let json = null;
+    let bin = null;
+    for (let at = 12; at + 8 <= bytes.byteLength; ) {
+      const length = view.getUint32(at, true);
+      const type = view.getUint32(at + 4, true);
+      const chunk = bytes.subarray(at + 8, at + 8 + length);
+      if (type === 0x4e4f534a) json = JSON.parse(text(chunk));
+      else if (type === 0x004e4942) bin = chunk;
+      at += 8 + length;
+    }
+    if (!json) throw new ModelError("failed");
+    return parseGltf(json, bin, resolve);
+  };
+
+  const parseGltf = async (json, bin, resolve) => {
+    const required = json.extensionsRequired ?? [];
+    if (required.some((name) => /draco|meshopt/i.test(name))) throw new ModelError("compressed");
+    const buffers = (json.buffers ?? []).map((buffer) => {
+      if (buffer.uri === undefined) return bin;
+      if (buffer.uri.startsWith("data:")) return fromDataUri(buffer.uri);
+      return resolve(buffer.uri);
+    });
+    const viewOf = (index) => {
+      const bufferView = json.bufferViews[index];
+      const buffer = buffers[bufferView.buffer];
+      if (!buffer) throw new ModelError("buffer");
+      return { bytes: buffer.subarray(bufferView.byteOffset ?? 0, (bufferView.byteOffset ?? 0) + bufferView.byteLength), stride: bufferView.byteStride ?? 0 };
+    };
+    // An accessor's values as floats, or as uints for indices
+    const read = (index, Type = Float32Array) => {
+      const accessor = json.accessors[index];
+      const components = COMPONENTS[accessor.type];
+      const out = new Type(accessor.count * components);
+      if (accessor.bufferView === undefined) return { values: out, components };
+      const { bytes, stride } = viewOf(accessor.bufferView);
+      const size = SIZES[accessor.componentType];
+      const step = stride || size * components;
+      const view = new DataView(bytes.buffer, bytes.byteOffset + (accessor.byteOffset ?? 0));
+      const get = READERS[accessor.componentType];
+      const scale = accessor.normalized ? NORMALIZERS[accessor.componentType] : 0;
+      for (let i = 0; i < accessor.count; i++) {
+        for (let c = 0; c < components; c++) {
+          const value = get(view, i * step + c * size);
+          out[i * components + c] = scale ? Math.max(value / scale, -1) : value;
+        }
+      }
+      return { values: out, components };
+    };
+
+    const images = new Map();
+    const imageOf = (index) => {
+      if (!images.has(index)) {
+        const image = json.images?.[index];
+        let bytes = null;
+        let mime = image?.mimeType;
+        try {
+          if (image?.bufferView !== undefined) bytes = viewOf(image.bufferView).bytes.slice();
+          else if (image?.uri?.startsWith("data:")) bytes = fromDataUri(image.uri);
+          else if (image?.uri) {
+            bytes = resolve(image.uri);
+            mime ??= MIME[extension(baseName(image.uri))];
+          }
+        } catch {}
+        images.set(index, bytes ? bitmap(bytes, mime) : Promise.resolve(null));
+      }
+      return images.get(index);
+    };
+    const textureOf = (info) => {
+      const texture = info && json.textures?.[info.index];
+      const source = texture?.source ?? texture?.extensions?.EXT_texture_webp?.source;
+      return source === undefined ? Promise.resolve(null) : imageOf(source);
+    };
+    const materials = new Map();
+    const materialOf = async (index) => {
+      if (index === undefined) return { look: material({ color: [0.8, 0.8, 0.8, 1], doubleSided: false }), coord: 0 };
+      if (!materials.has(index)) {
+        const source = json.materials[index] ?? {};
+        const pbr = source.pbrMetallicRoughness ?? {};
+        const gloss = source.extensions?.KHR_materials_pbrSpecularGlossiness;
+        const info = gloss ? gloss.diffuseTexture : pbr.baseColorTexture;
+        materials.set(
+          index,
+          textureOf(info).then((texture) => ({
+            look: material({
+              color: (gloss ? gloss.diffuseFactor : pbr.baseColorFactor) ?? [1, 1, 1, 1],
+              texture,
+              metal: gloss ? 0 : (pbr.metallicFactor ?? 1),
+              rough: gloss ? 1 - (gloss.glossinessFactor ?? 1) : (pbr.roughnessFactor ?? 1),
+              emissive: (source.emissiveFactor ?? [0, 0, 0]).map((value) => value * (source.extensions?.KHR_materials_emissive_strength?.emissiveStrength ?? 1)),
+              doubleSided: !!source.doubleSided,
+              blend: source.alphaMode === "BLEND",
+              cutoff: source.alphaMode === "MASK" ? (source.alphaCutoff ?? 0.5) : -1,
+            }),
+            coord: info?.texCoord ?? 0,
+          })),
+        );
+      }
+      return materials.get(index);
+    };
+
+    const meshes = [];
+    const pending = [];
+    const visit = (index, parent, seen) => {
+      if (seen.has(index)) return;
+      seen.add(index);
+      const node = json.nodes[index];
+      const local = node.matrix ? new Float32Array(node.matrix) : fromTRS(node.translation, node.rotation, node.scale);
+      const world = multiply(parent, local);
+      if (node.mesh !== undefined) {
+        for (const primitive of json.meshes[node.mesh].primitives) pending.push(addPrimitive(primitive, world));
+      }
+      for (const child of node.children ?? []) visit(child, world, seen);
+    };
+    const addPrimitive = async (primitive, world) => {
+      const mode = primitive.mode ?? 4;
+      if (![4, 5, 6].includes(mode) || primitive.attributes.POSITION === undefined) return;
+      const { look, coord } = await materialOf(primitive.material);
+      const positions = read(primitive.attributes.POSITION).values;
+      const count = positions.length / 3;
+      let indices = primitive.indices !== undefined ? read(primitive.indices, Uint32Array).values : Uint32Array.from({ length: count }, (_, i) => i);
+      if (mode !== 4) {
+        const triangles = [];
+        for (let i = 2; i < indices.length; i++) {
+          if (mode === 5) triangles.push(...(i % 2 ? [indices[i - 1], indices[i - 2], indices[i]] : [indices[i - 2], indices[i - 1], indices[i]]));
+          else triangles.push(indices[0], indices[i - 1], indices[i]);
+        }
+        indices = Uint32Array.from(triangles);
+      }
+      const { n, mirrored } = normalMatrix(world);
+      if (mirrored) {
+        for (let i = 0; i + 2 < indices.length; i += 3) [indices[i + 1], indices[i + 2]] = [indices[i + 2], indices[i + 1]];
+      }
+      for (let i = 0; i < positions.length; i += 3) {
+        const [x, y, z] = [positions[i], positions[i + 1], positions[i + 2]];
+        positions[i] = world[0] * x + world[4] * y + world[8] * z + world[12];
+        positions[i + 1] = world[1] * x + world[5] * y + world[9] * z + world[13];
+        positions[i + 2] = world[2] * x + world[6] * y + world[10] * z + world[14];
+      }
+      let normals;
+      if (primitive.attributes.NORMAL !== undefined) {
+        normals = read(primitive.attributes.NORMAL).values;
+        for (let i = 0; i < normals.length; i += 3) {
+          const [x, y, z] = [normals[i], normals[i + 1], normals[i + 2]];
+          const [nx, ny, nz] = [n[0] * x + n[3] * y + n[6] * z, n[1] * x + n[4] * y + n[7] * z, n[2] * x + n[5] * y + n[8] * z];
+          const length = Math.hypot(nx, ny, nz) || 1;
+          [normals[i], normals[i + 1], normals[i + 2]] = [nx / length, ny / length, nz / length];
+        }
+      }
+      const uvAccessor = primitive.attributes[`TEXCOORD_${coord}`];
+      const uvs = look.texture && uvAccessor !== undefined ? read(uvAccessor).values : null;
+      let colors = null;
+      if (primitive.attributes.COLOR_0 !== undefined) {
+        const { values, components } = read(primitive.attributes.COLOR_0);
+        colors = components === 4 ? values : new Float32Array(count * 4).map((_, i) => (i % 4 === 3 ? 1 : values[Math.floor(i / 4) * 3 + (i % 4)]));
+      }
+      meshes.push(mesh(positions, indices, { normals, uvs, colors, material: look }));
+    };
+    const scene = json.scenes?.[json.scene ?? 0];
+    const roots = scene?.nodes ?? (json.nodes ?? []).map((_, i) => i).filter((i) => !(json.nodes ?? []).some((node) => node.children?.includes(i)));
+    const seen = new Set();
+    for (const root of roots) visit(root, identity(), seen);
+    // A file with meshes but no nodes
+    if (!json.nodes?.length) for (const each of json.meshes ?? []) for (const primitive of each.primitives) pending.push(addPrimitive(primitive, identity()));
+    await Promise.all(pending);
+    return finish(meshes);
+  };
+
+  // ---------- OBJ and MTL ----------
+
+  const parseMtl = async (source, resolve) => {
+    const looks = new Map();
+    let current = null;
+    for (const raw of source.split(/\r?\n/)) {
+      const line = raw.trim();
+      const [keyword, ...rest] = line.split(/\s+/);
+      const numbers = rest.map(Number);
+      if (keyword === "newmtl") {
+        current = { name: rest.join(" "), color: [0.8, 0.8, 0.8], alpha: 1, shininess: 100, map: null, emissive: [0, 0, 0] };
+        looks.set(current.name, current);
+      } else if (!current) continue;
+      else if (keyword === "Kd") current.color = numbers.slice(0, 3);
+      else if (keyword === "Ke") current.emissive = numbers.slice(0, 3);
+      else if (keyword === "d") current.alpha = numbers[0];
+      else if (keyword === "Tr") current.alpha = 1 - numbers[0];
+      else if (keyword === "Ns") current.shininess = numbers[0];
+      else if (keyword === "map_Kd") current.map = rest.at(-1);
+    }
+    const out = new Map();
+    for (const [name, look] of looks) {
+      const bytes = look.map ? resolve(look.map) : null;
+      out.set(
+        name,
+        material({
+          color: [...look.color.map(linear), look.alpha],
+          texture: bytes ? await bitmap(bytes, MIME[extension(baseName(look.map))]) : null,
+          rough: 1 - Math.sqrt(clamp(look.shininess / 1000, 0, 1)),
+          emissive: look.emissive.map(linear),
+          blend: look.alpha < 1,
+        }),
+      );
+    }
+    return out;
+  };
+
+  const parseObj = async (source, resolve) => {
+    const positions = [];
+    const vertexColors = [];
+    const uvs = [];
+    const normals = [];
+    let looks = new Map();
+    const groups = new Map();
+    let group = null;
+    const use = (name) => {
+      if (!groups.has(name)) groups.set(name, { name, keys: new Map(), positions: [], uvs: [], normals: [], colors: [], indices: [], missing: false, textured: false });
+      group = groups.get(name);
+    };
+    const corner = (token) => {
+      const [v, t, n] = token.split("/").map((part) => (part ? parseInt(part, 10) : 0));
+      const vi = v < 0 ? positions.length / 3 + v : v - 1;
+      const ti = t ? (t < 0 ? uvs.length / 2 + t : t - 1) : -1;
+      const ni = n ? (n < 0 ? normals.length / 3 + n : n - 1) : -1;
+      const key = `${vi}/${ti}/${ni}`;
+      let index = group.keys.get(key);
+      if (index === undefined) {
+        index = group.positions.length / 3;
+        group.keys.set(key, index);
+        group.positions.push(positions[vi * 3], positions[vi * 3 + 1], positions[vi * 3 + 2]);
+        if (vertexColors.length) group.colors.push(vertexColors[vi * 3] ?? 1, vertexColors[vi * 3 + 1] ?? 1, vertexColors[vi * 3 + 2] ?? 1, 1);
+        if (ti >= 0) {
+          group.uvs.push(uvs[ti * 2], 1 - uvs[ti * 2 + 1]);
+          group.textured = true;
+        } else group.uvs.push(0, 0);
+        if (ni >= 0) group.normals.push(normals[ni * 3], normals[ni * 3 + 1], normals[ni * 3 + 2]);
+        else {
+          group.normals.push(0, 0, 0);
+          group.missing = true;
+        }
+      }
+      return index;
+    };
+    use("");
+    for (const raw of source.split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line || line[0] === "#") continue;
+      const [keyword, ...rest] = line.split(/\s+/);
+      if (keyword === "v") {
+        positions.push(+rest[0], +rest[1], +rest[2]);
+        if (rest.length >= 6) vertexColors.push(linear(+rest[3]), linear(+rest[4]), linear(+rest[5]));
+      } else if (keyword === "vt") uvs.push(+rest[0], +(rest[1] ?? 0));
+      else if (keyword === "vn") normals.push(+rest[0], +rest[1], +rest[2]);
+      else if (keyword === "f" && rest.length >= 3) {
+        const corners = rest.map(corner);
+        for (let i = 1; i + 1 < corners.length; i++) group.indices.push(corners[0], corners[i], corners[i + 1]);
+      } else if (keyword === "usemtl") use(rest.join(" "));
+      else if (keyword === "mtllib") {
+        const bytes = resolve(rest.join(" "));
+        if (bytes) looks = new Map([...looks, ...(await parseMtl(text(bytes), resolve))]);
+      }
+    }
+    const meshes = [];
+    for (const each of groups.values()) {
+      if (!each.indices.length) continue;
+      const vertices = new Float32Array(each.positions);
+      const indices = Uint32Array.from(each.indices);
+      const look = looks.get(each.name) ?? material({ color: [0.7, 0.7, 0.7, 1] });
+      meshes.push(
+        mesh(vertices, indices, {
+          normals: each.missing ? computeNormals(vertices, indices) : new Float32Array(each.normals),
+          uvs: look.texture && each.textured ? new Float32Array(each.uvs) : null,
+          colors: each.colors.length ? new Float32Array(each.colors) : null,
+          material: look,
+        }),
+      );
+    }
+    return finish(meshes);
+  };
+
+  // ---------- STL ----------
+
+  // CAD tools save Z up, so it's turned to Y up as the others are
+  const parseStl = (bytes) => {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const binary = bytes.byteLength >= 84 && 84 + view.getUint32(80, true) * 50 === bytes.byteLength;
+    let positions;
+    if (binary) {
+      const count = view.getUint32(80, true);
+      positions = new Float32Array(count * 9);
+      for (let i = 0; i < count; i++) {
+        for (let corner = 0; corner < 3; corner++) {
+          const at = 84 + i * 50 + 12 + corner * 12;
+          const out = i * 9 + corner * 3;
+          positions[out] = view.getFloat32(at, true);
+          positions[out + 1] = view.getFloat32(at + 8, true);
+          positions[out + 2] = -view.getFloat32(at + 4, true);
+        }
+      }
+    } else {
+      const values = [];
+      for (const match of text(bytes).matchAll(/vertex\s+(\S+)\s+(\S+)\s+(\S+)/g)) values.push(+match[1], +match[3], -match[2]);
+      positions = new Float32Array(values);
+    }
+    const indices = Uint32Array.from({ length: positions.length / 3 }, (_, i) => i);
+    return finish([mesh(positions, indices, { material: material({ color: [0.62, 0.64, 0.68, 1], rough: 0.45 }) })]);
+  };
+
+  // A model from its file's bytes and the files it may name. Returns the
+  // scene and the names it used
+  const parse = async (name, files) => {
+    const used = new Set([baseName(name)]);
+    const resolve = resolver(files, used);
+    const bytes = files.get(baseName(name));
+    const kind = extension(name);
+    let scene;
+    if (kind === "glb") scene = await parseGlb(bytes, resolve);
+    else if (kind === "gltf") scene = await parseGltf(JSON.parse(text(bytes)), null, resolve);
+    else if (kind === "obj") scene = await parseObj(text(bytes), resolve);
+    else scene = parseStl(bytes);
+    return { scene, used };
+  };
+
+  // ---------- Kept on the layer ----------
+
+  // The model and the files it named, packed as a header's length, the
+  // header (names and sizes) and their bytes, gzipped, in base64 split
+  // across shared plugin data
+  const PLUGIN = "ligma";
+  const SETTINGS = "3d";
+  const CHUNKS = "3d-model";
+  const CHUNK = 60000;
+
+  const gzip = async (bytes, format) => new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(format === "gzip" ? new CompressionStream("gzip") : new DecompressionStream("gzip"))).arrayBuffer());
+  const toBase64 = (bytes) => {
+    let out = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) out += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return btoa(out);
+  };
+  const fromBase64 = (value) => Uint8Array.from(atob(value), (char) => char.charCodeAt(0));
+
+  const pack = async (main, files) => {
+    const entries = [...files];
+    const header = new TextEncoder().encode(JSON.stringify({ main, files: entries.map(([name, bytes]) => [name, bytes.length]) }));
+    const out = new Uint8Array(4 + header.length + entries.reduce((sum, [, bytes]) => sum + bytes.length, 0));
+    new DataView(out.buffer).setUint32(0, header.length, true);
+    out.set(header, 4);
+    let at = 4 + header.length;
+    for (const [, bytes] of entries) {
+      out.set(bytes, at);
+      at += bytes.length;
+    }
+    return gzip(out, "gzip");
+  };
+  const unpack = async (packed) => {
+    const bytes = await gzip(packed, "gunzip");
+    const length = new DataView(bytes.buffer).getUint32(0, true);
+    const header = JSON.parse(text(bytes.subarray(4, 4 + length)));
+    const files = new Map();
+    let at = 4 + length;
+    for (const [name, size] of header.files) {
+      files.set(name, bytes.subarray(at, at + size));
+      at += size;
+    }
+    return { main: header.main, files };
+  };
+
+  const storeModel = (node, packed) => {
+    const value = toBase64(packed);
+    const count = Math.ceil(value.length / CHUNK);
+    const before = parseInt(node.getSharedPluginData(PLUGIN, CHUNKS), 10) || 0;
+    for (let i = 0; i < count; i++) node.setSharedPluginData(PLUGIN, `${CHUNKS}-${i}`, value.slice(i * CHUNK, (i + 1) * CHUNK));
+    for (let i = count; i < before; i++) node.setSharedPluginData(PLUGIN, `${CHUNKS}-${i}`, "");
+    node.setSharedPluginData(PLUGIN, CHUNKS, String(count));
+  };
+  const storedModel = (node) => {
+    const count = parseInt(node.getSharedPluginData(PLUGIN, CHUNKS), 10) || 0;
+    if (!count) return null;
+    let value = "";
+    for (let i = 0; i < count; i++) value += node.getSharedPluginData(PLUGIN, `${CHUNKS}-${i}`);
+    return fromBase64(value);
+  };
+
+  // What the image was made with. `model` names the model, for the cache;
+  // `hash` and `size` are the image last made and the layer's size then
+  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fov: 40, light: 100, lightColor: "#ffffff", azimuth: -40, elevation: 35, ambient: 35, ambientColor: "#ffffff", specular: 40, shininess: 50 };
+  const settingsOf = (node) => {
+    try {
+      const saved = JSON.parse(node.getSharedPluginData(PLUGIN, SETTINGS) || "null");
+      if (!saved?.model) return null;
+      const out = { ...saved };
+      for (const [key, value] of Object.entries(DEFAULTS)) {
+        if (typeof value === "number") out[key] = Number.isFinite(saved[key]) ? saved[key] : value;
+        else out[key] = /^#[\da-f]{6}$/i.test(saved[key] ?? "") ? saved[key] : value;
+      }
+      return out;
+    } catch {
+      return null;
+    }
+  };
+  const isModel = (node) => {
+    try {
+      return !!node && "fills" in node && !!node.getSharedPluginData(PLUGIN, SETTINGS);
+    } catch {
+      return false;
+    }
+  };
+
+  // Parsed models by `model`, the last few used
+  const scenes = new Map();
+  const remember = (id, scene) => {
+    scenes.delete(id);
+    scenes.set(id, scene);
+    while (scenes.size > 4) {
+      const [oldest, dropped] = scenes.entries().next().value;
+      scenes.delete(oldest);
+      renderer.forget(dropped);
+    }
+  };
+  const sceneOf = async (node, settings) => {
+    if (scenes.has(settings.model)) return scenes.get(settings.model);
+    const packed = storedModel(node);
+    if (!packed) throw new ModelError("missing");
+    const { main, files } = await unpack(packed);
+    const { scene } = await parse(main, files);
+    remember(settings.model, scene);
+    return scene;
+  };
+
+  // ---------- The renderer ----------
+
+  const VERTEX = `#version 300 es
+    in vec3 position;
+    in vec3 normal;
+    in vec2 uv;
+    in vec4 color;
+    uniform mat4 model;
+    uniform mat4 projection;
+    uniform mat3 turn;
+    uniform float distance;
+    out vec3 vPosition;
+    out vec3 vNormal;
+    out vec2 vUv;
+    out vec4 vColor;
+    void main() {
+      vec4 at = model * vec4(position, 1.0);
+      at.z -= distance;
+      vPosition = at.xyz;
+      vNormal = turn * normal;
+      vUv = uv;
+      vColor = color;
+      gl_Position = projection * at;
+    }`;
+  // Lit in view space by one parallel light, which stays put as the model
+  // turns, and an ambient light a little brighter from above
+  const FRAGMENT = `#version 300 es
+    precision highp float;
+    in vec3 vPosition;
+    in vec3 vNormal;
+    in vec2 vUv;
+    in vec4 vColor;
+    uniform vec4 base;
+    uniform sampler2D map;
+    uniform bool textured;
+    uniform float metal;
+    uniform float rough;
+    uniform vec3 emissive;
+    uniform float cutoff;
+    uniform vec3 lightDirection;
+    uniform vec3 lightColor;
+    uniform vec3 ambientColor;
+    uniform float specular;
+    uniform float shininess;
+    out vec4 outColor;
+    void main() {
+      vec4 albedo = base * vColor;
+      if (textured) albedo *= texture(map, vUv);
+      if (albedo.a < cutoff) discard;
+      vec3 n = normalize(vNormal);
+      if (!gl_FrontFacing) n = -n;
+      vec3 v = normalize(-vPosition);
+      vec3 l = normalize(lightDirection);
+      float diffuse = max(dot(n, l), 0.0);
+      float gloss = 1.0 - rough;
+      float power = mix(4.0, 512.0, shininess * gloss * gloss);
+      float highlight = diffuse > 0.0 ? pow(max(dot(n, normalize(l + v)), 0.0), power) * specular * (0.15 + 0.85 * gloss) : 0.0;
+      vec3 ambient = ambientColor * (0.8 + 0.2 * n.y);
+      vec3 tint = mix(vec3(1.0), albedo.rgb, metal);
+      vec3 color = albedo.rgb * (1.0 - 0.8 * metal) * (ambient + lightColor * diffuse)
+        + albedo.rgb * metal * 0.8 * (ambient * 0.7 + lightColor * diffuse * 0.5)
+        + tint * lightColor * highlight
+        + emissive;
+      color = pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2));
+      outColor = vec4(color * albedo.a, albedo.a);
+    }`;
+
+  const renderer = (() => {
+    let canvas = null;
+    let gl = null;
+    let program = null;
+    let at = null;
+    let gpu = new WeakMap();
+    const uploaded = new Set();
+
+    const start = () => {
+      if (gl && !gl.isContextLost()) return true;
+      gpu = new WeakMap();
+      uploaded.clear();
+      canvas = typeof OffscreenCanvas === "function" ? new OffscreenCanvas(1, 1) : document.createElement("canvas");
+      gl = canvas.getContext("webgl2", { antialias: true, premultipliedAlpha: true, preserveDrawingBuffer: true, alpha: true });
+      if (!gl) return false;
+      const shader = (type, source) => {
+        const each = gl.createShader(type);
+        gl.shaderSource(each, source);
+        gl.compileShader(each);
+        return each;
+      };
+      program = gl.createProgram();
+      gl.attachShader(program, shader(gl.VERTEX_SHADER, VERTEX));
+      gl.attachShader(program, shader(gl.FRAGMENT_SHADER, FRAGMENT));
+      gl.bindAttribLocation(program, 0, "position");
+      gl.bindAttribLocation(program, 1, "normal");
+      gl.bindAttribLocation(program, 2, "uv");
+      gl.bindAttribLocation(program, 3, "color");
+      gl.linkProgram(program);
+      if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+        gl = null;
+        return false;
+      }
+      at = {};
+      for (let i = 0; i < gl.getProgramParameter(program, gl.ACTIVE_UNIFORMS); i++) {
+        const { name } = gl.getActiveUniform(program, i);
+        at[name] = gl.getUniformLocation(program, name);
+      }
+      return true;
+    };
+
+    const upload = (scene) => {
+      if (gpu.has(scene)) return gpu.get(scene);
+      const textures = new Map();
+      const parts = scene.meshes.map(({ positions, normals, uvs, colors, indices, material: look }) => {
+        const vao = gl.createVertexArray();
+        gl.bindVertexArray(vao);
+        const buffers = [];
+        const attribute = (slot, data, size) => {
+          const buffer = gl.createBuffer();
+          buffers.push(buffer);
+          gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
+          gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+          gl.enableVertexAttribArray(slot);
+          gl.vertexAttribPointer(slot, size, gl.FLOAT, false, 0, 0);
+        };
+        attribute(0, positions, 3);
+        attribute(1, normals, 3);
+        if (uvs) attribute(2, uvs, 2);
+        if (colors) attribute(3, colors, 4);
+        const index = gl.createBuffer();
+        buffers.push(index);
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, index);
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+        gl.bindVertexArray(null);
+        let texture = null;
+        if (look.texture) {
+          texture = textures.get(look.texture);
+          if (!texture) {
+            texture = gl.createTexture();
+            gl.bindTexture(gl.TEXTURE_2D, texture);
+            gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+            gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+            gl.texImage2D(gl.TEXTURE_2D, 0, gl.SRGB8_ALPHA8, gl.RGBA, gl.UNSIGNED_BYTE, look.texture);
+            gl.generateMipmap(gl.TEXTURE_2D);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            textures.set(look.texture, texture);
+          }
+        }
+        return { vao, buffers, count: indices.length, uvs: !!uvs, colors: !!colors, texture: uvs ? texture : null, look };
+      });
+      const entry = { parts, textures: [...textures.values()] };
+      gpu.set(scene, entry);
+      uploaded.add(scene);
+      return entry;
+    };
+
+    const forget = (scene) => {
+      const entry = gl && gpu.get(scene);
+      if (!entry) return;
+      for (const part of entry.parts) {
+        gl.deleteVertexArray(part.vao);
+        for (const buffer of part.buffers) gl.deleteBuffer(buffer);
+      }
+      for (const texture of entry.textures) gl.deleteTexture(texture);
+      gpu.delete(scene);
+      uploaded.delete(scene);
+    };
+
+    // Draws `scene` as `settings` say, `width` by `height` pixels, and
+    // returns the canvas, or null without WebGL 2
+    const draw = (scene, settings, width, height) => {
+      if (!start()) return null;
+      canvas.width = Math.max(1, Math.round(width));
+      canvas.height = Math.max(1, Math.round(height));
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      gl.useProgram(program);
+      gl.enable(gl.DEPTH_TEST);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+
+      const aspect = canvas.width / canvas.height;
+      const fov = (clamp(settings.fov, 5, 120) * Math.PI) / 180;
+      // Far enough back for the model's sphere to fit across the narrower
+      // side at any angle
+      const narrow = aspect < 1 ? 2 * Math.atan(Math.tan(fov / 2) * aspect) : fov;
+      const distance = 1.04 / Math.sin(narrow / 2);
+      const size = clamp(settings.scale, 1, 1000) / 100;
+      const turn = multiply(rotation("z", settings.rz), multiply(rotation("x", settings.rx), rotation("y", settings.ry)));
+      const fit = multiply(scaling(1 / scene.radius), translation(-scene.center[0], -scene.center[1], -scene.center[2]));
+      const model = multiply(scaling(size), multiply(turn, fit));
+      const near = Math.max(0.01, distance - size * 1.2);
+      gl.uniformMatrix4fv(at.model, false, model);
+      gl.uniformMatrix4fv(at.projection, false, perspective(fov, aspect, Math.min(near, distance * 0.5), distance + size * 1.2 + 1));
+      gl.uniformMatrix3fv(at.turn, false, new Float32Array([turn[0], turn[1], turn[2], turn[4], turn[5], turn[6], turn[8], turn[9], turn[10]]));
+      gl.uniform1f(at.distance, distance);
+      const [azimuth, elevation] = [(settings.azimuth * Math.PI) / 180, (settings.elevation * Math.PI) / 180];
+      gl.uniform3f(at.lightDirection, Math.sin(azimuth) * Math.cos(elevation), Math.sin(elevation), Math.cos(azimuth) * Math.cos(elevation));
+      gl.uniform3fv(at.lightColor, hexToLinear(settings.lightColor).map((value) => (value * settings.light) / 100));
+      gl.uniform3fv(at.ambientColor, hexToLinear(settings.ambientColor).map((value) => (value * settings.ambient) / 100));
+      gl.uniform1f(at.specular, settings.specular / 100);
+      gl.uniform1f(at.shininess, settings.shininess / 100);
+      gl.uniform1i(at.map, 0);
+
+      const { parts } = upload(scene);
+      // Opaque first, then see-through ones over them without hiding what's
+      // behind
+      for (const pass of [false, true]) {
+        gl.depthMask(!pass);
+        for (const part of parts) {
+          const { look } = part;
+          if (look.blend !== pass) continue;
+          if (look.doubleSided) gl.disable(gl.CULL_FACE);
+          else gl.enable(gl.CULL_FACE);
+          gl.bindVertexArray(part.vao);
+          if (!part.uvs) gl.vertexAttrib2f(2, 0, 0);
+          if (!part.colors) gl.vertexAttrib4f(3, 1, 1, 1, 1);
+          gl.uniform4fv(at.base, look.color);
+          gl.uniform1i(at.textured, part.texture ? 1 : 0);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, part.texture);
+          gl.uniform1f(at.metal, look.metal);
+          gl.uniform1f(at.rough, look.rough);
+          gl.uniform3fv(at.emissive, look.emissive);
+          gl.uniform1f(at.cutoff, look.cutoff);
+          gl.drawElements(gl.TRIANGLES, part.count, gl.UNSIGNED_INT, 0);
+        }
+      }
+      gl.depthMask(true);
+      gl.bindVertexArray(null);
+      return canvas;
+    };
+
+    const png = async (scene, settings, width, height) => {
+      const drawn = draw(scene, settings, width, height);
+      if (!drawn) return null;
+      const blob = drawn.convertToBlob ? await drawn.convertToBlob({ type: "image/png" }) : await new Promise((done) => drawn.toBlob(done, "image/png"));
+      return new Uint8Array(await blob.arrayBuffer());
+    };
+
+    return { draw, png, forget };
+  })();
+
+  // The image's size for a layer: twice the layer's, as Figma keeps images
+  // no more than 4096 pixels across
+  const imageSize = (width, height) => {
+    const scale = Math.min(2, 4096 / Math.max(width, height, 1));
+    return [Math.max(1, Math.round(width * scale)), Math.max(1, Math.round(height * scale))];
+  };
+
+  const REASONS = {
+    compressed: "Compressed glTF files (Draco or meshopt) aren't supported yet",
+    buffer: "Drop the glTF's .bin file with it",
+    version: "Only glTF 2.0 files are supported",
+    empty: "The file has no meshes to show",
+    missing: "The model isn't on this layer anymore, drop the file again",
+    large: "The model is too large to keep on the layer",
+    webgl: "3D models need WebGL 2, which isn't available",
+  };
+
+  // ---------- Dropping ----------
+
+  addEventListener(
+    "drop",
+    (event) => {
+      if (!state.on) return;
+      const dropped = [...(event.dataTransfer?.files ?? [])];
+      const models = dropped.filter((file) => MODEL.test(file.name));
+      if (!models.length) return;
+      const figma = api();
+      if (!figma) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      place(figma, models, dropped.filter((file) => COMPANION.test(file.name)), event.clientX, event.clientY);
+    },
+    true,
+  );
+
+  const place = async (figma, models, companions, clientX, clientY) => {
+    const canvas = mainCanvas();
+    let origin;
+    let zoom = 1;
+    try {
+      zoom = figma.viewport.zoom;
+      const { bounds } = figma.viewport;
+      const box = canvas?.getBoundingClientRect();
+      origin = box ? [bounds.x + (clientX - box.left) / zoom, bounds.y + (clientY - box.top) / zoom] : [figma.viewport.center.x, figma.viewport.center.y];
+    } catch {
+      return;
+    }
+    const toast = notify(figma, models.length > 1 ? `Placing ${models.length} models` : `Placing ${models[0].name}`, 60000);
+    const read = async (file) => [file.name.toLowerCase(), new Uint8Array(await file.arrayBuffer())];
+    const shared = new Map(await Promise.all(companions.map(read)));
+    // About 400 pixels across on screen, as the canvas is now
+    const side = clamp(Math.round(400 / zoom), 64, 4000);
+    const made = [];
+    let x = origin[0] - side / 2;
+    for (const file of models) {
+      try {
+        const [name, bytes] = await read(file);
+        const files = new Map(shared).set(name, bytes);
+        const { scene, used } = await parse(file.name, files);
+        const settings = { v: 1, model: crypto.randomUUID(), file: file.name, ...DEFAULTS };
+        const png = await renderer.png(scene, settings, ...imageSize(side, side));
+        if (!png) throw new ModelError("webgl");
+        const packed = await pack(
+          baseName(file.name),
+          [...files].filter(([key]) => used.has(key)),
+        );
+        if (packed.length > MAX_PACKED) throw new ModelError("large");
+        const node = figma.createRectangle();
+        node.name = file.name.replace(/\.[^.]+$/, "");
+        node.resize(side, side);
+        node.x = Math.round(x);
+        node.y = Math.round(origin[1] - side / 2);
+        const hash = figma.createImage(png).hash;
+        node.fills = [{ type: "IMAGE", imageHash: hash, scaleMode: "FILL" }];
+        try {
+          storeModel(node, packed);
+          node.setSharedPluginData(PLUGIN, SETTINGS, JSON.stringify({ ...settings, hash, size: [side, side] }));
+        } catch {
+          node.remove();
+          throw new ModelError("large");
+        }
+        remember(settings.model, scene);
+        made.push(node);
+        x += side + 40;
+      } catch (error) {
+        console.warn("Ligma 3D:", file.name, error);
+        notify(figma, REASONS[error instanceof ModelError ? error.message : ""] ?? `Couldn't read ${file.name}`);
+      }
+    }
+    try {
+      toast?.cancel();
+    } catch {}
+    if (!made.length) return;
+    try {
+      figma.currentPage.selection = made;
+      figma.commitUndo();
+    } catch {}
+    if (made.length === 1) open(made[0]);
+  };
+
+  // ---------- Editing ----------
+
+  // Controls, as After Effects names them
+  const CONTROLS = [
+    { section: "Transform" },
+    { key: "rx", label: "X Rotation", min: -180, max: 180, unit: "°", wrap: true },
+    { key: "ry", label: "Y Rotation", min: -180, max: 180, unit: "°", wrap: true },
+    { key: "rz", label: "Z Rotation", min: -180, max: 180, unit: "°", wrap: true },
+    { key: "scale", label: "Scale", min: 10, max: 400, unit: "%" },
+    { section: "Camera" },
+    { key: "fov", label: "Angle of View", min: 5, max: 120, unit: "°" },
+    { section: "Light" },
+    { key: "light", label: "Intensity", min: 0, max: 200, unit: "%", color: "lightColor" },
+    { key: "azimuth", label: "Angle", min: -180, max: 180, unit: "°", wrap: true },
+    { key: "elevation", label: "Elevation", min: -90, max: 90, unit: "°" },
+    { section: "Ambient light" },
+    { key: "ambient", label: "Intensity", min: 0, max: 100, unit: "%", color: "ambientColor" },
+    { section: "Material" },
+    { key: "specular", label: "Specular", min: 0, max: 100, unit: "%" },
+    { key: "shininess", label: "Shininess", min: 0, max: 100, unit: "%" },
+  ];
+  const wrapAngle = (value) => ((((value + 180) % 360) + 360) % 360) - 180;
+
+  // The open editor: `{ node, settings, scene, panel, preview, overlay,
+  // dirty, committing, hash }`
+  let edit = null;
+
+  const ROOT = "data-ligma-3d";
+  const open = async (node) => {
+    const figma = api();
+    if (!figma || !state.on) return;
+    const settings = settingsOf(node);
+    if (!settings) return;
+    close();
+    let scene;
+    try {
+      scene = await sceneOf(node, settings);
+    } catch (error) {
+      console.warn("Ligma 3D:", error);
+      notify(figma, REASONS[error instanceof ModelError ? error.message : ""] ?? "Couldn't read the model");
+      return;
+    }
+    if (node.removed) return;
+    edit = { node, settings, scene, hash: settings.hash, dirty: false, committing: null, dragging: false, timer: 0 };
+    build(edit);
+    drawPreview();
+  };
+
+  const close = () => {
+    const current = edit;
+    if (!current) return;
+    edit = null;
+    clearTimeout(current.timer);
+    if (current.dirty) commit(current);
+    current.panel.remove();
+    hideOverlay(current, 0);
+  };
+
+  const change = (patch) => {
+    if (!edit) return;
+    Object.assign(edit.settings, patch);
+    edit.dirty = true;
+    syncControls();
+    drawPreview();
+    showOverlay();
+    schedule();
+  };
+  const schedule = () => {
+    const current = edit;
+    clearTimeout(current.timer);
+    if (current.dragging) return;
+    current.timer = setTimeout(() => commit(current), 300);
+  };
+
+  // Makes the image again and puts it in the layer's fill in place of the
+  // last one, with what it was made with, as one undo step
+  const commit = async (current) => {
+    if (current.committing) {
+      current.again = true;
+      return;
+    }
+    const figma = api();
+    const { node } = current;
+    if (!figma || node.removed) return;
+    current.dirty = false;
+    let finished;
+    current.committing = new Promise((done) => (finished = done));
+    try {
+      const [width, height] = [node.width, node.height];
+      const settings = { ...current.settings };
+      const png = await renderer.png(current.scene, settings, ...imageSize(width, height));
+      if (!png || node.removed) return;
+      const hash = figma.createImage(png).hash;
+      const fills = Array.isArray(node.fills) ? node.fills.map((paint) => ({ ...paint })) : [];
+      let index = fills.findIndex((paint) => paint.type === "IMAGE" && paint.imageHash === current.hash);
+      if (index < 0) index = fills.findLastIndex((paint) => paint.type === "IMAGE");
+      if (index < 0) fills.push({ type: "IMAGE", imageHash: hash, scaleMode: "FILL" });
+      else fills[index] = { ...fills[index], imageHash: hash };
+      node.fills = fills;
+      delete settings.hash;
+      delete settings.size;
+      node.setSharedPluginData(PLUGIN, SETTINGS, JSON.stringify({ ...settings, hash, size: [width, height] }));
+      current.hash = hash;
+      current.settings.hash = hash;
+      current.settings.size = [width, height];
+      figma.commitUndo();
+    } catch (error) {
+      console.warn("Ligma 3D:", error);
+      notify(figma, "Couldn't update the model's image");
+    } finally {
+      current.committing = null;
+      finished();
+      if (current === edit) hideOverlay(current, 500);
+      if (current.again) {
+        current.again = false;
+        commit(current);
+      }
+    }
+  };
+
+  // While a control moves, the model is drawn over its layer on the canvas,
+  // until its image is made
+  const showOverlay = () => {
+    const current = edit;
+    const canvas = mainCanvas();
+    if (!current || !canvas) return;
+    clearTimeout(current.overlayTimer);
+    if (!current.overlay) {
+      const layer = document.createElement("div");
+      layer.setAttribute(ROOT, "overlay");
+      const picture = layer.appendChild(document.createElement("canvas"));
+      canvas.after(layer);
+      current.overlay = { layer, picture, canvas, frame: 0 };
+    }
+    const overlay = current.overlay;
+    cancelAnimationFrame(overlay.frame);
+    overlay.frame = requestAnimationFrame(() => placeOverlay(current));
+  };
+  const placeOverlay = (current) => {
+    const overlay = current.overlay;
+    const figma = api();
+    if (!overlay || !figma || current.node.removed) return;
+    const { layer, picture, canvas } = overlay;
+    Object.assign(layer.style, { left: `${canvas.offsetLeft}px`, top: `${canvas.offsetTop}px`, width: `${canvas.offsetWidth}px`, height: `${canvas.offsetHeight}px` });
+    try {
+      const { node } = current;
+      const { bounds } = figma.viewport;
+      const zoom = figma.viewport.zoom;
+      const [[a, c, e], [b, d, f]] = node.absoluteTransform;
+      const ratio = devicePixelRatio || 1;
+      const scale = Math.min(1, 2048 / Math.max(node.width * zoom * ratio, node.height * zoom * ratio));
+      const [width, height] = [Math.max(1, Math.round(node.width * zoom * ratio * scale)), Math.max(1, Math.round(node.height * zoom * ratio * scale))];
+      const drawn = renderer.draw(current.scene, current.settings, width, height);
+      if (!drawn) return;
+      if (picture.width !== width || picture.height !== height) Object.assign(picture, { width, height });
+      const context = picture.getContext("2d");
+      context.clearRect(0, 0, width, height);
+      context.drawImage(drawn, 0, 0);
+      Object.assign(picture.style, {
+        width: `${node.width * zoom}px`,
+        height: `${node.height * zoom}px`,
+        transform: `matrix(${a}, ${b}, ${c}, ${d}, ${(e - bounds.x) * zoom}, ${(f - bounds.y) * zoom})`,
+      });
+      overlay.view = `${bounds.x},${bounds.y},${zoom},${e},${f}`;
+    } catch {}
+  };
+  const hideOverlay = (current, delay) => {
+    if (!current.overlay) return;
+    clearTimeout(current.overlayTimer);
+    // The new image takes a moment to load in, so the overlay stays until
+    // it has
+    current.overlayTimer = setTimeout(() => {
+      if (current.dirty || current.committing || current.dragging) return;
+      cancelAnimationFrame(current.overlay?.frame);
+      current.overlay?.layer.remove();
+      current.overlay = null;
+    }, delay);
+  };
+
+  const drawPreview = () => {
+    const current = edit;
+    if (!current?.preview) return;
+    cancelAnimationFrame(current.previewFrame);
+    current.previewFrame = requestAnimationFrame(() => {
+      const { preview, node } = current;
+      const ratio = devicePixelRatio || 1;
+      const box = preview.getBoundingClientRect();
+      const aspect = node.removed ? 1 : node.width / node.height;
+      // The model as the layer frames it, inside the preview
+      let [width, height] = [box.width, box.width / aspect];
+      if (height > box.height) [width, height] = [box.height * aspect, box.height];
+      const [pixelWidth, pixelHeight] = [Math.round(box.width * ratio), Math.round(box.height * ratio)];
+      if (preview.width !== pixelWidth || preview.height !== pixelHeight) Object.assign(preview, { width: pixelWidth, height: pixelHeight });
+      const drawn = renderer.draw(current.scene, current.settings, width * ratio, height * ratio);
+      const context = preview.getContext("2d");
+      context.clearRect(0, 0, pixelWidth, pixelHeight);
+      if (drawn) context.drawImage(drawn, Math.round(((box.width - width) / 2) * ratio), Math.round(((box.height - height) / 2) * ratio));
+    });
+  };
+
+  const ICONS = {
+    close: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="m7.5 7.5 9 9m0-9-9 9" stroke="currentColor" stroke-linecap="round"/></svg>`,
+    cube: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M12 5.5 18 9v6l-6 3.5L6 15V9l6-3.5Zm0 0v0M6 9l6 3.5m0 0L18 9m-6 3.5v6" stroke="var(--fpl-icon-color, var(--color-icon, currentColor))" stroke-linejoin="round"/></svg>`,
+  };
+
+  const build = (current) => {
+    const panel = document.createElement("div");
+    panel.setAttribute(ROOT, "panel");
+    panel.setAttribute("role", "dialog");
+    panel.setAttribute("aria-label", "3D model");
+    const head = panel.appendChild(document.createElement("div"));
+    head.className = "head";
+    const title = head.appendChild(document.createElement("div"));
+    title.className = "title";
+    title.textContent = "3D";
+    const file = head.appendChild(document.createElement("div"));
+    file.className = "file";
+    file.textContent = current.settings.file ?? "";
+    file.title = current.settings.file ?? "";
+    const closeButton = head.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "icon", title: "Close", innerHTML: ICONS.close }));
+    closeButton.setAttribute("aria-label", "Close");
+    closeButton.addEventListener("click", () => close());
+
+    const preview = panel.appendChild(document.createElement("canvas"));
+    preview.className = "preview";
+    preview.title = "Drag to rotate, Alt-drag to roll, scroll to scale, double-click to reset the rotation";
+    current.preview = preview;
+    const hint = panel.appendChild(document.createElement("div"));
+    hint.className = "hint";
+    hint.textContent = "Drag to rotate, scroll to scale";
+
+    // Dragging the preview turns the model as After Effects' orbit tool
+    // does: across for Y, down for X, and with Alt (Option) around Z
+    preview.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      preview.setPointerCapture(event.pointerId);
+      current.dragging = true;
+      let [lastX, lastY] = [event.clientX, event.clientY];
+      const move = (moved) => {
+        const [dx, dy] = [moved.clientX - lastX, moved.clientY - lastY];
+        [lastX, lastY] = [moved.clientX, moved.clientY];
+        const s = current.settings;
+        if (moved.altKey) change({ rz: wrapAngle(s.rz + dx * 0.5) });
+        else change({ ry: wrapAngle(s.ry + dx * 0.5), rx: wrapAngle(s.rx + dy * 0.5) });
+      };
+      const up = () => {
+        preview.removeEventListener("pointermove", move);
+        preview.removeEventListener("pointerup", up);
+        preview.removeEventListener("pointercancel", up);
+        current.dragging = false;
+        if (current.dirty) schedule();
+      };
+      preview.addEventListener("pointermove", move);
+      preview.addEventListener("pointerup", up);
+      preview.addEventListener("pointercancel", up);
+    });
+    preview.addEventListener(
+      "wheel",
+      (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        change({ scale: clamp(Math.round(current.settings.scale * Math.exp(-event.deltaY * 0.002)), 10, 400) });
+      },
+      { passive: false },
+    );
+    preview.addEventListener("dblclick", () => change({ rx: DEFAULTS.rx, ry: DEFAULTS.ry, rz: DEFAULTS.rz }));
+
+    const controls = panel.appendChild(document.createElement("div"));
+    controls.className = "controls";
+    current.fields = [];
+    for (const control of CONTROLS) {
+      if (control.section) {
+        const heading = controls.appendChild(document.createElement("div"));
+        heading.className = "section";
+        heading.textContent = control.section;
+        continue;
+      }
+      const row = controls.appendChild(document.createElement("div"));
+      row.className = "row";
+      const label = row.appendChild(document.createElement("span"));
+      label.className = "label";
+      label.textContent = control.label;
+      const range = row.appendChild(Object.assign(document.createElement("input"), { type: "range", min: control.min, max: control.max, step: 1 }));
+      range.setAttribute("aria-label", control.label);
+      const number = row.appendChild(Object.assign(document.createElement("input"), { type: "text", inputMode: "numeric", className: "number" }));
+      number.setAttribute("aria-label", `${control.label} (${control.unit})`);
+      const set = (value) => {
+        if (!Number.isFinite(value)) return;
+        value = Math.round(value);
+        change({ [control.key]: control.wrap ? wrapAngle(value) : clamp(value, control.min, control.max) });
+      };
+      range.addEventListener("pointerdown", () => (current.dragging = true));
+      range.addEventListener("input", () => set(+range.value));
+      range.addEventListener("change", () => {
+        current.dragging = false;
+        schedule();
+      });
+      number.addEventListener("change", () => set(parseFloat(number.value)));
+      number.addEventListener("keydown", (event) => {
+        if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+        event.preventDefault();
+        set(current.settings[control.key] + (event.key === "ArrowUp" ? 1 : -1) * (event.shiftKey ? 10 : 1));
+      });
+      // The label scrubs the value, as After Effects' and Figma's do
+      label.addEventListener("pointerdown", (event) => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        label.setPointerCapture(event.pointerId);
+        current.dragging = true;
+        let last = event.clientX;
+        const move = (moved) => {
+          const delta = moved.clientX - last;
+          if (!delta) return;
+          last = moved.clientX;
+          set(current.settings[control.key] + delta * (moved.shiftKey ? 10 : 1));
+        };
+        const up = () => {
+          label.removeEventListener("pointermove", move);
+          label.removeEventListener("pointerup", up);
+          label.removeEventListener("pointercancel", up);
+          current.dragging = false;
+          if (current.dirty) schedule();
+        };
+        label.addEventListener("pointermove", move);
+        label.addEventListener("pointerup", up);
+        label.addEventListener("pointercancel", up);
+      });
+      current.fields.push({ control, range, number });
+      if (control.color) {
+        const swatch = row.appendChild(Object.assign(document.createElement("input"), { type: "color", className: "swatch" }));
+        swatch.setAttribute("aria-label", `${control.label} color`);
+        swatch.addEventListener("input", () => change({ [control.color]: swatch.value }));
+        current.fields.push({ control: { key: control.color, color: true }, swatch });
+      } else row.classList.add("plain");
+    }
+
+    const foot = panel.appendChild(document.createElement("div"));
+    foot.className = "foot";
+    const reset = foot.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "text", textContent: "Reset" }));
+    reset.addEventListener("click", () => change({ ...DEFAULTS }));
+
+    // Keys typed here stay out of Figma's shortcuts, but Escape closes
+    panel.addEventListener("keydown", (event) => {
+      event.stopPropagation();
+      if (event.key === "Escape") {
+        event.preventDefault();
+        close();
+      }
+    });
+    for (const type of ["pointerdown", "mousedown", "wheel", "copy", "paste", "cut"]) panel.addEventListener(type, (event) => event.stopPropagation());
+
+    // Moved by its head
+    head.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0 || event.target.closest("button")) return;
+      event.preventDefault();
+      head.setPointerCapture(event.pointerId);
+      const box = panel.getBoundingClientRect();
+      const [startX, startY] = [event.clientX - box.left, event.clientY - box.top];
+      const move = (moved) => {
+        panel.style.left = `${clamp(moved.clientX - startX, 0, innerWidth - box.width)}px`;
+        panel.style.top = `${clamp(moved.clientY - startY, 0, innerHeight - 40)}px`;
+        panel.style.right = "auto";
+      };
+      const up = () => {
+        head.removeEventListener("pointermove", move);
+        head.removeEventListener("pointerup", up);
+      };
+      head.addEventListener("pointermove", move);
+      head.addEventListener("pointerup", up);
+    });
+
+    // Over the canvas's top right, left of the properties panel
+    const box = mainCanvas()?.getBoundingClientRect();
+    if (box) {
+      panel.style.top = `${Math.max(8, box.top + 12)}px`;
+      panel.style.right = `${Math.max(8, innerWidth - box.right + 12)}px`;
+    }
+    document.body.append(panel);
+    current.panel = panel;
+    syncControls();
+  };
+
+  const syncControls = () => {
+    if (!edit) return;
+    for (const { control, range, number, swatch } of edit.fields) {
+      const value = edit.settings[control.key];
+      if (swatch) {
+        if (swatch.value !== value) swatch.value = value;
+        continue;
+      }
+      if (+range.value !== value) range.value = value;
+      if (document.activeElement !== number) number.value = `${value}${control.unit}`;
+    }
+  };
+
+  // ---------- The image bar's button and keeping in step ----------
+
+  // Edit 3D before Crop in the bar Figma shows above the toolbar for a
+  // selected image, for one 3D layer. Crop is told by its icon
+  const BAR = '[data-secondary-toolbelt="true"] [class*="secondary_toolbelt--secondaryToolbeltContainer"]';
+  const CROP = 'path[d^="M8.5 5a.5.5 0 0 1 .5.5V15h6V9"]';
+  const selectedModel = (figma) => {
+    try {
+      const selection = figma.currentPage.selection;
+      return selection.length === 1 && isModel(selection[0]) ? selection[0] : null;
+    } catch {
+      return null;
+    }
+  };
+  const addBarButton = () => {
+    const bar = document.querySelector(BAR);
+    for (const ours of document.querySelectorAll("[data-ligma-3d-bar]")) {
+      if (ours.parentElement !== bar) ours.remove();
+    }
+    if (!bar) return;
+    const figma = state.on && api();
+    const node = figma && selectedModel(figma);
+    let crop = bar.querySelector(CROP)?.closest("button");
+    if (crop?.parentElement !== bar) crop = null;
+    let button = bar.querySelector("[data-ligma-3d-bar]");
+    if (!node || !crop) {
+      button?.remove();
+      return;
+    }
+    if (!button) {
+      button = Object.assign(document.createElement("button"), { type: "button", className: crop.className });
+      button.dataset.ligma3dBar = "";
+      const label = crop.querySelector("span")?.cloneNode(false) ?? document.createElement("span");
+      label.textContent = "Edit 3D";
+      button.innerHTML = ICONS.cube;
+      button.append(label);
+      button.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        const target = selectedModel(api());
+        if (edit?.node === target) close();
+        else if (target) open(target);
+      });
+    }
+    if (crop.previousElementSibling !== button) crop.before(button);
+  };
+
+  // Closes the editor once its layer isn't the one selected, takes in an
+  // undo or redo, and makes the image again once the layer's resized
+  const tick = () => {
+    const figma = state.on && api();
+    if (!figma) {
+      close();
+      return;
+    }
+    const current = edit;
+    if (current) {
+      if (current.node.removed || selectedModel(figma) !== current.node) {
+        close();
+        return;
+      }
+      if (!current.committing && !current.dirty && !current.dragging) {
+        const saved = settingsOf(current.node);
+        if (saved && saved.hash !== current.hash) {
+          current.settings = saved;
+          current.hash = saved.hash;
+          syncControls();
+          drawPreview();
+        }
+      }
+      if (current.overlay) placeOverlay(current);
+    }
+    const node = selectedModel(figma);
+    if (!node) return;
+    const saved = settingsOf(node);
+    const [width, height] = saved?.size ?? [0, 0];
+    if (!saved || (Math.abs(node.width - width) < 0.5 && Math.abs(node.height - height) < 0.5)) return;
+    // Only once it's stopped changing, not on every step of a resize
+    const size = `${node.id}:${node.width}x${node.height}`;
+    if (size !== lastSize) {
+      lastSize = size;
+      return;
+    }
+    if (current?.node === node) {
+      if (!current.committing && !current.dragging) {
+        drawPreview();
+        commit(current);
+      }
+      return;
+    }
+    // Resized without the editor open
+    if (resizing === node.id) return;
+    resizing = node.id;
+    sceneOf(node, saved)
+      .then((scene) => {
+        if (edit?.node === node || node.removed) return;
+        const quiet = { node, scene, settings: saved, hash: saved.hash, dirty: false, committing: null };
+        return commit(quiet);
+      })
+      .catch(() => {})
+      .finally(() => (resizing = null));
+  };
+  let resizing = null;
+  let lastSize = "";
+  setInterval(() => {
+    if (document.visibilityState === "visible") tick();
+  }, 250);
+
+  // Keeps the overlay over the layer as the canvas pans and zooms
+  const follow = () => {
+    const current = edit;
+    if (current?.overlay) {
+      const figma = api();
+      try {
+        const { bounds } = figma.viewport;
+        const [[, , e], [, , f]] = current.node.absoluteTransform;
+        const view = `${bounds.x},${bounds.y},${figma.viewport.zoom},${e},${f}`;
+        if (view !== current.overlay.view) placeOverlay(current);
+      } catch {}
+    }
+    requestAnimationFrame(follow);
+  };
+  requestAnimationFrame(follow);
+
+  const style = document.createElement("style");
+  style.textContent = `
+    [${ROOT}="overlay"] { position: absolute; overflow: hidden; pointer-events: none; }
+    [${ROOT}="overlay"] canvas { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+    [${ROOT}="panel"] {
+      position: fixed; z-index: 20; width: 256px; max-height: calc(100vh - 96px); display: flex; flex-direction: column; box-sizing: border-box;
+      border-radius: 13px; background: var(--color-bg, #2c2c2c); color: var(--color-text, #fff);
+      box-shadow: var(--elevation-400-menu-panel, 0 5px 17px rgb(0 0 0 / 0.2), 0 2px 7px rgb(0 0 0 / 0.15)); font: 400 11px/16px Inter, system-ui, sans-serif;
+      user-select: none;
+    }
+    [${ROOT}="panel"] .head { display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 8px 0 16px; cursor: grab; border-bottom: 1px solid var(--color-border, #444); }
+    [${ROOT}="panel"] .title { font-weight: 550; }
+    [${ROOT}="panel"] .file { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-text-secondary, #b3b3b3); }
+    [${ROOT}="panel"] button.icon { display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 5px; background: none; color: var(--color-icon, #fff); }
+    [${ROOT}="panel"] button.icon:hover { background: var(--color-bg-hover, #383838); }
+    [${ROOT}="panel"] .preview {
+      display: block; width: calc(100% - 32px); height: 168px; margin: 12px 16px 4px; border-radius: 5px; cursor: grab; touch-action: none;
+      background: repeating-conic-gradient(var(--color-bg-secondary, #383838) 0 25%, var(--color-bg, #2c2c2c) 0 50%) 0 0 / 12px 12px;
+    }
+    [${ROOT}="panel"] .preview:active { cursor: grabbing; }
+    [${ROOT}="panel"] .hint { padding: 0 16px 4px; color: var(--color-text-tertiary, #8a8a8a); }
+    [${ROOT}="panel"] .controls { overflow-y: auto; padding: 0 16px 8px; }
+    [${ROOT}="panel"] .section { padding: 12px 0 4px; font-weight: 550; }
+    [${ROOT}="panel"] .row { display: grid; grid-template-columns: 76px 1fr 48px 20px; align-items: center; gap: 6px; height: 28px; }
+    [${ROOT}="panel"] .row.plain { grid-template-columns: 76px 1fr 48px 0; }
+    [${ROOT}="panel"] .label { color: var(--color-text-secondary, #b3b3b3); cursor: ew-resize; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    [${ROOT}="panel"] input[type="range"] { width: 100%; min-width: 0; margin: 0; accent-color: var(--color-bg-brand, #0d99ff); }
+    [${ROOT}="panel"] .number {
+      width: 100%; height: 24px; box-sizing: border-box; padding: 0 6px; border: 1px solid transparent; border-radius: 5px; outline: none;
+      background: var(--color-bg-secondary, #383838); color: var(--color-text, #fff); font: inherit; text-align: right;
+    }
+    [${ROOT}="panel"] .number:focus { border-color: var(--color-border-selected, #0d99ff); }
+    [${ROOT}="panel"] .swatch { width: 20px; height: 20px; padding: 0; border: 1px solid var(--color-border, #444); border-radius: 4px; background: none; cursor: pointer; }
+    [${ROOT}="panel"] .swatch::-webkit-color-swatch-wrapper { padding: 0; }
+    [${ROOT}="panel"] .swatch::-webkit-color-swatch { border: 0; border-radius: 3px; }
+    [${ROOT}="panel"] .foot { display: flex; justify-content: flex-end; padding: 8px 16px 12px; border-top: 1px solid var(--color-border, #444); }
+    [${ROOT}="panel"] button.text { height: 24px; padding: 0 8px; border: 1px solid var(--color-border, #444); border-radius: 5px; background: none; color: var(--color-text, #fff); font: inherit; }
+    [${ROOT}="panel"] button.text:hover { background: var(--color-bg-hover, #383838); }
+  `;
+  const addStyle = () => {
+    if (!style.isConnected && document.head) document.head.append(style);
+  };
+
+  // `document`, not its <html>: WebView2 runs this before there is one
+  let queued = false;
+  new MutationObserver(() => {
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(() => {
+      queued = false;
+      addStyle();
+      addBarButton();
+    });
+  }).observe(document, { childList: true, subtree: true });
+
+  // From Ligma: the setting when it changes
+  window.__ligma3d = {
+    set: (next) => {
+      try {
+        localStorage.setItem(KEY, JSON.stringify(next));
+      } catch {}
+      state = next;
+      if (!state.on) close();
+      addBarButton();
+    },
+  };
+  // From another tab, or while this one was frozen and missed it
+  const sync = () => {
+    try {
+      const stored = JSON.parse(localStorage.getItem(KEY));
+      if (stored?.rev > state.rev) window.__ligma3d.set(stored);
+    } catch {}
+  };
+  addEventListener("storage", (event) => event.key === KEY && sync());
+  document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && sync());
+})();

@@ -127,6 +127,9 @@ pub struct Settings {
     /// and with it, show Copy and Paste in the bar Figma shows above the
     /// toolbar for a selected image
     pub adjustments_bar: bool,
+    /// Place GLB, glTF, OBJ and STL files dropped on the canvas as images
+    /// of the model, to turn, scale and light (see three_d.rs)
+    pub three_d: bool,
     /// In free (Starter) projects, hide the AI actions from that bar:
     /// Select area, Remove background, Edit with prompt and More
     pub hide_free_ai_actions: bool,
@@ -224,6 +227,7 @@ impl Default for Settings {
             show_dev_mode: true,
             adjustments_clipboard: true,
             adjustments_bar: true,
+            three_d: true,
             hide_free_ai_actions: true,
             local_remove_background: true,
             use_background_model: false,
@@ -500,6 +504,7 @@ pub fn change(app: &AppHandle, settings: Settings) -> Result<(), String> {
     crate::toolbar::apply_settings(app, &settings);
     crate::adjustments::apply_settings(app, &settings);
     crate::ai_actions::apply_settings(app, &settings);
+    crate::three_d::apply_settings(app, &settings);
     crate::copy_code::apply_settings(app, &settings);
     crate::lasso::apply_settings(app, &settings);
     crate::effects::apply_settings(app, &settings);

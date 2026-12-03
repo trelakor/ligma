@@ -933,6 +933,15 @@
       </label>
     </section>
     <section>
+      <h2>3D models</h2>
+      <label class="row" data-keywords="3d model glb gltf obj stl drop import rotate light after effects">
+        <span class="label">Place 3D models
+          <div class="hint">Drop GLB, glTF, OBJ or STL files on the canvas to rotate, scale and light them</div>
+        </span>
+        <input type="checkbox" class="switch" id="three-d">
+      </label>
+    </section>
+    <section>
       <h2>AI actions</h2>
       <label class="row" data-keywords="free plan remove background select area local on device">
         <span class="label">Hide in free projects
@@ -1306,7 +1315,7 @@
     });
   }
   for (const el of document.querySelectorAll(".picker")) picker(el);
-  const fields = ["restore", "previews", "split-view", "uniform-split", "sleep", "sleep-after", "limit", "max-hidden", "snapshots", "game-mode", "figma-notifications", "whats-new-after-updates", "discord", "discord-file", "discord-hide-files", "discord-tool", "discord-invites", "discord-join-requests", "rail-plugins", "rail-widgets", "actions-plugins-tab", "layer-previews", "frame-colors", "frame-palette", "frame-tint", "adjustments-clipboard", "adjustments-bar", "hide-free-ai-actions", "local-remove-background", "use-background-model", "local-vectorize", "local-select-object", "local-heal", "local-upscale", "image-bar-icons", "copy-as-code", "lasso-fill", "effects-library", "classic-home", "new-home", "new-home-start", "new-home-tab-search", "ligma-mcp"];
+  const fields = ["restore", "previews", "split-view", "uniform-split", "sleep", "sleep-after", "limit", "max-hidden", "snapshots", "game-mode", "figma-notifications", "whats-new-after-updates", "discord", "discord-file", "discord-hide-files", "discord-tool", "discord-invites", "discord-join-requests", "rail-plugins", "rail-widgets", "actions-plugins-tab", "layer-previews", "frame-colors", "frame-palette", "frame-tint", "adjustments-clipboard", "adjustments-bar", "three-d", "hide-free-ai-actions", "local-remove-background", "use-background-model", "local-vectorize", "local-select-object", "local-heal", "local-upscale", "image-bar-icons", "copy-as-code", "lasso-fill", "effects-library", "classic-home", "new-home", "new-home-start", "new-home-tab-search", "ligma-mcp"];
   // Where you are in the file, per product: switch and setting
   const whereFields = {
     "discord-page": "discordShowPage",
@@ -1847,6 +1856,7 @@
     $("frame-tint").checked = settings.frameTint;
     $("adjustments-clipboard").checked = settings.adjustmentsClipboard;
     $("adjustments-bar").checked = settings.adjustmentsBar;
+    $("three-d").checked = settings.threeD;
     $("hide-free-ai-actions").checked = settings.hideFreeAiActions;
     $("local-remove-background").checked = settings.localRemoveBackground;
     $("use-background-model").checked = settings.useBackgroundModel;
@@ -1942,6 +1952,7 @@
       frameTint: $("frame-tint").checked,
       adjustmentsClipboard: $("adjustments-clipboard").checked,
       adjustmentsBar: $("adjustments-bar").checked,
+      threeD: $("three-d").checked,
       hideFreeAiActions: $("hide-free-ai-actions").checked,
       localRemoveBackground: $("local-remove-background").checked,
       useBackgroundModel: $("use-background-model").checked,
