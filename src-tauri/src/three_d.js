@@ -702,7 +702,7 @@
   // What a material's texture is picked for: the whole model when it has
   // one material, else that material
   const textureKey = (scene, look) => (scene.materials.length > 1 ? look.name : "*");
-  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fit: true, fitScale: 100, fov: 40, light: 100, radius: 0, lightColor: "#ffffff", azimuth: -40, elevation: 35, ambient: 35, ambientColor: "#ffffff", specular: 40, shininess: 50, textures: {}, resolution: 2 };
+  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fit: true, fitScale: 100, fov: 40, alpha: "cutout", light: 100, radius: 0, lightColor: "#ffffff", azimuth: -40, elevation: 35, ambient: 35, ambientColor: "#ffffff", specular: 40, shininess: 50, textures: {}, resolution: 2 };
   const settingsOf = (node) => {
     try {
       const saved = JSON.parse(node.getSharedPluginData(PLUGIN, SETTINGS) || "null");
@@ -711,6 +711,7 @@
       for (const [key, value] of Object.entries(DEFAULTS)) {
         if (typeof value === "number") out[key] = Number.isFinite(saved[key]) ? saved[key] : value;
         else if (typeof value === "boolean") out[key] = typeof saved[key] === "boolean" ? saved[key] : value;
+        else if (key === "alpha") out[key] = ["off", "cutout", "blend"].includes(saved[key]) ? saved[key] : value;
         else if (key === "textures") {
           // By material name, "*" for the whole model. A layer from before
           // there were several kept its one texture as `texture`
@@ -798,6 +799,7 @@
     uniform float rough;
     uniform vec3 emissive;
     uniform float cutoff;
+    uniform int alphaMode;
     uniform vec3 lightDirection;
     uniform vec3 lightColor;
     uniform vec3 ambientColor;
@@ -807,11 +809,32 @@
     out vec4 outColor;
     void main() {
       vec4 albedo = base * vColor;
-      if (textured) albedo *= texture(map, vUv);
-      if (albedo.a < cutoff) discard;
+      float clear = 1.0;
+      if (textured) {
+        vec4 texel = texture(map, vUv);
+        albedo.rgb *= texel.rgb;
+        clear = texel.a;
+      }
+      // Transparency: off, solid throughout; cut out, clear only where the
+      // texture mostly is, so the soft alpha at its islands' seams doesn't
+      // show through; blend, partly see-through as the texture says
+      float limit = cutoff >= 0.0 ? cutoff : 0.5;
+      if (alphaMode == 0) albedo.a = 1.0;
+      else if (alphaMode == 1) {
+        if ((textured || cutoff >= 0.0) && clear * albedo.a < limit) discard;
+        if (cutoff >= 0.0) albedo.a = 1.0;
+      } else {
+        albedo.a *= clear;
+        if (cutoff >= 0.0 && albedo.a < cutoff) discard;
+        if (cutoff >= 0.0) albedo.a = 1.0;
+      }
       vec3 n = normalize(vNormal);
-      if (!gl_FrontFacing) n = -n;
       vec3 v = normalize(-vPosition);
+      // A back face is lit from its other side, unless its normal already
+      // faces the camera: exports often wind thin bevels the wrong way
+      // round while their normals are right, and flipping those drew them
+      // as thin lines
+      if (!gl_FrontFacing && dot(n, v) < 0.0) n = -n;
       vec3 l = normalize(lightDirection);
       // A larger light reaches further round the model and spreads its
       // highlight wider
@@ -839,6 +862,8 @@
   // the layer's resized to the scale instead, once the image's made
   const fitGrowth = (settings) => (settings.fit ? settings.scale / (settings.fitScale || 100) : 1);
   const renderScale = (settings) => settings.scale / (settings.fit ? settings.scale : settings.fitScale || 100);
+
+  const ALPHA_MODES = ["off", "cutout", "blend"];
 
   const renderer = (() => {
     let canvas = null;
@@ -881,7 +906,51 @@
       return true;
     };
 
+    // The texture's clear texels take the color of the nearest opaque one,
+    // a few texels out, so filtering at an island's edge doesn't pull in the
+    // black most tools leave there. Its alpha stays as it was
+    const bleed = (source) => {
+      const { width, height } = source;
+      if (!width || !height || width * height > 4096 * 4096) return source;
+      const canvas = typeof OffscreenCanvas === "function" ? new OffscreenCanvas(width, height) : Object.assign(document.createElement("canvas"), { width, height });
+      const context = canvas.getContext("2d", { willReadFrequently: true });
+      context.drawImage(source, 0, 0);
+      const image = context.getImageData(0, 0, width, height);
+      const data = image.data;
+      let edge = [];
+      for (let i = 0; i < width * height; i++) if (data[i * 4 + 3] === 0) edge.push(i);
+      if (!edge.length) return source;
+      const filled = new Uint8Array(width * height);
+      for (let i = 0; i < width * height; i++) filled[i] = data[i * 4 + 3] > 0 ? 1 : 0;
+      for (let pass = 0; pass < 8 && edge.length; pass++) {
+        const next = [];
+        const done = [];
+        for (const i of edge) {
+          const x = i % width;
+          let [r, g, b, n] = [0, 0, 0, 0];
+          for (const j of [x > 0 ? i - 1 : -1, x < width - 1 ? i + 1 : -1, i - width, i + width]) {
+            if (j < 0 || j >= width * height || !filled[j]) continue;
+            r += data[j * 4];
+            g += data[j * 4 + 1];
+            b += data[j * 4 + 2];
+            n++;
+          }
+          if (!n) {
+            next.push(i);
+            continue;
+          }
+          data[i * 4] = r / n;
+          data[i * 4 + 1] = g / n;
+          data[i * 4 + 2] = b / n;
+          done.push(i);
+        }
+        for (const i of done) filled[i] = 1;
+        edge = next;
+      }
+      return image;
+    };
     const makeTexture = (source) => {
+      source = bleed(source);
       const texture = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D, texture);
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
@@ -963,12 +1032,16 @@
     // and read back, as some GPUs give the page's canvas no alpha and its
     // empty pixels come out black
     let target = null;
-    const targetFor = (width, height) => {
-      if (target?.gl === gl && target.width === width && target.height === height) return target;
+    const dropTarget = () => {
       if (target?.gl === gl) {
         for (const buffer of [target.color, target.depth, target.resolved]) gl.deleteRenderbuffer(buffer);
         for (const buffer of [target.drawn, target.read]) gl.deleteFramebuffer(buffer);
       }
+      target = null;
+    };
+    const targetFor = (width, height) => {
+      if (target?.gl === gl && target.width === width && target.height === height) return target;
+      dropTarget();
       const samples = Math.min(4, gl.getParameter(gl.MAX_SAMPLES));
       const storage = (format, multisampled) => {
         const buffer = gl.createRenderbuffer();
@@ -992,13 +1065,25 @@
 
     // Draws `scene` as `settings` say, `width` by `height` pixels, and
     // returns the pixels as ImageData, or null without WebGL 2
-    const draw = (scene, settings, width, height) => {
+    // `supersample` draws it that many times larger and scales it down,
+    // for the image the layer keeps: bevels thinner than a pixel come out
+    // as faint lines rather than broken dashes
+    const draw = (scene, settings, width, height, supersample = 1) => {
       if (!start()) return null;
       width = Math.max(1, Math.round(width));
       height = Math.max(1, Math.round(height));
-      const { drawn, read } = targetFor(width, height);
+      const limit = Math.min(8192, gl.getParameter(gl.MAX_RENDERBUFFER_SIZE));
+      let factor = Math.max(1, Math.min(supersample, Math.floor(limit / Math.max(width, height))));
+      let frame = targetFor(width * factor, height * factor);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, frame.drawn);
+      if (factor > 1 && (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE || gl.getError() === gl.OUT_OF_MEMORY)) {
+        factor = 1;
+        frame = targetFor(width, height);
+      }
+      const { drawn, read } = frame;
+      const [inner, innerHeight] = [width * factor, height * factor];
       gl.bindFramebuffer(gl.FRAMEBUFFER, drawn);
-      gl.viewport(0, 0, width, height);
+      gl.viewport(0, 0, inner, innerHeight);
       gl.clearColor(0, 0, 0, 0);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
       gl.useProgram(program);
@@ -1035,11 +1120,13 @@
       const picked = pickedTextures(scene, entry);
       // Opaque first, then see-through ones over them without hiding what's
       // behind
+      const alphaMode = ALPHA_MODES.indexOf(settings.alpha) < 0 ? 1 : ALPHA_MODES.indexOf(settings.alpha);
       for (const pass of [false, true]) {
         gl.depthMask(!pass);
         for (const part of parts) {
           const { look } = part;
-          if (look.blend !== pass) continue;
+          const blended = alphaMode !== 0 && (look.blend || (alphaMode === 2 && (part.texture || scene.picked.size > 0) && part.uvs));
+          if (blended !== pass) continue;
           if (look.doubleSided) gl.disable(gl.CULL_FACE);
           else gl.enable(gl.CULL_FACE);
           gl.bindVertexArray(part.vao);
@@ -1057,6 +1144,7 @@
           gl.uniform1f(at.rough, look.rough);
           gl.uniform3fv(at.emissive, look.emissive);
           gl.uniform1f(at.cutoff, look.cutoff);
+          gl.uniform1i(at.alphaMode, alphaMode);
           gl.drawElements(gl.TRIANGLES, part.count, gl.UNSIGNED_INT, 0);
         }
       }
@@ -1064,34 +1152,45 @@
       gl.bindVertexArray(null);
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER, drawn);
       gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, read);
-      gl.blitFramebuffer(0, 0, width, height, 0, 0, width, height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+      gl.blitFramebuffer(0, 0, inner, innerHeight, 0, 0, inner, innerHeight, gl.COLOR_BUFFER_BIT, gl.NEAREST);
       gl.bindFramebuffer(gl.FRAMEBUFFER, read);
-      const pixels = new Uint8Array(width * height * 4);
-      gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      const pixels = new Uint8Array(inner * innerHeight * 4);
+      gl.readPixels(0, 0, inner, innerHeight, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      // A supersampled one isn't kept: it's large
+      if (factor > 1) dropTarget();
       // Bottom row first and premultiplied, as GL keeps them, to top row
-      // first and straight, as ImageData takes them
+      // first and straight, as ImageData takes them, each pixel the mean
+      // of the `factor` × `factor` drawn for it
       const image = new ImageData(width, height);
       const out = image.data;
-      const row = width * 4;
+      const row = inner * 4;
+      const count = factor * factor;
       for (let y = 0; y < height; y++) {
-        const from = (height - 1 - y) * row;
-        const to = y * row;
-        for (let x = 0; x < row; x += 4) {
-          const alpha = pixels[from + x + 3];
-          if (!alpha) continue;
-          const scale = 255 / alpha;
-          out[to + x] = pixels[from + x] * scale;
-          out[to + x + 1] = pixels[from + x + 1] * scale;
-          out[to + x + 2] = pixels[from + x + 2] * scale;
-          out[to + x + 3] = alpha;
+        for (let x = 0; x < width; x++) {
+          let [r, g, b, a] = [0, 0, 0, 0];
+          for (let dy = 0; dy < factor; dy++) {
+            const from = (innerHeight - 1 - (y * factor + dy)) * row + x * factor * 4;
+            for (let dx = 0; dx < factor * 4; dx += 4) {
+              r += pixels[from + dx];
+              g += pixels[from + dx + 1];
+              b += pixels[from + dx + 2];
+              a += pixels[from + dx + 3];
+            }
+          }
+          if (!a) continue;
+          const to = (y * width + x) * 4;
+          out[to] = (r * 255) / a;
+          out[to + 1] = (g * 255) / a;
+          out[to + 2] = (b * 255) / a;
+          out[to + 3] = a / count;
         }
       }
       return image;
     };
 
     const png = async (scene, settings, width, height) => {
-      const image = draw(scene, settings, width, height);
+      const image = draw(scene, settings, width, height, 2);
       if (!image) return null;
       const surface = typeof OffscreenCanvas === "function" ? new OffscreenCanvas(image.width, image.height) : Object.assign(document.createElement("canvas"), { width: image.width, height: image.height });
       surface.getContext("2d").putImageData(image, 0, 0);
@@ -1249,8 +1348,26 @@
     { section: "Material" },
     { key: "specular", label: "Specular", min: 0, max: 100, unit: "%" },
     { key: "shininess", label: "Shininess", min: 0, max: 100, unit: "%" },
+    {
+      key: "alpha",
+      label: "Transparency",
+      choices: [
+        { value: "off", label: "Off", title: "Solid throughout, whatever the textures' alpha" },
+        { value: "cutout", label: "Cut out", title: "Clear only where a texture is mostly clear, so its edges stay solid" },
+        { value: "blend", label: "Blend", title: "Partly see-through as the textures say, which can show their seams" },
+      ],
+    },
     { section: "Render" },
-    { key: "resolution", label: "Resolution", choices: RESOLUTIONS },
+    {
+      key: "resolution",
+      label: "Resolution",
+      choices: RESOLUTIONS.map((value) => ({ value, label: `${value}×`, title: `${value} times the layer's size` })),
+      readout: (settings, node) => {
+        const grow = fitGrowth(settings);
+        const [width, height] = imageSize(node.width * grow, node.height * grow, settings.resolution);
+        return `${width} × ${height} px`;
+      },
+    },
   ];
   const wrapAngle = (value) => ((((value + 180) % 360) + 360) % 360) - 180;
 
@@ -1875,14 +1992,13 @@
         group.setAttribute("role", "radiogroup");
         group.setAttribute("aria-label", control.label);
         const buttons = control.choices.map((choice) => {
-          const button = group.appendChild(Object.assign(document.createElement("button"), { type: "button", textContent: `${choice}×` }));
+          const button = group.appendChild(Object.assign(document.createElement("button"), { type: "button", textContent: choice.label, title: choice.title }));
           button.setAttribute("role", "radio");
-          button.title = `${choice} times the layer's size`;
-          button.addEventListener("click", () => change({ [control.key]: choice }));
+          button.addEventListener("click", () => change({ [control.key]: choice.value }));
           return button;
         });
-        const readout = row.appendChild(document.createElement("span"));
-        readout.className = "readout";
+        const readout = control.readout ? row.appendChild(document.createElement("span")) : null;
+        if (readout) readout.className = "readout";
         current.fields.push({ control, buttons, readout });
         continue;
       }
@@ -2027,12 +2143,9 @@
     for (const { control, range, number, swatch, box, buttons, readout } of edit.fields) {
       const value = edit.settings[control.key];
       if (buttons) {
-        buttons.forEach((button, i) => button.setAttribute("aria-checked", String(control.choices[i] === value)));
-        // The image's size, with the layer as it'll be once it takes the scale
+        buttons.forEach((button, i) => button.setAttribute("aria-checked", String(control.choices[i].value === value)));
         try {
-          const grow = fitGrowth(edit.settings);
-          const [width, height] = imageSize(edit.node.width * grow, edit.node.height * grow, value);
-          readout.textContent = `${width} × ${height} px`;
+          if (readout) readout.textContent = control.readout(edit.settings, edit.node);
         } catch {}
         continue;
       }
