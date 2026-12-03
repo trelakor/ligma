@@ -661,6 +661,16 @@ const PAGE_JS: &str = r##"(() => {
     const figma = api();
     const anchor = from ?? button();
     if (!figma || !anchor) return;
+    {
+      const [only] = figma.currentPage.selection;
+      const main = figma.currentPage.selection.length === 1 && !effectOf(only) ? mainOf(only) : null;
+      if (main) {
+        goTo(figma, main)
+          .then(() => openMenu(from?.isConnected ? from : null))
+          .catch(() => figma.notify("Couldn't go to the main component", { timeout: 2000 }));
+        return;
+      }
+    }
     // A layer inside an effect's group, its original, copies or result,
     // stands for the group, so the effect it's in can be changed
     {
@@ -1624,6 +1634,48 @@ const PAGE_JS: &str = r##"(() => {
     }
   };
 
+  // ---------- Where effects are kept ----------
+
+  // An effect's layers are kept in a group, which Figma's Create component
+  // turns into a component, keeping what's saved on it, as Frame selection
+  // and detaching an instance can make it a frame. Inside an instance it
+  // can't be changed, but its main component can (see `mainOf`)
+  const HOLDERS = ["GROUP", "FRAME", "COMPONENT"];
+  const holds = (node) => HOLDERS.includes(node?.type) && !node.id.startsWith("I");
+  // A component or frame doesn't fit itself to what's in it as a group
+  // does, so it's fitted once an effect's changed. Not in auto layout,
+  // which sizes it itself
+  const fitHolder = (holder) => {
+    if (!holder || holder.removed || holder.type === "GROUP" || !holds(holder)) return;
+    if ("layoutMode" in holder && holder.layoutMode !== "NONE") return;
+    const shown = holder.children.filter((child) => child.visible);
+    let [left, top, right, bottom] = [Infinity, Infinity, -Infinity, -Infinity];
+    for (const child of shown.length ? shown : holder.children) {
+      const [[a, c, e], [b, d, f]] = child.relativeTransform;
+      for (const [x, y] of [[0, 0], [child.width, 0], [0, child.height], [child.width, child.height]]) {
+        const [px, py] = [a * x + c * y + e, b * x + d * y + f];
+        [left, top, right, bottom] = [Math.min(left, px), Math.min(top, py), Math.max(right, px), Math.max(bottom, py)];
+      }
+    }
+    if (!Number.isFinite(left)) return;
+    const [width, height] = [Math.max(0.01, right - left), Math.max(0.01, bottom - top)];
+    if (Math.abs(left) < 0.01 && Math.abs(top) < 0.01 && Math.abs(width - holder.width) < 0.01 && Math.abs(height - holder.height) < 0.01) return;
+    for (const child of holder.children) {
+      const [[a, c, e], [b, d, f]] = child.relativeTransform;
+      child.relativeTransform = [
+        [a, c, e - left],
+        [b, d, f - top],
+      ];
+    }
+    // Moved as far as what's in it, along its own turn
+    const [[a, c, e], [b, d, f]] = holder.relativeTransform;
+    holder.relativeTransform = [
+      [a, c, e + a * left + c * top],
+      [b, d, f + b * left + d * top],
+    ];
+    holder.resizeWithoutConstraints(width, height);
+  };
+
   // ---------- Repeater ----------
 
   const PLUGIN = "ligma";
@@ -1682,7 +1734,7 @@ const PAGE_JS: &str = r##"(() => {
 
   const repeaterOf = (node) => {
     try {
-      return node?.type === "GROUP" && node.getSharedPluginData(PLUGIN, SETTINGS) ? node : null;
+      return holds(node) && node.getSharedPluginData(PLUGIN, SETTINGS) ? node : null;
     } catch {
       return null;
     }
@@ -1934,6 +1986,7 @@ const PAGE_JS: &str = r##"(() => {
       result.setSharedPluginData(PLUGIN, SETTINGS, JSON.stringify(settings));
       // Shown as it's made, so one that was hidden is shown again
       result.setSharedPluginData(PLUGIN, OFF, "");
+      fitHolder(result);
       figma.currentPage.selection = [result];
     } else {
       // Plain copies, which Repeater forgets, out of the preview's group
@@ -3243,7 +3296,7 @@ const PAGE_JS: &str = r##"(() => {
 
   const disintegrateOf = (node) => {
     try {
-      return node?.type === "GROUP" && node.getSharedPluginData(PLUGIN, DISINTEGRATE) ? node : null;
+      return holds(node) && node.getSharedPluginData(PLUGIN, DISINTEGRATE) ? node : null;
     } catch {
       return null;
     }
@@ -3522,6 +3575,7 @@ const PAGE_JS: &str = r##"(() => {
       source.setSharedPluginData(PLUGIN, ROLE, "source");
       result.setSharedPluginData(PLUGIN, DISINTEGRATE, JSON.stringify(settings));
       result.setSharedPluginData(PLUGIN, OFF, "");
+      fitHolder(result);
       figma.currentPage.selection = [result];
       // For the next effect up a stack being made again
       if (current.run && made && !current.frame) {
@@ -3534,8 +3588,10 @@ const PAGE_JS: &str = r##"(() => {
       if (result && !result.removed) result.setSharedPluginData(PLUGIN, DISINTEGRATE, "");
       const image = current.result;
       const holder = current.wrap ?? current.group;
-      if (holder && !holder.removed) figma.ungroup(holder);
+      // A component or frame it's in stays, as its instances do
+      if (holder && !holder.removed && holder.type === "GROUP") figma.ungroup(holder);
       if (!source.removed) source.remove();
+      fitHolder(holder);
       image.name = image.name.replace(/ disintegrated$/, "");
       figma.currentPage.selection = [image];
     }
@@ -4121,7 +4177,7 @@ const PAGE_JS: &str = r##"(() => {
 
   const bitcrushOf = (node) => {
     try {
-      return node?.type === "GROUP" && node.getSharedPluginData(PLUGIN, BITCRUSH) ? node : null;
+      return holds(node) && node.getSharedPluginData(PLUGIN, BITCRUSH) ? node : null;
     } catch {
       return null;
     }
@@ -4291,6 +4347,7 @@ const PAGE_JS: &str = r##"(() => {
       source.setSharedPluginData(PLUGIN, ROLE, "source");
       result.setSharedPluginData(PLUGIN, BITCRUSH, JSON.stringify(settings));
       result.setSharedPluginData(PLUGIN, OFF, "");
+      fitHolder(result);
       figma.currentPage.selection = [result];
       // For the next effect up a stack being made again
       if (current.run && made && !current.frame) {
@@ -4303,8 +4360,10 @@ const PAGE_JS: &str = r##"(() => {
       if (result && !result.removed) result.setSharedPluginData(PLUGIN, BITCRUSH, "");
       const image = current.result;
       const holder = current.wrap ?? current.group;
-      if (holder && !holder.removed) figma.ungroup(holder);
+      // A component or frame it's in stays, as its instances do
+      if (holder && !holder.removed && holder.type === "GROUP") figma.ungroup(holder);
       if (!source.removed) source.remove();
+      fitHolder(holder);
       image.name = image.name.replace(/ bitcrushed$/, "");
       figma.currentPage.selection = [image];
     }
@@ -4603,7 +4662,7 @@ const PAGE_JS: &str = r##"(() => {
   let filterJob = 0;
   const filterOf = (spec, node) => {
     try {
-      return node?.type === "GROUP" && node.getSharedPluginData(PLUGIN, spec.id) ? node : null;
+      return holds(node) && node.getSharedPluginData(PLUGIN, spec.id) ? node : null;
     } catch {
       return null;
     }
@@ -5519,6 +5578,7 @@ const PAGE_JS: &str = r##"(() => {
       source.setSharedPluginData(PLUGIN, ROLE, "source");
       result.setSharedPluginData(PLUGIN, spec.id, JSON.stringify(settings));
       result.setSharedPluginData(PLUGIN, OFF, "");
+      fitHolder(result);
       figma.currentPage.selection = [result];
       // For the next effect up a stack being made again
       if (current.run && made && !current.frame) {
@@ -5530,8 +5590,10 @@ const PAGE_JS: &str = r##"(() => {
       if (result && !result.removed) result.setSharedPluginData(PLUGIN, spec.id, "");
       const image = current.result;
       const holder = current.wrap ?? current.group;
-      if (holder && !holder.removed) figma.ungroup(holder);
+      // A component or frame it's in stays, as its instances do
+      if (holder && !holder.removed && holder.type === "GROUP") figma.ungroup(holder);
       if (!source.removed) source.remove();
+      fitHolder(holder);
       image.name = image.name.replace(` (${spec.name})`, "");
       figma.currentPage.selection = [image];
     }
@@ -9454,7 +9516,7 @@ const PAGE_JS: &str = r##"(() => {
   let filling = null;
   const fillOf = (node) => {
     try {
-      return node?.type === "GROUP" && node.getSharedPluginData(PLUGIN, FILL) ? node : null;
+      return holds(node) && node.getSharedPluginData(PLUGIN, FILL) ? node : null;
     } catch {
       return null;
     }
@@ -10004,6 +10066,7 @@ const PAGE_JS: &str = r##"(() => {
       container.setSharedPluginData(PLUGIN, ROLE, "source");
       result.setSharedPluginData(PLUGIN, FILL, JSON.stringify(settings));
       result.setSharedPluginData(PLUGIN, OFF, "");
+      fitHolder(result);
       figma.currentPage.selection = [result];
     } else {
       for (const node of nodes) node.setSharedPluginData(PLUGIN, ROLE, "");
@@ -10848,7 +10911,7 @@ const PAGE_JS: &str = r##"(() => {
   const VECTOR_ROLE_MADE = "made";
   const vectorOf = (spec, node) => {
     try {
-      return node?.type === "GROUP" && node.getSharedPluginData(PLUGIN, spec.id) ? node : null;
+      return holds(node) && node.getSharedPluginData(PLUGIN, spec.id) ? node : null;
     } catch {
       return null;
     }
@@ -11212,6 +11275,7 @@ const PAGE_JS: &str = r##"(() => {
       source.setSharedPluginData(PLUGIN, ROLE, "source");
       result.setSharedPluginData(PLUGIN, spec.id, JSON.stringify(settings));
       result.setSharedPluginData(PLUGIN, OFF, "");
+      fitHolder(result);
       figma.currentPage.selection = [result];
     } else {
       for (const node of made) node.setSharedPluginData(PLUGIN, ROLE, "");
@@ -14187,6 +14251,7 @@ const PAGE_JS: &str = r##"(() => {
       const old = group.children.filter((child) => child !== source);
       syncMade(current, spec.make(current) ?? []);
       for (const node of old) if (!node.removed) node.remove();
+      fitHolder(group);
     } finally {
       spec.close?.(current);
     }
@@ -14221,7 +14286,7 @@ const PAGE_JS: &str = r##"(() => {
         followFound = now;
         const keys = EFFECTS.filter((effect) => effect.spec?.follows).map((effect) => effect.id);
         try {
-          following = figma.currentPage.findAllWithCriteria({ types: ["GROUP"], sharedPluginData: { namespace: PLUGIN, keys } });
+          following = figma.currentPage.findAllWithCriteria({ types: HOLDERS, sharedPluginData: { namespace: PLUGIN, keys } });
         } catch {
           following = [];
         }
@@ -14317,6 +14382,31 @@ const PAGE_JS: &str = r##"(() => {
       keeps = Boolean(effect?.keepsSource?.(effect.saved(group)));
     } catch {}
     for (const child of group.children) child.visible = child === source ? off || keeps : !off;
+    fitHolder(group);
+  };
+
+  // A layer in an instance, or the instance, made from an effect's
+  // component or a component with one in it, stands for the effect in the
+  // main component, the one that can be changed. Not one from a library
+  const mainOf = (node) => {
+    try {
+      let main = null;
+      if (node?.type === "INSTANCE") main = node.mainComponent;
+      else if (node?.id.startsWith("I")) main = window.figma.getNodeById(node.id.split(";").at(-1));
+      if (!main || main.removed || main.remote) return null;
+      if (effectOf(main)) return main;
+      return main.parent && effectOf(main.parent) ? main.parent : null;
+    } catch {
+      return null;
+    }
+  };
+  // Selects `node`, on its page, in view, as Go to main component does
+  const goTo = async (figma, node) => {
+    let page = node.parent;
+    while (page && page.type !== "PAGE") page = page.parent;
+    if (page && page !== figma.currentPage) await figma.setCurrentPageAsync(page);
+    figma.currentPage.selection = [node];
+    figma.viewport.scrollAndZoomIntoView([node]);
   };
 
   // Makes the stack again from `base` with `layers`, outermost first, each
@@ -14345,9 +14435,27 @@ const PAGE_JS: &str = r##"(() => {
         top = made;
         if (off) setOff(top, true);
       }
-      // Where the old one was, as it was
-      top.visible = outer.visible;
-      outer.remove();
+      if (outer.type === "GROUP") {
+        // Where the old one was, as it was
+        top.visible = outer.visible;
+        outer.remove();
+      } else {
+        // A component or frame stays, so its instances do: what's made
+        // goes into it in place of what was, and what's saved with it
+        for (const key of outer.getSharedPluginDataKeys(PLUGIN)) outer.setSharedPluginData(PLUGIN, key, "");
+        const made = effectOf(top) && top.type === "GROUP";
+        if (made) for (const key of top.getSharedPluginDataKeys(PLUGIN)) outer.setSharedPluginData(PLUGIN, key, top.getSharedPluginData(PLUGIN, key));
+        for (const child of [...outer.children]) child.remove();
+        for (const child of made ? [...top.children] : [top]) {
+          const at = child.absoluteTransform;
+          outer.appendChild(child);
+          child.relativeTransform = relativeFor(outer, at);
+        }
+        // Figma removes a group once it's empty
+        if (made && !top.removed) top.remove();
+        top = outer;
+        fitHolder(outer);
+      }
       figma.currentPage.selection = [top];
       try {
         figma.commitUndo();
@@ -14436,6 +14544,14 @@ const PAGE_JS: &str = r##"(() => {
       selected = state.on && figma ? figma.currentPage.selection.length : 0;
       stack = selected === 1 ? stackOf(only) : [];
     } catch {}
+    // An instance shows its main component's, and changing them goes there
+    let main = null;
+    if (!stack.length && selected === 1) {
+      main = mainOf(only);
+      try {
+        stack = main ? stackOf(main) : [];
+      } catch {}
+    }
     // Shown for any selection, as Figma's own sections are, with only its
     // title and + till an effect's applied
     if (!selected || !anchor) {
@@ -14447,7 +14563,7 @@ const PAGE_JS: &str = r##"(() => {
     }
     if (!sectionStyle.isConnected) document.head.append(sectionStyle);
     const layers = layersOf(stack);
-    const key = (stack.length ? layers.map(({ group, settings, off }) => group.id + off + JSON.stringify(settings)).join("|") : "empty") + restacking;
+    const key = (stack.length ? layers.map(({ group, settings, off }) => group.id + off + JSON.stringify(settings)).join("|") : "empty") + restacking + (main ? only.id : "");
     if (section && section.previousElementSibling === anchor && key === sectionKey) return;
     sectionKey = key;
     section ??= document.createElement("div");
@@ -14461,7 +14577,7 @@ const PAGE_JS: &str = r##"(() => {
     add.setAttribute("aria-label", "Add a Ligma effect");
     Object.assign(add.dataset, { tooltip: "Add effect", tooltipType: "text" });
     add.addEventListener("click", () => {
-      if (stack.length) figma.currentPage.selection = [stack[0]];
+      if (stack.length && !main) figma.currentPage.selection = [stack[0]];
       openMenu(add);
     });
     if (!stack.length) {
@@ -14482,10 +14598,20 @@ const PAGE_JS: &str = r##"(() => {
       card.querySelector(".name").textContent = layer.effect.name;
       card.querySelector(".about").textContent = layer.effect.summary(layer.settings);
       card.setAttribute("aria-label", `Edit ${layer.effect.name}`);
-      card.addEventListener("click", () => {
+      card.addEventListener("click", async () => {
+        try {
+          if (main) await goTo(figma, layer.group);
+        } catch {
+          return;
+        }
         figma.currentPage.selection = [layer.group];
         layer.effect.open(figma, true);
       });
+      // Hiding, removing and reordering are done on the main component
+      if (main) {
+        grip.remove();
+        return;
+      }
       const eye = row.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "icon-button eye", innerHTML: layer.off ? EYE_SHUT : EYE }));
       eye.setAttribute("aria-label", "Toggle visibility");
       Object.assign(eye.dataset, { tooltip: "Toggle visibility", tooltipType: "text" });
