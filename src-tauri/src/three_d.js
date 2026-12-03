@@ -141,7 +141,23 @@
         if (distance > radius) radius = distance;
       }
     }
-    return { meshes, center, radius: Math.sqrt(radius) || 1 };
+    radius = Math.sqrt(radius) || 1;
+    // Meshes without UVs get them projected from the side each face
+    // looks to most, so a texture picked for the model still lies on them
+    for (const each of meshes) {
+      if (each.uvs) continue;
+      const { positions, normals } = each;
+      const uvs = new Float32Array((positions.length / 3) * 2);
+      for (let i = 0, j = 0; i < positions.length; i += 3, j += 2) {
+        const [nx, ny, nz] = [Math.abs(normals[i]), Math.abs(normals[i + 1]), Math.abs(normals[i + 2])];
+        const [u, v] = nx >= ny && nx >= nz ? [2, 1] : ny >= nz ? [0, 2] : [0, 1];
+        uvs[j] = (positions[i + u] - center[u]) / (2 * radius) + 0.5;
+        uvs[j + 1] = 0.5 - (positions[i + v] - center[v]) / (2 * radius);
+      }
+      each.uvs = uvs;
+      each.projected = true;
+    }
+    return { meshes, center, radius };
   };
 
   // ---------- Matrices, column-major as WebGL takes them ----------
@@ -371,7 +387,7 @@
         }
       }
       const uvAccessor = primitive.attributes[`TEXCOORD_${coord}`];
-      const uvs = look.texture && uvAccessor !== undefined ? read(uvAccessor).values : null;
+      const uvs = uvAccessor !== undefined ? read(uvAccessor).values : null;
       let colors = null;
       if (primitive.attributes.COLOR_0 !== undefined) {
         const { values, components } = read(primitive.attributes.COLOR_0);
@@ -486,11 +502,11 @@
       if (!each.indices.length) continue;
       const vertices = new Float32Array(each.positions);
       const indices = Uint32Array.from(each.indices);
-      const look = looks.get(each.name) ?? material({ color: [0.7, 0.7, 0.7, 1] });
+      const look = looks.get(each.name) ?? material({ color: [0.7, 0.7, 0.7, 1], plain: true });
       meshes.push(
         mesh(vertices, indices, {
           normals: each.missing ? computeNormals(vertices, indices) : new Float32Array(each.normals),
-          uvs: look.texture && each.textured ? new Float32Array(each.uvs) : null,
+          uvs: each.textured ? new Float32Array(each.uvs) : null,
           colors: each.colors.length ? new Float32Array(each.colors) : null,
           material: look,
         }),
@@ -524,7 +540,7 @@
       positions = new Float32Array(values);
     }
     const indices = Uint32Array.from({ length: positions.length / 3 }, (_, i) => i);
-    return finish([mesh(positions, indices, { material: material({ color: [0.62, 0.64, 0.68, 1], rough: 0.45 }) })]);
+    return finish([mesh(positions, indices, { material: material({ color: [0.62, 0.64, 0.68, 1], rough: 0.45, plain: true }) })]);
   };
 
   // A model from its file's bytes and the files it may name. Returns the
@@ -539,6 +555,7 @@
     else if (kind === "gltf") scene = await parseGltf(JSON.parse(text(bytes)), null, resolve);
     else if (kind === "obj") scene = await parseObj(text(bytes), resolve);
     else scene = parseStl(bytes);
+    scene.kind = kind;
     return { scene, used };
   };
 
@@ -603,8 +620,11 @@
   };
 
   // What the image was made with. `model` names the model, for the cache;
-  // `hash` and `size` are the image last made and the layer's size then
-  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fov: 40, light: 100, lightColor: "#ffffff", azimuth: -40, elevation: 35, ambient: 35, ambientColor: "#ffffff", specular: 40, shininess: 50 };
+  // `hash` and `size` are the image last made and the layer's size then.
+  // With `fit`, scaling grows or shrinks the layer rather than cropping the
+  // model; `fitScale` is the scale the layer's size was last set for.
+  // `texture` names an image picked for the model, kept with it
+  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fit: true, fitScale: 100, fov: 40, light: 100, lightColor: "#ffffff", azimuth: -40, elevation: 35, ambient: 35, ambientColor: "#ffffff", specular: 40, shininess: 50, texture: "" };
   const settingsOf = (node) => {
     try {
       const saved = JSON.parse(node.getSharedPluginData(PLUGIN, SETTINGS) || "null");
@@ -612,6 +632,8 @@
       const out = { ...saved };
       for (const [key, value] of Object.entries(DEFAULTS)) {
         if (typeof value === "number") out[key] = Number.isFinite(saved[key]) ? saved[key] : value;
+        else if (typeof value === "boolean") out[key] = typeof saved[key] === "boolean" ? saved[key] : value;
+        else if (key === "texture") out[key] = typeof saved[key] === "string" ? saved[key] : value;
         else out[key] = /^#[\da-f]{6}$/i.test(saved[key] ?? "") ? saved[key] : value;
       }
       return out;
@@ -644,6 +666,8 @@
     if (!packed) throw new ModelError("missing");
     const { main, files } = await unpack(packed);
     const { scene } = await parse(main, files);
+    const picked = settings.texture && files.get(settings.texture);
+    if (picked) scene.texture = { name: settings.texture, bitmap: await bitmap(picked, MIME[extension(settings.texture)]) };
     remember(settings.model, scene);
     return scene;
   };
@@ -715,6 +739,11 @@
       outColor = vec4(color * albedo.a, albedo.a);
     }`;
 
+  // How large the model is drawn in its layer, 1 filling it. With `fit`,
+  // the layer's resized to the scale instead, once the image's made
+  const fitGrowth = (settings) => (settings.fit ? settings.scale / (settings.fitScale || 100) : 1);
+  const renderScale = (settings) => settings.scale / (settings.fit ? settings.scale : settings.fitScale || 100);
+
   const renderer = (() => {
     let canvas = null;
     let gl = null;
@@ -756,10 +785,31 @@
       return true;
     };
 
+    const makeTexture = (source) => {
+      const texture = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.SRGB8_ALPHA8, gl.RGBA, gl.UNSIGNED_BYTE, source);
+      gl.generateMipmap(gl.TEXTURE_2D);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      return texture;
+    };
+    // The texture picked for the model, for meshes without their own
+    const pickedTexture = (scene, entry) => {
+      const source = scene.texture?.bitmap ?? null;
+      if (entry.picked?.source !== source) {
+        if (entry.picked) gl.deleteTexture(entry.picked.texture);
+        entry.picked = source ? { source, texture: makeTexture(source) } : null;
+      }
+      return entry.picked?.texture ?? null;
+    };
+
     const upload = (scene) => {
       if (gpu.has(scene)) return gpu.get(scene);
       const textures = new Map();
-      const parts = scene.meshes.map(({ positions, normals, uvs, colors, indices, material: look }) => {
+      const parts = scene.meshes.map(({ positions, normals, uvs, projected, colors, indices, material: look }) => {
         const vao = gl.createVertexArray();
         gl.bindVertexArray(vao);
         const buffers = [];
@@ -784,18 +834,11 @@
         if (look.texture) {
           texture = textures.get(look.texture);
           if (!texture) {
-            texture = gl.createTexture();
-            gl.bindTexture(gl.TEXTURE_2D, texture);
-            gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-            gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
-            gl.texImage2D(gl.TEXTURE_2D, 0, gl.SRGB8_ALPHA8, gl.RGBA, gl.UNSIGNED_BYTE, look.texture);
-            gl.generateMipmap(gl.TEXTURE_2D);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-            gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+            texture = makeTexture(look.texture);
             textures.set(look.texture, texture);
           }
         }
-        return { vao, buffers, count: indices.length, uvs: !!uvs, colors: !!colors, texture: uvs ? texture : null, look };
+        return { vao, buffers, count: indices.length, uvs: !!uvs, colors: !!colors, texture: uvs && !projected ? texture : null, look };
       });
       const entry = { parts, textures: [...textures.values()] };
       gpu.set(scene, entry);
@@ -811,6 +854,7 @@
         for (const buffer of part.buffers) gl.deleteBuffer(buffer);
       }
       for (const texture of entry.textures) gl.deleteTexture(texture);
+      if (entry.picked) gl.deleteTexture(entry.picked.texture);
       gpu.delete(scene);
       uploaded.delete(scene);
     };
@@ -868,7 +912,7 @@
       // side at any angle
       const narrow = aspect < 1 ? 2 * Math.atan(Math.tan(fov / 2) * aspect) : fov;
       const distance = 1.04 / Math.sin(narrow / 2);
-      const size = clamp(settings.scale, 1, 1000) / 100;
+      const size = clamp(renderScale(settings), 0.01, 10);
       const turn = multiply(rotation("z", settings.rz), multiply(rotation("x", settings.rx), rotation("y", settings.ry)));
       const fit = multiply(scaling(1 / scene.radius), translation(-scene.center[0], -scene.center[1], -scene.center[2]));
       const model = multiply(scaling(size), multiply(turn, fit));
@@ -885,7 +929,9 @@
       gl.uniform1f(at.shininess, settings.shininess / 100);
       gl.uniform1i(at.map, 0);
 
-      const { parts } = upload(scene);
+      const entry = upload(scene);
+      const { parts } = entry;
+      const picked = pickedTexture(scene, entry);
       // Opaque first, then see-through ones over them without hiding what's
       // behind
       for (const pass of [false, true]) {
@@ -898,10 +944,12 @@
           gl.bindVertexArray(part.vao);
           if (!part.uvs) gl.vertexAttrib2f(2, 0, 0);
           if (!part.colors) gl.vertexAttrib4f(3, 1, 1, 1, 1);
-          gl.uniform4fv(at.base, look.color);
-          gl.uniform1i(at.textured, part.texture ? 1 : 0);
+          const texture = part.texture ?? (part.uvs ? picked : null);
+          // A picked texture shows as it is on meshes with no color of their own
+          gl.uniform4fv(at.base, texture && !part.texture && look.plain ? [1, 1, 1, look.color[3]] : look.color);
+          gl.uniform1i(at.textured, texture ? 1 : 0);
           gl.activeTexture(gl.TEXTURE0);
-          gl.bindTexture(gl.TEXTURE_2D, part.texture);
+          gl.bindTexture(gl.TEXTURE_2D, texture);
           gl.uniform1f(at.metal, look.metal);
           gl.uniform1f(at.rough, look.rough);
           gl.uniform3fv(at.emissive, look.emissive);
@@ -1060,6 +1108,7 @@
     { key: "ry", label: "Y Rotation", min: -180, max: 180, unit: "°", wrap: true },
     { key: "rz", label: "Z Rotation", min: -180, max: 180, unit: "°", wrap: true },
     { key: "scale", label: "Scale", min: 10, max: 400, unit: "%" },
+    { key: "fit", label: "Keep in frame", toggle: true, hint: "Scaling resizes the layer, so the model is never cropped" },
     { section: "Camera" },
     { key: "fov", label: "Angle of View", min: 5, max: 120, unit: "°" },
     { section: "Light" },
@@ -1185,11 +1234,24 @@
     let finished;
     current.committing = new Promise((done) => (finished = done));
     try {
-      const [width, height] = [node.width, node.height];
       const settings = { ...current.settings };
+      // With `fit`, the layer takes the scale, around its middle
+      const grow = fitGrowth(settings);
+      const [width, height] = [clamp(node.width * grow, 1, 100000), clamp(node.height * grow, 1, 100000)];
+      if (settings.fit) settings.fitScale = settings.scale;
       const png = await renderer.png(current.scene, settings, ...imageSize(width, height));
       if (!png || node.removed) return;
       const hash = figma.createImage(png).hash;
+      if (width !== node.width || height !== node.height) {
+        const [[a, c, x], [b, d, y]] = node.relativeTransform;
+        const [dw, dh] = [width - node.width, height - node.height];
+        node.resize(width, height);
+        node.relativeTransform = [
+          [a, c, x - (a * dw + c * dh) / 2],
+          [b, d, y - (b * dw + d * dh) / 2],
+        ];
+      }
+      current.settings.fitScale = settings.fitScale;
       const fills = Array.isArray(node.fills) ? node.fills.map((paint) => ({ ...paint })) : [];
       const index = paintIndex(fills, current.hash);
       if (index < 0) fills.push({ type: "IMAGE", imageHash: hash, scaleMode: "FILL" });
@@ -1248,9 +1310,13 @@
       const { bounds } = figma.viewport;
       const zoom = figma.viewport.zoom;
       const [[a, c, e], [b, d, f]] = node.absoluteTransform;
+      // With `fit`, the layer as it'll be once resized to the scale
+      const grow = fitGrowth(current.settings);
+      const [boxWidth, boxHeight] = [node.width * grow, node.height * grow];
+      const [ox, oy] = [(node.width - boxWidth) / 2, (node.height - boxHeight) / 2];
       const ratio = devicePixelRatio || 1;
-      const scale = Math.min(1, 2048 / Math.max(node.width * zoom * ratio, node.height * zoom * ratio));
-      const [width, height] = [Math.max(1, Math.round(node.width * zoom * ratio * scale)), Math.max(1, Math.round(node.height * zoom * ratio * scale))];
+      const scale = Math.min(1, 2048 / Math.max(boxWidth * zoom * ratio, boxHeight * zoom * ratio));
+      const [width, height] = [Math.max(1, Math.round(boxWidth * zoom * ratio * scale)), Math.max(1, Math.round(boxHeight * zoom * ratio * scale))];
       const drawn = renderer.draw(current.scene, current.settings, width, height);
       if (!drawn) return;
       if (picture.width !== width || picture.height !== height) Object.assign(picture, { width, height });
@@ -1258,9 +1324,9 @@
       context.putImageData(drawn, 0, 0);
       if (current.dirty || current.dragging) hideImage(current);
       Object.assign(picture.style, {
-        width: `${node.width * zoom}px`,
-        height: `${node.height * zoom}px`,
-        transform: `matrix(${a}, ${b}, ${c}, ${d}, ${(e - bounds.x) * zoom}, ${(f - bounds.y) * zoom})`,
+        width: `${boxWidth * zoom}px`,
+        height: `${boxHeight * zoom}px`,
+        transform: `matrix(${a}, ${b}, ${c}, ${d}, ${(e + a * ox + c * oy - bounds.x) * zoom}, ${(f + b * ox + d * oy - bounds.y) * zoom})`,
       });
       overlay.view = `${bounds.x},${bounds.y},${zoom},${e},${f}`;
     } catch {}
@@ -1296,12 +1362,49 @@
       const context = preview.getContext("2d");
       context.clearRect(0, 0, pixelWidth, pixelHeight);
       if (drawn) context.putImageData(drawn, Math.round(((box.width - width) / 2) * ratio), Math.round(((box.height - height) / 2) * ratio));
+      placeLamp(current);
     });
   };
 
   const ICONS = {
     close: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="m7.5 7.5 9 9m0-9-9 9" stroke="currentColor" stroke-linecap="round"/></svg>`,
     cube: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M12 5.5 18 9v6l-6 3.5L6 15V9l6-3.5Zm0 0v0M6 9l6 3.5m0 0L18 9m-6 3.5v6" stroke="var(--fpl-icon-color, var(--color-icon, currentColor))" stroke-linejoin="round"/></svg>`,
+  };
+
+  // Keeps `bytes` with the model as its texture, named `name`, in place of
+  // any picked before, or none without a name. The model's own files stay
+  const setTexture = async (current, name, bytes, image) => {
+    const figma = api();
+    if (!figma || current.node.removed) return;
+    try {
+      const packed = storedModel(current.node);
+      if (!packed) throw new ModelError("missing");
+      const { main, files } = await unpack(packed);
+      for (const key of [...files.keys()]) if (key.startsWith("texture-")) files.delete(key);
+      if (name) files.set(name, bytes);
+      const repacked = await pack(main, files);
+      if (repacked.length > MAX_PACKED) throw new ModelError("large");
+      try {
+        storeModel(current.node, repacked);
+      } catch {
+        throw new ModelError("large");
+      }
+    } catch (error) {
+      console.warn("Ligma 3D:", error);
+      notify(figma, REASONS[error instanceof ModelError ? error.message : ""] ?? "Couldn't keep the texture");
+      return;
+    }
+    current.scene.texture = name ? { name, bitmap: image } : null;
+    change({ texture: name });
+  };
+  const pickTexture = async (current, file) => {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const image = await bitmap(bytes, file.type);
+    if (!image) {
+      notify(api(), "Couldn't read the image");
+      return;
+    }
+    await setTexture(current, `texture-${baseName(file.name)}`, bytes, image);
   };
 
   const build = (current) => {
@@ -1322,13 +1425,84 @@
     closeButton.setAttribute("aria-label", "Close");
     closeButton.addEventListener("click", () => dismiss());
 
-    const preview = panel.appendChild(document.createElement("canvas"));
+    // OBJ and STL files don't carry their textures, so one can be picked
+    if (current.scene.kind === "obj" || current.scene.kind === "stl") {
+      const row = panel.appendChild(document.createElement("div"));
+      row.className = "texture";
+      const label = row.appendChild(document.createElement("span"));
+      label.className = "label";
+      label.textContent = "Texture";
+      const name = row.appendChild(document.createElement("span"));
+      name.className = "name";
+      const input = row.appendChild(Object.assign(document.createElement("input"), { type: "file", accept: "image/png,image/jpeg,image/webp,image/gif,image/bmp", hidden: true }));
+      const choose = row.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "text" }));
+      const remove = row.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "icon", title: "Remove texture", innerHTML: ICONS.close }));
+      remove.setAttribute("aria-label", "Remove texture");
+      choose.addEventListener("click", () => input.click());
+      input.addEventListener("change", () => {
+        const [file] = input.files;
+        input.value = "";
+        if (file) pickTexture(current, file);
+      });
+      remove.addEventListener("click", () => setTexture(current, "", null, null));
+      current.syncTexture = () => {
+        const picked = current.settings.texture;
+        name.textContent = picked ? picked.replace(/^texture-/, "") : "None";
+        name.title = name.textContent;
+        name.classList.toggle("none", !picked);
+        choose.textContent = picked ? "Replace" : "Choose image";
+        remove.hidden = !picked;
+      };
+      current.syncTexture();
+    }
+
+    const stage = panel.appendChild(document.createElement("div"));
+    stage.className = "stage";
+    const preview = stage.appendChild(document.createElement("canvas"));
     preview.className = "preview";
     preview.title = "Drag to rotate, Alt-drag to roll, scroll to scale, double-click to reset the rotation";
     current.preview = preview;
+    // The light, dragged around the model on a sphere facing the camera,
+    // or behind it with Alt (Option). It stays where it's put as the model
+    // turns
+    const ring = stage.appendChild(document.createElement("div"));
+    ring.className = "ring";
+    const lamp = stage.appendChild(document.createElement("div"));
+    lamp.className = "lamp";
+    lamp.title = "Drag to move the light, Alt-drag to put it behind the model";
+    current.lamp = lamp;
+    current.ring = ring;
+    lamp.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+      lamp.setPointerCapture(event.pointerId);
+      current.dragging = true;
+      stage.classList.add("lighting");
+      const move = (moved) => {
+        const { cx, cy, radius } = lampSpace(current);
+        const box = stage.getBoundingClientRect();
+        let [x, y] = [(moved.clientX - box.left - cx) / radius, (cy - (moved.clientY - box.top)) / radius];
+        const length = Math.hypot(x, y);
+        if (length > 1) [x, y] = [x / length, y / length];
+        const z = Math.sqrt(Math.max(0, 1 - x * x - y * y)) * (moved.altKey ? -1 : 1);
+        change({ azimuth: Math.round((Math.atan2(x, z) * 180) / Math.PI), elevation: Math.round((Math.asin(clamp(y, -1, 1)) * 180) / Math.PI) });
+      };
+      const up = () => {
+        lamp.removeEventListener("pointermove", move);
+        lamp.removeEventListener("pointerup", up);
+        lamp.removeEventListener("pointercancel", up);
+        stage.classList.remove("lighting");
+        current.dragging = false;
+        if (current.dirty) schedule();
+      };
+      lamp.addEventListener("pointermove", move);
+      lamp.addEventListener("pointerup", up);
+      lamp.addEventListener("pointercancel", up);
+    });
     const hint = panel.appendChild(document.createElement("div"));
     hint.className = "hint";
-    hint.textContent = "Drag to rotate, scroll to scale";
+    hint.textContent = "Drag to rotate, scroll to scale, drag the light to move it";
 
     // Dragging the preview turns the model as After Effects' orbit tool
     // does: across for Y, down for X, and with Alt (Option) around Z
@@ -1375,6 +1549,16 @@
         const heading = controls.appendChild(document.createElement("div"));
         heading.className = "section";
         heading.textContent = control.section;
+        continue;
+      }
+      if (control.toggle) {
+        const row = controls.appendChild(document.createElement("label"));
+        row.className = "row toggle";
+        row.title = control.hint ?? "";
+        const box = row.appendChild(Object.assign(document.createElement("input"), { type: "checkbox" }));
+        row.append(control.label);
+        box.addEventListener("change", () => change({ [control.key]: box.checked }));
+        current.fields.push({ control, box });
         continue;
       }
       const row = controls.appendChild(document.createElement("div"));
@@ -1439,7 +1623,11 @@
     const foot = panel.appendChild(document.createElement("div"));
     foot.className = "foot";
     const reset = foot.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "text", textContent: "Reset" }));
-    reset.addEventListener("click", () => change({ ...DEFAULTS }));
+    // Everything but the texture and how scaling frames the model
+    reset.addEventListener("click", () => {
+      const { fit, fitScale, texture } = current.settings;
+      change({ ...DEFAULTS, fit, fitScale, texture });
+    });
 
     // Keys typed here stay out of Figma's shortcuts, but Escape closes
     panel.addEventListener("keydown", (event) => {
@@ -1482,10 +1670,31 @@
     syncControls();
   };
 
+  // Where the light's handle moves in the preview: around its middle
+  const lampSpace = (current) => {
+    const box = current.preview.getBoundingClientRect();
+    return { cx: box.width / 2, cy: box.height / 2, radius: Math.max(8, Math.min(box.width, box.height) / 2 - 12) };
+  };
+  const placeLamp = (current) => {
+    if (!current.lamp) return;
+    const { cx, cy, radius } = lampSpace(current);
+    const [azimuth, elevation] = [(current.settings.azimuth * Math.PI) / 180, (current.settings.elevation * Math.PI) / 180];
+    const [x, y, z] = [Math.sin(azimuth) * Math.cos(elevation), Math.sin(elevation), Math.cos(azimuth) * Math.cos(elevation)];
+    Object.assign(current.lamp.style, { left: `${cx + x * radius}px`, top: `${cy - y * radius}px`, background: current.settings.lightColor });
+    current.lamp.classList.toggle("behind", z < 0);
+    Object.assign(current.ring.style, { left: `${cx - radius}px`, top: `${cy - radius}px`, width: `${radius * 2}px`, height: `${radius * 2}px` });
+  };
+
   const syncControls = () => {
     if (!edit) return;
-    for (const { control, range, number, swatch } of edit.fields) {
+    placeLamp(edit);
+    edit.syncTexture?.();
+    for (const { control, range, number, swatch, box } of edit.fields) {
       const value = edit.settings[control.key];
+      if (box) {
+        box.checked = !!value;
+        continue;
+      }
       if (swatch) {
         if (swatch.value !== value) swatch.value = value;
         continue;
@@ -1571,6 +1780,16 @@
         if (saved && saved.hash !== current.hash) {
           current.settings = saved;
           current.hash = saved.hash;
+          if (saved.texture !== (current.scene.texture?.name ?? "")) {
+            scenes.delete(saved.model);
+            sceneOf(current.node, saved)
+              .then((scene) => {
+                if (edit !== current) return;
+                current.scene = scene;
+                drawPreview();
+              })
+              .catch(() => {});
+          }
           syncControls();
           drawPreview();
         }
@@ -1648,8 +1867,23 @@
     [${ROOT}="panel"] .file { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-text-secondary, #b3b3b3); }
     [${ROOT}="panel"] button.icon { display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 5px; background: none; color: var(--color-icon, #fff); }
     [${ROOT}="panel"] button.icon:hover { background: var(--color-bg-hover, #383838); }
+    [${ROOT}="panel"] .texture { display: flex; align-items: center; gap: 6px; height: 40px; padding: 0 8px 0 16px; border-bottom: 1px solid var(--color-border, #444); }
+    [${ROOT}="panel"] .texture .label { width: 52px; flex: none; cursor: default; }
+    [${ROOT}="panel"] .texture .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    [${ROOT}="panel"] .texture .name.none { color: var(--color-text-tertiary, #8a8a8a); }
+    [${ROOT}="panel"] .texture [hidden] { display: none; }
+    [${ROOT}="panel"] .stage { position: relative; margin: 12px 16px 4px; }
+    [${ROOT}="panel"] .ring { position: absolute; box-sizing: border-box; border: 1px dashed rgb(255 255 255 / 0.35); border-radius: 50%; pointer-events: none; opacity: 0; transition: opacity 120ms; }
+    [${ROOT}="panel"] .stage:hover .ring, [${ROOT}="panel"] .stage.lighting .ring { opacity: 1; }
+    [${ROOT}="panel"] .lamp {
+      position: absolute; width: 14px; height: 14px; margin: -7px 0 0 -7px; box-sizing: border-box; border-radius: 50%; cursor: move; touch-action: none;
+      border: 2px solid #fff; box-shadow: 0 0 0 1px rgb(0 0 0 / 0.5), 0 0 10px 2px rgb(255 220 120 / 0.6);
+    }
+    [${ROOT}="panel"] .lamp.behind { opacity: 0.45; border-style: dashed; box-shadow: 0 0 0 1px rgb(0 0 0 / 0.5); }
+    [${ROOT}="panel"] .row.toggle { display: flex; gap: 8px; color: var(--color-text-secondary, #b3b3b3); cursor: pointer; }
+    [${ROOT}="panel"] .row.toggle input { margin: 0; accent-color: var(--color-bg-brand, #0d99ff); }
     [${ROOT}="panel"] .preview {
-      display: block; width: calc(100% - 32px); height: 168px; margin: 12px 16px 4px; border-radius: 5px; cursor: grab; touch-action: none;
+      display: block; width: 100%; height: 168px; border-radius: 5px; cursor: grab; touch-action: none;
       background: repeating-conic-gradient(var(--color-bg-secondary, #383838) 0 25%, var(--color-bg, #2c2c2c) 0 50%) 0 0 / 12px 12px;
     }
     [${ROOT}="panel"] .preview:active { cursor: grabbing; }

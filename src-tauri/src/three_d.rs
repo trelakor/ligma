@@ -13,8 +13,12 @@
 //!
 //! Selecting a 3D layer opens a panel, as After Effects' Effect Controls
 //! do, until its X or Escape closes it; Edit 3D in the image bar opens or
-//! closes it too. The panel has a preview, dragged to orbit
-//! the model, and After Effects' controls: X, Y and Z Rotation and Scale,
+//! closes it too. For OBJ and STL files, which don't carry their textures,
+//! its top row picks an image as the model's texture, kept with it. The
+//! panel has a preview, dragged to orbit the model, with a handle for the
+//! light, dragged around it independently of the model, and After
+//! Effects' controls: X, Y and Z Rotation and Scale (with Keep in frame,
+//! scaling resizes the layer rather than cropping the model),
 //! the camera's Angle of View, a parallel light's intensity, color, angle
 //! and elevation, an ambient light and the material's specular and
 //! shininess. While a control moves, the model is drawn over its layer on
