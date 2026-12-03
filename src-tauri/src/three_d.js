@@ -54,12 +54,50 @@
 
   // Reads `name` from `files`, a Map of lowercase base names to bytes, and
   // notes it in `used` so it's kept with the model, or in `missing`
+  // A name as a file names another, as a key of `files`: lowercase, with
+  // forward slashes
+  const pathOf = (name) => {
+    let path = String(name).trim().replace(/^"|"$/g, "").replace(/\\/g, "/");
+    try {
+      path = decodeURIComponent(path);
+    } catch {}
+    return path.toLowerCase().replace(/^(\.\/)+/, "");
+  };
+  // The key in `files` for `name`: its own path, else the one ending in
+  // most of the same folders, so two files of one name in different
+  // folders aren't mixed up
+  const keyFor = (files, name) => {
+    const path = pathOf(name);
+    if (files.has(path)) return path;
+    const parts = path.split("/");
+    let best = null;
+    let most = 0;
+    for (const key of files.keys()) {
+      const each = key.split("/");
+      if (each.at(-1) !== parts.at(-1)) continue;
+      let shared = 1;
+      while (shared < each.length && shared < parts.length && each.at(-1 - shared) === parts.at(-1 - shared)) shared++;
+      // Ties go to the one nearest the model's folder
+      if (shared > most || (shared === most && each.length < best.split("/").length)) [best, most] = [key, shared];
+    }
+    return best;
+  };
   const resolver = (files, used, missing) => (name) => {
-    const key = baseName(name);
-    const bytes = files.get(key);
-    if (bytes) used.add(key);
+    const key = keyFor(files, name);
+    if (key) used.add(key);
     else missing?.add(baseName(name));
-    return bytes ?? null;
+    return key ? files.get(key) : null;
+  };
+  // How alike two file names are, from 0 to 1, as three_d.rs measures it
+  const similarity = (a, b) => {
+    const plain = (text) => text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+    [a, b] = [plain(a), plain(b)];
+    if (!a || !b) return 0;
+    if (a === b) return 1;
+    if (a.includes(b) || b.includes(a)) return 0.8;
+    let shared = 0;
+    while (shared < a.length && a[shared] === b[shared]) shared++;
+    return (0.7 * shared) / Math.max(a.length, b.length);
   };
 
   const fromDataUri = (uri) => {
@@ -445,7 +483,8 @@
     return out;
   };
 
-  const parseObj = async (source, resolve, stem) => {
+  const parseObj = async (source, resolve, stem, libraries) => {
+    const named = [];
     const positions = [];
     const vertexColors = [];
     const uvs = [];
@@ -495,16 +534,33 @@
         const corners = rest.map(corner);
         for (let i = 1; i + 1 < corners.length; i++) group.indices.push(corners[0], corners[i], corners[i + 1]);
       } else if (keyword === "usemtl") use(rest.join(" "));
-      else if (keyword === "mtllib") {
-        const bytes = resolve(rest.join(" "));
-        if (bytes) looks = new Map([...looks, ...(await parseMtl(text(bytes), resolve))]);
-      }
+      else if (keyword === "mtllib") named.push(rest.join(" "));
     }
-    // Without an mtllib line, the .mtl that shares the OBJ's name
-    if (!looks.size && !/^\s*mtllib\s/m.test(source)) {
-      const bytes = resolve(`${stem}.mtl`);
-      if (bytes) looks = await parseMtl(text(bytes), resolve);
+    // Each material from the .mtl that best matches: the one that defines
+    // most of the OBJ's materials, then the one named most like it, then
+    // one it names. Files exported side by side often share a name like
+    // untitled.mtl, or define the same materials
+    const wanted = new Set([...groups.values()].filter((each) => each.indices.length && each.name).map((each) => each.name));
+    const namedKeys = new Set(named.flatMap((name) => [name, ...name.split(/\s+/)]).map((name) => pathOf(name).split("/").pop()));
+    const ranked = [];
+    for (const [key, bytes] of libraries) {
+      const defined = new Set([...text(bytes).matchAll(/^[ \t]*newmtl[ \t]+([^\r\n]+?)[ \t\r]*$/gim)].map((match) => match[1]));
+      const covered = [...wanted].filter((name) => defined.has(name)).length;
+      const file = key.split("/").pop();
+      const like = similarity(stem, file.replace(/\.mtl$/, ""));
+      const isNamed = namedKeys.has(file);
+      if (!covered && !(!wanted.size && (isNamed || like === 1))) continue;
+      ranked.push({ key, score: covered * 1000 + Math.floor(like * 100) + (isNamed ? 50 : 0) });
     }
+    ranked.sort((a, b) => b.score - a.score);
+    for (const { key } of ranked.slice(0, 6)) {
+      if (wanted.size && [...wanted].every((name) => looks.has(name))) break;
+      const parsed = await parseMtl(text(resolve(key)), resolve);
+      for (const [name, look] of parsed) if (!looks.has(name) && (!wanted.size || wanted.has(name))) looks.set(name, look);
+      if (!wanted.size) break;
+    }
+    // Named but found nowhere, nor any other that fits
+    if (!ranked.length) for (const name of named) resolve(name);
     const meshes = [];
     for (const each of groups.values()) {
       if (!each.indices.length) continue;
@@ -562,11 +618,12 @@
     let scene;
     if (kind === "glb") scene = await parseGlb(bytes, resolve);
     else if (kind === "gltf") scene = await parseGltf(JSON.parse(text(bytes)), null, resolve);
-    else if (kind === "obj") scene = await parseObj(text(bytes), resolve, baseName(name).replace(/\.obj$/, ""));
+    else if (kind === "obj") {
+      const libraries = [...files].filter(([key]) => key.endsWith(".mtl"));
+      scene = await parseObj(text(bytes), resolve, baseName(name).replace(/\.obj$/, ""), libraries);
+    }
     else scene = parseStl(bytes);
     scene.kind = kind;
-    // A missing .mtl named only by the OBJ's own name isn't missing
-    if (kind === "obj") missing.delete(`${baseName(name).replace(/\.obj$/, "")}.mtl`);
     scene.missing = [...missing];
     // Its materials, in the order the meshes use them, with the texture
     // and color each has of its own
@@ -645,7 +702,7 @@
   // What a material's texture is picked for: the whole model when it has
   // one material, else that material
   const textureKey = (scene, look) => (scene.materials.length > 1 ? look.name : "*");
-  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fit: true, fitScale: 100, fov: 40, light: 100, lightColor: "#ffffff", azimuth: -40, elevation: 35, ambient: 35, ambientColor: "#ffffff", specular: 40, shininess: 50, textures: {}, resolution: 2 };
+  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fit: true, fitScale: 100, fov: 40, light: 100, radius: 0, lightColor: "#ffffff", azimuth: -40, elevation: 35, ambient: 35, ambientColor: "#ffffff", specular: 40, shininess: 50, textures: {}, resolution: 2 };
   const settingsOf = (node) => {
     try {
       const saved = JSON.parse(node.getSharedPluginData(PLUGIN, SETTINGS) || "null");
@@ -746,6 +803,7 @@
     uniform vec3 ambientColor;
     uniform float specular;
     uniform float shininess;
+    uniform float radius;
     out vec4 outColor;
     void main() {
       vec4 albedo = base * vColor;
@@ -755,16 +813,24 @@
       if (!gl_FrontFacing) n = -n;
       vec3 v = normalize(-vPosition);
       vec3 l = normalize(lightDirection);
-      float diffuse = max(dot(n, l), 0.0);
+      // A larger light reaches further round the model and spreads its
+      // highlight wider
+      float wrap = radius * 0.9;
+      float facing = dot(n, l);
+      float diffuse = max((facing + wrap) / (1.0 + wrap), 0.0);
       float gloss = 1.0 - rough;
-      float power = mix(4.0, 512.0, shininess * gloss * gloss);
-      float highlight = diffuse > 0.0 ? pow(max(dot(n, normalize(l + v)), 0.0), power) * specular * (0.15 + 0.85 * gloss) : 0.0;
+      float power = mix(4.0, 512.0, shininess * gloss * gloss) / (1.0 + radius * 24.0);
+      float highlight = facing > 0.0 ? pow(max(dot(n, normalize(l + v)), 0.0), power) * specular * (0.15 + 0.85 * gloss) : 0.0;
       vec3 ambient = ambientColor * (0.8 + 0.2 * n.y);
       vec3 tint = mix(vec3(1.0), albedo.rgb, metal);
       vec3 color = albedo.rgb * (1.0 - 0.8 * metal) * (ambient + lightColor * diffuse)
         + albedo.rgb * metal * 0.8 * (ambient * 0.7 + lightColor * diffuse * 0.5)
         + tint * lightColor * highlight
         + emissive;
+      // Strong light rolls off into white rather than clipping flat; below
+      // 0.8 nothing changes
+      vec3 over = max(color - 0.8, 0.0);
+      color = min(color, 0.8) + 0.2 * (1.0 - exp(-over / 0.2));
       color = pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2));
       outColor = vec4(color * albedo.a, albedo.a);
     }`;
@@ -961,6 +1027,7 @@
       gl.uniform3fv(at.ambientColor, hexToLinear(settings.ambientColor).map((value) => (value * settings.ambient) / 100));
       gl.uniform1f(at.specular, settings.specular / 100);
       gl.uniform1f(at.shininess, settings.shininess / 100);
+      gl.uniform1f(at.radius, clamp(settings.radius, 0, 100) / 100);
       gl.uniform1i(at.map, 0);
 
       const entry = upload(scene);
@@ -1116,7 +1183,7 @@
       try {
         const [name, bytes] = await read(file);
         // What was dropped wins over what's found next to it
-        const found = (await siblings(file)).filter(([each]) => !shared.has(each) && each !== name);
+        const found = (await siblings(file)).filter(([each]) => !shared.has(each.split("/").pop()) && each.split("/").pop() !== name);
         const files = new Map([...found, ...shared]).set(name, bytes);
         const { scene, used } = await parse(file.name, files);
         const settings = { v: 1, model: crypto.randomUUID(), file: file.name, ...DEFAULTS };
@@ -1173,11 +1240,12 @@
     { section: "Camera" },
     { key: "fov", label: "Angle of View", min: 5, max: 120, unit: "°" },
     { section: "Light" },
-    { key: "light", label: "Intensity", min: 0, max: 200, unit: "%", color: "lightColor" },
+    { key: "light", label: "Intensity", min: 0, max: 1000, unit: "%", color: "lightColor" },
+    { key: "radius", label: "Radius", min: 0, max: 100, unit: "%" },
     { key: "azimuth", label: "Angle", min: -180, max: 180, unit: "°", wrap: true },
     { key: "elevation", label: "Elevation", min: -90, max: 90, unit: "°" },
     { section: "Ambient light" },
-    { key: "ambient", label: "Intensity", min: 0, max: 100, unit: "%", color: "ambientColor" },
+    { key: "ambient", label: "Intensity", min: 0, max: 200, unit: "%", color: "ambientColor" },
     { section: "Material" },
     { key: "specular", label: "Specular", min: 0, max: 100, unit: "%" },
     { key: "shininess", label: "Shininess", min: 0, max: 100, unit: "%" },

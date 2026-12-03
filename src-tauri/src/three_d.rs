@@ -196,35 +196,69 @@ fn siblings(model: &std::path::Path) -> Vec<(String, Vec<u8>)> {
     match kind(model).as_str() {
         "obj" => {
             let source = read_text(model);
-            let mut libraries: Vec<String> = source
-                .lines()
-                .filter_map(|line| line.trim().strip_prefix("mtllib").filter(|rest| rest.starts_with(char::is_whitespace)))
-                .map(|rest| rest.trim().to_owned())
-                .collect();
-            // Without one named, the .mtl that shares its name
-            if libraries.is_empty() {
-                if let Some(stem) = model.file_stem() {
-                    libraries.push(format!("{}.mtl", stem.to_string_lossy()));
+            let stem = model.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
+            let after = |line: &str, keyword: &str| -> Option<String> {
+                let line = line.trim();
+                let rest = line.get(keyword.len()..)?;
+                (line.get(..keyword.len())?.eq_ignore_ascii_case(keyword) && rest.starts_with(char::is_whitespace)).then(|| rest.trim().to_owned())
+            };
+            let wanted: std::collections::HashSet<String> = source.lines().filter_map(|line| after(line, "usemtl")).collect();
+            let named: Vec<String> = source.lines().filter_map(|line| after(line, "mtllib")).collect();
+            // Every .mtl it could be: those it names, and those in its folder
+            let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
+            for library in &named {
+                for name in std::iter::once(library.as_str()).chain(library.split_whitespace()) {
+                    if let Some(path) = find(&folder, name).filter(|path| !candidates.iter().any(|(each, _)| each == path)) {
+                        candidates.push((path, true));
+                    }
                 }
             }
-            for library in libraries {
-                let names = std::iter::once(library.clone()).chain(library.split_whitespace().map(str::to_owned));
-                for name in names {
-                    let Some(mtl) = find(&folder, &name) else { continue };
-                    add(Some(mtl.clone()), &mut found);
-                    let base = mtl.parent().unwrap_or(&folder).to_path_buf();
-                    for line in read_text(&mtl).lines() {
-                        let mut words = line.split_whitespace();
-                        let Some(keyword) = words.next() else { continue };
-                        if !keyword.eq_ignore_ascii_case("map_Kd") {
-                            continue;
-                        }
-                        // The file name is last, after any options
-                        let rest: Vec<&str> = words.collect();
-                        let whole = rest.join(" ");
-                        add(find(&base, &whole).or_else(|| rest.last().and_then(|last| find(&base, last))), &mut found);
+            for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten().take(1000) {
+                let path = entry.path();
+                if kind(&path) == "mtl" && entry.metadata().is_ok_and(|meta| meta.len() <= 8 << 20) && !candidates.iter().any(|(each, _)| each == &path) {
+                    candidates.push((path, false));
+                }
+            }
+            // Ranked by how many of its materials each defines, then by how
+            // like the OBJ's its name is, then by being named by it
+            let mut ranked: Vec<(i64, PathBuf, Vec<(String, String)>)> = Vec::new();
+            for (path, is_named) in candidates {
+                let mut maps = Vec::new();
+                let mut defined = std::collections::HashSet::new();
+                let mut current = String::new();
+                for line in read_text(&path).lines() {
+                    if let Some(name) = after(line, "newmtl") {
+                        defined.insert(name.clone());
+                        current = name;
+                    } else if let Some(rest) = after(line, "map_Kd") {
+                        maps.push((current.clone(), rest));
                     }
-                    break;
+                }
+                let covered = wanted.intersection(&defined).count() as i64;
+                let like = similarity(&stem, &path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default());
+                if covered == 0 && !(wanted.is_empty() && (is_named || like >= 1.0)) {
+                    continue;
+                }
+                ranked.push((covered * 1000 + (like * 100.0) as i64 + if is_named { 50 } else { 0 }, path, maps));
+            }
+            ranked.sort_by(|a, b| b.0.cmp(&a.0));
+            // Each material from the best .mtl that defines it
+            let mut given = std::collections::HashSet::new();
+            for (_, mtl, maps) in ranked.into_iter().take(6) {
+                let base = mtl.parent().unwrap_or(&folder).to_path_buf();
+                let mut useful = false;
+                for (material, rest) in maps {
+                    if (!wanted.is_empty() && !wanted.contains(&material)) || given.contains(&material) {
+                        continue;
+                    }
+                    given.insert(material);
+                    useful = true;
+                    // The file name is last, after any options
+                    let words: Vec<&str> = rest.split_whitespace().collect();
+                    add(find(&base, &rest).or_else(|| words.last().and_then(|last| find(&base, last))), &mut found);
+                }
+                if useful || found.is_empty() {
+                    add(Some(mtl), &mut found);
                 }
             }
         }
@@ -248,12 +282,35 @@ fn siblings(model: &std::path::Path) -> Vec<(String, Vec<u8>)> {
         if meta.len() > EACH || total + meta.len() > ALL {
             continue;
         }
-        if let (Ok(bytes), Some(name)) = (std::fs::read(&path), path.file_name()) {
+        // By its path in the folder, so two files of one name in different
+        // folders stay apart
+        let name = path.strip_prefix(&folder).map(|relative| relative.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+        if let (Ok(bytes), false) = (std::fs::read(&path), name.is_empty()) {
             total += meta.len();
-            out.push((name.to_string_lossy().into_owned(), bytes));
+            out.push((name, bytes));
         }
     }
     out
+}
+
+/// How alike two file names are, from 0 to 1: 1 the same but for case and
+/// punctuation, 0.8 one inside the other, else the share they start with
+#[cfg(windows)]
+fn similarity(a: &str, b: &str) -> f64 {
+    let plain = |text: &str| text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<Vec<char>>();
+    let (a, b) = (plain(a), plain(b));
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    if a == b {
+        return 1.0;
+    }
+    let (sa, sb): (String, String) = (a.iter().collect(), b.iter().collect());
+    if sa.contains(&sb) || sb.contains(&sa) {
+        return 0.8;
+    }
+    let shared = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    0.7 * shared as f64 / a.len().max(b.len()) as f64
 }
 
 /// `%20` and the like in a glTF's URIs, as the bytes they stand for
@@ -298,7 +355,37 @@ mod tests {
         let mut names: Vec<String> = siblings(&folder.join("crate.obj")).into_iter().map(|(name, _)| name).collect();
         names.sort();
         let _ = std::fs::remove_dir_all(&root);
-        assert_eq!(names, ["crate.mtl", "metal.jpg", "wood.png"]);
+        assert_eq!(names, ["crate.mtl", "textures/metal.jpg", "textures/wood.png"]);
+    }
+
+    #[test]
+    fn takes_each_material_from_the_mtl_that_best_matches() {
+        let folder = std::env::temp_dir().join(format!("ligma-3d-test-rank-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("body")).unwrap();
+        std::fs::create_dir_all(folder.join("head")).unwrap();
+        std::fs::write(folder.join("robot.obj"), "mtllib untitled.mtl
+usemtl Body
+usemtl Head
+v 0 0 0
+").unwrap();
+        std::fs::write(folder.join("untitled.mtl"), "newmtl Other
+map_Kd other.png
+").unwrap();
+        std::fs::write(folder.join("table.mtl"), "newmtl Body
+map_Kd wrong.png
+").unwrap();
+        std::fs::write(folder.join("robot.mtl"), "newmtl Body
+map_Kd body/diffuse.png
+newmtl Head
+map_Kd head/diffuse.png
+").unwrap();
+        for name in ["other.png", "wrong.png", "body/diffuse.png", "head/diffuse.png"] {
+            std::fs::write(folder.join(name), name.as_bytes()).unwrap();
+        }
+        let mut names: Vec<String> = siblings(&folder.join("robot.obj")).into_iter().map(|(name, _)| name).collect();
+        names.sort();
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(names, ["body/diffuse.png", "head/diffuse.png", "robot.mtl"]);
     }
 
     #[test]
