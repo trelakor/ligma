@@ -3354,6 +3354,18 @@
     { name: "Night", title: "Dim blue moonlight with a cool rim", settings: lighting({ lights: [sun(-35, 45, 70, 20, "#8fb0ff")], ambient: 12, ambientColor: "#2c3a66", rim: 90, rimWidth: 25, rimColor: "#9fc0ff" }) },
     { name: "Dramatic", title: "One close light from the side, deep shadows", settings: lighting({ lights: [lightOf({ type: "point", position: [-1.5, 0.9, 0.6], intensity: 260, size: 10 })], ambient: 5, rim: 25, rimWidth: 30 }) },
   ];
+  // What Copy lighting takes: every setting a preset sets, and shadow
+  // softness. Kept for every tab and file
+  const LIGHTING = [...Object.keys(lighting({})), "softness"];
+  const COPIED = "ligma-3d-lighting";
+  const copiedLighting = () => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(COPIED));
+      return saved && typeof saved === "object" && Array.isArray(saved.lights) ? saved : null;
+    } catch {
+      return null;
+    }
+  };
   const presetOf = (settings) => PRESETS.find(({ settings: preset }) => Object.entries(preset).every(([key, value]) => JSON.stringify(settings[key]) === JSON.stringify(value)));
 
   // The open editor: `{ node, settings, scene, panel, preview, overlay,
@@ -3363,9 +3375,6 @@
   const ROOT = "data-ligma-3d";
   // The layer whose editor is loading its model, so it's opened once
   let opening = null;
-  // The layer whose editor was closed with its X, Escape or Edit 3D, so it
-  // doesn't open again until something else is selected
-  let dismissed = null;
   const open = async (node) => {
     const figma = api();
     if (!figma || !state.on || opening) return;
@@ -3373,15 +3382,12 @@
     if (!settings) return;
     close();
     opening = node;
-    dismissed = null;
     let scene;
     try {
       scene = await sceneOf(node, settings);
     } catch (error) {
       console.warn("Ligma 3D:", error);
       notify(figma, REASONS[error instanceof ModelError ? error.message : ""] ?? "Couldn't read the model");
-      // Not tried again on its own while it stays selected
-      dismissed = node.id;
       return;
     } finally {
       opening = null;
@@ -3391,10 +3397,6 @@
     edit = { node, settings, scene, hash: settings.hash, dirty: false, committing: null, dragging: false, timer: 0 };
     build(edit);
     drawPreview();
-  };
-  const dismiss = () => {
-    if (edit) dismissed = edit.node.id;
-    close();
   };
 
   const close = () => {
@@ -3659,6 +3661,8 @@
     replace: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M16.5 10A4.5 4.5 0 0 0 8 8.3M7.5 14a4.5 4.5 0 0 0 8.5 1.7" stroke="currentColor" stroke-linecap="round"/><path d="M8.5 5.5V8.5H11.5M15.5 18.5V15.5H12.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
     remove: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M7.5 12h9" stroke="currentColor" stroke-linecap="round"/></svg>`,
     close: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="m7.5 7.5 9 9m0-9-9 9" stroke="currentColor" stroke-linecap="round"/></svg>`,
+    copy: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="9.5" y="9.5" width="8" height="8" rx="1.5"/><path d="M14.5 6.5H8A1.5 1.5 0 0 0 6.5 8v6.5" stroke-linecap="round"/></svg>`,
+    paste: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M9.5 6.5H8A1.5 1.5 0 0 0 6.5 8v9.5A1.5 1.5 0 0 0 8 19h8a1.5 1.5 0 0 0 1.5-1.5V8A1.5 1.5 0 0 0 16 6.5h-1.5" stroke-linejoin="round"/><rect x="9.5" y="5" width="5" height="3" rx="1"/></svg>`,
     cube: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M12 5.5 18 9v6l-6 3.5L6 15V9l6-3.5Zm0 0v0M6 9l6 3.5m0 0L18 9m-6 3.5v6" stroke="var(--fpl-icon-color, var(--color-icon, currentColor))" stroke-linejoin="round"/></svg>`,
   };
 
@@ -3919,7 +3923,7 @@
     file.title = current.settings.file ?? "";
     const closeButton = head.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "icon", title: "Close", innerHTML: ICONS.close }));
     closeButton.setAttribute("aria-label", "Close");
-    closeButton.addEventListener("click", () => dismiss());
+    closeButton.addEventListener("click", () => close());
 
     const stage = panel.appendChild(document.createElement("div"));
     stage.className = "stage";
@@ -4202,7 +4206,7 @@
         event.preventDefault();
         if (current.picker) closePicker(current);
         else if (current.expanded) setExpanded(current, false);
-        else dismiss();
+        else close();
       }
     });
     for (const type of ["pointerdown", "mousedown", "wheel", "copy", "paste", "cut"]) panel.addEventListener(type, (event) => event.stopPropagation());
@@ -4429,8 +4433,36 @@
   // little at a time so opening Lights mode doesn't wait on them
   const buildPresets = (current, box) => {
     const head = box.appendChild(document.createElement("div"));
-    head.className = "section";
-    head.textContent = "Presets";
+    head.className = "section with-action";
+    head.append("Presets");
+    const actions = head.appendChild(document.createElement("span"));
+    actions.className = "adds";
+    const copy = actions.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "icon", title: "Copy lighting", innerHTML: ICONS.copy }));
+    copy.setAttribute("aria-label", copy.title);
+    const paste = actions.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "icon", title: "Paste lighting", innerHTML: ICONS.paste }));
+    paste.setAttribute("aria-label", paste.title);
+    current.syncPaste = () => (paste.disabled = !copiedLighting());
+    current.syncPaste();
+    copy.addEventListener("click", () => {
+      const taken = Object.fromEntries(LIGHTING.map((key) => [key, current.settings[key]]));
+      try {
+        localStorage.setItem(COPIED, JSON.stringify(taken));
+      } catch {
+        notify(api(), "Couldn't copy the lighting", 2000);
+        return;
+      }
+      current.syncPaste();
+      notify(api(), "Lighting copied", 1500);
+    });
+    paste.addEventListener("click", () => {
+      const saved = copiedLighting();
+      if (!saved) return;
+      // Checked as a layer's own settings are, so a bad copy can't break it
+      const checked = settingsOf({ getSharedPluginData: () => JSON.stringify({ ...DEFAULTS, ...saved, model: "lighting" }) });
+      if (!checked) return;
+      current.light = 0;
+      change(Object.fromEntries(LIGHTING.map((key) => [key, checked[key]])));
+    });
     const grid = box.appendChild(document.createElement("div"));
     grid.className = "preset-grid";
     current.presets = PRESETS.map((preset) => {
@@ -4799,15 +4831,14 @@
         event.stopImmediatePropagation();
         const target = selectedModel(api());
         if (!target) return;
-        if (edit?.node === target) dismiss();
+        if (edit?.node === target) close();
         else open(target);
       });
     }
     if (crop.previousElementSibling !== button) crop.before(button);
   };
 
-  // Opens the editor for a 3D layer once it's selected and closes it once
-  // it isn't, takes in an undo or redo, and makes the image again once the
+  // Closes the editor once its layer isn't selected, takes in an undo or redo, and makes the image again once the
   // layer's resized
   const tick = () => {
     const figma = state.on && api();
@@ -4846,10 +4877,7 @@
       if (current.overlay) placeOverlay(current);
     }
     const node = selectedModel(figma);
-    if (dismissed && dismissed !== node?.id) dismissed = null;
     if (!node) return;
-    // Its editor opens with it, as After Effects' Effect Controls do
-    if (!edit && !opening && dismissed !== node.id) open(node);
     const saved = settingsOf(node);
     const [width, height] = saved?.size ?? [0, 0];
     if (!saved || (Math.abs(node.width - width) < 0.5 && Math.abs(node.height - height) < 0.5)) return;
@@ -4900,9 +4928,17 @@
   };
   requestAnimationFrame(follow);
 
+  // The layers panel's rows, for the cube on 3D layers
+  const ROW = '[class*="object_row--row--"]';
+  const ROW_ID = '[data-testid$="-layers-panel-row"]';
+  const LAYER_ICON = '[class*="object_row--layerIcon--"]';
+  const MARKED = "data-ligma-3d-layer";
+
   const style = document.createElement("style");
   style.textContent = `
     [${ROOT}="overlay"] { position: absolute; overflow: hidden; pointer-events: none; }
+    [${MARKED}] > :not([${ROOT}="layer-icon"]) { display: none !important; }
+    [${ROOT}="layer-icon"] { display: grid; place-items: center; width: 100%; height: 100%; }
     [${ROOT}="overlay"] { background: none !important; }
     [${ROOT}="overlay"] canvas { position: absolute; left: 0; top: 0; transform-origin: 0 0; background: none !important; }
     [${ROOT}="panel"] {
@@ -4981,6 +5017,7 @@
     [${ROOT}="panel"] .light .icon { color: var(--color-icon-secondary, #b3b3b3); }
     [${ROOT}="panel"] .light .icon:hover { color: var(--color-icon, #fff); background: var(--color-bg-tertiary, #444); }
     [${ROOT}="panel"] .light .icon:disabled { visibility: hidden; }
+    [${ROOT}="panel"] .adds .icon:disabled { opacity: 0.4; pointer-events: none; }
     [${ROOT}="panel"] [hidden] { display: none !important; }
     [${ROOT}="panel"] .ring { position: absolute; box-sizing: border-box; border: 1px dashed rgb(255 255 255 / 0.35); border-radius: 50%; pointer-events: none; opacity: 0; transition: opacity 120ms; }
     [${ROOT}="panel"] .stage:hover .ring, [${ROOT}="panel"] .stage.lighting .ring { opacity: 1; }
@@ -5065,6 +5102,54 @@
     if (!style.isConnected && document.head) document.head.append(style);
   };
 
+  // ---------- The layers panel ----------
+
+  // 3D layers show a cube in the layers panel rather than an image's icon
+  const unmark = (icon) => {
+    icon.removeAttribute(MARKED);
+    icon.querySelector(`[${ROOT}="layer-icon"]`)?.remove();
+  };
+  let marking = false;
+  const markLayers = async () => {
+    if (marking) return;
+    const figma = state.on && api();
+    const rows = document.querySelectorAll(ROW);
+    if (!figma) {
+      for (const icon of document.querySelectorAll(`[${MARKED}]`)) unmark(icon);
+      return;
+    }
+    if (!rows.length) return;
+    marking = true;
+    try {
+      const found = await Promise.all(
+        [...rows].map(async (row) => {
+          const id = row.querySelector(ROW_ID)?.dataset.testid?.slice(0, -"-layers-panel-row".length);
+          let node = null;
+          try {
+            node = id ? await figma.getNodeByIdAsync(id) : null;
+          } catch {}
+          return [row, isModel(node)];
+        }),
+      );
+      for (const [row, model] of found) {
+        const icon = row.isConnected && row.querySelector(LAYER_ICON);
+        if (!icon) continue;
+        const ours = icon.querySelector(`[${ROOT}="layer-icon"]`);
+        if (model && !ours) {
+          const cube = icon.appendChild(document.createElement("span"));
+          cube.setAttribute(ROOT, "layer-icon");
+          cube.innerHTML = ICONS.cube;
+          icon.setAttribute(MARKED, "");
+        } else if (!model && icon.hasAttribute(MARKED)) unmark(icon);
+      }
+    } finally {
+      marking = false;
+    }
+  };
+  setInterval(() => {
+    if (document.visibilityState === "visible") markLayers();
+  }, 500);
+
   // `document`, not its <html>: WebView2 runs this before there is one
   let queued = false;
   new MutationObserver(() => {
@@ -5096,6 +5181,9 @@
       if (stored?.rev > state.rev) window.__ligma3d.set(stored);
     } catch {}
   };
-  addEventListener("storage", (event) => event.key === KEY && sync());
+  addEventListener("storage", (event) => {
+    if (event.key === KEY) sync();
+    if (event.key === COPIED) edit?.syncPaste?.();
+  });
   document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && sync());
 })();
