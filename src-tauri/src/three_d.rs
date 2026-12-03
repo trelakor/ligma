@@ -4,8 +4,9 @@
 //! On by default
 //!
 //! Figma can't draw models, so the page draws them itself with WebGL 2 and
-//! puts the picture in the layer's image fill, twice the layer's size up
-//! to the 4096 pixels Figma keeps. The model and the files it names (a
+//! puts the picture in the layer's image fill, 1 to 4 times the layer's
+//! size as the panel's Resolution says (2 by default), up to the 4096
+//! pixels Figma keeps. The model and the files it names (a
 //! glTF's .bin and textures, an OBJ's .mtl and textures) are kept on the
 //! layer, gzipped in shared plugin data `ligma`/`3d-model-<n>`, with what
 //! the picture was made with in `ligma`/`3d`, so anyone with Ligma can edit

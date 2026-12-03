@@ -624,7 +624,7 @@
   // With `fit`, scaling grows or shrinks the layer rather than cropping the
   // model; `fitScale` is the scale the layer's size was last set for.
   // `texture` names an image picked for the model, kept with it
-  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fit: true, fitScale: 100, fov: 40, light: 100, lightColor: "#ffffff", azimuth: -40, elevation: 35, ambient: 35, ambientColor: "#ffffff", specular: 40, shininess: 50, texture: "" };
+  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fit: true, fitScale: 100, fov: 40, light: 100, lightColor: "#ffffff", azimuth: -40, elevation: 35, ambient: 35, ambientColor: "#ffffff", specular: 40, shininess: 50, texture: "", resolution: 2 };
   const settingsOf = (node) => {
     try {
       const saved = JSON.parse(node.getSharedPluginData(PLUGIN, SETTINGS) || "null");
@@ -999,10 +999,11 @@
     return { draw, png, forget };
   })();
 
-  // The image's size for a layer: twice the layer's, as Figma keeps images
-  // no more than 4096 pixels across
-  const imageSize = (width, height) => {
-    const scale = Math.min(2, 4096 / Math.max(width, height, 1));
+  // The image's size for a layer: `resolution` times the layer's, as
+  // Figma keeps images no more than 4096 pixels across
+  const RESOLUTIONS = [1, 2, 3, 4];
+  const imageSize = (width, height, resolution = DEFAULTS.resolution) => {
+    const scale = Math.min(clamp(Math.round(resolution) || DEFAULTS.resolution, 1, 4), 4096 / Math.max(width, height, 1));
     return [Math.max(1, Math.round(width * scale)), Math.max(1, Math.round(height * scale))];
   };
 
@@ -1120,6 +1121,8 @@
     { section: "Material" },
     { key: "specular", label: "Specular", min: 0, max: 100, unit: "%" },
     { key: "shininess", label: "Shininess", min: 0, max: 100, unit: "%" },
+    { section: "Render" },
+    { key: "resolution", label: "Resolution", choices: RESOLUTIONS },
   ];
   const wrapAngle = (value) => ((((value + 180) % 360) + 360) % 360) - 180;
 
@@ -1239,7 +1242,7 @@
       const grow = fitGrowth(settings);
       const [width, height] = [clamp(node.width * grow, 1, 100000), clamp(node.height * grow, 1, 100000)];
       if (settings.fit) settings.fitScale = settings.scale;
-      const png = await renderer.png(current.scene, settings, ...imageSize(width, height));
+      const png = await renderer.png(current.scene, settings, ...imageSize(width, height, settings.resolution));
       if (!png || node.removed) return;
       const hash = figma.createImage(png).hash;
       if (width !== node.width || height !== node.height) {
@@ -1273,6 +1276,7 @@
       finished();
       if (!current.dirty && !current.again) showImage(current);
       hideOverlay(current, 1200);
+      if (current === edit) syncControls();
       if (current.again) {
         current.again = false;
         commit(current);
@@ -1551,6 +1555,28 @@
         heading.textContent = control.section;
         continue;
       }
+      if (control.choices) {
+        const row = controls.appendChild(document.createElement("div"));
+        row.className = "row choices";
+        const label = row.appendChild(document.createElement("span"));
+        label.className = "label";
+        label.textContent = control.label;
+        const group = row.appendChild(document.createElement("div"));
+        group.className = "segments";
+        group.setAttribute("role", "radiogroup");
+        group.setAttribute("aria-label", control.label);
+        const buttons = control.choices.map((choice) => {
+          const button = group.appendChild(Object.assign(document.createElement("button"), { type: "button", textContent: `${choice}×` }));
+          button.setAttribute("role", "radio");
+          button.title = `${choice} times the layer's size`;
+          button.addEventListener("click", () => change({ [control.key]: choice }));
+          return button;
+        });
+        const readout = row.appendChild(document.createElement("span"));
+        readout.className = "readout";
+        current.fields.push({ control, buttons, readout });
+        continue;
+      }
       if (control.toggle) {
         const row = controls.appendChild(document.createElement("label"));
         row.className = "row toggle";
@@ -1625,8 +1651,8 @@
     const reset = foot.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "text", textContent: "Reset" }));
     // Everything but the texture and how scaling frames the model
     reset.addEventListener("click", () => {
-      const { fit, fitScale, texture } = current.settings;
-      change({ ...DEFAULTS, fit, fitScale, texture });
+      const { fit, fitScale, texture, resolution } = current.settings;
+      change({ ...DEFAULTS, fit, fitScale, texture, resolution });
     });
 
     // Keys typed here stay out of Figma's shortcuts, but Escape closes
@@ -1689,8 +1715,18 @@
     if (!edit) return;
     placeLamp(edit);
     edit.syncTexture?.();
-    for (const { control, range, number, swatch, box } of edit.fields) {
+    for (const { control, range, number, swatch, box, buttons, readout } of edit.fields) {
       const value = edit.settings[control.key];
+      if (buttons) {
+        buttons.forEach((button, i) => button.setAttribute("aria-checked", String(control.choices[i] === value)));
+        // The image's size, with the layer as it'll be once it takes the scale
+        try {
+          const grow = fitGrowth(edit.settings);
+          const [width, height] = imageSize(edit.node.width * grow, edit.node.height * grow, value);
+          readout.textContent = `${width} × ${height} px`;
+        } catch {}
+        continue;
+      }
       if (box) {
         box.checked = !!value;
         continue;
@@ -1880,6 +1916,12 @@
       border: 2px solid #fff; box-shadow: 0 0 0 1px rgb(0 0 0 / 0.5), 0 0 10px 2px rgb(255 220 120 / 0.6);
     }
     [${ROOT}="panel"] .lamp.behind { opacity: 0.45; border-style: dashed; box-shadow: 0 0 0 1px rgb(0 0 0 / 0.5); }
+    [${ROOT}="panel"] .row.choices { grid-template-columns: 76px auto; justify-content: start; height: auto; min-height: 28px; row-gap: 2px; }
+    [${ROOT}="panel"] .segments { display: flex; gap: 2px; padding: 2px; border-radius: 5px; background: var(--color-bg-secondary, #383838); }
+    [${ROOT}="panel"] .segments button { min-width: 28px; height: 20px; padding: 0 4px; border: 0; border-radius: 4px; background: none; color: var(--color-text-secondary, #b3b3b3); font: inherit; }
+    [${ROOT}="panel"] .segments button:hover { color: var(--color-text, #fff); }
+    [${ROOT}="panel"] .segments button[aria-checked="true"] { background: var(--color-bg, #2c2c2c); color: var(--color-text, #fff); box-shadow: 0 0 0 1px var(--color-border, #444); }
+    [${ROOT}="panel"] .readout { grid-column: 2; color: var(--color-text-tertiary, #8a8a8a); white-space: nowrap; }
     [${ROOT}="panel"] .row.toggle { display: flex; gap: 8px; color: var(--color-text-secondary, #b3b3b3); cursor: pointer; }
     [${ROOT}="panel"] .row.toggle input { margin: 0; accent-color: var(--color-bg-brand, #0d99ff); }
     [${ROOT}="panel"] .preview {
@@ -1888,7 +1930,7 @@
     }
     [${ROOT}="panel"] .preview:active { cursor: grabbing; }
     [${ROOT}="panel"] .hint { padding: 0 16px 4px; color: var(--color-text-tertiary, #8a8a8a); }
-    [${ROOT}="panel"] .controls { overflow-y: auto; padding: 0 16px 8px; }
+    [${ROOT}="panel"] .controls { overflow-x: hidden; overflow-y: auto; padding: 0 16px 8px; }
     [${ROOT}="panel"] .section { padding: 12px 0 4px; font-weight: 550; }
     [${ROOT}="panel"] .row { display: grid; grid-template-columns: 76px 1fr 48px 20px; align-items: center; gap: 6px; height: 28px; }
     [${ROOT}="panel"] .row.plain { grid-template-columns: 76px 1fr 48px 0; }
