@@ -716,7 +716,7 @@
     elevation: Number.isFinite(value.elevation) ? clamp(value.elevation, -90, 90) : 35,
     position: Array.isArray(value.position) && value.position.length === 3 && value.position.every(Number.isFinite) ? value.position.map((each) => clamp(each, -20, 20)) : [...KEY_LIGHT.position],
   });
-  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fit: true, fitScale: 100, fov: 40, alpha: "cutout", lights: [KEY_LIGHT], ambient: 35, ambientColor: "#ffffff", rim: 0, rimWidth: 50, rimColor: "#ffffff", quality: "standard", specular: 40, shininess: 50, textures: {}, resolution: 2 };
+  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fit: true, fitScale: 100, fov: 40, alpha: "cutout", lights: [KEY_LIGHT], ambient: 35, ambientColor: "#ffffff", rim: 0, rimWidth: 50, rimColor: "#ffffff", glow: 0, glowSize: 40, quality: "standard", softness: 35, specular: 40, shininess: 50, textures: {}, resolution: 2 };
   const settingsOf = (node) => {
     try {
       const saved = JSON.parse(node.getSharedPluginData(PLUGIN, SETTINGS) || "null");
@@ -812,9 +812,12 @@
   // light a little brighter from above, a rim light round the edges, and
   // with the enhanced renderer, ambient occlusion in the creases
   const MAX_LIGHTS = 8;
-  const SHADOW_TAPS = [[-0.94, -0.4], [0.95, -0.77], [-0.09, -0.93], [0.34, 0.29], [-0.92, 0.46], [-0.3, 0.92], [0.74, 0.66], [0.2, -0.5], [-0.52, -0.06], [0.54, -0.2], [0.03, 0.55], [-0.6, -0.74]];
+  // Points spread evenly over a disc, turned a different way at each pixel,
+  // for soft shadows without bands
+  const DISK = [[-0.613, 0.617], [0.17, -0.04], [-0.299, -0.792], [0.646, 0.494], [-0.651, -0.212], [0.421, 0.028], [0.193, 0.966], [-0.193, 0.317], [0.791, -0.597], [-0.947, 0.14], [0.304, -0.428], [-0.033, -0.33], [0.94, 0.18], [-0.48, 0.21], [0.08, 0.56], [-0.11, -0.97]];
   const FRAGMENT = `#version 300 es
     precision highp float;
+    precision highp sampler2D;
     precision highp sampler2DShadow;
     in vec3 vPosition;
     in vec3 vNormal;
@@ -834,8 +837,12 @@
     uniform float lightSize[${MAX_LIGHTS}];
     uniform mat4 lightMatrix[${MAX_LIGHTS}];
     uniform float lightShadow[${MAX_LIGHTS}];
-    ${Array.from({ length: MAX_LIGHTS }, (_, i) => `uniform sampler2DShadow shadow${i};`).join("\n    ")}
-    uniform float shadowSize;
+    uniform vec4 lightTile[${MAX_LIGHTS}];
+    uniform vec4 lightClip[${MAX_LIGHTS}];
+    uniform float lightBias[${MAX_LIGHTS}];
+    uniform sampler2DShadow shadowAtlas;
+    uniform sampler2D shadowDepth;
+    uniform float shadowTexel;
     uniform vec3 ambientColor;
     uniform vec3 rimColor;
     uniform float rimWidth;
@@ -849,21 +856,58 @@
     uniform vec3 kernel[16];
     uniform float aoRadius;
     out vec4 outColor;
-    const vec2 TAPS[12] = vec2[12](${SHADOW_TAPS.map(([x, y]) => `vec2(${x}, ${y})`).join(", ")});
-    float shadowTap(int i, vec3 at) {
-      ${Array.from({ length: MAX_LIGHTS }, (_, i) => `if (i == ${i}) return texture(shadow${i}, at);`).join("\n      ")}
-      return 1.0;
+    const vec2 DISK[16] = vec2[16](${DISK.map(([x, y]) => `vec2(${x}, ${y})`).join(", ")});
+    // Light i's shadow map is a tile of one atlas. lightClip is its near
+    // and far, whether it's a point's, and how much its shadow spreads
+    float lightDepth(int i, float d) {
+      vec4 k = lightClip[i];
+      if (k.z < 0.5) return k.x + d * (k.y - k.x);
+      float z = d * 2.0 - 1.0;
+      return 2.0 * k.x * k.y / (k.y + k.x - z * (k.y - k.x));
     }
-    // How much of light i reaches here, softer the larger it is
-    float shadowOf(int i, vec3 n) {
-      vec4 at = lightMatrix[i] * vec4(vPosition + n * 0.006, 1.0);
+    vec2 inTile(int i, vec2 uv) {
+      return lightTile[i].xy + clamp(uv, vec2(shadowTexel), vec2(1.0 - shadowTexel)) * lightTile[i].zw;
+    }
+    // How much of light i reaches here. Sharp where the shadow meets what
+    // casts it and softer further off, more so the larger the light, as
+    // real shadows are: what's in the way is found first, then the shadow
+    // map's read over as wide as that makes the shadow's edge
+    float shadowOf(int i, vec3 n, vec3 l) {
+      float facing = clamp(dot(n, l), 0.0, 1.0);
+      vec4 at = lightMatrix[i] * vec4(vPosition + n * lightBias[i] * (1.0 + 2.5 * (1.0 - facing)), 1.0);
       vec3 c = at.xyz / at.w * 0.5 + 0.5;
       if (c.x < 0.0 || c.x > 1.0 || c.y < 0.0 || c.y > 1.0 || c.z > 1.0) return 1.0;
-      c.z -= 0.0015;
-      float spread = (1.5 + lightSize[i] * 28.0) / shadowSize;
-      float sum = 0.0;
-      for (int k = 0; k < 12; k++) sum += shadowTap(i, vec3(c.xy + TAPS[k] * spread, c.z));
-      return sum / 12.0;
+      c.z -= 0.0004;
+      bool point = lightClip[i].z > 0.5;
+      float near = lightClip[i].x;
+      float spread = lightClip[i].w;
+      float here = lightDepth(i, c.z);
+      float turn = 6.2831853 * fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+      mat2 spin = mat2(cos(turn), sin(turn), -sin(turn), cos(turn));
+      float widest = point ? (here - near) / (near * here) * spread : (here - near) * spread;
+      float search = clamp(widest, 2.0 * shadowTexel, 0.2);
+      float blockers = 0.0;
+      float count = 0.0;
+      for (int k = 0; k < 16; k++) {
+        float d = texture(shadowDepth, inTile(i, c.xy + spin * DISK[k] * search)).r;
+        if (d < c.z) {
+          blockers += lightDepth(i, d);
+          count += 1.0;
+        }
+      }
+      if (count < 0.5) return 1.0;
+      float blocker = blockers / count;
+      float edge = point ? (here - blocker) / (blocker * here) * spread : (here - blocker) * spread;
+      float radius = clamp(edge, 1.5 * shadowTexel, 0.2);
+      // Twice over, the second set turned an eighth and drawn in, so wide
+      // edges come out smooth rather than grainy
+      float lit = 0.0;
+      mat2 twist = spin * mat2(0.7071, 0.7071, -0.7071, 0.7071) * 0.62;
+      for (int k = 0; k < 16; k++) {
+        lit += texture(shadowAtlas, vec3(inTile(i, c.xy + spin * DISK[k] * radius), c.z));
+        lit += texture(shadowAtlas, vec3(inTile(i, c.xy + twist * DISK[k] * radius), c.z));
+      }
+      return lit / 32.0;
     }
     float viewDepth(vec2 uv) {
       float z = texture(depthMap, uv).r * 2.0 - 1.0;
@@ -934,7 +978,7 @@
         float diffuse = max((facing + wrap) / (1.0 + wrap), 0.0);
         float power = mix(4.0, 512.0, shininess * gloss * gloss) / (1.0 + lightSize[i] * 24.0);
         float highlight = facing > 0.0 ? pow(max(dot(n, normalize(l + v)), 0.0), power) * specular * (0.15 + 0.85 * gloss) : 0.0;
-        float shade = enhanced && lightShadow[i] > 0.5 ? shadowOf(i, n) : 1.0;
+        float shade = enhanced && lightShadow[i] > 0.5 && facing + wrap > 0.0 ? shadowOf(i, n, l) : 1.0;
         vec3 c = lightCol[i] * falloff * shade;
         lit += c * diffuse;
         shine += c * highlight;
@@ -959,6 +1003,76 @@
   const DEPTH_FRAGMENT = `#version 300 es
     precision mediump float;
     void main() {}`;
+  // After the model's drawn: a triangle over the whole frame, for the glow
+  // and for the image read back
+  const POST_VERTEX = `#version 300 es
+    out vec2 uv;
+    void main() {
+      vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+      uv = p;
+      gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+    }`;
+  // Half the size, a 4 × 4 box each, keeping only what's bright the first
+  // time
+  const DOWN_FRAGMENT = `#version 300 es
+    precision highp float;
+    in vec2 uv;
+    uniform sampler2D source;
+    uniform vec2 texel;
+    uniform float threshold;
+    out vec4 outColor;
+    void main() {
+      vec4 c = 0.25 * (texture(source, uv - texel) + texture(source, uv + texel) + texture(source, uv + vec2(texel.x, -texel.y)) + texture(source, uv + vec2(-texel.x, texel.y)));
+      if (threshold >= 0.0) {
+        vec3 straight = c.rgb / max(c.a, 1e-4);
+        c *= smoothstep(threshold, threshold + 0.25, max(straight.r, max(straight.g, straight.b)));
+      }
+      outColor = c;
+    }`;
+  // Twice the size, spread by a tent, added to the level above
+  const UP_FRAGMENT = `#version 300 es
+    precision highp float;
+    in vec2 uv;
+    uniform sampler2D source;
+    uniform vec2 texel;
+    out vec4 outColor;
+    void main() {
+      vec4 c = texture(source, uv) * 4.0;
+      c += (texture(source, uv + vec2(texel.x, 0.0)) + texture(source, uv - vec2(texel.x, 0.0)) + texture(source, uv + vec2(0.0, texel.y)) + texture(source, uv - vec2(0.0, texel.y))) * 2.0;
+      c += texture(source, uv + texel) + texture(source, uv - texel) + texture(source, uv + vec2(texel.x, -texel.y)) + texture(source, uv + vec2(-texel.x, texel.y));
+      outColor = c / 16.0;
+    }`;
+  // The image as it's read back: each pixel the mean of the factor ×
+  // factor drawn for it, with the glow, top row first and straight, as
+  // ImageData takes them, so nothing's left to do to it after
+  const COMPOSITE_FRAGMENT = `#version 300 es
+    precision highp float;
+    uniform sampler2D scene;
+    uniform sampler2D bloom;
+    uniform int factor;
+    uniform float glow;
+    uniform vec2 outSize;
+    out vec4 outColor;
+    void main() {
+      ivec2 o = ivec2(gl_FragCoord.xy);
+      int top = int(outSize.y) - 1 - o.y;
+      int tall = textureSize(scene, 0).y;
+      vec4 sum = vec4(0.0);
+      for (int dy = 0; dy < 4; dy++) {
+        if (dy >= factor) break;
+        for (int dx = 0; dx < 4; dx++) {
+          if (dx >= factor) break;
+          sum += texelFetch(scene, ivec2(o.x * factor + dx, tall - 1 - (top * factor + dy)), 0);
+        }
+      }
+      sum /= float(factor * factor);
+      if (glow > 0.0) {
+        vec2 at = vec2((float(o.x) + 0.5) / outSize.x, 1.0 - (float(top) + 0.5) / outSize.y);
+        sum = min(sum + texture(bloom, at) * glow, vec4(1.0));
+        sum.rgb = min(sum.rgb, vec3(sum.a));
+      }
+      outColor = sum.a > 0.0 ? vec4(sum.rgb / sum.a, sum.a) : vec4(0.0);
+    }`;
 
   // How large the model is drawn in its layer, 1 filling it. With `fit`,
   // the layer's resized to the scale instead, once the image's made
@@ -1017,11 +1131,17 @@
     let depthProgram = null;
     let depthAt = null;
     let at = null;
-    // Shadow maps by light, the depth drawn for ambient occlusion, and the
-    // textures bound in their place when they're not used
-    let shadows = [];
+    // The lights' shadow maps, tiles of one atlas read through two samplers,
+    // one comparing for the shadow and one as it is to find what casts it;
+    // the depth drawn for ambient occlusion; the textures bound in their
+    // place when they're not used; and the glow's and the read back image's
+    // programs
+    let atlas = null;
+    let samplers = null;
     let prepass = null;
     let blank = null;
+    let post = null;
+    let empty = null;
     let gpu = new WeakMap();
     const uploaded = new Set();
 
@@ -1038,9 +1158,9 @@
         gl.compileShader(each);
         return each;
       };
-      const link = (fragment) => {
+      const link = (fragment, vertex = VERTEX) => {
         const made = gl.createProgram();
-        gl.attachShader(made, shader(gl.VERTEX_SHADER, VERTEX));
+        gl.attachShader(made, shader(gl.VERTEX_SHADER, vertex));
         gl.attachShader(made, shader(gl.FRAGMENT_SHADER, fragment));
         gl.bindAttribLocation(made, 0, "position");
         gl.bindAttribLocation(made, 1, "normal");
@@ -1060,27 +1180,61 @@
       };
       const main = link(FRAGMENT);
       const depth = link(DEPTH_FRAGMENT);
-      if (!main || !depth) {
+      const down = link(DOWN_FRAGMENT, POST_VERTEX);
+      const up = link(UP_FRAGMENT, POST_VERTEX);
+      const composite = link(COMPOSITE_FRAGMENT, POST_VERTEX);
+      if (!main || !depth || !down || !up || !composite) {
         gl = null;
         return false;
       }
       [program, at] = main;
       [depthProgram, depthAt] = depth;
-      shadows = [];
+      post = { down, up, composite };
+      atlas = null;
       prepass = null;
-      // Samplers of different kinds can't share a unit, so each has its own
+      target = null;
+      output = null;
+      levels = [];
+      gl.activeTexture(gl.TEXTURE0);
+      // Samplers of different kinds can't share a unit, so each has its own:
+      // 0 the model's texture, 1 and 2 the shadow atlas, 3 the camera's depth
       gl.useProgram(program);
       gl.uniform1i(at.map, 0);
-      for (let i = 0; i < MAX_LIGHTS; i++) gl.uniform1i(at[`shadow${i}`], i + 1);
-      gl.uniform1i(at.depthMap, MAX_LIGHTS + 1);
+      gl.uniform1i(at.shadowAtlas, 1);
+      gl.uniform1i(at.shadowDepth, 2);
+      gl.uniform1i(at.depthMap, 3);
       gl.uniform3fv(at.kernel, KERNEL);
-      blank = { shadow: depthTexture(1, true), depth: depthTexture(1, false) };
+      const sampler = (filter, compare) => {
+        const made = gl.createSampler();
+        gl.samplerParameteri(made, gl.TEXTURE_MIN_FILTER, filter);
+        gl.samplerParameteri(made, gl.TEXTURE_MAG_FILTER, filter);
+        gl.samplerParameteri(made, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.samplerParameteri(made, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        if (compare) {
+          gl.samplerParameteri(made, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE);
+          gl.samplerParameteri(made, gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL);
+        }
+        return made;
+      };
+      samplers = { compare: sampler(gl.LINEAR, true), raw: sampler(gl.NEAREST, false) };
+      gl.bindSampler(1, samplers.compare);
+      gl.bindSampler(2, samplers.raw);
+      for (const [made] of [down, up]) {
+        gl.useProgram(made);
+        gl.uniform1i(gl.getUniformLocation(made, "source"), 0);
+      }
+      gl.useProgram(composite[0]);
+      gl.uniform1i(composite[1].scene, 0);
+      gl.uniform1i(composite[1].bloom, 4);
+      empty = gl.createVertexArray();
+      blank = { shadow: depthTexture(1, false), depth: depthTexture(1, false) };
       return true;
     };
 
     // A depth texture `size` pixels square, compared for shadows or read as
     // it is
     const depthTexture = (size, compare) => {
+      gl.activeTexture(gl.TEXTURE0);
       const texture = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D, texture);
       gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, size, Array.isArray(size) ? size[1] : size);
@@ -1096,6 +1250,7 @@
     };
     // A framebuffer drawing depth into a new texture
     const depthTarget = (width, height, compare) => {
+      gl.activeTexture(gl.TEXTURE0);
       const texture = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D, texture);
       gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, width, height);
@@ -1121,10 +1276,15 @@
       gl.deleteFramebuffer(target.framebuffer);
     };
     // Draws the model's depth with `projection`, from view space
-    const drawDepth = (parts, target, projection, model, distance, turn) => {
+    // `rect`, the part of it drawn in, all of it without
+    const drawDepth = (parts, target, projection, model, distance, turn, rect = [0, 0, target.width, target.height]) => {
       gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
-      gl.viewport(0, 0, target.width, target.height);
+      gl.viewport(...rect);
+      gl.enable(gl.SCISSOR_TEST);
+      gl.scissor(...rect);
+      gl.depthMask(true);
       gl.clear(gl.DEPTH_BUFFER_BIT);
+      gl.disable(gl.SCISSOR_TEST);
       gl.useProgram(depthProgram);
       gl.uniformMatrix4fv(depthAt.model, false, model);
       gl.uniformMatrix4fv(depthAt.projection, false, projection);
@@ -1187,6 +1347,7 @@
     };
     const makeTexture = (source) => {
       source = bleed(source);
+      gl.activeTexture(gl.TEXTURE0);
       const texture = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D, texture);
       gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
@@ -1264,39 +1425,130 @@
       uploaded.delete(scene);
     };
 
-    // Drawn into framebuffers of Ligma's own, multisampled then resolved,
-    // and read back, as some GPUs give the page's canvas no alpha and its
-    // empty pixels come out black
+    // Drawn into framebuffers of Ligma's own, multisampled, resolved into a
+    // texture, glowed and averaged down on the GPU, and read back, as some
+    // GPUs give the page's canvas no alpha and its empty pixels come out
+    // black
     let target = null;
+    let output = null;
+    let levels = [];
+    const colorTarget = (width, height) => {
+      gl.activeTexture(gl.TEXTURE0);
+      const texture = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, width, height);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      const framebuffer = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      return { gl, texture, framebuffer, width, height };
+    };
+    const freeColorTarget = (each) => {
+      if (each?.gl !== gl) return;
+      gl.deleteTexture(each.texture);
+      gl.deleteFramebuffer(each.framebuffer);
+    };
     const dropTarget = () => {
       if (target?.gl === gl) {
-        for (const buffer of [target.color, target.depth, target.resolved]) gl.deleteRenderbuffer(buffer);
-        for (const buffer of [target.drawn, target.read]) gl.deleteFramebuffer(buffer);
+        for (const buffer of [target.color, target.depth]) gl.deleteRenderbuffer(buffer);
+        gl.deleteFramebuffer(target.drawn);
+        freeColorTarget(target.scene);
       }
       target = null;
+      for (const level of levels) freeColorTarget(level);
+      levels = [];
     };
     const targetFor = (width, height) => {
       if (target?.gl === gl && target.width === width && target.height === height) return target;
       dropTarget();
       const samples = Math.min(4, gl.getParameter(gl.MAX_SAMPLES));
-      const storage = (format, multisampled) => {
+      const storage = (format) => {
         const buffer = gl.createRenderbuffer();
         gl.bindRenderbuffer(gl.RENDERBUFFER, buffer);
-        if (multisampled) gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, format, width, height);
-        else gl.renderbufferStorage(gl.RENDERBUFFER, format, width, height);
+        gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, format, width, height);
         return buffer;
       };
-      const [color, depth, resolved] = [storage(gl.RGBA8, true), storage(gl.DEPTH_COMPONENT24, true), storage(gl.RGBA8, false)];
+      const [color, depth] = [storage(gl.RGBA8), storage(gl.DEPTH_COMPONENT24)];
       const drawn = gl.createFramebuffer();
       gl.bindFramebuffer(gl.FRAMEBUFFER, drawn);
       gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, color);
       gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
-      const read = gl.createFramebuffer();
-      gl.bindFramebuffer(gl.FRAMEBUFFER, read);
-      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, resolved);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      target = { gl, width, height, color, depth, resolved, drawn, read };
+      target = { gl, width, height, color, depth, drawn, scene: colorTarget(width, height) };
       return target;
+    };
+    const outputFor = (width, height) => {
+      if (output?.gl === gl && output.width === width && output.height === height) return output;
+      freeColorTarget(output);
+      output = colorTarget(width, height);
+      return output;
+    };
+
+    // The glow: what's bright, halved again and again, then each level
+    // spread and added back up into the largest, so it reaches as far as
+    // the smallest. Returns the texture, or null without
+    const drawGlow = (scene, count) => {
+      const sizes = [];
+      let [w, h] = [scene.width, scene.height];
+      while (sizes.length < count && w > 2 && h > 2) {
+        [w, h] = [Math.max(1, w >> 1), Math.max(1, h >> 1)];
+        sizes.push([w, h]);
+      }
+      if (!sizes.length) return null;
+      if (levels.length !== sizes.length || levels.some((level, i) => level.width !== sizes[i][0] || level.height !== sizes[i][1])) {
+        for (const level of levels) freeColorTarget(level);
+        levels = sizes.map(([width, height]) => colorTarget(width, height));
+      }
+      gl.disable(gl.DEPTH_TEST);
+      gl.disable(gl.CULL_FACE);
+      gl.disable(gl.BLEND);
+      gl.bindVertexArray(empty);
+      gl.activeTexture(gl.TEXTURE0);
+      const [down, downAt] = post.down;
+      gl.useProgram(down);
+      let source = scene;
+      levels.forEach((level, i) => {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, level.framebuffer);
+        gl.viewport(0, 0, level.width, level.height);
+        gl.bindTexture(gl.TEXTURE_2D, source.texture);
+        gl.uniform2f(downAt.texel, 1 / source.width, 1 / source.height);
+        gl.uniform1f(downAt.threshold, i === 0 ? 0.72 : -1);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        source = level;
+      });
+      const [up, upAt] = post.up;
+      gl.useProgram(up);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE);
+      for (let i = levels.length - 1; i > 0; i--) {
+        const [into, from] = [levels[i - 1], levels[i]];
+        gl.bindFramebuffer(gl.FRAMEBUFFER, into.framebuffer);
+        gl.viewport(0, 0, into.width, into.height);
+        gl.bindTexture(gl.TEXTURE_2D, from.texture);
+        gl.uniform2f(upAt.texel, 1 / from.width, 1 / from.height);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+      }
+      gl.disable(gl.BLEND);
+      gl.bindVertexArray(null);
+      return levels[0];
+    };
+
+    // The shadow atlas, a tile a light, `tile` pixels square. Kept as long
+    // as the model and lights cast the same shadows, so a color or a
+    // strength changing doesn't draw them again
+    const atlasFor = (count, tile) => {
+      const columns = Math.min(count, 4);
+      const rows = Math.ceil(count / 4);
+      const largest = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+      tile = Math.min(tile, Math.floor(largest / columns), Math.floor(largest / rows));
+      if (atlas?.gl === gl && atlas.columns === columns && atlas.rows === rows && atlas.tile === tile) return atlas;
+      if (atlas?.gl === gl) freeDepthTarget(atlas);
+      atlas = { ...depthTarget(columns * tile, rows * tile, false), gl, columns, rows, tile, key: "" };
+      return atlas;
     };
 
     // Draws `scene` as `settings` say, `width` by `height` pixels, and
@@ -1308,24 +1560,17 @@
       if (!start()) return null;
       width = Math.max(1, Math.round(width));
       height = Math.max(1, Math.round(height));
-      const limit = Math.min(8192, gl.getParameter(gl.MAX_RENDERBUFFER_SIZE));
-      let factor = Math.max(1, Math.min(supersample, Math.floor(limit / Math.max(width, height))));
+      const limit = Math.min(8192, gl.getParameter(gl.MAX_RENDERBUFFER_SIZE), gl.getParameter(gl.MAX_TEXTURE_SIZE));
+      let factor = Math.max(1, Math.min(supersample, 4, Math.floor(limit / Math.max(width, height))));
       let frame = targetFor(width * factor, height * factor);
       gl.bindFramebuffer(gl.FRAMEBUFFER, frame.drawn);
       if (factor > 1 && (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE || gl.getError() === gl.OUT_OF_MEMORY)) {
         factor = 1;
         frame = targetFor(width, height);
       }
-      const { drawn, read } = frame;
+      const { drawn } = frame;
       const [inner, innerHeight] = [width * factor, height * factor];
-      gl.bindFramebuffer(gl.FRAMEBUFFER, drawn);
-      gl.viewport(0, 0, inner, innerHeight);
-      gl.clearColor(0, 0, 0, 0);
-      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-      gl.useProgram(program);
-      gl.enable(gl.DEPTH_TEST);
-      gl.enable(gl.BLEND);
-      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      gl.activeTexture(gl.TEXTURE0);
 
       const aspect = width / height;
       const fov = (clamp(settings.fov, 5, 120) * Math.PI) / 180;
@@ -1338,13 +1583,9 @@
       const fit = multiply(scaling(1 / scene.radius), translation(-scene.center[0], -scene.center[1], -scene.center[2]));
       const model = multiply(scaling(size), multiply(turn, fit));
       const near = Math.max(0.01, distance - size * 1.2);
-      gl.uniformMatrix4fv(at.model, false, model);
-      gl.uniformMatrix4fv(at.projection, false, perspective(fov, aspect, Math.min(near, distance * 0.5), distance + size * 1.2 + 1));
-      gl.uniformMatrix3fv(at.turn, false, new Float32Array([turn[0], turn[1], turn[2], turn[4], turn[5], turn[6], turn[8], turn[9], turn[10]]));
-      gl.uniform1f(at.distance, distance);
-      const projection = perspective(fov, aspect, Math.min(near, distance * 0.5), distance + size * 1.2 + 1);
       const clipNear = Math.min(near, distance * 0.5);
       const clipFar = distance + size * 1.2 + 1;
+      const projection = perspective(fov, aspect, clipNear, clipFar);
       const turn3 = new Float32Array([turn[0], turn[1], turn[2], turn[4], turn[5], turn[6], turn[8], turn[9], turn[10]]);
       const entry = upload(scene);
       const { parts } = entry;
@@ -1359,42 +1600,57 @@
       const sizes = new Float32Array(MAX_LIGHTS);
       const matrices = new Float32Array(MAX_LIGHTS * 16);
       const shadowed = new Float32Array(MAX_LIGHTS);
+      const tiles = new Float32Array(MAX_LIGHTS * 4);
+      const clips = new Float32Array(MAX_LIGHTS * 4);
+      const biases = new Float32Array(MAX_LIGHTS);
       const reach = size * 1.05;
-      const shadowSize = supersample > 1 ? 2048 : 1024;
+      const soft = clamp(settings.softness ?? DEFAULTS.softness, 0, 100) / 100;
+      // Each light's view for its shadow map, set out before drawing any
+      const casts = [];
       lights.forEach((light, i) => {
         const color = hexToLinear(light.color).map((value) => (value * light.intensity) / 100);
         colors.set(color, i * 3);
-        sizes[i] = clamp(light.size, 0, 100) / 100;
-        let eye;
-        let lightProjection;
+        const lightSize = clamp(light.size, 0, 100) / 100;
+        sizes[i] = lightSize;
         if (light.type === "point") {
           const at3 = [middle[0] + light.position[0], middle[1] + light.position[1], middle[2] + light.position[2]];
           vectors.set([...at3, 1], i * 4);
           const far = Math.hypot(...light.position);
           if (enhanced && far > reach * 1.02) {
-            eye = at3;
             const spread = Math.min(2.9, 2 * Math.asin(Math.min(1, reach / far)) * 1.15);
-            lightProjection = perspective(spread, 1, Math.max(0.01, far - reach * 1.1), far + reach * 1.1);
+            const [lightNear, lightFar] = [Math.max(0.01, far - reach * 1.1), far + reach * 1.1];
+            // How wide the bulb is, in model sizes
+            const radius = (0.02 + lightSize * 0.6 + soft * 0.3) * size;
+            const half = Math.tan(spread / 2);
+            casts.push({ i, eye: at3, projection: perspective(spread, 1, lightNear, lightFar), clip: [lightNear, lightFar, 1, radius / (2 * half)], texel: (2 * far * half) });
           }
         } else {
           const direction = sunDirection(light);
           vectors.set([...direction, 0], i * 4);
           if (enhanced) {
-            eye = middle.map((value, axis) => value + direction[axis] * reach * 3);
-            lightProjection = orthographic(reach, reach * 1.8, reach * 4.2);
+            // How wide the sun looks, as the tangent of its angle
+            const angle = 0.01 + lightSize * 0.35 + soft * 0.22;
+            casts.push({ i, eye: middle.map((value, axis) => value + direction[axis] * reach * 3), projection: orthographic(reach, reach * 1.8, reach * 4.2), clip: [reach * 1.8, reach * 4.2, 0, angle / (2 * reach)], texel: 2 * reach });
           }
         }
-        if (!eye) return;
-        shadows[i] ??= depthTarget(shadowSize, shadowSize, true);
-        if (shadows[i].width !== shadowSize) {
-          freeDepthTarget(shadows[i]);
-          shadows[i] = depthTarget(shadowSize, shadowSize, true);
-        }
-        const matrix = multiply(lightProjection, lookAt(eye, middle, [0, 1, 0]));
-        drawDepth(parts, shadows[i], matrix, model, distance, turn3);
-        matrices.set(matrix, i * 16);
-        shadowed[i] = 1;
       });
+      if (casts.length) {
+        const sheet = atlasFor(casts.length, supersample > 1 ? 2048 : 1024);
+        const key = JSON.stringify([Array.from(model, (value) => +value.toFixed(5)), +distance.toFixed(5), casts.map(({ eye, projection: p }) => [eye.map((value) => +value.toFixed(5)), Array.from(p, (value) => +value.toFixed(5))])]);
+        const fresh = sheet.key !== key || sheet.scene !== scene;
+        casts.forEach(({ i, eye, projection: lightProjection, clip, texel }, k) => {
+          const [column, row] = [k % sheet.columns, Math.floor(k / sheet.columns)];
+          const matrix = multiply(lightProjection, lookAt(eye, middle, [0, 1, 0]));
+          if (fresh) drawDepth(parts, sheet, matrix, model, distance, turn3, [column * sheet.tile, row * sheet.tile, sheet.tile, sheet.tile]);
+          matrices.set(matrix, i * 16);
+          tiles.set([(column * sheet.tile) / sheet.width, (row * sheet.tile) / sheet.height, sheet.tile / sheet.width, sheet.tile / sheet.height], i * 4);
+          clips.set(clip, i * 4);
+          biases[i] = (texel / sheet.tile) * 1.2;
+          shadowed[i] = 1;
+        });
+        sheet.key = key;
+        sheet.scene = scene;
+      }
       // The depth the camera sees, for ambient occlusion
       if (enhanced) {
         if (!prepass || prepass.width !== inner || prepass.height !== innerHeight) {
@@ -1405,6 +1661,8 @@
       }
       gl.bindFramebuffer(gl.FRAMEBUFFER, drawn);
       gl.viewport(0, 0, inner, innerHeight);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
       gl.useProgram(program);
       gl.enable(gl.DEPTH_TEST);
       gl.enable(gl.BLEND);
@@ -1419,12 +1677,15 @@
       gl.uniform1fv(at.lightSize, sizes);
       gl.uniformMatrix4fv(at.lightMatrix, false, matrices);
       gl.uniform1fv(at.lightShadow, shadowed);
-      gl.uniform1f(at.shadowSize, shadowSize);
-      for (let i = 0; i < MAX_LIGHTS; i++) {
-        gl.activeTexture(gl.TEXTURE1 + i);
-        gl.bindTexture(gl.TEXTURE_2D, shadowed[i] ? shadows[i].texture : blank.shadow);
+      gl.uniform4fv(at.lightTile, tiles);
+      gl.uniform4fv(at.lightClip, clips);
+      gl.uniform1fv(at.lightBias, biases);
+      gl.uniform1f(at.shadowTexel, casts.length ? 1 / atlas.tile : 1);
+      for (const unit of [1, 2]) {
+        gl.activeTexture(gl.TEXTURE0 + unit);
+        gl.bindTexture(gl.TEXTURE_2D, casts.length ? atlas.texture : blank.shadow);
       }
-      gl.activeTexture(gl.TEXTURE1 + MAX_LIGHTS);
+      gl.activeTexture(gl.TEXTURE3);
       gl.bindTexture(gl.TEXTURE_2D, enhanced ? prepass.texture : blank.depth);
       gl.uniform1i(at.enhanced, enhanced ? 1 : 0);
       gl.uniform2f(at.screenSize, inner, innerHeight);
@@ -1436,6 +1697,7 @@
       gl.uniform1f(at.specular, settings.specular / 100);
       gl.uniform1f(at.shininess, settings.shininess / 100);
       const picked = pickedTextures(scene, entry);
+      gl.activeTexture(gl.TEXTURE0);
       // Opaque first, then see-through ones over them without hiding what's
       // behind
       const alphaMode = ALPHA_MODES.indexOf(settings.alpha) < 0 ? 1 : ALPHA_MODES.indexOf(settings.alpha);
@@ -1456,7 +1718,6 @@
           const texture = chosen ? picked.get(chosen.bitmap) : part.texture;
           gl.uniform4fv(at.base, chosen ? [1, 1, 1, look.color[3]] : look.color);
           gl.uniform1i(at.textured, texture ? 1 : 0);
-          gl.activeTexture(gl.TEXTURE0);
           gl.bindTexture(gl.TEXTURE_2D, texture);
           gl.uniform1f(at.metal, look.metal);
           gl.uniform1f(at.rough, look.rough);
@@ -1468,43 +1729,51 @@
       }
       gl.depthMask(true);
       gl.bindVertexArray(null);
+      gl.disable(gl.CULL_FACE);
+      // Resolved into a texture, to glow and read back from
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER, drawn);
-      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, read);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, frame.scene.framebuffer);
       gl.blitFramebuffer(0, 0, inner, innerHeight, 0, 0, inner, innerHeight, gl.COLOR_BUFFER_BIT, gl.NEAREST);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, read);
-      const pixels = new Uint8Array(inner * innerHeight * 4);
-      gl.readPixels(0, 0, inner, innerHeight, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      // The glow reaches as far at any size the image's made
+      const strength = clamp(settings.glow ?? 0, 0, 200) / 100;
+      let bloom = null;
+      let steps = 0;
+      if (strength > 0) {
+        const radius = (0.01 + (clamp(settings.glowSize ?? DEFAULTS.glowSize, 0, 100) / 100) * 0.12) * Math.min(inner, innerHeight);
+        steps = clamp(Math.round(Math.log2(Math.max(2, radius))), 1, 9);
+        bloom = drawGlow(frame.scene, steps);
+        steps = levels.length;
+      }
+      const out = outputFor(width, height);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, out.framebuffer);
+      gl.viewport(0, 0, width, height);
+      gl.disable(gl.DEPTH_TEST);
+      gl.disable(gl.BLEND);
+      const [composite, compositeAt] = post.composite;
+      gl.useProgram(composite);
+      gl.uniform1i(compositeAt.factor, factor);
+      gl.uniform1f(compositeAt.glow, bloom ? (strength * 2.2) / Math.sqrt(steps) : 0);
+      gl.uniform2f(compositeAt.outSize, width, height);
+      gl.activeTexture(gl.TEXTURE4);
+      gl.bindTexture(gl.TEXTURE_2D, bloom ? bloom.texture : frame.scene.texture);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, frame.scene.texture);
+      gl.bindVertexArray(empty);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      gl.bindVertexArray(null);
+      const pixels = new Uint8ClampedArray(width * height * 4);
+      gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       // A supersampled one isn't kept: it's large
-      if (factor > 1) dropTarget();
-      // Bottom row first and premultiplied, as GL keeps them, to top row
-      // first and straight, as ImageData takes them, each pixel the mean
-      // of the `factor` × `factor` drawn for it
-      const image = new ImageData(width, height);
-      const out = image.data;
-      const row = inner * 4;
-      const count = factor * factor;
-      for (let y = 0; y < height; y++) {
-        for (let x = 0; x < width; x++) {
-          let [r, g, b, a] = [0, 0, 0, 0];
-          for (let dy = 0; dy < factor; dy++) {
-            const from = (innerHeight - 1 - (y * factor + dy)) * row + x * factor * 4;
-            for (let dx = 0; dx < factor * 4; dx += 4) {
-              r += pixels[from + dx];
-              g += pixels[from + dx + 1];
-              b += pixels[from + dx + 2];
-              a += pixels[from + dx + 3];
-            }
-          }
-          if (!a) continue;
-          const to = (y * width + x) * 4;
-          out[to] = (r * 255) / a;
-          out[to + 1] = (g * 255) / a;
-          out[to + 2] = (b * 255) / a;
-          out[to + 3] = a / count;
-        }
+      if (factor > 1) {
+        dropTarget();
+        freeDepthTarget(prepass);
+        prepass = null;
+        freeColorTarget(output);
+        output = null;
       }
-      return image;
+      return new ImageData(pixels, width, height);
     };
 
     const png = async (scene, settings, width, height) => {
@@ -1680,7 +1949,7 @@
         { value: "point", label: "Point", title: "Light from a point, fading with distance" },
       ],
     }),
-    lightControl("intensity", { label: "Intensity", min: 0, max: 1000, unit: "%", color: { get: (settings) => pickedLight(settings).color, patch: (value, settings) => patchLight(settings, { color: value }) } }),
+    lightControl("intensity", { label: "Intensity", min: 0, max: 1000, unit: "%", colorLabel: "Light color", color: { get: (settings) => pickedLight(settings).color, patch: (value, settings) => patchLight(settings, { color: value }) } }),
     lightControl("size", { label: "Size", min: 0, max: 100, unit: "%", hint: "Larger lights reach further round the model and soften its highlights and shadows" }),
     lightControl("azimuth", { label: "Angle", min: -180, max: 180, unit: "°", wrap: true, visible: (settings) => pickedLight(settings).type === "sun" }),
     lightControl("elevation", { label: "Elevation", min: -90, max: 90, unit: "°", visible: (settings) => pickedLight(settings).type === "sun" }),
@@ -1688,10 +1957,13 @@
     axisControl(1, "Y"),
     axisControl(2, "Z"),
     { section: "Ambient light", mode: "lights" },
-    { key: "ambient", label: "Intensity", min: 0, max: 200, unit: "%", color: "ambientColor", mode: "lights" },
+    { key: "ambient", label: "Intensity", min: 0, max: 200, unit: "%", color: "ambientColor", colorLabel: "Ambient light color", mode: "lights" },
     { section: "Rim light", mode: "lights" },
-    { key: "rim", label: "Intensity", min: 0, max: 400, unit: "%", color: "rimColor", mode: "lights", hint: "Light round the model's edges, as from behind it" },
+    { key: "rim", label: "Intensity", min: 0, max: 400, unit: "%", color: "rimColor", colorLabel: "Rim light color", mode: "lights", hint: "Light round the model's edges, as from behind it" },
     { key: "rimWidth", label: "Width", min: 0, max: 100, unit: "%", mode: "lights" },
+    { section: "Glow", mode: "lights" },
+    { key: "glow", label: "Intensity", min: 0, max: 200, unit: "%", mode: "lights", hint: "Bright parts of the model bloom out past its edges" },
+    { key: "glowSize", label: "Size", min: 0, max: 100, unit: "%", mode: "lights" },
   ];
   const CONTROLS = [
     { section: "Transform" },
@@ -1723,6 +1995,7 @@
         { value: "enhanced", label: "Enhanced", title: "Soft shadows from each light and shade in the creases, slower to draw" },
       ],
     },
+    { key: "softness", label: "Softness", min: 0, max: 100, unit: "%", visible: (settings) => settings.quality === "enhanced", hint: "How soft the shadows are. They're sharpest where they meet what casts them, as real ones are" },
     {
       key: "resolution",
       label: "Resolution",
@@ -1735,6 +2008,20 @@
     },
   ];
   const wrapAngle = (value) => ((((value + 180) % 360) + 360) % 360) - 180;
+
+  // Lighting set up whole, from Lights mode. Backlit and Silhouette light
+  // the model mostly from behind, so it's dark with bright edges that glow,
+  // as product shots on white are
+  const sun = (azimuth, elevation, intensity, size = 0, color = "#ffffff") => lightOf({ type: "sun", azimuth, elevation, intensity, size, color });
+  const PRESETS = [
+    { name: "Studio", title: "One light from the front left, as a new model has", settings: { lights: [KEY_LIGHT], ambient: 35, ambientColor: "#ffffff", rim: 0, rimWidth: 50, rimColor: "#ffffff", glow: 0, glowSize: 40, specular: 40, shininess: 50 } },
+    { name: "Soft", title: "Large, even lights, with little shadow", settings: { lights: [sun(-35, 40, 75, 70), sun(60, 10, 35, 80, "#e3ebff")], ambient: 55, ambientColor: "#ffffff", rim: 15, rimWidth: 60, rimColor: "#ffffff", glow: 0, glowSize: 40, specular: 25, shininess: 30 } },
+    { name: "Backlit", title: "Lit from behind: dark and glossy, with bright edges that glow", settings: { lights: [sun(150, 25, 320, 15), sun(-145, 35, 280, 15), sun(-20, 25, 18, 40)], ambient: 6, ambientColor: "#ffffff", rim: 140, rimWidth: 18, rimColor: "#ffffff", glow: 70, glowSize: 35, specular: 90, shininess: 80 } },
+    { name: "Golden", title: "Warm light from above and behind, with a warm glow", settings: { lights: [sun(165, 55, 420, 35, "#ffb547"), sun(-25, 15, 22, 30, "#ffd9a0")], ambient: 8, ambientColor: "#4a3318", rim: 80, rimWidth: 35, rimColor: "#ffc15e", glow: 55, glowSize: 45, specular: 75, shininess: 65 } },
+    { name: "Silhouette", title: "Almost black, outlined in light from straight behind", settings: { lights: [sun(180, 15, 600, 50)], ambient: 3, ambientColor: "#ffffff", rim: 260, rimWidth: 10, rimColor: "#ffffff", glow: 110, glowSize: 60, specular: 60, shininess: 70 } },
+    { name: "Dramatic", title: "One close light from above, deep shadows", settings: { lights: [lightOf({ type: "point", position: [-1.4, 1.3, 0.9], intensity: 260, size: 10 })], ambient: 6, ambientColor: "#ffffff", rim: 30, rimWidth: 30, rimColor: "#ffffff", glow: 20, glowSize: 25, specular: 70, shininess: 70 } },
+  ];
+  const presetOf = (settings) => PRESETS.find(({ settings: preset }) => Object.entries(preset).every(([key, value]) => JSON.stringify(settings[key]) === JSON.stringify(value)));
 
   // The open editor: `{ node, settings, scene, panel, preview, overlay,
   // dirty, committing, hash }`
@@ -1784,6 +2071,8 @@
     clearTimeout(current.timer);
     if (current.dirty) commit(current);
     else showImage(current);
+    closePicker(current);
+    clearTimeout(current.presetTimer);
     current.panel.remove();
     hideOverlay(current, 0);
   };
@@ -1801,7 +2090,7 @@
     const current = edit;
     clearTimeout(current.timer);
     if (current.dragging) return;
-    current.timer = setTimeout(() => commit(current), 300);
+    current.timer = setTimeout(() => commit(current), 450);
   };
 
   // The paint showing the model's image: the one last made, else the top
@@ -2012,10 +2301,13 @@
       current.view = { left: (box.width - width) / 2, top: (box.height - height) / 2, width, height, fov, aspect: frameAspect, distance: 1.04 / Math.sin(narrow / 2) };
       placeLamp(current);
       drawGizmo(current);
+      drawPresets(current);
     });
   };
 
   const ICONS = {
+    expand: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 6.5h4v4M10.5 17.5h-4v-4M17.5 6.5l-4.5 4.5M6.5 17.5l4.5-4.5"/></svg>`,
+    collapse: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 10.5h-4v-4M6.5 13.5h4v4M13.5 10.5l4-4M10.5 13.5l-4 4"/></svg>`,
     sun: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M12 5.5v1.5M12 17v1.5M5.5 12H7M17 12h1.5M7.4 7.4l1.06 1.06M15.54 15.54l1.06 1.06M7.4 16.6l1.06-1.06M15.54 8.46l1.06-1.06"/></svg>`,
     point: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 15.5c0-1.6-2-2.6-2-5a4.5 4.5 0 0 1 9 0c0 2.4-2 3.4-2 5Z"/><path d="M10 18h4"/></svg>`,
     eye: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M5 12s2.5-4.5 7-4.5 7 4.5 7 4.5-2.5 4.5-7 4.5S5 12 5 12Z" stroke-linejoin="round"/><circle cx="12" cy="12" r="2"/></svg>`,
@@ -2316,6 +2608,11 @@
       button.addEventListener("click", () => setMode(current, mode));
       current.modeButtons[mode] = button;
     }
+    // Larger, in the middle of the screen, for finer control over the
+    // model and its lights
+    const expand = stage.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "icon expand" }));
+    expand.addEventListener("click", () => setExpanded(current, !current.expanded));
+    current.expandButton = expand;
     preview.title = "Drag to rotate, Alt-drag to roll, scroll to scale, double-click to reset the rotation";
     current.preview = preview;
     // The light, dragged around the model on a sphere facing the camera,
@@ -2504,10 +2801,13 @@
       });
       current.fields.push({ control, range, number, row });
       if (control.color) {
-        const swatch = row.appendChild(Object.assign(document.createElement("input"), { type: "color", className: "swatch" }));
-        swatch.setAttribute("aria-label", `${control.label} color`);
+        const swatch = row.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "swatch" }));
+        const name = control.colorLabel ?? `${control.label} color`;
+        swatch.title = name;
+        swatch.setAttribute("aria-label", name);
+        swatch.setAttribute("aria-haspopup", "dialog");
         const color = typeof control.color === "object" ? control.color : { get: (settings) => settings[control.color], patch: (value) => ({ [control.color]: value }) };
-        swatch.addEventListener("input", () => change(color.patch(swatch.value, current.settings)));
+        swatch.addEventListener("click", () => pickColor(current, swatch, name, () => color.get(current.settings), (value) => change(color.patch(value, current.settings))));
         current.fields.push({ control: { key: "color", color: true }, swatch, get: color.get });
       } else row.classList.add("plain");
     }
@@ -2526,7 +2826,9 @@
       event.stopPropagation();
       if (event.key === "Escape") {
         event.preventDefault();
-        dismiss();
+        if (current.picker) closePicker(current);
+        else if (current.expanded) setExpanded(current, false);
+        else dismiss();
       }
     });
     for (const type of ["pointerdown", "mousedown", "wheel", "copy", "paste", "cut"]) panel.addEventListener(type, (event) => event.stopPropagation());
@@ -2542,6 +2844,10 @@
         panel.style.left = `${clamp(moved.clientX - startX, 0, innerWidth - box.width)}px`;
         panel.style.top = `${clamp(moved.clientY - startY, 0, innerHeight - 40)}px`;
         panel.style.right = "auto";
+        if (current.expanded) {
+          placeStage(current);
+          drawPreview();
+        }
       };
       const up = () => {
         head.removeEventListener("pointermove", move);
@@ -2559,7 +2865,236 @@
     }
     document.body.append(panel);
     current.panel = panel;
+    setExpanded(current, !!current.expanded);
     setMode(current, current.mode);
+  };
+
+  // In the middle of the room the panel leaves on the screen, on whichever
+  // side of it has more
+  const placeStage = (current) => {
+    const { stage, panel } = current;
+    if (!stage) return;
+    if (!current.expanded || !panel) {
+      for (const key of ["left", "top", "width", "height"]) stage.style.removeProperty(key);
+      return;
+    }
+    const box = panel.getBoundingClientRect();
+    const [before, after] = [box.left - 16, innerWidth - box.right - 16];
+    const [from, to] = before >= after ? [16, box.left - 16] : [box.right + 16, innerWidth - 16];
+    const height = clamp(innerHeight - 96, 200, 840);
+    const width = clamp(Math.min(to - from, height * 1.5), 200, 1260);
+    Object.assign(stage.style, { left: `${from + Math.max(0, (to - from - width) / 2)}px`, top: `${(innerHeight - height) / 2}px`, width: `${width}px`, height: `${height}px` });
+  };
+  addEventListener("resize", () => {
+    if (!edit?.expanded) return;
+    placeStage(edit);
+    drawPreview();
+  });
+  const setExpanded = (current, expanded) => {
+    current.expanded = expanded;
+    current.stage?.classList.toggle("expanded", expanded);
+    placeStage(current);
+    const button = current.expandButton;
+    if (button) {
+      button.innerHTML = expanded ? ICONS.collapse : ICONS.expand;
+      button.title = expanded ? "Shrink the preview back into the panel" : "Enlarge the preview";
+      button.setAttribute("aria-label", button.title);
+      button.setAttribute("aria-pressed", String(expanded));
+    }
+    drawPreview();
+  };
+
+  // A color picker of Ligma's own, as the system's opens a window of its
+  // own that's slow to show and doesn't update the model while it's open.
+  // Saturation and brightness in the square, hue below it, the hex code,
+  // and light colors to start from. The model's drawn as it changes, and
+  // its image made once the picker's let go of
+  const hexToHsv = (hex) => {
+    const [r, g, b] = [1, 3, 5].map((at) => parseInt(hex.slice(at, at + 2), 16) / 255);
+    const high = Math.max(r, g, b);
+    const range = high - Math.min(r, g, b);
+    let hue = 0;
+    if (range) {
+      if (high === r) hue = ((g - b) / range) % 6;
+      else if (high === g) hue = (b - r) / range + 2;
+      else hue = (r - g) / range + 4;
+    }
+    return [((hue * 60) + 360) % 360, high ? range / high : 0, high];
+  };
+  const hsvToHex = ([hue, saturation, value]) => {
+    const channel = (n) => {
+      const k = (n + hue / 60) % 6;
+      return value - value * saturation * Math.max(0, Math.min(k, 4 - k, 1));
+    };
+    return `#${[5, 3, 1].map((n) => Math.round(channel(n) * 255).toString(16).padStart(2, "0")).join("")}`;
+  };
+  const LIGHT_COLORS = ["#ffffff", "#fff1d6", "#ffd9a0", "#ffb547", "#ff7a59", "#ff5fa2", "#c58bff", "#9ec5ff", "#5b8cff", "#7dffd2"];
+  const closePicker = (current) => {
+    const picker = current.picker;
+    if (!picker) return;
+    current.picker = null;
+    picker.element.remove();
+    removeEventListener("pointerdown", picker.outside, true);
+    picker.anchor.setAttribute("aria-expanded", "false");
+    if (picker.anchor.isConnected) picker.anchor.focus({ preventScroll: true });
+  };
+  const pickColor = (current, anchor, name, get, set) => {
+    const reopen = current.picker?.anchor !== anchor;
+    closePicker(current);
+    if (!reopen) return;
+    const element = current.panel.appendChild(document.createElement("div"));
+    element.className = "picker";
+    element.setAttribute("role", "dialog");
+    element.setAttribute("aria-label", name);
+    element.innerHTML = `<div class="square" role="slider" tabindex="0"><div class="knob"></div></div><div class="hue" role="slider" tabindex="0" aria-valuemin="0" aria-valuemax="360"><div class="knob"></div></div><div class="hex-row"><span class="dot"></span><input class="hex" spellcheck="false" maxlength="7"></div><div class="presets"></div>`;
+    const [square, hue, hex, presets] = [".square", ".hue", ".hex", ".presets"].map((selector) => element.querySelector(selector));
+    square.setAttribute("aria-label", `${name}, saturation and brightness`);
+    hue.setAttribute("aria-label", `${name}, hue`);
+    hex.setAttribute("aria-label", `${name}, hex`);
+    let hsv = hexToHsv(get());
+    const show = () => {
+      const value = hsvToHex(hsv);
+      square.style.background = `linear-gradient(to top, #000, transparent), linear-gradient(to right, #fff, hsl(${hsv[0]} 100% 50%))`;
+      Object.assign(square.firstChild.style, { left: `${hsv[1] * 100}%`, top: `${(1 - hsv[2]) * 100}%`, background: value });
+      Object.assign(hue.firstChild.style, { left: `${(hsv[0] / 360) * 100}%`, background: `hsl(${hsv[0]} 100% 50%)` });
+      square.setAttribute("aria-valuetext", `Saturation ${Math.round(hsv[1] * 100)}%, brightness ${Math.round(hsv[2] * 100)}%`);
+      hue.setAttribute("aria-valuenow", String(Math.round(hsv[0])));
+      element.querySelector(".dot").style.background = value;
+      if (document.activeElement !== hex) hex.value = value.slice(1).toUpperCase();
+      for (const each of presets.children) each.setAttribute("aria-pressed", String(each.dataset.value === value));
+    };
+    const apply = () => {
+      show();
+      const value = hsvToHex(hsv);
+      if (value !== get()) set(value);
+    };
+    // Dragged in the square or along the hue, held as a drag so the image
+    // isn't made until it's let go
+    const drag = (area, move) => {
+      area.addEventListener("pointerdown", (event) => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        area.focus({ preventScroll: true });
+        area.setPointerCapture(event.pointerId);
+        current.dragging = true;
+        const at = (moved) => {
+          const box = area.getBoundingClientRect();
+          move(clamp((moved.clientX - box.left) / box.width, 0, 1), clamp((moved.clientY - box.top) / box.height, 0, 1));
+          apply();
+        };
+        at(event);
+        const up = () => {
+          area.removeEventListener("pointermove", at);
+          area.removeEventListener("pointerup", up);
+          area.removeEventListener("pointercancel", up);
+          current.dragging = false;
+          if (current.dirty) schedule();
+        };
+        area.addEventListener("pointermove", at);
+        area.addEventListener("pointerup", up);
+        area.addEventListener("pointercancel", up);
+      });
+    };
+    drag(square, (x, y) => (hsv = [hsv[0], x, 1 - y]));
+    drag(hue, (x) => (hsv = [x * 360, hsv[1], hsv[2]]));
+    square.addEventListener("keydown", (event) => {
+      const step = event.shiftKey ? 0.1 : 0.01;
+      const moves = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, step], ArrowDown: [0, -step] }[event.key];
+      if (!moves) return;
+      event.preventDefault();
+      hsv = [hsv[0], clamp(hsv[1] + moves[0], 0, 1), clamp(hsv[2] + moves[1], 0, 1)];
+      apply();
+    });
+    hue.addEventListener("keydown", (event) => {
+      const step = { ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1 }[event.key];
+      if (!step) return;
+      event.preventDefault();
+      hsv = [clamp(hsv[0] + step * (event.shiftKey ? 10 : 1), 0, 360), hsv[1], hsv[2]];
+      apply();
+    });
+    const typed = () => {
+      const value = hex.value.trim().replace(/^#/, "");
+      const full = /^[\da-f]{3}$/i.test(value) ? value.replace(/./g, "$&$&") : value;
+      if (!/^[\da-f]{6}$/i.test(full)) return show();
+      hsv = hexToHsv(`#${full.toLowerCase()}`);
+      apply();
+    };
+    hex.addEventListener("change", typed);
+    hex.addEventListener("keydown", (event) => event.key === "Enter" && typed());
+    for (const value of LIGHT_COLORS) {
+      const each = presets.appendChild(Object.assign(document.createElement("button"), { type: "button" }));
+      each.dataset.value = value;
+      each.style.background = value;
+      each.title = value.toUpperCase();
+      each.setAttribute("aria-label", value.toUpperCase());
+      each.addEventListener("click", () => {
+        hsv = hexToHsv(value);
+        apply();
+      });
+    }
+    // Beside the swatch, inside the window
+    const box = anchor.getBoundingClientRect();
+    const width = 224;
+    const height = element.offsetHeight || 260;
+    let left = box.left - width - 12;
+    if (left < 8) left = Math.min(innerWidth - width - 8, box.right + 12);
+    element.style.left = `${left}px`;
+    element.style.top = `${clamp(box.top - 40, 8, innerHeight - height - 8)}px`;
+    const outside = (event) => {
+      if (element.contains(event.target) || anchor.contains(event.target)) return;
+      closePicker(current);
+    };
+    addEventListener("pointerdown", outside, true);
+    anchor.setAttribute("aria-expanded", "true");
+    current.picker = { element, anchor, outside };
+    show();
+    square.focus({ preventScroll: true });
+  };
+
+  // Lighting presets, each shown on the model as it's turned now, drawn a
+  // little at a time so opening Lights mode doesn't wait on them
+  const buildPresets = (current, box) => {
+    const head = box.appendChild(document.createElement("div"));
+    head.className = "section";
+    head.textContent = "Presets";
+    const grid = box.appendChild(document.createElement("div"));
+    grid.className = "preset-grid";
+    current.presets = PRESETS.map((preset) => {
+      const button = grid.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "preset", title: preset.title }));
+      const canvas = button.appendChild(document.createElement("canvas"));
+      button.append(preset.name);
+      button.addEventListener("click", () => {
+        current.light = 0;
+        change(JSON.parse(JSON.stringify(preset.settings)));
+      });
+      return { preset, button, canvas };
+    });
+    current.drawn = "";
+  };
+  const PRESET_SIZE = 64;
+  const drawPresets = (current) => {
+    if (!current.presets || current.mode !== "lights") return;
+    const chosen = presetOf(current.settings);
+    for (const { preset, button } of current.presets) button.setAttribute("aria-pressed", String(preset === chosen));
+    const { rx, ry, rz, scale, fit, fitScale, fov, alpha, textures } = current.settings;
+    const key = JSON.stringify([rx, ry, rz, scale, fit, fitScale, fov, alpha, textures, current.scene.picked.size]);
+    if (current.drawn === key) return;
+    current.drawn = key;
+    clearTimeout(current.presetTimer);
+    const ratio = devicePixelRatio || 1;
+    const side = Math.round(PRESET_SIZE * ratio);
+    let next = 0;
+    const one = () => {
+      if (current !== edit || current.drawn !== key) return;
+      const { preset, canvas } = current.presets[next++];
+      const drawn = renderer.draw(current.scene, { ...current.settings, ...preset.settings, quality: "standard" }, side, side);
+      if (drawn) {
+        Object.assign(canvas, { width: side, height: side });
+        canvas.getContext("2d").putImageData(drawn, 0, 0);
+      }
+      if (next < current.presets.length) current.presetTimer = setTimeout(one, 16);
+    };
+    current.presetTimer = setTimeout(one, 60);
   };
 
   // Object mode turns and scales the model; Lights mode greys it out and
@@ -2581,6 +3116,7 @@
   // removed. Suns and points are added from the heading
   const lightName = (light, i) => `${light.type === "sun" ? "Sun" : "Point"} ${i + 1}`;
   const buildLightList = (current, box) => {
+    buildPresets(current, box);
     const head = box.appendChild(document.createElement("div"));
     head.className = "section with-action";
     head.append("Lights");
@@ -2641,12 +3177,19 @@
         const name = lightName(light, i);
         row.classList.toggle("picked", i === current.light);
         row.classList.toggle("off", !light.on);
-        pick.querySelector(".kind").innerHTML = light.type === "sun" ? ICONS.sun : ICONS.point;
+        const kind = pick.querySelector(".kind");
+        if (kind.dataset.type !== light.type) {
+          kind.dataset.type = light.type;
+          kind.innerHTML = light.type === "sun" ? ICONS.sun : ICONS.point;
+        }
         pick.querySelector(".dot").style.background = light.color;
         pick.querySelector(".name").textContent = name;
         pick.setAttribute("aria-pressed", String(i === current.light));
         pick.title = `Edit ${name}`;
-        eye.innerHTML = light.on ? ICONS.eye : ICONS.eyeOff;
+        if (eye.dataset.on !== String(light.on)) {
+          eye.dataset.on = String(light.on);
+          eye.innerHTML = light.on ? ICONS.eye : ICONS.eyeOff;
+        }
         eye.title = light.on ? `Hide ${name}` : `Show ${name}`;
         eye.setAttribute("aria-label", eye.title);
         remove.title = `Remove ${name}`;
@@ -2822,7 +3365,10 @@
         continue;
       }
       if (swatch) {
-        if (swatch.value !== value) swatch.value = value;
+        if (swatch.dataset.value !== value) {
+          swatch.dataset.value = value;
+          swatch.style.background = value;
+        }
         continue;
       }
       if (+range.value !== value) range.value = value;
@@ -3094,9 +3640,49 @@
       background: var(--color-bg-secondary, #383838); color: var(--color-text, #fff); font: inherit; text-align: right;
     }
     [${ROOT}="panel"] .number:focus { border-color: var(--color-border-selected, #0d99ff); }
-    [${ROOT}="panel"] .swatch { width: 20px; height: 20px; padding: 0; border: 1px solid var(--color-border, #444); border-radius: 4px; background: none; cursor: pointer; }
-    [${ROOT}="panel"] .swatch::-webkit-color-swatch-wrapper { padding: 0; }
-    [${ROOT}="panel"] .swatch::-webkit-color-swatch { border: 0; border-radius: 3px; }
+    [${ROOT}="panel"] .swatch { width: 20px; height: 20px; padding: 0; border: 0; border-radius: 4px; box-shadow: inset 0 0 0 1px rgb(0 0 0 / 0.2), 0 0 0 1px var(--color-border, #444); cursor: pointer; }
+    [${ROOT}="panel"] .swatch[aria-expanded="true"], [${ROOT}="panel"] .swatch:focus-visible { outline: 2px solid var(--color-border-selected, #0d99ff); outline-offset: 1px; }
+    [${ROOT}="panel"] .picker {
+      position: fixed; z-index: 3; width: 224px; box-sizing: border-box; padding: 12px; display: flex; flex-direction: column; gap: 10px;
+      border-radius: 13px; background: var(--color-bg, #2c2c2c); box-shadow: var(--elevation-400-menu-panel, 0 5px 17px rgb(0 0 0 / 0.3), 0 2px 7px rgb(0 0 0 / 0.2));
+    }
+    [${ROOT}="panel"] .picker .square { position: relative; height: 150px; border-radius: 5px; cursor: crosshair; touch-action: none; }
+    [${ROOT}="panel"] .picker .hue { position: relative; height: 12px; border-radius: 6px; cursor: ew-resize; touch-action: none; background: linear-gradient(to right, #f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00); }
+    [${ROOT}="panel"] .picker .knob { position: absolute; width: 14px; height: 14px; margin: -7px 0 0 -7px; box-sizing: border-box; border: 2px solid #fff; border-radius: 50%; box-shadow: 0 0 0 1px rgb(0 0 0 / 0.35), 0 1px 3px rgb(0 0 0 / 0.4); pointer-events: none; }
+    [${ROOT}="panel"] .picker .hue .knob { top: 50%; }
+    [${ROOT}="panel"] .picker .square:focus-visible, [${ROOT}="panel"] .picker .hue:focus-visible { outline: 2px solid var(--color-border-selected, #0d99ff); outline-offset: 2px; }
+    [${ROOT}="panel"] .picker .hex-row { display: flex; align-items: center; gap: 8px; height: 24px; padding: 0 8px; border-radius: 5px; background: var(--color-bg-secondary, #383838); }
+    [${ROOT}="panel"] .picker .hex-row:focus-within { box-shadow: inset 0 0 0 1px var(--color-border-selected, #0d99ff); }
+    [${ROOT}="panel"] .picker .dot { flex: none; width: 12px; height: 12px; border-radius: 3px; box-shadow: inset 0 0 0 1px rgb(0 0 0 / 0.25); }
+    [${ROOT}="panel"] .picker .hex { flex: 1; min-width: 0; border: 0; outline: none; background: none; color: var(--color-text, #fff); font: inherit; text-transform: uppercase; }
+    [${ROOT}="panel"] .picker .presets { display: grid; grid-template-columns: repeat(10, 1fr); gap: 4px; }
+    [${ROOT}="panel"] .picker .presets button { aspect-ratio: 1; padding: 0; border: 0; border-radius: 50%; box-shadow: inset 0 0 0 1px rgb(0 0 0 / 0.25); cursor: pointer; }
+    [${ROOT}="panel"] .picker .presets button[aria-pressed="true"], [${ROOT}="panel"] .picker .presets button:focus-visible { outline: 2px solid var(--color-border-selected, #0d99ff); outline-offset: 1px; }
+    [${ROOT}="panel"] .preset-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px; margin: 0 -4px; }
+    [${ROOT}="panel"] .preset {
+      display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 4px 4px 3px; border: 0; border-radius: 6px;
+      background: none; color: var(--color-text-secondary, #b3b3b3); font: inherit; cursor: pointer;
+    }
+    [${ROOT}="panel"] .preset canvas {
+      width: 100%; aspect-ratio: 1; border-radius: 4px;
+      background: repeating-conic-gradient(var(--color-bg-secondary, #383838) 0 25%, var(--color-bg, #2c2c2c) 0 50%) 0 0 / 8px 8px;
+    }
+    [${ROOT}="panel"] .preset:hover { background: var(--color-bg-hover, #383838); color: var(--color-text, #fff); }
+    [${ROOT}="panel"] .preset[aria-pressed="true"] { color: var(--color-text, #fff); }
+    [${ROOT}="panel"] .preset[aria-pressed="true"] canvas { box-shadow: 0 0 0 2px var(--color-border-selected, #0d99ff); }
+    [${ROOT}="panel"] .preset:focus-visible { outline: 2px solid var(--color-border-selected, #0d99ff); outline-offset: -2px; }
+    [${ROOT}="panel"] .expand { position: absolute; top: 6px; right: 6px; border-radius: 7px !important; background: rgb(0 0 0 / 0.5) !important; color: rgb(255 255 255 / 0.75) !important; }
+    [${ROOT}="panel"] .expand:hover { background: rgb(0 0 0 / 0.7) !important; color: #fff !important; }
+    [${ROOT}="panel"] .expand:focus-visible { outline: 2px solid #fff; outline-offset: -2px; }
+    [${ROOT}="panel"] .stage.expanded {
+      position: fixed; z-index: 2; margin: 0;
+      box-sizing: border-box; border-radius: 13px; background: var(--color-bg, #2c2c2c);
+      box-shadow: var(--elevation-400-menu-panel, 0 5px 17px rgb(0 0 0 / 0.3), 0 2px 7px rgb(0 0 0 / 0.2));
+    }
+    [${ROOT}="panel"] .stage.expanded .preview { height: 100%; border-radius: 13px; }
+    [${ROOT}="panel"] .stage.expanded .gizmo { border-radius: 13px; }
+    [${ROOT}="panel"] .stage.expanded .modes { top: 10px; left: 10px; }
+    [${ROOT}="panel"] .stage.expanded .expand { top: 10px; right: 10px; }
     [${ROOT}="panel"] .foot { display: flex; justify-content: flex-end; padding: 8px 16px 12px; border-top: 1px solid var(--color-border, #444); }
     [${ROOT}="panel"] button.text { height: 24px; padding: 0 8px; border: 1px solid var(--color-border, #444); border-radius: 5px; background: none; color: var(--color-text, #fff); font: inherit; }
     [${ROOT}="panel"] button.text:hover { background: var(--color-bg-hover, #383838); }
