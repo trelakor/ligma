@@ -775,7 +775,7 @@
     elevation: Number.isFinite(value.elevation) ? clamp(value.elevation, -90, 90) : 35,
     position: Array.isArray(value.position) && value.position.length === 3 && value.position.every(Number.isFinite) ? value.position.map((each) => clamp(each, -20, 20)) : [...KEY_LIGHT.position],
   });
-  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fit: true, fitScale: 100, fov: 40, alpha: "cutout", lights: [KEY_LIGHT], ambient: 35, ambientColor: "#ffffff", rim: 0, rimWidth: 50, rimColor: "#ffffff", env: 0, envColor: "#ffffff", envAzimuth: 160, envElevation: 20, envSize: 50, envSoftness: 40, edge: 0, edgeWidth: 30, edgeColor: "#ffffff", glow: 0, glowSize: 40, quality: "standard", softness: 35, specular: 40, shininess: 50, metalness: 0, glass: 0, frost: 60, glassDensity: 60, refraction: 40, textures: {}, resolution: 2 };
+  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fit: true, fitScale: 100, fov: 40, alpha: "cutout", lights: [KEY_LIGHT], ambient: 35, ambientColor: "#ffffff", rim: 0, rimWidth: 50, rimColor: "#ffffff", env: 0, envColor: "#ffffff", envAzimuth: 160, envElevation: 20, envSize: 50, envSoftness: 40, edge: 0, edgeWidth: 30, edgeColor: "#ffffff", glow: 0, glowSize: 40, quality: "standard", softness: 35, specular: 40, shininess: 50, metalness: 0, glass: 0, frost: 60, glassDensity: 60, refraction: 40, samples: 128, textures: {}, resolution: 2 };
   const settingsOf = (node) => {
     try {
       const saved = JSON.parse(node.getSharedPluginData(PLUGIN, SETTINGS) || "null");
@@ -785,7 +785,7 @@
         if (typeof value === "number") out[key] = Number.isFinite(saved[key]) ? saved[key] : value;
         else if (typeof value === "boolean") out[key] = typeof saved[key] === "boolean" ? saved[key] : value;
         else if (key === "alpha") out[key] = ["off", "cutout", "blend"].includes(saved[key]) ? saved[key] : value;
-        else if (key === "quality") out[key] = saved[key] === "enhanced" ? "enhanced" : "standard";
+        else if (key === "quality") out[key] = ["enhanced", "raytraced"].includes(saved[key]) ? saved[key] : "standard";
         else if (key === "lights") {
           // A layer from before there were several kept its one light flat
           const list = Array.isArray(saved.lights) && saved.lights.length ? saved.lights : [{ ...KEY_LIGHT, intensity: saved.light ?? 100, color: saved.lightColor, size: saved.radius ?? 0, azimuth: saved.azimuth ?? -40, elevation: saved.elevation ?? 35 }];
@@ -1266,6 +1266,400 @@
       outColor = sum.a > 0.0 ? vec4(sum.rgb / sum.a, sum.a) : vec4(0.0);
     }`;
 
+  // ---------- The ray traced renderer ----------
+
+  // Light followed from the camera through the model, bouncing off and
+  // through it, as Cycles does but simpler: diffuse, glossy and metal
+  // surfaces, and glass that bends light, reflects it sharply and is
+  // colored deeper the further light goes through it. Each pass adds one
+  // sample a pixel to the last, so the image clears the longer it's drawn.
+  // The model's triangles and a tree of boxes round them are kept in
+  // textures, in the model's own space, sized to fit a sphere of 1
+  const TRACE_WIDTH = 2048;
+  const TRACE_FRAGMENT = `#version 300 es
+    precision highp float;
+    precision highp int;
+    precision highp sampler2D;
+    precision highp sampler2DArray;
+    uniform sampler2D tris;
+    uniform sampler2D norms;
+    uniform sampler2D coords;
+    uniform sampler2D nodes;
+    uniform sampler2D mats;
+    uniform sampler2DArray maps;
+    uniform sampler2D previous;
+    uniform vec2 frame;
+    uniform vec2 jitterSeed;
+    uniform float sampleIndex;
+    uniform vec3 camOrigin;
+    uniform mat3 camTurn;
+    uniform float tanHalf;
+    uniform float aspect;
+    uniform float scale;
+    uniform int lightCount;
+    uniform int lightType[${MAX_LIGHTS}];
+    uniform vec3 lightAt[${MAX_LIGHTS}];
+    uniform vec3 lightColor[${MAX_LIGHTS}];
+    uniform float lightReach[${MAX_LIGHTS}];
+    uniform vec3 upDir;
+    uniform vec3 ambientColor;
+    uniform vec3 envDir;
+    uniform vec3 envColor;
+    uniform float envEdge;
+    uniform float envSoft;
+    uniform float glass;
+    uniform float ior;
+    uniform float glassRough;
+    uniform float density;
+    uniform float specular;
+    uniform float shininess;
+    uniform float metalness;
+    uniform int bounces;
+    out vec4 outColor;
+
+    uint seed;
+    float rnd() {
+      seed = seed * 747796405u + 2891336453u;
+      uint word = ((seed >> ((seed >> 28u) + 4u)) ^ seed) * 277803737u;
+      return float((word >> 22u) ^ word) / 4294967295.0;
+    }
+    vec4 fetch(sampler2D t, int i) {
+      return texelFetch(t, ivec2(i % ${TRACE_WIDTH}, i / ${TRACE_WIDTH}), 0);
+    }
+
+    // The nearest triangle along a ray: its index, distance and corner
+    // weights, found by walking the tree of boxes nearest first
+    struct Hit { int tri; float t; vec2 uv; };
+    bool trace(vec3 o, vec3 d, float far, out Hit hit) {
+      hit.tri = -1;
+      hit.t = far;
+      vec3 inv = 1.0 / d;
+      int stack[40];
+      int top = 0;
+      stack[top++] = 0;
+      while (top > 0) {
+        int node = stack[--top];
+        vec4 a = fetch(nodes, node * 2);
+        vec4 b = fetch(nodes, node * 2 + 1);
+        vec3 t0 = (a.xyz - o) * inv;
+        vec3 t1 = (b.xyz - o) * inv;
+        vec3 lo = min(t0, t1);
+        vec3 hi = max(t0, t1);
+        float enter = max(max(lo.x, lo.y), max(lo.z, 0.0));
+        float leave = min(min(hi.x, hi.y), min(hi.z, hit.t));
+        if (enter > leave) continue;
+        int first = int(a.w);
+        int count = int(b.w);
+        if (count > 0) {
+          for (int i = first; i < first + count; i++) {
+            vec3 p0 = fetch(tris, i * 3).xyz;
+            vec3 e1 = fetch(tris, i * 3 + 1).xyz - p0;
+            vec3 e2 = fetch(tris, i * 3 + 2).xyz - p0;
+            vec3 pv = cross(d, e2);
+            float det = dot(e1, pv);
+            if (abs(det) < 1e-12) continue;
+            float f = 1.0 / det;
+            vec3 tv = o - p0;
+            float u = dot(tv, pv) * f;
+            if (u < 0.0 || u > 1.0) continue;
+            vec3 qv = cross(tv, e1);
+            float v = dot(d, qv) * f;
+            if (v < 0.0 || u + v > 1.0) continue;
+            float t = dot(e2, qv) * f;
+            if (t > 1e-5 && t < hit.t) {
+              hit.t = t;
+              hit.tri = i;
+              hit.uv = vec2(u, v);
+            }
+          }
+        } else if (top < 38) {
+          // Both children, the nearer popped first
+          vec4 ca = fetch(nodes, first * 2);
+          vec4 cb = fetch(nodes, (first + 1) * 2);
+          vec3 da = (ca.xyz + fetch(nodes, first * 2 + 1).xyz) * 0.5 - o;
+          vec3 db = (cb.xyz + fetch(nodes, (first + 1) * 2 + 1).xyz) * 0.5 - o;
+          if (dot(da, d) < dot(db, d)) {
+            stack[top++] = first + 1;
+            stack[top++] = first;
+          } else {
+            stack[top++] = first;
+            stack[top++] = first + 1;
+          }
+        }
+      }
+      return hit.tri >= 0;
+    }
+
+    // What a surface is made of, at a hit
+    struct Surface { vec3 albedo; float alpha; float metal; float rough; vec3 emission; vec3 n; vec3 ng; };
+    Surface surfaceAt(Hit hit) {
+      Surface s;
+      int material = int(fetch(tris, hit.tri * 3).w);
+      vec4 m0 = fetch(mats, material * 3);
+      vec4 m1 = fetch(mats, material * 3 + 1);
+      vec4 m2 = fetch(mats, material * 3 + 2);
+      float w = 1.0 - hit.uv.x - hit.uv.y;
+      vec3 p0 = fetch(tris, hit.tri * 3).xyz;
+      s.ng = normalize(cross(fetch(tris, hit.tri * 3 + 1).xyz - p0, fetch(tris, hit.tri * 3 + 2).xyz - p0));
+      vec3 n = fetch(norms, hit.tri * 3).xyz * w + fetch(norms, hit.tri * 3 + 1).xyz * hit.uv.x + fetch(norms, hit.tri * 3 + 2).xyz * hit.uv.y;
+      s.n = dot(n, n) > 1e-12 ? normalize(n) : s.ng;
+      s.albedo = m0.rgb;
+      s.alpha = m0.a;
+      if (m2.y >= 0.0) {
+        vec4 c01 = fetch(coords, hit.tri * 2);
+        vec4 c2 = fetch(coords, hit.tri * 2 + 1);
+        vec2 uv = c01.xy * w + c01.zw * hit.uv.x + c2.xy * hit.uv.y;
+        s.albedo *= pow(texture(maps, vec3(fract(uv), m2.y)).rgb, vec3(2.2));
+      }
+      s.metal = max(m1.x, metalness);
+      s.rough = clamp(mix(m1.y, 1.0 - shininess, 0.6), 0.02, 1.0);
+      s.emission = vec3(m1.zw, m2.x);
+      return s;
+    }
+
+    // Light reaching here from each light, dimmed by what's in the way:
+    // nothing through solid parts, tinted through glass
+    vec3 shadowed(vec3 o, vec3 d, float far) {
+      vec3 through = vec3(1.0);
+      for (int k = 0; k < 4; k++) {
+        Hit h;
+        if (!trace(o, d, far, h)) return through;
+        if (glass <= 0.0) return vec3(0.0);
+        Surface s = surfaceAt(h);
+        through *= mix(vec3(0.0), sqrt(s.albedo) * 0.92, glass);
+        if (dot(through, through) < 1e-6) return vec3(0.0);
+        o += d * (h.t + 1e-4);
+        far -= h.t + 1e-4;
+      }
+      return through;
+    }
+    vec3 cone(vec3 axis, float cosMax) {
+      float c = mix(1.0, cosMax, rnd());
+      float s = sqrt(max(0.0, 1.0 - c * c));
+      float phi = 6.2831853 * rnd();
+      vec3 t = normalize(abs(axis.x) > 0.5 ? cross(axis, vec3(0.0, 1.0, 0.0)) : cross(axis, vec3(1.0, 0.0, 0.0)));
+      vec3 b = cross(axis, t);
+      return normalize(t * cos(phi) * s + b * sin(phi) * s + axis * c);
+    }
+    vec3 cosine(vec3 n) {
+      float r = sqrt(rnd());
+      float phi = 6.2831853 * rnd();
+      vec3 t = normalize(abs(n.x) > 0.5 ? cross(n, vec3(0.0, 1.0, 0.0)) : cross(n, vec3(1.0, 0.0, 0.0)));
+      vec3 b = cross(n, t);
+      return normalize(t * cos(phi) * r + b * sin(phi) * r + n * sqrt(max(0.0, 1.0 - r * r)));
+    }
+    // A microfacet's normal, as rough surfaces scatter light (GGX)
+    vec3 facet(vec3 n, float rough) {
+      float a = rough * rough;
+      float u = rnd();
+      float c = sqrt((1.0 - u) / (1.0 + (a * a - 1.0) * u));
+      float s = sqrt(max(0.0, 1.0 - c * c));
+      float phi = 6.2831853 * rnd();
+      vec3 t = normalize(abs(n.x) > 0.5 ? cross(n, vec3(0.0, 1.0, 0.0)) : cross(n, vec3(1.0, 0.0, 0.0)));
+      vec3 b = cross(n, t);
+      return normalize(t * cos(phi) * s + b * sin(phi) * s + n * c);
+    }
+    float smith(float nv, float nl, float rough) {
+      float k = rough * rough * 0.5;
+      return nv / (nv * (1.0 - k) + k) * nl / (nl * (1.0 - k) + k);
+    }
+    float dielectric(float cosi, float eta) {
+      float sint2 = eta * eta * (1.0 - cosi * cosi);
+      if (sint2 >= 1.0) return 1.0;
+      float cost = sqrt(1.0 - sint2);
+      float rs = (eta * cosi - cost) / (eta * cosi + cost);
+      float rp = (cosi - eta * cost) / (cosi + eta * cost);
+      return 0.5 * (rs * rs + rp * rp);
+    }
+    // What a ray sees when it leaves the model: the lights themselves, so
+    // smooth surfaces show them sharply, the environment light and the
+    // ambient light
+    vec3 sky(vec3 d, bool lightsToo) {
+      vec3 c = ambientColor * (0.8 + 0.2 * dot(d, upDir));
+      if (dot(envColor, envColor) > 0.0) c += envColor * smoothstep(envEdge - envSoft, envEdge + envSoft, dot(d, envDir));
+      if (lightsToo) {
+        for (int i = 0; i < ${MAX_LIGHTS}; i++) {
+          if (i >= lightCount || lightType[i] != 0) continue;
+          float cosMax = lightReach[i];
+          if (dot(d, lightAt[i]) > cosMax) c += lightColor[i] * 3.14159 / (6.2831853 * (1.0 - cosMax));
+        }
+      }
+      return c;
+    }
+    // A point light seen along a ray before it hits anything at far
+    vec3 bulbs(vec3 o, vec3 d, float far) {
+      vec3 c = vec3(0.0);
+      for (int i = 0; i < ${MAX_LIGHTS}; i++) {
+        if (i >= lightCount || lightType[i] != 1) continue;
+        vec3 to = lightAt[i] - o;
+        float along = dot(to, d);
+        float r = lightReach[i];
+        float miss = dot(to, to) - along * along;
+        if (along <= 0.0 || miss > r * r || along > far) continue;
+        float distance = length(to) * scale;
+        c += lightColor[i] * 4.0 / (1.0 + distance * distance) * dot(to, to) / (r * r);
+      }
+      return c;
+    }
+
+    void main() {
+      ivec2 pixel = ivec2(gl_FragCoord.xy);
+      seed = uint(pixel.x) * 1973u + uint(pixel.y) * 9277u + uint(sampleIndex) * 26699u + 1u;
+      rnd();
+      vec2 at = (gl_FragCoord.xy - 0.5 + vec2(rnd(), rnd())) / frame * 2.0 - 1.0;
+      vec3 o = camOrigin;
+      vec3 d = normalize(camTurn * vec3(at.x * tanHalf * aspect, at.y * tanHalf, -1.0));
+      vec3 light = vec3(0.0);
+      vec3 throughput = vec3(1.0);
+      vec3 clear = vec3(0.0);
+      bool onlyThrough = true;
+      bool diffuseLast = false;
+      bool inGlass = false;
+      vec3 tint = vec3(1.0);
+      for (int bounce = 0; bounce < 12; bounce++) {
+        if (bounce >= bounces) break;
+        Hit hit;
+        bool found = trace(o, d, 1e6, hit);
+        if (!diffuseLast && bounce > 0) light += throughput * bulbs(o, d, found ? hit.t : 1e6);
+        if (!found) {
+          if (onlyThrough) clear += throughput;
+          else light += throughput * sky(d, !diffuseLast);
+          break;
+        }
+        if (inGlass) throughput *= exp(-tint * hit.t);
+        Surface s = surfaceAt(hit);
+        vec3 p = o + d * hit.t;
+        bool front = dot(s.ng, d) < 0.0;
+        vec3 ng = front ? s.ng : -s.ng;
+        vec3 n = dot(s.n, ng) < 0.0 ? reflect(s.n, ng) : s.n;
+        if (!front && glass <= 0.0) n = -s.n;
+        light += throughput * s.emission;
+        if (glass > 0.0 && rnd() < glass) {
+          // Glass: reflected or bent through, as much as the angle says
+          vec3 m = glassRough > 0.01 ? facet(n, glassRough) : n;
+          float eta = front ? 1.0 / ior : ior;
+          float cosi = clamp(dot(-d, m), 0.0, 1.0);
+          float f = dielectric(cosi, eta);
+          if (rnd() < f) {
+            d = reflect(d, m);
+            onlyThrough = false;
+            o = p + ng * 1e-4;
+          } else {
+            vec3 bent = refract(d, m, eta);
+            if (dot(bent, bent) < 1e-8) {
+              d = reflect(d, m);
+              o = p + ng * 1e-4;
+            } else {
+              d = normalize(bent);
+              o = p - ng * 1e-4;
+              inGlass = front;
+              tint = -log(max(s.albedo, vec3(0.02))) * density * 6.0;
+            }
+          }
+          diffuseLast = false;
+          continue;
+        }
+        onlyThrough = false;
+        vec3 v = -d;
+        float nv = max(dot(n, v), 1e-4);
+        vec3 f0 = mix(vec3(0.08 * specular), s.albedo, s.metal);
+        float glossy = mix(0.15 + 0.6 * (1.0 - s.rough) * specular, 1.0, s.metal);
+        // Lights, straight to each, for the diffuse part
+        vec3 diffuseColor = s.albedo * (1.0 - s.metal);
+        if (dot(diffuseColor, diffuseColor) > 0.0) {
+          for (int i = 0; i < ${MAX_LIGHTS}; i++) {
+            if (i >= lightCount) break;
+            vec3 l;
+            float far;
+            vec3 strength = lightColor[i];
+            if (lightType[i] == 0) {
+              l = cone(lightAt[i], lightReach[i]);
+              far = 1e6;
+            } else {
+              vec3 target = lightAt[i] + cone(vec3(0.0, 0.0, 1.0), -1.0) * lightReach[i] * 0.9;
+              vec3 to = target - p;
+              far = length(to);
+              l = to / far;
+              float distance = far * scale;
+              strength *= 4.0 / (1.0 + distance * distance);
+            }
+            float nl = dot(n, l);
+            if (nl <= 0.0) continue;
+            light += throughput * diffuseColor * (1.0 - glossy) * strength * nl * shadowed(p + ng * 1e-4, l, far);
+          }
+        }
+        if (rnd() < glossy) {
+          vec3 m = facet(n, s.rough);
+          vec3 l = reflect(d, m);
+          float nl = dot(n, l);
+          if (nl <= 0.0) break;
+          float vm = max(dot(v, m), 1e-4);
+          vec3 f = f0 + (1.0 - f0) * pow(1.0 - vm, 5.0);
+          throughput *= f * smith(nv, nl, s.rough) * vm / (nv * max(dot(n, m), 1e-4));
+          d = l;
+          diffuseLast = false;
+        } else {
+          d = cosine(n);
+          throughput *= diffuseColor;
+          diffuseLast = true;
+        }
+        o = p + ng * 1e-4;
+        if (bounce > 2) {
+          float keep = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.05, 0.95);
+          if (rnd() > keep) break;
+          throughput /= keep;
+        }
+      }
+      // What came straight through glass shows what's behind the layer:
+      // it's let through as transparency, the glass's color kept in the
+      // pixel, so over white it's exactly as tinted as the light that
+      // came through, and over dark it glows faintly in that color
+      float lowest = min(clear.r, min(clear.g, clear.b));
+      // A rare path straight to a small light can be far brighter than the
+      // rest, a speck that takes many samples to fade: it's held down
+      float peak = max(light.r, max(light.g, light.b));
+      if (peak > 6.0) light *= 6.0 / peak;
+      vec4 sampled = vec4(light + (clear - lowest) * 0.5, 1.0 - clamp(lowest, 0.0, 1.0));
+      vec4 before = texelFetch(previous, pixel, 0);
+      outColor = before + (sampled - before) / (sampleIndex + 1.0);
+    }`;
+  // The traced image, averaged so far, as the drawn one is: rolled off
+  // into white rather than clipped, and premultiplied
+  // Lightly smoothed first, among neighbors of nearly the same color, so
+  // grain clears sooner without blurring edges, less the more samples
+  const SETTLE_FRAGMENT = `#version 300 es
+    precision highp float;
+    uniform sampler2D traced;
+    uniform float spread;
+    out vec4 outColor;
+    void main() {
+      ivec2 p = ivec2(gl_FragCoord.xy);
+      ivec2 last = textureSize(traced, 0) - 1;
+      vec4 middle = texelFetch(traced, p, 0);
+      vec4 c = vec4(0.0);
+      float total = 0.0;
+      for (int y = -2; y <= 2; y++) {
+        for (int x = -2; x <= 2; x++) {
+          vec4 s = texelFetch(traced, clamp(p + ivec2(x, y), ivec2(0), last), 0);
+          vec4 d = s - middle;
+          float w = exp(-float(x * x + y * y) / 4.5 - dot(d, d) / max(spread * spread, 1e-6));
+          c += s * w;
+          total += w;
+        }
+      }
+      c /= total;
+      float a = clamp(c.a, 0.0, 1.0);
+      if (a <= 0.0) {
+        outColor = vec4(0.0);
+        return;
+      }
+      vec3 color = max(c.rgb / a, 0.0);
+      vec3 over = max(color - 0.8, 0.0);
+      color = min(color, 0.8) + 0.2 * (1.0 - exp(-over / 0.2));
+      color = pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2));
+      outColor = vec4(color * a, a);
+    }`;
+
   // How large the model is drawn in its layer, 1 filling it. With `fit`,
   // the layer's resized to the scale instead, once the image's made
   const fitGrowth = (settings) => (settings.fit ? settings.scale / (settings.fitScale || 100) : 1);
@@ -1377,13 +1771,22 @@
       const composite = link(COMPOSITE_FRAGMENT, POST_VERTEX);
       const normal = link(NORMAL_FRAGMENT);
       const edge = link(EDGE_FRAGMENT, POST_VERTEX);
+      // The ray tracer's, which a GPU without float targets or with too few
+      // texture units can do without
+      const trace = gl.getExtension("EXT_color_buffer_float") ? link(TRACE_FRAGMENT, POST_VERTEX) : null;
+      const settle = trace && link(SETTLE_FRAGMENT, POST_VERTEX);
       if (!main || !depth || !down || !up || !composite || !normal || !edge) {
         gl = null;
         return false;
       }
       [program, at] = main;
       [depthProgram, depthAt] = depth;
-      post = { down, up, composite, normal, edge };
+      post = { down, up, composite, normal, edge, trace: trace && settle ? trace : null, settle };
+      if (post.trace) {
+        gl.useProgram(trace[0]);
+        [["tris", 7], ["norms", 8], ["coords", 9], ["nodes", 10], ["mats", 11], ["maps", 12], ["previous", 13]].forEach(([name, unit]) => gl.uniform1i(trace[1][name], unit));
+      }
+      sums.clear();
       atlas = null;
       prepass = null;
       target = null;
@@ -1621,6 +2024,7 @@
       }
       for (const texture of entry.textures) gl.deleteTexture(texture);
       for (const texture of entry.picked?.values() ?? []) gl.deleteTexture(texture);
+      forgetTraced(scene);
       gpu.delete(scene);
       uploaded.delete(scene);
     };
@@ -1775,16 +2179,396 @@
       return atlas;
     };
 
+
+    // ---------- Ray tracing ----------
+
+    // The model's triangles in the model's space, sized to fit a sphere of
+    // 1, sorted into a tree of boxes, each split where the two halves'
+    // surface areas cost least to search (binned SAH)
+    const treeOf = (scene) => {
+      const looks = [];
+      const lookIndex = new Map();
+      let total = 0;
+      for (const { indices } of scene.meshes) total += indices.length / 3;
+      const corners = new Float32Array(total * 9);
+      const normals = new Float32Array(total * 9);
+      const coords = new Float32Array(total * 6);
+      const material = new Float32Array(total);
+      const [cx, cy, cz] = scene.center;
+      const r = scene.radius || 1;
+      let t = 0;
+      for (const { positions, normals: vertexNormals, uvs, projected, indices, material: look } of scene.meshes) {
+        if (!lookIndex.has(look)) {
+          lookIndex.set(look, looks.length);
+          looks.push({ look, uvs: !!uvs && !projected });
+        }
+        const id = lookIndex.get(look);
+        for (let k = 0; k < indices.length; k += 3, t++) {
+          for (let c = 0; c < 3; c++) {
+            const i = indices[k + c];
+            corners.set([(positions[i * 3] - cx) / r, (positions[i * 3 + 1] - cy) / r, (positions[i * 3 + 2] - cz) / r], t * 9 + c * 3);
+            normals.set([vertexNormals[i * 3], vertexNormals[i * 3 + 1], vertexNormals[i * 3 + 2]], t * 9 + c * 3);
+            if (uvs) coords.set([uvs[i * 2], uvs[i * 2 + 1]], t * 6 + c * 2);
+          }
+          material[t] = id;
+        }
+      }
+      const order = new Uint32Array(total);
+      for (let i = 0; i < total; i++) order[i] = i;
+      const middle = new Float32Array(total * 3);
+      const low = new Float32Array(total * 3);
+      const high = new Float32Array(total * 3);
+      for (let i = 0; i < total; i++) {
+        for (let axis = 0; axis < 3; axis++) {
+          const [a, b, c] = [corners[i * 9 + axis], corners[i * 9 + 3 + axis], corners[i * 9 + 6 + axis]];
+          low[i * 3 + axis] = Math.min(a, b, c);
+          high[i * 3 + axis] = Math.max(a, b, c);
+          middle[i * 3 + axis] = (a + b + c) / 3;
+        }
+      }
+      const nodes = [];
+      const BINS = 12;
+      const area = (box) => {
+        const [x, y, z] = [box[3] - box[0], box[4] - box[1], box[5] - box[2]];
+        return x < 0 ? 0 : x * y + y * z + z * x;
+      };
+      const boundsOf = (from, to) => {
+        const box = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+        for (let k = from; k < to; k++) {
+          const i = order[k];
+          for (let axis = 0; axis < 3; axis++) {
+            box[axis] = Math.min(box[axis], low[i * 3 + axis]);
+            box[axis + 3] = Math.max(box[axis + 3], high[i * 3 + axis]);
+          }
+        }
+        return box;
+      };
+      const work = [[0, 0, total]];
+      nodes.push(null);
+      while (work.length) {
+        const [index, from, to] = work.pop();
+        const box = boundsOf(from, to);
+        const count = to - from;
+        let split = -1;
+        if (count > 4) {
+          // The cheapest of a few planes across each axis
+          let best = count * area(box);
+          let bestAxis = -1;
+          let bestAt = 0;
+          for (let axis = 0; axis < 3; axis++) {
+            let [lo, hi] = [Infinity, -Infinity];
+            for (let k = from; k < to; k++) {
+              const value = middle[order[k] * 3 + axis];
+              lo = Math.min(lo, value);
+              hi = Math.max(hi, value);
+            }
+            if (hi - lo < 1e-9) continue;
+            const bins = Array.from({ length: BINS }, () => ({ count: 0, box: [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity] }));
+            for (let k = from; k < to; k++) {
+              const i = order[k];
+              const bin = bins[Math.min(BINS - 1, Math.floor(((middle[i * 3 + axis] - lo) / (hi - lo)) * BINS))];
+              bin.count++;
+              for (let a = 0; a < 3; a++) {
+                bin.box[a] = Math.min(bin.box[a], low[i * 3 + a]);
+                bin.box[a + 3] = Math.max(bin.box[a + 3], high[i * 3 + a]);
+              }
+            }
+            for (let cut = 1; cut < BINS; cut++) {
+              const sides = [[0, cut], [cut, BINS]].map(([a, b]) => {
+                const merged = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+                let n = 0;
+                for (let k = a; k < b; k++) {
+                  n += bins[k].count;
+                  for (let e = 0; e < 3; e++) {
+                    merged[e] = Math.min(merged[e], bins[k].box[e]);
+                    merged[e + 3] = Math.max(merged[e + 3], bins[k].box[e + 3]);
+                  }
+                }
+                return n * area(merged);
+              });
+              const cost = 0.5 * count * area(box) + sides[0] + sides[1];
+              if (cost < best) {
+                best = cost;
+                bestAxis = axis;
+                bestAt = lo + ((hi - lo) * cut) / BINS;
+              }
+            }
+          }
+          if (bestAxis >= 0) {
+            let a = from;
+            let b = to - 1;
+            while (a <= b) {
+              if (middle[order[a] * 3 + bestAxis] < bestAt) a++;
+              else {
+                [order[a], order[b]] = [order[b], order[a]];
+                b--;
+              }
+            }
+            if (a > from && a < to) split = a;
+          }
+          // Too many alike to split by area: halved instead
+          if (split < 0 && count > 16) split = from + (count >> 1);
+        }
+        if (split < 0) {
+          nodes[index] = { box, first: from, count };
+          continue;
+        }
+        const left = nodes.length;
+        nodes.push(null, null);
+        nodes[index] = { box, first: left, count: 0 };
+        work.push([left, from, split], [left + 1, split, to]);
+      }
+      const texels = (count) => new Float32Array(TRACE_WIDTH * Math.max(1, Math.ceil(count / TRACE_WIDTH)) * 4);
+      const nodeData = texels(nodes.length * 2);
+      nodes.forEach(({ box, first, count }, i) => {
+        nodeData.set([box[0], box[1], box[2], first, box[3], box[4], box[5], count], i * 8);
+      });
+      const triData = texels(total * 3);
+      const normalData = texels(total * 3);
+      const coordData = texels(total * 2);
+      for (let k = 0; k < total; k++) {
+        const i = order[k];
+        for (let c = 0; c < 3; c++) {
+          triData.set([corners[i * 9 + c * 3], corners[i * 9 + c * 3 + 1], corners[i * 9 + c * 3 + 2], material[i]], (k * 3 + c) * 4);
+          normalData.set([normals[i * 9 + c * 3], normals[i * 9 + c * 3 + 1], normals[i * 9 + c * 3 + 2], 0], (k * 3 + c) * 4);
+        }
+        coordData.set([coords[i * 6], coords[i * 6 + 1], coords[i * 6 + 2], coords[i * 6 + 3], coords[i * 6 + 4], coords[i * 6 + 5], 0, 0], k * 8);
+      }
+      return { looks, triData, normalData, coordData, nodeData };
+    };
+
+    const floatTexture = (data) => {
+      const texture = gl.createTexture();
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      const height = data.length / 4 / TRACE_WIDTH;
+      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, TRACE_WIDTH, height);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, TRACE_WIDTH, height, gl.RGBA, gl.FLOAT, data);
+      for (const [key, value] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST]]) gl.texParameteri(gl.TEXTURE_2D, key, value);
+      return texture;
+    };
+    // The scene's tree and triangles on the GPU, made once a model, and
+    // its materials and textures, made again when the textures picked for
+    // it change
+    const traced = new WeakMap();
+    const MAP_SIZE = 1024;
+    const traceDataOf = (scene) => {
+      let entry = traced.get(scene);
+      if (!entry || entry.gl !== gl) {
+        const tree = treeOf(scene);
+        entry = {
+          gl,
+          looks: tree.looks,
+          tris: floatTexture(tree.triData),
+          norms: floatTexture(tree.normalData),
+          coords: floatTexture(tree.coordData),
+          nodes: floatTexture(tree.nodeData),
+          mats: null,
+          maps: null,
+          sources: "",
+        };
+        traced.set(scene, entry);
+      }
+      // Each material's texture, as picked or its own, a layer each
+      const images = entry.looks.map(({ look, uvs }) => (uvs ? (scene.picked.get(look.name) ?? scene.picked.get("*"))?.bitmap ?? look.texture ?? null : null));
+      const layers = [...new Set(images.filter(Boolean))];
+      for (const image of layers) image.__ligmaSwatch ??= Math.random();
+      const sources = layers.map((image) => image.__ligmaSwatch).join();
+      if (!entry.mats || entry.sources !== sources) {
+        if (entry.mats) gl.deleteTexture(entry.mats);
+        if (entry.maps) gl.deleteTexture(entry.maps);
+        const data = new Float32Array(TRACE_WIDTH * 4);
+        entry.looks.forEach(({ look }, i) => {
+          const chosen = images[i] && images[i] !== look.texture;
+          const color = chosen ? [1, 1, 1] : look.color.slice(0, 3);
+          data.set([...color, look.color[3], look.metal, look.rough, look.emissive[0], look.emissive[1], look.emissive[2], images[i] ? layers.indexOf(images[i]) : -1, 0, 0], i * 12);
+        });
+        entry.mats = floatTexture(data);
+        gl.activeTexture(gl.TEXTURE0);
+        entry.maps = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D_ARRAY, entry.maps);
+        const side = layers.length ? MAP_SIZE : 1;
+        gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.RGBA8, side, side, Math.max(1, layers.length));
+        const canvas = typeof OffscreenCanvas === "function" ? new OffscreenCanvas(side, side) : Object.assign(document.createElement("canvas"), { width: side, height: side });
+        const context = canvas.getContext("2d", { willReadFrequently: true });
+        layers.forEach((image, i) => {
+          context.clearRect(0, 0, side, side);
+          context.drawImage(image, 0, 0, side, side);
+          gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, i, side, side, 1, gl.RGBA, gl.UNSIGNED_BYTE, context.getImageData(0, 0, side, side));
+        });
+        gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        entry.sources = sources;
+      }
+      return entry;
+    };
+    const forgetTraced = (scene) => {
+      const entry = traced.get(scene);
+      if (!entry || entry.gl !== gl) return;
+      for (const texture of [entry.tris, entry.norms, entry.coords, entry.nodes, entry.mats, entry.maps]) gl.deleteTexture(texture);
+      traced.delete(scene);
+    };
+
+    // The samples added up so far, by the image's size, kept while what's
+    // drawn stays the same, so each call adds to them
+    const sums = new Map();
+    const sumFor = (width, height) => {
+      const key = `${width}x${height}`;
+      let sum = sums.get(key);
+      if (sum?.gl === gl) {
+        sums.delete(key);
+        sums.set(key, sum);
+        return sum;
+      }
+      const make = () => {
+        const texture = gl.createTexture();
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, texture);
+        gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, width, height);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        const framebuffer = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+        return { texture, framebuffer };
+      };
+      sum = { gl, width, height, buffers: [make(), make()], count: 0, key: "" };
+      sums.set(key, sum);
+      // The few last used are kept: the preview's, the canvas's and the
+      // image's
+      while (sums.size > 3) {
+        const [oldest, dropped] = sums.entries().next().value;
+        sums.delete(oldest);
+        if (dropped.gl === gl) for (const { texture, framebuffer } of dropped.buffers) {
+          gl.deleteTexture(texture);
+          gl.deleteFramebuffer(framebuffer);
+        }
+      }
+      return sum;
+    };
+    const traceable = () => !!gl?.getExtension("EXT_color_buffer_float") && !!post?.trace;
+
+    // Adds `samples` samples a pixel to the image of `scene` as `settings`
+    // say, starting over when anything drawn has changed, and settles the
+    // result into `into`. Returns how many it has
+    const tracePixels = (scene, settings, width, height, samples, view, into, reset = false) => {
+      const data = traceDataOf(scene);
+      const sum = sumFor(width, height);
+      const { turn3, size, distance, fov, aspect } = view;
+      const { hash, size: kept, ...drawn } = settings;
+      const key = JSON.stringify([data.sources, drawn, width, height]);
+      if (sum.key !== key || sum.scene !== scene || reset) {
+        sum.key = key;
+        sum.scene = scene;
+        sum.count = 0;
+      }
+      const [program, at] = post.trace;
+      gl.useProgram(program);
+      gl.disable(gl.DEPTH_TEST);
+      gl.disable(gl.BLEND);
+      gl.disable(gl.CULL_FACE);
+      // The model's space: the camera and lights turned back by the model's
+      // turn, and sized down by its scale
+      const back = (v) => [turn3[0] * v[0] + turn3[1] * v[1] + turn3[2] * v[2], turn3[3] * v[0] + turn3[4] * v[1] + turn3[5] * v[2], turn3[6] * v[0] + turn3[7] * v[1] + turn3[8] * v[2]];
+      const camOrigin = back([0, 0, distance]).map((value) => value / size);
+      const camTurn = new Float32Array([turn3[0], turn3[3], turn3[6], turn3[1], turn3[4], turn3[7], turn3[2], turn3[5], turn3[8]]);
+      const lights = (settings.lights ?? []).filter((light) => light.on !== false).slice(0, MAX_LIGHTS);
+      const types = new Int32Array(MAX_LIGHTS);
+      const places = new Float32Array(MAX_LIGHTS * 3);
+      const colors = new Float32Array(MAX_LIGHTS * 3);
+      const reaches = new Float32Array(MAX_LIGHTS);
+      lights.forEach((light, i) => {
+        colors.set(hexToLinear(light.color).map((value) => (value * light.intensity) / 100), i * 3);
+        const lightSize = clamp(light.size, 0, 100) / 100;
+        if (light.type === "point") {
+          types[i] = 1;
+          places.set(back(light.position).map((value) => value / size), i * 3);
+          reaches[i] = 0.04 + lightSize * 0.5;
+        } else {
+          places.set(back(sunDirection(light)), i * 3);
+          reaches[i] = Math.cos(0.02 + lightSize * 0.35);
+        }
+      });
+      const unit = (index, target, texture) => {
+        gl.activeTexture(gl.TEXTURE0 + index);
+        gl.bindTexture(target, texture);
+      };
+      unit(7, gl.TEXTURE_2D, data.tris);
+      unit(8, gl.TEXTURE_2D, data.norms);
+      unit(9, gl.TEXTURE_2D, data.coords);
+      unit(10, gl.TEXTURE_2D, data.nodes);
+      unit(11, gl.TEXTURE_2D, data.mats);
+      unit(12, gl.TEXTURE_2D_ARRAY, data.maps);
+      gl.uniform2f(at.frame, width, height);
+      gl.uniform3fv(at.camOrigin, camOrigin);
+      gl.uniformMatrix3fv(at.camTurn, false, camTurn);
+      gl.uniform1f(at.tanHalf, Math.tan(fov / 2));
+      gl.uniform1f(at.aspect, aspect);
+      gl.uniform1f(at.scale, size);
+      gl.uniform1i(at.lightCount, lights.length);
+      gl.uniform1iv(at.lightType, types);
+      gl.uniform3fv(at.lightAt, places);
+      gl.uniform3fv(at.lightColor, colors);
+      gl.uniform1fv(at.lightReach, reaches);
+      gl.uniform3fv(at.upDir, back([0, 1, 0]));
+      gl.uniform3fv(at.ambientColor, hexToLinear(settings.ambientColor).map((value) => (value * settings.ambient) / 100));
+      gl.uniform3fv(at.envDir, back(sunDirection({ azimuth: settings.envAzimuth ?? 160, elevation: settings.envElevation ?? 20 })));
+      gl.uniform3fv(at.envColor, hexToLinear(settings.envColor ?? "#ffffff").map((value) => (value * clamp(settings.env ?? 0, 0, 400)) / 100));
+      gl.uniform1f(at.envEdge, Math.cos(((10 + (clamp(settings.envSize ?? 50, 0, 100) / 100) * 160) * Math.PI) / 180));
+      gl.uniform1f(at.envSoft, 0.02 + (clamp(settings.envSoftness ?? 40, 0, 100) / 100) * 0.5);
+      gl.uniform1f(at.glass, clamp(settings.glass ?? 0, 0, 100) / 100);
+      gl.uniform1f(at.ior, 1 + (clamp(settings.refraction ?? DEFAULTS.refraction, 0, 100) / 100) * 1.1);
+      gl.uniform1f(at.glassRough, (clamp(settings.frost ?? DEFAULTS.frost, 0, 100) / 100) ** 2 * 0.45);
+      gl.uniform1f(at.density, clamp(settings.glassDensity ?? DEFAULTS.glassDensity, 0, 100) / 100);
+      gl.uniform1f(at.specular, settings.specular / 100);
+      gl.uniform1f(at.shininess, settings.shininess / 100);
+      gl.uniform1f(at.metalness, clamp(settings.metalness ?? 0, 0, 100) / 100);
+      gl.uniform1i(at.bounces, 10);
+      gl.bindVertexArray(empty);
+      gl.viewport(0, 0, width, height);
+      for (let k = 0; k < samples; k++) {
+        const [from, to] = sum.count % 2 ? sum.buffers : [sum.buffers[1], sum.buffers[0]];
+        gl.bindFramebuffer(gl.FRAMEBUFFER, to.framebuffer);
+        unit(13, gl.TEXTURE_2D, from.texture);
+        gl.uniform1f(at.sampleIndex, sum.count);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        sum.count++;
+      }
+      if (!into) {
+        gl.bindVertexArray(null);
+        gl.activeTexture(gl.TEXTURE0);
+        return sum.count;
+      }
+      // Settled into the drawn image's place
+      const latest = sum.count % 2 ? sum.buffers[0] : sum.buffers[1];
+      const [settle, settleAt] = post.settle;
+      gl.useProgram(settle);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, into.framebuffer);
+      unit(13, gl.TEXTURE_2D, latest.texture);
+      gl.uniform1i(settleAt.traced, 13);
+      gl.uniform1f(settleAt.spread, 0.6 / Math.sqrt(sum.count));
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      gl.bindVertexArray(null);
+      gl.activeTexture(gl.TEXTURE0);
+      return sum.count;
+    };
+
     // Draws `scene` as `settings` say, `width` by `height` pixels, and
     // returns the pixels as ImageData, or null without WebGL 2
     // `supersample` draws it that many times larger and scales it down,
     // for the image the layer keeps: bevels thinner than a pixel come out
     // as faint lines rather than broken dashes
-    const draw = (scene, settings, width, height, supersample = 1) => {
+    // `options.samples`, how many samples a pixel the ray tracer adds this
+    // time; `options.onlyTrace` adds them without making the image
+    const draw = (scene, settings, width, height, supersample = 1, options = {}) => {
       if (!start()) return null;
       width = Math.max(1, Math.round(width));
       height = Math.max(1, Math.round(height));
+      const raytraced = settings.quality === "raytraced" && traceable();
       const limit = Math.min(8192, gl.getParameter(gl.MAX_RENDERBUFFER_SIZE), gl.getParameter(gl.MAX_TEXTURE_SIZE));
+      // Traced samples land anywhere in a pixel, so it's never drawn larger
+      if (raytraced) supersample = 1;
       let factor = Math.max(1, Math.min(supersample, 4, Math.floor(limit / Math.max(width, height))));
       let frame = targetFor(width * factor, height * factor);
       gl.bindFramebuffer(gl.FRAMEBUFFER, frame.drawn);
@@ -1811,9 +2595,17 @@
       const clipFar = distance + size * 1.2 + 1;
       const projection = perspective(fov, aspect, clipNear, clipFar);
       const turn3 = new Float32Array([turn[0], turn[1], turn[2], turn[4], turn[5], turn[6], turn[8], turn[9], turn[10]]);
+      const view = { turn3, size, distance, fov, aspect };
+      if (raytraced && options.onlyTrace) {
+        tracePixels(scene, settings, width, height, options.samples ?? 1, view, null, options.reset);
+        return null;
+      }
       const entry = upload(scene);
       const { parts } = entry;
       const enhanced = settings.quality === "enhanced";
+      let samples = 0;
+      if (raytraced) samples = tracePixels(scene, settings, width, height, options.samples ?? 1, view, frame.scene, options.reset);
+      else {
 
       // The lights, in view space. The model's middle is `distance` in
       // front of the camera; points are placed from it, in model sizes
@@ -2007,6 +2799,7 @@
       gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, frame.scene.framebuffer);
       gl.blitFramebuffer(0, 0, inner, innerHeight, 0, 0, inner, innerHeight, gl.COLOR_BUFFER_BIT, gl.NEAREST);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      }
       // The edge light, from the model's normals drawn again plainly, its
       // lines as wide at any size the image's made
       let lit = frame.scene;
@@ -2097,11 +2890,24 @@
         freeColorTarget(output);
         output = null;
       }
-      return new ImageData(pixels, width, height);
+      const image = new ImageData(pixels, width, height);
+      image.samples = samples;
+      return image;
     };
 
     const png = async (scene, settings, width, height) => {
-      const image = draw(scene, settings, width, height, 2);
+      let image;
+      if (settings.quality === "raytraced" && start() && traceable()) {
+        // A few samples at a time, letting the page carry on between
+        const total = clamp(Math.round(settings.samples ?? DEFAULTS.samples), 1, 4096);
+        let have = 0;
+        while (have < total - 4) {
+          draw(scene, settings, width, height, 1, { samples: 4, onlyTrace: true, reset: have === 0 });
+          have += 4;
+          await new Promise((done) => setTimeout(done, 0));
+        }
+        image = draw(scene, settings, width, height, 1, { samples: total - have, reset: have === 0 });
+      } else image = draw(scene, settings, width, height, 2);
       if (!image) return null;
       const surface = typeof OffscreenCanvas === "function" ? new OffscreenCanvas(image.width, image.height) : Object.assign(document.createElement("canvas"), { width: image.width, height: image.height });
       surface.getContext("2d").putImageData(image, 0, 0);
@@ -2331,7 +3137,14 @@
       choices: [
         { value: "standard", label: "Standard", title: "Quick to draw, lit without shadows" },
         { value: "enhanced", label: "Enhanced", title: "Soft shadows from each light and shade in the creases, slower to draw" },
+        { value: "raytraced", label: "Ray traced", title: "Light followed through the model as Cycles does: real reflections, glass that bends light, soft shadows and light bouncing between parts. The preview clears up over a few seconds, and the image takes longer to make" },
       ],
+    },
+    {
+      key: "samples",
+      label: "Samples",
+      visible: (settings) => settings.quality === "raytraced",
+      choices: [64, 128, 256, 512].map((value) => ({ value, label: String(value), title: `${value} samples a pixel for the image: more is smoother and slower` })),
     },
     { key: "softness", label: "Softness", min: 0, max: 100, unit: "%", visible: (settings) => settings.quality === "enhanced", hint: "How soft the shadows are. They're sharpest where they meet what casts them, as real ones are" },
     {
@@ -2568,13 +3381,17 @@
       const [boxWidth, boxHeight] = [node.width * grow, node.height * grow];
       const [ox, oy] = [(node.width - boxWidth) / 2, (node.height - boxHeight) / 2];
       const ratio = devicePixelRatio || 1;
-      const scale = Math.min(1, 2048 / Math.max(boxWidth * zoom * ratio, boxHeight * zoom * ratio));
+      // Traced, it's drawn smaller, as each sample costs far more
+      const tracing = current.settings.quality === "raytraced";
+      const scale = Math.min(1, (tracing ? 1024 : 2048) / Math.max(boxWidth * zoom * ratio, boxHeight * zoom * ratio));
       const [width, height] = [Math.max(1, Math.round(boxWidth * zoom * ratio * scale)), Math.max(1, Math.round(boxHeight * zoom * ratio * scale))];
-      const drawn = renderer.draw(current.scene, current.settings, width, height);
+      const drawn = renderer.draw(current.scene, current.settings, width, height, 1, { samples: 2 });
       if (!drawn) return;
       if (picture.width !== width || picture.height !== height) Object.assign(picture, { width, height });
       const context = picture.getContext("2d");
       context.putImageData(drawn, 0, 0);
+      // Clearing up while it's left alone, until its image is made
+      if (drawn.samples && drawn.samples < OVERLAY_SAMPLES) overlay.frame = requestAnimationFrame(() => placeOverlay(current));
       if (current.dirty || current.dragging) hideImage(current);
       Object.assign(picture.style, {
         width: `${boxWidth * zoom}px`,
@@ -2616,6 +3433,9 @@
     );
   }
 
+  // How many samples a pixel the traced preview and canvas clear up to
+  const PREVIEW_SAMPLES = 384;
+  const OVERLAY_SAMPLES = 96;
   const drawPreview = () => {
     const current = edit;
     if (!current?.preview) return;
@@ -2632,7 +3452,7 @@
       if (current.mode === "lights") [width, height] = [width * LIGHTS_ZOOM, height * LIGHTS_ZOOM];
       const [pixelWidth, pixelHeight] = [Math.round(box.width * ratio), Math.round(box.height * ratio)];
       if (preview.width !== pixelWidth || preview.height !== pixelHeight) Object.assign(preview, { width: pixelWidth, height: pixelHeight });
-      const drawn = renderer.draw(current.scene, current.settings, width * ratio, height * ratio);
+      const drawn = renderer.draw(current.scene, current.settings, width * ratio, height * ratio, 1, { samples: current.dragging ? 1 : 2 });
       const context = preview.getContext("2d");
       context.clearRect(0, 0, pixelWidth, pixelHeight);
       const [left, top] = [Math.round(((box.width - width) / 2) * ratio), Math.round(((box.height - height) / 2) * ratio)];
@@ -2652,6 +3472,8 @@
       placeLamp(current);
       drawGizmo(current);
       drawPresets(current);
+      // Traced, it clears up a few samples a frame while left alone
+      if (drawn?.samples && drawn.samples < PREVIEW_SAMPLES && current === edit) drawPreview();
     });
   };
 
