@@ -1079,24 +1079,40 @@
   let edit = null;
 
   const ROOT = "data-ligma-3d";
+  // The layer whose editor is loading its model, so it's opened once
+  let opening = null;
+  // The layer whose editor was closed with its X, Escape or Edit 3D, so it
+  // doesn't open again until something else is selected
+  let dismissed = null;
   const open = async (node) => {
     const figma = api();
-    if (!figma || !state.on) return;
+    if (!figma || !state.on || opening) return;
     const settings = settingsOf(node);
     if (!settings) return;
     close();
+    opening = node;
+    dismissed = null;
     let scene;
     try {
       scene = await sceneOf(node, settings);
     } catch (error) {
       console.warn("Ligma 3D:", error);
       notify(figma, REASONS[error instanceof ModelError ? error.message : ""] ?? "Couldn't read the model");
+      // Not tried again on its own while it stays selected
+      dismissed = node.id;
       return;
+    } finally {
+      opening = null;
     }
-    if (node.removed) return;
+    if (node.removed || selectedModel(figma) !== node) return;
+    close();
     edit = { node, settings, scene, hash: settings.hash, dirty: false, committing: null, dragging: false, timer: 0 };
     build(edit);
     drawPreview();
+  };
+  const dismiss = () => {
+    if (edit) dismissed = edit.node.id;
+    close();
   };
 
   const close = () => {
@@ -1304,7 +1320,7 @@
     file.title = current.settings.file ?? "";
     const closeButton = head.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "icon", title: "Close", innerHTML: ICONS.close }));
     closeButton.setAttribute("aria-label", "Close");
-    closeButton.addEventListener("click", () => close());
+    closeButton.addEventListener("click", () => dismiss());
 
     const preview = panel.appendChild(document.createElement("canvas"));
     preview.className = "preview";
@@ -1430,7 +1446,7 @@
       event.stopPropagation();
       if (event.key === "Escape") {
         event.preventDefault();
-        close();
+        dismiss();
       }
     });
     for (const type of ["pointerdown", "mousedown", "wheel", "copy", "paste", "cut"]) panel.addEventListener(type, (event) => event.stopPropagation());
@@ -1510,24 +1526,34 @@
     }
     if (!button) {
       button = Object.assign(document.createElement("button"), { type: "button", className: crop.className });
-      button.dataset.ligma3dBar = "";
+      button.setAttribute("data-ligma-3d-bar", "");
       const label = crop.querySelector("span")?.cloneNode(false) ?? document.createElement("span");
       label.textContent = "Edit 3D";
       button.innerHTML = ICONS.cube;
       button.append(label);
+      // Pressed here, not handed to Figma's bar first, which may take the
+      // press for itself
+      for (const type of ["pointerdown", "mousedown"]) {
+        button.addEventListener(type, (event) => {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+        });
+      }
       button.addEventListener("click", (event) => {
         event.preventDefault();
         event.stopImmediatePropagation();
         const target = selectedModel(api());
-        if (edit?.node === target) close();
-        else if (target) open(target);
+        if (!target) return;
+        if (edit?.node === target) dismiss();
+        else open(target);
       });
     }
     if (crop.previousElementSibling !== button) crop.before(button);
   };
 
-  // Closes the editor once its layer isn't the one selected, takes in an
-  // undo or redo, and makes the image again once the layer's resized
+  // Opens the editor for a 3D layer once it's selected and closes it once
+  // it isn't, takes in an undo or redo, and makes the image again once the
+  // layer's resized
   const tick = () => {
     const figma = state.on && api();
     if (!figma) {
@@ -1552,7 +1578,10 @@
       if (current.overlay) placeOverlay(current);
     }
     const node = selectedModel(figma);
+    if (dismissed && dismissed !== node?.id) dismissed = null;
     if (!node) return;
+    // Its editor opens with it, as After Effects' Effect Controls do
+    if (!edit && !opening && dismissed !== node.id) open(node);
     const saved = settingsOf(node);
     const [width, height] = saved?.size ?? [0, 0];
     if (!saved || (Math.abs(node.width - width) < 0.5 && Math.abs(node.height - height) < 0.5)) return;

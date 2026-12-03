@@ -11,7 +11,9 @@
 //! the picture was made with in `ligma`/`3d`, so anyone with Ligma can edit
 //! it again, in any copy of the file. Without Ligma it's a plain image
 //!
-//! Edit 3D in the image bar opens a panel with a preview, dragged to orbit
+//! Selecting a 3D layer opens a panel, as After Effects' Effect Controls
+//! do, until its X or Escape closes it; Edit 3D in the image bar opens or
+//! closes it too. The panel has a preview, dragged to orbit
 //! the model, and After Effects' controls: X, Y and Z Rotation and Scale,
 //! the camera's Angle of View, a parallel light's intensity, color, angle
 //! and elevation, an ambient light and the material's specular and
