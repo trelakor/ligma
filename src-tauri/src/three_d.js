@@ -492,6 +492,57 @@
     let looks = new Map();
     const groups = new Map();
     let group = null;
+    // A face of more than three corners in triangles. Cut off one corner at
+    // a time, only where the triangle it makes is inside the face, so a
+    // concave one, as a logo's outline exported as one face, isn't spread
+    // over its own gaps
+    const triangulate = (points) => {
+      const count = points.length;
+      const fan = () => Array.from({ length: count - 2 }, (_, i) => [0, i + 1, i + 2]);
+      const normal = [0, 0, 0];
+      for (let i = 0; i < count; i++) {
+        const [a, b] = [points[i], points[(i + 1) % count]];
+        normal[0] += (a[1] - b[1]) * (a[2] + b[2]);
+        normal[1] += (a[2] - b[2]) * (a[0] + b[0]);
+        normal[2] += (a[0] - b[0]) * (a[1] + b[1]);
+      }
+      const axis = normal.map(Math.abs).indexOf(Math.max(...normal.map(Math.abs)));
+      if (!normal[axis]) return fan();
+      // Flat, in the plane facing most along the normal, turning the way
+      // the face does
+      const [x, y] = axis === 0 ? [1, 2] : axis === 1 ? [2, 0] : [0, 1];
+      const sign = Math.sign(normal[axis]);
+      const flat = points.map((point) => [point[x], point[y] * sign]);
+      const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+      const left = [...Array(count).keys()];
+      const out = [];
+      let guard = count * count;
+      while (left.length > 3 && guard-- > 0) {
+        let cut = false;
+        for (let i = 0; i < left.length; i++) {
+          const [p, c, n] = [left[(i + left.length - 1) % left.length], left[i], left[(i + 1) % left.length]];
+          const [a, b, d] = [flat[p], flat[c], flat[n]];
+          if (cross(a, b, d) <= 1e-12) continue;
+          let blocked = false;
+          for (const other of left) {
+            if (other === p || other === c || other === n) continue;
+            const q = flat[other];
+            if (cross(a, b, q) >= 0 && cross(b, d, q) >= 0 && cross(d, a, q) >= 0) {
+              blocked = true;
+              break;
+            }
+          }
+          if (blocked) continue;
+          out.push([p, c, n]);
+          left.splice(i, 1);
+          cut = true;
+          break;
+        }
+        if (!cut) return fan();
+      }
+      if (left.length === 3) out.push(left);
+      return out;
+    };
     const use = (name) => {
       if (!groups.has(name)) groups.set(name, { name, keys: new Map(), positions: [], uvs: [], normals: [], colors: [], indices: [], missing: false, textured: false });
       group = groups.get(name);
@@ -532,7 +583,15 @@
       else if (keyword === "vn") normals.push(+rest[0], +rest[1], +rest[2]);
       else if (keyword === "f" && rest.length >= 3) {
         const corners = rest.map(corner);
-        for (let i = 1; i + 1 < corners.length; i++) group.indices.push(corners[0], corners[i], corners[i + 1]);
+        if (corners.length === 3) group.indices.push(...corners);
+        else {
+          const points = rest.map((token) => {
+            const v = parseInt(token, 10);
+            const vi = v < 0 ? positions.length / 3 + v : v - 1;
+            return [positions[vi * 3], positions[vi * 3 + 1], positions[vi * 3 + 2]];
+          });
+          for (const [a, b, c] of triangulate(points)) group.indices.push(corners[a], corners[b], corners[c]);
+        }
       } else if (keyword === "usemtl") use(rest.join(" "));
       else if (keyword === "mtllib") named.push(rest.join(" "));
     }
@@ -716,7 +775,7 @@
     elevation: Number.isFinite(value.elevation) ? clamp(value.elevation, -90, 90) : 35,
     position: Array.isArray(value.position) && value.position.length === 3 && value.position.every(Number.isFinite) ? value.position.map((each) => clamp(each, -20, 20)) : [...KEY_LIGHT.position],
   });
-  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fit: true, fitScale: 100, fov: 40, alpha: "cutout", lights: [KEY_LIGHT], ambient: 35, ambientColor: "#ffffff", rim: 0, rimWidth: 50, rimColor: "#ffffff", env: 0, envColor: "#ffffff", envAzimuth: 160, envElevation: 20, envSize: 50, envSoftness: 40, edge: 0, edgeWidth: 30, edgeColor: "#ffffff", glow: 0, glowSize: 40, quality: "standard", softness: 35, specular: 40, shininess: 50, metalness: 0, textures: {}, resolution: 2 };
+  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fit: true, fitScale: 100, fov: 40, alpha: "cutout", lights: [KEY_LIGHT], ambient: 35, ambientColor: "#ffffff", rim: 0, rimWidth: 50, rimColor: "#ffffff", env: 0, envColor: "#ffffff", envAzimuth: 160, envElevation: 20, envSize: 50, envSoftness: 40, edge: 0, edgeWidth: 30, edgeColor: "#ffffff", glow: 0, glowSize: 40, quality: "standard", softness: 35, specular: 40, shininess: 50, metalness: 0, glass: 0, frost: 60, glassDensity: 60, refraction: 40, textures: {}, resolution: 2 };
   const settingsOf = (node) => {
     try {
       const saved = JSON.parse(node.getSharedPluginData(PLUGIN, SETTINGS) || "null");
@@ -859,6 +918,13 @@
     uniform vec3 envColor;
     uniform float envEdge;
     uniform float envSoft;
+    uniform float glass;
+    uniform float glassDensity;
+    uniform float refraction;
+    uniform float frost;
+    uniform bool insidePass;
+    uniform sampler2D insideMap;
+    uniform sampler2D backDepth;
     out vec4 outColor;
     const vec2 DISK[16] = vec2[16](${DISK.map(([x, y]) => `vec2(${x}, ${y})`).join(", ")});
     // Light i's shadow map is a tile of one atlas. lightClip is its near
@@ -963,9 +1029,12 @@
       // faces the camera: exports often wind thin bevels the wrong way
       // round while their normals are right
       if (!gl_FrontFacing && dot(n, v) < 0.0) n = -n;
-      float gloss = 1.0 - rough;
+      // Glass is smooth, so its highlights and reflections stay sharp
+      float roughness = mix(rough, 0.03, glass);
+      float gloss = 1.0 - roughness;
       vec3 lit = vec3(0.0);
       vec3 shine = vec3(0.0);
+      vec3 behind = vec3(0.0);
       for (int i = 0; i < ${MAX_LIGHTS}; i++) {
         if (i >= lightCount) break;
         vec3 l;
@@ -986,6 +1055,7 @@
         vec3 c = lightCol[i] * falloff * shade;
         lit += c * diffuse;
         shine += c * highlight;
+        behind += lightCol[i] * falloff * max(-facing, 0.0);
       }
       float ao = enhanced ? occlusion(n) : 1.0;
       vec3 ambient = ambientColor * (0.8 + 0.2 * n.y) * ao;
@@ -1000,7 +1070,7 @@
       vec3 bathed = vec3(0.0);
       if (dot(envColor, envColor) > 0.0) {
         vec3 r = reflect(-v, n);
-        float blur = envSoft + 0.03 + (1.0 - shininess) * 0.3 + rough * 0.15;
+        float blur = envSoft + 0.03 + (1.0 - shininess) * 0.3 * (1.0 - glass) + roughness * 0.15;
         float seen = smoothstep(envEdge - blur, envEdge + blur, dot(r, envDir));
         float fresnel = pow(1.0 - max(dot(n, v), 0.0), 5.0);
         vec3 base = mix(vec3(0.04), albedo.rgb, metal);
@@ -1013,12 +1083,62 @@
         + reflected
         + rimColor * rim * (0.35 + 0.65 * ao)
         + emissive;
+      float alpha = albedo.a;
+      if (glass > 0.0) {
+        // Glass: clear and smooth. Its surface reflects the lights and a
+        // soft studio round it sharply, most at grazing angles; through it
+        // shows what's behind, tinted deeper the thicker it is, the far
+        // side's own walls and highlights bent a little as glass bends
+        // them, and light from behind it glowing through
+        float facingCamera = max(dot(n, v), 0.0);
+        float fresnel = 0.04 + 0.96 * pow(1.0 - facingCamera, 5.0);
+        vec3 r = reflect(-v, n);
+        float studio = smoothstep(0.55, 0.62, dot(r, normalize(vec3(-0.35, 0.8, 0.45)))) * 1.3
+          + smoothstep(0.82, 0.86, dot(r, normalize(vec3(0.85, 0.25, -0.45)))) * 0.9
+          + smoothstep(-0.2, 0.9, r.y) * 0.12;
+        vec3 surface = shine + reflected + (ambientColor + 0.4) * studio * fresnel + rimColor * rim * 0.5;
+        if (insidePass) {
+          // The far side, seen from within: its walls catch the light
+          // only where it glances off them
+          color = mix(color, albedo.rgb * (surface + behind * 0.25) + emissive, glass);
+        } else {
+          vec2 screen = gl_FragCoord.xy / screenSize;
+          float far = texture(backDepth, screen).r;
+          float thickness = 0.0;
+          if (far < 1.0) {
+            float z = far * 2.0 - 1.0;
+            thickness = max(2.0 * clip.x * clip.y / (clip.y + clip.x - z * (clip.y - clip.x)) + vPosition.z, 0.0);
+          }
+          vec2 bend = n.xy * refraction * min(thickness, 0.6) * 0.12;
+          vec4 inside = texture(insideMap, screen - bend);
+          inside.rgb = inside.a > 0.0 ? pow(inside.rgb / inside.a, vec3(2.2)) * inside.a : vec3(0.0);
+          vec3 through = exp(-thickness * glassDensity * 7.0 * (1.0 - albedo.rgb * 0.85));
+          float clear = dot(through, vec3(0.3333));
+          // What the glass takes from the light passing through it shows as
+          // its color, deeper than the surface's, on any background
+          vec3 light = ambient + lit * 0.6 + behind * 0.6;
+          vec3 body = pow(albedo.rgb, vec3(1.6)) * (0.35 + 0.65 * light) * (1.0 - clear);
+          float clearCovered = 1.0 - clear * (1.0 - 0.35 * inside.a);
+          // Frost turns the body milky: lit as a surface is, so its shape
+          // reads, brighter where it's thin and light gets through, and the
+          // far side's walls fade behind it rather than showing as blurred
+          // streaks. The coat over it stays clear, its reflections sharp
+          float rounding = pow(1.0 - facingCamera, 2.0);
+          vec3 milky = albedo.rgb * (ambient * 0.9 + lit + behind * 0.6) * (0.45 + 0.85 * clear) + albedo.rgb * rounding * 0.5 * (ambient + lit + behind);
+          float milkyCovered = 0.82 + 0.18 * (1.0 - clear);
+          vec3 inner = mix(body + inside.rgb * through, milky * milkyCovered + inside.rgb * through * 0.15, frost);
+          vec3 premultiplied = surface + (1.0 - fresnel) * inner;
+          float covered = clamp(fresnel + (1.0 - fresnel) * mix(clearCovered, milkyCovered, frost), 0.0, 1.0);
+          color = mix(color, premultiplied / max(covered, 1e-3), glass);
+          alpha = mix(alpha, covered * albedo.a, glass);
+        }
+      }
       // Strong light rolls off into white rather than clipping flat; below
       // 0.8 nothing changes
       vec3 over = max(color - 0.8, 0.0);
       color = min(color, 0.8) + 0.2 * (1.0 - exp(-over / 0.2));
       color = pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2));
-      outColor = vec4(color * albedo.a, albedo.a);
+      outColor = vec4(color * alpha, alpha);
     }`;
   // Depth only, for shadows and ambient occlusion
   const DEPTH_FRAGMENT = `#version 300 es
@@ -1277,6 +1397,8 @@
       gl.uniform1i(at.shadowAtlas, 1);
       gl.uniform1i(at.shadowDepth, 2);
       gl.uniform1i(at.depthMap, 3);
+      gl.uniform1i(at.insideMap, 5);
+      gl.uniform1i(at.backDepth, 6);
       gl.uniform3fv(at.kernel, KERNEL);
       const sampler = (filter, compare) => {
         const made = gl.createSampler();
@@ -1304,7 +1426,8 @@
       gl.uniform1i(edge[1].scene, 0);
       gl.uniform1i(edge[1].normals, 4);
       empty = gl.createVertexArray();
-      blank = { shadow: depthTexture(1, false), depth: depthTexture(1, false) };
+      blank = { shadow: depthTexture(1, false), depth: depthTexture(1, false), color: colorTarget(1, 1).texture };
+      insideTarget = null;
       return true;
     };
 
@@ -1563,6 +1686,25 @@
       target = { gl, width, height, color, depth, drawn, scene: colorTarget(width, height) };
       return target;
     };
+    // Glass's far side: its color, and its depth as a texture to read
+    let insideTarget = null;
+    const insideFor = (width, height) => {
+      if (insideTarget?.gl === gl && insideTarget.width === width && insideTarget.height === height) return insideTarget;
+      if (insideTarget?.gl === gl) {
+        freeColorTarget(insideTarget.color);
+        gl.deleteTexture(insideTarget.depth);
+      }
+      const color = colorTarget(width, height);
+      const depth = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, depth);
+      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, width, height);
+      for (const [key, value] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, key, value);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, color.framebuffer);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, depth, 0);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      insideTarget = { gl, width, height, color, depth };
+      return insideTarget;
+    };
     const outputFor = (width, height) => {
       if (output?.gl === gl && output.width === width && output.height === height) return output;
       freeColorTarget(output);
@@ -1741,14 +1883,7 @@
         }
         drawDepth(parts, prepass, projection, model, distance, turn3);
       }
-      gl.bindFramebuffer(gl.FRAMEBUFFER, drawn);
-      gl.viewport(0, 0, inner, innerHeight);
-      gl.clearColor(0, 0, 0, 0);
-      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
       gl.useProgram(program);
-      gl.enable(gl.DEPTH_TEST);
-      gl.enable(gl.BLEND);
-      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       gl.uniformMatrix4fv(at.model, false, model);
       gl.uniformMatrix4fv(at.projection, false, projection);
       gl.uniformMatrix3fv(at.turn, false, turn3);
@@ -1790,32 +1925,80 @@
       // Opaque first, then see-through ones over them without hiding what's
       // behind
       const alphaMode = ALPHA_MODES.indexOf(settings.alpha) < 0 ? 1 : ALPHA_MODES.indexOf(settings.alpha);
-      for (const pass of [false, true]) {
-        gl.depthMask(!pass);
-        for (const part of parts) {
-          const { look } = part;
-          const blended = alphaMode !== 0 && (look.blend || (alphaMode === 2 && (part.texture || scene.picked.size > 0) && part.uvs));
-          if (blended !== pass) continue;
-          if (look.doubleSided) gl.disable(gl.CULL_FACE);
-          else gl.enable(gl.CULL_FACE);
-          gl.bindVertexArray(part.vao);
-          if (!part.uvs) gl.vertexAttrib2f(2, 0, 0);
-          if (!part.colors) gl.vertexAttrib4f(3, 1, 1, 1, 1);
-          // A texture picked for its material takes the place of its own,
-          // and shows as it is rather than tinted by the material's color
-          const chosen = part.uvs ? (scene.picked.get(look.name) ?? scene.picked.get("*")) : null;
-          const texture = chosen ? picked.get(chosen.bitmap) : part.texture;
-          gl.uniform4fv(at.base, chosen ? [1, 1, 1, look.color[3]] : look.color);
-          gl.uniform1i(at.textured, texture ? 1 : 0);
-          gl.bindTexture(gl.TEXTURE_2D, texture);
-          gl.uniform1f(at.metal, Math.max(look.metal, metalness));
-          gl.uniform1f(at.rough, look.rough);
-          gl.uniform3fv(at.emissive, look.emissive);
-          gl.uniform1f(at.cutoff, look.cutoff);
-          gl.uniform1i(at.alphaMode, alphaMode);
-          gl.drawElements(gl.TRIANGLES, part.count, gl.UNSIGNED_INT, 0);
+      // Glass is drawn twice: its far side first, from within, keeping its
+      // depth for how thick the glass is at each point, then its near side
+      // over what that shows through it
+      const glass = clamp(settings.glass ?? 0, 0, 100) / 100;
+      gl.uniform1f(at.glass, glass);
+      gl.uniform1f(at.glassDensity, clamp(settings.glassDensity ?? DEFAULTS.glassDensity, 0, 100) / 100);
+      gl.uniform1f(at.refraction, clamp(settings.refraction ?? DEFAULTS.refraction, 0, 100) / 100);
+      gl.uniform1f(at.frost, clamp(settings.frost ?? DEFAULTS.frost, 0, 100) / 100);
+      const bindInside = (inside) => {
+        gl.activeTexture(gl.TEXTURE5);
+        gl.bindTexture(gl.TEXTURE_2D, inside ? inside.color.texture : blank.color);
+        gl.activeTexture(gl.TEXTURE6);
+        gl.bindTexture(gl.TEXTURE_2D, inside ? inside.depth : blank.depth);
+        gl.activeTexture(gl.TEXTURE0);
+      };
+      const drawParts = (side) => {
+        gl.enable(gl.DEPTH_TEST);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        for (const pass of [false, true]) {
+          gl.depthMask(!pass);
+          for (const part of parts) {
+            drawPart(part, pass, side);
+          }
         }
+      };
+      const drawPart = (part, pass, side) => {
+        const { look } = part;
+        const blended = alphaMode !== 0 && (look.blend || (alphaMode === 2 && (part.texture || scene.picked.size > 0) && part.uvs));
+        if (blended !== pass) return;
+        if (side) {
+          gl.enable(gl.CULL_FACE);
+          gl.cullFace(side);
+        } else if (look.doubleSided) gl.disable(gl.CULL_FACE);
+        else {
+          gl.enable(gl.CULL_FACE);
+          gl.cullFace(gl.BACK);
+        }
+        gl.bindVertexArray(part.vao);
+        if (!part.uvs) gl.vertexAttrib2f(2, 0, 0);
+        if (!part.colors) gl.vertexAttrib4f(3, 1, 1, 1, 1);
+        // A texture picked for its material takes the place of its own,
+        // and shows as it is rather than tinted by the material's color
+        const chosen = part.uvs ? (scene.picked.get(look.name) ?? scene.picked.get("*")) : null;
+        const texture = chosen ? picked.get(chosen.bitmap) : part.texture;
+        gl.uniform4fv(at.base, chosen ? [1, 1, 1, look.color[3]] : look.color);
+        gl.uniform1i(at.textured, texture ? 1 : 0);
+        gl.bindTexture(gl.TEXTURE_2D, texture);
+        gl.uniform1f(at.metal, Math.max(look.metal, metalness));
+        gl.uniform1f(at.rough, look.rough);
+        gl.uniform3fv(at.emissive, look.emissive);
+        gl.uniform1f(at.cutoff, look.cutoff);
+        gl.uniform1i(at.alphaMode, alphaMode);
+        gl.drawElements(gl.TRIANGLES, part.count, gl.UNSIGNED_INT, 0);
+      };
+      bindInside(null);
+      let inside = null;
+      if (glass > 0) {
+        inside = insideFor(inner, innerHeight);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, inside.color.framebuffer);
+        gl.viewport(0, 0, inner, innerHeight);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        gl.uniform1i(at.insidePass, 1);
+        drawParts(gl.FRONT);
+        gl.uniform1i(at.insidePass, 0);
+        bindInside(inside);
       }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, drawn);
+      gl.viewport(0, 0, inner, innerHeight);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      drawParts(glass > 0 ? gl.BACK : 0);
+      gl.cullFace(gl.BACK);
       gl.depthMask(true);
       gl.bindVertexArray(null);
       gl.disable(gl.CULL_FACE);
@@ -2127,6 +2310,10 @@
     { section: "Material" },
     { key: "specular", label: "Specular", min: 0, max: 100, unit: "%" },
     { key: "shininess", label: "Shininess", min: 0, max: 100, unit: "%" },
+    { key: "glass", label: "Glass", min: 0, max: 100, unit: "%", hint: "Clear, smooth glass: what's behind shows through, tinted deeper where it's thicker, with sharp reflections. Made for closed models" },
+    { key: "frost", label: "Frost", min: 0, max: 100, unit: "%", visible: (settings) => settings.glass > 0, hint: "From clear glass to milky glass whose shape reads clearly. Its reflections stay sharp either way" },
+    { key: "glassDensity", label: "Depth", min: 0, max: 100, unit: "%", visible: (settings) => settings.glass > 0, hint: "How quickly the glass's color deepens with its thickness" },
+    { key: "refraction", label: "Refraction", min: 0, max: 100, unit: "%", visible: (settings) => settings.glass > 0, hint: "How much the glass bends what's seen through it" },
     { key: "metalness", label: "Metalness", min: 0, max: 100, unit: "%", hint: "How much reflections take the surface's color, as metal's do. The model's own metal parts stay metal" },
     {
       key: "alpha",
