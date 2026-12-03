@@ -53,11 +53,12 @@
   class ModelError extends Error {}
 
   // Reads `name` from `files`, a Map of lowercase base names to bytes, and
-  // notes it in `used` so it's kept with the model
-  const resolver = (files, used) => (name) => {
+  // notes it in `used` so it's kept with the model, or in `missing`
+  const resolver = (files, used, missing) => (name) => {
     const key = baseName(name);
     const bytes = files.get(key);
     if (bytes) used.add(key);
+    else missing?.add(baseName(name));
     return bytes ?? null;
   };
 
@@ -105,7 +106,7 @@
   const linear = (value) => Math.pow(clamp(value, 0, 1), 2.2);
   const hexToLinear = (hex) => [1, 3, 5].map((at) => linear(parseInt(hex.slice(at, at + 2), 16) / 255));
 
-  const material = (fields = {}) => ({ color: [0.6, 0.6, 0.6, 1], texture: null, metal: 0, rough: 0.6, emissive: [0, 0, 0], doubleSided: true, blend: false, cutoff: -1, ...fields });
+  const material = (fields = {}) => ({ name: "", color: [0.6, 0.6, 0.6, 1], texture: null, metal: 0, rough: 0.6, emissive: [0, 0, 0], doubleSided: true, blend: false, cutoff: -1, ...fields });
 
   // A mesh as the renderer takes it. Every list is per vertex
   const mesh = (positions, indices, { normals, uvs, colors, material: look } = {}) => ({
@@ -322,6 +323,7 @@
           index,
           textureOf(info).then((texture) => ({
             look: material({
+              name: source.name || `Material ${index + 1}`,
               color: (gloss ? gloss.diffuseFactor : pbr.baseColorFactor) ?? [1, 1, 1, 1],
               texture,
               metal: gloss ? 0 : (pbr.metallicFactor ?? 1),
@@ -423,7 +425,7 @@
       else if (keyword === "d") current.alpha = numbers[0];
       else if (keyword === "Tr") current.alpha = 1 - numbers[0];
       else if (keyword === "Ns") current.shininess = numbers[0];
-      else if (keyword === "map_Kd") current.map = rest.at(-1);
+      else if (keyword.toLowerCase() === "map_kd") current.map = rest.at(-1);
     }
     const out = new Map();
     for (const [name, look] of looks) {
@@ -431,6 +433,7 @@
       out.set(
         name,
         material({
+          name,
           color: [...look.color.map(linear), look.alpha],
           texture: bytes ? await bitmap(bytes, MIME[extension(baseName(look.map))]) : null,
           rough: 1 - Math.sqrt(clamp(look.shininess / 1000, 0, 1)),
@@ -442,7 +445,7 @@
     return out;
   };
 
-  const parseObj = async (source, resolve) => {
+  const parseObj = async (source, resolve, stem) => {
     const positions = [];
     const vertexColors = [];
     const uvs = [];
@@ -497,12 +500,17 @@
         if (bytes) looks = new Map([...looks, ...(await parseMtl(text(bytes), resolve))]);
       }
     }
+    // Without an mtllib line, the .mtl that shares the OBJ's name
+    if (!looks.size && !/^\s*mtllib\s/m.test(source)) {
+      const bytes = resolve(`${stem}.mtl`);
+      if (bytes) looks = await parseMtl(text(bytes), resolve);
+    }
     const meshes = [];
     for (const each of groups.values()) {
       if (!each.indices.length) continue;
       const vertices = new Float32Array(each.positions);
       const indices = Uint32Array.from(each.indices);
-      const look = looks.get(each.name) ?? material({ color: [0.7, 0.7, 0.7, 1], plain: true });
+      const look = looks.get(each.name) ?? material({ name: each.name, color: [0.7, 0.7, 0.7, 1], plain: true });
       meshes.push(
         mesh(vertices, indices, {
           normals: each.missing ? computeNormals(vertices, indices) : new Float32Array(each.normals),
@@ -547,15 +555,25 @@
   // scene and the names it used
   const parse = async (name, files) => {
     const used = new Set([baseName(name)]);
-    const resolve = resolver(files, used);
+    const missing = new Set();
+    const resolve = resolver(files, used, missing);
     const bytes = files.get(baseName(name));
     const kind = extension(name);
     let scene;
     if (kind === "glb") scene = await parseGlb(bytes, resolve);
     else if (kind === "gltf") scene = await parseGltf(JSON.parse(text(bytes)), null, resolve);
-    else if (kind === "obj") scene = await parseObj(text(bytes), resolve);
+    else if (kind === "obj") scene = await parseObj(text(bytes), resolve, baseName(name).replace(/\.obj$/, ""));
     else scene = parseStl(bytes);
     scene.kind = kind;
+    // A missing .mtl named only by the OBJ's own name isn't missing
+    if (kind === "obj") missing.delete(`${baseName(name).replace(/\.obj$/, "")}.mtl`);
+    scene.missing = [...missing];
+    // Its materials, in the order the meshes use them, with the texture
+    // and color each has of its own
+    const looks = new Map();
+    for (const { material: look } of scene.meshes) if (!looks.has(look.name)) looks.set(look.name, look);
+    scene.materials = [...looks.values()];
+    scene.picked = new Map();
     return { scene, used };
   };
 
@@ -624,7 +642,10 @@
   // With `fit`, scaling grows or shrinks the layer rather than cropping the
   // model; `fitScale` is the scale the layer's size was last set for.
   // `texture` names an image picked for the model, kept with it
-  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fit: true, fitScale: 100, fov: 40, light: 100, lightColor: "#ffffff", azimuth: -40, elevation: 35, ambient: 35, ambientColor: "#ffffff", specular: 40, shininess: 50, texture: "", resolution: 2 };
+  // What a material's texture is picked for: the whole model when it has
+  // one material, else that material
+  const textureKey = (scene, look) => (scene.materials.length > 1 ? look.name : "*");
+  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fit: true, fitScale: 100, fov: 40, light: 100, lightColor: "#ffffff", azimuth: -40, elevation: 35, ambient: 35, ambientColor: "#ffffff", specular: 40, shininess: 50, textures: {}, resolution: 2 };
   const settingsOf = (node) => {
     try {
       const saved = JSON.parse(node.getSharedPluginData(PLUGIN, SETTINGS) || "null");
@@ -633,7 +654,13 @@
       for (const [key, value] of Object.entries(DEFAULTS)) {
         if (typeof value === "number") out[key] = Number.isFinite(saved[key]) ? saved[key] : value;
         else if (typeof value === "boolean") out[key] = typeof saved[key] === "boolean" ? saved[key] : value;
-        else if (key === "texture") out[key] = typeof saved[key] === "string" ? saved[key] : value;
+        else if (key === "textures") {
+          // By material name, "*" for the whole model. A layer from before
+          // there were several kept its one texture as `texture`
+          const textures = saved.textures && typeof saved.textures === "object" ? saved.textures : saved.texture ? { "*": saved.texture } : {};
+          out[key] = Object.fromEntries(Object.entries(textures).filter(([, file]) => typeof file === "string" && file));
+          delete out.texture;
+        }
         else out[key] = /^#[\da-f]{6}$/i.test(saved[key] ?? "") ? saved[key] : value;
       }
       return out;
@@ -666,8 +693,11 @@
     if (!packed) throw new ModelError("missing");
     const { main, files } = await unpack(packed);
     const { scene } = await parse(main, files);
-    const picked = settings.texture && files.get(settings.texture);
-    if (picked) scene.texture = { name: settings.texture, bitmap: await bitmap(picked, MIME[extension(settings.texture)]) };
+    for (const [key, file] of Object.entries(settings.textures)) {
+      const bytes = files.get(file);
+      const image = bytes && (await bitmap(bytes, MIME[extension(file)]));
+      if (image) scene.picked.set(key, { name: file, bitmap: image });
+    }
     remember(settings.model, scene);
     return scene;
   };
@@ -797,13 +827,17 @@
       return texture;
     };
     // The texture picked for the model, for meshes without their own
-    const pickedTexture = (scene, entry) => {
-      const source = scene.texture?.bitmap ?? null;
-      if (entry.picked?.source !== source) {
-        if (entry.picked) gl.deleteTexture(entry.picked.texture);
-        entry.picked = source ? { source, texture: makeTexture(source) } : null;
+    // The textures picked for the model, by the image, made once
+    const pickedTextures = (scene, entry) => {
+      entry.picked ??= new Map();
+      const sources = new Set([...scene.picked.values()].map(({ bitmap: image }) => image));
+      for (const [source, texture] of entry.picked) {
+        if (sources.has(source)) continue;
+        gl.deleteTexture(texture);
+        entry.picked.delete(source);
       }
-      return entry.picked?.texture ?? null;
+      for (const source of sources) if (!entry.picked.has(source)) entry.picked.set(source, makeTexture(source));
+      return entry.picked;
     };
 
     const upload = (scene) => {
@@ -854,7 +888,7 @@
         for (const buffer of part.buffers) gl.deleteBuffer(buffer);
       }
       for (const texture of entry.textures) gl.deleteTexture(texture);
-      if (entry.picked) gl.deleteTexture(entry.picked.texture);
+      for (const texture of entry.picked?.values() ?? []) gl.deleteTexture(texture);
       gpu.delete(scene);
       uploaded.delete(scene);
     };
@@ -931,7 +965,7 @@
 
       const entry = upload(scene);
       const { parts } = entry;
-      const picked = pickedTexture(scene, entry);
+      const picked = pickedTextures(scene, entry);
       // Opaque first, then see-through ones over them without hiding what's
       // behind
       for (const pass of [false, true]) {
@@ -944,9 +978,11 @@
           gl.bindVertexArray(part.vao);
           if (!part.uvs) gl.vertexAttrib2f(2, 0, 0);
           if (!part.colors) gl.vertexAttrib4f(3, 1, 1, 1, 1);
-          const texture = part.texture ?? (part.uvs ? picked : null);
-          // A picked texture shows as it is on meshes with no color of their own
-          gl.uniform4fv(at.base, texture && !part.texture && look.plain ? [1, 1, 1, look.color[3]] : look.color);
+          // A texture picked for its material takes the place of its own,
+          // and shows as it is rather than tinted by the material's color
+          const chosen = part.uvs ? (scene.picked.get(look.name) ?? scene.picked.get("*")) : null;
+          const texture = chosen ? picked.get(chosen.bitmap) : part.texture;
+          gl.uniform4fv(at.base, chosen ? [1, 1, 1, look.color[3]] : look.color);
           gl.uniform1i(at.textured, texture ? 1 : 0);
           gl.activeTexture(gl.TEXTURE0);
           gl.bindTexture(gl.TEXTURE_2D, texture);
@@ -1035,6 +1071,28 @@
     true,
   );
 
+  // On Windows, the files a dropped OBJ or glTF names, read by Ligma from
+  // its folder (see three_d.rs), as [name, bytes] pairs. None elsewhere
+  const waiting = new Map();
+  const siblings = (file) =>
+    new Promise((resolve) => {
+      const view = window.chrome?.webview;
+      if (!/\.(obj|gltf)$/i.test(file.name) || typeof view?.postMessageWithAdditionalObjects !== "function") return resolve([]);
+      const job = crypto.randomUUID();
+      const done = (files) => {
+        clearTimeout(timer);
+        waiting.delete(job);
+        resolve(files);
+      };
+      const timer = setTimeout(() => done([]), 10000);
+      waiting.set(job, done);
+      try {
+        view.postMessageWithAdditionalObjects(JSON.stringify({ ligma3d: job }), [file]);
+      } catch {
+        done([]);
+      }
+    });
+
   const place = async (figma, models, companions, clientX, clientY) => {
     const canvas = mainCanvas();
     let origin;
@@ -1057,7 +1115,9 @@
     for (const file of models) {
       try {
         const [name, bytes] = await read(file);
-        const files = new Map(shared).set(name, bytes);
+        // What was dropped wins over what's found next to it
+        const found = (await siblings(file)).filter(([each]) => !shared.has(each) && each !== name);
+        const files = new Map([...found, ...shared]).set(name, bytes);
         const { scene, used } = await parse(file.name, files);
         const settings = { v: 1, model: crypto.randomUUID(), file: file.name, ...DEFAULTS };
         const png = await renderer.png(scene, settings, ...imageSize(side, side));
@@ -1371,23 +1431,24 @@
   };
 
   const ICONS = {
+    add: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M12 7.5v9M7.5 12h9" stroke="currentColor" stroke-linecap="round"/></svg>`,
+    warning: `<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M8 2.75 14 13.25H2L8 2.75Z" stroke="currentColor" stroke-linejoin="round"/><path d="M8 6.5v3" stroke="currentColor" stroke-linecap="round"/><circle cx="8" cy="11.25" r=".75" fill="currentColor"/></svg>`,
     replace: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M16.5 10A4.5 4.5 0 0 0 8 8.3M7.5 14a4.5 4.5 0 0 0 8.5 1.7" stroke="currentColor" stroke-linecap="round"/><path d="M8.5 5.5V8.5H11.5M15.5 18.5V15.5H12.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
     remove: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M7.5 12h9" stroke="currentColor" stroke-linecap="round"/></svg>`,
     close: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="m7.5 7.5 9 9m0-9-9 9" stroke="currentColor" stroke-linecap="round"/></svg>`,
     cube: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M12 5.5 18 9v6l-6 3.5L6 15V9l6-3.5Zm0 0v0M6 9l6 3.5m0 0L18 9m-6 3.5v6" stroke="var(--fpl-icon-color, var(--color-icon, currentColor))" stroke-linejoin="round"/></svg>`,
   };
 
-  // Keeps `bytes` with the model as its texture, named `name`, in place of
-  // any picked before, or none without a name. The model's own files stay
-  const setTexture = async (current, name, bytes, image) => {
+  // Rewrites the files kept with the model: `edit` changes the Map of them
+  // by name. Returns them, or null when they couldn't be kept
+  const rewriteFiles = async (current, edit) => {
     const figma = api();
-    if (!figma || current.node.removed) return;
+    if (!figma || current.node.removed) return null;
     try {
       const packed = storedModel(current.node);
       if (!packed) throw new ModelError("missing");
       const { main, files } = await unpack(packed);
-      for (const key of [...files.keys()]) if (key.startsWith("texture-")) files.delete(key);
-      if (name) files.set(name, bytes);
+      edit(files);
       const repacked = await pack(main, files);
       if (repacked.length > MAX_PACKED) throw new ModelError("large");
       try {
@@ -1395,34 +1456,108 @@
       } catch {
         throw new ModelError("large");
       }
+      return { main, files };
     } catch (error) {
       console.warn("Ligma 3D:", error);
-      notify(figma, REASONS[error instanceof ModelError ? error.message : ""] ?? "Couldn't keep the texture");
-      return;
+      notify(figma, REASONS[error instanceof ModelError ? error.message : ""] ?? "Couldn't keep the files with the model");
+      return null;
     }
-    current.scene.texture = name ? { name, bitmap: image } : null;
-    change({ texture: name });
-  };
-  const pickTexture = async (current, file) => {
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    const image = await bitmap(bytes, file.type);
-    if (!image) {
-      notify(api(), "Couldn't read the image");
-      return;
-    }
-    await setTexture(current, `texture-${baseName(file.name)}`, bytes, image);
   };
 
-  // OBJ and STL files don't carry their textures, so the list starts with
-  // one to pick, drawn as a row of Figma's Fill section: a swatch, its name
-  // and size, and buttons to replace or remove it. The row opens the file
-  // picker, and takes an image dropped on it
+  // Keeps `file` with the model as the texture for `key` (a material's
+  // name, or "*" for the whole model) in place of any picked before for it,
+  // or none without a file
+  const slug = (key) => (key === "*" ? "all" : key.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) || "material");
+  const setTexture = async (current, key, file) => {
+    let bytes = null;
+    let image = null;
+    let name = "";
+    if (file) {
+      bytes = new Uint8Array(await file.arrayBuffer());
+      image = await bitmap(bytes, file.type);
+      if (!image) {
+        notify(api(), "Couldn't read the image");
+        return;
+      }
+      name = `texture-${slug(key)}-${baseName(file.name)}`;
+    }
+    const textures = { ...current.settings.textures };
+    const before = textures[key];
+    if (name) textures[key] = name;
+    else delete textures[key];
+    const kept = await rewriteFiles(current, (files) => {
+      if (before && !Object.values(textures).includes(before)) files.delete(before);
+      if (name) files.set(name, bytes);
+    });
+    if (!kept) return;
+    if (name) current.scene.picked.set(key, { name, bitmap: image });
+    else current.scene.picked.delete(key);
+    change({ textures });
+  };
+
+  // An .mtl and textures, or a glTF's .bin and images, picked or dropped
+  // after the model, kept with it, and the model read again with them
+  const addFiles = async (current, list) => {
+    const added = [];
+    for (const file of list) {
+      if (!COMPANION.test(file.name)) continue;
+      added.push([baseName(file.name), new Uint8Array(await file.arrayBuffer())]);
+    }
+    if (!added.length) return;
+    const kept = await rewriteFiles(current, (files) => {
+      for (const [name, bytes] of added) files.set(name, bytes);
+    });
+    if (!kept) return;
+    try {
+      const { scene } = await parse(kept.main, kept.files);
+      scene.picked = current.scene.picked;
+      remember(current.settings.model, scene);
+      current.scene = scene;
+      buildMaterials(current);
+      change({});
+      const found = added.filter(([name]) => !scene.missing.includes(name)).length;
+      notify(api(), scene.missing.length ? `${scene.missing.length} ${scene.missing.length === 1 ? "file is" : "files are"} still missing` : `Added ${found} ${found === 1 ? "file" : "files"}`, 2000);
+    } catch (error) {
+      console.warn("Ligma 3D:", error);
+      notify(api(), "Couldn't read the model with those files");
+    }
+  };
+
+  // The model's materials, at the top of the list, each a row drawn as one
+  // of Figma's Fill section: a swatch, its name and texture, and buttons to
+  // replace or remove what's picked for it. A row opens the file picker and
+  // takes an image dropped on it. A model with one material has one row,
+  // for the whole model. Files the model names but didn't come with are
+  // listed, with a button to add them
   const IMAGE_TYPES = "image/png,image/jpeg,image/webp,image/gif,image/bmp";
-  const buildTexture = (current, controls) => {
-    const heading = controls.appendChild(document.createElement("div"));
-    heading.className = "section";
-    heading.textContent = "Texture";
-    const row = controls.appendChild(document.createElement("div"));
+  const SWATCH = 24;
+  const drawSwatch = (canvas, image, color) => {
+    const ratio = devicePixelRatio || 1;
+    const side = Math.round(SWATCH * ratio);
+    Object.assign(canvas, { width: side, height: side });
+    const context = canvas.getContext("2d");
+    context.clearRect(0, 0, side, side);
+    if (!image && !color) return;
+    const cell = side / 4;
+    for (let y = 0; y < 4; y++) for (let x = 0; x < 4; x++) {
+      context.fillStyle = (x + y) % 2 ? "#e6e6e6" : "#ffffff";
+      context.fillRect(x * cell, y * cell, cell, cell);
+    }
+    if (image) {
+      const crop = Math.min(image.width, image.height);
+      context.drawImage(image, (image.width - crop) / 2, (image.height - crop) / 2, crop, crop, 0, 0, side, side);
+    } else {
+      const [r, g, b, a] = color.map((value, i) => (i < 3 ? Math.round(Math.pow(clamp(value, 0, 1), 1 / 2.2) * 255) : value));
+      context.fillStyle = `rgb(${r} ${g} ${b} / ${a})`;
+      context.fillRect(0, 0, side, side);
+    }
+  };
+  const isImage = (file) => file.type.startsWith("image/") || /\.(png|jpe?g|webp|gif|bmp)$/i.test(file.name);
+
+  const materialRow = (current, look) => {
+    const key = textureKey(current.scene, look);
+    const whole = key === "*";
+    const row = document.createElement("div");
     row.className = "texture";
     const input = row.appendChild(Object.assign(document.createElement("input"), { type: "file", accept: IMAGE_TYPES, hidden: true }));
     const pick = row.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "pick" }));
@@ -1434,22 +1569,20 @@
     name.className = "name";
     const meta = words.appendChild(document.createElement("span"));
     meta.className = "meta";
-    const replace = row.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "icon", title: "Replace texture", innerHTML: ICONS.replace }));
-    replace.setAttribute("aria-label", "Replace texture");
-    const remove = row.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "icon", title: "Remove texture", innerHTML: ICONS.remove }));
-    remove.setAttribute("aria-label", "Remove texture");
+    const replace = row.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "icon", innerHTML: ICONS.replace }));
+    const remove = row.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "icon", innerHTML: ICONS.remove }));
     const choose = () => input.click();
     pick.addEventListener("click", choose);
     replace.addEventListener("click", choose);
-    remove.addEventListener("click", () => setTexture(current, "", null, null));
+    remove.addEventListener("click", () => setTexture(current, key, null));
     input.addEventListener("change", () => {
       const [file] = input.files;
       input.value = "";
-      if (file) pickTexture(current, file);
+      if (file) setTexture(current, key, file);
     });
-    const image = (event) => [...(event.dataTransfer?.items ?? [])].some((item) => item.kind === "file" && (!item.type || item.type.startsWith("image/")));
+    const carries = (event) => [...(event.dataTransfer?.items ?? [])].some((item) => item.kind === "file");
     row.addEventListener("dragover", (event) => {
-      if (!image(event)) return;
+      if (!carries(event)) return;
       event.preventDefault();
       event.stopPropagation();
       row.classList.add("dropping");
@@ -1459,40 +1592,92 @@
     });
     row.addEventListener("drop", (event) => {
       row.classList.remove("dropping");
-      const file = [...(event.dataTransfer?.files ?? [])].find((each) => each.type.startsWith("image/"));
-      if (!file) return;
+      const files = [...(event.dataTransfer?.files ?? [])];
+      if (!files.length) return;
       event.preventDefault();
       event.stopPropagation();
-      pickTexture(current, file);
+      // An .mtl or a model's other files go with the model; an image alone
+      // is this material's texture
+      if (files.some((file) => /\.(mtl|bin)$/i.test(file.name)) || files.length > 1) addFiles(current, files);
+      else if (isImage(files[0])) setTexture(current, key, files[0]);
     });
-    let shown = null;
-    current.syncTexture = () => {
-      const picked = current.settings.texture;
-      const bitmap = picked ? current.scene.texture?.bitmap : null;
-      row.classList.toggle("empty", !picked);
-      replace.hidden = remove.hidden = !picked;
-      name.textContent = picked ? picked.replace(/^texture-/, "") : "Add texture";
-      meta.textContent = picked ? (bitmap ? `${bitmap.width} × ${bitmap.height}` : "") : "PNG, JPG or WebP";
-      pick.title = picked ? `${name.textContent}, click to replace` : "Choose an image for the model's surface";
-      pick.setAttribute("aria-label", picked ? `Texture ${name.textContent}, replace` : "Add texture");
-      if (shown === bitmap) return;
-      shown = bitmap;
-      // The image cropped to fill the swatch, over a checkerboard for its
-      // see-through parts
-      const ratio = devicePixelRatio || 1;
-      const side = Math.round(24 * ratio);
-      Object.assign(swatch, { width: side, height: side });
-      const context = swatch.getContext("2d");
-      context.clearRect(0, 0, side, side);
-      if (!bitmap) return;
-      const cell = side / 4;
-      for (let y = 0; y < 4; y++) for (let x = 0; x < 4; x++) {
-        context.fillStyle = (x + y) % 2 ? "#e6e6e6" : "#ffffff";
-        context.fillRect(x * cell, y * cell, cell, cell);
+    let shown = "";
+    const label = whole ? "" : look.name || "Default";
+    const sync = () => {
+      const chosen = current.scene.picked.get(key);
+      const own = look.texture;
+      const image = chosen?.bitmap ?? own ?? null;
+      const prefix = `texture-${slug(key)}-`;
+      const file = chosen ? (chosen.name.startsWith(prefix) ? chosen.name.slice(prefix.length) : chosen.name.replace(/^texture-/, "")) : "";
+      const size = image ? `${image.width} × ${image.height}` : "";
+      row.classList.toggle("empty", !image && (look.plain || whole));
+      // Remove keeps its place while there's nothing to remove, so Replace
+      // lines up down the list
+      replace.hidden = remove.hidden = !image;
+      remove.style.visibility = chosen ? "" : "hidden";
+      const source = current.scene.kind === "obj" ? "From .mtl" : "In the file";
+      if (whole) {
+        name.textContent = chosen ? file : own ? source : "Add texture";
+        meta.textContent = image ? size : "PNG, JPG or WebP";
+      } else {
+        name.textContent = label;
+        meta.textContent = chosen ? `${file} · ${size}` : own ? `${source} · ${size}` : "No texture";
       }
-      const crop = Math.min(bitmap.width, bitmap.height);
-      context.drawImage(bitmap, (bitmap.width - crop) / 2, (bitmap.height - crop) / 2, crop, crop, 0, 0, side, side);
+      const subject = whole ? "the model" : label;
+      pick.title = image ? `Replace the texture for ${subject}` : `Choose a texture for ${subject}`;
+      pick.setAttribute("aria-label", pick.title);
+      replace.title = `Replace the texture for ${subject}`;
+      remove.title = own ? `Use ${subject}'s own texture` : `Remove the texture for ${subject}`;
+      replace.setAttribute("aria-label", replace.title);
+      remove.setAttribute("aria-label", remove.title);
+      // Drawn again only once what it shows changes
+      const color = look.plain || whole ? null : look.color;
+      if (image) image.__ligmaSwatch ??= Math.random();
+      const now = `${image?.__ligmaSwatch ?? ""}|${color?.join() ?? ""}`;
+      if (shown === now) return;
+      shown = now;
+      drawSwatch(swatch, image, color);
     };
+    return { row, sync };
+  };
+
+  const buildMaterials = (current) => {
+    const box = current.materials;
+    if (!box) return;
+    box.replaceChildren();
+    const { scene } = current;
+    const looks = scene.materials.length > 1 ? scene.materials : scene.materials.slice(0, 1);
+    const head = box.appendChild(document.createElement("div"));
+    head.className = "section with-action";
+    head.append(looks.length > 1 ? "Materials" : "Texture");
+    // OBJ and glTF files name others, which can be added after
+    if (["obj", "gltf"].includes(scene.kind)) {
+      const input = box.appendChild(Object.assign(document.createElement("input"), { type: "file", multiple: true, accept: `.mtl,.bin,${IMAGE_TYPES}`, hidden: true }));
+      const add = head.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "icon", innerHTML: ICONS.add }));
+      add.title = scene.kind === "obj" ? "Add the model's .mtl and textures" : "Add the model's .bin and images";
+      add.setAttribute("aria-label", add.title);
+      add.addEventListener("click", () => input.click());
+      input.addEventListener("change", () => {
+        const files = [...input.files];
+        input.value = "";
+        if (files.length) addFiles(current, files);
+      });
+      if (scene.missing.length) {
+        const note = box.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "missing" }));
+        const count = scene.missing.length;
+        note.innerHTML = `${ICONS.warning}<span><span class="what"></span><span class="which"></span></span>`;
+        note.querySelector(".what").textContent = `${count} ${count === 1 ? "file" : "files"} not found, add ${count === 1 ? "it" : "them"}`;
+        note.querySelector(".which").textContent = scene.missing.join(", ");
+        note.title = scene.missing.join("\n");
+        note.addEventListener("click", () => input.click());
+      }
+    }
+    const rows = looks.map((look) => materialRow(current, look));
+    for (const { row } of rows) box.append(row);
+    current.syncTexture = () => {
+      for (const { sync } of rows) sync();
+    };
+    current.syncTexture();
   };
 
   const build = (current) => {
@@ -1601,7 +1786,9 @@
     const controls = panel.appendChild(document.createElement("div"));
     controls.className = "controls";
     current.fields = [];
-    if (current.scene.kind === "obj" || current.scene.kind === "stl") buildTexture(current, controls);
+    current.materials = controls.appendChild(document.createElement("div"));
+    current.materials.className = "materials";
+    buildMaterials(current);
     for (const control of CONTROLS) {
       if (control.section) {
         const heading = controls.appendChild(document.createElement("div"));
@@ -1705,8 +1892,8 @@
     const reset = foot.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "text", textContent: "Reset" }));
     // Everything but the texture and how scaling frames the model
     reset.addEventListener("click", () => {
-      const { fit, fitScale, texture, resolution } = current.settings;
-      change({ ...DEFAULTS, fit, fitScale, texture, resolution });
+      const { fit, fitScale, textures, resolution } = current.settings;
+      change({ ...DEFAULTS, fit, fitScale, textures, resolution });
     });
 
     // Keys typed here stay out of Figma's shortcuts, but Escape closes
@@ -1870,12 +2057,14 @@
         if (saved && saved.hash !== current.hash) {
           current.settings = saved;
           current.hash = saved.hash;
-          if (saved.texture !== (current.scene.texture?.name ?? "")) {
+          const picked = Object.fromEntries([...current.scene.picked].map(([key, { name }]) => [key, name]));
+          if (JSON.stringify(saved.textures) !== JSON.stringify(picked)) {
             scenes.delete(saved.model);
             sceneOf(current.node, saved)
               .then((scene) => {
                 if (edit !== current) return;
                 current.scene = scene;
+                buildMaterials(current);
                 syncControls();
                 drawPreview();
               })
@@ -1958,6 +2147,18 @@
     [${ROOT}="panel"] .file { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-text-secondary, #b3b3b3); }
     [${ROOT}="panel"] button.icon { display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 5px; background: none; color: var(--color-icon, #fff); }
     [${ROOT}="panel"] button.icon:hover { background: var(--color-bg-hover, #383838); }
+    [${ROOT}="panel"] .section.with-action { display: flex; align-items: center; justify-content: space-between; height: 24px; padding: 8px 0 4px; margin-right: -8px; box-sizing: content-box; }
+    [${ROOT}="panel"] .section.with-action .icon { color: var(--color-icon-secondary, var(--color-icon, #b3b3b3)); }
+    [${ROOT}="panel"] .section.with-action .icon:hover { color: var(--color-icon, #fff); background: var(--color-bg-hover, #383838); }
+    [${ROOT}="panel"] .missing {
+      display: flex; align-items: flex-start; gap: 6px; width: calc(100% + 8px); margin: 0 -4px 4px; padding: 6px 4px; border: 0; border-radius: 5px; box-sizing: border-box;
+      background: none; color: var(--color-text-warning, #f7d15f); font: inherit; text-align: left; cursor: pointer;
+    }
+    [${ROOT}="panel"] .missing:hover { background: var(--color-bg-hover, #383838); }
+    [${ROOT}="panel"] .missing:focus-visible { outline: 2px solid var(--color-border-selected, #0d99ff); outline-offset: -2px; }
+    [${ROOT}="panel"] .missing svg { flex: none; margin-top: 0; }
+    [${ROOT}="panel"] .missing > span { display: flex; flex-direction: column; min-width: 0; }
+    [${ROOT}="panel"] .missing .which { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-text-secondary, #b3b3b3); }
     [${ROOT}="panel"] .texture { display: flex; align-items: center; gap: 2px; height: 32px; margin: 0 -8px 0 -6px; padding: 0 0 0 2px; border-radius: 5px; }
     [${ROOT}="panel"] .texture:hover, [${ROOT}="panel"] .texture:focus-within { background: var(--color-bg-hover, #383838); }
     [${ROOT}="panel"] .texture.dropping { background: var(--color-bg-selected, rgb(13 153 255 / 0.15)); box-shadow: inset 0 0 0 1px var(--color-border-selected, #0d99ff); }
@@ -1973,7 +2174,7 @@
     }
     [${ROOT}="panel"] .texture .words { display: flex; flex-direction: column; min-width: 0; line-height: 14px; }
     [${ROOT}="panel"] .texture .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-text, #fff); }
-    [${ROOT}="panel"] .texture .meta { color: var(--color-text-tertiary, #8a8a8a); font-variant-numeric: tabular-nums; white-space: nowrap; }
+    [${ROOT}="panel"] .texture .meta { overflow: hidden; text-overflow: ellipsis; color: var(--color-text-tertiary, #8a8a8a); font-variant-numeric: tabular-nums; white-space: nowrap; }
     [${ROOT}="panel"] .texture.empty .name { color: var(--color-text-secondary, #b3b3b3); }
     [${ROOT}="panel"] .texture.empty:hover .name { color: var(--color-text, #fff); }
     [${ROOT}="panel"] .texture .icon { flex: none; color: var(--color-icon-secondary, var(--color-icon, #b3b3b3)); }
@@ -2037,6 +2238,7 @@
 
   // From Ligma: the setting when it changes
   window.__ligma3d = {
+    siblings: (job, files) => waiting.get(job)?.(files.map(([name, value]) => [name.toLowerCase(), fromBase64(value)])),
     set: (next) => {
       try {
         localStorage.setItem(KEY, JSON.stringify(next));
