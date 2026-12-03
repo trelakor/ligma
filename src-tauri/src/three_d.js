@@ -728,7 +728,7 @@
       gpu = new WeakMap();
       uploaded.clear();
       canvas = typeof OffscreenCanvas === "function" ? new OffscreenCanvas(1, 1) : document.createElement("canvas");
-      gl = canvas.getContext("webgl2", { antialias: true, premultipliedAlpha: true, preserveDrawingBuffer: true, alpha: true });
+      gl = canvas.getContext("webgl2", { antialias: false, depth: false });
       if (!gl) return false;
       const shader = (type, source) => {
         const each = gl.createShader(type);
@@ -815,13 +815,46 @@
       uploaded.delete(scene);
     };
 
+    // Drawn into framebuffers of Ligma's own, multisampled then resolved,
+    // and read back, as some GPUs give the page's canvas no alpha and its
+    // empty pixels come out black
+    let target = null;
+    const targetFor = (width, height) => {
+      if (target?.gl === gl && target.width === width && target.height === height) return target;
+      if (target?.gl === gl) {
+        for (const buffer of [target.color, target.depth, target.resolved]) gl.deleteRenderbuffer(buffer);
+        for (const buffer of [target.drawn, target.read]) gl.deleteFramebuffer(buffer);
+      }
+      const samples = Math.min(4, gl.getParameter(gl.MAX_SAMPLES));
+      const storage = (format, multisampled) => {
+        const buffer = gl.createRenderbuffer();
+        gl.bindRenderbuffer(gl.RENDERBUFFER, buffer);
+        if (multisampled) gl.renderbufferStorageMultisample(gl.RENDERBUFFER, samples, format, width, height);
+        else gl.renderbufferStorage(gl.RENDERBUFFER, format, width, height);
+        return buffer;
+      };
+      const [color, depth, resolved] = [storage(gl.RGBA8, true), storage(gl.DEPTH_COMPONENT24, true), storage(gl.RGBA8, false)];
+      const drawn = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, drawn);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, color);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
+      const read = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, read);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, resolved);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      target = { gl, width, height, color, depth, resolved, drawn, read };
+      return target;
+    };
+
     // Draws `scene` as `settings` say, `width` by `height` pixels, and
-    // returns the canvas, or null without WebGL 2
+    // returns the pixels as ImageData, or null without WebGL 2
     const draw = (scene, settings, width, height) => {
       if (!start()) return null;
-      canvas.width = Math.max(1, Math.round(width));
-      canvas.height = Math.max(1, Math.round(height));
-      gl.viewport(0, 0, canvas.width, canvas.height);
+      width = Math.max(1, Math.round(width));
+      height = Math.max(1, Math.round(height));
+      const { drawn, read } = targetFor(width, height);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, drawn);
+      gl.viewport(0, 0, width, height);
       gl.clearColor(0, 0, 0, 0);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
       gl.useProgram(program);
@@ -829,7 +862,7 @@
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
-      const aspect = canvas.width / canvas.height;
+      const aspect = width / height;
       const fov = (clamp(settings.fov, 5, 120) * Math.PI) / 180;
       // Far enough back for the model's sphere to fit across the narrower
       // side at any angle
@@ -878,13 +911,40 @@
       }
       gl.depthMask(true);
       gl.bindVertexArray(null);
-      return canvas;
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, drawn);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, read);
+      gl.blitFramebuffer(0, 0, width, height, 0, 0, width, height, gl.COLOR_BUFFER_BIT, gl.NEAREST);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, read);
+      const pixels = new Uint8Array(width * height * 4);
+      gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      // Bottom row first and premultiplied, as GL keeps them, to top row
+      // first and straight, as ImageData takes them
+      const image = new ImageData(width, height);
+      const out = image.data;
+      const row = width * 4;
+      for (let y = 0; y < height; y++) {
+        const from = (height - 1 - y) * row;
+        const to = y * row;
+        for (let x = 0; x < row; x += 4) {
+          const alpha = pixels[from + x + 3];
+          if (!alpha) continue;
+          const scale = 255 / alpha;
+          out[to + x] = pixels[from + x] * scale;
+          out[to + x + 1] = pixels[from + x + 1] * scale;
+          out[to + x + 2] = pixels[from + x + 2] * scale;
+          out[to + x + 3] = alpha;
+        }
+      }
+      return image;
     };
 
     const png = async (scene, settings, width, height) => {
-      const drawn = draw(scene, settings, width, height);
-      if (!drawn) return null;
-      const blob = drawn.convertToBlob ? await drawn.convertToBlob({ type: "image/png" }) : await new Promise((done) => drawn.toBlob(done, "image/png"));
+      const image = draw(scene, settings, width, height);
+      if (!image) return null;
+      const surface = typeof OffscreenCanvas === "function" ? new OffscreenCanvas(image.width, image.height) : Object.assign(document.createElement("canvas"), { width: image.width, height: image.height });
+      surface.getContext("2d").putImageData(image, 0, 0);
+      const blob = surface.convertToBlob ? await surface.convertToBlob({ type: "image/png" }) : await new Promise((done) => surface.toBlob(done, "image/png"));
       return new Uint8Array(await blob.arrayBuffer());
     };
 
@@ -1147,8 +1207,7 @@
       if (!drawn) return;
       if (picture.width !== width || picture.height !== height) Object.assign(picture, { width, height });
       const context = picture.getContext("2d");
-      context.clearRect(0, 0, width, height);
-      context.drawImage(drawn, 0, 0);
+      context.putImageData(drawn, 0, 0);
       Object.assign(picture.style, {
         width: `${node.width * zoom}px`,
         height: `${node.height * zoom}px`,
@@ -1187,7 +1246,7 @@
       const drawn = renderer.draw(current.scene, current.settings, width * ratio, height * ratio);
       const context = preview.getContext("2d");
       context.clearRect(0, 0, pixelWidth, pixelHeight);
-      if (drawn) context.drawImage(drawn, Math.round(((box.width - width) / 2) * ratio), Math.round(((box.height - height) / 2) * ratio));
+      if (drawn) context.putImageData(drawn, Math.round(((box.width - width) / 2) * ratio), Math.round(((box.height - height) / 2) * ratio));
     });
   };
 
