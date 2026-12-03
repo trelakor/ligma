@@ -716,7 +716,7 @@
     elevation: Number.isFinite(value.elevation) ? clamp(value.elevation, -90, 90) : 35,
     position: Array.isArray(value.position) && value.position.length === 3 && value.position.every(Number.isFinite) ? value.position.map((each) => clamp(each, -20, 20)) : [...KEY_LIGHT.position],
   });
-  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fit: true, fitScale: 100, fov: 40, alpha: "cutout", lights: [KEY_LIGHT], ambient: 35, ambientColor: "#ffffff", rim: 0, rimWidth: 50, rimColor: "#ffffff", glow: 0, glowSize: 40, quality: "standard", softness: 35, specular: 40, shininess: 50, textures: {}, resolution: 2 };
+  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fit: true, fitScale: 100, fov: 40, alpha: "cutout", lights: [KEY_LIGHT], ambient: 35, ambientColor: "#ffffff", rim: 0, rimWidth: 50, rimColor: "#ffffff", edge: 0, edgeWidth: 30, edgeColor: "#ffffff", glow: 0, glowSize: 40, quality: "standard", softness: 35, specular: 40, shininess: 50, textures: {}, resolution: 2 };
   const settingsOf = (node) => {
     try {
       const saved = JSON.parse(node.getSharedPluginData(PLUGIN, SETTINGS) || "null");
@@ -1003,6 +1003,57 @@
   const DEPTH_FRAGMENT = `#version 300 es
     precision mediump float;
     void main() {}`;
+  // The model's normals, facing the camera, and how near it is, for the
+  // edge light
+  const NORMAL_FRAGMENT = `#version 300 es
+    precision highp float;
+    in vec3 vPosition;
+    in vec3 vNormal;
+    uniform float far;
+    out vec4 outColor;
+    void main() {
+      vec3 n = normalize(vNormal);
+      if (!gl_FrontFacing && dot(n, normalize(-vPosition)) < 0.0) n = -n;
+      outColor = vec4(n * 0.5 + 0.5, 1.0 - 0.95 * clamp(-vPosition.z / far, 0.0, 1.0));
+    }`;
+  // The edge light: bright only along the model's ridges, creases and
+  // outline, where its normals turn sharply or it ends, not across its
+  // faces, as a thin bright line round every edge
+  const EDGE_FRAGMENT = `#version 300 es
+    precision highp float;
+    uniform sampler2D scene;
+    uniform sampler2D normals;
+    uniform float radius;
+    uniform vec3 edgeColor;
+    out vec4 outColor;
+    void main() {
+      ivec2 p = ivec2(gl_FragCoord.xy);
+      vec4 c = texelFetch(scene, p, 0);
+      vec4 g = texelFetch(normals, p, 0);
+      if (g.a <= 0.0) {
+        outColor = c;
+        return;
+      }
+      ivec2 last = textureSize(normals, 0) - 1;
+      vec3 n = g.rgb * 2.0 - 1.0;
+      float edge = 0.0;
+      for (int k = 0; k < 12; k++) {
+        float angle = float(k) * 0.5235988;
+        vec2 direction = vec2(cos(angle), sin(angle));
+        for (int ring = 0; ring < 2; ring++) {
+          float reach = ring == 0 ? radius : radius * 0.5;
+          vec4 h = texelFetch(normals, clamp(p + ivec2(round(direction * reach)), ivec2(0), last), 0);
+          float e = 1.0;
+          if (h.a > 0.0) {
+            vec3 m = h.rgb * 2.0 - 1.0;
+            e = max(smoothstep(0.05, 0.3, 1.0 - dot(n, m)), smoothstep(0.004, 0.02, g.a - h.a));
+          }
+          edge = max(edge, e * (ring == 0 ? 0.7 : 1.0));
+        }
+      }
+      c.rgb = min(c.rgb + edgeColor * edge * c.a, vec3(c.a));
+      outColor = c;
+    }`;
   // After the model's drawn: a triangle over the whole frame, for the glow
   // and for the image read back
   const POST_VERTEX = `#version 300 es
@@ -1055,7 +1106,7 @@
     out vec4 outColor;
     void main() {
       ivec2 o = ivec2(gl_FragCoord.xy);
-      int top = int(outSize.y) - 1 - o.y;
+      int top = o.y;
       int tall = textureSize(scene, 0).y;
       vec4 sum = vec4(0.0);
       for (int dy = 0; dy < 4; dy++) {
@@ -1183,13 +1234,15 @@
       const down = link(DOWN_FRAGMENT, POST_VERTEX);
       const up = link(UP_FRAGMENT, POST_VERTEX);
       const composite = link(COMPOSITE_FRAGMENT, POST_VERTEX);
-      if (!main || !depth || !down || !up || !composite) {
+      const normal = link(NORMAL_FRAGMENT);
+      const edge = link(EDGE_FRAGMENT, POST_VERTEX);
+      if (!main || !depth || !down || !up || !composite || !normal || !edge) {
         gl = null;
         return false;
       }
       [program, at] = main;
       [depthProgram, depthAt] = depth;
-      post = { down, up, composite };
+      post = { down, up, composite, normal, edge };
       atlas = null;
       prepass = null;
       target = null;
@@ -1226,6 +1279,9 @@
       gl.useProgram(composite[0]);
       gl.uniform1i(composite[1].scene, 0);
       gl.uniform1i(composite[1].bloom, 4);
+      gl.useProgram(edge[0]);
+      gl.uniform1i(edge[1].scene, 0);
+      gl.uniform1i(edge[1].normals, 4);
       empty = gl.createVertexArray();
       blank = { shadow: depthTexture(1, false), depth: depthTexture(1, false) };
       return true;
@@ -1432,11 +1488,11 @@
     let target = null;
     let output = null;
     let levels = [];
-    const colorTarget = (width, height) => {
+    const colorTarget = (width, height, format = gl.RGBA8) => {
       gl.activeTexture(gl.TEXTURE0);
       const texture = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D, texture);
-      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, width, height);
+      gl.texStorage2D(gl.TEXTURE_2D, 1, format, width, height);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -1457,6 +1513,11 @@
         for (const buffer of [target.color, target.depth]) gl.deleteRenderbuffer(buffer);
         gl.deleteFramebuffer(target.drawn);
         freeColorTarget(target.scene);
+        freeColorTarget(target.lit);
+        if (target.normals) {
+          freeColorTarget(target.normals);
+          gl.deleteRenderbuffer(target.normals.depth);
+        }
       }
       target = null;
       for (const level of levels) freeColorTarget(level);
@@ -1735,6 +1796,58 @@
       gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, frame.scene.framebuffer);
       gl.blitFramebuffer(0, 0, inner, innerHeight, 0, 0, inner, innerHeight, gl.COLOR_BUFFER_BIT, gl.NEAREST);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      // The edge light, from the model's normals drawn again plainly, its
+      // lines as wide at any size the image's made
+      let lit = frame.scene;
+      const edgeStrength = clamp(settings.edge ?? 0, 0, 400) / 100;
+      if (edgeStrength > 0) {
+        if (!frame.normals) {
+          // Half floats where they can be drawn into, so depth doesn't band
+          frame.normals = colorTarget(inner, innerHeight, gl.getExtension("EXT_color_buffer_float") ? gl.RGBA16F : gl.RGBA8);
+          const depth = gl.createRenderbuffer();
+          gl.bindRenderbuffer(gl.RENDERBUFFER, depth);
+          gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, inner, innerHeight);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, frame.normals.framebuffer);
+          gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
+          frame.normals.depth = depth;
+          frame.lit = colorTarget(inner, innerHeight);
+        }
+        const [normalProgram, normalAt] = post.normal;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, frame.normals.framebuffer);
+        gl.viewport(0, 0, inner, innerHeight);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        gl.useProgram(normalProgram);
+        gl.uniformMatrix4fv(normalAt.model, false, model);
+        gl.uniformMatrix4fv(normalAt.projection, false, projection);
+        gl.uniformMatrix3fv(normalAt.turn, false, turn3);
+        gl.uniform1f(normalAt.distance, distance);
+        gl.uniform1f(normalAt.far, clipFar);
+        gl.enable(gl.DEPTH_TEST);
+        gl.disable(gl.BLEND);
+        for (const part of parts) {
+          if (part.look.blend) continue;
+          if (part.look.doubleSided) gl.disable(gl.CULL_FACE);
+          else gl.enable(gl.CULL_FACE);
+          gl.bindVertexArray(part.vao);
+          gl.drawElements(gl.TRIANGLES, part.count, gl.UNSIGNED_INT, 0);
+        }
+        gl.disable(gl.CULL_FACE);
+        gl.disable(gl.DEPTH_TEST);
+        const [edgeProgram, edgeAt] = post.edge;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, frame.lit.framebuffer);
+        gl.useProgram(edgeProgram);
+        gl.uniform1f(edgeAt.radius, Math.max(1, (0.001 + (clamp(settings.edgeWidth ?? DEFAULTS.edgeWidth, 0, 100) / 100) * 0.008) * Math.min(inner, innerHeight)));
+        gl.uniform3fv(edgeAt.edgeColor, [1, 3, 5].map((at) => (parseInt(settings.edgeColor.slice(at, at + 2), 16) / 255) * edgeStrength));
+        gl.activeTexture(gl.TEXTURE4);
+        gl.bindTexture(gl.TEXTURE_2D, frame.normals.texture);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, frame.scene.texture);
+        gl.bindVertexArray(empty);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.bindVertexArray(null);
+        lit = frame.lit;
+      }
       // The glow reaches as far at any size the image's made
       const strength = clamp(settings.glow ?? 0, 0, 200) / 100;
       let bloom = null;
@@ -1742,7 +1855,7 @@
       if (strength > 0) {
         const radius = (0.01 + (clamp(settings.glowSize ?? DEFAULTS.glowSize, 0, 100) / 100) * 0.12) * Math.min(inner, innerHeight);
         steps = clamp(Math.round(Math.log2(Math.max(2, radius))), 1, 9);
-        bloom = drawGlow(frame.scene, steps);
+        bloom = drawGlow(lit, steps);
         steps = levels.length;
       }
       const out = outputFor(width, height);
@@ -1756,9 +1869,9 @@
       gl.uniform1f(compositeAt.glow, bloom ? (strength * 2.2) / Math.sqrt(steps) : 0);
       gl.uniform2f(compositeAt.outSize, width, height);
       gl.activeTexture(gl.TEXTURE4);
-      gl.bindTexture(gl.TEXTURE_2D, bloom ? bloom.texture : frame.scene.texture);
+      gl.bindTexture(gl.TEXTURE_2D, bloom ? bloom.texture : lit.texture);
       gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, frame.scene.texture);
+      gl.bindTexture(gl.TEXTURE_2D, lit.texture);
       gl.bindVertexArray(empty);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       gl.bindVertexArray(null);
@@ -1961,6 +2074,9 @@
     { section: "Rim light", mode: "lights" },
     { key: "rim", label: "Intensity", min: 0, max: 400, unit: "%", color: "rimColor", colorLabel: "Rim light color", mode: "lights", hint: "Light round the model's edges, as from behind it" },
     { key: "rimWidth", label: "Width", min: 0, max: 100, unit: "%", mode: "lights" },
+    { section: "Edge light", mode: "lights" },
+    { key: "edge", label: "Intensity", min: 0, max: 400, unit: "%", color: "edgeColor", colorLabel: "Edge light color", mode: "lights", hint: "A thin bright line along every ridge and round the outline, leaving the faces as they are" },
+    { key: "edgeWidth", label: "Width", min: 0, max: 100, unit: "%", mode: "lights" },
     { section: "Glow", mode: "lights" },
     { key: "glow", label: "Intensity", min: 0, max: 200, unit: "%", mode: "lights", hint: "Bright parts of the model bloom out past its edges" },
     { key: "glowSize", label: "Size", min: 0, max: 100, unit: "%", mode: "lights" },
@@ -2014,12 +2130,12 @@
   // as product shots on white are
   const sun = (azimuth, elevation, intensity, size = 0, color = "#ffffff") => lightOf({ type: "sun", azimuth, elevation, intensity, size, color });
   const PRESETS = [
-    { name: "Studio", title: "One light from the front left, as a new model has", settings: { lights: [KEY_LIGHT], ambient: 35, ambientColor: "#ffffff", rim: 0, rimWidth: 50, rimColor: "#ffffff", glow: 0, glowSize: 40, specular: 40, shininess: 50 } },
-    { name: "Soft", title: "Large, even lights, with little shadow", settings: { lights: [sun(-35, 40, 75, 70), sun(60, 10, 35, 80, "#e3ebff")], ambient: 55, ambientColor: "#ffffff", rim: 15, rimWidth: 60, rimColor: "#ffffff", glow: 0, glowSize: 40, specular: 25, shininess: 30 } },
-    { name: "Backlit", title: "Lit from behind: dark and glossy, with bright edges that glow", settings: { lights: [sun(150, 25, 320, 15), sun(-145, 35, 280, 15), sun(-20, 25, 18, 40)], ambient: 6, ambientColor: "#ffffff", rim: 140, rimWidth: 18, rimColor: "#ffffff", glow: 70, glowSize: 35, specular: 90, shininess: 80 } },
-    { name: "Golden", title: "Warm light from above and behind, with a warm glow", settings: { lights: [sun(165, 55, 420, 35, "#ffb547"), sun(-25, 15, 22, 30, "#ffd9a0")], ambient: 8, ambientColor: "#4a3318", rim: 80, rimWidth: 35, rimColor: "#ffc15e", glow: 55, glowSize: 45, specular: 75, shininess: 65 } },
-    { name: "Silhouette", title: "Almost black, outlined in light from straight behind", settings: { lights: [sun(180, 15, 600, 50)], ambient: 3, ambientColor: "#ffffff", rim: 260, rimWidth: 10, rimColor: "#ffffff", glow: 110, glowSize: 60, specular: 60, shininess: 70 } },
-    { name: "Dramatic", title: "One close light from above, deep shadows", settings: { lights: [lightOf({ type: "point", position: [-1.4, 1.3, 0.9], intensity: 260, size: 10 })], ambient: 6, ambientColor: "#ffffff", rim: 30, rimWidth: 30, rimColor: "#ffffff", glow: 20, glowSize: 25, specular: 70, shininess: 70 } },
+    { name: "Studio", title: "One light from the front left, as a new model has", settings: { lights: [KEY_LIGHT], ambient: 35, ambientColor: "#ffffff", rim: 0, rimWidth: 50, rimColor: "#ffffff", edge: 0, edgeWidth: 30, edgeColor: "#ffffff", glow: 0, glowSize: 40, specular: 40, shininess: 50 } },
+    { name: "Soft", title: "Large, even lights, with little shadow", settings: { lights: [sun(-35, 40, 75, 70), sun(60, 10, 35, 80, "#e3ebff")], ambient: 55, ambientColor: "#ffffff", rim: 15, rimWidth: 60, rimColor: "#ffffff", edge: 0, edgeWidth: 30, edgeColor: "#ffffff", glow: 0, glowSize: 40, specular: 25, shininess: 30 } },
+    { name: "Backlit", title: "Lit from behind: dark and glossy, with every edge lit and glowing", settings: { lights: [sun(150, 25, 160, 10), sun(-145, 35, 140, 10), sun(-20, 25, 15, 40)], ambient: 5, ambientColor: "#ffffff", rim: 25, rimWidth: 5, rimColor: "#ffffff", edge: 200, edgeWidth: 30, edgeColor: "#ffffff", glow: 60, glowSize: 30, specular: 90, shininess: 80 } },
+    { name: "Golden", title: "Warm light from above and behind, with a warm glow", settings: { lights: [sun(165, 55, 420, 35, "#ffb547"), sun(-25, 15, 22, 30, "#ffd9a0")], ambient: 8, ambientColor: "#4a3318", rim: 80, rimWidth: 35, rimColor: "#ffc15e", edge: 60, edgeWidth: 25, edgeColor: "#ffc15e", glow: 55, glowSize: 45, specular: 75, shininess: 65 } },
+    { name: "Silhouette", title: "Almost black, every ridge and the outline drawn in glowing light", settings: { lights: [sun(180, 15, 100, 20)], ambient: 3, ambientColor: "#ffffff", rim: 0, rimWidth: 10, rimColor: "#ffffff", edge: 300, edgeWidth: 25, edgeColor: "#ffffff", glow: 90, glowSize: 40, specular: 50, shininess: 70 } },
+    { name: "Dramatic", title: "One close light from above, deep shadows", settings: { lights: [lightOf({ type: "point", position: [-1.4, 1.3, 0.9], intensity: 260, size: 10 })], ambient: 6, ambientColor: "#ffffff", rim: 30, rimWidth: 30, rimColor: "#ffffff", edge: 0, edgeWidth: 30, edgeColor: "#ffffff", glow: 20, glowSize: 25, specular: 70, shininess: 70 } },
   ];
   const presetOf = (settings) => PRESETS.find(({ settings: preset }) => Object.entries(preset).every(([key, value]) => JSON.stringify(settings[key]) === JSON.stringify(value)));
 
