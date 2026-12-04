@@ -778,7 +778,7 @@
   // A light: a sun, parallel from its angle and elevation, or a point, at
   // `position` from the model's middle in model sizes (x right, y up, z
   // toward the camera). `size` is how large it is, from 0 to 100
-  const KEY_LIGHT = { type: "sun", on: true, color: "#ffffff", intensity: 100, size: 0, azimuth: -40, elevation: 35, position: [-1.2, 1.0, 0.6] };
+  const KEY_LIGHT = { type: "sun", on: true, color: "#ffffff", intensity: 100, size: 25, azimuth: -40, elevation: 35, position: [-1.2, 1.0, 0.6] };
   const lightOf = (value = {}) => ({
     type: value.type === "point" ? "point" : "sun",
     on: value.on !== false,
@@ -789,7 +789,7 @@
     elevation: Number.isFinite(value.elevation) ? clamp(value.elevation, -90, 90) : 35,
     position: Array.isArray(value.position) && value.position.length === 3 && value.position.every(Number.isFinite) ? value.position.map((each) => clamp(each, -20, 20)) : [...KEY_LIGHT.position],
   });
-  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fit: true, fitScale: 100, fov: 40, alpha: "cutout", lights: [KEY_LIGHT], ambient: 35, ambientColor: "#ffffff", rim: 0, rimWidth: 50, rimColor: "#ffffff", env: 0, envColor: "#ffffff", envAzimuth: 160, envElevation: 20, envSize: 50, envSoftness: 40, edge: 0, edgeWidth: 30, edgeColor: "#ffffff", glow: 0, glowSize: 40, quality: "standard", softness: 35, specular: 40, shininess: 50, metalness: 0, glass: 0, frost: 60, glassDensity: 60, refraction: 40, textures: {}, resolution: 2 };
+  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fit: true, fitScale: 100, fov: 40, alpha: "cutout", lights: [KEY_LIGHT], ambient: 35, ambientColor: "#ffffff", rim: 0, rimWidth: 50, rimColor: "#ffffff", env: 20, envColor: "#ffffff", envAzimuth: -30, envElevation: 55, envSize: 50, envSoftness: 70, edge: 0, edgeWidth: 30, edgeColor: "#ffffff", glow: 0, glowSize: 40, quality: "standard", softness: 35, specular: 40, shininess: 50, metalness: 0, glass: 0, frost: 60, glassDensity: 60, refraction: 40, textures: {}, resolution: 2 };
   const settingsOf = (node) => {
     try {
       const saved = JSON.parse(node.getSharedPluginData(PLUGIN, SETTINGS) || "null");
@@ -1086,6 +1086,40 @@
       }
       return 1.0;
     }
+    // Physically based shading, as Eevee's: GGX highlights with Fresnel,
+    // and the surroundings reflected through Karis's fit of the split sum
+    float ggx(float nh, float a) {
+      float a2 = a * a;
+      float d = nh * nh * (a2 - 1.0) + 1.0;
+      return a2 / (3.14159265 * d * d);
+    }
+    float smith(float nl, float nv, float r) {
+      float k = (r + 1.0) * (r + 1.0) / 8.0;
+      return nl / (nl * (1.0 - k) + k) * nv / (nv * (1.0 - k) + k);
+    }
+    vec2 envBrdf(float r, float nv) {
+      vec4 q = r * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+      float a = min(q.x * q.x, exp2(-9.28 * nv)) * q.x + q.y;
+      return vec2(-1.04, 1.04) * a + q.zw;
+    }
+    // The light all round: the ambient color from above, darker from the
+    // ground, so form reads even out of the lights
+    vec3 sky(vec3 d) {
+      return ambientColor * mix(0.3, 1.2, d.y * 0.5 + 0.5);
+    }
+    // Khronos PBR Neutral: bright light rolls off into white while colors
+    // below stay as they are
+    vec3 neutral(vec3 color) {
+      float low = min(color.r, min(color.g, color.b));
+      color -= low < 0.08 ? low - 6.25 * low * low : 0.04;
+      float peak = max(color.r, max(color.g, color.b));
+      if (peak < 0.76) return color;
+      float top = 1.0 - 0.0576 / (peak - 0.52);
+      color *= top / peak;
+      return mix(color, vec3(top), 1.0 - 1.0 / (0.15 * (peak - top) + 1.0));
+    }
+    // Light scaled up to sit where it did before the tone curve
+    const float EXPOSURE = 1.6;
     void main() {
       vec4 albedo = base * vColor;
       float clear = 1.0;
@@ -1124,8 +1158,11 @@
       vec3 ng = normalize(cross(dFdx(vPosition), dFdy(vPosition)));
       if (dot(ng, n) < 0.0) ng = -ng;
       // Glass is smooth, so its highlights and reflections stay sharp
-      float roughness = mix(rough, 0.03, glass);
-      float gloss = 1.0 - roughness;
+      float roughness = clamp(mix(mix(rough, 1.0 - shininess, 0.6), 0.03, glass), 0.045, 1.0);
+      float nv = max(dot(n, v), 1e-4);
+      // How much a surface reflects head on: 4% for most, more with
+      // Specular, and its own color for metal
+      vec3 f0 = mix(vec3(clamp(0.1 * specular, 0.0, 0.16)), albedo.rgb, metal);
       vec3 lit = vec3(0.0);
       vec3 shine = vec3(0.0);
       vec3 behind = vec3(0.0);
@@ -1142,11 +1179,16 @@
           l = to / far;
           falloff = 4.0 / (1.0 + far * far);
         }
-        float wrap = lightSize[i] * 0.9;
         float facing = dot(n, l);
+        // A large light wraps a little way past the edge of its shadow
+        float wrap = lightSize[i] * 0.25;
         float diffuse = max((facing + wrap) / (1.0 + wrap), 0.0);
-        float power = mix(4.0, 512.0, shininess * gloss * gloss) / (1.0 + lightSize[i] * 24.0);
-        float highlight = facing > 0.0 ? pow(max(dot(n, normalize(l + v)), 0.0), power) * specular * (0.15 + 0.85 * gloss) : 0.0;
+        float nl = max(facing, 0.0);
+        vec3 h = normalize(l + v);
+        // A larger light makes a larger, softer highlight
+        float a = clamp(roughness * roughness + lightSize[i] * 0.3, 0.002, 1.0);
+        vec3 fresnel = f0 + (1.0 - f0) * pow(1.0 - max(dot(v, h), 0.0), 5.0);
+        vec3 highlight = nl > 0.0 ? ggx(max(dot(n, h), 0.0), a) * smith(nl, nv, roughness) * fresnel / (4.0 * nv) * 3.14159265 : vec3(0.0);
         float shade = 1.0;
         if (enhanced && facing + wrap > 0.0) {
           if (lightShadow[i] > 0.5) shade = shadowOf(i, ng, l);
@@ -1156,29 +1198,31 @@
         // Glass lets some light through, in its own color, rather than
         // casting a solid shadow
         vec3 c = lightCol[i] * falloff * (glass > 0.0 ? mix(passing, vec3(1.0), shade) : vec3(shade));
-        lit += c * diffuse;
-        shine += c * highlight;
+        lit += c * diffuse * (1.0 - fresnel * 0.5);
+        shine += c * highlight * specular * 2.5;
         behind += lightCol[i] * falloff * max(-facing, 0.0);
       }
       float ao = enhanced && !insidePass ? occlusion(n) : 1.0;
       vec3 aoColor = enhanced ? bounced(ao, albedo.rgb) : vec3(1.0);
-      vec3 ambient = ambientColor * (0.8 + 0.2 * n.y) * aoColor;
-      float rim = pow(1.0 - max(dot(n, v), 0.0), mix(8.0, 1.5, rimWidth));
-      vec3 tint = mix(vec3(1.0), albedo.rgb, metal);
+      vec3 ambient = sky(n) * aoColor;
+      float rim = pow(1.0 - nv, mix(8.0, 1.5, rimWidth));
+      // What the surface reflects of the surroundings, the sky and ground
+      // the ambient light comes from, and less in its creases
+      vec2 brdf = envBrdf(roughness, nv);
+      vec3 reflectance = f0 * brdf.x + brdf.y;
+      vec3 r = reflect(-v, n);
+      float occluded = enhanced ? clamp(pow(nv + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0) : 1.0;
+      vec3 reflected = sky(r) * mix(0.6, 1.0, roughness) * reflectance * occluded;
       // The environment light: a bright stretch of the surroundings, as a
       // white backdrop behind the model or a softbox above it, seen in its
       // surface. Glossy surfaces reflect it most at grazing angles, so faces
       // turned to the camera stay dark and only the rims, bevels and curves
       // that turn toward it light up, blurrier the rougher they are
-      vec3 reflected = vec3(0.0);
       vec3 bathed = vec3(0.0);
       if (dot(envColor, envColor) > 0.0) {
-        vec3 r = reflect(-v, n);
-        float blur = envSoft + 0.03 + (1.0 - shininess) * 0.3 * (1.0 - glass) + roughness * 0.15;
+        float blur = envSoft + 0.03 + roughness * 0.4 * (1.0 - glass);
         float seen = smoothstep(envEdge - blur, envEdge + blur, dot(r, envDir));
-        float fresnel = pow(1.0 - max(dot(n, v), 0.0), 5.0);
-        vec3 base = mix(vec3(0.04), albedo.rgb, metal);
-        reflected = envColor * seen * (base + (tint - base) * fresnel) * (0.4 + 0.6 * ao);
+        reflected += envColor * seen * reflectance * (0.4 + 0.6 * occluded);
         bathed = envColor * smoothstep(envEdge, envEdge + 0.6 + envSoft, dot(n, envDir)) * 0.35 * aoColor;
       }
       // Enhanced lets creases take a little of the direct light too, so
@@ -1188,9 +1232,8 @@
         lit *= mix(vec3(1.0), aoColor, 0.4);
         shine *= mix(1.0, ao, 0.6);
       }
-      vec3 color = albedo.rgb * (1.0 - 0.8 * metal) * (ambient + lit + bathed)
-        + albedo.rgb * metal * 0.8 * (ambient * 0.7 + lit * 0.5)
-        + tint * shine
+      vec3 color = albedo.rgb * (1.0 - metal) * (ambient * (1.0 - reflectance) + lit + bathed)
+        + shine
         + reflected
         + rimColor * rim * (0.35 + 0.65 * ao)
         + emissive;
@@ -1244,11 +1287,7 @@
           alpha = mix(alpha, covered * albedo.a, glass);
         }
       }
-      // Strong light rolls off into white rather than clipping flat; below
-      // 0.8 nothing changes
-      vec3 over = max(color - 0.8, 0.0);
-      color = min(color, 0.8) + 0.2 * (1.0 - exp(-over / 0.2));
-      color = pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2));
+      color = pow(clamp(neutral(max(color, 0.0) * EXPOSURE), 0.0, 1.0), vec3(1.0 / 2.2));
       outColor = vec4(color * alpha, alpha);
     }`;
   // Depth only, for shadows and ambient occlusion
@@ -2468,21 +2507,26 @@
   // every light, so a preset's the same whatever came before, and leaves
   // the material as it is
   const sun = (azimuth, elevation, intensity, size = 0, color = "#ffffff") => lightOf({ type: "sun", azimuth, elevation, intensity, size, color });
-  const lighting = (settings) => ({ lights: [], ambient: 0, ambientColor: "#ffffff", rim: 0, rimWidth: 50, rimColor: "#ffffff", env: 0, envColor: "#ffffff", envAzimuth: 160, envElevation: 20, envSize: 50, envSoftness: 40, edge: 0, edgeWidth: 30, edgeColor: "#ffffff", glow: 0, glowSize: 40, ...settings });
+  const lighting = (settings) => ({ lights: [], ambient: 0, ambientColor: "#ffffff", rim: 0, rimWidth: 50, rimColor: "#ffffff", env: 0, envColor: "#ffffff", envAzimuth: 160, envElevation: 20, envSize: 50, envSoftness: 40, edge: 0, edgeWidth: 30, edgeColor: "#ffffff", glow: 0, glowSize: 40, softness: 35, ...settings });
+  // As a photographer sets them up: a key light, fills and lights from
+  // behind that pick out the edges, the sky's light all round, and a
+  // softbox or bright sky seen in glossy surfaces. None uses the rim glow,
+  // which reads as a cartoon
+  const softbox = (azimuth, elevation, strength, size = 50, color = "#ffffff") => ({ env: strength, envColor: color, envAzimuth: azimuth, envElevation: elevation, envSize: size, envSoftness: 70 });
   const PRESETS = [
-    { name: "Default", title: "One light from the front left, as a new model has", settings: lighting({ lights: [KEY_LIGHT], ambient: 35 }) },
-    { name: "Studio", title: "A key light, a soft fill from the other side and a light from behind to lift the edges", settings: lighting({ lights: [sun(-45, 30, 110, 20), sun(55, 10, 40, 60), sun(165, 40, 90, 10)], ambient: 20 }) },
-    { name: "Soft", title: "Large, even lights with gentle shading, for icons and product shots", settings: lighting({ lights: [sun(-30, 45, 80, 80), sun(50, 15, 35, 90)], ambient: 50, env: 40, envAzimuth: 0, envElevation: 70, envSize: 70, envSoftness: 80 }) },
-    { name: "Bright", title: "Lit almost evenly all round, the colors shown as they are", settings: lighting({ lights: [sun(-20, 30, 55, 70)], ambient: 85 }) },
-    { name: "Top light", title: "From straight above, as in a lightbox", settings: lighting({ lights: [sun(0, 80, 120, 40)], ambient: 25, env: 60, envAzimuth: 0, envElevation: 85, envSize: 35, envSoftness: 60 }) },
-    { name: "Warm & cool", title: "A warm key light and a cool fill, as on a film set", settings: lighting({ lights: [sun(-45, 30, 120, 20, "#ffd9a8"), sun(60, 15, 55, 50, "#a9c4ff")], ambient: 18, ambientColor: "#dbe4ff", rim: 40, rimWidth: 30, rimColor: "#ffe7c7" }) },
-    { name: "Sunset", title: "Low, orange sun from the side, blue in the shadows", settings: lighting({ lights: [sun(-75, 8, 170, 10, "#ffa25c")], ambient: 30, ambientColor: "#5d74b8", rim: 30, rimWidth: 30, rimColor: "#ffb27a" }) },
-    { name: "Night", title: "Dim blue moonlight with a cool rim", settings: lighting({ lights: [sun(-35, 45, 70, 20, "#8fb0ff")], ambient: 12, ambientColor: "#2c3a66", rim: 90, rimWidth: 25, rimColor: "#9fc0ff" }) },
-    { name: "Dramatic", title: "One close light from the side, deep shadows", settings: lighting({ lights: [lightOf({ type: "point", position: [-1.5, 0.9, 0.6], intensity: 260, size: 10 })], ambient: 5, rim: 25, rimWidth: 30 }) },
+    { name: "Default", title: "A soft key light from the front left, as a new model has", settings: lighting({ lights: [KEY_LIGHT], ambient: 35, ...softbox(-30, 55, 20) }) },
+    { name: "Studio", title: "A key light, a soft fill from the other side and a light from behind to pick out the edges", settings: lighting({ lights: [sun(-40, 30, 110, 35, "#fff6ec"), sun(50, 15, 35, 80, "#eef3ff"), sun(160, 35, 120, 15)], ambient: 18, softness: 45, ...softbox(-20, 45, 35, 45) }) },
+    { name: "Soft", title: "Even, shadowless light from a large window above, for icons and product shots", settings: lighting({ lights: [sun(-20, 60, 60, 100)], ambient: 60, softness: 90, ...softbox(0, 80, 40, 80) }) },
+    { name: "Bright", title: "High key: bright and even, the colors shown as they are", settings: lighting({ lights: [sun(-25, 35, 70, 60), sun(40, 20, 40, 80)], ambient: 70, softness: 70, ...softbox(0, 40, 30, 70) }) },
+    { name: "Top light", title: "From straight above, as in a lightbox", settings: lighting({ lights: [sun(0, 82, 120, 35)], ambient: 32, softness: 40, ...softbox(0, 85, 45, 35) }) },
+    { name: "Warm & cool", title: "A warm key light, a cool fill and a warm light from behind, as on a film set", settings: lighting({ lights: [sun(-45, 30, 110, 30, "#ffd2a6"), sun(60, 15, 45, 60, "#a8c2ff"), sun(170, 30, 70, 15, "#ffe2bf")], ambient: 20, ambientColor: "#cfd9ff", softness: 40, ...softbox(-40, 40, 20, 45, "#ffe9d6") }) },
+    { name: "Sunset", title: "A low orange sun from the side and the blue sky's light in the shadows", settings: lighting({ lights: [sun(-75, 8, 160, 8, "#ff9a52")], ambient: 35, ambientColor: "#7f8fc4", softness: 20, ...softbox(-75, 10, 30, 40, "#ffb07a") }) },
+    { name: "Night", title: "Dim blue moonlight with a cool light from behind", settings: lighting({ lights: [sun(-30, 45, 60, 10, "#9db8ff"), sun(160, 25, 90, 10, "#7fa6ff")], ambient: 10, ambientColor: "#24345e", softness: 25 }) },
+    { name: "Dramatic", title: "One close light from the side, deep shadows", settings: lighting({ lights: [lightOf({ type: "point", position: [-1.5, 0.9, 0.6], intensity: 170, size: 10 }), sun(150, 20, 40, 5)], ambient: 4, softness: 20 }) },
   ];
   // What Copy lighting takes: every setting a preset sets, and shadow
   // softness. Kept for every tab and file
-  const LIGHTING = [...Object.keys(lighting({})), "softness"];
+  const LIGHTING = Object.keys(lighting({}));
   const COPIED = "ligma-3d-lighting";
   const copiedLighting = () => {
     try {
@@ -3633,8 +3677,8 @@
     if (!current.presets || current.mode !== "lights") return;
     const chosen = presetOf(current.settings);
     for (const { preset, button } of current.presets) button.setAttribute("aria-pressed", String(preset === chosen));
-    const { rx, ry, rz, scale, fit, fitScale, fov, alpha, textures } = current.settings;
-    const key = JSON.stringify([rx, ry, rz, scale, fit, fitScale, fov, alpha, textures, current.scene.picked.size]);
+    const { rx, ry, rz, scale, fit, fitScale, fov, alpha, textures, quality, specular, shininess, metalness, glass, frost } = current.settings;
+    const key = JSON.stringify([rx, ry, rz, scale, fit, fitScale, fov, alpha, textures, quality, specular, shininess, metalness, glass, frost, current.scene.picked.size]);
     if (current.drawn === key) return;
     current.drawn = key;
     clearTimeout(current.presetTimer);
@@ -3644,7 +3688,7 @@
     const one = () => {
       if (current !== edit || current.drawn !== key) return;
       const { preset, canvas } = current.presets[next++];
-      const drawn = renderer.draw(current.scene, { ...current.settings, ...preset.settings, quality: "standard" }, side, side);
+      const drawn = renderer.draw(current.scene, { ...current.settings, ...preset.settings }, side, side, 1, { quick: true });
       if (drawn) {
         Object.assign(canvas, { width: side, height: side });
         canvas.getContext("2d").putImageData(drawn, 0, 0);
