@@ -2904,7 +2904,10 @@
       let [width, height] = [box.width, box.width / aspect];
       if (height > box.height) [width, height] = [box.height * aspect, box.height];
       // Lights mode stands back, so lights round the model show too
-      if (current.mode === "lights") [width, height] = [width * LIGHTS_ZOOM, height * LIGHTS_ZOOM];
+      if (current.mode === "lights") {
+        const zoom = current.lightsZoom ?? LIGHTS_ZOOM;
+        [width, height] = [width * zoom, height * zoom];
+      }
       const [pixelWidth, pixelHeight] = [Math.round(box.width * ratio), Math.round(box.height * ratio)];
       if (preview.width !== pixelWidth || preview.height !== pixelHeight) Object.assign(preview, { width: pixelWidth, height: pixelHeight });
       const drawn = renderer.draw(current.scene, current.settings, width * ratio, height * ratio, 1, { quick: quick(current) });
@@ -2925,6 +2928,15 @@
       const frameAspect = width / height;
       const narrow = frameAspect < 1 ? 2 * Math.atan(Math.tan(fov / 2) * frameAspect) : fov;
       current.view = { left: (box.width - width) / 2, top: (box.height - height) / 2, width, height, fov, aspect: frameAspect, distance: 1.04 / Math.sin(narrow / 2) };
+      if (current.fitLights && current.mode === "lights") {
+        current.fitLights = false;
+        const zoom = lightsFit(current, box);
+        if (Math.abs(zoom - (current.lightsZoom ?? LIGHTS_ZOOM)) > 0.001) {
+          current.lightsZoom = zoom;
+          drawPreview();
+          return;
+        }
+      }
       placeLamp(current);
       drawGizmo(current);
       drawPresets(current);
@@ -3329,18 +3341,27 @@
       (event) => {
         event.preventDefault();
         event.stopPropagation();
-        if (current.mode !== "object") return;
-        change({ scale: clamp(Math.round(current.settings.scale * Math.exp(-event.deltaY * 0.002)), 10, 400) });
+        // In Lights mode it zooms the view instead, out to lights far away
+        if (current.mode === "lights") zoomLights(current, Math.exp(-event.deltaY * 0.002));
+        else change({ scale: clamp(Math.round(current.settings.scale * Math.exp(-event.deltaY * 0.002)), 10, 400) });
       },
       { passive: false },
     );
-    preview.addEventListener("dblclick", () => current.mode === "object" && change({ rx: DEFAULTS.rx, ry: DEFAULTS.ry, rz: DEFAULTS.rz }));
+    preview.addEventListener("dblclick", () => {
+      if (current.mode === "object") change({ rx: DEFAULTS.rx, ry: DEFAULTS.ry, rz: DEFAULTS.rz });
+      else zoomLights(current, null);
+    });
     // And from the keyboard: the arrow keys turn it (Shift by more), + and
     // - scale it and 0 resets its rotation
     preview.tabIndex = 0;
     preview.setAttribute("role", "img");
     preview.setAttribute("aria-label", "Model preview. Arrow keys turn the model, Shift turns it further, plus and minus scale it, 0 resets its rotation");
     preview.addEventListener("keydown", (event) => {
+      if (current.mode === "lights" && ["+", "=", "-", "_", "0"].includes(event.key)) {
+        event.preventDefault();
+        zoomLights(current, event.key === "0" ? null : ["+", "="].includes(event.key) ? 1.15 : 1 / 1.15);
+        return;
+      }
       if (current.mode !== "object") return;
       const by = event.shiftKey ? 15 : 5;
       const s = current.settings;
@@ -3817,6 +3838,11 @@
   // Object mode turns and scales the model; Lights mode greys it out and
   // shows the lights to pick, add and move instead
   const setMode = (current, mode) => {
+    // Every light in view, each time Lights mode opens
+    if (mode === "lights" && current.mode !== "lights") {
+      current.lightsZoom = LIGHTS_ZOOM;
+      current.fitLights = true;
+    }
     current.mode = mode;
     for (const [each, button] of Object.entries(current.modeButtons ?? {})) {
       button.setAttribute("aria-checked", String(each === mode));
@@ -3827,7 +3853,7 @@
       current.boxes.lights.hidden = mode !== "lights";
     }
     current.stage?.classList.toggle("lighting-mode", mode === "lights");
-    if (current.hint) current.hint.textContent = mode === "object" ? "Drag to rotate, scroll to scale, drag the light to move it" : "Drag a light to move it, or an arrow to move it along one axis. Alt puts a sun behind";
+    if (current.hint) current.hint.textContent = mode === "object" ? "Drag to rotate, scroll to scale, drag the light to move it" : "Drag a light to move it, or an arrow to move it along one axis. Alt puts a sun behind. Scroll to zoom, double-click to see every light";
     syncControls();
     drawPreview();
   };
@@ -3925,7 +3951,31 @@
   // Blender's. Dragging a light moves it across the view, or a sun round
   // the model; dragging an arrow moves the light along that axis only
   const SUN_REACH = 1.4;
+  // How far Lights mode stands back, with lights as far as SUN_REACH or a
+  // little more in view. It stands further back to fit lights further away,
+  // and scrolling zooms it in or out
   const LIGHTS_ZOOM = 0.42;
+  // The zoom that puts every light where it's drawn now inside the
+  // preview, as where they're drawn grows with the zoom
+  const lightsFit = (current, box) => {
+    const view = current.view;
+    if (!view) return LIGHTS_ZOOM;
+    const [cx, cy] = [view.left + view.width / 2, view.top + view.height / 2];
+    let reach = 0;
+    for (const light of current.settings.lights) {
+      const at = project(current, placeOf(light));
+      if (!at) continue;
+      reach = Math.max(reach, Math.abs(at[0] - cx) / (box.width * 0.42), Math.abs(at[1] - cy) / (box.height * 0.42));
+    }
+    const zoom = current.lightsZoom ?? LIGHTS_ZOOM;
+    return reach > 0 ? clamp(zoom / reach, 0.05, LIGHTS_ZOOM) : LIGHTS_ZOOM;
+  };
+  // `by` scales the view, or null fits every light in it again
+  const zoomLights = (current, by) => {
+    if (by === null) current.fitLights = true;
+    else current.lightsZoom = clamp((current.lightsZoom ?? LIGHTS_ZOOM) * by, 0.05, 1);
+    drawPreview();
+  };
   const SVG = "http://www.w3.org/2000/svg";
   const project = (current, point) => {
     const { left, top, width, height, fov, aspect, distance } = current.view;
