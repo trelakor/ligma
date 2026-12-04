@@ -1107,19 +1107,19 @@
     vec3 sky(vec3 d) {
       return ambientColor * mix(0.3, 1.2, d.y * 0.5 + 0.5);
     }
-    // Khronos PBR Neutral: bright light rolls off into white while colors
-    // below stay as they are
-    vec3 neutral(vec3 color) {
-      float low = min(color.r, min(color.g, color.b));
-      color -= low < 0.08 ? low - 6.25 * low * low : 0.04;
+    // Bright light rolls off rather than clipping: the brightest channel
+    // eases toward white keeping its hue, so a strongly lit red stays red,
+    // and only far past white does it fade toward white, as film does
+    vec3 tonemap(vec3 color) {
       float peak = max(color.r, max(color.g, color.b));
-      if (peak < 0.76) return color;
-      float top = 1.0 - 0.0576 / (peak - 0.52);
+      if (peak <= 0.8) return color;
+      float top = 0.8 + 0.2 * (1.0 - exp(-(peak - 0.8) / 0.2));
       color *= top / peak;
-      return mix(color, vec3(top), 1.0 - 1.0 / (0.15 * (peak - top) + 1.0));
+      return mix(color, vec3(top), 1.0 - 1.0 / (0.04 * (peak - top) + 1.0));
     }
-    // Light scaled up to sit where it did before the tone curve
-    const float EXPOSURE = 1.6;
+    // The sky's light is darker from below than the flat light it
+    // replaced, so the whole is lifted a little to match
+    const float EXPOSURE = 1.15;
     void main() {
       vec4 albedo = base * vColor;
       float clear = 1.0;
@@ -1212,7 +1212,11 @@
       vec3 reflectance = f0 * brdf.x + brdf.y;
       vec3 r = reflect(-v, n);
       float occluded = enhanced ? clamp(pow(nv + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0) : 1.0;
-      vec3 reflected = sky(r) * mix(0.6, 1.0, roughness) * reflectance * occluded;
+      // Mostly on glossy surfaces, toward their edges, and as much as
+      // Specular says: spread over a whole face it would wash strong colors
+      // out, as the softbox and lights are what the eye picks out head on
+      float gloss = (1.0 - roughness) * (1.0 - roughness) * pow(1.0 - nv, 2.0);
+      vec3 reflected = sky(r) * reflectance * occluded * gloss * specular * 2.5;
       // The environment light: a bright stretch of the surroundings, as a
       // white backdrop behind the model or a softbox above it, seen in its
       // surface. Glossy surfaces reflect it most at grazing angles, so faces
@@ -1287,7 +1291,7 @@
           alpha = mix(alpha, covered * albedo.a, glass);
         }
       }
-      color = pow(clamp(neutral(max(color, 0.0) * EXPOSURE), 0.0, 1.0), vec3(1.0 / 2.2));
+      color = pow(clamp(tonemap(max(color, 0.0) * EXPOSURE), 0.0, 1.0), vec3(1.0 / 2.2));
       outColor = vec4(color * alpha, alpha);
     }`;
   // Depth only, for shadows and ambient occlusion
