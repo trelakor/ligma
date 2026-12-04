@@ -1092,15 +1092,13 @@
       return far;
     }
     // The light that gets along a ray: none past a solid part, and through
-    // glass tinted as by the two walls of the part it meets, as Eevee
-    // does, rather than finding every wall in turn
-    vec3 along(vec3 o, vec3 d, float far) {
+    // glass tinted by through, as by the two walls of the part it meets, rather
+    // than finding every wall in turn. The part's own color isn't read
+    // here: D3D's compiler gets it wrong, showing glass red
+    vec3 along(vec3 o, vec3 d, float far, vec3 through) {
       int tri;
       hitAlong(o, d, far, false, tri);
-      if (tri < 0) return vec3(1.0);
-      if (glass <= 0.0) return vec3(0.0);
-      vec3 wall = sqrt(fetch(traceMats, int(fetch(traceTris, tri * 3).w) * 3).rgb) * 0.92 * glass;
-      return wall * wall;
+      return tri < 0 ? vec3(1.0) : through;
     }
     vec3 modelPoint(vec3 ng) {
       return transpose(turn) * (vPosition + vec3(0.0, 0.0, distance) + ng * 0.0015 * traceScale) / traceScale;
@@ -1108,7 +1106,7 @@
     // How much of light i reaches here, from rays to points across it. A
     // few first, and only if they disagree, here being at a shadow's edge,
     // more
-    vec3 tracedShadow(int i, vec3 ng, mat2 spin) {
+    vec3 tracedShadow(int i, vec3 ng, mat2 spin, vec3 through) {
       mat3 back = transpose(turn);
       vec3 o = modelPoint(ng);
       bool point = lightVec[i].w > 0.5;
@@ -1131,12 +1129,12 @@
         if (point) {
           vec3 to = center + t * q.x + b * q.y - o;
           float far = length(to);
-          vec3 got = along(o, to / far, far);
+          vec3 got = along(o, to / far, far, through);
           sum += got;
           low = min(low, got);
           high = max(high, got);
         } else {
-          vec3 got = along(o, normalize(axis + t * q.x + b * q.y), 3.0);
+          vec3 got = along(o, normalize(axis + t * q.x + b * q.y), 3.0, through);
           sum += got;
           low = min(low, got);
           high = max(high, got);
@@ -1211,6 +1209,10 @@
       if (dot(ng, n) < 0.0) ng = -ng;
       float turnBy = 6.2831853 * fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
       mat2 spin = mat2(cos(turnBy), sin(turnBy), -sin(turnBy), cos(turnBy));
+      // Glass shadows take the color of the glass, which is mostly the
+      // part that's lit
+      vec3 wall = sqrt(albedo.rgb) * 0.92 * glass;
+      vec3 through = wall * wall;
 #endif
       for (int i = 0; i < ${MAX_LIGHTS}; i++) {
         if (i >= lightCount) break;
@@ -1229,7 +1231,7 @@
         float power = mix(4.0, 512.0, shininess * gloss * gloss) / (1.0 + lightSize[i] * 24.0);
         float highlight = facing > 0.0 ? pow(max(dot(n, normalize(l + v)), 0.0), power) * specular * (0.15 + 0.85 * gloss) : 0.0;
 #ifdef TRACED
-        vec3 shade = enhanced && facing + wrap > 0.0 ? tracedShadow(i, ng, spin) : vec3(1.0);
+        vec3 shade = enhanced && facing + wrap > 0.0 ? tracedShadow(i, ng, spin, through) : vec3(1.0);
 #else
         float shade = enhanced && lightShadow[i] > 0.5 && facing + wrap > 0.0 ? shadowOf(i, n, l) : 1.0;
 #endif
