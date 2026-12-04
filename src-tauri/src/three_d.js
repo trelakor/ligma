@@ -4231,7 +4231,6 @@
     [${ROOT}="panel"] .section.with-action { display: flex; align-items: center; justify-content: space-between; height: 24px; padding: 8px 0 4px; margin-right: -8px; box-sizing: content-box; }
     [${ROOT}="panel"] .section.with-action .icon { color: var(--color-icon-secondary, var(--color-icon, #b3b3b3)); }
     [${ROOT}="panel"] .section.with-action .icon:hover { color: var(--color-icon, #fff); background: var(--color-bg-hover, #383838); }
-    }
     [${ROOT}="panel"] .texture { display: flex; align-items: center; gap: 2px; height: 32px; margin: 0 -8px 0 -6px; padding: 0 0 0 2px; border-radius: 5px; }
     [${ROOT}="panel"] .texture:hover, [${ROOT}="panel"] .texture:focus-within { background: var(--color-bg-hover, #383838); }
     [${ROOT}="panel"] .texture.dropping { background: var(--color-bg-selected, rgb(13 153 255 / 0.15)); box-shadow: inset 0 0 0 1px var(--color-border-selected, #0d99ff); }
