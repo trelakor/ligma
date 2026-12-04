@@ -1437,11 +1437,16 @@
     ];
     const waiting = new Set();
     let started = false;
+    // Each square frame fitted inside its place in `target`, in the
+    // middle, so a wide thumbnail shows the mug as it is, not stretched
     const copy = (target) => {
       const source = art[target.dataset.model];
+      const frames = source.width / MUG_SIDE;
       const context = target.getContext("2d");
+      const [w, h] = [target.width / frames, target.height];
+      const fit = Math.min(w, h);
       context.clearRect(0, 0, target.width, target.height);
-      context.drawImage(source, 0, 0, target.width, target.height);
+      for (let i = 0; i < frames; i++) context.drawImage(source, i * MUG_SIDE, 0, MUG_SIDE, MUG_SIDE, i * w + (w - fit) / 2, (h - fit) / 2, fit, fit);
     };
     // A piece at a time, so the page carries on while it's drawn
     const next = () => {
