@@ -19,6 +19,7 @@
   const EASE = "cubic-bezier(0.45, 0, 0.2, 1)";
   // The 3D demo's mug: frames as it turns, and pixels across each (`MUG`)
   const MUG_TURN = 10;
+  const MUG_SWEEP = 8;
   const MUG_SIDE = 228;
 
   // Demos per release, in the order of its notes
@@ -86,6 +87,7 @@
     right: svg('<path d="m6 4 4 4-4 4"/>', 12),
     // The image bar
     cube3d: svg('<path d="M8 2.5 13 5.3v5.4L8 13.5 3 10.7V5.3z"/><path d="M3 5.3 8 8l5-2.7M8 8v5.5"/>', 14),
+    eye3d: svg('<path d="M2 8s2.2-4 6-4 6 4 6 4-2.2 4-6 4-6-4-6-4z"/><circle cx="8" cy="8" r="1.8"/>', 14),
     sun3d: svg('<circle cx="8" cy="8" r="2.5"/><path d="M8 2v1.5M8 12.5V14M2 8h1.5M12.5 8H14M3.8 3.8l1 1M11.2 11.2l1 1M3.8 12.2l1-1M11.2 4.8l1-1"/>', 14),
     crop: svg('<path d="M5 2.5V11h8.5M2.5 5H11v8.5"/>'),
     heal: svg('<rect x="2" y="5.5" width="12" height="5" rx="2.5" transform="rotate(-45 8 8)"/><path d="M6.6 6.6l2.8 2.8" stroke-width="2.6" stroke-linecap="butt"/>'),
@@ -217,25 +219,27 @@
       steps: [
         { caption: "Drop a GLB, glTF, OBJ or STL file", ms: 900, at: [86, 232] },
         { caption: "Drop a GLB, glTF, OBJ or STL file", ms: 1200, at: [127, 141], move: 900 },
-        { caption: "It's placed as a layer, its panel open", ms: 1700 },
+        { caption: "It's placed as a layer, its panel open", ms: 1600 },
         { caption: "Drag the preview to turn it", ms: 750, at: [326, 110], move: 700 },
-        { caption: "Drag the preview to turn it", ms: 1400, at: [392, 108], move: 1000 },
+        { caption: "Drag the preview to turn it", ms: 1300, at: [392, 108], move: 1000 },
         { caption: "Enhanced adds soft shadows and shade", ms: 700, at: [404, 205] },
-        { caption: "Enhanced adds soft shadows and shade", ms: 1800, click: true },
-        { caption: "Lighting presets, in Lights mode", ms: 700, at: [290, 74] },
-        { caption: "Lighting presets, in Lights mode", ms: 900, click: true },
-        { caption: "Lighting presets, in Lights mode", ms: 650, at: [422, 204] },
-        { caption: "Sunset: a low orange sun", ms: 2200, click: true },
+        { caption: "Enhanced adds soft shadows and shade", ms: 1500, click: true },
+        { caption: "Lights mode places each light", ms: 700, at: [290, 74] },
+        { caption: "Lights mode places each light", ms: 900, click: true },
+        { caption: "Drag a light round the model", ms: 600, at: [302, 98] },
+        { caption: "Drag a light round the model", ms: 1500, along: "M302 98 Q355 46 408 98", move: 1200 },
+        { caption: "Or set it all up with a preset", ms: 650, at: [420, 162] },
+        { caption: "Or set it all up with a preset", ms: 2200, click: true },
       ],
       html: `
         <div class="win fxwin"></div>
         <span class="fl m-name">Mug</span>
-        <div class="m-layer"><div class="mug "><canvas class="turn" data-model="turn" data-size="150x150"></canvas><canvas class="still enh" data-model="enhanced" data-size="150x150"></canvas><canvas class="still sun" data-model="sunset" data-size="150x150"></canvas></div><i class="sel"><b></b><b></b><b></b><b></b></i><span class="dims">400 × 400</span></div>
+        <div class="m-layer"><div class="mug"><canvas class="turn" data-model="turn" data-size="150x150"></canvas><canvas class="still enh" data-model="enhanced" data-size="150x150"></canvas><canvas class="sweep" data-model="sweep" data-size="150x150"></canvas><canvas class="still sun" data-model="sunset" data-size="150x150"></canvas></div><i class="sel"><b></b><b></b><b></b><b></b></i><span class="dims">400 × 400</span></div>
         <span class="m-file">${ICON.file}mug.glb</span>
         <div class="p3d">
           <div class="p3-head"><b>3D</b><span>mug.glb</span>${ICON.close}</div>
           <div class="p3-stage">
-            <div class="mug "><canvas class="turn" data-model="turn" data-size="92x92"></canvas><canvas class="still enh" data-model="enhanced" data-size="92x92"></canvas><canvas class="still sun" data-model="sunset" data-size="92x92"></canvas></div>
+            <div class="mug"><canvas class="turn" data-model="turn" data-size="92x92"></canvas><canvas class="still enh" data-model="enhanced" data-size="92x92"></canvas></div>
             <span class="p3-modes"><span class="p3-m cube">${ICON.cube3d}</span><span class="p3-m lamp">${ICON.sun3d}</span></span>
           </div>
           <div class="p3-body obj">
@@ -243,25 +247,32 @@
             <div class="p3-row"><span class="lab">Renderer</span><span class="seg"><span class="std">Standard</span><span class="enh">Enhanced</span></span></div>
           </div>
           <div class="p3-body lights">
-            <div class="cap">Presets</div>
             <div class="thumbs">
-              <span class="thumb"><canvas data-model="enhanced" data-size="64x40"></canvas>Default</span>
-              <span class="thumb"><canvas data-model="studio" data-size="64x40"></canvas>Studio</span>
-              <span class="thumb sunset"><canvas data-model="sunset" data-size="64x40"></canvas>Sunset</span>
+              <span class="thumb"><canvas data-model="enhanced" data-size="52x30"></canvas>Default</span>
+              <span class="thumb"><canvas data-model="studio" data-size="52x30"></canvas>Studio</span>
+              <span class="thumb sunset"><canvas data-model="sunset" data-size="52x30"></canvas>Sunset</span>
             </div>
+            <div class="l-head">Lights<span>${ICON.sun3d}${ICON.plus}</span></div>
+            <div class="l-row"><span class="kind">${ICON.sun3d}</span><i class="dot"></i>Sun 1<span class="eye">${ICON.eye3d}</span></div>
           </div>
-        </div>`,
+        </div>
+        <svg class="l-ring" viewBox="0 0 480 267" width="480" height="267"><path d="M302 98 Q355 46 408 98"/></svg>
+        <span class="l-knob drag"></span>
+        <span class="l-knob set"></span>`,
       css: `
         .m-name { left: 52px; top: 48px; opacity: 0; transition: opacity 200ms; }
         .m-layer { position: absolute; left: 52px; top: 66px; width: 150px; height: 150px; opacity: 0; transform: scale(.96); transition: opacity 250ms var(--demo-ease), transform 320ms var(--demo-ease); }
         .at-2 .m-name, .at-2 .m-layer { opacity: 1; transform: none; }
         .mug { position: absolute; inset: 0; overflow: hidden; }
         .mug canvas { position: absolute; left: 0; top: 0; height: 100%; }
-        .mug .turn { width: ${MUG_TURN * 100}%; transform: translateX(0); }
-        .at-4 .mug .turn { transform: translateX(-${((MUG_TURN - 1) * 100) / MUG_TURN}%); transition: transform 1000ms steps(${MUG_TURN - 1}, jump-none); }
+        .mug .turn { width: ${MUG_TURN * 100}%; }
+        .at-4 .mug .turn { transform: translateX(-${((MUG_TURN - 1) * 100) / MUG_TURN}%); transition: transform 1000ms steps(${MUG_TURN}, jump-none); }
+        .mug .sweep { width: ${MUG_SWEEP * 100}%; opacity: 0; }
+        .at-9 .m-layer .sweep { opacity: 1; }
+        .at-10 .m-layer .sweep { transform: translateX(-${((MUG_SWEEP - 1) * 100) / MUG_SWEEP}%); transition: transform 1200ms steps(${MUG_SWEEP}, jump-none); }
         .mug .still { width: 100%; opacity: 0; transition: opacity 500ms var(--demo-ease); }
         .at-6 .mug .enh { opacity: 1; }
-        .at-10 .m-layer .sun { opacity: 1; }
+        .at-12 .m-layer .sun { opacity: 1; }
         .m-file { position: absolute; left: 80px; top: 238px; display: flex; align-items: center; gap: 4px; height: 22px; padding: 0 8px 0 4px; border-radius: 5px; background: var(--bg); box-shadow: var(--d-shadow), 0 0 0 .5px rgba(127, 127, 127, .3); transition: transform 900ms var(--demo-ease), opacity 160ms; }
         .at-1 .m-file { transform: translate(41px, -91px); }
         .at-2 .m-file { opacity: 0; }
@@ -271,15 +282,15 @@
         .p3-head span { flex: 1; color: var(--text-secondary); }
         .p3-head svg { color: var(--text-secondary); }
         .p3-stage { position: relative; height: 96px; margin: 8px 8px 0; overflow: hidden; border-radius: 5px; background: repeating-conic-gradient(var(--bg-secondary) 0 25%, var(--bg) 0 50%) 0 0 / 12px 12px; }
-        .p3-stage .mug { left: 55px; top: 2px; right: auto; bottom: auto; width: 92px; height: 92px; transition: filter 250ms; }
-        .at-8 .p3-stage .mug { filter: grayscale(1) opacity(.55); }
+        .p3-stage .mug { left: 55px; top: 2px; right: auto; bottom: auto; width: 92px; height: 92px; transition: filter 250ms, transform 400ms var(--demo-ease); }
+        .at-8 .p3-stage .mug { filter: grayscale(1) opacity(.55); transform: scale(.72); }
         .p3-modes { position: absolute; left: 4px; top: 4px; display: flex; gap: 2px; padding: 2px; border-radius: 7px; background: rgb(0 0 0 / .5); }
         .p3-m { display: grid; place-items: center; width: 20px; height: 20px; border-radius: 5px; color: rgb(255 255 255 / .75); transition: background-color 120ms, color 120ms; }
         .p3-m.cube { background: var(--brand); color: #fff; }
         .at-8 .p3-m.cube { background: none; color: rgb(255 255 255 / .75); }
         .at-8 .p3-m.lamp { background: var(--brand); color: #fff; }
         .p3-body { position: absolute; left: 0; right: 0; top: 140px; padding: 4px 12px; transition: opacity 160ms; }
-        .p3-body.lights { opacity: 0; }
+        .p3-body.lights { top: 134px; padding-top: 0; opacity: 0; }
         .at-8 .p3-body.obj { opacity: 0; }
         .at-8 .p3-body.lights { opacity: 1; }
         .p3-row { display: grid; grid-template-columns: 64px 1fr 34px; column-gap: 6px; align-items: center; height: 28px; }
@@ -299,12 +310,29 @@
         .p3-row .seg .std { background: var(--bg); color: var(--text); box-shadow: 0 0 0 1px var(--border); }
         .at-6 .p3-row .seg .std { background: none; color: var(--text-secondary); box-shadow: none; }
         .at-6 .p3-row .seg .enh { background: var(--bg); color: var(--text); box-shadow: 0 0 0 1px var(--border); }
-        .p3-body .cap { height: 20px; font-weight: 550; line-height: 20px; }
         .thumbs { display: flex; gap: 2px; margin: 0 -4px; }
-        .thumbs .thumb { display: flex; flex: 1; flex-direction: column; align-items: center; gap: 3px; padding: 4px 0; border-radius: 5px; color: var(--text-secondary); }
-        .thumbs canvas { width: 64px; height: 40px; border-radius: 4px; background: repeating-conic-gradient(var(--bg-secondary) 0 25%, var(--bg) 0 50%) 0 0 / 8px 8px; }
-        .at-10 .thumbs .sunset { color: var(--text); }
-        .at-10 .thumbs .sunset canvas { box-shadow: 0 0 0 2px var(--brand); }`,
+        .thumbs .thumb { display: flex; flex: 1; flex-direction: column; align-items: center; gap: 1px; padding: 3px 0 0; border-radius: 5px; color: var(--text-secondary); line-height: 14px; }
+        .thumbs canvas { width: 52px; height: 30px; border-radius: 4px; background: repeating-conic-gradient(var(--bg-secondary) 0 25%, var(--bg) 0 50%) 0 0 / 8px 8px; }
+        .at-12 .thumbs .sunset { color: var(--text); }
+        .at-12 .thumbs .sunset canvas { box-shadow: 0 0 0 2px var(--brand); }
+        .l-head { display: flex; align-items: center; justify-content: space-between; height: 24px; margin-top: 4px; font-weight: 550; }
+        .l-head span { display: flex; gap: 6px; color: var(--text-secondary); }
+        .l-row { display: flex; align-items: center; gap: 6px; height: 22px; margin: 0 -6px; padding: 0 6px; border-radius: 5px; background: color-mix(in srgb, var(--brand) 18%, transparent); }
+        .l-row .kind { display: grid; color: var(--text-secondary); }
+        .l-row .dot { width: 9px; height: 9px; border-radius: 50%; background: #fff; box-shadow: inset 0 0 0 1px rgb(0 0 0 / .25); transition: background-color 300ms; }
+        .at-12 .l-row .dot { background: #ff9a52; }
+        .l-row .eye { display: grid; margin-left: auto; color: var(--text-secondary); }
+        .l-ring { position: absolute; left: 0; top: 0; opacity: 0; transition: opacity 200ms; }
+        .l-ring path { fill: none; stroke: rgb(255 255 255 / .35); stroke-dasharray: 3 3; }
+        .at-9 .l-ring { opacity: 1; }
+        .at-12 .l-ring { opacity: 0; }
+        .l-knob { position: absolute; left: 0; top: 0; width: 14px; height: 14px; margin: -7px 0 0 -7px; border: 2px solid #fff; border-radius: 50%; background: var(--brand); box-shadow: 0 0 0 1px rgb(0 0 0 / .35), 0 0 10px 2px rgb(255 220 120 / .55); opacity: 0; transition: opacity 200ms; }
+        .l-knob.drag { margin: 0; offset-path: path("M302 98 Q355 46 408 98"); offset-distance: 0%; offset-rotate: 0deg; }
+        .at-8 .l-knob.drag { opacity: 1; }
+        .at-10 .l-knob.drag { offset-distance: 100%; transition: opacity 200ms, offset-distance 1200ms linear; }
+        .at-12 .l-knob.drag { opacity: 0; }
+        .l-knob.set { transform: translate(282px, 128px); background: #ff9a52; }
+        .at-12 .l-knob.set { opacity: 1; }`,
     },
     "color-frames": {
       title: "Color frames",
@@ -1306,7 +1334,7 @@
         const [y1, z1] = [y * ct + z * st, -y * st + z * ct];
         return [x * cy - z1 * sy, y1, x * sy + z1 * cy];
       };
-      const { lights, sky } = LIGHTS[lit];
+      const { lights, sky } = typeof lit === "string" ? LIGHTS[lit] : lit;
       const toLights = lights.map(([d, color]) => [into(norm(d)), color]);
       const up = into([0, 1, 0]);
       const eye = into([0, 0, 4.2]);
@@ -1391,12 +1419,19 @@
       context.putImageData(image, at, 0);
     };
     const canvas = (frames) => Object.assign(document.createElement("canvas"), { width: MUG_SIDE * frames, height: MUG_SIDE });
-    const art = { turn: canvas(MUG_TURN), enhanced: canvas(1), studio: canvas(1), sunset: canvas(1) };
+    const art = { turn: canvas(MUG_TURN), sweep: canvas(MUG_SWEEP), enhanced: canvas(1), studio: canvas(1), sunset: canvas(1) };
+    // The key light dragged over the top of the mug, from its left to its
+    // right, as the handle goes in Lights mode
+    const swept = (i) => {
+      const turn = -1 + (2 * i) / (MUG_SWEEP - 1);
+      return { lights: [[[Math.sin(turn) * 0.8, 0.62, 0.5], [1, 1, 1]]], sky: [0.38, 0.38, 0.38] };
+    };
     const START = -1.75;
     const END = -0.5;
     const jobs = [
       ...Array.from({ length: MUG_TURN }, (_, i) => () => draw(art.turn, i * MUG_SIDE, MUG_SIDE, START + ((END - START) * i) / (MUG_TURN - 1), "default", false)),
       () => draw(art.enhanced, 0, MUG_SIDE, END, "default", true),
+      ...Array.from({ length: MUG_SWEEP }, (_, i) => () => draw(art.sweep, i * MUG_SIDE, MUG_SIDE, END, swept(i), true)),
       () => draw(art.studio, 0, MUG_SIDE, END, "studio", true),
       () => draw(art.sunset, 0, MUG_SIDE, END, "sunset", true),
     ];
@@ -1417,7 +1452,7 @@
       setTimeout(next, 0);
     };
     return (target) => {
-      const frames = target.dataset.model === "turn" ? MUG_TURN : 1;
+      const frames = { turn: MUG_TURN, sweep: MUG_SWEEP }[target.dataset.model] ?? 1;
       const [w, h] = target.dataset.size.split("x").map(Number);
       const sharp = Math.min(2, Math.max(1, devicePixelRatio || 1));
       Object.assign(target, { width: Math.round(w * sharp) * frames, height: Math.round(h * sharp) });
