@@ -17,9 +17,13 @@
 (() => {
   const SIZE = [480, 267];
   const EASE = "cubic-bezier(0.45, 0, 0.2, 1)";
+  // The 3D demo's mug: frames as it turns, and pixels across each (`MUG`)
+  const MUG_TURN = 10;
+  const MUG_SIDE = 228;
 
   // Demos per release, in the order of its notes
   const RELEASES = {
+    "0.47.0": ["3d-models"],
     "0.45.0": ["fx-library", "fx-repeater", "fx-disintegrate", "fx-bitcrush", "fx-dither", "fx-halftone", "fx-modulate", "fx-chromatic", "fx-fisheye", "fx-liquify", "fx-displace", "fx-motion", "fx-glow", "fx-shadow", "fx-reflection", "fx-rim", "fx-glitter", "fx-sticker", "fx-screen", "fx-shapeFill", "fx-warp", "fx-scatter", "fx-pattern", "fx-extrude", "fx-longShadow", "fx-outline", "fx-blend", "fx-roughen", "fx-pucker", "fx-round", "fx-envelope", "fx-polar", "fx-kaleidoscope", "fx-section"],
     "0.44.0": ["color-frames", "settings-search"],
     "0.43.0": ["heal", "upscale"],
@@ -81,6 +85,8 @@
     external: svg('<path d="M6.5 3.5h-3v9h9v-3M9 3.5h3.5V7M12.5 3.5 7.5 8.5"/>', 12),
     right: svg('<path d="m6 4 4 4-4 4"/>', 12),
     // The image bar
+    cube3d: svg('<path d="M8 2.5 13 5.3v5.4L8 13.5 3 10.7V5.3z"/><path d="M3 5.3 8 8l5-2.7M8 8v5.5"/>', 14),
+    sun3d: svg('<circle cx="8" cy="8" r="2.5"/><path d="M8 2v1.5M8 12.5V14M2 8h1.5M12.5 8H14M3.8 3.8l1 1M11.2 11.2l1 1M3.8 12.2l1-1M11.2 4.8l1-1"/>', 14),
     crop: svg('<path d="M5 2.5V11h8.5M2.5 5H11v8.5"/>'),
     heal: svg('<rect x="2" y="5.5" width="12" height="5" rx="2.5" transform="rotate(-45 8 8)"/><path d="M6.6 6.6l2.8 2.8" stroke-width="2.6" stroke-linecap="butt"/>'),
     upscale: svg('<path d="M3 13V9M3 13h4M3 13l4-4M13 3v4M13 3H9M13 3 9 7"/>'),
@@ -206,6 +212,100 @@
   const LOGO_COLOR = '<svg viewBox="0 0 24 24" width="24" height="24"><path d="M9 3a3 3 0 0 1 3 3v3H9a3 3 0 0 1 0-6z" fill="#00cf66"/><path d="M12 9H9a3 3 0 0 0 0 6h3z" fill="#ff0026"/><path d="M12 15H9a3 3 0 0 0 0 6h3z" fill="#904bff"/><circle cx="15" cy="18" r="3" fill="#00baff"/></svg>';
 
   const DEMOS = {
+    "3d-models": {
+      title: "3D models",
+      steps: [
+        { caption: "Drop a GLB, glTF, OBJ or STL file", ms: 900, at: [86, 232] },
+        { caption: "Drop a GLB, glTF, OBJ or STL file", ms: 1200, at: [127, 141], move: 900 },
+        { caption: "It's placed as a layer, its panel open", ms: 1700 },
+        { caption: "Drag the preview to turn it", ms: 750, at: [326, 110], move: 700 },
+        { caption: "Drag the preview to turn it", ms: 1400, at: [392, 108], move: 1000 },
+        { caption: "Enhanced adds soft shadows and shade", ms: 700, at: [404, 205] },
+        { caption: "Enhanced adds soft shadows and shade", ms: 1800, click: true },
+        { caption: "Lighting presets, in Lights mode", ms: 700, at: [290, 74] },
+        { caption: "Lighting presets, in Lights mode", ms: 900, click: true },
+        { caption: "Lighting presets, in Lights mode", ms: 650, at: [422, 204] },
+        { caption: "Sunset: a low orange sun", ms: 2200, click: true },
+      ],
+      html: `
+        <div class="win fxwin"></div>
+        <span class="fl m-name">Mug</span>
+        <div class="m-layer"><div class="mug "><canvas class="turn" data-model="turn" data-size="150x150"></canvas><canvas class="still enh" data-model="enhanced" data-size="150x150"></canvas><canvas class="still sun" data-model="sunset" data-size="150x150"></canvas></div><i class="sel"><b></b><b></b><b></b><b></b></i><span class="dims">400 × 400</span></div>
+        <span class="m-file">${ICON.file}mug.glb</span>
+        <div class="p3d">
+          <div class="p3-head"><b>3D</b><span>mug.glb</span>${ICON.close}</div>
+          <div class="p3-stage">
+            <div class="mug "><canvas class="turn" data-model="turn" data-size="92x92"></canvas><canvas class="still enh" data-model="enhanced" data-size="92x92"></canvas><canvas class="still sun" data-model="sunset" data-size="92x92"></canvas></div>
+            <span class="p3-modes"><span class="p3-m cube">${ICON.cube3d}</span><span class="p3-m lamp">${ICON.sun3d}</span></span>
+          </div>
+          <div class="p3-body obj">
+            <div class="p3-row"><span class="lab">Y Rotation</span><span class="track"><i class="fill"></i><i class="thumb"></i></span><span class="val"><em class="a">−100°</em><em class="b">−29°</em></span></div>
+            <div class="p3-row"><span class="lab">Renderer</span><span class="seg"><span class="std">Standard</span><span class="enh">Enhanced</span></span></div>
+          </div>
+          <div class="p3-body lights">
+            <div class="cap">Presets</div>
+            <div class="thumbs">
+              <span class="thumb"><canvas data-model="enhanced" data-size="64x40"></canvas>Default</span>
+              <span class="thumb"><canvas data-model="studio" data-size="64x40"></canvas>Studio</span>
+              <span class="thumb sunset"><canvas data-model="sunset" data-size="64x40"></canvas>Sunset</span>
+            </div>
+          </div>
+        </div>`,
+      css: `
+        .m-name { left: 52px; top: 48px; opacity: 0; transition: opacity 200ms; }
+        .m-layer { position: absolute; left: 52px; top: 66px; width: 150px; height: 150px; opacity: 0; transform: scale(.96); transition: opacity 250ms var(--demo-ease), transform 320ms var(--demo-ease); }
+        .at-2 .m-name, .at-2 .m-layer { opacity: 1; transform: none; }
+        .mug { position: absolute; inset: 0; overflow: hidden; }
+        .mug canvas { position: absolute; left: 0; top: 0; height: 100%; }
+        .mug .turn { width: ${MUG_TURN * 100}%; transform: translateX(0); }
+        .at-4 .mug .turn { transform: translateX(-${((MUG_TURN - 1) * 100) / MUG_TURN}%); transition: transform 1000ms steps(${MUG_TURN - 1}, jump-none); }
+        .mug .still { width: 100%; opacity: 0; transition: opacity 500ms var(--demo-ease); }
+        .at-6 .mug .enh { opacity: 1; }
+        .at-10 .m-layer .sun { opacity: 1; }
+        .m-file { position: absolute; left: 80px; top: 238px; display: flex; align-items: center; gap: 4px; height: 22px; padding: 0 8px 0 4px; border-radius: 5px; background: var(--bg); box-shadow: var(--d-shadow), 0 0 0 .5px rgba(127, 127, 127, .3); transition: transform 900ms var(--demo-ease), opacity 160ms; }
+        .at-1 .m-file { transform: translate(41px, -91px); }
+        .at-2 .m-file { opacity: 0; }
+        .p3d { position: absolute; left: 246px; top: 20px; width: 218px; height: 228px; overflow: hidden; border-radius: 13px; background: var(--bg); box-shadow: var(--d-shadow), 0 0 0 .5px rgba(127, 127, 127, .3); opacity: 0; transform: translateY(6px); transition: opacity 200ms var(--demo-ease), transform 320ms var(--demo-ease); }
+        .at-2 .p3d { opacity: 1; transform: none; transition-delay: 150ms; }
+        .p3-head { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 8px 0 12px; border-bottom: 1px solid var(--border); }
+        .p3-head span { flex: 1; color: var(--text-secondary); }
+        .p3-head svg { color: var(--text-secondary); }
+        .p3-stage { position: relative; height: 96px; margin: 8px 8px 0; overflow: hidden; border-radius: 5px; background: repeating-conic-gradient(var(--bg-secondary) 0 25%, var(--bg) 0 50%) 0 0 / 12px 12px; }
+        .p3-stage .mug { left: 55px; top: 2px; right: auto; bottom: auto; width: 92px; height: 92px; transition: filter 250ms; }
+        .at-8 .p3-stage .mug { filter: grayscale(1) opacity(.55); }
+        .p3-modes { position: absolute; left: 4px; top: 4px; display: flex; gap: 2px; padding: 2px; border-radius: 7px; background: rgb(0 0 0 / .5); }
+        .p3-m { display: grid; place-items: center; width: 20px; height: 20px; border-radius: 5px; color: rgb(255 255 255 / .75); transition: background-color 120ms, color 120ms; }
+        .p3-m.cube { background: var(--brand); color: #fff; }
+        .at-8 .p3-m.cube { background: none; color: rgb(255 255 255 / .75); }
+        .at-8 .p3-m.lamp { background: var(--brand); color: #fff; }
+        .p3-body { position: absolute; left: 0; right: 0; top: 140px; padding: 4px 12px; transition: opacity 160ms; }
+        .p3-body.lights { opacity: 0; }
+        .at-8 .p3-body.obj { opacity: 0; }
+        .at-8 .p3-body.lights { opacity: 1; }
+        .p3-row { display: grid; grid-template-columns: 64px 1fr 34px; column-gap: 6px; align-items: center; height: 28px; }
+        .p3-row .lab { color: var(--text-secondary); white-space: nowrap; }
+        .p3-row .track { position: relative; height: 12px; background: linear-gradient(var(--border), var(--border)) 0 50% / 100% 2px no-repeat; }
+        .p3-row .fill { position: absolute; left: 0; top: 5px; width: 22%; height: 2px; background: var(--brand); }
+        .p3-row .thumb { position: absolute; top: 0; left: calc(22% - 6px); width: 12px; height: 12px; border-radius: 50%; background: #fff; box-shadow: 0 0 0 1px rgb(0 0 0 / .2), 0 1px 3px rgb(0 0 0 / .3); }
+        .at-4 .p3-row .fill { width: 42%; transition: width 1000ms var(--demo-ease); }
+        .at-4 .p3-row .thumb { left: calc(42% - 6px); transition: left 1000ms var(--demo-ease); }
+        .p3-row .val { text-align: right; font-variant-numeric: tabular-nums; }
+        .p3-row .val em { font-style: normal; }
+        .p3-row .val .b { display: none; }
+        .at-4 .p3-row .val .a { display: none; }
+        .at-4 .p3-row .val .b { display: inline; }
+        .p3-row .seg { grid-column: 2 / 4; display: flex; gap: 2px; justify-self: start; padding: 2px; border-radius: 5px; background: var(--bg-secondary); }
+        .p3-row .seg span { padding: 0 6px; border-radius: 4px; color: var(--text-secondary); line-height: 20px; }
+        .p3-row .seg .std { background: var(--bg); color: var(--text); box-shadow: 0 0 0 1px var(--border); }
+        .at-6 .p3-row .seg .std { background: none; color: var(--text-secondary); box-shadow: none; }
+        .at-6 .p3-row .seg .enh { background: var(--bg); color: var(--text); box-shadow: 0 0 0 1px var(--border); }
+        .p3-body .cap { height: 20px; font-weight: 550; line-height: 20px; }
+        .thumbs { display: flex; gap: 2px; margin: 0 -4px; }
+        .thumbs .thumb { display: flex; flex: 1; flex-direction: column; align-items: center; gap: 3px; padding: 4px 0; border-radius: 5px; color: var(--text-secondary); }
+        .thumbs canvas { width: 64px; height: 40px; border-radius: 4px; background: repeating-conic-gradient(var(--bg-secondary) 0 25%, var(--bg) 0 50%) 0 0 / 8px 8px; }
+        .at-10 .thumbs .sunset { color: var(--text); }
+        .at-10 .thumbs .sunset canvas { box-shadow: 0 0 0 2px var(--brand); }`,
+    },
     "color-frames": {
       title: "Color frames",
       pointer: false,
@@ -1156,6 +1256,179 @@
   // effect opens, 2 with its slider moved and 3 with a preset. Canvases
   // with `data-fx` are painted when their scene plays: `name:v`, or steps
   // joined by `>` for effects stacked in that order, on `data-src`
+
+  // ---------- 3D models: a mug, ray marched once a page ----------
+
+  // Ligma's own renderer runs in Figma's page, so the demo's model is drawn
+  // here by a small ray marcher, lit as Ligma lights it at each step:
+  // turning as Standard draws it, then with Enhanced's soft shadows and
+  // shade in the creases, then under the Studio and Sunset presets. Drawn a
+  // piece at a time, once a page, and copied into each scene that shows it
+  const MUG = (() => {
+    const length3 = (x, y, z) => Math.sqrt(x * x + y * y + z * z);
+    // The mug, glazed, with coffee in it: the distance to it and what's there
+    const field = (x, y, z) => {
+      const q = Math.hypot(x, z);
+      const bx = q - 0.42;
+      const by = Math.abs(y + 0.02) - 0.44;
+      const body = Math.min(Math.max(bx, by), 0) + Math.hypot(Math.max(bx, 0), Math.max(by, 0)) - 0.07;
+      const hx = q - 0.39;
+      const hy = Math.max(-0.36 - y, y - 1);
+      const hole = Math.min(Math.max(hx, hy), 0) + Math.hypot(Math.max(hx, 0), Math.max(hy, 0)) - 0.02;
+      let d = Math.max(body, -hole);
+      const ring = Math.hypot(Math.hypot(x - 0.5, y - 0.02) - 0.22, z) - 0.06;
+      d = Math.min(d, Math.max(ring, 0.44 - x));
+      const coffee = Math.max(Math.abs(y - 0.24) - 0.005, q - 0.395);
+      return coffee < d ? [coffee, 1] : [d, 0];
+    };
+    const LOOKS = [
+      { color: [0.1, 0.3, 0.78], power: 70, spec: 0.55 },
+      { color: [0.06, 0.025, 0.012], power: 160, spec: 0.8 },
+    ];
+    const norm = ([x, y, z]) => {
+      const l = Math.hypot(x, y, z) || 1;
+      return [x / l, y / l, z / l];
+    };
+    const LIGHTS = {
+      default: { lights: [[[-0.7, 0.55, 0.45], [1, 1, 1]]], sky: [0.38, 0.38, 0.38] },
+      studio: { lights: [[[-0.6, 0.45, 0.65], [1.05, 1, 0.95]], [[0.8, 0.15, 0.5], [0.3, 0.32, 0.36]], [[0.35, 0.55, -0.75], [1, 1, 1]]], sky: [0.2, 0.2, 0.22] },
+      sunset: { lights: [[[-0.95, 0.1, 0.3], [2, 0.95, 0.4]]], sky: [0.16, 0.2, 0.42] },
+    };
+    // `turn` about the upright, seen from a little above
+    const draw = (canvas, at, side, turn, lit, enhanced) => {
+      const context = canvas.getContext("2d");
+      const image = context.createImageData(side, side);
+      const data = image.data;
+      const tilt = 0.42;
+      const [ct, st, cy, sy] = [Math.cos(tilt), Math.sin(tilt), Math.cos(turn), Math.sin(turn)];
+      // From the camera's space into the mug's: undo the tilt, then the turn
+      const into = ([x, y, z]) => {
+        const [y1, z1] = [y * ct + z * st, -y * st + z * ct];
+        return [x * cy - z1 * sy, y1, x * sy + z1 * cy];
+      };
+      const { lights, sky } = LIGHTS[lit];
+      const toLights = lights.map(([d, color]) => [into(norm(d)), color]);
+      const up = into([0, 1, 0]);
+      const eye = into([0, 0, 4.2]);
+      const at3 = (o, d, t) => [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
+      const normal = (p) => {
+        const e = 0.0015;
+        const [x, y, z] = p;
+        return norm([field(x + e, y, z)[0] - field(x - e, y, z)[0], field(x, y + e, z)[0] - field(x, y - e, z)[0], field(x, y, z + e)[0] - field(x, y, z - e)[0]]);
+      };
+      const shadow = (o, d) => {
+        let lit = 1;
+        let t = 0.02;
+        for (let i = 0; i < 40 && t < 3; i++) {
+          const h = field(...at3(o, d, t))[0];
+          lit = Math.min(lit, (7 * h) / t);
+          if (lit < 0.002) return 0;
+          t += Math.min(Math.max(h, 0.01), 0.2);
+        }
+        return Math.max(0, Math.min(1, lit));
+      };
+      const occlusion = (p, n) => {
+        let covered = 0;
+        let weight = 1;
+        for (let i = 1; i <= 5; i++) {
+          const h = 0.02 + (0.14 * i) / 5;
+          covered += (h - field(...at3(p, n, h))[0]) * weight;
+          weight *= 0.8;
+        }
+        return Math.max(0, Math.min(1, 1 - 3.4 * covered));
+      };
+      const tone = (v) => {
+        const over = Math.max(v - 0.8, 0);
+        return Math.round(255 * Math.pow(Math.min(v, 0.8) + 0.2 * (1 - Math.exp(-over / 0.2)), 1 / 2.2));
+      };
+      const lens = Math.tan(0.24);
+      for (let py = 0; py < side; py++) {
+        for (let px = 0; px < side; px++) {
+          const u = ((px + 0.5) / side) * 2 - 1;
+          const v = 1 - ((py + 0.5) / side) * 2;
+          const d = into(norm([u * lens, (v - 0.04) * lens, -1]));
+          // Only rays that pass near the mug
+          const b = eye[0] * d[0] + eye[1] * d[1] + eye[2] * d[2];
+          const c = eye[0] ** 2 + eye[1] ** 2 + eye[2] ** 2 - 1.05;
+          if (b * b - c < 0) continue;
+          let t = -b - Math.sqrt(b * b - c);
+          let hit = -1;
+          for (let i = 0; i < 90; i++) {
+            const [h, which] = field(...at3(eye, d, t));
+            if (h < 0.0008) {
+              hit = which;
+              break;
+            }
+            t += h;
+            if (t > 6) break;
+          }
+          if (hit < 0) continue;
+          const p = at3(eye, d, t);
+          const n = normal(p);
+          const look = LOOKS[hit];
+          const view = [-d[0], -d[1], -d[2]];
+          const nv = Math.max(0, n[0] * view[0] + n[1] * view[1] + n[2] * view[2]);
+          const ao = enhanced ? occlusion(p, n) : 1;
+          const upness = n[0] * up[0] + n[1] * up[1] + n[2] * up[2];
+          const ambient = 0.45 + 0.55 * (upness * 0.5 + 0.5);
+          const out = [0, 0, 0];
+          for (let k = 0; k < 3; k++) out[k] = look.color[k] * sky[k] * ambient * ao;
+          for (const [l, color] of toLights) {
+            const nl = n[0] * l[0] + n[1] * l[1] + n[2] * l[2];
+            if (nl <= 0) continue;
+            const lit = enhanced ? shadow(at3(p, n, 0.004), l) : 1;
+            const h = norm([l[0] + view[0], l[1] + view[1], l[2] + view[2]]);
+            const spec = Math.pow(Math.max(0, n[0] * h[0] + n[1] * h[1] + n[2] * h[2]), look.power) * look.spec * (enhanced ? 0.4 + 0.6 * ao : 1);
+            for (let k = 0; k < 3; k++) out[k] += color[k] * lit * (look.color[k] * nl + spec);
+          }
+          // A faint sheen of the surroundings toward the edges
+          const sheen = Math.pow(1 - nv, 4) * 0.25 * ao;
+          const i = (py * side + px) * 4;
+          for (let k = 0; k < 3; k++) data[i + k] = tone(out[k] + sky[k] * sheen);
+          data[i + 3] = 255;
+        }
+      }
+      context.putImageData(image, at, 0);
+    };
+    const canvas = (frames) => Object.assign(document.createElement("canvas"), { width: MUG_SIDE * frames, height: MUG_SIDE });
+    const art = { turn: canvas(MUG_TURN), enhanced: canvas(1), studio: canvas(1), sunset: canvas(1) };
+    const START = -1.75;
+    const END = -0.5;
+    const jobs = [
+      ...Array.from({ length: MUG_TURN }, (_, i) => () => draw(art.turn, i * MUG_SIDE, MUG_SIDE, START + ((END - START) * i) / (MUG_TURN - 1), "default", false)),
+      () => draw(art.enhanced, 0, MUG_SIDE, END, "default", true),
+      () => draw(art.studio, 0, MUG_SIDE, END, "studio", true),
+      () => draw(art.sunset, 0, MUG_SIDE, END, "sunset", true),
+    ];
+    const waiting = new Set();
+    let started = false;
+    const copy = (target) => {
+      const source = art[target.dataset.model];
+      const context = target.getContext("2d");
+      context.clearRect(0, 0, target.width, target.height);
+      context.drawImage(source, 0, 0, target.width, target.height);
+    };
+    // A piece at a time, so the page carries on while it's drawn
+    const next = () => {
+      const job = jobs.shift();
+      if (!job) return;
+      job();
+      for (const target of waiting) target.isConnected ? copy(target) : waiting.delete(target);
+      setTimeout(next, 0);
+    };
+    return (target) => {
+      const frames = target.dataset.model === "turn" ? MUG_TURN : 1;
+      const [w, h] = target.dataset.size.split("x").map(Number);
+      const sharp = Math.min(2, Math.max(1, devicePixelRatio || 1));
+      Object.assign(target, { width: Math.round(w * sharp) * frames, height: Math.round(h * sharp) });
+      waiting.add(target);
+      copy(target);
+      if (!started) {
+        started = true;
+        setTimeout(next, 0);
+      }
+    };
+  })();
 
   const fxCanvas = (w, h) => Object.assign(document.createElement("canvas"), { width: w, height: h });
   const fxContext = (canvas) => canvas.getContext("2d", { willReadFrequently: true });
@@ -3056,6 +3329,8 @@
     }
     // Effects at work (`paintEffect`)
     for (const canvas of scene.querySelectorAll("canvas[data-fx]")) paintEffect(canvas);
+    // The 3D demo's mug (`MUG`)
+    for (const canvas of scene.querySelectorAll("canvas[data-model]")) MUG(canvas);
     // Settings' app icons (app-icons.js) and the themes' orbs (themes.js)
     for (const img of scene.querySelectorAll("img[data-icon]")) {
       img.alt = "";
