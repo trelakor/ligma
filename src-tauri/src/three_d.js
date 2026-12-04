@@ -82,11 +82,25 @@
     }
     return best;
   };
+  // `name` can be a list of names to try in turn
   const resolver = (files, used, missing) => (name) => {
-    const key = keyFor(files, name);
+    const names = [name].flat();
+    const key = names.map((each) => keyFor(files, each)).find(Boolean);
     if (key) used.add(key);
-    else missing?.add(baseName(name));
+    else missing?.add(baseName(names[0]));
     return key ? files.get(key) : null;
+  };
+  // A map statement's file, past options such as `-s 1 1 1`: the rest of
+  // the line, as names can have spaces, then its last word, as three_d.rs
+  // looks for it
+  const mapNames = (rest) => {
+    const words = rest.split(/\s+/);
+    let at = 0;
+    while (at < words.length - 1 && words[at].startsWith("-")) {
+      at++;
+      while (at < words.length - 1 && /^(-?[\d.]+|on|off)$/i.test(words[at])) at++;
+    }
+    return [...new Set([words.slice(at).join(" "), words.at(-1)])];
   };
   // How alike two file names are, from 0 to 1, as three_d.rs measures it
   const similarity = (a, b) => {
@@ -463,7 +477,7 @@
       else if (keyword === "d") current.alpha = numbers[0];
       else if (keyword === "Tr") current.alpha = 1 - numbers[0];
       else if (keyword === "Ns") current.shininess = numbers[0];
-      else if (keyword.toLowerCase() === "map_kd") current.map = rest.at(-1);
+      else if (keyword.toLowerCase() === "map_kd") current.map = mapNames(rest.join(" "));
     }
     const out = new Map();
     for (const [name, look] of looks) {
@@ -473,7 +487,7 @@
         material({
           name,
           color: [...look.color.map(linear), look.alpha],
-          texture: bytes ? await bitmap(bytes, MIME[extension(baseName(look.map))]) : null,
+          texture: bytes ? await bitmap(bytes, MIME[extension(baseName(look.map.at(-1)))]) : null,
           rough: 1 - Math.sqrt(clamp(look.shininess / 1000, 0, 1)),
           emissive: look.emissive.map(linear),
           blend: look.alpha < 1,
@@ -926,6 +940,9 @@
     uniform float refraction;
     uniform float frost;
     uniform bool insidePass;
+    // Depth only, so the lighting after runs once a pixel, not for every
+    // part drawn over another
+    uniform bool depthOnly;
     uniform sampler2D insideMap;
     uniform sampler2D backDepth;
     out vec4 outColor;
@@ -1017,6 +1034,12 @@
     uniform float distance;
     uniform float traceScale;
     uniform float lightSpread[${MAX_LIGHTS}];
+    // Rays a pixel: for each light's shadow, a first few and, at a
+    // shadow's edge, up to the most; and for occlusion. Fewer while
+    // something's moving, and when pixels are averaged down after
+    uniform int shadowFirst;
+    uniform int shadowMost;
+    uniform int aoRays;
     vec4 fetch(sampler2D t, int i) {
       return texelFetch(t, ivec2(i % ${TRACE_WIDTH}, i / ${TRACE_WIDTH}), 0);
     }
@@ -1068,28 +1091,23 @@
       }
       return far;
     }
-    // The light that gets along a ray: none past a solid part, tinted by
-    // each glass one it goes through
+    // The light that gets along a ray: none past a solid part, and through
+    // glass tinted as by the two walls of the part it meets, as Eevee
+    // does, rather than finding every wall in turn
     vec3 along(vec3 o, vec3 d, float far) {
-      vec3 through = vec3(1.0);
-      for (int k = 0; k < 4; k++) {
-        int tri;
-        float t = hitAlong(o, d, far, glass > 0.0, tri);
-        if (tri < 0) return through;
-        if (glass <= 0.0) return vec3(0.0);
-        through *= sqrt(fetch(traceMats, int(fetch(traceTris, tri * 3).w) * 3).rgb) * 0.92 * glass;
-        if (dot(through, through) < 1e-6) return vec3(0.0);
-        o += d * (t + 1e-4);
-        far -= t + 1e-4;
-      }
-      return through;
+      int tri;
+      hitAlong(o, d, far, false, tri);
+      if (tri < 0) return vec3(1.0);
+      if (glass <= 0.0) return vec3(0.0);
+      vec3 wall = sqrt(fetch(traceMats, int(fetch(traceTris, tri * 3).w) * 3).rgb) * 0.92 * glass;
+      return wall * wall;
     }
     vec3 modelPoint(vec3 ng) {
       return transpose(turn) * (vPosition + vec3(0.0, 0.0, distance) + ng * 0.0015 * traceScale) / traceScale;
     }
-    // How much of light i reaches here, from rays to points across it.
-    // Four first, and only if they disagree, here being at a shadow's
-    // edge, twelve more
+    // How much of light i reaches here, from rays to points across it. A
+    // few first, and only if they disagree, here being at a shadow's edge,
+    // more
     vec3 tracedShadow(int i, vec3 ng, mat2 spin) {
       mat3 back = transpose(turn);
       vec3 o = modelPoint(ng);
@@ -1099,17 +1117,30 @@
       vec3 t = normalize(abs(axis.x) > 0.5 ? cross(axis, vec3(0.0, 1.0, 0.0)) : cross(axis, vec3(1.0, 0.0, 0.0)));
       vec3 b = cross(axis, t);
       float spread = lightSpread[i];
-      int rays = spread < 1e-4 ? 1 : 16;
+      // Seen through glass from inside, one ray does
+      int first = insidePass ? 1 : shadowFirst;
+      int rays = spread < 1e-4 || insidePass ? 1 : shadowMost;
       vec3 sum = vec3(0.0);
+      vec3 low = vec3(1.0);
+      vec3 high = vec3(0.0);
       int k = 0;
       for (; k < rays; k++) {
-        if (k == 4 && (sum == vec3(0.0) || sum == vec3(4.0))) break;
-        vec2 q = spin * DISK[k] * spread;
+        if (k == first && all(lessThan(high - low, vec3(0.02)))) break;
+        // From inside, to the light's middle, so it isn't grainy
+        vec2 q = insidePass ? vec2(0.0) : spin * DISK[k] * spread;
         if (point) {
           vec3 to = center + t * q.x + b * q.y - o;
           float far = length(to);
-          sum += along(o, to / far, far);
-        } else sum += along(o, normalize(axis + t * q.x + b * q.y), 3.0);
+          vec3 got = along(o, to / far, far);
+          sum += got;
+          low = min(low, got);
+          high = max(high, got);
+        } else {
+          vec3 got = along(o, normalize(axis + t * q.x + b * q.y), 3.0);
+          sum += got;
+          low = min(low, got);
+          high = max(high, got);
+        }
       }
       return sum / float(k);
     }
@@ -1122,15 +1153,19 @@
       vec3 t = normalize(abs(m.x) > 0.5 ? cross(m, vec3(0.0, 1.0, 0.0)) : cross(m, vec3(1.0, 0.0, 0.0)));
       vec3 b = cross(m, t);
       float covered = 0.0;
-      for (int k = 0; k < 10; k++) {
-        vec2 q = spin * DISK[k];
+      int rays = insidePass ? 0 : aoRays;
+      if (rays == 0) return 1.0;
+      // Spread over the disk whatever their number
+      float step = 16.0 / float(rays);
+      for (int k = 0; k < rays; k++) {
+        vec2 q = spin * DISK[int(float(k) * step)];
         vec3 d = normalize(t * q.x + b * q.y + m * sqrt(max(0.02, 1.0 - dot(q, q))));
         if (dot(d, g) < 0.0) d = reflect(d, g);
         int tri;
         float hit = hitAlong(o, d, 0.3, false, tri);
         if (tri >= 0) covered += 1.0 - (hit / 0.3) * (hit / 0.3);
       }
-      return 1.0 - covered / 10.0;
+      return 1.0 - covered / float(rays);
     }
 #endif
     void main() {
@@ -1153,6 +1188,10 @@
         albedo.a *= clear;
         if (cutoff >= 0.0 && albedo.a < cutoff) discard;
         if (cutoff >= 0.0) albedo.a = 1.0;
+      }
+      if (depthOnly) {
+        outColor = vec4(0.0);
+        return;
       }
       vec3 n = normalize(vNormal);
       vec3 v = normalize(-vPosition);
@@ -2865,6 +2904,12 @@
         }
         gl.uniform1fv(at.lightSpread, spreads);
         gl.uniform1f(at.traceScale, size);
+        // Fewer while something's moving, and when four pixels are
+        // averaged into one after, as they share out the noise
+        const [first, most, ao] = options.quick ? [2, 6, 4] : supersample > 1 ? [4, 12, 6] : [4, 16, 10];
+        gl.uniform1i(at.shadowFirst, first);
+        gl.uniform1i(at.shadowMost, most);
+        gl.uniform1i(at.aoRays, ao);
       }
       gl.uniform1i(at.enhanced, enhanced ? 1 : 0);
       gl.uniform2f(at.screenSize, inner, innerHeight);
@@ -2906,12 +2951,24 @@
         gl.enable(gl.DEPTH_TEST);
         gl.enable(gl.BLEND);
         gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        // Enhanced lights each pixel at a cost, so the solid parts' depth
+        // goes first and only what's in front is lit
+        if (enhanced) {
+          gl.colorMask(false, false, false, false);
+          gl.uniform1i(at.depthOnly, 1);
+          gl.depthMask(true);
+          for (const part of parts) drawPart(part, false, side);
+          gl.colorMask(true, true, true, true);
+          gl.uniform1i(at.depthOnly, 0);
+          gl.depthFunc(gl.LEQUAL);
+        }
         for (const pass of [false, true]) {
-          gl.depthMask(!pass);
+          gl.depthMask(!pass && !enhanced);
           for (const part of parts) {
             drawPart(part, pass, side);
           }
         }
+        gl.depthFunc(gl.LESS);
       };
       const drawPart = (part, pass, side) => {
         const { look } = part;
@@ -3414,13 +3471,25 @@
 
   const change = (patch) => {
     if (!edit) return;
-    Object.assign(edit.settings, patch);
-    edit.dirty = true;
+    const current = edit;
+    Object.assign(current.settings, patch);
+    current.dirty = true;
+    // While it's moving, Enhanced casts fewer rays, as Eevee draws fewer
+    // samples while the view moves, and in full once it's still
+    current.moved = performance.now();
+    clearTimeout(current.refineTimer);
+    current.refineTimer = setTimeout(() => {
+      if (edit !== current) return;
+      drawPreview();
+      if (current.overlay) showOverlay();
+    }, QUICK_FOR + 30);
     syncControls();
     drawPreview();
     showOverlay();
     schedule();
   };
+  const QUICK_FOR = 150;
+  const quick = (current) => performance.now() - (current.moved ?? 0) < QUICK_FOR;
   const schedule = () => {
     const current = edit;
     clearTimeout(current.timer);
@@ -3553,11 +3622,13 @@
       const [boxWidth, boxHeight] = [node.width * grow, node.height * grow];
       const [ox, oy] = [(node.width - boxWidth) / 2, (node.height - boxHeight) / 2];
       const ratio = devicePixelRatio || 1;
-      // Traced, it's drawn smaller, as each sample costs far more
-      const tracing = current.settings.quality === "raytraced";
+      // Traced, it's drawn smaller, as each sample costs far more, and
+      // Enhanced too while it's moving
+      const moving = quick(current);
+      const tracing = current.settings.quality === "raytraced" || (moving && current.settings.quality === "enhanced");
       const scale = Math.min(1, (tracing ? 1024 : 2048) / Math.max(boxWidth * zoom * ratio, boxHeight * zoom * ratio));
       const [width, height] = [Math.max(1, Math.round(boxWidth * zoom * ratio * scale)), Math.max(1, Math.round(boxHeight * zoom * ratio * scale))];
-      const drawn = renderer.draw(current.scene, current.settings, width, height, 1, { samples: 2 });
+      const drawn = renderer.draw(current.scene, current.settings, width, height, 1, { samples: 2, quick: moving });
       if (!drawn) return;
       if (picture.width !== width || picture.height !== height) Object.assign(picture, { width, height });
       const context = picture.getContext("2d");
@@ -3624,7 +3695,7 @@
       if (current.mode === "lights") [width, height] = [width * LIGHTS_ZOOM, height * LIGHTS_ZOOM];
       const [pixelWidth, pixelHeight] = [Math.round(box.width * ratio), Math.round(box.height * ratio)];
       if (preview.width !== pixelWidth || preview.height !== pixelHeight) Object.assign(preview, { width: pixelWidth, height: pixelHeight });
-      const drawn = renderer.draw(current.scene, current.settings, width * ratio, height * ratio, 1, { samples: current.dragging ? 1 : 2 });
+      const drawn = renderer.draw(current.scene, current.settings, width * ratio, height * ratio, 1, { samples: current.dragging ? 1 : 2, quick: quick(current) });
       const context = preview.getContext("2d");
       context.clearRect(0, 0, pixelWidth, pixelHeight);
       const [left, top] = [Math.round(((box.width - width) / 2) * ratio), Math.round(((box.height - height) / 2) * ratio)];
@@ -3657,7 +3728,6 @@
     eye: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M5 12s2.5-4.5 7-4.5 7 4.5 7 4.5-2.5 4.5-7 4.5S5 12 5 12Z" stroke-linejoin="round"/><circle cx="12" cy="12" r="2"/></svg>`,
     eyeOff: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round"><path d="M5 12s2.5-4.5 7-4.5c1.2 0 2.2.3 3.1.8M19 12s-2.5 4.5-7 4.5c-1.2 0-2.2-.3-3.1-.8M6.5 17.5l11-11"/></svg>`,
     add: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M12 7.5v9M7.5 12h9" stroke="currentColor" stroke-linecap="round"/></svg>`,
-    warning: `<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M8 2.75 14 13.25H2L8 2.75Z" stroke="currentColor" stroke-linejoin="round"/><path d="M8 6.5v3" stroke="currentColor" stroke-linecap="round"/><circle cx="8" cy="11.25" r=".75" fill="currentColor"/></svg>`,
     replace: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M16.5 10A4.5 4.5 0 0 0 8 8.3M7.5 14a4.5 4.5 0 0 0 8.5 1.7" stroke="currentColor" stroke-linecap="round"/><path d="M8.5 5.5V8.5H11.5M15.5 18.5V15.5H12.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
     remove: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M7.5 12h9" stroke="currentColor" stroke-linecap="round"/></svg>`,
     close: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="m7.5 7.5 9 9m0-9-9 9" stroke="currentColor" stroke-linecap="round"/></svg>`,
@@ -3742,8 +3812,7 @@
       current.scene = scene;
       buildMaterials(current);
       change({});
-      const found = added.filter(([name]) => !scene.missing.includes(name)).length;
-      notify(api(), scene.missing.length ? `${scene.missing.length} ${scene.missing.length === 1 ? "file is" : "files are"} still missing` : `Added ${found} ${found === 1 ? "file" : "files"}`, 2000);
+      notify(api(), `Added ${added.length} ${added.length === 1 ? "file" : "files"}`, 2000);
     } catch (error) {
       console.warn("Ligma 3D:", error);
       notify(api(), "Couldn't read the model with those files");
@@ -3889,15 +3958,6 @@
         input.value = "";
         if (files.length) addFiles(current, files);
       });
-      if (scene.missing.length) {
-        const note = box.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "missing" }));
-        const count = scene.missing.length;
-        note.innerHTML = `${ICONS.warning}<span><span class="what"></span><span class="which"></span></span>`;
-        note.querySelector(".what").textContent = `${count} ${count === 1 ? "file" : "files"} not found, add ${count === 1 ? "it" : "them"}`;
-        note.querySelector(".which").textContent = scene.missing.join(", ");
-        note.title = scene.missing.join("\n");
-        note.addEventListener("click", () => input.click());
-      }
     }
     const rows = looks.map((look) => materialRow(current, look));
     for (const { row } of rows) box.append(row);
@@ -4955,15 +5015,7 @@
     [${ROOT}="panel"] .section.with-action { display: flex; align-items: center; justify-content: space-between; height: 24px; padding: 8px 0 4px; margin-right: -8px; box-sizing: content-box; }
     [${ROOT}="panel"] .section.with-action .icon { color: var(--color-icon-secondary, var(--color-icon, #b3b3b3)); }
     [${ROOT}="panel"] .section.with-action .icon:hover { color: var(--color-icon, #fff); background: var(--color-bg-hover, #383838); }
-    [${ROOT}="panel"] .missing {
-      display: flex; align-items: flex-start; gap: 6px; width: calc(100% + 8px); margin: 0 -4px 4px; padding: 6px 4px; border: 0; border-radius: 5px; box-sizing: border-box;
-      background: none; color: var(--color-text-warning, #f7d15f); font: inherit; text-align: left; cursor: pointer;
     }
-    [${ROOT}="panel"] .missing:hover { background: var(--color-bg-hover, #383838); }
-    [${ROOT}="panel"] .missing:focus-visible { outline: 2px solid var(--color-border-selected, #0d99ff); outline-offset: -2px; }
-    [${ROOT}="panel"] .missing svg { flex: none; margin-top: 0; }
-    [${ROOT}="panel"] .missing > span { display: flex; flex-direction: column; min-width: 0; }
-    [${ROOT}="panel"] .missing .which { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-text-secondary, #b3b3b3); }
     [${ROOT}="panel"] .texture { display: flex; align-items: center; gap: 2px; height: 32px; margin: 0 -8px 0 -6px; padding: 0 0 0 2px; border-radius: 5px; }
     [${ROOT}="panel"] .texture:hover, [${ROOT}="panel"] .texture:focus-within { background: var(--color-bg-hover, #383838); }
     [${ROOT}="panel"] .texture.dropping { background: var(--color-bg-selected, rgb(13 153 255 / 0.15)); box-shadow: inset 0 0 0 1px var(--color-border-selected, #0d99ff); }
