@@ -789,7 +789,7 @@
     elevation: Number.isFinite(value.elevation) ? clamp(value.elevation, -90, 90) : 35,
     position: Array.isArray(value.position) && value.position.length === 3 && value.position.every(Number.isFinite) ? value.position.map((each) => clamp(each, -20, 20)) : [...KEY_LIGHT.position],
   });
-  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fit: true, fitScale: 100, fov: 40, alpha: "cutout", lights: [KEY_LIGHT], ambient: 35, ambientColor: "#ffffff", rim: 0, rimWidth: 50, rimColor: "#ffffff", env: 20, envColor: "#ffffff", envAzimuth: -30, envElevation: 55, envSize: 50, envSoftness: 70, edge: 0, edgeWidth: 30, edgeColor: "#ffffff", glow: 0, glowSize: 40, quality: "standard", softness: 35, specular: 40, shininess: 50, metalness: 0, glass: 0, frost: 60, glassDensity: 60, refraction: 40, textures: {}, resolution: 2 };
+  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fit: true, fitScale: 100, fov: 40, alpha: "cutout", lights: [KEY_LIGHT], ambient: 35, ambientColor: "#ffffff", rim: 0, rimWidth: 50, rimColor: "#ffffff", env: 20, envColor: "#ffffff", envAzimuth: -30, envElevation: 55, envSize: 50, envSoftness: 70, edge: 0, edgeWidth: 30, edgeColor: "#ffffff", glow: 0, glowSize: 40, quality: "standard", softness: 35, specular: 40, shininess: 50, highlights: "realistic", metalness: 0, glass: 0, frost: 60, glassDensity: 60, refraction: 40, textures: {}, resolution: 2 };
   const settingsOf = (node) => {
     try {
       const saved = JSON.parse(node.getSharedPluginData(PLUGIN, SETTINGS) || "null");
@@ -799,6 +799,8 @@
         if (typeof value === "number") out[key] = Number.isFinite(saved[key]) ? saved[key] : value;
         else if (typeof value === "boolean") out[key] = typeof saved[key] === "boolean" ? saved[key] : value;
         else if (key === "alpha") out[key] = ["off", "cutout", "blend"].includes(saved[key]) ? saved[key] : value;
+        // A layer from before there was a choice keeps the highlights it had
+        else if (key === "highlights") out[key] = saved[key] === "realistic" ? "realistic" : "stylized";
         // Ray traced, from before there was only Enhanced past Standard
         else if (key === "quality") out[key] = ["enhanced", "raytraced"].includes(saved[key]) ? "enhanced" : "standard";
         else if (key === "lights") {
@@ -923,6 +925,8 @@
     uniform float rimWidth;
     uniform float specular;
     uniform float shininess;
+    // Highlights as an artist sets them, rather than as light really does
+    uniform bool stylized;
     uniform bool enhanced;
     uniform sampler2D depthMap;
     uniform vec2 screenSize;
@@ -1086,6 +1090,16 @@
       }
       return 1.0;
     }
+    // Realistic highlights, as Eevee's: GGX, with Smith's shadowing
+    float ggx(float nh, float a) {
+      float a2 = a * a;
+      float d = nh * nh * (a2 - 1.0) + 1.0;
+      return a2 / (3.14159265 * d * d);
+    }
+    float smith(float nl, float nv, float r) {
+      float k = (r + 1.0) * (r + 1.0) / 8.0;
+      return nl / (nl * (1.0 - k) + k) * nv / (nv * (1.0 - k) + k);
+    }
     // How much of the surroundings a surface reflects, by its roughness
     // and the angle it's seen at (Karis's fit of the split sum, as Eevee's)
     vec2 envBrdf(float r, float nv) {
@@ -1179,14 +1193,22 @@
         float gm = 1.0 - mix(rough, 0.03, glass);
         float power = mix(4.0, 512.0, shininess * gm * gm) / (1.0 + lightSize[i] * 24.0);
         vec3 fresnel = f0 + (1.0 - f0) * pow(1.0 - max(dot(v, h), 0.0), 5.0);
-        // As bright at its peak as Specular says however wide Shininess
-        // makes it, as artists expect, with no long faint tail washing
-        // strong colors out, brightening a little at grazing angles rather
-        // than turning the edges white
-        // A large light spreads the same light wider, so it's dimmer
-        float peak = pow(max(dot(n, h), 0.0), power) / (1.0 + lightSize[i] * lightSize[i] * 12.0);
-        vec3 highlight = vec3(peak * smoothstep(0.0, 0.2, nl) * (0.15 + 0.85 * gm) * (1.0 + 1.5 * pow(1.0 - max(dot(v, h), 0.0), 5.0)));
-        highlight = mix(highlight, highlight * albedo.rgb, metal);
+        vec3 highlight;
+        if (stylized) {
+          // As bright at its peak as Specular says however wide Shininess
+          // makes it, with no long faint tail washing strong colors out,
+          // brightening a little at grazing angles rather than turning
+          // the edges white. A large light spreads it wider and dimmer
+          float peak = pow(max(dot(n, h), 0.0), power) / (1.0 + lightSize[i] * lightSize[i] * 12.0);
+          highlight = vec3(peak * smoothstep(0.0, 0.2, nl) * (0.15 + 0.85 * gm) * (1.0 + 1.5 * pow(1.0 - max(dot(v, h), 0.0), 5.0))) * specular;
+          highlight = mix(highlight, highlight * albedo.rgb, metal);
+        } else {
+          // As light really reflects: the same energy spread wider and
+          // dimmer the rougher the surface or larger the light, and
+          // stronger at grazing angles
+          float a = clamp(roughness * roughness + lightSize[i] * 0.3, 0.002, 1.0);
+          highlight = nl > 0.0 ? ggx(max(dot(n, h), 0.0), a) * smith(nl, nv, roughness) * fresnel / (4.0 * nv) * 3.14159265 : vec3(0.0);
+        }
         float shade = 1.0;
         if (enhanced && facing + wrap > 0.0) {
           if (lightShadow[i] > 0.5) shade = shadowOf(i, ng, l);
@@ -1197,7 +1219,7 @@
         // casting a solid shadow
         vec3 c = lightCol[i] * falloff * (glass > 0.0 ? mix(passing, vec3(1.0), shade) : vec3(shade));
         lit += c * diffuse * (1.0 - fresnel * 0.5);
-        shine += c * highlight * specular;
+        shine += c * highlight;
         behind += lightCol[i] * falloff * max(-facing, 0.0);
       }
       float ao = enhanced && !insidePass ? occlusion(n) : 1.0;
@@ -1210,11 +1232,10 @@
       vec3 reflectance = f0 * brdf.x + brdf.y;
       vec3 r = reflect(-v, n);
       float occluded = enhanced ? clamp(pow(nv + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0) : 1.0;
-      // Mostly on glossy surfaces, toward their edges, and as much as
-      // Specular says: spread over a whole face it would wash strong colors
-      // out, as the softbox and lights are what the eye picks out head on
-      float gloss = (1.0 - roughness) * (1.0 - roughness) * pow(1.0 - nv, 2.0);
-      vec3 reflected = sky(r) * reflectance * occluded * gloss * 0.5 * min(specular * 2.5, 1.0);
+      vec3 reflected = sky(r) * reflectance * occluded;
+      // Stylized, mostly on glossy surfaces and toward their edges: spread
+      // over a whole face it washes strong colors out
+      if (stylized) reflected *= (1.0 - roughness) * (1.0 - roughness) * pow(1.0 - nv, 2.0) * 0.5 * min(specular * 2.5, 1.0);
       // The environment light: a bright stretch of the surroundings, as a
       // white backdrop behind the model or a softbox above it, seen in its
       // surface. Glossy surfaces reflect it most at grazing angles, so faces
@@ -2057,6 +2078,7 @@
       gl.uniform1f(at.rimWidth, clamp(settings.rimWidth, 0, 100) / 100);
       gl.uniform1f(at.specular, settings.specular / 100);
       gl.uniform1f(at.shininess, settings.shininess / 100);
+      gl.uniform1i(at.stylized, settings.highlights === "stylized" ? 1 : 0);
       // Where the environment light is, as a sun's, how far round it
       // reaches and how softly it fades
       gl.uniform3fv(at.envDir, sunDirection({ azimuth: settings.envAzimuth ?? 160, elevation: settings.envElevation ?? 20 }));
@@ -2460,6 +2482,14 @@
     { section: "Material" },
     { key: "specular", label: "Specular", min: 0, max: 100, unit: "%" },
     { key: "shininess", label: "Shininess", min: 0, max: 100, unit: "%" },
+    {
+      key: "highlights",
+      label: "Highlights",
+      choices: [
+        { value: "realistic", label: "Realistic", title: "As light really reflects: wider highlights are dimmer, and surfaces reflect more at grazing angles" },
+        { value: "stylized", label: "Stylized", title: "As bright as Specular says however wide Shininess makes them, for a glossy, illustrated look" },
+      ],
+    },
     { key: "glass", label: "Glass", min: 0, max: 100, unit: "%", hint: "Clear, smooth glass: what's behind shows through, tinted deeper where it's thicker, with sharp reflections. Made for closed models" },
     { key: "frost", label: "Frost", min: 0, max: 100, unit: "%", visible: (settings) => settings.glass > 0, hint: "From clear glass to milky glass whose shape reads clearly. Its reflections stay sharp either way" },
     { key: "glassDensity", label: "Depth", min: 0, max: 100, unit: "%", visible: (settings) => settings.glass > 0, hint: "How quickly the glass's color deepens with its thickness" },
@@ -3679,8 +3709,8 @@
     if (!current.presets || current.mode !== "lights") return;
     const chosen = presetOf(current.settings);
     for (const { preset, button } of current.presets) button.setAttribute("aria-pressed", String(preset === chosen));
-    const { rx, ry, rz, scale, fit, fitScale, fov, alpha, textures, quality, specular, shininess, metalness, glass, frost } = current.settings;
-    const key = JSON.stringify([rx, ry, rz, scale, fit, fitScale, fov, alpha, textures, quality, specular, shininess, metalness, glass, frost, current.scene.picked.size]);
+    const { rx, ry, rz, scale, fit, fitScale, fov, alpha, textures, quality, specular, shininess, highlights, metalness, glass, frost } = current.settings;
+    const key = JSON.stringify([rx, ry, rz, scale, fit, fitScale, fov, alpha, textures, quality, specular, shininess, highlights, metalness, glass, frost, current.scene.picked.size]);
     if (current.drawn === key) return;
     current.drawn = key;
     clearTimeout(current.presetTimer);
