@@ -789,7 +789,7 @@
     elevation: Number.isFinite(value.elevation) ? clamp(value.elevation, -90, 90) : 35,
     position: Array.isArray(value.position) && value.position.length === 3 && value.position.every(Number.isFinite) ? value.position.map((each) => clamp(each, -20, 20)) : [...KEY_LIGHT.position],
   });
-  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fit: true, fitScale: 100, fov: 40, alpha: "cutout", lights: [KEY_LIGHT], ambient: 35, ambientColor: "#ffffff", rim: 0, rimWidth: 50, rimColor: "#ffffff", env: 0, envColor: "#ffffff", envAzimuth: 160, envElevation: 20, envSize: 50, envSoftness: 40, edge: 0, edgeWidth: 30, edgeColor: "#ffffff", glow: 0, glowSize: 40, quality: "standard", softness: 35, specular: 40, shininess: 50, metalness: 0, glass: 0, frost: 60, glassDensity: 60, refraction: 40, samples: 128, textures: {}, resolution: 2 };
+  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fit: true, fitScale: 100, fov: 40, alpha: "cutout", lights: [KEY_LIGHT], ambient: 35, ambientColor: "#ffffff", rim: 0, rimWidth: 50, rimColor: "#ffffff", env: 0, envColor: "#ffffff", envAzimuth: 160, envElevation: 20, envSize: 50, envSoftness: 40, edge: 0, edgeWidth: 30, edgeColor: "#ffffff", glow: 0, glowSize: 40, quality: "standard", softness: 35, specular: 40, shininess: 50, metalness: 0, glass: 0, frost: 60, glassDensity: 60, refraction: 40, textures: {}, resolution: 2 };
   const settingsOf = (node) => {
     try {
       const saved = JSON.parse(node.getSharedPluginData(PLUGIN, SETTINGS) || "null");
@@ -799,7 +799,8 @@
         if (typeof value === "number") out[key] = Number.isFinite(saved[key]) ? saved[key] : value;
         else if (typeof value === "boolean") out[key] = typeof saved[key] === "boolean" ? saved[key] : value;
         else if (key === "alpha") out[key] = ["off", "cutout", "blend"].includes(saved[key]) ? saved[key] : value;
-        else if (key === "quality") out[key] = ["enhanced", "raytraced"].includes(saved[key]) ? saved[key] : "standard";
+        // Ray traced, from before there was only Enhanced past Standard
+        else if (key === "quality") out[key] = ["enhanced", "raytraced"].includes(saved[key]) ? "enhanced" : "standard";
         else if (key === "lights") {
           // A layer from before there were several kept its one light flat
           const list = Array.isArray(saved.lights) && saved.lights.length ? saved.lights : [{ ...KEY_LIGHT, intensity: saved.light ?? 100, color: saved.lightColor, size: saved.radius ?? 0, azimuth: saved.azimuth ?? -40, elevation: saved.elevation ?? 35 }];
@@ -885,8 +886,6 @@
   // light a little brighter from above, a rim light round the edges, and
   // with the enhanced renderer, ambient occlusion in the creases
   const MAX_LIGHTS = 8;
-  // How many texels wide the ray tracer's data textures are
-  const TRACE_WIDTH = 2048;
   // Points spread evenly over a disc, turned a different way at each pixel,
   // for soft shadows without bands
   const DISK = [[-0.613, 0.617], [0.17, -0.04], [-0.299, -0.792], [0.646, 0.494], [-0.651, -0.212], [0.421, 0.028], [0.193, 0.966], [-0.193, 0.317], [0.791, -0.597], [-0.947, 0.14], [0.304, -0.428], [-0.033, -0.33], [0.94, 0.18], [-0.48, 0.21], [0.08, 0.56], [-0.11, -0.97]];
@@ -929,8 +928,9 @@
     uniform vec2 screenSize;
     uniform vec2 clip;
     uniform mat4 projection;
-    uniform vec3 kernel[16];
     uniform float aoRadius;
+    // Fewer samples while something's moving
+    uniform bool quick;
     uniform vec3 envDir;
     uniform vec3 envColor;
     uniform float envEdge;
@@ -978,8 +978,9 @@
       float search = clamp(widest, 2.0 * shadowTexel, 0.2);
       float blockers = 0.0;
       float count = 0.0;
-      for (int k = 0; k < 16; k++) {
-        float d = texture(shadowDepth, inTile(i, c.xy + spin * DISK[k] * search)).r;
+      int taps = quick ? 8 : 16;
+      for (int k = 0; k < taps; k++) {
+        float d = texture(shadowDepth, inTile(i, c.xy + spin * DISK[k * 16 / taps] * search)).r;
         if (d < c.z) {
           blockers += lightDepth(i, d);
           count += 1.0;
@@ -993,179 +994,98 @@
       // edges come out smooth rather than grainy
       float lit = 0.0;
       mat2 twist = spin * mat2(0.7071, 0.7071, -0.7071, 0.7071) * 0.62;
-      for (int k = 0; k < 16; k++) {
-        lit += texture(shadowAtlas, vec3(inTile(i, c.xy + spin * DISK[k] * radius), c.z));
-        lit += texture(shadowAtlas, vec3(inTile(i, c.xy + twist * DISK[k] * radius), c.z));
+      for (int k = 0; k < taps; k++) {
+        lit += texture(shadowAtlas, vec3(inTile(i, c.xy + spin * DISK[k * 16 / taps] * radius), c.z));
+        lit += texture(shadowAtlas, vec3(inTile(i, c.xy + twist * DISK[k * 16 / taps] * radius), c.z));
       }
-      return lit / 32.0;
+      return lit / float(taps * 2);
     }
     float viewDepth(vec2 uv) {
       float z = texture(depthMap, uv).r * 2.0 - 1.0;
       return 2.0 * clip.x * clip.y / (clip.y + clip.x - z * (clip.y - clip.x));
     }
-    // Ambient occlusion: how much of the half-sphere above here the model
-    // itself covers, from the depth drawn before
+    // Where the depth drawn before puts the surface at uv, in view space
+    vec3 viewAt(vec2 uv) {
+      float z = viewDepth(uv);
+      vec2 ndc = uv * 2.0 - 1.0;
+      return vec3(ndc.x * z / projection[0][0], ndc.y * z / projection[1][1], -z);
+    }
+    float noise() {
+      return fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    }
+    // Ambient occlusion as Eevee finds it (GTAO): across a few slices
+    // through here, how high the model rises on either side within reach,
+    // and so how much of the sky above the surface it hides
     float occlusion(vec3 n) {
-      float turn = fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) * 6.2831853;
-      vec3 r = normalize(vec3(cos(turn), sin(turn), 0.37));
-      vec3 t = normalize(r - n * dot(r, n));
-      vec3 b = cross(n, t);
-      float covered = 0.0;
-      for (int k = 0; k < 16; k++) {
-        vec3 s = vPosition + (t * kernel[k].x + b * kernel[k].y + n * kernel[k].z) * aoRadius;
-        vec4 q = projection * vec4(s, 1.0);
-        vec2 uv = q.xy / q.w * 0.5 + 0.5;
-        if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) continue;
-        float scene = viewDepth(uv);
-        float near = smoothstep(0.0, 1.0, aoRadius / max(abs(-vPosition.z - scene), 1e-4));
-        covered += (scene < -s.z - aoRadius * 0.03 ? 1.0 : 0.0) * near;
-      }
-      return 1.0 - covered / 16.0;
-    }
-#ifdef TRACED
-    // Shadows and ambient occlusion found by rays against the model itself,
-    // in its own space, through the ray tracer's tree of boxes: sharp where
-    // parts touch, as soft as the light is large further off, and no gaps
-    // or bands as shadow maps have
-    uniform sampler2D traceTris;
-    uniform sampler2D traceNodes;
-    uniform sampler2D traceMats;
-    uniform mat3 turn;
-    uniform float distance;
-    uniform float traceScale;
-    uniform float lightSpread[${MAX_LIGHTS}];
-    // Rays a pixel: for each light's shadow, a first few and, at a
-    // shadow's edge, up to the most; and for occlusion. Fewer while
-    // something's moving, and when pixels are averaged down after
-    uniform int shadowFirst;
-    uniform int shadowMost;
-    uniform int aoRays;
-    vec4 fetch(sampler2D t, int i) {
-      return texelFetch(t, ivec2(i % ${TRACE_WIDTH}, i / ${TRACE_WIDTH}), 0);
-    }
-    // How far along a ray it meets the model, or far if it doesn't. The
-    // nearest only when asked, any will do otherwise
-    float hitAlong(vec3 o, vec3 d, float far, bool nearest, out int tri) {
-      tri = -1;
-      vec3 inv = 1.0 / d;
-      int stack[40];
-      int top = 0;
-      stack[top++] = 0;
-      while (top > 0) {
-        int node = stack[--top];
-        vec4 a = fetch(traceNodes, node * 2);
-        vec4 b = fetch(traceNodes, node * 2 + 1);
-        vec3 t0 = (a.xyz - o) * inv;
-        vec3 t1 = (b.xyz - o) * inv;
-        vec3 lo = min(t0, t1);
-        vec3 hi = max(t0, t1);
-        if (max(max(lo.x, lo.y), max(lo.z, 0.0)) > min(min(hi.x, hi.y), min(hi.z, far))) continue;
-        int first = int(a.w);
-        int count = int(b.w);
-        if (count > 0) {
-          for (int i = first; i < first + count; i++) {
-            vec3 p0 = fetch(traceTris, i * 3).xyz;
-            vec3 e1 = fetch(traceTris, i * 3 + 1).xyz - p0;
-            vec3 e2 = fetch(traceTris, i * 3 + 2).xyz - p0;
-            vec3 pv = cross(d, e2);
-            float det = dot(e1, pv);
-            if (abs(det) < 1e-12) continue;
-            float f = 1.0 / det;
-            vec3 tv = o - p0;
-            float u = dot(tv, pv) * f;
-            if (u < 0.0 || u > 1.0) continue;
-            vec3 qv = cross(tv, e1);
-            float v = dot(d, qv) * f;
-            if (v < 0.0 || u + v > 1.0) continue;
-            float t = dot(e2, qv) * f;
-            if (t > 1e-4 && t < far) {
-              far = t;
-              tri = i;
-              if (!nearest) return far;
-            }
+      vec3 v = normalize(-vPosition);
+      vec2 here = gl_FragCoord.xy / screenSize;
+      float reach = aoRadius * projection[0][0] * 0.5 * screenSize.x / max(-vPosition.z, 1e-3);
+      if (reach < 1.0) return 1.0;
+      int slices = quick ? 2 : 4;
+      int steps = quick ? 4 : 8;
+      float jitter = noise();
+      float seen = 0.0;
+      for (int k = 0; k < 4; k++) {
+        if (k >= slices) break;
+        float angle = (float(k) + jitter) * 3.14159265 / float(slices);
+        vec2 dir = vec2(cos(angle), sin(angle));
+        vec3 axis = normalize(cross(vec3(dir, 0.0), v));
+        vec3 inSlice = n - axis * dot(n, axis);
+        float sliceLength = max(length(inSlice), 1e-4);
+        vec3 across = cross(v, axis);
+        float gamma = sign(dot(inSlice, across)) * acos(clamp(dot(inSlice, v) / sliceLength, -1.0, 1.0));
+        float horizons[2];
+        for (int side = 0; side < 2; side++) {
+          float best = -1.0;
+          float way = side == 0 ? -1.0 : 1.0;
+          for (int j = 0; j < 8; j++) {
+            if (j >= steps) break;
+            float t = (float(j) + fract(jitter + float(j) * 0.618)) / float(steps);
+            vec2 uv = here + way * dir * (t * t * reach + 1.5) / screenSize;
+            if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) continue;
+            vec3 delta = viewAt(uv) - vPosition;
+            float far = length(delta);
+            float fade = clamp(1.0 - far * far / (aoRadius * aoRadius), 0.0, 1.0);
+            best = max(best, mix(-1.0, dot(delta / max(far, 1e-5), v), fade));
           }
-        } else if (top < 38) {
-          stack[top++] = first + 1;
-          stack[top++] = first;
+          horizons[side] = way * acos(clamp(best, -1.0, 1.0));
         }
+        float h0 = gamma + max(horizons[0] - gamma, -1.5707963);
+        float h1 = gamma + min(horizons[1] - gamma, 1.5707963);
+        float cosG = cos(gamma);
+        float sinG = sin(gamma);
+        seen += sliceLength * 0.25 * ((-cos(2.0 * h0 - gamma) + cosG + 2.0 * h0 * sinG) + (-cos(2.0 * h1 - gamma) + cosG + 2.0 * h1 * sinG));
       }
-      return far;
+      return clamp(seen / float(slices), 0.0, 1.0);
     }
-    // The light that gets along a ray: none past a solid part, and through
-    // glass tinted by through, as by the two walls of the part it meets, rather
-    // than finding every wall in turn. The part's own color isn't read
-    // here: D3D's compiler gets it wrong, showing glass red
-    vec3 along(vec3 o, vec3 d, float far, vec3 through) {
-      int tri;
-      hitAlong(o, d, far, false, tri);
-      return tri < 0 ? vec3(1.0) : through;
+    // Light bouncing between the model's own parts brightens what's
+    // occluded, more on light surfaces (Jimenez's multi-bounce fit)
+    vec3 bounced(float ao, vec3 albedo) {
+      vec3 a = 2.0404 * albedo - 0.3324;
+      vec3 b = -4.7951 * albedo + 0.6417;
+      vec3 c = 2.7552 * albedo + 0.6903;
+      return max(vec3(ao), ((ao * a + b) * ao + c) * ao);
     }
-    vec3 modelPoint(vec3 ng) {
-      return transpose(turn) * (vPosition + vec3(0.0, 0.0, distance) + ng * 0.0015 * traceScale) / traceScale;
-    }
-    // How much of light i reaches here, from rays to points across it. A
-    // few first, and only if they disagree, here being at a shadow's edge,
-    // more
-    vec3 tracedShadow(int i, vec3 ng, mat2 spin, vec3 through) {
-      mat3 back = transpose(turn);
-      vec3 o = modelPoint(ng);
-      bool point = lightVec[i].w > 0.5;
-      vec3 center = point ? back * (lightVec[i].xyz + vec3(0.0, 0.0, distance)) / traceScale : back * normalize(lightVec[i].xyz);
-      vec3 axis = point ? normalize(center - o) : center;
-      vec3 t = normalize(abs(axis.x) > 0.5 ? cross(axis, vec3(0.0, 1.0, 0.0)) : cross(axis, vec3(1.0, 0.0, 0.0)));
-      vec3 b = cross(axis, t);
-      float spread = lightSpread[i];
-      // Seen through glass from inside, one ray does
-      int first = insidePass ? 1 : shadowFirst;
-      int rays = spread < 1e-4 || insidePass ? 1 : shadowMost;
-      vec3 sum = vec3(0.0);
-      vec3 low = vec3(1.0);
-      vec3 high = vec3(0.0);
-      int k = 0;
-      for (; k < rays; k++) {
-        if (k == first && all(lessThan(high - low, vec3(0.02)))) break;
-        // From inside, to the light's middle, so it isn't grainy
-        vec2 q = insidePass ? vec2(0.0) : spin * DISK[k] * spread;
-        if (point) {
-          vec3 to = center + t * q.x + b * q.y - o;
-          float far = length(to);
-          vec3 got = along(o, to / far, far, through);
-          sum += got;
-          low = min(low, got);
-          high = max(high, got);
-        } else {
-          vec3 got = along(o, normalize(axis + t * q.x + b * q.y), 3.0, through);
-          sum += got;
-          low = min(low, got);
-          high = max(high, got);
-        }
+    // Contact shadows, as Eevee's: a short march toward the light through
+    // the depth drawn before, catching what's too close and fine for the
+    // shadow map, where parts touch or fold
+    float contact(vec3 n, vec3 l, float far) {
+      float reach = min(aoRadius * 0.5, far);
+      int steps = quick ? 4 : 8;
+      float jitter = noise();
+      vec3 start = vPosition + n * aoRadius * 0.02;
+      for (int j = 0; j < 8; j++) {
+        if (j >= steps) break;
+        vec3 at = start + l * reach * (float(j) + jitter) / float(steps);
+        vec4 q = projection * vec4(at, 1.0);
+        vec2 uv = q.xy / q.w * 0.5 + 0.5;
+        if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) break;
+        float behind = -at.z - viewDepth(uv);
+        // In front of what's there, by less than a part is thick
+        if (behind > aoRadius * 0.01 && behind < aoRadius * 0.25) return float(j) / float(steps) * 0.5;
       }
-      return sum / float(k);
+      return 1.0;
     }
-    // How much of the half-sphere above here the model covers near by,
-    // closer parts more
-    float tracedOcclusion(vec3 n, vec3 ng, mat2 spin) {
-      vec3 o = modelPoint(ng);
-      vec3 m = transpose(turn) * n;
-      vec3 g = transpose(turn) * ng;
-      vec3 t = normalize(abs(m.x) > 0.5 ? cross(m, vec3(0.0, 1.0, 0.0)) : cross(m, vec3(1.0, 0.0, 0.0)));
-      vec3 b = cross(m, t);
-      float covered = 0.0;
-      int rays = insidePass ? 0 : aoRays;
-      if (rays == 0) return 1.0;
-      // Spread over the disk whatever their number
-      float step = 16.0 / float(rays);
-      for (int k = 0; k < rays; k++) {
-        vec2 q = spin * DISK[int(float(k) * step)];
-        vec3 d = normalize(t * q.x + b * q.y + m * sqrt(max(0.02, 1.0 - dot(q, q))));
-        if (dot(d, g) < 0.0) d = reflect(d, g);
-        int tri;
-        float hit = hitAlong(o, d, 0.3, false, tri);
-        if (tri >= 0) covered += 1.0 - (hit / 0.3) * (hit / 0.3);
-      }
-      return 1.0 - covered / float(rays);
-    }
-#endif
     void main() {
       vec4 albedo = base * vColor;
       float clear = 1.0;
@@ -1203,17 +1123,8 @@
       vec3 lit = vec3(0.0);
       vec3 shine = vec3(0.0);
       vec3 behind = vec3(0.0);
-#ifdef TRACED
-      // The face's own normal, for starting rays just off it
-      vec3 ng = normalize(cross(dFdx(vPosition), dFdy(vPosition)));
-      if (dot(ng, n) < 0.0) ng = -ng;
-      float turnBy = 6.2831853 * fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-      mat2 spin = mat2(cos(turnBy), sin(turnBy), -sin(turnBy), cos(turnBy));
-      // Glass shadows take the color of the glass, which is mostly the
-      // part that's lit
       vec3 wall = sqrt(albedo.rgb) * 0.92 * glass;
-      vec3 through = wall * wall;
-#endif
+      vec3 passing = wall * wall;
       for (int i = 0; i < ${MAX_LIGHTS}; i++) {
         if (i >= lightCount) break;
         vec3 l;
@@ -1230,22 +1141,21 @@
         float diffuse = max((facing + wrap) / (1.0 + wrap), 0.0);
         float power = mix(4.0, 512.0, shininess * gloss * gloss) / (1.0 + lightSize[i] * 24.0);
         float highlight = facing > 0.0 ? pow(max(dot(n, normalize(l + v)), 0.0), power) * specular * (0.15 + 0.85 * gloss) : 0.0;
-#ifdef TRACED
-        vec3 shade = enhanced && facing + wrap > 0.0 ? tracedShadow(i, ng, spin, through) : vec3(1.0);
-#else
-        float shade = enhanced && lightShadow[i] > 0.5 && facing + wrap > 0.0 ? shadowOf(i, n, l) : 1.0;
-#endif
-        vec3 c = lightCol[i] * falloff * shade;
+        float shade = 1.0;
+        if (enhanced && facing + wrap > 0.0) {
+          if (lightShadow[i] > 0.5) shade = shadowOf(i, n, l);
+          if (shade > 0.0 && !insidePass) shade *= contact(n, l, lightVec[i].w < 0.5 ? 1e3 : length(lightVec[i].xyz - vPosition));
+        }
+        // Glass lets some light through, in its own color, rather than
+        // casting a solid shadow
+        vec3 c = lightCol[i] * falloff * (glass > 0.0 ? mix(passing, vec3(1.0), shade) : vec3(shade));
         lit += c * diffuse;
         shine += c * highlight;
         behind += lightCol[i] * falloff * max(-facing, 0.0);
       }
-#ifdef TRACED
-      float ao = enhanced ? tracedOcclusion(n, ng, spin) : 1.0;
-#else
-      float ao = enhanced ? occlusion(n) : 1.0;
-#endif
-      vec3 ambient = ambientColor * (0.8 + 0.2 * n.y) * ao;
+      float ao = enhanced && !insidePass ? occlusion(n) : 1.0;
+      vec3 aoColor = enhanced ? bounced(ao, albedo.rgb) : vec3(1.0);
+      vec3 ambient = ambientColor * (0.8 + 0.2 * n.y) * aoColor;
       float rim = pow(1.0 - max(dot(n, v), 0.0), mix(8.0, 1.5, rimWidth));
       vec3 tint = mix(vec3(1.0), albedo.rgb, metal);
       // The environment light: a bright stretch of the surroundings, as a
@@ -1262,7 +1172,14 @@
         float fresnel = pow(1.0 - max(dot(n, v), 0.0), 5.0);
         vec3 base = mix(vec3(0.04), albedo.rgb, metal);
         reflected = envColor * seen * (base + (tint - base) * fresnel) * (0.4 + 0.6 * ao);
-        bathed = envColor * smoothstep(envEdge, envEdge + 0.6 + envSoft, dot(n, envDir)) * 0.35 * ao;
+        bathed = envColor * smoothstep(envEdge, envEdge + 0.6 + envSoft, dot(n, envDir)) * 0.35 * aoColor;
+      }
+      // Enhanced lets creases take a little of the direct light too, so
+      // parts sit together rather than float, and keeps highlights out of
+      // them
+      if (enhanced) {
+        lit *= mix(vec3(1.0), aoColor, 0.4);
+        shine *= mix(1.0, ao, 0.6);
       }
       vec3 color = albedo.rgb * (1.0 - 0.8 * metal) * (ambient + lit + bathed)
         + albedo.rgb * metal * 0.8 * (ambient * 0.7 + lit * 0.5)
@@ -1453,405 +1370,10 @@
       outColor = sum.a > 0.0 ? vec4(sum.rgb / sum.a, sum.a) : vec4(0.0);
     }`;
 
-  // ---------- The ray traced renderer ----------
-
-  // Light followed from the camera through the model, bouncing off and
-  // through it, as Cycles does but simpler: diffuse, glossy and metal
-  // surfaces, and glass that bends light, reflects it sharply and is
-  // colored deeper the further light goes through it. Each pass adds one
-  // sample a pixel to the last, so the image clears the longer it's drawn.
-  // The model's triangles and a tree of boxes round them are kept in
-  // textures, in the model's own space, sized to fit a sphere of 1
-  const TRACE_FRAGMENT = `#version 300 es
-    precision highp float;
-    precision highp int;
-    precision highp sampler2D;
-    precision highp sampler2DArray;
-    uniform sampler2D tris;
-    uniform sampler2D norms;
-    uniform sampler2D coords;
-    uniform sampler2D nodes;
-    uniform sampler2D mats;
-    uniform sampler2DArray maps;
-    uniform sampler2D previous;
-    uniform vec2 frame;
-    uniform vec2 jitterSeed;
-    uniform float sampleIndex;
-    uniform vec3 camOrigin;
-    uniform mat3 camTurn;
-    uniform float tanHalf;
-    uniform float aspect;
-    uniform float scale;
-    uniform int lightCount;
-    uniform int lightType[${MAX_LIGHTS}];
-    uniform vec3 lightAt[${MAX_LIGHTS}];
-    uniform vec3 lightColor[${MAX_LIGHTS}];
-    uniform float lightReach[${MAX_LIGHTS}];
-    uniform vec3 upDir;
-    uniform vec3 ambientColor;
-    uniform vec3 envDir;
-    uniform vec3 envColor;
-    uniform float envEdge;
-    uniform float envSoft;
-    uniform float glass;
-    uniform float ior;
-    uniform float glassRough;
-    uniform float density;
-    uniform float specular;
-    uniform float shininess;
-    uniform float metalness;
-    uniform int bounces;
-    out vec4 outColor;
-
-    uint seed;
-    float rnd() {
-      seed = seed * 747796405u + 2891336453u;
-      uint word = ((seed >> ((seed >> 28u) + 4u)) ^ seed) * 277803737u;
-      return float((word >> 22u) ^ word) / 4294967295.0;
-    }
-    vec4 fetch(sampler2D t, int i) {
-      return texelFetch(t, ivec2(i % ${TRACE_WIDTH}, i / ${TRACE_WIDTH}), 0);
-    }
-
-    // The nearest triangle along a ray: its index, distance and corner
-    // weights, found by walking the tree of boxes nearest first
-    struct Hit { int tri; float t; vec2 uv; };
-    bool trace(vec3 o, vec3 d, float far, out Hit hit) {
-      hit.tri = -1;
-      hit.t = far;
-      vec3 inv = 1.0 / d;
-      int stack[40];
-      int top = 0;
-      stack[top++] = 0;
-      while (top > 0) {
-        int node = stack[--top];
-        vec4 a = fetch(nodes, node * 2);
-        vec4 b = fetch(nodes, node * 2 + 1);
-        vec3 t0 = (a.xyz - o) * inv;
-        vec3 t1 = (b.xyz - o) * inv;
-        vec3 lo = min(t0, t1);
-        vec3 hi = max(t0, t1);
-        float enter = max(max(lo.x, lo.y), max(lo.z, 0.0));
-        float leave = min(min(hi.x, hi.y), min(hi.z, hit.t));
-        if (enter > leave) continue;
-        int first = int(a.w);
-        int count = int(b.w);
-        if (count > 0) {
-          for (int i = first; i < first + count; i++) {
-            vec3 p0 = fetch(tris, i * 3).xyz;
-            vec3 e1 = fetch(tris, i * 3 + 1).xyz - p0;
-            vec3 e2 = fetch(tris, i * 3 + 2).xyz - p0;
-            vec3 pv = cross(d, e2);
-            float det = dot(e1, pv);
-            if (abs(det) < 1e-12) continue;
-            float f = 1.0 / det;
-            vec3 tv = o - p0;
-            float u = dot(tv, pv) * f;
-            if (u < 0.0 || u > 1.0) continue;
-            vec3 qv = cross(tv, e1);
-            float v = dot(d, qv) * f;
-            if (v < 0.0 || u + v > 1.0) continue;
-            float t = dot(e2, qv) * f;
-            if (t > 1e-5 && t < hit.t) {
-              hit.t = t;
-              hit.tri = i;
-              hit.uv = vec2(u, v);
-            }
-          }
-        } else if (top < 38) {
-          // Both children, the nearer popped first
-          vec4 ca = fetch(nodes, first * 2);
-          vec4 cb = fetch(nodes, (first + 1) * 2);
-          vec3 da = (ca.xyz + fetch(nodes, first * 2 + 1).xyz) * 0.5 - o;
-          vec3 db = (cb.xyz + fetch(nodes, (first + 1) * 2 + 1).xyz) * 0.5 - o;
-          if (dot(da, d) < dot(db, d)) {
-            stack[top++] = first + 1;
-            stack[top++] = first;
-          } else {
-            stack[top++] = first;
-            stack[top++] = first + 1;
-          }
-        }
-      }
-      return hit.tri >= 0;
-    }
-
-    // What a surface is made of, at a hit
-    struct Surface { vec3 albedo; float alpha; float metal; float rough; vec3 emission; vec3 n; vec3 ng; };
-    Surface surfaceAt(Hit hit) {
-      Surface s;
-      int material = int(fetch(tris, hit.tri * 3).w);
-      vec4 m0 = fetch(mats, material * 3);
-      vec4 m1 = fetch(mats, material * 3 + 1);
-      vec4 m2 = fetch(mats, material * 3 + 2);
-      float w = 1.0 - hit.uv.x - hit.uv.y;
-      vec3 p0 = fetch(tris, hit.tri * 3).xyz;
-      s.ng = normalize(cross(fetch(tris, hit.tri * 3 + 1).xyz - p0, fetch(tris, hit.tri * 3 + 2).xyz - p0));
-      vec3 n = fetch(norms, hit.tri * 3).xyz * w + fetch(norms, hit.tri * 3 + 1).xyz * hit.uv.x + fetch(norms, hit.tri * 3 + 2).xyz * hit.uv.y;
-      s.n = dot(n, n) > 1e-12 ? normalize(n) : s.ng;
-      s.albedo = m0.rgb;
-      s.alpha = m0.a;
-      if (m2.y >= 0.0) {
-        vec4 c01 = fetch(coords, hit.tri * 2);
-        vec4 c2 = fetch(coords, hit.tri * 2 + 1);
-        vec2 uv = c01.xy * w + c01.zw * hit.uv.x + c2.xy * hit.uv.y;
-        s.albedo *= pow(textureLod(maps, vec3(fract(uv), m2.y), 0.0).rgb, vec3(2.2));
-      }
-      s.metal = max(m1.x, metalness);
-      s.rough = clamp(mix(m1.y, 1.0 - shininess, 0.6), 0.02, 1.0);
-      s.emission = vec3(m1.zw, m2.x);
-      return s;
-    }
-
-    // Light reaching here from each light, dimmed by what's in the way:
-    // nothing through solid parts, tinted through glass
-    vec3 shadowed(vec3 o, vec3 d, float far) {
-      vec3 through = vec3(1.0);
-      for (int k = 0; k < 4; k++) {
-        Hit h;
-        if (!trace(o, d, far, h)) return through;
-        if (glass <= 0.0) return vec3(0.0);
-        Surface s = surfaceAt(h);
-        through *= mix(vec3(0.0), sqrt(s.albedo) * 0.92, glass);
-        if (dot(through, through) < 1e-6) return vec3(0.0);
-        o += d * (h.t + 1e-4);
-        far -= h.t + 1e-4;
-      }
-      return through;
-    }
-    vec3 cone(vec3 axis, float cosMax) {
-      float c = mix(1.0, cosMax, rnd());
-      float s = sqrt(max(0.0, 1.0 - c * c));
-      float phi = 6.2831853 * rnd();
-      vec3 t = normalize(abs(axis.x) > 0.5 ? cross(axis, vec3(0.0, 1.0, 0.0)) : cross(axis, vec3(1.0, 0.0, 0.0)));
-      vec3 b = cross(axis, t);
-      return normalize(t * cos(phi) * s + b * sin(phi) * s + axis * c);
-    }
-    vec3 cosine(vec3 n) {
-      float r = sqrt(rnd());
-      float phi = 6.2831853 * rnd();
-      vec3 t = normalize(abs(n.x) > 0.5 ? cross(n, vec3(0.0, 1.0, 0.0)) : cross(n, vec3(1.0, 0.0, 0.0)));
-      vec3 b = cross(n, t);
-      return normalize(t * cos(phi) * r + b * sin(phi) * r + n * sqrt(max(0.0, 1.0 - r * r)));
-    }
-    // A microfacet's normal, as rough surfaces scatter light (GGX)
-    vec3 facet(vec3 n, float rough) {
-      float a = rough * rough;
-      float u = rnd();
-      float c = sqrt((1.0 - u) / (1.0 + (a * a - 1.0) * u));
-      float s = sqrt(max(0.0, 1.0 - c * c));
-      float phi = 6.2831853 * rnd();
-      vec3 t = normalize(abs(n.x) > 0.5 ? cross(n, vec3(0.0, 1.0, 0.0)) : cross(n, vec3(1.0, 0.0, 0.0)));
-      vec3 b = cross(n, t);
-      return normalize(t * cos(phi) * s + b * sin(phi) * s + n * c);
-    }
-    float smith(float nv, float nl, float rough) {
-      float k = rough * rough * 0.5;
-      return nv / (nv * (1.0 - k) + k) * nl / (nl * (1.0 - k) + k);
-    }
-    float dielectric(float cosi, float eta) {
-      float sint2 = eta * eta * (1.0 - cosi * cosi);
-      if (sint2 >= 1.0) return 1.0;
-      float cost = sqrt(1.0 - sint2);
-      float rs = (eta * cosi - cost) / (eta * cosi + cost);
-      float rp = (cosi - eta * cost) / (cosi + eta * cost);
-      return 0.5 * (rs * rs + rp * rp);
-    }
-    // What a ray sees when it leaves the model: the lights themselves, so
-    // smooth surfaces show them sharply, the environment light and the
-    // ambient light
-    vec3 sky(vec3 d, bool lightsToo) {
-      vec3 c = ambientColor * (0.8 + 0.2 * dot(d, upDir));
-      if (dot(envColor, envColor) > 0.0) c += envColor * smoothstep(envEdge - envSoft, envEdge + envSoft, dot(d, envDir));
-      if (lightsToo) {
-        for (int i = 0; i < ${MAX_LIGHTS}; i++) {
-          if (i >= lightCount || lightType[i] != 0) continue;
-          float cosMax = lightReach[i];
-          if (dot(d, lightAt[i]) > cosMax) c += lightColor[i] * 3.14159 / (6.2831853 * (1.0 - cosMax));
-        }
-      }
-      return c;
-    }
-    // A point light seen along a ray before it hits anything at far
-    vec3 bulbs(vec3 o, vec3 d, float far) {
-      vec3 c = vec3(0.0);
-      for (int i = 0; i < ${MAX_LIGHTS}; i++) {
-        if (i >= lightCount || lightType[i] != 1) continue;
-        vec3 to = lightAt[i] - o;
-        float along = dot(to, d);
-        float r = lightReach[i];
-        float miss = dot(to, to) - along * along;
-        if (along <= 0.0 || miss > r * r || along > far) continue;
-        float distance = length(to) * scale;
-        c += lightColor[i] * 4.0 / (1.0 + distance * distance) * dot(to, to) / (r * r);
-      }
-      return c;
-    }
-
-    void main() {
-      ivec2 pixel = ivec2(gl_FragCoord.xy);
-      seed = uint(pixel.x) * 1973u + uint(pixel.y) * 9277u + uint(sampleIndex) * 26699u + 1u;
-      rnd();
-      vec2 at = (gl_FragCoord.xy - 0.5 + vec2(rnd(), rnd())) / frame * 2.0 - 1.0;
-      vec3 o = camOrigin;
-      vec3 d = normalize(camTurn * vec3(at.x * tanHalf * aspect, at.y * tanHalf, -1.0));
-      vec3 light = vec3(0.0);
-      vec3 throughput = vec3(1.0);
-      vec3 clear = vec3(0.0);
-      bool onlyThrough = true;
-      bool diffuseLast = false;
-      bool inGlass = false;
-      vec3 tint = vec3(1.0);
-      for (int bounce = 0; bounce < 12; bounce++) {
-        if (bounce >= bounces) break;
-        Hit hit;
-        bool found = trace(o, d, 1e6, hit);
-        if (!diffuseLast && bounce > 0) light += throughput * bulbs(o, d, found ? hit.t : 1e6);
-        if (!found) {
-          if (onlyThrough) clear += throughput;
-          else light += throughput * sky(d, !diffuseLast);
-          break;
-        }
-        if (inGlass) throughput *= exp(-tint * hit.t);
-        Surface s = surfaceAt(hit);
-        vec3 p = o + d * hit.t;
-        bool front = dot(s.ng, d) < 0.0;
-        vec3 ng = front ? s.ng : -s.ng;
-        vec3 n = dot(s.n, ng) < 0.0 ? reflect(s.n, ng) : s.n;
-        if (!front && glass <= 0.0) n = -s.n;
-        light += throughput * s.emission;
-        if (glass > 0.0 && rnd() < glass) {
-          // Glass: reflected or bent through, as much as the angle says
-          vec3 m = glassRough > 0.01 ? facet(n, glassRough) : n;
-          float eta = front ? 1.0 / ior : ior;
-          float cosi = clamp(dot(-d, m), 0.0, 1.0);
-          float f = dielectric(cosi, eta);
-          if (rnd() < f) {
-            d = reflect(d, m);
-            onlyThrough = false;
-            o = p + ng * 1e-4;
-          } else {
-            vec3 bent = refract(d, m, eta);
-            if (dot(bent, bent) < 1e-8) {
-              d = reflect(d, m);
-              o = p + ng * 1e-4;
-            } else {
-              d = normalize(bent);
-              o = p - ng * 1e-4;
-              inGlass = front;
-              tint = -log(max(s.albedo, vec3(0.02))) * density * 6.0;
-            }
-          }
-          diffuseLast = false;
-          continue;
-        }
-        onlyThrough = false;
-        vec3 v = -d;
-        float nv = max(dot(n, v), 1e-4);
-        vec3 f0 = mix(vec3(0.08 * specular), s.albedo, s.metal);
-        float glossy = mix(0.15 + 0.6 * (1.0 - s.rough) * specular, 1.0, s.metal);
-        // Lights, straight to each, for the diffuse part
-        vec3 diffuseColor = s.albedo * (1.0 - s.metal);
-        if (dot(diffuseColor, diffuseColor) > 0.0) {
-          for (int i = 0; i < ${MAX_LIGHTS}; i++) {
-            if (i >= lightCount) break;
-            vec3 l;
-            float far;
-            vec3 strength = lightColor[i];
-            if (lightType[i] == 0) {
-              l = cone(lightAt[i], lightReach[i]);
-              far = 1e6;
-            } else {
-              vec3 target = lightAt[i] + cone(vec3(0.0, 0.0, 1.0), -1.0) * lightReach[i] * 0.9;
-              vec3 to = target - p;
-              far = length(to);
-              l = to / far;
-              float distance = far * scale;
-              strength *= 4.0 / (1.0 + distance * distance);
-            }
-            float nl = dot(n, l);
-            if (nl <= 0.0) continue;
-            light += throughput * diffuseColor * (1.0 - glossy) * strength * nl * shadowed(p + ng * 1e-4, l, far);
-          }
-        }
-        if (rnd() < glossy) {
-          vec3 m = facet(n, s.rough);
-          vec3 l = reflect(d, m);
-          float nl = dot(n, l);
-          if (nl <= 0.0) break;
-          float vm = max(dot(v, m), 1e-4);
-          vec3 f = f0 + (1.0 - f0) * pow(1.0 - vm, 5.0);
-          throughput *= f * smith(nv, nl, s.rough) * vm / (nv * max(dot(n, m), 1e-4));
-          d = l;
-          diffuseLast = false;
-        } else {
-          d = cosine(n);
-          throughput *= diffuseColor;
-          diffuseLast = true;
-        }
-        o = p + ng * 1e-4;
-        if (bounce > 2) {
-          float keep = clamp(max(throughput.r, max(throughput.g, throughput.b)), 0.05, 0.95);
-          if (rnd() > keep) break;
-          throughput /= keep;
-        }
-      }
-      // What came straight through glass shows what's behind the layer:
-      // it's let through as transparency, the glass's color kept in the
-      // pixel, so over white it's exactly as tinted as the light that
-      // came through, and over dark it glows faintly in that color
-      float lowest = min(clear.r, min(clear.g, clear.b));
-      // A rare path straight to a small light can be far brighter than the
-      // rest, a speck that takes many samples to fade: it's held down
-      float peak = max(light.r, max(light.g, light.b));
-      if (peak > 6.0) light *= 6.0 / peak;
-      vec4 sampled = vec4(light + (clear - lowest) * 0.5, 1.0 - clamp(lowest, 0.0, 1.0));
-      vec4 before = texelFetch(previous, pixel, 0);
-      outColor = before + (sampled - before) / (sampleIndex + 1.0);
-    }`;
-  // The traced image, averaged so far, as the drawn one is: rolled off
-  // into white rather than clipped, and premultiplied
-  // Lightly smoothed first, among neighbors of nearly the same color, so
-  // grain clears sooner without blurring edges, less the more samples
-  const SETTLE_FRAGMENT = `#version 300 es
-    precision highp float;
-    uniform sampler2D traced;
-    uniform float spread;
-    out vec4 outColor;
-    void main() {
-      ivec2 p = ivec2(gl_FragCoord.xy);
-      ivec2 last = textureSize(traced, 0) - 1;
-      vec4 middle = texelFetch(traced, p, 0);
-      vec4 c = vec4(0.0);
-      float total = 0.0;
-      for (int y = -2; y <= 2; y++) {
-        for (int x = -2; x <= 2; x++) {
-          vec4 s = texelFetch(traced, clamp(p + ivec2(x, y), ivec2(0), last), 0);
-          vec4 d = s - middle;
-          float w = exp(-float(x * x + y * y) / 4.5 - dot(d, d) / max(spread * spread, 1e-6));
-          c += s * w;
-          total += w;
-        }
-      }
-      c /= total;
-      float a = clamp(c.a, 0.0, 1.0);
-      if (a <= 0.0) {
-        outColor = vec4(0.0);
-        return;
-      }
-      vec3 color = max(c.rgb / a, 0.0);
-      vec3 over = max(color - 0.8, 0.0);
-      color = min(color, 0.8) + 0.2 * (1.0 - exp(-over / 0.2));
-      color = pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2));
-      outColor = vec4(color * a, a);
-    }`;
-
   // How large the model is drawn in its layer, 1 filling it. With `fit`,
   // the layer's resized to the scale instead, once the image's made
   const fitGrowth = (settings) => (settings.fit ? settings.scale / (settings.fitScale || 100) : 1);
   const renderScale = (settings) => settings.scale / (settings.fit ? settings.scale : settings.fitScale || 100);
-
-  const ALPHA_MODES = ["off", "cutout", "blend"];
 
   // Where a sun's light comes from, from its angle and elevation
   const sunDirection = ({ azimuth, elevation }) => {
@@ -1881,20 +1403,7 @@
     m[14] = -(far + near) / (far - near);
     return m;
   };
-  // Points in a half-sphere, more of them near the middle, for ambient
-  // occlusion
-  const KERNEL = (() => {
-    const out = [];
-    let seed = 7;
-    const random = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
-    for (let i = 0; i < 16; i++) {
-      let [x, y, z] = [random() * 2 - 1, random() * 2 - 1, random()];
-      const length = Math.hypot(x, y, z) || 1;
-      const scale = 0.1 + 0.9 * ((i + 1) / 16) ** 2;
-      out.push((x / length) * scale, (y / length) * scale, (z / length) * scale);
-    }
-    return new Float32Array(out);
-  })();
+  const ALPHA_MODES = ["off", "cutout", "blend"];
 
   const renderer = (() => {
     let canvas = null;
@@ -1903,9 +1412,6 @@
     let depthProgram = null;
     let depthAt = null;
     let at = null;
-    // The main program as it is, and with shadows and occlusion found by
-    // rays for the enhanced renderer, when the GPU can link it
-    let variants = null;
     // The lights' shadow maps, tiles of one atlas read through two samplers,
     // one comparing for the shadow and one as it is to find what casts it;
     // the depth drawn for ambient occlusion; the textures bound in their
@@ -1913,7 +1419,6 @@
     // programs
     let atlas = null;
     let samplers = null;
-    let prepass = null;
     let blank = null;
     let post = null;
     let empty = null;
@@ -1954,50 +1459,31 @@
         return [made, locations];
       };
       const main = link(FRAGMENT);
-      const rays = main && link(FRAGMENT.replace("#version 300 es", "#version 300 es\n#define TRACED"));
       const depth = link(DEPTH_FRAGMENT);
       const down = link(DOWN_FRAGMENT, POST_VERTEX);
       const up = link(UP_FRAGMENT, POST_VERTEX);
       const composite = link(COMPOSITE_FRAGMENT, POST_VERTEX);
       const normal = link(NORMAL_FRAGMENT);
       const edge = link(EDGE_FRAGMENT, POST_VERTEX);
-      // The ray tracer's, which a GPU without float targets or with too few
-      // texture units can do without
-      const trace = gl.getExtension("EXT_color_buffer_float") ? link(TRACE_FRAGMENT, POST_VERTEX) : null;
-      const settle = trace && link(SETTLE_FRAGMENT, POST_VERTEX);
       if (!main || !depth || !down || !up || !composite || !normal || !edge) {
         gl = null;
         return false;
       }
-      variants = { plain: main, traced: rays };
+      [program, at] = main;
       [depthProgram, depthAt] = depth;
-      post = { down, up, composite, normal, edge, trace: trace && settle ? trace : null, settle };
-      if (post.trace) {
-        gl.useProgram(trace[0]);
-        [["tris", 7], ["norms", 8], ["coords", 9], ["nodes", 10], ["mats", 11], ["maps", 12], ["previous", 13]].forEach(([name, unit]) => gl.uniform1i(trace[1][name], unit));
-      }
-      sums.clear();
+      post = { down, up, composite, normal, edge };
       atlas = null;
-      prepass = null;
-      target = null;
-      output = null;
-      levels = [];
+      frames.clear();
       gl.activeTexture(gl.TEXTURE0);
       // Samplers of different kinds can't share a unit, so each has its own:
       // 0 the model's texture, 1 and 2 the shadow atlas, 3 the camera's depth
-      for ([program, at] of [rays, main].filter(Boolean)) {
-        gl.useProgram(program);
-        gl.uniform1i(at.map, 0);
-        gl.uniform1i(at.shadowAtlas, 1);
-        gl.uniform1i(at.shadowDepth, 2);
-        gl.uniform1i(at.depthMap, 3);
-        gl.uniform1i(at.insideMap, 5);
-        gl.uniform1i(at.backDepth, 6);
-        gl.uniform1i(at.traceTris, 7);
-        gl.uniform1i(at.traceNodes, 10);
-        gl.uniform1i(at.traceMats, 11);
-        gl.uniform3fv(at.kernel, KERNEL);
-      }
+      gl.useProgram(program);
+      gl.uniform1i(at.map, 0);
+      gl.uniform1i(at.shadowAtlas, 1);
+      gl.uniform1i(at.shadowDepth, 2);
+      gl.uniform1i(at.depthMap, 3);
+      gl.uniform1i(at.insideMap, 5);
+      gl.uniform1i(at.backDepth, 6);
       const sampler = (filter, compare) => {
         const made = gl.createSampler();
         gl.samplerParameteri(made, gl.TEXTURE_MIN_FILTER, filter);
@@ -2219,7 +1705,6 @@
       }
       for (const texture of entry.textures) gl.deleteTexture(texture);
       for (const texture of entry.picked?.values() ?? []) gl.deleteTexture(texture);
-      forgetTraced(scene);
       gpu.delete(scene);
       uploaded.delete(scene);
     };
@@ -2228,9 +1713,10 @@
     // texture, glowed and averaged down on the GPU, and read back, as some
     // GPUs give the page's canvas no alpha and its empty pixels come out
     // black
-    let target = null;
-    let output = null;
-    let levels = [];
+    // What a size of image is drawn in, the last few sizes kept: the
+    // preview and the canvas are drawn turn about while something moves,
+    // and making them again each time is slow and can leave a frame blank
+    const frames = new Map();
     const colorTarget = (width, height, format = gl.RGBA8) => {
       gl.activeTexture(gl.TEXTURE0);
       const texture = gl.createTexture();
@@ -2251,24 +1737,30 @@
       gl.deleteTexture(each.texture);
       gl.deleteFramebuffer(each.framebuffer);
     };
-    const dropTarget = () => {
-      if (target?.gl === gl) {
-        for (const buffer of [target.color, target.depth]) gl.deleteRenderbuffer(buffer);
-        gl.deleteFramebuffer(target.drawn);
-        freeColorTarget(target.scene);
-        freeColorTarget(target.lit);
-        if (target.normals) {
-          freeColorTarget(target.normals);
-          gl.deleteRenderbuffer(target.normals.depth);
-        }
+    const freeFrame = (frame) => {
+      if (frame.gl !== gl) return;
+      for (const buffer of [frame.color, frame.depth]) gl.deleteRenderbuffer(buffer);
+      gl.deleteFramebuffer(frame.drawn);
+      for (const each of [frame.scene, frame.lit, frame.output, frame.inside?.color, ...frame.levels]) freeColorTarget(each);
+      if (frame.normals) {
+        freeColorTarget(frame.normals);
+        gl.deleteRenderbuffer(frame.normals.depth);
       }
-      target = null;
-      for (const level of levels) freeColorTarget(level);
-      levels = [];
+      if (frame.inside) gl.deleteTexture(frame.inside.depth);
+      freeDepthTarget(frame.prepass);
+    };
+    const dropTarget = (frame) => {
+      frames.delete(`${frame.width}x${frame.height}`);
+      freeFrame(frame);
     };
     const targetFor = (width, height) => {
-      if (target?.gl === gl && target.width === width && target.height === height) return target;
-      dropTarget();
+      const key = `${width}x${height}`;
+      const kept = frames.get(key);
+      if (kept?.gl === gl) {
+        frames.delete(key);
+        frames.set(key, kept);
+        return kept;
+      }
       const samples = Math.min(4, gl.getParameter(gl.MAX_SAMPLES));
       const storage = (format) => {
         const buffer = gl.createRenderbuffer();
@@ -2282,17 +1774,19 @@
       gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, color);
       gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      target = { gl, width, height, color, depth, drawn, scene: colorTarget(width, height) };
-      return target;
+      const frame = { gl, width, height, color, depth, drawn, scene: colorTarget(width, height), levels: [] };
+      frames.set(key, frame);
+      while (frames.size > 4) {
+        const [oldest, dropped] = frames.entries().next().value;
+        frames.delete(oldest);
+        freeFrame(dropped);
+      }
+      return frame;
     };
     // Glass's far side: its color, and its depth as a texture to read
-    let insideTarget = null;
-    const insideFor = (width, height) => {
-      if (insideTarget?.gl === gl && insideTarget.width === width && insideTarget.height === height) return insideTarget;
-      if (insideTarget?.gl === gl) {
-        freeColorTarget(insideTarget.color);
-        gl.deleteTexture(insideTarget.depth);
-      }
+    const insideOf = (frame) => {
+      if (frame.inside) return frame.inside;
+      const { width, height } = frame;
       const color = colorTarget(width, height);
       const depth = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D, depth);
@@ -2301,20 +1795,22 @@
       gl.bindFramebuffer(gl.FRAMEBUFFER, color.framebuffer);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, depth, 0);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      insideTarget = { gl, width, height, color, depth };
-      return insideTarget;
+      frame.inside = { color, depth };
+      return frame.inside;
     };
-    const outputFor = (width, height) => {
-      if (output?.gl === gl && output.width === width && output.height === height) return output;
-      freeColorTarget(output);
-      output = colorTarget(width, height);
-      return output;
+    // The image read back, at its own size when it's drawn larger
+    const outputOf = (frame, width, height) => {
+      if (frame.output?.width === width && frame.output.height === height) return frame.output;
+      freeColorTarget(frame.output);
+      frame.output = colorTarget(width, height);
+      return frame.output;
     };
 
     // The glow: what's bright, halved again and again, then each level
     // spread and added back up into the largest, so it reaches as far as
     // the smallest. Returns the texture, or null without
-    const drawGlow = (scene, count) => {
+    const drawGlow = (frame, scene, count) => {
+      let levels = frame.levels;
       const sizes = [];
       let [w, h] = [scene.width, scene.height];
       while (sizes.length < count && w > 2 && h > 2) {
@@ -2324,7 +1820,7 @@
       if (!sizes.length) return null;
       if (levels.length !== sizes.length || levels.some((level, i) => level.width !== sizes[i][0] || level.height !== sizes[i][1])) {
         for (const level of levels) freeColorTarget(level);
-        levels = sizes.map(([width, height]) => colorTarget(width, height));
+        levels = frame.levels = sizes.map(([width, height]) => colorTarget(width, height));
       }
       gl.disable(gl.DEPTH_TEST);
       gl.disable(gl.CULL_FACE);
@@ -2375,395 +1871,17 @@
     };
 
 
-    // ---------- Ray tracing ----------
-
-    // The model's triangles in the model's space, sized to fit a sphere of
-    // 1, sorted into a tree of boxes, each split where the two halves'
-    // surface areas cost least to search (binned SAH)
-    const treeOf = (scene) => {
-      const looks = [];
-      const lookIndex = new Map();
-      let total = 0;
-      for (const { indices } of scene.meshes) total += indices.length / 3;
-      const corners = new Float32Array(total * 9);
-      const normals = new Float32Array(total * 9);
-      const coords = new Float32Array(total * 6);
-      const material = new Float32Array(total);
-      const [cx, cy, cz] = scene.center;
-      const r = scene.radius || 1;
-      let t = 0;
-      for (const { positions, normals: vertexNormals, uvs, projected, indices, material: look } of scene.meshes) {
-        if (!lookIndex.has(look)) {
-          lookIndex.set(look, looks.length);
-          looks.push({ look, uvs: !!uvs && !projected });
-        }
-        const id = lookIndex.get(look);
-        for (let k = 0; k < indices.length; k += 3, t++) {
-          for (let c = 0; c < 3; c++) {
-            const i = indices[k + c];
-            corners.set([(positions[i * 3] - cx) / r, (positions[i * 3 + 1] - cy) / r, (positions[i * 3 + 2] - cz) / r], t * 9 + c * 3);
-            normals.set([vertexNormals[i * 3], vertexNormals[i * 3 + 1], vertexNormals[i * 3 + 2]], t * 9 + c * 3);
-            if (uvs) coords.set([uvs[i * 2], uvs[i * 2 + 1]], t * 6 + c * 2);
-          }
-          material[t] = id;
-        }
-      }
-      const order = new Uint32Array(total);
-      for (let i = 0; i < total; i++) order[i] = i;
-      const middle = new Float32Array(total * 3);
-      const low = new Float32Array(total * 3);
-      const high = new Float32Array(total * 3);
-      for (let i = 0; i < total; i++) {
-        for (let axis = 0; axis < 3; axis++) {
-          const [a, b, c] = [corners[i * 9 + axis], corners[i * 9 + 3 + axis], corners[i * 9 + 6 + axis]];
-          low[i * 3 + axis] = Math.min(a, b, c);
-          high[i * 3 + axis] = Math.max(a, b, c);
-          middle[i * 3 + axis] = (a + b + c) / 3;
-        }
-      }
-      const nodes = [];
-      const BINS = 12;
-      const area = (box) => {
-        const [x, y, z] = [box[3] - box[0], box[4] - box[1], box[5] - box[2]];
-        return x < 0 ? 0 : x * y + y * z + z * x;
-      };
-      const boundsOf = (from, to) => {
-        const box = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
-        for (let k = from; k < to; k++) {
-          const i = order[k];
-          for (let axis = 0; axis < 3; axis++) {
-            box[axis] = Math.min(box[axis], low[i * 3 + axis]);
-            box[axis + 3] = Math.max(box[axis + 3], high[i * 3 + axis]);
-          }
-        }
-        return box;
-      };
-      const work = [[0, 0, total]];
-      nodes.push(null);
-      while (work.length) {
-        const [index, from, to] = work.pop();
-        const box = boundsOf(from, to);
-        const count = to - from;
-        let split = -1;
-        if (count > 4) {
-          // The cheapest of a few planes across each axis
-          let best = count * area(box);
-          let bestAxis = -1;
-          let bestAt = 0;
-          for (let axis = 0; axis < 3; axis++) {
-            let [lo, hi] = [Infinity, -Infinity];
-            for (let k = from; k < to; k++) {
-              const value = middle[order[k] * 3 + axis];
-              lo = Math.min(lo, value);
-              hi = Math.max(hi, value);
-            }
-            if (hi - lo < 1e-9) continue;
-            const bins = Array.from({ length: BINS }, () => ({ count: 0, box: [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity] }));
-            for (let k = from; k < to; k++) {
-              const i = order[k];
-              const bin = bins[Math.min(BINS - 1, Math.floor(((middle[i * 3 + axis] - lo) / (hi - lo)) * BINS))];
-              bin.count++;
-              for (let a = 0; a < 3; a++) {
-                bin.box[a] = Math.min(bin.box[a], low[i * 3 + a]);
-                bin.box[a + 3] = Math.max(bin.box[a + 3], high[i * 3 + a]);
-              }
-            }
-            for (let cut = 1; cut < BINS; cut++) {
-              const sides = [[0, cut], [cut, BINS]].map(([a, b]) => {
-                const merged = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
-                let n = 0;
-                for (let k = a; k < b; k++) {
-                  n += bins[k].count;
-                  for (let e = 0; e < 3; e++) {
-                    merged[e] = Math.min(merged[e], bins[k].box[e]);
-                    merged[e + 3] = Math.max(merged[e + 3], bins[k].box[e + 3]);
-                  }
-                }
-                return n * area(merged);
-              });
-              const cost = 0.5 * count * area(box) + sides[0] + sides[1];
-              if (cost < best) {
-                best = cost;
-                bestAxis = axis;
-                bestAt = lo + ((hi - lo) * cut) / BINS;
-              }
-            }
-          }
-          if (bestAxis >= 0) {
-            let a = from;
-            let b = to - 1;
-            while (a <= b) {
-              if (middle[order[a] * 3 + bestAxis] < bestAt) a++;
-              else {
-                [order[a], order[b]] = [order[b], order[a]];
-                b--;
-              }
-            }
-            if (a > from && a < to) split = a;
-          }
-          // Too many alike to split by area: halved instead
-          if (split < 0 && count > 16) split = from + (count >> 1);
-        }
-        if (split < 0) {
-          nodes[index] = { box, first: from, count };
-          continue;
-        }
-        const left = nodes.length;
-        nodes.push(null, null);
-        nodes[index] = { box, first: left, count: 0 };
-        work.push([left, from, split], [left + 1, split, to]);
-      }
-      const texels = (count) => new Float32Array(TRACE_WIDTH * Math.max(1, Math.ceil(count / TRACE_WIDTH)) * 4);
-      const nodeData = texels(nodes.length * 2);
-      nodes.forEach(({ box, first, count }, i) => {
-        nodeData.set([box[0], box[1], box[2], first, box[3], box[4], box[5], count], i * 8);
-      });
-      const triData = texels(total * 3);
-      const normalData = texels(total * 3);
-      const coordData = texels(total * 2);
-      for (let k = 0; k < total; k++) {
-        const i = order[k];
-        for (let c = 0; c < 3; c++) {
-          triData.set([corners[i * 9 + c * 3], corners[i * 9 + c * 3 + 1], corners[i * 9 + c * 3 + 2], material[i]], (k * 3 + c) * 4);
-          normalData.set([normals[i * 9 + c * 3], normals[i * 9 + c * 3 + 1], normals[i * 9 + c * 3 + 2], 0], (k * 3 + c) * 4);
-        }
-        coordData.set([coords[i * 6], coords[i * 6 + 1], coords[i * 6 + 2], coords[i * 6 + 3], coords[i * 6 + 4], coords[i * 6 + 5], 0, 0], k * 8);
-      }
-      return { looks, triData, normalData, coordData, nodeData };
-    };
-
-    const floatTexture = (data) => {
-      const texture = gl.createTexture();
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, texture);
-      const height = data.length / 4 / TRACE_WIDTH;
-      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, TRACE_WIDTH, height);
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, TRACE_WIDTH, height, gl.RGBA, gl.FLOAT, data);
-      for (const [key, value] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST]]) gl.texParameteri(gl.TEXTURE_2D, key, value);
-      return texture;
-    };
-    // The scene's tree and triangles on the GPU, made once a model, and
-    // its materials and textures, made again when the textures picked for
-    // it change
-    const traced = new WeakMap();
-    const MAP_SIZE = 1024;
-    const traceDataOf = (scene) => {
-      let entry = traced.get(scene);
-      if (!entry || entry.gl !== gl) {
-        const tree = treeOf(scene);
-        entry = {
-          gl,
-          looks: tree.looks,
-          tris: floatTexture(tree.triData),
-          norms: floatTexture(tree.normalData),
-          coords: floatTexture(tree.coordData),
-          nodes: floatTexture(tree.nodeData),
-          mats: null,
-          maps: null,
-          sources: "",
-        };
-        traced.set(scene, entry);
-      }
-      // Each material's texture, as picked or its own, a layer each
-      const images = entry.looks.map(({ look, uvs }) => (uvs ? (scene.picked.get(look.name) ?? scene.picked.get("*"))?.bitmap ?? look.texture ?? null : null));
-      const layers = [...new Set(images.filter(Boolean))];
-      for (const image of layers) image.__ligmaSwatch ??= Math.random();
-      const sources = layers.map((image) => image.__ligmaSwatch).join();
-      if (!entry.mats || entry.sources !== sources) {
-        if (entry.mats) gl.deleteTexture(entry.mats);
-        if (entry.maps) gl.deleteTexture(entry.maps);
-        const data = new Float32Array(TRACE_WIDTH * 4);
-        entry.looks.forEach(({ look }, i) => {
-          const chosen = images[i] && images[i] !== look.texture;
-          const color = chosen ? [1, 1, 1] : look.color.slice(0, 3);
-          data.set([...color, look.color[3], look.metal, look.rough, look.emissive[0], look.emissive[1], look.emissive[2], images[i] ? layers.indexOf(images[i]) : -1, 0, 0], i * 12);
-        });
-        entry.mats = floatTexture(data);
-        gl.activeTexture(gl.TEXTURE0);
-        entry.maps = gl.createTexture();
-        gl.bindTexture(gl.TEXTURE_2D_ARRAY, entry.maps);
-        const side = layers.length ? MAP_SIZE : 1;
-        gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.RGBA8, side, side, Math.max(1, layers.length));
-        const canvas = typeof OffscreenCanvas === "function" ? new OffscreenCanvas(side, side) : Object.assign(document.createElement("canvas"), { width: side, height: side });
-        const context = canvas.getContext("2d", { willReadFrequently: true });
-        layers.forEach((image, i) => {
-          context.clearRect(0, 0, side, side);
-          context.drawImage(image, 0, 0, side, side);
-          gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, i, side, side, 1, gl.RGBA, gl.UNSIGNED_BYTE, context.getImageData(0, 0, side, side));
-        });
-        gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-        entry.sources = sources;
-      }
-      return entry;
-    };
-    const forgetTraced = (scene) => {
-      const entry = traced.get(scene);
-      if (!entry || entry.gl !== gl) return;
-      for (const texture of [entry.tris, entry.norms, entry.coords, entry.nodes, entry.mats, entry.maps]) gl.deleteTexture(texture);
-      traced.delete(scene);
-    };
-
-    // The samples added up so far, by the image's size, kept while what's
-    // drawn stays the same, so each call adds to them
-    const sums = new Map();
-    const sumFor = (width, height) => {
-      const key = `${width}x${height}`;
-      let sum = sums.get(key);
-      if (sum?.gl === gl) {
-        sums.delete(key);
-        sums.set(key, sum);
-        return sum;
-      }
-      const make = () => {
-        const texture = gl.createTexture();
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, texture);
-        gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, width, height);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-        const framebuffer = gl.createFramebuffer();
-        gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
-        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
-        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-        return { texture, framebuffer };
-      };
-      sum = { gl, width, height, buffers: [make(), make()], count: 0, key: "" };
-      sums.set(key, sum);
-      // The few last used are kept: the preview's, the canvas's and the
-      // image's
-      while (sums.size > 3) {
-        const [oldest, dropped] = sums.entries().next().value;
-        sums.delete(oldest);
-        if (dropped.gl === gl) for (const { texture, framebuffer } of dropped.buffers) {
-          gl.deleteTexture(texture);
-          gl.deleteFramebuffer(framebuffer);
-        }
-      }
-      return sum;
-    };
-    const traceable = () => !!gl?.getExtension("EXT_color_buffer_float") && !!post?.trace;
-
-    // Adds `samples` samples a pixel to the image of `scene` as `settings`
-    // say, starting over when anything drawn has changed, and settles the
-    // result into `into`. Returns how many it has
-    const tracePixels = (scene, settings, width, height, samples, view, into, reset = false) => {
-      const data = traceDataOf(scene);
-      const sum = sumFor(width, height);
-      const { turn3, size, distance, fov, aspect } = view;
-      const { hash, size: kept, ...drawn } = settings;
-      const key = JSON.stringify([data.sources, drawn, width, height]);
-      if (sum.key !== key || sum.scene !== scene || reset) {
-        sum.key = key;
-        sum.scene = scene;
-        sum.count = 0;
-      }
-      const [program, at] = post.trace;
-      gl.useProgram(program);
-      gl.disable(gl.DEPTH_TEST);
-      gl.disable(gl.BLEND);
-      gl.disable(gl.CULL_FACE);
-      // The model's space: the camera and lights turned back by the model's
-      // turn, and sized down by its scale
-      const back = (v) => [turn3[0] * v[0] + turn3[1] * v[1] + turn3[2] * v[2], turn3[3] * v[0] + turn3[4] * v[1] + turn3[5] * v[2], turn3[6] * v[0] + turn3[7] * v[1] + turn3[8] * v[2]];
-      const camOrigin = back([0, 0, distance]).map((value) => value / size);
-      const camTurn = new Float32Array([turn3[0], turn3[3], turn3[6], turn3[1], turn3[4], turn3[7], turn3[2], turn3[5], turn3[8]]);
-      const lights = (settings.lights ?? []).filter((light) => light.on !== false).slice(0, MAX_LIGHTS);
-      const types = new Int32Array(MAX_LIGHTS);
-      const places = new Float32Array(MAX_LIGHTS * 3);
-      const colors = new Float32Array(MAX_LIGHTS * 3);
-      const reaches = new Float32Array(MAX_LIGHTS);
-      lights.forEach((light, i) => {
-        colors.set(hexToLinear(light.color).map((value) => (value * light.intensity) / 100), i * 3);
-        const lightSize = clamp(light.size, 0, 100) / 100;
-        if (light.type === "point") {
-          types[i] = 1;
-          places.set(back(light.position).map((value) => value / size), i * 3);
-          reaches[i] = 0.04 + lightSize * 0.5;
-        } else {
-          places.set(back(sunDirection(light)), i * 3);
-          reaches[i] = Math.cos(0.02 + lightSize * 0.35);
-        }
-      });
-      const unit = (index, target, texture) => {
-        gl.activeTexture(gl.TEXTURE0 + index);
-        gl.bindTexture(target, texture);
-      };
-      unit(7, gl.TEXTURE_2D, data.tris);
-      unit(8, gl.TEXTURE_2D, data.norms);
-      unit(9, gl.TEXTURE_2D, data.coords);
-      unit(10, gl.TEXTURE_2D, data.nodes);
-      unit(11, gl.TEXTURE_2D, data.mats);
-      unit(12, gl.TEXTURE_2D_ARRAY, data.maps);
-      gl.uniform2f(at.frame, width, height);
-      gl.uniform3fv(at.camOrigin, camOrigin);
-      gl.uniformMatrix3fv(at.camTurn, false, camTurn);
-      gl.uniform1f(at.tanHalf, Math.tan(fov / 2));
-      gl.uniform1f(at.aspect, aspect);
-      gl.uniform1f(at.scale, size);
-      gl.uniform1i(at.lightCount, lights.length);
-      gl.uniform1iv(at.lightType, types);
-      gl.uniform3fv(at.lightAt, places);
-      gl.uniform3fv(at.lightColor, colors);
-      gl.uniform1fv(at.lightReach, reaches);
-      gl.uniform3fv(at.upDir, back([0, 1, 0]));
-      gl.uniform3fv(at.ambientColor, hexToLinear(settings.ambientColor).map((value) => (value * settings.ambient) / 100));
-      gl.uniform3fv(at.envDir, back(sunDirection({ azimuth: settings.envAzimuth ?? 160, elevation: settings.envElevation ?? 20 })));
-      gl.uniform3fv(at.envColor, hexToLinear(settings.envColor ?? "#ffffff").map((value) => (value * clamp(settings.env ?? 0, 0, 400)) / 100));
-      gl.uniform1f(at.envEdge, Math.cos(((10 + (clamp(settings.envSize ?? 50, 0, 100) / 100) * 160) * Math.PI) / 180));
-      gl.uniform1f(at.envSoft, 0.02 + (clamp(settings.envSoftness ?? 40, 0, 100) / 100) * 0.5);
-      gl.uniform1f(at.glass, clamp(settings.glass ?? 0, 0, 100) / 100);
-      gl.uniform1f(at.ior, 1 + (clamp(settings.refraction ?? DEFAULTS.refraction, 0, 100) / 100) * 1.1);
-      gl.uniform1f(at.glassRough, (clamp(settings.frost ?? DEFAULTS.frost, 0, 100) / 100) ** 2 * 0.45);
-      gl.uniform1f(at.density, clamp(settings.glassDensity ?? DEFAULTS.glassDensity, 0, 100) / 100);
-      gl.uniform1f(at.specular, settings.specular / 100);
-      gl.uniform1f(at.shininess, settings.shininess / 100);
-      gl.uniform1f(at.metalness, clamp(settings.metalness ?? 0, 0, 100) / 100);
-      gl.uniform1i(at.bounces, 10);
-      gl.bindVertexArray(empty);
-      gl.viewport(0, 0, width, height);
-      for (let k = 0; k < samples; k++) {
-        const [from, to] = sum.count % 2 ? sum.buffers : [sum.buffers[1], sum.buffers[0]];
-        gl.bindFramebuffer(gl.FRAMEBUFFER, to.framebuffer);
-        unit(13, gl.TEXTURE_2D, from.texture);
-        gl.uniform1f(at.sampleIndex, sum.count);
-        gl.drawArrays(gl.TRIANGLES, 0, 3);
-        sum.count++;
-      }
-      if (!into) {
-        gl.bindVertexArray(null);
-        gl.activeTexture(gl.TEXTURE0);
-        return sum.count;
-      }
-      // Settled into the drawn image's place
-      const latest = sum.count % 2 ? sum.buffers[0] : sum.buffers[1];
-      const [settle, settleAt] = post.settle;
-      gl.useProgram(settle);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, into.framebuffer);
-      unit(13, gl.TEXTURE_2D, latest.texture);
-      gl.uniform1i(settleAt.traced, 13);
-      gl.uniform1f(settleAt.spread, 0.6 / Math.sqrt(sum.count));
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
-      gl.bindVertexArray(null);
-      gl.activeTexture(gl.TEXTURE0);
-      return sum.count;
-    };
-
     // Draws `scene` as `settings` say, `width` by `height` pixels, and
     // returns the pixels as ImageData, or null without WebGL 2
     // `supersample` draws it that many times larger and scales it down,
     // for the image the layer keeps: bevels thinner than a pixel come out
     // as faint lines rather than broken dashes
-    // `options.samples`, how many samples a pixel the ray tracer adds this
-    // time; `options.onlyTrace` adds them without making the image
+    // `options.quick`, drawn quicker while something's moving
     const draw = (scene, settings, width, height, supersample = 1, options = {}) => {
       if (!start()) return null;
       width = Math.max(1, Math.round(width));
       height = Math.max(1, Math.round(height));
-      const raytraced = settings.quality === "raytraced" && traceable();
       const limit = Math.min(8192, gl.getParameter(gl.MAX_RENDERBUFFER_SIZE), gl.getParameter(gl.MAX_TEXTURE_SIZE));
-      // Traced samples land anywhere in a pixel, so it's never drawn larger
-      if (raytraced) supersample = 1;
       let factor = Math.max(1, Math.min(supersample, 4, Math.floor(limit / Math.max(width, height))));
       let frame = targetFor(width * factor, height * factor);
       gl.bindFramebuffer(gl.FRAMEBUFFER, frame.drawn);
@@ -2790,19 +1908,9 @@
       const clipFar = distance + size * 1.2 + 1;
       const projection = perspective(fov, aspect, clipNear, clipFar);
       const turn3 = new Float32Array([turn[0], turn[1], turn[2], turn[4], turn[5], turn[6], turn[8], turn[9], turn[10]]);
-      const view = { turn3, size, distance, fov, aspect };
-      if (raytraced && options.onlyTrace) {
-        tracePixels(scene, settings, width, height, options.samples ?? 1, view, null, options.reset);
-        return null;
-      }
       const entry = upload(scene);
       const { parts } = entry;
       const enhanced = settings.quality === "enhanced";
-      const rays = enhanced && !!variants.traced;
-      [program, at] = rays ? variants.traced : variants.plain;
-      let samples = 0;
-      if (raytraced) samples = tracePixels(scene, settings, width, height, options.samples ?? 1, view, frame.scene, options.reset);
-      else {
 
       // The lights, in view space. The model's middle is `distance` in
       // front of the camera; points are placed from it, in model sizes
@@ -2816,7 +1924,6 @@
       const tiles = new Float32Array(MAX_LIGHTS * 4);
       const clips = new Float32Array(MAX_LIGHTS * 4);
       const biases = new Float32Array(MAX_LIGHTS);
-      const spreads = new Float32Array(MAX_LIGHTS);
       const reach = size * 1.05;
       const soft = clamp(settings.softness ?? DEFAULTS.softness, 0, 100) / 100;
       // Each light's view for its shadow map, set out before drawing any
@@ -2830,9 +1937,7 @@
           const at3 = [middle[0] + light.position[0], middle[1] + light.position[1], middle[2] + light.position[2]];
           vectors.set([...at3, 1], i * 4);
           const far = Math.hypot(...light.position);
-          // How wide the bulb is, in the model's sizes, for rays
-          spreads[i] = 0.03 + lightSize * 0.5 + soft * 0.2;
-          if (enhanced && !rays && far > reach * 1.02) {
+          if (enhanced && far > reach * 1.02) {
             const spread = Math.min(2.9, 2 * Math.asin(Math.min(1, reach / far)) * 1.15);
             const [lightNear, lightFar] = [Math.max(0.01, far - reach * 1.1), far + reach * 1.1];
             // How wide the bulb is, in model sizes
@@ -2844,8 +1949,7 @@
           const direction = sunDirection(light);
           vectors.set([...direction, 0], i * 4);
           // How wide the sun looks, as the tangent of half its angle
-          spreads[i] = Math.tan(0.015 + lightSize * 0.35 + soft * 0.12);
-          if (enhanced && !rays) {
+          if (enhanced) {
             // How wide the sun looks, as the tangent of its angle
             const angle = 0.01 + lightSize * 0.35 + soft * 0.22;
             casts.push({ i, eye: middle.map((value, axis) => value + direction[axis] * reach * 3), projection: orthographic(reach, reach * 1.8, reach * 4.2), clip: [reach * 1.8, reach * 4.2, 0, angle / (2 * reach)], texel: 2 * reach });
@@ -2870,12 +1974,9 @@
         sheet.scene = scene;
       }
       // The depth the camera sees, for ambient occlusion
-      if (enhanced && !rays) {
-        if (!prepass || prepass.width !== inner || prepass.height !== innerHeight) {
-          freeDepthTarget(prepass);
-          prepass = depthTarget(inner, innerHeight, false);
-        }
-        drawDepth(parts, prepass, projection, model, distance, turn3);
+      if (enhanced) {
+        frame.prepass ??= depthTarget(inner, innerHeight, false);
+        drawDepth(parts, frame.prepass, projection, model, distance, turn3);
       }
       gl.useProgram(program);
       gl.uniformMatrix4fv(at.model, false, model);
@@ -2897,23 +1998,9 @@
         gl.bindTexture(gl.TEXTURE_2D, casts.length ? atlas.texture : blank.shadow);
       }
       gl.activeTexture(gl.TEXTURE3);
-      gl.bindTexture(gl.TEXTURE_2D, enhanced && !rays ? prepass.texture : blank.depth);
-      if (rays) {
-        const data = traceDataOf(scene);
-        for (const [unit, texture] of [[7, data.tris], [10, data.nodes], [11, data.mats]]) {
-          gl.activeTexture(gl.TEXTURE0 + unit);
-          gl.bindTexture(gl.TEXTURE_2D, texture);
-        }
-        gl.uniform1fv(at.lightSpread, spreads);
-        gl.uniform1f(at.traceScale, size);
-        // Fewer while something's moving, and when four pixels are
-        // averaged into one after, as they share out the noise
-        const [first, most, ao] = options.quick ? [2, 6, 4] : supersample > 1 ? [4, 12, 6] : [4, 16, 10];
-        gl.uniform1i(at.shadowFirst, first);
-        gl.uniform1i(at.shadowMost, most);
-        gl.uniform1i(at.aoRays, ao);
-      }
+      gl.bindTexture(gl.TEXTURE_2D, enhanced ? frame.prepass.texture : blank.depth);
       gl.uniform1i(at.enhanced, enhanced ? 1 : 0);
+      gl.uniform1i(at.quick, options.quick ? 1 : 0);
       gl.uniform2f(at.screenSize, inner, innerHeight);
       gl.uniform2f(at.clip, clipNear, clipFar);
       gl.uniform1f(at.aoRadius, size * 0.14);
@@ -3004,7 +2091,7 @@
       bindInside(null);
       let inside = null;
       if (glass > 0) {
-        inside = insideFor(inner, innerHeight);
+        inside = insideOf(frame);
         gl.bindFramebuffer(gl.FRAMEBUFFER, inside.color.framebuffer);
         gl.viewport(0, 0, inner, innerHeight);
         gl.clearColor(0, 0, 0, 0);
@@ -3028,7 +2115,6 @@
       gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, frame.scene.framebuffer);
       gl.blitFramebuffer(0, 0, inner, innerHeight, 0, 0, inner, innerHeight, gl.COLOR_BUFFER_BIT, gl.NEAREST);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      }
       // The edge light, from the model's normals drawn again plainly, its
       // lines as wide at any size the image's made
       let lit = frame.scene;
@@ -3088,10 +2174,10 @@
       if (strength > 0) {
         const radius = (0.01 + (clamp(settings.glowSize ?? DEFAULTS.glowSize, 0, 100) / 100) * 0.12) * Math.min(inner, innerHeight);
         steps = clamp(Math.round(Math.log2(Math.max(2, radius))), 1, 9);
-        bloom = drawGlow(lit, steps);
-        steps = levels.length;
+        bloom = drawGlow(frame, lit, steps);
+        steps = frame.levels.length;
       }
-      const out = outputFor(width, height);
+      const out = outputOf(frame, width, height);
       gl.bindFramebuffer(gl.FRAMEBUFFER, out.framebuffer);
       gl.viewport(0, 0, width, height);
       gl.disable(gl.DEPTH_TEST);
@@ -3112,31 +2198,12 @@
       gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       // A supersampled one isn't kept: it's large
-      if (factor > 1) {
-        dropTarget();
-        freeDepthTarget(prepass);
-        prepass = null;
-        freeColorTarget(output);
-        output = null;
-      }
-      const image = new ImageData(pixels, width, height);
-      image.samples = samples;
-      return image;
+      if (factor > 1) dropTarget(frame);
+      return new ImageData(pixels, width, height);
     };
 
     const png = async (scene, settings, width, height) => {
-      let image;
-      if (settings.quality === "raytraced" && start() && traceable()) {
-        // A few samples at a time, letting the page carry on between
-        const total = clamp(Math.round(settings.samples ?? DEFAULTS.samples), 1, 4096);
-        let have = 0;
-        while (have < total - 4) {
-          draw(scene, settings, width, height, 1, { samples: 4, onlyTrace: true, reset: have === 0 });
-          have += 4;
-          await new Promise((done) => setTimeout(done, 0));
-        }
-        image = draw(scene, settings, width, height, 1, { samples: total - have, reset: have === 0 });
-      } else image = draw(scene, settings, width, height, 2);
+      const image = draw(scene, settings, width, height, 2);
       if (!image) return null;
       const surface = typeof OffscreenCanvas === "function" ? new OffscreenCanvas(image.width, image.height) : Object.assign(document.createElement("canvas"), { width: image.width, height: image.height });
       surface.getContext("2d").putImageData(image, 0, 0);
@@ -3365,15 +2432,8 @@
       label: "Renderer",
       choices: [
         { value: "standard", label: "Standard", title: "Quick to draw, lit without shadows" },
-        { value: "enhanced", label: "Enhanced", title: "Soft shadows from each light and shade in the creases, slower to draw" },
-        { value: "raytraced", label: "Ray traced", title: "Light followed through the model as Cycles does: real reflections, glass that bends light, soft shadows and light bouncing between parts. The preview clears up over a few seconds, and the image takes longer to make" },
+        { value: "enhanced", label: "Enhanced", title: "Soft shadows from each light, contact shadows where parts touch and shade in the creases, as Blender's Eevee draws them" },
       ],
-    },
-    {
-      key: "samples",
-      label: "Samples",
-      visible: (settings) => settings.quality === "raytraced",
-      choices: [64, 128, 256, 512].map((value) => ({ value, label: String(value), title: `${value} samples a pixel for the image: more is smoother and slower` })),
     },
     { key: "softness", label: "Softness", min: 0, max: 100, unit: "%", visible: (settings) => settings.quality === "enhanced", hint: "How soft the shadows are. They're sharpest where they meet what casts them, as real ones are" },
     {
@@ -3562,10 +2622,13 @@
       current.settings.fitScale = settings.fitScale;
       const fills = Array.isArray(node.fills) ? node.fills.map((paint) => ({ ...paint })) : [];
       const index = paintIndex(fills, current.hash);
+      // Still hidden while it's being changed again, so the image doesn't
+      // flash up under the model drawn over it
+      const busy = current.dirty || current.dragging;
       if (index < 0) fills.push({ type: "IMAGE", imageHash: hash, scaleMode: "FILL" });
-      else fills[index] = { ...fills[index], imageHash: hash, visible: true };
+      else fills[index] = { ...fills[index], imageHash: hash, visible: !busy };
       node.fills = fills;
-      current.hidden = false;
+      current.hidden = busy;
       delete settings.hash;
       delete settings.size;
       node.setSharedPluginData(PLUGIN, SETTINGS, JSON.stringify({ ...settings, hash, size: [width, height] }));
@@ -3624,19 +2687,15 @@
       const [boxWidth, boxHeight] = [node.width * grow, node.height * grow];
       const [ox, oy] = [(node.width - boxWidth) / 2, (node.height - boxHeight) / 2];
       const ratio = devicePixelRatio || 1;
-      // Traced, it's drawn smaller, as each sample costs far more, and
-      // Enhanced too while it's moving
+      // Smaller while it's moving, as it's drawn every frame
       const moving = quick(current);
-      const tracing = current.settings.quality === "raytraced" || (moving && current.settings.quality === "enhanced");
-      const scale = Math.min(1, (tracing ? 1024 : 2048) / Math.max(boxWidth * zoom * ratio, boxHeight * zoom * ratio));
+      const scale = Math.min(1, (moving ? 1024 : 2048) / Math.max(boxWidth * zoom * ratio, boxHeight * zoom * ratio));
       const [width, height] = [Math.max(1, Math.round(boxWidth * zoom * ratio * scale)), Math.max(1, Math.round(boxHeight * zoom * ratio * scale))];
-      const drawn = renderer.draw(current.scene, current.settings, width, height, 1, { samples: 2, quick: moving });
+      const drawn = renderer.draw(current.scene, current.settings, width, height, 1, { quick: moving });
       if (!drawn) return;
       if (picture.width !== width || picture.height !== height) Object.assign(picture, { width, height });
       const context = picture.getContext("2d");
       context.putImageData(drawn, 0, 0);
-      // Clearing up while it's left alone, until its image is made
-      if (drawn.samples && drawn.samples < OVERLAY_SAMPLES) overlay.frame = requestAnimationFrame(() => placeOverlay(current));
       if (current.dirty || current.dragging) hideImage(current);
       Object.assign(picture.style, {
         width: `${boxWidth * zoom}px`,
@@ -3678,9 +2737,6 @@
     );
   }
 
-  // How many samples a pixel the traced preview and canvas clear up to
-  const PREVIEW_SAMPLES = 384;
-  const OVERLAY_SAMPLES = 96;
   const drawPreview = () => {
     const current = edit;
     if (!current?.preview) return;
@@ -3697,9 +2753,10 @@
       if (current.mode === "lights") [width, height] = [width * LIGHTS_ZOOM, height * LIGHTS_ZOOM];
       const [pixelWidth, pixelHeight] = [Math.round(box.width * ratio), Math.round(box.height * ratio)];
       if (preview.width !== pixelWidth || preview.height !== pixelHeight) Object.assign(preview, { width: pixelWidth, height: pixelHeight });
-      const drawn = renderer.draw(current.scene, current.settings, width * ratio, height * ratio, 1, { samples: current.dragging ? 1 : 2, quick: quick(current) });
+      const drawn = renderer.draw(current.scene, current.settings, width * ratio, height * ratio, 1, { quick: quick(current) });
       const context = preview.getContext("2d");
-      context.clearRect(0, 0, pixelWidth, pixelHeight);
+      // Without a new picture, the last one stays rather than a blank
+      if (drawn) context.clearRect(0, 0, pixelWidth, pixelHeight);
       const [left, top] = [Math.round(((box.width - width) / 2) * ratio), Math.round(((box.height - height) / 2) * ratio)];
       if (drawn && current.mode === "lights") {
         // Greyed, as the model can't be moved here: the lights can
@@ -3717,8 +2774,6 @@
       placeLamp(current);
       drawGizmo(current);
       drawPresets(current);
-      // Traced, it clears up a few samples a frame while left alone
-      if (drawn?.samples && drawn.samples < PREVIEW_SAMPLES && current === edit) drawPreview();
     });
   };
 
@@ -4016,6 +3071,13 @@
       button.addEventListener("click", () => setMode(current, mode));
       current.modeButtons[mode] = button;
     }
+    modes.addEventListener("keydown", (event) => {
+      if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) return;
+      event.preventDefault();
+      const next = current.mode === "object" ? "lights" : "object";
+      setMode(current, next);
+      current.modeButtons[next].focus();
+    });
     // Larger, in the middle of the screen, for finer control over the
     // model and its lights
     const expand = stage.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "icon expand" }));
@@ -4106,6 +3168,26 @@
       { passive: false },
     );
     preview.addEventListener("dblclick", () => current.mode === "object" && change({ rx: DEFAULTS.rx, ry: DEFAULTS.ry, rz: DEFAULTS.rz }));
+    // And from the keyboard: the arrow keys turn it (Shift by more), + and
+    // - scale it and 0 resets its rotation
+    preview.tabIndex = 0;
+    preview.setAttribute("role", "img");
+    preview.setAttribute("aria-label", "Model preview. Arrow keys turn the model, Shift turns it further, plus and minus scale it, 0 resets its rotation");
+    preview.addEventListener("keydown", (event) => {
+      if (current.mode !== "object") return;
+      const by = event.shiftKey ? 15 : 5;
+      const s = current.settings;
+      const turns = { ArrowLeft: [0, -by], ArrowRight: [0, by], ArrowUp: [-by, 0], ArrowDown: [by, 0] };
+      if (turns[event.key]) {
+        const [dx, dy] = turns[event.key];
+        const now = multiply(rotation("z", s.rz), multiply(rotation("x", s.rx), rotation("y", s.ry)));
+        change(eulerOf(multiply(multiply(rotation("y", dy), rotation("x", dx)), now)));
+      } else if (event.key === "+" || event.key === "=") change({ scale: clamp(Math.round(s.scale * 1.1), 10, 400) });
+      else if (event.key === "-" || event.key === "_") change({ scale: clamp(Math.round(s.scale / 1.1), 10, 400) });
+      else if (event.key === "0") change({ rx: DEFAULTS.rx, ry: DEFAULTS.ry, rz: DEFAULTS.rz });
+      else return;
+      event.preventDefault();
+    });
 
     const scroller = panel.appendChild(document.createElement("div"));
     scroller.className = "controls";
@@ -4569,7 +3651,10 @@
   // shows the lights to pick, add and move instead
   const setMode = (current, mode) => {
     current.mode = mode;
-    for (const [each, button] of Object.entries(current.modeButtons ?? {})) button.setAttribute("aria-checked", String(each === mode));
+    for (const [each, button] of Object.entries(current.modeButtons ?? {})) {
+      button.setAttribute("aria-checked", String(each === mode));
+      button.tabIndex = each === mode ? 0 : -1;
+    }
     if (current.boxes) {
       current.boxes.object.hidden = mode !== "object";
       current.boxes.lights.hidden = mode !== "lights";
@@ -5093,7 +4178,10 @@
       background: repeating-conic-gradient(var(--color-bg-secondary, #383838) 0 25%, var(--color-bg, #2c2c2c) 0 50%) 0 0 / 12px 12px;
     }
     [${ROOT}="panel"] .preview:active { cursor: grabbing; }
-    [${ROOT}="panel"] .hint { padding: 0 16px 4px; color: var(--color-text-tertiary, #8a8a8a); }
+    [${ROOT}="panel"] .hint { padding: 0 16px 4px; color: var(--color-text-secondary, #b3b3b3); }
+    [${ROOT}="panel"] button:focus-visible { outline: 2px solid var(--color-border-selected, #0d99ff); outline-offset: -2px; }
+    [${ROOT}="panel"] .preview:focus-visible { outline: 2px solid var(--color-border-selected, #0d99ff); outline-offset: 2px; }
+    [${ROOT}="panel"] .gizmo .knob, [${ROOT}="panel"] .gizmo .grab, [${ROOT}="panel"] .gizmo .tip { touch-action: none; }
     [${ROOT}="panel"] .controls { overflow-x: hidden; overflow-y: auto; padding: 0 16px 8px; }
     [${ROOT}="panel"] .section { padding: 12px 0 4px; font-weight: 550; }
     [${ROOT}="panel"] .row { display: grid; grid-template-columns: 76px 1fr 48px 20px; align-items: center; gap: 6px; height: 28px; }
