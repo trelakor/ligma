@@ -1086,17 +1086,8 @@
       }
       return 1.0;
     }
-    // Physically based shading, as Eevee's: GGX highlights with Fresnel,
-    // and the surroundings reflected through Karis's fit of the split sum
-    float ggx(float nh, float a) {
-      float a2 = a * a;
-      float d = nh * nh * (a2 - 1.0) + 1.0;
-      return a2 / (3.14159265 * d * d);
-    }
-    float smith(float nl, float nv, float r) {
-      float k = (r + 1.0) * (r + 1.0) / 8.0;
-      return nl / (nl * (1.0 - k) + k) * nv / (nv * (1.0 - k) + k);
-    }
+    // How much of the surroundings a surface reflects, by its roughness
+    // and the angle it's seen at (Karis's fit of the split sum, as Eevee's)
     vec2 envBrdf(float r, float nv) {
       vec4 q = r * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
       float a = min(q.x * q.x, exp2(-9.28 * nv)) * q.x + q.y;
@@ -1105,21 +1096,18 @@
     // The light all round: the ambient color from above, darker from the
     // ground, so form reads even out of the lights
     vec3 sky(vec3 d) {
-      return ambientColor * mix(0.3, 1.2, d.y * 0.5 + 0.5);
+      return ambientColor * mix(0.45, 1.0, d.y * 0.5 + 0.5);
     }
-    // Bright light rolls off rather than clipping: the brightest channel
-    // eases toward white keeping its hue, so a strongly lit red stays red,
-    // and only far past white does it fade toward white, as film does
+    // Bright light rolls off into white rather than clipping flat, each
+    // channel on its own, so a strongly lit red stays red and highlights
+    // over it stay white; below 0.8 nothing changes
     vec3 tonemap(vec3 color) {
-      float peak = max(color.r, max(color.g, color.b));
-      if (peak <= 0.8) return color;
-      float top = 0.8 + 0.2 * (1.0 - exp(-(peak - 0.8) / 0.2));
-      color *= top / peak;
-      return mix(color, vec3(top), 1.0 - 1.0 / (0.04 * (peak - top) + 1.0));
+      vec3 over = max(color - 0.8, 0.0);
+      return min(color, 0.8) + 0.2 * (1.0 - exp(-over / 0.2));
     }
     // The sky's light is darker from below than the flat light it
     // replaced, so the whole is lifted a little to match
-    const float EXPOSURE = 1.15;
+    const float EXPOSURE = 1.1;
     void main() {
       vec4 albedo = base * vColor;
       float clear = 1.0;
@@ -1185,10 +1173,20 @@
         float diffuse = max((facing + wrap) / (1.0 + wrap), 0.0);
         float nl = max(facing, 0.0);
         vec3 h = normalize(l + v);
-        // A larger light makes a larger, softer highlight
-        float a = clamp(roughness * roughness + lightSize[i] * 0.3, 0.002, 1.0);
+        // The highlight's width as it's always been: Shininess narrows it
+        // on glossy materials more than on rough ones, and a larger light
+        // makes it larger and softer
+        float gm = 1.0 - mix(rough, 0.03, glass);
+        float power = mix(4.0, 512.0, shininess * gm * gm) / (1.0 + lightSize[i] * 24.0);
         vec3 fresnel = f0 + (1.0 - f0) * pow(1.0 - max(dot(v, h), 0.0), 5.0);
-        vec3 highlight = nl > 0.0 ? ggx(max(dot(n, h), 0.0), a) * smith(nl, nv, roughness) * fresnel / (4.0 * nv) * 3.14159265 : vec3(0.0);
+        // As bright at its peak as Specular says however wide Shininess
+        // makes it, as artists expect, with no long faint tail washing
+        // strong colors out, brightening a little at grazing angles rather
+        // than turning the edges white
+        // A large light spreads the same light wider, so it's dimmer
+        float peak = pow(max(dot(n, h), 0.0), power) / (1.0 + lightSize[i] * lightSize[i] * 12.0);
+        vec3 highlight = vec3(peak * smoothstep(0.0, 0.2, nl) * (0.15 + 0.85 * gm) * (1.0 + 1.5 * pow(1.0 - max(dot(v, h), 0.0), 5.0)));
+        highlight = mix(highlight, highlight * albedo.rgb, metal);
         float shade = 1.0;
         if (enhanced && facing + wrap > 0.0) {
           if (lightShadow[i] > 0.5) shade = shadowOf(i, ng, l);
@@ -1199,7 +1197,7 @@
         // casting a solid shadow
         vec3 c = lightCol[i] * falloff * (glass > 0.0 ? mix(passing, vec3(1.0), shade) : vec3(shade));
         lit += c * diffuse * (1.0 - fresnel * 0.5);
-        shine += c * highlight * specular * 2.5;
+        shine += c * highlight * specular;
         behind += lightCol[i] * falloff * max(-facing, 0.0);
       }
       float ao = enhanced && !insidePass ? occlusion(n) : 1.0;
@@ -1216,7 +1214,7 @@
       // Specular says: spread over a whole face it would wash strong colors
       // out, as the softbox and lights are what the eye picks out head on
       float gloss = (1.0 - roughness) * (1.0 - roughness) * pow(1.0 - nv, 2.0);
-      vec3 reflected = sky(r) * reflectance * occluded * gloss * specular * 2.5;
+      vec3 reflected = sky(r) * reflectance * occluded * gloss * 0.5 * min(specular * 2.5, 1.0);
       // The environment light: a bright stretch of the surroundings, as a
       // white backdrop behind the model or a softbox above it, seen in its
       // surface. Glossy surfaces reflect it most at grazing angles, so faces
