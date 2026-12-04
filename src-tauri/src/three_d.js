@@ -789,7 +789,7 @@
     elevation: Number.isFinite(value.elevation) ? clamp(value.elevation, -90, 90) : 35,
     position: Array.isArray(value.position) && value.position.length === 3 && value.position.every(Number.isFinite) ? value.position.map((each) => clamp(each, -20, 20)) : [...KEY_LIGHT.position],
   });
-  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fit: true, fitScale: 100, fov: 40, alpha: "cutout", lights: [KEY_LIGHT], ambient: 35, ambientColor: "#ffffff", rim: 0, rimWidth: 50, rimColor: "#ffffff", env: 20, envColor: "#ffffff", envAzimuth: -30, envElevation: 55, envSize: 50, envSoftness: 70, edge: 0, edgeWidth: 30, edgeColor: "#ffffff", glow: 0, glowSize: 40, quality: "standard", softness: 35, specular: 40, shininess: 50, highlights: "realistic", metalness: 0, glass: 0, frost: 60, glassDensity: 60, refraction: 40, textures: {}, resolution: 2 };
+  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fit: true, fitScale: 100, fov: 40, alpha: "cutout", lights: [KEY_LIGHT], ambient: 35, ambientColor: "#ffffff", rim: 0, rimWidth: 50, rimColor: "#ffffff", env: 20, envColor: "#ffffff", envAzimuth: -30, envElevation: 55, envSize: 50, envSoftness: 70, edge: 0, edgeWidth: 30, edgeColor: "#ffffff", glow: 0, glowSize: 40, quality: "standard", softness: 35, specular: 40, shininess: 50, highlights: "realistic", plain: 0, plainColor: "#d9d9d9", bare: [], metalness: 0, glass: 0, frost: 60, glassDensity: 60, refraction: 40, textures: {}, resolution: 2 };
   const settingsOf = (node) => {
     try {
       const saved = JSON.parse(node.getSharedPluginData(PLUGIN, SETTINGS) || "null");
@@ -809,6 +809,8 @@
           out[key] = list.slice(0, MAX_LIGHTS).map(lightOf);
           for (const old of ["light", "lightColor", "radius", "azimuth", "elevation"]) delete out[old];
         }
+        // Materials whose own texture is turned off, by the same keys
+        else if (key === "bare") out[key] = Array.isArray(saved.bare) ? saved.bare.filter((each) => typeof each === "string") : [];
         else if (key === "textures") {
           // By material name, "*" for the whole model. A layer from before
           // there were several kept its one texture as `texture`
@@ -903,6 +905,9 @@
     uniform vec4 base;
     uniform sampler2D map;
     uniform bool textured;
+    // How far the model's own colors and textures give way to one color
+    uniform float plain;
+    uniform vec3 plainColor;
     uniform float metal;
     uniform float rough;
     uniform vec3 emissive;
@@ -1130,6 +1135,7 @@
         albedo.rgb *= texel.rgb;
         clear = texel.a;
       }
+      albedo.rgb = mix(albedo.rgb, plainColor, plain);
       // Transparency: off, solid throughout; cut out, clear only where the
       // texture mostly is, so the soft alpha at its islands' seams doesn't
       // show through; blend, partly see-through as the texture says
@@ -2078,6 +2084,9 @@
       gl.uniform1f(at.rimWidth, clamp(settings.rimWidth, 0, 100) / 100);
       gl.uniform1f(at.specular, settings.specular / 100);
       gl.uniform1f(at.shininess, settings.shininess / 100);
+      gl.uniform1f(at.plain, clamp(settings.plain ?? 0, 0, 100) / 100);
+      gl.uniform3fv(at.plainColor, hexToLinear(settings.plainColor ?? DEFAULTS.plainColor));
+      const bare = new Set(settings.bare ?? []);
       gl.uniform1i(at.stylized, settings.highlights === "stylized" ? 1 : 0);
       // Where the environment light is, as a sun's, how far round it
       // reaches and how softly it fades
@@ -2150,7 +2159,7 @@
         // A texture picked for its material takes the place of its own,
         // and shows as it is rather than tinted by the material's color
         const chosen = part.uvs ? (scene.picked.get(look.name) ?? scene.picked.get("*")) : null;
-        const texture = chosen ? picked.get(chosen.bitmap) : part.texture;
+        const texture = chosen ? picked.get(chosen.bitmap) : bare.has(textureKey(scene, look)) ? null : part.texture;
         gl.uniform4fv(at.base, chosen ? [1, 1, 1, look.color[3]] : look.color);
         gl.uniform1i(at.textured, texture ? 1 : 0);
         gl.bindTexture(gl.TEXTURE_2D, texture);
@@ -2485,6 +2494,7 @@
     { section: "Material" },
     { key: "specular", label: "Specular", min: 0, max: 100, unit: "%" },
     { key: "shininess", label: "Shininess", min: 0, max: 100, unit: "%" },
+    { key: "plain", label: "Plain", min: 0, max: 100, unit: "%", color: "plainColor", colorLabel: "Plain color", hint: "Gives the model's own colors and textures way to one color, for a clean clay look" },
     {
       key: "highlights",
       label: "Highlights",
@@ -3026,7 +3036,12 @@
     const choose = () => input.click();
     pick.addEventListener("click", choose);
     replace.addEventListener("click", choose);
-    remove.addEventListener("click", () => setTexture(current, key, null));
+    remove.addEventListener("click", () => {
+      const bare = current.settings.bare ?? [];
+      if (current.scene.picked.get(key)) setTexture(current, key, null);
+      else if (bare.includes(key)) change({ bare: bare.filter((each) => each !== key) });
+      else if (look.texture) change({ bare: [...bare, key] });
+    });
     input.addEventListener("change", () => {
       const [file] = input.files;
       input.value = "";
@@ -3057,29 +3072,37 @@
     const label = whole ? "" : look.name || "Default";
     const sync = () => {
       const chosen = current.scene.picked.get(key);
-      const own = look.texture;
+      const off = (current.settings.bare ?? []).includes(key);
+      const own = off ? null : look.texture;
       const image = chosen?.bitmap ?? own ?? null;
       const prefix = `texture-${slug(key)}-`;
       const file = chosen ? (chosen.name.startsWith(prefix) ? chosen.name.slice(prefix.length) : chosen.name.replace(/^texture-/, "")) : "";
       const size = image ? `${image.width} × ${image.height}` : "";
       row.classList.toggle("empty", !image && (look.plain || whole));
       // Remove keeps its place while there's nothing to remove, so Replace
-      // lines up down the list
-      replace.hidden = remove.hidden = !image;
-      remove.style.visibility = chosen ? "" : "hidden";
+      // lines up down the list. With the model's own texture turned off,
+      // it brings it back
+      const restoring = !chosen && off && !!look.texture;
+      replace.hidden = !image;
+      remove.hidden = !image && !restoring;
+      remove.style.visibility = image || restoring ? "" : "hidden";
+      if (remove.dataset.restoring !== String(restoring)) {
+        remove.dataset.restoring = String(restoring);
+        remove.innerHTML = restoring ? ICONS.add : ICONS.remove;
+      }
       const source = current.scene.kind === "obj" ? "From .mtl" : "In the file";
       if (whole) {
-        name.textContent = chosen ? file : own ? source : "Add texture";
+        name.textContent = chosen ? file : own ? source : restoring ? "Texture removed" : "Add texture";
         meta.textContent = image ? size : "PNG, JPG or WebP";
       } else {
         name.textContent = label;
-        meta.textContent = chosen ? `${file} · ${size}` : own ? `${source} · ${size}` : "No texture";
+        meta.textContent = chosen ? `${file} · ${size}` : own ? `${source} · ${size}` : restoring ? "Texture removed" : "No texture";
       }
       const subject = whole ? "the model" : label;
       pick.title = image ? `Replace the texture for ${subject}` : `Choose a texture for ${subject}`;
       pick.setAttribute("aria-label", pick.title);
       replace.title = `Replace the texture for ${subject}`;
-      remove.title = own ? `Use ${subject}'s own texture` : `Remove the texture for ${subject}`;
+      remove.title = restoring ? `Use ${subject}'s own texture again` : chosen && look.texture && !off ? `Use ${subject}'s own texture` : `Remove the texture for ${subject}`;
       replace.setAttribute("aria-label", replace.title);
       remove.setAttribute("aria-label", remove.title);
       // Drawn again only once what it shows changes
@@ -3438,8 +3461,8 @@
     const reset = foot.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "text", textContent: "Reset" }));
     // Everything but the texture and how scaling frames the model
     reset.addEventListener("click", () => {
-      const { fit, fitScale, textures, resolution } = current.settings;
-      change({ ...DEFAULTS, fit, fitScale, textures, resolution });
+      const { fit, fitScale, textures, bare, resolution } = current.settings;
+      change({ ...DEFAULTS, fit, fitScale, textures, bare, resolution });
     });
 
     // Keys typed here stay out of Figma's shortcuts, but Escape closes
@@ -3725,8 +3748,8 @@
     if (!current.presets || current.mode !== "lights") return;
     const chosen = presetOf(current.settings);
     for (const { preset, button } of current.presets) button.setAttribute("aria-pressed", String(preset === chosen));
-    const { rx, ry, rz, scale, fit, fitScale, fov, alpha, textures, quality, specular, shininess, highlights, metalness, glass, frost } = current.settings;
-    const key = JSON.stringify([rx, ry, rz, scale, fit, fitScale, fov, alpha, textures, quality, specular, shininess, highlights, metalness, glass, frost, current.scene.picked.size]);
+    const { rx, ry, rz, scale, fit, fitScale, fov, alpha, textures, bare, plain, plainColor, quality, specular, shininess, highlights, metalness, glass, frost } = current.settings;
+    const key = JSON.stringify([rx, ry, rz, scale, fit, fitScale, fov, alpha, textures, bare, plain, plainColor, quality, specular, shininess, highlights, metalness, glass, frost, current.scene.picked.size]);
     if (current.drawn === key) return;
     current.drawn = key;
     clearTimeout(current.presetTimer);
