@@ -133,18 +133,55 @@
   // ---------- Geometry ----------
 
   // Area-weighted vertex normals
+  // Normals for a model that has none, smooth across corners in the same
+  // place, as STL files and some others come as separate triangles, but
+  // kept sharp where faces meet at more than 60°, as Blender's auto smooth
+  // keeps a box's edges
   const computeNormals = (positions, indices) => {
-    const normals = new Float32Array(positions.length);
-    for (let i = 0; i + 2 < indices.length; i += 3) {
-      const [a, b, c] = [indices[i] * 3, indices[i + 1] * 3, indices[i + 2] * 3];
+    const limit = Math.cos(Math.PI / 3);
+    const faces = Math.floor(indices.length / 3);
+    const faceNormals = new Float32Array(faces * 3);
+    for (let f = 0; f < faces; f++) {
+      const [a, b, c] = [indices[f * 3] * 3, indices[f * 3 + 1] * 3, indices[f * 3 + 2] * 3];
       const [ux, uy, uz] = [positions[b] - positions[a], positions[b + 1] - positions[a + 1], positions[b + 2] - positions[a + 2]];
       const [vx, vy, vz] = [positions[c] - positions[a], positions[c + 1] - positions[a + 1], positions[c + 2] - positions[a + 2]];
-      const [nx, ny, nz] = [uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx];
-      for (const at of [a, b, c]) {
-        normals[at] += nx;
-        normals[at + 1] += ny;
-        normals[at + 2] += nz;
+      faceNormals.set([uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx], f * 3);
+    }
+    const unit = (f) => {
+      const [x, y, z] = [faceNormals[f * 3], faceNormals[f * 3 + 1], faceNormals[f * 3 + 2]];
+      const length = Math.hypot(x, y, z) || 1;
+      return [x / length, y / length, z / length];
+    };
+    // The faces at each place, by position rounded to merge near misses
+    let size = 0;
+    for (let i = 0; i < positions.length; i++) size = Math.max(size, Math.abs(positions[i]));
+    const grid = 1e5 / (size || 1);
+    const placeOf = (vertex) => `${Math.round(positions[vertex * 3] * grid)},${Math.round(positions[vertex * 3 + 1] * grid)},${Math.round(positions[vertex * 3 + 2] * grid)}`;
+    const places = new Map();
+    for (let k = 0; k < faces * 3; k++) {
+      const place = placeOf(indices[k]);
+      let list = places.get(place);
+      if (!list) places.set(place, (list = []));
+      list.push(Math.floor(k / 3));
+    }
+    // Each corner takes the faces there turned less than the limit from its
+    // own, weighted by their size; a vertex shared by corners averages them
+    const normals = new Float32Array(positions.length);
+    for (let k = 0; k < faces * 3; k++) {
+      const own = unit(Math.floor(k / 3));
+      let [x, y, z] = [0, 0, 0];
+      for (const f of places.get(placeOf(indices[k]))) {
+        const other = unit(f);
+        if (other[0] * own[0] + other[1] * own[1] + other[2] * own[2] < limit) continue;
+        x += faceNormals[f * 3];
+        y += faceNormals[f * 3 + 1];
+        z += faceNormals[f * 3 + 2];
       }
+      const length = Math.hypot(x, y, z) || 1;
+      const at = indices[k] * 3;
+      normals[at] += x / length;
+      normals[at + 1] += y / length;
+      normals[at + 2] += z / length;
     }
     for (let i = 0; i < normals.length; i += 3) {
       const length = Math.hypot(normals[i], normals[i + 1], normals[i + 2]) || 1;
@@ -161,14 +198,22 @@
   const material = (fields = {}) => ({ name: "", color: [0.6, 0.6, 0.6, 1], texture: null, metal: 0, rough: 0.6, emissive: [0, 0, 0], doubleSided: true, blend: false, cutoff: -1, ...fields });
 
   // A mesh as the renderer takes it. Every list is per vertex
-  const mesh = (positions, indices, { normals, uvs, colors, material: look } = {}) => ({
-    positions,
-    indices,
-    normals: normals ?? computeNormals(positions, indices),
-    uvs: uvs ?? null,
-    colors: colors ?? null,
-    material: look ?? material(),
-  });
+  // Without normals, each corner gets its own vertex first, so an edge
+  // kept sharp can have a normal on either side of it
+  const mesh = (positions, indices, { normals, uvs, colors, material: look } = {}) => {
+    if (!normals) {
+      const corner = (list, size) => {
+        if (!list) return null;
+        const out = new Float32Array(indices.length * size);
+        for (let k = 0; k < indices.length; k++) for (let c = 0; c < size; c++) out[k * size + c] = list[indices[k] * size + c];
+        return out;
+      };
+      [positions, uvs, colors] = [corner(positions, 3), corner(uvs, 2), corner(colors, 4)];
+      indices = Uint32Array.from({ length: indices.length }, (_, i) => i);
+      normals = computeNormals(positions, indices);
+    }
+    return { positions, indices, normals, uvs: uvs ?? null, colors: colors ?? null, material: look ?? material() };
+  };
 
   // The middle of the model and the radius of a sphere around it, so it
   // fits the image at any angle
@@ -642,7 +687,7 @@
       const look = looks.get(each.name) ?? material({ name: each.name, color: [0.7, 0.7, 0.7, 1], plain: true });
       meshes.push(
         mesh(vertices, indices, {
-          normals: each.missing ? computeNormals(vertices, indices) : new Float32Array(each.normals),
+          normals: each.missing ? null : new Float32Array(each.normals),
           uvs: each.textured ? new Float32Array(each.uvs) : null,
           colors: each.colors.length ? new Float32Array(each.colors) : null,
           material: look,
