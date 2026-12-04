@@ -1117,6 +1117,12 @@
       // faces the camera: exports often wind thin bevels the wrong way
       // round while their normals are right
       if (!gl_FrontFacing && dot(n, v) < 0.0) n = -n;
+      // The flat face's own normal. Low-poly models are smoothed by their
+      // normals, but their shadows fall from the flat faces, so they're
+      // looked up off the face and eased off where it turns from a light
+      // the smoothing still faces, as Blender's terminator offset does
+      vec3 ng = normalize(cross(dFdx(vPosition), dFdy(vPosition)));
+      if (dot(ng, n) < 0.0) ng = -ng;
       // Glass is smooth, so its highlights and reflections stay sharp
       float roughness = mix(rough, 0.03, glass);
       float gloss = 1.0 - roughness;
@@ -1143,8 +1149,9 @@
         float highlight = facing > 0.0 ? pow(max(dot(n, normalize(l + v)), 0.0), power) * specular * (0.15 + 0.85 * gloss) : 0.0;
         float shade = 1.0;
         if (enhanced && facing + wrap > 0.0) {
-          if (lightShadow[i] > 0.5) shade = shadowOf(i, n, l);
-          if (shade > 0.0 && !insidePass) shade *= contact(n, l, lightVec[i].w < 0.5 ? 1e3 : length(lightVec[i].xyz - vPosition));
+          if (lightShadow[i] > 0.5) shade = shadowOf(i, ng, l);
+          if (shade > 0.0 && !insidePass) shade *= contact(ng, l, lightVec[i].w < 0.5 ? 1e3 : length(lightVec[i].xyz - vPosition));
+          shade = mix(1.0, shade, smoothstep(0.0, 0.35, dot(n, l)));
         }
         // Glass lets some light through, in its own color, rather than
         // casting a solid shadow
