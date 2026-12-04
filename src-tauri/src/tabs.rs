@@ -539,13 +539,20 @@ pub fn apply_settings(app: &AppHandle, settings: &crate::settings::Settings) {
 /// it's selected, then selects the one that was active. Opens Home alone
 /// if there are none, or `restoreTabs` is off
 pub fn restore(app: &AppHandle, settings: &crate::settings::Settings) -> tauri::Result<()> {
-    let session = settings
-        .restore_tabs
-        .then(|| app.path().app_data_dir().ok())
+    // Restarting for the GPU (see gpu.rs) reopens the tabs either way
+    let restarted = crate::gpu::restarted_within(app, Duration::from_secs(60));
+    let dir = app.path().app_data_dir().ok();
+    let session = (settings.restore_tabs || restarted)
+        .then_some(dir.as_ref())
         .flatten()
         .and_then(|dir| std::fs::read_to_string(dir.join(SESSION_FILE)).ok())
         .and_then(|json| serde_json::from_str::<Session>(&json).ok())
         .filter(|session| !session.tabs.is_empty());
+    if !settings.restore_tabs {
+        if let Some(dir) = &dir {
+            let _ = std::fs::remove_file(dir.join(SESSION_FILE));
+        }
+    }
     let Some(session) = session else {
         return open(app, crate::new_home::home_url());
     };
@@ -630,11 +637,21 @@ pub fn keep_session(app: &AppHandle) {
 
 /// Writes the tabs to `SESSION_FILE` if they changed and `restoreTabs` is on
 fn save_session(app: &AppHandle) {
+    write_session(app, false);
+}
+
+/// Writes the tabs to `SESSION_FILE` whatever `restoreTabs` is, for
+/// `restore` after Ligma restarts for the GPU
+pub fn save_session_for_restart(app: &AppHandle) {
+    write_session(app, true);
+}
+
+fn write_session(app: &AppHandle, always: bool) {
     let _guard = SESSION_WRITE.lock().unwrap();
     let json = {
         let state = app.state::<Tabs>().inner().0.lock().unwrap();
         // No tabs yet: launching, and `restore` hasn't read the file
-        if !state.restore || state.tabs.is_empty() {
+        if !(state.restore || always) || state.tabs.is_empty() {
             return;
         }
         // All in the main window next time, its own first
@@ -650,7 +667,7 @@ fn save_session(app: &AppHandle) {
             active: state.tabs_in(MAIN).position(|tab| tab.id == state.active_in(MAIN)).unwrap_or(0),
         };
         let json = serde_json::to_string_pretty(&session).unwrap();
-        if state.saved_session.as_ref() == Some(&json) {
+        if !always && state.saved_session.as_ref() == Some(&json) {
             return;
         }
         json
@@ -866,7 +883,8 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
         .initialization_script(crate::mcp_bridge::PANEL_JS)
         .initialization_script(crate::split::PAGE_JS)
         .initialization_script(crate::split::CARRY_JS)
-        .initialization_script(crate::view_state::PAGE_JS);
+        .initialization_script(crate::view_state::PAGE_JS)
+        .initialization_script(crate::gpu::PAGE_JS);
     if home_page {
         builder = builder.initialization_script(crate::new_home::page_js());
     }
@@ -952,6 +970,10 @@ fn on_navigation(app: &AppHandle, id: u32, url: &Url) -> bool {
         crate::toolbar::on_signal(app, id, url);
         return false;
     }
+    if url.host_str() == Some(crate::gpu::SIGNAL_HOST) {
+        crate::gpu::on_signal(app, id, url);
+        return false;
+    }
     if url.host_str() == Some(crate::adjustments::SIGNAL_HOST) {
         crate::adjustments::on_signal(app, id, url);
         return false;
@@ -1022,6 +1044,8 @@ fn on_new_window(app: &AppHandle, id: u32, url: Url) {
         crate::plugins::on_signal(app, id, &url);
     } else if url.host_str() == Some(crate::toolbar::SIGNAL_HOST) {
         crate::toolbar::on_signal(app, id, &url);
+    } else if url.host_str() == Some(crate::gpu::SIGNAL_HOST) {
+        crate::gpu::on_signal(app, id, &url);
     } else if url.host_str() == Some(crate::adjustments::SIGNAL_HOST) {
         crate::adjustments::on_signal(app, id, &url);
     } else if url.host_str() == Some(crate::mcp_bridge::SIGNAL_HOST) {
@@ -2011,7 +2035,7 @@ fn drop_on_bar(app: &AppHandle, id: u32, from: &str, target: &str, x: f64) {
 
 /// Reloads tab `id`. A frozen tab is put to sleep instead, so it loads
 /// afresh when selected, and an asleep one already will
-fn reload(app: &AppHandle, id: u32) {
+pub fn reload(app: &AppHandle, id: u32) {
     let Some(webview) = app.get_webview(&label(id)) else {
         return;
     };

@@ -199,7 +199,7 @@ fn ask_to_restart(app: &AppHandle) {
 /// the new one a tile of its own beside the one kept in the Dock. Instead a
 /// detached shell waits for Ligma to quit, then opens the app the usual
 /// way, into its Dock tile
-fn relaunch(app: &AppHandle) {
+pub fn relaunch(app: &AppHandle) {
     #[cfg(target_os = "macos")]
     if let Some(bundle) = bundle_path() {
         use std::os::unix::process::CommandExt;

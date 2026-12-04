@@ -18,6 +18,7 @@ mod frame_colors;
 #[cfg(windows)]
 mod frame;
 mod game_mode;
+mod gpu;
 mod handoff;
 mod heal;
 mod home;
