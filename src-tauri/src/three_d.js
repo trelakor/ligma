@@ -2128,6 +2128,9 @@
           }
         }
         gl.depthFunc(gl.LESS);
+        // Left writing depth, so the next clear clears it: the targets are
+        // kept between frames, and stale depth would hide parts of the model
+        gl.depthMask(true);
       };
       const drawPart = (part, pass, side) => {
         const { look } = part;
