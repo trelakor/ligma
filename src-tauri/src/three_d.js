@@ -2729,7 +2729,7 @@
       current.committing = null;
       finished();
       if (!current.dirty && !current.again) showImage(current);
-      hideOverlay(current, 1200);
+      hideOverlay(current, 2500);
       if (current === edit) syncControls();
       if (current.again) {
         current.again = false;
@@ -2757,12 +2757,14 @@
     cancelAnimationFrame(overlay.frame);
     overlay.frame = requestAnimationFrame(() => placeOverlay(current));
   };
-  const placeOverlay = (current) => {
+  // Where the layer is on screen, and so where the picture goes. Done
+  // every frame the view moves, without drawing the model again, so the
+  // picture stays on the layer as the canvas pans and zooms
+  const positionOverlay = (current) => {
     const overlay = current.overlay;
     const figma = api();
-    if (!overlay || !figma || current.node.removed) return;
+    if (!overlay || !figma || current.node.removed) return null;
     const { layer, picture, canvas } = overlay;
-    Object.assign(layer.style, { left: `${canvas.offsetLeft}px`, top: `${canvas.offsetTop}px`, width: `${canvas.offsetWidth}px`, height: `${canvas.offsetHeight}px` });
     try {
       const { node } = current;
       const { bounds } = figma.viewport;
@@ -2772,24 +2774,35 @@
       const grow = fitGrowth(current.settings);
       const [boxWidth, boxHeight] = [node.width * grow, node.height * grow];
       const [ox, oy] = [(node.width - boxWidth) / 2, (node.height - boxHeight) / 2];
-      const ratio = devicePixelRatio || 1;
-      // Smaller while it's moving, as it's drawn every frame
-      const moving = quick(current);
-      const scale = Math.min(1, (moving ? 1024 : 2048) / Math.max(boxWidth * zoom * ratio, boxHeight * zoom * ratio));
-      const [width, height] = [Math.max(1, Math.round(boxWidth * zoom * ratio * scale)), Math.max(1, Math.round(boxHeight * zoom * ratio * scale))];
-      const drawn = renderer.draw(current.scene, current.settings, width, height, 1, { quick: moving });
-      if (!drawn) return;
-      if (picture.width !== width || picture.height !== height) Object.assign(picture, { width, height });
-      const context = picture.getContext("2d");
-      context.putImageData(drawn, 0, 0);
-      if (current.dirty || current.dragging) hideImage(current);
+      const place = { left: `${canvas.offsetLeft}px`, top: `${canvas.offsetTop}px`, width: `${canvas.offsetWidth}px`, height: `${canvas.offsetHeight}px` };
+      for (const [key, value] of Object.entries(place)) if (layer.style[key] !== value) layer.style[key] = value;
       Object.assign(picture.style, {
         width: `${boxWidth * zoom}px`,
         height: `${boxHeight * zoom}px`,
         transform: `matrix(${a}, ${b}, ${c}, ${d}, ${(e + a * ox + c * oy - bounds.x) * zoom}, ${(f + b * ox + d * oy - bounds.y) * zoom})`,
       });
-      overlay.view = `${bounds.x},${bounds.y},${zoom},${e},${f}`;
-    } catch {}
+      overlay.view = `${bounds.x},${bounds.y},${zoom},${e},${f},${boxWidth},${boxHeight}`;
+      return { pixels: Math.max(boxWidth, boxHeight) * zoom * (devicePixelRatio || 1), boxWidth, boxHeight };
+    } catch {
+      return null;
+    }
+  };
+  // Draws the model into the picture, at the size the layer is on screen
+  const placeOverlay = (current) => {
+    const overlay = current.overlay;
+    const box = positionOverlay(current);
+    if (!box) return;
+    const { picture } = overlay;
+    // Smaller while it's moving, as it's drawn every frame
+    const moving = quick(current);
+    const scale = Math.min(1, (moving ? 1024 : 2048) / box.pixels) * (box.pixels / Math.max(box.boxWidth, box.boxHeight));
+    const [width, height] = [Math.max(1, Math.round(box.boxWidth * scale)), Math.max(1, Math.round(box.boxHeight * scale))];
+    const drawn = renderer.draw(current.scene, current.settings, width, height, 1, { quick: moving });
+    if (!drawn) return;
+    if (picture.width !== width || picture.height !== height) Object.assign(picture, { width, height });
+    picture.getContext("2d").putImageData(drawn, 0, 0);
+    overlay.pixels = box.pixels;
+    if (current.dirty || current.dragging) hideImage(current);
   };
   const hideOverlay = (current, delay) => {
     if (!current.overlay) return;
@@ -4107,7 +4120,7 @@
           drawPreview();
         }
       }
-      if (current.overlay) placeOverlay(current);
+      if (current.overlay) positionOverlay(current);
     }
     const node = selectedModel(figma);
     if (!node) return;
@@ -4153,8 +4166,15 @@
       try {
         const { bounds } = figma.viewport;
         const [[, , e], [, , f]] = current.node.absoluteTransform;
-        const view = `${bounds.x},${bounds.y},${figma.viewport.zoom},${e},${f}`;
-        if (view !== current.overlay.view) placeOverlay(current);
+        const grow = fitGrowth(current.settings);
+        const view = `${bounds.x},${bounds.y},${figma.viewport.zoom},${e},${f},${current.node.width * grow},${current.node.height * grow}`;
+        const overlay = current.overlay;
+        if (view !== overlay.view) {
+          const box = positionOverlay(current);
+          // Drawn again sharper once zooming in has settled, not every step
+          clearTimeout(overlay.sharpen);
+          if (box && box.pixels > (overlay.pixels ?? 0) * 1.25) overlay.sharpen = setTimeout(() => current.overlay === overlay && placeOverlay(current), 150);
+        }
       } catch {}
     }
     requestAnimationFrame(follow);
