@@ -222,13 +222,13 @@
         { caption: "It's placed as a layer, its panel open", ms: 1600 },
         { caption: "Drag the preview to turn it", ms: 750, at: [326, 110], move: 700 },
         { caption: "Drag the preview to turn it", ms: 1300, at: [392, 108], move: 1000 },
-        { caption: "Enhanced adds soft shadows and shade", ms: 700, at: [404, 205] },
+        { caption: "Enhanced adds soft shadows and shade", ms: 700, at: [404, 198] },
         { caption: "Enhanced adds soft shadows and shade", ms: 1500, click: true },
         { caption: "Lights mode places each light", ms: 700, at: [290, 74] },
         { caption: "Lights mode places each light", ms: 900, click: true },
         { caption: "Drag a light round the model", ms: 600, at: [302, 98] },
         { caption: "Drag a light round the model", ms: 1500, along: "M302 98 Q355 46 408 98", move: 1200 },
-        { caption: "Or set it all up with a preset", ms: 650, at: [420, 162] },
+        { caption: "Or set it all up with a preset", ms: 650, at: [420, 171] },
         { caption: "Or set it all up with a preset", ms: 2200, click: true },
       ],
       html: `
@@ -248,9 +248,9 @@
           </div>
           <div class="p3-body lights">
             <div class="thumbs">
-              <span class="thumb"><canvas data-model="enhanced" data-size="52x30"></canvas>Default</span>
-              <span class="thumb"><canvas data-model="studio" data-size="52x30"></canvas>Studio</span>
-              <span class="thumb sunset"><canvas data-model="sunset" data-size="52x30"></canvas>Sunset</span>
+              <span class="thumb"><canvas data-model="enhanced" data-size="34x34"></canvas>Default</span>
+              <span class="thumb"><canvas data-model="studio" data-size="34x34"></canvas>Studio</span>
+              <span class="thumb sunset"><canvas data-model="sunset" data-size="34x34"></canvas>Sunset</span>
             </div>
             <div class="l-head">Lights<span>${ICON.sun3d}${ICON.plus}</span></div>
             <div class="l-row"><span class="kind">${ICON.sun3d}</span><i class="dot"></i>Sun 1<span class="eye">${ICON.eye3d}</span></div>
@@ -276,21 +276,21 @@
         .m-file { position: absolute; left: 80px; top: 238px; display: flex; align-items: center; gap: 4px; height: 22px; padding: 0 8px 0 4px; border-radius: 5px; background: var(--bg); box-shadow: var(--d-shadow), 0 0 0 .5px rgba(127, 127, 127, .3); transition: transform 900ms var(--demo-ease), opacity 160ms; }
         .at-1 .m-file { transform: translate(41px, -91px); }
         .at-2 .m-file { opacity: 0; }
-        .p3d { position: absolute; left: 246px; top: 20px; width: 218px; height: 228px; overflow: hidden; border-radius: 13px; background: var(--bg); box-shadow: var(--d-shadow), 0 0 0 .5px rgba(127, 127, 127, .3); opacity: 0; transform: translateY(6px); transition: opacity 200ms var(--demo-ease), transform 320ms var(--demo-ease); }
+        .p3d { position: absolute; left: 246px; top: 18px; width: 218px; height: 232px; overflow: hidden; border-radius: 13px; background: var(--bg); box-shadow: var(--d-shadow), 0 0 0 .5px rgba(127, 127, 127, .3); opacity: 0; transform: translateY(6px); transition: opacity 200ms var(--demo-ease), transform 320ms var(--demo-ease); }
         .at-2 .p3d { opacity: 1; transform: none; transition-delay: 150ms; }
         .p3-head { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 8px 0 12px; border-bottom: 1px solid var(--border); }
         .p3-head span { flex: 1; color: var(--text-secondary); }
         .p3-head svg { color: var(--text-secondary); }
-        .p3-stage { position: relative; height: 96px; margin: 8px 8px 0; overflow: hidden; border-radius: 5px; background: repeating-conic-gradient(var(--bg-secondary) 0 25%, var(--bg) 0 50%) 0 0 / 12px 12px; }
-        .p3-stage .mug { left: 55px; top: 2px; right: auto; bottom: auto; width: 92px; height: 92px; transition: filter 250ms, transform 400ms var(--demo-ease); }
+        .p3-stage { position: relative; height: 88px; margin: 8px 8px 0; overflow: hidden; border-radius: 5px; background: repeating-conic-gradient(var(--bg-secondary) 0 25%, var(--bg) 0 50%) 0 0 / 12px 12px; }
+        .p3-stage .mug { left: 59px; top: 2px; right: auto; bottom: auto; width: 84px; height: 84px; transition: filter 250ms, transform 400ms var(--demo-ease); }
         .at-8 .p3-stage .mug { filter: grayscale(1) opacity(.55); transform: scale(.72); }
         .p3-modes { position: absolute; left: 4px; top: 4px; display: flex; gap: 2px; padding: 2px; border-radius: 7px; background: rgb(0 0 0 / .5); }
         .p3-m { display: grid; place-items: center; width: 20px; height: 20px; border-radius: 5px; color: rgb(255 255 255 / .75); transition: background-color 120ms, color 120ms; }
         .p3-m.cube { background: var(--brand); color: #fff; }
         .at-8 .p3-m.cube { background: none; color: rgb(255 255 255 / .75); }
         .at-8 .p3-m.lamp { background: var(--brand); color: #fff; }
-        .p3-body { position: absolute; left: 0; right: 0; top: 140px; padding: 4px 12px; transition: opacity 160ms; }
-        .p3-body.lights { top: 134px; padding-top: 0; opacity: 0; }
+        .p3-body { position: absolute; left: 0; right: 0; top: 134px; padding: 4px 12px; transition: opacity 160ms; }
+        .p3-body.lights { top: 133px; padding-top: 0; opacity: 0; }
         .at-8 .p3-body.obj { opacity: 0; }
         .at-8 .p3-body.lights { opacity: 1; }
         .p3-row { display: grid; grid-template-columns: 64px 1fr 34px; column-gap: 6px; align-items: center; height: 28px; }
@@ -312,10 +312,10 @@
         .at-6 .p3-row .seg .enh { background: var(--bg); color: var(--text); box-shadow: 0 0 0 1px var(--border); }
         .thumbs { display: flex; gap: 2px; margin: 0 -4px; }
         .thumbs .thumb { display: flex; flex: 1; flex-direction: column; align-items: center; gap: 1px; padding: 3px 0 0; border-radius: 5px; color: var(--text-secondary); line-height: 14px; }
-        .thumbs canvas { width: 52px; height: 30px; border-radius: 4px; background: repeating-conic-gradient(var(--bg-secondary) 0 25%, var(--bg) 0 50%) 0 0 / 8px 8px; }
+        .thumbs canvas { width: 34px; height: 34px; border-radius: 4px; background: repeating-conic-gradient(var(--bg-secondary) 0 25%, var(--bg) 0 50%) 0 0 / 8px 8px; }
         .at-12 .thumbs .sunset { color: var(--text); }
         .at-12 .thumbs .sunset canvas { box-shadow: 0 0 0 2px var(--brand); }
-        .l-head { display: flex; align-items: center; justify-content: space-between; height: 24px; margin-top: 4px; font-weight: 550; }
+        .l-head { display: flex; align-items: center; justify-content: space-between; height: 22px; margin-top: 2px; font-weight: 550; }
         .l-head span { display: flex; gap: 6px; color: var(--text-secondary); }
         .l-row { display: flex; align-items: center; gap: 6px; height: 22px; margin: 0 -6px; padding: 0 6px; border-radius: 5px; background: color-mix(in srgb, var(--brand) 18%, transparent); }
         .l-row .kind { display: grid; color: var(--text-secondary); }
