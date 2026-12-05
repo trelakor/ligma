@@ -1394,7 +1394,7 @@
     elevation: Number.isFinite(value.elevation) ? clamp(value.elevation, -90, 90) : 35,
     position: Array.isArray(value.position) && value.position.length === 3 && value.position.every(Number.isFinite) ? value.position.map((each) => clamp(each, -20, 20)) : [...KEY_LIGHT.position],
   });
-  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fit: true, fitScale: 100, fov: 40, alpha: "cutout", lights: [KEY_LIGHT], ambient: 35, ambientColor: "#ffffff", rim: 0, rimWidth: 50, rimColor: "#ffffff", env: 20, envColor: "#ffffff", envAzimuth: -30, envElevation: 55, envSize: 50, envSoftness: 70, edge: 0, edgeWidth: 30, edgeColor: "#ffffff", glow: 0, glowSize: 40, quality: "standard", softness: 35, specular: 40, shininess: 50, highlights: "realistic", plain: 0, plainColor: "#d9d9d9", bare: [], metalness: 0, glass: 0, frost: 60, glassDensity: 60, refraction: 40, textures: {}, resolution: 2 };
+  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fit: true, fitScale: 100, fov: 40, alpha: "cutout", lights: [KEY_LIGHT], ambient: 35, ambientColor: "#ffffff", rim: 0, rimWidth: 50, rimColor: "#ffffff", env: 20, envColor: "#ffffff", envAzimuth: -30, envElevation: 55, envSize: 50, envSoftness: 70, edge: 0, edgeWidth: 30, edgeColor: "#ffffff", glow: 0, glowSize: 40, quality: "standard", softness: 35, specular: 40, shininess: 50, highlights: "realistic", shading: "smooth", bands: 3, ink: 0, inkWidth: 30, inkColor: "#1e1e1e", plain: 0, plainColor: "#d9d9d9", bare: [], metalness: 0, glass: 0, frost: 60, glassDensity: 60, refraction: 40, textures: {}, resolution: 2 };
   const settingsOf = (node) => {
     try {
       const saved = JSON.parse(node.getSharedPluginData(PLUGIN, SETTINGS) || "null");
@@ -1406,6 +1406,7 @@
         else if (key === "alpha") out[key] = ["off", "cutout", "blend"].includes(saved[key]) ? saved[key] : value;
         // A layer from before there was a choice keeps the highlights it had
         else if (key === "highlights") out[key] = saved[key] === "realistic" ? "realistic" : "stylized";
+        else if (key === "shading") out[key] = ["smooth", "cel", "unlit"].includes(saved[key]) ? saved[key] : value;
         // Ray traced, from before there was only Enhanced past Standard
         else if (key === "quality") out[key] = ["enhanced", "raytraced"].includes(saved[key]) ? "enhanced" : "standard";
         else if (key === "lights") {
@@ -1537,6 +1538,9 @@
     uniform float shininess;
     // Highlights as an artist sets them, rather than as light really does
     uniform bool stylized;
+    // 0 smooth, 1 cel, 2 unlit
+    uniform int shading;
+    uniform float bands;
     uniform bool enhanced;
     uniform sampler2D depthMap;
     uniform vec2 screenSize;
@@ -1837,13 +1841,30 @@
       vec3 aoColor = enhanced ? bounced(ao, albedo.rgb) : vec3(1.0);
       vec3 ambient = sky(n) * aoColor;
       float rim = pow(1.0 - nv, mix(8.0, 1.5, rimWidth));
+      // Cel: the direct light in a few flat bands with hard edges, as a
+      // cartoon is painted, one even ambient light under it, and hard
+      // highlights and rims
+      bool cel = shading == 1;
+      if (cel) {
+        float level = dot(lit, vec3(0.2126, 0.7152, 0.0722));
+        float scaled = level * bands;
+        float soft = fwidth(scaled) * 0.75 + 1e-3;
+        float banded = (floor(scaled) + smoothstep(0.5 - soft, 0.5 + soft, fract(scaled))) / bands;
+        lit *= banded / max(level, 1e-4);
+        float peak = dot(shine, vec3(0.3333));
+        float edge = fwidth(peak) + 1e-3;
+        shine = shine / max(peak, 1e-4) * smoothstep(0.35 - edge, 0.35 + edge, peak) * min(peak, 1.0);
+        ambient = mix(ambientColor, sky(vec3(0.0, 1.0, 0.0)), 0.5) * mix(1.0, ao, 0.5);
+        float rimEdge = fwidth(rim) + 1e-3;
+        rim = smoothstep(0.5 - rimEdge, 0.5 + rimEdge, rim);
+      }
       // What the surface reflects of the surroundings, the sky and ground
       // the ambient light comes from, and less in its creases
       vec2 brdf = envBrdf(roughness, nv);
       vec3 reflectance = f0 * brdf.x + brdf.y;
       vec3 r = reflect(-v, n);
       float occluded = enhanced ? clamp(pow(nv + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0) : 1.0;
-      vec3 reflected = sky(r) * reflectance * occluded;
+      vec3 reflected = cel ? vec3(0.0) : sky(r) * reflectance * occluded;
       // Stylized, mostly on glossy surfaces and toward their edges: spread
       // over a whole face it washes strong colors out
       if (stylized) reflected *= (1.0 - roughness) * (1.0 - roughness) * pow(1.0 - nv, 2.0) * 0.5 * min(specular * 2.5, 1.0);
@@ -1856,7 +1877,7 @@
       if (dot(envColor, envColor) > 0.0) {
         float blur = envSoft + 0.03 + roughness * 0.4 * (1.0 - glass);
         float seen = smoothstep(envEdge - blur, envEdge + blur, dot(r, envDir));
-        reflected += envColor * seen * reflectance * (0.4 + 0.6 * occluded);
+        reflected += envColor * (cel ? step(0.5, seen) : seen) * reflectance * (0.4 + 0.6 * occluded);
         bathed = envColor * smoothstep(envEdge, envEdge + 0.6 + envSoft, dot(n, envDir)) * 0.35 * aoColor;
       }
       // Enhanced lets creases take a little of the direct light too, so
@@ -1922,6 +1943,8 @@
         }
       }
       color = pow(clamp(tonemap(max(color, 0.0) * EXPOSURE), 0.0, 1.0), vec3(1.0 / 2.2));
+      // Unlit: the colors and textures as they were painted, lights aside
+      if (shading == 2) color = pow(clamp(albedo.rgb + emissive, 0.0, 1.0), vec3(1.0 / 2.2));
       outColor = vec4(color * alpha, alpha);
     }`;
   // Depth only, for shadows and ambient occlusion
@@ -1950,15 +1973,12 @@
     uniform sampler2D normals;
     uniform float radius;
     uniform vec3 edgeColor;
+    // Ink: a dark line round the outline and along the creases, drawn over
+    // the model and a little past its edge, its color and strength
+    uniform float inkRadius;
+    uniform vec4 ink;
     out vec4 outColor;
-    void main() {
-      ivec2 p = ivec2(gl_FragCoord.xy);
-      vec4 c = texelFetch(scene, p, 0);
-      vec4 g = texelFetch(normals, p, 0);
-      if (g.a <= 0.0) {
-        outColor = c;
-        return;
-      }
+    float edgeAt(ivec2 p, vec4 g, float radius, float crease) {
       ivec2 last = textureSize(normals, 0) - 1;
       vec3 n = g.rgb * 2.0 - 1.0;
       float edge = 0.0;
@@ -1971,12 +1991,38 @@
           float e = 1.0;
           if (h.a > 0.0) {
             vec3 m = h.rgb * 2.0 - 1.0;
-            e = max(smoothstep(0.05, 0.3, 1.0 - dot(n, m)), smoothstep(0.004, 0.02, g.a - h.a));
+            e = max(smoothstep(crease, crease * 6.0, 1.0 - dot(n, m)), smoothstep(0.004, 0.02, g.a - h.a));
           }
           edge = max(edge, e * (ring == 0 ? 0.7 : 1.0));
         }
       }
-      c.rgb = min(c.rgb + edgeColor * edge * c.a, vec3(c.a));
+      return edge;
+    }
+    void main() {
+      ivec2 p = ivec2(gl_FragCoord.xy);
+      vec4 c = texelFetch(scene, p, 0);
+      vec4 g = texelFetch(normals, p, 0);
+      if (g.a <= 0.0) {
+        if (ink.a > 0.0) {
+          ivec2 last = textureSize(normals, 0) - 1;
+          float near = 0.0;
+          for (int k = 0; k < 12; k++) {
+            vec2 direction = vec2(cos(float(k) * 0.5235988), sin(float(k) * 0.5235988));
+            for (int ring = 1; ring <= 2; ring++) {
+              if (texelFetch(normals, clamp(p + ivec2(round(direction * inkRadius * float(ring) * 0.5)), ivec2(0), last), 0).a > 0.0) near = 1.0;
+            }
+          }
+          float a = near * min(ink.a, 1.0);
+          c = vec4(ink.rgb * a, a) + c * (1.0 - a);
+        }
+        outColor = c;
+        return;
+      }
+      if (dot(edgeColor, edgeColor) > 0.0) c.rgb = min(c.rgb + edgeColor * edgeAt(p, g, radius, 0.05) * c.a, vec3(c.a));
+      if (ink.a > 0.0) {
+        float a = clamp(edgeAt(p, g, inkRadius, 0.12) * ink.a, 0.0, 1.0);
+        c.rgb = mix(c.rgb, ink.rgb * c.a, a);
+      }
       outColor = c;
     }`;
   // After the model's drawn: a triangle over the whole frame, for the glow
@@ -2695,6 +2741,8 @@
       gl.uniform3fv(at.plainColor, hexToLinear(settings.plainColor ?? DEFAULTS.plainColor));
       const bare = new Set(settings.bare ?? []);
       gl.uniform1i(at.stylized, settings.highlights === "stylized" ? 1 : 0);
+      gl.uniform1i(at.shading, { cel: 1, unlit: 2 }[settings.shading] ?? 0);
+      gl.uniform1f(at.bands, clamp(Math.round(settings.bands ?? DEFAULTS.bands), 1, 6));
       // Where the environment light is, as a sun's, how far round it
       // reaches and how softly it fades
       gl.uniform3fv(at.envDir, sunDirection({ azimuth: settings.envAzimuth ?? 160, elevation: settings.envElevation ?? 20 }));
@@ -2808,7 +2856,8 @@
       // lines as wide at any size the image's made
       let lit = frame.scene;
       const edgeStrength = clamp(settings.edge ?? 0, 0, 400) / 100;
-      if (edgeStrength > 0) {
+      const inkStrength = clamp(settings.ink ?? 0, 0, 100) / 100;
+      if (edgeStrength > 0 || inkStrength > 0) {
         if (!frame.normals) {
           // Half floats where they can be drawn into, so depth doesn't band
           frame.normals = colorTarget(inner, innerHeight, gl.getExtension("EXT_color_buffer_float") ? gl.RGBA16F : gl.RGBA8);
@@ -2833,8 +2882,10 @@
         gl.uniform1f(normalAt.far, clipFar);
         gl.enable(gl.DEPTH_TEST);
         gl.disable(gl.BLEND);
+        // Cut-out parts, as sparkles or leaves on cards, would show as their
+        // whole card here, so they're left without lines
         for (const part of parts) {
-          if (part.look.blend) continue;
+          if (part.look.blend || part.look.cutoff >= 0) continue;
           if (part.look.doubleSided) gl.disable(gl.CULL_FACE);
           else gl.enable(gl.CULL_FACE);
           gl.bindVertexArray(part.vao);
@@ -2847,6 +2898,8 @@
         gl.useProgram(edgeProgram);
         gl.uniform1f(edgeAt.radius, Math.max(1, (0.001 + (clamp(settings.edgeWidth ?? DEFAULTS.edgeWidth, 0, 100) / 100) * 0.008) * Math.min(inner, innerHeight)));
         gl.uniform3fv(edgeAt.edgeColor, [1, 3, 5].map((at) => (parseInt(settings.edgeColor.slice(at, at + 2), 16) / 255) * edgeStrength));
+        gl.uniform1f(edgeAt.inkRadius, Math.max(1, (0.0005 + (clamp(settings.inkWidth ?? DEFAULTS.inkWidth, 0, 100) / 100) * 0.006) * Math.min(inner, innerHeight)));
+        gl.uniform4fv(edgeAt.ink, [...[1, 3, 5].map((at) => (parseInt((settings.inkColor ?? DEFAULTS.inkColor).slice(at, at + 2), 16) / 255)), inkStrength]);
         gl.activeTexture(gl.TEXTURE4);
         gl.bindTexture(gl.TEXTURE_2D, frame.normals.texture);
         gl.activeTexture(gl.TEXTURE0);
@@ -3142,6 +3195,18 @@
         { value: "stylized", label: "Stylized", title: "As bright as Specular says however wide Shininess makes them, for a glossy, illustrated look" },
       ],
     },
+    {
+      key: "shading",
+      label: "Shading",
+      choices: [
+        { value: "smooth", label: "Smooth", title: "Light falling off smoothly, as it really does" },
+        { value: "cel", label: "Cel", title: "Light in a few flat bands with hard edges, as a cartoon is painted" },
+        { value: "unlit", label: "Unlit", title: "The colors and textures as they were painted, whatever the lights" },
+      ],
+    },
+    { key: "bands", label: "Bands", min: 1, max: 6, unit: "", visible: (settings) => settings.shading === "cel", hint: "How many flat steps the light falls off in" },
+    { key: "ink", label: "Ink", min: 0, max: 100, unit: "%", color: "inkColor", colorLabel: "Ink color", hint: "A dark line round the outline and along the creases, as drawn in ink" },
+    { key: "inkWidth", label: "Ink width", min: 0, max: 100, unit: "%", visible: (settings) => settings.ink > 0 },
     { key: "glass", label: "Glass", min: 0, max: 100, unit: "%", hint: "Clear, smooth glass: what's behind shows through, tinted deeper where it's thicker, with sharp reflections. Made for closed models" },
     { key: "frost", label: "Frost", min: 0, max: 100, unit: "%", visible: (settings) => settings.glass > 0, hint: "From clear glass to milky glass whose shape reads clearly. Its reflections stay sharp either way" },
     { key: "glassDensity", label: "Depth", min: 0, max: 100, unit: "%", visible: (settings) => settings.glass > 0, hint: "How quickly the glass's color deepens with its thickness" },
@@ -3537,7 +3602,11 @@
     });
   };
 
+  // Whether the Materials section is folded away
+  const FOLDED = "ligma-3d-materials-folded";
+
   const ICONS = {
+    chevron: `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.5 6.75 8 9.25l2.5-2.5"/></svg>`,
     expand: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 6.5h4v4M10.5 17.5h-4v-4M17.5 6.5l-4.5 4.5M6.5 17.5l4.5-4.5"/></svg>`,
     collapse: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M17.5 10.5h-4v-4M6.5 13.5h4v4M13.5 10.5l4-4M10.5 13.5l-4 4"/></svg>`,
     sun: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M12 5.5v1.5M12 17v1.5M5.5 12H7M17 12h1.5M7.4 7.4l1.06 1.06M15.54 15.54l1.06 1.06M7.4 16.6l1.06-1.06M15.54 8.46l1.06-1.06"/></svg>`,
@@ -3775,7 +3844,31 @@
     const looks = scene.materials.length > 1 ? scene.materials : scene.materials.slice(0, 1);
     const head = box.appendChild(document.createElement("div"));
     head.className = "section with-action";
-    head.append(looks.length > 1 ? "Materials" : "Texture");
+    // Folded away, for a model of many materials, and kept so for every
+    // model until it's opened again
+    const toggle = head.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "fold" }));
+    toggle.append(looks.length > 1 ? "Materials" : "Texture");
+    toggle.insertAdjacentHTML("beforeend", ICONS.chevron);
+    const list = document.createElement("div");
+    list.className = "rows";
+    list.id = `ligma-3d-materials-${current.settings.model ?? "model"}`;
+    toggle.setAttribute("aria-controls", list.id);
+    const fold = (folded) => {
+      list.hidden = folded;
+      toggle.setAttribute("aria-expanded", String(!folded));
+      toggle.title = folded ? "Show materials" : "Hide materials";
+    };
+    let folded = false;
+    try {
+      folded = localStorage.getItem(FOLDED) === "1";
+    } catch {}
+    fold(folded);
+    toggle.addEventListener("click", () => {
+      fold(!list.hidden);
+      try {
+        localStorage.setItem(FOLDED, list.hidden ? "1" : "0");
+      } catch {}
+    });
     // OBJ, glTF and FBX files name others, which can be added after
     if (["obj", "gltf", "fbx"].includes(scene.kind)) {
       const input = box.appendChild(Object.assign(document.createElement("input"), { type: "file", multiple: true, accept: `.mtl,.bin,${IMAGE_TYPES}`, hidden: true }));
@@ -3790,7 +3883,8 @@
       });
     }
     const rows = looks.map((look) => materialRow(current, look));
-    for (const { row } of rows) box.append(row);
+    for (const { row } of rows) list.append(row);
+    box.append(list);
     current.syncTexture = () => {
       for (const { sync } of rows) sync();
     };
@@ -4408,8 +4502,8 @@
     if (!current.presets || current.mode !== "lights") return;
     const chosen = presetOf(current.settings);
     for (const { preset, button } of current.presets) button.setAttribute("aria-pressed", String(preset === chosen));
-    const { rx, ry, rz, scale, fit, fitScale, fov, alpha, textures, bare, plain, plainColor, quality, specular, shininess, highlights, metalness, glass, frost } = current.settings;
-    const key = JSON.stringify([rx, ry, rz, scale, fit, fitScale, fov, alpha, textures, bare, plain, plainColor, quality, specular, shininess, highlights, metalness, glass, frost, current.scene.picked.size]);
+    const { rx, ry, rz, scale, fit, fitScale, fov, alpha, textures, bare, plain, plainColor, quality, specular, shininess, highlights, shading, bands, ink, inkWidth, inkColor, metalness, glass, frost } = current.settings;
+    const key = JSON.stringify([rx, ry, rz, scale, fit, fitScale, fov, alpha, textures, bare, plain, plainColor, quality, specular, shininess, highlights, shading, bands, ink, inkWidth, inkColor, metalness, glass, frost, current.scene.picked.size]);
     if (current.drawn === key) return;
     current.drawn = key;
     clearTimeout(current.presetTimer);
@@ -4918,6 +5012,12 @@
     [${ROOT}="panel"] button.icon { display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 5px; background: none; color: var(--color-icon, #fff); }
     [${ROOT}="panel"] button.icon:hover { background: var(--color-bg-hover, #383838); }
     [${ROOT}="panel"] .section.with-action { display: flex; align-items: center; justify-content: space-between; height: 24px; padding: 8px 0 4px; margin-right: -8px; box-sizing: content-box; }
+    [${ROOT}="panel"] .section .fold { display: inline-flex; align-items: center; gap: 2px; height: 24px; margin-left: -4px; padding: 0 2px 0 4px; border: 0; border-radius: 5px; background: none; color: inherit; font: inherit; cursor: default; }
+    [${ROOT}="panel"] .section .fold:hover { background: var(--color-bg-hover, #383838); }
+    [${ROOT}="panel"] .section .fold svg { color: var(--color-icon-secondary, var(--color-icon, #b3b3b3)); transition: transform 120ms ease-out; }
+    [${ROOT}="panel"] .section .fold[aria-expanded="false"] svg { transform: rotate(-90deg); }
+    [${ROOT}="panel"] .rows[hidden] { display: none; }
+    [${ROOT}="panel"] .section .fold:focus-visible { outline: 2px solid var(--color-border-selected, #0d99ff); outline-offset: -2px; }
     [${ROOT}="panel"] .section.with-action .icon { color: var(--color-icon-secondary, var(--color-icon, #b3b3b3)); }
     [${ROOT}="panel"] .section.with-action .icon:hover { color: var(--color-icon, #fff); background: var(--color-bg-hover, #383838); }
     [${ROOT}="panel"] .texture { display: flex; align-items: center; gap: 2px; height: 32px; margin: 0 -8px 0 -6px; padding: 0 0 0 2px; border-radius: 5px; }
