@@ -9,7 +9,7 @@ Every release needs a section here, headed `## <version> - <date>`, before it's 
 - Lights mode places each light: drag suns round the model and point lights through the scene, up to eight, each with its intensity, color and size. Presets set the lighting whole, from Studio and Soft to Sunset and Night, and Copy lighting carries it to another 3D layer.
 - Standard is quick to draw. Enhanced draws as Blender's Eevee does, at about the same cost: soft shadows, contact shadows where parts touch and shade in the creases.
 - Materials take a texture each, picked or dropped on their row, and a model's own textures can be turned off. Plain gives the colors and textures way to one color, and Glass makes the model clear or frosted glass. Highlights are Realistic, as light really reflects, or Stylized, as bright as Specular says. Shading can be Cel, in flat bands as a cartoon, or Unlit, as the textures were painted, and Ink draws a line round the outline and creases.
-- Models without smooth normals, as STL files come, are smoothed, keeping their sharp edges.
+- Models without smooth normals, as STL files come, or saved with flat faces, are smoothed, keeping their sharp edges.
 
 ## 0.46.3 - 2026-11-26
 

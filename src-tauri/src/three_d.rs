@@ -244,6 +244,32 @@ fn siblings(model: &std::path::Path) -> Vec<(String, Vec<u8>)> {
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
             .unwrap_or_default()
     };
+    // Images named for any of `names`, as materials or the model, in the
+    // folder, its texture folders or a texture folder beside it, as
+    // Sketchfab's downloads keep them
+    let named_images = |names: &[String]| -> Vec<PathBuf> {
+        let plain = |text: &str| text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+        let names: Vec<String> = names.iter().map(|name| plain(name)).filter(|name| name.len() >= 3).collect();
+        let mut places: Vec<PathBuf> = ["", "textures", "Textures", "maps", "images"].iter().map(|sub| folder.join(sub)).collect();
+        if let Some(parent) = folder.parent() {
+            places.extend(["textures", "Textures", "maps", "images"].iter().map(|sub| parent.join(sub)));
+        }
+        let mut images: Vec<PathBuf> = Vec::new();
+        for place in places {
+            let Ok(place) = place.canonicalize() else { continue };
+            for entry in std::fs::read_dir(&place).into_iter().flatten().flatten().take(1000) {
+                let path = entry.path();
+                let image = kind(&path) != "mtl" && kind(&path) != "bin" && KINDS.contains(&kind(&path).as_str());
+                let named = path.file_stem().is_some_and(|stem| names.iter().any(|name| plain(&stem.to_string_lossy()).contains(name.as_str())));
+                if image && named && entry.metadata().is_ok_and(|meta| meta.is_file()) && !images.contains(&path) {
+                    images.push(path);
+                }
+            }
+        }
+        images.sort();
+        images.truncate(32);
+        images
+    };
     match kind(model).as_str() {
         "obj" => {
             let source = read_text(model);
@@ -318,26 +344,8 @@ fn siblings(model: &std::path::Path) -> Vec<(String, Vec<u8>)> {
             // for the model, as Sketchfab's downloads come without their
             // .mtl and with the textures in a folder beside the model's
             if wanted.iter().any(|material| !given.contains(material)) || (wanted.is_empty() && found.is_empty()) {
-                let plain = |text: &str| text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
-                let names: Vec<String> = wanted.iter().filter(|material| !given.contains(*material)).map(|material| plain(material)).chain([plain(&stem)]).filter(|name| name.len() >= 3).collect();
-                let mut places: Vec<PathBuf> = ["", "textures", "Textures", "maps", "images"].iter().map(|sub| folder.join(sub)).collect();
-                if let Some(parent) = folder.parent() {
-                    places.extend(["textures", "Textures", "maps", "images"].iter().map(|sub| parent.join(sub)));
-                }
-                let mut images: Vec<PathBuf> = Vec::new();
-                for place in places {
-                    let Ok(place) = place.canonicalize() else { continue };
-                    for entry in std::fs::read_dir(&place).into_iter().flatten().flatten().take(1000) {
-                        let path = entry.path();
-                        let image = kind(&path) != "mtl" && kind(&path) != "bin" && KINDS.contains(&kind(&path).as_str());
-                        let named = path.file_stem().is_some_and(|stem| names.iter().any(|name| plain(&stem.to_string_lossy()).contains(name.as_str())));
-                        if image && named && entry.metadata().is_ok_and(|meta| meta.is_file()) && !images.contains(&path) {
-                            images.push(path);
-                        }
-                    }
-                }
-                images.sort();
-                for image in images.into_iter().take(32) {
+                let names: Vec<String> = wanted.iter().filter(|material| !given.contains(*material)).cloned().chain([stem.clone()]).collect();
+                for image in named_images(&names) {
                     add(Some(image), &mut found);
                 }
             }
@@ -354,8 +362,15 @@ fn siblings(model: &std::path::Path) -> Vec<(String, Vec<u8>)> {
             }
         }
         "fbx" => {
-            for name in fbx_images(&std::fs::metadata(model).ok().filter(|meta| meta.len() <= 512 << 20).and_then(|_| std::fs::read(model).ok()).unwrap_or_default()) {
+            let bytes = std::fs::metadata(model).ok().filter(|meta| meta.len() <= 512 << 20).and_then(|_| std::fs::read(model).ok()).unwrap_or_default();
+            for name in fbx_images(&bytes) {
                 add(find(&folder, &name), &mut found);
+            }
+            // Materials it names no image for take those named for them
+            if found.is_empty() {
+                for image in named_images(&fbx_materials(&bytes)) {
+                    add(Some(image), &mut found);
+                }
             }
         }
         _ => {}
@@ -413,6 +428,40 @@ fn fbx_images(bytes: &[u8]) -> Vec<String> {
             if names.len() >= 200 {
                 break;
             }
+        }
+    }
+    names
+}
+
+/// The names of an FBX's materials, binary (`Name\x00\x01Material`) or text
+/// (`"Material::Name"`)
+#[cfg(any(windows, target_os = "macos"))]
+fn fbx_materials(bytes: &[u8]) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut add = |name: &[u8]| {
+        let name = String::from_utf8_lossy(name).trim().to_owned();
+        if !name.is_empty() && name.len() <= 200 && !names.contains(&name) && names.len() < 200 {
+            names.push(name);
+        }
+    };
+    for marker in [&b"\x00\x01Material"[..], &b"Material::"[..]] {
+        let mut at = 0;
+        while let Some(found) = bytes[at..].windows(marker.len()).position(|window| window == marker) {
+            let here = at + found;
+            if marker[0] == 0 {
+                // Its length is saved before it, counting the marker
+                let start = (here.saturating_sub(200)..=here).rev().find(|&start| {
+                    start >= 4 && u32::from_le_bytes([bytes[start - 4], bytes[start - 3], bytes[start - 2], bytes[start - 1]]) as usize == here - start + marker.len()
+                });
+                if let Some(start) = start {
+                    add(&bytes[start..here]);
+                }
+            } else {
+                let start = here + marker.len();
+                let end = bytes[start..].iter().take(200).position(|byte| matches!(byte, b'"' | 0..=0x1f)).map_or(start, |length| start + length);
+                add(&bytes[start..end]);
+            }
+            at = here + marker.len();
         }
     }
     names
@@ -553,6 +602,27 @@ v 0 0 0
         let names: Vec<String> = siblings(&root.join("source").join("cat toy.obj")).into_iter().map(|(name, _)| name).collect();
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(names, ["textures/cat_toy_Fur_SG_Diffuse.png", "textures/cat_toy_Fur_SG_Diffuse1.png"]);
+    }
+
+    #[test]
+    fn takes_textures_named_for_an_fbx_materials_beside_it() {
+        let root = std::env::temp_dir().join(format!("ligma-3d-test-fbx-names-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("source")).unwrap();
+        std::fs::create_dir_all(root.join("textures")).unwrap();
+        let mut fbx = b"Kaydara FBX Binary  ".to_vec();
+        for name in ["Hair", "Outline_Hair", "Coat"] {
+            let field = [name.as_bytes(), &[0, 1], b"Material"].concat();
+            fbx.push(b'S');
+            fbx.extend_from_slice(&(field.len() as u32).to_le_bytes());
+            fbx.extend_from_slice(&field);
+        }
+        std::fs::write(root.join("source").join("witch.fbx"), fbx).unwrap();
+        for name in ["Hair.png", "Coat.png", "Unrelated.png"] {
+            std::fs::write(root.join("textures").join(name), b"image").unwrap();
+        }
+        let names: Vec<String> = siblings(&root.join("source").join("witch.fbx")).into_iter().map(|(name, _)| name).collect();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(names, ["textures/Coat.png", "textures/Hair.png"]);
     }
 
     #[test]

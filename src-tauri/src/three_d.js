@@ -137,6 +137,34 @@
   // place, as STL files and some others come as separate triangles, but
   // kept sharp where faces meet at more than 60°, as Blender's auto smooth
   // keeps a box's edges
+  // Smooth normals for a mesh whose corners mostly have their face's own
+  // normal, where most faces meet their neighbors at a slight angle, as a
+  // curved surface saved with flat faces does, rather than at a box's hard
+  // edges; else null
+  const faceted = (positions, indices, normals) => {
+    const faces = Math.floor(indices.length / 3);
+    if (faces < 24) return null;
+    const step = Math.max(1, Math.floor(faces / 2000));
+    let [flat, seen] = [0, 0];
+    for (let f = 0; f < faces; f += step) {
+      const [a, b, c] = [indices[f * 3] * 3, indices[f * 3 + 1] * 3, indices[f * 3 + 2] * 3];
+      const [ux, uy, uz] = [positions[b] - positions[a], positions[b + 1] - positions[a + 1], positions[b + 2] - positions[a + 2]];
+      const [vx, vy, vz] = [positions[c] - positions[a], positions[c + 1] - positions[a + 1], positions[c + 2] - positions[a + 2]];
+      const face = [uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx];
+      const length = Math.hypot(...face);
+      if (!length) continue;
+      seen++;
+      if ([a, b, c].every((at) => Math.abs(face[0] * normals[at] + face[1] * normals[at + 1] + face[2] * normals[at + 2]) / length > 0.9995)) flat++;
+    }
+    if (!seen || flat / seen < 0.6) return null;
+    // Smoothing these would round a box, so only when the faces mostly
+    // turn gently from one to the next
+    const smooth = computeNormals(positions, indices);
+    let gentle = 0;
+    for (let i = 0; i < smooth.length; i += 3 * step) if (smooth[i] * normals[i] + smooth[i + 1] * normals[i + 1] + smooth[i + 2] * normals[i + 2] < 0.9999) gentle++;
+    return gentle / Math.ceil(smooth.length / (3 * step)) > 0.3 ? smooth : null;
+  };
+
   const computeNormals = (positions, indices) => {
     const limit = Math.cos(Math.PI / 3);
     const faces = Math.floor(indices.length / 3);
@@ -201,6 +229,7 @@
   // Without normals, each corner gets its own vertex first, so an edge
   // kept sharp can have a normal on either side of it
   const mesh = (positions, indices, { normals, uvs, colors, material: look } = {}) => {
+    const given = !!normals;
     if (!normals) {
       const corner = (list, size) => {
         if (!list) return null;
@@ -212,7 +241,11 @@
       indices = Uint32Array.from({ length: indices.length }, (_, i) => i);
       normals = computeNormals(positions, indices);
     }
-    return { positions, indices, normals, uvs: uvs ?? null, colors: colors ?? null, material: look ?? material() };
+    // A mesh saved with flat faces, each corner given its face's normal,
+    // as some exports are, gets smooth normals as well, kept sharp past
+    // 60° as Blender's auto smooth keeps them, for Smooth shading to use
+    const smoothed = given ? faceted(positions, indices, normals) : null;
+    return { positions, indices, normals, smoothed, uvs: uvs ?? null, colors: colors ?? null, material: look ?? material() };
   };
 
   // The middle of the model and the radius of a sphere around it, so it
@@ -599,6 +632,87 @@
   const NOT_COLOR = /normal|nrm|rough|metal|gloss|spec|occlusion|height|displace|bump|opacity|emissi|mask/i;
   const NOT_COLOR_END = /[_\-. ](ao|n|r|m|h|orm|arm|mra)$/i;
 
+  // Materials with no texture of their own, as an OBJ's without its .mtl
+  // or an FBX's that names none, take the first color image named for
+  // them, as Sketchfab's downloads come. An OBJ's with no .mtl then take
+  // the color images left, in turn, by the materials' names: a download
+  // can name `x_Diffuse`, `x_Diffuse1` and `x_Diffuse2` for materials 2, 1
+  // and 3. Outlines, and maps of other kinds, are left alone
+  const dress = async (meshes, images, resolve) => {
+    const byName = new Map();
+    for (const each of meshes) {
+      const look = each.material;
+      if (look.texture || !each.uvs || !each.indices.length) continue;
+      if (!byName.has(look.name)) byName.set(look.name, { look, meshes: [] });
+      byName.get(look.name).meshes.push(each);
+    }
+    const bare = [...byName.keys()];
+    if (bare.length && images.length) {
+      const plain = (text) => text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+      const stemOf = (key) => baseName(key).replace(/\.[^.]+$/, "");
+      const order = (a, b) => stemOf(a).localeCompare(stemOf(b), undefined, { numeric: true });
+      const colors = images.filter((key) => !NOT_COLOR.test(stemOf(key)) && !NOT_COLOR_END.test(stemOf(key))).sort(order);
+      const pairs = new Map();
+      for (const name of bare) {
+        const key = plain(name).length >= 3 && !/outline/i.test(name) && colors.find((each) => ![...pairs.values()].includes(each) && plain(stemOf(each)).includes(plain(name)));
+        if (key) pairs.set(name, key);
+      }
+      const left = colors.filter((each) => ![...pairs.values()].includes(each));
+      const guessed = bare.filter((name) => byName.get(name).look.guessed && !/outline/i.test(name));
+      for (const name of guessed.sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))) if (!pairs.has(name) && left.length) pairs.set(name, left.shift());
+      const decoded = new Map();
+      for (const [name, key] of pairs) {
+        if (!decoded.has(key)) decoded.set(key, await bitmap(resolve(key), MIME[extension(key)]));
+        const texture = decoded.get(key);
+        if (!texture) continue;
+        const { look } = byName.get(name);
+        Object.assign(look, { texture, plain: false });
+        look.color = [1, 1, 1, look.color[3] ?? 1];
+      }
+      // Small cards left over, as sparkles drawn white on black in a corner
+      // of another image, take that corner of the image darkest there with
+      // something bright on it, black cut away
+      for (const name of bare.filter((each) => !byName.get(each).look.texture)) {
+        const { look, meshes: cards } = byName.get(name);
+        let [u0, v0, u1, v1] = [Infinity, Infinity, -Infinity, -Infinity];
+        for (const { uvs } of cards) for (let i = 0; i < uvs.length; i += 2) [u0, v0, u1, v1] = [Math.min(u0, uvs[i]), Math.min(v0, uvs[i + 1]), Math.max(u1, uvs[i]), Math.max(v1, uvs[i + 1])];
+        if (u0 < 0 || v0 < 0 || u1 > 1 || v1 > 1 || (u1 - u0) * (v1 - v0) > 0.05) continue;
+        let best = null;
+        for (const image of new Set(decoded.values())) {
+          if (!image) continue;
+          const [x, y, w, h] = [Math.floor(u0 * image.width), Math.floor(v0 * image.height), Math.max(1, Math.ceil((u1 - u0) * image.width)), Math.max(1, Math.ceil((v1 - v0) * image.height))];
+          const canvas = new OffscreenCanvas(w, h);
+          const context = canvas.getContext("2d");
+          context.drawImage(image, x, y, w, h, 0, 0, w, h);
+          const pixels = context.getImageData(0, 0, w, h);
+          let [sum, bright] = [0, 0];
+          for (let i = 0; i < pixels.data.length; i += 4) {
+            const light = Math.max(pixels.data[i], pixels.data[i + 1], pixels.data[i + 2]) / 255;
+            sum += light;
+            if (light > 0.6) bright++;
+          }
+          const mean = sum / (w * h);
+          if (mean < 0.4 && bright > w * h * 0.01 && (!best || mean < best.mean)) best = { mean, canvas, context, pixels };
+        }
+        if (!best) continue;
+        const { canvas, context, pixels } = best;
+        for (let i = 0; i < pixels.data.length; i += 4) pixels.data[i + 3] = Math.max(pixels.data[i], pixels.data[i + 1], pixels.data[i + 2]);
+        context.putImageData(pixels, 0, 0);
+        for (const { uvs } of cards) for (let i = 0; i < uvs.length; i += 2) [uvs[i], uvs[i + 1]] = [(uvs[i] - u0) / (u1 - u0 || 1), (uvs[i + 1] - v0) / (v1 - v0 || 1)];
+        Object.assign(look, { color: [1, 1, 1, 1], texture: await createImageBitmap(canvas, { premultiplyAlpha: "none" }), cutoff: 0.5, emissive: [0.6, 0.6, 0.6], plain: false });
+      }
+    }
+    // An outline drawn as a shell turned inside out round the model, which
+    // shows only where the model's edge is, wants back faces hidden, and
+    // the rest of the model was made to be seen that way too. The shell
+    // casts no shadow
+    for (const each of meshes) each.shell = each.indices.length >= 36 && insideOut(each.positions, each.indices);
+    if (meshes.some((each) => each.shell)) for (const each of meshes) each.material.doubleSided = false;
+    // One with no texture of its own is an ink line, whatever plain color
+    // the file leaves it, as a toon shader draws it
+    for (const each of meshes) if (each.shell && !each.material.texture) Object.assign(each.material, { color: [0.02, 0.02, 0.025, 1], rough: 1, plain: false });
+  };
+
   // Whether a mesh faces in, as a shell turned inside out does: rays out
   // from its faces, along their normals, mostly hit the mesh again. Tests
   // about 200 faces against all of them
@@ -729,68 +843,6 @@
       for (const [name, look] of parsed) if (!looks.has(name) && (!wanted.size || wanted.has(name))) looks.set(name, look);
       if (!wanted.size) break;
     }
-    // Materials no .mtl defines take the first color image named for them,
-    // as Sketchfab's downloads come without their .mtl, then the color
-    // images left, in turn, by the materials' names: a download can name
-    // `x_Diffuse`, `x_Diffuse1` and `x_Diffuse2` for materials 2, 1 and 3.
-    // Maps of other kinds are left alone
-    const bare = [...groups.values()].filter((each) => each.indices.length && each.textured && !looks.has(each.name)).map((each) => each.name);
-    if (bare.length) {
-      const plain = (text) => text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
-      const stemOf = (key) => baseName(key).replace(/\.[^.]+$/, "");
-      const order = (a, b) => stemOf(a).localeCompare(stemOf(b), undefined, { numeric: true });
-      const colors = images.filter((key) => !NOT_COLOR.test(stemOf(key)) && !NOT_COLOR_END.test(stemOf(key))).sort(order);
-      const pairs = new Map();
-      for (const name of bare) {
-        const key = plain(name).length >= 3 && colors.find((each) => ![...pairs.values()].includes(each) && plain(stemOf(each)).includes(plain(name)));
-        if (key) pairs.set(name, key);
-      }
-      const left = colors.filter((each) => ![...pairs.values()].includes(each));
-      for (const name of [...bare].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))) if (!pairs.has(name) && left.length) pairs.set(name, left.shift());
-      const decoded = new Map();
-      for (const [name, key] of pairs) {
-        if (!decoded.has(key)) decoded.set(key, await bitmap(resolve(key), MIME[extension(key)]));
-        if (decoded.get(key)) looks.set(name, material({ name, color: [1, 1, 1, 1], texture: decoded.get(key) }));
-      }
-      // Small cards left over, as sparkles drawn white on black in a corner
-      // of another image, take that corner of the image darkest there with
-      // something bright on it, black cut away
-      for (const name of bare.filter((each) => !looks.has(each))) {
-        const { uvs } = groups.get(name);
-        let [u0, v0, u1, v1] = [Infinity, Infinity, -Infinity, -Infinity];
-        for (let i = 0; i < uvs.length; i += 2) [u0, v0, u1, v1] = [Math.min(u0, uvs[i]), Math.min(v0, uvs[i + 1]), Math.max(u1, uvs[i]), Math.max(v1, uvs[i + 1])];
-        if (u0 < 0 || v0 < 0 || u1 > 1 || v1 > 1 || (u1 - u0) * (v1 - v0) > 0.05) continue;
-        let best = null;
-        for (const image of new Set(decoded.values())) {
-          if (!image) continue;
-          const [x, y, w, h] = [Math.floor(u0 * image.width), Math.floor(v0 * image.height), Math.max(1, Math.ceil((u1 - u0) * image.width)), Math.max(1, Math.ceil((v1 - v0) * image.height))];
-          const canvas = new OffscreenCanvas(w, h);
-          const context = canvas.getContext("2d");
-          context.drawImage(image, x, y, w, h, 0, 0, w, h);
-          const pixels = context.getImageData(0, 0, w, h);
-          let [sum, bright] = [0, 0];
-          for (let i = 0; i < pixels.data.length; i += 4) {
-            const light = Math.max(pixels.data[i], pixels.data[i + 1], pixels.data[i + 2]) / 255;
-            sum += light;
-            if (light > 0.6) bright++;
-          }
-          const mean = sum / (w * h);
-          if (mean < 0.4 && bright > w * h * 0.01 && (!best || mean < best.mean)) best = { mean, canvas, context, pixels };
-        }
-        if (!best) continue;
-        const { canvas, context, pixels } = best;
-        for (let i = 0; i < pixels.data.length; i += 4) pixels.data[i + 3] = Math.max(pixels.data[i], pixels.data[i + 1], pixels.data[i + 2]);
-        context.putImageData(pixels, 0, 0);
-        for (let i = 0; i < uvs.length; i += 2) [uvs[i], uvs[i + 1]] = [(uvs[i] - u0) / (u1 - u0 || 1), (uvs[i + 1] - v0) / (v1 - v0 || 1)];
-        looks.set(name, material({ name, color: [1, 1, 1, 1], texture: await createImageBitmap(canvas, { premultiplyAlpha: "none" }), cutoff: 0.5, emissive: [0.6, 0.6, 0.6] }));
-      }
-    }
-    // An outline drawn as a shell turned inside out round the model, which
-    // shows only where the model's edge is, wants back faces hidden, and
-    // the rest of the model was made to be seen that way too
-    for (const each of groups.values()) each.shell = each.indices.length >= 36 && insideOut(each.positions, each.indices);
-    const culled = [...groups.values()].some((each) => each.shell);
-    if (culled) for (const look of looks.values()) look.doubleSided = false;
     // Named but found nowhere, nor any other that fits
     if (!ranked.length) for (const name of named) resolve(name);
     const meshes = [];
@@ -798,7 +850,8 @@
       if (!each.indices.length) continue;
       const vertices = new Float32Array(each.positions);
       const indices = Uint32Array.from(each.indices);
-      const look = looks.get(each.name) ?? material({ name: each.name, color: [0.7, 0.7, 0.7, 1], plain: true, doubleSided: !culled });
+      if (!looks.has(each.name)) looks.set(each.name, material({ name: each.name, color: [0.7, 0.7, 0.7, 1], plain: true, guessed: true }));
+      const look = looks.get(each.name);
       meshes.push(
         mesh(vertices, indices, {
           normals: each.missing ? null : new Float32Array(each.normals),
@@ -807,8 +860,8 @@
           material: look,
         }),
       );
-      meshes.at(-1).shell = each.shell;
     }
+    await dress(meshes, images, resolve);
     return finish(meshes);
   };
 
@@ -1006,7 +1059,7 @@
     return out;
   };
 
-  const parseFbx = async (bytes, resolve) => {
+  const parseFbx = async (bytes, resolve, named = []) => {
     const binary = bytes.length > 27 && text(bytes.subarray(0, 20)) === "Kaydara FBX Binary  ";
     const top = binary ? fbxBinary(bytes) : fbxText(text(bytes));
     const section = (name) => top.find((each) => each.name === name);
@@ -1252,6 +1305,7 @@
       }
     }
     await Promise.all(pending);
+    await dress(meshes, named, resolve);
     return finish(meshes);
   };
 
@@ -1292,12 +1346,12 @@
     const bytes = files.get(baseName(name));
     const kind = extension(name);
     let scene;
+    const images = [...files.keys()].filter((key) => MIME[extension(key)]);
     if (kind === "glb") scene = await parseGlb(bytes, resolve);
     else if (kind === "gltf") scene = await parseGltf(JSON.parse(text(bytes)), null, resolve);
-    else if (kind === "fbx") scene = await parseFbx(bytes, resolve);
+    else if (kind === "fbx") scene = await parseFbx(bytes, resolve, images);
     else if (kind === "obj") {
       const libraries = [...files].filter(([key]) => key.endsWith(".mtl"));
-      const images = [...files.keys()].filter((key) => MIME[extension(key)]);
       scene = await parseObj(text(bytes), resolve, baseName(name).replace(/\.obj$/, ""), libraries, images);
     }
     else scene = parseStl(bytes);
@@ -1394,7 +1448,7 @@
     elevation: Number.isFinite(value.elevation) ? clamp(value.elevation, -90, 90) : 35,
     position: Array.isArray(value.position) && value.position.length === 3 && value.position.every(Number.isFinite) ? value.position.map((each) => clamp(each, -20, 20)) : [...KEY_LIGHT.position],
   });
-  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fit: true, fitScale: 100, fov: 40, alpha: "cutout", lights: [KEY_LIGHT], ambient: 35, ambientColor: "#ffffff", rim: 0, rimWidth: 50, rimColor: "#ffffff", env: 20, envColor: "#ffffff", envAzimuth: -30, envElevation: 55, envSize: 50, envSoftness: 70, edge: 0, edgeWidth: 30, edgeColor: "#ffffff", glow: 0, glowSize: 40, quality: "standard", softness: 35, specular: 40, shininess: 50, highlights: "realistic", shading: "smooth", bands: 3, ink: 0, inkWidth: 30, inkColor: "#1e1e1e", plain: 0, plainColor: "#d9d9d9", bare: [], metalness: 0, glass: 0, frost: 60, glassDensity: 60, refraction: 40, textures: {}, resolution: 2 };
+  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fit: true, fitScale: 100, fov: 40, alpha: "cutout", lights: [KEY_LIGHT], ambient: 35, ambientColor: "#ffffff", rim: 0, rimWidth: 50, rimColor: "#ffffff", env: 20, envColor: "#ffffff", envAzimuth: -30, envElevation: 55, envSize: 50, envSoftness: 70, edge: 0, edgeWidth: 30, edgeColor: "#ffffff", glow: 0, glowSize: 40, quality: "standard", softness: 35, specular: 40, shininess: 50, highlights: "realistic", smooth: true, shading: "smooth", bands: 3, ink: 0, inkWidth: 30, inkColor: "#1e1e1e", plain: 0, plainColor: "#d9d9d9", bare: [], metalness: 0, glass: 0, frost: 60, glassDensity: 60, refraction: 40, textures: {}, resolution: 2 };
   const settingsOf = (node) => {
     try {
       const saved = JSON.parse(node.getSharedPluginData(PLUGIN, SETTINGS) || "null");
@@ -2384,10 +2438,12 @@
       return entry.picked;
     };
 
-    const upload = (scene) => {
-      if (gpu.has(scene)) return gpu.get(scene);
+    const upload = (scene, smooth) => {
+      if (gpu.has(scene) && gpu.get(scene).smooth === smooth) return gpu.get(scene);
+      forget(scene);
       const textures = new Map();
-      const parts = scene.meshes.map(({ positions, normals, uvs, projected, colors, indices, material: look, shell }) => {
+      const parts = scene.meshes.map(({ positions, normals: own, smoothed, uvs, projected, colors, indices, material: look, shell }) => {
+        const normals = smooth && smoothed ? smoothed : own;
         const vao = gl.createVertexArray();
         gl.bindVertexArray(vao);
         const buffers = [];
@@ -2418,7 +2474,7 @@
         }
         return { vao, buffers, count: indices.length, uvs: !!uvs, colors: !!colors, texture: uvs && !projected ? texture : null, look, shell: !!shell };
       });
-      const entry = { parts, textures: [...textures.values()] };
+      const entry = { parts, textures: [...textures.values()], smooth };
       gpu.set(scene, entry);
       uploaded.add(scene);
       return entry;
@@ -2636,7 +2692,7 @@
       const clipFar = distance + size * 1.2 + 1;
       const projection = perspective(fov, aspect, clipNear, clipFar);
       const turn3 = new Float32Array([turn[0], turn[1], turn[2], turn[4], turn[5], turn[6], turn[8], turn[9], turn[10]]);
-      const entry = upload(scene);
+      const entry = upload(scene, settings.smooth !== false);
       const { parts } = entry;
       const enhanced = settings.quality === "enhanced";
 
@@ -3195,6 +3251,7 @@
         { value: "stylized", label: "Stylized", title: "As bright as Specular says however wide Shininess makes them, for a glossy, illustrated look" },
       ],
     },
+    { key: "smooth", label: "Smooth faces", toggle: true, visible: (settings, current) => !!current?.scene?.meshes.some((each) => each.smoothed), hint: "Smooths a model saved with flat faces, keeping edges sharper than 60°" },
     {
       key: "shading",
       label: "Shading",
@@ -4809,7 +4866,7 @@
     edit.syncTexture?.();
     edit.syncLights?.();
     for (const { control, range, number, swatch, box, buttons, readout, row, get } of edit.fields) {
-      if (row && control.visible) row.hidden = !control.visible(edit.settings);
+      if (row && control.visible) row.hidden = !control.visible(edit.settings, edit);
       const value = get ? get(edit.settings) : control.get ? control.get(edit.settings) : edit.settings[control.key];
       if (buttons) {
         buttons.forEach((button, i) => button.setAttribute("aria-checked", String(control.choices[i].value === value)));
