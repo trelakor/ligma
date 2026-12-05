@@ -44,6 +44,7 @@ mod settings;
 mod split;
 mod tab_menu;
 mod tabs;
+mod three_d;
 #[cfg(target_os = "macos")]
 mod titlebar;
 mod toolbar;
@@ -337,6 +338,7 @@ fn main() {
             toolbar::init(&settings);
             adjustments::init(&settings);
             ai_actions::init(&settings);
+            three_d::init(&settings);
             copy_code::init(&settings);
             lasso::init(&settings);
             effects::init(&settings);

@@ -26,6 +26,10 @@
 //! `clip` shows only parts of a tab, for split view (see split.rs): a layer
 //! mask hides the rest, and a patched `hitTest:` lets clicks there through
 //! to the tab below
+//!
+//! WebKit gives a page the files dropped on it but not where they are.
+//! `remember_drops` notes their paths as a tab takes a drop, for
+//! `dropped_files` (see three_d.rs)
 
 use std::ffi::{c_char, c_void, CStr};
 use std::panic::AssertUnwindSafe;
@@ -308,6 +312,83 @@ pub fn set_background(webview: &Webview, color: tauri::window::Color) {
 
 extern "C" {
     fn class_addMethod(class: *const AnyClass, name: Sel, imp: Imp, types: *const c_char) -> Bool;
+}
+
+/// The files of the last drop on a tab, and `performDragOperation:` of the
+/// tabs' class before `remember_drops`
+static DROPPED: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
+static VIEW_PERFORM_DRAG: OnceLock<Imp> = OnceLock::new();
+
+type PerformDrag = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> Bool;
+
+unsafe extern "C-unwind" fn perform_drag(view: *mut AnyObject, selector: Sel, sender: *mut AnyObject) -> Bool {
+    let mut paths = Vec::new();
+    catching("reading a drop", || {
+        if sender.is_null() {
+            return;
+        }
+        let pasteboard: *mut AnyObject = msg_send![sender, draggingPasteboard];
+        if pasteboard.is_null() {
+            return;
+        }
+        let classes: *mut AnyObject = msg_send![class!(NSArray), arrayWithObject: class!(NSURL)];
+        let key: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: c"NSPasteboardURLReadingFileURLsOnlyKey".as_ptr()];
+        let yes: *mut AnyObject = msg_send![class!(NSNumber), numberWithBool: true];
+        let options: *mut AnyObject = msg_send![class!(NSDictionary), dictionaryWithObject: yes, forKey: key];
+        let urls: *mut AnyObject = msg_send![pasteboard, readObjectsForClasses: classes, options: options];
+        if urls.is_null() {
+            return;
+        }
+        let count: usize = msg_send![urls, count];
+        for i in 0..count.min(1000) {
+            let url: *mut AnyObject = msg_send![urls, objectAtIndex: i];
+            let path: *mut AnyObject = msg_send![url, path];
+            if path.is_null() {
+                continue;
+            }
+            let utf8: *const c_char = msg_send![path, UTF8String];
+            if !utf8.is_null() {
+                paths.push(std::path::PathBuf::from(CStr::from_ptr(utf8).to_string_lossy().into_owned()));
+            }
+        }
+    });
+    *DROPPED.lock().unwrap() = paths;
+    match VIEW_PERFORM_DRAG.get() {
+        Some(imp) => std::mem::transmute::<Imp, PerformDrag>(*imp)(view, selector, sender),
+        None => Bool::NO,
+    }
+}
+
+/// Has the tabs' class note the paths of the files dropped on a tab. Patches
+/// the class of `webview`, so once is enough
+pub fn remember_drops(webview: &Webview) {
+    static PATCHED: Once = Once::new();
+    let _ = webview.with_webview(|platform| unsafe {
+        let view = platform.inner() as *mut AnyObject;
+        if view.is_null() {
+            return;
+        }
+        PATCHED.call_once(|| {
+            let class = (*view).class();
+            let selector = sel!(performDragOperation:);
+            let Some(inherited) = class.instance_method(selector) else {
+                return;
+            };
+            let _ = VIEW_PERFORM_DRAG.set(inherited.implementation());
+            let imp: PerformDrag = perform_drag;
+            let imp = std::mem::transmute::<PerformDrag, Imp>(imp);
+            // Added to the tabs' class alone, unless it has its own already
+            let types = if cfg!(target_arch = "aarch64") { c"B@:@" } else { c"c@:@" };
+            if !class_addMethod(class, selector, imp, types.as_ptr()).as_bool() {
+                inherited.set_implementation(imp);
+            }
+        });
+    });
+}
+
+/// The paths of the files last dropped on a tab
+pub fn dropped_files() -> Vec<std::path::PathBuf> {
+    DROPPED.lock().unwrap().clone()
 }
 
 /// Each clipped tab's WKWebView and the parts it shows, `[left, top,
