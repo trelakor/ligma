@@ -1448,7 +1448,9 @@
     elevation: Number.isFinite(value.elevation) ? clamp(value.elevation, -90, 90) : 35,
     position: Array.isArray(value.position) && value.position.length === 3 && value.position.every(Number.isFinite) ? value.position.map((each) => clamp(each, -20, 20)) : [...KEY_LIGHT.position],
   });
-  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fit: true, fitScale: 100, fov: 40, alpha: "cutout", lights: [KEY_LIGHT], ambient: 35, ambientColor: "#ffffff", rim: 0, rimWidth: 50, rimColor: "#ffffff", env: 20, envColor: "#ffffff", envAzimuth: -30, envElevation: 55, envSize: 50, envSoftness: 70, edge: 0, edgeWidth: 30, edgeColor: "#ffffff", glow: 0, glowSize: 40, quality: "standard", softness: 35, specular: 40, shininess: 50, highlights: "realistic", smooth: true, shading: "smooth", bands: 3, ink: 0, inkWidth: 30, inkColor: "#1e1e1e", plain: 0, plainColor: "#d9d9d9", bare: [], metalness: 0, glass: 0, frost: 60, glassDensity: 60, refraction: 40, textures: {}, resolution: 2 };
+  // Shading types, in the order the shader numbers them
+  const SHADINGS = ["smooth", "cel", "unlit", "halftone", "clay", "gooch", "sketch"];
+  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fit: true, fitScale: 100, fov: 40, alpha: "cutout", lights: [KEY_LIGHT], ambient: 35, ambientColor: "#ffffff", rim: 0, rimWidth: 50, rimColor: "#ffffff", env: 20, envColor: "#ffffff", envAzimuth: -30, envElevation: 55, envSize: 50, envSoftness: 70, edge: 0, edgeWidth: 30, edgeColor: "#ffffff", glow: 0, glowSize: 40, quality: "standard", softness: 35, specular: 40, shininess: 50, highlights: "realistic", smooth: true, shading: "smooth", bands: 3, shadowTint: 0, shadowColor: "#5b4b9e", pattern: 25, clayGloss: 40, warm: 100, warmColor: "#ffc861", cool: 100, coolColor: "#3a5bd0", ink: 0, inkWidth: 30, inkColor: "#1e1e1e", plain: 0, plainColor: "#d9d9d9", bare: [], metalness: 0, glass: 0, frost: 60, glassDensity: 60, refraction: 40, textures: {}, resolution: 2 };
   const settingsOf = (node) => {
     try {
       const saved = JSON.parse(node.getSharedPluginData(PLUGIN, SETTINGS) || "null");
@@ -1460,7 +1462,7 @@
         else if (key === "alpha") out[key] = ["off", "cutout", "blend"].includes(saved[key]) ? saved[key] : value;
         // A layer from before there was a choice keeps the highlights it had
         else if (key === "highlights") out[key] = saved[key] === "realistic" ? "realistic" : "stylized";
-        else if (key === "shading") out[key] = ["smooth", "cel", "unlit"].includes(saved[key]) ? saved[key] : value;
+        else if (key === "shading") out[key] = SHADINGS.includes(saved[key]) ? saved[key] : value;
         // Ray traced, from before there was only Enhanced past Standard
         else if (key === "quality") out[key] = ["enhanced", "raytraced"].includes(saved[key]) ? "enhanced" : "standard";
         else if (key === "lights") {
@@ -1592,9 +1594,16 @@
     uniform float shininess;
     // Highlights as an artist sets them, rather than as light really does
     uniform bool stylized;
-    // 0 smooth, 1 cel, 2 unlit
+    // 0 smooth, 1 cel, 2 unlit, 3 halftone, 4 clay, 5 warm and cool,
+    // 6 sketch
     uniform int shading;
     uniform float bands;
+    uniform vec3 shadowColor;
+    uniform float shadowTint;
+    uniform float pattern;
+    uniform float clayGloss;
+    uniform vec3 warmColor;
+    uniform vec3 coolColor;
     uniform bool enhanced;
     uniform sampler2D depthMap;
     uniform vec2 screenSize;
@@ -1837,6 +1846,8 @@
       vec3 lit = vec3(0.0);
       vec3 shine = vec3(0.0);
       vec3 behind = vec3(0.0);
+      // Each light's color at full strength, for the patterns
+      vec3 peak = vec3(0.0);
       vec3 wall = sqrt(albedo.rgb) * 0.92 * glass;
       vec3 passing = wall * wall;
       for (int i = 0; i < ${MAX_LIGHTS}; i++) {
@@ -1890,27 +1901,58 @@
         lit += c * diffuse * (1.0 - fresnel * 0.5);
         shine += c * highlight;
         behind += lightCol[i] * falloff * max(-facing, 0.0);
+        peak += lightCol[i] * falloff;
       }
       float ao = enhanced && !insidePass ? occlusion(n) : 1.0;
       vec3 aoColor = enhanced ? bounced(ao, albedo.rgb) : vec3(1.0);
       vec3 ambient = sky(n) * aoColor;
       float rim = pow(1.0 - nv, mix(8.0, 1.5, rimWidth));
-      // Cel: the direct light in a few flat bands with hard edges, as a
-      // cartoon is painted, one even ambient light under it, and hard
-      // highlights and rims
-      bool cel = shading == 1;
+      // Cel, halftone and sketch: the direct light drawn as a cartoon or a
+      // print draws it, one even ambient light under it, taking the shadow
+      // color, with hard highlights and rims. Cel steps the light in a few
+      // flat bands; halftone draws the shade in dots and sketch in hatched
+      // lines, finer than the image, so they're the same at any size
+      bool cel = shading == 1 || shading == 3 || shading == 6;
+      float level = dot(lit, vec3(0.2126, 0.7152, 0.0722));
       if (cel) {
-        float level = dot(lit, vec3(0.2126, 0.7152, 0.0722));
+        float top = dot(shine, vec3(0.3333));
+        float edge = fwidth(top) + 1e-3;
+        shine = shine / max(top, 1e-4) * smoothstep(0.35 - edge, 0.35 + edge, top) * min(top, 1.0);
+        ambient = mix(ambientColor, sky(vec3(0.0, 1.0, 0.0)), 0.5) * mix(1.0, ao, 0.5);
+        ambient *= mix(vec3(1.0), shadowColor * 1.6, shadowTint);
+        float rimEdge = fwidth(rim) + 1e-3;
+        rim = smoothstep(0.5 - rimEdge, 0.5 + rimEdge, rim);
+      }
+      if (shading == 1) {
         float scaled = level * bands;
         float soft = fwidth(scaled) * 0.75 + 1e-3;
         float banded = (floor(scaled) + smoothstep(0.5 - soft, 0.5 + soft, fract(scaled))) / bands;
         lit *= banded / max(level, 1e-4);
-        float peak = dot(shine, vec3(0.3333));
-        float edge = fwidth(peak) + 1e-3;
-        shine = shine / max(peak, 1e-4) * smoothstep(0.35 - edge, 0.35 + edge, peak) * min(peak, 1.0);
-        ambient = mix(ambientColor, sky(vec3(0.0, 1.0, 0.0)), 0.5) * mix(1.0, ao, 0.5);
-        float rimEdge = fwidth(rim) + 1e-3;
-        rim = smoothstep(0.5 - rimEdge, 0.5 + rimEdge, rim);
+      } else if (shading == 3 || shading == 6) {
+        float dark = 1.0 - clamp(level / max(dot(peak, vec3(0.2126, 0.7152, 0.0722)), 1e-4), 0.0, 1.0);
+        float cell = max(pattern * screenSize.y, 3.0);
+        vec2 at = gl_FragCoord.xy / cell;
+        float ink = 0.0;
+        if (shading == 3) {
+          // Dots on a grid at 45°, larger the darker
+          vec2 turned = vec2(at.x + at.y, at.y - at.x) * 0.70710678;
+          float d = length(fract(turned) - 0.5) * 2.0;
+          float r = sqrt(dark) * 1.45;
+          float aa = fwidth(d) + 1e-3;
+          ink = 1.0 - smoothstep(r - aa, r + aa, d);
+        } else {
+          // A layer of lines for each step darker, each at its own angle
+          vec3 angles = vec3(0.785398, -0.785398, 0.0);
+          vec3 from = vec3(0.2, 0.5, 0.78);
+          for (int k = 0; k < 3; k++) {
+            vec2 direction = vec2(cos(angles[k]), sin(angles[k]));
+            float d = abs(fract(dot(at, direction) + float(k) * 0.33) - 0.5) * 2.0;
+            float aa = fwidth(d) + 1e-3;
+            float width = 0.28 * smoothstep(from[k], from[k] + 0.15, dark);
+            ink = max(ink, 1.0 - smoothstep(width - aa, width + aa, d));
+          }
+        }
+        lit = peak * (1.0 - ink);
       }
       // What the surface reflects of the surroundings, the sky and ground
       // the ambient light comes from, and less in its creases
@@ -1946,6 +1988,24 @@
         + reflected
         + rimColor * rim * (0.35 + 0.65 * ao)
         + emissive;
+      if (shading == 4) {
+        // Clay: lit as a sculpting app's matcap is, from the upper left
+        // whatever the lights, soft and even, with a sheen as glossy as
+        // asked and a light rim, so its shape reads at a glance
+        vec3 key = normalize(vec3(-0.45, 0.6, 0.65));
+        float d = dot(n, key) * 0.5 + 0.5;
+        vec3 matcap = vec3(0.16) + vec3(0.9) * d * d * (3.0 - 2.0 * d);
+        float sheen = pow(max(dot(reflect(-v, n), key), 0.0), mix(6.0, 120.0, clayGloss)) * clayGloss * 0.9;
+        color = albedo.rgb * matcap * mix(1.0, ao, 0.8) + vec3(sheen) + albedo.rgb * pow(1.0 - nv, 3.0) * 0.3 + emissive;
+      } else if (shading == 5) {
+        // Warm and cool: the lit side toward the warm color and the side
+        // turned away toward the cool one, as technical illustrations
+        // shade, so the shape reads without dark shadows
+        float k = clamp(level / max(dot(peak, vec3(0.2126, 0.7152, 0.0722)), 1e-4), 0.0, 1.0);
+        vec3 cold = albedo.rgb * 0.45 + coolColor * 0.3;
+        vec3 warm = albedo.rgb + warmColor * 0.18;
+        color = mix(cold, warm, k) * mix(1.0, ao, 0.5) + shine + rimColor * rim + emissive;
+      }
       float alpha = albedo.a;
       if (glass > 0.0) {
         // Glass: clear and smooth. Its surface reflects the lights and a
@@ -2803,7 +2863,14 @@
       gl.uniform3fv(at.plainColor, hexToLinear(settings.plainColor ?? DEFAULTS.plainColor));
       const bare = new Set(settings.bare ?? []);
       gl.uniform1i(at.stylized, settings.highlights === "stylized" ? 1 : 0);
-      gl.uniform1i(at.shading, { cel: 1, unlit: 2 }[settings.shading] ?? 0);
+      gl.uniform1i(at.shading, SHADINGS.indexOf(settings.shading) > 0 ? SHADINGS.indexOf(settings.shading) : 0);
+      const rgb = (hex, by = 1) => [1, 3, 5].map((at) => (parseInt(hex.slice(at, at + 2), 16) / 255) ** 2.2 * by);
+      gl.uniform3fv(at.shadowColor, rgb(settings.shadowColor ?? DEFAULTS.shadowColor));
+      gl.uniform1f(at.shadowTint, clamp(settings.shadowTint ?? 0, 0, 100) / 100);
+      gl.uniform1f(at.pattern, 0.002 + (clamp(settings.pattern ?? DEFAULTS.pattern, 0, 100) / 100) * 0.03);
+      gl.uniform1f(at.clayGloss, clamp(settings.clayGloss ?? DEFAULTS.clayGloss, 0, 100) / 100);
+      gl.uniform3fv(at.warmColor, rgb(settings.warmColor ?? DEFAULTS.warmColor, clamp(settings.warm ?? DEFAULTS.warm, 0, 200) / 100));
+      gl.uniform3fv(at.coolColor, rgb(settings.coolColor ?? DEFAULTS.coolColor, clamp(settings.cool ?? DEFAULTS.cool, 0, 200) / 100));
       gl.uniform1f(at.bands, clamp(Math.round(settings.bands ?? DEFAULTS.bands), 1, 6));
       // Where the environment light is, as a sun's, how far round it
       // reaches and how softly it fades
@@ -3261,13 +3328,23 @@
     {
       key: "shading",
       label: "Shading",
+      menu: true,
       choices: [
         { value: "smooth", label: "Smooth", title: "Light falling off smoothly, as it really does" },
         { value: "cel", label: "Cel", title: "Light in a few flat bands with hard edges, as a cartoon is painted" },
+        { value: "halftone", label: "Halftone", title: "Shade drawn in dots, as a comic is printed" },
+        { value: "sketch", label: "Sketch", title: "Shade drawn in hatched pencil lines, more layers the darker" },
+        { value: "clay", label: "Clay", title: "Lit as a sculpting app shows a model, from the upper left whatever the lights, so its shape reads at a glance" },
+        { value: "gooch", label: "Warm & cool", title: "The lit side warm and the side turned away cool, as technical illustrations shade" },
         { value: "unlit", label: "Unlit", title: "The colors and textures as they were painted, whatever the lights" },
       ],
     },
     { key: "bands", label: "Bands", min: 1, max: 6, unit: "", visible: (settings) => settings.shading === "cel", hint: "How many flat steps the light falls off in" },
+    { key: "pattern", label: "Size", min: 0, max: 100, unit: "%", visible: (settings) => ["halftone", "sketch"].includes(settings.shading), hint: "How large the dots or how far apart the lines are, the same at any size of image" },
+    { key: "shadowTint", label: "Shadow", min: 0, max: 100, unit: "%", color: "shadowColor", colorLabel: "Shadow color", visible: (settings) => ["cel", "halftone", "sketch"].includes(settings.shading), hint: "Gives the shade a color of its own, as anime shading does, rather than only darker" },
+    { key: "clayGloss", label: "Sheen", min: 0, max: 100, unit: "%", visible: (settings) => settings.shading === "clay", hint: "From matte clay to a glossy sculpt" },
+    { key: "warm", label: "Warm", min: 0, max: 200, unit: "%", color: "warmColor", colorLabel: "Warm color", visible: (settings) => settings.shading === "gooch", hint: "The color the lit side turns toward" },
+    { key: "cool", label: "Cool", min: 0, max: 200, unit: "%", color: "coolColor", colorLabel: "Cool color", visible: (settings) => settings.shading === "gooch", hint: "The color the side turned away from the light turns toward" },
     { key: "ink", label: "Ink", min: 0, max: 100, unit: "%", color: "inkColor", colorLabel: "Ink color", hint: "A dark line round the outline and along the creases, as drawn in ink" },
     { key: "inkWidth", label: "Ink width", min: 0, max: 100, unit: "%", visible: (settings) => settings.ink > 0 },
     { key: "glass", label: "Glass", min: 0, max: 100, unit: "%", hint: "Clear, smooth glass: what's behind shows through, tinted deeper where it's thicker, with sharp reflections. Made for closed models" },
@@ -4147,6 +4224,19 @@
         heading.textContent = control.section;
         continue;
       }
+      if (control.menu) {
+        const row = controls.appendChild(document.createElement("div"));
+        row.className = "row menu";
+        const label = row.appendChild(document.createElement("span"));
+        label.className = "label";
+        label.textContent = control.label;
+        const select = row.appendChild(document.createElement("select"));
+        select.setAttribute("aria-label", control.label);
+        for (const choice of control.choices) select.append(Object.assign(document.createElement("option"), { value: choice.value, textContent: choice.label, title: choice.title }));
+        select.addEventListener("change", () => apply(control, select.value));
+        current.fields.push({ control, select, row });
+        continue;
+      }
       if (control.choices) {
         const row = controls.appendChild(document.createElement("div"));
         row.className = "row choices";
@@ -4565,8 +4655,8 @@
     if (!current.presets || current.mode !== "lights") return;
     const chosen = presetOf(current.settings);
     for (const { preset, button } of current.presets) button.setAttribute("aria-pressed", String(preset === chosen));
-    const { rx, ry, rz, scale, fit, fitScale, fov, alpha, textures, bare, plain, plainColor, quality, specular, shininess, highlights, shading, bands, ink, inkWidth, inkColor, metalness, glass, frost } = current.settings;
-    const key = JSON.stringify([rx, ry, rz, scale, fit, fitScale, fov, alpha, textures, bare, plain, plainColor, quality, specular, shininess, highlights, shading, bands, ink, inkWidth, inkColor, metalness, glass, frost, current.scene.picked.size]);
+    const { rx, ry, rz, scale, fit, fitScale, fov, alpha, textures, bare, plain, plainColor, quality, specular, shininess, highlights, shading, bands, ink, inkWidth, inkColor, metalness, glass, frost, shadowTint, shadowColor, pattern, clayGloss, warm, warmColor, cool, coolColor } = current.settings;
+    const key = JSON.stringify([rx, ry, rz, scale, fit, fitScale, fov, alpha, textures, bare, plain, plainColor, quality, specular, shininess, highlights, shading, bands, ink, inkWidth, inkColor, metalness, glass, frost, shadowTint, shadowColor, pattern, clayGloss, warm, warmColor, cool, coolColor, current.scene.picked.size]);
     if (current.drawn === key) return;
     current.drawn = key;
     clearTimeout(current.presetTimer);
@@ -4871,9 +4961,13 @@
     placeLamp(edit);
     edit.syncTexture?.();
     edit.syncLights?.();
-    for (const { control, range, number, swatch, box, buttons, readout, row, get } of edit.fields) {
+    for (const { control, range, number, swatch, box, buttons, select, readout, row, get } of edit.fields) {
       if (row && control.visible) row.hidden = !control.visible(edit.settings, edit);
       const value = get ? get(edit.settings) : control.get ? control.get(edit.settings) : edit.settings[control.key];
+      if (select) {
+        if (select.value !== value) select.value = value;
+        continue;
+      }
       if (buttons) {
         buttons.forEach((button, i) => button.setAttribute("aria-checked", String(control.choices[i].value === value)));
         try {
@@ -5146,6 +5240,10 @@
     }
     [${ROOT}="panel"] .lamp.behind { opacity: 0.45; border-style: dashed; box-shadow: 0 0 0 1px rgb(0 0 0 / 0.5); }
     [${ROOT}="panel"] .row.choices { grid-template-columns: 76px auto; justify-content: start; height: auto; min-height: 28px; row-gap: 2px; }
+    [${ROOT}="panel"] .row.menu { grid-template-columns: 76px 1fr; }
+    [${ROOT}="panel"] .row.menu select { height: 24px; min-width: 0; padding: 0 6px; border: 1px solid transparent; border-radius: 5px; background: var(--color-bg-secondary, #383838); color: var(--color-text, #fff); font: inherit; }
+    [${ROOT}="panel"] .row.menu select:hover { border-color: var(--color-border, #444); }
+    [${ROOT}="panel"] .row.menu select:focus-visible { outline: 2px solid var(--color-border-selected, #0d99ff); outline-offset: -2px; }
     [${ROOT}="panel"] .segments { display: flex; gap: 2px; padding: 2px; border-radius: 5px; background: var(--color-bg-secondary, #383838); }
     [${ROOT}="panel"] .segments button { min-width: 28px; height: 20px; padding: 0 4px; border: 0; border-radius: 4px; background: none; color: var(--color-text-secondary, #b3b3b3); font: inherit; }
     [${ROOT}="panel"] .segments button:hover { color: var(--color-text, #fff); }
