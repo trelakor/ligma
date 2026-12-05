@@ -137,7 +137,7 @@
   // place, as STL files and some others come as separate triangles, but
   // kept sharp where faces meet at more than 60°, as Blender's auto smooth
   // keeps a box's edges
-  // Smooth normals for a mesh whose corners mostly have their face's own
+  // Smooth normals for a mesh whose corners mostly share their face's
   // normal, where most faces meet their neighbors at a slight angle, as a
   // curved surface saved with flat faces does, rather than at a box's hard
   // edges; else null
@@ -154,7 +154,10 @@
       const length = Math.hypot(...face);
       if (!length) continue;
       seen++;
-      if ([a, b, c].every((at) => Math.abs(face[0] * normals[at] + face[1] * normals[at + 1] + face[2] * normals[at + 2]) / length > 0.9995)) flat++;
+      // Its corners share one normal, the face's or, for a quad cut in
+      // two, the quad's
+      const same = (p, q) => normals[p] * normals[q] + normals[p + 1] * normals[q + 1] + normals[p + 2] * normals[q + 2] > 0.99995;
+      if (same(a, b) && same(a, c) && Math.abs(face[0] * normals[a] + face[1] * normals[a + 1] + face[2] * normals[a + 2]) / length > 0.95) flat++;
     }
     if (!seen || flat / seen < 0.6) return null;
     // Smoothing these would round a box, so only when the faces mostly
@@ -1450,7 +1453,7 @@
   });
   // Shading types, in the order the shader numbers them
   const SHADINGS = ["smooth", "cel", "unlit", "halftone", "clay", "gooch", "sketch"];
-  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fit: true, fitScale: 100, fov: 40, alpha: "cutout", lights: [KEY_LIGHT], ambient: 35, ambientColor: "#ffffff", rim: 0, rimWidth: 50, rimColor: "#ffffff", env: 20, envColor: "#ffffff", envAzimuth: -30, envElevation: 55, envSize: 50, envSoftness: 70, edge: 0, edgeWidth: 30, edgeColor: "#ffffff", glow: 0, glowSize: 40, quality: "standard", softness: 35, specular: 40, shininess: 50, highlights: "realistic", smooth: true, shading: "smooth", bands: 3, shadowTint: 0, shadowColor: "#5b4b9e", pattern: 25, clayGloss: 40, warm: 100, warmColor: "#ffc861", cool: 100, coolColor: "#3a5bd0", ink: 0, inkWidth: 30, inkColor: "#1e1e1e", plain: 0, plainColor: "#d9d9d9", bare: [], metalness: 0, glass: 0, frost: 60, glassDensity: 60, refraction: 40, textures: {}, resolution: 2 };
+  const DEFAULTS = { rx: 12, ry: -28, rz: 0, scale: 100, fit: true, fitScale: 100, fov: 40, alpha: "cutout", lights: [KEY_LIGHT], ambient: 35, ambientColor: "#ffffff", rim: 0, rimWidth: 50, rimColor: "#ffffff", env: 20, envColor: "#ffffff", envAzimuth: -30, envElevation: 55, envSize: 50, envSoftness: 70, edge: 0, edgeWidth: 30, edgeColor: "#ffffff", glow: 0, glowSize: 40, quality: "standard", softness: 35, specular: 40, shininess: 50, highlights: "realistic", smooth: true, shading: "smooth", bands: 3, shadowTint: 0, shadowColor: "#5b4b9e", pattern: 25, clayGloss: 35, clayLumps: 60, clayDetail: 60, warm: 100, warmColor: "#ffc861", cool: 100, coolColor: "#3a5bd0", ink: 0, inkWidth: 30, inkColor: "#1e1e1e", plain: 0, plainColor: "#d9d9d9", bare: [], metalness: 0, glass: 0, frost: 60, glassDensity: 60, refraction: 40, textures: {}, resolution: 2 };
   const settingsOf = (node) => {
     try {
       const saved = JSON.parse(node.getSharedPluginData(PLUGIN, SETTINGS) || "null");
@@ -1536,7 +1539,9 @@
     out vec3 vNormal;
     out vec2 vUv;
     out vec4 vColor;
+    out vec3 vLocal;
     void main() {
+      vLocal = position;
       vec4 at = model * vec4(position, 1.0);
       at.z -= distance;
       vPosition = at.xyz;
@@ -1564,6 +1569,13 @@
     in vec3 vNormal;
     in vec2 vUv;
     in vec4 vColor;
+    in vec3 vLocal;
+    uniform mat3 turn;
+    // The model's middle and radius, so clay's surface is the same at any
+    // scale
+    uniform vec4 bounds;
+    uniform float clayLumps;
+    uniform float clayDetail;
     uniform vec4 base;
     uniform sampler2D map;
     uniform bool textured;
@@ -1602,6 +1614,34 @@
     uniform float shadowTint;
     uniform float pattern;
     uniform float clayGloss;
+    float hash3(vec3 p) {
+      p = fract(p * 0.3183099 + 0.1);
+      p *= 17.0;
+      return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+    }
+    float valueNoise(vec3 p) {
+      vec3 i = floor(p);
+      vec3 f = fract(p);
+      f = f * f * (3.0 - 2.0 * f);
+      return mix(
+        mix(mix(hash3(i), hash3(i + vec3(1, 0, 0)), f.x), mix(hash3(i + vec3(0, 1, 0)), hash3(i + vec3(1, 1, 0)), f.x), f.y),
+        mix(mix(hash3(i + vec3(0, 0, 1)), hash3(i + vec3(1, 0, 1)), f.x), mix(hash3(i + vec3(0, 1, 1)), hash3(i + vec3(1, 1, 1)), f.x), f.y),
+        f.z);
+    }
+    // Clay's surface: broad lumps where it was pressed and rolled, here
+    // and there a fingerprint, its ridges in rings round its own middle,
+    // and a fine grain. The finest fade out where they'd be smaller than
+    // a pixel
+    float clayHeight(vec3 p, float fine) {
+      float lumps = valueNoise(p * 2.6) * 0.55 + valueNoise(p * 5.3) * 0.3 + valueNoise(p * 11.0) * 0.15;
+      vec3 cell = floor(p * 3.0);
+      vec3 middle = (cell + 0.25 + 0.5 * vec3(hash3(cell), hash3(cell + 13.1), hash3(cell + 27.7))) / 3.0;
+      float away = length((p - middle) * vec3(1.0, 1.35, 1.0));
+      float print = step(0.45, hash3(cell + 5.3)) * (1.0 - smoothstep(0.05, 0.11, away));
+      float ridges = sin(away * 420.0 + valueNoise(p * 40.0) * 2.5) * 0.5 + 0.5;
+      float grain = valueNoise(p * 130.0);
+      return lumps * clayLumps * 0.05 + (ridges * print * 0.0011 * fine + grain * 0.0008) * clayDetail;
+    }
     uniform vec3 warmColor;
     uniform vec3 coolColor;
     uniform bool enhanced;
@@ -1831,6 +1871,20 @@
       // faces the camera: exports often wind thin bevels the wrong way
       // round while their normals are right
       if (!gl_FrontFacing && dot(n, v) < 0.0) n = -n;
+      // Clay's lumps and fingerprints, on the model rather than the
+      // screen, so they stay put as it turns
+      if (shading == 4 && clayLumps + clayDetail > 0.0) {
+        vec3 p = (vLocal - bounds.xyz) / bounds.w;
+        float fine = 1.0 - smoothstep(0.1, 0.25, length(fwidth(p)) * 420.0 / 6.2832);
+        const float e = 0.0015;
+        vec3 slope = vec3(
+          clayHeight(p + vec3(e, 0, 0), fine) - clayHeight(p - vec3(e, 0, 0), fine),
+          clayHeight(p + vec3(0, e, 0), fine) - clayHeight(p - vec3(0, e, 0), fine),
+          clayHeight(p + vec3(0, 0, e), fine) - clayHeight(p - vec3(0, 0, e), fine)) / (2.0 * e);
+        vec3 local = transpose(turn) * n;
+        local = normalize(local - (slope - dot(slope, local) * local));
+        n = normalize(turn * local);
+      }
       // The flat face's own normal. Low-poly models are smoothed by their
       // normals, but their shadows fall from the flat faces, so they're
       // looked up off the face and eased off where it turns from a light
@@ -1839,6 +1893,7 @@
       if (dot(ng, n) < 0.0) ng = -ng;
       // Glass is smooth, so its highlights and reflections stay sharp
       float roughness = clamp(mix(mix(rough, 1.0 - shininess, 0.6), 0.03, glass), 0.045, 1.0);
+      if (shading == 4) roughness = mix(0.85, 0.3, clayGloss);
       float nv = max(dot(n, v), 1e-4);
       // How much a surface reflects head on: 4% for most, more with
       // Specular, and its own color for metal
@@ -1863,7 +1918,7 @@
         }
         float facing = dot(n, l);
         // A large light wraps a little way past the edge of its shadow
-        float wrap = lightSize[i] * 0.25;
+        float wrap = lightSize[i] * 0.25 + (shading == 4 ? 0.3 : 0.0);
         float diffuse = max((facing + wrap) / (1.0 + wrap), 0.0);
         float nl = max(facing, 0.0);
         vec3 h = normalize(l + v);
@@ -1899,6 +1954,9 @@
         // casting a solid shadow
         vec3 c = lightCol[i] * falloff * (glass > 0.0 ? mix(passing, vec3(1.0), shade) : vec3(shade));
         lit += c * diffuse * (1.0 - fresnel * 0.5);
+        // Clay lets light a little way in, so the edge of its shade glows
+        // in its own color, deeper than the surface
+        if (shading == 4) lit += lightCol[i] * falloff * albedo.rgb * 0.3 * smoothstep(-0.5, 0.1, facing) * (1.0 - smoothstep(0.1, 0.6, facing));
         shine += c * highlight;
         behind += lightCol[i] * falloff * max(-facing, 0.0);
         peak += lightCol[i] * falloff;
@@ -1988,16 +2046,7 @@
         + reflected
         + rimColor * rim * (0.35 + 0.65 * ao)
         + emissive;
-      if (shading == 4) {
-        // Clay: lit as a sculpting app's matcap is, from the upper left
-        // whatever the lights, soft and even, with a sheen as glossy as
-        // asked and a light rim, so its shape reads at a glance
-        vec3 key = normalize(vec3(-0.45, 0.6, 0.65));
-        float d = dot(n, key) * 0.5 + 0.5;
-        vec3 matcap = vec3(0.16) + vec3(0.9) * d * d * (3.0 - 2.0 * d);
-        float sheen = pow(max(dot(reflect(-v, n), key), 0.0), mix(6.0, 120.0, clayGloss)) * clayGloss * 0.9;
-        color = albedo.rgb * matcap * mix(1.0, ao, 0.8) + vec3(sheen) + albedo.rgb * pow(1.0 - nv, 3.0) * 0.3 + emissive;
-      } else if (shading == 5) {
+      if (shading == 5) {
         // Warm and cool: the lit side toward the warm color and the side
         // turned away toward the cool one, as technical illustrations
         // shade, so the shape reads without dark shadows
@@ -2869,6 +2918,9 @@
       gl.uniform1f(at.shadowTint, clamp(settings.shadowTint ?? 0, 0, 100) / 100);
       gl.uniform1f(at.pattern, 0.002 + (clamp(settings.pattern ?? DEFAULTS.pattern, 0, 100) / 100) * 0.03);
       gl.uniform1f(at.clayGloss, clamp(settings.clayGloss ?? DEFAULTS.clayGloss, 0, 100) / 100);
+      gl.uniform1f(at.clayLumps, clamp(settings.clayLumps ?? DEFAULTS.clayLumps, 0, 200) / 100);
+      gl.uniform1f(at.clayDetail, clamp(settings.clayDetail ?? DEFAULTS.clayDetail, 0, 200) / 100);
+      gl.uniform4f(at.bounds, ...scene.center, scene.radius || 1);
       gl.uniform3fv(at.warmColor, rgb(settings.warmColor ?? DEFAULTS.warmColor, clamp(settings.warm ?? DEFAULTS.warm, 0, 200) / 100));
       gl.uniform3fv(at.coolColor, rgb(settings.coolColor ?? DEFAULTS.coolColor, clamp(settings.cool ?? DEFAULTS.cool, 0, 200) / 100));
       gl.uniform1f(at.bands, clamp(Math.round(settings.bands ?? DEFAULTS.bands), 1, 6));
@@ -3334,7 +3386,7 @@
         { value: "cel", label: "Cel", title: "Light in a few flat bands with hard edges, as a cartoon is painted" },
         { value: "halftone", label: "Halftone", title: "Shade drawn in dots, as a comic is printed" },
         { value: "sketch", label: "Sketch", title: "Shade drawn in hatched pencil lines, more layers the darker" },
-        { value: "clay", label: "Clay", title: "Lit as a sculpting app shows a model, from the upper left whatever the lights, so its shape reads at a glance" },
+        { value: "clay", label: "Clay", title: "Plasticine, as stop-motion models are made of: soft light into its shade, lumps and fingerprints" },
         { value: "gooch", label: "Warm & cool", title: "The lit side warm and the side turned away cool, as technical illustrations shade" },
         { value: "unlit", label: "Unlit", title: "The colors and textures as they were painted, whatever the lights" },
       ],
@@ -3342,7 +3394,9 @@
     { key: "bands", label: "Bands", min: 1, max: 6, unit: "", visible: (settings) => settings.shading === "cel", hint: "How many flat steps the light falls off in" },
     { key: "pattern", label: "Size", min: 0, max: 100, unit: "%", visible: (settings) => ["halftone", "sketch"].includes(settings.shading), hint: "How large the dots or how far apart the lines are, the same at any size of image" },
     { key: "shadowTint", label: "Shadow", min: 0, max: 100, unit: "%", color: "shadowColor", colorLabel: "Shadow color", visible: (settings) => ["cel", "halftone", "sketch"].includes(settings.shading), hint: "Gives the shade a color of its own, as anime shading does, rather than only darker" },
-    { key: "clayGloss", label: "Sheen", min: 0, max: 100, unit: "%", visible: (settings) => settings.shading === "clay", hint: "From matte clay to a glossy sculpt" },
+    { key: "clayGloss", label: "Sheen", min: 0, max: 100, unit: "%", visible: (settings) => settings.shading === "clay", hint: "From dry, matte clay to soft, handled plasticine" },
+    { key: "clayLumps", label: "Lumps", min: 0, max: 200, unit: "%", visible: (settings) => settings.shading === "clay", hint: "How unevenly the clay was pressed and rolled" },
+    { key: "clayDetail", label: "Detail", min: 0, max: 200, unit: "%", visible: (settings) => settings.shading === "clay", hint: "Fingerprints and fine grain pressed into the surface" },
     { key: "warm", label: "Warm", min: 0, max: 200, unit: "%", color: "warmColor", colorLabel: "Warm color", visible: (settings) => settings.shading === "gooch", hint: "The color the lit side turns toward" },
     { key: "cool", label: "Cool", min: 0, max: 200, unit: "%", color: "coolColor", colorLabel: "Cool color", visible: (settings) => settings.shading === "gooch", hint: "The color the side turned away from the light turns toward" },
     { key: "ink", label: "Ink", min: 0, max: 100, unit: "%", color: "inkColor", colorLabel: "Ink color", hint: "A dark line round the outline and along the creases, as drawn in ink" },
@@ -4655,8 +4709,8 @@
     if (!current.presets || current.mode !== "lights") return;
     const chosen = presetOf(current.settings);
     for (const { preset, button } of current.presets) button.setAttribute("aria-pressed", String(preset === chosen));
-    const { rx, ry, rz, scale, fit, fitScale, fov, alpha, textures, bare, plain, plainColor, quality, specular, shininess, highlights, shading, bands, ink, inkWidth, inkColor, metalness, glass, frost, shadowTint, shadowColor, pattern, clayGloss, warm, warmColor, cool, coolColor } = current.settings;
-    const key = JSON.stringify([rx, ry, rz, scale, fit, fitScale, fov, alpha, textures, bare, plain, plainColor, quality, specular, shininess, highlights, shading, bands, ink, inkWidth, inkColor, metalness, glass, frost, shadowTint, shadowColor, pattern, clayGloss, warm, warmColor, cool, coolColor, current.scene.picked.size]);
+    const { rx, ry, rz, scale, fit, fitScale, fov, alpha, textures, bare, plain, plainColor, quality, specular, shininess, highlights, shading, bands, ink, inkWidth, inkColor, metalness, glass, frost, shadowTint, shadowColor, pattern, clayGloss, clayLumps, clayDetail, warm, warmColor, cool, coolColor } = current.settings;
+    const key = JSON.stringify([rx, ry, rz, scale, fit, fitScale, fov, alpha, textures, bare, plain, plainColor, quality, specular, shininess, highlights, shading, bands, ink, inkWidth, inkColor, metalness, glass, frost, shadowTint, shadowColor, pattern, clayGloss, clayLumps, clayDetail, warm, warmColor, cool, coolColor, current.scene.picked.size]);
     if (current.drawn === key) return;
     current.drawn = key;
     clearTimeout(current.presetTimer);
