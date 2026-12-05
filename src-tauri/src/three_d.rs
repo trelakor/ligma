@@ -90,8 +90,10 @@ pub fn apply_settings(app: &AppHandle, settings: &Settings) {
 /// with the file's name and size, which match only the file it was given.
 /// Only files named by the model or its .mtl are read, by a relative path
 /// inside the model's folder or, for any other path, by name in that folder
-/// or a `textures`, `maps` or `images` folder in it; only .mtl, .bin and
-/// image files, 64 MB each and 128 MB in all
+/// or a `textures`, `maps` or `images` folder in it. An OBJ's materials no
+/// .mtl defines take the images named for them or the model, from there or
+/// a `textures` folder beside the model's; only .mtl, .bin and image
+/// files, 64 MB each and 128 MB in all
 #[cfg(windows)]
 pub fn listen(webview: &tauri::Webview) {
     use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2File, ICoreWebView2WebMessageReceivedEventArgs2};
@@ -312,6 +314,33 @@ fn siblings(model: &std::path::Path) -> Vec<(String, Vec<u8>)> {
                     add(Some(mtl), &mut found);
                 }
             }
+            // Materials no .mtl defines take the images named for them or
+            // for the model, as Sketchfab's downloads come without their
+            // .mtl and with the textures in a folder beside the model's
+            if wanted.iter().any(|material| !given.contains(material)) || (wanted.is_empty() && found.is_empty()) {
+                let plain = |text: &str| text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+                let names: Vec<String> = wanted.iter().filter(|material| !given.contains(*material)).map(|material| plain(material)).chain([plain(&stem)]).filter(|name| name.len() >= 3).collect();
+                let mut places: Vec<PathBuf> = ["", "textures", "Textures", "maps", "images"].iter().map(|sub| folder.join(sub)).collect();
+                if let Some(parent) = folder.parent() {
+                    places.extend(["textures", "Textures", "maps", "images"].iter().map(|sub| parent.join(sub)));
+                }
+                let mut images: Vec<PathBuf> = Vec::new();
+                for place in places {
+                    let Ok(place) = place.canonicalize() else { continue };
+                    for entry in std::fs::read_dir(&place).into_iter().flatten().flatten().take(1000) {
+                        let path = entry.path();
+                        let image = kind(&path) != "mtl" && kind(&path) != "bin" && KINDS.contains(&kind(&path).as_str());
+                        let named = path.file_stem().is_some_and(|stem| names.iter().any(|name| plain(&stem.to_string_lossy()).contains(name.as_str())));
+                        if image && named && entry.metadata().is_ok_and(|meta| meta.is_file()) && !images.contains(&path) {
+                            images.push(path);
+                        }
+                    }
+                }
+                images.sort();
+                for image in images.into_iter().take(32) {
+                    add(Some(image), &mut found);
+                }
+            }
         }
         "gltf" => {
             if let Ok(json) = serde_json::from_str::<serde_json::Value>(&read_text(model)) {
@@ -339,8 +368,15 @@ fn siblings(model: &std::path::Path) -> Vec<(String, Vec<u8>)> {
             continue;
         }
         // By its path in the folder, so two files of one name in different
-        // folders stay apart
-        let name = path.strip_prefix(&folder).map(|relative| relative.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+        // folders stay apart, or in the one above for a folder beside it
+        let name = path
+            .strip_prefix(&folder)
+            .or_else(|_| path.strip_prefix(folder.parent().unwrap_or(&folder)))
+            .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        if out.iter().any(|(each, _): &(String, Vec<u8>)| each == &name) {
+            continue;
+        }
         if let (Ok(bytes), false) = (std::fs::read(&path), name.is_empty()) {
             total += meta.len();
             out.push((name, bytes));
@@ -500,6 +536,23 @@ map_Kd head/diffuse.png
         names.sort();
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(names, ["Body Paint.PNG", "textures/rims.jpg"]);
+    }
+
+    #[test]
+    fn takes_textures_named_for_materials_beside_an_obj_without_its_mtl() {
+        let root = std::env::temp_dir().join(format!("ligma-3d-test-sketchfab-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("source")).unwrap();
+        std::fs::create_dir_all(root.join("textures")).unwrap();
+        std::fs::write(root.join("source").join("cat toy.obj"), "mtllib cat toy.mtl
+usemtl Fur_SG
+v 0 0 0
+").unwrap();
+        for name in ["cat_toy_Fur_SG_Diffuse.png", "cat_toy_Fur_SG_Diffuse1.png", "other.png", "notes.txt"] {
+            std::fs::write(root.join("textures").join(name), b"image").unwrap();
+        }
+        let names: Vec<String> = siblings(&root.join("source").join("cat toy.obj")).into_iter().map(|(name, _)| name).collect();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(names, ["textures/cat_toy_Fur_SG_Diffuse.png", "textures/cat_toy_Fur_SG_Diffuse1.png"]);
     }
 
     #[test]

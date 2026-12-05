@@ -594,7 +594,12 @@
     return out;
   };
 
-  const parseObj = async (source, resolve, stem, libraries) => {
+  // Image names of maps that aren't colors, as normal, roughness or
+  // ambient occlusion maps
+  const NOT_COLOR = /normal|nrm|rough|metal|gloss|spec|occlusion|height|displace|bump|opacity|emissi|mask/i;
+  const NOT_COLOR_END = /[_\-. ](ao|n|r|m|h|orm|arm|mra)$/i;
+
+  const parseObj = async (source, resolve, stem, libraries, images = []) => {
     const named = [];
     const positions = [];
     const vertexColors = [];
@@ -677,6 +682,30 @@
       const parsed = await parseMtl(text(resolve(key)), resolve);
       for (const [name, look] of parsed) if (!looks.has(name) && (!wanted.size || wanted.has(name))) looks.set(name, look);
       if (!wanted.size) break;
+    }
+    // Materials no .mtl defines take the one color image named for them, as
+    // Sketchfab's downloads come without their .mtl, then the color images
+    // left in turn, the first to the material with most triangles. A
+    // download can name every image for one material, so a name shared by
+    // more than one image says nothing. Maps of other kinds are left alone
+    const bare = [...groups.values()].filter((each) => each.indices.length && each.textured && !looks.has(each.name));
+    if (bare.length) {
+      const plain = (text) => text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+      const stemOf = (key) => baseName(key).replace(/\.[^.]+$/, "");
+      const order = (a, b) => stemOf(a).localeCompare(stemOf(b), undefined, { numeric: true });
+      const colors = images.filter((key) => !NOT_COLOR.test(stemOf(key)) && !NOT_COLOR_END.test(stemOf(key))).sort(order);
+      const names = (key) => bare.filter(({ name }) => plain(name).length >= 3 && plain(stemOf(key)).includes(plain(name)));
+      const pairs = new Map();
+      for (const { name } of bare) {
+        const matches = colors.filter((key) => names(key).some((each) => each.name === name));
+        if (matches.length === 1 && names(matches[0]).length === 1) pairs.set(name, matches[0]);
+      }
+      const left = colors.filter((each) => ![...pairs.values()].includes(each));
+      for (const { name } of [...bare].sort((a, b) => b.indices.length - a.indices.length)) if (!pairs.has(name) && left.length) pairs.set(name, left.shift());
+      for (const [name, key] of pairs) {
+        const texture = await bitmap(resolve(key), MIME[extension(key)]);
+        if (texture) looks.set(name, material({ name, color: [1, 1, 1, 1], texture }));
+      }
     }
     // Named but found nowhere, nor any other that fits
     if (!ranked.length) for (const name of named) resolve(name);
@@ -1149,7 +1178,8 @@
     else if (kind === "fbx") scene = await parseFbx(bytes, resolve);
     else if (kind === "obj") {
       const libraries = [...files].filter(([key]) => key.endsWith(".mtl"));
-      scene = await parseObj(text(bytes), resolve, baseName(name).replace(/\.obj$/, ""), libraries);
+      const images = [...files.keys()].filter((key) => MIME[extension(key)]);
+      scene = await parseObj(text(bytes), resolve, baseName(name).replace(/\.obj$/, ""), libraries, images);
     }
     else scene = parseStl(bytes);
     scene.kind = kind;
