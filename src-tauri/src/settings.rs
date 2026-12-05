@@ -127,7 +127,7 @@ pub struct Settings {
     /// and with it, show Copy and Paste in the bar Figma shows above the
     /// toolbar for a selected image
     pub adjustments_bar: bool,
-    /// Place GLB, glTF, OBJ and STL files dropped on the canvas as images
+    /// Place GLB, glTF, OBJ, FBX and STL files dropped on the canvas as images
     /// of the model, to turn, scale and light (see three_d.rs)
     pub three_d: bool,
     /// In free (Starter) projects, hide the AI actions from that bar:

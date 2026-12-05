@@ -217,8 +217,8 @@
     "3d-models": {
       title: "3D models",
       steps: [
-        { caption: "Drop a GLB, glTF, OBJ or STL file", ms: 900, at: [86, 232] },
-        { caption: "Drop a GLB, glTF, OBJ or STL file", ms: 1200, at: [127, 141], move: 900 },
+        { caption: "Drop a GLB, glTF, OBJ, FBX or STL file", ms: 900, at: [86, 232] },
+        { caption: "Drop a GLB, glTF, OBJ, FBX or STL file", ms: 1200, at: [127, 141], move: 900 },
         { caption: "It's placed as a layer, its panel open", ms: 1600 },
         { caption: "Drag the preview to turn it", ms: 750, at: [326, 110], move: 700 },
         { caption: "Drag the preview to turn it", ms: 1300, at: [392, 108], move: 1000 },

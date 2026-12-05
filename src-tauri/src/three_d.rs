@@ -1,4 +1,4 @@
-//! 3D models (Settings > Images > 3D models): GLB, glTF, OBJ and STL files
+//! 3D models (Settings > Images > 3D models): GLB, glTF, OBJ, FBX and STL files
 //! dropped on the canvas are placed as a layer with an image of the model,
 //! which can be turned, scaled and lit as After Effects does its 3D layers.
 //! On by default
@@ -12,11 +12,12 @@
 //! the picture was made with in `ligma`/`3d`, so anyone with Ligma can edit
 //! it again, in any copy of the file. Without Ligma it's a plain image
 //!
-//! Selecting a 3D layer opens a panel, as After Effects' Effect Controls
-//! do, until its X or Escape closes it; Edit 3D in the image bar opens or
-//! closes it too. Its list starts with the model's materials, each with
-//! its texture, from the .mtl or the file or picked or dropped there, and
-//! a way to add the files the model names but didn't come with. The
+//! A dropped model's panel opens as it's placed, as After Effects' Effect
+//! Controls do, until its X or Escape closes it; after that, Edit 3D in the
+//! image bar opens or closes it. Its list starts with the model's
+//! materials, each with its texture, from the .mtl or the file or picked
+//! or dropped there, and a way to add the files the model names but
+//! didn't come with. The
 //! panel has a preview, dragged to orbit the model, with a handle for the
 //! light, dragged around it independently of the model, and After
 //! Effects' controls: X, Y and Z Rotation and Scale (with Keep in frame,
@@ -31,6 +32,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tauri::AppHandle;
+#[cfg(target_os = "macos")]
+use tauri::Url;
 
 use crate::settings::Settings;
 
@@ -77,15 +80,18 @@ pub fn apply_settings(app: &AppHandle, settings: &Settings) {
     }
 }
 
-/// On Windows, a model dropped without the files it names (an OBJ's .mtl
-/// and textures, a glTF's .bin and images) has them read from its folder:
-/// the page posts the dropped file to WebView2, which hands Ligma its path,
-/// and gets them back through `window.__ligma3d.siblings(job, files)`.
+/// A model dropped without the files it names (an OBJ's .mtl and textures,
+/// a glTF's .bin and images, an FBX's textures) has them read from its
+/// folder, and sent back
+/// through `window.__ligma3d.siblings(job, files)`. On Windows the page
+/// posts the dropped file to WebView2, which hands Ligma its path. On macOS
+/// WebKit doesn't, so the tab notes the paths of what's dropped on it (see
+/// `wkwebview::remember_drops`) and the page asks by loading `SIGNAL_HOST`
+/// with the file's name and size, which match only the file it was given.
 /// Only files named by the model or its .mtl are read, by a relative path
 /// inside the model's folder or, for any other path, by name in that folder
 /// or a `textures`, `maps` or `images` folder in it; only .mtl, .bin and
-/// image files, 64 MB each and 128 MB in all. macOS doesn't give the page's
-/// files a path, so there they're picked with Add files in the panel
+/// image files, 64 MB each and 128 MB in all
 #[cfg(windows)]
 pub fn listen(webview: &tauri::Webview) {
     use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2File, ICoreWebView2WebMessageReceivedEventArgs2};
@@ -128,17 +134,7 @@ pub fn listen(webview: &tauri::Webview) {
                     Some(std::path::PathBuf::from(take_pwstr(path)))
                 });
             let webview = handle.clone();
-            std::thread::spawn(move || {
-                use base64::Engine;
-                let files: Vec<(String, String)> = path
-                    .map(|path| siblings(&path))
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|(name, bytes)| (name, base64::engine::general_purpose::STANDARD.encode(bytes)))
-                    .collect();
-                let files = serde_json::to_string(&files).unwrap_or_else(|_| "[]".into());
-                let _ = webview.eval(format!("window.__ligma3d?.siblings({job:?}, {files})"));
-            });
+            std::thread::spawn(move || answer(&webview, &job, path));
             Ok(())
         }));
         let mut token = 0;
@@ -146,9 +142,62 @@ pub fn listen(webview: &tauri::Webview) {
     });
 }
 
+/// Origin of the page's asks for a dropped model's files on macOS
+#[cfg(target_os = "macos")]
+pub const SIGNAL_HOST: &str = "3d.ligma.invalid";
+
+/// The page in tab `tab` asks for the files a model it was dropped names,
+/// as `listen` says. Answered even when the model isn't among the files
+/// last dropped, so the page doesn't wait
+#[cfg(target_os = "macos")]
+pub fn on_signal(app: &AppHandle, tab: u32, url: &Url) {
+    if url.path() != "/siblings" {
+        return;
+    }
+    let param = |name: &str| url.query_pairs().find(|(key, _)| key == name).map(|(_, value)| value.into_owned());
+    let Some(job) = param("job").filter(|job| job.len() <= 64 && job.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')) else {
+        return;
+    };
+    let (name, size) = (param("name").unwrap_or_default(), param("size").and_then(|size| size.parse::<u64>().ok()));
+    // By name and size, or by size alone when only one file of its kind
+    // has it, as a name may reach the page in another Unicode form
+    let sized: Vec<std::path::PathBuf> = crate::wkwebview::dropped_files()
+        .into_iter()
+        .filter(|path| std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && Some(meta.len()) == size))
+        .collect();
+    let kind = |path: &std::path::Path| path.extension().map(|ext| ext.to_string_lossy().to_lowercase());
+    let wanted = std::path::Path::new(&name).extension().map(|ext| ext.to_string_lossy().to_lowercase());
+    let same_kind: Vec<&std::path::PathBuf> = sized.iter().filter(|path| kind(path) == wanted).collect();
+    let path = sized
+        .iter()
+        .find(|path| path.file_name().is_some_and(|file| file.to_string_lossy() == name))
+        .or(if same_kind.len() == 1 { same_kind.first().copied() } else { None })
+        .cloned();
+    let app = app.clone();
+    std::thread::spawn(move || {
+        if let Some(webview) = crate::tabs::scriptable(&app, tab) {
+            answer(&webview, &job, path);
+        }
+    });
+}
+
+/// Sends the page the files the model at `path` names, for `job`
+#[cfg(any(windows, target_os = "macos"))]
+fn answer(webview: &tauri::Webview, job: &str, path: Option<std::path::PathBuf>) {
+    use base64::Engine;
+    let files: Vec<(String, String)> = path
+        .map(|path| siblings(&path))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(name, bytes)| (name, base64::engine::general_purpose::STANDARD.encode(bytes)))
+        .collect();
+    let files = serde_json::to_string(&files).unwrap_or_else(|_| "[]".into());
+    let _ = webview.eval(format!("window.__ligma3d?.siblings({job:?}, {files})"));
+}
+
 /// The files `model` names, by file name, read from its folder as `listen`
 /// says
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn siblings(model: &std::path::Path) -> Vec<(String, Vec<u8>)> {
     use std::path::{Component, Path, PathBuf};
 
@@ -221,7 +270,9 @@ fn siblings(model: &std::path::Path) -> Vec<(String, Vec<u8>)> {
             }
             // Ranked by how many of its materials each defines, then by how
             // like the OBJ's its name is, then by being named by it
-            let mut ranked: Vec<(i64, PathBuf, Vec<(String, String)>)> = Vec::new();
+            // Score, path and its (material, map_Kd) pairs
+            type Ranked = (i64, PathBuf, Vec<(String, String)>);
+            let mut ranked: Vec<Ranked> = Vec::new();
             for (path, is_named) in candidates {
                 let mut maps = Vec::new();
                 let mut defined = std::collections::HashSet::new();
@@ -241,7 +292,7 @@ fn siblings(model: &std::path::Path) -> Vec<(String, Vec<u8>)> {
                 }
                 ranked.push((covered * 1000 + (like * 100.0) as i64 + if is_named { 50 } else { 0 }, path, maps));
             }
-            ranked.sort_by(|a, b| b.0.cmp(&a.0));
+            ranked.sort_by_key(|each| std::cmp::Reverse(each.0));
             // Each material from the best .mtl that defines it
             let mut given = std::collections::HashSet::new();
             for (_, mtl, maps) in ranked.into_iter().take(6) {
@@ -273,6 +324,11 @@ fn siblings(model: &std::path::Path) -> Vec<(String, Vec<u8>)> {
                 }
             }
         }
+        "fbx" => {
+            for name in fbx_images(&std::fs::metadata(model).ok().filter(|meta| meta.len() <= 512 << 20).and_then(|_| std::fs::read(model).ok()).unwrap_or_default()) {
+                add(find(&folder, &name), &mut found);
+            }
+        }
         _ => {}
     }
     let mut total = 0;
@@ -293,9 +349,42 @@ fn siblings(model: &std::path::Path) -> Vec<(String, Vec<u8>)> {
     out
 }
 
+/// The image files an FBX names, binary or text, by the paths it gives
+/// them: each read back from an image extension to the quote, nul or
+/// control character before it
+#[cfg(any(windows, target_os = "macos"))]
+fn fbx_images(bytes: &[u8]) -> Vec<String> {
+    const EXTENSIONS: [&[u8]; 7] = [b".png", b".jpg", b".jpeg", b".webp", b".gif", b".bmp", b".tga"];
+    let mut names = Vec::new();
+    for at in 0..bytes.len() {
+        if bytes[at] != b'.' {
+            continue;
+        }
+        let Some(extension) = EXTENSIONS.iter().find(|extension| bytes.len() >= at + extension.len() && bytes[at..at + extension.len()].eq_ignore_ascii_case(extension)) else {
+            continue;
+        };
+        let end = at + extension.len();
+        if bytes.get(end).is_some_and(|next| next.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let mut start = at;
+        while start > 0 && at - start < 512 && !matches!(bytes[start - 1], b'"' | 0..=0x1f) {
+            start -= 1;
+        }
+        let name = String::from_utf8_lossy(&bytes[start..end]).trim().to_owned();
+        if name.len() > extension.len() && !names.contains(&name) {
+            names.push(name);
+            if names.len() >= 200 {
+                break;
+            }
+        }
+    }
+    names
+}
+
 /// How alike two file names are, from 0 to 1: 1 the same but for case and
 /// punctuation, 0.8 one inside the other, else the share they start with
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn similarity(a: &str, b: &str) -> f64 {
     let plain = |text: &str| text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<Vec<char>>();
     let (a, b) = (plain(a), plain(b));
@@ -314,7 +403,7 @@ fn similarity(a: &str, b: &str) -> f64 {
 }
 
 /// `%20` and the like in a glTF's URIs, as the bytes they stand for
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 fn percent_decode(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -333,7 +422,7 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, any(windows, target_os = "macos")))]
 mod tests {
     use super::siblings;
 
@@ -386,6 +475,31 @@ map_Kd head/diffuse.png
         names.sort();
         let _ = std::fs::remove_dir_all(&folder);
         assert_eq!(names, ["body/diffuse.png", "head/diffuse.png", "robot.mtl"]);
+    }
+
+    #[test]
+    fn reads_the_textures_an_fbx_names_from_its_folder() {
+        let root = std::env::temp_dir().join(format!("ligma-3d-test-fbx-{}", std::process::id()));
+        let folder = root.join("car");
+        std::fs::create_dir_all(folder.join("textures")).unwrap();
+        std::fs::write(root.join("secret.png"), b"outside").unwrap();
+        // As a binary FBX keeps them: strings after their length, among
+        // other bytes, with an artist's absolute path and a relative one
+        let mut fbx = b"Kaydara FBX Binary  \0\x1a\0".to_vec();
+        for name in ["C:\\Users\\artist\\Body Paint.PNG", "textures\\rims.jpg", "../secret.png", "notes.txt"] {
+            fbx.extend_from_slice(&[b'S', name.len() as u8, 0, 0, 0]);
+            fbx.extend_from_slice(name.as_bytes());
+            fbx.push(0);
+        }
+        std::fs::write(folder.join("car.fbx"), &fbx).unwrap();
+        std::fs::write(folder.join("Body Paint.PNG"), b"paint").unwrap();
+        std::fs::write(folder.join("textures").join("rims.jpg"), b"rims").unwrap();
+        std::fs::write(folder.join("unnamed.png"), b"unnamed").unwrap();
+        std::fs::write(folder.join("notes.txt"), b"text").unwrap();
+        let mut names: Vec<String> = siblings(&folder.join("car.fbx")).into_iter().map(|(name, _)| name).collect();
+        names.sort();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(names, ["Body Paint.PNG", "textures/rims.jpg"]);
     }
 
     #[test]

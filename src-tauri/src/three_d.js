@@ -32,9 +32,9 @@
 
   // ---------- Files ----------
 
-  const MODEL = /\.(glb|gltf|obj|stl)$/i;
+  const MODEL = /\.(glb|gltf|obj|stl|fbx)$/i;
   // Files a model may name: glTF's buffers and images, OBJ's materials and
-  // their textures
+  // their textures, FBX's textures
   const COMPANION = /\.(bin|mtl|png|jpe?g|webp|gif|bmp|tga)$/i;
   const MIME = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", webp: "image/webp", gif: "image/gif", bmp: "image/bmp" };
   // The most a model and the files it names may take on a layer, packed
@@ -542,6 +542,58 @@
     return out;
   };
 
+  // A face of more than three corners in triangles. Cut off one corner at
+  // a time, only where the triangle it makes is inside the face, so a
+  // concave one, as a logo's outline exported as one face, isn't spread
+  // over its own gaps
+  const triangulate = (points) => {
+    const count = points.length;
+    const fan = () => Array.from({ length: count - 2 }, (_, i) => [0, i + 1, i + 2]);
+    const normal = [0, 0, 0];
+    for (let i = 0; i < count; i++) {
+      const [a, b] = [points[i], points[(i + 1) % count]];
+      normal[0] += (a[1] - b[1]) * (a[2] + b[2]);
+      normal[1] += (a[2] - b[2]) * (a[0] + b[0]);
+      normal[2] += (a[0] - b[0]) * (a[1] + b[1]);
+    }
+    const axis = normal.map(Math.abs).indexOf(Math.max(...normal.map(Math.abs)));
+    if (!normal[axis]) return fan();
+    // Flat, in the plane facing most along the normal, turning the way
+    // the face does
+    const [x, y] = axis === 0 ? [1, 2] : axis === 1 ? [2, 0] : [0, 1];
+    const sign = Math.sign(normal[axis]);
+    const flat = points.map((point) => [point[x], point[y] * sign]);
+    const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+    const left = [...Array(count).keys()];
+    const out = [];
+    let guard = count * count;
+    while (left.length > 3 && guard-- > 0) {
+      let cut = false;
+      for (let i = 0; i < left.length; i++) {
+        const [p, c, n] = [left[(i + left.length - 1) % left.length], left[i], left[(i + 1) % left.length]];
+        const [a, b, d] = [flat[p], flat[c], flat[n]];
+        if (cross(a, b, d) <= 1e-12) continue;
+        let blocked = false;
+        for (const other of left) {
+          if (other === p || other === c || other === n) continue;
+          const q = flat[other];
+          if (cross(a, b, q) >= 0 && cross(b, d, q) >= 0 && cross(d, a, q) >= 0) {
+            blocked = true;
+            break;
+          }
+        }
+        if (blocked) continue;
+        out.push([p, c, n]);
+        left.splice(i, 1);
+        cut = true;
+        break;
+      }
+      if (!cut) return fan();
+    }
+    if (left.length === 3) out.push(left);
+    return out;
+  };
+
   const parseObj = async (source, resolve, stem, libraries) => {
     const named = [];
     const positions = [];
@@ -551,57 +603,6 @@
     let looks = new Map();
     const groups = new Map();
     let group = null;
-    // A face of more than three corners in triangles. Cut off one corner at
-    // a time, only where the triangle it makes is inside the face, so a
-    // concave one, as a logo's outline exported as one face, isn't spread
-    // over its own gaps
-    const triangulate = (points) => {
-      const count = points.length;
-      const fan = () => Array.from({ length: count - 2 }, (_, i) => [0, i + 1, i + 2]);
-      const normal = [0, 0, 0];
-      for (let i = 0; i < count; i++) {
-        const [a, b] = [points[i], points[(i + 1) % count]];
-        normal[0] += (a[1] - b[1]) * (a[2] + b[2]);
-        normal[1] += (a[2] - b[2]) * (a[0] + b[0]);
-        normal[2] += (a[0] - b[0]) * (a[1] + b[1]);
-      }
-      const axis = normal.map(Math.abs).indexOf(Math.max(...normal.map(Math.abs)));
-      if (!normal[axis]) return fan();
-      // Flat, in the plane facing most along the normal, turning the way
-      // the face does
-      const [x, y] = axis === 0 ? [1, 2] : axis === 1 ? [2, 0] : [0, 1];
-      const sign = Math.sign(normal[axis]);
-      const flat = points.map((point) => [point[x], point[y] * sign]);
-      const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
-      const left = [...Array(count).keys()];
-      const out = [];
-      let guard = count * count;
-      while (left.length > 3 && guard-- > 0) {
-        let cut = false;
-        for (let i = 0; i < left.length; i++) {
-          const [p, c, n] = [left[(i + left.length - 1) % left.length], left[i], left[(i + 1) % left.length]];
-          const [a, b, d] = [flat[p], flat[c], flat[n]];
-          if (cross(a, b, d) <= 1e-12) continue;
-          let blocked = false;
-          for (const other of left) {
-            if (other === p || other === c || other === n) continue;
-            const q = flat[other];
-            if (cross(a, b, q) >= 0 && cross(b, d, q) >= 0 && cross(d, a, q) >= 0) {
-              blocked = true;
-              break;
-            }
-          }
-          if (blocked) continue;
-          out.push([p, c, n]);
-          left.splice(i, 1);
-          cut = true;
-          break;
-        }
-        if (!cut) return fan();
-      }
-      if (left.length === 3) out.push(left);
-      return out;
-    };
     const use = (name) => {
       if (!groups.has(name)) groups.set(name, { name, keys: new Map(), positions: [], uvs: [], normals: [], colors: [], indices: [], missing: false, textured: false });
       group = groups.get(name);
@@ -697,6 +698,415 @@
     return finish(meshes);
   };
 
+  // ---------- FBX ----------
+
+  // An FBX file is a tree of nodes, each a name, a list of values and its
+  // children, saved as binary or as text. Both are read into the same
+  // { name, props, children }. A binary file's arrays are left as they are,
+  // often zlib-compressed, until a mesh needs them, as animation can fill
+  // a file with thousands
+  const inflate = async (bytes) => new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate"))).arrayBuffer());
+  const FBX_ARRAYS = { f: [Float32Array, 4], d: [Float64Array, 8], l: [BigInt64Array, 8], i: [Int32Array, 4], b: [Uint8Array, 1] };
+  const FBX_VALUES = {
+    Y: [2, (view, at) => view.getInt16(at, true)],
+    C: [1, (view, at) => !!view.getUint8(at)],
+    I: [4, (view, at) => view.getInt32(at, true)],
+    F: [4, (view, at) => view.getFloat32(at, true)],
+    D: [8, (view, at) => view.getFloat64(at, true)],
+    L: [8, (view, at) => view.getBigInt64(at, true)],
+  };
+
+  const fbxBinary = (bytes) => {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    // 7.5 and later give offsets and counts in 64 bits
+    const wide = view.getUint32(23, true) >= 7500;
+    const decoder = new TextDecoder();
+    let at = 27;
+    const size = () => {
+      const value = wide ? Number(view.getBigUint64(at, true)) : view.getUint32(at, true);
+      at += wide ? 8 : 4;
+      return value;
+    };
+    const node = () => {
+      const end = size();
+      const count = size();
+      size();
+      const nameLength = bytes[at++];
+      // A record of zeros ends a list of children
+      if (!end) return null;
+      const name = decoder.decode(bytes.subarray(at, at + nameLength));
+      at += nameLength;
+      const props = [];
+      for (let i = 0; i < count; i++) {
+        const type = String.fromCharCode(bytes[at++]);
+        if (FBX_VALUES[type]) {
+          const [width, read] = FBX_VALUES[type];
+          props.push(read(view, at));
+          at += width;
+        } else if (type === "S" || type === "R") {
+          const length = view.getUint32(at, true);
+          const data = bytes.subarray(at + 4, at + 4 + length);
+          props.push(type === "S" ? decoder.decode(data) : data);
+          at += 4 + length;
+        } else if (FBX_ARRAYS[type]) {
+          const [length, encoding, stored] = [view.getUint32(at, true), view.getUint32(at + 4, true), view.getUint32(at + 8, true)];
+          props.push({ array: type, length, encoding, data: bytes.subarray(at + 12, at + 12 + stored) });
+          at += 12 + stored;
+        } else throw new ModelError("fbx");
+      }
+      const children = [];
+      while (at < end) {
+        const child = node();
+        if (!child) break;
+        children.push(child);
+      }
+      at = end;
+      return { name, props, children };
+    };
+    const top = [];
+    while (at < bytes.length) {
+      const each = node();
+      if (!each) break;
+      top.push(each);
+    }
+    return top;
+  };
+
+  // `Name: value, value {` with children inside the braces. An array is
+  // `Name: *count { a: value, value }`, and FBX 6 lists its values bare
+  const fbxText = (source) => {
+    const pattern = /\s+|;[^\n]*|"([^"]*)"|([A-Za-z_][\w|]*)\s*:|\*(\d+)|([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)|([{},])|([A-Za-z_]\w*)/y;
+    const tokens = [];
+    pattern.lastIndex = 0;
+    while (pattern.lastIndex < source.length) {
+      const at = pattern.lastIndex;
+      const match = pattern.exec(source);
+      if (!match) throw new ModelError("fbx");
+      if (match[1] !== undefined) tokens.push({ value: match[1] });
+      else if (match[2] !== undefined) tokens.push({ key: match[2] });
+      else if (match[3] !== undefined) tokens.push({ count: +match[3] });
+      // Ids can be past what a double keeps exactly
+      else if (match[4] !== undefined) tokens.push({ value: /^[-+]?\d{16,}$/.test(match[4]) ? match[4] : +match[4] });
+      else if (match[5] !== undefined) tokens.push({ mark: match[5] });
+      else if (match[6] !== undefined) tokens.push({ value: match[6] });
+      if (pattern.lastIndex === at) break;
+    }
+    let at = 0;
+    const list = () => {
+      const nodes = [];
+      while (at < tokens.length && tokens[at].mark !== "}") {
+        const head = tokens[at++];
+        if (!head.key) continue;
+        const props = [];
+        let counted = false;
+        while (at < tokens.length) {
+          const token = tokens[at];
+          if (token.mark === ",") at++;
+          else if (token.count !== undefined) {
+            counted = true;
+            at++;
+          } else if ("value" in token) props.push(tokens[at++].value);
+          else break;
+        }
+        let children = [];
+        if (tokens[at]?.mark === "{") {
+          at++;
+          children = list();
+          at++;
+        }
+        const values = counted && children.find((each) => each.name === "a");
+        nodes.push(values ? { name: head.key, props: [values.props], children: [] } : { name: head.key, props, children });
+      }
+      return nodes;
+    };
+    return list();
+  };
+
+  const fbxChild = (node, name) => node?.children.find((each) => each.name === name);
+  // A node's array: a binary one inflated, else its values
+  const fbxValues = async (node) => {
+    if (!node) return null;
+    const [first] = node.props;
+    if (first?.array) {
+      const [Type, size] = FBX_ARRAYS[first.array];
+      const bytes = first.encoding === 1 ? await inflate(first.data) : first.data;
+      const values = new Type(bytes.slice(0, first.length * size).buffer);
+      return Type === BigInt64Array ? Array.from(values, Number) : values;
+    }
+    return Array.isArray(first) ? first : node.props;
+  };
+  // Properties by name, their values after the name and its type names
+  const fbxProps = (node) => {
+    const out = new Map();
+    for (const list of node?.children ?? []) {
+      if (list.name === "Properties70") for (const each of list.children) each.name === "P" && out.set(each.props[0], each.props.slice(4));
+      else if (list.name === "Properties60") for (const each of list.children) each.name === "Property" && out.set(each.props[0], each.props.slice(3));
+    }
+    return out;
+  };
+  const fbxId = (value) => (typeof value === "bigint" ? value.toString() : String(value));
+
+  // FBX's Euler orders, by RotationOrder: XYZ turns about X first
+  const eulerMatrix = ([x, y, z], order = 0) => {
+    const [rx, ry, rz] = [rotation("x", x), rotation("y", y), rotation("z", z)];
+    const orders = [[rz, ry, rx], [ry, rz, rx], [rx, rz, ry], [rz, rx, ry], [ry, rx, rz], [rx, ry, rz]];
+    return (orders[order] ?? orders[0]).reduce(multiply);
+  };
+  const transposed = (m) => {
+    const out = identity();
+    for (let row = 0; row < 3; row++) for (let column = 0; column < 3; column++) out[column * 4 + row] = m[row * 4 + column];
+    return out;
+  };
+
+  const parseFbx = async (bytes, resolve) => {
+    const binary = bytes.length > 27 && text(bytes.subarray(0, 20)) === "Kaydara FBX Binary  ";
+    const top = binary ? fbxBinary(bytes) : fbxText(text(bytes));
+    const section = (name) => top.find((each) => each.name === name);
+    const version = binary ? new DataView(bytes.buffer, bytes.byteOffset).getUint32(23, true) : Number(fbxChild(section("FBXHeaderExtension"), "FBXVersion")?.props[0] ?? 7000);
+    if (version < 6100) throw new ModelError("fbxold");
+
+    // Objects by id. FBX 6 names them, as `Model::Name`, where 7 numbers
+    // them and names them after, as `Name\0\1Model` or `Model::Name`
+    const objects = new Map();
+    for (const node of section("Objects")?.children ?? []) {
+      const [first, second] = node.props;
+      const old = typeof first === "string" && first.includes("::");
+      const field = String(old ? first : (second ?? ""));
+      const name = field.includes("\0\x01") ? field.split("\0\x01")[0] : field.includes("::") ? field.slice(field.indexOf("::") + 2) : field;
+      objects.set(old ? first : fbxId(first), { node, name, kind: String(node.props.at(-1) ?? "") });
+    }
+    const links = [];
+    for (const each of section("Connections")?.children ?? []) {
+      if (each.name === "C" || each.name === "Connect") links.push({ child: fbxId(each.props[1]), parent: fbxId(each.props[2]), property: String(each.props[3] ?? "") });
+    }
+    const childrenOf = (id, type) => links.filter((link) => link.parent === id && objects.get(link.child)?.node.name === type);
+    const parentsOf = (id, type) => links.filter((link) => link.child === id && objects.get(link.parent)?.node.name === type);
+
+    // The file's axes turned to Y up, X right and Z toward the viewer
+    const globals = fbxProps(section("GlobalSettings"));
+    const setting = (key, fallback) => (Number.isFinite(Number(globals.get(key)?.[0])) ? Number(globals.get(key)[0]) : fallback);
+    const [up, front, side] = [setting("UpAxis", 1), setting("FrontAxis", 2), setting("CoordAxis", 0)];
+    const axes = identity();
+    if (new Set([up, front, side]).size === 3 && [up, front, side].every((axis) => axis >= 0 && axis <= 2)) {
+      axes.fill(0);
+      axes[15] = 1;
+      axes[side * 4] = setting("CoordAxisSign", 1) < 0 ? -1 : 1;
+      axes[up * 4 + 1] = setting("UpAxisSign", 1) < 0 ? -1 : 1;
+      axes[front * 4 + 2] = setting("FrontAxisSign", 1) < 0 ? -1 : 1;
+    }
+
+    // Each model's place: T · Roff · Rp · Rpre · R · Rpost⁻¹ · Rp⁻¹ · Soff · Sp · S · Sp⁻¹
+    // within its parent's
+    const vector = (props, key, fallback) => {
+      const value = props.get(key);
+      return value?.length >= 3 && value.slice(0, 3).every((each) => Number.isFinite(Number(each))) ? value.slice(0, 3).map(Number) : fallback;
+    };
+    const number = (props, key, fallback) => (Number.isFinite(Number(props.get(key)?.[0])) ? Number(props.get(key)[0]) : fallback);
+    const worlds = new Map();
+    const worldOf = (id, depth = 0) => {
+      if (worlds.has(id)) return worlds.get(id);
+      const props = fbxProps(objects.get(id).node);
+      const at = (key) => translation(...vector(props, key, [0, 0, 0]));
+      const back = (key) => translation(...vector(props, key, [0, 0, 0]).map((value) => -value));
+      const local = [
+        at("Lcl Translation"),
+        at("RotationOffset"),
+        at("RotationPivot"),
+        eulerMatrix(vector(props, "PreRotation", [0, 0, 0])),
+        eulerMatrix(vector(props, "Lcl Rotation", [0, 0, 0]), number(props, "RotationOrder", 0)),
+        transposed(eulerMatrix(vector(props, "PostRotation", [0, 0, 0]))),
+        back("RotationPivot"),
+        at("ScalingOffset"),
+        at("ScalingPivot"),
+        scaling(...vector(props, "Lcl Scaling", [1, 1, 1])),
+        back("ScalingPivot"),
+      ].reduce(multiply);
+      const parent = parentsOf(id, "Model")[0];
+      const world = multiply(parent && depth < 100 ? worldOf(parent.parent, depth + 1) : axes, local);
+      worlds.set(id, world);
+      return world;
+    };
+    const hidden = (id, depth = 0) => {
+      const props = fbxProps(objects.get(id).node);
+      if (number(props, "Visibility", 1) === 0 || props.get("Show")?.[0] === 0) return true;
+      const parent = parentsOf(id, "Model")[0];
+      return !!parent && depth < 100 && hidden(parent.parent, depth + 1);
+    };
+
+    // A texture's image: in the file, as its video's content, else the file
+    // it names, found among those dropped or in the model's folder
+    const images = new Map();
+    const imageOf = (id) => {
+      if (!images.has(id)) {
+        const texture = objects.get(id).node;
+        const video = childrenOf(id, "Video").map((link) => objects.get(link.child).node)[0];
+        const names = [texture, video].flatMap((node) => ["RelativeFilename", "FileName", "Filename"].map((key) => fbxChild(node, key)?.props[0])).filter((name) => typeof name === "string" && name.trim());
+        let content = fbxChild(video, "Content")?.props ?? [];
+        content = content[0] instanceof Uint8Array ? content[0] : content.filter((each) => typeof each === "string").join("");
+        let data = null;
+        try {
+          data = content instanceof Uint8Array ? (content.length ? content : null) : content ? Uint8Array.from(atob(content), (char) => char.charCodeAt(0)) : null;
+        } catch {}
+        data ??= names.length ? resolve(names) : null;
+        images.set(id, data ? bitmap(data, MIME[extension(baseName(names[0] ?? ""))]) : Promise.resolve(null));
+      }
+      return images.get(id);
+    };
+    // A material's base color texture, by the property it's linked to
+    const textureFor = (id) => {
+      const textures = childrenOf(id, "Texture");
+      const link = textures.find((each) => /^(DiffuseColor|Diffuse|Maya\|baseColor|Maya\|base_color|base_color|BaseColor)$/i.test(each.property)) ?? textures.find((each) => !/normal|bump|specular|shin|reflect|emissive|ambient|transparen|opacity|rough|metal|displace/i.test(each.property));
+      return link ? imageOf(link.child) : Promise.resolve(null);
+    };
+    const looks = new Map();
+    const lookOf = (id, fallbackTexture) => {
+      if (!looks.has(id)) {
+        const { node, name } = objects.get(id);
+        const props = fbxProps(node);
+        const diffuse = vector(props, "DiffuseColor", vector(props, "Diffuse", [0.8, 0.8, 0.8]));
+        const factor = number(props, "DiffuseFactor", 1);
+        const opacity = clamp(number(props, "Opacity", 1), 0, 1);
+        const emissive = vector(props, "EmissiveColor", vector(props, "Emissive", [0, 0, 0])).map((value) => value * number(props, "EmissiveFactor", 1));
+        const shininess = number(props, "ShininessExponent", number(props, "Shininess", 20));
+        looks.set(
+          id,
+          textureFor(id)
+            .then((texture) => texture ?? fallbackTexture)
+            .then((texture) =>
+              material({
+                name: name || "Material",
+                color: [...(texture ? [1, 1, 1] : diffuse.map((value) => linear(value * factor))), opacity],
+                texture,
+                rough: 1 - Math.sqrt(clamp(shininess / 100, 0, 1)),
+                emissive: emissive.map(linear),
+                blend: opacity < 1,
+              }),
+            ),
+        );
+      }
+      return looks.get(id);
+    };
+    const plain = material({ name: "", color: [0.7, 0.7, 0.7, 1], plain: true });
+
+    // A layer element's value for a corner: by polygon vertex, polygon,
+    // control point or the same for all, through its index if it has one
+    const element = async (geometry, name, valuesName, indexName) => {
+      const node = fbxChild(geometry, name);
+      const values = await fbxValues(fbxChild(node, valuesName));
+      if (!values?.length) return null;
+      const mapping = String(fbxChild(node, "MappingInformationType")?.props[0] ?? "");
+      const indexed = /index/i.test(String(fbxChild(node, "ReferenceInformationType")?.props[0] ?? "")) && indexName;
+      return { values, mapping, index: indexed ? await fbxValues(fbxChild(node, indexName)) : null };
+    };
+    const slot = (layer, vertex, corner, polygon) => {
+      const i = layer.mapping === "ByPolygonVertex" ? corner : layer.mapping === "ByPolygon" ? polygon : layer.mapping === "AllSame" ? 0 : vertex;
+      return layer.index ? layer.index[i] : i;
+    };
+
+    const meshes = [];
+    const addGeometry = async (geometry, model) => {
+      const points = await fbxValues(fbxChild(geometry, "Vertices"));
+      const polygons = await fbxValues(fbxChild(geometry, "PolygonVertexIndex"));
+      if (!points?.length || !polygons?.length) return;
+      const [normals, uvs, colors, slots] = await Promise.all([
+        element(geometry, "LayerElementNormal", "Normals", "NormalsIndex"),
+        element(geometry, "LayerElementUV", "UV", "UVIndex"),
+        element(geometry, "LayerElementColor", "Colors", "ColorIndex"),
+        element(geometry, "LayerElementMaterial", "Materials", null),
+      ]);
+      // FBX 6 links textures to the model rather than its materials
+      const modelTexture = childrenOf(model, "Texture")[0];
+      const fallbackTexture = modelTexture ? await imageOf(modelTexture.child) : null;
+      const materials = await Promise.all(childrenOf(model, "Material").map((link) => lookOf(link.child, fallbackTexture)));
+      const groups = new Map();
+      let start = 0;
+      let polygon = 0;
+      for (let k = 0; k < polygons.length; k++) {
+        if (polygons[k] >= 0) continue;
+        const count = k - start + 1;
+        if (count >= 3) {
+          const which = slots ? (slots.values[slots.mapping === "AllSame" ? 0 : polygon] ?? 0) : 0;
+          let group = groups.get(which);
+          if (!group) groups.set(which, (group = { positions: [], normals: [], uvs: [], colors: [], indices: [] }));
+          const base = group.positions.length / 3;
+          const corners = [];
+          for (let corner = start; corner <= k; corner++) {
+            const vertex = polygons[corner] < 0 ? ~polygons[corner] : polygons[corner];
+            const point = [points[vertex * 3], points[vertex * 3 + 1], points[vertex * 3 + 2]];
+            corners.push(point);
+            group.positions.push(...point);
+            if (normals) {
+              const i = slot(normals, vertex, corner, polygon) * 3;
+              group.normals.push(normals.values[i] ?? 0, normals.values[i + 1] ?? 0, normals.values[i + 2] ?? 1);
+            }
+            if (uvs) {
+              const i = slot(uvs, vertex, corner, polygon) * 2;
+              group.uvs.push(uvs.values[i] ?? 0, 1 - (uvs.values[i + 1] ?? 0));
+            }
+            if (colors) {
+              const i = slot(colors, vertex, corner, polygon) * 4;
+              group.colors.push(linear(colors.values[i] ?? 1), linear(colors.values[i + 1] ?? 1), linear(colors.values[i + 2] ?? 1), colors.values[i + 3] ?? 1);
+            }
+          }
+          const triangles = count === 3 ? [[0, 1, 2]] : triangulate(corners);
+          for (const [a, b, c] of triangles) group.indices.push(base + a, base + b, base + c);
+        }
+        start = k + 1;
+        polygon++;
+      }
+      // The mesh's own offset, which its children don't take
+      const props = fbxProps(objects.get(model).node);
+      const geometric = [
+        translation(...vector(props, "GeometricTranslation", [0, 0, 0])),
+        eulerMatrix(vector(props, "GeometricRotation", [0, 0, 0])),
+        scaling(...vector(props, "GeometricScaling", [1, 1, 1])),
+      ].reduce(multiply);
+      const world = multiply(worldOf(model), geometric);
+      const { n, mirrored } = normalMatrix(world);
+      for (const [which, group] of groups) {
+        const positions = new Float32Array(group.positions);
+        const indices = Uint32Array.from(group.indices);
+        if (mirrored) for (let i = 0; i + 2 < indices.length; i += 3) [indices[i + 1], indices[i + 2]] = [indices[i + 2], indices[i + 1]];
+        for (let i = 0; i < positions.length; i += 3) {
+          const [x, y, z] = [positions[i], positions[i + 1], positions[i + 2]];
+          positions[i] = world[0] * x + world[4] * y + world[8] * z + world[12];
+          positions[i + 1] = world[1] * x + world[5] * y + world[9] * z + world[13];
+          positions[i + 2] = world[2] * x + world[6] * y + world[10] * z + world[14];
+        }
+        let vertexNormals = null;
+        if (normals) {
+          vertexNormals = new Float32Array(group.normals);
+          for (let i = 0; i < vertexNormals.length; i += 3) {
+            const [x, y, z] = [vertexNormals[i], vertexNormals[i + 1], vertexNormals[i + 2]];
+            const [nx, ny, nz] = [n[0] * x + n[3] * y + n[6] * z, n[1] * x + n[4] * y + n[7] * z, n[2] * x + n[5] * y + n[8] * z];
+            const length = Math.hypot(nx, ny, nz) || 1;
+            [vertexNormals[i], vertexNormals[i + 1], vertexNormals[i + 2]] = [nx / length, ny / length, nz / length];
+          }
+        }
+        meshes.push(
+          mesh(positions, indices, {
+            normals: vertexNormals,
+            uvs: uvs ? new Float32Array(group.uvs) : null,
+            colors: colors ? new Float32Array(group.colors) : null,
+            material: materials[which] ?? (fallbackTexture ? await lookOf(model, fallbackTexture) : plain),
+          }),
+        );
+      }
+    };
+    const pending = [];
+    for (const [id, { node }] of objects) {
+      if (node.name !== "Model" || hidden(id)) continue;
+      // FBX 6 keeps a mesh's geometry in its model
+      if (fbxChild(node, "Vertices")) pending.push(addGeometry(node, id));
+      for (const link of childrenOf(id, "Geometry")) {
+        const geometry = objects.get(link.child);
+        if (geometry.kind === "Mesh" || !geometry.kind) pending.push(addGeometry(geometry.node, id));
+      }
+    }
+    await Promise.all(pending);
+    return finish(meshes);
+  };
+
   // ---------- STL ----------
 
   // CAD tools save Z up, so it's turned to Y up as the others are
@@ -736,6 +1146,7 @@
     let scene;
     if (kind === "glb") scene = await parseGlb(bytes, resolve);
     else if (kind === "gltf") scene = await parseGltf(JSON.parse(text(bytes)), null, resolve);
+    else if (kind === "fbx") scene = await parseFbx(bytes, resolve);
     else if (kind === "obj") {
       const libraries = [...files].filter(([key]) => key.endsWith(".mtl"));
       scene = await parseObj(text(bytes), resolve, baseName(name).replace(/\.obj$/, ""), libraries);
@@ -2351,6 +2762,8 @@
 
   const REASONS = {
     compressed: "Compressed glTF files (Draco or meshopt) aren't supported yet",
+    fbx: "This FBX file couldn't be read",
+    fbxold: "Only FBX files from 2006 or later are supported",
     buffer: "Drop the glTF's .bin file with it",
     version: "Only glTF 2.0 files are supported",
     empty: "The file has no meshes to show",
@@ -2377,13 +2790,17 @@
     true,
   );
 
-  // On Windows, the files a dropped OBJ or glTF names, read by Ligma from
-  // its folder (see three_d.rs), as [name, bytes] pairs. None elsewhere
+  // The files a dropped OBJ, glTF or FBX names, read by Ligma from its folder
+  // (see three_d.rs), as [name, bytes] pairs. On Windows the file goes to
+  // WebView2, which tells Ligma where it is. On macOS Ligma knows what was
+  // dropped, and the page names the file by its name and size, through a
+  // load of `3d.ligma.invalid`, which WKWebView reports to `on_navigation`
+  const MAC = navigator.userAgent.includes("Mac");
   const waiting = new Map();
   const siblings = (file) =>
     new Promise((resolve) => {
       const view = window.chrome?.webview;
-      if (!/\.(obj|gltf)$/i.test(file.name) || typeof view?.postMessageWithAdditionalObjects !== "function") return resolve([]);
+      if (!/\.(obj|gltf|fbx)$/i.test(file.name) || (!MAC && typeof view?.postMessageWithAdditionalObjects !== "function")) return resolve([]);
       const job = crypto.randomUUID();
       const done = (files) => {
         clearTimeout(timer);
@@ -2393,7 +2810,15 @@
       const timer = setTimeout(() => done([]), 10000);
       waiting.set(job, done);
       try {
-        view.postMessageWithAdditionalObjects(JSON.stringify({ ligma3d: job }), [file]);
+        if (MAC) {
+          const frame = document.createElement("iframe");
+          frame.style.display = "none";
+          frame.src = `https://3d.ligma.invalid/siblings?${new URLSearchParams({ job, name: file.name, size: file.size })}`;
+          document.documentElement.appendChild(frame);
+          setTimeout(() => frame.remove(), 1000);
+        } else {
+          view.postMessageWithAdditionalObjects(JSON.stringify({ ligma3d: job }), [file]);
+        }
       } catch {
         done([]);
       }
@@ -3182,11 +3607,11 @@
     const head = box.appendChild(document.createElement("div"));
     head.className = "section with-action";
     head.append(looks.length > 1 ? "Materials" : "Texture");
-    // OBJ and glTF files name others, which can be added after
-    if (["obj", "gltf"].includes(scene.kind)) {
+    // OBJ, glTF and FBX files name others, which can be added after
+    if (["obj", "gltf", "fbx"].includes(scene.kind)) {
       const input = box.appendChild(Object.assign(document.createElement("input"), { type: "file", multiple: true, accept: `.mtl,.bin,${IMAGE_TYPES}`, hidden: true }));
       const add = head.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "icon", innerHTML: ICONS.add }));
-      add.title = scene.kind === "obj" ? "Add the model's .mtl and textures" : "Add the model's .bin and images";
+      add.title = { obj: "Add the model's .mtl and textures", gltf: "Add the model's .bin and images", fbx: "Add the model's textures" }[scene.kind];
       add.setAttribute("aria-label", add.title);
       add.addEventListener("click", () => input.click());
       input.addEventListener("change", () => {

@@ -894,7 +894,10 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
     crate::wkwebview::set_background(&webview, background);
     webview.set_zoom(scale(app))?;
     #[cfg(target_os = "macos")]
-    crate::wkwebview::pass_undo_to_pages(&webview);
+    {
+        crate::wkwebview::pass_undo_to_pages(&webview);
+        crate::wkwebview::remember_drops(&webview);
+    }
     #[cfg(windows)]
     {
         crate::webview2::drop_request_filters(&webview);
@@ -956,6 +959,11 @@ fn on_navigation(app: &AppHandle, id: u32, url: &Url) -> bool {
     }
     if url.host_str() == Some(crate::adjustments::SIGNAL_HOST) {
         crate::adjustments::on_signal(app, id, url);
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    if url.host_str() == Some(crate::three_d::SIGNAL_HOST) {
+        crate::three_d::on_signal(app, id, url);
         return false;
     }
     if url.host_str() == Some(crate::mcp_bridge::SIGNAL_HOST) {

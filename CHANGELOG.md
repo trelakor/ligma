@@ -4,7 +4,7 @@ Every release needs a section here, headed `## <version> - <date>`, before it's 
 
 ## 0.47.0 - 2026-12-04
 
-- Drop a GLB, glTF, OBJ or STL file on the canvas to place it as a layer showing the model, with its .mtl, .bin and textures. On Windows the files a model names are found in its folder by themselves. The model is kept on the layer, so anyone with Ligma can edit it again; without Ligma it's a plain image.
+- Drop a GLB, glTF, OBJ, FBX or STL file on the canvas to place it as a layer showing the model, with its .mtl, .bin and textures. FBX files bring their meshes, materials and textures, binary or text, from 2006 on. The files a model names are found in its folder by themselves. The model is kept on the layer, so anyone with Ligma can edit it again; without Ligma it's a plain image.
 - A dropped model's panel opens as it's placed, and Edit 3D in the image bar opens it again. Drag the preview to turn it, scroll to scale it, or focus it and use the arrow keys. 3D layers show a cube in the layers panel.
 - Lights mode places each light: drag suns round the model and point lights through the scene, up to eight, each with its intensity, color and size. Presets set the lighting whole, from Studio and Soft to Sunset and Night, and Copy lighting carries it to another 3D layer.
 - Standard is quick to draw. Enhanced draws as Blender's Eevee does, at about the same cost: soft shadows, contact shadows where parts touch and shade in the creases.
