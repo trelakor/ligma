@@ -2560,10 +2560,16 @@
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       const frame = { gl, width, height, color, depth, drawn, scene: colorTarget(width, height), levels: [] };
       frames.set(key, frame);
-      while (frames.size > 4) {
-        const [oldest, dropped] = frames.entries().next().value;
-        frames.delete(oldest);
-        freeFrame(dropped);
+      // Large and small sizes kept apart, so the preview, the canvas while
+      // moving and the presets don't push out the full-size image made on
+      // each change, which takes most of a second to make again
+      const large = (each) => each.width * each.height > 1 << 20;
+      for (const [limit, kind] of [[2, true], [6, false]]) {
+        const same = [...frames].filter(([, each]) => large(each) === kind);
+        for (const [oldest, dropped] of same.slice(0, Math.max(0, same.length - limit))) {
+          frames.delete(oldest);
+          freeFrame(dropped);
+        }
       }
       return frame;
     };
