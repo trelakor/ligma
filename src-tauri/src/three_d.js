@@ -168,6 +168,107 @@
     return gentle / Math.ceil(smooth.length / (3 * step)) > 0.3 ? smooth : null;
   };
 
+  // A mesh cut finer for clay's lumps to move: each triangle into four,
+  // `levels` times, the new corners bowed out along the normals, as Phong
+  // tessellation bows them, so curves come out rounder rather than only
+  // finer
+  const subdivide = (source, normals, levels) => {
+    const triangles = source.indices.length / 3;
+    // Each level adds a corner on each edge, at most three a triangle
+    let room = source.positions.length / 3;
+    for (let level = 0, count = triangles; level < levels; level++, count *= 4) room += count * 3;
+    const positions = new Float32Array(room * 3);
+    const shading = new Float32Array(room * 3);
+    const bowing = new Float32Array(room * 3);
+    const uvs = source.uvs ? new Float32Array(room * 2) : null;
+    const colors = source.colors ? new Float32Array(room * 4) : null;
+    let count = source.positions.length / 3;
+    positions.set(source.positions);
+    shading.set(normals);
+    if (uvs) uvs.set(source.uvs);
+    if (colors) colors.set(source.colors);
+    // Bowed along the normals of every corner in the same place averaged,
+    // so the two sides of a seam or a hard edge bow alike and don't part
+    const places = new Map();
+    const placeOf = new Uint32Array(count);
+    const sums = [];
+    for (let i = 0; i < count; i++) {
+      const key = `${Math.round(positions[i * 3] * 1e4)},${Math.round(positions[i * 3 + 1] * 1e4)},${Math.round(positions[i * 3 + 2] * 1e4)}`;
+      let at = places.get(key);
+      if (at === undefined) {
+        at = sums.length / 3;
+        places.set(key, at);
+        sums.push(0, 0, 0);
+      }
+      placeOf[i] = at;
+      sums[at * 3] += shading[i * 3];
+      sums[at * 3 + 1] += shading[i * 3 + 1];
+      sums[at * 3 + 2] += shading[i * 3 + 2];
+    }
+    for (let i = 0; i < count; i++) {
+      const at = placeOf[i] * 3;
+      const length = Math.hypot(sums[at], sums[at + 1], sums[at + 2]) || 1;
+      bowing[i * 3] = sums[at] / length;
+      bowing[i * 3 + 1] = sums[at + 1] / length;
+      bowing[i * 3 + 2] = sums[at + 2] / length;
+    }
+    const unit = (list, at) => {
+      const length = Math.hypot(list[at], list[at + 1], list[at + 2]) || 1;
+      list[at] /= length;
+      list[at + 1] /= length;
+      list[at + 2] /= length;
+    };
+    let indices = source.indices;
+    for (let level = 0; level < levels; level++) {
+      const middles = new Map();
+      const before = count;
+      const middle = (a, b) => {
+        const key = a < b ? a * before + b : b * before + a;
+        const made = middles.get(key);
+        if (made !== undefined) return made;
+        const at = count++;
+        middles.set(key, at);
+        const [i, j, k] = [a * 3, b * 3, at * 3];
+        // Halfway, then three quarters of the way to the middle of where
+        // each end's tangent plane puts it, as Phong tessellation does
+        let offA = 0;
+        let offB = 0;
+        for (let c = 0; c < 3; c++) {
+          const half = (positions[i + c] + positions[j + c]) / 2;
+          positions[k + c] = half;
+          offA += (half - positions[i + c]) * bowing[i + c];
+          offB += (half - positions[j + c]) * bowing[j + c];
+        }
+        for (let c = 0; c < 3; c++) {
+          positions[k + c] -= 0.75 * (offA * bowing[i + c] + offB * bowing[j + c]) / 2;
+          shading[k + c] = shading[i + c] + shading[j + c];
+          bowing[k + c] = bowing[i + c] + bowing[j + c];
+        }
+        unit(shading, k);
+        unit(bowing, k);
+        if (uvs) for (let c = 0; c < 2; c++) uvs[at * 2 + c] = (uvs[a * 2 + c] + uvs[b * 2 + c]) / 2;
+        if (colors) for (let c = 0; c < 4; c++) colors[at * 4 + c] = (colors[a * 4 + c] + colors[b * 4 + c]) / 2;
+        return at;
+      };
+      const next = new Uint32Array(indices.length * 4);
+      for (let t = 0, o = 0; t < indices.length; t += 3, o += 12) {
+        const [a, b, c] = [indices[t], indices[t + 1], indices[t + 2]];
+        const [ab, bc, ca] = [middle(a, b), middle(b, c), middle(c, a)];
+        next.set([a, ab, ca, ab, b, bc, ca, bc, c, ab, bc, ca], o);
+      }
+      indices = next;
+    }
+    return {
+      positions: positions.slice(0, count * 3),
+      normals: shading.slice(0, count * 3),
+      uvs: uvs ? uvs.slice(0, count * 2) : null,
+      colors: colors ? colors.slice(0, count * 4) : null,
+      indices: Uint32Array.from(indices),
+    };
+  };
+  // Clay's moving surface wants about this many triangles in all, at most
+  const DENSE_TRIANGLES = 600000;
+
   const computeNormals = (positions, indices) => {
     const limit = Math.cos(Math.PI / 3);
     const faces = Math.floor(indices.length / 3);
@@ -1526,6 +1627,34 @@
 
   // ---------- The renderer ----------
 
+  // Noise for clay, the same in the vertex shader, which moves its surface,
+  // as in the fragment shader, which shades it. Its broad lumps go from 0
+  // to 1
+  const NOISE = `
+    float hash3(vec3 p) {
+      p = fract(p * 0.3183099 + 0.1);
+      p *= 17.0;
+      return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+    }
+    float valueNoise(vec3 p) {
+      vec3 i = floor(p);
+      vec3 f = fract(p);
+      f = f * f * (3.0 - 2.0 * f);
+      return mix(
+        mix(mix(hash3(i), hash3(i + vec3(1, 0, 0)), f.x), mix(hash3(i + vec3(0, 1, 0)), hash3(i + vec3(1, 1, 0)), f.x), f.y),
+        mix(mix(hash3(i + vec3(0, 0, 1)), hash3(i + vec3(1, 0, 1)), f.x), mix(hash3(i + vec3(0, 1, 1)), hash3(i + vec3(1, 1, 1)), f.x), f.y),
+        f.z);
+    }
+    float lumpsAt(vec3 p) {
+      return valueNoise(p * 2.6) * 0.55 + valueNoise(p * 5.3) * 0.3 + valueNoise(p * 11.0) * 0.15;
+    }
+    // How far clay's lumps move each place, a smooth bend of space itself
+    // rather than a push along the surface, so parts that overlap, as an
+    // outline's shell, clothes over a body or glass round what's in it,
+    // move together and never pass through each other
+    vec3 warpAt(vec3 p) {
+      return vec3(lumpsAt(p), lumpsAt(p + vec3(17.3, 3.1, 9.7)), lumpsAt(p + vec3(5.9, 23.4, 13.1))) - 0.5;
+    }`;
   const VERTEX = `#version 300 es
     in vec3 position;
     in vec3 normal;
@@ -1535,14 +1664,20 @@
     uniform mat4 projection;
     uniform mat3 turn;
     uniform float distance;
+    // How far clay's lumps move the surface, as large as the model is
+    uniform float displace;
+    uniform vec4 bounds;
     out vec3 vPosition;
     out vec3 vNormal;
     out vec2 vUv;
     out vec4 vColor;
     out vec3 vLocal;
+    ${NOISE}
     void main() {
       vLocal = position;
-      vec4 at = model * vec4(position, 1.0);
+      vec3 moved = position;
+      if (displace > 0.0) moved += warpAt((position - bounds.xyz) / bounds.w) * displace * bounds.w;
+      vec4 at = model * vec4(moved, 1.0);
       at.z -= distance;
       vPosition = at.xyz;
       vNormal = turn * normal;
@@ -1614,26 +1749,13 @@
     uniform float shadowTint;
     uniform float pattern;
     uniform float clayGloss;
-    float hash3(vec3 p) {
-      p = fract(p * 0.3183099 + 0.1);
-      p *= 17.0;
-      return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
-    }
-    float valueNoise(vec3 p) {
-      vec3 i = floor(p);
-      vec3 f = fract(p);
-      f = f * f * (3.0 - 2.0 * f);
-      return mix(
-        mix(mix(hash3(i), hash3(i + vec3(1, 0, 0)), f.x), mix(hash3(i + vec3(0, 1, 0)), hash3(i + vec3(1, 1, 0)), f.x), f.y),
-        mix(mix(hash3(i + vec3(0, 0, 1)), hash3(i + vec3(1, 0, 1)), f.x), mix(hash3(i + vec3(0, 1, 1)), hash3(i + vec3(1, 1, 1)), f.x), f.y),
-        f.z);
-    }
+    ${NOISE}
     // Clay's surface: broad lumps where it was pressed and rolled, here
     // and there a fingerprint, its ridges in rings round its own middle,
     // and a fine grain. The finest fade out where they'd be smaller than
     // a pixel
-    float clayHeight(vec3 p, float fine) {
-      float lumps = valueNoise(p * 2.6) * 0.55 + valueNoise(p * 5.3) * 0.3 + valueNoise(p * 11.0) * 0.15;
+    float clayHeight(vec3 p, vec3 facing, float fine) {
+      float lumps = dot(facing, warpAt(p));
       vec3 cell = floor(p * 3.0);
       vec3 middle = (cell + 0.25 + 0.5 * vec3(hash3(cell), hash3(cell + 13.1), hash3(cell + 27.7))) / 3.0;
       float away = length((p - middle) * vec3(1.0, 1.35, 1.0));
@@ -1877,11 +1999,11 @@
         vec3 p = (vLocal - bounds.xyz) / bounds.w;
         float fine = 1.0 - smoothstep(0.1, 0.25, length(fwidth(p)) * 420.0 / 6.2832);
         const float e = 0.0015;
-        vec3 slope = vec3(
-          clayHeight(p + vec3(e, 0, 0), fine) - clayHeight(p - vec3(e, 0, 0), fine),
-          clayHeight(p + vec3(0, e, 0), fine) - clayHeight(p - vec3(0, e, 0), fine),
-          clayHeight(p + vec3(0, 0, e), fine) - clayHeight(p - vec3(0, 0, e), fine)) / (2.0 * e);
         vec3 local = transpose(turn) * n;
+        vec3 slope = vec3(
+          clayHeight(p + vec3(e, 0, 0), local, fine) - clayHeight(p - vec3(e, 0, 0), local, fine),
+          clayHeight(p + vec3(0, e, 0), local, fine) - clayHeight(p - vec3(0, e, 0), local, fine),
+          clayHeight(p + vec3(0, 0, e), local, fine) - clayHeight(p - vec3(0, 0, e), local, fine)) / (2.0 * e);
         local = normalize(local - (slope - dot(slope, local) * local));
         n = normalize(turn * local);
       }
@@ -2463,6 +2585,7 @@
       gl.uniformMatrix4fv(depthAt.projection, false, projection);
       if (depthAt.turn) gl.uniformMatrix3fv(depthAt.turn, false, turn);
       gl.uniform1f(depthAt.distance, distance);
+      setShape(depthAt);
       gl.disable(gl.CULL_FACE);
       gl.disable(gl.BLEND);
       gl.enable(gl.DEPTH_TEST);
@@ -2547,12 +2670,25 @@
       return entry.picked;
     };
 
-    const upload = (scene, smooth) => {
-      if (gpu.has(scene) && gpu.get(scene).smooth === smooth) return gpu.get(scene);
+    const upload = (scene, smooth, dense) => {
+      const kind = `${smooth}/${dense}`;
+      if (gpu.has(scene) && gpu.get(scene).kind === kind) return gpu.get(scene);
       forget(scene);
       const textures = new Map();
-      const parts = scene.meshes.map(({ positions, normals: own, smoothed, uvs, projected, colors, indices, material: look, shell }) => {
-        const normals = smooth && smoothed ? smoothed : own;
+      // Cut finer, for clay's lumps, as many times as keeps the whole
+      // within DENSE_TRIANGLES, kept on the scene once made
+      const triangles = scene.meshes.reduce((sum, each) => sum + each.indices.length / 3, 0);
+      const levels = dense ? clamp(Math.floor(Math.log(DENSE_TRIANGLES / Math.max(triangles, 1)) / Math.log(4)), 0, 3) : 0;
+      const parts = scene.meshes.map((each) => {
+        let { positions, normals, uvs, colors, indices } = each;
+        const { smoothed, projected, material: look, shell } = each;
+        if (smooth && smoothed) normals = smoothed;
+        if (dense) {
+          each.dense ??= new Map();
+          const key = `${smooth}/${levels}`;
+          if (!each.dense.has(key)) each.dense.set(key, subdivide(each, normals, levels));
+          ({ positions, normals, uvs, colors, indices } = each.dense.get(key));
+        }
         const vao = gl.createVertexArray();
         gl.bindVertexArray(vao);
         const buffers = [];
@@ -2583,7 +2719,7 @@
         }
         return { vao, buffers, count: indices.length, uvs: !!uvs, colors: !!colors, texture: uvs && !projected ? texture : null, look, shell: !!shell };
       });
-      const entry = { parts, textures: [...textures.values()], smooth };
+      const entry = { parts, textures: [...textures.values()], kind };
       gpu.set(scene, entry);
       uploaded.add(scene);
       return entry;
@@ -2610,6 +2746,12 @@
     // preview and the canvas are drawn turn about while something moves,
     // and making them again each time is slow and can leave a frame blank
     const frames = new Map();
+    // Clay's lumps, set for each program that draws the model
+    const shape = { displace: 0, bounds: [0, 0, 0, 1] };
+    const setShape = (locations) => {
+      if (locations.displace) gl.uniform1f(locations.displace, shape.displace);
+      if (locations.bounds) gl.uniform4f(locations.bounds, ...shape.bounds);
+    };
     const colorTarget = (width, height, format = gl.RGBA8) => {
       gl.activeTexture(gl.TEXTURE0);
       const texture = gl.createTexture();
@@ -2807,7 +2949,11 @@
       const clipFar = distance + size * 1.2 + 1;
       const projection = perspective(fov, aspect, clipNear, clipFar);
       const turn3 = new Float32Array([turn[0], turn[1], turn[2], turn[4], turn[5], turn[6], turn[8], turn[9], turn[10]]);
-      const entry = upload(scene, settings.smooth !== false);
+      // Clay with lumps moves its surface, on a finer mesh
+      const lumpy = settings.shading === "clay" && (settings.clayLumps ?? DEFAULTS.clayLumps) > 0;
+      const entry = upload(scene, settings.smooth !== false, lumpy);
+      shape.displace = lumpy ? (clamp(settings.clayLumps ?? DEFAULTS.clayLumps, 0, 200) / 100) * 0.05 : 0;
+      shape.bounds = [...scene.center, scene.radius || 1];
       const { parts } = entry;
       const enhanced = settings.quality === "enhanced";
 
@@ -2882,6 +3028,7 @@
       gl.uniformMatrix4fv(at.projection, false, projection);
       gl.uniformMatrix3fv(at.turn, false, turn3);
       gl.uniform1f(at.distance, distance);
+      setShape(at);
       gl.uniform1i(at.lightCount, lights.length);
       gl.uniform4fv(at.lightVec, vectors);
       gl.uniform3fv(at.lightCol, colors);
@@ -2920,7 +3067,6 @@
       gl.uniform1f(at.clayGloss, clamp(settings.clayGloss ?? DEFAULTS.clayGloss, 0, 100) / 100);
       gl.uniform1f(at.clayLumps, clamp(settings.clayLumps ?? DEFAULTS.clayLumps, 0, 200) / 100);
       gl.uniform1f(at.clayDetail, clamp(settings.clayDetail ?? DEFAULTS.clayDetail, 0, 200) / 100);
-      gl.uniform4f(at.bounds, ...scene.center, scene.radius || 1);
       gl.uniform3fv(at.warmColor, rgb(settings.warmColor ?? DEFAULTS.warmColor, clamp(settings.warm ?? DEFAULTS.warm, 0, 200) / 100));
       gl.uniform3fv(at.coolColor, rgb(settings.coolColor ?? DEFAULTS.coolColor, clamp(settings.cool ?? DEFAULTS.cool, 0, 200) / 100));
       gl.uniform1f(at.bands, clamp(Math.round(settings.bands ?? DEFAULTS.bands), 1, 6));
@@ -3061,6 +3207,7 @@
         gl.uniformMatrix3fv(normalAt.turn, false, turn3);
         gl.uniform1f(normalAt.distance, distance);
         gl.uniform1f(normalAt.far, clipFar);
+        setShape(normalAt);
         gl.enable(gl.DEPTH_TEST);
         gl.disable(gl.BLEND);
         // Cut-out parts, as sparkles or leaves on cards, would show as their
