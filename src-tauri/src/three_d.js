@@ -785,6 +785,7 @@
         for (const image of new Set(decoded.values())) {
           if (!image) continue;
           const [x, y, w, h] = [Math.floor(u0 * image.width), Math.floor(v0 * image.height), Math.max(1, Math.ceil((u1 - u0) * image.width)), Math.max(1, Math.ceil((v1 - v0) * image.height))];
+          if (w * h > 4096 * 4096) continue;
           const canvas = new OffscreenCanvas(w, h);
           const context = canvas.getContext("2d");
           context.drawImage(image, x, y, w, h, 0, 0, w, h);
@@ -810,7 +811,14 @@
     // shows only where the model's edge is, wants back faces hidden, and
     // the rest of the model was made to be seen that way too. The shell
     // casts no shadow
-    for (const each of meshes) each.shell = each.indices.length >= 36 && insideOut(each.positions, each.indices);
+    // Each test is about 200 rays against the mesh, so a model of many
+    // large meshes stops testing rather than freezing the page
+    let budget = 4e7;
+    for (const each of meshes) {
+      const cost = 200 * (each.indices.length / 3);
+      each.shell = each.indices.length >= 36 && cost <= budget && insideOut(each.positions, each.indices);
+      budget -= Math.min(cost, budget);
+    }
     if (meshes.some((each) => each.shell)) for (const each of meshes) each.material.doubleSided = false;
     // One with no texture of its own is an ink line, whatever plain color
     // the file leaves it, as a toon shader draws it
@@ -977,10 +985,38 @@
   // often zlib-compressed, until a mesh needs them, as animation can fill
   // a file with thousands
   const inflate = async (bytes) => new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate"))).arrayBuffer());
+  // Deflated bytes inflated, or null past `limit` bytes
+  const inflateAtMost = async (raw, limit, format = "deflate-raw") => {
+    const reader = new Blob([raw]).stream().pipeThrough(new DecompressionStream(format)).getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.length;
+        if (total > limit) {
+          reader.cancel().catch(() => {});
+          return null;
+        }
+        chunks.push(value);
+      }
+    } catch {
+      return null;
+    }
+    const out = new Uint8Array(total);
+    let at = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, at);
+      at += chunk.length;
+    }
+    return out;
+  };
+
   // The files in a .zip, and in any .zip inside it, as Files named by
   // their own names. Stored and deflated entries only, as zips almost
-  // always are, up to 2000 files and 1 GB in all
-  const unzip = async (bytes, depth = 0, budget = { files: 2000, size: 1 << 30 }) => {
+  // always are, up to 2000 files and 512 MB in all
+  const unzip = async (bytes, depth = 0, budget = { files: 2000, size: 512 << 20 }) => {
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     let end = bytes.length - 22;
     while (end >= Math.max(0, bytes.length - 65557) && view.getUint32(end, true) !== 0x06054b50) end--;
@@ -1002,9 +1038,13 @@
       const nested = /\.zip$/i.test(name);
       if (!nested && !MODEL.test(name) && !COMPANION.test(name)) continue;
       if (--budget.files < 0 || (budget.size -= size) < 0) break;
+      if (local + 30 > bytes.length) continue;
       const start = local + 30 + view.getUint16(local + 26, true) + view.getUint16(local + 28, true);
       const raw = bytes.subarray(start, start + packed);
-      const data = method === 0 ? raw : new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer());
+      // No more than the size it says, whatever it inflates to, so a zip
+      // made to swell to gigabytes stops where it said it would
+      const data = method === 0 ? raw.subarray(0, size) : await inflateAtMost(raw, size);
+      if (!data) continue;
       if (nested) {
         if (depth < 2) out.push(...(await unzip(data, depth + 1, budget).catch(() => [])));
       } else out.push(Object.assign(new File([data], name), { zipped: true }));
@@ -1501,13 +1541,20 @@
     }
     return gzip(out, "gzip");
   };
+  // Read from the layer, which anyone with the file could have written,
+  // so no more than 512 MB however small it's packed, and only the shape
+  // `pack` makes
   const unpack = async (packed) => {
-    const bytes = await gzip(packed, "gunzip");
-    const length = new DataView(bytes.buffer).getUint32(0, true);
+    const bytes = await inflateAtMost(packed, 512 << 20, "gzip");
+    if (!bytes || bytes.length < 4) throw new ModelError("missing");
+    const length = new DataView(bytes.buffer, bytes.byteOffset).getUint32(0, true);
     const header = JSON.parse(text(bytes.subarray(4, 4 + length)));
+    if (typeof header?.main !== "string" || !Array.isArray(header.files)) throw new ModelError("missing");
     const files = new Map();
     let at = 4 + length;
-    for (const [name, size] of header.files) {
+    for (const entry of header.files.slice(0, 2000)) {
+      const [name, size] = Array.isArray(entry) ? entry : [];
+      if (typeof name !== "string" || !Number.isSafeInteger(size) || size < 0) continue;
       files.set(name, bytes.subarray(at, at + size));
       at += size;
     }
@@ -3325,6 +3372,10 @@
       (async () => {
         const inside = [];
         for (const zip of zips) {
+          if (zip.size > 512 << 20) {
+            notify(figma, `${zip.name} is too large to read, unzip it and drop the model`);
+            continue;
+          }
           try {
             inside.push(...(await unzip(new Uint8Array(await zip.arrayBuffer()))));
           } catch (error) {

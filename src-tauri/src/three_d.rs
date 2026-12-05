@@ -91,9 +91,10 @@ pub fn apply_settings(app: &AppHandle, settings: &Settings) {
 /// Only files named by the model or its .mtl are read, by a relative path
 /// inside the model's folder or, for any other path, by name in that folder
 /// or a `textures`, `maps` or `images` folder in it. An OBJ's materials no
-/// .mtl defines take the images named for them or the model, from there or
-/// a `textures` folder beside the model's; only .mtl, .bin and image
-/// files, 64 MB each and 128 MB in all
+/// .mtl defines, and an FBX's that name no image, take the images named
+/// for them or the model from a `textures` or `maps` folder in the model's
+/// folder or a `textures` folder beside it, never through a link out of
+/// it; only .mtl, .bin and image files, 64 MB each and 128 MB in all
 #[cfg(windows)]
 pub fn listen(webview: &tauri::Webview) {
     use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2File, ICoreWebView2WebMessageReceivedEventArgs2};
@@ -244,22 +245,33 @@ fn siblings(model: &std::path::Path) -> Vec<(String, Vec<u8>)> {
             .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
             .unwrap_or_default()
     };
-    // Images named for any of `names`, as materials or the model, in the
-    // folder, its texture folders or a texture folder beside it, as
-    // Sketchfab's downloads keep them
+    // Images named for any of `names`, as materials or the model, in a
+    // texture folder in the model's folder or beside it, as Sketchfab's
+    // downloads keep them. The names come from the model, so whoever made
+    // it chooses them: never in the model's own folder, as Downloads, or
+    // in an `images` folder, where they could pick out a person's own
+    // pictures to be kept in the Figma file, and never through a link
+    // that leads out of those folders
     let named_images = |names: &[String]| -> Vec<PathBuf> {
         let plain = |text: &str| text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
         let names: Vec<String> = names.iter().map(|name| plain(name)).filter(|name| name.len() >= 3).collect();
-        let mut places: Vec<PathBuf> = ["", "textures", "Textures", "maps", "images"].iter().map(|sub| folder.join(sub)).collect();
+        let mut places: Vec<(PathBuf, PathBuf)> = ["textures", "Textures", "maps"].iter().map(|sub| (folder.join(sub), folder.clone())).collect();
         if let Some(parent) = folder.parent() {
-            places.extend(["textures", "Textures", "maps", "images"].iter().map(|sub| parent.join(sub)));
+            places.extend(["textures", "Textures"].iter().map(|sub| (parent.join(sub), parent.to_path_buf())));
         }
         let mut images: Vec<PathBuf> = Vec::new();
-        for place in places {
+        for (place, within) in places {
             let Ok(place) = place.canonicalize() else { continue };
+            if !place.starts_with(&within) || place == within {
+                continue;
+            }
             for entry in std::fs::read_dir(&place).into_iter().flatten().flatten().take(1000) {
                 let path = entry.path();
                 let image = kind(&path) != "mtl" && kind(&path) != "bin" && KINDS.contains(&kind(&path).as_str());
+                let path = match path.canonicalize() {
+                    Ok(real) if real.starts_with(&place) => real,
+                    _ => continue,
+                };
                 let named = path.file_stem().is_some_and(|stem| names.iter().any(|name| plain(&stem.to_string_lossy()).contains(name.as_str())));
                 if image && named && entry.metadata().is_ok_and(|meta| meta.is_file()) && !images.contains(&path) {
                     images.push(path);
@@ -623,6 +635,23 @@ v 0 0 0
         let names: Vec<String> = siblings(&root.join("source").join("witch.fbx")).into_iter().map(|(name, _)| name).collect();
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(names, ["textures/Coat.png", "textures/Hair.png"]);
+    }
+
+    #[test]
+    fn leaves_a_persons_own_pictures_alone_whatever_a_model_names() {
+        let root = std::env::temp_dir().join(format!("ligma-3d-test-private-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("images")).unwrap();
+        std::fs::create_dir_all(root.join("textures")).unwrap();
+        std::fs::write(root.join("Screenshot.obj"), "usemtl passport
+v 0 0 0
+").unwrap();
+        for name in ["Screenshot 1.png", "passport.png", "images/passport scan.png"] {
+            std::fs::write(root.join(name), b"private").unwrap();
+        }
+        std::fs::write(root.join("textures").join("passport_Diffuse.png"), b"texture").unwrap();
+        let names: Vec<String> = siblings(&root.join("Screenshot.obj")).into_iter().map(|(name, _)| name).collect();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(names, ["textures/passport_Diffuse.png"]);
     }
 
     #[test]
