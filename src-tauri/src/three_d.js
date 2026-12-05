@@ -599,6 +599,52 @@
   const NOT_COLOR = /normal|nrm|rough|metal|gloss|spec|occlusion|height|displace|bump|opacity|emissi|mask/i;
   const NOT_COLOR_END = /[_\-. ](ao|n|r|m|h|orm|arm|mra)$/i;
 
+  // Whether a mesh faces in, as a shell turned inside out does: rays out
+  // from its faces, along their normals, mostly hit the mesh again. Tests
+  // about 200 faces against all of them
+  const insideOut = (positions, indices) => {
+    const count = indices.length / 3;
+    if (count > 100000) return false;
+    const corner = (t, k) => {
+      const at = indices[t * 3 + k] * 3;
+      return [positions[at], positions[at + 1], positions[at + 2]];
+    };
+    const minus = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    const triangles = Array.from({ length: count }, (_, t) => [corner(t, 0), corner(t, 1), corner(t, 2)]);
+    const step = Math.max(1, Math.floor(count / 200));
+    let [hits, rays] = [0, 0];
+    for (let t = 0; t < count; t += step) {
+      const [a, b, c] = triangles[t];
+      const normal = cross(minus(b, a), minus(c, a));
+      const length = Math.hypot(...normal);
+      if (!length) continue;
+      const direction = normal.map((each) => each / length);
+      const origin = [0, 1, 2].map((i) => (a[i] + b[i] + c[i]) / 3);
+      rays++;
+      for (let o = 0; o < count; o++) {
+        if (o === t) continue;
+        const [p, q, r] = triangles[o];
+        const [e1, e2] = [minus(q, p), minus(r, p)];
+        const h = cross(direction, e2);
+        const det = dot(e1, h);
+        if (Math.abs(det) < 1e-12) continue;
+        const s = minus(origin, p);
+        const u = dot(s, h) / det;
+        if (u < 0 || u > 1) continue;
+        const qv = cross(s, e1);
+        const v = dot(direction, qv) / det;
+        if (v < 0 || u + v > 1) continue;
+        if (dot(e2, qv) / det > 1e-6) {
+          hits++;
+          break;
+        }
+      }
+    }
+    return rays > 0 && hits / rays > 0.7;
+  };
+
   const parseObj = async (source, resolve, stem, libraries, images = []) => {
     const named = [];
     const positions = [];
@@ -683,30 +729,68 @@
       for (const [name, look] of parsed) if (!looks.has(name) && (!wanted.size || wanted.has(name))) looks.set(name, look);
       if (!wanted.size) break;
     }
-    // Materials no .mtl defines take the one color image named for them, as
-    // Sketchfab's downloads come without their .mtl, then the color images
-    // left in turn, the first to the material with most triangles. A
-    // download can name every image for one material, so a name shared by
-    // more than one image says nothing. Maps of other kinds are left alone
-    const bare = [...groups.values()].filter((each) => each.indices.length && each.textured && !looks.has(each.name));
+    // Materials no .mtl defines take the first color image named for them,
+    // as Sketchfab's downloads come without their .mtl, then the color
+    // images left, in turn, by the materials' names: a download can name
+    // `x_Diffuse`, `x_Diffuse1` and `x_Diffuse2` for materials 2, 1 and 3.
+    // Maps of other kinds are left alone
+    const bare = [...groups.values()].filter((each) => each.indices.length && each.textured && !looks.has(each.name)).map((each) => each.name);
     if (bare.length) {
       const plain = (text) => text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
       const stemOf = (key) => baseName(key).replace(/\.[^.]+$/, "");
       const order = (a, b) => stemOf(a).localeCompare(stemOf(b), undefined, { numeric: true });
       const colors = images.filter((key) => !NOT_COLOR.test(stemOf(key)) && !NOT_COLOR_END.test(stemOf(key))).sort(order);
-      const names = (key) => bare.filter(({ name }) => plain(name).length >= 3 && plain(stemOf(key)).includes(plain(name)));
       const pairs = new Map();
-      for (const { name } of bare) {
-        const matches = colors.filter((key) => names(key).some((each) => each.name === name));
-        if (matches.length === 1 && names(matches[0]).length === 1) pairs.set(name, matches[0]);
+      for (const name of bare) {
+        const key = plain(name).length >= 3 && colors.find((each) => ![...pairs.values()].includes(each) && plain(stemOf(each)).includes(plain(name)));
+        if (key) pairs.set(name, key);
       }
       const left = colors.filter((each) => ![...pairs.values()].includes(each));
-      for (const { name } of [...bare].sort((a, b) => b.indices.length - a.indices.length)) if (!pairs.has(name) && left.length) pairs.set(name, left.shift());
+      for (const name of [...bare].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))) if (!pairs.has(name) && left.length) pairs.set(name, left.shift());
+      const decoded = new Map();
       for (const [name, key] of pairs) {
-        const texture = await bitmap(resolve(key), MIME[extension(key)]);
-        if (texture) looks.set(name, material({ name, color: [1, 1, 1, 1], texture }));
+        if (!decoded.has(key)) decoded.set(key, await bitmap(resolve(key), MIME[extension(key)]));
+        if (decoded.get(key)) looks.set(name, material({ name, color: [1, 1, 1, 1], texture: decoded.get(key) }));
+      }
+      // Small cards left over, as sparkles drawn white on black in a corner
+      // of another image, take that corner of the image darkest there with
+      // something bright on it, black cut away
+      for (const name of bare.filter((each) => !looks.has(each))) {
+        const { uvs } = groups.get(name);
+        let [u0, v0, u1, v1] = [Infinity, Infinity, -Infinity, -Infinity];
+        for (let i = 0; i < uvs.length; i += 2) [u0, v0, u1, v1] = [Math.min(u0, uvs[i]), Math.min(v0, uvs[i + 1]), Math.max(u1, uvs[i]), Math.max(v1, uvs[i + 1])];
+        if (u0 < 0 || v0 < 0 || u1 > 1 || v1 > 1 || (u1 - u0) * (v1 - v0) > 0.05) continue;
+        let best = null;
+        for (const image of new Set(decoded.values())) {
+          if (!image) continue;
+          const [x, y, w, h] = [Math.floor(u0 * image.width), Math.floor(v0 * image.height), Math.max(1, Math.ceil((u1 - u0) * image.width)), Math.max(1, Math.ceil((v1 - v0) * image.height))];
+          const canvas = new OffscreenCanvas(w, h);
+          const context = canvas.getContext("2d");
+          context.drawImage(image, x, y, w, h, 0, 0, w, h);
+          const pixels = context.getImageData(0, 0, w, h);
+          let [sum, bright] = [0, 0];
+          for (let i = 0; i < pixels.data.length; i += 4) {
+            const light = Math.max(pixels.data[i], pixels.data[i + 1], pixels.data[i + 2]) / 255;
+            sum += light;
+            if (light > 0.6) bright++;
+          }
+          const mean = sum / (w * h);
+          if (mean < 0.4 && bright > w * h * 0.01 && (!best || mean < best.mean)) best = { mean, canvas, context, pixels };
+        }
+        if (!best) continue;
+        const { canvas, context, pixels } = best;
+        for (let i = 0; i < pixels.data.length; i += 4) pixels.data[i + 3] = Math.max(pixels.data[i], pixels.data[i + 1], pixels.data[i + 2]);
+        context.putImageData(pixels, 0, 0);
+        for (let i = 0; i < uvs.length; i += 2) [uvs[i], uvs[i + 1]] = [(uvs[i] - u0) / (u1 - u0 || 1), (uvs[i + 1] - v0) / (v1 - v0 || 1)];
+        looks.set(name, material({ name, color: [1, 1, 1, 1], texture: await createImageBitmap(canvas, { premultiplyAlpha: "none" }), cutoff: 0.5, emissive: [0.6, 0.6, 0.6] }));
       }
     }
+    // An outline drawn as a shell turned inside out round the model, which
+    // shows only where the model's edge is, wants back faces hidden, and
+    // the rest of the model was made to be seen that way too
+    for (const each of groups.values()) each.shell = each.indices.length >= 36 && insideOut(each.positions, each.indices);
+    const culled = [...groups.values()].some((each) => each.shell);
+    if (culled) for (const look of looks.values()) look.doubleSided = false;
     // Named but found nowhere, nor any other that fits
     if (!ranked.length) for (const name of named) resolve(name);
     const meshes = [];
@@ -714,7 +798,7 @@
       if (!each.indices.length) continue;
       const vertices = new Float32Array(each.positions);
       const indices = Uint32Array.from(each.indices);
-      const look = looks.get(each.name) ?? material({ name: each.name, color: [0.7, 0.7, 0.7, 1], plain: true });
+      const look = looks.get(each.name) ?? material({ name: each.name, color: [0.7, 0.7, 0.7, 1], plain: true, doubleSided: !culled });
       meshes.push(
         mesh(vertices, indices, {
           normals: each.missing ? null : new Float32Array(each.normals),
@@ -723,6 +807,7 @@
           material: look,
         }),
       );
+      meshes.at(-1).shell = each.shell;
     }
     return finish(meshes);
   };
@@ -735,6 +820,40 @@
   // often zlib-compressed, until a mesh needs them, as animation can fill
   // a file with thousands
   const inflate = async (bytes) => new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate"))).arrayBuffer());
+  // The files in a .zip, and in any .zip inside it, as Files named by
+  // their own names. Stored and deflated entries only, as zips almost
+  // always are, up to 2000 files and 1 GB in all
+  const unzip = async (bytes, depth = 0, budget = { files: 2000, size: 1 << 30 }) => {
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let end = bytes.length - 22;
+    while (end >= Math.max(0, bytes.length - 65557) && view.getUint32(end, true) !== 0x06054b50) end--;
+    if (end < 0 || view.getUint32(end, true) !== 0x06054b50) throw new Error("not a zip");
+    const count = view.getUint16(end + 10, true);
+    let at = view.getUint32(end + 16, true);
+    const out = [];
+    for (let i = 0; i < count && at + 46 <= bytes.length; i++) {
+      if (view.getUint32(at, true) !== 0x02014b50) break;
+      const method = view.getUint16(at + 10, true);
+      const packed = view.getUint32(at + 20, true);
+      const size = view.getUint32(at + 24, true);
+      const [nameLength, extraLength, commentLength] = [view.getUint16(at + 28, true), view.getUint16(at + 30, true), view.getUint16(at + 32, true)];
+      const local = view.getUint32(at + 42, true);
+      const path = new TextDecoder().decode(bytes.subarray(at + 46, at + 46 + nameLength));
+      at += 46 + nameLength + extraLength + commentLength;
+      const name = path.split(/[\\/]/).pop();
+      if (!name || path.startsWith("__MACOSX/") || name.startsWith("._") || ![0, 8].includes(method)) continue;
+      const nested = /\.zip$/i.test(name);
+      if (!nested && !MODEL.test(name) && !COMPANION.test(name)) continue;
+      if (--budget.files < 0 || (budget.size -= size) < 0) break;
+      const start = local + 30 + view.getUint16(local + 26, true) + view.getUint16(local + 28, true);
+      const raw = bytes.subarray(start, start + packed);
+      const data = method === 0 ? raw : new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer());
+      if (nested) {
+        if (depth < 2) out.push(...(await unzip(data, depth + 1, budget).catch(() => [])));
+      } else out.push(Object.assign(new File([data], name), { zipped: true }));
+    }
+    return out;
+  };
   const FBX_ARRAYS = { f: [Float32Array, 4], d: [Float64Array, 8], l: [BigInt64Array, 8], i: [Int32Array, 4], b: [Uint8Array, 1] };
   const FBX_VALUES = {
     Y: [2, (view, at) => view.getInt16(at, true)],
@@ -2139,8 +2258,10 @@
       gl.disable(gl.BLEND);
       gl.enable(gl.DEPTH_TEST);
       gl.depthMask(true);
+      // A shell turned inside out shows only at the model's edge, so it
+      // casts no shadow, where it would shade everything inside it
       for (const part of parts) {
-        if (part.look.blend) continue;
+        if (part.look.blend || part.shell) continue;
         gl.bindVertexArray(part.vao);
         gl.drawElements(gl.TRIANGLES, part.count, gl.UNSIGNED_INT, 0);
       }
@@ -2220,7 +2341,7 @@
     const upload = (scene) => {
       if (gpu.has(scene)) return gpu.get(scene);
       const textures = new Map();
-      const parts = scene.meshes.map(({ positions, normals, uvs, projected, colors, indices, material: look }) => {
+      const parts = scene.meshes.map(({ positions, normals, uvs, projected, colors, indices, material: look, shell }) => {
         const vao = gl.createVertexArray();
         gl.bindVertexArray(vao);
         const buffers = [];
@@ -2249,7 +2370,7 @@
             textures.set(look.texture, texture);
           }
         }
-        return { vao, buffers, count: indices.length, uvs: !!uvs, colors: !!colors, texture: uvs && !projected ? texture : null, look };
+        return { vao, buffers, count: indices.length, uvs: !!uvs, colors: !!colors, texture: uvs && !projected ? texture : null, look, shell: !!shell };
       });
       const entry = { parts, textures: [...textures.values()] };
       gpu.set(scene, entry);
@@ -2810,12 +2931,30 @@
       if (!state.on) return;
       const dropped = [...(event.dataTransfer?.files ?? [])];
       const models = dropped.filter((file) => MODEL.test(file.name));
-      if (!models.length) return;
+      const zips = dropped.filter((file) => /\.zip$/i.test(file.name));
+      if (!models.length && !zips.length) return;
       const figma = api();
       if (!figma) return;
       event.preventDefault();
       event.stopImmediatePropagation();
-      place(figma, models, dropped.filter((file) => COMPANION.test(file.name)), event.clientX, event.clientY);
+      const [x, y] = [event.clientX, event.clientY];
+      if (!zips.length) return place(figma, models, dropped.filter((file) => COMPANION.test(file.name)), x, y);
+      // A model downloaded as a .zip, as Sketchfab gives them, is read from
+      // it with its textures, and from any .zip inside it
+      (async () => {
+        const inside = [];
+        for (const zip of zips) {
+          try {
+            inside.push(...(await unzip(new Uint8Array(await zip.arrayBuffer()))));
+          } catch (error) {
+            console.warn("Ligma 3D:", zip.name, error);
+          }
+        }
+        const all = [...dropped.filter((file) => !/\.zip$/i.test(file.name)), ...inside];
+        const found = all.filter((file) => MODEL.test(file.name));
+        if (!found.length) return notify(figma, zips.length > 1 ? "There's no 3D model in these files" : `There's no 3D model in ${zips[0].name}`);
+        place(figma, found, all.filter((file) => COMPANION.test(file.name)), x, y);
+      })();
     },
     true,
   );
@@ -2830,7 +2969,7 @@
   const siblings = (file) =>
     new Promise((resolve) => {
       const view = window.chrome?.webview;
-      if (!/\.(obj|gltf|fbx)$/i.test(file.name) || (!MAC && typeof view?.postMessageWithAdditionalObjects !== "function")) return resolve([]);
+      if (file.zipped || !/\.(obj|gltf|fbx)$/i.test(file.name) || (!MAC && typeof view?.postMessageWithAdditionalObjects !== "function")) return resolve([]);
       const job = crypto.randomUUID();
       const done = (files) => {
         clearTimeout(timer);
