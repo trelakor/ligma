@@ -949,7 +949,9 @@
       ranked.push({ key, score: covered * 1000 + Math.floor(like * 100) + (isNamed ? 50 : 0) });
     }
     ranked.sort((a, b) => b.score - a.score);
-    for (const { key } of ranked.slice(0, 6)) {
+    // Every one that defines a material it uses, as a character put together
+    // from parts has one each, and otherwise the best few
+    for (const { key } of ranked.slice(0, Math.max(6, ranked.filter(({ score }) => score >= 1000).length))) {
       if (wanted.size && [...wanted].every((name) => looks.has(name))) break;
       const parsed = await parseMtl(text(resolve(key)), resolve);
       for (const [name, look] of parsed) if (!looks.has(name) && (!wanted.size || wanted.has(name))) looks.set(name, look);
@@ -1050,6 +1052,141 @@
       } else out.push(Object.assign(new File([data], name), { zipped: true }));
     }
     return out;
+  };
+
+  // The models and their files in a dropped folder and the folders inside
+  // it, with the same limits as a zip. Links aren't followed, the webview
+  // only hands over what's in the folder
+  const readFolder = async (entry, depth = 0, budget = { files: 2000, size: 512 << 20 }) => {
+    const out = [];
+    const children = [];
+    const reader = entry.createReader();
+    for (;;) {
+      const batch = await new Promise((resolve) => reader.readEntries(resolve, () => resolve([])));
+      if (!batch.length) break;
+      children.push(...batch);
+      if (children.length > budget.files) break;
+    }
+    for (const child of children) {
+      if (child.isDirectory) {
+        if (depth < 4) out.push(...(await readFolder(child, depth + 1, budget)));
+        continue;
+      }
+      if (!MODEL.test(child.name) && !COMPANION.test(child.name) && !/\.zip$/i.test(child.name)) continue;
+      const file = await new Promise((resolve) => child.file(resolve, () => resolve(null)));
+      if (!file) continue;
+      if (--budget.files < 0 || (budget.size -= file.size) < 0) break;
+      out.push(Object.assign(file, { zipped: true }));
+    }
+    return out;
+  };
+
+  // Roblox characters exported a part to a file, each centered on its own
+  // origin, put back together. Without the rig's attachments each part is
+  // stacked on the next by its bounds, and accessories are placed by name.
+  // Roblox characters face -Z, with their right side toward +X
+  const RIG = /^(head|uppertorso|lowertorso|(left|right)(upperarm|lowerarm|hand|upperleg|lowerleg|foot))$/i;
+  const rigged = (models) => models.filter((file) => /\.obj$/i.test(file.name) && RIG.test(baseName(file.name).replace(/\.obj$/, ""))).length >= 4;
+  const assemble = async (models, name) => {
+    const parts = [];
+    for (const file of models) {
+      if (!/\.obj$/i.test(file.name)) continue;
+      const source = text(new Uint8Array(await file.arrayBuffer()));
+      const min = [Infinity, Infinity, Infinity];
+      const max = [-Infinity, -Infinity, -Infinity];
+      for (const match of source.matchAll(/^[ \t]*v[ \t]+(\S+)[ \t]+(\S+)[ \t]+(\S+)/gm)) {
+        for (let axis = 0; axis < 3; axis++) {
+          const value = +match[axis + 1];
+          if (value < min[axis]) min[axis] = value;
+          if (value > max[axis]) max[axis] = value;
+        }
+      }
+      if (!(min[0] <= max[0])) continue;
+      const key = baseName(file.name).replace(/\.obj$/, "").replace(/[\s_-]/g, "");
+      parts.push({ key, source, min, max, size: max.map((value, axis) => value - min[axis]), at: [0, 0, 0] });
+    }
+    const find = (key) => parts.find((part) => part.key === key);
+    // Where a part's own center goes for its box to sit with its top, bottom
+    // and so on at the places given
+    const put = (part, x, y, z, anchor = [0, 0, 0]) => {
+      if (!part) return;
+      part.placed = true;
+      for (const [axis, value] of [x, y, z].entries()) part.at[axis] = value - (part.min[axis] + part.max[axis]) / 2 - (anchor[axis] * part.size[axis]) / 2;
+    };
+    const box = (part) => {
+      const lo = part.min.map((value, axis) => value + part.at[axis]);
+      const hi = part.max.map((value, axis) => value + part.at[axis]);
+      return { lo, hi, mid: lo.map((value, axis) => (value + hi[axis]) / 2) };
+    };
+    const lower = find("lowertorso");
+    const upper = find("uppertorso");
+    put(lower, 0, 0, 0);
+    const waist = lower ? box(lower) : { lo: [-1, -0.4, -0.5], hi: [1, 0.4, 0.5], mid: [0, 0, 0] };
+    put(upper, 0, waist.hi[1], 0, [0, -1, 0]);
+    const chest = upper ? box(upper) : { lo: [-1, waist.hi[1], -0.5], hi: [1, waist.hi[1] + 1.6, 0.5], mid: [0, waist.hi[1] + 0.8, 0] };
+    const head = find("head");
+    put(head, 0, chest.hi[1], 0, [0, -1, 0]);
+    const crown = head ? box(head) : { lo: [-0.5, chest.hi[1], -0.5], hi: [0.5, chest.hi[1] + 1, 0.5], mid: [0, chest.hi[1] + 0.5, 0] };
+    const hands = {};
+    for (const [side, sign] of [["right", 1], ["left", -1]]) {
+      // Arms hang from the chest's top corners, legs from under the waist
+      const chain = (names, x, top) => {
+        let y = top;
+        let last = null;
+        for (const each of names) {
+          const part = find(side + each);
+          if (!part) continue;
+          put(part, x, y, chest.mid[2], [0, 1, 0]);
+          y = box(part).lo[1];
+          last = part;
+        }
+        return last;
+      };
+      const arm = find(side + "upperarm") ?? find(side + "lowerarm") ?? find(side + "hand");
+      const reach = arm ? Math.max(...["upperarm", "lowerarm", "hand"].map((each) => find(side + each)?.size[0] ?? 0)) / 2 : 0.5;
+      const hand = chain(["upperarm", "lowerarm", "hand"], sign * (chest.hi[0] + reach * 0.6), chest.hi[1]);
+      hands[side] = hand ? box(hand) : { mid: [sign * (chest.hi[0] + 0.5), chest.lo[1], chest.mid[2]], lo: [0, chest.lo[1] - 0.5, 0] };
+      const hip = Math.max(...["upperleg", "lowerleg", "foot"].map((each) => (find(side + each)?.size[0] ?? 0) / 2), (waist.hi[0] - waist.lo[0]) / 4);
+      chain(["upperleg", "lowerleg", "foot"], sign * hip, waist.lo[1]);
+    }
+    for (const part of parts) {
+      if (part.placed) continue;
+      const key = part.key.toLowerCase();
+      const sign = key.includes("left") ? -1 : 1;
+      if (/helmet|hat|hair|hood|crown|mask|head/.test(key)) put(part, crown.mid[0], crown.mid[1] + Math.max(0, part.size[1] - (crown.hi[1] - crown.lo[1])) * 0.25, crown.mid[2]);
+      else if (/pauldron|shoulder/.test(key)) put(part, sign * chest.hi[0], chest.hi[1], chest.mid[2], [0, 0.4, 0]);
+      else if (/skirt|belt|waist|tasset/.test(key)) put(part, 0, waist.hi[1], waist.mid[2], [0, 1, 0]);
+      else if (/cape|cloak|back|wing/.test(key)) put(part, 0, chest.hi[1], chest.mid[2], [0, 1, -1]);
+      else if (/sword|scythe|staff|spear|axe|blade|weapon|gun|bow|tool|handle/.test(key)) put(part, hands.right.mid[0], hands.right.mid[1], hands.right.mid[2]);
+      else put(part, chest.mid[0], chest.mid[1], chest.mid[2]);
+    }
+    // One OBJ, each part's vertices moved and its faces counting on from
+    // the parts before it
+    const lines = [`# ${name}, put together from ${parts.length} parts`];
+    const counts = [0, 0, 0];
+    for (const part of parts) {
+      const seen = [0, 0, 0];
+      for (const raw of part.source.split(/\r?\n/)) {
+        const line = raw.trim();
+        const [keyword] = line.split(/\s/, 1);
+        if (keyword === "v") {
+          const [, x, y, z, ...rest] = line.split(/\s+/);
+          lines.push(["v", +x + part.at[0], +y + part.at[1], +z + part.at[2], ...rest].join(" "));
+          seen[0]++;
+        } else if (keyword === "vt") {
+          lines.push(line);
+          seen[1]++;
+        } else if (keyword === "vn") {
+          lines.push(line);
+          seen[2]++;
+        } else if (keyword === "f" || keyword === "l" || keyword === "p") {
+          const [, ...corners] = line.split(/\s+/);
+          lines.push([keyword, ...corners.map((corner) => corner.split("/").map((value, slot) => (value && +value > 0 ? +value + counts[slot] : value)).join("/"))].join(" "));
+        } else lines.push(line);
+      }
+      for (let slot = 0; slot < 3; slot++) counts[slot] += seen[slot];
+    }
+    return Object.assign(new File([lines.join("\n")], `${name}.obj`), { zipped: true });
   };
   const FBX_ARRAYS = { f: [Float32Array, 4], d: [Float64Array, 8], l: [BigInt64Array, 8], i: [Int32Array, 4], b: [Uint8Array, 1] };
   const FBX_VALUES = {
@@ -3360,17 +3497,35 @@
       const dropped = [...(event.dataTransfer?.files ?? [])];
       const models = dropped.filter((file) => MODEL.test(file.name));
       const zips = dropped.filter((file) => /\.zip$/i.test(file.name));
-      if (!models.length && !zips.length) return;
+      // Folders are only handed over while the drop is being handled
+      const folders = [...(event.dataTransfer?.items ?? [])].map((item) => item.webkitGetAsEntry?.()).filter((entry) => entry?.isDirectory);
+      if (!models.length && !zips.length && !folders.length) return;
       const figma = api();
       if (!figma) return;
       event.preventDefault();
       event.stopImmediatePropagation();
       const [x, y] = [event.clientX, event.clientY];
-      if (!zips.length) return place(figma, models, dropped.filter((file) => COMPANION.test(file.name)), x, y);
+      // A character exported a part to a file is placed as one model
+      const gather = async (files, name) => {
+        const found = files.filter((file) => MODEL.test(file.name));
+        if (!rigged(found)) return found;
+        const parts = found.filter((file) => /\.obj$/i.test(file.name));
+        return [await assemble(parts, name), ...found.filter((file) => !parts.includes(file))];
+      };
+      if (!zips.length && !folders.length && !rigged(models)) return place(figma, models, dropped.filter((file) => COMPANION.test(file.name)), x, y);
       // A model downloaded as a .zip, as Sketchfab gives them, is read from
-      // it with its textures, and from any .zip inside it
+      // it with its textures, and from any .zip inside it. A folder is read
+      // the same way
       (async () => {
         const inside = [];
+        for (const folder of folders) {
+          try {
+            inside.push(...(await readFolder(folder)));
+          } catch (error) {
+            console.warn("Ligma 3D:", folder.name, error);
+          }
+        }
+        zips.push(...inside.filter((file) => /\.zip$/i.test(file.name)));
         for (const zip of zips) {
           if (zip.size > 512 << 20) {
             notify(figma, `${zip.name} is too large to read, unzip it and drop the model`);
@@ -3382,9 +3537,11 @@
             console.warn("Ligma 3D:", zip.name, error);
           }
         }
-        const all = [...dropped.filter((file) => !/\.zip$/i.test(file.name)), ...inside];
-        const found = all.filter((file) => MODEL.test(file.name));
-        if (!found.length) return notify(figma, zips.length > 1 ? "There's no 3D model in these files" : `There's no 3D model in ${zips[0].name}`);
+        const all = [...dropped.filter((file) => !/\.zip$/i.test(file.name)), ...inside].filter((file) => !/\.zip$/i.test(file.name));
+        const named = folders[0]?.name ?? zips[0]?.name.replace(/\.zip$/i, "") ?? "Character";
+        const found = await gather(all, named);
+        const sources = [...folders, ...zips];
+        if (!found.length) return notify(figma, sources.length === 1 ? `There's no 3D model in ${sources[0].name}` : "There's no 3D model in these files");
         place(figma, found, all.filter((file) => COMPANION.test(file.name)), x, y);
       })();
     },
