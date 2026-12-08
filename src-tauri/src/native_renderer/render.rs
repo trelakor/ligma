@@ -1195,12 +1195,8 @@ impl TileKey {
     /// The absolute area it covers
     fn area(&self) -> Rect {
         let px = self.px();
-        Rect::from_ltrb(
-            (self.x * TILE) as f32 / px,
-            (self.y * TILE) as f32 / px,
-            ((self.x + 1) * TILE) as f32 / px,
-            ((self.y + 1) * TILE) as f32 / px,
-        )
+        let at = |n: i32| (n as i64 * TILE as i64) as f32 / px;
+        Rect::from_ltrb(at(self.x), at(self.y), at(self.x + 1), at(self.y + 1))
     }
 }
 
@@ -2274,12 +2270,12 @@ impl Painter {
     /// first
     fn tiles_over(ox: i32, oy: i32, width: i32, height: i32, px: u32, ring: i32) -> Vec<TileKey> {
         let mut keys = Vec::new();
-        for y in oy.div_euclid(TILE) - ring..=(oy + height).div_euclid(TILE) + ring {
-            for x in ox.div_euclid(TILE) - ring..=(ox + width).div_euclid(TILE) + ring {
+        for y in oy.div_euclid(TILE) - ring..=oy.saturating_add(height).div_euclid(TILE) + ring {
+            for x in ox.div_euclid(TILE) - ring..=ox.saturating_add(width).div_euclid(TILE) + ring {
                 keys.push(TileKey { px, x, y });
             }
         }
-        let (mx, my) = ((ox + width / 2) as f32 / TILE as f32, (oy + height / 2) as f32 / TILE as f32);
+        let (mx, my) = (ox.saturating_add(width / 2) as f32 / TILE as f32, oy.saturating_add(height / 2) as f32 / TILE as f32);
         keys.sort_by(|a, b| {
             let da = (a.x as f32 + 0.5 - mx).powi(2) + (a.y as f32 + 0.5 - my).powi(2);
             let db = (b.x as f32 + 0.5 - mx).powi(2) + (b.y as f32 + 0.5 - my).powi(2);
@@ -2301,6 +2297,10 @@ impl Painter {
         // The furthest is all there is, wherever the view is and however
         // far in it's zoomed, so no zoom out ever finds nothing drawn
         let fits = (width as f32 / content.width()).min(height as f32 / content.height()).log2().floor().exp2();
+        // Nothing there has any size
+        if !fits.is_finite() {
+            return (Vec::new(), Vec::new());
+        }
         // Powers of two, whatever the zoom, so zooming in a little keeps them
         let mut pk = (cp / 2.0).log2().floor().exp2();
         for _ in 0..PYRAMID_LEVELS - 1 {
@@ -2321,7 +2321,7 @@ impl Painter {
         for (area, pk) in levels {
             let (x, y) = ((area.left * pk).floor() as i32, (area.top * pk).floor() as i32);
             let (r, b) = ((area.right * pk).ceil() as i32, (area.bottom * pk).ceil() as i32);
-            let level = Self::tiles_over(x, y, r - x - 1, b - y - 1, pk.to_bits(), 0);
+            let level = Self::tiles_over(x, y, r.saturating_sub(x) - 1, b.saturating_sub(y) - 1, pk.to_bits(), 0);
             if keys.len() + level.len() > PYRAMID_TILES {
                 break;
             }
@@ -2382,7 +2382,7 @@ impl Painter {
         let moving = self.moved.elapsed() < Duration::from_millis(150);
         let (ax, ay) = if moving { ((self.velocity.0 * LOOKAHEAD * px as f64) as i32, (self.velocity.1 * LOOKAHEAD * px as f64) as i32) } else { (0, 0) };
         if (ax, ay) != (0, 0) {
-            let ahead: Vec<TileKey> = Self::tiles_over(ox + ax, oy + ay, width, height, pxb, 0).into_iter().filter(|key| !in_view.contains(key) && !around.contains(key)).collect();
+            let ahead: Vec<TileKey> = Self::tiles_over(ox.saturating_add(ax), oy.saturating_add(ay), width, height, pxb, 0).into_iter().filter(|key| !in_view.contains(key) && !around.contains(key)).collect();
             around.extend(ahead);
         }
         if in_view.len() + around.len() > self.config.max_tiles {
@@ -2398,7 +2398,7 @@ impl Painter {
         let mut coarse_around: Vec<TileKey> = Self::tiles_over(cx, cy, cw, ch, cpb, 1).into_iter().filter(|key| !coarse_view.contains(key)).collect();
         if (ax, ay) != (0, 0) {
             let (cax, cay) = ((ax as f32 * scale) as i32, (ay as f32 * scale) as i32);
-            let ahead: Vec<TileKey> = Self::tiles_over(cx + cax, cy + cay, cw, ch, cpb, 0).into_iter().filter(|key| !coarse_view.contains(key) && !coarse_around.contains(key)).collect();
+            let ahead: Vec<TileKey> = Self::tiles_over(cx.saturating_add(cax), cy.saturating_add(cay), cw, ch, cpb, 0).into_iter().filter(|key| !coarse_view.contains(key) && !coarse_around.contains(key)).collect();
             coarse_around.extend(ahead);
         }
         coarse_around.truncate(COARSE_TILES.saturating_sub(coarse_view.len()));
@@ -3042,7 +3042,7 @@ impl Painter {
         let over = |level: f32, area: Rect| {
             let (left, top) = ((area.left * level).floor() as i32, (area.top * level).floor() as i32);
             let (right, bottom) = ((area.right * level).ceil() as i32, (area.bottom * level).ceil() as i32);
-            Self::tiles_over(left, top, (right - left - 1).max(0), (bottom - top - 1).max(0), level.to_bits(), 0)
+            Self::tiles_over(left, top, (right.saturating_sub(left) - 1).max(0), (bottom.saturating_sub(top) - 1).max(0), level.to_bits(), 0)
         };
         // Zooming out, the level nearest, as the one at or past it would be
         // up to four times the view's tiles, drawn to be shown at a quarter
