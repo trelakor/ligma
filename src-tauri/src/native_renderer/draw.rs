@@ -1330,7 +1330,8 @@ impl<'a> Encoder<'a> {
         let px = self.px * node_scale * factor;
         let level = px.log2().round().clamp(-12.0, 8.0) as i32;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (tile_type, spacing.x.to_bits(), spacing.y.to_bits()).hash(&mut hasher);
+        // Kept for each depth too, as patterns in it past PATTERN_DEPTH go undrawn
+        (tile_type, spacing.x.to_bits(), spacing.y.to_bits(), self.depth).hash(&mut hasher);
         let key = (source_slot, hasher.finish(), level);
         let cached = self.kit.patterns.borrow().get(&key).map(|(picture, missing, sources)| (picture.clone(), missing.clone(), sources.clone()));
         let picture = match cached {
