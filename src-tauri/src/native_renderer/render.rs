@@ -5217,6 +5217,16 @@ impl Painter {
         self.image_units.clear();
         self.vello_uses.clear();
         self.vello_cant.clear();
+        // Kept by Figma's ids of nodes, which another file's have too
+        self.images.retain(|key, _| !by_node_id(key));
+        self.effects_running.clear();
+        self.effects_again.clear();
+        // Asked for again if their tab's drawn again
+        for (key, ..) in self.effects_waiting.drain(..) {
+            self.asked.remove(&key);
+        }
+        self.effect_nodes.clear();
+        self.effect_last.clear();
     }
 
     fn clear_tiles(&mut self) {
