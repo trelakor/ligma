@@ -1054,7 +1054,7 @@ impl<'a> Encoder<'a> {
         let scene = self.scene;
         let children = &node.children;
         let mut i = start;
-        while i < children.len() {
+        while i < children.len() && !self.stopped {
             let child = children[i];
             let Some(mask) = scene.node(child).filter(|child| !child.hidden && child.mask.is_some()) else {
                 self.node(child);
@@ -1103,7 +1103,11 @@ impl<'a> Encoder<'a> {
                 self.canvas.draw_path(&self.volatile(self.outline(mask)), &black);
                 self.canvas.restore();
             } else {
+                // Drawn even once drawing's stopped, or what it masks, drawn
+                // before it, would be cut out whole
+                let stopped = std::mem::take(&mut self.stopped);
                 self.draw(child, true);
+                self.stopped |= stopped;
             }
             self.canvas.restore();
             self.canvas.restore();
