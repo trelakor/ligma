@@ -104,6 +104,9 @@ impl Drawn {
 /// back to
 pub struct Decoder {
     schema: &'static Schema,
+    /// The schema current when last looked at, as the commands are read
+    /// with the Figma build's own once a tab hands it over
+    seen: &'static Schema,
     /// The message definition of each command type, by type
     messages: Vec<Option<u32>>,
     names: Vec<Arc<str>>,
@@ -120,7 +123,13 @@ pub struct Decoder {
 
 impl Decoder {
     pub fn new() -> Option<Self> {
-        let schema = Schema::bundled();
+        let seen = Schema::current();
+        let (schema, (messages, names)) = [seen, Schema::bundled()].into_iter().find_map(|schema| Some((schema, Self::commands(schema)?)))?;
+        Some(Decoder { schema, seen, messages, names, sections: None, skipped: Default::default(), failed: false, last: None })
+    }
+
+    /// The message definition and name of each command type in `schema`
+    fn commands(schema: &Schema) -> Option<(Vec<Option<u32>>, Vec<Arc<str>>)> {
         let types = schema.def("UICommandType")?;
         let command = schema.def("UICommand")?;
         let count = types.fields.iter().map(|f| f.value as usize + 1).max().unwrap_or(0);
@@ -134,7 +143,22 @@ impl Decoder {
                 _ => None,
             });
         }
-        Some(Decoder { schema, messages, names, sections: None, skipped: Default::default(), failed: false, last: None })
+        Some((messages, names))
+    }
+
+    /// Reads with the current schema from now on, if it's changed and has
+    /// the commands
+    fn follow_schema(&mut self) {
+        let current = Schema::current();
+        if std::ptr::eq(current, self.seen) {
+            return;
+        }
+        self.seen = current;
+        if let Some((messages, names)) = Self::commands(current) {
+            (self.schema, self.messages, self.names) = (current, messages, names);
+            self.failed = false;
+            self.last = None;
+        }
     }
 
     /// The overlay of a frame, from its `uiCommands`
@@ -142,6 +166,7 @@ impl Decoder {
         if bytes.is_empty() {
             return None;
         }
+        self.follow_schema();
         if let Some((_, drawn)) = self.last.as_ref().filter(|(last, _)| last == bytes) {
             return Some(drawn.clone());
         }
