@@ -1605,10 +1605,12 @@ onmessage = async (event) => {
     if (hook.replacing === on) return true;
     hook.replacing = on;
     under(on);
-    // Figma's worker needs the whole scene back when it draws it again
+    // Figma's worker needs the whole scene back when it draws it again,
+    // which Figma's asked to send now, as nothing may change till later
     if (!on) hook.wantFull = true;
     worker(!on);
     if (on) freshWorker();
+    else dispatchEvent(new Event("resize"));
     return true;
   };
   hook.resync = () => {
@@ -1633,7 +1635,10 @@ onmessage = async (event) => {
       sendFonts();
       sendSchema();
       handBack = setTimeout(() => !hook.replacing && !hook.toWorker && handBackNow(), HAND_BACK);
-    } else window.__ligmaNative?.follow?.();
+    } else {
+      window.__ligmaNative?.follow?.();
+      dispatchEvent(new Event("resize"));
+    }
     return true;
   };
   // Called by Ligma for a tab left hidden that it lets go of: rather than
