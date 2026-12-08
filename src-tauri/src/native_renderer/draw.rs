@@ -1248,8 +1248,18 @@ impl<'a> Encoder<'a> {
         let (iw, ih) = (img.original.0 as f32, img.original.1 as f32);
         // Original image pixels to the node's own coordinates
         let mode = paint.scale_mode.as_deref().unwrap_or("FILL");
+        let turns = ((paint.rotation / 90.0).round() as i64).rem_euclid(4);
+        let (rw, rh) = if turns % 2 == 1 { (ih, iw) } else { (iw, ih) };
         let (to_node, tile) = match mode {
-            "TILE" => (Matrix::scale((paint.scaling_factor.unwrap_or(1.0) as f32, paint.scaling_factor.unwrap_or(1.0) as f32)), TileMode::Repeat),
+            "TILE" => {
+                // Turned as FILL turns it, the grid from the box's corner
+                let s = paint.scaling_factor.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(1.0) as f32;
+                let mut m = Matrix::translate((rw * s / 2.0, rh * s / 2.0));
+                m.pre_rotate(turns as f32 * 90.0, None);
+                m.pre_scale((s, s), None);
+                m.pre_translate((-iw / 2.0, -ih / 2.0));
+                (m, TileMode::Repeat)
+            }
             "CROP" => {
                 let [[a, c, e], [b, d, f]] = paint.image_transform?;
                 let t = Matrix::new_all(a as f32, c as f32, e as f32, b as f32, d as f32, f as f32, 0.0, 0.0, 1.0);
@@ -1261,9 +1271,7 @@ impl<'a> Encoder<'a> {
             _ => {
                 // FILL covers the box, FIT fits in it, both centered, turned
                 // by `rotation` in quarter turns
-                let turns = ((paint.rotation / 90.0).round() as i64).rem_euclid(4);
-                let (rw, rh) = if turns % 2 == 1 { (ih, iw) } else { (iw, ih) };
-                let s = if mode == "FIT" { (w / rw).min(h / rh) } else { (w / rw).max(h / rh) };
+                let s =if mode == "FIT" { (w / rw).min(h / rh) } else { (w / rw).max(h / rh) };
                 let mut m = Matrix::translate((w / 2.0, h / 2.0));
                 m.pre_rotate(turns as f32 * 90.0, None);
                 m.pre_scale((s, s), None);
