@@ -154,7 +154,7 @@ fn start_pushing(webview: &Webview) -> bool {
         };
         let prefix = format!("{}://{host}/__ligma_native/{}/", url.scheme(), pushed().secret);
         let (send, receive) = mpsc::channel();
-        let tab = label.clone();
+        let (tab, added_tab) = (label.clone(), label.clone());
         crate::webview2::intercept(
             webview,
             prefix,
@@ -175,13 +175,17 @@ fn start_pushing(webview: &Webview) -> bool {
                 }
             },
             move |added| {
+                // Kept as it's set up, not as it's waited for, so one set up
+                // after the wait gave up isn't set up again
+                if added {
+                    pushed().tabs.lock().unwrap().insert(added_tab);
+                }
                 let _ = send.send(added);
             },
         );
         if !receive.recv_timeout(Duration::from_secs(5)).unwrap_or(false) {
             return false;
         }
-        pushed().tabs.lock().unwrap().insert(label);
     }
     let path = serde_json::to_string(&format!("/__ligma_native/{}/", pushed().secret)).unwrap();
     eval_value(webview, &format!("window.__ligmaNative.pushTo({path})")).and_then(|value| value.as_bool()) == Some(true)
