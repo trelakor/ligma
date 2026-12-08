@@ -633,7 +633,10 @@ impl<'a> Encoder<'a> {
         // Noise goes over what the node drew alone, so it needs its own layer
         let noisy = node.effects.iter().any(|effect| effect.kind == "NOISE");
         let (opacity, blend) = if bare { (1.0, None) } else { (node.opacity, node.blend.as_deref()) };
-        let layer = opacity < 0.999 || blend.is_some_and(|mode| mode != "NORMAL" && mode != "PASS_THROUGH") || filter.is_some() || noisy;
+        // NORMAL keeps a group's children to it, which only shows if one
+        // blends with what's behind
+        let isolated = blend == Some("NORMAL") && node.children.iter().any(|&child| self.blends_through(child));
+        let layer = opacity < 0.999 || blend.is_some_and(|mode| mode != "NORMAL" && mode != "PASS_THROUGH") || filter.is_some() || noisy || isolated;
         if layer {
             let mut paint = Paint::default();
             paint.set_alpha_f(opacity);
