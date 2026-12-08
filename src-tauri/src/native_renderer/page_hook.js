@@ -319,16 +319,17 @@
   }
 
   // Figma's interface fonts, for Ligma to draw the overlay's text with
-  let fontsSent = false;
+  // Each sent once, one that failed sent again with the next push
+  const fontsSent = new Set();
   function sendFonts() {
-    if (fontsSent || !hook.fonts || !hook.pushTo) return;
-    fontsSent = true;
+    if (!hook.fonts || !hook.pushTo) return;
     for (const { family, url } of hook.fonts) {
-      if (typeof url !== "string" || typeof family !== "string") continue;
+      if (typeof url !== "string" || typeof family !== "string" || fontsSent.has(family)) continue;
+      fontsSent.add(family);
       fetch(url)
         .then((response) => (response.ok ? response.arrayBuffer() : Promise.reject(new Error(`${response.status}`))))
         .then((body) => fetch(location.origin + hook.pushTo + `font-${encodeURIComponent(family)}`, { method: "POST", body, cache: "no-store", credentials: "omit" }))
-        .catch(() => (fontsSent = false));
+        .catch(() => fontsSent.delete(family));
     }
   }
 
