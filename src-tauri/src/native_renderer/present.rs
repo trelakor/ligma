@@ -1807,7 +1807,11 @@ impl Screen {
             queue: queue.clone(),
             protected_context: Protected::No,
         };
-        let context = unsafe { gpu::direct_contexts::make_d3d(&backend, None) }.ok_or("Skia couldn't start on D3D12")?;
+        // Room for every program the overlay needs, as past Skia's 256 they're
+        // made again here, on the thread that shows every frame
+        let mut options = gpu::ContextOptions::new();
+        options.runtime_program_cache_size = 1024;
+        let context = unsafe { gpu::direct_contexts::make_d3d(&backend, &options) }.ok_or("Skia couldn't start on D3D12")?;
         let desc = |composition: bool| DXGI_SWAP_CHAIN_DESC1 {
             Width: width.max(1),
             Height: height.max(1),
