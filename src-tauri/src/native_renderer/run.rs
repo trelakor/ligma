@@ -688,8 +688,10 @@ pub fn stop(app: &AppHandle) {
         for webview in std::mem::take(&mut *ctx.replaced.lock().unwrap()) {
             give_back(&webview);
         }
+        // After it's marked stopped, which `open` looks at after asking for
+        // them, so they're never left on
+        ctx.stop.store(true, Ordering::SeqCst);
         fine_timers(false);
-        ctx.stop.store(true, Ordering::Relaxed);
         ctx.hub.stop.store(true, Ordering::Relaxed);
         ctx.hub.poke();
         let _ = ctx.messages.send(Msg::Quit);
@@ -851,6 +853,10 @@ fn open(app: &AppHandle) -> Result<(), String> {
     });
 
     fine_timers(true);
+    if ctx.stop.load(Ordering::SeqCst) {
+        fine_timers(false);
+        return Ok(());
+    }
     spawn("native-view", ctx.clone(), poll_view);
     spawn("native-frames", ctx.clone(), take_frames);
     spawn("native-memory", ctx.clone(), sample_memory);
@@ -875,14 +881,17 @@ fn window_event(events: &Arc<Ctx>, event: &WindowEvent) {
                 let _ = overlay.set_size(LogicalSize::new(size.width as f64 / scale, BAR));
             }
         }
-        WindowEvent::Destroyed if events.app.get_window(WINDOW).is_some() || !separate_window() => {
-            events.stop.store(true, Ordering::Relaxed);
+        // Only the window drawn in has this handler, which may be gone from
+        // the app's windows by now
+        WindowEvent::Destroyed => {
+            events.stop.store(true, Ordering::SeqCst);
             events.hub.stop.store(true, Ordering::Relaxed);
             events.hub.poke();
             let _ = events.messages.send(Msg::Quit);
             let mut current = CTX.lock().unwrap();
             if current.as_ref().is_some_and(|current| Arc::ptr_eq(current, events)) {
                 *current = None;
+                fine_timers(false);
             }
         }
         _ => {}
