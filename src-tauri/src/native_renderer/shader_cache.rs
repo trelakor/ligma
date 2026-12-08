@@ -198,6 +198,11 @@ fn key(source: &[u8], entry: &[u8], target: &[u8], flags: (u32, u32), defines: &
     ((half(0x9e37_79b9_7f4a_7c15) as u128) << 64) | half(0x2545_f491_4f6c_dd1d) as u128
 }
 
+/// Whether `bytes` is a whole compiled program, by the size its header gives
+fn whole(bytes: &[u8]) -> bool {
+    bytes.len() >= 32 && bytes.starts_with(b"DXBC") && u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]) as usize == bytes.len()
+}
+
 fn blob(bytes: &[u8]) -> Option<*mut c_void> {
     let mut blob = std::ptr::null_mut();
     if unsafe { D3DCreateBlob(bytes.len(), &mut blob) }.is_err() || blob.is_null() {
@@ -246,7 +251,9 @@ unsafe fn cached_inner(
     code: *mut *mut c_void,
     errors: *mut *mut c_void,
 ) -> HRESULT {
-    let cache = CACHE.get().unwrap();
+    // Reached once the import's patched, maybe a moment before the cache is
+    // set, which it's then waited on for
+    let cache = CACHE.wait();
     let compile = || (cache.original)(source, size, name, defines, include, entry, target, flags1, flags2, code, errors);
     // What an include handler adds isn't known, so it's compiled each time
     if source.is_null() || code.is_null() || !include.is_null() {
@@ -265,8 +272,11 @@ unsafe fn cached_inner(
     let key = key(text, string(entry), string(target), (flags1, flags2), &macros);
     let file = cache.dir.as_ref().map(|dir| dir.join(format!("{key:032x}.dxbc")));
     let known = file.as_ref().and_then(|file| std::fs::read(file).ok());
-    if let Some(bytes) = known {
-        if let Some(made) = blob(&bytes) {
+    if let (Some(bytes), Some(file)) = (&known, &file) {
+        // One cut short, by a crash or a full disk, is compiled again
+        if !whole(bytes) {
+            let _ = std::fs::remove_file(file);
+        } else if let Some(made) = blob(bytes) {
             *code = made;
             if !errors.is_null() {
                 *errors = std::ptr::null_mut();
@@ -281,10 +291,12 @@ unsafe fn cached_inner(
         let made = ID3DBlob::from_raw_borrowed(&*code).unwrap();
         let bytes = std::slice::from_raw_parts(made.GetBufferPointer() as *const u8, made.GetBufferSize());
         if let Some(file) = &file {
-            // Written aside first, so a file is never read half written
-            let part = file.with_extension("part");
-            if std::fs::write(&part, bytes).is_ok() {
-                let _ = std::fs::rename(&part, file);
+            // Written aside first, so a file is never read half written, each
+            // writer to its own, as threads or another Ligma may compile it too
+            static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let part = file.with_extension(format!("{}-{}.part", std::process::id(), WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+            if std::fs::write(&part, bytes).is_err() || std::fs::rename(&part, file).is_err() {
+                let _ = std::fs::remove_file(&part);
             }
         }
     }
