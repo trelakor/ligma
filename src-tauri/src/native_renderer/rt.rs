@@ -117,7 +117,14 @@ impl Index {
     }
 }
 
-static LIVE: std::sync::Mutex<Option<(Vec<u8>, &'static Schema)>> = std::sync::Mutex::new(None);
+/// The schemas tabs have handed over, kept for good as trees hold on to
+/// them, one per Figma build, and which is current, None for the bundled
+struct Live {
+    kept: Vec<(Vec<u8>, &'static Schema)>,
+    current: Option<usize>,
+}
+
+static LIVE: std::sync::Mutex<Live> = std::sync::Mutex::new(Live { kept: Vec::new(), current: None });
 
 /// A binary Kiwi schema, with its fields bound to this module's types
 pub struct Schema {
@@ -144,7 +151,8 @@ impl Schema {
     /// The schema of the Figma build running, once a tab's handed it over
     /// (see `use_live`), else the bundled one
     pub fn current() -> &'static Schema {
-        LIVE.lock().unwrap().as_ref().map_or_else(Schema::bundled, |(_, schema)| *schema)
+        let live = LIVE.lock().unwrap();
+        live.current.map_or_else(Schema::bundled, |i| live.kept[i].1)
     }
 
     /// Takes `bytes`, the `render.bkiwi` of the Figma build a tab runs, for
@@ -154,18 +162,22 @@ impl Schema {
     /// doesn't parse
     pub fn use_live(bytes: &[u8]) -> Option<bool> {
         let mut live = LIVE.lock().unwrap();
-        let had = live.as_ref().map(|(had, _)| &had[..]).unwrap_or(include_bytes!("render.bkiwi"));
+        let had = live.current.map_or(&include_bytes!("render.bkiwi")[..], |i| &live.kept[i].0[..]);
         if had == bytes {
             return Some(false);
         }
         if bytes == include_bytes!("render.bkiwi") {
-            *live = None;
+            live.current = None;
+            return Some(true);
+        }
+        if let Some(i) = live.kept.iter().position(|(kept, _)| kept == bytes) {
+            live.current = Some(i);
             return Some(true);
         }
         match Schema::parse(bytes) {
             Ok(schema) => {
-                // Kept for good, as trees hold on to it: one per Figma build
-                *live = Some((bytes.to_vec(), Box::leak(Box::new(schema))));
+                live.kept.push((bytes.to_vec(), Box::leak(Box::new(schema))));
+                live.current = Some(live.kept.len() - 1);
                 Some(true)
             }
             Err(error) => {
