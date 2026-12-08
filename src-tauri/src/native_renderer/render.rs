@@ -2376,9 +2376,6 @@ impl Painter {
         if in_view.len() + around.len() > self.config.max_tiles {
             around.truncate(self.config.max_tiles.saturating_sub(in_view.len()));
         }
-        if self.pending.as_ref().is_some_and(|pending| !in_view.contains(&pending.key) && !around.contains(&pending.key)) {
-            self.pending = None;
-        }
         // The coarse level over the view, and around it and ahead
         let cp = coarse(px);
         let cpb = cp.to_bits();
@@ -2396,6 +2393,11 @@ impl Painter {
         let center = ((ox + width / 2) as f32 / px, (oy + height / 2) as f32 / px);
         let (pyramid, levels) = self.pyramid(center, width, height, cp);
         self.pyramid = levels.iter().map(|(_, pk)| pk.to_bits()).collect();
+        // Where Vello can't, Skia draws tiles of the levels further out
+        // exactly too, a part at a time, so one of those still wanted stays
+        if self.pending.as_ref().is_some_and(|pending| ![&in_view, &around, &pyramid, &self.between].iter().any(|keys| keys.contains(&pending.key))) {
+            self.pending = None;
+        }
         let frame = self.frame;
         for key in in_view.iter().chain(&around).chain(&coarse_view).chain(&coarse_around).chain(&pyramid) {
             if let Some(tile) = self.tiles.get_mut(key) {
