@@ -434,6 +434,12 @@ fn tree_effect_of(key: &str) -> Option<(u32, u64)> {
     Some((id.parse().ok()?, content.parse().ok()?))
 }
 
+/// The level of pictures recorded for zoom `px`, but exact ones (see
+/// `Painter::level`)
+fn picture_level(px: f32) -> i32 {
+    px.log2().round().clamp(-12.0, 8.0) as i32
+}
+
 /// Whether image `key` is kept by Figma's id of a node, which nodes of
 /// other files have too
 fn by_node_id(key: &str) -> bool {
@@ -6184,7 +6190,7 @@ impl Painter {
         // Pictures of other zooms are quick to record again, and hold on to
         // images at the size those zooms took
         let px = self.zoom.0;
-        let current = px.max(1e-6).log2().round() as i32;
+        let current = picture_level(px.max(1e-6));
         let exact = EXACT_LEVEL + (px * EXACT_STEPS).round() as i32;
         if px > 0.0 {
             self.pictures.retain(|&(_, _, level, _), _| {
@@ -7284,7 +7290,7 @@ impl Painter {
         if exact && (unit.custom || px > SUPERSAMPLE_UNTIL) {
             EXACT_LEVEL + (px * EXACT_STEPS).round().min((i32::MAX - EXACT_LEVEL) as f32) as i32
         } else {
-            px.log2().round().clamp(-12.0, 8.0) as i32
+            picture_level(px)
         }
     }
 
@@ -8463,9 +8469,9 @@ impl Painter {
             }
         }
         // Pictures of zoom levels far from any tile kept go too
-        let mut levels: Vec<i32> = self.tiles.keys().map(|key| key.px().log2().round() as i32).collect();
+        let mut levels: Vec<i32> = self.tiles.keys().map(|key| picture_level(key.px())).collect();
         if let Some(whole) = &self.whole {
-            levels.push(whole.layer.px.log2().round() as i32);
+            levels.push(picture_level(whole.layer.px));
         }
         // Thumbs stay as they are only while the pictures they're of do
         let thumbed: std::collections::HashSet<(usize, bool, i32)> = self.thumbs.iter().map(|(&(slot, section, _), thumb)| (slot, section, thumb.picture_level)).collect();
