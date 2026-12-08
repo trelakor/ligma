@@ -1653,6 +1653,9 @@ onmessage = async (event) => {
       under(false);
     }
     freshWorker();
+    // Figma draws it should Ligma not ask for its frames once it's shown,
+    // as when Ligma can't take it now
+    handBackUnasked();
     return true;
   };
 })();
