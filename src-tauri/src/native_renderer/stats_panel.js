@@ -464,6 +464,8 @@
     remove() {
       state.measuring = false;
       clearTimeout(state.painting);
+      // Nor drawn by a paint already waiting on a frame of the browser's
+      state.model = null;
       state.observer?.disconnect();
       for (const restore of state.restore.reverse()) restore();
       state.host?.remove();
