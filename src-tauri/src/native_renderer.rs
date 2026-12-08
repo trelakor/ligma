@@ -121,6 +121,12 @@ pub fn tab_shown() {
     run::tab_shown();
 }
 
+/// A tab's webview was made, maybe again under the same label
+#[cfg(windows)]
+pub fn webview_made(label: &str) {
+    run::webview_made(label);
+}
+
 fn enabled(settings: &Settings) -> bool {
     (settings.experimental && settings.native_renderer) || std::env::var("LIGMA_NATIVE_RENDERER").is_ok_and(|value| value == "1")
 }

@@ -1518,6 +1518,12 @@ pub fn draws(label: &str) -> bool {
     })
 }
 
+/// What tab `label`'s webview before had set up doesn't carry over to one
+/// made again under that label
+pub fn webview_made(label: &str) {
+    pushed().tabs.lock().unwrap().remove(label);
+}
+
 pub fn tab_shown() {
     let ctx = CTX.lock().unwrap().clone();
     if let Some(ctx) = ctx {
