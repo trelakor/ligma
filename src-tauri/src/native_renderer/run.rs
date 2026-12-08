@@ -253,6 +253,9 @@ fn take_frames(ctx: Arc<Ctx>) {
         /// When it was drawn again, in ms since 1970: frames sent before,
         /// waiting while it was parked, aren't timed
         since: f64,
+        /// The latest frame whose view's been shown while one before it was
+        /// missing (see `show_ahead`)
+        ahead: u64,
     }
     let mut tabs: HashMap<String, Tab> = HashMap::new();
     let mut drawn: Option<String> = None;
@@ -285,6 +288,7 @@ fn take_frames(ctx: Arc<Ctx>) {
                 state.session = Some(frame.header.session.clone());
                 state.pending.clear();
                 state.next = None;
+                state.ahead = 0;
             }
             state.pending.insert(frame.header.seq, frame);
             // Too many waiting while parked: it starts from a whole scene
@@ -346,12 +350,22 @@ fn take_frames(ctx: Arc<Ctx>) {
             if frame.header.mode == 0 {
                 resyncs = resyncs.saturating_sub(1);
             }
-            pass_on(&ctx, &mut overlay, frame, state.since);
+            let shown = seq <= state.ahead;
+            pass_on(&ctx, &mut overlay, frame, state.since, shown);
         }
-        // One missing a while is lost, so Figma sends the whole scene again
-        if state.next.is_some() && !state.pending.is_empty() {
+        // One missing a while is lost, so Figma sends the whole scene again.
+        // Meanwhile the view goes on moving with the frames after it, over
+        // the scene as drawn, rather than standing still till then
+        if let Some(next) = state.next.filter(|_| !state.pending.is_empty()) {
+            let from = state.ahead.max(next) + 1;
+            for (&seq, frame) in state.pending.range(from..) {
+                show_ahead(&ctx, &mut overlay, frame);
+                state.ahead = seq;
+            }
             let since = *state.gap.get_or_insert_with(Instant::now);
-            if since.elapsed() > Duration::from_millis(500) {
+            // A whole scene after it starts all over, so there's no waiting
+            let whole = state.pending.values().any(|frame| frame.header.mode == 0);
+            if whole || since.elapsed() > Duration::from_millis(500) {
                 log::info!("native renderer: frame {} didn't come, asking for the whole scene", state.next.unwrap_or(0));
                 state.next = None;
             }
@@ -359,14 +373,31 @@ fn take_frames(ctx: Arc<Ctx>) {
     }
 }
 
-/// Hands `frame`, the next in order, to the render and present threads.
+/// Hands `frame`, the next in order, to the render and present threads,
+/// the present thread unless it's `shown` already (see `show_ahead`).
 /// Frames sent before `since`, in ms since 1970, aren't timed
-fn pass_on(ctx: &Ctx, overlay: &mut Option<super::overlay::Decoder>, frame: super::tree::Frame, since: f64) {
-    let view = frame.view();
+fn pass_on(ctx: &Ctx, overlay: &mut Option<super::overlay::Decoder>, frame: super::tree::Frame, since: f64, shown: bool) {
     if !ctx.tree.swap(true, Ordering::Relaxed) {
         super::mark(|| "drawing Figma's render tree".into());
         set_status("Drawing");
     }
+    if !shown {
+        show(ctx, overlay, &frame, since);
+    }
+    let _ = ctx.messages.send(Msg::Frame(Box::new(frame)));
+}
+
+/// Shows frame `frame`'s view and what Figma draws over it, over the scene
+/// as drawn so far, while a frame before it hasn't come: its scene waits
+/// for that one, or for the whole scene again
+fn show_ahead(ctx: &Ctx, overlay: &mut Option<super::overlay::Decoder>, frame: &super::tree::Frame) {
+    if ctx.tree.load(Ordering::Relaxed) {
+        show(ctx, overlay, frame, f64::INFINITY);
+    }
+}
+
+fn show(ctx: &Ctx, overlay: &mut Option<super::overlay::Decoder>, frame: &super::tree::Frame, since: f64) {
+    let view = frame.view();
     follow_canvas(ctx, &view);
     let drawn = overlay.as_mut().and_then(|overlay| overlay.decode(frame.ui()));
     // Figma's part: from the input it answers, or from the start of the
@@ -386,7 +417,6 @@ fn pass_on(ctx: &Ctx, overlay: &mut Option<super::overlay::Decoder>, frame: supe
     }).filter(|_| frame.header.at >= since);
     ctx.hub.frame_view(frame.header.seq, view, drawn, frame.edits(), made, frame.header.at);
     super::render::trace(|| format!("frame {} came {:.1}ms after Figma sent it ox={:.2} oy={:.2} sent={:.2} page={}", frame.header.seq, super::render::since_epoch_ms() - frame.header.at, frame.header.ox, frame.header.oy, frame.header.at, frame.header.page.as_ref().map_or_else(String::new, |page| page.to_string())));
-    let _ = ctx.messages.send(Msg::Frame(Box::new(frame)));
 }
 
 /// Between rounds of a replay played more than once, after the whole scene
@@ -435,7 +465,7 @@ fn replay_frames(ctx: Arc<Ctx>, replay: super::replay::Replay) {
             frame.header.seq = seq;
             frame.header.at = super::render::since_epoch_ms();
             frame.tab.clone_from(&tab);
-            pass_on(&ctx, &mut overlay, frame, since);
+            pass_on(&ctx, &mut overlay, frame, since, false);
         }
         true
     };
