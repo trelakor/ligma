@@ -378,8 +378,12 @@
   const prefetch = (figma, hash, inView) => {
     if (prefetched.has(hash) || prefetched.size >= 96) return;
     const ready = imageBytes(figma, hash, inView ? `i${hash}` : null);
-    ready.catch(() => {});
     prefetched.set(hash, ready);
+    // Ligma reads those handed over, and those it has kept, without asking
+    // the page, so they're let go of here as well, or the map fills up and
+    // nothing's fetched ahead again
+    const forget = () => prefetched.get(hash) === ready && prefetched.delete(hash);
+    ready.then((bytes) => (bytes === PUSHED ? forget() : setTimeout(forget, 60000)), forget);
   };
   const overlaps = (b, a) => a && b && b.x < a.x + a.width && b.x + b.width > a.x && b.y < a.y + a.height && b.y + b.height > a.y;
 
