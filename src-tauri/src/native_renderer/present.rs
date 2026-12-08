@@ -345,6 +345,9 @@ pub struct Hub {
     /// tab, and where its webview is in the window, in pixels
     pub origin: Mutex<Option<(String, (i32, i32))>>,
     pub stop: AtomicBool,
+    /// The GPU was removed or reset, as by a driver update or crash, and
+    /// nothing's drawn again till the renderer starts over
+    pub lost: AtomicBool,
     /// Frames of the render tree that couldn't be applied in a row
     pub tree_failures: std::sync::atomic::AtomicU32,
     /// Memory shared with the tab drawn
@@ -372,6 +375,7 @@ impl Hub {
             size: Mutex::new(size),
             origin: Mutex::new(None),
             stop: AtomicBool::new(false),
+            lost: AtomicBool::new(false),
             tree_failures: std::sync::atomic::AtomicU32::new(0),
             shared: Mutex::new(None),
             frames: Mutex::new(std::collections::VecDeque::new()),
@@ -1033,6 +1037,8 @@ pub struct Screen {
     /// For the trace, presents not seen on screen yet: the swap chain's
     /// count of each, the frame and when it was presented
     on_screen: std::collections::VecDeque<(u32, u64, f64)>,
+    /// The GPU was removed or reset, see `Hub::lost`
+    lost: bool,
 }
 
 /// The view's pan between Figma's frames. Figma sends one on fewer than
@@ -1890,6 +1896,7 @@ impl Screen {
             reading: std::collections::VecDeque::new(),
             owed: None,
             timed: 0,
+            lost: false,
             timed_at: 0.0,
             pan: Pan::default(),
             ahead_px: (0.0, 0.0),
@@ -1976,6 +1983,14 @@ impl Screen {
         self.wrap_buffers()
     }
 
+    /// Whether the GPU was removed or reset, after which nothing it's asked
+    /// to do is done
+    fn removed(&self) -> bool {
+        let mut device: Option<ID3D12Device> = None;
+        let _ = unsafe { self.queue.GetDevice(&mut device) };
+        device.is_some_and(|device| unsafe { device.GetDeviceRemovedReason() }.is_err())
+    }
+
     pub fn run(mut self, hub: Arc<Hub>) {
         drawing();
         // The snapshot frames are composed of: the latest the GPU has drawn
@@ -2006,6 +2021,11 @@ impl Screen {
         // as of it, see `Look`
         let mut look: Option<(Look, (u64, View, Option<u32>, (u32, u32)))> = None;
         while !hub.stop.load(Ordering::Relaxed) {
+            if self.lost {
+                log::warn!("native renderer: the GPU was removed or reset");
+                hub.lost.store(true, Ordering::Relaxed);
+                break;
+            }
             if !room {
                 let waiting = Instant::now();
                 unsafe { WaitForSingleObjectEx(self.waitable, 250, true) };
@@ -2054,6 +2074,7 @@ impl Screen {
             if size != self.size && size.0 > 0 && size.1 > 0 {
                 if let Err(error) = self.resize(size) {
                     log::warn!("native renderer: {error}");
+                    self.lost |= self.removed();
                     // Tried again next frame, rather than none presented
                     // till the size changes again
                     self.size = (0, 0);
@@ -2414,7 +2435,10 @@ impl Screen {
             hub.wait_drawn(seq, until);
         }
         let called = Instant::now();
-        let _ = unsafe { self.swap_chain.Present(1, DXGI_PRESENT(0)) };
+        let result = unsafe { self.swap_chain.Present(1, DXGI_PRESENT(0)) };
+        if result.is_err() && self.removed() {
+            self.lost = true;
+        }
         super::monitor::presented(called.elapsed());
         let presented = super::render::since_epoch_ms();
         if super::render::tracing() {

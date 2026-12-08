@@ -688,6 +688,19 @@ pub fn stop(app: &AppHandle) {
     }
 }
 
+/// Starts the renderer over on a GPU that's been removed or reset, as by a
+/// driver update, a few times at most, so a GPU that keeps failing leaves
+/// Figma drawing its own canvas
+fn restart_lost(app: &AppHandle) {
+    static RESTARTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    stop(app);
+    if RESTARTS.fetch_add(1, Ordering::Relaxed) < 3 {
+        start(app);
+    } else {
+        set_status("Stopped, the GPU kept failing");
+    }
+}
+
 fn open(app: &AppHandle) -> Result<(), String> {
     if CTX.lock().unwrap().is_some() || !super::on() {
         return Ok(());
@@ -1435,6 +1448,10 @@ fn poll_view(ctx: Arc<Ctx>) {
     let mut seen = 0;
     let mut placed = Instant::now() - Duration::from_secs(1);
     while !ctx.stop.load(Ordering::Relaxed) {
+        if ctx.hub.lost.load(Ordering::Relaxed) {
+            restart_lost(&ctx.app);
+            return;
+        }
         let start = Instant::now();
         if placed.elapsed() > Duration::from_millis(100) {
             placed = Instant::now();
