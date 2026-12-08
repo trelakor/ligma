@@ -176,6 +176,16 @@ impl Schema {
         }
         match Schema::parse(bytes) {
             Ok(schema) => {
+                let lost = schema.unbound_core();
+                if !lost.is_empty() {
+                    log::warn!("native renderer: Figma's render tree schema has no node fields {} as they're read, so it isn't used", lost.join(", "));
+                    return None;
+                }
+                let bundled = Schema::bundled().unbound_fields();
+                let unknown: Vec<String> = schema.unbound_fields().into_iter().filter(|f| !bundled.contains(f)).collect();
+                if !unknown.is_empty() {
+                    log::info!("native renderer: Figma's render tree has fields read as unknown: {}", unknown.join(", "));
+                }
                 live.kept.push((bytes.to_vec(), Box::leak(Box::new(schema))));
                 live.current = Some(live.kept.len() - 1);
                 Some(true)
@@ -206,6 +216,19 @@ impl Schema {
         out.sort();
         out.dedup();
         out
+    }
+
+    /// The node fields a scene can't be drawn without that no field of
+    /// this schema's binds to, as one renamed or with another type
+    fn unbound_core(&self) -> Vec<&'static str> {
+        const CORE: [NodeS; 4] = [NodeS::Op, NodeS::NodeId, NodeS::ChildIndices, NodeS::Transform];
+        let plans = &self.bind.plans;
+        let sub = |plan: u32, slot: u8| plans[plan as usize].members.iter().find(|m| m.slot == slot).map(|m| m.sub);
+        let node = sub(self.bind.root, ResourcesS::Resources as u8).and_then(|resource| sub(resource, ResourceS::Node as u8));
+        CORE.iter()
+            .filter(|&&core| node.and_then(|node| sub(node, core as u8)).is_none())
+            .map(|&core| NodeS::SPECS[core as usize].name)
+            .collect()
     }
 }
 
@@ -2949,6 +2972,7 @@ mod tests {
         assert_eq!(s.def("Paint").unwrap().fields.len(), 30);
         // Every field the forest can carry has a typed home
         assert_eq!(s.unbound_fields(), Vec::<String>::new());
+        assert_eq!(s.unbound_core(), Vec::<&str>::new());
         assert_eq!(Schema::parse(include_bytes!("render.bkiwi")).unwrap().defs.len(), s.defs.len());
     }
 
@@ -3272,6 +3296,14 @@ mod tests {
         defs[op].fields.push(Field { name: "HOLOGRAM".into(), ty: Type::Def(0), array: false, value: 98 });
         let schema = Schema::parse(&encode_schema(&defs)).unwrap();
         assert_eq!(schema.unbound_fields(), vec!["RenderNode.futureThing".to_string()]);
+        assert_eq!(schema.unbound_core(), Vec::<&str>::new());
+        // A core field with another type can't be read, so the schema's refused
+        let mut changed = defs.clone();
+        let transform = changed[node].fields.iter_mut().find(|f| &*f.name == "transform").unwrap();
+        transform.ty = Type::Float;
+        let changed = encode_schema(&changed);
+        assert_eq!(Schema::parse(&changed).unwrap().unbound_core(), vec!["transform"]);
+        assert_eq!(Schema::use_live(&changed), None);
 
         // Resources { resources: [{ node: { nodeId 5, op GROUP, childIndices [], futureThing 7 } },
         //                         { node: { nodeId 6, op HOLOGRAM, childIndex 5 } }] }
