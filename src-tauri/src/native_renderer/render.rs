@@ -434,6 +434,12 @@ fn tree_effect_of(key: &str) -> Option<(u32, u64)> {
     Some((id.parse().ok()?, content.parse().ok()?))
 }
 
+/// Whether image `key` is kept by Figma's id of a node, which nodes of
+/// other files have too
+fn by_node_id(key: &str) -> bool {
+    key.starts_with(RENDER) || (key.starts_with(EFFECT) && tree_effect_of(key).is_none())
+}
+
 /// Side of the pages thumbs of units are drawn on, in pixels
 const THUMB_PAGE: i32 = 2048;
 /// Pages of thumbs kept at most, 16 MB each
@@ -5471,6 +5477,13 @@ impl Painter {
                 self.clear_rasters();
                 self.clear_tiles();
                 self.vello_cant.clear();
+                // Another file's renders and effects of nodes with the same
+                // ids would show for these
+                self.images.retain(|key, _| !by_node_id(key));
+                self.asked.retain(|key, _| !by_node_id(key));
+                self.kept.lock().unwrap().retain(|key| !by_node_id(key));
+                self.waiting_areas.clear();
+                self.effects_waiting.clear();
                 self.kit.forget_patterns(None);
                 self.rebuild_units();
                 stats().lock().unwrap().nodes = 0;
