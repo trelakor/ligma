@@ -146,16 +146,25 @@ pub const PAGE_JS: &str = r##"(() => {
   // styles failed so stay on the page, and the bundler, finding one there,
   // waits on it, two minutes, its loading screen up and unstyled all that
   // while. One failing as the page starts loads the page again, once
+  // Only in WebView2, and only for those the page waits on, not those it
+  // fetches ahead
   const RELOADED = "ligmaReloadedForFailedLoad";
-  const reloaded = sessionStorage.getItem(RELOADED);
-  if (reloaded) setTimeout(() => sessionStorage.removeItem(RELOADED), 60000);
+  let reloaded = true;
+  try {
+    reloaded = !window.chrome?.webview || sessionStorage.getItem(RELOADED);
+    if (reloaded) setTimeout(() => sessionStorage.removeItem(RELOADED), 60000);
+  } catch {}
   document.addEventListener(
     "error",
     (event) => {
       const element = event.target;
-      const url = element?.tagName === "SCRIPT" ? element.src : element?.tagName === "LINK" ? element.href : "";
+      const url = element?.tagName === "SCRIPT" ? element.src : element?.tagName === "LINK" && element.rel === "stylesheet" ? element.href : "";
       if (reloaded || performance.now() > 20000 || !/^https:\/\/(www|static)\.figma\.com\//.test(url ?? "")) return;
-      sessionStorage.setItem(RELOADED, "1");
+      try {
+        sessionStorage.setItem(RELOADED, "1");
+      } catch {
+        return;
+      }
       location.reload();
     },
     true,
