@@ -2048,13 +2048,19 @@ impl<'a> Frame<'a> {
         for _ in 0..n {
             let at = self.rd.p;
             let (path, has_commands) = self.path(plan)?;
-            let stub = !has_commands && path.metadata.is_none() && path.fill_rule.is_none() && path.extra.is_empty();
-            let path = match (stub, path.content_hash) {
-                (true, Some(hash)) => {
+            // A path with neither commands nor metadata is a stub if the cache
+            // has its hash, whatever else a newer build sends with it, so an
+            // empty path never takes a cached one's place
+            let bare = !has_commands && path.metadata.is_none();
+            let cached = path.content_hash.filter(|_| bare).and_then(|hash| self.cache.get(&hash).cloned());
+            let stub = bare && path.fill_rule.is_none() && path.extra.is_empty();
+            let path = match (cached, stub, path.content_hash) {
+                (Some(cached), _, _) => {
                     self.stubs += 1;
-                    self.cache.get(&hash).cloned().ok_or_else(|| format!("path {hash:016x} at byte {at} was sent as its hash only and isn't cached"))?
+                    cached
                 }
-                (_, hash) => {
+                (None, true, Some(hash)) => return Err(format!("path {hash:016x} at byte {at} was sent as its hash only and isn't cached")),
+                (None, _, hash) => {
                     let path = Arc::new(path);
                     if let Some(hash) = hash {
                         self.cache.insert(hash, path.clone());
