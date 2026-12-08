@@ -65,6 +65,9 @@ struct Ctx {
     /// The tab handing over frames of Figma's render tree, and when it was
     /// asked to
     framing: Mutex<Option<(String, Instant)>>,
+    /// The tab whose render tree couldn't be followed, left to Figma's
+    /// renderer till its page loads again
+    given_up: Mutex<Option<String>>,
     /// The size in pixels the render thread was last told to draw at, which
     /// in place of Figma's canvas is the canvas's
     canvas: Mutex<(u32, u32)>,
@@ -334,6 +337,8 @@ fn take_frames(ctx: Arc<Ctx>) {
                             // drawing the tab
                             log::warn!("native renderer: Figma's render tree couldn't be followed, so Figma's renderer draws the tab");
                             set_status("Figma's render tree couldn't be followed");
+                            let framing = ctx.framing.lock().unwrap().as_ref().map(|(tab, _)| tab.clone());
+                            *ctx.given_up.lock().unwrap() = framing;
                             stop_framing(&ctx, true);
                             resyncs = 0;
                         } else if let Some(webview) = current(&ctx) {
@@ -591,6 +596,9 @@ fn start_framing(ctx: &Ctx, webview: &Webview) -> bool {
         parked.retain(|tab| *tab != label);
         was
     };
+    if ctx.given_up.lock().unwrap().as_deref() == Some(label.as_str()) {
+        return false;
+    }
     if was_parked {
         super::mark(|| format!("{label} drawn again from where it was parked"));
         if framing.is_some() {
@@ -757,6 +765,7 @@ fn open(app: &AppHandle) -> Result<(), String> {
         parked: Mutex::new(Vec::new()),
         hooked: Mutex::default(),
         framing: Mutex::new(None),
+        given_up: Mutex::new(None),
         canvas: Mutex::new((0, 0)),
         tree: AtomicBool::new(false),
     });
@@ -1004,6 +1013,12 @@ fn sync(ctx: Arc<Ctx>) {
         // Another tab, or this one loaded again, whose page has to be told
         // where frames go and to leave the canvas to Ligma again
         let reloaded = ready.as_ref().and_then(Value::as_str) == Some("installed");
+        if reloaded {
+            let mut given_up = ctx.given_up.lock().unwrap();
+            if given_up.as_deref() == Some(label.as_str()) {
+                *given_up = None;
+            }
+        }
         let framing = ctx.framing.lock().unwrap().as_ref().map(|(tab, _)| tab.clone());
         if framing.as_ref().is_some_and(|tab| *tab != label || reloaded) {
             stop_framing(&ctx, framing.as_deref() == Some(label.as_str()));
