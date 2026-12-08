@@ -631,11 +631,12 @@ fn squiggle(from: (f32, f32), to: (f32, f32), amplitude: f32) -> Path {
     let (dx, dy) = (to.0 - from.0, to.1 - from.1);
     let length = (dx * dx + dy * dy).sqrt();
     let mut path = PathBuilder::new();
-    if length <= 0.0 {
+    if !(length > 0.0 && length.is_finite() && amplitude > 0.0 && amplitude.is_finite()) {
         return path.detach();
     }
     let (ux, uy) = (dx / length, dy / length);
-    let step = amplitude * 2.0;
+    // A few thousand waves at most, and each one long enough to move on
+    let step = (amplitude * 2.0).max(length / 4096.0);
     let mut t = 0.0;
     let mut up = true;
     path.move_to(from);
@@ -652,22 +653,23 @@ fn squiggle(from: (f32, f32), to: (f32, f32), amplitude: f32) -> Path {
 
 /// Diagonal lines `spacing` apart over `path`
 fn shade(canvas: &Canvas, path: &Path, v: &Value) {
-    let spacing = num(v, "spacing", 6.0).max(1.0);
     let flip = v.get("flipDirection").and_then(Value::num).unwrap_or(0.0) != 0.0;
     let bounds = path.bounds();
+    let size = bounds.width() + bounds.height();
+    if !(size > 0.0 && size.is_finite()) {
+        return;
+    }
+    // A few thousand lines at most
+    let spacing = num(v, "spacing", 6.0).max(1.0).max(size / 4096.0);
     canvas.save();
     canvas.clip_path(path, None, true);
     let paint = stroke(color(v.get("color")), 1.0, true);
-    let size = bounds.width() + bounds.height();
-    let mut d = -bounds.height();
-    while d < bounds.width() + spacing {
+    let lines = ((size + spacing) / spacing).ceil() as u32;
+    for i in 0..lines {
+        let d = -bounds.height() + i as f32 * spacing;
         let (x0, x1) = (bounds.left + d, bounds.left + d + bounds.height());
         let (a, b) = if flip { ((x0, bounds.bottom), (x1, bounds.top)) } else { ((x0, bounds.top), (x1, bounds.bottom)) };
         canvas.draw_line(a, b, &paint);
-        d += spacing;
-        if d > size * 4.0 {
-            break;
-        }
     }
     canvas.restore();
 }
