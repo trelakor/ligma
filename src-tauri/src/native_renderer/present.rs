@@ -76,6 +76,8 @@ pub struct Tex {
     resource: std::mem::ManuallyDrop<ID3D12Resource>,
     pub width: i32,
     pub height: i32,
+    /// The sample quality it's made with, which Skia's stencils for it match
+    quality: u32,
 }
 
 /// Textures let go of, for the render thread to free once its queue has
@@ -145,7 +147,7 @@ impl Tex {
             .ok()?;
         let resource = resource?;
         let _ = unsafe { resource.SetName(windows::core::w!("Ligma shared texture")) };
-        Some(Arc::new(Tex { resource: std::mem::ManuallyDrop::new(resource), width, height }))
+        Some(Arc::new(Tex { resource: std::mem::ManuallyDrop::new(resource), width, height, quality: DXGI_STANDARD_MULTISAMPLE_QUALITY_PATTERN }))
     }
 
     /// One another device can open too, through a shared handle, and that
@@ -172,7 +174,7 @@ impl Tex {
             .ok()?;
         let resource = resource?;
         let _ = unsafe { resource.SetName(windows::core::w!("Ligma Vello texture")) };
-        Some(Arc::new(Tex { resource: std::mem::ManuallyDrop::new(resource), width, height }))
+        Some(Arc::new(Tex { resource: std::mem::ManuallyDrop::new(resource), width, height, quality: 0 }))
     }
 
     pub fn resource(&self) -> &ID3D12Resource {
@@ -189,7 +191,7 @@ impl Tex {
             format: DXGI_FORMAT_R8G8B8A8_UNORM,
             sample_count: 1,
             level_count: 1,
-            sample_quality_pattern: DXGI_STANDARD_MULTISAMPLE_QUALITY_PATTERN,
+            sample_quality_pattern: self.quality,
             protected: Protected::No,
         };
         gpu::backend_textures::make_d3d((self.width, self.height), &info, "ligma")
