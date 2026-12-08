@@ -2508,8 +2508,15 @@ pub(super) fn image_layout(paint: &rt::Paint, w: f32, h: f32, img: &Img) -> Opti
     let mode = paint.image_scale_mode.unwrap_or(rt::ImageScaleMode::Fill);
     let (to_node, tile) = match mode {
         rt::ImageScaleMode::Tile => {
-            let factor = paint.image_scaling_factor.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(1.0);
-            (Matrix::scale((factor, factor)), TileMode::Repeat)
+            // Turned as FILL turns it, the grid from the box's corner
+            let s = paint.image_scaling_factor.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(1.0);
+            let turns = ((paint.image_rotation_deg.unwrap_or(0.0) / 90.0).round() as i64).rem_euclid(4);
+            let (rw, rh) = if turns % 2 == 1 { (ih, iw) } else { (iw, ih) };
+            let mut m = Matrix::translate((rw * s / 2.0, rh * s / 2.0));
+            m.pre_rotate(turns as f32 * 90.0, None);
+            m.pre_scale((s, s), None);
+            m.pre_translate((-iw / 2.0, -ih / 2.0));
+            (m, TileMode::Repeat)
         }
         rt::ImageScaleMode::Stretch => {
             let t = rt::to_matrix(&paint.transform.unwrap_or(rt::IDENTITY));

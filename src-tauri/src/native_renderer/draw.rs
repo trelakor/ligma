@@ -1271,7 +1271,7 @@ impl<'a> Encoder<'a> {
             _ => {
                 // FILL covers the box, FIT fits in it, both centered, turned
                 // by `rotation` in quarter turns
-                let s =if mode == "FIT" { (w / rw).min(h / rh) } else { (w / rw).max(h / rh) };
+                let s = if mode == "FIT" { (w / rw).min(h / rh) } else { (w / rw).max(h / rh) };
                 let mut m = Matrix::translate((w / 2.0, h / 2.0));
                 m.pre_rotate(turns as f32 * 90.0, None);
                 m.pre_scale((s, s), None);
