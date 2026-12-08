@@ -44,10 +44,37 @@
   // it's found it's looked for again, now and then
   let packager = null;
   let packagerSought = -Infinity;
+  let packagerWait = 1000;
+  // The export of a module with `marker` that's a class with method `name`
+  const classWith = (marker, name) => {
+    for (const id of modulesWith(marker)) {
+      const exports = figmaRequire(id);
+      for (const key of Object.keys(exports ?? {})) {
+        try {
+          if (typeof exports[key]?.prototype?.[name] === "function") return exports[key];
+        } catch {}
+      }
+    }
+    return null;
+  };
+  // Figma exports the packager's class and makes the one it uses when it
+  // first needs it, with a store for each effect's status, as made here
+  const madePackager = () => {
+    const Packager = classWith("_tryS3ArtifactFallback", "ensurePackaged");
+    const Store = Packager && classWith("knownCodeComponentIds(){", "setStatus");
+    try {
+      return Store ? new Packager(new Store()) : null;
+    } catch {
+      return null;
+    }
+  };
+  // Each look reads every module's source, so it's made less often while
+  // it's not found, up to every half a minute
   const effectPackager = () => {
-    if (!packager && performance.now() - packagerSought > 1000) {
+    if (!packager && performance.now() - packagerSought > packagerWait) {
       packagerSought = performance.now();
-      packager = exportWith("_tryS3ArtifactFallback", "ensurePackaged");
+      packager = exportWith("_tryS3ArtifactFallback", "ensurePackaged") ?? madePackager();
+      packagerWait = Math.min(packagerWait * 2, 30000);
     }
     return packager;
   };
