@@ -197,7 +197,8 @@
     const f = message.params.frame;
     const taken = !(hook.wantFull && f.updateMode !== 0);
     if (taken) lastTaken = { revision: String(f.transportRevision ?? "0"), generation: String(f.sceneGeneration ?? "0") };
-    else hook.wantFull = false;
+    // A whole scene, asked for or not, is what's wanted
+    if (!taken || f.updateMode === 0) hook.wantFull = false;
     const last = lastTaken ?? { revision: "0", generation: "0" };
     const result = {
       frameApplied: taken,
@@ -308,7 +309,8 @@
       release(params);
       return true;
     }
-    if (hook.wantFull && f.updateMode !== 0) {
+    if (f.updateMode === 0) hook.wantFull = false;
+    else if (hook.wantFull) {
       hook.wantFull = false;
       f.renderTreeForest = Array.isArray(f.renderTreeForest) ? [UNREADABLE.slice()] : UNREADABLE.slice();
       f.updateMode = 1;
