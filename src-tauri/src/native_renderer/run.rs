@@ -68,6 +68,9 @@ struct Ctx {
     /// The tab whose render tree couldn't be followed, left to Figma's
     /// renderer till its page loads again
     given_up: Mutex<Option<String>>,
+    /// The tab that couldn't share memory, not asked again till it loads
+    /// again
+    unshared: Mutex<Option<String>>,
     /// The size in pixels the render thread was last told to draw at, which
     /// in place of Figma's canvas is the canvas's
     canvas: Mutex<(u32, u32)>,
@@ -773,6 +776,7 @@ fn open(app: &AppHandle) -> Result<(), String> {
         hooked: Mutex::default(),
         framing: Mutex::new(None),
         given_up: Mutex::new(None),
+        unshared: Mutex::new(None),
         canvas: Mutex::new((0, 0)),
         tree: AtomicBool::new(false),
     });
@@ -1042,7 +1046,9 @@ fn sync(ctx: Arc<Ctx>) {
             release_tab(&ctx, &label);
         }
         let shared_here = ctx.shared.lock().unwrap().as_ref().is_some_and(|(tab, _)| *tab == label);
-        if reloaded || !shared_here {
+        let unshared = ctx.unshared.lock().unwrap().as_deref() == Some(label.as_str());
+        if reloaded || (!shared_here && !unshared) {
+            *ctx.unshared.lock().unwrap() = None;
             *ctx.shared.lock().unwrap() = None;
             let to = ctx.clone();
             *ctx.hub.shared.lock().unwrap() = None;
@@ -1056,7 +1062,10 @@ fn sync(ctx: Arc<Ctx>) {
                     *to.hub.shared.lock().unwrap() = Some(shared);
                     *to.shared.lock().unwrap() = Some((label, shared));
                 }
-                None => log::info!("native renderer: the tab can't share memory, so its view is asked for"),
+                None => {
+                    log::info!("native renderer: the tab can't share memory, so its view is asked for");
+                    *to.unshared.lock().unwrap() = Some(label);
+                }
             });
         }
         // Figma's own scene, handed over frame by frame, where the tab was
