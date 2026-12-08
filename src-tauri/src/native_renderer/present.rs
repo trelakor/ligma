@@ -2046,6 +2046,9 @@ impl Screen {
             if size != self.size && size.0 > 0 && size.1 > 0 {
                 if let Err(error) = self.resize(size) {
                     log::warn!("native renderer: {error}");
+                    // Tried again next frame, rather than none presented
+                    // till the size changes again
+                    self.size = (0, 0);
                 }
                 shown = None;
                 look = None;
