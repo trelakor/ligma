@@ -178,6 +178,7 @@
       if (message?.method === "init" && Array.isArray(message.params?.fonts)) {
         hook.fonts = message.params.fonts;
         sendFonts();
+        sendSchema();
       } else if (message?.method === "sendCanvasFrameToRenderWorker" && frame(message.params)) {
         answer(this, message);
         return;
@@ -324,6 +325,48 @@
         .then((body) => fetch(location.origin + hook.pushTo + `font-${encodeURIComponent(family)}`, { method: "POST", body, cache: "no-store", credentials: "omit" }))
         .catch(() => (fontsSent = false));
     }
+  }
+
+  // The render tree's schema in the Figma build running, read out of its
+  // wasm (from the cache, as Figma's loaded it) on a worker of its own, so
+  // Ligma reads frames as this build writes them. Handed over once a tab
+  // starts pushing frames, and again once it pushes to somewhere else
+  let schema = null;
+  let schemaTo = null;
+  function sendSchema() {
+    const url = window.Fig?.fullscreenURLs?.["compiled_wasm.wasm"];
+    if (!schema && typeof url === "string") {
+      schema = new Promise((resolve) => {
+        try {
+          const source = `const find = ${findSchema};
+onmessage = async (event) => {
+  try {
+    const response = await fetch(event.data, { credentials: "omit" });
+    postMessage(response.ok ? find(new Uint8Array(await response.arrayBuffer())) : null);
+  } catch {
+    postMessage(null);
+  }
+};`;
+          const address = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
+          const reader = new Worker(address);
+          const done = (bytes) => {
+            reader.terminate();
+            URL.revokeObjectURL(address);
+            resolve(bytes);
+          };
+          reader.onmessage = (event) => done(event.data instanceof Uint8Array ? event.data : null);
+          reader.onerror = () => done(null);
+          reader.postMessage(url);
+        } catch {
+          resolve(null);
+        }
+      });
+    }
+    if (!schema || !hook.pushTo || schemaTo === hook.pushTo) return;
+    const to = (schemaTo = hook.pushTo);
+    schema
+      .then((bytes) => bytes && fetch(location.origin + to + "schema", { method: "POST", body: bytes, cache: "no-store", credentials: "omit" }))
+      .catch(() => schemaTo === to && (schemaTo = null));
   }
 
   // Each frame as Figma's main thread sends it, in order: a little-endian
@@ -1565,6 +1608,7 @@
     clearTimeout(unasked);
     if (path) {
       sendFonts();
+      sendSchema();
       handBack = setTimeout(() => !hook.replacing && !hook.toWorker && handBackNow(), HAND_BACK);
     } else window.__ligmaNative?.follow?.();
     return true;

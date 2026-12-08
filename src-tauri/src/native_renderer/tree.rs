@@ -624,6 +624,9 @@ impl Tree {
         if header.mode != 0 && self.root.is_none() {
             return Err("a change before the whole scene".into());
         }
+        if header.mode == 0 {
+            self.schema = Schema::current();
+        }
         // What a whole scene's nodes were, to know those sent again the same
         let previous = {
             let _span = super::span::span("keep tree");

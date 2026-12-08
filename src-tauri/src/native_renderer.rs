@@ -144,8 +144,15 @@ pub fn mark(what: impl FnOnce() -> String) {
 }
 
 /// What a Figma tab runs as it starts while the renderer is on, so Ligma can
-/// take over Figma's canvas renderer in it (see page_hook.js)
-pub const PAGE_HOOK_JS: &str = include_str!("native_renderer/page_hook.js");
+/// take over Figma's canvas renderer in it (see page_hook.js), with
+/// `findSchema` (rt_schema.js) in its scope
+pub const PAGE_HOOK_JS: &str = concat!(
+    "(() => {\nconst findSchema = ",
+    include_str!("native_renderer/rt_schema.js"),
+    ";\n",
+    include_str!("native_renderer/page_hook.js"),
+    "\n})();\n"
+);
 
 /// Counts what Figma's own renderer holds in GPU memory, for the stats
 pub const GPU_COUNT_JS: &str = include_str!("native_renderer/gpu_count.js");

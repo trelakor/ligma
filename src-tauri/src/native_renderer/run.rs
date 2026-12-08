@@ -161,6 +161,8 @@ fn start_pushing(webview: &Webview) -> bool {
                     if let Err(error) = super::overlay::add_font(family, &body) {
                         log::warn!("native renderer: Figma's font {family} couldn't be read: {error}");
                     }
+                } else if key == "schema" {
+                    use_schema(&body);
                 } else if key.starts_with('f') {
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| super::render::trace(|| "frames come over HTTP, not shared memory".into()));
@@ -210,6 +212,19 @@ impl Frames {
         let waiting = self.waiting.lock().unwrap();
         let (mut waiting, _) = self.arrived.wait_timeout_while(waiting, timeout, |waiting| waiting.is_empty()).unwrap();
         std::mem::take(&mut *waiting)
+    }
+}
+
+/// The render tree's schema changed since frames were read with the one
+/// before, so the scene starts again from a whole one read with it
+static RESCHEMA: AtomicBool = AtomicBool::new(false);
+
+/// `bytes`, the render tree's schema in the Figma build a tab runs (see
+/// `sendSchema` in page_hook.js)
+fn use_schema(bytes: &[u8]) {
+    if super::rt::Schema::use_live(bytes) == Some(true) {
+        super::mark(|| format!("reading Figma's render tree with its own schema, {} bytes", bytes.len()));
+        RESCHEMA.store(true, Ordering::Relaxed);
     }
 }
 
@@ -293,6 +308,10 @@ fn take_frames(ctx: Arc<Ctx>) {
         if ctx.hub.tree_failures.swap(0, Ordering::Relaxed) > 0 {
             state.next = None;
             resyncs += 1;
+        }
+        if RESCHEMA.swap(false, Ordering::Relaxed) {
+            state.next = None;
+            asked = None;
         }
         if state.next.is_none() {
             // Starts from the first whole scene

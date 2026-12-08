@@ -117,6 +117,8 @@ impl Index {
     }
 }
 
+static LIVE: std::sync::Mutex<Option<(Vec<u8>, &'static Schema)>> = std::sync::Mutex::new(None);
+
 /// A binary Kiwi schema, with its fields bound to this module's types
 pub struct Schema {
     pub defs: Vec<Def>,
@@ -137,6 +139,40 @@ impl Schema {
         static BUNDLED: LazyLock<Schema> =
             LazyLock::new(|| Schema::parse(include_bytes!("render.bkiwi")).expect("the bundled render.bkiwi parses"));
         &BUNDLED
+    }
+
+    /// The schema of the Figma build running, once a tab's handed it over
+    /// (see `use_live`), else the bundled one
+    pub fn current() -> &'static Schema {
+        LIVE.lock().unwrap().as_ref().map_or_else(Schema::bundled, |(_, schema)| *schema)
+    }
+
+    /// Takes `bytes`, the `render.bkiwi` of the Figma build a tab runs, for
+    /// the whole scenes from now on: Figma adds fields between builds, and
+    /// a field the schema doesn't have can't be read past, so a frame with
+    /// one fails. Whether that's another schema than before, None if it
+    /// doesn't parse
+    pub fn use_live(bytes: &[u8]) -> Option<bool> {
+        let mut live = LIVE.lock().unwrap();
+        let had = live.as_ref().map(|(had, _)| &had[..]).unwrap_or(include_bytes!("render.bkiwi"));
+        if had == bytes {
+            return Some(false);
+        }
+        if bytes == include_bytes!("render.bkiwi") {
+            *live = None;
+            return Some(true);
+        }
+        match Schema::parse(bytes) {
+            Ok(schema) => {
+                // Kept for good, as trees hold on to it: one per Figma build
+                *live = Some((bytes.to_vec(), Box::leak(Box::new(schema))));
+                Some(true)
+            }
+            Err(error) => {
+                log::warn!("native renderer: Figma's render tree schema couldn't be read: {error}");
+                None
+            }
+        }
     }
 
     pub fn def(&self, name: &str) -> Option<&Def> {
