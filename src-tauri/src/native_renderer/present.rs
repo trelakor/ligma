@@ -237,6 +237,10 @@ fn key_of(layer: &Layer) -> (usize, i32, i32, u32) {
     (Arc::as_ptr(&layer.tex) as usize, layer.x, layer.y, layer.px.to_bits())
 }
 
+/// Snapshots handed over and not drawn yet kept to show the newest of that
+/// the GPU's drawn, see `handed`
+const HANDED_KEPT: usize = 4;
+
 /// Longest a view waits for what it needs drawn before it's shown with
 /// what there is
 const HOLD_MOST: Duration = Duration::from_millis(50);
@@ -1956,6 +1960,10 @@ impl Screen {
         drawing();
         // The snapshot frames are composed of: the latest the GPU has drawn
         let mut current: Option<Arc<Snapshot>> = None;
+        // Snapshots handed over since, oldest first, till the GPU's drawn
+        // them: while it's behind, each is handed over before the one before
+        // is drawn, so the latest alone would never be shown till it caught up
+        let mut handed: std::collections::VecDeque<Arc<Snapshot>> = std::collections::VecDeque::new();
         // The latest the GPU's drawn of those with nothing out of date
         // where the render thread's view was (see `Hub::clean`)
         let mut current_clean: Option<Arc<Snapshot>> = None;
@@ -1988,8 +1996,15 @@ impl Screen {
                 room = true;
             }
             let latest = hub.snapshot.lock().unwrap().clone();
-            if let Some(latest) = latest.filter(|latest| current.as_ref().is_none_or(|current| (current.serial, current.seq) != (latest.serial, latest.seq)) && latest.drawn()) {
-                current = Some(latest);
+            let same = |a: &Snapshot, b: &Snapshot| (a.serial, a.seq) == (b.serial, b.seq);
+            if let Some(latest) = latest.filter(|latest| current.as_ref().is_none_or(|current| !same(current, latest)) && handed.back().is_none_or(|last| !same(last, latest))) {
+                handed.push_back(latest);
+                if handed.len() > HANDED_KEPT {
+                    handed.pop_front();
+                }
+            }
+            if let Some(newest) = handed.iter().rposition(|snapshot| snapshot.drawn()) {
+                current = handed.drain(..=newest).last();
             }
             let clean = hub.clean.lock().unwrap().clone();
             if let Some(clean) = clean.filter(|clean| current_clean.as_ref().is_none_or(|had| had.serial != clean.serial) && clean.drawn()) {
