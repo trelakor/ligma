@@ -235,7 +235,7 @@ impl Schema {
 fn parse_defs(bytes: &[u8]) -> R<Vec<Def>> {
     let mut rd = Reader::new(bytes);
     let count = rd.uint()? as usize;
-    let mut defs = Vec::with_capacity(count.min(bytes.len()));
+    let mut defs = Vec::with_capacity(reserve::<Def>(count, bytes.len()));
     for _ in 0..count {
         let name = schema_string(&mut rd)?;
         let kind = match rd.byte()? {
@@ -248,7 +248,7 @@ fn parse_defs(bytes: &[u8]) -> R<Vec<Def>> {
         if field_count >= NO as usize {
             return Err(format!("definition {name} has too many fields"));
         }
-        let mut fields = Vec::with_capacity(field_count.min(rd.remaining()));
+        let mut fields = Vec::with_capacity(reserve::<Field>(field_count, rd.remaining()));
         for _ in 0..field_count {
             let field_name = schema_string(&mut rd)?;
             let ty = match rd.int()? {
@@ -288,6 +288,13 @@ fn parse_defs(bytes: &[u8]) -> R<Vec<Def>> {
         }
     }
     Ok(defs)
+}
+
+/// Room to make for an array said to have `n` items with `remaining` bytes
+/// left: at most a byte each, and a MiB in all, so a bad count can't take
+/// much memory before the data runs out
+fn reserve<T>(n: usize, remaining: usize) -> usize {
+    n.min(remaining).min((1 << 20) / std::mem::size_of::<T>().max(1))
 }
 
 fn schema_string(rd: &mut Reader) -> R<Arc<str>> {
@@ -1828,7 +1835,7 @@ impl<'a> Frame<'a> {
             if ty == Type::Byte {
                 return Ok(Value::Bytes(self.rd.take(n)?.to_vec()));
             }
-            let mut v = Vec::with_capacity(n.min(self.rd.remaining()));
+            let mut v = Vec::with_capacity(reserve::<Value>(n, self.rd.remaining()));
             for _ in 0..n {
                 v.push(self.value(ty, false)?);
             }
@@ -1909,7 +1916,7 @@ impl<'a> Frame<'a> {
 
     fn array<T>(&mut self, mut f: impl FnMut(&mut Self) -> R<T>) -> R<Vec<T>> {
         let n = self.rd.uint()? as usize;
-        let mut v = Vec::with_capacity(n.min(self.rd.remaining()));
+        let mut v = Vec::with_capacity(reserve::<T>(n, self.rd.remaining()));
         for _ in 0..n {
             v.push(f(self)?);
         }
@@ -2079,7 +2086,7 @@ impl<'a> Frame<'a> {
 
     fn path_table(&mut self, plan: u32) -> R<()> {
         let n = self.rd.uint()? as usize;
-        self.paths.reserve(n.min(self.rd.remaining()));
+        self.paths.reserve(reserve::<Arc<Path>>(n, self.rd.remaining()));
         for _ in 0..n {
             let at = self.rd.p;
             let (path, has_commands) = self.path(plan)?;
@@ -2590,7 +2597,7 @@ impl<'a> Raw<'a> {
             if ty == Type::Byte {
                 return Ok(Value::Bytes(self.rd.take(n)?.to_vec()));
             }
-            let mut v = Vec::with_capacity(n.min(self.rd.remaining()));
+            let mut v = Vec::with_capacity(reserve::<Value>(n, self.rd.remaining()));
             for _ in 0..n {
                 v.push(self.any(ty, false)?);
             }
