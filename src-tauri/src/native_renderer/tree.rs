@@ -873,7 +873,11 @@ impl Tree {
         let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
         let mut points = 0;
         let mut stack = vec![id];
+        let mut seen = std::collections::HashSet::new();
         while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
             let Some(node) = self.node(id) else { continue };
             *counts.entry(format!("{:?}", node.op)).or_default() += 1;
             for geometry in node.geometry.iter().chain(&node.fill_geometries).chain(&node.stroke_geometries) {
@@ -929,7 +933,7 @@ impl Tree {
         let mut info = none;
         let refs: Vec<u32> = node.refs().collect();
         let below: Vec<Info> = refs.iter().map(|&child| self.info_at(child, depth + 1)).collect();
-        info.count = 1 + below.iter().map(|info| info.count).sum::<u32>();
+        info.count = below.iter().fold(1, |count, info| count.saturating_add(info.count));
         info.cut = below.iter().any(|info| info.cut.is_some()).then_some(depth);
         let own = node.geometry.iter().chain(&node.fill_geometries).chain(&node.stroke_geometries).filter_map(|g| g.path.as_ref()).map(|path| path.points.len() as u32).sum::<u32>();
         info.points = below.iter().fold(own, |points, info| points.saturating_add(info.points));
