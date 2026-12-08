@@ -229,6 +229,8 @@
   const OPENING = 60000;
   let opened = -Infinity;
   let settling = 0;
+  // The walk going on: one starting ends the one before
+  let walk = 0;
   function loading(f) {
     const now = performance.now();
     if (f.updateMode === 0) opened = now;
@@ -237,6 +239,7 @@
     settling = setTimeout(askBounds, SETTLED);
   }
   async function askBounds() {
+    const mine = ++walk;
     const figma = window.figma;
     const view = figma?.viewport?.bounds;
     if (!view || !figma.currentPage) return;
@@ -251,11 +254,13 @@
     // and then a slice short enough not to
     const idle = () => new Promise((resolve) => (window.requestIdleCallback ? requestIdleCallback(resolve, { timeout: 1000 }) : setTimeout(resolve, 50)));
     let deadline = await idle();
+    if (mine !== walk) return;
     let slice = performance.now();
     while (left.length) {
       const room = deadline?.didTimeout === false ? deadline.timeRemaining() > 1 : performance.now() - slice < 2;
       if (!room) {
         deadline = await idle();
+        if (mine !== walk) return;
         slice = performance.now();
       }
       const node = left.pop();
