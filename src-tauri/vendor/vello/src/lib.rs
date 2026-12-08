@@ -953,6 +953,25 @@ pub fn reset_room() {
 #[cfg(feature = "wgpu")]
 const PEAK_KEPT: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// Ligma: set while the view moves, when the most each buffer took is kept
+/// however long ago it was, as the first dense part a pan reached after a
+/// sparse second otherwise ran out of room and was drawn two or three times
+#[cfg(feature = "wgpu")]
+static PEAK_HELD: AtomicBool = AtomicBool::new(false);
+
+/// Ligma: keeps the most each buffer took, see `PEAK_HELD`, or lets it be
+/// forgotten after `PEAK_KEPT` again
+#[cfg(feature = "wgpu")]
+pub fn hold_peak(held: bool) {
+    PEAK_HELD.store(held, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Ligma: whether the most a buffer took, at `at`, is forgotten
+#[cfg(feature = "wgpu")]
+fn forgotten(at: Option<std::time::Instant>) -> bool {
+    at.is_none_or(|at| at.elapsed() > PEAK_KEPT && !PEAK_HELD.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Ligma: sizes the buffers coarse allocates from to what renders take,
 /// with room to spare, and what ran out where this one did
 #[cfg(feature = "wgpu")]
@@ -1024,7 +1043,7 @@ pub fn room_for_whole(one_off: bool) {
         let cap = vello_encoding::most(index);
         let floor = if index == 1 { 1 << 19 } else { 1 << 18 };
         room.fetch_max(size_class(need.saturating_add(need / 4).max(floor)).min(cap), Relaxed);
-        if need >= taken.0 || taken.1.is_none_or(|at| at.elapsed() > PEAK_KEPT) {
+        if need >= taken.0 || forgotten(taken.1) {
             *taken = (need.min(cap), Some(std::time::Instant::now()), taken.2);
         }
     }
@@ -1061,7 +1080,7 @@ fn fit(bump: &BumpAllocators, one_off: bool, had: [u32; 7], least: u32) -> Optio
     let mut too_big = false;
     let mut taken = if one_off { TAKEN_ONE_OFF.lock().unwrap() } else { TAKEN.lock().unwrap() };
     for (index, ((((room, took), have), taken), name)) in room.into_iter().zip(took).zip(had).zip(taken.iter_mut()).zip(names).enumerate() {
-        if took >= taken.0 || taken.1.is_none_or(|at| at.elapsed() > PEAK_KEPT) {
+        if took >= taken.0 || forgotten(taken.1) {
             *taken = (took, Some(std::time::Instant::now()), taken.2);
         }
         if ran(index) {

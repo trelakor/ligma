@@ -2335,6 +2335,9 @@ impl Painter {
         let _span = super::span::span("fill");
         self.check();
         self.govern();
+        // Vello's buffers keep room for the densest part a pan has drawn
+        // till the view's been still a while
+        vello::hold_peak(self.moved.elapsed() < VELLO_STILL);
         // Till the file's first frame comes there's nothing to draw, not
         // even its background, and Figma's own canvas shows meanwhile
         self.tree.as_ref()?;
