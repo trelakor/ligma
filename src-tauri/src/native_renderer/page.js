@@ -824,26 +824,32 @@
       dirty = new Set();
       removed = new Set();
       return run(async () => {
-        const roots = [];
-        for (const id of ids) {
-          const n = findNode(figma, id);
-          if (!n || n.removed || n.type === "PAGE" || !onPage(figma, n)) continue;
-          // An ancestor read again covers it
-          let covered = false;
-          for (let at = n.parent; at && !covered; at = at.parent) covered = ids.has(at.id);
-          if (!covered) roots.push(n);
+        try {
+          const roots = [];
+          for (const id of ids) {
+            const n = findNode(figma, id);
+            if (!n || n.removed || n.type === "PAGE" || !onPage(figma, n)) continue;
+            // An ancestor read again covers it
+            let covered = false;
+            for (let at = n.parent; at && !covered; at = at.parent) covered = ids.has(at.id);
+            if (!covered) roots.push(n);
+          }
+          const updates = [];
+          const clock = { start: performance.now() };
+          for (const n of roots) {
+            // A boolean operation's operand changes the operation
+            let root = n;
+            for (let at = n.parent; at && at.type !== "PAGE"; at = at.parent) if (at.type === "BOOLEAN_OPERATION") root = at;
+            const parent = root.parent;
+            const nodes = await subtree(figma, root, parent.id, [], clock);
+            updates.push({ parent: parent.id, index: parent.children.indexOf(root), nodes });
+          }
+          return { updates, removed: gone };
+        } catch (error) {
+          // What changed is let go of by now, so the page is read again
+          resync = true;
+          throw error;
         }
-        const updates = [];
-        const clock = { start: performance.now() };
-        for (const n of roots) {
-          // A boolean operation's operand changes the operation
-          let root = n;
-          for (let at = n.parent; at && at.type !== "PAGE"; at = at.parent) if (at.type === "BOOLEAN_OPERATION") root = at;
-          const parent = root.parent;
-          const nodes = await subtree(figma, root, parent.id, [], clock);
-          updates.push({ parent: parent.id, index: parent.children.indexOf(root), nodes });
-        }
-        return { updates, removed: gone };
       });
     },
 
