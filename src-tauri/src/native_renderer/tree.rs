@@ -472,7 +472,9 @@ fn own_hash(node: &Node) -> (u64, u64) {
         "{op:?}{paint_size:?}{stroke_mode:?}{bg_blur_expansion_for_frame_fill:?}{is_created_from_brush:?}{blend_mode:?}{opacity:?}{mask_op:?}{color:?}{radius:?}{ext:?}{extra:?}"
     );
     // Paths and glyphs by their bits, as written out as text they took
-    // over a second of a big file's whole scene
+    // over a second of a big file's whole scene. How many of each kind
+    // first, so a fill moved to the strokes changes the hash
+    (geometry.is_some(), fill_geometries.len(), stroke_geometries.len()).hash(&mut hasher);
     for geometry in geometry.iter().chain(fill_geometries).chain(stroke_geometries) {
         let rt::Geometry { path, paints, glyph_batch, glyph_metadata, extra } = geometry;
         path.as_deref().map(path_hash).hash(&mut hasher);
