@@ -669,7 +669,10 @@ pub fn start(app: &AppHandle) {
 }
 
 pub fn stop(app: &AppHandle) {
-    if let Some(ctx) = CTX.lock().unwrap().take() {
+    // Taken with the lock let go at once, as giving tabs back waits on the
+    // main thread, which may be waiting on the lock
+    let taken = CTX.lock().unwrap().take();
+    if let Some(ctx) = taken {
         for webview in std::mem::take(&mut *ctx.replaced.lock().unwrap()) {
             give_back(&webview);
         }
