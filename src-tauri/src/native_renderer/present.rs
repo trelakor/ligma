@@ -2277,7 +2277,7 @@ impl Screen {
             }
             complete = Some(kept_of(&source, &pieces));
         }
-        drop((current, current_clean, complete));
+        drop((current, current_clean, complete, handed, left));
         let _ = self.context.flush_submit_and_sync_cpu();
         drop(self);
         done();
