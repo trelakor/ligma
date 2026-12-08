@@ -756,19 +756,24 @@ impl Scene {
         slot
     }
 
+    /// Removes node `id`, noting the unit and parent it leaves
+    fn take_out(&mut self, id: &str, touched: &mut HashSet<usize>, changed: &mut Changed) {
+        if let Some(&slot) = self.by_id.get(id) {
+            touched.insert(self.unit_of(slot));
+            if let Some(parent) = self.node(slot).and_then(|node| node.parent).and_then(|parent| self.node(parent)) {
+                changed.parents.insert(parent.id.clone());
+            }
+        }
+        self.remove(id);
+    }
+
     /// Applies `changes`. Returns the units whose drawing changed, before
     /// and after, and what changed in them (see `Changed`)
     pub fn apply(&mut self, changes: Prepared) -> (HashSet<usize>, Changed) {
         let mut touched = HashSet::new();
         let mut changed = Changed::default();
         for id in &changes.removed {
-            if let Some(&slot) = self.by_id.get(id) {
-                touched.insert(self.unit_of(slot));
-                if let Some(parent) = self.node(slot).and_then(|node| node.parent).and_then(|parent| self.node(parent)) {
-                    changed.parents.insert(parent.id.clone());
-                }
-            }
-            self.remove(id);
+            self.take_out(id, &mut touched, &mut changed);
         }
         let page = self.page.clone();
         for (parent, place, nodes) in changes.updates {
@@ -781,6 +786,13 @@ impl Scene {
             changed.roots.insert(root_id.clone());
             changed.parents.insert(parent.clone());
             self.remove(&root_id);
+            // A node moved in from elsewhere, as into a group just made, is
+            // only sent where it's gone to
+            for node in nodes.iter().skip(1) {
+                if self.by_id.contains_key(&node.id) {
+                    self.take_out(&node.id, &mut touched, &mut changed);
+                }
+            }
             if parent != page && parent != EXTERNAL && !self.by_id.contains_key(&parent) {
                 continue;
             }
