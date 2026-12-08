@@ -159,7 +159,8 @@ impl Gpu {
                     - wgpu::BufferUsages::MAP_READ
                     - wgpu::BufferUsages::MAP_WRITE
                     | wgpu::BufferUsages::COPY_DST;
-                let buffer = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: size.div_ceil(4) * 4, usage, mapped_at_creation: false });
+                let size = size.checked_next_multiple_of(4).ok_or("a buffer too big")?;
+                let buffer = self.device.create_buffer(&wgpu::BufferDescriptor { label: None, size, usage, mapped_at_creation: false });
                 Ok(self.add(Res::Buffer(buffer)).into())
             }
             "createTexture" => {
@@ -242,6 +243,10 @@ impl Gpu {
             }
             "createPipelineLayout" => {
                 let layouts = args["bindGroupLayouts"].as_array().cloned().unwrap_or_default();
+                // More than wgpu holds panics rather than failing
+                if layouts.len() > self.device.limits().max_bind_groups as usize {
+                    return fail("too many bind group layouts");
+                }
                 let layouts: Vec<Option<&wgpu::BindGroupLayout>> = layouts.iter().map(|layout| self.layout(layout).map(Some)).collect::<Result<_, _>>()?;
                 let layout = self.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &layouts, immediate_size: 0 });
                 Ok(self.add(Res::PipelineLayout(layout)).into())
@@ -399,6 +404,9 @@ impl Gpu {
                 Ok((num(&buffer["arrayStride"]).unwrap_or(0.0) as u64, step, attributes))
             })
             .collect::<Result<_, Fail>>()?;
+        if buffers.len() > self.device.limits().max_vertex_buffers as usize {
+            return fail("too many vertex buffers");
+        }
         let buffer_layouts: Vec<Option<wgpu::VertexBufferLayout>> =
             buffers.iter().map(|(stride, step, attributes)| Some(wgpu::VertexBufferLayout { array_stride: *stride, step_mode: *step, attributes })).collect();
         let vertex_constants = constants(&vertex["constants"]);
@@ -607,25 +615,17 @@ impl Gpu {
                         }
                         "setVertexBuffer" => {
                             let buffer = self.buffer(&at(2))?;
-                            let offset = int(3) as u64;
-                            let slice = match num(&at(4)) {
-                                Some(size) => buffer.slice(offset..offset + size as u64),
-                                None => buffer.slice(offset..),
-                            };
+                            let slice = slice(buffer, int(3) as u64, num(&at(4)))?;
                             pass.set_vertex_buffer(int(1) as u32, slice);
                         }
                         "setIndexBuffer" => {
                             let buffer = self.buffer(&at(1))?;
                             let index = if at(2).as_str() == Some("uint32") { wgpu::IndexFormat::Uint32 } else { wgpu::IndexFormat::Uint16 };
-                            let offset = int(3) as u64;
-                            let slice = match num(&at(4)) {
-                                Some(size) => buffer.slice(offset..offset + size as u64),
-                                None => buffer.slice(offset..),
-                            };
+                            let slice = slice(buffer, int(3) as u64, num(&at(4)))?.ok_or("an empty index buffer")?;
                             pass.set_index_buffer(slice, index);
                         }
-                        "draw" => pass.draw(int(3) as u32..int(3) as u32 + int(1) as u32, int(4) as u32..int(4) as u32 + int(2) as u32),
-                        "drawIndexed" => pass.draw_indexed(int(3) as u32..int(3) as u32 + int(1) as u32, int(4) as i32, int(5) as u32..int(5) as u32 + int(2) as u32),
+                        "draw" => pass.draw(span(int(3), int(1))?, span(int(4), int(2))?),
+                        "drawIndexed" => pass.draw_indexed(span(int(3), int(1))?, int(4) as i32, span(int(5), int(2))?),
                         "setViewport" => pass.set_viewport(int(1) as f32, int(2) as f32, int(3) as f32, int(4) as f32, int(5) as f32, int(6) as f32),
                         "setScissorRect" => pass.set_scissor_rect(int(1) as u32, int(2) as u32, int(3) as u32, int(4) as u32),
                         "setBlendConstant" => {
@@ -710,6 +710,27 @@ impl Gpu {
 
 fn num(value: &Json) -> Option<f64> {
     value.as_f64()
+}
+
+/// `buffer` from `offset`, `size` bytes or to its end, checked first as wgpu
+/// panics on a slice out of range, and with `panic = "abort"` that's the
+/// app. None if it's empty, which wgpu panics on too
+fn slice(buffer: &wgpu::Buffer, offset: u64, size: Option<f64>) -> Result<Option<wgpu::BufferSlice<'_>>, Fail> {
+    let whole = buffer.size();
+    let end = match size {
+        Some(size) => offset.checked_add(size as u64),
+        None => Some(whole),
+    };
+    match end {
+        Some(end) if offset <= end && end <= whole => Ok((end > offset).then(|| buffer.slice(offset..end))),
+        _ => fail(format!("a buffer slice out of range for its {whole} bytes")),
+    }
+}
+
+/// `count` from `first`, failing rather than overflowing
+fn span(first: f64, count: f64) -> Result<std::ops::Range<u32>, Fail> {
+    let first = first as u32;
+    first.checked_add(count as u32).map(|end| first..end).ok_or_else(|| "a draw out of range".into())
 }
 
 fn extent(value: &Json) -> wgpu::Extent3d {
