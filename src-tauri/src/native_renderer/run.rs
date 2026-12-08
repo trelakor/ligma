@@ -518,8 +518,8 @@ fn replay_frames(ctx: Arc<Ctx>, replay: super::replay::Replay) {
 fn stop_framing(ctx: &Ctx, reloaded: bool) {
     let framing = ctx.framing.lock().unwrap().take();
     if let Some((label, _)) = framing {
-        let active = crate::tabs::active_file(&ctx.app).map(|file| file.webview.label().to_string());
-        let hidden = !reloaded && active.as_ref().is_some_and(|active| *active != label) && !crate::tabs::in_split(&ctx.app, &label);
+        let active = crate::tabs::active_file_in(&ctx.app, crate::tabs::MAIN).map(|file| file.webview.label().to_string());
+        let hidden = !reloaded && active.as_ref().is_some_and(|active| *active != label) && !shown(ctx, &label);
         let drawn = ctx.replaced.lock().unwrap().iter().any(|replaced| replaced.label() == label);
         if hidden && drawn && ctx.tree.load(Ordering::Relaxed) {
             let gone = {
@@ -568,9 +568,10 @@ fn release_tab(ctx: &Ctx, label: &str) {
     }
 }
 
-/// Whether tab `label` is the one shown, or one of a split
+/// Whether tab `label` is shown: the one drawn, the main window's, one of a
+/// split, or the one shown in another window, which Ligma doesn't draw in
 fn shown(ctx: &Ctx, label: &str) -> bool {
-    crate::tabs::active_file(&ctx.app).is_some_and(|file| file.webview.label() == label) || crate::tabs::in_split(&ctx.app, label)
+    crate::tabs::is_active_tab(&ctx.app, label) || crate::tabs::in_split(&ctx.app, label)
 }
 
 /// Has tab `webview`, left hidden, draw nothing till it's shown and drawn
@@ -1003,7 +1004,7 @@ fn sync(ctx: Arc<Ctx>) {
     let mut mirrored: Option<(String, String)> = None;
     let mut autoran = false;
     while !ctx.stop.load(Ordering::Relaxed) {
-        let Some(file) = crate::tabs::active_file(&ctx.app).filter(|file| file.editor == "design") else {
+        let Some(file) = crate::tabs::active_file_in(&ctx.app, crate::tabs::MAIN).filter(|file| file.editor == "design") else {
             set_status("Open a Figma Design file");
             *ctx.webview.lock().unwrap() = None;
             mirrored = None;
@@ -1565,7 +1566,7 @@ pub fn tab_shown() {
 /// The tab shown and where it is in the window, for the layer drawn under
 /// it, shown only while it's the tab drawn
 fn place(ctx: &Ctx) {
-    let shown = crate::tabs::active_file(&ctx.app).filter(|file| file.editor == "design").map(|file| file.webview);
+    let shown = crate::tabs::active_file_in(&ctx.app, crate::tabs::MAIN).filter(|file| file.editor == "design").map(|file| file.webview);
     let origin = shown.and_then(|webview| Some((webview.label().to_string(), webview.position().ok().map(|at| (at.x, at.y))?)));
     let mut current = ctx.hub.origin.lock().unwrap();
     if *current != origin {

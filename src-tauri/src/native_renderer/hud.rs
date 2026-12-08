@@ -129,7 +129,7 @@ fn run(app: AppHandle) {
             continue;
         }
         ticked = Some(Instant::now());
-        tab = crate::tabs::active_file(&app).filter(|file| file.editor == "design").map(|file| file.webview);
+        tab = crate::tabs::active_file_in(&app, crate::tabs::MAIN).filter(|file| file.editor == "design").map(|file| file.webview);
         let ligma = super::ON.load(Ordering::Relaxed) && tab.as_ref().is_some_and(|tab| super::run::draws(tab.label()));
         let active = usize::from(!ligma);
         let sample = memory.as_ref().map(GpuMemory::sample);

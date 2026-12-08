@@ -1393,6 +1393,14 @@ pub fn in_split(app: &AppHandle, webview_label: &str) -> bool {
     split_tabs(app).into_iter().any(|id| label(id) == webview_label)
 }
 
+/// Whether the tab whose webview is `webview_label` is its window's active
+/// tab, in whichever window
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_active_tab(app: &AppHandle, webview_label: &str) -> bool {
+    let state = app.state::<Tabs>().inner().0.lock().unwrap();
+    state.tabs.iter().any(|tab| label(tab.id) == webview_label && state.is_active(tab))
+}
+
 /// The other tab of the split view tab `id` is in, if any
 pub fn split_partner(app: &AppHandle, id: u32) -> Option<u32> {
     let state = app.state::<Tabs>().inner().0.lock().unwrap();
@@ -2501,9 +2509,20 @@ pub struct ActiveFile {
 /// The focused window's active tab's file, if it shows a Figma file and
 /// can run JavaScript (not still resuming)
 pub fn active_file(app: &AppHandle) -> Option<ActiveFile> {
+    active_file_where(app, None)
+}
+
+/// As `active_file`, for window `window`'s active tab
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn active_file_in(app: &AppHandle, window: &str) -> Option<ActiveFile> {
+    active_file_where(app, Some(window))
+}
+
+fn active_file_where(app: &AppHandle, window: Option<&str>) -> Option<ActiveFile> {
     let (id, name, view, key, editor) = {
         let state = app.state::<Tabs>().inner().0.lock().unwrap();
-        let tab = state.tabs.iter().find(|tab| tab.id == state.active() && !tab.suspended)?;
+        let active = window.map_or_else(|| state.active(), |window| state.active_in(window));
+        let tab = state.tabs.iter().find(|tab| tab.id == active && !tab.suspended)?;
         let key = tab.file_key.clone()?;
         let mut name = tab.title.as_str();
         // "Presenter · <name>" and "Audience · <name>" in Slides
