@@ -109,7 +109,15 @@ pub fn done() {
 impl Drop for Tex {
     fn drop(&mut self) {
         let resource = unsafe { std::mem::ManuallyDrop::take(&mut self.resource) };
-        GRAVES.lock().unwrap().0.push(resource);
+        let mut graves = GRAVES.lock().unwrap();
+        // With neither thread running, both waited for their GPU work, and
+        // none's left to free it later
+        if DRAWING.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            drop(graves);
+            drop(resource);
+        } else {
+            graves.0.push(resource);
+        }
     }
 }
 
