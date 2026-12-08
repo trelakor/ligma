@@ -3099,7 +3099,11 @@ impl Painter {
         // Once it's still, only exact tiles will do, as one drawn while it
         // zoomed can be of the same level
         let ready = |tiles: &HashMap<TileKey, Tile>, key: &TileKey| tiles.get(key).is_some_and(|tile| !tile.stale && (zooming || tile.exact || Some(key.px) == furthest));
-        let missing: Vec<TileKey> = here.iter().copied().filter(|key| !ready(&self.tiles, key)).collect();
+        // Where there's no tile at all first, nearest the middle first, then
+        // those out of date or drawn roughly, which frames show meanwhile, so
+        // the edge a pan uncovers isn't left blank behind them
+        let (mut missing, stale): (Vec<TileKey>, Vec<TileKey>) = here.iter().copied().filter(|key| !ready(&self.tiles, key)).partition(|key| !self.tiles.contains_key(key));
+        missing.extend(stale);
         // Drawn from the fraction of a pixel the view is at, it's sharper
         // than tiles moved there
         let between = self.phase != (0.0, 0.0) && self.whole.as_ref().is_some_and(|whole| whole.at == (ox, oy, px.to_bits()) && whole.layer.phase == self.phase);
