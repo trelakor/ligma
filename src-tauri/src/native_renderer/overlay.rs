@@ -411,10 +411,16 @@ impl Decoder {
                 shade(canvas, &Path::rect(rect(v.get("rectangle")), None), v);
                 true
             }
-            "RENDER_SHADED_REGIONS" | "RENDER_SHADING_NETWORK" => {
+            "RENDER_SHADED_REGIONS" => {
                 canvas.concat(&affine(v.get("transform")));
-                let path = network(v.get("network").or(v.get("vectorNetwork")), true);
-                shade(canvas, &path, v);
+                // Only the network's regions it lists
+                let only: Option<Vec<usize>> = v.get("regions").map(|r| r.items().iter().filter_map(|i| i.num()).map(|i| i as usize).collect());
+                shade(canvas, &network_of(v.get("network"), true, only.as_deref()), v);
+                true
+            }
+            "RENDER_SHADING_NETWORK" => {
+                canvas.concat(&affine(v.get("transform")));
+                shade(canvas, &network(v.get("vectorNetwork").or(v.get("network")), true), v);
                 true
             }
             "RENDER_TLF_CANVAS_HIGHLIGHT_BOX" | "RENDER_CANVAS_GRID_CHILD_HOVER_BOX" => {
@@ -535,6 +541,12 @@ fn polygon(points: Option<&Value>, close: bool) -> Path {
 /// A vector network as a path: its regions' loops, closed, or for one
 /// without regions, or to stroke, its segments in runs
 fn network(v: Option<&Value>, filled: bool) -> Path {
+    network_of(v, filled, None)
+}
+
+/// A vector network as a path, with only the regions of indices `only`
+/// when it's given
+fn network_of(v: Option<&Value>, filled: bool, only: Option<&[usize]>) -> Path {
     let mut path = PathBuilder::new();
     let Some(v) = v else { return path.detach() };
     let vertices: Vec<Point> = v.get("vertices").map(Value::items).unwrap_or_default().iter().map(|vertex| fields(vertex).first().map(|p| xy(p).into()).unwrap_or_default()).collect();
@@ -566,8 +578,11 @@ fn network(v: Option<&Value>, filled: bool) -> Path {
         }
     };
     let regions = v.get("regions").map(Value::items).unwrap_or_default();
-    if !regions.is_empty() {
-        for region in regions {
+    if !regions.is_empty() || only.is_some() {
+        for (i, region) in regions.iter().enumerate() {
+            if only.is_some_and(|only| !only.contains(&i)) {
+                continue;
+            }
             if region.get("windingRule").and_then(Value::num) == Some(1.0) {
                 path.set_fill_type(PathFillType::EvenOdd);
             }
