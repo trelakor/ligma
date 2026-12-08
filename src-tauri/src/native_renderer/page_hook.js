@@ -1556,7 +1556,13 @@ onmessage = async (event) => {
       return;
     }
     // Not mid export, which a restart would send down Figma's slower path,
-    // nor while it starts. Given up on after a minute, as when it's failed
+    // nor while it starts. Given up on after a minute, as when it's failed.
+    // Nor while the view's moved by hand lately, as Figma sends the whole
+    // scene again after, which holds up its frames
+    if (performance.now() - pageLog.last < 1000) {
+      freshening = setTimeout(freshWorker, 1000);
+      return;
+    }
     if (manager._currentState !== "started") {
       if (++tries < 60) freshening = setTimeout(freshWorker, 1000);
       return;
