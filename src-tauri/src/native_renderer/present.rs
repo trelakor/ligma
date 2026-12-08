@@ -2152,11 +2152,14 @@ impl Screen {
             // standing still reads as frozen. Not what's out of date there,
             // which would hold the view each time a pan comes to something
             // that changed: the canvas shows there till it's drawn again.
-            // Something of it, as nothing at all would hide Figma's own
-            // canvas before the first frame's drawn
+            // Something of it before the tab's first frame, as nothing at
+            // all would hide Figma's own canvas till it's drawn. Once one's
+            // shown, nothing drawn where the view's gone, as when it's moved
+            // far in a moment, waits no longer than the rest
+            let first = self.covered.as_ref().is_none_or(|covered| covered.tab != snapshot.tab);
             if hole.is_some() && (undrawn || pieces.is_empty()) && !whole_here {
                 let waited = held.get_or_insert_with(Instant::now).elapsed();
-                if waited < HOLD_MOST || pieces.is_empty() {
+                if waited < HOLD_MOST || (pieces.is_empty() && first) {
                     // The last frame's snapshot meanwhile, moved with the
                     // view, where it has all of it
                     let kept = before.as_ref().filter(|_| !again).and_then(|before| {
