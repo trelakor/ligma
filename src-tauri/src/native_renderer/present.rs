@@ -1794,6 +1794,12 @@ fn predicting() -> bool {
     *ON.get_or_init(|| std::env::var("LIGMA_NATIVE_PREDICT").is_ok_and(|value| value == "1"))
 }
 
+impl Drop for Screen {
+    fn drop(&mut self) {
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.waitable) };
+    }
+}
+
 impl Screen {
     /// Another tab's drawn: its frames are timed from now, by its own
     /// numbers, as each tab counts its frames from its own start
