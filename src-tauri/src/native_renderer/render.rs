@@ -4318,23 +4318,29 @@ impl Painter {
         let mut older = None;
         let old = match self.whole.as_mut() {
             Some(whole) => {
-                if !whole.stale && whole.patch.is_empty() {
-                    older = Some(self.last_whole.replace(whole.layer.clone()));
-                }
+                let old = std::mem::replace(&mut whole.layer, layer);
+                // Kept as the last whole view, it's retired once that lets
+                // go of it, not now as well
+                let old = if !whole.stale && whole.patch.is_empty() {
+                    older = self.last_whole.replace(old);
+                    None
+                } else {
+                    Some(old)
+                };
                 whole.fence = fence;
                 whole.serial = serial;
                 whole.at = at;
                 whole.stale = false;
                 whole.patch.clear();
                 (whole.rough, whole.vello, whole.seq, whole.patched) = (rough, vello, seq, false);
-                Some(std::mem::replace(&mut whole.layer, layer))
+                old
             }
             None => {
                 self.whole = Some(Whole { layer, at, stale: false, patch: Vec::new(), fence, serial, rough, vello, seq, patched: false });
                 None
             }
         };
-        if let Some(Some(older)) = older {
+        if let Some(older) = older {
             self.retire(older.tex);
         }
         if let Some(old) = old {
