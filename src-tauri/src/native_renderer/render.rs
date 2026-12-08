@@ -5210,6 +5210,7 @@ impl Painter {
         self.versions.clear();
         self.image_units.clear();
         self.vello_uses.clear();
+        self.vello_cant.clear();
     }
 
     fn clear_tiles(&mut self) {
@@ -5469,6 +5470,7 @@ impl Painter {
                 self.thumbs.clear();
                 self.clear_rasters();
                 self.clear_tiles();
+                self.vello_cant.clear();
                 self.kit.forget_patterns(None);
                 self.rebuild_units();
                 stats().lock().unwrap().nodes = 0;
@@ -6849,6 +6851,8 @@ impl Painter {
         }
         let areas = &areas[..];
         self.edits += 1;
+        // What Vello couldn't draw there may have changed, so it tries again
+        self.vello_cant.retain(|key| !areas.iter().any(|area| Rect::intersects2(&key.area(), area)));
         // Where in each tile, as far as background blurs over it reach
         let hits = |key: TileKey| {
             let reach = self.margin(key) as f32 / key.px();
