@@ -1606,6 +1606,9 @@ fn fetch(ctx: Arc<Ctx>, requests: Arc<super::render::Requests>) {
             continue;
         };
         let Some(webview) = current(&ctx) else {
+            // Asked for again once there's a tab to ask, not at once
+            sleep(100);
+            let _ = ctx.messages.send(Msg::Skipped(key));
             continue;
         };
         // Figma can take a while to render a node, the first time a custom
