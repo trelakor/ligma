@@ -624,9 +624,13 @@ impl<'a> Encoder<'a> {
         }
         // Drop shadows of a plain box are drawn as blurred rounded
         // rectangles, which is much cheaper than filtering a layer, unless
-        // they're wider than Skia blurs those
+        // they're wider than Skia blurs those. Only while nothing it draws
+        // reaches past the box: strokes outside it or children unclipped
         let device = self.device_scale();
+        let past = || ((node.stroke_align != StrokeAlign::Inside || node.fill_geometry.is_empty()) && !node.stroke_geometry.is_empty() && node.visible_strokes().next().is_some())
+            || (!node.clip && !node.children.is_empty());
         let box_shadows = node.is_solid_box()
+            && !past()
             && node.effects.iter().all(|effect| effect.kind == "DROP_SHADOW" && tent_sigma(effect.radius) * device <= MAX_SIGMA);
         let progressive = node.layer_blur().filter(|effect| effect.progressive());
         let filter = if box_shadows { None } else { self.filter(node, progressive.is_none()) };
