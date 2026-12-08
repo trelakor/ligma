@@ -248,6 +248,9 @@ pub(super) struct Info {
     approximate: Option<&'static str>,
     /// Has an image or video fill, or may
     images: bool,
+    /// The depth it was worked out from, when what's under it went past
+    /// `DEPTH` there: it's only kept for asking from as deep or deeper
+    cut: Option<u8>,
 }
 
 /// A unit tiles are drawn from: node `id` drawn with `at`, inside `clips`
@@ -900,15 +903,15 @@ impl Tree {
     }
 
     fn info_at(&self, id: u32, depth: u8) -> Info {
-        if let Some(info) = self.info.read().unwrap().get(&id) {
+        if let Some(info) = self.info.read().unwrap().get(&id).filter(|info| info.cut.is_none_or(|at| depth >= at)) {
             return *info;
         }
-        let none = Info { bounds: None, count: 1, points: 0, blends: false, custom: false, approximate: None, images: false };
+        let none = Info { bounds: None, count: 1, points: 0, blends: false, custom: false, approximate: None, images: false, cut: None };
         let Some(node) = self.forest.get(id).cloned() else {
             return none;
         };
         if depth > DEPTH {
-            return none;
+            return Info { cut: Some(depth), ..none };
         }
         let of = |id: Option<u32>| id.map(|id| self.info_at(id, depth + 1));
         let union = |a: Option<Rect>, b: Option<Rect>| match (a, b) {
@@ -927,6 +930,7 @@ impl Tree {
         let refs: Vec<u32> = node.refs().collect();
         let below: Vec<Info> = refs.iter().map(|&child| self.info_at(child, depth + 1)).collect();
         info.count = 1 + below.iter().map(|info| info.count).sum::<u32>();
+        info.cut = below.iter().any(|info| info.cut.is_some()).then_some(depth);
         let own = node.geometry.iter().chain(&node.fill_geometries).chain(&node.stroke_geometries).filter_map(|g| g.path.as_ref()).map(|path| path.points.len() as u32).sum::<u32>();
         info.points = below.iter().fold(own, |points, info| points.saturating_add(info.points));
         info.custom = below.iter().any(|info| info.custom);
