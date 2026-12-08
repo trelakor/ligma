@@ -6,7 +6,7 @@
 //!
 //! Self-contained, so it can be tried on its own
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -15,6 +15,10 @@ use rquickjs::{Context, Ctx, Exception, Function, Runtime, TypedArray, Value};
 use serde_json::Value as Json;
 
 const SHIM: &str = include_str!("effect_host.js");
+
+/// How long a file's effect code may run at once before it's stopped, long
+/// enough for a first run that compiles its shaders
+const PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Ligma's GPU objects for effects, by id
 enum Res {
@@ -997,6 +1001,9 @@ pub struct Host {
     runtime: Runtime,
     context: Context,
     gpu: Rc<RefCell<Gpu>>,
+    /// When the code running now is stopped, as a loop in it would otherwise
+    /// hold the effects' thread forever
+    deadline: Rc<Cell<Option<std::time::Instant>>>,
 }
 
 impl Host {
@@ -1037,6 +1044,9 @@ impl Host {
         let runtime = Runtime::new().map_err(|error| error.to_string())?;
         runtime.set_memory_limit(512 << 20);
         runtime.set_max_stack_size(4 << 20);
+        let deadline: Rc<Cell<Option<std::time::Instant>>> = Rc::default();
+        let due = deadline.clone();
+        runtime.set_interrupt_handler(Some(Box::new(move || due.get().is_some_and(|due| std::time::Instant::now() >= due))));
         let context = Context::full(&runtime).map_err(|error| error.to_string())?;
         let shared = gpu.clone();
         context.with(|ctx| -> Result<(), String> {
@@ -1061,7 +1071,7 @@ impl Host {
             shim.map_err(|_| describe(&ctx))?;
             Ok(())
         })?;
-        Ok(Self { _adapters: adapters, runtime, context, gpu })
+        Ok(Self { _adapters: adapters, runtime, context, gpu, deadline })
     }
 
     /// Whether effect `id`'s code is loaded
@@ -1074,10 +1084,19 @@ impl Host {
 
     /// Loads effect `id` from its bundled `code`
     pub fn load(&mut self, id: &str, code: &str) -> Result<(), String> {
-        self.context.with(|ctx| {
+        self.deadline.set(Some(std::time::Instant::now() + PATIENCE));
+        let loaded = self.context.with(|ctx| {
             let load: Function = ctx.globals().get("__load").map_err(|error| error.to_string())?;
             load.call::<_, ()>((id, code)).map_err(|_| describe(&ctx))
-        })
+        });
+        self.timed_out(loaded)
+    }
+
+    /// `result`, saying so if it failed for taking too long, and with no
+    /// deadline from here
+    fn timed_out<T>(&self, result: Result<T, String>) -> Result<T, String> {
+        let late = self.deadline.take().is_some_and(|due| std::time::Instant::now() >= due);
+        result.map_err(|error| if late { format!("an effect ran over {}s", PATIENCE.as_secs()) } else { error })
     }
 
     /// Runs node `node`'s `chain` of effects, `(id, params as JSON)`, over
@@ -1123,6 +1142,7 @@ impl Host {
         };
         self.gpu.borrow_mut().owner = Some(node.to_string());
         let chain_json: Vec<Json> = chain.iter().map(|(id, params)| serde_json::json!([id, serde_json::from_str::<Json>(params).unwrap_or(Json::Null)])).collect();
+        self.deadline.set(Some(std::time::Instant::now() + PATIENCE));
         let ran = self.context.with(|ctx| -> Result<(), String> {
             let run: Function = ctx.globals().get("__run").map_err(|error| error.to_string())?;
             let chain = ctx.json_parse(serde_json::to_string(&chain_json).unwrap()).map_err(|error| error.to_string())?;
@@ -1151,6 +1171,7 @@ impl Host {
                 }
             })
         });
+        let finished = self.timed_out(finished);
         let js = began.elapsed();
         // What it ran with is kept no longer than the run: its output is
         // kept instead, and it runs again from setup if it has to
