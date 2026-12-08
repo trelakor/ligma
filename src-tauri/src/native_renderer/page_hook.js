@@ -1174,7 +1174,9 @@ onmessage = async (event) => {
           return source.replace(
             /\bloadAllImagesUnder\(([^)]*)\)\{/,
             (all, params) =>
-              `__ligmaImagesUnder(e,t,r){const n=r??${documents}?.getMutableActiveDocument();return n&&${bindings}?.findImagesUnder(n,e,t)||[]}` +
+              // Named so as not to hide the module's own names, which the
+              // two found above are
+              `__ligmaImagesUnder(__ligmaRoot,__ligmaKinds,__ligmaDoc){const __ligmaAt=__ligmaDoc??${documents}?.getMutableActiveDocument();return __ligmaAt&&${bindings}?.findImagesUnder(__ligmaAt,__ligmaRoot,__ligmaKinds)||[]}` +
               `loadAllImagesUnder(...a){const p=this.__ligmaLoadAllImagesUnder(...a),h=window.__ligmaHook;return h?.imagesNeeded?p.then(r=>h.imagesNeeded(()=>this.__ligmaImagesUnder(a[0],a[1],a[4]),a[2]).then(()=>r,()=>r)):p}` +
               `__ligmaLoadAllImagesUnder(${params}){`,
           );
