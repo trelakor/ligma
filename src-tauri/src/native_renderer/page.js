@@ -291,6 +291,8 @@
     if (hex(await crypto.subtle.digest("SHA-1", buffer)) !== hash) throw new Error("not the image");
     return new Uint8Array(buffer);
   };
+  // How long an image is waited on from the cache before Figma's asked too
+  const CACHE_FIRST_MS = 250;
   // An image fill's original bytes, from whichever comes first, or PUSHED
   const imageBytes = async (figma, hash, key) => {
     // Figma downloads images a few at a time, those its render worker asks
@@ -317,12 +319,21 @@
       if (!image) throw new Error("no image");
       return image.getBytesAsync();
     };
+    // The cache first, a moment: reading through the plugin API holds up
+    // Figma's main thread, and its frames, a few hundred ms an image
+    const cached = fromCache(hash, gaveUp, key);
+    cached.catch(() => {});
+    const soon = await Promise.race([cached.then((bytes) => ({ bytes }), () => null), new Promise((resolve) => setTimeout(resolve, CACHE_FIRST_MS, null))]);
+    if (soon) {
+      stop();
+      return soon.bytes;
+    }
     const figmaFirst = fromFigma().catch((error) => {
       setTimeout(stop, 2000);
       throw error;
     });
     try {
-      return await Promise.any([fromCache(hash, gaveUp, key), figmaFirst]);
+      return await Promise.any([cached, figmaFirst]);
     } catch (error) {
       throw error.errors?.[1] ?? error;
     } finally {
