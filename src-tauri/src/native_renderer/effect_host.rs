@@ -365,8 +365,12 @@ impl Gpu {
             }
             "popErrorScope" => {
                 let from = self.scopes.pop().unwrap_or(0);
-                let errors = self.errors.lock().unwrap();
-                Ok(errors.get(from).cloned().map(Json::String).unwrap_or(Json::Null))
+                // What a scope catches is the effect's to handle, so isn't
+                // left to fail the run
+                let mut errors = self.errors.lock().unwrap();
+                let first = errors.get(from).cloned();
+                errors.truncate(from);
+                Ok(first.map(Json::String).unwrap_or(Json::Null))
             }
             _ => fail(format!("{op} isn't supported")),
         }
@@ -1109,6 +1113,7 @@ impl Host {
         let (input_id, output_id, output) = {
             let mut gpu = self.gpu.borrow_mut();
             gpu.errors.lock().unwrap().clear();
+            gpu.scopes.clear();
             gpu.logs.clear();
             let source = gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("effect input"),
