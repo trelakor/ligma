@@ -1308,6 +1308,12 @@ fn read_ring(tab: String, ring: crate::webview2::Shared) {
         reading.push(tab.clone());
     }
     std::thread::spawn(move || {
+        // Ahead of the threads decoding and fetching images: Figma's main
+        // thread waits on this one when the ring's full
+        unsafe {
+            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        }
         let ring = ring;
         let base = ring.ptr;
         let capacity = (ring.len - RING_HEADER) as u64;

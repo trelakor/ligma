@@ -575,6 +575,10 @@ onmessage = async (event) => {
   const RING_WAIT = 100;
   const RING_DRAWN = 4;
   let shared = null;
+  // Once Ligma's not read for RING_WAIT, frames go as requests a while,
+  // twice as long each time in a row, from a second up to half a minute
+  let ringRest = 0;
+  let ringRested = 0;
   window.chrome?.webview?.addEventListener("sharedbufferreceived", (event) => {
     if (!event.additionalData?.ligmaFrames) return;
     const buffer = event.getBuffer();
@@ -582,9 +586,11 @@ onmessage = async (event) => {
     // Starting from what Ligma has read
     positions[0] = positions[1];
     shared = { positions, bytes: new Uint8Array(buffer, RING_HEADER), view: new DataView(buffer, RING_HEADER), capacity: buffer.byteLength - RING_HEADER };
+    ringRest = 0;
+    ringRested = 0;
   });
   function ring(chunks, flags = 0) {
-    if (!shared) return false;
+    if (!shared || performance.now() < ringRest) return false;
     const { positions, bytes, view, capacity } = shared;
     const length = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
     // Where the next byte to write is: in which chunk, and how far into it
@@ -621,8 +627,7 @@ onmessage = async (event) => {
       }
       const part = Math.min(rest, RING_PART, Math.min(free, end) - 8);
       if (part <= 0 || (part < rest && part < 4096)) {
-        // Ligma reading, or not: then frames go as requests till the tab
-        // gets memory again
+        // Ligma reading, or not: then frames go as requests a while
         const now = performance.now();
         if (positions[1] !== read) {
           read = positions[1];
@@ -630,7 +635,10 @@ onmessage = async (event) => {
         } else if (!waiting) {
           waiting = now;
         } else if (now - waiting > RING_WAIT) {
-          if (!offset) shared = null;
+          if (!offset) {
+            ringRested = Math.min(ringRested ? ringRested * 2 : 1000, 30000);
+            ringRest = now + ringRested;
+          }
           return false;
         }
         continue;
@@ -641,6 +649,7 @@ onmessage = async (event) => {
       positions[0] = written + 8 + Math.ceil(part / 8) * 8;
       offset += part;
     } while (offset < length);
+    ringRested = 0;
     hook.ringed++;
     return true;
   }
