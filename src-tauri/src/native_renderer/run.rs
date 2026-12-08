@@ -1332,7 +1332,26 @@ fn read_ring(tab: String, ring: crate::webview2::Shared) {
         let capacity = (ring.len - RING_HEADER) as u64;
         let data = unsafe { base.add(RING_HEADER) };
         let mut partial: Option<Vec<u8>> = None;
-        while CTX.lock().unwrap().is_some() {
+        let mut checked = Instant::now();
+        // Whether the tab's the one drawn, which the others' rings are
+        // looked at less often for, as only it sends frames
+        let mut drawn = true;
+        loop {
+            let Some(ctx) = CTX.lock().unwrap().clone() else { break };
+            if checked.elapsed() > Duration::from_millis(500) {
+                checked = Instant::now();
+                // A closed tab's ring is read again by a thread of its own
+                // when it's made again, looked for with `READING` held so
+                // one made since isn't left with none
+                let mut reading = READING.lock().unwrap();
+                if ctx.app.get_webview(&tab).is_none() {
+                    reading.retain(|reading| *reading != tab);
+                    return;
+                }
+                drop(reading);
+                drawn = ctx.framing.lock().unwrap().as_ref().is_none_or(|(framing, _)| *framing == tab);
+            }
+            drop(ctx);
             let written = unsafe { std::ptr::read_volatile(base as *const f64) } as u64;
             let mut read = unsafe { std::ptr::read_volatile((base as *const f64).add(1)) } as u64;
             fence(Acquire);
@@ -1388,6 +1407,8 @@ fn read_ring(tab: String, ring: crate::webview2::Shared) {
             if came {
                 fence(Release);
                 unsafe { std::ptr::write_volatile((base as *mut f64).add(1), read as f64) };
+            } else if !drawn {
+                std::thread::sleep(Duration::from_millis(4));
             } else {
                 sleep_fine(Duration::from_micros(if super::present::awaiting_page() { 100 } else { 500 }));
             }
