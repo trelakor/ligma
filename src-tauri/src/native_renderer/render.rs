@@ -596,6 +596,10 @@ const VELLO_RESTARTS_IN: Duration = Duration::from_secs(300);
 /// behind are drawn
 const VELLO_STILL: Duration = Duration::from_secs(1);
 
+/// How often a whole view the GPU's still drawing while the view moves is
+/// looked at again, should the GPU's fence passing not wake the thread
+const UNCHECKED_LOOK: Duration = Duration::from_millis(8);
+
 /// How long the view stays put before Vello draws it at once
 const PAN_STILL: Duration = Duration::from_millis(300);
 
@@ -2086,7 +2090,7 @@ impl Painter {
             next = self.fill();
             // With nothing more to draw at once, the whole view Vello drew
             // last is shown once it's drawn
-            if next != Some(Duration::ZERO) && self.unchecked.is_some() {
+            if next != Some(Duration::ZERO) && self.unchecked.is_some() && !self.unchecked_busy() {
                 self.settle_unchecked();
             }
             if next != Some(Duration::ZERO) {
@@ -2407,6 +2411,11 @@ impl Painter {
         if self.unchecked.as_ref().is_some_and(|unchecked| unchecked.at == (ox, oy, pxb)) {
             self.settle_unchecked();
         }
+        // Nor is anything drawn after it till it's done, as that's checked
+        // after it, and the GPU draws it first anyway
+        if self.unchecked_busy() {
+            return Some(UNCHECKED_LOOK);
+        }
         let missing = in_view.iter().filter(|key| !self.tiles.contains_key(key)).count();
         let behind = in_view.iter().any(|key| self.tiles.get(key).is_some_and(|tile| tile.stale));
         // While something's changing, what changed is drawn into the whole
@@ -2457,7 +2466,13 @@ impl Painter {
             self.dirty = true;
             return Some(Duration::ZERO);
         }
-        if self.moved.elapsed() >= PAN_STILL && self.whole.as_ref().is_some_and(|whole| !whole.patch.is_empty() && whole.at == (ox, oy, pxb) && !whole.stale) {
+        let patched = self.whole.as_ref().is_some_and(|whole| !whole.patch.is_empty() && whole.at == (ox, oy, pxb) && !whole.stale);
+        // Vello draws all of it at once, which a dense view took the GPU a
+        // second for, only once the view's been still a while, as a pan
+        // that goes on would wait for it. Till then tiles draw what changed
+        let vello_whole = settle.is_zero() && self.vello_ready() && std::env::var_os("LIGMA_NATIVE_VELLO_WHOLES").is_none();
+        let whole_later = (patched && vello_whole && self.moved.elapsed() < VELLO_STILL).then(|| VELLO_STILL.saturating_sub(self.moved.elapsed()).max(Duration::from_millis(1)));
+        if self.moved.elapsed() >= PAN_STILL && patched && whole_later.is_none() {
             if self.whole_busy() {
                 return Some(Duration::from_millis(1));
             }
@@ -2511,7 +2526,11 @@ impl Painter {
             // a tenth of a second the view then waited on
             let zooming = !settle.is_zero() && self.zoom.1.duration_since(self.zoom_was) < SETTLE;
             let next = self.fill_vello(px, (ox, oy, width, height), furthest, &pyramid, zooming);
-            return if next.is_none() && !settle.is_zero() { Some(settle) } else { next };
+            let next = if next.is_none() && !settle.is_zero() { Some(settle) } else { next };
+            return match (next, whole_later) {
+                (Some(next), Some(later)) => Some(next.min(later)),
+                (next, later) => next.or(later),
+            };
         }
         let whole_here = self.whole.as_ref().is_some_and(|whole| whole.at == (ox, oy, pxb) && !whole.stale && whole.patch.is_empty() && !whole.rough);
         // While the zoom changes, tiles of it are of no use a moment later,
@@ -3485,6 +3504,15 @@ impl Painter {
             self.settle_unchecked();
             self.publish();
         }
+    }
+
+    /// Whether the view moves while the GPU's still drawing the whole view
+    /// Vello drew last, which isn't waited for then: a dense one took up
+    /// to a second, which the view froze for. What's drawn is shown
+    /// meanwhile, and the GPU passing its fence wakes this thread to check
+    /// it, without waiting
+    fn unchecked_busy(&self) -> bool {
+        self.moved.elapsed() < VELLO_STILL && self.unchecked.as_ref().is_some_and(|unchecked| self.gpu.passed() < unchecked.fence)
     }
 
     /// Hands over the whole view Vello drew last once it's checked it had
