@@ -6014,6 +6014,7 @@ impl Painter {
                 self.thumbs.retain(|(slot, _, _), _| now.contains(slot));
                 self.versions.retain(|(slot, _), _| now.contains(slot));
                 self.sharpened.retain(|(slot, _), _| now.contains(slot));
+                self.vello_uses.retain(|(slot, _), _| now.contains(slot));
                 self.image_units.retain(|_, units| {
                     units.retain(|(slot, _)| now.contains(slot));
                     !units.is_empty()
