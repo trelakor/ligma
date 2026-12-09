@@ -1088,8 +1088,14 @@ fn sync(ctx: Arc<Ctx>) {
         // renderer starts, seconds into a big file. Reading the plugin API's
         // meanwhile took a minute on one, slowing Figma all along, and
         // nothing's drawn from it once there's a tree
-        if !separate_window() && eval_value(&file.webview, "window.__ligmaHook ? !window.__ligmaHook.error : false") == Some(Value::Bool(true)) {
-            set_status("Waiting for Figma's scene");
+        // A tab without it, where hooking Figma failed, is left to Figma's
+        // own renderer: reading the plugin API's scene instead froze a big
+        // file for seconds at a time, and drew it no better
+        if !separate_window() {
+            match eval_value(&file.webview, "window.__ligmaHook ? !window.__ligmaHook.error : false") {
+                Some(Value::Bool(true)) | None => set_status("Waiting for Figma's scene"),
+                Some(_) => set_status("Figma's renderer draws this tab, as Ligma couldn't take over from it"),
+            }
             sleep(50);
             continue;
         }
