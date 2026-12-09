@@ -619,6 +619,14 @@ const UNCHECKED_LOOK: Duration = Duration::from_millis(8);
 /// How long the view stays put before Vello draws it at once
 const PAN_STILL: Duration = Duration::from_millis(300);
 
+/// How long the view stays put before Vello draws it again from the
+/// fraction of a pixel it's at, where tiles moved to it are softer. Figma's
+/// frames are sharp as soon as a pan stops, so this is a few of its frames
+const PHASE_STILL: Duration = Duration::from_millis(30);
+
+/// How long after the view last moved tiles ahead of a zoom are drawn
+const ZOOM_AHEAD: Duration = Duration::from_millis(30);
+
 /// How long images Vello drew over the view count as in it
 const IN_VIEW: Duration = Duration::from_secs(2);
 
@@ -2522,7 +2530,7 @@ impl Painter {
         // tiles are shown, which a frame only moves
         // Not with a button held, as the view's about to be dragged again,
         // and drawing all of it can take the GPU hundreds of milliseconds
-        let still = self.moved.elapsed() >= PAN_STILL && !super::present::pointer_held();
+        let still = self.moved.elapsed() >= PHASE_STILL && !super::present::pointer_held();
         let sharp = in_view.iter().all(|key| self.tiles.get(key).is_some_and(|tile| !tile.stale && tile.exact));
         let whole_at = self.whole.as_ref().is_some_and(|whole| whole.at == (ox, oy, pxb) && whole.layer.phase == phase && !whole.stale && whole.patch.is_empty() && !whole.rough && whole.vello && !whole.patched);
         let unchecked_at = self.unchecked.as_ref().is_some_and(|unchecked| unchecked.at == (ox, oy, pxb) && unchecked.layer.phase == phase);
@@ -2536,11 +2544,19 @@ impl Painter {
                 self.retire(chunked.tex);
             }
         }
-        if self.vello_ready() && self.tree.is_some() && settle.is_zero() && still && sharp && between && !whole_at && !unchecked_at && std::env::var_os("LIGMA_NATIVE_VELLO_WHOLES").is_none() {
+        // Once a zoom settles it's drawn from there at once, rather than
+        // first as tiles on whole pixels, then again
+        let zoomed = self.zoom.1.elapsed() < SETTLE * 4;
+        let chunk = self.vello_ready() && self.tree.is_some() && settle.is_zero() && (sharp || zoomed) && between && !whole_at && !unchecked_at && std::env::var_os("LIGMA_NATIVE_VELLO_WHOLES").is_none();
+        if chunk && still {
             if let Some(next) = self.fill_chunked(px, (ox, oy, width, height), phase) {
                 return next;
             }
         }
+        let whole_later = match (chunk && !still && !super::present::pointer_held()).then(|| PHASE_STILL.saturating_sub(self.moved.elapsed()).max(Duration::from_millis(1))) {
+            Some(phase_later) => Some(whole_later.map_or(phase_later, |later| later.min(phase_later))),
+            None => whole_later,
+        };
         // Vello draws tiles, of a level at or past the zoom while it changes,
         // which frames scale till the zoom leaves them, and exactly at the
         // zoom once it's settled
@@ -3060,7 +3076,10 @@ impl Painter {
         let level = if zooming { level_for(px) } else { px };
         let here = over(level, area);
         // Where the zoom will be in a moment, at the level it'll be drawn at
-        let ahead = if zooming {
+        // Not once the view's stopped, as Figma's frames come every few
+        // milliseconds while it zooms, and what's ahead of a zoom that's
+        // ended holds up the view drawn exactly where it stopped
+        let ahead = if zooming && self.moved.elapsed() < ZOOM_AHEAD {
             let lag = 0.25;
             let grow = 2f64.powf((self.widening * lag).clamp(-2.0, 2.0)) as f32;
             let next = level_for(px / grow);
@@ -3071,7 +3090,7 @@ impl Painter {
             // shows nothing more
             let past = furthest.is_some_and(|furthest| next < f32::from_bits(furthest));
             if next != level && !past { over(next, Rect::from_xywh(x - w / 2.0, y - h / 2.0, w, h)) } else { Vec::new() }
-        } else if self.moved.elapsed() < Duration::from_millis(150) {
+        } else if !zooming && self.moved.elapsed() < Duration::from_millis(150) {
             // Where a pan's headed
             let lag = 0.25;
             let (dx, dy) = ((self.velocity.0 * lag) as f32, (self.velocity.1 * lag) as f32);
