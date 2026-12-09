@@ -42,6 +42,7 @@ python scripts/feel/t_shader.py native  # shader effects applied, scrubbed and s
 python scripts/feel/t_pop.py native     # how long the view keeps changing once a pan or zoom stops
 python scripts/feel/t_glue.py native    # whether the selection outline stays on what's dragged
 python scripts/feel/t_look.py native    # the canvas at rest at a few zooms, saved as images
+python scripts/feel/t_image.py native   # photos pasted, up to a camera's
 scripts/feel/restart.ps1 -NoBuild -Figma
 python scripts/feel/ready.py
 python scripts/feel/t_suite.py figma    # the same with Figma's renderer, to compare
