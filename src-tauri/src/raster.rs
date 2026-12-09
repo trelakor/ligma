@@ -687,8 +687,11 @@ const PAGE_JS: &str = r##"(() => {
       const local = matrix(space.absoluteTransform).inverse().multiply(matrix(frame.absoluteTransform));
       return { parent, index, M: matrix(frame.absoluteTransform), w: frame.width, h: frame.height, local };
     }
+    // In whole points, where Figma's view is rarely on whole points
     const { bounds } = figma.viewport;
-    return { parent: figma.currentPage, index: node?.parent?.type === "PAGE" ? figma.currentPage.children.indexOf(node) + 1 : null, M: new DOMMatrix().translate(bounds.x, bounds.y), w: bounds.width, h: bounds.height };
+    const [x, y] = [Math.round(bounds.x), Math.round(bounds.y)];
+    const [w, h] = [Math.max(1, Math.round(bounds.x + bounds.width) - x), Math.max(1, Math.round(bounds.y + bounds.height) - y)];
+    return { parent: figma.currentPage, index: node?.parent?.type === "PAGE" ? figma.currentPage.children.indexOf(node) + 1 : null, M: new DOMMatrix().translate(x, y), w, h };
   };
   // A blank layer's pixels for a placement
   const blank = (place) => {
