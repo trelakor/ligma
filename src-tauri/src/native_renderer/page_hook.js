@@ -799,6 +799,19 @@ onmessage = async (event) => {
               },
       },
       {
+        // Figma makes each frame in its animation frame but sends it to its
+        // worker from a task queued after the page's own update, behind
+        // whatever else is queued by then. A click that selects queued its
+        // frame behind the side panels' update, 85 to 115 ms. Frames Ligma
+        // takes don't reach the worker, so they're sent as they're made
+        match: (source) => source.includes("queueCanvasFrameToRenderWorker(") && source.includes('"sendCanvasFrameToRenderWorker"'),
+        source: (source) =>
+          source.replace(
+            /(\.request\("sendCanvasFrameToRenderWorker",[\w$]+,([\w$]+)\)\),\2,)!0\)/,
+            "$1!(window.__ligmaHook&&!window.__ligmaHook.toWorker))",
+          ),
+      },
+      {
         // Which nodes have animated custom effects, which Figma's threaded
         // renderer works out by walking the page several times a frame,
         // 3 to 5 ms a frame in a file with many, a third of a pan's frame.
