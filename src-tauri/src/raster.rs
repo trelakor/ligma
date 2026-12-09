@@ -95,12 +95,22 @@ const PAGE_JS: &str = r##"(() => {
   // handed to the field here rather than reaching it (see the keydown
   // listener)
   const fieldKeys = new WeakMap();
-  // Figma's canvas, the largest, not one of Raster mode's own
-  const mainCanvas = () =>
-    [...document.querySelectorAll("canvas")].filter((canvas) => !canvas.closest(`[${ATTR}-overlay]`)).reduce(
+  // Figma's canvas, the largest, not one of Raster mode's own. Looked for
+  // again only every half second: pointer events ask for it hundreds of
+  // times a second while painting, and measuring every canvas each time
+  // has the browser lay the page out again each time
+  let canvasFound = null;
+  let canvasFoundAt = -Infinity;
+  const mainCanvas = () => {
+    const now = performance.now();
+    if (canvasFound?.isConnected && now - canvasFoundAt < 500) return canvasFound;
+    canvasFoundAt = now;
+    canvasFound = [...document.querySelectorAll("canvas")].filter((canvas) => !canvas.closest(`[${ATTR}-overlay]`)).reduce(
       (best, canvas) => (canvas.offsetWidth * canvas.offsetHeight > (best ? best.offsetWidth * best.offsetHeight : 0) ? canvas : best),
       null,
     );
+    return canvasFound;
+  };
   const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
   const make = (tag, props = {}, ...children) => {
     const node = tag.startsWith("svg:") ? document.createElementNS(SVG, tag.slice(4)) : document.createElement(tag);
@@ -438,17 +448,24 @@ const PAGE_JS: &str = r##"(() => {
   // [a, b, c, d, e, f]
 
   const matrix = (transform) => new DOMMatrix([transform[0][0], transform[1][0], transform[0][1], transform[1][1], transform[0][2], transform[1][2]]);
-  // From the page to the canvas element's own pixels, which are CSS pixels
+  // From the page to the canvas element's own pixels, which are CSS pixels.
+  // Read once a frame (see `loop`): the viewport doesn't move between
+  // frames, and pointer events come many times in one
+  let viewFrame = 0;
+  let viewRead = null;
   const view = () => {
+    if (viewRead?.frame === viewFrame && performance.now() - viewRead.at < 50) return viewRead.value;
     const figma = api();
     const canvas = mainCanvas();
-    if (!figma || !canvas) return null;
-    try {
-      const { bounds, zoom } = figma.viewport;
-      return { canvas, zoom, bounds, toScreen: new DOMMatrix().scale(zoom).translate(-bounds.x, -bounds.y), rect: canvas.getBoundingClientRect() };
-    } catch {
-      return null;
+    let value = null;
+    if (figma && canvas) {
+      try {
+        const { bounds, zoom } = figma.viewport;
+        value = { canvas, zoom, bounds, toScreen: new DOMMatrix().scale(zoom).translate(-bounds.x, -bounds.y), rect: canvas.getBoundingClientRect() };
+      } catch {}
     }
+    viewRead = { frame: viewFrame, value, at: performance.now() };
+    return value;
   };
   const pageAt = (event, v = view()) => (v ? [v.bounds.x + (event.clientX - v.rect.left) / v.zoom, v.bounds.y + (event.clientY - v.rect.top) / v.zoom] : null);
   const apply = (m, [x, y]) => {
@@ -599,6 +616,7 @@ const PAGE_JS: &str = r##"(() => {
       ctx.setTransform(1, 0, 0, 1, 0, 0);
       bitmap.close?.();
       const next = { ...describe(node, index), W, H, base, live: copyOf(base), pending: 0 };
+      measureLater(next);
       if (reading?.promise === promise) reading = null;
       target = next;
       return next;
@@ -765,6 +783,48 @@ const PAGE_JS: &str = r##"(() => {
   };
   // The image's own opacity, hidden or not
   const paintOpacity = (t) => t.kept ?? t.paint?.opacity ?? 1;
+
+  // Where the layer's pixels are see-through, in cells of a small grid:
+  // the only places Ligma's canvas over Figma's copy would show twice. A
+  // brush, pencil or clone stroke elsewhere leaves Figma's copy as it is,
+  // and the canvas shows only what's painted, as hiding the copy has Figma
+  // draw again and update its panels, a long frame as the stroke starts.
+  // Measured on the graphics card at a small size, between strokes, and
+  // what's painted since counts as see-through
+  const SOFT = 128;
+  let softCanvas = null;
+  const measureSoft = (t) => {
+    if (drag || !t?.base) return;
+    const [cw, ch] = [Math.max(1, Math.min(SOFT, t.W)), Math.max(1, Math.min(SOFT, t.H))];
+    softCanvas ??= canvasOf(ON_CARD, ON_CARD);
+    const ctx = softCanvas.getContext("2d");
+    ctx.clearRect(0, 0, cw, ch);
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(t.base, 0, 0, t.W, t.H, 0, 0, cw, ch);
+    const { data } = ctx.getImageData(0, 0, cw, ch);
+    const cells = new Uint8Array(cw * ch);
+    for (let i = 0; i < cells.length; i++) cells[i] = data[i * 4 + 3] > 0 && data[i * 4 + 3] < 255 ? 1 : 0;
+    t.soft = { cells, cw, ch, base: t.base };
+  };
+  const softCells = (t, [x0, y0, x1, y1]) => {
+    const soft = t.soft;
+    const [cx0, cy0] = [Math.max(0, Math.floor((x0 / t.W) * soft.cw)), Math.max(0, Math.floor((y0 / t.H) * soft.ch))];
+    const [cx1, cy1] = [Math.min(soft.cw - 1, Math.floor((x1 / t.W) * soft.cw)), Math.min(soft.ch - 1, Math.floor((y1 / t.H) * soft.ch))];
+    return { soft, cx0, cy0, cx1, cy1 };
+  };
+  // Whether anything in `rect`, in the layer's pixels, may be see-through
+  const softAt = (t, rect) => {
+    if (t.soft?.base !== t.base) return true;
+    const { soft, cx0, cy0, cx1, cy1 } = softCells(t, rect);
+    for (let y = cy0; y <= cy1; y++) for (let x = cx0; x <= cx1; x++) if (soft.cells[y * soft.cw + x]) return true;
+    return false;
+  };
+  const markSoft = (t, rect) => {
+    if (t.soft?.base !== t.base || !rect) return;
+    const { soft, cx0, cy0, cx1, cy1 } = softCells(t, rect);
+    for (let y = cy0; y <= cy1; y++) for (let x = cx0; x <= cx1; x++) soft.cells[y * soft.cw + x] = 1;
+  };
+  const measureLater = (t) => setTimeout(() => measureSoft(t), 300);
 
   // Figma draws a new image only once it's read it, and nothing in its
   // place till then, so each goes in first unseen, at no opacity under the
@@ -1118,6 +1178,7 @@ const PAGE_JS: &str = r##"(() => {
     t.base = canvas;
     t.live = copyOf(canvas);
     t.pixels = null;
+    measureLater(t);
     t.figmaDraws = drawnByFigma(t);
     if (t.figmaDraws) {
       if (concealed) unconceal(t);
@@ -1236,6 +1297,7 @@ const PAGE_JS: &str = r##"(() => {
     place();
   };
   const hideNow = () => {
+    if (showing?.t) showing.t.region = null;
     ui.live?.replaceChildren();
     if (ui.live) ui.live.style.maskImage = ui.live.style.webkitMaskImage = "";
     showing = null;
@@ -1464,6 +1526,7 @@ const PAGE_JS: &str = r##"(() => {
     if (canvas !== t.live) return drag?.live === canvas;
     return drag?.stroke?.t === t || drag?.t === t || t.unsaved || t.pending > 0 || performance.now() < (t.holdUntil ?? 0);
   };
+  let followedAt = 0;
   const place = () => {
     const v = view();
     const root = ui.overlay;
@@ -1475,13 +1538,24 @@ const PAGE_JS: &str = r##"(() => {
     }
     // Gone at once once it's not needed: Figma shows the same by then
     if (showing && !needed(showing)) hideNow();
-    if (showing) follow(showing);
+    // What Figma has of the layer, through its plugin API, which is slow to
+    // ask: every frame, but only every few while it's painted, as painting
+    // doesn't move it
+    const now = performance.now();
+    if (showing && (!drag || now - followedAt > 100)) {
+      followedAt = now;
+      follow(showing);
+    }
     if (showing) {
       const { t, canvas, clip } = showing;
       // Laid out a pixel square and scaled up to the layer, so it's never
       // the largest canvas on the page, which features take for Figma's
       const transform = v.toScreen.multiply(gridOf(t)).scale(t.W, t.H).toString();
       if (canvas.style.transform !== transform) canvas.style.transform = transform;
+      // Only what's painted, while Figma's copy shows (see `softAt`)
+      const region = canvas === t.live && !t.hidden ? t.region : null;
+      const cut = region && region[0] >= region[2] ? "inset(50%)" : region ? `inset(${((100 * region[1]) / t.H).toFixed(3)}% ${(100 - (100 * region[2]) / t.W).toFixed(3)}% ${(100 - (100 * region[3]) / t.H).toFixed(3)}% ${((100 * region[0]) / t.W).toFixed(3)}%)` : "";
+      if (canvas.style.clipPath !== cut) canvas.style.clipPath = cut;
       let path = "none";
       if (clip) {
         const m = v.toScreen.multiply(clip.M);
@@ -1530,11 +1604,14 @@ const PAGE_JS: &str = r##"(() => {
         looping = false;
         return;
       }
+      viewFrame++;
       if (!ui.tools?.isConnected) mount();
       if (ui.overlay && !ui.overlay.isConnected) ui.overlay = null;
+      // Measured before anything's moved, so the page isn't laid out twice
+      // in a frame. The bar stays put while painting
+      if (!drag) placeBar();
       if (selection || showing || drag || pointer.over) overlay();
       place();
-      placeBar();
       if (time - lastCheck > 250) {
         lastCheck = time;
         refreshBar();
@@ -1838,16 +1915,20 @@ const PAGE_JS: &str = r##"(() => {
     // Not with "copy", which would clear the rest of the canvas
     ctx.clearRect(x0, y0, w, h);
     ctx.drawImage(t.base, x0, y0, w, h, x0, y0, w, h);
-    const buffer = scratchOf(w, h);
-    buffer.drawImage(strokeBuffer, x0, y0, w, h, 0, 0, w, h);
+    // Through the selection, by way of a scratch canvas; without one, as it is
+    let source = strokeBuffer;
+    let [sx, sy] = [x0, y0];
     if (stroke.mask) {
+      const buffer = scratchOf(w, h);
+      buffer.drawImage(strokeBuffer, x0, y0, w, h, 0, 0, w, h);
       buffer.globalCompositeOperation = "destination-in";
       buffer.drawImage(stroke.mask.canvas, x0, y0, w, h, 0, 0, w, h);
+      [source, sx, sy] = [scratch, 0, 0];
     }
     ctx.save();
     ctx.globalAlpha = opacity;
     ctx.globalCompositeOperation = erase ? "destination-out" : "source-over";
-    ctx.drawImage(scratch, 0, 0, w, h, x0, y0, w, h);
+    ctx.drawImage(source, sx, sy, w, h, x0, y0, w, h);
     ctx.restore();
   };
 
@@ -1902,6 +1983,7 @@ const PAGE_JS: &str = r##"(() => {
     stroke.opacity = (o.opacity ?? 100) / 100;
     stroke.erase = tool === "eraser";
     stroke.mask = maskFor(t);
+    stroke.straight = stroke.opacity >= 1 && !stroke.mask;
     stroke.leftover = 0;
     stroke.rect = null;
     stroke.total = null;
@@ -1930,7 +2012,13 @@ const PAGE_JS: &str = r##"(() => {
       if (showing?.t === t) hideNow();
       stroke.reveal = false;
     } else {
-      stroke.reveal = conceal(t);
+      // Hidden at once for what thins or takes away pixels, a layer that's
+      // see-through as a whole, or one that's hidden already. Otherwise
+      // once the stroke reaches what's see-through in it (see `dab`)
+      stroke.lazy = ["brush", "pencil", "clone"].includes(tool) && !t.hidden && !!t.node && (t.node.opacity ?? 1) * paintOpacity(t) >= 1;
+      stroke.reveal = stroke.lazy ? false : conceal(t);
+      // Nothing shown over Figma's copy until the first dab
+      if (stroke.lazy) t.region ??= [Infinity, Infinity, -Infinity, -Infinity];
       show(t);
     }
     return true;
@@ -2014,7 +2102,20 @@ const PAGE_JS: &str = r##"(() => {
     const r = size / 2;
     if (TOOLS[tool].direct) return directDab(stroke, x, y, r);
     if (TOOLS[tool].gpu) return gpuDab(stroke, x, y, size);
-    const ctx = strokeBuffer.getContext("2d");
+    if (stroke.lazy) {
+      const r0 = size / 2 + 1;
+      const rect = [x - r0, y - r0, x + r0, y + r0];
+      if (softAt(t, rect)) {
+        stroke.lazy = false;
+        stroke.reveal = conceal(t);
+        t.region = null;
+      } else t.region = grow(t.region, rect);
+    }
+    // At full opacity and with no selection, each dab goes straight onto
+    // the layer shown: laying dabs on one by one comes to the same as the
+    // stroke laid on whole, erasing too, and saves redrawing it each frame
+    const ctx = (stroke.straight ? t.live : strokeBuffer).getContext("2d");
+    if (stroke.straight) ctx.globalCompositeOperation = stroke.erase ? "destination-out" : "source-over";
     let rect;
     if (tool === "pencil") {
       ctx.imageSmoothingEnabled = false;
@@ -2040,6 +2141,7 @@ const PAGE_JS: &str = r##"(() => {
       ctx.drawImage(stroke.stamp, x - r, y - r, size, size);
       rect = [x - r - 1, y - r - 1, x + r + 1, y + r + 1];
     }
+    if (stroke.straight) ctx.globalCompositeOperation = "source-over";
     stroke.rect = grow(stroke.rect, rect);
     stroke.total = grow(stroke.total, rect);
     if (!stroke.frame) stroke.frame = requestAnimationFrame(() => drawStroke(stroke));
@@ -2047,7 +2149,7 @@ const PAGE_JS: &str = r##"(() => {
   const drawStroke = (stroke) => {
     stroke.frame = 0;
     if (!stroke.rect) return;
-    composite(stroke, stroke.rect);
+    if (!stroke.straight) composite(stroke, stroke.rect);
     stroke.rect = null;
     if (stroke.t.figmaDraws) push(stroke.t);
   };
@@ -2265,6 +2367,9 @@ const PAGE_JS: &str = r##"(() => {
       }
     }
     if (stroke.last) lastEnd = { t, point: stroke.last };
+    // See-through, to be safe, till it's measured again a moment later
+    markSoft(t, stroke.total);
+    measureLater(t);
     schedule(t, { reveal: stroke.reveal });
     ui.source?.removeAttribute("d");
   };
