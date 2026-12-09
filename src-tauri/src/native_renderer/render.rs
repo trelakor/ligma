@@ -850,6 +850,10 @@ const DIRT_REACH: i32 = 3;
 /// Most of a tile's out of date parts noted apart
 const TILE_DIRT: usize = 8;
 
+/// Pixels around what's out of date of a tile that a patch of it draws too,
+/// for edges smoothed over a pixel either side
+const PATCH_EDGE: i32 = 2;
+
 /// The pixels of a texture at (`x`, `y`) and `phase` of a pixel further at
 /// `px` that changing `area` leaves out of date, as far as drawing it
 /// reaches. What a patch for it draws again at least
@@ -3272,6 +3276,11 @@ impl Painter {
         let _span = super::span::span("vello tiles");
         let first = keys[0];
         let _purpose = super::gpu_census::purpose("drawing tiles");
+        if exact {
+            if let Some(patched) = self.patch_tile(first) {
+                return patched;
+            }
+        }
         let started = Instant::now();
         let block = std::env::var("LIGMA_NATIVE_VELLO_BLOCK").ok().and_then(|n| n.parse().ok()).unwrap_or(VELLO_BLOCK).max(1);
         let corner = |key: &TileKey| (key.x.div_euclid(block), key.y.div_euclid(block));
@@ -3321,6 +3330,93 @@ impl Painter {
         drawn.renders = self.vello.as_ref().map_or(0, |vello| vello.unchecked());
         self.drawn_tiles = Some(drawn);
         Ok(())
+    }
+
+    /// Draws again only what's out of date of tile `key`, where that's a
+    /// small part of it, over a copy of it as it was: only the units over
+    /// that part are drawn, where drawing all of it again after an edit took
+    /// a tile of a level far out, with the whole page in it, a tenth of a
+    /// second, which the next edit waited for. None where it's drawn whole
+    fn patch_tile(&mut self, key: TileKey) -> Option<Result<(), (TileKey, String)>> {
+        let tile = self.tiles.get(&key).filter(|tile| tile.stale && tile.vello && tile.exact && !tile.draft && !tile.dirt.is_empty())?;
+        let px = key.px();
+        let (x0, y0) = (key.x * TILE, key.y * TILE);
+        let mut part: Option<skia_safe::IRect> = None;
+        for area in &tile.dirt {
+            let at = skia_safe::IRect::from_ltrb(
+                (area.left * px).floor() as i32 - x0 - PATCH_EDGE,
+                (area.top * px).floor() as i32 - y0 - PATCH_EDGE,
+                (area.right * px).ceil() as i32 - x0 + PATCH_EDGE,
+                (area.bottom * px).ceil() as i32 - y0 + PATCH_EDGE,
+            );
+            part = Some(part.map_or(at, |part| skia_safe::IRect::from_ltrb(part.left.min(at.left), part.top.min(at.top), part.right.max(at.right), part.bottom.max(at.bottom))));
+        }
+        let part = skia_safe::IRect::intersect(&part?, &skia_safe::IRect::from_wh(TILE, TILE))?;
+        if part.width() as i64 * part.height() as i64 * 4 > (TILE * TILE) as i64 {
+            return None;
+        }
+        let (old, counts) = (tile.image.clone(), tile.counts);
+        let started = Instant::now();
+        let (left, top) = (x0 + part.left, y0 + part.top);
+        let reach = Rect::from_xywh(left as f32 / px, top as f32 / px, part.width() as f32 / px, part.height() as f32 / px);
+        self.settle_unchecked();
+        self.pipelined = true;
+        let rendered = self.vello_render(left, top, (0.0, 0.0), part.width(), part.height(), px, reach, None, false, None);
+        self.pipelined = false;
+        let drawn = rendered.and_then(|(out, _, stats, _)| {
+            let _span = super::span::span("copy out");
+            let image = gpu::images::borrow_texture_from(&mut self.gpu.context, &out.backend(), SurfaceOrigin::TopLeft, ColorType::RGBA8888, AlphaType::Unpremul, None).ok_or("Vello's texture")?;
+            let tex = self.tex(TILE, TILE).ok_or("texture")?;
+            let mut surface = self.target(&tex).ok_or("surface")?;
+            let mut paint = Paint::default();
+            paint.set_blend_mode(skia_safe::BlendMode::Src);
+            let canvas = surface.canvas();
+            canvas.draw_image(&old, (0, 0), Some(&paint));
+            let from = Rect::from_wh(part.width() as f32, part.height() as f32);
+            canvas.draw_image_rect(&image, Some((&from, skia_safe::canvas::SrcRectConstraint::Fast)), Rect::from(part), &paint);
+            drop(surface);
+            let _ = self.gpu.context.flush_and_submit();
+            let stats = format!("patched {}x{} at {},{} {stats}", part.width(), part.height(), part.left, part.top);
+            Ok(DrawnTiles { tiles: vec![(key, tex, false, false, Vec::new())], first: key, renders: 0, exact: true, counts, stats, started, submitted: started.elapsed(), span: (key.x, key.y, 1, 1) })
+        });
+        self.settle_tiles();
+        let mut drawn = match drawn {
+            Ok(drawn) => drawn,
+            Err(why) => return Some(Err((key, why))),
+        };
+        drawn.renders = self.vello.as_ref().map_or(0, |vello| vello.unchecked());
+        self.drawn_tiles = Some(drawn);
+        self.verify_patch(key);
+        Some(Ok(()))
+    }
+
+    /// Dev tools, with LIGMA_NATIVE_VERIFY set: a patched tile against all
+    /// of it drawn again by Vello, traced and saved where they differ
+    fn verify_patch(&mut self, key: TileKey) {
+        if std::env::var_os("LIGMA_NATIVE_VERIFY").is_none() {
+            return;
+        }
+        self.settle_tiles();
+        let Some(tex) = self.tiles.get(&key).filter(|tile| !tile.stale).map(|tile| tile.tex.clone()) else { return };
+        let Some(had) = self.read_tex(&tex) else { return };
+        let Ok((out, ..)) = self.vello_render(key.x * TILE, key.y * TILE, (0.0, 0.0), TILE, TILE, key.px(), key.area(), None, false, None) else { return };
+        let Ok(again) = self.vello_copy(&out, TILE, TILE) else { return };
+        let fresh = self.read_tex(&again);
+        self.retire(again);
+        let Some(fresh) = fresh else { return };
+        let differ = had.chunks(4).zip(fresh.chunks(4)).filter(|(a, b)| (0..4).any(|c| (a[c] as i32 - b[c] as i32).abs() > 8)).count();
+        self.verified += 1;
+        let n = self.verified;
+        trace(|| format!("verify patch {n} tile {},{} px={:.4} differ={differ}", key.x, key.y, key.px()));
+        if differ > 64 {
+            let dir = std::env::temp_dir().join("ligma-verify");
+            let _ = std::fs::create_dir_all(&dir);
+            for (name, pixels) in [("patched", had), ("whole", fresh)] {
+                if let Some(image) = image::RgbaImage::from_raw(TILE as u32, TILE as u32, pixels) {
+                    let _ = image.save(dir.join(format!("{n}-{}_{}-{name}.png", key.x, key.y)));
+                }
+            }
+        }
     }
 
     /// Puts the tiles Vello drew last once it's checked it had room for
