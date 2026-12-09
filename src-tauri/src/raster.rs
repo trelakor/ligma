@@ -29,9 +29,11 @@
 //! with a blend mode, effects, strokes, rounded corners, filters or other
 //! fills, its own or around it, a mask, rounded clipping or anything over
 //! it. Strokes in quick succession replace its image together, as one
-//! undo step, so Figma's undo works as it does for anything else. While
-//! the canvas shows the layer, Figma's copy of it is at no opacity, so
-//! nothing shows twice and what's erased goes. A new image goes in unseen
+//! undo step, so Figma's undo works as it does for anything else. The
+//! canvas shows only what's painted while it's over opaque or empty
+//! pixels; once a stroke reaches see-through ones, or for erasing, blurring
+//! and smudging, Figma's copy goes to no opacity, so nothing shows twice
+//! and what's erased goes. A new image goes in unseen
 //! until Figma has read it, and the canvas goes the frame Figma draws it.
 //! It follows the layer as it's moved, turned or resized, goes at once
 //! when the layer is undone, changed by someone else, hidden or deleted,
