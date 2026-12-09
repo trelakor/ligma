@@ -134,13 +134,13 @@ const PAGE_JS: &str = r##"(() => {
     marquee: `<rect ${STROKE} x="5.5" y="5.5" width="13" height="13" rx="1" stroke-dasharray="2 2"/>`,
     ellipse: `<ellipse ${STROKE} cx="12" cy="12" rx="7" ry="6" stroke-dasharray="2 2"/>`,
     lasso: `<path ${STROKE} d="M8.7 15.6C6.5 14.8 5 13.2 5 11.3 5 8.4 8.1 6 12 6s7 2.4 7 5.3-3.1 5.3-7 5.3q-1.2 0-2.3-.3"/><circle ${STROKE} cx="8.5" cy="16.5" r="1.5"/><path ${STROKE} d="M8 18c-.3.9.1 1.6.8 2"/>`,
-    polygon: `<path ${STROKE} d="M6 17 5 8.5l7-3.5 7 5.5-4 6.5z" stroke-dasharray="2 2"/><circle fill="currentColor" cx="6" cy="17" r="1.25"/><circle fill="currentColor" cx="5" cy="8.5" r="1.25"/><circle fill="currentColor" cx="12" cy="5" r="1.25"/><circle fill="currentColor" cx="19" cy="10.5" r="1.25"/><circle fill="currentColor" cx="15" cy="17" r="1.25"/>`,
+    polygon: `<g transform="translate(12 11.5) scale(.86) translate(-12 -11)"><path ${STROKE} d="M6 17 5 8.5l7-3.5 7 5.5-4 6.5z" stroke-dasharray="2 2"/><circle fill="currentColor" cx="6" cy="17" r="1.4"/><circle fill="currentColor" cx="5" cy="8.5" r="1.4"/><circle fill="currentColor" cx="12" cy="5" r="1.4"/><circle fill="currentColor" cx="19" cy="10.5" r="1.4"/><circle fill="currentColor" cx="15" cy="17" r="1.4"/></g>`,
     wand: `<path ${STROKE} d="m5 19 9.5-9.5"/><path ${STROKE} d="m13 11 1.5 1.5"/><path ${STROKE} d="M17 4v2.5M17 10.5V12m2-4h2.5M12.5 8H14m4.5-2.5 1.2-1.2m-5.4 5.4 1.2-1.2m4.2 0 1.2 1.2"/>`,
     eyedropper: `<path ${STROKE} d="M15.8 5.2a2 2 0 0 1 2.9 2.9l-1.8 1.8.8.8-1.2 1.2-4.6-4.6 1.2-1.2.8.8z"/><path ${STROKE} d="m12.7 9.3-6.4 6.4-.8 2.8 0 0 2.8-.8 6.4-6.4"/>`,
     brush: `<path ${STROKE} d="M18.9 5.1a1.3 1.3 0 0 0-1.8 0l-6.6 7.1 1.3 1.3 7.1-6.6a1.3 1.3 0 0 0 0-1.8z"/><path ${STROKE} d="M10.4 13.4c-1.6-.3-3 .8-3.3 2.4-.2 1.2-.7 2.1-1.6 2.7 2.3.7 4.7.2 5.7-1.5.5-.9.4-2.1-.4-2.9z"/>`,
     pencil: `<path ${STROKE} d="m15.3 5.7 3 3-9.6 9.6-3.9.9.9-3.9z"/><path ${STROKE} d="m13.3 7.7 3 3"/><path fill="currentColor" d="m4.8 19.2.5-2.3 1.8 1.8z"/>`,
     clone: `<circle ${STROKE} cx="12" cy="6.5" r="2"/><path ${STROKE} d="M11 8.5v3h2v-3"/><path ${STROKE} d="M7 11.5h10a1.5 1.5 0 0 1 1.5 1.5v2.5h-13V13A1.5 1.5 0 0 1 7 11.5zM6.5 18.5h11"/>`,
-    heal: `<defs><mask id="ligma-raster-heal-pad"><rect width="24" height="24" fill="#fff"/><g transform="translate(13 13) rotate(-45)" fill="#000"><circle cx="-1.25" cy="-1.25" r=".75"/><circle cx="1.25" cy="-1.25" r=".75"/><circle cx="-1.25" cy="1.25" r=".75"/><circle cx="1.25" cy="1.25" r=".75"/></g></mask></defs><path ${STROKE} stroke-dasharray="1.7 1.5" d="M5 14.6A7 7 0 0 1 14.6 5"/><g transform="translate(13 13) rotate(-45)"><rect ${STROKE} x="-9" y="-4" width="18" height="8" rx="4"/></g><g mask="url(#ligma-raster-heal-pad)"><rect fill="currentColor" x="-3.5" y="-4" width="7" height="8" transform="translate(13 13) rotate(-45)"/></g>`,
+    heal: `<g transform="rotate(-45 12 12)"><rect ${STROKE} x="5" y="9" width="14" height="6" rx="3"/><path ${STROKE} d="M9.5 9v6M14.5 9v6"/><circle fill="currentColor" cx="11.1" cy="11.1" r=".55"/><circle fill="currentColor" cx="12.9" cy="11.1" r=".55"/><circle fill="currentColor" cx="11.1" cy="12.9" r=".55"/><circle fill="currentColor" cx="12.9" cy="12.9" r=".55"/></g>`,
     eraser: `<path ${STROKE} d="m13.4 5.4 5.2 5.2a1 1 0 0 1 0 1.4l-6.5 6.5H8.4l-2.9-2.9a1 1 0 0 1 0-1.4z"/><path ${STROKE} d="m9.2 9.6 5.2 5.2M12.5 18.5h6"/>`,
     magicEraser: `<path ${STROKE} d="m11.4 7.4 5.2 5.2a1 1 0 0 1 0 1.4l-4.5 4.5H8.4l-2.9-2.9a1 1 0 0 1 0-1.4z"/><path ${STROKE} d="m8.2 10.6 4.2 4.2"/><path ${STROKE} d="M17.5 3.5v3m-1.5-1.5h3M20 9v1.5m-.75-.75h1.5"/>`,
     bucket: `<path ${STROKE} d="m10.5 5.5 7 7-6 6a1.4 1.4 0 0 1-2 0l-5-5a1.4 1.4 0 0 1 0-2z"/><path ${STROKE} d="M5 12.5h12.5M8.5 7.5l-2-2"/><path ${STROKE} d="M19.5 14.5s1.5 1.9 1.5 2.9a1.5 1.5 0 0 1-3 0c0-1 1.5-2.9 1.5-2.9z"/>`,
@@ -148,19 +148,22 @@ const PAGE_JS: &str = r##"(() => {
     blur: `<path ${STROKE} d="M12 4.5s5.5 5.8 5.5 9.5a5.5 5.5 0 0 1-11 0c0-3.7 5.5-9.5 5.5-9.5z"/>`,
     sharpen: `<path ${STROKE} d="M12 4.5 17.5 19h-11z"/>`,
     smudge: `<path ${STROKE} d="M10.5 19.5v-4.8l-2.2-2.3a1.2 1.2 0 0 1 1.7-1.7l1.5 1.5V5.7a1.25 1.25 0 0 1 2.5 0v5.1l3.2.7a1.6 1.6 0 0 1 1.2 1.8l-.6 4-.6 2.2"/>`,
-    dodge: `<circle ${STROKE} cx="9.5" cy="9.5" r="4"/><path ${STROKE} d="m12.5 12.5 6.5 6.5"/>`,
-    burn: `<path ${STROKE} d="M8 19.5v-3.8c0-1-1.5-2.2-1.5-4.2a5.5 5.5 0 0 1 11 0c0 2-1.5 3.2-1.5 4.2v3.8"/><circle ${STROKE} cx="12" cy="11.5" r="2"/>`,
-    sponge: `<rect ${STROKE} x="5.5" y="7.5" width="13" height="9" rx="3"/><circle fill="currentColor" cx="9.5" cy="11" r="1"/><circle fill="currentColor" cx="14" cy="10.5" r=".75"/><circle fill="currentColor" cx="12.5" cy="13.5" r=".75"/><circle fill="currentColor" cx="15.5" cy="13.5" r="1"/>`,
+    dodge: `<circle ${STROKE} cx="13.5" cy="10.5" r="4.5"/><path fill="currentColor" d="M10.32 13.68a4.5 4.5 0 0 1 6.36-6.36z"/><path ${STROKE} d="m10.3 13.7-4.8 4.8"/>`,
+    burn: `<circle ${STROKE} cx="9.25" cy="9" r="2.25"/><path ${STROKE} d="M11.5 9.5V6.25a1.25 1.25 0 0 1 2.5 0V11m0-3.25a1.25 1.25 0 0 1 2.5 0V12m0-2.25a1.25 1.25 0 0 1 2.5 0V14a5.5 5.5 0 0 1-5.5 5.5h-.6a5 5 0 0 1-4.2-2.3L6.5 14.6a1.3 1.3 0 0 1 2-1.6l1 1"/>`,
+    sponge: `<path ${STROKE} d="M8.2 6.6c1.4-1.2 3.2-.9 4.3-.4 1.6-.8 3.8-.3 4.8 1.4 1.6.6 2.4 2.5 1.7 4.1.8 1.4.4 3.5-1.2 4.4-.6 1.7-2.6 2.6-4.3 1.9-1.5 1-3.6.8-4.7-.6-1.8-.2-3-1.9-2.7-3.7-1.2-1.3-1.1-3.4.2-4.6 0-1 .5-1.9 1.9-2.5z"/><circle ${STROKE} cx="9.5" cy="10" r="1.25"/><circle ${STROKE} cx="14.25" cy="9.5" r="1"/><circle ${STROKE} cx="12.5" cy="14" r="1.25"/><circle fill="currentColor" cx="16" cy="13.25" r=".6"/>`,
     // The mode: a brush laying down pixels
-    raster: `<path ${STROKE} d="M19.4 4.6a1.4 1.4 0 0 0-2 0l-6.2 6.7 2 2 6.7-6.2a1.4 1.4 0 0 0-.5-2.5z"/><path fill="currentColor" d="M8 13h3v3H8zM5 16h3v3H5zM8 16h3v3H8z"/>`,
+    raster: `<path ${STROKE} d="M19.4 4.6a1.4 1.4 0 0 0-2 0l-6.2 6.7 2 2 6.7-6.2a1.4 1.4 0 0 0-.5-2.5z"/><path ${STROKE} d="M8.5 13.5h3v3h-3zM5.5 16.5h3v3h-3zM8.5 16.5h3v3h-3z"/>`,
+    // Figma's down chevron, on the 24 point grid
+    chevron: `<path fill="currentColor" d="M13.647 10.647a.5.5 0 0 1 .707.707l-2.5 2.5a.5.5 0 0 1-.707 0l-2.5-2.5a.5.5 0 0 1 .707-.707l2.146 2.146z"/>`,
+    help: `<circle ${STROKE} cx="12" cy="12" r="6.5"/><path ${STROKE} d="M10.2 10.2a1.9 1.9 0 0 1 3.7.6c0 1.3-1.9 1.7-1.9 2.9"/><circle fill="currentColor" cx="12" cy="15.75" r=".75"/>`,
   };
   const SMALL = {
-    up: `<path ${STROKE} d="M8 12.5v-9M4.5 7 8 3.5 11.5 7"/>`,
-    down: `<path ${STROKE} d="M8 3.5v9M4.5 9 8 12.5 11.5 9"/>`,
-    add: `<path ${STROKE} d="M8 3.5v9M3.5 8h9"/>`,
-    chevron: `<path fill="currentColor" d="M13.647 10.647a.5.5 0 0 1 .707.707l-2.5 2.5a.5.5 0 0 1-.707 0l-2.5-2.5a.5.5 0 0 1 .707-.707l2.146 2.146z"/>`,
+    up: `<path ${STROKE} d="M8 8 13.5 10.75 8 13.5 2.5 10.75z"/><path ${STROKE} d="M5.75 4.75 8 2.5l2.25 2.25"/>`,
+    down: `<path ${STROKE} d="M8 2.5 13.5 5.25 8 8 2.5 5.25z"/><path ${STROKE} d="M5.75 11.25 8 13.5l2.25-2.25"/>`,
+    add: `<rect ${STROKE} x="3" y="3" width="10" height="10" rx="2"/><path ${STROKE} d="M8 5.75v4.5M5.75 8h4.5"/>`,
+
     check: `<path ${STROKE} d="m4 8.5 2.5 2.5L12 5"/>`,
-    swap: `<path ${STROKE} d="M3 7V5.5A2.5 2.5 0 0 1 5.5 3H9M7.5 1.5 9 3 7.5 4.5"/>`,
+    swap: `<path ${STROKE} d="M3.5 2.75H7a2.25 2.25 0 0 1 2.25 2.25v3.5"/><path ${STROKE} d="M5 1.25 3.5 2.75 5 4.25M7.75 7l1.5 1.5L10.75 7"/>`,
     picker: `<path ${STROKE} d="M10.6 3.4a1.4 1.4 0 0 1 2 2l-1.2 1.2.6.6-.8.8-3.2-3.2.8-.8.6.6z"/><path ${STROKE} d="M8.4 6.2 4 10.6l-.5 1.9 1.9-.5 4.4-4.4"/>`,
     layer: `<path ${STROKE} d="M8 2.5 13.5 5.5 8 8.5 2.5 5.5z"/><path ${STROKE} d="m2.5 8.5 5.5 3 5.5-3"/>`,
   };
@@ -206,6 +209,8 @@ const PAGE_JS: &str = r##"(() => {
   ];
   const GROUP_NAMES = ["Move", "Marquee tools", "Lasso tools", "Magic wand", "Eyedropper", "Brush tools", "Eraser tools", "Spot healing brush", "Clone stamp", "Fill tools", "Blur tools", "Toning tools"];
   const groupOf = (tool) => GROUPS.find((group) => group.includes(tool));
+  // Where the painting tools start, after selecting and sampling
+  const PAINTING = GROUPS.findIndex((group) => group.includes("brush"));
 
   // What each tool's options are, and where they start
   const DEFAULTS = {
@@ -213,7 +218,7 @@ const PAGE_JS: &str = r##"(() => {
     ellipse: { mode: "new", feather: 0 },
     lasso: { mode: "new", feather: 0 },
     polygon: { mode: "new", feather: 0 },
-    wand: { mode: "new", tolerance: 32, contiguous: true, all: false, smooth: true },
+    wand: { mode: "new", tolerance: 32, contiguous: true, all: true, smooth: true },
     eyedropper: { sample: 1, all: true },
     brush: { size: 24, angle: 0, roundness: 100, hardness: 80, opacity: 100, smoothing: 10, pressure: true },
     pencil: { size: 4, angle: 0, roundness: 100, opacity: 100, smoothing: 0, pressure: false },
@@ -352,6 +357,11 @@ const PAGE_JS: &str = r##"(() => {
     mount();
     loop();
     watchDocument(true);
+    if (!prefs.introduced) {
+      prefs.introduced = true;
+      savePrefs();
+      notify(`B paints, ${altKey}[ and ${altKey}] change layers, ? shows every shortcut`);
+    }
   };
   const exit = () => {
     if (!active) return;
@@ -379,7 +389,10 @@ const PAGE_JS: &str = r##"(() => {
   // the CSS that previews each. Figma's Plus darker and Plus lighter are
   // Photoshop's Linear burn and Linear dodge
   const BLENDS = [
-    [["NORMAL", "Normal", "normal"]],
+    [
+      ["PASS_THROUGH", "Pass through", "normal"],
+      ["NORMAL", "Normal", "normal"],
+    ],
     [
       ["DARKEN", "Darken", "darken"],
       ["MULTIPLY", "Multiply", "multiply"],
@@ -416,7 +429,8 @@ const PAGE_JS: &str = r##"(() => {
       mode = node?.blendMode ?? "NORMAL";
       if ((mode === "NORMAL" || mode === "PASS_THROUGH") && paint?.blendMode) mode = paint.blendMode;
     } catch {}
-    return BLEND.has(mode) ? mode : "NORMAL";
+    // Pass through draws as Normal does, for a layer that isn't a group
+    return BLEND.has(mode) && mode !== "PASS_THROUGH" ? mode : "NORMAL";
   };
 
   // ---------------------------------------------------------------------
@@ -465,6 +479,19 @@ const PAGE_JS: &str = r##"(() => {
     } catch {
       return null;
     }
+  };
+  // A layer locked in Figma, or in a locked group or frame, isn't painted,
+  // as Photoshop keeps locked pixels: said, and true
+  const lockedAt = (node) => {
+    try {
+      for (let at = node; at && at.type !== "PAGE"; at = at.parent) {
+        if (at.locked) {
+          notify(at === node ? "This layer is locked. Unlock it to paint on it" : `${at.name} is locked. Unlock it to paint in it`);
+          return true;
+        }
+      }
+    } catch {}
+    return false;
   };
   const isRaster = (node) => !!node && !node.removed && "fills" in node && node.width > 0 && node.height > 0 && imageIndex(node) >= 0;
   const rasterNode = () => {
@@ -835,7 +862,7 @@ const PAGE_JS: &str = r##"(() => {
         figma.commitUndo();
       } catch {
         uncover();
-        notify("Couldn't update the layer");
+        notify("Couldn't save the strokes to the layer. Undo and try again");
       } finally {
         t.pending--;
       }
@@ -1837,6 +1864,7 @@ const PAGE_JS: &str = r##"(() => {
     const figma = api();
     const tool = prefs.tool;
     const node = rasterNode();
+    if (lockedAt(node)) return null;
     // A new layer still on its way to Figma takes more strokes meanwhile
     if (!node && target && !target.node && target.place) return { tool, points: [], ready: Promise.resolve(target) };
     // With nothing selected and no frame under the pointer, the raster layer
@@ -2345,6 +2373,7 @@ const PAGE_JS: &str = r##"(() => {
   const bucket = async (page) => {
     const figma = api();
     let node = rasterNode();
+    if (lockedAt(node)) return;
     let t;
     if (!node) t = blank(placement(figma, page));
     else t = await read(node);
@@ -2352,7 +2381,7 @@ const PAGE_JS: &str = r##"(() => {
     const o = prefs.options.bucket;
     const at = pixelAt(t, page);
     if (!inside(t, at)) return;
-    const source = o.all ? await composited(t) : t.base;
+    const source = o.all ? await working("Sampling every layer…", () => composited(t)) : t.base;
     const region = maskCanvas(floodMask(pixelsOf(source), at[0], at[1], o.tolerance, o.contiguous), t.W, t.H, true);
     const live = canvasOf(t.W, t.H);
     const ctx = live.getContext("2d");
@@ -2381,6 +2410,7 @@ const PAGE_JS: &str = r##"(() => {
   const fillSelection = async (color) => {
     const node = rasterNode();
     if (!node) return notify("Select an image layer");
+    if (lockedAt(node)) return;
     const t = await read(node);
     const live = canvasOf(t.W, t.H);
     const ctx = live.getContext("2d");
@@ -2408,6 +2438,7 @@ const PAGE_JS: &str = r##"(() => {
   const magicErase = async (page) => {
     const node = rasterNode();
     if (!node) return notify("Select an image layer to erase from");
+    if (lockedAt(node)) return;
     const t = await read(node);
     const o = prefs.options.magicEraser;
     const at = pixelAt(t, page);
@@ -2476,11 +2507,20 @@ const PAGE_JS: &str = r##"(() => {
     healSession = { session, t, base };
     return session;
   };
+  // Escape drops the heals waiting, and the one healing stops
+  let healAbort = new AbortController();
+  const cancelHeal = () => {
+    if (!healPending) return;
+    healAbort.abort();
+    healAbort = new AbortController();
+    healPending = null;
+  };
   const healStroke = (done) => {
     const handOff = window.__ligmaHandOff;
-    if (!handOff) return notify("Spot healing isn't available");
+    if (!handOff) return notify("Spot healing isn't available in this window");
     healPending = done;
-    healQueue = healQueue.then(async () => {
+    const signal = healAbort.signal;
+    healQueue = healQueue.then(() => (signal.aborted ? null : working("Healing…", async () => {
       try {
         const t = await done.ready;
         if (!t) return;
@@ -2495,7 +2535,7 @@ const PAGE_JS: &str = r##"(() => {
         for (let tries = 0; !reply; tries++) {
           const session = await openHeal(t, handOff);
           try {
-            reply = JSON.parse(await handOff("heal", healRequest({ op: "heal", session, strokes: [stroke], mode: prefs.options.heal.type }), null, "", null, HEAL_PATIENCE));
+            reply = JSON.parse(await handOff("heal", healRequest({ op: "heal", session, strokes: [stroke], mode: prefs.options.heal.type }), null, "", signal, HEAL_PATIENCE));
           } catch (reason) {
             // Closed by the image bar's Heal meanwhile: opened again, once
             if (reason !== "closed" || tries) throw reason;
@@ -2529,11 +2569,11 @@ const PAGE_JS: &str = r##"(() => {
         // selection kept some of the heal out
         if (!mask && healSession?.t === t) healSession.base = t.base;
       } catch (reason) {
-        if (reason !== "empty" && reason !== "cancelled") notify("Couldn't heal");
+        if (reason !== "empty" && reason !== "cancelled") notify("Couldn't heal that. Try a smaller area, or Scrub");
       } finally {
         if (healPending === done) healPending = null;
       }
-    });
+    })));
   };
 
   // The magic wand: picks what's like the pixel clicked. With All layers,
@@ -2780,6 +2820,7 @@ const PAGE_JS: &str = r##"(() => {
       ui.heal.setAttribute("stroke-width", Math.max(1, healed.size * scale * v.zoom).toFixed(2));
     }
     setPath(ui.heal, heal);
+    ui.heal.classList.toggle("pending", !!healed && healed !== drag);
     // The brush, its size and shape. The layer's grid, if it's the one
     // read, or a new layer's
     const o = options();
@@ -2828,6 +2869,7 @@ const PAGE_JS: &str = r##"(() => {
   const cursorFor = (radius) => {
     if (!pointer.over || prefs.tool === "move" || space) return null;
     if (alt && PICKS.has(prefs.tool)) return CURSORS.eyedropper;
+    if (busy.size && !drag) return "progress";
     if (TOOLS[prefs.tool].paints) return radius >= 3 ? "none" : "crosshair";
     return CURSORS[prefs.tool] ?? "crosshair";
   };
@@ -2862,6 +2904,7 @@ const PAGE_JS: &str = r##"(() => {
   let space = false;
   // Alt held: the painting tools pick a color instead, as in Photoshop
   let alt = false;
+  const unbound = new Set();
   const PICKS = new Set(["brush", "pencil", "bucket", "gradient"]);
   const cancelAll = () => {
     if (drag?.kind === "paint") {
@@ -2885,7 +2928,7 @@ const PAGE_JS: &str = r##"(() => {
       type,
       (event) => {
         if (!active) return;
-        if (type === "pointerdown" && menuOpen() && !event.target.closest?.(`[${ATTR}-menu], [${ATTR}-picker], [${ATTR}-tip], [${ATTR}-bar] .tip, [${ATTR}-bar] .blend, [${ATTR}-tools] .chevron, [${ATTR}-tools] .swatch`)) closeMenus();
+        if (type === "pointerdown" && menuOpen() && !event.target.closest?.(`[${ATTR}-menu], [${ATTR}-picker], [${ATTR}-tip], [${ATTR}-help], [${ATTR}-bar] .tip, [${ATTR}-bar] .blend, [${ATTR}-bar] .help, [${ATTR}-tools] .chevron, [${ATTR}-tools] .swatch`)) closeMenus();
         if (type === "pointermove" || type === "pointerdown") {
           pointer.over = onCanvas(event);
           pointer.x = event.clientX;
@@ -2962,15 +3005,16 @@ const PAGE_JS: &str = r##"(() => {
     if (tool === "heal") {
       const node = rasterNode();
       if (!node) return notify("Select an image layer to heal");
+      if (lockedAt(node)) return;
       const ready = read(node);
       drag = { ...base, kind: "heal", points: [page], size: options().size, ready, layer: null };
       const started = drag;
       ready.then((t) => (started.layer = t)).catch(() => {});
       return;
     }
-    if (tool === "wand") return void wand(page, selectMode(event)).catch(() => notify("Couldn't read the layer"));
-    if (tool === "bucket") return void bucket(page).catch(() => notify("Couldn't fill"));
-    if (tool === "magicEraser") return void magicErase(page).catch(() => notify("Couldn't erase"));
+    if (tool === "wand") return void wand(page, selectMode(event)).catch(() => notify("Couldn't read the layer. Try again once its image has loaded"));
+    if (tool === "bucket") return void bucket(page).catch(() => notify("Couldn't fill. Try again, or turn off All layers"));
+    if (tool === "magicEraser") return void magicErase(page).catch(() => notify("Couldn't erase. Try again once the layer's image has loaded"));
     if (tool === "eyedropper") {
       drag = { ...base, kind: "sample", background: event.altKey };
       sample(page, event.altKey).catch(() => {});
@@ -2988,6 +3032,7 @@ const PAGE_JS: &str = r##"(() => {
     }
     if (tool === "gradient") {
       const node = rasterNode();
+      if (lockedAt(node)) return;
       const ready = node ? read(node) : Promise.resolve(blank(placement(figma, page)));
       drag = { ...base, kind: "gradient", to: null, fresh: !node, ready };
       ready
@@ -3041,7 +3086,7 @@ const PAGE_JS: &str = r##"(() => {
       })
       .catch(() => {
         stroke.cancelled = true;
-        notify("Couldn't read the layer");
+        notify("Couldn't read the layer. Try again once its image has loaded");
         if (drag?.stroke === stroke) drag = null;
       });
   };
@@ -3172,11 +3217,20 @@ const PAGE_JS: &str = r##"(() => {
       const key = event.key.length === 1 ? event.key.toUpperCase() : event.key;
       const handled = () => swallow(event);
       if (event.key === "Escape") {
-        if (polygon || drag || menuOpen()) {
+        if (polygon || drag || menuOpen() || healPending) {
           handled();
           closeMenus();
           cancelAll();
-        }
+          cancelHeal();
+        } else if (rasterNode()) handled();
+        // Figma's would select the frame around the layer, and the next
+        // stroke would paint a new layer there
+        return;
+      }
+      if (event.key === "?" && !mod && !event.altKey) {
+        handled();
+        const help = ui.bar?.querySelector(".help");
+        if (help) openHelp(help);
         return;
       }
       if (event.key === "Enter" && polygon) return void (handled(), closePolygon());
@@ -3193,7 +3247,7 @@ const PAGE_JS: &str = r##"(() => {
         if (key === "D" && !event.shiftKey) return void (handled(), setSelection(null));
         if (key === "A" && !event.shiftKey && rasterNode()) return void (handled(), selectAll());
         if (key === "I" && event.shiftKey) return void (handled(), invert());
-        if (key === "J" && rasterNode()) return void (handled(), layerVia(event.shiftKey).catch(() => notify("Couldn't make the layer")));
+        if (key === "J" && rasterNode()) return void (handled(), layerVia(event.shiftKey).catch(() => notify("Couldn't make the layer. Try again once the layer's image has loaded")));
         if (key === "N" && event.shiftKey) return void (handled(), newLayer());
         if ((key === "C" || key === "X") && !event.shiftKey && selection && rasterNode()) return void (handled(), copyPixels(key === "X"));
         if ((event.key === "Backspace" || event.key === "Delete") && rasterNode()) return void (handled(), fillSelection(prefs.background));
@@ -3235,7 +3289,15 @@ const PAGE_JS: &str = r##"(() => {
       }
       // Figma's own tools stay out of the way: a key for one would pick it
       // with no button to show it
-      if (/^Key[A-Z]$/.test(event.code) && !event.shiftKey && key !== "H") handled();
+      // Figma's own tool keys are kept out, as no button would show them:
+      // said once each, so a key that does nothing isn't a mystery
+      if (/^Key[A-Z]$/.test(event.code) && !event.shiftKey && key !== "H") {
+        handled();
+        if (!unbound.has(key)) {
+          unbound.add(key);
+          notify(`${key} isn't a Raster mode shortcut. ? shows them all`);
+        }
+      }
     },
     true,
   );
@@ -3460,6 +3522,39 @@ const PAGE_JS: &str = r##"(() => {
       picker.hsv[0] = clamp((event.clientX - rect.left) / rect.width, 0, 0.9999) * 360;
       setColor(which, fromHsv(picker.hsv), false);
     };
+    // By keyboard too: the area's arrows move saturation across and
+    // brightness up and down, the hue's turn it, Shift by ten
+    const sliders = () => {
+      const [h, sat, val] = picker.hsv;
+      area.setAttribute("aria-valuetext", `Saturation ${Math.round(sat * 100)}%, brightness ${Math.round(val * 100)}%`);
+      hue.setAttribute("aria-valuenow", String(Math.round(h)));
+    };
+    Object.assign(area, { tabIndex: 0 });
+    area.setAttribute("role", "slider");
+    area.setAttribute("aria-label", "Saturation and brightness");
+    Object.assign(hue, { tabIndex: 0 });
+    hue.setAttribute("role", "slider");
+    hue.setAttribute("aria-label", "Hue");
+    hue.setAttribute("aria-valuemin", "0");
+    hue.setAttribute("aria-valuemax", "360");
+    area.addEventListener("keydown", (event) => {
+      const step = event.shiftKey ? 0.1 : 0.01;
+      const move = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, step], ArrowDown: [0, -step] }[event.key];
+      if (!move) return;
+      event.preventDefault();
+      picker.hsv[1] = clamp(picker.hsv[1] + move[0], 0, 1);
+      picker.hsv[2] = clamp(picker.hsv[2] + move[1], 0, 1);
+      setColor(which, fromHsv(picker.hsv));
+      sliders();
+    });
+    hue.addEventListener("keydown", (event) => {
+      const turn = { ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1 }[event.key];
+      if (!turn) return;
+      event.preventDefault();
+      picker.hsv[0] = (picker.hsv[0] + turn * (event.shiftKey ? 10 : 1) + 360) % 360;
+      setColor(which, fromHsv(picker.hsv));
+      sliders();
+    });
     for (const [element, handler] of [
       [area, fromArea],
       [hue, fromHue],
@@ -3493,6 +3588,7 @@ const PAGE_JS: &str = r##"(() => {
     root.style.left = `${clamp(rect.left + rect.width / 2 - box.width / 2, 8, innerWidth - box.width - 8)}px`;
     root.style.top = `${Math.max(8, rect.top - box.height - 12)}px`;
     syncPicker();
+    sliders();
   };
   const syncPicker = () => {
     if (!picker) return;
@@ -3529,23 +3625,23 @@ const PAGE_JS: &str = r##"(() => {
       const tools = make("div", { [`${ATTR}-ui`]: true, [`${ATTR}-tools`]: true, role: "group", "aria-label": "Raster tools" });
       // Layers: compact, on the very left
       const layers = tools.appendChild(make("div", { class: "layers", role: "group", "aria-label": "Layers" }));
-      const up = layers.appendChild(button("Layer above", `${altKey}]`, SMALL.up, 16));
+      const up = layers.appendChild(button("Select the layer above", `${altKey}]`, SMALL.up, 16));
       const add = layers.appendChild(button("New layer", `${mac ? "⇧⌘" : "Ctrl+Shift+"}N`, SMALL.add, 16));
-      const downward = layers.appendChild(button("Layer below", `${altKey}[`, SMALL.down, 16));
+      const downward = layers.appendChild(button("Select the layer below", `${altKey}[`, SMALL.down, 16));
       up.addEventListener("click", () => step(1));
       add.addEventListener("click", () => newLayer());
       downward.addEventListener("click", () => step(-1));
       tools.appendChild(make("div", { class: "divider" }));
       const groups = tools.appendChild(make("div", { class: "groups" }));
       ui.groupButtons = GROUPS.map((group, index) => {
-        const wrap = groups.appendChild(make("div", { class: "group", role: "group" }));
+        const wrap = groups.appendChild(make("div", { class: index === PAINTING ? "group section" : "group", role: "group" }));
         const main = wrap.appendChild(make("button", { type: "button", class: "tool", "data-fullscreen-prevent-event-capture": "true", "aria-pressed": "false" }));
         main.addEventListener("click", () => pick(prefs.picked[index] && group.includes(prefs.picked[index]) ? prefs.picked[index] : group[0]));
         let chevron = null;
         if (group.length > 1) {
           chevron = wrap.appendChild(make("button", { type: "button", class: "chevron", "aria-haspopup": "menu", "aria-expanded": "false", "data-fullscreen-prevent-event-capture": "true" }));
-          chevron.innerHTML = icon(SMALL.chevron);
-          tooltip(chevron, GROUP_NAMES[index]);
+          chevron.innerHTML = icon(ICONS.chevron);
+          tooltip(chevron, GROUP_NAMES[index], `${mac ? "⇧" : "Shift+"}${TOOLS[group[0]].key}`);
           chevron.addEventListener("click", () => openMenu(index, chevron));
         }
         return { wrap, main, chevron, group, index };
@@ -3567,6 +3663,14 @@ const PAGE_JS: &str = r##"(() => {
       background.addEventListener("click", () => openPicker("background", background));
       swap.addEventListener("click", swapColors);
       reset.addEventListener("click", resetColors);
+      tools.addEventListener("keydown", (event) => {
+        if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+        const all = [...tools.querySelectorAll("button")];
+        const at = all.indexOf(document.activeElement);
+        if (at < 0) return;
+        event.preventDefault();
+        all[(at + (event.key === "ArrowRight" ? 1 : all.length - 1)) % all.length].focus();
+      });
       Object.assign(ui, { tools, foreground, background });
     }
     if (ui.tools.nextElementSibling !== carousel) carousel.before(ui.tools);
@@ -3600,7 +3704,7 @@ const PAGE_JS: &str = r##"(() => {
 
   // A group's tools, Figma's flyout menu
   let menu = null;
-  const menuOpen = () => !!(menu || picker || tipPopover || blendMenu);
+  const menuOpen = () => !!(menu || picker || tipPopover || blendMenu || helpPopover);
   const closeMenus = () => {
     if (menu) {
       menu.chevron.setAttribute("aria-expanded", "false");
@@ -3622,6 +3726,11 @@ const PAGE_JS: &str = r##"(() => {
       tipPopover.anchor.setAttribute("aria-expanded", "false");
       tipPopover = null;
     }
+    if (helpPopover) {
+      helpPopover.root.remove();
+      helpPopover.anchor.setAttribute("aria-expanded", "false");
+      helpPopover = null;
+    }
   };
   const openMenu = (index, chevron) => {
     if (menu?.index === index) return closeMenus();
@@ -3632,7 +3741,7 @@ const PAGE_JS: &str = r##"(() => {
     const items = group.map((tool) => {
       const info = TOOLS[tool];
       const item = list.appendChild(make("li", { role: "menuitemradio", tabindex: "-1", "aria-checked": String(prefs.tool === tool || (!group.includes(prefs.tool) && (prefs.picked[index] ?? group[0]) === tool)) }));
-      item.innerHTML = `<span class="row"><span class="check">${icon(SMALL.check, 16)}</span><span class="glyph">${icon(ICONS[info.icon])}</span><span class="name"></span><span class="key">${(group.indexOf(tool) ? (mac ? "⇧" : "Shift+") : "") + info.key}</span></span>`;
+      item.innerHTML = `<span class="row"><span class="check">${icon(SMALL.check, 16)}</span><span class="glyph">${icon(ICONS[info.icon])}</span><span class="name"></span><span class="key">${info.key}</span></span>`;
       item.querySelector(".name").textContent = info.label;
       item.addEventListener("click", () => {
         closeMenus();
@@ -3656,8 +3765,9 @@ const PAGE_JS: &str = r##"(() => {
     document.body.append(root);
     const rect = chevron.closest(".group").getBoundingClientRect();
     const box = root.getBoundingClientRect();
+    const bar = ui.bar?.isConnected ? ui.bar.getBoundingClientRect() : null;
     root.style.left = `${clamp(rect.left, 8, innerWidth - box.width - 8)}px`;
-    root.style.top = `${rect.top - box.height - 14}px`;
+    root.style.top = `${Math.max(8, (bar?.height ? bar.top - 8 : rect.top - 14) - box.height)}px`;
     chevron.setAttribute("aria-expanded", "true");
     menu = { index, root, chevron };
     (items.find((item) => item.getAttribute("aria-checked") === "true") ?? items[0]).focus();
@@ -3669,10 +3779,10 @@ const PAGE_JS: &str = r##"(() => {
   // selection, as Photoshop shows a tool's options
 
   const SELECT_MODES = [
-    ["new", "New selection", `<rect ${STROKE} x="3.5" y="3.5" width="9" height="9" rx="1"/>`],
-    ["add", "Add to selection", `<rect ${STROKE} x="2.5" y="2.5" width="7" height="7" rx="1"/><path ${STROKE} d="M9.5 6.5h3a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1v-3"/>`],
-    ["subtract", "Subtract from selection", `<rect ${STROKE} x="2.5" y="2.5" width="7" height="7" rx="1"/><path ${STROKE} stroke-dasharray="1.5 1.5" d="M9.5 6.5h3a1 1 0 0 1 1 1v5a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1v-3"/>`],
-    ["intersect", "Intersect with selection", `<path ${STROKE} stroke-dasharray="1.5 1.5" d="M2.5 9.5v-6a1 1 0 0 1 1-1h5a1 1 0 0 1 1 1M13.5 6.5v6a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1"/><rect fill="currentColor" x="6.5" y="6.5" width="3" height="3"/>`],
+    ["new", "New selection", `<rect fill="currentColor" x="3.5" y="3.5" width="9" height="9" rx="1"/>`],
+    ["add", "Add to selection", `<path fill="currentColor" d="M3 3h6v3.5h4V13H6.5V9.5H3z"/>`],
+    ["subtract", "Subtract from selection", `<path fill="currentColor" d="M3 3h6v3.5H6.5v3H3z"/><path ${STROKE} d="M6.5 6.5H13V13H6.5z"/>`],
+    ["intersect", "Intersect with selection", `<path ${STROKE} d="M3 3h6v6H3zM6.5 6.5H13V13H6.5z"/><path fill="currentColor" d="M6.5 6.5H9V9H6.5z"/>`],
   ];
   const FIELDS = {
     size: { label: "Size", min: 1, max: 2500, unit: "px", tip: "Brush size, in the layer's pixels", keys: "[ ]" },
@@ -3690,14 +3800,14 @@ const PAGE_JS: &str = r##"(() => {
   const TOGGLES = {
     pressure: ["Pressure", "Pen pressure sets the size"],
     contiguous: ["Contiguous", "Only colors touching the one clicked"],
-    all: ["All layers", "Sample what's drawn: everything in the selected group or frame, not only one layer"],
+    all: ["All layers", "Sample every layer in the frame, not only this one"],
     smooth: ["Anti-alias", "Smooths the selection's edge"],
     aligned: ["Aligned", "Each stroke carries on from where the last left off"],
     reverse: ["Reverse", "Swap the gradient's ends"],
   };
   const CHOICES = {
     shape: ["Shape", [["linear", "Linear"], ["radial", "Radial"]]],
-    colors: ["Colors", [["background", "To background"], ["clear", "To clear"]]],
+    colors: ["Colors", [["background", "To background"], ["clear", "To transparent"]]],
     sample: ["Sample", [[1, "Point"], [3, "3 × 3"], [5, "5 × 5"]]],
     saturate: ["Mode", [[false, "Desaturate"], [true, "Saturate"]]],
     type: [
@@ -3709,9 +3819,37 @@ const PAGE_JS: &str = r##"(() => {
     ],
   };
   const ORDER = ["mode", "size", "tip", "hardness", "opacity", "strength", "exposure", "flow", "smoothing", "tolerance", "feather", "shape", "colors", "sample", "saturate", "type", "pressure", "contiguous", "all", "smooth", "aligned", "reverse"];
+  // Where a tool's options differ from that order, Photoshop's own
+  const TOOL_ORDER = {
+    bucket: ["tolerance", "contiguous", "all", "opacity"],
+    magicEraser: ["tolerance", "contiguous", "opacity"],
+    wand: ["mode", "tolerance", "smooth", "contiguous", "all"],
+  };
 
   const buildBar = () => {
     ui.bar = make("div", { [`${ATTR}-ui`]: true, [`${ATTR}-bar`]: true, role: "toolbar", "aria-label": "Tool options", "data-fullscreen-prevent-event-capture": "true" });
+    ui.status = make("span", { class: "status", role: "status", "aria-live": "polite" });
+  };
+  // Work that takes a moment, said in the bar and by the cursor until it's
+  // done: spot healing, and sampling every layer
+  const busy = new Map();
+  let busyId = 0;
+  const working = async (label, run) => {
+    const id = ++busyId;
+    busy.set(id, label);
+    renderStatus();
+    try {
+      return await run();
+    } finally {
+      busy.delete(id);
+      renderStatus();
+    }
+  };
+  const renderStatus = () => {
+    if (!ui.status) return;
+    const label = [...busy.values()].at(-1) ?? "";
+    if (ui.status.textContent !== label) ui.status.textContent = label;
+    ui.status.hidden = !label;
   };
   let barKey = "";
   // The layer painted on, and the selection, as the bar shows them
@@ -3747,13 +3885,19 @@ const PAGE_JS: &str = r##"(() => {
     const layer = bar.appendChild(make("div", { class: "layer" }));
     layer.innerHTML = icon(SMALL.layer, 16);
     const label = layer.appendChild(make("span"));
+    // With no image layer, what to do instead, said
+    let empty = "";
     if (raster) {
       label.textContent = name;
       tooltip(layer, "Painting on this layer");
     } else {
       label.textContent = node ? `${name}` : "No layer";
       layer.classList.add("muted");
-      tooltip(layer, (TOOLS[tool].paints && tool !== "heal") || tool === "bucket" || tool === "gradient" ? "Painting adds a new layer" : "Select an image layer");
+      const adds = (TOOLS[tool].paints && tool !== "heal") || tool === "bucket" || tool === "gradient";
+      tooltip(layer, adds ? "Painting adds a new layer" : "Select an image layer");
+      // The eyedropper, and the wand with All layers, need none
+      const anywhere = tool === "eyedropper" || (tool === "wand" && o.all);
+      if (tool !== "move" && !anywhere) empty = adds ? "Paint to add a layer" : "Select an image layer";
     }
     // Its blend mode, beside it, as in Photoshop's layers panel
     if (node && blend) layer.appendChild(blendButton(node));
@@ -3761,7 +3905,11 @@ const PAGE_JS: &str = r##"(() => {
       bar.appendChild(make("div", { class: "divider" }));
       bar.appendChild(make("span", { class: "hint", text: "Select, move and resize layers as in Design" }));
     }
-    for (const name of ORDER) {
+    if (empty) {
+      bar.appendChild(make("div", { class: "divider" }));
+      bar.appendChild(make("span", { class: "hint", text: empty }));
+    }
+    for (const name of TOOL_ORDER[tool] ?? ORDER) {
       if (name === "tip" ? o.angle === undefined : o[name] === undefined) continue;
       // The tip sits with the size, as one
       if (name !== "tip") bar.appendChild(make("div", { class: "divider" }));
@@ -3776,7 +3924,7 @@ const PAGE_JS: &str = r##"(() => {
     }
     if (tool === "clone") {
       bar.appendChild(make("div", { class: "divider" }));
-      bar.appendChild(make("span", { class: "hint", text: cloneSource ? "Source set" : `${mac ? "Option" : "Alt"}-click to set the source` }));
+      bar.appendChild(make("span", { class: "hint", text: cloneSource ? `Source set · ${mac ? "Option" : "Alt"}-click to change it` : `${mac ? "Option" : "Alt"}-click to set the source` }));
     }
     if (selection) {
       bar.appendChild(make("div", { class: "divider" }));
@@ -3789,10 +3937,18 @@ const PAGE_JS: &str = r##"(() => {
       if (node) {
         bar.appendChild(make("div", { class: "divider" }));
         const maskButton = bar.appendChild(make("button", { type: "button", class: "text", text: "Mask" }));
-        tooltip(maskButton, "Mask the layer to the selection", `${mac ? "⌥" : "Alt+"}click to hide it instead`);
-        maskButton.addEventListener("click", (event) => maskLayer(event.altKey).catch(() => notify("Couldn't make the mask")));
+        tooltip(maskButton, `Mask the layer to the selection. ${mac ? "Option" : "Alt"}-click hides it instead`);
+        maskButton.addEventListener("click", (event) => maskLayer(event.altKey).catch(() => notify("Couldn't make the mask. Try again with the layer selected")));
       }
     }
+    // What's working, and the shortcuts
+    bar.appendChild(ui.status);
+    const help = bar.appendChild(make("button", { type: "button", class: "help", "aria-haspopup": "dialog", "aria-expanded": String(!!helpPopover) }));
+    help.innerHTML = icon(ICONS.help);
+    tooltip(help, "Shortcuts", "?");
+    help.addEventListener("click", () => openHelp(help));
+    if (helpPopover) helpPopover.anchor = help;
+    renderStatus();
     placeBar();
   };
   const changed = () => {
@@ -3801,10 +3957,17 @@ const PAGE_JS: &str = r##"(() => {
   };
 
   // The layer's blend mode, set on the layer in Figma as one undo step
+  const nodeBlend = (node) => {
+    try {
+      return BLEND.has(node.blendMode) ? node.blendMode : "NORMAL";
+    } catch {
+      return "NORMAL";
+    }
+  };
   const blendButton = (node) => {
-    const mode = blendOf(node, null);
+    const mode = nodeBlend(node);
     const button = make("button", { type: "button", class: "blend", "aria-haspopup": "menu", "aria-expanded": "false" }, make("span", { text: BLEND.get(mode).label }));
-    button.insertAdjacentHTML("beforeend", icon(SMALL.chevron, 24));
+    button.insertAdjacentHTML("beforeend", icon(ICONS.chevron, 24));
     tooltip(button, "Blend mode");
     button.addEventListener("click", () => openBlend(node, button));
     return button;
@@ -3813,7 +3976,7 @@ const PAGE_JS: &str = r##"(() => {
   const openBlend = (node, anchor) => {
     if (blendMenu) return closeMenus();
     closeMenus();
-    const current = blendOf(node, null);
+    const current = nodeBlend(node);
     // Hovering a mode tries it on the layer, as Figma's own blend menu
     // does, so it's Figma that shows it. Nothing's kept until one's picked;
     // closing the menu puts the layer's own back
@@ -3854,15 +4017,24 @@ const PAGE_JS: &str = r##"(() => {
           }
           renderBar();
         });
+        // Tried a moment after the pointer stops on it, so sweeping the
+        // menu doesn't write every mode to the file
+        let dwell = 0;
         item.addEventListener("pointermove", () => {
-          item.focus();
-          preview(mode);
+          if (document.activeElement !== item) item.focus({ preventScroll: true });
+          clearTimeout(dwell);
+          dwell = setTimeout(() => preview(mode), 90);
         });
-        item.addEventListener("focus", () => preview(mode));
+        item.addEventListener("pointerleave", () => clearTimeout(dwell));
+        item.addEventListener("keyup", () => preview(mode));
         item.addEventListener("keydown", (event) => {
           const at = items.indexOf(item);
-          if (event.key === "ArrowDown") items[(at + 1) % items.length].focus();
-          else if (event.key === "ArrowUp") items[(at + items.length - 1) % items.length].focus();
+          const go = (next) => {
+            next.focus();
+            next.dispatchEvent(new KeyboardEvent("keyup"));
+          };
+          if (event.key === "ArrowDown") go(items[(at + 1) % items.length]);
+          else if (event.key === "ArrowUp") go(items[(at + items.length - 1) % items.length]);
           else if (event.key === "Enter" || event.key === " ") item.click();
           else if (event.key === "Escape") {
             closeMenus();
@@ -3882,6 +4054,83 @@ const PAGE_JS: &str = r##"(() => {
     anchor.setAttribute("aria-expanded", "true");
     blendMenu = { root, anchor, restore: () => original && preview(original) };
     (items.find((item) => item.getAttribute("aria-checked") === "true") ?? items[0]).focus();
+  };
+
+  // Every shortcut, Photoshop's, in one sheet: the bar's ? button, or ?
+  let helpPopover = null;
+  const SHORTCUTS = () => [
+    [
+      "Tools",
+      [
+        ["Move", "V"],
+        ["Marquee", "M"],
+        ["Lasso", "L"],
+        ["Magic wand", "W"],
+        ["Eyedropper", "I"],
+        ["Brush, pencil", "B"],
+        ["Eraser, magic eraser", "E"],
+        ["Spot healing brush", "J"],
+        ["Clone stamp", "S"],
+        ["Paint bucket, gradient", "G"],
+        ["Blur, sharpen, smudge", "R"],
+        ["Dodge, burn, sponge", "O"],
+        ["Next tool in the group", `${mac ? "⇧" : "Shift+"}key`],
+      ],
+    ],
+    [
+      "Painting",
+      [
+        ["Smaller, larger brush", "[ ]"],
+        ["Softer, harder brush", `${mac ? "⇧" : "Shift+"}[ ]`],
+        ["Opacity 10% to 100%", "1–0"],
+        ["Line from the last stroke", `${mac ? "⇧" : "Shift+"}click`],
+        ["Pick a color", `${mac ? "⌥" : "Alt+"}click`],
+        ["Swap colors", "X"],
+        ["Default colors", "D"],
+      ],
+    ],
+    [
+      "Selection",
+      [
+        ["Add, subtract", `${mac ? "⇧, ⌥" : "Shift, Alt"}`],
+        ["Select all", `${modKey}A`],
+        ["Deselect", `${modKey}D`],
+        ["Invert", `${mac ? "⇧⌘" : "Ctrl+Shift+"}I`],
+        ["Clear", "Delete"],
+        ["Fill with foreground", `${mac ? "⌥" : "Alt+"}Delete`],
+        ["Fill with background", `${modKey}Delete`],
+        ["Copy, cut pixels", `${modKey}C, ${modKey}X`],
+      ],
+    ],
+    [
+      "Layers",
+      [
+        ["Layer above, below", `${altKey}] ${altKey}[`],
+        ["New layer", `${mac ? "⇧⌘" : "Ctrl+Shift+"}N`],
+        ["Layer via copy, cut", `${modKey}J, ${mac ? "⇧⌘" : "Ctrl+Shift+"}J`],
+      ],
+    ],
+  ];
+  const openHelp = (anchor) => {
+    if (helpPopover) return closeMenus();
+    closeMenus();
+    const root = make("div", { [`${ATTR}-ui`]: true, [`${ATTR}-help`]: true, "data-fullscreen-prevent-event-capture": "true", role: "dialog", "aria-label": "Shortcuts" });
+    root.appendChild(make("div", { class: "title" }, make("span", { text: "Shortcuts" })));
+    const columns = root.appendChild(make("div", { class: "columns" }));
+    const sides = [columns.appendChild(make("div")), columns.appendChild(make("div"))];
+    for (const [heading, rows] of SHORTCUTS()) {
+      const section = sides[heading === "Tools" || heading === "Layers" ? 0 : 1].appendChild(make("section"));
+      section.appendChild(make("h2", { text: heading }));
+      const list = section.appendChild(make("dl"));
+      for (const [what, keys] of rows) list.append(make("dt", { text: what }), make("dd", { text: keys }));
+    }
+    document.body.append(root);
+    const rect = anchor.getBoundingClientRect();
+    const box = root.getBoundingClientRect();
+    root.style.left = `${clamp(rect.right - box.width, 8, innerWidth - box.width - 8)}px`;
+    root.style.top = `${Math.max(8, rect.top - box.height - 12)}px`;
+    anchor.setAttribute("aria-expanded", "true");
+    helpPopover = { root, anchor };
   };
 
   // The brush tip's angle and roundness, Photoshop's dial: a circle with
@@ -3914,7 +4163,9 @@ const PAGE_JS: &str = r##"(() => {
     if (tipPopover) return closeMenus();
     closeMenus();
     const root = make("div", { [`${ATTR}-ui`]: true, [`${ATTR}-tip`]: true, "data-fullscreen-prevent-event-capture": "true", role: "dialog", "aria-label": "Brush tip" });
-    root.appendChild(make("div", { class: "title" }, make("span", { text: "Brush tip" })));
+    const title = root.appendChild(make("div", { class: "title" }, make("span", { text: "Brush tip" })));
+    const reset = title.appendChild(make("button", { type: "button", class: "text", text: "Reset" }));
+    tooltip(reset, "Round and upright again. Or double-click the dial");
     const big = root.appendChild(dial(o, 136));
     big.setAttribute("aria-hidden", "false");
     big.setAttribute("role", "img");
@@ -3965,14 +4216,17 @@ const PAGE_JS: &str = r##"(() => {
       big.addEventListener("pointermove", moveTo);
       big.addEventListener("pointerup", () => big.removeEventListener("pointermove", moveTo), { once: true });
     });
-    // Double-click puts it back round and upright
-    big.addEventListener("dblclick", () => {
+    // Reset, or a double-click, puts it back round and upright
+    const upright = () => {
       o.angle = 0;
       o.roundness = 100;
       savePrefs();
       refresh();
       renderFields();
-    });
+    };
+    big.addEventListener("dblclick", upright);
+    reset.addEventListener("click", upright);
+    root.appendChild(make("p", { class: "note", text: "Drag to turn it, or drag a dot to flatten it" }));
     document.body.append(root);
     const rect = anchor.getBoundingClientRect();
     const box = root.getBoundingClientRect();
@@ -4059,7 +4313,9 @@ const PAGE_JS: &str = r##"(() => {
   };
   const choice = (o, name) => {
     const [label, values] = CHOICES[name];
-    const group = make("div", { class: "segments text", role: "radiogroup", "aria-label": label });
+    const wrap = make("div", { class: "choice" });
+    if (name !== "shape") wrap.appendChild(make("span", { class: "label", text: label }));
+    const group = wrap.appendChild(make("div", { class: "segments text", role: "radiogroup", "aria-label": label }));
     for (const [value, text, tip] of values) {
       const item = group.appendChild(make("button", { type: "button", role: "radio", "aria-checked": String(o[name] === value), text }));
       if (tip) tooltip(item, tip);
@@ -4068,7 +4324,7 @@ const PAGE_JS: &str = r##"(() => {
         changed();
       });
     }
-    return group;
+    return wrap;
   };
   const placeBar = () => {
     const bar = ui.bar;
@@ -4093,6 +4349,7 @@ const PAGE_JS: &str = r##"(() => {
     html[${ATTR}] canvas[${CURSOR}] { cursor: var(--ligma-raster-cursor) !important; }
     [${ATTR}-tools] { display: flex; align-items: center; height: 48px; padding: 0 8px; gap: 8px; color: var(--color-icon); }
     [${ATTR}-tools] .groups { display: flex; gap: 8px; }
+    [${ATTR}-tools] .group.section { margin-left: 8px; }
     [${ATTR}-tools] .group, [${ATTR}-tools] .layers { display: flex; gap: 1px; }
     [${ATTR}-tools] button { all: unset; box-sizing: border-box; display: flex; align-items: center; justify-content: center; border-radius: 5px; color: var(--color-icon); }
     [${ATTR}-tools] button:focus-visible { outline: 2px solid var(--color-border-selected, #0d99ff); outline-offset: -2px; }
@@ -4110,6 +4367,7 @@ const PAGE_JS: &str = r##"(() => {
     [${ATTR}-tools] .swatch.background { right: 1px; bottom: 1px; }
     [${ATTR}-tools] .swatch:hover { box-shadow: inset 0 0 0 1px rgb(0 0 0 / 0.2), 0 0 0 1px var(--color-bg), 0 0 0 2px var(--color-icon-secondary); }
     [${ATTR}-tools] .mini { position: absolute; width: 12px; height: 12px; color: var(--color-icon-secondary); border-radius: 3px; }
+    [${ATTR}-tools] .mini::before { content: ""; position: absolute; inset: -4px; }
     [${ATTR}-tools] .mini:hover { color: var(--color-icon); }
     [${ATTR}-tools] .swap { right: -1px; top: -1px; }
     [${ATTR}-tools] .reset { left: 0; bottom: 0; }
@@ -4121,14 +4379,14 @@ const PAGE_JS: &str = r##"(() => {
     [${ATTR}-menu] ul { list-style: none; margin: 0; padding: 0; }
     [${ATTR}-menu] li { padding: 0 8px; outline: none; color: var(--color-text-menu, rgb(255 255 255 / 0.9)); }
     [${ATTR}-menu] .row { display: flex; align-items: center; height: 24px; padding: 4px 8px 4px 4px; box-sizing: border-box; border-radius: 5px; gap: 0; }
-    [${ATTR}-menu] li:focus .row, [${ATTR}-menu] li:hover .row { background: var(--color-bg-menu-selected, #0c8ce9); color: #fff; }
+    [${ATTR}-menu] li:focus-visible .row, [${ATTR}-menu] li:hover .row { background: var(--color-bg-menu-selected, #0c8ce9); color: #fff; }
     [${ATTR}-menu] .check { width: 16px; height: 16px; display: flex; visibility: hidden; color: inherit; }
     [${ATTR}-menu] li[aria-checked="true"] .check { visibility: visible; }
     [${ATTR}-menu] .glyph { width: 24px; height: 24px; display: flex; margin: -4px 4px -4px 4px; color: inherit; }
     [${ATTR}-menu] .name { flex: 1; }
     [${ATTR}-menu] .separator { height: 1px; margin: 8px 0; padding: 0; background: var(--color-border-menu, #383838); }
     [${ATTR}-menu] .key { margin-left: 24px; color: var(--color-text-menu-secondary, rgb(255 255 255 / 0.5)); }
-    [${ATTR}-menu] li:focus .key, [${ATTR}-menu] li:hover .key { color: rgb(255 255 255 / 0.7); }
+    [${ATTR}-menu] li:focus-visible .key, [${ATTR}-menu] li:hover .key { color: #fff; }
 
     [${ATTR}-bar] { position: fixed; z-index: 8; transform: translateX(-50%); display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 8px; box-sizing: border-box; border-radius: 13px; background: var(--color-bg); color: var(--color-text); font: 450 11px/16px Inter, sans-serif; letter-spacing: 0.005em; white-space: nowrap; box-shadow: 0 3px 8px rgb(0 0 0 / 0.35), 0 1px 3px rgb(0 0 0 / 0.5), inset 0 1px 0 rgb(255 255 255 / 0.08), inset 0 0 1px rgb(255 255 255 / 0.3); }
     [${ATTR}-bar] .divider { width: 1px; align-self: stretch; background: var(--color-border); }
@@ -4143,6 +4401,16 @@ const PAGE_JS: &str = r##"(() => {
     [${ATTR}-bar] .blend[aria-expanded="true"] { box-shadow: inset 0 0 0 1px var(--color-border-selected, #0d99ff); }
     [${ATTR}-bar] .layer.muted { color: var(--color-text-secondary); }
     [${ATTR}-bar] .hint { color: var(--color-text-secondary); }
+    [${ATTR}-bar] .choice { display: flex; align-items: center; gap: 6px; }
+    [${ATTR}-bar] .choice > .label { color: var(--color-text-secondary); }
+    [${ATTR}-bar] .status { display: flex; align-items: center; gap: 6px; color: var(--color-text-secondary); }
+    [${ATTR}-bar] .status[hidden] { display: none; }
+    [${ATTR}-bar] .status::before { content: ""; width: 10px; height: 10px; border-radius: 50%; border: 1.5px solid var(--color-icon-secondary); border-top-color: var(--color-icon-brand, var(--color-bg-brand)); animation: ligma-raster-spin 0.8s linear infinite; }
+    [${ATTR}-bar] .help { width: 24px; color: var(--color-icon-secondary); margin-left: auto; }
+    [${ATTR}-bar] .help:hover, [${ATTR}-bar] .help[aria-expanded="true"] { background: var(--color-bg-hover); color: var(--color-icon); }
+    @keyframes ligma-raster-spin { to { transform: rotate(1turn); } }
+    @keyframes ligma-raster-pending { from { opacity: 1; } to { opacity: 0.35; } }
+    @media (prefers-reduced-motion: reduce) { [${ATTR}-bar] .status::before { animation: none; border-top-color: var(--color-icon-secondary); } [${ATTR}-overlay] .heal.pending { animation: none !important; } }
     [${ATTR}-bar] button { all: unset; box-sizing: border-box; display: flex; align-items: center; justify-content: center; height: 24px; border-radius: 5px; color: var(--color-text); cursor: default; }
     [${ATTR}-bar] button:focus-visible { outline: 2px solid var(--color-border-selected, #0d99ff); outline-offset: -2px; }
     [${ATTR}-bar] button.text { padding: 0 8px; }
@@ -4168,7 +4436,11 @@ const PAGE_JS: &str = r##"(() => {
     [${ATTR}-bar] .dial .outline { fill: var(--color-icon); stroke: none; opacity: 0.9; }
     [${ATTR}-bar] .dial .axis, [${ATTR}-bar] .dial .arrow, [${ATTR}-bar] .dial .dot { display: none; }
     [${ATTR}-tip] { position: fixed; z-index: 100; width: 216px; padding: 0 0 12px; border-radius: 13px; background: var(--color-bg, #2c2c2c); color: var(--color-text); font: 450 11px/16px Inter, sans-serif; box-shadow: 0 2px 5px rgb(0 0 0 / 0.35), inset 0 0 0.5px rgb(255 255 255 / 0.35), 0 10px 16px rgb(0 0 0 / 0.35), inset 0 0.5px 0 rgb(255 255 255 / 0.08); }
-    [${ATTR}-tip] .title { display: flex; align-items: center; height: 40px; padding: 0 16px; font-weight: 550; border-bottom: 1px solid var(--color-border); margin-bottom: 12px; }
+    [${ATTR}-tip] .title { display: flex; align-items: center; justify-content: space-between; height: 40px; padding: 0 8px 0 16px; font-weight: 550; border-bottom: 1px solid var(--color-border); margin-bottom: 12px; }
+    [${ATTR}-tip] .title button { all: unset; height: 24px; padding: 0 8px; border-radius: 5px; font-weight: 450; color: var(--color-text-secondary); }
+    [${ATTR}-tip] .title button:hover { background: var(--color-bg-hover); color: var(--color-text); }
+    [${ATTR}-tip] .title button:focus-visible { outline: 2px solid var(--color-border-selected, #0d99ff); outline-offset: -2px; }
+    [${ATTR}-tip] .note { margin: 8px 12px 0; color: var(--color-text-secondary); text-align: center; }
     [${ATTR}-tip] .dial { display: block; margin: 0 auto; cursor: grab; touch-action: none; }
     [${ATTR}-tip] .dial:active { cursor: grabbing; }
     [${ATTR}-tip] .dial .track { stroke-width: 1; stroke: var(--color-border); fill: var(--color-bg-secondary); }
@@ -4189,6 +4461,7 @@ const PAGE_JS: &str = r##"(() => {
     [${ATTR}-picker] .hue::before, [${ATTR}-picker] .hue::after { content: none; }
     [${ATTR}-picker] .knob { position: absolute; width: 12px; height: 12px; margin: -6px 0 0 -6px; border-radius: 50%; box-shadow: 0 0 0 2px #fff, 0 0 0 3px rgb(0 0 0 / 0.25), inset 0 0 0 1px rgb(0 0 0 / 0.2); pointer-events: none; }
     [${ATTR}-picker] .hue .knob { top: 50%; background: transparent; }
+    [${ATTR}-picker] .area:focus-visible, [${ATTR}-picker] .hue:focus-visible { outline: 2px solid var(--color-border-selected, #0d99ff); outline-offset: 2px; }
     [${ATTR}-picker] .row { display: flex; align-items: center; gap: 8px; margin: 0 12px; }
     [${ATTR}-picker] .row .swatch { width: 16px; height: 16px; border-radius: 3px; box-shadow: inset 0 0 0 1px rgb(0 0 0 / 0.15); flex: none; }
     [${ATTR}-picker] .row input { all: unset; flex: 1; height: 24px; padding: 0 8px; border-radius: 5px; background: var(--color-bg-secondary); color: var(--color-text); text-transform: uppercase; font-variant-numeric: tabular-nums; }
@@ -4215,6 +4488,14 @@ const PAGE_JS: &str = r##"(() => {
     [${ATTR}-overlay] .line { fill: none; stroke: var(--color-border-selected, #0d99ff); stroke-width: 1.5px; }
     [${ATTR}-overlay] .string { fill: none; stroke: var(--color-border-selected, #0d99ff); stroke-width: 1px; stroke-linecap: round; opacity: 0.8; }
     [${ATTR}-overlay] .heal { fill: none; stroke: rgb(128 128 128 / 0.55); stroke-linecap: round; stroke-linejoin: round; }
+    [${ATTR}-overlay] .heal.pending { animation: ligma-raster-pending 0.7s ease-in-out infinite alternate; }
+    [${ATTR}-help] { position: fixed; z-index: 100; padding: 0 0 12px; border-radius: 13px; background: var(--color-bg, #2c2c2c); color: var(--color-text); font: 450 11px/16px Inter, sans-serif; box-shadow: 0 2px 5px rgb(0 0 0 / 0.35), inset 0 0 0.5px rgb(255 255 255 / 0.35), 0 10px 16px rgb(0 0 0 / 0.35), inset 0 0.5px 0 rgb(255 255 255 / 0.08); }
+    [${ATTR}-help] .title { display: flex; align-items: center; height: 40px; padding: 0 16px; font-weight: 550; border-bottom: 1px solid var(--color-border); margin-bottom: 4px; }
+    [${ATTR}-help] .columns { display: grid; grid-template-columns: repeat(2, 232px); gap: 0 24px; padding: 0 16px; }
+    [${ATTR}-help] h2 { margin: 12px 0 4px; font: inherit; font-weight: 550; color: var(--color-text); }
+    [${ATTR}-help] dl { display: grid; grid-template-columns: 1fr auto; gap: 2px 16px; margin: 0; }
+    [${ATTR}-help] dt { color: var(--color-text-secondary); }
+    [${ATTR}-help] dd { margin: 0; color: var(--color-text); text-align: right; font-variant-numeric: tabular-nums; }
     [${ATTR}-overlay] .source { fill: none; stroke: #fff; stroke-width: 1px; filter: drop-shadow(0 0 1px #000); }
     [${ATTR}-overlay] .brush { fill: none; stroke: #fff; stroke-width: 1px; }
     [${ATTR}-overlay] .brush.under { stroke: rgb(0 0 0 / 0.6); stroke-width: 3px; }
