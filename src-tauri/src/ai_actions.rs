@@ -170,6 +170,8 @@ const PAGE_JS: &str = r##"(() => {
     done: (job, result) => jobs.get(job)?.done(result),
     failed: (job, reason) => jobs.get(job)?.failed(reason),
   };
+  // For Raster mode's Spot healing brush (see raster.rs)
+  window.__ligmaHandOff = handOff;
 
   // Figma's canvas, the largest
   const mainCanvas = () =>

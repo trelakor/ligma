@@ -1,7 +1,8 @@
 //! Spot healing on this device (Settings > Images): the image
-//! bar's Heal in free projects (see ai_actions.rs), which paints out spots,
-//! blemishes, stray objects or text in an image, as Photoshop's Spot
-//! Healing Brush does. Pure Rust, on every platform, with no download
+//! bar's Heal in free projects (see ai_actions.rs) and Raster mode's spot
+//! healing brush (see raster.rs), which paint out spots, blemishes, stray
+//! objects or text in an image, as Photoshop's Spot Healing Brush does.
+//! Pure Rust, on every platform, with no download
 
 use base64::Engine;
 use serde::Deserialize;

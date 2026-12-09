@@ -7,11 +7,13 @@
 //! Picking it keeps Figma in Design, hides Figma's tools and shows Ligma's
 //! in their place: compact buttons for the layer above, a new layer and
 //! the layer below, then Move, the marquees, the lassos, the magic wand,
-//! the eyedropper, the brush and pencil, the clone stamp, the eraser and
-//! magic eraser, the paint bucket and gradient, blur, sharpen and smudge,
-//! dodge, burn and sponge, and the foreground and background colors. Each
-//! tool's options show in a bar above the toolbar, where Figma shows its
-//! own for a selection. Photoshop's shortcuts pick them
+//! the eyedropper, the brush and pencil, the eraser and magic eraser, the
+//! spot healing brush (heal.rs's, as the image bar's Heal), the clone
+//! stamp, the paint bucket and gradient, blur, sharpen and smudge, dodge,
+//! burn and sponge, and the foreground and background colors. Each tool's
+//! options show in a bar above the toolbar, where Figma shows its own for
+//! a selection. Photoshop's shortcuts pick them, and Alt with a painting
+//! tool picks a color
 //!
 //! A layer is painted on if it has an image fill, the top one: images
 //! dropped into the file as well as the layers Raster mode makes,
@@ -138,6 +140,7 @@ const PAGE_JS: &str = r##"(() => {
     brush: `<path ${STROKE} d="M18.9 5.1a1.3 1.3 0 0 0-1.8 0l-6.6 7.1 1.3 1.3 7.1-6.6a1.3 1.3 0 0 0 0-1.8z"/><path ${STROKE} d="M10.4 13.4c-1.6-.3-3 .8-3.3 2.4-.2 1.2-.7 2.1-1.6 2.7 2.3.7 4.7.2 5.7-1.5.5-.9.4-2.1-.4-2.9z"/>`,
     pencil: `<path ${STROKE} d="m15.3 5.7 3 3-9.6 9.6-3.9.9.9-3.9z"/><path ${STROKE} d="m13.3 7.7 3 3"/><path fill="currentColor" d="m4.8 19.2.5-2.3 1.8 1.8z"/>`,
     clone: `<circle ${STROKE} cx="12" cy="6.5" r="2"/><path ${STROKE} d="M11 8.5v3h2v-3"/><path ${STROKE} d="M7 11.5h10a1.5 1.5 0 0 1 1.5 1.5v2.5h-13V13A1.5 1.5 0 0 1 7 11.5zM6.5 18.5h11"/>`,
+    heal: `<defs><mask id="ligma-raster-heal-pad"><rect width="24" height="24" fill="#fff"/><g transform="translate(13 13) rotate(-45)" fill="#000"><circle cx="-1.25" cy="-1.25" r=".75"/><circle cx="1.25" cy="-1.25" r=".75"/><circle cx="-1.25" cy="1.25" r=".75"/><circle cx="1.25" cy="1.25" r=".75"/></g></mask></defs><path ${STROKE} stroke-dasharray="1.7 1.5" d="M5 14.6A7 7 0 0 1 14.6 5"/><g transform="translate(13 13) rotate(-45)"><rect ${STROKE} x="-9" y="-4" width="18" height="8" rx="4"/></g><g mask="url(#ligma-raster-heal-pad)"><rect fill="currentColor" x="-3.5" y="-4" width="7" height="8" transform="translate(13 13) rotate(-45)"/></g>`,
     eraser: `<path ${STROKE} d="m13.4 5.4 5.2 5.2a1 1 0 0 1 0 1.4l-6.5 6.5H8.4l-2.9-2.9a1 1 0 0 1 0-1.4z"/><path ${STROKE} d="m9.2 9.6 5.2 5.2M12.5 18.5h6"/>`,
     magicEraser: `<path ${STROKE} d="m11.4 7.4 5.2 5.2a1 1 0 0 1 0 1.4l-4.5 4.5H8.4l-2.9-2.9a1 1 0 0 1 0-1.4z"/><path ${STROKE} d="m8.2 10.6 4.2 4.2"/><path ${STROKE} d="M17.5 3.5v3m-1.5-1.5h3M20 9v1.5m-.75-.75h1.5"/>`,
     bucket: `<path ${STROKE} d="m10.5 5.5 7 7-6 6a1.4 1.4 0 0 1-2 0l-5-5a1.4 1.4 0 0 1 0-2z"/><path ${STROKE} d="M5 12.5h12.5M8.5 7.5l-2-2"/><path ${STROKE} d="M19.5 14.5s1.5 1.9 1.5 2.9a1.5 1.5 0 0 1-3 0c0-1 1.5-2.9 1.5-2.9z"/>`,
@@ -175,6 +178,7 @@ const PAGE_JS: &str = r##"(() => {
     brush: { label: "Brush", key: "B", icon: "brush", paints: true },
     pencil: { label: "Pencil", key: "B", icon: "pencil", paints: true },
     clone: { label: "Clone stamp", key: "S", icon: "clone", paints: true },
+    heal: { label: "Spot healing brush", key: "J", icon: "heal", paints: true },
     eraser: { label: "Eraser", key: "E", icon: "eraser", paints: true },
     magicEraser: { label: "Magic eraser", key: "E", icon: "magicEraser" },
     bucket: { label: "Paint bucket", key: "G", icon: "bucket" },
@@ -194,12 +198,13 @@ const PAGE_JS: &str = r##"(() => {
     ["eyedropper"],
     ["brush", "pencil"],
     ["eraser", "magicEraser"],
+    ["heal"],
     ["clone"],
     ["bucket", "gradient"],
     ["blur", "sharpen", "smudge"],
     ["dodge", "burn", "sponge"],
   ];
-  const GROUP_NAMES = ["Move", "Marquee tools", "Lasso tools", "Magic wand", "Eyedropper", "Brush tools", "Eraser tools", "Clone stamp", "Fill tools", "Blur tools", "Toning tools"];
+  const GROUP_NAMES = ["Move", "Marquee tools", "Lasso tools", "Magic wand", "Eyedropper", "Brush tools", "Eraser tools", "Spot healing brush", "Clone stamp", "Fill tools", "Blur tools", "Toning tools"];
   const groupOf = (tool) => GROUPS.find((group) => group.includes(tool));
 
   // What each tool's options are, and where they start
@@ -215,6 +220,7 @@ const PAGE_JS: &str = r##"(() => {
     clone: { size: 40, angle: 0, roundness: 100, hardness: 50, opacity: 100, smoothing: 0, aligned: true },
     eraser: { size: 40, angle: 0, roundness: 100, hardness: 80, opacity: 100, smoothing: 0, pressure: true },
     magicEraser: { tolerance: 32, contiguous: true, opacity: 100 },
+    heal: { size: 30, type: "heal" },
     // What's drawn, as layers Raster mode makes start clear: sampling a
     // clear layer alone would fill all of it
     bucket: { tolerance: 32, contiguous: true, all: true, opacity: 100 },
@@ -350,6 +356,7 @@ const PAGE_JS: &str = r##"(() => {
   const exit = () => {
     if (!active) return;
     cancelAll();
+    closeHeal();
     save(target);
     active = false;
     try {
@@ -1128,9 +1135,10 @@ const PAGE_JS: &str = r##"(() => {
       const line = svg.appendChild(make("svg:path", { class: "line" }));
       const string = svg.appendChild(make("svg:path", { class: "string" }));
       const source = svg.appendChild(make("svg:path", { class: "source" }));
+      const heal = svg.appendChild(make("svg:path", { class: "heal" }));
       const brushUnder = svg.appendChild(make("svg:ellipse", { class: "brush under" }));
       const brushOver = svg.appendChild(make("svg:ellipse", { class: "brush" }));
-      Object.assign(ui, { overlay: root, live, tint, svg, ants, antsHalo, antsUnder, antsOver, shape, shapeOver, line, string, source, brushUnder, brushOver });
+      Object.assign(ui, { overlay: root, live, tint, svg, ants, antsHalo, antsUnder, antsOver, shape, shapeOver, line, string, source, heal, brushUnder, brushOver });
     }
     if (ui.overlay.previousElementSibling !== canvas) canvas.after(ui.overlay);
     return ui.overlay;
@@ -2387,6 +2395,99 @@ const PAGE_JS: &str = r##"(() => {
     return { canvas, G: new DOMMatrix().translate(box.x, box.y).scale(box.width / canvas.width, box.height / canvas.height), W: canvas.width, H: canvas.height };
   };
 
+  // Spot healing, as Photoshop's Spot Healing Brush: what's painted over is
+  // filled from the image around it, on this device, by heal.rs, which the
+  // image bar's Heal uses too, through ai_actions.rs's `__ligmaHandOff`.
+  // The layer's pixels stay open there while they're healed, so a stroke
+  // sends only where it paints, and its result comes back as the square
+  // that changed. Strokes heal one at a time, in order
+  let healPending = null;
+  let healQueue = Promise.resolve();
+  let healSession = null;
+  const HEAL_PATIENCE = 60000;
+  const healRequest = (header, bytes) => {
+    const line = new TextEncoder().encode(`${JSON.stringify(header)}\n`);
+    if (!bytes) return line;
+    const all = new Uint8Array(line.length + bytes.length);
+    all.set(line);
+    all.set(bytes, line.length);
+    return all;
+  };
+  const closeHeal = () => {
+    const open = healSession;
+    healSession = null;
+    if (open) window.__ligmaHandOff?.("heal", healRequest({ op: "close", session: open.session })).catch(() => {});
+  };
+  // The session with the layer's pixels as they are, opened if need be
+  const openHeal = async (t, handOff) => {
+    if (healSession?.t === t && healSession.base === t.base) return healSession.session;
+    closeHeal();
+    const base = t.base;
+    const blob = await new Promise((resolve) => base.toBlob(resolve, "image/png"));
+    const { session } = JSON.parse(await handOff("heal", healRequest({ op: "open" }, new Uint8Array(await blob.arrayBuffer())), null, "", null, HEAL_PATIENCE));
+    healSession = { session, t, base };
+    return session;
+  };
+  const healStroke = (done) => {
+    const handOff = window.__ligmaHandOff;
+    if (!handOff) return notify("Spot healing isn't available");
+    healPending = done;
+    healQueue = healQueue.then(async () => {
+      try {
+        const t = await done.ready;
+        if (!t) return;
+        // In fractions of the layer's pixels, as heal.rs takes them
+        const inverse = gridOf(t).inverse();
+        const points = done.points.map((point) => {
+          const [x, y] = apply(inverse, point);
+          return [x / t.W, y / t.H];
+        });
+        const stroke = { points, radius: done.size / 2 / t.W };
+        let reply = null;
+        for (let tries = 0; !reply; tries++) {
+          const session = await openHeal(t, handOff);
+          try {
+            reply = JSON.parse(await handOff("heal", healRequest({ op: "heal", session, strokes: [stroke], mode: prefs.options.heal.type }), null, "", null, HEAL_PATIENCE));
+          } catch (reason) {
+            // Closed by the image bar's Heal meanwhile: opened again, once
+            if (reason !== "closed" || tries) throw reason;
+            healSession = null;
+          }
+        }
+        const bytes = Uint8Array.from(atob(reply.png), (char) => char.charCodeAt(0));
+        const patch = await createImageBitmap(new Blob([bytes], { type: "image/png" }));
+        // The square healed takes the place of what was there, within the
+        // selection
+        const healed = copyOf(t.base);
+        const hctx = healed.getContext("2d");
+        hctx.clearRect(reply.x, reply.y, patch.width, patch.height);
+        hctx.drawImage(patch, reply.x, reply.y);
+        patch.close?.();
+        const mask = maskFor(t);
+        let live = healed;
+        if (mask) {
+          live = copyOf(t.base);
+          const ctx = live.getContext("2d");
+          ctx.globalCompositeOperation = "destination-out";
+          ctx.drawImage(mask.canvas, 0, 0);
+          hctx.globalCompositeOperation = "destination-in";
+          hctx.drawImage(mask.canvas, 0, 0);
+          ctx.globalCompositeOperation = "lighter";
+          ctx.drawImage(healed, 0, 0);
+          ctx.globalCompositeOperation = "source-over";
+        }
+        adopt(t, live);
+        // heal.rs healed its copy too, so it's still the layer's, unless the
+        // selection kept some of the heal out
+        if (!mask && healSession?.t === t) healSession.base = t.base;
+      } catch (reason) {
+        if (reason !== "empty" && reason !== "cancelled") notify("Couldn't heal");
+      } finally {
+        if (healPending === done) healPending = null;
+      }
+    });
+  };
+
   // The magic wand: picks what's like the pixel clicked. With All layers,
   // from what Figma draws: the selected layer, group or frame and all in
   // it, or with nothing selected, the frame under the pointer. Otherwise
@@ -2621,10 +2722,20 @@ const PAGE_JS: &str = r##"(() => {
     setPath(ui.shapeOver, shape);
     setPath(ui.line, line);
     setPath(ui.string, string);
+    // Spot healing's stroke, as wide as the brush, until it's healed
+    const healed = drag?.kind === "heal" ? drag : healPending;
+    let heal = "";
+    if (healed) {
+      const t = healed.layer ?? (target && target.id === shownId ? target : null);
+      const scale = t ? Math.hypot(gridOf(t).a, gridOf(t).b) : 1 / DENSITY;
+      heal = path(healed.points.length > 1 ? healed.points : [healed.points[0], healed.points[0]], false);
+      ui.heal.setAttribute("stroke-width", Math.max(1, healed.size * scale * v.zoom).toFixed(2));
+    }
+    setPath(ui.heal, heal);
     // The brush, its size and shape. The layer's grid, if it's the one
     // read, or a new layer's
     const o = options();
-    const brushy = TOOLS[prefs.tool]?.paints && o.size;
+    const brushy = TOOLS[prefs.tool]?.paints && o.size && !(alt && PICKS.has(prefs.tool));
     let radius = 0;
     if (brushy && pointer.over) {
       const t = stroke?.t ?? (target && target.id && target.id === shownId ? target : null);
@@ -2668,6 +2779,7 @@ const PAGE_JS: &str = r##"(() => {
   };
   const cursorFor = (radius) => {
     if (!pointer.over || prefs.tool === "move" || space) return null;
+    if (alt && PICKS.has(prefs.tool)) return CURSORS.eyedropper;
     if (TOOLS[prefs.tool].paints) return radius >= 3 ? "none" : "crosshair";
     return CURSORS[prefs.tool] ?? "crosshair";
   };
@@ -2700,6 +2812,9 @@ const PAGE_JS: &str = r##"(() => {
   let polygon = null;
   let afterDrag = false;
   let space = false;
+  // Alt held: the painting tools pick a color instead, as in Photoshop
+  let alt = false;
+  const PICKS = new Set(["brush", "pencil", "bucket", "gradient"]);
   const cancelAll = () => {
     if (drag?.kind === "paint") {
       // A stroke stopped short is still kept, as Photoshop keeps it
@@ -2791,6 +2906,20 @@ const PAGE_JS: &str = r##"(() => {
       drag = { ...base, kind: "select", mode, points: [page], to: null, square: false, centered: false };
       return;
     }
+    if (event.altKey && PICKS.has(tool)) {
+      drag = { ...base, kind: "sample", background: false };
+      sample(page, false).catch(() => {});
+      return;
+    }
+    if (tool === "heal") {
+      const node = rasterNode();
+      if (!node) return notify("Select an image layer to heal");
+      const ready = read(node);
+      drag = { ...base, kind: "heal", points: [page], size: options().size, ready, layer: null };
+      const started = drag;
+      ready.then((t) => (started.layer = t)).catch(() => {});
+      return;
+    }
     if (tool === "wand") return void wand(page, selectMode(event)).catch(() => notify("Couldn't read the layer"));
     if (tool === "bucket") return void bucket(page).catch(() => notify("Couldn't fill"));
     if (tool === "magicEraser") return void magicErase(page).catch(() => notify("Couldn't erase"));
@@ -2872,6 +3001,11 @@ const PAGE_JS: &str = r##"(() => {
   const move = (event) => {
     const v = view();
     if (!v) return;
+    if (drag.kind === "heal") {
+      const events = event.getCoalescedEvents?.() ?? [];
+      for (const each of events.length ? events : [event]) drag.points.push(pageAt(each, v));
+      return;
+    }
     if (drag.kind === "paint") {
       const { stroke } = drag;
       const events = event.getCoalescedEvents?.() ?? [];
@@ -2918,7 +3052,8 @@ const PAGE_JS: &str = r##"(() => {
       // Still reading, it's finished once it's read
       done.stroke.ended = true;
       if (done.stroke.began) finishPaint(done.stroke);
-    } else if (done.kind === "gradient") {
+    } else if (done.kind === "heal") healStroke(done);
+    else if (done.kind === "gradient") {
       if (!done.live || !done.to || Math.hypot(done.to[0] - done.from[0], done.to[1] - done.from[1]) * done.zoom < 2) return dropGradient(done);
       if (done.fresh) target = done.t;
       adopt(done.t, done.live, { concealed: !!done.concealed });
@@ -2945,6 +3080,7 @@ const PAGE_JS: &str = r##"(() => {
     if (drag) cancelAll();
     polygon = null;
     prefs.tool = tool;
+    if (tool !== "heal") closeHeal();
     // Figma's own Move, for selecting and moving layers
     if (tool === "move") document.querySelector('[data-testid="Move-tool"]:not([aria-hidden="true"])')?.click();
     const group = groupOf(tool);
@@ -2973,6 +3109,7 @@ const PAGE_JS: &str = r##"(() => {
     "keydown",
     (event) => {
       if (event.key === " ") space = true;
+      if (event.key === "Alt") alt = true;
       if (!active) return;
       if (typing(event)) {
         // Typing in Raster mode's own fields stays there: Figma's shortcuts
@@ -3059,12 +3196,13 @@ const PAGE_JS: &str = r##"(() => {
       type,
       (event) => {
         if (type === "keyup" && event.key === " ") space = false;
+        if (type === "keyup" && event.key === "Alt") alt = false;
         if (active && event.target?.closest?.(`[${ATTR}-ui]`) && typing(event)) event.stopImmediatePropagation();
       },
       true,
     );
   }
-  addEventListener("blur", () => (space = false));
+  addEventListener("blur", () => (space = alt = false));
 
   // The selection, or the whole layer, into a new layer above, cut out of
   // this one with Shift
@@ -3514,8 +3652,15 @@ const PAGE_JS: &str = r##"(() => {
     colors: ["Colors", [["background", "To background"], ["clear", "To clear"]]],
     sample: ["Sample", [[1, "Point"], [3, "3 × 3"], [5, "5 × 5"]]],
     saturate: ["Mode", [[false, "Desaturate"], [true, "Saturate"]]],
+    type: [
+      "Type",
+      [
+        ["heal", "Heal", "Copies matching texture from close by"],
+        ["scrub", "Scrub", "Smooths it away from what's around it, for text and marks on smooth surfaces"],
+      ],
+    ],
   };
-  const ORDER = ["mode", "size", "tip", "hardness", "opacity", "strength", "exposure", "flow", "smoothing", "tolerance", "feather", "shape", "colors", "sample", "saturate", "pressure", "contiguous", "all", "smooth", "aligned", "reverse"];
+  const ORDER = ["mode", "size", "tip", "hardness", "opacity", "strength", "exposure", "flow", "smoothing", "tolerance", "feather", "shape", "colors", "sample", "saturate", "type", "pressure", "contiguous", "all", "smooth", "aligned", "reverse"];
 
   const buildBar = () => {
     ui.bar = make("div", { [`${ATTR}-ui`]: true, [`${ATTR}-bar`]: true, role: "toolbar", "aria-label": "Tool options", "data-fullscreen-prevent-event-capture": "true" });
@@ -3560,7 +3705,7 @@ const PAGE_JS: &str = r##"(() => {
     } else {
       label.textContent = node ? `${name}` : "No layer";
       layer.classList.add("muted");
-      tooltip(layer, TOOLS[tool].paints || tool === "bucket" || tool === "gradient" ? "Painting adds a new layer" : "Select an image layer");
+      tooltip(layer, (TOOLS[tool].paints && tool !== "heal") || tool === "bucket" || tool === "gradient" ? "Painting adds a new layer" : "Select an image layer");
     }
     // Its blend mode, beside it, as in Photoshop's layers panel
     if (node && blend) layer.appendChild(blendButton(node));
@@ -3867,8 +4012,9 @@ const PAGE_JS: &str = r##"(() => {
   const choice = (o, name) => {
     const [label, values] = CHOICES[name];
     const group = make("div", { class: "segments text", role: "radiogroup", "aria-label": label });
-    for (const [value, text] of values) {
+    for (const [value, text, tip] of values) {
       const item = group.appendChild(make("button", { type: "button", role: "radio", "aria-checked": String(o[name] === value), text }));
+      if (tip) tooltip(item, tip);
       item.addEventListener("click", () => {
         o[name] = value;
         changed();
@@ -4020,6 +4166,7 @@ const PAGE_JS: &str = r##"(() => {
     [${ATTR}-overlay] .shape.over { stroke: #000; stroke-dasharray: 4 4; animation: ligma-raster-ants 0.5s linear infinite; }
     [${ATTR}-overlay] .line { fill: none; stroke: var(--color-border-selected, #0d99ff); stroke-width: 1.5px; }
     [${ATTR}-overlay] .string { fill: none; stroke: var(--color-border-selected, #0d99ff); stroke-width: 1px; stroke-linecap: round; opacity: 0.8; }
+    [${ATTR}-overlay] .heal { fill: none; stroke: rgb(128 128 128 / 0.55); stroke-linecap: round; stroke-linejoin: round; }
     [${ATTR}-overlay] .source { fill: none; stroke: #fff; stroke-width: 1px; filter: drop-shadow(0 0 1px #000); }
     [${ATTR}-overlay] .brush { fill: none; stroke: #fff; stroke-width: 1px; }
     [${ATTR}-overlay] .brush.under { stroke: rgb(0 0 0 / 0.6); stroke-width: 3px; }
