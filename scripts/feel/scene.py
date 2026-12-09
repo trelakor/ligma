@@ -9,6 +9,7 @@ if (figma.currentPage.name === '__feel') {
   await figma.setCurrentPageAsync(was && was.name !== '__feel' ? was : back);
 }
 window.__feelWas = figma.currentPage.id;
+window.__feelView = {center: figma.viewport.center, zoom: figma.viewport.zoom};
 for (const p of figma.root.children) if (p.name === '__feel') p.remove();
 const page = figma.createPage(); page.name = '__feel';
 await figma.setCurrentPageAsync(page);
@@ -35,6 +36,7 @@ LIGHT_DONE = r"""
 const was = window.__feelWas && await figma.getNodeByIdAsync(window.__feelWas);
 await figma.setCurrentPageAsync(was && was.name !== '__feel' ? was : figma.root.children.find(p => p.name !== '__feel'));
 for (const p of figma.root.children) if (p.name === '__feel') p.remove();
+if (window.__feelView) { figma.viewport.center = window.__feelView.center; figma.viewport.zoom = window.__feelView.zoom; }
 delete window.__feel;
 return 1
 """
