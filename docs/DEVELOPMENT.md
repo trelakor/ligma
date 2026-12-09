@@ -27,6 +27,25 @@ The social cover, `site/social-cover.png`, is the site's `og:image`, the README'
 npm run graphics
 ```
 
+## Measuring how the native renderer feels
+
+`scripts/feel/` times Ligma's renderer against Figma's on Windows, from input to what's on screen. It drives Figma's tab over the WebView2 remote debugging port, so input goes to the page and never to the OS, and captures Ligma's window with Windows Graphics Capture, which works with the window behind others. Each test makes what it edits on a temporary page or as a temporary layer and deletes it after. Open a big Figma Design file in Ligma first, as the `heavy` tests edit over what's in view
+
+```powershell
+pip install -r scripts/feel/requirements.txt
+scripts/feel/restart.ps1 -Trace         # builds, starts Ligma with its renderer
+python scripts/feel/ready.py            # waits for the file
+python scripts/feel/t_suite.py native   # pans, zooms, selects, drags, types, pastes images
+python scripts/feel/t_more.py native    # color picker drags, resizes, drawing, zooming
+python scripts/feel/t_fill.py native    # shader fills picked from the fill picker
+python scripts/feel/t_shader.py native  # shader effects applied, scrubbed and switched
+scripts/feel/restart.ps1 -NoBuild -Figma
+python scripts/feel/ready.py
+python scripts/feel/t_suite.py figma    # the same with Figma's renderer, to compare
+```
+
+Results go to `scripts/feel/out/results/`, in milliseconds from input to the first frame that shows it, or for drags and pans how far behind the input the screen is. `t_suite.py` takes the sections to run after the label, as in `t_suite.py native heavy,light`. `restart.ps1 -Exe <path>` starts another build, for comparing two. With `-Trace`, the renderer writes what it does each frame to `%TEMP%\ligma-trace.txt`. Setting `LIGMA_NATIVE_VERIFY=1` before `restart.ps1` checks tiles drawn in part against the whole drawn again
+
 ## Cleaning up branches and worktrees
 
 Each feature gets its own branch, and often its own worktree. Once a branch's PR is merged, clear out everything that has landed on `main`:
