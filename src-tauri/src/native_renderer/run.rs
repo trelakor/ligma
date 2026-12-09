@@ -109,6 +109,9 @@ fn pushed() -> &'static Pushed {
 #[derive(Default)]
 struct Bodies {
     waiting: HashMap<String, (Instant, Vec<u8>)>,
+    /// Images Figma's encoding again as they're brought into the page, to
+    /// be handed over once they are, and when it last started one
+    encoding: (usize, Option<Instant>),
     /// Keys lately taken, as an image can come twice when Figma and the
     /// cache both answer
     taken: std::collections::VecDeque<String>,
@@ -117,14 +120,29 @@ struct Bodies {
 impl Pushed {
     fn put(&self, key: &str, body: Vec<u8>) {
         let mut bodies = self.bodies.lock().unwrap();
+        if key == "encoding" {
+            bodies.encoding = (bodies.encoding.0 + 1, Some(Instant::now()));
+            return;
+        }
         if bodies.taken.iter().any(|taken| taken == key) {
             return;
         }
         // What no one came for: a page that went away, or images in view
         // handed over before they were asked for that weren't after all
         bodies.waiting.retain(|key, (at, _)| at.elapsed() < Duration::from_secs(if key.starts_with('i') { 20 } else { 120 }));
+        if let Some(hash) = key.strip_prefix('i') {
+            super::mark(|| format!("image {} handed over, {} KB", hash.get(..8).unwrap_or(hash), body.len() / 1000));
+            bodies.encoding.0 = bodies.encoding.0.saturating_sub(1);
+        }
         bodies.waiting.insert(key.to_string(), (Instant::now(), body));
         self.arrived.notify_all();
+    }
+
+    /// Whether Figma's encoding an image brought into the page, so one new
+    /// to Ligma may be on its way
+    fn encoding(&self) -> bool {
+        let bodies = self.bodies.lock().unwrap();
+        bodies.encoding.0 > 0 && bodies.encoding.1.is_some_and(|at| at.elapsed() < ENCODING)
     }
 
     /// The body for `key`, waiting for it until `until`
@@ -1713,6 +1731,11 @@ impl Drop for Decoding {
     }
 }
 
+/// How long Figma encoding an image brought into the page is waited on at
+/// most, and how long an image Ligma hasn't got is waited on meanwhile
+const ENCODING: Duration = Duration::from_secs(3);
+const ENCODED_WAIT: Duration = Duration::from_millis(400);
+
 /// Largest side an image is ever kept at. Below it, images are kept at
 /// about the size they show at, and decoded again bigger when zoomed into
 const IMAGE_LIMIT: u32 = 4096;
@@ -1827,7 +1850,12 @@ fn fetch_image(ctx: &Ctx, webview: &Webview, key: &str, width: f64) -> Result<Im
             Some(bytes)
         })
         .or_else(|| {
-            let bytes = Arc::new(pushed().wait(&format!("i{hash}"), Instant::now())?);
+            // Figma makes one past 4096 pixels smaller and names it anew,
+            // and that's handed over as it's done, about as the node it fills
+            // comes. Asked of the page meanwhile, it waits behind Figma's
+            // main thread, busy with the import
+            let wait = if pushed().encoding() { ENCODED_WAIT } else { Duration::ZERO };
+            let bytes = Arc::new(pushed().wait(&format!("i{hash}"), Instant::now() + wait)?);
             super::mark(|| format!("image {short} was handed over"));
             spill(hash, &bytes);
             ctx.encoded.lock().unwrap().insert(hash, bytes.clone());

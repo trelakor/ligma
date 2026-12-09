@@ -350,7 +350,11 @@
     // Figma's main thread, and its frames, a few hundred ms an image
     const cached = fromCache(hash, gaveUp, key);
     cached.catch(() => {});
-    const soon = await Promise.race([cached.then((bytes) => ({ bytes }), () => null), new Promise((resolve) => setTimeout(resolve, CACHE_FIRST_MS, null))]);
+    // Not one just brought in, which has no address till Figma's uploaded
+    // it, as a photo past 4096 pixels that Figma's made smaller, under a
+    // hash of its own, came the 250 ms later
+    const fresh = !imageUrls.has(hash) && window.__ligmaHook?.imported?.size > 0;
+    const soon = fresh ? null : await Promise.race([cached.then((bytes) => ({ bytes }), () => null), new Promise((resolve) => setTimeout(resolve, CACHE_FIRST_MS, null))]);
     if (soon) {
       stop();
       return soon.bytes;

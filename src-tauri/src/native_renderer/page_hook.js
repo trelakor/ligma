@@ -1058,11 +1058,7 @@ onmessage = async (event) => {
       hook.imported.delete(hash);
       held -= bytes.length;
     };
-    const imported = async (file) => {
-      if (!(file instanceof Blob) || !file.type.startsWith("image/") || file.size > IMPORTED_MOST) return;
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      const digest = await crypto.subtle.digest("SHA-1", bytes);
-      const hash = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+    const keep = (hash, bytes) => {
       if (hook.imported.has(hash)) return;
       for (const [oldest, kept] of hook.imported) {
         if (held + bytes.length <= IMPORTED_MOST) break;
@@ -1071,10 +1067,71 @@ onmessage = async (event) => {
       hook.imported.set(hash, bytes);
       held += bytes.length;
       setTimeout(() => forget(hash, bytes), IMPORTED_KEEP);
-      if (hook.pushTo && !hook.toWorker) fetch(location.origin + hook.pushTo + `i${hash}`, { method: "POST", body: bytes, cache: "no-store", credentials: "omit" }).catch(() => {});
+    };
+    // Hashed and handed over off the main thread, which Figma keeps busy
+    // with the import, and which held each up till after Ligma had asked
+    const HANDING = `onmessage = async ({ data: { image, to } }) => {
+      const bytes = image instanceof Blob ? new Uint8Array(await image.arrayBuffer()) : image;
+      const digest = await crypto.subtle.digest("SHA-1", bytes);
+      const hash = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+      if (to) fetch(to + "i" + hash, { method: "POST", body: bytes, cache: "no-store", credentials: "omit" }).catch(() => {});
+      postMessage({ hash, bytes }, [bytes.buffer]);
+    };`;
+    let handing;
+    const handOver = async (image) => {
+      const to = hook.pushTo && !hook.toWorker ? location.origin + hook.pushTo : null;
+      if (handing === undefined) {
+        try {
+          handing = new Worker(URL.createObjectURL(new Blob([HANDING], { type: "text/javascript" })));
+          handing.onmessage = ({ data }) => keep(data.hash, data.bytes);
+        } catch {
+          handing = null;
+        }
+      }
+      if (handing) return handing.postMessage({ image, to }, image instanceof Blob ? [] : [image.buffer]);
+      const bytes = image instanceof Blob ? new Uint8Array(await image.arrayBuffer()) : image;
+      const digest = await crypto.subtle.digest("SHA-1", bytes);
+      const hash = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+      if (to) fetch(to + `i${hash}`, { method: "POST", body: bytes, cache: "no-store", credentials: "omit" }).catch(() => {});
+      keep(hash, bytes);
+    };
+    const imported = (file) => {
+      if (!(file instanceof Blob) || !file.type.startsWith("image/") || file.size > IMPORTED_MOST) return;
+      importedAt = performance.now();
+      handOver(file).catch(() => {});
     };
     const files = (list) => {
-      for (const file of list ?? []) imported(file).catch(() => {});
+      for (const file of list ?? []) imported(file);
+    };
+    // An image past 4096 pixels Figma makes smaller, and its image worker
+    // encodes again, named by the SHA-1 of what the worker gives back. Read
+    // back from Figma, a photo of 6000 by 4000 came half a second after the
+    // new node, where the worker's done some 200 ms before it. Taken before
+    // Figma's own listener, which goes on to make the node
+    const ENCODED_WITHIN = 10000;
+    let importedAt = -Infinity;
+    const encoding = new WeakMap();
+    const encoded = (ids, data) => {
+      if (!ids.delete(data?.id)) return;
+      const bytes = data.result?.encodedImage;
+      if (bytes instanceof Uint8Array && bytes.length <= IMPORTED_MOST) handOver(bytes.slice()).catch(() => {});
+    };
+    const post = Worker.prototype.postMessage;
+    Worker.prototype.postMessage = function (data) {
+      try {
+        if (data?.operation === "encode" && data.request?.type?.startsWith?.("image/") && performance.now() - importedAt < ENCODED_WITHIN) {
+          let ids = encoding.get(this);
+          if (!ids) {
+            ids = new Set();
+            encoding.set(this, ids);
+            this.addEventListener("message", (event) => encoded(ids, event.data), true);
+          }
+          ids.add(data.id);
+          // So Ligma waits for it rather than asking for it behind Figma
+          if (hook.pushTo && !hook.toWorker) fetch(location.origin + hook.pushTo + "encoding", { method: "POST", body: "", cache: "no-store", credentials: "omit" }).catch(() => {});
+        }
+      } catch {}
+      return post.apply(this, arguments);
     };
     addEventListener("paste", (event) => files(event.clipboardData?.files), true);
     addEventListener("drop", (event) => files(event.dataTransfer?.files), true);
