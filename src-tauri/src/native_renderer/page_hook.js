@@ -1043,6 +1043,44 @@ onmessage = async (event) => {
     );
   }
 
+  // Images brought in, pasted, dropped or picked, handed to Ligma as soon
+  // as they're in the page, under the SHA-1 of their bytes that Figma names
+  // them by. Read back from Figma, behind its main thread busy with the
+  // import, they came some 450 ms after the new node was drawn without
+  // them. Kept a while for page.js (`image`) in case Ligma asks first
+  const IMPORTED_KEEP = 30000;
+  const IMPORTED_MOST = 64 << 20;
+  hook.imported = new Map();
+  {
+    let held = 0;
+    const forget = (hash, bytes) => {
+      if (hook.imported.get(hash) !== bytes) return;
+      hook.imported.delete(hash);
+      held -= bytes.length;
+    };
+    const imported = async (file) => {
+      if (!(file instanceof Blob) || !file.type.startsWith("image/") || file.size > IMPORTED_MOST) return;
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const digest = await crypto.subtle.digest("SHA-1", bytes);
+      const hash = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+      if (hook.imported.has(hash)) return;
+      for (const [oldest, kept] of hook.imported) {
+        if (held + bytes.length <= IMPORTED_MOST) break;
+        forget(oldest, kept);
+      }
+      hook.imported.set(hash, bytes);
+      held += bytes.length;
+      setTimeout(() => forget(hash, bytes), IMPORTED_KEEP);
+      if (hook.pushTo && !hook.toWorker) fetch(location.origin + hook.pushTo + `i${hash}`, { method: "POST", body: bytes, cache: "no-store", credentials: "omit" }).catch(() => {});
+    };
+    const files = (list) => {
+      for (const file of list ?? []) imported(file).catch(() => {});
+    };
+    addEventListener("paste", (event) => files(event.clipboardData?.files), true);
+    addEventListener("drop", (event) => files(event.dataTransfer?.files), true);
+    addEventListener("change", (event) => event.target instanceof HTMLInputElement && event.target.type === "file" && files(event.target.files), true);
+  }
+
   // Figma's main thread decodes the images in a file as it opens and copies
   // each to its own GPU, for what it still draws itself while Ligma draws the
   // canvas: layer previews, thumbnails and exports. Of 319 in a file, it drew

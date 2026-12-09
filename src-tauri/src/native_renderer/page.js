@@ -857,6 +857,8 @@
     // handed over under before Ligma asked
     image(hash) {
       return run(async (key) => {
+        const imported = window.__ligmaHook?.imported?.get(hash);
+        if (imported) return imported;
         const ready = prefetched.get(hash);
         if (ready) {
           prefetched.delete(hash);
