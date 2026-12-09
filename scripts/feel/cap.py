@@ -11,7 +11,8 @@ class Capture:
         self.full = None
         self.lock = threading.Lock()
         self.size = None
-        c = WindowsCapture(cursor_capture=False, draw_border=False, window_hwnd=hwnd)
+        # Every frame the window shows, where by default it was at most 30 a second
+        c = WindowsCapture(cursor_capture=False, draw_border=False, window_hwnd=hwnd, minimum_update_interval=1)
         @c.event
         def on_frame_arrived(frame, control):
             t = frame.timespan / 1e4  # 100 ns units -> ms, on QPC
@@ -25,7 +26,9 @@ class Capture:
             for n, (x0, y0, x1, y1, s) in rois.items():
                 a = buf[y0:y1:s, x0:x1:s, :3]
                 # "*_c" regions keep their colors, as a green mask
-                if n.endswith("_rgb"):
+                if n.endswith("_raw"):
+                    got[n] = a.copy()
+                elif n.endswith("_rgb"):
                     got[n] = a.reshape(-1, 3).mean(axis=0)[::-1]
                 elif n.endswith("_c"):
                     got[n] = ((a[:, :, 1] > 200) & (a[:, :, 2] < 70) & (a[:, :, 0] > 80) & (a[:, :, 0] < 180)).astype(np.int16) * 382

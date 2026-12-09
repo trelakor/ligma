@@ -39,12 +39,15 @@ python scripts/feel/t_suite.py native   # pans, zooms, selects, drags, types, pa
 python scripts/feel/t_more.py native    # color picker drags, resizes, drawing, zooming
 python scripts/feel/t_fill.py native    # shader fills picked from the fill picker
 python scripts/feel/t_shader.py native  # shader effects applied, scrubbed and switched
+python scripts/feel/t_pop.py native     # how long the view keeps changing once a pan or zoom stops
+python scripts/feel/t_glue.py native    # whether the selection outline stays on what's dragged
+python scripts/feel/t_look.py native    # the canvas at rest at a few zooms, saved as images
 scripts/feel/restart.ps1 -NoBuild -Figma
 python scripts/feel/ready.py
 python scripts/feel/t_suite.py figma    # the same with Figma's renderer, to compare
 ```
 
-Results go to `scripts/feel/out/results/`, in milliseconds from input to the first frame that shows it, or for drags and pans how far behind the input the screen is. `t_suite.py` takes the sections to run after the label, as in `t_suite.py native heavy,light`. `restart.ps1 -Exe <path>` starts another build, for comparing two. With `-Trace`, the renderer writes what it does each frame to `%TEMP%\ligma-trace.txt`. Setting `LIGMA_NATIVE_VERIFY=1` before `restart.ps1` checks tiles drawn in part against the whole drawn again
+Results go to `scripts/feel/out/results/`, in milliseconds from input to the first frame that shows it, or for drags and pans how far behind the input the screen is. `python scripts/feel/look_diff.py native figma` shows where two renderers' `t_look.py` images differ. `t_suite.py` takes the sections to run after the label, as in `t_suite.py native heavy,light`. `restart.ps1 -Exe <path>` starts another build, for comparing two. With `-Trace`, the renderer writes what it does each frame to `%TEMP%\ligma-trace.txt`. Setting `LIGMA_NATIVE_VERIFY=1` before `restart.ps1` checks tiles drawn in part against the whole drawn again
 
 ## Cleaning up branches and worktrees
 
