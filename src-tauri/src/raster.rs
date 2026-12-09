@@ -27,13 +27,14 @@
 //! with a blend mode, effects, strokes, rounded corners, filters or other
 //! fills, its own or around it, a mask, rounded clipping or anything over
 //! it. Strokes in quick succession replace its image together, as one
-//! undo step, so Figma's undo works as it does for anything else. The
-//! canvas stays until Figma has drawn the new image sharply, then fades.
+//! undo step, so Figma's undo works as it does for anything else. While
+//! the canvas shows the layer, Figma's copy of it is at no opacity, so
+//! nothing shows twice and what's erased goes. A new image goes in unseen
+//! until Figma has read it, and the canvas goes the frame Figma draws it.
 //! It follows the layer as it's moved, turned or resized, goes at once
 //! when the layer is undone, changed by someone else, hidden or deleted,
 //! and as soon as Figma has the strokes when anything above it changes
-//! (Figma's `documentchange`). Erasing on it hides Figma's copy of the
-//! layer until the change is in, so what's under it shows
+//! (Figma's `documentchange`)
 //!
 //! The selection is a mask on a layer's pixels, drawn with marching ants,
 //! that strokes, fills and erasing stay inside, as in Photoshop. Figma's
@@ -88,6 +89,10 @@ const PAGE_JS: &str = r##"(() => {
     event.stopImmediatePropagation();
   };
   const typing = (event) => event.target?.closest?.(':is(input, textarea):not([readonly]), [contenteditable]:not([contenteditable="false"])');
+  // Keys for Raster mode's own fields, which Figma never sees, so they're
+  // handed to the field here rather than reaching it (see the keydown
+  // listener)
+  const fieldKeys = new WeakMap();
   // Figma's canvas, the largest, not one of Raster mode's own
   const mainCanvas = () =>
     [...document.querySelectorAll("canvas")].filter((canvas) => !canvas.closest(`[${ATTR}-overlay]`)).reduce(
@@ -2970,8 +2975,12 @@ const PAGE_JS: &str = r##"(() => {
       if (event.key === " ") space = true;
       if (!active) return;
       if (typing(event)) {
-        // Typing in Raster mode's own fields stays there
-        if (event.target.closest?.(`[${ATTR}-ui]`)) event.stopImmediatePropagation();
+        // Typing in Raster mode's own fields stays there: Figma's shortcuts
+        // would take it otherwise
+        if (event.target.closest?.(`[${ATTR}-ui]`)) {
+          event.stopImmediatePropagation();
+          fieldKeys.get(event.target)?.(event);
+        }
         return;
       }
       const mod = mac ? event.metaKey : event.ctrlKey;
@@ -3288,7 +3297,7 @@ const PAGE_JS: &str = r##"(() => {
         setColor(which, color);
       } else syncPicker();
     });
-    input.addEventListener("keydown", (event) => {
+    fieldKeys.set(input, (event) => {
       if (event.key === "Enter") input.blur();
       if (event.key === "Escape") closeMenus();
     });
@@ -3809,7 +3818,7 @@ const PAGE_JS: &str = r##"(() => {
       onChange?.();
     };
     input.addEventListener("change", () => set(parseFloat(input.value)));
-    input.addEventListener("keydown", (event) => {
+    fieldKeys.set(input, (event) => {
       if (event.key === "Enter") input.blur();
       else if (event.key === "Escape") {
         input.value = o[name];
