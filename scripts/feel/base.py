@@ -11,6 +11,10 @@ os.chdir(OUT)
 class Rig:
     def __init__(self):
         self.p = cdp.Page()
+        # Figma takes no paste while its page hasn't focus, as when Ligma's
+        # behind other windows, so the page acts as if it had, for as long as
+        # the tests are connected
+        self.p.send("Emulation.setFocusEmulationEnabled", {"enabled": True})
         self.hwnd = win.main_hwnd()
         self.c = cap.Capture(self.hwnd)
         info = self.p.eval("return [devicePixelRatio, screenY, (()=>{const r=document.querySelector('.gpu-view-content canvas').getBoundingClientRect(); return [r.x,r.y,r.width,r.height]})()]")
