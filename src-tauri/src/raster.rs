@@ -945,12 +945,11 @@ const PAGE_JS: &str = r##"(() => {
             return;
           }
           if (t.node.removed) return;
-          const staged = t.staged?.hash;
-          if (staged && (await promote(t))) t.previewHash = staged;
-          stage(t, image.hash, W * H);
+          await advance(t, image.hash, W * H);
         } catch {}
       })
-      .then(() => pause(50 - (performance.now() - started)))
+      // Paced by what each costs Figma, so painting keeps most of the time
+      .then(() => pause(Math.max(50, 2 * (t.pushCost ?? 0)) - (performance.now() - started)))
       .then(() => {
         t.pushing = false;
         // Not once the full picture's gone in, unless painting's gone on
@@ -965,16 +964,56 @@ const PAGE_JS: &str = r##"(() => {
         });
       });
   };
+  // A push's picture staged and the one before shown, in one change to the
+  // file: each has Figma draw and update its panels again. Measures how
+  // long that takes Figma, beyond the frames it would take anyway
+  const advance = async (t, hash, pixels) => {
+    const staged = t.staged;
+    if (staged) {
+      await pause(staged.ready - performance.now());
+      await nextFrame();
+    }
+    if (!t.node || t.node.removed) return;
+    const fills = [...fillsOf(t.node)];
+    if (staged && t.staged === staged) {
+      t.staged = null;
+      const from = fills.findIndex((paint) => paint.type === "IMAGE" && paint.imageHash === staged.hash);
+      const at = shownAt(t, fills);
+      if (from >= 0 && at >= 0) {
+        const opacity = t.hidden ? 0 : t.kept ?? fills[at].opacity ?? 1;
+        if (!t.hidden) t.kept = null;
+        fills[at] = { ...unplaced(fills[at]), imageHash: staged.hash, scaleMode: "FILL", opacity };
+        if (from !== at) fills.splice(from, 1);
+        t.previewHash = staged.hash;
+      } else if (from >= 0) fills.splice(from, 1);
+    }
+    const at = shownAt(t, fills);
+    if (at < 0) return;
+    fills.splice(at, 0, { ...unplaced(fills[at]), imageHash: hash, scaleMode: "FILL", opacity: 0 });
+    const started = performance.now();
+    t.node.fills = fills;
+    t.paint = fills[at + 1];
+    t.index = at + 1;
+    t.staged = { hash, ready: performance.now() + readTime(pixels) };
+    // Measured over the next two frames, the second an ordinary one,
+    // while the next picture's made
+    requestAnimationFrame(() => {
+      const frame = performance.now();
+      requestAnimationFrame(() => (t.pushCost = Math.max(0, frame - started - (performance.now() - frame))));
+    });
+  };
   // What's been painted shows: over the layer, or by Figma
   const present = (t, canvas = t.live) => {
     if (t.figmaDraws) push(t, canvas);
     else if (canvas !== t.live) show(t, canvas);
   };
 
-  // Strokes in quick succession go to Figma together: each new image is
-  // work for Figma to read and draw again, and Ligma's canvas shows the
-  // layer meanwhile. A new layer goes at once, so there's one to paint on
-  const COMMIT_AFTER = 450;
+  // Strokes in quick succession go to Figma together, once painting pauses,
+  // and never while a stroke is drawn: any change in the file has Figma
+  // draw and update its panels again, a long frame that would stall the
+  // stroke. Ligma's canvas shows the layer meanwhile. A new layer goes at
+  // once, so there's one to paint on
+  const COMMIT_AFTER = 1000;
   // Frames Ligma's canvas stays once Figma has the change: the image's
   // read by then (see `stage`), so it's drawn in the next. Gone any
   // sooner, nothing would show, and any later, see-through pixels would
@@ -985,7 +1024,11 @@ const PAGE_JS: &str = r##"(() => {
     if (reveal) t.reveals = (t.reveals ?? 0) + 1;
     clearTimeout(t.timer);
     if (!t.node) return save(t);
-    t.timer = setTimeout(() => save(t), COMMIT_AFTER);
+    const later = () => {
+      if (drag) t.timer = setTimeout(later, COMMIT_AFTER / 2);
+      else save(t);
+    };
+    t.timer = setTimeout(later, COMMIT_AFTER);
     return Promise.resolve();
   };
   const save = (t) => {
@@ -1736,9 +1779,14 @@ const PAGE_JS: &str = r##"(() => {
     return (1 - t) ** 2;
   };
 
+  // Canvases the layer's are drawn into while painting are on the graphics
+  // card, as the layer's are: the browser keeps small ones in memory, and
+  // drawing into one of those reads the layer back from the card, waiting
+  // for everything queued there first, Figma's drawing too, every dab
+  const ON_CARD = 512;
   let scratch = null;
   const scratchOf = (width, height) => {
-    if (!scratch || scratch.width < width || scratch.height < height) scratch = canvasOf(Math.max(width, scratch?.width ?? 0), Math.max(height, scratch?.height ?? 0));
+    if (!scratch || scratch.width < width || scratch.height < height) scratch = canvasOf(Math.max(width, scratch?.width ?? 0, ON_CARD), Math.max(height, scratch?.height ?? 0, ON_CARD));
     const ctx = scratch.getContext("2d");
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalCompositeOperation = "source-over";
@@ -1984,7 +2032,7 @@ const PAGE_JS: &str = r##"(() => {
   const gpuCanvases = [];
   const gpuScratch = (i, size) => {
     let canvas = gpuCanvases[i];
-    if (!canvas || canvas.width < size || canvas.height < size) canvas = gpuCanvases[i] = canvasOf(Math.max(size, canvas?.width ?? 0), Math.max(size, canvas?.height ?? 0));
+    if (!canvas || canvas.width < size || canvas.height < size) canvas = gpuCanvases[i] = canvasOf(Math.max(size, canvas?.width ?? 0, ON_CARD), Math.max(size, canvas?.height ?? 0, ON_CARD));
     const ctx = canvas.getContext("2d");
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalCompositeOperation = "source-over";
