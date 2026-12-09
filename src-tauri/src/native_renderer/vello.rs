@@ -2732,6 +2732,27 @@ impl<'a> Encoder<'a> {
     fn custom_effect(&mut self, id: u32) -> bool {
         let Some(effect) = self.tree.custom_effect(id) else { return false };
         let m = Matrix::concat(&self.m, &effect.to);
+        let was = std::mem::replace(&mut self.m, m);
+        let Picture::Drawn(brush, local, key, width) = self.effect_drawn(&effect, 1.0) else {
+            self.m = was;
+            return false;
+        };
+        let at = local.transform_rect_bbox(kurbo::Rect::new(0.0, 0.0, 1.0, 1.0));
+        let patches = self.scene.encoding().resources.patches.len();
+        let transforms = self.scene.encoding().transforms.len();
+        self.fill(Fill::NonZero, affine(&self.m), &peniko::Brush::Image(brush), Some(local), &at);
+        let skia = Path::rect(Rect::new(at.x0 as f32, at.y0 as f32, at.x1 as f32, at.y1 as f32), None);
+        self.image_drawn(patches, transforms, Some(affine(&self.m) * local), key, width, &skia);
+        self.m = was;
+        self.counts.native += 1;
+        true
+    }
+
+    /// What `effect` drew, as an image over the box it covers in the space
+    /// drawn in now, or till it's run again, what it drew before. Asks for
+    /// it to run where it hasn't, or for a sharper copy
+    fn effect_drawn(&mut self, effect: &tree::CustomEffect, alpha: f32) -> Picture {
+        let m = self.m;
         let shows = if self.retained { self.shows } else { 1.0 };
         let scale = m.scale_x().hypot(m.skew_y()).max(m.skew_x().hypot(m.scale_y())) * shows;
         let shown = (effect.area.width().max(effect.area.height()) * scale) as f64 * ASKED;
@@ -2740,12 +2761,12 @@ impl<'a> Encoder<'a> {
         let stand_in = if own.is_none() { self.images.get(&stand_in_key) } else { None };
         let Some((key, img)) = own.map(|img| (effect.key.clone(), img)).or(stand_in.map(|img| (stand_in_key.clone(), img))) else {
             self.asked.missing.push((effect.key.clone(), shown));
-            return false;
+            return Picture::Nothing;
         };
-        let Some(area) = img.area else { return false };
+        let Some(area) = img.area else { return Picture::Nothing };
         let drawable = self.drawable.then(|| Vello::drawable(img)).flatten();
         if drawable.is_none_or(|d| (d.width.max(d.height)) > 8192) {
-            return false;
+            return Picture::Skia;
         }
         if stand_in.is_some() {
             self.asked.missing.push((effect.key.clone(), shown));
@@ -2764,20 +2785,19 @@ impl<'a> Encoder<'a> {
             }
         }
         let at = Rect::from_xywh(effect.area.left, effect.area.top, area.width(), area.height());
-        let rect = kurbo::Rect::new(at.left as f64, at.top as f64, at.right as f64, at.bottom as f64);
-        let local = Affine::new([rect.width(), 0.0, 0.0, rect.height(), rect.x0, rect.y0]);
-        let brush = ImageBrush { image: nothing(), sampler: ImageSampler { x_extend: Extend::Pad, y_extend: Extend::Pad, quality: ImageQuality::High, alpha: 1.0 } };
+        let local = Affine::new([at.width() as f64, 0.0, 0.0, at.height() as f64, at.left as f64, at.top as f64]);
+        let brush = ImageBrush { image: nothing(), sampler: ImageSampler { x_extend: Extend::Pad, y_extend: Extend::Pad, quality: ImageQuality::High, alpha } };
         // How wide the image shows, in device pixels as it's encoded
         let width = m.scale_x().hypot(m.skew_y()) * at.width();
-        let was = std::mem::replace(&mut self.m, m);
-        let patches = self.scene.encoding().resources.patches.len();
-        let transforms = self.scene.encoding().transforms.len();
         self.pictures.push((key.clone(), 0, img.image.unique_id() as u64));
-        self.fill(Fill::NonZero, affine(&self.m), &peniko::Brush::Image(brush), Some(local), &rect);
-        self.image_drawn(patches, transforms, Some(affine(&self.m) * local), key, width, &Path::rect(at, None));
-        self.m = was;
-        self.counts.native += 1;
-        true
+        Picture::Drawn(brush, local, key, width)
+    }
+
+    /// Shader fill `paint` of `node` as the effect host drew it
+    fn custom_fill(&mut self, node: &Node, paint: &rt::Paint, alpha: f32) -> Picture {
+        let Some(index) = tree::custom_fills(node).position(|fill| std::ptr::eq(&**fill, paint)) else { return Picture::Nothing };
+        let Some(effect) = self.tree.custom_fill(node.id, index) else { return Picture::Nothing };
+        self.effect_drawn(&effect, alpha)
     }
 
     /// `paints` in turn over one shape, `skia` and `path` alike. Each drawn
@@ -2882,6 +2902,14 @@ impl<'a> Encoder<'a> {
         let mut image = None;
         let brush: Option<(peniko::Brush, Option<Affine>)> = match kind {
             PaintType::Image => match self.image(paint, node.paint_size.unwrap_or([1.0, 1.0]), opacity) {
+                Picture::Drawn(brush, at, key, width) => {
+                    image = Some((key, width));
+                    Some((peniko::Brush::Image(brush), Some(at)))
+                }
+                Picture::Nothing => return,
+                Picture::Skia => None,
+            },
+            PaintType::CustomEffect => match self.custom_fill(node, paint, opacity) {
                 Picture::Drawn(brush, at, key, width) => {
                     image = Some((key, width));
                     Some((peniko::Brush::Image(brush), Some(at)))
@@ -4180,6 +4208,7 @@ fn paint_name(kind: PaintType) -> &'static str {
     match kind {
         PaintType::Image => "image",
         PaintType::Pattern => "pattern",
+        PaintType::CustomEffect => "shader fill",
         PaintType::GradientAngular => "angular",
         PaintType::GradientDiamond => "diamond",
         PaintType::GradientLinear | PaintType::GradientRadial => "gradient space",

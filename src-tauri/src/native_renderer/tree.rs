@@ -414,8 +414,32 @@ pub struct CustomEffect {
     pub area: Rect,
     /// From the node's own space to the space the custom effect node is in
     pub to: Matrix,
-    /// What they run on
-    pub child: u32,
+    /// What they run on, or for a shader fill, nothing
+    pub child: Option<u32>,
+}
+
+/// Each effect's code by name in `texture`'s chain, and its settings
+fn effect_chain(texture: &rt::EffectTexture) -> Option<Vec<(String, serde_json::Value)>> {
+    texture
+        .intra_layer_chain
+        .iter()
+        .map(|entry| {
+            let id = entry.code_component_id.as_deref()?;
+            let id = id.strip_prefix("CodeComponentId:").unwrap_or(id).to_string();
+            let params = serde_json::from_str(entry.params_json.as_deref().unwrap_or("{}")).ok()?;
+            Some((id, params))
+        })
+        .collect()
+}
+
+/// The shader fills of `node`, as they're counted for `Tree::custom_fill`
+pub(super) fn custom_fills(node: &Node) -> impl Iterator<Item = &Arc<rt::Paint>> {
+    node.geometry
+        .iter()
+        .chain(&node.fill_geometries)
+        .chain(&node.stroke_geometries)
+        .flat_map(|geometry| &geometry.paints)
+        .filter(|paint| paint.kind == Some(PaintType::CustomEffect))
 }
 
 /// Subtrees with more nodes than this are split into units of their own
@@ -896,7 +920,7 @@ impl Tree {
         }
     }
 
-    /// Whether node `id` draws an image or video fill, or may
+    /// Whether node `id` draws an image, video or shader fill, or may
     pub(super) fn draws_images(&self, id: u32) -> bool {
         let info = self.info(id);
         info.images || info.custom
@@ -938,7 +962,7 @@ impl Tree {
         let own = node.geometry.iter().chain(&node.fill_geometries).chain(&node.stroke_geometries).filter_map(|g| g.path.as_ref()).map(|path| path.points.len() as u32).sum::<u32>();
         info.points = below.iter().fold(own, |points, info| points.saturating_add(info.points));
         info.custom = below.iter().any(|info| info.custom);
-        let image = |paint: &std::sync::Arc<rt::Paint>| matches!(paint.kind, Some(PaintType::Image | PaintType::Video));
+        let image = |paint: &std::sync::Arc<rt::Paint>| matches!(paint.kind, Some(PaintType::Image | PaintType::Video | PaintType::CustomEffect));
         info.images = below.iter().any(|info| info.images) || node.geometry.iter().chain(&node.fill_geometries).chain(&node.stroke_geometries).any(|g| g.paints.iter().any(image));
         info.approximate = below.iter().find_map(|info| info.approximate);
         let children_bounds = || below.iter().map(|info| info.bounds).fold(None, union);
@@ -1423,16 +1447,7 @@ impl Tree {
         let [texture] = ext.custom_effect_textures.as_slice() else {
             return None;
         };
-        let chain: Vec<(String, serde_json::Value)> = texture
-            .intra_layer_chain
-            .iter()
-            .map(|entry| {
-                let id = entry.code_component_id.as_deref()?;
-                let id = id.strip_prefix("CodeComponentId:").unwrap_or(id).to_string();
-                let params = serde_json::from_str(entry.params_json.as_deref().unwrap_or("{}")).ok()?;
-                Some((id, params))
-            })
-            .collect::<Option<_>>()?;
+        let chain = effect_chain(texture)?;
         let area = ext.custom_effect_render_target_local_bounds?.to_skia();
         if chain.is_empty() || !area.is_finite() || area.is_empty() {
             return None;
@@ -1448,8 +1463,46 @@ impl Tree {
             chain,
             area,
             to: Drawer::effect_space(node),
-            child,
+            child: Some(child),
         })
+    }
+
+    /// Node `id`'s shader fill `index`, counted as `custom_fills` does, as
+    /// the effect host runs it: over the node's box in its own space, on
+    /// nothing, as what it draws doesn't depend on what's under it
+    pub fn custom_fill(&self, id: u32, index: usize) -> Option<CustomEffect> {
+        let node = self.forest.get(id)?;
+        let texture = custom_fills(node).nth(index)?.custom_effect_texture.as_ref()?;
+        let chain = effect_chain(texture)?;
+        let [w, h] = node.paint_size?;
+        let area = Rect::from_wh(w, h);
+        if chain.is_empty() || !area.is_finite() || area.is_empty() {
+            return None;
+        }
+        // Each fill of a node runs on its own
+        let node_id = match texture.node_guid {
+            Some(guid) => format!("{}:{}f{index}", guid.session_id, guid.local_id),
+            None => format!("t{id}f{index}"),
+        };
+        let content = self.content(id);
+        Some(CustomEffect {
+            key: format!("{}t{id}.{content}.{index}", draw::EFFECT),
+            stand_in: super::render::stand_in(&node_id, content),
+            last_drawn: super::render::last_drawn(&node_id, area),
+            node: node_id,
+            chain,
+            area,
+            to: Matrix::default(),
+            child: None,
+        })
+    }
+
+    /// Custom effect node `id`'s effects, or with `fill`, its shader fill
+    pub fn effect(&self, id: u32, fill: Option<usize>) -> Option<CustomEffect> {
+        match fill {
+            Some(index) => self.custom_fill(id, index),
+            None => self.custom_effect(id),
+        }
     }
 
     /// The outline of fill node `id`, in its own space
@@ -1880,6 +1933,24 @@ impl<'a> Drawer<'a> {
         };
         self.canvas.save();
         self.canvas.concat(&effect.to);
+        let drawn = self.effect_drawn(&effect).is_some_and(|(shader, at)| {
+            let mut paint = Paint::default();
+            paint.set_shader(shader);
+            self.canvas.draw_rect(at, &paint);
+            super::emit::fill_rect(self.canvas, &at, Color4f::new(0.5, 0.5, 0.5, 1.0));
+            true
+        });
+        self.canvas.restore();
+        if drawn {
+            self.counts.native += 1;
+        }
+        drawn
+    }
+
+    /// What `effect` drew, as a shader over the box it covers in the space
+    /// drawn in now, or till it's run again, what it drew before. Asks for
+    /// it to run where it hasn't, or for a sharper copy
+    fn effect_drawn(&mut self, effect: &CustomEffect) -> Option<(skia_safe::Shader, Rect)> {
         let shown = (effect.area.width().max(effect.area.height()) * self.device_scale() * 1.42) as f64;
         // Till its effects have run, what they drew for it before Figma sent
         // it again as another node, if they did
@@ -1890,45 +1961,35 @@ impl<'a> Drawer<'a> {
             self.missing_images.push((effect.key.clone(), shown));
             self.used_images.push((stand_in_key, shown));
         }
-        let drawn = match own.or(stand_in) {
-            Some(img) => {
-                // Kept about as big as it shows, in steps of halves of what
-                // the effects drew, as the effects thread sizes it
-                let (fw, fh) = img.original;
-                let longest = fw.max(fh);
-                let fits = longest >> super::run::halvings(longest, longest as f64 * shown * 1.25 / fw.max(1) as f64);
-                if stand_in.is_some() {
-                } else if img.stale {
-                    self.missing_images.push((effect.key.clone(), shown));
-                } else {
-                    self.used_images.push((effect.key.clone(), shown));
-                    if (img.image.width().max(img.image.height()) as u32) < fits {
-                        self.sharper_images.push((effect.key.clone(), shown));
-                    }
-                }
-                img.area.is_some_and(|area| {
-                    let at = Rect::from_xywh(effect.area.left, effect.area.top, area.width(), area.height());
-                    let ctm = self.canvas.local_to_device_as_3x3();
-                    let Some(shader) = draw::effect_shader(self.kit, &img.image, at, &ctm, self.px, self.aa) else {
-                        return false;
-                    };
-                    let mut paint = Paint::default();
-                    paint.set_shader(shader);
-                    self.canvas.draw_rect(at, &paint);
-                    super::emit::fill_rect(self.canvas, &at, Color4f::new(0.5, 0.5, 0.5, 1.0));
-                    true
-                })
-            }
-            None => {
-                self.missing_images.push((effect.key.clone(), shown));
-                false
-            }
+        let Some(img) = own.or(stand_in) else {
+            self.missing_images.push((effect.key.clone(), shown));
+            return None;
         };
-        self.canvas.restore();
-        if drawn {
-            self.counts.native += 1;
+        // Kept about as big as it shows, in steps of halves of what the
+        // effects drew, as the effects thread sizes it
+        let (fw, fh) = img.original;
+        let longest = fw.max(fh);
+        let fits = longest >> super::run::halvings(longest, longest as f64 * shown * 1.25 / fw.max(1) as f64);
+        if stand_in.is_some() {
+        } else if img.stale {
+            self.missing_images.push((effect.key.clone(), shown));
+        } else {
+            self.used_images.push((effect.key.clone(), shown));
+            if (img.image.width().max(img.image.height()) as u32) < fits {
+                self.sharper_images.push((effect.key.clone(), shown));
+            }
         }
-        drawn
+        let area = img.area?;
+        let at = Rect::from_xywh(effect.area.left, effect.area.top, area.width(), area.height());
+        let ctm = self.canvas.local_to_device_as_3x3();
+        Some((draw::effect_shader(self.kit, &img.image, at, &ctm, self.px, self.aa)?, at))
+    }
+
+    /// Shader fill `paint` of `node` as the effect host drew it
+    fn custom_fill(&mut self, node: &Node, paint: &rt::Paint) -> Option<skia_safe::Shader> {
+        let index = custom_fills(node).position(|fill| std::ptr::eq(&**fill, paint))?;
+        let effect = self.tree.custom_fill(node.id, index)?;
+        self.effect_drawn(&effect).map(|(shader, _)| shader)
     }
 
     /// Draws `id` as what casts a silhouette
@@ -2178,8 +2239,13 @@ impl<'a> Drawer<'a> {
                 out.set_shader(shader);
                 out.set_alpha_f(opacity);
             }
+            PaintType::CustomEffect => {
+                let Some(shader) = self.custom_fill(node, paint) else { return };
+                out.set_shader(shader);
+                out.set_alpha_f(opacity);
+            }
             _ => {
-                self.approximate("emoji or effect paint");
+                self.approximate("emoji paint");
                 return;
             }
         }

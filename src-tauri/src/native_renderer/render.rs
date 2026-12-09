@@ -427,11 +427,15 @@ pub(super) fn last_drawn(node: &str, area: Rect) -> String {
 }
 
 /// The node and content the custom effects image `key` is of, for one of
-/// the tree's (see `Tree::custom_effect`)
-
-fn tree_effect_of(key: &str) -> Option<(u32, u64)> {
-    let (id, content) = key.strip_prefix(EFFECT)?.strip_prefix('t')?.split_once('.')?;
-    Some((id.parse().ok()?, content.parse().ok()?))
+/// the tree's, and which of its shader fills if it's one (see
+/// `Tree::custom_effect` and `Tree::custom_fill`)
+fn tree_effect_of(key: &str) -> Option<(u32, u64, Option<usize>)> {
+    let (id, rest) = key.strip_prefix(EFFECT)?.strip_prefix('t')?.split_once('.')?;
+    let (content, fill) = match rest.split_once('.') {
+        Some((content, fill)) => (content, Some(fill.parse().ok()?)),
+        None => (rest, None),
+    };
+    Some((id.parse().ok()?, content.parse().ok()?, fill))
 }
 
 /// The level of pictures recorded for zoom `px`, but exact ones (see
@@ -5783,7 +5787,7 @@ impl Painter {
         if let Some(stand_in) = self.effect_nodes.get(&key) {
             self.images.insert(stand_in.clone(), Img { stale: true, ..img.clone() });
         }
-        let live = tree_effect_of(&key).is_some_and(|(id, content)| self.tree.as_ref().is_some_and(|tree| tree.node(id).is_some() && tree.content(id) == content));
+        let live = tree_effect_of(&key).is_some_and(|(id, content, _)| self.tree.as_ref().is_some_and(|tree| tree.node(id).is_some() && tree.content(id) == content));
         if let Some(last) = if live { self.effect_last.get(&key).cloned() } else { self.effect_last.remove(&key) } {
             self.images.insert(last, Img { stale: true, ..img.clone() });
         }
@@ -5912,12 +5916,12 @@ impl Painter {
         // nodes that changed, as they do over and over as a file loads, is
         // kept for what they are now, shown till their effects have run
         // again, rather than the node without them meanwhile
-        let gone = |key: &str| tree_effect_of(key).is_some_and(|(id, content)| tree.node(id).is_none() || tree.content(id) != content);
+        let gone = |key: &str| tree_effect_of(key).is_some_and(|(id, content, _)| tree.node(id).is_none() || tree.content(id) != content);
         let changed: Vec<(String, Option<String>)> = self
             .images
             .keys()
             .filter_map(|key| {
-                let (id, content) = tree_effect_of(key)?;
+                let (id, content, fill) = tree_effect_of(key)?;
                 if tree.node(id).is_none() {
                     return Some((key.clone(), None));
                 }
@@ -5927,8 +5931,9 @@ impl Painter {
                 }
                 // Carried to what's under its id now only if that's the same
                 // node, as Figma gives an id to another node at times
-                let same = tree.custom_effect(id).is_some_and(|effect| self.effect_nodes.get(key).is_none_or(|was| *was == effect.stand_in));
-                Some((key.clone(), same.then(|| format!("{EFFECT}t{id}.{now}"))))
+                let effect = tree.effect(id, fill);
+                let same = effect.as_ref().is_some_and(|effect| self.effect_nodes.get(key).is_none_or(|was| *was == effect.stand_in));
+                Some((key.clone(), effect.filter(|_| same).map(|effect| effect.key)))
             })
             .collect();
         // Nodes Figma sends again as others, as it does as a file loads,
@@ -7792,8 +7797,8 @@ impl Painter {
         let Some(name) = key.strip_prefix(EFFECT) else {
             return;
         };
-        if let Some((id, _)) = tree_effect_of(key) {
-            return self.tree_effect(key, id, width);
+        if let Some((id, _, fill)) = tree_effect_of(key) {
+            return self.tree_effect(key, id, fill, width);
         }
         let (owner, child) = match name.split_once('>') {
             Some((owner, child)) => (owner, Some(child)),
@@ -7862,16 +7867,16 @@ impl Painter {
         let _ = self.effects.send(Job::Run(Run { key: key.to_string(), node: id, chain, pixels, width: pw as u32, height: ph as u32, scale, shown: width }));
     }
 
-    /// Runs the custom effects of render tree node `id`, as Figma's canvas
-    /// does: at a pixel a unit, on the node's content as drawn over the box
-    /// they cover, in the node's own space
-    fn tree_effect(&mut self, key: &str, id: u32, width: f64) {
+    /// Runs the custom effects of render tree node `id`, or its shader fill
+    /// `fill`, as Figma's canvas does: at a pixel a unit, on the node's
+    /// content as drawn over the box they cover, in the node's own space
+    fn tree_effect(&mut self, key: &str, id: u32, fill: Option<usize>, width: f64) {
         let _span = super::span::span("effect input");
         let began = Instant::now();
         let Some(tree) = &self.tree else {
             return;
         };
-        let Some(effect) = tree.custom_effect(id) else {
+        let Some(effect) = tree.effect(id, fill) else {
             return;
         };
         // A run that never answers holds up no more than a while
@@ -7894,36 +7899,44 @@ impl Painter {
         let area = effect.area;
         let scale = (RENDER_LIMIT as f32 / area.width().max(area.height())).min(1.0);
         let (pw, ph) = ((area.width() * scale).ceil().max(1.0) as i32, (area.height() * scale).ceil().max(1.0) as i32);
-        let Some(mut surface) = self.gpu.own_surface(pw, ph, 1) else {
-            return;
+        // A shader fill runs on nothing
+        let mut sharper = Vec::new();
+        let pixels = match effect.child {
+            None => vec![0u8; (pw * ph * 4) as usize],
+            Some(child) => {
+                let Some(mut surface) = self.gpu.own_surface(pw, ph, 1) else {
+                    return;
+                };
+                let canvas = surface.canvas();
+                canvas.clear(Color4f::new(0.0, 0.0, 0.0, 0.0));
+                canvas.scale((scale, scale));
+                canvas.translate((-area.left, -area.top));
+                canvas.concat(&inverse);
+                // The surface's own pixels, which its matrix already maps to
+                let mut drawer = Drawer::new(tree, &self.images, &self.kit, canvas, 1.0);
+                drawer.draw(child);
+                let images: Vec<(String, f64)> = drawer.missing_images.drain(..).filter(|(missing, _)| missing != key).collect();
+                sharper = drawer.sharper_images.drain(..).filter(|(sharper, _)| sharper != key).collect();
+                let used: Vec<(String, f64)> = drawer.used_images.drain(..).filter(|(used, _)| used != key).collect();
+                drop(drawer);
+                self.effect_images.insert(key.to_string(), used);
+                if !images.is_empty() {
+                    // Asked for still: run again once one of those images comes,
+                    // not each time what draws it is recorded or another image comes
+                    let on: Vec<String> = images.iter().map(|(image, _)| image.clone()).collect();
+                    self.effects_waiting.retain(|(waiting, _, _)| waiting != key);
+                    self.effects_waiting.push((key.to_string(), width, on));
+                    self.ask(&images, None);
+                    return;
+                }
+                let info = ImageInfo::new((pw, ph), ColorType::RGBA8888, AlphaType::Premul, None);
+                let mut pixels = vec![0u8; (pw * ph * 4) as usize];
+                if !surface.canvas().read_pixels(&info, &mut pixels, (pw * 4) as usize, (0, 0)) {
+                    return;
+                }
+                pixels
+            }
         };
-        let canvas = surface.canvas();
-        canvas.clear(Color4f::new(0.0, 0.0, 0.0, 0.0));
-        canvas.scale((scale, scale));
-        canvas.translate((-area.left, -area.top));
-        canvas.concat(&inverse);
-        // The surface's own pixels, which its matrix already maps to
-        let mut drawer = Drawer::new(tree, &self.images, &self.kit, canvas, 1.0);
-        drawer.draw(effect.child);
-        let images: Vec<(String, f64)> = drawer.missing_images.drain(..).filter(|(missing, _)| missing != key).collect();
-        let sharper: Vec<(String, f64)> = drawer.sharper_images.drain(..).filter(|(sharper, _)| sharper != key).collect();
-        let used: Vec<(String, f64)> = drawer.used_images.drain(..).filter(|(used, _)| used != key).collect();
-        drop(drawer);
-        self.effect_images.insert(key.to_string(), used);
-        if !images.is_empty() {
-            // Asked for still: run again once one of those images comes,
-            // not each time what draws it is recorded or another image comes
-            let on: Vec<String> = images.iter().map(|(image, _)| image.clone()).collect();
-            self.effects_waiting.retain(|(waiting, _, _)| waiting != key);
-            self.effects_waiting.push((key.to_string(), width, on));
-            self.ask(&images, None);
-            return;
-        }
-        let info = ImageInfo::new((pw, ph), ColorType::RGBA8888, AlphaType::Premul, None);
-        let mut pixels = vec![0u8; (pw * ph * 4) as usize];
-        if !surface.canvas().read_pixels(&info, &mut pixels, (pw * 4) as usize, (0, 0)) {
-            return;
-        }
         // Run now on the smaller copies here, and again once sharper ones
         // come, rather than keeping what an image's thumbnail drew
         if !sharper.is_empty() {
