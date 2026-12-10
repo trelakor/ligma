@@ -1743,6 +1743,10 @@ pub struct Painter {
     /// had room for it, meanwhile drawing the next
     unchecked: Option<Unchecked>,
     chunked: Option<Chunked>,
+    /// Where Vello couldn't draw the view a part at a time, its phase and
+    /// `edits` then: it's the same till one of them changes, so it isn't
+    /// tried again, which was every pass, a tenth of the render thread
+    chunked_cant: Option<((i32, i32, u32), (f32, f32), u64)>,
     /// The last frame of Figma's render tree applied
     seq: u64,
     /// The tab the render tree is of
@@ -1963,6 +1967,7 @@ impl Painter {
             whole_took: Duration::ZERO,
             unchecked: None,
             chunked: None,
+            chunked_cant: None,
             seq: 0,
             tab: None,
             whole_sum: None,
@@ -2547,7 +2552,8 @@ impl Painter {
         // Once a zoom settles it's drawn from there at once, rather than
         // first as tiles on whole pixels, then again
         let zoomed = self.zoom.1.elapsed() < SETTLE * 4;
-        let chunk = self.vello_ready() && self.tree.is_some() && settle.is_zero() && (sharp || zoomed) && between && !whole_at && !unchecked_at && std::env::var_os("LIGMA_NATIVE_VELLO_WHOLES").is_none();
+        let cant = self.chunked_cant == Some(((ox, oy, pxb), phase, self.edits));
+        let chunk = self.vello_ready() && self.tree.is_some() && settle.is_zero() && (sharp || zoomed) && between && !whole_at && !unchecked_at && !cant && std::env::var_os("LIGMA_NATIVE_VELLO_WHOLES").is_none();
         if chunk && still {
             if let Some(next) = self.fill_chunked(px, (ox, oy, width, height), phase) {
                 return next;
@@ -2898,6 +2904,7 @@ impl Painter {
                     if let Some(chunked) = self.chunked.take() {
                         self.retire(chunked.tex);
                     }
+                    self.chunked_cant = Some((at, phase, self.edits));
                     return None;
                 }
             };
@@ -2917,6 +2924,7 @@ impl Painter {
             if let Some(chunked) = self.chunked.take() {
                 self.retire(chunked.tex);
             }
+            self.chunked_cant = Some((at, phase, self.edits));
             return None;
         };
         let target = self.chunked.as_ref()?.tex.clone();
@@ -5342,6 +5350,7 @@ impl Painter {
         self.image_units.clear();
         self.vello_uses.clear();
         self.vello_cant.clear();
+        self.chunked_cant = None;
         // Kept by Figma's ids of nodes, which another file's have too
         self.images.retain(|key, _| !by_node_id(key));
         self.effects_running.clear();
@@ -5608,6 +5617,7 @@ impl Painter {
                 self.clear_rasters();
                 self.clear_tiles();
                 self.vello_cant.clear();
+                self.chunked_cant = None;
                 // Another file's renders and effects of nodes with the same
                 // ids would show for these
                 self.images.retain(|key, _| !by_node_id(key));
