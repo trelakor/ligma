@@ -976,13 +976,28 @@ impl Tree {
                 info.blends = geometry.is_some_and(|g| g.paints.iter().any(|paint| blends(paint.blend_mode)));
             }
             Op::FillStroke | Op::ScatterBrushFill | Op::ScatterBrushFillStroke => {
-                let mut bounds = None;
-                for g in node.fill_geometries.iter().chain(&node.stroke_geometries).filter(|g| !g.paints.is_empty()) {
-                    if let Some(path) = &g.path {
-                        bounds = union(bounds, Some(*self.skia_path(path).bounds()));
+                let mut of_paths = |geometries: &[rt::Geometry], painted: bool| {
+                    let mut bounds = None;
+                    for g in geometries.iter().filter(|g| !painted || !g.paints.is_empty()) {
+                        if let Some(path) = &g.path {
+                            bounds = union(bounds, Some(*self.skia_path(path).bounds()));
+                        }
+                        if painted {
+                            info.blends |= g.paints.iter().any(|paint| blends(paint.blend_mode));
+                        }
                     }
-                    info.blends |= g.paints.iter().any(|paint| blends(paint.blend_mode));
+                    bounds
+                };
+                let fills = of_paths(&node.fill_geometries, true);
+                let mut strokes = of_paths(&node.stroke_geometries, true);
+                // A stroke inside is its path, twice as wide, as far as the
+                // fills' outlines
+                if node.stroke_mode == Some(rt::StrokeMask::Inside) {
+                    if let Some(outline) = of_paths(&node.fill_geometries, false) {
+                        strokes = intersect(strokes, Some(outline));
+                    }
                 }
+                let bounds = union(fills, strokes);
                 let instances: Vec<Matrix> = if ext.instance_transforms.is_empty() {
                     vec![Matrix::default()]
                 } else {
