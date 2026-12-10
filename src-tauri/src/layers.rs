@@ -5,8 +5,8 @@
 //! Draw mode has no layers panel of its own. Figma's layers panel takes its
 //! look from a React context, and Draw mode provides another value there:
 //! taller rows with previews. Design mode can also use Figma's newer layers
-//! panel, which has no previews; Figma picks it when the file is in Design
-//! mode and a user flag or experiment says so, and in Design mode the
+//! panel, which has no previews; Figma picks it whenever the file is in
+//! Design mode, and in Design mode the
 //! older panel builds its rows another way, which makes no previews.
 //! `PAGE_JS` gives the panel Draw mode's rows, and keeps the older panel
 //! building them as in Draw mode, in every mode. Tools and the right
@@ -41,11 +41,14 @@ const PAGE_JS: &str = r##"(() => {
     return () => listeners.delete(listener);
   };
   const getOn = () => state.on;
-  // Figma's modules `install` wraps, as seen on 2026-10-25, by what their
+  // Figma's modules `install` wraps, as seen on 2026-12-10, by what their
   // source contains
   const MODULES = {
-    // Picks Figma's newer layers panel
-    choice: (source) => source.includes('"exp_layers_panel_v2"') && source.includes("fplTreeGridMigration"),
+    // Picks Figma's newer layers panel. It used to sit behind the
+    // `exp_layers_panel_v2` experiment, now it's whenever the file is in
+    // Design mode
+    choice: (source) =>
+      source.includes(".selectedView)===") && source.includes(".DESIGN&&") && /\{return!0===[\w$]+\(\)\}/.test(source),
     // How the older layers panel builds its rows
     rows: (source) => source.includes("orderedLayersPanelChildren") && source.includes('"0:-2"==='),
     // The layers panel's looks
@@ -78,7 +81,7 @@ const PAGE_JS: &str = r##"(() => {
     window.__ligmaModules.patch([
       {
         // Picks Figma's newer layers panel, which has no previews, in Design
-        // mode: `function m(){return!0===x()}` among its exports
+        // mode: `function a(){return!0===d()}` among its exports
         match: MODULES.choice,
         getter: falseWhileOn(/^function [\w$]*\(\)\{return!0===[\w$]+\(\)\}$/),
       },
