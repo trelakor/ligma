@@ -5534,17 +5534,13 @@ impl Painter {
             edits: self.edits,
         };
         let snapshot = Arc::new(snapshot);
-        // Nothing of it out of date where the view is, kept for the present
-        // thread apart from the latest, which may be the next moment one
-        // that is, before the GPU's drawn this one
-        let view = self.view_area().map(|(view, _)| view);
-        let clean = snapshot.layers.iter().all(|layer| {
-            let (x, y) = (layer.x as f32 + layer.phase.0, layer.y as f32 + layer.phase.1);
-            layer.dirt.iter().all(|dirt| {
-                let at = Rect::from_ltrb((x + dirt.left as f32) / layer.px, (y + dirt.top as f32) / layer.px, (x + dirt.right as f32) / layer.px, (y + dirt.bottom as f32) / layer.px);
-                view.is_some_and(|view| !Rect::intersects2(&view, &at))
-            })
-        });
+        // All of the view up to date in it, kept for the present thread apart
+        // from the latest, which may be the next moment one that isn't,
+        // before the GPU's drawn this one. Told by what covers the view, not
+        // by nothing in it being out of date: a tile of another zoom is, all
+        // through an edit, under a whole view that's drawn it again, so none
+        // was kept and each was replaced by the next change before it showed
+        let clean = self.view.as_ref().is_none_or(|view| !super::present::cover(&snapshot.layers, snapshot.content, view, self.gpu.size).1);
         if clean {
             *self.hub.clean.lock().unwrap() = Some(snapshot.clone());
         }
