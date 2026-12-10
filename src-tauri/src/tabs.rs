@@ -559,6 +559,9 @@ pub fn restore(app: &AppHandle, settings: &crate::settings::Settings) -> tauri::
             // where it was in Figma's file browser
             let url = match url {
                 Some(url) if home && (crate::new_home::is_url(&url) || crate::new_home::is_url(&crate::new_home::home_url())) => Some(crate::new_home::home_url()),
+                // A tab still on Ligma's home page comes back to it, or to
+                // Figma's file browser
+                Some(url) if !home && crate::new_home::is_url(&url) && crate::new_home::new_tab_url(None).is_none() => Some(HOME_URL.parse().unwrap()),
                 url => url,
             };
             let Some(url) = url.or_else(|| home.then(crate::new_home::home_url)) else {
@@ -915,6 +918,9 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
         .expect("main window exists");
     let made = starting(id);
     let (nav_app, popup_app, title_app) = (app.clone(), app.clone(), app.clone());
+    // Ligma's home page, which Home may load whatever the setting was when
+    // it was made, as may a new tab
+    let home_page = id == HOME_ID || crate::new_home::is_url(&url);
     #[allow(unused_mut)]
     let mut builder = WebviewBuilder::new(label(id), WebviewUrl::External(url))
         // Let Figma receive HTML5 drag-and-drop (image/file imports)
@@ -938,6 +944,7 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
                 let _ = webview.set_zoom(scale(webview.app_handle()));
                 crate::plugins::push_to(&webview);
                 crate::appearance::push_to(&webview);
+                crate::effects::on_page_load(&webview, id);
                 finish_loading(webview.app_handle(), id);
             }
         })
@@ -959,14 +966,13 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
         .initialization_script(crate::ai_actions::page_js())
         .initialization_script(crate::copy_code::page_js())
         .initialization_script(crate::lasso::page_js())
+        .initialization_script(crate::effects::page_js(id))
         .initialization_script(crate::page_avatars::PAGE_JS)
         .initialization_script(crate::mcp_bridge::PANEL_JS)
         .initialization_script(crate::split::PAGE_JS)
         .initialization_script(crate::split::CARRY_JS)
         .initialization_script(crate::view_state::PAGE_JS);
-    // Ligma's home page, which Home may load whatever the setting was when
-    // it was made
-    if id == HOME_ID {
+    if home_page {
         builder = builder.initialization_script(crate::new_home::page_js());
     }
     // Figma's canvas drawn by Ligma, under a transparent page
@@ -1099,6 +1105,13 @@ fn on_navigation(app: &AppHandle, id: u32, url: &Url) -> bool {
     }
     if !is_figma(url) {
         open_in_browser(app, url);
+        return false;
+    }
+    // Signing in from Home ends on Figma's file browser. With Ligma's home
+    // page on, Home goes back to it, now with the session it lacked
+    if id == HOME_ID && crate::new_home::is_sign_in_landing(url) {
+        let app = app.clone();
+        std::thread::spawn(move || set_home_url(&app, crate::new_home::home_url()));
         return false;
     }
     // Like the desktop app, files opened from Home get their own tab
@@ -1300,6 +1313,7 @@ pub fn select(app: &AppHandle, id: u32) -> tauri::Result<()> {
         }
         #[cfg(windows)]
         crate::webview2::on_shown(&webview);
+        crate::effects::on_shown(&webview, id);
         #[cfg(target_os = "macos")]
         if resume {
             let app = app.clone();
@@ -2441,8 +2455,61 @@ pub fn cycle(app: &AppHandle, offset: isize) -> tauri::Result<()> {
     select(app, id)
 }
 
+/// Opens a new tab: Ligma's home page while it's on, else Figma's file
+/// browser. Or shows the launcher over the current tab, to pick what the
+/// new tab opens (see launcher.rs)
 pub fn new_tab(app: &AppHandle) -> tauri::Result<()> {
-    open(app, HOME_URL.parse().unwrap())
+    if crate::new_home::launcher_on() {
+        // On Home, its own search does, as Ctrl+K opens it, if its page is
+        // Ligma's
+        let active = app.state::<Tabs>().inner().0.lock().unwrap().active();
+        if let Some(webview) = scriptable(app, active).filter(|_| active == HOME_ID) {
+            let app = app.clone();
+            return webview.eval_with_callback("window.__ligmaSearch ? (window.__ligmaSearch(), true) : false", move |answer| {
+                if answer.trim() != "true" {
+                    log::info!("New tab: Home's search isn't there ({answer}), showing the launcher");
+                    let app = app.clone();
+                    std::thread::spawn(move || {
+                        let _ = crate::launcher::show(&app);
+                    });
+                }
+            });
+        }
+        return crate::launcher::show(app);
+    }
+    open(app, crate::new_home::new_tab_url(None).unwrap_or_else(|| HOME_URL.parse().unwrap()))
+}
+
+/// An image of the focused window's active tab as a `data:` URL, for the
+/// launcher to show behind it. `done` may not be called if there's none
+pub fn snapshot_active(app: &AppHandle, done: impl FnOnce(Option<String>) + Send + 'static) {
+    let active = app.state::<Tabs>().inner().0.lock().unwrap().active();
+    let Some(webview) = scriptable(app, active) else {
+        return done(None);
+    };
+    #[cfg(target_os = "macos")]
+    crate::wkwebview::snapshot(&webview, done);
+    #[cfg(windows)]
+    crate::webview2::capture(&webview, move |url| done(Some(url)));
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = webview;
+        done(None);
+    }
+}
+
+/// Gives the focused window's active tab the keys again
+pub fn refocus(app: &AppHandle) {
+    let active = app.state::<Tabs>().inner().0.lock().unwrap().active();
+    if let Some(webview) = app.get_webview(&label(active)) {
+        let _ = webview.set_focus();
+    }
+}
+
+/// Whether tab `id` was last known on a page `test` accepts. From its
+/// state, not its webview, which may be the one asking
+pub fn shows_url(app: &AppHandle, id: u32, test: impl Fn(&Url) -> bool) -> bool {
+    with_tab(app, id, |tab| test(&tab.url)).unwrap_or(false)
 }
 
 /// Webview of tab `id` if its page can run JavaScript now: loaded, and not
@@ -2460,6 +2527,15 @@ pub fn scriptable_tabs(app: &AppHandle) -> Vec<Webview> {
         state.tabs.iter().filter(|tab| !tab.asleep && !tab.suspended).map(|tab| tab.id).collect()
     };
     ids.into_iter().filter_map(|id| app.get_webview(&label(id))).collect()
+}
+
+/// `scriptable_tabs`, with each tab's id
+pub fn scriptable_tabs_with_ids(app: &AppHandle) -> Vec<(u32, Webview)> {
+    let ids: Vec<u32> = {
+        let state = app.state::<Tabs>().inner().0.lock().unwrap();
+        state.tabs.iter().filter(|tab| !tab.asleep && !tab.suspended).map(|tab| tab.id).collect()
+    };
+    ids.into_iter().filter_map(|id| Some((id, app.get_webview(&label(id))?))).collect()
 }
 
 /// A file open in its editor, in a tab that can run JavaScript now

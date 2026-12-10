@@ -10,6 +10,7 @@ mod background;
 mod copy_code;
 mod discord_ipc;
 mod downloads;
+mod effects;
 mod emoji_picker;
 #[cfg(windows)]
 mod figma_scheme;
@@ -21,6 +22,7 @@ mod handoff;
 mod heal;
 mod home;
 mod lasso;
+mod launcher;
 mod layers;
 mod loading_logo;
 mod mcp_bridge;
@@ -54,6 +56,7 @@ mod view_state;
 mod webview2;
 #[cfg(target_os = "macos")]
 mod web_auth;
+mod whats_new;
 #[cfg(target_os = "macos")]
 mod wkwebview;
 
@@ -309,6 +312,8 @@ fn main() {
             prompt::get_prompt,
             prompt::prompt_ready,
             prompt::prompt_answer,
+            prompt::prompt_open_setting,
+            whats_new::get_releases,
         ])
         .setup(|app| {
             report::catch_panics(app.handle());
@@ -323,6 +328,8 @@ fn main() {
                 figma_scheme::restore();
                 figma_scheme::claim_if_free();
             }
+            // Before settings::load writes the settings file on first launch
+            whats_new::init(app.handle());
             let settings = settings::load(app.handle());
             appearance::init(app.handle(), &settings);
             app_icon::init(app.handle(), &settings);
@@ -335,6 +342,7 @@ fn main() {
             ai_actions::init(&settings);
             copy_code::init(&settings);
             lasso::init(&settings);
+            effects::init(&settings);
             game_mode::init(&settings);
             notifications::init(&settings);
             mcp_bridge::init(&settings);
@@ -355,6 +363,7 @@ fn main() {
                     tabs::close_other_windows(&handle);
                     tab_menu::close(&handle);
                     preview::close(&handle);
+                    launcher::close(&handle);
                     emoji_picker::close(&handle);
                     split::close(&handle);
                     prompt::close_all(&handle);
@@ -368,6 +377,7 @@ fn main() {
             // Once there's a window to show it over
             report::offer_last_crash(app.handle());
             updater::offer_last_failure(app.handle());
+            whats_new::offer(app.handle());
             // Started by a `figma://` link
             #[cfg(windows)]
             {
