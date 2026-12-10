@@ -22,6 +22,7 @@ use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device, ID3
 use super::draw::{self, Counts, Img, Kit};
 use super::present::Tex;
 use super::rt::{self, MaskOpType, Node, Op, PaintType};
+use super::spatial;
 use super::tree::{self, Drawer, Place, Tree};
 use super::vello_blur::{Blurrer, Job};
 use super::vello_blur::Effect as SlotEffect;
@@ -1942,6 +1943,8 @@ pub struct Encoder<'a> {
     /// their cells 2, a path's cells 3, its lines 4, as it is 5, others'
     /// lines 6, as they are 7, anything else 9
     kind: usize,
+    /// What tells which way a plane faces, see `spatial::faces_away`
+    facing: spatial::M4,
 }
 
 impl<'a> Encoder<'a> {
@@ -2015,6 +2018,7 @@ impl<'a> Encoder<'a> {
             glyph_lines: None,
             within: None,
             kind: 9,
+            facing: spatial::IDENTITY,
         }
     }
 
@@ -2406,7 +2410,8 @@ impl<'a> Encoder<'a> {
         let clone = timer(1);
         let Some(node) = self.tree.node(id).cloned() else { return };
         drop(clone);
-        let Some(bounds) = self.tree.info(id).bounds else { return };
+        let info = self.tree.info(id);
+        let Some(bounds) = info.bounds else { return };
         // A fragment's shown up to twice as big as it's encoded
         let least = if self.retained { 0.25 } else { 0.5 };
         if bounds.width().max(bounds.height()) * self.scale() < least {
@@ -2419,6 +2424,20 @@ impl<'a> Encoder<'a> {
         if self.within.is_some_and(|within| !Rect::intersects2(&self.m.map_rect(bounds).0, &within)) {
             self.counts.skipped += 1;
             return;
+        }
+        // What blends under a perspective, which Skia draws, blends with
+        // what's under it as far as this, so Skia draws all of this
+        if info.alone && self.cast.is_none() {
+            let facing = self.facing;
+            return self.fall_back(
+                "3D",
+                info.blends,
+                bounds,
+                Box::new(move |drawer| {
+                    drawer.facing = facing;
+                    drawer.draw(id);
+                }),
+            );
         }
         // What moves or repeats what's in it shows it outside where it is
         let within = self.within;
@@ -2572,29 +2591,85 @@ impl<'a> Encoder<'a> {
                 }
             }
             Op::CustomEffect if self.cast.is_none() && self.custom_effect(id) => {}
-            // Glass, 3D layers and effects that haven't run, drawn as
-            // what's in them, as Skia draws them
-            Op::CustomEffect | Op::CustomEffectFill | Op::Glass | Op::SpatialPlane | Op::SpatialTransform | Op::SpatialComposition => {
+            // Glass and effects that haven't run, drawn as what's in them,
+            // as Skia draws them
+            Op::CustomEffect | Op::CustomEffectFill | Op::Glass => {
                 self.counts.approximate += 1;
-                let ext = node.ext();
-                let children: Vec<u32> = node
-                    .child
-                    .into_iter()
-                    .chain(node.children.iter().copied())
-                    .chain(ext.spatial_plane_content_id)
-                    .chain(ext.spatial_transform_child_id)
-                    .chain(ext.spatial_composition_child_ids.iter().copied())
-                    .collect();
-                for child in children {
+                for child in node.child.into_iter().chain(node.children.iter().copied()) {
                     self.draw(child);
                 }
             }
+            // A plane in flat content is that content, and where facing's
+            // told from if it says so
+            Op::SpatialPlane => {
+                let Some(content) = ext.spatial_plane_content_id else { return };
+                let was = self.facing;
+                if ext.spatial_plane_resets_facing {
+                    self.facing = spatial::IDENTITY;
+                }
+                self.plane(content, ext.spatial_plane_blend_mode);
+                self.facing = was;
+            }
+            Op::SpatialTransform | Op::SpatialComposition => self.spatial(id, bounds),
+            Op::Metadata if spatial::hides_back(node) && spatial::faces_away(&self.facing) => {}
             Op::Noise | Op::Grain => self.filter(node, id, bounds),
             _ => {
                 for child in node.child.into_iter().chain(node.children.iter().copied()) {
                     self.draw(child);
                 }
             }
+        }
+    }
+
+    /// A plane's `content`, alone where something in it blends, so that
+    /// reaches no further than the plane, which is put down with `blend`
+    fn plane(&mut self, content: u32, blend: Option<rt::BlendMode>) {
+        let info = self.tree.info(content);
+        let Some(bounds) = info.bounds else { return };
+        if self.cast.is_some() || !(info.blends || tree::blends(blend)) {
+            return self.draw(content);
+        }
+        if self.push(mix(blend).unwrap_or_default(), 1.0, bounds) {
+            self.draw(content);
+            self.pop();
+        }
+    }
+
+    /// 3D node `id`, reached from flat content: its planes back to front,
+    /// each its content drawn through the plane's matrix, inside the lines
+    /// other planes cut it along. With a perspective, which Vello has no
+    /// matrix for, Skia draws it
+    fn spatial(&mut self, id: u32, bounds: Rect) {
+        let plan = self.tree.plan(id);
+        if !plan.affine {
+            let blends = self.cast.is_none() && self.tree.info(id).blends;
+            return self.fall_back("3D", blends, bounds, Box::new(move |drawer| drawer.draw(id)));
+        }
+        let apart = plan.apart && self.cast.is_none();
+        if apart && !self.push(BlendMode::default(), 1.0, bounds) {
+            return;
+        }
+        let (was, facing) = (self.m, self.facing);
+        let m = Matrix::concat(&was, &Matrix::translate(plan.origin));
+        for layer in &plan.layers {
+            let mut cut = false;
+            if !layer.cuts.is_empty() {
+                let pixel = 1.0 / self.scale().max(1e-6);
+                let Some(points) = spatial::cut(layer.bounds.with_outset((2.0 * pixel, 2.0 * pixel)), &layer.cuts, pixel as f64) else { continue };
+                let points: Vec<skia_safe::Point> = points.into_iter().map(skia_safe::Point::from).collect();
+                self.clip(Path::polygon(&points, true, None, None).with_transform(&m));
+                cut = true;
+            }
+            self.m = Matrix::concat(&m, &layer.to);
+            self.facing = layer.facing;
+            self.plane(layer.content, layer.blend);
+            (self.m, self.facing) = (was, facing);
+            if cut {
+                self.pop();
+            }
+        }
+        if apart {
+            self.pop();
         }
     }
 

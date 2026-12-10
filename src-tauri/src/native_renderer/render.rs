@@ -7437,7 +7437,10 @@ impl Painter {
             };
             if let (Some(tree), Some(place)) = (&self.tree, &self.units[unit].place) {
                 let mut recorder = PictureRecorder::new();
-                let canvas = recorder.begin_recording(bounds.with_outset((1.0, 1.0)), true);
+                // Skia's index of where each call draws, which a tile plays
+                // only its own by, leaves out what's clipped in a plane with
+                // a perspective, so a unit with one is played whole
+                let canvas = recorder.begin_recording(bounds.with_outset((1.0, 1.0)), !tree.has_perspective(place.id));
                 let mut drawer = Drawer::new(tree, &self.images, &self.kit, canvas, level_px(level));
                 drawer.draft = is_draft(level);
                 drawer.tint = self.tint;

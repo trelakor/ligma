@@ -26,6 +26,7 @@ use super::adjust::Adjust;
 use super::draw::{self, Counts, Img, Kit, MAX_SIGMA};
 use super::rt::{self, Forest, IdMap, MaskOpType, Node, Op, PaintType, Schema};
 use super::scene::Rgba;
+use super::spatial;
 
 /// Dev tools (see `Painter::probe`): what the drawer leaves out, to time
 /// what each kind of thing costs. 1 masks drawn as their content alone, 2
@@ -227,7 +228,18 @@ impl Frame {
 pub(super) fn keeps_place(op: Op) -> bool {
     matches!(
         op,
-        Op::Group | Op::StaticTransformBinding | Op::Mask | Op::Glass | Op::Blend | Op::Blur | Op::OcclusionScope | Op::HardMaskWithColor | Op::Fill | Op::FillStroke | Op::FillGlyphs
+        Op::Group
+            | Op::StaticTransformBinding
+            | Op::Mask
+            | Op::Glass
+            | Op::Blend
+            | Op::Blur
+            | Op::OcclusionScope
+            | Op::HardMaskWithColor
+            | Op::Fill
+            | Op::FillStroke
+            | Op::FillGlyphs
+            | Op::SpatialPlane
     )
 }
 
@@ -248,6 +260,14 @@ pub(super) struct Info {
     approximate: Option<&'static str>,
     /// Has an image or video fill, or may
     images: bool,
+    /// Has a plane drawn with a perspective
+    perspective: bool,
+    /// A plane under it drawn with a perspective blends with what's drawn
+    /// before it, outside this
+    seeps: bool,
+    /// One does under it and no further than this, so where Skia draws
+    /// what has a perspective, it draws all of this
+    pub(super) alone: bool,
     /// The depth it was worked out from, when what's under it went past
     /// `DEPTH` there: it's only kept for asking from as deep or deeper
     cut: Option<u8>,
@@ -442,6 +462,10 @@ pub(super) fn custom_fills(node: &Node) -> impl Iterator<Item = &Arc<rt::Paint>>
         .filter(|paint| paint.kind == Some(PaintType::CustomEffect))
 }
 
+/// How big a plane with a perspective counts as drawn, at most, in device
+/// pixels a unit: one passing the eye is as big as can be there
+const SHARPEST: f32 = 4096.0;
+
 /// Subtrees with more nodes than this are split into units of their own
 /// children where that draws the same, so a change redraws less
 const SPLIT: u32 = 1500;
@@ -494,6 +518,21 @@ fn own_hash(node: &Node) -> (u64, u64) {
     if matches!(op, Op::CustomEffect) {
         id.hash(&mut hasher);
     }
+    // A 3D node says what's in it by id there, which are told by what they
+    // draw like any other, and a transform not turned by a perspective
+    // moves all that's in it by where it is across, which is its matrix
+    let mut across = None;
+    let spatial = ext.as_deref().filter(|ext| ext.spatial_plane_content_id.is_some() || ext.spatial_transform_child_id.is_some() || !ext.spatial_composition_child_ids.is_empty()).map(|ext| {
+        let mut ext = ext.clone();
+        (ext.spatial_plane_content_id, ext.spatial_transform_child_id) = (ext.spatial_plane_content_id.map(|_| 0), ext.spatial_transform_child_id.map(|_| 0));
+        ext.spatial_composition_child_ids.fill(0);
+        if let [.., x, _, _, _, y, _, _, _, _, 0.0, 0.0, 0.0, 1.0] = ext.spatial_transform.as_mut_slice() {
+            across = Some([x.to_bits(), y.to_bits()]);
+            (*x, *y) = (0.0, 0.0);
+        }
+        Some(Box::new(ext))
+    });
+    let ext = spatial.as_ref().unwrap_or(ext);
     let _ = write!(
         HashWrite(&mut hasher),
         "{op:?}{paint_size:?}{stroke_mode:?}{bg_blur_expansion_for_frame_fill:?}{is_created_from_brush:?}{blend_mode:?}{opacity:?}{mask_op:?}{color:?}{radius:?}{ext:?}{extra:?}"
@@ -534,6 +573,7 @@ fn own_hash(node: &Node) -> (u64, u64) {
     let free = hasher.finish();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     free.hash(&mut hasher);
+    across.hash(&mut hasher);
     let _ = write!(HashWrite(&mut hasher), "{transform:?}");
     (hasher.finish(), free)
 }
@@ -566,6 +606,9 @@ pub struct Tree {
     pub root: Option<u32>,
     pub header: Option<Header>,
     info: RwLock<IdMap<u32, Info>>,
+    /// What's worked out of each 3D node reached from flat content, see
+    /// `plan`, with what it draws and how facing was told there
+    plans: Mutex<IdMap<u32, (u64, Arc<spatial::Plan>)>>,
     /// A hash of what each node draws, with all under it, by which units
     /// are known: Figma sends a node again under another id, unchanged, and
     /// an id again for another node
@@ -632,6 +675,7 @@ impl Tree {
             root: None,
             header: None,
             info: RwLock::default(),
+            plans: Mutex::default(),
             contents: IdMap::default(),
             owns: IdMap::default(),
             paths: Mutex::default(),
@@ -691,6 +735,14 @@ impl Tree {
             }
         }
         drop(info);
+        let plans = self.plans.get_mut().unwrap();
+        if header.mode == 0 {
+            plans.clear();
+        } else {
+            for id in &header.released {
+                plans.remove(id);
+            }
+        }
         if header.mode == 0 || !header.released.is_empty() {
             self.paths.lock().unwrap().retain(|_, (path, _)| path.strong_count() > 0);
             self.patterns.lock().unwrap().clear();
@@ -787,6 +839,10 @@ impl Tree {
         let (parts, at): (&[u32], Matrix) = match (node.op, &node.child, node.transform) {
             (Op::Group, ..) => (node.children.as_slice(), at),
             (Op::OcclusionScope | Op::Metadata | Op::CompositeTileGrid, Some(child), _) => (std::slice::from_ref(child), at),
+            (Op::SpatialPlane, ..) => match &node.ext().spatial_plane_content_id {
+                Some(content) => (std::slice::from_ref(content), at),
+                None => return,
+            },
             (Op::StaticTransformBinding, Some(child), Some(t)) => (std::slice::from_ref(child), Matrix::concat(&at, &rt::to_matrix(&t))),
             _ => return,
         };
@@ -930,11 +986,28 @@ impl Tree {
         self.info_at(id, 0)
     }
 
+    /// Whether node `id` draws a plane with a perspective
+    pub(super) fn has_perspective(&self, id: u32) -> bool {
+        self.info(id).perspective
+    }
+
+    /// The planes of 3D node `id` to draw, back to front, where it's
+    /// reached from flat content
+    pub(super) fn plan(&self, id: u32) -> Arc<spatial::Plan> {
+        let content = self.content(id);
+        if let Some((_, plan)) = self.plans.lock().unwrap().get(&id).filter(|(was, _)| *was == content) {
+            return plan.clone();
+        }
+        let plan = Arc::new(spatial::plan(self, id));
+        self.plans.lock().unwrap().insert(id, (content, plan.clone()));
+        plan
+    }
+
     fn info_at(&self, id: u32, depth: u8) -> Info {
         if let Some(info) = self.info.read().unwrap().get(&id).filter(|info| info.cut.is_none_or(|at| depth >= at)) {
             return *info;
         }
-        let none = Info { bounds: None, count: 1, points: 0, blends: false, custom: false, approximate: None, images: false, cut: None };
+        let none = Info { bounds: None, count: 1, points: 0, blends: false, custom: false, approximate: None, images: false, perspective: false, seeps: false, alone: false, cut: None };
         let Some(node) = self.forest.get(id).cloned() else {
             return none;
         };
@@ -962,6 +1035,7 @@ impl Tree {
         let own = node.geometry.iter().chain(&node.fill_geometries).chain(&node.stroke_geometries).filter_map(|g| g.path.as_ref()).map(|path| path.points.len() as u32).sum::<u32>();
         info.points = below.iter().fold(own, |points, info| points.saturating_add(info.points));
         info.custom = below.iter().any(|info| info.custom);
+        info.perspective = below.iter().any(|info| info.perspective);
         let image = |paint: &std::sync::Arc<rt::Paint>| matches!(paint.kind, Some(PaintType::Image | PaintType::Video | PaintType::CustomEffect));
         info.images = below.iter().any(|info| info.images) || node.geometry.iter().chain(&node.fill_geometries).chain(&node.stroke_geometries).any(|g| g.paints.iter().any(image));
         info.approximate = below.iter().find_map(|info| info.approximate);
@@ -1080,15 +1154,32 @@ impl Tree {
                 info.approximate = Some("glass");
                 info.bounds = children_bounds();
             }
-            Op::SpatialPlane | Op::SpatialTransform | Op::SpatialComposition => {
-                info.approximate = Some("3D layer");
+            // A plane's drawn alone, so what blends in it reaches no
+            // further, and it's put down with its own blend mode
+            Op::SpatialPlane => {
                 info.bounds = children_bounds();
+                info.blends = blends(ext.spatial_plane_blend_mode);
+            }
+            Op::SpatialTransform | Op::SpatialComposition => {
+                let plan = self.plan(id);
+                info.bounds = plan.reach;
+                info.perspective |= !plan.affine;
+                // A composition's planes blend with each other and no further
+                info.blends = node.op != Op::SpatialComposition && below.iter().any(|info| info.blends);
+                info.seeps = !plan.affine && info.blends;
             }
             _ => {
                 info.bounds = children_bounds();
                 info.blends = below.iter().any(|info| info.blends);
             }
         }
+        // Blending that reaches past what's under this goes on past it
+        // where this blends too, and no further where it doesn't, as at a
+        // plane, which what's in it never blends past
+        let under = below.iter().any(|info| info.seeps);
+        let through = under && info.blends && node.op != Op::SpatialPlane;
+        info.alone = under && !through;
+        info.seeps |= through;
         if let Some(bounds) = info.bounds {
             if !(bounds.left.is_finite() && bounds.top.is_finite() && bounds.right.is_finite() && bounds.bottom.is_finite()) {
                 info.bounds = None;
@@ -1305,6 +1396,14 @@ impl Tree {
                     return self.expand(child, inner(u64::MAX), places, at, clips, depth + 1, owner, regrouping, out);
                 }
             }
+            // A plane in flat content is that content, drawn alone only
+            // where something in it blends
+            Op::SpatialPlane if big && !info.blends && node.ext().spatial_plane_content_id.is_some_and(|content| !self.info(content).blends) => {
+                if let Some(content) = node.ext().spatial_plane_content_id {
+                    let owner = split_owner(clips.as_slice(), regrouping);
+                    return self.expand(content, inner(u64::MAX), places, at, clips, depth + 1, owner, regrouping, out);
+                }
+            }
             Op::Group if big => {
                 let owner = split_owner(clips.as_slice(), regrouping);
                 for (index, &child) in node.children.iter().enumerate() {
@@ -1407,6 +1506,16 @@ impl Tree {
                 None if parts > 0 => {
                     let [a, b, _, c, d, _] = six(&m);
                     at.push([a, b, 0.0, c, d, 0.0]);
+                    m
+                }
+                // A 3D transform no perspective turns moves what's in it
+                // by where it is across, see `own_hash`
+                None if node.op == Op::SpatialTransform => {
+                    let across = match node.ext().spatial_transform.as_slice() {
+                        &[.., x, _, _, _, y, _, _, _, _, 0.0, 0.0, 0.0, 1.0] => (x, y),
+                        _ => (0.0, 0.0),
+                    };
+                    at.push(six(&Matrix::concat(&m, &Matrix::translate(across))));
                     m
                 }
                 None => {
@@ -1640,6 +1749,11 @@ pub struct Drawer<'a> {
     /// Where what's drawn can show, in device pixels: inside the masks
     /// it's in, so what's masked away isn't drawn at all
     within: Option<Rect>,
+    /// What tells which way a plane faces, see `spatial::faces_away`
+    pub(super) facing: spatial::M4,
+    /// In a plane drawn with a perspective, what takes the canvas's matrix
+    /// to one without that's nearest it, see `ctm`
+    lens: Option<Matrix>,
 }
 
 impl<'a> Drawer<'a> {
@@ -1663,6 +1777,24 @@ impl<'a> Drawer<'a> {
             depth: 0,
             patterns: 0,
             within: None,
+            facing: spatial::IDENTITY,
+            lens: None,
+        }
+    }
+
+    /// The canvas's matrix, for what goes by how big it draws: with a
+    /// perspective that's different everywhere, so it's as big as about
+    /// the nearest of the plane that shows
+    fn ctm(&self) -> Matrix {
+        let m = self.canvas.local_to_device_as_3x3();
+        match &self.lens {
+            Some(lens) => {
+                let mut values = [0.0f32; 9];
+                Matrix::concat(lens, &m).get_9(&mut values);
+                let w = if values[8].is_finite() && values[8].abs() > 1e-12 { values[8] } else { 1.0 };
+                Matrix::new_all(values[0] / w, values[1] / w, values[2] / w, values[3] / w, values[4] / w, values[5] / w, 0.0, 0.0, 1.0)
+            }
+            None => m,
         }
     }
 
@@ -1685,7 +1817,7 @@ impl<'a> Drawer<'a> {
     }
 
     fn device_scale(&self) -> f32 {
-        let m = self.canvas.local_to_device_as_3x3();
+        let m = self.ctm();
         m.scale_x().hypot(m.skew_y()).max(m.skew_x().hypot(m.scale_y())) * self.px
     }
 
@@ -1910,31 +2042,109 @@ impl<'a> Drawer<'a> {
                 self.canvas.restore();
             }
             Op::CustomEffect if !self.cast && self.custom_effect(node.id) => {}
-            Op::CustomEffect | Op::CustomEffectFill | Op::Glass | Op::SpatialPlane | Op::SpatialTransform | Op::SpatialComposition => {
+            Op::CustomEffect | Op::CustomEffectFill | Op::Glass => {
                 // Drawn without the effect until it's run, or where it can't
                 // be, as Figma would if it couldn't run it
-                self.approximate(match node.op {
-                    Op::Glass => "glass",
-                    Op::CustomEffect | Op::CustomEffectFill => "custom effect",
-                    _ => "3D layer",
-                });
-                let children: Vec<u32> = node
-                    .child
-                    .into_iter()
-                    .chain(node.children.iter().copied())
-                    .chain(ext.spatial_plane_content_id)
-                    .chain(ext.spatial_transform_child_id)
-                    .chain(ext.spatial_composition_child_ids.iter().copied())
-                    .collect();
-                for child in children {
+                self.approximate(if node.op == Op::Glass { "glass" } else { "custom effect" });
+                for child in node.child.into_iter().chain(node.children.iter().copied()) {
                     self.draw(child);
                 }
             }
+            // A plane in flat content is that content, and where facing's
+            // told from if it says so
+            Op::SpatialPlane => {
+                let Some(content) = ext.spatial_plane_content_id else { return };
+                let was = self.facing;
+                if ext.spatial_plane_resets_facing {
+                    self.facing = spatial::IDENTITY;
+                }
+                self.plane(content, ext.spatial_plane_blend_mode);
+                self.facing = was;
+            }
+            Op::SpatialTransform | Op::SpatialComposition => self.spatial(node.id),
+            Op::Metadata if spatial::hides_back(node) && spatial::faces_away(&self.facing) => {}
             _ => {
                 for child in node.child.into_iter().chain(node.children.iter().copied()) {
                     self.draw(child);
                 }
             }
+        }
+    }
+
+    /// A plane's `content`, alone where something in it blends, so that
+    /// reaches no further than the plane, which is put down with `blend`
+    fn plane(&mut self, content: u32, blend: Option<rt::BlendMode>) {
+        let info = self.tree.info(content);
+        let Some(bounds) = info.bounds else { return };
+        if self.cast || !(info.blends || blends(blend)) || skip(2) || self.flat(bounds) {
+            return self.draw(content);
+        }
+        count(2, 1);
+        let mut paint = Paint::default();
+        self.set_blend(&mut paint, blend);
+        self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds).paint(&paint));
+        super::emit::layer(self.canvas, Some(&bounds));
+        self.draw(content);
+        self.canvas.restore();
+    }
+
+    /// 3D node `id`, reached from flat content: its planes back to front,
+    /// each its content drawn through the plane's matrix, inside the lines
+    /// other planes cut it along
+    fn spatial(&mut self, id: u32) {
+        let plan = self.tree.plan(id);
+        let (facing, lens, within) = (self.facing, self.lens, self.within);
+        let apart = plan.reach.filter(|_| plan.apart && !self.cast && !skip(2));
+        if let Some(reach) = apart {
+            count(2, 1);
+            self.canvas.save_layer(&SaveLayerRec::default().bounds(&reach));
+            super::emit::layer(self.canvas, Some(&reach));
+        }
+        self.canvas.save();
+        self.canvas.translate(plan.origin);
+        for layer in &plan.layers {
+            self.canvas.save();
+            let mut seen = None;
+            if !layer.affine {
+                // How big it's drawn goes by what of it could show here, and
+                // it isn't drawn where none could. That's with room, as
+                // where a plane nears the eye a matrix places it coarsely
+                let m = Matrix::concat(&self.canvas.local_to_device_as_3x3(), &layer.to);
+                let near = self.canvas.device_clip_bounds().and_then(|clip| {
+                    let room = 2.0 + 0.5 * clip.width().max(clip.height()) as f32;
+                    spatial::lens(&m, &layer.outline, Rect::from(clip).with_outset((room, room)), SHARPEST / self.px)
+                });
+                let Some(near) = near else {
+                    self.canvas.restore();
+                    continue;
+                };
+                seen = m.invert().map(|back| Matrix::concat(&near, &back));
+            }
+            if !layer.cuts.is_empty() {
+                // A pixel in units, and what could show of it with room
+                // for its smoothed edges
+                let pixel = 1.0 / self.device_scale().max(1e-6);
+                let Some(points) = spatial::cut(layer.bounds.with_outset((2.0 * pixel, 2.0 * pixel)), &layer.cuts, pixel as f64) else {
+                    self.canvas.restore();
+                    continue;
+                };
+                let points: Vec<skia_safe::Point> = points.into_iter().map(skia_safe::Point::from).collect();
+                self.canvas.clip_path(&self.volatile(Path::polygon(&points, true, None, None)), ClipOp::Intersect, self.aa);
+                super::emit::clip(self.canvas);
+            }
+            self.canvas.concat(&layer.to);
+            if !layer.affine {
+                self.lens = seen;
+                self.within = None;
+            }
+            self.facing = layer.facing;
+            self.plane(layer.content, layer.blend);
+            (self.facing, self.lens, self.within) = (facing, lens, within);
+            self.canvas.restore();
+        }
+        self.canvas.restore();
+        if apart.is_some() {
+            self.canvas.restore();
         }
     }
 
@@ -1996,7 +2206,7 @@ impl<'a> Drawer<'a> {
         }
         let area = img.area?;
         let at = Rect::from_xywh(effect.area.left, effect.area.top, area.width(), area.height());
-        let ctm = self.canvas.local_to_device_as_3x3();
+        let ctm = self.ctm();
         Some((draw::effect_shader(self.kit, &img.image, at, &ctm, self.px, self.aa)?, at))
     }
 
@@ -2066,7 +2276,8 @@ impl<'a> Drawer<'a> {
 
     fn mask(&mut self, node: &Node, bounds: Rect) {
         let within = self.within;
-        let shown = node.alpha_node.and_then(|alpha| self.tree.info(alpha).bounds);
+        // Not under a perspective, where a box isn't one on screen
+        let shown = node.alpha_node.filter(|_| self.lens.is_none()).and_then(|alpha| self.tree.info(alpha).bounds);
         if let (Some(shown), false) = (shown, matches!(node.mask_op, Some(MaskOpType::KnockoutShadow) | Some(MaskOpType::InnerShadow))) {
             let shown = self.canvas.local_to_device_as_3x3().map_rect(shown).0.with_outset((2.0, 2.0));
             self.within = Some(match within {
@@ -2283,7 +2494,7 @@ impl<'a> Drawer<'a> {
 
     fn image(&mut self, paint: &rt::Paint, w: f32, h: f32) -> Option<skia_safe::Shader> {
         let key = image_key(paint)?;
-        let ctm = self.canvas.local_to_device_as_3x3();
+        let ctm = self.ctm();
         let node_scale = ctm.scale_x().hypot(ctm.skew_y());
         let Some(img) = self.images.get(&key) else {
             if !self.missing_images.iter().any(|(missing, _)| *missing == key) {
@@ -2299,6 +2510,9 @@ impl<'a> Drawer<'a> {
         if kept < shown * 1.42 && iw > kept && kept < 4096.0 {
             self.sharper_images.push((key, (shown * 1.42) as f64));
         }
+        // Under a perspective a pixel covers more texels the further off
+        // it is, which mipmaps follow and a footprint worked out once can't
+        let shown = if self.lens.is_some() { 0.0 } else { shown };
         draw::image_shader(self.kit, img, to_node, tile, &ctm, self.px, shown, self.aa, self.cast)
     }
 
@@ -2319,7 +2533,7 @@ impl<'a> Drawer<'a> {
             rt::PatternTileType::VerticalHexagonal => (Rect::from_wh(cw * 2.0, ch), vec![(0.0, 0.0), (cw, ch / 2.0), (cw, -ch / 2.0)]),
             _ => (Rect::from_wh(cw, ch), vec![(0.0, 0.0)]),
         };
-        let ctm = self.canvas.local_to_device_as_3x3();
+        let ctm = self.ctm();
         let px = self.px * ctm.scale_x().hypot(ctm.skew_y()) * factor;
         let level = px.log2().round().clamp(-12.0, 8.0) as i32;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
