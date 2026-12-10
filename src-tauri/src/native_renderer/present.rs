@@ -319,6 +319,17 @@ pub fn hold_for_page(on: bool) {
 /// what it says is read sooner (see `read_ring`)
 static AWAITING_PAGE: AtomicBool = AtomicBool::new(false);
 
+/// When the page's last frame callback ended that moved what it puts over
+/// the canvas for a frame, in ms since 1970, as bits
+static PAGE_ENDED: AtomicU64 = AtomicU64::new(0);
+
+/// How long after its frame callbacks end Chrome presents the page's frame,
+/// in ms: when a frame held for the page is presented, so both are taken
+/// for the same refresh. 3.2 in Chrome's own trace of a pan, 2.7 to 4.1, so
+/// at 200 Hz, where the two can't be told apart to a refresh, a frame in
+/// three is still shown one after the page's and none before it
+const PAGE_SHOWS_AFTER: f64 = 3.0;
+
 pub fn awaiting_page() -> bool {
     AWAITING_PAGE.load(Ordering::Relaxed)
 }
@@ -394,13 +405,15 @@ impl Hub {
         self.changed.notify_all();
     }
 
-    /// The page has drawn frame `seq` of its own: what Figma puts over the
+    /// The page has moved its own part for frame `seq`, its frame callback
+    /// for it ended at `at`, in ms since 1970: what Figma puts over the
     /// canvas as HTML, comment pins, cursors and the rest, which moves in
     /// the same update of the page as the frame's sent. Chrome shows that
     /// apart from Ligma's layer, once the update's drawn, so a frame's
     /// shown no sooner, and both reach the screen together, as in Figma's
     /// own renderer
-    pub fn drawn(&self, seq: u64) {
+    pub fn drawn(&self, seq: u64, at: f64) {
+        PAGE_ENDED.store(at.to_bits(), Ordering::Relaxed);
         self.page_drawn.store(seq, Ordering::Relaxed);
         self.page_says.store(true, Ordering::Relaxed);
         self.poke();
@@ -2434,6 +2447,25 @@ impl Screen {
         if let Some((hub, (seq, until))) = gate {
             hub.wait_drawn(seq, until);
         }
+        // Then when Chrome presents the page's own frame
+        if HOLD_FOR_PAGE.load(Ordering::Relaxed) {
+            let due = f64::from_bits(PAGE_ENDED.load(Ordering::Relaxed)) + PAGE_SHOWS_AFTER;
+            if due - super::render::since_epoch_ms() <= PAGE_SHOWS_AFTER {
+                loop {
+                    let left = due - super::render::since_epoch_ms();
+                    if left <= 0.0 {
+                        break;
+                    }
+                    // The timer's late by up to a ms, so the last of it's spun
+                    if left > 0.7 {
+                        super::run::sleep_fine(Duration::from_secs_f64((left - 0.6) / 1000.0));
+                    } else {
+                        std::hint::spin_loop();
+                    }
+                }
+            }
+        }
+        let call_at = super::render::since_epoch_ms();
         let called = Instant::now();
         let result = unsafe { self.swap_chain.Present(1, DXGI_PRESENT(0)) };
         if result.is_err() && self.removed() {
@@ -2466,7 +2498,7 @@ impl Screen {
             let used: Vec<String> = used.iter().filter(|(_, _, shown)| *shown > 0.0).map(|(layer_px, kind, shown)| format!("{:.2}{kind:?}{:.0}%", layer_px / px, shown / area * 100.0)).collect();
             let coarsest = pieces.iter().filter(|piece| !piece.clip.is_empty()).map(|piece| snapshot.layers[piece.layer].px / px).fold(1.0f32, f32::min);
             format!(
-                "present seq={seq} at={presented:.2} px={px:.3} layers={} encoded={:.1} rendered={:.1} holes=false x={} y={} placed={:?} drawn={} coarse={:.2} coarsest={coarsest:.2} serial={} path={} used={} ahead={:.1},{:.1} pan={}",
+                "present seq={seq} at={presented:.2} px={px:.3} layers={} encoded={:.1} rendered={:.1} holes=false x={} y={} placed={:?} drawn={} coarse={:.2} coarsest={coarsest:.2} serial={} path={} used={} ahead={:.1},{:.1} pan={} call={call_at:.2}",
                 pieces.len(),
                 encoded.as_secs_f64() * 1000.0,
                 rendered.as_secs_f64() * 1000.0,

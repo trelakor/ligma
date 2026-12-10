@@ -1326,8 +1326,8 @@ const RING_WRAP: u32 = u32::MAX;
 const RING_MORE: u32 = 1;
 /// The part goes on from the one before
 const RING_REST: u32 = 2;
-/// The part is no frame's: it's the last frame sent the page has drawn its
-/// own part of, and when, in ms since 1970, as two doubles
+/// The part is no frame's: it's the last frame sent the page has moved its
+/// own part for, and when, in ms since 1970, as two doubles
 const RING_DRAWN: u32 = 4;
 
 /// Windows rounds timed waits up to its timer tick, 15.6ms unless an app
@@ -1482,14 +1482,15 @@ fn read_ring(tab: String, ring: crate::webview2::Shared) {
     });
 }
 
-/// Tab `tab` has drawn what it puts over the canvas with frame `seq`, at
-/// `at`, in ms since 1970, so the frame can be shown (see `Hub::drawn`)
+/// Tab `tab` has moved what it puts over the canvas with frame `seq`, its
+/// frame callback for it ended at `at`, in ms since 1970, so the frame can
+/// be shown (see `Hub::drawn`)
 fn page_drew(tab: &str, seq: u64, at: f64) {
     let Some(ctx) = CTX.lock().unwrap().clone() else { return };
     if ctx.framing.lock().unwrap().as_ref().is_none_or(|(framing, _)| framing != tab) {
         return;
     }
-    ctx.hub.drawn(seq);
+    ctx.hub.drawn(seq, at);
     super::render::trace(|| format!("page drew frame {seq} {:.1}ms ago", super::render::since_epoch_ms() - at));
 }
 

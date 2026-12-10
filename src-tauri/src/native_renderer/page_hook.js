@@ -516,13 +516,18 @@ onmessage = async (event) => {
 
   // What Figma puts over the canvas as HTML, comment pins, cursors and the
   // rest, moves in the same update of the page as each frame is sent, but
-  // Chrome puts it on screen only once that update's drawn, while Ligma
-  // could show the frame at once. So Ligma's told when it's drawn, through
-  // the ring, and shows the frame then, both reaching the screen together
-  // (see `Hub::drawn` in present.rs). A frame sent in the page's frame
-  // callbacks is drawn as they end, one sent from outside them in the page's
-  // next frame
+  // Chrome puts it on screen only once that update's drawn, a few
+  // milliseconds after the page's frame callbacks end, while Ligma could
+  // show the frame at once. So Ligma's told as each of those callbacks ends
+  // once a frame's sent, through the ring, and shows the frame as long after
+  // the last as Chrome takes, both reaching the screen together (see
+  // `Hub::drawn` in present.rs). Not from a task after the page's frame,
+  // which the page's other tasks held up by milliseconds, a refresh or more
+  // of a fast screen. A frame sent from outside the callbacks is drawn in
+  // the page's next frame
   let inFrame = 0;
+  // The time of the page's frame a sent frame is drawn in
+  let drawnIn = -1;
   const requestFrame = window.requestAnimationFrame;
   window.requestAnimationFrame = function (callback) {
     if (typeof callback !== "function") return requestFrame.apply(window, arguments);
@@ -532,6 +537,10 @@ onmessage = async (event) => {
         return callback(time);
       } finally {
         inFrame--;
+        if (!inFrame && (drawnIn === time || drawnIn === 0)) {
+          drawnIn = time;
+          drawn();
+        }
       }
     });
   };
@@ -539,36 +548,23 @@ onmessage = async (event) => {
   // the latest sent outside them since
   let framed = 0;
   let outside = 0;
-  let posted = false;
   let asked = false;
-  const drawn = () => {
-    posted = false;
-    ring([new Uint8Array(new Float64Array([framed, systemNow()]).buffer)], RING_DRAWN);
-  };
-  const afterUpdate = new MessageChannel();
-  afterUpdate.port1.onmessage = drawn;
-  // Runs once the page's frame under way is drawn, as a task can't run
-  // during one. Ahead of the page's other tasks where it can be, as Chrome
-  // may show the frame before they're done
-  const whenDrawn = () => {
-    if (posted) return;
-    posted = true;
-    if (window.scheduler?.postTask) window.scheduler.postTask(drawn, { priority: "user-blocking" }).catch(() => {});
-    else afterUpdate.port2.postMessage(0);
-  };
+  const drawn = () => ring([new Uint8Array(new Float64Array([framed, systemNow()]).buffer)], RING_DRAWN);
   function sentFrame(seq) {
     if (inFrame) {
       framed = seq;
-      whenDrawn();
+      // Whichever frame of the page's this is, told as this callback ends
+      drawnIn = 0;
       return;
     }
     outside = seq;
     if (asked) return;
     asked = true;
-    requestFrame.call(window, () => {
+    requestFrame.call(window, (time) => {
       asked = false;
       framed = Math.max(framed, outside);
-      whenDrawn();
+      drawnIn = time;
+      drawn();
     });
   }
 
