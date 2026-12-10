@@ -50,6 +50,7 @@ python scripts/feel/t_image.py native   # photos pasted, up to a camera's
 python scripts/feel/t_type.py native    # letters typed at 8, 16 and 33 a second
 python scripts/feel/t_far.py native     # a drag with the whole page in view
 python scripts/feel/t_overlay.py native # whether HTML over the canvas moves in step with it through a pan
+python scripts/feel/t_3d.py native      # layers turned in 3D and frames with a perspective, saved as images
 scripts/feel/restart.ps1 -NoBuild -Figma
 python scripts/feel/ready.py
 python scripts/feel/t_suite.py figma    # the same with Figma's renderer, to compare

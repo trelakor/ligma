@@ -1,17 +1,27 @@
 # python t_drag.py <label>: how steadily a dragged rect keeps up with the
 # cursor, frame by frame, on a light page. Lag that comes and goes feels
 # worse than lag that stays, so besides how far behind, how much it varies
-# and when it spikes, by the clock, to find in the renderer's trace. Results
-# go to results/drag_<label>.json
+# and when it spikes, by the clock, to find in the renderer's trace. With 3d
+# after the label, the rect and those around it are turned in a frame with a
+# perspective. Results go to results/drag_<label>.json
 import time, json, sys, numpy as np
 import base, cap, scene, track
 label = sys.argv[1]
+TURNED = r"""
+const {frame, track, paint, slot} = window.__feel;
+const turn = (n, rotateX, rotateY, translateZ) => { n.transform3d = {type: 'FIXED_ORDER', translateZ, rotateX, rotateY, rotateZ: 0}; };
+frame.scene3d = {perspective: 800, preserve3d: true};
+turn(track, 25, 0, 0); turn(paint, 0, 35, 40); turn(slot, -30, 20, -40);
+return 1
+"""
 r = base.Rig(); p = r.p
 # QPC ms -> epoch ms, as the trace times frames
 off = time.time() * 1000 - cap.now_ms()
 res = {}
 try:
     p.eval(scene.LIGHT); time.sleep(2.5)
+    if sys.argv[2:] == ["3d"]:
+        p.eval(TURNED); time.sleep(1.5)
     lags, spikes, gaps = [], [], []
     for k in range(8):
         p.eval("figma.currentPage.selection = []; return 1"); time.sleep(0.3)
