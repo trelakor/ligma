@@ -19,8 +19,9 @@ Repeats the selected layer, live. Its panel has a preview of the whole result up
 - **Trail:** each copy a step right and down from the last, turned by a set angle, and curving: the step's direction turns each time, so trails bend into arcs, and each step is as much smaller or larger as the copies are, so shrinking copies spiral inward.
 - **Radial:** around a ring through the original, over a sweep of up to 360°, turning the copies to follow the ring or not.
 - **Grid:** rows and columns, with gaps.
+- **Spread:** a trail or ring goes out to one side of the original, or to both, the second side the first walked the other way so they mirror, with the original in the middle (a trail's curve starts half a step on, so the original is its middle, and a ring's sweep is shared between the sides). Copies then counts each side's, and the nearest copies stack next to the original.
 - **To the last copy:** size, opacity and a blend toward a color change from the first copy to the last, evenly or easing in, out or both.
-- **Presets:** Trail, Fade out, Spiral, Arc, Ring, Fan, Grid and Echo.
+- **Presets:** Trail, Fade out, Spiral, Arc, Centered, Ring, Fan, Grid and Echo.
 - **Result:** copies stacked under or over the original. With Keep editable (on by default) the original and its copies are grouped as a Repeater: select it and open Repeater to change it, and the copies are made again from the original as it is then, so they follow changes to it. Without it, the copies are plain layers.
 - **Limits:** up to 400 copies. Copies in auto layout are placed absolutely. Sections can't be repeated.
 

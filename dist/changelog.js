@@ -22,6 +22,7 @@ window.ligmaReleaseNotes = (notes) => {
 // gets a button under the notes that shows it in Settings
 (() => {
   const SETTINGS = {
+    "0.47.0": [["effects-library", "Effects"]],
     "0.45.0": [["effects-library", "Effects"]],
     "0.44.0": [["frame-colors", "Color frames"]],
     "0.43.0": [["image-bar-icons", "Icons only"]],
