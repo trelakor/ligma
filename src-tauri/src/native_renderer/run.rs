@@ -1482,16 +1482,16 @@ fn read_ring(tab: String, ring: crate::webview2::Shared) {
     });
 }
 
-/// Tab `tab` has moved what it puts over the canvas with frame `seq`, its
-/// frame callback for it ended at `at`, in ms since 1970, so the frame can
-/// be shown (see `Hub::drawn`)
+/// What tab `tab` puts over the canvas is at the view of frame `seq`, moved
+/// there by a frame callback that ended at `at`, in ms since 1970, or there
+/// already if 0, so the frame can be shown (see `Hub::drawn`)
 fn page_drew(tab: &str, seq: u64, at: f64) {
     let Some(ctx) = CTX.lock().unwrap().clone() else { return };
     if ctx.framing.lock().unwrap().as_ref().is_none_or(|(framing, _)| framing != tab) {
         return;
     }
     ctx.hub.drawn(seq, at);
-    super::render::trace(|| format!("page drew frame {seq} {:.1}ms ago", super::render::since_epoch_ms() - at));
+    super::render::trace(|| if at > 0.0 { format!("page drew frame {seq} {:.1}ms ago", super::render::since_epoch_ms() - at) } else { format!("page at frame {seq} already") });
 }
 
 /// Slots of the view the page writes to shared memory (see page.js)

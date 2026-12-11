@@ -504,7 +504,7 @@ onmessage = async (event) => {
     const chunks = [lead, header, ...forestParts(f.renderTreeForest), ui];
     hook.sent++;
     if (ring(chunks)) {
-      sentFrame(seq);
+      sentFrame(seq, viewOf(f, whole, dpr));
       return;
     }
     fetch(location.origin + hook.pushTo + `f${session}-${seq}`, { method: "POST", body: new Blob(chunks), cache: "no-store", credentials: "omit" })
@@ -515,19 +515,51 @@ onmessage = async (event) => {
   }
 
   // What Figma puts over the canvas as HTML, comment pins, cursors and the
-  // rest, moves in the same update of the page as each frame is sent, but
-  // Chrome puts it on screen only once that update's drawn, a few
-  // milliseconds after the page's frame callbacks end, while Ligma could
-  // show the frame at once. So Ligma's told as each of those callbacks ends
-  // once a frame's sent, through the ring, and shows the frame as long after
-  // the last as Chrome takes, both reaching the screen together (see
-  // `Hub::drawn` in present.rs). Not from a task after the page's frame,
-  // which the page's other tasks held up by milliseconds, a refresh or more
-  // of a fast screen. A frame sent from outside the callbacks is drawn in
-  // the page's next frame
+  // rest, isn't at a frame's view when the frame's sent. Figma's own renderer
+  // draws in a worker, which shows a frame an update of the page after it's
+  // sent, so Figma tells its interface of a view only then, and the HTML is
+  // at the view of a frame sent before, which is how far pins trailed a
+  // canvas that showed each frame as it came: a refresh or two of a 200 Hz
+  // screen, and more as the page slows. Chrome then puts the HTML on screen
+  // once that update's drawn, a few milliseconds after the page's frame
+  // callbacks end. So Ligma's told, as each of those callbacks ends, the
+  // latest frame whose view the HTML is at, through the ring, and holds a
+  // frame till then, both reaching the screen together (see `Hub::drawn` in
+  // present.rs). Not from a task after the page's frame, which the page's
+  // other tasks held up by milliseconds, a refresh or more of a fast screen
+  //
+  // The view Figma's interface was last told of: the canvas's part of the
+  // page, the point of the canvas in the middle of it and the zoom. A new
+  // object each time it's told
+  const told = () => {
+    try {
+      return window._fullscreen_?.getViewportInfo?.() ?? null;
+    } catch {
+      return null;
+    }
+  };
+  // The views of the frames sent last, as Figma tells its interface of one,
+  // and how far apart in device pixels two are the same: Figma keeps them
+  // as 32 bit floats, so far from the canvas's origin they're that coarse
+  const VIEWS = 64;
+  const views = [];
+  function viewOf(f, whole, dpr) {
+    const info = told();
+    const to = f.canvasToPixels;
+    if (!info || !(to?.scale > 0)) return null;
+    const [x, y] = [to.offset?.x ?? 0, to.offset?.y ?? 0];
+    return {
+      x: ((info.x - whole[0] + info.width / 2) * dpr - x) / to.scale,
+      y: ((info.y - whole[1] + info.height / 2) * dpr - y) / to.scale,
+      scale: to.scale,
+      zoom: to.scale / dpr,
+      slack: 0.01 + 5e-7 * (Math.abs(x) + Math.abs(y)),
+    };
+  }
+  const htmlAt = (view, info) =>
+    Math.abs(view.zoom - info.zoomScale) <= 1e-6 * view.zoom && Math.abs(view.x - info.offsetX) * view.scale < view.slack && Math.abs(view.y - info.offsetY) * view.scale < view.slack;
+
   let inFrame = 0;
-  // The time of the page's frame a sent frame is drawn in
-  let drawnIn = -1;
   const requestFrame = window.requestAnimationFrame;
   window.requestAnimationFrame = function (callback) {
     if (typeof callback !== "function") return requestFrame.apply(window, arguments);
@@ -537,34 +569,65 @@ onmessage = async (event) => {
         return callback(time);
       } finally {
         inFrame--;
-        if (!inFrame && (drawnIn === time || drawnIn === 0)) {
-          drawnIn = time;
-          drawn();
-        }
+        if (!inFrame) ended(time);
       }
     });
   };
-  // The latest frame sent in the page's frame under way or one before, and
-  // the latest sent outside them since
-  let framed = 0;
-  let outside = 0;
+  // The latest frame Ligma's been told the HTML is at, the page's frame that
+  // moved the HTML there, and what was looked at last, to look again only
+  // once something's new
+  let shown = 0;
+  let movedIn = -1;
+  let looked = null;
+  let lookedTo = 0;
   let asked = false;
-  const drawn = () => ring([new Uint8Array(new Float64Array([framed, systemNow()]).buffer)], RING_DRAWN);
-  function sentFrame(seq) {
-    if (inFrame) {
-      framed = seq;
-      // Whichever frame of the page's this is, told as this callback ends
-      drawnIn = 0;
+  // `at` is when the page's frame that moved the HTML ended, for Ligma to
+  // show the frame as Chrome shows the HTML, or 0 where the HTML hasn't moved
+  const drawn = (at) => ring([new Uint8Array(new Float64Array([shown, at]).buffer)], RING_DRAWN);
+  // A frame callback of the page's has ended
+  function ended(time) {
+    const info = told();
+    if (info === looked && seq === lookedTo) {
+      // Told of each later callback of a frame that moved the HTML, as the
+      // frame ends with the last
+      if (movedIn === time) drawn(systemNow());
       return;
     }
-    outside = seq;
-    if (asked) return;
+    looked = info;
+    lookedTo = seq;
+    let latest = 0;
+    if (info) {
+      for (let i = views.length - 1; i >= 0 && !latest; i--) if (views[i].view && htmlAt(views[i].view, info)) latest = views[i].seq;
+    } else {
+      // Figma's app isn't where it was: as before, the frames sent by now
+      latest = seq;
+    }
+    if (latest > shown) {
+      shown = latest;
+      movedIn = time;
+      drawn(systemNow());
+    } else if (movedIn === time) {
+      drawn(systemNow());
+    }
+  }
+  function sentFrame(seq, view) {
+    views.push({ seq, view });
+    if (views.length > VIEWS) views.shift();
+    // The HTML's been there since a frame of the page's before, as when
+    // the view's not moved: nothing of the page's to wait for
+    const info = told();
+    if (view && info && info === looked && htmlAt(view, info)) {
+      shown = seq;
+      drawn(0);
+      return;
+    }
+    if (inFrame || asked) return;
+    // Sent outside the page's frames: looked at as the next ends, should no
+    // callback of Figma's run in it
     asked = true;
     requestFrame.call(window, (time) => {
       asked = false;
-      framed = Math.max(framed, outside);
-      drawnIn = time;
-      drawn();
+      ended(time);
     });
   }
 

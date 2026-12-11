@@ -260,9 +260,10 @@ const HOLD_MOST: Duration = Duration::from_millis(50);
 /// render thread's that far behind
 const EDIT_HOLD: Duration = Duration::from_millis(250);
 
-/// Longest a frame waits for the page to draw what it puts over the canvas
-/// with it (see `Hub::drawn`), as a page busy long after it sends one
-/// shouldn't hold the canvas up too
+/// Longest a frame waits for the page to move what it puts over the canvas
+/// to the frame's view (see `Hub::drawn`), which it does in its next update,
+/// as a page busy long after it sends a frame shouldn't hold the canvas up
+/// too
 const DRAWN_HOLD: Duration = Duration::from_millis(50);
 
 /// What the render thread has drawn, every layer of it up to date as of
@@ -307,8 +308,8 @@ impl Snapshot {
     }
 }
 
-/// Settings' Keep overlays in step: frames wait for the page to have drawn
-/// them before they're presented (see `wait_drawn`)
+/// Settings' Keep overlays in step: frames wait for the page's HTML to be at
+/// their view before they're presented (see `wait_drawn`)
 static HOLD_FOR_PAGE: AtomicBool = AtomicBool::new(false);
 
 pub fn hold_for_page(on: bool) {
@@ -323,12 +324,18 @@ static AWAITING_PAGE: AtomicBool = AtomicBool::new(false);
 /// the canvas for a frame, in ms since 1970, as bits
 static PAGE_ENDED: AtomicU64 = AtomicU64::new(0);
 
-/// How long after its frame callbacks end Chrome presents the page's frame,
-/// in ms: when a frame held for the page is presented, so both are taken
-/// for the same refresh. 3.2 in Chrome's own trace of a pan, 2.7 to 4.1, so
-/// at 200 Hz, where the two can't be told apart to a refresh, a frame in
-/// three is still shown one after the page's and none before it
-const PAGE_SHOWS_AFTER: f64 = 3.0;
+/// How long after the page's frame callbacks end a frame held for the page
+/// is presented, in ms, so Chrome's frame and it are taken for the same
+/// refresh. Chrome shows its own two to four refreshes of a 200 Hz screen
+/// after it began, whenever its callbacks ended, so there's no telling
+/// which: measured there with scripts/feel/t_pins.py, the two came on the
+/// same refresh for five frames in six at 2, the rest a refresh apart, as
+/// often one way as the other, and for fewer at 1.5, 2.5 and 3
+const PAGE_SHOWS_AFTER: f64 = 2.0;
+
+/// Longest a frame waits for that, in ms, should the page's callbacks go on
+/// ending one after another
+const PAGE_WAIT_MOST: f64 = 12.0;
 
 pub fn awaiting_page() -> bool {
     AWAITING_PAGE.load(Ordering::Relaxed)
@@ -405,15 +412,18 @@ impl Hub {
         self.changed.notify_all();
     }
 
-    /// The page has moved its own part for frame `seq`, its frame callback
-    /// for it ended at `at`, in ms since 1970: what Figma puts over the
-    /// canvas as HTML, comment pins, cursors and the rest, which moves in
-    /// the same update of the page as the frame's sent. Chrome shows that
-    /// apart from Ligma's layer, once the update's drawn, so a frame's
-    /// shown no sooner, and both reach the screen together, as in Figma's
-    /// own renderer
+    /// The page's own part is at the view of frame `seq`: what Figma puts
+    /// over the canvas as HTML, comment pins, cursors and the rest, which
+    /// Figma moves an update of the page after it sends the frame, as its
+    /// own renderer shows one that much later (see page_hook.js). The frame
+    /// callback that moved it ended at `at`, in ms since 1970, or 0 where it
+    /// was there already. Chrome shows the HTML apart from Ligma's layer,
+    /// once the update's drawn, so a frame's shown no sooner, and both reach
+    /// the screen together, as in Figma's own renderer
     pub fn drawn(&self, seq: u64, at: f64) {
-        PAGE_ENDED.store(at.to_bits(), Ordering::Relaxed);
+        if at > 0.0 {
+            PAGE_ENDED.store(at.to_bits(), Ordering::Relaxed);
+        }
         self.page_drawn.store(seq, Ordering::Relaxed);
         self.page_says.store(true, Ordering::Relaxed);
         self.poke();
@@ -2447,21 +2457,22 @@ impl Screen {
         if let Some((hub, (seq, until))) = gate {
             hub.wait_drawn(seq, until);
         }
-        // Then when Chrome presents the page's own frame
+        // Then when Chrome presents the page's own frame: so long after the
+        // last of its callbacks ends, which it may yet tell of while this
+        // waits
         if HOLD_FOR_PAGE.load(Ordering::Relaxed) {
-            let due = f64::from_bits(PAGE_ENDED.load(Ordering::Relaxed)) + PAGE_SHOWS_AFTER;
-            if due - super::render::since_epoch_ms() <= PAGE_SHOWS_AFTER {
-                loop {
-                    let left = due - super::render::since_epoch_ms();
-                    if left <= 0.0 {
-                        break;
-                    }
-                    // The timer's late by up to a ms, so the last of it's spun
-                    if left > 0.7 {
-                        super::run::sleep_fine(Duration::from_secs_f64((left - 0.6) / 1000.0));
-                    } else {
-                        std::hint::spin_loop();
-                    }
+            let began = super::render::since_epoch_ms();
+            loop {
+                let now = super::render::since_epoch_ms();
+                let left = f64::from_bits(PAGE_ENDED.load(Ordering::Relaxed)) + PAGE_SHOWS_AFTER - now;
+                if left <= 0.0 || left > PAGE_SHOWS_AFTER || now - began > PAGE_WAIT_MOST {
+                    break;
+                }
+                // The timer's late by up to a ms, so the last of it's spun
+                if left > 0.7 {
+                    super::run::sleep_fine(Duration::from_secs_f64((left - 0.6) / 1000.0));
+                } else {
+                    std::hint::spin_loop();
                 }
             }
         }
