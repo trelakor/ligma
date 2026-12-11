@@ -1,0 +1,2837 @@
+//! Runs the native renderer: its window, the threads that keep the scene and
+//! viewport in step with the Figma tab, and the dev-only parity harness and
+//! benchmark
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use serde::Serialize;
+use serde_json::{json, Value};
+use skia_safe::Rect;
+use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, Webview, WebviewBuilder, WebviewUrl, WindowEvent};
+
+use super::adjust::Adjust;
+use super::draw::{Img, RENDER, RENDER_LIMIT};
+use super::gpu_memory::GpuMemory;
+use super::present::{Device, Hub, Output, Screen};
+use super::render::{Gpu, Msg, Offscreen, Painter, Request, View};
+use super::scene::{Batch, Begin, Changes, Scene};
+use super::{percentile, stats, OVERLAY, WINDOW};
+
+const PAGE_JS: &str = include_str!("page.js");
+
+/// Characters per `slice()`
+const CHUNK: usize = 8 << 20;
+
+/// Height of the overlay bar, in logical pixels
+const BAR: f64 = 34.0;
+
+/// What the threads share
+struct Ctx {
+    app: AppHandle,
+    stop: Arc<AtomicBool>,
+    messages: Sender<Msg>,
+    /// The tab whose page is mirrored
+    webview: Mutex<Option<Webview>>,
+    /// Views seen while a benchmark runs
+    recorded: Mutex<Option<Vec<View>>>,
+    /// Highest GPU memory seen while a benchmark runs
+    peak: Mutex<Option<super::gpu_memory::Sample>>,
+    /// Asks the sync loop to read the whole page again
+    resync: AtomicBool,
+    /// The parity harness or benchmark is running
+    busy: AtomicBool,
+    /// Image fills' original bytes, kept to decode again at a bigger size
+    /// when zooming in, without asking Figma again
+    encoded: Mutex<Encoded>,
+    /// Memory the mirrored tab writes its view to every frame, and the tab
+    shared: Mutex<Option<(String, crate::webview2::Shared)>>,
+    /// What the render and present threads share
+    hub: Arc<Hub>,
+    /// The tabs whose canvas Ligma draws in place of Figma's renderer, the
+    /// one drawn and those it drew left hidden, and tabs opened before the
+    /// renderer was on, since made ready for it
+    replaced: Mutex<Vec<Webview>>,
+    /// Tabs left hidden that hand over frames still, the latest last, whose
+    /// scene the render thread keeps, so they're drawn again at once when
+    /// they're back, rather than Figma sending its whole scene again
+    parked: Mutex<Vec<String>>,
+    hooked: Mutex<std::collections::HashSet<String>>,
+    /// The tab handing over frames of Figma's render tree, and when it was
+    /// asked to
+    framing: Mutex<Option<(String, Instant)>>,
+    /// The tab whose render tree couldn't be followed, left to Figma's
+    /// renderer till its page loads again
+    given_up: Mutex<Option<String>>,
+    /// The tab that couldn't share memory, not asked again till it loads
+    /// again
+    unshared: Mutex<Option<String>>,
+    /// The size in pixels the render thread was last told to draw at, which
+    /// in place of Figma's canvas is the canvas's
+    canvas: Mutex<(u32, u32)>,
+    /// Frames of the render tree are drawn, rather than the plugin API's
+    /// scene
+    tree: AtomicBool,
+}
+
+/// What page.js read, handed over by the page as each job is done rather
+/// than asked for again and again, which while Figma opens a file waits
+/// behind it for hundreds of milliseconds a time. The page sends it to an
+/// address on its own site that only this run of Ligma knows, which Ligma
+/// answers itself (see `webview2::intercept`)
+struct Pushed {
+    secret: String,
+    bodies: Mutex<Bodies>,
+    arrived: Condvar,
+    /// Tabs whose requests to that address Ligma answers
+    tabs: Mutex<std::collections::HashSet<String>>,
+}
+
+fn pushed() -> &'static Pushed {
+    static PUSHED: std::sync::OnceLock<Pushed> = std::sync::OnceLock::new();
+    PUSHED.get_or_init(|| {
+        use std::hash::{BuildHasher, Hasher};
+        let mut secret = String::new();
+        for _ in 0..2 {
+            let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+            hasher.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
+            secret.push_str(&format!("{:016x}", hasher.finish()));
+        }
+        Pushed { secret, bodies: Mutex::default(), arrived: Condvar::new(), tabs: Mutex::default() }
+    })
+}
+
+#[derive(Default)]
+struct Bodies {
+    waiting: HashMap<String, (Instant, Vec<u8>)>,
+    /// Images Figma's encoding again as they're brought into the page, to
+    /// be handed over once they are, and when it last started one
+    encoding: (usize, Option<Instant>),
+    /// Keys lately taken, as an image can come twice when Figma and the
+    /// cache both answer
+    taken: std::collections::VecDeque<String>,
+}
+
+impl Pushed {
+    fn put(&self, key: &str, body: Vec<u8>) {
+        let mut bodies = self.bodies.lock().unwrap();
+        if key == "encoding" {
+            bodies.encoding = (bodies.encoding.0 + 1, Some(Instant::now()));
+            return;
+        }
+        if bodies.taken.iter().any(|taken| taken == key) {
+            return;
+        }
+        // What no one came for: a page that went away, or images in view
+        // handed over before they were asked for that weren't after all
+        bodies.waiting.retain(|key, (at, _)| at.elapsed() < Duration::from_secs(if key.starts_with('i') { 20 } else { 120 }));
+        if let Some(hash) = key.strip_prefix('i') {
+            super::mark(|| format!("image {} handed over, {} KB", hash.get(..8).unwrap_or(hash), body.len() / 1000));
+            bodies.encoding.0 = bodies.encoding.0.saturating_sub(1);
+        }
+        bodies.waiting.insert(key.to_string(), (Instant::now(), body));
+        self.arrived.notify_all();
+    }
+
+    /// Whether Figma's encoding an image brought into the page, so one new
+    /// to Ligma may be on its way
+    fn encoding(&self) -> bool {
+        let bodies = self.bodies.lock().unwrap();
+        bodies.encoding.0 > 0 && bodies.encoding.1.is_some_and(|at| at.elapsed() < ENCODING)
+    }
+
+    /// The body for `key`, waiting for it until `until`
+    fn wait(&self, key: &str, until: Instant) -> Option<Vec<u8>> {
+        let mut bodies = self.bodies.lock().unwrap();
+        loop {
+            if let Some((_, body)) = bodies.waiting.remove(key) {
+                if bodies.taken.len() >= 256 {
+                    bodies.taken.pop_front();
+                }
+                bodies.taken.push_back(key.to_string());
+                return Some(body);
+            }
+            let left = until.checked_duration_since(Instant::now()).filter(|left| !left.is_zero())?;
+            bodies = self.arrived.wait_timeout(bodies, left).unwrap().0;
+        }
+    }
+}
+
+/// Has tab `webview` hand over what page.js reads as it's done, from now
+/// on and after it loads again. False if it can't
+fn start_pushing(webview: &Webview) -> bool {
+    let label = webview.label().to_string();
+    if !pushed().tabs.lock().unwrap().contains(&label) {
+        let Ok(url) = webview.url() else {
+            return false;
+        };
+        let Some(host) = url.host_str() else {
+            return false;
+        };
+        let prefix = format!("{}://{host}/__ligma_native/{}/", url.scheme(), pushed().secret);
+        let (send, receive) = mpsc::channel();
+        let (tab, added_tab) = (label.clone(), label.clone());
+        crate::webview2::intercept(
+            webview,
+            prefix,
+            move |key, body| {
+                if let Some(family) = key.strip_prefix("font-") {
+                    // Figma's interface font, for the overlay
+                    if let Err(error) = super::overlay::add_font(family, &body) {
+                        log::warn!("native renderer: Figma's font {family} couldn't be read: {error}");
+                    }
+                } else if key == "schema" {
+                    use_schema(&body);
+                } else if key.starts_with('f') {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| super::render::trace(|| "frames come over HTTP, not shared memory".into()));
+                    frames().put(&tab, body);
+                } else {
+                    pushed().put(key, body);
+                }
+            },
+            move |added| {
+                // Kept as it's set up, not as it's waited for, so one set up
+                // after the wait gave up isn't set up again
+                if added {
+                    pushed().tabs.lock().unwrap().insert(added_tab);
+                }
+                let _ = send.send(added);
+            },
+        );
+        if !receive.recv_timeout(Duration::from_secs(5)).unwrap_or(false) {
+            return false;
+        }
+    }
+    let path = serde_json::to_string(&format!("/__ligma_native/{}/", pushed().secret)).unwrap();
+    eval_value(webview, &format!("window.__ligmaNative.pushTo({path})")).and_then(|value| value.as_bool()) == Some(true)
+}
+
+/// Frames of Figma's render tree, as tabs hand them over (see
+/// page_hook.js), waiting to be put in order
+#[derive(Default)]
+struct Frames {
+    waiting: Mutex<Vec<(String, Vec<u8>)>>,
+    arrived: Condvar,
+}
+
+fn frames() -> &'static Frames {
+    static FRAMES: std::sync::OnceLock<Frames> = std::sync::OnceLock::new();
+    FRAMES.get_or_init(Frames::default)
+}
+
+impl Frames {
+    fn put(&self, tab: &str, body: Vec<u8>) {
+        let mut waiting = self.waiting.lock().unwrap();
+        // Nothing takes them while the renderer is off
+        if waiting.len() > 4096 {
+            waiting.clear();
+        }
+        waiting.push((tab.to_string(), body));
+        self.arrived.notify_all();
+    }
+
+    fn take(&self, timeout: Duration) -> Vec<(String, Vec<u8>)> {
+        let waiting = self.waiting.lock().unwrap();
+        let (mut waiting, _) = self.arrived.wait_timeout_while(waiting, timeout, |waiting| waiting.is_empty()).unwrap();
+        std::mem::take(&mut *waiting)
+    }
+}
+
+/// The render tree's schema changed since frames were read with the one
+/// before, so the scene starts again from a whole one read with it
+static RESCHEMA: AtomicBool = AtomicBool::new(false);
+
+/// `bytes`, the render tree's schema in the Figma build a tab runs (see
+/// `sendSchema` in page_hook.js)
+fn use_schema(bytes: &[u8]) {
+    if super::rt::Schema::use_live(bytes) == Some(true) {
+        super::mark(|| format!("reading Figma's render tree with its own schema, {} bytes", bytes.len()));
+        RESCHEMA.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Times in a row Figma's whole scene is asked for again before Figma's
+/// renderer is left to draw the tab
+const TREE_FAILURES: u32 = 4;
+
+/// Passes the current tab's frames to the render thread in the order Figma
+/// sent them, starting from a whole scene. A frame missing, or one the render
+/// thread can't apply, has Figma send the whole scene again
+fn take_frames(ctx: Arc<Ctx>) {
+    use super::tree::Frame;
+    if let Some(replay) = super::replay::Replay::load() {
+        return replay_frames(ctx, replay);
+    }
+    let mut record = super::replay::Recorder::open();
+    // Of each tab handing over frames: the one drawn and those parked, whose
+    // frames wait till it's drawn again
+    #[derive(Default)]
+    struct Tab {
+        session: Option<String>,
+        pending: std::collections::BTreeMap<u64, Frame>,
+        // The frame to pass on next, once there's a whole scene to start from
+        next: Option<u64>,
+        gap: Option<Instant>,
+        /// When it was drawn again, in ms since 1970: frames sent before,
+        /// waiting while it was parked, aren't timed
+        since: f64,
+        /// The latest frame whose view's been shown while one before it was
+        /// missing (see `show_ahead`)
+        ahead: u64,
+    }
+    let mut tabs: HashMap<String, Tab> = HashMap::new();
+    let mut drawn: Option<String> = None;
+    let mut asked: Option<Instant> = None;
+    let mut resyncs = 0u32;
+    let mut overlay = super::overlay::Decoder::new();
+    while !ctx.stop.load(Ordering::Relaxed) {
+        let came = frames().take(Duration::from_millis(100));
+        let tab = ctx.framing.lock().unwrap().as_ref().map(|(tab, _)| tab.clone());
+        let parked = ctx.parked.lock().unwrap().clone();
+        tabs.retain(|label, _| Some(label) == tab.as_ref() || parked.contains(label));
+        for (from, body) in came {
+            if Some(&from) != tab.as_ref() && !parked.contains(&from) {
+                continue;
+            }
+            if let Some(record) = record.as_mut().filter(|_| Some(&from) == tab.as_ref()) {
+                record.write(&body);
+            }
+            let mut frame = match Frame::parse(body) {
+                Ok(frame) => frame,
+                Err(error) => {
+                    log::warn!("native renderer: a frame couldn't be read: {error}");
+                    continue;
+                }
+            };
+            let state = tabs.entry(from.clone()).or_default();
+            frame.tab = from;
+            if state.session.as_deref() != Some(frame.header.session.as_str()) {
+                // The tab loaded again
+                state.session = Some(frame.header.session.clone());
+                state.pending.clear();
+                state.next = None;
+                state.ahead = 0;
+            }
+            state.pending.insert(frame.header.seq, frame);
+            // Too many waiting while parked: it starts from a whole scene
+            if state.pending.len() > 256 {
+                state.pending.clear();
+                state.next = None;
+            }
+        }
+        if let Some(record) = record.as_mut() {
+            record.flush();
+        }
+        let Some(tab) = tab else {
+            drawn = None;
+            continue;
+        };
+        let state = tabs.entry(tab.clone()).or_default();
+        if drawn.as_ref() != Some(&tab) {
+            state.since = super::render::since_epoch_ms();
+            drawn = Some(tab);
+        }
+        if ctx.hub.tree_failures.swap(0, Ordering::Relaxed) > 0 {
+            state.next = None;
+            resyncs += 1;
+        }
+        if RESCHEMA.swap(false, Ordering::Relaxed) {
+            state.next = None;
+            asked = None;
+        }
+        if state.next.is_none() {
+            // Starts from the first whole scene
+            match state.pending.iter().find(|(_, frame)| frame.header.mode == 0).map(|(&seq, _)| seq) {
+                Some(seq) => {
+                    state.pending.retain(|&at, _| at >= seq);
+                    state.next = Some(seq);
+                    state.gap = None;
+                }
+                None => {
+                    state.pending.clear();
+                    if asked.is_none_or(|at| at.elapsed() > Duration::from_millis(1000)) {
+                        asked = Some(Instant::now());
+                        if resyncs > TREE_FAILURES {
+                            // Not as expected, so Figma's renderer keeps
+                            // drawing the tab
+                            log::warn!("native renderer: Figma's render tree couldn't be followed, so Figma's renderer draws the tab");
+                            set_status("Figma's render tree couldn't be followed");
+                            let framing = ctx.framing.lock().unwrap().as_ref().map(|(tab, _)| tab.clone());
+                            *ctx.given_up.lock().unwrap() = framing;
+                            stop_framing(&ctx, true);
+                            resyncs = 0;
+                        } else if let Some(webview) = current(&ctx) {
+                            let _ = webview.eval("window.__ligmaHook?.resync(); dispatchEvent(new Event('resize'))");
+                        }
+                    }
+                }
+            }
+        }
+        while let Some(seq) = state.next {
+            let Some(frame) = state.pending.remove(&seq) else { break };
+            state.next = Some(seq + 1);
+            state.gap = None;
+            if frame.header.mode == 0 {
+                resyncs = resyncs.saturating_sub(1);
+            }
+            let shown = seq <= state.ahead;
+            pass_on(&ctx, &mut overlay, frame, state.since, shown);
+        }
+        // One missing a while is lost, so Figma sends the whole scene again.
+        // Meanwhile the view goes on moving with the frames after it, over
+        // the scene as drawn, rather than standing still till then
+        if let Some(next) = state.next.filter(|_| !state.pending.is_empty()) {
+            let from = state.ahead.max(next) + 1;
+            for (&seq, frame) in state.pending.range(from..) {
+                show_ahead(&ctx, &mut overlay, frame);
+                state.ahead = seq;
+            }
+            let since = *state.gap.get_or_insert_with(Instant::now);
+            // A whole scene after it starts all over, so there's no waiting
+            let whole = state.pending.values().any(|frame| frame.header.mode == 0);
+            if whole || since.elapsed() > Duration::from_millis(500) {
+                log::info!("native renderer: frame {} didn't come, asking for the whole scene", state.next.unwrap_or(0));
+                state.next = None;
+            }
+        }
+    }
+}
+
+/// Hands `frame`, the next in order, to the render and present threads,
+/// the present thread unless it's `shown` already (see `show_ahead`).
+/// Frames sent before `since`, in ms since 1970, aren't timed
+fn pass_on(ctx: &Ctx, overlay: &mut Option<super::overlay::Decoder>, frame: super::tree::Frame, since: f64, shown: bool) {
+    if !ctx.tree.swap(true, Ordering::Relaxed) {
+        super::mark(|| "drawing Figma's render tree".into());
+        set_status("Drawing");
+    }
+    if !shown {
+        show(ctx, overlay, &frame, since);
+    }
+    let _ = ctx.messages.send(Msg::Frame(Box::new(frame)));
+}
+
+/// Shows frame `frame`'s view and what Figma draws over it, over the scene
+/// as drawn so far, while a frame before it hasn't come: its scene waits
+/// for that one, or for the whole scene again
+fn show_ahead(ctx: &Ctx, overlay: &mut Option<super::overlay::Decoder>, frame: &super::tree::Frame) {
+    if ctx.tree.load(Ordering::Relaxed) {
+        show(ctx, overlay, frame, f64::INFINITY);
+    }
+}
+
+fn show(ctx: &Ctx, overlay: &mut Option<super::overlay::Decoder>, frame: &super::tree::Frame, since: f64) {
+    let view = frame.view();
+    follow_canvas(ctx, &view);
+    let drawn = overlay.as_mut().and_then(|overlay| overlay.decode(frame.ui()));
+    // Figma's part: from the input it answers, or from the start of the
+    // page's frame it was made in. Input from long before isn't what it
+    // answers, and one made outside a page's frame, as something loaded, has
+    // no start to time it from
+    let made = frame.header.page.as_ref().map(|page| {
+        let since = |key: &str| page[key].as_f64().unwrap_or(0.0);
+        let figma = if since("moves") > 0.0 && since("last") <= ANSWERS_MS {
+            since("last")
+        } else if since("frame") <= PAGE_FRAME_MS {
+            since("frame")
+        } else {
+            0.0
+        };
+        super::present::Made { at: frame.header.at, figma: figma.max(0.0) as f32 }
+    }).filter(|_| frame.header.at >= since);
+    ctx.hub.frame_view(frame.header.seq, view, drawn, frame.edits(), made, frame.header.at);
+    super::render::trace(|| format!("frame {} came {:.1}ms after Figma sent it ox={:.2} oy={:.2} sent={:.2} page={}", frame.header.seq, super::render::since_epoch_ms() - frame.header.at, frame.header.ox, frame.header.oy, frame.header.at, frame.header.page.as_ref().map_or_else(String::new, |page| page.to_string())));
+}
+
+/// Between rounds of a replay played more than once, after the whole scene
+/// it starts from is handed over again
+const REPLAY_SETTLE: Duration = Duration::from_millis(2000);
+
+/// Plays recorded frames back in place of the tab's, which are let go of as
+/// they come: those up to the whole scene the drag starts from at once, then
+/// after `replay.wait` the rest one every `replay.every`, numbered on from
+/// the first and sent as they're handed over. Each round after the first
+/// starts from that whole scene again, which takes the tree back to where
+/// the drag started, as Figma sending it again would
+fn replay_frames(ctx: Arc<Ctx>, replay: super::replay::Replay) {
+    let mut overlay = super::overlay::Decoder::new();
+    let framing = || ctx.framing.lock().unwrap().as_ref().map(|(tab, _)| tab.clone());
+    // Once the tab hands frames over
+    let tab = loop {
+        if ctx.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let came = frames().take(Duration::from_millis(100));
+        if let Some(tab) = framing().filter(|tab| came.iter().any(|(from, _)| from == tab)) {
+            break tab;
+        }
+    };
+    let idle = |until: Instant| {
+        loop {
+            drop(frames().take(Duration::ZERO));
+            if ctx.stop.load(Ordering::Relaxed) {
+                return false;
+            }
+            match until.checked_duration_since(Instant::now()).filter(|left| !left.is_zero()) {
+                Some(left) => sleep_fine(left.min(Duration::from_millis(50))),
+                None => return true,
+            }
+        }
+    };
+    let since = super::render::since_epoch_ms();
+    let mut seq = 0;
+    let mut feed = |body: &Vec<u8>| {
+        if framing().as_ref() != Some(&tab) {
+            return false;
+        }
+        if let Ok(mut frame) = super::tree::Frame::parse(body.clone()) {
+            seq += 1;
+            frame.header.seq = seq;
+            frame.header.at = super::render::since_epoch_ms();
+            frame.tab.clone_from(&tab);
+            pass_on(&ctx, &mut overlay, frame, since, false);
+        }
+        true
+    };
+    let said = format!("replay started: {} frames at once, {}ms later {} one every {}ms, {} times", replay.base.len(), replay.wait.as_millis(), replay.deltas.len(), replay.every.as_millis(), replay.loops);
+    log::info!("native renderer: {said}");
+    super::render::trace(|| said);
+    let played = 'played: {
+        if !replay.base.iter().all(&mut feed) || !idle(Instant::now() + replay.wait) {
+            break 'played None;
+        }
+        let mut fed = 0;
+        let mut took = Duration::ZERO;
+        for round in 0..replay.loops {
+            if round > 0 && (!replay.base.last().is_some_and(&mut feed) || !idle(Instant::now() + REPLAY_SETTLE)) {
+                break 'played None;
+            }
+            let start = Instant::now();
+            for (index, body) in replay.deltas.iter().enumerate() {
+                if !idle(start + replay.every * index as u32) || !feed(body) {
+                    break 'played None;
+                }
+                fed += 1;
+            }
+            took += start.elapsed();
+        }
+        Some((fed, took))
+    };
+    let said = match played {
+        Some((fed, took)) => format!("replay done n={fed} in {:.1}ms", took.as_secs_f64() * 1000.0),
+        None => "replay stopped, as the tab stopped handing frames over or the renderer stopped".into(),
+    };
+    log::info!("native renderer: {said}");
+    super::render::trace(|| said);
+    while !ctx.stop.load(Ordering::Relaxed) {
+        drop(frames().take(Duration::from_millis(100)));
+    }
+}
+
+/// Stops the tab handing over frames, and draws the plugin API's scene
+/// again. One left hidden is parked instead, unless it's `reloaded`
+fn stop_framing(ctx: &Ctx, reloaded: bool) {
+    let framing = ctx.framing.lock().unwrap().take();
+    if let Some((label, _)) = framing {
+        let active = crate::tabs::active_file_in(&ctx.app, crate::tabs::MAIN).map(|file| file.webview.label().to_string());
+        let hidden = !reloaded && active.as_ref().is_some_and(|active| *active != label) && !shown(ctx, &label);
+        let drawn = ctx.replaced.lock().unwrap().iter().any(|replaced| replaced.label() == label);
+        if hidden && drawn && ctx.tree.load(Ordering::Relaxed) {
+            let gone = {
+                let mut parked = ctx.parked.lock().unwrap();
+                parked.retain(|tab| *tab != label);
+                super::mark(|| format!("{label} parked"));
+                parked.push(label);
+                // Not counting the tab shown now, drawn from where it was
+                // parked as it's started again
+                let others = parked.iter().filter(|tab| Some(*tab) != active.as_ref()).count();
+                let oldest = parked.iter().position(|tab| Some(tab) != active.as_ref());
+                if others > PARKED { oldest.map(|at| parked.remove(at)) } else { None }
+            };
+            if let Some(gone) = gone {
+                release_tab(ctx, &gone);
+            }
+        } else {
+            release_tab(ctx, &label);
+        }
+    }
+    ctx.tree.store(false, Ordering::Relaxed);
+}
+
+/// Tabs parked at most, see `Ctx::parked`. Each keeps its render tree in
+/// memory, not video memory, and is shown again at once, where one let go
+/// of rests (see `rest`) and is drawn again from the whole scene
+pub(super) const PARKED: usize = 2;
+
+/// Has tab `label` stop handing over frames: shown, it draws its canvas
+/// again, hidden, it rests (see `rest`)
+fn release_tab(ctx: &Ctx, label: &str) {
+    let _ = ctx.messages.send(Msg::Unpark(label.into()));
+    ctx.parked.lock().unwrap().retain(|tab| tab != label);
+    if let Some(webview) = ctx.app.get_webview(label) {
+        if shown(ctx, label) {
+            super::mark(|| format!("{label} handed back to Figma's renderer"));
+            let _ = webview.eval("window.__ligmaHook?.push(null)");
+            let mut replaced = ctx.replaced.lock().unwrap();
+            if let Some(at) = replaced.iter().position(|replaced| replaced.label() == label) {
+                give_back(&replaced.remove(at));
+            }
+        } else {
+            ctx.replaced.lock().unwrap().retain(|replaced| replaced.label() != label);
+            rest(&webview);
+        }
+    }
+}
+
+/// Whether tab `label` is shown: the one drawn, the main window's, one of a
+/// split, or the one shown in another window, which Ligma doesn't draw in
+fn shown(ctx: &Ctx, label: &str) -> bool {
+    crate::tabs::is_active_tab(&ctx.app, label) || crate::tabs::in_split(&ctx.app, label)
+}
+
+/// Has tab `webview`, left hidden, draw nothing till it's shown and drawn
+/// again: Figma's renderer isn't handed it, which would load its whole
+/// scene and images again, but let go of what it holds
+fn rest(webview: &Webview) {
+    super::mark(|| format!("{} rests, drawn by neither renderer while hidden", webview.label()));
+    let _ = eval(webview, "window.__ligmaHook?.rest() ?? null", Duration::from_secs(2));
+}
+
+/// Figma's noise octaves, as the page has them, or null
+const OCTAVES: &str = "window.__ligmaHook?.octaves ?? null";
+
+/// Has tab `webview` hand over frames of Figma's render tree, if its page
+/// was hooked as it loaded and Figma's threaded renderer runs in it. True
+/// while it does
+fn start_framing(ctx: &Ctx, webview: &Webview) -> bool {
+    let label = webview.label().to_string();
+    let framing = ctx.framing.lock().unwrap().as_ref().map(|(tab, _)| tab.clone());
+    if framing.as_deref() == Some(label.as_str()) {
+        return true;
+    }
+    // Parked, it hands over frames still, which carry on from its scene
+    let was_parked = {
+        let mut parked = ctx.parked.lock().unwrap();
+        let was = parked.iter().any(|tab| *tab == label);
+        parked.retain(|tab| *tab != label);
+        was
+    };
+    if ctx.given_up.lock().unwrap().as_deref() == Some(label.as_str()) {
+        return false;
+    }
+    if was_parked {
+        super::mark(|| format!("{label} drawn again from where it was parked"));
+        if framing.is_some() {
+            stop_framing(ctx, false);
+        }
+        *ctx.framing.lock().unwrap() = Some((label, Instant::now()));
+        ctx.tree.store(true, Ordering::Relaxed);
+        let _ = webview.eval("dispatchEvent(new Event('resize'))");
+        return true;
+    }
+    let ready = eval_value(webview, "window.__ligmaHook ? window.__ligmaHook.ready() : null");
+    if ready != Some(Value::Bool(true)) {
+        return false;
+    }
+    // A page loaded again has to be told again where to hand things over
+    if !start_pushing(webview) {
+        return false;
+    }
+    if framing.is_some() {
+        stop_framing(ctx, false);
+    }
+    let path = serde_json::to_string(&format!("/__ligma_native/{}/", pushed().secret)).unwrap();
+    // With Figma's noise octaves, asked for here rather than as the first
+    // frame comes, which waited on the page for as long as Figma kept it
+    // busy, a second or more as a file opened
+    let pushed = eval_value(webview, &format!("window.__ligmaHook.push({path}) ? [{OCTAVES}] : null"));
+    let Some(Value::Array(pushed)) = pushed else { return false };
+    match pushed.into_iter().next().and_then(|octaves| serde_json::from_value::<Vec<f32>>(octaves).ok()) {
+        Some(octaves) => {
+            let _ = ctx.messages.send(Msg::Octaves(octaves));
+        }
+        // Worked out on the GPU as the page loads, so asked for again till
+        // they're there
+        None => {
+            let (webview, messages) = (webview.clone(), ctx.messages.clone());
+            std::thread::spawn(move || {
+                for tries in 1..=20 {
+                    sleep(250);
+                    if let Some(octaves) = eval_value(&webview, OCTAVES).and_then(|octaves| serde_json::from_value::<Vec<f32>>(octaves).ok()) {
+                        super::render::trace(|| format!("noise octaves asked for {tries} more times"));
+                        let _ = messages.send(Msg::Octaves(octaves));
+                        return;
+                    }
+                }
+            });
+        }
+    }
+    *ctx.framing.lock().unwrap() = Some((label, Instant::now()));
+    // Figma draws when something changes, so it's asked to now
+    let _ = webview.eval("dispatchEvent(new Event('resize'))");
+    true
+}
+
+static CTX: Mutex<Option<Arc<Ctx>>> = Mutex::new(None);
+
+fn set_status(status: impl Into<String>) {
+    stats().lock().unwrap().status = status.into();
+}
+
+/// For Show stats: input longer ago than this isn't what a frame of Figma's
+/// answers, and a frame made this long after the page's frame started was
+/// made outside it
+const ANSWERS_MS: f64 = 250.0;
+const PAGE_FRAME_MS: f64 = 50.0;
+
+pub fn start(app: &AppHandle) {
+    #[cfg(windows)]
+    probe_input(app);
+    let app = app.clone();
+    std::thread::spawn(move || {
+        if let Err(error) = open(&app) {
+            log::warn!("native renderer: {error}");
+            set_status(format!("Couldn't start: {error}"));
+        }
+    });
+}
+
+pub fn stop(app: &AppHandle) {
+    // Taken with the lock let go at once, as giving tabs back waits on the
+    // main thread, which may be waiting on the lock
+    let taken = CTX.lock().unwrap().take();
+    if let Some(ctx) = taken {
+        for webview in std::mem::take(&mut *ctx.replaced.lock().unwrap()) {
+            give_back(&webview);
+        }
+        // After it's marked stopped, which `open` looks at after asking for
+        // them, so they're never left on
+        ctx.stop.store(true, Ordering::SeqCst);
+        fine_timers(false);
+        ctx.hub.stop.store(true, Ordering::Relaxed);
+        ctx.hub.poke();
+        let _ = ctx.messages.send(Msg::Quit);
+        // What was shown last lets go of its GPU memory now, not once
+        // every thread holding the hub is done
+        *ctx.hub.snapshot.lock().unwrap() = None;
+        *ctx.hub.clean.lock().unwrap() = None;
+    }
+    if let Some(window) = app.get_window(WINDOW) {
+        let _ = window.destroy();
+    }
+}
+
+/// Starts the renderer over on a GPU that's been removed or reset, as by a
+/// driver update, a few times at most, so a GPU that keeps failing leaves
+/// Figma drawing its own canvas
+fn restart_lost(app: &AppHandle) {
+    static RESTARTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    stop(app);
+    if RESTARTS.fetch_add(1, Ordering::Relaxed) < 3 {
+        start(app);
+    } else {
+        set_status("Stopped, the GPU kept failing");
+    }
+}
+
+fn open(app: &AppHandle) -> Result<(), String> {
+    if CTX.lock().unwrap().is_some() || !super::on() {
+        return Ok(());
+    }
+    *stats().lock().unwrap() = super::Stats { dev: super::dev(), status: "Starting".into(), ..Default::default() };
+    // Drawn in place of Figma's canvas, under the tab in the main window, or
+    // for comparing the two side by side, in a window of its own
+    let window = if separate_window() {
+        let window = match app.get_window(WINDOW) {
+            Some(window) => window,
+            None => tauri::window::WindowBuilder::new(app, WINDOW)
+                .title("Native renderer (experimental)")
+                .inner_size(1200.0, 800.0)
+                .build()
+                .map_err(|error| error.to_string())?,
+        };
+        let overlay = WebviewBuilder::new(OVERLAY, WebviewUrl::App("native.html".into()));
+        let scale = window.scale_factor().unwrap_or(1.0);
+        let size = window.inner_size().map_err(|error| error.to_string())?;
+        window
+            .add_child(overlay, LogicalPosition::new(0.0, 0.0), LogicalSize::new(size.width as f64 / scale, BAR))
+            .map_err(|error| error.to_string())?;
+        Some(window)
+    } else {
+        None
+    };
+    let host = match &window {
+        Some(window) => window.clone(),
+        None => app.get_window(crate::tabs::MAIN).ok_or("no main window")?,
+    };
+    let size = host.inner_size().map_err(|error| error.to_string())?;
+    let hwnd = host.hwnd().map_err(|error| error.to_string())?.0 as isize;
+    let output = if window.is_some() { Output::Window(hwnd) } else { Output::Layer(hwnd) };
+
+    let (messages, receive) = mpsc::channel();
+    let requests = Arc::new(super::render::Requests::default());
+    let (jobs, job_queue) = mpsc::channel();
+    let ctx = Arc::new(Ctx {
+        app: app.clone(),
+        stop: Arc::new(AtomicBool::new(false)),
+        messages,
+        webview: Mutex::new(None),
+        recorded: Mutex::new(None),
+        peak: Mutex::new(None),
+        resync: AtomicBool::new(false),
+        busy: AtomicBool::new(false),
+        encoded: Mutex::new(Encoded::default()),
+        shared: Mutex::new(None),
+        hub: Arc::new(Hub::new((size.width, size.height))),
+        replaced: Mutex::new(Vec::new()),
+        parked: Mutex::new(Vec::new()),
+        hooked: Mutex::default(),
+        framing: Mutex::new(None),
+        given_up: Mutex::new(None),
+        unshared: Mutex::new(None),
+        canvas: Mutex::new((0, 0)),
+        tree: AtomicBool::new(false),
+    });
+    {
+        // Turned off as it started, which found nothing to stop, or started
+        // twice
+        let mut slot = CTX.lock().unwrap();
+        if !super::on() || slot.is_some() {
+            return Ok(());
+        }
+        *slot = Some(ctx.clone());
+    }
+
+    // Skia's GPU objects stay on the thread that made them: the render
+    // thread draws, the present thread shows what it has drawn
+    let device = Device::open();
+    // Before anything draws, see effects.rs
+    let code: super::effects::Fetch = {
+        let ctx = ctx.clone();
+        Box::new(move |id| effect_code(&ctx, id))
+    };
+    let kept = super::effects::Kept::default();
+    super::effects::spawn(job_queue, ctx.messages.clone(), device.as_ref().ok().map(|device| device.name.clone()), code, kept.clone());
+    let (started, start) = mpsc::channel();
+    let (hub, render_device, wake, asks) = (ctx.hub.clone(), device.clone(), ctx.messages.clone(), requests.clone());
+    std::thread::Builder::new()
+        .name("native-render".into())
+        .spawn(move || match render_device.and_then(|device| Gpu::new(&device, size.width, size.height)) {
+            Ok(mut gpu) => {
+                // Behind the browser's threads, which Figma's frames wait on.
+                // The present thread, which shows frames, stays as it is
+                unsafe {
+                    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                }
+                gpu.watch(wake, hub.clone());
+                let _ = started.send(Ok(gpu.adapter.clone()));
+                Painter::new(gpu, asks, jobs, kept, hub).run(receive);
+            }
+            Err(error) => {
+                let _ = started.send(Err(error));
+            }
+        })
+        .map_err(|error| error.to_string())?;
+    let adapter = start.recv().map_err(|error| error.to_string()).and_then(|started| started);
+    let adapter = adapter.and_then(|adapter| {
+        let (shown, show) = mpsc::channel();
+        let (hub, device) = (ctx.hub.clone(), device.clone());
+        std::thread::Builder::new()
+            .name("native-present".into())
+            .spawn(move || match device.and_then(|device| Screen::new(&device, output, size.width, size.height)) {
+                Ok(screen) => {
+                    let _ = shown.send(Ok(()));
+                    screen.run(hub);
+                }
+                Err(error) => {
+                    let _ = shown.send(Err(error));
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        show.recv().map_err(|error| error.to_string()).and_then(|shown| shown).map(|()| adapter)
+    });
+    match adapter {
+        Ok(adapter) => stats().lock().unwrap().adapter = adapter,
+        Err(error) => {
+            ctx.stop.store(true, Ordering::Relaxed);
+            ctx.hub.stop.store(true, Ordering::Relaxed);
+            let _ = ctx.messages.send(Msg::Quit);
+            *CTX.lock().unwrap() = None;
+            return Err(error);
+        }
+    }
+
+    // Held weakly, as the window keeps its handlers after the renderer stops
+    let weak = Arc::downgrade(&ctx);
+    host.on_window_event(move |event| {
+        let Some(events) = weak.upgrade() else { return };
+        window_event(&events, event);
+    });
+
+    fine_timers(true);
+    if ctx.stop.load(Ordering::SeqCst) {
+        fine_timers(false);
+        return Ok(());
+    }
+    spawn("native-view", ctx.clone(), poll_view);
+    spawn("native-frames", ctx.clone(), take_frames);
+    spawn("native-memory", ctx.clone(), sample_memory);
+    // Images come from the page in parallel, as each mostly waits on it
+    for _ in 0..FETCHES {
+        let requests = requests.clone();
+        spawn("native-fetch", ctx.clone(), move |ctx| fetch(ctx, requests));
+    }
+    sync(ctx);
+    Ok(())
+}
+
+/// The renderer following the window it draws in
+fn window_event(events: &Arc<Ctx>, event: &WindowEvent) {
+    match event {
+        WindowEvent::Resized(size) if events.app.get_window(WINDOW).is_some() => {
+            *events.hub.size.lock().unwrap() = (size.width, size.height);
+            events.hub.poke();
+            let _ = events.messages.send(Msg::Resize(size.width, size.height));
+            if let Some(overlay) = events.app.get_webview(OVERLAY) {
+                let scale = events.app.get_window(WINDOW).and_then(|window| window.scale_factor().ok()).unwrap_or(1.0);
+                let _ = overlay.set_size(LogicalSize::new(size.width as f64 / scale, BAR));
+            }
+        }
+        // Only the window drawn in has this handler, which may be gone from
+        // the app's windows by now
+        WindowEvent::Destroyed => {
+            events.stop.store(true, Ordering::SeqCst);
+            events.hub.stop.store(true, Ordering::Relaxed);
+            events.hub.poke();
+            let _ = events.messages.send(Msg::Quit);
+            let mut current = CTX.lock().unwrap();
+            if current.as_ref().is_some_and(|current| Arc::ptr_eq(current, events)) {
+                *current = None;
+                fine_timers(false);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `LIGMA_NATIVE_WINDOW=1` draws in a window of its own, beside Figma's
+/// canvas, rather than in its place
+pub fn separate_window() -> bool {
+    std::env::var("LIGMA_NATIVE_WINDOW").is_ok_and(|value| value == "1")
+}
+
+fn spawn(name: &str, ctx: Arc<Ctx>, work: impl FnOnce(Arc<Ctx>) + Send + 'static) {
+    let _ = std::thread::Builder::new().name(name.into()).spawn(move || work(ctx));
+}
+
+fn sleep(ms: u64) {
+    std::thread::sleep(Duration::from_millis(ms));
+}
+
+/// Result of `script` in `webview`, as JSON
+fn eval(webview: &Webview, script: &str, timeout: Duration) -> Option<String> {
+    let (send, receive) = mpsc::channel();
+    webview
+        .eval_with_callback(script, move |result| {
+            let _ = send.send(result);
+        })
+        .ok()?;
+    receive.recv_timeout(timeout).ok()
+}
+
+pub(super) fn eval_value(webview: &Webview, script: &str) -> Option<Value> {
+    serde_json::from_str(&eval(webview, script, Duration::from_secs(30))?).ok()
+}
+
+/// Waits for the job kept under `key` in the page and reads its result,
+/// handed over by the page as it's done where it can be (see `Pushed`),
+/// otherwise read from it in pieces
+fn read_key(webview: &Webview, key: &str, timeout: Duration) -> Result<Vec<u8>, String> {
+    let key_json = serde_json::to_string(key).unwrap();
+    let start = Instant::now();
+    let mut pushing = pushed().tabs.lock().unwrap().contains(webview.label());
+    let (len, binary) = loop {
+        if pushing {
+            // Asked about now and then all the same, in case it can't be
+            // handed over
+            if let Some(body) = pushed().wait(key, Instant::now() + Duration::from_millis(250)) {
+                let _ = webview.eval(format!("window.__ligmaNative.drop({key_json})"));
+                return Ok(body);
+            }
+        }
+        let status = eval_value(webview, &format!("window.__ligmaNative.status({key_json})")).ok_or("the tab didn't answer")?;
+        pushing = status["push"].as_bool() == Some(true);
+        match status["state"].as_str() {
+            Some("done") if status["pushed"].as_bool() == Some(true) => {
+                let body = pushed().wait(key, Instant::now() + Duration::from_secs(2)).ok_or("lost on its way")?;
+                let _ = webview.eval(format!("window.__ligmaNative.drop({key_json})"));
+                return Ok(body);
+            }
+            Some("done") if status["pushing"].as_bool() == Some(true) => {}
+            Some("done") => break (status["len"].as_u64().unwrap_or(0) as usize, status["binary"].as_bool() == Some(true)),
+            Some("pending") if start.elapsed() < timeout => {
+                if !pushing {
+                    sleep(15);
+                }
+            }
+            Some("pending") => return Err("timed out".into()),
+            _ => return Err(status["error"].as_str().unwrap_or("failed").to_string()),
+        }
+    };
+    let mut out = String::with_capacity(len);
+    let mut at = 0;
+    while at < len {
+        let end = (at + CHUNK).min(len);
+        let piece = eval(webview, &format!("window.__ligmaNative.slice({key_json}, {at}, {end})"), Duration::from_secs(60))
+            .ok_or("the tab didn't answer")?;
+        let piece: String = serde_json::from_str(&piece).map_err(|error| error.to_string())?;
+        out.push_str(&piece);
+        at = end;
+    }
+    let _ = webview.eval(format!("window.__ligmaNative.drop({key_json})"));
+    if binary {
+        return base64::engine::general_purpose::STANDARD.decode(out).map_err(|error| error.to_string());
+    }
+    Ok(out.into_bytes())
+}
+
+/// Starts job `call` (a `__ligmaNative` method call) and reads its result
+fn job(webview: &Webview, call: &str, timeout: Duration) -> Result<String, String> {
+    let key = eval_value(webview, &format!("window.__ligmaNative.{call}")).ok_or("the tab didn't answer")?;
+    let key = key.as_str().ok_or("no job")?;
+    String::from_utf8(read_key(webview, key, timeout)?).map_err(|error| error.to_string())
+}
+
+/// Custom effect `id`'s code, as Figma bundles it to run it
+fn effect_code(ctx: &Ctx, id: &str) -> Result<String, String> {
+    let webview = current(ctx).ok_or("no file open")?;
+    let data = job(&webview, &format!("effectCode({})", serde_json::to_string(id).unwrap()), Duration::from_secs(60))?;
+    let value: Value = serde_json::from_str(&data).map_err(|error| error.to_string())?;
+    value["code"].as_str().map(str::to_string).ok_or_else(|| "no code".into())
+}
+
+fn current(ctx: &Ctx) -> Option<Webview> {
+    ctx.webview.lock().unwrap().clone()
+}
+
+/// Keeps the mirrored scene in step with the active tab's page
+fn sync(ctx: Arc<Ctx>) {
+    let mut mirrored: Option<(String, String)> = None;
+    let mut autoran = false;
+    while !ctx.stop.load(Ordering::Relaxed) {
+        let Some(file) = crate::tabs::active_file_in(&ctx.app, crate::tabs::MAIN).filter(|file| file.editor == "design") else {
+            set_status("Open a Figma Design file");
+            *ctx.webview.lock().unwrap() = None;
+            mirrored = None;
+            sleep(500);
+            continue;
+        };
+        let ready = eval_value(&file.webview, PAGE_JS);
+        match ready.as_ref().and_then(Value::as_str) {
+            Some("ready") => {}
+            // The tab loaded again, so what was read from it is gone
+            Some("installed") => mirrored = None,
+            _ => {
+                set_status("Waiting for the file to load");
+                sleep(100);
+                continue;
+            }
+        }
+        *ctx.webview.lock().unwrap() = Some(file.webview.clone());
+        let label = file.webview.label().to_string();
+        // Another tab, or this one loaded again, whose page has to be told
+        // where frames go and to leave the canvas to Ligma again
+        let reloaded = ready.as_ref().and_then(Value::as_str) == Some("installed");
+        if reloaded {
+            let mut given_up = ctx.given_up.lock().unwrap();
+            if given_up.as_deref() == Some(label.as_str()) {
+                *given_up = None;
+            }
+        }
+        let framing = ctx.framing.lock().unwrap().as_ref().map(|(tab, _)| tab.clone());
+        if framing.as_ref().is_some_and(|tab| *tab != label || reloaded) {
+            stop_framing(&ctx, framing.as_deref() == Some(label.as_str()));
+        }
+        // One parked that loaded again starts over
+        if reloaded && ctx.parked.lock().unwrap().contains(&label) {
+            release_tab(&ctx, &label);
+        }
+        let shared_here = ctx.shared.lock().unwrap().as_ref().is_some_and(|(tab, _)| *tab == label);
+        let unshared = ctx.unshared.lock().unwrap().as_deref() == Some(label.as_str());
+        if reloaded || (!shared_here && !unshared) {
+            *ctx.unshared.lock().unwrap() = None;
+            *ctx.shared.lock().unwrap() = None;
+            let to = ctx.clone();
+            *ctx.hub.shared.lock().unwrap() = None;
+            let tab = label.clone();
+            crate::webview2::share(&file.webview, RING_BYTES, "{\"ligmaFrames\":1}", move |ring| match ring {
+                Some(ring) => read_ring(tab, ring),
+                None => log::info!("native renderer: the tab can't share memory, so frames come as requests"),
+            });
+            crate::webview2::share(&file.webview, SHARED_SLOTS * 8, "{\"ligmaNative\":1}", move |shared| match shared {
+                Some(shared) => {
+                    *to.hub.shared.lock().unwrap() = Some(shared);
+                    *to.shared.lock().unwrap() = Some((label, shared));
+                }
+                None => {
+                    log::info!("native renderer: the tab can't share memory, so its view is asked for");
+                    *to.unshared.lock().unwrap() = Some(label);
+                }
+            });
+        }
+        // Figma's own scene, handed over frame by frame, where the tab was
+        // hooked as it loaded. The plugin API's is read only where it can't be
+        if !separate_window() && start_framing(&ctx, &file.webview) {
+            let since = ctx.framing.lock().unwrap().as_ref().map(|(_, at)| at.elapsed()).unwrap_or_default();
+            if ctx.tree.load(Ordering::Relaxed) {
+                mirrored = None;
+                take_over(&ctx, &file.webview);
+                sleep(100);
+                continue;
+            }
+            if since < Duration::from_secs(5) {
+                set_status("Waiting for Figma's scene");
+                sleep(50);
+                continue;
+            }
+        }
+        // A tab hooked as it loaded hands over Figma's own scene once Figma's
+        // renderer starts, seconds into a big file. Reading the plugin API's
+        // meanwhile took a minute on one, slowing Figma all along, and
+        // nothing's drawn from it once there's a tree
+        // A tab without it, where hooking Figma failed, is left to Figma's
+        // own renderer: reading the plugin API's scene instead froze a big
+        // file for seconds at a time, and drew it no better
+        if !separate_window() {
+            match eval_value(&file.webview, "window.__ligmaHook ? !window.__ligmaHook.error : false") {
+                Some(Value::Bool(true)) | None => set_status("Waiting for Figma's scene"),
+                Some(_) => set_status("Figma's renderer draws this tab, as Ligma couldn't take over from it"),
+            }
+            sleep(50);
+            continue;
+        }
+        let page = eval_value(&file.webview, "window.__ligmaNative.view()?.page ?? null")
+            .and_then(|page| page.as_str().map(str::to_owned));
+        let Some(page) = page else {
+            set_status("Waiting for the file to load");
+            // Checked often, as the page is read the moment Figma has it
+            sleep(50);
+            continue;
+        };
+        let key = (file.key.clone(), page);
+        if mirrored.as_ref() != Some(&key) || ctx.resync.swap(false, Ordering::Relaxed) {
+            if !start_pushing(&file.webview) {
+                log::info!("native renderer: the tab can't hand over what it reads, so it's asked for it");
+            }
+            match snapshot(&ctx, &file.webview) {
+                Ok(()) => mirrored = Some(key),
+                Err(error) => {
+                    set_status(format!("Couldn't read the page: {error}"));
+                    sleep(2000);
+                    continue;
+                }
+            }
+            if super::autorun() && !autoran {
+                autoran = true;
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    // Time to fetch what's in view
+                    sleep(20_000);
+                    autorun(&ctx);
+                });
+            }
+            continue;
+        }
+        if !separate_window() {
+            take_over(&ctx, &file.webview);
+        }
+        match changes(&ctx, &file.webview) {
+            Ok(true) => ctx.resync.store(true, Ordering::Relaxed),
+            Ok(false) => {}
+            Err(error) => log::warn!("native renderer changes: {error}"),
+        }
+        sleep(200);
+    }
+}
+
+/// Has Figma's renderer in `webview` leave the canvas to Ligma, once Ligma
+/// has drawn it, and hands the tab drawn before back to Figma's
+fn take_over(ctx: &Ctx, webview: &Webview) {
+    let label = webview.label().to_string();
+    let mut replaced = ctx.replaced.lock().unwrap();
+    if replaced.iter().any(|replaced| replaced.label() == label) {
+        return;
+    }
+    // Figma's canvas shows the tab till Ligma's drawn it whole
+    if ctx.hub.whole_tab.lock().unwrap().as_deref() != Some(label.as_str()) {
+        return;
+    }
+    match eval_value(webview, "window.__ligmaHook ? window.__ligmaHook.replace(true) : null") {
+        Some(Value::Bool(true)) => {
+            super::mark(|| format!("drawing {label}'s canvas in place of Figma's renderer"));
+            // Tabs neither parked nor shown draw their canvas themselves,
+            // and those hidden rest
+            let parked = ctx.parked.lock().unwrap().clone();
+            replaced.retain(|before| {
+                let keep = parked.iter().any(|tab| tab == before.label());
+                if !keep {
+                    if shown(ctx, before.label()) {
+                        give_back(before);
+                    } else {
+                        rest(before);
+                    }
+                }
+                keep
+            });
+            replaced.push(webview.clone());
+        }
+        // Opened before the renderer was on
+        Some(Value::Null) => {
+            if ctx.hooked.lock().unwrap().insert(label) {
+                set_status("Loading the tab again for the native renderer");
+                crate::webview2::hook_and_reload(webview, super::PAGE_HOOK_JS);
+            }
+        }
+        // Figma's threaded renderer isn't running in it yet, or its frames
+        // aren't as expected, so Figma's renderer keeps drawing
+        _ => {}
+    }
+}
+
+/// Loads every Figma tab again as the renderer's switched, so nothing of
+/// the other renderer is left in it, with Ligma's hook in it or not
+pub fn reload_tabs(app: &AppHandle, on: bool) {
+    for webview in app.webviews().into_values() {
+        if !webview.url().is_ok_and(|url| url.host_str() == Some("www.figma.com")) {
+            continue;
+        }
+        if on {
+            let _ = webview.eval("sessionStorage.removeItem('ligmaNativeOff')");
+            crate::webview2::hook_and_reload(&webview, super::PAGE_HOOK_JS);
+        } else {
+            let _ = webview.eval("sessionStorage.setItem('ligmaNativeOff', '1'); location.reload()");
+        }
+    }
+    if !on {
+        crate::tabs::paint_page_backgrounds(app);
+    }
+}
+
+fn give_back(webview: &Webview) {
+    let _ = eval(webview, "window.__ligmaHook?.replace(false) ?? null", Duration::from_secs(2));
+}
+
+/// Reads the current page, streamed in nearest the view first, each part
+/// drawn as it comes
+fn snapshot(ctx: &Ctx, webview: &Webview) -> Result<(), String> {
+    set_status("Reading the page");
+    super::mark(|| "reading the page".into());
+    let start = Instant::now();
+    let begin = eval_value(webview, "window.__ligmaNative.snapshot()").ok_or("the tab didn't answer")?;
+    let begin: Begin = serde_json::from_value(begin).map_err(|error| error.to_string())?;
+    let page = begin.page.clone();
+    let stream = begin.stream.clone();
+    let _ = ctx.messages.send(Msg::Begin(Box::new(Scene { tab: Some(webview.label().into()), ..Scene::new(begin) })));
+    let (mut transfer, mut parse, mut bytes, mut first) = (Duration::ZERO, Duration::ZERO, 0usize, None);
+    let mut next = 0;
+    let in_page = loop {
+        if ctx.stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let read_start = Instant::now();
+        let json = read_key(webview, &format!("{stream}{next}"), Duration::from_secs(120))?;
+        next += 1;
+        transfer += read_start.elapsed();
+        // The one after the last says it's done, or why it stopped
+        if json.len() < 256 && !json.starts_with(b"{\"items\"") {
+            let end: Value = serde_json::from_slice(&json).map_err(|error| error.to_string())?;
+            match end.get("done") {
+                Some(_) => {
+                    super::mark(|| format!("page read: {:.0} ms working, {:.0} ms waiting for the page", end["work"].as_f64().unwrap_or(0.0), end["waited"].as_f64().unwrap_or(0.0)));
+                    break end["ms"].as_f64().unwrap_or(0.0);
+                }
+                None => return Err(end["error"].as_str().unwrap_or("failed").to_string()),
+            }
+        }
+        bytes += json.len();
+        let parse_start = Instant::now();
+        let batch: Batch = serde_json::from_slice(&json).map_err(|error| error.to_string())?;
+        let prepared = batch.prepare();
+        parse += parse_start.elapsed();
+        let _ = ctx.messages.send(Msg::Changes(prepared));
+        if first.is_none() {
+            super::mark(|| "first part of the page read".into());
+            first = Some(start.elapsed());
+            stats().lock().unwrap().page = page.clone();
+            set_status("Drawing, reading the rest of the page");
+        }
+    };
+    let first = first.unwrap_or_default().as_secs_f64() * 1000.0;
+    {
+        let mut stats = stats().lock().unwrap();
+        stats.first_batch_ms = first;
+        stats.snapshot_ms = in_page;
+        stats.transfer_ms = transfer.as_secs_f64() * 1000.0;
+        stats.parse_ms = parse.as_secs_f64() * 1000.0;
+        stats.snapshot_bytes = bytes;
+        stats.page = page;
+        stats.status = "Drawing".into();
+    }
+    log::info!(
+        "native renderer: read the page, {:.1} MB, first part in {first:.0} ms, all in {:.0} ms ({in_page:.0} ms in the page, {:.0} ms moving it, {:.0} ms parsing)",
+        bytes as f64 / 1e6,
+        start.elapsed().as_secs_f64() * 1000.0,
+        transfer.as_secs_f64() * 1000.0,
+        parse.as_secs_f64() * 1000.0,
+    );
+    Ok(())
+}
+
+/// Passes on the page's changes. True if it has to be read again
+fn changes(ctx: &Ctx, webview: &Webview) -> Result<bool, String> {
+    let result = eval_value(webview, "window.__ligmaNative.changes()").ok_or("the tab didn't answer")?;
+    let changes: Changes = match result {
+        Value::String(key) => serde_json::from_slice(&read_key(webview, &key, Duration::from_secs(60))?).map_err(|error| error.to_string())?,
+        Value::Null => return Ok(false),
+        value => serde_json::from_value(value).map_err(|error| error.to_string())?,
+    };
+    if changes.resync {
+        return Ok(true);
+    }
+    if !changes.updates.is_empty() || !changes.removed.is_empty() {
+        let _ = ctx.messages.send(Msg::Changes(changes.prepare()));
+    }
+    Ok(false)
+}
+
+/// Memory a tab shares with Ligma to hand it frames of Figma's render tree,
+/// in place of requests, which wait behind Figma's own while it loads (see
+/// page_hook.js): a header of the bytes written in all and those read, as
+/// doubles, then parts of frames one after another, round, each its length,
+/// its `RING_MORE` and `RING_REST` flags and its bytes, to 8 bytes. A frame
+/// bigger than what's free goes in parts as Ligma reads the ones before
+const RING_BYTES: usize = 8 << 20;
+const RING_HEADER: usize = 64;
+/// Where there wasn't room for a part before the end, so the next is at the
+/// start
+const RING_WRAP: u32 = u32::MAX;
+/// The frame goes on in the next part
+const RING_MORE: u32 = 1;
+/// The part goes on from the one before
+const RING_REST: u32 = 2;
+/// The part is no frame's: it's the last frame sent the page has moved its
+/// own part for, and when, in ms since 1970, as two doubles
+const RING_DRAWN: u32 = 4;
+
+/// Windows rounds timed waits up to its timer tick, 15.6ms unless an app
+/// asks for finer, so frames waited on by the present thread would come late
+fn fine_timers(on: bool) {
+    #[link(name = "winmm")]
+    extern "system" {
+        fn timeBeginPeriod(period: u32) -> u32;
+        fn timeEndPeriod(period: u32) -> u32;
+    }
+    static ON: AtomicBool = AtomicBool::new(false);
+    if ON.swap(on, Ordering::Relaxed) != on {
+        unsafe {
+            if on { timeBeginPeriod(1) } else { timeEndPeriod(1) };
+        }
+    }
+}
+
+/// Sleeps about `duration`, within a fraction of a millisecond. A plain
+/// sleep lasts till the system timer's next tick, 15.6ms apart unless some
+/// app asks for them closer, which held each frame from the page up by as
+/// much
+pub(super) fn sleep_fine(duration: Duration) {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Threading::{CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS};
+    struct Timer(HANDLE);
+    impl Drop for Timer {
+        fn drop(&mut self) {
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+    thread_local! {
+        static TIMER: Option<Timer> = unsafe { CreateWaitableTimerExW(None, windows::core::PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0) }.ok().map(Timer);
+    }
+    let waited = TIMER.with(|timer| {
+        let Some(timer) = timer else { return false };
+        // Relative, in 100ns ticks
+        let due = -((duration.as_nanos() / 100).max(1) as i64);
+        unsafe { SetWaitableTimer(timer.0, &due, 0, None, None, false) }.is_ok() && unsafe { WaitForSingleObject(timer.0, INFINITE) }.0 == 0
+    });
+    if !waited {
+        std::thread::sleep(duration);
+    }
+}
+
+/// Takes the frames tab `tab` writes to `ring`, as they're written, till the
+/// renderer stops. One reader a tab
+fn read_ring(tab: String, ring: crate::webview2::Shared) {
+    use std::sync::atomic::{fence, Ordering::{Acquire, Release}};
+    static READING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    {
+        let mut reading = READING.lock().unwrap();
+        if reading.contains(&tab) {
+            return;
+        }
+        reading.push(tab.clone());
+    }
+    std::thread::spawn(move || {
+        // Ahead of the threads decoding and fetching images: Figma's main
+        // thread waits on this one when the ring's full
+        unsafe {
+            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        }
+        let ring = ring;
+        let base = ring.ptr;
+        let capacity = (ring.len - RING_HEADER) as u64;
+        let data = unsafe { base.add(RING_HEADER) };
+        let mut partial: Option<Vec<u8>> = None;
+        let mut checked = Instant::now();
+        // Whether the tab's the one drawn, which the others' rings are
+        // looked at less often for, as only it sends frames
+        let mut drawn = true;
+        loop {
+            let Some(ctx) = CTX.lock().unwrap().clone() else { break };
+            if checked.elapsed() > Duration::from_millis(500) {
+                checked = Instant::now();
+                // A closed tab's ring is read again by a thread of its own
+                // when it's made again, looked for with `READING` held so
+                // one made since isn't left with none
+                let mut reading = READING.lock().unwrap();
+                if ctx.app.get_webview(&tab).is_none() {
+                    reading.retain(|reading| *reading != tab);
+                    return;
+                }
+                drop(reading);
+                drawn = ctx.framing.lock().unwrap().as_ref().is_none_or(|(framing, _)| *framing == tab);
+            }
+            drop(ctx);
+            let written = unsafe { std::ptr::read_volatile(base as *const f64) } as u64;
+            let mut read = unsafe { std::ptr::read_volatile((base as *const f64).add(1)) } as u64;
+            fence(Acquire);
+            // The page loaded again and starts from what's been read
+            if written < read {
+                read = written;
+                partial = None;
+            }
+            let came = read < written;
+            while read < written {
+                let at = (read % capacity) as usize;
+                let room = capacity as usize - at;
+                let len = if room >= 8 { unsafe { std::ptr::read_unaligned(data.add(at) as *const u32) } } else { RING_WRAP };
+                if len == RING_WRAP {
+                    read += room as u64;
+                    continue;
+                }
+                let flags = unsafe { std::ptr::read_unaligned(data.add(at + 4) as *const u32) };
+                let size = 8 + (len as usize).div_ceil(8) * 8;
+                if size > room || read + size as u64 > written {
+                    log::warn!("native renderer: frames in shared memory aren't as expected");
+                    read = written;
+                    partial = None;
+                    break;
+                }
+                let bytes = unsafe { std::slice::from_raw_parts(data.add(at + 8), len as usize) };
+                if flags & RING_DRAWN != 0 {
+                    if let Some(mark) = bytes.get(..16) {
+                        let double = |at: usize| f64::from_le_bytes(mark[at..at + 8].try_into().unwrap());
+                        page_drew(&tab, double(0) as u64, double(8));
+                    }
+                    read += size as u64;
+                    continue;
+                }
+                // A frame's first part, or the rest of the one begun
+                if flags & RING_REST == 0 {
+                    partial = Some(Vec::with_capacity(len as usize));
+                }
+                if let Some(body) = partial.as_mut() {
+                    body.extend_from_slice(bytes);
+                }
+                if flags & RING_MORE == 0 {
+                    if let Some(body) = partial.take() {
+                        frames().put(&tab, body);
+                    }
+                }
+                read += size as u64;
+                // Room for the page as soon as there is, for a frame it waits
+                // to write the rest of
+                fence(Release);
+                unsafe { std::ptr::write_volatile((base as *mut f64).add(1), read as f64) };
+            }
+            if came {
+                fence(Release);
+                unsafe { std::ptr::write_volatile((base as *mut f64).add(1), read as f64) };
+            } else if !drawn {
+                std::thread::sleep(Duration::from_millis(4));
+            } else {
+                sleep_fine(Duration::from_micros(if super::present::awaiting_page() { 100 } else { 500 }));
+            }
+        }
+        READING.lock().unwrap().retain(|reading| *reading != tab);
+    });
+}
+
+/// What tab `tab` puts over the canvas is at the view of frame `seq`, moved
+/// there by a frame callback that ended at `at`, in ms since 1970, or there
+/// already if 0, so the frame can be shown (see `Hub::drawn`)
+fn page_drew(tab: &str, seq: u64, at: f64) {
+    let Some(ctx) = CTX.lock().unwrap().clone() else { return };
+    if ctx.framing.lock().unwrap().as_ref().is_none_or(|(framing, _)| framing != tab) {
+        return;
+    }
+    ctx.hub.drawn(seq, at);
+    super::render::trace(|| if at > 0.0 { format!("page drew frame {seq} {:.1}ms ago", super::render::since_epoch_ms() - at) } else { format!("page at frame {seq} already") });
+}
+
+/// Slots of the view the page writes to shared memory (see page.js)
+const VIEW_SLOTS: usize = 18;
+/// Those and the last frame Ligma has drawn, which Ligma writes (see
+/// page_hook.js)
+const SHARED_SLOTS: usize = 19;
+
+/// The view the page last wrote to `shared`, with its count of writes and
+/// when it was written, in ms since 1970
+fn shared_view(shared: crate::webview2::Shared) -> Option<(u64, View, f64)> {
+    use std::sync::atomic::{fence, Ordering::Acquire};
+    let base = shared.ptr as *const f64;
+    for _ in 0..8 {
+        // Odd while the page writes it, and different after
+        let count = unsafe { std::ptr::read_volatile(base) };
+        if count == 0.0 || count % 2.0 == 1.0 {
+            std::hint::spin_loop();
+            continue;
+        }
+        fence(Acquire);
+        let mut slots = [0.0f64; VIEW_SLOTS];
+        for (i, slot) in slots.iter_mut().enumerate() {
+            *slot = unsafe { std::ptr::read_volatile(base.add(i)) };
+        }
+        fence(Acquire);
+        if unsafe { std::ptr::read_volatile(base) } != count {
+            continue;
+        }
+        let [_, x, y, w, h, zoom, cx, cy, cw, ch, dpr, visible, a, b, at, preview, grid, outline] = slots;
+        let page = format!("{}:{}", a as i64, b as i64);
+        return Some((count as u64, View { x, y, w, h, zoom, cx, cy, cw, ch, dpr, page, visible: visible != 0.0, preview, grid: grid != 0.0, outline }, at));
+    }
+    None
+}
+
+/// Follows Figma's viewport: read from memory the tab shares, written every
+/// frame it draws, the moment it changes, or else asked for about once a
+/// frame
+fn poll_view(ctx: Arc<Ctx>) {
+    let mut seen = 0;
+    let mut placed = Instant::now() - Duration::from_secs(1);
+    while !ctx.stop.load(Ordering::Relaxed) {
+        if ctx.hub.lost.load(Ordering::Relaxed) {
+            restart_lost(&ctx.app);
+            return;
+        }
+        let start = Instant::now();
+        if placed.elapsed() > Duration::from_millis(100) {
+            placed = Instant::now();
+            place(&ctx);
+        }
+        // Frames of Figma's render tree carry the view
+        if ctx.tree.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+        let shared = ctx.shared.lock().unwrap().as_ref().map(|(_, shared)| *shared);
+        if let Some(shared) = shared {
+            if let Some((count, view, at)) = shared_view(shared) {
+                if count != seen {
+                    seen = count;
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0;
+                    super::render::trace(|| format!("view x={:.1} y={:.1} zoom={:.3} {:.1}ms after the page wrote it", view.x, view.y, view.zoom, now - at));
+                    send_view(&ctx, view);
+                }
+                sleep_fine(Duration::from_millis(1));
+                continue;
+            }
+        }
+        if let Some(webview) = current(&ctx) {
+            let view = eval_value(&webview, "window.__ligmaNative?.view() ?? null")
+                .and_then(|value| serde_json::from_value::<View>(value).ok());
+            if let Some(view) = view {
+                send_view(&ctx, view);
+            }
+        }
+        let elapsed = start.elapsed();
+        std::thread::sleep(Duration::from_millis(8).saturating_sub(elapsed));
+    }
+}
+
+/// Whether Ligma's renderer draws tab `label` in place of Figma's, or will
+/// once it's drawn the frames it's asked it for
+pub fn draws(label: &str) -> bool {
+    let ctx = CTX.lock().unwrap().clone();
+    ctx.is_some_and(|ctx| {
+        ctx.replaced.lock().unwrap().iter().any(|replaced| replaced.label() == label)
+            || ctx.framing.lock().unwrap().as_ref().is_some_and(|(tab, _)| tab == label)
+    })
+}
+
+/// What tab `label`'s webview before had set up doesn't carry over to one
+/// made again under that label
+pub fn webview_made(label: &str) {
+    pushed().tabs.lock().unwrap().remove(label);
+}
+
+pub fn tab_shown() {
+    let ctx = CTX.lock().unwrap().clone();
+    if let Some(ctx) = ctx {
+        place(&ctx);
+    }
+}
+
+/// The tab shown and where it is in the window, for the layer drawn under
+/// it, shown only while it's the tab drawn
+fn place(ctx: &Ctx) {
+    let shown = crate::tabs::active_file_in(&ctx.app, crate::tabs::MAIN).filter(|file| file.editor == "design").map(|file| file.webview);
+    let origin = shown.and_then(|webview| Some((webview.label().to_string(), webview.position().ok().map(|at| (at.x, at.y))?)));
+    let mut current = ctx.hub.origin.lock().unwrap();
+    if *current != origin {
+        *current = origin;
+        drop(current);
+        ctx.hub.poke();
+    }
+}
+
+fn send_view(ctx: &Ctx, view: View) {
+    // Views come with frames of the render tree, as Figma draws them
+    if ctx.tree.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Some(recorded) = ctx.recorded.lock().unwrap().as_mut() {
+        recorded.push(view.clone());
+    }
+    follow_canvas(ctx, &view);
+    ctx.hub.set_view(view.clone());
+    let _ = ctx.messages.send(Msg::View(view));
+}
+
+/// Drawn in place of Figma's canvas, the render thread draws at the
+/// canvas's size, as the layer shows it
+fn follow_canvas(ctx: &Ctx, view: &View) {
+    if separate_window() {
+        return;
+    }
+    let size = view.canvas();
+    let mut canvas = ctx.canvas.lock().unwrap();
+    if *canvas != size {
+        *canvas = size;
+        let _ = ctx.messages.send(Msg::Resize(size.0, size.1));
+    }
+}
+
+fn sample_memory(ctx: Arc<Ctx>) {
+    let Some(memory) = GpuMemory::new() else {
+        return;
+    };
+    while !ctx.stop.load(Ordering::Relaxed) {
+        // Only what shows it or a benchmark reads it, and each sample takes
+        // a few percent of a core. The stats panel samples its own
+        if !(super::dev() || separate_window() || ctx.peak.lock().unwrap().is_some()) {
+            sleep(500);
+            continue;
+        }
+        let sample = memory.sample();
+        {
+            let mut stats = stats().lock().unwrap();
+            stats.vram_ligma = sample.ligma;
+            stats.vram_webview = sample.webview;
+        }
+        if let Some(peak) = ctx.peak.lock().unwrap().as_mut() {
+            peak.ligma = peak.ligma.max(sample.ligma);
+            peak.webview = peak.webview.max(sample.webview);
+        }
+        sleep(500);
+    }
+}
+
+/// Fetches the images the render thread asks for
+fn fetch(ctx: Arc<Ctx>, requests: Arc<super::render::Requests>) {
+    while !ctx.stop.load(Ordering::Relaxed) {
+        let Some(Request { key, width, .. }) = requests.take(Duration::from_millis(500)) else {
+            continue;
+        };
+        let Some(webview) = current(&ctx) else {
+            // Asked for again once there's a tab to ask, not at once
+            sleep(100);
+            let _ = ctx.messages.send(Msg::Skipped(key));
+            continue;
+        };
+        // Figma can take a while to render a node, the first time a custom
+        // effect runs most of all, so image fills don't wait behind it
+        if let Some(id) = key.strip_prefix(RENDER) {
+            let (ctx, id) = (ctx.clone(), id.to_string());
+            std::thread::spawn(move || match fetch_node(&webview, &id, width) {
+                Ok(img) => {
+                    let _ = ctx.messages.send(Msg::Image(key, img, Some(width)));
+                }
+                Err(error) => {
+                    log::warn!("native renderer render {key}: {error}");
+                    let _ = ctx.messages.send(Msg::Failed(key));
+                }
+            });
+            continue;
+        }
+        super::mark(|| format!("image {} asked", key.get(..8).unwrap_or(&key)));
+        let fetched = fetch_image(&ctx, &webview, &key, width);
+        match fetched {
+            Ok(img) => {
+                let _ = ctx.messages.send(Msg::Image(key, img, Some(width)));
+            }
+            Err(error) => {
+                log::warn!("native renderer image {key}: {error}");
+                let _ = ctx.messages.send(Msg::Failed(key));
+            }
+        }
+    }
+}
+
+/// Images read from the page at once
+const FETCHES: usize = 12;
+/// Of those, decoded at once, as more would take the cores Figma's page
+/// and the renderer need
+const DECODES: usize = 8;
+
+/// One of the `DECODES` image decodes at a time, held till it's dropped
+struct Decoding;
+
+static DECODING: (Mutex<usize>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
+
+impl Decoding {
+    fn start() -> Decoding {
+        let mut running = DECODING.0.lock().unwrap();
+        while *running >= DECODES {
+            running = DECODING.1.wait(running).unwrap();
+        }
+        *running += 1;
+        Decoding
+    }
+}
+
+impl Drop for Decoding {
+    fn drop(&mut self) {
+        *DECODING.0.lock().unwrap() -= 1;
+        DECODING.1.notify_one();
+    }
+}
+
+/// How long Figma encoding an image brought into the page is waited on at
+/// most, and how long an image Ligma hasn't got is waited on meanwhile
+const ENCODING: Duration = Duration::from_secs(3);
+const ENCODED_WAIT: Duration = Duration::from_millis(400);
+
+/// Largest side an image is ever kept at. Below it, images are kept at
+/// about the size they show at, and decoded again bigger when zoomed into
+const IMAGE_LIMIT: u32 = 4096;
+
+/// Most of image fills' original bytes kept in memory, of those kept
+/// smaller than they can be, to decode bigger when zoomed into. Past it
+/// those used longest ago are read from disk again (see `originals_dir`)
+const ENCODED_MOST: usize = 16 << 20;
+
+/// Where image fills' original bytes go once read, so one needed again, as
+/// when zoomed into, is read from disk. Asked of the page again, each read
+/// held Figma's frames up some 300 ms, and a file's 546 images were read
+/// 13,843 times. Those of Ligmas that have quit are removed
+fn originals_dir() -> Option<&'static std::path::Path> {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let root = std::env::temp_dir();
+        let dir = root.join(format!("ligma-originals-{}", std::process::id()));
+        for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().starts_with("ligma-originals-") && entry.path() != dir {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(dir)
+    })
+    .as_deref()
+}
+
+fn original_path(hash: &str) -> Option<std::path::PathBuf> {
+    (!hash.is_empty() && hash.chars().all(|c| c.is_ascii_alphanumeric())).then(|| originals_dir().map(|dir| dir.join(hash))).flatten()
+}
+
+/// Image fill `hash`'s original bytes put on disk, if they aren't yet
+fn spill(hash: &str, bytes: &[u8]) {
+    let Some(path) = original_path(hash) else { return };
+    if path.exists() {
+        return;
+    }
+    // Written whole before it's there to be read
+    let part = path.with_extension("part");
+    if std::fs::write(&part, bytes).is_ok() && std::fs::rename(&part, &path).is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+}
+
+fn unspill(hash: &str) -> Option<Vec<u8>> {
+    std::fs::read(original_path(hash)?).ok()
+}
+
+/// Image fills' original bytes, those used longest ago going past
+/// `ENCODED_MOST`
+#[derive(Default)]
+struct Encoded {
+    held: HashMap<String, (Arc<Vec<u8>>, u64)>,
+    bytes: usize,
+    uses: u64,
+}
+
+/// What `Encoded` holds, images and bytes, for the trace
+pub(super) static ENCODED_HELD: (std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize) = (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0));
+
+impl Encoded {
+    fn get(&mut self, hash: &str) -> Option<Arc<Vec<u8>>> {
+        self.uses += 1;
+        let (bytes, used) = self.held.get_mut(hash)?;
+        *used = self.uses;
+        Some(bytes.clone())
+    }
+
+    fn remove(&mut self, hash: &str) {
+        if let Some((gone, _)) = self.held.remove(hash) {
+            self.bytes -= gone.len();
+        }
+        ENCODED_HELD.0.store(self.held.len(), Ordering::Relaxed);
+        ENCODED_HELD.1.store(self.bytes, Ordering::Relaxed);
+    }
+
+    fn insert(&mut self, hash: &str, bytes: Arc<Vec<u8>>) {
+        self.uses += 1;
+        self.bytes += bytes.len();
+        if let Some((old, _)) = self.held.insert(hash.to_string(), (bytes, self.uses)) {
+            self.bytes -= old.len();
+        }
+        while self.bytes > ENCODED_MOST && self.held.len() > 1 {
+            let Some(oldest) = self.held.iter().min_by_key(|(_, (_, used))| *used).map(|(hash, _)| hash.clone()) else { break };
+            if let Some((gone, _)) = self.held.remove(&oldest) {
+                self.bytes -= gone.len();
+            }
+        }
+        ENCODED_HELD.0.store(self.held.len(), Ordering::Relaxed);
+        ENCODED_HELD.1.store(self.bytes, Ordering::Relaxed);
+    }
+}
+
+/// Image fill `key` (its hash, then `#` and its adjustments if it has
+/// any), decoded at about `width` pixels wide
+fn fetch_image(ctx: &Ctx, webview: &Webview, key: &str, width: f64) -> Result<Img, String> {
+    let (hash, adjust) = match key.split_once('#') {
+        Some((hash, adjust)) => (hash, Adjust::parse(adjust)),
+        None => (key, None),
+    };
+    let started = Instant::now();
+    let short = hash.get(..8).unwrap_or(hash);
+    // In view, so handed over before it was asked for
+    let kept = ctx.encoded.lock().unwrap().get(hash);
+    let cached = kept
+        .or_else(|| {
+            let bytes = Arc::new(unspill(hash)?);
+            super::mark(|| format!("image {short} read from disk"));
+            ctx.encoded.lock().unwrap().insert(hash, bytes.clone());
+            Some(bytes)
+        })
+        .or_else(|| {
+            // Figma makes one past 4096 pixels smaller and names it anew,
+            // and that's handed over as it's done, about as the node it fills
+            // comes. Asked of the page meanwhile, it waits behind Figma's
+            // main thread, busy with the import
+            let wait = if pushed().encoding() { ENCODED_WAIT } else { Duration::ZERO };
+            let bytes = Arc::new(pushed().wait(&format!("i{hash}"), Instant::now() + wait)?);
+            super::mark(|| format!("image {short} was handed over"));
+            spill(hash, &bytes);
+            ctx.encoded.lock().unwrap().insert(hash, bytes.clone());
+            Some(bytes)
+        });
+    let bytes = match cached {
+        Some(bytes) => bytes,
+        None => {
+            let asked = Instant::now();
+            let mut started_in_page = Duration::ZERO;
+            let mut tries = 0;
+            let bytes = loop {
+                tries += 1;
+                let key = eval_value(webview, &format!("window.__ligmaNative.image({})", serde_json::to_string(hash).unwrap())).ok_or("the tab didn't answer")?;
+                started_in_page = started_in_page.max(asked.elapsed());
+                let key = key.as_str().ok_or("no job")?.to_string();
+                let bytes = read_key(webview, &key, Duration::from_secs(120))?;
+                // Handed over under another key while it was asked for
+                if !bytes.starts_with(b"{\"under\":") {
+                    break bytes;
+                }
+                let under: Value = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+                let under = under["under"].as_str().ok_or("no key")?;
+                // Or taken by another size of it asked for at the same time.
+                // Handed over long before it was asked for, it's gone, and
+                // the page reads it again
+                let found = pushed().wait(under, Instant::now() + Duration::from_secs(5)).or_else(|| ctx.encoded.lock().unwrap().get(hash).map(|bytes| bytes.to_vec()));
+                match found {
+                    Some(bytes) => break bytes,
+                    None if tries < 2 => continue,
+                    None => return Err("lost on its way".into()),
+                }
+            };
+            let bytes = Arc::new(bytes);
+            super::mark(|| format!("image {short} read, the job started after {} ms, read after {} ms", started_in_page.as_millis(), asked.elapsed().as_millis()));
+            spill(hash, &bytes);
+            ctx.encoded.lock().unwrap().insert(hash, bytes.clone());
+            bytes
+        }
+    };
+    let fetched = started.elapsed();
+    let _decoding = Decoding::start();
+    let (image, original, halved) = decode(&bytes, width)?;
+    let decoded = started.elapsed();
+    // Kept whole, or halved as many times as it can be and still be big
+    // enough, each time by averaging 2 by 2 texels, which is how Figma
+    // makes the smaller copies of images it draws from. Any other size
+    // would sample differently from Figma
+    let mut image = image;
+    let halvings_kept = halvings(original.0.max(original.1), side(original, width));
+    for _ in halved..halvings_kept {
+        image = halve(&image);
+    }
+    // As big as it's ever kept, it's never decoded again bigger
+    if halvings_kept == halvings(original.0.max(original.1), f64::INFINITY) {
+        ctx.encoded.lock().unwrap().remove(hash);
+    }
+    if let Some(adjust) = adjust {
+        adjust.apply(&mut image);
+    }
+    let (iw, ih) = image.dimensions();
+    let image = premultiplied(&image).ok_or("couldn't make the image")?;
+    // Its smaller copies made here, which Skia otherwise makes as it's
+    // uploaded, on the render thread, a hundred milliseconds or more for a
+    // big one, holding up all it draws
+    let image = image.with_default_mipmaps().unwrap_or(image);
+    if super::dev() {
+        let ms = |d: Duration| d.as_millis();
+        log::info!(
+            "native renderer image {hash}: {} KB {}x{} for {width:.0} kept {iw}x{ih} fetched {} ms, decoded {} ms, ready {} ms",
+            bytes.len() / 1000,
+            original.0,
+            original.1,
+            ms(fetched),
+            ms(decoded - fetched),
+            ms(started.elapsed())
+        );
+    }
+    Ok(Img { image, original, area: None, stale: false })
+}
+
+/// The longest side an image `original` big needs to show `width` pixels
+/// wide
+fn side((w, h): (u32, u32), width: f64) -> f64 {
+    (w.max(h) as f64 * (width.max(1.0) * 1.25 / w.max(1) as f64)).ceil()
+}
+
+/// Image `bytes` decoded, its size, and how many times it's been halved
+/// already: a JPEG to be halved is decoded straight at up to an eighth its
+/// size, each pixel about the mean of those it stands for, as halving
+/// makes it, in a fraction of the time of decoding it whole, which for a
+/// big photo shown small was most of it
+fn decode(bytes: &[u8], width: f64) -> Result<(image::RgbaImage, (u32, u32), u32), String> {
+    if bytes.starts_with(&[0xff, 0xd8]) {
+        let mut decoder = jpeg_decoder::Decoder::new(bytes);
+        if let Some(info) = decoder.read_info().ok().and_then(|()| decoder.info()) {
+            let original = (info.width as u32, info.height as u32);
+            let halved = halvings(original.0.max(original.1), side(original, width)).min(3);
+            let gray = matches!(info.pixel_format, jpeg_decoder::PixelFormat::L8);
+            if halved > 0 && (gray || matches!(info.pixel_format, jpeg_decoder::PixelFormat::RGB24)) {
+                let at = |size: u32| size.div_ceil(1 << halved).min(u16::MAX as u32) as u16;
+                if let Ok((w, h)) = decoder.scale(at(original.0), at(original.1)) {
+                    let pixels = decoder.decode().map_err(|error| error.to_string())?;
+                    let (w, h) = (w as u32, h as u32);
+                    let rgba: Vec<u8> = match gray {
+                        true => pixels.iter().flat_map(|&l| [l, l, l, 255]).collect(),
+                        false => pixels.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
+                    };
+                    if let Some(image) = image::RgbaImage::from_raw(w, h, rgba) {
+                        return Ok((image, original, halved));
+                    }
+                }
+            }
+        }
+    }
+    let image = image::load_from_memory(bytes).map_err(|error| error.to_string())?.to_rgba8();
+    let original = image.dimensions();
+    Ok((image, original, 0))
+}
+
+/// The longest side an image `original` big is kept at to show `width`
+/// pixels wide, as `fetch_image` keeps it
+pub(super) fn fitted((w, h): (u32, u32), width: f64) -> u32 {
+    w.max(h) >> halvings(w.max(h), side((w, h), width))
+}
+
+/// Smallest an image is kept at. Drawn with mipmaps, a copy halved down to
+/// it samples as the GPU's own smaller copies of a bigger one would, and
+/// far out hundreds of images show at a few pixels each
+const IMAGE_FLOOR: f64 = 64.0;
+
+/// Times an image `longest` pixels on its longer side is halved to still
+/// be `side` pixels, no less than `IMAGE_FLOOR`, and no more than
+/// `IMAGE_LIMIT`
+pub(super) fn halvings(longest: u32, side: f64) -> u32 {
+    let mut k = 0;
+    while k < 16 && ((longest >> (k + 1)) as f64 >= side.max(IMAGE_FLOOR) || (longest >> k) > IMAGE_LIMIT) {
+        k += 1;
+    }
+    k
+}
+
+/// `image` half the size, each pixel the mean of 2 by 2, weighted by alpha
+/// `image` as Skia takes it, its colors premultiplied as Figma's are. Left
+/// unpremultiplied, the GPU filters it before premultiplying, so the colors
+/// of transparent texels, often white, bleed into the edges next to them
+fn premultiplied(image: &image::RgbaImage) -> Option<skia_safe::Image> {
+    let (iw, ih) = image.dimensions();
+    let mut pixels = image.as_raw().clone();
+    for texel in pixels.chunks_exact_mut(4) {
+        let a = texel[3] as u32;
+        if a < 255 {
+            for c in &mut texel[..3] {
+                *c = ((*c as u32 * a + 127) / 255) as u8;
+            }
+        }
+    }
+    let info = skia_safe::ImageInfo::new((iw as i32, ih as i32), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
+    skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&pixels), (iw * 4) as usize)
+}
+
+fn halve(image: &image::RgbaImage) -> image::RgbaImage {
+    let (w, h) = ((image.width() / 2).max(1), (image.height() / 2).max(1));
+    image::RgbaImage::from_fn(w, h, |x, y| {
+        let mut sum = [0u32; 4];
+        for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            let p = image.get_pixel((x * 2 + dx).min(image.width() - 1), (y * 2 + dy).min(image.height() - 1));
+            let a = p[3] as u32;
+            for c in 0..3 {
+                sum[c] += p[c] as u32 * a;
+            }
+            sum[3] += a;
+        }
+        if sum[3] == 0 {
+            return image::Rgba([0, 0, 0, 0]);
+        }
+        let color = |c: usize| ((sum[c] + sum[3] / 2) / sum[3]) as u8;
+        image::Rgba([color(0), color(1), color(2), ((sum[3] + 2) / 4) as u8])
+    })
+}
+
+/// Node `id` as Figma renders it, about `width` pixels wide
+fn fetch_node(webview: &Webview, id: &str, width: f64) -> Result<Img, String> {
+    let call = format!("render({}, {}, {RENDER_LIMIT})", serde_json::to_string(id).unwrap(), width.max(1.0));
+    let data = job(webview, &call, Duration::from_secs(180))?;
+    let value: Value = serde_json::from_str(&data).map_err(|error| error.to_string())?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(value["png"].as_str().ok_or("no image")?)
+        .map_err(|error| error.to_string())?;
+    let rb: [f32; 4] = serde_json::from_value(value["rb"].clone()).map_err(|_| "no bounds")?;
+    let scale = value["scale"].as_f64().ok_or("no scale")? as f32;
+    let image = image::load_from_memory(&bytes).map_err(|error| error.to_string())?.to_rgba8();
+    let (iw, ih) = image.dimensions();
+    let image = premultiplied(&image).ok_or("couldn't make the image")?;
+    // Figma's export starts at the render bounds and rounds its size up
+    let area = Rect::from_xywh(rb[0], rb[1], iw as f32 / scale, ih as f32 / scale);
+    Ok(Img { image, original: (iw, ih), area: Some(area), stale: false })
+}
+
+/// Figma's render of node `id` at `scale`, and the bounds it covers
+fn fetch_render(webview: &Webview, id: &str, scale: f64) -> Result<(image::RgbaImage, Rect), String> {
+    let data = job(webview, &format!("exportNode({}, {scale})", serde_json::to_string(id).unwrap()), Duration::from_secs(120))?;
+    let value: Value = serde_json::from_str(&data).map_err(|error| error.to_string())?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(value["png"].as_str().ok_or("no image")?)
+        .map_err(|error| error.to_string())?;
+    let rb: [f32; 4] = serde_json::from_value(value["rb"].clone()).map_err(|_| "no bounds")?;
+    let image = image::load_from_memory(&bytes).map_err(|error| error.to_string())?.to_rgba8();
+    Ok((image, Rect::from_xywh(rb[0], rb[1], rb[2], rb[3])))
+}
+
+/// Node `id` as Figma renders it and as drawn natively, at the same size
+struct Pair {
+    kind: String,
+    figma: image::RgbaImage,
+    native: Offscreen,
+}
+
+/// Renders node `id` through Figma and natively, at up to `side` pixels
+/// on its longer side
+/// At `scale`, or so its longest side is `side` pixels
+fn render_pair(ctx: &Ctx, webview: &Webview, id: &str, side: f64, scale: Option<f64>) -> Result<Pair, String> {
+    let info = eval_value(
+        webview,
+        &format!(
+            "(() => {{ const n = figma.getNodeById({}); const b = n?.absoluteRenderBounds ?? n?.absoluteBoundingBox; return b ? [b.x, b.y, b.width, b.height, n.type, !!n.effects?.some((e) => e.type === 'BACKGROUND_BLUR' && e.visible !== false)] : null }})()",
+            serde_json::to_string(id).unwrap()
+        ),
+    );
+    let info = info.and_then(|info| info.as_array().cloned()).ok_or("no such node")?;
+    let longest = info[2].as_f64().unwrap_or(1.0).max(info[3].as_f64().unwrap_or(1.0));
+    let scale = scale.unwrap_or((side / longest).min(2.0));
+    let (figma, bounds) = fetch_render(webview, id, scale)?;
+    // Figma's export of a node that blurs what's behind it has what's
+    // behind it in it
+    let backdrop = info[5].as_bool().unwrap_or(false);
+    let (width, height) = figma.dimensions();
+    // Figma's export starts at the render bounds and rounds its size up, so
+    // it covers a little more than them, at exactly `scale`
+    let bounds = Rect::from_xywh(bounds.left, bounds.top, width as f32 / scale as f32, height as f32 / scale as f32);
+    // Again until the images it uses have come
+    let mut drawn = None;
+    for _ in 0..30 {
+        let (send, receive) = mpsc::channel();
+        let _ = ctx.messages.send(Msg::Offscreen { id: id.to_string(), bounds, width, height, backdrop, reply: send });
+        drawn = receive.recv_timeout(Duration::from_secs(60)).ok().flatten();
+        if drawn.as_ref().is_none_or(|drawn| drawn.waiting == 0) {
+            break;
+        }
+        sleep(500);
+    }
+    let native = drawn.ok_or("not drawn")?;
+    Ok(Pair { kind: info[4].as_str().unwrap_or("").into(), figma, native })
+}
+
+/// Writes node `id` as Figma renders it, as drawn natively, and where they
+/// differ, to a folder in Ligma's log folder
+/// `id`, or `id@scale`
+fn compare_node(ctx: &Ctx, id: &str) -> Result<PathBuf, String> {
+    let webview = current(ctx).ok_or("no file")?;
+    let (id, scale) = match id.split_once('@') {
+        Some((id, scale)) => (id, scale.parse().ok()),
+        None => (id, None),
+    };
+    let pair = render_pair(ctx, &webview, id, 1600.0, scale)?;
+    let (width, height) = pair.figma.dimensions();
+    let dir = report_dir(ctx, &format!("compare-{}", id.replace([':', ';'], "-")))?;
+    let (matched, mean_error, diff) = compare(pair.figma.as_raw(), &pair.native.pixels, width, height, pair.native.under);
+    let _ = pair.figma.save(dir.join("figma.png"));
+    if let Some(native) = image::RgbaImage::from_raw(width, height, pair.native.pixels) {
+        let _ = native.save(dir.join("native.png"));
+    }
+    if let Some(diff) = image::RgbaImage::from_raw(width, height, diff) {
+        let _ = diff.save(dir.join("diff.png"));
+    }
+    let report = json!({
+        "id": id,
+        "kind": pair.kind,
+        "width": width,
+        "height": height,
+        "matched": matched,
+        "meanError": mean_error,
+        "approximateReason": pair.native.approximate_reason,
+    });
+    std::fs::write(dir.join("report.json"), serde_json::to_string_pretty(&report).unwrap()).map_err(|error| error.to_string())?;
+    Ok(dir)
+}
+
+pub fn action(app: &AppHandle, action: &str) -> Result<String, String> {
+    let ctx = CTX.lock().unwrap().clone().ok_or("not running")?;
+    let _ = app;
+    match action {
+        "tint" | "untint" => {
+            let _ = ctx.messages.send(Msg::Tint(action == "tint"));
+            Ok(String::new())
+        }
+        _ if action.starts_with("audit:") && super::dev() => {
+            let report = audit(&ctx, &action["audit:".len()..])?;
+            Ok(report.to_string())
+        }
+        "profile" if super::dev() => Ok(super::profile::report()),
+        "profile-reset" if super::dev() => {
+            super::profile::reset();
+            Ok("reset".into())
+        }
+        "rastercheck" if super::dev() => {
+            // The view drawn with units drawn into images of their own and
+            // without, which should come out the same
+            let view = ctx.hub.view.lock().unwrap().clone().ok_or("no view")?;
+            let (width, height) = ((view.cw * view.dpr).round() as u32, (view.ch * view.dpr).round() as u32);
+            let render = |on: bool| -> Result<Vec<u8>, String> {
+                let _ = ctx.messages.send(Msg::Rasters(on));
+                let mut drawn = None;
+                for _ in 0..60 {
+                    let (send, receive) = mpsc::channel();
+                    let _ = ctx.messages.send(Msg::Render { view: view.clone(), width, height, reply: send });
+                    drawn = receive.recv_timeout(Duration::from_secs(120)).ok().flatten();
+                    if drawn.as_ref().is_none_or(|(_, waiting)| *waiting == 0) {
+                        break;
+                    }
+                    sleep(500);
+                }
+                drawn.map(|(pixels, _)| pixels).ok_or_else(|| "not drawn".to_string())
+            };
+            let started = Instant::now();
+            let with = render(true)?;
+            let with_ms = started.elapsed().as_millis();
+            let started = Instant::now();
+            let without = render(false)?;
+            let without_ms = started.elapsed().as_millis();
+            let again = render(true)?;
+            let compare = |a: &[u8], b: &[u8]| {
+                let (mut differ, mut worst) = (0u64, 0i32);
+                for (a, b) in a.chunks(4).zip(b.chunks(4)) {
+                    let error = (0..4).map(|c| (a[c] as i32 - b[c] as i32).abs()).max().unwrap_or(0);
+                    worst = worst.max(error);
+                    if error > 0 {
+                        differ += 1;
+                    }
+                }
+                (differ, worst)
+            };
+            let (differ, worst) = compare(&with, &without);
+            // What differs between two draws alone, as Figma's renders of
+            // some nodes come at other sizes
+            let (noise, noise_worst) = compare(&with, &again);
+            let dir = report_dir(&ctx, "rastercheck")?;
+            if let (Some(a), Some(b)) = (image::RgbaImage::from_raw(width, height, with), image::RgbaImage::from_raw(width, height, without)) {
+                let _ = a.save(dir.join("with.png"));
+                let _ = b.save(dir.join("without.png"));
+            }
+            if let Some(c) = image::RgbaImage::from_raw(width, height, again.clone()) {
+                let _ = c.save(dir.join("again.png"));
+            }
+            Ok(json!({ "differ": differ, "worst": worst, "noise": noise, "noiseWorst": noise_worst, "pixels": width as u64 * height as u64, "withMs": with_ms, "withoutMs": without_ms, "dir": dir }).to_string())
+        }
+        "live" if super::dev() => {
+            let (send, receive) = mpsc::channel();
+            let _ = ctx.messages.send(Msg::Live(send));
+            let (shown, fresh, width, height) =
+                receive.recv_timeout(Duration::from_secs(120)).ok().flatten().ok_or("the renderer didn't answer")?;
+            let shown = image::RgbaImage::from_raw(width, height, shown).ok_or("bad size")?;
+            let fresh = image::RgbaImage::from_raw(width, height, fresh).ok_or("bad size")?;
+            let dir = report_dir(&ctx, "live")?;
+            let mut diff = image::RgbaImage::new(width, height);
+            let mut differ = 0u64;
+            for ((a, b), out) in shown.pixels().zip(fresh.pixels()).zip(diff.pixels_mut()) {
+                let error = (0..3).map(|c| (a[c] as i32 - b[c] as i32).abs()).max().unwrap_or(0);
+                if error > AUDIT_TOLERANCE {
+                    differ += 1;
+                }
+                *out = if error > AUDIT_TOLERANCE { image::Rgba([255, 0, 0, 255]) } else { image::Rgba([a[0] / 3, a[1] / 3, a[2] / 3, 255]) };
+            }
+            let _ = shown.save(dir.join("shown.png"));
+            let _ = fresh.save(dir.join("fresh.png"));
+            let _ = diff.save(dir.join("diff.png"));
+            Ok(json!({ "dir": dir, "differ": differ, "pixels": width as u64 * height as u64 }).to_string())
+        }
+        _ if action.starts_with("profile:") && super::dev() => {
+            let parts: Vec<&str> = action["profile:".len()..].split(',').collect();
+            let [id, x, y, px, ss] = parts[..] else { return Err("profile:id,x,y,px,ss".into()) };
+            let num = |v: &str| v.parse::<f32>().map_err(|e| e.to_string());
+            let (send, receive) = mpsc::channel();
+            let _ = ctx.messages.send(Msg::Profile { id: id.to_string(), x: num(x)?, y: num(y)?, px: num(px)?, ss: num(ss)? as i32, reply: send });
+            receive.recv_timeout(Duration::from_secs(120)).map_err(|_| "the renderer didn't answer".to_string())
+        }
+        _ if action.starts_with("shown:") && super::dev() => {
+            let (send, receive) = mpsc::channel();
+            let _ = ctx.messages.send(Msg::Shown(send));
+            let (pixels, width, height) = receive.recv_timeout(Duration::from_secs(30)).ok().flatten().ok_or("the renderer didn't answer")?;
+            let shown = image::RgbaImage::from_raw(width, height, pixels).ok_or("bad size")?;
+            shown.save(&action["shown:".len()..]).map_err(|error| error.to_string())?;
+            Ok(String::new())
+        }
+        "purge" if super::dev() => {
+            let (send, receive) = mpsc::channel();
+            let _ = ctx.messages.send(Msg::Purge(send));
+            let [before, purged, freed] = receive.recv_timeout(Duration::from_secs(10)).map_err(|_| "the renderer didn't answer")?;
+            Ok(format!("{} MB, {} MB purged, {} MB freed", before / 1_000_000, purged / 1_000_000, freed / 1_000_000))
+        }
+        "census" if super::dev() => Ok(super::gpu_census::report()),
+        "holes" if super::dev() => {
+            let mut stats = stats().lock().unwrap();
+            let longest = stats.longest_hole_ms;
+            stats.longest_hole_ms = 0.0;
+            let total = std::mem::take(&mut stats.hole_total_ms);
+            Ok(format!("{longest:.0}/{total:.0}"))
+        }
+        "resync" => {
+            ctx.resync.store(true, Ordering::Relaxed);
+            Ok(String::new())
+        }
+        _ if action.starts_with("compare") && super::dev() => {
+            let id = match action.strip_prefix("compare:") {
+                Some(id) => id.to_string(),
+                None => {
+                    let webview = current(&ctx).ok_or("no file")?;
+                    let id = eval_value(&webview, "figma.currentPage.selection[0]?.id ?? null");
+                    id.and_then(|id| id.as_str().map(str::to_owned)).ok_or("select a layer first")?
+                }
+            };
+            let shown = compare_node(&ctx, &id)?.display().to_string();
+            stats().lock().unwrap().report = Some(shown.clone());
+            Ok(shown)
+        }
+        _ if super::dev() && action.starts_with("probe:") => {
+            let (send, receive) = mpsc::channel();
+            let _ = ctx.messages.send(Msg::Probe { spec: action["probe:".len()..].to_string(), reply: send });
+            receive.recv_timeout(Duration::from_secs(120)).map_err(|_| "the renderer didn't answer".to_string())
+        }
+        "parity" | "bench" if super::dev() => {
+            if ctx.busy.swap(true, Ordering::Relaxed) {
+                return Err("already running".into());
+            }
+            let result = if action == "parity" { parity(&ctx, 60) } else { bench(&ctx) };
+            ctx.busy.store(false, Ordering::Relaxed);
+            let path = result?;
+            let shown = path.display().to_string();
+            stats().lock().unwrap().report = Some(shown.clone());
+            Ok(shown)
+        }
+        // Up to n of each thing Figma draws that the page has
+        _ if super::dev() && action.starts_with("features:") => {
+            let each: usize = action["features:".len()..].parse().map_err(|_| "features:<how many of each>")?;
+            if ctx.busy.swap(true, Ordering::Relaxed) {
+                return Err("already running".into());
+            }
+            let result = parity_by_feature(&ctx, each);
+            ctx.busy.store(false, Ordering::Relaxed);
+            let path = result?;
+            let shown = path.display().to_string();
+            stats().lock().unwrap().report = Some(shown.clone());
+            Ok(shown)
+        }
+        _ => Err("unknown action".into()),
+    }
+}
+
+fn report_dir(ctx: &Ctx, name: &str) -> Result<PathBuf, String> {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_secs());
+    let dir = ctx.app.path().app_log_dir().map_err(|error| error.to_string())?.join("native-renderer").join(format!("{name}-{stamp}"));
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    Ok(dir)
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct NodeScore {
+    id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    feature: Option<String>,
+    kind: String,
+    width: u32,
+    height: u32,
+    /// Share of pixels within 16 of 255 on every channel, over white
+    matched: f64,
+    /// The same after blurring both by a pixel, which forgives how images
+    /// and edges are resampled
+    matched_soft: f64,
+    /// Mean difference per channel, out of 255
+    mean_error: f64,
+    /// Why something in it is only drawn close to Figma's look, if it is
+    approximate_reason: Option<String>,
+}
+
+/// Exports `count` nodes through Figma, draws the same nodes natively,
+/// and scores each pair. Writes `report.json` and the images to a folder
+/// in Ligma's log folder
+fn parity(ctx: &Ctx, count: usize) -> Result<PathBuf, String> {
+    let webview = current(ctx).ok_or("no file")?;
+    set_status("Parity: picking nodes");
+    let ids: Vec<String> = serde_json::from_str(&job(&webview, &format!("sample({count})"), Duration::from_secs(120))?)
+        .map_err(|error| error.to_string())?;
+    let picked = ids.into_iter().map(|id| (id, None)).collect();
+    score_nodes(ctx, &webview, picked, "parity")
+}
+
+/// Parity for up to `each` nodes with each thing Figma draws that the page
+/// has, scored by feature as well
+fn parity_by_feature(ctx: &Ctx, each: usize) -> Result<PathBuf, String> {
+    let webview = current(ctx).ok_or("no file")?;
+    set_status("Parity: finding what the page uses");
+    #[derive(serde::Deserialize)]
+    struct Picked {
+        id: String,
+        feature: String,
+    }
+    let picked: Vec<Picked> = serde_json::from_str(&job(&webview, &format!("features({each})"), Duration::from_secs(300))?)
+        .map_err(|error| error.to_string())?;
+    score_nodes(ctx, &webview, picked.into_iter().map(|picked| (picked.id, Some(picked.feature))).collect(), "features")
+}
+
+fn score_nodes(ctx: &Ctx, webview: &Webview, picked: Vec<(String, Option<String>)>, name: &str) -> Result<PathBuf, String> {
+    let dir = report_dir(ctx, name)?;
+    let mut scores: Vec<NodeScore> = Vec::new();
+    let mut done: HashMap<String, usize> = HashMap::new();
+    for (i, (id, feature)) in picked.iter().enumerate() {
+        // A node with several features is drawn once
+        if let Some(&at) = done.get(id) {
+            let mut again: NodeScore = scores[at].clone();
+            again.feature = feature.clone();
+            scores.push(again);
+            continue;
+        }
+        set_status(format!("Parity: node {} of {}", i + 1, picked.len()));
+        let Ok(Pair { kind, figma, native }) = render_pair(ctx, &webview, id, 1024.0, None) else {
+            continue;
+        };
+        let (width, height) = figma.dimensions();
+        let Offscreen { pixels: native, approximate_reason, under, .. } = native;
+        let (matched, mean_error, diff) = compare(figma.as_raw(), &native, width, height, under);
+        let matched_soft = compare(&blur(figma.as_raw(), width, height), &blur(&native, width, height), width, height, under).0;
+        let _ = figma.save(dir.join(format!("{i:03}-figma.png")));
+        if let Some(native) = image::RgbaImage::from_raw(width, height, native) {
+            let _ = native.save(dir.join(format!("{i:03}-native.png")));
+        }
+        if let Some(diff) = image::RgbaImage::from_raw(width, height, diff) {
+            let _ = diff.save(dir.join(format!("{i:03}-diff.png")));
+        }
+        done.insert(id.clone(), scores.len());
+        scores.push(NodeScore { id: id.clone(), feature: feature.clone(), kind, width, height, matched, matched_soft, mean_error, approximate_reason });
+    }
+    let summarize = |scores: &[&NodeScore]| {
+        let mut matched: Vec<f64> = scores.iter().map(|score| score.matched).collect();
+        matched.sort_by(f64::total_cmp);
+        let mean = matched.iter().sum::<f64>() / matched.len().max(1) as f64;
+        let error = scores.iter().map(|score| score.mean_error).sum::<f64>() / scores.len().max(1) as f64;
+        let mut soft: Vec<f64> = scores.iter().map(|score| score.matched_soft).collect();
+        soft.sort_by(f64::total_cmp);
+        json!({
+            "nodes": scores.len(),
+            "meanMatchedSoft": soft.iter().sum::<f64>() / soft.len().max(1) as f64,
+            "medianMatchedSoft": percentile(&soft, 0.5),
+            "meanMatched": mean,
+            "medianMatched": percentile(&matched, 0.5),
+            "atLeast99": matched.iter().filter(|&&m| m >= 0.99).count(),
+            "atLeast95": matched.iter().filter(|&&m| m >= 0.95).count(),
+            "meanError": error,
+        })
+    };
+    let all: Vec<&NodeScore> = scores.iter().collect();
+    let exact: Vec<&NodeScore> = scores.iter().filter(|score| score.approximate_reason.is_none()).collect();
+    let mut features: Vec<&str> = scores.iter().filter_map(|score| score.feature.as_deref()).collect();
+    features.sort_unstable();
+    features.dedup();
+    let by_feature: serde_json::Map<String, Value> = features
+        .iter()
+        .map(|&feature| {
+            let these: Vec<&NodeScore> = scores.iter().filter(|score| score.feature.as_deref() == Some(feature)).collect();
+            (feature.to_string(), summarize(&these))
+        })
+        .collect();
+    let report = json!({
+        "all": summarize(&all),
+        "noApproximations": summarize(&exact),
+        "byFeature": by_feature,
+        "nodes": scores,
+    });
+    std::fs::write(dir.join("report.json"), serde_json::to_string_pretty(&report).unwrap()).map_err(|error| error.to_string())?;
+    log::info!("native renderer parity: {}", report["all"]);
+    set_status("Drawing");
+    Ok(dir)
+}
+
+#[derive(serde::Deserialize)]
+struct AuditSpec {
+    view: View,
+    /// A screenshot of Figma's page, a PNG at device pixels, and where its
+    /// canvas is in it
+    figma: String,
+    crop: [u32; 4],
+    name: String,
+}
+
+
+/// A difference found by `audit`, in pixels of the view
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Region {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    /// Absolute bounds of the same area
+    world: [f32; 4],
+    /// Pixels in it differing by more than `AUDIT_TOLERANCE`
+    pixels: usize,
+    mean_error: f64,
+    max_error: i32,
+    /// The nodes under its middle, from the top-level one down
+    nodes: Vec<String>,
+    image: String,
+}
+
+/// A pixel differs when a channel is off by more than this
+const AUDIT_TOLERANCE: i32 = 6;
+
+/// Draws the view a screenshot of Figma's canvas shows, at the same size,
+/// compares the two, and writes both, where they differ, and each region
+/// that differs, side by side, to a folder in Ligma's log folder. Returns
+/// the report
+fn audit(ctx: &Ctx, spec: &str) -> Result<Value, String> {
+    let spec: AuditSpec = serde_json::from_str(spec).map_err(|error| error.to_string())?;
+    let page = image::open(&spec.figma).map_err(|error| error.to_string())?.to_rgba8();
+    let [cx, cy, cw, ch] = spec.crop;
+    let cw = cw.min(page.width().saturating_sub(cx));
+    let ch = ch.min(page.height().saturating_sub(cy));
+    let figma = image::imageops::crop_imm(&page, cx, cy, cw, ch).to_image();
+    let (width, height) = figma.dimensions();
+    let mut view = spec.view;
+    let px = view.zoom * view.dpr;
+    view.w = width as f64 / px;
+    view.h = height as f64 / px;
+    let mut drawn = None;
+    for _ in 0..120 {
+        let (send, receive) = mpsc::channel();
+        let _ = ctx.messages.send(Msg::Render { view: view.clone(), width, height, reply: send });
+        drawn = receive.recv_timeout(Duration::from_secs(120)).ok().flatten();
+        if drawn.as_ref().is_none_or(|(_, waiting)| *waiting == 0) {
+            break;
+        }
+        sleep(500);
+    }
+    let (native, waiting) = drawn.ok_or("not drawn")?;
+    let native = image::RgbaImage::from_raw(width, height, native).ok_or("bad size")?;
+    let dir = report_dir(ctx, &format!("audit-{}", spec.name))?;
+    let _ = figma.save(dir.join("figma.png"));
+    let _ = native.save(dir.join("native.png"));
+
+    // Worst channel difference per pixel
+    let error: Vec<i32> = figma
+        .pixels()
+        .zip(native.pixels())
+        .map(|(a, b)| (0..3).map(|c| (a[c] as i32 - b[c] as i32).abs()).max().unwrap_or(0))
+        .collect();
+    let mut diff = image::RgbaImage::new(width, height);
+    for (i, pixel) in diff.pixels_mut().enumerate() {
+        let (x, y) = (i as u32 % width, i as u32 / width);
+        let grey = (figma.get_pixel(x, y).0.iter().take(3).map(|&v| v as u32).sum::<u32>() / 9 + 170) as u8;
+        *pixel = if error[i] > AUDIT_TOLERANCE { image::Rgba([255, (255 - error[i].min(255)) as u8 / 2, 0, 255]) } else { image::Rgba([grey, grey, grey, 255]) };
+    }
+    let _ = diff.save(dir.join("diff.png"));
+
+    // Blocks of 8 pixels with differences, joined into regions
+    const BLOCK: u32 = 8;
+    let (bw, bh) = (width.div_ceil(BLOCK), height.div_ceil(BLOCK));
+    let mut bad = vec![false; (bw * bh) as usize];
+    for by in 0..bh {
+        for bx in 0..bw {
+            let mut count = 0;
+            for y in by * BLOCK..((by + 1) * BLOCK).min(height) {
+                for x in bx * BLOCK..((bx + 1) * BLOCK).min(width) {
+                    if error[(y * width + x) as usize] > AUDIT_TOLERANCE {
+                        count += 1;
+                    }
+                }
+            }
+            bad[(by * bw + bx) as usize] = count >= 2;
+        }
+    }
+    let mut seen = vec![false; bad.len()];
+    let mut regions = Vec::new();
+    for start in 0..bad.len() {
+        if !bad[start] || seen[start] {
+            continue;
+        }
+        let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+        let mut stack = vec![start];
+        seen[start] = true;
+        while let Some(block) = stack.pop() {
+            let (bx, by) = (block as u32 % bw, block as u32 / bw);
+            (x0, y0, x1, y1) = (x0.min(bx), y0.min(by), x1.max(bx), y1.max(by));
+            for dy in -1i32..=1 {
+                for dx in -1i32..=1 {
+                    let (nx, ny) = (bx as i32 + dx, by as i32 + dy);
+                    if nx < 0 || ny < 0 || nx >= bw as i32 || ny >= bh as i32 {
+                        continue;
+                    }
+                    let next = (ny as u32 * bw + nx as u32) as usize;
+                    if bad[next] && !seen[next] {
+                        seen[next] = true;
+                        stack.push(next);
+                    }
+                }
+            }
+        }
+        let (x, y) = (x0 * BLOCK, y0 * BLOCK);
+        let (w, h) = (((x1 + 1) * BLOCK).min(width) - x, ((y1 + 1) * BLOCK).min(height) - y);
+        let mut pixels = 0;
+        let (mut sum, mut max) = (0i64, 0);
+        for yy in y..y + h {
+            for xx in x..x + w {
+                let e = error[(yy * width + xx) as usize];
+                if e > AUDIT_TOLERANCE {
+                    pixels += 1;
+                    sum += e as i64;
+                    max = max.max(e);
+                }
+            }
+        }
+        regions.push((x, y, w, h, pixels, sum as f64 / pixels.max(1) as f64, max));
+    }
+    regions.sort_by_key(|region| std::cmp::Reverse(region.4));
+    let world = |x: u32, y: u32| ((view.x + x as f64 / px) as f32, (view.y + y as f64 / px) as f32);
+    let middles: Vec<(f32, f32)> = regions.iter().map(|&(x, y, w, h, ..)| world(x + w / 2, y + h / 2)).collect();
+    let (send, receive) = mpsc::channel();
+    let _ = ctx.messages.send(Msg::HitTest { points: middles, reply: send });
+    let hits = receive.recv_timeout(Duration::from_secs(10)).unwrap_or_default();
+    let mut found = Vec::new();
+    for (i, &(x, y, w, h, pixels, mean_error, max_error)) in regions.iter().enumerate() {
+        let image = if i < 40 {
+            let name = format!("region-{i:02}.png");
+            let pad = 24;
+            let (cx, cy) = (x.saturating_sub(pad), y.saturating_sub(pad));
+            let (cw, ch) = ((w + pad * 2).min(width - cx), (h + pad * 2).min(height - cy));
+            let zoom = (480 / cw.max(ch)).clamp(1, 8);
+            let mut strip = image::RgbaImage::from_pixel((cw * 3 + 8) * zoom, ch * zoom, image::Rgba([255, 0, 255, 255]));
+            for (k, source) in [&figma, &native, &diff].into_iter().enumerate() {
+                let crop = image::imageops::crop_imm(source, cx, cy, cw, ch).to_image();
+                let crop = image::imageops::resize(&crop, cw * zoom, ch * zoom, image::imageops::FilterType::Nearest);
+                image::imageops::replace(&mut strip, &crop, (k as u32 * (cw + 4) * zoom) as i64, 0);
+            }
+            let _ = strip.save(dir.join(&name));
+            name
+        } else {
+            String::new()
+        };
+        let (wx, wy) = world(x, y);
+        found.push(Region {
+            x,
+            y,
+            width: w,
+            height: h,
+            world: [wx, wy, (w as f64 / px) as f32, (h as f64 / px) as f32],
+            pixels,
+            mean_error,
+            max_error,
+            nodes: hits.get(i).cloned().unwrap_or_default(),
+            image,
+        });
+    }
+    let total = (width * height) as f64;
+    let differing = error.iter().filter(|&&e| e > AUDIT_TOLERANCE).count();
+    let report = json!({
+        "name": spec.name,
+        "dir": dir.display().to_string(),
+        "view": view,
+        "width": width,
+        "height": height,
+        "matched": 1.0 - differing as f64 / total,
+        "meanError": error.iter().map(|&e| e as f64).sum::<f64>() / total,
+        "exact": error.iter().filter(|&&e| e == 0).count() as f64 / total,
+        "imagesWaiting": waiting,
+        "regions": found,
+    });
+    std::fs::write(dir.join("report.json"), serde_json::to_string_pretty(&report).unwrap()).map_err(|error| error.to_string())?;
+    Ok(report)
+}
+
+/// `rgba` blurred by a 3 by 3 box
+fn blur(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let (w, h) = (width as i64, height as i64);
+    let mut out = vec![0u8; rgba.len()];
+    for y in 0..h {
+        for x in 0..w {
+            let mut sum = [0u32; 4];
+            let mut n = 0;
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let (sx, sy) = (x + dx, y + dy);
+                    if sx < 0 || sy < 0 || sx >= w || sy >= h {
+                        continue;
+                    }
+                    let i = ((sy * w + sx) * 4) as usize;
+                    for c in 0..4 {
+                        sum[c] += rgba[i + c] as u32;
+                    }
+                    n += 1;
+                }
+            }
+            let i = ((y * w + x) * 4) as usize;
+            for c in 0..4 {
+                out[i + c] = (sum[c] / n) as u8;
+            }
+        }
+    }
+    out
+}
+
+/// Pixels within this of each other on every channel count as matching
+const TOLERANCE: i32 = 16;
+
+/// Share of matching pixels, mean error per channel, and a difference image.
+/// With `covered`, only pixels `a` covers count, left white in the image
+fn compare(a: &[u8], b: &[u8], width: u32, height: u32, covered: bool) -> (f64, f64, Vec<u8>) {
+    let pixels = (width * height) as usize;
+    let mut counted = 0usize;
+    let mut matched = 0usize;
+    let mut total = 0u64;
+    let mut diff = Vec::with_capacity(pixels * 4);
+    // Over white, so transparency differences count as color differences
+    let over_white = |p: &[u8], i: usize| -> [i32; 3] {
+        let alpha = p[i + 3] as i32;
+        [0, 1, 2].map(|c| (p[i + c] as i32 * alpha + 255 * (255 - alpha)) / 255)
+    };
+    for i in (0..pixels * 4).step_by(4) {
+        if covered && a[i + 3] < 255 {
+            diff.extend_from_slice(&[255, 255, 255, 255]);
+            continue;
+        }
+        counted += 1;
+        let (x, y) = (over_white(a, i), over_white(b, i));
+        let d = [0, 1, 2].map(|c| (x[c] - y[c]).abs());
+        let worst = d[0].max(d[1]).max(d[2]);
+        if worst <= TOLERANCE {
+            matched += 1;
+        }
+        total += (d[0] + d[1] + d[2]) as u64;
+        let grey = ((x[0] + x[1] + x[2]) / 3 / 3 + 170) as u8;
+        if worst <= TOLERANCE {
+            diff.extend_from_slice(&[grey, grey, grey, 255]);
+        } else {
+            diff.extend_from_slice(&[255, (255 - worst.min(255)) as u8 / 2, 0, 255]);
+        }
+    }
+    (matched as f64 / counted.max(1) as f64, total as f64 / (counted.max(1) * 3) as f64, diff)
+}
+
+/// Pans and zooms Figma's canvas for 6 seconds, timing Figma's frames and
+/// GPU memory, then draws the same views natively as fast as it can
+fn bench(ctx: &Ctx) -> Result<PathBuf, String> {
+    let webview = current(ctx).ok_or("no file")?;
+    set_status("Benchmark: Figma");
+    let memory = GpuMemory::new();
+    let before = memory.as_ref().map(GpuMemory::sample).unwrap_or_default();
+    *ctx.recorded.lock().unwrap() = Some(Vec::new());
+    *ctx.peak.lock().unwrap() = Some(before);
+    stats().lock().unwrap().log = Some(Vec::new());
+    let figma = job(&webview, "bench(6000)", Duration::from_secs(60));
+    let views = ctx.recorded.lock().unwrap().take().unwrap_or_default();
+    let peak = ctx.peak.lock().unwrap().take().unwrap_or_default();
+    let following = stats().lock().unwrap().log.take().unwrap_or_default();
+    let figma: Value = serde_json::from_str(&figma?).map_err(|error| error.to_string())?;
+    let mut intervals: Vec<f64> = serde_json::from_value(figma["intervals"].clone()).unwrap_or_default();
+    intervals.sort_by(f64::total_cmp);
+
+    set_status("Benchmark: native");
+    let (send, receive) = mpsc::channel();
+    let _ = ctx.messages.send(Msg::Replay { views: views.clone(), reply: send });
+    let replay = receive.recv_timeout(Duration::from_secs(300)).map_err(|_| "the renderer didn't answer")?;
+    let mut cold: Vec<f64> = replay.iter().map(|&(cold, _)| cold).collect();
+    let mut warm: Vec<f64> = replay.iter().map(|&(_, warm)| warm).collect();
+    cold.sort_by(f64::total_cmp);
+    warm.sort_by(f64::total_cmp);
+    let after = memory.as_ref().map(GpuMemory::sample).unwrap_or_default();
+    let mut following_sorted = following.clone();
+    following_sorted.sort_by(f64::total_cmp);
+
+    let summary = |sorted: &[f64]| {
+        json!({
+            "frames": sorted.len(),
+            "mean": sorted.iter().sum::<f64>() / sorted.len().max(1) as f64,
+            "p50": percentile(sorted, 0.5),
+            "p95": percentile(sorted, 0.95),
+            "p99": percentile(sorted, 0.99),
+            "max": sorted.last().copied().unwrap_or(0.0),
+        })
+    };
+    let s = stats().lock().unwrap().clone();
+    let report = json!({
+        "figmaFrameIntervalsMs": summary(&intervals),
+        "figmaLongFrames": intervals.iter().filter(|&&ms| ms > 25.0).count(),
+        "nativeReplayColdFrameMs": summary(&cold),
+        "nativeReplayWarmFrameMs": summary(&warm),
+        "replaySize": views.first().map(|view| [(view.cw * view.dpr).round(), (view.ch * view.dpr).round()]),
+        "nativeFollowingFrameMs": summary(&following_sorted),
+        "viewsRecorded": views.len(),
+        "vramBytes": {
+            "before": before,
+            "peakDuringFigmaPan": peak,
+            "after": after,
+        },
+        "scene": {
+            "nodes": s.nodes,
+            "lastFrame": { "native": s.native, "approximate": s.approximate, "skipped": s.skipped },
+            "images": s.images,
+            "imageBytes": s.image_bytes,
+            "tiles": s.tiles,
+            "tileBytes": s.tile_bytes,
+            "skiaCacheBytes": s.cache_bytes,
+            "firstBatchMs": s.first_batch_ms,
+            "snapshotMs": s.snapshot_ms,
+            "transferMs": s.transfer_ms,
+            "parseMs": s.parse_ms,
+            "snapshotBytes": s.snapshot_bytes,
+        },
+        "adapter": s.adapter,
+        "windowViews": views.first(),
+    });
+    let dir = report_dir(ctx, "bench")?;
+    std::fs::write(dir.join("report.json"), serde_json::to_string_pretty(&report).unwrap()).map_err(|error| error.to_string())?;
+    log::info!("native renderer bench: {report}");
+    set_status("Drawing");
+    Ok(dir)
+}
+
+fn autorun(ctx: &Arc<Ctx>) {
+    ctx.busy.store(true, Ordering::Relaxed);
+    let parity = parity(ctx, 60);
+    let bench = bench(ctx);
+    ctx.busy.store(false, Ordering::Relaxed);
+    let summary = json!({
+        "parity": parity.map(|path| path.display().to_string()).map_err(|error| error.to_string()),
+        "bench": bench.map(|path| path.display().to_string()).map_err(|error| error.to_string()),
+    });
+    if let Ok(dir) = ctx.app.path().app_log_dir() {
+        let _ = std::fs::write(dir.join("native-renderer").join("autorun.json"), summary.to_string());
+    }
+    log::info!("native renderer autorun: {summary}");
+}
+
+/// Traced: where the pointer is as Windows has it, each time it moves, and
+/// how long the main thread takes to answer when it's slow, which holds up
+/// input to the tab, to tell where input that comes late is held up
+#[cfg(windows)]
+fn probe_input(app: &AppHandle) {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    if !super::render::tracing() || STARTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("native-input-probe".into()).spawn(|| {
+        let mut last = POINT::default();
+        loop {
+            let mut at = POINT::default();
+            if unsafe { GetCursorPos(&mut at) }.is_ok() && (at.x, at.y) != (last.x, last.y) {
+                last = at;
+                super::render::trace(|| format!("cursor {},{} at={:.2}", at.x, at.y, super::render::since_epoch_ms()));
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
+    let app = app.clone();
+    let _ = std::thread::Builder::new().name("native-main-probe".into()).spawn(move || loop {
+        let asked = Instant::now();
+        let (answer, answered) = std::sync::mpsc::channel();
+        if app.run_on_main_thread(move || { let _ = answer.send(()); }).is_err() {
+            return;
+        }
+        let _ = answered.recv();
+        let took = asked.elapsed().as_secs_f64() * 1000.0;
+        if took > 8.0 {
+            super::render::trace(|| format!("main thread answered {took:.1}ms late at={:.2}", super::render::since_epoch_ms()));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    });
+}

@@ -809,6 +809,106 @@ pub fn open(app: &AppHandle, url: Url) -> tauri::Result<()> {
     select(app, id)
 }
 
+/// A tab's webview that hasn't started loading this long after it's made
+/// never does: WebView2 leaves one now and then as Ligma starts, and the
+/// tab stays blank
+const START_TIMEOUT: Duration = Duration::from_secs(15);
+/// Times in a row a tab's webview is made again for not starting, or for
+/// WebView2 ending under it
+const REMAKES: u32 = 3;
+
+/// Each tab's last webview: how many have been made for it, whether the
+/// last has started loading, and how many times in a row it's been made
+/// again
+#[derive(Default)]
+struct Start {
+    made: u64,
+    started: bool,
+    remade: u32,
+}
+
+static STARTS: std::sync::LazyLock<Mutex<HashMap<u32, Start>>> = std::sync::LazyLock::new(Default::default);
+
+/// Tab `id`'s webview is being made: which one it is
+fn starting(id: u32) -> u64 {
+    let mut starts = STARTS.lock().unwrap();
+    let start = starts.entry(id).or_default();
+    start.made += 1;
+    start.started = false;
+    start.made
+}
+
+/// Tab `id`'s webview has started loading
+fn started(id: u32) {
+    if let Some(start) = STARTS.lock().unwrap().get_mut(&id).filter(|start| !start.started) {
+        start.started = true;
+        start.remade = 0;
+    }
+}
+
+/// Makes tab `id`'s webview again if the one made as `made` hasn't
+/// started loading in `START_TIMEOUT`
+fn watch_start(app: &AppHandle, id: u32, made: u64) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(START_TIMEOUT);
+        let stuck = STARTS.lock().unwrap().get(&id).is_some_and(|start| start.made == made && !start.started);
+        if stuck && with_tab(&app, id, |tab| !tab.asleep).unwrap_or(false) {
+            remake(&app, id, "didn't start loading");
+        }
+    });
+}
+
+/// Closes tab `id`'s webview, which can't show anything, and makes it
+/// again as waking the tab from sleep does, now if it's shown, else once
+/// it's selected
+fn remake(app: &AppHandle, id: u32, why: &str) {
+    let app = app.clone();
+    let why = why.to_string();
+    // Off the main thread, where WebView2's events come, as making a
+    // webview there would block on itself
+    std::thread::spawn(move || {
+        let remade = STARTS.lock().unwrap().get_mut(&id).map(|start| {
+            start.remade += 1;
+            start.remade
+        });
+        if remade.is_some_and(|remade| remade > REMAKES) {
+            log::warn!("tab {id} {why} again, so it's left as it is");
+            return;
+        }
+        log::warn!("tab {id} {why}, so its webview is made again");
+        let url = app.get_webview(&label(id)).and_then(|webview| {
+            let url = webview.url().ok().filter(is_figma);
+            let _ = webview.close();
+            url
+        });
+        // Its label's taken till it's gone
+        for _ in 0..50 {
+            if app.get_webview(&label(id)).is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let window = with_tab(&app, id, |tab| {
+            tab.asleep = true;
+            tab.loading = false;
+            tab.suspended = false;
+            tab.revealing = false;
+            if let Some(url) = url {
+                tab.url = url;
+            }
+            tab.window.clone()
+        });
+        let Some(window) = window else { return };
+        let shown = app.state::<Tabs>().inner().0.lock().unwrap().actives.get(&window) == Some(&id);
+        if shown {
+            let _ = select(&app, id);
+        } else {
+            push_state(&app);
+        }
+    });
+}
+
 /// Loads tab `id`'s webview, for a new tab or one waking from sleep or
 /// reopened from the last session
 fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
@@ -816,6 +916,7 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
         .and_then(|label| app.get_window(&label))
         .or_else(|| app.get_window(MAIN))
         .expect("main window exists");
+    let made = starting(id);
     let (nav_app, popup_app, title_app) = (app.clone(), app.clone(), app.clone());
     // Ligma's home page, which Home may load whatever the setting was when
     // it was made, as may a new tab
@@ -824,7 +925,10 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
     let mut builder = WebviewBuilder::new(label(id), WebviewUrl::External(url))
         // Let Figma receive HTML5 drag-and-drop (image/file imports)
         .disable_drag_drop_handler()
-        .on_navigation(move |url| on_navigation(&nav_app, id, url))
+        .on_navigation(move |url| {
+            started(id);
+            on_navigation(&nav_app, id, url)
+        })
         .on_new_window(move |url, _| {
             on_new_window(&popup_app, id, url);
             NewWindowResponse::Deny
@@ -835,6 +939,7 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
         })
         // In case a new page starts at the default zoom
         .on_page_load(move |webview, payload| {
+            started(id);
             if let PageLoadEvent::Finished = payload.event() {
                 let _ = webview.set_zoom(scale(webview.app_handle()));
                 crate::plugins::push_to(&webview);
@@ -870,6 +975,15 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
     if home_page {
         builder = builder.initialization_script(crate::new_home::page_js());
     }
+    // Figma's canvas drawn by Ligma, under a transparent page
+    #[cfg(windows)]
+    if crate::settings::current(app).experimental {
+        builder = builder.initialization_script(crate::native_renderer::GPU_COUNT_JS);
+    }
+    #[cfg(windows)]
+    if crate::native_renderer::hooks_tabs(app) {
+        builder = builder.initialization_script(crate::native_renderer::PAGE_HOOK_JS).transparent(true);
+    }
     #[cfg(target_os = "macos")]
     {
         builder = builder
@@ -884,8 +998,12 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
             .initialization_script(TITLE_EMOJI_JS);
     }
     let background = page_background(app, with_tab(app, id, |tab| tab.kind).unwrap_or("page"));
+    // Ligma's renderer draws behind the page, so it stays transparent
+    if !crate::native_renderer::hooks_tabs(app) {
+        builder = builder.background_color(background);
+    }
     let webview = window.add_child(
-        builder.background_color(background),
+        builder,
         LogicalPosition::new(0.0, bar_height(app)),
         content_size(app, &window)?,
     )?;
@@ -896,10 +1014,14 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
     crate::wkwebview::pass_undo_to_pages(&webview);
     #[cfg(windows)]
     {
+        crate::native_renderer::webview_made(webview.label());
         crate::webview2::drop_request_filters(&webview);
         crate::webview2::add_tab_shortcuts(&webview);
         crate::webview2::allow_downloads(&webview);
+        let gone_app = app.clone();
+        crate::webview2::on_process_failed(&webview, move || remake(&gone_app, id, "lost WebView2"));
     }
+    watch_start(app, id, made);
     Ok(())
 }
 
@@ -1212,6 +1334,7 @@ pub fn select(app: &AppHandle, id: u32) -> tauri::Result<()> {
             crate::webview2::on_hidden(&webview);
         }
     }
+    crate::native_renderer::tab_shown();
     // A tab past `max_hidden` sleeps now, not at the next timer tick
     if !previous.is_empty() {
         rest_idle(app);
@@ -1277,6 +1400,19 @@ fn end_split(app: &AppHandle, window: &str) {
 pub fn split_tabs(app: &AppHandle) -> Vec<u32> {
     let state = app.state::<Tabs>().inner().0.lock().unwrap();
     state.splits.values().flatten().copied().collect()
+}
+
+/// Whether the tab whose webview is `webview_label` is in a split view
+pub fn in_split(app: &AppHandle, webview_label: &str) -> bool {
+    split_tabs(app).into_iter().any(|id| label(id) == webview_label)
+}
+
+/// Whether the tab whose webview is `webview_label` is its window's active
+/// tab, in whichever window
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_active_tab(app: &AppHandle, webview_label: &str) -> bool {
+    let state = app.state::<Tabs>().inner().0.lock().unwrap();
+    state.tabs.iter().any(|tab| label(tab.id) == webview_label && state.is_active(tab))
 }
 
 /// The other tab of the split view tab `id` is in, if any
@@ -2449,9 +2585,20 @@ pub struct ActiveFile {
 /// The focused window's active tab's file, if it shows a Figma file and
 /// can run JavaScript (not still resuming)
 pub fn active_file(app: &AppHandle) -> Option<ActiveFile> {
+    active_file_where(app, None)
+}
+
+/// As `active_file`, for window `window`'s active tab
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn active_file_in(app: &AppHandle, window: &str) -> Option<ActiveFile> {
+    active_file_where(app, Some(window))
+}
+
+fn active_file_where(app: &AppHandle, window: Option<&str>) -> Option<ActiveFile> {
     let (id, name, view, key, editor) = {
         let state = app.state::<Tabs>().inner().0.lock().unwrap();
-        let tab = state.tabs.iter().find(|tab| tab.id == state.active() && !tab.suspended)?;
+        let active = window.map_or_else(|| state.active(), |window| state.active_in(window));
+        let tab = state.tabs.iter().find(|tab| tab.id == active && !tab.suspended)?;
         let key = tab.file_key.clone()?;
         let mut name = tab.title.as_str();
         // "Presenter · <name>" and "Audience · <name>" in Slides
@@ -2769,6 +2916,15 @@ fn page_background(app: &AppHandle, kind: &str) -> Color {
 
 /// `page_background` for every tab, after the theme changed
 fn repaint_page_backgrounds(app: &AppHandle) {
+    if crate::native_renderer::hooks_tabs(app) {
+        return;
+    }
+    paint_page_backgrounds(app);
+}
+
+/// `page_background` for every tab, as the theme changes or Ligma's
+/// renderer, which they're see-through for, is turned off
+pub fn paint_page_backgrounds(app: &AppHandle) {
     let tabs: Vec<(u32, &'static str)> =
         app.state::<Tabs>().inner().0.lock().unwrap().tabs.iter().map(|tab| (tab.id, tab.kind)).collect();
     for (id, kind) in tabs {

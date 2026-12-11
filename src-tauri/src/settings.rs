@@ -179,6 +179,20 @@ pub struct Settings {
     /// It was `mcpBridge`, off by default, with Figma MCP Bridge. That key
     /// is no longer read, so it's on for everyone once
     pub ligma_mcp: bool,
+    /// Shows Settings' experimental features. Off, they're all off,
+    /// whatever their own settings say
+    pub experimental: bool,
+    /// Experimental: Ligma draws Figma's canvas itself in place of Figma's
+    /// renderer (see native_renderer.rs). Only while `experimental` is on.
+    /// Windows only
+    pub native_renderer: bool,
+    /// Ligma's renderer holds each frame till the page has drawn what
+    /// Figma shows over the canvas for it, so comment pins and the like
+    /// move with it, a refresh later. Only with `native_renderer`
+    pub overlay_sync: bool,
+    /// Frame times and GPU memory over the canvas, of whichever renderer
+    /// draws it, beside the one used before. Only while `experimental` is on
+    pub renderer_stats: bool,
 }
 
 impl Default for Settings {
@@ -240,6 +254,10 @@ impl Default for Settings {
             ligma_home_start: "home".into(),
             ligma_home_new_tab_search: true,
             ligma_mcp: true,
+            experimental: false,
+            native_renderer: false,
+            overlay_sync: false,
+            renderer_stats: false,
         }
     }
 }
@@ -488,6 +506,16 @@ pub async fn set_settings(app: AppHandle, webview: Webview, settings: Settings) 
 /// Saves `settings` and applies them to the running app
 pub fn change(app: &AppHandle, settings: Settings) -> Result<(), String> {
     save(app, &settings)?;
+    // In effect before they're applied, for what's applied to read them,
+    // as whether tabs opened meanwhile are made ready for Ligma's renderer
+    let plugins_changed = {
+        let current = app.state::<Current>();
+        let mut current = current.0.lock().unwrap();
+        let shown = |s: &Settings| (s.rail_plugins, s.rail_widgets, s.actions_plugins_tab);
+        let changed = shown(&current) != shown(&settings);
+        current.clone_from(&settings);
+        changed
+    };
     crate::tabs::apply_settings(app, &settings);
     crate::game_mode::apply_settings(&settings);
     crate::notifications::apply_settings(&settings);
@@ -504,14 +532,7 @@ pub fn change(app: &AppHandle, settings: Settings) -> Result<(), String> {
     crate::lasso::apply_settings(app, &settings);
     crate::effects::apply_settings(app, &settings);
     crate::mcp_bridge::apply_settings(app, &settings);
-    let plugins_changed = {
-        let current = app.state::<Current>();
-        let mut current = current.0.lock().unwrap();
-        let shown = |s: &Settings| (s.rail_plugins, s.rail_widgets, s.actions_plugins_tab);
-        let changed = shown(&current) != shown(&settings);
-        *current = settings;
-        changed
-    };
+    crate::native_renderer::apply_settings(app, &settings);
     if plugins_changed {
         crate::plugins::push(app);
     }

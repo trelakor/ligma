@@ -1,0 +1,2856 @@
+//! Draws Figma's own scene: the render tree its main thread sends its render
+//! worker every frame (see rt.rs), handed over by page_hook.js as each frame
+//! goes. Unlike the plugin API's scene, it's every file Figma can show, the
+//! moment it changes, already laid out: text as outlines, strokes widened,
+//! effects as the steps Figma's renderer takes
+//!
+//! `Tree` keeps the scene and what's worked out from it once, as nodes never
+//! change: a new node replaces one that would, and its parents up to a new
+//! root. `Tree::units` splits the scene into the units tiles are drawn from,
+//! `Drawer` draws a node and what's under it
+
+use std::sync::{Mutex, RwLock};
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use serde::Deserialize;
+use skia_safe::canvas::{SaveLayerFlags, SaveLayerRec};
+use skia_safe::gradient::{shaders as gradients, Colors, Gradient, Interpolation};
+use skia_safe::{
+    color_filters, image_filters, BlendMode, Canvas, ClipOp, Color4f, ColorChannel, Data, FilterMode, Matrix, Paint, Path, Picture,
+    PictureRecorder, Point, Rect, TileMode,
+};
+
+use super::adjust::Adjust;
+use super::draw::{self, Counts, Img, Kit, MAX_SIGMA};
+use super::rt::{self, Forest, IdMap, MaskOpType, Node, Op, PaintType, Schema};
+use super::scene::Rgba;
+use super::spatial;
+
+/// Dev tools (see `Painter::probe`): what the drawer leaves out, to time
+/// what each kind of thing costs. 1 masks drawn as their content alone, 2
+/// blends and opacity without layers, 4 blurs left out, 8 silhouettes left
+/// out, 16 paths drawn without smoothed edges, 32 no paths drawn
+pub static SKIP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Dev tools: masks drawn as layers and as clips, blend layers, blur
+/// layers, silhouette layers, paths drawn and their points
+pub static COUNTED: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// `path` with no more detail than `tolerance` shows: segments shorter
+/// than it, and curves within it of a line, as lines, or left out
+fn coarse(path: &Path, tolerance: f32) -> Path {
+    use skia_safe::PathVerb;
+    let mut out = skia_safe::PathBuilder::new();
+    out.set_fill_type(path.fill_type());
+    let mut last = Point::default();
+    let far = |a: Point, b: Point| (a.x - b.x).abs().max((a.y - b.y).abs()) >= tolerance;
+    for rec in path.iter() {
+        let points = rec.points();
+        match rec.verb() {
+            PathVerb::Move => {
+                last = points[0];
+                out.move_to(last);
+            }
+            PathVerb::Close => {
+                out.close();
+            }
+            verb => {
+                let end = *points.last().unwrap_or(&last);
+                let (mut left, mut top, mut right, mut bottom) = (end.x, end.y, end.x, end.y);
+                for point in points {
+                    left = left.min(point.x);
+                    top = top.min(point.y);
+                    right = right.max(point.x);
+                    bottom = bottom.max(point.y);
+                }
+                let small = right - left < tolerance * 2.0 && bottom - top < tolerance * 2.0;
+                if verb == PathVerb::Line || small {
+                    if far(end, last) {
+                        out.line_to(end);
+                        last = end;
+                    }
+                    continue;
+                }
+                match verb {
+                    PathVerb::Quad => out.quad_to(points[1], points[2]),
+                    PathVerb::Conic => out.conic_to(points[1], points[2], rec.conic_weight()),
+                    _ => out.cubic_to(points[1], points[2], points[3]),
+                };
+                last = end;
+            }
+        }
+    }
+    out.detach()
+}
+
+/// Dev tools: nodes under this many device pixels left out, and layers
+/// under this many drawn without their layer, as f32 bits
+pub static SMALL: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+
+fn small(which: usize) -> f32 {
+    f32::from_bits(SMALL[which].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn skip(bit: u32) -> bool {
+    SKIP.load(std::sync::atomic::Ordering::Relaxed) & bit != 0
+}
+
+fn count(what: usize, n: u64) {
+    COUNTED[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// What page_hook.js sends with each frame, ahead of its forest
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Header {
+    pub session: String,
+    pub seq: u64,
+    /// 0 for a whole scene, 1 for what changed
+    pub mode: u32,
+    pub root: u32,
+    #[serde(default)]
+    pub released: Vec<u32>,
+    /// Figma's canvas to device pixels: `pixel = point · scale + offset`
+    pub ox: f64,
+    pub oy: f64,
+    pub scale: f64,
+    pub dpr: f64,
+    /// What Figma clears its canvas to, straight RGBA, 0 to 1
+    #[serde(default)]
+    pub bg: [f32; 4],
+    /// 0 none, 1 Figma's light checkerboard, 2 its dot grid, 3 its dark one
+    #[serde(default)]
+    pub checker: u32,
+    #[serde(default)]
+    pub grid: bool,
+    /// Pixels a unit Figma's pixel preview shows, or 0
+    #[serde(default)]
+    pub preview: f64,
+    /// Outline mode's background, 0xRRGGBB, or -1
+    #[serde(default = "no_outline")]
+    pub outline: f64,
+    /// Figma's canvas in the tab, in CSS pixels
+    pub cx: f64,
+    pub cy: f64,
+    pub cw: f64,
+    pub ch: f64,
+    #[serde(default)]
+    pub visible: bool,
+    /// When the page sent it, in ms since 1970
+    #[serde(default)]
+    pub at: f64,
+    /// Bytes of what Figma draws over the canvas, after the forest
+    #[serde(default)]
+    pub ui: usize,
+    /// For tracing: what the page went through since the frame before, see
+    /// `pageLog` in page_hook.js
+    #[serde(default)]
+    pub page: Option<serde_json::Value>,
+}
+
+fn no_outline() -> f64 {
+    -1.0
+}
+
+/// A frame as the page sends it: a little-endian u32 length, that much
+/// JSON (`Header`), the forest, then what Figma draws over the canvas
+/// (`uiCommands`, see overlay.rs)
+pub struct Frame {
+    pub header: Header,
+    /// The tab it came from
+    pub tab: String,
+    body: Vec<u8>,
+    start: usize,
+}
+
+impl Frame {
+    pub fn parse(body: Vec<u8>) -> Result<Frame, String> {
+        let length = u32::from_le_bytes(body.get(..4).ok_or("no header")?.try_into().unwrap()) as usize;
+        let end = 4usize.checked_add(length).filter(|&end| end <= body.len()).ok_or("header past the end")?;
+        let header: Header = serde_json::from_slice(&body[4..end]).map_err(|error| error.to_string())?;
+        if header.ui > body.len() - end {
+            return Err("overlay past the end".into());
+        }
+        Ok(Frame { header, tab: String::new(), body, start: end })
+    }
+
+    /// The bytes it was parsed from
+    pub fn into_body(self) -> Vec<u8> {
+        self.body
+    }
+
+    pub fn forest(&self) -> &[u8] {
+        &self.body[self.start..self.body.len() - self.header.ui]
+    }
+
+    pub fn ui(&self) -> &[u8] {
+        &self.body[self.body.len() - self.header.ui..]
+    }
+
+    /// Whether the frame changes the scene, rather than only what's over
+    /// it or the view: a whole scene, nodes let go, or more than a reference
+    /// to the root as it was
+    pub fn edits(&self) -> bool {
+        self.header.mode == 0 || !self.header.released.is_empty() || self.forest().len() > 16
+    }
+
+    /// The view Figma drew this frame at
+    pub fn view(&self) -> super::render::View {
+        let h = &self.header;
+        let scale = h.scale.max(1e-9);
+        let mut view = super::render::View {
+            x: -h.ox / scale,
+            y: -h.oy / scale,
+            w: 0.0,
+            h: 0.0,
+            zoom: scale / h.dpr.max(1e-9),
+            cx: h.cx,
+            cy: h.cy,
+            cw: h.cw,
+            ch: h.ch,
+            dpr: h.dpr,
+            page: String::new(),
+            visible: h.visible,
+            preview: h.preview,
+            grid: h.grid,
+            outline: h.outline,
+        };
+        // Over the canvas's pixels, so a pixel is `scale` a unit exactly
+        let (w, h) = view.canvas();
+        view.w = w as f64 / scale;
+        view.h = h as f64 / scale;
+        view
+    }
+}
+
+/// Whether what's in an `op` shows only where it's drawn, so what's
+/// outside where it can show needn't be drawn. Blurs widen that
+pub(super) fn keeps_place(op: Op) -> bool {
+    matches!(
+        op,
+        Op::Group
+            | Op::StaticTransformBinding
+            | Op::Mask
+            | Op::Glass
+            | Op::Blend
+            | Op::Blur
+            | Op::OcclusionScope
+            | Op::HardMaskWithColor
+            | Op::Fill
+            | Op::FillStroke
+            | Op::FillGlyphs
+            | Op::SpatialPlane
+    )
+}
+
+/// What's worked out once for a node and what's under it
+#[derive(Clone, Copy)]
+pub(super) struct Info {
+    /// Where it draws, in the space it's drawn in
+    pub(super) bounds: Option<Rect>,
+    /// Nodes under it, itself included, counting shared ones each time
+    pub(super) count: u32,
+    /// Points of the paths under it, counted the same way
+    points: u32,
+    /// Draws with a blend mode that reaches what's drawn before it
+    pub(super) blends: bool,
+    /// Has a custom effect, drawn as Figma's canvas draws it at its zoom
+    custom: bool,
+    /// Has something only drawn close to Figma's look
+    approximate: Option<&'static str>,
+    /// Has an image or video fill, or may
+    images: bool,
+    /// Has a plane drawn with a perspective
+    perspective: bool,
+    /// A plane under it drawn with a perspective blends with what's drawn
+    /// before it, outside this
+    seeps: bool,
+    /// One does under it and no further than this, so where Skia draws
+    /// what has a perspective, it draws all of this
+    pub(super) alone: bool,
+    /// The depth it was worked out from, when what's under it went past
+    /// `DEPTH` there: it's only kept for asking from as deep or deeper
+    cut: Option<u8>,
+}
+
+/// A unit tiles are drawn from: node `id` drawn with `at`, inside `clips`
+#[derive(Clone)]
+pub struct Place {
+    pub id: u32,
+    pub at: Matrix,
+    /// Fill nodes whose outline clips it, each with where it's drawn,
+    /// shared by those in the same clips
+    pub clips: Arc<[(u32, Matrix)]>,
+}
+
+/// See `Tree::look`
+pub struct Look {
+    pub what: u64,
+    pub at: Vec<[f32; 6]>,
+    /// How many of `at`, first, are its clips'
+    pub clips: usize,
+}
+
+impl Look {
+    /// Whether `self` and `other` draw the same but for a float's last bits
+    pub fn same(&self, other: &Look) -> bool {
+        self.what == other.what
+            && self.at.len() == other.at.len()
+            && self.at.iter().zip(&other.at).all(|(a, b)| a.iter().zip(b).all(|(a, b)| (a - b).abs() <= 1e-6 * a.abs().max(b.abs()).max(1.0)))
+    }
+
+    /// How far `other` is moved to draw just what `self` does, where all
+    /// it draws is moved alike and nothing else changes, as what's dragged
+    /// is, and what moves aside for it in an auto layout, and whether any
+    /// clip it's in stays where it was, as one around what it's dragged in
+    pub fn moved(&self, other: &Look) -> Option<((f32, f32), bool)> {
+        if self.what != other.what || self.at.len() != other.at.len() || self.clips != other.clips {
+            return None;
+        }
+        let near = |a: f32, b: f32, by: f32| (a - b).abs() <= by * 1e-6 * a.abs().max(b.abs()).max(1.0);
+        let mut by: Option<(f32, f32, f32)> = None;
+        for (a, b) in self.at.iter().zip(&other.at).skip(self.clips) {
+            if ![0, 1, 3, 4].into_iter().all(|i| near(a[i], b[i], 1.0)) {
+                return None;
+            }
+            // Those that say nothing of where they are have no place
+            if a[2] == 0.0 && a[5] == 0.0 && b[2] == 0.0 && b[5] == 0.0 {
+                continue;
+            }
+            let (x, y) = (a[2] - b[2], a[5] - b[5]);
+            let size = a[2].abs().max(b[2].abs()).max(a[5].abs()).max(b[5].abs());
+            match by {
+                None => by = Some((x, y, size)),
+                Some((bx, by, was)) => {
+                    let size = size.max(was);
+                    if !near(x + size, bx + size, 4.0) || !near(y + size, by + size, 4.0) {
+                        return None;
+                    }
+                }
+            }
+        }
+        let (x, y, size) = by.filter(|&(x, y, _)| x != 0.0 || y != 0.0)?;
+        let mut stays = false;
+        for (a, b) in self.at.iter().zip(&other.at).take(self.clips) {
+            if ![0, 1, 3, 4].into_iter().all(|i| near(a[i], b[i], 1.0)) {
+                return None;
+            }
+            let size = size.max(a[2].abs()).max(b[2].abs()).max(a[5].abs()).max(b[5].abs());
+            if near(a[2] - b[2] + size, x + size, 4.0) && near(a[5] - b[5] + size, y + size, 4.0) {
+                continue;
+            }
+            if near(a[2], b[2], 4.0) && near(a[5], b[5], 4.0) {
+                stays = true;
+                continue;
+            }
+            return None;
+        }
+        Some(((x, y), stays))
+    }
+}
+
+#[derive(Clone)]
+pub struct TreeUnit {
+    /// Stays the same while the unit does, as its node never changes
+    pub key: usize,
+    pub place: Place,
+    pub bounds: Rect,
+    pub blends: bool,
+    pub custom: bool,
+    /// The key of the unit the units made last had that's split now into
+    /// this and others, when what it's split into draws all it drew, the
+    /// same: what drew it is the same and where, split only where that's
+    /// drawn the same in parts, with nothing that blends
+    pub regroups: Option<usize>,
+    /// Draws, where it did, what was part of a unit the units made last
+    /// had whose node has gone since, see `Tree::resplit`
+    pub kept_part: bool,
+    /// What its node draws, see `Tree::content`
+    pub content: u64,
+}
+
+/// What `Tree::expand` tells `TreeUnit::regroups` by: the units made last,
+/// see `Tree::last_units`, and the keys of those split now into what
+/// doesn't draw all they drew the same. And what it made of subtrees last,
+/// see `Made`, with what it's made of them so far
+struct Regrouping<'a> {
+    last: &'a IdMap<u64, usize>,
+    broken: std::collections::HashSet<usize>,
+    made: Made,
+    subtrees: IdMap<u64, Subtree>,
+    /// How many nodes so far were hot or given an owner, and the keys
+    /// looked for in `last`, which a subtree made goes by
+    hot: usize,
+    owned: usize,
+    keys: Vec<u64>,
+    /// The clips units are made in now, once a unit's made in them
+    shared: Option<Arc<[(u32, Matrix)]>>,
+}
+
+/// What `Tree::units` made last of each subtree split into units, by its
+/// place, for the same subtree in the same place to make the same units
+/// again without walking it: walking all of a big file's tree took
+/// milliseconds each frame of an edit
+#[derive(Default)]
+struct Made {
+    /// The units made, before those drawn twice were told apart
+    units: Vec<TreeUnit>,
+    subtrees: IdMap<u64, Subtree>,
+}
+
+/// A subtree as it was split, and the units it made in `Made::units`
+struct Subtree {
+    id: u32,
+    content: u64,
+    depth: u8,
+    at: [u32; 9],
+    /// Each clip's fill, where, and what it draws
+    clips: Vec<(u32, [u32; 9], u64)>,
+    units: std::ops::Range<usize>,
+    /// The keys it and subtrees in it looked for in the units made before
+    /// them, where finding one splits differently
+    keys: Vec<u64>,
+}
+
+fn bits(m: &Matrix) -> [u32; 9] {
+    let mut values = [0.0f32; 9];
+    m.get_9(&mut values);
+    values.map(f32::to_bits)
+}
+
+/// A custom effect node's effects, as the effect host runs them
+pub struct CustomEffect {
+    /// What they draw goes by this, which stays the same while the node does
+    pub key: String,
+    /// The Figma node they're on
+    pub node: String,
+    /// Where what they drew is kept while they run again (see `stand_in`)
+    pub stand_in: String,
+    /// Where the last they drew for the node is kept (see `last_drawn`)
+    pub last_drawn: String,
+    /// Each effect's code by name, and its settings
+    pub chain: Vec<(String, serde_json::Value)>,
+    /// The box they run over and draw, in the node's own space
+    pub area: Rect,
+    /// From the node's own space to the space the custom effect node is in
+    pub to: Matrix,
+    /// What they run on, or for a shader fill, nothing
+    pub child: Option<u32>,
+}
+
+/// Each effect's code by name in `texture`'s chain, and its settings
+fn effect_chain(texture: &rt::EffectTexture) -> Option<Vec<(String, serde_json::Value)>> {
+    texture
+        .intra_layer_chain
+        .iter()
+        .map(|entry| {
+            let id = entry.code_component_id.as_deref()?;
+            let id = id.strip_prefix("CodeComponentId:").unwrap_or(id).to_string();
+            let params = serde_json::from_str(entry.params_json.as_deref().unwrap_or("{}")).ok()?;
+            Some((id, params))
+        })
+        .collect()
+}
+
+/// The shader fills of `node`, as they're counted for `Tree::custom_fill`
+pub(super) fn custom_fills(node: &Node) -> impl Iterator<Item = &Arc<rt::Paint>> {
+    node.geometry
+        .iter()
+        .chain(&node.fill_geometries)
+        .chain(&node.stroke_geometries)
+        .flat_map(|geometry| &geometry.paints)
+        .filter(|paint| paint.kind == Some(PaintType::CustomEffect))
+}
+
+/// How big a plane with a perspective counts as drawn, at most, in device
+/// pixels a unit: one passing the eye is as big as can be there
+const SHARPEST: f32 = 4096.0;
+
+/// Subtrees with more nodes than this are split into units of their own
+/// children where that draws the same, so a change redraws less
+const SPLIT: u32 = 1500;
+
+/// Subtrees with paths of more points than this are split too, as
+/// encoding them for Vello again takes milliseconds each time
+const SPLIT_POINTS: u32 = 50_000;
+
+/// Feeds what's written to a hasher
+struct HashWrite<'a>(&'a mut std::collections::hash_map::DefaultHasher);
+
+impl std::fmt::Write for HashWrite<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.write(s.as_bytes());
+        Ok(())
+    }
+}
+
+/// A hash of what `node` draws of itself, by everything of it but the
+/// nodes it refers to, see `Tree::contents`
+/// What `node` draws of itself, and that but for its matrix
+fn own_hash(node: &Node) -> (u64, u64) {
+    use std::fmt::Write;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    // Each field, so one added to `Node` has to be thought of here
+    let Node {
+        id,
+        op,
+        children,
+        child,
+        transform,
+        paint_size,
+        geometry,
+        fill_geometries,
+        stroke_geometries,
+        stroke_mode,
+        bg_blur_expansion_for_frame_fill,
+        is_created_from_brush,
+        blend_mode,
+        opacity,
+        alpha_node,
+        color_node,
+        mask_op,
+        color,
+        radius,
+        ext,
+        extra,
+    } = node;
+    // Custom effects are run and kept by node
+    if matches!(op, Op::CustomEffect) {
+        id.hash(&mut hasher);
+    }
+    // A 3D node says what's in it by id there, which are told by what they
+    // draw like any other, and a transform not turned by a perspective
+    // moves all that's in it by where it is across, which is its matrix
+    let mut across = None;
+    let spatial = ext.as_deref().filter(|ext| ext.spatial_plane_content_id.is_some() || ext.spatial_transform_child_id.is_some() || !ext.spatial_composition_child_ids.is_empty()).map(|ext| {
+        let mut ext = ext.clone();
+        (ext.spatial_plane_content_id, ext.spatial_transform_child_id) = (ext.spatial_plane_content_id.map(|_| 0), ext.spatial_transform_child_id.map(|_| 0));
+        ext.spatial_composition_child_ids.fill(0);
+        if let [.., x, _, _, _, y, _, _, _, _, 0.0, 0.0, 0.0, 1.0] = ext.spatial_transform.as_mut_slice() {
+            across = Some([x.to_bits(), y.to_bits()]);
+            (*x, *y) = (0.0, 0.0);
+        }
+        Some(Box::new(ext))
+    });
+    let ext = spatial.as_ref().unwrap_or(ext);
+    let _ = write!(
+        HashWrite(&mut hasher),
+        "{op:?}{paint_size:?}{stroke_mode:?}{bg_blur_expansion_for_frame_fill:?}{is_created_from_brush:?}{blend_mode:?}{opacity:?}{mask_op:?}{color:?}{radius:?}{ext:?}{extra:?}"
+    );
+    // Paths and glyphs by their bits, as written out as text they took
+    // over a second of a big file's whole scene. How many of each kind
+    // first, so a fill moved to the strokes changes the hash
+    (geometry.is_some(), fill_geometries.len(), stroke_geometries.len()).hash(&mut hasher);
+    for geometry in geometry.iter().chain(fill_geometries).chain(stroke_geometries) {
+        let rt::Geometry { path, paints, glyph_batch, glyph_metadata, extra } = geometry;
+        path.as_deref().map(path_hash).hash(&mut hasher);
+        let _ = write!(HashWrite(&mut hasher), "{paints:?}{extra:?}");
+        for rt::GlyphMetadata { advance, rotation, extra } in glyph_metadata {
+            floats(&mut hasher, &[advance.unwrap_or(f32::NAN), rotation.unwrap_or(f32::NAN)]);
+            if !extra.is_empty() {
+                let _ = write!(HashWrite(&mut hasher), "{extra:?}");
+            }
+        }
+        if let Some(batch) = glyph_batch {
+            let rt::GlyphBatch { glyphs, decoration_paths, should_round_y, extra } = &**batch;
+            let _ = write!(HashWrite(&mut hasher), "{should_round_y:?}{extra:?}");
+            for rt::Glyph { path, position, font_size, rotation, style_id, emoji_paints, extra } in glyphs {
+                path.as_deref().map(path_hash).hash(&mut hasher);
+                let [x, y] = position.unwrap_or([f32::NAN; 2]);
+                floats(&mut hasher, &[x, y, font_size.unwrap_or(f32::NAN), rotation.unwrap_or(f32::NAN)]);
+                style_id.hash(&mut hasher);
+                if !emoji_paints.is_empty() || !extra.is_empty() {
+                    let _ = write!(HashWrite(&mut hasher), "{emoji_paints:?}{extra:?}");
+                }
+            }
+            for path in decoration_paths {
+                path_hash(path).hash(&mut hasher);
+            }
+        }
+        0xfeu8.hash(&mut hasher);
+    }
+    (children.len(), child.is_some(), alpha_node.is_some(), color_node.is_some()).hash(&mut hasher);
+    let free = hasher.finish();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    free.hash(&mut hasher);
+    across.hash(&mut hasher);
+    let _ = write!(HashWrite(&mut hasher), "{transform:?}");
+    (hasher.finish(), free)
+}
+
+/// A hash of a path's outline: Figma's own, when it sends one
+fn path_hash(path: &rt::Path) -> u64 {
+    if let Some(hash) = path.content_hash {
+        return hash;
+    }
+    let rt::Path { fill_rule, verbs, points, metadata, content_hash: _, extra } = path;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let _ = std::fmt::Write::write_fmt(&mut HashWrite(&mut hasher), format_args!("{fill_rule:?}{metadata:?}{extra:?}"));
+    // SAFETY: `Verb` is a u8
+    hasher.write(unsafe { std::slice::from_raw_parts(verbs.as_ptr().cast::<u8>(), verbs.len()) });
+    floats(&mut hasher, points.as_flattened());
+    hasher.finish()
+}
+
+fn floats(hasher: &mut std::collections::hash_map::DefaultHasher, values: &[f32]) {
+    // SAFETY: any f32's bytes are 4 u8s
+    hasher.write(unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values)) });
+}
+
+/// Nested nodes drawn at most, against a tree that refers to itself
+pub(super) const DEPTH: u8 = 96;
+
+pub struct Tree {
+    pub forest: Forest,
+    schema: &'static Schema,
+    pub root: Option<u32>,
+    pub header: Option<Header>,
+    info: RwLock<IdMap<u32, Info>>,
+    /// What's worked out of each 3D node reached from flat content, see
+    /// `plan`, with what it draws and how facing was told there
+    plans: Mutex<IdMap<u32, (u64, Arc<spatial::Plan>)>>,
+    /// A hash of what each node draws, with all under it, by which units
+    /// are known: Figma sends a node again under another id, unchanged, and
+    /// an id again for another node
+    contents: IdMap<u32, u64>,
+    /// What each node draws of itself, see `own_hash`
+    /// and that but for its matrix, see `look`
+    owns: IdMap<u32, (u64, u64)>,
+    /// Skia's copy of each path, by the path's address. The path is held
+    /// weakly, which still keeps its address from being reused: held
+    /// strongly, this and Vello's copies kept each other's paths forever
+    paths: Mutex<HashMap<usize, (std::sync::Weak<rt::Path>, Path)>>,
+    /// Pattern tiles: by source, tiling and zoom level
+    patterns: Mutex<HashMap<(u32, u64, i32), (Picture, Vec<String>)>>,
+    /// Figma's noise octaves, see `scene::Begin`
+    pub octaves: Vec<f32>,
+    /// Nodes changes lately sent again over some sent before, the way to
+    /// what changed, which are split into units of their own children, so
+    /// what's beside what changes is drawn apart from it, see `hot_after`,
+    /// as of when each was
+    hot: IdMap<u32, std::time::Instant>,
+    /// Where in the tree those are, by the children's places that lead
+    /// there, which stay split as Figma sends them under new ids, as each
+    /// change sends again those on the way to it
+    hot_places: Mutex<IdMap<u64, std::time::Instant>>,
+    /// The keys of the units `units` last made, by the keys as worked out
+    /// before those drawn twice are told apart, those drawn twice left out
+    last_units: Mutex<IdMap<u64, usize>>,
+    made: Mutex<Made>,
+    /// Where each node those are of is drawn, and inside what
+    last_places: Mutex<Places>,
+    /// Since then, the keys the parts of those whose nodes frames let go
+    /// of would have as units, taken before the nodes went: a unit with
+    /// one of them draws what was drawn there before
+    resplit: Mutex<std::collections::HashSet<u64>>,
+}
+
+/// Where the nodes of units are drawn, see `Tree::last_places`: of each
+/// node, the first of its places in `all`, each with the next of the same
+/// node's, or `usize::MAX`. In one list, kept from one `units` to the next,
+/// as a list for each node took an allocation for each unit every frame
+#[derive(Default)]
+struct Places {
+    first: IdMap<u32, usize>,
+    all: Vec<(Matrix, Arc<[(u32, Matrix)]>, usize)>,
+}
+
+/// Changes with more nodes on the way to what changed than this split
+/// nothing, as a change that big is more than an edit, and splitting it all
+/// makes thousands of units
+const HOT_MOST: usize = 256;
+
+/// How long nodes on the way to what changed stay split, so units don't
+/// come apart and together again as an edit's changes and others take turns
+const HOT_KEPT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long they stay split at most while edits go on
+const HOT_KEPT_EDITING: std::time::Duration = std::time::Duration::from_secs(30);
+
+impl Tree {
+    pub fn new(schema: &'static Schema) -> Self {
+        Tree {
+            forest: Forest::new(),
+            schema,
+            root: None,
+            header: None,
+            info: RwLock::default(),
+            plans: Mutex::default(),
+            contents: IdMap::default(),
+            owns: IdMap::default(),
+            paths: Mutex::default(),
+            patterns: Mutex::default(),
+            octaves: Vec::new(),
+            hot: IdMap::default(),
+            hot_places: Mutex::default(),
+            last_units: Mutex::default(),
+            made: Mutex::default(),
+            last_places: Mutex::default(),
+            resplit: Mutex::default(),
+        }
+    }
+
+    /// Applies a frame. On an error the scene is as it was, and Figma has to
+    /// send it whole again
+    pub fn apply(&mut self, frame: &Frame) -> Result<rt::Applied, String> {
+        let header = &frame.header;
+        if header.mode != 0 && self.root.is_none() {
+            return Err("a change before the whole scene".into());
+        }
+        if header.mode == 0 {
+            self.schema = Schema::current();
+        }
+        // What a whole scene's nodes were, to know those sent again the same
+        let previous = {
+            let _span = super::span::span("keep tree");
+            (header.mode == 0).then(|| self.forest.nodes.clone())
+        };
+        if header.mode != 0 && !header.released.is_empty() {
+            let _span = super::span::span("parts let go");
+            self.note_parts(&header.released);
+        }
+        let applied = {
+            let _span = super::span::span("decode tree");
+            self.forest.apply(frame.forest(), header.mode, &header.released, self.schema)?
+        };
+        if !self.forest.nodes.contains_key(&header.root) {
+            self.root = None;
+            return Err(format!("root {} isn't there", header.root));
+        }
+        let before = {
+            let _span = super::span::span("hash nodes");
+            self.renew(&applied, previous.as_ref(), &header.released)
+        };
+        let mut info = self.info.write().unwrap();
+        match before {
+            // Of a whole scene, what's known of nodes that draw the same as
+            // they did stays, as it's of them and what they refer to alone,
+            // which is most of them, as working it out again for all is
+            // much of taking a scene
+            Some(before) => info.retain(|id, _| before.get(id).is_some_and(|content| self.contents.get(id) == Some(content))),
+            None => {
+                for id in &header.released {
+                    info.remove(id);
+                }
+            }
+        }
+        drop(info);
+        let plans = self.plans.get_mut().unwrap();
+        if header.mode == 0 {
+            plans.clear();
+        } else {
+            for id in &header.released {
+                plans.remove(id);
+            }
+        }
+        if header.mode == 0 || !header.released.is_empty() {
+            self.paths.lock().unwrap().retain(|_, (path, _)| path.strong_count() > 0);
+            self.patterns.lock().unwrap().clear();
+        } else if !applied.new_nodes.is_empty() {
+            // A pattern's source can change
+            self.patterns.lock().unwrap().clear();
+        }
+        self.root = Some(header.root);
+        self.header = Some(header.clone());
+        if header.mode == 0 {
+            *self.made.get_mut().unwrap() = Made::default();
+            self.hot.clear();
+            self.hot_places.lock().unwrap().clear();
+        } else if !applied.new_nodes.is_empty() {
+            let hot = self.hot_after(&applied.new_nodes);
+            let (forest, now) = (&self.forest, std::time::Instant::now());
+            self.hot.retain(|id, at| forest.get(*id).is_some() && now.duration_since(*at) < HOT_KEPT);
+            if hot.len() <= HOT_MOST {
+                self.hot.extend(hot.into_iter().map(|id| (id, now)));
+            }
+        }
+        Ok(applied)
+    }
+
+    /// Of a change's `new` nodes, those with some of their children, or
+    /// theirs, sent before: the way from the root to what changed, not what
+    /// the view pans to, which comes all new
+    fn hot_after(&self, new: &[u32]) -> std::collections::HashSet<u32> {
+        let new: std::collections::HashSet<u32> = new.iter().copied().collect();
+        let mut over_old: HashMap<u32, bool> = HashMap::with_capacity(new.len());
+        let (mut stack, mut visiting) = (Vec::new(), std::collections::HashSet::new());
+        for &id in &new {
+            stack.push((id, false));
+            while let Some((id, ready)) = stack.pop() {
+                if over_old.contains_key(&id) {
+                    continue;
+                }
+                let Some(node) = self.forest.get(id) else {
+                    over_old.insert(id, false);
+                    continue;
+                };
+                if !ready {
+                    // One that refers back to itself ends there
+                    if !visiting.insert(id) {
+                        continue;
+                    }
+                    stack.push((id, true));
+                    stack.extend(Self::parts(node).filter(|child| new.contains(child) && !over_old.contains_key(child) && !visiting.contains(child)).map(|child| (child, false)));
+                    continue;
+                }
+                let any = Self::parts(node).any(|child| !new.contains(&child) || over_old.get(&child).copied().unwrap_or(false));
+                over_old.insert(id, any);
+            }
+        }
+        over_old.into_iter().filter(|&(_, any)| any).map(|(id, _)| id).collect()
+    }
+
+    /// What `node` draws in it, not what it refers to otherwise, as shared
+    /// sources what the view pans to draws can be
+    fn parts(node: &Node) -> impl DoubleEndedIterator<Item = u32> + '_ {
+        node.children.iter().copied().chain(node.child).chain(node.color_node).chain(node.alpha_node)
+    }
+
+    /// Notes in `resplit`, while the nodes are there still, the keys of
+    /// the parts of the units of nodes `released` lets go of, as `expand`
+    /// would split them, down through nodes let go of too: Figma sends the
+    /// way to what changes again under new ids, and what that's split into
+    /// beside what changed is drawn as it was
+    fn note_parts(&mut self, released: &[u32]) {
+        let Places { first, all } = self.last_places.get_mut().unwrap();
+        let mut roots: Vec<(u32, Matrix, Arc<[(u32, Matrix)]>)> = Vec::new();
+        for &id in released {
+            let mut next = first.remove(&id).unwrap_or(usize::MAX);
+            while let Some((at, clips, after)) = all.get(next) {
+                roots.push((id, *at, clips.clone()));
+                next = *after;
+            }
+        }
+        if roots.is_empty() {
+            return;
+        }
+        let released: std::collections::HashSet<u32> = released.iter().copied().collect();
+        let mut keys = Vec::new();
+        for (id, at, clips) in roots {
+            self.parts_of(id, at, &clips, &released, 0, &mut keys);
+        }
+        self.resplit.get_mut().unwrap().extend(keys);
+    }
+
+    fn parts_of(&self, id: u32, at: Matrix, clips: &[(u32, Matrix)], released: &std::collections::HashSet<u32>, depth: u8, out: &mut Vec<u64>) {
+        let Some(node) = self.forest.get(id).filter(|_| depth < 32) else {
+            return;
+        };
+        let (parts, at): (&[u32], Matrix) = match (node.op, &node.child, node.transform) {
+            (Op::Group, ..) => (node.children.as_slice(), at),
+            (Op::OcclusionScope | Op::Metadata | Op::CompositeTileGrid, Some(child), _) => (std::slice::from_ref(child), at),
+            (Op::SpatialPlane, ..) => match &node.ext().spatial_plane_content_id {
+                Some(content) => (std::slice::from_ref(content), at),
+                None => return,
+            },
+            (Op::StaticTransformBinding, Some(child), Some(t)) => (std::slice::from_ref(child), Matrix::concat(&at, &rt::to_matrix(&t))),
+            _ => return,
+        };
+        for &part in parts {
+            out.push(self.key_of(part, &at, clips));
+            if released.contains(&part) {
+                self.parts_of(part, at, clips, released, depth + 1, out);
+            }
+        }
+    }
+
+    /// Hashes what the frame's new nodes draw, each after those it refers
+    /// to, as they come. Of a whole scene, a node the same as the one its
+    /// id was, over nodes all the same too, keeps its hash, which is most
+    /// of them and far quicker than hashing them again
+    /// Returns, of a whole scene, the hashes nodes had before
+    fn renew(&mut self, applied: &rt::Applied, previous: Option<&IdMap<u32, Arc<Node>>>, released: &[u32]) -> Option<IdMap<u32, u64>> {
+        let (before, contents) = match previous {
+            Some(_) => (std::mem::take(&mut self.owns), Some(std::mem::take(&mut self.contents))),
+            None => {
+                for id in released {
+                    self.contents.remove(id);
+                    self.owns.remove(id);
+                }
+                (IdMap::default(), None)
+            }
+        };
+        // What each draws of itself, on every core, as a file's whole scene
+        // is a hundred thousand nodes or so. One the same as the node its id
+        // was keeps its hash, which telling takes about as long
+        let todo: Vec<(u32, &Arc<Node>, Option<(&Arc<Node>, (u64, u64))>)> = applied
+            .new_nodes
+            .iter()
+            .filter_map(|&id| {
+                let node = self.forest.get(id)?;
+                let old = previous.and_then(|previous| previous.get(&id)).zip(before.get(&id).copied());
+                Some((id, node, old))
+            })
+            .collect();
+        let own = |(_, node, old): &(u32, &Arc<Node>, Option<(&Arc<Node>, (u64, u64))>)| match old {
+            Some((old, own)) if Arc::ptr_eq(old, node) || ***old == ***node => *own,
+            _ => own_hash(node),
+        };
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+        let owns: Vec<(u64, u64)> = if todo.len() < 2048 || threads < 2 {
+            todo.iter().map(own).collect()
+        } else {
+            std::thread::scope(|scope| {
+                let parts: Vec<_> = todo.chunks(todo.len().div_ceil(threads)).map(|part| scope.spawn(move || part.iter().map(own).collect::<Vec<(u64, u64)>>())).collect();
+                parts.into_iter().flat_map(|part| part.join().unwrap_or_default()).collect()
+            })
+        };
+        // A change that sends a node again under its id leaves what those
+        // it's in draw as it was, which what units made of them goes by
+        if previous.is_none() && todo.iter().any(|(id, ..)| self.owns.contains_key(id)) {
+            *self.made.get_mut().unwrap() = Made::default();
+        }
+        for ((id, ..), own) in todo.iter().zip(owns) {
+            self.owns.insert(*id, own);
+        }
+        // Then with what they refer to, each after those, which a frame
+        // can send after it, as a pattern's source
+        for &id in &applied.new_nodes {
+            self.contents.remove(&id);
+        }
+        let (forest, owns, contents_now) = (&self.forest, &self.owns, &mut self.contents);
+        let mut visiting = std::collections::HashSet::new();
+        let mut stack = Vec::new();
+        for &id in &applied.new_nodes {
+            stack.push((id, false));
+            while let Some((id, ready)) = stack.pop() {
+                if contents_now.contains_key(&id) {
+                    continue;
+                }
+                let Some(node) = forest.get(id) else { continue };
+                if !ready {
+                    // One that refers back to itself hashes without that
+                    if !visiting.insert(id) {
+                        continue;
+                    }
+                    stack.push((id, true));
+                    stack.extend(node.refs().filter(|id| !contents_now.contains_key(id) && !visiting.contains(id)).map(|id| (id, false)));
+                    continue;
+                }
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                owns.get(&id).map_or(0, |own| own.0).hash(&mut hasher);
+                for id in node.refs() {
+                    contents_now.get(&id).copied().unwrap_or(0).hash(&mut hasher);
+                }
+                contents_now.insert(id, hasher.finish());
+            }
+        }
+        contents
+    }
+
+    /// A hash of what node `id` draws, see `contents`
+    pub fn content(&self, id: u32) -> u64 {
+        self.contents.get(&id).copied().unwrap_or(0)
+    }
+
+    pub fn node(&self, id: u32) -> Option<&Arc<Node>> {
+        self.forest.get(id)
+    }
+
+    /// Dev tools: how many of each op node `id` and what's under it have,
+    /// and the points of their paths
+    pub fn census(&self, id: u32) -> String {
+        let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
+        let mut points = 0;
+        let mut stack = vec![id];
+        let mut seen = std::collections::HashSet::new();
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(node) = self.node(id) else { continue };
+            *counts.entry(format!("{:?}", node.op)).or_default() += 1;
+            for geometry in node.geometry.iter().chain(&node.fill_geometries).chain(&node.stroke_geometries) {
+                points += geometry.path.as_ref().map_or(0, |path| path.points.len());
+            }
+            stack.extend(node.children.iter().copied().chain(node.child).chain(node.alpha_node).chain(node.color_node));
+        }
+        format!("{counts:?} points={points}")
+    }
+
+    /// Pattern tiles drawn without image `key`, or all of them
+    pub fn forget_patterns(&self, key: Option<&str>) {
+        match key {
+            Some(key) => self.patterns.lock().unwrap().retain(|_, (_, missing)| !missing.iter().any(|missing| missing == key)),
+            None => self.patterns.lock().unwrap().clear(),
+        }
+    }
+
+    /// Whether node `id` draws an image, video or shader fill, or may
+    pub(super) fn draws_images(&self, id: u32) -> bool {
+        let info = self.info(id);
+        info.images || info.custom
+    }
+
+    pub(super) fn info(&self, id: u32) -> Info {
+        self.info_at(id, 0)
+    }
+
+    /// Whether node `id` draws a plane with a perspective
+    pub(super) fn has_perspective(&self, id: u32) -> bool {
+        self.info(id).perspective
+    }
+
+    /// The planes of 3D node `id` to draw, back to front, where it's
+    /// reached from flat content
+    pub(super) fn plan(&self, id: u32) -> Arc<spatial::Plan> {
+        let content = self.content(id);
+        if let Some((_, plan)) = self.plans.lock().unwrap().get(&id).filter(|(was, _)| *was == content) {
+            return plan.clone();
+        }
+        let plan = Arc::new(spatial::plan(self, id));
+        self.plans.lock().unwrap().insert(id, (content, plan.clone()));
+        plan
+    }
+
+    fn info_at(&self, id: u32, depth: u8) -> Info {
+        if let Some(info) = self.info.read().unwrap().get(&id).filter(|info| info.cut.is_none_or(|at| depth >= at)) {
+            return *info;
+        }
+        let none = Info { bounds: None, count: 1, points: 0, blends: false, custom: false, approximate: None, images: false, perspective: false, seeps: false, alone: false, cut: None };
+        let Some(node) = self.forest.get(id).cloned() else {
+            return none;
+        };
+        if depth > DEPTH {
+            return Info { cut: Some(depth), ..none };
+        }
+        let of = |id: Option<u32>| id.map(|id| self.info_at(id, depth + 1));
+        let union = |a: Option<Rect>, b: Option<Rect>| match (a, b) {
+            (Some(a), Some(b)) => Some(Rect::join2(a, b)),
+            (a, b) => a.or(b),
+        };
+        let intersect = |a: Option<Rect>, b: Option<Rect>| match (a, b) {
+            (Some(a), Some(b)) => Rect::intersects2(&a, &b).then(|| {
+                let mut a = a;
+                a.intersect(b);
+                a
+            }),
+            _ => None,
+        };
+        let mut info = none;
+        let refs: Vec<u32> = node.refs().collect();
+        let below: Vec<Info> = refs.iter().map(|&child| self.info_at(child, depth + 1)).collect();
+        info.count = below.iter().fold(1, |count, info| count.saturating_add(info.count));
+        info.cut = below.iter().any(|info| info.cut.is_some()).then_some(depth);
+        let own = node.geometry.iter().chain(&node.fill_geometries).chain(&node.stroke_geometries).filter_map(|g| g.path.as_ref()).map(|path| path.points.len() as u32).sum::<u32>();
+        info.points = below.iter().fold(own, |points, info| points.saturating_add(info.points));
+        info.custom = below.iter().any(|info| info.custom);
+        info.perspective = below.iter().any(|info| info.perspective);
+        let image = |paint: &std::sync::Arc<rt::Paint>| matches!(paint.kind, Some(PaintType::Image | PaintType::Video | PaintType::CustomEffect));
+        info.images = below.iter().any(|info| info.images) || node.geometry.iter().chain(&node.fill_geometries).chain(&node.stroke_geometries).any(|g| g.paints.iter().any(image));
+        info.approximate = below.iter().find_map(|info| info.approximate);
+        let children_bounds = || below.iter().map(|info| info.bounds).fold(None, union);
+        let transform = node.transform.map(|t| rt::to_matrix(&t)).unwrap_or_default();
+        let ext = node.ext();
+        match node.op {
+            Op::Fill => {
+                let geometry = node.geometry.as_ref();
+                let painted = geometry.is_some_and(|g| !g.paints.is_empty());
+                info.bounds = geometry.filter(|_| painted).and_then(|g| g.path.as_ref()).map(|path| transform.map_rect(*self.skia_path(path).bounds()).0);
+                info.blends = geometry.is_some_and(|g| g.paints.iter().any(|paint| blends(paint.blend_mode)));
+            }
+            Op::FillStroke | Op::ScatterBrushFill | Op::ScatterBrushFillStroke => {
+                let mut of_paths = |geometries: &[rt::Geometry], painted: bool| {
+                    let mut bounds = None;
+                    for g in geometries.iter().filter(|g| !painted || !g.paints.is_empty()) {
+                        if let Some(path) = &g.path {
+                            bounds = union(bounds, Some(*self.skia_path(path).bounds()));
+                        }
+                        if painted {
+                            info.blends |= g.paints.iter().any(|paint| blends(paint.blend_mode));
+                        }
+                    }
+                    bounds
+                };
+                let fills = of_paths(&node.fill_geometries, true);
+                let mut strokes = of_paths(&node.stroke_geometries, true);
+                // A stroke inside is its path, twice as wide, as far as the
+                // fills' outlines
+                if node.stroke_mode == Some(rt::StrokeMask::Inside) {
+                    if let Some(outline) = of_paths(&node.fill_geometries, false) {
+                        strokes = intersect(strokes, Some(outline));
+                    }
+                }
+                let bounds = union(fills, strokes);
+                let instances: Vec<Matrix> = if ext.instance_transforms.is_empty() {
+                    vec![Matrix::default()]
+                } else {
+                    ext.instance_transforms.iter().map(rt::to_matrix).collect()
+                };
+                info.bounds = bounds.map(|bounds| {
+                    instances.iter().map(|instance| Matrix::concat(&transform, instance).map_rect(bounds).0).reduce(Rect::join2).unwrap_or(bounds)
+                });
+            }
+            Op::FillGlyphs => {
+                // Where its glyphs are, so a frame they're well inside
+                // needn't clip them
+                let glyphs = ext.painted_glyph_geometry.as_ref().and_then(|glyphs| {
+                    glyphs
+                        .glyphs
+                        .iter()
+                        .filter_map(|glyph| {
+                            let path = glyph.path.as_ref()?;
+                            let [x, y] = glyph.position.unwrap_or([0.0, 0.0]);
+                            let size = glyph.font_size.unwrap_or(1.0);
+                            let mut m = Matrix::translate((x, y));
+                            m.pre_scale((size, -size), None);
+                            m.pre_rotate(glyph.rotation.unwrap_or(0.0).to_degrees(), None);
+                            Some(m.map_rect(*self.skia_path(path).bounds()).0)
+                        })
+                        .reduce(Rect::join2)
+                });
+                info.bounds = Some(match glyphs.filter(|b| b.left.is_finite() && b.top.is_finite() && b.right.is_finite() && b.bottom.is_finite()) {
+                    Some(glyphs) => transform.map_rect(glyphs.with_outset((1.0, 1.0))).0,
+                    None => {
+                        let size = node.paint_size.unwrap_or([0.0, 0.0]);
+                        // Glyphs reach past the box by their ascent and descent
+                        let margin = size[1].max(1.0);
+                        transform.map_rect(Rect::from_wh(size[0], size[1]).with_outset((margin, margin))).0
+                    }
+                });
+            }
+            Op::StaticTransformBinding => {
+                info.bounds = of(node.child).and_then(|child| child.bounds).map(|bounds| transform.map_rect(bounds).0);
+                info.blends = below.iter().any(|info| info.blends);
+            }
+            Op::Blend => {
+                info.bounds = children_bounds();
+                let child = below.iter().any(|info| info.blends);
+                info.blends = blends(node.blend_mode) || (pass_through(node.blend_mode) && node.opacity.unwrap_or(1.0) >= 0.999 && child);
+            }
+            Op::Blur => {
+                let radius = finite(node.radius).max(finite(ext.start_radius));
+                let reach = radius * 1.5;
+                info.bounds = children_bounds().map(|bounds| bounds.with_outset((reach, reach)));
+                if let Some(clamp) = ext.clamp {
+                    info.bounds = intersect(info.bounds, Some(clamp.to_skia().with_outset((1.0, 1.0))));
+                }
+            }
+            Op::HardMaskWithColor => {
+                info.bounds = of(node.alpha_node).and_then(|alpha| alpha.bounds);
+            }
+            Op::Mask => {
+                let alpha = of(node.alpha_node).and_then(|alpha| alpha.bounds);
+                let color = of(node.color_node);
+                info.bounds = match node.mask_op {
+                    Some(MaskOpType::KnockoutShadow) => color.and_then(|color| color.bounds),
+                    Some(MaskOpType::InnerShadow) => alpha,
+                    _ => intersect(alpha, color.and_then(|color| color.bounds)),
+                };
+                info.blends = color.is_some_and(|color| color.blends);
+                if matches!(node.mask_op, Some(MaskOpType::Glass) | Some(MaskOpType::Unknown(_))) {
+                    info.approximate = Some("glass");
+                }
+            }
+            Op::CustomEffect | Op::CustomEffectFill => {
+                info.custom = true;
+                info.approximate = Some("custom effect");
+                info.bounds = children_bounds();
+                if let (Some(target), Some(to)) = (ext.custom_effect_render_target_local_bounds, ext.node_to_canvas_space_transform.filter(|t| t.iter().all(|v| v.is_finite()))) {
+                    info.bounds = union(info.bounds, Some(rt::to_matrix(&to).map_rect(target.to_skia()).0));
+                }
+            }
+            Op::Glass => {
+                info.approximate = Some("glass");
+                info.bounds = children_bounds();
+            }
+            // A plane's drawn alone, so what blends in it reaches no
+            // further, and it's put down with its own blend mode
+            Op::SpatialPlane => {
+                info.bounds = children_bounds();
+                info.blends = blends(ext.spatial_plane_blend_mode);
+            }
+            Op::SpatialTransform | Op::SpatialComposition => {
+                let plan = self.plan(id);
+                info.bounds = plan.reach;
+                info.perspective |= !plan.affine;
+                // A composition's planes blend with each other and no further
+                info.blends = node.op != Op::SpatialComposition && below.iter().any(|info| info.blends);
+                info.seeps = !plan.affine && info.blends;
+            }
+            _ => {
+                info.bounds = children_bounds();
+                info.blends = below.iter().any(|info| info.blends);
+            }
+        }
+        // Blending that reaches past what's under this goes on past it
+        // where this blends too, and no further where it doesn't, as at a
+        // plane, which what's in it never blends past
+        let under = below.iter().any(|info| info.seeps);
+        let through = under && info.blends && node.op != Op::SpatialPlane;
+        info.alone = under && !through;
+        info.seeps |= through;
+        if let Some(bounds) = info.bounds {
+            if !(bounds.left.is_finite() && bounds.top.is_finite() && bounds.right.is_finite() && bounds.bottom.is_finite()) {
+                info.bounds = None;
+            }
+        }
+        self.info.write().unwrap().insert(id, info);
+        info
+    }
+
+    /// Skia's copy of `path`, made once
+    pub fn skia_path(&self, path: &Arc<rt::Path>) -> Path {
+        let key = Arc::as_ptr(path) as usize;
+        if let Some((_, skia)) = self.paths.lock().unwrap().get(&key) {
+            return skia.clone();
+        }
+        let skia = path.to_skia();
+        self.paths.lock().unwrap().insert(key, (Arc::downgrade(path), skia.clone()));
+        skia
+    }
+
+    /// The units to draw tiles from, bottom first
+    pub fn units(&self) -> Vec<TreeUnit> {
+        let mut out = Vec::new();
+        let last = std::mem::take(&mut *self.last_units.lock().unwrap());
+        let made = std::mem::take(&mut *self.made.lock().unwrap());
+        let mut regrouping = Regrouping { last: &last, broken: Default::default(), made, subtrees: IdMap::default(), hot: 0, owned: 0, keys: Vec::new(), shared: None };
+        if let Some(root) = self.root {
+            let mut places = self.hot_places.lock().unwrap();
+            // While an edit goes on, those split as it started stay so too,
+            // as coming together again redrew all they hold as changed
+            let going = places.values().any(|at| at.elapsed() < HOT_KEPT);
+            places.retain(|_, at| at.elapsed() < if going { HOT_KEPT_EDITING } else { HOT_KEPT });
+            self.expand(root, 0, &mut places, Matrix::default(), &mut Vec::new(), 0, None, &mut regrouping, &mut out);
+        }
+        *self.made.lock().unwrap() = Made { units: out.clone(), subtrees: regrouping.subtrees };
+        let broken = regrouping.broken;
+        let resplit = std::mem::take(&mut *self.resplit.lock().unwrap());
+        // In the room the keys before took, unless that's far more
+        let mut keys = last;
+        keys.clear();
+        if keys.capacity() / 4 > out.len() {
+            keys.shrink_to(out.len());
+        }
+        keys.reserve(out.len());
+        // The same drawn twice in the same place is two units, for either
+        // to go on its own: those after the first, told apart by how many
+        // came before them
+        let mut twice: IdMap<u64, usize> = IdMap::default();
+        for unit in &mut out {
+            let worked_out = unit.key;
+            unit.kept_part = resplit.contains(&(worked_out as u64));
+            if unit.regroups.is_some_and(|key| broken.contains(&key)) {
+                unit.regroups = None;
+            }
+            match keys.entry(worked_out as u64) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(unit.key);
+                }
+                std::collections::hash_map::Entry::Occupied(_) => {
+                    let count = twice.entry(worked_out as u64).or_insert(1);
+                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    (unit.key, *count).hash(&mut hasher);
+                    unit.key = hasher.finish() as usize;
+                    *count += 1;
+                }
+            }
+        }
+        if !twice.is_empty() {
+            keys.retain(|key, _| !twice.contains_key(key));
+        }
+        {
+            let mut places = self.last_places.lock().unwrap();
+            let Places { first, all } = &mut *places;
+            first.clear();
+            all.clear();
+            if all.capacity() / 4 > out.len() {
+                first.shrink_to(out.len());
+                all.shrink_to(out.len());
+            }
+            for unit in &out {
+                let next = first.insert(unit.place.id, all.len()).unwrap_or(usize::MAX);
+                all.push((unit.place.at, unit.place.clips.clone(), next));
+            }
+        }
+        *self.last_units.lock().unwrap() = keys;
+        out
+    }
+
+    /// What a unit of node `id` drawn with `at` inside `clips` is known by
+    fn key_of(&self, id: u32, at: &Matrix, clips: &[(u32, Matrix)]) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.content(id).hash(&mut hasher);
+        let mut values = [0.0f32; 9];
+        for m in std::iter::once(at).chain(clips.iter().map(|(_, m)| m)) {
+            m.get_9(&mut values);
+            for value in values {
+                value.to_bits().hash(&mut hasher);
+            }
+        }
+        for (fill, _) in clips {
+            self.content(*fill).hash(&mut hasher);
+        }
+        hasher.finish()
+    }
+
+    /// `place` is where `id` is in the tree, see `hot_places`. `owner` is
+    /// the key of the unit before that what it's in drew as, see
+    /// `TreeUnit::regroups`
+    #[allow(clippy::too_many_arguments)]
+    fn expand(
+        &self,
+        id: u32,
+        place: u64,
+        places: &mut IdMap<u64, std::time::Instant>,
+        at: Matrix,
+        clips: &mut Vec<(u32, Matrix)>,
+        depth: u8,
+        owner: Option<usize>,
+        regrouping: &mut Regrouping,
+        out: &mut Vec<TreeUnit>,
+    ) {
+        let Some(node) = self.forest.get(id) else {
+            return;
+        };
+        let info = self.info(id);
+        let hot = match self.hot.get(&id) {
+            Some(&since) => {
+                let latest = places.entry(place).or_insert(since);
+                *latest = (*latest).max(since);
+                true
+            }
+            None => places.contains_key(&place),
+        };
+        regrouping.hot += hot as usize;
+        regrouping.owned += owner.is_some() as usize;
+        let big = (info.count > SPLIT || info.points > SPLIT_POINTS || hot) && depth < 32;
+        if !big || hot || owner.is_some() {
+            return self.split(id, node, info, big, hot, place, places, at, clips, depth, owner, regrouping, out);
+        }
+        // Nothing in it hot or split by the units before, as it was, it
+        // makes what it made. A node changes under a new id, as do all
+        // those it's in, and what's made is forgotten where the tree's sent
+        // whole or a node's sent again under its id, see `apply` and `renew`
+        let content = self.content(id);
+        let same_clips = |was: &[(u32, [u32; 9], u64)]| was.len() == clips.len() && was.iter().zip(clips.iter()).all(|((fill, at, content), (now, m))| fill == now && *at == bits(m) && *content == self.content(*now));
+        if let Some(was) = regrouping.made.subtrees.remove(&place) {
+            if was.id == id && was.content == content && was.depth == depth && was.at == bits(&at) && same_clips(&was.clips) && !was.keys.iter().any(|key| regrouping.last.contains_key(key)) {
+                let start = out.len();
+                out.extend_from_slice(&regrouping.made.units[was.units.clone()]);
+                regrouping.keys.extend_from_slice(&was.keys);
+                regrouping.subtrees.insert(place, Subtree { units: start..out.len(), ..was });
+                return;
+            }
+        }
+        let (start, hot_before, owned_before, keys_before) = (out.len(), regrouping.hot, regrouping.owned, regrouping.keys.len());
+        self.split(id, node, info, big, hot, place, places, at, clips, depth, owner, regrouping, out);
+        if regrouping.hot == hot_before && regrouping.owned == owned_before {
+            let clips = clips.iter().map(|(fill, m)| (*fill, bits(m), self.content(*fill))).collect();
+            let keys = regrouping.keys[keys_before..].to_vec();
+            regrouping.subtrees.insert(place, Subtree { id, content, depth, at: bits(&at), clips, units: start..out.len(), keys });
+        }
+    }
+
+    /// `expand` of node `id`, `big` if it's split into its children's units
+    /// and `hot` if an edit in it goes on
+    #[allow(clippy::too_many_arguments)]
+    fn split(
+        &self,
+        id: u32,
+        node: &Arc<Node>,
+        info: Info,
+        big: bool,
+        hot: bool,
+        place: u64,
+        places: &mut IdMap<u64, std::time::Instant>,
+        at: Matrix,
+        clips: &mut Vec<(u32, Matrix)>,
+        depth: u8,
+        owner: Option<usize>,
+        regrouping: &mut Regrouping,
+        out: &mut Vec<TreeUnit>,
+    ) {
+        let inner = |index: u64| {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            (place, index).hash(&mut hasher);
+            hasher.finish()
+        };
+        // Split under a mask, what's in it is clipped piece by piece where
+        // Skia draws it, which shows where they meet along its edge, so only
+        // where there's no other way to keep a change from redrawing much
+        let many = info.count > SPLIT && depth < 32;
+        // Split now, a node that a unit the units made last was of, drawn
+        // the same where it was, is split into what draws all it drew. Not
+        // inside clips, which Skia draws around each unit
+        let split_owner = |clips: &[(u32, Matrix)], regrouping: &mut Regrouping| match owner {
+            Some(owner) => Some(owner),
+            None if !clips.is_empty() || info.blends || info.custom => None,
+            None => {
+                let key = self.key_of(id, &at, clips);
+                regrouping.keys.push(key);
+                let owner = regrouping.last.get(&key).copied();
+                regrouping.owned += owner.is_some() as usize;
+                owner
+            }
+        };
+        match node.op {
+            Op::OcclusionScope | Op::Metadata | Op::CompositeTileGrid if big => {
+                if let Some(child) = node.child {
+                    let owner = split_owner(clips.as_slice(), regrouping);
+                    // It draws its children too, which it isn't split into
+                    if let Some(owner) = owner.filter(|_| !node.children.is_empty()) {
+                        regrouping.broken.insert(owner);
+                    }
+                    return self.expand(child, inner(u64::MAX), places, at, clips, depth + 1, owner, regrouping, out);
+                }
+            }
+            // A plane in flat content is that content, drawn alone only
+            // where something in it blends
+            Op::SpatialPlane if big && !info.blends && node.ext().spatial_plane_content_id.is_some_and(|content| !self.info(content).blends) => {
+                if let Some(content) = node.ext().spatial_plane_content_id {
+                    let owner = split_owner(clips.as_slice(), regrouping);
+                    return self.expand(content, inner(u64::MAX), places, at, clips, depth + 1, owner, regrouping, out);
+                }
+            }
+            Op::Group if big => {
+                let owner = split_owner(clips.as_slice(), regrouping);
+                for (index, &child) in node.children.iter().enumerate() {
+                    self.expand(child, inner(index as u64), places, at, clips, depth + 1, owner, regrouping, out);
+                }
+                return;
+            }
+            Op::StaticTransformBinding if big => {
+                if let (Some(child), Some(t)) = (node.child, node.transform) {
+                    let owner = split_owner(clips.as_slice(), regrouping);
+                    return self.expand(child, inner(u64::MAX), places, Matrix::concat(&at, &rt::to_matrix(&t)), clips, depth + 1, owner, regrouping, out);
+                }
+            }
+            // Or while an edit in it goes on, as the view draws what's in
+            // the same clips as one (see `vello::Fragment::cuts`)
+            Op::Mask if (many || hot) && depth < 32 && matches!(node.mask_op, None | Some(MaskOpType::Normal)) => {
+                if let (Some(color), Some((fill, to))) = (node.color_node, node.alpha_node.and_then(|alpha| self.clip_of(alpha))) {
+                    // Clipped piece by piece, it's drawn a little otherwise
+                    if let Some(owner) = owner {
+                        regrouping.broken.insert(owner);
+                    }
+                    clips.push((fill, Matrix::concat(&at, &to)));
+                    regrouping.shared = None;
+                    self.expand(color, inner(u64::MAX - 1), places, at, clips, depth + 1, None, regrouping, out);
+                    clips.pop();
+                    regrouping.shared = None;
+                    return;
+                }
+            }
+            _ => {}
+        }
+        let Some(bounds) = info.bounds.map(|bounds| at.map_rect(bounds).0) else {
+            return;
+        };
+        let mut bounds = bounds;
+        // A clip's place has its fill's own matrix in it already, which
+        // the fill's bounds are in too
+        for (fill, to) in clips.iter() {
+            let own = self.forest.get(*fill).and_then(|fill| fill.transform).map_or(Matrix::default(), |own| rt::to_matrix(&own));
+            let Some(clip) = own.invert().zip(self.info(*fill).bounds).map(|(back, clip)| Matrix::concat(to, &back).map_rect(clip).0) else {
+                return;
+            };
+            if !bounds.intersect(clip) {
+                return;
+            }
+        }
+        let shared = regrouping.shared.get_or_insert_with(|| clips.as_slice().into()).clone();
+        out.push(TreeUnit {
+            key: self.key_of(id, &at, clips) as usize,
+            place: Place { id, at, clips: shared },
+            bounds,
+            blends: info.blends,
+            custom: info.custom,
+            regroups: owner,
+            kept_part: false,
+            content: self.content(id),
+        });
+    }
+
+    /// What unit `place` draws, with the matrices it's drawn with apart, so
+    /// it can be told it draws the same as one before but for where floats
+    /// round, though Figma sent it again in another space, as it does
+    /// what's in a group whose bounds an edit moves
+    pub fn look(&self, place: &Place) -> Look {
+        let six = |m: &Matrix| {
+            let mut values = [0.0f32; 9];
+            m.get_9(&mut values);
+            [values[0], values[1], values[2], values[3], values[4], values[5]]
+        };
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let mut at = Vec::new();
+        for (fill, m) in place.clips.iter() {
+            self.content(*fill).hash(&mut hasher);
+            at.push(six(m));
+        }
+        let mut stack = vec![(place.id, place.at, 0u8)];
+        while let Some((id, m, depth)) = stack.pop() {
+            let Some(node) = self.forest.get(id).filter(|_| depth < DEPTH) else {
+                u64::MAX.hash(&mut hasher);
+                continue;
+            };
+            self.owns.get(&id).map_or(0, |own| own.1).hash(&mut hasher);
+            let parts = node.children.len() + node.child.iter().len() + node.alpha_node.iter().len() + node.color_node.iter().len();
+            for id in node.refs().skip(parts) {
+                self.content(id).hash(&mut hasher);
+            }
+            // A transform draws nothing itself, but what's in it by its
+            // matrix, any other node by its own and what's in it not
+            let inner = match node.transform {
+                Some(t) if node.op == Op::StaticTransformBinding => Matrix::concat(&m, &rt::to_matrix(&t)),
+                Some(t) => {
+                    at.push(six(&Matrix::concat(&m, &rt::to_matrix(&t))));
+                    if parts > 0 {
+                        at.push(six(&m));
+                    }
+                    m
+                }
+                // Where what's in it is drawn says where it is, but not
+                // its scale, which its effects go by
+                None if parts > 0 => {
+                    let [a, b, _, c, d, _] = six(&m);
+                    at.push([a, b, 0.0, c, d, 0.0]);
+                    m
+                }
+                // A 3D transform no perspective turns moves what's in it
+                // by where it is across, see `own_hash`
+                None if node.op == Op::SpatialTransform => {
+                    let across = match node.ext().spatial_transform.as_slice() {
+                        &[.., x, _, _, _, y, _, _, _, _, 0.0, 0.0, 0.0, 1.0] => (x, y),
+                        _ => (0.0, 0.0),
+                    };
+                    at.push(six(&Matrix::concat(&m, &Matrix::translate(across))));
+                    m
+                }
+                None => {
+                    at.push(six(&m));
+                    m
+                }
+            };
+            stack.extend(Self::parts(node).rev().map(|id| (id, inner, depth + 1)));
+        }
+        Look { what: hasher.finish(), at, clips: place.clips.len() }
+    }
+
+    /// When node `id` is no more than an opaque shape, the fill node it is
+    /// and where that's drawn, for a mask of it to be a clip instead
+    pub(super) fn clip_of(&self, id: u32) -> Option<(u32, Matrix)> {
+        let mut at = Matrix::default();
+        let mut id = id;
+        for _ in 0..8 {
+            let node = self.forest.get(id)?;
+            match node.op {
+                Op::StaticTransformBinding => {
+                    at = Matrix::concat(&at, &rt::to_matrix(&node.transform?));
+                    id = node.child?;
+                }
+                Op::Group if node.children.len() == 1 => id = node.children[0],
+                Op::OcclusionScope => id = node.child?,
+                Op::Fill => {
+                    let geometry = node.geometry.as_ref()?;
+                    geometry.path.as_ref()?;
+                    let opaque = !geometry.paints.is_empty()
+                        && geometry.paints.iter().all(|paint| {
+                            paint.kind == Some(PaintType::Solid)
+                                && !blends(paint.blend_mode)
+                                && paint.opacity.unwrap_or(1.0) >= 0.999
+                                && paint.color.is_some_and(|color| color.a >= 0.999)
+                        });
+                    return opaque.then(|| (id, Matrix::concat(&at, &rt::to_matrix(&node.transform.unwrap_or(rt::IDENTITY)))));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Custom effect node `id`'s effects, when they're of a kind that runs
+    pub fn custom_effect(&self, id: u32) -> Option<CustomEffect> {
+        let node = self.forest.get(id)?;
+        if node.op != Op::CustomEffect {
+            return None;
+        }
+        let ext = node.ext();
+        // One run of effects over the node is all that's taken
+        let [texture] = ext.custom_effect_textures.as_slice() else {
+            return None;
+        };
+        let chain = effect_chain(texture)?;
+        let area = ext.custom_effect_render_target_local_bounds?.to_skia();
+        if chain.is_empty() || !area.is_finite() || area.is_empty() {
+            return None;
+        }
+        let guid = texture.node_guid.unwrap_or_default();
+        let child = node.child?;
+        let node_id = format!("{}:{}", guid.session_id, guid.local_id);
+        Some(CustomEffect {
+            key: format!("{}t{id}.{}", draw::EFFECT, self.content(id)),
+            stand_in: super::render::stand_in(&node_id, self.content(child)),
+            last_drawn: super::render::last_drawn(&node_id, area),
+            node: node_id,
+            chain,
+            area,
+            to: Drawer::effect_space(node),
+            child: Some(child),
+        })
+    }
+
+    /// Node `id`'s shader fill `index`, counted as `custom_fills` does, as
+    /// the effect host runs it: over the node's box in its own space, on
+    /// nothing, as what it draws doesn't depend on what's under it
+    pub fn custom_fill(&self, id: u32, index: usize) -> Option<CustomEffect> {
+        let node = self.forest.get(id)?;
+        let texture = custom_fills(node).nth(index)?.custom_effect_texture.as_ref()?;
+        let chain = effect_chain(texture)?;
+        let [w, h] = node.paint_size?;
+        let area = Rect::from_wh(w, h);
+        if chain.is_empty() || !area.is_finite() || area.is_empty() {
+            return None;
+        }
+        // Each fill of a node runs on its own
+        let node_id = match texture.node_guid {
+            Some(guid) => format!("{}:{}f{index}", guid.session_id, guid.local_id),
+            None => format!("t{id}f{index}"),
+        };
+        let content = self.content(id);
+        Some(CustomEffect {
+            key: format!("{}t{id}.{content}.{index}", draw::EFFECT),
+            stand_in: super::render::stand_in(&node_id, content),
+            last_drawn: super::render::last_drawn(&node_id, area),
+            node: node_id,
+            chain,
+            area,
+            to: Matrix::default(),
+            child: None,
+        })
+    }
+
+    /// Custom effect node `id`'s effects, or with `fill`, its shader fill
+    pub fn effect(&self, id: u32, fill: Option<usize>) -> Option<CustomEffect> {
+        match fill {
+            Some(index) => self.custom_fill(id, index),
+            None => self.custom_effect(id),
+        }
+    }
+
+    /// The outline of fill node `id`, in its own space
+    pub(super) fn outline(&self, id: u32) -> Option<Path> {
+        let node = self.forest.get(id)?;
+        node.geometry.as_ref()?.path.as_ref().map(|path| self.skia_path(path))
+    }
+
+    /// Ids of nodes under the absolute `point`, from the top-level one down
+    pub fn hit(&self, point: (f32, f32)) -> Vec<String> {
+        let mut out = Vec::new();
+        let Some(root) = self.root else {
+            return out;
+        };
+        let mut id = root;
+        let mut at = Matrix::default();
+        for _ in 0..64 {
+            let Some(node) = self.forest.get(id) else { break };
+            let inside = |child: u32, at: &Matrix| {
+                self.info(child).bounds.is_some_and(|bounds| {
+                    let bounds = at.map_rect(bounds).0;
+                    point.0 >= bounds.left && point.0 <= bounds.right && point.1 >= bounds.top && point.1 <= bounds.bottom
+                })
+            };
+            let next = match node.op {
+                Op::Group => node.children.iter().rev().copied().find(|&child| inside(child, &at)),
+                Op::StaticTransformBinding => {
+                    at = Matrix::concat(&at, &rt::to_matrix(&node.transform.unwrap_or(rt::IDENTITY)));
+                    node.child
+                }
+                Op::Mask => node.color_node,
+                _ => node.child,
+            };
+            out.push(format!("{id} {:?}", node.op));
+            match next {
+                Some(next) => id = next,
+                None => break,
+            }
+        }
+        out
+    }
+
+    /// What Figma clears its canvas to, if opaque, whether the page shows a
+    /// checkerboard, and whether that's the dark one
+    pub fn background(&self) -> Option<(Option<Color4f>, bool, bool)> {
+        let header = self.header.as_ref()?;
+        let [r, g, b, a] = header.bg;
+        let opaque = (a >= 0.999).then(|| Color4f::new(r, g, b, 1.0));
+        Some((opaque, opaque.is_none() && header.checker != 0, header.checker == 3))
+    }
+}
+
+fn finite(value: Option<f32>) -> f32 {
+    value.filter(|value| value.is_finite()).unwrap_or(0.0).max(0.0)
+}
+
+pub(super) fn pass_through(mode: Option<rt::BlendMode>) -> bool {
+    matches!(mode, None | Some(rt::BlendMode::None) | Some(rt::BlendMode::PassThrough))
+}
+
+/// A blend mode that reaches what's drawn before
+pub(super) fn blends(mode: Option<rt::BlendMode>) -> bool {
+    !matches!(mode, None | Some(rt::BlendMode::None) | Some(rt::BlendMode::PassThrough) | Some(rt::BlendMode::Normal))
+}
+
+/// The blend mode's name as the plugin API gives it, for draw.rs
+fn blend_name(mode: rt::BlendMode) -> Option<&'static str> {
+    use rt::BlendMode::*;
+    Some(match mode {
+        None | PassThrough | Normal => return Option::None,
+        Darken => "DARKEN",
+        Multiply => "MULTIPLY",
+        LinearBurn => "LINEAR_BURN",
+        ColorBurn => "COLOR_BURN",
+        Lighten => "LIGHTEN",
+        Screen => "SCREEN",
+        LinearDodge => "LINEAR_DODGE",
+        ColorDodge => "COLOR_DODGE",
+        Overlay => "OVERLAY",
+        SoftLight => "SOFT_LIGHT",
+        HardLight => "HARD_LIGHT",
+        Difference => "DIFFERENCE",
+        Exclusion => "EXCLUSION",
+        Hue => "HUE",
+        Saturation => "SATURATION",
+        Color => "COLOR",
+        Luminosity => "LUMINOSITY",
+        Unknown(_) => return Option::None,
+    })
+}
+
+pub(super) fn rgba(color: rt::Color) -> Rgba {
+    Rgba { r: color.r, g: color.g, b: color.b, a: color.a }
+}
+
+/// Draws the tree onto a canvas whose matrix maps absolute coordinates to
+/// pixels, `px` of them a unit
+pub struct Drawer<'a> {
+    pub tree: &'a Tree,
+    pub images: &'a HashMap<String, Img>,
+    pub kit: &'a Kit,
+    pub canvas: &'a Canvas,
+    pub px: f32,
+    pub counts: Counts,
+    pub missing_images: Vec<(String, f64)>,
+    pub sharper_images: Vec<(String, f64)>,
+    pub used_images: Vec<(String, f64)>,
+    pub approximate_reason: Option<String>,
+    pub aa: bool,
+    pub draft: bool,
+    pub tint: bool,
+    /// Draws what casts a silhouette: every paint solid wherever it's at
+    /// all, an image's texels before they're smoothed, as Figma casts
+    /// shadows
+    cast: bool,
+    /// The color a silhouette's drawn in, rather than in a layer of it
+    shade: Option<skia_safe::ColorFilter>,
+    depth: u8,
+    patterns: u8,
+    /// Where what's drawn can show, in device pixels: inside the masks
+    /// it's in, so what's masked away isn't drawn at all
+    within: Option<Rect>,
+    /// What tells which way a plane faces, see `spatial::faces_away`
+    pub(super) facing: spatial::M4,
+    /// In a plane drawn with a perspective, what takes the canvas's matrix
+    /// to one without that's nearest it, see `ctm`
+    lens: Option<Matrix>,
+}
+
+impl<'a> Drawer<'a> {
+    pub fn new(tree: &'a Tree, images: &'a HashMap<String, Img>, kit: &'a Kit, canvas: &'a Canvas, px: f32) -> Self {
+        Drawer {
+            tree,
+            images,
+            kit,
+            canvas,
+            px,
+            counts: Counts::default(),
+            missing_images: Vec::new(),
+            sharper_images: Vec::new(),
+            used_images: Vec::new(),
+            approximate_reason: None,
+            aa: true,
+            draft: false,
+            tint: false,
+            cast: false,
+            shade: None,
+            depth: 0,
+            patterns: 0,
+            within: None,
+            facing: spatial::IDENTITY,
+            lens: None,
+        }
+    }
+
+    /// The canvas's matrix, for what goes by how big it draws: with a
+    /// perspective that's different everywhere, so it's as big as about
+    /// the nearest of the plane that shows
+    fn ctm(&self) -> Matrix {
+        let m = self.canvas.local_to_device_as_3x3();
+        match &self.lens {
+            Some(lens) => {
+                let mut values = [0.0f32; 9];
+                Matrix::concat(lens, &m).get_9(&mut values);
+                let w = if values[8].is_finite() && values[8].abs() > 1e-12 { values[8] } else { 1.0 };
+                Matrix::new_all(values[0] / w, values[1] / w, values[2] / w, values[3] / w, values[4] / w, values[5] / w, 0.0, 0.0, 1.0)
+            }
+            None => m,
+        }
+    }
+
+    /// Unit `place`: its node inside its clips
+    pub fn place(&mut self, place: &Place) {
+        self.canvas.save();
+        for (fill, at) in place.clips.iter() {
+            if let Some(outline) = self.tree.outline(*fill) {
+                self.canvas.clip_path(&self.volatile(outline.with_transform(at)), ClipOp::Intersect, self.aa);
+                super::emit::clip(self.canvas);
+            }
+        }
+        self.canvas.concat(&place.at);
+        self.draw(place.id);
+        self.canvas.restore();
+    }
+
+    fn flat(&self, bounds: Rect) -> bool {
+        bounds.width().max(bounds.height()) * self.device_scale() < small(1)
+    }
+
+    fn device_scale(&self) -> f32 {
+        let m = self.ctm();
+        m.scale_x().hypot(m.skew_y()).max(m.skew_x().hypot(m.scale_y())) * self.px
+    }
+
+    fn volatile(&self, mut path: Path) -> Path {
+        if !self.aa {
+            path.set_is_volatile(true);
+        }
+        path
+    }
+
+    fn approximate(&mut self, reason: &str) {
+        self.counts.approximate += 1;
+        if self.approximate_reason.is_none() {
+            self.approximate_reason = Some(reason.to_string());
+        }
+    }
+
+    pub fn draw(&mut self, id: u32) {
+        if self.depth >= DEPTH {
+            return;
+        }
+        let Some(node) = self.tree.node(id).cloned() else {
+            return;
+        };
+        let info = self.tree.info(id);
+        let Some(bounds) = info.bounds else {
+            return;
+        };
+        let device = self.device_scale();
+        if bounds.width().max(bounds.height()) * device < if self.draft { 2.0 } else { small(0).max(0.5) } {
+            self.counts.skipped += 1;
+            return;
+        }
+        let within = self.within;
+        if let Some(inside) = within {
+            let m = self.canvas.local_to_device_as_3x3();
+            if !Rect::intersects2(&m.map_rect(bounds).0, &inside) {
+                self.counts.skipped += 1;
+                return;
+            }
+            // What moves or repeats what's in it shows it outside where it
+            // is, and a blur shows what's just outside where it shows
+            if node.op == Op::Blur {
+                let radius = finite(node.radius).max(finite(node.ext().start_radius));
+                let scale = m.scale_x().hypot(m.skew_y()).max(m.skew_x().hypot(m.scale_y()));
+                let spread = 2.0 * radius * scale + 2.0;
+                self.within = Some(inside.with_outset((spread, spread)));
+            } else if !keeps_place(node.op) {
+                self.within = None;
+            }
+        }
+        self.depth += 1;
+        self.op(&node, bounds);
+        self.depth -= 1;
+        self.within = within;
+    }
+
+    fn op(&mut self, node: &Node, bounds: Rect) {
+        let ext = node.ext();
+        match node.op {
+            Op::Group => {
+                for &child in &node.children {
+                    self.draw(child);
+                }
+            }
+            Op::StaticTransformBinding => {
+                let Some(child) = node.child else { return };
+                self.canvas.save();
+                self.canvas.concat(&rt::to_matrix(&node.transform.unwrap_or(rt::IDENTITY)));
+                self.draw(child);
+                self.canvas.restore();
+            }
+            Op::Fill => {
+                self.counts.native += 1;
+                let Some(geometry) = &node.geometry else { return };
+                let Some(path) = &geometry.path else { return };
+                let path = self.tree.skia_path(path);
+                self.canvas.save();
+                self.canvas.concat(&rt::to_matrix(&node.transform.unwrap_or(rt::IDENTITY)));
+                for paint in &geometry.paints {
+                    self.paint(node, paint, &path);
+                }
+                self.canvas.restore();
+            }
+            Op::FillStroke | Op::ScatterBrushFill | Op::ScatterBrushFillStroke => {
+                self.counts.native += 1;
+                let instances: Vec<Matrix> =
+                    if ext.instance_transforms.is_empty() { vec![Matrix::default()] } else { ext.instance_transforms.iter().map(rt::to_matrix).collect() };
+                for instance in instances {
+                    self.canvas.save();
+                    self.canvas.concat(&rt::to_matrix(&node.transform.unwrap_or(rt::IDENTITY)));
+                    self.canvas.concat(&instance);
+                    self.fill_stroke(node);
+                    self.canvas.restore();
+                }
+            }
+            Op::FillGlyphs => {
+                self.counts.native += 1;
+                let Some(glyphs) = &ext.painted_glyph_geometry else { return };
+                let mut outline = skia_safe::PathBuilder::new();
+                for glyph in &glyphs.glyphs {
+                    let Some(path) = &glyph.path else { continue };
+                    let [x, y] = glyph.position.unwrap_or([0.0, 0.0]);
+                    let size = glyph.font_size.unwrap_or(1.0);
+                    let mut m = Matrix::translate((x, y));
+                    m.pre_scale((size, -size), None);
+                    m.pre_rotate(glyph.rotation.unwrap_or(0.0).to_degrees(), None);
+                    outline.add_path(&self.tree.skia_path(path).with_transform(&m), None);
+                }
+                let outline = outline.detach();
+                self.canvas.save();
+                self.canvas.concat(&rt::to_matrix(&node.transform.unwrap_or(rt::IDENTITY)));
+                for paint in &glyphs.paints {
+                    self.paint(node, paint, &outline);
+                }
+                self.canvas.restore();
+            }
+            Op::Blend => {
+                let Some(child) = node.child else { return };
+                let opacity = node.opacity.unwrap_or(1.0).clamp(0.0, 1.0);
+                if self.cast {
+                    // A silhouette is solid however see-through what casts it
+                    self.draw(child);
+                    return;
+                }
+                if opacity <= 0.0 {
+                    return;
+                }
+                let isolate = !pass_through(node.blend_mode) || self.tree.info(child).blends;
+                if (opacity >= 0.999 && !blends(node.blend_mode) && !isolate) || skip(2) || self.flat(bounds) {
+                    self.draw(child);
+                    return;
+                }
+                count(2, 1);
+                let mut paint = Paint::default();
+                paint.set_alpha_f(opacity);
+                self.set_blend(&mut paint, node.blend_mode);
+                self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds).paint(&paint));
+                super::emit::layer(self.canvas, Some(&bounds));
+                self.draw(child);
+                self.canvas.restore();
+            }
+            Op::Blur => {
+                let Some(child) = node.child else { return };
+                if ext.blur_op_type == Some(rt::BlurOpType::Progressive) {
+                    return self.progressive(node, child, bounds);
+                }
+                let sigma = draw::tent_sigma(finite(node.radius) as f64);
+                if sigma <= 0.0 || skip(4) || self.flat(bounds) {
+                    return self.draw(child);
+                }
+                count(3, 1);
+                let device = self.device_scale();
+                let filter = match ext.clamp {
+                    // Figma blurs only what's inside, each pixel the
+                    // weighted mean of the part of the kernel inside it: the
+                    // blur of what's inside over the blur of the area itself
+                    Some(clamp) => {
+                        let area = clamp.to_skia();
+                        let inside = draw::wide_blur(sigma, device, image_filters::crop(area, TileMode::Decal, None), None);
+                        let weight = draw::wide_blur_box(area, sigma, device);
+                        self.kit.divide.clone().and_then(|divide| image_filters::blend(divide, weight, inside, None))
+                    }
+                    None => draw::wide_blur(sigma, device, None, None),
+                };
+                let mut paint = Paint::default();
+                paint.set_image_filter(filter);
+                self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds).paint(&paint));
+                super::emit::layer(self.canvas, Some(&bounds));
+                self.draw(child);
+                self.canvas.restore();
+            }
+            Op::HardMaskWithColor => {
+                let Some(alpha) = node.alpha_node else { return };
+                if skip(8) || self.flat(bounds) {
+                    return;
+                }
+                let color = node.color.unwrap_or_default();
+                let shade = color_filters::blend(draw::color(rgba(color), 1.0).to_color(), BlendMode::SrcIn);
+                // A silhouette drawn at once comes out the same colored as
+                // it's drawn, as a text's shadow is, without a layer each
+                if !self.cast && self.single_draw(alpha) {
+                    let was = std::mem::replace(&mut self.shade, shade);
+                    self.cast_with(alpha);
+                    self.shade = was;
+                    return;
+                }
+                let mut paint = Paint::default();
+                if !self.cast {
+                    paint.set_color_filter(shade);
+                }
+                count(4, 1);
+                self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds).paint(&paint));
+                super::emit::layer(self.canvas, Some(&bounds));
+                self.cast_with(alpha);
+                self.canvas.restore();
+            }
+            Op::Mask if skip(1) || self.flat(bounds) => {
+                if let Some(color) = node.color_node {
+                    self.draw(color);
+                }
+            }
+            Op::Mask => self.mask(node, bounds),
+            Op::Noise => {
+                let Some(child) = node.child else { return };
+                self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds));
+                super::emit::layer(self.canvas, Some(&bounds));
+                self.draw(child);
+                if !self.cast {
+                    self.noise(node, bounds);
+                }
+                self.canvas.restore();
+            }
+            Op::Grain => {
+                let Some(child) = node.child else { return };
+                let filter = if self.cast { None } else { self.grain(node) };
+                let mut paint = Paint::default();
+                paint.set_image_filter(filter);
+                self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds).paint(&paint));
+                super::emit::layer(self.canvas, Some(&bounds));
+                self.draw(child);
+                self.canvas.restore();
+            }
+            Op::CustomEffect if !self.cast && self.custom_effect(node.id) => {}
+            Op::CustomEffect | Op::CustomEffectFill | Op::Glass => {
+                // Drawn without the effect until it's run, or where it can't
+                // be, as Figma would if it couldn't run it
+                self.approximate(if node.op == Op::Glass { "glass" } else { "custom effect" });
+                for child in node.child.into_iter().chain(node.children.iter().copied()) {
+                    self.draw(child);
+                }
+            }
+            // A plane in flat content is that content, and where facing's
+            // told from if it says so
+            Op::SpatialPlane => {
+                let Some(content) = ext.spatial_plane_content_id else { return };
+                let was = self.facing;
+                if ext.spatial_plane_resets_facing {
+                    self.facing = spatial::IDENTITY;
+                }
+                self.plane(content, ext.spatial_plane_blend_mode);
+                self.facing = was;
+            }
+            Op::SpatialTransform | Op::SpatialComposition => self.spatial(node.id),
+            Op::Metadata if spatial::hides_back(node) && spatial::faces_away(&self.facing) => {}
+            _ => {
+                for child in node.child.into_iter().chain(node.children.iter().copied()) {
+                    self.draw(child);
+                }
+            }
+        }
+    }
+
+    /// A plane's `content`, alone where something in it blends, so that
+    /// reaches no further than the plane, which is put down with `blend`
+    fn plane(&mut self, content: u32, blend: Option<rt::BlendMode>) {
+        let info = self.tree.info(content);
+        let Some(bounds) = info.bounds else { return };
+        if self.cast || !(info.blends || blends(blend)) || skip(2) || self.flat(bounds) {
+            return self.draw(content);
+        }
+        count(2, 1);
+        let mut paint = Paint::default();
+        self.set_blend(&mut paint, blend);
+        self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds).paint(&paint));
+        super::emit::layer(self.canvas, Some(&bounds));
+        self.draw(content);
+        self.canvas.restore();
+    }
+
+    /// 3D node `id`, reached from flat content: its planes back to front,
+    /// each its content drawn through the plane's matrix, inside the lines
+    /// other planes cut it along
+    fn spatial(&mut self, id: u32) {
+        let plan = self.tree.plan(id);
+        let (facing, lens, within) = (self.facing, self.lens, self.within);
+        let apart = plan.reach.filter(|_| plan.apart && !self.cast && !skip(2));
+        if let Some(reach) = apart {
+            count(2, 1);
+            self.canvas.save_layer(&SaveLayerRec::default().bounds(&reach));
+            super::emit::layer(self.canvas, Some(&reach));
+        }
+        self.canvas.save();
+        self.canvas.translate(plan.origin);
+        for layer in &plan.layers {
+            self.canvas.save();
+            let mut seen = None;
+            if !layer.affine {
+                // How big it's drawn goes by what of it could show here, and
+                // it isn't drawn where none could. That's with room, as
+                // where a plane nears the eye a matrix places it coarsely
+                let m = Matrix::concat(&self.canvas.local_to_device_as_3x3(), &layer.to);
+                let near = self.canvas.device_clip_bounds().and_then(|clip| {
+                    let room = 2.0 + 0.5 * clip.width().max(clip.height()) as f32;
+                    spatial::lens(&m, &layer.outline, Rect::from(clip).with_outset((room, room)), SHARPEST / self.px)
+                });
+                let Some(near) = near else {
+                    self.canvas.restore();
+                    continue;
+                };
+                seen = m.invert().map(|back| Matrix::concat(&near, &back));
+            }
+            if !layer.cuts.is_empty() {
+                // A pixel in units, and what could show of it with room
+                // for its smoothed edges
+                let pixel = 1.0 / self.device_scale().max(1e-6);
+                let Some(points) = spatial::cut(layer.bounds.with_outset((2.0 * pixel, 2.0 * pixel)), &layer.cuts, pixel as f64) else {
+                    self.canvas.restore();
+                    continue;
+                };
+                let points: Vec<skia_safe::Point> = points.into_iter().map(skia_safe::Point::from).collect();
+                self.canvas.clip_path(&self.volatile(Path::polygon(&points, true, None, None)), ClipOp::Intersect, self.aa);
+                super::emit::clip(self.canvas);
+            }
+            self.canvas.concat(&layer.to);
+            if !layer.affine {
+                self.lens = seen;
+                self.within = None;
+            }
+            self.facing = layer.facing;
+            self.plane(layer.content, layer.blend);
+            (self.facing, self.lens, self.within) = (facing, lens, within);
+            self.canvas.restore();
+        }
+        self.canvas.restore();
+        if apart.is_some() {
+            self.canvas.restore();
+        }
+    }
+
+    /// Draws custom effect node `id` as its effects drew it, run by the
+    /// effect host on the node's content, if that's here. As on Figma's
+    /// canvas, they run once, at a pixel a unit whatever the zoom, and what
+    /// they draw covers the box they ran over
+    fn custom_effect(&mut self, id: u32) -> bool {
+        let Some(effect) = self.tree.custom_effect(id) else {
+            return false;
+        };
+        self.canvas.save();
+        self.canvas.concat(&effect.to);
+        let drawn = self.effect_drawn(&effect).is_some_and(|(shader, at)| {
+            let mut paint = Paint::default();
+            paint.set_shader(shader);
+            self.canvas.draw_rect(at, &paint);
+            super::emit::fill_rect(self.canvas, &at, Color4f::new(0.5, 0.5, 0.5, 1.0));
+            true
+        });
+        self.canvas.restore();
+        if drawn {
+            self.counts.native += 1;
+        }
+        drawn
+    }
+
+    /// What `effect` drew, as a shader over the box it covers in the space
+    /// drawn in now, or till it's run again, what it drew before. Asks for
+    /// it to run where it hasn't, or for a sharper copy
+    fn effect_drawn(&mut self, effect: &CustomEffect) -> Option<(skia_safe::Shader, Rect)> {
+        let shown = (effect.area.width().max(effect.area.height()) * self.device_scale() * 1.42) as f64;
+        // Till its effects have run, what they drew for it before Figma sent
+        // it again as another node, if they did
+        let own = self.images.get(&effect.key);
+        let stand_in_key = if own.is_none() && !self.images.contains_key(&effect.stand_in) { effect.last_drawn.clone() } else { effect.stand_in.clone() };
+        let stand_in = if own.is_none() { self.images.get(&stand_in_key) } else { None };
+        if stand_in.is_some() {
+            self.missing_images.push((effect.key.clone(), shown));
+            self.used_images.push((stand_in_key, shown));
+        }
+        let Some(img) = own.or(stand_in) else {
+            self.missing_images.push((effect.key.clone(), shown));
+            return None;
+        };
+        // Kept about as big as it shows, in steps of halves of what the
+        // effects drew, as the effects thread sizes it
+        let (fw, fh) = img.original;
+        let longest = fw.max(fh);
+        let fits = longest >> super::run::halvings(longest, longest as f64 * shown * 1.25 / fw.max(1) as f64);
+        if stand_in.is_some() {
+        } else if img.stale {
+            self.missing_images.push((effect.key.clone(), shown));
+        } else {
+            self.used_images.push((effect.key.clone(), shown));
+            if (img.image.width().max(img.image.height()) as u32) < fits {
+                self.sharper_images.push((effect.key.clone(), shown));
+            }
+        }
+        let area = img.area?;
+        let at = Rect::from_xywh(effect.area.left, effect.area.top, area.width(), area.height());
+        let ctm = self.ctm();
+        Some((draw::effect_shader(self.kit, &img.image, at, &ctm, self.px, self.aa)?, at))
+    }
+
+    /// Shader fill `paint` of `node` as the effect host drew it
+    fn custom_fill(&mut self, node: &Node, paint: &rt::Paint) -> Option<skia_safe::Shader> {
+        let index = custom_fills(node).position(|fill| std::ptr::eq(&**fill, paint))?;
+        let effect = self.tree.custom_fill(node.id, index)?;
+        self.effect_drawn(&effect).map(|(shader, _)| shader)
+    }
+
+    /// Draws `id` as what casts a silhouette
+    /// Node `id` is one shape with one paint, drawn in one go
+    fn single_draw(&self, id: u32) -> bool {
+        single_draw(self.tree, id)
+    }
+
+    /// Draws what casts a silhouette, in `shade` if there's one
+    pub(super) fn casting(&mut self, shade: Option<Color4f>) {
+        self.cast = true;
+        self.shade = shade.and_then(|shade| color_filters::blend(shade.to_color(), BlendMode::SrcIn));
+    }
+
+    fn cast_with(&mut self, id: u32) {
+        let was = std::mem::replace(&mut self.cast, true);
+        self.draw(id);
+        self.cast = was;
+    }
+
+    fn fill_stroke(&mut self, node: &Node) {
+        for geometry in &node.fill_geometries {
+            let Some(path) = &geometry.path else { continue };
+            let path = self.tree.skia_path(path);
+            for paint in &geometry.paints {
+                self.paint(node, paint, &path);
+            }
+        }
+        if node.stroke_geometries.iter().all(|g| g.paints.is_empty()) {
+            return;
+        }
+        let outlines: Vec<Path> = node.fill_geometries.iter().filter_map(|g| g.path.as_ref()).map(|path| self.tree.skia_path(path)).collect();
+        let outline = match outlines.as_slice() {
+            [] => None,
+            [one] => Some(one.clone()),
+            [first, rest @ ..] => Some(rest.iter().fold(first.clone(), |all, path| all.op(path, skia_safe::PathOp::Union).unwrap_or(all))),
+        };
+        self.canvas.save();
+        match (node.stroke_mode, outline) {
+            (Some(rt::StrokeMask::Inside), Some(outline)) => {
+                self.canvas.clip_path(&self.volatile(outline), ClipOp::Intersect, self.aa);
+                super::emit::clip(self.canvas);
+            }
+            (Some(rt::StrokeMask::Outside), Some(outline)) => {
+                self.canvas.clip_path(&self.volatile(outline), ClipOp::Difference, self.aa);
+                super::emit::clip(self.canvas);
+            }
+            _ => {}
+        }
+        for geometry in &node.stroke_geometries {
+            let Some(path) = &geometry.path else { continue };
+            let path = self.tree.skia_path(path);
+            for paint in &geometry.paints {
+                self.paint(node, paint, &path);
+            }
+        }
+        self.canvas.restore();
+    }
+
+    fn mask(&mut self, node: &Node, bounds: Rect) {
+        let within = self.within;
+        // Not under a perspective, where a box isn't one on screen
+        let shown = node.alpha_node.filter(|_| self.lens.is_none()).and_then(|alpha| self.tree.info(alpha).bounds);
+        if let (Some(shown), false) = (shown, matches!(node.mask_op, Some(MaskOpType::KnockoutShadow) | Some(MaskOpType::InnerShadow))) {
+            let shown = self.canvas.local_to_device_as_3x3().map_rect(shown).0.with_outset((2.0, 2.0));
+            self.within = Some(match within {
+                Some(mut within) => {
+                    if !within.intersect(shown) {
+                        within = Rect::default();
+                    }
+                    within
+                }
+                None => shown,
+            });
+        }
+        self.masked(node, bounds);
+        self.within = within;
+    }
+
+    fn masked(&mut self, node: &Node, bounds: Rect) {
+        let (Some(alpha), Some(color)) = (node.alpha_node, node.color_node) else {
+            return;
+        };
+        let ext = node.ext();
+        let op = node.mask_op.unwrap_or(MaskOpType::Normal);
+        match op {
+            MaskOpType::KnockoutShadow => {
+                self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds));
+                super::emit::layer(self.canvas, Some(&bounds));
+                self.draw(color);
+                let mut out = Paint::default();
+                out.set_blend_mode(BlendMode::DstOut);
+                self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds).paint(&out));
+                super::emit::layer(self.canvas, Some(&bounds));
+                self.cast_with(alpha);
+                self.canvas.restore();
+                self.canvas.restore();
+            }
+            MaskOpType::InnerShadow => {
+                // The shadow's color where the shape, moved and blurred,
+                // isn't, kept inside the shape
+                self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds));
+                super::emit::layer(self.canvas, Some(&bounds));
+                if !self.cast {
+                    let fill = ext.inner_shadow_fill.unwrap_or_default();
+                    let mut paint = Paint::new(draw::color(rgba(fill), 1.0), None);
+                    paint.set_anti_alias(false);
+                    self.canvas.draw_rect(bounds, &paint);
+                    super::emit::fill_rect(self.canvas, &bounds, Color4f::new(0.5, 0.5, 0.5, 1.0));
+                } else {
+                    self.canvas.draw_rect(bounds, &Paint::new(Color4f::new(0.0, 0.0, 0.0, 1.0), None));
+                    super::emit::fill_rect(self.canvas, &bounds, Color4f::new(0.5, 0.5, 0.5, 1.0));
+                }
+                let mut out = Paint::default();
+                out.set_blend_mode(BlendMode::DstOut);
+                self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds).paint(&out));
+                super::emit::layer(self.canvas, Some(&bounds));
+                self.draw(color);
+                self.canvas.restore();
+                let mut keep = Paint::default();
+                keep.set_blend_mode(BlendMode::DstIn);
+                self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds).paint(&keep));
+                super::emit::layer(self.canvas, Some(&bounds));
+                if ext.inner_shadow_alpha_requires_hard_mask {
+                    self.cast_with(alpha);
+                } else {
+                    self.draw(alpha);
+                }
+                self.canvas.restore();
+                self.canvas.restore();
+            }
+            _ => {
+                if matches!(op, MaskOpType::Glass | MaskOpType::Unknown(_)) {
+                    self.approximate("glass");
+                }
+                // A mask that's an opaque shape is a clip, where that comes
+                // out the same: clipped with smoothed edges, each shape
+                // under it is cut on its own, so at the edge those beneath
+                // show through those over them, and blends add to what's
+                // already mixed with what's outside. Masked as Figma does,
+                // what's under the mask is cut once, as one
+                // A background blur has to be over what it blurs, which in a
+                // layer of its own it isn't
+                let one = !self.aa || op == MaskOpType::BackgroundBlur || (self.single_draw(color) && !self.tree.info(color).blends);
+                if one && matches!(op, MaskOpType::Normal | MaskOpType::Pattern | MaskOpType::BackgroundBlur) {
+                    if let Some((fill, at)) = self.tree.clip_of(alpha) {
+                        if let Some(outline) = self.tree.outline(fill) {
+                            // What's well inside it, as a frame's content
+                            // mostly is, it doesn't cut
+                            let pixel = (1.0 / self.device_scale().max(1e-6)).min(2.0);
+                            if self.tree.info(color).bounds.is_some_and(|inside| outline.with_transform(&at).conservatively_contains_rect(inside.with_outset((pixel, pixel)))) {
+                                self.draw(color);
+                                return;
+                            }
+                            count(1, 1);
+                            self.canvas.save();
+                            self.canvas.clip_path(&self.volatile(outline.with_transform(&at)), ClipOp::Intersect, self.aa);
+                            super::emit::clip(self.canvas);
+                            self.draw(color);
+                            self.canvas.restore();
+                            return;
+                        }
+                    }
+                }
+                // What's masked blends with what's under the mask, as
+                // masks don't isolate it in Figma: it's drawn over a copy of
+                // that, then the copy is kept only where the mask is
+                count(0, 1);
+                let mut rec = SaveLayerRec::default().bounds(&bounds);
+                if !self.cast && self.tree.info(color).blends {
+                    rec = rec.flags(SaveLayerFlags::INIT_WITH_PREVIOUS);
+                }
+                self.canvas.save_layer(&rec);
+                super::emit::layer(self.canvas, None);
+                self.draw(color);
+                let mut keep = Paint::default();
+                keep.set_blend_mode(BlendMode::DstIn);
+                if op == MaskOpType::Luminance {
+                    keep.set_color_filter(self.kit.luminance.clone().unwrap_or_else(skia_safe::luma_color_filter::new));
+                }
+                self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds).paint(&keep));
+                super::emit::layer(self.canvas, Some(&bounds));
+                // What a background blur shows is opaque, so it shows
+                // wherever its shape is at all
+                if op == MaskOpType::BackgroundBlur {
+                    self.cast_with(alpha);
+                } else {
+                    self.draw(alpha);
+                }
+                self.canvas.restore();
+                self.canvas.restore();
+            }
+        }
+    }
+
+    fn set_blend(&self, paint: &mut Paint, mode: Option<rt::BlendMode>) {
+        let Some(name) = mode.and_then(blend_name) else {
+            return;
+        };
+        if let Some(blender) = self.kit.blenders.get(name) {
+            paint.set_blender(blender.clone());
+        } else if let Some(mode) = draw::blend(name) {
+            paint.set_blend_mode(mode);
+        }
+    }
+
+    /// One paint over `path`, in the node's own coordinates
+    pub(super) fn paint(&mut self, node: &Node, paint: &rt::Paint, path: &Path) {
+        let size = node.paint_size.unwrap_or([1.0, 1.0]);
+        let (w, h) = (size[0].max(1e-3), size[1].max(1e-3));
+        let opacity = paint.opacity.unwrap_or(1.0).clamp(0.0, 1.0);
+        let mut out = Paint::default();
+        out.set_anti_alias(self.aa);
+        let kind = paint.kind.unwrap_or(PaintType::Solid);
+        if self.cast {
+            if kind != PaintType::Image {
+                out.set_color_filter(draw::silhouette());
+            }
+            if let Some(shade) = &self.shade {
+                let filter = match out.color_filter() {
+                    Some(inner) => shade.composed(inner),
+                    None => Some(shade.clone()),
+                };
+                out.set_color_filter(filter);
+            }
+        } else {
+            self.set_blend(&mut out, paint.blend_mode);
+        }
+        match kind {
+            PaintType::Solid => {
+                let color = paint.color.unwrap_or_default();
+                out.set_color4f(draw::color(rgba(color), opacity), None);
+            }
+            PaintType::GradientLinear | PaintType::GradientRadial | PaintType::GradientAngular | PaintType::GradientDiamond => {
+                let Some(shader) = gradient(self.kit, paint, kind, w, h) else { return };
+                out.set_shader(shader);
+            }
+            PaintType::Image | PaintType::Video => {
+                if kind == PaintType::Video {
+                    self.approximate("video");
+                }
+                let Some(shader) = self.image(paint, w, h) else { return };
+                out.set_shader(shader);
+                out.set_alpha_f(if self.cast { 1.0 } else { opacity });
+            }
+            PaintType::Pattern => {
+                let Some(shader) = self.pattern(paint, w, h) else { return };
+                out.set_shader(shader);
+                out.set_alpha_f(opacity);
+            }
+            PaintType::CustomEffect => {
+                let Some(shader) = self.custom_fill(node, paint) else { return };
+                out.set_shader(shader);
+                out.set_alpha_f(opacity);
+            }
+            _ => {
+                self.approximate("emoji paint");
+                return;
+            }
+        }
+        if skip(32) {
+            return;
+        }
+        if skip(16) {
+            out.set_anti_alias(false);
+        }
+        let path = if skip(64) {
+            coarse(path, 0.2 / self.device_scale().max(1e-6))
+        } else {
+            path.clone()
+        };
+        count(5, 1);
+        count(6, path.count_points() as u64);
+        super::emit::path(self.canvas, &path, out.color4f());
+        self.canvas.draw_path(&self.volatile(path), &out);
+    }
+
+    fn image(&mut self, paint: &rt::Paint, w: f32, h: f32) -> Option<skia_safe::Shader> {
+        let key = image_key(paint)?;
+        let ctm = self.ctm();
+        let node_scale = ctm.scale_x().hypot(ctm.skew_y());
+        let Some(img) = self.images.get(&key) else {
+            if !self.missing_images.iter().any(|(missing, _)| *missing == key) {
+                self.missing_images.push((key, (w.max(h) * node_scale * self.px * 1.42) as f64));
+            }
+            return None;
+        };
+        let (to_node, tile) = image_layout(paint, w, h, img)?;
+        let iw = img.original.0 as f32;
+        let shown = to_node.scale_x().hypot(to_node.skew_y()) * node_scale * iw * self.px;
+        let kept = img.image.width() as f32;
+        self.used_images.push((key.clone(), (shown * 1.42) as f64));
+        if kept < shown * 1.42 && iw > kept && kept < 4096.0 {
+            self.sharper_images.push((key, (shown * 1.42) as f64));
+        }
+        // Under a perspective a pixel covers more texels the further off
+        // it is, which mipmaps follow and a footprint worked out once can't
+        let shown = if self.lens.is_some() { 0.0 } else { shown };
+        draw::image_shader(self.kit, img, to_node, tile, &ctm, self.px, shown, self.aa, self.cast)
+    }
+
+    /// A pattern fill: its source drawn into a tile, which repeats
+    fn pattern(&mut self, paint: &rt::Paint, w: f32, h: f32) -> Option<skia_safe::Shader> {
+        if self.patterns >= 3 {
+            return None;
+        }
+        let source = paint.pattern_source_node_id?;
+        let frame = paint.pattern_source_absolute_bounds?.to_skia();
+        let (sw, sh) = (frame.width().max(1e-3), frame.height().max(1e-3));
+        let factor = paint.pattern_scale.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(1.0);
+        let spacing = paint.pattern_spacing.unwrap_or([0.0, 0.0]);
+        let (cw, ch) = (sw * (1.0 + spacing[0]).max(0.01), sh * (1.0 + spacing[1]).max(0.01));
+        let tile_type = paint.pattern_tile_type.unwrap_or(rt::PatternTileType::Rectangular);
+        let (tile, placements): (Rect, Vec<(f32, f32)>) = match tile_type {
+            rt::PatternTileType::HorizontalHexagonal => (Rect::from_wh(cw, ch * 2.0), vec![(0.0, 0.0), (cw / 2.0, ch), (-cw / 2.0, ch)]),
+            rt::PatternTileType::VerticalHexagonal => (Rect::from_wh(cw * 2.0, ch), vec![(0.0, 0.0), (cw, ch / 2.0), (cw, -ch / 2.0)]),
+            _ => (Rect::from_wh(cw, ch), vec![(0.0, 0.0)]),
+        };
+        let ctm = self.ctm();
+        let px = self.px * ctm.scale_x().hypot(ctm.skew_y()) * factor;
+        let level = px.log2().round().clamp(-12.0, 8.0) as i32;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (format!("{tile_type:?}"), spacing[0].to_bits(), spacing[1].to_bits(), frame.left.to_bits(), frame.top.to_bits()).hash(&mut hasher);
+        let key = (source, hasher.finish(), level);
+        let cached = self.tree.patterns.lock().unwrap().get(&key).cloned();
+        let picture = match cached {
+            Some((picture, missing)) => {
+                for hash in missing {
+                    if !self.missing_images.iter().any(|(m, _)| *m == hash) {
+                        self.missing_images.push((hash, 0.0));
+                    }
+                }
+                picture
+            }
+            None => {
+                let mut recorder = PictureRecorder::new();
+                let canvas = recorder.begin_recording(tile, false);
+                let mut inner = Drawer::new(self.tree, self.images, self.kit, canvas, 2f32.powi(level));
+                inner.patterns = self.patterns + 1;
+                inner.aa = self.aa;
+                for (x, y) in placements {
+                    canvas.save();
+                    canvas.translate((x - frame.left, y - frame.top));
+                    inner.draw(source);
+                    canvas.restore();
+                }
+                let missing: Vec<String> = inner.missing_images.iter().map(|(hash, _)| hash.clone()).collect();
+                self.missing_images.append(&mut inner.missing_images);
+                self.sharper_images.append(&mut inner.sharper_images);
+                self.used_images.append(&mut inner.used_images);
+                self.counts += inner.counts;
+                drop(inner);
+                let picture = recorder.finish_recording_as_picture(Some(&tile))?;
+                self.tree.patterns.lock().unwrap().insert(key, (picture.clone(), missing));
+                picture
+            }
+        };
+        let along = |alignment: Option<rt::PatternAlignment>, size: f32, tile: f32| match alignment {
+            Some(rt::PatternAlignment::Center) => (size - tile) / 2.0,
+            Some(rt::PatternAlignment::End) => size - tile,
+            _ => 0.0,
+        };
+        let mut local = Matrix::translate((
+            along(paint.pattern_horizontal_alignment, w, sw * factor),
+            along(paint.pattern_vertical_alignment, h, sh * factor),
+        ));
+        local.pre_scale((factor, factor), None);
+        Some(picture.to_shader((TileMode::Repeat, TileMode::Repeat), FilterMode::Linear, &local, &tile))
+    }
+
+    /// The node's effect space: where its source node is in the node's own
+    pub fn effect_space(node: &Node) -> Matrix {
+        node.ext()
+            .node_to_canvas_space_transform
+            .filter(|t| t.iter().all(|v| v.is_finite()))
+            .map(|t| rt::to_matrix(&t))
+            .unwrap_or_default()
+    }
+
+    /// Noise over what the layer drew, only where it drew
+    fn noise(&mut self, node: &Node, bounds: Rect) {
+        let ext = node.ext();
+        let (Some(noise), Some(over)) = (&self.kit.noise, &self.kit.noise_over) else {
+            return;
+        };
+        if self.tree.octaves.len() < 36 {
+            self.approximate("noise");
+            return;
+        }
+        let color = ext.noise_color.unwrap_or(rt::Color { r: 0.0, g: 0.0, b: 0.0, a: 0.25 });
+        let secondary = ext.secondary_noise_color.unwrap_or(rt::Color { r: 1.0, g: 1.0, b: 1.0, a: 0.25 });
+        let size = ext.noise_size.unwrap_or([1.0, 1.0]);
+        let center = ext.center_point.unwrap_or([0.0, 0.0]);
+        let kind = match ext.noise_type {
+            Some(rt::NoiseType::Multitone) => 0.0,
+            Some(rt::NoiseType::Duotone) => 2.0,
+            _ => 1.0,
+        };
+        let values = [
+            1.0 / size[0].max(1e-3),
+            1.0 / size[1].max(1e-3),
+            center[0],
+            center[1],
+            kind,
+            ext.density.unwrap_or(0.5).clamp(0.0, 1.0),
+            color.r,
+            color.g,
+            color.b,
+            color.a,
+            secondary.r,
+            secondary.g,
+            secondary.b,
+            secondary.a,
+        ];
+        let mut uniforms = Vec::with_capacity((values.len() + 36) * 4);
+        for value in values.into_iter().chain(self.tree.octaves.iter().take(36).copied()) {
+            uniforms.extend_from_slice(&value.to_le_bytes());
+        }
+        let Some(shader) = noise.make_shader(Data::new_copy(&uniforms), &[], None) else {
+            return;
+        };
+        let space = Self::effect_space(node);
+        let Some(inverse) = space.invert() else {
+            return;
+        };
+        let mut paint = Paint::default();
+        paint.set_shader(shader);
+        paint.set_blender(over.clone());
+        self.canvas.save();
+        self.canvas.concat(&space);
+        self.canvas.draw_rect(inverse.map_rect(bounds.with_outset((1.0, 1.0))).0, &paint);
+        super::emit::fill_rect(self.canvas, &inverse.map_rect(bounds.with_outset((1.0, 1.0))).0, Color4f::new(0.5, 0.5, 0.5, 1.0));
+        self.canvas.restore();
+    }
+
+    /// Figma's texture effect: what the layer drew, moved about by noise
+    fn grain(&mut self, node: &Node) -> Option<skia_safe::ImageFilter> {
+        let ext = node.ext();
+        let texture = self.kit.texture.as_ref()?;
+        if self.tree.octaves.len() < 18 {
+            self.approximate("texture");
+            return None;
+        }
+        let size = ext.noise_size.unwrap_or([1.0, 1.0]);
+        let center = ext.center_point.unwrap_or([0.0, 0.0]);
+        let values = [1.0 / size[0].max(1e-3), 1.0 / size[1].max(1e-3), center[0], center[1]];
+        let mut uniforms = Vec::with_capacity((values.len() + 18) * 4);
+        for value in values.into_iter().chain(self.tree.octaves.iter().take(18).copied()) {
+            uniforms.extend_from_slice(&value.to_le_bytes());
+        }
+        let space = Self::effect_space(node);
+        let shader = texture.make_shader(Data::new_copy(&uniforms), &[], Some(&space))?;
+        let field = image_filters::shader(shader, None);
+        let scale = space.scale_x().hypot(space.skew_y());
+        image_filters::displacement_map((ColorChannel::R, ColorChannel::G), 4.0 * finite(node.radius) * scale, field, None, None)
+    }
+
+    /// A progressive blur, more from its start to its end: blurs of radii
+    /// evenly apart, each shown about where the radius is its own
+    fn progressive(&mut self, node: &Node, child: u32, bounds: Rect) {
+        let ext = node.ext();
+        let space = Self::effect_space(node);
+        let point = |offset: Option<rt::Vector>, default: [f32; 2]| {
+            // Figma sends them in the space the layer's drawn in already
+            match offset.filter(|p| p[0].is_finite() && p[1].is_finite()) {
+                Some([x, y]) => Point::new(x, y),
+                None => space.map_point((default[0], default[1])),
+            }
+        };
+        let (p0, p1) = (point(ext.start_offset, [0.0, 0.0]), point(ext.end_offset, [0.0, 1.0]));
+        let (start, end) = (finite(ext.start_radius), finite(node.radius));
+        let device = self.device_scale();
+        let span = (end - start).abs() * device;
+        let levels = ((span / 6.0).ceil() as usize + 1).clamp(2, 8);
+        let mut plus = Paint::default();
+        plus.set_blend_mode(BlendMode::Plus);
+        let mut dest_in = Paint::default();
+        dest_in.set_blend_mode(BlendMode::DstIn);
+        self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds));
+        super::emit::layer(self.canvas, Some(&bounds));
+        for level in 0..levels {
+            let at = level as f32 / (levels - 1) as f32;
+            let radius = start + (end - start) * at;
+            let step = 1.0 / (levels - 1) as f32;
+            let (colors, positions): (Vec<Color4f>, Vec<f32>) = [(at - step, 0.0), (at, 1.0), (at + step, 0.0)]
+                .into_iter()
+                .filter(|(position, _)| (-1e-6..=1.0 + 1e-6).contains(position))
+                .map(|(position, alpha)| (Color4f::new(0.0, 0.0, 0.0, alpha), position.clamp(0.0, 1.0)))
+                .unzip();
+            let ramp = Gradient::new(Colors::new(&colors, Some(&positions), TileMode::Clamp, None), Interpolation::default());
+            dest_in.set_shader(gradients::linear_gradient((p0, p1), &ramp, None));
+            self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds).paint(&plus));
+            super::emit::layer(self.canvas, Some(&bounds));
+            let mut blurred = Paint::default();
+            let sigma = draw::tent_sigma(radius as f64);
+            if sigma > 0.0 {
+                blurred.set_image_filter(draw::wide_blur(sigma, device, None, None));
+            }
+            self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds).paint(&blurred));
+            super::emit::layer(self.canvas, Some(&bounds));
+            self.draw(child);
+            self.canvas.restore();
+            self.canvas.draw_rect(bounds, &dest_in);
+            super::emit::fill_rect(self.canvas, &bounds, Color4f::new(0.5, 0.5, 0.5, 1.0));
+            self.canvas.restore();
+        }
+        self.canvas.restore();
+        let _ = MAX_SIGMA;
+    }
+}
+
+/// A gradient as a shader in the node's own coordinates, as draw.rs's, from
+/// the tree's paint: its transform is the plugin API's `gradientTransform`,
+/// and an angular one comes with stops either side of its seam
+fn gradient(kit: &Kit, paint: &rt::Paint, kind: PaintType, w: f32, h: f32) -> Option<skia_safe::Shader> {
+    let t = rt::to_matrix(&paint.transform.unwrap_or(rt::IDENTITY));
+    let mut local = Matrix::scale((w, h));
+    local.pre_concat(&t.invert()?);
+    let ramp = paint.gradient.as_ref()?;
+    if ramp.stops.is_empty() {
+        return None;
+    }
+    let opacity = paint.opacity.unwrap_or(1.0).clamp(0.0, 1.0);
+    let colors: Vec<Color4f> = ramp.stops.iter().map(|stop| draw::color(rgba(stop.color), opacity)).collect();
+    let positions: Vec<f32> = ramp.stops.iter().map(|stop| stop.position).collect();
+    let tile = if ramp.kind == Some(rt::GradientType::Wrap) { TileMode::Repeat } else { TileMode::Clamp };
+    let spec = Gradient::new(Colors::new(&colors, Some(&positions), tile, None), interpolation(paint));
+    let center = Point::new(0.5, 0.5);
+    match kind {
+        PaintType::GradientLinear => gradients::linear_gradient((Point::new(0.0, 0.5), Point::new(1.0, 0.5)), &spec, &local),
+        PaintType::GradientRadial => gradients::radial_gradient((center, 0.5), &spec, &local),
+        PaintType::GradientDiamond => {
+            let ramp = gradients::linear_gradient((Point::new(0.0, 0.5), Point::new(1.0, 0.5)), &spec, None)?;
+            kit.diamond.as_ref()?.make_shader(Data::new_copy(&[]), &[ramp.into()], Some(&local))
+        }
+        _ => gradients::sweep_gradient(center, (0.0, 360.0), &spec, &local),
+    }
+}
+
+/// How the gradient mixes its colors. Figma's default mixes them as they
+/// are, not premultiplied
+fn interpolation(paint: &rt::Paint) -> Interpolation {
+    use skia_safe::gradient::interpolation::{ColorSpace, HueMethod};
+    let mut out = Interpolation::default();
+    out.color_space = match paint.interpolation_color_space {
+        Some(rt::InterpolationColorSpace::Oklab) => ColorSpace::OKLab,
+        Some(rt::InterpolationColorSpace::Oklch) => ColorSpace::OKLCH,
+        Some(rt::InterpolationColorSpace::Hsl) => ColorSpace::HSL,
+        Some(rt::InterpolationColorSpace::SrgbLinear) => ColorSpace::SRGBLinear,
+        _ => return out,
+    };
+    out.hue_method = match paint.interpolation_hue_method {
+        Some(rt::InterpolationHueMethod::Longer) => HueMethod::Longer,
+        Some(rt::InterpolationHueMethod::Increasing) => HueMethod::Increasing,
+        Some(rt::InterpolationHueMethod::Decreasing) => HueMethod::Decreasing,
+        _ => HueMethod::Shorter,
+    };
+    out
+}
+
+/// The key of the image `paint` fills with, adjusted ones kept apart
+pub(super) fn image_key(paint: &rt::Paint) -> Option<String> {
+    let image = paint.image.as_ref().or(paint.thumbnail.as_ref())?;
+    let hash = image.hex();
+    Some(match paint.filter_color_adjust {
+        Some(adjust) => {
+            let adjust = Adjust {
+                exposure: adjust.exposure,
+                contrast: adjust.contrast / 0.3,
+                saturation: adjust.vibrance,
+                temperature: adjust.temperature,
+                tint: adjust.tint,
+                highlights: adjust.highlights,
+                shadows: adjust.shadows,
+            };
+            if adjust == Adjust::default() { hash } else { format!("{hash}#{}", adjust.key()) }
+        }
+        None => hash,
+    })
+}
+
+/// How image fill `paint` lays `img` in a `w` by `h` node: what maps the
+/// original's pixels to the node's coordinates, and how it tiles
+pub(super) fn image_layout(paint: &rt::Paint, w: f32, h: f32, img: &Img) -> Option<(Matrix, TileMode)> {
+    let (iw, ih) = (img.original.0 as f32, img.original.1 as f32);
+    let mode = paint.image_scale_mode.unwrap_or(rt::ImageScaleMode::Fill);
+    let (to_node, tile) = match mode {
+        rt::ImageScaleMode::Tile => {
+            // Turned as FILL turns it, the grid from the box's corner
+            let s = paint.image_scaling_factor.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(1.0);
+            let turns = ((paint.image_rotation_deg.unwrap_or(0.0) / 90.0).round() as i64).rem_euclid(4);
+            let (rw, rh) = if turns % 2 == 1 { (ih, iw) } else { (iw, ih) };
+            let mut m = Matrix::translate((rw * s / 2.0, rh * s / 2.0));
+            m.pre_rotate(turns as f32 * 90.0, None);
+            m.pre_scale((s, s), None);
+            m.pre_translate((-iw / 2.0, -ih / 2.0));
+            (m, TileMode::Repeat)
+        }
+        rt::ImageScaleMode::Stretch => {
+            let t = rt::to_matrix(&paint.transform.unwrap_or(rt::IDENTITY));
+            let mut m = Matrix::scale((w, h));
+            m.pre_concat(&t.invert()?);
+            m.pre_scale((1.0 / iw, 1.0 / ih), None);
+            (m, TileMode::Decal)
+        }
+        _ => {
+            // FILL covers the box, FIT fits in it, both centered, turned
+            // in quarter turns
+            let turns = ((paint.image_rotation_deg.unwrap_or(0.0) / 90.0).round() as i64).rem_euclid(4);
+            let (rw, rh) = if turns % 2 == 1 { (ih, iw) } else { (iw, ih) };
+            let s = if mode == rt::ImageScaleMode::Fit { (w / rw).min(h / rh) } else { (w / rw).max(h / rh) };
+            let mut m = Matrix::translate((w / 2.0, h / 2.0));
+            m.pre_rotate(turns as f32 * 90.0, None);
+            m.pre_scale((s, s), None);
+            m.pre_translate((-iw / 2.0, -ih / 2.0));
+            (m, TileMode::Decal)
+        }
+    };
+    Some((to_node, tile))
+}
+
+/// Whether `id` draws one paint over one path, and nothing else
+pub(super) fn single_draw(tree: &Tree, id: u32) -> bool {
+    let mut id = id;
+    for _ in 0..8 {
+        let Some(node) = tree.node(id) else { return false };
+        match node.op {
+            Op::StaticTransformBinding => match node.child {
+                Some(child) => id = child,
+                None => return false,
+            },
+            Op::Group if node.children.len() == 1 => id = node.children[0],
+            Op::Fill => return node.geometry.as_ref().is_some_and(|g| g.path.is_some() && g.paints.len() == 1),
+            Op::FillGlyphs => return node.ext().painted_glyph_geometry.as_ref().is_some_and(|g| g.paints.len() == 1),
+            _ => return false,
+        }
+    }
+    false
+}
