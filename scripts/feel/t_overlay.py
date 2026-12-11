@@ -1,8 +1,10 @@
 # python t_overlay.py <label>: whether what Figma's page puts over the canvas
 # as HTML, as comment pins are, moves in step with the canvas through a pan.
-# A marker in the page, moved each frame to where a rect on the canvas is,
-# as Figma moves its own, and how far apart the two are shown, frame by
-# frame. Results go to results/overlay_<label>.json
+# A marker in the page, moved each frame to where a rect on the canvas is at
+# the view Figma's interface was last told of, as Figma moves its own: a
+# frame of the page's after the view itself moves, which figma.viewport gives
+# at once. How far apart the two are shown, frame by frame, goes to
+# results/overlay_<label>.json. t_pins.py does the same with a real pin
 import time, json, sys, numpy as np
 import base, cap
 label = sys.argv[1]
@@ -37,8 +39,8 @@ document.body.append(tick);
 let flip = 1;
 const frame = () => { if (!mark.isConnected) return; flip = 3 - flip; tick.style.width = flip + 'px'; requestAnimationFrame(frame); };
 new ResizeObserver(() => {
-  const v = figma.viewport.bounds, z = figma.viewport.zoom;
-  mark.style.transform = `translate(${c[0] + (world.x - v.x) * z}px, ${top + 20}px)`;
+  const v = window._fullscreen_.getViewportInfo();
+  mark.style.transform = `translate(${v.x + v.width / 2 + (world.x - v.offsetX) * v.zoomScale}px, ${top + 20}px)`;
 }).observe(tick);
 requestAnimationFrame(frame);
 return [c[0] + (rect.x - vb.x), c[1] + (bg.y - vb.y), top]
