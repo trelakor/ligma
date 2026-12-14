@@ -45,7 +45,8 @@ struct Open {
     items: Vec<Item>,
     extras: Extras,
     pick: Pick,
-    /// The cursor when it was asked for, in screen pixels
+    /// The cursor when it was asked for, in screen pixels, or the owner's
+    /// on Linux (see `tabs::origin`)
     at: PhysicalPosition<f64>,
     /// The window it's for, which it's kept above
     owner: Window,
@@ -94,8 +95,15 @@ pub fn show(app: &AppHandle, tab: u32, items: Vec<Item>, extras: Extras, pick: P
     }
     // Not a child window on macOS until shown (`set_owner`): AppKit puts a
     // child on screen as soon as it's attached, before it's been placed
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = main;
+    // A popup of the window it's for on Linux, placed in it: Wayland has no
+    // other way to put a window somewhere
+    #[cfg(target_os = "linux")]
+    {
+        use tauri_runtime_cef::WebviewWindowBuilderCefExt;
+        builder = builder.parent_window(main.label());
+    }
     let window = builder.build()?;
     #[cfg(windows)]
     crate::frame::refresh(&window);
@@ -207,7 +215,13 @@ pub async fn menu_ready(app: AppHandle, webview: Webview, width: f64, height: f6
     // At the interface scale
     let zoom = crate::tabs::scale(&app);
     let (width, height) = (width * zoom, height * zoom);
+    // On Linux the cursor is where it is in the menu's owner, and the
+    // desktop keeps the menu on screen
+    #[cfg(target_os = "linux")]
+    let (monitor, scale) = (None::<tauri::Monitor>, owner.scale_factor().unwrap_or(1.0));
+    #[cfg(not(target_os = "linux"))]
     let monitor = app.monitor_from_point(at.x, at.y).ok().flatten();
+    #[cfg(not(target_os = "linux"))]
     let scale = monitor.as_ref().map_or(1.0, |monitor| monitor.scale_factor());
     let (w, h) = (width * scale, height * scale);
     let (mut x, mut y) = (at.x, at.y);
@@ -248,8 +262,11 @@ pub fn set_owner(window: &WebviewWindow, owner: &Window) {
             }
         });
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let _ = (window, owner);
+    #[cfg(target_os = "linux")]
+    {
+        use tauri_runtime_cef::WebviewWindowCefExt;
+        let _ = window.set_parent_window(owner.label());
+    }
 }
 
 /// Undoes `set_owner`, for a window about to be hidden. On macOS a hidden

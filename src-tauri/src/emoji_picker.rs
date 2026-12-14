@@ -129,8 +129,14 @@ fn show(app: &AppHandle, tab: u32, left: f64, current: String) -> tauri::Result<
         builder = builder.owner_raw(main.hwnd()?);
     }
     // Not a child window on macOS until shown, see tab_menu.rs
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = main;
+    // A popup of the tab's window on Linux, see tab_menu.rs
+    #[cfg(target_os = "linux")]
+    {
+        use tauri_runtime_cef::WebviewWindowBuilderCefExt;
+        builder = builder.parent_window(main.label());
+    }
     let window = builder.build()?;
     #[cfg(windows)]
     crate::frame::refresh(&window);
@@ -297,7 +303,7 @@ pub async fn emoji_picker_ready(app: AppHandle, webview: Webview, width: f64, he
     let Some(window) = app.get_webview_window(WINDOW) else {
         return;
     };
-    let (Ok(origin), Ok(size), Ok(scale)) = (main.inner_position(), main.inner_size(), main.scale_factor()) else {
+    let (Ok(origin), Ok(size), Ok(scale)) = (crate::tabs::origin(&main), main.inner_size(), main.scale_factor()) else {
         return;
     };
     // CSS pixels at the interface scale, to screen pixels
