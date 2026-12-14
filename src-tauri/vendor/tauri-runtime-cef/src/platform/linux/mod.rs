@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-License-Identifier: MIT
 
+pub(crate) mod clipboard;
 mod event_loop;
 mod monitor;
 mod taskbar;

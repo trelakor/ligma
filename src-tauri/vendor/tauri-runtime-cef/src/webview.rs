@@ -709,8 +709,7 @@ impl<T: UserEvent> WinitCefApp<T> {
     drag_drop_event_target: browser_client::DragDropEventTarget,
     pending: PendingWebview<T, CefRuntime<T>>,
   ) -> Result<()> {
-    // Windows/macOS use the native window/view; Linux uses the GTK content-area
-    // X11 host so CEF children cannot cover GTK UI like menus.
+    // Windows/macOS use the native window/view; Linux draws pages into GTK widgets
     let offscreen = pending
       .runtime_specific_attributes
       .offscreen
@@ -812,6 +811,26 @@ impl<T: UserEvent> WinitCefApp<T> {
     }
 
     *live_browsers += 1;
+    // The clipboard page, with the first page, counts as a browser too, so the runtime
+    // waits for it to close before CEF shuts down
+    #[cfg(any(
+      target_os = "linux",
+      target_os = "dragonfly",
+      target_os = "freebsd",
+      target_os = "netbsd",
+      target_os = "openbsd"
+    ))]
+    {
+      let sender = context.sender.clone();
+      let wake = context.clone();
+      let closed = Box::new(move || {
+        let _ = sender.send(Message::BrowserClosed(u32::MAX.into(), u32::MAX));
+        wake.wake_event_loop();
+      });
+      if crate::platform::linux::clipboard::start(closed) {
+        *live_browsers += 1;
+      }
+    }
     appwindow.children.push(child);
     layout_app_window(appwindow);
     Ok(())

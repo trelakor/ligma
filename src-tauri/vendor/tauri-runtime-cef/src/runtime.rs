@@ -2293,7 +2293,24 @@ impl<T: UserEvent> WinitCefApp<T> {
       .pending_popups
       .retain(|(_, family)| !family.is_revoked());
 
-    if self.state.live_browsers != 0
+    // The clipboard page outlives the pages, and is closed last
+    #[cfg(any(
+      target_os = "linux",
+      target_os = "dragonfly",
+      target_os = "freebsd",
+      target_os = "netbsd",
+      target_os = "openbsd"
+    ))]
+    let clipboard = crate::platform::linux::clipboard::is_open() as usize;
+    #[cfg(not(any(
+      target_os = "linux",
+      target_os = "dragonfly",
+      target_os = "freebsd",
+      target_os = "netbsd",
+      target_os = "openbsd"
+    )))]
+    let clipboard = 0;
+    if self.state.live_browsers != clipboard
       || !self.state.live_popups.is_empty()
       || !self.state.pending_popups.is_empty()
     {
@@ -2301,6 +2318,18 @@ impl<T: UserEvent> WinitCefApp<T> {
     }
 
     if self.state.exiting || (self.state.windows.is_empty() && self.request_exit(None)) {
+      // Its `BrowserClosed` comes back here
+      #[cfg(any(
+        target_os = "linux",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+      ))]
+      if clipboard != 0 {
+        crate::platform::linux::clipboard::close();
+        return;
+      }
       self.run_callback(RunEvent::Exit);
       event_loop.exit();
     }
