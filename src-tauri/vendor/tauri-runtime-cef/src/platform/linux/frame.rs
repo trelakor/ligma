@@ -677,6 +677,17 @@ impl Connection {
   }
 
   /// The toplevel and browser windows of `browser`, if it's one
+  /// The window `host` is the host of, and its browsers
+  fn host_browsers(&self, host: Window) -> Option<(Window, Vec<Window>)> {
+    with_state(|state| {
+      state
+        .frames
+        .iter()
+        .find(|(_, frame)| frame.host == host)
+        .map(|(window, frame)| (*window, frame.browsers.keys().copied().collect()))
+    })
+  }
+
   fn browser_frame(&self, browser: Window) -> Option<Window> {
     with_state(|state| {
       state
@@ -754,6 +765,12 @@ impl Connection {
             self.layout(configure.window);
           } else if let Some(window) = self.browser_frame(configure.window) {
             self.place_regions(window, configure.window);
+          } else if let Some((window, browsers)) = self.host_browsers(configure.window) {
+            // The host moved in its window, as it does inside the shadow of a frame GTK
+            // draws, and its browsers with it
+            for browser in browsers {
+              self.place_regions(window, browser);
+            }
           }
         }
         Event::PropertyNotify(property) if property.atom == self.wm_state => {
