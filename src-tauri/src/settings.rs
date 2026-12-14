@@ -401,12 +401,14 @@ pub fn apply_scale(app: &AppHandle, scale: f64) {
         return;
     };
     let _ = window.set_zoom(scale);
-    let (Ok(position), Ok(old), Ok(factor)) = (window.outer_position(), window.outer_size(), window.scale_factor())
-    else {
-        return;
-    };
+    let placed = (window.outer_position(), window.outer_size(), window.scale_factor());
     let size = window_size(app);
     let _ = window.set_size(size);
+    // Where it is isn't known on Wayland, where the desktop keeps a window
+    // it resizes in place
+    let (Ok(position), Ok(old), Ok(factor)) = placed else {
+        return;
+    };
     let new = size.to_physical::<f64>(factor);
     let x = position.x as f64 + (old.width as f64 - new.width) / 2.0;
     let y = position.y as f64 + (old.height as f64 - new.height) / 2.0;
