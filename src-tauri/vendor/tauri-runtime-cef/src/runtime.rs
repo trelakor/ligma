@@ -2174,6 +2174,22 @@ impl<T: UserEvent> WinitCefApp<T> {
       .state
       .winid_id_to_window_id_map
       .remove(&appwindow.window.id());
+    // Hidden before its browsers close, as Chrome hides a closing window first.
+    // Otherwise they can take their own windows down before this one is hidden,
+    // and the desktop's closing animation shows the bare window under them
+    if !appwindow.children.is_empty() {
+      appwindow.window.set_visible(false);
+      #[cfg(any(
+        target_os = "linux",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+      ))]
+      if let Some(display) = gtk::gdk::Display::default() {
+        gtk::prelude::DisplayExt::flush(&display);
+      }
+    }
     // The window is gone from state, so BrowserClosed will not find these
     // children later. Clean registry entries while we still hold them; the CEF
     // shutdown drain is still enforced by live_browsers.
@@ -2198,10 +2214,9 @@ impl<T: UserEvent> WinitCefApp<T> {
       // that point pulls the ground out from under a browser Chromium is still
       // compositing — with DevTools attached the surface outlives the window
       // long enough for the GPU process to fault on it and restart. So keep the
-      // window alive until `BrowserClosed` accounts for every child, and only
-      // hide it here: the application already saw `Destroyed`, so the wait must
-      // not be visible to the user.
-      appwindow.window.set_visible(false);
+      // window alive, hidden above, until `BrowserClosed` accounts for every
+      // child: the application already saw `Destroyed`, so the wait must not be
+      // visible to the user.
       self.state.closing_windows.push(appwindow);
     }
 
