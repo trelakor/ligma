@@ -119,8 +119,12 @@ impl GtkXWindow {
         let _ = self.xconn.xcb_connection().flush();
     }
 
+    /// Sizes the window's contents to `size`, its shadow around them
     pub fn request_surface_size(&self, size: PhysicalSize<u32>) {
-        let configure = xproto::ConfigureWindowAux::new().width(size.width).height(size.height);
+        let [left, right, top, bottom] = self.client_frame_extents();
+        let configure = xproto::ConfigureWindowAux::new()
+            .width(size.width + left + right)
+            .height(size.height + top + bottom);
         let _ = self.xconn.xcb_connection().configure_window(self.xid, &configure);
 
         let _ = self.xconn.xcb_connection().flush();
