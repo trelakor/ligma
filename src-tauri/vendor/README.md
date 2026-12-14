@@ -27,3 +27,4 @@
   - A page is told the pointer left it when it goes to another view of its window: GTK's `LeaveNotify` events are only for its leaving the window
   - `tauri-winit-gtk4`: `set_size` resizes a window that can't be resized by the user on X11, where GTK holds it to its default size
   - `tauri-winit-gtk4`: a window shown after it was positioned, like a centered one built hidden, shows there on X11, rather than where GTK last placed it
+  - The main thread waits for work on Linux rather than polling: Chromium's GLib message pump, which CEF's external pump is built on, leaves a work source on the main context that asks every poll to return at once, and it is detached after `cef::initialize` (`src/external_message_pump/linux.rs`). CEF never runs that pump, so the source never has work

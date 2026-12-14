@@ -90,6 +90,18 @@ impl CefExternalPump {
     self.state.on_schedule_message_pump_work(delay_ms);
   }
 
+  /// Must run on the owner thread right after `cef::initialize` succeeds
+  pub(crate) fn after_initialize(&self) {
+    #[cfg(any(
+      target_os = "linux",
+      target_os = "dragonfly",
+      target_os = "freebsd",
+      target_os = "netbsd",
+      target_os = "openbsd"
+    ))]
+    linux::detach_chromium_work_source();
+  }
+
   /// Explicit tick, used to drive CEF before winit's loop is running (startup)
   /// and after winit processes a batch of events. Must run on the owner thread.
   pub(crate) fn do_work(&self) {

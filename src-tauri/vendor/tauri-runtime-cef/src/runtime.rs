@@ -3589,6 +3589,7 @@ impl<T: UserEvent> CefRuntime<T> {
       }
       return Err(Error::WebviewRuntimeNotInstalled);
     }
+    context.cef_pump.after_initialize();
 
     #[cfg(any(
       target_os = "linux",
