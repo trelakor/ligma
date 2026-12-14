@@ -98,6 +98,15 @@
   }
   #close:hover { background: #c42b1c; color: #fff; }
   .macos #close { display: none; }
+  /* Linux: round, as GNOME and KDE draw window buttons */
+  .linux #close {
+    width: 24px;
+    height: 24px;
+    margin-right: 8px;
+    border-radius: 50%;
+    color: var(--text);
+  }
+  .linux #close:hover { background: #da4453; color: #fff; }
 
   #body { display: flex; flex: 1; min-height: 0; }
 
@@ -749,7 +758,7 @@
       </div>
       <label class="row" id="system-title-bar-row" data-keywords="window decorations frame kde gnome titlebar" hidden>
         <span class="label">Use system title bar
-          <div class="hint">The desktop's title bar above the tabs, with its window buttons</div>
+          <div class="hint">In new windows, and after Ligma restarts</div>
         </span>
         <input type="checkbox" class="switch" id="system-title-bar">
       </label>
@@ -1334,6 +1343,7 @@
   const SCALES = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200];
   const macos = navigator.userAgent.includes("Mac");
   document.documentElement.classList.toggle("macos", macos);
+  document.documentElement.classList.toggle("linux", navigator.userAgent.includes("Linux"));
   // Snapshots only exist on macOS
   $("snapshots-row").hidden = !macos;
   // Only Linux has a choice of title bars
