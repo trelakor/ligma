@@ -433,40 +433,43 @@ fn set_cef_container_bounds(
   PhysicalSize::new(width, height)
 }
 
-/// Rounds the host's corners as GTK rounds the window's when it draws its frame, so they
-/// don't stick out of it
+/// Rounds the host's corners as GTK rounds the window's when it draws its frame. The host
+/// covers only what GTK draws fully opaque, so the window's own antialiased edge shows around
+/// it, in the window's background color
 fn round_corners(xid: c_ulong, gtk_window: &gtk::ApplicationWindow, size: PhysicalSize<u32>) {
   use gtk::prelude::*;
-
-  let (width, height) = (size.width, size.height);
   use x11_dl::xlib::XRectangle;
 
   thread_local! {
     static XFIXES: Option<x11_dl::xfixes::Xlib> = x11_dl::xfixes::Xlib::open().ok();
   }
-  let [top, bottom] = if gtk_window.is_decorated() && gtk_window.titlebar().is_some() {
-    corner_radii(gtk_window)
-  } else {
-    [0, 0]
-  };
-  let rows = |radius: u32| {
-    (0..radius).map(move |row| {
-      let dy = f64::from(radius) - f64::from(row) - 0.5;
-      let inset = f64::from(radius) - (f64::from(radius).powi(2) - dy * dy).max(0.0).sqrt();
-      inset.round() as i16
-    })
-  };
-  let width_i = width.min(i16::MAX as u32) as i16;
+  let [top_left, top_right, bottom_left, bottom_right] =
+    if gtk_window.is_decorated() && gtk_window.titlebar().is_some() {
+      corner_insets(gtk_window)
+    } else {
+      Default::default()
+    };
+  let (width, height) = (size.width.min(i16::MAX as u32), size.height.min(i16::MAX as u32));
+  let top = top_left.len().max(top_right.len()) as u32;
+  let bottom = bottom_left.len().max(bottom_right.len()) as u32;
   let mut rects: Vec<XRectangle> = Vec::new();
-  if top + bottom > 0 {
-    for (row, inset) in rows(top).enumerate() {
-      rects.push(XRectangle { x: inset, y: row as i16, width: (width_i - 2 * inset).max(0) as u16, height: 1 });
+  if top + bottom > 0 && top + bottom < height {
+    let row = |y: u32, left: &[u32], right: &[u32], index: usize| {
+      let left = left.get(index).copied().unwrap_or(0);
+      let right = right.get(index).copied().unwrap_or(0);
+      XRectangle {
+        x: left as i16,
+        y: y as i16,
+        width: width.saturating_sub(left + right) as u16,
+        height: 1,
+      }
+    };
+    for index in 0..top {
+      rects.push(row(index, &top_left, &top_right, index as usize));
     }
-    let middle = height.saturating_sub(top + bottom);
-    rects.push(XRectangle { x: 0, y: top as i16, width: width as u16, height: middle as u16 });
-    for (row, inset) in rows(bottom).enumerate() {
-      let y = (height - 1 - row as u32) as i16;
-      rects.push(XRectangle { x: inset, y, width: (width_i - 2 * inset).max(0) as u16, height: 1 });
+    rects.push(XRectangle { x: 0, y: top as i16, width: width as u16, height: (height - top - bottom) as u16 });
+    for index in 0..bottom {
+      rects.push(row(height - 1 - index, &bottom_left, &bottom_right, index as usize));
     }
   }
   XFIXES.with(|xfixes| {
@@ -486,42 +489,54 @@ fn round_corners(xid: c_ulong, gtk_window: &gtk::ApplicationWindow, size: Physic
   });
 }
 
-/// The radius of the window's top and bottom corners, in device pixels, measured from the
-/// window GTK draws, as GTK has no way to ask for it. Chromium measures GTK's frame the same
-/// way
-fn corner_radii(gtk_window: &gtk::ApplicationWindow) -> [u32; 2] {
+/// How far in from the side GTK draws each corner's rows fully opaque, in device pixels, from
+/// the window's edge inwards, for the top left, top right, bottom left and bottom right corners.
+/// Measured from the window GTK draws, as GTK has no way to ask for its radius, as Chromium
+/// measures GTK's frame
+fn corner_insets(gtk_window: &gtk::ApplicationWindow) -> [Vec<u32>; 4] {
   use gtk::prelude::*;
 
   // Wider than any theme rounds a window's corners
   const PATCH: f32 = 48.0;
   let Some(renderer) = gtk_window.native().and_then(|native| native.renderer()) else {
-    return [0, 0];
+    return Default::default();
   };
-  let height = gtk_window.height() as f32;
+  let (width, height) = (gtk_window.width() as f32, gtk_window.height() as f32);
   // The window as GTK draws it, without the shadow around it
   let paintable = gtk::WidgetPaintable::new(Some(gtk_window));
   let snapshot = gtk::Snapshot::new();
-  paintable.snapshot(&snapshot, f64::from(gtk_window.width()), f64::from(height));
+  paintable.snapshot(&snapshot, f64::from(width), f64::from(height));
   let Some(node) = snapshot.to_node() else {
-    return [0, 0];
+    return Default::default();
   };
-  // Down the left edge from a corner until the window is opaque: the arc's height there, its
-  // antialiased edge included, is the radius
-  let radius = |y: f32, from_bottom: bool| {
-    let patch = gtk::graphene::Rect::new(0.0, y, PATCH, PATCH);
-    let texture = renderer.render_texture(&node, Some(&patch));
-    let (width, rows) = (texture.width() as usize, texture.height() as usize);
-    if width == 0 || rows == 0 {
-      return 0;
+  let scale = f64::from(gtk_window.scale_factor().max(1));
+  let corner = |left: bool, upper: bool| {
+    let x = if left { 0.0 } else { (width - PATCH).max(0.0) };
+    let y = if upper { 0.0 } else { (height - PATCH).max(0.0) };
+    let texture = renderer.render_texture(&node, Some(&gtk::graphene::Rect::new(x, y, PATCH, PATCH)));
+    let (columns, rows) = (texture.width() as usize, texture.height() as usize);
+    if columns == 0 || rows == 0 {
+      return Vec::new();
     }
-    let mut pixels = vec![0u8; width * rows * 4];
-    texture.download(&mut pixels, width * 4);
-    let clear = (0..rows)
-      .map(|row| if from_bottom { rows - 1 - row } else { row })
-      .take_while(|&row| pixels[row * width * 4 + 3] < 250)
-      .count();
-    let device_per_pixel = f64::from(gtk_window.scale_factor()) * f64::from(PATCH) / rows as f64;
-    (clear as f64 * device_per_pixel).round() as u32
+    let mut pixels = vec![0u8; columns * rows * 4];
+    texture.download(&mut pixels, columns * 4);
+    let opaque = |column: usize, row: usize| pixels[(row * columns + column) * 4 + 3] == 255;
+    // The texture's pixels per device pixel
+    let ratio = columns as f64 / (f64::from(PATCH) * scale);
+    let mut insets = Vec::new();
+    for device_row in 0..(f64::from(PATCH) * scale) as usize {
+      let row = ((device_row as f64 * ratio) as usize).min(rows - 1);
+      let row = if upper { row } else { rows - 1 - row };
+      let clear = (0..columns)
+        .map(|index| if left { index } else { columns - 1 - index })
+        .take_while(|&column| !opaque(column, row))
+        .count();
+      if clear == 0 || clear == columns {
+        break;
+      }
+      insets.push((clear as f64 / ratio).ceil() as u32);
+    }
+    insets
   };
-  [radius(0.0, false), radius((height - PATCH).max(0.0), true)]
+  [corner(true, true), corner(false, true), corner(true, false), corner(false, false)]
 }

@@ -2763,6 +2763,12 @@ pub fn sync_theme(app: &AppHandle) {
         }
         push_state(&app);
         repaint_page_backgrounds(&app);
+        #[cfg(target_os = "linux")]
+        for (label, window) in app.windows() {
+            if is_tab_window(&label) {
+                let _ = window.set_background_color(Some(window_background(&app)));
+            }
+        }
         crate::settings::apply_theme(&app, &theme);
         crate::prompt::apply_theme(&app, &theme);
         #[cfg(windows)]
@@ -2920,6 +2926,17 @@ pub fn in_front(app: &AppHandle) -> bool {
     any_focused(app)
 }
 
+/// A tab window's own background. On Linux it's the tab bar's, as GTK draws the window's
+/// rounded corners in it around the tab bar's
+fn window_background(app: &AppHandle) -> tauri::window::Color {
+    let fallback = tauri::window::Color(44, 44, 44, 255);
+    if cfg!(target_os = "linux") {
+        theme(app).and_then(|theme| crate::settings::theme_color(&theme, "bgSecondary")).unwrap_or(fallback)
+    } else {
+        fallback
+    }
+}
+
 /// Makes a window for tabs, `size` within. Its own webview is the tab bar;
 /// tabs are added as child webviews below it
 pub fn build_window(app: &AppHandle, label: &str, size: LogicalSize<f64>, visible: bool) -> tauri::Result<Window> {
@@ -2929,7 +2946,7 @@ pub fn build_window(app: &AppHandle, label: &str, size: LogicalSize<f64>, visibl
         .inner_size(size.width, size.height)
         .min_inner_size(800.0, 600.0)
         .visible(visible)
-        .background_color(tauri::window::Color(44, 44, 44, 255));
+        .background_color(window_background(app));
     #[cfg(target_os = "macos")]
     {
         builder = builder.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
