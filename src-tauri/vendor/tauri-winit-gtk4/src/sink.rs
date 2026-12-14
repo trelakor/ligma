@@ -5,7 +5,7 @@ use winit_core::event::WindowEvent;
 use winit_core::window::WindowId;
 
 use crate::event_loop::Event;
-use crate::window::WindowCommand;
+use crate::window::{Shell, WindowCommand};
 
 #[derive(Debug, Default)]
 pub(crate) struct CommandSink {
@@ -16,7 +16,7 @@ pub(crate) struct CommandSink {
 pub(crate) enum Command {
     Window { window_id: WindowId, command: WindowCommand },
     // Used by `Window::drop`, where the weak window registry may no longer upgrade.
-    CloseWindow(gtk4::ApplicationWindow),
+    CloseWindow(Shell),
 }
 
 impl CommandSink {
@@ -31,7 +31,7 @@ impl CommandSink {
     }
 
     #[inline]
-    pub(crate) fn push_close_window(&mut self, window: gtk4::ApplicationWindow) {
+    pub(crate) fn push_close_window(&mut self, window: Shell) {
         self.commands.push(Command::CloseWindow(window));
     }
 

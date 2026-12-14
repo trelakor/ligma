@@ -56,10 +56,23 @@ pub trait EventLoopBuilderExtGtk4 {
 ///
 /// [`Window`]: winit_core::window::Window
 pub trait WindowExtGtk4 {
-    /// Returns the underlying GTK application window.
+    /// Returns the underlying GTK application window, which a popup, a window built with a
+    /// parent of this event loop, doesn't have
     ///
     /// GTK objects must be used according to GTK's thread and main-context rules.
     fn gtk_window(&self) -> Option<gtk4::ApplicationWindow>;
+
+    /// Returns the popover a popup is, a window built with a parent of this event loop: a
+    /// surface the desktop places in its parent, an `xdg_popup` on Wayland
+    fn gtk_popover(&self) -> Option<gtk4::Popover>;
+
+    /// Puts `child` in the window, as its only content. A popup is as large as its size says
+    /// whatever the size its content asks for
+    fn set_child(&self, child: &gtk4::Widget);
+
+    /// Makes a popup a popup of `parent` instead, in which it's placed from then on. It's
+    /// hidden as it changes parent
+    fn set_parent_window(&self, parent: &dyn CoreWindow);
 
     /// Whether an undecorated window keeps GTK's frame without its title bar: its shadow,
     /// rounded corners and resize edges. See [`WindowAttributesGtk4::with_undecorated_shadow`]
@@ -69,7 +82,24 @@ pub trait WindowExtGtk4 {
 impl WindowExtGtk4 for dyn CoreWindow + '_ {
     #[inline]
     fn gtk_window(&self) -> Option<gtk4::ApplicationWindow> {
-        Some(self.cast_ref::<Window>()?.gtk_window())
+        self.cast_ref::<Window>()?.gtk_window()
+    }
+
+    #[inline]
+    fn gtk_popover(&self) -> Option<gtk4::Popover> {
+        self.cast_ref::<Window>()?.gtk_popover()
+    }
+
+    fn set_child(&self, child: &gtk4::Widget) {
+        if let Some(window) = self.cast_ref::<Window>() {
+            window.set_child(child);
+        }
+    }
+
+    fn set_parent_window(&self, parent: &dyn CoreWindow) {
+        if let (Some(window), Some(parent)) = (self.cast_ref::<Window>(), parent.cast_ref::<Window>()) {
+            window.set_parent_window(parent);
+        }
     }
 
     fn set_undecorated_shadow(&self, shadow: bool) {

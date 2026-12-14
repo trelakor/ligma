@@ -31,18 +31,112 @@ mod pointers;
 mod touches;
 
 const TRANSPARENT_WINDOW_CSS_CLASS: &str = "winit-transparent-window";
-const TRANSPARENT_WINDOW_CSS: &str = r#"
+const POPUP_CSS_CLASS: &str = "winit-popup";
+/// A popup without the frame GTK's theme gives popovers: its border, rounded corners and shadow
+const FLAT_POPUP_CSS_CLASS: &str = "winit-flat-popup";
+// GTK draws a popover's background, frame and shadow on its `contents` node, around a padding
+// that's left out here, the window's content going to its edges as a toplevel's does
+const WINDOW_CSS: &str = r#"
 .winit-transparent-window {
     background-color: transparent;
 }
+popover.winit-popup > contents {
+    padding: 0;
+}
+popover.winit-popup.winit-transparent-window > contents {
+    background: none;
+}
+popover.winit-popup.winit-flat-popup > contents {
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
+}
 "#;
+
+/// What a window is to GTK: a toplevel, or a popup of another window. They're GDK's two kinds
+/// of surface, an `xdg_toplevel` and an `xdg_popup` on Wayland
+#[derive(Clone, Debug)]
+pub(crate) enum Shell {
+    Toplevel(gtk4::ApplicationWindow),
+    Popup(gtk4::Popover),
+}
+
+impl Shell {
+    pub(crate) fn widget(&self) -> &gtk4::Widget {
+        match self {
+            Shell::Toplevel(window) => window.upcast_ref(),
+            Shell::Popup(popover) => popover.upcast_ref(),
+        }
+    }
+
+    pub(crate) fn toplevel(&self) -> Option<&gtk4::ApplicationWindow> {
+        match self {
+            Shell::Toplevel(window) => Some(window),
+            Shell::Popup(_) => None,
+        }
+    }
+
+    pub(crate) fn popup(&self) -> Option<&gtk4::Popover> {
+        match self {
+            Shell::Toplevel(_) => None,
+            Shell::Popup(popover) => Some(popover),
+        }
+    }
+
+    fn surface(&self) -> Option<gtk4::gdk::Surface> {
+        surface_of(self.widget())
+    }
+
+    fn child(&self) -> Option<gtk4::Widget> {
+        match self {
+            Shell::Toplevel(window) => window.child(),
+            Shell::Popup(popover) => popover.child(),
+        }
+    }
+
+    /// The widget this window's popups are children of, which they're placed in: its content,
+    /// which GTK lays out, presenting the popups as it does
+    fn popup_parent(&self) -> gtk4::Widget {
+        self.child().unwrap_or_else(|| self.widget().clone())
+    }
+
+    /// Closes the window for good
+    pub(crate) fn destroy(&self) {
+        match self {
+            Shell::Toplevel(window) => window.destroy(),
+            Shell::Popup(popover) => {
+                popover.set_visible(false);
+                if popover.parent().is_some() {
+                    popover.unparent();
+                }
+                // What `destroy` does to a toplevel: a widget is otherwise only destroyed with
+                // its last reference.
+                // SAFETY: the window is closed, and nothing uses its popover from here on
+                unsafe { popover.run_dispose() };
+            },
+        }
+    }
+}
+
+/// The surface `widget` is the root of, once it's realized
+fn surface_of(widget: &gtk4::Widget) -> Option<gtk4::gdk::Surface> {
+    widget.dynamic_cast_ref::<gtk4::Native>().and_then(|native| native.surface())
+}
 
 /// GTK4-backed winit window.
 ///
-/// The window owns a [`gtk4::ApplicationWindow`] and translates GTK/GDK events
-/// into winit window events. Access to the underlying GTK object is available
-/// through [`WindowExtGtk4`](crate::WindowExtGtk4); callers must follow GTK's
-/// thread and main-context rules when using it.
+/// The window owns a [`gtk4::ApplicationWindow`], or a [`gtk4::Popover`] when it was built
+/// with a parent window of this event loop, and translates GTK/GDK events into winit window
+/// events. Access to the underlying GTK object is available through
+/// [`WindowExtGtk4`](crate::WindowExtGtk4); callers must follow GTK's thread and main-context
+/// rules when using it.
+///
+/// A window with a parent is a popup of it, which the desktop places: where its position
+/// says, counted from the top left of its parent's content, moved only to stay on screen. It
+/// follows its parent, stays above it, and never shows in a taskbar. Built active, it takes
+/// the keyboard while shown, and GTK hides it at a click outside it or when its parent loses
+/// the keyboard, which is reported as its losing focus. Otherwise it leaves the keyboard
+/// where it is
 ///
 /// Raw window handles are captured after GTK realizes the window surface. The
 /// handle reflects the active GDK backend, currently Wayland or X11, and can be
@@ -61,7 +155,11 @@ impl Deref for Window {
 pub struct UnownedWindow {
     window_id: WindowId,
 
-    pub(crate) gtk_window: gtk4::ApplicationWindow,
+    pub(crate) shell: Shell,
+    /// The widget a popup is a child of, and what takes it out of there when that widget goes
+    popup_parent: Mutex<Option<(gtk4::glib::WeakRef<gtk4::Widget>, gtk4::glib::SignalHandlerId)>>,
+    /// The frame clock redraws are timed by, a popup's being its parent's
+    redraw_clock: Mutex<Option<(gtk4::gdk::FrameClock, gtk4::glib::SignalHandlerId)>>,
     xwindow: Mutex<Option<crate::x11::GtkXWindow>>,
     wayland: Mutex<Option<crate::wayland::GtkWaylandWindow>>,
     pointer_device: Mutex<Option<gtk4::gdk::Device>>,
@@ -129,6 +227,8 @@ pub(crate) struct WindowState {
     cursor: Cursor,
     cursor_visible: bool,
     cursor_grab_mode: CursorGrabMode,
+    /// Whether the pointer goes through the window to what's under it
+    cursor_passes: bool,
     frame_clock_state: FrameClockState,
 }
 
@@ -177,8 +277,12 @@ impl Window {
         Ok(Self(UnownedWindow::new(event_loop, attributes)?))
     }
 
-    pub(crate) fn gtk_window(&self) -> gtk4::ApplicationWindow {
-        self.gtk_window.clone()
+    pub(crate) fn gtk_window(&self) -> Option<gtk4::ApplicationWindow> {
+        self.shell.toplevel().cloned()
+    }
+
+    pub(crate) fn gtk_popover(&self) -> Option<gtk4::Popover> {
+        self.shell.popup().cloned()
     }
 }
 
@@ -201,7 +305,17 @@ impl UnownedWindow {
         // synchronously realize the widget and re-enter callbacks that mutate it.
         let app = event_loop.shared.borrow().app.clone();
 
-        let scale_factor = guessed_monitor().map(|monitor| monitor.scale()).unwrap_or(1.0);
+        // A parent that's a window of this event loop has this one as its popup. Any other is
+        // an X11 window this one is put into
+        let parent = attributes
+            .parent_window()
+            .copied()
+            .and_then(|handle| event_loop.window_with_handle(handle));
+
+        let scale_factor = match &parent {
+            Some(parent) => parent.scale_factor(),
+            None => guessed_monitor().map(|monitor| monitor.scale()).unwrap_or(1.0),
+        };
 
         let surface_size = attributes
             .surface_size
@@ -213,7 +327,7 @@ impl UnownedWindow {
 
         let surface_attributes = InitialSurfaceAttributes {
             position,
-            parent_window: attributes.parent_window().copied(),
+            parent_window: attributes.parent_window().copied().filter(|_| parent.is_none()),
         };
 
         let fullscreen = effective_fullscreen(attributes.fullscreen);
@@ -224,34 +338,49 @@ impl UnownedWindow {
         let enabled_buttons = attributes.enabled_buttons;
         let cursor = attributes.cursor.clone();
 
-        let mut builder = gtk4::ApplicationWindow::builder()
-            .application(&app)
-            .title(attributes.title.as_str())
-            .default_width(surface_size.width as i32)
-            .default_height(surface_size.height as i32)
-            .resizable(attributes.resizable)
-            // GTK only exposes the close button through the native toplevel API.
-            // Minimize/maximize hints require taking over the titlebar, so winit-gtk4 leaves them
-            // to the compositor/window manager.
-            .deletable(enabled_buttons.contains(WindowButtons::CLOSE))
-            .maximized(maximized)
-            .fullscreened(fullscreened);
-
-        // GTK4/GDK exposes minimum toplevel size, but no maximum-size constraint.
-        if let Some(min_surface_size) = attributes.min_surface_size {
-            let (width, height): (i32, i32) =
-                min_surface_size.to_logical::<i32>(scale_factor).into();
-            builder = builder.width_request(width).height_request(height);
-        }
-
         let initial_cursor = gdk_cursor_from_cursor(&cursor);
-        if let Some(cursor) = initial_cursor.as_ref() {
-            builder = builder.cursor(cursor);
-        }
+        let shell = if parent.is_some() {
+            let popover = gtk4::Popover::new();
+            popover.add_css_class(POPUP_CSS_CLASS);
+            popover.set_has_arrow(false);
+            // Its top left where its position says
+            popover.set_position(gtk4::PositionType::Bottom);
+            popover.set_halign(gtk4::Align::Start);
+            // With the keyboard comes GTK's hiding it at a click outside it
+            popover.set_autohide(attributes.active);
+            if let Some(cursor) = initial_cursor.as_ref() {
+                popover.set_cursor(Some(cursor));
+            }
+            Shell::Popup(popover)
+        } else {
+            let mut builder = gtk4::ApplicationWindow::builder()
+                .application(&app)
+                .title(attributes.title.as_str())
+                .default_width(surface_size.width as i32)
+                .default_height(surface_size.height as i32)
+                .resizable(attributes.resizable)
+                // GTK only exposes the close button through the native toplevel API.
+                // Minimize/maximize hints require taking over the titlebar, so winit-gtk4 leaves
+                // them to the compositor/window manager.
+                .deletable(enabled_buttons.contains(WindowButtons::CLOSE))
+                .maximized(maximized)
+                .fullscreened(fullscreened);
 
-        let gtk_window = builder.build();
-        apply_frame(&gtk_window, decorated, undecorated_shadow);
-        let window_id = WindowId::from_raw(gtk_window.as_ptr() as usize);
+            // GTK4/GDK exposes minimum toplevel size, but no maximum-size constraint.
+            if let Some(min_surface_size) = attributes.min_surface_size {
+                let (width, height): (i32, i32) =
+                    min_surface_size.to_logical::<i32>(scale_factor).into();
+                builder = builder.width_request(width).height_request(height);
+            }
+
+            if let Some(cursor) = initial_cursor.as_ref() {
+                builder = builder.cursor(cursor);
+            }
+
+            Shell::Toplevel(builder.build())
+        };
+        apply_frame(&shell, decorated, undecorated_shadow);
+        let window_id = WindowId::from_raw(shell.widget().as_ptr() as usize);
 
         let title = attributes.title;
         let visible = attributes.visible;
@@ -260,7 +389,7 @@ impl UnownedWindow {
         let window_icon = attributes.window_icon;
 
         let preferred_theme = attributes.preferred_theme;
-        let settings = WidgetExt::settings(&gtk_window);
+        let settings = shell.widget().settings();
         apply_theme(&settings, preferred_theme);
         let theme = Some(theme_from_settings(&settings));
 
@@ -290,11 +419,12 @@ impl UnownedWindow {
             cursor,
             cursor_visible: true,
             cursor_grab_mode: CursorGrabMode::None,
+            cursor_passes: false,
             frame_clock_state: FrameClockState::None,
         };
         let state = Arc::new(Mutex::new(state));
 
-        install_transparency_css(&gtk_window);
+        install_css(shell.widget());
 
         let commands = event_loop.shared.borrow().commands.clone();
         let requests = Arc::new(WindowRequests {
@@ -306,7 +436,9 @@ impl UnownedWindow {
             context: event_loop.context.clone(),
             commands,
             requests,
-            gtk_window,
+            shell,
+            popup_parent: Mutex::new(None),
+            redraw_clock: Mutex::new(None),
             display_handle: event_loop.display_handle,
             window_handle: Mutex::new(None),
             xwindow: Mutex::new(None),
@@ -321,19 +453,23 @@ impl UnownedWindow {
 
         Self::connect_events(
             event_loop,
-            &window.gtk_window,
+            &window.shell,
             window.id(),
             Arc::downgrade(&window),
             surface_attributes,
         );
 
-        // Realize before `present()` so that X11-only initial state, such as
-        // position and window level, can be applied before the window is shown.
-        WidgetExt::realize(&window.gtk_window);
-        Self::connect_redraw(&window.gtk_window, Arc::downgrade(&window));
-
-        let window_handle = raw_window_handle(&window.gtk_window);
-        *window.window_handle.lock().unwrap() = window_handle;
+        if let Some(position) = position {
+            window.set_popup_position(position.to_logical(scale_factor));
+        }
+        // A popup's surface is made in its parent's
+        if let Some(parent) = &parent {
+            window.set_popup_parent(&parent.shell.popup_parent());
+        } else {
+            // Realize before `present()` so that X11-only initial state, such as
+            // position and window level, can be applied before the window is shown.
+            WidgetExt::realize(window.shell.widget());
+        }
 
         window.set_window_icon(window_icon.as_ref());
         window.set_transparent(attributes.transparent);
@@ -342,7 +478,7 @@ impl UnownedWindow {
         }
 
         if visible {
-            window.gtk_window.present();
+            window.set_shown(true);
         }
 
         Ok(window)
@@ -361,7 +497,7 @@ impl UnownedWindow {
             return false;
         }
 
-        if self.gtk_window.frame_clock().is_none() {
+        if self.shell.widget().frame_clock().is_none() {
             return self.requests.take_redraw_requested();
         }
 
@@ -376,6 +512,10 @@ impl UnownedWindow {
         self.requests.take_redraw_requested()
     }
 
+    pub(crate) fn raw_handle(&self) -> Option<rwh_06::RawWindowHandle> {
+        *self.window_handle.lock().unwrap()
+    }
+
     pub(crate) fn xwindow(&self) -> std::sync::MutexGuard<'_, Option<crate::x11::GtkXWindow>> {
         self.xwindow.lock().unwrap()
     }
@@ -386,31 +526,37 @@ impl UnownedWindow {
 
     fn connect_events(
         event_loop: &ActiveEventLoop,
-        gtk_window: &gtk4::ApplicationWindow,
+        shell: &Shell,
         window_id: WindowId,
         window: Weak<UnownedWindow>,
         surface_attributes: InitialSurfaceAttributes,
     ) {
-        Self::connect_close_request(event_loop, gtk_window, window.clone());
-        Self::connect_destroy(event_loop, gtk_window, window_id);
-        Self::connect_focus(event_loop, gtk_window, window.clone());
-        Self::connect_surface_events(event_loop, gtk_window, window.clone(), surface_attributes);
-        Self::connect_maximized(gtk_window, window.clone());
-        Self::connect_fullscreen(gtk_window, window.clone());
-        Self::connect_decorated(gtk_window, window.clone());
-        Self::connect_theme(event_loop, gtk_window, window.clone());
-        crate::dnd::connect_ingoing_drag(event_loop, gtk_window, window.clone());
-        keyboards::connect(event_loop, gtk_window, window.clone());
-        pointers::connect(event_loop, gtk_window, window.clone());
-        touches::connect(event_loop, gtk_window, window);
+        let widget = shell.widget();
+        match shell {
+            Shell::Toplevel(gtk_window) => {
+                Self::connect_close_request(event_loop, gtk_window, window.clone());
+                Self::connect_focus(event_loop, gtk_window, window.clone());
+                Self::connect_maximized(gtk_window, window.clone());
+                Self::connect_fullscreen(gtk_window, window.clone());
+                Self::connect_decorated(gtk_window, window.clone());
+            },
+            Shell::Popup(popover) => Self::connect_popup_focus(event_loop, popover, window.clone()),
+        }
+        Self::connect_destroy(event_loop, widget, window_id);
+        Self::connect_surface_events(event_loop, widget, window.clone(), surface_attributes);
+        Self::connect_theme(event_loop, widget, window.clone());
+        crate::dnd::connect_ingoing_drag(event_loop, widget, window.clone());
+        keyboards::connect(event_loop, widget, window.clone());
+        pointers::connect(event_loop, widget, window.clone());
+        touches::connect(event_loop, widget, window);
     }
 
-    fn connect_redraw(gtk_window: &gtk4::ApplicationWindow, window: Weak<UnownedWindow>) {
-        let Some(frame_clock) = gtk_window.frame_clock() else {
+    fn connect_redraw(&self, window: Weak<UnownedWindow>) {
+        let Some(frame_clock) = self.shell.widget().frame_clock() else {
             return;
         };
 
-        frame_clock.connect_update(move |_| {
+        let handler = frame_clock.connect_update(move |_| {
             let Some(window) = window.upgrade() else {
                 return;
             };
@@ -419,6 +565,13 @@ impl UnownedWindow {
                 window.state.lock().unwrap().frame_clock_state = FrameClockState::Received;
             }
         });
+        *self.redraw_clock.lock().unwrap() = Some((frame_clock, handler));
+    }
+
+    fn disconnect_redraw(&self) {
+        if let Some((frame_clock, handler)) = self.redraw_clock.lock().unwrap().take() {
+            frame_clock.disconnect(handler);
+        }
     }
 
     fn connect_close_request(
@@ -439,13 +592,9 @@ impl UnownedWindow {
         });
     }
 
-    fn connect_destroy(
-        event_loop: &ActiveEventLoop,
-        gtk_window: &gtk4::ApplicationWindow,
-        window_id: WindowId,
-    ) {
+    fn connect_destroy(event_loop: &ActiveEventLoop, widget: &gtk4::Widget, window_id: WindowId) {
         let shared = event_loop.shared.clone();
-        gtk_window.connect_destroy(move |_| {
+        widget.connect_destroy(move |_| {
             let mut shared = shared.borrow_mut();
             shared.windows.remove(&window_id);
             shared.events_sink.push_window_event(WindowEvent::Destroyed, window_id);
@@ -460,51 +609,79 @@ impl UnownedWindow {
         let shared = event_loop.shared.clone();
 
         gtk_window.connect_is_active_notify(move |gtk_window| {
-            let focused = gtk_window.is_active();
-            let modifiers = if focused {
-                let modifiers = WidgetExt::display(gtk_window)
-                    .default_seat()
-                    .and_then(|seat| seat.keyboard())
-                    .map(|keyboard| keyboard.modifier_state())
-                    .unwrap_or_else(gtk4::gdk::ModifierType::empty);
-
-                keyboards::gdk_mods_to_winit_mods(modifiers)
-            } else {
-                ModifiersState::empty()
-            };
-
-            let Some(window) = window.upgrade() else {
-                return;
-            };
-            let window_id = window.id();
-
-            {
-                let mut state = window.state.lock().unwrap();
-                if state.has_focus == focused {
-                    return;
-                }
-
-                state.has_focus = focused;
-                state.modifiers = modifiers;
-                if !focused {
-                    state.held_key_press = None;
-                }
-            }
-
-            let mut shared = shared.borrow_mut();
-            let event_sink = &mut shared.events_sink;
-            if focused {
-                let focus_event = WindowEvent::Focused(true);
-                let mods_event = WindowEvent::ModifiersChanged(modifiers.into());
-                event_sink.push_window_event(focus_event, window_id);
-                event_sink.push_window_event(mods_event, window_id);
-            } else {
-                let mods_event = WindowEvent::ModifiersChanged(ModifiersState::empty().into());
-                let focus_event = WindowEvent::Focused(false);
-                event_sink.push_window_event(mods_event, window_id);
-                event_sink.push_window_event(focus_event, window_id);
+            if let Some(window) = window.upgrade() {
+                window.set_focused(&shared, gtk_window.is_active());
             }
         });
+    }
+
+    /// A popup that takes the keyboard has it for as long as it's shown: GTK hides it when
+    /// the keyboard goes anywhere else
+    fn connect_popup_focus(
+        event_loop: &ActiveEventLoop,
+        popover: &gtk4::Popover,
+        window: Weak<UnownedWindow>,
+    ) {
+        let shared = event_loop.shared.clone();
+        let window_on_map = window.clone();
+        popover.connect_map(move |popover| {
+            if let Some(window) = window_on_map.upgrade().filter(|_| popover.is_autohide()) {
+                window.set_focused(&shared, true);
+            }
+        });
+
+        let shared = event_loop.shared.clone();
+        popover.connect_unmap(move |_| {
+            if let Some(window) = window.upgrade() {
+                window.set_focused(&shared, false);
+            }
+        });
+    }
+
+    fn set_focused(&self, shared: &Rc<RefCell<SharedState>>, focused: bool) {
+        let modifiers = if focused {
+            let modifiers = self
+                .shell
+                .widget()
+                .display()
+                .default_seat()
+                .and_then(|seat| seat.keyboard())
+                .map(|keyboard| keyboard.modifier_state())
+                .unwrap_or_else(gtk4::gdk::ModifierType::empty);
+
+            keyboards::gdk_mods_to_winit_mods(modifiers)
+        } else {
+            ModifiersState::empty()
+        };
+
+        let window_id = self.id();
+
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.has_focus == focused {
+                return;
+            }
+
+            state.has_focus = focused;
+            state.modifiers = modifiers;
+            if !focused {
+                state.held_key_press = None;
+            }
+        }
+
+        let mut shared = shared.borrow_mut();
+        let event_sink = &mut shared.events_sink;
+        if focused {
+            let focus_event = WindowEvent::Focused(true);
+            let mods_event = WindowEvent::ModifiersChanged(modifiers.into());
+            event_sink.push_window_event(focus_event, window_id);
+            event_sink.push_window_event(mods_event, window_id);
+        } else {
+            let mods_event = WindowEvent::ModifiersChanged(ModifiersState::empty().into());
+            let focus_event = WindowEvent::Focused(false);
+            event_sink.push_window_event(mods_event, window_id);
+            event_sink.push_window_event(focus_event, window_id);
+        }
     }
 
     fn connect_maximized(gtk_window: &gtk4::ApplicationWindow, window: Weak<UnownedWindow>) {
@@ -550,32 +727,41 @@ impl UnownedWindow {
 
     fn connect_surface_events(
         event_loop: &ActiveEventLoop,
-        gtk_window: &gtk4::ApplicationWindow,
+        widget: &gtk4::Widget,
         window: Weak<UnownedWindow>,
         surface_attributes: InitialSurfaceAttributes,
     ) {
         let window_on_map = window.clone();
+        let window_on_unrealize = window.clone();
 
         let shared = event_loop.shared.clone();
         let xconn = event_loop.xconn.clone();
-        gtk_window.connect_realize(move |gtk_window| {
-            let Some(surface) = gtk_window.surface() else {
+        // Each time for a popup, which has a new surface in every parent it's given
+        widget.connect_realize(move |widget| {
+            let Some(surface) = surface_of(widget) else {
                 return;
             };
+            let popup = widget.is::<gtk4::Popover>();
 
             Self::connect_scale_factor(&shared, &surface, window.clone());
             Self::connect_surface_layout(&shared, &surface, window.clone());
-            Self::connect_moved(&shared, &surface, window.clone());
-            Self::connect_toplevel_state(&shared, &surface, window.clone());
+            if !popup {
+                Self::connect_moved(&shared, &surface, window.clone());
+            }
+            Self::connect_surface_state(&shared, &surface, window.clone());
 
+            let weak = window.clone();
             let Some(window) = window.upgrade() else {
                 return;
             };
+            window.connect_redraw(weak);
 
-            // Store backend window handles for later use.
-            let xconn = xconn.clone();
+            // Store backend window handles for later use. GDK places a popup, and stacks it, so
+            // its X11 window is left to it
+            let xconn = xconn.clone().filter(|_| !popup);
             let xwindow = xconn.and_then(|x| crate::x11::GtkXWindow::from_surface(&surface, x));
             let wayland = crate::wayland::GtkWaylandWindow::from_surface(&surface);
+            *window.window_handle.lock().unwrap() = raw_window_handle(&surface);
 
             if let Some(xwindow) = &xwindow {
                 let parent = surface_attributes.parent_window.and_then(crate::x11::parent_window);
@@ -592,7 +778,18 @@ impl UnownedWindow {
             *window.wayland.lock().unwrap() = wayland;
         });
 
-        gtk_window.connect_map(move |_| {
+        widget.connect_unrealize(move |_| {
+            let Some(window) = window_on_unrealize.upgrade() else {
+                return;
+            };
+
+            window.disconnect_redraw();
+            window.window_handle.lock().unwrap().take();
+            window.xwindow.lock().unwrap().take();
+            window.wayland.lock().unwrap().take();
+        });
+
+        widget.connect_map(move |_| {
             let Some(window) = window_on_map.upgrade() else {
                 return;
             };
@@ -660,32 +857,34 @@ impl UnownedWindow {
         });
     }
 
-    fn connect_toplevel_state(
+    fn connect_surface_state(
         shared: &Rc<RefCell<SharedState>>,
         surface: &gtk4::gdk::Surface,
         window: Weak<UnownedWindow>,
     ) {
-        let Ok(toplevel) = surface.clone().downcast::<gtk4::gdk::Toplevel>() else {
-            return;
-        };
+        let toplevel = surface.clone().downcast::<gtk4::gdk::Toplevel>().ok();
 
         if let Some(window) = window.upgrade() {
-            let is_minimized = toplevel.state().contains(gtk4::gdk::ToplevelState::MINIMIZED);
-            window.state.lock().unwrap().minimized = is_minimized;
+            if let Some(toplevel) = &toplevel {
+                let is_minimized = toplevel.state().contains(gtk4::gdk::ToplevelState::MINIMIZED);
+                window.state.lock().unwrap().minimized = is_minimized;
+            }
             Self::update_occluded(shared, surface, &window);
         }
 
-        let window_on_state = window.clone();
-        let shared_on_state = shared.clone();
-        toplevel.connect_state_notify(move |toplevel| {
-            let Some(window) = window_on_state.upgrade() else {
-                return;
-            };
+        if let Some(toplevel) = toplevel {
+            let window_on_state = window.clone();
+            let shared_on_state = shared.clone();
+            toplevel.connect_state_notify(move |toplevel| {
+                let Some(window) = window_on_state.upgrade() else {
+                    return;
+                };
 
-            let is_minimized = toplevel.state().contains(gtk4::gdk::ToplevelState::MINIMIZED);
-            window.state.lock().unwrap().minimized = is_minimized;
-            Self::update_occluded(&shared_on_state, toplevel.upcast_ref(), &window);
-        });
+                let is_minimized = toplevel.state().contains(gtk4::gdk::ToplevelState::MINIMIZED);
+                window.state.lock().unwrap().minimized = is_minimized;
+                Self::update_occluded(&shared_on_state, toplevel.upcast_ref(), &window);
+            });
+        }
 
         // GDK marks the surface mapped once the server has mapped it, so what
         // draws into it from then on is seen
@@ -726,10 +925,19 @@ impl UnownedWindow {
             };
 
             // The window's size, which GTK just laid it out at. Its surface is larger by the
-            // shadow when GTK draws the frame
-            let width = window.gtk_window.width().max(0) as u32;
-            let height = window.gtk_window.height().max(0) as u32;
+            // shadow when GTK draws the frame, which a popup's content is inside of
+            let content = match &window.shell {
+                Shell::Toplevel(gtk_window) => Some(gtk_window.clone().upcast::<gtk4::Widget>()),
+                Shell::Popup(popover) => popover.child(),
+            };
+            let Some(content) = content else {
+                return;
+            };
+            let width = content.width().max(0) as u32;
+            let height = content.height().max(0) as u32;
             let logical_size = LogicalSize::new(width, height);
+            // GTK gives a popover the input region of its frame as it lays it out
+            window.apply_cursor_hittest();
 
             let surface_size = {
                 let mut state = window.state.lock().unwrap();
@@ -824,11 +1032,11 @@ impl UnownedWindow {
 
     fn connect_theme(
         event_loop: &ActiveEventLoop,
-        gtk_window: &gtk4::ApplicationWindow,
+        widget: &gtk4::Widget,
         window: Weak<UnownedWindow>,
     ) {
         let shared = event_loop.shared.clone();
-        let settings = WidgetExt::settings(gtk_window);
+        let settings = widget.settings();
 
         // The desktop's light or dark changed: followed unless the window has its own
         if settings.find_property(crate::COLOR_SCHEME).is_some() {
@@ -864,7 +1072,7 @@ impl UnownedWindow {
     }
 
     fn set_window_icon(&self, icon: Option<&Icon>) {
-        let Some(surface) = self.gtk_window.surface() else {
+        let Some(surface) = self.shell.surface() else {
             return;
         };
         let Ok(toplevel) = surface.downcast::<gtk4::gdk::Toplevel>() else {
@@ -879,31 +1087,122 @@ impl UnownedWindow {
     }
 
     fn set_fullscreen(&self, fullscreen: Option<&Fullscreen>) {
+        let Some(gtk_window) = self.shell.toplevel() else {
+            return;
+        };
         match fullscreen {
             Some(Fullscreen::Borderless(Some(monitor)) | Fullscreen::Exclusive(monitor, _)) => {
                 if let Some(monitor) = crate::monitor::gdk_monitor(monitor) {
-                    self.gtk_window.fullscreen_on_monitor(&monitor);
+                    gtk_window.fullscreen_on_monitor(&monitor);
                 } else {
-                    self.gtk_window.fullscreen();
+                    gtk_window.fullscreen();
                 }
             },
-            Some(Fullscreen::Borderless(None)) => self.gtk_window.fullscreen(),
-            Some(_) => self.gtk_window.fullscreen(),
-            None => self.gtk_window.unfullscreen(),
+            Some(Fullscreen::Borderless(None)) => gtk_window.fullscreen(),
+            Some(_) => gtk_window.fullscreen(),
+            None => gtk_window.unfullscreen(),
         }
     }
 
     fn set_transparent(&self, transparent: bool) {
+        let widget = self.shell.widget();
         if transparent {
-            self.gtk_window.add_css_class(TRANSPARENT_WINDOW_CSS_CLASS);
+            widget.add_css_class(TRANSPARENT_WINDOW_CSS_CLASS);
         } else {
-            self.gtk_window.remove_css_class(TRANSPARENT_WINDOW_CSS_CLASS);
+            widget.remove_css_class(TRANSPARENT_WINDOW_CSS_CLASS);
         }
     }
 
     fn set_cursor(&self, cursor: Cursor) {
         if let Some(cursor) = gdk_cursor_from_cursor(&cursor) {
-            self.gtk_window.set_cursor(Some(&cursor));
+            self.shell.widget().set_cursor(Some(&cursor));
+        }
+    }
+
+    /// Shows or hides the window. A popup comes up where its position says, in its parent
+    fn set_shown(&self, shown: bool) {
+        match &self.shell {
+            Shell::Toplevel(gtk_window) if shown => gtk_window.present(),
+            Shell::Toplevel(gtk_window) => gtk_window.set_visible(false),
+            Shell::Popup(popover) if shown => popover.popup(),
+            Shell::Popup(popover) => popover.popdown(),
+        }
+    }
+
+    /// Makes a popup a child of `parent`, in whose surface its own is then made
+    fn set_popup_parent(&self, parent: &gtk4::Widget) {
+        let Shell::Popup(popover) = &self.shell else {
+            return;
+        };
+        let mut current = self.popup_parent.lock().unwrap();
+        if popover.parent().as_ref() == Some(parent) {
+            return;
+        }
+        if let Some((old, handler)) = current.take() {
+            if let Some(old) = old.upgrade() {
+                old.disconnect(handler);
+            }
+        }
+        // Hidden first: a shown popover would come up in its new parent by itself
+        popover.set_visible(false);
+        if popover.parent().is_some() {
+            popover.unparent();
+        }
+        popover.set_parent(parent);
+        // GTK asks that a widget is not left with a popover when it goes
+        let weak = popover.downgrade();
+        let handler = parent.connect_destroy(move |_| {
+            if let Some(popover) = weak.upgrade() {
+                popover.set_visible(false);
+                if popover.parent().is_some() {
+                    popover.unparent();
+                }
+            }
+        });
+        *current = Some((parent.downgrade(), handler));
+        drop(current);
+        if parent.is_realized() {
+            WidgetExt::realize(popover);
+        }
+    }
+
+    /// Places a popup with its top left `position` logical pixels into its parent
+    fn set_popup_position(&self, position: dpi::LogicalPosition<i32>) {
+        if let Shell::Popup(popover) = &self.shell {
+            // GTK puts a popover under the rectangle it points to, from its left
+            let rect = gtk4::gdk::Rectangle::new(position.x, position.y - 1, 1, 1);
+            popover.set_pointing_to(Some(&rect));
+        }
+    }
+
+    /// Sizes a popup, which is as large as its content asks to be
+    fn set_popup_size(&self, size: LogicalSize<u32>) {
+        if let Shell::Popup(popover) = &self.shell {
+            self.state.lock().unwrap().surface_size = size;
+            if let Some(child) = popover.child() {
+                child.set_size_request(size.width as i32, size.height as i32);
+            }
+        }
+    }
+
+    pub(crate) fn set_child(&self, child: &gtk4::Widget) {
+        match &self.shell {
+            Shell::Toplevel(gtk_window) => gtk_window.set_child(Some(child)),
+            Shell::Popup(popover) => {
+                let size = self.state.lock().unwrap().surface_size;
+                child.set_size_request(size.width as i32, size.height as i32);
+                popover.set_child(Some(child));
+            },
+        }
+    }
+
+    /// The size the window is asked to be, in logical pixels
+    pub(crate) fn set_logical_size(&self, width: i32, height: i32) {
+        match &self.shell {
+            Shell::Toplevel(gtk_window) => gtk_window.set_default_size(width, height),
+            Shell::Popup(_) => {
+                self.set_popup_size(LogicalSize::new(width.max(0) as u32, height.max(0) as u32))
+            },
         }
     }
 
@@ -912,7 +1211,7 @@ impl UnownedWindow {
             return xwindow.set_cursor_grab(mode);
         }
 
-        let Some(surface) = self.gtk_window.surface() else {
+        let Some(surface) = self.shell.surface() else {
             return Err(NotSupportedError::new("GDK surface is not available").into());
         };
 
@@ -946,7 +1245,8 @@ impl UnownedWindow {
     }
 
     fn set_cursor_hittest(&self, hittest: bool) {
-        let Some(surface) = self.gtk_window.surface() else {
+        self.state.lock().unwrap().cursor_passes = !hittest;
+        let Some(surface) = self.shell.surface() else {
             return;
         };
 
@@ -959,13 +1259,24 @@ impl UnownedWindow {
         surface.queue_render();
     }
 
+    /// Lets the pointer through a window that was asked to, whose surface is new or whose
+    /// input region GTK has set since
+    fn apply_cursor_hittest(&self) {
+        if !self.state.lock().unwrap().cursor_passes {
+            return;
+        }
+        if let Some(surface) = self.shell.surface() {
+            surface.set_input_region(Some(&gtk4::cairo::Region::create()));
+        }
+    }
+
     fn schedule_redraw(&self) {
-        if let Some(frame_clock) = self.gtk_window.frame_clock() {
+        if let Some(frame_clock) = self.shell.widget().frame_clock() {
             self.state.lock().unwrap().frame_clock_state = FrameClockState::Requested;
             frame_clock.request_phase(gtk4::gdk::FrameClockPhase::UPDATE);
         }
 
-        if let Some(surface) = self.gtk_window.surface() {
+        if let Some(surface) = self.shell.surface() {
             surface.queue_render();
         }
     }
@@ -976,7 +1287,7 @@ impl UnownedWindow {
         actions: gtk4::gdk::DragAction,
         icon: Option<DragIcon>,
     ) -> Result<gtk4::gdk::Drag, RequestError> {
-        let Some(surface) = self.gtk_window.surface() else {
+        let Some(surface) = self.shell.surface() else {
             return Err(NotSupportedError::new("drag-and-drop requires a GDK surface").into());
         };
 
@@ -1006,7 +1317,7 @@ impl UnownedWindow {
     }
 
     fn drag_window(&self) -> Result<(), RequestError> {
-        let surface = self.gtk_window.surface();
+        let surface = self.shell.surface();
         let toplevel = surface.and_then(|surface| surface.downcast::<gtk4::gdk::Toplevel>().ok());
         let Some(toplevel) = toplevel else {
             let e = NotSupportedError::new("window dragging is not supported on this GDK surface");
@@ -1031,7 +1342,7 @@ impl UnownedWindow {
     }
 
     fn drag_resize_window(&self, direction: ResizeDirection) -> Result<(), RequestError> {
-        let surface = self.gtk_window.surface();
+        let surface = self.shell.surface();
         let toplevel = surface.and_then(|surface| surface.downcast::<gtk4::gdk::Toplevel>().ok());
         let Some(toplevel) = toplevel else {
             let e = "window resize dragging is not supported on this GDK surface";
@@ -1058,7 +1369,7 @@ impl UnownedWindow {
     }
 
     fn show_window_menu(&self) -> Result<(), RequestError> {
-        let surface = self.gtk_window.surface();
+        let surface = self.shell.surface();
         let toplevel = surface.and_then(|surface| surface.downcast::<gtk4::gdk::Toplevel>().ok());
         let Some(toplevel) = toplevel else {
             let e = NotSupportedError::new("window menu is not supported on this GDK surface");
@@ -1125,6 +1436,13 @@ impl Window {
         self.context.wakeup();
     }
 
+    /// Makes this popup a popup of `parent` instead, in which it's placed from then on
+    pub(crate) fn set_parent_window(&self, parent: &Window) {
+        if self.shell.popup().is_some() {
+            self.queue_command(WindowCommand::SetPopupParent(parent.shell.popup_parent()));
+        }
+    }
+
     pub(crate) fn set_undecorated_shadow(&self, shadow: bool) {
         let mut state = self.state.lock().unwrap();
         state.undecorated_shadow = shadow;
@@ -1136,7 +1454,7 @@ impl Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
-        self.commands.lock().unwrap().push_close_window(self.gtk_window.clone());
+        self.commands.lock().unwrap().push_close_window(self.shell.clone());
         self.context.wakeup();
     }
 }
@@ -1187,6 +1505,8 @@ impl CoreWindow for Window {
         if let Some(position) = self.0.outer_position() {
             return Ok(position);
         }
+
+        // Where a popup was put in its parent, or a toplevel was last seen on X11
 
         if let Some(position) = self.state.lock().unwrap().last_position {
             return Ok(position);
@@ -1431,7 +1751,7 @@ impl CoreWindow for Window {
     }
 
     fn set_cursor_hittest(&self, hittest: bool) -> Result<(), RequestError> {
-        if let Some(surface) = self.gtk_window.surface()
+        if let Some(surface) = self.shell.surface()
             && !surface.display().supports_input_shapes()
         {
             return Err(NotSupportedError::new(
@@ -1446,7 +1766,7 @@ impl CoreWindow for Window {
     }
 
     fn current_monitor(&self) -> Option<MonitorHandle> {
-        self.gtk_window.surface().and_then(|surface| crate::monitor::current_monitor(&surface))
+        self.shell.surface().and_then(|surface| crate::monitor::current_monitor(&surface))
     }
 
     fn available_monitors(&self) -> Box<dyn Iterator<Item = MonitorHandle>> {
@@ -1494,6 +1814,8 @@ pub(crate) enum WindowCommand {
     ShowWindowMenu,
     FocusWindow,
     RequestUserAttention(Option<UserAttentionType>),
+    /// The widget a popup becomes a child of
+    SetPopupParent(gtk4::Widget),
 }
 
 impl WindowCommand {
@@ -1501,32 +1823,42 @@ impl WindowCommand {
         match self {
             WindowCommand::RequestRedraw => window.schedule_redraw(),
             WindowCommand::SetSurfaceSize { size, scale_factor } => {
+                let (width, height): (i32, i32) = size.to_logical::<i32>(scale_factor).into();
+                let gtk_window = match &window.shell {
+                    Shell::Toplevel(gtk_window) => gtk_window,
+                    Shell::Popup(_) => return window.set_logical_size(width, height),
+                };
                 // On X11, using set_default_size causes the window position to shift downwards
                 if let Some(xwindow) = window.xwindow.lock().unwrap().as_ref() {
                     // Except a window that can't be resized: GTK holds it to its
                     // default size, in its size hints, so the window manager would
                     // keep it there
-                    if !window.gtk_window.is_resizable() {
-                        let (width, height): (i32, i32) = size.to_logical::<i32>(scale_factor).into();
-                        window.gtk_window.set_default_size(width, height);
+                    if !gtk_window.is_resizable() {
+                        gtk_window.set_default_size(width, height);
                     }
                     let surface_size = size.to_physical::<u32>(scale_factor);
                     xwindow.request_surface_size(surface_size);
                 } else {
-                    let (width, height): (i32, i32) = size.to_logical::<i32>(scale_factor).into();
-                    window.gtk_window.set_default_size(width, height);
+                    gtk_window.set_default_size(width, height);
                 }
             },
             WindowCommand::SetMinSurfaceSize { min_size, scale_factor } => {
-                let (width, height) = min_size
-                    .map(|size| size.to_logical::<i32>(scale_factor).into())
-                    .unwrap_or((-1, -1));
-                window.gtk_window.set_size_request(width, height);
+                // A popup is the size it's asked to be
+                if let Some(gtk_window) = window.shell.toplevel() {
+                    let (width, height) = min_size
+                        .map(|size| size.to_logical::<i32>(scale_factor).into())
+                        .unwrap_or((-1, -1));
+                    gtk_window.set_size_request(width, height);
+                }
             },
             WindowCommand::SetOuterPosition { position, scale_factor } => {
-                if let Some(xwindow) = window.xwindow.lock().unwrap().as_ref() {
+                if window.shell.popup().is_some() {
+                    window.state.lock().unwrap().last_position =
+                        Some(position.to_physical::<i32>(scale_factor));
+                    window.set_popup_position(position.to_logical::<i32>(scale_factor));
+                } else if let Some(xwindow) = window.xwindow.lock().unwrap().as_ref() {
                     let position = position.to_physical::<i32>(scale_factor);
-                    if !window.gtk_window.is_mapped() {
+                    if !window.shell.widget().is_mapped() {
                         *window.pending_position.lock().unwrap() = Some(position);
                     }
                     xwindow.set_position(position);
@@ -1536,35 +1868,55 @@ impl WindowCommand {
             },
             WindowCommand::SetTheme(theme) => {
                 window.state.lock().unwrap().preferred_theme = theme;
-                apply_theme(&WidgetExt::settings(&window.gtk_window), theme)
+                apply_theme(&window.shell.widget().settings(), theme)
             },
-            WindowCommand::SetTitle(title) => window.gtk_window.set_title(Some(&title)),
+            WindowCommand::SetTitle(title) => {
+                if let Some(gtk_window) = window.shell.toplevel() {
+                    gtk_window.set_title(Some(&title));
+                }
+            },
             WindowCommand::SetTransparent(transparent) => window.set_transparent(transparent),
             WindowCommand::SetVisible(visible) => {
                 let pending = visible.then(|| window.pending_position.lock().unwrap().take()).flatten();
-                window.gtk_window.set_visible(visible);
+                if window.shell.popup().is_some() {
+                    window.set_shown(visible);
+                } else {
+                    window.shell.widget().set_visible(visible);
+                }
                 // After GTK's own placement, which its requests carry, so they go first
                 if let (Some(position), Some(xwindow)) = (pending, window.xwindow.lock().unwrap().as_ref()) {
-                    gtk4::prelude::DisplayExt::flush(&WidgetExt::display(&window.gtk_window));
+                    gtk4::prelude::DisplayExt::flush(&window.shell.widget().display());
                     xwindow.set_position(position);
                 }
             },
-            WindowCommand::SetResizable(resizable) => window.gtk_window.set_resizable(resizable),
-            WindowCommand::SetEnabledButtons(buttons) => {
-                // GTK4 only exposes the close button through the native toplevel API.
-                window.gtk_window.set_deletable(buttons.contains(WindowButtons::CLOSE));
-            },
-            WindowCommand::SetMinimized(minimized) => {
-                if minimized {
-                    window.gtk_window.minimize();
-                } else {
-                    window.gtk_window.unminimize();
+            WindowCommand::SetResizable(resizable) => {
+                if let Some(gtk_window) = window.shell.toplevel() {
+                    gtk_window.set_resizable(resizable);
                 }
             },
-            WindowCommand::SetMaximized(maximized) => window.gtk_window.set_maximized(maximized),
+            WindowCommand::SetEnabledButtons(buttons) => {
+                // GTK4 only exposes the close button through the native toplevel API.
+                if let Some(gtk_window) = window.shell.toplevel() {
+                    gtk_window.set_deletable(buttons.contains(WindowButtons::CLOSE));
+                }
+            },
+            WindowCommand::SetMinimized(minimized) => {
+                if let Some(gtk_window) = window.shell.toplevel() {
+                    if minimized {
+                        gtk_window.minimize();
+                    } else {
+                        gtk_window.unminimize();
+                    }
+                }
+            },
+            WindowCommand::SetMaximized(maximized) => {
+                if let Some(gtk_window) = window.shell.toplevel() {
+                    gtk_window.set_maximized(maximized);
+                }
+            },
             WindowCommand::SetFullscreen(fullscreen) => window.set_fullscreen(fullscreen.as_ref()),
             WindowCommand::SetFrame { decorated, shadow } => {
-                apply_frame(&window.gtk_window, decorated, shadow)
+                apply_frame(&window.shell, decorated, shadow)
             }
             WindowCommand::SetWindowLevel(level) => {
                 if let Some(xwindow) = window.xwindow.lock().unwrap().as_ref() {
@@ -1578,7 +1930,7 @@ impl WindowCommand {
                 if window.state.lock().unwrap().cursor_visible {
                     window.set_cursor(cursor);
                 } else {
-                    window.gtk_window.set_cursor(Some(&invisible_cursor()));
+                    window.shell.widget().set_cursor(Some(&invisible_cursor()));
                 }
             },
             WindowCommand::SetCursorPosition(position) => _ = window.set_cursor_position(position),
@@ -1589,7 +1941,7 @@ impl WindowCommand {
                     let cursor = window.state.lock().unwrap().cursor.clone();
                     window.set_cursor(cursor);
                 } else {
-                    window.gtk_window.set_cursor(Some(&invisible_cursor()));
+                    window.shell.widget().set_cursor(Some(&invisible_cursor()));
                 }
             },
             WindowCommand::SetCursorHittest(hittest) => window.set_cursor_hittest(hittest),
@@ -1598,25 +1950,39 @@ impl WindowCommand {
             WindowCommand::ShowWindowMenu => _ = window.show_window_menu(),
             WindowCommand::FocusWindow => {
                 if let Some(toplevel) = window
-                    .gtk_window
+                    .shell
                     .surface()
                     .and_then(|surface| surface.downcast::<gtk4::gdk::Toplevel>().ok())
                 {
                     toplevel.focus(0);
                 }
+                // A popup has the keyboard while it's shown, or never
             },
             WindowCommand::RequestUserAttention(request_type) => {
                 if let Some(xwindow) = window.xwindow.lock().unwrap().as_ref() {
                     xwindow.request_user_attention(request_type.is_some());
                 }
             },
+            WindowCommand::SetPopupParent(parent) => window.set_popup_parent(&parent),
         }
     }
 }
 
 /// Decorations are GTK's or the compositor's frame and title bar. An undecorated window with
-/// a shadow keeps GTK's frame, given a title bar of nothing
-fn apply_frame(window: &gtk4::ApplicationWindow, decorated: bool, shadow: bool) {
+/// a shadow keeps GTK's frame, given a title bar of nothing. A popup has no title bar, and the
+/// frame of GTK's popovers when it has a shadow
+fn apply_frame(shell: &Shell, decorated: bool, shadow: bool) {
+    let window = match shell {
+        Shell::Toplevel(window) => window,
+        Shell::Popup(popover) => {
+            if decorated || shadow {
+                popover.remove_css_class(FLAT_POPUP_CSS_CLASS);
+            } else {
+                popover.add_css_class(FLAT_POPUP_CSS_CLASS);
+            }
+            return;
+        },
+    };
     let frame_only = !decorated && shadow;
     if frame_only != window.titlebar().is_some() {
         // Hidden, it takes no room and GTK styles it as no title bar
@@ -1630,11 +1996,11 @@ fn apply_frame(window: &gtk4::ApplicationWindow, decorated: bool, shadow: bool) 
     window.set_decorated(decorated || shadow);
 }
 
-fn install_transparency_css(window: &gtk4::ApplicationWindow) {
+fn install_css(widget: &gtk4::Widget) {
     let provider = gtk4::CssProvider::new();
-    provider.load_from_string(TRANSPARENT_WINDOW_CSS);
+    provider.load_from_string(WINDOW_CSS);
     gtk4::style_context_add_provider_for_display(
-        &WidgetExt::display(window),
+        &widget.display(),
         &provider,
         gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
     );
@@ -1719,12 +2085,10 @@ impl rwh_06::HasDisplayHandle for Window {
     }
 }
 
-fn raw_window_handle(window: &gtk4::ApplicationWindow) -> Option<rwh_06::RawWindowHandle> {
-    let surface = window.surface()?;
-
-    if let Some(handle) = crate::wayland::raw_window_handle(&surface) {
+fn raw_window_handle(surface: &gtk4::gdk::Surface) -> Option<rwh_06::RawWindowHandle> {
+    if let Some(handle) = crate::wayland::raw_window_handle(surface) {
         return Some(handle);
     }
 
-    crate::x11::raw_window_handle(&surface)
+    crate::x11::raw_window_handle(surface)
 }

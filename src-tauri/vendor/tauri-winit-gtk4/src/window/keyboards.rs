@@ -15,7 +15,7 @@ use crate::event_loop::{ActiveEventLoop, SharedState};
 
 pub(crate) fn connect(
     event_loop: &ActiveEventLoop,
-    gtk_window: &gtk4::ApplicationWindow,
+    widget: &gtk4::Widget,
     window: Weak<UnownedWindow>,
 ) {
     let controller = gtk4::EventControllerKey::new();
@@ -77,7 +77,7 @@ pub(crate) fn connect(
         });
     }
 
-    gtk_window.add_controller(controller);
+    widget.add_controller(controller);
 }
 
 // Maps a GDK key to its corresponding modifier mask, if applicable.

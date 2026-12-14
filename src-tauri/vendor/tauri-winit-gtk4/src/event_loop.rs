@@ -117,6 +117,19 @@ impl fmt::Debug for ActiveEventLoop {
 }
 
 impl ActiveEventLoop {
+    /// The window of this event loop whose raw handle is `handle`
+    pub(crate) fn window_with_handle(
+        &self,
+        handle: rwh_06::RawWindowHandle,
+    ) -> Option<Arc<UnownedWindow>> {
+        let shared = self.shared.borrow();
+        shared
+            .windows
+            .values()
+            .filter_map(Weak::upgrade)
+            .find(|window| window.raw_handle() == Some(handle))
+    }
+
     pub(crate) fn clear_exit(&self) {
         self.run_state.exit.set(None);
     }
@@ -438,7 +451,7 @@ impl EventLoop {
 
                         let logical_size = surface_size.to_logical::<i32>(scale_factor);
                         let (width, height) = logical_size.into();
-                        window.gtk_window.set_default_size(width, height);
+                        window.set_logical_size(width, height);
                     }
                 },
             }
