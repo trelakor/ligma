@@ -126,8 +126,12 @@ fn build(app: &AppHandle, label: &str) -> tauri::Result<()> {
         {
             builder = builder.parent_raw(main.ns_window()?);
         }
-        #[cfg(not(any(windows, target_os = "macos")))]
-        let _ = main;
+        // Its dialog on Linux, which the desktop keeps above it and, on
+        // Wayland, where windows can't place themselves, centers over it
+        #[cfg(target_os = "linux")]
+        if let Some(parent) = app.get_webview_window(main.label()) {
+            builder = builder.parent(&parent)?;
+        }
     }
     #[cfg(target_os = "linux")]
     {
