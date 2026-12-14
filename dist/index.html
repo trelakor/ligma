@@ -41,8 +41,17 @@
     color: var(--text-active);
   }
   .control:hover { background: var(--hover); }
-  .controls-room { flex: none; }
   .control.close-window:hover { background: #c42b1c; color: #fff; }
+  /* Linux: round buttons, as GNOME and KDE draw them */
+  body.linux .control:not(.settings-window) {
+    align-self: center;
+    width: 24px;
+    height: 24px;
+    margin-left: 6px;
+    border-radius: 50%;
+  }
+  body.linux .control.close-window { margin-right: 8px; }
+  body.linux .control.close-window:hover { background: #da4453; }
   .tab, #home, #new {
     position: relative;
     display: flex;
@@ -330,6 +339,11 @@
     maximize: svg('<rect x="3.5" y="3.5" width="9" height="9"/>', 10),
     close: svg('<path d="m3.5 3.5 9 9M12.5 3.5l-9 9"/>', 10),
   };
+  // KDE's Breeze buttons
+  const KDE_CONTROLS = {
+    minimize: svg('<path d="m3.5 6 4.5 4.5L12.5 6"/>', 10),
+    maximize: svg('<path d="m3.5 10.5 4.5-4.5 4.5 4.5"/>', 10),
+  };
 
   // Dragging a tab moves it among its group, the pinned tabs or the rest
   // `drag` holds the press until it moves DRAG_START px, then the drag;
@@ -520,9 +534,10 @@
 
   const renderBar = (state) => {
     shown = state;
-    const { tabs, active, fullscreen, theme, platform, split, update, controls } = state;
+    const { tabs, active, fullscreen, theme, platform, split, update, system_title_bar, desktop } = state;
     document.body.classList.toggle("fullscreen", fullscreen);
     document.body.classList.toggle("macos", platform === "macos");
+    document.body.classList.toggle("linux", platform === "linux");
     for (const [cssVar, key] of Object.entries(THEME_VARS)) {
       if (theme?.[key]) document.documentElement.style.setProperty(cssVar, theme[key]);
     }
@@ -597,23 +612,13 @@
     bar.append(plus, drag);
     if (update && platform !== "macos") bar.append(updateButton(update));
     if (platform !== "macos") {
+      const kde = /KDE/i.test(desktop || "");
       for (const [action, icon] of Object.entries(CONTROLS)) {
-        if (controls && action !== "settings") continue;
-        const control = el("div", { className: `control ${action}-window` }, icon);
+        if (system_title_bar && action !== "settings") continue;
+        const control = el("div", { className: `control ${action}-window` }, (kde && KDE_CONTROLS[action]) || icon);
         if (action === "settings") control.title = "Settings";
         control.addEventListener("click", () => invoke("window_control", { action }));
         bar.append(control);
-      }
-    }
-    // Linux: room for the desktop's own window controls at the ends of the bar, where GTK draws
-    // them. Not a drag region, so presses reach the controls
-    if (controls && !fullscreen) {
-      for (const [width, end] of [[controls[0], "prepend"], [controls[1], "append"]]) {
-        if (!width) continue;
-        const room = el("div", { className: "controls-room" });
-        room.style.width = `${width}px`;
-        room.setAttribute("data-tauri-drag-region", "false");
-        bar[end](room);
       }
     }
 

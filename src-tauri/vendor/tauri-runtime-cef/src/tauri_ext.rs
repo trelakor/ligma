@@ -363,17 +363,6 @@ pub trait WebviewWindowBuilderCefExt {
     self,
     callback: F,
   ) -> Self;
-
-  /// Shows the desktop's own window controls over the top `height` logical pixels of the
-  /// undecorated window, the webview being its title bar, and calls `on_insets` with the
-  /// room they take at each end, which the page leaves free. Linux only: elsewhere the
-  /// window is left as it is
-  #[must_use]
-  fn window_controls_overlay<F: Fn(crate::WindowControlsInsets) + Send + Sync + 'static>(
-    self,
-    height: f64,
-    on_insets: F,
-  ) -> Self;
 }
 
 impl<'a, R: Runtime, M: Manager<R>> WebviewWindowBuilderCefExt
@@ -436,21 +425,6 @@ where
     let callback = Arc::new(callback);
     with_cef_webview_attributes(self.runtime_specific_attributes_mut(), |attributes| {
       attributes.browser_settings_callback = Some(callback.clone());
-    });
-    self
-  }
-
-  fn window_controls_overlay<F: Fn(crate::WindowControlsInsets) + Send + Sync + 'static>(
-    mut self,
-    height: f64,
-    on_insets: F,
-  ) -> Self {
-    let on_insets = Arc::new(on_insets);
-    with_cef_webview_attributes(self.runtime_specific_attributes_mut(), |attributes| {
-      attributes.window_controls_overlay = Some(crate::WindowControlsOverlay {
-        height,
-        on_insets: on_insets.clone(),
-      });
     });
     self
   }
