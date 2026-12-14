@@ -107,6 +107,19 @@ mod imp {
       (size, size, -1, -1)
     }
 
+    fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
+      self.parent_size_allocate(width, height, baseline);
+      // A popover on the view, as its context menu, is sized and placed when the view
+      // presents it, which a widget with no layout manager has to do itself
+      let mut child = self.obj().first_child();
+      while let Some(widget) = child {
+        child = widget.next_sibling();
+        if let Some(popover) = widget.downcast_ref::<gtk::Popover>() {
+          popover.present();
+        }
+      }
+    }
+
     fn snapshot(&self, snapshot: &gtk::Snapshot) {
       // Drawn at the size it was painted at, not stretched to a size it is being resized to
       if let Some((texture, scale)) = &*self.frame.borrow() {
@@ -321,7 +334,11 @@ impl CefView {
       .root()
       .and_downcast::<gtk::Window>()
       .is_some_and(|window| window.is_active());
-    host.set_focus((self.has_focus() && active) as i32);
+    // The page keeps focus while its context menu has the keyboard, which the window doesn't
+    // then, as in Chromium. Losing it would take the menu down
+    let menu_open = std::iter::successors(self.first_child(), |child| child.next_sibling())
+      .any(|child| child.is::<gtk::Popover>() && child.is_visible());
+    host.set_focus((self.has_focus() && active || menu_open) as i32);
   }
 
   /// Where a point of the event's surface is in this view
