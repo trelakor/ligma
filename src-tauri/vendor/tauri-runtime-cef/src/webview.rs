@@ -153,6 +153,41 @@ impl Webview {
     let _ = clip;
     false
   }
+
+  /// Starts dragging something of the app's own out of the webview, while a mouse button
+  /// pressed in it is held: a drag only the app's own webviews take, with `icon`, a part of
+  /// the webview in logical pixels, under the pointer at `hotspot` in it. `on_event` hears
+  /// where it goes and how it ends, on the main thread. Returns false where it can't start,
+  /// which is all but offscreen webviews on Linux
+  pub fn start_app_drag(
+    &self,
+    icon: Option<ClipShape>,
+    hotspot: (f64, f64),
+    on_event: impl Fn(AppDragEvent) + Send + 'static,
+  ) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+      use cef::ImplBrowser;
+      if let Some(view) = crate::platform::linux::view::find(self.browser.identifier()) {
+        return view.start_app_drag(icon, hotspot, Box::new(on_event));
+      }
+    }
+    let _ = (icon, hotspot, on_event);
+    false
+  }
+}
+
+/// Where a drag started with [`Webview::start_app_drag`] is, and how it ends
+#[derive(Clone, Debug, PartialEq)]
+pub enum AppDragEvent {
+  /// Over webview `label`, at `x`, `y` in it, in logical pixels
+  Over { label: String, x: f64, y: f64 },
+  /// Over none of the app's webviews
+  Out,
+  /// Let go of over webview `label`, at `x`, `y` in it
+  Dropped { label: String, x: f64, y: f64 },
+  /// Let go of over none of the app's webviews, or `cancelled`, as with Escape
+  Ended { cancelled: bool },
 }
 
 /// What of a webview shows: the union of `add` less `cut`, in logical pixels from its top
@@ -1171,7 +1206,7 @@ impl<T: UserEvent> WinitCefApp<T> {
           target_os = "netbsd",
           target_os = "openbsd"
         ))]
-        view.set_host(host.clone(), browser_id);
+        view.set_host(host.clone(), browser_id, &label);
 
         {
           let mut registry = scheme_registry.lock().unwrap();

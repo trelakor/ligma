@@ -9,7 +9,10 @@
 use std::{
   cell::{Cell, RefCell},
   collections::HashMap,
-  sync::Arc,
+  sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+  },
 };
 
 use cef::sys::{cef_event_flags_t, cef_key_event_type_t};
@@ -89,6 +92,8 @@ mod imp {
   pub(crate) struct CefView {
     pub(super) host: RefCell<Option<cef::BrowserHost>>,
     pub(super) browser_id: Cell<i32>,
+    /// The webview's label, for what's told of drags over it
+    pub(super) label: RefCell<String>,
     /// Logical size the webview was given
     pub(super) size: Cell<(i32, i32)>,
     /// The last frame, and the scale it was painted at
@@ -213,6 +218,15 @@ glib::wrapper! {
   pub(crate) struct CefView(ObjectSubclass<imp::CefView>)
     @extends gtk::Widget,
     @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
+}
+
+/// The mouse buttons held in any view, by bit `1 << button`
+static PRESSED: AtomicU32 = AtomicU32::new(0);
+
+/// Whether mouse button `button`, 1 the main one, is held down in one of the app's
+/// webviews, from any thread
+pub fn mouse_button_held(button: u32) -> bool {
+  PRESSED.load(Ordering::Relaxed) & (1 << button) != 0
 }
 
 thread_local! {
@@ -349,9 +363,10 @@ impl CefView {
     host.set_windowless_frame_rate(rate.max(1));
   }
 
-  pub(crate) fn set_host(&self, host: cef::BrowserHost, browser_id: i32) {
+  pub(crate) fn set_host(&self, host: cef::BrowserHost, browser_id: i32, label: &str) {
     let imp = self.imp();
     imp.browser_id.set(browser_id);
+    imp.label.replace(label.to_owned());
     imp.host.replace(Some(host));
     REGISTRY.with(|registry| {
       registry.borrow_mut().insert(browser_id, self.downgrade());
@@ -364,6 +379,17 @@ impl CefView {
 
   pub(super) fn host(&self) -> Option<cef::BrowserHost> {
     self.imp().host.borrow().clone()
+  }
+
+  /// The buttons held in the view, by bit `1 << button`, as in all views together
+  fn set_pressed(&self, pressed: u32) {
+    let before = self.imp().pressed.replace(pressed);
+    PRESSED.fetch_and(!before, Ordering::Relaxed);
+    PRESSED.fetch_or(pressed, Ordering::Relaxed);
+  }
+
+  pub(super) fn label(&self) -> String {
+    self.imp().label.borrow().clone()
   }
 
   pub(super) fn dnd(&self) -> &drag::Dnd {
@@ -487,7 +513,7 @@ impl CefView {
           }
           _ => {
             if let Some(kind) = button_type(button) {
-              self.imp().pressed.set(self.imp().pressed.get() | (1 << button));
+              self.set_pressed(self.imp().pressed.get() | (1 << button));
               host.send_mouse_click_event(Some(&mouse_event(x, y, modifiers)), kind, 0, count);
             }
           }
@@ -505,7 +531,7 @@ impl CefView {
         if imp.pressed.get() & (1 << button) == 0 {
           return glib::Propagation::Stop;
         }
-        imp.pressed.set(imp.pressed.get() & !(1 << button));
+        self.set_pressed(imp.pressed.get() & !(1 << button));
         let (x, y) = position.unwrap_or_default();
         let count = imp.last_press.get().map_or(1, |press| press.count);
         if let Some(kind) = button_type(button) {
@@ -718,8 +744,52 @@ impl CefView {
     if !drag::start(self, data, allowed) {
       return false;
     }
-    self.imp().pressed.set(0);
+    self.set_pressed(0);
     true
+  }
+
+  /// Starts a drag of the app's own (see `Webview::start_app_drag`). The page is let go of
+  /// at once, away from all it shows, as the drag has the pointer from here
+  pub(crate) fn start_app_drag(
+    &self,
+    icon: Option<crate::ClipShape>,
+    hotspot: (f64, f64),
+    on_event: Box<dyn Fn(crate::AppDragEvent)>,
+  ) -> bool {
+    let icon = icon.and_then(|icon| self.part(&icon));
+    if !drag::start_app(self, icon, hotspot, on_event) {
+      return false;
+    }
+    let pressed = self.imp().pressed.get();
+    self.set_pressed(0);
+    if let Some(host) = self.host() {
+      for button in [1, 2, 3].into_iter().filter(|button| pressed & (1 << button) != 0) {
+        if let Some(kind) = button_type(button) {
+          host.send_mouse_click_event(Some(&mouse_event(-1.0, -1.0, 0)), kind, 1, 1);
+        }
+      }
+    }
+    true
+  }
+
+  /// What the view shows of `rect`, in logical pixels, as it last painted it
+  fn part(&self, rect: &crate::ClipShape) -> Option<gdk::Paintable> {
+    let (texture, scale) = self.imp().frame.borrow().clone()?;
+    let snapshot = gtk::Snapshot::new();
+    let bounds = graphene::Rect::new(0.0, 0.0, rect.width as f32, rect.height as f32);
+    snapshot.push_clip(&bounds);
+    snapshot.translate(&graphene::Point::new(-rect.x as f32, -rect.y as f32));
+    snapshot.append_texture(
+      &texture,
+      &graphene::Rect::new(
+        0.0,
+        0.0,
+        (texture.width() as f64 / scale) as f32,
+        (texture.height() as f64 / scale) as f32,
+      ),
+    );
+    snapshot.pop();
+    snapshot.to_paintable(Some(&graphene::Size::new(rect.width as f32, rect.height as f32)))
   }
 
   fn paint(&self, popup: bool, texture: gdk::Texture, scale: f64) {

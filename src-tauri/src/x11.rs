@@ -1,6 +1,5 @@
-//! The X server, through XWayland (Linux only): whether the mouse button is
-//! down, for dragging tabs, and the app in front, for game mode. XWayland
-//! sees the apps that run through it, which is most games
+//! The X server, through XWayland (Linux only): the app in front, for game
+//! mode. XWayland sees the apps that run through it, which is most games
 //!
 //! A connection of Ligma's own, through x11rb, apart from the windowing
 //! library's, so these work off the main thread. x11rb returns X errors,
@@ -30,15 +29,6 @@ fn with<T>(f: impl FnOnce(&Connection) -> Option<T>) -> Option<T> {
     });
     let connection = connection.as_ref()?.lock().unwrap();
     f(&connection)
-}
-
-/// True while the main mouse button is held down, anywhere
-pub fn left_button_down() -> bool {
-    with(|x| {
-        let pointer = x.connection.query_pointer(x.root).ok()?.reply().ok()?;
-        Some(pointer.mask.contains(xproto::KeyButMask::BUTTON1))
-    })
-    .unwrap_or(false)
 }
 
 /// The first 32-bit value of property `name` on `window`

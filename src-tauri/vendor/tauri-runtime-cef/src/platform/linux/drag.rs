@@ -55,8 +55,94 @@ struct Source {
   dropped_at: Option<(i32, i32)>,
 }
 
+/// A drag of the app's own, which only its views take
+struct AppDrag {
+  drag: gdk::Drag,
+  on_event: Box<dyn Fn(crate::AppDragEvent)>,
+  /// Told how it ended
+  ended: Cell<bool>,
+  /// Let go of, rather than called off
+  performed: Cell<bool>,
+}
+
+/// What an app's drag carries, for no other app to take
+const APP_DRAG: &str = "application/x-tauri-app-drag";
+
 thread_local! {
   static SOURCE: RefCell<Option<Source>> = const { RefCell::new(None) };
+  static APP: RefCell<Option<Rc<AppDrag>>> = const { RefCell::new(None) };
+}
+
+/// The app's drag, when this drop is it
+fn app_drag(drop: &gdk::Drop) -> Option<Rc<AppDrag>> {
+  let drag = drop.drag()?;
+  APP.with(|app| app.borrow().as_ref().filter(|app| app.drag == drag).cloned())
+}
+
+impl AppDrag {
+  fn tell(&self, event: crate::AppDragEvent) {
+    if !self.ended.get() {
+      (self.on_event)(event);
+    }
+  }
+
+  fn over(&self, view: &CefView, x: f64, y: f64) -> gdk::DragAction {
+    self.tell(crate::AppDragEvent::Over { label: view.label(), x, y });
+    gdk::DragAction::MOVE
+  }
+}
+
+/// Starts a drag of the app's own from `view` (see `Webview::start_app_drag`)
+pub(super) fn start_app(
+  view: &CefView,
+  icon: Option<gdk::Paintable>,
+  (hotspot_x, hotspot_y): (f64, f64),
+  on_event: Box<dyn Fn(crate::AppDragEvent)>,
+) -> bool {
+  let Some(surface) = view.native().and_then(|native| native.surface()) else {
+    return false;
+  };
+  let device = view.dnd().device.borrow().clone();
+  let Some(device) = device.or_else(|| view.display().default_seat().and_then(|seat| seat.pointer())) else {
+    return false;
+  };
+  let content = gdk::ContentProvider::for_bytes(APP_DRAG, &glib::Bytes::from_static(b""));
+  let Some(drag) = gdk::Drag::begin(&surface, &device, &content, gdk::DragAction::MOVE, 0.0, 0.0) else {
+    return false;
+  };
+  if let Some(icon) = icon {
+    let picture = gtk::Picture::for_paintable(&icon);
+    picture.set_size_request(icon.intrinsic_width(), icon.intrinsic_height());
+    gtk::DragIcon::for_drag(&drag).set_child(Some(&picture));
+    drag.set_hotspot(hotspot_x.round() as i32, hotspot_y.round() as i32);
+  }
+  let app = Rc::new(AppDrag {
+    drag: drag.clone(),
+    on_event,
+    ended: Cell::new(false),
+    performed: Cell::new(false),
+  });
+  drag.connect_dnd_finished(|drag| {
+    drag.drop_done(true);
+    APP.take();
+  });
+  drag.connect_drop_performed(|_| {
+    APP.with(|app| {
+      if let Some(app) = app.borrow().as_ref() {
+        app.performed.set(true);
+      }
+    });
+  });
+  // Wayland says only that a drag ended without a drop, let go of or called off with
+  // Escape alike: one that was let go of was performed first
+  drag.connect_cancel(|drag, _| {
+    drag.drop_done(false);
+    if let Some(app) = APP.take() {
+      app.tell(crate::AppDragEvent::Ended { cancelled: !app.performed.get() });
+    }
+  });
+  APP.replace(Some(app));
+  true
 }
 
 const ACTIONS: [(gdk::DragAction, Operations); 3] = [
@@ -129,7 +215,9 @@ pub(super) fn attach(view: &CefView) {
     None,
     gdk::DragAction::COPY | gdk::DragAction::MOVE | gdk::DragAction::LINK,
   );
-  target.connect_accept(move |_, drop| source_data(drop).is_some() || accepted.match_(&drop.formats()));
+  target.connect_accept(move |_, drop| {
+    app_drag(drop).is_some() || source_data(drop).is_some() || accepted.match_(&drop.formats())
+  });
   let weak = view.downgrade();
   target.connect_drag_enter(move |_, drop, x, y| {
     weak
@@ -154,6 +242,9 @@ pub(super) fn attach(view: &CefView) {
 }
 
 fn enter(view: &CefView, drop: &gdk::Drop, x: f64, y: f64) -> gdk::DragAction {
+  if let Some(app) = app_drag(drop) {
+    return app.over(view, x, y);
+  }
   let previous = view.dnd().incoming.replace(Some(Incoming {
     drop: drop.clone(),
     entered: false,
@@ -172,6 +263,9 @@ fn enter(view: &CefView, drop: &gdk::Drop, x: f64, y: f64) -> gdk::DragAction {
 }
 
 fn motion(view: &CefView, drop: &gdk::Drop, x: f64, y: f64) -> gdk::DragAction {
+  if let Some(app) = app_drag(drop) {
+    return app.over(view, x, y);
+  }
   let entered = {
     let mut incoming = view.dnd().incoming.borrow_mut();
     let Some(incoming) = incoming.as_mut().filter(|incoming| incoming.drop == *drop) else {
@@ -187,6 +281,10 @@ fn motion(view: &CefView, drop: &gdk::Drop, x: f64, y: f64) -> gdk::DragAction {
 }
 
 fn leave(view: &CefView, drop: &gdk::Drop) {
+  if let Some(app) = app_drag(drop) {
+    app.tell(crate::AppDragEvent::Out);
+    return;
+  }
   // Not what was dropped, which the page is still to get once it was read
   let left = {
     let mut incoming = view.dnd().incoming.borrow_mut();
@@ -205,6 +303,12 @@ fn leave(view: &CefView, drop: &gdk::Drop) {
 }
 
 fn dropped(view: &CefView, drop: &gdk::Drop, x: f64, y: f64) -> bool {
+  if let Some(app) = app_drag(drop) {
+    app.tell(crate::AppDragEvent::Dropped { label: view.label(), x, y });
+    app.ended.set(true);
+    drop.finish(gdk::DragAction::MOVE);
+    return true;
+  }
   let entered = {
     let mut incoming = view.dnd().incoming.borrow_mut();
     let Some(incoming) = incoming.as_mut().filter(|incoming| incoming.drop == *drop) else {

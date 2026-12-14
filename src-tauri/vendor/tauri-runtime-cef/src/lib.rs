@@ -45,6 +45,8 @@ mod window_handle;
 pub use cef::sys::CEF_API_VERSION_LAST;
 #[cfg(target_os = "macos")]
 pub use platform::macos::setup_application as prepare_macos_application;
+#[cfg(target_os = "linux")]
+pub use platform::linux::view::mouse_button_held;
 pub use runtime::*;
 pub use tauri_ext::*;
 /// Marks the application entry point so non-browser CEF processes (renderer, GPU, ...) are handled.
