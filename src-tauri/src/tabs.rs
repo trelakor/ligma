@@ -2936,6 +2936,11 @@ pub fn build_window(app: &AppHandle, label: &str, size: LogicalSize<f64>, visibl
     {
         builder = builder.decorations(false);
     }
+    // GTK's frame without its title bar: shadow, rounded corners and resize edges
+    #[cfg(target_os = "linux")]
+    {
+        builder = builder.shadow(true);
+    }
     #[cfg(target_os = "linux")]
     {
         use tauri_runtime_cef::WebviewWindowBuilderCefExt;

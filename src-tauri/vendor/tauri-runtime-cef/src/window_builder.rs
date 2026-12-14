@@ -361,10 +361,6 @@ impl WindowBuilder for WindowBuilderWrapper {
     self
   }
 
-  #[cfg_attr(
-    not(any(windows, target_os = "macos")),
-    allow(unused_mut, unused_variables)
-  )]
   fn shadow(mut self, enable: bool) -> Self {
     #[cfg(windows)]
     {
@@ -378,6 +374,21 @@ impl WindowBuilder for WindowBuilderWrapper {
     #[cfg(target_os = "macos")]
     {
       let pl_attrs = platform_attrs(&mut self.attrs.inner).with_has_shadow(enable);
+      self.attrs.inner = self
+        .attrs
+        .inner
+        .with_platform_attributes(Box::new(pl_attrs));
+    }
+
+    #[cfg(any(
+      target_os = "linux",
+      target_os = "dragonfly",
+      target_os = "freebsd",
+      target_os = "netbsd",
+      target_os = "openbsd"
+    ))]
+    {
+      let pl_attrs = platform_attrs(&mut self.attrs.inner).with_undecorated_shadow(enable);
       self.attrs.inner = self
         .attrs
         .inner
@@ -554,8 +565,15 @@ impl WindowBuilder for WindowBuilderWrapper {
 type PlatformAttributes = winit::platform::windows::WindowAttributesWindows;
 #[cfg(target_os = "macos")]
 type PlatformAttributes = winit::platform::macos::WindowAttributesMacOS;
+#[cfg(any(
+  target_os = "linux",
+  target_os = "dragonfly",
+  target_os = "freebsd",
+  target_os = "netbsd",
+  target_os = "openbsd"
+))]
+type PlatformAttributes = winit::platform::gtk4::WindowAttributesGtk4;
 
-#[cfg(any(windows, target_os = "macos"))]
 fn platform_attrs(attrs: &mut WindowAttributes) -> Box<PlatformAttributes> {
   attrs
     .platform

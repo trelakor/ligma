@@ -116,6 +116,7 @@ pub(crate) struct WindowState {
     maximized: bool,
     fullscreen: Option<Fullscreen>,
     decorated: bool,
+    undecorated_shadow: bool,
     enabled_buttons: WindowButtons,
     has_focus: bool,
     modifiers: ModifiersState,
@@ -184,7 +185,7 @@ impl UnownedWindow {
         event_loop: &ActiveEventLoop,
         mut attributes: WindowAttributes,
     ) -> Result<Arc<Self>, RequestError> {
-        let _gtk4_attributes = attributes
+        let gtk4_attributes = attributes
             .platform
             .take()
             .and_then(|attrs| attrs.cast::<crate::WindowAttributesGtk4>().ok())
@@ -217,6 +218,7 @@ impl UnownedWindow {
         let fullscreened = fullscreen.is_some();
         let maximized = attributes.maximized && !fullscreened;
         let decorated = attributes.decorations;
+        let undecorated_shadow = gtk4_attributes.undecorated_shadow;
         let enabled_buttons = attributes.enabled_buttons;
         let cursor = attributes.cursor.clone();
 
@@ -226,7 +228,6 @@ impl UnownedWindow {
             .default_width(surface_size.width as i32)
             .default_height(surface_size.height as i32)
             .resizable(attributes.resizable)
-            .decorated(decorated)
             // GTK only exposes the close button through the native toplevel API.
             // Minimize/maximize hints require taking over the titlebar, so winit-gtk4 leaves them
             // to the compositor/window manager.
@@ -247,6 +248,7 @@ impl UnownedWindow {
         }
 
         let gtk_window = builder.build();
+        apply_frame(&gtk_window, decorated, undecorated_shadow);
         let window_id = WindowId::from_raw(gtk_window.as_ptr() as usize);
 
         let title = attributes.title;
@@ -279,6 +281,7 @@ impl UnownedWindow {
             maximized,
             fullscreen: fullscreen.clone(),
             decorated,
+            undecorated_shadow,
             enabled_buttons,
             has_focus: false,
             modifiers: ModifiersState::default(),
@@ -541,7 +544,9 @@ impl UnownedWindow {
                 return;
             };
 
-            window.state.lock().unwrap().decorated = gtk_window.is_decorated();
+            // A frame without a title bar is no decoration
+            window.state.lock().unwrap().decorated =
+                gtk_window.is_decorated() && gtk_window.titlebar().is_none();
         });
     }
 
@@ -717,13 +722,15 @@ impl UnownedWindow {
         window: Weak<UnownedWindow>,
     ) {
         let shared = shared.clone();
-        surface.connect_layout(move |_, width, height| {
+        surface.connect_layout(move |_, _, _| {
             let Some(window) = window.upgrade() else {
                 return;
             };
 
-            let width = width.max(0) as u32;
-            let height = height.max(0) as u32;
+            // The window's size, which GTK just laid it out at. Its surface is larger by the
+            // shadow when GTK draws the frame
+            let width = window.gtk_window.width().max(0) as u32;
+            let height = window.gtk_window.height().max(0) as u32;
             let logical_size = LogicalSize::new(width, height);
 
             let surface_size = {
@@ -1106,6 +1113,14 @@ impl Window {
         self.commands.lock().unwrap().push_window_command(self.window_id, command);
         self.context.wakeup();
     }
+
+    pub(crate) fn set_undecorated_shadow(&self, shadow: bool) {
+        let mut state = self.state.lock().unwrap();
+        state.undecorated_shadow = shadow;
+        let decorated = state.decorated;
+        drop(state);
+        self.queue_command(WindowCommand::SetFrame { decorated, shadow });
+    }
 }
 
 impl Drop for Window {
@@ -1285,8 +1300,11 @@ impl CoreWindow for Window {
     }
 
     fn set_decorations(&self, decorations: bool) {
-        self.state.lock().unwrap().decorated = decorations;
-        self.queue_command(WindowCommand::SetDecorated(decorations));
+        let mut state = self.state.lock().unwrap();
+        state.decorated = decorations;
+        let shadow = state.undecorated_shadow;
+        drop(state);
+        self.queue_command(WindowCommand::SetFrame { decorated: decorations, shadow });
     }
 
     fn is_decorated(&self) -> bool {
@@ -1453,7 +1471,7 @@ pub(crate) enum WindowCommand {
     SetMinimized(bool),
     SetMaximized(bool),
     SetFullscreen(Option<Fullscreen>),
-    SetDecorated(bool),
+    SetFrame { decorated: bool, shadow: bool },
     SetWindowLevel(WindowLevel),
     SetWindowIcon(Option<Icon>),
     SetCursor(Cursor),
@@ -1536,7 +1554,9 @@ impl WindowCommand {
             },
             WindowCommand::SetMaximized(maximized) => window.gtk_window.set_maximized(maximized),
             WindowCommand::SetFullscreen(fullscreen) => window.set_fullscreen(fullscreen.as_ref()),
-            WindowCommand::SetDecorated(decorated) => window.gtk_window.set_decorated(decorated),
+            WindowCommand::SetFrame { decorated, shadow } => {
+                apply_frame(&window.gtk_window, decorated, shadow)
+            }
             WindowCommand::SetWindowLevel(level) => {
                 if let Some(xwindow) = window.xwindow.lock().unwrap().as_ref() {
                     xwindow.set_window_level(level);
@@ -1583,6 +1603,22 @@ impl WindowCommand {
             },
         }
     }
+}
+
+/// Decorations are GTK's or the compositor's frame and title bar. An undecorated window with
+/// a shadow keeps GTK's frame, given a title bar of nothing
+fn apply_frame(window: &gtk4::ApplicationWindow, decorated: bool, shadow: bool) {
+    let frame_only = !decorated && shadow;
+    if frame_only != window.titlebar().is_some() {
+        // Hidden, it takes no room and GTK styles it as no title bar
+        let titlebar = frame_only.then(|| {
+            let titlebar = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+            titlebar.set_visible(false);
+            titlebar
+        });
+        window.set_titlebar(titlebar.as_ref());
+    }
+    window.set_decorated(decorated || shadow);
 }
 
 fn install_transparency_css(window: &gtk4::ApplicationWindow) {

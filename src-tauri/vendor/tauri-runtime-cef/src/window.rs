@@ -1318,6 +1318,17 @@ impl<T: UserEvent> WinitCefApp<T> {
         window.set_undecorated_shadow(_value);
         #[cfg(target_os = "macos")]
         window.set_has_shadow(_value);
+        #[cfg(any(
+          target_os = "linux",
+          target_os = "dragonfly",
+          target_os = "freebsd",
+          target_os = "netbsd",
+          target_os = "openbsd"
+        ))]
+        {
+          use winit::platform::gtk4::WindowExtGtk4;
+          window.set_undecorated_shadow(_value);
+        }
       }
       WindowMessage::SetCursorGrab(value) => {
         let _ = window.set_cursor_grab(match value {
