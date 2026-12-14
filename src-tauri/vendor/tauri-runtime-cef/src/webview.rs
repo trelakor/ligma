@@ -137,6 +137,40 @@ impl Webview {
   pub fn browser(&self) -> cef::Browser {
     self.browser.clone()
   }
+
+  /// Shows only `clip` of the webview, or all of it with `None`. Where it isn't shown,
+  /// clicks and drops go to what's below. Returns false where views can't be clipped, which
+  /// is all but offscreen ones on Linux
+  pub fn clip(&self, clip: Option<ViewClip>) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+      use cef::ImplBrowser;
+      if let Some(view) = crate::platform::linux::view::find(self.browser.identifier()) {
+        view.set_clip(clip);
+        return true;
+      }
+    }
+    let _ = clip;
+    false
+  }
+}
+
+/// What of a webview shows: the union of `add` less `cut`, in logical pixels from its top
+/// left
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ViewClip {
+  pub add: Vec<ClipShape>,
+  pub cut: Vec<ClipShape>,
+}
+
+/// A rectangle with rounded corners, in logical pixels
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ClipShape {
+  pub x: f64,
+  pub y: f64,
+  pub width: f64,
+  pub height: f64,
+  pub radius: f64,
 }
 
 pub fn webview_version() -> tauri_runtime::Result<String> {

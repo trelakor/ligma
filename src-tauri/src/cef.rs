@@ -112,43 +112,22 @@ pub fn resume(webview: &Webview) {
 
 /// Shows only `region` of tab `webview`, in logical pixels from its top
 /// left, or all of it with None (see split.rs). The rest, clicks included,
-/// goes to the tab below. Through the X window CEF draws the tab in
+/// goes to the tab below
 pub fn clip(webview: &Webview, region: Option<crate::split::Region>) {
-    let factor = webview.window().scale_factor().unwrap_or(1.0);
-    let region = region.map(|region| crate::split::Region {
-        add: region.add.iter().map(|s| s.map(|v| v * factor)).collect(),
-        cut: region.cut.iter().map(|s| s.map(|v| v * factor)).collect(),
-    });
+    let shapes = |shapes: &[crate::split::Shape]| {
+        shapes
+            .iter()
+            .map(|&[left, top, right, bottom, radius]| tauri_runtime_cef::ClipShape {
+                x: left,
+                y: top,
+                width: right - left,
+                height: bottom - top,
+                radius,
+            })
+            .collect()
+    };
+    let clip = region.map(|region| tauri_runtime_cef::ViewClip { add: shapes(&region.add), cut: shapes(&region.cut) });
     let _ = webview.with_cef_webview(move |cef| {
-        use cef::{ImplBrowser, ImplBrowserHost};
-        let Some(host) = cef.browser().host() else {
-            return;
-        };
-        let window = host.window_handle() as crate::x11::Window;
-        if window != 0 {
-            crate::x11::shape(window, region.as_ref().map(rects));
-        }
+        cef.clip(clip);
     });
-}
-
-/// A region as whole-pixel `[x, y, width, height]` rects: rounded corners
-/// a row at a time
-fn rects(region: &crate::split::Region) -> (Vec<[i32; 4]>, Vec<[i32; 4]>) {
-    fn rows(&[left, top, right, bottom, radius]: &crate::split::Shape) -> Vec<[i32; 4]> {
-        let (l, t, r, b) = (left.round() as i32, top.round() as i32, right.round() as i32, bottom.round() as i32);
-        let radius = radius.max(0.0).min(((r - l).min(b - t) as f64) / 2.0);
-        let corner = radius.ceil() as i32;
-        let mut rects = vec![[l, t + corner, r - l, (b - t - 2 * corner).max(0)]];
-        for row in 0..corner {
-            let dy = radius - (row as f64 + 0.5);
-            let inset = (radius - (radius * radius - dy * dy).max(0.0).sqrt()).round() as i32;
-            let width = r - l - 2 * inset;
-            if width > 0 {
-                rects.push([l + inset, t + row, width, 1]);
-                rects.push([l + inset, b - 1 - row, width, 1]);
-            }
-        }
-        rects
-    }
-    (region.add.iter().flat_map(rows).collect(), region.cut.iter().flat_map(rows).collect())
 }

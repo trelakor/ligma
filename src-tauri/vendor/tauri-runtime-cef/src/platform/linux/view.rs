@@ -14,7 +14,7 @@ use std::{
 
 use cef::sys::{cef_event_flags_t, cef_key_event_type_t};
 use cef::{ImplBrowser, ImplBrowserHost};
-use gtk::{gdk, glib, glib::translate::IntoGlib, graphene, prelude::*, subclass::prelude::*};
+use gtk::{gdk, glib, glib::translate::IntoGlib, graphene, gsk, prelude::*, subclass::prelude::*};
 
 use super::{drag, ime};
 
@@ -36,6 +36,29 @@ impl Regions {
     };
     self.drag.iter().any(inside) && !self.no_drag.iter().any(inside)
   }
+}
+
+/// A shape of a clip as GSK's
+fn rounded(shape: &crate::ClipShape) -> gsk::RoundedRect {
+  let radius = shape.radius.clamp(0.0, shape.width.min(shape.height).max(0.0) / 2.0);
+  gsk::RoundedRect::from_rect(
+    graphene::Rect::new(
+      shape.x as f32,
+      shape.y as f32,
+      shape.width as f32,
+      shape.height as f32,
+    ),
+    radius as f32,
+  )
+}
+
+/// The union of `shapes`
+fn path(shapes: &[crate::ClipShape]) -> gsk::Path {
+  let builder = gsk::PathBuilder::new();
+  for shape in shapes {
+    builder.add_rounded_rect(&rounded(shape));
+  }
+  builder.to_path()
 }
 
 /// A press in a drag region, which moves the window once the pointer moves far enough
@@ -74,6 +97,8 @@ mod imp {
     /// Where the page shows a popup, like a `<select>`'s, in DIPs
     pub(super) popup_rect: Cell<Option<[i32; 4]>>,
     pub(super) regions: RefCell<Regions>,
+    /// What of the view shows and takes input, in its coordinates. All of it with none
+    pub(super) clip: RefCell<Option<crate::ViewClip>>,
     pub(super) pending_move: RefCell<Option<PendingMove>>,
     pub(super) last_press: Cell<Option<LastPress>>,
     pub(super) pressed: Cell<u32>,
@@ -124,7 +149,40 @@ mod imp {
       }
     }
 
+    fn contains(&self, x: f64, y: f64) -> bool {
+      if !self.parent_contains(x, y) {
+        return false;
+      }
+      let Some(clip) = &*self.clip.borrow() else {
+        return true;
+      };
+      let point = graphene::Point::new(x as f32, y as f32);
+      let inside = |shape: &crate::ClipShape| rounded(shape).contains_point(point);
+      clip.add.iter().any(inside) && !clip.cut.iter().any(inside)
+    }
+
     fn snapshot(&self, snapshot: &gtk::Snapshot) {
+      let Some(clip) = &*self.clip.borrow() else {
+        self.draw(snapshot);
+        return;
+      };
+      snapshot.push_fill(&path(&clip.add), gsk::FillRule::Winding);
+      if clip.cut.is_empty() {
+        self.draw(snapshot);
+      } else {
+        // The mask, then what it masks
+        snapshot.push_mask(gsk::MaskMode::InvertedAlpha);
+        snapshot.append_fill(&path(&clip.cut), gsk::FillRule::Winding, &gdk::RGBA::BLACK);
+        snapshot.pop();
+        self.draw(snapshot);
+        snapshot.pop();
+      }
+      snapshot.pop();
+    }
+  }
+
+  impl CefView {
+    fn draw(&self, snapshot: &gtk::Snapshot) {
       // Drawn at the size it was painted at, not stretched to a size it is being resized to
       if let Some((texture, scale)) = &*self.frame.borrow() {
         let width = texture.width() as f64 / scale;
@@ -681,6 +739,11 @@ impl CefView {
       imp.popup.replace(None);
       self.queue_draw();
     }
+  }
+
+  pub(crate) fn set_clip(&self, clip: Option<crate::ViewClip>) {
+    self.imp().clip.replace(clip);
+    self.queue_draw();
   }
 
   fn set_popup_rect(&self, rect: [i32; 4]) {
