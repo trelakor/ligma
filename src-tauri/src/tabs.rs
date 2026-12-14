@@ -392,6 +392,9 @@ struct TabState {
     max_hidden: Option<usize>,
     /// Windows showing a snapshot, whose tab bar's webview fills them
     snapshot_shown: Vec<String>,
+    /// Room the desktop's window controls take at the left and right end of each window's
+    /// tab bar (Linux)
+    controls: HashMap<String, [f64; 2]>,
     /// Show a waking tab's snapshot while it reloads (`reloadSnapshots`)
     snapshots: bool,
     /// Preview a hovered tab (`tabPreviews`), with its snapshot
@@ -2944,7 +2947,19 @@ pub fn build_window(app: &AppHandle, label: &str, size: LogicalSize<f64>, visibl
     #[cfg(target_os = "linux")]
     {
         use tauri_runtime_cef::WebviewWindowBuilderCefExt;
-        builder = builder.on_pre_key_event(crate::cef::tab_shortcuts(app)).browser_runtime_style(crate::cef::STYLE);
+        let (controls_app, controls_label) = (app.clone(), label.to_owned());
+        builder = builder
+            .on_pre_key_event(crate::cef::tab_shortcuts(app))
+            .browser_runtime_style(crate::cef::STYLE)
+            // The desktop's own window controls, over the end of the tab bar
+            .window_controls_overlay(bar_height(app), move |insets| {
+                // Off the main thread, which may be making the window with the tabs locked
+                let (app, label) = (controls_app.clone(), controls_label.clone());
+                tauri::async_runtime::spawn(async move {
+                    app.state::<Tabs>().0.lock().unwrap().controls.insert(label, [insets.left, insets.right]);
+                    push_state(&app);
+                });
+            });
     }
     let window = builder.build()?;
     // The app icon picked in settings, on the taskbar (see app_icon.rs)
@@ -3020,6 +3035,7 @@ fn forget_window(app: &AppHandle, label: &str) {
         state.splits.remove(label);
         state.split_ratios.remove(label);
         state.snapshot_shown.retain(|shown| shown != label);
+        state.controls.remove(label);
         if state.focused == label {
             state.focused = MAIN.to_owned();
         }
@@ -3047,6 +3063,8 @@ fn push_state(app: &AppHandle) {
         split: Option<[u32; 2]>,
         /// The version downloaded and ready to install, if any
         update: Option<String>,
+        /// Room the desktop's window controls take at each end, where they're over the bar
+        controls: Option<[f64; 2]>,
     }
 
     let update = crate::updater::ready_version(app);
@@ -3068,6 +3086,7 @@ fn push_state(app: &AppHandle) {
                 platform: std::env::consts::OS,
                 split: state.splits.get(window.label()).copied(),
                 update: update.clone(),
+                controls: state.controls.get(window.label()).copied(),
             })
             .unwrap()
         };

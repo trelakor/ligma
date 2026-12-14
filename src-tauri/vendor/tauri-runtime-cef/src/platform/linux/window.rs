@@ -29,8 +29,10 @@ use super::{taskbar, utils::set_wm_state};
 ///       - GtkFixed
 ///         - webview
 ///         - webview
+///       - the window controls, at each end of the title bar, if shown
 pub(crate) struct CefHost {
   default_vbox: gtk::Box,
+  content: gtk::Overlay,
   area: gtk::Fixed,
   geometry: Rc<HostGeometry>,
   /// CSS provider currently backing this window's background color, kept so it can be removed
@@ -98,11 +100,102 @@ impl CefHost {
 
     Some(Self {
       default_vbox,
+      content,
       area,
       geometry,
       background_color_provider: RefCell::new(None),
       id: IDS.fetch_add(1, Ordering::Relaxed),
     })
+  }
+
+  /// Shows the desktop's window controls at the ends of the title bar, the top of the content
+  /// area. Only the buttons are shown, not the icon or menu the desktop may also put there
+  pub(crate) fn show_window_controls(&self, overlay: crate::WindowControlsOverlay) {
+    use gtk::prelude::*;
+
+    let insets = Rc::new(Cell::new(crate::WindowControlsInsets::default()));
+    let mut ends = Vec::new();
+    for (side, halign) in [
+      (gtk::PackType::Start, gtk::Align::Start),
+      (gtk::PackType::End, gtk::Align::End),
+    ] {
+      let controls = gtk::WindowControls::new(side);
+      controls.set_valign(gtk::Align::Center);
+      // Desktops style the buttons of title bars, which this is
+      let bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+      bar.add_css_class("titlebar");
+      bar.add_css_class("tauri-window-controls");
+      bar.set_height_request(overlay.height.round() as i32);
+      bar.append(&controls);
+      // Sized as the controls are, so its size is theirs
+      let measure = gtk::Overlay::new();
+      measure.set_child(Some(&bar));
+      let size = gtk::DrawingArea::new();
+      size.set_can_target(false);
+      measure.add_overlay(&size);
+      measure.set_halign(halign);
+      measure.set_valign(gtk::Align::Start);
+      let report = {
+        let insets = insets.clone();
+        let on_insets = overlay.on_insets.clone();
+        let start = side == gtk::PackType::Start;
+        move |width: f64| {
+          let mut changed = insets.get();
+          if start {
+            changed.left = width;
+          } else {
+            changed.right = width;
+          }
+          // Told after the layout, which the app may be waiting on
+          if insets.replace(changed) != changed {
+            let on_insets = on_insets.clone();
+            gtk::glib::idle_add_local_once(move || on_insets(changed));
+          }
+        }
+      };
+      let resized = report.clone();
+      size.connect_resize(move |_, width, _| resized(f64::from(width)));
+      // An end with no buttons takes no room
+      controls
+        .bind_property("empty", &measure, "visible")
+        .invert_boolean()
+        .sync_create()
+        .build();
+      controls.connect_empty_notify(move |controls| {
+        if controls.is_empty() {
+          report(0.0);
+        }
+      });
+      self.content.add_overlay(&measure);
+      ends.push(controls);
+    }
+
+    WINDOW_CONTROLS_STYLE.with(|style| {
+      style.get_or_init(|| {
+        let style = gtk::CssProvider::new();
+        style.load_from_string(
+          ".tauri-window-controls { background: none; box-shadow: none; border: none; min-height: 0; padding: 0 6px; }",
+        );
+        gtk::style_context_add_provider_for_display(
+          &self.content.display(),
+          &style,
+          gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+        style
+      });
+    });
+
+    let Some(settings) = gtk::Settings::default() else {
+      return;
+    };
+    let apply_layout = move |settings: &gtk::Settings| {
+      let layout = buttons_only(&settings.gtk_decoration_layout().unwrap_or_default());
+      for controls in &ends {
+        controls.set_decoration_layout(Some(&layout));
+      }
+    };
+    apply_layout(&settings);
+    settings.connect_gtk_decoration_layout_notify(apply_layout);
   }
 
   pub(crate) fn default_vbox(&self) -> gtk::Box {
@@ -258,6 +351,26 @@ impl AppWindow {
   pub(crate) fn set_progress_bar(&self, state: ProgressBarState) {
     taskbar::set_progress_bar(state);
   }
+}
+
+thread_local! {
+  /// Clears the title bar's look off the window controls' ends, which are over the page's
+  static WINDOW_CONTROLS_STYLE: std::cell::OnceCell<gtk::CssProvider> = const { std::cell::OnceCell::new() };
+}
+
+/// A GTK decoration layout, `icon:minimize,maximize,close`, with only its buttons
+fn buttons_only(layout: &str) -> String {
+  layout
+    .split(':')
+    .map(|side| {
+      side
+        .split(',')
+        .filter(|button| matches!(*button, "minimize" | "maximize" | "close"))
+        .collect::<Vec<_>>()
+        .join(",")
+    })
+    .collect::<Vec<_>>()
+    .join(":")
 }
 
 fn window_xid(window: &dyn winit::window::Window) -> c_ulong {

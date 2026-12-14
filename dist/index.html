@@ -519,8 +519,11 @@
 
   const renderBar = (state) => {
     shown = state;
-    const { tabs, active, fullscreen, theme, platform, split, update } = state;
+    const { tabs, active, fullscreen, theme, platform, split, update, controls } = state;
     document.body.classList.toggle("fullscreen", fullscreen);
+    // Linux: room for the desktop's own window controls over the ends of the bar
+    bar.style.paddingLeft = controls && !fullscreen ? `${controls[0]}px` : "";
+    bar.style.paddingRight = controls && !fullscreen ? `${controls[1]}px` : "";
     document.body.classList.toggle("macos", platform === "macos");
     for (const [cssVar, key] of Object.entries(THEME_VARS)) {
       if (theme?.[key]) document.documentElement.style.setProperty(cssVar, theme[key]);
@@ -597,6 +600,7 @@
     if (update && platform !== "macos") bar.append(updateButton(update));
     if (platform !== "macos") {
       for (const [action, icon] of Object.entries(CONTROLS)) {
+        if (controls && action !== "settings") continue;
         const control = el("div", { className: `control ${action}-window` }, icon);
         if (action === "settings") control.title = "Settings";
         control.addEventListener("click", () => invoke("window_control", { action }));
