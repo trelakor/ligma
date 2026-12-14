@@ -27,7 +27,7 @@
 //! split.rs). Selecting either keeps the split; selecting another tab ends
 //! it
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -392,9 +392,9 @@ struct TabState {
     max_hidden: Option<usize>,
     /// Windows showing a snapshot, whose tab bar's webview fills them
     snapshot_shown: Vec<String>,
-    /// Windows with the window manager's title bar, whose tab bars have no window controls
-    /// (Linux)
-    system_title_bar: HashSet<String>,
+    /// The window manager's title bar has the window controls, not the tab bar (Linux,
+    /// `systemTitleBar`)
+    system_title_bar: bool,
     /// Show a waking tab's snapshot while it reloads (`reloadSnapshots`)
     snapshots: bool,
     /// Preview a hovered tab (`tabPreviews`), with its snapshot
@@ -454,6 +454,7 @@ impl TabState {
         self.max_hidden = settings.max_hidden_tabs_loaded.filter(|_| minutes > 0);
         self.snapshots = settings.reload_snapshots;
         self.previews = settings.tab_previews;
+        self.system_title_bar = settings.system_title_bar;
         self.restore = settings.restore_tabs;
         self.split_view = settings.split_view;
         self.uniform_split = settings.uniform_split;
@@ -511,15 +512,24 @@ impl TabState {
 /// Applies changed settings. Tabs now past a shorter timeout or a lower
 /// limit go to sleep right away
 pub fn apply_settings(app: &AppHandle, settings: &crate::settings::Settings) {
-    let rescaled = {
+    let (rescaled, title_bar_changed) = {
         let mut state = app.state::<Tabs>().inner().0.lock().unwrap();
-        let scale = state.scale;
+        let (scale, system_title_bar) = (state.scale, state.system_title_bar);
         state.configure(settings);
-        state.scale != scale
+        (state.scale != scale, state.system_title_bar != system_title_bar)
     };
     if rescaled {
         apply_scale(app);
     }
+    #[cfg(target_os = "linux")]
+    if title_bar_changed {
+        for window in tab_windows(app) {
+            let _ = window.set_decorations(settings.system_title_bar);
+        }
+        push_state(app);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = title_bar_changed;
     if !settings.tab_previews {
         crate::preview::hide(app);
     }
@@ -2943,16 +2953,7 @@ pub fn build_window(app: &AppHandle, label: &str, size: LogicalSize<f64>, visibl
     {
         use tauri_runtime_cef::WebviewWindowBuilderCefExt;
         builder = builder.on_pre_key_event(crate::cef::tab_shortcuts(app)).browser_runtime_style(crate::cef::STYLE);
-        if crate::settings::current(app).system_title_bar {
-            // The window manager's title bar has the controls, none in the tab bar
-            builder = builder.decorations(true);
-            // Later, as the window may be made with the tabs locked
-            let (app, label) = (app.clone(), label.to_owned());
-            tauri::async_runtime::spawn(async move {
-                app.state::<Tabs>().0.lock().unwrap().system_title_bar.insert(label);
-                push_state(&app);
-            });
-        }
+        builder = builder.decorations(crate::settings::current(app).system_title_bar);
     }
     let window = builder.build()?;
     // The app icon picked in settings, on the taskbar (see app_icon.rs)
@@ -3028,7 +3029,6 @@ fn forget_window(app: &AppHandle, label: &str) {
         state.splits.remove(label);
         state.split_ratios.remove(label);
         state.snapshot_shown.retain(|shown| shown != label);
-        state.system_title_bar.remove(label);
         if state.focused == label {
             state.focused = MAIN.to_owned();
         }
@@ -3081,7 +3081,7 @@ fn push_state(app: &AppHandle) {
                 platform: std::env::consts::OS,
                 split: state.splits.get(window.label()).copied(),
                 update: update.clone(),
-                system_title_bar: state.system_title_bar.contains(window.label()),
+                system_title_bar: state.system_title_bar,
                 desktop: std::env::var("XDG_CURRENT_DESKTOP").ok(),
             })
             .unwrap()

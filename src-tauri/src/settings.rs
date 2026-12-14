@@ -85,9 +85,8 @@ pub struct Settings {
     pub discord_join_requests: bool,
     /// Reopen the last session's tabs on launch, asleep until selected
     pub restore_tabs: bool,
-    /// Linux: the window manager's title bar above the tab bar, in windows
-    /// opened after it's turned on, rather than the desktop's window
-    /// controls in the tab bar
+    /// Linux: the window manager's title bar above the tab bar, with the
+    /// window controls, rather than the tab bar's own
     pub system_title_bar: bool,
     /// Show a tab's last image and name under it while it's hovered
     pub tab_previews: bool,
