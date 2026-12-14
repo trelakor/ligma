@@ -427,12 +427,15 @@ fn background(theme: &serde_json::Value) -> Option<tauri::window::Color> {
 }
 
 /// Theme color `key` (see `THEME_JS` in tabs.rs) as a window color, if
-/// it's `#rrggbb`
+/// it's `#rrggbb` or `#rgb`
 pub fn theme_color(theme: &serde_json::Value, key: &str) -> Option<tauri::window::Color> {
     let hex = theme.get(key)?.as_str()?.strip_prefix('#')?;
-    if hex.len() != 6 {
-        return None;
-    }
+    // Figma writes some as `#rgb`
+    let hex = match hex.len() {
+        3 => hex.chars().flat_map(|digit| [digit, digit]).collect(),
+        6 => hex.to_owned(),
+        _ => return None,
+    };
     let channel = |i: usize| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok();
     Some(tauri::window::Color(channel(0)?, channel(2)?, channel(4)?, 255))
 }
