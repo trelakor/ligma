@@ -205,5 +205,24 @@ wrap_context_menu_handler! {
       // An empty model is left empty on purpose: CEF then shows no menu at all,
       // which is the right outcome for a menu with nothing in it.
     }
+
+    /// On Linux Chromium has no toolkit to show the menu with, so GTK shows it
+    #[cfg(any(
+      target_os = "linux",
+      target_os = "dragonfly",
+      target_os = "freebsd",
+      target_os = "netbsd",
+      target_os = "openbsd"
+    ))]
+    fn run_context_menu(
+      &self,
+      browser: Option<&mut Browser>,
+      _frame: Option<&mut Frame>,
+      params: Option<&mut ContextMenuParams>,
+      model: Option<&mut MenuModel>,
+      callback: Option<&mut RunContextMenuCallback>,
+    ) -> c_int {
+      crate::platform::linux::context_menu::run(browser, params, model, callback)
+    }
   }
 }

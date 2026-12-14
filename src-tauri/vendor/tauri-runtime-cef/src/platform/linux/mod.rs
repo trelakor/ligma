@@ -3,7 +3,10 @@
 // SPDX-License-Identifier: MIT
 
 pub(crate) mod clipboard;
+pub(crate) mod context_menu;
 mod event_loop;
+pub(crate) mod file_dialog;
+pub(crate) mod js_dialog;
 mod monitor;
 mod taskbar;
 mod utils;
