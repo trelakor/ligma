@@ -2470,7 +2470,16 @@ impl<T: UserEvent> ApplicationHandler for WinitCefApp<T> {
         appwindow.draw_background_surface();
       }
       WinitWindowEvent::DragEntered { id, position } => {
-        let has_file_paths = event_loop
+        // On Linux a webview's own drop target takes what is dragged over it, and reports it
+        // as the browser does elsewhere (see `platform::linux::drag`), where the browser's
+        // window is what takes it. The window's would report the same drag again
+        let has_file_paths = !cfg!(any(
+          target_os = "linux",
+          target_os = "dragonfly",
+          target_os = "freebsd",
+          target_os = "netbsd",
+          target_os = "openbsd"
+        )) && event_loop
           .data_transfer(id)
           .map(|data_transfer| data_transfer.has_type(&TypeHint::UriList))
           .unwrap_or(false);

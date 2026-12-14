@@ -16,6 +16,7 @@ use cef::sys::{cef_event_flags_t, cef_key_event_type_t};
 use cef::{ImplBrowser, ImplBrowserHost};
 use gtk::{gdk, glib, glib::translate::IntoGlib, graphene, prelude::*, subclass::prelude::*};
 
+use super::drag;
 
 /// Parts of a page that move the window, from CSS `app-region` (Tauri's drag regions), in
 /// DIPs. A point in a `no_drag` rectangle is not part of the region, as in Chromium
@@ -79,6 +80,7 @@ mod imp {
     pub(super) pinch_scale: Cell<f64>,
     /// The surface the view is on, and its handlers, while realized
     pub(super) surface: RefCell<Option<(gdk::Surface, Vec<glib::SignalHandlerId>)>>,
+    pub(super) dnd: drag::Dnd,
   }
 
   #[glib::object_subclass]
@@ -200,6 +202,7 @@ impl CefView {
       view.handle_event(event)
     });
     view.add_controller(input);
+    drag::attach(&view);
 
     let focus = gtk::EventControllerFocus::new();
     let weak = view.downgrade();
@@ -298,8 +301,12 @@ impl CefView {
     }
   }
 
-  fn host(&self) -> Option<cef::BrowserHost> {
+  pub(super) fn host(&self) -> Option<cef::BrowserHost> {
     self.imp().host.borrow().clone()
+  }
+
+  pub(super) fn dnd(&self) -> &drag::Dnd {
+    &self.imp().dnd
   }
 
   /// Sets the webview's logical size, the size CEF lays the page out at
@@ -317,7 +324,7 @@ impl CefView {
     self.imp().regions.replace(regions);
   }
 
-  fn scale(&self) -> f64 {
+  pub(super) fn scale(&self) -> f64 {
     self
       .native()
       .and_then(|native| native.surface())
@@ -391,6 +398,7 @@ impl CefView {
         if !self.has_focus() {
           self.grab_focus();
         }
+        self.dnd().pressed_by(event.device());
         let count = self.click_count(button, event.time(), x, y);
         if button == 1 || button == 3 {
           if self.press_in_drag_region(event, x, y, count) {
@@ -633,6 +641,16 @@ impl CefView {
     }
   }
 
+  /// Starts the drag the page began. The button that began it is let go of somewhere GTK
+  /// doesn't say, and the page hears of the drag's end instead
+  fn start_drag(&self, data: &cef::DragData, allowed: cef::DragOperationsMask) -> bool {
+    if !drag::start(self, data, allowed) {
+      return false;
+    }
+    self.imp().pressed.set(0);
+    true
+  }
+
   fn paint(&self, popup: bool, texture: gdk::Texture, scale: f64) {
     let imp = self.imp();
     if popup {
@@ -712,7 +730,7 @@ impl CefView {
 /// How far a wheel's notch scrolls, in pixels, in Chrome on Linux
 const WHEEL_PIXELS: f64 = 53.0;
 
-fn mouse_event(x: f64, y: f64, modifiers: u32) -> cef::MouseEvent {
+pub(super) fn mouse_event(x: f64, y: f64, modifiers: u32) -> cef::MouseEvent {
   cef::MouseEvent {
     x: x.floor() as i32,
     y: y.floor() as i32,
@@ -1007,17 +1025,23 @@ mod render {
 
       fn start_dragging(
         &self,
-        browser: Option<&mut cef::Browser>,
-        _drag_data: Option<&mut cef::DragData>,
-        _allowed_ops: cef::DragOperationsMask,
+        _browser: Option<&mut cef::Browser>,
+        drag_data: Option<&mut cef::DragData>,
+        allowed_ops: cef::DragOperationsMask,
         _x: std::os::raw::c_int,
         _y: std::os::raw::c_int,
       ) -> std::os::raw::c_int {
-        // Dragging out of a page isn't supported yet: the drag ends where it started
-        if let Some(host) = browser.and_then(|browser| browser.host()) {
-          host.drag_source_system_drag_ended();
+        // A drag that didn't start is one CEF ends itself
+        let (Some(view), Some(data)) = (self.view.get(), drag_data) else {
+          return 0;
+        };
+        view.start_drag(data, allowed_ops) as std::os::raw::c_int
+      }
+
+      fn update_drag_cursor(&self, _browser: Option<&mut cef::Browser>, operation: cef::DragOperationsMask) {
+        if let Some(view) = self.view.get() {
+          drag::update_operation(&view, operation);
         }
-        0
       }
     }
   }
