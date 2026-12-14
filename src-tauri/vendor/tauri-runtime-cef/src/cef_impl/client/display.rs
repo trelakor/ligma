@@ -50,7 +50,7 @@ wrap_with_args! {
 
     fn on_title_change(
       &self,
-      _browser: Option<&mut Browser>,
+      browser: Option<&mut Browser>,
       title: Option<&CefString>,
     ) {
       let Some(handler) = &self.document_title_changed_handler else {
@@ -59,6 +59,13 @@ wrap_with_args! {
       let Some(title) = title else {
         return;
       };
+      // The placeholder's title, not the page's
+      if browser
+        .and_then(|browser| browser.main_frame())
+        .is_some_and(|frame| CefString::from(&frame.url()).to_string() == INITIAL_LOAD_URL)
+      {
+        return;
+      }
 
       handler(title.to_string());
     }
