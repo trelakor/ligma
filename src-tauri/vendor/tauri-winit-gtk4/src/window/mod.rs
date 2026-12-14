@@ -122,6 +122,8 @@ pub(crate) struct WindowState {
     modifiers: ModifiersState,
     held_key_press: Option<PhysicalKey>,
     theme: Option<Theme>,
+    /// The theme asked for, none when following the desktop's
+    preferred_theme: Option<Theme>,
     title: String,
     window_level: WindowLevel,
     cursor: Cursor,
@@ -259,12 +261,7 @@ impl UnownedWindow {
 
         let preferred_theme = attributes.preferred_theme;
         let settings = WidgetExt::settings(&gtk_window);
-        if preferred_theme.is_some() {
-            settings.set_gtk_application_prefer_dark_theme(matches!(
-                preferred_theme,
-                Some(Theme::Dark)
-            ));
-        }
+        apply_theme(&settings, preferred_theme);
         let theme = Some(theme_from_settings(&settings));
 
         let state = WindowState {
@@ -287,6 +284,7 @@ impl UnownedWindow {
             modifiers: ModifiersState::default(),
             held_key_press: None,
             theme,
+            preferred_theme,
             title,
             window_level,
             cursor,
@@ -832,6 +830,19 @@ impl UnownedWindow {
         let shared = event_loop.shared.clone();
         let settings = WidgetExt::settings(gtk_window);
 
+        // The desktop's light or dark changed: followed unless the window has its own
+        if settings.find_property(crate::COLOR_SCHEME).is_some() {
+            let window = window.clone();
+            settings.connect_notify_local(Some(crate::COLOR_SCHEME), move |settings, _| {
+                if let Some(window) = window.upgrade() {
+                    let preferred_theme = window.state.lock().unwrap().preferred_theme;
+                    if preferred_theme.is_none() {
+                        apply_theme(settings, None);
+                    }
+                }
+            });
+        }
+
         settings.connect_gtk_application_prefer_dark_theme_notify(move |settings| {
             let Some(window) = window.upgrade() else {
                 return;
@@ -1343,8 +1354,7 @@ impl CoreWindow for Window {
     }
 
     fn set_theme(&self, theme: Option<Theme>) {
-        let is_dark = matches!(theme, Some(Theme::Dark));
-        let effective_theme = if is_dark { Theme::Dark } else { Theme::Light };
+        let effective_theme = theme.unwrap_or_else(crate::system_theme);
         self.state.lock().unwrap().theme = Some(effective_theme);
         self.queue_command(WindowCommand::SetTheme(theme));
     }
@@ -1525,9 +1535,8 @@ impl WindowCommand {
                 }
             },
             WindowCommand::SetTheme(theme) => {
-                let is_dark = matches!(theme, Some(Theme::Dark));
-                let settings = WidgetExt::settings(&window.gtk_window);
-                settings.set_gtk_application_prefer_dark_theme(is_dark)
+                window.state.lock().unwrap().preferred_theme = theme;
+                apply_theme(&WidgetExt::settings(&window.gtk_window), theme)
             },
             WindowCommand::SetTitle(title) => window.gtk_window.set_title(Some(&title)),
             WindowCommand::SetTransparent(transparent) => window.set_transparent(transparent),
@@ -1681,6 +1690,14 @@ fn monitor_under_pointer(display: &gtk4::gdk::Display) -> Option<gtk4::gdk::Moni
 
 fn first_monitor(display: &gtk4::gdk::Display) -> Option<gtk4::gdk::Monitor> {
     display.monitors().item(0).and_then(|monitor| monitor.downcast::<gtk4::gdk::Monitor>().ok())
+}
+
+/// GTK draws dark when the window is, or when it follows a dark desktop
+fn apply_theme(settings: &gtk4::Settings, theme: Option<Theme>) {
+    let dark = theme.unwrap_or_else(crate::system_theme) == Theme::Dark;
+    if settings.is_gtk_application_prefer_dark_theme() != dark {
+        settings.set_gtk_application_prefer_dark_theme(dark);
+    }
 }
 
 pub(crate) fn theme_from_settings(settings: &gtk4::Settings) -> Theme {

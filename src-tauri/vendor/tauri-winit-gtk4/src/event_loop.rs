@@ -28,7 +28,7 @@ use winit_core::window::{Theme, Window as CoreWindow, WindowAttributes, WindowId
 
 use crate::cursor::GtkCustomCursor;
 use crate::sink::{Command, CommandSink, EventSink};
-use crate::window::{UnownedWindow, Window, theme_from_settings};
+use crate::window::{UnownedWindow, Window};
 
 #[derive(Debug)]
 pub(crate) enum Event {
@@ -549,7 +549,7 @@ impl CoreActiveEventLoop for ActiveEventLoop {
     }
 
     fn system_theme(&self) -> Option<Theme> {
-        gtk4::Settings::default().map(|settings| theme_from_settings(&settings))
+        gtk4::Settings::default().map(|_| crate::system_theme())
     }
 
     fn set_control_flow(&self, control_flow: ControlFlow) {

@@ -79,6 +79,39 @@ impl WindowExtGtk4 for dyn CoreWindow + '_ {
     }
 }
 
+/// The GTK setting with the desktop's light or dark, from GTK 4.20
+pub(crate) const COLOR_SCHEME: &str = "gtk-interface-color-scheme";
+
+thread_local! {
+    /// Whether the desktop asked GTK for dark, before any window picked its own
+    static DESKTOP_PREFERS_DARK: std::cell::OnceCell<bool> = const { std::cell::OnceCell::new() };
+}
+
+/// The light or dark the desktop asks for, which windows follow when they have no theme of
+/// their own. Call on the main thread, once GTK is initialized
+pub fn system_theme() -> winit_core::window::Theme {
+    use gtk4::prelude::*;
+    use winit_core::window::Theme;
+
+    let Some(settings) = gtk4::Settings::default() else {
+        return Theme::Light;
+    };
+    let prefers_dark = DESKTOP_PREFERS_DARK
+        .with(|dark| *dark.get_or_init(|| settings.is_gtk_application_prefer_dark_theme()));
+    // GTK 4.20 and later have the desktop's color scheme from its settings portal: 2 is dark,
+    // 3 light, anything else unknown
+    let scheme = settings
+        .find_property(COLOR_SCHEME)
+        .and_then(|_| settings.property_value(COLOR_SCHEME).transform::<i32>().ok())
+        .and_then(|value| value.get::<i32>().ok());
+    match scheme {
+        Some(2) => Theme::Dark,
+        Some(3) => Theme::Light,
+        _ if prefers_dark => Theme::Dark,
+        _ => Theme::Light,
+    }
+}
+
 /// Window attributes specific to GTK4.
 ///
 /// GTK application identity is configured on
