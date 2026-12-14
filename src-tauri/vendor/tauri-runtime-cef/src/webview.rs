@@ -30,7 +30,7 @@ use url::Url;
 
 use crate::cef_impl::{client as browser_client, cookie, request_context, request_handler};
 use crate::runtime::{CefRuntime, Message, RuntimeContext, WinitCefApp};
-use crate::window::AppWindow;
+use crate::window::{AppWindow, WindowMessage};
 
 /// A handle to the native CEF browser backing a Tauri webview.
 ///
@@ -1597,6 +1597,25 @@ impl<T: UserEvent> WinitCefApp<T> {
       WebviewMessage::GoForward => child.browser.go_forward(),
       WebviewMessage::CanGoForward(tx) => _ = tx.send(Ok(child.browser.can_go_forward() == 1)),
       WebviewMessage::Close => child.host.close_browser(0),
+      #[cfg(any(
+        target_os = "linux",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+      ))]
+      WebviewMessage::SetFocus => {
+        // At once where its view can take the keyboard, or else as CEF says it got the focus
+        child.view.take_keyboard();
+        child.host.set_focus(1);
+      }
+      #[cfg(not(any(
+        target_os = "linux",
+        target_os = "dragonfly",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+      )))]
       WebviewMessage::SetFocus => child.host.set_focus(1),
       WebviewMessage::Url(tx) => {
         let url = child.url().unwrap_or_default();
@@ -1852,6 +1871,8 @@ pub struct CefWebviewAttributes {
   /// The desktop's window controls over the top of the window, for a webview that is its
   /// title bar. Linux only
   pub window_controls_overlay: Option<WindowControlsOverlay>,
+  /// The label of the window the webview's window is built as a child of. Linux only
+  pub parent_window: Option<String>,
 }
 
 /// The desktop's own minimize, maximize and close buttons over the top of an undecorated
@@ -1893,6 +1914,7 @@ impl std::fmt::Debug for CefWebviewAttributes {
         "window_controls_overlay",
         &self.window_controls_overlay.as_ref().map(|overlay| overlay.height),
       )
+      .field("parent_window", &self.parent_window)
       .finish()
   }
 }
@@ -1985,6 +2007,16 @@ impl<T: UserEvent> CefWebviewDispatcher<T> {
   /// [`DevToolsProtocol::MethodResult`]. The runtime's own requests use
   /// identifiers reserved above that allocator's range, so they cannot be
   /// answered by a caller's message.
+  /// Makes the webview's window, built as a child window, a child of the window labeled
+  /// `parent` instead. See
+  /// [`WebviewWindowCefExt::set_parent_window`](crate::WebviewWindowCefExt::set_parent_window)
+  pub fn set_parent_window(&self, parent: &str) -> Result<()> {
+    self.context.send_message(Message::Window {
+      window_id: *self.window_id.lock().unwrap(),
+      message: WindowMessage::SetParentWindow(parent.to_owned()),
+    })
+  }
+
   pub fn send_dev_tools_message(&self, message: &[u8]) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     self.context.send_message(Message::Webview {

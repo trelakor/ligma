@@ -19,10 +19,7 @@ wrap_focus_handler! {
         target_os = "openbsd"
       ))]
       if let Some(view) = browser.and_then(|browser| crate::platform::linux::view::find(browser.identifier())) {
-        use gtk::prelude::WidgetExt;
-        if !view.has_focus() {
-          view.grab_focus();
-        }
+        view.take_keyboard();
       }
       #[cfg(not(any(
         target_os = "linux",

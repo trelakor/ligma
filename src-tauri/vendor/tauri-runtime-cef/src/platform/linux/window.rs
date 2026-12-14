@@ -21,7 +21,7 @@ use super::{taskbar, utils::set_wm_state};
 /// its bounds, over the window's content area.
 ///
 /// Hierarchy:
-/// - GtkApplicationWindow
+/// - GtkApplicationWindow, or the GtkPopover of a child window
 ///   - GtkBox
 ///     - menu
 ///     - GtkOverlay, the content area
@@ -55,7 +55,10 @@ impl CefHost {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static IDS: AtomicUsize = AtomicUsize::new(0);
 
-    let gtk_window = window.gtk_window()?;
+    // Not GTK's
+    if window.gtk_window().is_none() && window.gtk_popover().is_none() {
+      return None;
+    }
     let default_vbox = gtk::Box::new(gtk::Orientation::Vertical, 0);
     default_vbox.set_hexpand(true);
     default_vbox.set_vexpand(true);
@@ -73,7 +76,7 @@ impl CefHost {
     content.add_overlay(&area);
 
     default_vbox.append(&content);
-    gtk_window.set_child(Some(&default_vbox));
+    window.set_child(default_vbox.upcast_ref());
 
     let geometry = Rc::new(HostGeometry {
       size: Cell::new(window.surface_size()),
@@ -248,9 +251,46 @@ impl AppWindow {
     0 as cef::sys::cef_window_handle_t
   }
 
-  /// The window's X11 id, 0 when GTK isn't on X11
+  /// The window's X11 id, 0 when GTK isn't on X11, or for a child window, whose X11 window
+  /// GDK places and stacks itself, unknown to the window manager
   pub(crate) fn xid(&self) -> c_ulong {
+    if self.window.gtk_popover().is_some() {
+      return 0;
+    }
     window_xid(self.window.as_ref())
+  }
+
+  /// The widget the window is: its GTK window, or a child window's popover
+  fn root(&self) -> Option<gtk::Widget> {
+    use gtk::prelude::*;
+    match self.window.gtk_window() {
+      Some(window) => Some(window.upcast()),
+      None => self.window.gtk_popover().map(|popover| popover.upcast()),
+    }
+  }
+
+  /// Gives the keyboard a child window has while it's shown to its webview, and takes the
+  /// pointer from the others, as menus do. GTK gives a popover's content the focus as it
+  /// shows it, when the views are still hidden, as they are until their window is seen
+  pub(crate) fn focus_child_window(&self) {
+    use gtk::prelude::*;
+    if self.window.gtk_popover().is_none() || !self.window.has_focus() || self.occluded {
+      return;
+    }
+    if let Some(view) = self.children.first().map(|child| &child.view) {
+      if !view.is_focus() {
+        view.grab_focus();
+      }
+      super::view::release_pointer();
+    }
+  }
+
+  /// Gives the keyboard back from a child window that's hiding or hidden: it's in its
+  /// parent's GTK window, which has one focus for them both
+  pub(crate) fn unfocus_child_window(&self) {
+    if let Some(popover) = self.window.gtk_popover() {
+      super::view::return_keyboard(&popover);
+    }
   }
 
   pub(crate) fn raise_native(&self) {
@@ -278,7 +318,7 @@ impl AppWindow {
   pub(crate) fn set_enabled(&self, enabled: bool) {
     use gtk::prelude::*;
 
-    if let Some(window) = self.window.gtk_window() {
+    if let Some(window) = self.root() {
       window.set_sensitive(enabled);
     }
   }
@@ -287,8 +327,7 @@ impl AppWindow {
     use gtk::prelude::*;
 
     self
-      .window
-      .gtk_window()
+      .root()
       .map(|window| window.is_sensitive())
       .unwrap_or(true)
   }
@@ -296,12 +335,14 @@ impl AppWindow {
   pub(crate) fn set_background_color(&self, color: Option<Color>) {
     use gtk::prelude::*;
 
-    let Some(window) = self.window.gtk_window() else {
+    let Some(window) = self.root() else {
       return;
     };
 
     let display = gtk::prelude::WidgetExt::display(&window);
     let class = self.cef_host.background_color_class();
+    // GTK draws a popover's background on its `contents` node, inside its frame
+    let node = if window.is::<gtk::Popover>() { " > contents" } else { "" };
 
     // GTK has no way to replace a provider, so drop the one installed by the previous call -
     // otherwise every call leaves another provider registered on the display for good.
@@ -316,7 +357,7 @@ impl AppWindow {
 
     let provider = gtk::CssProvider::new();
     let css = format!(
-      ".{class} {{ background-color: rgba({}, {}, {}, {:.3}); }}",
+      ".{class}{node} {{ background-color: rgba({}, {}, {}, {:.3}); }}",
       color.0,
       color.1,
       color.2,

@@ -374,6 +374,21 @@ pub trait WebviewWindowBuilderCefExt {
     height: f64,
     on_insets: F,
   ) -> Self;
+
+  /// Builds the window as a child of the window labeled `parent`: a surface the desktop
+  /// places in its parent rather than a window of its own, as menus and tooltips are, an
+  /// `xdg_popup` on Wayland, which has no other way to put a window somewhere. Its position
+  /// is counted from the top left of its parent's content, and the desktop only moves it to
+  /// keep it on screen. It follows its parent, stays above it and shows in no taskbar
+  ///
+  /// Built `focused`, the default, it has the keyboard while it's shown, and is hidden at a
+  /// click outside it or when its parent loses the keyboard, which it reports as losing
+  /// focus. Otherwise it never takes the keyboard. Its `shadow` is the frame the desktop's
+  /// theme gives popovers
+  ///
+  /// Linux only: elsewhere the window is left as it is
+  #[must_use]
+  fn parent_window(self, parent: &str) -> Self;
 }
 
 impl<'a, R: Runtime, M: Manager<R>> WebviewWindowBuilderCefExt
@@ -453,6 +468,38 @@ where
       });
     });
     self
+  }
+
+  fn parent_window(mut self, parent: &str) -> Self {
+    with_cef_webview_attributes(self.runtime_specific_attributes_mut(), |attributes| {
+      attributes.parent_window = Some(parent.to_owned());
+    });
+    self
+  }
+}
+
+/// CEF-specific APIs of [`tauri::WebviewWindow`].
+pub trait WebviewWindowCefExt {
+  /// Makes a window built as a child window (see
+  /// [`WebviewWindowBuilderCefExt::parent_window`]) a child of the window labeled `parent`
+  /// instead, in which it's placed from then on. It's hidden as it changes parent
+  ///
+  /// Linux only: elsewhere the window is left as it is
+  fn set_parent_window(&self, parent: &str) -> Result<()>;
+}
+
+impl<R: Runtime> WebviewWindowCefExt for WebviewWindow<R>
+where
+  R::WebviewDispatcher: AsCefWebviewDispatcher,
+{
+  fn set_parent_window(&self, parent: &str) -> Result<()> {
+    self
+      .as_ref()
+      .dispatcher()
+      .as_cef_webview_dispatcher()
+      .ok_or_else(not_cef)?
+      .set_parent_window(parent)
+      .map_err(Into::into)
   }
 }
 

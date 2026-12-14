@@ -2451,6 +2451,18 @@ impl<T: UserEvent> ApplicationHandler for WinitCefApp<T> {
       ))]
       WinitWindowEvent::Occluded(occluded) => appwindow.set_occluded(occluded),
       WinitWindowEvent::Focused(focused) => {
+        #[cfg(any(
+          target_os = "linux",
+          target_os = "dragonfly",
+          target_os = "freebsd",
+          target_os = "netbsd",
+          target_os = "openbsd"
+        ))]
+        if focused {
+          appwindow.focus_child_window();
+        } else {
+          appwindow.unfocus_child_window();
+        }
         self.emit_window_event(window_id, WindowEvent::Focused(focused));
       }
       WinitWindowEvent::ThemeChanged(theme) => {

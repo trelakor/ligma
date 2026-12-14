@@ -11,7 +11,7 @@ use std::{
   collections::HashMap,
   sync::{
     Arc,
-    atomic::{AtomicU32, Ordering},
+    atomic::{AtomicU32, AtomicU64, Ordering},
   },
 };
 
@@ -108,6 +108,11 @@ mod imp {
     pub(super) last_press: Cell<Option<LastPress>>,
     pub(super) pressed: Cell<u32>,
     pub(super) pinch_scale: Cell<f64>,
+    /// Whether the keyboard focus is in the view, as its focus controller last said. GTK
+    /// only marks the widget itself focused once it has told the controller
+    pub(super) focus_within: Cell<bool>,
+    /// When the keyboard focus last came to the view, among all the views (`FOCUSES`)
+    pub(super) focused_at: Cell<u64>,
     /// The surface the view is on, and its handlers, while realized
     pub(super) surface: RefCell<Option<(gdk::Surface, Vec<glib::SignalHandlerId>)>>,
     pub(super) dnd: drag::Dnd,
@@ -229,9 +234,46 @@ pub fn mouse_button_held(button: u32) -> bool {
   PRESSED.load(Ordering::Relaxed) & (1 << button) != 0
 }
 
+/// Counts the times the keyboard focus came to a view
+static FOCUSES: AtomicU64 = AtomicU64::new(0);
+
 thread_local! {
   /// Views by the browser they show, for CEF's handlers that only know the browser
   static REGISTRY: RefCell<HashMap<i32, glib::WeakRef<CefView>>> = RefCell::new(HashMap::new());
+}
+
+/// Gives the keyboard back from child window `popup`, which is hiding, to the view of its
+/// parent's GTK window that last had it, unless it has gone to one already. GTK would give
+/// it to the first widget that takes it
+pub(crate) fn return_keyboard(popup: &gtk::Popover) {
+  let Some(root) = popup.root() else {
+    return;
+  };
+  let elsewhere = |focus: &gtk::Widget| focus.is_mapped() && !focus.is_ancestor(popup);
+  if root.focus().is_some_and(|focus| elsewhere(&focus)) {
+    return;
+  }
+  let views: Vec<CefView> =
+    REGISTRY.with(|registry| registry.borrow().values().filter_map(|view| view.upgrade()).collect());
+  let last = views
+    .into_iter()
+    .filter(|view| view.root().as_ref() == Some(&root) && view.is_focusable() && elsewhere(view.upcast_ref()))
+    .filter(|view| view.ancestor(gtk::Popover::static_type()).is_none())
+    .max_by_key(|view| view.imp().focused_at.get());
+  if let Some(view) = last {
+    view.grab_focus();
+  }
+}
+
+/// Lets every page go of the buttons held in it, and of the pointer, which a child window
+/// has from here: it takes the pointer with the keyboard, as menus do
+pub(crate) fn release_pointer() {
+  let views: Vec<CefView> =
+    REGISTRY.with(|registry| registry.borrow().values().filter_map(|view| view.upgrade()).collect());
+  for view in views.iter().filter(|view| view.imp().pressed.get() != 0) {
+    view.release_buttons();
+    view.pointer_left();
+  }
 }
 
 /// The view showing the browser with this id
@@ -294,12 +336,15 @@ impl CefView {
     let weak = view.downgrade();
     focus.connect_enter(move |_| {
       if let Some(view) = weak.upgrade() {
+        view.imp().focus_within.set(true);
+        view.imp().focused_at.set(FOCUSES.fetch_add(1, Ordering::Relaxed) + 1);
         view.update_focus();
       }
     });
     let weak = view.downgrade();
     focus.connect_leave(move |_| {
       if let Some(view) = weak.upgrade() {
+        view.imp().focus_within.set(false);
         view.update_focus();
       }
     });
@@ -447,9 +492,29 @@ impl CefView {
     // then, as in Chromium. Losing it would take the menu down
     let menu_open = std::iter::successors(self.first_child(), |child| child.next_sibling())
       .any(|child| child.is::<gtk::Popover>() && child.is_visible());
-    let focused = self.has_focus() && active || menu_open;
+    let focused = self.imp().focus_within.get() && active || menu_open;
     ime::set_focus(self, focused);
     host.set_focus(focused as i32);
+  }
+
+  /// Takes the keyboard for the view, whose browser was given the focus or took it. Not from
+  /// a popup that has it, a child window or a menu: GTK grabs the keyboard for one while
+  /// it's shown, and the browser may only say it got the focus once one is
+  pub(crate) fn take_keyboard(&self) {
+    if self.is_focus() {
+      return;
+    }
+    let popup = self
+      .root()
+      .and_then(|root| root.focus())
+      // Shown: a child window asked to hide has its views hidden before it is
+      .filter(|focus| focus.is_mapped())
+      .and_then(|focus| focus.ancestor(gtk::Popover::static_type()))
+      .and_downcast::<gtk::Popover>()
+      .filter(|popup| popup.is_autohide());
+    if popup.is_none_or(|popup| self.is_ancestor(&popup)) {
+      self.grab_focus();
+    }
   }
 
   /// Tells the page the pointer is off it, unless a button pressed in it is still held,
@@ -781,6 +846,13 @@ impl CefView {
     if !drag::start_app(self, icon, hotspot, on_event) {
       return false;
     }
+    self.release_buttons();
+    true
+  }
+
+  /// Lets the page go of the buttons held in it, away from all it shows, when something
+  /// else has the pointer from here and they're let go of where GTK doesn't say
+  fn release_buttons(&self) {
     let pressed = self.imp().pressed.get();
     self.set_pressed(0);
     if let Some(host) = self.host() {
@@ -790,7 +862,6 @@ impl CefView {
         }
       }
     }
-    true
   }
 
   /// What the view shows of `rect`, in logical pixels, as it last painted it
