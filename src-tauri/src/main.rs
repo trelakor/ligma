@@ -222,8 +222,9 @@ fn shut_down(app: &tauri::AppHandle) {
 
 /// The engine Ligma's webviews run on: the system webview on macOS
 /// (WKWebView) and Windows (WebView2), and Chromium through CEF on Linux,
-/// which has no system Chromium webview to borrow. CEF runs under X11
-/// (XWayland on Wayland), as it embeds webviews as X windows
+/// which has no system Chromium webview to borrow. There Chromium runs
+/// headless and draws its pages into GTK 4 widgets, so windows are native
+/// Wayland windows (see `src-tauri/vendor/README.md`)
 ///
 /// A second Ligma on Linux stops in Chromium, which finds its profile in
 /// use, before `tauri_plugin_single_instance` could run. Chromium hands its
