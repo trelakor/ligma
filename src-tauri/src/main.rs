@@ -278,6 +278,10 @@ fn main() {
         .plugin(
             tauri_plugin_window_state::Builder::default()
                 .with_filter(|label| label == tabs::MAIN)
+                // Its title bar comes from settings (`systemTitleBar`)
+                .with_state_flags(
+                    tauri_plugin_window_state::StateFlags::all() - tauri_plugin_window_state::StateFlags::DECORATIONS,
+                )
                 .build(),
         )
         .plugin(tauri_plugin_updater::Builder::new().build())
