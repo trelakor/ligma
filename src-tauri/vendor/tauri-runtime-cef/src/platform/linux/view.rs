@@ -745,13 +745,16 @@ impl CefView {
 
   fn move_window(&self, x: f64, y: f64) -> bool {
     let imp = self.imp();
-    let Some(pending) = &*imp.pending_move.borrow() else {
+    let Some((start_x, start_y)) = imp.pending_move.borrow().as_ref().map(|pending| (pending.x, pending.y)) else {
       return false;
     };
     let threshold = gtk::Settings::default().map_or(8, |settings| settings.gtk_dnd_drag_threshold()) as f64;
-    if (x - pending.x).abs() < threshold && (y - pending.y).abs() < threshold {
+    if (x - start_x).abs() < threshold && (y - start_y).abs() < threshold {
       return true;
     }
+    let Some(pending) = imp.pending_move.take() else {
+      return false;
+    };
     if let Some(toplevel) = self
       .root()
       .and_downcast::<gtk::Window>()
@@ -766,7 +769,6 @@ impl CefView {
         pending.time,
       );
     }
-    drop(imp.pending_move.take());
     true
   }
 
