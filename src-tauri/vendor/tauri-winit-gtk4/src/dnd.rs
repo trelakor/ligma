@@ -72,7 +72,7 @@ impl DndState {
 
 pub(crate) fn connect_ingoing_drag(
     event_loop: &ActiveEventLoop,
-    widget: &gtk4::Widget,
+    gtk_window: &gtk4::ApplicationWindow,
     window: Weak<UnownedWindow>,
 ) {
     let target = gtk4::DropTarget::new(
@@ -298,7 +298,7 @@ pub(crate) fn connect_ingoing_drag(
         });
     }
 
-    widget.add_controller(target);
+    gtk_window.add_controller(target);
 }
 
 fn paths_from_value(value: &gtk4::glib::Value) -> Option<Vec<PathBuf>> {

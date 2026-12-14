@@ -265,21 +265,30 @@ wrap_drag_handler! {
         target_os = "openbsd"
       ))]
       {
-        let Some(view) = browser.and_then(|browser| crate::platform::linux::view::find(browser.identifier())) else {
+        let Some(host) = browser.and_then(|browser| browser.host()) else {
           return;
         };
-        // In DIPs, as the view's input is
-        let mut found = crate::platform::linux::view::Regions::default();
+        let browser = host.window_handle() as crate::platform::linux::frame::Window;
+        if browser == 0 {
+          return;
+        }
+        // Regions are in DIPs; X11 has one device scale factor for every display
+        let scale = cef::display_get_primary()
+          .map(|display| display.device_scale_factor() as f64)
+          .filter(|scale| *scale > 0.0)
+          .unwrap_or(1.0);
+        let mut found = crate::platform::linux::frame::Regions::default();
         for region in regions.unwrap_or_default() {
           let bounds = &region.bounds;
-          let rect = [bounds.x, bounds.y, bounds.width, bounds.height];
+          let rect = [bounds.x, bounds.y, bounds.width, bounds.height]
+            .map(|value| (value as f64 * scale).round() as i32);
           if region.draggable != 0 {
             found.drag.push(rect);
           } else {
             found.no_drag.push(rect);
           }
         }
-        view.set_regions(found);
+        crate::platform::linux::frame::set_draggable_regions(browser, found);
       }
       #[cfg(not(any(
         target_os = "linux",

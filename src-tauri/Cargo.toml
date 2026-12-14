@@ -61,7 +61,7 @@ tauri-runtime-cef = { version = "=3.0.0-alpha.7", features = ["unstable"] }
 cef = { version = "=154.5.0", default-features = false }
 notify-rust = { version = "4", default-features = false, features = ["d"] }
 # The X server, the same version as the windowing library's (src/x11.rs)
-x11rb = "0.13"
+x11rb = { version = "0.13", features = ["xfixes", "shape"] }
 libc = "0.2"
 # The program name GTK names windows after (src/main.rs)
 glib = "0.22"

@@ -152,9 +152,8 @@ Figma pages have no access to Tauri IPC. Only the local tab bar has permissions 
 
 Ligma runs on Linux on x86_64, from an AppImage or a .deb or .rpm package, in Chromium, through CEF and Tauri's CEF runtime. Linux has no system Chromium webview, as Windows has WebView2, so Ligma brings its own (see `engine` in `src-tauri/src/main.rs` and `src-tauri/src/cef.rs`). The .deb and .rpm need GTK 4.14 or later (Ubuntu 24.04, Debian 13, Fedora 40 and later); the AppImage carries its own.
 
-- **Wayland:** Ligma's windows are native Wayland windows. Chromium runs headless and draws its pages into GTK, which alone talks to the compositor, so there's no XWayland in between.
-- **The window** has the desktop's own window controls over the ends of the tab bar, in the order and at the ends the desktop puts them, and GTK's frame around it, with its shadow, rounded corners and resize edges. Its tab bar moves it and a double-click on the tab bar maximizes it, all through the compositor, so it snaps and tiles like any other window.
-- **Tabs** dragged off the bar are dragged as Wayland drags anything: onto another window's bar to move there, back onto their own to move along it, anywhere else to get a window of their own, or Escape to stay. Tauri's CEF runtime does this for Tauri's drag regions, with the fixes Ligma vendors (`src-tauri/vendor/tauri-runtime-cef`).
+- **Wayland:** Ligma runs through XWayland, as CEF draws its pages in X windows.
+- **The window** has no frame of its own, as on Windows. Its tab bar moves it, its edges resize it and a double-click on the tab bar maximizes it, all through the window manager, so it snaps and tiles like any other window. Tauri's CEF runtime does this for Tauri's drag regions, with the fixes Ligma vendors (`src-tauri/vendor/tauri-runtime-cef`).
 - **Shortcuts:** as on Windows, `Ctrl+T` opens a tab, `Ctrl+W` closes one (or Settings, when it has focus), and `Ctrl+Tab` and `Ctrl+Shift+Tab` switch tabs, on any keyboard layout.
 - **Downloads** ask where to save through your desktop's file chooser (the XDG portal).
 - **Notifications** show through your desktop's notification server, and a click opens the file.

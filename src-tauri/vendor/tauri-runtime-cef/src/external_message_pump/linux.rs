@@ -169,66 +169,6 @@ fn get_time_interval_milliseconds(from: Option<Instant>) -> c_int {
   if delay < 0 { 0 } else { delay }
 }
 
-/// Detaches the work source Chromium's GLib message pump leaves on the default context.
-///
-/// On Linux CEF's external pump derives from `base::MessagePumpGlib`, whose constructor,
-/// reached from `cef::initialize`, attaches a work source to the default context at
-/// `G_PRIORITY_DEFAULT_IDLE`. CEF overrides the pump's `Run` and `ScheduleWork`, so the
-/// source never has work, but outside `Run` its prepare asks for a zero poll timeout. Every
-/// GLib iteration on this thread then returns at once, a busy loop that keeps the main
-/// thread at full load and starves lower-priority work. The pump's fd watches are sources
-/// of their own and stay attached
-pub(super) fn detach_chromium_work_source() {
-  let context = glib::MainContext::default();
-  let context = context.to_glib_none().0;
-
-  // Source ids are handed out in increasing order, so every attached source has an id below
-  // the one a source attached now receives
-  let last_id = unsafe {
-    let probe = ffi::g_idle_source_new();
-    let id = ffi::g_source_attach(probe, context);
-    ffi::g_source_destroy(probe);
-    ffi::g_source_unref(probe);
-    id
-  };
-
-  for id in 1..last_id {
-    let source = unsafe { ffi::g_main_context_find_source_by_id(context, id) };
-    if source.is_null() {
-      continue;
-    }
-    let (priority, prepare, polls) = unsafe {
-      (
-        ffi::g_source_get_priority(source),
-        (*(*source).source_funcs).prepare,
-        !(*source).poll_fds.is_null(),
-      )
-    };
-    if priority == ffi::G_PRIORITY_DEFAULT_IDLE
-      && polls
-      && prepare.is_some_and(|prepare| defined_in_libcef(prepare as *const libc::c_void))
-    {
-      // Chromium keeps its own reference and destroys the source again at shutdown, which
-      // GLib allows for a source already destroyed
-      unsafe { ffi::g_source_destroy(source) };
-    }
-  }
-}
-
-fn defined_in_libcef(function: *const libc::c_void) -> bool {
-  let mut info = mem::MaybeUninit::<libc::Dl_info>::zeroed();
-  if unsafe { libc::dladdr(function, info.as_mut_ptr()) } == 0 {
-    return false;
-  }
-  let file = unsafe { info.assume_init() }.dli_fname;
-  !file.is_null()
-    && unsafe { std::ffi::CStr::from_ptr(file) }
-      .to_bytes()
-      .rsplit(|byte| *byte == b'/')
-      .next()
-      == Some(b"libcef.so")
-}
-
 // From base/posix/eintr_wrapper.h.
 // This provides a wrapper around system calls which may be interrupted by a
 // signal and return EINTR. See man 7 signal.

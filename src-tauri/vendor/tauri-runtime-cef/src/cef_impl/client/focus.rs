@@ -8,8 +8,9 @@ wrap_focus_handler! {
   pub struct TauriCefFocusHandler;
 
   impl FocusHandler {
-    /// On Linux the keyboard goes to the view of the browser that took focus, through
-    /// `set_focus` or the page. Elsewhere the browser's window takes it
+    /// On Linux the keyboard follows the browser that took focus, through
+    /// `set_focus` or a click, into its X11 window (see
+    /// `platform::linux::frame`). Elsewhere the browser's window takes it
     fn on_got_focus(&self, browser: Option<&mut Browser>) {
       #[cfg(any(
         target_os = "linux",
@@ -18,8 +19,11 @@ wrap_focus_handler! {
         target_os = "netbsd",
         target_os = "openbsd"
       ))]
-      if let Some(view) = browser.and_then(|browser| crate::platform::linux::view::find(browser.identifier())) {
-        view.take_keyboard();
+      if let Some(host) = browser.and_then(|browser| browser.host()) {
+        let browser = host.window_handle() as crate::platform::linux::frame::Window;
+        if browser != 0 {
+          crate::platform::linux::frame::set_focused_browser(browser);
+        }
       }
       #[cfg(not(any(
         target_os = "linux",

@@ -2293,24 +2293,7 @@ impl<T: UserEvent> WinitCefApp<T> {
       .pending_popups
       .retain(|(_, family)| !family.is_revoked());
 
-    // The clipboard page outlives the pages, and is closed last
-    #[cfg(any(
-      target_os = "linux",
-      target_os = "dragonfly",
-      target_os = "freebsd",
-      target_os = "netbsd",
-      target_os = "openbsd"
-    ))]
-    let clipboard = crate::platform::linux::clipboard::is_open() as usize;
-    #[cfg(not(any(
-      target_os = "linux",
-      target_os = "dragonfly",
-      target_os = "freebsd",
-      target_os = "netbsd",
-      target_os = "openbsd"
-    )))]
-    let clipboard = 0;
-    if self.state.live_browsers != clipboard
+    if self.state.live_browsers != 0
       || !self.state.live_popups.is_empty()
       || !self.state.pending_popups.is_empty()
     {
@@ -2318,18 +2301,6 @@ impl<T: UserEvent> WinitCefApp<T> {
     }
 
     if self.state.exiting || (self.state.windows.is_empty() && self.request_exit(None)) {
-      // Its `BrowserClosed` comes back here
-      #[cfg(any(
-        target_os = "linux",
-        target_os = "dragonfly",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd"
-      ))]
-      if clipboard != 0 {
-        crate::platform::linux::clipboard::close();
-        return;
-      }
       self.run_callback(RunEvent::Exit);
       event_loop.exit();
     }
@@ -2451,18 +2422,6 @@ impl<T: UserEvent> ApplicationHandler for WinitCefApp<T> {
       ))]
       WinitWindowEvent::Occluded(occluded) => appwindow.set_occluded(occluded),
       WinitWindowEvent::Focused(focused) => {
-        #[cfg(any(
-          target_os = "linux",
-          target_os = "dragonfly",
-          target_os = "freebsd",
-          target_os = "netbsd",
-          target_os = "openbsd"
-        ))]
-        if focused {
-          appwindow.focus_child_window();
-        } else {
-          appwindow.unfocus_child_window();
-        }
         self.emit_window_event(window_id, WindowEvent::Focused(focused));
       }
       WinitWindowEvent::ThemeChanged(theme) => {
@@ -2482,16 +2441,7 @@ impl<T: UserEvent> ApplicationHandler for WinitCefApp<T> {
         appwindow.draw_background_surface();
       }
       WinitWindowEvent::DragEntered { id, position } => {
-        // On Linux a webview's own drop target takes what is dragged over it, and reports it
-        // as the browser does elsewhere (see `platform::linux::drag`), where the browser's
-        // window is what takes it. The window's would report the same drag again
-        let has_file_paths = !cfg!(any(
-          target_os = "linux",
-          target_os = "dragonfly",
-          target_os = "freebsd",
-          target_os = "netbsd",
-          target_os = "openbsd"
-        )) && event_loop
+        let has_file_paths = event_loop
           .data_transfer(id)
           .map(|data_transfer| data_transfer.has_type(&TypeHint::UriList))
           .unwrap_or(false);
@@ -3379,10 +3329,7 @@ impl<T: UserEvent> CefRuntime<T> {
     // CEF call that opens anything in the directory, which is `cef::initialize` below.
     crate::downgrade::prepare_root_cache_path(&cache_path, downgrade_policy);
 
-    // Pages are rendered off screen into GTK widgets, and GTK alone talks to the display
-    // server: Chromium runs headless, its input, cursors, screens and clipboard handed over by
-    // the runtime (see `platform::linux::view` and `platform::linux::clipboard`). On Wayland or
-    // X11 its own connection would get no input, so it could never own the clipboard.
+    // Force X11 usage on Linux.
     //
     // Applied to every process type rather than only the browser one: it is not certain
     // that Chromium propagates `ozone-platform` to the GPU process, and getting it wrong
@@ -3395,10 +3342,18 @@ impl<T: UserEvent> CefRuntime<T> {
       target_os = "openbsd"
     ))]
     {
-      internal_command_line_args.push((
-        "--ozone-platform".to_string(),
-        Some("headless".to_string()),
-      ));
+      internal_command_line_args.push(("--ozone-platform".to_string(), Some("x11".to_string())));
+      // CEF integration below uses XIDs for child windows/reparenting, so GDK must not honor an
+      // inherited `GDK_BACKEND=wayland`. `set_allowed_backends` alone is not enough: GDK reads
+      // `GDK_BACKEND` first and only intersects it with the allowed list, so an inherited
+      // `wayland` would leave no backend to open a display with.
+      //
+      // SAFETY: `std::env::set_var` is only unsafe because another thread may be reading the
+      // environment concurrently. This runs during runtime initialization, before any GTK, CEF or
+      // Tauri thread that could read it has been spawned. Note the value is inherited by child
+      // processes the app spawns later, which is intended for CEF's own subprocesses.
+      unsafe { std::env::set_var("GDK_BACKEND", "x11") };
+      gtk::gdk::set_allowed_backends("x11");
       event_loop_builder.with_gtk4();
 
       // the GTK pointers this runtime hands out are GTK 4 objects, whichever bindings the `tauri`
@@ -3519,18 +3474,6 @@ impl<T: UserEvent> CefRuntime<T> {
       settings.log_items = log_items;
     }
 
-    // Pages on Linux are rendered off screen into GTK widgets
-    #[cfg(any(
-      target_os = "linux",
-      target_os = "dragonfly",
-      target_os = "freebsd",
-      target_os = "netbsd",
-      target_os = "openbsd"
-    ))]
-    {
-      settings.windowless_rendering_enabled = 1;
-    }
-
     // Left at CEF's defaults unless the application asked for something else: the bundler
     // only ships the `en-US` locale pak, so any other locale would leave Chromium without
     // its localized resources.
@@ -3589,7 +3532,6 @@ impl<T: UserEvent> CefRuntime<T> {
       }
       return Err(Error::WebviewRuntimeNotInstalled);
     }
-    context.cef_pump.after_initialize();
 
     #[cfg(any(
       target_os = "linux",

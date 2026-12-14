@@ -15,7 +15,7 @@ use crate::event_loop::ActiveEventLoop;
 
 pub(crate) fn connect(
     event_loop: &ActiveEventLoop,
-    widget: &gtk4::Widget,
+    gtk_window: &gtk4::ApplicationWindow,
     window: Weak<UnownedWindow>,
 ) {
     let controller = gtk4::EventControllerLegacy::new();
@@ -39,7 +39,7 @@ pub(crate) fn connect(
         gtk4::glib::Propagation::Proceed
     });
 
-    widget.add_controller(controller);
+    gtk_window.add_controller(controller);
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -392,9 +392,6 @@ struct TabState {
     max_hidden: Option<usize>,
     /// Windows showing a snapshot, whose tab bar's webview fills them
     snapshot_shown: Vec<String>,
-    /// Room the desktop's window controls take at the left and right end of each window's
-    /// tab bar (Linux)
-    controls: HashMap<String, [f64; 2]>,
     /// Show a waking tab's snapshot while it reloads (`reloadSnapshots`)
     snapshots: bool,
     /// Preview a hovered tab (`tabPreviews`), with its snapshot
@@ -1807,19 +1804,6 @@ fn move_to_new_window(
     Ok(Some(label))
 }
 
-/// Where `window`'s content is on screen. Wayland doesn't say where
-/// windows are, so there Ligma places things within a window instead, and
-/// drags say where they are in the window they're over
-pub fn origin(window: &Window) -> tauri::Result<PhysicalPosition<i32>> {
-    #[cfg(target_os = "linux")]
-    {
-        let _ = window;
-        Ok(PhysicalPosition::new(0, 0))
-    }
-    #[cfg(not(target_os = "linux"))]
-    window.inner_position()
-}
-
 /// True while the main mouse button is held down, anywhere
 #[cfg(windows)]
 pub fn mouse_down() -> bool {
@@ -1833,10 +1817,9 @@ pub fn mouse_down() -> bool {
     buttons & 1 != 0
 }
 
-/// In Ligma's own pages, as Wayland says of no others
 #[cfg(target_os = "linux")]
 pub fn mouse_down() -> bool {
-    tauri_runtime_cef::mouse_button_held(1)
+    crate::x11::left_button_down()
 }
 
 /// A window's tab bar, as `follow_cursor` finds it under the cursor
@@ -1857,7 +1840,7 @@ impl Bar {
             }
             Some(Bar {
                 label: window.label().to_owned(),
-                origin: origin(&window).ok()?,
+                origin: window.inner_position().ok()?,
                 width: window.inner_size().ok()?.width as f64,
                 px: window.scale_factor().ok()? * scale(app),
             })
@@ -1925,89 +1908,11 @@ impl Zone {
 
 /// Where tabs go in `window`, in screen pixels
 fn tabs_on_screen(app: &AppHandle, window: &Window) -> Option<crate::split::Rect> {
-    let origin = origin(window).ok()?;
+    let origin = window.inner_position().ok()?;
     let factor = window.scale_factor().ok()?;
     let size = content_size(app, window).ok()?;
     let (left, top) = (origin.x as f64, origin.y as f64 + bar_height(app) * factor);
     Some([left, top, left + size.width * factor, top + size.height * factor])
-}
-
-/// A tab dragged off its bar: the bars and split halves it could go to,
-/// and which it's over
-struct Carried {
-    tab: serde_json::Value,
-    bars: Vec<Bar>,
-    zones: Vec<Zone>,
-    /// The bar it's over, and where in it
-    over: Option<(usize, f64)>,
-    zone: Option<usize>,
-}
-
-impl Carried {
-    /// Tab `id`, which may go to any window's bar but `except`'s, and to
-    /// split any window's but `split_except`'s
-    fn new(app: &AppHandle, id: u32, except: &str, split_except: &str) -> Option<Carried> {
-        let tab = with_tab(app, id, |tab| {
-            serde_json::json!({ "id": tab.id, "title": tab.title, "kind": tab.kind, "pinned": tab.pinned })
-        })?;
-        Some(Carried {
-            tab,
-            bars: Bar::all(app, except),
-            zones: Zone::all(app, split_except, id),
-            over: None,
-            zone: None,
-        })
-    }
-
-    /// The tab is at `at`, on screen or, given `window`, in that window
-    /// (see `origin`). The bar it's over shows where it would go, and a
-    /// hint marks the half it would split. Gives whether it's over either
-    fn moved(&mut self, app: &AppHandle, at: Option<PhysicalPosition<f64>>, window: Option<&str>) -> bool {
-        let in_window = |label: &str| window.is_none_or(|window| window == label);
-        let now = at.and_then(|at| {
-            self.bars.iter().enumerate().filter(|(_, bar)| in_window(&bar.label)).find_map(|(i, bar)| Some((i, bar.x_at(at)?)))
-        });
-        let now_zone = at.filter(|_| now.is_none()).and_then(|at| {
-            self.zones.iter().position(|zone| in_window(&zone.window) && zone.contains(at))
-        });
-        if self.over.map(|(i, _)| i) != now.map(|(i, _)| i) {
-            if let Some(webview) = self.over.and_then(|(i, _)| app.get_webview(&self.bars[i].label)) {
-                let _ = webview.eval("window.dragOver?.(null)");
-            }
-        }
-        if self.zone != now_zone {
-            match now_zone.map(|i| &self.zones[i]).and_then(|zone| Some((zone, app.get_window(&zone.window)?))) {
-                Some((zone, owner)) => crate::split::show_hint(app, &owner, zone.rect),
-                None => crate::split::hide_hint(app),
-            }
-        }
-        if let Some((i, x)) = now {
-            if let Some(webview) = app.get_webview(&self.bars[i].label) {
-                let _ = webview.eval(format!("window.dragOver?.({x}, {})", self.tab));
-            }
-        }
-        self.over = now;
-        self.zone = now_zone;
-        now.is_some() || now_zone.is_some()
-    }
-
-    /// Let go of: moves tab `id`, now in window `from`, to the bar or the
-    /// split it's over. Gives whether it went to either
-    fn dropped(self, app: &AppHandle, id: u32, from: &str) -> bool {
-        crate::split::hide_hint(app);
-        if let Some((i, x)) = self.over {
-            drop_on_bar(app, id, from, &self.bars[i].label, x);
-            true
-        } else if let Some(zone) = self.zone.map(|i| &self.zones[i]) {
-            if move_to_window(app, id, &zone.window, usize::MAX, false).is_ok() {
-                let (first, second) = if zone.first { (id, zone.partner) } else { (zone.partner, id) };
-                let _ = split_pair(app, &zone.window, first, second, id);
-            }
-            true
-        } else {
-            false
-        }
-    }
 }
 
 /// Keeps window `label`, holding dragged tab `id`, under the cursor until
@@ -2016,120 +1921,71 @@ impl Carried {
 /// index.html); let go there, it moves in. Over the far half of a window's
 /// canvas it hides too, and a hint marks the half; let go there, the tab
 /// moves in and splits the canvas with the tab there
-#[cfg(not(target_os = "linux"))]
 fn follow_cursor(app: &AppHandle, id: u32, label: &str) {
     let Some(window) = app.get_window(label) else {
         return;
     };
-    // The other windows stay put meanwhile
-    let Some(mut carried) = Carried::new(app, id, label, label) else {
+    let Some(tab) = with_tab(app, id, |tab| {
+        serde_json::json!({ "title": tab.title, "kind": tab.kind, "pinned": tab.pinned })
+    }) else {
         return;
     };
+    // The other windows stay put meanwhile
+    let bars = Bar::all(app, label);
+    let zones = Zone::all(app, label, id);
     let mut last = None;
-    let mut hidden = false;
+    // The bar the tab is over, and where in it, or else the zone
+    let mut over: Option<(&Bar, f64)> = None;
+    let mut zone: Option<&Zone> = None;
     while mouse_down() {
         let at = app.cursor_position().ok();
         if let Some(at) = at.filter(|&at| last != Some(at)) {
             last = Some(at);
-            let hide = carried.moved(app, Some(at), None);
-            if !hide {
-                let _ = window.set_position(grip_position(app, &window, at));
+            let now = bars.iter().find_map(|bar| Some((bar, bar.x_at(at)?)));
+            let now_zone = zones.iter().find(|zone| now.is_none() && zone.contains(at));
+            let hidden = over.is_some() || zone.is_some();
+            if over.map(|(bar, _)| &bar.label) != now.map(|(bar, _)| &bar.label) {
+                if let Some(webview) = over.and_then(|(bar, _)| app.get_webview(&bar.label)) {
+                    let _ = webview.eval("window.dragOver?.(null)");
+                }
+            }
+            if zone.map(|zone| (&zone.window, zone.first)) != now_zone.map(|zone| (&zone.window, zone.first)) {
+                match now_zone.and_then(|zone| Some((zone, app.get_window(&zone.window)?))) {
+                    Some((zone, owner)) => crate::split::show_hint(app, &owner, zone.rect),
+                    None => crate::split::hide_hint(app),
+                }
+            }
+            match now {
+                Some((bar, x)) => {
+                    if let Some(webview) = app.get_webview(&bar.label) {
+                        let _ = webview.eval(format!("window.dragOver?.({x}, {tab})"));
+                    }
+                }
+                None => {
+                    let _ = window.set_position(grip_position(app, &window, at));
+                }
             }
             // Shown again once it's back under the cursor
+            let hide = now.is_some() || now_zone.is_some();
             if hide != hidden {
                 let _ = if hide { window.hide() } else { window.show() };
-                hidden = hide;
             }
+            over = now;
+            zone = now_zone;
         }
         std::thread::sleep(Duration::from_millis(8));
     }
-    if !carried.dropped(app, id, label) && hidden {
-        let _ = window.show();
-    }
-}
-
-/// Drags tab `id` off the bar of window `from`, as Wayland has windows
-/// dragged: what it's over says so, as `follow_cursor` has it on other
-/// systems, and the tab moves once it's let go. Let go of over nothing that
-/// takes it, it goes into a window of its own. `icon` is the part of the
-/// bar shown under the pointer, at `grip` in it
-#[cfg(target_os = "linux")]
-fn carry(app: &AppHandle, bar: &Webview, id: u32, was_active: bool, icon: Option<[f64; 4]>, grip: Option<[f64; 2]>) {
-    use tauri_runtime_cef::{AppDragEvent, ClipShape, WebviewCefExt};
-    let from = bar.label().to_owned();
-    // Its own bar too, where it goes where it's let go
-    let Some(mut carried) = Carried::new(app, id, "", &from) else {
-        return;
-    };
-    let (tx, rx) = std::sync::mpsc::channel();
-    let icon = icon.map(|[x, y, width, height]| ClipShape { x, y, width, height, radius: 0.0 });
-    let zoom = scale(app);
-    let grip = grip.map_or((0.0, 0.0), |[x, y]| (x * zoom, y * zoom));
-    let icon = icon.map(|icon| ClipShape { x: icon.x * zoom, y: icon.y * zoom, width: icon.width * zoom, height: icon.height * zoom, ..icon });
-    let _ = bar.with_cef_webview(move |cef| {
-        let sender = tx.clone();
-        if !cef.start_app_drag(icon, grip, move |event| {
-            let _ = sender.send(Some(event));
-        }) {
-            let _ = tx.send(None);
-        }
-    });
-    // Where in its window a point in webview `label` is
-    let in_window = |label: &str, x: f64, y: f64| {
-        let webview = app.get_webview(label)?;
-        let window = webview.window();
-        let (offset, factor) = (webview.position().ok()?, window.scale_factor().ok()?);
-        let at = PhysicalPosition::new(offset.x as f64 + x * factor, offset.y as f64 + y * factor);
-        Some((window.label().to_owned(), at))
-    };
-    while let Ok(Some(event)) = rx.recv() {
-        match event {
-            AppDragEvent::Over { label, x, y } => {
-                let at = in_window(&label, x, y);
-                carried.moved(app, at.as_ref().map(|(_, at)| *at), Some(at.as_ref().map_or("", |(window, _)| window)));
-            }
-            AppDragEvent::Out => {
-                carried.moved(app, None, None);
-            }
-            AppDragEvent::Dropped { label, x, y } => {
-                if let Some((window, at)) = in_window(&label, x, y) {
-                    carried.moved(app, Some(at), Some(&window));
-                }
-                let own = carried.over.filter(|&(i, _)| carried.bars[i].label == from).map(|(_, x)| x);
-                if let Some(x) = own {
-                    carried.moved(app, None, None);
-                    reorder(app, bar, id, x);
-                } else if !carried.dropped(app, id, &from) {
-                    let _ = move_to_new_window(app, id, PhysicalPosition::new(0.0, 0.0), !was_active);
-                }
-                return;
-            }
-            AppDragEvent::Ended { cancelled } => {
-                carried.moved(app, None, None);
-                if !cancelled {
-                    let _ = move_to_new_window(app, id, PhysicalPosition::new(0.0, 0.0), !was_active);
-                }
-                return;
-            }
+    crate::split::hide_hint(app);
+    if let Some((bar, x)) = over {
+        drop_on_bar(app, id, label, &bar.label, x);
+    } else if let Some(zone) = zone {
+        if move_to_window(app, id, &zone.window, usize::MAX, false).is_ok() {
+            let (first, second) = if zone.first { (id, zone.partner) } else { (zone.partner, id) };
+            let _ = split_pair(app, &zone.window, first, second, id);
+        } else {
+            let _ = window.show();
         }
     }
-}
-
-/// Moves tab `id` in `bar`, its own window's bar, to where it was let go,
-/// `x` CSS pixels into it
-#[cfg(target_os = "linux")]
-fn reorder(app: &AppHandle, bar: &Webview, id: u32, x: f64) {
-    let pinned = with_tab(app, id, |tab| tab.pinned).unwrap_or(false);
-    let app = app.clone();
-    let script = format!("window.dropIndex?.({x}, {pinned}, {id}) ?? -1");
-    let _ = bar.eval_with_callback(script, move |json| {
-        if let Ok(index) = json.parse::<f64>().map(|index| index as i64) {
-            if index >= 0 {
-                let app = app.clone();
-                std::thread::spawn(move || move_tab(&app, id, index as usize));
-            }
-        }
-    });
 }
 
 /// Moves dragged tab `id` into window `target`, let go `x` CSS pixels into
@@ -2428,7 +2284,7 @@ pub fn on_menu(app: &AppHandle, item: &str) -> tauri::Result<()> {
         "new-window" => {
             // A little right of and below the window it leaves
             if let Some(window) = window_of(app, id) {
-                let (origin, px) = (origin(&window)?, window.scale_factor()? * scale(app));
+                let (origin, px) = (window.inner_position()?, window.scale_factor()? * scale(app));
                 let at = PhysicalPosition::new(
                     origin.x as f64 + (GRIP.0 + 32.0) * px,
                     origin.y as f64 + (GRIP.1 + 32.0) * px,
@@ -3080,27 +2936,10 @@ pub fn build_window(app: &AppHandle, label: &str, size: LogicalSize<f64>, visibl
     {
         builder = builder.decorations(false);
     }
-    // GTK's frame without its title bar: shadow, rounded corners and resize edges
-    #[cfg(target_os = "linux")]
-    {
-        builder = builder.shadow(true);
-    }
     #[cfg(target_os = "linux")]
     {
         use tauri_runtime_cef::WebviewWindowBuilderCefExt;
-        let (controls_app, controls_label) = (app.clone(), label.to_owned());
-        builder = builder
-            .on_pre_key_event(crate::cef::tab_shortcuts(app))
-            .browser_runtime_style(crate::cef::STYLE)
-            // The desktop's own window controls, over the end of the tab bar
-            .window_controls_overlay(bar_height(app), move |insets| {
-                // Off the main thread, which may be making the window with the tabs locked
-                let (app, label) = (controls_app.clone(), controls_label.clone());
-                tauri::async_runtime::spawn(async move {
-                    app.state::<Tabs>().0.lock().unwrap().controls.insert(label, [insets.left, insets.right]);
-                    push_state(&app);
-                });
-            });
+        builder = builder.on_pre_key_event(crate::cef::tab_shortcuts(app)).browser_runtime_style(crate::cef::STYLE);
     }
     let window = builder.build()?;
     // The app icon picked in settings, on the taskbar (see app_icon.rs)
@@ -3176,7 +3015,6 @@ fn forget_window(app: &AppHandle, label: &str) {
         state.splits.remove(label);
         state.split_ratios.remove(label);
         state.snapshot_shown.retain(|shown| shown != label);
-        state.controls.remove(label);
         if state.focused == label {
             state.focused = MAIN.to_owned();
         }
@@ -3204,8 +3042,6 @@ fn push_state(app: &AppHandle) {
         split: Option<[u32; 2]>,
         /// The version downloaded and ready to install, if any
         update: Option<String>,
-        /// Room the desktop's window controls take at each end, where they're over the bar
-        controls: Option<[f64; 2]>,
     }
 
     let update = crate::updater::ready_version(app);
@@ -3227,7 +3063,6 @@ fn push_state(app: &AppHandle) {
                 platform: std::env::consts::OS,
                 split: state.splits.get(window.label()).copied(),
                 update: update.clone(),
-                controls: state.controls.get(window.label()).copied(),
             })
             .unwrap()
         };
@@ -3323,28 +3158,15 @@ pub async fn set_split_ratio(app: AppHandle, webview: Webview, ratio: f64) {
 /// only selected by pressing it, so its window goes back to the tab it
 /// showed before
 #[tauri::command]
-pub async fn tear_off_tab(
-    app: AppHandle,
-    webview: Webview,
-    id: u32,
-    was_active: bool,
-    icon: Option<[f64; 4]>,
-    grip: Option<[f64; 2]>,
-) {
+pub async fn tear_off_tab(app: AppHandle, webview: Webview, id: u32, was_active: bool) {
     if !from_tab_bar(&webview) {
         return;
     }
-    #[cfg(target_os = "linux")]
-    std::thread::spawn(move || carry(&app, &webview, id, was_active, icon, grip));
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (icon, grip);
-        let Ok(at) = app.cursor_position() else {
-            return;
-        };
-        if let Ok(Some(label)) = move_to_new_window(&app, id, at, !was_active) {
-            std::thread::spawn(move || follow_cursor(&app, id, &label));
-        }
+    let Ok(at) = app.cursor_position() else {
+        return;
+    };
+    if let Ok(Some(label)) = move_to_new_window(&app, id, at, !was_active) {
+        std::thread::spawn(move || follow_cursor(&app, id, &label));
     }
 }
 

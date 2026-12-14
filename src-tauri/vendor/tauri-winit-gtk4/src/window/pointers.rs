@@ -17,17 +17,17 @@ use crate::window::{PointerButtonPress, PointerButtonPressState};
 
 pub(crate) fn connect(
     event_loop: &ActiveEventLoop,
-    widget: &gtk4::Widget,
+    gtk_window: &gtk4::ApplicationWindow,
     window: Weak<UnownedWindow>,
 ) {
-    connect_motion(event_loop, widget, window.clone());
-    connect_buttons(event_loop, widget, window.clone());
-    connect_scroll(event_loop, widget, window);
+    connect_motion(event_loop, gtk_window, window.clone());
+    connect_buttons(event_loop, gtk_window, window.clone());
+    connect_scroll(event_loop, gtk_window, window);
 }
 
 fn connect_motion(
     event_loop: &ActiveEventLoop,
-    widget: &gtk4::Widget,
+    gtk_window: &gtk4::ApplicationWindow,
     window: Weak<UnownedWindow>,
 ) {
     let controller = gtk4::EventControllerMotion::new();
@@ -107,12 +107,12 @@ fn connect_motion(
         });
     }
 
-    widget.add_controller(controller);
+    gtk_window.add_controller(controller);
 }
 
 fn connect_buttons(
     event_loop: &ActiveEventLoop,
-    widget: &gtk4::Widget,
+    gtk_window: &gtk4::ApplicationWindow,
     window: Weak<UnownedWindow>,
 ) {
     let controller = gtk4::EventControllerLegacy::new();
@@ -131,12 +131,12 @@ fn connect_buttons(
         gtk4::glib::Propagation::Proceed
     });
 
-    widget.add_controller(controller);
+    gtk_window.add_controller(controller);
 }
 
 fn connect_scroll(
     event_loop: &ActiveEventLoop,
-    widget: &gtk4::Widget,
+    gtk_window: &gtk4::ApplicationWindow,
     window: Weak<UnownedWindow>,
 ) {
     let controller = gtk4::EventControllerScroll::new(
@@ -217,7 +217,7 @@ fn connect_scroll(
         });
     }
 
-    widget.add_controller(controller);
+    gtk_window.add_controller(controller);
 }
 
 #[derive(Clone, Debug)]

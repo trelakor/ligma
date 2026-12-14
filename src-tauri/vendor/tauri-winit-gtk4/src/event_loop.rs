@@ -28,7 +28,7 @@ use winit_core::window::{Theme, Window as CoreWindow, WindowAttributes, WindowId
 
 use crate::cursor::GtkCustomCursor;
 use crate::sink::{Command, CommandSink, EventSink};
-use crate::window::{UnownedWindow, Window};
+use crate::window::{UnownedWindow, Window, theme_from_settings};
 
 #[derive(Debug)]
 pub(crate) enum Event {
@@ -117,19 +117,6 @@ impl fmt::Debug for ActiveEventLoop {
 }
 
 impl ActiveEventLoop {
-    /// The window of this event loop whose raw handle is `handle`
-    pub(crate) fn window_with_handle(
-        &self,
-        handle: rwh_06::RawWindowHandle,
-    ) -> Option<Arc<UnownedWindow>> {
-        let shared = self.shared.borrow();
-        shared
-            .windows
-            .values()
-            .filter_map(Weak::upgrade)
-            .find(|window| window.raw_handle() == Some(handle))
-    }
-
     pub(crate) fn clear_exit(&self) {
         self.run_state.exit.set(None);
     }
@@ -451,7 +438,7 @@ impl EventLoop {
 
                         let logical_size = surface_size.to_logical::<i32>(scale_factor);
                         let (width, height) = logical_size.into();
-                        window.set_logical_size(width, height);
+                        window.gtk_window.set_default_size(width, height);
                     }
                 },
             }
@@ -562,7 +549,7 @@ impl CoreActiveEventLoop for ActiveEventLoop {
     }
 
     fn system_theme(&self) -> Option<Theme> {
-        gtk4::Settings::default().map(|_| crate::system_theme())
+        gtk4::Settings::default().map(|settings| theme_from_settings(&settings))
     }
 
     fn set_control_flow(&self, control_flow: ControlFlow) {

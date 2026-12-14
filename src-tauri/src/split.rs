@@ -642,7 +642,7 @@ pub fn canvas_on_screen(app: &AppHandle, window: &Window, active: u32) -> Option
         })
         .ok()?;
     let geometry = rx.recv_timeout(std::time::Duration::from_millis(400)).ok()??;
-    let origin = crate::tabs::origin(window).ok()?;
+    let origin = window.inner_position().ok()?;
     let factor = window.scale_factor().ok()?;
     let px = factor * crate::tabs::scale(app);
     let top = origin.y as f64 + crate::tabs::bar_height(app) * factor;
@@ -653,8 +653,8 @@ pub fn canvas_on_screen(app: &AppHandle, window: &Window, active: u32) -> Option
 /// The window marking where a dragged tab would go in a split
 const HINT: &str = "split-hint";
 
-/// Marks `rect`, in screen pixels, or `owner`'s on Linux (see
-/// `tabs::origin`), over `owner`, as where a dragged tab would go
+/// Marks `rect`, in screen pixels, over `owner`, as where a dragged tab
+/// would go
 pub fn show_hint(app: &AppHandle, owner: &Window, rect: Rect) {
     let window = match app.get_webview_window(HINT) {
         Some(window) => window,
@@ -679,12 +679,6 @@ pub fn show_hint(app: &AppHandle, owner: &Window, rect: Rect) {
             {
                 let brand = crate::tabs::theme(app).and_then(|theme| crate::settings::theme_color(&theme, "brand"));
                 builder = builder.background_color(brand.unwrap_or(tauri::window::Color(13, 153, 255, 255)));
-            }
-            // A popup of the window it's over on Linux, see tab_menu.rs
-            #[cfg(target_os = "linux")]
-            {
-                use tauri_runtime_cef::WebviewWindowBuilderCefExt;
-                builder = builder.parent_window(owner.label());
             }
             let Ok(window) = builder.build() else {
                 return;
@@ -808,7 +802,7 @@ fn carry(app: &AppHandle, from: u32) {
     // In the target's half, or else the source's
     let mut there = true;
     while crate::tabs::mouse_down() {
-        let (Ok(at), Ok(origin), Ok(factor)) = (app.cursor_position(), crate::tabs::origin(&window), window.scale_factor()) else {
+        let (Ok(at), Ok(origin), Ok(factor)) = (app.cursor_position(), window.inner_position(), window.scale_factor()) else {
             break;
         };
         if last != Some(at) {

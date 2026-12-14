@@ -119,7 +119,9 @@ wrap_with_args! {
     }
 
     fn frame_handler(&self) -> Option<FrameHandler> {
-      Some(frame::TauriCefFrameHandler::new(self.handlers.frame_event_handler.clone()))
+      self.handlers.frame_event_handler.as_ref().map(|handler| {
+        frame::TauriCefFrameHandler::new(Some(handler.clone()))
+      })
     }
 
     fn drag_handler(&self) -> Option<DragHandler> {
@@ -269,30 +271,6 @@ wrap_with_args! {
 
     fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
       Some(TauriCefContextMenuHandler::new(self.devtools_enabled))
-    }
-
-    /// On Linux Chromium has no toolkit for its dialogs and menus, so GTK shows them.
-    /// Elsewhere they are CEF's own
-    #[cfg(any(
-      target_os = "linux",
-      target_os = "dragonfly",
-      target_os = "freebsd",
-      target_os = "netbsd",
-      target_os = "openbsd"
-    ))]
-    fn dialog_handler(&self) -> Option<DialogHandler> {
-      Some(crate::platform::linux::file_dialog::handler())
-    }
-
-    #[cfg(any(
-      target_os = "linux",
-      target_os = "dragonfly",
-      target_os = "freebsd",
-      target_os = "netbsd",
-      target_os = "openbsd"
-    ))]
-    fn jsdialog_handler(&self) -> Option<JsdialogHandler> {
-      Some(crate::platform::linux::js_dialog::handler())
     }
 
     fn focus_handler(&self) -> Option<FocusHandler> {

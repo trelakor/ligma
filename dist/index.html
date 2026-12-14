@@ -114,7 +114,6 @@
   .dragging .tab.dragged { transition: none; z-index: 1; }
   /* Where a tab dragged in from another window would go */
   .tab.ghost { opacity: 0.6; }
-  .tab.carried { display: none; }
   /* Pinned tabs show only their icon, like Home */
   .tab.pinned { flex: none; width: 38px; min-width: 38px; padding: 0; justify-content: center; }
   /* A downloaded update: Figma's primary button, after the traffic lights
@@ -352,12 +351,11 @@
   };
 
   // Where a tab let go of at `x` in this bar goes among its group, for a
-  // tab dragged in from another window, or tab `except` dragged off and
-  // back
-  window.dropIndex = (x, pinned, except) =>
+  // tab dragged in from another window
+  window.dropIndex = (x, pinned) =>
     groupNodes(pinned).filter((node) => {
       const rect = node.getBoundingClientRect();
-      return Number(node.dataset.id) !== except && rect.left + rect.width / 2 < x;
+      return rect.left + rect.width / 2 < x;
     }).length;
 
   // A tab dragged over this bar from another window shows where it would
@@ -370,15 +368,11 @@
   };
   const placeGhost = () => {
     bar.querySelector(".ghost")?.remove();
-    // A tab dragged off this bar and back is where its ghost is
-    for (const node of bar.querySelectorAll(".tab")) {
-      node.classList.toggle("carried", !!ghost && Number(node.dataset.id) === ghost.tab.id);
-    }
     if (!ghost) return;
     const { x, tab } = ghost;
     // Worked out without the ghost, so it doesn't push the tabs it's
     // measured against
-    const index = window.dropIndex(x, tab.pinned, tab.id);
+    const index = window.dropIndex(x, tab.pinned);
     const node = el("div", { className: `tab ghost active${tab.pinned ? " pinned" : ""}` }, ICONS[tab.kind] ?? ICONS.page);
     node.style.setProperty("--accent", ACCENTS[tab.kind] ?? "currentColor");
     if (!tab.pinned) node.append(el("span", { className: "title", textContent: tab.title || "Loading…" }));
@@ -443,10 +437,6 @@
     const height = bar.getBoundingClientRect().height;
     if (e.clientY < -DETACH || e.clientY > height + DETACH || e.clientX < 0 || e.clientX > innerWidth) {
       const { id, pinned, wasActive } = drag;
-      // What's dragged where the system drags it, as on Linux: the tab as it's drawn
-      const rect = groupNodes(pinned)[from]?.getBoundingClientRect();
-      const icon = rect && [rect.left, rect.top, rect.width, rect.height];
-      const grip = rect && [Math.max(0, Math.min(rect.width, e.clientX - rect.left)), rect.height / 2];
       drag = null;
       bar.classList.remove("dragging");
       if (bar.hasPointerCapture(e.pointerId)) bar.releasePointerCapture(e.pointerId);
@@ -455,7 +445,7 @@
       deferred = null;
       if (state) renderBar(state);
       else groupNodes(pinned).forEach((node) => (node.style.transform = ""));
-      invoke("tear_off_tab", { id, wasActive, icon, grip });
+      invoke("tear_off_tab", { id, wasActive });
       return;
     }
     const me = rects[from];
@@ -529,11 +519,8 @@
 
   const renderBar = (state) => {
     shown = state;
-    const { tabs, active, fullscreen, theme, platform, split, update, controls } = state;
+    const { tabs, active, fullscreen, theme, platform, split, update } = state;
     document.body.classList.toggle("fullscreen", fullscreen);
-    // Linux: room for the desktop's own window controls over the ends of the bar
-    bar.style.paddingLeft = controls && !fullscreen ? `${controls[0]}px` : "";
-    bar.style.paddingRight = controls && !fullscreen ? `${controls[1]}px` : "";
     document.body.classList.toggle("macos", platform === "macos");
     for (const [cssVar, key] of Object.entries(THEME_VARS)) {
       if (theme?.[key]) document.documentElement.style.setProperty(cssVar, theme[key]);
@@ -610,7 +597,6 @@
     if (update && platform !== "macos") bar.append(updateButton(update));
     if (platform !== "macos") {
       for (const [action, icon] of Object.entries(CONTROLS)) {
-        if (controls && action !== "settings") continue;
         const control = el("div", { className: `control ${action}-window` }, icon);
         if (action === "settings") control.title = "Settings";
         control.addEventListener("click", () => invoke("window_control", { action }));

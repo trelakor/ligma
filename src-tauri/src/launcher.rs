@@ -41,7 +41,7 @@ pub fn show(app: &AppHandle) -> tauri::Result<()> {
     // Over the tab's content, below the tab bar
     let factor = owner.scale_factor()?;
     let content = crate::tabs::content_size(app, &owner)?;
-    let top = crate::tabs::origin(&owner)?.to_logical::<f64>(factor);
+    let top = owner.inner_position()?.to_logical::<f64>(factor);
     let y = top.y + crate::tabs::bar_height(app);
     let _ = window.set_size(LogicalSize::new(content.width, content.height));
     let _ = window.set_position(PhysicalPosition::new((top.x * factor).round() as i32, (y * factor).round() as i32));
@@ -124,14 +124,8 @@ fn build(app: &AppHandle, owner: &tauri::Window) -> tauri::Result<WebviewWindow>
     {
         builder = builder.owner_raw(owner.hwnd()?);
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(not(windows))]
     let _ = owner;
-    // A popup of the window it's over on Linux, see tab_menu.rs
-    #[cfg(target_os = "linux")]
-    {
-        use tauri_runtime_cef::WebviewWindowBuilderCefExt;
-        builder = builder.parent_window(owner.label());
-    }
     let window = builder.build()?;
     #[cfg(windows)]
     {
