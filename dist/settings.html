@@ -747,6 +747,12 @@
           </button>
         </span>
       </div>
+      <label class="row" id="system-title-bar-row" data-keywords="window decorations frame kde gnome titlebar" hidden>
+        <span class="label">Use system title bar
+          <div class="hint">In windows opened from now on</div>
+        </span>
+        <input type="checkbox" class="switch" id="system-title-bar">
+      </label>
     </section>
     <section>
       <h2 id="scheme-heading">Color scheme</h2>
@@ -1330,6 +1336,8 @@
   document.documentElement.classList.toggle("macos", macos);
   // Snapshots only exist on macOS
   $("snapshots-row").hidden = !macos;
+  // Only Linux has a choice of title bars
+  $("system-title-bar-row").hidden = !navigator.userAgent.includes("Linux");
   // Removing backgrounds uses macOS's Vision, or on Windows and Linux a
   // model downloaded the first time
   if (!macos) {
@@ -1835,6 +1843,7 @@
     for (const [id, key] of Object.entries(whereFields)) $(id).checked = settings[key];
     for (const [id, key] of Object.entries(modeFields)) $(id).checked = settings[key];
     $("restore").checked = settings.restoreTabs;
+    $("system-title-bar").checked = settings.systemTitleBar;
     $("previews").checked = settings.tabPreviews;
     $("split-view").checked = settings.splitView;
     $("uniform-split").checked = settings.uniformSplit;
@@ -1930,6 +1939,7 @@
       ...Object.fromEntries(Object.entries(whereFields).map(([id, key]) => [key, $(id).checked])),
       ...Object.fromEntries(Object.entries(modeFields).map(([id, key]) => [key, $(id).checked])),
       restoreTabs: $("restore").checked,
+      systemTitleBar: $("system-title-bar").checked,
       tabPreviews: $("previews").checked,
       splitView: $("split-view").checked,
       uniformSplit: $("uniform-split").checked,

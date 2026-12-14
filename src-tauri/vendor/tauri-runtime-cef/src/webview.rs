@@ -684,6 +684,14 @@ impl<T: UserEvent> WinitCefApp<T> {
     drag_drop_event_target: browser_client::DragDropEventTarget,
     pending: PendingWebview<T, CefRuntime<T>>,
   ) -> Result<()> {
+    #[cfg(any(
+      target_os = "linux",
+      target_os = "dragonfly",
+      target_os = "freebsd",
+      target_os = "netbsd",
+      target_os = "openbsd"
+    ))]
+    let window_controls = pending.runtime_specific_attributes.window_controls_overlay.clone();
     // Windows/macOS use the native window/view; Linux uses the GTK content-area
     // X11 host so CEF children cannot cover GTK UI like menus.
     let offscreen = pending
@@ -751,8 +759,13 @@ impl<T: UserEvent> WinitCefApp<T> {
       target_os = "netbsd",
       target_os = "openbsd"
     ))]
-    if appwindow.occluded {
-      child.set_window_shown(false);
+    {
+      if appwindow.occluded {
+        child.set_window_shown(false);
+      }
+      if let Some(overlay) = window_controls {
+        appwindow.cef_host.show_window_controls(overlay);
+      }
     }
 
     *live_browsers += 1;
@@ -1633,6 +1646,27 @@ pub struct CefWebviewAttributes {
   /// equivalent — the font families and sizes, `remote_fonts`, `local_storage`,
   /// `databases`, `webgl`, `tab_to_links`, `javascript_dom_paste`, `default_encoding`.
   pub browser_settings_callback: Option<Arc<BrowserSettingsCallback>>,
+  /// The desktop's window controls over the top of the window, for a webview that is its
+  /// title bar. Linux only
+  pub window_controls_overlay: Option<WindowControlsOverlay>,
+}
+
+/// The desktop's own minimize, maximize and close buttons over the top of an undecorated
+/// window, as its title bar has them, in the order and at the ends the desktop puts them
+#[derive(Clone)]
+pub struct WindowControlsOverlay {
+  /// Height of the title bar the controls are centered on, in logical pixels
+  pub height: f64,
+  /// Told how much room the controls take at each end of the title bar, when they're shown
+  /// and whenever that changes, on the main thread
+  pub on_insets: Arc<dyn Fn(WindowControlsInsets) + Send + Sync>,
+}
+
+/// Room the window controls take at the ends of the title bar, in logical pixels
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WindowControlsInsets {
+  pub left: f64,
+  pub right: f64,
 }
 
 impl std::fmt::Debug for CefWebviewAttributes {
@@ -1651,6 +1685,10 @@ impl std::fmt::Debug for CefWebviewAttributes {
       .field(
         "browser_settings_callback",
         &self.browser_settings_callback.is_some(),
+      )
+      .field(
+        "window_controls_overlay",
+        &self.window_controls_overlay.as_ref().map(|overlay| overlay.height),
       )
       .finish()
   }

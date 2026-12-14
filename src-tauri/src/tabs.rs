@@ -392,6 +392,9 @@ struct TabState {
     max_hidden: Option<usize>,
     /// Windows showing a snapshot, whose tab bar's webview fills them
     snapshot_shown: Vec<String>,
+    /// Room the desktop's window controls take at the left and right end of each window's
+    /// tab bar (Linux)
+    controls: HashMap<String, [f64; 2]>,
     /// Show a waking tab's snapshot while it reloads (`reloadSnapshots`)
     snapshots: bool,
     /// Preview a hovered tab (`tabPreviews`), with its snapshot
@@ -2760,6 +2763,15 @@ pub fn sync_theme(app: &AppHandle) {
         }
         push_state(&app);
         repaint_page_backgrounds(&app);
+        // The window's background shows behind the desktop's window controls in the tab bar
+        #[cfg(target_os = "linux")]
+        if let Some(bar) = crate::settings::theme_color(&theme, "bgSecondary") {
+            for (label, window) in app.windows() {
+                if is_tab_window(&label) {
+                    let _ = window.set_background_color(Some(bar));
+                }
+            }
+        }
         crate::settings::apply_theme(&app, &theme);
         crate::prompt::apply_theme(&app, &theme);
         #[cfg(windows)]
@@ -2940,6 +2952,27 @@ pub fn build_window(app: &AppHandle, label: &str, size: LogicalSize<f64>, visibl
     {
         use tauri_runtime_cef::WebviewWindowBuilderCefExt;
         builder = builder.on_pre_key_event(crate::cef::tab_shortcuts(app)).browser_runtime_style(crate::cef::STYLE);
+        if crate::settings::current(app).system_title_bar {
+            // The window manager's title bar has the controls, none in the tab bar
+            builder = builder.decorations(true);
+            // Later, as the window may be made with the tabs locked
+            let (app, label) = (app.clone(), label.to_owned());
+            tauri::async_runtime::spawn(async move {
+                app.state::<Tabs>().0.lock().unwrap().controls.insert(label, [0.0, 0.0]);
+                push_state(&app);
+            });
+        } else {
+            let (controls_app, controls_label) = (app.clone(), label.to_owned());
+            // The desktop's own window controls, over the end of the tab bar
+            builder = builder.window_controls_overlay(bar_height(app), move |insets| {
+                // Off the main thread, which may be making the window with the tabs locked
+                let (app, label) = (controls_app.clone(), controls_label.clone());
+                tauri::async_runtime::spawn(async move {
+                    app.state::<Tabs>().0.lock().unwrap().controls.insert(label, [insets.left, insets.right]);
+                    push_state(&app);
+                });
+            });
+        }
     }
     let window = builder.build()?;
     // The app icon picked in settings, on the taskbar (see app_icon.rs)
@@ -3015,6 +3048,7 @@ fn forget_window(app: &AppHandle, label: &str) {
         state.splits.remove(label);
         state.split_ratios.remove(label);
         state.snapshot_shown.retain(|shown| shown != label);
+        state.controls.remove(label);
         if state.focused == label {
             state.focused = MAIN.to_owned();
         }
@@ -3042,6 +3076,8 @@ fn push_state(app: &AppHandle) {
         split: Option<[u32; 2]>,
         /// The version downloaded and ready to install, if any
         update: Option<String>,
+        /// Room the desktop's window controls take at each end, where they're over the bar
+        controls: Option<[f64; 2]>,
     }
 
     let update = crate::updater::ready_version(app);
@@ -3063,6 +3099,7 @@ fn push_state(app: &AppHandle) {
                 platform: std::env::consts::OS,
                 split: state.splits.get(window.label()).copied(),
                 update: update.clone(),
+                controls: state.controls.get(window.label()).copied(),
             })
             .unwrap()
         };

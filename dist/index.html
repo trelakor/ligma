@@ -41,6 +41,7 @@
     color: var(--text-active);
   }
   .control:hover { background: var(--hover); }
+  .controls-room { flex: none; }
   .control.close-window:hover { background: #c42b1c; color: #fff; }
   .tab, #home, #new {
     position: relative;
@@ -519,7 +520,7 @@
 
   const renderBar = (state) => {
     shown = state;
-    const { tabs, active, fullscreen, theme, platform, split, update } = state;
+    const { tabs, active, fullscreen, theme, platform, split, update, controls } = state;
     document.body.classList.toggle("fullscreen", fullscreen);
     document.body.classList.toggle("macos", platform === "macos");
     for (const [cssVar, key] of Object.entries(THEME_VARS)) {
@@ -597,10 +598,22 @@
     if (update && platform !== "macos") bar.append(updateButton(update));
     if (platform !== "macos") {
       for (const [action, icon] of Object.entries(CONTROLS)) {
+        if (controls && action !== "settings") continue;
         const control = el("div", { className: `control ${action}-window` }, icon);
         if (action === "settings") control.title = "Settings";
         control.addEventListener("click", () => invoke("window_control", { action }));
         bar.append(control);
+      }
+    }
+    // Linux: room for the desktop's own window controls at the ends of the bar, where GTK draws
+    // them. Not a drag region, so presses reach the controls
+    if (controls && !fullscreen) {
+      for (const [width, end] of [[controls[0], "prepend"], [controls[1], "append"]]) {
+        if (!width) continue;
+        const room = el("div", { className: "controls-room" });
+        room.style.width = `${width}px`;
+        room.setAttribute("data-tauri-drag-region", "false");
+        bar[end](room);
       }
     }
 

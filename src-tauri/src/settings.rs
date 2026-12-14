@@ -85,6 +85,10 @@ pub struct Settings {
     pub discord_join_requests: bool,
     /// Reopen the last session's tabs on launch, asleep until selected
     pub restore_tabs: bool,
+    /// Linux: the window manager's title bar above the tab bar, in windows
+    /// opened after it's turned on, rather than the desktop's window
+    /// controls in the tab bar
+    pub system_title_bar: bool,
     /// Show a tab's last image and name under it while it's hovered
     pub tab_previews: bool,
     /// Split a window between two file tabs, from a tab's menu or by
@@ -208,6 +212,7 @@ impl Default for Settings {
             discord_invites: false,
             discord_join_requests: true,
             restore_tabs: false,
+            system_title_bar: false,
             tab_previews: true,
             split_view: true,
             uniform_split: true,
