@@ -279,6 +279,17 @@ impl CefView {
     drag::attach(&view);
     ime::attach(&view);
 
+    // The pointer leaving the view for another widget of its window: GTK's `LeaveNotify`
+    // events are for when it leaves the window's surface
+    let motion = gtk::EventControllerMotion::new();
+    let weak = view.downgrade();
+    motion.connect_leave(move |_| {
+      if let Some(view) = weak.upgrade() {
+        view.pointer_left();
+      }
+    });
+    view.add_controller(motion);
+
     let focus = gtk::EventControllerFocus::new();
     let weak = view.downgrade();
     focus.connect_enter(move |_| {
@@ -439,6 +450,16 @@ impl CefView {
     let focused = self.has_focus() && active || menu_open;
     ime::set_focus(self, focused);
     host.set_focus(focused as i32);
+  }
+
+  /// Tells the page the pointer is off it, unless a button pressed in it is still held,
+  /// when the page keeps getting the pointer until the button goes up
+  fn pointer_left(&self) {
+    if self.imp().pressed.get() == 0
+      && let Some(host) = self.host()
+    {
+      host.send_mouse_move_event(Some(&mouse_event(-1.0, -1.0, 0)), 1);
+    }
   }
 
   /// Where a point of the event's surface is in this view
