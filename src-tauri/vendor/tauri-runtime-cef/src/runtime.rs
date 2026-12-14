@@ -3329,8 +3329,10 @@ impl<T: UserEvent> CefRuntime<T> {
     // CEF call that opens anything in the directory, which is `cef::initialize` below.
     crate::downgrade::prepare_root_cache_path(&cache_path, downgrade_policy);
 
-    // Chromium talks to the display server GTK is on, Wayland or X11, for what isn't drawing:
-    // pages are rendered off screen into GTK widgets, so it makes no windows of its own there.
+    // Pages are rendered off screen into GTK widgets, and GTK alone talks to the display
+    // server: Chromium runs headless, its input, cursors, screens and clipboard handed over by
+    // the runtime (see `platform::linux::view` and `platform::linux::clipboard`). On Wayland or
+    // X11 its own connection would get no input, so it could never own the clipboard.
     //
     // Applied to every process type rather than only the browser one: it is not certain
     // that Chromium propagates `ozone-platform` to the GPU process, and getting it wrong
@@ -3345,7 +3347,7 @@ impl<T: UserEvent> CefRuntime<T> {
     {
       internal_command_line_args.push((
         "--ozone-platform".to_string(),
-        Some(crate::platform::linux::display_server().to_string()),
+        Some("headless".to_string()),
       ));
       event_loop_builder.with_gtk4();
 
