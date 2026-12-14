@@ -7,6 +7,7 @@ pub(crate) mod context_menu;
 mod drag;
 mod event_loop;
 pub(crate) mod file_dialog;
+mod ime;
 pub(crate) mod js_dialog;
 mod monitor;
 mod taskbar;

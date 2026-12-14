@@ -16,7 +16,7 @@ use cef::sys::{cef_event_flags_t, cef_key_event_type_t};
 use cef::{ImplBrowser, ImplBrowserHost};
 use gtk::{gdk, glib, glib::translate::IntoGlib, graphene, prelude::*, subclass::prelude::*};
 
-use super::drag;
+use super::{drag, ime};
 
 /// Parts of a page that move the window, from CSS `app-region` (Tauri's drag regions), in
 /// DIPs. A point in a `no_drag` rectangle is not part of the region, as in Chromium
@@ -81,6 +81,7 @@ mod imp {
     /// The surface the view is on, and its handlers, while realized
     pub(super) surface: RefCell<Option<(gdk::Surface, Vec<glib::SignalHandlerId>)>>,
     pub(super) dnd: drag::Dnd,
+    pub(super) ime: ime::Ime,
   }
 
   #[glib::object_subclass]
@@ -92,6 +93,7 @@ mod imp {
 
   impl ObjectImpl for CefView {
     fn dispose(&self) {
+      ime::detach(&self.obj());
       REGISTRY.with(|registry| {
         registry.borrow_mut().remove(&self.browser_id.get());
       });
@@ -203,6 +205,7 @@ impl CefView {
     });
     view.add_controller(input);
     drag::attach(&view);
+    ime::attach(&view);
 
     let focus = gtk::EventControllerFocus::new();
     let weak = view.downgrade();
@@ -309,6 +312,10 @@ impl CefView {
     &self.imp().dnd
   }
 
+  pub(super) fn ime(&self) -> &ime::Ime {
+    &self.imp().ime
+  }
+
   /// Sets the webview's logical size, the size CEF lays the page out at
   pub(crate) fn set_size(&self, width: i32, height: i32) {
     if self.imp().size.replace((width, height)) != (width, height) {
@@ -345,7 +352,9 @@ impl CefView {
     // then, as in Chromium. Losing it would take the menu down
     let menu_open = std::iter::successors(self.first_child(), |child| child.next_sibling())
       .any(|child| child.is::<gtk::Popover>() && child.is_visible());
-    host.set_focus((self.has_focus() && active || menu_open) as i32);
+    let focused = self.has_focus() && active || menu_open;
+    ime::set_focus(self, focused);
+    host.set_focus(focused as i32);
   }
 
   /// Where a point of the event's surface is in this view
@@ -398,6 +407,7 @@ impl CefView {
         if !self.has_focus() {
           self.grab_focus();
         }
+        ime::reset(self);
         self.dnd().pressed_by(event.device());
         let count = self.click_count(button, event.time(), x, y);
         if button == 1 || button == 3 {
@@ -496,7 +506,7 @@ impl CefView {
         let Some(event) = event.downcast_ref::<gdk::KeyEvent>() else {
           return glib::Propagation::Proceed;
         };
-        self.send_key(&host, event);
+        ime::key(self, &host, event);
       }
       _ => return glib::Propagation::Proceed,
     }
@@ -590,7 +600,8 @@ impl CefView {
     true
   }
 
-  fn send_key(&self, host: &cef::BrowserHost, event: &gdk::KeyEvent) {
+  /// Sends the page a key, with the text the input method says it types
+  pub(super) fn send_key(&self, host: &cef::BrowserHost, event: &gdk::KeyEvent, text: ime::Text) {
     let keyval = event.keyval();
     let keycode = event.keycode();
     let state = event.modifier_state();
@@ -606,6 +617,8 @@ impl CefView {
       .or_else(|| windows_key_code(keyval.into_glib()))
       .or_else(|| windows_key_code_from_evdev(keycode.saturating_sub(8)))
       .unwrap_or(0);
+    let released = event.event_type() == gdk::EventType::KeyRelease;
+    let windows_key_code = if released { windows_key_code } else { text.windows_key_code(windows_key_code) };
     if (0xffb0..=0xffb9).contains(&keyval.into_glib()) || (0xff80..=0xffbd).contains(&keyval.into_glib()) {
       flags |= cef_event_flags_t::EVENTFLAG_IS_KEY_PAD.0;
     }
@@ -614,7 +627,7 @@ impl CefView {
     } else {
       keyval.to_unicode().map_or(0, |c| c as u32)
     };
-    let character = u16::try_from(character).unwrap_or(0);
+    let character = text.character(u16::try_from(character).unwrap_or(0));
     let mut key = cef::KeyEvent {
       size: std::mem::size_of::<cef::sys::cef_key_event_t>(),
       type_: cef_key_event_type_t::KEYEVENT_RAWKEYDOWN.into(),
@@ -626,7 +639,7 @@ impl CefView {
       unmodified_character: character,
       focus_on_editable_field: 0,
     };
-    if event.event_type() == gdk::EventType::KeyRelease {
+    if released {
       key.type_ = cef_key_event_type_t::KEYEVENT_KEYUP.into();
       host.send_key_event(Some(&key));
       return;
@@ -1041,6 +1054,17 @@ mod render {
       fn update_drag_cursor(&self, _browser: Option<&mut cef::Browser>, operation: cef::DragOperationsMask) {
         if let Some(view) = self.view.get() {
           drag::update_operation(&view, operation);
+        }
+      }
+
+      fn on_ime_composition_range_changed(
+        &self,
+        _browser: Option<&mut cef::Browser>,
+        _selected_range: Option<&cef::Range>,
+        character_bounds: Option<&[cef::Rect]>,
+      ) {
+        if let (Some(view), Some(bounds)) = (self.view.get(), character_bounds) {
+          ime::set_cursor(&view, bounds);
         }
       }
     }
