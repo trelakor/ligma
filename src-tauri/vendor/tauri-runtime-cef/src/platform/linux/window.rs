@@ -227,20 +227,46 @@ impl CefX11Host {
       ends.push(controls);
     }
 
-    WINDOW_CONTROLS_STYLE.with(|style| {
-      style.get_or_init(|| {
+    let desktop_buttons = WINDOW_CONTROLS_STYLE.with(|style| {
+      let (_, desktop) = style.get_or_init(|| {
+        let display = self.content.display();
         let style = gtk::CssProvider::new();
         style.load_from_string(
           ".tauri-window-controls { background: none; box-shadow: none; border: none; min-height: 0; padding: 0 6px; }",
         );
-        gtk::style_context_add_provider_for_display(
-          &self.content.display(),
-          &style,
-          gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
-        style
+        gtk::style_context_add_provider_for_display(&display, &style, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        // KDE draws its window decoration's buttons for GTK apps, as styles for buttons with GTK
+        // 3's `titlebutton` class, which only a GTK 3 module of its loads
+        let path = gtk::glib::user_config_dir().join("gtk-3.0/window_decorations.css");
+        let desktop = path.is_file().then(|| {
+          let desktop = gtk::CssProvider::new();
+          desktop.load_from_path(&path);
+          gtk::style_context_add_provider_for_display(&display, &desktop, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+          desktop
+        });
+        (style, desktop)
       });
+      desktop.is_some()
     });
+    if desktop_buttons {
+      for controls in &ends {
+        // GTK makes the buttons again when the layout or the window changes
+        let buttons = controls.observe_children();
+        let tag = |buttons: &gtk::gio::ListModel| {
+          for button in buttons.iter::<gtk::glib::Object>().flatten() {
+            if let Ok(button) = button.downcast::<gtk::Widget>() {
+              button.add_css_class("titlebutton");
+            }
+          }
+        };
+        tag(&buttons);
+        buttons.connect_items_changed(move |buttons, _, _, _| tag(buttons));
+        // The model stops reporting once dropped
+        controls.connect_destroy(move |_| {
+          let _ = &buttons;
+        });
+      }
+    }
 
     let Some(settings) = gtk::Settings::default() else {
       return;
@@ -409,8 +435,8 @@ impl AppWindow {
 
 thread_local! {
   /// Clears the title bar's look off the window controls' ends, so the window's background, the
-  /// color the app gives its title bar, shows behind them
-  static WINDOW_CONTROLS_STYLE: std::cell::OnceCell<gtk::CssProvider> = const { std::cell::OnceCell::new() };
+  /// color the app gives its title bar, shows behind them, and KDE's buttons, if it drew them
+  static WINDOW_CONTROLS_STYLE: std::cell::OnceCell<(gtk::CssProvider, Option<gtk::CssProvider>)> = const { std::cell::OnceCell::new() };
   static XFIXES: Option<x11_dl::xfixes::Xlib> = x11_dl::xfixes::Xlib::open().ok();
 }
 
