@@ -119,9 +119,7 @@ wrap_with_args! {
     }
 
     fn frame_handler(&self) -> Option<FrameHandler> {
-      self.handlers.frame_event_handler.as_ref().map(|handler| {
-        frame::TauriCefFrameHandler::new(Some(handler.clone()))
-      })
+      Some(frame::TauriCefFrameHandler::new(self.handlers.frame_event_handler.clone()))
     }
 
     fn drag_handler(&self) -> Option<DragHandler> {

@@ -313,7 +313,7 @@ impl CefView {
       .unwrap_or_else(|| self.scale_factor().max(1) as f64)
   }
 
-  fn update_focus(&self) {
+  pub(crate) fn update_focus(&self) {
     let Some(host) = self.host() else {
       return;
     };
