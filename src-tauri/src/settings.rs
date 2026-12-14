@@ -353,6 +353,8 @@ pub fn open_window_at(app: &AppHandle, section: Option<&str>) -> tauri::Result<(
     {
         use tauri_runtime_cef::WebviewWindowBuilderCefExt;
         builder = builder.on_pre_key_event(crate::cef::tab_shortcuts(app)).browser_runtime_style(crate::cef::STYLE);
+        // GTK draws the frame: the desktop's shadow and rounded corners
+        builder = builder.shadow(true);
     }
     let window = builder.build()?;
     // The app icon picked in settings, on the taskbar (see app_icon.rs)

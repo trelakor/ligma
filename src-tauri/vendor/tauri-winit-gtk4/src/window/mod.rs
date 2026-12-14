@@ -69,6 +69,8 @@ pub struct UnownedWindow {
     /// Where the window was asked to be while hidden, on X11: GTK places a toplevel
     /// where it last put it when it presents it, so it's placed there again once shown
     pending_position: Mutex<Option<PhysicalPosition<i32>>>,
+    /// GTK draws the window's frame, whatever its decorations
+    client_side_frame: bool,
 
     display_handle: OwnedDisplayHandle,
     window_handle: Mutex<Option<rwh_06::RawWindowHandle>>,
@@ -106,6 +108,8 @@ pub(crate) struct WindowState {
     last_position: Option<PhysicalPosition<i32>>,
     inner_position_rel_parent: Option<PhysicalPosition<i32>>,
     frame_extents: Option<crate::x11::FrameExtentsHeuristic>,
+    /// The shadow of GTK's frame at the last layout, left, right, top and bottom, in pixels
+    client_frame_extents: [u32; 4],
     scale_factor: f64,
     visible: bool,
     resizable: bool,
@@ -177,6 +181,10 @@ impl Window {
     pub(crate) fn gtk_window(&self) -> gtk4::ApplicationWindow {
         self.gtk_window.clone()
     }
+
+    pub(crate) fn has_client_side_frame(&self) -> bool {
+        self.client_side_frame
+    }
 }
 
 impl UnownedWindow {
@@ -184,7 +192,7 @@ impl UnownedWindow {
         event_loop: &ActiveEventLoop,
         mut attributes: WindowAttributes,
     ) -> Result<Arc<Self>, RequestError> {
-        let _gtk4_attributes = attributes
+        let gtk4_attributes = attributes
             .platform
             .take()
             .and_then(|attrs| attrs.cast::<crate::WindowAttributesGtk4>().ok())
@@ -217,6 +225,7 @@ impl UnownedWindow {
         let fullscreened = fullscreen.is_some();
         let maximized = attributes.maximized && !fullscreened;
         let decorated = attributes.decorations;
+        let client_side_frame = gtk4_attributes.client_side_frame;
         let enabled_buttons = attributes.enabled_buttons;
         let cursor = attributes.cursor.clone();
 
@@ -226,7 +235,7 @@ impl UnownedWindow {
             .default_width(surface_size.width as i32)
             .default_height(surface_size.height as i32)
             .resizable(attributes.resizable)
-            .decorated(decorated)
+            .decorated(decorated || client_side_frame)
             // GTK only exposes the close button through the native toplevel API.
             // Minimize/maximize hints require taking over the titlebar, so winit-gtk4 leaves them
             // to the compositor/window manager.
@@ -247,6 +256,10 @@ impl UnownedWindow {
         }
 
         let gtk_window = builder.build();
+        if client_side_frame && !decorated {
+            // A title bar of the window's own makes GTK draw the rest of the frame
+            gtk_window.set_titlebar(Some(&gtk4::Box::new(gtk4::Orientation::Horizontal, 0)));
+        }
         let window_id = WindowId::from_raw(gtk_window.as_ptr() as usize);
 
         let title = attributes.title;
@@ -271,6 +284,7 @@ impl UnownedWindow {
             last_position: None,
             inner_position_rel_parent: None,
             frame_extents: None,
+            client_frame_extents: [0; 4],
             scale_factor,
             visible,
             resizable,
@@ -313,6 +327,7 @@ impl UnownedWindow {
             pointer_device: Mutex::new(None),
             pointer_button_press: Mutex::new(None),
             pending_position: Mutex::new(surface_attributes.position),
+            client_side_frame: client_side_frame && !decorated,
             state,
         });
 
@@ -722,12 +737,20 @@ impl UnownedWindow {
                 return;
             };
 
-            let width = width.max(0) as u32;
-            let height = height.max(0) as u32;
-            let logical_size = LogicalSize::new(width, height);
-
+            // The contents', without the shadow of GTK's frame around them
+            let extents = window
+                .xwindow()
+                .as_ref()
+                .map(|xwindow| xwindow.client_frame_extents())
+                .unwrap_or_default();
             let surface_size = {
                 let mut state = window.state.lock().unwrap();
+                state.client_frame_extents = extents;
+                let [left, right, top, bottom] =
+                    extents.map(|extent| (f64::from(extent) / state.scale_factor).round() as i32);
+                let width = (width - left - right).max(0) as u32;
+                let height = (height - top - bottom).max(0) as u32;
+                let logical_size = LogicalSize::new(width, height);
                 let surface_size = logical_size.to_physical(state.scale_factor);
                 let resized = state
                     .last_layout
@@ -782,7 +805,10 @@ impl UnownedWindow {
                     return gtk4::glib::Propagation::Proceed;
                 }
 
-                let configure_position = PhysicalPosition::new(configure.x, configure.y);
+                // The contents', inside the shadow of GTK's frame
+                let [left, _, top, _] = window.state.lock().unwrap().client_frame_extents;
+                let configure_position =
+                    PhysicalPosition::new(configure.x + left as i32, configure.y + top as i32);
                 // `XSendEvent` (synthetic `ConfigureNotify`) -> position relative to root.
                 // `XConfigureNotify` (real `ConfigureNotify`) -> position relative to parent.
                 let is_synthetic = configure.send_event != 0;
@@ -1536,7 +1562,11 @@ impl WindowCommand {
             },
             WindowCommand::SetMaximized(maximized) => window.gtk_window.set_maximized(maximized),
             WindowCommand::SetFullscreen(fullscreen) => window.set_fullscreen(fullscreen.as_ref()),
-            WindowCommand::SetDecorated(decorated) => window.gtk_window.set_decorated(decorated),
+            WindowCommand::SetDecorated(decorated) => {
+                if !window.client_side_frame {
+                    window.gtk_window.set_decorated(decorated);
+                }
+            },
             WindowCommand::SetWindowLevel(level) => {
                 if let Some(xwindow) = window.xwindow.lock().unwrap().as_ref() {
                     xwindow.set_window_level(level);

@@ -80,6 +80,36 @@ impl CefX11Host {
     });
 
     if let Some(surface) = gtk_window.surface() {
+      // The host's corners are rounded as GTK draws the window's, so once it has drawn them
+      let corners_changed = Rc::new(Cell::new(true));
+      {
+        let gtk_window = gtk_window.clone();
+        let geometry = geometry.clone();
+        let corners_changed = corners_changed.clone();
+        surface.frame_clock().connect_after_paint(move |_| {
+          if corners_changed.replace(false) {
+            round_corners(xid, &gtk_window, geometry.size.get());
+          }
+        });
+      }
+      // GTK drops the frame's shadow and rounded corners when the window is maximized or
+      // tiled, which it can tell after the size
+      if let Ok(toplevel) = surface.clone().downcast::<gtk::gdk::Toplevel>() {
+        let gtk_window = gtk_window.clone();
+        let webview_area = webview_area.clone();
+        let corners_changed = corners_changed.clone();
+        toplevel.connect_state_notify(move |surface| {
+          let gtk_window = gtk_window.clone();
+          let webview_area = webview_area.clone();
+          let corners_changed = corners_changed.clone();
+          let scale = surface.scale_factor().max(1) as f64;
+          gtk::glib::idle_add_local_once(move || {
+            set_cef_container_bounds(xid, &gtk_window, &webview_area, scale);
+            corners_changed.set(true);
+            gtk_window.queue_draw();
+          });
+        });
+      }
       let gtk_window = gtk_window.clone();
       let layout_webview_area = webview_area.clone();
       let layout_geometry = geometry.clone();
@@ -90,6 +120,7 @@ impl CefX11Host {
           &layout_webview_area,
           surface.scale_factor().max(1) as f64,
         );
+        corners_changed.set(true);
         if layout_geometry.size.replace(size) != size {
           // The content area changed without the toplevel being resized - a menu bar was
           // attached, hidden or shown - so winit emits no `SurfaceResized` and the CEF children
@@ -173,6 +204,11 @@ impl AppWindow {
 
   pub(crate) fn xid(&self) -> c_ulong {
     window_xid(self.window.as_ref())
+  }
+
+  /// Whether the window manager or GTK draws the window's frame, with its resize edges
+  pub(crate) fn has_frame(&self) -> bool {
+    self.window.is_decorated() || self.window.has_client_side_frame()
   }
 
   /// The cursors GTK shows on a window's edges, as X11 cursors for the frame's
@@ -385,12 +421,107 @@ fn set_cef_container_bounds(
   let point = webview_area
     .compute_point(gtk_window, &point)
     .unwrap_or_else(|| gtk::graphene::Point::new(0.0, 0.0));
-  let x = (point.x() as f64 * scale_factor).round() as i32;
-  let y = (point.y() as f64 * scale_factor).round() as i32;
+  // Inside the shadow GTK draws around the window when it draws its frame
+  let (shadow_x, shadow_y) = gtk_window.surface_transform();
+  let x = ((point.x() as f64 + shadow_x) * scale_factor).round() as i32;
+  let y = ((point.y() as f64 + shadow_y) * scale_factor).round() as i32;
 
   super::utils::with_x11((), |xlib, display| unsafe {
     (xlib.XMoveResizeWindow)(display, xid as _, x, y, width, height);
   });
 
   PhysicalSize::new(width, height)
+}
+
+/// Rounds the host's corners as GTK rounds the window's when it draws its frame, so they
+/// don't stick out of it
+fn round_corners(xid: c_ulong, gtk_window: &gtk::ApplicationWindow, size: PhysicalSize<u32>) {
+  use gtk::prelude::*;
+
+  let (width, height) = (size.width, size.height);
+  use x11_dl::xlib::XRectangle;
+
+  thread_local! {
+    static XFIXES: Option<x11_dl::xfixes::Xlib> = x11_dl::xfixes::Xlib::open().ok();
+  }
+  let [top, bottom] = if gtk_window.is_decorated() && gtk_window.titlebar().is_some() {
+    corner_radii(gtk_window)
+  } else {
+    [0, 0]
+  };
+  let rows = |radius: u32| {
+    (0..radius).map(move |row| {
+      let dy = f64::from(radius) - f64::from(row) - 0.5;
+      let inset = f64::from(radius) - (f64::from(radius).powi(2) - dy * dy).max(0.0).sqrt();
+      inset.round() as i16
+    })
+  };
+  let width_i = width.min(i16::MAX as u32) as i16;
+  let mut rects: Vec<XRectangle> = Vec::new();
+  if top + bottom > 0 {
+    for (row, inset) in rows(top).enumerate() {
+      rects.push(XRectangle { x: inset, y: row as i16, width: (width_i - 2 * inset).max(0) as u16, height: 1 });
+    }
+    let middle = height.saturating_sub(top + bottom);
+    rects.push(XRectangle { x: 0, y: top as i16, width: width as u16, height: middle as u16 });
+    for (row, inset) in rows(bottom).enumerate() {
+      let y = (height - 1 - row as u32) as i16;
+      rects.push(XRectangle { x: inset, y, width: (width_i - 2 * inset).max(0) as u16, height: 1 });
+    }
+  }
+  XFIXES.with(|xfixes| {
+    let Some(xfixes) = xfixes else {
+      return;
+    };
+    super::utils::with_x11((), |_, display| unsafe {
+      const SHAPE_BOUNDING: i32 = 0;
+      if rects.is_empty() {
+        (xfixes.XFixesSetWindowShapeRegion)(display, xid, SHAPE_BOUNDING, 0, 0, 0);
+        return;
+      }
+      let region = (xfixes.XFixesCreateRegion)(display, rects.as_mut_ptr(), rects.len() as i32);
+      (xfixes.XFixesSetWindowShapeRegion)(display, xid, SHAPE_BOUNDING, 0, 0, region);
+      (xfixes.XFixesDestroyRegion)(display, region);
+    });
+  });
+}
+
+/// The radius of the window's top and bottom corners, in device pixels, measured from the
+/// window GTK draws, as GTK has no way to ask for it. Chromium measures GTK's frame the same
+/// way
+fn corner_radii(gtk_window: &gtk::ApplicationWindow) -> [u32; 2] {
+  use gtk::prelude::*;
+
+  // Wider than any theme rounds a window's corners
+  const PATCH: f32 = 48.0;
+  let Some(renderer) = gtk_window.native().and_then(|native| native.renderer()) else {
+    return [0, 0];
+  };
+  let height = gtk_window.height() as f32;
+  // The window as GTK draws it, without the shadow around it
+  let paintable = gtk::WidgetPaintable::new(Some(gtk_window));
+  let snapshot = gtk::Snapshot::new();
+  paintable.snapshot(&snapshot, f64::from(gtk_window.width()), f64::from(height));
+  let Some(node) = snapshot.to_node() else {
+    return [0, 0];
+  };
+  // Down the left edge from a corner until the window is opaque: the arc's height there, its
+  // antialiased edge included, is the radius
+  let radius = |y: f32, from_bottom: bool| {
+    let patch = gtk::graphene::Rect::new(0.0, y, PATCH, PATCH);
+    let texture = renderer.render_texture(&node, Some(&patch));
+    let (width, rows) = (texture.width() as usize, texture.height() as usize);
+    if width == 0 || rows == 0 {
+      return 0;
+    }
+    let mut pixels = vec![0u8; width * rows * 4];
+    texture.download(&mut pixels, width * 4);
+    let clear = (0..rows)
+      .map(|row| if from_bottom { rows - 1 - row } else { row })
+      .take_while(|&row| pixels[row * width * 4 + 3] < 250)
+      .count();
+    let device_per_pixel = f64::from(gtk_window.scale_factor()) * f64::from(PATCH) / rows as f64;
+    (clear as f64 * device_per_pixel).round() as u32
+  };
+  [radius(0.0, false), radius((height - PATCH).max(0.0), true)]
 }

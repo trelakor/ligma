@@ -77,7 +77,33 @@ impl GtkXWindow {
         Some(Self { xconn, xid: xid as xproto::Window, root })
     }
 
+    /// The shadow GTK draws outside the contents of a window whose frame it draws, as it tells
+    /// the window manager: left, right, top and bottom, in pixels
+    pub fn client_frame_extents(&self) -> [u32; 4] {
+        let conn = self.xconn.xcb_connection();
+        let Some(atom) = conn
+            .intern_atom(true, b"_GTK_FRAME_EXTENTS")
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .map(|reply| reply.atom)
+            .filter(|&atom| atom != 0)
+        else {
+            return [0; 4];
+        };
+        conn.get_property(false, self.xid, atom, xproto::AtomEnum::CARDINAL, 0, 4)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+            .and_then(|reply| {
+                let extents: Vec<u32> = reply.value32()?.collect();
+                extents.try_into().ok()
+            })
+            .unwrap_or([0; 4])
+    }
+
+    /// Places the window's contents at `position`, its shadow around them
     pub fn set_position(&self, position: PhysicalPosition<i32>) {
+        let [left, _, top, _] = self.client_frame_extents();
+        let position = PhysicalPosition::new(position.x - left as i32, position.y - top as i32);
         let mut hints = WmSizeHints::get_normal_hints(self.xconn.xcb_connection(), self.xid)
             .ok()
             .and_then(|cookie| cookie.reply().ok())
@@ -189,7 +215,11 @@ impl GtkXWindow {
 
     pub fn inner_position(&self) -> Option<PhysicalPosition<i32>> {
         let coords = self.xconn.translate_coords_root(self.xid, self.root).ok()?;
-        Some(PhysicalPosition::new(coords.dst_x.into(), coords.dst_y.into()))
+        let [left, _, top, _] = self.client_frame_extents();
+        Some(PhysicalPosition::new(
+            i32::from(coords.dst_x) + left as i32,
+            i32::from(coords.dst_y) + top as i32,
+        ))
     }
 
     pub fn frame_extents(&self) -> FrameExtentsHeuristic {

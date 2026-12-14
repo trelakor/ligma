@@ -60,12 +60,21 @@ pub trait WindowExtGtk4 {
     ///
     /// GTK objects must be used according to GTK's thread and main-context rules.
     fn gtk_window(&self) -> Option<gtk4::ApplicationWindow>;
+
+    /// Whether GTK draws the window's frame (see
+    /// [`WindowAttributesGtk4::with_client_side_frame`])
+    fn has_client_side_frame(&self) -> bool;
 }
 
 impl WindowExtGtk4 for dyn CoreWindow + '_ {
     #[inline]
     fn gtk_window(&self) -> Option<gtk4::ApplicationWindow> {
         Some(self.cast_ref::<Window>()?.gtk_window())
+    }
+
+    #[inline]
+    fn has_client_side_frame(&self) -> bool {
+        self.cast_ref::<Window>().is_some_and(|window| window.has_client_side_frame())
     }
 }
 
@@ -75,7 +84,20 @@ impl WindowExtGtk4 for dyn CoreWindow + '_ {
 /// [`EventLoopBuilderExtGtk4::with_application_id`] because it is a process/application property,
 /// not a per-window setting.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub struct WindowAttributesGtk4 {}
+pub struct WindowAttributesGtk4 {
+    pub(crate) client_side_frame: bool,
+}
+
+impl WindowAttributesGtk4 {
+    /// Gives an undecorated window the frame GTK draws for windows with their own title bar:
+    /// the desktop's shadow, rounded corners and resize edges, with no title bar of GTK's. On
+    /// X11. Sizes and positions stay the contents', without the shadow. GTK picks a window's
+    /// frame once, so a window with one stays framed whatever its decorations
+    pub fn with_client_side_frame(mut self, client_side_frame: bool) -> Self {
+        self.client_side_frame = client_side_frame;
+        self
+    }
+}
 
 impl PlatformWindowAttributes for WindowAttributesGtk4 {
     fn box_clone(&self) -> Box<dyn PlatformWindowAttributes> {

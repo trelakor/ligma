@@ -891,7 +891,7 @@ impl<T: UserEvent> WinitCefApp<T> {
       crate::platform::linux::frame::attach(
         appwindow.xid() as _,
         appwindow.cef_host_handle() as _,
-        appwindow.window.is_decorated(),
+        appwindow.has_frame(),
         appwindow.window.is_resizable(),
         appwindow.resize_cursors(),
       );
@@ -1200,7 +1200,7 @@ impl<T: UserEvent> WinitCefApp<T> {
         ))]
         crate::platform::linux::frame::set_frame(
           appwindow.xid() as _,
-          window.is_decorated(),
+          appwindow.has_frame(),
           window.is_resizable(),
         );
       }
@@ -1233,7 +1233,7 @@ impl<T: UserEvent> WinitCefApp<T> {
         ))]
         crate::platform::linux::frame::set_frame(
           appwindow.xid() as _,
-          window.is_decorated(),
+          appwindow.has_frame(),
           window.is_resizable(),
         );
         #[cfg(target_os = "macos")]
