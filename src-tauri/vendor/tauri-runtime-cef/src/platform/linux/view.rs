@@ -77,6 +77,8 @@ mod imp {
     pub(super) last_press: Cell<Option<LastPress>>,
     pub(super) pressed: Cell<u32>,
     pub(super) pinch_scale: Cell<f64>,
+    /// The surface the view is on, and its handlers, while realized
+    pub(super) surface: RefCell<Option<(gdk::Surface, Vec<glib::SignalHandlerId>)>>,
   }
 
   #[glib::object_subclass]
@@ -217,7 +219,57 @@ impl CefView {
       }
     });
 
+    view.connect_realize(|view| view.watch_surface());
+    view.connect_unrealize(|view| {
+      if let Some((surface, handlers)) = view.imp().surface.take() {
+        for handler in handlers {
+          surface.disconnect(handler);
+        }
+      }
+    });
+
     view
+  }
+
+  /// Follows the surface the view is on: CEF is told when its scale changes, and paints as
+  /// often as the monitor it's on refreshes
+  fn watch_surface(&self) {
+    let Some(surface) = self.native().and_then(|native| native.surface()) else {
+      return;
+    };
+    let weak = self.downgrade();
+    let scale = surface.connect_scale_notify(move |_| {
+      if let Some(host) = weak.upgrade().and_then(|view| view.host()) {
+        host.notify_screen_info_changed();
+        host.was_resized();
+      }
+    });
+    let weak = self.downgrade();
+    let monitor = surface.connect_enter_monitor(move |_, monitor| {
+      if let Some(view) = weak.upgrade() {
+        view.set_frame_rate(Some(monitor));
+      }
+    });
+    self.imp().surface.replace(Some((surface, vec![scale, monitor])));
+    self.set_frame_rate(None);
+    if let Some(host) = self.host() {
+      host.notify_screen_info_changed();
+    }
+  }
+
+  /// Paints at the refresh rate of `monitor`, or of the one the view is on
+  fn set_frame_rate(&self, monitor: Option<&gdk::Monitor>) {
+    let Some(host) = self.host() else {
+      return;
+    };
+    let monitor = monitor.cloned().or_else(|| {
+      let surface = self.native()?.surface()?;
+      self.display().monitor_at_surface(&surface)
+    });
+    // In millihertz, 0 when the display server doesn't say
+    let refresh = monitor.map_or(0, |monitor| monitor.refresh_rate());
+    let rate = if refresh > 0 { (refresh as f64 / 1000.0).round() as i32 } else { 60 };
+    host.set_windowless_frame_rate(rate.max(1));
   }
 
   pub(crate) fn set_host(&self, host: cef::BrowserHost, browser_id: i32) {
@@ -228,6 +280,9 @@ impl CefView {
       registry.borrow_mut().insert(browser_id, self.downgrade());
     });
     self.update_focus();
+    if self.is_realized() {
+      self.set_frame_rate(None);
+    }
   }
 
   fn host(&self) -> Option<cef::BrowserHost> {
