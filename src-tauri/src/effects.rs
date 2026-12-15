@@ -2188,7 +2188,9 @@ const PAGE_JS: &str = r##"(() => {
         ["grid", "Grid, rows and columns"],
       ],
       () => s.mode,
-      (value) => change("mode", value),
+      // Blended copies are tinted for where they fall, which a new layout
+      // moves, so they're made again
+      (value) => change("mode", value, s.blend),
     );
     mode.classList.add("wide");
     const groups = {};
@@ -2207,7 +2209,7 @@ const PAGE_JS: &str = r##"(() => {
     );
     const spread = element("div", { className: "row" }, element("span", { className: "label", textContent: "Spread" }), sides);
     // Copies counts each side's when there are two
-    const counts = [groups.trail, groups.radial].map((group) => group.firstChild.querySelector(".label"));
+    const counts = [groups.trail, groups.radial].map((group) => group.firstChild);
     const repeat = element("section", {}, element("label", { className: "row" }, element("span", { className: "label", textContent: "Repeat as" }), mode), groups.trail, groups.radial, groups.grid, spread);
 
     // Toward the last copy
@@ -2279,7 +2281,12 @@ const PAGE_JS: &str = r##"(() => {
       for (const [key, group] of Object.entries(groups)) group.hidden = s.mode !== key;
       spread.hidden = s.mode === "grid";
       sides.show();
-      for (const label of counts) label.textContent = s.both ? "Copies each side" : "Copies";
+      const copies = s.both ? "Copies each side" : "Copies";
+      for (const row of counts) {
+        row.querySelector(".label").textContent = copies;
+        row.querySelector('input[type="range"]').setAttribute("aria-label", copies);
+        row.querySelector(".value").setAttribute("aria-label", `${copies} value`);
+      }
       for (const row of rows) row.show();
       orient.checked = s.orient;
       ease.show();
