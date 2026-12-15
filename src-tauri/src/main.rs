@@ -57,7 +57,6 @@ mod vectorize;
 mod view_state;
 #[cfg(windows)]
 mod webview2;
-#[cfg(target_os = "linux")]
 #[cfg(target_os = "macos")]
 mod web_auth;
 mod whats_new;
@@ -130,7 +129,7 @@ fn start_font_agent() -> Option<Child> {
 /// settings window, when that has focus). Other platforms have no menu bar: on Windows it would
 /// show as a strip inside the window
 #[cfg(target_os = "macos")]
-fn build_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+fn build_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::DynRuntime>> {
     use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 
     let name = app.package_info().name.clone();

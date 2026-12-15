@@ -225,6 +225,7 @@ mod platform {
     }
 
     pub(super) fn front(app: &tauri::AppHandle) -> Option<super::Front> {
+        use tauri::Manager;
         // AppKit keeps the app in front up to date on the main thread
         let (send, receive) = std::sync::mpsc::channel();
         app.run_on_main_thread(move || {
