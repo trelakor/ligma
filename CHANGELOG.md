@@ -2,10 +2,16 @@
 
 Every release needs a section here, headed `## <version> - <date>`, before it's tagged. The release workflow puts that section in the GitHub release notes and fails without it.
 
-## 0.46.4 - 2026-12-02
+## 0.47.0 - 2026-12-15
 
 - Ligma effects stay editable after you make them into a component, where the effect went away from the Ligma Effects section and couldn't be changed. Removing or reordering effects keeps the component, so its instances stay too.
 - Selecting an instance of that component lists its effects, and opening one takes you to the main component to change it.
+- Removing, hiding or reordering effects keeps the layer they're made from, where it was swapped for a copy. Links, comments and instances of it stay.
+
+## 0.46.4 - 2026-12-15
+
+- A Figma tab that runs out of memory reloads by itself, where it closed all of Ligma. It happened most in heavy use, such as AI tools working in a file.
+- Upscaling an image works the first time after its model downloads, where it closed Ligma.
 
 ## 0.46.3 - 2026-11-26
 
