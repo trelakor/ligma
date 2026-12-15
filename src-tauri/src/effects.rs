@@ -14286,8 +14286,19 @@ const PAGE_JS: &str = r##"(() => {
   // Once Ligma makes an effect again itself, in its panel or by making the
   // stack again, what it made is new to the follower, which would otherwise
   // take its new layers, under the same group, frame or component, for an
-  // undo, and undo it
-  const forgetFollowed = (node) => followed.delete(node.id);
+  // undo, and undo it. It's taken as made for the original as it is now,
+  // right away, so a change to the original before the next look is still
+  // followed
+  const forgetFollowed = (group) => {
+    try {
+      const source = effectOf(group)?.spec?.follows ? sourceOf(group) : null;
+      if (!source) return followed.delete(group.id);
+      const sig = shapeSignature(source, group);
+      followed.set(group.id, { sig, changed: 0, built: null, undos: 0, made: new Map([[sig, madeSignature(group, source)]]) });
+    } catch {
+      followed.delete(group.id);
+    }
+  };
   setInterval(() => {
     try {
       const figma = api();
@@ -14404,8 +14415,10 @@ const PAGE_JS: &str = r##"(() => {
     try {
       if (node?.type === "INSTANCE") {
         const main = node.mainComponent;
-        return main && !main.removed && !main.remote && effectOf(main) ? main : null;
+        if (main && !main.removed && !main.remote && effectOf(main)) return main;
       }
+      // An instance inside another goes on to the effect its outer one's
+      // component holds, but one on the canvas stays itself
       if (!node?.id.startsWith("I")) return null;
       // The layer it's shown from, then up to the nearest effect, inside
       // the component: one the component itself is in, as a Repeater
