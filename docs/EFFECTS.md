@@ -23,7 +23,7 @@ Repeats the selected layer, live. Its panel has a preview of the whole result up
 - **To the last copy:** size, opacity and a blend toward a color change from the first copy to the last, evenly or easing in, out or both.
 - **Presets:** Trail, Fade out, Spiral, Arc, Centered, Ring, Fan, Grid and Echo.
 - **Result:** copies stacked under or over the original. With Keep editable (on by default) the original and its copies are grouped as a Repeater: select it and open Repeater to change it, and the copies are made again from the original as it is then, so they follow changes to it. Without it, the copies are plain layers.
-- **Limits:** up to 400 copies, 200 on each side with Both sides. Copies in auto layout are placed absolutely. Sections can't be repeated.
+- **Limits:** up to 400 copies along a trail or ring, 200 on each side with Both sides, and a grid of up to 40 × 40. Copies in auto layout are placed absolutely. Sections can't be repeated.
 
 ## Disintegrate (built)
 
