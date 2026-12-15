@@ -14382,12 +14382,13 @@ const PAGE_JS: &str = r##"(() => {
   // The source inside an effect's group
   const sourceOf = (group) => group.children.find((child) => child.getSharedPluginData(PLUGIN, ROLE) === "source") ?? null;
   // The stack `node` is in, outermost first: each an effect's group whose
-  // source is the next
-  const stackOf = (node) => {
+  // source is the next. `bounded`, it stops at a component, for what an
+  // instance of it shows
+  const stackOf = (node, bounded = false) => {
     if (!node) return [];
     if (!effectOf(node) && node.parent && effectOf(node.parent)) node = node.parent;
     if (!effectOf(node)) return [];
-    while (node.parent && effectOf(node.parent) && sourceOf(node.parent) === node) node = node.parent;
+    while (!(bounded && node.type === "COMPONENT") && node.parent && effectOf(node.parent) && sourceOf(node.parent) === node) node = node.parent;
     const stack = [];
     for (let at = node; at && effectOf(at); at = sourceOf(at)) stack.push(at);
     return stack;
@@ -14443,14 +14444,10 @@ const PAGE_JS: &str = r##"(() => {
     figma.viewport.scrollAndZoomIntoView([node]);
   };
 
-  // Makes the stack again from `base` with `layers`, outermost first, each
-  // { effect, settings, off }, in place of `outer`. `base` is copied, so
-  // the old stack shows until the new one's made
-  let restacking = false;
-  const restack = async (figma, outer, base, layers) => {
-    if (restacking || repeating || disintegrating || crushing || filtering || filling || vectoring) return;
-    restacking = true;
-    showSection();
+  // Makes `outer` again from `base` with `layers`, outermost first, each
+  // { effect, settings, off }, and gives what's made. `base` is copied, so
+  // the old one shows until the new one's made
+  const remake = async (figma, outer, base, layers) => {
     const parent = outer.parent;
     let top = null;
     let copy = null;
@@ -14491,27 +14488,56 @@ const PAGE_JS: &str = r##"(() => {
         // already, if taking the original out left it empty
         top.visible = outer.visible;
         if (!outer.removed) outer.remove();
-      } else {
-        // A component or frame stays, so its instances do: what's made
-        // goes into it in place of what was, and what's saved with it.
-        // What was is only taken out once what's made is in, and what's
-        // saved swapped last, so stopping part way loses neither
-        const made = effectOf(top) && top.type === "GROUP";
-        const saved = new Map(made ? top.getSharedPluginDataKeys(PLUGIN).map((key) => [key, top.getSharedPluginData(PLUGIN, key)]) : []);
-        const old = [...outer.children];
-        for (const child of made ? [...top.children] : [top]) {
-          const at = child.absoluteTransform;
-          outer.appendChild(child);
-          child.relativeTransform = relativeFor(outer, at);
-        }
-        for (const child of old) if (!child.removed) child.remove();
-        for (const key of outer.getSharedPluginDataKeys(PLUGIN)) if (!saved.has(key)) outer.setSharedPluginData(PLUGIN, key, "");
-        for (const [key, value] of saved) outer.setSharedPluginData(PLUGIN, key, value);
-        // Figma removes a group once it's empty
-        if (made && !top.removed) top.remove();
-        top = outer;
-        fitHolder(outer);
+        return top;
       }
+      // A component or frame stays, so its instances do: what's made goes
+      // into it in place of what was, with what's saved with it. What was
+      // is only taken out once what's made is in, and what's saved swapped
+      // last, so stopping part way loses neither. With no effects left
+      // it's just what they were made from
+      const made = effectOf(top) && top.type === "GROUP";
+      const saved = new Map(made ? top.getSharedPluginDataKeys(PLUGIN).map((key) => [key, top.getSharedPluginData(PLUGIN, key)]) : []);
+      const old = [...outer.children];
+      for (const child of made ? [...top.children] : [top]) {
+        const at = child.absoluteTransform;
+        outer.appendChild(child);
+        child.relativeTransform = relativeFor(outer, at);
+      }
+      for (const child of old) if (!child.removed) child.remove();
+      // Being an effect's source, inside its group, isn't what's made
+      for (const key of outer.getSharedPluginDataKeys(PLUGIN)) if (!saved.has(key) && key !== ROLE) outer.setSharedPluginData(PLUGIN, key, "");
+      for (const [key, value] of saved) outer.setSharedPluginData(PLUGIN, key, value);
+      // Figma removes a group once it's empty
+      if (made && !top.removed) top.remove();
+      fitHolder(outer);
+      return outer;
+    } catch (error) {
+      try {
+        // Once the original's in what was made, that stays rather than
+        // taking it away too
+        if (top && !top.removed && top !== outer && !(swapped && !base.removed)) top.remove();
+      } catch {}
+      throw error;
+    }
+  };
+
+  // Makes the stack `outer` tops again from `base`, one of the stack or
+  // the original under it, with `layers` in place of those above `base`.
+  // A frame or component in it stays, as `outer` does, holding the
+  // effects at its depth, so each is made again in place, the deepest
+  // first, from what's under it
+  let restacking = false;
+  const restack = async (figma, outer, base, layers) => {
+    if (restacking || repeating || disintegrating || crushing || filtering || filling || vectoring) return;
+    restacking = true;
+    showSection();
+    try {
+      const stack = stackOf(outer);
+      const end = stack.includes(base) ? stack.indexOf(base) : stack.length;
+      const starts = [0];
+      for (let i = 1; i < end; i++) if (stack[i].type !== "GROUP") starts.push(i);
+      let top = base;
+      for (let j = starts.length - 1; j >= 0; j--) top = await remake(figma, stack[starts[j]], top, layers.slice(starts[j], starts[j + 1] ?? end));
       for (const node of stackOf(top)) forgetFollowed(node);
       figma.currentPage.selection = [top];
       try {
@@ -14519,9 +14545,6 @@ const PAGE_JS: &str = r##"(() => {
       } catch {}
     } catch {
       try {
-        // Once the original's in what was made, that stays rather than
-        // taking it away too
-        if (top && !top.removed && top !== outer && !(swapped && !base.removed)) top.remove();
         if (!outer.removed) figma.currentPage.selection = [outer];
       } catch {}
       figma.notify("Couldn't change the effects", { timeout: 2000 });
@@ -14608,7 +14631,7 @@ const PAGE_JS: &str = r##"(() => {
     if (!stack.length && selected === 1) {
       main = mainOf(only);
       try {
-        stack = main ? stackOf(main) : [];
+        stack = main ? stackOf(main, true) : [];
       } catch {}
     }
     // Shown for any selection, as Figma's own sections are, with only its
@@ -14692,7 +14715,8 @@ const PAGE_JS: &str = r##"(() => {
       const remove = row.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "icon-button remove", innerHTML: REMOVE }));
       remove.setAttribute("aria-label", `Remove ${layer.effect.name}`);
       Object.assign(remove.dataset, { tooltip: "Remove", tooltipType: "text" });
-      remove.addEventListener("click", () => restack(figma, stack[0], base, layers.filter((_, j) => j !== i)));
+      // Those under it stay as they are, so it's made again from the next
+      remove.addEventListener("click", () => restack(figma, stack[0], stack[i + 1] ?? base, layers.slice(0, i)));
       // Dragging a row moves it among the others, and letting go makes the
       // stack again in the new order
       grip.addEventListener("pointerdown", (event) => {
@@ -14727,7 +14751,8 @@ const PAGE_JS: &str = r##"(() => {
             row.style.transform = `translateY(${(to - i) * height}px)`;
             const order = [...layers];
             order.splice(to, 0, order.splice(i, 1)[0]);
-            restack(figma, stack[0], base, order);
+            const under = Math.max(i, to) + 1;
+            restack(figma, stack[0], stack[under] ?? base, order.slice(0, under));
           },
           { once: true },
         );
