@@ -131,6 +131,9 @@ mod esrgan {
             Missing::Cancelled => "cancelled",
             Missing::Failed => "failed",
         })?;
+        // Any ONNX Runtime call before the runtime is loaded from the
+        // models folder makes ort look for it elsewhere, and panic
+        crate::models::environment(&folder).map_err(failed)?;
         let options = Arc::new(RunOptions::new().map_err(failed)?);
         let terminate = options.clone();
         crate::handoff::on_cancel(tab, job, move || {
