@@ -2564,7 +2564,9 @@ const PAGE_JS: &str = r##"(() => {
   // The image bar's Crop, by its icon. Everything else in the bar but
   // Ligma's buttons is an AI action, its divider or the More menu
   const BAR = '[data-secondary-toolbelt="true"] [class*="secondary_toolbelt--secondaryToolbeltContainer"]';
-  const CROP = 'path[d^="M8.5 5a.5.5 0 0 1 .5.5V15h6V9"]';
+  // By the shape of its frame, which Figma has drawn starting from
+  // different corners
+  const CROP = 'path[d*=".5.5V15h6V9"]';
   const HIDDEN = "data-ligma-ai-hidden";
   // Icons only in the image bar: each of its buttons with an icon shows
   // only that, with its name as its tooltip, as Figma's toolbar does.

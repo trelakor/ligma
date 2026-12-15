@@ -11,6 +11,15 @@ Every release needs a section here, headed `## <version> - <date>`, before it's 
 - Materials take a texture each, picked or dropped on their row, and a model's own textures can be turned off. Plain gives the colors and textures way to one color, and Glass makes the model clear or frosted glass. Highlights are Realistic, as light really reflects, or Stylized, as bright as Specular says. Shading can be Cel, in flat bands as a cartoon, Halftone dots, Sketch hatching, plasticine Clay whose lumps move the surface itself, with fingerprints, Warm & cool, or Unlit, as the textures were painted, with a shadow color of its own, and Ink draws a line round the outline and creases.
 - Models without smooth normals, as STL files come, or saved with flat faces, are smoothed, keeping their sharp edges.
 
+## 0.46.5 - 2026-12-15
+
+- Ligma's image tools are back in the bar above the toolbar for a selected image in free projects: Select object, Remove background, Vectorize, Heal, Upscale and Copy and Paste adjustments. Since a Figma update the bar showed only Figma's paid AI actions.
+
+## 0.46.4 - 2026-12-15
+
+- A Figma tab that runs out of memory reloads by itself, where it closed all of Ligma. It happened most in heavy use, such as AI tools working in a file.
+- Upscaling an image works the first time after its model downloads, where it closed Ligma.
+
 ## 0.46.3 - 2026-11-26
 
 - Exporting one image from inside a group saves just that image, where it asked for a folder and made a folder and subfolder with the image in it.
