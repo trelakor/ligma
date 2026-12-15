@@ -576,7 +576,11 @@ const PAGE_JS: &str = r##"(() => {
       icon: REPEATER_ICON,
       of: (node) => repeaterOf(node),
       saved: (group) => savedSettings(group, SETTINGS, DEFAULTS),
-      summary: (s) => (s.mode === "grid" ? `Grid · ${s.columns} × ${s.rows}` : `${s.mode === "radial" ? "Radial" : "Trail"} · ${s.copies} ${s.copies === 1 ? "copy" : "copies"}`),
+      summary: (s) => {
+        if (s.mode === "grid") return `Grid · ${s.columns} × ${s.rows}`;
+        const copies = s.both ? Math.min(s.copies, MAX_COPIES / 2) : s.copies;
+        return `${s.mode === "radial" ? "Radial" : "Trail"} · ${copies} ${copies === 1 ? "copy" : "copies"}${s.both ? " each side" : ""}`;
+      },
       open: guarded((figma, edit, run) => openRepeater(figma, edit, run)),
       thumb: () => repeaterThumb(),
       keepsSource: () => true,
