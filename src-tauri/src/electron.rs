@@ -26,7 +26,35 @@ pub fn engine() -> tauri_runtime_electron::Electron {
         let dev = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("gen/electron/electron");
         if dev.is_file() && std::env::var_os("TAURI_ELECTRON_PATH").is_none() { electron.executable(dev) } else { electron }
     };
-    electron
+    // WebGPU runs on Vulkan, whose NVIDIA driver can't be loaded anymore once
+    // Chromium has sandboxed its GPU process. WebGL on Vulkan too has it
+    // loaded before that
+    if nvidia_vulkan() { electron.arg("--use-angle=vulkan") } else { electron }
+}
+
+/// Whether every GPU here runs on NVIDIA's own driver, with Vulkan. Only
+/// then, as without a GPU's Vulkan driver Chromium on Vulkan draws on the
+/// CPU, and with another GPU the desktop may run on that one
+fn nvidia_vulkan() -> bool {
+    let Ok(nodes) = std::fs::read_dir("/sys/class/drm") else {
+        return false;
+    };
+    let mut drivers = nodes
+        .flatten()
+        .filter(|node| node.file_name().to_string_lossy().starts_with("renderD"))
+        .map(|node| std::fs::read_link(node.path().join("device/driver")))
+        .peekable();
+    let nvidia = drivers.peek().is_some() && drivers.all(|driver| driver.is_ok_and(|driver| driver.ends_with("nvidia")));
+    let installed = |dir: &str| {
+        std::fs::read_dir(dir).is_ok_and(|files| {
+            files.flatten().any(|file| {
+                let name = file.file_name().to_string_lossy().into_owned();
+                // 32-bit apps have their own
+                name.starts_with("nvidia_icd") && name.ends_with(".json") && !name.contains("i686")
+            })
+        })
+    };
+    nvidia && ["/usr/share/vulkan/icd.d", "/etc/vulkan/icd.d"].into_iter().any(installed)
 }
 
 /// The profile Ligma kept when it ran on CEF, which Electron
