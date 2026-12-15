@@ -1996,6 +1996,8 @@ const PAGE_JS: &str = r##"(() => {
         source.setSharedPluginData(PLUGIN, ROLE, "");
       }
       if (current.wrap && !current.wrap.removed) figma.ungroup(current.wrap);
+      // A component or frame it's in stays, so it's fitted to what's left
+      fitHolder(result);
       figma.currentPage.selection = [source, ...current.clones];
     }
     try {
@@ -10075,6 +10077,8 @@ const PAGE_JS: &str = r##"(() => {
         container.setSharedPluginData(PLUGIN, ROLE, "");
       }
       if (current.wrap && !current.wrap.removed) figma.ungroup(current.wrap);
+      // A component or frame it's in stays, so it's fitted to what's left
+      fitHolder(result);
       figma.currentPage.selection = nodes.length ? nodes : [container];
     }
     try {
@@ -11287,6 +11291,8 @@ const PAGE_JS: &str = r##"(() => {
       // What's made takes the original's place, unless it shows
       const keep = sourceShown(spec, settings);
       if (!keep && !source.removed) source.remove();
+      // A component or frame it's in stays, so it's fitted to what's left
+      fitHolder(result);
       figma.currentPage.selection = made.length ? (keep ? [source, ...made] : made) : keep ? [source] : [];
     }
     try {
@@ -14390,12 +14396,21 @@ const PAGE_JS: &str = r##"(() => {
   // main component, the one that can be changed. Not one from a library
   const mainOf = (node) => {
     try {
-      let main = null;
-      if (node?.type === "INSTANCE") main = node.mainComponent;
-      else if (node?.id.startsWith("I")) main = window.figma.getNodeById(node.id.split(";").at(-1));
-      if (!main || main.removed || main.remote) return null;
-      if (effectOf(main)) return main;
-      return main.parent && effectOf(main.parent) ? main.parent : null;
+      if (node?.type === "INSTANCE") {
+        const main = node.mainComponent;
+        return main && !main.removed && !main.remote && effectOf(main) ? main : null;
+      }
+      if (!node?.id.startsWith("I")) return null;
+      // The layer it's shown from, then up to the nearest effect, inside
+      // the component: one the component itself is in, as a Repeater
+      // repeating it, isn't what the instance shows
+      let found = null;
+      for (let at = window.figma.getNodeById(node.id.split(";").at(-1)); at && at.type !== "PAGE"; at = at.parent) {
+        if (at.removed) return null;
+        if (!found && effectOf(at)) found = at;
+        if (at.type === "COMPONENT") return at.remote ? null : found;
+      }
+      return null;
     } catch {
       return null;
     }
@@ -14419,8 +14434,10 @@ const PAGE_JS: &str = r##"(() => {
     showSection();
     const parent = outer.parent;
     let top = null;
+    let copy = null;
+    let swapped = false;
     try {
-      top = base.clone();
+      top = copy = base.clone();
       parent.insertChild(parent.children.indexOf(outer), top);
       // A copy of a layer in a group, moved out of it, is placed as if the
       // group were at the page's origin, so it's put back where it was
@@ -14435,10 +14452,26 @@ const PAGE_JS: &str = r##"(() => {
         top = made;
         if (off) setOff(top, true);
       }
+      // The original goes where its copy is, so it stays the layer it was:
+      // a main component keeps its instances, and links, comments and
+      // effects that point at it or what's in it still do
+      if (!base.removed && !copy.removed) {
+        const home = copy.parent;
+        const at = copy.absoluteTransform;
+        home.insertChild(home.children.indexOf(copy), base);
+        base.relativeTransform = relativeFor(home, at);
+        base.visible = copy.visible;
+        const keys = new Set([...base.getSharedPluginDataKeys(PLUGIN), ...copy.getSharedPluginDataKeys(PLUGIN)]);
+        for (const key of keys) base.setSharedPluginData(PLUGIN, key, copy.getSharedPluginData(PLUGIN, key));
+        if (top === copy) top = base;
+        copy.remove();
+        swapped = true;
+      }
       if (outer.type === "GROUP") {
-        // Where the old one was, as it was
+        // Where the old one was, as it was. Figma may have removed it
+        // already, if taking the original out left it empty
         top.visible = outer.visible;
-        outer.remove();
+        if (!outer.removed) outer.remove();
       } else {
         // A component or frame stays, so its instances do: what's made
         // goes into it in place of what was, and what's saved with it
@@ -14462,7 +14495,9 @@ const PAGE_JS: &str = r##"(() => {
       } catch {}
     } catch {
       try {
-        if (top && !top.removed && top !== outer) top.remove();
+        // Once the original's in what was made, that stays rather than
+        // taking it away too
+        if (top && !top.removed && top !== outer && !(swapped && !base.removed)) top.remove();
         if (!outer.removed) figma.currentPage.selection = [outer];
       } catch {}
       figma.notify("Couldn't change the effects", { timeout: 2000 });
