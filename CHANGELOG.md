@@ -2,6 +2,11 @@
 
 Every release needs a section here, headed `## <version> - <date>`, before it's tagged. The release workflow puts that section in the GitHub release notes and fails without it.
 
+## 0.46.4 - 2026-12-15
+
+- A Figma tab that runs out of memory reloads by itself, where it closed all of Ligma. It happened most in heavy use, such as AI tools working in a file.
+- Upscaling an image works the first time after its model downloads, where it closed Ligma.
+
 ## 0.46.3 - 2026-11-26
 
 - Exporting one image from inside a group saves just that image, where it asked for a folder and made a folder and subfolder with the image in it.
