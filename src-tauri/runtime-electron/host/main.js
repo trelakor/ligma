@@ -212,7 +212,8 @@ const OVERLAY_EDGE = `html::after {
 
 function frameOverlayView(entry, record) {
   const framed = !!(entry.overlay && entry.shadow)
-  record.view.setBorderRadius(framed ? OVERLAY_RADIUS : 0)
+  record.corners = framed ? OVERLAY_RADIUS : 0
+  record.view.setBorderRadius(record.corners)
   if (record.edge) {
     record.contents.removeInsertedCSS(record.edge).catch(() => {})
     record.edge = null
@@ -597,6 +598,29 @@ function layout(entry) {
     if (record.fullscreen) record.view.setBounds({ x: 0, y: 0, width, height })
     else if (record.fill) record.view.setBounds({ x: 0, y: 0, width, height })
   }
+  roundCorners(entry)
+}
+
+// What Electron rounds a frameless window and its shadow by
+const WINDOW_RADIUS = 8
+
+// Electron rounds the window, but its views are drawn over that, so those in its corners are
+// rounded too. A view's corners only round all alike: where one meets another inside the window,
+// what's beneath shows in them
+function roundCorners(entry) {
+  if (entry.overlay || entry.win.isDestroyed()) return
+  const rounded = entry.rounded && !entry.win.isMaximized() && !entry.win.isFullScreen()
+  const [width, height] = entry.win.getContentSize()
+  for (const id of entry.views) {
+    const record = views.get(id)
+    if (!record) continue
+    const bounds = record.view.getBounds()
+    const corner = (bounds.x <= 0 || bounds.x + bounds.width >= width) && (bounds.y <= 0 || bounds.y + bounds.height >= height)
+    const radius = record.radius ?? (rounded && corner ? WINDOW_RADIUS : 0)
+    if (record.corners === radius) continue
+    record.corners = radius
+    record.view.setBorderRadius(radius)
+  }
 }
 
 // Window commands
@@ -630,7 +654,7 @@ function createWindow(message, body) {
     icon: body && body.length ? nativeImage.createFromBitmap(body, { width: options.iconWidth, height: options.iconHeight }) : undefined,
   })
   const id = message.id
-  const entry = { id, win, views: [], closing: false, overlay: null, shadow: options.shadow !== false && !options.decorations }
+  const entry = { id, win, views: [], closing: false, overlay: null, shadow: options.shadow !== false && !options.decorations, rounded: options.shadow !== false && !options.decorations && !options.transparent }
   windows.set(id, entry)
   const state = () => windowState(id)
   for (const name of ['resize', 'move', 'maximize', 'unmaximize', 'minimize', 'restore', 'enter-full-screen', 'leave-full-screen', 'show', 'hide']) {
@@ -640,6 +664,9 @@ function createWindow(message, body) {
     layout(entry)
     for (const other of windows.values()) if (other.overlay && other.overlay.owner === id) placeOverlay(other)
   })
+  for (const name of ['maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen']) {
+    win.on(name, () => roundCorners(entry))
+  }
   win.on('focus', () => { state(); send({ op: 'window-event', id, event: 'focused', value: true }) })
   win.on('blur', () => { state(); send({ op: 'window-event', id, event: 'focused', value: false }) })
   win.on('close', event => {
@@ -776,7 +803,7 @@ function createView(message) {
   if (entry.overlay) placeOverlay(entry)
   else {
     if (options.bounds) view.setBounds(roundBounds(options.bounds))
-    else layout(entry)
+    layout(entry)
     raiseOverlays(message.window)
   }
   if (options.url) load(contents, options.url)
@@ -961,7 +988,7 @@ function reparentView(id, windowId) {
   host.win.contentView.addChildView(record.view)
   if (target.overlay) placeOverlay(target)
   else {
-    if (record.fill) layout(target)
+    layout(target)
     raiseOverlays(windowId)
   }
 }
@@ -972,7 +999,10 @@ const viewCalls = {
     record.bounds = bounds
     const entry = windows.get(record.window)
     if (entry && entry.overlay) placeOverlay(entry)
-    else if (!record.fullscreen) record.view.setBounds(roundBounds(bounds))
+    else if (!record.fullscreen) {
+      record.view.setBounds(roundBounds(bounds))
+      if (entry) roundCorners(entry)
+    }
   },
   setVisible: (record, value) => { record.visible = value; record.view.setVisible(value) },
   clip: (record, region) => {
@@ -996,7 +1026,10 @@ const viewCalls = {
   closeDevTools: record => record.contents.closeDevTools(),
   executeJavaScript: (record, script) => record.contents.executeJavaScript(script, true).catch(() => {}),
   setKeyEvents: (record, value) => { record.keys = value },
-  setBorderRadius: (record, value) => record.view.setBorderRadius(Math.round(value)),
+  setBorderRadius: (record, value) => {
+    record.radius = Math.round(value)
+    record.view.setBorderRadius(record.radius)
+  },
 }
 
 function devtools(record) {
