@@ -829,6 +829,7 @@ function createView(message) {
   paintBackground(record)
   if (options.userAgent) contents.setUserAgent(options.userAgent)
   if (!options.zoomHotkeys) contents.setVisualZoomLevelLimits(1, 1).catch(() => {})
+  setZoom(record, record.zoom)
   watchContents(record)
   watchCursor(record)
   entry.views.push(message.id)
@@ -843,6 +844,15 @@ function createView(message) {
   }
   if (options.url) load(contents, options.url)
   if (options.focus && !entry.overlay) contents.focus()
+}
+
+// The view's alone: Chromium zooms all pages of an origin together unless told otherwise, so a
+// new one would zoom the others to its own until it's set. A load may put that back
+function setZoom(record, zoom) {
+  record.zoom = zoom
+  const { contents } = record
+  if (contents.getZoomMode() !== 'isolated') contents.setZoomMode('isolated')
+  if (contents.getZoomFactor() !== zoom) contents.setZoomFactor(zoom)
 }
 
 // A load the page or the app replaces before it's done rejects, which is no error
@@ -880,7 +890,7 @@ function watchContents(record) {
   contents.on('focus', () => overlayFocus(record, true))
   contents.on('blur', () => overlayFocus(record, false))
   // The page's zoom holds across its loads, as WebView2's and WKWebView's do
-  contents.on('did-navigate', () => { if (contents.getZoomFactor() !== record.zoom) contents.setZoomFactor(record.zoom) })
+  contents.on('did-navigate', () => setZoom(record, record.zoom))
   // The new page's preload starts with no press, so neither does its passing on
   contents.on('did-navigate', () => {
     if (record.passTo && !record.passTo.contents.isDestroyed()) record.passTo.contents.sendInputEvent({ type: 'mouseLeave', x: 0, y: 0 })
@@ -1049,7 +1059,7 @@ const viewCalls = {
     record.background = color(value) || '#00000000'
     paintBackground(record)
   },
-  setZoom: (record, value) => { record.zoom = value; record.contents.setZoomFactor(value) },
+  setZoom,
   setAutoResize: (record, value) => { record.fill = value && !record.bounds },
   focus: record => record.contents.focus(),
   loadURL: (record, url) => load(record.contents, url),
