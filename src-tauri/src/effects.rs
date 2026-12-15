@@ -1685,6 +1685,12 @@ const PAGE_JS: &str = r##"(() => {
     inOut: (t) => (t < 0.5 ? 2 * t * t : 1 - 2 * (1 - t) * (1 - t)),
   };
 
+  // Both sides make Copies on each, so each side gets half the most
+  // copies, and Copies shows what's made
+  const fitCopies = (s) => {
+    if (s.both && s.mode !== "grid") s.copies = Math.min(s.copies, MAX_COPIES / 2);
+  };
+
   const repeaterOf = (node) => {
     try {
       return node?.type === "GROUP" && node.getSharedPluginData(PLUGIN, SETTINGS) ? node : null;
@@ -1721,6 +1727,7 @@ const PAGE_JS: &str = r##"(() => {
       Object.assign(settings, fit(PRESETS[0][1](unit())));
     }
     if (run) Object.assign(settings, structuredClone(run), { editable: true });
+    fitCopies(settings);
     try {
       figma.commitUndo();
     } catch {}
@@ -1929,6 +1936,14 @@ const PAGE_JS: &str = r##"(() => {
   // `quiet` when it's made for a stack, where `restack` says if it failed
   const apply = (current, quiet = false) => {
     try {
+      // A change still waiting for the next frame, as a typed value that
+      // clicking Apply commits, is laid out first, so the copies placed
+      // are the ones the saved settings describe
+      if (current.queued) {
+        rebuild(current, current.fresh);
+        current.fresh = false;
+        if (repeating !== current) return;
+      }
       placeRepeater(current, quiet);
     } catch (error) {
       if (repeating === current) closeRepeater(current, false);
@@ -2134,6 +2149,7 @@ const PAGE_JS: &str = r##"(() => {
     const rows = [];
     const change = (key, value, fresh = false) => {
       s[key] = value;
+      fitCopies(s);
       schedule(current, fresh);
       show();
     };
