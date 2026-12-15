@@ -11280,6 +11280,7 @@ const PAGE_JS: &str = r##"(() => {
       result.setSharedPluginData(PLUGIN, spec.id, JSON.stringify(settings));
       result.setSharedPluginData(PLUGIN, OFF, "");
       fitHolder(result);
+      forgetFollowed(result);
       figma.currentPage.selection = [result];
     } else {
       for (const node of made) node.setSharedPluginData(PLUGIN, ROLE, "");
@@ -14282,6 +14283,11 @@ const PAGE_JS: &str = r##"(() => {
   let following = [];
   let followFound = 0;
   const followed = new Map();
+  // Once Ligma makes an effect again itself, in its panel or by making the
+  // stack again, what it made is new to the follower, which would otherwise
+  // take its new layers, under the same group, frame or component, for an
+  // undo, and undo it
+  const forgetFollowed = (node) => followed.delete(node.id);
   setInterval(() => {
     try {
       const figma = api();
@@ -14474,21 +14480,26 @@ const PAGE_JS: &str = r##"(() => {
         if (!outer.removed) outer.remove();
       } else {
         // A component or frame stays, so its instances do: what's made
-        // goes into it in place of what was, and what's saved with it
-        for (const key of outer.getSharedPluginDataKeys(PLUGIN)) outer.setSharedPluginData(PLUGIN, key, "");
+        // goes into it in place of what was, and what's saved with it.
+        // What was is only taken out once what's made is in, and what's
+        // saved swapped last, so stopping part way loses neither
         const made = effectOf(top) && top.type === "GROUP";
-        if (made) for (const key of top.getSharedPluginDataKeys(PLUGIN)) outer.setSharedPluginData(PLUGIN, key, top.getSharedPluginData(PLUGIN, key));
-        for (const child of [...outer.children]) child.remove();
+        const saved = new Map(made ? top.getSharedPluginDataKeys(PLUGIN).map((key) => [key, top.getSharedPluginData(PLUGIN, key)]) : []);
+        const old = [...outer.children];
         for (const child of made ? [...top.children] : [top]) {
           const at = child.absoluteTransform;
           outer.appendChild(child);
           child.relativeTransform = relativeFor(outer, at);
         }
+        for (const child of old) if (!child.removed) child.remove();
+        for (const key of outer.getSharedPluginDataKeys(PLUGIN)) if (!saved.has(key)) outer.setSharedPluginData(PLUGIN, key, "");
+        for (const [key, value] of saved) outer.setSharedPluginData(PLUGIN, key, value);
         // Figma removes a group once it's empty
         if (made && !top.removed) top.remove();
         top = outer;
         fitHolder(outer);
       }
+      for (const node of stackOf(top)) forgetFollowed(node);
       figma.currentPage.selection = [top];
       try {
         figma.commitUndo();
