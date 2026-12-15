@@ -7,7 +7,7 @@ const { contextBridge, ipcRenderer, webFrame } = require('electron')
 
 const mainFrame = window === window.top
 
-const { scripts, dragTypes, region: clipped, corners: rounded } = ipcRenderer.sendSync('tauri:scripts', mainFrame)
+const { scripts, dragTypes, region: clipped } = ipcRenderer.sendSync('tauri:scripts', mainFrame)
 
 // Clipped by the app (`clip`): the page shows only its region, `{ add, cut }` in logical pixels,
 // and is transparent elsewhere, for the view beneath to show. The pointer there goes on to it
@@ -36,33 +36,18 @@ if (mainFrame) {
     const [x, y] = [event.clientX * zoom(), event.clientY * zoom()]
     return region.add.some(shape => inShape(shape, x, y)) && !region.cut.some(shape => inShape(shape, x, y))
   }
-  // The page's corners rounded by this much, `[top left, top right, bottom right, bottom left]`
-  // in logical pixels, for a view whose corners aren't all the window's, or null (`roundCorners`
-  // in main.js)
-  let corners = rounded
-  let clipsCorners = false
   const color = element => {
     const value = element ? getComputedStyle(element).backgroundColor : 'transparent'
     return value === 'transparent' || /^rgba\(.*, 0\)$/.test(value) ? null : value
   }
-  // Not a page that scrolls altogether, as what's clipped would scroll with it
-  const still = root => {
-    const hidden = [root, document.body].some(element => element && /hidden|clip/.test(getComputedStyle(element).overflowY))
-    return hidden || root.scrollHeight <= root.clientHeight
-  }
   const draw = () => {
-    const root = document.documentElement
-    if (!root) return
-    const rounds = !!corners && !!document.body && still(root)
-    if (rounds !== clipsCorners) {
-      clipsCorners = rounds
-      ipcRenderer.send('tauri:corners', rounds)
-    }
-    if (!region && !rounds) {
+    if (!region) {
       style.remove()
       cursorStyle.remove()
       return
     }
+    const root = document.documentElement
+    if (!root) return
     // The root's colour covers all of the view, clipped or not, so it's painted beneath the page
     // instead, as the body's is where the root has none. Read with this style off. Not fixed in
     // place, as that's a layer of its own, and text over it would lose its subpixels
@@ -70,20 +55,15 @@ if (mainFrame) {
     const background = color(root) || color(document.body) || 'Canvas'
     if (style.sheet) style.sheet.disabled = false
     const z = zoom()
-    const rules = ['min-height: 100vh !important', 'background: linear-gradient(transparent, transparent) !important']
-    if (region) {
-      // A mask, not a clip path, as a path can't take shapes out of overlapping ones. Over what
-      // the page shows, scrolled as it is and whatever its root's size, though Chromium masks
-      // nothing of a root without any
-      const [width, height] = [innerWidth, innerHeight]
-      const shape = ([left, top, right, bottom, radius], fill) =>
-        `<rect x="${left / z}" y="${top / z}" width="${Math.max(0, right - left) / z}" height="${Math.max(0, bottom - top) / z}" rx="${radius / z}" fill="${fill}"/>`
-      const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}">${region.add.map(s => shape(s, 'white')).join('')}${region.cut.map(s => shape(s, 'black')).join('')}</svg>`
-      rules.push(`mask: url("data:image/svg+xml,${encodeURIComponent(svg)}") ${scrollX}px ${scrollY}px / ${width}px ${height}px no-repeat no-clip luminance !important`)
-    }
-    if (rounds) rules.push(`clip-path: inset(0 0 calc(100% - 100vh) 0 round ${corners.map(radius => `${radius / z}px`).join(' ')}) !important`)
+    // A mask, not a clip path, as a path can't take shapes out of overlapping ones. Over what
+    // the page shows, scrolled as it is and whatever its root's size, though Chromium masks
+    // nothing of a root without any
+    const [width, height] = [innerWidth, innerHeight]
+    const shape = ([left, top, right, bottom, radius], fill) =>
+      `<rect x="${left / z}" y="${top / z}" width="${Math.max(0, right - left) / z}" height="${Math.max(0, bottom - top) / z}" rx="${radius / z}" fill="${fill}"/>`
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}">${region.add.map(s => shape(s, 'white')).join('')}${region.cut.map(s => shape(s, 'black')).join('')}</svg>`
     const css = `
-      html { ${rules.join('; ')}; }
+      html { min-height: 100vh !important; background: linear-gradient(transparent, transparent) !important; mask: url("data:image/svg+xml,${encodeURIComponent(svg)}") ${scrollX}px ${scrollY}px / ${width}px ${height}px no-repeat no-clip luminance !important; }
       html::before { content: ""; position: absolute; inset: 0; z-index: -2147483647; background: ${background}; pointer-events: none; }
     `
     if (style.textContent !== css) style.textContent = css
@@ -159,22 +139,18 @@ if (mainFrame) {
     addEventListener(type, take, { capture: true, passive: false })
   }
   // Redrawn as the page changes its colour, which it does with its root's or body's class or
-  // style, or its size, or as the system's theme changes. Not at once, as the page may change
+  // style, or as the system's theme changes. Not at once, as the page may change
   // them often, and reading the colour has Chromium style all of it again
   let queued = 0
   const redraw = () => {
-    if ((region || corners) && !queued) queued = setTimeout(() => { queued = 0; draw() }, 250)
+    if (region && !queued) queued = setTimeout(() => { queued = 0; draw() }, 250)
   }
   const watched = new MutationObserver(redraw)
-  const sized = new ResizeObserver(redraw)
   if (document.documentElement) watched.observe(document.documentElement, { attributes: true })
-  addEventListener('resize', () => region ? draw() : redraw())
+  addEventListener('resize', draw)
   document.addEventListener('scroll', event => { if (region && event.target === document) draw() }, { passive: true })
   addEventListener('DOMContentLoaded', () => {
-    if (document.body) {
-      watched.observe(document.body, { attributes: true })
-      sized.observe(document.body)
-    }
+    if (document.body) watched.observe(document.body, { attributes: true })
     draw()
   })
   addEventListener('load', draw)
@@ -187,10 +163,6 @@ if (mainFrame) {
     region = value
     draw()
     showCursor()
-  })
-  ipcRenderer.on('tauri:corners', (_, value) => {
-    corners = value
-    draw()
   })
   ipcRenderer.on('tauri:pass-cursor', (_, value) => {
     cursor = value

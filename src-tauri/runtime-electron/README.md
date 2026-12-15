@@ -22,7 +22,7 @@ The app's Rust stays the app: Tauri, its plugins, IPC and custom protocols work 
 - `ElectronWebviewDispatcher::clip`: shows only a region of the page, rounded rects less others, as a shaped view would. Electron gives views no shape, so the page is masked and transparent elsewhere, and the pointer there goes on to the view beneath whose page is there, its cursor shown
 - `ElectronWebviewAttributes::on_drag_drop`: drags of the app's own types over the page go to the app instead
 - `ElectronWebviewDispatcher::devtools` and `capture`: the DevTools protocol, and an image of the page
-- Rounded corners: Electron rounds a frameless window with a shadow, but not the views over it, so a view's corners that are the window's are rounded too. Electron rounds a view's corners only all alike, so where some aren't the window's, the page clips itself. One that scrolls altogether can't, and has all of them rounded
+- Rounded corners: Electron rounds a frameless window with a shadow, but not the pages over it, so they're in a view of the window's shape, which clips them
 
 ## Not supported
 

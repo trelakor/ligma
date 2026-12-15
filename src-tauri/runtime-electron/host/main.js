@@ -5,7 +5,7 @@
 // the answer, as Tauri's handlers for them answer at once
 'use strict'
 
-const { app, protocol, session, BaseWindow, WebContentsView, ipcMain, screen, nativeImage, nativeTheme, Menu, clipboard, dialog } = require('electron')
+const { app, protocol, session, BaseWindow, View, WebContentsView, ipcMain, screen, nativeImage, nativeTheme, Menu, clipboard, dialog } = require('electron')
 const fs = require('fs')
 const path = require('path')
 const { Socket } = require('net')
@@ -212,7 +212,7 @@ const OVERLAY_EDGE = `html::after {
 
 function frameOverlayView(entry, record) {
   const framed = !!(entry.overlay && entry.shadow)
-  setRadius(record, framed ? OVERLAY_RADIUS : 0)
+  record.view.setBorderRadius(framed ? OVERLAY_RADIUS : 0)
   if (record.edge) {
     record.contents.removeInsertedCSS(record.edge).catch(() => {})
     record.edge = null
@@ -245,8 +245,8 @@ function raiseOverlays(ownerId) {
     for (const id of entry.views) {
       const record = views.get(id)
       if (!record) continue
-      owner.win.contentView.removeChildView(record.view)
-      owner.win.contentView.addChildView(record.view)
+      owner.pages.removeChildView(record.view)
+      owner.pages.addChildView(record.view)
     }
   }
 }
@@ -255,7 +255,7 @@ function detachOverlay(entry) {
   const owner = ownerOf(entry)
   for (const id of entry.views) {
     const record = views.get(id)
-    if (record && owner) owner.win.contentView.removeChildView(record.view)
+    if (record && owner) owner.pages.removeChildView(record.view)
   }
 }
 
@@ -273,13 +273,13 @@ function makeOverlay(id, ownerId) {
     if (entry.win.isVisible()) entry.win.hide()
     for (const viewId of entry.views) {
       const record = views.get(viewId)
-      if (record) entry.win.contentView.removeChildView(record.view)
+      if (record) entry.pages.removeChildView(record.view)
     }
   }
   for (const viewId of entry.views) {
     const record = views.get(viewId)
     if (!record) continue
-    owner.win.contentView.addChildView(record.view)
+    owner.pages.addChildView(record.view)
     frameOverlayView(entry, record)
   }
   placeOverlay(entry)
@@ -309,9 +309,7 @@ const overlayCalls = {
   setBackgroundColor: (entry, value) => {
     for (const id of entry.views) {
       const record = views.get(id)
-      if (!record) continue
-      record.background = color(value) || '#00000000'
-      paintBackground(record)
+      if (record) record.view.setBackgroundColor(color(value) || '#00000000')
     }
   },
   setTitle: (entry, title) => entry.win.setTitle(title),
@@ -370,13 +368,7 @@ ipcMain.on('tauri:scripts', (event, mainFrame) => {
     scripts: record ? record.scripts.filter(script => mainFrame || !script.mainFrameOnly).map(script => script.script) : [],
     dragTypes: record && mainFrame ? record.dragTypes : [],
     region: record && mainFrame ? record.region : null,
-    corners: record && mainFrame ? record.corners : null,
   }
-  // A new page, which doesn't clip itself until it says so
-  if (!record || !mainFrame || !record.clipsCorners) return
-  record.clipsCorners = false
-  const entry = windows.get(record.window)
-  if (entry) roundCorners(entry)
 })
 
 // Clipped views (`clip`): Electron gives views no shape, so a page draws only its region and
@@ -399,7 +391,7 @@ function viewBeneath(record, point) {
   const entry = windows.get(record.window)
   const host = entry && (ownerOf(entry) || entry)
   if (!host) return null
-  const children = host.win.contentView.children
+  const children = host.pages.children
   for (let i = children.indexOf(record.view) - 1; i >= 0; i--) {
     const below = [...views.values()].find(other => other.view === children[i])
     if (!below || below.visible === false || below.contents.isDestroyed()) continue
@@ -598,6 +590,7 @@ function sessionFor(options) {
 
 function layout(entry) {
   if (entry.overlay) return placeOverlay(entry)
+  placeShape(entry)
   const [width, height] = entry.win.getContentSize()
   for (const id of entry.views) {
     const record = views.get(id)
@@ -605,58 +598,34 @@ function layout(entry) {
     if (record.fullscreen) record.view.setBounds({ x: 0, y: 0, width, height })
     else if (record.fill) record.view.setBounds({ x: 0, y: 0, width, height })
   }
-  roundCorners(entry)
 }
 
 // What Electron rounds a frameless window and its shadow by
 const WINDOW_RADIUS = 8
 
-// Electron rounds the window, but its views are drawn over that, so a view's corners that are
-// the window's are rounded too. Electron rounds a view's corners only all alike, so where only
-// some are the window's, its page clips itself to them (see preload.js). A page that can't, as
-// it scrolls, has all of them rounded, and what's beneath shows in those inside the window
-function roundCorners(entry) {
-  if (entry.overlay || entry.win.isDestroyed()) return
-  const rounded = entry.rounded && !entry.win.isMaximized() && !entry.win.isFullScreen()
-  const [width, height] = entry.win.getContentSize()
-  for (const id of entry.views) {
-    const record = views.get(id)
-    if (!record || record.contents.isDestroyed()) continue
-    const { x, y, width: w, height: h } = record.view.getBounds()
-    const [left, top, right, bottom] = [x <= 0, y <= 0, x + w >= width, y + h >= height]
-    const corners = [top && left, top && right, bottom && right, bottom && left].map(corner => rounded && corner ? WINDOW_RADIUS : 0)
-    const some = record.radius === undefined && corners.some(radius => radius !== corners[0]) ? corners : null
-    if (String(some) !== String(record.corners || null)) {
-      record.corners = some
-      record.contents.send('tauri:corners', some)
-    }
-    const clips = !!some && record.clipsCorners
-    setRadius(record, record.radius ?? (clips ? 0 : Math.max(...corners)))
-    paintBackground(record)
-  }
+// Electron rounds the window, but the pages in it are drawn over that, so they're in a view of
+// the window's shape, which clips them
+function shapeWindow(entry) {
+  if (!entry.rounded) return
+  entry.shape = new View()
+  entry.pages = new View()
+  // It clips what's in it only with a layer of its own, which a blur gives it, even of nothing
+  entry.shape.setBackgroundBlur(0)
+  entry.shape.setBorderRadius(WINDOW_RADIUS)
+  entry.shape.addChildView(entry.pages)
+  entry.win.contentView.addChildView(entry.shape)
+  placeShape(entry)
 }
 
-function setRadius(record, radius) {
-  if (record.drawnRadius === radius) return
-  record.drawnRadius = radius
-  record.view.setBorderRadius(radius)
+// Past the window's edges where its corners are square, as a view with a layer and no radius
+// shows nothing
+function placeShape({ win, shape, pages }) {
+  if (!shape || win.isDestroyed()) return
+  const [width, height] = win.getContentSize()
+  const past = win.isMaximized() || win.isFullScreen() ? WINDOW_RADIUS : 0
+  shape.setBounds({ x: -past, y: -past, width: width + past * 2, height: height + past * 2 })
+  pages.setBounds({ x: past, y: past, width, height })
 }
-
-// None under a page that clips itself, for what's beneath to show
-function paintBackground(record) {
-  const background = record.region || (record.corners && record.clipsCorners) ? '#00000000' : record.background
-  if (record.drawnBackground === background) return
-  record.drawnBackground = background
-  record.view.setBackgroundColor(background)
-}
-
-ipcMain.on('tauri:corners', (event, clips) => {
-  const record = views.get(viewOfContents.get(event.sender.id))
-  if (!record) return
-  record.clipsCorners = clips
-  const entry = windows.get(record.window)
-  if (entry) roundCorners(entry)
-})
 
 // Window commands
 
@@ -689,8 +658,9 @@ function createWindow(message, body) {
     icon: body && body.length ? nativeImage.createFromBitmap(body, { width: options.iconWidth, height: options.iconHeight }) : undefined,
   })
   const id = message.id
-  const entry = { id, win, views: [], closing: false, overlay: null, shadow: options.shadow !== false && !options.decorations, rounded: options.shadow !== false && !options.decorations && !options.transparent }
+  const entry = { id, win, pages: win.contentView, views: [], closing: false, overlay: null, shadow: options.shadow !== false && !options.decorations, rounded: options.shadow !== false && !options.decorations && !options.transparent }
   windows.set(id, entry)
+  shapeWindow(entry)
   const state = () => windowState(id)
   for (const name of ['resize', 'move', 'maximize', 'unmaximize', 'minimize', 'restore', 'enter-full-screen', 'leave-full-screen', 'show', 'hide']) {
     win.on(name, state)
@@ -700,7 +670,7 @@ function createWindow(message, body) {
     for (const other of windows.values()) if (other.overlay && other.overlay.owner === id) placeOverlay(other)
   })
   for (const name of ['maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen']) {
-    win.on(name, () => roundCorners(entry))
+    win.on(name, () => placeShape(entry))
   }
   win.on('focus', () => { state(); send({ op: 'window-event', id, event: 'focused', value: true }) })
   win.on('blur', () => { state(); send({ op: 'window-event', id, event: 'focused', value: false }) })
@@ -826,7 +796,7 @@ function createView(message) {
   views.set(message.id, record)
   viewOfContents.set(contents.id, message.id)
   record.background = options.backgroundColor ? color(options.backgroundColor) : options.transparent ? '#00000000' : '#ffffffff'
-  paintBackground(record)
+  view.setBackgroundColor(record.background)
   if (options.userAgent) contents.setUserAgent(options.userAgent)
   if (!options.zoomHotkeys) contents.setVisualZoomLevelLimits(1, 1).catch(() => {})
   setZoom(record, record.zoom)
@@ -834,12 +804,12 @@ function createView(message) {
   watchCursor(record)
   entry.views.push(message.id)
   const host = ownerOf(entry) || entry
-  host.win.contentView.addChildView(view)
+  host.pages.addChildView(view)
   if (entry.overlay) frameOverlayView(entry, record)
   if (entry.overlay) placeOverlay(entry)
   else {
     if (options.bounds) view.setBounds(roundBounds(options.bounds))
-    layout(entry)
+    else layout(entry)
     raiseOverlays(message.window)
   }
   if (options.url) load(contents, options.url)
@@ -919,8 +889,8 @@ function watchContents(record) {
     record.fullscreen = true
     record.leaveFullscreen = !entry.win.isFullScreen()
     entry.win.setFullScreen(true)
-    entry.win.contentView.removeChildView(record.view)
-    entry.win.contentView.addChildView(record.view)
+    entry.pages.removeChildView(record.view)
+    entry.pages.addChildView(record.view)
     layout(entry)
   })
   contents.on('leave-html-full-screen', () => {
@@ -1009,7 +979,7 @@ function destroyView(id) {
   if (entry) {
     entry.views = entry.views.filter(other => other !== id)
     const host = ownerOf(entry) || entry
-    if (!host.win.isDestroyed()) host.win.contentView.removeChildView(record.view)
+    if (!host.win.isDestroyed()) host.pages.removeChildView(record.view)
   }
   if (!record.contents.isDestroyed()) record.contents.close()
 }
@@ -1025,15 +995,15 @@ function reparentView(id, windowId) {
   if (from) {
     from.views = from.views.filter(other => other !== id)
     const host = ownerOf(from) || from
-    if (!host.win.isDestroyed()) host.win.contentView.removeChildView(record.view)
+    if (!host.win.isDestroyed()) host.pages.removeChildView(record.view)
   }
   record.window = windowId
   target.views.push(id)
   const host = ownerOf(target) || target
-  host.win.contentView.addChildView(record.view)
+  host.pages.addChildView(record.view)
   if (target.overlay) placeOverlay(target)
   else {
-    layout(target)
+    if (record.fill) layout(target)
     raiseOverlays(windowId)
   }
 }
@@ -1044,20 +1014,17 @@ const viewCalls = {
     record.bounds = bounds
     const entry = windows.get(record.window)
     if (entry && entry.overlay) placeOverlay(entry)
-    else if (!record.fullscreen) {
-      record.view.setBounds(roundBounds(bounds))
-      if (entry) roundCorners(entry)
-    }
+    else if (!record.fullscreen) record.view.setBounds(roundBounds(bounds))
   },
   setVisible: (record, value) => { record.visible = value; record.view.setVisible(value) },
   clip: (record, region) => {
     record.region = region || null
-    paintBackground(record)
+    record.view.setBackgroundColor(region ? '#00000000' : record.background)
     record.contents.send('tauri:clip', record.region)
   },
   setBackgroundColor: (record, value) => {
     record.background = color(value) || '#00000000'
-    paintBackground(record)
+    if (!record.region) record.view.setBackgroundColor(record.background)
   },
   setZoom,
   setAutoResize: (record, value) => { record.fill = value && !record.bounds },
@@ -1071,10 +1038,7 @@ const viewCalls = {
   closeDevTools: record => record.contents.closeDevTools(),
   executeJavaScript: (record, script) => record.contents.executeJavaScript(script, true).catch(() => {}),
   setKeyEvents: (record, value) => { record.keys = value },
-  setBorderRadius: (record, value) => {
-    record.radius = Math.round(value)
-    setRadius(record, record.radius)
-  },
+  setBorderRadius: (record, value) => record.view.setBorderRadius(Math.round(value)),
 }
 
 function devtools(record) {
