@@ -7,8 +7,8 @@ license = "Apache-2.0 OR MIT"
 publish = false
 
 [dependencies]
-tauri-runtime = "=3.0.0-alpha.5"
-tauri-utils = "~3.0.0-alpha.4"
+tauri-runtime = "=3.0.0-alpha.6"
+tauri-utils = "~3.0.0-alpha.5"
 http = "1"
 url = "2"
 cookie = "0.18"

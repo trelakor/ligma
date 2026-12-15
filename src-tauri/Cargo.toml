@@ -7,13 +7,13 @@ license = "MIT"
 publish = false
 
 [build-dependencies]
-tauri-build = { version = "=3.0.0-alpha.4", features = [] }
+tauri-build = { version = "=3.0.0-alpha.5", features = [] }
 
 [dependencies]
 # Tauri 3 runs each platform on the engine picked in main.rs: Chromium
 # (Electron) on Linux, which has no system Chromium webview, and the system
 # webview on macOS and Windows
-tauri = { version = "=3.0.0-alpha.6", features = ["unstable", "image-png"] }
+tauri = { version = "=3.0.0-alpha.7", features = ["unstable", "image-png"] }
 serde = { version = "1", features = ["derive"] }
 # preserve_order keeps the order of keys in AI tools' MCP settings that
 # src/mcp_clients.rs edits
@@ -66,7 +66,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 
 # The system webview on macOS and Windows
 [target.'cfg(not(target_os = "linux"))'.dependencies]
-tauri-runtime-wry = { version = "=3.0.0-alpha.6", features = ["unstable", "common-controls-v6"] }
+tauri-runtime-wry = { version = "=3.0.0-alpha.7", features = ["unstable", "common-controls-v6"] }
 
 # Same versions Tauri's WebView2 backend uses, for the memory APIs and tab
 # shortcuts in src/webview2.rs
