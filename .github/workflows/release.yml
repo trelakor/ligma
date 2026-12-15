@@ -57,8 +57,7 @@ jobs:
           - platform: windows-latest
             args: ""
             rust-targets: ""
-          # The oldest Ubuntu with the GTK 4.14 Tauri's CEF runtime needs, so
-          # the packages run on the oldest glibc they can
+          # Built on an older Ubuntu, so the packages run on older glibc
           - platform: ubuntu-24.04
             args: --bundles appimage,deb,rpm
             rust-targets: ""
@@ -71,11 +70,11 @@ jobs:
           node-version: lts/*
           cache: npm
 
-      # GTK 4 for Tauri's CEF runtime, and patchelf for the AppImage
+      # D-Bus and OpenSSL for Ligma, and patchelf for the AppImage
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-4-dev libssl-dev patchelf
+          sudo apt-get install -y pkg-config libdbus-1-dev libssl-dev patchelf
 
       - uses: dtolnay/rust-toolchain@stable
         with:

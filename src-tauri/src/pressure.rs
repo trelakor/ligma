@@ -1,7 +1,8 @@
 //! System memory pressure (macOS and Linux)
 //!
-//! WKWebView and CEF have no API to trim a page like WebView2 does, and
-//! freezing one (see `wkwebview` and `cef::try_suspend`) keeps its memory.
+//! WKWebView and Chromium on Linux have no API to trim a page like WebView2
+//! does, and freezing one (see `wkwebview` and `electron::try_suspend`)
+//! keeps its memory.
 //! The one thing that frees a hidden Figma file's memory is closing its
 //! webview. So while the system is short of memory, tabs go to sleep sooner
 //! (see `tabs::rest_after`)

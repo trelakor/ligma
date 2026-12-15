@@ -288,7 +288,7 @@ mod platform {
 mod platform {
     use std::path::{Path, PathBuf};
 
-    /// The window in front, from the X server (see xlib.rs)
+    /// The window in front, from the X server (see x11.rs)
     pub(super) fn front(_: &tauri::AppHandle) -> Option<super::Front> {
         let pid = crate::x11::front_pid()?;
         Some(super::Front { pid, exe: exe_path(pid), game: started_by_steam(pid) })

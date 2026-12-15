@@ -14,7 +14,7 @@ Also on Linux: [AppImage, .deb and .rpm](../../releases/latest)
 
 ## Why Ligma
 
-Ligma is for people who use Figma all day and want a desktop app that's lighter than the official one. It's built with [Tauri 3](https://tauri.app) and opens `figma.com` in the system webview (WebView2 on Windows, WKWebView on macOS) instead of bundling a browser engine, so it stays small. Linux has no system Chromium webview, so there Ligma brings Chromium along through CEF.
+Ligma is for people who use Figma all day and want a desktop app that's lighter than the official one. It's built with [Tauri 3](https://tauri.app) and opens `figma.com` in the system webview (WebView2 on Windows, WKWebView on macOS) instead of bundling a browser engine, so it stays small. Linux has no system Chromium webview, so there Ligma brings Chromium along through Electron.
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/compare-dark.png"><img src="assets/readme/compare-light.png" width="880" alt="Ligma or Figma desktop. Installed size on macOS: Ligma 16 MB, Figma desktop 305 MB. Memory use: Ligma less, cuts clutter, Figma desktop more, piles on. Browser engine: system webview, or bundled Chromium. Color themes: 9 in light and dark, or light and dark. AI image tools: free and on your device, or paid plans only. Split view: Ligma shares one set of panels between both files for more canvas, Figma desktop opens two paneled windows, each with its own panels. Layer previews: Ligma in every mode, Figma desktop in Draw mode only. Plugins in the left sidebar, Discord Rich Presence and open source (MIT): Ligma yes, Figma desktop no"></picture>
 
@@ -93,7 +93,7 @@ To report a problem, use **Report…** in Settings (or **Help > Report a Problem
 
 ## Build from source
 
-Needs [Rust](https://rustup.rs) (stable) and Node.js, and on Linux GTK 4's development packages (see [Development](docs/DEVELOPMENT.md)).
+Needs [Rust](https://rustup.rs) (stable) and Node.js, and on Linux D-Bus's and OpenSSL's development packages (see [Development](docs/DEVELOPMENT.md)).
 
 ```sh
 npm install

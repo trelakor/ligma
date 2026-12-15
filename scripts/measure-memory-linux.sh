@@ -2,7 +2,7 @@
 # Memory use of Ligma (or another app) and the processes it started, on
 # Linux. The Linux twin of measure-memory.sh and measure-memory.ps1
 #
-# Chromium (CEF, Ligma's engine on Linux) runs pages in renderer processes,
+# Chromium (Electron, Ligma's engine on Linux) runs pages in renderer processes,
 # plus a GPU and a network process, all started by the app. Sizes are
 # proportional set size (PSS) from /proc/<pid>/smaps_rollup: shared pages
 # are split between the processes sharing them, so the total adds up

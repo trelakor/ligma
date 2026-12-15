@@ -150,10 +150,11 @@ Figma pages have no access to Tauri IPC. Only the local tab bar has permissions 
 
 ## Linux
 
-Ligma runs on Linux on x86_64, from an AppImage or a .deb or .rpm package, in Chromium, through CEF and Tauri's CEF runtime. Linux has no system Chromium webview, as Windows has WebView2, so Ligma brings its own (see `engine` in `src-tauri/src/main.rs` and `src-tauri/src/cef.rs`). The .deb and .rpm need GTK 4.14 or later (Ubuntu 24.04, Debian 13, Fedora 40 and later); the AppImage carries its own.
+Ligma runs on Linux on x86_64, from an AppImage or a .deb or .rpm package, in Chromium, through Electron. Linux has no system Chromium webview, as Windows has WebView2, so Ligma brings its own (see `engine` in `src-tauri/src/main.rs` and `src-tauri/src/electron.rs`). Ligma's Rust drives Electron's windows and pages as a Tauri runtime of its own (`src-tauri/runtime-electron/`).
 
-- **Wayland:** Ligma runs through XWayland, as CEF draws its pages in X windows.
-- **The window** has no frame of its own, as on Windows. Its tab bar moves it, its edges resize it and a double-click on the tab bar maximizes it, all through the window manager, so it snaps and tiles like any other window. Tauri's CEF runtime does this for Tauri's drag regions, with the fixes Ligma vendors (`src-tauri/vendor/tauri-runtime-cef`).
+- **Wayland:** Ligma runs natively on Wayland, and on X11.
+- **The window** has no frame of its own, as on Windows. Its tab bar moves it, its edges resize it and a double-click on the tab bar maximizes it, all through the desktop, so it snaps and tiles like any other window.
+- **Menus and popups** (the tab menu, tab previews, the emoji picker and New Tab) are drawn inside their window, as Wayland lets only the desktop place windows.
 - **Shortcuts:** as on Windows, `Ctrl+T` opens a tab, `Ctrl+W` closes one (or Settings, when it has focus), and `Ctrl+Tab` and `Ctrl+Shift+Tab` switch tabs, on any keyboard layout.
 - **Downloads** ask where to save through your desktop's file chooser (the XDG portal).
 - **Notifications** show through your desktop's notification server, and a click opens the file.

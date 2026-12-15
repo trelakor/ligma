@@ -16,7 +16,50 @@ fn main() {
         println!("cargo:rustc-link-lib=delayimp");
         copy_msvc_runtime(&arch);
     }
+    if os == "linux" {
+        copy_electron();
+    }
     tauri_build::build()
+}
+
+// Ligma's windows on Linux are Electron's (src/electron.rs), the version
+// package.json pins, which npm installs. It's copied here and installed with
+// Ligma's resources (tauri.linux.conf.json). Its default app stays: that's
+// what loads the app Ligma starts it with
+fn copy_electron() {
+    use std::path::{Path, PathBuf};
+    let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    // Or another Electron of the same version, for packagers building
+    // without npm
+    println!("cargo:rerun-if-env-changed=LIGMA_ELECTRON_DIST");
+    let src = std::env::var_os("LIGMA_ELECTRON_DIST")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| manifest.join("../node_modules/electron/dist"));
+    let dest = manifest.join("gen/electron");
+    println!("cargo:rerun-if-changed={}", src.join("version").display());
+    let version = |dir: &Path| std::fs::read_to_string(dir.join("version")).ok();
+    let Some(wanted) = version(&src) else {
+        panic!("Electron not found in {}, run npm install", src.display())
+    };
+    if version(&dest).as_ref() == Some(&wanted) {
+        return;
+    }
+    let _ = std::fs::remove_dir_all(&dest);
+    copy_dir(&src, &dest).unwrap_or_else(|e| panic!("copying Electron: {e}"));
+}
+
+fn copy_dir(src: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dest)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let to = dest.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &to)?;
+        } else {
+            std::fs::copy(entry.path(), &to)?;
+        }
+    }
+    Ok(())
 }
 
 // ONNX Runtime's C++ needs the MSVC C++ runtime DLLs, which a fresh Windows

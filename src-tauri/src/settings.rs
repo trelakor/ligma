@@ -351,8 +351,7 @@ pub fn open_window_at(app: &AppHandle, section: Option<&str>) -> tauri::Result<(
     }
     #[cfg(target_os = "linux")]
     {
-        use tauri_runtime_cef::WebviewWindowBuilderCefExt;
-        builder = builder.on_pre_key_event(crate::cef::tab_shortcuts(app)).browser_runtime_style(crate::cef::STYLE);
+        crate::electron::add_tab_shortcuts(builder.runtime_specific_attributes_mut(), app);
         // GTK draws the frame: the desktop's shadow and rounded corners
         builder = builder.shadow(true);
     }

@@ -21,7 +21,9 @@
 //!
 //! Clipping takes a window region on Windows, which clips clicks too. On
 //! macOS it takes a layer mask, with `hitTest:` patched to match (see
-//! wkwebview.rs)
+//! wkwebview.rs). On Linux the page is masked, and passes the pointer
+//! outside its region on to the page beneath (see `clip` in
+//! runtime-electron)
 //!
 //! Which tabs are split lives with the tabs (see tabs.rs). A tab dragged
 //! over either half of a window's canvas splits it with the tab there;
@@ -491,7 +493,7 @@ fn clip(id: u32, webview: &Webview, region: Option<Region>) {
     #[cfg(target_os = "macos")]
     crate::wkwebview::clip(webview, region.map(|region| region.rects()));
     #[cfg(target_os = "linux")]
-    crate::cef::clip(webview, region);
+    crate::electron::clip(webview, region);
 }
 
 /// Halves tab webviews were last placed in, by tab, without uniform
@@ -651,7 +653,7 @@ pub fn canvas_on_screen(app: &AppHandle, window: &Window, active: u32) -> Option
 }
 
 /// The window marking where a dragged tab would go in a split
-const HINT: &str = "split-hint";
+pub const HINT: &str = "split-hint";
 
 /// Marks `rect`, in screen pixels, over `owner`, as where a dragged tab
 /// would go
@@ -675,6 +677,9 @@ pub fn show_hint(app: &AppHandle, owner: &Window, rect: Rect) {
             {
                 builder = builder.transparent(true);
             }
+            // Over the page it marks, it takes the dragged tab from it
+            #[cfg(target_os = "linux")]
+            crate::electron::add_tab_drops(builder.runtime_specific_attributes_mut(), app, HINT);
             #[cfg(target_os = "macos")]
             {
                 let brand = crate::tabs::theme(app).and_then(|theme| crate::settings::theme_color(&theme, "brand"));
@@ -740,7 +745,7 @@ pub fn watch(app: AppHandle) {
     let mut was_down = false;
     for tick in 0u64.. {
         std::thread::sleep(std::time::Duration::from_millis(16));
-        let down = crate::tabs::mouse_down();
+        let down = crate::tabs::mouse_down(&app);
         if !down && !was_down && tick % 6 != 0 {
             continue;
         }
@@ -801,7 +806,7 @@ fn carry(app: &AppHandle, from: u32) {
     let mut last = None;
     // In the target's half, or else the source's
     let mut there = true;
-    while crate::tabs::mouse_down() {
+    while crate::tabs::mouse_down(app) {
         let (Ok(at), Ok(origin), Ok(factor)) = (app.cursor_position(), window.inner_position(), window.scale_factor()) else {
             break;
         };

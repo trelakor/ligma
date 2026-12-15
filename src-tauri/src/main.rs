@@ -13,6 +13,8 @@ mod desktop_entry;
 mod discord_ipc;
 mod downloads;
 mod effects;
+#[cfg(target_os = "linux")]
+mod electron;
 mod emoji_picker;
 #[cfg(windows)]
 mod figma_scheme;
@@ -56,7 +58,6 @@ mod view_state;
 #[cfg(windows)]
 mod webview2;
 #[cfg(target_os = "linux")]
-mod cef;
 #[cfg(target_os = "macos")]
 mod web_auth;
 mod whats_new;
@@ -221,17 +222,11 @@ fn shut_down(app: &tauri::AppHandle) {
 }
 
 /// The engine Ligma's webviews run on: the system webview on macOS
-/// (WKWebView) and Windows (WebView2), and Chromium through CEF on Linux,
-/// which has no system Chromium webview to borrow. CEF runs under X11
-/// (XWayland on Wayland), as it embeds webviews as X windows
-///
-/// A second Ligma on Linux stops in Chromium, which finds its profile in
-/// use, before `tauri_plugin_single_instance` could run. Chromium hands its
-/// command line to the running Ligma instead, where the links with these
-/// schemes arrive as `RunEvent::Opened` (see `main`)
+/// (WKWebView) and Windows (WebView2), and Chromium through Electron on
+/// Linux, which has no system Chromium webview to borrow (see electron.rs)
 #[cfg(target_os = "linux")]
-fn engine() -> tauri_runtime_cef::Cef {
-    tauri_runtime_cef::Cef::default().deep_link_schemes(["figma".to_owned(), presence::launch_scheme()])
+fn engine() -> tauri_runtime_electron::Electron {
+    electron::engine()
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -239,12 +234,7 @@ fn engine() -> tauri_runtime_wry::Wry {
     tauri_runtime_wry::Wry::default()
 }
 
-#[cfg_attr(target_os = "linux", tauri_runtime_cef::cef_entry_point)]
 fn main() {
-    // The name GTK gives Ligma's windows (`WM_CLASS`), which the taskbar
-    // matches to Ligma's desktop entry (see desktop_entry.rs)
-    #[cfg(target_os = "linux")]
-    glib::set_prgname(Some("ligma"));
     let builder = tauri::Builder::default().runtime(engine());
     #[cfg(target_os = "macos")]
     let builder = builder.menu(build_menu);
@@ -314,6 +304,9 @@ fn main() {
             tabs::tab_menu,
             tabs::move_tab_to,
             tabs::tear_off_tab,
+            tabs::drag_tab_started,
+            tabs::drop_tab_on_bar,
+            tabs::drag_tab_ended,
             tabs::set_split_ratio,
             tabs::window_control,
             tabs::update_now,

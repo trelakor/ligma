@@ -37,11 +37,6 @@ use crate::discord_ipc::Ipc;
 /// Application ID from the Discord Developer Portal. Empty: presence off
 const CLIENT_ID: &str = "1563151879788167309";
 
-/// The scheme Discord starts Ligma with for someone joining a file
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn launch_scheme() -> String {
-    format!("discord-{CLIENT_ID}")
-}
 const LOGO_URL: &str = "https://raw.githubusercontent.com/trelakor/ligma/main/assets/discord-logo.png";
 /// The other app icons (Settings > App Icon) as the large image instead of
 /// the logo, `<id>.png` here, rendered by `npm run discord-icons`

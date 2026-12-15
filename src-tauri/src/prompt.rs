@@ -129,11 +129,6 @@ fn build(app: &AppHandle, label: &str) -> tauri::Result<()> {
         #[cfg(not(any(windows, target_os = "macos")))]
         let _ = main;
     }
-    #[cfg(target_os = "linux")]
-    {
-        use tauri_runtime_cef::WebviewWindowBuilderCefExt;
-        builder = builder.browser_runtime_style(crate::cef::STYLE);
-    }
     let window = builder.build()?;
     #[cfg(windows)]
     {

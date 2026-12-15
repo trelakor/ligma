@@ -124,6 +124,15 @@
   .dragging .tab.dragged { transition: none; z-index: 1; }
   /* Where a tab dragged in from another window would go */
   .tab.ghost { opacity: 0.6; }
+  .tab.dragged-out { display: none; }
+  /* Chromium gives no drag and drop events over a window's drag areas, so
+     while a tab is dragged the bar takes drops all along */
+  .tab-dragging [data-tauri-drag-region],
+  .tab-dragging [data-tauri-drag-region] * { app-region: no-drag !important; }
+  /* Chromium drops nothing when what's under the pointer changes after it
+     last moved, as it does when the ghost moves there, so drops go to the
+     bar alone */
+  .tab-dragging #bar * { pointer-events: none; }
   /* Pinned tabs show only their icon, like Home */
   .tab.pinned { flex: none; width: 38px; min-width: 38px; padding: 0; justify-content: center; }
   /* A downloaded update: Figma's primary button, after the traffic lights
@@ -354,7 +363,7 @@
   const DETACH = 24;
   let drag = null;
   let deferred = null;
-  const groupNodes = (pinned) => [...bar.querySelectorAll(pinned ? ".tab.pinned:not(.ghost)" : ".tab:not(.pinned):not(.ghost)")];
+  const groupNodes = (pinned) => [...bar.querySelectorAll(pinned ? ".tab.pinned:not(.ghost):not(.dragged-out)" : ".tab:not(.pinned):not(.ghost):not(.dragged-out)")];
 
   // Before the press selects it, whether the tab was the active one, and
   // whether the press is on its icon, which then opens its emoji picker
@@ -363,7 +372,72 @@
     const wasActive = e.currentTarget.classList.contains("active");
     const onIcon = wasActive && !!e.target.closest(".icon.picks");
     drag = { id: tab.id, pinned: tab.pinned, wasActive, onIcon, startX: e.clientX, startY: e.clientY, moving: false };
+    // The bar isn't drawn again until the press ends (`window.render`), so
+    // the tab pressed can still be dragged: the press shows as selecting
+    if (dropsTabs()) {
+      bar.querySelectorAll(".tab.active, #home.active").forEach((node) => node.classList.remove("active"));
+      e.currentTarget.classList.add("active");
+    }
   };
+
+  // On Linux tabs move by drag and drop, as Wayland tells no app where its
+  // windows are, nor lets it move them. Let go on a tab bar, the tab moves
+  // there, among its group where the ghost shows; on a window's canvas, it
+  // splits it or goes into a window of its own, and so it does let go
+  // outside Ligma (see `drag_tab_started` in tabs.rs)
+  const TAB_TYPE = "application/x-ligma-tab";
+  const dropsTabs = () => shown?.platform === "linux";
+  // The tab dragged from this bar, and the tab dragged from any, as Rust
+  // tells every bar ({ title, kind, pinned })
+  let draggedOut = null;
+  let dragging = null;
+  window.tabDragging = (tab) => {
+    dragging = tab;
+    document.body.classList.toggle("tab-dragging", !!tab);
+    if (!tab) window.dragOver(null);
+  };
+  const flushRender = () => {
+    if (!deferred || drag?.moving || draggedOut) return;
+    const state = deferred;
+    deferred = null;
+    renderBar(state);
+  };
+  const startDrag = (e, tab, node) => {
+    const press = drag;
+    drag = null;
+    if (!dropsTabs()) return e.preventDefault();
+    e.dataTransfer.setData(TAB_TYPE, String(tab.id));
+    e.dataTransfer.effectAllowed = "move";
+    draggedOut = tab.id;
+    document.body.classList.add("tab-dragging");
+    hidePreview();
+    invoke("drag_tab_started", { id: tab.id, wasActive: press?.wasActive ?? true });
+    // Once the drag has its image, the ghost alone shows where it goes
+    requestAnimationFrame(() => node.classList.add("dragged-out"));
+  };
+  const endDrag = (e, tab, node) => {
+    draggedOut = null;
+    node.classList.remove("dragged-out");
+    invoke("drag_tab_ended", { id: tab.id, dropped: e.dataTransfer.dropEffect !== "none" });
+    flushRender();
+  };
+  bar.addEventListener("dragover", (e) => {
+    if (!dragging || !e.dataTransfer.types.includes(TAB_TYPE)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "move";
+    window.dragOver(e.clientX, dragging);
+  });
+  bar.addEventListener("dragleave", (e) => {
+    if (!bar.contains(e.relatedTarget)) window.dragOver(null);
+  });
+  bar.addEventListener("drop", (e) => {
+    if (!e.dataTransfer.types.includes(TAB_TYPE)) return;
+    e.preventDefault();
+    const id = Number(e.dataTransfer.getData(TAB_TYPE));
+    const index = window.dropIndex(e.clientX, dragging?.pinned ?? false);
+    window.dragOver(null);
+    invoke("drop_tab_on_bar", { id, index });
+  });
 
   // Where a tab let go of at `x` in this bar goes among its group, for a
   // tab dragged in from another window
@@ -425,7 +499,7 @@
   addEventListener("blur", hidePreview);
 
   bar.addEventListener("pointermove", (e) => {
-    if (!drag) return;
+    if (!drag || dropsTabs()) return;
     // Released outside the bar before the drag began
     if (!(e.buttons & 1) && !drag.moving) {
       drag = null;
@@ -487,6 +561,8 @@
     const done = drag;
     drag = null;
     if (e.type === "pointerup" && done?.onIcon && !done.moving) window.openEmojiPicker(done.id);
+    // A drag that starts cancels the press first, and draws the bar itself
+    if (dropsTabs()) return e.type === "pointerup" ? flushRender() : setTimeout(flushRender);
     if (!done?.moving) return;
     bar.classList.remove("dragging");
     // The tab stays where it was dropped until the reply renders it there
@@ -528,7 +604,7 @@
   };
 
   window.render = (state) => {
-    if (drag?.moving) deferred = state;
+    if (drag?.moving || draggedOut || (drag && dropsTabs())) deferred = state;
     else renderBar(state);
   };
 
@@ -602,6 +678,11 @@
       node.addEventListener("auxclick", (e) => e.button === 1 && invoke("close_tab", { id: tab.id }));
       close.addEventListener("click", () => invoke("close_tab", { id: tab.id }));
       node.addEventListener("contextmenu", () => invoke("tab_menu", { id: tab.id }));
+      if (platform === "linux") {
+        node.draggable = true;
+        node.addEventListener("dragstart", (e) => startDrag(e, tab, node));
+        node.addEventListener("dragend", (e) => endDrag(e, tab, node));
+      }
       bar.append(node);
     });
 

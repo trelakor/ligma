@@ -3,8 +3,8 @@
 ## Requirements
 
 - [Rust](https://rustup.rs) (stable)
-- Node.js (only for the Tauri CLI)
-- On Linux, GTK 4.14 or later and OpenSSL's development packages. On Fedora: `sudo dnf install gtk4-devel openssl-devel`. On Ubuntu 24.04 and later: `sudo apt install libgtk-4-dev libssl-dev`. The first build downloads CEF, Chromium for Ligma's webviews
+- Node.js, for the Tauri CLI and, on Linux, Electron, which `npm install` downloads
+- On Linux, D-Bus's and OpenSSL's development packages. On Fedora: `sudo dnf install dbus-devel openssl-devel`. On Ubuntu: `sudo apt install libdbus-1-dev libssl-dev pkg-config`
 
 ## Build and run
 
@@ -14,7 +14,7 @@ npm run dev     # debug build, opens the app
 npm run build   # release bundle in src-tauri/target/release/bundle/
 ```
 
-On Linux, `npm run build -- --bundles appimage,deb,rpm` builds the Linux packages, as `tauri.conf.json` lists only the macOS and Windows ones, the same as the release workflow. Without the update signing key, add `--config '{"bundle":{"createUpdaterArtifacts":false}}'`. On Wayland Ligma runs through XWayland, as CEF draws its pages in X windows (see `engine` in `src-tauri/src/main.rs`)
+On Linux, `npm run build -- --bundles appimage,deb,rpm` builds the Linux packages, as `tauri.conf.json` lists only the macOS and Windows ones, the same as the release workflow. Without the update signing key, add `--config '{"bundle":{"createUpdaterArtifacts":false}}'`. Ligma's windows on Linux are Electron's, the version `package.json` pins, which the build copies into Ligma's resources (`copy_electron` in `src-tauri/build.rs`). `LIGMA_ELECTRON_DIST` builds with another copy of the same version, and `TAURI_ELECTRON_PATH` runs Ligma with another Electron
 
 The macOS icon is `assets/Ligma.icon`, an Icon Composer document, so it follows macOS 26's dark, tinted and clear icon styles. Edit it in Icon Composer (Xcode 26 or later, in Xcode > Open Developer Tool). The Windows icon is `assets/icon-windows.png`. Regenerate the icons after editing either, on macOS with Xcode 26 or later:
 
