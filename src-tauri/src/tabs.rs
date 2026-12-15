@@ -1369,7 +1369,7 @@ fn show_snapshot(app: &AppHandle, window: &str, snapshot: Option<&str>) {
 /// shows a snapshot. Kept off the area under the bar otherwise: tab webviews
 /// lie on top of it there, and WebKit would never see the mouse leave the
 /// bar, leaving the last hovered tab highlighted. On Linux it always takes
-/// the whole window, as the tab over it has the window's rounded corners at
+/// the whole window, as a page over it that scrolls has rounded corners at
 /// its top too, where the bar's page shows in the active tab's color
 fn fit_tab_bar(app: &AppHandle, label: &str) {
     let (Some(window), Some(bar)) = (app.get_window(label), app.get_webview(label)) else {

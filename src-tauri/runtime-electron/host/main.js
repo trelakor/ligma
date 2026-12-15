@@ -212,8 +212,7 @@ const OVERLAY_EDGE = `html::after {
 
 function frameOverlayView(entry, record) {
   const framed = !!(entry.overlay && entry.shadow)
-  record.corners = framed ? OVERLAY_RADIUS : 0
-  record.view.setBorderRadius(record.corners)
+  setRadius(record, framed ? OVERLAY_RADIUS : 0)
   if (record.edge) {
     record.contents.removeInsertedCSS(record.edge).catch(() => {})
     record.edge = null
@@ -310,7 +309,9 @@ const overlayCalls = {
   setBackgroundColor: (entry, value) => {
     for (const id of entry.views) {
       const record = views.get(id)
-      if (record) record.view.setBackgroundColor(color(value) || '#00000000')
+      if (!record) continue
+      record.background = color(value) || '#00000000'
+      paintBackground(record)
     }
   },
   setTitle: (entry, title) => entry.win.setTitle(title),
@@ -369,7 +370,13 @@ ipcMain.on('tauri:scripts', (event, mainFrame) => {
     scripts: record ? record.scripts.filter(script => mainFrame || !script.mainFrameOnly).map(script => script.script) : [],
     dragTypes: record && mainFrame ? record.dragTypes : [],
     region: record && mainFrame ? record.region : null,
+    corners: record && mainFrame ? record.corners : null,
   }
+  // A new page, which doesn't clip itself until it says so
+  if (!record || !mainFrame || !record.clipsCorners) return
+  record.clipsCorners = false
+  const entry = windows.get(record.window)
+  if (entry) roundCorners(entry)
 })
 
 // Clipped views (`clip`): Electron gives views no shape, so a page draws only its region and
@@ -604,24 +611,52 @@ function layout(entry) {
 // What Electron rounds a frameless window and its shadow by
 const WINDOW_RADIUS = 8
 
-// Electron rounds the window, but its views are drawn over that, so those in its corners are
-// rounded too. A view's corners only round all alike: where one meets another inside the window,
-// what's beneath shows in them
+// Electron rounds the window, but its views are drawn over that, so a view's corners that are
+// the window's are rounded too. Electron rounds a view's corners only all alike, so where only
+// some are the window's, its page clips itself to them (see preload.js). A page that can't, as
+// it scrolls, has all of them rounded, and what's beneath shows in those inside the window
 function roundCorners(entry) {
   if (entry.overlay || entry.win.isDestroyed()) return
   const rounded = entry.rounded && !entry.win.isMaximized() && !entry.win.isFullScreen()
   const [width, height] = entry.win.getContentSize()
   for (const id of entry.views) {
     const record = views.get(id)
-    if (!record) continue
-    const bounds = record.view.getBounds()
-    const corner = (bounds.x <= 0 || bounds.x + bounds.width >= width) && (bounds.y <= 0 || bounds.y + bounds.height >= height)
-    const radius = record.radius ?? (rounded && corner ? WINDOW_RADIUS : 0)
-    if (record.corners === radius) continue
-    record.corners = radius
-    record.view.setBorderRadius(radius)
+    if (!record || record.contents.isDestroyed()) continue
+    const { x, y, width: w, height: h } = record.view.getBounds()
+    const [left, top, right, bottom] = [x <= 0, y <= 0, x + w >= width, y + h >= height]
+    const corners = [top && left, top && right, bottom && right, bottom && left].map(corner => rounded && corner ? WINDOW_RADIUS : 0)
+    const some = record.radius === undefined && corners.some(radius => radius !== corners[0]) ? corners : null
+    if (String(some) !== String(record.corners || null)) {
+      record.corners = some
+      record.contents.send('tauri:corners', some)
+    }
+    const clips = !!some && record.clipsCorners
+    setRadius(record, record.radius ?? (clips ? 0 : Math.max(...corners)))
+    paintBackground(record)
   }
 }
+
+function setRadius(record, radius) {
+  if (record.drawnRadius === radius) return
+  record.drawnRadius = radius
+  record.view.setBorderRadius(radius)
+}
+
+// None under a page that clips itself, for what's beneath to show
+function paintBackground(record) {
+  const background = record.region || (record.corners && record.clipsCorners) ? '#00000000' : record.background
+  if (record.drawnBackground === background) return
+  record.drawnBackground = background
+  record.view.setBackgroundColor(background)
+}
+
+ipcMain.on('tauri:corners', (event, clips) => {
+  const record = views.get(viewOfContents.get(event.sender.id))
+  if (!record) return
+  record.clipsCorners = clips
+  const entry = windows.get(record.window)
+  if (entry) roundCorners(entry)
+})
 
 // Window commands
 
@@ -791,7 +826,7 @@ function createView(message) {
   views.set(message.id, record)
   viewOfContents.set(contents.id, message.id)
   record.background = options.backgroundColor ? color(options.backgroundColor) : options.transparent ? '#00000000' : '#ffffffff'
-  view.setBackgroundColor(record.background)
+  paintBackground(record)
   if (options.userAgent) contents.setUserAgent(options.userAgent)
   if (!options.zoomHotkeys) contents.setVisualZoomLevelLimits(1, 1).catch(() => {})
   watchContents(record)
@@ -1007,12 +1042,12 @@ const viewCalls = {
   setVisible: (record, value) => { record.visible = value; record.view.setVisible(value) },
   clip: (record, region) => {
     record.region = region || null
-    record.view.setBackgroundColor(region ? '#00000000' : record.background)
+    paintBackground(record)
     record.contents.send('tauri:clip', record.region)
   },
   setBackgroundColor: (record, value) => {
     record.background = color(value) || '#00000000'
-    if (!record.region) record.view.setBackgroundColor(record.background)
+    paintBackground(record)
   },
   setZoom: (record, value) => { record.zoom = value; record.contents.setZoomFactor(value) },
   setAutoResize: (record, value) => { record.fill = value && !record.bounds },
@@ -1028,7 +1063,7 @@ const viewCalls = {
   setKeyEvents: (record, value) => { record.keys = value },
   setBorderRadius: (record, value) => {
     record.radius = Math.round(value)
-    record.view.setBorderRadius(record.radius)
+    setRadius(record, record.radius)
   },
 }
 
