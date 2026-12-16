@@ -85,6 +85,7 @@ pub fn apply_settings(app: &AppHandle, settings: &Settings) {
 }
 
 /// Sends the setting to one tab, as one resumed after missing a change
+#[cfg(target_os = "macos")]
 pub fn sync(webview: &tauri::Webview) {
     let _ = webview.eval(format!("window.__ligma3d?.set({})", state()));
 }
@@ -311,11 +312,13 @@ fn siblings(model: &std::path::Path) -> Vec<(String, Vec<u8>)> {
             };
             let wanted: std::collections::HashSet<String> = source.lines().filter_map(|line| after(line, "usemtl")).collect();
             let named: Vec<String> = source.lines().filter_map(|line| after(line, "mtllib")).collect();
-            // Every .mtl it could be: those it names, and those in its folder
+            // Every .mtl it could be: those it names, and those in its folder,
+            // each once by where it really is, a named one by the name given
             let mut candidates: Vec<(PathBuf, bool)> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
             for library in &named {
                 for name in std::iter::once(library.as_str()).chain(library.split_whitespace()) {
-                    if let Some(path) = find(&folder, name).filter(|path| !candidates.iter().any(|(each, _)| each == path)) {
+                    if let Some(path) = find(&folder, name).filter(|path| path.canonicalize().is_ok_and(|real| seen.insert(real))) {
                         candidates.push((path, true));
                     }
                 }
@@ -324,7 +327,7 @@ fn siblings(model: &std::path::Path) -> Vec<(String, Vec<u8>)> {
                 // Never through a link out of the folder
                 let Ok(path) = entry.path().canonicalize() else { continue };
                 let inside = path.starts_with(&folder) && path.is_file();
-                if inside && kind(&path) == "mtl" && std::fs::metadata(&path).is_ok_and(|meta| meta.len() <= 8 << 20) && !candidates.iter().any(|(each, _)| each == &path) {
+                if inside && kind(&path) == "mtl" && std::fs::metadata(&path).is_ok_and(|meta| meta.len() <= 8 << 20) && seen.insert(path.clone()) {
                     candidates.push((path, false));
                 }
             }
@@ -364,13 +367,18 @@ fn siblings(model: &std::path::Path) -> Vec<(String, Vec<u8>)> {
                 // One defining a material none before it did is sent, as it
                 // gives that material its color even without a map
                 let mut useful = false;
+                // The materials it's the best for, as the page takes each
+                // from the best .mtl defining it
+                let mut won = std::collections::HashSet::new();
                 for material in defined {
-                    if (wanted.is_empty() || wanted.contains(&material)) && defined_by.insert(material) {
+                    if (wanted.is_empty() || wanted.contains(&material)) && defined_by.insert(material.clone()) {
+                        won.insert(material);
                         useful = true;
                     }
                 }
                 for (material, rest) in maps {
-                    if (!wanted.is_empty() && !wanted.contains(&material)) || given.contains(&material) {
+                    // A map for one a better .mtl defines isn't used
+                    if !won.contains(&material) || given.contains(&material) {
                         continue;
                     }
                     given.insert(material.clone());
@@ -865,5 +873,39 @@ v 0 0 0
         let names: Vec<String> = siblings(&folder.join("box.gltf")).into_iter().map(|(name, _)| name).collect();
         let _ = std::fs::remove_dir_all(&folder);
         assert_eq!(names, ["geometry.bin"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn counts_a_linked_mtl_once() {
+        let folder = std::env::temp_dir().join(format!("ligma-3d-test-mtl-once-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut obj = String::from("mtllib alias.mtl l1.mtl l2.mtl l3.mtl l4.mtl l5.mtl\nusemtl A\nusemtl B\n");
+        std::fs::write(folder.join("real.mtl"), "newmtl A\nKd 1 0 0\nnewmtl B\nKd 0 1 0\n").unwrap();
+        std::os::unix::fs::symlink(folder.join("real.mtl"), folder.join("alias.mtl")).unwrap();
+        for i in 1..=5 {
+            std::fs::write(folder.join(format!("l{i}.mtl")), format!("newmtl C{i}\nKd 0 0 1\n")).unwrap();
+            obj.push_str(&format!("usemtl C{i}\n"));
+        }
+        std::fs::write(folder.join("set.obj"), obj).unwrap();
+        let mut names: Vec<String> = siblings(&folder.join("set.obj")).into_iter().map(|(name, _)| name).collect();
+        names.sort();
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(names, ["alias.mtl", "l1.mtl", "l2.mtl", "l3.mtl", "l4.mtl", "l5.mtl"]);
+    }
+
+    #[test]
+    fn takes_a_material_from_the_best_mtl_only() {
+        let folder = std::env::temp_dir().join(format!("ligma-3d-test-best-mtl-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("textures")).unwrap();
+        std::fs::write(folder.join("chair.obj"), "mtllib chair.mtl\nusemtl Seat\nv 0 0 0\n").unwrap();
+        std::fs::write(folder.join("chair.mtl"), "newmtl Seat\nKd 1 0 0\n").unwrap();
+        std::fs::write(folder.join("old.mtl"), "newmtl Seat\nmap_Kd old.png\n").unwrap();
+        std::fs::write(folder.join("old.png"), b"old").unwrap();
+        std::fs::write(folder.join("textures").join("Seat_Diffuse.png"), b"seat").unwrap();
+        let mut names: Vec<String> = siblings(&folder.join("chair.obj")).into_iter().map(|(name, _)| name).collect();
+        names.sort();
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(names, ["chair.mtl", "textures/Seat_Diffuse.png"]);
     }
 }
