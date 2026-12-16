@@ -1701,12 +1701,29 @@ const PAGE_JS: &str = r##"(() => {
     if (!isMain(node)) {
       const copy = node.clone();
       instanceMains(node, copy);
+      unflow(copy);
       return copy;
     }
     const copy = node.createInstance();
     node.parent.insertChild(node.parent.children.indexOf(node) + 1, copy);
+    unflow(copy);
     copy.relativeTransform = node.relativeTransform;
     return copy;
+  };
+  // In auto layout, a copy sits where it's put rather than in the flow,
+  // from the start, so what it's a copy of doesn't move to make room
+  const unflow = (copy) => {
+    try {
+      const parent = copy.parent;
+      if ("layoutMode" in parent && parent.layoutMode !== "NONE" && "layoutPositioning" in copy) copy.layoutPositioning = "ABSOLUTE";
+    } catch {}
+  };
+  // Each main component in `copy`, a copy of `node` as it was just made,
+  // by id, with the one in `node` it's a copy of
+  const mainsOf = (node, copy, mains = new Map()) => {
+    if (isMain(node) && copy.type === "COMPONENT") mains.set(copy.id, node);
+    if ("children" in node && "children" in copy && node.type !== "INSTANCE") node.children.forEach((child, i) => copy.children[i] && mainsOf(child, copy.children[i], mains));
+    return mains;
   };
   // In `copy`, a copy of `node`, each main component's copy swapped for an
   // instance of the main component, as it was
@@ -14576,6 +14593,9 @@ const PAGE_JS: &str = r##"(() => {
     let swapped = false;
     try {
       top = copy = base.clone();
+      // Paired now, as they're copied, so a change to the original while
+      // the stack's made can't pair them otherwise
+      const mains = mainsOf(base, copy);
       parent.insertChild(parent.children.indexOf(outer), top);
       // A copy of a layer in a group, moved out of it, is placed as if the
       // group were at the page's origin, so it's put back where it was
@@ -14605,16 +14625,10 @@ const PAGE_JS: &str = r##"(() => {
         for (const key of keys) base.setSharedPluginData(PLUGIN, key, copy.getSharedPluginData(PLUGIN, key));
         // Instances made of the copy, or of a main component in it, as a
         // Repeater's copies, are made instances of the original's
-        const mains = new Map();
-        const pair = (from, to) => {
-          if (isMain(from) && to.type === "COMPONENT") mains.set(to.id, from);
-          if ("children" in from && "children" in to && from.type !== "INSTANCE") from.children.forEach((child, i) => to.children[i] && pair(child, to.children[i]));
-        };
-        pair(base, copy);
         if (mains.size && top !== copy && "findAll" in top)
           for (const node of top.findAll((node) => node.type === "INSTANCE")) {
             const main = mains.get(node.mainComponent?.id);
-            if (main) node.swapComponent(main);
+            if (main && !main.removed) node.swapComponent(main);
           }
         if (top === copy) top = base;
         copy.remove();
