@@ -84,6 +84,11 @@ pub fn apply_settings(app: &AppHandle, settings: &Settings) {
     }
 }
 
+/// Sends the setting to one tab, as one resumed after missing a change
+pub fn sync(webview: &tauri::Webview) {
+    let _ = webview.eval(format!("window.__ligma3d?.set({})", state()));
+}
+
 /// A model dropped without the files it names (an OBJ's .mtl and textures,
 /// a glTF's or GLB's .bin and images, an FBX's textures) has them read from its
 /// folder, and sent back
@@ -235,9 +240,10 @@ fn siblings(model: &std::path::Path) -> Vec<(String, Vec<u8>)> {
         for sub in ["", "textures", "Textures", "maps", "images"] {
             tries.push(folder.join(sub).join(file));
         }
-        tries.into_iter().find_map(|path| {
-            let path = path.canonicalize().ok()?;
-            (path.starts_with(&folder) && path.is_file() && KINDS.contains(&kind(&path).as_str())).then_some(path)
+        // Checked where it really is, but kept by the name the model gave
+        // it, so a link inside the folder is found under that name
+        tries.into_iter().find(|path| {
+            path.canonicalize().is_ok_and(|real| real.starts_with(&folder) && real.is_file() && KINDS.contains(&kind(&real).as_str()) && KINDS.contains(&kind(path).as_str()))
         })
     };
     let mut found: Vec<PathBuf> = Vec::new();
@@ -325,7 +331,7 @@ fn siblings(model: &std::path::Path) -> Vec<(String, Vec<u8>)> {
             // Ranked by how many of its materials each defines, then by being
             // named by it, then by how like the OBJ's its name is
             // Score, path and its (material, map_Kd) pairs
-            type Ranked = (i64, PathBuf, Vec<(String, String)>);
+            type Ranked = (i64, PathBuf, Vec<(String, String)>, std::collections::HashSet<String>);
             let mut ranked: Vec<Ranked> = Vec::new();
             for (path, is_named) in candidates {
                 let mut maps = Vec::new();
@@ -344,16 +350,25 @@ fn siblings(model: &std::path::Path) -> Vec<(String, Vec<u8>)> {
                 if covered == 0 && !(wanted.is_empty() && (is_named || like >= 1.0)) {
                     continue;
                 }
-                ranked.push((covered * 1000 + if is_named { 200 } else { 0 } + (like * 100.0) as i64, path, maps));
+                ranked.push((covered * 1000 + if is_named { 200 } else { 0 } + (like * 100.0) as i64, path, maps, defined));
             }
             ranked.sort_by_key(|each| std::cmp::Reverse(each.0));
             // Each material from the best .mtl that defines it
             let mut given = std::collections::HashSet::new();
             // Those whose map was found, the rest taking images named for them
             let mut textured = std::collections::HashSet::new();
-            for (_, mtl, maps) in ranked.into_iter().take(6) {
+            // Materials a better .mtl defines already, with or without a map
+            let mut defined_by = std::collections::HashSet::new();
+            for (_, mtl, maps, defined) in ranked.into_iter().take(6) {
                 let base = mtl.parent().unwrap_or(&folder).to_path_buf();
+                // One defining a material none before it did is sent, as it
+                // gives that material its color even without a map
                 let mut useful = false;
+                for material in defined {
+                    if (wanted.is_empty() || wanted.contains(&material)) && defined_by.insert(material) {
+                        useful = true;
+                    }
+                }
                 for (material, rest) in maps {
                     if (!wanted.is_empty() && !wanted.contains(&material)) || given.contains(&material) {
                         continue;
@@ -823,5 +838,32 @@ v 0 0 0
         names.sort();
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(names, ["chair-extra.mtl", "fancy.png"]);
+    }
+
+    #[test]
+    fn sends_an_mtl_that_only_gives_a_material_its_color() {
+        let folder = std::env::temp_dir().join(format!("ligma-3d-test-color-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("lamp.obj"), "mtllib lamp.mtl shade.mtl\nusemtl Base\nusemtl Shade\nv 0 0 0\n").unwrap();
+        std::fs::write(folder.join("lamp.mtl"), "newmtl Base\nmap_Kd base.png\n").unwrap();
+        std::fs::write(folder.join("shade.mtl"), "newmtl Shade\nKd 1 0.5 0\n").unwrap();
+        std::fs::write(folder.join("base.png"), b"base").unwrap();
+        let mut names: Vec<String> = siblings(&folder.join("lamp.obj")).into_iter().map(|(name, _)| name).collect();
+        names.sort();
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(names, ["base.png", "lamp.mtl", "shade.mtl"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn keeps_the_name_a_gltf_gives_a_linked_file() {
+        let folder = std::env::temp_dir().join(format!("ligma-3d-test-alias-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("mesh-data.bin"), b"bin").unwrap();
+        std::os::unix::fs::symlink(folder.join("mesh-data.bin"), folder.join("geometry.bin")).unwrap();
+        std::fs::write(folder.join("box.gltf"), r#"{"buffers":[{"uri":"geometry.bin"}]}"#).unwrap();
+        let names: Vec<String> = siblings(&folder.join("box.gltf")).into_iter().map(|(name, _)| name).collect();
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(names, ["geometry.bin"]);
     }
 }

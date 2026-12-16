@@ -1207,6 +1207,10 @@ pub fn select(app: &AppHandle, id: u32) -> tauri::Result<()> {
             let app = app.clone();
             crate::wkwebview::resume(&webview, move || {
                 with_tab(&app, id, |tab| tab.suspended = false);
+                // Settings changed while it was suspended weren't sent to it
+                if let Some(webview) = app.get_webview(&label(id)) {
+                    crate::three_d::sync(&webview);
+                }
             });
         }
     }
