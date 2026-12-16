@@ -52,6 +52,21 @@
 
   class ModelError extends Error {}
 
+  // Compression Streams, which read zips and FBX arrays and pack the model
+  // on the layer, came to WebKit with Safari 16.4, so an older macOS that
+  // hasn't updated Safari can't read or keep models
+  const STREAMS = (() => {
+    try {
+      for (const format of ["gzip", "deflate", "deflate-raw"]) {
+        new CompressionStream(format);
+        new DecompressionStream(format);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  })();
+
   // Reads `name` from `files`, a Map of lowercase base names to bytes, and
   // notes it in `used` so it's kept with the model, or in `missing`
   // A name as a file names another, as a key of `files`: lowercase, with
@@ -786,7 +801,7 @@
           if (!image) continue;
           const [x, y, w, h] = [Math.floor(u0 * image.width), Math.floor(v0 * image.height), Math.max(1, Math.ceil((u1 - u0) * image.width)), Math.max(1, Math.ceil((v1 - v0) * image.height))];
           if (w * h > 4096 * 4096) continue;
-          const canvas = new OffscreenCanvas(w, h);
+          const canvas = typeof OffscreenCanvas === "function" ? new OffscreenCanvas(w, h) : Object.assign(document.createElement("canvas"), { width: w, height: h });
           const context = canvas.getContext("2d");
           context.drawImage(image, x, y, w, h, 0, 0, w, h);
           const pixels = context.getImageData(0, 0, w, h);
@@ -2487,8 +2502,14 @@
       if (gl && !gl.isContextLost()) return true;
       gpu = new WeakMap();
       uploaded.clear();
-      canvas = typeof OffscreenCanvas === "function" ? new OffscreenCanvas(1, 1) : document.createElement("canvas");
-      gl = canvas.getContext("webgl2", { antialias: false, depth: false });
+      // Older WebKit can have OffscreenCanvas without WebGL on it
+      const options = { antialias: false, depth: false };
+      canvas = typeof OffscreenCanvas === "function" ? new OffscreenCanvas(1, 1) : null;
+      gl = canvas?.getContext("webgl2", options) ?? null;
+      if (!gl) {
+        canvas = document.createElement("canvas");
+        gl = canvas.getContext("webgl2", options);
+      }
       if (!gl) return false;
       const shader = (type, source) => {
         const each = gl.createShader(type);
@@ -3349,6 +3370,7 @@
     missing: "The model isn't on this layer anymore, drop the file again",
     large: "The model is too large to keep on the layer",
     webgl: "3D models need WebGL 2, which isn't available",
+    streams: "3D models need Safari 16.4 or later, update it in Software Update",
   };
 
   // ---------- Dropping ----------
@@ -3365,6 +3387,7 @@
       if (!figma) return;
       event.preventDefault();
       event.stopImmediatePropagation();
+      if (!STREAMS) return notify(figma, REASONS.streams);
       const [x, y] = [event.clientX, event.clientY];
       if (!zips.length) return place(figma, models, dropped.filter((file) => COMPANION.test(file.name)), x, y);
       // A model downloaded as a .zip, as Sketchfab gives them, is read from
@@ -3691,6 +3714,7 @@
     if (!figma || !state.on || opening) return;
     const settings = settingsOf(node);
     if (!settings) return;
+    if (!STREAMS) return notify(figma, REASONS.streams);
     close();
     opening = node;
     let scene;
