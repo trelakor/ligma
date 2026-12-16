@@ -5,6 +5,7 @@ Every release needs a section here, headed `## <version> - <date>`, before it's 
 ## 0.46.6 - 2026-12-15
 
 - Shape Fill has Keep stroke weights, so copies made larger or smaller keep the original's stroke thickness.
+- Shape Fill's Loose fit can tile seamlessly: copies cut off at one edge carry on at the other, so the result repeats side by side without a seam.
 
 ## 0.46.5 - 2026-12-15
 

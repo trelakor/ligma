@@ -9442,7 +9442,7 @@ const PAGE_JS: &str = r##"(() => {
   // after each change, reused where they can be
   const FILL = "shapeFill";
   const FILL_ROLE_COPY = "fill-copy";
-  const FILL_DEFAULTS = { seeds: [], fit: "inside", margin: 0, gap: 2, density: 70, most: 300, size: 100, variation: 45, angle: 0, spin: 180, seed: 1, showShape: false, colorMode: "original", palette: ["#3b6fe0", "#1fae9b", "#f2b13a", "#e8505b"], saturation: 70, lightness: 55, keepStrokes: false, editable: true };
+  const FILL_DEFAULTS = { seeds: [], fit: "inside", margin: 0, gap: 2, density: 70, most: 300, size: 100, variation: 45, angle: 0, spin: 180, seed: 1, showShape: false, colorMode: "original", palette: ["#3b6fe0", "#1fae9b", "#f2b13a", "#e8505b"], saturation: 70, lightness: 55, keepStrokes: false, tile: false, editable: true };
   const FILL_PRESETS = [
     ["Packed", () => ({})],
     ["Poured", () => ({ fit: "loose", gap: 1, density: 85, variation: 60 })],
@@ -9489,8 +9489,12 @@ const PAGE_JS: &str = r##"(() => {
     const depth = distanceField(outside, mw, mh);
     const margin = Math.max(0, s.margin) * g;
     const loose = s.fit === "loose";
+    // Tiled, the shape's box wraps round on itself, so what spills past one
+    // edge comes back in at the other and copies of the result side by side
+    // line up
+    const tile = loose && s.tile;
     const spots = [];
-    for (let i = 0; i < n; i++) if (inside[i] && (loose || depth[i] >= margin + 0.5)) spots.push(i);
+    for (let i = 0; i < n; i++) if (tile || (inside[i] && (loose || depth[i] >= margin + 0.5))) spots.push(i);
     if (!spots.length || !seeds.length) return [];
     // Copies sized to the shape, whatever size the layers are: about as
     // thick as the shape mostly is, as a letter's strokes are, and no more
@@ -9598,8 +9602,17 @@ const PAGE_JS: &str = r##"(() => {
         let ok = true;
         let within = 0;
         for (let o = 0; o < test.length; o += 2) {
-          const x = cx + test[o];
-          const y = cy + test[o + 1];
+          let x = cx + test[o];
+          let y = cy + test[o + 1];
+          if (tile) {
+            x = ((x % mw) + mw) % mw;
+            y = ((y % mh) + mh) % mh;
+            if (occupied[y * mw + x]) {
+              ok = false;
+              break;
+            }
+            continue;
+          }
           if (x < 0 || y < 0 || x >= mw || y >= mh) {
             if (!loose) {
               ok = false;
@@ -9618,13 +9631,17 @@ const PAGE_JS: &str = r##"(() => {
             break;
           }
         }
-        if (!ok || (loose && within < (test.length / 2) * 0.6)) continue;
+        if (!ok || (loose && !tile && within < (test.length / 2) * 0.6)) continue;
         for (let o = 0; o < stamp.length; o += 2) {
-          const x = cx + stamp[o];
-          const y = cy + stamp[o + 1];
+          let x = cx + stamp[o];
+          let y = cy + stamp[o + 1];
+          if (tile) {
+            x = ((x % mw) + mw) % mw;
+            y = ((y % mh) + mh) % mh;
+          }
           if (x >= 0 && y >= 0 && x < mw && y < mh) occupied[y * mw + x] = 1;
         }
-        placed.push({ which: cand.which, x: cx + 0.5, y: cy + 0.5, scale: cand.scale, turn: cand.turn });
+        placed.push({ which: cand.which, x: cx + 0.5, y: cy + 0.5, scale: cand.scale, turn: cand.turn, tone: placed.length });
         misses = 0;
         if (++since >= 8) {
           since = 0;
@@ -9633,7 +9650,24 @@ const PAGE_JS: &str = r##"(() => {
         break;
       }
     }
-    return placed;
+    if (!tile) return placed;
+    // Each copy past an edge again a whole box over, the box measured in
+    // points rather than whole pixels so the repeat is exact
+    const across = shape.box.width * g;
+    const down = shape.box.height * g;
+    const repeats = [];
+    for (const spot of placed) {
+      const seed = seeds[spot.which];
+      const r = 0.5 * Math.hypot(seed.w, seed.h) * (g / seed.g) * spot.scale;
+      for (const ox of [-across, 0, across])
+        for (const oy of [-down, 0, down]) {
+          if (!ox && !oy) continue;
+          const x = spot.x + ox;
+          const y = spot.y + oy;
+          if (x > -r && y > -r && x < across + r && y < down + r) repeats.push({ ...spot, x, y });
+        }
+    }
+    return [...placed, ...repeats];
   };
   // While it's changed, the fill shows in the file as one picture over the
   // shape, drawn from the layers' own pictures, so nothing but that one
@@ -9641,11 +9675,13 @@ const PAGE_JS: &str = r##"(() => {
   // copies as real layers, a few at a time between frames, so Figma keeps
   // up
   const FILL_PICTURE_MOST = 1600;
+  const tiled = (s) => s.fit === "loose" && s.tile;
   // How far the shape and every copy reach, in points from the shape's
   // top left, so a copy past the shape's box, as past a text box's, shows
   const fillExtent = (current) => {
     const { shape, seeds, placed } = current;
     let [x0, y0, x1, y1] = [0, 0, shape.box.width, shape.box.height];
+    if (tiled(current.settings)) return { x0, y0, x1, y1 };
     for (const spot of placed) {
       const seed = seeds[spot.which];
       if (!seed) continue;
@@ -9734,6 +9770,11 @@ const PAGE_JS: &str = r##"(() => {
     const context = canvas.getContext("2d");
     context.translate(-reach.x0 * k, -reach.y0 * k);
     if (settings.showShape) context.drawImage((fine && shape.sharp) || shape.bitmap, 0, 0, shape.box.width * k, shape.box.height * k);
+    if (tiled(settings)) {
+      context.beginPath();
+      context.rect(0, 0, shape.box.width * k, shape.box.height * k);
+      context.clip();
+    }
     placed.forEach((spot, i) => {
       const seed = seeds[spot.which];
       if (!seed) return;
@@ -9744,7 +9785,7 @@ const PAGE_JS: &str = r##"(() => {
       context.save();
       context.translate((spot.x / shape.g) * k, (spot.y / shape.g) * k);
       context.rotate((spot.turn * Math.PI) / 180);
-      context.drawImage(tinted(seed, fillColor(settings, i), fine), -across / 2, -down / 2, across, down);
+      context.drawImage(tinted(seed, fillColor(settings, spot.tone ?? i), fine), -across / 2, -down / 2, across, down);
       context.restore();
     });
     return { canvas, x: reach.x0 * k, y: reach.y0 * k, width: canvas.width, height: canvas.height, k };
@@ -9857,12 +9898,27 @@ const PAGE_JS: &str = r##"(() => {
     const flowing = "layoutMode" in parent && parent.layoutMode !== "NONE";
     const copies = [];
     let index = parent.children.indexOf(current.container);
+    // Tiled, the copies are cut at the shape's box by a mask under them
+    if (tiled(current.settings)) {
+      const mask = current.figma.createRectangle();
+      mask.name = "Tile";
+      mask.setSharedPluginData(PLUGIN, ROLE, FILL_ROLE_COPY);
+      parent.insertChild(++index, mask);
+      if (flowing) mask.layoutPositioning = "ABSOLUTE";
+      mask.resize(Math.max(0.01, shape.box.width), Math.max(0.01, shape.box.height));
+      mask.relativeTransform = relativeFor(parent, [
+        [1, 0, shape.box.x],
+        [0, 1, shape.box.y],
+      ]);
+      mask.isMask = true;
+      copies.push(mask);
+    }
     for (let at = 0; at < placed.length; at++) {
       const spot = placed[at];
       const seed = seeds[spot.which];
       const node = seed.node.clone();
       node.setSharedPluginData(PLUGIN, ROLE, FILL_ROLE_COPY);
-      const color = fillColor(current.settings, at);
+      const color = fillColor(current.settings, spot.tone ?? at);
       if (color) recolor(node, color);
       parent.insertChild(++index, node);
       if (flowing && "layoutPositioning" in node) node.layoutPositioning = "ABSOLUTE";
@@ -10030,12 +10086,17 @@ const PAGE_JS: &str = r##"(() => {
         container.setSharedPluginData(PLUGIN, ROLE, "");
       }
       if (current.wrap && !current.wrap.removed) figma.ungroup(current.wrap);
-      figma.currentPage.selection = nodes.length ? nodes : [container];
+      // A tile's mask would cut everything over it, so its copies stay grouped
+      if (tiled(settings) && nodes.length) {
+        const tile = figma.group(nodes, nodes[0].parent, nodes[0].parent.children.indexOf(nodes[0]));
+        tile.name = `Shape Fill tile · ${plainName(container.name)}`;
+        figma.currentPage.selection = [tile];
+      } else figma.currentPage.selection = nodes.length ? nodes : [container];
     }
     try {
       figma.commitUndo();
     } catch {}
-    const count = nodes.length;
+    const count = nodes.filter((node) => !node.isMask).length;
     closeFill(current, true);
     if (current.group && settings.editable) restackAbove(figma, current.group);
     if (!quiet) figma.notify(`${count} ${count === 1 ? "copy" : "copies"} placed`, { timeout: 1500 });
@@ -10129,6 +10190,11 @@ const PAGE_JS: &str = r##"(() => {
     context.globalAlpha = current.seeds.length ? 0.35 : 0.7;
     context.drawImage(current.shape.edge, ox, oy, w * fit, h * fit);
     context.globalAlpha = 1;
+    if (tiled(current.settings)) {
+      context.beginPath();
+      context.rect(ox, oy, w * fit, h * fit);
+      context.clip();
+    }
     current.placed.forEach((spot, i) => {
       const seed = current.seeds[spot.which];
       if (!seed) return;
@@ -10138,7 +10204,7 @@ const PAGE_JS: &str = r##"(() => {
       context.save();
       context.translate(ox + spot.x * fit, oy + spot.y * fit);
       context.rotate((spot.turn * Math.PI) / 180);
-      context.drawImage(tinted(seed, fillColor(current.settings, i)), -across / 2, -down / 2, across, down);
+      context.drawImage(tinted(seed, fillColor(current.settings, spot.tone ?? i)), -across / 2, -down / 2, across, down);
       context.restore();
     });
   };
@@ -10258,11 +10324,15 @@ const PAGE_JS: &str = r##"(() => {
       () => s.fit,
       (value) => change("fit", value),
     );
+    const tiling = element("input", { type: "checkbox" });
+    tiling.addEventListener("change", () => change("tile", tiling.checked));
+    const tileRow = checkRow("Tile seamlessly", tiling, "What spills past an edge comes back in at the other, cut at the box, so copies of the result side by side line up");
     const placing = element(
       "section",
       {},
       element("div", { className: "caption", textContent: "Fit" }),
       element("div", { className: "row" }, element("span", { className: "label", textContent: "Fit" }), fitting),
+      tileRow,
       element(
         "div",
         { className: "rows" },
@@ -10392,6 +10462,8 @@ const PAGE_JS: &str = r##"(() => {
       editable.checked = s.editable;
       showing.checked = s.showShape;
       strokes.checked = s.keepStrokes;
+      tiling.checked = s.tile;
+      tileRow.hidden = s.fit !== "loose";
       const count = current.placed.length;
       if (!current.busy) {
         go.textContent = current.group ? `Update ${count} ${count === 1 ? "copy" : "copies"}` : `Place ${count} ${count === 1 ? "copy" : "copies"}`;
