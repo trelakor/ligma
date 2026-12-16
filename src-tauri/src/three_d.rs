@@ -311,13 +311,15 @@ fn siblings(model: &std::path::Path) -> Vec<(String, Vec<u8>)> {
                 }
             }
             for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten().take(1000) {
-                let path = entry.path();
-                if kind(&path) == "mtl" && entry.metadata().is_ok_and(|meta| meta.len() <= 8 << 20) && !candidates.iter().any(|(each, _)| each == &path) {
+                // Never through a link out of the folder
+                let Ok(path) = entry.path().canonicalize() else { continue };
+                let inside = path.starts_with(&folder) && path.is_file();
+                if inside && kind(&path) == "mtl" && std::fs::metadata(&path).is_ok_and(|meta| meta.len() <= 8 << 20) && !candidates.iter().any(|(each, _)| each == &path) {
                     candidates.push((path, false));
                 }
             }
-            // Ranked by how many of its materials each defines, then by how
-            // like the OBJ's its name is, then by being named by it
+            // Ranked by how many of its materials each defines, then by being
+            // named by it, then by how like the OBJ's its name is
             // Score, path and its (material, map_Kd) pairs
             type Ranked = (i64, PathBuf, Vec<(String, String)>);
             let mut ranked: Vec<Ranked> = Vec::new();
@@ -338,7 +340,7 @@ fn siblings(model: &std::path::Path) -> Vec<(String, Vec<u8>)> {
                 if covered == 0 && !(wanted.is_empty() && (is_named || like >= 1.0)) {
                     continue;
                 }
-                ranked.push((covered * 1000 + (like * 100.0) as i64 + if is_named { 50 } else { 0 }, path, maps));
+                ranked.push((covered * 1000 + if is_named { 200 } else { 0 } + (like * 100.0) as i64, path, maps));
             }
             ranked.sort_by_key(|each| std::cmp::Reverse(each.0));
             // Each material from the best .mtl that defines it
@@ -756,5 +758,24 @@ v 0 0 0
         names.sort();
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(names, ["textures/Coat_Diffuse.png", "textures/Coat_Normal.png"]);
+    }
+
+    #[test]
+    fn prefers_the_mtl_an_obj_names_and_never_follows_a_link_out() {
+        let root = std::env::temp_dir().join(format!("ligma-3d-test-named-{}", std::process::id()));
+        let folder = root.join("chair");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("chair.obj"), "mtllib chair-extra.mtl\nusemtl Seat\nusemtl Back\nv 0 0 0\n").unwrap();
+        std::fs::write(folder.join("chair.mtl"), "newmtl Seat\nmap_Kd plain.png\n").unwrap();
+        std::fs::write(folder.join("chair-extra.mtl"), "newmtl Seat\nmap_Kd fancy.png\n").unwrap();
+        std::fs::write(folder.join("plain.png"), b"plain").unwrap();
+        std::fs::write(folder.join("fancy.png"), b"fancy").unwrap();
+        std::fs::write(root.join("outside.mtl"), "newmtl Seat\nnewmtl Back\nmap_Kd fancy.png\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("outside.mtl"), folder.join("linked.mtl")).unwrap();
+        let mut names: Vec<String> = siblings(&folder.join("chair.obj")).into_iter().map(|(name, _)| name).collect();
+        names.sort();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(names, ["chair-extra.mtl", "fancy.png"]);
     }
 }
