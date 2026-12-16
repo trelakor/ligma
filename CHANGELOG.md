@@ -2,6 +2,10 @@
 
 Every release needs a section here, headed `## <version> - <date>`, before it's tagged. The release workflow puts that section in the GitHub release notes and fails without it.
 
+## 0.47.0 - 2026-12-15
+
+- Repeater can spread copies out to both sides of the original, mirrored, so arcs come out centered rather than leaning one way. Pick Both sides under Spread, or the new Centered preset for a row of cards fanned like a hand.
+
 ## 0.46.5 - 2026-12-15
 
 - Ligma's image tools are back in the bar above the toolbar for a selected image in free projects: Select object, Remove background, Vectorize, Heal, Upscale and Copy and Paste adjustments. Since a Figma update the bar showed only Figma's paid AI actions.
