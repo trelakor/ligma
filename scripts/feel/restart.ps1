@@ -8,9 +8,16 @@ $tauri = Resolve-Path "$PSScriptRoot\..\..\src-tauri"
 $release = "$tauri\target\release"
 if (-not $NoBuild) {
   Push-Location $tauri
-  # The running copy keeps going while it builds
-  Get-ChildItem "$release\ligma.old*.exe" -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item $_.FullName -ErrorAction SilentlyContinue }
-  if (Test-Path "$release\ligma.exe") { Rename-Item "$release\ligma.exe" ("ligma.old" + [DateTime]::Now.Ticks + ".exe") }
+  # The running copy keeps going while it builds, with what it has open moved
+  # aside, since the build writes the C++ runtime next to it too
+  Get-ChildItem "$release\*.old*" -File -Include *.exe, *.dll -ErrorAction SilentlyContinue | Remove-Item -ErrorAction SilentlyContinue
+  foreach ($file in @("ligma.exe") + (Get-ChildItem "$release\*.dll" | ForEach-Object Name)) {
+    if (-not (Test-Path "$release\$file")) { continue }
+    $name = [IO.Path]::GetFileNameWithoutExtension($file)
+    Rename-Item "$release\$file" ("$name.old" + [DateTime]::Now.Ticks + [IO.Path]::GetExtension($file))
+  }
+  # On a quarter of the threads, so whoever's using the computer doesn't notice
+  if (-not $env:CARGO_BUILD_JOBS) { $env:CARGO_BUILD_JOBS = [Math]::Max(1, [int]([Environment]::ProcessorCount / 4)) }
   $p = Get-Process -Id $PID; $p.PriorityClass = 'Idle'
   $out = cargo build --release 2>&1 | Out-String
   $p.PriorityClass = 'Normal'

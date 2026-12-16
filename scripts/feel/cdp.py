@@ -1,11 +1,13 @@
-# A small CDP client for Figma's tab in Ligma's WebView2 (port 9222)
-import json, threading, itertools, urllib.request, websocket
+# A small CDP client for Figma's tab in Ligma's WebView2 (port 9222): the
+# file whose URL has LIGMA_FILE in it, where several are open
+import json, os, threading, itertools, urllib.request, websocket
 
 def targets():
     return json.load(urllib.request.urlopen("http://127.0.0.1:9222/json"))
 
 class Page:
-    def __init__(self, match="figma.com/design"):
+    def __init__(self, match=None):
+        match = match or os.environ.get("LIGMA_FILE", "figma.com/design")
         t = next(t for t in targets() if t["type"] == "page" and match in t["url"])
         self.url = t["url"]
         self.ws = websocket.create_connection(t["webSocketDebuggerUrl"], suppress_origin=True, enable_multithread=True)

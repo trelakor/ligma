@@ -52,12 +52,13 @@ python scripts/feel/t_far.py native     # a drag with the whole page in view
 python scripts/feel/t_overlay.py native # whether HTML over the canvas moves in step with it through a pan
 python scripts/feel/t_pins.py native    # the same with a real comment pin, which needs a comment in view
 python scripts/feel/t_3d.py native      # layers turned in 3D and frames with a perspective, saved as images
+python scripts/feel/t_overlays.py native # everything Figma draws over the canvas, saved as an image of each state
 scripts/feel/restart.ps1 -NoBuild -Figma
 python scripts/feel/ready.py
 python scripts/feel/t_suite.py figma    # the same with Figma's renderer, to compare
 ```
 
-Results go to `scripts/feel/out/results/`, in milliseconds from input to the first frame that shows it, or for drags and pans how far behind the input the screen is. `python scripts/feel/look_diff.py native figma` shows where two renderers' `t_look.py` images differ. `t_suite.py` takes the sections to run after the label, as in `t_suite.py native heavy,light`. `restart.ps1 -Exe <path>` starts another build, for comparing two. With `-Trace`, the renderer writes what it does each frame to `%TEMP%\ligma-trace.txt`. Setting `LIGMA_NATIVE_VERIFY=1` before `restart.ps1` checks tiles drawn in part against the whole drawn again
+Results go to `scripts/feel/out/results/`, in milliseconds from input to the first frame that shows it, or for drags and pans how far behind the input the screen is. `python scripts/feel/look_diff.py native figma` shows where two renderers' `t_look.py` and `t_overlays.py` images differ. Figma changes how it sends what it draws over the canvas without notice, so `t_overlays.py` is the one to run when something there is gone or wrong. With several files open, set `LIGMA_FILE` to the key of the one to test in, from its URL. `t_suite.py` takes the sections to run after the label, as in `t_suite.py native heavy,light`. `restart.ps1 -Exe <path>` starts another build, for comparing two. With `-Trace`, the renderer writes what it does each frame to `%TEMP%\ligma-trace.txt`. Setting `LIGMA_NATIVE_VERIFY=1` before `restart.ps1` checks tiles drawn in part against the whole drawn again
 
 ## Cleaning up branches and worktrees
 
