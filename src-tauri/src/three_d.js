@@ -3769,7 +3769,7 @@
   // shape and no longer than `side`, centered on `y`
   const placeImage = async (figma, file, bytes, page, side, x, y) => {
     const image = await bitmap(bytes, MIME[extension(file.name)]);
-    if (!image) return null;
+    if (!image) throw new Error("Not an image");
     const [width, height] = [image.width, image.height];
     // Figma takes PNG, JPEG and GIF up to 4096 pixels
     const fit = Math.min(1, 4096 / Math.max(width, height));
