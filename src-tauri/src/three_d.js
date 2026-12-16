@@ -2294,10 +2294,22 @@
       if (shading == 2) color = pow(clamp(albedo.rgb + emissive, 0.0, 1.0), vec3(1.0 / 2.2));
       outColor = vec4(color * alpha, alpha);
     }`;
-  // Depth only, for shadows and ambient occlusion
+  // Depth only, for shadows and ambient occlusion, cut out where the part
+  // is clear when `limit` is 0 or more
   const DEPTH_FRAGMENT = `#version 300 es
     precision mediump float;
-    void main() {}`;
+    in vec2 vUv;
+    in vec4 vColor;
+    uniform sampler2D map;
+    uniform bool textured;
+    uniform float alpha;
+    uniform float limit;
+    void main() {
+      if (limit < 0.0) return;
+      float a = alpha * vColor.a;
+      if (textured) a *= texture(map, vUv).a;
+      if (a < limit) discard;
+    }`;
   // The model's normals, facing the camera, and how near it is, for the
   // edge light
   const NORMAL_FRAGMENT = `#version 300 es
@@ -2639,8 +2651,9 @@
       gl.deleteFramebuffer(target.framebuffer);
     };
     // Draws the model's depth with `projection`, from view space
+    // `cut` gives a part's texture, alpha and cutoff when it's cut out
     // `rect`, the part of it drawn in, all of it without
-    const drawDepth = (parts, target, projection, model, distance, turn, rect = [0, 0, target.width, target.height]) => {
+    const drawDepth = (parts, target, projection, model, distance, turn, cut, rect = [0, 0, target.width, target.height]) => {
       gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
       gl.viewport(...rect);
       gl.enable(gl.SCISSOR_TEST);
@@ -2658,11 +2671,21 @@
       gl.disable(gl.BLEND);
       gl.enable(gl.DEPTH_TEST);
       gl.depthMask(true);
+      // Every part binds its own texture or none, as the target's own
+      // texture may still be bound here from when it was made
+      gl.activeTexture(gl.TEXTURE0);
       // A shell turned inside out shows only at the model's edge, so it
       // casts no shadow, where it would shade everything inside it
       for (const part of parts) {
         if (part.look.blend || part.shell) continue;
+        const [texture, alpha, limit] = cut(part) ?? [null, 1, -1];
+        gl.bindTexture(gl.TEXTURE_2D, texture);
+        gl.uniform1i(depthAt.textured, texture ? 1 : 0);
+        gl.uniform1f(depthAt.alpha, alpha);
+        gl.uniform1f(depthAt.limit, limit);
         gl.bindVertexArray(part.vao);
+        if (!part.uvs) gl.vertexAttrib2f(2, 0, 0);
+        if (!part.colors) gl.vertexAttrib4f(3, 1, 1, 1, 1);
         gl.drawElements(gl.TRIANGLES, part.count, gl.UNSIGNED_INT, 0);
       }
       gl.bindVertexArray(null);
@@ -2785,7 +2808,14 @@
             textures.set(look.texture, texture);
           }
         }
-        return { vao, buffers, count: indices.length, uvs: !!uvs, colors: !!colors, texture: uvs && !projected ? texture : null, look, shell: !!shell };
+        const low = [Infinity, Infinity, Infinity];
+        const high = [-Infinity, -Infinity, -Infinity];
+        for (let i = 0; i < positions.length; i++) {
+          low[i % 3] = Math.min(low[i % 3], positions[i]);
+          high[i % 3] = Math.max(high[i % 3], positions[i]);
+        }
+        const middle = positions.length ? low.map((value, axis) => (value + high[axis]) / 2) : [0, 0, 0];
+        return { vao, buffers, count: indices.length, uvs: !!uvs, colors: !!colors, texture: uvs && !projected ? texture : null, look, shell: !!shell, middle };
       });
       const entry = { parts, textures: [...textures.values()], kind };
       gpu.set(scene, entry);
@@ -2856,6 +2886,28 @@
       frames.delete(`${frame.width}x${frame.height}`);
       freeFrame(frame);
     };
+    // Whether the GPU ran out of memory or lost the context since last asked
+    const outOfMemory = () => {
+      let out = gl.isContextLost();
+      for (let i = 0; i < 16; i++) {
+        const error = gl.getError();
+        if (error === gl.NO_ERROR) break;
+        if (error === gl.OUT_OF_MEMORY || error === gl.CONTEXT_LOST_WEBGL) out = true;
+      }
+      return out;
+    };
+    // Whether a frame's buffers were made, as a large one can run the GPU
+    // out of memory. Checked once, when it's new
+    const usable = (frame) => {
+      if (frame.usable) return true;
+      const complete = [frame.drawn, frame.scene.framebuffer].every((framebuffer) => {
+        gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
+        return gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+      });
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      frame.usable = !outOfMemory() && complete;
+      return frame.usable;
+    };
     const targetFor = (width, height) => {
       const key = `${width}x${height}`;
       const kept = frames.get(key);
@@ -2864,6 +2916,8 @@
         frames.set(key, kept);
         return kept;
       }
+      // Earlier errors aren't taken for this frame's
+      outOfMemory();
       const samples = Math.min(4, gl.getParameter(gl.MAX_SAMPLES));
       const storage = (format) => {
         const buffer = gl.createRenderbuffer();
@@ -2993,10 +3047,14 @@
       const limit = Math.min(8192, gl.getParameter(gl.MAX_RENDERBUFFER_SIZE), gl.getParameter(gl.MAX_TEXTURE_SIZE));
       let factor = Math.max(1, Math.min(supersample, 4, Math.floor(limit / Math.max(width, height))));
       let frame = targetFor(width * factor, height * factor);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, frame.drawn);
-      if (factor > 1 && (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE || gl.getError() === gl.OUT_OF_MEMORY)) {
+      if (!usable(frame) && factor > 1) {
+        dropTarget(frame);
         factor = 1;
         frame = targetFor(width, height);
+      }
+      if (!usable(frame)) {
+        dropTarget(frame);
+        return null;
       }
       const { drawn } = frame;
       const [inner, innerHeight] = [width * factor, height * factor];
@@ -3024,6 +3082,35 @@
       shape.bounds = [...scene.center, scene.radius || 1];
       const { parts } = entry;
       const enhanced = settings.quality === "enhanced";
+      const alphaMode = ALPHA_MODES.indexOf(settings.alpha) < 0 ? 1 : ALPHA_MODES.indexOf(settings.alpha);
+      const bare = new Set(settings.bare ?? []);
+      const picked = pickedTextures(scene, entry);
+      // A part's texture and color. A texture picked for its material takes
+      // the place of its own, and shows as it is rather than tinted by the
+      // material's color
+      const surfaceOf = (part) => {
+        const { look } = part;
+        const chosen = part.uvs ? (scene.picked.get(look.name) ?? scene.picked.get("*")) : null;
+        const texture = chosen ? picked.get(chosen.bitmap) : bare.has(textureKey(scene, look)) ? null : part.texture;
+        return { texture, base: chosen ? [1, 1, 1, look.color[3]] : look.color };
+      };
+      // Where a part's cut out as the shader cuts it, for the depth drawn
+      // for shadows and ambient occlusion: its texture, alpha and the alpha
+      // it's clear below, or null when it's drawn whole
+      const cuts = new Map(
+        parts.map((part) => {
+          const { texture, base } = surfaceOf(part);
+          const { cutoff } = part.look;
+          const limit = alphaMode === 0 ? -1 : cutoff >= 0 ? cutoff : alphaMode === 1 && texture ? 0.5 : -1;
+          return [part, limit < 0 ? null : [texture, base[3], limit]];
+        }),
+      );
+      const cutOf = (part) => cuts.get(part);
+      const sameCuts = (kept) =>
+        kept?.size === cuts.size && [...cuts].every(([part, each]) => {
+          const other = kept.get(part);
+          return each === other || (!!each && !!other && each.every((value, i) => value === other[i]));
+        });
 
       // The lights, in view space. The model's middle is `distance` in
       // front of the camera; points are placed from it, in model sizes
@@ -3071,12 +3158,13 @@
       });
       if (casts.length) {
         const sheet = atlasFor(casts.length, supersample > 1 ? 2048 : 1024);
-        const key = JSON.stringify([Array.from(model, (value) => +value.toFixed(5)), +distance.toFixed(5), casts.map(({ eye, projection: p }) => [eye.map((value) => +value.toFixed(5)), Array.from(p, (value) => +value.toFixed(5))])]);
-        const fresh = sheet.key !== key || sheet.scene !== scene;
+        const key = JSON.stringify([Array.from(model, (value) => +value.toFixed(5)), +distance.toFixed(5), +shape.displace.toFixed(5), casts.map(({ eye, projection: p }) => [eye.map((value) => +value.toFixed(5)), Array.from(p, (value) => +value.toFixed(5))])]);
+        // The parts change with the scene and with clay's finer mesh
+        const fresh = sheet.key !== key || sheet.parts !== parts || !sameCuts(sheet.cuts);
         casts.forEach(({ i, eye, projection: lightProjection, clip, texel }, k) => {
           const [column, row] = [k % sheet.columns, Math.floor(k / sheet.columns)];
           const matrix = multiply(lightProjection, lookAt(eye, middle, [0, 1, 0]));
-          if (fresh) drawDepth(parts, sheet, matrix, model, distance, turn3, [column * sheet.tile, row * sheet.tile, sheet.tile, sheet.tile]);
+          if (fresh) drawDepth(parts, sheet, matrix, model, distance, turn3, cutOf, [column * sheet.tile, row * sheet.tile, sheet.tile, sheet.tile]);
           matrices.set(matrix, i * 16);
           tiles.set([(column * sheet.tile) / sheet.width, (row * sheet.tile) / sheet.height, sheet.tile / sheet.width, sheet.tile / sheet.height], i * 4);
           clips.set(clip, i * 4);
@@ -3084,12 +3172,13 @@
           shadowed[i] = 1;
         });
         sheet.key = key;
-        sheet.scene = scene;
+        sheet.parts = parts;
+        sheet.cuts = cuts;
       }
       // The depth the camera sees, for ambient occlusion
       if (enhanced) {
         frame.prepass ??= depthTarget(inner, innerHeight, false);
-        drawDepth(parts, frame.prepass, projection, model, distance, turn3);
+        drawDepth(parts, frame.prepass, projection, model, distance, turn3, cutOf);
       }
       gl.useProgram(program);
       gl.uniformMatrix4fv(at.model, false, model);
@@ -3125,7 +3214,6 @@
       gl.uniform1f(at.shininess, settings.shininess / 100);
       gl.uniform1f(at.plain, clamp(settings.plain ?? 0, 0, 100) / 100);
       gl.uniform3fv(at.plainColor, hexToLinear(settings.plainColor ?? DEFAULTS.plainColor));
-      const bare = new Set(settings.bare ?? []);
       gl.uniform1i(at.stylized, settings.highlights === "stylized" ? 1 : 0);
       gl.uniform1i(at.shading, SHADINGS.indexOf(settings.shading) > 0 ? SHADINGS.indexOf(settings.shading) : 0);
       const rgb = (hex, by = 1) => [1, 3, 5].map((at) => (parseInt(hex.slice(at, at + 2), 16) / 255) ** 2.2 * by);
@@ -3145,11 +3233,11 @@
       gl.uniform1f(at.envEdge, Math.cos(((10 + (clamp(settings.envSize ?? 50, 0, 100) / 100) * 160) * Math.PI) / 180));
       gl.uniform1f(at.envSoft, 0.02 + (clamp(settings.envSoftness ?? 40, 0, 100) / 100) * 0.5);
       const metalness = clamp(settings.metalness ?? 0, 0, 100) / 100;
-      const picked = pickedTextures(scene, entry);
       gl.activeTexture(gl.TEXTURE0);
       // Opaque first, then see-through ones over them without hiding what's
-      // behind
-      const alphaMode = ALPHA_MODES.indexOf(settings.alpha) < 0 ? 1 : ALPHA_MODES.indexOf(settings.alpha);
+      // behind, farthest first so nearer ones blend over them at any turn
+      const depthOf = ({ middle }) => model[2] * middle[0] + model[6] * middle[1] + model[10] * middle[2];
+      const backToFront = alphaMode === 0 ? parts : [...parts].sort((a, b) => depthOf(a) - depthOf(b));
       // Glass is drawn twice: its far side first, from within, keeping its
       // depth for how thick the glass is at each point, then its near side
       // over what that shows through it
@@ -3182,7 +3270,7 @@
         }
         for (const pass of [false, true]) {
           gl.depthMask(!pass && !enhanced);
-          for (const part of parts) {
+          for (const part of pass ? backToFront : parts) {
             drawPart(part, pass, side);
           }
         }
@@ -3206,11 +3294,8 @@
         gl.bindVertexArray(part.vao);
         if (!part.uvs) gl.vertexAttrib2f(2, 0, 0);
         if (!part.colors) gl.vertexAttrib4f(3, 1, 1, 1, 1);
-        // A texture picked for its material takes the place of its own,
-        // and shows as it is rather than tinted by the material's color
-        const chosen = part.uvs ? (scene.picked.get(look.name) ?? scene.picked.get("*")) : null;
-        const texture = chosen ? picked.get(chosen.bitmap) : bare.has(textureKey(scene, look)) ? null : part.texture;
-        gl.uniform4fv(at.base, chosen ? [1, 1, 1, look.color[3]] : look.color);
+        const { texture, base } = surfaceOf(part);
+        gl.uniform4fv(at.base, base);
         gl.uniform1i(at.textured, texture ? 1 : 0);
         gl.bindTexture(gl.TEXTURE_2D, texture);
         gl.uniform1f(at.metal, Math.max(look.metal, metalness));
@@ -3335,6 +3420,15 @@
       const pixels = new Uint8ClampedArray(width * height * 4);
       gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      // The image the layer keeps isn't saved blank when something drawn
+      // for it ran the GPU out of memory. What was made is let go, to be
+      // made again
+      if (supersample > 1 && outOfMemory()) {
+        dropTarget(frame);
+        if (atlas?.gl === gl) freeDepthTarget(atlas);
+        atlas = null;
+        return null;
+      }
       // A supersampled one isn't kept: it's large
       if (factor > 1) dropTarget(frame);
       return new ImageData(pixels, width, height);
