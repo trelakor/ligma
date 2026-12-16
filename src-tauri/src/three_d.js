@@ -1094,9 +1094,10 @@
       else if (keyword === "mtllib") named.push(rest.join(" "));
     }
     // Each material from the .mtl that best matches: the one that defines
-    // most of the OBJ's materials, then the one named most like it, then
-    // one it names. Files exported side by side often share a name like
-    // untitled.mtl, or define the same materials
+    // most of the OBJ's materials, then one it names, then the one named
+    // most like it, as the app ranks those it sends. Files exported side
+    // by side often share a name like untitled.mtl, or define the same
+    // materials
     const wanted = new Set([...groups.values()].filter((each) => each.indices.length && each.name).map((each) => each.name));
     const namedKeys = new Set(named.flatMap((name) => [name, ...name.split(/\s+/)]).map((name) => pathOf(name).split("/").pop()));
     const ranked = [];
@@ -1107,7 +1108,7 @@
       const like = similarity(stem, file.replace(/\.mtl$/, ""));
       const isNamed = namedKeys.has(file);
       if (!covered && !(!wanted.size && (isNamed || like === 1))) continue;
-      ranked.push({ key, score: covered * 1000 + Math.floor(like * 100) + (isNamed ? 50 : 0) });
+      ranked.push({ key, score: covered * 1000 + (isNamed ? 200 : 0) + Math.floor(like * 100) });
     }
     ranked.sort((a, b) => b.score - a.score);
     for (const { key } of ranked.slice(0, 6)) {
