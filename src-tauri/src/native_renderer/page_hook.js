@@ -182,6 +182,9 @@
       } else if (message?.method === "sendCanvasFrameToRenderWorker" && frame(message.params)) {
         answer(this, message);
         return;
+      } else if (message?.method === "sampleColorRegionFromRenderTree" && hook.pushTo && !hook.toWorker) {
+        sample(this, message);
+        return;
       }
     } catch (error) {
       hook.error = String(error);
@@ -211,15 +214,50 @@
       lastConvergedSceneGeneration: last.generation,
     };
     hook.answered++;
-    const reply = { jsonrpc: "2.0", id: message.id, result };
+    reply(port, message, result);
+  }
+  function reply(port, message, result) {
+    const data = { jsonrpc: "2.0", id: message.id, result };
     queueMicrotask(() => {
       try {
-        port.dispatchEvent(new MessageEvent("message", { data: reply }));
+        port.dispatchEvent(new MessageEvent("message", { data }));
       } catch (error) {
         hook.error = String(error);
       }
     });
   }
+
+  // The eyedropper asks Figma's worker for the pixels around the pointer,
+  // which has no scene while Ligma draws, so Ligma's asked instead, for one
+  // place at a time. Those asked for meanwhile are all answered with the
+  // last one's, as the pointer's there by then
+  const SAMPLED_WITHIN = 1000;
+  let sampling = null;
+  let sampled = 0;
+  let unsampled = [];
+  function sample(port, message) {
+    unsampled.push({ port, message });
+    if (!sampling) askSample();
+  }
+  function askSample() {
+    sampling = unsampled.length ? unsampled : null;
+    unsampled = [];
+    if (!sampling) return;
+    const { canvasSpacePosition: at, viewportSpacePosition: on, canvasScale, devicePixelRatio: dpr, size } = sampling.at(-1).message.params.input;
+    const scale = canvasScale * dpr;
+    // As the canvas's pixels are on screen, the pointer in the middle one
+    const [x, y] = ["x", "y"].map((axis) => at[axis] - ((on[axis] * dpr) % 1) / scale);
+    const id = ++sampled;
+    const none = () => hook.sampled(id, 0, []);
+    fetch(location.origin + hook.pushTo + "sample", { method: "POST", body: JSON.stringify({ id, x, y, scale, size }), cache: "no-store", credentials: "omit" }).catch(none);
+    setTimeout(none, SAMPLED_WITHIN);
+  }
+  // Called by Ligma with the pixels, RGBA, `size` by `size`
+  hook.sampled = (id, size, pixels) => {
+    if (id !== sampled || !sampling) return;
+    for (const { port, message } of sampling) reply(port, message, { pixels: Uint8Array.from(pixels).buffer, width: size, height: size });
+    askSample();
+  };
 
   // As a file opens, Figma sends the rest of its scene in batches about a
   // second apart. At times the batches stop with nodes in view never sent,
@@ -287,6 +325,10 @@
     for (const update of params.emojiUpdates ?? []) close(update.image);
   }
 
+  // Whether a frame changes the scene, rather than only the view or what's
+  // over it (see `Frame::edits` in tree.rs)
+  const changes = (f) => f.updateMode === 0 || forestLength(f.renderTreeForest) > 16 || !!f.releasedNodeIds?.length;
+
   // True when Ligma takes the frame in place of Figma's worker
   function frame(params) {
     const f = params?.frame;
@@ -297,7 +339,7 @@
     hook.frames++;
     if (hook.frames === 1) handBackUnasked();
     if (!hook.toWorker) loading(f);
-    if (!hook.panels?.dragging && (f.updateMode === 0 || forestLength(f.renderTreeForest) > 16 || f.releasedNodeIds?.length)) hook.playback++;
+    if (!hook.panels?.dragging && changes(f)) hook.playback++;
     if (hook.pushTo) {
       try {
         send(f);
@@ -470,12 +512,31 @@ onmessage = async (event) => {
     const ui = f.uiCommands instanceof Uint8Array ? f.uiCommands : new Uint8Array(0);
     const color = f.backgroundColor ?? {};
     const settings = window.__ligmaNative?.settings?.() ?? null;
+    let guides;
+    try {
+      const { scale = 1, offset } = f.canvasToPixels ?? {};
+      guides = window.__ligmaNative?.guides?.([-(offset?.x ?? 0) / scale, -(offset?.y ?? 0) / scale, (whole[2] * dpr) / scale, (whole[3] * dpr) / scale], changes(f), f.updateMode === 0);
+    } catch {}
+    // While a frame's dragged or an auto layout's items slide, Figma draws
+    // the scene in parts, so they move without it being sent again, and the
+    // root is all but those
+    const { staticLayer, dynamicLayers } = f.renderLayers;
+    const layers = dynamicLayers?.length
+      ? dynamicLayers.map((layer) => ({
+          root: layer.treeRootId,
+          x: layer.offsetToInitialAbsTransform?.x ?? 0,
+          y: layer.offsetToInitialAbsTransform?.y ?? 0,
+          opacity: layer.opacity ?? 1,
+          masks: Array.from(layer.maskAlphaRootIds ?? []),
+        }))
+      : undefined;
     const header = encoder.encode(
       JSON.stringify({
         session,
         seq: ++seq,
         mode: f.updateMode,
-        root: f.canvasRootNodeId,
+        root: layers ? staticLayer.treeRootId : f.canvasRootNodeId,
+        layers,
         released: Array.from(f.releasedNodeIds ?? []),
         // From the corner of the canvas's part in the window
         ox: (f.canvasToPixels?.offset?.x ?? 0) - (cx - whole[0]) * dpr,
@@ -494,6 +555,7 @@ onmessage = async (event) => {
         visible: document.visibilityState === "visible",
         at: systemNow(),
         ui: ui.length,
+        guides,
         page: pageSince(),
       }),
     );

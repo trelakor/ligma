@@ -49,6 +49,9 @@ struct Ctx {
     /// Image fills' original bytes, kept to decode again at a bigger size
     /// when zooming in, without asking Figma again
     encoded: Mutex<Encoded>,
+    /// The image a tab's cropping, by the tab's label and the image's key,
+    /// once it's read for the overlay to show whole
+    cropped: Mutex<Option<(String, String, skia_safe::Image)>>,
     /// Memory the mirrored tab writes its view to every frame, and the tab
     shared: Mutex<Option<(String, crate::webview2::Shared)>>,
     /// What the render and present threads share
@@ -187,6 +190,8 @@ fn start_pushing(webview: &Webview) -> bool {
                     }
                 } else if key == "schema" {
                     use_schema(&body);
+                } else if key == "sample" {
+                    frames().sample(&tab, body);
                 } else if key.starts_with('f') {
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| super::render::trace(|| "frames come over HTTP, not shared memory".into()));
@@ -218,6 +223,8 @@ fn start_pushing(webview: &Webview) -> bool {
 struct Frames {
     waiting: Mutex<Vec<(String, Vec<u8>)>>,
     arrived: Condvar,
+    /// The pixels a tab's eyedropper last asked for
+    sample: Mutex<Option<(String, Vec<u8>)>>,
 }
 
 fn frames() -> &'static Frames {
@@ -236,9 +243,16 @@ impl Frames {
         self.arrived.notify_all();
     }
 
+    fn sample(&self, tab: &str, body: Vec<u8>) {
+        // Locked so it's not missed between a look and a wait for it
+        let _waiting = self.waiting.lock().unwrap();
+        *self.sample.lock().unwrap() = Some((tab.to_string(), body));
+        self.arrived.notify_all();
+    }
+
     fn take(&self, timeout: Duration) -> Vec<(String, Vec<u8>)> {
         let waiting = self.waiting.lock().unwrap();
-        let (mut waiting, _) = self.arrived.wait_timeout_while(waiting, timeout, |waiting| waiting.is_empty()).unwrap();
+        let (mut waiting, _) = self.arrived.wait_timeout_while(waiting, timeout, |waiting| waiting.is_empty() && self.sample.lock().unwrap().is_none()).unwrap();
         std::mem::take(&mut *waiting)
     }
 }
@@ -284,12 +298,21 @@ fn take_frames(ctx: Arc<Ctx>) {
         /// The latest frame whose view's been shown while one before it was
         /// missing (see `show_ahead`)
         ahead: u64,
+        /// Its own, as each tab's frames refer back to the ones before
+        overlay: Option<super::overlay::Decoder>,
     }
+    let new = || Tab { overlay: super::overlay::Decoder::new(), ..Default::default() };
+    let give_up = |why: &str| {
+        log::warn!("native renderer: {why}, so Figma's renderer draws the tab");
+        set_status(why);
+        let framing = ctx.framing.lock().unwrap().as_ref().map(|(tab, _)| tab.clone());
+        *ctx.given_up.lock().unwrap() = framing;
+        stop_framing(&ctx, true);
+    };
     let mut tabs: HashMap<String, Tab> = HashMap::new();
     let mut drawn: Option<String> = None;
     let mut asked: Option<Instant> = None;
     let mut resyncs = 0u32;
-    let mut overlay = super::overlay::Decoder::new();
     while !ctx.stop.load(Ordering::Relaxed) {
         let came = frames().take(Duration::from_millis(100));
         let tab = ctx.framing.lock().unwrap().as_ref().map(|(tab, _)| tab.clone());
@@ -309,7 +332,7 @@ fn take_frames(ctx: Arc<Ctx>) {
                     continue;
                 }
             };
-            let state = tabs.entry(from.clone()).or_default();
+            let state = tabs.entry(from.clone()).or_insert_with(new);
             frame.tab = from;
             if state.session.as_deref() != Some(frame.header.session.as_str()) {
                 // The tab loaded again
@@ -317,6 +340,7 @@ fn take_frames(ctx: Arc<Ctx>) {
                 state.pending.clear();
                 state.next = None;
                 state.ahead = 0;
+                state.overlay = super::overlay::Decoder::new();
             }
             state.pending.insert(frame.header.seq, frame);
             // Too many waiting while parked: it starts from a whole scene
@@ -332,7 +356,7 @@ fn take_frames(ctx: Arc<Ctx>) {
             drawn = None;
             continue;
         };
-        let state = tabs.entry(tab.clone()).or_default();
+        let state = tabs.entry(tab.clone()).or_insert_with(new);
         if drawn.as_ref() != Some(&tab) {
             state.since = super::render::since_epoch_ms();
             drawn = Some(tab);
@@ -360,17 +384,24 @@ fn take_frames(ctx: Arc<Ctx>) {
                         if resyncs > TREE_FAILURES {
                             // Not as expected, so Figma's renderer keeps
                             // drawing the tab
-                            log::warn!("native renderer: Figma's render tree couldn't be followed, so Figma's renderer draws the tab");
-                            set_status("Figma's render tree couldn't be followed");
-                            let framing = ctx.framing.lock().unwrap().as_ref().map(|(tab, _)| tab.clone());
-                            *ctx.given_up.lock().unwrap() = framing;
-                            stop_framing(&ctx, true);
+                            give_up("Figma's render tree couldn't be followed");
                             resyncs = 0;
                         } else if let Some(webview) = current(&ctx) {
                             let _ = webview.eval("window.__ligmaHook?.resync(); dispatchEvent(new Event('resize'))");
                         }
                     }
                 }
+            }
+        }
+        let sample = frames().sample.lock().unwrap().take().filter(|(from, _)| Some(from) == drawn.as_ref());
+        if let Some((_, body)) = sample {
+            answer_sample(&ctx, &body);
+        }
+        // An image the overlay was waiting for, to show as it's cropped
+        let came = ctx.cropped.lock().unwrap().take().filter(|(from, ..)| Some(from) == drawn.as_ref());
+        if let Some((overlay, (_, key, image))) = state.overlay.as_mut().zip(came) {
+            if let Some(again) = overlay.arrived(&key, image) {
+                ctx.hub.redrawn(Some(again));
             }
         }
         while let Some(seq) = state.next {
@@ -381,7 +412,25 @@ fn take_frames(ctx: Arc<Ctx>) {
                 resyncs = resyncs.saturating_sub(1);
             }
             let shown = seq <= state.ahead;
-            pass_on(&ctx, &mut overlay, frame, state.since, shown);
+            pass_on(&ctx, &mut state.overlay, frame, state.since, shown);
+        }
+        if let Some((key, width)) = state.overlay.as_mut().and_then(super::overlay::Decoder::wanted) {
+            if let Some((tab, webview)) = drawn.clone().zip(current(&ctx)) {
+                let ctx = ctx.clone();
+                std::thread::spawn(move || match fetch_image(&ctx, &webview, &key, width as f64) {
+                    Ok(fetched) => {
+                        // Taken within a tenth of a second, frames or not
+                        *ctx.cropped.lock().unwrap() = Some((tab, key, fetched.image));
+                    }
+                    Err(error) => log::warn!("native renderer: the image being cropped couldn't be read: {error}"),
+                });
+            }
+        }
+        if state.overlay.as_ref().is_some_and(super::overlay::Decoder::lost) {
+            give_up("What Figma draws over the canvas couldn't be read");
+            state.overlay = super::overlay::Decoder::new();
+            state.next = None;
+            continue;
         }
         // One missing a while is lost, so Figma sends the whole scene again.
         // Meanwhile the view goes on moving with the frames after it, over
@@ -389,7 +438,7 @@ fn take_frames(ctx: Arc<Ctx>) {
         if let Some(next) = state.next.filter(|_| !state.pending.is_empty()) {
             let from = state.ahead.max(next) + 1;
             for (&seq, frame) in state.pending.range(from..) {
-                show_ahead(&ctx, &mut overlay, frame);
+                show_ahead(&ctx, &mut state.overlay, frame);
                 state.ahead = seq;
             }
             let since = *state.gap.get_or_insert_with(Instant::now);
@@ -403,6 +452,35 @@ fn take_frames(ctx: Arc<Ctx>) {
     }
 }
 
+/// What the eyedropper asks for, see `sample` in page_hook.js: the pixels
+/// around a point of the canvas, `scale` of them a unit
+#[derive(serde::Deserialize)]
+struct Sample {
+    id: u64,
+    x: f64,
+    y: f64,
+    scale: f64,
+    size: u32,
+}
+
+/// Has the pixels `body` asks for drawn and handed to the tab
+fn answer_sample(ctx: &Ctx, body: &[u8]) {
+    let Some((sample, webview)) = serde_json::from_slice::<Sample>(body).ok().zip(current(ctx)) else { return };
+    let Sample { id, x, y, scale, size } = sample;
+    if !(scale > 0.0 && scale.is_finite() && (1..=256).contains(&size)) {
+        return;
+    }
+    // The point is the corner of the pixel in the middle
+    let before = (size / 2) as f64 / scale;
+    let side = (size as f64 / scale) as f32;
+    let bounds = skia_safe::Rect::from_xywh((x - before) as f32, (y - before) as f32, side, side);
+    let reply = move |pixels: Option<Vec<u8>>| {
+        let size = if pixels.is_some() { size } else { 0 };
+        let _ = webview.eval(format!("window.__ligmaHook?.sampled({id}, {size}, {:?})", pixels.unwrap_or_default()));
+    };
+    let _ = ctx.messages.send(Msg::Sample { bounds, size, reply: Box::new(reply) });
+}
+
 /// Hands `frame`, the next in order, to the render and present threads,
 /// the present thread unless it's `shown` already (see `show_ahead`).
 /// Frames sent before `since`, in ms since 1970, aren't timed
@@ -411,8 +489,10 @@ fn pass_on(ctx: &Ctx, overlay: &mut Option<super::overlay::Decoder>, frame: supe
         super::mark(|| "drawing Figma's render tree".into());
         set_status("Drawing");
     }
+    // Read even where it's shown already, as the next may refer back to it
+    let drawn = overlay.as_mut().and_then(|overlay| overlay.decode(frame.ui(), frame.place(), frame.header.guides.as_deref()));
     if !shown {
-        show(ctx, overlay, &frame, since);
+        show(ctx, drawn, &frame, since);
     }
     let _ = ctx.messages.send(Msg::Frame(Box::new(frame)));
 }
@@ -422,14 +502,14 @@ fn pass_on(ctx: &Ctx, overlay: &mut Option<super::overlay::Decoder>, frame: supe
 /// for that one, or for the whole scene again
 fn show_ahead(ctx: &Ctx, overlay: &mut Option<super::overlay::Decoder>, frame: &super::tree::Frame) {
     if ctx.tree.load(Ordering::Relaxed) {
-        show(ctx, overlay, frame, f64::INFINITY);
+        let drawn = overlay.as_mut().and_then(|overlay| overlay.decode_ahead(frame.ui(), frame.place(), frame.header.guides.as_deref()));
+        show(ctx, drawn, frame, f64::INFINITY);
     }
 }
 
-fn show(ctx: &Ctx, overlay: &mut Option<super::overlay::Decoder>, frame: &super::tree::Frame, since: f64) {
+fn show(ctx: &Ctx, drawn: super::overlay::Overlay, frame: &super::tree::Frame, since: f64) {
     let view = frame.view();
     follow_canvas(ctx, &view);
-    let drawn = overlay.as_mut().and_then(|overlay| overlay.decode(frame.ui()));
     // Figma's part: from the input it answers, or from the start of the
     // page's frame it was made in. Input from long before isn't what it
     // answers, and one made outside a page's frame, as something loaded, has
@@ -787,6 +867,7 @@ fn open(app: &AppHandle) -> Result<(), String> {
         resync: AtomicBool::new(false),
         busy: AtomicBool::new(false),
         encoded: Mutex::new(Encoded::default()),
+        cropped: Mutex::new(None),
         shared: Mutex::new(None),
         hub: Arc::new(Hub::new((size.width, size.height))),
         replaced: Mutex::new(Vec::new()),

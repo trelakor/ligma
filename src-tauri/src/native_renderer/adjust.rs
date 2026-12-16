@@ -30,6 +30,19 @@ impl Adjust {
         }
     }
 
+    /// As Figma sends its renderer them, by the names it gives them there
+    pub fn sent(get: impl Fn(&str) -> f32) -> Self {
+        Self {
+            exposure: get("exposure"),
+            contrast: get("contrast") / 0.3,
+            saturation: get("vibrance"),
+            temperature: get("temperature"),
+            tint: get("tint"),
+            highlights: get("highlights"),
+            shadows: get("shadows"),
+        }
+    }
+
     fn values(&self) -> [f32; 7] {
         [self.exposure, self.contrast, self.saturation, self.temperature, self.tint, self.highlights, self.shadows]
     }

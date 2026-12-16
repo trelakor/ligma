@@ -158,6 +158,9 @@ pub enum Msg {
     /// `height`, and send back its pixels, RGBA with straight alpha. With
     /// `backdrop`, over everything drawn before it
     Offscreen { id: String, bounds: Rect, width: u32, height: u32, backdrop: bool, reply: Sender<Option<Offscreen>> },
+    /// Draw the scene over `bounds`, `size` pixels a side, over the page's
+    /// color, and hand back its pixels, RGBA with straight alpha
+    Sample { bounds: Rect, size: u32, reply: Box<dyn FnOnce(Option<Vec<u8>>) + Send> },
     /// Draw each view as the window would, offscreen at the size of
     /// Figma's canvas, and send back each frame's time in ms, cold (no
     /// tiles kept) and then warm
@@ -5771,6 +5774,7 @@ impl Painter {
                 self.release();
                 self.dirty = true;
             }
+            Msg::Sample { bounds, size, reply } => reply(self.sample(bounds, size)),
             Msg::HitTest { points, reply } => {
                 let _ = reply.send(points.iter().map(|&point| self.hit(point)).collect());
             }
@@ -5995,7 +5999,8 @@ impl Painter {
         }
         // A whole scene sent again as it was, as Figma does for a new worker
         // of its own, isn't taken in again, a third of a second of a big one
-        let whole_sum = (frame.header.mode == 0).then(|| forest_sum(frame.forest(), frame.header.root));
+        // Nor compared where parts of it are drawn apart, which move
+        let whole_sum = (frame.header.mode == 0 && frame.header.layers.is_empty()).then(|| forest_sum(frame.forest(), frame.header.root));
         let again = whole_sum.is_some() && whole_sum == self.whole_sum && self.tree.is_some();
         if again && !restored {
             trace(|| format!("frame {} mode=0 the same as the last whole scene", frame.header.seq));
@@ -6014,7 +6019,7 @@ impl Painter {
             }
         }
         let start = Instant::now();
-        let root = tree.root;
+        let roots = tree.roots.clone();
         let applied = match if again { Ok(Default::default()) } else { tree.apply(&frame) } {
             Ok(applied) => applied,
             Err(error) => {
@@ -6032,7 +6037,7 @@ impl Painter {
         let applied_ms = start.elapsed().as_secs_f64() * 1000.0;
         // Nothing of the tree changed, as for a frame that only moves
         // Figma's overlay, so its units are as they were
-        let same = !first && frame.header.mode != 0 && applied.new_nodes.is_empty() && frame.header.released.is_empty() && tree.root == root;
+        let same = !first && frame.header.mode != 0 && applied.new_nodes.is_empty() && frame.header.released.is_empty() && tree.roots == roots;
         // What custom effects of nodes gone drew goes with them. That of
         // nodes that changed, as they do over and over as a file loads, is
         // kept for what they are now, shown till their effects have run
@@ -8671,6 +8676,27 @@ impl Painter {
             return None;
         }
         Some(Offscreen { pixels, approximate_reason: reason, waiting, under: false })
+    }
+
+    fn sample(&mut self, bounds: Rect, size: u32) -> Option<Vec<u8>> {
+        let under = self.tree.as_ref()?.header.as_ref()?.bg;
+        let mut pixels = match self.vello_ready() {
+            true => self.vello_offscreen(bounds, size, size)?.pixels,
+            false => {
+                let view = View { x: bounds.left as f64, y: bounds.top as f64, w: bounds.width() as f64, h: bounds.height() as f64, ..self.view.clone()? };
+                self.render_view(&view, size, size)?.0
+            }
+        };
+        for pixel in pixels.chunks_exact_mut(4) {
+            let over = pixel[3] as f32 / 255.0;
+            let alpha = over + under[3] * (1.0 - over);
+            for c in 0..3 {
+                let color = pixel[c] as f32 * over + under[c] * 255.0 * under[3] * (1.0 - over);
+                pixel[c] = (color / alpha.max(1e-6)).round() as u8;
+            }
+            pixel[3] = (alpha * 255.0).round() as u8;
+        }
+        Some(pixels)
     }
 
     /// `bounds` as Vello draws the view, `width` by `height` from exactly

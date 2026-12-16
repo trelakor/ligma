@@ -141,6 +141,194 @@
     }
   };
 
+  // Layout guides. Figma's renderer gets them only as triangles in its main
+  // thread's memory, out of reach, so Ligma's given the frames in view that
+  // have them, and where, to draw them itself. Those frames are found by
+  // walking the page while the browser's idle, the outermost first, and
+  // again a while after an edit, as nothing says what it added. Where each
+  // is and its guides are read as a frame that changes the scene goes, which
+  // takes some 20 us each, so they keep up with what's dragged
+  const guides = {
+    page: null,
+    // By id, each a node and how it was when last read
+    frames: new Map(),
+    walk: 0,
+    walking: false,
+    nextWalk: 0,
+    edited: false,
+    // What was last handed over, as JSON, the part of the canvas it's for,
+    // and what's to be next when it's been read between frames
+    sent: "",
+    area: null,
+    ready: null,
+    timer: 0,
+  };
+  const guidesShown = () => {
+    const state = figmaState();
+    try {
+      return !!(state?.prefs.editorPreferences().showFrameGrids.getCopy() || state?.view?.canvasViewState().showFrameGridsViewOnly?.getCopy());
+    } catch {
+      return false;
+    }
+  };
+  const gridsOf = (node) => ("layoutGrids" in node ? node.layoutGrids.filter((grid) => grid.visible !== false) : []);
+  const crosses = ([x, y, width, height], [left, top, w, h]) => x < left + w && x + width > left && y < top + h && y + height > top;
+  const meet = ([x, y, width, height], [left, top, w, h]) => {
+    const [l, t] = [Math.max(x, left), Math.max(y, top)];
+    return [l, t, Math.max(0, Math.min(x + width, left + w) - l), Math.max(0, Math.min(y + height, top + h) - t)];
+  };
+  // Where `node` is, whether it's turned or hidden, and the part of the
+  // canvas the frames it's in clip it to. `places` has those read already
+  const placeOf = (node, places) => {
+    let place = places.get(node.id);
+    if (!place) {
+      const [[a, b, x], [, d, y]] = node.absoluteTransform;
+      const parent = node.parent;
+      const outer = parent && "absoluteTransform" in parent ? placeOf(parent, places) : null;
+      place = { box: [x, y, node.width, node.height], turned: Math.abs(b) > 1e-4 || a < 0 || d < 0, hidden: !node.visible || !!outer?.hidden, clip: outer?.clip ?? null };
+      if (parent?.clipsContent && outer && !outer.turned) place.clip = place.clip ? meet(outer.box, place.clip) : outer.box;
+      places.set(node.id, place);
+    }
+    return place;
+  };
+  // `node` and its layout guides, as tree.rs takes them (`Guides`)
+  const guidesOf = (node, places) => {
+    const { box, turned, hidden, clip } = placeOf(node, places);
+    // Figma shows none on a turned frame
+    const grids = turned || hidden ? [] : gridsOf(node);
+    return {
+      frame: box,
+      clip: clip ?? box,
+      grids: grids.map(({ pattern, alignment, count, gutterSize, offset, sectionSize, color: { r, g, b, a } }) => ({
+        kind: pattern,
+        align: alignment ?? "MIN",
+        // All that fit, which JSON has no number for
+        count: Number.isFinite(count) ? count : null,
+        gutter: gutterSize ?? 0,
+        offset: offset ?? 0,
+        size: sectionSize ?? 0,
+        color: [r, g, b, a],
+      })),
+    };
+  };
+  async function findGuides(page) {
+    const mine = ++guides.walk;
+    const found = new Set();
+    const queue = [page];
+    const idle = () => new Promise((resolve) => requestIdleCallback(resolve, { timeout: 1000 }));
+    guides.walking = true;
+    guides.edited = false;
+    let busy = 0;
+    let deadline = await idle();
+    let slice = performance.now();
+    for (let at = 0; at < queue.length; at++) {
+      const room = deadline.didTimeout ? performance.now() - slice < 2 : deadline.timeRemaining() > 1;
+      if (!room) {
+        busy += performance.now() - slice;
+        deadline = await idle();
+        slice = performance.now();
+      }
+      if (mine !== guides.walk) return;
+      const node = queue[at];
+      queue[at] = null;
+      try {
+        if (node !== page && !node.visible) continue;
+        if (gridsOf(node).length) {
+          found.add(node.id);
+          if (!guides.frames.has(node.id)) readLater();
+          guides.frames.set(node.id, { node, as: guidesOf(node, new Map()) });
+        }
+        if ("children" in node) queue.push(...node.children);
+      } catch {}
+    }
+    for (const id of guides.frames.keys()) if (!found.has(id)) guides.frames.delete(id);
+    guides.walking = false;
+    guides.nextWalk = performance.now() + Math.max(5000, 20 * (busy + performance.now() - slice));
+    readLater();
+  }
+  // Those in `area` of the canvas, read for no longer than `limit` ms: past
+  // it they're as they last were, and `late`
+  function readGuides(area, limit) {
+    const began = performance.now();
+    const places = new Map();
+    // What's selected first, as it's what's dragged
+    const order = new Map();
+    for (const node of api()?.currentPage.selection.slice(0, 16) ?? []) {
+      if (!guides.frames.has(node.id) && gridsOf(node).length) guides.frames.set(node.id, { node, as: null });
+      if (guides.frames.has(node.id)) order.set(node.id, guides.frames.get(node.id));
+    }
+    for (const [id, frame] of guides.frames) order.set(id, frame);
+    const shown = [];
+    let late = false;
+    for (const [id, frame] of order) {
+      if (frame.as && !crosses(frame.as.frame, area)) continue;
+      if (frame.as && performance.now() - began > limit) {
+        late = true;
+      } else {
+        try {
+          frame.as = guidesOf(frame.node, places);
+        } catch {
+          // Gone
+          guides.frames.delete(id);
+          continue;
+        }
+      }
+      if (frame.as.grids.length && crosses(frame.as.frame, area)) shown.push([id, frame.as]);
+    }
+    shown.sort(([a], [b]) => (a < b ? -1 : 1));
+    return { shown: shown.map(([, as]) => as), late };
+  }
+  // Reads them all between frames and has Figma draw one to take them, as it
+  // draws none while nothing changes
+  function readLater() {
+    guides.timer ||= setTimeout(() => {
+      guides.timer = 0;
+      if (!guides.area) return;
+      const { shown } = readGuides(guides.area, Infinity);
+      if (JSON.stringify(shown) === guides.sent) return;
+      guides.ready = shown;
+      dispatchEvent(new Event("resize"));
+    }, 100);
+  }
+  // The layout guides of a frame of Figma's that shows `view` of the canvas,
+  // whether it `edits` the scene or is of the `whole` of it, or undefined
+  // when they're as they were in the one before
+  function guidesIn(view, edits, whole) {
+    const page = guidesShown() ? api()?.currentPage : null;
+    if (!page) {
+      if (!guides.page) return undefined;
+      guides.walk++;
+      Object.assign(guides, { page: null, walking: false, area: null, ready: null, sent: "" });
+      guides.frames.clear();
+      return [];
+    }
+    if (page.id !== guides.page) {
+      Object.assign(guides, { page: page.id, area: null, ready: null });
+      guides.frames.clear();
+      findGuides(page);
+    } else {
+      guides.edited ||= edits;
+      if (guides.edited && !guides.walking && performance.now() > guides.nextWalk) findGuides(page);
+    }
+    const [x, y, width, height] = view;
+    const area = guides.area;
+    const within = area && x >= area[0] && y >= area[1] && x + width <= area[0] + area[2] && y + height <= area[1] + area[3];
+    let shown = edits ? null : guides.ready;
+    guides.ready = null;
+    if (!shown) {
+      if (within && !edits && !whole) return undefined;
+      // Some way around it too, so as not to be read again as it's panned
+      if (!within) guides.area = [x - width, y - height, 3 * width, 3 * height];
+      const read = readGuides(guides.area, 1);
+      if (read.late) readLater();
+      shown = read.shown;
+    }
+    const json = JSON.stringify(shown);
+    if (json === guides.sent && !whole) return undefined;
+    guides.sent = json;
+    return shown;
+  }
+
   const store = new Map();
   let next = 0;
   // Keys differ from the last time the page loaded, as Ligma may still
@@ -1049,6 +1237,7 @@
     settings() {
       return { preview: pixelPreview(), ...display() };
     },
+    guides: guidesIn,
 
     // Hands Ligma results at `path` on this site from now on
     pushTo(path) {

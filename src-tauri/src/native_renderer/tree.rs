@@ -100,6 +100,54 @@ fn count(what: usize, n: u64) {
     COUNTED[what].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// A frame's layout guides, which Figma's renderer gets only as triangles in
+/// its main thread's memory, so page.js reads them
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Guides {
+    /// The frame, and what's shown of it by those it's in that clip: left,
+    /// top, width and height on the canvas
+    pub frame: [f64; 4],
+    pub clip: [f64; 4],
+    pub grids: Vec<Grid>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Grid {
+    pub kind: Kind,
+    #[serde(default)]
+    pub align: Align,
+    /// Columns or rows, or as many as there's room for
+    #[serde(default)]
+    pub count: Option<f64>,
+    #[serde(default)]
+    pub gutter: f64,
+    #[serde(default)]
+    pub offset: f64,
+    /// Of a square of the grid, or a column or row that isn't stretched
+    #[serde(default)]
+    pub size: f64,
+    /// Straight RGBA, 0 to 1
+    pub color: [f32; 4],
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum Kind {
+    Grid,
+    Columns,
+    Rows,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum Align {
+    #[default]
+    Min,
+    Center,
+    Max,
+    Stretch,
+}
+
 /// What page_hook.js sends with each frame, ahead of its forest
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Header {
@@ -108,6 +156,9 @@ pub struct Header {
     /// 0 for a whole scene, 1 for what changed
     pub mode: u32,
     pub root: u32,
+    /// What's drawn over `root`, where Figma draws the scene in parts
+    #[serde(default)]
+    pub layers: Vec<Layer>,
     #[serde(default)]
     pub released: Vec<u32>,
     /// Figma's canvas to device pixels: `pixel = point · scale + offset`
@@ -142,10 +193,28 @@ pub struct Header {
     /// Bytes of what Figma draws over the canvas, after the forest
     #[serde(default)]
     pub ui: usize,
+    /// The layout guides shown, where they're not as in the frame before
+    #[serde(default)]
+    pub guides: Option<Vec<Guides>>,
     /// For tracing: what the page went through since the frame before, see
     /// `pageLog` in page_hook.js
     #[serde(default)]
     pub page: Option<serde_json::Value>,
+}
+
+/// A part of the scene Figma draws apart, for it to move without the scene
+/// being sent again: a frame as it's dragged or an auto layout's item as it
+/// slides, and what's over it
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Layer {
+    pub root: u32,
+    /// How far it's from where its nodes put it
+    pub x: f32,
+    pub y: f32,
+    pub opacity: f32,
+    /// Nodes that clip it, where they are
+    #[serde(default)]
+    pub masks: Vec<u32>,
 }
 
 fn no_outline() -> f64 {
@@ -185,6 +254,12 @@ impl Frame {
 
     pub fn ui(&self) -> &[u8] {
         &self.body[self.body.len() - self.header.ui..]
+    }
+
+    /// Where the frame shows the canvas
+    pub fn place(&self) -> super::overlay::Place {
+        let h = &self.header;
+        super::overlay::Place { scale: h.scale, origin: (h.ox, h.oy), size: (h.cw * h.dpr, h.ch * h.dpr), dpr: h.dpr }
     }
 
     /// Whether the frame changes the scene, rather than only what's over
@@ -554,11 +629,11 @@ fn own_hash(node: &Node) -> (u64, u64) {
         if let Some(batch) = glyph_batch {
             let rt::GlyphBatch { glyphs, decoration_paths, should_round_y, extra } = &**batch;
             let _ = write!(HashWrite(&mut hasher), "{should_round_y:?}{extra:?}");
-            for rt::Glyph { path, position, font_size, rotation, style_id, emoji_paints, extra } in glyphs {
+            for rt::Glyph { path, position, font_size, rotation, style_id, emoji_paints, preserve_fractional_y, extra } in glyphs {
                 path.as_deref().map(path_hash).hash(&mut hasher);
                 let [x, y] = position.unwrap_or([f32::NAN; 2]);
                 floats(&mut hasher, &[x, y, font_size.unwrap_or(f32::NAN), rotation.unwrap_or(f32::NAN)]);
-                style_id.hash(&mut hasher);
+                (style_id, preserve_fractional_y).hash(&mut hasher);
                 if !emoji_paints.is_empty() || !extra.is_empty() {
                     let _ = write!(HashWrite(&mut hasher), "{emoji_paints:?}{extra:?}");
                 }
@@ -603,7 +678,12 @@ pub(super) const DEPTH: u8 = 96;
 pub struct Tree {
     pub forest: Forest,
     schema: &'static Schema,
-    pub root: Option<u32>,
+    /// What's drawn, the scene and any parts over it, bottom first
+    pub roots: Vec<u32>,
+    /// The nodes made here for the parts over the scene, see `layer`
+    layers: Vec<(Layer, Vec<u32>)>,
+    /// The id last given to one
+    made_id: u32,
     pub header: Option<Header>,
     info: RwLock<IdMap<u32, Info>>,
     /// What's worked out of each 3D node reached from flat content, see
@@ -655,6 +735,10 @@ struct Places {
     all: Vec<(Matrix, Arc<[(u32, Matrix)]>, usize)>,
 }
 
+/// How many ids at the end of them nodes made here take in turn, which
+/// Figma, counting from the start, doesn't reach
+const MADE_IDS: u32 = 1 << 24;
+
 /// Changes with more nodes on the way to what changed than this split
 /// nothing, as a change that big is more than an edit, and splitting it all
 /// makes thousands of units
@@ -672,7 +756,9 @@ impl Tree {
         Tree {
             forest: Forest::new(),
             schema,
-            root: None,
+            roots: Vec::new(),
+            layers: Vec::new(),
+            made_id: 0,
             header: None,
             info: RwLock::default(),
             plans: Mutex::default(),
@@ -694,7 +780,7 @@ impl Tree {
     /// send it whole again
     pub fn apply(&mut self, frame: &Frame) -> Result<rt::Applied, String> {
         let header = &frame.header;
-        if header.mode != 0 && self.root.is_none() {
+        if header.mode != 0 && self.roots.is_empty() {
             return Err("a change before the whole scene".into());
         }
         if header.mode == 0 {
@@ -705,21 +791,33 @@ impl Tree {
             let _span = super::span::span("keep tree");
             (header.mode == 0).then(|| self.forest.nodes.clone())
         };
-        if header.mode != 0 && !header.released.is_empty() {
+        // With the nodes made for parts over the scene that aren't as they
+        // were, which a whole scene lets go of itself
+        let mut released = header.released.clone();
+        if header.mode != 0 {
+            released.extend(self.layers.iter().filter(|(layer, _)| !header.layers.contains(layer)).flat_map(|(_, made)| made));
+        }
+        let released = &released;
+        if header.mode != 0 && !released.is_empty() {
             let _span = super::span::span("parts let go");
-            self.note_parts(&header.released);
+            self.note_parts(released);
         }
-        let applied = {
+        let mut applied = {
             let _span = super::span::span("decode tree");
-            self.forest.apply(frame.forest(), header.mode, &header.released, self.schema)?
+            self.forest.apply(frame.forest(), header.mode, released, self.schema)?
         };
-        if !self.forest.nodes.contains_key(&header.root) {
-            self.root = None;
-            return Err(format!("root {} isn't there", header.root));
+        if header.mode == 0 {
+            self.layers.clear();
         }
+        self.roots.clear();
+        if let Some(missing) = std::iter::once(&header.root).chain(header.layers.iter().flat_map(|layer| std::iter::once(&layer.root).chain(&layer.masks))).find(|id| !self.forest.nodes.contains_key(id)) {
+            return Err(format!("root {missing} isn't there"));
+        }
+        self.roots.push(header.root);
+        self.layer(&header.layers, &mut applied.new_nodes);
         let before = {
             let _span = super::span::span("hash nodes");
-            self.renew(&applied, previous.as_ref(), &header.released)
+            self.renew(&applied, previous.as_ref(), released)
         };
         let mut info = self.info.write().unwrap();
         match before {
@@ -729,7 +827,7 @@ impl Tree {
             // much of taking a scene
             Some(before) => info.retain(|id, _| before.get(id).is_some_and(|content| self.contents.get(id) == Some(content))),
             None => {
-                for id in &header.released {
+                for id in released {
                     info.remove(id);
                 }
             }
@@ -739,18 +837,17 @@ impl Tree {
         if header.mode == 0 {
             plans.clear();
         } else {
-            for id in &header.released {
+            for id in released {
                 plans.remove(id);
             }
         }
-        if header.mode == 0 || !header.released.is_empty() {
+        if header.mode == 0 || !released.is_empty() {
             self.paths.lock().unwrap().retain(|_, (path, _)| path.strong_count() > 0);
             self.patterns.lock().unwrap().clear();
         } else if !applied.new_nodes.is_empty() {
             // A pattern's source can change
             self.patterns.lock().unwrap().clear();
         }
-        self.root = Some(header.root);
         self.header = Some(header.clone());
         if header.mode == 0 {
             *self.made.get_mut().unwrap() = Made::default();
@@ -765,6 +862,44 @@ impl Tree {
             }
         }
         Ok(applied)
+    }
+
+    /// Puts the parts over the scene in `roots`, each in nodes made here
+    /// that move, fade and clip it, so it's drawn and what changed is told
+    /// as for any other node. Those of a part as it was are kept, and new
+    /// ones, under ids not used before, put in `new`, each after those
+    /// it's of
+    fn layer(&mut self, layers: &[Layer], new: &mut Vec<u32>) {
+        let mut was = std::mem::take(&mut self.layers);
+        for layer in layers {
+            let made = match was.iter().position(|(was, _)| was == layer) {
+                Some(index) => was.swap_remove(index).1,
+                None => {
+                    let mut made = Vec::new();
+                    let mut top = layer.root;
+                    let mut put = |node: Node| {
+                        self.made_id = (self.made_id + 1) % MADE_IDS;
+                        let id = u32::MAX - self.made_id;
+                        self.forest.nodes.insert(id, Arc::new(Node { id, ..node }));
+                        made.push(id);
+                        id
+                    };
+                    if (layer.x, layer.y) != (0.0, 0.0) {
+                        top = put(Node { op: Op::StaticTransformBinding, child: Some(top), transform: Some([1.0, 0.0, layer.x, 0.0, 1.0, layer.y]), ..Node::default() });
+                    }
+                    if layer.opacity < 1.0 {
+                        top = put(Node { op: Op::Blend, child: Some(top), opacity: Some(layer.opacity), ..Node::default() });
+                    }
+                    for &mask in &layer.masks {
+                        top = put(Node { op: Op::Mask, alpha_node: Some(mask), color_node: Some(top), mask_op: Some(MaskOpType::Normal), ..Node::default() });
+                    }
+                    new.extend(&made);
+                    made
+                }
+            };
+            self.roots.push(made.last().copied().unwrap_or(layer.root));
+            self.layers.push((layer.clone(), made));
+        }
     }
 
     /// Of a change's `new` nodes, those with some of their children, or
@@ -1206,13 +1341,15 @@ impl Tree {
         let last = std::mem::take(&mut *self.last_units.lock().unwrap());
         let made = std::mem::take(&mut *self.made.lock().unwrap());
         let mut regrouping = Regrouping { last: &last, broken: Default::default(), made, subtrees: IdMap::default(), hot: 0, owned: 0, keys: Vec::new(), shared: None };
-        if let Some(root) = self.root {
+        if !self.roots.is_empty() {
             let mut places = self.hot_places.lock().unwrap();
             // While an edit goes on, those split as it started stay so too,
             // as coming together again redrew all they hold as changed
             let going = places.values().any(|at| at.elapsed() < HOT_KEPT);
             places.retain(|_, at| at.elapsed() < if going { HOT_KEPT_EDITING } else { HOT_KEPT });
-            self.expand(root, 0, &mut places, Matrix::default(), &mut Vec::new(), 0, None, &mut regrouping, &mut out);
+            for (index, &root) in self.roots.iter().enumerate() {
+                self.expand(root, index as u64, &mut places, Matrix::default(), &mut Vec::new(), 0, None, &mut regrouping, &mut out);
+            }
         }
         *self.made.lock().unwrap() = Made { units: out.clone(), subtrees: regrouping.subtrees };
         let broken = regrouping.broken;
@@ -1638,7 +1775,7 @@ impl Tree {
     /// Ids of nodes under the absolute `point`, from the top-level one down
     pub fn hit(&self, point: (f32, f32)) -> Vec<String> {
         let mut out = Vec::new();
-        let Some(root) = self.root else {
+        let Some(&root) = self.roots.first() else {
             return out;
         };
         let mut id = root;
@@ -2781,15 +2918,15 @@ pub(super) fn image_key(paint: &rt::Paint) -> Option<String> {
     let hash = image.hex();
     Some(match paint.filter_color_adjust {
         Some(adjust) => {
-            let adjust = Adjust {
-                exposure: adjust.exposure,
-                contrast: adjust.contrast / 0.3,
-                saturation: adjust.vibrance,
-                temperature: adjust.temperature,
-                tint: adjust.tint,
-                highlights: adjust.highlights,
-                shadows: adjust.shadows,
-            };
+            let adjust = Adjust::sent(|name| match name {
+                "exposure" => adjust.exposure,
+                "contrast" => adjust.contrast,
+                "vibrance" => adjust.vibrance,
+                "temperature" => adjust.temperature,
+                "tint" => adjust.tint,
+                "highlights" => adjust.highlights,
+                _ => adjust.shadows,
+            });
             if adjust == Adjust::default() { hash } else { format!("{hash}#{}", adjust.key()) }
         }
         None => hash,
@@ -2853,4 +2990,32 @@ pub(super) fn single_draw(tree: &Tree, id: u32) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draws_parts_over_the_scene() {
+        let mut tree = Tree::new(Schema::bundled());
+        for id in 1..=4 {
+            tree.forest.nodes.insert(id, Arc::new(Node { id, op: Op::Group, ..Node::default() }));
+        }
+        let part = |root, x, masks: &[u32]| Layer { root, x, y: 0.0, opacity: 1.0, masks: masks.to_vec() };
+        let mut new = Vec::new();
+        tree.layer(&[part(2, 5.0, &[4]), part(3, 0.0, &[])], &mut new);
+        // Moved, then clipped where it was. What's over it is as it came
+        let [moved, clipped] = new[..] else { panic!("{new:?}") };
+        assert_eq!(tree.roots, [clipped, 3]);
+        assert_eq!(tree.node(clipped).map(|node| (node.op, node.alpha_node, node.color_node)), Some((Op::Mask, Some(4), Some(moved))));
+        assert_eq!(tree.node(moved).map(|node| (node.child, node.transform)), Some((Some(2), Some([1.0, 0.0, 5.0, 0.0, 1.0, 0.0]))));
+        // One that stays where it is keeps its nodes, one that moves doesn't
+        tree.roots.clear();
+        new.clear();
+        tree.layer(&[part(2, 5.0, &[4]), part(3, 1.0, &[])], &mut new);
+        assert_eq!(new.len(), 1);
+        assert!(![moved, clipped].contains(&new[0]));
+        assert_eq!(tree.roots, [clipped, new[0]]);
+    }
 }

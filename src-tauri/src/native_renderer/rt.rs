@@ -672,6 +672,8 @@ slots!(PaintS {
     GradientColorProfile: "gradientColorProfile", false, Expect::Enum(ColorProfile::NAMES);
     MediaGeneration: "mediaGeneration", false, N;
     VideoFillPaintId: "videoFillPaintId", false, Rc(Rec::Guid);
+    HtmlCanvasEpoch: "htmlCanvasEpoch", false, N;
+    HtmlCanvasRegistrationId: "htmlCanvasRegistrationId", false, N;
 });
 
 slots!(ImageS {
@@ -687,6 +689,10 @@ slots!(ChainEntryS {
     CodeComponentId: "codeComponentId", false, St;
     ParamsJson: "paramsJson", false, St;
     OccurrenceId: "occurrenceId", false, St;
+    TimelineOffsetUs: "timelineOffsetUs", false, N;
+    PlaybackDurationUs: "playbackDurationUs", false, N;
+    StartTimeUs: "startTimeUs", false, N;
+    UseBackdropInput: "useBackdropInput", false, N;
 });
 
 slots!(EffectTextureS {
@@ -704,6 +710,7 @@ slots!(GlyphS {
     Rotation: "rotation", false, N;
     StyleId: "styleID", false, N;
     EmojiPaintIndices: "emojiPaintIndices", true, N;
+    PreserveFractionalY: "preserveFractionalY", false, N;
 });
 
 slots!(GlyphMetadataS {
@@ -830,6 +837,7 @@ slots!(NodeS {
     SpatialCompositionChildIds: "spatialCompositionChildIds", true, N;
     VolatileMaxTransformScale: "volatileMaxTransformScale", false, N;
     LocalBackdropIndex: "localBackdropIndex", false, N;
+    CustomEffectBackdropLocalBounds: "customEffectBackdropLocalBounds", false, Rc(Rec::Rect);
 });
 
 const AFFINE: &[Spec] = nums!("m00", "m01", "m02", "m10", "m11", "m12");
@@ -1099,6 +1107,13 @@ pub struct ChainEntry {
     pub code_component_id: Option<String>,
     pub params_json: Option<String>,
     pub occurrence_id: Option<String>,
+    /// When it plays on the file's timeline, in microseconds
+    pub timeline_offset_us: Option<i64>,
+    pub playback_duration_us: Option<i64>,
+    pub start_time_us: Option<i64>,
+    /// Whether it reads what's behind the layer, behind Figma's
+    /// `genie_backdrop` flag as of December 2026
+    pub use_backdrop_input: bool,
     pub extra: Extra,
 }
 
@@ -1150,6 +1165,8 @@ pub struct Paint {
     pub gradient_color_profile: Option<ColorProfile>,
     pub media_generation: Option<u64>,
     pub video_fill_paint_id: Option<Guid>,
+    pub html_canvas_epoch: Option<u64>,
+    pub html_canvas_registration_id: Option<u64>,
     pub extra: Extra,
 }
 
@@ -1375,6 +1392,7 @@ pub struct Glyph {
     pub rotation: Option<f32>,
     pub style_id: Option<i32>,
     pub emoji_paints: Vec<Arc<Paint>>,
+    pub preserve_fractional_y: bool,
     pub extra: Extra,
 }
 
@@ -1602,6 +1620,7 @@ pub struct NodeExt {
     pub volatile_max_transform_scale: Option<f32>,
     /// Node id, despite the name
     pub local_backdrop: Option<u32>,
+    pub custom_effect_backdrop_local_bounds: Option<Rect>,
 }
 
 // ---------------------------------------------------------------- resident scene
@@ -2229,6 +2248,8 @@ impl<'a> Frame<'a> {
                 S::GradientColorProfile => p.gradient_color_profile = Some(fr.en(m)?),
                 S::MediaGeneration => p.media_generation = Some(fr.u64_of(m.ty)?),
                 S::VideoFillPaintId => p.video_fill_paint_id = Some(fr.guid(m)?),
+                S::HtmlCanvasEpoch => p.html_canvas_epoch = Some(fr.u64_of(m.ty)?),
+                S::HtmlCanvasRegistrationId => p.html_canvas_registration_id = Some(fr.u64_of(m.ty)?),
             }
             Ok(())
         })?;
@@ -2314,6 +2335,10 @@ impl<'a> Frame<'a> {
                 Some(ChainEntryS::CodeComponentId) => e.code_component_id = Some(fr.string()?),
                 Some(ChainEntryS::ParamsJson) => e.params_json = Some(fr.string()?),
                 Some(ChainEntryS::OccurrenceId) => e.occurrence_id = Some(fr.string()?),
+                Some(ChainEntryS::TimelineOffsetUs) => e.timeline_offset_us = Some(fr.u64_of(m.ty)? as i64),
+                Some(ChainEntryS::PlaybackDurationUs) => e.playback_duration_us = Some(fr.u64_of(m.ty)? as i64),
+                Some(ChainEntryS::StartTimeUs) => e.start_time_us = Some(fr.u64_of(m.ty)? as i64),
+                Some(ChainEntryS::UseBackdropInput) => e.use_backdrop_input = fr.bool_of(m.ty)?,
                 None => fr.keep(m, &mut e.extra)?,
             }
             Ok(())
@@ -2334,6 +2359,7 @@ impl<'a> Frame<'a> {
                 Some(GlyphS::Rotation) => g.rotation = Some(fr.f32_of(m.ty)?),
                 Some(GlyphS::StyleId) => g.style_id = Some(fr.i32_of(m.ty)?),
                 Some(GlyphS::EmojiPaintIndices) => g.emoji_paints = fr.paints_of(m.ty)?,
+                Some(GlyphS::PreserveFractionalY) => g.preserve_fractional_y = fr.bool_of(m.ty)?,
                 None => fr.keep(m, &mut g.extra)?,
             }
             Ok(())
@@ -2524,6 +2550,7 @@ impl<'a> Frame<'a> {
                 S::SpatialCompositionChildIds => n.ext_mut().spatial_composition_child_ids = fr.u32s(m.ty)?,
                 S::VolatileMaxTransformScale => n.ext_mut().volatile_max_transform_scale = Some(fr.f32_of(m.ty)?),
                 S::LocalBackdropIndex => n.ext_mut().local_backdrop = Some(fr.u32_of(m.ty)?),
+                S::CustomEffectBackdropLocalBounds => n.ext_mut().custom_effect_backdrop_local_bounds = Some(fr.rect(m)?),
             }
             Ok(())
         })?;
@@ -2584,6 +2611,27 @@ impl<'a> Raw<'a> {
 
     pub fn uint(&mut self) -> R<u32> {
         self.rd.uint()
+    }
+
+    pub fn uint64(&mut self) -> R<u64> {
+        self.rd.uint64()
+    }
+
+    /// The next `n` bytes as they are
+    pub fn take(&mut self, n: usize) -> R<&'a [u8]> {
+        self.rd.take(n)
+    }
+
+    /// Four little-endian bytes as a float, not packed as Kiwi's are
+    pub fn float(&mut self) -> R<f32> {
+        Ok(f32::from_le_bytes(self.rd.take(4)?.try_into().unwrap()))
+    }
+
+    /// `n` points, each an x and a y as `float` reads them
+    pub fn points(&mut self, n: usize) -> R<Vec<(f32, f32)>> {
+        let bytes = self.rd.take(n.checked_mul(8).ok_or("too many points")?)?;
+        let float = |b: &[u8]| f32::from_le_bytes(b.try_into().unwrap());
+        Ok(bytes.chunks_exact(8).map(|b| (float(&b[..4]), float(&b[4..]))).collect())
     }
 
     /// One value of definition `def`
@@ -2975,8 +3023,8 @@ mod tests {
     #[test]
     fn bundled_schema_is_fully_bound() {
         let s = Schema::bundled();
-        assert_eq!(s.def("RenderNode").unwrap().fields.len(), 72);
-        assert_eq!(s.def("Paint").unwrap().fields.len(), 30);
+        assert_eq!(s.def("RenderNode").unwrap().fields.len(), 73);
+        assert_eq!(s.def("Paint").unwrap().fields.len(), 32);
         // Every field the forest can carry has a typed home
         assert_eq!(s.unbound_fields(), Vec::<String>::new());
         assert_eq!(s.unbound_core(), Vec::<&str>::new());

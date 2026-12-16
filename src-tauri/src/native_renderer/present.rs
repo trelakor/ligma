@@ -454,6 +454,14 @@ impl Hub {
         self.poke();
     }
 
+    /// The latest frame's overlay drawn again, with what it was without
+    pub fn redrawn(&self, overlay: Overlay) {
+        if let Some(frame) = self.frames.lock().unwrap().back_mut() {
+            frame.overlay = overlay;
+        }
+        self.poke();
+    }
+
     /// The latest frame that can be shown over a snapshot as of frame
     /// `seq`: one that changes nothing in the scene since, so its view and
     /// what Figma draws over it go with the scene as it is in the snapshot.
