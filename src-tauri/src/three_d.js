@@ -1698,6 +1698,8 @@
   const SETTINGS = "3d";
   const CHUNKS = "3d-model";
   const CHUNK = 60000;
+  // Figma keeps up to 100 kB in each entry, its plugin and key with it
+  const ENTRY_MAX = 100000;
 
   const gzip = async (bytes, format) => new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(format === "gzip" ? new CompressionStream("gzip") : new DecompressionStream("gzip"))).arrayBuffer());
   const toBase64 = (bytes) => {
@@ -4255,6 +4257,12 @@
         return true;
       }
       const hash = figma.createImage(png).hash;
+      delete settings.hash;
+      delete settings.size;
+      const written = JSON.stringify({ ...settings, hash, size: [width, height] });
+      // Turned down before the model's files are written, so they're never
+      // kept with settings that couldn't be
+      if (new TextEncoder().encode(PLUGIN + SETTINGS + written).length > ENTRY_MAX) throw new ModelError("large");
       if (staged) {
         try {
           storeModel(node, staged);
@@ -4283,9 +4291,6 @@
       else fills[index] = { ...fills[index], imageHash: hash, visible: shown && !busy };
       node.fills = fills;
       current.hidden = busy && shown;
-      delete settings.hash;
-      delete settings.size;
-      const written = JSON.stringify({ ...settings, hash, size: [width, height] });
       node.setSharedPluginData(PLUGIN, SETTINGS, written);
       current.stored = written;
       if (current.staged === staged) current.staged = null;
