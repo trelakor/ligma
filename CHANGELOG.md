@@ -4,6 +4,12 @@ Every release needs a section here, headed `## <version> - <date>`, before it's 
 
 ## 0.47.0 - 2026-12-15
 
+- Drop a GLB, glTF, OBJ, FBX or STL file on the canvas to place it as a layer showing the model, with its .mtl, .bin and textures. FBX files bring their meshes, materials and textures, binary or text, from 2006 on. The files a model names are found in its folder by themselves, and a downloaded .zip can be dropped as it is. The model is kept on the layer, so anyone with Ligma can edit it again; without Ligma it's a plain image.
+- A dropped model's panel opens as it's placed, and Edit 3D in the image bar opens it again. Drag the preview to turn it, scroll to scale it, or focus it and use the arrow keys. 3D layers show a cube in the layers panel.
+- Lights mode places each light: drag suns round the model and point lights through the scene, up to eight, each with its intensity, color and size. Presets set the lighting whole, from Studio and Soft to Sunset and Night, and Copy lighting carries it to another 3D layer.
+- Standard is quick to draw. Enhanced draws as Blender's Eevee does, at about the same cost: soft shadows, contact shadows where parts touch and shade in the creases.
+- Materials take a texture each, picked or dropped on their row, and a model's own textures can be turned off. Plain gives the colors and textures way to one color, and Glass makes the model clear or frosted glass. Highlights are Realistic, as light really reflects, or Stylized, as bright as Specular says. Shading can be Cel, in flat bands as a cartoon, Halftone dots, Sketch hatching, plasticine Clay whose lumps move the surface itself, with fingerprints, Warm & cool, or Unlit, as the textures were painted, with a shadow color of its own, and Ink draws a line round the outline and creases.
+- Models without smooth normals, as STL files come, or saved with flat faces, are smoothed, keeping their sharp edges.
 - Repeater can spread copies out to both sides of the original, mirrored, so arcs come out centered rather than leaning one way. Pick Both sides under Spread, or the new Centered preset for a row of cards fanned like a hand.
 - Ligma effects stay editable after you make them into a component, where the effect went away from the Ligma Effects section and couldn't be changed. Removing or reordering effects keeps the component, so its instances stay too.
 - Selecting an instance of that component lists its effects, and opening one takes you to the main component to change it.

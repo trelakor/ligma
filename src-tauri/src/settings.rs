@@ -127,6 +127,9 @@ pub struct Settings {
     /// and with it, show Copy and Paste in the bar Figma shows above the
     /// toolbar for a selected image
     pub adjustments_bar: bool,
+    /// Place GLB, glTF, OBJ, FBX and STL files dropped on the canvas as images
+    /// of the model, to turn, scale and light (see three_d.rs)
+    pub three_d: bool,
     /// In free (Starter) projects, hide the AI actions from that bar:
     /// Select area, Remove background, Edit with prompt and More
     pub hide_free_ai_actions: bool,
@@ -224,6 +227,7 @@ impl Default for Settings {
             show_dev_mode: true,
             adjustments_clipboard: true,
             adjustments_bar: true,
+            three_d: true,
             hide_free_ai_actions: true,
             local_remove_background: true,
             use_background_model: false,
@@ -476,13 +480,43 @@ pub async fn get_theme(app: AppHandle, webview: Webview) -> Option<serde_json::V
     from_settings_window(&webview).then(|| crate::tabs::theme(&app)).flatten()
 }
 
-/// Saves `settings` from the settings window and applies them
+/// Changes to the settings are made one at a time, in the order they were
+/// asked for, each on what the one before left, so the settings window and
+/// Home don't undo each other's changes
+static CHANGING: tauri::async_runtime::Mutex<()> = tauri::async_runtime::Mutex::const_new(());
+
+/// `settings` with `changes`, some of them by name, put over them
+fn merged(settings: &Settings, changes: serde_json::Map<String, serde_json::Value>) -> Result<Settings, String> {
+    let mut value = serde_json::to_value(settings).map_err(|e| e.to_string())?;
+    value.as_object_mut().ok_or("settings aren't an object")?.extend(changes);
+    serde_json::from_value(value).map_err(|e| e.to_string())
+}
+
+/// Saves `changes`, some of the settings by name, from the settings window
+/// over the settings in effect and applies them. Returns the settings now
+/// in effect
 #[tauri::command]
-pub async fn set_settings(app: AppHandle, webview: Webview, settings: Settings) -> Result<(), String> {
+pub async fn update_settings(app: AppHandle, webview: Webview, changes: serde_json::Map<String, serde_json::Value>) -> Result<Settings, String> {
     if !from_settings_window(&webview) {
         return Err("not allowed".into());
     }
-    change(&app, settings)
+    let _changing = CHANGING.lock().await;
+    let settings = merged(&current(&app), changes)?;
+    change(&app, settings.clone())?;
+    Ok(settings)
+}
+
+/// Changes the settings in effect with `edit`, which says whether it
+/// changed them, then saves and applies them. Returns them if changed.
+/// Waits for other changes, so not for the main thread or an async task
+pub fn update_blocking(app: &AppHandle, edit: impl FnOnce(&mut Settings) -> bool) -> Result<Option<Settings>, String> {
+    let _changing = CHANGING.blocking_lock();
+    let mut settings = current(app);
+    if !edit(&mut settings) {
+        return Ok(None);
+    }
+    change(app, settings.clone())?;
+    Ok(Some(settings))
 }
 
 /// Saves `settings` and applies them to the running app
@@ -500,6 +534,7 @@ pub fn change(app: &AppHandle, settings: Settings) -> Result<(), String> {
     crate::toolbar::apply_settings(app, &settings);
     crate::adjustments::apply_settings(app, &settings);
     crate::ai_actions::apply_settings(app, &settings);
+    crate::three_d::apply_settings(app, &settings);
     crate::copy_code::apply_settings(app, &settings);
     crate::lasso::apply_settings(app, &settings);
     crate::effects::apply_settings(app, &settings);
@@ -542,5 +577,27 @@ pub async fn check_for_updates(app: AppHandle, webview: Webview) {
 pub async fn report_problem(app: AppHandle, webview: Webview) {
     if from_settings_window(&webview) {
         crate::report::open(&app, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn changes(value: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+        value.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn merged_changes_only_what_is_named() {
+        let settings = Settings { color_scheme: ColorScheme::Dark, ..Settings::default() };
+        let out = merged(&settings, changes(serde_json::json!({ "threeD": !settings.three_d }))).unwrap();
+        assert!(out.color_scheme == ColorScheme::Dark);
+        assert_eq!(out.three_d, !settings.three_d);
+    }
+
+    #[test]
+    fn merged_turns_down_a_wrong_value() {
+        assert!(merged(&Settings::default(), changes(serde_json::json!({ "threeD": "yes" }))).is_err());
     }
 }

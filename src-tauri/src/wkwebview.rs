@@ -26,6 +26,10 @@
 //! `clip` shows only parts of a tab, for split view (see split.rs): a layer
 //! mask hides the rest, and a patched `hitTest:` lets clicks there through
 //! to the tab below
+//!
+//! WebKit gives a page the files dropped on it but not where they are.
+//! `remember_drops` notes their paths as a tab takes a drop, for that tab's
+//! `dropped_files` (see three_d.rs)
 
 use std::ffi::{c_char, c_void, CStr};
 use std::panic::AssertUnwindSafe;
@@ -308,6 +312,140 @@ pub fn set_background(webview: &Webview, color: tauri::window::Color) {
 
 extern "C" {
     fn class_addMethod(class: *const AnyClass, name: Sel, imp: Imp, types: *const c_char) -> Bool;
+}
+
+/// Each tab's last drop: its files and when, by tab id, so a drop on one
+/// tab doesn't lose another's. The tabs' WKWebViews by address, for
+/// `perform_drag` to tell which tab took a drop, and `performDragOperation:`
+/// of the tabs' class before `remember_drops`
+struct Drop {
+    tab: u32,
+    at: std::time::Instant,
+    paths: Vec<std::path::PathBuf>,
+}
+static DROPPED: Mutex<Vec<Drop>> = Mutex::new(Vec::new());
+static DROP_VIEWS: Mutex<Vec<(usize, u32)>> = Mutex::new(Vec::new());
+static VIEW_PERFORM_DRAG: OnceLock<Imp> = OnceLock::new();
+/// How long a drop's files can be asked for after it
+const DROP_KEPT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+type PerformDrag = unsafe extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject) -> Bool;
+
+unsafe extern "C-unwind" fn perform_drag(view: *mut AnyObject, selector: Sel, sender: *mut AnyObject) -> Bool {
+    let mut paths = Vec::new();
+    catching("reading a drop", || {
+        if sender.is_null() {
+            return;
+        }
+        let pasteboard: *mut AnyObject = msg_send![sender, draggingPasteboard];
+        if pasteboard.is_null() {
+            return;
+        }
+        let classes: *mut AnyObject = msg_send![class!(NSArray), arrayWithObject: class!(NSURL)];
+        let key: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: c"NSPasteboardURLReadingFileURLsOnlyKey".as_ptr()];
+        let yes: *mut AnyObject = msg_send![class!(NSNumber), numberWithBool: true];
+        let options: *mut AnyObject = msg_send![class!(NSDictionary), dictionaryWithObject: yes, forKey: key];
+        let urls: *mut AnyObject = msg_send![pasteboard, readObjectsForClasses: classes, options: options];
+        if urls.is_null() {
+            return;
+        }
+        let count: usize = msg_send![urls, count];
+        for i in 0..count.min(1000) {
+            let url: *mut AnyObject = msg_send![urls, objectAtIndex: i];
+            let path: *mut AnyObject = msg_send![url, path];
+            if path.is_null() {
+                continue;
+            }
+            let utf8: *const c_char = msg_send![path, UTF8String];
+            if !utf8.is_null() {
+                paths.push(std::path::PathBuf::from(CStr::from_ptr(utf8).to_string_lossy().into_owned()));
+            }
+        }
+    });
+    let tab = DROP_VIEWS.lock().unwrap().iter().find(|(each, _)| *each == view as usize).map(|(_, tab)| *tab);
+    if let Some(tab) = tab {
+        let mut dropped = DROPPED.lock().unwrap();
+        dropped.retain(|drop| drop.tab != tab && drop.at.elapsed() < DROP_KEPT);
+        if !paths.is_empty() {
+            dropped.push(Drop { tab, at: std::time::Instant::now(), paths });
+        }
+    }
+    match VIEW_PERFORM_DRAG.get() {
+        Some(imp) => std::mem::transmute::<Imp, PerformDrag>(*imp)(view, selector, sender),
+        None => Bool::NO,
+    }
+}
+
+/// Has tab `tab`'s WKWebView note the paths of the files dropped on it.
+/// Patches the class of `webview` the first time
+pub fn remember_drops(webview: &Webview, tab: u32) {
+    static PATCHED: Once = Once::new();
+    let _ = webview.with_webview(move |platform| unsafe {
+        let view = platform.inner() as *mut AnyObject;
+        if view.is_null() {
+            return;
+        }
+        {
+            let mut views = DROP_VIEWS.lock().unwrap();
+            views.retain(|(each, _)| *each != view as usize);
+            views.push((view as usize, tab));
+        }
+        PATCHED.call_once(|| {
+            let class = (*view).class();
+            let selector = sel!(performDragOperation:);
+            let Some(inherited) = class.instance_method(selector) else {
+                return;
+            };
+            let _ = VIEW_PERFORM_DRAG.set(inherited.implementation());
+            let imp: PerformDrag = perform_drag;
+            let imp = std::mem::transmute::<PerformDrag, Imp>(imp);
+            // Added to the tabs' class alone, unless it has its own already
+            let types = if cfg!(target_arch = "aarch64") { c"B@:@" } else { c"c@:@" };
+            if !class_addMethod(class, selector, imp, types.as_ptr()).as_bool() {
+                inherited.set_implementation(imp);
+            }
+        });
+    });
+}
+
+/// The paths of the files last dropped on tab `tab`, if it was lately
+pub fn dropped_files(tab: u32) -> Vec<std::path::PathBuf> {
+    let dropped = DROPPED.lock().unwrap();
+    dropped.iter().find(|drop| drop.tab == tab && drop.at.elapsed() < DROP_KEPT).map(|drop| drop.paths.clone()).unwrap_or_default()
+}
+
+/// Takes `path` out of tab `tab`'s last drop, so it's given out once
+pub fn forget_dropped(tab: u32, path: &std::path::Path) {
+    let mut dropped = DROPPED.lock().unwrap();
+    if let Some(drop) = dropped.iter_mut().find(|drop| drop.tab == tab) {
+        drop.paths.retain(|each| each != path);
+    }
+}
+
+/// `text` in Unicode's composed form (NFC), as file names from the file
+/// system often come decomposed and a page's in either
+pub fn composed(text: &str) -> String {
+    let Ok(c_text) = std::ffi::CString::new(text) else {
+        return text.to_owned();
+    };
+    let mut out = None;
+    unsafe {
+        catching("composing a name", || {
+            let string: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: c_text.as_ptr()];
+            if string.is_null() {
+                return;
+            }
+            let composed: *mut AnyObject = msg_send![string, precomposedStringWithCanonicalMapping];
+            if composed.is_null() {
+                return;
+            }
+            let utf8: *const c_char = msg_send![composed, UTF8String];
+            if !utf8.is_null() {
+                out = Some(CStr::from_ptr(utf8).to_string_lossy().into_owned());
+            }
+        });
+    }
+    out.unwrap_or_else(|| text.to_owned())
 }
 
 /// Each clipped tab's WKWebView and the parts it shows, `[left, top,
