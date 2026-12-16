@@ -4119,18 +4119,29 @@
   const ROOT = "data-ligma-3d";
   // The layer whose editor is loading its model, so it's opened once
   let opening = null;
+  // The editor last closed while its image was being made
+  let closing = null;
   const open = async (node) => {
     const figma = api();
     if (!figma || !state.on || opening) return;
-    const settings = settingsOf(node);
+    let settings = settingsOf(node);
     if (!settings) return;
     // Read with them, so an undo while it loads is taken in once it's open
-    const stored = storedSettings(node);
+    let stored = storedSettings(node);
     if (!STREAMS) return notify(figma, REASONS.streams);
     close();
     opening = node;
     let scene;
     try {
+      // Closed on it with an image still being made, it's read once that's
+      // kept or failed, so it opens with the model and settings kept
+      const before = closing;
+      if (before?.node === node && before.committing) {
+        while (before.committing) await before.committing;
+        settings = settingsOf(node);
+        stored = storedSettings(node);
+        if (!settings || node.removed) return;
+      }
       scene = await sceneOf(node, settings);
     } catch (error) {
       console.warn("Ligma 3D:", error);
@@ -4155,7 +4166,8 @@
     if (current.dirty) commit(current);
     else showImage(current);
     // Else once its image is made
-    if (!current.committing) release(current.scene);
+    if (current.committing) closing = current;
+    else release(current.scene);
     closePicker(current);
     clearTimeout(current.presetTimer);
     current.panel.remove();
@@ -4241,13 +4253,13 @@
     current.committing = new Promise((done) => (finished = done));
     try {
       const settings = { ...current.settings };
-      const { staged } = current;
+      const { staged, scene } = current;
       // With `fit`, the layer takes the scale, around its middle
       const grow = fitGrowth(settings);
       const [before, beforeHeight] = [node.width, node.height];
       const [width, height] = [clamp(before * grow, 1, 100000), clamp(beforeHeight * grow, 1, 100000)];
       if (settings.fit) settings.fitScale = settings.scale;
-      const png = await renderer.png(current.scene, settings, ...imageSize(width, height, settings.resolution));
+      const png = await renderer.png(scene, settings, ...imageSize(width, height, settings.resolution));
       if (node.removed) return false;
       if (!png) throw new Error("No image");
       // Resized while it was drawn: made again for the new size, rather
@@ -4298,6 +4310,8 @@
       current.settings.hash = hash;
       current.settings.size = [width, height];
       figma.commitUndo();
+      // Its files kept, the scene read with them is the layer's from now on
+      if (staged) remember(sceneKey(node, current.settings), scene);
       made = true;
       current.failed = false;
     } catch (error) {
@@ -4324,6 +4338,7 @@
         if (current.staged && scenes.get(key) === current.scene) scenes.delete(key);
         release(current.scene);
       }
+      if (closing === current && !current.committing) closing = null;
     }
     return made;
   };
@@ -4608,10 +4623,12 @@
       if (!kept || edit !== current) return;
       current.staged = kept.packed;
       const scene = kept.checked;
-      scene.picked = current.scene.picked;
-      // The editor's let go of first, so what the GPU holds for it is too
+      scene.picked = new Map(current.scene.picked);
+      // The editor's alone until its image is made with it and its files
+      // are kept. The one before is let go of, unless it's the one kept
+      const before = current.scene;
       current.scene = scene;
-      remember(sceneKey(current.node, current.settings), scene);
+      release(before);
       buildMaterials(current);
       change({});
       notify(api(), `Added ${added.length} ${added.length === 1 ? "file" : "files"}`, 2000);
