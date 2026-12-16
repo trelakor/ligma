@@ -653,6 +653,19 @@
     // A file with meshes but no nodes
     if (!json.nodes?.length) for (const each of json.meshes ?? []) for (const primitive of each.primitives) pending.push(addPrimitive(primitive, identity()));
     await Promise.all(pending);
+    // A texture's picked for a material by its name, so two materials of
+    // one name are numbered apart, in the file's order
+    const names = new Set();
+    const next = new Map();
+    for (const index of [...materials.keys()].sort((a, b) => a - b)) {
+      const { look } = await materials.get(index);
+      let name = look.name;
+      let n = next.get(look.name) ?? 2;
+      while (names.has(name)) name = `${look.name} ${n++}`;
+      next.set(look.name, n);
+      names.add(name);
+      look.name = name;
+    }
     return finish(meshes);
   };
 
