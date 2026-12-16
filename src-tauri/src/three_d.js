@@ -4,7 +4,7 @@
   let state = __LIGMA_3D__;
   try {
     const stored = JSON.parse(localStorage.getItem(KEY));
-    if (stored?.rev > state.rev) state = stored;
+    if (stored?.session === state.session && stored.rev > state.rev) state = stored;
   } catch {}
 
   // The plugin API, if the file can be edited
@@ -1556,10 +1556,16 @@
   };
   const fromBase64 = (value) => Uint8Array.from(atob(value), (char) => char.charCodeAt(0));
 
+  // As many files and bytes as `unpack` reads back, so nothing's kept that
+  // would be lost once the model's read from the layer again
+  const MAX_FILES = 2000;
+  const MAX_UNPACKED = 512 << 20;
   const pack = async (main, files) => {
     const entries = [...files];
     const header = new TextEncoder().encode(JSON.stringify({ main, files: entries.map(([name, bytes]) => [name, bytes.length]) }));
-    const out = new Uint8Array(4 + header.length + entries.reduce((sum, [, bytes]) => sum + bytes.length, 0));
+    const size = 4 + header.length + entries.reduce((sum, [, bytes]) => sum + bytes.length, 0);
+    if (entries.length > MAX_FILES || size > MAX_UNPACKED) throw new ModelError("large");
+    const out = new Uint8Array(size);
     new DataView(out.buffer).setUint32(0, header.length, true);
     out.set(header, 4);
     let at = 4 + header.length;
@@ -1573,14 +1579,14 @@
   // so no more than 512 MB however small it's packed, and only the shape
   // `pack` makes
   const unpack = async (packed) => {
-    const bytes = await inflateAtMost(packed, 512 << 20, "gzip");
+    const bytes = await inflateAtMost(packed, MAX_UNPACKED, "gzip");
     if (!bytes || bytes.length < 4) throw new ModelError("missing");
     const length = new DataView(bytes.buffer, bytes.byteOffset).getUint32(0, true);
     const header = JSON.parse(text(bytes.subarray(4, 4 + length)));
     if (typeof header?.main !== "string" || !Array.isArray(header.files)) throw new ModelError("missing");
     const files = new Map();
     let at = 4 + length;
-    for (const entry of header.files.slice(0, 2000)) {
+    for (const entry of header.files.slice(0, MAX_FILES)) {
       const [name, size] = Array.isArray(entry) ? entry : [];
       if (typeof name !== "string" || !Number.isSafeInteger(size) || size < 0) continue;
       files.set(name, bytes.subarray(at, at + size));
@@ -1686,15 +1692,30 @@
     }
   };
   const sceneOf = async (node, settings) => {
-    if (scenes.has(settings.model)) return scenes.get(settings.model);
+    // A copy of the layer shares its `model`, but may have picked other
+    // textures since, so it's read again rather than given the other's
+    const cached = scenes.get(settings.model);
+    if (cached) {
+      const keys = new Set([...cached.picked.keys(), ...Object.keys(settings.textures)]);
+      const same = [...keys].every((key) => {
+        const file = settings.textures[key];
+        return cached.picked.has(key) ? cached.picked.get(key).name === file : !!cached.unread?.has(file);
+      });
+      if (same) return cached;
+      scenes.delete(settings.model);
+      if (edit?.scene !== cached) renderer.forget(cached);
+    }
     const packed = storedModel(node);
     if (!packed) throw new ModelError("missing");
     const { main, files } = await unpack(packed);
     const { scene } = await parse(main, files);
+    // Those that couldn't be read, so it isn't read again for them
+    scene.unread = new Set();
     for (const [key, file] of Object.entries(settings.textures)) {
       const bytes = files.get(file);
       const image = bytes && (await bitmap(bytes, MIME[extension(file)]));
       if (image) scene.picked.set(key, { name: file, bitmap: image });
+      else scene.unread.add(file);
     }
     remember(settings.model, scene);
     return scene;
@@ -3491,23 +3512,26 @@
       const zips = dropped.filter((file) => /\.zip$/i.test(file.name));
       if (!models.length && !zips.length) return;
       const figma = api();
-      if (!figma) return;
+      const target = figma && dropTarget(figma, event.clientX, event.clientY);
+      if (!target) return;
       event.preventDefault();
       event.stopImmediatePropagation();
       if (!STREAMS) return notify(figma, REASONS.streams);
-      const [x, y] = [event.clientX, event.clientY];
-      if (!zips.length) return place(figma, models, dropped.filter((file) => COMPANION.test(file.name)), x, y);
+      if (!zips.length) return place(figma, models, dropped.filter((file) => COMPANION.test(file.name)), target);
       // A model downloaded as a .zip, as Sketchfab gives them, is read from
       // it with its textures, and from any .zip inside it
       (async () => {
         const inside = [];
+        // One limit for all of them, as they're all held until placed
+        const budget = { files: 2000, size: 512 << 20 };
         for (const zip of zips) {
           if (zip.size > 512 << 20) {
             notify(figma, `${zip.name} is too large to read, unzip it and drop the model`);
             continue;
           }
+          if (budget.files <= 0 || budget.size <= 0) break;
           try {
-            inside.push(...(await unzip(new Uint8Array(await zip.arrayBuffer()))));
+            inside.push(...(await unzip(new Uint8Array(await zip.arrayBuffer()), 0, budget)));
           } catch (error) {
             console.warn("Ligma 3D:", zip.name, error);
           }
@@ -3515,13 +3539,13 @@
         const all = [...dropped.filter((file) => !/\.zip$/i.test(file.name)), ...inside];
         const found = all.filter((file) => MODEL.test(file.name));
         if (!found.length) return notify(figma, zips.length > 1 ? "There's no 3D model in these files" : `There's no 3D model in ${zips[0].name}`);
-        place(figma, found, all.filter((file) => COMPANION.test(file.name)), x, y);
+        place(figma, found, all.filter((file) => COMPANION.test(file.name)), target);
       })();
     },
     true,
   );
 
-  // The files a dropped OBJ, glTF or FBX names, read by Ligma from its folder
+  // The files a dropped OBJ, glTF, GLB or FBX names, read by Ligma from its folder
   // (see three_d.rs), as [name, bytes] pairs. On Windows the file goes to
   // WebView2, which tells Ligma where it is. On macOS Ligma knows what was
   // dropped, and the page names the file by its name and size, through a
@@ -3531,7 +3555,7 @@
   const siblings = (file) =>
     new Promise((resolve) => {
       const view = window.chrome?.webview;
-      if (file.zipped || !/\.(obj|gltf|fbx)$/i.test(file.name) || (!MAC && typeof view?.postMessageWithAdditionalObjects !== "function")) return resolve([]);
+      if (file.zipped || !/\.(obj|gltf|glb|fbx)$/i.test(file.name) || (!MAC && typeof view?.postMessageWithAdditionalObjects !== "function")) return resolve([]);
       const job = crypto.randomUUID();
       const done = (files) => {
         clearTimeout(timer);
@@ -3555,68 +3579,96 @@
       }
     });
 
-  const place = async (figma, models, companions, clientX, clientY) => {
-    const canvas = mainCanvas();
-    let origin;
-    let zoom = 1;
+  // Where a drop lands on the canvas, and on which page, taken as it's
+  // dropped, as the canvas can move and the page change while it's read
+  const dropTarget = (figma, clientX, clientY) => {
     try {
-      zoom = figma.viewport.zoom;
+      const zoom = figma.viewport.zoom;
       const { bounds } = figma.viewport;
-      const box = canvas?.getBoundingClientRect();
-      origin = box ? [bounds.x + (clientX - box.left) / zoom, bounds.y + (clientY - box.top) / zoom] : [figma.viewport.center.x, figma.viewport.center.y];
+      const box = mainCanvas()?.getBoundingClientRect();
+      const origin = box ? [bounds.x + (clientX - box.left) / zoom, bounds.y + (clientY - box.top) / zoom] : [figma.viewport.center.x, figma.viewport.center.y];
+      return { page: figma.currentPage, origin, zoom };
     } catch {
-      return;
+      return null;
     }
+  };
+
+  const place = async (figma, models, companions, { page, origin, zoom }) => {
     const toast = notify(figma, models.length > 1 ? `Placing ${models.length} models` : `Placing ${models[0].name}`, 60000);
-    const read = async (file) => [file.name.toLowerCase(), new Uint8Array(await file.arrayBuffer())];
-    const shared = new Map(await Promise.all(companions.map(read)));
-    // About 400 pixels across on screen, as the canvas is now
-    const side = clamp(Math.round(400 / zoom), 64, 4000);
     const made = [];
-    let x = origin[0] - side / 2;
-    for (const file of models) {
-      try {
-        const [name, bytes] = await read(file);
-        // What was dropped wins over what's found next to it
-        const found = (await siblings(file)).filter(([each]) => !shared.has(each.split("/").pop()) && each.split("/").pop() !== name);
-        const files = new Map([...found, ...shared]).set(name, bytes);
-        const { scene, used } = await parse(file.name, files);
-        const settings = { v: 1, model: crypto.randomUUID(), file: file.name, ...DEFAULTS };
-        const png = await renderer.png(scene, settings, ...imageSize(side, side));
-        if (!png) throw new ModelError("webgl");
-        const packed = await pack(
-          baseName(file.name),
-          [...files].filter(([key]) => used.has(key)),
-        );
-        if (packed.length > MAX_PACKED) throw new ModelError("large");
-        const node = figma.createRectangle();
-        node.name = file.name.replace(/\.[^.]+$/, "");
-        node.resize(side, side);
-        node.x = Math.round(x);
-        node.y = Math.round(origin[1] - side / 2);
-        const hash = figma.createImage(png).hash;
-        node.fills = [{ type: "IMAGE", imageHash: hash, scaleMode: "FILL" }];
-        try {
-          storeModel(node, packed);
-          node.setSharedPluginData(PLUGIN, SETTINGS, JSON.stringify({ ...settings, hash, size: [side, side] }));
-        } catch {
-          node.remove();
-          throw new ModelError("large");
-        }
-        remember(settings.model, scene);
-        made.push(node);
-        x += side + 40;
-      } catch (error) {
-        console.warn("Ligma 3D:", file.name, error);
-        notify(figma, REASONS[error instanceof ModelError ? error.message : ""] ?? `Couldn't read ${file.name}`);
+    try {
+      const read = async (file) => [file.name.toLowerCase(), new Uint8Array(await file.arrayBuffer())];
+      // One that can't be read is left out, for the models that don't need it
+      const shared = new Map();
+      for (const [i, result] of (await Promise.allSettled(companions.map(read))).entries()) {
+        if (result.status === "fulfilled") shared.set(...result.value);
+        else console.warn("Ligma 3D:", companions[i].name, result.reason);
       }
+      // About 400 pixels across on screen, as the canvas was
+      const side = clamp(Math.round(400 / zoom), 64, 4000);
+      let x = origin[0] - side / 2;
+      for (const file of models) {
+        if (page.removed) break;
+        let scene = null;
+        let kept = false;
+        try {
+          const [name, bytes] = await read(file);
+          // What was dropped wins over what's found next to it
+          const found = (await siblings(file)).filter(([each]) => !shared.has(each.split("/").pop()) && each.split("/").pop() !== name);
+          const files = new Map([...found, ...shared]).set(name, bytes);
+          const parsed = await parse(file.name, files);
+          scene = parsed.scene;
+          const settings = { v: 1, model: crypto.randomUUID(), file: file.name, ...DEFAULTS };
+          const png = await renderer.png(scene, settings, ...imageSize(side, side));
+          if (!png) throw new ModelError("webgl");
+          const packed = await pack(
+            baseName(file.name),
+            [...files].filter(([key]) => parsed.used.has(key)),
+          );
+          if (packed.length > MAX_PACKED) throw new ModelError("large");
+          if (page.removed) break;
+          const hash = figma.createImage(png).hash;
+          const node = figma.createRectangle();
+          try {
+            // On the page it was dropped on, if another's been opened since
+            if (figma.currentPage.id !== page.id) page.appendChild(node);
+          } catch (error) {
+            node.remove();
+            throw error;
+          }
+          node.name = file.name.replace(/\.[^.]+$/, "");
+          node.resize(side, side);
+          node.x = Math.round(x);
+          node.y = Math.round(origin[1] - side / 2);
+          node.fills = [{ type: "IMAGE", imageHash: hash, scaleMode: "FILL" }];
+          try {
+            storeModel(node, packed);
+            node.setSharedPluginData(PLUGIN, SETTINGS, JSON.stringify({ ...settings, hash, size: [side, side] }));
+          } catch {
+            node.remove();
+            throw new ModelError("large");
+          }
+          remember(settings.model, scene);
+          kept = true;
+          made.push(node);
+          x += side + 40;
+        } catch (error) {
+          console.warn("Ligma 3D:", file.name, error);
+          notify(figma, REASONS[error instanceof ModelError ? error.message : ""] ?? `Couldn't read ${file.name}`);
+        } finally {
+          // Drawn but not kept, so nothing else will let go of it
+          if (scene && !kept) renderer.forget(scene);
+        }
+      }
+    } finally {
+      try {
+        toast?.cancel();
+      } catch {}
     }
-    try {
-      toast?.cancel();
-    } catch {}
     if (!made.length) return;
+    // Its selection left alone if another page has been opened since
     try {
-      figma.currentPage.selection = made;
+      if (figma.currentPage.id === page.id) figma.currentPage.selection = made;
       figma.commitUndo();
     } catch {}
     if (made.length === 1) open(made[0]);
@@ -3842,7 +3894,8 @@
     } finally {
       opening = null;
     }
-    if (node.removed || selectedModel(figma) !== node) return;
+    // Turned off, or another layer picked, while it loaded
+    if (!state.on || node.removed || selectedModel(figma) !== node) return;
     close();
     edit = { node, settings, scene, hash: settings.hash, stored: storedSettings(node), dirty: false, committing: null, dragging: false, timer: 0 };
     build(edit);
@@ -4465,11 +4518,12 @@
         localStorage.setItem(FOLDED, list.hidden ? "1" : "0");
       } catch {}
     });
-    // OBJ, glTF and FBX files name others, which can be added after
-    if (["obj", "gltf", "fbx"].includes(scene.kind)) {
+    // OBJ, glTF and FBX files name others, which can be added after, as
+    // can a GLB's when it names any it wasn't dropped with
+    if (["obj", "gltf", "fbx"].includes(scene.kind) || (scene.kind === "glb" && scene.missing.length)) {
       const input = box.appendChild(Object.assign(document.createElement("input"), { type: "file", multiple: true, accept: `.mtl,.bin,${IMAGE_TYPES}`, hidden: true }));
       const add = head.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "icon", innerHTML: ICONS.add }));
-      add.title = { obj: "Add the model's .mtl and textures", gltf: "Add the model's .bin and images", fbx: "Add the model's textures" }[scene.kind];
+      add.title = { obj: "Add the model's .mtl and textures", gltf: "Add the model's .bin and images", glb: "Add the model's .bin and images", fbx: "Add the model's textures" }[scene.kind];
       add.setAttribute("aria-label", add.title);
       add.addEventListener("click", () => input.click());
       input.addEventListener("change", () => {
@@ -5863,7 +5917,7 @@
   const sync = () => {
     try {
       const stored = JSON.parse(localStorage.getItem(KEY));
-      if (stored?.rev > state.rev) window.__ligma3d.set(stored);
+      if (stored?.session === state.session && stored.rev > state.rev) window.__ligma3d.set(stored);
     } catch {}
   };
   addEventListener("storage", (event) => {

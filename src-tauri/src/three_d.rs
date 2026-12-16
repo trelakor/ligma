@@ -37,30 +37,34 @@ use tauri::Url;
 
 use crate::settings::Settings;
 
-/// Runs in Figma tabs (three_d.js). `__LIGMA_3D__` is `{ on, rev }`: the
-/// setting when the tab was made. A page loaded later in the same tab may
-/// find a newer one in `localStorage`; the higher `rev` wins
+/// Runs in Figma tabs (three_d.js). `__LIGMA_3D__` is `{ on, rev, session }`:
+/// the setting when the tab was made. A page loaded later in the same tab
+/// may find a newer one in `localStorage`; the higher `rev` wins, but only
+/// from the same `session`
 const PAGE_JS: &str = include_str!("three_d.js");
 
 /// The setting,
 static ON: AtomicBool = AtomicBool::new(true);
-/// and when it last changed, for `PAGE_JS` to tell it from an older one in
-/// `localStorage`. Launch counts as a change
+/// and how many times it's changed since launch, for `PAGE_JS` to tell it
+/// from an older one in `localStorage`
 static REV: AtomicU64 = AtomicU64::new(0);
+/// When Ligma launched, so a `rev` kept from an earlier launch is never
+/// taken for a newer one, as the clock can go back between them
+static SESSION: AtomicU64 = AtomicU64::new(0);
 
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_millis() as u64)
 }
 
 fn state() -> String {
-    let (on, rev) = (ON.load(Ordering::Relaxed), REV.load(Ordering::Relaxed));
-    format!(r#"{{"on":{on},"rev":{rev}}}"#)
+    let (on, rev, session) = (ON.load(Ordering::Relaxed), REV.load(Ordering::Relaxed), SESSION.load(Ordering::Relaxed));
+    format!(r#"{{"on":{on},"rev":{rev},"session":{session}}}"#)
 }
 
 /// Call at launch, before any tab
 pub fn init(settings: &Settings) {
     ON.store(settings.three_d, Ordering::Relaxed);
-    REV.store(now(), Ordering::Relaxed);
+    SESSION.store(now(), Ordering::Relaxed);
 }
 
 /// `PAGE_JS`, for a new Figma tab
@@ -73,7 +77,7 @@ pub fn apply_settings(app: &AppHandle, settings: &Settings) {
     if ON.swap(settings.three_d, Ordering::Relaxed) == settings.three_d {
         return;
     }
-    REV.store(now(), Ordering::Relaxed);
+    REV.fetch_add(1, Ordering::Relaxed);
     let script = format!("window.__ligma3d?.set({})", state());
     for webview in crate::tabs::scriptable_tabs(app) {
         let _ = webview.eval(&script);
@@ -81,7 +85,7 @@ pub fn apply_settings(app: &AppHandle, settings: &Settings) {
 }
 
 /// A model dropped without the files it names (an OBJ's .mtl and textures,
-/// a glTF's .bin and images, an FBX's textures) has them read from its
+/// a glTF's or GLB's .bin and images, an FBX's textures) has them read from its
 /// folder, and sent back
 /// through `window.__ligma3d.siblings(job, files)`. On Windows the page
 /// posts the dropped file to WebView2, which hands Ligma its path. On macOS
@@ -378,8 +382,9 @@ fn siblings(model: &std::path::Path) -> Vec<(String, Vec<u8>)> {
                 }
             }
         }
-        "gltf" => {
-            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&read_text(model)) {
+        "gltf" | "glb" => {
+            let json = if kind(model) == "glb" { glb_json(model) } else { serde_json::from_str::<serde_json::Value>(&read_text(model)).ok() };
+            if let Some(json) = json {
                 for list in ["buffers", "images"] {
                     for item in json.get(list).and_then(|items| items.as_array()).into_iter().flatten() {
                         if let Some(uri) = item.get("uri").and_then(|uri| uri.as_str()).filter(|uri| !uri.starts_with("data:")) {
@@ -442,6 +447,22 @@ fn is_color_map(path: &std::path::Path) -> bool {
     let stem = path.file_stem().map(|stem| stem.to_string_lossy().to_lowercase()).unwrap_or_default();
     let ends = stem.rsplit(['_', '-', '.', ' ']).next().filter(|_| stem.contains(['_', '-', '.', ' ']));
     !NOT_COLOR.iter().any(|word| stem.contains(word)) && !ends.is_some_and(|end| NOT_COLOR_END.contains(&end))
+}
+
+/// A GLB's JSON chunk, which comes first, read without the rest of the file
+#[cfg(any(windows, target_os = "macos"))]
+fn glb_json(path: &std::path::Path) -> Option<serde_json::Value> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut head = [0u8; 20];
+    file.read_exact(&mut head).ok()?;
+    let word = |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
+    if word(0) != 0x4654_6c67 || word(16) != 0x4e4f_534a || word(12) > 64 << 20 {
+        return None;
+    }
+    let mut chunk = Vec::new();
+    file.take(u64::from(word(12))).read_to_end(&mut chunk).ok()?;
+    serde_json::from_slice(&chunk).ok()
 }
 
 /// The image files an FBX names, binary or text, by the paths it gives
@@ -574,6 +595,31 @@ mod tests {
         names.sort();
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(names, ["crate.mtl", "textures/metal.jpg", "textures/wood.png"]);
+    }
+
+    #[test]
+    fn reads_what_a_glb_names_from_its_folder() {
+        let folder = std::env::temp_dir().join(format!("ligma-3d-test-glb-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("textures")).unwrap();
+        let json = br#"{"buffers":[{"byteLength":4},{"uri":"geometry.bin","byteLength":4}],"images":[{"uri":"textures/wood.png"},{"uri":"data:image/png;base64,AA=="}]}"#;
+        let mut glb = Vec::new();
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(20 + json.len() as u32 + 12).to_le_bytes());
+        glb.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        glb.extend_from_slice(b"JSON");
+        glb.extend_from_slice(json);
+        glb.extend_from_slice(&4u32.to_le_bytes());
+        glb.extend_from_slice(b"BIN\0");
+        glb.extend_from_slice(&[0; 4]);
+        std::fs::write(folder.join("chair.glb"), glb).unwrap();
+        std::fs::write(folder.join("geometry.bin"), b"bin").unwrap();
+        std::fs::write(folder.join("textures").join("wood.png"), b"wood").unwrap();
+        std::fs::write(folder.join("other.png"), b"other").unwrap();
+        let mut names: Vec<String> = siblings(&folder.join("chair.glb")).into_iter().map(|(name, _)| name).collect();
+        names.sort();
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(names, ["geometry.bin", "textures/wood.png"]);
     }
 
     #[test]
