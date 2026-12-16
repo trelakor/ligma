@@ -2,6 +2,25 @@
 
 Every release needs a section here, headed `## <version> - <date>`, before it's tagged. The release workflow puts that section in the GitHub release notes and fails without it.
 
+## 0.47.0 - 2026-12-15
+
+- Repeater can spread copies out to both sides of the original, mirrored, so arcs come out centered rather than leaning one way. Pick Both sides under Spread, or the new Centered preset for a row of cards fanned like a hand.
+- Ligma effects stay editable after you make them into a component, where the effect went away from the Ligma Effects section and couldn't be changed. Removing or reordering effects keeps the component, so its instances stay too.
+- Selecting an instance of that component lists its effects, and opening one takes you to the main component to change it.
+- Removing, hiding or reordering effects keeps the layer they're made from, where it was swapped for a copy. Links, comments and instances of it stay.
+- One undo takes back a whole remove, hide or reorder in Ligma Effects, or a change to an effect under others, where it took several and showed half-made layers on the way.
+- Repeating a main component, or filling or scattering with one, makes instances of it rather than a new main component for every copy.
+- Reordering Ligma Effects while an effect is open says to close it first, where the rows stayed in the dropped order though nothing changed.
+
+## 0.46.5 - 2026-12-15
+
+- Ligma's image tools are back in the bar above the toolbar for a selected image in free projects: Select object, Remove background, Vectorize, Heal, Upscale and Copy and Paste adjustments. Since a Figma update the bar showed only Figma's paid AI actions.
+
+## 0.46.4 - 2026-12-15
+
+- A Figma tab that runs out of memory reloads by itself, where it closed all of Ligma. It happened most in heavy use, such as AI tools working in a file.
+- Upscaling an image works the first time after its model downloads, where it closed Ligma.
+
 ## 0.46.3 - 2026-11-26
 
 - Exporting one image from inside a group saves just that image, where it asked for a folder and made a folder and subfolder with the image in it.
