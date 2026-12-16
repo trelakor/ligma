@@ -1925,6 +1925,9 @@
   let applied = null;
   let saves = 0;
   let appliedSave = 0;
+  // Saves run one at a time, so Ligma takes them in the order they were
+  // made, and one that fails puts back what the one before it saved
+  let saving = Promise.resolve();
 
   async function save(scale = typedScale(), changes = {}, changed = null) {
     sleepAfter = whole($("sleep-after"), 1, sleepAfter);
@@ -1983,7 +1986,9 @@
     const attempt = ++saves;
     $("save-error")?.remove();
     try {
-      await invoke("set_settings", { settings: sent });
+      const done = saving.then(() => invoke("set_settings", { settings: sent }));
+      saving = done.catch(() => {});
+      await done;
       if (attempt > appliedSave) [applied, appliedSave] = [sent, attempt];
     } catch (error) {
       console.warn("Couldn't save settings:", error);
