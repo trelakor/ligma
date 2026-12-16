@@ -3292,16 +3292,22 @@
         const mode = look.opaque && !chosen && alphaMode === 1 ? 0 : alphaMode;
         return { texture, base: chosen ? [1, 1, 1, look.color[3]] : look.color, mode };
       };
+      // Drawn over the solid parts, see-through: a blended material, or
+      // with Blend, any part that may have a texture
+      const blendedOf = (part) => alphaMode !== 0 && (part.look.blend || (alphaMode === 2 && (part.texture || scene.picked.size > 0) && part.uvs));
       // Where a part's cut out as the shader cuts it, for the depth drawn
       // for shadows and ambient occlusion: its texture, alpha and the alpha
       // it's clear below, null when it's drawn whole, or false when it's
-      // blended and casts none. Transparency Off draws blended parts solid
+      // blended and casts none. Transparency Off draws blended parts solid.
+      // A part blended for its texture casts where the texture mostly is,
+      // as Cut out draws it, rather than its whole shape
       const cuts = new Map(
         parts.map((part) => {
-          if (part.look.blend && alphaMode !== 0) return [part, false];
+          const blended = blendedOf(part);
+          if (blended && part.look.blend) return [part, false];
           const { texture, base, mode } = surfaceOf(part);
           const { cutoff } = part.look;
-          const limit = mode === 0 ? -1 : cutoff >= 0 ? cutoff : mode === 1 && texture ? 0.5 : -1;
+          const limit = mode === 0 ? -1 : cutoff >= 0 ? cutoff : (mode === 1 || blended) && texture ? 0.5 : -1;
           return [part, limit < 0 ? null : [texture, base[3], limit]];
         }),
       );
@@ -3481,8 +3487,7 @@
       };
       const drawPart = (part, pass, side) => {
         const { look } = part;
-        const blended = alphaMode !== 0 && (look.blend || (alphaMode === 2 && (part.texture || scene.picked.size > 0) && part.uvs));
-        if (blended !== pass) return;
+        if (blendedOf(part) !== pass) return;
         if (side) {
           gl.enable(gl.CULL_FACE);
           gl.cullFace(side);
