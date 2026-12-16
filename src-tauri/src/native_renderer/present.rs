@@ -261,9 +261,8 @@ const HOLD_MOST: Duration = Duration::from_millis(50);
 const EDIT_HOLD: Duration = Duration::from_millis(250);
 
 /// Longest a frame waits for the page to move what it puts over the canvas
-/// to the frame's view (see `Hub::drawn`), which it does in its next update,
-/// as a page busy long after it sends a frame shouldn't hold the canvas up
-/// too
+/// to the frame's view (see `Hub::drawn`), as a page busy long after it
+/// sends a frame shouldn't hold the canvas up too
 const DRAWN_HOLD: Duration = Duration::from_millis(50);
 
 /// What the render thread has drawn, every layer of it up to date as of
@@ -413,13 +412,12 @@ impl Hub {
     }
 
     /// The page's own part is at the view of frame `seq`: what Figma puts
-    /// over the canvas as HTML, comment pins, cursors and the rest, which
-    /// Figma moves an update of the page after it sends the frame, as its
-    /// own renderer shows one that much later (see page_hook.js). The frame
-    /// callback that moved it ended at `at`, in ms since 1970, or 0 where it
-    /// was there already. Chrome shows the HTML apart from Ligma's layer,
-    /// once the update's drawn, so a frame's shown no sooner, and both reach
-    /// the screen together, as in Figma's own renderer
+    /// over the canvas as HTML, comment pins, cursors and the rest, moved in
+    /// the page's update that sent the frame (see `lead` in page_hook.js).
+    /// The frame callback that moved it ended at `at`, in ms since 1970, or
+    /// 0 where it was there already. Chrome shows the HTML apart from
+    /// Ligma's layer, once the update's drawn, so a frame's shown no sooner,
+    /// and both reach the screen together, as in Figma's own renderer
     pub fn drawn(&self, seq: u64, at: f64) {
         if at > 0.0 {
             PAGE_ENDED.store(at.to_bits(), Ordering::Relaxed);

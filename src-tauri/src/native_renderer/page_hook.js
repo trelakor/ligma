@@ -579,14 +579,13 @@ onmessage = async (event) => {
   // What Figma puts over the canvas as HTML, comment pins, cursors and the
   // rest, isn't at a frame's view when the frame's sent. Figma's own renderer
   // draws in a worker, which shows a frame an update of the page after it's
-  // sent, so Figma tells its interface of a view only then, and the HTML is
-  // at the view of a frame sent before, which is how far pins trailed a
-  // canvas that showed each frame as it came: a refresh or two of a 200 Hz
-  // screen, and more as the page slows. Chrome then puts the HTML on screen
-  // once that update's drawn, a few milliseconds after the page's frame
-  // callbacks end. So Ligma's told, as each of those callbacks ends, the
-  // latest frame whose view the HTML is at, through the ring, and holds a
-  // frame till then, both reaching the screen together (see `Hub::drawn` in
+  // sent, so Figma tells its interface of a view only then. Ligma shows a
+  // frame as it comes, so it has the interface told in the update that sent
+  // it (see `lead`), and the HTML moves in the same one. Chrome puts the HTML
+  // on screen once that update's drawn, a few milliseconds after the page's
+  // frame callbacks end. So Ligma's told, as each of those ends, the latest
+  // frame whose view the HTML is at, through the ring, and can hold a frame
+  // till then, both reaching the screen together (see `Hub::drawn` in
   // present.rs). Not from a task after the page's frame, which the page's
   // other tasks held up by milliseconds, a refresh or more of a fast screen
   //
@@ -621,6 +620,68 @@ onmessage = async (event) => {
   const htmlAt = (view, info) =>
     Math.abs(view.zoom - info.zoomScale) <= 1e-6 * view.zoom && Math.abs(view.x - info.offsetX) * view.scale < view.slack && Math.abs(view.y - info.offsetY) * view.scale < view.slack;
 
+  // Figma's app, whose `updateViewportInfo` tells its interface of a view,
+  // and that as Figma has it, or null where it's not as expected
+  let app = null;
+  let tell = null;
+  // The last view the interface was told of ahead of Figma, and what it was
+  // told. Figma then telling it the same is no news: passed on, it'd have
+  // the interface rendered again for it, a millisecond or two of each frame
+  let led = null;
+  let ledTo = null;
+  // The view of the last frame sent, till the interface's told of it
+  let leads = null;
+  function follow() {
+    if (app === window._fullscreen_) return;
+    app = window._fullscreen_;
+    const own = app?.updateViewportInfo;
+    const ownFrame = app?.onFrame;
+    tell = typeof own === "function" && own.length === 9 && typeof ownFrame === "function" ? own : null;
+    led = null;
+    if (!tell) return;
+    // Right after the app's part of the page's frame, as Figma tells it
+    // during that: comment pins are placed next in the same frame, and told
+    // any later they'd be a frame behind
+    app.onFrame = function () {
+      const result = ownFrame.apply(this, arguments);
+      lead();
+      return result;
+    };
+    app.updateViewportInfo = function (x, y, width, height, offsetX, offsetY, zoomScale, isZooming, isPanning) {
+      const info = led && this === app ? told() : null;
+      const same = info && info === ledTo && info.x === x && info.y === y && info.width === width && info.height === height && info.zoomScale === zoomScale && info.isZooming === isZooming && info.isPanning === isPanning;
+      if (same && htmlAt(led, { offsetX, offsetY, zoomScale })) return;
+      led = null;
+      return own.apply(this, arguments);
+    };
+  }
+  // The zoom has to be Figma's to the last bit, as its comment pins take a
+  // hair's difference between two for a zoom under way, and hide till it's
+  // over. A frame has it only times the screen's scale, so it's the one told
+  // before, where that's the same, or else asked for
+  function zoomOf(view, info) {
+    const same = (zoom) => Math.abs(view.zoom - zoom) <= 1e-6 * view.zoom;
+    if (same(info.zoomScale)) return info.zoomScale;
+    const zoom = window.figma?.viewport?.zoom;
+    return same(zoom) ? zoom : null;
+  }
+  function lead() {
+    const view = leads;
+    leads = null;
+    const info = view && tell && told();
+    if (!info || htmlAt(view, info)) return;
+    try {
+      const zoom = zoomOf(view, info);
+      if (!zoom) return;
+      tell.call(app, info.x, info.y, info.width, info.height, view.x, view.y, zoom, info.isZooming, info.isPanning);
+      led = view;
+      ledTo = told();
+    } catch (error) {
+      tell = null;
+      hook.error = String(error);
+    }
+  }
+
   let inFrame = 0;
   const requestFrame = window.requestAnimationFrame;
   window.requestAnimationFrame = function (callback) {
@@ -648,6 +709,7 @@ onmessage = async (event) => {
   const drawn = (at) => ring([new Uint8Array(new Float64Array([shown, at]).buffer)], RING_DRAWN);
   // A frame callback of the page's has ended
   function ended(time) {
+    lead();
     const info = told();
     if (info === looked && seq === lookedTo) {
       // Told of each later callback of a frame that moved the HTML, as the
@@ -683,6 +745,9 @@ onmessage = async (event) => {
       drawn(0);
       return;
     }
+    // Figma's worker, when it draws, shows frames as late as Figma has it
+    leads = hook.toWorker ? null : view;
+    follow();
     if (inFrame || asked) return;
     // Sent outside the page's frames: looked at as the next ends, should no
     // callback of Figma's run in it
