@@ -276,7 +276,7 @@ fn main() {
             tabs::update_now,
             settings::get_settings,
             settings::get_theme,
-            settings::set_settings,
+            settings::update_settings,
             settings::get_version,
             settings::check_for_updates,
             settings::report_problem,

@@ -224,16 +224,16 @@ pub fn on_signal(app: &AppHandle, tab: u32, url: &Url) {
                 Some("dark") => ColorScheme::Dark,
                 _ => return,
             };
-            let mut settings = crate::settings::current(&app);
-            if settings.color_scheme == scheme {
-                return;
+            let changed = crate::settings::update_blocking(&app, |settings| {
+                let changed = settings.color_scheme != scheme;
+                settings.color_scheme = scheme;
+                changed
+            });
+            match changed {
+                Ok(Some(settings)) => crate::settings::show_in_window(&app, &settings),
+                Ok(None) => {}
+                Err(error) => log::error!("Couldn't save settings: {error}"),
             }
-            settings.color_scheme = scheme;
-            if let Err(error) = crate::settings::change(&app, settings.clone()) {
-                log::error!("Couldn't save settings: {error}");
-                return;
-            }
-            crate::settings::show_in_window(&app, &settings);
         }
         _ => {}
     });
