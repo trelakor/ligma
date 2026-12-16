@@ -3810,8 +3810,16 @@
   const presetOf = (settings) => PRESETS.find(({ settings: preset }) => Object.entries(preset).every(([key, value]) => JSON.stringify(settings[key]) === JSON.stringify(value)));
 
   // The open editor: `{ node, settings, scene, panel, preview, overlay,
-  // dirty, committing, hash }`
+  // dirty, committing, hash, stored }`. `stored` is the settings as last
+  // read or written, so an undo that changes only them is still seen
   let edit = null;
+  const storedSettings = (node) => {
+    try {
+      return node.getSharedPluginData(PLUGIN, SETTINGS);
+    } catch {
+      return "";
+    }
+  };
 
   const ROOT = "data-ligma-3d";
   // The layer whose editor is loading its model, so it's opened once
@@ -3836,7 +3844,7 @@
     }
     if (node.removed || selectedModel(figma) !== node) return;
     close();
-    edit = { node, settings, scene, hash: settings.hash, dirty: false, committing: null, dragging: false, timer: 0 };
+    edit = { node, settings, scene, hash: settings.hash, stored: storedSettings(node), dirty: false, committing: null, dragging: false, timer: 0 };
     build(edit);
     drawPreview();
   };
@@ -3859,6 +3867,7 @@
     const current = edit;
     Object.assign(current.settings, patch);
     current.dirty = true;
+    current.failed = false;
     // While it's moving, Enhanced casts fewer rays, as Eevee draws fewer
     // samples while the view moves, and in full once it's still
     current.moved = performance.now();
@@ -3894,16 +3903,20 @@
   const setImageVisible = (current, visible) => {
     const { node } = current;
     try {
-      if (node.removed || !Array.isArray(node.fills)) return;
+      if (node.removed || !Array.isArray(node.fills)) return false;
       const index = paintIndex(node.fills, current.hash);
-      if (index < 0 || (node.fills[index].visible !== false) !== visible) return;
+      if (index < 0 || (node.fills[index].visible !== false) !== visible) return false;
       node.fills = node.fills.map((paint, i) => (i === index ? { ...paint, visible: !visible } : paint));
-    } catch {}
+      return true;
+    } catch {
+      return false;
+    }
   };
+  // `hidden` only once the overlay hid it, so an image hidden in Figma
+  // stays hidden
   const hideImage = (current) => {
     if (current.hidden) return;
-    current.hidden = true;
-    setImageVisible(current, true);
+    current.hidden = setImageVisible(current, true);
   };
   const showImage = (current) => {
     if (!current.hidden) return;
@@ -3912,26 +3925,36 @@
   };
 
   // Makes the image again and puts it in the layer's fill in place of the
-  // last one, with what it was made with, as one undo step
+  // last one, with what it was made with, as one undo step. Says whether
+  // the image was made
   const commit = async (current) => {
     if (current.committing) {
       current.again = true;
-      return;
+      return true;
     }
     const figma = api();
     const { node } = current;
-    if (!figma || node.removed) return;
+    if (!figma || node.removed) return false;
     current.dirty = false;
     let finished;
+    let made = false;
     current.committing = new Promise((done) => (finished = done));
     try {
       const settings = { ...current.settings };
       // With `fit`, the layer takes the scale, around its middle
       const grow = fitGrowth(settings);
-      const [width, height] = [clamp(node.width * grow, 1, 100000), clamp(node.height * grow, 1, 100000)];
+      const [before, beforeHeight] = [node.width, node.height];
+      const [width, height] = [clamp(before * grow, 1, 100000), clamp(beforeHeight * grow, 1, 100000)];
       if (settings.fit) settings.fitScale = settings.scale;
       const png = await renderer.png(current.scene, settings, ...imageSize(width, height, settings.resolution));
-      if (!png || node.removed) return;
+      if (node.removed) return false;
+      if (!png) throw new Error("No image");
+      // Resized while it was drawn: made again for the new size, rather
+      // than putting the layer back to the old one
+      if (node.width !== before || node.height !== beforeHeight) {
+        current.again = true;
+        return true;
+      }
       const hash = figma.createImage(png).hash;
       if (width !== node.width || height !== node.height) {
         const [[a, c, x], [b, d, y]] = node.relativeTransform;
@@ -3948,20 +3971,31 @@
       // Still hidden while it's being changed again, so the image doesn't
       // flash up under the model drawn over it
       const busy = current.dirty || current.dragging;
+      // Hidden in Figma, not by the overlay, it stays hidden
+      const shown = index >= 0 && (current.hidden || fills[index].visible !== false);
       if (index < 0) fills.push({ type: "IMAGE", imageHash: hash, scaleMode: "FILL" });
-      else fills[index] = { ...fills[index], imageHash: hash, visible: !busy };
+      else fills[index] = { ...fills[index], imageHash: hash, visible: shown && !busy };
       node.fills = fills;
-      current.hidden = busy;
+      current.hidden = busy && shown;
       delete settings.hash;
       delete settings.size;
-      node.setSharedPluginData(PLUGIN, SETTINGS, JSON.stringify({ ...settings, hash, size: [width, height] }));
+      const written = JSON.stringify({ ...settings, hash, size: [width, height] });
+      node.setSharedPluginData(PLUGIN, SETTINGS, written);
+      current.stored = written;
       current.hash = hash;
       current.settings.hash = hash;
       current.settings.size = [width, height];
       figma.commitUndo();
+      made = true;
+      current.failed = false;
     } catch (error) {
       console.warn("Ligma 3D:", error);
       notify(figma, "Couldn't update the model's image");
+      // Still to be made while its editor's open, so the panel doesn't
+      // claim it was and closing tries again. Not made again on its own
+      // until something changes
+      if (current === edit) current.dirty = true;
+      current.failed = true;
     } finally {
       current.committing = null;
       finished();
@@ -3973,6 +4007,7 @@
         commit(current);
       }
     }
+    return made;
   };
 
   // While a control moves, the model is drawn over its layer on the canvas,
@@ -4145,24 +4180,35 @@
     cube: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M12 5.5 18 9v6l-6 3.5L6 15V9l6-3.5Zm0 0v0M6 9l6 3.5m0 0L18 9m-6 3.5v6" stroke="var(--fpl-icon-color, var(--color-icon, currentColor))" stroke-linejoin="round"/></svg>`,
   };
 
-  // Rewrites the files kept with the model: `edit` changes the Map of them
-  // by name. Returns them, or null when they couldn't be kept
-  const rewriteFiles = async (current, edit) => {
+  // Changes to the files kept with the model run one at a time for each
+  // editor, so each reads what the last left
+  const queueFiles = (current, task) => (current.fileQueue = (current.fileQueue ?? Promise.resolve()).then(task).catch((error) => console.warn("Ligma 3D:", error)));
+
+  // Rewrites the files kept with the model: `alter` changes the Map of them
+  // by name, and `check`, when given, reads the model with them first, so
+  // they're kept only if it can. Nothing's kept once the editor that asked
+  // has closed. Returns them, with what `check` made, or null when they
+  // weren't kept
+  const rewriteFiles = async (current, alter, check) => {
     const figma = api();
-    if (!figma || current.node.removed) return null;
+    const live = () => edit === current && !current.node.removed;
+    if (!figma || !live()) return null;
     try {
       const packed = storedModel(current.node);
       if (!packed) throw new ModelError("missing");
       const { main, files } = await unpack(packed);
-      edit(files);
+      alter(files);
+      const checked = check ? await check(main, files) : null;
+      if (check && !checked) return null;
       const repacked = await pack(main, files);
       if (repacked.length > MAX_PACKED) throw new ModelError("large");
+      if (!live()) return null;
       try {
         storeModel(current.node, repacked);
       } catch {
         throw new ModelError("large");
       }
-      return { main, files };
+      return { main, files, checked };
     } catch (error) {
       console.warn("Ligma 3D:", error);
       notify(figma, REASONS[error instanceof ModelError ? error.message : ""] ?? "Couldn't keep the files with the model");
@@ -4177,55 +4223,82 @@
   const setTexture = async (current, key, file) => {
     let bytes = null;
     let image = null;
-    let name = "";
     if (file) {
-      bytes = new Uint8Array(await file.arrayBuffer());
-      image = await bitmap(bytes, file.type);
+      try {
+        bytes = new Uint8Array(await file.arrayBuffer());
+        image = await bitmap(bytes, file.type);
+      } catch {}
       if (!image) {
         notify(api(), "Couldn't read the image");
         return;
       }
-      name = `texture-${slug(key)}-${baseName(file.name)}`;
     }
-    const textures = { ...current.settings.textures };
-    const before = textures[key];
-    if (name) textures[key] = name;
-    else delete textures[key];
-    const kept = await rewriteFiles(current, (files) => {
-      if (before && !Object.values(textures).includes(before)) files.delete(before);
-      if (name) files.set(name, bytes);
+    await queueFiles(current, async () => {
+      const textures = { ...current.settings.textures };
+      const before = textures[key];
+      delete textures[key];
+      let name = "";
+      const kept = await rewriteFiles(current, (files) => {
+        if (before && !Object.values(textures).includes(before)) files.delete(before);
+        if (!file) return;
+        // Numbered when it's taken, as two materials' names can make the
+        // same slug, or two files picked have the same name
+        const base = `texture-${slug(key)}-${baseName(file.name)}`;
+        const dot = base.lastIndexOf(".");
+        const [stem, ext] = dot > 0 ? [base.slice(0, dot), base.slice(dot)] : [base, ""];
+        name = base;
+        for (let n = 2; files.has(name); n++) name = `${stem} (${n})${ext}`;
+        files.set(name, bytes);
+      });
+      if (!kept || edit !== current) return;
+      if (name) {
+        textures[key] = name;
+        current.scene.picked.set(key, { name, bitmap: image });
+      } else current.scene.picked.delete(key);
+      change({ textures });
     });
-    if (!kept) return;
-    if (name) current.scene.picked.set(key, { name, bitmap: image });
-    else current.scene.picked.delete(key);
-    change({ textures });
   };
 
   // An .mtl and textures, or a glTF's .bin and images, picked or dropped
   // after the model, kept with it, and the model read again with them
   const addFiles = async (current, list) => {
     const added = [];
-    for (const file of list) {
-      if (!COMPANION.test(file.name)) continue;
-      added.push([baseName(file.name), new Uint8Array(await file.arrayBuffer())]);
+    try {
+      for (const file of list) {
+        if (!COMPANION.test(file.name)) continue;
+        added.push([baseName(file.name), new Uint8Array(await file.arrayBuffer())]);
+      }
+    } catch (error) {
+      console.warn("Ligma 3D:", error);
+      notify(api(), "Couldn't read those files");
+      return;
     }
     if (!added.length) return;
-    const kept = await rewriteFiles(current, (files) => {
-      for (const [name, bytes] of added) files.set(name, bytes);
-    });
-    if (!kept) return;
-    try {
-      const { scene } = await parse(kept.main, kept.files);
+    await queueFiles(current, async () => {
+      const kept = await rewriteFiles(
+        current,
+        (files) => {
+          for (const [name, bytes] of added) files.set(name, bytes);
+        },
+        async (main, files) => {
+          try {
+            return (await parse(main, files)).scene;
+          } catch (error) {
+            console.warn("Ligma 3D:", error);
+            notify(api(), "Couldn't read the model with those files");
+            return null;
+          }
+        },
+      );
+      if (!kept || edit !== current) return;
+      const scene = kept.checked;
       scene.picked = current.scene.picked;
       remember(current.settings.model, scene);
       current.scene = scene;
       buildMaterials(current);
       change({});
       notify(api(), `Added ${added.length} ${added.length === 1 ? "file" : "files"}`, 2000);
-    } catch (error) {
-      console.warn("Ligma 3D:", error);
-      notify(api(), "Couldn't read the model with those files");
-    }
+    });
   };
 
   // The model's materials, at the top of the list, each a row drawn as one
@@ -5447,8 +5520,10 @@
         return;
       }
       if (!current.committing && !current.dirty && !current.dragging) {
-        const saved = settingsOf(current.node);
-        if (saved && saved.hash !== current.hash) {
+        const stored = storedSettings(current.node);
+        const saved = stored !== current.stored && settingsOf(current.node);
+        current.stored = stored;
+        if (saved) {
           current.settings = saved;
           current.hash = saved.hash;
           const picked = Object.fromEntries([...current.scene.picked].map(([key, { name }]) => [key, name]));
@@ -5482,14 +5557,15 @@
       return;
     }
     if (current?.node === node) {
-      if (!current.committing && !current.dragging) {
+      // Not tried again every tick once it's failed, until it's changed
+      if (!current.committing && !current.dragging && !current.failed) {
         drawPreview();
         commit(current);
       }
       return;
     }
-    // Resized without the editor open
-    if (resizing === node.id) return;
+    // Resized without the editor open, tried once for each size
+    if (resizing === node.id || failedSize === size) return;
     resizing = node.id;
     sceneOf(node, saved)
       .then((scene) => {
@@ -5497,10 +5573,14 @@
         const quiet = { node, scene, settings: saved, hash: saved.hash, dirty: false, committing: null };
         return commit(quiet);
       })
-      .catch(() => {})
+      .then((made) => {
+        if (made === false) failedSize = size;
+      })
+      .catch(() => (failedSize = size))
       .finally(() => (resizing = null));
   };
   let resizing = null;
+  let failedSize = "";
   let lastSize = "";
   setInterval(() => {
     if (document.visibilityState === "visible") tick();
