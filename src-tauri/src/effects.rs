@@ -1692,6 +1692,51 @@ const PAGE_JS: &str = r##"(() => {
     ];
     holder.resizeWithoutConstraints(width, height);
   };
+  // A copy of a main component an effect makes is an instance of it, not
+  // another main component, beside it as a copy would be, and so is a
+  // main component inside a layer it copies. A variant's copy stays a
+  // variant, as its set can only hold those
+  const isMain = (node) => node.type === "COMPONENT" && !node.id.startsWith("I") && node.parent?.type !== "COMPONENT_SET";
+  const copyOf = (node) => {
+    if (!isMain(node)) {
+      const copy = node.clone();
+      instanceMains(node, copy);
+      return copy;
+    }
+    const copy = node.createInstance();
+    node.parent.insertChild(node.parent.children.indexOf(node) + 1, copy);
+    copy.relativeTransform = node.relativeTransform;
+    return copy;
+  };
+  // In `copy`, a copy of `node`, each main component's copy swapped for an
+  // instance of the main component, as it was
+  const instanceMains = (node, copy) => {
+    if (!("children" in node) || node.type === "INSTANCE" || node.type === "COMPONENT_SET") return;
+    node.children.forEach((child, i) => {
+      const made = copy.children[i];
+      if (!made) return;
+      if (!isMain(child)) return instanceMains(child, made);
+      const instance = child.createInstance();
+      copy.insertChild(i, instance);
+      instance.relativeTransform = made.relativeTransform;
+      instance.visible = made.visible;
+      try {
+        if ("layoutPositioning" in made) instance.layoutPositioning = made.layoutPositioning;
+      } catch {}
+      for (const key of made.getSharedPluginDataKeys(PLUGIN)) instance.setSharedPluginData(PLUGIN, key, made.getSharedPluginData(PLUGIN, key));
+      made.remove();
+    });
+  };
+  // An effect with others made from it
+  const underOthers = (group) => stackOf(group).indexOf(group) > 0;
+  // While a stack's made again, each effect in it doesn't commit on its
+  // own, so one undo takes the whole remove, reorder or hide back
+  const commitUndo = (figma) => {
+    if (restacking) return;
+    try {
+      figma.commitUndo();
+    } catch {}
+  };
 
   // ---------- Repeater ----------
 
@@ -1796,9 +1841,7 @@ const PAGE_JS: &str = r##"(() => {
     }
     if (run) Object.assign(settings, structuredClone(run), { editable: true });
     fitCopies(settings);
-    try {
-      figma.commitUndo();
-    } catch {}
+    commitUndo(figma);
     const current = {
       figma,
       group,
@@ -1939,7 +1982,7 @@ const PAGE_JS: &str = r##"(() => {
       current.scales.pop();
     }
     while (current.clones.length < placed.length) {
-      const clone = source.clone();
+      const clone = copyOf(source);
       clone.setSharedPluginData(PLUGIN, ROLE, "copy");
       current.clones.push(clone);
       current.scales.push(1);
@@ -2051,9 +2094,8 @@ const PAGE_JS: &str = r##"(() => {
       fitHolder(result);
       figma.currentPage.selection = [source, ...current.clones];
     }
-    try {
-      figma.commitUndo();
-    } catch {}
+    // Under others, it's committed with those made again above it
+    if (!(current.group && settings.editable && underOthers(current.group))) commitUndo(figma);
     const count = current.clones.length;
     closeRepeater(current, true);
     if (current.group && settings.editable) restackAbove(figma, current.group);
@@ -3425,9 +3467,7 @@ const PAGE_JS: &str = r##"(() => {
       run: Boolean(run),
     };
     disintegrating = current;
-    try {
-      figma.commitUndo();
-    } catch {}
+    commitUndo(figma);
     try {
       const read = await readPictures(current, figma, source, run, () => disintegrating === current, () => {
         buildDisintegratePanel(current);
@@ -3671,9 +3711,11 @@ const PAGE_JS: &str = r##"(() => {
       image.name = image.name.replace(/ disintegrated$/, "");
       figma.currentPage.selection = [image];
     }
-    try {
-      figma.commitUndo();
-    } catch {}
+    // The layer pictures load on goes before the commit, so its removal
+    // isn't left for the next undo step
+    if (current.loader && !current.loader.removed) current.loader.remove();
+    // Under others, it's committed with those made again above it
+    if (!(current.group && settings.editable && underOthers(current.group))) commitUndo(figma);
     closeDisintegrate(current, true);
     if (current.group && settings.editable) restackAbove(figma, current.group);
   };
@@ -4305,9 +4347,7 @@ const PAGE_JS: &str = r##"(() => {
       run: Boolean(run),
     };
     crushing = current;
-    try {
-      figma.commitUndo();
-    } catch {}
+    commitUndo(figma);
     try {
       const read = await readPictures(current, figma, source, run, () => crushing === current, () => {
         buildBitcrushPanel(current);
@@ -4443,9 +4483,11 @@ const PAGE_JS: &str = r##"(() => {
       image.name = image.name.replace(/ bitcrushed$/, "");
       figma.currentPage.selection = [image];
     }
-    try {
-      figma.commitUndo();
-    } catch {}
+    // The layer pictures load on goes before the commit, so its removal
+    // isn't left for the next undo step
+    if (current.loader && !current.loader.removed) current.loader.remove();
+    // Under others, it's committed with those made again above it
+    if (!(current.group && settings.editable && underOthers(current.group))) commitUndo(figma);
     closeBitcrush(current, true);
     if (current.group && settings.editable) restackAbove(figma, current.group);
   };
@@ -5536,9 +5578,7 @@ const PAGE_JS: &str = r##"(() => {
       run: Boolean(run),
     };
     filtering = current;
-    try {
-      figma.commitUndo();
-    } catch {}
+    commitUndo(figma);
     try {
       const read = await readPictures(current, figma, source, run, () => filtering === current, () => {
         buildFilterPanel(current);
@@ -5673,9 +5713,11 @@ const PAGE_JS: &str = r##"(() => {
       image.name = image.name.replace(` (${spec.name})`, "");
       figma.currentPage.selection = [image];
     }
-    try {
-      figma.commitUndo();
-    } catch {}
+    // The layer pictures load on goes before the commit, so its removal
+    // isn't left for the next undo step
+    if (current.loader && !current.loader.removed) current.loader.remove();
+    // Under others, it's committed with those made again above it
+    if (!(current.group && settings.editable && underOthers(current.group))) commitUndo(figma);
     closeFilter(current, true);
     if (current.group && settings.editable) restackAbove(figma, current.group);
   };
@@ -9981,7 +10023,7 @@ const PAGE_JS: &str = r##"(() => {
     for (let at = 0; at < placed.length; at++) {
       const spot = placed[at];
       const seed = seeds[spot.which];
-      const node = seed.node.clone();
+      const node = copyOf(seed.node);
       node.setSharedPluginData(PLUGIN, ROLE, FILL_ROLE_COPY);
       const color = fillColor(current.settings, at);
       if (color) recolor(node, color);
@@ -10062,9 +10104,7 @@ const PAGE_JS: &str = r##"(() => {
     settings.seeds = [...known].map(([id, weight]) => ({ id, weight }));
     const current = { figma, group, container, source: container, settings, seeds: [], placed: [], kept: group ? group.children.filter((child) => child !== container) : [], wasVisible: container.visible };
     filling = current;
-    try {
-      figma.commitUndo();
-    } catch {}
+    commitUndo(figma);
     try {
       // Read with the shape shown, as hidden layers export nothing
       const hidden = !container.visible;
@@ -10155,9 +10195,11 @@ const PAGE_JS: &str = r##"(() => {
       fitHolder(result);
       figma.currentPage.selection = nodes.length ? nodes : [container];
     }
-    try {
-      figma.commitUndo();
-    } catch {}
+    // The layer pictures load on goes before the commit, so its removal
+    // isn't left for the next undo step
+    if (current.loader && !current.loader.removed) current.loader.remove();
+    // Under others, it's committed with those made again above it
+    if (!(current.group && settings.editable && underOthers(current.group))) commitUndo(figma);
     const count = nodes.length;
     closeFill(current, true);
     if (current.group && settings.editable) restackAbove(figma, current.group);
@@ -11021,7 +11063,7 @@ const PAGE_JS: &str = r##"(() => {
         } else if (entry.clone !== undefined) {
           node = clones.get(entry.clone)?.shift();
           if (!node) {
-            node = current.seeds[entry.clone].node.clone();
+            node = copyOf(current.seeds[entry.clone].node);
             node.visible = true;
             meta.set(node, { kind: "clone", seed: entry.clone, scale: 1 });
           }
@@ -11232,9 +11274,7 @@ const PAGE_JS: &str = r##"(() => {
     }
     const current = { spec, figma, group, source, settings, kept: group ? group.children.filter((child) => child !== source) : [], made: [], meta: new WeakMap(), wasVisible: group ? true : source.visible, sourceWas: source.visible, seeds: [] };
     vectoring = current;
-    try {
-      figma.commitUndo();
-    } catch {}
+    commitUndo(figma);
     try {
       current.base = source.absoluteTransform;
       current.items = spec.seeds && !spec.ownShape ? [] : shapesOf(source, spec.shadows);
@@ -11370,9 +11410,11 @@ const PAGE_JS: &str = r##"(() => {
       fitHolder(result);
       figma.currentPage.selection = made.length ? (keep ? [source, ...made] : made) : keep ? [source] : [];
     }
-    try {
-      figma.commitUndo();
-    } catch {}
+    // What the effect keeps while open goes before the commit, so its
+    // removal isn't left for the next undo step
+    current.spec.close?.(current);
+    // Under others, it's committed with those made again above it
+    if (!(current.group && settings.editable && underOthers(current.group))) commitUndo(figma);
     closeVector(current, true);
     if (current.group && settings.editable) restackAbove(figma, current.group);
     if (!quiet) figma.notify(spec.done?.(current) ?? `${spec.name} made`, { timeout: 1500 });
@@ -14561,6 +14603,19 @@ const PAGE_JS: &str = r##"(() => {
         base.visible = copy.visible;
         const keys = new Set([...base.getSharedPluginDataKeys(PLUGIN), ...copy.getSharedPluginDataKeys(PLUGIN)]);
         for (const key of keys) base.setSharedPluginData(PLUGIN, key, copy.getSharedPluginData(PLUGIN, key));
+        // Instances made of the copy, or of a main component in it, as a
+        // Repeater's copies, are made instances of the original's
+        const mains = new Map();
+        const pair = (from, to) => {
+          if (isMain(from) && to.type === "COMPONENT") mains.set(to.id, from);
+          if ("children" in from && "children" in to && from.type !== "INSTANCE") from.children.forEach((child, i) => to.children[i] && pair(child, to.children[i]));
+        };
+        pair(base, copy);
+        if (mains.size && top !== copy && "findAll" in top)
+          for (const node of top.findAll((node) => node.type === "INSTANCE")) {
+            const main = mains.get(node.mainComponent?.id);
+            if (main) node.swapComponent(main);
+          }
         if (top === copy) top = base;
         copy.remove();
         swapped = true;
@@ -14609,8 +14664,16 @@ const PAGE_JS: &str = r##"(() => {
   // effects at its depth, so each is made again in place, the deepest
   // first, from what's under it
   let restacking = false;
+  const busy = () => restacking || repeating || disintegrating || crushing || filtering || filling || vectoring;
+  // Not while an effect's open or the stack's being made, and then the
+  // panel's drawn again, as a dropped row stays where it was dropped
+  const refuse = (figma) => {
+    if (!restacking) figma.notify("Close the open effect first", { timeout: 2000 });
+    sectionKey = "";
+    showSection();
+  };
   const restack = async (figma, outer, base, layers) => {
-    if (restacking || repeating || disintegrating || crushing || filtering || filling || vectoring) return;
+    if (busy()) return refuse(figma);
     restacking = true;
     showSection();
     try {
@@ -14796,6 +14859,7 @@ const PAGE_JS: &str = r##"(() => {
           showSection();
         } else {
           // One under others: those above are made again from it
+          if (busy()) return refuse(figma);
           setOff(layer.group, !layer.off);
           restack(figma, stack[0], layer.group, layers.slice(0, i));
         }
