@@ -3690,8 +3690,9 @@
         }
         const all = [...dropped.filter((file) => !/\.zip$/i.test(file.name)), ...inside];
         const found = all.filter((file) => MODEL.test(file.name));
-        if (!found.length) return notify(figma, zips.length > 1 ? "There's no 3D model in these files" : `There's no 3D model in ${zips[0].name}`);
-        place(figma, found, all.filter((file) => COMPANION.test(file.name)), target);
+        if (!found.length) notify(figma, zips.length > 1 ? "There's no 3D model in these files" : `There's no 3D model in ${zips[0].name}`);
+        // Images dropped beside the .zip are still placed
+        if (found.length || all.some((file) => !file.archive && COMPANION.test(file.name))) place(figma, found, all.filter((file) => COMPANION.test(file.name)), target);
       })();
     },
     true,
@@ -3745,9 +3746,45 @@
     }
   };
 
+  // An image dropped with models that none of them used, as a layer its own
+  // shape and no longer than `side`, centered on `y`
+  const placeImage = async (figma, file, bytes, page, side, x, y) => {
+    const image = await bitmap(bytes, MIME[extension(file.name)]);
+    if (!image) return null;
+    const [width, height] = [image.width, image.height];
+    // Figma takes PNG, JPEG and GIF up to 4096 pixels
+    const fit = Math.min(1, 4096 / Math.max(width, height));
+    let data = bytes;
+    if (fit < 1 || !/^(png|jpe?g|gif)$/.test(extension(file.name))) {
+      const [w, h] = [Math.max(1, Math.round(width * fit)), Math.max(1, Math.round(height * fit))];
+      const canvas = typeof OffscreenCanvas === "function" ? new OffscreenCanvas(w, h) : Object.assign(document.createElement("canvas"), { width: w, height: h });
+      canvas.getContext("2d").drawImage(image, 0, 0, w, h);
+      const blob = canvas.convertToBlob ? await canvas.convertToBlob({ type: "image/png" }) : await new Promise((done) => canvas.toBlob(done, "image/png"));
+      data = new Uint8Array(await blob.arrayBuffer());
+    }
+    image.close?.();
+    if (page.removed) return null;
+    const hash = figma.createImage(data).hash;
+    const scale = Math.min(1, side / Math.max(width, height));
+    const node = figma.createRectangle();
+    try {
+      if (figma.currentPage.id !== page.id) page.appendChild(node);
+      node.name = file.name.replace(/\.[^.]+$/, "");
+      node.resize(Math.max(1, Math.round(width * scale)), Math.max(1, Math.round(height * scale)));
+      node.x = Math.round(x);
+      node.y = Math.round(y - node.height / 2);
+      node.fills = [{ type: "IMAGE", imageHash: hash, scaleMode: "FILL" }];
+    } catch (error) {
+      node.remove();
+      throw error;
+    }
+    return node;
+  };
+
   const place = async (figma, models, companions, { page, origin, zoom }) => {
-    const toast = notify(figma, models.length > 1 ? `Placing ${models.length} models` : `Placing ${models[0].name}`, 60000);
+    const toast = models.length ? notify(figma, models.length > 1 ? `Placing ${models.length} models` : `Placing ${models[0].name}`, 60000) : null;
     const made = [];
+    const images = [];
     try {
       const read = async (file) => [file.name.toLowerCase(), new Uint8Array(await file.arrayBuffer())];
       // One that can't be read is left out, for the models that don't need it
@@ -3757,6 +3794,8 @@
         else console.warn("Ligma 3D:", companions[i].name, result.reason);
       }
       const droppedNames = new Set(companions.map((file) => file.name.toLowerCase()));
+      // The dropped files a placed model keeps
+      const usedFiles = new Set();
       // About 400 pixels across on screen, as the canvas was
       const side = clamp(Math.round(400 / zoom), 64, 4000);
       let x = origin[0] - side / 2;
@@ -3770,14 +3809,13 @@
           // so two textures of one name in different folders aren't mixed up.
           // A model from a .zip takes only its own .zip's
           const folder = file.path?.slice(0, file.path.lastIndexOf("/") + 1) ?? "";
-          const shared = new Map(
-            loaded
-              .filter(([each]) => !file.archive || !each.archive || each.archive === file.archive)
-              .map(([each, data]) => {
-                const path = each.path ?? each.name.toLowerCase();
-                return [folder && path.startsWith(folder) ? path.slice(folder.length) : path, data];
-              }),
-          );
+          const keyed = loaded
+            .filter(([each]) => !file.archive || !each.archive || each.archive === file.archive)
+            .map(([each, data]) => {
+              const path = each.path ?? each.name.toLowerCase();
+              return [folder && path.startsWith(folder) ? path.slice(folder.length) : path, data, each];
+            });
+          const shared = new Map(keyed.map(([key, data]) => [key, data]));
           // What was dropped wins over what's found next to it
           const found = (await siblings(file)).filter(([each]) => !droppedNames.has(each.split("/").pop()) && each.split("/").pop() !== name);
           const files = new Map([...found, ...shared]).set(name, bytes);
@@ -3816,6 +3854,7 @@
           remember(settings.model, scene);
           kept = true;
           made.push(node);
+          for (const [key, , each] of keyed) if (parsed.used.has(key)) usedFiles.add(each);
           x += side + 40;
         } catch (error) {
           console.warn("Ligma 3D:", file.name, error);
@@ -3825,15 +3864,31 @@
           if (scene && !kept) renderer.forget(scene);
         }
       }
+      // Images dropped with them that no model used, after them in the row,
+      // as Figma would have placed them. Not those read from a .zip
+      for (const [file, bytes] of loaded) {
+        if (page.removed) break;
+        if (file.archive || /\.(mtl|bin)$/i.test(file.name) || usedFiles.has(file)) continue;
+        try {
+          const node = await placeImage(figma, file, bytes, page, side, x, origin[1]);
+          if (!node) continue;
+          images.push(node);
+          x += node.width + 40;
+        } catch (error) {
+          console.warn("Ligma 3D:", file.name, error);
+          notify(figma, `Couldn't place ${file.name}`);
+        }
+      }
     } finally {
       try {
         toast?.cancel();
       } catch {}
     }
-    if (!made.length) return;
-    // Its selection left alone if another page has been opened since
+    if (!made.length && !images.length) return;
+    // Its selection left alone if another page has been opened since. The
+    // images are selected only without a model, whose panel needs it alone
     try {
-      if (figma.currentPage.id === page.id) figma.currentPage.selection = made;
+      if (figma.currentPage.id === page.id) figma.currentPage.selection = made.length ? made : images;
       figma.commitUndo();
     } catch {}
     if (made.length === 1) open(made[0]);
