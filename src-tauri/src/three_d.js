@@ -2861,8 +2861,9 @@
       // A shell turned inside out shows only at the model's edge, so it
       // casts no shadow, where it would shade everything inside it
       for (const part of parts) {
-        if (part.look.blend || part.shell) continue;
-        const [texture, alpha, limit] = cut(part) ?? [null, 1, -1];
+        const each = cut(part);
+        if (each === false || part.shell) continue;
+        const [texture, alpha, limit] = each ?? [null, 1, -1];
         gl.bindTexture(gl.TEXTURE_2D, texture);
         gl.uniform1i(depthAt.textured, texture ? 1 : 0);
         gl.uniform1f(depthAt.alpha, alpha);
@@ -3283,9 +3284,11 @@
       };
       // Where a part's cut out as the shader cuts it, for the depth drawn
       // for shadows and ambient occlusion: its texture, alpha and the alpha
-      // it's clear below, or null when it's drawn whole
+      // it's clear below, null when it's drawn whole, or false when it's
+      // blended and casts none. Transparency Off draws blended parts solid
       const cuts = new Map(
         parts.map((part) => {
+          if (part.look.blend && alphaMode !== 0) return [part, false];
           const { texture, base, mode } = surfaceOf(part);
           const { cutoff } = part.look;
           const limit = mode === 0 ? -1 : cutoff >= 0 ? cutoff : mode === 1 && texture ? 0.5 : -1;
