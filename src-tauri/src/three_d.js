@@ -47,6 +47,9 @@
       return name.toLowerCase();
     }
   };
+  // A dropped file's own name as a key of `files`, as it is, where a name
+  // one file gives for another is decoded as a URI
+  const fileKey = (path) => (String(path).split(/[\\/]/).pop() ?? "").toLowerCase();
   const extension = (name) => name.split(".").pop().toLowerCase();
   const text = (bytes) => new TextDecoder().decode(bytes);
 
@@ -288,47 +291,99 @@
     const limit = Math.cos(Math.PI / 3);
     const faces = Math.floor(indices.length / 3);
     const faceNormals = new Float32Array(faces * 3);
+    const units = new Float32Array(faces * 3);
     for (let f = 0; f < faces; f++) {
       const [a, b, c] = [indices[f * 3] * 3, indices[f * 3 + 1] * 3, indices[f * 3 + 2] * 3];
       const [ux, uy, uz] = [positions[b] - positions[a], positions[b + 1] - positions[a + 1], positions[b + 2] - positions[a + 2]];
       const [vx, vy, vz] = [positions[c] - positions[a], positions[c + 1] - positions[a + 1], positions[c + 2] - positions[a + 2]];
-      faceNormals.set([uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx], f * 3);
-    }
-    const unit = (f) => {
-      const [x, y, z] = [faceNormals[f * 3], faceNormals[f * 3 + 1], faceNormals[f * 3 + 2]];
+      const [x, y, z] = [uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx];
       const length = Math.hypot(x, y, z) || 1;
-      return [x / length, y / length, z / length];
-    };
+      faceNormals.set([x, y, z], f * 3);
+      units.set([x / length, y / length, z / length], f * 3);
+    }
     // The faces at each place, by position rounded to merge near misses
     let size = 0;
     for (let i = 0; i < positions.length; i++) size = Math.max(size, Math.abs(positions[i]));
     const grid = 1e5 / (size || 1);
     const placeOf = (vertex) => `${Math.round(positions[vertex * 3] * grid)},${Math.round(positions[vertex * 3 + 1] * grid)},${Math.round(positions[vertex * 3 + 2] * grid)}`;
     const places = new Map();
+    const lists = [];
+    const cornerPlace = new Uint32Array(faces * 3);
     for (let k = 0; k < faces * 3; k++) {
       const place = placeOf(indices[k]);
-      let list = places.get(place);
-      if (!list) places.set(place, (list = []));
-      list.push(Math.floor(k / 3));
+      let at = places.get(place);
+      if (at === undefined) {
+        at = lists.length;
+        places.set(place, at);
+        lists.push([]);
+      }
+      lists[at].push(Math.floor(k / 3));
+      cornerPlace[k] = at;
     }
+    // Where many faces meet, as at a fan's middle, they're taken in bins
+    // of nearly the same direction, each corner's answer kept for its bin,
+    // so thousands of faces at one point don't take millions of steps
+    const direction = (f) => `${Math.round(units[f * 3] * 16)},${Math.round(units[f * 3 + 1] * 16)},${Math.round(units[f * 3 + 2] * 16)}`;
+    const dense = new Map();
+    const denseOf = (at) => {
+      let entry = dense.get(at);
+      if (entry) return entry;
+      const bins = new Map();
+      for (const f of lists[at]) {
+        const key = direction(f);
+        let bin = bins.get(key);
+        if (!bin) bins.set(key, (bin = [0, 0, 0, 0, 0, 0]));
+        for (let c = 0; c < 3; c++) {
+          bin[c] += units[f * 3 + c];
+          bin[c + 3] += faceNormals[f * 3 + c];
+        }
+      }
+      for (const bin of bins.values()) {
+        const length = Math.hypot(bin[0], bin[1], bin[2]) || 1;
+        for (let c = 0; c < 3; c++) bin[c] /= length;
+      }
+      entry = { bins, results: new Map() };
+      dense.set(at, entry);
+      return entry;
+    };
     // Each corner takes the faces there turned less than the limit from its
     // own, weighted by their size; a vertex shared by corners averages them
     const normals = new Float32Array(positions.length);
     for (let k = 0; k < faces * 3; k++) {
-      const own = unit(Math.floor(k / 3));
+      const own = Math.floor(k / 3);
+      const list = lists[cornerPlace[k]];
       let [x, y, z] = [0, 0, 0];
-      for (const f of places.get(placeOf(indices[k]))) {
-        const other = unit(f);
-        if (other[0] * own[0] + other[1] * own[1] + other[2] * own[2] < limit) continue;
-        x += faceNormals[f * 3];
-        y += faceNormals[f * 3 + 1];
-        z += faceNormals[f * 3 + 2];
+      if (list.length > 32) {
+        const { bins, results } = denseOf(cornerPlace[k]);
+        const key = direction(own);
+        let result = results.get(key);
+        if (!result) {
+          const mine = bins.get(key);
+          for (const bin of bins.values()) {
+            if (bin[0] * mine[0] + bin[1] * mine[1] + bin[2] * mine[2] < limit) continue;
+            x += bin[3];
+            y += bin[4];
+            z += bin[5];
+          }
+          const length = Math.hypot(x, y, z) || 1;
+          result = [x / length, y / length, z / length];
+          results.set(key, result);
+        }
+        [x, y, z] = result;
+      } else {
+        for (const f of list) {
+          if (units[f * 3] * units[own * 3] + units[f * 3 + 1] * units[own * 3 + 1] + units[f * 3 + 2] * units[own * 3 + 2] < limit) continue;
+          x += faceNormals[f * 3];
+          y += faceNormals[f * 3 + 1];
+          z += faceNormals[f * 3 + 2];
+        }
+        const length = Math.hypot(x, y, z) || 1;
+        [x, y, z] = [x / length, y / length, z / length];
       }
-      const length = Math.hypot(x, y, z) || 1;
       const at = indices[k] * 3;
-      normals[at] += x / length;
-      normals[at + 1] += y / length;
-      normals[at + 2] += z / length;
+      normals[at] += x;
+      normals[at + 1] += y;
+      normals[at + 2] += z;
     }
     for (let i = 0; i < normals.length; i += 3) {
       const length = Math.hypot(normals[i], normals[i + 1], normals[i + 2]) || 1;
@@ -452,11 +507,14 @@
     return m;
   };
   // The inverse transpose of `m`'s upper 3×3, for normals, and whether it
-  // mirrors, which turns triangles inside out
+  // mirrors, which turns triangles inside out. The cofactors are the
+  // inverse transpose times the determinant, so a mirror's are turned back
+  // to keep normals facing out
   const normalMatrix = (m) => {
     const [a, b, c, d, e, f, g, h, i] = [m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]];
     const det = a * (e * i - f * h) - d * (b * i - c * h) + g * (b * f - c * e);
     const n = new Float32Array([e * i - f * h, g * f - d * i, d * h - g * e, h * c - b * i, a * i - g * c, g * b - a * h, b * f - e * c, d * c - a * f, a * e - d * b]);
+    if (det < 0) for (let k = 0; k < 9; k++) n[k] = -n[k];
     return { n, mirrored: det < 0 };
   };
   const perspective = (fov, aspect, near, far) => {
@@ -521,18 +579,36 @@
       const accessor = json.accessors[index];
       const components = COMPONENTS[accessor.type];
       const out = new Type(accessor.count * components);
-      if (accessor.bufferView === undefined) return { values: out, components };
-      const { bytes, stride } = viewOf(accessor.bufferView);
       const size = SIZES[accessor.componentType];
-      const step = stride || size * components;
-      const view = new DataView(bytes.buffer, bytes.byteOffset + (accessor.byteOffset ?? 0));
       const get = READERS[accessor.componentType];
       const scale = accessor.normalized ? NORMALIZERS[accessor.componentType] : 0;
-      for (let i = 0; i < accessor.count; i++) {
-        for (let c = 0; c < components; c++) {
-          const value = get(view, i * step + c * size);
-          out[i * components + c] = scale ? Math.max(value / scale, -1) : value;
+      // `count` values from a buffer view, each `components` wide, into
+      // `out` at the places `slot` gives
+      const fill = (bufferView, byteOffset, count, slot) => {
+        const { bytes, stride } = viewOf(bufferView);
+        const step = stride || size * components;
+        const view = new DataView(bytes.buffer, bytes.byteOffset + (byteOffset ?? 0));
+        for (let i = 0; i < count; i++) {
+          const at = slot(i) * components;
+          for (let c = 0; c < components; c++) {
+            const value = get(view, i * step + c * size);
+            out[at + c] = scale ? Math.max(value / scale, -1) : value;
+          }
         }
+      };
+      if (accessor.bufferView !== undefined) fill(accessor.bufferView, accessor.byteOffset, accessor.count, (i) => i);
+      // Sparse values over the base, or over zeros where there's none
+      const sparse = accessor.sparse;
+      if (sparse?.count > 0) {
+        const { bytes } = viewOf(sparse.indices.bufferView);
+        const view = new DataView(bytes.buffer, bytes.byteOffset + (sparse.indices.byteOffset ?? 0));
+        const getIndex = READERS[sparse.indices.componentType];
+        const width = SIZES[sparse.indices.componentType];
+        fill(sparse.values.bufferView, sparse.values.byteOffset, sparse.count, (i) => {
+          const target = getIndex(view, i * width);
+          if (!(target < accessor.count)) throw new ModelError("failed");
+          return target;
+        });
       }
       return { values: out, components };
     };
@@ -562,7 +638,7 @@
     };
     const materials = new Map();
     const materialOf = async (index) => {
-      if (index === undefined) return { look: material({ color: [0.8, 0.8, 0.8, 1], doubleSided: false }), coord: 0 };
+      if (index === undefined) return { look: material({ color: [0.8, 0.8, 0.8, 1], doubleSided: false, opaque: true }), coord: 0 };
       if (!materials.has(index)) {
         const source = json.materials[index] ?? {};
         const pbr = source.pbrMetallicRoughness ?? {};
@@ -581,6 +657,9 @@
               doubleSided: !!source.doubleSided,
               blend: source.alphaMode === "BLEND",
               cutoff: source.alphaMode === "MASK" ? (source.alphaCutoff ?? 0.5) : -1,
+              // An opaque one's texture alpha means nothing, as glTF says,
+              // unless Transparency is set to Blend
+              opaque: !["MASK", "BLEND"].includes(source.alphaMode),
             }),
             coord: info?.texCoord ?? 0,
           })),
@@ -729,33 +808,77 @@
     const sign = Math.sign(normal[axis]);
     const flat = points.map((point) => [point[x], point[y] * sign]);
     const cross = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
+    // A convex face, as most are, turns one way all round, once, and is
+    // a fan
+    let [turning, convex] = [0, true];
+    for (let i = 0; i < count && convex; i++) {
+      const [a, b, c] = [flat[(i + count - 1) % count], flat[i], flat[(i + 1) % count]];
+      const [ux, uy, vx, vy] = [b[0] - a[0], b[1] - a[1], c[0] - b[0], c[1] - b[1]];
+      const turn = Math.atan2(ux * vy - uy * vx, ux * vx + uy * vy);
+      if (turn < -1e-9) convex = false;
+      turning += turn;
+    }
+    if (convex && Math.abs(turning - 2 * Math.PI) < 1e-3) return fan();
     const left = [...Array(count).keys()];
     const out = [];
-    let guard = count * count;
-    while (left.length > 3 && guard-- > 0) {
+    // Only a corner turned the other way, or not at all, can be inside an
+    // ear, so only those are checked, found by a grid over the face
+    let [minX, minY, maxX, maxY] = [Infinity, Infinity, -Infinity, -Infinity];
+    for (const [x, y] of flat) [minX, minY, maxX, maxY] = [Math.min(minX, x), Math.min(minY, y), Math.max(maxX, x), Math.max(maxY, y)];
+    if (![minX, minY, maxX, maxY].every(Number.isFinite)) return fan();
+    const cells = clamp(Math.ceil(Math.sqrt(count / 4)), 1, 256);
+    const [cellW, cellH] = [(maxX - minX) / cells || 1, (maxY - minY) / cells || 1];
+    const cellX = (x) => clamp(Math.floor((x - minX) / cellW), 0, cells - 1);
+    const cellY = (y) => clamp(Math.floor((y - minY) / cellH), 0, cells - 1);
+    const grid = Array.from({ length: cells * cells }, () => new Set());
+    const cellOf = (vertex) => grid[cellY(flat[vertex][1]) * cells + cellX(flat[vertex][0])];
+    const turnsIn = (i) => {
+      const length = left.length;
+      return cross(flat[left[(i + length - 1) % length]], flat[left[i]], flat[left[(i + 1) % length]]) <= 1e-12;
+    };
+    for (let i = 0; i < count; i++) if (turnsIn(i)) cellOf(i).add(i);
+    // A face of thousands of notches stops at this many checks and fans
+    // what's left, rather than freezing the page
+    let budget = 3e7;
+    let i = 0;
+    while (left.length > 3 && budget > 0) {
       let cut = false;
-      for (let i = 0; i < left.length; i++) {
+      for (let tried = 0; tried < left.length; tried++, i = (i + 1) % left.length) {
         const [p, c, n] = [left[(i + left.length - 1) % left.length], left[i], left[(i + 1) % left.length]];
         const [a, b, d] = [flat[p], flat[c], flat[n]];
+        budget--;
         if (cross(a, b, d) <= 1e-12) continue;
         let blocked = false;
-        for (const other of left) {
-          if (other === p || other === c || other === n) continue;
-          const q = flat[other];
-          if (cross(a, b, q) >= 0 && cross(b, d, q) >= 0 && cross(d, a, q) >= 0) {
-            blocked = true;
-            break;
+        const [x0, x1] = [cellX(Math.min(a[0], b[0], d[0])), cellX(Math.max(a[0], b[0], d[0]))];
+        const [y0, y1] = [cellY(Math.min(a[1], b[1], d[1])), cellY(Math.max(a[1], b[1], d[1]))];
+        search: for (let y = y0; y <= y1; y++) {
+          for (let x = x0; x <= x1; x++) {
+            budget--;
+            for (const other of grid[y * cells + x]) {
+              budget--;
+              if (other === p || other === c || other === n) continue;
+              const q = flat[other];
+              if (cross(a, b, q) >= 0 && cross(b, d, q) >= 0 && cross(d, a, q) >= 0) {
+                blocked = true;
+                break search;
+              }
+            }
           }
         }
         if (blocked) continue;
         out.push([p, c, n]);
         left.splice(i, 1);
+        budget -= left.length / 16;
+        cellOf(c).delete(c);
+        // Its neighbors may turn differently now
+        i = (i + left.length - 1) % left.length;
+        for (const j of [i, (i + 1) % left.length]) cellOf(left[j])[turnsIn(j) ? "add" : "delete"](left[j]);
         cut = true;
         break;
       }
       if (!cut) return fan();
     }
-    if (left.length === 3) out.push(left);
+    for (let j = 1; j + 1 < left.length; j++) out.push([left[0], left[j], left[j + 1]]);
     return out;
   };
 
@@ -763,6 +886,13 @@
   // ambient occlusion maps
   const NOT_COLOR = /normal|nrm|rough|metal|gloss|spec|occlusion|height|displace|bump|opacity|emissi|mask/i;
   const NOT_COLOR_END = /[_\-. ](ao|n|r|m|h|orm|arm|mra)$/i;
+  // Ones that end saying they're colors are, whatever the material's name
+  // in front, as `MetalDoor_Diffuse`, but not a specular or emissive color
+  const COLOR_END = /(?:^|[_\-. ])(?:[a-z\d]*?(diffuse|albedo|basecolou?r)|(spec\w*|emissi\w*|sheen)?[_\-. ]?(base[_\-. ]colou?r|colou?r|col|diff|bc))\d*$/i;
+  const isColorMap = (stem) => {
+    const match = stem.match(COLOR_END);
+    return match ? !match[2] : !NOT_COLOR.test(stem) && !NOT_COLOR_END.test(stem);
+  };
 
   // Materials with no texture of their own, as an OBJ's without its .mtl
   // or an FBX's that names none, take the first color image named for
@@ -783,7 +913,7 @@
       const plain = (text) => text.toLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
       const stemOf = (key) => baseName(key).replace(/\.[^.]+$/, "");
       const order = (a, b) => stemOf(a).localeCompare(stemOf(b), undefined, { numeric: true });
-      const colors = images.filter((key) => !NOT_COLOR.test(stemOf(key)) && !NOT_COLOR_END.test(stemOf(key))).sort(order);
+      const colors = images.filter((key) => isColorMap(stemOf(key))).sort(order);
       const pairs = new Map();
       for (const name of bare) {
         const key = plain(name).length >= 3 && !/outline/i.test(name) && colors.find((each) => ![...pairs.values()].includes(each) && plain(stemOf(each)).includes(plain(name)));
@@ -839,11 +969,12 @@
     // shows only where the model's edge is, wants back faces hidden, and
     // the rest of the model was made to be seen that way too. The shell
     // casts no shadow
-    // Each test is about 200 rays against the mesh, so a model of many
+    // Each test is a few hundred rays against the mesh, so a model of many
     // large meshes stops testing rather than freezing the page
     let budget = 4e7;
     for (const each of meshes) {
-      const cost = 200 * (each.indices.length / 3);
+      const count = each.indices.length / 3;
+      const cost = count * Math.ceil(count / shellStep(count));
       each.shell = each.indices.length >= 36 && cost <= budget && insideOut(each.positions, each.indices);
       budget -= Math.min(cost, budget);
     }
@@ -853,6 +984,8 @@
     for (const each of meshes) if (each.shell && !each.material.texture) Object.assign(each.material, { color: [0.02, 0.02, 0.025, 1], rough: 1, plain: false });
   };
 
+  // Every how many faces `insideOut` casts a ray
+  const shellStep = (count) => Math.max(1, Math.floor(count / 200));
   // Whether a mesh faces in, as a shell turned inside out does: rays out
   // from its faces, along their normals, mostly hit the mesh again. Tests
   // about 200 faces against all of them
@@ -867,7 +1000,7 @@
     const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
     const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
     const triangles = Array.from({ length: count }, (_, t) => [corner(t, 0), corner(t, 1), corner(t, 2)]);
-    const step = Math.max(1, Math.floor(count / 200));
+    const step = shellStep(count);
     let [hits, rays] = [0, 0];
     for (let t = 0; t < count; t += step) {
       const [a, b, c] = triangles[t];
@@ -1012,7 +1145,6 @@
   // { name, props, children }. A binary file's arrays are left as they are,
   // often zlib-compressed, until a mesh needs them, as animation can fill
   // a file with thousands
-  const inflate = async (bytes) => new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate"))).arrayBuffer());
   // Deflated bytes inflated, or null past `limit` bytes
   const inflateAtMost = async (raw, limit, format = "deflate-raw") => {
     const reader = new Blob([raw]).stream().pipeThrough(new DecompressionStream(format)).getReader();
@@ -1042,8 +1174,9 @@
   };
 
   // The files in a .zip, and in any .zip inside it, as Files named by
-  // their own names. Stored and deflated entries only, as zips almost
-  // always are, up to 2000 files and 512 MB in all
+  // their own names, with their lowercase paths in it as `path`. Stored
+  // and deflated entries only, as zips almost always are, up to 2000
+  // files and 512 MB in all
   const unzip = async (bytes, depth = 0, budget = { files: 2000, size: 512 << 20 }) => {
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     let end = bytes.length - 22;
@@ -1075,13 +1208,14 @@
       if (!data) continue;
       if (nested) {
         if (depth < 2) out.push(...(await unzip(data, depth + 1, budget).catch(() => [])));
-      } else out.push(Object.assign(new File([data], name), { zipped: true }));
+      } else out.push(Object.assign(new File([data], name), { zipped: true, path: path.replace(/\\/g, "/").toLowerCase() }));
     }
     return out;
   };
-  const FBX_ARRAYS = { f: [Float32Array, 4], d: [Float64Array, 8], l: [BigInt64Array, 8], i: [Int32Array, 4], b: [Uint8Array, 1] };
+  const FBX_ARRAYS = { f: [Float32Array, 4], d: [Float64Array, 8], l: [BigInt64Array, 8], i: [Int32Array, 4], b: [Uint8Array, 1], c: [Uint8Array, 1] };
   const FBX_VALUES = {
     Y: [2, (view, at) => view.getInt16(at, true)],
+    B: [1, (view, at) => !!view.getUint8(at)],
     C: [1, (view, at) => !!view.getUint8(at)],
     I: [4, (view, at) => view.getInt32(at, true)],
     F: [4, (view, at) => view.getFloat32(at, true)],
@@ -1100,7 +1234,7 @@
       at += wide ? 8 : 4;
       return value;
     };
-    const node = () => {
+    const node = (limit) => {
       const end = size();
       const count = size();
       size();
@@ -1127,9 +1261,12 @@
           at += 12 + stored;
         } else throw new ModelError("fbx");
       }
+      // A node ends past what it's read and within its parent, else a
+      // damaged file could send the reader back over the same nodes
+      if (end < at || end > limit) throw new ModelError("fbx");
       const children = [];
       while (at < end) {
-        const child = node();
+        const child = node(end);
         if (!child) break;
         children.push(child);
       }
@@ -1138,7 +1275,7 @@
     };
     const top = [];
     while (at < bytes.length) {
-      const each = node();
+      const each = node(bytes.length);
       if (!each) break;
       top.push(each);
     }
@@ -1196,14 +1333,20 @@
   };
 
   const fbxChild = (node, name) => node?.children.find((each) => each.name === name);
-  // A node's array: a binary one inflated, else its values
+  // A node's array: a binary one inflated, else its values. No more than
+  // 256 MB, and only as long as it says, so a damaged or hostile file
+  // can't swell past what the page can hold
+  const FBX_ARRAY_BYTES = 256 << 20;
   const fbxValues = async (node) => {
     if (!node) return null;
     const [first] = node.props;
     if (first?.array) {
       const [Type, size] = FBX_ARRAYS[first.array];
-      const bytes = first.encoding === 1 ? await inflate(first.data) : first.data;
-      const values = new Type(bytes.slice(0, first.length * size).buffer);
+      const length = first.length * size;
+      if (length > FBX_ARRAY_BYTES) throw new ModelError("large");
+      const bytes = first.encoding === 1 ? await inflateAtMost(first.data, length, "deflate") : first.data;
+      if (!bytes || bytes.length < length) throw new ModelError("fbx");
+      const values = new Type(bytes.slice(0, length).buffer);
       return Type === BigInt64Array ? Array.from(values, Number) : values;
     }
     return Array.isArray(first) ? first : node.props;
@@ -1301,7 +1444,7 @@
     };
     const hidden = (id, depth = 0) => {
       const props = fbxProps(objects.get(id).node);
-      if (number(props, "Visibility", 1) === 0 || props.get("Show")?.[0] === 0) return true;
+      if (number(props, "Visibility", 1) === 0 || Number(props.get("Show")?.[0]) === 0) return true;
       const parent = parentsOf(id, "Model")[0];
       return !!parent && depth < 100 && hidden(parent.parent, depth + 1);
     };
@@ -1332,7 +1475,8 @@
       return link ? imageOf(link.child) : Promise.resolve(null);
     };
     const looks = new Map();
-    const lookOf = (id, fallbackTexture) => {
+    const withFallback = new Map();
+    const lookOf = async (id, fallbackTexture) => {
       if (!looks.has(id)) {
         const { node, name } = objects.get(id);
         const props = fbxProps(node);
@@ -1343,21 +1487,27 @@
         const shininess = number(props, "ShininessExponent", number(props, "Shininess", 20));
         looks.set(
           id,
-          textureFor(id)
-            .then((texture) => texture ?? fallbackTexture)
-            .then((texture) =>
-              material({
-                name: name || "Material",
-                color: [...(texture ? [1, 1, 1] : diffuse.map((value) => linear(value * factor))), opacity],
-                texture,
-                rough: 1 - Math.sqrt(clamp(shininess / 100, 0, 1)),
-                emissive: emissive.map(linear),
-                blend: opacity < 1,
-              }),
-            ),
+          textureFor(id).then((texture) =>
+            material({
+              name: name || "Material",
+              color: [...(texture ? [1, 1, 1] : diffuse.map((value) => linear(value * factor))), opacity],
+              texture,
+              rough: 1 - Math.sqrt(clamp(shininess / 100, 0, 1)),
+              emissive: emissive.map(linear),
+              blend: opacity < 1,
+            }),
+          ),
         );
       }
-      return looks.get(id);
+      const look = await looks.get(id);
+      if (look.texture || !fallbackTexture) return look;
+      // A texture linked to the model rather than the material, as FBX 6
+      // links them, is the model's own, so a material shared by models of
+      // different textures is a copy for each
+      if (!withFallback.has(look)) withFallback.set(look, new Map());
+      const copies = withFallback.get(look);
+      if (!copies.has(fallbackTexture)) copies.set(fallbackTexture, { ...look, texture: fallbackTexture, color: [1, 1, 1, look.color[3]] });
+      return copies.get(fallbackTexture);
     };
     const plain = material({ name: "", color: [0.7, 0.7, 0.7, 1], plain: true });
 
@@ -1512,10 +1662,10 @@
   // A model from its file's bytes and the files it may name. Returns the
   // scene and the names it used
   const parse = async (name, files) => {
-    const used = new Set([baseName(name)]);
+    const used = new Set([fileKey(name)]);
     const missing = new Set();
     const resolve = resolver(files, used, missing);
-    const bytes = files.get(baseName(name));
+    const bytes = files.get(fileKey(name));
     const kind = extension(name);
     let scene;
     const images = [...files.keys()].filter((key) => MIME[extension(key)]);
@@ -2636,7 +2786,6 @@
       gl.uniform1i(edge[1].normals, 4);
       empty = gl.createVertexArray();
       blank = { shadow: depthTexture(1, false), depth: depthTexture(1, false), color: colorTarget(1, 1).texture };
-      insideTarget = null;
       return true;
     };
 
@@ -3126,16 +3275,19 @@
         const { look } = part;
         const chosen = part.uvs ? (scene.picked.get(look.name) ?? scene.picked.get("*")) : null;
         const texture = chosen ? picked.get(chosen.bitmap) : bare.has(textureKey(scene, look)) ? null : part.texture;
-        return { texture, base: chosen ? [1, 1, 1, look.color[3]] : look.color };
+        // A glTF's opaque material ignores its textures' alpha, unless a
+        // texture's been picked for it
+        const mode = look.opaque && !chosen && alphaMode === 1 ? 0 : alphaMode;
+        return { texture, base: chosen ? [1, 1, 1, look.color[3]] : look.color, mode };
       };
       // Where a part's cut out as the shader cuts it, for the depth drawn
       // for shadows and ambient occlusion: its texture, alpha and the alpha
       // it's clear below, or null when it's drawn whole
       const cuts = new Map(
         parts.map((part) => {
-          const { texture, base } = surfaceOf(part);
+          const { texture, base, mode } = surfaceOf(part);
           const { cutoff } = part.look;
-          const limit = alphaMode === 0 ? -1 : cutoff >= 0 ? cutoff : alphaMode === 1 && texture ? 0.5 : -1;
+          const limit = mode === 0 ? -1 : cutoff >= 0 ? cutoff : mode === 1 && texture ? 0.5 : -1;
           return [part, limit < 0 ? null : [texture, base[3], limit]];
         }),
       );
@@ -3328,7 +3480,7 @@
         gl.bindVertexArray(part.vao);
         if (!part.uvs) gl.vertexAttrib2f(2, 0, 0);
         if (!part.colors) gl.vertexAttrib4f(3, 1, 1, 1, 1);
-        const { texture, base } = surfaceOf(part);
+        const { texture, base, mode } = surfaceOf(part);
         gl.uniform4fv(at.base, base);
         gl.uniform1i(at.textured, texture ? 1 : 0);
         gl.bindTexture(gl.TEXTURE_2D, texture);
@@ -3336,7 +3488,7 @@
         gl.uniform1f(at.rough, look.rough);
         gl.uniform3fv(at.emissive, look.emissive);
         gl.uniform1f(at.cutoff, look.cutoff);
-        gl.uniform1i(at.alphaMode, alphaMode);
+        gl.uniform1i(at.alphaMode, mode);
         gl.drawElements(gl.TRIANGLES, part.count, gl.UNSIGNED_INT, 0);
       };
       bindInside(null);
@@ -3531,7 +3683,7 @@
           }
           if (budget.files <= 0 || budget.size <= 0) break;
           try {
-            inside.push(...(await unzip(new Uint8Array(await zip.arrayBuffer()), 0, budget)));
+            inside.push(...(await unzip(new Uint8Array(await zip.arrayBuffer()), 0, budget)).map((file) => Object.assign(file, { archive: zip })));
           } catch (error) {
             console.warn("Ligma 3D:", zip.name, error);
           }
@@ -3599,11 +3751,12 @@
     try {
       const read = async (file) => [file.name.toLowerCase(), new Uint8Array(await file.arrayBuffer())];
       // One that can't be read is left out, for the models that don't need it
-      const shared = new Map();
+      const loaded = [];
       for (const [i, result] of (await Promise.allSettled(companions.map(read))).entries()) {
-        if (result.status === "fulfilled") shared.set(...result.value);
+        if (result.status === "fulfilled") loaded.push([companions[i], result.value[1]]);
         else console.warn("Ligma 3D:", companions[i].name, result.reason);
       }
+      const droppedNames = new Set(companions.map((file) => file.name.toLowerCase()));
       // About 400 pixels across on screen, as the canvas was
       const side = clamp(Math.round(400 / zoom), 64, 4000);
       let x = origin[0] - side / 2;
@@ -3613,8 +3766,20 @@
         let kept = false;
         try {
           const [name, bytes] = await read(file);
+          // Files from a .zip keep their paths in it, from the model's folder,
+          // so two textures of one name in different folders aren't mixed up.
+          // A model from a .zip takes only its own .zip's
+          const folder = file.path?.slice(0, file.path.lastIndexOf("/") + 1) ?? "";
+          const shared = new Map(
+            loaded
+              .filter(([each]) => !file.archive || !each.archive || each.archive === file.archive)
+              .map(([each, data]) => {
+                const path = each.path ?? each.name.toLowerCase();
+                return [folder && path.startsWith(folder) ? path.slice(folder.length) : path, data];
+              }),
+          );
           // What was dropped wins over what's found next to it
-          const found = (await siblings(file)).filter(([each]) => !shared.has(each.split("/").pop()) && each.split("/").pop() !== name);
+          const found = (await siblings(file)).filter(([each]) => !droppedNames.has(each.split("/").pop()) && each.split("/").pop() !== name);
           const files = new Map([...found, ...shared]).set(name, bytes);
           const parsed = await parse(file.name, files);
           scene = parsed.scene;
@@ -3622,7 +3787,7 @@
           const png = await renderer.png(scene, settings, ...imageSize(side, side));
           if (!png) throw new ModelError("webgl");
           const packed = await pack(
-            baseName(file.name),
+            fileKey(file.name),
             [...files].filter(([key]) => parsed.used.has(key)),
           );
           if (packed.length > MAX_PACKED) throw new ModelError("large");
