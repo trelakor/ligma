@@ -94,7 +94,7 @@ pub fn apply_settings(app: &AppHandle, settings: &Settings) {
 /// .mtl defines, and an FBX's that name no image, take the images named
 /// for them or the model from a `textures` or `maps` folder in the model's
 /// folder or a `textures` folder beside it, never through a link out of
-/// it; only .mtl, .bin and image files, 64 MB each and 128 MB in all
+/// it; only .mtl, .bin and image files, 32 MB each and 48 MB in all
 #[cfg(windows)]
 pub fn listen(webview: &tauri::Webview) {
     use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2File, ICoreWebView2WebMessageReceivedEventArgs2};
@@ -162,20 +162,19 @@ pub fn on_signal(app: &AppHandle, tab: u32, url: &Url) {
         return;
     };
     let (name, size) = (param("name").unwrap_or_default(), param("size").and_then(|size| size.parse::<u64>().ok()));
-    // By name and size, or by size alone when only one file of its kind
-    // has it, as a name may reach the page in another Unicode form
-    let sized: Vec<std::path::PathBuf> = crate::wkwebview::dropped_files()
+    // The one file this tab's last drop has of that name and size, the
+    // names compared composed, as a name may reach the page in another
+    // Unicode form. None when two match, rather than the wrong one
+    let name = crate::wkwebview::composed(&name);
+    let matching: Vec<std::path::PathBuf> = crate::wkwebview::dropped_files(tab)
         .into_iter()
+        .filter(|path| path.file_name().is_some_and(|file| crate::wkwebview::composed(&file.to_string_lossy()) == name))
         .filter(|path| std::fs::metadata(path).is_ok_and(|meta| meta.is_file() && Some(meta.len()) == size))
         .collect();
-    let kind = |path: &std::path::Path| path.extension().map(|ext| ext.to_string_lossy().to_lowercase());
-    let wanted = std::path::Path::new(&name).extension().map(|ext| ext.to_string_lossy().to_lowercase());
-    let same_kind: Vec<&std::path::PathBuf> = sized.iter().filter(|path| kind(path) == wanted).collect();
-    let path = sized
-        .iter()
-        .find(|path| path.file_name().is_some_and(|file| file.to_string_lossy() == name))
-        .or(if same_kind.len() == 1 { same_kind.first().copied() } else { None })
-        .cloned();
+    let path = (matching.len() == 1).then(|| matching[0].clone());
+    if let Some(path) = &path {
+        crate::wkwebview::forget_dropped(tab, path);
+    }
     let app = app.clone();
     std::thread::spawn(move || {
         if let Some(webview) = crate::tabs::scriptable(&app, tab) {
@@ -195,6 +194,10 @@ fn answer(webview: &tauri::Webview, job: &str, path: Option<std::path::PathBuf>)
         .map(|(name, bytes)| (name, base64::engine::general_purpose::STANDARD.encode(bytes)))
         .collect();
     let files = serde_json::to_string(&files).unwrap_or_else(|_| "[]".into());
+    // Only to Figma, in case the tab went elsewhere while they were read
+    if !webview.url().is_ok_and(|url| url.scheme() == "https" && url.host_str() == Some("www.figma.com")) {
+        return;
+    }
     let _ = webview.eval(format!("window.__ligma3d?.siblings({job:?}, {files})"));
 }
 
@@ -204,8 +207,10 @@ fn answer(webview: &tauri::Webview, job: &str, path: Option<std::path::PathBuf>)
 fn siblings(model: &std::path::Path) -> Vec<(String, Vec<u8>)> {
     use std::path::{Component, Path, PathBuf};
 
-    const EACH: u64 = 64 << 20;
-    const ALL: u64 = 128 << 20;
+    // A layer keeps no more than 24 MB packed, and all of it goes to the
+    // page in one script, so more would only be refused after
+    const EACH: u64 = 32 << 20;
+    const ALL: u64 = 48 << 20;
     const KINDS: [&str; 9] = ["mtl", "bin", "png", "jpg", "jpeg", "webp", "gif", "bmp", "tga"];
     let Some(folder) = model.parent().and_then(|folder| folder.canonicalize().ok()) else {
         return Vec::new();
@@ -262,7 +267,10 @@ fn siblings(model: &std::path::Path) -> Vec<(String, Vec<u8>)> {
         let mut images: Vec<PathBuf> = Vec::new();
         for (place, within) in places {
             let Ok(place) = place.canonicalize() else { continue };
-            if !place.starts_with(&within) || place == within {
+            // A texture folder itself, not one linked elsewhere, as to
+            // `images`, nor the model's own folder when that's `textures`
+            let texture_folder = place.file_name().is_some_and(|name| matches!(name.to_string_lossy().to_lowercase().as_str(), "textures" | "maps"));
+            if place.parent() != Some(within.as_path()) || !texture_folder || place == folder {
                 continue;
             }
             for entry in std::fs::read_dir(&place).into_iter().flatten().flatten().take(1000) {
@@ -335,6 +343,8 @@ fn siblings(model: &std::path::Path) -> Vec<(String, Vec<u8>)> {
             ranked.sort_by_key(|each| std::cmp::Reverse(each.0));
             // Each material from the best .mtl that defines it
             let mut given = std::collections::HashSet::new();
+            // Those whose map was found, the rest taking images named for them
+            let mut textured = std::collections::HashSet::new();
             for (_, mtl, maps) in ranked.into_iter().take(6) {
                 let base = mtl.parent().unwrap_or(&folder).to_path_buf();
                 let mut useful = false;
@@ -342,11 +352,15 @@ fn siblings(model: &std::path::Path) -> Vec<(String, Vec<u8>)> {
                     if (!wanted.is_empty() && !wanted.contains(&material)) || given.contains(&material) {
                         continue;
                     }
-                    given.insert(material);
+                    given.insert(material.clone());
                     useful = true;
                     // The file name is last, after any options
                     let words: Vec<&str> = rest.split_whitespace().collect();
-                    add(find(&base, &rest).or_else(|| words.last().and_then(|last| find(&base, last))), &mut found);
+                    let map = find(&base, &rest).or_else(|| words.last().and_then(|last| find(&base, last)));
+                    if map.is_some() {
+                        textured.insert(material);
+                    }
+                    add(map, &mut found);
                 }
                 if useful || found.is_empty() {
                     add(Some(mtl), &mut found);
@@ -355,8 +369,8 @@ fn siblings(model: &std::path::Path) -> Vec<(String, Vec<u8>)> {
             // Materials no .mtl defines take the images named for them or
             // for the model, as Sketchfab's downloads come without their
             // .mtl and with the textures in a folder beside the model's
-            if wanted.iter().any(|material| !given.contains(material)) || (wanted.is_empty() && found.is_empty()) {
-                let names: Vec<String> = wanted.iter().filter(|material| !given.contains(*material)).cloned().chain([stem.clone()]).collect();
+            if wanted.iter().any(|material| !textured.contains(material)) || (wanted.is_empty() && found.is_empty()) {
+                let names: Vec<String> = wanted.iter().filter(|material| !textured.contains(*material)).cloned().chain([stem.clone()]).collect();
                 for image in named_images(&names) {
                     add(Some(image), &mut found);
                 }
@@ -378,8 +392,9 @@ fn siblings(model: &std::path::Path) -> Vec<(String, Vec<u8>)> {
             for name in fbx_images(&bytes) {
                 add(find(&folder, &name), &mut found);
             }
-            // Materials it names no image for take those named for them
-            if found.is_empty() {
+            // Materials it names no image for take those named for them, as
+            // when it names only normal or roughness maps
+            if !found.iter().any(|path| is_color_map(path)) {
                 for image in named_images(&fbx_materials(&bytes)) {
                     add(Some(image), &mut found);
                 }
@@ -396,11 +411,11 @@ fn siblings(model: &std::path::Path) -> Vec<(String, Vec<u8>)> {
         }
         // By its path in the folder, so two files of one name in different
         // folders stay apart, or in the one above for a folder beside it
-        let name = path
-            .strip_prefix(&folder)
-            .or_else(|_| path.strip_prefix(folder.parent().unwrap_or(&folder)))
-            .map(|relative| relative.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
+        let name = match (path.strip_prefix(&folder), folder.parent().map(|parent| path.strip_prefix(parent))) {
+            (Ok(relative), _) => relative.to_string_lossy().replace('\\', "/"),
+            (_, Some(Ok(relative))) => format!("../{}", relative.to_string_lossy().replace('\\', "/")),
+            _ => String::new(),
+        };
         if out.iter().any(|(each, _): &(String, Vec<u8>)| each == &name) {
             continue;
         }
@@ -410,6 +425,21 @@ fn siblings(model: &std::path::Path) -> Vec<(String, Vec<u8>)> {
         }
     }
     out
+}
+
+/// Whether an image is a color map, not a normal, roughness or other map,
+/// as three_d.js's `NOT_COLOR` tells them
+#[cfg(any(windows, target_os = "macos"))]
+fn is_color_map(path: &std::path::Path) -> bool {
+    const NOT_COLOR: [&str; 13] = ["normal", "nrm", "rough", "metal", "gloss", "spec", "occlusion", "height", "displace", "bump", "opacity", "emissi", "mask"];
+    const NOT_COLOR_END: [&str; 8] = ["ao", "n", "r", "m", "h", "orm", "arm", "mra"];
+    let kind = path.extension().map(|ext| ext.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if kind == "mtl" || kind == "bin" {
+        return false;
+    }
+    let stem = path.file_stem().map(|stem| stem.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let ends = stem.rsplit(['_', '-', '.', ' ']).next().filter(|_| stem.contains(['_', '-', '.', ' ']));
+    !NOT_COLOR.iter().any(|word| stem.contains(word)) && !ends.is_some_and(|end| NOT_COLOR_END.contains(&end))
 }
 
 /// The image files an FBX names, binary or text, by the paths it gives
@@ -613,7 +643,7 @@ v 0 0 0
         }
         let names: Vec<String> = siblings(&root.join("source").join("cat toy.obj")).into_iter().map(|(name, _)| name).collect();
         let _ = std::fs::remove_dir_all(&root);
-        assert_eq!(names, ["textures/cat_toy_Fur_SG_Diffuse.png", "textures/cat_toy_Fur_SG_Diffuse1.png"]);
+        assert_eq!(names, ["../textures/cat_toy_Fur_SG_Diffuse.png", "../textures/cat_toy_Fur_SG_Diffuse1.png"]);
     }
 
     #[test]
@@ -634,7 +664,7 @@ v 0 0 0
         }
         let names: Vec<String> = siblings(&root.join("source").join("witch.fbx")).into_iter().map(|(name, _)| name).collect();
         let _ = std::fs::remove_dir_all(&root);
-        assert_eq!(names, ["textures/Coat.png", "textures/Hair.png"]);
+        assert_eq!(names, ["../textures/Coat.png", "../textures/Hair.png"]);
     }
 
     #[test]
@@ -665,5 +695,66 @@ v 0 0 0
         names.sort();
         let _ = std::fs::remove_dir_all(&folder);
         assert_eq!(names, ["chair.mtl", "seat.png"]);
+    }
+
+    #[test]
+    fn keeps_out_of_the_model_folder_and_folders_linked_elsewhere() {
+        let root = std::env::temp_dir().join(format!("ligma-3d-test-links-{}", std::process::id()));
+        // A model inside a folder named textures: its own folder isn't
+        // looked through for images named for it
+        std::fs::create_dir_all(root.join("textures")).unwrap();
+        std::fs::write(root.join("textures").join("passport.obj"), "usemtl passport\nv 0 0 0\n").unwrap();
+        std::fs::write(root.join("textures").join("passport_photo.png"), b"private").unwrap();
+        let names: Vec<String> = siblings(&root.join("textures").join("passport.obj")).into_iter().map(|(name, _)| name).collect();
+        assert!(names.is_empty(), "{names:?}");
+        // A textures folder that's a link to images
+        let other = root.join("elsewhere").join("other");
+        std::fs::create_dir_all(other.join("images")).unwrap();
+        std::fs::write(other.join("images").join("passport scan.png"), b"private").unwrap();
+        std::fs::write(other.join("scan.obj"), "usemtl passport\nv 0 0 0\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(other.join("images"), other.join("textures")).unwrap();
+        let names: Vec<String> = siblings(&other.join("scan.obj")).into_iter().map(|(name, _)| name).collect();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(names.is_empty(), "{names:?}");
+    }
+
+    #[test]
+    fn keeps_a_texture_beside_the_folder_apart_from_one_inside_it() {
+        let root = std::env::temp_dir().join(format!("ligma-3d-test-keys-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("source").join("textures")).unwrap();
+        std::fs::create_dir_all(root.join("textures")).unwrap();
+        std::fs::write(root.join("source").join("coat.obj"), "mtllib coat.mtl\nusemtl Shell\nusemtl Coat\nv 0 0 0\n").unwrap();
+        std::fs::write(root.join("source").join("coat.mtl"), "newmtl Shell\nmap_Kd textures/shell.png\nnewmtl Coat\nmap_Kd missing.png\n").unwrap();
+        std::fs::write(root.join("source").join("textures").join("shell.png"), b"inside").unwrap();
+        std::fs::write(root.join("textures").join("Coat_Diffuse.png"), b"beside").unwrap();
+        let mut names: Vec<String> = siblings(&root.join("source").join("coat.obj")).into_iter().map(|(name, _)| name).collect();
+        names.sort();
+        let _ = std::fs::remove_dir_all(&root);
+        // Coat's map is missing, so it takes the one named for it
+        assert_eq!(names, ["../textures/Coat_Diffuse.png", "coat.mtl", "textures/shell.png"]);
+    }
+
+    #[test]
+    fn gives_an_fbx_naming_only_a_normal_map_the_images_named_for_its_materials() {
+        let root = std::env::temp_dir().join(format!("ligma-3d-test-fbx-normal-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("textures")).unwrap();
+        let mut fbx = b"Kaydara FBX Binary  ".to_vec();
+        let field = [&b"Coat"[..], &[0, 1], b"Material"].concat();
+        fbx.push(b'S');
+        fbx.extend_from_slice(&(field.len() as u32).to_le_bytes());
+        fbx.extend_from_slice(&field);
+        let name = b"textures\\Coat_Normal.png";
+        fbx.extend_from_slice(&[b'S', name.len() as u8, 0, 0, 0]);
+        fbx.extend_from_slice(name);
+        fbx.push(0);
+        std::fs::write(root.join("coat.fbx"), fbx).unwrap();
+        for name in ["Coat_Normal.png", "Coat_Diffuse.png"] {
+            std::fs::write(root.join("textures").join(name), b"image").unwrap();
+        }
+        let mut names: Vec<String> = siblings(&root.join("coat.fbx")).into_iter().map(|(name, _)| name).collect();
+        names.sort();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(names, ["textures/Coat_Diffuse.png", "textures/Coat_Normal.png"]);
     }
 }

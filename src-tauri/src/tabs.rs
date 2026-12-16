@@ -896,7 +896,7 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
     #[cfg(target_os = "macos")]
     {
         crate::wkwebview::pass_undo_to_pages(&webview);
-        crate::wkwebview::remember_drops(&webview);
+        crate::wkwebview::remember_drops(&webview, id);
     }
     #[cfg(windows)]
     {
