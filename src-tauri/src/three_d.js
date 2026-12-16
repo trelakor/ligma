@@ -1831,21 +1831,31 @@
     }
   };
 
-  // Parsed models by `model`, the last few used
+  // Parsed models by layer and `model`, the last few used. A copy of the
+  // layer shares its `model`, but may have other files since, so each
+  // layer has its own
   const scenes = new Map();
-  const remember = (id, scene) => {
-    scenes.delete(id);
-    scenes.set(id, scene);
+  const sceneKey = (node, settings) => `${node.id} ${settings.model}`;
+  // What the GPU holds for a scene is let go once neither the cache nor the
+  // editor has it. A render draws all at once, so none can be midway
+  const release = (scene) => {
+    if (scene && edit?.scene !== scene && ![...scenes.values()].includes(scene)) renderer.forget(scene);
+  };
+  const remember = (key, scene) => {
+    const before = scenes.get(key);
+    scenes.delete(key);
+    scenes.set(key, scene);
     while (scenes.size > 4) {
       const [oldest, dropped] = scenes.entries().next().value;
       scenes.delete(oldest);
-      renderer.forget(dropped);
+      release(dropped);
     }
+    if (before !== scene) release(before);
   };
   const sceneOf = async (node, settings) => {
-    // A copy of the layer shares its `model`, but may have picked other
-    // textures since, so it's read again rather than given the other's
-    const cached = scenes.get(settings.model);
+    // Undone to other textures since, it's read again
+    const key = sceneKey(node, settings);
+    const cached = scenes.get(key);
     if (cached) {
       const keys = new Set([...cached.picked.keys(), ...Object.keys(settings.textures)]);
       const same = [...keys].every((key) => {
@@ -1853,8 +1863,8 @@
         return cached.picked.has(key) ? cached.picked.get(key).name === file : !!cached.unread?.has(file);
       });
       if (same) return cached;
-      scenes.delete(settings.model);
-      if (edit?.scene !== cached) renderer.forget(cached);
+      scenes.delete(key);
+      release(cached);
     }
     const packed = storedModel(node);
     if (!packed) throw new ModelError("missing");
@@ -1868,7 +1878,7 @@
       if (image) scene.picked.set(key, { name: file, bitmap: image });
       else scene.unread.add(file);
     }
-    remember(settings.model, scene);
+    remember(key, scene);
     return scene;
   };
 
@@ -3855,7 +3865,7 @@
             node.remove();
             throw new ModelError("large");
           }
-          remember(settings.model, scene);
+          remember(sceneKey(node, settings), scene);
           kept = true;
           made.push(node);
           for (const [key, , each] of keyed) if (parsed.used.has(key)) usedFiles.add(each);
@@ -4133,6 +4143,8 @@
     clearTimeout(current.timer);
     if (current.dirty) commit(current);
     else showImage(current);
+    // Else once its image is made
+    if (!current.committing) release(current.scene);
     closePicker(current);
     clearTimeout(current.presetTimer);
     current.panel.remove();
@@ -4282,7 +4294,7 @@
       if (current.again) {
         current.again = false;
         commit(current);
-      }
+      } else if (current !== edit) release(current.scene);
     }
     return made;
   };
@@ -4570,8 +4582,9 @@
       if (!kept || edit !== current) return;
       const scene = kept.checked;
       scene.picked = current.scene.picked;
-      remember(current.settings.model, scene);
+      // The editor's let go of first, so what the GPU holds for it is too
       current.scene = scene;
+      remember(sceneKey(current.node, current.settings), scene);
       buildMaterials(current);
       change({});
       notify(api(), `Added ${added.length} ${added.length === 1 ? "file" : "files"}`, 2000);
@@ -5806,11 +5819,13 @@
           current.hash = saved.hash;
           const picked = Object.fromEntries([...current.scene.picked].map(([key, { name }]) => [key, name]));
           if (JSON.stringify(saved.textures) !== JSON.stringify(picked)) {
-            scenes.delete(saved.model);
+            scenes.delete(sceneKey(current.node, saved));
             sceneOf(current.node, saved)
               .then((scene) => {
                 if (edit !== current) return;
+                const before = current.scene;
                 current.scene = scene;
+                release(before);
                 buildMaterials(current);
                 syncControls();
                 drawPreview();
