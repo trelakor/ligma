@@ -915,8 +915,11 @@
       const order = (a, b) => stemOf(a).localeCompare(stemOf(b), undefined, { numeric: true });
       const colors = images.filter((key) => isColorMap(stemOf(key))).sort(order);
       const pairs = new Map();
+      // One starting with its name first, so Coat takes `Coat_Diffuse`
+      // over `Body_Coat_Color`
       for (const name of bare) {
-        const key = plain(name).length >= 3 && !/outline/i.test(name) && colors.find((each) => ![...pairs.values()].includes(each) && plain(stemOf(each)).includes(plain(name)));
+        const free = colors.filter((each) => ![...pairs.values()].includes(each));
+        const key = plain(name).length >= 3 && !/outline/i.test(name) && (free.find((each) => plain(stemOf(each)).startsWith(plain(name))) || free.find((each) => plain(stemOf(each)).includes(plain(name))));
         if (key) pairs.set(name, key);
       }
       const left = colors.filter((each) => ![...pairs.values()].includes(each));
