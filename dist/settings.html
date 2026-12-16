@@ -535,6 +535,7 @@
   .current-icon .label { display: flex; flex-direction: column; gap: 2px; }
   .current-icon .name { font-size: 13px; font-weight: 550; line-height: 20px; }
   #app-icon-error { color: var(--danger); }
+  #save-error { color: var(--danger); }
   .icons { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 4px; padding: 4px 12px 4px; }
   .icon-choice {
     display: flex;
@@ -1919,7 +1920,13 @@
     return Math.min(SCALES.at(-1), Math.max(SCALES[0], value));
   }
 
-  async function save(scale = typedScale(), changes = {}) {
+  // The settings Ligma last took, shown again when saving fails so the
+  // page never shows a setting that isn't in use
+  let applied = null;
+  let saves = 0;
+  let appliedSave = 0;
+
+  async function save(scale = typedScale(), changes = {}, changed = null) {
     sleepAfter = whole($("sleep-after"), 1, sleepAfter);
     maxHidden = whole($("max-hidden"), 0, maxHidden);
     settings = {
@@ -1972,10 +1979,26 @@
       ...changes,
     };
     show();
-    await invoke("set_settings", { settings });
+    const sent = settings;
+    const attempt = ++saves;
+    $("save-error")?.remove();
+    try {
+      await invoke("set_settings", { settings: sent });
+      if (attempt > appliedSave) [applied, appliedSave] = [sent, attempt];
+    } catch (error) {
+      console.warn("Couldn't save settings:", error);
+      if (attempt !== saves || !applied) return;
+      settings = applied;
+      show();
+      const label = changed?.closest(".row")?.querySelector(".label");
+      if (!label) return;
+      const message = Object.assign(document.createElement("div"), { id: "save-error", className: "hint", textContent: "Couldn't save this setting" });
+      message.setAttribute("role", "alert");
+      label.append(message);
+    }
   }
 
-  for (const id of [...fields, ...Object.keys(whereFields), ...Object.keys(modeFields), "scale"]) $(id).addEventListener("change", () => save());
+  for (const id of [...fields, ...Object.keys(whereFields), ...Object.keys(modeFields), "scale"]) $(id).addEventListener("change", (event) => save(undefined, {}, event.target));
 
   // Number fields scrub like Figma's: drag one right to raise its value
   // and left to lower it, with Shift in steps of 10. A click without a
@@ -2299,12 +2322,12 @@
 
   invoke("get_theme").then(window.applyTheme);
   invoke("get_settings").then((loaded) => {
-    settings = loaded;
+    settings = applied = loaded;
     show();
   });
   // From Ligma, when settings change elsewhere (the toolbar's menu of modes)
   window.applySettings = (changed) => {
-    settings = changed;
+    settings = applied = changed;
     show();
   };
 </script>
