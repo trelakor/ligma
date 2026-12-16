@@ -713,24 +713,29 @@ const PAGE_JS: &str = r##"(() => {
       run();
     };
     let editing = null;
-    if (applied) {
+    // An instance that's also an effect's original, in its group, offers
+    // both: the effect it's in, and its main component's
+    const owner = main && effectOf(main);
+    if (applied || owner) {
       editing = body.appendChild(element("div"));
-      const item = element("button", { type: "button", className: "item", innerHTML: `${applied.icon}<span class="name">Edit ${applied.name}</span><span class="about">Change the effect already applied</span>` });
-      item.addEventListener("click", pick(() => applied.open(figma, true)));
-      editing.append(element("div", { className: "heading", textContent: "This layer" }), item, element("div", { className: "separator" }), element("div", { className: "heading", textContent: "Add an effect on top" }));
-    } else if (main && effectOf(main)) {
-      const owner = effectOf(main);
-      editing = body.appendChild(element("div"));
-      const item = element("button", { type: "button", className: "item", innerHTML: `${owner.icon}<span class="name">Edit ${owner.name}</span><span class="about">Change it in the main component</span>` });
-      item.addEventListener(
-        "click",
-        pick(() =>
-          goTo(figma, main)
-            .then(() => owner.open(figma, true))
-            .catch(() => figma.notify("Couldn't go to the main component", { timeout: 2000 })),
-        ),
-      );
-      editing.append(element("div", { className: "heading", textContent: "Main component" }), item, element("div", { className: "separator" }), element("div", { className: "heading", textContent: "Add an effect" }));
+      if (applied) {
+        const item = element("button", { type: "button", className: "item", innerHTML: `${applied.icon}<span class="name">Edit ${applied.name}</span><span class="about">Change the effect already applied</span>` });
+        item.addEventListener("click", pick(() => applied.open(figma, true)));
+        editing.append(element("div", { className: "heading", textContent: "This layer" }), item);
+      }
+      if (owner) {
+        const item = element("button", { type: "button", className: "item", innerHTML: `${owner.icon}<span class="name">Edit ${owner.name}</span><span class="about">Change it in the main component</span>` });
+        item.addEventListener(
+          "click",
+          pick(() =>
+            goTo(figma, main)
+              .then(() => owner.open(figma, true))
+              .catch(() => figma.notify("Couldn't go to the main component", { timeout: 2000 })),
+          ),
+        );
+        editing.append(element("div", { className: "heading", textContent: "Main component" }), item);
+      }
+      editing.append(element("div", { className: "separator" }), element("div", { className: "heading", textContent: applied ? "Add an effect on top" : "Add an effect" }));
     }
     const grid = body.appendChild(element("div", { className: "grid" }));
     const empty = body.appendChild(element("div", { className: "empty", hidden: true }));
@@ -14485,7 +14490,13 @@ const PAGE_JS: &str = r##"(() => {
     try {
       if (node?.type === "INSTANCE") {
         const main = node.mainComponent;
-        if (main && !main.removed && !main.remote && effectOf(main)) return main;
+        if (main && !main.removed && !main.remote) {
+          if (effectOf(main)) return main;
+          // One whose own effect was removed holds just what it was made
+          // from, which can be an effect itself
+          const [only] = main.children;
+          if (main.children.length === 1 && effectOf(only)) return only;
+        }
       }
       // An instance inside another goes on to the effect its outer one's
       // component holds, but one on the canvas stays itself
@@ -14533,7 +14544,9 @@ const PAGE_JS: &str = r##"(() => {
         figma.currentPage.selection = [top];
         await effect.open(figma, false, settings);
         const made = figma.currentPage.selection[0];
-        if (!made || made === top || !effectOf(made)) throw new Error("not made");
+        // Made from what was given, not some other effect's group that
+        // came to be selected meanwhile
+        if (!made || made === top || !effectOf(made) || sourceOf(made) !== top) throw new Error("not made");
         top = made;
         if (off) setOff(top, true);
       }
@@ -14607,10 +14620,12 @@ const PAGE_JS: &str = r##"(() => {
       for (let i = 1; i < end; i++) if (stack[i].type !== "GROUP") starts.push(i);
       let top = base;
       for (let j = starts.length - 1; j >= 0; j--) {
-        top = await remake(figma, stack[starts[j]], top, layers.slice(starts[j], starts[j + 1] ?? end));
+        const under = top;
+        top = await remake(figma, stack[starts[j]], under, layers.slice(starts[j], starts[j + 1] ?? end));
         // Each part's what was just made, so the follower doesn't take it
-        // for an undo, even if one above it then fails
-        for (let at = top; at && effectOf(at); at = sourceOf(at)) forgetFollowed(at);
+        // for an undo, even if one above it then fails. What it's made
+        // from isn't, so an edit to it still waiting is still followed
+        for (let at = top; at && at !== under && effectOf(at); at = sourceOf(at)) forgetFollowed(at);
       }
       figma.currentPage.selection = [top];
       try {
