@@ -4115,6 +4115,8 @@
     if (!figma || !state.on || opening) return;
     const settings = settingsOf(node);
     if (!settings) return;
+    // Read with them, so an undo while it loads is taken in once it's open
+    const stored = storedSettings(node);
     if (!STREAMS) return notify(figma, REASONS.streams);
     close();
     opening = node;
@@ -4131,7 +4133,7 @@
     // Turned off, or another layer picked, while it loaded
     if (!state.on || node.removed || selectedModel(figma) !== node) return;
     close();
-    edit = { node, settings, scene, hash: settings.hash, stored: storedSettings(node), dirty: false, committing: null, dragging: false, timer: 0 };
+    edit = { node, settings, scene, hash: settings.hash, stored, dirty: false, committing: null, dragging: false, timer: 0 };
     build(edit);
     drawPreview();
   };
