@@ -2,6 +2,10 @@
 
 Every release needs a section here, headed `## <version> - <date>`, before it's tagged. The release workflow puts that section in the GitHub release notes and fails without it.
 
+## 0.46.6 - 2026-12-15
+
+- Shape Fill has Keep stroke weights, so copies made larger or smaller keep the original's stroke thickness.
+
 ## 0.46.5 - 2026-12-15
 
 - Ligma's image tools are back in the bar above the toolbar for a selected image in free projects: Select object, Remove background, Vectorize, Heal, Upscale and Copy and Paste adjustments. Since a Figma update the bar showed only Figma's paid AI actions.

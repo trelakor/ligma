@@ -9442,7 +9442,7 @@ const PAGE_JS: &str = r##"(() => {
   // after each change, reused where they can be
   const FILL = "shapeFill";
   const FILL_ROLE_COPY = "fill-copy";
-  const FILL_DEFAULTS = { seeds: [], fit: "inside", margin: 0, gap: 2, density: 70, most: 300, size: 100, variation: 45, angle: 0, spin: 180, seed: 1, showShape: false, colorMode: "original", palette: ["#3b6fe0", "#1fae9b", "#f2b13a", "#e8505b"], saturation: 70, lightness: 55, editable: true };
+  const FILL_DEFAULTS = { seeds: [], fit: "inside", margin: 0, gap: 2, density: 70, most: 300, size: 100, variation: 45, angle: 0, spin: 180, seed: 1, showShape: false, colorMode: "original", palette: ["#3b6fe0", "#1fae9b", "#f2b13a", "#e8505b"], saturation: 70, lightness: 55, keepStrokes: false, editable: true };
   const FILL_PRESETS = [
     ["Packed", () => ({})],
     ["Poured", () => ({ fit: "loose", gap: 1, density: 85, variation: 60 })],
@@ -9706,6 +9706,23 @@ const PAGE_JS: &str = r##"(() => {
     paint(node);
     if ("findAll" in node) for (const child of node.findAll(() => true)) paint(child);
   };
+  // A sized copy's strokes as heavy as its layer's, and the same for what's
+  // in it, as a clone lists what's in it in the same order
+  const keepStrokeWeights = (from, to) => {
+    const pairs = [[from, to]];
+    if ("findAll" in from && "findAll" in to) {
+      const was = from.findAll(() => true);
+      const now = to.findAll(() => true);
+      if (was.length === now.length) was.forEach((one, i) => pairs.push([one, now[i]]));
+    }
+    for (const [one, copy] of pairs) {
+      try {
+        if (!("strokeWeight" in one)) continue;
+        if (typeof one.strokeWeight === "number") copy.strokeWeight = one.strokeWeight;
+        else for (const side of ["strokeTopWeight", "strokeRightWeight", "strokeBottomWeight", "strokeLeftWeight"]) if (side in one) copy[side] = one[side];
+      } catch {}
+    }
+  };
   // With `fine`, as sharp as the copies will be once made, for when changes
   // have settled: up to four pixels a point, from the sharper pictures
   // `sharpenFill` reads
@@ -9852,6 +9869,7 @@ const PAGE_JS: &str = r##"(() => {
       if ("rescale" in node && Math.abs(spot.scale - 1) > 1e-6) {
         try {
           node.rescale(spot.scale);
+          if (current.settings.keepStrokes) keepStrokeWeights(seed.node, node);
         } catch {}
       }
       const [[a, c], [b, d]] = seed.node.absoluteTransform;
@@ -10338,6 +10356,9 @@ const PAGE_JS: &str = r##"(() => {
     shuffle.style.gridColumn = "span 2";
     shuffle.style.justifySelf = "start";
     sizing.append(shuffleRow);
+    const strokes = element("input", { type: "checkbox" });
+    strokes.addEventListener("change", () => change("keepStrokes", strokes.checked));
+    sizing.append(checkRow("Keep stroke weights", strokes, "Strokes stay as thick as the layers' own, however large or small a copy is"));
     const showing = element("input", { type: "checkbox" });
     showing.addEventListener("change", () => change("showShape", showing.checked));
     const editable = element("input", { type: "checkbox" });
@@ -10370,6 +10391,7 @@ const PAGE_JS: &str = r##"(() => {
       for (const row of rows) row.show();
       editable.checked = s.editable;
       showing.checked = s.showShape;
+      strokes.checked = s.keepStrokes;
       const count = current.placed.length;
       if (!current.busy) {
         go.textContent = current.group ? `Update ${count} ${count === 1 ? "copy" : "copies"}` : `Place ${count} ${count === 1 ? "copy" : "copies"}`;
