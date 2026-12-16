@@ -666,16 +666,10 @@ const PAGE_JS: &str = r##"(() => {
     const figma = api();
     const anchor = from ?? button();
     if (!figma || !anchor) return;
-    {
-      const [only] = figma.currentPage.selection;
-      const main = figma.currentPage.selection.length === 1 && !effectOf(only) ? mainOf(only) : null;
-      if (main) {
-        goTo(figma, main)
-          .then(() => openMenu(from?.isConnected ? from : null))
-          .catch(() => figma.notify("Couldn't go to the main component", { timeout: 2000 }));
-        return;
-      }
-    }
+    // An instance of an effect's component, or a layer in one, can have
+    // effects added to it as any layer can, and the effect in its main
+    // component is offered to change there
+    const main = figma.currentPage.selection.length === 1 && !effectOf(figma.currentPage.selection[0]) ? mainOf(figma.currentPage.selection[0]) : null;
     // A layer inside an effect's group, its original, copies or result,
     // stands for the group, so the effect it's in can be changed
     {
@@ -724,6 +718,19 @@ const PAGE_JS: &str = r##"(() => {
       const item = element("button", { type: "button", className: "item", innerHTML: `${applied.icon}<span class="name">Edit ${applied.name}</span><span class="about">Change the effect already applied</span>` });
       item.addEventListener("click", pick(() => applied.open(figma, true)));
       editing.append(element("div", { className: "heading", textContent: "This layer" }), item, element("div", { className: "separator" }), element("div", { className: "heading", textContent: "Add an effect on top" }));
+    } else if (main && effectOf(main)) {
+      const owner = effectOf(main);
+      editing = body.appendChild(element("div"));
+      const item = element("button", { type: "button", className: "item", innerHTML: `${owner.icon}<span class="name">Edit ${owner.name}</span><span class="about">Change it in the main component</span>` });
+      item.addEventListener(
+        "click",
+        pick(() =>
+          goTo(figma, main)
+            .then(() => owner.open(figma, true))
+            .catch(() => figma.notify("Couldn't go to the main component", { timeout: 2000 })),
+        ),
+      );
+      editing.append(element("div", { className: "heading", textContent: "Main component" }), item, element("div", { className: "separator" }), element("div", { className: "heading", textContent: "Add an effect" }));
     }
     const grid = body.appendChild(element("div", { className: "grid" }));
     const empty = body.appendChild(element("div", { className: "empty", hidden: true }));
@@ -14599,8 +14606,12 @@ const PAGE_JS: &str = r##"(() => {
       const starts = [0];
       for (let i = 1; i < end; i++) if (stack[i].type !== "GROUP") starts.push(i);
       let top = base;
-      for (let j = starts.length - 1; j >= 0; j--) top = await remake(figma, stack[starts[j]], top, layers.slice(starts[j], starts[j + 1] ?? end));
-      for (const node of stackOf(top)) forgetFollowed(node);
+      for (let j = starts.length - 1; j >= 0; j--) {
+        top = await remake(figma, stack[starts[j]], top, layers.slice(starts[j], starts[j + 1] ?? end));
+        // Each part's what was just made, so the follower doesn't take it
+        // for an undo, even if one above it then fails
+        for (let at = top; at && effectOf(at); at = sourceOf(at)) forgetFollowed(at);
+      }
       figma.currentPage.selection = [top];
       try {
         figma.commitUndo();
