@@ -3835,6 +3835,8 @@
               return [folder && path.startsWith(folder) ? path.slice(folder.length) : path, data, each];
             });
           const shared = new Map(keyed.map(([key, data]) => [key, data]));
+          // Of two dropped at the same path, the last is the one the model reads
+          const sources = new Map(keyed.map(([key, , each]) => [key, each]));
           // What was dropped wins over what's found next to it
           const found = (await siblings(file)).filter(([each]) => !droppedNames.has(each.split("/").pop()) && each.split("/").pop() !== name);
           const files = new Map([...found, ...shared]).set(name, bytes);
@@ -3873,7 +3875,7 @@
           remember(sceneKey(node, settings), scene);
           kept = true;
           made.push(node);
-          for (const [key, , each] of keyed) if (parsed.used.has(key)) usedFiles.add(each);
+          for (const [key, each] of sources) if (parsed.used.has(key)) usedFiles.add(each);
           x += side + 40;
         } catch (error) {
           console.warn("Ligma 3D:", file.name, error);
