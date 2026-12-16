@@ -4232,6 +4232,7 @@
     current.committing = new Promise((done) => (finished = done));
     try {
       const settings = { ...current.settings };
+      const { staged } = current;
       // With `fit`, the layer takes the scale, around its middle
       const grow = fitGrowth(settings);
       const [before, beforeHeight] = [node.width, node.height];
@@ -4247,6 +4248,13 @@
         return true;
       }
       const hash = figma.createImage(png).hash;
+      if (staged) {
+        try {
+          storeModel(node, staged);
+        } catch {
+          throw new ModelError("large");
+        }
+      }
       if (width !== node.width || height !== node.height) {
         const [[a, c, x], [b, d, y]] = node.relativeTransform;
         const [dw, dh] = [width - node.width, height - node.height];
@@ -4273,6 +4281,7 @@
       const written = JSON.stringify({ ...settings, hash, size: [width, height] });
       node.setSharedPluginData(PLUGIN, SETTINGS, written);
       current.stored = written;
+      if (current.staged === staged) current.staged = null;
       current.hash = hash;
       current.settings.hash = hash;
       current.settings.size = [width, height];
@@ -4281,7 +4290,7 @@
       current.failed = false;
     } catch (error) {
       console.warn("Ligma 3D:", error);
-      notify(figma, "Couldn't update the model's image");
+      notify(figma, error instanceof ModelError ? REASONS[error.message] : "Couldn't update the model's image");
       // Still to be made while its editor's open, so the panel doesn't
       // claim it was and closing tries again. Not made again on its own
       // until something changes
@@ -4296,7 +4305,13 @@
       if (current.again) {
         current.again = false;
         commit(current);
-      } else if (current !== edit) release(current.scene);
+      } else if (current !== edit) {
+        // Closed with files it couldn't save, the model's read again from
+        // what was
+        const key = sceneKey(node, current.settings);
+        if (current.staged && scenes.get(key) === current.scene) scenes.delete(key);
+        release(current.scene);
+      }
     }
     return made;
   };
@@ -4478,14 +4493,15 @@
   // Rewrites the files kept with the model: `alter` changes the Map of them
   // by name, and `check`, when given, reads the model with them first, so
   // they're kept only if it can. Nothing's kept once the editor that asked
-  // has closed. Returns them, with what `check` made, or null when they
-  // weren't kept
+  // has closed. Returns them, with what `check` made and `packed`, or null
+  // when they weren't kept. Set as the editor's `staged`, they're saved
+  // with the next image made, so one that fails leaves the model as it was
   const rewriteFiles = async (current, alter, check) => {
     const figma = api();
     const live = () => edit === current && !current.node.removed;
     if (!figma || !live()) return null;
     try {
-      const packed = storedModel(current.node);
+      const packed = current.staged ?? storedModel(current.node);
       if (!packed) throw new ModelError("missing");
       const { main, files } = await unpack(packed);
       alter(files);
@@ -4494,12 +4510,7 @@
       const repacked = await pack(main, files);
       if (repacked.length > MAX_PACKED) throw new ModelError("large");
       if (!live()) return null;
-      try {
-        storeModel(current.node, repacked);
-      } catch {
-        throw new ModelError("large");
-      }
-      return { main, files, checked };
+      return { main, files, checked, packed: repacked };
     } catch (error) {
       console.warn("Ligma 3D:", error);
       notify(figma, REASONS[error instanceof ModelError ? error.message : ""] ?? "Couldn't keep the files with the model");
@@ -4542,6 +4553,7 @@
         files.set(name, bytes);
       });
       if (!kept || edit !== current) return;
+      current.staged = kept.packed;
       if (name) {
         textures[key] = name;
         current.scene.picked.set(key, { name, bitmap: image });
@@ -4582,6 +4594,7 @@
         },
       );
       if (!kept || edit !== current) return;
+      current.staged = kept.packed;
       const scene = kept.checked;
       scene.picked = current.scene.picked;
       // The editor's let go of first, so what the GPU holds for it is too
