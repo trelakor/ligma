@@ -422,10 +422,16 @@ fn siblings(model: &std::path::Path) -> Vec<(String, Vec<u8>)> {
             for name in fbx_images(&bytes) {
                 add(find(&folder, &name), &mut found);
             }
-            // Materials it names no image for take those named for them, as
-            // when it names only normal or roughness maps
-            if !found.iter().any(|path| is_color_map(path)) {
-                for image in named_images(&fbx_materials(&bytes)) {
+            // Materials no color image it names is named for take those named
+            // for them, as when it names only normal or roughness maps for
+            // some. Which image is a material's isn't read here, so one is
+            // taken as its own by name, as the page matches them
+            let plain = |text: &str| text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+            let colors: Vec<String> = found.iter().filter(|path| is_color_map(path)).filter_map(|path| path.file_stem()).map(|stem| plain(&stem.to_string_lossy())).collect();
+            let materials = fbx_materials(&bytes);
+            let bare: Vec<String> = if colors.is_empty() { materials } else { materials.into_iter().filter(|material| !colors.iter().any(|color| color.contains(&plain(material)))).collect() };
+            if !bare.is_empty() {
+                for image in named_images(&bare) {
                     add(Some(image), &mut found);
                 }
             }
@@ -907,5 +913,31 @@ v 0 0 0
         names.sort();
         let _ = std::fs::remove_dir_all(&folder);
         assert_eq!(names, ["chair.mtl", "textures/Seat_Diffuse.png"]);
+    }
+
+    #[test]
+    fn gives_each_fbx_material_without_a_color_image_its_own() {
+        let root = std::env::temp_dir().join(format!("ligma-3d-test-fbx-each-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("textures")).unwrap();
+        let mut fbx = b"Kaydara FBX Binary  ".to_vec();
+        for material in [&b"Body"[..], b"Coat"] {
+            let field = [material, &[0, 1], b"Material"].concat();
+            fbx.push(b'S');
+            fbx.extend_from_slice(&(field.len() as u32).to_le_bytes());
+            fbx.extend_from_slice(&field);
+        }
+        for name in [&b"textures\\Body_Color.png"[..], b"textures\\Coat_Normal.png"] {
+            fbx.extend_from_slice(&[b'S', name.len() as u8, 0, 0, 0]);
+            fbx.extend_from_slice(name);
+            fbx.push(0);
+        }
+        std::fs::write(root.join("car.fbx"), fbx).unwrap();
+        for name in ["Body_Color.png", "Body_Alt.png", "Coat_Normal.png", "Coat_Diffuse.png"] {
+            std::fs::write(root.join("textures").join(name), b"image").unwrap();
+        }
+        let mut names: Vec<String> = siblings(&root.join("car.fbx")).into_iter().map(|(name, _)| name).collect();
+        names.sort();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(names, ["textures/Body_Color.png", "textures/Coat_Diffuse.png", "textures/Coat_Normal.png"]);
     }
 }
