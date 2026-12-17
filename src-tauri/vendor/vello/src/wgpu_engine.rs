@@ -83,7 +83,8 @@ impl Drop for Part<'_> {
     }
 }
 
-pub(crate) struct Timer {
+/// Ligma: dev tools, how long the GPU takes over each compute pass
+pub struct Timer {
     set: wgpu::QuerySet,
     period: f64,
     labels: Vec<&'static str>,
@@ -91,7 +92,8 @@ pub(crate) struct Timer {
 }
 
 impl Timer {
-    fn new(device: &Device, queue: &Queue) -> Option<Self> {
+    /// Where LIGMA_NATIVE_VELLO_TIMES asks for it and the GPU can
+    pub fn new(device: &Device, queue: &Queue) -> Option<Self> {
         if std::env::var_os("LIGMA_NATIVE_VELLO_TIMES").is_none() || !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
             return None;
         }
@@ -99,7 +101,8 @@ impl Timer {
         Some(Self { set, period: queue.get_timestamp_period() as f64, labels: Vec::new(), pending: Vec::new() })
     }
 
-    fn pass(&mut self, label: &'static str) -> ComputePassDescriptor<'_> {
+    /// For the next pass, timed
+    pub fn pass(&mut self, label: &'static str) -> ComputePassDescriptor<'_> {
         let at = self.labels.len() as u32 * 2;
         if at >= 512 {
             return ComputePassDescriptor::default();
@@ -111,7 +114,8 @@ impl Timer {
         }
     }
 
-    fn resolve(&mut self, device: &Device, encoder: &mut CommandEncoder) {
+    /// Once all of `encoder`'s passes are in it
+    pub fn resolve(&mut self, device: &Device, encoder: &mut CommandEncoder) {
         if self.labels.is_empty() {
             return;
         }
@@ -123,7 +127,8 @@ impl Timer {
         self.pending.push((read, std::mem::take(&mut self.labels), Default::default(), false));
     }
 
-    fn submitted(&mut self) {
+    /// Once that's submitted
+    pub fn submitted(&mut self) {
         for (read, _, mapped, asked) in &mut self.pending {
             if !*asked {
                 *asked = true;
@@ -134,7 +139,7 @@ impl Timer {
     }
 
     /// Each stage's time since last read, in ms, once the GPU's done
-    pub(crate) fn read(&mut self) -> String {
+    pub fn read(&mut self) -> String {
         let mut totals: Vec<(&'static str, f64, u32)> = Vec::new();
         let mut each = String::new();
         for (read, labels, mapped, _) in std::mem::take(&mut self.pending) {
@@ -145,8 +150,11 @@ impl Timer {
                 let stamps: &[u64] = bytemuck::cast_slice(&view);
                 let first = stamps.first().copied().unwrap_or(0);
                 let last = stamps.iter().copied().max().unwrap_or(0);
-                let fine = labels.iter().position(|l| l.contains("fine")).map_or(0.0, |index| stamps[index * 2 + 1].saturating_sub(stamps[index * 2]) as f64 * self.period / 1e6);
-                each += &format!("{:.1}(fine{fine:.1}),", last.saturating_sub(first) as f64 * self.period / 1e6);
+                // From the first of them to the end of the last, as they overlap
+                let fines = || labels.iter().enumerate().filter(|(_, l)| l.contains("fine")).map(|(index, _)| index * 2);
+                let (from, to) = (fines().map(|at| stamps[at]).min().unwrap_or(0), fines().map(|at| stamps[at + 1]).max().unwrap_or(0));
+                let fine = to.saturating_sub(from) as f64 * self.period / 1e6;
+                each += &format!("{:.3}(fine{fine:.3}),", last.saturating_sub(first) as f64 * self.period / 1e6);
                 for (index, label) in labels.iter().enumerate() {
                     let ms = stamps[index * 2 + 1].saturating_sub(stamps[index * 2]) as f64 * self.period / 1e6;
                     match totals.iter_mut().find(|(l, ..)| l == label) {
@@ -163,8 +171,8 @@ impl Timer {
         totals.sort_by(|a, b| b.1.total_cmp(&a.1));
         let all: f64 = totals.iter().map(|t| t.1).sum();
         let mut out = format!(" passes={all:.1} renders={each}");
-        for (label, ms, count) in totals.iter().take(10) {
-            out += &format!(" {label}={ms:.1}/{count}");
+        for (label, ms, count) in totals.iter().take(24) {
+            out += &format!(" {label}={ms:.3}/{count}");
         }
         out
     }

@@ -122,6 +122,31 @@ impl Drawn {
         let down = down.filter(|_| used[3]).zip(left.map(|band| Rect::from_ltrb(band.left, top.map_or(band.top, |top| top.bottom.max(band.top)), band.right, band.bottom)));
         Some(Drawn { canvas, rulers, across, down })
     }
+
+    /// Draws it over the scene, stretched as the scene is and moved with it,
+    /// `ahead` pixels on from Figma's frame
+    pub fn paint(&self, canvas: &Canvas, (sx, sy): (f32, f32), (ax, ay): (f32, f32)) {
+        canvas.save();
+        canvas.translate((-ax, -ay));
+        canvas.scale((sx, sy));
+        canvas.draw_picture(&self.canvas, None, None);
+        canvas.restore();
+        // The rulers stay put, their marks moved with the scene along each,
+        // within it
+        let rulers = self.rulers.as_ref().map(|picture| (picture, (0.0, 0.0), None));
+        let across = self.across.as_ref().map(|(picture, within)| (picture, (ax, 0.0), Some(within)));
+        let down = self.down.as_ref().map(|(picture, within)| (picture, (0.0, ay), Some(within)));
+        for (picture, (bx, by), within) in [rulers, across, down].into_iter().flatten() {
+            canvas.save();
+            canvas.scale((sx, sy));
+            if let Some(within) = within {
+                canvas.clip_rect(within, skia_safe::ClipOp::Intersect, true);
+            }
+            canvas.translate((-bx / sx, -by / sy));
+            canvas.draw_picture(picture, None, None);
+            canvas.restore();
+        }
+    }
 }
 
 /// Frames in a row whose overlay can't be read, and for how long, before
@@ -311,6 +336,13 @@ impl Decoder {
     /// worked on, so Figma's renderer should draw it instead
     pub fn lost(&self) -> bool {
         self.failures >= LOST && self.failing.is_some_and(|at| at.elapsed() >= LOST_FOR)
+    }
+
+    /// What's wrong with the last frame or isn't drawn of it
+    #[cfg(test)]
+    pub fn wrong(&mut self) -> Option<String> {
+        let wrong = (self.failures > 0).then(|| self.wrong.clone());
+        wrong.into_iter().chain(self.skipped.drain().map(|what| format!("{what} isn't drawn"))).reduce(|all, next| format!("{all}, {next}"))
     }
 
     /// Reads a frame's header, up to its commands, and gives how they're

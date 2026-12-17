@@ -74,8 +74,8 @@
   // here, on the GPU Figma uses: for each of the four fields, each of the
   // three octaves' seed and its two gradient scales. As the page starts, in
   // design files alone, so they're there before Figma's first frame
-  // Figma's noise seed, which a file can't change
-  const NOISE_SEED = 5277;
+  // Figma's noise seed, the same for every layer
+  const NOISE_SEED = 0;
   if (/^\/(design|file)\//.test(location.pathname)) (async () => {
     const device = await (await navigator.gpu?.requestAdapter())?.requestDevice();
     if (!device) return;

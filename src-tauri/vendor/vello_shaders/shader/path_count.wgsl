@@ -91,6 +91,8 @@ fn main(
             a -= ROBUST_EPSILON * sign(robust_err);
         }
         let x0 = xt0 * x_sign + select(-1.0, 0.0, is_positive_slope);
+        let cols = f32(count_x);
+        let rows = f32(count - 1u) - cols;
 
         let path = paths[line.path_ix];
         let bbox = vec4<i32>(path.bbox);
@@ -107,7 +109,9 @@ fn main(
             // Numerical robustness: goal is to find the first i value for which
             // the following predicate is false. Above formula is designed to
             // undershoot by 0.5.
-            if y0 + iminf - floor(a * iminf + b) < f32(bbox.y) {
+            // Ligma: a line as good as level divides by zero above
+            iminf = clamp(iminf, 0.0, f32(count) - 1.0);
+            if y0 + iminf - line_z(a, b, iminf, rows, cols) < f32(bbox.y) {
                 iminf += 1.0;
             }
             imin = u32(iminf);
@@ -115,7 +119,8 @@ fn main(
         var imax = count;
         if s1.y > f32(bbox.w) {
             var imaxf = round((f32(bbox.w) - y0 + b - a) / (1.0 - a)) - 1.0;
-            if y0 + imaxf - floor(a * imaxf + b) < f32(bbox.w) {
+            imaxf = clamp(imaxf, 0.0, f32(count) - 1.0);
+            if y0 + imaxf - line_z(a, b, imaxf, rows, cols) < f32(bbox.w) {
                 imaxf += 1.0;
             }
             imax = u32(imaxf);
@@ -130,11 +135,11 @@ fn main(
         } else {
             let fudge = select(1.0, 0.0, is_positive_slope);
             if xmin < f32(bbox.x) {
-                var f = round((x_sign * (f32(bbox.x) - x0) - b + fudge) / a);
-                if (x0 + x_sign * floor(a * f + b) < f32(bbox.x)) == is_positive_slope {
+                var f = clamp(round((x_sign * (f32(bbox.x) - x0) - b + fudge) / a), 0.0, f32(count) - 1.0);
+                if (x0 + x_sign * line_z(a, b, f, rows, cols) < f32(bbox.x)) == is_positive_slope {
                     f += 1.0;
                 }
-                let ynext = i32(y0 + f - floor(a * f + b) + 1.0);
+                let ynext = i32(y0 + f - line_z(a, b, min(f, f32(count) - 1.0), rows, cols) + 1.0);
                 if is_positive_slope {
                     if u32(f) > imin {
                         ymin = i32(y0 + select(1.0, 0.0, y0 == s0.y));
@@ -150,8 +155,8 @@ fn main(
                 }
             }
             if max(s0.x, s1.x) > f32(bbox.z) {
-                var f = round((x_sign * (f32(bbox.z) - x0) - b + fudge) / a);
-                if (x0 + x_sign * floor(a * f + b) < f32(bbox.z)) == is_positive_slope {
+                var f = clamp(round((x_sign * (f32(bbox.z) - x0) - b + fudge) / a), 0.0, f32(count) - 1.0);
+                if (x0 + x_sign * line_z(a, b, f, rows, cols) < f32(bbox.z)) == is_positive_slope {
                     f += 1.0;
                 }
                 if is_positive_slope {
@@ -169,17 +174,17 @@ fn main(
             let base = i32(path.tiles) + (y - bbox.y) * stride;
             atomicAdd(&tile[base].backdrop, delta);
         }
-        var last_z = floor(a * (f32(imin) - 1.0) + b);
+        var last_z = line_z(a, b, f32(max(imin, 1u) - 1u), rows, cols);
         let seg_base = atomicAdd(&bump.seg_counts, imax - imin);
         for (var i = imin; i < imax; i++) {
             let subix = i;
             // coarse rasterization logic
             // Note: we hope fast-math doesn't strength reduce this.
-            let zf = a * f32(subix) + b;
-            let z = floor(zf);
+            let z = line_z(a, b, f32(subix), rows, cols);
             // x, y are tile coordinates relative to render target
-            let y = i32(y0 + f32(subix) - z);
-            let x = i32(x0 + x_sign * z);
+            // Ligma: never past the path's own tiles
+            let y = clamp(i32(y0 + f32(subix) - z), bbox.y, bbox.w - 1);
+            let x = clamp(i32(x0 + x_sign * z), bbox.x, bbox.z - 1);
             let base = i32(path.tiles) + (y - bbox.y) * stride - bbox.x;
             let top_edge = select(last_z == z, y0 == s0.y, subix == 0u);
             if top_edge && x + 1 < bbox.z {

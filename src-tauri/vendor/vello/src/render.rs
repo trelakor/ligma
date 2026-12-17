@@ -687,21 +687,25 @@ impl Render {
                         .expect("shaders not configured to support AA mode: msaa4"),
                     _ => unreachable!(),
                 };
-                recording.dispatch(
-                    fine_shader,
-                    fine_wg_count,
-                    [
-                        fine.config_buf,
-                        fine.segments_buf,
-                        fine.ptcl_buf,
-                        fine.info_bin_data_buf,
-                        fine.blend_spill_buf,
-                        ResourceProxy::Image(fine.out_image),
-                        fine.gradient_image,
-                        fine.image_atlas,
-                        self.mask_buf.unwrap(),
-                    ],
-                );
+                // Ligma: each tile's drawn by one or the other
+                let apart = shaders.fine_msaa16_apart.filter(|_| fine.aa_config == AaConfig::Msaa16);
+                for fine_shader in [Some(fine_shader), apart].into_iter().flatten() {
+                    recording.dispatch(
+                        fine_shader,
+                        fine_wg_count,
+                        [
+                            fine.config_buf,
+                            fine.segments_buf,
+                            fine.ptcl_buf,
+                            fine.info_bin_data_buf,
+                            fine.blend_spill_buf,
+                            ResourceProxy::Image(fine.out_image),
+                            fine.gradient_image,
+                            fine.image_atlas,
+                            self.mask_buf.unwrap(),
+                        ],
+                    );
+                }
             }
         }
         // Ligma: fine doesn't touch the bump buffer, so what it holds is

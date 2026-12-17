@@ -6,3 +6,4 @@ fine
 + fine_msaa4: msaa msaa4
 + fine_msaa8: msaa msaa8
 + fine_msaa16: msaa msaa16
++ fine_msaa16_apart: msaa msaa16 apart

@@ -322,6 +322,10 @@ const ESPC_ROBUST_NORMAL = 0;
 const ESPC_ROBUST_LOW_K1 = 1;
 const ESPC_ROBUST_LOW_DIST = 2;
 
+// Ligma: how far lines are from the curves they're drawn for at most, in
+// pixels. Vello's 0.25 is seen, as corners with corners of their own
+const TOLERANCE = 0.05;
+
 // This function flattens a cubic Bézier by first converting it into Euler spiral
 // segments, and then computes a near-optimal flattening of the parallel curves of
 // the Euler spiral segments.
@@ -373,7 +377,7 @@ fn flatten_euler(
         return;
     }
 
-    let tol = 0.25;
+    let tol = TOLERANCE;
     var t0_u = 0u;
     var dt = 1.0;
     var last_p = p0;
@@ -498,7 +502,7 @@ fn flatten_arc(
     var r = begin - center;
 
     let MIN_THETA = 0.0001;
-    let tol = 0.25;
+    let tol = TOLERANCE;
     let radius = max(tol, length(p0 - transform_apply(transform, center)));
     let theta = max(MIN_THETA, 2. * acos(1. - tol / radius));
 

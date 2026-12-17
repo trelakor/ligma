@@ -33,3 +33,12 @@ struct SegmentCount {
     // Upper 16 bits: index of segment within segment slice
     counts: u32,
 }
+
+// Ligma: how many columns a line has gone by the `i`th of the cells it
+// crosses, of `cols` columns and `rows` rows past its first. Rounded, a line
+// as good as level had its cells in the row above or below it, outside the
+// path's own tiles, in those of whichever path is next to it in memory, which
+// then had a strip of it missing or drawn that isn't there
+fn line_z(a: f32, b: f32, i: f32, rows: f32, cols: f32) -> f32 {
+    return clamp(floor(a * i + b), max(0.0, i - rows), min(i, cols));
+}

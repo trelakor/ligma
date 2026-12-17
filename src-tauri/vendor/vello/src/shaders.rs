@@ -40,6 +40,8 @@ pub struct FullShaders {
     pub fine_msaa4: Option<ShaderId>,
     pub fine_msaa8: Option<ShaderId>,
     pub fine_msaa16: Option<ShaderId>,
+    /// Ligma: for the tiles where shapes' edges may meet
+    pub fine_msaa16_apart: Option<ShaderId>,
     // 2-level dispatch works for CPU pathtag scan even for large
     // inputs, 3-level is not yet implemented.
     pub pathtag_is_cpu: bool,
@@ -256,6 +258,16 @@ pub(crate) fn full_shaders(
         None
     };
 
+    let fine_msaa16_apart = if aa_support.msaa16 {
+        Some(add_shader!(
+            fine_msaa16_apart,
+            fine_resources,
+            CpuShaderType::Missing
+        ))
+    } else {
+        None
+    };
+
     Ok(FullShaders {
         pathtag_reduce,
         pathtag_reduce2,
@@ -280,6 +292,7 @@ pub(crate) fn full_shaders(
         fine_msaa4,
         fine_msaa8,
         fine_msaa16,
+        fine_msaa16_apart,
         pathtag_is_cpu: options.use_cpu,
     })
 }

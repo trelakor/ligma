@@ -203,8 +203,10 @@ impl Scene {
 
     /// Ligma: pushes a clip to where `clip` isn't, inside `around`. Around
     /// it twice, both ways, which covers nothing, the path's as big as
-    /// `around` for Vello to cover what's in it there
-    pub fn push_clip_layer_outside(&mut self, fill: Fill, transform: Affine, clip: &impl Shape, around: Rect) {
+    /// `around` for Vello to cover what's in it there. `soft`, what's in it
+    /// is fainter over all of a pixel `clip`'s edge is in, rather than only
+    /// over the part that isn't in `clip`
+    pub fn push_clip_layer_outside(&mut self, fill: Fill, transform: Affine, clip: &impl Shape, around: Rect, soft: bool) {
         let mut path = BezPath::new();
         for element in clip.path_elements(0.1) {
             path.push(element);
@@ -227,7 +229,8 @@ impl Scene {
         if !self.encoding.encode_shape(&path, true) {
             self.encoding.encode_empty_shape();
         }
-        self.encoding.encode_begin_clip(DrawBeginClip::clip());
+        // Clips have no use for an alpha, so less than nothing says it is
+        self.encoding.encode_begin_clip(if soft { DrawBeginClip { alpha: -1.0, ..DrawBeginClip::clip() } } else { DrawBeginClip::clip() });
     }
 
     /// Helper for logic shared between [`Self::push_layer`] and [`Self::push_luminance_mask_layer`]

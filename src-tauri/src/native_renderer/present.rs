@@ -55,6 +55,7 @@ pub struct Device {
     pub adapter: IDXGIAdapter1,
     pub device: ID3D12Device,
     pub name: String,
+    pub adapters: super::vello::Adapters,
 }
 
 // D3D12 devices and DXGI factories are free-threaded
@@ -1068,6 +1069,21 @@ pub struct Screen {
     on_screen: std::collections::VecDeque<(u32, u64, f64)>,
     /// The GPU was removed or reset, see `Hub::lost`
     lost: bool,
+    _adapters: super::vello::Adapters,
+    /// Handed each frame the window shows, for tests
+    #[cfg(test)]
+    pub tap: Option<Tap>,
+}
+
+#[cfg(test)]
+pub type Tap = Box<dyn FnMut(Presented) + Send>;
+
+/// What the window shows from now on
+#[cfg(test)]
+pub enum Presented {
+    /// Ligma's layer isn't there, and Figma's own canvas is
+    Nothing,
+    Frame { seq: u64, view: View, rgba: Vec<u8>, size: (u32, u32) },
 }
 
 /// The view's pan between Figma's frames. Figma sends one on fewer than
@@ -1930,6 +1946,9 @@ impl Screen {
             pan: Pan::default(),
             ahead_px: (0.0, 0.0),
             on_screen: std::collections::VecDeque::new(),
+            _adapters: device.adapters.clone(),
+            #[cfg(test)]
+            tap: None,
         };
         screen.wrap_buffers()?;
         screen.warm();
@@ -2363,6 +2382,10 @@ impl Screen {
         }
         let again = layer.at.is_none() && at.is_some();
         layer.at = at;
+        #[cfg(test)]
+        if let Some(tap) = self.tap.as_mut().filter(|_| at.is_none()) {
+            tap(Presented::Nothing);
+        }
         unsafe {
             match at {
                 Some((x, y)) => {
@@ -2410,29 +2433,14 @@ impl Screen {
         record(&mut self.context, &self.patterns, snapshot, &images, pieces, view, size, seq);
         if let Some(overlay) = overlay {
             let (sx, sy) = view.stretch(size);
-            let (sx, sy) = (sx as f32, sy as f32);
-            let (ax, ay) = self.ahead_px;
-            canvas.save();
-            // With the scene, where the view's moved on from Figma's frame
-            canvas.translate((-ax, -ay));
-            canvas.scale((sx, sy));
-            canvas.draw_picture(&overlay.canvas, None, None);
-            canvas.restore();
-            // The rulers stay put, their marks moved with the scene along
-            // each, within it
-            let rulers = overlay.rulers.as_ref().map(|picture| (picture, (0.0, 0.0), None));
-            let across = overlay.across.as_ref().map(|(picture, within)| (picture, (ax, 0.0), Some(within)));
-            let down = overlay.down.as_ref().map(|(picture, within)| (picture, (0.0, ay), Some(within)));
-            for (picture, (bx, by), within) in [rulers, across, down].into_iter().flatten() {
-                canvas.save();
-                canvas.scale((sx, sy));
-                if let Some(within) = within {
-                    canvas.clip_rect(within, skia_safe::ClipOp::Intersect, true);
-                }
-                canvas.translate((-bx / sx, -by / sy));
-                canvas.draw_picture(picture, None, None);
-                canvas.restore();
-            }
+            overlay.paint(canvas, (sx as f32, sy as f32), self.ahead_px);
+        }
+        #[cfg(test)]
+        if let Some(tap) = self.tap.as_mut().filter(|_| self.layer.as_ref().is_none_or(|layer| layer.at.is_some())) {
+            let mut rgba = vec![0; (size.0 * size.1 * 4) as usize];
+            let info = skia_safe::ImageInfo::new((size.0 as i32, size.1 as i32), ColorType::RGBA8888, AlphaType::Premul, None);
+            assert!(canvas.read_pixels(&info, &mut rgba, size.0 as usize * 4, (0, 0)), "the frame can't be read");
+            tap(Presented::Frame { seq, view: view.clone(), rgba, size });
         }
         let encoded = start.elapsed();
         // Left ready to present, and what it reads held till the GPU's done

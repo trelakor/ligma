@@ -614,8 +614,8 @@ fn parse_all(raw: Vec<RawNode>) -> Vec<Node> {
 
 const NOISE_OCTAVES: usize = 36;
 
-/// Figma's noise seed, which a file can't change
-const NOISE_SEED: f32 = 5277.0;
+/// Figma's noise seed, the same for every layer
+const NOISE_SEED: f32 = 0.0;
 
 /// Noise octaves as Figma hashes them, where the tab couldn't say how its
 /// GPU rounds them. Any GPU's grain differs from another's, this is a likely one

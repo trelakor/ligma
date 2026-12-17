@@ -104,12 +104,16 @@ fn alloc_cmd(size: u32) {
     }
 }
 
+// Ligma: how many shapes have edges in the tile
+var<private> edges: u32;
+
 fn write_path(tile: Tile, tile_ix: u32, draw_flags: u32) {
     // We overload the "segments" field to store both count (written by
     // path_count stage) and segment allocation (used by path_tiling and
     // fine).
     let n_segs = tile.segment_count_or_ix;
     if n_segs != 0u {
+        edges += 1u;
         var seg_ix = atomicAdd(&bump.segments, n_segs);
         tiles[tile_ix].segment_count_or_ix = ~seg_ix;
         alloc_cmd(4u);
@@ -457,6 +461,10 @@ fn main(
                         } else {
                             write_path(tile, tile_ix, draw_flags);
                             let alpha = bitcast<f32>(scene[dd + 1u]);
+                            // A soft clip's edge is spread over its pixels
+                            if alpha < 0.0 && tile.segment_count_or_ix != 0u {
+                                edges -= 1u;
+                            }
                             write_end_clip(CmdEndClip(blend, alpha));
                         }
                         render_blend_depth -= 1u;
@@ -496,6 +504,6 @@ fn main(
                 atomicOr(&bump.failed, STAGE_COARSE);
             }
         }
-        ptcl[blend_offset] = blend_ix;
+        ptcl[blend_offset] = blend_ix | select(0u, 0x80000000u, edges > 1u);
     }
 }

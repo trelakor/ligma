@@ -74,12 +74,15 @@ fn main(
             a -= ROBUST_EPSILON * sign(robust_err);
         }
         let x0i = i32(xt0 * x_sign + 0.5 * (x_sign - 1.0));
-        let z = floor(a * f32(seg_within_line) + b);
-        let x = x0i + i32(x_sign * z);
-        let y = i32(y0i + f32(seg_within_line) - z);
-
         let path = paths[line.path_ix];
         let bbox = vec4<i32>(path.bbox);
+        // Ligma: as path_count has it
+        let cols = f32(count_x);
+        let rows = f32(count - 1u) - cols;
+        let z = line_z(a, b, f32(seg_within_line), rows, cols);
+        let x = clamp(x0i + i32(x_sign * z), bbox.x, bbox.z - 1);
+        let y = clamp(i32(y0i + f32(seg_within_line) - z), bbox.y, bbox.w - 1);
+
         let stride = bbox.z - bbox.x;
         let tile_ix = i32(path.tiles) + (y - bbox.y) * stride + x - bbox.x;
         let tile = tiles[tile_ix];
@@ -91,7 +94,7 @@ fn main(
         let tile_xy1 = tile_xy + vec2(f32(TILE_WIDTH), f32(TILE_HEIGHT));
 
         if seg_within_line > 0u {
-            let z_prev = floor(a * (f32(seg_within_line) - 1.0) + b);
+            let z_prev = line_z(a, b, f32(seg_within_line) - 1.0, rows, cols);
             if z == z_prev {
                 // Top edge is clipped
                 var xt = xy0.x + (xy1.x - xy0.x) * (tile_xy.y - xy0.y) / (xy1.y - xy0.y);
@@ -107,7 +110,7 @@ fn main(
             }
         }
         if seg_within_line < count - 1u {
-            let z_next = floor(a * (f32(seg_within_line) + 1.0) + b);
+            let z_next = line_z(a, b, f32(seg_within_line) + 1.0, rows, cols);
             if z == z_next {
                 // Bottom edge is clipped
                 var xt = xy0.x + (xy1.x - xy0.x) * (tile_xy1.y - xy0.y) / (xy1.y - xy0.y);

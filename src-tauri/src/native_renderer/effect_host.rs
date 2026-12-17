@@ -999,9 +999,6 @@ fn limits_json(limits: &wgpu::Limits) -> Json {
 
 /// The effects' JS and GPU, on the thread that made it
 pub struct Host {
-    /// Every adapter found, kept: letting one go while another thread draws
-    /// can deadlock NVIDIA's driver
-    _adapters: Vec<wgpu::Adapter>,
     runtime: Runtime,
     context: Context,
     gpu: Rc<RefCell<Gpu>>,
@@ -1011,21 +1008,7 @@ pub struct Host {
 }
 
 impl Host {
-    /// Starts on the adapter `prefer` names, if it's there
-    pub fn new(prefer: Option<&str>) -> Result<Self, String> {
-        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-        descriptor.backends = wgpu::Backends::DX12;
-        descriptor.flags = super::vello::instance_flags();
-        // Windows' own compiler: left to choose, wgpu takes any dxcompiler.dll
-        // on the PATH, which some other app's old one crashes
-        descriptor.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
-        let instance = wgpu::Instance::new(descriptor);
-        let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12));
-        let adapter = prefer
-            .and_then(|name| adapters.iter().find(|adapter| name.starts_with(adapter.get_info().name.as_str())))
-            .or_else(|| adapters.iter().find(|adapter| adapter.get_info().device_type != wgpu::DeviceType::Cpu))
-            .cloned()
-            .ok_or("no GPU for effects")?;
+    pub fn new(adapter: &wgpu::Adapter) -> Result<Self, String> {
         let features = adapter.features() & wgpu::Features::FLOAT32_FILTERABLE;
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("ligma effects"),
@@ -1075,7 +1058,7 @@ impl Host {
             shim.map_err(|_| describe(&ctx))?;
             Ok(())
         })?;
-        Ok(Self { _adapters: adapters, runtime, context, gpu, deadline })
+        Ok(Self { runtime, context, gpu, deadline })
     }
 
     /// Whether effect `id`'s code is loaded

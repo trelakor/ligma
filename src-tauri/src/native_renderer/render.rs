@@ -353,6 +353,8 @@ struct Unit {
     place: Option<Place>,
     /// Draws other than over what's under it, see `TreeUnit::blends`
     blends: bool,
+    /// The page's color may show in it
+    on_page: bool,
     /// What its node draws, as it was when the unit was made, see
     /// `Tree::content`
     content: u64,
@@ -636,6 +638,18 @@ const IN_VIEW: Duration = Duration::from_secs(2);
 /// How long a node's effects running holds up its next run
 const EFFECT_PATIENCE: Duration = Duration::from_secs(5);
 
+/// How long an edit waits for custom effects it needs run before it's shown
+/// without them (see `effects_due`)
+const EFFECTS_HOLD: Duration = Duration::from_millis(300);
+
+/// The same where what they drew before can be shown meanwhile, which is
+/// longer than most take, so each step shows its own, as Figma's do
+const EFFECTS_SOON: Duration = Duration::from_millis(12);
+
+/// How long effects that took longer aren't waited for again, so scrubbing
+/// one that's slow isn't slower still
+const EFFECTS_SLOW: Duration = Duration::from_secs(2);
+
 /// Tiles a side Vello draws at most at once
 const VELLO_BLOCK: i32 = 1;
 /// Tiles a row Vello draws at most at once, while they draw few units
@@ -774,6 +788,8 @@ struct Unchecked {
     rough: bool,
     /// What changed since it was drawn, as for a whole view shown
     patch: Vec<Rect>,
+    /// Images in it came sharper since
+    blurry: bool,
     /// The frame it's drawn as of
     seq: u64,
 }
@@ -795,6 +811,9 @@ struct Chunked {
     /// `Painter::edits` when it started: its parts drawn before any since
     /// are out of date
     edits: u64,
+    /// Images in parts drawn came sharper since. It's drawn to its end, as
+    /// one started again each time would never be while many come
+    blurry: bool,
 }
 
 /// A scene Vello keeps on the GPU
@@ -808,6 +827,8 @@ struct KeptScene {
     height: i32,
     /// When it was built
     built: Instant,
+    /// The page's color, if it's drawn over that
+    under: Option<Color4f>,
 }
 
 /// Longest an image that couldn't be had waits to be asked for again
@@ -851,7 +872,8 @@ struct Whole {
     vello: bool,
     /// The frame it's drawn as of, everything changed since in `patch`
     seq: u64,
-    /// Parts of it drawn again since by Vello, to draw it all again at rest
+    /// Parts of it drawn again since by Vello, or images in it came sharper
+    /// since, to draw it all again at rest
     patched: bool,
 }
 
@@ -1066,6 +1088,8 @@ struct Pending {
     key: TileKey,
     exact: bool,
     draft: bool,
+    /// Images in it came sharper since its pictures were made
+    blurry: bool,
     pictures: Vec<Drawn>,
     names: Vec<String>,
     /// The first of `pictures` not drawn yet, and how many to draw at once
@@ -1223,9 +1247,7 @@ impl TileKey {
 /// for them, which waits for the GPU. Checked after the next are handed to
 /// it, so the GPU draws them while the CPU encodes those
 struct DrawnTiles {
-    /// Each tile's texture, whether a change since made it out of date,
-    /// whether it was in view then, and where
-    tiles: Vec<(TileKey, Arc<Tex>, bool, bool, Vec<Rect>)>,
+    tiles: Vec<DrawnTile>,
     first: TileKey,
     /// Vello's renders unchecked, these last
     renders: usize,
@@ -1235,6 +1257,23 @@ struct DrawnTiles {
     started: Instant,
     submitted: Duration,
     span: (i32, i32, i32, i32),
+}
+
+/// One of `DrawnTiles`, with what came since it was drawn
+struct DrawnTile {
+    key: TileKey,
+    tex: Arc<Tex>,
+    /// As of `Tile`
+    stale: bool,
+    seen: bool,
+    dirt: Vec<Rect>,
+    draft: bool,
+}
+
+impl DrawnTile {
+    fn new(key: TileKey, tex: Arc<Tex>) -> DrawnTile {
+        DrawnTile { key, tex, stale: false, seen: false, dirt: Vec::new(), draft: false }
+    }
 }
 
 struct Tile {
@@ -1256,8 +1295,9 @@ struct Tile {
     /// Drawn at full quality, sampled as Figma samples, rather than quickly
     /// to fill the view while it moves
     exact: bool,
-    /// A draft, to show behind the view's tiles while they're drawn. One
-    /// the view itself needs is drawn again in full
+    /// A draft, to show behind the view's tiles while they're drawn, or
+    /// drawn before images in it came sharper. One the view itself needs is
+    /// drawn again in full
     draft: bool,
     /// Drawn by Vello, not Skia
     vello: bool,
@@ -1292,6 +1332,7 @@ pub struct Gpu {
     size: (u32, u32),
     pub adapter: String,
     memory: Option<IDXGIAdapter3>,
+    adapters: super::vello::Adapters,
 }
 
 /// Dev tools: with LIGMA_NATIVE_D3D_DEBUG set, D3D12 checks everything
@@ -1356,6 +1397,15 @@ fn report_validation(device: &ID3D12Device) {
 }
 
 fn hardware_adapter(factory: &IDXGIFactory4) -> windows::core::Result<(IDXGIAdapter1, ID3D12Device)> {
+    // Windows' own, which the processor draws for, as tests use where
+    // there's no GPU
+    #[cfg(test)]
+    if std::env::var_os("LIGMA_VISUAL_SOFTWARE").is_some() {
+        let adapter: IDXGIAdapter1 = unsafe { factory.EnumWarpAdapter() }?;
+        let mut device: Option<ID3D12Device> = None;
+        unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device) }?;
+        return Ok((adapter, device.expect("made")));
+    }
     // The fastest GPU first, as on laptops with two
     let preferred = factory.cast::<IDXGIFactory6>().ok();
     for i in 0.. {
@@ -1389,7 +1439,8 @@ impl Device {
         super::gpu_census::install(&device);
         let desc = unsafe { adapter.GetDesc1() }.map_err(|error| error.to_string())?;
         let name = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_string();
-        Ok(Device { factory, adapter, device, name })
+        let adapters = super::vello::Adapters::find(&device);
+        Ok(Device { factory, adapter, device, name, adapters })
     }
 }
 
@@ -1418,6 +1469,7 @@ impl Gpu {
             size: (width.max(1), height.max(1)),
             adapter: format!("{} (D3D12)", device.name),
             memory,
+            adapters: device.adapters.clone(),
         };
         log::info!("native renderer: started on {}, {:?}, {:.0} MB of GPU memory", gpu.adapter, config(), gpu.used() as f64 / 1e6);
         trace(|| format!("started on {}, {:?}, {:.0} MB of GPU memory", gpu.adapter, config(), gpu.used() as f64 / 1e6));
@@ -1657,6 +1709,8 @@ pub struct Painter {
     rasters_made: u32,
     /// How long the tile being drawn encodes units at most this pass
     slice: Option<Duration>,
+    /// Set while what's drawn is wanted without the page's color under it
+    off_page: bool,
     /// Tiles Vello drew last, not yet checked
     drawn_tiles: Option<DrawnTiles>,
     /// Set while tiles are rendered, which leave those drawn before them
@@ -1812,6 +1866,20 @@ pub struct Painter {
     /// The same for the last each node's effects drew (see `last_drawn`),
     /// kept for runs whose node has gone since, which can still come
     effect_last: HashMap<String, String>,
+    /// Custom effects of nodes new since the units were last made, by node
+    /// and shader fill. Of those, the ones an edit brought that have drawn
+    /// nothing to show meanwhile, as of a node resized or a shader just
+    /// picked, and since when: it's drawn once they've run, as Figma runs
+    /// them as it draws, rather than with the bare node for a moment each
+    /// step of a resize. `held` is what came meanwhile, as were the next
+    /// frame taken in, its effects would be waited for instead, and one
+    /// coming sooner than they run would leave none ever shown
+    effects_new: Vec<(u32, Option<usize>)>,
+    effects_due: Vec<(u32, Option<usize>)>,
+    effects_since: Instant,
+    /// When effects last took longer than `EFFECTS_SOON`
+    effects_slow: Option<Instant>,
+    held: std::collections::VecDeque<Msg>,
     /// The images each effect's node draws, and how wide, kept while the
     /// effect is, as it runs again on them whenever the node changes
     effect_images: HashMap<String, Vec<(String, f64)>>,
@@ -1859,7 +1927,7 @@ type Mark = ((usize, bool), [u32; 4], u64, u64);
 
 impl Painter {
     pub fn new(gpu: Gpu, requests: Arc<Requests>, effects: Sender<Job>, kept: Kept, hub: Arc<Hub>) -> Self {
-        let vello_starting = (std::env::var_os("LIGMA_NATIVE_VELLO").as_deref() != Some(std::ffi::OsStr::new("0"))).then(|| super::vello::start(&gpu.device));
+        let vello_starting = (std::env::var_os("LIGMA_NATIVE_VELLO").as_deref() != Some(std::ffi::OsStr::new("0"))).then(|| super::vello::start(&gpu.device, gpu.adapters.vello.clone()));
         Self {
             vello: None,
             vello_paths: Default::default(),
@@ -1918,6 +1986,7 @@ impl Painter {
             raster_bytes: 0,
             rasters_made: 0,
             slice: None,
+            off_page: false,
             drawn_tiles: None,
             pipelined: false,
             rasters_off: super::dev() && std::env::var("LIGMA_NATIVE_RASTERS").is_ok_and(|value| value == "0"),
@@ -1999,6 +2068,11 @@ impl Painter {
             effects_waiting: Vec::new(),
             effects_running: HashMap::new(),
             effects_again: HashMap::new(),
+            effects_new: Vec::new(),
+            effects_due: Vec::new(),
+            effects_since: Instant::now(),
+            effects_slow: None,
+            held: Default::default(),
             effect_nodes: HashMap::new(),
             effect_last: HashMap::new(),
             effect_images: HashMap::new(),
@@ -2066,7 +2140,8 @@ impl Painter {
             }
             self.bury();
             let waiting = Instant::now();
-            let wait = if self.dirty || !self.images_later.is_empty() { Duration::ZERO } else { next.unwrap_or(Duration::from_millis(100)).min(Duration::from_millis(100)) };
+            let mut held = if self.effects_due.is_empty() { std::mem::take(&mut self.held) } else { Default::default() };
+            let wait = if self.dirty || !self.images_later.is_empty() || !held.is_empty() { Duration::ZERO } else { next.unwrap_or(Duration::from_millis(100)).min(Duration::from_millis(100)) };
             let first = if wait.is_zero() {
                 match messages.try_recv() {
                     Ok(message) => Some(message),
@@ -2081,7 +2156,11 @@ impl Painter {
                 }
             };
             let idle = waiting.elapsed();
-            let mut message = first;
+            let mut message = held.pop_front();
+            held.extend(first);
+            if message.is_none() {
+                message = held.pop_front();
+            }
             {
                 let _span = super::span::span("messages");
                 // Images are taken in a few milliseconds' worth a pass, as
@@ -2094,6 +2173,21 @@ impl Painter {
                     on_images += started.elapsed();
                 }
                 while let Some(one) = message {
+                    if self.holds_up(&one) {
+                        self.held.push_back(one);
+                        message = held.pop_front().or_else(|| messages.try_recv().ok());
+                        continue;
+                    }
+                    // What waited till now came before it, such as the last
+                    // frames of the tab before
+                    if !self.held.is_empty() && self.effects_due.is_empty() {
+                        let mut first = std::mem::take(&mut self.held);
+                        first.push_back(one);
+                        first.append(&mut held);
+                        held = first;
+                        message = held.pop_front();
+                        continue;
+                    }
                     // What else comes is handled with the units as of the
                     // frames before it, but for the GPU waking it, the view,
                     // and images, which only mark where they're drawn
@@ -2111,7 +2205,7 @@ impl Painter {
                     } else if !self.handle(one) {
                         return;
                     }
-                    message = messages.try_recv().ok();
+                    message = held.pop_front().or_else(|| messages.try_recv().ok());
                 }
                 self.settle_units();
             }
@@ -2390,6 +2484,9 @@ impl Painter {
         if px != self.zoom.0 {
             self.zoom_was = self.zoom.1;
             self.zoom = (px, Instant::now());
+        }
+        if let Some(left) = self.hold_for_effects() {
+            return Some(left);
         }
         self.frame += 1;
         let pxb = px.to_bits();
@@ -2771,7 +2868,7 @@ impl Painter {
                 self.vello_restarts.push(Instant::now());
                 log::warn!("native renderer: Vello stopped after an error, starting it again");
                 trace(|| "Vello stopped after an error, starting it again".into());
-                self.vello_starting = Some(super::vello::start(&self.gpu.device));
+                self.vello_starting = Some(super::vello::start(&self.gpu.device, self.gpu.adapters.vello.clone()));
             } else {
                 log::warn!("native renderer: Vello stopped after an error, Skia draws the view");
                 trace(|| "Vello stopped after an error, Skia draws the view".into());
@@ -2814,7 +2911,7 @@ impl Painter {
             Ok((tex, counts, stats, rough)) => {
                 let fence = self.gpu.signal();
                 let renders = self.vello.as_ref().map_or(0, |vello| vello.renders);
-                let last = self.unchecked.replace(Unchecked { layer: Layer { tex, x: ox - margin, y: oy - margin, phase: (0.0, 0.0), px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new() }, fence, at, renders, started, stats, rough, patch: Vec::new(), seq: self.seq });
+                let last = self.unchecked.replace(Unchecked { layer: Layer { tex, x: ox - margin, y: oy - margin, phase: (0.0, 0.0), px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new() }, fence, at, renders, started, stats, rough, patch: Vec::new(), blurry: false, seq: self.seq });
                 if let Some(last) = last {
                     self.settle(last);
                 }
@@ -2849,7 +2946,7 @@ impl Painter {
                 let fence = self.gpu.signal();
                 let renders = self.vello.as_ref().map_or(0, |vello| vello.renders);
                 let at = (ox, oy, px.to_bits());
-                let last = self.unchecked.replace(Unchecked { layer: Layer { tex, x: ox, y: oy, phase, px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new() }, fence, at, renders, started, stats, rough: false, patch: Vec::new(), seq: self.seq });
+                let last = self.unchecked.replace(Unchecked { layer: Layer { tex, x: ox, y: oy, phase, px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new() }, fence, at, renders, started, stats, rough: false, patch: Vec::new(), blurry: false, seq: self.seq });
                 if let Some(last) = last {
                     self.settle(last);
                 }
@@ -2882,7 +2979,7 @@ impl Painter {
             }
             let (cx, cy) = (width / 2, height / 2);
             parts.sort_by_key(|&(x, y, w, h)| (x + w / 2 - cx).pow(2) + (y + h / 2 - cy).pow(2));
-            self.chunked = Some(Chunked { at, phase, tex, next: 0, parts, counts: Counts::default(), started: Instant::now(), seq: self.seq, edits: self.edits });
+            self.chunked = Some(Chunked { at, phase, tex, next: 0, parts, counts: Counts::default(), started: Instant::now(), seq: self.seq, edits: self.edits, blurry: false });
         }
         let (x, y, w, h, first) = {
             let chunked = self.chunked.as_ref()?;
@@ -2951,6 +3048,9 @@ impl Painter {
             trace(|| format!("  whole vello chunked px={px:.3} {width}x{height} in {} parts {:.1}ms", chunked.parts.len(), chunked.started.elapsed().as_secs_f64() * 1000.0));
             vello::took_whole(true);
             self.hand_whole(layer, fence, at, false, true, chunked.seq);
+            if let Some(whole) = self.whole.as_mut() {
+                whole.patched = chunked.blurry;
+            }
             self.drew = true;
         }
         self.dirty = true;
@@ -2967,7 +3067,7 @@ impl Painter {
             return Some(self.kept_stale.then(|| KEPT_CHANGES.saturating_sub(self.scene_kept.as_ref().map_or(Duration::ZERO, |kept| kept.built.elapsed()))));
         }
         let started = Instant::now();
-        let inside = inside.map(|kept| (kept.id, kept.left, kept.top));
+        let inside = inside.map(|kept| (kept.id, kept.left, kept.top, kept.under));
         // A kept scene used though out of date leaves what changed since out.
         // The whole view stays out of date there till this one's handed
         // over in its place
@@ -2977,8 +3077,8 @@ impl Painter {
         };
         let drawn = match inside {
             Some(kept) => {
-                let (id, x, y) = (kept.0, kept.1 - ox, kept.2 - oy);
-                self.vello_again(id, x, y, width, height)
+                let (id, x, y, under) = (kept.0, kept.1 - ox, kept.2 - oy, kept.3);
+                self.vello_again(id, x, y, width, height, under)
             }
             None => {
                 let why = match &self.scene_kept {
@@ -2997,9 +3097,10 @@ impl Painter {
                 let id = self.kept_serial;
                 let kept = super::vello::Kept::at(id, false, (left - ox) as f32, (top - oy) as f32);
                 self.settle_unchecked();
+                let under = self.page_under(self.units.iter().filter(|unit| Rect::intersects2(&unit.bounds, &reach)));
                 let drawn = self.vello_render(left, top, (0.0, 0.0), w, h, px, reach, None, true, Some((kept, width, height))).map(|(tex, counts, stats, _)| (tex, counts, stats));
                 if drawn.is_ok() {
-                    self.scene_kept = Some(KeptScene { id, px: pxb, left, top, width: w, height: h, built: Instant::now() });
+                    self.scene_kept = Some(KeptScene { id, px: pxb, left, top, width: w, height: h, built: Instant::now(), under });
                 }
                 drawn
             }
@@ -3009,7 +3110,7 @@ impl Painter {
                 let fence = self.gpu.signal();
                 let renders = self.vello.as_ref().map_or(0, |vello| vello.renders);
                 self.kept_drawn = self.scene_kept.as_ref().map(|kept| (kept.id, at));
-                let last = self.unchecked.replace(Unchecked { layer: Layer { tex, x: ox, y: oy, phase: (0.0, 0.0), px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new() }, fence, at, renders, started, stats, rough: false, patch: behind, seq: self.seq });
+                let last = self.unchecked.replace(Unchecked { layer: Layer { tex, x: ox, y: oy, phase: (0.0, 0.0), px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new() }, fence, at, renders, started, stats, rough: false, patch: behind, blurry: false, seq: self.seq });
                 if let Some(last) = last {
                     self.settle(last);
                 }
@@ -3032,11 +3133,12 @@ impl Painter {
 
     /// The scene Vello keeps as `id` drawn again, its corner at (`x`, `y`)
     /// in a `w` by `h` view
-    fn vello_again(&mut self, id: u64, x: i32, y: i32, w: i32, h: i32) -> Result<(Arc<Tex>, Counts, String), String> {
+    fn vello_again(&mut self, id: u64, x: i32, y: i32, w: i32, h: i32, under: Option<Color4f>) -> Result<(Arc<Tex>, Counts, String), String> {
         let _span = super::span::span("vello again");
         let started = Instant::now();
         let Some(mut vello) = self.vello.take() else { return Err("no Vello".into()) };
-        let plan = super::vello::Plan::new();
+        let mut plan = super::vello::Plan::new();
+        plan.under = under;
         let kept = super::vello::Kept::at(id, true, x as f32, y as f32);
         let rendered = vello.render(&self.gpu.device, &self.gpu.queue, &vello::Scene::new(), w, h, 0, &[], &plan, kept);
         self.vello = Some(vello);
@@ -3171,8 +3273,8 @@ impl Painter {
             }
         }
         // Once it's still, only exact tiles will do, as one drawn while it
-        // zoomed can be of the same level
-        let ready = |tiles: &HashMap<TileKey, Tile>, key: &TileKey| tiles.get(key).is_some_and(|tile| !tile.stale && (zooming || tile.exact || Some(key.px) == furthest));
+        // zoomed can be of the same level, with images as sharp as there are
+        let ready = |tiles: &HashMap<TileKey, Tile>, key: &TileKey| tiles.get(key).is_some_and(|tile| !tile.stale && (zooming || ((tile.exact || Some(key.px) == furthest) && !tile.draft)));
         // Where there's no tile at all first, nearest the middle first, then
         // those out of date or drawn roughly, which frames show meanwhile, so
         // the edge a pan uncovers isn't left blank behind them
@@ -3199,11 +3301,14 @@ impl Painter {
         let spare: Vec<TileKey> = ahead.iter().chain(&levels).copied().collect();
         // Tiles frames show stay till what's drawn for the view covers them,
         // so what's ahead waits while there's no room, rather than drawn to
-        // go again
-        let full = self.tiles.len() >= VELLO_TILES;
+        // go again. What's only left from where the view was makes room
+        let full = self.tiles.len() >= VELLO_TILES && {
+            let shown = self.shown_tiles();
+            self.tiles.keys().filter(|key| Some(key.px) == furthest || keep.contains(key) || spare.contains(key) || shown.contains(key)).count() >= VELLO_TILES
+        };
         let ahead_missing: Vec<TileKey> = if full { Vec::new() } else { ahead.iter().copied().filter(|key| !ready(&self.tiles, key)).collect() };
         let between_missing: Vec<TileKey> = if full || zooming || self.moved.elapsed() < PAN_STILL { Vec::new() } else { levels.iter().copied().filter(|key| !ready(&self.tiles, key)).collect() };
-        let between_waits = !zooming && levels.iter().any(|key| !ready(&self.tiles, key));
+        let between_waits = !full && !zooming && levels.iter().any(|key| !ready(&self.tiles, key));
         let images_quiet = self.image_came_at.elapsed() >= IMAGES_QUIET || self.far_redrawn.elapsed() >= FAR_EVERY;
         // The furthest level changes as the zoom goes out, past which the
         // one there is stands in till it's still
@@ -3272,7 +3377,7 @@ impl Painter {
     fn vello_or_skia(&mut self, keys: &[TileKey], exact: bool) {
         let _span = super::span::span("vello or skia");
         // Those drawn and not yet checked are put once checked
-        let drawing = |key: &TileKey| self.drawn_tiles.as_ref().is_some_and(|drawn| drawn.tiles.iter().any(|(at, ..)| at == key));
+        let drawing = |key: &TileKey| self.drawn_tiles.as_ref().is_some_and(|drawn| drawn.tiles.iter().any(|tile| tile.key == *key));
         let keys: Vec<TileKey> = keys.iter().copied().filter(|key| !drawing(key)).collect();
         if keys.is_empty() {
             self.settle_tiles();
@@ -3348,7 +3453,7 @@ impl Painter {
                 let from = Rect::from_xywh(((key.x - x0) * TILE) as f32, ((key.y - y0) * TILE) as f32, TILE as f32, TILE as f32);
                 surface.canvas().draw_image_rect(&image, Some((&from, skia_safe::canvas::SrcRectConstraint::Fast)), Rect::from_wh(TILE as f32, TILE as f32), &paint);
                 drop(surface);
-                tiles.push((key, tex, false, false, Vec::new()));
+                tiles.push(DrawnTile::new(key, tex));
             }
             let _ = self.gpu.context.flush_and_submit();
             Ok(DrawnTiles { tiles, first, renders: 0, exact, counts, stats, started, submitted: started.elapsed(), span: (x0, y0, x1 - x0 + 1, y1 - y0 + 1) })
@@ -3407,7 +3512,7 @@ impl Painter {
             drop(surface);
             let _ = self.gpu.context.flush_and_submit();
             let stats = format!("patched {}x{} at {},{} {stats}", part.width(), part.height(), part.left, part.top);
-            Ok(DrawnTiles { tiles: vec![(key, tex, false, false, Vec::new())], first: key, renders: 0, exact: true, counts, stats, started, submitted: started.elapsed(), span: (key.x, key.y, 1, 1) })
+            Ok(DrawnTiles { tiles: vec![DrawnTile::new(key, tex)], first: key, renders: 0, exact: true, counts, stats, started, submitted: started.elapsed(), span: (key.x, key.y, 1, 1) })
         });
         self.settle_tiles();
         let mut drawn = match drawn {
@@ -3462,8 +3567,8 @@ impl Painter {
         let (waited, stages) = match checked {
             Ok((None, waited, stages)) => (waited, stages),
             failed => {
-                for (_, tex, ..) in drawn.tiles {
-                    self.retire(tex);
+                for tile in drawn.tiles {
+                    self.retire(tile.tex);
                 }
                 match failed {
                     // Drawn again with the room it needs where it's still
@@ -3476,12 +3581,12 @@ impl Painter {
             }
         };
         let exact = drawn.exact;
-        for (key, tex, stale, seen, dirt) in drawn.tiles {
+        for DrawnTile { key, tex, stale, seen, dirt, draft } in drawn.tiles {
             let Some(image) = gpu::images::borrow_texture_from(&mut self.gpu.context, &tex.backend(), SurfaceOrigin::TopLeft, ColorType::RGBA8888, AlphaType::Premul, None) else {
                 self.retire(tex);
                 continue;
             };
-            self.put_tile(key, Tile { image, tex, used: self.frame, counts: drawn.counts, stale, dirt, seen, exact, draft: false, vello: true, drawn: 0 });
+            self.put_tile(key, Tile { image, tex, used: self.frame, counts: drawn.counts, stale, dirt, seen, exact, draft, vello: true, drawn: 0 });
         }
         self.drew = true;
         self.dirty = true;
@@ -3692,6 +3797,7 @@ impl Painter {
                 // object's moved, which would show it where it was
                 if let Some(whole) = self.whole.as_mut() {
                     whole.patch = last.patch;
+                    whole.patched = last.blurry;
                 }
                 // At rest alone, as it waits for the GPU
                 if !last.rough && self.moved.elapsed() >= PAN_STILL && self.edited.elapsed() >= EDITING {
@@ -3847,6 +3953,8 @@ impl Painter {
         let mut plan = super::vello::Plan::new();
         plan.coarser = self.blur_coarser;
         plan.blur_view = self.blur_view;
+        plan.page = self.page_color().filter(|_| !self.off_page);
+        plan.under = self.page_under(self.units.iter().enumerate().filter(|(index, unit)| within(*index) && Rect::intersects2(&unit.bounds, &reach)).map(|(_, unit)| unit));
         let whole = vello::kurbo::Rect::new(0.0, 0.0, w as f64, h as f64);
         let encoding_span = super::span::span("encode scene");
         let made_span = super::span::span("make fragments");
@@ -5358,6 +5466,8 @@ impl Painter {
         self.images.retain(|key, _| !by_node_id(key));
         self.effects_running.clear();
         self.effects_again.clear();
+        self.effects_new.clear();
+        self.effects_due.clear();
         // Asked for again if their tab's drawn again
         for (key, ..) in self.effects_waiting.drain(..) {
             self.asked.remove(&key);
@@ -5373,8 +5483,8 @@ impl Painter {
             if let Some(vello) = self.vello.as_mut() {
                 let _ = vello.check(drawn.renders);
             }
-            for (_, tex, ..) in drawn.tiles {
-                self.retire(tex);
+            for tile in drawn.tiles {
+                self.retire(tile.tex);
             }
         }
         let tiles: Vec<Tile> = self.tiles.drain().map(|(_, tile)| tile).collect();
@@ -5927,6 +6037,54 @@ impl Painter {
         self.dirty = true;
     }
 
+    /// Whether `message` is taken in only once the edit before it is drawn,
+    /// as its effects are being waited for (see `effects_due`)
+    fn holds_up(&mut self, message: &Msg) -> bool {
+        if self.effects_due.is_empty() {
+            return false;
+        }
+        // Not for another tab
+        if matches!(message, Msg::Frame(frame) if self.tab.as_deref() != Some(frame.tab.as_str())) {
+            self.effects_due.clear();
+            return false;
+        }
+        matches!(message, Msg::Frame(..) | Msg::View(..) | Msg::Resize(..) | Msg::Unpark(..) | Msg::Begin(..) | Msg::Changes(..))
+    }
+
+    /// How long what's drawn waits at most for the effects an edit needs run
+    /// (see `effects_due`), asked for now if they aren't yet. None once they
+    /// have, or took too long
+    fn hold_for_effects(&mut self) -> Option<Duration> {
+        if self.effects_due.is_empty() {
+            return None;
+        }
+        let due = std::mem::take(&mut self.effects_due);
+        let waited = self.effects_since.elapsed();
+        let left = EFFECTS_HOLD.checked_sub(waited)?;
+        let soon = EFFECTS_SOON.checked_sub(waited).filter(|_| self.effects_slow.is_none_or(|slow| slow.elapsed() > EFFECTS_SLOW));
+        let mut bare = false;
+        let tree = self.tree.as_ref()?;
+        let shown = self.zoom.0 as f64 * 1.42;
+        let mut asked = Vec::new();
+        for (id, fill) in due {
+            let Some(effect) = tree.effect(id, fill) else { continue };
+            if self.images.contains_key(&effect.key) || self.failed.contains_key(&effect.key) {
+                continue;
+            }
+            let before = self.images.contains_key(&effect.stand_in) || self.images.contains_key(&effect.last_drawn);
+            if before && waited >= EFFECTS_SOON {
+                self.effects_slow = Some(Instant::now());
+            }
+            if !before || soon.is_some() {
+                bare |= !before;
+                asked.push((effect.key, effect.area.width().max(effect.area.height()) as f64 * shown));
+                self.effects_due.push((id, fill));
+            }
+        }
+        self.ask(&asked, None);
+        (!asked.is_empty()).then(|| soon.filter(|_| !bare).unwrap_or(left))
+    }
+
     /// The run of effects `key` done, and the node's run since asked for
     /// asked for again
     fn effects_done(&mut self, key: &str) {
@@ -6000,8 +6158,12 @@ impl Painter {
         // A whole scene sent again as it was, as Figma does for a new worker
         // of its own, isn't taken in again, a third of a second of a big one
         // Nor compared where parts of it are drawn apart, which move
-        let whole_sum = (frame.header.mode == 0 && frame.header.layers.is_empty()).then(|| forest_sum(frame.forest(), frame.header.root));
+        let whole_sum = (frame.header.mode == 0 && frame.header.layers.is_empty()).then(|| {
+            let (length, sum) = forest_sum(frame.forest(), frame.header.root);
+            (length, frame.header.bg.iter().fold(sum ^ frame.header.checker as u64, |sum, part| sum.rotate_left(7) ^ part.to_bits() as u64))
+        });
         let again = whole_sum.is_some() && whole_sum == self.whole_sum && self.tree.is_some();
+        let page = self.page_color();
         if again && !restored {
             trace(|| format!("frame {} mode=0 the same as the last whole scene", frame.header.seq));
             self.seq = frame.header.seq;
@@ -6038,6 +6200,7 @@ impl Painter {
         // Nothing of the tree changed, as for a frame that only moves
         // Figma's overlay, so its units are as they were
         let same = !first && frame.header.mode != 0 && applied.new_nodes.is_empty() && frame.header.released.is_empty() && tree.roots == roots;
+        let repainted = !first && page != tree.background().and_then(|(color, ..)| color);
         // What custom effects of nodes gone drew goes with them. That of
         // nodes that changed, as they do over and over as a file loads, is
         // kept for what they are now, shown till their effects have run
@@ -6086,8 +6249,10 @@ impl Painter {
                     }
                     self.images.entry(now).or_insert(img);
                 }
+                // Unless something drawn since stands in, as a node can go a
+                // frame after the one it was sent again as came
                 (None, Some(node)) => {
-                    self.images.insert(node, img);
+                    self.images.entry(node).or_insert(img);
                 }
                 (None, None) => {}
             }
@@ -6107,6 +6272,25 @@ impl Painter {
         if self.effect_last.len() > 512 {
             self.effect_last.retain(|key, _| !gone(key));
         }
+        // What the page's color shows in is drawn again as that changes
+        if repainted {
+            let blending: Vec<(usize, bool)> = self.units.iter().filter(|unit| unit.place.is_some() && (unit.blends || unit.on_page)).map(|unit| (unit.slot, unit.section)).collect();
+            // What's drawn with something that blends has the color under
+            // all of it, not only where that is
+            if !blending.is_empty() {
+                let layers = self.whole.iter().map(|whole| &whole.layer).chain(self.unchecked.iter().map(|unchecked| &unchecked.layer));
+                let drawn = layers
+                    .map(|layer| Rect::from_xywh(layer.x as f32 / layer.px, layer.y as f32 / layer.px, layer.tex.width as f32 / layer.px, layer.tex.height as f32 / layer.px))
+                    .chain(self.tiles.keys().map(|key| key.area()))
+                    .chain(self.drawn_tiles.iter().flat_map(|drawn| drawn.tiles.iter().map(|tile| tile.key.area())))
+                    .reduce(|mut all, area| {
+                        all.join(area);
+                        all
+                    });
+                self.drop_tiles(drawn.as_slice());
+            }
+            self.bump(blending);
+        }
         if same {
             trace(|| format!("frame {} mode={} new=0 applied={applied_ms:.1}ms units={} areas=0", frame.header.seq, frame.header.mode, self.units.len()));
             self.set_view(frame.view());
@@ -6124,6 +6308,12 @@ impl Painter {
             self.kit.forget_patterns(None);
         } else {
             trace(|| format!("frame {} mode={} new={} applied={applied_ms:.1}ms", frame.header.seq, frame.header.mode, applied.new_nodes.len()));
+            if let Some(tree) = &self.tree {
+                for (&id, node) in applied.new_nodes.iter().filter_map(|id| Some((id, tree.node(*id)?))) {
+                    self.effects_new.extend((node.op == super::rt::Op::CustomEffect).then_some((id, None)));
+                    self.effects_new.extend((0..super::tree::custom_fills(node).count()).map(|fill| (id, Some(fill))));
+                }
+            }
             let (count, at) = self.units_due.map_or((0, frame.header.at), |(count, _, at)| (count, at));
             self.units_due = Some((count + 1, frame.header.seq, at));
         }
@@ -6208,7 +6398,12 @@ impl Painter {
                 self.changing.extend(new.map(|unit| (unit.slot, now)).collect::<Vec<_>>());
                 self.edited = Instant::now();
                 self.sent = Some(at);
+                if self.effects_due.is_empty() {
+                    self.effects_since = Instant::now();
+                }
+                self.effects_due.append(&mut self.effects_new);
             }
+            self.effects_new.clear();
             self.drop_tiles(&areas);
         }
     }
@@ -6972,27 +7167,46 @@ impl Painter {
         self.sharpen(&sharper);
     }
 
-    /// Tiles over `areas`, where images came sharper, drawn again, and
-    /// shown as they are meanwhile
+    /// What's drawn over `areas`, where images came sharper, drawn again,
+    /// and shown as it is meanwhile. What the GPU still draws too, as
+    /// images come while it does, which otherwise stayed blurry for good
     fn sharpen(&mut self, areas: &[Rect]) {
         let _span = super::span::span("sharpen");
         if areas.is_empty() {
             return;
         }
-        let over: Vec<TileKey> = self
-            .tiles
-            .keys()
-            .filter(|key| {
-                let reach = self.margin(**key) as f32 / key.px();
-                let area = key.area().with_outset((reach, reach));
-                areas.iter().any(|other| Rect::intersects2(&area, other))
-            })
-            .copied()
-            .collect();
-        for key in over {
-            if let Some(tile) = self.tiles.get_mut(&key).filter(|tile| !tile.stale) {
+        let over = |key: TileKey| {
+            let reach = self.margin(key) as f32 / key.px();
+            let area = key.area().with_outset((reach, reach));
+            areas.iter().any(|other| Rect::intersects2(&area, other))
+        };
+        let tiles: Vec<TileKey> = self.tiles.keys().copied().filter(|key| over(*key)).collect();
+        let drawn: Vec<bool> = self.drawn_tiles.iter().flat_map(|drawn| &drawn.tiles).map(|tile| over(tile.key)).collect();
+        let pending = self.pending.as_ref().is_some_and(|pending| over(pending.key));
+        // Those out of date too, so all of each is drawn, not only where
+        for key in tiles {
+            if let Some(tile) = self.tiles.get_mut(&key) {
                 tile.draft = true;
             }
+        }
+        for (tile, over) in self.drawn_tiles.iter_mut().flat_map(|drawn| &mut drawn.tiles).zip(drawn) {
+            tile.draft |= over;
+        }
+        if let Some(pending) = self.pending.as_mut().filter(|_| pending) {
+            pending.blurry = true;
+        }
+        let over = |layer: &Layer| {
+            let at = Rect::from_xywh(layer.x as f32 / layer.px, layer.y as f32 / layer.px, layer.tex.width as f32 / layer.px, layer.tex.height as f32 / layer.px);
+            areas.iter().any(|area| Rect::intersects2(&at, area))
+        };
+        if let Some(whole) = self.whole.as_mut().filter(|whole| over(&whole.layer)) {
+            whole.patched = true;
+        }
+        if let Some(unchecked) = self.unchecked.as_mut().filter(|unchecked| over(&unchecked.layer)) {
+            unchecked.blurry = true;
+        }
+        if let Some(chunked) = &mut self.chunked {
+            chunked.blurry |= chunked.next > 0;
         }
         self.dirty = true;
     }
@@ -7039,7 +7253,7 @@ impl Painter {
             }
         };
         let stale: Vec<(TileKey, Vec<Rect>)> = self.tiles.keys().filter_map(|key| hits(*key)).collect();
-        let mut hit: HashMap<TileKey, Vec<Rect>> = self.drawn_tiles.iter().flat_map(|drawn| drawn.tiles.iter().map(|(key, ..)| *key)).filter_map(hits).collect();
+        let mut hit: HashMap<TileKey, Vec<Rect>> = self.drawn_tiles.iter().flat_map(|drawn| drawn.tiles.iter().map(|tile| tile.key)).filter_map(hits).collect();
         let view = self.view_area().map(|(view, _)| view);
         for (key, dirt) in stale {
             if let Some(tile) = self.tiles.get_mut(&key) {
@@ -7049,11 +7263,11 @@ impl Painter {
             }
         }
         if let Some(drawn) = self.drawn_tiles.as_mut() {
-            for (key, _, stale, seen, dirt) in &mut drawn.tiles {
-                if let Some(new) = hit.remove(key) {
-                    *seen = (*seen || !*stale) && view.is_some_and(|view| Rect::intersects2(&view, &key.area()));
-                    soil_tile(dirt, *stale, new);
-                    *stale = true;
+            for tile in &mut drawn.tiles {
+                if let Some(new) = hit.remove(&tile.key) {
+                    tile.seen = (tile.seen || !tile.stale) && view.is_some_and(|view| Rect::intersects2(&view, &tile.key.area()));
+                    soil_tile(&mut tile.dirt, tile.stale, new);
+                    tile.stale = true;
                 }
             }
         }
@@ -7275,7 +7489,7 @@ impl Painter {
                     aliases.insert(unit.key, slot);
                 }
                 let content = unit.content;
-                units.push(Unit { slot, section: false, bounds, custom: unit.custom, alone: !unit.blends, place: Some(unit.place), blends: unit.blends, content });
+                units.push(Unit { slot, section: false, bounds, custom: unit.custom, alone: !unit.blends, place: Some(unit.place), blends: unit.blends, on_page: unit.on_page, content });
             }
             drop(looks_span);
             {
@@ -7300,8 +7514,9 @@ impl Painter {
             }
             self.aliases = aliases;
             let alone_span = super::span::span("units alone");
+            let page = self.page_color().is_some();
             for i in 0..units.len() {
-                if !units[i].alone {
+                if !units[i].alone && !page {
                     let area = units[i].bounds;
                     // Nearest first, as what's under a unit is mostly just below it
                     units[i].alone = !units[..i].iter().rev().any(|lower| Rect::intersects2(&lower.bounds, &area));
@@ -7330,7 +7545,7 @@ impl Painter {
                 return;
             };
             if node.kind == Kind::Section {
-                units.push(Unit { slot, section: true, bounds, custom: false, alone: false, place: None, blends: true, content: 0 });
+                units.push(Unit { slot, section: true, bounds, custom: false, alone: false, place: None, blends: true, on_page: false, content: 0 });
                 for (i, &child) in node.children.iter().enumerate() {
                     let mask = scene.node(child).filter(|child| !child.hidden && child.mask.is_some());
                     if mask.is_some() {
@@ -7341,14 +7556,14 @@ impl Painter {
                             .filter_map(|&later| scene.node(later).filter(|later| !later.hidden).and_then(|later| later.bounds))
                             .reduce(|a, b| Rect::join2(a, b));
                         if let Some(rest) = rest {
-                            units.push(Unit { slot: child, section: true, bounds: rest, custom: false, alone: false, place: None, blends: true, content: 0 });
+                            units.push(Unit { slot: child, section: true, bounds: rest, custom: false, alone: false, place: None, blends: true, on_page: false, content: 0 });
                         }
                         break;
                     }
                     add(scene, child, units);
                 }
             } else {
-                units.push(Unit { slot, section: false, bounds, custom: false, alone: false, place: None, blends: true, content: 0 });
+                units.push(Unit { slot, section: false, bounds, custom: false, alone: false, place: None, blends: true, on_page: false, content: 0 });
             }
         }
         for &root in &self.scene.roots {
@@ -7447,6 +7662,7 @@ impl Painter {
                 // a perspective, so a unit with one is played whole
                 let canvas = recorder.begin_recording(bounds.with_outset((1.0, 1.0)), !tree.has_perspective(place.id));
                 let mut drawer = Drawer::new(tree, &self.images, &self.kit, canvas, level_px(level));
+                drawer.page = self.page_color().filter(|_| !self.off_page);
                 drawer.draft = is_draft(level);
                 drawer.tint = self.tint;
                 drawer.aa = aa;
@@ -7676,6 +7892,7 @@ impl Painter {
                 backdrop.push((image, from, to, over));
             }
         }
+        let color = self.page_under([&self.units[unit]]).unwrap_or(Color4f::new(0.0, 0.0, 0.0, 0.0));
         let recorded = self.picture(unit, picture_level, true)?;
         let (picture, waiting, counts) = (recorded.picture.clone(), recorded.waiting > 0, recorded.counts);
         let (page, at) = self.thumb_space(width, height)?;
@@ -7683,7 +7900,7 @@ impl Painter {
         let canvas = self.thumb_pages[page].surface.canvas();
         canvas.save();
         canvas.clip_rect(Rect::from(at), None, false);
-        canvas.clear(Color4f::new(0.0, 0.0, 0.0, 0.0));
+        canvas.clear(color);
         canvas.translate((at.left as f32 + 1.0 - bounds.left * side, at.top as f32 + 1.0 - bounds.top * side));
         let sampling = SamplingOptions::new(FilterMode::Linear, MipmapMode::None);
         for (image, from, to, over) in &backdrop {
@@ -8005,7 +8222,9 @@ impl Painter {
         let Some(tree) = &self.tree else {
             return;
         };
+        // Gone since, while the node's run before was waited for
         let Some(effect) = tree.effect(id, fill) else {
+            self.asked.remove(key);
             return;
         };
         // A run that never answers holds up no more than a while
@@ -8077,6 +8296,9 @@ impl Painter {
         trace(|| format!("effect input {key} {pw}x{ph} took={:.1}", began.elapsed().as_secs_f64() * 1000.0));
         self.effects_running.insert(effect.node.clone(), (key.to_string(), Instant::now()));
         self.effects_again.remove(&effect.node);
+        // Wanted again if it's been let go of since it last ran, as by an
+        // undo or another tab, which would have it skipped
+        self.kept.lock().unwrap().stale.remove(key);
         let run = Run { key: key.to_string(), node: effect.node, chain: effect.chain, pixels, width: pw as u32, height: ph as u32, scale, shown: width };
         let _ = self.effects.send(Job::Run(run));
     }
@@ -8118,6 +8340,7 @@ impl Painter {
         // Thumbs a tile needs are all made: they cost about what playing
         // the unit would, and later tiles and views use them again
         self.thumb_deadline = None;
+        let page = self.page_under(units.iter().map(|&unit| &self.units[unit])).unwrap_or(Color4f::new(0.0, 0.0, 0.0, 0.0));
         for unit in units {
             // Too small to see: left out, as the encoder would
             let bounds = self.units[unit].bounds;
@@ -8157,6 +8380,7 @@ impl Painter {
             key,
             exact,
             draft,
+            blurry: false,
             pictures,
             names,
             next: 0,
@@ -8176,7 +8400,7 @@ impl Painter {
             steps: 0,
             longest: Duration::ZERO,
         };
-        pending.scratch.canvas().clear(Color4f::new(0.0, 0.0, 0.0, 0.0));
+        pending.scratch.canvas().clear(page);
         self.step_tile(pending)
     }
 
@@ -8227,7 +8451,7 @@ impl Painter {
                 pending.group = (pending.group * 2).min(64);
             }
         }
-        let Pending { key, exact, draft, pictures, names, mut scratch, margin, ss, msaa, offset, counts, timing, started, recorded, played, flushed, before, steps, longest, .. } = pending;
+        let Pending { key, exact, draft, blurry, pictures, names, mut scratch, margin, ss, msaa, offset, counts, timing, started, recorded, played, flushed, before, steps, longest, .. } = pending;
         let px = key.px();
         let tail = Instant::now();
         if timing {
@@ -8308,7 +8532,22 @@ impl Painter {
         if margin == 0 {
             self.scratch.push((margin, if msaa { 0 } else { ss }, scratch));
         }
-        Some(Tile { image, tex, used: self.frame, counts, stale: false, dirt: Vec::new(), seen: false, exact, draft, vello: false, drawn: 0 })
+        Some(Tile { image, tex, used: self.frame, counts, stale: false, dirt: Vec::new(), seen: false, exact, draft: draft || blurry, vello: false, drawn: 0 })
+    }
+
+    /// The color of the page, which what's right on it and blends blends
+    /// with. None where it's hidden or see-through, as Figma blends with
+    /// nothing there
+    fn page_color(&self) -> Option<Color4f> {
+        self.tree.as_ref().and_then(Tree::background)?.0
+    }
+
+    /// What's under units `shown`: the page's color where any of them
+    /// blends, and nothing where none does, as the page's color is put under
+    /// what's drawn as it's shown
+    fn page_under<'a>(&self, shown: impl IntoIterator<Item = &'a Unit>) -> Option<Color4f> {
+        let page = self.page_color().filter(|_| !self.off_page)?;
+        shown.into_iter().any(|unit| unit.place.is_some() && unit.blends).then_some(page)
     }
 
     fn background(&self) -> Color4f {
@@ -8635,7 +8874,10 @@ impl Painter {
     fn offscreen(&mut self, id: &str, bounds: Rect, width: u32, height: u32, backdrop: bool) -> Option<Offscreen> {
         let _span = super::span::span("offscreen");
         if self.tree.is_some() && self.vello_ready() {
-            return self.vello_offscreen(bounds, width, height);
+            self.off_page = true;
+            let drawn = self.vello_offscreen(bounds, width, height);
+            self.off_page = false;
+            return drawn;
         }
         let slot = *self.scene.by_id.get(id)?;
         let px = width as f32 / bounds.width().max(1e-6);

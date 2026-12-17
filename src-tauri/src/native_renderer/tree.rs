@@ -329,6 +329,8 @@ pub(super) struct Info {
     points: u32,
     /// Draws with a blend mode that reaches what's drawn before it
     pub(super) blends: bool,
+    /// Has glass or a background blur, which the page's color may show in
+    on_page: bool,
     /// Has a custom effect, drawn as Figma's canvas draws it at its zoom
     custom: bool,
     /// Has something only drawn close to Figma's look
@@ -431,6 +433,8 @@ pub struct TreeUnit {
     pub place: Place,
     pub bounds: Rect,
     pub blends: bool,
+    /// The page's color may show in it
+    pub on_page: bool,
     pub custom: bool,
     /// The key of the unit the units made last had that's split now into
     /// this and others, when what it's split into draws all it drew, the
@@ -674,6 +678,10 @@ fn floats(hasher: &mut std::collections::hash_map::DefaultHasher, values: &[f32]
 
 /// Nested nodes drawn at most, against a tree that refers to itself
 pub(super) const DEPTH: u8 = 96;
+
+/// How far grain moves what's drawn along each axis at most, in its radii:
+/// as far as three octaves of noise, each half the last, come to
+pub(super) const GRAIN_REACH: f32 = 1.25;
 
 pub struct Tree {
     pub forest: Forest,
@@ -1142,7 +1150,7 @@ impl Tree {
         if let Some(info) = self.info.read().unwrap().get(&id).filter(|info| info.cut.is_none_or(|at| depth >= at)) {
             return *info;
         }
-        let none = Info { bounds: None, count: 1, points: 0, blends: false, custom: false, approximate: None, images: false, perspective: false, seeps: false, alone: false, cut: None };
+        let none = Info { bounds: None, count: 1, points: 0, blends: false, on_page: false, custom: false, approximate: None, images: false, perspective: false, seeps: false, alone: false, cut: None };
         let Some(node) = self.forest.get(id).cloned() else {
             return none;
         };
@@ -1170,6 +1178,7 @@ impl Tree {
         let own = node.geometry.iter().chain(&node.fill_geometries).chain(&node.stroke_geometries).filter_map(|g| g.path.as_ref()).map(|path| path.points.len() as u32).sum::<u32>();
         info.points = below.iter().fold(own, |points, info| points.saturating_add(info.points));
         info.custom = below.iter().any(|info| info.custom);
+        info.on_page = below.iter().any(|info| info.on_page);
         info.perspective = below.iter().any(|info| info.perspective);
         let image = |paint: &std::sync::Arc<rt::Paint>| matches!(paint.kind, Some(PaintType::Image | PaintType::Video | PaintType::CustomEffect));
         info.images = below.iter().any(|info| info.images) || node.geometry.iter().chain(&node.fill_geometries).chain(&node.stroke_geometries).any(|g| g.paints.iter().any(image));
@@ -1258,7 +1267,8 @@ impl Tree {
                 let reach = radius * 1.5;
                 info.bounds = children_bounds().map(|bounds| bounds.with_outset((reach, reach)));
                 if let Some(clamp) = ext.clamp {
-                    info.bounds = intersect(info.bounds, Some(clamp.to_skia().with_outset((1.0, 1.0))));
+                    let (clamp, space) = (clamp.to_skia(), Drawer::effect_space(&node));
+                    info.bounds = intersect(info.bounds, Some(space.map_rect(clamp).0.with_outset((1.0, 1.0))));
                 }
             }
             Op::HardMaskWithColor => {
@@ -1273,8 +1283,9 @@ impl Tree {
                     _ => intersect(alpha, color.and_then(|color| color.bounds)),
                 };
                 info.blends = color.is_some_and(|color| color.blends);
-                if matches!(node.mask_op, Some(MaskOpType::Glass) | Some(MaskOpType::Unknown(_))) {
-                    info.approximate = Some("glass");
+                info.on_page |= matches!(node.mask_op, Some(MaskOpType::Glass | MaskOpType::BackgroundBlur));
+                if matches!(node.mask_op, Some(MaskOpType::Unknown(_))) {
+                    info.approximate = Some("mask");
                 }
             }
             Op::CustomEffect | Op::CustomEffectFill => {
@@ -1285,9 +1296,10 @@ impl Tree {
                     info.bounds = union(info.bounds, Some(rt::to_matrix(&to).map_rect(target.to_skia()).0));
                 }
             }
-            Op::Glass => {
-                info.approximate = Some("glass");
-                info.bounds = children_bounds();
+            Op::Grain if !ext.clip_to_shape => {
+                let space = Drawer::effect_space(&node);
+                let reach = GRAIN_REACH * finite(node.radius) * space.scale_x().hypot(space.skew_y());
+                info.bounds = children_bounds().map(|bounds| bounds.with_outset((reach, reach)));
             }
             // A plane's drawn alone, so what blends in it reaches no
             // further, and it's put down with its own blend mode
@@ -1557,7 +1569,7 @@ impl Tree {
             // Or while an edit in it goes on, as the view draws what's in
             // the same clips as one (see `vello::Fragment::cuts`)
             Op::Mask if (many || hot) && depth < 32 && matches!(node.mask_op, None | Some(MaskOpType::Normal)) => {
-                if let (Some(color), Some((fill, to))) = (node.color_node, node.alpha_node.and_then(|alpha| self.clip_of(alpha))) {
+                if let (Some(color), Some((fill, to))) = (node.color_node, node.alpha_node.and_then(|alpha| self.clip_of(alpha, false))) {
                     // Clipped piece by piece, it's drawn a little otherwise
                     if let Some(owner) = owner {
                         regrouping.broken.insert(owner);
@@ -1593,6 +1605,7 @@ impl Tree {
             place: Place { id, at, clips: shared },
             bounds,
             blends: info.blends,
+            on_page: info.on_page,
             custom: info.custom,
             regroups: owner,
             kept_part: false,
@@ -1665,9 +1678,10 @@ impl Tree {
         Look { what: hasher.finish(), at, clips: place.clips.len() }
     }
 
-    /// When node `id` is no more than an opaque shape, the fill node it is
-    /// and where that's drawn, for a mask of it to be a clip instead
-    pub(super) fn clip_of(&self, id: u32) -> Option<(u32, Matrix)> {
+    /// When node `id` is no more than an opaque shape, or a shape at all when
+    /// it's `casting`, the fill node it is and where that's drawn, for a mask
+    /// of it to be a clip instead
+    pub(super) fn clip_of(&self, id: u32, casting: bool) -> Option<(u32, Matrix)> {
         let mut at = Matrix::default();
         let mut id = id;
         for _ in 0..8 {
@@ -1684,10 +1698,7 @@ impl Tree {
                     geometry.path.as_ref()?;
                     let opaque = !geometry.paints.is_empty()
                         && geometry.paints.iter().all(|paint| {
-                            paint.kind == Some(PaintType::Solid)
-                                && !blends(paint.blend_mode)
-                                && paint.opacity.unwrap_or(1.0) >= 0.999
-                                && paint.color.is_some_and(|color| color.a >= 0.999)
+                            paint.kind == Some(PaintType::Solid) && (casting || !blends(paint.blend_mode) && paint.opacity.unwrap_or(1.0) >= 0.999 && paint.color.is_some_and(|color| color.a >= 0.999))
                         });
                     return opaque.then(|| (id, Matrix::concat(&at, &rt::to_matrix(&node.transform.unwrap_or(rt::IDENTITY)))));
                 }
@@ -1881,6 +1892,11 @@ pub struct Drawer<'a> {
     cast: bool,
     /// The color a silhouette's drawn in, rather than in a layer of it
     shade: Option<skia_safe::ColorFilter>,
+    /// The page's color, under what a background blur blurs: it shows none
+    /// of what it's over as it is, so where that's see-through, it's the page
+    pub page: Option<Color4f>,
+    /// The next blur is one of what's behind
+    on_page: bool,
     depth: u8,
     patterns: u8,
     /// Where what's drawn can show, in device pixels: inside the masks
@@ -1911,6 +1927,8 @@ impl<'a> Drawer<'a> {
             tint: false,
             cast: false,
             shade: None,
+            page: None,
+            on_page: false,
             depth: 0,
             patterns: 0,
             within: None,
@@ -2103,29 +2121,12 @@ impl<'a> Drawer<'a> {
                     return self.progressive(node, child, bounds);
                 }
                 let sigma = draw::tent_sigma(finite(node.radius) as f64);
-                if sigma <= 0.0 || skip(4) || self.flat(bounds) {
+                if (sigma <= 0.0 && !(self.on_page && self.page.is_some())) || skip(4) || self.flat(bounds) {
+                    self.on_page = false;
                     return self.draw(child);
                 }
                 count(3, 1);
-                let device = self.device_scale();
-                let filter = match ext.clamp {
-                    // Figma blurs only what's inside, each pixel the
-                    // weighted mean of the part of the kernel inside it: the
-                    // blur of what's inside over the blur of the area itself
-                    Some(clamp) => {
-                        let area = clamp.to_skia();
-                        let inside = draw::wide_blur(sigma, device, image_filters::crop(area, TileMode::Decal, None), None);
-                        let weight = draw::wide_blur_box(area, sigma, device);
-                        self.kit.divide.clone().and_then(|divide| image_filters::blend(divide, weight, inside, None))
-                    }
-                    None => draw::wide_blur(sigma, device, None, None),
-                };
-                let mut paint = Paint::default();
-                paint.set_image_filter(filter);
-                self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds).paint(&paint));
-                super::emit::layer(self.canvas, Some(&bounds));
-                self.draw(child);
-                self.canvas.restore();
+                self.blur(node, child, sigma, bounds);
             }
             Op::HardMaskWithColor => {
                 let Some(alpha) = node.alpha_node else { return };
@@ -2179,10 +2180,20 @@ impl<'a> Drawer<'a> {
                 self.canvas.restore();
             }
             Op::CustomEffect if !self.cast && self.custom_effect(node.id) => {}
+            // Blurred, but neither bent nor lit, as Vello has it
+            Op::Glass if !self.cast && node.child.is_some() => {
+                self.approximate("glass");
+                let sigma = draw::tent_sigma(finite(ext.blur_radius) as f64);
+                match node.child {
+                    Some(child) if sigma > 0.0 => self.blur(node, child, sigma, bounds),
+                    Some(child) => self.draw(child),
+                    None => {}
+                }
+            }
             Op::CustomEffect | Op::CustomEffectFill | Op::Glass => {
                 // Drawn without the effect until it's run, or where it can't
                 // be, as Figma would if it couldn't run it
-                self.approximate(if node.op == Op::Glass { "glass" } else { "custom effect" });
+                self.approximate("custom effect");
                 for child in node.child.into_iter().chain(node.children.iter().copied()) {
                     self.draw(child);
                 }
@@ -2427,7 +2438,9 @@ impl<'a> Drawer<'a> {
                 None => shown,
             });
         }
+        self.on_page = node.mask_op == Some(MaskOpType::BackgroundBlur);
         self.masked(node, bounds);
+        self.on_page = false;
         self.within = within;
     }
 
@@ -2484,8 +2497,8 @@ impl<'a> Drawer<'a> {
                 self.canvas.restore();
             }
             _ => {
-                if matches!(op, MaskOpType::Glass | MaskOpType::Unknown(_)) {
-                    self.approximate("glass");
+                if matches!(op, MaskOpType::Unknown(_)) {
+                    self.approximate("mask");
                 }
                 // A mask that's an opaque shape is a clip, where that comes
                 // out the same: clipped with smoothed edges, each shape
@@ -2495,9 +2508,9 @@ impl<'a> Drawer<'a> {
                 // what's under the mask is cut once, as one
                 // A background blur has to be over what it blurs, which in a
                 // layer of its own it isn't
-                let one = !self.aa || op == MaskOpType::BackgroundBlur || (self.single_draw(color) && !self.tree.info(color).blends);
-                if one && matches!(op, MaskOpType::Normal | MaskOpType::Pattern | MaskOpType::BackgroundBlur) {
-                    if let Some((fill, at)) = self.tree.clip_of(alpha) {
+                let one = !self.aa || matches!(op, MaskOpType::BackgroundBlur | MaskOpType::Glass) || (self.single_draw(color) && !self.tree.info(color).blends);
+                if one && matches!(op, MaskOpType::Normal | MaskOpType::Pattern | MaskOpType::BackgroundBlur | MaskOpType::Glass) {
+                    if let Some((fill, at)) = self.tree.clip_of(alpha, op == MaskOpType::Pattern) {
                         if let Some(outline) = self.tree.outline(fill) {
                             // What's well inside it, as a frame's content
                             // mostly is, it doesn't cut
@@ -2535,8 +2548,9 @@ impl<'a> Drawer<'a> {
                 self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds).paint(&keep));
                 super::emit::layer(self.canvas, Some(&bounds));
                 // What a background blur shows is opaque, so it shows
-                // wherever its shape is at all
-                if op == MaskOpType::BackgroundBlur {
+                // wherever its shape is at all. A pattern's as see-through
+                // as its shape already
+                if matches!(op, MaskOpType::BackgroundBlur | MaskOpType::Glass | MaskOpType::Pattern) {
                     self.cast_with(alpha);
                 } else {
                     self.draw(alpha);
@@ -2722,6 +2736,61 @@ impl<'a> Drawer<'a> {
         Some(picture.to_shader((TileMode::Repeat, TileMode::Repeat), FilterMode::Linear, &local, &tile))
     }
 
+    /// `child` blurred by `sigma`, within the box of `node`'s layer where
+    /// it's clamped to that, as background blurs are. Figma gives it in the
+    /// layer's own space, which may be turned
+    fn blur(&mut self, node: &Node, child: u32, sigma: f32, bounds: Rect) {
+        let device = self.device_scale();
+        let page = if std::mem::take(&mut self.on_page) { self.page } else { None };
+        let space = Self::effect_space(node);
+        let clamp = node.ext().clamp.and_then(|clamp| Some((clamp.to_skia(), space.invert()?)));
+        if sigma <= 0.0 {
+            self.canvas.save();
+            if let Some((area, back)) = &clamp {
+                self.canvas.concat(&space);
+                self.canvas.clip_rect(*area, ClipOp::Intersect, self.aa);
+                self.canvas.concat(back);
+            }
+            super::emit::clip(self.canvas);
+            if let Some(page) = page {
+                self.canvas.draw_rect(bounds, &Paint::new(page, None));
+            }
+            self.draw(child);
+            self.canvas.restore();
+            return;
+        }
+        let filter = match clamp {
+            // Figma blurs only what's inside, each pixel the weighted mean of
+            // the part of the kernel inside it: the blur of what's inside
+            // over the blur of the area itself
+            Some((area, _)) => {
+                let inside = draw::wide_blur(sigma, device, image_filters::crop(area, TileMode::Decal, None), None);
+                let weight = draw::wide_blur_box(area, sigma, device);
+                self.kit.divide.clone().and_then(|divide| image_filters::blend(divide, weight, inside, None))
+            }
+            None => draw::wide_blur(sigma, device, None, None),
+        };
+        let mut paint = Paint::default();
+        paint.set_image_filter(filter);
+        self.canvas.save();
+        let mut within = bounds;
+        if let Some((_, back)) = &clamp {
+            self.canvas.concat(&space);
+            within = back.map_rect(bounds).0;
+        }
+        self.canvas.save_layer(&SaveLayerRec::default().bounds(&within).paint(&paint));
+        super::emit::layer(self.canvas, Some(&within));
+        if let Some((_, back)) = &clamp {
+            self.canvas.concat(back);
+        }
+        if let Some(page) = page {
+            self.canvas.draw_color(page, BlendMode::SrcOver);
+        }
+        self.draw(child);
+        self.canvas.restore();
+        self.canvas.restore();
+    }
+
     /// The node's effect space: where its source node is in the node's own
     pub fn effect_space(node: &Node) -> Matrix {
         node.ext()
@@ -2830,6 +2899,7 @@ impl<'a> Drawer<'a> {
         plus.set_blend_mode(BlendMode::Plus);
         let mut dest_in = Paint::default();
         dest_in.set_blend_mode(BlendMode::DstIn);
+        let on_page = std::mem::take(&mut self.on_page) && self.page.is_some();
         self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds));
         super::emit::layer(self.canvas, Some(&bounds));
         for level in 0..levels {
@@ -2845,15 +2915,13 @@ impl<'a> Drawer<'a> {
             dest_in.set_shader(gradients::linear_gradient((p0, p1), &ramp, None));
             self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds).paint(&plus));
             super::emit::layer(self.canvas, Some(&bounds));
-            let mut blurred = Paint::default();
             let sigma = draw::tent_sigma(radius as f64);
-            if sigma > 0.0 {
-                blurred.set_image_filter(draw::wide_blur(sigma, device, None, None));
+            if sigma > 0.0 || on_page {
+                self.on_page = on_page;
+                self.blur(node, child, sigma, bounds);
+            } else {
+                self.draw(child);
             }
-            self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds).paint(&blurred));
-            super::emit::layer(self.canvas, Some(&bounds));
-            self.draw(child);
-            self.canvas.restore();
             self.canvas.draw_rect(bounds, &dest_in);
             super::emit::fill_rect(self.canvas, &bounds, Color4f::new(0.5, 0.5, 0.5, 1.0));
             self.canvas.restore();

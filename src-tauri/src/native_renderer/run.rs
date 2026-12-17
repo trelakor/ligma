@@ -892,13 +892,12 @@ fn open(app: &AppHandle) -> Result<(), String> {
     // Skia's GPU objects stay on the thread that made them: the render
     // thread draws, the present thread shows what it has drawn
     let device = Device::open();
-    // Before anything draws, see effects.rs
     let code: super::effects::Fetch = {
         let ctx = ctx.clone();
         Box::new(move |id| effect_code(&ctx, id))
     };
     let kept = super::effects::Kept::default();
-    super::effects::spawn(job_queue, ctx.messages.clone(), device.as_ref().ok().map(|device| device.name.clone()), code, kept.clone());
+    super::effects::spawn(job_queue, ctx.messages.clone(), device.as_ref().map_err(String::clone).and_then(|device| device.adapters.effects.clone()), code, kept.clone());
     let (started, start) = mpsc::channel();
     let (hub, render_device, wake, asks) = (ctx.hub.clone(), device.clone(), ctx.messages.clone(), requests.clone());
     std::thread::Builder::new()
@@ -1980,43 +1979,48 @@ fn fetch_image(ctx: &Ctx, webview: &Webview, key: &str, width: f64) -> Result<Im
     };
     let fetched = started.elapsed();
     let _decoding = Decoding::start();
-    let (image, original, halved) = decode(&bytes, width)?;
-    let decoded = started.elapsed();
+    let (img, whole) = ready(&bytes, width, adjust)?;
+    // As big as it's ever kept, it's never decoded again bigger
+    if whole {
+        ctx.encoded.lock().unwrap().remove(hash);
+    }
+    if super::dev() {
+        log::info!(
+            "native renderer image {hash}: {} KB {}x{} for {width:.0} kept {}x{} fetched {} ms, ready {} ms",
+            bytes.len() / 1000,
+            img.original.0,
+            img.original.1,
+            img.image.width(),
+            img.image.height(),
+            fetched.as_millis(),
+            started.elapsed().as_millis()
+        );
+    }
+    Ok(img)
+}
+
+/// Image `bytes` as it's drawn at about `width` pixels wide, changed by
+/// `adjust`, and whether that's as big as it's ever kept
+pub(super) fn ready(bytes: &[u8], width: f64, adjust: Option<Adjust>) -> Result<(Img, bool), String> {
+    let (mut image, original, halved) = decode(bytes, width)?;
+    let longest = original.0.max(original.1);
     // Kept whole, or halved as many times as it can be and still be big
     // enough, each time by averaging 2 by 2 texels, which is how Figma
     // makes the smaller copies of images it draws from. Any other size
     // would sample differently from Figma
-    let mut image = image;
-    let halvings_kept = halvings(original.0.max(original.1), side(original, width));
-    for _ in halved..halvings_kept {
+    let kept = halvings(longest, side(original, width));
+    for _ in halved..kept {
         image = halve(&image);
-    }
-    // As big as it's ever kept, it's never decoded again bigger
-    if halvings_kept == halvings(original.0.max(original.1), f64::INFINITY) {
-        ctx.encoded.lock().unwrap().remove(hash);
     }
     if let Some(adjust) = adjust {
         adjust.apply(&mut image);
     }
-    let (iw, ih) = image.dimensions();
     let image = premultiplied(&image).ok_or("couldn't make the image")?;
     // Its smaller copies made here, which Skia otherwise makes as it's
     // uploaded, on the render thread, a hundred milliseconds or more for a
     // big one, holding up all it draws
     let image = image.with_default_mipmaps().unwrap_or(image);
-    if super::dev() {
-        let ms = |d: Duration| d.as_millis();
-        log::info!(
-            "native renderer image {hash}: {} KB {}x{} for {width:.0} kept {iw}x{ih} fetched {} ms, decoded {} ms, ready {} ms",
-            bytes.len() / 1000,
-            original.0,
-            original.1,
-            ms(fetched),
-            ms(decoded - fetched),
-            ms(started.elapsed())
-        );
-    }
-    Ok(Img { image, original, area: None, stale: false })
+    Ok((Img { image, original, area: None, stale: false }, kept == halvings(longest, f64::INFINITY)))
 }
 
 /// The longest side an image `original` big needs to show `width` pixels

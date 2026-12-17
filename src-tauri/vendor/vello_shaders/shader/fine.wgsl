@@ -86,26 +86,23 @@ const SAMPLE_WORDS_PER_PIXEL = 4u;
 // leaves them
 var<private> ms_mask: array<u32, PIXELS_PER_THREAD>;
 const MS_ALL = 0xF0F0F0F0u;
-// Ligma: for each pixel, up to SOLIDS opaque colors and the samples each
-// covers, apart, of what opaque fills drew (see `main`)
-const SOLIDS = 4u;
-var<private> solid_mask: array<u32, 16>;
-var<private> solid_color: array<u32, 16>;
-// Ligma: those of what's under a clip or layer, while its own are kept in
-// their place, one deep. Masks only use MS_ALL's bits, so each word holds
-// two, the second shifted down by 4, to keep fewer registers live
-var<private> outer_mask: array<u32, 8>;
-var<private> outer_color: array<u32, 16>;
-// Ligma: bit i clear when pixel i has no opaque samples, so what would only
-// read or clear its solids can be skipped. Set, it may still have none
-var<private> solid_any: u32;
-var<private> outer_any: u32;
-
-// Ligma: whether fills at `depth` are kept apart by sample: under all
-// clips and layers, or in one that's `inner`
-fn track(depth: u32, inner: bool) -> bool {
-    return depth == 0u || (depth == 1u && inner);
-}
+#ifdef apart
+// Ligma: a pixel's one color, in `rgba`, till something covers only some of
+// its samples. Then it's apart, its bit set in `apart`: up to 4 colors, each
+// with the samples it has, which together are all of them, and what's in
+// `rgba` for it means nothing. What's drawn blends over each sample it
+// covers, as Figma's does, so shapes that meet within a pixel show nothing
+// of what's under them, and what's cut twice along the same edge is cut once.
+// Only edges are, so it's kept in memory rather than registers, the tile's
+// rather than each thread's, as a thread's is cleared before it starts. Those
+// of what's under a clip or layer stay where they are, its own after them.
+// Masks only use MS_ALL's bits, so each word holds two
+const LEVELS = 3u;
+var<workgroup> sh_part_mask: array<vec2<u32>, 768>;
+var<workgroup> sh_part_color: array<vec4<u32>, 768>;
+// From here on it's taken as opaque, as what's 8 bits and scaled may miss 1
+const OPAQUE = 0.998;
+#endif
 
 // The even-odd rule's mask, a bit a sample in order, laid out as the
 // non-zero rule's
@@ -203,8 +200,10 @@ fn ms_nonzero_pixel(segment: Segment, sub_ix: u32, last_pixel: bool) {
     let x0i = i32(xt0 * x_sign + 0.5 * (x_sign - 1.0));
     // Use line equation to plot pixel coordinates
 
+    let cols = f32(count_x);
+    let rows = f32(count - 1u) - cols;
     let zf = a * f32(sub_ix) + b;
-    let z = floor(zf);
+    let z = line_z(a, b, f32(sub_ix), rows, cols);
     let x = x0i + i32(x_sign * z);
     let y = i32(y0i) + i32(sub_ix) - i32(z);
     // is_delta captures whether the line crosses the top edge of this
@@ -214,7 +213,7 @@ fn ms_nonzero_pixel(segment: Segment, sub_ix: u32, last_pixel: bool) {
     var is_delta: bool;
     // is_bump captures whether x0 crosses the left edge of this pixel.
     var is_bump = false;
-    let zp = floor(a * f32(sub_ix - 1u) + b);
+    let zp = line_z(a, b, f32(max(sub_ix, 1u) - 1u), rows, cols);
     if sub_ix == 0u {
         // The first (top-most) pixel in the line. It is considered to be
         // a line crossing when it touches the top of the pixel.
@@ -245,7 +244,7 @@ fn ms_nonzero_pixel(segment: Segment, sub_ix: u32, last_pixel: bool) {
     let mask_block = u32(is_positive_slope) * (MASK_WIDTH * MASK_HEIGHT / 2u);
     let half_height = f32(MASK_HEIGHT / 2u);
     let mask_row = floor(min(a * half_height, half_height - 1.0)) * f32(MASK_WIDTH);
-    let mask_col = floor((zf - z) * f32(MASK_WIDTH));
+    let mask_col = floor(clamp(zf - z, 0.0, ONE_MINUS_ULP) * f32(MASK_WIDTH));
     let mask_ix = mask_block + u32(mask_row + mask_col);
 #ifdef msaa8
     var mask = mask_lut[mask_ix / 4u] >> ((mask_ix % 4u) * 8u);
@@ -304,6 +303,15 @@ fn ms_nonzero_pixel(segment: Segment, sub_ix: u32, last_pixel: bool) {
 #ifdef msaa16
     var mask = mask_lut[mask_ix / 2u] >> ((mask_ix % 2u) * 16u);
     mask &= 0xffffu;
+    // Ligma: what's level has every sample under it or none of a row's, where
+    // the table's flattest still tilt, each the other way: the edges of two
+    // shapes that meet there missed a sample between them
+    if dy == 0.0 {
+        mask = (0xffffu << u32(round(16.0 * (xy0.y - f32(y))))) & 0xffffu;
+        if is_positive_slope {
+            mask ^= 0xffffu;
+        }
+    }
     // Intersect with y half-plane masks
     if sub_ix == 0u && !is_bump {
         let mask_shift = u32(round(16.0 * (xy0.y - f32(y))));
@@ -381,14 +389,16 @@ fn ms_evenodd_pixel(segment: Segment, sub_ix: u32, last_pixel: bool) {
     let x0i = i32(xt0 * x_sign + 0.5 * (x_sign - 1.0));
     // Use line equation to plot pixel coordinates
 
+    let cols = f32(count_x);
+    let rows = f32(count - 1u) - cols;
     let zf = a * f32(sub_ix) + b;
-    let z = floor(zf);
+    let z = line_z(a, b, f32(sub_ix), rows, cols);
     let x = x0i + i32(x_sign * z);
     let y = i32(y0i) + i32(sub_ix) - i32(z);
     var is_delta: bool;
     // See comments in nonzero case.
     var is_bump = false;
-    let zp = floor(a * f32(sub_ix - 1u) + b);
+    let zp = line_z(a, b, f32(max(sub_ix, 1u) - 1u), rows, cols);
     if sub_ix == 0u {
         is_delta = y0i == xy0.y;
         is_bump = xy0.x == 0.0;
@@ -405,7 +415,7 @@ fn ms_evenodd_pixel(segment: Segment, sub_ix: u32, last_pixel: bool) {
     let mask_block = u32(is_positive_slope) * (MASK_WIDTH * MASK_HEIGHT / 2u);
     let half_height = f32(MASK_HEIGHT / 2u);
     let mask_row = floor(min(a * half_height, half_height - 1.0)) * f32(MASK_WIDTH);
-    let mask_col = floor((zf - z) * f32(MASK_WIDTH));
+    let mask_col = floor(clamp(zf - z, 0.0, ONE_MINUS_ULP) * f32(MASK_WIDTH));
     let mask_ix = mask_block + u32(mask_row + mask_col);
     let pix_ix = u32(y) * TILE_WIDTH + u32(x);
 #ifdef msaa8
@@ -444,6 +454,15 @@ fn ms_evenodd_pixel(segment: Segment, sub_ix: u32, last_pixel: bool) {
 #ifdef msaa16
     var mask = mask_lut[mask_ix / 2u] >> ((mask_ix % 2u) * 16u);
     mask &= 0xffffu;
+    // Ligma: what's level has every sample under it or none of a row's, where
+    // the table's flattest still tilt, each the other way: the edges of two
+    // shapes that meet there missed a sample between them
+    if dy == 0.0 {
+        mask = (0xffffu << u32(round(16.0 * (xy0.y - f32(y))))) & 0xffffu;
+        if is_positive_slope {
+            mask ^= 0xffffu;
+        }
+    }
     // Intersect with y half-plane masks
     if sub_ix == 0u && !is_bump {
         let mask_shift = u32(round(16.0 * (xy0.y - f32(y))));
@@ -1314,136 +1333,148 @@ fn fill_path(fill: CmdFill, xy: vec2<f32>, result: ptr<function, array<f32, PIXE
 
 #endif
 
-#ifdef msaa16
-// Ligma: what pixel `i`'s opaque samples add to it, and which they are
-fn solid_sum(i: u32) -> vec4<f32> {
-    var sum = vec4(0.0);
-    for (var j = 0u; j < SOLIDS; j += 1u) {
-        sum += unpack4x8unorm(solid_color[i * SOLIDS + j]) * (f32(countOneBits(solid_mask[i * SOLIDS + j])) * 0.0625);
-    }
-    return sum;
+#ifdef apart
+// Ligma: the parts of a pixel that's apart, as one color
+fn resolve(at: u32) -> vec4<f32> {
+    let n = vec4<f32>(countOneBits(part_masks(at))) * 0.0625;
+    let c = sh_part_color[at];
+    return unpack4x8unorm(c.x) * n.x + unpack4x8unorm(c.y) * n.y + unpack4x8unorm(c.z) * n.z + unpack4x8unorm(c.w) * n.w;
 }
 
-fn solid_samples(i: u32) -> u32 {
-    var all = 0u;
-    for (var j = 0u; j < SOLIDS; j += 1u) {
-        all |= solid_mask[i * SOLIDS + j];
-    }
-    return all;
+fn part_masks(at: u32) -> vec4<u32> {
+    let packed = sh_part_mask[at];
+    return vec4(packed.x & MS_ALL, (packed.x << 4u) & MS_ALL, packed.y & MS_ALL, (packed.y << 4u) & MS_ALL);
 }
 
-fn clear_solid(i: u32) {
-    for (var j = 0u; j < SOLIDS; j += 1u) {
-        solid_mask[i * SOLIDS + j] = 0u;
-    }
-    solid_any &= ~(1u << i);
+// Ligma: the bits of all of them
+fn any_of(v: vec4<u32>) -> u32 {
+    return v.x | v.y | v.z | v.w;
 }
 
-// Ligma: `fg`, opaque, drawn where `ms_mask` covers pixel `i`'s samples. It
-// takes their place whatever covered them: the opaque colors under it lose
-// those samples, and what isn't opaque its share of them
-fn take_samples(i: u32, fg: vec4<f32>, rgba: ptr<function, array<vec4<f32>, PIXELS_PER_THREAD>>) {
-    let m = ms_mask[i];
-    // Ligma: over all samples, it's what the rest gives: every other solid
-    // loses all its samples, it goes in the last slot, and what isn't opaque
-    // has no share left, so the pixel is its color exactly
-    if m == MS_ALL {
-        let c = pack4x8unorm(vec4(fg.rgb, 1.0));
-        for (var j = 0u; j + 1u < SOLIDS; j += 1u) {
-            solid_mask[i * SOLIDS + j] = 0u;
-        }
-        solid_mask[i * SOLIDS + SOLIDS - 1u] = MS_ALL;
-        solid_color[i * SOLIDS + SOLIDS - 1u] = c;
-        solid_any |= 1u << i;
-        (*rgba)[i] = unpack4x8unorm(c);
-        return;
-    }
-    let k = solid_samples(i);
-    let open = 16.0 - f32(countOneBits(k));
-    let rest = max((*rgba)[i] - solid_sum(i), vec4(0.0)) * select(0.0, (open - f32(countOneBits(m & ~k))) / open, open > 0.0);
-    var free = SOLIDS;
-    for (var j = 0u; j < SOLIDS; j += 1u) {
-        solid_mask[i * SOLIDS + j] &= ~m;
-        if solid_mask[i * SOLIDS + j] == 0u {
-            free = j;
-        }
-    }
-    // Ligma: the solids are only indexed by `i` and loop counters, with what
-    // `a`, `b` and `free` pick carried along or matched against `j`, so once
-    // unrolled no index is dynamic and they can stay in registers
-    if m != 0u {
-        // Full, the two that cover least are taken as one
-        if free == SOLIDS {
-            var a = 0u;
-            var b = 1u;
-            var na = countOneBits(solid_mask[i * SOLIDS]);
-            var nb = countOneBits(solid_mask[i * SOLIDS + 1u]);
-            var ca = solid_color[i * SOLIDS];
-            var cb = solid_color[i * SOLIDS + 1u];
-            var ma = solid_mask[i * SOLIDS];
-            var mb = solid_mask[i * SOLIDS + 1u];
-            for (var j = 0u; j < SOLIDS; j += 1u) {
-                let mj = solid_mask[i * SOLIDS + j];
-                let n = countOneBits(mj);
-                if n < na {
-                    b = a;
-                    nb = na;
-                    cb = ca;
-                    mb = ma;
-                    a = j;
-                    na = n;
-                    ca = solid_color[i * SOLIDS + j];
-                    ma = mj;
-                } else if j != a && n < nb {
-                    b = j;
-                    nb = n;
-                    cb = solid_color[i * SOLIDS + j];
-                    mb = mj;
-                }
-            }
-            let fa = f32(na);
-            let fb = f32(nb);
-            let mixed = (unpack4x8unorm(ca) * fa + unpack4x8unorm(cb) * fb) / (fa + fb);
-            for (var j = 0u; j < SOLIDS; j += 1u) {
-                if j == a {
-                    solid_mask[i * SOLIDS + j] |= mb;
-                    solid_color[i * SOLIDS + j] = pack4x8unorm(mixed);
-                }
-            }
-            free = b;
-        }
-        for (var j = 0u; j < SOLIDS; j += 1u) {
-            if j == free {
-                solid_mask[i * SOLIDS + j] = m;
-                solid_color[i * SOLIDS + j] = pack4x8unorm(vec4(fg.rgb, 1.0));
-            }
-        }
-        solid_any |= 1u << i;
-    }
-    (*rgba)[i] = solid_sum(i) + rest;
+// Ligma: only the first that's true
+fn first(v: vec4<bool>) -> vec4<bool> {
+    return vec4(v.x, v.y && !v.x, v.z && !(v.x || v.y), v.w && !(v.x || v.y || v.z));
 }
 
-// Ligma: `fg` blended over pixel `i`. Over all its samples, it's over each
-// alike, so what opaque fills covered stays covered. Over some, the pixel's
-// one color again
-fn painted(i: u32, fg: vec4<f32>) {
-    if fg.a <= 0.0 || (solid_any & (1u << i)) == 0u {
-        return;
+struct Pixel {
+    // Its color, while it's one
+    one: vec4<f32>,
+    // Whether it's apart
+    parted: bool,
+}
+
+// Ligma: `fg` drawn over a pixel's samples in `covered`, apart at `at` if it
+// is. It's the parts of a layer at `top_at` instead, made fainter by
+// `top_alpha`, if it's `split`
+fn draw_apart(pixel: Pixel, at: u32, covered: u32, top: vec4<f32>, split: bool, top_at: u32, top_alpha: f32) -> Pixel {
+    var one = pixel.one;
+    var parted = pixel.parted;
+    var fg = top;
+    var tops = vec4(covered, 0u, 0u, 0u);
+    var colors = vec4(0u);
+    if split {
+        tops = part_masks(top_at) & vec4(covered);
+        colors = sh_part_color[top_at];
     }
-    if ms_mask[i] == MS_ALL {
-        for (var j = 0u; j < SOLIDS; j += 1u) {
-            let at = i * SOLIDS + j;
-            if solid_mask[at] != 0u {
-                solid_color[at] = pack4x8unorm(unpack4x8unorm(solid_color[at]) * (1.0 - fg.a) + fg);
+    var mask = vec4(0u);
+    var color = vec4(0u);
+    if parted {
+        mask = part_masks(at);
+        color = sh_part_color[at];
+    }
+    for (var n = select(1u, 4u, split); n > 0u; n -= 1u) {
+        let m = tops.x;
+        tops = tops.yzwx;
+        if split {
+            fg = unpack4x8unorm(colors.x) * top_alpha;
+            colors = colors.yzwx;
+        }
+        if m == 0u || fg.a <= 0.0 {
+            continue;
+        }
+        if !parted {
+            let over = one * (1.0 - fg.a) + fg;
+            if m == MS_ALL {
+                one = over;
+                continue;
+            }
+            color = vec4(pack4x8unorm(over), pack4x8unorm(one), 0u, 0u);
+            mask = vec4(m, ~m & MS_ALL, 0u, 0u);
+            parted = color.x != color.y;
+            continue;
+        }
+        if fg.a >= OPAQUE {
+            let c = pack4x8unorm(vec4(fg.rgb, 1.0));
+            // What has the same color already is one with it
+            let same = color == vec4(c);
+            let mine = m | any_of(select(vec4(0u), mask, same));
+            if mine == MS_ALL {
+                parted = false;
+                one = fg;
+                continue;
+            }
+            mask = select(mask, vec4(0u), same) & vec4(~m);
+            var to = first(mask == vec4(0u));
+            if !any(to) {
+                // Full, the two that have least are taken as one
+                let order = vec4(0u, 1u, 2u, 3u);
+                let key = countOneBits(mask) * 4u + order;
+                let a = min(min(key.x, key.y), min(key.z, key.w));
+                let is_a = key == vec4(a);
+                let rest = select(key, vec4(~0u), is_a);
+                let b = min(min(rest.x, rest.y), min(rest.z, rest.w));
+                to = key == vec4(b);
+                let na = f32(a >> 2u);
+                let nb = f32(b >> 2u);
+                let mixed = (unpack4x8unorm(any_of(select(vec4(0u), color, is_a))) * na + unpack4x8unorm(any_of(select(vec4(0u), color, to))) * nb) / (na + nb);
+                color = select(color, vec4(pack4x8unorm(mixed)), is_a);
+                mask = select(mask, mask | vec4(any_of(select(vec4(0u), mask, to))), is_a);
+            }
+            mask = select(mask, vec4(mine), to);
+            color = select(color, vec4(c), to);
+            continue;
+        }
+        let hit = mask & vec4(m);
+        let left = 1.0 - fg.a;
+        let over = vec4(
+            pack4x8unorm(unpack4x8unorm(color.x) * left + fg),
+            pack4x8unorm(unpack4x8unorm(color.y) * left + fg),
+            pack4x8unorm(unpack4x8unorm(color.z) * left + fg),
+            pack4x8unorm(unpack4x8unorm(color.w) * left + fg),
+        );
+        var some = (hit != vec4(0u)) & (hit != mask);
+        color = select(color, over, hit == mask);
+        while any(some) {
+            let from_part = first(some);
+            some &= !from_part;
+            let taken = any_of(select(vec4(0u), hit, from_part));
+            let c = any_of(select(vec4(0u), over, from_part));
+            let to = first(mask == vec4(0u));
+            if any(to) {
+                mask = select(select(mask, mask & vec4(~taken), from_part), vec4(taken), to);
+                color = select(color, vec4(c), to);
+            } else {
+                // With no room, the part's taken as one color
+                let share = f32(countOneBits(taken)) / f32(countOneBits(any_of(select(vec4(0u), mask, from_part))));
+                let was = unpack4x8unorm(any_of(select(vec4(0u), color, from_part)));
+                color = select(color, vec4(pack4x8unorm(mix(was, unpack4x8unorm(c), share))), from_part);
             }
         }
-    } else {
-        clear_solid(i);
     }
+    if parted {
+        sh_part_mask[at] = vec2(mask.x | (mask.y >> 4u), mask.z | (mask.w >> 4u));
+        sh_part_color[at] = color;
+    }
+    return Pixel(one, parted);
 }
 #endif
 
 // The X size should be 16 / PIXELS_PER_THREAD
+// Ligma: what's under each clip and layer, a word for each of a thread's 4
+// pixels, so a push or pop is one access rather than four. The tile's rather
+// than each thread's, as a thread's is cleared before it starts
+var<workgroup> sh_blend_stack: array<vec4<u32>, 512>;
+
 @compute @workgroup_size(4, 16)
 fn main(
     @builtin(global_invocation_id) global_id: vec3<u32>,
@@ -1463,31 +1494,44 @@ fn main(
     for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
         rgba[i] = base_color;
     }
-    // Ligma: a word for each of the 4 pixels, so a push or pop is one
-    // 16-byte access to the thread's local memory rather than four
-    var blend_stack: array<vec4<u32>, BLEND_STACK_SPLIT>;
+    // Ligma: where this thread's start in each level of it
+    let blend_at = (local_id.y * 4u + local_id.x) * BLEND_STACK_SPLIT;
     var clip_depth = 0u;
-    // Ligma: the clip or layer under all others keeps its fills apart by
-    // sample too, what's under it set aside meanwhile
-    var inner = false;
     var area: array<f32, PIXELS_PER_THREAD>;
-#ifdef msaa16
-    // Ligma: the samples opaque fills have covered, each fill's color apart
-    // (see `take_samples`). A fill covering some of them takes their place,
-    // rather than blending over the whole pixel, so shapes meeting within a
-    // pixel cover it as Figma's samples do, rather than show what's under
-    // them through both their edges. A clip or layer of normal blend, opaque
-    // over the pixel, takes the place of the samples its shape covers the
-    // same way, and paint over the whole pixel tints each alike. Any other
-    // paint, or layer, leaves the pixel as one color again. Under all
-    // layers, and in the one under all others but a copy, what's in one
-    // deeper drawn as it is
-    for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
-        clear_solid(i);
-    }
+    // Ligma: what a command draws over each pixel, drawn at one place after
+    // it's worked out
+    var fg: array<vec4<f32>, PIXELS_PER_THREAD>;
+    // Ligma: whether the last fill covers some pixel only in part
+    var partly = false;
+#ifdef apart
+    // Ligma: which pixels are apart (see `part_mask`), and how deep in clips
+    // and layers they may be: all of them, down to where there's no more room
+    var apart = 0u;
+    var track_depth = 0u;
+    // How many of those this is in had pixels apart under them, which, and
+    // how deep those are
+    var levels = 0u;
+    var under_apart = 0u;
+    var under_at = 0u;
+    // Where this thread's parts start in each level
+    let part_at = (local_id.y * 4u + local_id.x) * PIXELS_PER_THREAD;
 #endif
     var cmd_ix = tile_ix * PTCL_INITIAL_ALLOC;
-    let blend_offset = ptcl[cmd_ix];
+    // Ligma: whether shapes' edges may meet in it, which takes more work to
+    // draw, and is drawn by a shader of its own
+    let blend_offset = ptcl[cmd_ix] & 0x7fffffffu;
+#ifdef msaa16
+    let meets = (ptcl[cmd_ix] & 0x80000000u) != 0u;
+#ifdef apart
+    if !meets {
+        return;
+    }
+#else
+    if meets {
+        return;
+    }
+#endif
+#endif
     cmd_ix += 1u;
     // main interpretation loop
     while true {
@@ -1529,16 +1573,12 @@ fn main(
                 continue;
             }
         }
-#ifdef msaa16
-        let paints = tag == CMD_BLUR_RECT || tag == CMD_LIN_GRAD || tag == CMD_RAD_GRAD || tag == CMD_SWEEP_GRAD || tag == CMD_IMAGE;
-        if track(clip_depth, inner) && !paints && tag != CMD_FILL && tag != CMD_SOLID && tag != CMD_COLOR && tag != CMD_JUMP && tag != CMD_BEGIN_CLIP && tag != CMD_END_CLIP {
-            let layer = tag == CMD_BEGIN_CLIP_COPY;
-            for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
-                if layer || area[i] > 0.0 {
-                    clear_solid(i);
-                }
-            }
-        }
+        var paints = false;
+#ifdef apart
+        // Ligma: which pixels of the layer that's drawn are apart
+        var top_apart = 0u;
+        var top_base = 0u;
+        var top_alpha = 1.0;
 #endif
         switch tag {
             case CMD_FILL: {
@@ -1557,6 +1597,10 @@ fn main(
 #endif
                     }
                 }
+                partly = false;
+                for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
+                    partly = partly || area[i] * (1.0 - area[i]) > 0.0;
+                }
                 cmd_ix += 4u;
             }
             case CMD_SOLID: {
@@ -1566,55 +1610,45 @@ fn main(
                     ms_mask[i] = MS_ALL;
 #endif
                 }
+                partly = false;
                 cmd_ix += 1u;
             }
             case CMD_COLOR: {
                 let color = read_color(cmd_ix);
-                let fg = unpack4x8unorm(color.rgba_color);
-#ifdef msaa16
-                if fg.a >= 1.0 && track(clip_depth, inner) {
-                    for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
-                        take_samples(i, fg, &rgba);
-                    }
-                } else {
-                    for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
-                        let fg_i = fg * area[i];
-                        rgba[i] = rgba[i] * (1.0 - fg_i.a) + fg_i;
-                        if track(clip_depth, inner) {
-                            painted(i, fg_i);
-                        }
-                    }
-                }
-#else
+                let solid = unpack4x8unorm(color.rgba_color);
                 for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
-                    let fg_i = fg * area[i];
-                    rgba[i] = rgba[i] * (1.0 - fg_i.a) + fg_i;
+                    fg[i] = solid;
                 }
-#endif
+                paints = true;
                 cmd_ix += 2u;
             }
             case CMD_BEGIN_CLIP, CMD_BEGIN_CLIP_COPY: {
                 // Ligma: a copy layer starts as what's under it, as stored
                 let copy = tag == CMD_BEGIN_CLIP_COPY;
-#ifdef msaa16
-                if clip_depth == 0u {
-                    inner = !copy;
-                    if inner {
-                        // Ligma: a pixel with no solids keeps none, and
-                        // `outer_any` says not to read its stale outer ones
-                        outer_any = solid_any;
+#ifdef apart
+                if clip_depth == track_depth {
+                    if apart == 0u {
+                        track_depth += 1u;
+                    } else if levels + 1u < LEVELS && clip_depth < 32u {
+                        under_apart = insertBits(under_apart, apart, levels * 4u, 4u);
+                        under_at |= 1u << clip_depth;
+                        let under = part_at + levels * 256u;
+                        levels += 1u;
+                        track_depth += 1u;
+                        if copy {
+                            for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
+                                sh_part_mask[under + 256u + i] = sh_part_mask[under + i];
+                                sh_part_color[under + 256u + i] = sh_part_color[under + i];
+                            }
+                        } else {
+                            apart = 0u;
+                        }
+                    } else if copy {
                         for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
-                            if (solid_any & (1u << i)) != 0u {
-                                for (var j = 0u; j < SOLIDS; j += 2u) {
-                                    outer_mask[(i * SOLIDS + j) / 2u] = solid_mask[i * SOLIDS + j] | (solid_mask[i * SOLIDS + j + 1u] >> 4u);
-                                }
-                                for (var j = 0u; j < SOLIDS; j += 1u) {
-                                    outer_color[i * SOLIDS + j] = solid_color[i * SOLIDS + j];
-                                    solid_mask[i * SOLIDS + j] = 0u;
-                                }
+                            if (apart & (1u << i)) != 0u {
+                                rgba[i] = resolve(part_at + levels * 256u + i);
                             }
                         }
-                        solid_any = 0u;
                     }
                 }
 #endif
@@ -1623,7 +1657,7 @@ fn main(
                     packed[i] = pack4x8unorm(rgba[i]);
                 }
                 if clip_depth < BLEND_STACK_SPLIT {
-                    blend_stack[clip_depth] = packed;
+                    sh_blend_stack[blend_at + clip_depth] = packed;
                 } else {
                     let blend_in_scratch = clip_depth - BLEND_STACK_SPLIT;
                     let local_tile_ix = local_id.x * PIXELS_PER_THREAD + local_id.y * TILE_WIDTH;
@@ -1645,13 +1679,17 @@ fn main(
                 cmd_ix += 1u;
             }
             case CMD_END_CLIP: {
-                let end_clip = read_end_clip(cmd_ix);
+                var end_clip = read_end_clip(cmd_ix);
+                // Ligma: whether what it cuts is as faint over all of a pixel
+                // as it covers of it, see `Scene::push_clip_layer_outside`
+                let soft = end_clip.alpha < 0.0;
+                end_clip.alpha = abs(end_clip.alpha);
                 clip_depth -= 1u;
                 // Ligma: loaded before the solids are put back, so the load is
                 // in flight meanwhile
                 var bg_packed: vec4<u32>;
                 if clip_depth < BLEND_STACK_SPLIT {
-                    bg_packed = blend_stack[clip_depth];
+                    bg_packed = sh_blend_stack[blend_at + clip_depth];
                 } else {
                     let blend_in_scratch = clip_depth - BLEND_STACK_SPLIT;
                     let local_tile_ix = local_id.x * PIXELS_PER_THREAD + local_id.y * TILE_WIDTH;
@@ -1660,58 +1698,90 @@ fn main(
                         bg_packed[i] = blend_spill[local_blend_start + i];
                     }
                 }
-#ifdef msaa16
-                if clip_depth == 0u && inner {
-                    inner = false;
-                    for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
-                        if (outer_any & (1u << i)) != 0u {
-                            for (var j = 0u; j < SOLIDS; j += 2u) {
-                                let pair = outer_mask[(i * SOLIDS + j) / 2u];
-                                solid_mask[i * SOLIDS + j] = pair & MS_ALL;
-                                solid_mask[i * SOLIDS + j + 1u] = (pair << 4u) & MS_ALL;
-                            }
-                            for (var j = 0u; j < SOLIDS; j += 1u) {
-                                solid_color[i * SOLIDS + j] = outer_color[i * SOLIDS + j];
-                            }
-                        } else if (solid_any & (1u << i)) != 0u {
-                            clear_solid(i);
-                        }
-                    }
-                    solid_any = outer_any;
-                }
-#endif
+                let over = (end_clip.blend & 0x7fffu) == COMPOSE_SRC_OVER && end_clip.blend < 0x10000u || end_clip.blend == BLEND_OVER_COPY;
                 for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
-                    let bg = unpack4x8unorm(bg_packed[i]);
-#ifdef msaa16
-                    // Ligma: opaque over the pixel, it takes the place of
-                    // the samples its shape covers, as an opaque fill does
-                    if track(clip_depth, inner) {
-                        if (end_clip.blend & 0x7fffu) == COMPOSE_SRC_OVER && end_clip.blend < 0x10000u && end_clip.alpha >= 1.0 && rgba[i].a >= 0.998 {
-                            let content = rgba[i];
-                            rgba[i] = bg;
-                            take_samples(i, content, &rgba);
-                            continue;
+                    fg[i] = rgba[i];
+                    rgba[i] = unpack4x8unorm(bg_packed[i]);
+                }
+#ifdef apart
+                let tracked = track_depth >= clip_depth;
+                if track_depth > clip_depth {
+                    track_depth = clip_depth;
+                    top_apart = apart;
+                    top_base = part_at + levels * 256u;
+                    apart = 0u;
+                    if clip_depth < 32u && (under_at & (1u << clip_depth)) != 0u {
+                        levels -= 1u;
+                        under_at &= ~(1u << clip_depth);
+                        apart = extractBits(under_apart, levels * 4u, 4u);
+                    }
+                }
+#else
+                let tracked = true;
+#endif
+                if over && soft {
+                    for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
+#ifdef apart
+                        if (top_apart & (1u << i)) != 0u {
+                            fg[i] = resolve(top_base + i);
                         }
-                        if area[i] > 0.0 {
-                            clear_solid(i);
+#endif
+                        fg[i] *= area[i];
+                        area[i] = 1.0;
+#ifdef msaa16
+                        ms_mask[i] = MS_ALL;
+#endif
+                    }
+#ifdef apart
+                    top_apart = 0u;
+                    partly = false;
+#endif
+                }
+                if over && tracked {
+#ifdef apart
+                    top_alpha = end_clip.alpha;
+#endif
+                    for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
+                        fg[i] *= end_clip.alpha;
+                    }
+                    paints = true;
+                } else {
+                    // Ligma: with nothing drawn there, these leave it as it is
+                    let keeps = end_clip.blend == LUMINANCE_MASK_LAYER || end_clip.blend == BLEND_LINEAR_BURN || end_clip.blend == BLEND_LINEAR_DODGE || (end_clip.blend & 0xffu) == COMPOSE_SRC_OVER;
+#ifdef apart
+                    if top_apart != 0u {
+                        for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
+                            if (top_apart & (1u << i)) != 0u {
+                                fg[i] = resolve(top_base + i);
+                            }
+                        }
+                    }
+                    if tracked && apart != 0u {
+                        for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
+                            if (apart & (1u << i)) != 0u && !(keeps && area[i] == 0.0) {
+                                rgba[i] = resolve(part_at + levels * 256u + i);
+                                apart &= ~(1u << i);
+                            }
                         }
                     }
 #endif
-                    let fg = rgba[i] * area[i] * end_clip.alpha;
-                    if end_clip.blend == LUMINANCE_MASK_LAYER {
-                        // TODO: Does this case apply more generally?
-                        // See https://github.com/linebender/vello/issues/1061
-                        // TODO: How do we handle anti-aliased edges here?
-                        // This is really an imaging model question
-                        if area[i] == 0f {
-                            rgba[i] = bg;
+                    for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
+                        if keeps && area[i] == 0.0 {
                             continue;
                         }
-                        // Ligma: Figma's luminance, of the premultiplied color
-                        let luminance = clamp(sqrt(dot(fg.rgb * fg.rgb, vec3(0.299, 0.587, 0.114))) * fg.a, 0.0, 1.0);
-                        rgba[i] = bg * luminance;
-                    } else {
-                        rgba[i] = blend_mix_compose(bg, fg, end_clip.blend);
+                        let bg = rgba[i];
+                        let top = fg[i] * area[i] * end_clip.alpha;
+                        if end_clip.blend == LUMINANCE_MASK_LAYER {
+                            // TODO: Does this case apply more generally?
+                            // See https://github.com/linebender/vello/issues/1061
+                            // TODO: How do we handle anti-aliased edges here?
+                            // This is really an imaging model question
+                            // Ligma: Figma's luminance, of the premultiplied color
+                            let luminance = clamp(sqrt(dot(top.rgb * top.rgb, vec3(0.299, 0.587, 0.114))) * top.a, 0.0, 1.0);
+                            rgba[i] = bg * luminance;
+                        } else {
+                            rgba[i] = blend_mix_compose(bg, top, end_clip.blend);
+                        }
                     }
                 }
                 cmd_ix += 3u;
@@ -1765,32 +1835,21 @@ fn main(
                     let d = d_pos + d_neg - r1;
                     let alpha = scale * (erf7(inv_std_dev * (min_edge + d)) - erf7(inv_std_dev * d));
 
-                    let fg_rgba = blur_rgba * alpha;
-                    let fg_i = fg_rgba * area[i];
-                    rgba[i] = rgba[i] * (1.0 - fg_i.a) + fg_i;
-#ifdef msaa16
-                    if track(clip_depth, inner) {
-                        painted(i, fg_i);
-                    }
-#endif
+                    fg[i] = blur_rgba * alpha;
                 }
+                paints = true;
                 cmd_ix += 3u;
             }
             case CMD_LIN_GRAD: {
                 let lin = read_lin_grad(cmd_ix);
-                let d = lin.line_x * xy.x + lin.line_y * xy.y + lin.line_c;
+                // Ligma: from the pixels' middles, as Figma's are, here and below
+                let d = lin.line_x * (xy.x + 0.5) + lin.line_y * (xy.y + 0.5) + lin.line_c;
                 for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
                     let my_d = d + lin.line_x * f32(i);
                     let x = i32(round(extend_mode_normalized(my_d, lin.extend_mode) * f32(GRADIENT_WIDTH - 1)));
-                    let fg_rgba = textureLoad(gradients, vec2(x, i32(lin.index)), 0);
-                    let fg_i = fg_rgba * area[i];
-                    rgba[i] = rgba[i] * (1.0 - fg_i.a) + fg_i;
-#ifdef msaa16
-                    if track(clip_depth, inner) {
-                        painted(i, fg_i);
-                    }
-#endif
+                    fg[i] = textureLoad(gradients, vec2(x, i32(lin.index)), 0);
                 }
+                paints = true;
                 cmd_ix += 3u;
             }
             case CMD_RAD_GRAD: {
@@ -1805,7 +1864,7 @@ fn main(
                 let less_scale = select(1.0, -1.0, is_swapped || (1.0 - focal_x) < 0.0);
                 let t_sign = sign(1.0 - focal_x);
                 for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
-                    let my_xy = vec2(xy.x + f32(i), xy.y);
+                    let my_xy = vec2(xy.x + f32(i) + 0.5, xy.y + 0.5);
                     let local_xy = rad.matrx.xy * my_xy.x + rad.matrx.zw * my_xy.y + rad.xlat;
                     let x = local_xy.x;
                     let y = local_xy.y;
@@ -1831,23 +1890,19 @@ fn main(
                         t = extend_mode_normalized(focal_x + t_sign * t, rad.extend_mode);
                         t = select(t, 1.0 - t, is_swapped);
                         let x = i32(round(t * f32(GRADIENT_WIDTH - 1)));
-                        let fg_rgba = textureLoad(gradients, vec2(x, i32(rad.index)), 0);
-                        let fg_i = fg_rgba * area[i];
-                        rgba[i] = rgba[i] * (1.0 - fg_i.a) + fg_i;
-#ifdef msaa16
-                        if track(clip_depth, inner) {
-                            painted(i, fg_i);
-                        }
-#endif
+                        fg[i] = textureLoad(gradients, vec2(x, i32(rad.index)), 0);
+                    } else {
+                        fg[i] = vec4(0.0);
                     }
                 }
+                paints = true;
                 cmd_ix += 3u;
             }
             case CMD_SWEEP_GRAD: {
                 let sweep = read_sweep_grad(cmd_ix);
                 let scale = 1.0 / (sweep.t1 - sweep.t0);
                 for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
-                    let my_xy = vec2(xy.x + f32(i), xy.y);
+                    let my_xy = vec2(xy.x + f32(i) + 0.5, xy.y + 0.5);
                     let local_xy = sweep.matrx.xy * my_xy.x + sweep.matrx.zw * my_xy.y + sweep.xlat;
                     let x = local_xy.x;
                     let y = local_xy.y;
@@ -1870,15 +1925,9 @@ fn main(
                     phi = (phi - sweep.t0) * scale;
                     let t = extend_mode_normalized(phi, sweep.extend_mode);
                     let ramp_x = i32(round(t * f32(GRADIENT_WIDTH - 1)));
-                    let fg_rgba = textureLoad(gradients, vec2(ramp_x, i32(sweep.index)), 0);
-                    let fg_i = fg_rgba * area[i];
-                    rgba[i] = rgba[i] * (1.0 - fg_i.a) + fg_i;
-#ifdef msaa16
-                    if track(clip_depth, inner) {
-                        painted(i, fg_i);
-                    }
-#endif
+                    fg[i] = textureLoad(gradients, vec2(ramp_x, i32(sweep.index)), 0);
                 }
+                paints = true;
                 cmd_ix += 3u;
             }
             case CMD_IMAGE: {
@@ -1888,6 +1937,7 @@ fn main(
                     case IMAGE_QUALITY_LOW: {
                         for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
                             // We only need to load from the textures if the value will be used.
+                            fg[i] = vec4(0.0);
                             if area[i] != 0.0 {
                                 // Use pixel centers (+0.5) rather than pixel corners for correct sampling
                                 let my_xy = vec2(xy.x + f32(i) + 0.5, xy.y + 0.5);
@@ -1903,23 +1953,22 @@ fn main(
                                 let atlas_uv_clamped = clamp(atlas_uv, image.atlas_offset, atlas_max);
                                 // Nearest neighbor sampling
                                 let fg_rgba = maybe_premul_alpha(textureLoad(image_atlas, vec2<i32>(atlas_uv_clamped), 0), image.alpha_type);
-                                let fg_i = pixel_format(fg_rgba * area[i] * image.alpha, image.format);
-                                rgba[i] = rgba[i] * (1.0 - fg_i.a) + fg_i;
-#ifdef msaa16
-                                if track(clip_depth, inner) {
-                                    painted(i, fg_i);
-                                }
-#endif
+                                fg[i] = pixel_format(fg_rgba * image.alpha, image.format);
                             }
                         }
                     }
                     case IMAGE_QUALITY_MEDIUM, default: {
                         for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
                             // We only need to load from the textures if the value will be used.
+                            fg[i] = vec4(0.0);
                             if area[i] != 0.0 {
                                 // Use pixel centers (+0.5) rather than pixel corners for correct sampling
                                 let my_xy = vec2(xy.x + f32(i) + 0.5, xy.y + 0.5);
                                 var atlas_uv = image.matrx.xy * my_xy.x + image.matrx.zw * my_xy.y + image.xlat;
+                                // Ligma: reflect is transparent outside the image
+                                if (image.x_extend_mode == EXTEND_REFLECT && (atlas_uv.x < 0.0 || atlas_uv.x >= image.extents.x)) || (image.y_extend_mode == EXTEND_REFLECT && (atlas_uv.y < 0.0 || atlas_uv.y >= image.extents.y)) {
+                                    continue;
+                                }
                                 atlas_uv.x = extend_mode(atlas_uv.x, image.x_extend_mode, image.extents.x);
                                 atlas_uv.y = extend_mode(atlas_uv.y, image.y_extend_mode, image.extents.y);
                                 atlas_uv = atlas_uv + image.atlas_offset - vec2(0.5);
@@ -1935,13 +1984,7 @@ fn main(
                                 let d = maybe_premul_alpha(textureLoad(image_atlas, vec2<i32>(uv_quad.zw), 0), image.alpha_type);
                                 // Bilinear sampling
                                 let fg_rgba = mix(mix(a, b, uv_frac.y), mix(c, d, uv_frac.y), uv_frac.x);
-                                let fg_i = pixel_format(fg_rgba * area[i] * image.alpha, image.format);
-                                rgba[i] = rgba[i] * (1.0 - fg_i.a) + fg_i;
-#ifdef msaa16
-                                if track(clip_depth, inner) {
-                                    painted(i, fg_i);
-                                }
-#endif
+                                fg[i] = pixel_format(fg_rgba * image.alpha, image.format);
                             }
                         }
                     }
@@ -1954,24 +1997,58 @@ fn main(
                             sampled[i] = figma_sample(image, image.matrx.xy * my_xy.x + image.matrx.zw * my_xy.y + image.xlat);
                         }
                         for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
-                            if area[i] != 0.0 {
-                                let fg_rgba = sampled[i];
-                                let fg_i = pixel_format(fg_rgba * area[i] * image.alpha, image.format);
-                                rgba[i] = rgba[i] * (1.0 - fg_i.a) + fg_i;
-#ifdef msaa16
-                                if track(clip_depth, inner) {
-                                    painted(i, fg_i);
-                                }
-#endif
-                            }
+                            fg[i] = pixel_format(sampled[i] * image.alpha, image.format);
                         }
                     }
                 }
+                paints = true;
                 cmd_ix += 2u;
             }
             default: {}
         }
+        if !paints {
+            continue;
+        }
+#ifdef apart
+        if clip_depth == track_depth && (partly || (apart | top_apart) != 0u) {
+            // Each pixel in turn's the first, so the loop needn't index them,
+            // which would keep them in memory, and they're back in order after
+            let part_base = part_at + levels * 256u;
+            for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
+                var pixel = Pixel(rgba[0], (apart & 1u) != 0u);
+                let covered = ms_mask[0];
+                if covered != 0u {
+                    pixel = draw_apart(pixel, part_base + i, covered, fg[0], (top_apart & (1u << i)) != 0u, top_base + i, top_alpha);
+                }
+                apart = (apart >> 1u) | select(0u, 8u, pixel.parted);
+                rgba[0] = rgba[1];
+                rgba[1] = rgba[2];
+                rgba[2] = rgba[3];
+                rgba[3] = pixel.one;
+                fg[0] = fg[1];
+                fg[1] = fg[2];
+                fg[2] = fg[3];
+                ms_mask[0] = ms_mask[1];
+                ms_mask[1] = ms_mask[2];
+                ms_mask[2] = ms_mask[3];
+            }
+            continue;
+        }
+#endif
+        for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
+            let fg_i = fg[i] * area[i];
+            rgba[i] = rgba[i] * (1.0 - fg_i.a) + fg_i;
+        }
     }
+#ifdef apart
+    if apart != 0u {
+        for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
+            if (apart & (1u << i)) != 0u {
+                rgba[i] = resolve(part_at + levels * 256u + i);
+            }
+        }
+    }
+#endif
     let xy_uint = vec2<u32>(xy);
     for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
         let coords = xy_uint + vec2(i, 0u);

@@ -123,12 +123,9 @@ pub struct Run {
 /// Effect code by name, from the page
 pub type Fetch = Box<dyn Fn(&str) -> Result<String, String> + Send>;
 
-/// Runs jobs from `jobs` as they come, on the GPU named `adapter`, and sends
-/// each result, or that it failed, to `messages`. Returns once its GPU is
-/// set up, which has to be before anything else draws: finding GPUs while
-/// Skia draws can deadlock NVIDIA's driver
-pub fn spawn(jobs: Receiver<Job>, messages: Sender<Msg>, adapter: Option<String>, fetch: Fetch, kept: Kept) {
-    let (ready, set_up) = std::sync::mpsc::channel();
+/// Runs jobs from `jobs` as they come, on the GPU `adapter`, and sends each
+/// result, or that it failed, to `messages`
+pub fn spawn(jobs: Receiver<Job>, messages: Sender<Msg>, adapter: Result<wgpu::Adapter, String>, fetch: Fetch, kept: Kept) {
     let started = std::thread::Builder::new()
         .name("native-effects".into())
         // QuickJS and the shader compiler both go deep
@@ -136,9 +133,7 @@ pub fn spawn(jobs: Receiver<Job>, messages: Sender<Msg>, adapter: Option<String>
         .spawn(move || {
             super::shader_cache::install();
             let start = Instant::now();
-            let host = Host::new(adapter.as_deref());
-            let _ = ready.send(());
-            match host {
+            match adapter.and_then(|adapter| Host::new(&adapter)) {
                 Ok(host) => {
                     trace(|| format!("effects set up {:.0}ms", start.elapsed().as_secs_f64() * 1000.0));
                     run(host, jobs, messages, fetch, kept);
@@ -151,11 +146,8 @@ pub fn spawn(jobs: Receiver<Job>, messages: Sender<Msg>, adapter: Option<String>
                 }
             }
         });
-    match started {
-        Ok(_) => {
-            let _ = set_up.recv_timeout(std::time::Duration::from_secs(10));
-        }
-        Err(error) => log::warn!("native renderer: effects thread: {error}"),
+    if let Err(error) = started {
+        log::warn!("native renderer: effects thread: {error}");
     }
 }
 
@@ -211,6 +203,7 @@ fn run(mut host: Host, jobs: Receiver<Job>, messages: Sender<Msg>, fetch: Fetch,
                 }
                 Err(error) => {
                     log::warn!("native renderer: effects of {key}: {error}");
+                    trace(|| format!("effects of {key} failed: {error}"));
                     let _ = messages.send(Msg::Failed(key));
                 }
             }
