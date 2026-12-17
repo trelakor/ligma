@@ -42,8 +42,9 @@ const GENERIC: [&str; 6] = ["txt", "bin", "htm", "html", "xml", "dat"];
 const KNOWN: [&str; 8] = ["png", "jpg", "jpeg", "svg", "pdf", "gif", "webp", "zip"];
 
 pub fn on_download(webview: Webview, event: DownloadEvent) -> bool {
-    // These run on the main thread inside the webview's callback, so use
-    // synchronous dialogs; the dialog plugin's wait on the main thread
+    // These run inside the webview's callback, on the main thread on macOS
+    // and Windows and on a thread of their own on Linux, so use synchronous
+    // dialogs; the dialog plugin's wait on the main thread
     match event {
         DownloadEvent::Requested { url, destination } => {
             if crate::handoff::on_requested(&webview, &url, destination) {

@@ -9,7 +9,7 @@
 //! user's `sleepTabsAfterMinutes` the webview is closed ("asleep") and
 //! reloads from its last URL when selected. Only the user's
 //! `maxHiddenTabsLoaded` most recently hidden tabs stay loaded, Home counting
-//! as the oldest; the rest go to sleep right away. On macOS, which has no trimming, tabs go to
+//! as the oldest; the rest go to sleep right away. On macOS and Linux, which have no trimming, tabs go to
 //! sleep sooner while the system is short of memory.
 //! Freezing and closing only happen when `CAN_REST_JS` says no work would be
 //! lost. With `reloadSnapshots` on macOS, a tab's last image is kept when
@@ -27,8 +27,9 @@
 //! split.rs). Selecting either keeps the split; selecting another tab ends
 //! it
 
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -57,11 +58,11 @@ const WINDOW_PREFIX: &str = "window-";
 const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 
 // Figma only asks its font agent for local fonts once Local Network Access
-// is "granted". WebView2 doesn't enforce that permission (loopback requests
+// is "granted". WebView2 (and Chromium on Linux) doesn't enforce that permission (loopback requests
 // already go through) but still reports "prompt" and never shows a prompt,
 // so Figma would wait forever. Report "prompt" as "granted"; a real "denied"
 // is left alone
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 const LOCAL_NETWORK_ACCESS_JS: &str = r#"(() => {
   const names = new Set(["loopback-network", "local-network", "local-network-access"]);
   const query = Permissions.prototype.query;
@@ -77,7 +78,7 @@ const LOCAL_NETWORK_ACCESS_JS: &str = r#"(() => {
 /// Outside Safari, Figma moves a file name's leading emoji out of the page
 /// title and into the favicon (`#custom-emoji-favicon`). Put it back, so
 /// the tab bar can show it like on macOS
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 const TITLE_EMOJI_JS: &str = r#"(() => {
   const title = Object.getOwnPropertyDescriptor(Document.prototype, "title");
   Object.defineProperty(Document.prototype, "title", {
@@ -314,13 +315,13 @@ const REVEAL_TIMEOUT: Duration = Duration::from_secs(20);
 /// no AI tool has used its file lately (see mcp_bridge.rs)
 const CAN_REST_JS: &str = "(window.__ligmaCanRest?.() ?? false) && !window.__ligmaMcp?.busy()";
 
-/// How long a tab stays hidden before it's frozen (Windows, macOS)
-#[cfg(any(windows, target_os = "macos"))]
+/// How long a tab stays hidden before it's frozen
 const SUSPEND_AFTER: Duration = Duration::from_secs(5 * 60);
 
-/// Longest a tab stays hidden before it's put to sleep while macOS warns of
-/// memory pressure. Under critical pressure every hidden tab sleeps at once
-#[cfg(target_os = "macos")]
+/// Longest a tab stays hidden before it's put to sleep while macOS or Linux
+/// warns of memory pressure. Under critical pressure every hidden tab sleeps
+/// at once
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const PRESSURE_SLEEP_AFTER: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Serialize)]
@@ -392,6 +393,9 @@ struct TabState {
     max_hidden: Option<usize>,
     /// Windows showing a snapshot, whose tab bar's webview fills them
     snapshot_shown: Vec<String>,
+    /// Windows made with the window manager's title bar (`systemTitleBar`), whose tab bars
+    /// have no window controls. A window keeps the frame it's made with (Linux)
+    system_title_bar: HashSet<String>,
     /// Show a waking tab's snapshot while it reloads (`reloadSnapshots`)
     snapshots: bool,
     /// Preview a hovered tab (`tabPreviews`), with its snapshot
@@ -468,6 +472,18 @@ impl TabState {
     /// The focused window's active tab
     fn active(&self) -> u32 {
         self.active_in(&self.focused)
+    }
+
+    /// The tab `window` shows once its active tab `id` leaves it: the one
+    /// it showed before, to go `back` to it, else the neighbor to the
+    /// right, like closing it would select
+    fn without(&self, window: &str, id: u32, back: bool) -> Option<u32> {
+        let tabs: Vec<&Tab> = self.tabs_in(window).collect();
+        let before = self.previous.get(window).filter(|&&before| before != id);
+        let before = before.filter(|&&before| back && tabs.iter().any(|tab| tab.id == before));
+        let at = tabs.iter().position(|tab| tab.id == id).unwrap_or(0);
+        let neighbor = || tabs.get(at + 1).or_else(|| at.checked_sub(1).and_then(|at| tabs.get(at))).map(|tab| tab.id);
+        before.copied().or_else(neighbor)
     }
 
     fn active_in(&self, window: &str) -> u32 {
@@ -878,18 +894,20 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
             .initialization_script(NEW_TAB_JS)
             .initialization_script(TEXT_UNDO_JS);
     }
-    #[cfg(windows)]
+    // Chromium on Windows (WebView2) and Linux (Electron)
+    #[cfg(not(target_os = "macos"))]
     {
         builder = builder
             .initialization_script(LOCAL_NETWORK_ACCESS_JS)
             .initialization_script(TITLE_EMOJI_JS);
     }
+    #[cfg(target_os = "linux")]
+    {
+        crate::electron::add_tab_shortcuts(builder.runtime_specific_attributes_mut(), app);
+        crate::electron::add_tab_drops(builder.runtime_specific_attributes_mut(), app, &label(id));
+    }
     let background = page_background(app, with_tab(app, id, |tab| tab.kind).unwrap_or("page"));
-    let webview = window.add_child(
-        builder.background_color(background),
-        LogicalPosition::new(0.0, bar_height(app)),
-        content_size(app, &window)?,
-    )?;
+    let webview = window.add_child(builder.background_color(background).bounds(tab_bounds(app, &window)?))?;
     #[cfg(target_os = "macos")]
     crate::wkwebview::set_background(&webview, background);
     webview.set_zoom(scale(app))?;
@@ -1201,6 +1219,10 @@ pub fn select(app: &AppHandle, id: u32) -> tauri::Result<()> {
         }
         #[cfg(windows)]
         crate::webview2::on_shown(&webview);
+        #[cfg(target_os = "linux")]
+        if resume {
+            crate::electron::resume(&webview);
+        }
         crate::effects::on_shown(&webview, id);
         #[cfg(target_os = "macos")]
         if resume {
@@ -1217,8 +1239,9 @@ pub fn select(app: &AppHandle, id: u32) -> tauri::Result<()> {
     sync_theme(app);
     for &previous in &previous {
         if let Some(webview) = app.get_webview(&label(previous)) {
-            // WebView2 can't be relied on to capture a webview it's hiding;
-            // on Windows the tab bar has `capture_active` take it beforehand
+            // Chromium can't be relied on to capture a webview it's hiding;
+            // on Windows and Linux the tab bar has `capture_active` take it
+            // beforehand
             #[cfg(target_os = "macos")]
             capture(app, previous, &webview);
             webview.hide()?;
@@ -1411,8 +1434,8 @@ fn capture(app: &AppHandle, id: u32, webview: &Webview) {
     });
     #[cfg(windows)]
     crate::webview2::capture(webview, keep);
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let _ = (webview, keep);
+    #[cfg(target_os = "linux")]
+    crate::electron::capture(webview, keep);
 }
 
 /// Finds the open canvas in a Figma editor, as `[left, top, width, height]`
@@ -1691,15 +1714,7 @@ fn move_to_window(app: &AppHandle, id: u32, target: &str, index: usize, back: bo
             move_tab(app, id, index);
             return Ok(());
         }
-        let next = (state.actives.get(&source) == Some(&id)).then(|| {
-            let tabs: Vec<&Tab> = state.tabs_in(&source).collect();
-            let before = state.previous.get(&source).filter(|&&before| before != id);
-            let before = before.filter(|&&before| back && tabs.iter().any(|tab| tab.id == before));
-            // Else the neighbor to the right, like closing it would select
-            let at = tabs.iter().position(|tab| tab.id == id).unwrap_or(0);
-            let neighbor = || tabs.get(at + 1).or_else(|| at.checked_sub(1).and_then(|at| tabs.get(at))).map(|tab| tab.id);
-            before.copied().or_else(neighbor)
-        });
+        let next = (state.actives.get(&source) == Some(&id)).then(|| state.without(&source, id, back));
         if next.is_some() {
             state.actives.remove(&source);
         }
@@ -1811,20 +1826,20 @@ fn move_to_new_window(
 
 /// True while the main mouse button is held down, anywhere
 #[cfg(windows)]
-pub fn mouse_down() -> bool {
+pub fn mouse_down(_app: &AppHandle) -> bool {
     crate::webview2::left_button_down()
 }
 
 #[cfg(target_os = "macos")]
-pub fn mouse_down() -> bool {
+pub fn mouse_down(_app: &AppHandle) -> bool {
     use objc2::{class, msg_send};
     let buttons: usize = unsafe { msg_send![class!(NSEvent), pressedMouseButtons] };
     buttons & 1 != 0
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
-pub fn mouse_down() -> bool {
-    false
+#[cfg(target_os = "linux")]
+pub fn mouse_down(app: &AppHandle) -> bool {
+    crate::electron::left_button_down(app)
 }
 
 /// A window's tab bar, as `follow_cursor` finds it under the cursor
@@ -1942,7 +1957,7 @@ fn follow_cursor(app: &AppHandle, id: u32, label: &str) {
     // The bar the tab is over, and where in it, or else the zone
     let mut over: Option<(&Bar, f64)> = None;
     let mut zone: Option<&Zone> = None;
-    while mouse_down() {
+    while mouse_down(app) {
         let at = app.cursor_position().ok();
         if let Some(at) = at.filter(|&at| last != Some(at)) {
             last = Some(at);
@@ -2061,8 +2076,8 @@ fn reload(app: &AppHandle, id: u32) {
 /// over its memory limit. Tauri's own handler reloads right inside WebKit's
 /// callback, which throws and aborts Ligma when the tab is frozen. Here a
 /// hidden tab is put to sleep, so it loads afresh when selected, and the
-/// rest reload. Off the main thread, so it all runs after the callback
-#[cfg(target_os = "macos")]
+/// rest reload. Off the main thread, so it all runs after the callback.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn on_process_terminated(webview: &Webview) {
     let app = webview.app_handle().clone();
     let name = webview.label().to_string();
@@ -2075,7 +2090,8 @@ pub fn on_process_terminated(webview: &Webview) {
         };
         let hidden = {
             let state = app.state::<Tabs>().inner().0.lock().unwrap();
-            state.tabs.iter().find(|tab| tab.id == id).map(|tab| (!state.is_active(tab), tab.hidden_since))
+            let split = |tab: &Tab| state.splits.get(&tab.window).is_some_and(|pair| pair.contains(&tab.id));
+            state.tabs.iter().find(|tab| tab.id == id).map(|tab| (!state.is_active(tab) && !split(tab), tab.hidden_since))
         };
         match hidden {
             Some((true, since)) => sleep_now(&app, id, since),
@@ -2333,6 +2349,27 @@ pub fn cycle(app: &AppHandle, offset: isize) -> tauri::Result<()> {
     select(app, id)
 }
 
+/// Runs tab shortcut `action` ("new", "close", "next" or "previous"), off
+/// the main thread, as opening or waking a tab creates a webview (see
+/// `electron::add_tab_shortcuts`)
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn run_shortcut(app: &AppHandle, action: &str) {
+    let action: fn(&AppHandle) -> tauri::Result<()> = match action {
+        "new" => new_tab,
+        "close" => |app| match crate::settings::close_if_focused(app) {
+            true => Ok(()),
+            false => close_active(app),
+        },
+        "next" => |app| cycle(app, 1),
+        "previous" => |app| cycle(app, -1),
+        _ => return,
+    };
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let _ = action(&app);
+    });
+}
+
 /// Opens a new tab: Ligma's home page while it's on, else Figma's file
 /// browser. Or shows the launcher over the current tab, to pick what the
 /// new tab opens (see launcher.rs)
@@ -2369,11 +2406,8 @@ pub fn snapshot_active(app: &AppHandle, done: impl FnOnce(Option<String>) + Send
     crate::wkwebview::snapshot(&webview, done);
     #[cfg(windows)]
     crate::webview2::capture(&webview, move |url| done(Some(url)));
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let _ = webview;
-        done(None);
-    }
+    #[cfg(target_os = "linux")]
+    crate::electron::capture(&webview, move |url| done(Some(url)));
 }
 
 /// Gives the focused window's active tab the keys again
@@ -2513,7 +2547,6 @@ fn with_tab<T>(app: &AppHandle, id: u32, f: impl FnOnce(&mut Tab) -> T) -> Optio
 
 #[derive(Clone, Copy)]
 enum Rest {
-    #[cfg(any(windows, target_os = "macos"))]
     Suspend,
     Sleep,
 }
@@ -2522,7 +2555,7 @@ enum Rest {
 /// macOS while memory is short, but a user who turned sleeping off still
 /// never gets tabs closed
 fn sleep_after(setting: Option<Duration>) -> Option<Duration> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use crate::pressure::Pressure;
         match crate::pressure::current() {
@@ -2565,7 +2598,6 @@ pub fn rest_idle(app: &AppHandle) {
                 if over_limit(tab.id, since) || sleep_after.is_some_and(|after| hidden >= after) {
                     return Some((tab.id, since, Rest::Sleep, tab.suspended));
                 }
-                #[cfg(any(windows, target_os = "macos"))]
                 if !tab.suspended && hidden >= SUSPEND_AFTER {
                     return Some((tab.id, since, Rest::Suspend, false));
                 }
@@ -2597,9 +2629,9 @@ pub fn rest_idle(app: &AppHandle) {
 /// True while macOS reports memory pressure, when `rest_idle` should run
 /// more often than usual
 pub fn under_pressure() -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     return crate::pressure::current() != crate::pressure::Pressure::Normal;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     false
 }
 
@@ -2610,7 +2642,6 @@ fn rest_now(app: &AppHandle, id: u32, since: Instant, rest: Rest) {
     };
     let still_hidden = move |tab: &Tab| tab.hidden_since == Some(since) && !tab.asleep;
     match rest {
-        #[cfg(any(windows, target_os = "macos"))]
         Rest::Suspend => {
             // Marked before freezing, so nothing evals in the page meanwhile
             let marked = with_tab(app, id, |tab| {
@@ -2626,6 +2657,8 @@ fn rest_now(app: &AppHandle, id: u32, since: Instant, rest: Rest) {
             use crate::webview2::try_suspend;
             #[cfg(target_os = "macos")]
             use crate::wkwebview::try_suspend;
+            #[cfg(target_os = "linux")]
+            use crate::electron::try_suspend;
             try_suspend(&webview, move |ok| {
                 // Once shown again, `select` owns the flag
                 with_tab(&app, id, |tab| {
@@ -2745,6 +2778,12 @@ pub fn sync_theme(app: &AppHandle) {
         }
         push_state(&app);
         repaint_page_backgrounds(&app);
+        #[cfg(target_os = "linux")]
+        for (label, window) in app.windows() {
+            if is_tab_window(&label) {
+                let _ = window.set_background_color(Some(window_background(&app)));
+            }
+        }
         crate::settings::apply_theme(&app, &theme);
         crate::prompt::apply_theme(&app, &theme);
         #[cfg(windows)]
@@ -2902,6 +2941,17 @@ pub fn in_front(app: &AppHandle) -> bool {
     any_focused(app)
 }
 
+/// A tab window's own background. On Linux it's the tab bar's, as GTK draws the window's
+/// rounded corners in it around the tab bar's
+fn window_background(app: &AppHandle) -> tauri::window::Color {
+    let fallback = tauri::window::Color(44, 44, 44, 255);
+    if cfg!(target_os = "linux") {
+        theme(app).and_then(|theme| crate::settings::theme_color(&theme, "bgSecondary")).unwrap_or(fallback)
+    } else {
+        fallback
+    }
+}
+
 /// Makes a window for tabs, `size` within. Its own webview is the tab bar;
 /// tabs are added as child webviews below it
 pub fn build_window(app: &AppHandle, label: &str, size: LogicalSize<f64>, visible: bool) -> tauri::Result<Window> {
@@ -2911,7 +2961,7 @@ pub fn build_window(app: &AppHandle, label: &str, size: LogicalSize<f64>, visibl
         .inner_size(size.width, size.height)
         .min_inner_size(800.0, 600.0)
         .visible(visible)
-        .background_color(tauri::window::Color(44, 44, 44, 255));
+        .background_color(window_background(app));
     #[cfg(target_os = "macos")]
     {
         builder = builder.title_bar_style(tauri::TitleBarStyle::Overlay).hidden_title(true);
@@ -2921,9 +2971,25 @@ pub fn build_window(app: &AppHandle, label: &str, size: LogicalSize<f64>, visibl
     {
         builder = builder.decorations(false);
     }
+    #[cfg(target_os = "linux")]
+    {
+        crate::electron::add_tab_shortcuts(builder.runtime_specific_attributes_mut(), app);
+        if crate::settings::current(app).system_title_bar {
+            builder = builder.decorations(true);
+            // Later, as the window may be made with the tabs locked
+            let (app, label) = (app.clone(), label.to_owned());
+            tauri::async_runtime::spawn(async move {
+                app.state::<Tabs>().0.lock().unwrap().system_title_bar.insert(label);
+                push_state(&app);
+            });
+        } else {
+            // GTK draws the frame: the desktop's shadow, rounded corners and resize edges
+            builder = builder.shadow(true);
+        }
+    }
     let window = builder.build()?;
     // The app icon picked in settings, on the taskbar (see app_icon.rs)
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     crate::app_icon::apply_to(&window);
     // Built hidden, it would keep a title bar's worth of frame until shown
     // (see frame.rs)
@@ -2995,6 +3061,7 @@ fn forget_window(app: &AppHandle, label: &str) {
         state.splits.remove(label);
         state.split_ratios.remove(label);
         state.snapshot_shown.retain(|shown| shown != label);
+        state.system_title_bar.remove(label);
         if state.focused == label {
             state.focused = MAIN.to_owned();
         }
@@ -3022,6 +3089,10 @@ fn push_state(app: &AppHandle) {
         split: Option<[u32; 2]>,
         /// The version downloaded and ready to install, if any
         update: Option<String>,
+        /// The window manager's title bar has the window controls (Linux)
+        system_title_bar: bool,
+        /// `XDG_CURRENT_DESKTOP`, whose look the window controls take (Linux)
+        desktop: Option<String>,
     }
 
     let update = crate::updater::ready_version(app);
@@ -3043,6 +3114,8 @@ fn push_state(app: &AppHandle) {
                 platform: std::env::consts::OS,
                 split: state.splits.get(window.label()).copied(),
                 update: update.clone(),
+                system_title_bar: state.system_title_bar.contains(window.label()),
+                desktop: std::env::var("XDG_CURRENT_DESKTOP").ok(),
             })
             .unwrap()
         };
@@ -3148,6 +3221,240 @@ pub async fn tear_off_tab(app: AppHandle, webview: Webview, id: u32, was_active:
     if let Ok(Some(label)) = move_to_new_window(&app, id, at, !was_active) {
         std::thread::spawn(move || follow_cursor(&app, id, &label));
     }
+}
+
+/// A tab being dragged and dropped, on Linux, where tabs move between
+/// windows and out of them that way (`dropsTabs` in index.html): Wayland
+/// tells no app where its windows are, nor lets it move them
+struct TabDrag {
+    /// Tells this drag from later ones
+    serial: u64,
+    id: u32,
+    was_active: bool,
+    /// Whether it has left its tab bar
+    out: bool,
+    /// Where it can split a window, from when it left its bar (see
+    /// `zones_out`)
+    zones: Arc<OnceLock<Vec<Zone>>>,
+    /// What it was last over, as `tab_dragged_over` gets it
+    last: Option<(String, PhysicalPosition<f64>)>,
+    /// The zone it's over, by index in `zones`, which the split hint marks
+    over: Option<usize>,
+    /// The webview it was last over, and when the hint last moved
+    from: Option<String>,
+    moved: Instant,
+}
+
+static TAB_DRAG: Mutex<Option<TabDrag>> = Mutex::new(None);
+
+impl TabDrag {
+    /// The zone at `at`, in screen pixels, in window `window`, or in the
+    /// window the split hint marks if it's the hint's. Only in that window,
+    /// as on Wayland every window's origin is the same
+    fn zone_at(&self, window: &str, at: PhysicalPosition<f64>) -> Option<usize> {
+        let zones = self.zones.get()?;
+        let window = match window {
+            crate::split::HINT => zones.get(self.over?)?.window.as_str(),
+            window => window,
+        };
+        zones.iter().position(|zone| zone.window == window && zone.contains(at))
+    }
+}
+
+/// Tab `id` started being dragged and dropped. Every tab bar gets to show
+/// where it would go (`tabDragging` in index.html). A tab that wasn't
+/// `was_active` was only selected by pressing it
+#[tauri::command]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub async fn drag_tab_started(app: AppHandle, webview: Webview, id: u32, was_active: bool) {
+    if !from_tab_bar(&webview) {
+        return;
+    }
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
+    *TAB_DRAG.lock().unwrap() = Some(TabDrag {
+        serial,
+        id,
+        was_active,
+        out: false,
+        zones: Arc::default(),
+        last: None,
+        over: None,
+        from: None,
+        moved: Instant::now(),
+    });
+    let tab = with_tab(&app, id, |tab| serde_json::json!({ "title": tab.title, "kind": tab.kind, "pinned": tab.pinned }));
+    tell_bars(&app, &format!("window.tabDragging?.({})", serde_json::to_string(&tab).unwrap()));
+}
+
+/// Dragged tab `id` was dropped in the tab bar of `webview`'s window, at
+/// `index` among its group
+#[tauri::command]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub async fn drop_tab_on_bar(app: AppHandle, webview: Webview, id: u32, index: usize) {
+    if !from_tab_bar(&webview) {
+        return;
+    }
+    let out = end_tab_drag(&app).is_some_and(|drag| drag.out);
+    let target = webview.window().label().to_owned();
+    std::thread::spawn(move || {
+        let _ = move_to_window(&app, id, &target, index, false);
+        // Back on its own bar, its window shows it again
+        if out {
+            let _ = select(&app, id);
+        }
+    });
+}
+
+/// The drag of tab `id` ended. Not `dropped` on a tab bar or a tab, it
+/// was let go outside Ligma, and the tab goes into a window of its own.
+/// A drop on a tab's page comes from that page's renderer, so it may be
+/// heard after this, and ends the drag itself
+#[tauri::command]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub async fn drag_tab_ended(app: AppHandle, webview: Webview, id: u32, dropped: bool) {
+    if !from_tab_bar(&webview) {
+        return;
+    }
+    if dropped {
+        let Some(serial) = TAB_DRAG.lock().unwrap().as_ref().map(|drag| drag.serial) else {
+            return;
+        };
+        // If something outside Ligma took it, nothing else ends it
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            if TAB_DRAG.lock().unwrap().as_ref().is_some_and(|drag| drag.serial == serial) {
+                end_tab_drag(&app);
+            }
+        });
+        return;
+    }
+    // Ended already by a drop that was heard first
+    let Some(drag) = end_tab_drag(&app) else {
+        return;
+    };
+    std::thread::spawn(move || tear_off_dropped(&app, id, drag.was_active));
+}
+
+fn tell_bars(app: &AppHandle, script: &str) {
+    for window in tab_windows(app) {
+        if let Some(bar) = app.get_webview(window.label()) {
+            let _ = bar.eval(script);
+        }
+    }
+}
+
+fn end_tab_drag(app: &AppHandle) -> Option<TabDrag> {
+    let drag = TAB_DRAG.lock().unwrap().take();
+    crate::split::hide_hint(app);
+    tell_bars(app, "window.tabDragging?.(null)");
+    drag
+}
+
+/// The split zones for dragged tab `id`, which left its tab bar. Its
+/// window goes on to show the tab it shows without it, for `id` to split
+/// with, as when it's torn off into a window of its own elsewhere. Waits
+/// for the page, so not on the main thread
+fn zones_out(app: &AppHandle, id: u32, was_active: bool) -> Vec<Zone> {
+    end_splits_of(app, &[id]);
+    let next = {
+        let state = app.state::<Tabs>().inner().0.lock().unwrap();
+        let window = state.tabs.iter().find(|tab| tab.id == id).map(|tab| tab.window.as_str());
+        let window = window.filter(|&window| state.active_in(window) == id);
+        window.and_then(|window| state.without(window, id, !was_active))
+    };
+    if let Some(next) = next {
+        let _ = select(app, next);
+    }
+    Zone::all(app, "", id)
+}
+
+/// Moves dropped tab `id` into a window of its own, which the desktop
+/// places
+fn tear_off_dropped(app: &AppHandle, id: u32, was_active: bool) {
+    let at = app.cursor_position().unwrap_or_default();
+    let _ = move_to_new_window(app, id, at, !was_active);
+}
+
+/// The dragged tab is over webview `label`, a tab's page or the split
+/// hint, in window `.0` at `.1`, in screen pixels, or left it with None.
+/// Over a half of a window's canvas, a hint marks where it would go
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn tab_dragged_over(app: &AppHandle, label: &str, at: Option<(String, PhysicalPosition<f64>)>) {
+    let mut drag = TAB_DRAG.lock().unwrap();
+    let Some(drag) = drag.as_mut() else {
+        return;
+    };
+    if at.is_some() && !drag.out {
+        drag.out = true;
+        let (app, serial, id, was_active) = (app.clone(), drag.serial, drag.id, drag.was_active);
+        let zones = drag.zones.clone();
+        std::thread::spawn(move || {
+            zones.get_or_init(|| zones_out(&app, id, was_active));
+            // It may have stayed where it was meanwhile
+            let last = TAB_DRAG.lock().unwrap().as_ref().and_then(|drag| {
+                let from = drag.from.clone().filter(|_| drag.serial == serial)?;
+                Some((from, drag.last.clone()?))
+            });
+            if let Some((from, last)) = last {
+                tab_dragged_over(&app, &from, Some(last));
+            }
+        });
+    }
+    let now = match at {
+        Some((window, at)) => {
+            drag.from = Some(label.to_owned());
+            drag.last = Some((window.clone(), at));
+            drag.zone_at(&window, at)
+        }
+        // Each page hears it come and go on its own, so one may hear it
+        // leave after the next has it, and the page the hint covers hears
+        // it leave as the hint shows. Just after the hint moves, its
+        // own leave is from where it was
+        None if drag.from.as_deref() != Some(label) => return,
+        None if label == crate::split::HINT && drag.moved.elapsed() < Duration::from_millis(150) => return,
+        None => None,
+    };
+    if now == drag.over {
+        return;
+    }
+    drag.over = now;
+    drag.moved = Instant::now();
+    if now.is_some() {
+        // The hint shows under the pointer, as the zone it marks has it
+        drag.from = Some(crate::split::HINT.to_owned());
+    }
+    let zone = now.and_then(|index| drag.zones.get()?.get(index));
+    match zone.and_then(|zone| Some((zone.rect, app.get_window(&zone.window)?))) {
+        Some((rect, owner)) => crate::split::show_hint(app, &owner, rect),
+        None => crate::split::hide_hint(app),
+    }
+}
+
+/// Dragged tab `id` was dropped on a tab's page in `window` at `at`, in
+/// screen pixels.
+/// On a half of a window's canvas the tab splits it with the tab there,
+/// and elsewhere goes into a window of its own, as when let go outside
+/// Ligma
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn tab_dropped(app: &AppHandle, id: u32, window: &str, at: PhysicalPosition<f64>) {
+    // Ended already, by the end of a drag that didn't drop here
+    let Some(drag) = end_tab_drag(app) else {
+        return;
+    };
+    let (app, window) = (app.clone(), window.to_owned());
+    std::thread::spawn(move || {
+        // Dropped as soon as it left its bar, they may not be there yet
+        drag.zones.get_or_init(|| zones_out(&app, id, drag.was_active));
+        let zone = drag.zone_at(&window, at).and_then(|index| drag.zones.get()?.get(index));
+        let Some(Zone { window, partner, first, .. }) = zone else {
+            return tear_off_dropped(&app, id, drag.was_active);
+        };
+        if move_to_window(&app, id, window, usize::MAX, false).is_ok() {
+            let (first, second) = if *first { (id, *partner) } else { (*partner, id) };
+            let _ = split_pair(&app, window, first, second, id);
+        }
+    });
 }
 
 /// The tab bar's Update Now button: installs the downloaded update and

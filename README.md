@@ -6,13 +6,15 @@ A lightweight desktop app for [Figma](https://www.figma.com), with far more to w
 
 <a href="../../releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/download-macos-dark.png"><img src="assets/readme/download-macos-light.png" width="236" height="48" alt="Download for macOS"></picture></a>&nbsp;&nbsp;<a href="../../releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/download-windows-dark.png"><img src="assets/readme/download-windows-light.png" width="252" height="48" alt="Download for Windows"></picture></a>
 
+Also on Linux: [AppImage, .deb and .rpm](../../releases/latest)
+
 [Website](https://www.useligma.com/) · [Features](docs/FEATURES.md) · [Changelog](CHANGELOG.md) · [Discussions](../../discussions)
 
 </div>
 
 ## Why Ligma
 
-Ligma is for people who use Figma all day and want a desktop app that's lighter than the official one. It's built with [Tauri 2](https://tauri.app) and opens `figma.com` in the system webview (WebView2 on Windows, WKWebView on macOS) instead of bundling a browser engine, so it stays small.
+Ligma is for people who use Figma all day and want a desktop app that's lighter than the official one. It's built with [Tauri 3](https://tauri.app) and opens `figma.com` in the system webview (WebView2 on Windows, WKWebView on macOS) instead of bundling a browser engine, so it stays small. Linux has no system Chromium webview, so there Ligma brings Chromium along through Electron.
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/compare-dark.png"><img src="assets/readme/compare-light.png" width="880" alt="Ligma or Figma desktop. Installed size on macOS: Ligma 16 MB, Figma desktop 305 MB. Memory use: Ligma less, cuts clutter, Figma desktop more, piles on. Browser engine: system webview, or bundled Chromium. Color themes: 9 in light and dark, or light and dark. AI image tools: free and on your device, or paid plans only. Split view: Ligma shares one set of panels between both files for more canvas, Figma desktop opens two paneled windows, each with its own panels. Layer previews: Ligma in every mode, Figma desktop in Draw mode only. Plugins in the left sidebar, Discord Rich Presence and open source (MIT): Ligma yes, Figma desktop no"></picture>
 
@@ -79,11 +81,19 @@ xattr -dr com.apple.quarantine /Applications/Ligma.app
 
 **Windows:** run the `-setup.exe` installer. The first time, it walks you through installing and picking a theme, then opens Ligma. Reinstalls go straight through. If SmartScreen warns, choose More info > Run anyway.
 
+**Linux** (x86_64): make the `.AppImage` executable and run it, or install the `.deb` (Debian, Ubuntu) or `.rpm` (Fedora, openSUSE) package:
+
+```sh
+chmod +x Ligma_*_amd64.AppImage && ./Ligma_*_amd64.AppImage
+sudo apt install ./Ligma_*_amd64.deb
+sudo dnf install ./Ligma-*.x86_64.rpm
+```
+
 To report a problem, use **Report…** in Settings (or **Help > Report a Problem…** on macOS). It opens a GitHub issue filled in with your version, system and log.
 
 ## Build from source
 
-Needs [Rust](https://rustup.rs) (stable) and Node.js.
+Needs [Rust](https://rustup.rs) (stable) and Node.js, and on Linux D-Bus's and OpenSSL's development packages (see [Development](docs/DEVELOPMENT.md)).
 
 ```sh
 npm install

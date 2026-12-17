@@ -248,8 +248,8 @@ pub fn set_owner(window: &WebviewWindow, owner: &Window) {
             }
         });
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let _ = (window, owner);
+    #[cfg(target_os = "linux")]
+    crate::electron::overlay(window, owner);
 }
 
 /// Undoes `set_owner`, for a window about to be hidden. On macOS a hidden

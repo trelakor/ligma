@@ -81,7 +81,7 @@
 <script>
   const invoke = (cmd, args) => window.__TAURI_INTERNALS__.invoke(cmd, args);
   const $ = (id) => document.getElementById(id);
-  const drawn = !navigator.userAgent.includes("Mac");
+  const drawn = navigator.userAgent.includes("Windows");
   document.documentElement.classList.toggle("drawn", drawn);
   const INSET = drawn ? 16 : 0;
 
