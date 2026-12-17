@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Ligma: a lightweight Figma desktop app for macOS, Windows and Linux</title>
-<meta name="description" content="Ligma is a free, open-source Figma desktop app for macOS, Windows and Linux, 16 MB installed. Tabs, split view, nine color themes, plugins in the sidebar and Discord presence.">
+<meta name="description" content="Ligma is a free, open-source Figma desktop app for macOS, Windows and Linux, 16 MB installed on macOS. Tabs, split view, nine color themes, plugins in the sidebar and Discord presence.">
 <link rel="canonical" href="https://www.useligma.com/">
 <link rel="icon" href="/favicon.ico" sizes="48x48">
 <link rel="icon" href="/favicon-96.png" type="image/png" sizes="96x96">
@@ -2032,7 +2032,9 @@
       const dmg = release.assets.find((a) => a.name.endsWith(".dmg"));
       const exe = release.assets.find((a) => a.name.endsWith("-setup.exe"));
       const appImage = release.assets.find((a) => a.name.endsWith(".AppImage"));
-      const mine = mac ? dmg : win ? exe : linux ? appImage : null;
+      // Linux builds are x86_64 only
+      const arm = /aarch64|arm/i.test(`${navigator.platform} ${navigator.userAgent}`);
+      const mine = mac ? dmg : win ? exe : linux && !arm ? appImage : null;
       const other = mac ? exe : win || linux ? dmg : null;
       const mb = (asset) => `${(asset.size / 1e6).toFixed(1)} MB`;
       if (mine) {
