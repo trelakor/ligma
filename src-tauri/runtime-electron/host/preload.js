@@ -93,6 +93,8 @@ if (mainFrame) {
   // no button held
   const fresh = event => (event.type === 'pointerdown' || event.type === 'mousedown') && single(event.buttons)
   const take = event => {
+    // The page's own events stay in the page, as passed on they'd work the window's other views
+    if (!event.isTrusted) return
     if (fresh(event) || (!event.buttons && (event.type === 'pointermove' || event.type === 'mousemove'))) {
       if (!fresh(event) || event.type === 'pointerdown') own = false
       pressing = false
