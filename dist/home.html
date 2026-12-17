@@ -38,7 +38,8 @@
     --danger: #dc3412;
     --ok: #0f8a49;
     --ease: cubic-bezier(0.16, 1, 0.3, 1);
-    --font: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", sans-serif;
+    /* The interface font, from Ligma's settings (`applyTheme`) */
+    --font: var(--ligma-font, "Inter"), -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", sans-serif;
   }
   @media (prefers-color-scheme: dark) {
     :root:not([data-mode="light"]) {
@@ -107,6 +108,8 @@
     user-select: none;
     overflow: hidden;
   }
+  /* Inter's character variants would pick another font's */
+  :root[data-ligma-font] body { font-feature-settings: "tnum"; }
   ::selection { background: var(--sel-strong); }
   button { font: inherit; color: inherit; background: none; border: 0; padding: 0; margin: 0; cursor: default; }
   /* Focus rings show once the keyboard is used to move around, and go
@@ -6201,6 +6204,7 @@ function applyTheme() {
   const dark = pref.mode === "dark" || (pref.mode === "system" && darkQuery.matches);
   const mode = dark ? "dark" : "light";
   const root = document.documentElement;
+  applyFont(Live.appearance?.font);
   root.dataset.mode = mode;
   root.style.colorScheme = mode;
   document.body.dataset.preferredTheme = mode;
@@ -6217,6 +6221,22 @@ function applyTheme() {
   for (const [name, value] of Object.entries(tokens)) root.style.setProperty("--" + name, value);
 }
 darkQuery.addEventListener("change", applyTheme);
+// The interface font picked in Ligma's settings (interface_font.rs), and
+// Google Fonts' stylesheet for one from there, as dist/font.js does
+function applyFont(font) {
+  const root = document.documentElement;
+  const family = font?.family;
+  root.toggleAttribute("data-ligma-font", !!family);
+  if (family) root.style.setProperty("--ligma-font", `"${family.replace(/[\\"]/g, "\\$&").replace(/[\n\r\f]/g, " ")}"`);
+  else root.style.removeProperty("--ligma-font");
+  let link = document.getElementById("ligma-font-css");
+  if (!font?.css) return link?.remove();
+  if (!link) {
+    link = Object.assign(document.createElement("link"), { id: "ligma-font-css", rel: "stylesheet" });
+    document.head.append(link);
+  }
+  if (link.href !== font.css) link.href = font.css;
+}
 
 // Asks Ligma for something it does itself (new_home.rs): through
 // window.open on Windows and Linux, and on macOS as an iframe load, which

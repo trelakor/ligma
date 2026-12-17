@@ -19,7 +19,7 @@
   * { box-sizing: border-box; margin: 0; }
   html, body { height: 100%; overflow: hidden; background: var(--active); }
   body {
-    font: 500 12px/1 -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", "Inter", sans-serif;
+    font: 500 12px/1 var(--ligma-font, -apple-system), BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", "Inter", sans-serif;
     color: var(--text);
     cursor: default;
     -webkit-user-select: none;
@@ -152,7 +152,7 @@
     border-radius: 5px;
     background: var(--brand);
     color: #fff;
-    font: 450 11px/16px "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", sans-serif;
+    font: 450 11px/16px var(--ligma-font, "Inter"), -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", sans-serif;
     font-feature-settings: "cv11", "calt";
     -webkit-font-smoothing: antialiased;
     white-space: nowrap;
@@ -217,6 +217,7 @@
     .icon.spinner { animation-duration: 2.4s; }
   }
 </style>
+<script src="font.js"></script>
 </head>
 <body>
 <div id="bar" data-tauri-drag-region></div>
@@ -617,6 +618,7 @@
     for (const [cssVar, key] of Object.entries(THEME_VARS)) {
       if (theme?.[key]) document.documentElement.style.setProperty(cssVar, theme[key]);
     }
+    ligmaFont(theme?.font);
     // Home and the Recents page have no rail; keep the last width so Home
     // doesn't change size when switching to them
     if (theme?.railWidth) {

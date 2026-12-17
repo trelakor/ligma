@@ -5269,7 +5269,7 @@ const PAGE_JS: &str = r##"(() => {
     [${BRUSHES}] > div {
       display: flex; align-items: center; gap: 4px; height: 40px; box-sizing: border-box; padding: 8px; border-radius: 13px;
       background: var(--color-bg-toolbar, var(--color-bg, #2c2c2c)); color: var(--color-text, #fff);
-      box-shadow: var(--elevation-200-canvas, 0 3px 8px rgb(0 0 0 / 0.35)); font: 500 11px/16px Inter, system-ui, sans-serif; white-space: nowrap;
+      box-shadow: var(--elevation-200-canvas, 0 3px 8px rgb(0 0 0 / 0.35)); font: 500 11px/16px var(--ligma-font, Inter), system-ui, sans-serif; white-space: nowrap;
     }
     [${BRUSHES}] .divider { align-self: stretch; width: 1px; margin: 0 4px; background: var(--color-border, #444); }
     [${BRUSHES}] .group { display: flex; gap: 2px; }

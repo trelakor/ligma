@@ -2774,26 +2774,44 @@ pub fn sync_theme(app: &AppHandle) {
             if state.active() != active || state.theme.as_ref() == Some(&theme) {
                 return;
             }
-            state.theme = Some(theme.clone());
+            state.theme = Some(theme);
         }
-        push_state(&app);
-        repaint_page_backgrounds(&app);
-        #[cfg(target_os = "linux")]
-        for (label, window) in app.windows() {
-            if is_tab_window(&label) {
-                let _ = window.set_background_color(Some(window_background(&app)));
-            }
-        }
-        crate::settings::apply_theme(&app, &theme);
-        crate::prompt::apply_theme(&app, &theme);
-        #[cfg(windows)]
-        crate::frame::match_theme_all(&app);
+        push_theme(&app);
     });
 }
 
-/// The active tab's Figma theme colors (see `THEME_JS`), once known
+/// Passes the theme to Ligma's own windows, after it changed
+pub fn push_theme(app: &AppHandle) {
+    push_state(app);
+    repaint_page_backgrounds(app);
+    #[cfg(target_os = "linux")]
+    for (label, window) in app.windows() {
+        if is_tab_window(&label) {
+            let _ = window.set_background_color(Some(window_background(app)));
+        }
+    }
+    if let Some(theme) = theme(app) {
+        crate::settings::apply_theme(app, &theme);
+        crate::prompt::apply_theme(app, &theme);
+    }
+    #[cfg(windows)]
+    crate::frame::match_theme_all(app);
+}
+
+/// The active tab's Figma theme colors (see `THEME_JS`), once known, and
+/// the interface font (`font`, see interface_font.rs), for Ligma's own
+/// pages. Only the font before a tab has reported its colors
 pub fn theme(app: &AppHandle) -> Option<serde_json::Value> {
-    app.state::<Tabs>().inner().0.lock().unwrap().theme.clone()
+    let theme = app.state::<Tabs>().inner().0.lock().unwrap().theme.clone();
+    let font = serde_json::to_value(crate::appearance::font(app)).unwrap_or_default();
+    match theme {
+        Some(serde_json::Value::Object(mut theme)) => {
+            theme.insert("font".into(), font);
+            Some(theme.into())
+        }
+        _ if !font.is_null() => Some(serde_json::json!({ "font": font })),
+        theme => theme,
+    }
 }
 
 /// What a tab of `kind` shows until its page draws, and between pages,
@@ -3096,6 +3114,7 @@ fn push_state(app: &AppHandle) {
     }
 
     let update = crate::updater::ready_version(app);
+    let theme = theme(app);
     // Not `get_webview_window`: that returns None once the window holds
     // more than one webview
     for window in tab_windows(app) {
@@ -3110,7 +3129,7 @@ fn push_state(app: &AppHandle) {
                 tabs: &tabs,
                 active: state.active_in(window.label()),
                 fullscreen,
-                theme: &state.theme,
+                theme: &theme,
                 platform: std::env::consts::OS,
                 split: state.splits.get(window.label()).copied(),
                 update: update.clone(),

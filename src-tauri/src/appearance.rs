@@ -17,6 +17,11 @@
 //! `<body>`'s computed style into the editor's canvas, for the selection,
 //! rulers and labels it draws there; `PAGE_JS` hands it themed ones, with
 //! the editor's own color too, but Figma's for new shapes' fills
+//!
+//! The interface font (`interfaceFont`, see interface_font.rs) comes with
+//! the themes. Figma names Inter in its typography tokens
+//! (`--fpl-v2-body-family`, ...), which the rest of its text takes, and in
+//! a few rules of its own; `PAGE_JS` puts the font before Inter in both
 
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -24,6 +29,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use tauri::{AppHandle, Manager, Theme, Webview};
 
+use crate::interface_font::Font;
 use crate::settings::{ColorScheme, Settings};
 
 const THEMES_JS: &str = include_str!("../../dist/themes.js");
@@ -221,22 +227,92 @@ const PAGE_JS: &str = r##"(() => {
     brandRules.push({ mode, css: `${brandSelectors} { ${decls.join(" ")} }` });
     return true;
   };
+  // The interface font. Figma's tokens and rules that name Inter name the
+  // font first, and the tokens for the weight of most of Figma's text, 450,
+  // which Inter has and most fonts round up to 500, say 400. In a
+  // stylesheet after Figma's: each rule's copy then wins over the rule, and
+  // loses to what the rule lost to
+  const fontStyle = document.createElement("style");
+  fontStyle.id = "ligma-interface-font";
+  const fontLink = document.createElement("link");
+  fontLink.rel = "stylesheet";
+  fontLink.id = "ligma-interface-font-css";
+  const INTER = /^(["']?)Inter( Display| Variable)?\1\s*(,|$)/i;
+  // Each `{ wrap, selector, decls }`: the conditions it's in (`@media`, ...)
+  // and `[property, value, important, family]` for each declaration
+  const fontRules = [];
+  const scanFont = (rule, wrap) => {
+    const decls = [];
+    for (const name of rule.style) {
+      const token = name.startsWith("--");
+      const value = rule.style.getPropertyValue(name).trim();
+      const important = token || rule.style.getPropertyPriority(name) === "important";
+      if ((name === "font-family" || (token && name.endsWith("family"))) && INTER.test(value)) decls.push([name, value, important, true]);
+      else if (token && name.endsWith("font-weight") && value === "450") decls.push([name, "400", important, false]);
+    }
+    if (decls.length) fontRules.push({ wrap, selector: rule.selectorText, decls });
+    return decls.length > 0;
+  };
+  const quote = (family) => `"${family.replace(/[\\"]/g, "\\$&").replace(/[\n\r\f]/g, " ")}"`;
+  const placeFont = () => {
+    const parent = document.head ?? document.documentElement;
+    const font = current?.font;
+    if (!parent || !font?.family) return;
+    if (font.css) {
+      if (fontLink.href !== font.css) fontLink.href = font.css;
+      if (!fontLink.isConnected) parent.append(fontLink);
+    }
+    if (parent.lastElementChild !== fontStyle) parent.append(fontStyle);
+  };
+  const renderFont = () => {
+    const family = current?.font?.family;
+    if (!family) {
+      fontStyle.remove();
+      fontLink.remove();
+      return;
+    }
+    const name = quote(family);
+    const rules = fontRules.map(({ wrap, selector, decls }) => {
+      const body = decls.map(([property, value, important, isFamily]) => `${property}: ${isFamily ? `${name}, ${value}` : value}${important ? " !important" : ""};`);
+      return wrap.reduceRight((inner, condition) => `${condition} { ${inner} }`, `${selector} { ${body.join(" ")} }`);
+    });
+    fontStyle.textContent = [`:root { --ligma-font: ${name}; }`, ...rules].join("\n");
+    if (!current.font.css) fontLink.remove();
+    placeFont();
+  };
+  // The conditions a group of rules is in, to copy them with, or null for
+  // those that can't be copied (an anonymous `@layer`, `@container`, ...)
+  const condition = (rule) => {
+    if (rule instanceof CSSMediaRule) return `@media ${rule.media.mediaText || "all"}`;
+    if (rule instanceof CSSSupportsRule) return `@supports ${rule.conditionText}`;
+    if (typeof CSSLayerBlockRule !== "undefined" && rule instanceof CSSLayerBlockRule && rule.name) return `@layer ${rule.name}`;
+    return null;
+  };
+
   const scan = () => {
     let found = false;
-    const walk = (rules) => {
+    let fontFound = false;
+    const walk = (rules, wrap) => {
       for (const rule of rules) {
-        if (rule instanceof CSSStyleRule) found = scanRule(rule) || found;
-        else if (rule.cssRules) walk(rule.cssRules);
+        if (rule instanceof CSSStyleRule) {
+          found = scanRule(rule) || found;
+          if (wrap) fontFound = scanFont(rule, wrap) || fontFound;
+        } else if (rule.cssRules) {
+          const inside = wrap && condition(rule);
+          walk(rule.cssRules, inside ? [...wrap, inside] : null);
+        }
       }
     };
     for (const sheet of document.styleSheets) {
-      if (scanned.has(sheet)) continue;
+      if (scanned.has(sheet) || sheet.ownerNode === fontStyle) continue;
       try {
-        walk(sheet.cssRules);
+        walk(sheet.cssRules, []);
         scanned.add(sheet);
       } catch {}
     }
     if (found) render();
+    if (fontFound) renderFont();
+    else placeFont();
   };
 
   // The greys and the accent ramps on Figma's theme elements and editors'
@@ -268,6 +344,7 @@ const PAGE_JS: &str = r##"(() => {
     const changed = !!current;
     current = page;
     render();
+    renderFont();
     followScheme();
     if (changed) redrawCanvas();
     return true;
@@ -378,6 +455,8 @@ struct Page {
     scheme: ColorScheme,
     light: String,
     dark: String,
+    /// The interface font, if not Inter
+    font: Option<Font>,
 }
 
 pub struct Appearance(Mutex<Page>);
@@ -407,12 +486,18 @@ impl Page {
             scheme: settings.color_scheme,
             light: settings.light_theme.clone(),
             dark: settings.dark_theme.clone(),
+            font: crate::interface_font::from_settings(settings),
         }
     }
 }
 
 fn page(app: &AppHandle) -> Page {
     app.state::<Appearance>().0.lock().unwrap().clone()
+}
+
+/// The interface font, if not Inter, for Ligma's own pages
+pub fn font(app: &AppHandle) -> Option<Font> {
+    page(app).font
 }
 
 /// `PAGE_JS`, for a new Figma tab
@@ -432,20 +517,25 @@ pub fn push_to(webview: &Webview) {
 pub fn apply_settings(app: &AppHandle, settings: &Settings) {
     app.set_theme(theme(settings.color_scheme));
     let state = app.state::<Appearance>();
-    let changed = {
+    let (changed, font_changed) = {
         let mut page = state.0.lock().unwrap();
         let new = Page::new(settings);
         let changed = Page { rev: page.rev, ..new.clone() } != *page;
+        let font_changed = new.font != page.font;
         if changed {
             *page = new;
         }
-        changed
+        (changed, font_changed)
     };
     if !changed {
         return;
     }
     for webview in crate::tabs::scriptable_tabs(app) {
         push_to(&webview);
+    }
+    // Ligma's own windows have the font with the theme, there already
+    if font_changed {
+        crate::tabs::push_theme(app);
     }
     // Ligma's own windows take the new colors from the active tab, which
     // has a theme right away but Figma redraws for a new color scheme a

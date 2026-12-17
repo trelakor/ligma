@@ -8,7 +8,8 @@
      change is saved and applied right away. Each category has its own
      page, picked in the sidebar, and the search above it finds a setting
      on any page (`runSearch`). Appearance picks the color scheme and
-     the themes (dist/themes.js, src-tauri/src/appearance.rs). App Icon
+     the themes (dist/themes.js, src-tauri/src/appearance.rs), and the
+     interface font (src-tauri/src/interface_font.rs). App Icon
      picks the app's icon (dist/app-icons.js, src-tauri/src/app_icon.rs). Plugins imports development plugins
      (src-tauri/src/plugins.rs) and switches them on and off. What's New lists every
      release's notes (dist/changelog.js, src-tauri/src/whats_new.rs), under demos of its
@@ -62,7 +63,7 @@
   body {
     display: flex;
     flex-direction: column;
-    font: 450 11px/16px "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", sans-serif;
+    font: 450 11px/16px var(--ligma-font, "Inter"), -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", sans-serif;
     font-feature-settings: "cv11", "calt";
     letter-spacing: 0.005em;
     color: var(--text);
@@ -395,6 +396,26 @@
   .menu [role="option"] svg { flex: none; visibility: hidden; }
   .menu [aria-selected="true"] svg { visibility: visible; }
   .menu .on { background: var(--brand); color: #fff; }
+  /* The interface font: a menu with a search, over Inter, the fonts
+     installed and Google Fonts', each name in its own font */
+  .font-picker { max-width: 176px; }
+  .font-picker .picker-label { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .font-menu { display: flex; flex-direction: column; width: 264px; padding: 8px 0; }
+  .font-menu .search { margin: 0 8px 6px; }
+  .font-list {
+    position: relative;
+    overflow-y: auto;
+    padding: 0 8px;
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in srgb, var(--menu-text) 25%, transparent) transparent;
+  }
+  .font-menu [role="option"] { gap: 4px; height: 28px; padding: 0 12px 0 4px; }
+  .font-menu [role="option"][hidden], .font-group[hidden], .font-empty[hidden] { display: none; }
+  .font-name { min-width: 0; overflow: hidden; font-size: 13px; font-weight: 400; line-height: 20px; text-overflow: ellipsis; }
+  .font-menu .tick { display: grid; flex: none; place-items: center; width: 16px; height: 16px; }
+  .font-menu .note { flex: none; margin-left: auto; padding-left: 8px; opacity: 0.6; }
+  .font-group { padding: 10px 8px 4px; color: color-mix(in srgb, var(--menu-text) 60%, transparent); font-weight: 550; }
+  .font-empty { padding: 6px 8px 8px; color: color-mix(in srgb, var(--menu-text) 60%, transparent); }
   /* Fields that scrub (`scrub` below): the cursor says so until you type */
   .scrub, .scrub input { cursor: ew-resize; }
   .scrub:focus-within, .scrub:focus-within input { cursor: text; }
@@ -633,6 +654,7 @@
     .orb .mesh::before { animation: none; }
   }
 </style>
+<script src="font.js"></script>
 </head>
 <body>
 <header data-tauri-drag-region>
@@ -756,6 +778,12 @@
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"><path d="M4 8h8M8 4v8"/></svg>
           </button>
         </span>
+      </div>
+      <div class="row" id="interface-font-row" data-keywords="font typeface typography text google fonts inter installed">
+        <span class="label">Font
+          <div class="hint">For Figma's interface and Ligma's windows, not your designs</div>
+        </span>
+        <button type="button" class="picker font-picker" id="interface-font" aria-haspopup="dialog" aria-expanded="false"><span class="picker-label"></span><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m5.5 7 2.5 2.5L10.5 7" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
       </div>
       <label class="row" id="system-title-bar-row" data-keywords="window decorations frame kde gnome titlebar" hidden>
         <span class="label">Use system title bar
@@ -1330,7 +1358,7 @@
       }
     });
   }
-  for (const el of document.querySelectorAll(".picker")) picker(el);
+  for (const el of document.querySelectorAll(".picker[data-options]")) picker(el);
   const fields = ["restore", "system-title-bar", "previews", "split-view", "uniform-split", "sleep", "sleep-after", "limit", "max-hidden", "snapshots", "game-mode", "figma-notifications", "whats-new-after-updates", "discord", "discord-file", "discord-hide-files", "discord-tool", "discord-invites", "discord-join-requests", "rail-plugins", "rail-widgets", "actions-plugins-tab", "layer-previews", "frame-colors", "frame-palette", "frame-tint", "adjustments-clipboard", "adjustments-bar", "three-d", "hide-free-ai-actions", "local-remove-background", "use-background-model", "local-vectorize", "local-select-object", "local-heal", "local-upscale", "image-bar-icons", "copy-as-code", "lasso-fill", "effects-library", "classic-home", "new-home", "new-home-start", "new-home-tab-search", "ligma-mcp"];
   // Where you are in the file, per product: switch and setting
   const whereFields = {
@@ -1636,6 +1664,7 @@
     return 0.2126 * r + 0.7152 * g + 0.0722 * b;
   };
   window.applyTheme = (theme) => {
+    ligmaFont(theme?.font);
     if (!theme?.bg) return;
     const root = document.documentElement;
     for (const [cssVar, key] of Object.entries(THEME_VARS)) {
@@ -1709,6 +1738,208 @@
     if (html) created.innerHTML = html;
     return created;
   };
+
+  // The interface font (src-tauri/src/interface_font.rs): a menu with a
+  // search, Inter first, then the fonts installed and Google Fonts', most
+  // popular first. Each name shows in its font once scrolled to; a Google
+  // font's comes from Google with only the letters of its name
+  const fontButton = $("interface-font");
+  const FONT_FALLBACK = '-apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", sans-serif';
+  const FONT_CHECK = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m4.5 8.5 2.5 2.5 4.5-5.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const SEARCH_ICON = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"><circle cx="7" cy="7" r="4"/><path d="m10 10 3 3"/></svg>';
+  const quoteFamily = (family) => `"${family.replace(/[\\"]/g, "\\$&")}"`;
+  function showFont() {
+    fontButton.querySelector(".picker-label").textContent = settings.interfaceFont || "Inter";
+  }
+  // `{ installed, google }`, once asked for
+  let fonts = null;
+  // Google fonts' previews, each under a name of its own so the font in use
+  // keeps all its letters
+  const previewStyle = document.head.appendChild(document.createElement("style"));
+  const previewNames = new Map();
+  const preview = (el, entry) => {
+    if (!entry.family) {
+      el.style.fontFamily = `"Inter", ${FONT_FALLBACK}`;
+      return;
+    }
+    if (entry.source === "installed") {
+      el.style.fontFamily = `${quoteFamily(entry.family)}, ${FONT_FALLBACK}`;
+      return;
+    }
+    let name = previewNames.get(entry.family);
+    if (!name) {
+      name = `ligma-preview-${previewNames.size}`;
+      previewNames.set(entry.family, name);
+      fetch(`https://fonts.googleapis.com/css2?family=${entry.query}&text=${encodeURIComponent(entry.family)}&display=swap`)
+        .then((response) => (response.ok ? response.text() : ""))
+        .then((css) => previewStyle.append(css.replace(/font-family:\s*'[^']*'/g, `font-family: "${name}"`)))
+        .catch(() => {});
+    }
+    el.style.fontFamily = `"${name}", ${FONT_FALLBACK}`;
+  };
+
+  let fontMenu = null;
+  let closeFontMenu = () => {};
+  let openingFontMenu = false;
+  async function openFontMenu() {
+    if (openingFontMenu) return;
+    openingFontMenu = true;
+    fonts ??= (await invoke("get_interface_fonts").catch(() => null)) ?? { installed: [], google: [] };
+    openingFontMenu = false;
+    if (fontMenu) return;
+    const installed = new Set(fonts.installed);
+    const sections = [
+      [null, [{ family: "", source: "installed", label: "Inter", note: "Default" }]],
+      ["Installed", fonts.installed.map((family) => ({ family, source: "installed" }))],
+      ["Google Fonts", fonts.google.filter((font) => !installed.has(font.family)).map((font) => ({ ...font, source: "google" }))],
+    ];
+    const menu = (fontMenu = node("div", { className: "menu font-menu" }));
+    menu.setAttribute("role", "dialog");
+    menu.setAttribute("aria-label", "Font");
+    const search = node("label", { className: "search" }, `${SEARCH_ICON}<input type="search" placeholder="Search fonts" aria-label="Search fonts" autocomplete="off" spellcheck="false">`);
+    const input = search.querySelector("input");
+    input.setAttribute("role", "combobox");
+    input.setAttribute("aria-expanded", "true");
+    input.setAttribute("aria-controls", "font-list");
+    input.setAttribute("aria-autocomplete", "list");
+    const list = node("div", { className: "font-list", id: "font-list" });
+    list.setAttribute("role", "listbox");
+    list.setAttribute("aria-label", "Fonts");
+    const empty = node("div", { className: "font-empty", textContent: "No fonts match", hidden: true });
+    const options = [];
+    const groups = [];
+    const observer = new IntersectionObserver((seen) => {
+      for (const { target, isIntersecting } of seen) {
+        if (!isIntersecting) continue;
+        observer.unobserve(target);
+        preview(target.querySelector(".font-name"), options[target.dataset.index].entry);
+      }
+    }, { root: list, rootMargin: "160px 0px" });
+    for (const [title, entries] of sections) {
+      if (!entries.length) continue;
+      const group = title && { el: node("div", { className: "font-group", textContent: title }), options: [] };
+      if (group) {
+        group.el.setAttribute("role", "presentation");
+        groups.push(group);
+        list.append(group.el);
+      }
+      for (const entry of entries) {
+        const picked = entry.family === settings.interfaceFont && (!entry.family || entry.source === settings.interfaceFontSource);
+        const el = node("div", { id: `font-${options.length}` }, `<span class="tick">${picked ? FONT_CHECK : ""}</span><span class="font-name"></span>${entry.note ? `<span class="note">${entry.note}</span>` : ""}`);
+        el.dataset.index = options.length;
+        el.setAttribute("role", "option");
+        el.setAttribute("aria-selected", picked);
+        const label = entry.label ?? entry.family;
+        el.querySelector(".font-name").textContent = label;
+        const option = { el, entry, text: `${label} ${entry.note ?? ""}`.toLowerCase(), picked };
+        options.push(option);
+        group?.options.push(option);
+        list.append(el);
+        observer.observe(el);
+      }
+    }
+    list.append(empty);
+    menu.append(search, list);
+    document.body.append(menu);
+    fontButton.setAttribute("aria-expanded", "true");
+
+    let active = -1;
+    const highlight = (i, scroll = false) => {
+      options[active]?.el.classList.remove("on");
+      active = i;
+      const el = options[i]?.el;
+      if (!el) return input.removeAttribute("aria-activedescendant");
+      el.classList.add("on");
+      input.setAttribute("aria-activedescendant", el.id);
+      if (scroll) el.scrollIntoView({ block: "nearest" });
+    };
+    const shown = () => options.flatMap((option, i) => (option.el.hidden ? [] : [i]));
+    const filter = () => {
+      const query = input.value.trim().toLowerCase();
+      for (const option of options) option.el.hidden = !!query && !option.text.includes(query);
+      for (const group of groups) group.el.hidden = group.options.every((option) => option.el.hidden);
+      const visible = shown();
+      empty.hidden = visible.length > 0;
+      list.scrollTop = 0;
+      highlight(visible.includes(active) && !query ? active : visible[0] ?? -1);
+    };
+    const choose = (entry) => {
+      closeFontMenu();
+      if (entry.family === settings.interfaceFont && (!entry.family || entry.source === settings.interfaceFontSource)) return;
+      save(undefined, { interfaceFont: entry.family, interfaceFontSource: entry.source }, fontButton);
+    };
+
+    // Beside the button, below it if there's room, with the list as tall
+    // as the window allows
+    const box = fontButton.getBoundingClientRect();
+    const below = innerHeight - box.bottom - 12;
+    const above = box.top - 12;
+    list.style.maxHeight = `${Math.max(120, Math.min(320, Math.max(below, above) - search.offsetHeight - 22))}px`;
+    menu.style.left = `${Math.min(Math.max(8, box.right - menu.offsetWidth), innerWidth - menu.offsetWidth - 8)}px`;
+    menu.style.top = `${below >= menu.offsetHeight || below >= above ? box.bottom + 4 : box.top - 4 - menu.offsetHeight}px`;
+    // On the font in use
+    const current = Math.max(0, options.findIndex((option) => option.picked));
+    highlight(current);
+    list.scrollTop = options[current].el.offsetTop - (list.clientHeight - options[current].el.offsetHeight) / 2;
+
+    input.addEventListener("input", filter);
+    input.addEventListener("keydown", (e) => {
+      // Keys the menu takes go no further: Esc would close the window too
+      if (e.key !== "Tab") e.stopPropagation();
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        const visible = shown();
+        if (!visible.length) return;
+        const at = visible.indexOf(active);
+        const step = e.key === "ArrowDown" ? 1 : -1;
+        highlight(visible[at < 0 ? 0 : (at + step + visible.length) % visible.length], true);
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        if (options[active]) choose(options[active].entry);
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        if (input.value) {
+          input.value = "";
+          filter();
+        } else closeFontMenu();
+      } else if (e.key === "Tab") closeFontMenu(false);
+    });
+    list.addEventListener("pointermove", (e) => {
+      const el = e.target.closest('[role="option"]');
+      if (el && Number(el.dataset.index) !== active) highlight(Number(el.dataset.index));
+    });
+    list.addEventListener("click", (e) => {
+      const el = e.target.closest('[role="option"]');
+      if (el) choose(options[el.dataset.index].entry);
+    });
+    const outside = (e) => !menu.contains(e.target) && !fontButton.contains(e.target) && closeFontMenu(false);
+    // The page scrolling or the window resizing, not the list scrolling
+    const quiet = (e) => !(e.target instanceof Node && menu.contains(e.target)) && closeFontMenu(false);
+    // Focus stays in the search, which takes the keys
+    menu.addEventListener("mousedown", (e) => e.target !== input && e.preventDefault());
+    closeFontMenu = (focus = true) => {
+      if (fontMenu !== menu) return;
+      fontMenu = null;
+      observer.disconnect();
+      menu.remove();
+      fontButton.setAttribute("aria-expanded", "false");
+      removeEventListener("pointerdown", outside, true);
+      removeEventListener("scroll", quiet, true);
+      removeEventListener("resize", quiet);
+      if (focus) fontButton.focus();
+    };
+    addEventListener("pointerdown", outside, true);
+    addEventListener("scroll", quiet, true);
+    addEventListener("resize", quiet);
+    input.focus();
+  }
+  fontButton.addEventListener("click", () => (fontMenu ? closeFontMenu() : openFontMenu()));
+  fontButton.addEventListener("keydown", (e) => {
+    if ((e.key === "ArrowDown" || e.key === "ArrowUp") && !fontMenu) {
+      e.preventDefault();
+      openFontMenu();
+    }
+  });
 
   // App icons (dist/app-icons.js, src-tauri/src/app_icon.rs). Windows
   // icons fill their square, so they're shown and set without the macOS
@@ -1837,6 +2068,7 @@
 
   function show() {
     showAppearance();
+    showFont();
     showAppIcon();
     const sleeping = settings.sleepTabsAfterMinutes > 0;
     const limited = settings.maxHiddenTabsLoaded != null;
