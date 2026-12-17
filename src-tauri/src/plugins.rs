@@ -975,7 +975,8 @@ const PAGE_JS: &str = r##"(() => {
     runner: "runExtensionMenuAction: Expected PluginsMenuArgs",
     shortcuts: "[CustomKeyboardShortcuts] no menu action found",
     setup: "is disabled in release builds",
-    manifestMenu: 'type:"submenu",subtype:"manifest"',
+    // Not Figma's whole plugins menu, which builds the same submenus inline
+    manifestMenu: 'return{type:"submenu",subtype:"manifest",name:',
     unsave: '"UNSAVE_EXTENSION"',
     options: '"EXTENSION_OPTIONS_DROPDOWN"',
     saves: '"manifest schema parse error"',
