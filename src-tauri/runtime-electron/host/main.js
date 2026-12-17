@@ -592,7 +592,8 @@ function finishDownload(rid) {
   }
   // What's left of it, once copied to another drive or not saved, which doesn't change the result
   try {
-    fs.rmSync(temporary, { force: true })
+    // Unless it was saved where it already was
+    if (!success || path.resolve(temporary) !== path.resolve(answer.path)) fs.rmSync(temporary, { force: true })
   } catch (error) {
     console.error('tauri-runtime-electron: failed to remove the download', error)
   }
