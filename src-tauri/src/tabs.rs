@@ -875,6 +875,7 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
         .initialization_script(crate::toolbar::page_js())
         .initialization_script(crate::adjustments::page_js())
         .initialization_script(crate::ai_actions::page_js())
+        .initialization_script(crate::three_d::page_js())
         .initialization_script(crate::copy_code::page_js())
         .initialization_script(crate::lasso::page_js())
         .initialization_script(crate::effects::page_js(id))
@@ -911,10 +912,14 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
     crate::wkwebview::set_background(&webview, background);
     webview.set_zoom(scale(app))?;
     #[cfg(target_os = "macos")]
-    crate::wkwebview::pass_undo_to_pages(&webview);
+    {
+        crate::wkwebview::pass_undo_to_pages(&webview);
+        crate::wkwebview::remember_drops(&webview, id);
+    }
     #[cfg(windows)]
     {
         crate::webview2::drop_request_filters(&webview);
+        crate::three_d::listen(&webview);
         crate::webview2::add_tab_shortcuts(&webview);
         crate::webview2::allow_downloads(&webview);
     }
@@ -972,6 +977,11 @@ fn on_navigation(app: &AppHandle, id: u32, url: &Url) -> bool {
     }
     if url.host_str() == Some(crate::adjustments::SIGNAL_HOST) {
         crate::adjustments::on_signal(app, id, url);
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    if url.host_str() == Some(crate::three_d::SIGNAL_HOST) {
+        crate::three_d::on_signal(app, id, url);
         return false;
     }
     if url.host_str() == Some(crate::mcp_bridge::SIGNAL_HOST) {
@@ -1219,6 +1229,10 @@ pub fn select(app: &AppHandle, id: u32) -> tauri::Result<()> {
             let app = app.clone();
             crate::wkwebview::resume(&webview, move || {
                 with_tab(&app, id, |tab| tab.suspended = false);
+                // Settings changed while it was suspended weren't sent to it
+                if let Some(webview) = app.get_webview(&label(id)) {
+                    crate::three_d::sync(&webview);
+                }
             });
         }
     }
