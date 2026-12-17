@@ -576,20 +576,26 @@ function finishDownload(rid) {
         fs.renameSync(temporary, answer.path)
       } catch (error) {
         if (error.code !== 'EXDEV') throw error
-        fs.copyFileSync(temporary, answer.path)
-        fs.rmSync(temporary, { force: true })
+        // Copied beside it first, so a copy that fails leaves a file already there as it was
+        const beside = `${answer.path}.${rid}.part`
+        try {
+          fs.copyFileSync(temporary, beside)
+          fs.renameSync(beside, answer.path)
+        } catch (error) {
+          try { fs.rmSync(beside, { force: true }) } catch {}
+          throw error
+        }
       }
     } catch (error) {
       console.error('tauri-runtime-electron: failed to save the download', error)
       success = false
     }
   }
-  if (!success) {
-    try {
-      fs.rmSync(temporary, { force: true })
-    } catch (error) {
-      console.error('tauri-runtime-electron: failed to remove the download', error)
-    }
+  // What's left of it, once copied to another drive or not saved, which doesn't change the result
+  try {
+    fs.rmSync(temporary, { force: true })
+  } catch (error) {
+    console.error('tauri-runtime-electron: failed to remove the download', error)
   }
   // The app's handler hears of downloads it allowed
   if (answer.allow) send({ op: 'download-done', id, url, path: answer.path, success })
