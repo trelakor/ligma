@@ -553,7 +553,8 @@ impl<T: UserEvent> WindowDispatch<T> for ElectronWindowDispatcher<T> {
   }
 
   fn theme(&self) -> Result<Theme> {
-    Ok(self.record(|record| record.theme)?.unwrap_or(Theme::Light))
+    // Pages follow Chromium's one theme, so a window without a theme of its own has that
+    Ok(self.record(|record| record.theme)?.unwrap_or_else(|| self.context.theme()))
   }
 
   fn center(&self) -> Result<()> {

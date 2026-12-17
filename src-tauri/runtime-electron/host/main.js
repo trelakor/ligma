@@ -1144,7 +1144,10 @@ app.whenReady().then(() => {
   for (const name of ['display-added', 'display-removed', 'display-metrics-changed']) {
     screen.on(name, () => send({ op: 'displays', displays: displays() }))
   }
-  send({ op: 'ready', displays: displays(), version: process.versions.chrome })
+  // Whether pages are dark, the app's theme or the desktop's, for the windows' `theme`. On
+  // Linux the desktop's comes from its settings portal after startup, as an update
+  nativeTheme.on('updated', () => send({ op: 'dark', dark: nativeTheme.shouldUseDarkColors }))
+  send({ op: 'ready', displays: displays(), version: process.versions.chrome, dark: nativeTheme.shouldUseDarkColors })
   channel.resume()
 })
 channel.pause()

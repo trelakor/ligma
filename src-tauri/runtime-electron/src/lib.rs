@@ -8,7 +8,7 @@ use std::{
   path::PathBuf,
   sync::{
     Arc, Mutex,
-    atomic::{AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
     mpsc::{self, Receiver, Sender},
   },
   thread::ThreadId,
@@ -246,6 +246,9 @@ pub(crate) struct Shared<T: UserEvent> {
   pub displays: Mutex<Vec<Display>>,
   /// The pointer's buttons down, as Electron tells as they change
   pub buttons: AtomicU32,
+  /// Whether pages are dark, as Electron tells as it changes: the app's theme, or the desktop's
+  /// when the app follows it
+  pub dark: AtomicBool,
   pub version: String,
 }
 
@@ -312,6 +315,11 @@ impl<T: UserEvent> Context<T> {
   pub fn monitor_from_point(&self, x: f64, y: f64) -> Option<Monitor> {
     let displays = self.displays.lock().unwrap();
     displays.iter().find(|display| display.contains(x / display.scale, y / display.scale)).map(Display::monitor)
+  }
+
+  /// The theme pages have, the app's or, when it follows the desktop, the desktop's
+  pub fn theme(&self) -> Theme {
+    if self.dark.load(Ordering::Relaxed) { Theme::Dark } else { Theme::Light }
   }
 
   /// Chromium has one theme for all pages, which `prefers-color-scheme` follows
@@ -554,6 +562,7 @@ impl<T: UserEvent> ElectronRuntime<T> {
       webviews: Mutex::new(HashMap::new()),
       displays: Mutex::new(Vec::new()),
       buttons: AtomicU32::new(0),
+      dark: AtomicBool::new(ready["dark"].as_bool().unwrap_or(false)),
       version: ready["version"].as_str().unwrap_or_default().to_owned(),
     }));
     context.set_displays(&ready["displays"]);
@@ -653,6 +662,16 @@ impl<T: UserEvent> ElectronRuntime<T> {
       }
       "displays" => context.set_displays(&message["displays"]),
       "buttons" => context.buttons.store(message["buttons"].as_u64().unwrap_or(0) as u32, Ordering::Relaxed),
+      "dark" => {
+        let dark = message["dark"].as_bool().unwrap_or(false);
+        if context.dark.swap(dark, Ordering::Relaxed) != dark {
+          let theme = context.theme();
+          let labels: Vec<String> = context.windows.lock().unwrap().values().map(|record| record.label.clone()).collect();
+          for label in labels {
+            callback(RunEvent::WindowEvent { label, event: WindowEvent::ThemeChanged(theme) });
+          }
+        }
+      }
       _ => webview::on_host_message(context, &message, body),
     }
     true
