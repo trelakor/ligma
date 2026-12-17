@@ -37,6 +37,10 @@ jobs:
           - platform: ubuntu-22.04
             args: --bundles appimage,deb,rpm
             rust-targets: ""
+          # The same for 64-bit ARM, on GitHub's ARM runner
+          - platform: ubuntu-22.04-arm
+            args: --bundles appimage,deb,rpm
+            rust-targets: ""
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
