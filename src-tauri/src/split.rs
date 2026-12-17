@@ -330,7 +330,7 @@ const GEOMETRY_JS: &str = r#"(() => {
   };
   const SHAPES = [
     '[data-testid="design-toolbelt-wrapper"] [role="toolbar"]',
-    '[data-secondary-toolbelt="true"] [class*="secondary_toolbelt--secondaryToolbeltContainer"]',
+    '[data-secondary-toolbelt="true"] > div',
     // Ligma's own bars in its place, while recoloring or picking objects
     "[data-ligma-recolor] > div",
     '[data-ligma-objects=""] > div',

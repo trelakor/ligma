@@ -61,7 +61,7 @@ const PAGE_JS: &str = r##"(() => {
     if (stored?.rev > state.rev) state = stored;
   } catch {}
 
-  const BADGE = '[class*="paid_status_badge_base--badge"]';
+  const BADGE = '[data-onboarding-key="file_paid_status_badge_onboarding_key"]';
   const fileKey = () => /^\/(?:design|file|board|slides|proto)\/([^/]+)/.exec(location.pathname)?.[1];
   const free = () => {
     const file = window.INITIAL_OPTIONS?.editing_file;
@@ -2563,7 +2563,7 @@ const PAGE_JS: &str = r##"(() => {
 
   // The image bar's Crop, by its icon. Everything else in the bar but
   // Ligma's buttons is an AI action, its divider or the More menu
-  const BAR = '[data-secondary-toolbelt="true"] [class*="secondary_toolbelt--secondaryToolbeltContainer"]';
+  const BAR = '[data-secondary-toolbelt="true"] > div';
   // By the shape of its frame, which Figma has drawn starting from
   // different corners
   const CROP = 'path[d*=".5.5V15h6V9"]';

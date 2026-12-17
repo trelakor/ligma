@@ -342,7 +342,7 @@ const PAGE_JS: &str = r##"(() => {
   // top image fill. Only with the setting for them, `bar`. Not while
   // cropping, when the bar holds Crop's own controls in a group instead.
   // Crop is told by its icon
-  const BAR = '[data-secondary-toolbelt="true"] [class*="secondary_toolbelt--secondaryToolbeltContainer"]';
+  const BAR = '[data-secondary-toolbelt="true"] > div';
   // By the shape of its frame, which Figma has drawn starting from
   // different corners
   const CROP = 'path[d*=".5.5V15h6V9"]';

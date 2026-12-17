@@ -648,6 +648,10 @@ const PAGE_JS: &str = r##"(() => {
     filterLabel: "xb3r6kr xlyipyv x1lliihq",
     check: "base--check--OK8b1",
   };
+  // The Actions panel's list in `root`, which holds its sections of plugins
+  // (saved, suggested, from Community) and, first, Ligma's
+  const actionsList = (root) =>
+    root?.querySelector('[data-testid$="-extensions-section"]')?.parentElement ?? root?.querySelector('[class*="list--list"]') ?? null;
   const harvest = (list) => {
     const row = list.querySelector('div[data-testid="extension-list-item"]');
     const button = row?.querySelector("button");
@@ -672,9 +676,9 @@ const PAGE_JS: &str = r##"(() => {
 
   const STYLE = `
     #ligma-dev-plugins { display: flex; flex-direction: column; }
-    [class*="list--list"]:has(> #ligma-dev-plugins.ligma-only) > :not(#ligma-dev-plugins) { display: none !important; }
-    html.ligma-dev-filter #extensions-filter-dropdown-button [class*="buttonContent"] > div > span:first-child { display: none; }
-    html.ligma-dev-filter #extensions-filter-dropdown-button [class*="buttonContent"] > div::before { content: "Development"; white-space: nowrap; }
+    :has(> #ligma-dev-plugins.ligma-only) > :not(#ligma-dev-plugins) { display: none !important; }
+    html.ligma-dev-filter #extensions-filter-dropdown-button div > span:first-child { display: none; }
+    html.ligma-dev-filter #extensions-filter-dropdown-button div::before { content: "Development"; white-space: nowrap; }
     html.ligma-dev-filter #extensions-filter-dropdown-menu [role="menuitem"][aria-checked="true"]:not([data-ligma-dev]) > svg { visibility: hidden; }
     /* Where Figma's 20px plugin icons go, with their 2px margin */
     .ligma-icon { flex: none; box-sizing: border-box; width: 20px; height: 20px; margin: 2px; color: var(--color-icon-tertiary, var(--color-text-tertiary)); }
@@ -971,11 +975,12 @@ const PAGE_JS: &str = r##"(() => {
     runner: "runExtensionMenuAction: Expected PluginsMenuArgs",
     shortcuts: "[CustomKeyboardShortcuts] no menu action found",
     setup: "is disabled in release builds",
-    manifestMenu: 'type:"submenu",subtype:"manifest"',
+    // Not Figma's whole plugins menu, which builds the same submenus inline
+    manifestMenu: 'return{type:"submenu",subtype:"manifest",name:',
     unsave: '"UNSAVE_EXTENSION"',
     options: '"EXTENSION_OPTIONS_DROPDOWN"',
     saves: '"manifest schema parse error"',
-    livegraph: "[livegraph] userId changed after livegraph client creation",
+    livegraph: "[livegraph] userId changed after",
     views: '"SavedResources",["orgId"]',
   };
   let figmaRequire = null;
@@ -998,21 +1003,23 @@ const PAGE_JS: &str = r##"(() => {
       const source = String(require.m[id]);
       for (const name of missing) {
         if (modules[name] || !source.includes(SIGNS[name])) continue;
+        // What the module calls `alias.name`, imported from another
+        const load = source.match(/^[^(]*\([\w$]+,[\w$]+,([\w$]+)\)/)?.[1];
+        const quote = (name) => name.replace(/\$/g, "\\$");
+        const resolve = (alias, name) => {
+          const module = load && source.match(new RegExp(`[,;\\s]${quote(alias)}=${quote(load)}\\((\\d+)\\)`))?.[1];
+          return module && require(module)[name];
+        };
         // What the module calls `(0,alias.name)(…)` in the part matching
         // `pattern`, with the alias and name captured in pairs
         const imported = (pattern) => {
           const match = source.match(pattern);
-          const load = source.match(/^[^(]*\([\w$]+,[\w$]+,([\w$]+)\)/)?.[1];
-          if (!match || !load) return [];
+          if (!match) return [];
           const values = [];
-          for (let i = 1; i < match.length; i += 2) {
-            const quote = (name) => name.replace(/\$/g, "\\$");
-            const module = source.match(new RegExp(`[,;\\s]${quote(match[i])}=${quote(load)}\\((\\d+)\\)`))?.[1];
-            values.push(module && require(module)[match[i + 1]]);
-          }
+          for (let i = 1; i < match.length; i += 2) values.push(resolve(match[i], match[i + 1]));
           return values;
         };
-        modules[name] = { exports: require(id), imported };
+        modules[name] = { exports: require(id), source, resolve, imported };
       }
     }
     return modules[key] ?? null;
@@ -1029,17 +1036,30 @@ const PAGE_JS: &str = r##"(() => {
     const manifestMenu = figmaModule("manifestMenu");
     if (!store || !runner || !manifestMenu) return null;
     const fns = (module) => Object.values(module.exports).filter((value) => typeof value === "function");
-    // Figma's shortcuts run `run(context(state, editor()), "quick-actions",
-    // action)`, set up with the app in newer builds and in the shortcuts
-    // module in older ones
-    let [context, editor] =
-      figmaModule("setup")?.imported(/\(0,[\w$]+\.[\w$]+\)\(\(0,([\w$]+)\.([\w$]+)\)\([\w$]+\.getState\(\),\(0,([\w$]+)\.([\w$]+)\)\(\)\),"quick-actions",/) ?? [];
+    // The Redux store, whose export Figma no longer names. `window.store`
+    // has no `subscribe`, so it never matches
+    const reduxStore = Object.values(store).find((value) => typeof value?.getState === "function" && typeof value.subscribe === "function");
+    // Figma's shortcuts run `run(context(state, editor(), ...extra),
+    // "quick-actions", action)`, set up with the app in newer builds and in
+    // the shortcuts module in older ones. Newer builds also pass values
+    // read from atoms, `atoms.get(atom)`
+    const setup = figmaModule("setup");
+    const call = setup?.source.match(
+      /\(0,[\w$]+\.[\w$]+\)\(\(0,([\w$]+)\.([\w$]+)\)\([\w$]+\.getState\(\),\(0,([\w$]+)\.([\w$]+)\)\(\)((?:,[\w$]+\.[\w$]+\.get\([\w$]+\.[\w$]+\))*)\),"quick-actions",/,
+    );
+    let context = call && setup.resolve(call[1], call[2]);
+    let editor = call && setup.resolve(call[3], call[4]);
+    const extra = [...(call?.[5] ?? "").matchAll(/([\w$]+)\.([\w$]+)\.get\(([\w$]+)\.([\w$]+)\)/g)].map(([, a, b, c, d]) => [
+      setup.resolve(a, b),
+      setup.resolve(c, d),
+    ]);
     if (!context || !editor) {
       [context, editor] = figmaModule("shortcuts")?.imported(/\(0,([\w$]+)\.([\w$]+)\)\([\w$]+,\(0,([\w$]+)\.([\w$]+)\)\(\)\)/) ?? [];
     }
+    if (!reduxStore || extra.some(([atoms, atom]) => typeof atoms?.get !== "function" || atom == null)) return null;
     const core = {
-      store: () => store.globalReduxStore,
-      context,
+      store: () => reduxStore,
+      context: context && ((state, view) => context(state, view, ...extra.map(([atoms, atom]) => atoms.get(atom)))),
       editor,
       run: fns(runner).find((fn) => functionText(fn).includes("runExtensionMenuAction")),
       menuItem: fns(runner).find((fn) => functionText(fn).includes('case"run-menu-action":return{displayText:')),
@@ -1058,7 +1078,7 @@ const PAGE_JS: &str = r##"(() => {
   // stands in until the view loads
   let saves = {};
   const watchSaves = (core) => {
-    const [holder] = figmaModule("livegraph")?.imported(/let [\w$]+=([\w$]+)\.([\w$]+)\.get\(\);if\([\w$]+\)\{if\([\w$]+===[\w$]+\.userId/) ?? [];
+    const [holder] = figmaModule("livegraph")?.imported(/let [\w$]+=([\w$]+)\.([\w$]+)\.get\(\);if\([\w$]+\)\{[^]{0,400}?===[\w$]+\.userId/) ?? [];
     const views = figmaModule("views")?.exports;
     const client = holder?.get?.();
     const view = views && Object.values(views).find((value) => value?._name === "SavedResources");
@@ -1177,7 +1197,7 @@ const PAGE_JS: &str = r##"(() => {
   };
   const panelRoot = (tab) => {
     let root = tab;
-    while (root && !(root.querySelector("input") && root.querySelector('[class*="list--list"]'))) root = root.parentElement;
+    while (root && !(root.querySelector("input") && actionsList(root))) root = root.parentElement;
     return root;
   };
   // View details: Figma's details view lives in the Actions panel, so this
@@ -1507,8 +1527,8 @@ const PAGE_JS: &str = r##"(() => {
       return;
     }
     let root = tab;
-    while (root && !(root.querySelector("input") && root.querySelector('[class*="list--list"]'))) root = root.parentElement;
-    const list = root?.querySelector('[class*="list--list"]');
+    while (root && !(root.querySelector("input") && actionsList(root))) root = root.parentElement;
+    const list = actionsList(root);
     if (!list) return;
     const query = (root.querySelector("input")?.value ?? "").trim().toLowerCase();
     const types = editorTypes();
