@@ -45,9 +45,10 @@ pub const PAGE_JS: &str = r##"(() => {
       const source = Function.prototype.toString.call(require.m[id]);
       try {
         if (!found.store && source.includes(SIGNS.store)) {
-          // Whose export Figma no longer names
-          const store = Object.values(require(id)).find((value) => value !== window.store && typeof value?.getState === "function");
-          if (store?.getState && store.subscribe) watchStore((found.store = store));
+          // Whose export Figma no longer names. `window.store` has no
+          // `subscribe`, so it never matches
+          const store = Object.values(require(id)).find((value) => typeof value?.getState === "function" && typeof value.subscribe === "function");
+          if (store) watchStore((found.store = store));
         } else if (!found.follow && source.includes(SIGNS.follow) && source.includes(".observeUser(")) {
           const exports = require(id);
           found.follow = Object.keys(exports)

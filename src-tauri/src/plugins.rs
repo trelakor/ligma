@@ -1036,10 +1036,9 @@ const PAGE_JS: &str = r##"(() => {
     const manifestMenu = figmaModule("manifestMenu");
     if (!store || !runner || !manifestMenu) return null;
     const fns = (module) => Object.values(module.exports).filter((value) => typeof value === "function");
-    // The Redux store, whose export Figma no longer names
-    const reduxStore = Object.values(store).find(
-      (value) => value !== window.store && typeof value?.getState === "function" && typeof value.subscribe === "function",
-    );
+    // The Redux store, whose export Figma no longer names. `window.store`
+    // has no `subscribe`, so it never matches
+    const reduxStore = Object.values(store).find((value) => typeof value?.getState === "function" && typeof value.subscribe === "function");
     // Figma's shortcuts run `run(context(state, editor(), ...extra),
     // "quick-actions", action)`, set up with the app in newer builds and in
     // the shortcuts module in older ones. Newer builds also pass values
