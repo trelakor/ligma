@@ -3,8 +3,9 @@ import ctypes, ctypes.wintypes as W, subprocess
 u = ctypes.windll.user32
 ctypes.windll.shcore.SetProcessDpiAwareness(2)
 
-def pids(name="ligma.exe"):
-    out = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {name}", "/FO", "CSV", "/NH"], capture_output=True, text=True).stdout
+def pids():
+    # ligma.exe, or another build restart.ps1 started, as ligma-old.exe
+    out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq ligma*", "/FO", "CSV", "/NH"], capture_output=True, text=True).stdout
     return {int(l.split('","')[1]) for l in out.splitlines() if l.startswith('"')}
 
 def main_hwnd():
@@ -20,6 +21,8 @@ def main_hwnd():
             if a > best[1]: best[:] = [h, a]
         return True
     u.EnumWindows(cb, 0)
+    # Never None, which would have the whole screen captured
+    if not best[0]: raise RuntimeError("Ligma's window isn't there")
     return best[0]
 
 def rect(h):

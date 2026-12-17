@@ -24,9 +24,9 @@ if (-not $NoBuild) {
   Pop-Location
   if ($LASTEXITCODE -ne 0) { $out; exit 1 }
 }
-Get-Process ligma -ErrorAction SilentlyContinue | ForEach-Object { $_.CloseMainWindow() | Out-Null }
+Get-Process ligma, ligma-* -ErrorAction SilentlyContinue | ForEach-Object { $_.CloseMainWindow() | Out-Null }
 Start-Sleep 3
-Get-Process ligma -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-Process ligma, ligma-* -ErrorAction SilentlyContinue | Stop-Process -Force
 # The renderer's picked in Settings, which is kept as it was before
 $path = "$env:APPDATA\dev.ligma.client\settings.json"
 Copy-Item $path "$env:TEMP\ligma-settings.last.json" -Force
