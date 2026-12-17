@@ -308,6 +308,8 @@ fn tracing_units() -> bool {
 /// Lines are written on a thread of their own, so tracing doesn't hold up
 /// the thread tracing, and lines from different threads stay whole
 pub(super) fn trace(line: impl FnOnce() -> String) {
+    #[cfg(test)]
+    let line = visual::heard(line());
     if tracing() {
         static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
         static LINES: std::sync::OnceLock<Option<std::sync::mpsc::Sender<String>>> = std::sync::OnceLock::new();

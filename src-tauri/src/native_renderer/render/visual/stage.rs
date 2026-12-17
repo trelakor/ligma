@@ -200,6 +200,8 @@ pub struct Rest {
 
 /// What the renderer had left to do as it last looked
 static BUSY: Mutex<String> = Mutex::new(String::new());
+/// Whether Vello had gone by then, for Skia to draw all of it
+static GONE: AtomicBool = AtomicBool::new(false);
 
 impl Painter {
     pub(in crate::native_renderer::render) fn rested(&mut self, next: Option<Duration>) {
@@ -221,6 +223,7 @@ impl Painter {
         ];
         *BUSY.lock().unwrap() = busy.iter().filter(|(_, is)| *is).map(|(what, _)| *what).chain(next.map(|_| "more to draw later")).collect::<Vec<_>>().join(", ");
         let busy = busy.iter().any(|(_, is)| *is);
+        GONE.store(self.vello.is_none(), Ordering::SeqCst);
         // All of the view drawn and up to date
         let shown = !busy && self.view.as_ref().is_some_and(|view| view.canvas() == self.gpu.size && !cover(&self.layers(false), self.content(), view, self.gpu.size).1);
         let mut rests = std::mem::take(&mut self.rests);
@@ -251,6 +254,8 @@ pub struct Stage {
     /// The last frame the window showed, 0 while it shows nothing
     showing: Arc<AtomicU64>,
     size: (u32, u32),
+    /// Whether Vello draws, or Skia all of it
+    vello: bool,
     seq: u64,
     /// The first frame of the tab shown
     first: u64,
@@ -350,7 +355,7 @@ impl Stage {
         // Figma hashes its noise on the GPU, so it's a little otherwise on
         // each. These are the one's its pictures are from
         let octaves = serde_json::from_str(include_str!("../../../../tests/visual/octaves.json")).unwrap();
-        let stage = Stage { images, send, painter: Some(painter), threads, hub, presented, watched, showing, size, seq: 0, first: 1, last: Value::Null, tab: "visual".into() };
+        let stage = Stage { images, send, painter: Some(painter), threads, hub, presented, watched, showing, size, vello, seq: 0, first: 1, last: Value::Null, tab: "visual".into() };
         stage.tell(Msg::Octaves(octaves));
         stage
     }
@@ -485,18 +490,25 @@ impl Stage {
         let longest = Duration::from_secs(STUCK.load(Ordering::Relaxed) * if super::software() { 8 } else { 1 });
         loop {
             match done.recv_timeout(Duration::from_millis(4)) {
+                // Looks much the same, so it'd pass unnoticed in most
+                Ok(()) if self.vello && GONE.load(Ordering::SeqCst) => self.fail("Skia drew this, as Vello had stopped"),
                 Ok(()) => return,
                 Err(RecvTimeoutError::Disconnected) => panic!("the renderer stopped"),
                 Err(RecvTimeoutError::Timeout) if start.elapsed() > longest => {
                     STUCK.store(3, Ordering::Relaxed);
                     let why = format!("still drawing after {longest:?}, with {} left and without {:?}", BUSY.lock().unwrap(), self.images.missing.lock().unwrap());
-                    let thread = std::thread::current();
-                    super::fail(thread.name().and_then(|name| name.split_once("visual::")).map_or("stuck", |(_, test)| test), &[("shown", &self.shown())], &why);
+                    self.fail(&why);
                 }
                 // Woken to look again
                 Err(RecvTimeoutError::Timeout) => self.tell(Msg::Gpu),
             }
         }
+    }
+
+    /// Fails the test that's running, with what's shown
+    fn fail(&self, why: &str) -> ! {
+        let thread = std::thread::current();
+        super::fail(thread.name().and_then(|name| name.split_once("visual::")).map_or("stuck", |(_, test)| test), &[("shown", &self.shown())], why);
     }
 
     /// What the window shows

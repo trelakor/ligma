@@ -141,7 +141,25 @@ fn check(test: &str, shown: &Picture, what: &str, expected: &Picture, allow: &Al
 }
 
 fn fail(test: &str, pictures: &[(&str, &Picture)], why: &str) -> ! {
-    panic!("{test}: {why}\n  see {}", left(test, pictures, why).display());
+    let trouble = TROUBLE.lock().unwrap().join("\n  ");
+    let why = if trouble.is_empty() { why.to_string() } else { format!("{why}\n  The renderer said:\n  {trouble}") };
+    panic!("{test}: {why}\n  see {}", left(test, pictures, &why).display());
+}
+
+/// What the renderer said went wrong in this test's process, the last of it
+static TROUBLE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Each line of the renderer's trace, traced or not, as it's otherwise only
+/// the log that says why Skia draws what Vello should
+pub(super) fn heard(line: String) -> impl FnOnce() -> String {
+    if ["can't", "didn't start", "error", "stopped", "ran out", "lost"].iter().any(|trouble| line.contains(trouble)) {
+        let mut heard = TROUBLE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if heard.len() >= 12 {
+            heard.remove(0);
+        }
+        heard.push(line.trim().chars().take(400).collect());
+    }
+    move || line
 }
 
 /// Leaves `pictures` to look at
