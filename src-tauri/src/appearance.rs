@@ -20,8 +20,10 @@
 //!
 //! The interface font (`interfaceFont`, see interface_font.rs) comes with
 //! the themes. Figma names Inter in its typography tokens
-//! (`--fpl-v2-body-family`, ...), which the rest of its text takes, and in
-//! a few rules of its own; `PAGE_JS` puts the font before Inter in both
+//! (`--font-family-default`, ...), which the rest of its text takes, in a
+//! few rules of its own and in shadow roots' stylesheets (the comment pins);
+//! `PAGE_JS` puts the font before Inter in all of them. What Figma draws on
+//! the canvas keeps its own fonts
 
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -237,23 +239,95 @@ const PAGE_JS: &str = r##"(() => {
   const fontLink = document.createElement("link");
   fontLink.rel = "stylesheet";
   fontLink.id = "ligma-interface-font-css";
-  const INTER = /^(["']?)Inter( Display| Variable)?\1\s*(,|$)/i;
+  // Figma's interface faces, anywhere in a list of fonts, `var()` fallbacks
+  // included: Inter, and the ones it has for headings and promotions. Its
+  // mono and emoji faces stay
+  const UI_FACE = /(^|[,(]\s*)(["']?)(Inter(?: Display| Variable)?|Figma Sans|Whyte(?:Inktrap)?|Apercu)\2(?=\s*(?:[,)]|$))/gi;
+  const hasFace = (value) => {
+    UI_FACE.lastIndex = 0;
+    return UI_FACE.test(value);
+  };
   // Each `{ wrap, selector, decls }`: the conditions it's in (`@media`, ...)
-  // and `[property, value, important, family]` for each declaration
+  // and `[property, value, important]` for each declaration
   const fontRules = [];
-  const scanFont = (rule, wrap) => {
+  const scanFont = (rule, wrap, into = fontRules) => {
     const decls = [];
     for (const name of rule.style) {
       const token = name.startsWith("--");
       const value = rule.style.getPropertyValue(name).trim();
       const important = token || rule.style.getPropertyPriority(name) === "important";
-      if ((name === "font-family" || (token && name.endsWith("family"))) && INTER.test(value)) decls.push([name, value, important, true]);
-      else if (token && name.endsWith("font-weight") && value === "450") decls.push([name, "400", important, false]);
+      // Figma's tokens for fonts go by many names (`--font-family-default`,
+      // `--text-body-medium-font-family`, `--body-medium-fontFamily`, ...)
+      if ((name === "font-family" || (token && /font|family/i.test(name))) && hasFace(value)) decls.push([name, value, important]);
+      else if (token && /weight/i.test(name) && value === "450") decls.push([name, "400", important]);
     }
-    if (decls.length) fontRules.push({ wrap, selector: rule.selectorText, decls });
+    if (decls.length) into.push({ wrap, selector: rule.selectorText, decls });
     return decls.length > 0;
   };
   const quote = (family) => `"${family.replace(/[\\"]/g, "\\$&").replace(/[\n\r\f]/g, " ")}"`;
+  const fontCss = (rules, name) => {
+    const withFont = (value) => value.replace(UI_FACE, (_, lead, q, face) => `${lead}${name}, ${q}${face}${q}`);
+    return rules.map(({ wrap, selector, decls }) => {
+      const body = decls.map(([property, value, important]) => `${property}: ${withFont(value)}${important ? " !important" : ""};`);
+      return wrap.reduceRight((inner, condition) => `${condition} { ${inner} }`, `${selector} { ${body.join(" ")} }`);
+    });
+  };
+
+  // Shadow roots (the comment pins over the canvas) don't take the page's
+  // stylesheets, so each gets copies of its own sheets' rules, after them
+  const shadowFonts = new WeakMap();
+  const shadowRefs = new Set();
+  const weakRef = typeof WeakRef === "function" ? (root) => new WeakRef(root) : (root) => ({ deref: () => root });
+  const shadowRoots = () => {
+    const roots = [];
+    for (const ref of shadowRefs) {
+      const root = ref.deref();
+      if (root) roots.push(root);
+      else shadowRefs.delete(ref);
+    }
+    return roots;
+  };
+  const renderShadow = (root) => {
+    const shadow = shadowFonts.get(root);
+    const family = current?.font?.family;
+    if (!family || !shadow.rules.length) return shadow.style.remove();
+    const css = fontCss(shadow.rules, quote(family)).join("\n");
+    if (shadow.style.textContent !== css) shadow.style.textContent = css;
+    if (root.lastChild !== shadow.style) root.append(shadow.style);
+  };
+  const scanShadow = (root) => {
+    const shadow = shadowFonts.get(root);
+    shadow.rules = [];
+    const walk = (rules, wrap) => {
+      for (const rule of rules) {
+        if (rule instanceof CSSStyleRule) scanFont(rule, wrap, shadow.rules);
+        else if (rule.cssRules) {
+          const inside = condition(rule);
+          if (inside) walk(rule.cssRules, [...wrap, inside]);
+        }
+      }
+    };
+    for (const sheet of root.styleSheets) {
+      if (sheet.ownerNode === shadow.style) continue;
+      try {
+        walk(sheet.cssRules, []);
+      } catch {}
+    }
+    renderShadow(root);
+  };
+  const attachShadow = Element.prototype.attachShadow;
+  Element.prototype.attachShadow = function (...args) {
+    const root = attachShadow.apply(this, args);
+    const style = document.createElement("style");
+    shadowFonts.set(root, { style, rules: [] });
+    shadowRefs.add(weakRef(root));
+    // Drops the roots gone since
+    shadowRoots();
+    const isSheet = (node) => node !== style && (node.nodeName === "STYLE" || node.nodeName === "LINK");
+    new MutationObserver((records) => records.some((record) => [...record.addedNodes].some(isSheet)) && scanShadow(root)).observe(root, { childList: true });
+    root.addEventListener("load", () => scanShadow(root), true);
+    return root;
+  };
   const placeFont = () => {
     const parent = document.head ?? document.documentElement;
     const font = current?.font;
@@ -266,17 +340,14 @@ const PAGE_JS: &str = r##"(() => {
   };
   const renderFont = () => {
     const family = current?.font?.family;
+    for (const root of shadowRoots()) renderShadow(root);
     if (!family) {
       fontStyle.remove();
       fontLink.remove();
       return;
     }
     const name = quote(family);
-    const rules = fontRules.map(({ wrap, selector, decls }) => {
-      const body = decls.map(([property, value, important, isFamily]) => `${property}: ${isFamily ? `${name}, ${value}` : value}${important ? " !important" : ""};`);
-      return wrap.reduceRight((inner, condition) => `${condition} { ${inner} }`, `${selector} { ${body.join(" ")} }`);
-    });
-    fontStyle.textContent = [`:root { --ligma-font: ${name}; }`, ...rules].join("\n");
+    fontStyle.textContent = [`:root { --ligma-font: ${name}; }`, ...fontCss(fontRules, name)].join("\n");
     if (!current.font.css) fontLink.remove();
     placeFont();
   };
