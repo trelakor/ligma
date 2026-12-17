@@ -584,7 +584,13 @@ function finishDownload(rid) {
       success = false
     }
   }
-  if (!success) fs.rmSync(temporary, { force: true })
+  if (!success) {
+    try {
+      fs.rmSync(temporary, { force: true })
+    } catch (error) {
+      console.error('tauri-runtime-electron: failed to remove the download', error)
+    }
+  }
   // The app's handler hears of downloads it allowed
   if (answer.allow) send({ op: 'download-done', id, url, path: answer.path, success })
 }
