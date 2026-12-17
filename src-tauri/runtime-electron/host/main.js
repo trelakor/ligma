@@ -577,13 +577,12 @@ function finishDownload(rid) {
       } catch (error) {
         if (error.code !== 'EXDEV') throw error
         // Copied beside it first, so a copy that fails leaves a file already there as it was
-        const beside = `${answer.path}.${rid}.part`
+        const beside = fs.mkdtempSync(path.join(path.dirname(answer.path), '.download-'))
         try {
-          fs.copyFileSync(temporary, beside)
-          fs.renameSync(beside, answer.path)
-        } catch (error) {
-          try { fs.rmSync(beside, { force: true }) } catch {}
-          throw error
+          fs.copyFileSync(temporary, path.join(beside, 'file'))
+          fs.renameSync(path.join(beside, 'file'), answer.path)
+        } finally {
+          try { fs.rmSync(beside, { recursive: true, force: true }) } catch {}
         }
       }
     } catch (error) {
