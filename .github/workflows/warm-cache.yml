@@ -34,7 +34,7 @@ jobs:
             args: ""
             rust-targets: ""
           # Built on an older Ubuntu, so the packages run on older glibc
-          - platform: ubuntu-24.04
+          - platform: ubuntu-22.04
             args: --bundles appimage,deb,rpm
             rust-targets: ""
     runs-on: ${{ matrix.platform }}
