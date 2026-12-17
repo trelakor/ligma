@@ -37,7 +37,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager, Webview};
-use tauri_plugin_clipboard_manager::ClipboardExt;
 use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::protocol::CloseFrame;
 use tungstenite::{Message, WebSocket};
@@ -1266,7 +1265,7 @@ pub async fn copy_mcp_config(app: AppHandle, webview: Webview, kind: String) -> 
         "claude" => claude_command(),
         _ => config(),
     };
-    app.clipboard().write_text(text).map_err(|error| error.to_string())
+    crate::clipboard::write(&app, text)
 }
 
 #[cfg(test)]

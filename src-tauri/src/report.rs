@@ -12,7 +12,6 @@ use std::sync::OnceLock;
 use log::LevelFilter;
 use tauri::plugin::TauriPlugin;
 use tauri::{AppHandle, Manager, Runtime, Url};
-use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_log::{RotationStrategy, Target, TargetKind, TimezoneStrategy};
 use tauri_plugin_opener::OpenerExt;
 
@@ -131,7 +130,7 @@ pub fn open(app: &AppHandle, problem: Option<&str>) {
     // Too long for a link: the full report goes on the clipboard, and the
     // link keeps what fits
     if link.as_ref().is_some_and(|link| link.as_str().len() > MAX_URL) {
-        let _ = app.clipboard().write_text(full);
+        let _ = crate::clipboard::write(app, full);
         let note = "<!-- The full report, with more of the log, is on your clipboard. Paste it here in place of what's below -->\n\n";
         let mut first = all;
         loop {

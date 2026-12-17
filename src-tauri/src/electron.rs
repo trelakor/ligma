@@ -73,6 +73,14 @@ fn dispatcher(webview: &Webview) -> Option<ElectronWebviewDispatcher<EventLoopMe
     webview.dispatcher().as_electron().cloned()
 }
 
+/// Puts `text` on the clipboard through Electron's (see clipboard.rs)
+pub fn write_clipboard(app: &AppHandle, text: &str) -> Result<(), String> {
+    use tauri::Manager;
+    let dispatcher = app.webviews().values().find_map(dispatcher).ok_or_else(|| "no window".to_owned())?;
+    dispatcher.write_clipboard(text);
+    Ok(())
+}
+
 /// The tab shortcuts macOS has in its menu bar, as `webview2::add_tab_shortcuts`
 /// adds them on Windows: `Ctrl+T` new tab, `Ctrl+W` close tab (or the
 /// settings window, when that has focus), `Ctrl+Tab` / `Ctrl+Shift+Tab`
