@@ -137,8 +137,9 @@ pub fn restore() {
     let Some(previous) = std::fs::read_to_string(&file).ok().map(|previous| previous.trim().to_owned()) else {
         return;
     };
-    if default_for(FIGMA).as_deref() == Some(ENTRY) && !previous.is_empty() {
-        set_default(&previous, FIGMA);
+    // Kept for the next try if the app can't have it back
+    if default_for(FIGMA).as_deref() == Some(ENTRY) && !previous.is_empty() && !set_default(&previous, FIGMA) {
+        return;
     }
     let _ = std::fs::remove_file(&file);
 }
@@ -201,9 +202,11 @@ fn is_free(mime_type: &str) -> bool {
     !installed
 }
 
-fn set_default(entry: &str, mime_type: &str) {
+fn set_default(entry: &str, mime_type: &str) -> bool {
     let set = Command::new("xdg-mime").args(["default", entry, mime_type]).stderr(Stdio::null()).status();
-    if !set.is_ok_and(|status| status.success()) {
+    let set = set.is_ok_and(|status| status.success());
+    if !set {
         log::warn!("Couldn't make {entry} handle {mime_type}");
     }
+    set
 }
