@@ -1438,7 +1438,7 @@
         </ol>
       </div>
       <div class="os" data-os="linux">
-        <h3>Linux <small>x86_64</small></h3>
+        <h3>Linux <small>x86_64 and ARM64</small></h3>
         <ol>
           <li>Download the <code>.AppImage</code>, make it executable and run it.</li>
           <li>Or install the <code>.deb</code> (Debian, Ubuntu) or <code>.rpm</code> (Fedora, openSUSE) package.</li>
@@ -1492,7 +1492,7 @@
     </details>
     <details class="qa">
       <summary><h3>Does Ligma run on Linux?</h3><span class="chev" aria-hidden="true"><svg><use href="#i-chev-down"/></svg></span></summary>
-      <p>Yes. Ligma runs on Linux on x86_64, as an AppImage or a .deb or .rpm package, and on macOS, Apple silicon and Intel, and Windows. Linux has no system Chromium webview, so there Ligma brings Chromium along.</p>
+      <p>Yes. Ligma runs on Linux on x86_64 and ARM64, as an AppImage or a .deb or .rpm package, and on macOS, Apple silicon and Intel, and Windows. Linux has no system Chromium webview, so there Ligma brings Chromium along.</p>
     </details>
     <details class="qa">
       <summary><h3>How does it update?</h3><span class="chev" aria-hidden="true"><svg><use href="#i-chev-down"/></svg></span></summary>
@@ -2031,10 +2031,12 @@
       const release = await res.json();
       const dmg = release.assets.find((a) => a.name.endsWith(".dmg"));
       const exe = release.assets.find((a) => a.name.endsWith("-setup.exe"));
-      const appImage = release.assets.find((a) => a.name.endsWith(".AppImage"));
-      // Linux builds are x86_64 only
-      const arm = /aarch64|arm/i.test(`${navigator.platform} ${navigator.userAgent}`);
-      const mine = mac ? dmg : win ? exe : linux && !arm ? appImage : null;
+      // The AppImage for this processor. Chrome's user agent always says
+      // x86_64, navigator.platform doesn't. There's none for 32-bit ARM
+      const system = `${navigator.platform} ${navigator.userAgent}`;
+      const suffix = /aarch64|arm64/i.test(system) ? "_aarch64.AppImage" : /arm/i.test(system) ? null : "_amd64.AppImage";
+      const appImage = suffix && release.assets.find((a) => a.name.endsWith(suffix));
+      const mine = mac ? dmg : win ? exe : linux ? appImage : null;
       const other = mac ? exe : win || linux ? dmg : null;
       const mb = (asset) => `${(asset.size / 1e6).toFixed(1)} MB`;
       if (mine) {

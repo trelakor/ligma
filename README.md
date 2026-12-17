@@ -81,7 +81,7 @@ xattr -dr com.apple.quarantine /Applications/Ligma.app
 
 **Windows:** run the `-setup.exe` installer. The first time, it walks you through installing and picking a theme, then opens Ligma. Reinstalls go straight through. If SmartScreen warns, choose More info > Run anyway.
 
-**Linux** (x86_64): make the `.AppImage` executable and run it, or install the `.deb` (Debian, Ubuntu) or `.rpm` (Fedora, openSUSE) package:
+**Linux** (x86_64 and ARM64): make the `.AppImage` executable and run it, or install the `.deb` (Debian, Ubuntu) or `.rpm` (Fedora, openSUSE) package. On ARM, the files end in `_aarch64.AppImage`, `_arm64.deb` and `.aarch64.rpm`:
 
 ```sh
 chmod +x Ligma_*_amd64.AppImage && ./Ligma_*_amd64.AppImage
