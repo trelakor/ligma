@@ -52,7 +52,8 @@
         "installerIcon": "icons/icon.ico"
       }
     },
-    "shortDescription": "Lightweight desktop app for Figma"
+    "shortDescription": "Lightweight desktop app for Figma",
+    "homepage": "https://www.useligma.com"
   },
   "plugins": {
     "updater": {

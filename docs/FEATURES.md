@@ -151,7 +151,7 @@ Figma pages have no access to Tauri IPC. Only the local tab bar has permissions 
 
 ## Linux
 
-Ligma runs on Linux on x86_64, from an AppImage or a .deb or .rpm package, in Chromium, through Electron. Linux has no system Chromium webview, as Windows has WebView2, so Ligma brings its own (see `engine` in `src-tauri/src/main.rs` and `src-tauri/src/electron.rs`). Ligma's Rust drives Electron's windows and pages as a Tauri runtime of its own (`src-tauri/runtime-electron/`).
+Ligma runs on Linux on x86_64, from an AppImage or a .deb, .rpm or pacman package, in Chromium, through Electron. Linux has no system Chromium webview, as Windows has WebView2, so Ligma brings its own (see `engine` in `src-tauri/src/main.rs` and `src-tauri/src/electron.rs`). Ligma's Rust drives Electron's windows and pages as a Tauri runtime of its own (`src-tauri/runtime-electron/`).
 
 - **Wayland:** Ligma runs natively on Wayland, and on X11.
 - **The window** has no frame of its own, as on Windows. Its tab bar moves it, its edges resize it and a double-click on the tab bar maximizes it, all through the desktop, so it snaps and tiles like any other window.
@@ -160,4 +160,4 @@ Ligma runs on Linux on x86_64, from an AppImage or a .deb or .rpm package, in Ch
 - **Downloads** ask where to save through your desktop's file chooser (the XDG portal).
 - **Notifications** show through your desktop's notification server, and a click opens the file.
 - **Discord** is found as installed natively, as a Flatpak or Snap, or as Vesktop.
-- **Updates:** the AppImage replaces itself. The .deb and .rpm install the update as a package, which asks for your password.
+- **Updates:** the AppImage replaces itself. The .deb, .rpm and pacman package install the update as a package, which asks for your password. Tauri's updater has no pacman installer, so Ligma runs `pacman -U` itself, through pkexec (`install_pacman` in `src-tauri/src/updater.rs`).

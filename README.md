@@ -6,7 +6,7 @@ A lightweight desktop app for [Figma](https://www.figma.com), with far more to w
 
 <a href="../../releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/download-macos-dark.png"><img src="assets/readme/download-macos-light.png" width="236" height="48" alt="Download for macOS"></picture></a>&nbsp;&nbsp;<a href="../../releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/download-windows-dark.png"><img src="assets/readme/download-windows-light.png" width="252" height="48" alt="Download for Windows"></picture></a>
 
-Also on Linux: [AppImage, .deb and .rpm](../../releases/latest)
+Also on Linux: [AppImage, .deb, .rpm and .pkg.tar.zst](../../releases/latest)
 
 [Website](https://www.useligma.com/) · [Features](docs/FEATURES.md) · [Changelog](CHANGELOG.md) · [Discussions](../../discussions)
 
@@ -81,12 +81,13 @@ xattr -dr com.apple.quarantine /Applications/Ligma.app
 
 **Windows:** run the `-setup.exe` installer. The first time, it walks you through installing and picking a theme, then opens Ligma. Reinstalls go straight through. If SmartScreen warns, choose More info > Run anyway.
 
-**Linux** (x86_64 and ARM64): make the `.AppImage` executable and run it, or install the `.deb` (Debian, Ubuntu) or `.rpm` (Fedora, openSUSE) package. On ARM, the files end in `_aarch64.AppImage`, `_arm64.deb` and `.aarch64.rpm`:
+**Linux** (x86_64 and ARM64): make the `.AppImage` executable and run it, or install the `.deb` (Debian, Ubuntu), `.rpm` (Fedora, openSUSE) or `.pkg.tar.zst` (Arch, Manjaro) package. On ARM, the files end in `_aarch64.AppImage`, `_arm64.deb`, `.aarch64.rpm` and `-aarch64.pkg.tar.zst`:
 
 ```sh
 chmod +x Ligma_*_amd64.AppImage && ./Ligma_*_amd64.AppImage
 sudo apt install ./Ligma_*_amd64.deb
 sudo dnf install ./Ligma-*.x86_64.rpm
+sudo pacman -U ./ligma-bin-*-x86_64.pkg.tar.zst
 ```
 
 To report a problem, use **Report…** in Settings (or **Help > Report a Problem…** on macOS). It opens a GitHub issue filled in with your version, system and log.

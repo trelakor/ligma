@@ -1,5 +1,5 @@
-# Builds Ligma for macOS (universal), Windows and Linux (an AppImage, a .deb
-# and an .rpm, for x86_64 and ARM64) and publishes a GitHub
+# Builds Ligma for macOS (universal), Windows and Linux (an AppImage, a .deb,
+# an .rpm and a pacman package, for x86_64 and ARM64) and publishes a GitHub
 # release named after the version in src-tauri/tauri.conf.json.
 # The release stays a draft until every platform has built, so no one is
 # offered an update without their files. If a build fails, rerunning the
@@ -88,11 +88,11 @@ jobs:
           # Not an older Ubuntu: the ONNX Runtime ort links in needs glibc
           # 2.38 and GCC 13's libstdc++, which Ubuntu 22.04 doesn't have
           - platform: ubuntu-24.04
-            args: --bundles appimage,deb,rpm
+            args: --bundles appimage,deb,rpm,pacman
             rust-targets: ""
           # The same for 64-bit ARM, on GitHub's ARM runner
           - platform: ubuntu-24.04-arm
-            args: --bundles appimage,deb,rpm
+            args: --bundles appimage,deb,rpm,pacman
             rust-targets: ""
     runs-on: ${{ matrix.platform }}
     steps:
@@ -148,10 +148,104 @@ jobs:
           if-no-files-found: error
           overwrite: true
 
+      # Tauri's pacman bundle is a PKGBUILD and an archive of the files it
+      # packages, which tauri-action doesn't upload. The pacman job makes
+      # the package from them
+      - if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pacman-${{ matrix.platform }}
+          path: |
+            src-tauri/target/release/bundle/pacman/PKGBUILD
+            src-tauri/target/release/bundle/pacman/*.install
+            src-tauri/target/release/bundle/pacman/*.tar.gz
+          if-no-files-found: error
+          overwrite: true
+
+  # Makes the .pkg.tar.zst pacman installs from each Linux build's PKGBUILD,
+  # with makepkg in Arch's own image. It has none for ARM, so both are made
+  # here: the files are already built, so makepkg only packages them
+  pacman:
+    needs: [notes, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pacman-*
+          path: pacman
+
+      # makepkg won't run as root, and the packages go back to the runner's
+      # user. CARCH makes the other processor's package, which makepkg only
+      # puts files in, and PKGEXT keeps .pkg.tar.zst whatever Arch defaults to
+      - run: |
+          docker run --rm -v "$PWD/pacman:/pacman" -e OWNER="$(id -u):$(id -g)" archlinux:base-devel bash -euo pipefail -c '
+            useradd -m builder
+            chown -R builder /pacman
+            for dir in /pacman/*/; do
+              arch=$(sed -n "s/^arch=(.\(.*\).)$/\1/p" "$dir/PKGBUILD")
+              (cd "$dir" && sudo -u builder CARCH="$arch" PKGEXT=.pkg.tar.zst makepkg --nodeps --noconfirm)
+            done
+            chown -R "$OWNER" /pacman'
+          ls -l pacman/*/*.pkg.tar.zst
+
+      # Signed like Tauri's own packages, for Ligma to update itself
+      # (updater.rs), under linux-<arch>-pacman in latest.json
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.notes.outputs.release-id }}
+          TAG: ${{ needs.notes.outputs.tag }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
+        run: |
+          cli=$(node -p "require('./package.json').devDependencies['@tauri-apps/cli']")
+          releases="repos/$GITHUB_REPOSITORY/releases"
+          # Rerunning the job replaces what an earlier run uploaded
+          upload() {
+            local name id
+            name=$(basename "$1")
+            for id in $(gh api --paginate "$releases/$RELEASE_ID/assets" --jq ".[] | select(.name == \"$name\") | .id"); do
+              gh api -X DELETE "$releases/assets/$id"
+            done
+            curl -fsS -o /dev/null -X POST \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary @"$1" \
+              "https://uploads.github.com/$releases/$RELEASE_ID/assets?name=$name"
+          }
+          echo '{"platforms": {}}' > latest.json
+          for package in pacman/*/*.pkg.tar.zst; do
+            npx --yes "@tauri-apps/cli@$cli" signer sign "$package"
+            upload "$package"
+            upload "$package.sig"
+            name=$(basename "$package")
+            # ligma-bin-<version>-<pkgrel>-<arch>.pkg.tar.zst
+            arch=${name%.pkg.tar.zst}
+            arch=${arch##*-}
+            jq --arg key "linux-$arch-pacman" \
+              --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$name" \
+              --rawfile signature "$package.sig" \
+              '.platforms[$key] = {signature: $signature, url: $url}' latest.json > latest.json.new
+            mv latest.json.new latest.json
+          done
+          jq . latest.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: latest-pacman
+          path: latest.json
+          if-no-files-found: error
+          overwrite: true
+
   # Runs only once every build has succeeded, so the release (and the update
   # it offers) reaches every platform at once
   publish:
-    needs: [notes, build]
+    needs: [notes, build, pacman]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -166,7 +260,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_ID: ${{ needs.notes.outputs.release-id }}
         run: |
-          jq -s '.[0] + {platforms: (map(.platforms) | add)}' manifests/*/latest.json > latest.json
+          # The pacman job's has only its platforms, so the version and notes
+          # come from a build's
+          jq -s '(map(select(.version)) | .[0]) + {platforms: (map(.platforms) | add)}' manifests/*/latest.json > latest.json
           jq -r '.platforms | keys[]' latest.json
           releases="repos/$GITHUB_REPOSITORY/releases"
           for asset in $(gh api --paginate "$releases/$RELEASE_ID/assets" --jq '.[] | select(.name == "latest.json") | .id'); do
