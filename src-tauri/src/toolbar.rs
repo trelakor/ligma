@@ -161,7 +161,7 @@ const PAGE_JS: &str = r##"(() => {
   };
 
   // Right-clicking the switch asks Ligma for its menu (see `on_signal`):
-  // through `window.open` on Windows, and on macOS as an iframe load,
+  // through `window.open` on Windows and Linux, and on macOS as an iframe load,
   // which WKWebView reports to `on_navigation`
   const SWITCH = `[class*="toolbelt_mode_segmented_control--container"], [data-testid="toolbelt-mode-segmented-control"], ${TOGGLE}`;
   addEventListener(

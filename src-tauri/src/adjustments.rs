@@ -230,7 +230,7 @@ const PAGE_JS: &str = r##"(() => {
   };
 
   // Asks Ligma for the menu (see `on_signal`): through `window.open` on
-  // Windows, and on macOS as an iframe load, which WKWebView reports to
+  // Windows and Linux, and on macOS as an iframe load, which WKWebView reports to
   // `on_navigation`. Copy then reads the fill at `index`
   let menuPaint;
   const openMenu = (at) => {

@@ -14,10 +14,12 @@
     "emoji-data": "node scripts/emoji-data.mjs",
     "prune": "node scripts/prune-worktrees.mjs",
     "test:renderer": "node scripts/test-renderer.mjs",
-    "graphics": "node scripts/graphics.mjs"
+    "graphics": "node scripts/graphics.mjs",
+    "postinstall": "node scripts/install-electron.mjs"
   },
   "devDependencies": {
     "@resvg/resvg-js": "^2.6.2",
-    "@tauri-apps/cli": "^2"
+    "@tauri-apps/cli": "3.0.0-alpha.7",
+    "electron": "45.7.0"
   }
 }

@@ -587,7 +587,7 @@ const RUNNER_JS: &str = r#"(spec, main) => {
 /// from a row on screen when there is one). The Development filter hides
 /// Figma's rows and relabels the filter button with CSS, leaving Figma's
 /// nodes alone. Clicks go to Ligma as `SIGNAL_HOST` links: through
-/// `window.open` (`on_new_window`) on Windows, and on macOS as an iframe
+/// `window.open` (`on_new_window`) on Windows and Linux, and on macOS as an iframe
 /// load, which WKWebView reports to `on_navigation`
 ///
 /// The editor's left rail gets a button under Figma's for each of these

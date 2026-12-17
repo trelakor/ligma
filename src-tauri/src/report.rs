@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 
 use log::LevelFilter;
 use tauri::plugin::TauriPlugin;
-use tauri::{AppHandle, Manager, Url, Wry};
+use tauri::{AppHandle, Manager, Runtime, Url};
 use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_log::{RotationStrategy, Target, TargetKind, TimezoneStrategy};
 use tauri_plugin_opener::OpenerExt;
@@ -28,7 +28,7 @@ const MAX_URL: usize = 2000;
 /// Where a panic is remembered, set once the app's folders are known
 static CRASH_PATH: OnceLock<PathBuf> = OnceLock::new();
 
-pub fn log_plugin() -> TauriPlugin<Wry> {
+pub fn log_plugin<R: Runtime>() -> TauriPlugin<R> {
     let mut builder = tauri_plugin_log::Builder::new()
         .clear_targets()
         .target(Target::new(TargetKind::LogDir { file_name: Some(LOG_NAME.into()) }))
@@ -198,8 +198,16 @@ fn system() -> String {
             .unwrap_or_default();
         format!("macOS {version} {arch}")
     }
+    // The distribution's name and version, like "Fedora Linux 44 (KDE
+    // Plasma Desktop Edition)", from os-release
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        format!("{} {arch}", std::env::consts::OS)
+        let release = std::fs::read_to_string("/etc/os-release").or_else(|_| std::fs::read_to_string("/usr/lib/os-release"));
+        let name = release.ok().and_then(|release| {
+            let line = release.lines().find(|line| line.starts_with("PRETTY_NAME="))?;
+            Some(line["PRETTY_NAME=".len()..].trim_matches('"').to_owned())
+        });
+        let session = std::env::var("XDG_SESSION_TYPE").map(|session| format!(", {session}")).unwrap_or_default();
+        format!("{}{session} {arch}", name.unwrap_or_else(|| "Linux".to_owned()))
     }
 }

@@ -34,6 +34,9 @@ use windows_core::{w, Interface};
 pub fn add_tab_shortcuts(webview: &Webview) {
     let app = webview.app_handle().clone();
     let _ = webview.with_webview(move |platform| unsafe {
+        let Some(platform) = platform.downcast_ref::<tauri_runtime_wry::Webview>() else {
+            return;
+        };
         let handler = AcceleratorKeyPressedEventHandler::create(Box::new(move |_, args| {
             let Some(args) = args else { return Ok(()) };
             let mut kind = Default::default();
@@ -81,6 +84,9 @@ pub fn add_tab_shortcuts(webview: &Webview) {
 /// process ended, crashed or killed, which leaves it blank till it does
 pub fn on_process_failed(webview: &Webview, on_gone: impl Fn() + Send + 'static) {
     let _ = webview.with_webview(move |platform| unsafe {
+        let Some(platform) = platform.downcast_ref::<tauri_runtime_wry::Webview>() else {
+            return;
+        };
         let Ok(core) = platform.controller().CoreWebView2() else {
             return;
         };
@@ -123,6 +129,9 @@ pub fn on_process_failed(webview: &Webview, on_gone: impl Fn() + Send + 'static)
 /// error occurred while loading the plugin environment"
 pub fn drop_request_filters(webview: &Webview) {
     let _ = webview.with_webview(|platform| unsafe {
+        let Some(platform) = platform.downcast_ref::<tauri_runtime_wry::Webview>() else {
+            return;
+        };
         let Ok(core) = platform.controller().CoreWebView2().and_then(|core| core.cast::<ICoreWebView2_22>()) else {
             return;
         };
@@ -143,6 +152,9 @@ pub fn drop_request_filters(webview: &Webview) {
 /// For a tab opened before the native renderer was turned on
 pub fn hook_and_reload(webview: &Webview, script: &'static str) {
     let _ = webview.with_webview(move |platform| unsafe {
+        let Some(platform) = platform.downcast_ref::<tauri_runtime_wry::Webview>() else {
+            return;
+        };
         use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2Controller2, COREWEBVIEW2_COLOR};
         if let Ok(controller) = platform.controller().cast::<ICoreWebView2Controller2>() {
             let _ = controller.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR { A: 0, R: 0, G: 0, B: 0 });
@@ -167,6 +179,9 @@ pub fn hook_and_reload(webview: &Webview, script: &'static str) {
 /// ask where to save (see downloads.rs)
 pub fn allow_downloads(webview: &Webview) {
     let _ = webview.with_webview(|platform| unsafe {
+        let Some(platform) = platform.downcast_ref::<tauri_runtime_wry::Webview>() else {
+            return;
+        };
         let Ok(core) = platform.controller().CoreWebView2() else {
             return;
         };
@@ -196,6 +211,9 @@ pub fn on_hidden(webview: &Webview) {
 /// without it the page's popups and input go where the window was
 pub fn on_moved(webview: &Webview) {
     let _ = webview.with_webview(|platform| unsafe {
+        let Some(platform) = platform.downcast_ref::<tauri_runtime_wry::Webview>() else {
+            return;
+        };
         let _ = platform.controller().NotifyParentWindowPositionChanged();
     });
 }
@@ -222,6 +240,9 @@ pub fn clip(webview: &Webview, region: Option<crate::split::Region>) {
         let _ = DeleteObject(part.into());
     }
     let _ = webview.with_webview(move |platform| unsafe {
+        let Some(platform) = platform.downcast_ref::<tauri_runtime_wry::Webview>() else {
+            return;
+        };
         let mut hwnd = HWND::default();
         if platform.controller().ParentWindow(&mut hwnd).is_err() {
             return;
@@ -250,6 +271,9 @@ pub fn left_button_down() -> bool {
 pub fn on_shown(webview: &Webview) {
     set_memory_target(webview, false);
     let _ = webview.with_webview(|platform| unsafe {
+        let Some(platform) = platform.downcast_ref::<tauri_runtime_wry::Webview>() else {
+            return;
+        };
         if let Ok(core) = platform.controller().CoreWebView2().and_then(|core| core.cast::<ICoreWebView2_3>()) {
             let _ = core.Resume();
         }
@@ -263,6 +287,9 @@ fn set_memory_target(webview: &Webview, low: bool) {
         COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
     };
     let _ = webview.with_webview(move |platform| unsafe {
+        let Some(platform) = platform.downcast_ref::<tauri_runtime_wry::Webview>() else {
+            return;
+        };
         if let Ok(core) = platform.controller().CoreWebView2().and_then(|core| core.cast::<ICoreWebView2_19>()) {
             let _ = core.SetMemoryUsageTargetLevel(level);
         }
@@ -274,6 +301,9 @@ fn set_memory_target(webview: &Webview, low: bool) {
 /// resumes the page. `done` gets whether it worked, on the main thread
 pub fn try_suspend(webview: &Webview, done: impl FnOnce(bool) + Send + 'static) {
     let _ = webview.with_webview(move |platform| unsafe {
+        let Some(platform) = platform.downcast_ref::<tauri_runtime_wry::Webview>() else {
+            return;
+        };
         let Ok(core) = platform.controller().CoreWebView2().and_then(|core| core.cast::<ICoreWebView2_3>()) else {
             return;
         };
@@ -298,6 +328,9 @@ pub fn intercept(
     added: impl FnOnce(bool) + Send + 'static,
 ) {
     let result = webview.with_webview(move |platform| unsafe {
+        let Some(platform) = platform.downcast_ref::<tauri_runtime_wry::Webview>() else {
+            return added(false);
+        };
         let Ok(core) = platform.controller().CoreWebView2() else {
             return added(false);
         };
@@ -371,6 +404,9 @@ pub fn share(webview: &Webview, len: usize, data: &'static str, done: impl FnOnc
     static KEPT: std::sync::Mutex<Vec<(String, Shared, Kept)>> = std::sync::Mutex::new(Vec::new());
     let label = webview.label().to_string();
     let result = webview.with_webview(move |platform| unsafe {
+        let Some(platform) = platform.downcast_ref::<tauri_runtime_wry::Webview>() else {
+            return done(None);
+        };
         let run = || -> windows_core::Result<Shared> {
             let core = platform.controller().CoreWebView2()?.cast::<ICoreWebView2_17>()?;
             let mut kept = KEPT.lock().unwrap();
@@ -401,6 +437,9 @@ pub fn share(webview: &Webview, len: usize, data: &'static str, done: impl FnOnc
 /// called if the image can't be had
 pub fn capture(webview: &Webview, done: impl FnOnce(String) + Send + 'static) {
     let _ = webview.with_webview(move |platform| unsafe {
+        let Some(platform) = platform.downcast_ref::<tauri_runtime_wry::Webview>() else {
+            return;
+        };
         let Ok(core) = platform.controller().CoreWebView2() else {
             return;
         };

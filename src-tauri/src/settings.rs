@@ -85,6 +85,9 @@ pub struct Settings {
     pub discord_join_requests: bool,
     /// Reopen the last session's tabs on launch, asleep until selected
     pub restore_tabs: bool,
+    /// Linux: the window manager's title bar above the tab bar, with the
+    /// window controls, rather than the tab bar's own
+    pub system_title_bar: bool,
     /// Show a tab's last image and name under it while it's hovered
     pub tab_previews: bool,
     /// Split a window between two file tabs, from a tab's menu or by
@@ -225,6 +228,7 @@ impl Default for Settings {
             discord_invites: false,
             discord_join_requests: true,
             restore_tabs: false,
+            system_title_bar: false,
             tab_previews: true,
             split_view: true,
             uniform_split: true,
@@ -367,9 +371,15 @@ pub fn open_window_at(app: &AppHandle, section: Option<&str>) -> tauri::Result<(
     {
         builder = builder.decorations(false);
     }
+    #[cfg(target_os = "linux")]
+    {
+        crate::electron::add_tab_shortcuts(builder.runtime_specific_attributes_mut(), app);
+        // GTK draws the frame: the desktop's shadow and rounded corners
+        builder = builder.shadow(true);
+    }
     let window = builder.build()?;
     // The app icon picked in settings, on the taskbar (see app_icon.rs)
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     crate::app_icon::apply_to(&window);
     // The size it was built with, and no accent-colored border
     #[cfg(windows)]
@@ -418,12 +428,14 @@ pub fn apply_scale(app: &AppHandle, scale: f64) {
         return;
     };
     let _ = window.set_zoom(scale);
-    let (Ok(position), Ok(old), Ok(factor)) = (window.outer_position(), window.outer_size(), window.scale_factor())
-    else {
-        return;
-    };
+    let placed = (window.outer_position(), window.outer_size(), window.scale_factor());
     let size = window_size(app);
     let _ = window.set_size(size);
+    // Where it is isn't known on Wayland, where the desktop keeps a window
+    // it resizes in place
+    let (Ok(position), Ok(old), Ok(factor)) = placed else {
+        return;
+    };
     let new = size.to_physical::<f64>(factor);
     let x = position.x as f64 + (old.width as f64 - new.width) / 2.0;
     let y = position.y as f64 + (old.height as f64 - new.height) / 2.0;
@@ -436,12 +448,15 @@ fn background(theme: &serde_json::Value) -> Option<tauri::window::Color> {
 }
 
 /// Theme color `key` (see `THEME_JS` in tabs.rs) as a window color, if
-/// it's `#rrggbb`
+/// it's `#rrggbb` or `#rgb`
 pub fn theme_color(theme: &serde_json::Value, key: &str) -> Option<tauri::window::Color> {
     let hex = theme.get(key)?.as_str()?.strip_prefix('#')?;
-    if hex.len() != 6 {
-        return None;
-    }
+    // Figma writes some as `#rgb`
+    let hex = match hex.len() {
+        3 => hex.chars().flat_map(|digit| [digit, digit]).collect(),
+        6 => hex.to_owned(),
+        _ => return None,
+    };
     let channel = |i: usize| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok();
     Some(tauri::window::Color(channel(0)?, channel(2)?, channel(4)?, 255))
 }

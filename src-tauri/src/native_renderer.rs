@@ -28,6 +28,8 @@
 //! loaded and writes the results to Ligma's log folder.
 //! `LIGMA_NATIVE_RENDERER=1` turns it on whatever the setting
 
+#![cfg_attr(not(windows), allow(dead_code))]
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 

@@ -113,6 +113,9 @@ pub fn listen(webview: &tauri::Webview) {
 
     let handle = webview.clone();
     let _ = webview.with_webview(move |platform| unsafe {
+        let Some(platform) = platform.downcast_ref::<tauri_runtime_wry::Webview>() else {
+            return;
+        };
         let Ok(core) = platform.controller().CoreWebView2() else {
             return;
         };

@@ -6219,8 +6219,8 @@ function applyTheme() {
 darkQuery.addEventListener("change", applyTheme);
 
 // Asks Ligma for something it does itself (new_home.rs): through
-// window.open on Windows, and on macOS as an iframe load, which WKWebView
-// reports to on_navigation
+// window.open on Windows and Linux, and on macOS as an iframe load, which
+// WKWebView reports to on_navigation
 function signal(action, params = {}) {
   const url = `https://home.ligma.invalid/${action}?${new URLSearchParams(params)}`;
   if (!MAC) return void window.open(url, "_blank");
@@ -6454,7 +6454,7 @@ const SAMPLE_ACCOUNT = () => ({
   oauth_tokens: [{ client_id: "c1", name: "Figma for Chrome", website: "https://www.figma.com", granted_at: new Date(Date.now() - 29 * DAY).toISOString() }],
 });
 const SAMPLE_SESSIONS = () => [
-  { id: "s1", is_current: true, os: MAC ? "macOS" : "Windows", browser: "Ligma", type: "App", last_city: "Cambridge", last_country: "United Kingdom", last_ip: "92.22.30.62", last_accessed: new Date().toISOString(), created_at: new Date(Date.now() - 20 * DAY).toISOString() },
+  { id: "s1", is_current: true, os: MAC ? "macOS" : /Linux/.test(navigator.userAgent) ? "Linux" : "Windows", browser: "Ligma", type: "App", last_city: "Cambridge", last_country: "United Kingdom", last_ip: "92.22.30.62", last_accessed: new Date().toISOString(), created_at: new Date(Date.now() - 20 * DAY).toISOString() },
   { id: "s2", os: "macOS", browser: "Figma Desktop", type: "App", last_city: "Cambridge", last_country: "United Kingdom", last_ip: "92.22.30.62", last_accessed: new Date(Date.now() - 2 * HOUR).toISOString(), created_at: new Date(Date.now() - 180 * DAY).toISOString() },
   { id: "s3", os: null, browser: "Figma Mobile", type: "App", last_city: "London", last_country: "United Kingdom", last_ip: "78.149.68.91", last_accessed: new Date(Date.now() - 31 * DAY).toISOString(), created_at: new Date(Date.now() - 40 * DAY).toISOString() },
 ];

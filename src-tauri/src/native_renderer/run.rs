@@ -840,7 +840,10 @@ fn open(app: &AppHandle) -> Result<(), String> {
         let scale = window.scale_factor().unwrap_or(1.0);
         let size = window.inner_size().map_err(|error| error.to_string())?;
         window
-            .add_child(overlay, LogicalPosition::new(0.0, 0.0), LogicalSize::new(size.width as f64 / scale, BAR))
+            .add_child(overlay.bounds(tauri::Rect {
+                position: LogicalPosition::new(0.0, 0.0).into(),
+                size: LogicalSize::new(size.width as f64 / scale, BAR).into(),
+            }))
             .map_err(|error| error.to_string())?;
         Some(window)
     } else {
