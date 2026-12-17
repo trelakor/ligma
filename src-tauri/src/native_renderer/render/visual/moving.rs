@@ -1,0 +1,216 @@
+//! What's shown while the view moves
+
+use std::time::Duration;
+
+use super::picture::Picture;
+use super::stage::Stage;
+use super::{check, fail, near, open, Allow, Look, Open};
+
+fn start(scene: &str) -> Look {
+    Look { size: (700, 500), ..super::scenes::first(scene) }.on_pixels()
+}
+
+/// Each step of a pan shows what's there, as in a picture of all the pan
+/// goes over
+fn panning(scene: &str) {
+    let look = start(scene);
+    let steps = [(0, 0), (90, 41), (231, 120), (260, 333), (410, 300), (333, 77), (12, 7), (0, 0)];
+    open(&format!("scenes/{scene}"), true, |open| {
+        let all = open.fresh(Look { size: (1110, 833), ..look });
+        let stage = open.start(look);
+        for (index, (x, y)) in steps.into_iter().enumerate() {
+            stage.look(look.moved(x as f64, y as f64));
+            check(&format!("moving::{scene}::panning step {index}"), &stage.now(), "a picture of all of it", &all.part((x, y, 700, 500)), &near(scene));
+        }
+    });
+}
+
+/// How far off a square may be: what's fine in it, as noise, averages a
+/// little otherwise from another zoom, where what's missing is far more
+const SOFTER: u8 = 32;
+
+/// Each step of a zoom in and out shows all that's there, if softer
+fn zooming(scene: &str) {
+    let look = start(scene);
+    open(&format!("scenes/{scene}"), true, |open| {
+        let looks: Vec<Look> = [1.0, 1.15, 1.4, 2.1, 1.6, 1.0, 0.7, 0.45, 0.3, 0.6, 1.0].iter().map(|by| look.zoomed(look.scale * by)).collect();
+        let fresh: Vec<Picture> = looks.iter().map(|&look| open.fresh(look)).collect();
+        let stage = open.start(look);
+        stage.still();
+        for (index, look) in looks.into_iter().enumerate() {
+            stage.look(look);
+            let shown = stage.now();
+            let test = format!("moving::{scene}::zooming step {index}");
+            let apart = shown.coarse().apart(&fresh[index].coarse(), SOFTER);
+            println!("{test}: {apart}");
+            if apart.pixels > 0 {
+                fail(&test, &[("shown", &shown), ("drawn there from nothing", &fresh[index]), ("differences", &shown.differences(&fresh[index]))], &format!("something's missing or elsewhere: {apart}, in squares of 10"));
+            }
+        }
+    });
+}
+
+/// Watches the window as the view goes through `looks`, the first where it's
+/// been still, one every `every`. Each frame has to show all that was in
+/// view at the start, where it is in `truth` at its look, if softer. What's
+/// new to the view may show the page's color till it's drawn. The last has
+/// to be as the last of `truth`
+fn watched(test: &str, stage: &mut Stage, looks: &[Look], truth: &[Picture], page: [u8; 4], every: Duration, allow: &Allow) {
+    let squares: Vec<Picture> = truth.iter().map(Picture::coarse).collect();
+    let first = stage.sent() + 1;
+    let start = looks[0];
+    // In the view at the start, with one square less around it
+    let had = |look: &Look, x: u32, y: u32| {
+        let at = |corner: f64, square: u32, from: f64| (corner + (square as f64 * 10.0 + 5.0) / look.scale - from) * start.scale;
+        let (x, y) = (at(look.x, x, start.x), at(look.y, y, start.y));
+        let within = |at: f64, size: u32| at > 10.0 && at < size as f64 - 10.0;
+        within(x, start.size.0) && within(y, start.size.1)
+    };
+    let off = |a: &[u8], b: &[u8]| a.iter().zip(b).any(|(a, b)| a.abs_diff(*b) > SOFTER);
+    let mut shown = std::collections::BTreeSet::new();
+    let mut last = None;
+    let act = |stage: &mut Stage| {
+        for &look in &looks[1..] {
+            stage.look(look);
+            std::thread::sleep(every);
+        }
+    };
+    let right = stage.watch(act, |frame| {
+        let Some((seq, _, frame)) = frame else { fail(test, &[], "the window showed nothing") };
+        // One from before it moved
+        let at = (seq + 1).saturating_sub(first) as usize;
+        shown.insert(at);
+        let now = frame.coarse();
+        for (index, color) in now.rgba.chunks_exact(4).enumerate() {
+            let (x, y) = (index as u32 % now.width, index as u32 / now.width);
+            let right = squares[at].at(x, y);
+            if off(color, &right) && (had(&looks[at], x, y) || off(color, &page)) {
+                fail(test, &[("shown", &frame), ("drawn there from nothing", &truth[at]), ("differences", &frame.differences(&truth[at]))], &format!("at step {at} of {}, {},{} showed {color:?} where there's {right:?}", looks.len() - 1, x * 10, y * 10));
+            }
+        }
+        let done = at + 1 == looks.len() && frame.apart(&truth[at], super::picture::LINE.min(allow.most)).within(allow);
+        last = Some(frame);
+        done
+    });
+    println!("{test}: {} of {} steps shown", shown.len(), looks.len());
+    let end = truth.last().unwrap();
+    if !right {
+        let last = last.as_ref().unwrap_or(&truth[0]);
+        fail(test, &[("shown", last), ("drawn there from nothing", end), ("differences", &last.differences(end))], "the window never showed where the view ended");
+    }
+    // Far fewer than any computer shows, unless the view's held
+    if shown.len() < looks.len() / 5 {
+        fail(test, &[], &format!("the view stood still: {} of {} steps were shown", shown.len(), looks.len()));
+    }
+}
+
+/// The page's color, as it is around all there is
+fn page(open: &mut Open, look: Look) -> [u8; 4] {
+    open.fresh(Look { x: look.x - 1e5, size: (20, 20), ..look }).at(5, 5)
+}
+
+/// Each frame of a drag of the canvas, down and right, then back past where
+/// it was
+fn dragging(scene: &str) {
+    let look = start(scene);
+    open(&format!("scenes/{scene}"), true, |open| {
+        let (right, down) = (400, 330);
+        let all = open.fresh(Look { size: (700 + right, 500 + down), ..look });
+        let page = page(open, look);
+        // Squares of 10 pixels stay squares
+        let there = (0..=33).map(|step| (step * 10 + step / 3 * 5 / 10 * 10, step * 10));
+        let path: Vec<(u32, u32)> = there.clone().chain(there.rev().skip(1)).map(|(x, y)| (x.min(right), y.min(down))).collect();
+        let looks: Vec<Look> = path.iter().map(|&(x, y)| look.moved(x as f64, y as f64)).collect();
+        let truth: Vec<Picture> = path.iter().map(|&(x, y)| all.part((x, y, 700, 500))).collect();
+        let stage = open.start(look);
+        stage.still();
+        watched(&format!("moving::{scene}::dragging"), stage, &looks, &truth, page, Duration::from_millis(6), &near(scene));
+    });
+}
+
+/// Each frame of a zoom in and out
+fn pinching(scene: &str) {
+    let look = start(scene);
+    open(&format!("scenes/{scene}"), true, |open| {
+        let page = page(open, look);
+        let looks: Vec<Look> = [1.0, 1.0, 1.15, 1.4, 2.1, 1.6, 1.0, 0.7, 0.45, 0.3, 0.6, 1.0].iter().map(|by| look.zoomed(look.scale * by)).collect();
+        let truth: Vec<Picture> = looks.iter().map(|&look| open.fresh(look)).collect();
+        let stage = open.start(look);
+        stage.still();
+        watched(&format!("moving::{scene}::pinching"), stage, &looks, &truth, page, Duration::from_millis(16), &near(scene));
+    });
+}
+
+/// Back on a tab, it's there from the first frame, never the other's
+fn tabs(scene: &str) {
+    let test = format!("moving::{scene}::tabs");
+    let look = start(scene);
+    open(&format!("scenes/{scene}"), true, |open| {
+        let other = look.moved(340.0, 210.0);
+        let (one, two) = (open.fresh(look), open.fresh(other));
+        let stage = open.start(look);
+        stage.still();
+        let (tab, at) = stage.here();
+        open.start(other).still();
+        let stage = &mut open.stage;
+        let second = stage.here();
+        for (name, (tab, at), truth) in [("the first", (tab, at), &one), ("the second", second, &two)] {
+            // What's still to be shown of the other is
+            stage.now();
+            std::thread::sleep(Duration::from_millis(60));
+            let (before, mut switched) = (stage.sent(), false);
+            let right = stage.watch(
+                |stage| {
+                    stage.back(tab, at);
+                    // It's a moment till Figma sends a frame of it
+                    std::thread::sleep(Duration::from_millis(40));
+                    stage.nudge(|_| {});
+                },
+                |frame| {
+                    let Some((seq, _, frame)) = frame else { return false };
+                    // The other's may still be shown sharper till this one's is
+                    if seq <= before && !switched {
+                        return false;
+                    }
+                    switched = true;
+                    if frame.apart(truth, super::picture::LINE).within(&near(scene)) {
+                        return true;
+                    }
+                    fail(&test, &[("shown", &frame), ("should be", truth), ("differences", &frame.differences(truth))], &format!("back on {name}, it isn't as it was"));
+                },
+            );
+            if !right {
+                fail(&test, &[], &format!("nothing was shown, back on {name}"));
+            }
+        }
+    });
+}
+
+macro_rules! moving {
+    ($($scene:ident)+) => {
+        $(mod $scene {
+            #[test]
+            fn dragging() {
+                super::dragging(stringify!($scene));
+            }
+            #[test]
+            fn pinching() {
+                super::pinching(stringify!($scene));
+            }
+            #[test]
+            fn tabs() {
+                super::tabs(stringify!($scene));
+            }
+            #[test]
+            fn panning() {
+                super::panning(stringify!($scene));
+            }
+            #[test]
+            fn zooming() {
+                super::zooming(stringify!($scene));
+            }
+        })+
+    };
+}
+
+moving! { fills gradients images strokes corners vectors text shadows blurs textures masks blends clips transforms patterns seams wide interface dense faraway sections dark clear turned3d shaders }

@@ -1,0 +1,288 @@
+// Checks what Ligma's renderer draws for regressions (Windows): builds its
+// visual tests, runs them a few at a time out of the way of what else the
+// computer's doing, and leaves a page of what's off with the pictures side by
+// side. See docs/DEVELOPMENT.md
+//
+//   npm run test:renderer                     all of them
+//   npm run test:renderer -- blurs edits      those with either in their name
+//   npm run test:renderer -- --accept         what's drawn now is right
+//   npm run test:renderer -- --software       drawn by the processor, as where
+//                                             there's no GPU
+//   npm run test:renderer -- --speed          how long the GPU takes over
+//                                             some, against the last time
+//   npm run test:renderer -- --jobs 5         at once, 3 unless it's said
+//   npm run test:renderer -- --no-build       with the last build
+import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { inflateRawSync } from "node:zlib";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const out = path.join(root, "src-tauri/target/visual");
+const PREFIX = "native_renderer::render::visual::";
+
+const args = process.argv.slice(2);
+const flag = (name) => args.includes(name) && !!args.splice(args.indexOf(name), 1);
+const accept = flag("--accept");
+const software = flag("--software");
+const speed = flag("--speed");
+const build = !flag("--no-build");
+let jobs = 3;
+if (args.includes("--jobs")) jobs = Math.max(1, Number(args.splice(args.indexOf("--jobs"), 2)[1]) || jobs);
+const wrong = args.find((arg) => arg.startsWith("-"));
+if (wrong) fail(`${wrong} isn't one of the options, see scripts/test-renderer.mjs`);
+if (process.platform !== "win32") fail("Ligma's renderer is only on Windows");
+
+function fail(message) {
+  console.error(message);
+  process.exit(1);
+}
+
+// What's started from here is as low
+os.setPriority(os.constants.priority.PRIORITY_LOW);
+
+let exe = path.join(out, "bin/renderer-tests.exe");
+if (build) {
+  const cargo = spawnSync("cargo", ["test", "--manifest-path", path.join(root, "src-tauri/Cargo.toml"), "--bin", "ligma", "--no-run", "--message-format", "json-render-diagnostics"], {
+    stdio: ["ignore", "pipe", "inherit"],
+    env: { CARGO_BUILD_JOBS: String(Math.max(2, Math.ceil(os.cpus().length / 4))), ...process.env },
+    maxBuffer: 1 << 30,
+  });
+  if (cargo.error) fail(`cargo: ${cargo.error.message}`);
+  if (cargo.status !== 0) process.exit(cargo.status ?? 1);
+  const built = cargo.stdout.toString().split("\n").filter(Boolean).map((line) => JSON.parse(line)).findLast((message) => message.executable);
+  fs.mkdirSync(path.dirname(exe), { recursive: true });
+  // A copy, so it can be built again while they run
+  try {
+    fs.copyFileSync(built.executable, exe);
+  } catch {
+    // Others still run with it
+    exe = path.join(out, `bin/renderer-tests-${process.pid}.exe`);
+    fs.copyFileSync(built.executable, exe);
+    process.on("exit", () => fs.rmSync(exe, { force: true }));
+  }
+}
+if (!fs.existsSync(exe)) fail("there's no build yet, run it without --no-build");
+
+// Windows' own software renderer crashes on Vello's shaders as of Windows 11
+// 26200, where the one Microsoft gives out for testing doesn't
+const warp = path.join(path.dirname(exe), "d3d10warp.dll");
+const WARP = { version: "1.0.23", sha256: "700769c2beeea43561f0a0e4337532fbd712be37db8a005ab72f17823f34f3f5" };
+if (software && !fs.existsSync(warp)) {
+  const response = await fetch(`https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.warp/${WARP.version}/microsoft.direct3d.warp.${WARP.version}.nupkg`);
+  if (!response.ok) fail(`Microsoft's software renderer couldn't be downloaded: ${response.status}`);
+  const bytes = Buffer.from(await response.arrayBuffer());
+  if (createHash("sha256").update(bytes).digest("hex") !== WARP.sha256) fail("Microsoft's software renderer isn't the one expected");
+  fs.writeFileSync(warp, unzip(bytes, "build/native/bin/x64/d3d10warp.dll"));
+}
+
+function unzip(zip, name) {
+  let at = zip.readUInt32LE(zip.lastIndexOf(Buffer.from("PK\x05\x06")) + 16);
+  while (zip.readUInt32LE(at) === 0x02014b50) {
+    const [packed, length, extra, comment, start] = [zip.readUInt32LE(at + 20), zip.readUInt16LE(at + 28), zip.readUInt16LE(at + 30), zip.readUInt16LE(at + 32), zip.readUInt32LE(at + 42)];
+    if (zip.toString("utf8", at + 46, at + 46 + length) === name) {
+      const data = start + 30 + zip.readUInt16LE(start + 26) + zip.readUInt16LE(start + 28);
+      const bytes = zip.subarray(data, data + packed);
+      return zip.readUInt16LE(at + 10) === 0 ? bytes : inflateRawSync(bytes);
+    }
+    at += 46 + length + extra + comment;
+  }
+  throw new Error(`no ${name}`);
+}
+
+const env = { ...process.env };
+delete env.LIGMA_VISUAL_ACCEPT;
+delete env.LIGMA_VISUAL_SOFTWARE;
+if (accept) env.LIGMA_VISUAL_ACCEPT = "1";
+if (software) env.LIGMA_VISUAL_SOFTWARE = "1";
+
+if (speed) {
+  await times();
+  process.exit();
+}
+
+// Each scene's time, in ms, next to what it took when this last ran
+async function times() {
+  const before = path.join(out, "speed.json");
+  const was = fs.existsSync(before) ? JSON.parse(fs.readFileSync(before, "utf8")) : {};
+  const now = {};
+  const child = spawn(exe, [`${PREFIX}speed::speed`, "--exact", "--ignored", "--nocapture", "--test-threads=1"], { env: { ...env, LIGMA_VISUAL_SPEED: args.join(" ") }, stdio: ["ignore", "pipe", "pipe"] });
+  let said = "";
+  child.stderr.on("data", (data) => (said += data));
+  let line = "";
+  child.stdout.on("data", (data) => {
+    const lines = (line += data).split(/\r?\n/);
+    line = lines.pop();
+    for (const text of lines) {
+      const [, json] = text.match(/speed (\{.*\})$/) ?? [];
+      if (!json) continue;
+      const { scene, ms } = JSON.parse(json);
+      now[scene] = ms;
+      const compared = (stage) => `${ms[stage].toFixed(2)}${was[scene]?.[stage] ? ` (${ms[stage] >= was[scene][stage] ? "+" : ""}${Math.round((ms[stage] / was[scene][stage] - 1) * 100)}%)` : ""}`;
+      const { all, ...stages } = ms;
+      console.log(`${scene.padEnd(16)} ${`${compared("all")} ms`.padEnd(20)} ${Object.entries(stages).filter(([, took]) => took >= 0.01).sort((a, b) => b[1] - a[1]).map(([stage]) => `${stage} ${compared(stage)}`).join(", ")}`);
+    }
+  });
+  const code = await new Promise((resolve) => child.on("close", resolve));
+  if (code) fail(said);
+  fs.writeFileSync(before, JSON.stringify({ ...was, ...now }));
+}
+
+const names = spawnSync(exe, ["--list", PREFIX], { env, maxBuffer: 1 << 26 })
+  .stdout.toString()
+  .split(/\r?\n/)
+  .filter((line) => line.endsWith(": test"))
+  .map((line) => line.slice(0, -6))
+  .filter((name) => !name.startsWith(`${PREFIX}speed::`))
+  .filter((name) => !args.length || args.some((what) => name.slice(PREFIX.length).includes(what)));
+if (!names.length) fail(`no test has ${args.join(" or ")} in its name`);
+
+// Those of a recording together, in a process of their own, as they share
+// what's drawn of it. The most first, so the last to finish is short
+const groups = new Map();
+for (const name of names) {
+  const [kind, recording] = name.slice(PREFIX.length).split("::");
+  const key = { scenes: recording, figma: recording, seams: recording, moving: recording, edits: `edits ${recording}`, skia: `skia ${recording}` }[kind] ?? kind;
+  groups.set(key, [...(groups.get(key) ?? []), name]);
+}
+const all = [...groups.values()].sort((a, b) => b.length - a.length);
+// Skia's are compared with what's approved, so that's first
+const bySkia = (group) => group[0].startsWith(`${PREFIX}skia::`);
+const rounds = accept ? [all.filter((group) => !bySkia(group)), all.filter(bySkia)] : [all];
+
+// What was left of them before
+for (const name of names) fs.rmSync(path.join(out, ...folder(name)), { recursive: true, force: true });
+function folder(name) {
+  return name.slice(PREFIX.length).split("::");
+}
+
+const started = Date.now();
+const failed = [];
+let done = 0;
+const tty = process.stdout.isTTY;
+// With the renderer stuck in so many, it'd be in the rest too
+const STUCK = 25;
+let stuck = 0;
+const progress = () => tty && process.stdout.write(`\r\x1b[K${done} of ${names.length}${failed.length ? `, ${failed.length} failed` : ""}`);
+function report(name, why) {
+  failed.push({ name: name.slice(PREFIX.length), why });
+  if (why.includes("still drawing after")) stuck++;
+  if (tty) process.stdout.write("\r\x1b[K");
+  console.log(`FAILED ${name.slice(PREFIX.length)}\n  ${why.trim().split("\n").join("\n  ")}`);
+}
+
+function run(group) {
+  return new Promise((resolve) => {
+    const child = spawn(exe, [...group, "--exact", "--test-threads=1"], { env, stdio: ["ignore", "pipe", "pipe"] });
+    const left = new Set(group);
+    const broken = new Set();
+    let said = "";
+    let line = "";
+    child.stderr.on("data", (data) => (said += data));
+    child.stdout.on("data", (data) => {
+      said += data;
+      line += data;
+      const lines = line.split(/\r?\n/);
+      line = lines.pop();
+      for (const text of lines) {
+        const [, name, how] = text.match(/^test (\S+) \.\.\. (ok|FAILED|ignored)$/) ?? [];
+        if (!left.delete(name)) continue;
+        done++;
+        if (how === "FAILED") broken.add(name);
+        progress();
+      }
+    });
+    child.on("close", (code) => {
+      for (const name of broken) {
+        const [, why = "for a reason it didn't give"] = said.match(new RegExp(`thread '${name}'[^\\n]*panicked at [^\\n]*\\n([\\s\\S]*?)\\n(?:note: |stack backtrace|\\r?\\n)`)) ?? [];
+        report(name, why);
+      }
+      const [first] = left;
+      if (first) report(first, `the renderer stopped in it, or in the test after, with exit code ${code >>> 0}. ${left.size - 1} more didn't run\n${said.trim().split("\n").slice(-6).join("\n")}`);
+      done += left.size;
+      resolve();
+    });
+  });
+}
+
+progress();
+for (const queue of rounds) {
+  const worker = async () => {
+    for (let group; stuck < STUCK && (group = queue.shift()); ) await run(group);
+  };
+  await Promise.all(Array.from({ length: jobs }, worker));
+}
+if (tty) process.stdout.write("\r\x1b[K");
+
+// Every test that left pictures, with why
+const shown = [];
+for (const name of names) {
+  const parts = folder(name);
+  const look = (parts) => {
+    const at = path.join(out, ...parts);
+    if (!fs.existsSync(at)) return;
+    const files = fs.readdirSync(at, { withFileTypes: true });
+    if (files.some((file) => file.name === "why.txt")) shown.push({ name: parts.join("::"), why: fs.readFileSync(path.join(at, "why.txt"), "utf8"), pictures: files.filter((file) => file.name.endsWith(".png")).map((file) => path.relative(out, path.join(at, file.name)).replaceAll("\\", "/")) });
+    for (const file of files) if (file.isDirectory()) look([...parts, file.name]);
+  };
+  look(parts);
+}
+const page = path.join(out, "report.html");
+fs.rmSync(page, { force: true });
+if (shown.length) {
+  const text = (value) => value.replace(/[&<>"]/g, (c) => `&#${c.charCodeAt(0)};`);
+  const label = (file) => path.basename(file, ".png").replace(/^\d+ /, "");
+  const tests = shown.map(
+    ({ name, why, pictures }) => `<section><h2>${text(name)}</h2><p>${text(why)}</p>
+<div class="stage">${pictures.map((file, i) => `<img src="${encodeURI(file)}" alt="${text(label(file))}"${i ? " hidden" : ""} loading="lazy">`).join("")}</div>
+<nav>${pictures.map((file, i) => `<button${i ? "" : ' class="on"'}>${text(label(file))}</button>`).join("")}</nav></section>`,
+  );
+  fs.writeFileSync(page, PAGE(accept ? "Accepted" : "What's off", tests.join("\n")));
+}
+
+function PAGE(title, body) {
+  return `<!doctype html><meta charset="utf-8"><title>${title}</title>
+<style>
+:root { color-scheme: light dark; font: 14px system-ui; }
+body { margin: 24px; }
+section { margin: 0 0 40px; }
+h2 { font-size: 15px; margin: 0 0 4px; }
+p { margin: 0 0 10px; opacity: 0.7; max-width: 100ch; white-space: pre-wrap; }
+.stage { overflow: auto; max-height: 90vh; border: 1px solid #8884; width: fit-content; max-width: 100%; }
+img { display: block; image-rendering: pixelated; }
+img[hidden] { display: none; }
+nav { margin-top: 8px; display: flex; gap: 6px; }
+button { font: inherit; padding: 4px 10px; }
+button.on { outline: 2px solid currentColor; }
+</style>
+<h1>${title}</h1>
+<p>Hover a name to see that picture in the same place. Scroll over a picture with Alt held to zoom in</p>
+${body}
+<script>
+for (const section of document.querySelectorAll("section")) {
+  const pictures = section.querySelectorAll("img"), buttons = section.querySelectorAll("button"), stage = section.querySelector(".stage");
+  const show = (at) => { pictures.forEach((p, i) => (p.hidden = i !== at)); buttons.forEach((b, i) => b.classList.toggle("on", i === at)); };
+  buttons.forEach((button, at) => { button.onmouseenter = button.onfocus = button.onclick = () => show(at); });
+  let zoom = 1;
+  stage.addEventListener("wheel", (e) => {
+    if (!e.altKey) return;
+    e.preventDefault();
+    const r = stage.getBoundingClientRect(), x = e.clientX - r.x, y = e.clientY - r.y, was = zoom;
+    zoom = Math.min(16, Math.max(1, zoom * (e.deltaY < 0 ? 2 : 0.5)));
+    const left = (stage.scrollLeft + x) * (zoom / was) - x, top = (stage.scrollTop + y) * (zoom / was) - y;
+    for (const p of pictures) p.style.width = p.naturalWidth * zoom + "px";
+    stage.scrollTo(left, top);
+  }, { passive: false });
+}
+</script>`;
+}
+
+const took = `${Math.round((Date.now() - started) / 1000)} s`;
+if (accept) console.log(`${names.length - failed.length} of ${names.length} accepted in ${took}, ${shown.length} drawn otherwise than before${failed.length ? `, ${failed.length} failed, which can't be accepted` : ""}`);
+else console.log(failed.length ? `${failed.length} of ${names.length} failed in ${took}` : `All ${names.length} passed in ${took}`);
+if (stuck >= STUCK) console.log(`The renderer never stopped drawing in ${stuck} of them, so the rest weren't run`);
+if (shown.length) console.log(`See ${pathToFileURL(page)}`);
+process.exitCode = failed.length ? 1 : 0;

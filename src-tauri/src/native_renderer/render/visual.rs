@@ -1,0 +1,244 @@
+//! What the renderer draws, checked for regressions: scenes and edits as
+//! Figma sent them (scripts/visual/capture.py records them, into
+//! tests/visual) go through the renderer as in the app, with no window, and
+//! what it would show is compared with pictures approved before, with
+//! Figma's own render, and with the same drawn another way, which has to
+//! come out the same. `npm run test:renderer` runs them, see
+//! docs/DEVELOPMENT.md. What's off is left in target/visual
+
+mod edits;
+mod figma;
+mod moving;
+mod overlays;
+mod picture;
+mod scenes;
+mod seams;
+mod settings;
+mod skia;
+mod speed;
+mod stage;
+
+pub(super) use stage::Rest;
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use picture::{Allow, Picture};
+use stage::{Fixture, Look, Stage};
+
+fn data() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/visual")
+}
+
+/// The same thing drawn the same way, by a renderer that may have drawn
+/// something else before, whose images and tiles are then elsewhere in its
+/// atlas, which rounds the odd pixel otherwise
+const SAME: Allow = Allow { most: 24, some: 200, line: 2 };
+
+/// The same with images or shaders, which are made as big as they were first
+/// asked for or a little bigger, whichever comes first
+const RESAMPLED: Allow = Allow { most: 48, some: 4000, line: 12 };
+
+/// The same thing drawn another way, as in tiles rather than at once, or
+/// once the view's been elsewhere: Vello cuts curves into lines up to a
+/// quarter of a pixel off, a little otherwise from elsewhere, so the odd edge
+/// is off by as much
+const NEAR: Allow = Allow { most: 90, some: 1000, line: 8 };
+
+/// The same with images, sampled from a bigger copy where they were closer
+/// up before, which lets what's fine in them through otherwise
+const SAMPLED: Allow = Allow { most: 64, some: 40_000, line: 16 };
+
+/// The same drawn by another GPU than the one it's approved from
+const ANOTHER: Allow = Allow { most: 255, some: 30_000, line: 8 };
+
+/// How the same scene drawn another way may differ
+fn near(scene: &str) -> Allow {
+    match scene {
+        "images" | "interface" | "masks" | "transforms" => SAMPLED,
+        _ => NEAR,
+    }
+}
+
+/// The renderer the last test used, for the next of the same recording, as
+/// starting it takes longer than most tests. Each test starts on a tab of
+/// its own, of which nothing's been drawn
+struct Open {
+    name: String,
+    vello: bool,
+    fixture: Arc<Fixture>,
+    stage: Stage,
+    tabs: u32,
+    /// What's been drawn from nothing
+    fresh: HashMap<String, Picture>,
+}
+
+static OPEN: Mutex<Option<Open>> = Mutex::new(None);
+
+impl Open {
+    /// A tab nothing's been drawn of
+    fn tab(&mut self) -> &mut Stage {
+        self.tabs += 1;
+        let name = format!("tab {}", self.tabs);
+        self.stage.tab(&name)
+    }
+
+    /// The whole scene of a recording, seen from `look`
+    fn start(&mut self, look: Look) -> &mut Stage {
+        let fixture = self.fixture.clone();
+        let stage = self.tab();
+        stage.send(&fixture.frames[0], |header| look.put(header));
+        stage
+    }
+
+    /// The scene drawn from nothing, seen from `look`
+    fn fresh(&mut self, look: Look) -> Picture {
+        let key = format!("{look:?}");
+        if let Some(drawn) = self.fresh.get(&key) {
+            return drawn.clone();
+        }
+        self.stage.forget();
+        let drawn = self.start(look).still();
+        self.fresh.insert(key, drawn.clone());
+        drawn
+    }
+}
+
+fn close() {
+    *OPEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
+
+/// Runs `test` with the renderer and recording `name`, such as `scenes/text`
+fn open<R>(name: &str, vello: bool, test: impl FnOnce(&mut Open) -> R) -> R {
+    let mut slot = OPEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Not put back by a test that fails, so the next starts over
+    let had = slot.take().filter(|had| had.name == name && had.vello == vello);
+    let mut had = had.unwrap_or_else(|| {
+        let fixture = Fixture::open(&data().join(format!("{name}.zip")));
+        Open { name: name.to_string(), vello, stage: Stage::open(&fixture, vello), fixture, tabs: 0, fresh: HashMap::new() }
+    });
+    let out = test(&mut had);
+    let missing = std::mem::take(&mut *had.stage.images.missing.lock().unwrap());
+    assert!(missing.is_empty(), "images asked for that aren't there: {missing:?}");
+    *slot = Some(had);
+    out
+}
+
+/// Fails with the pictures left to look at where `shown` isn't as `expected`
+fn check(test: &str, shown: &Picture, what: &str, expected: &Picture, allow: &Allow) {
+    if (shown.width, shown.height) != (expected.width, expected.height) {
+        fail(test, &[("shown", shown), (what, expected)], &format!("{}x{}, and {what} is {}x{}", shown.width, shown.height, expected.width, expected.height));
+    }
+    let apart = shown.apart(expected, picture::LINE.min(allow.most));
+    println!("{test} against {what}: {apart}");
+    if !apart.within(allow) {
+        fail(test, &[("shown", shown), (what, expected), ("differences", &shown.differences(expected))], &format!("{apart}, against {what}"));
+    }
+}
+
+fn fail(test: &str, pictures: &[(&str, &Picture)], why: &str) -> ! {
+    panic!("{test}: {why}\n  see {}", left(test, pictures, why).display());
+}
+
+/// Leaves `pictures` to look at
+fn left(test: &str, pictures: &[(&str, &Picture)], why: &str) -> PathBuf {
+    let dir = test.split("::").fold(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join("visual"), |dir, part| dir.join(part));
+    let _ = std::fs::remove_dir_all(&dir);
+    for (index, (name, picture)) in pictures.iter().enumerate() {
+        picture.write(&dir.join(format!("{index} {name}.png")));
+    }
+    let _ = std::fs::write(dir.join("why.txt"), why);
+    dir
+}
+
+/// Whether the processor draws, as where there's no GPU, see test-renderer.mjs
+fn software() -> bool {
+    std::env::var_os("LIGMA_VISUAL_SOFTWARE").is_some()
+}
+
+fn accepting() -> bool {
+    std::env::var_os("LIGMA_VISUAL_ACCEPT").is_some()
+}
+
+/// The GPU that draws, as a number, 0 till one has
+static GPU: AtomicU64 = AtomicU64::new(0);
+
+/// Checks `shown` against the picture approved before, or makes it that
+/// while accepting
+fn approved(test: &str, name: &str, shown: &Picture) {
+    let by = GPU.load(Ordering::Relaxed);
+    let path = data().join("approved").join(format!("{name}.png"));
+    let Some(before) = Picture::read(&path) else {
+        if accepting() {
+            return shown.write_by(&path, by);
+        }
+        fail(test, &[("shown", shown)], &format!("no picture of {name} is approved yet, look at it and run npm run test:renderer -- --accept"));
+    };
+    // Each GPU rounds and takes sines a little otherwise
+    let allow = match () {
+        _ if Picture::drawn_by(&path) != Some(by) => ANOTHER,
+        _ if ["images-", "interface-", "shaders-", "settings/screen"].iter().any(|scene| name.starts_with(scene)) => RESAMPLED,
+        _ => SAME,
+    };
+    let same = (shown.width, shown.height) == (before.width, before.height) && shown.apart(&before, picture::LINE.min(allow.most)).within(&allow);
+    if accepting() && !same {
+        shown.write_by(&path, by);
+        left(test, &[("now", shown), ("before", &before)], "accepted");
+        return;
+    }
+    check(test, shown, "approved", &before, &allow);
+}
+
+/// How far from something else each view may be: no further than it's been
+fn no_further(test: &str, kind: &str, name: &str, shown: &Picture, what: &str, other: &Picture) {
+    const BY: u8 = 24;
+    let apart = shown.apart(other, BY);
+    println!("{test} against {what}: {apart}");
+    let path = data().join(format!("{kind}.json"));
+    // The tests of other scenes may be accepting too
+    let target = data().join("../../target/visual");
+    std::fs::create_dir_all(&target).unwrap();
+    let lock = std::fs::File::create(target.join(format!("{kind}.lock"))).unwrap();
+    lock.lock().unwrap();
+    let mut limits: BTreeMap<String, (usize, f64)> = std::fs::read(&path).ok().map(|bytes| serde_json::from_slice(&bytes).unwrap()).unwrap_or_default();
+    let limit = limits.get(name).copied();
+    // A little room, and more for another GPU than the one it's been on
+    let room = match Picture::drawn_by(&data().join(format!("approved/{name}.png"))) == Some(GPU.load(Ordering::Relaxed)) {
+        true => (0.1, 12, 0.02),
+        false => (0.25, 1500, 0.1),
+    };
+    let within = limit.is_some_and(|(pixels, mean)| apart.pixels <= pixels + (pixels as f64 * room.0) as usize + room.1 && apart.mean <= mean * (1.0 + room.0) + room.2);
+    if accepting() && limit.is_none_or(|(pixels, _)| within && apart.pixels < pixels) {
+        limits.insert(name.to_string(), (apart.pixels, (apart.mean * 1000.0).ceil() / 1000.0));
+        std::fs::write(&path, serde_json::to_string(&limits).unwrap().replace("],", "],\n") + "\n").unwrap();
+        return;
+    }
+    drop(lock);
+    if !within {
+        let why = match limit {
+            Some((pixels, mean)) => format!("{apart}, against {what}, where it was {pixels} pixels and {mean} on average. If that's meant, take {name} out of tests/visual/{kind}.json and accept"),
+            None => format!("{apart}, against {what}, with nothing to say how far it was before. Run npm run test:renderer -- --accept"),
+        };
+        fail(test, &[("shown", shown), (what, other), ("differences", &shown.differences(other))], &why);
+    }
+}
+
+/// Every recorded scene's views, from views.json, which capture.py looks at
+/// Figma's own render from too
+fn views() -> HashMap<String, HashMap<String, Look>> {
+    let views: HashMap<String, HashMap<String, (f64, f64, f64, u32, u32)>> = serde_json::from_slice(&std::fs::read(data().join("views.json")).unwrap()).unwrap();
+    views.into_iter().map(|(scene, views)| (scene, views.into_iter().map(|(name, (x, y, scale, w, h))| (name, Look::new(x, y, scale, (w, h)))).collect())).collect()
+}
+
+fn view(scene: &str, view: &str) -> Look {
+    views()[scene][view]
+}
+
+/// Recordings there are in `kind`, to check each has its tests
+fn recorded(kind: &str) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(data().join(kind)).unwrap().filter_map(|entry| Some(entry.ok()?.path().file_stem()?.to_str()?.to_string())).collect();
+    names.sort();
+    names
+}

@@ -45,6 +45,9 @@ use super::scene::{Kind, Prepared, Scene};
 use super::tree::{Drawer, Frame, Place, Tree};
 use super::stats;
 
+#[cfg(test)]
+mod visual;
+
 /// Figma's viewport, from `view()` in page.js
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize, PartialEq)]
 pub struct View {
@@ -191,6 +194,12 @@ pub enum Msg {
     /// Frees what Skia keeps that nothing uses, and sends back the GPU
     /// memory used before, after purging, and after freeing everything
     Purge(Sender<[u64; 3]>),
+    /// Answered once there's nothing left to draw, see visual.rs
+    #[cfg(test)]
+    Rest(visual::Rest),
+    /// Lets go of every image, so the next come as they first did
+    #[cfg(test)]
+    Forget,
     Quit,
 }
 
@@ -1851,6 +1860,9 @@ pub struct Painter {
     effects: Sender<Job>,
     /// What effects drew, whole, kept on their thread
     kept: Kept,
+    /// Who's waiting for there to be nothing left to draw
+    #[cfg(test)]
+    rests: Vec<visual::Rest>,
     /// Effects waiting on images the node draws, and those images, each
     /// run again once one of its own comes
     effects_waiting: Vec<(String, f64, Vec<String>)>,
@@ -2091,6 +2103,8 @@ impl Painter {
             graves: Vec::new(),
             maker: None,
             kept,
+            #[cfg(test)]
+            rests: Vec::new(),
         }
     }
 
@@ -2281,6 +2295,8 @@ impl Painter {
                 }
             }
             self.dirty = next == Some(Duration::ZERO);
+            #[cfg(test)]
+            self.rested(next);
         }
     }
 
@@ -5897,6 +5913,15 @@ impl Painter {
                 let freed = self.gpu.used();
                 let _ = reply.send([before, purged, freed]);
                 self.dirty = true;
+            }
+            #[cfg(test)]
+            Msg::Rest(rest) => self.rests.push(rest),
+            #[cfg(test)]
+            Msg::Forget => {
+                let keys: Vec<String> = self.images.keys().cloned().collect();
+                self.forget_images(&keys);
+                self.images.clear();
+                self.asked.clear();
             }
             Msg::Quit => return false,
         }

@@ -1,0 +1,582 @@
+// The scenes the visual tests draw, each made from scratch on a page of its
+// own by capture.py. Add to them freely, but changing one that's there
+// changes its approved images too
+const SCENES = {
+  async fills() {
+    await cells({
+      solid: (x, y, p) => rect(p, x, y, 140, 120, solid(0.2, 0.5, 0.9)),
+      "see-through": (x, y, p) => { rect(p, x, y, 100, 80, solid(0.9, 0.3, 0.2)); rect(p, x + 40, y + 40, 100, 80, solid(0.1, 0.4, 0.9, 0.5)); },
+      "three paints": (x, y, p) => rect(p, x, y, 140, 120, [...solid(1, 0.9, 0.3), ...gradient("LINEAR", [stop(0, 0, 0.5, 1, 0.8), stop(1, 0, 0.5, 1, 0)]), ...solid(1, 0, 0, 0.2)]),
+      "hidden paint": (x, y, p) => rect(p, x, y, 140, 120, [...solid(0.3, 0.7, 0.4), ...solid(1, 0, 0, 1, { visible: false })]),
+      "paint blends": (x, y, p) => rect(p, x, y, 140, 120, [...gradient("LINEAR", RAINBOW), ...solid(0.5, 0.8, 0.9, 1, { blendMode: "MULTIPLY" }), ...solid(0.2, 0.2, 0.4, 0.6, { blendMode: "SCREEN" })]),
+      "layer opacity": (x, y, p) => { rect(p, x, y, 140, 50, solid(0)); rect(p, x + 20, y + 20, 100, 90, solid(1, 0.6, 0.1), { opacity: 0.4 }); },
+      "group opacity": (x, y, p) => group([rect(p, x, y, 90, 80, solid(0.9, 0.2, 0.3)), oval(p, x + 40, y + 30, 100, 90, solid(0.2, 0.3, 0.9))], p, { opacity: 0.5 }),
+      "fractions of a pixel": (x, y, p) => { for (let i = 0; i < 8; i++) rect(p, x + i * 17.3, y + i * 3.7, 10.5, 80.25, solid(0.15 + i * 0.1, 0.2, 0.5)); },
+      tiny: (x, y, p) => { for (let i = 0; i < 12; i++) { rect(p, x + i * 11, y + 10, 0.25 + i * 0.25, 40, solid(0)); rect(p, x + i * 11, y + 70, 4, 0.1 + i * 0.1, solid(0)); } },
+      "grey steps": (x, y, p) => { for (let i = 0; i < 14; i++) rect(p, x + i * 10, y, 10, 120, solid(i / 13)); },
+      "on dark": (x, y, p) => { rect(p, x, y, 140, 120, solid(0.07)); for (let i = 0; i < 6; i++) rect(p, x + 10 + i * 21, y + 20, 16, 80, solid(1, 1, 1, 0.05 + i * 0.15)); },
+      "a stroke over it": (x, y, p) => rect(p, x + 10, y + 10, 120, 100, solid(0.95, 0.8, 0.3), { strokes: solid(0.2, 0.2, 0.8, 0.5), strokeWeight: 16, strokeAlign: "CENTER" }),
+      empty: (x, y, p) => { rect(p, x, y, 140, 120, []); rect(p, x + 50, y + 40, 40, 40, solid(0.4)); },
+      "fading into clear": (x, y, p) => rect(p, x, y, 140, 120, gradient("LINEAR", [stop(0, 1, 0, 0), stop(1, 1, 0, 0, 0)])),
+      overlapping: (x, y, p) => { for (let i = 0; i < 6; i++) rect(p, x + i * 14, y + i * 12, 70, 60, solid((i * 0.17) % 1, 0.4, 1 - i * 0.15, 0.7)); },
+    });
+  },
+
+  async gradients() {
+    const squashed = [[0.7, 0.3, 0], [-0.3, 0.7, 0.3]];
+    const full = (fills) => (x, y, p) => rect(p, x, y, 140, 120, fills);
+    await cells({
+      linear: full(gradient("LINEAR")),
+      "linear turned": full(gradient("LINEAR", RAINBOW, turned(35))),
+      "linear down": full(gradient("LINEAR", RAINBOW, turned(90))),
+      radial: full(gradient("RADIAL")),
+      "radial squashed": full(gradient("RADIAL", RAINBOW, squashed)),
+      angular: full(gradient("ANGULAR")),
+      "angular turned": (x, y, p) => oval(p, x + 10, y, 120, 120, gradient("ANGULAR", RAINBOW, turned(60))),
+      diamond: full(gradient("DIAMOND")),
+      "diamond turned": full(gradient("DIAMOND", RAINBOW, squashed)),
+      "hard stops": full(gradient("LINEAR", [stop(0, 1, 0.8, 0), stop(0.33, 1, 0.8, 0), stop(0.33, 0.9, 0.2, 0.3), stop(0.66, 0.9, 0.2, 0.3), stop(0.66, 0.2, 0.3, 0.6), stop(1, 0.2, 0.3, 0.6)])),
+      "clear in the middle": (x, y, p) => { rect(p, x, y + 45, 140, 30, solid(0)); rect(p, x, y, 140, 120, gradient("LINEAR", [stop(0, 1, 0, 0.4), stop(0.5, 1, 0, 0.4, 0), stop(1, 0, 0.6, 1)])); },
+      "shorter than the box": full(gradient("LINEAR", TWO, [[3, 0, -1], [0, 3, -1]])),
+      "longer than the box": full(gradient("LINEAR", RAINBOW, [[0.3, 0, 0.35], [0, 0.3, 0.35]])),
+      "stops off the ends": full(gradient("LINEAR", [stop(0.3, 0, 0, 0), stop(0.7, 1, 1, 1)])),
+      "nearly the same": full(gradient("LINEAR", [stop(0, 0.9, 0.9, 0.92), stop(1, 0.95, 0.95, 0.97)], turned(90))),
+      "dark and slow": full(gradient("RADIAL", [stop(0, 0.14, 0.12, 0.2), stop(1, 0.03, 0.03, 0.05)])),
+      "on a stroke": (x, y, p) => rect(p, x + 10, y + 10, 120, 100, [], { strokes: gradient("LINEAR", RAINBOW), strokeWeight: 14, cornerRadius: 20 }),
+      "angular on a stroke": (x, y, p) => oval(p, x + 20, y + 10, 100, 100, [], { strokes: gradient("ANGULAR", [stop(0, 0.2, 0.4, 1, 0), stop(1, 0.2, 0.4, 1)]), strokeWeight: 12 }),
+      "two over each other": full([...gradient("LINEAR", TWO), ...gradient("RADIAL", [stop(0, 1, 1, 1, 0.9), stop(1, 1, 1, 1, 0)])]),
+      "opacity on the paint": full(gradient("LINEAR", RAINBOW, undefined, { opacity: 0.4 })),
+    });
+  },
+
+  async images() {
+    const photo = await picture(800, 600, "jpeg"), wide = await picture(1200, 300), small = await picture(24, 18), clear = await picture(400, 400, "png", 0.7), big = await picture(3000, 2000, "jpeg");
+    const full = (fills, more) => (x, y, p) => rect(p, x, y, 140, 120, fills, more);
+    const tuned = (filters) => full(image(photo, "FILL", { filters }));
+    await cells({
+      fill: full(image(photo)),
+      fit: full([...solid(0.2), ...image(wide, "FIT")]),
+      crop: full(image(photo, "CROP", { imageTransform: [[0.4, 0, 0.3], [0, 0.4, 0.2]] })),
+      "crop turned": full(image(photo, "CROP", { imageTransform: [[0.5, 0.2, 0.1], [-0.2, 0.5, 0.3]] })),
+      tile: full(image(small, "TILE", { scalingFactor: 1 })),
+      "tile turned": full(image(small, "TILE", { scalingFactor: 1.5, rotation: 90 })),
+      "fill turned": full(image(wide, "FILL", { rotation: 90 })),
+      "fill upside down": full(image(photo, "FILL", { rotation: 180 })),
+      "blown up": full(image(small)),
+      "shrunk a lot": (x, y, p) => { for (let i = 0; i < 6; i++) rect(p, x + (i % 3) * 46, y + Math.floor(i / 3) * 60, 40 - i * 5, 30 - i * 3, image(big)); },
+      "see-through": (x, y, p) => { rect(p, x, y, 140, 120, solid(0.2, 0.6, 0.3)); rect(p, x, y, 140, 120, image(clear, "FIT")); },
+      "half there": full(image(photo, "FILL", { opacity: 0.5 })),
+      rounded: full(image(photo), { cornerRadius: 30 }),
+      "in a circle": (x, y, p) => oval(p, x + 10, y, 120, 120, image(photo)),
+      "on a stroke": (x, y, p) => rect(p, x + 10, y + 10, 120, 100, [], { strokes: image(photo), strokeWeight: 18 }),
+      exposure: tuned({ exposure: 0.5 }),
+      contrast: tuned({ contrast: -0.6 }),
+      saturation: tuned({ saturation: -1 }),
+      temperature: tuned({ temperature: 0.8, tint: -0.4 }),
+      "highlights and shadows": tuned({ highlights: -0.8, shadows: 0.9 }),
+      multiplied: full([...image(photo), ...solid(0.2, 0.5, 1, 1, { blendMode: "MULTIPLY" })]),
+      "turned itself": (x, y, p) => { const n = rect(p, x, y, 100, 70, image(photo)); n.rotation = -25; n.x = x + 35; n.y = y; },
+      "side by side": (x, y, p) => { for (let i = 0; i < 4; i++) rect(p, x + i * 35, y, 35, 120, image(photo, "CROP", { imageTransform: [[0.25, 0, i * 0.25], [0, 1, 0]] })); },
+      "behind a gradient": full([...image(photo), ...gradient("LINEAR", [stop(0, 0, 0, 0, 0), stop(1, 0, 0, 0, 0.9)], turned(90))]),
+    });
+  },
+
+  async strokes() {
+    const box = (more) => (x, y, p) => rect(p, x + 20, y + 20, 100, 80, solid(0.85, 0.9, 1), { strokes: solid(0.15, 0.3, 0.7), strokeWeight: 8, ...more });
+    const path = (more) => (x, y, p) => vector(p, x + 15, y + 20, "M 0 70 L 35 5 L 60 70 L 80 20 L 110 60", [], { strokes: solid(0.15), strokeWeight: 8, ...more });
+    await cells({
+      inside: box({ strokeAlign: "INSIDE" }),
+      center: box({ strokeAlign: "CENTER" }),
+      outside: box({ strokeAlign: "OUTSIDE" }),
+      "inside rounded": box({ strokeAlign: "INSIDE", cornerRadius: 24 }),
+      "outside rounded": box({ strokeAlign: "OUTSIDE", cornerRadius: 24 }),
+      "each side its own": (x, y, p) => Object.assign(box({ strokeAlign: "INSIDE" })(x, y, p), { strokeTopWeight: 1, strokeRightWeight: 4, strokeBottomWeight: 12, strokeLeftWeight: 0 }),
+      dashed: box({ dashPattern: [12, 6], strokeWeight: 3 }),
+      dotted: box({ dashPattern: [0.01, 8], strokeCap: "ROUND", strokeWeight: 4 }),
+      "dashed circle": (x, y, p) => oval(p, x + 20, y + 10, 100, 100, [], { strokes: solid(0.8, 0.2, 0.3), strokeWeight: 4, dashPattern: [14, 5, 3, 5] }),
+      hairlines: (x, y, p) => [0.25, 0.5, 0.75, 1, 1.5, 2, 3].forEach((w, i) => line(p, x, y + 8 + i * 16, 140, w)),
+      "hairlines turned": (x, y, p) => { for (let i = 0; i < 9; i++) line(p, x + 10, y + 110, 110, 1).rotation = i * 11; },
+      "miter joins": path({ strokeJoin: "MITER" }),
+      "round joins": path({ strokeJoin: "ROUND", strokeCap: "ROUND" }),
+      "bevel joins": path({ strokeJoin: "BEVEL", strokeCap: "SQUARE" }),
+      "half there": path({ opacity: 0.5 }),
+      arrows: (x, y, p) => ["ARROW_LINES", "ARROW_EQUILATERAL", "TRIANGLE_FILLED", "CIRCLE_FILLED", "DIAMOND_FILLED"].forEach((strokeCap, i) => line(p, x + 10, y + 12 + i * 24, 115, 2, { strokeCap })),
+      "two paints": box({ strokes: [...solid(0.9, 0.2, 0.2), ...solid(0.2, 0.2, 1, 0.5)], strokeWeight: 10 }),
+      "see-through over its fill": box({ strokes: solid(0.9, 0.1, 0.1, 0.4), strokeWeight: 16, strokeAlign: "INSIDE" }),
+      "thicker than the shape": (x, y, p) => rect(p, x + 50, y + 40, 40, 30, solid(1, 0.8, 0.2), { strokes: solid(0.2, 0.3, 0.6), strokeWeight: 30, strokeAlign: "INSIDE" }),
+      curves: (x, y, p) => vector(p, x + 10, y + 10, "M 0 80 C 20 -40 60 -20 60 50 C 60 120 110 100 115 10", [], { strokes: solid(0.5, 0.2, 0.7), strokeWeight: 6, strokeCap: "ROUND" }),
+    });
+  },
+
+  async corners() {
+    const blue = solid(0.25, 0.45, 0.95);
+    await cells({
+      rounded: (x, y, p) => rect(p, x, y, 140, 120, blue, { cornerRadius: 20 }),
+      "each its own": (x, y, p) => rect(p, x, y, 140, 120, blue, { topLeftRadius: 0, topRightRadius: 10, bottomRightRadius: 40, bottomLeftRadius: 60 }),
+      pill: (x, y, p) => rect(p, x, y + 40, 140, 40, blue, { cornerRadius: 999 }),
+      smooth: (x, y, p) => rect(p, x + 10, y, 120, 120, blue, { cornerRadius: 40, cornerSmoothing: 1 }),
+      "a little smooth": (x, y, p) => rect(p, x + 10, y, 120, 120, blue, { cornerRadius: 30, cornerSmoothing: 0.6 }),
+      "hardly rounded": (x, y, p) => { for (let i = 0; i < 6; i++) rect(p, x + i * 23, y, 20, 120, blue, { cornerRadius: 0.5 + i * 0.5 }); },
+      ellipse: (x, y, p) => oval(p, x, y, 140, 120, blue),
+      donut: (x, y, p) => oval(p, x + 10, y, 120, 120, blue, { arcData: { startingAngle: 0, endingAngle: Math.PI * 2, innerRadius: 0.6 } }),
+      arc: (x, y, p) => oval(p, x + 10, y, 120, 120, blue, { arcData: { startingAngle: -1, endingAngle: 3.2, innerRadius: 0.4 } }),
+      pie: (x, y, p) => { let at = 0; [0.4, 0.25, 0.2, 0.15].forEach((part, i) => oval(p, x + 10, y, 120, 120, solid(0.2 + i * 0.2, 0.4, 0.9 - i * 0.15), { arcData: { startingAngle: at, endingAngle: (at += part * Math.PI * 2), innerRadius: 0 } })); },
+      polygon: (x, y, p) => { const n = figma.createPolygon(); n.pointCount = 6; put(p, n, x + 10, y, 120, 120); n.fills = blue; n.cornerRadius = 10; },
+      star: (x, y, p) => star(p, x + 10, y, 120, 120, blue, { pointCount: 7, innerRadius: 0.5 }),
+      "star rounded": (x, y, p) => star(p, x + 10, y, 120, 120, blue, { cornerRadius: 8, strokes: solid(0.1), strokeWeight: 3 }),
+      "bigger than half": (x, y, p) => rect(p, x, y, 60, 120, blue, { cornerRadius: 50 }),
+      "tiny dots": (x, y, p) => { for (let i = 0; i < 35; i++) oval(p, x + (i % 7) * 20, y + Math.floor(i / 7) * 24, 1 + i * 0.35, 1 + i * 0.35, solid(0.1)); },
+    });
+  },
+
+  async vectors() {
+    const crossed = "M 60 0 L 95 110 L 0 40 L 120 40 L 25 110 Z";
+    const two = (p, x, y) => [rect(p, x + 10, y + 10, 80, 70), oval(p, x + 50, y + 40, 80, 70)];
+    const joined = (how, more) => (x, y, p) => Object.assign(figma[how](two(p, x, y), p), { fills: solid(0.2, 0.6, 0.5), ...more });
+    const ICONS = ["M 3 8 L 7 12 L 13 4", "M 8 2 L 8 14 M 2 8 L 14 8", "M 2 4 L 14 4 M 2 8 L 14 8 M 2 12 L 10 12", "M 8 2 C 4 2 2 5 2 8 C 2 11 5 14 8 14 C 11 14 14 11 14 8 C 14 5 11 2 8 2 M 8 5 L 8 8 L 10 10"];
+    await cells({
+      "winding nonzero": (x, y, p) => vector(p, x + 10, y + 5, crossed),
+      "winding evenodd": (x, y, p) => vector(p, x + 10, y + 5, crossed, solid(0.6), {}, "EVENODD"),
+      hole: (x, y, p) => vector(p, x + 10, y + 5, "M 0 0 L 120 0 L 120 110 L 0 110 Z M 30 30 L 30 80 L 90 80 L 90 30 Z", solid(0.3, 0.5, 0.4)),
+      union: joined("union"),
+      subtract: joined("subtract"),
+      intersect: joined("intersect"),
+      exclude: joined("exclude"),
+      "union stroked": joined("union", { fills: solid(1, 0.9, 0.5), strokes: solid(0.2), strokeWeight: 4 }),
+      blob: (x, y, p) => vector(p, x + 10, y + 5, "M 60 0 C 110 0 130 40 110 70 C 90 110 60 90 40 110 C 10 130 -10 70 10 40 C 20 20 30 0 60 0 Z", gradient("LINEAR", RAINBOW)),
+      "cusps and loops": (x, y, p) => vector(p, x + 10, y + 10, "M 0 50 C 120 -60 -20 160 110 50 C 60 90 60 10 0 50 Z", solid(0.7, 0.3, 0.6), { strokes: solid(0.1), strokeWeight: 1 }),
+      "spiral of points": (x, y, p) => { let d = "M 65 55"; for (let i = 1; i < 260; i++) d += ` L ${(65 + Math.cos(i * 0.15) * i * 0.21).toFixed(2)} ${(55 + Math.sin(i * 0.15) * i * 0.21).toFixed(2)}`; vector(p, x + 10, y, d, [], { strokes: solid(0.15, 0.2, 0.5), strokeWeight: 1.5 }); },
+      icons: (x, y, p) => { for (let i = 0; i < 20; i++) vector(p, x + (i % 5) * 28, y + Math.floor(i / 5) * 30, ICONS[i % 4], [], { strokes: solid(0.2), strokeWeight: 1 + (i % 3) * 0.25, strokeCap: "ROUND", strokeJoin: "ROUND" }); },
+      "wide and flat": (x, y, p) => vector(p, x, y + 50, "M 0 0 L 140 0.4 L 140 1 L 0 0.6 Z M 0 10 L 140 10.2 L 0 10.4 Z", solid(0)),
+      "many pieces": (x, y, p) => { let d = ""; for (let i = 0; i < 140; i++) { const cx = (i % 14) * 10, cy = Math.floor(i / 14) * 12; d += `M ${cx} ${cy} L ${cx + 8} ${cy + 2} L ${cx + 3} ${cy + 9} Z `; } vector(p, x, y, d, solid(0.8, 0.35, 0.2)); },
+      flipped: (x, y, p) => { vector(p, x, y, "M 0 0 L 100 20 L 40 100 Z", gradient("LINEAR")).relativeTransform = [[-1, 0, x + 120], [0, 1, y + 10]]; },
+    });
+  },
+
+  async text() {
+    const p = figma.currentPage;
+    let [x, y] = [10, 10];
+    for (const size of [6, 8, 9, 10, 11, 12, 13, 14, 16, 18, 20, 24, 32, 48]) { text(p, x, y, `Hamburgefonstiv ${size}`, size); y += Math.ceil(size * 1.35) + 2; }
+    x = 440; y = 10;
+    for (const style of ["Thin", "Regular", "Medium", "Semi Bold", "Bold", "Black", "Italic"]) { text(p, x, y, `${style} 0123456789`, 15, { style }); y += 23; }
+    const next = (characters, size, more, step) => { text(p, x, y, characters, size, more); y += step; };
+    next("Underlined gypsy", 16, { textDecoration: "UNDERLINE" }, 26);
+    next("Struck through", 16, { textDecoration: "STRIKETHROUGH" }, 26);
+    next("Wide apart", 14, { letterSpacing: { unit: "PIXELS", value: 4 } }, 24);
+    next("Close together", 14, { letterSpacing: { unit: "PERCENT", value: -6 } }, 24);
+    next("all in capitals", 14, { textCase: "UPPER" }, 24);
+    next("Lined through and under", 12, { textDecoration: "UNDERLINE", textDecorationStyle: "WAVY" }, 26);
+    next("Gradient", 40, { style: "Bold", fills: gradient("LINEAR", RAINBOW) }, 52);
+    next("Outline", 40, { style: "Bold", fills: [], strokes: solid(0.2, 0.3, 0.9), strokeWeight: 1 }, 52);
+    next("Faded", 30, { style: "Bold", opacity: 0.35 }, 0);
+    x = 660; y = 10;
+    for (const textAlignHorizontal of ["LEFT", "CENTER", "RIGHT", "JUSTIFIED"]) {
+      const t = text(p, x, y, LOREM, 10, { textAlignHorizontal, textAutoResize: "HEIGHT" });
+      t.resize(150, t.height); y += t.height + 10;
+    }
+    const cut = text(p, x, y, LOREM, 11, { textAutoResize: "HEIGHT", textTruncation: "ENDING", maxLines: 2 }); cut.resize(150, cut.height); y += 40;
+    text(p, x, y + 60, "Turned text", 18).rotation = 20;
+    text(p, x, y + 80, "Ünïcödé ąęß → ½ € ©", 14);
+    rect(p, x, y + 110, 150, 60, solid(0.1, 0.1, 0.14));
+    text(p, x + 10, y + 118, "Light on dark 11", 11, { fills: solid(1) });
+    text(p, x + 10, y + 138, "Dim on dark 11", 11, { fills: solid(1, 1, 1, 0.5) });
+  },
+
+  async shadows() {
+    const box = (effects, more = {}) => (x, y, p) => rect(p, x + 25, y + 20, 90, 75, solid(1), { effects, ...more });
+    await cells({
+      drop: box([shadow()]),
+      "drop rounded": box([shadow({ radius: 20 })], { cornerRadius: 20 }),
+      hard: box([shadow({ radius: 0, offset: { x: 8, y: 8 } })]),
+      spread: box([shadow({ spread: 8, radius: 6 })], { cornerRadius: 12 }),
+      "spread in": box([shadow({ spread: -10, radius: 10, offset: { x: 0, y: 18 } })]),
+      "three of them": box([shadow({ offset: { x: 0, y: 1 }, radius: 2 }), shadow({ radius: 10, color: { r: 0.2, g: 0.2, b: 0.8, a: 0.3 } }), shadow({ offset: { x: 0, y: 14 }, radius: 24, color: { r: 0.9, g: 0.2, b: 0.4, a: 0.3 } })]),
+      "colored glow": box([shadow({ offset: { x: 0, y: 0 }, radius: 24, color: { r: 0.2, g: 0.5, b: 1, a: 0.9 } })]),
+      inner: box([inner()]),
+      "inner rounded": box([inner({ radius: 16, offset: { x: 6, y: 6 } })], { cornerRadius: 24 }),
+      "inner spread": box([inner({ spread: 8, radius: 4 })], { cornerRadius: 12 }),
+      "inner and drop": box([inner({ color: { r: 1, g: 1, b: 1, a: 0.8 } }), shadow()], { fills: solid(0.3, 0.5, 0.9) }),
+      "behind see-through": box([shadow({ showShadowBehindNode: true })], { fills: solid(0.3, 0.6, 1, 0.4) }),
+      "not behind see-through": box([shadow({ showShadowBehindNode: false })], { fills: solid(0.3, 0.6, 1, 0.4) }),
+      "of a stroke alone": box([shadow()], { fills: [], strokes: solid(0.2), strokeWeight: 6 }),
+      "of text": (x, y, p) => text(p, x + 10, y + 30, "Shadow", 34, { style: "Bold", effects: [shadow({ radius: 6 })] }),
+      "inside text": (x, y, p) => text(p, x + 10, y + 30, "Inner", 40, { style: "Bold", fills: solid(0.9, 0.6, 0.3), effects: [inner({ radius: 3, offset: { x: 1, y: 2 } })] }),
+      "of a group": (x, y, p) => group([oval(p, x + 20, y + 20, 60, 60, solid(0.9, 0.4, 0.4)), rect(p, x + 60, y + 45, 55, 45, solid(0.4, 0.7, 0.5))], p, { effects: [shadow({ radius: 10 })] }),
+      "of a star": (x, y, p) => star(p, x + 25, y + 15, 90, 90, solid(1, 0.8, 0.2), { effects: [shadow(), inner({ color: { r: 0.8, g: 0.3, b: 0, a: 0.6 } })] }),
+      multiplied: (x, y, p) => { rect(p, x, y, 140, 120, gradient("LINEAR", RAINBOW)); box([shadow({ blendMode: "MULTIPLY", color: { r: 0.4, g: 0.2, b: 0.8, a: 0.8 } })])(x, y, p); },
+      "of a frame that clips": (x, y, p) => oval(frame(p, x + 25, y + 20, 90, 75, [], { clipsContent: true, cornerRadius: 10, effects: [shadow()] }), 30, 30, 90, 90, solid(0.3, 0.5, 0.9)),
+    });
+  },
+
+  async blurs() {
+    const bars = (p, x, y) => { for (let i = 0; i < 7; i++) rect(p, x + i * 20, y, 12, 120, solid(0.9 - i * 0.12, 0.3, 0.2 + i * 0.1)); };
+    const over = (more) => (x, y, p) => { bars(p, x, y); rect(p, x + 20, y + 20, 100, 80, solid(1, 1, 1, 0.3), { effects: [behind(10)], ...more }); };
+    const slow = { blurType: "PROGRESSIVE", startRadius: 0, startOffset: { x: 0.5, y: 0 }, endOffset: { x: 0.5, y: 1 } };
+    await cells({
+      layer: (x, y, p) => rect(p, x + 20, y + 20, 100, 80, solid(0.2, 0.4, 0.9), { effects: [blur(8)] }),
+      "a little": (x, y, p) => text(p, x + 10, y + 30, "Soft", 48, { style: "Bold", effects: [blur(1.5)] }),
+      "a lot": (x, y, p) => oval(p, x + 30, y + 20, 80, 80, solid(0.9, 0.2, 0.5), { effects: [blur(50)] }),
+      "a stroke": (x, y, p) => rect(p, x + 20, y + 20, 100, 80, [], { strokes: solid(0.1), strokeWeight: 6, effects: [blur(4)] }),
+      "a group": (x, y, p) => group([oval(p, x + 20, y + 20, 60, 60, solid(0.9, 0.4, 0.4)), rect(p, x + 60, y + 45, 55, 45, solid(0.4, 0.7, 0.5))], p, { effects: [blur(6)] }),
+      behind: over(),
+      "behind rounded": over({ cornerRadius: 30, effects: [behind(20)] }),
+      "behind with a stroke": over({ fills: solid(0, 0, 0, 0.3), cornerRadius: 16, strokes: solid(1, 1, 1, 0.5), strokeWeight: 1, effects: [behind(14)] }),
+      "behind behind": (x, y, p) => { bars(p, x, y); rect(p, x + 5, y + 10, 90, 60, solid(1, 1, 1, 0.3), { effects: [behind(8)] }); rect(p, x + 50, y + 45, 85, 65, solid(0.2, 0.3, 1, 0.2), { effects: [behind(8)] }); },
+      "behind nothing": (x, y, p) => rect(p, x + 20, y + 20, 100, 80, solid(1, 1, 1, 0.5), { effects: [behind(10)] }),
+      "progressive layer": (x, y, p) => rect(p, x + 10, y + 10, 120, 100, gradient("LINEAR", RAINBOW), { effects: [{ ...blur(20), ...slow }] }),
+      "progressive behind": (x, y, p) => { bars(p, x, y); rect(p, x, y, 140, 120, solid(1, 1, 1, 0.01), { effects: [{ ...behind(20), ...slow }] }); },
+      "progressive text": (x, y, p) => text(p, x, y, LOREM, 10, { textAutoResize: "HEIGHT", effects: [{ ...blur(8), ...slow }] }).resize(140, 100),
+      "behind in a card": (x, y, p) => { const f = frame(p, x, y, 140, 120, gradient("LINEAR", RAINBOW), { clipsContent: true, cornerRadius: 20 }); oval(f, 60, 20, 60, 60, solid(1)); frame(f, 0, 70, 140, 50, solid(1, 1, 1, 0.3), { effects: [behind(12)] }); },
+      "with a shadow": (x, y, p) => rect(p, x + 25, y + 20, 90, 70, solid(0.3, 0.7, 0.5), { effects: [blur(4), shadow()] }),
+      "behind turned": (x, y, p) => { bars(p, x, y); rect(p, x + 15, y + 40, 100, 60, solid(1, 1, 1, 0.3), { effects: [behind(10)], cornerRadius: 12, rotation: 30 }); },
+      "behind in a turned frame": (x, y, p) => { const f = frame(p, x + 10, y + 40, 110, 80, gradient("LINEAR", RAINBOW), { rotation: 20 }); oval(f, 30, 10, 50, 50, solid(1)); rect(f, 20, 25, 70, 40, solid(0, 0, 0, 0.2), { effects: [behind(8)] }); },
+    });
+  },
+
+  async textures() {
+    const noise = (more) => ({ type: "NOISE", noiseType: "MONOTONE", noiseSize: 2, density: 0.5, color: { r: 0, g: 0, b: 0, a: 0.6 }, visible: true, ...more });
+    const texture = (more) => ({ type: "TEXTURE", noiseSize: 4, radius: 8, clipToShape: false, visible: true, ...more });
+    const glass = (more = {}) => ({ type: "GLASS", visible: true, lightIntensity: 0.6, lightAngle: 45, refraction: 0.6, depth: 14, dispersion: 0.3, radius: 4, ...more });
+    const lens = (more, cornerRadius = 24) => (x, y, p) => {
+      for (let i = 0; i < 12; i++) rect(p, x, y + i * 10, 140, 5, solid(0.2 + (i % 3) * 0.3, 0.4, 0.9 - i * 0.06));
+      frame(p, x + 20, y + 20, 100, 80, solid(1, 1, 1, 0.1), { cornerRadius, effects: [glass(more)] });
+    };
+    await cells({
+      noise: (x, y, p) => rect(p, x, y, 140, 120, solid(0.9, 0.7, 0.4), { effects: [noise()] }),
+      "noise fine": (x, y, p) => rect(p, x, y, 140, 120, solid(0.9, 0.7, 0.4), { effects: [noise({ noiseSize: 0.5, density: 0.8 })] }),
+      "noise two colors": (x, y, p) => rect(p, x, y, 140, 120, solid(0.9), { effects: [noise({ noiseType: "DUOTONE", noiseSize: 4, secondaryColor: { r: 1, g: 0, b: 0, a: 0.7 } })] }),
+      "noise of every color": (x, y, p) => rect(p, x, y, 140, 120, solid(0.5), { effects: [noise({ noiseType: "MULTITONE", noiseSize: 3, opacity: 0.6 })] }),
+      "noise on a circle": (x, y, p) => oval(p, x + 10, y, 120, 120, gradient("LINEAR"), { effects: [noise({ noiseSize: 1.5 }), shadow()] }),
+      texture: (x, y, p) => rect(p, x + 10, y + 10, 120, 100, solid(0.3, 0.5, 0.8), { effects: [texture()] }),
+      "texture clipped": (x, y, p) => rect(p, x + 10, y + 10, 120, 100, gradient("LINEAR", RAINBOW), { effects: [texture({ noiseSize: 8, radius: 14, clipToShape: true })] }),
+      "texture on text": (x, y, p) => text(p, x, y + 30, "Rough", 44, { style: "Black", effects: [texture({ noiseSize: 2, radius: 5 })] }),
+      glass: lens(),
+      "glass frosted": lens({ radius: 20, dispersion: 0 }),
+      "glass thick": lens({ depth: 40, refraction: 1 }, 40),
+      "glass square": lens({ depth: 10 }, 0),
+      "glass on glass": (x, y, p) => { lens()(x, y, p); frame(p, x + 60, y + 50, 70, 60, solid(0.5, 0.7, 1, 0.1), { cornerRadius: 30, effects: [glass({ depth: 20 })] }); },
+    });
+  },
+
+  async glass() {
+    const photo = await picture(400, 300);
+    const glass = (more = {}) => ({ type: "GLASS", visible: true, lightIntensity: 0.6, lightAngle: 45, refraction: 0.8, depth: 20, dispersion: 0.3, radius: 3, ...more });
+    const bars = (p, x, y) => { for (let i = 0; i < 12; i++) rect(p, x, y + i * 10, 140, 5, solid(0.2 + (i % 3) * 0.3, 0.4, 0.9 - i * 0.06)); };
+    const lens = (make, more) => (x, y, p) => { bars(p, x, y); Object.assign(make(p, x, y), { effects: [glass(more)] }); };
+    const clear = solid(1, 1, 1, 0.1);
+    const box = (more = {}) => (p, x, y) => frame(p, x + 20, y + 20, 100, 80, clear, { cornerRadius: 24, ...more });
+    await cells({
+      "a circle": lens((p, x, y) => oval(p, x + 20, y + 10, 100, 100, clear)),
+      "an oval": lens((p, x, y) => oval(p, x + 5, y + 25, 130, 70, clear)),
+      "a star": lens((p, x, y) => star(p, x + 10, y, 120, 120, clear)),
+      "half a ring": lens((p, x, y) => oval(p, x + 10, y + 5, 120, 120, clear, { arcData: { startingAngle: 0, endingAngle: 4, innerRadius: 0.4 } })),
+      text: lens((p, x, y) => text(p, x, y + 10, "Aa", 90, { style: "Black", fills: clear })),
+      "uneven corners": lens(box({ topLeftRadius: 40, topRightRadius: 0, bottomRightRadius: 20, bottomLeftRadius: 8 })),
+      "smooth corners": lens(box({ cornerRadius: 36, cornerSmoothing: 1 })),
+      "smooth uneven": lens(box({ topLeftRadius: 36, topRightRadius: 10, bottomRightRadius: 24, bottomLeftRadius: 0, cornerSmoothing: 0.6 })),
+      turned: lens((p, x, y) => frame(p, x + 10, y + 50, 100, 60, clear, { cornerRadius: 20, rotation: 25 })),
+      "a turned oval": lens((p, x, y) => oval(p, x + 15, y + 45, 100, 60, clear, { rotation: 20 })),
+      "lit from above": lens(box(), { lightAngle: 90, lightIntensity: 1 }),
+      "lit from the right": lens(box(), { lightAngle: 0, lightIntensity: 1 }),
+      "not lit": lens(box(), { lightIntensity: 0 }),
+      "all dispersed": lens(box(), { dispersion: 1, depth: 40 }),
+      "a pill": lens((p, x, y) => frame(p, x + 5, y + 40, 130, 40, clear, { cornerRadius: 20 }), { depth: 30 }),
+      "over a photo": (x, y, p) => { rect(p, x, y, 140, 120, image(photo)); frame(p, x + 15, y + 30, 110, 60, solid(1, 1, 1, 0.15), { cornerRadius: 30, effects: [glass({ radius: 6 }), shadow()] }); },
+      "with things in it": (x, y, p) => { bars(p, x, y); const f = frame(p, x + 10, y + 20, 120, 80, clear, { cornerRadius: 20, clipsContent: true, strokes: solid(1, 1, 1, 0.6), strokeWeight: 1, effects: [glass()] }); text(f, 14, 14, "Glass", 24, { style: "Bold" }); oval(f, 80, 45, 50, 50, solid(0.9, 0.3, 0.4)); },
+      "in a card": (x, y, p) => { const f = frame(p, x, y, 140, 120, gradient("LINEAR", RAINBOW), { clipsContent: true, cornerRadius: 20 }); oval(f, 60, 20, 60, 60, solid(1)); frame(f, 20, 60, 140, 80, clear, { cornerRadius: 24, effects: [glass()] }); },
+      "half there": lens(box({ opacity: 0.5 })),
+      "over nothing": (x, y, p) => frame(p, x + 20, y + 20, 100, 80, clear, { cornerRadius: 24, effects: [glass()] }),
+    });
+  },
+
+  async masks() {
+    const photo = await picture(400, 300);
+    const stripes = (p, x, y) => Array.from({ length: 7 }, (_, i) => rect(p, x + i * 20, y, 20, 120, solid(0.9 - i * 0.12, 0.3 + i * 0.08, 0.3 + i * 0.1)));
+    const circle = (p, x, y, fills = solid(0)) => oval(p, x + 20, y + 10, 100, 100, fills);
+    const full = (p, x, y, fills) => rect(p, x, y, 140, 120, fills);
+    const by = (make, type) => (x, y, p) => mask(make(p, x, y), stripes(p, x, y), p, type);
+    const across = (a, b) => gradient("LINEAR", [a, b]);
+    await cells({
+      "by a circle": by(circle),
+      "by text": by((p, x, y) => text(p, x, y + 20, "MASK", 50, { style: "Black" })),
+      "by a gradient": by((p, x, y) => full(p, x, y, across(stop(0, 0, 0, 0, 0), stop(1, 0, 0, 0))), "ALPHA"),
+      "by half there": by((p, x, y) => circle(p, x, y, solid(0, 0, 0, 0.5)), "ALPHA"),
+      "by outline": by((p, x, y) => circle(p, x, y, solid(0, 0, 0, 0.2)), "VECTOR"),
+      "by luminance": by((p, x, y) => full(p, x, y, across(stop(0, 0, 0, 0), stop(1, 1, 1, 1))), "LUMINANCE"),
+      "by a blur": by((p, x, y) => oval(p, x + 30, y + 20, 80, 80, solid(0), { effects: [blur(12)] }), "ALPHA"),
+      "by a group": by((p, x, y) => group([oval(p, x, y, 70, 70, solid(0)), rect(p, x + 60, y + 50, 70, 60, solid(0))], p)),
+      "an image": (x, y, p) => mask(circle(p, x, y), [full(p, x, y, image(photo))], p),
+      "by an image": by((p, x, y) => full(p, x, y, image(photo)), "LUMINANCE"),
+      "a shadow": (x, y, p) => mask(rect(p, x, y, 100, 80, solid(0)), [rect(p, x + 20, y + 20, 90, 70, solid(1), { effects: [shadow()] })], p),
+      "a mask in a mask": (x, y, p) => mask(rect(p, x, y, 140, 60, solid(0)), [mask(circle(p, x, y), stripes(p, x, y), p)], p),
+      "in a frame": (x, y, p) => { const f = frame(p, x, y, 140, 120, solid(1), { clipsContent: true }); const m = oval(f, 20, 10, 100, 100, solid(0)); for (let i = 0; i < 4; i++) rect(f, i * 35, 0, 35, 120, solid(0.2 + i * 0.2, 0.5, 0.7)); m.isMask = true; },
+      "blending in it": (x, y, p) => mask(circle(p, x, y), [full(p, x, y, solid(1, 0.8, 0.3)), rect(p, x + 40, y + 30, 100, 60, solid(0.3, 0.6, 1), { blendMode: "MULTIPLY" })], p),
+      "half there as a whole": (x, y, p) => { mask(circle(p, x, y), stripes(p, x, y), p).opacity = 0.4; },
+    });
+  },
+
+  async blends() {
+    const modes = ["DARKEN", "MULTIPLY", "LINEAR_BURN", "COLOR_BURN", "LIGHTEN", "SCREEN", "LINEAR_DODGE", "COLOR_DODGE", "OVERLAY", "SOFT_LIGHT", "HARD_LIGHT", "DIFFERENCE", "EXCLUSION", "HUE", "SATURATION", "COLOR", "LUMINOSITY"];
+    const under = (p, x, y) => rect(p, x, y, 140, 120, gradient("LINEAR", RAINBOW));
+    const over = (p, x, y, blendMode) => rect(p, x + 20, y + 20, 100, 80, gradient("LINEAR", [stop(0, 0.1, 0.1, 0.1), stop(0.5, 0.2, 0.6, 0.9), stop(1, 0.95, 0.95, 0.95)], turned(90)), { blendMode });
+    const pair = (p, x, y) => [over(p, x, y, "MULTIPLY"), oval(p, x + 10, y + 40, 50, 50, solid(1, 0.5, 0.2))];
+    await cells({
+      ...Object.fromEntries(modes.map((mode) => [mode.toLowerCase(), (x, y, p) => { under(p, x, y); over(p, x, y, mode); }])),
+      "half there": (x, y, p) => { under(p, x, y); over(p, x, y, "MULTIPLY").opacity = 0.5; },
+      "kept in its group": (x, y, p) => { under(p, x, y); group(pair(p, x, y), p, { blendMode: "NORMAL" }); },
+      "through its group": (x, y, p) => { under(p, x, y); group(pair(p, x, y), p, { blendMode: "PASS_THROUGH" }); },
+      "a group that blends": (x, y, p) => { under(p, x, y); group([oval(p, x + 10, y + 10, 80, 80, solid(1, 0.5, 0.2)), rect(p, x + 50, y + 40, 80, 70, solid(0.2, 0.5, 1))], p, { blendMode: "DIFFERENCE" }); },
+      "with the page": (x, y, p) => { over(p, x, y, "DIFFERENCE"); oval(p, x, y + 50, 70, 70, solid(0, 1, 0), { blendMode: "EXCLUSION" }); },
+      "in a frame that clips": (x, y, p) => rect(frame(p, x, y, 140, 120, gradient("LINEAR", TWO), { clipsContent: true, cornerRadius: 24 }), 60, 50, 100, 90, solid(0.9, 0.9, 0.2), { blendMode: "COLOR_BURN" }),
+      "one on another": (x, y, p) => { under(p, x, y); over(p, x, y, "SCREEN"); rect(p, x + 40, y, 50, 120, solid(0.8, 0.3, 0.3), { blendMode: "HUE" }); },
+      "under a blur": (x, y, p) => { under(p, x, y); over(p, x, y, "OVERLAY"); rect(p, x + 50, y + 30, 80, 60, solid(1, 1, 1, 0.2), { effects: [behind(8)] }); },
+    });
+  },
+
+  async clips() {
+    const fill = (f) => { oval(f, -20, -20, 80, 80, solid(0.9, 0.3, 0.3)); rect(f, 70, 60, 100, 80, gradient("LINEAR")); text(f, 10, 50, "Clipped text runs on", 18); return f; };
+    const clip = (more, w = 120, h = 100) => (x, y, p) => fill(frame(p, x + 10, y + 10, w, h, solid(1), { clipsContent: true, ...more }));
+    const pale = solid(0.8, 0.85, 1);
+    await cells({
+      square: clip({}),
+      rounded: clip({ cornerRadius: 24 }),
+      "not clipped": clip({ clipsContent: false }),
+      "stroked inside": clip({ cornerRadius: 24, strokes: solid(0.2), strokeWeight: 6, strokeAlign: "INSIDE" }),
+      "stroked outside": clip({ cornerRadius: 24, strokes: solid(0.2), strokeWeight: 6, strokeAlign: "OUTSIDE" }),
+      turned: (x, y, p) => { const f = clip({ cornerRadius: 16 }, 100, 80)(x, y, p); f.rotation = 18; f.y = y + 35; },
+      "in another": (x, y, p) => fill(frame(frame(p, x, y, 130, 110, pale, { clipsContent: true, cornerRadius: 40 }), 30, 30, 120, 100, solid(1), { clipsContent: true, cornerRadius: 20 })),
+      "in another turned": (x, y, p) => { fill(frame(frame(p, x + 10, y, 110, 110, pale, { clipsContent: true }), 20, 60, 90, 70, solid(1), { clipsContent: true, cornerRadius: 10 })).rotation = 30; },
+      "at a fraction": (x, y, p) => { const f = clip({ cornerRadius: 10 }, 99.5, 80.25)(x, y, p); f.x += 0.4; f.y += 0.7; },
+      "half there": clip({ cornerRadius: 24, opacity: 0.5 }),
+      "with a shadow": clip({ cornerRadius: 24, effects: [shadow()] }),
+      "a blur cut off": (x, y, p) => oval(frame(p, x + 10, y + 10, 120, 100, solid(1), { clipsContent: true, cornerRadius: 16 }), 50, 40, 90, 90, solid(0.2, 0.4, 1), { effects: [blur(16)] }),
+      "a row of them": (x, y, p) => { for (let i = 0; i < 4; i++) oval(frame(p, x + i * 35, y, 35, 120, solid(0.2 + i * 0.1, 0.3, 0.6), { clipsContent: true }), -10, 30, 55, 55, solid(1, 1, 1, 0.5)); },
+      smooth: clip({ cornerRadius: 34, cornerSmoothing: 1 }),
+      "filled to its edges": (x, y, p) => rect(frame(p, x + 10, y + 10, 120, 100, solid(1), { clipsContent: true, cornerRadius: 24 }), 0, 0, 120, 100, solid(0.2, 0.2, 0.25)),
+    });
+  },
+
+  async transforms() {
+    const tile = (p, x, y) => { const f = frame(p, x + 25, y + 25, 90, 60, gradient("LINEAR"), { cornerRadius: 8 }); text(f, 8, 8, "Aa", 24, { fills: solid(1) }); rect(f, 60, 34, 20, 16, solid(1, 0.9, 0.3)); return f; };
+    const by = (a, b, c, d, e, f) => (x, y, p) => { tile(p, x, y).relativeTransform = [[a, b, x + c], [d, e, y + f]]; };
+    const spun = (degrees) => { const a = (degrees * Math.PI) / 180, c = Math.cos(a), s = Math.sin(a); return by(c, -s, 70 - 45 * c + 30 * s, s, c, 60 - 45 * s - 30 * c); };
+    await cells({
+      "turned 15": spun(15),
+      "turned 45": spun(45),
+      "turned 90": spun(90),
+      "turned 180": spun(180),
+      "turned 0.5": spun(0.5),
+      "flipped across": by(-1, 0, 115, 0, 1, 25),
+      "flipped down": by(1, 0, 25, 0, -1, 85),
+      "at a fraction": (x, y, p) => { const n = tile(p, x, y); n.x += 0.37; n.y += 0.61; },
+      "turned in turned": (x, y, p) => { const f = frame(p, x + 10, y + 40, 100, 80, solid(0.85), { clipsContent: false, rotation: 12 }); rect(f, 20, 30, 50, 40, solid(0.3, 0.4, 0.9)).rotation = -30; text(f, 10, 5, "Nested", 16).rotation = 10; },
+      "a ring of them": (x, y, p) => { for (let i = 0; i < 12; i++) rect(p, x + 70, y + 60, 40, 6, solid(0.1 + i * 0.07, 0.4, 0.8)).rotation = i * 30; },
+    });
+  },
+
+  async patterns() {
+    const p = figma.currentPage;
+    const source = frame(p, 2000, 0, 24, 24, solid(1, 0.95, 0.85));
+    oval(source, 4, 4, 10, 10, solid(0.9, 0.4, 0.2));
+    rect(source, 14, 14, 8, 8, solid(0.2, 0.4, 0.9));
+    group([source]);
+    const paint = (more) => [{ type: "PATTERN", sourceNodeId: source.id, tileType: "RECTANGULAR", scalingFactor: 1, spacing: { x: 0, y: 0 }, horizontalAlignment: "START", ...more }];
+    const filled = (more, make = (x, y, p) => rect(p, x, y, 140, 120)) => (x, y, p) => make(x, y, p).setFillsAsync(paint(more));
+    await cells({
+      plain: filled({}),
+      spaced: filled({ spacing: { x: 0.5, y: 0.25 } }),
+      bigger: filled({ scalingFactor: 2.3 }),
+      smaller: filled({ scalingFactor: 0.4 }),
+      "offset rows": filled({ tileType: "HORIZONTAL_HEXAGONAL" }),
+      "offset columns": filled({ tileType: "VERTICAL_HEXAGONAL" }),
+      centered: filled({ horizontalAlignment: "CENTER", scalingFactor: 1.7 }),
+      "in a circle": filled({}, (x, y, p) => oval(p, x + 10, y, 120, 120)),
+      "see-through": async (x, y, p) => { rect(p, x, y, 140, 60, solid(0)); await rect(p, x, y, 140, 120).setFillsAsync(paint({ opacity: 0.5 })); },
+      turned: async (x, y, p) => { const n = rect(p, x + 5, y + 5, 90, 80); await n.setFillsAsync(paint({})); n.rotation = -15; n.x = x + 35; },
+      "on a stroke": (x, y, p) => rect(p, x + 15, y + 15, 110, 90, [], { strokeWeight: 24 }).setStrokesAsync(paint({})),
+    });
+  },
+
+  // What shares an edge meets without a line of what's under it, which
+  // `seams.rs` looks for at many zooms
+  async seams() {
+    const dark = solid(0.12, 0.13, 0.18), p = figma.currentPage;
+    await cells({
+      "rows that touch": (x, y, p) => { for (let i = 0; i < 12; i++) rect(p, x, y + i * 10, 140, 10, dark); },
+      "columns at fractions": (x, y, p) => { for (let i = 0; i < 12; i++) rect(p, x + (i * 140) / 12, y, 140 / 12, 120, dark); },
+      "a grid that touches": (x, y, p) => { for (let i = 0; i < 48; i++) rect(p, x + (i % 8) * 17.5, y + Math.floor(i / 8) * 20, 17.5, 20, dark); },
+      "halves of a square": (x, y, p) => { vector(p, x, y, "M 0 0 L 140 0 L 0 120 Z", dark); vector(p, x, y, "M 140 0 L 140 120 L 0 120 Z", dark); },
+      "in a mask": (x, y, p) => mask(rect(p, x, y, 140, 120, solid(0), { cornerRadius: 20 }), Array.from({ length: 8 }, (_, i) => rect(p, x, y + i * 15, 140, 15, dark)), p),
+      "in a rounded clip": (x, y, p) => { const f = frame(p, x, y, 140, 120, solid(1), { clipsContent: true, cornerRadius: 20 }); for (let i = 0; i < 8; i++) rect(f, 0, i * 15, 140, 15, dark); },
+      "a fill over a fill": (x, y, p) => { rect(p, x, y, 140, 120, solid(1)); rect(p, x, y, 140, 120, dark); },
+      "a card's separator": (x, y, p) => { const f = frame(p, x, y, 140, 120, solid(1), { clipsContent: true, cornerRadius: 12 }); rect(f, 0, 0, 140, 60, dark); rect(f, 0, 60, 140, 1, dark); rect(f, 0, 61, 140, 59, dark); },
+      "a stroke inside its edge": (x, y, p) => rect(p, x, y, 140, 120, dark, { strokes: dark, strokeWeight: 5, strokeAlign: "INSIDE", cornerRadius: 16 }),
+      "a stroke outside its edge": (x, y, p) => rect(p, x + 8, y + 8, 124, 104, dark, { strokes: dark, strokeWeight: 8, strokeAlign: "OUTSIDE", cornerRadius: 16 }),
+      "see-through that touch": (x, y, p) => { for (let i = 0; i < 8; i++) rect(p, x + i * 17.5, y, 17.5, 120, solid(0.1, 0.1, 0.3, 0.6)); },
+      "turned that touch": (x, y, p) => { const g = group(Array.from({ length: 6 }, (_, i) => rect(p, x + i * 15, y, 15, 70, dark)), p); g.rotation = -17; g.x = x + 30; g.y = y + 10; },
+      "clips that touch": (x, y, p) => { for (let i = 0; i < 3; i++) rect(frame(p, x, y + i * 40, 140, 40, dark, { clipsContent: true }), 0, 0, 140, 40, dark); },
+      "images that touch": async (x, y, p) => { const canvas = new OffscreenCanvas(40, 40), g = canvas.getContext("2d"); g.fillStyle = "rgb(31,33,46)"; g.fillRect(0, 0, 40, 40); const { hash } = figma.createImage(new Uint8Array(await (await canvas.convertToBlob()).arrayBuffer())); for (let i = 0; i < 4; i++) rect(p, x + i * 35, y, 35, 120, image(hash)); },
+      "gradients that touch": (x, y, p) => { for (let i = 0; i < 4; i++) rect(p, x + i * 35, y, 35, 120, gradient("LINEAR", [stop(0, 0.12, 0.13, 0.18), stop(1, 0.12, 0.13, 0.18)], turned(90))); },
+    });
+  },
+
+  // One color, then one slow gradient, across every tile's edge
+  async wide() {
+    rect(figma.currentPage, 0, 0, 6000, 4000, solid(0.2, 0.4, 0.7));
+    rect(figma.currentPage, 0, 4000, 6000, 4000, gradient("LINEAR", [stop(0, 0.1, 0.1, 0.3), stop(1, 0.9, 0.5, 0.3)], turned(30)));
+  },
+
+  // What apps look like: cards, lists, a table, a phone
+  async interface() {
+    const p = figma.currentPage, photo = await picture(600, 400, "jpeg");
+    const app = frame(p, 0, 0, 880, 600, solid(0.97, 0.97, 0.98), { cornerRadius: 12, clipsContent: true });
+    group([app]);
+    const side = frame(app, 0, 0, 180, 600, solid(1), { strokes: solid(0.9), strokeWeight: 1 });
+    oval(side, 16, 16, 24, 24, gradient("ANGULAR"));
+    text(side, 48, 19, "Workspace", 13, { style: "Semi Bold" });
+    ["Home", "Projects", "Drafts", "Shared with you", "Archive", "Settings"].forEach((name, i) => {
+      const row = frame(side, 8, 60 + i * 34, 164, 30, i === 1 ? solid(0.93, 0.95, 1) : [], { cornerRadius: 6 });
+      rect(row, 8, 8, 14, 14, solid(i === 1 ? 0.3 : 0.7), { cornerRadius: 3 });
+      text(row, 30, 7, name, 12, { style: i === 1 ? "Semi Bold" : "Regular" });
+    });
+    text(app, 204, 22, "Projects", 22, { style: "Bold" });
+    const button = frame(app, 760, 20, 96, 32, solid(0.15, 0.4, 1), { cornerRadius: 8, effects: [shadow({ radius: 4, offset: { x: 0, y: 1 }, color: { r: 0, g: 0.2, b: 0.7, a: 0.4 } }), inner({ radius: 0, offset: { x: 0, y: 1 }, color: { r: 1, g: 1, b: 1, a: 0.25 } })] });
+    text(button, 14, 8, "New project", 11, { fills: solid(1), style: "Medium" });
+    for (let i = 0; i < 4; i++) card(app, 204 + i * 166, 70, 154, 130, i);
+    const table = frame(app, 204, 220, 420, 360, solid(1), { cornerRadius: 10, strokes: solid(0.9), strokeWeight: 1, clipsContent: true });
+    for (let i = 0; i < 9; i++) {
+      const row = frame(table, 0, i * 40, 420, 40, i === 0 ? solid(0.97, 0.97, 0.98) : []);
+      line(row, 0, 40, 420, 1, { strokes: solid(0.93) });
+      if (i) rect(row, 12, 8, 24, 24, image(photo), { cornerRadius: 12 });
+      text(row, 46, 12, i ? `Project number ${i}` : "Name", 12, { style: i ? "Regular" : "Semi Bold" });
+      text(row, 220, 13, i ? ["Today", "Yesterday", "Last week"][i % 3] : "Edited", 11, { fills: solid(0.45) });
+      if (!i) continue;
+      const tag = frame(row, 330, 10, 64, 20, solid(...[[0.88, 0.97, 0.9], [1, 0.95, 0.85], [0.95, 0.9, 1]][i % 3]), { cornerRadius: 10 });
+      text(tag, 12, 4, ["Active", "Paused", "Review"][i % 3], 10, { fills: solid(...[[0.1, 0.5, 0.2], [0.7, 0.4, 0], [0.4, 0.2, 0.8]][i % 3]) });
+    }
+    const phone = frame(app, 660, 220, 180, 360, solid(0), { cornerRadius: 30, clipsContent: true, effects: [shadow({ radius: 30, offset: { x: 0, y: 12 } })] });
+    const screen = frame(phone, 5, 5, 170, 350, image(photo), { cornerRadius: 26, clipsContent: true });
+    frame(screen, 12, 240, 146, 98, solid(1, 1, 1, 0.25), { cornerRadius: 18, effects: [behind(16)], strokes: solid(1, 1, 1, 0.4), strokeWeight: 1 });
+    text(screen, 24, 252, "Good evening", 16, { fills: solid(1), style: "Bold" });
+    text(screen, 24, 274, "3 things left today", 11, { fills: solid(1, 1, 1, 0.8) });
+    rect(screen, 55, 6, 60, 16, solid(0), { cornerRadius: 8 });
+  },
+
+  // Thousands of small things, as a big file shows far out
+  async dense() {
+    const p = figma.currentPage;
+    for (let j = 0; j < 12; j++) for (let i = 0; i < 16; i++) {
+      const f = frame(p, i * 260, j * 200, 240, 180, solid(1), { cornerRadius: 8, clipsContent: true });
+      const hue = ((i * 7 + j * 3) % 10) / 10;
+      rect(f, 0, 0, 240, 24, solid(hue, 0.5, 1 - hue));
+      for (let k = 0; k < 9; k++) rect(f, 10 + (k % 3) * 76, 34 + Math.floor(k / 3) * 34, 68, 26, solid(0.6 + ((k * i) % 4) * 0.1, 0.75, 0.9 - (k % 3) * 0.1), { cornerRadius: 4 });
+      if ((i + j) % 2 === 0) text(f, 10, 142, `Screen ${j * 16 + i}`, 14, { style: "Semi Bold" });
+      if ((i + j) % 5 === 0) f.effects = [shadow()];
+    }
+    // Not in one group, so each is drawn and kept on its own
+    for (const f of [...p.children]) group([f]);
+  },
+
+  // Far from the middle of the canvas, where a float has few bits left for
+  // what's after the point
+  async faraway() {
+    const p = figma.currentPage;
+    for (const [x, y] of [[0, 0], [100000, 0], [0, -250000], [400000, 400000]]) {
+      rect(p, x, y, 140, 120, gradient("LINEAR"), { cornerRadius: 16 });
+      text(p, x + 160, y, "Far away", 24, { style: "Bold" });
+      line(p, x, y + 140, 300, 1);
+      oval(p, x + 160.3, y + 40.7, 60, 60, solid(0.9, 0.3, 0.3), { effects: [shadow()] });
+      for (let i = 0; i < 6; i++) rect(p, x + i * 23.4, y + 160, 23.4, 40, solid(0.12, 0.13, 0.18));
+    }
+  },
+
+  async sections() {
+    const make = (parent, x, y, w, h, name, fills) => { const s = figma.createSection(); parent.appendChild(s); s.resizeWithoutConstraints(w, h); return Object.assign(s, { x, y, name, fills }); };
+    const p = figma.currentPage;
+    const a = make(p, 0, 40, 380, 260, "A section", solid(0.9, 0.95, 1));
+    card(a, 20, 30);
+    oval(a, 250, 40, 90, 90, solid(0.9, 0.5, 0.3));
+    rect(make(a, 20, 170, 200, 70, "Inside another", solid(1, 0.95, 0.85)), 12, 12, 60, 40, solid(0.3));
+    rect(make(p, 420, 40, 380, 260, "Half there", solid(0.2, 0.2, 0.3, 0.5)), 40, 40, 200, 120, gradient("LINEAR", RAINBOW), { blendMode: "MULTIPLY" });
+    const c = make(p, 0, 360, 380, 200, "With a mask", solid(1));
+    const m = oval(c, 20, 20, 140, 140, solid(0));
+    for (let i = 0; i < 8; i++) rect(c, i * 40, 0, 40, 200, solid(0.2 + i * 0.1, 0.4, 0.8));
+    m.isMask = true;
+    const d = make(p, 420, 360, 380, 200, "Holds frames", solid(0.95));
+    text(frame(d, 30, 40, 150, 120, solid(1), { effects: [shadow()] }), 10, 10, "In a section", 14);
+    frame(d, 210, 40, 140, 120, solid(0.8, 1, 0.9));
+  },
+
+  async dark() {
+    const p = figma.currentPage;
+    p.backgrounds = solid(0.11, 0.11, 0.12);
+    rect(p, 20, 20, 200, 140, solid(0.16, 0.16, 0.18), { cornerRadius: 14, strokes: solid(1, 1, 1, 0.08), strokeWeight: 1, effects: [shadow({ radius: 24 })] });
+    text(p, 40, 36, "On a dark page", 16, { fills: solid(1) });
+    text(p, 40, 62, LOREM, 11, { fills: solid(1, 1, 1, 0.55), textAutoResize: "HEIGHT" }).resize(160, 80);
+    oval(p, 260, 20, 160, 160, gradient("RADIAL", [stop(0, 0.4, 0.5, 1, 0.8), stop(1, 0.4, 0.5, 1, 0)]));
+    rect(p, 460, 20, 160, 140, solid(1, 1, 1, 0.05), { effects: [behind(20)], cornerRadius: 20 });
+    rect(p, 20, 200, 160, 120, solid(1), { blendMode: "DIFFERENCE" });
+    rect(p, 220, 200, 160, 120, solid(1, 0.4, 0.2), { blendMode: "SCREEN" });
+    rect(p, 420, 200, 200, 120, gradient("LINEAR", RAINBOW), { blendMode: "OVERLAY" });
+  },
+
+  // No background, so the checkerboard shows through
+  async clear() {
+    const p = figma.currentPage;
+    p.backgrounds = solid(1, 1, 1, 1, { visible: false });
+    rect(p, 20, 20, 200, 140, solid(0.2, 0.5, 1, 0.5));
+    oval(p, 260, 20, 160, 160, solid(1, 0.4, 0.3), { effects: [shadow({ radius: 24 })] });
+    rect(p, 460, 20, 160, 140, solid(0.4, 0.8, 0.3), { blendMode: "MULTIPLY" });
+    rect(p, 20, 200, 300, 120, solid(1, 1, 1, 0.2), { effects: [behind(10)] });
+    text(p, 360, 220, "Over nothing", 30, { style: "Bold" });
+  },
+
+  async shaders() {
+    const photo = await picture(800, 600, "jpeg");
+    const box = (more, fills = solid(0.3, 0.5, 0.9)) => (x, y, p) => rect(p, x + 10, y + 10, 120, 100, fills, { effects: [shader("dither")], ...more });
+    await cells({
+      effect: box(),
+      "on a photo": box({ cornerRadius: 16 }, image(photo)),
+      "on text": (x, y, p) => text(p, x, y + 30, "Shade", 50, { style: "Black", effects: [shader("gooey")] }),
+      "on a frame": (x, y, p) => { const f = frame(p, x, y, 140, 120, solid(1), { cornerRadius: 20, clipsContent: true, effects: [shader("dither")] }); oval(f, 70, 50, 100, 100, solid(0.9, 0.3, 0.4)); text(f, 12, 12, "In it", 22); },
+      turned: box({ rotation: 25, cornerRadius: 10 }),
+      "half there": (x, y, p) => { rect(p, x, y, 70, 120, solid(0.1)); box({ opacity: 0.5 })(x, y, p); },
+      blended: (x, y, p) => { rect(p, x, y, 140, 120, gradient("LINEAR", RAINBOW)); box({ blendMode: "MULTIPLY" })(x, y, p); },
+      "with a shadow": box({ effects: [shader("dither"), shadow()], cornerRadius: 24 }),
+      "over a blur": (x, y, p) => { for (let i = 0; i < 7; i++) rect(p, x + i * 20, y, 12, 120, solid(0.9 - i * 0.12, 0.3, 0.2)); box({ effects: [behind(8), shader("dither")] }, solid(1, 1, 1, 0.4))(x, y, p); },
+      "two of them": box({ effects: [shader("dither"), shader("gooey", {})] }),
+      "cut by a frame": (x, y, p) => rect(frame(p, x + 20, y + 20, 90, 80, solid(1), { clipsContent: true, cornerRadius: 30 }), -20, -20, 100, 80, solid(0.2, 0.7, 0.4), { effects: [shader("dither")] }),
+      fill: (x, y, p) => rect(p, x, y, 140, 120, [shader("mesh")]),
+      "fill of a shape": (x, y, p) => star(p, x + 10, y, 120, 120, [shader("mesh")]),
+      "fill turned": (x, y, p) => rect(p, x + 10, y + 50, 100, 70, [shader("mesh")], { rotation: 25, cornerRadius: 14 }),
+      "fill half there": (x, y, p) => rect(p, x, y, 140, 120, [...solid(1, 0.9, 0.3), shader("mesh", {}, { opacity: 0.5 })]),
+      "fill of text": (x, y, p) => text(p, x, y + 30, "Filled", 50, { style: "Black", fills: [shader("mesh")] }),
+      "fill with an effect": (x, y, p) => rect(p, x + 10, y + 10, 120, 100, [shader("mesh")], { effects: [shader("gooey")], cornerRadius: 12 }),
+      "masked": (x, y, p) => mask(oval(p, x + 20, y + 10, 100, 100, solid(0)), [rect(p, x, y, 140, 120, solid(0.8, 0.3, 0.6), { effects: [shader("dither")] })], p),
+    });
+  },
+
+  async turned3d() {
+    const turn = (n, rotateX, rotateY, rotateZ, translateZ = 0, more = {}) => Object.assign(n, { transform3d: { type: "FIXED_ORDER", translateZ, rotateX, rotateY, rotateZ, ...more } });
+    const scene = (n, perspective, preserve3d = true) => Object.assign(n, { scene3d: { perspective, preserve3d } });
+    const face = (parent, x = 30, y = 30, w = 80, h = 60, hue = 0) => { const f = frame(parent, x, y, w, h, gradient("LINEAR", hue ? RAINBOW : TWO), { cornerRadius: 8, strokes: solid(0.1), strokeWeight: 2 }); text(f, 8, 8, "3D", 20, { style: "Bold", fills: solid(1) }); return f; };
+    const stage = (perspective, make, keep = true, more = {}) => (x, y, p) => { const f = frame(p, x, y, 140, 120, solid(1), { clipsContent: false, ...more }); if (perspective !== null) scene(f, perspective, keep); make(f); };
+    await cells({
+      across: stage(null, (f) => turn(face(f), 0, 40, 0)),
+      down: stage(null, (f) => turn(face(f), 50, 0, 0)),
+      "every way": stage(null, (f) => turn(face(f), 30, 30, 30)),
+      "near the eye": stage(200, (f) => turn(face(f), 0, 40, 0)),
+      "far from the eye": stage(900, (f) => turn(face(f), 60, 0, 0)),
+      "through each other": stage(400, (f) => { turn(face(f), 0, 45, 0); turn(face(f, 30, 30, 80, 60, 1), 0, -45, 0); }),
+      "one behind another": stage(400, (f) => { turn(face(f, 10, 10), 0, 0, 0, -80); turn(face(f, 40, 40, 80, 60, 1), 0, 0, 0, 60); }),
+      "flat scene": stage(300, (f) => turn(face(f), 0, 50, 0), false),
+      "its back hidden": stage(400, (f) => { turn(face(f, 5, 30, 60), 0, 180, 0, 0, { backfaceVisible: false }); turn(face(f, 75, 30, 60, 60, 1), 0, 180, 0, 0, { backfaceVisible: true }); }),
+      "scene in a scene": stage(400, (f) => { const g = scene(frame(f, 20, 20, 100, 80, solid(0.9, 0.9, 0.95), { clipsContent: false }), 400); turn(g, 0, 30, 0); turn(face(g, 10, 10), 40, 0, 0, 20); }),
+      "with a shadow": stage(400, (f) => { turn(face(f), 0, 40, 0).effects = [shadow()]; }),
+      "with a blur": stage(400, (f) => { turn(face(f), 40, 0, 0).effects = [blur(3)]; }),
+      clipped: stage(300, (f) => turn(face(f, 70, 50, 100, 80), 0, -50, 0, 40), true, { clipsContent: true, cornerRadius: 20 }),
+      blending: stage(400, (f) => { turn(face(f), 0, 40, 0).blendMode = "MULTIPLY"; }, true, { fills: solid(0.95, 0.8, 0.3) }),
+      "text lying down": stage(250, (f) => turn(text(f, 10, 20, "Layers turned\nin three\ndimensions stay\nsharp", 15), 55, 0, 0)),
+    });
+  },
+};
