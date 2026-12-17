@@ -134,13 +134,42 @@ jobs:
           args: ${{ matrix.args }}
           releaseBody: ${{ needs.notes.outputs.body }}
 
+      # The latest.json this build uploaded, which has its own platforms at
+      # least, for publish to put together with the others
+      - uses: actions/upload-artifact@v4
+        with:
+          name: latest-${{ matrix.platform }}
+          path: latest.json
+          if-no-files-found: error
+          overwrite: true
+
   # Runs only once every build has succeeded, so the release (and the update
   # it offers) reaches every platform at once
   publish:
     needs: [notes, build]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: latest-*
+          path: manifests
+
+      # Builds finishing together can each replace latest.json with what they
+      # read before the others wrote theirs, so it's put together again from
+      # every build's own
       - env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_ID: ${{ needs.notes.outputs.release-id }}
-        run: gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false --jq .html_url
+        run: |
+          jq -s '.[0] + {platforms: (map(.platforms) | add)}' manifests/*/latest.json > latest.json
+          jq -r '.platforms | keys[]' latest.json
+          releases="repos/$GITHUB_REPOSITORY/releases"
+          for asset in $(gh api --paginate "$releases/$RELEASE_ID/assets" --jq '.[] | select(.name == "latest.json") | .id'); do
+            gh api -X DELETE "$releases/assets/$asset"
+          done
+          curl -fsS -o /dev/null -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Content-Type: application/json" \
+            --data-binary @latest.json \
+            "https://uploads.github.com/$releases/$RELEASE_ID/assets?name=latest.json"
+          gh api -X PATCH "$releases/$RELEASE_ID" -F draft=false --jq .html_url
