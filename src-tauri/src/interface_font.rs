@@ -91,7 +91,8 @@ pub async fn get_interface_fonts(webview: Webview) -> Option<Fonts> {
     if !crate::settings::from_settings_window(&webview) {
         return None;
     }
-    let mut installed = tauri::async_runtime::spawn_blocking(installed).await.unwrap_or_default();
+    let mut installed: Vec<String> =
+        tauri::async_runtime::spawn_blocking(installed).await.unwrap_or_default().iter().map(|name| name.trim().to_owned()).collect();
     // Hidden system fonts (macOS `.SF NS`) and vertical ones (Windows `@MS Gothic`)
     installed.retain(|name| !name.is_empty() && !name.starts_with(['.', '@']));
     installed.sort_by_cached_key(|name| name.to_lowercase());
@@ -139,9 +140,13 @@ fn installed() -> Vec<String> {
 #[cfg(windows)]
 fn installed() -> Vec<String> {
     use windows::Win32::Foundation::LPARAM;
-    use windows::Win32::Graphics::Gdi::{EnumFontFamiliesExW, GetDC, ReleaseDC, DEFAULT_CHARSET, LOGFONTW, TEXTMETRICW};
+    use windows::Win32::Graphics::Gdi::{EnumFontFamiliesExW, GetDC, ReleaseDC, DEFAULT_CHARSET, LOGFONTW, RASTER_FONTTYPE, TEXTMETRICW};
 
-    unsafe extern "system" fn add(font: *const LOGFONTW, _: *const TEXTMETRICW, _: u32, names: LPARAM) -> i32 {
+    unsafe extern "system" fn add(font: *const LOGFONTW, _: *const TEXTMETRICW, kind: u32, names: LPARAM) -> i32 {
+        // Bitmap fonts (System, Terminal, ...), which Chromium can't draw
+        if kind & RASTER_FONTTYPE != 0 {
+            return 1;
+        }
         let names = &mut *(names.0 as *mut Vec<String>);
         let face = &(*font).lfFaceName;
         let len = face.iter().position(|&c| c == 0).unwrap_or(face.len());
