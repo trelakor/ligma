@@ -5789,7 +5789,7 @@
 
   // Edit 3D before Crop in the bar Figma shows above the toolbar for a
   // selected image, for one 3D layer. Crop is told by its icon
-  const BAR = '[data-secondary-toolbelt="true"] [class*="secondary_toolbelt--secondaryToolbeltContainer"]';
+  const BAR = '[data-secondary-toolbelt="true"] > div';
   // By the shape of its frame, which Figma has drawn starting from
   // different corners
   const CROP = 'path[d*=".5.5V15h6V9"]';
