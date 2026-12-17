@@ -241,7 +241,7 @@ function placeOverlay(entry) {
       if (record.fill) record.view.setBounds(place)
       else if (record.bounds) record.view.setBounds(roundBounds([record.bounds[0] + place.x, record.bounds[1] + place.y, record.bounds[2], record.bounds[3]]))
     }
-    record.view.setVisible(shown)
+    record.view.setVisible(shown && record.visible !== false)
   }
 }
 
@@ -1024,7 +1024,12 @@ const viewCalls = {
     if (entry && entry.overlay) placeOverlay(entry)
     else if (!record.fullscreen) record.view.setBounds(roundBounds(bounds))
   },
-  setVisible: (record, value) => { record.visible = value; record.view.setVisible(value) },
+  setVisible: (record, value) => {
+    record.visible = value
+    const entry = windows.get(record.window)
+    if (entry && entry.overlay) placeOverlay(entry)
+    else record.view.setVisible(value)
+  },
   clip: (record, region) => {
     record.region = region || null
     record.view.setBackgroundColor(region ? '#00000000' : record.background)
