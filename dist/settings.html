@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <title>Settings</title>
 <!-- Settings window (Ligma > Settings…). Edits settings.json through
-     `get_settings` / `set_settings` in src-tauri/src/settings.rs; each
+     `get_settings` / `update_settings` in src-tauri/src/settings.rs; each
      change is saved and applied right away. Each category has its own
      page, picked in the sidebar, and the search above it finds a setting
      on any page (`runSearch`). Appearance picks the color scheme and
@@ -535,6 +535,7 @@
   .current-icon .label { display: flex; flex-direction: column; gap: 2px; }
   .current-icon .name { font-size: 13px; font-weight: 550; line-height: 20px; }
   #app-icon-error { color: var(--danger); }
+  #save-error { color: var(--danger); }
   .icons { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 4px; padding: 4px 12px 4px; }
   .icon-choice {
     display: flex;
@@ -960,6 +961,15 @@
       </label>
     </section>
     <section>
+      <h2>3D models</h2>
+      <label class="row" data-keywords="3d model glb gltf obj fbx stl drop import rotate light after effects">
+        <span class="label">Place 3D models
+          <div class="hint">Drop GLB, glTF, OBJ, FBX or STL files on the canvas to rotate, scale and light them</div>
+        </span>
+        <input type="checkbox" class="switch" id="three-d">
+      </label>
+    </section>
+    <section>
       <h2>AI actions</h2>
       <label class="row" data-keywords="free plan remove background select area local on device">
         <span class="label">Hide in free projects
@@ -1333,7 +1343,7 @@
     });
   }
   for (const el of document.querySelectorAll(".picker")) picker(el);
-  const fields = ["restore", "previews", "split-view", "uniform-split", "sleep", "sleep-after", "limit", "max-hidden", "snapshots", "game-mode", "figma-notifications", "whats-new-after-updates", "discord", "discord-file", "discord-hide-files", "discord-tool", "discord-invites", "discord-join-requests", "rail-plugins", "rail-widgets", "actions-plugins-tab", "layer-previews", "frame-colors", "frame-palette", "frame-tint", "adjustments-clipboard", "adjustments-bar", "hide-free-ai-actions", "local-remove-background", "use-background-model", "local-vectorize", "local-select-object", "local-heal", "local-upscale", "image-bar-icons", "copy-as-code", "lasso-fill", "effects-library", "classic-home", "new-home", "new-home-start", "new-home-tab-search", "ligma-mcp", "experimental-features", "renderer", "overlay-sync", "renderer-stats"];
+  const fields = ["restore", "previews", "split-view", "uniform-split", "sleep", "sleep-after", "limit", "max-hidden", "snapshots", "game-mode", "figma-notifications", "whats-new-after-updates", "discord", "discord-file", "discord-hide-files", "discord-tool", "discord-invites", "discord-join-requests", "rail-plugins", "rail-widgets", "actions-plugins-tab", "layer-previews", "frame-colors", "frame-palette", "frame-tint", "adjustments-clipboard", "adjustments-bar", "three-d", "hide-free-ai-actions", "local-remove-background", "use-background-model", "local-vectorize", "local-select-object", "local-heal", "local-upscale", "image-bar-icons", "copy-as-code", "lasso-fill", "effects-library", "classic-home", "new-home", "new-home-start", "new-home-tab-search", "ligma-mcp", "experimental-features", "renderer", "overlay-sync", "renderer-stats"];
   // Where you are in the file, per product: switch and setting
   const whereFields = {
     "discord-page": "discordShowPage",
@@ -1876,6 +1886,7 @@
     $("frame-tint").checked = settings.frameTint;
     $("adjustments-clipboard").checked = settings.adjustmentsClipboard;
     $("adjustments-bar").checked = settings.adjustmentsBar;
+    $("three-d").checked = settings.threeD;
     $("hide-free-ai-actions").checked = settings.hideFreeAiActions;
     $("local-remove-background").checked = settings.localRemoveBackground;
     $("use-background-model").checked = settings.useBackgroundModel;
@@ -1945,7 +1956,17 @@
     return Math.min(SCALES.at(-1), Math.max(SCALES[0], value));
   }
 
-  async function save(scale = typedScale(), changes = {}) {
+  // The settings Ligma last took, shown again when saving fails so the
+  // page never shows a setting that isn't in use
+  let applied = null;
+  let saves = 0;
+  let appliedSave = 0;
+  // What each save still on its way changes, kept over settings changed
+  // elsewhere meanwhile
+  const pending = new Map();
+
+  async function save(scale = typedScale(), changes = {}, changed = null) {
+    const before = settings;
     sleepAfter = whole($("sleep-after"), 1, sleepAfter);
     maxHidden = whole($("max-hidden"), 0, maxHidden);
     settings = {
@@ -1978,6 +1999,7 @@
       frameTint: $("frame-tint").checked,
       adjustmentsClipboard: $("adjustments-clipboard").checked,
       adjustmentsBar: $("adjustments-bar").checked,
+      threeD: $("three-d").checked,
       hideFreeAiActions: $("hide-free-ai-actions").checked,
       localRemoveBackground: $("local-remove-background").checked,
       useBackgroundModel: $("use-background-model").checked,
@@ -2001,10 +2023,36 @@
       ...changes,
     };
     show();
-    await invoke("set_settings", { settings });
+    // Only what changed is sent, and Ligma saves it over what it has, in
+    // the order sent, so a save doesn't undo one made since in Home
+    const sent = Object.fromEntries(Object.entries(settings).filter(([key, value]) => key in changes || JSON.stringify(value) !== JSON.stringify(before[key])));
+    $("save-error")?.remove();
+    if (!Object.keys(sent).length) return;
+    const attempt = ++saves;
+    pending.set(attempt, sent);
+    try {
+      const saved = await invoke("update_settings", { changes: sent });
+      if (attempt > appliedSave) [applied, appliedSave] = [saved, attempt];
+    } catch (error) {
+      console.warn("Couldn't save settings:", error);
+      if (!applied) return;
+      // What it changed goes back, unless a later save changes it again
+      const later = new Set([...pending].filter(([each]) => each > attempt).flatMap(([, each]) => Object.keys(each)));
+      const back = Object.keys(sent).filter((key) => !later.has(key));
+      if (!back.length) return;
+      settings = { ...settings, ...Object.fromEntries(back.map((key) => [key, applied[key]])) };
+      show();
+      const label = changed?.closest(".row")?.querySelector(".label");
+      if (!label) return;
+      const message = Object.assign(document.createElement("div"), { id: "save-error", className: "hint", textContent: "Couldn't save this setting" });
+      message.setAttribute("role", "alert");
+      label.append(message);
+    } finally {
+      pending.delete(attempt);
+    }
   }
 
-  for (const id of [...fields, ...Object.keys(whereFields), ...Object.keys(modeFields), "scale"]) $(id).addEventListener("change", () => save());
+  for (const id of [...fields, ...Object.keys(whereFields), ...Object.keys(modeFields), "scale"]) $(id).addEventListener("change", (event) => save(undefined, {}, event.target));
 
   // Number fields scrub like Figma's: drag one right to raise its value
   // and left to lower it, with Shift in steps of 10. A click without a
@@ -2328,12 +2376,13 @@
 
   invoke("get_theme").then(window.applyTheme);
   invoke("get_settings").then((loaded) => {
-    settings = loaded;
+    settings = applied = loaded;
     show();
   });
   // From Ligma, when settings change elsewhere (the toolbar's menu of modes)
   window.applySettings = (changed) => {
-    settings = changed;
+    applied = changed;
+    settings = Object.assign({ ...changed }, ...pending.values());
     show();
   };
 </script>

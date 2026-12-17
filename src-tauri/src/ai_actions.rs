@@ -2533,7 +2533,7 @@ const PAGE_JS: &str = r##"(() => {
       run: (bar, crop) => upscaleImage(bar, crop),
     },
   ];
-  const OURS = ["[data-ligma-adjustments-bar]", ...BUTTONS.map(({ attribute }) => `[${attribute}]`)].join(", ");
+  const OURS = ["[data-ligma-adjustments-bar]", "[data-ligma-3d-bar]", ...BUTTONS.map(({ attribute }) => `[${attribute}]`)].join(", ");
   const placeButtons = (bar, crop) => {
     let last = [...bar.querySelectorAll("[data-ligma-adjustments-bar]")].pop() ?? crop;
     for (const { attribute, on, label, icon, run } of BUTTONS) {
