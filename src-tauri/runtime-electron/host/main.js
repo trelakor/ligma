@@ -50,14 +50,13 @@ channel.on('data', chunk => {
   incomingLength += chunk.length
   for (;;) {
     if (incomingLength < 8) return
-    const buffer = incoming.length === 1 ? incoming[0] : Buffer.concat(incoming, incomingLength)
-    const jsonLength = buffer.readUInt32LE(0)
-    const bodyLength = buffer.readUInt32LE(4)
+    if (incoming[0].length < 8) incoming = [Buffer.concat(incoming, incomingLength)]
+    const jsonLength = incoming[0].readUInt32LE(0)
+    const bodyLength = incoming[0].readUInt32LE(4)
     const total = 8 + jsonLength + bodyLength
-    if (buffer.length < total) {
-      incoming = [buffer]
-      return
-    }
+    // Joined once the frame is all here, not at every read of a long one
+    if (incomingLength < total) return
+    const buffer = incoming.length === 1 ? incoming[0] : Buffer.concat(incoming, incomingLength)
     const message = JSON.parse(buffer.toString('utf8', 8, 8 + jsonLength))
     const body = buffer.subarray(8 + jsonLength, total)
     const rest = buffer.subarray(total)
