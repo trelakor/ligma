@@ -204,7 +204,8 @@ if (mainFrame) {
 // Drags of the types the app takes from this page (`on_drag_drop`) go to the app, not the page:
 // these listeners come first, being added before the page's own
 if (dragTypes.length) {
-  const taken = event => event.dataTransfer && dragTypes.some(type => event.dataTransfer.types.includes(type))
+  // Not the page's own events, whose data the page picks
+  const taken = event => event.isTrusted && event.dataTransfer && dragTypes.some(type => event.dataTransfer.types.includes(type))
   const take = event => {
     event.preventDefault()
     event.stopImmediatePropagation()
