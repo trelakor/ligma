@@ -2,7 +2,7 @@
 
 Every release needs a section here, headed `## <version> - <date>`, before it's tagged. The release workflow puts that section in the GitHub release notes and fails without it.
 
-## 0.47.0 - 2026-12-15
+## 0.47.0 - 2026-12-17
 
 - Drop a GLB, glTF, OBJ, FBX or STL file on the canvas to place it as a layer showing the model, with its .mtl, .bin and textures. FBX files bring their meshes, materials and textures, binary or text, from 2006 on. The files a model names are found in its folder by themselves, and a downloaded .zip can be dropped as it is. The model is kept on the layer, so anyone with Ligma can edit it again; without Ligma it's a plain image.
 - A dropped model's panel opens as it's placed, and Edit 3D in the image bar opens it again. Drag the preview to turn it, scroll to scale it, or focus it and use the arrow keys. 3D layers show a cube in the layers panel.
@@ -17,6 +17,10 @@ Every release needs a section here, headed `## <version> - <date>`, before it's 
 - One undo takes back a whole remove, hide or reorder in Ligma Effects, or a change to an effect under others, where it took several and showed half-made layers on the way.
 - Repeating a main component, or filling or scattering with one, makes instances of it rather than a new main component for every copy.
 - Reordering Ligma Effects while an effect is open says to close it first, where the rows stayed in the dropped order though nothing changed.
+- Saved plugins and widgets are back in the left sidebar and run from there again, after a Figma update hid them. Clicking a widget puts it on the canvas, and Remove takes a plugin off your saved list.
+- Development plugins are listed in the Actions panel again, and its Development filter shows only them.
+- Ligma's image tools show in the image bar for a selected image in free projects again, after another Figma update took them away.
+- People on other pages show on the pages list again, and clicking one follows them.
 
 ## 0.46.5 - 2026-12-15
 
