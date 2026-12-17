@@ -290,7 +290,11 @@ mod platform {
     use std::path::{Path, PathBuf};
 
     /// The window in front, from the X server (see x11.rs)
-    pub(super) fn front(_: &tauri::AppHandle) -> Option<super::Front> {
+    pub(super) fn front(app: &tauri::AppHandle) -> Option<super::Front> {
+        // On Wayland, the X server knows only XWayland's windows, so not Ligma's
+        if tauri::Manager::windows(app).values().any(|window| window.is_focused().unwrap_or(false)) {
+            return Some(super::Front { pid: std::process::id(), exe: None, game: false });
+        }
         let pid = crate::x11::front_pid()?;
         Some(super::Front { pid, exe: exe_path(pid), game: started_by_steam(pid) })
     }
