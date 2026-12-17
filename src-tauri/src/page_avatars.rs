@@ -45,7 +45,8 @@ pub const PAGE_JS: &str = r##"(() => {
       const source = Function.prototype.toString.call(require.m[id]);
       try {
         if (!found.store && source.includes(SIGNS.store)) {
-          const store = require(id).globalReduxStore;
+          // Whose export Figma no longer names
+          const store = Object.values(require(id)).find((value) => value !== window.store && typeof value?.getState === "function");
           if (store?.getState && store.subscribe) watchStore((found.store = store));
         } else if (!found.follow && source.includes(SIGNS.follow) && source.includes(".observeUser(")) {
           const exports = require(id);
