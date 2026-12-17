@@ -80,6 +80,11 @@ fn applications_dir() -> Option<PathBuf> {
 /// the main thread, as it runs `xdg-mime`. Call at launch, after
 /// `app_icon::init` has named the picked icon
 pub fn register(app: &AppHandle) {
+    // A Flatpak's entry is the one it exports, and its handlers are set
+    // outside, so nothing here would reach the desktop
+    if tauri_runtime_electron::flatpak() {
+        return;
+    }
     *BORROWED_FILE.lock().unwrap() = app.path().app_config_dir().ok().map(|dir| dir.join("borrowed-figma-handler"));
     {
         let mut icon = ICON.lock().unwrap();
@@ -103,6 +108,9 @@ pub fn register(app: &AppHandle) {
 /// Names `icon` in Ligma's entry from now on, or Ligma's own with None.
 /// `rewrite` writes the entry now, rather than at `register`
 pub fn set_icon(app: &AppHandle, icon: Option<PathBuf>, rewrite: bool) {
+    if tauri_runtime_electron::flatpak() {
+        return;
+    }
     *ICON.lock().unwrap() = icon.or_else(|| write_default_icon(app));
     if rewrite {
         std::thread::spawn(|| {
@@ -114,6 +122,9 @@ pub fn set_icon(app: &AppHandle, icon: Option<PathBuf>, rewrite: bool) {
 /// Points `figma://` at Ligma while a sign-in waits, keeping the app that
 /// had it for `restore`
 pub fn borrow() {
+    if tauri_runtime_electron::flatpak() {
+        return;
+    }
     let Some(current) = default_for(FIGMA).filter(|current| current != ENTRY) else {
         set_default(ENTRY, FIGMA);
         return;
@@ -146,6 +157,9 @@ pub fn restore() {
 
 /// Points `discord-<client_id>://` at this Ligma, off the main thread
 pub fn register_discord(client_id: &str) {
+    if tauri_runtime_electron::flatpak() {
+        return;
+    }
     let client_id = client_id.to_owned();
     std::thread::spawn(move || {
         let (file_name, mime_type) = (format!("discord-{client_id}.desktop"), format!("x-scheme-handler/discord-{client_id}"));

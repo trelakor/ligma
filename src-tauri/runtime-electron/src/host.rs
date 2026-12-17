@@ -86,12 +86,20 @@ fn host_directory() -> std::io::Result<PathBuf> {
 }
 
 impl Host {
-  /// Starts Electron at `executable` with `config` (read by host/main.js) and Chromium `args`
-  pub fn start(executable: &Path, config: Value, args: &[String]) -> std::io::Result<Started> {
+  /// Starts Electron at `executable` with `config` (read by host/main.js) and Chromium `args`,
+  /// through `wrapper` if there's one
+  pub fn start(wrapper: Option<&Path>, executable: &Path, config: Value, args: &[String]) -> std::io::Result<Started> {
     let (messages, theirs) = UnixStream::pair()?;
     let (questions, their_questions) = UnixStream::pair()?;
     let directory = host_directory()?;
-    let mut command = Command::new(executable);
+    let mut command = match wrapper {
+      Some(wrapper) => {
+        let mut command = Command::new(wrapper);
+        command.arg(executable);
+        command
+      }
+      None => Command::new(executable),
+    };
     command
       .arg(&directory)
       .args(args)

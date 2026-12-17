@@ -363,6 +363,21 @@ impl<T: UserEvent> Context<T> {
   }
 }
 
+/// Whether the app runs in a Flatpak
+pub fn flatpak() -> bool {
+  std::path::Path::new("/.flatpak-info").exists()
+}
+
+/// In a Flatpak, zypak from the Electron base app, which sandboxes Chromium's processes through
+/// Flatpak, as Flatpak allows neither user namespaces nor the setuid helper
+fn zypak() -> Option<PathBuf> {
+  if !flatpak() {
+    return None;
+  }
+  let paths = std::env::var_os("PATH")?;
+  std::env::split_paths(&paths).map(|dir| dir.join("zypak-wrapper")).find(|path| path.is_file())
+}
+
 /// Whether Chromium can sandbox its processes: through user namespaces, or else its setuid
 /// `chrome-sandbox` helper, owned by root, next to Electron. Without either Chromium won't start.
 /// An AppImage has the helper but mounts it without setuid, and Ubuntu 23.10 and later keep user
@@ -530,7 +545,8 @@ impl<T: UserEvent> ElectronRuntime<T> {
     });
     let executable = attrs.resolve_executable(name.as_deref());
     let mut electron_args = attrs.args.clone();
-    if !sandbox_available(&executable) {
+    let zypak = zypak();
+    if zypak.is_none() && !sandbox_available(&executable) {
       log::warn!("tauri-runtime-electron: Chromium's sandbox can't run here, without user namespaces or its setuid helper, so pages run without it");
       electron_args.push("--no-sandbox".to_owned());
     }
@@ -542,7 +558,7 @@ impl<T: UserEvent> ElectronRuntime<T> {
     {
       electron_args.push(format!("--xdg-activation-token={token}"));
     }
-    let started = Host::start(&executable, config, &electron_args)
+    let started = Host::start(zypak.as_deref(), &executable, config, &electron_args)
       .map_err(|error| Error::CreateWindow(format!("failed to start Electron at {}: {error}", executable.display()).into()))?;
     let mut messages = started.messages;
     // Electron says it's ready with the displays, which the app may ask for before any window
