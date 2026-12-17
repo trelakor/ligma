@@ -2076,7 +2076,8 @@ pub fn on_process_terminated(webview: &Webview) {
         };
         let hidden = {
             let state = app.state::<Tabs>().inner().0.lock().unwrap();
-            state.tabs.iter().find(|tab| tab.id == id).map(|tab| (!state.is_active(tab), tab.hidden_since))
+            let split = |tab: &Tab| state.splits.get(&tab.window).is_some_and(|pair| pair.contains(&tab.id));
+            state.tabs.iter().find(|tab| tab.id == id).map(|tab| (!state.is_active(tab) && !split(tab), tab.hidden_since))
         };
         match hidden {
             Some((true, since)) => sleep_now(&app, id, since),
