@@ -57,6 +57,8 @@ const ANOTHER: Allow = Allow { most: 255, some: 30_000, line: 8 };
 /// How the same scene drawn another way may differ
 fn near(scene: &str) -> Allow {
     match scene {
+        // Slower, more is drawn coarser first
+        "images" | "interface" | "masks" | "transforms" if software() => Allow { most: 128, ..SAMPLED },
         "images" | "interface" | "masks" | "transforms" => SAMPLED,
         _ => NEAR,
     }

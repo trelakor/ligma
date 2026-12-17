@@ -99,7 +99,7 @@ fn watched(test: &str, stage: &mut Stage, looks: &[Look], truth: &[Picture], pag
         fail(test, &[("shown", last), ("drawn there from nothing", end), ("differences", &last.differences(end))], "the window never showed where the view ended");
     }
     // Far fewer than any computer shows, unless the view's held
-    if shown.len() < looks.len() / 5 {
+    if shown.len() < looks.len() / if super::software() { 20 } else { 5 } {
         fail(test, &[], &format!("the view stood still: {} of {} steps were shown", shown.len(), looks.len()));
     }
 }

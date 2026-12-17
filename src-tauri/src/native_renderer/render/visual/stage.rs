@@ -270,6 +270,7 @@ const STOPPED: Duration = Duration::from_secs(5);
 impl Stage {
     /// `vello` off has Skia draw all of it, as where Vello can't start
     pub fn open(fixture: &Arc<Fixture>, vello: bool) -> Stage {
+        unsafe { SetUnhandledExceptionFilter(crashed) };
         let (send, receive) = channel();
         let requests = Arc::new(Requests::default());
         let (jobs, job_queue) = channel();
@@ -517,6 +518,17 @@ impl Stage {
         self.rest(Till::Shown);
         self.shown()
     }
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn SetUnhandledExceptionFilter(filter: unsafe extern "system" fn(*const *const u32) -> i32) -> *const std::ffi::c_void;
+}
+
+/// Says where, as the process otherwise only ends
+unsafe extern "system" fn crashed(exception: *const *const u32) -> i32 {
+    eprintln!("crashed with {:#x} in {}\n{}", unsafe { **exception }, std::thread::current().name().unwrap_or("a thread of something else's"), std::backtrace::Backtrace::force_capture());
+    0
 }
 
 /// A window that's never shown, for the layer frames are put in

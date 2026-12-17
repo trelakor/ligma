@@ -201,7 +201,9 @@ function run(group) {
         report(name, why);
       }
       const [first] = left;
-      if (first) report(first, `the renderer stopped in it, or in the test after, with exit code ${code >>> 0}. ${left.size - 1} more didn't run\n${said.trim().split("\n").slice(-6).join("\n")}`);
+      const crash = said.indexOf("crashed with ");
+      const last = crash < 0 ? said.trim().split("\n").slice(-6).join("\n") : said.slice(crash).trim();
+      if (first) report(first, `the renderer stopped in it, or in the test after, with exit code ${code >>> 0}. ${left.size - 1} more didn't run\n${last}`);
       done += left.size;
       resolve();
     });
