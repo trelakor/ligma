@@ -31,6 +31,46 @@ The installers have their own art, drawn in `assets/installer/installer.html` an
 
 The Windows installer is one click: it installs over any earlier version and opens Ligma. It's built from `src-tauri/installer/installer.nsi`, Tauri's NSIS template with Ligma's changes marked `Ligma:`. When it's opened by hand, it shows Ligma's own window in place of the NSIS wizard: a small WebView2 program in `src-tauri/installer/ui` that reads the wizard's progress and hands the wizard back if the install stops on an error. A first install, with no earlier Ligma in the registry, walks through a welcome (with a desktop shortcut checkbox), the install, a theme, saved to `settings.json` along with `last-version` so What's New stays quiet, and an Open Ligma button. Reinstalls show only the install and open Ligma by themselves. To see the first-install steps on a PC with Ligma, uninstall it first. `scripts/installer-ui.mjs` builds it before Tauri bundles (`beforeBundleCommand`), and without WebView2 the installer falls back to the wizard's progress page. The updater's `/P /UPDATE` installs never show either. The template is tied to the Tauri CLI version in `package-lock.json`, so when the CLI is upgraded, start from Tauri's new template and carry the marked changes over.
 
+## Testing what the native renderer draws
+
+`npm run test:renderer` draws pages and edits recorded from Figma with Ligma's renderer, in a window that's never shown, and checks every pixel. Run it after any change to the renderer. All of it takes about eight minutes on Windows, at idle priority so the computer stays usable, and part of it seconds:
+
+```powershell
+npm run test:renderer                   # everything
+npm run test:renderer -- shadows edits  # only tests with either in their name
+npm run test:renderer -- --accept text  # what's drawn now is right, keep it
+npm run test:renderer -- --speed        # GPU time of some scenes against the last run
+npm run test:renderer -- --software     # without a GPU
+```
+
+What's off is listed with why, and `src-tauri/target/visual/report.html` shows each picture next to the one it should be and where they differ. The tests are in `src-tauri/src/native_renderer/render/visual/`:
+
+| Tests | Catch |
+| --- | --- |
+| `scenes` | A picture that changed since it was last approved, or that comes out different after zooming in or out than when opened there |
+| `figma` | Drawing that's further from Figma's own picture of the same thing than it has been |
+| `seams` | Lines where tiles or shapes meet, with the view at fractions of a pixel |
+| `moving` | Anything that flashes, goes missing, shows in the wrong place or stays blurry while panning, zooming, resizing the window or switching tabs. They look at every frame the window shows |
+| `edits` | Leftovers, flicker and shaders that vanish through edits and drags. After each step, the page has to look just as if it had been opened that way |
+| `overlays` | Selections, handles, guides, labels and everything else Figma draws over the canvas |
+| `settings` | Page backgrounds, pixel grid and preview, and screen scales |
+| `skia` | The fallback for when there's no Vello drawing something else than Vello does |
+
+When a change is meant to look different, look through the report, then accept. Approved pictures are in `src-tauri/tests/visual/approved/`, so the pull request shows them before and after. `--accept` never takes a picture that's further from Figma's than before, or a Skia one further from Vello's. If that's meant too, first take its line out of `figma.json` or `skia.json` in `src-tauri/tests/visual/`. Seams, flicker and leftovers can't be accepted.
+
+To add a scene or an edit, write it in `scripts/visual/scenes.js` or `edits.js`, with its views in `src-tauri/tests/visual/views.json` for a scene, add it to the list in `scenes.rs`, `figma.rs` or `edits.rs`, and record it from a file you don't mind being drawn in. That works on a temporary page:
+
+```powershell
+pip install -r scripts/feel/requirements.txt
+scripts/feel/restart.ps1 -Vello
+$env:LIGMA_FILE = "<the file's key, from its URL>"
+python scripts/visual/capture.py scenes shadows      # or edits, drags or overlays
+scripts/feel/restart.ps1 -NoBuild -Figma
+python scripts/visual/capture.py figma shadows       # Figma's own picture of it
+```
+
+The recordings are public, so only record what those scripts draw, never your own designs. They also keep Figma as it was when they were made, so when Figma itself changes what it sends, `scripts/feel/t_overlays.py` below is what notices.
+
 ## Measuring how the native renderer feels
 
 `scripts/feel/` times Ligma's renderer against Figma's on Windows, from input to what's on screen. It drives Figma's tab over the WebView2 remote debugging port, so input goes to the page and never to the OS, and captures Ligma's window with Windows Graphics Capture, which works with the window behind others. Each test makes what it edits on a temporary page or as a temporary layer and deletes it after. Open a big Figma Design file in Ligma first, as the `heavy` tests edit over what's in view

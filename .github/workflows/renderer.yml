@@ -1,0 +1,52 @@
+# Checks what Ligma's renderer draws for regressions on pull requests that
+# change it, see docs/DEVELOPMENT.md. GitHub's machines have no GPU, so it's
+# drawn by Windows' software renderer, and compared a little less closely.
+# The pictures of what's off are the run's artifact
+name: Renderer
+
+on:
+  pull_request:
+    paths:
+      - src-tauri/src/native_renderer/**
+      - src-tauri/vendor/vello*/**
+      - src-tauri/tests/visual/**
+      - src-tauri/Cargo.toml
+      - src-tauri/Cargo.lock
+      - scripts/test-renderer.mjs
+      - .github/workflows/renderer.yml
+  workflow_dispatch:
+
+concurrency:
+  group: renderer-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  pictures:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          shared-key: renderer
+
+      - run: node scripts/test-renderer.mjs --software
+
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: renderer-report
+          path: |
+            src-tauri/target/visual
+            !src-tauri/target/visual/bin
