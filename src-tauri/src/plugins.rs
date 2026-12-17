@@ -648,6 +648,10 @@ const PAGE_JS: &str = r##"(() => {
     filterLabel: "xb3r6kr xlyipyv x1lliihq",
     check: "base--check--OK8b1",
   };
+  // The Actions panel's list in `root`, which holds its sections of plugins
+  // (saved, suggested, from Community) and, first, Ligma's
+  const actionsList = (root) =>
+    root?.querySelector('[data-testid$="-extensions-section"]')?.parentElement ?? root?.querySelector('[class*="list--list"]') ?? null;
   const harvest = (list) => {
     const row = list.querySelector('div[data-testid="extension-list-item"]');
     const button = row?.querySelector("button");
@@ -672,9 +676,9 @@ const PAGE_JS: &str = r##"(() => {
 
   const STYLE = `
     #ligma-dev-plugins { display: flex; flex-direction: column; }
-    [class*="list--list"]:has(> #ligma-dev-plugins.ligma-only) > :not(#ligma-dev-plugins) { display: none !important; }
-    html.ligma-dev-filter #extensions-filter-dropdown-button [class*="buttonContent"] > div > span:first-child { display: none; }
-    html.ligma-dev-filter #extensions-filter-dropdown-button [class*="buttonContent"] > div::before { content: "Development"; white-space: nowrap; }
+    :has(> #ligma-dev-plugins.ligma-only) > :not(#ligma-dev-plugins) { display: none !important; }
+    html.ligma-dev-filter #extensions-filter-dropdown-button div > span:first-child { display: none; }
+    html.ligma-dev-filter #extensions-filter-dropdown-button div::before { content: "Development"; white-space: nowrap; }
     html.ligma-dev-filter #extensions-filter-dropdown-menu [role="menuitem"][aria-checked="true"]:not([data-ligma-dev]) > svg { visibility: hidden; }
     /* Where Figma's 20px plugin icons go, with their 2px margin */
     .ligma-icon { flex: none; box-sizing: border-box; width: 20px; height: 20px; margin: 2px; color: var(--color-icon-tertiary, var(--color-text-tertiary)); }
@@ -1193,7 +1197,7 @@ const PAGE_JS: &str = r##"(() => {
   };
   const panelRoot = (tab) => {
     let root = tab;
-    while (root && !(root.querySelector("input") && root.querySelector('[class*="list--list"]'))) root = root.parentElement;
+    while (root && !(root.querySelector("input") && actionsList(root))) root = root.parentElement;
     return root;
   };
   // View details: Figma's details view lives in the Actions panel, so this
@@ -1523,8 +1527,8 @@ const PAGE_JS: &str = r##"(() => {
       return;
     }
     let root = tab;
-    while (root && !(root.querySelector("input") && root.querySelector('[class*="list--list"]'))) root = root.parentElement;
-    const list = root?.querySelector('[class*="list--list"]');
+    while (root && !(root.querySelector("input") && actionsList(root))) root = root.parentElement;
+    const list = actionsList(root);
     if (!list) return;
     const query = (root.querySelector("input")?.value ?? "").trim().toLowerCase();
     const types = editorTypes();
