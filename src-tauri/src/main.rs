@@ -361,13 +361,13 @@ fn main() {
                 figma_scheme::restore();
                 figma_scheme::claim_if_free();
             }
-            #[cfg(target_os = "linux")]
-            desktop_entry::register(app.handle());
             // Before settings::load writes the settings file on first launch
             whats_new::init(app.handle());
             let settings = settings::load(app.handle());
             appearance::init(app.handle(), &settings);
             app_icon::init(app.handle(), &settings);
+            #[cfg(target_os = "linux")]
+            desktop_entry::register(app.handle());
             layers::init(&settings);
             frame_colors::init(&settings);
             home::init(&settings);
