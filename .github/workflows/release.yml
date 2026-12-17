@@ -1,5 +1,5 @@
 # Builds Ligma for macOS (universal), Windows and Linux (an AppImage, a .deb
-# and an .rpm, for x86_64) and publishes a GitHub
+# and an .rpm, for x86_64 and ARM64) and publishes a GitHub
 # release named after the version in src-tauri/tauri.conf.json.
 # The release stays a draft until every platform has built, so no one is
 # offered an update without their files. If a build fails, rerunning the
@@ -85,8 +85,13 @@ jobs:
           - platform: windows-latest
             args: ""
             rust-targets: ""
-          # Built on an older Ubuntu, so the packages run on older glibc
-          - platform: ubuntu-22.04
+          # Not an older Ubuntu: the ONNX Runtime ort links in needs glibc
+          # 2.38 and GCC 13's libstdc++, which Ubuntu 22.04 doesn't have
+          - platform: ubuntu-24.04
+            args: --bundles appimage,deb,rpm
+            rust-targets: ""
+          # The same for 64-bit ARM, on GitHub's ARM runner
+          - platform: ubuntu-24.04-arm
             args: --bundles appimage,deb,rpm
             rust-targets: ""
     runs-on: ${{ matrix.platform }}

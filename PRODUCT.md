@@ -20,7 +20,7 @@ It's the same Figma in a much smaller shell: 16 MB installed on macOS against 30
 
 ## Capabilities and Constraints
 
-- Builds aren't signed yet. macOS needs the quarantine flag removed (or Open Anyway). Windows may show SmartScreen. Linux runs x86_64 only, as an AppImage, .deb or .rpm.
+- Builds aren't signed yet. macOS needs the quarantine flag removed (or Open Anyway). Windows may show SmartScreen. Linux runs on x86_64 and ARM64, as an AppImage, .deb or .rpm.
 - Themes: Figma, Grove, Lagoon, Ocean, Midnight, Iris, Rose, Ember and Amber, each with a light and a dark variant (dist/themes.js is the source of truth). They recolor Figma's interface, never your designs.
 - Not affiliated with Figma or Discord. MIT licensed.
 

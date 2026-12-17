@@ -49,4 +49,6 @@ The app is not notarized, so run \`xattr -dr com.apple.quarantine /Applications/
 The installer is not signed. If SmartScreen warns, choose More info → Run anyway.
 
 **Linux** (x86_64): download \`Ligma_${version}_amd64.AppImage\`, make it executable (\`chmod +x Ligma_${version}_amd64.AppImage\`) and run it. Or install \`Ligma_${version}_amd64.deb\` (Debian, Ubuntu) with \`sudo apt install ./Ligma_${version}_amd64.deb\`, or \`Ligma-${version}-1.x86_64.rpm\` with \`sudo dnf install ./Ligma-${version}-1.x86_64.rpm\` (Fedora) or \`sudo zypper install ./Ligma-${version}-1.x86_64.rpm\` (openSUSE).
+
+**Linux** (ARM64): the same, with \`Ligma_${version}_aarch64.AppImage\`, \`Ligma_${version}_arm64.deb\` or \`Ligma-${version}-1.aarch64.rpm\`.
 ${updating}`);
