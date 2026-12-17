@@ -1,6 +1,9 @@
 # Builds Ligma for macOS (universal), Windows and Linux (an AppImage, a .deb
 # and an .rpm, for x86_64) and publishes a GitHub
 # release named after the version in src-tauri/tauri.conf.json.
+# The release stays a draft until every platform has built, so no one is
+# offered an update without their files. If a build fails, rerunning the
+# failed jobs finishes the same draft and then publishes it.
 # Run it by pushing a tag like v0.1.0, or manually from the Actions tab.
 # The TAURI_SIGNING_PRIVATE_KEY secret signs the update packages, and the
 # release gets a latest.json that installed apps check for updates.
@@ -25,6 +28,8 @@ jobs:
     environment: release
     outputs:
       body: ${{ steps.notes.outputs.body }}
+      tag: ${{ steps.notes.outputs.tag }}
+      release-id: ${{ steps.notes.outputs.release-id }}
     steps:
       - uses: actions/checkout@v4
 
@@ -32,16 +37,39 @@ jobs:
         with:
           node-version: lts/*
 
+      # Makes the draft here, once, as builds starting together would each
+      # make one
       - id: notes
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           version=$(node -p "require('./src-tauri/tauri.conf.json').version")
           if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
             echo "::error::Tag $GITHUB_REF_NAME doesn't match version $version in src-tauri/tauri.conf.json."
             exit 1
           fi
+          node scripts/release-notes.mjs "$version" > notes.md
+          tag="v$version"
+          # Drafts included, so running the whole workflow again reuses the release
+          release_id() {
+            local ids
+            ids=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq ".[] | select(.tag_name == \"$tag\") | .id")
+            echo "${ids%%$'\n'*}"
+          }
+          id=$(release_id)
+          if [[ -z "$id" ]]; then
+            gh release create "$tag" --draft --target "$GITHUB_SHA" --title "Ligma $tag" --notes-file notes.md
+            id=$(release_id)
+          fi
+          if [[ -z "$id" ]]; then
+            echo "::error::Couldn't find or make the release for $tag."
+            exit 1
+          fi
           {
+            echo "tag=$tag"
+            echo "release-id=$id"
             echo "body<<RELEASE_NOTES_EOF"
-            node scripts/release-notes.mjs "$version"
+            cat notes.md
             echo "RELEASE_NOTES_EOF"
           } >> "$GITHUB_OUTPUT"
 
@@ -98,10 +126,21 @@ jobs:
           # Tauri skips the Finder step that lays out the DMG (background and
           # icon positions) when CI is set, this runs it anyway
           TAURI_BUNDLER_DMG_IGNORE_CI: "true"
+        # The tag and notes go in latest.json, as the draft's links only work
+        # once it's published under its tag
         with:
-          tagName: v__VERSION__
-          releaseName: Ligma v__VERSION__
-          releaseDraft: false
-          prerelease: false
+          releaseId: ${{ needs.notes.outputs.release-id }}
+          tagName: ${{ needs.notes.outputs.tag }}
           args: ${{ matrix.args }}
           releaseBody: ${{ needs.notes.outputs.body }}
+
+  # Runs only once every build has succeeded, so the release (and the update
+  # it offers) reaches every platform at once
+  publish:
+    needs: [notes, build]
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: ${{ needs.notes.outputs.release-id }}
+        run: gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" -F draft=false --jq .html_url
