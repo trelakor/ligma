@@ -526,6 +526,14 @@ impl<T: UserEvent> ElectronRuntime<T> {
       log::warn!("tauri-runtime-electron: Chromium's sandbox can't run here, without user namespaces or its setuid helper, so pages run without it");
       electron_args.push("--no-sandbox".to_owned());
     }
+    // The XDG activation token the desktop started the app with, as a switch, which Electron's
+    // single instance lock sends on to a running Electron (see host/main.js). Electron takes the
+    // environment's for its own first window only
+    if let Ok(token) = std::env::var("XDG_ACTIVATION_TOKEN")
+      && !token.is_empty()
+    {
+      electron_args.push(format!("--xdg-activation-token={token}"));
+    }
     let started = Host::start(&executable, config, &electron_args)
       .map_err(|error| Error::CreateWindow(format!("failed to start Electron at {}: {error}", executable.display()).into()))?;
     let mut messages = started.messages;

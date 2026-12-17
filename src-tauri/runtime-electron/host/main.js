@@ -22,6 +22,14 @@ for (const [name, value] of config.switches || []) app.commandLine.appendSwitch(
 // Chromium's profile keeps no passwords here, so it has no need of the desktop's keyring, which
 // it would ask the user to unlock
 app.commandLine.appendSwitch('password-store', 'basic')
+// Wayland desktops such as GNOME bring a window forward only with an XDG activation token,
+// and otherwise just say the app is ready. A second launch of the app (a link it handles, say)
+// has the token it was started with, but hands its arguments over through the app's own single
+// instance check, which leaves the token behind. Its Electron, which starts first with the token
+// as a switch (`ElectronRuntime::init`), takes this lock too, which sends its switches to this
+// one, where Electron keeps the token for the next window brought forward. Neither process
+// quits over the lock: the app decides that
+app.requestSingleInstanceLock()
 
 // Chrome's own user agent, without the app's and Electron's names, which sites such as Google's
 // sign-in take for an embedded browser
