@@ -1791,7 +1791,8 @@
     const sections = [
       [null, [{ family: "", source: "installed", label: "Inter", note: "Default" }]],
       ["Installed", fonts.installed.map((family) => ({ family, source: "installed" }))],
-      ["Google Fonts", fonts.google.filter((font) => !installed.has(font.family)).map((font) => ({ ...font, source: "google" }))],
+      // A family installed is listed once, unless it's the Google font in use
+      ["Google Fonts", fonts.google.filter((font) => !installed.has(font.family) || (settings.interfaceFontSource === "google" && settings.interfaceFont === font.family)).map((font) => ({ ...font, source: "google" }))],
     ];
     const menu = (fontMenu = node("div", { className: "menu font-menu" }));
     menu.setAttribute("role", "dialog");
