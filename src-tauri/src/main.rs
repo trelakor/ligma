@@ -7,6 +7,7 @@ mod app_icon;
 mod appearance;
 mod auth;
 mod background;
+mod clipboard;
 mod copy_code;
 #[cfg(target_os = "linux")]
 mod desktop_entry;

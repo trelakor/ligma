@@ -1140,6 +1140,7 @@ function handle(message, body) {
       return
     }
     case 'download-answer': return answerDownload(message)
+    case 'clipboard': return clipboard.writeText(message.text || '')
     case 'theme':
       nativeTheme.themeSource = message.theme || 'system'
       return

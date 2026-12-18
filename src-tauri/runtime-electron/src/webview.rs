@@ -485,6 +485,11 @@ impl<T: UserEvent> ElectronWebviewDispatcher<T> {
     self.context.buttons()
   }
 
+  /// Puts `text` on the clipboard, through Electron's
+  pub fn write_clipboard(&self, text: &str) {
+    self.context.send(json!({ "op": "clipboard", "text": text }));
+  }
+
   /// Sends DevTools protocol command `method` to the page and waits for its result. Waits
   /// for Electron, so better made off the main thread
   pub fn devtools(&self, method: &str, params: Value) -> Result<Value> {

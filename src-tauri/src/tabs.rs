@@ -39,7 +39,6 @@ use tauri::{
     AppHandle, LogicalPosition, LogicalSize, Manager, PhysicalPosition, Theme, Url, Webview, WebviewUrl, WebviewWindowBuilder,
     Window, WindowEvent,
 };
-use tauri_plugin_clipboard_manager::ClipboardExt;
 use tauri_plugin_opener::OpenerExt;
 
 /// At 100% interface scale; it grows with the scale
@@ -2273,7 +2272,7 @@ pub fn on_menu(app: &AppHandle, item: &str) -> tauri::Result<()> {
         "unpin" => set_pinned(app, id, false),
         "copy" => {
             if let Some(url) = tab_url(app, id) {
-                let _ = app.clipboard().write_text(url.to_string());
+                let _ = crate::clipboard::write(app, url.to_string());
             }
         }
         "browser" => {

@@ -58,6 +58,11 @@ pub fn start(app: &AppHandle) {
     if cfg!(debug_assertions) {
         return;
     }
+    // Flatpak updates it, and its files can't be replaced from inside
+    #[cfg(target_os = "linux")]
+    if tauri_runtime_electron::flatpak() {
+        return;
+    }
     // After a failure, don't offer the same update again straight away
     let mut skip_check = false;
     if let Some(error) = take_failure(app) {
@@ -131,6 +136,11 @@ pub fn check_now(app: &AppHandle) {
     std::thread::spawn(move || {
         if cfg!(debug_assertions) {
             tell(&app, "Updates are off in debug builds".into());
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if tauri_runtime_electron::flatpak() {
+            tell(&app, "Ligma updates through Flatpak, from your software center or with flatpak update".into());
             return;
         }
         match tauri::async_runtime::block_on(check(&app)) {
