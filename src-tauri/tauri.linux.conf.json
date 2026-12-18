@@ -31,7 +31,7 @@
         "postInstallScript": "installer/rpm-post-install.sh"
       },
       "pacman": {
-        "depends": ["nss", "mesa", "alsa-lib", "libcups", "at-spi2-core", "libxkbcommon", "dbus", "openssl-3"],
+        "depends": ["nss", "mesa", "alsa-lib", "libcups", "at-spi2-core", "libxkbcommon", "dbus", "openssl-3", "polkit"],
         "files": {
           "usr/share/licenses/ligma-bin/LICENSE": "../LICENSE"
         },
