@@ -219,6 +219,37 @@
     releaseCanvasEmojiFromRenderWorker: (params) => `emoji ${params?.emojiIdString}`,
     releaseVideoTextureFromRenderWorker: (params) => `video ${params?.resourceKey}:${params?.fillIndex}`,
   };
+  // Whether a frame carries what Figma can't send again, so that should it
+  // be turned down, Figma restarts its worker rather than sending the whole
+  // scene, which counts toward giving up
+  const unrepeatable = (params) =>
+    media(params).length > 0 ||
+    !!params?.elementUpdates?.length ||
+    !!params?.elementRetirements?.length ||
+    !!params?.frame?.canvasOverlayImageUpdate?.added?.length ||
+    !!params?.frame?.canvasOverlayImageUpdate?.removed?.length;
+  // Whether a frame's turned down now for the whole scene that's wanted.
+  // Not one Figma can't send again, unless there's been no other for
+  // `HOLD` ms, as while a video plays
+  const HOLD = 1000;
+  let holding = null;
+  function turnDown(params) {
+    if (!hook.wantFull || params.frame.updateMode === 0) {
+      holding = null;
+      return false;
+    }
+    if (unrepeatable(params)) {
+      holding ??= performance.now();
+      if (performance.now() - holding < HOLD) return false;
+    }
+    holding = null;
+    return true;
+  }
+  // Whether Figma's worker was turned down a frame for the whole scene and
+  // hasn't had it yet. It'd turn down what's sent till then, which hasn't
+  // what it changes, and Figma restarts a worker that turns down a second
+  // frame, or one it can't send again
+  let workerBehind = false;
 
   // Figma talks to its worker in JSON-RPC over a MessagePort
   const post = MessagePort.prototype.postMessage;
@@ -261,11 +292,13 @@
 
   // What Figma's worker answers a frame: whether it took it, and how far
   // it's got, as the worker's counters, which are strings. Ligma takes
-  // every frame, and shows it within a frame or two
+  // every frame, and shows it within a frame or two, but for one turned
+  // down for the whole scene. Those it takes in place of Figma's worker
+  // are all taken
   let lastTaken = null;
   function answer(port, message) {
     const f = message.params.frame;
-    const taken = !(hook.wantFull && f.updateMode !== 0);
+    const taken = hook.toWorker || !turnDown(message.params);
     if (taken) lastTaken = { revision: String(f.transportRevision ?? "0"), generation: String(f.sceneGeneration ?? "0") };
     // A whole scene, asked for or not, is what's wanted
     if (!taken || f.updateMode === 0) hook.wantFull = false;
@@ -418,12 +451,21 @@
       release(params);
       return true;
     }
-    if (f.updateMode === 0) hook.wantFull = false;
-    else if (hook.wantFull) {
+    if (f.updateMode === 0) {
       hook.wantFull = false;
+      workerBehind = false;
+      holding = null;
+    } else if (!workerBehind && turnDown(params)) {
+      hook.wantFull = false;
+      workerBehind = true;
       f.renderTreeForest = Array.isArray(f.renderTreeForest) ? [UNREADABLE.slice()] : UNREADABLE.slice();
       f.updateMode = 1;
       f.releasedNodeIds = [];
+    } else if (workerBehind || hook.wantFull) {
+      // Taken in its place till it has the whole scene. What media it
+      // misses that the scene shows, it asks Figma for
+      release(params);
+      return true;
     }
     hook.workerScene = true;
     return false;
@@ -1956,6 +1998,7 @@ onmessage = async (event) => {
       }
       hook.skipped.clear();
     }
+    if (on !== hook.toWorker) workerBehind = false;
     hook.toWorker = on;
   }
 
