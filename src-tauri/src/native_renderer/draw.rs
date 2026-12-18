@@ -322,13 +322,16 @@ half4 main(float2 p) {
 const TEXTURE: &str = r#"
 uniform float2 frequency;
 uniform float2 center;
+uniform float2 right;
+uniform float2 down;
 uniform float3 octaves[6];
 
 half4 main(float2 p) {
     float2 at = (p - center) * frequency;
     float x = fbm(octaves[0], octaves[1], octaves[2], at);
     float y = fbm(octaves[3], octaves[4], octaves[5], at);
-    return half4(half(x / 4.0 + 0.5), half(y / 4.0 + 0.5), 0.0, 1.0);
+    float2 by = (x * right + y * down) / 4.0 + 0.5;
+    return half4(half(by.x), half(by.y), 0.0, 1.0);
 }
 "#;
 

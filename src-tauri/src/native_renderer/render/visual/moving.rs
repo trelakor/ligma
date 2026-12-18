@@ -213,4 +213,4 @@ macro_rules! moving {
     };
 }
 
-moving! { fills gradients images strokes corners vectors text shadows blurs textures masks blends clips transforms patterns seams wide interface dense faraway sections dark clear turned3d shaders }
+moving! { fills gradients images strokes corners vectors text shadows blurs textures glass glass_settings glass_groups fading photos masks blends clips transforms patterns seams wide interface dense faraway sections dark clear turned3d shaders }

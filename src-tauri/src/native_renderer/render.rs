@@ -4134,18 +4134,18 @@ impl Painter {
                 // clips, one after the other, are drawn in them as one, as
                 // the unit they're split from would be, so they don't show
                 // where they meet along its edge
-                let mut open: Vec<(u32, skia_safe::Matrix)> = Vec::new();
+                let mut open: Vec<super::tree::Clip> = Vec::new();
                 let view = vello::kurbo::Affine::translate((-from_x, -from_y)) * vello::kurbo::Affine::scale(px as f64);
-                let clip_to = |scene: &mut vello::Scene, open: &mut Vec<(u32, skia_safe::Matrix)>, wanted: &[&(u32, skia_safe::Matrix)]| {
+                let clip_to = |scene: &mut vello::Scene, open: &mut Vec<super::tree::Clip>, wanted: &[&super::tree::Clip]| {
                     let same = open.iter().zip(wanted).take_while(|(open, wanted)| *open == **wanted).count();
                     while open.len() > same {
                         scene.pop_layer();
                         open.pop();
                     }
-                    for &&(fill, m) in &wanted[same..] {
+                    for &&(fill, m, alone) in &wanted[same..] {
                         let Some(outline) = tree.outline(fill) else { continue };
                         super::vello::push_clip(scene, &outline, view * super::vello::affine(&m));
-                        open.push((fill, m));
+                        open.push((fill, m, alone));
                     }
                 };
                 for &(index, key) in &shown {
@@ -4181,7 +4181,7 @@ impl Painter {
                     encoded.used = now;
                     match &mut *encoded.made {
                         Ok(fragment) => {
-                            let wanted: Vec<&(u32, skia_safe::Matrix)> = fragment.cuts.iter().filter_map(|&cut| place.clips.get(cut)).collect();
+                            let wanted: Vec<&super::tree::Clip> = fragment.cuts.iter().filter_map(|&cut| place.clips.get(cut)).collect();
                             clip_to(&mut encoder.scene, &mut open, &wanted);
                             let at = fragment.at(px, from_x, from_y);
                             let timer = Instant::now();
@@ -7432,6 +7432,7 @@ impl Painter {
             let mut kept_parts: Vec<bool> = Vec::with_capacity(tree_units.len());
             // Units that draw what one gone drew, moved, see `take_moved`
             let mut moved: Vec<(usize, usize, ((f32, f32), bool))> = Vec::new();
+            let clear = tree.background().is_none_or(|(color, ..)| color.is_none());
             let looks_span = super::span::span("unit looks");
             for unit in tree_units {
                 owners.push(unit.regroups.map(|key| self.aliases.get(&key).copied().unwrap_or(key)));
@@ -7516,7 +7517,10 @@ impl Painter {
                     aliases.insert(unit.key, slot);
                 }
                 let content = unit.content;
-                units.push(Unit { slot, section: false, bounds, custom: unit.custom, alone: !unit.blends, place: Some(unit.place), blends: unit.blends, on_page: unit.on_page, content });
+                // Over nothing but the page, glass and background blurs are
+                // put in place of what's under them, see `Drawer::replaced`
+                let blends = unit.blends || unit.on_page && clear;
+                units.push(Unit { slot, section: false, bounds, custom: unit.custom, alone: !blends, place: Some(unit.place), blends, on_page: unit.on_page, content });
             }
             drop(looks_span);
             {

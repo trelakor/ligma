@@ -157,7 +157,7 @@ fn write_image(info_offset: u32) {
 
 fn write_begin_clip(blend: u32) {
     alloc_cmd(1u);
-    ptcl[cmd_offset] = select(CMD_BEGIN_CLIP, CMD_BEGIN_CLIP_COPY, blend == BLEND_OVER_COPY_TAG);
+    ptcl[cmd_offset] = select(CMD_BEGIN_CLIP, CMD_BEGIN_CLIP_COPY, blend == BLEND_OVER_COPY_TAG || blend == BLEND_REPLACE_COPY_TAG);
     cmd_offset += 1u;
 }
 
@@ -446,7 +446,7 @@ fn main(
                             let blend = scene[dd];
                             write_begin_clip(blend);
                             if clip_depth < EMPTY_DEPTHS {
-                                layer_begins[clip_depth] = select(0xffffffffu, cmd_offset - 1u, blend != BLEND_OVER_COPY_TAG);
+                                layer_begins[clip_depth] = select(0xffffffffu, cmd_offset - 1u, blend != BLEND_OVER_COPY_TAG && blend != BLEND_REPLACE_COPY_TAG);
                             }
                             render_blend_depth += 1u;
                             max_blend_depth = max(max_blend_depth, render_blend_depth);
@@ -459,11 +459,19 @@ fn main(
                         if clip_depth < EMPTY_DEPTHS && layer_begins[clip_depth] != 0xffffffffu && layer_begins[clip_depth] + 1u == cmd_offset && leaves_under(blend) {
                             cmd_offset = layer_begins[clip_depth];
                         } else {
-                            write_path(tile, tile_ix, draw_flags);
                             let alpha = bitcast<f32>(scene[dd + 1u]);
-                            // A soft clip's edge is spread over its pixels
-                            if alpha < 0.0 && tile.segment_count_or_ix != 0u {
-                                edges -= 1u;
+                            if blend == BLEND_KEEP_TAG {
+                                // A mask's layer is in one that's cut where it
+                                // is, so its own edge would only be in the way
+                                alloc_cmd(1u);
+                                ptcl[cmd_offset] = CMD_SOLID;
+                                cmd_offset += 1u;
+                            } else {
+                                write_path(tile, tile_ix, draw_flags);
+                                // A soft clip's edge is spread over its pixels
+                                if alpha < 0.0 && tile.segment_count_or_ix != 0u {
+                                    edges -= 1u;
+                                }
                             }
                             write_end_clip(CmdEndClip(blend, alpha));
                         }

@@ -200,7 +200,7 @@ def bodies(frames, view):
 # at, so the tests look at it from anywhere
 def scenes(tab, names):
     for name in names or VIEWS:
-        errors = tab.p.eval(js("lib.js", "scenes.js") + f"await start(); await SCENES[{json.dumps(name)}](); return errors")
+        errors = tab.p.eval(js("lib.js", "scenes.js", "random.js") + f"await start(); await SCENES[{json.dumps(name)}](); return errors")
         print(name, errors or "")
         x, y, scale, w, h = next(iter(VIEWS[name].values()))
         tab.look(x, y, scale, w, h)
@@ -302,8 +302,26 @@ def overlays(tab, names):
     finally:
         if steps: save(f"overlays/{steps[0][0]}.zip", out, {"schema": tab.schema, "steps": steps}, {})
 
-def figma(tab, names):
+# What Figma draws of a view, with Ligma's renderer off, and where that is to
+# a part of a pixel. None where Figma won't go there
+def drawn(tab, x, y, scale, w, h):
     import cv2, numpy as np
+    tab.look(x, y, scale, w, h)
+    time.sleep(0.2)
+    # Figma draws by itself here, so there's no frame to tell where from: the
+    # middle of where it shows its canvas, to a part of a pixel
+    cx, cy, zoom, cw, ch = tab.p.eval("const c = document.querySelector('.gpu-view-content canvas'), v = figma.viewport; const r = c.getBoundingClientRect(); return [v.center.x, v.center.y, v.zoom, r.width * devicePixelRatio, r.height * devicePixelRatio]")
+    to = {"scale": zoom * tab.dpr, "x": cw / 2 - cx * zoom * tab.dpr, "y": ch / 2 - cy * zoom * tab.dpr}
+    x0, y0 = round(to["x"] + x * to["scale"]), round(to["y"] + y * to["scale"])
+    # As far out as it goes from there
+    if abs(cx - x - w / 2 / scale) > 4 / scale or abs(cy - y - h / 2 / scale) > 4 / scale: return None
+    png = tab.p.eval(DRAWN % (x0, y0, w, h))
+    if not png: raise SystemExit("Figma drew nothing: is Ligma's renderer on?")
+    picture = cv2.imdecode(np.frombuffer(base64.b64decode(png), np.uint8), cv2.IMREAD_COLOR)
+    return picture, [round((x0 - to["x"]) / to["scale"], 6), round((y0 - to["y"]) / to["scale"], 6), round(to["scale"], 7), w, h]
+
+def figma(tab, names):
+    import cv2
     looks = os.path.join(DATA, "figma", "looks.json")
     at = json.load(open(looks)) if os.path.exists(looks) else {}
     os.makedirs(os.path.dirname(looks), exist_ok=True)
@@ -311,27 +329,16 @@ def figma(tab, names):
     tab.p.eval("window.__ligmaHook?.replace(false); return 1")
     try:
         for name in names or VIEWS:
-            tab.p.eval(js("lib.js", "scenes.js") + f"await start(); await SCENES[{json.dumps(name)}](); return errors")
+            tab.p.eval(js("lib.js", "scenes.js", "random.js") + f"await start(); await SCENES[{json.dumps(name)}](); return errors")
             time.sleep(1.5)
             print(name)
-            for view, (x, y, scale, w, h) in VIEWS[name].items():
-                tab.look(x, y, scale, w, h)
-                time.sleep(0.2)
-                # Figma draws by itself here, so there's no frame to tell where
-                # from: the middle of where it shows its canvas, to a part of
-                # a pixel
-                cx, cy, zoom, cw, ch = tab.p.eval("const c = document.querySelector('.gpu-view-content canvas'), v = figma.viewport; const r = c.getBoundingClientRect(); return [v.center.x, v.center.y, v.zoom, r.width * devicePixelRatio, r.height * devicePixelRatio]")
-                to = {"scale": zoom * tab.dpr, "x": cw / 2 - cx * zoom * tab.dpr, "y": ch / 2 - cy * zoom * tab.dpr}
-                x0, y0 = round(to["x"] + x * to["scale"]), round(to["y"] + y * to["scale"])
-                # As far out as it goes from there
-                if abs(cx - x - w / 2 / scale) > 4 / scale or abs(cy - y - h / 2 / scale) > 4 / scale:
+            for view, look in VIEWS[name].items():
+                got = drawn(tab, *look)
+                if not got:
                     print(f"  not {view}, which Figma won't go to")
                     continue
-                png = tab.p.eval(DRAWN % (x0, y0, w, h))
-                if not png: raise SystemExit(f"Figma drew nothing for {name} {view}: is Ligma's renderer on?")
-                picture = cv2.imdecode(np.frombuffer(base64.b64decode(png), np.uint8), cv2.IMREAD_COLOR)
+                picture, at[f"{name}-{view}"] = got
                 cv2.imwrite(os.path.join(DATA, "figma", f"{name}-{view}.png"), picture, [cv2.IMWRITE_PNG_COMPRESSION, 9])
-                at[f"{name}-{view}"] = [round((x0 - to["x"]) / to["scale"], 6), round((y0 - to["y"]) / to["scale"], 6), round(to["scale"], 7), w, h]
                 with open(looks, "w", newline="\n") as f: f.write("{\n" + ",\n".join(f" {json.dumps(key)}: {json.dumps(look)}" for key, look in at.items()) + "\n}\n")
     finally:
         tab.p.eval("window.__ligmaHook?.replace(true); return 1")

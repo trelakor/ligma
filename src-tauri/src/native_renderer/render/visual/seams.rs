@@ -48,7 +48,7 @@ macro_rules! zooms {
 }
 use zooms;
 
-zooms! { fills gradients images strokes corners vectors text shadows blurs textures masks blends clips transforms patterns seams wide interface dense faraway sections dark clear turned3d shaders }
+zooms! { fills gradients images strokes corners vectors text shadows blurs textures glass glass_settings glass_groups fading photos masks blends clips transforms patterns seams wide interface dense faraway sections dark clear turned3d shaders }
 
 /// The furthest any pixel inside `part` is from the one at its corner
 fn flat(picture: &Picture, part: (u32, u32, u32, u32)) -> (u8, u32, u32) {

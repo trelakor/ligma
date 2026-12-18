@@ -26,8 +26,11 @@ const CMD_BLUR_RECT = 13u;
 // Ligma: a layer that starts as a copy of what's under it, as Skia's
 // INIT_WITH_PREVIOUS layers do
 const CMD_BEGIN_CLIP_COPY = 14u;
-// The blend that asks for it, see BLEND_OVER_COPY
+// The blends that ask for it, see BLEND_OVER_COPY and BLEND_REPLACE_COPY
 const BLEND_OVER_COPY_TAG = 9u;
+const BLEND_REPLACE_COPY_TAG = 2u;
+// Ligma: `BLEND_KEEP`, a mask over the layer it's in
+const BLEND_KEEP_TAG = 6u;
 
 // The individual PTCL structs are written here, but read/write is by
 // hand in the relevant shaders

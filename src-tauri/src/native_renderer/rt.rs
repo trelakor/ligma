@@ -1549,6 +1549,12 @@ impl Node {
         self.children.iter().copied().chain(self.child).chain(self.alpha_node).chain(self.color_node).chain(ext)
     }
 
+    /// The box a background blur stays in. A flat one, as a level line's, is
+    /// none to Figma
+    pub fn clamped(&self) -> Option<skia_safe::Rect> {
+        self.ext().clamp.map(|clamp| clamp.to_skia()).filter(|clamp| !clamp.is_empty())
+    }
+
     fn ext_mut(&mut self) -> &mut NodeExt {
         self.ext.get_or_insert_with(Box::default)
     }

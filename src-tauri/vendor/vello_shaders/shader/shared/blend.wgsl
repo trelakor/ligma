@@ -26,9 +26,9 @@ fn screen(cb: vec3<f32>, cs: vec3<f32>) -> vec3<f32> {
 }
 
 fn color_dodge(cb: f32, cs: f32) -> f32 {
-    if cb == 0.0 {
+    if cb <= 0.0 {
         return 0.0;
-    } else if cs == 1.0 {
+    } else if cs >= 1.0 {
         return 1.0;
     } else {
         return min(1.0, cb / (1.0 - cs));
@@ -36,9 +36,9 @@ fn color_dodge(cb: f32, cs: f32) -> f32 {
 }
 
 fn color_burn(cb: f32, cs: f32) -> f32 {
-    if cb == 1.0 {
+    if cb >= 1.0 {
         return 1.0;
-    } else if cs == 0.0 {
+    } else if cs <= 0.0 {
         return 0.0;
     } else {
         return 1.0 - min(1.0, (1.0 - cb) / cs);
@@ -297,7 +297,15 @@ fn unpremultiply(color: vec4<f32>) -> vec3<f32> {
 // doesn't use otherwise
 const BLEND_LINEAR_BURN = (MIX_NORMAL << 8u) | COMPOSE_XOR;
 const BLEND_LINEAR_DODGE = (MIX_NORMAL << 8u) | COMPOSE_DEST_ATOP;
-// Source over, for a layer that started as a copy of what's under it
+// What masks keep by
+const BLEND_KEEP = (MIX_NORMAL << 8u) | COMPOSE_DEST_IN;
+// In place of what's under it, by as much of each pixel as the layer's shape
+// covers, however see-through it is itself
+const BLEND_REPLACE = (MIX_NORMAL << 8u) | COMPOSE_COPY;
+// The same, for a layer that started as a copy of what's under it, which is
+// see-through where that is and has it already
+const BLEND_REPLACE_COPY = (MIX_NORMAL << 8u) | COMPOSE_DEST;
+// Source over, for a layer that started so and was masked since
 const BLEND_OVER_COPY = (MIX_NORMAL << 8u) | COMPOSE_SRC_ATOP;
 
 fn blend_mix_compose(backdrop: vec4<f32>, src: vec4<f32>, mode: u32) -> vec4<f32> {

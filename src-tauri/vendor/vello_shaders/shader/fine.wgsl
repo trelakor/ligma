@@ -1063,6 +1063,22 @@ fn maybe_premul_alpha(pixel: vec4f, alpha_type: u32) -> vec4f {
 const EXTEND_PAD: u32 = 0u;
 const EXTEND_REPEAT: u32 = 1u;
 const EXTEND_REFLECT: u32 = 2u;
+// Ligma: how far around `p` is, from 0 to 1, as Skia works it out, see
+// <https://github.com/google/skia/blob/30bba741989865c157c7a997a0caebe94921276b/src/opts/SkRasterPipeline_opts.h#L5859>
+fn turned(p: vec2<f32>) -> f32 {
+    let a = abs(p);
+    let slope = min(a.x, a.y) / max(a.x, a.y);
+    let s = slope * slope;
+    // A polynomial of the 7th degree near atan, generated with
+    // P1 = fpminimax((1/(2*Pi))*atan(x),[|1,3,5,7|],[|24...|],[2^(-40),1],relative);
+    var phi = slope * (0.15912117063999176025390625f + s * (-5.185396969318389892578125e-2f + s * (2.476101927459239959716796875e-2f + s * (-7.0547382347285747528076171875e-3f))));
+    phi = select(phi, 1.0 / 4.0 - phi, a.x < a.y);
+    phi = select(phi, 1.0 / 2.0 - phi, p.x < 0.0);
+    phi = select(phi, 1.0 - phi, p.y < 0.0);
+    // Not a number in the very middle
+    return select(phi, 0.0, phi != phi);
+}
+
 fn extend_mode_normalized(t: f32, mode: u32) -> f32 {
     switch mode {
         case EXTEND_PAD: {
@@ -1365,8 +1381,10 @@ struct Pixel {
 
 // Ligma: `fg` drawn over a pixel's samples in `covered`, apart at `at` if it
 // is. It's the parts of a layer at `top_at` instead, made fainter by
-// `top_alpha`, if it's `split`
-fn draw_apart(pixel: Pixel, at: u32, covered: u32, top: vec4<f32>, split: bool, top_at: u32, top_alpha: f32) -> Pixel {
+// `top_alpha`, if it's `split`. It hides as much of what's there as it's
+// opaque, or `hides` where that isn't under 0, see `BLEND_REPLACE`, or
+// blends with each part of it by `mode` where that isn't 0
+fn draw_apart(pixel: Pixel, at: u32, covered: u32, top: vec4<f32>, split: bool, top_at: u32, top_alpha: f32, hides: f32, mode: u32) -> Pixel {
     var one = pixel.one;
     var parted = pixel.parted;
     var fg = top;
@@ -1381,6 +1399,11 @@ fn draw_apart(pixel: Pixel, at: u32, covered: u32, top: vec4<f32>, split: bool, 
     if parted {
         mask = part_masks(at);
         color = sh_part_color[at];
+    } else if mode != 0u {
+        // As one part, until it's all drawn
+        mask.x = MS_ALL;
+        color.x = pack4x8unorm(one);
+        parted = true;
     }
     for (var n = select(1u, 4u, split); n > 0u; n -= 1u) {
         let m = tops.x;
@@ -1389,11 +1412,12 @@ fn draw_apart(pixel: Pixel, at: u32, covered: u32, top: vec4<f32>, split: bool, 
             fg = unpack4x8unorm(colors.x) * top_alpha;
             colors = colors.yzwx;
         }
-        if m == 0u || fg.a <= 0.0 {
+        let opaque = select(fg.a, hides, hides >= 0.0);
+        if m == 0u || opaque <= 0.0 && mode != BLEND_KEEP {
             continue;
         }
         if !parted {
-            let over = one * (1.0 - fg.a) + fg;
+            let over = one * (1.0 - opaque) + fg;
             if m == MS_ALL {
                 one = over;
                 continue;
@@ -1403,8 +1427,8 @@ fn draw_apart(pixel: Pixel, at: u32, covered: u32, top: vec4<f32>, split: bool, 
             parted = color.x != color.y;
             continue;
         }
-        if fg.a >= OPAQUE {
-            let c = pack4x8unorm(vec4(fg.rgb, 1.0));
+        if opaque >= OPAQUE && mode == 0u {
+            let c = pack4x8unorm(vec4(fg.rgb, select(1.0, fg.a, hides >= 0.0)));
             // What has the same color already is one with it
             let same = color == vec4(c);
             let mine = m | any_of(select(vec4(0u), mask, same));
@@ -1435,13 +1459,20 @@ fn draw_apart(pixel: Pixel, at: u32, covered: u32, top: vec4<f32>, split: bool, 
             continue;
         }
         let hit = mask & vec4(m);
-        let left = 1.0 - fg.a;
-        let over = vec4(
+        let left = 1.0 - opaque;
+        var over = vec4(
             pack4x8unorm(unpack4x8unorm(color.x) * left + fg),
             pack4x8unorm(unpack4x8unorm(color.y) * left + fg),
             pack4x8unorm(unpack4x8unorm(color.z) * left + fg),
             pack4x8unorm(unpack4x8unorm(color.w) * left + fg),
         );
+        if mode != 0u {
+            // Each in turn's the first, so it needn't index them
+            over = color;
+            for (var part = 0u; part < 4u; part += 1u) {
+                over = vec4(over.yzw, pack4x8unorm(blend_mix_compose(unpack4x8unorm(over.x), fg, mode)));
+            }
+        }
         var some = (hit != vec4(0u)) & (hit != mask);
         color = select(color, over, hit == mask);
         while any(some) {
@@ -1460,6 +1491,10 @@ fn draw_apart(pixel: Pixel, at: u32, covered: u32, top: vec4<f32>, split: bool, 
                 color = select(color, vec4(pack4x8unorm(mix(was, unpack4x8unorm(c), share))), from_part);
             }
         }
+    }
+    if parted && mask.x == MS_ALL {
+        parted = false;
+        one = unpack4x8unorm(color.x);
     }
     if parted {
         sh_part_mask[at] = vec2(mask.x | (mask.y >> 4u), mask.z | (mask.w >> 4u));
@@ -1574,11 +1609,16 @@ fn main(
             }
         }
         var paints = false;
+        // Ligma: how much of what's under it it hides, or under 0 for as much as
+        // it's opaque, see `BLEND_REPLACE`
+        var hides = -1.0;
 #ifdef apart
         // Ligma: which pixels of the layer that's drawn are apart
         var top_apart = 0u;
         var top_base = 0u;
         var top_alpha = 1.0;
+        // What a layer's parts blend with by, where they do each on its own
+        var mode = 0u;
 #endif
         switch tag {
             case CMD_FILL: {
@@ -1698,7 +1738,11 @@ fn main(
                         bg_packed[i] = blend_spill[local_blend_start + i];
                     }
                 }
-                let over = (end_clip.blend & 0x7fffu) == COMPOSE_SRC_OVER && end_clip.blend < 0x10000u || end_clip.blend == BLEND_OVER_COPY;
+                let replaces = end_clip.blend == BLEND_REPLACE || end_clip.blend == BLEND_REPLACE_COPY;
+                if replaces {
+                    hides = end_clip.alpha;
+                }
+                let over = (end_clip.blend & 0x7fffu) == COMPOSE_SRC_OVER && end_clip.blend < 0x10000u || end_clip.blend == BLEND_OVER_COPY || replaces;
                 for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
                     fg[i] = rgba[i];
                     rgba[i] = unpack4x8unorm(bg_packed[i]);
@@ -1737,7 +1781,19 @@ fn main(
                     partly = false;
 #endif
                 }
-                if over && tracked {
+                // Ligma: with nothing drawn there, these leave it as it is,
+                // and the second wherever the layer's clear
+                let adds = end_clip.blend == BLEND_LINEAR_BURN || end_clip.blend == BLEND_LINEAR_DODGE || (end_clip.blend & 0xffu) == COMPOSE_SRC_OVER || (end_clip.blend & 0xffu) == COMPOSE_DEST_OUT || (end_clip.blend & 0xffu) == COMPOSE_PLUS;
+                let keeps = adds || replaces || end_clip.blend == LUMINANCE_MASK_LAYER;
+                var each = over && tracked;
+#ifdef apart
+                // A mask's layer clears what it doesn't cover too
+                if !over && tracked && (adds && (partly || (apart | top_apart) != 0u) || end_clip.blend == BLEND_KEEP && (apart | top_apart) != 0u) {
+                    each = true;
+                    mode = end_clip.blend;
+                }
+#endif
+                if each {
 #ifdef apart
                     top_alpha = end_clip.alpha;
 #endif
@@ -1746,8 +1802,6 @@ fn main(
                     }
                     paints = true;
                 } else {
-                    // Ligma: with nothing drawn there, these leave it as it is
-                    let keeps = end_clip.blend == LUMINANCE_MASK_LAYER || end_clip.blend == BLEND_LINEAR_BURN || end_clip.blend == BLEND_LINEAR_DODGE || (end_clip.blend & 0xffu) == COMPOSE_SRC_OVER;
 #ifdef apart
                     if top_apart != 0u {
                         for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
@@ -1758,7 +1812,7 @@ fn main(
                     }
                     if tracked && apart != 0u {
                         for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
-                            if (apart & (1u << i)) != 0u && !(keeps && area[i] == 0.0) {
+                            if (apart & (1u << i)) != 0u && !(keeps && area[i] == 0.0 || adds && !any(fg[i] != vec4(0.0))) {
                                 rgba[i] = resolve(part_at + levels * 256u + i);
                                 apart &= ~(1u << i);
                             }
@@ -1766,7 +1820,7 @@ fn main(
                     }
 #endif
                     for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
-                        if keeps && area[i] == 0.0 {
+                        if keeps && area[i] == 0.0 || adds && !any(fg[i] != vec4(0.0)) {
                             continue;
                         }
                         let bg = rgba[i];
@@ -1779,6 +1833,8 @@ fn main(
                             // Ligma: Figma's luminance, of the premultiplied color
                             let luminance = clamp(sqrt(dot(top.rgb * top.rgb, vec3(0.299, 0.587, 0.114))) * top.a, 0.0, 1.0);
                             rgba[i] = bg * luminance;
+                        } else if replaces {
+                            rgba[i] = bg * (1.0 - area[i] * end_clip.alpha) + top;
                         } else {
                             rgba[i] = blend_mix_compose(bg, top, end_clip.blend);
                         }
@@ -1901,31 +1957,15 @@ fn main(
             case CMD_SWEEP_GRAD: {
                 let sweep = read_sweep_grad(cmd_ix);
                 let scale = 1.0 / (sweep.t1 - sweep.t0);
+                // Ligma: from 4 places of each pixel, as where it starts again
+                // is an edge
                 for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
-                    let my_xy = vec2(xy.x + f32(i) + 0.5, xy.y + 0.5);
-                    let local_xy = sweep.matrx.xy * my_xy.x + sweep.matrx.zw * my_xy.y + sweep.xlat;
-                    let x = local_xy.x;
-                    let y = local_xy.y;
-                    // xy_to_unit_angle from Skia:
-                    // See <https://github.com/google/skia/blob/30bba741989865c157c7a997a0caebe94921276b/src/opts/SkRasterPipeline_opts.h#L5859>
-                    let xabs = abs(x);
-                    let yabs = abs(y);
-                    let slope = min(xabs, yabs) / max(xabs, yabs);
-                    let s = slope * slope;
-                    // again, from Skia:
-                    // Use a 7th degree polynomial to approximate atan.
-                    // This was generated using sollya.gforge.inria.fr.
-                    // A float optimized polynomial was generated using the following command.
-                    // P1 = fpminimax((1/(2*Pi))*atan(x),[|1,3,5,7|],[|24...|],[2^(-40),1],relative);
-                    var phi = slope * (0.15912117063999176025390625f + s * (-5.185396969318389892578125e-2f + s * (2.476101927459239959716796875e-2f + s * (-7.0547382347285747528076171875e-3f))));
-                    phi = select(phi, 1.0 / 4.0 - phi, xabs < yabs);
-                    phi = select(phi, 1.0 / 2.0 - phi, x < 0.0);
-                    phi = select(phi, 1.0 - phi, y < 0.0);
-                    phi = select(phi, 0.0, phi != phi); // check for NaN
-                    phi = (phi - sweep.t0) * scale;
-                    let t = extend_mode_normalized(phi, sweep.extend_mode);
-                    let ramp_x = i32(round(t * f32(GRADIENT_WIDTH - 1)));
-                    fg[i] = textureLoad(gradients, vec2(ramp_x, i32(sweep.index)), 0);
+                    var sum = vec4(0.0);
+                    for (var j = 0u; j < 4u; j += 1u) {
+                        let my_xy = vec2(xy.x + f32(i), xy.y) + vec2(0.125, 0.375) + vec2(f32(j & 1u) * 0.5 + f32(j >> 1u) * 0.25, f32(j >> 1u) * 0.5 - f32(j & 1u) * 0.25);
+                        sum += textureLoad(gradients, vec2(i32(round(extend_mode_normalized((turned(sweep.matrx.xy * my_xy.x + sweep.matrx.zw * my_xy.y + sweep.xlat) - sweep.t0) * scale, sweep.extend_mode) * f32(GRADIENT_WIDTH - 1))), i32(sweep.index)), 0);
+                    }
+                    fg[i] = sum * 0.25;
                 }
                 paints = true;
                 cmd_ix += 3u;
@@ -2018,7 +2058,7 @@ fn main(
                 var pixel = Pixel(rgba[0], (apart & 1u) != 0u);
                 let covered = ms_mask[0];
                 if covered != 0u {
-                    pixel = draw_apart(pixel, part_base + i, covered, fg[0], (top_apart & (1u << i)) != 0u, top_base + i, top_alpha);
+                    pixel = draw_apart(pixel, part_base + i, covered, fg[0], (top_apart & (1u << i)) != 0u, top_base + i, top_alpha, hides, mode);
                 }
                 apart = (apart >> 1u) | select(0u, 8u, pixel.parted);
                 rgba[0] = rgba[1];
@@ -2037,7 +2077,7 @@ fn main(
 #endif
         for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
             let fg_i = fg[i] * area[i];
-            rgba[i] = rgba[i] * (1.0 - fg_i.a) + fg_i;
+            rgba[i] = rgba[i] * (1.0 - select(fg_i.a, area[i] * hides, hides >= 0.0)) + fg_i;
         }
     }
 #ifdef apart

@@ -131,12 +131,16 @@ async function times() {
   fs.writeFileSync(before, JSON.stringify({ ...was, ...now }));
 }
 
-const names = spawnSync(exe, ["--list", PREFIX], { env, maxBuffer: 1 << 26 })
-  .stdout.toString()
-  .split(/\r?\n/)
-  .filter((line) => line.endsWith(": test"))
-  .map((line) => line.slice(0, -6))
-  .filter((name) => !name.startsWith(`${PREFIX}speed::`))
+const listed = (...more) =>
+  spawnSync(exe, ["--list", ...more, PREFIX], { env, maxBuffer: 1 << 26 })
+    .stdout.toString()
+    .split(/\r?\n/)
+    .filter((line) => line.endsWith(": test"))
+    .map((line) => line.slice(0, -6));
+// Not those that only run when asked, as the speed and compare.py's
+const ignored = new Set(listed("--ignored"));
+const names = listed()
+  .filter((name) => !ignored.has(name))
   .filter((name) => !args.length || args.some((what) => name.slice(PREFIX.length).includes(what)));
 if (!names.length) fail(`no test has ${args.join(" or ")} in its name`);
 

@@ -53,6 +53,7 @@ What's off is listed with why, and `src-tauri/target/visual/report.html` shows e
 | `scenes` | A picture that changed since it was last approved, or that comes out different after zooming in or out than when opened there |
 | `figma` | Drawing that's further from Figma's own picture of the same thing than it has been |
 | `seams` | Lines where tiles or shapes meet, with the view at fractions of a pixel |
+| `pieces` | Anything drawn otherwise on a page big enough to be drawn in pieces, as real files are. Each scene is split as small as it goes and has to look as it does drawn whole |
 | `moving` | Anything that flashes, goes missing, shows in the wrong place or stays blurry while panning, zooming, resizing the window or switching tabs. They look at every frame the window shows |
 | `edits` | Leftovers, flicker and shaders that vanish through edits and drags. After each step, the page has to look just as if it had been opened that way |
 | `overlays` | Selections, handles, guides, labels and everything else Figma draws over the canvas |
@@ -70,6 +71,15 @@ $env:LIGMA_FILE = "<the file's key, from its URL>"
 python scripts/visual/capture.py scenes shadows      # or edits, drags or overlays
 scripts/feel/restart.ps1 -NoBuild -Figma
 python scripts/visual/capture.py figma shadows       # Figma's own picture of it
+```
+
+To find what's drawn otherwise than Figma beyond the scenes, `scripts/visual/compare.py` has both draw the same designs in such a file, and leaves the cells furthest apart in `src-tauri/target/visual/compare/`, the worst first in `worst.txt` and side by side in `worst-1.png` on:
+
+```powershell
+python scripts/visual/compare.py random 1 4     # designs made up from the numbers 1 to 4, see random.js
+python scripts/visual/compare.py scenes dark    # the scenes on a dark page
+python scripts/visual/compare.py cells mine.js  # cells a script draws with lib.js
+python scripts/visual/compare.py again          # the same again, drawn by Ligma as it is now
 ```
 
 The recordings are public, so only record what those scripts draw, never your own designs. They also keep Figma as it was when they were made, so when Figma itself changes what it sends, `scripts/feel/t_overlays.py` below is what notices.

@@ -289,6 +289,418 @@ const SCENES = {
     });
   },
 
+  // Every setting of it, as far as each goes, on every kind of shape
+  async glass_settings() {
+    const photo = await picture(400, 300);
+    const glass = (more = {}) => ({ type: "GLASS", visible: true, lightIntensity: 0.6, lightAngle: 45, refraction: 0.8, depth: 20, dispersion: 0.3, radius: 3, splay: 0, ...more });
+    const all = { lightIntensity: 1, lightAngle: 74, refraction: 1, depth: 100, dispersion: 1, radius: 26, splay: 1 };
+    const bars = (p, x, y) => { for (let i = 0; i < 12; i++) rect(p, x, y + i * 10, 140, 5, solid(0.2 + (i % 3) * 0.3, 0.4, 0.9 - i * 0.06)); rect(p, x + 65, y, 10, 120, solid(0.95, 0.75, 0.1)); };
+    const lens = (make, more) => (x, y, p) => { bars(p, x, y); Object.assign(make(p, x, y), { effects: [glass(more)] }); };
+    const clear = solid(1, 1, 1, 0.1);
+    const box = (more = {}) => (p, x, y) => frame(p, x + 20, y + 20, 100, 80, clear, { cornerRadius: 24, ...more });
+    const round = (p, x, y) => oval(p, x + 20, y + 10, 100, 100, clear);
+    const letters = (p, x, y) => text(p, x, y + 10, "Aa", 90, { style: "Black", fills: clear });
+    const uneven = box({ topLeftRadius: 40, topRightRadius: 0, bottomRightRadius: 20, bottomLeftRadius: 8 });
+    await cells({
+      splayed: lens(box(), { splay: 1 }),
+      "half splayed": lens(box(), { splay: 0.5 }),
+      "a splayed circle": lens(round, { splay: 1 }),
+      "splayed text": lens(letters, { splay: 1 }),
+      "splayed uneven": lens(uneven, { splay: 1 }),
+      "all the way": lens(box(), all),
+      "a circle all the way": lens(round, all),
+      "text all the way": lens(letters, all),
+      "uneven all the way": lens(uneven, all),
+      "all but blurred": lens(box(), { ...all, radius: 0 }),
+      "a circle all but blurred": lens(round, { ...all, radius: 0 }),
+      "text all but blurred": lens(letters, { ...all, radius: 0 }),
+      "very shallow": lens(box(), { depth: 1, refraction: 1, lightIntensity: 1 }),
+      "a very shallow circle": lens(round, { depth: 1, refraction: 1, lightIntensity: 1 }),
+      "only lit": lens(letters, { refraction: 0, dispersion: 0, radius: 0, lightIntensity: 1, lightAngle: 200 }),
+      "only blurred": lens(box(), { refraction: 0, dispersion: 0, radius: 60, lightIntensity: 0 }),
+      "only bent": lens(uneven, { refraction: 0.5, dispersion: 0, radius: 0, lightIntensity: 0, depth: 40 }),
+      "in a turned frame": (x, y, p) => { bars(p, x, y); const f = frame(p, x + 15, y + 50, 110, 70, [], { rotation: 30 }); frame(f, 5, 5, 100, 60, clear, { cornerRadius: 20, effects: [glass({ splay: 0.4, lightIntensity: 1 })] }); },
+      mirrored: (x, y, p) => { bars(p, x, y); const n = frame(p, x, y, 100, 80, clear, { topLeftRadius: 40, bottomRightRadius: 20, effects: [glass({ lightIntensity: 1 })] }); n.relativeTransform = [[-1, 0, n.x + 120], [0, 1, n.y + 20]]; },
+      "with all else": (x, y, p) => { rect(p, x, y, 140, 120, image(photo)); rect(p, x + 20, y + 20, 100, 80, gradient("LINEAR", [stop(0, 1, 1, 1, 0.4), stop(1, 1, 1, 1, 0)]), { cornerRadius: 20, strokes: gradient("LINEAR", [stop(0, 1, 1, 1, 0.9), stop(1, 1, 1, 1, 0.1)]), strokeWeight: 2, effects: [glass({ splay: 0.3 }), inner({ color: { r: 1, g: 1, b: 1, a: 0.6 } }), shadow()] }); },
+    });
+  },
+
+  // What shows what's behind it on a page with no background, where that's
+  // see-through too
+  async glass_clear() {
+    figma.currentPage.backgrounds = solid(1, 1, 1, 1, { visible: false });
+    const glass = (more = {}) => ({ type: "GLASS", visible: true, lightIntensity: 0.8, lightAngle: 74, refraction: 1, depth: 40, dispersion: 0.5, radius: 10, splay: 0.5, ...more });
+    const clear = solid(1, 1, 1, 0.1);
+    // Over half of it, striped so it'd be seen sharp through what's over it
+    const card = (p, x, y, more = {}) => { const f = frame(p, x, y + 55, 140, 65, solid(1, 0.1, 0.6), { clipsContent: true, cornerRadius: 10, ...more }); for (let i = 0; i < 5; i++) rect(f, 10 + i * 28, 0, 10, 65, i % 2 ? solid(1) : solid(0.3, 0, 0.3)); return f; };
+    const over = (make, more, under) => (x, y, p) => { card(p, x, y, under); Object.assign(make(p, x, y), { effects: [].concat(more ?? glass()) }); };
+    const box = (more = {}) => (p, x, y) => frame(p, x + 20, y + 15, 100, 80, clear, { cornerRadius: 24, ...more });
+    const round = (p, x, y) => oval(p, x + 20, y + 10, 100, 100, clear);
+    const letters = (p, x, y) => text(p, x, y + 5, "Aa", 90, { style: "Black", fills: clear });
+    const slow = { blurType: "PROGRESSIVE", startRadius: 0, startOffset: { x: 0.5, y: 0 }, endOffset: { x: 0.5, y: 1 } };
+    await cells({
+      "glass over half": over(box()),
+      "a circle over half": over(round),
+      "text over half": over(letters),
+      "uneven over half": over(box({ topLeftRadius: 40, topRightRadius: 0, bottomRightRadius: 20, bottomLeftRadius: 8 })),
+      "all the way": over(box(), glass({ lightIntensity: 1, depth: 100, dispersion: 1, radius: 26, splay: 1 })),
+      "only lit": over(box(), glass({ refraction: 0, dispersion: 0, radius: 0, lightIntensity: 1 })),
+      "over something half there": over(box(), glass(), { opacity: 0.5 }),
+      "half there itself": over(box({ opacity: 0.5 })),
+      "over a shadow": over(box(), glass(), { effects: [shadow({ radius: 30, spread: 4, color: { r: 1, g: 0, b: 0.8, a: 1 } })] }),
+      "over more glass": (x, y, p) => { over(box())(x, y, p); oval(p, x + 70, y + 40, 60, 60, clear, { effects: [glass({ depth: 15 })] }); },
+      turned: over((p, x, y) => frame(p, x + 10, y + 45, 100, 60, clear, { cornerRadius: 20, rotation: 25 })),
+      "multiplied": over(box({ blendMode: "MULTIPLY" })),
+      "over what blends": (x, y, p) => { card(p, x, y); rect(p, x + 30, y + 40, 60, 60, solid(0.5, 0.9, 0.4), { blendMode: "MULTIPLY" }); box()(p, x, y).effects = [glass()]; },
+      "in a group half there": (x, y, p) => { const c = card(p, x, y), b = box()(p, x, y); b.effects = [glass()]; group([c, b], p, { opacity: 0.5 }); },
+      "in a clear frame": (x, y, p) => { const f = frame(p, x, y, 140, 120, [], { clipsContent: true, cornerRadius: 30 }); card(f, 0, 0); box()(f, 0, 0).effects = [glass()]; },
+      "a blur over half": over(box(), behind(16)),
+      "text blurring half": over(letters, behind(16)),
+      "a blur over half there": over(box(), behind(16), { opacity: 0.5 }),
+      "a slow blur over half": over(box(), { ...behind(24), ...slow }),
+      "a blur half there": over(box({ opacity: 0.5 }), behind(16)),
+      "set to normal": over(box({ blendMode: "NORMAL", opacity: 0.6 })),
+      "half there with what blends": (x, y, p) => { card(p, x, y); const f = box({ opacity: 0.5 })(p, x, y); f.effects = [glass()]; oval(f, 30, 20, 60, 60, solid(0.5, 0.9, 0.4), { blendMode: "MULTIPLY" }); },
+      "masked": (x, y, p) => { card(p, x, y); const b = box()(p, x, y); b.effects = [glass()]; mask(oval(p, x + 30, y + 10, 90, 90), [b], p); },
+      "with a shadow and a stroke": over(box({ strokes: solid(1, 1, 1, 0.5), strokeWeight: 2 }), [glass(), shadow(), inner({ color: { r: 1, g: 1, b: 1, a: 0.5 } })]),
+      "in a frame half there": (x, y, p) => { const f = frame(p, x, y, 140, 120, solid(0.1, 0.4, 0.9, 0.3), { opacity: 0.5, blendMode: "PASS_THROUGH" }); card(f, 0, 0); box()(f, 0, 0).effects = [glass()]; },
+    });
+  },
+
+  // Glass on what isn't a plain box of its own: it bends along the outline of
+  // all that's in it
+  async glass_groups() {
+    const photo = await picture(400, 300);
+    const glass = (more = {}) => ({ type: "GLASS", visible: true, lightIntensity: 0.1, lightAngle: 217, refraction: 0.6, depth: 33, dispersion: 0, radius: 1, splay: 0, ...more });
+    const tint = solid(0.6, 0.95, 0.55, 0.2), uneven = { topLeftRadius: 13, topRightRadius: 11, bottomRightRadius: 40, bottomLeftRadius: 43 };
+    const on = (make, more) => (x, y, p) => { rect(p, x, y, 140, 120, image(photo)); make(p, x + 20, y + 15).effects = [glass(more)]; };
+    const round = (p, x, y, more = {}) => oval(p, x, y, 100, 85, tint, more);
+    const masked = (kind, [dx, dy, w, h] = [0, 0, 100, 85], more = {}, type = "ALPHA", fills = solid(1)) => (p, x, y) => mask(kind(p, x, y, 100, 85, fills), [rect(p, x + dx, y + dy, w, h, tint, more)], p, type);
+    const clipping = (...at) => (p, x, y) => { const f = frame(p, x, y, 100, 85, [], { clipsContent: true }); oval(f, ...at, tint); return f; };
+    await cells({
+      "a circle": on(round),
+      "a circle in a group": on((p, x, y) => group([round(p, x, y)], p)),
+      "two in a group": on((p, x, y) => group([rect(p, x, y, 60, 90, tint), rect(p, x + 35, y, 70, 50, tint)], p)),
+      "masked by a circle": on(masked(oval)),
+      "masked, the box bigger": on(masked(oval, [-10, -10, 120, 105])),
+      "masked, the box smaller": on(masked(oval, [10, 10, 80, 65])),
+      "masked, the box past a corner": on(masked(oval, [-10, -10, 110, 95])),
+      "a box masked by a box": on(masked(rect, [10, 10, 110, 65])),
+      "masked, uneven": on(masked(oval, [-10, 5, 110, 90], uneven), { splay: 0.877, dispersion: 0.2 }),
+      "masked by its outline": on(masked(oval, undefined, {}, "VECTOR")),
+      "masked by how light it is": on(masked(oval, undefined, {}, "LUMINANCE", solid(0.9))),
+      "masked, shallow": on(masked(oval), { depth: 10, refraction: 0.8 }),
+      "masked, deep": on(masked(oval), { depth: 90, splay: 0.3 }),
+      "masked, lit": on(masked(oval), { lightIntensity: 0.8, splay: 0.3 }),
+      "a clipping frame": on(clipping(0, 0, 100, 85)),
+      "a clipping frame cutting it": on(clipping(0, -20, 120, 105)),
+      "blurred in a group": on((p, x, y) => group([round(p, x, y, { effects: [blur(8)] })], p)),
+      "half there in a group": on((p, x, y) => group([round(p, x, y, { opacity: 0.5 })], p)),
+      "fading in a group": on((p, x, y) => group([oval(p, x, y, 100, 85, gradient("LINEAR", [stop(0, 1, 1, 1, 0), stop(1, 1, 1, 1, 0.5)]))], p)),
+      "a star": on((p, x, y) => star(p, x, y, 100, 90, tint)),
+      "uneven": on((p, x, y) => rect(p, x, y, 100, 85, tint, uneven), { splay: 0.877 }),
+      "uneven, deep": on((p, x, y) => rect(p, x, y, 100, 85, tint, { ...uneven, topLeftRadius: 0 }), { splay: 0.5, depth: 80, refraction: 0.8 }),
+      "one corner": on((p, x, y) => rect(p, x, y, 100, 85, tint, { bottomRightRadius: 45 }), { depth: 20, refraction: 0.8 }),
+      "smoothed": on((p, x, y) => rect(p, x, y, 100, 85, tint, { cornerRadius: 30, cornerSmoothing: 0.8 }), { depth: 20, refraction: 0.8 }),
+      "masked in a frame": (x, y, p) => { const f = frame(p, x, y, 140, 120, image(photo), { clipsContent: true, cornerRadius: 20 }); const g = masked(oval)(f, 60, 50); g.effects = [glass({ lightIntensity: 0.8 })]; },
+    });
+  },
+
+  // Glass and blurs with the page under them and nothing else, where some
+  // leave the shadow of what they're on and some take it out
+  async glass_alone() {
+    figma.currentPage.backgrounds = solid(0.95, 0.75, 0.55);
+    const glass = { type: "GLASS", visible: true, lightIntensity: 0.8, lightAngle: 217, refraction: 0.6, depth: 20, dispersion: 0, radius: 4, splay: 0 };
+    const cast = shadow({ color: { r: 0, g: 0.6, b: 0.5, a: 1 }, offset: { x: -7, y: 11 }, radius: 14, showShadowBehindNode: true });
+    const tint = solid(0.6, 0.95, 0.55, 0.2), line = { strokes: solid(0.2), strokeWeight: 4 };
+    const on = (make, effect = glass, more = {}, fills = tint) => (x, y, p) => make(p, x + 25, y + 20, 90, 80, fills, { effects: [cast, effect], ...more });
+    const round = { cornerRadius: 16 };
+    const holding = (effect, more = {}) => (x, y, p) => rect(frame(p, x + 25, y + 20, 90, 80, [], { effects: [cast, effect], clipsContent: false, ...round, ...more }), 20, 20, 90, 30, solid(0.9, 0.5, 0.2));
+    const within = (more) => (x, y, p) => { group([on(rect, glass, round)(x, y, p), rect(p, x + 110, y + 90, 25, 25)], p, more); };
+    await cells({
+      "glass": on(rect, glass, round),
+      "a blur": on(rect, behind(10), round),
+      "glass half there": on(rect, glass, { ...round, opacity: 0.5 }),
+      "glass partly over something": (x, y, p) => { rect(p, x + 5, y + 55, 60, 40, solid(0.9, 0.3, 0.2)); on(rect, glass, round)(x, y, p); },
+      "a blur partly over something": (x, y, p) => { rect(p, x + 5, y + 55, 60, 40, solid(0.9, 0.3, 0.2)); on(rect, behind(10), round)(x, y, p); },
+      "a clear frame": holding(glass),
+      "a clear frame, blurring": holding(behind(10)),
+      "a clear frame, half there": holding(glass, { opacity: 0.5 }),
+      "a circle": on(oval),
+      "a circle with a line": on(oval, glass, line),
+      "a circle, blurring": on(oval, behind(10)),
+      "text": (x, y, p) => text(p, x, y + 25, "Text", 60, { fills: tint, effects: [cast, glass] }),
+      "a star": on(star),
+      "uneven": on(rect, glass, { topLeftRadius: 30 }),
+      "smoothed": on(rect, glass, { cornerRadius: 30, cornerSmoothing: 0.8 }),
+      "with a line": on(rect, glass, line),
+      "dashed": on(rect, glass, { ...line, dashPattern: [10, 6] }),
+      "fading": on(rect, glass, round, gradient("LINEAR", [stop(0, 1, 0, 0, 0.5), stop(1, 1, 0, 0, 0)])),
+      "two fills": on(rect, glass, round, [...tint, ...solid(1, 0, 0, 0.2)]),
+      "multiplied": on(rect, glass, { ...round, blendMode: "MULTIPLY" }),
+      "in a group half there": within({ opacity: 0.5 }),
+      "in a normal group half there": within({ opacity: 0.5, blendMode: "NORMAL" }),
+      "masked": (x, y, p) => mask(oval(p, x + 15, y + 5, 100, 100), [on(rect, glass, round)(x, y, p)], p),
+      "in a clipping frame": (x, y, p) => rect(frame(p, x, y, 140, 120, [], { clipsContent: true }), 25, 20, 90, 80, tint, { ...round, effects: [cast, glass] }),
+      "joined": (x, y, p) => { const b = figma.union([rect(p, x + 25, y + 20, 60, 50), oval(p, x + 55, y + 40, 60, 60)], p); Object.assign(b, { fills: tint, effects: [cast, glass] }); },
+    });
+  },
+
+  // Glass and blurs on layers that blend or are half there, on those in them,
+  // and in and over each other
+  async glass_layers() {
+    const photo = await picture(400, 300);
+    const glass = (more = {}) => ({ type: "GLASS", visible: true, lightIntensity: 0.9, lightAngle: 70, refraction: 0.8, depth: 30, dispersion: 0.5, radius: 4, splay: 0.3, ...more });
+    const amber = solid(0.97, 0.69, 0.36, 0.5), full = gradient("LINEAR", [stop(0, 0.2, 0.5, 1), stop(1, 1, 0.3, 0.5)]);
+    const bars = (p, x, y) => { for (let i = 0; i < 7; i++) rect(p, x + i * 20, y + 10, 10, 100, i % 2 ? solid(0.1, 0.5, 0.2) : solid(0.6, 0.1, 0.5)); };
+    const over = (make) => (x, y, p) => { bars(p, x, y); make(x, y, p); };
+    const ring = (effects, more = {}, fills = amber) => (x, y, p) => oval(p, x + 10, y + 10, 120, 100, fills, { effects: [].concat(effects), ...more });
+    const inside = (effects, more = {}) => (x, y, p) => { const f = frame(p, x, y, 140, 120, [], more); bars(f, 0, 0); ring(effects)(0, 0, f); return f; };
+    const burning = (effects, blendMode, inner = "LINEAR_BURN") => over((x, y, p) => { const f = frame(p, x + 5, y + 5, 130, 110, amber, { blendMode, cornerRadius: 10, effects: [effects] }); rect(f, 40, 30, 70, 50, solid(0.675, 0.45, 0.38), { blendMode: inner }); });
+    const grouped = (make, more = {}, effects = glass()) => over((x, y, p) => { group([].concat(make(x, y, p)), p, more).effects = [effects]; });
+    const two = (x, y, p) => [oval(p, x + 10, y + 10, 90, 80, solid(0.2, 0.5, 1, 0.3)), rect(p, x + 50, y + 40, 80, 70, full.map((f) => ({ ...f, opacity: 0.6 })), { cornerRadius: 10 })];
+    await cells({
+      "normal, with a burn": burning(glass(), "NORMAL"),
+      "darkened, with a burn": burning(glass(), "DARKEN"),
+      "multiplied, blurring": burning(behind(16), "MULTIPLY", "NORMAL"),
+      "a circle multiplied": over(ring(glass(), { blendMode: "MULTIPLY" })),
+      "a circle multiplied, blurring": over(ring(behind(16), { blendMode: "MULTIPLY" })),
+      "screened over nothing": ring(glass(), { blendMode: "SCREEN", opacity: 0.5 }),
+      "in a multiplied frame": inside(glass(), { blendMode: "MULTIPLY" }),
+      "blurring in a multiplied frame": inside(behind(16), { blendMode: "MULTIPLY" }),
+      "in a blurred frame": inside(glass(), { effects: [blur(6)] }),
+      "blurring in a blurred frame": inside(behind(16), { effects: [blur(6)] }),
+      "in a normal frame half there": inside(glass(), { blendMode: "NORMAL", opacity: 0.5 }),
+      "in a frame of glass": inside(glass(), { effects: [glass()], cornerRadius: 20 }),
+      "in a frame that blurs": inside(glass(), { effects: [behind(10)], cornerRadius: 20, fills: solid(1, 1, 1, 0.2) }),
+      "blurred itself": over(ring([glass(), blur(6)])),
+      "masking": (x, y, p) => { bars(p, x, y); mask(ring(glass())(x, y, p), [rect(p, x, y, 140, 70, solid(0.2, 0.5, 0.9))], p); },
+      "over glass": over((x, y, p) => { rect(p, x + 5, y + 50, 130, 50, solid(1, 1, 1, 0.1), { effects: [glass({ radius: 2 })] }); ring(glass())(x, y, p); }),
+      "a group half there": grouped(ring([], {}, solid(0.2, 0.5, 1)), { opacity: 0.5 }),
+      "a faded layer in a group": grouped(ring([], { opacity: 0.3 }, full)),
+      "a photo in a group": grouped(ring([], {}, image(photo, "FILL", { opacity: 0.3 }))),
+      "two in a group": grouped(two),
+      "two in a group half there, blurring": grouped(two, { opacity: 0.5 }, behind(16)),
+      "a multiplied layer in a group": grouped(ring([], { blendMode: "MULTIPLY" }, solid(0.2, 0.5, 1))),
+      "a shadow in a group": grouped(ring([shadow({ offset: { x: 8, y: 8 } })], {}, solid(0.2, 0.5, 1))),
+      "a clipping frame": over((x, y, p) => two(0, 0, frame(p, x + 5, y + 5, 130, 110, [], { effects: [glass()], clipsContent: true, cornerRadius: 30 }))),
+      "text multiplied": over((x, y, p) => text(p, x, y, "Aa", 90, { style: "Black", fills: amber, blendMode: "MULTIPLY", effects: [glass()] })),
+    });
+  },
+
+  // What fades out, or is cut out, and what shows its shape: its shadows,
+  // and what shows what's behind it
+  async fading() {
+    const photo = await picture(400, 300), cut = await picture(200, 200, "png", 0.8);
+    const fade = gradient("LINEAR", [stop(0, 0.2, 0.5, 1, 0), stop(0.3, 0.2, 0.5, 1, 0), stop(1, 1, 0.3, 0.5)]);
+    const low = gradient("LINEAR", [stop(0, 0.2, 0.5, 1, 0), stop(0.5, 0.2, 0.5, 1, 0), stop(1, 1, 0.3, 0.5, 0.2)]);
+    const glass = { type: "GLASS", visible: true, lightIntensity: 0.9, lightAngle: 70, refraction: 0.8, depth: 20, dispersion: 0.3, radius: 10, splay: 0 };
+    const dark = { color: { r: 0, g: 0, b: 0, a: 1 } };
+    const bars = (p, x, y) => { for (let i = 0; i < 7; i++) rect(p, x + i * 20, y + 10, 10, 100, i % 2 ? solid(0.1, 0.5, 0.2) : solid(0.6, 0.1, 0.5)); };
+    const box = (fills, effect, more = {}) => (x, y, p) => { bars(p, x, y); rect(p, x + 15, y + 20, 110, 80, fills, { cornerRadius: 14, effects: [effect], ...more }); };
+    const round = (fills, effect, more = {}) => (x, y, p) => { bars(p, x, y); oval(p, x + 15, y + 15, 110, 90, fills, { effects: [effect], ...more }); };
+    const letters = (fills, effect) => (x, y, p) => { bars(p, x, y); text(p, x, y, "Aa", 90, { style: "Black", fills, effects: [effect] }); };
+    const masked = (by, effect, type) => (x, y, p) => { bars(p, x, y); mask(oval(p, x + 5, y + 15, 130, 90, by), [rect(p, x + 15, y + 20, 110, 80, solid(1, 1, 1, 0.1), { cornerRadius: 14, effects: [effect] })], p, type); };
+    const plain = (fills, effect, more = {}) => (x, y, p) => rect(p, x + 15, y + 15, 110, 90, fills, { effects: [effect], ...more });
+    await cells({
+      "glass": box(fade, glass),
+      "barely there glass": box(low, glass),
+      "a blur": box(fade, behind(16)),
+      "a shadow": box(fade, shadow(dark)),
+      "a shadow knocked out": box(fade, shadow({ ...dark, showShadowBehindNode: false })),
+      "an inner shadow": box(fade, inner({ ...dark, radius: 16 })),
+      "glass cut out": box(image(cut), glass),
+      "a blur cut out": box(image(cut), behind(16)),
+      "an inner shadow cut out": box(image(cut), inner({ ...dark, radius: 16 })),
+      "a circle of glass": round(fade, glass),
+      "a circle of photo": round(image(photo, "FILL", { opacity: 0.5 }), glass),
+      "text of glass": letters(fade, glass),
+      "text that blurs": letters(fade, behind(16)),
+      "a line that blurs": box([], behind(16), { strokes: fade, strokeWeight: 14 }),
+      "a line of glass": round([], glass, { strokes: fade, strokeWeight: 16 }),
+      "almost nothing that blurs": box(solid(0.2, 0.5, 1, 0.004), behind(16)),
+      "masked glass": masked(fade, glass),
+      "masked, a blur": masked(fade, behind(16)),
+      "masked, barely there": masked(low, glass),
+      "masked by how light it is": masked(fade, behind(16), "LUMINANCE"),
+      "masked, a shadow": masked(fade, shadow(dark)),
+      "a fitted photo, inner": plain(image(photo, "FIT"), inner({ color: { r: 0.6, g: 0.8, b: 0.1, a: 1 }, offset: { x: -9, y: -6 }, radius: 13, spread: 8 })),
+      "a fitted photo's shadow": plain(image(photo, "FIT"), shadow({ ...dark, offset: { x: 8, y: 8 }, radius: 4 })),
+      "a fitted photo, blurring": (x, y, p) => { bars(p, x, y); plain(image(photo, "FIT", { opacity: 0.4 }), behind(8))(x, y, p); },
+      "turning": box(gradient("ANGULAR", [stop(0, 0.2, 0.5, 1, 0), stop(1, 1, 0.3, 0.5)]), shadow(dark)),
+    });
+  },
+
+  // Shadows, inner shadows, blurs and glass of photos, which cast where
+  // they're opaque
+  async photos() {
+    const photo = await picture(400, 300), cut = await picture(200, 200, "png", 0.8);
+    const lit = (more = {}) => inner({ color: { r: 0.75, g: 0.7, b: 0.05, a: 1 }, offset: { x: -8, y: -8 }, radius: 1, ...more });
+    const cast = (more = {}) => shadow({ color: { r: 0.3, g: 0, b: 0.4, a: 0.6 }, offset: { x: 8, y: 8 }, radius: 6, ...more });
+    const glass = { type: "GLASS", visible: true, lightIntensity: 0.6, lightAngle: 45, refraction: 0.8, depth: 10, dispersion: 0.3, radius: 3, splay: 0 };
+    const flip = (n) => { n.relativeTransform = [[-1, 0, n.x + n.width], [0, 1, n.y]]; };
+    const dash = { strokes: solid(0.05, 0.05, 0.6), strokeWeight: 2, strokeAlign: "INSIDE", dashPattern: [5, 10] }, round = { cornerRadius: 40 };
+    const bars = (p, x, y) => { for (let i = 0; i < 7; i++) rect(p, x + i * 20, y + 10, 10, 100, i % 2 ? solid(0.1, 0.5, 0.2) : solid(0.6, 0.1, 0.5)); };
+    const r = (effects, more = {}, fills = image(photo), after) => (x, y, p) => { const n = rect(p, x + 15, y + 15, 110, 90, fills, { effects: [].concat(effects), ...more }); after?.(n); };
+    await cells({
+      "inner shadow": r(lit(), round),
+      "mirrored": r(lit(), round, image(photo), flip),
+      "a dashed line": r(lit(), { ...dash, ...round }, image(photo), flip),
+      "square": r(lit(), dash),
+      "an oval": (x, y, p) => oval(p, x + 15, y + 15, 110, 90, image(photo), { effects: [lit()] }),
+      "a star": (x, y, p) => star(p, x + 15, y + 10, 110, 100, image(photo), { effects: [lit()] }),
+      "blurred": r(lit({ radius: 10 }), round),
+      "spread": r(lit({ spread: 4 }), round),
+      "fitted": r(lit(), round, image(photo, "FIT")),
+      "cropped": r(lit(), round, image(photo, "CROP", { imageTransform: [[0.5, 0, 0.2], [0, 0.5, 0.3]] })),
+      "see-through": r(lit(), round, image(cut)),
+      "a shadow": r(cast(), round),
+      "knocked out": r(cast({ showShadowBehindNode: false }), round),
+      "a shadow, mirrored": r(cast(), round, image(photo), flip),
+      "a see-through one's": r(cast(), {}, image(cut)),
+      "a fitted one's": r(cast(), {}, image(photo, "FIT")),
+      "a shadow, spread": r(cast({ spread: 6 }), round),
+      "both": r([cast(), lit()], round),
+      "blurred itself": r(blur(4), round),
+      "a blur behind": (x, y, p) => { bars(p, x, y); r(behind(8), round, image(photo, "FILL", { opacity: 0.6 }))(x, y, p); },
+      "glass over": (x, y, p) => { r([], {}, image(photo))(x, y, p); rect(p, x + 30, y + 30, 80, 60, solid(1, 1, 1, 0.1), { cornerRadius: 20, effects: [glass] }); },
+      "in a frame": (x, y, p) => { const f = frame(p, x + 15, y + 15, 110, 90, image(photo), { effects: [lit()], ...round, clipsContent: true }); rect(f, 60, 40, 60, 60); },
+      "masked": (x, y, p) => { mask(rect(p, x + 15, y + 15, 110, 90, image(photo), round), [rect(p, x, y, 140, 120, solid(0.4, 0.6, 0.9))], p).effects = [cast()]; },
+      "a frame's shadow": (x, y, p) => { const f = frame(p, x + 15, y + 15, 110, 90, image(photo), { effects: [cast()], ...round }); rect(f, 20, 20, 40, 40, solid(0.9, 0.3, 0.2)); },
+      "a line of photo": r(cast(), { ...round, strokes: image(photo), strokeWeight: 14 }, []),
+    });
+  },
+
+  // The shadows of what's masked by how light its mask is, which is only as
+  // wide as that lets through
+  async silhouettes() {
+    figma.currentPage.backgrounds = solid(0.95, 0.75, 0.55);
+    const photo = await picture(400, 300), faint = await picture(40, 40, "png", 0.4);
+    const cast = shadow({ color: { r: 0.8, g: 0, b: 0.5, a: 0.9 }, offset: { x: 12, y: 12 }, radius: 4, showShadowBehindNode: false }), under = { ...cast, showShadowBehindNode: true };
+    const light = inner({ color: { r: 1, g: 0, b: 0, a: 1 }, offset: { x: 6, y: 6 } });
+    const glass = { type: "GLASS", visible: true, lightIntensity: 0.8, lightAngle: 217, refraction: 0.6, depth: 20, dispersion: 0, radius: 4, splay: 0 };
+    const on = (fills, effects, type = "LUMINANCE", its = solid(0.3, 0.6, 0.9)) => (x, y, p) => { const g = mask(oval(p, x + 15, y + 10, 100, 90, fills), [rect(p, x + 25, y + 15, 110, 80, its)], p, type); g.effects = [].concat(effects); return g; };
+    const dim = gradient("LINEAR", [stop(0, 1, 1, 1), stop(1, 0, 0, 0)]);
+    const fade = (r, g, b, a = 1, kind = "LINEAR") => gradient(kind, [stop(0, r, g, b, a), stop(1, r, g, b, 0)]);
+    await cells({
+      "white": on(solid(1), cast),
+      "gray": on(solid(0.5), cast),
+      "black": on(solid(0), cast),
+      "half there": on(solid(1, 1, 1, 0.5), cast),
+      "to black": on(dim, cast),
+      "to clear": on(fade(1, 1, 1), cast),
+      "to black, under": on(dim, under),
+      "to clear, under": on(fade(1, 1, 1), under),
+      "gray, under": on(solid(0.5), under),
+      "a photo": on(image(photo), cast),
+      "a faint picture": on(image(faint), under),
+      "blue to clear": on(fade(0, 0, 1), under),
+      "red around to clear": on(fade(1, 0, 0, 1, "ANGULAR"), under),
+      "a red diamond to clear": on(fade(1, 0, 0, 1, "DIAMOND"), under),
+      "faint to clear": on(fade(1, 1, 1, 0.3), under),
+      "inside": on(dim, light),
+      "inside gray": on(solid(0.5), light),
+      "what's in it fading": on(solid(1), under, "LUMINANCE", fade(1, 0, 0)),
+      "what's in it faint": on(solid(1), cast, "LUMINANCE", solid(0.3, 0.6, 0.9, 0.3)),
+      "by how clear it is": on(fade(1, 1, 1), under, "ALPHA"),
+      "by how clear it is, half there": on(solid(1, 1, 1, 0.5), [cast, light], "ALPHA"),
+      "glass": on(dim, glass),
+      "both, and blurred": on(dim, [cast, light, blur(3)]),
+      "one in another": (x, y, p) => { mask(rect(p, x + 20, y + 10, 80, 90, solid(1)), [on(dim, [])(x, y, p)], p, "LUMINANCE").effects = [cast]; },
+      "text": (x, y, p) => { mask(text(p, x, y + 20, "Text", 60, { style: "Bold", fills: fade(1, 1, 1) }), [rect(p, x, y + 10, 140, 100, solid(0.3, 0.6, 0.9))], p, "LUMINANCE").effects = [under]; },
+    });
+  },
+
+  // What blends in a layer that's see-through, or blends itself, or is over a
+  // blur, up to their edges
+  async burns() {
+    const photo = await picture(400, 300);
+    const amber = solid(0.97, 0.69, 0.36, 0.7), brown = solid(0.675, 0.45, 0.38), clipped = { clipsContent: true, cornerRadius: 20 };
+    const on = (p, x, y, blendMode) => rect(p, x + 20, y + 20, 100, 80, brown, { blendMode });
+    const inside = (mode, blendMode, more = {}) => (x, y, p) => on(frame(p, x, y, 140, 120, amber, { blendMode: mode, ...more }), 0, 0, blendMode);
+    const masked = (type, fills, more = {}) => (x, y, p) => { Object.assign(mask(oval(p, x + 10, y + 10, 120, 100, fills), [rect(p, x, y, 140, 120, amber), on(p, x, y, "LINEAR_BURN")], p, type), more); };
+    // Off whole pixels
+    const over = (blendMode, more = {}) => (x, y, p) => { rect(p, x, y, 140, 120, image(photo)); rect(p, x + 31.2, y + 26.4, 64.3, 47.2, solid(0.7, 0.15, 0.85), { effects: [inner({ color: { r: 0.4, g: 0.6, b: 0.3, a: 1 }, offset: { x: 10, y: -2 }, radius: 10, blendMode })], ...more }); };
+    const dodge = gradient("RADIAL", [stop(0, 0.4, 0.1, 0), stop(0.5, 0.9, 0.2, 0.45, 0), stop(1, 0.95, 0.8, 0.4, 0.25)], undefined, { blendMode: "LINEAR_DODGE" });
+    const slow = { ...behind(1), blurType: "PROGRESSIVE", startRadius: 4, startOffset: { x: 0.94, y: 0 }, endOffset: { x: 0.01, y: 1 } };
+    const tinting = shadow({ color: { r: 0.4, g: 0.75, b: 0.25, a: 1 }, offset: { x: -3, y: -8 }, radius: 11, spread: 2, blendMode: "SATURATION" });
+    const blurring = (make) => (x, y, p) => { rect(p, x, y + 50, 140, 60, solid(0.8, 0.9, 0.4), { cornerRadius: 8 }); make(x, y, p); };
+    await cells({
+      "in normal": inside("NORMAL", "LINEAR_BURN"),
+      "in darken": inside("DARKEN", "LINEAR_BURN"),
+      "in darken, clipped": inside("DARKEN", "LINEAR_BURN", clipped),
+      "in multiply, clipped": inside("MULTIPLY", "LINEAR_BURN", clipped),
+      "a dodge in normal, clipped": inside("NORMAL", "LINEAR_DODGE", clipped),
+      "a difference in screen, clipped": inside("SCREEN", "DIFFERENCE", clipped),
+      "a multiply in multiply, clipped": inside("MULTIPLY", "MULTIPLY", clipped),
+      "in what passes through, clipped": inside("PASS_THROUGH", "LINEAR_BURN", clipped),
+      "in what passes half through": inside("PASS_THROUGH", "LINEAR_BURN", { opacity: 0.5 }),
+      "in normal half there, clipped": inside("NORMAL", "LINEAR_BURN", { opacity: 0.5, ...clipped }),
+      "in a clear frame": (x, y, p) => on(frame(p, x, y, 140, 120, [], { blendMode: "NORMAL", ...clipped }), 0, 0, "LINEAR_BURN"),
+      "masked": masked("ALPHA", solid(0)),
+      "masked in darken": masked("ALPHA", solid(0), { blendMode: "DARKEN" }),
+      "masked by how light it is": masked("LUMINANCE", solid(0.7)),
+      "an exclusion inside": over("EXCLUSION"),
+      "an exclusion inside, round": over("EXCLUSION", { cornerRadius: 10, cornerSmoothing: 0.7 }),
+      "a dodge inside": over("COLOR_DODGE"),
+      "luminosity inside": over("LUMINOSITY"),
+      "a line over its blur": blurring((x, y, p) => line(p, x + 30, y + 70, 80, 4, { strokes: dodge, effects: [tinting, slow], rotation: 28, strokeAlign: "INSIDE", opacity: 0.55 })),
+      "a thick line over its blur": blurring((x, y, p) => line(p, x + 30, y + 80, 80, 14, { strokes: solid(0.4, 0.1, 0, 0.5), effects: [tinting, behind(4)], rotation: 28 })),
+      "a level line over its blur": blurring((x, y, p) => line(p, x + 20, y + 60, 100, 4, { strokes: dodge, effects: [slow] })),
+      "a fill over its blur": blurring((x, y, p) => rect(p, x + 30, y + 20, 80, 60, dodge, { effects: [behind(4)] })),
+      "two fills over their blur": blurring((x, y, p) => rect(p, x + 30, y + 20, 80, 60, [...solid(0.2, 0.3, 0.9, 0.3), ...dodge], { effects: [tinting, behind(4)], opacity: 0.55 })),
+      "a circle over its blur": blurring((x, y, p) => oval(p, x + 30, y + 20, 80, 60, dodge, { effects: [behind(4)] })),
+      "six deep": (x, y, p) => { let f = frame(p, x, y, 140, 120, image(photo), { effects: [blur(1)] }); for (let i = 0; i < 5; i++) f = frame(f, 8, 8, 124 - i * 16, 104 - i * 16, solid(i % 2, 0.5, 1, 0.2), { effects: [blur(1), ...(i === 4 ? [behind(6)] : [])] }); },
+    });
+  },
+
+  // Textures on what's mirrored, turned, clipped or lined, which go by its
+  // own space
+  async grain() {
+    const photo = await picture(400, 300);
+    const texture = (more = {}) => ({ type: "TEXTURE", visible: true, noiseSize: 4.5, radius: 10.5, clipToShape: true, ...more });
+    const noise = { type: "NOISE", visible: true, noiseType: "MONOTONE", noiseSize: 3, density: 0.6, color: { r: 1, g: 1, b: 1, a: 1 } };
+    const red = inner({ color: { r: 0.9, g: 0.25, b: 0.2, a: 0.85 }, offset: { x: -6, y: -12 }, radius: 2 });
+    const tint = gradient("LINEAR", [stop(0, 0.2, 0.4, 0.9), stop(1, 0.95, 0.6, 0.2)]);
+    const striped = (effects, after) => (x, y, p) => { const f = frame(p, x + 20, y + 20, 100, 80, solid(0.2, 0.3, 0.2), { effects: [].concat(effects) }); for (let i = 0; i < 5; i++) rect(f, i * 20, 0, 10, 80, solid(0.9, 0.8 - i * 0.15, 0.3)); for (let i = 0; i < 4; i++) rect(f, 0, 10 + i * 20, 100, 6, solid(0.2, 0.4 + i * 0.1, 0.9)); after?.(f); };
+    const mirrored = (n) => { n.relativeTransform = [[-1, 0, n.x + n.width], [0, 1, n.y]]; }, tilted = (n) => { n.rotation = 30; };
+    const on = (make, effects, more = {}, fills = tint) => (x, y, p) => make(p, x + 20, y + 15, 100, 90, fills, { effects: [].concat(effects), ...more });
+    const free = texture({ clipToShape: false });
+    await cells({
+      "plain": striped(texture()),
+      "mirrored": striped(texture(), mirrored),
+      "turned": striped(texture(), tilted),
+      "free": striped(free),
+      "free, mirrored": striped(free, mirrored),
+      "free, turned": striped(free, tilted),
+      "coarse": striped(texture({ noiseSize: 12 })),
+      "fine": striped(texture({ noiseSize: 1 })),
+      "far": striped(texture({ radius: 40 })),
+      "blurred too": striped([texture(), blur(3)]),
+      "noise": striped(noise),
+      "noise, mirrored": striped(noise, mirrored),
+      "noise, turned": striped(noise, tilted),
+      "a circle": on(oval, texture()),
+      "a star": on(star, free),
+      "half there": on(rect, texture(), { opacity: 0.5 }),
+      "fading": on(oval, texture(), {}, gradient("LINEAR", [stop(0, 0.2, 0.4, 0.9, 0.2), stop(1, 0.95, 0.6, 0.2, 0.9)])),
+      "with an inner shadow": on(oval, [texture(), red]),
+      "with a line": on(oval, texture(), { strokes: solid(0.1, 0.1, 0.3), strokeWeight: 3 }),
+      "with a photo's line": on(rect, [texture(), red], { strokes: image(photo, "FIT"), strokeWeight: 4, strokeAlign: "OUTSIDE" }, solid(0.2, 0.3, 0.2, 0.9)),
+      "off whole pixels": (x, y, p) => rect(p, x + 20.5, y + 20.5, 100, 80, tint, { effects: [texture(), red] }),
+      "a thin line": (x, y, p) => line(p, x + 20, y + 60, 100, 5, { effects: [texture()] }),
+      "text": (x, y, p) => text(p, x, y + 30, "Grain", 50, { fills: solid(0.9, 0.5, 0.1), effects: [texture()] }),
+      "with a shadow": on(rect, [free, shadow({ offset: { x: 6, y: 8 }, radius: 6 })]),
+      "multiplied": (x, y, p) => { rect(p, x, y, 70, 120, solid(0.9, 0.7, 0.2)); on(rect, texture(), { blendMode: "MULTIPLY" })(x, y, p); },
+    });
+  },
+
+  // Designs made up by random.js, in the ways a person wouldn't think of
+  invented_light: () => invent(1, "light"),
+  invented_clear: () => invent(2, "clear"),
+  invented_dark: () => invent(3, "dark"),
+  invented_color: () => invent(4, "color"),
+
   async masks() {
     const photo = await picture(400, 300);
     const stripes = (p, x, y) => Array.from({ length: 7 }, (_, i) => rect(p, x + i * 20, y, 20, 120, solid(0.9 - i * 0.12, 0.3 + i * 0.08, 0.3 + i * 0.1)));

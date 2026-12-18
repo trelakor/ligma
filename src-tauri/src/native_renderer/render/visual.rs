@@ -11,6 +11,7 @@ mod figma;
 mod moving;
 mod overlays;
 mod picture;
+mod pieces;
 mod scenes;
 mod seams;
 mod settings;
@@ -58,8 +59,11 @@ const ANOTHER: Allow = Allow { most: 255, some: 30_000, line: 8 };
 fn near(scene: &str) -> Allow {
     match scene {
         // Slower, more is drawn coarser first
-        "images" | "interface" | "masks" | "transforms" if software() => Allow { most: 128, ..SAMPLED },
+        "images" | "interface" | "masks" | "transforms" | "photos" | "fading" if software() => Allow { most: 128, ..SAMPLED },
         "images" | "interface" | "masks" | "transforms" => SAMPLED,
+        // Whose photos' fine lines are as fine as those of the images, over
+        // what's not sampled
+        "photos" | "fading" => Allow { most: NEAR.most, ..SAMPLED },
         _ => NEAR,
     }
 }
@@ -70,6 +74,7 @@ fn near(scene: &str) -> Allow {
 struct Open {
     name: String,
     vello: bool,
+    split: Option<u32>,
     fixture: Arc<Fixture>,
     stage: Stage,
     tabs: u32,
@@ -114,12 +119,17 @@ fn close() {
 
 /// Runs `test` with the renderer and recording `name`, such as `scenes/text`
 fn open<R>(name: &str, vello: bool, test: impl FnOnce(&mut Open) -> R) -> R {
+    open_split(name, vello, None, test)
+}
+
+/// `open` where more nodes than `split` are drawn in pieces, as big files are
+fn open_split<R>(name: &str, vello: bool, split: Option<u32>, test: impl FnOnce(&mut Open) -> R) -> R {
     let mut slot = OPEN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     // Not put back by a test that fails, so the next starts over
-    let had = slot.take().filter(|had| had.name == name && had.vello == vello);
+    let had = slot.take().filter(|had| had.name == name && had.vello == vello && had.split == split);
     let mut had = had.unwrap_or_else(|| {
         let fixture = Fixture::open(&data().join(format!("{name}.zip")));
-        Open { name: name.to_string(), vello, stage: Stage::open(&fixture, vello), fixture, tabs: 0, fresh: HashMap::new() }
+        Open { name: name.to_string(), vello, split, stage: Stage::open(&fixture, vello, split), fixture, tabs: 0, fresh: HashMap::new() }
     });
     let out = test(&mut had);
     let missing = std::mem::take(&mut *had.stage.images.missing.lock().unwrap());

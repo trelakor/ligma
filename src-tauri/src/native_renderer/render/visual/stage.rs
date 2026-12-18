@@ -15,7 +15,7 @@ use super::super::super::effects;
 use super::super::super::present::{cover, Device, Hub, Output, Presented, Screen};
 use super::super::super::rt::Schema;
 use super::super::super::run;
-use super::super::super::tree::Frame;
+use super::super::super::tree::{self, Frame};
 use super::super::View;
 use super::super::{Gpu, Msg, Painter, Requests, EFFECT};
 use super::picture::Picture;
@@ -273,8 +273,9 @@ static STUCK: AtomicU64 = AtomicU64::new(15);
 const STOPPED: Duration = Duration::from_secs(5);
 
 impl Stage {
-    /// `vello` off has Skia draw all of it, as where Vello can't start
-    pub fn open(fixture: &Arc<Fixture>, vello: bool) -> Stage {
+    /// `vello` off has Skia draw all of it, as where Vello can't start, and
+    /// more nodes than `split`, if any, are split as big files' are
+    pub fn open(fixture: &Arc<Fixture>, vello: bool, split: Option<u32>) -> Stage {
         unsafe { SetUnhandledExceptionFilter(crashed) };
         let (send, receive) = channel();
         let requests = Arc::new(Requests::default());
@@ -312,6 +313,9 @@ impl Stage {
         let painter = std::thread::Builder::new()
             .name("native-render".into())
             .spawn(move || {
+                if let Some(split) = split {
+                    tree::SPLIT_AT.set(split);
+                }
                 let mut gpu = Gpu::new(&device, size.0, size.1).expect("Skia on the GPU");
                 gpu.watch(wake, hub.clone());
                 // Never started, rather than let go of: finding GPUs while

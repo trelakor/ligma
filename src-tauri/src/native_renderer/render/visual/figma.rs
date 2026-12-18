@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use super::picture::Picture;
-use super::{data, no_further, open, Look};
+use super::{data, no_further, open, open_split, Look};
 
 /// Where Figma's picture of each view is from, to a part of a pixel
 fn looks() -> HashMap<String, (f64, f64, f64, u32, u32)> {
@@ -58,6 +58,20 @@ figma! {
     clear [x1 x2]
     turned3d [x1 x2 small]
     glass [x1 x2 small]
+    glass_settings [x1 x2 close small]
+    glass_clear [x1 x2 close small]
+    glass_groups [x1 x2 far small]
+    glass_alone [x1 x2 far small]
+    glass_layers [x1 x2 far small]
+    fading [x1 x2 far small]
+    photos [x1 x2 small]
+    silhouettes [x1 x2 far]
+    burns [x1 x2 far]
+    grain [x1 x2 far]
+    invented_light [x1 x2 far]
+    invented_clear [x1 x2 far]
+    invented_dark [x1 x2 far]
+    invented_color [x1 x2 far]
 }
 
 #[test]
@@ -67,4 +81,41 @@ fn every_picture_is_tested() {
     tested.sort();
     there.sort();
     assert_eq!(tested, there, "tests/visual/figma has others than the tests do");
+}
+
+/// Draws what's asked for, for scripts/visual/compare.py to put next to
+/// Figma's
+#[test]
+#[ignore = "draws what it's asked to"]
+fn draws() {
+    #[derive(serde::Deserialize)]
+    struct Asked {
+        /// Where it is, without its .zip
+        recording: String,
+        look: (f64, f64, f64, u32, u32),
+        to: std::path::PathBuf,
+        /// See `open_split`
+        #[serde(default)]
+        split: Option<u32>,
+    }
+    let asked: Vec<Asked> = serde_json::from_slice(&std::fs::read(std::env::var_os("LIGMA_VISUAL_DRAW").unwrap()).unwrap()).unwrap();
+    for Asked { recording, look: (x, y, scale, w, h), to, split } in asked {
+        open_split(&recording, true, split, |open| open.fresh(Look::new(x, y, scale, (w, h)))).write(&to);
+    }
+}
+
+/// Writes the layers of a part of a recording, for scripts/visual/compare.py
+/// to show why it's drawn as it is
+#[test]
+#[ignore = "writes what it's asked to"]
+fn layers() {
+    use super::super::super::{rt, tree};
+    let asked = |name| std::env::var(format!("LIGMA_VISUAL_{name}")).unwrap();
+    let area: Vec<f32> = asked("AREA").split(',').map(|v| v.parse().unwrap()).collect();
+    let fixture = super::stage::Fixture::open(&std::path::PathBuf::from(asked("RECORDING")));
+    let mut tree = tree::Tree::new(rt::Schema::bundled());
+    for frame in &fixture.frames {
+        tree.apply(&tree::Frame::parse(frame.clone()).unwrap()).unwrap();
+    }
+    println!("{}", tree.described(skia_safe::Rect::from_ltrb(area[0], area[1], area[2], area[3])));
 }

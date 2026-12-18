@@ -56,7 +56,7 @@ const vector = (parent, x, y, data, fills = solid(0.6), more = {}, windingRule =
   n.y = y;
   return n;
 };
-const star = (parent, x, y, w, h, fills, more = {}) => Object.assign(put(parent, figma.createStar(), x, y, w, h), { fills, ...more });
+const star = (parent, x, y, w, h, fills = solid(0.6), more = {}) => Object.assign(put(parent, figma.createStar(), x, y, w, h), { fills, ...more });
 const group = (nodes, parent = figma.currentPage, more = {}) => Object.assign(figma.group(nodes, parent), more);
 // `mask` masking `nodes`, in a group
 const mask = (mask, nodes, parent = figma.currentPage, type) => {
@@ -87,7 +87,7 @@ const cells = async (cases) => {
       n.name = name;
       // In a group, as Figma writes the name over a frame that isn't in
       // anything
-      if (["FRAME", "COMPONENT", "INSTANCE"].includes(n.type)) group([n]).name = name;
+      if (["FRAME", "COMPONENT", "INSTANCE"].includes(n.type)) figma.group([n], page, page.children.indexOf(n)).name = name;
     }
   }
 };
