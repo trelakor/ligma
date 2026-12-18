@@ -73,6 +73,8 @@ scripts/feel/restart.ps1 -NoBuild -Figma
 python scripts/visual/capture.py figma shadows       # Figma's own picture of it
 ```
 
+Figma's pictures have to be taken with Ligma's renderer off. With it on, Figma draws with its threaded renderer, which Ligma turns on to be sent the scene, and that draws some things unlike the renderer Figma uses otherwise, as glass's lit edge over nothing, so `capture.py figma` refuses to run then. Record the scenes first: the `seeded` scene's noise and texture are added in Figma's own effects panel, the only way to give them seeds of their own, onto a page, `__seeds`, which is kept till Figma's pictures of them are taken and then removed. The octaves Figma's GPU gives those seeds go to `src-tauri/tests/visual/seeded.json`, as the tests can't ask Figma's GPU.
+
 To find what's drawn otherwise than Figma beyond the scenes, `scripts/visual/compare.py` has both draw the same designs in such a file, and leaves the cells furthest apart in `src-tauri/target/visual/compare/`, the worst first in `worst.txt` and side by side in `worst-1.png` on:
 
 ```powershell
@@ -81,6 +83,18 @@ python scripts/visual/compare.py scenes dark    # the scenes on a dark page
 python scripts/visual/compare.py cells mine.js  # cells a script draws with lib.js
 python scripts/visual/compare.py again          # the same again, drawn by Ligma as it is now
 ```
+
+Run `random`, `scenes` or `cells` twice, first with Ligma's renderer on for what Figma sends, then the same with it off (`restart.ps1 -NoBuild -Figma`) for how Figma draws it, which then compares them.
+
+`figma.json` only keeps each picture from getting further from Figma's than it was. To see everything that's still off, `scripts/visual/audit.py` holds Ligma's pictures to Figma's against fixed limits, 32 pixels at a time, so a thin highlight that's off isn't lost in the rest of a picture:
+
+```powershell
+python scripts/visual/audit.py                  # every picture of Figma's the tests have
+python scripts/visual/audit.py glass text       # only those scenes
+python scripts/visual/audit.py pair figma.png ligma.png
+```
+
+It looks at how strong the edges are, whether they're lighter or darker, the brightest and darkest of each block, its color, and single pixels that are off by more than a quarter of a pixel's move could make them, as a highlight that's dotted or aliased where Figma's is whole. The worst are listed first in `src-tauri/target/visual/audit/report.txt`, with sheets of both and where Ligma's is lighter or darker. What's off because of a bug of Figma's, as the strips its grain is drawn in, goes in `src-tauri/tests/visual/known.json` with why, and only that.
 
 The recordings are public, so only record what those scripts draw, never your own designs. They also keep Figma as it was when they were made, so when Figma itself changes what it sends, `scripts/feel/t_overlays.py` below is what notices.
 
@@ -106,6 +120,7 @@ python scripts/feel/t_overlay.py native # whether HTML over the canvas moves in 
 python scripts/feel/t_pins.py native    # the same with a real comment pin, which needs a comment in view
 python scripts/feel/t_3d.py native      # layers turned in 3D and frames with a perspective, saved as images
 python scripts/feel/t_overlays.py native # everything Figma draws over the canvas, saved as an image of each state
+python scripts/feel/t_worker.py native  # Figma keeps its canvas worker, and never shows "An error occurred"
 scripts/feel/restart.ps1 -NoBuild -Figma
 python scripts/feel/ready.py
 python scripts/feel/t_suite.py figma    # the same with Figma's renderer, to compare
