@@ -122,6 +122,8 @@ main() {
 
   dir=$(mktemp -d)
   trap 'rm -rf "$dir"' EXIT
+  # dash skips the EXIT trap when a signal stops it
+  trap 'exit 130' INT TERM HUP
   # apt reads the package as its own `_apt` user
   chmod 755 "$dir"
 
