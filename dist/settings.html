@@ -1784,15 +1784,17 @@
   async function openFontMenu() {
     if (openingFontMenu) return;
     openingFontMenu = true;
-    fonts ??= (await invoke("get_interface_fonts").catch(() => null)) ?? { installed: [], google: [] };
+    // Asked again next time if it failed
+    fonts ??= await invoke("get_interface_fonts").catch(() => null);
     openingFontMenu = false;
     if (fontMenu) return;
-    const installed = new Set(fonts.installed);
+    const list = fonts ?? { installed: [], google: [] };
+    const installed = new Set(list.installed);
     const sections = [
       [null, [{ family: "", source: "installed", label: "Inter", note: "Default" }]],
-      ["Installed", fonts.installed.map((family) => ({ family, source: "installed" }))],
+      ["Installed", list.installed.map((family) => ({ family, source: "installed" }))],
       // A family installed is listed once, unless it's the Google font in use
-      ["Google Fonts", fonts.google.filter((font) => !installed.has(font.family) || (settings.interfaceFontSource === "google" && settings.interfaceFont === font.family)).map((font) => ({ ...font, source: "google" }))],
+      ["Google Fonts", list.google.filter((font) => !installed.has(font.family) || (settings.interfaceFontSource === "google" && settings.interfaceFont === font.family)).map((font) => ({ ...font, source: "google" }))],
     ];
     const menu = (fontMenu = node("div", { className: "menu font-menu" }));
     menu.setAttribute("role", "dialog");

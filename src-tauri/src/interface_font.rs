@@ -93,11 +93,14 @@ pub async fn get_interface_fonts(webview: Webview) -> Option<Fonts> {
     }
     let mut installed: Vec<String> =
         tauri::async_runtime::spawn_blocking(installed).await.unwrap_or_default().iter().map(|name| name.trim().to_owned()).collect();
-    // Hidden system fonts (macOS `.SF NS`) and vertical ones (Windows `@MS Gothic`)
-    installed.retain(|name| !name.is_empty() && !name.starts_with(['.', '@']));
+    // Hidden system fonts (macOS `.SF NS`) and vertical ones (Windows `@MS Gothic`).
+    // Inter is the default, listed first: picked as a font of its own, it
+    // would lose its 450 weight and its own features
+    installed.retain(|name| !name.is_empty() && !name.starts_with(['.', '@']) && name != "Inter");
     installed.sort_by_cached_key(|name| name.to_lowercase());
     installed.dedup();
-    let google = google_fonts().map(|(family, weights)| GoogleFont { family, query: query(family, weights) }).collect();
+    let google =
+        google_fonts().filter(|(family, _)| *family != "Inter").map(|(family, weights)| GoogleFont { family, query: query(family, weights) }).collect();
     Some(Fonts { installed, google })
 }
 
