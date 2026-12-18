@@ -362,7 +362,8 @@ const PAGE_JS: &str = r##"(() => {
     }
     const name = quote(family);
     const rules = [...document.styleSheets].flatMap((sheet) => sheetFonts.get(sheet) ?? []);
-    fontStyle.textContent = [`:root { --ligma-font: ${name}; }`, ...fontCss(rules, name)].join("\n");
+    const css = [`:root { --ligma-font: ${name}; }`, ...fontCss(rules, name)].join("\n");
+    if (fontStyle.textContent !== css) fontStyle.textContent = css;
     if (!current.font.css) fontLink.remove();
     placeFont();
   };
@@ -402,7 +403,13 @@ const PAGE_JS: &str = r##"(() => {
   };
 
   // Rules Figma adds to its sheets later, and sheets it adds, changes or
-  // removes, once per task
+  // removes, once per task. Only with an interface font: without one,
+  // they're read as they load, and again once one is picked
+  const fontOn = () => !!current?.font?.family;
+  const rescanFonts = () => {
+    for (const sheet of document.styleSheets) if (sheetFonts.has(sheet)) sheetFonts.set(sheet, fontsOf(sheet));
+    for (const root of shadowRoots()) scanShadow(root);
+  };
   const dirty = new Set();
   let restyle = false;
   const later = (sheetOrRoot) => {
@@ -425,6 +432,7 @@ const PAGE_JS: &str = r##"(() => {
     const original = CSSStyleSheet.prototype[name];
     CSSStyleSheet.prototype[name] = function (...args) {
       const result = original.apply(this, args);
+      if (!fontOn()) return result;
       const root = this.ownerNode?.getRootNode?.();
       if (shadowFonts.has(root)) later(root);
       else if (sheetFonts.has(this)) later(this);
@@ -434,7 +442,7 @@ const PAGE_JS: &str = r##"(() => {
   const ours = (node) => node === style || node === fontStyle || node === fontLink;
   const styles = new MutationObserver((records) => {
     const touches = (node) => node?.nodeName === "STYLE" && !ours(node);
-    if (records.some((record) => touches(record.target) || touches(record.target.parentNode) || [...record.addedNodes, ...record.removedNodes].some(touches))) later();
+    if (fontOn() && records.some((record) => touches(record.target) || touches(record.target.parentNode) || [...record.addedNodes, ...record.removedNodes].some(touches))) later();
   });
 
   // The greys and the accent ramps on Figma's theme elements and editors'
@@ -464,9 +472,14 @@ const PAGE_JS: &str = r##"(() => {
   const apply = (page) => {
     if (!page || (current && page.rev <= current.rev)) return false;
     const changed = !!current;
+    const wasOn = fontOn();
     current = page;
     render();
-    renderFont();
+    // What Figma changed in its sheets with no font picked
+    if (changed && !wasOn && fontOn()) {
+      rescanFonts();
+      scan(true);
+    } else renderFont();
     followScheme();
     if (changed) redrawCanvas();
     return true;
