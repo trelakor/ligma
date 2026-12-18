@@ -55,6 +55,7 @@ What's off is listed with why, and `src-tauri/target/visual/report.html` shows e
 | `seams` | Lines where tiles or shapes meet, with the view at fractions of a pixel |
 | `pieces` | Anything drawn otherwise on a page big enough to be drawn in pieces, as real files are. Each scene is split as small as it goes and has to look as it does drawn whole |
 | `moving` | Anything that flashes, goes missing, shows in the wrong place or stays blurry while panning, zooming, resizing the window or switching tabs. They look at every frame the window shows |
+| `close` | Glass zoomed in to 25600%, where what's under it is blurred and bent over far more pixels than the view has: each step closer has to show the one before, only bigger, and take about as many pixels for its blurs as the view has |
 | `edits` | Leftovers, flicker and shaders that vanish through edits and drags. After each step, the page has to look just as if it had been opened that way |
 | `overlays` | Selections, handles, guides, labels and everything else Figma draws over the canvas |
 | `settings` | Page backgrounds, pixel grid and preview, and screen scales |

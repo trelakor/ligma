@@ -111,8 +111,10 @@ pub struct Vello {
     skia: SendDevice,
     blurrer: Option<Blurrer>,
     /// The textures blurs' sources are drawn into, by how deep in other
-    /// blurs they are, and when each was last used
-    blurred: Vec<Option<(wgpu::Texture, std::time::Instant)>>,
+    /// blurs they are, when each was last used, and when it was last
+    /// needed at more than a quarter of its size, past which it's made
+    /// smaller
+    blurred: Vec<Option<(wgpu::Texture, std::time::Instant, std::time::Instant)>>,
     /// What each of `blurred` holds, where it's blurs alone of sources
     /// that don't change, for a view drawing the same to use it again
     blurred_keys: Vec<Option<u64>>,
@@ -316,7 +318,7 @@ impl Vello {
     /// Dev tools: what it holds, for the trace
     pub fn holds(&self) -> String {
         let mb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
-        let blurred: Vec<&wgpu::Texture> = self.blurred.iter().flatten().map(|(texture, _)| texture).collect();
+        let blurred: Vec<&wgpu::Texture> = self.blurred.iter().flatten().map(|(texture, ..)| texture).collect();
         let blurred_bytes: u64 = blurred.iter().map(|texture| texture.width() as u64 * texture.height() as u64 * 4).sum();
         format!(
             "vello pages={} pieces={} {:.0}MB pictures={} blurred={} {:.0}MB renders={}",
@@ -639,10 +641,14 @@ impl Vello {
             while self.blurred_keys.len() <= index {
                 self.blurred_keys.push(None);
             }
-            let fits = self.blurred[index].as_ref().is_some_and(|(texture, _)| texture.width() >= width && texture.height() >= height);
+            let step = |size: u32| size.div_ceil(256) * 256;
+            let roomy = |texture: &wgpu::Texture| texture.width() as u64 * texture.height() as u64 > 4 * step(width) as u64 * step(height) as u64;
+            if let Some((_, _, needed)) = self.blurred[index].as_mut().filter(|(texture, ..)| !roomy(texture)) {
+                *needed = std::time::Instant::now();
+            }
+            let fits = self.blurred[index].as_ref().is_some_and(|(texture, _, needed)| texture.width() >= width && texture.height() >= height && needed.elapsed() < PAGE_KEPT);
             if !fits {
                 self.blurred_keys[index] = None;
-                let step = |size: u32| size.div_ceil(256) * 256;
                 let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("ligma blurred"),
                     size: wgpu::Extent3d { width: step(width), height: step(height), depth_or_array_layers: 1 },
@@ -653,13 +659,14 @@ impl Vello {
                     usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
                     view_formats: &[],
                 });
-                self.blurred[index] = Some((texture, std::time::Instant::now()));
+                self.blurred[index] = Some((texture, std::time::Instant::now(), std::time::Instant::now()));
             }
-            let Some((texture, used)) = self.blurred[index].as_mut() else { return Err("no blur texture".into()) };
+            let Some((texture, used, _)) = self.blurred[index].as_mut() else { return Err("no blur texture".into()) };
             *used = std::time::Instant::now();
             let texture = texture.clone();
             for blur in &depth.blurs {
-                let origin = wgpu::Origin3d { x: blur.job.slot[0] as u32, y: blur.job.slot[1] as u32, z: 0 };
+                let [x, y, ..] = blur.job.shown();
+                let origin = wgpu::Origin3d { x: x as u32, y: y as u32, z: 0 };
                 let base = wgpu::TexelCopyTextureInfoBase { texture: texture.clone(), mip_level: 0, origin, aspect: wgpu::TextureAspect::All };
                 self.renderer.override_image(&blur.image, Some(base));
             }
@@ -669,6 +676,8 @@ impl Vello {
                 continue;
             }
             self.blurred_keys[index] = None;
+            #[cfg(test)]
+            BLURRED_PIXELS.fetch_add(width as u64 * height as u64, std::sync::atomic::Ordering::Relaxed);
             let view = texture.create_view(&Default::default());
             let params = vello::RenderParams { base_color: AlphaColor::<Srgb>::new([0.0, 0.0, 0.0, 0.0]), width, height, antialiasing_method, view: IDENTITY, retain: 0, reuse: false, one_off: false, premultiplied: false };
             self.renderer.render_to_texture(&self.device, &self.queue, &depth.scene, &view, &params).map_err(|error| format!("blur's source: {error}"))?;
@@ -690,7 +699,7 @@ impl Vello {
         }
         // Textures for blurs no view has needed for a while go
         for slot in self.blurred.iter_mut().skip(plan.depths.len()) {
-            if slot.as_ref().is_some_and(|(_, used)| used.elapsed() > PAGE_KEPT) {
+            if slot.as_ref().is_some_and(|(_, used, _)| used.elapsed() > PAGE_KEPT) {
                 *slot = None;
             }
         }
@@ -1712,17 +1721,24 @@ impl Filter {
             // As far as grain moves what's drawn, any way
             Self::Grain { space, push, .. } => (tree::GRAIN_REACH as f64 * *push * stretch(space) * std::f64::consts::SQRT_2).ceil() + 2.0,
             Self::Glass { space, look, shape, .. } => {
-                // A shape's bent as far as its depth each way at once, so
-                // further than that across
-                let bent = match shape {
-                    Some(_) => look.distance * std::f32::consts::SQRT_2,
-                    None => look.distance * look.intensity.abs().min(1.0),
-                } * (1.0 + look.dispersion);
                 // Its shape's height is taken from around too
                 let height = if shape.is_some() { look.distance * 0.5 + look.slope_step() } else { 0.0 };
-                (bent.max(height) as f64 * stretch(space)).ceil() + 2.0
+                self.bent(t).max((height as f64 * stretch(space)).ceil() + 2.0)
             }
         }
+    }
+
+    /// For glass, pixels away from where it shows that what's under it is
+    /// bent in from
+    fn bent(&self, t: Affine) -> f64 {
+        let Self::Glass { space, look, shape, .. } = self else { return self.reach(t) };
+        // A shape's bent as far as its depth each way at once, so further
+        // than that across
+        let bent = match shape {
+            Some(_) => look.distance * std::f32::consts::SQRT_2,
+            None => look.distance * look.intensity.abs().min(1.0),
+        } * (1.0 + look.dispersion);
+        (bent as f64 * stretch(t * *space)).ceil() + 2.0
     }
 }
 
@@ -1785,6 +1801,9 @@ pub static RENDER_TIMES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(V
 /// How many more times each is drawn than it takes, for `visual::speed`
 #[cfg(test)]
 pub static REPEATS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Pixels drawn for blurs, for `visual::close`
+#[cfg(test)]
+pub static BLURRED_PIXELS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// How many times smaller a blur of `sigma` pixels has its source drawn:
 /// half what the blur averages it down by (see vello_blur.rs)
@@ -4283,7 +4302,8 @@ impl<'a> Encoder<'a> {
                     let blurs = matches!(filter, Filter::Blur | Filter::Glass { .. });
                     let blurred = REACH * sigma.0.max(sigma.1);
                     let blur_margin = if blurs { (blurred + past_reach(blurred as f32) as f64).ceil() + 1.0 } else { 0.0 };
-                    let margin = blur_margin + filter.reach(t);
+                    // Glass's shape has a slot of its own, with room of its own
+                    let margin = blur_margin + filter.bent(t);
                     // Blurred in its frame as `t` turns it, from which `tf`
                     // only scales and moves
                     let k = scale.max(1e-12);
@@ -4321,6 +4341,21 @@ impl<'a> Encoder<'a> {
                         Some(whole) => shows(frame.inverse().transform_rect_bbox(whole)),
                         None => shown,
                     };
+                    // Further in from a box of glass's edge than it bends
+                    // what's under it, it shows what's under it there alone,
+                    // as up close in tiles
+                    let margin = match filter {
+                        Filter::Glass { space, look, shape: None, .. } => {
+                            let corner = look.radii.iter().zip(&look.smoothings).map(|(r, s)| r * (1.0 + s)).fold(0.0, f32::max);
+                            let inset = ((look.distance + look.bevel + corner) as f64 * stretch(t * *space)).ceil() + 2.0;
+                            let core = tf.transform_rect_bbox(*area).inflate(-inset, -inset);
+                            match core.width() > 0.0 && core.height() > 0.0 && core.contains_rect(shown) {
+                                true => blur_margin + 2.0,
+                                false => margin,
+                            }
+                        }
+                        _ => margin,
+                    };
                     let mut region = match nearest(shown) {
                         Some(near) => shown.union(near.inflate(margin, margin)),
                         None => shown.inflate(margin, margin),
@@ -4337,8 +4372,9 @@ impl<'a> Encoder<'a> {
                     // A wide blur's source is drawn smaller, which the blur
                     // would average it down to anyway, as Skia does, by
                     // half as much, for each of its pixels to be of 16
-                    // samples still
-                    let shrink = if matches!(filter, Filter::Blur) { shrink(sigma.0.max(sigma.1)) } else { 1 } << plan.coarser;
+                    // samples still. What's under glass too, as glass is
+                    // worked out at the view's pixels in a slot of its own
+                    let shrink = if blurs { shrink(sigma.0.max(sigma.1)) } else { 1 } << plan.coarser;
                     let s = shrink as f64;
                     // Blurred at a level, averaged in blocks of the slot's
                     // pixels from its corner, so its corner's put on a grid of
@@ -4346,25 +4382,52 @@ impl<'a> Encoder<'a> {
                     // piece, or each blurs other pixels together. In a frame
                     // turned off the view's pixels, that corner's at a fraction
                     // of the frame's, which a tile's would be too
-                    let mut level = if blurs { blur_level((blurred / s) as f32) } else { 0 };
-                    if let Filter::Glass { space, look, shape: Some(_), .. } = filter {
-                        let stretch = (stretch(t * *space) / s) as f32;
-                        level = look.shape_reaches(stretch).into_iter().fold(level, |most, reach| most.max(blur_level(reach)));
-                    }
+                    let level = if blurs { blur_level((blurred / s) as f32) } else { 0 };
                     let g = s * (1u32 << level) as f64;
                     let off_grid = frame.as_coeffs()[..4].iter().any(|v| (v - v.round()).abs() > 1e-6);
                     let corner = tf * kurbo::Point::new(area.x0, area.y0);
                     let corner = if off_grid { corner } else { kurbo::Point::new(corner.x.floor(), corner.y.floor()) };
-                    let (gx, gy) = (corner.x.rem_euclid(g), corner.y.rem_euclid(g));
-                    let (left, top) = (((region.x0 - gx) / g).floor() * g + gx, ((region.y0 - gy) / g).floor() * g + gy);
-                    let (width, height) = (((region.x1 - left) / s).ceil() as i32, ((region.y1 - top) / s).ceil() as i32);
+                    // `rect` from a corner on a grid of `g` from the effect's,
+                    // in pixels `s` of the view's each
+                    let on_grid = |rect: kurbo::Rect, g: f64, s: f64| {
+                        let (gx, gy) = (corner.x.rem_euclid(g), corner.y.rem_euclid(g));
+                        let (left, top) = (((rect.x0 - gx) / g).floor() * g + gx, ((rect.y0 - gy) / g).floor() * g + gy);
+                        (left, top, ((rect.x1 - left) / s).ceil() as i32, ((rect.y1 - top) / s).ceil() as i32)
+                    };
+                    let (left, top, width, height) = on_grid(region, g, s);
+                    // Glass, at the view's pixels where it shows and a little
+                    // around, for its image to be taken from between them,
+                    // and its shape, as much smaller as that's blurred least
+                    let lens = match filter {
+                        Filter::Glass { space, look, shape, whole, .. } => {
+                            // Smaller only once what's under it has been
+                            let o = (1u32 << plan.coarser.saturating_sub(1)) as f64;
+                            let out = on_grid(shown.inflate(2.0, 2.0), o, o);
+                            let shape = shape.as_ref().map(|_| {
+                                let stretch = stretch(t * *space);
+                                let least = look.shape_reaches(stretch as f32).into_iter().filter(|reach| *reach > 0.0).reduce(f32::min);
+                                let ss = least.map_or(1, |least| 1u32 << blur_level(least).saturating_sub(1)) as f64 * o;
+                                // As far as each's blurred in the shape's slot
+                                let reaches = look.shape_reaches((stretch / ss) as f32);
+                                let most = reaches[0].max(reaches[1]);
+                                let levels = reaches.map(blur_level);
+                                let past = ss * (most + past_reach(most) + 2.0) as f64 + look.slope_step() as f64 * stretch;
+                                let (ol, ot) = (out.0, out.1);
+                                let reach = kurbo::Rect::new(ol, ot, ol + out.2 as f64 * o, ot + out.3 as f64 * o).inflate(past, past).intersect(tf.transform_rect_bbox(*whole).inflate(past, past));
+                                (on_grid(reach, ss * (1u32 << levels[0].max(levels[1])) as f64, ss), ss, reaches)
+                            });
+                            Some((out, o, shape))
+                        }
+                        _ => None,
+                    };
                     let f = 1.0 / shrink as f64;
                     let sigma = (sigma.0 * f, sigma.1 * f);
                     if depth >= BLUR_DEPTH {
                         Plan::patch(encoding, effect, nothing(), Affine::IDENTITY);
                         continue;
                     }
-                    if width > 8192 || height > 8192 {
+                    let sizes = [(width, height)].into_iter().chain(lens.iter().flat_map(|(out, _, shape)| [(out.2, out.3)].into_iter().chain(shape.iter().map(|(shape, ..)| (shape.2, shape.3)))));
+                    if sizes.into_iter().any(|(width, height)| width > 8192 || height > 8192) {
                         return Err("blur bigger than its texture".into());
                     }
                     while plan.depths.len() <= depth {
@@ -4399,18 +4462,31 @@ impl<'a> Encoder<'a> {
                         }
                         *hash = Some(hasher.finish());
                     }
-                    // Its shape in a slot of its own beside it
-                    let shape = match shape {
-                        Some((shape, effects)) => {
-                            let (sx, sy) = plan.depths[depth].room(width, height).ok_or("blurs past their texture")?;
-                            let to_slot = Affine::translate(((sx - x) as f64, (sy - y) as f64)) * to_slot;
-                            let slot = kurbo::Rect::new(sx as f64, sy as f64, (sx + width) as f64, (sy + height) as f64);
+                    // Its shape in a slot of its own beside it, and from a pixel
+                    // of glass's slot to one of its shape's, from their corners
+                    let shape = match (shape, lens.as_ref().and_then(|(_, _, shape)| shape.as_ref())) {
+                        (Some((shape, effects)), Some(&((sl, st, sw, sh), ss, reaches))) => {
+                            let (sx, sy) = plan.depths[depth].room(sw, sh).ok_or("blurs past their texture")?;
+                            let to_slot = Affine::translate((sx as f64, sy as f64)) * Affine::scale(1.0 / ss) * Affine::translate((-sl, -st)) * tf * turn.inverse();
+                            let slot = kurbo::Rect::new(sx as f64, sy as f64, (sx + sw) as f64, (sy + sh) as f64);
                             self.put(plan, effects, shape.encoding_mut(), to_slot, slot, depth + 1)?;
                             let scene = &mut plan.depths[depth].scene;
                             scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &slot);
                             scene.append(shape, Some(to_slot));
                             scene.pop_layer();
-                            Some([sx, sy, width, height])
+                            let ((ol, ot, ..), o, _) = lens.as_ref().unwrap();
+                            Some(([sx, sy, sw, sh], [(o / ss) as f32, ((ol - sl) / ss) as f32, ((ot - st) / ss) as f32], reaches))
+                        }
+                        _ => None,
+                    };
+                    // Glass's own slot, and from a pixel of it to one of what's
+                    // under it, from their corners
+                    let lens = match &lens {
+                        Some(((ol, ot, ow, oh), o, _)) => {
+                            let (ox, oy) = plan.depths[depth].room(*ow, *oh).ok_or("blurs past their texture")?;
+                            let to_out = Affine::translate((ox as f64, oy as f64)) * Affine::scale(1.0 / o) * Affine::translate((-ol, -ot)) * tf * turn.inverse();
+                            let under = [(o / s) as f32, ((ol - left) / s) as f32, ((ot - top) / s) as f32];
+                            Some(([ox, oy, *ow, *oh], to_out, under, (*ol, *ot, *o)))
                         }
                         None => None,
                     };
@@ -4431,10 +4507,11 @@ impl<'a> Encoder<'a> {
                             SlotEffect::Grain { to_effect: from_slot(space), frequency: *frequency, center: *center, push, clipped: *clipped, octaves: *octaves }
                         }
                         Filter::Glass { space, look, angle, .. } => {
-                            let mut to_layer = from_slot(space);
+                            let Some((out, to_out, under, _)) = lens else { return Err("glass with no slot".into()) };
+                            let mut to_layer = (Affine::translate((-(out[0] as f64), -(out[1] as f64))) * to_out * *space).inverse().as_coeffs().map(|c| c as f32);
                             to_layer[4] -= look.half_size[0];
                             to_layer[5] -= look.half_size[1];
-                            let c = (to_slot * *space).as_coeffs();
+                            let c = (to_out * *space).as_coeffs();
                             // Lit from the same side of the canvas however
                             // the layer's turned
                             let turned = (t * *space).as_coeffs();
@@ -4442,7 +4519,7 @@ impl<'a> Encoder<'a> {
                             // Glass shows none of what it's over as it is, so where
                             // what's bent into it is see-through, it's the page
                             let page = plan.page.map_or([0.0; 4], |page| *page.as_array());
-                            SlotEffect::Glass(Glass { to_layer, to_slot: [c[0], c[1], c[2], c[3]].map(|v| v as f32), page, shape, look: GlassLook { light: [cos as f32, sin as f32], ..look.clone() }, nested: depth > 0 })
+                            SlotEffect::Glass(Glass { to_layer, to_slot: [c[0], c[1], c[2], c[3]].map(|v| v as f32), page, shape, look: GlassLook { light: [cos as f32, sin as f32], ..look.clone() }, nested: depth > 0, out, under })
                         }
                     };
                     let drawn_before = self.drawn.len();
@@ -4455,6 +4532,8 @@ impl<'a> Encoder<'a> {
                             // comes out a little otherwise from each part
                             let round = |v: f64| (v * 1024.0).round() as i64;
                             (hash, to_slot.as_coeffs().map(round), [x, y, width, height], clamp.map(|clamp| [clamp.x0, clamp.y0, clamp.x1, clamp.y1].map(round)), round(sigma.0), round(sigma.1), shrink).hash(key);
+                            lens.map(|(out, to_out, ..)| (out, to_out.as_coeffs().map(round))).hash(key);
+                            shape.map(|(slot, from, _)| (slot, from.map(|v| round(v as f64)))).hash(key);
                             plan.page.map(packed).filter(|_| effects.iter().any(|effect| matches!(effect.kind, Kind::Page { .. }))).hash(key);
                             done.numbers().for_each(|v| ((v as f64 * 4096.0).round() as i64).hash(key));
                             for (image, level) in &self.drawn[drawn_before..] {
@@ -4479,13 +4558,16 @@ impl<'a> Encoder<'a> {
                         scene.pop_layer();
                     }
                     scene.pop_layer();
-                    let image = slot_image(width, height);
+                    // Glass is drawn from its own slot
+                    let (image, back) = match lens {
+                        Some((out, _, _, (ol, ot, o))) => (slot_image(out[2], out[3]), *turn * tf.inverse() * Affine::translate((ol, ot)) * Affine::scale(o)),
+                        None => (slot_image(width, height), *turn * tf.inverse() * Affine::translate((left, top)) * Affine::scale(shrink as f64)),
+                    };
                     let clamp = clamp.map(|clamp| {
                         let clamp = in_slot.transform_rect_bbox(clamp);
                         [(clamp.x0 - x as f64) as f32, (clamp.y0 - y as f64) as f32, (clamp.x1 - x as f64) as f32, (clamp.y1 - y as f64) as f32]
                     });
                     let job = Job { slot: [x, y, width, height], reach: ((REACH * sigma.0) as f32, (REACH * sigma.1) as f32), clamp, effect: done };
-                    let back = *turn * tf.inverse() * Affine::translate((left, top)) * Affine::scale(shrink as f64);
                     Plan::patch(encoding, effect, image.clone(), back);
                     // Drawn bigger or turned, it's sampled smoothly, as Skia
                     // draws a blur back

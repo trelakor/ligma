@@ -30,6 +30,8 @@ const VIEWS: &[(&str, f64, f64, f64)] = &[
     ("blurs", 0.0, 0.0, 2.0),
     ("textures", 0.0, 0.0, 2.0),
     ("glass", 0.0, 0.0, 2.0),
+    // Up close, on a frosted box's edge
+    ("glass_settings", 18.5, 202.2, 64.0),
     ("blends", 0.0, 0.0, 2.0),
 ];
 

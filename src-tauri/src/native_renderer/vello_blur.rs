@@ -47,13 +47,15 @@ struct Blur {
     push: vec4<f32>,
 }
 
-// Glass, in its layer's units, from the layer's middle
+// Glass, in its layer's units, from the layer's middle, worked out in a slot
+// of its own, `out`
 struct Glass {
+    // From a pixel of `out` to the layer
     to_layer: vec4<f32>,
     to_layer_at: vec2<f32>,
     // Half the layer's size
     half_size: vec2<f32>,
-    // Back to the slot's pixels, but for where it starts
+    // Back to the pixels of `out`, but for where it starts
     to_slot: vec4<f32>,
     radii: vec4<f32>,
     smoothings: vec4<f32>,
@@ -80,6 +82,19 @@ struct Glass {
     edge: vec4<i32>,
     // What's under it all, the page's color or nothing
     page: vec4<f32>,
+    out: vec4<i32>,
+    // From a pixel of `out` to one of the slot of what's under it, and of
+    // its shape's: how many of those one is, and where its corner is
+    under: vec4<f32>,
+    shaped: vec4<f32>,
+}
+
+fn under(g: Glass, p: vec2<f32>) -> vec2<f32> {
+    return p * g.under.x + g.under.yz;
+}
+
+fn shaped(g: Glass, p: vec2<f32>) -> vec2<f32> {
+    return p * g.shaped.x + g.shaped.yz;
 }
 
 @group(0) @binding(0) var<storage, read> blurs: array<Blur>;
@@ -606,9 +621,9 @@ fn along(low: f32, high: f32, x: f32) -> f32 {
     return clamp((x - low) / max(high - low, 0.00001), 0.0, 1.0);
 }
 
-// How high a shape of glass is at `p`, in the slot's pixels
+// How high a shape of glass is at `p`, in the pixels of `out`
 fn height(g: Glass, p: vec2<f32>) -> f32 {
-    return blurred(g.height, g.height_level, p).a;
+    return blurred(g.height, g.height_level, shaped(g, p)).a;
 }
 
 // Whether what `bend` was last asked for is past a box of glass's edge
@@ -666,7 +681,7 @@ fn bend(g: Glass, here: vec2<f32>) -> Bent {
         let way = mix(unit(slope), -unit(p), g.splay);
         let lean = way * length(slope) * (g.distance - 1.0) * 0.5;
         let curved = sign(lean) * pow(abs(lean), vec2(1.4)) * g.intensity;
-        lit = smoothstep(0.0, 0.5, 2.0 - 2.0 * blurred(g.edge, g.edge_level, here).a);
+        lit = smoothstep(0.0, 0.5, 2.0 - 2.0 * blurred(g.edge, g.edge_level, shaped(g, here)).a);
         push = mix(clamp(curved * g.distance, vec2(-most), vec2(most)), curved * 0.2 * most, lit);
         out = unit(way);
     }
@@ -674,10 +689,10 @@ fn bend(g: Glass, here: vec2<f32>) -> Bent {
     return Bent(by, lit, out, sheen);
 }
 
-// What's seen through glass at `here`, in the slot's pixels, over what's under
-// it blurred in the work texture: bent in from its edge, its colors apart, and
-// lit along its edge, as Figma's is. Where nothing of that reaches, it's
-// what's under it
+// What's seen through glass at `here`, in the pixels of `out`, over what's
+// under it blurred in the work texture: bent in from its edge, its colors
+// apart, and lit along its edge, as Figma's is. Where nothing of that
+// reaches, it's what's under it
 fn through(b: Blur, g: Glass, here: vec2<f32>, bent: Bent) -> vec4<f32> {
     let by = bent.by;
     let lit = bent.lit;
@@ -689,10 +704,10 @@ fn through(b: Blur, g: Glass, here: vec2<f32>, bent: Bent) -> vec4<f32> {
     // blurred anyway
     let spread = length(by) * g.dispersion;
     if g.dispersion < 0.001 || spread < 0.1 {
-        c = seen(b.work, b.level, here + by);
+        c = seen(b.work, b.level, under(g, here + by));
     } else {
         var steps = 6;
-        if 0.4 * spread <= 1.0 + 0.6 * b.full_reach.x {
+        if 0.4 * spread <= 1.0 + 0.6 * b.full_reach.x / g.under.x {
             steps = select(2, 1, spread < 1.0);
         }
         var weights = 0.0;
@@ -702,9 +717,9 @@ fn through(b: Blur, g: Glass, here: vec2<f32>, bent: Bent) -> vec4<f32> {
                 t = select(0.396 * f32(i) - 0.198, 0.0, steps == 1);
             }
             let w = 1.0 - abs(2.0 * t);
-            let red = seen(b.work, b.level, here + by * (1.0 + (t + 0.5) * g.dispersion));
-            let green = seen(b.work, b.level, here + by * (1.0 + t * g.dispersion));
-            let blue = seen(b.work, b.level, here + by * (1.0 + (t - 0.5) * g.dispersion));
+            let red = seen(b.work, b.level, under(g, here + by * (1.0 + (t + 0.5) * g.dispersion)));
+            let green = seen(b.work, b.level, under(g, here + by * (1.0 + t * g.dispersion)));
+            let blue = seen(b.work, b.level, under(g, here + by * (1.0 + (t - 0.5) * g.dispersion)));
             // As much there as the most of them, so where the page shows
             // through one and not another it's darker, as it is in Figma
             c += vec4(red.r, green.g, blue.b, max(max(red.a, green.a), blue.a)) * w;
@@ -745,7 +760,7 @@ fn glass(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) groups:
     let a = at(wid, groups, lid);
     let g = glasses[a.blur.glass];
     let here = vec2<f32>(a.p) + 0.5;
-    let inside = a.ok && all(a.p < a.blur.slot.zw);
+    let inside = a.ok && all(a.p < g.out.zw);
     var edge = false;
     if inside {
         if g.kind < 2u {
@@ -753,7 +768,7 @@ fn glass(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) groups:
             let corner = 0.71 * length(g.to_layer.xy);
             edge = to_edge(g, mat2x2(g.to_layer.xy, g.to_layer.zw) * here + g.to_layer_at) > -g.bevel - corner;
         } else {
-            edge = blurred(g.edge, g.edge_level, here).a < 0.99;
+            edge = blurred(g.edge, g.edge_level, shaped(g, here)).a < 0.99;
         }
     }
     edges[index] = u32(edge);
@@ -839,7 +854,7 @@ fn glass(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) groups:
         }
         c = select(all / f32(SAMPLES), within / f32(max(counted, 1u)), counted > 0u);
     }
-    textureStore(slot_out, a.blur.slot.xy + a.p, c);
+    textureStore(slot_out, g.out.xy + a.p, c);
 }
 "#;
 
@@ -874,17 +889,25 @@ pub enum Effect {
 /// Figma's glass, in its layer's units
 #[derive(Clone)]
 pub struct Glass {
-    /// From a pixel of the slot to the layer's space, from its middle, and
+    /// From a pixel of `out` to the layer's space, from its middle, and
     /// back, but for where it starts
     pub to_layer: [f32; 6],
     pub to_slot: [f32; 4],
     /// What's under what's under it: the page's color, or nothing
     pub page: [f32; 4],
-    /// The slot its shape's in, as big as its own, where it's no rectangle
-    pub shape: Option<[i32; 4]>,
+    /// The slot its shape's in, where it's no rectangle, from a pixel of
+    /// `out` to one of it as `under` is, and how far that's blurred for how
+    /// high it is and for its bevel, in its pixels
+    pub shape: Option<([i32; 4], [f32; 3], [f32; 2])>,
     pub look: GlassLook,
     /// Whether it's drawn into what another effect's made from
     pub nested: bool,
+    /// The slot glass is worked out in, at the view's pixels, where it shows
+    pub out: [i32; 4],
+    /// From a pixel of `out` to one of the slot of what's under it, from
+    /// their corners: how many of those to one of `out`, and where `out`'s
+    /// corner is
+    pub under: [f32; 3],
 }
 
 /// What glass looks like, wherever it's drawn
@@ -925,6 +948,16 @@ impl GlassLook {
     pub fn shape_reaches(&self, stretch: f32) -> [f32; 2] {
         let height = self.distance * 0.5 * stretch;
         [(height * height - 0.85).max(0.0).sqrt(), self.bevel * stretch]
+    }
+}
+
+impl Job {
+    /// The slot that stands in for it: glass's own, or the one it's blurred in
+    pub fn shown(&self) -> [i32; 4] {
+        match &self.effect {
+            Effect::Glass(glass) => glass.out,
+            _ => self.slot,
+        }
     }
 }
 
@@ -971,12 +1004,19 @@ pub struct Blurrer {
     /// What noise and grain make, on its way back to their slots, kept
     /// while big enough
     pub filtered: Option<(wgpu::Texture, u32, u32)>,
+    /// When each of `work` and `filtered` was last needed at more than a
+    /// quarter of its size, a while past which it's made smaller
+    needed: [std::time::Instant; 2],
     /// Dev tools
     pub timer: Option<vello::Timer>,
 }
 
+/// How long a texture blurs are worked on in is kept at more than four
+/// times the size it's needed at
+const ROOMY_KEPT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// A `Glass` of the shader's
-const GLASS_BYTES: usize = 176;
+const GLASS_BYTES: usize = 224;
 
 /// A `Blur` of the shader's
 const INFO_BYTES: usize = 192;
@@ -1018,7 +1058,7 @@ impl Blurrer {
                 cache: None,
             })
         };
-        Self { down: pipeline("down"), horizontal: pipeline("horizontal"), vertical: pipeline("vertical"), filter: pipeline("effect"), up: pipeline("up"), glass: pipeline("glass"), between: device.create_sampler(&wgpu::SamplerDescriptor { label: Some("ligma blur between"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() }), work: None, filtered: None, timer: vello::Timer::new(device, queue) }
+        Self { down: pipeline("down"), horizontal: pipeline("horizontal"), vertical: pipeline("vertical"), filter: pipeline("effect"), up: pipeline("up"), glass: pipeline("glass"), between: device.create_sampler(&wgpu::SamplerDescriptor { label: Some("ligma blur between"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() }), work: None, filtered: None, needed: [std::time::Instant::now(); 2], timer: vello::Timer::new(device, queue) }
     }
 
     /// Blurs `jobs` in place in `texture`, Vello's, as the next of
@@ -1056,10 +1096,9 @@ impl Blurrer {
             // What's blurred for it: its slot, and for glass its shape as
             // far as it bends in from its edge, and as its bevel
             let mut parts = vec![(job.slot, job.reach, level(job.reach))];
-            if let Effect::Glass(Glass { to_slot, shape: Some(shape), look, .. }) = &job.effect {
-                let stretch = to_slot[0].hypot(to_slot[1]).max(to_slot[2].hypot(to_slot[3]));
-                for reach in look.shape_reaches(stretch) {
-                    parts.push((*shape, (reach, reach), level((reach, reach))));
+            if let Effect::Glass(Glass { shape: Some((shape, _, reaches)), .. }) = &job.effect {
+                for reach in reaches {
+                    parts.push((*shape, (*reach, *reach), level((*reach, *reach))));
                 }
             }
             let size = |slot: &[i32; 4], level: u32| ((slot[2] as u32).div_ceil(1 << level), (slot[3] as u32).div_ceil(1 << level));
@@ -1135,7 +1174,7 @@ impl Blurrer {
                     infos.extend(v.to_le_bytes());
                 }
             }
-            if let Effect::Glass(Glass { to_layer, to_slot, page, look, shape, nested }) = &job.effect {
+            if let Effect::Glass(Glass { to_layer, to_slot, page, look, shape, nested, out, under }) = &job.effect {
                 let numbers = to_layer.iter().chain(&look.half_size).chain(to_slot).chain(&look.radii).chain(&look.smoothings).chain(&look.light);
                 for v in numbers.chain(&[look.strength, look.splay, look.distance, look.intensity, look.bevel, look.dispersion]) {
                     glasses.extend(v.to_le_bytes());
@@ -1149,8 +1188,15 @@ impl Blurrer {
                 for v in page {
                     glasses.extend(v.to_le_bytes());
                 }
+                for v in out {
+                    glasses.extend(v.to_le_bytes());
+                }
+                let from = |at: &[f32; 3]| [at[0], at[1], at[2], 0.0];
+                for v in from(under).into_iter().chain(from(&shape.map_or([0.0; 3], |(_, at, _)| at))) {
+                    glasses.extend(v.to_le_bytes());
+                }
             }
-            let (w, h) = (job.slot[2] as u32, job.slot[3] as u32);
+            let [_, _, w, h] = job.shown().map(|v| v as u32);
             if let (true, Some(batch)) = (blurs, batches.last_mut()) {
                 for (i, work) in works.iter().enumerate() {
                     tile(&mut batch.small, index + i, work[2], work[3]);
@@ -1179,12 +1225,20 @@ impl Blurrer {
                 view_formats: &[],
             })
         };
-        if batches.iter().any(|batch| !batch.small.is_empty()) && self.work.as_ref().is_none_or(|(_, _, w, h)| *w < width || *h < heights[0]) {
+        let fits = |has: Option<(u32, u32)>, height: u32, needed: &mut std::time::Instant| {
+            let Some((w, h)) = has else { return false };
+            if w as u64 * h as u64 <= 4 * step(width) as u64 * step(height) as u64 {
+                *needed = std::time::Instant::now();
+            }
+            w >= width && h >= height && needed.elapsed() < ROOMY_KEPT
+        };
+        let [work_needed, filtered_needed] = &mut self.needed;
+        if batches.iter().any(|batch| !batch.small.is_empty()) && !fits(self.work.as_ref().map(|(_, _, w, h)| (*w, *h)), heights[0], work_needed) {
             let (w, h) = (step(width), step(heights[0]));
             let usage = wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING;
             self.work = Some((make("ligma blur work", w, h, wgpu::TextureFormat::Rgba16Float, usage), make("ligma blur work", w, h, wgpu::TextureFormat::Rgba16Float, usage), w, h));
         }
-        if !filters.is_empty() && self.filtered.as_ref().is_none_or(|(_, w, h)| *w < width || *h < heights[1]) {
+        if !filters.is_empty() && !fits(self.filtered.as_ref().map(|(_, w, h)| (*w, *h)), heights[1], filtered_needed) {
             let (w, h) = (step(width), step(heights[1]));
             self.filtered = Some((make("ligma filtered", w, h, wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC), w, h));
         }
