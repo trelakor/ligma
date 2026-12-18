@@ -5955,7 +5955,7 @@
   // panel, in Design mode, has a row's type icon as its one `role="img"`
   // outside the row's name; the older one, with layer previews (see
   // layers.rs), has the `object_row` classes
-  const ROW = '[data-testid="layer-row"], [class*="object_row--row--"]';
+  const ROW = '[data-testid="layer-row"], [data-testid="layer-row-with-children"], [class*="object_row--row--"]';
   const ROW_ID = '[data-testid$="-layers-panel-row"]';
   const ROW_CONTENT = '[data-testid="tree-grid-row-content"]';
   const LAYER_ICON = '[class*="object_row--layerIcon--"]';
