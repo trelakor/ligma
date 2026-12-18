@@ -269,7 +269,6 @@ Changa	wght@200..800
 Zen Old Mincho	wght@400;500;600;700;900
 Creepster	
 Noticia Text	wght@400;700
-Libre Barcode 39	
 VT323	
 Yantramanav	wght@100;300;400;500;700;900
 Paytone One	
@@ -321,7 +320,6 @@ Kosugi Maru
 Alex Brush	
 Metal Mania	
 Actor	
-Noto Sans Symbols	wght@100..900
 Cinzel Decorative	wght@400;700;900
 Quattrocento	wght@400;700
 Reenie Beanie	
@@ -603,7 +601,6 @@ Pathway Extreme	wght@100..900
 Livvic	wght@100;200;300;400;500;600;700;900
 Cantata One	
 Lexend Exa	wght@100..900
-Libre Barcode 128	
 Nanum Brush Script	
 DynaPuff	wght@400..700
 Chonburi	
@@ -659,7 +656,6 @@ Days One
 Sniglet	wght@400;800
 Antic Didone	
 Inclusive Sans	wght@300..700
-Libre Barcode 39 Text	
 Zalando Sans	wght@200..900
 Bayon	
 Rosario	wght@300..700
@@ -744,7 +740,6 @@ Gabriela
 Allerta	
 Beth Ellen	
 Iceland	
-Noto Sans Symbols 2	
 Carrois Gothic	
 Tilt Warp	
 Irish Grover	
@@ -873,7 +868,6 @@ IBM Plex Sans Thai Looped	wght@100;200;300;400;500;600;700
 Teachers	wght@400..800
 Stack Sans Headline	wght@200..700
 Buenard	wght@400..700
-Libre Barcode 128 Text	
 Solway	wght@300;400;500;700;800
 Give You Glory	
 Protest Strike	
@@ -894,7 +888,6 @@ Modak
 Rubik Doodle Shadow	
 Kurale	
 Reggae One	
-Libre Barcode 39 Extended Text	
 Rosarivo	
 Rubik Dirt	
 Vibur	
@@ -960,7 +953,6 @@ Imperial Script
 Atomic Age	
 Spectral SC	wght@200;300;400;500;600;700;800
 Moul	
-Flow Circular	
 Jomhuria	
 Bodoni Moda SC	wght@400..900
 Anek Tamil	wght@100..800
@@ -1065,7 +1057,6 @@ Harmattan	wght@400;500;600;700
 Tourney	wght@100..900
 Lemon	
 Gugi	
-Noto Music	
 Baskervville SC	wght@400..700
 Beiruti	wght@200..900
 Montez	
@@ -1225,7 +1216,6 @@ Linden Hill
 Send Flowers	
 Baloo Tammudu 2	wght@400..800
 Noto Sans Thaana	wght@100..900
-Redacted	
 Fascinate Inline	
 Nerko One	
 Anek Odia	wght@100..800
@@ -1251,7 +1241,6 @@ Griffy
 Bungee Outline	
 Edu AU VIC WA NT Hand	wght@400..700
 Baloo Bhaina 2	wght@400..800
-Libre Barcode 39 Extended	
 Katibeh	
 Edu SA Beginner	wght@400..700
 Ojuju	wght@200..800
@@ -1403,7 +1392,6 @@ Cascadia Mono	wght@200..700
 Condiment	
 Noto Sans Chakma	
 Wittgenstein	wght@400..900
-Libre Barcode EAN13 Text	
 Hubballi	
 Emblema One	
 Zen Tokyo Zoo	
@@ -1544,12 +1532,10 @@ Scoutie Sans	wght@200..800
 Rubik Storm	
 Edu SA Hand	wght@400..700
 Tirra	wght@400;500;600;700;800;900
-Redacted Script	wght@300;400;700
 Noto Sans Vai	
 Are You Serious	
 Rubik Pixels	
 Namdhinggo	wght@400;500;600;700;800
-Flow Block	
 Ponomar	
 Lugrasimo	
 Noto Sans Hanunoo	
@@ -1612,7 +1598,6 @@ Chela One
 Danfo	
 Noto Sans Glagolitic	
 Kumar One Outline	
-Flow Rounded	
 Keania One	
 Noto Sans Syriac Western	wght@100..900
 Stalinist One	
@@ -1688,7 +1673,6 @@ Snippet
 Blaka Hollow	
 Rubik Doodle Triangles	
 Caramel	
-Yarndings 20 Charted	
 Mingzat	
 Tiro Tamil	
 Noto Sans Mahajani	
@@ -1761,11 +1745,9 @@ Bitcount Grid Double Ink	wght@100..900
 Noto Sans Hatran	
 Micro 5 Charted	
 Noto Sans Old South Arabian	
-Noto Znamenny Musical Notation	
 Jacquard 24 Charted	
 Noto Sans Meroitic	
 Noto Sans Soyombo	
-Yarndings 20	
 Noto Sans Palmyrene	
 Explora	
 Jersey 25 Charted	
@@ -1774,7 +1756,6 @@ Noto Sans Linear B
 Noto Sans New Tai Lue	wght@400..700
 Jersey 10 Charted	
 Redaction 10	wght@400;700
-Yarndings 12 Charted	
 Noto Sans Old Sogdian	
 Betania Patmos GDL	
 Betania Patmos In	
@@ -1833,7 +1814,6 @@ Noto Sans Newa
 Noto Serif Grantha	
 Noto Sans NKo Unjoined	wght@400..700
 Noto Serif Old Uyghur	
-Yarndings 12	
 Noto Sans Ogham	
 Noto Sans Rejang	
 Noto Sans Kharoshthi	

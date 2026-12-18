@@ -1,8 +1,9 @@
 // Writes src-tauri/src/google_fonts.txt, the Google Fonts the interface
 // font picker offers (Settings > Appearance, src-tauri/src/interface_font.rs),
 // most popular first, from the metadata fonts.google.com builds its own list
-// from. Families without Latin letters are left out, as the interface needs
-// them. Each line is the family, a tab, then the weights Google's CSS API
+// from. Families without Latin letters, and symbol ones (barcodes, Redacted)
+// whose letters are pictures, are left out, as the interface needs them to
+// be read. Each line is the family, a tab, then the weights Google's CSS API
 // is asked for: a variable family's range or a static one's upright weights,
 // or nothing when it only has 400
 //
@@ -33,7 +34,7 @@ const weights = (family) => {
 };
 
 const lines = families
-  .filter((family) => family.subsets.includes("latin"))
+  .filter((family) => family.subsets.includes("latin") && !family.classifications?.includes("Symbols"))
   .sort((a, b) => a.popularity - b.popularity)
   .flatMap((family) => {
     const spec = weights(family);
