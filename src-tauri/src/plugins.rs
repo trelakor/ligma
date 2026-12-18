@@ -968,8 +968,8 @@ const PAGE_JS: &str = r##"(() => {
   // Figma's own code for saved plugins, found by text in its modules like
   // `RUNNER_JS` finds its plugin host. Each piece is looked up when first
   // needed, as some load with the panels that use them. One pass over the
-  // modules (some 60 ms) looks for all that are missing, at most every 5
-  // seconds unless `now`, for a click
+  // modules not yet looked through looks for all that are missing, at most
+  // every 5 seconds unless `now`, for a click
   const SIGNS = {
     store: "This API is intended only for debugging",
     runner: "runExtensionMenuAction: Expected PluginsMenuArgs",
@@ -985,6 +985,7 @@ const PAGE_JS: &str = r##"(() => {
   };
   let figmaRequire = null;
   const modules = {};
+  const seen = new Set();
   let scanned = -Infinity;
   const figmaModule = (key, now = false) => {
     if (modules[key]) return modules[key];
@@ -1000,6 +1001,11 @@ const PAGE_JS: &str = r##"(() => {
     if (!require?.m) return null;
     const missing = Object.keys(SIGNS).filter((name) => !modules[name]);
     for (const id of Object.keys(require.m)) {
+      // Each module's looked through once, as what's missing only shrinks,
+      // and all of them again for one that's never found stalled the page
+      // some 100 ms every time
+      if (seen.has(id)) continue;
+      seen.add(id);
       const source = String(require.m[id]);
       for (const name of missing) {
         if (modules[name] || !source.includes(SIGNS[name])) continue;

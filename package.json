@@ -13,6 +13,7 @@
     "discord-icons": "node scripts/discord-icons.mjs",
     "emoji-data": "node scripts/emoji-data.mjs",
     "prune": "node scripts/prune-worktrees.mjs",
+    "test:renderer": "node scripts/test-renderer.mjs",
     "graphics": "node scripts/graphics.mjs",
     "postinstall": "node scripts/install-electron.mjs"
   },

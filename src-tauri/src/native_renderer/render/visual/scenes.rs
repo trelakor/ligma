@@ -1,0 +1,124 @@
+//! Each scene at each of its views, drawn from nothing
+
+use super::{approved, check, near, open, view, views, Look};
+
+/// As approved
+fn looks_right(scene: &str, at: &str) {
+    let shown = open(&format!("scenes/{scene}"), true, |open| open.fresh(view(scene, at)));
+    approved(&format!("scenes::{scene}::{at}::looks_right"), &format!("{scene}-{at}"), &shown);
+}
+
+/// The same once the view's gone there from `from`, with nothing of where
+/// it was left over
+fn same_from(test: &str, scene: &str, from: Look, to: Look) {
+    open(&format!("scenes/{scene}"), true, |open| {
+        let fresh = open.fresh(to);
+        let stage = open.start(from);
+        stage.still();
+        const STEPS: u32 = 14;
+        for step in 1..STEPS {
+            let t = step as f64 / STEPS as f64;
+            let mix = |a: f64, b: f64| a + (b - a) * t;
+            stage.look(Look { x: mix(from.x, to.x), y: mix(from.y, to.y), scale: from.scale * (to.scale / from.scale).powf(t), ..to });
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        stage.look(to);
+        check(test, &stage.still(), "drawn there from nothing", &fresh, &near(scene));
+    });
+}
+
+fn same_after_zooming_out(scene: &str, at: &str) {
+    let to = view(scene, at);
+    same_from(&format!("scenes::{scene}::{at}::same_after_zooming_out"), scene, to.zoomed(to.scale * 2.6).moved(900.0, 400.0), to);
+}
+
+fn same_after_zooming_in(scene: &str, at: &str) {
+    let to = view(scene, at);
+    same_from(&format!("scenes::{scene}::{at}::same_after_zooming_in"), scene, to.zoomed(to.scale * 0.23).moved(-90.0, 50.0), to);
+}
+
+macro_rules! scenes {
+    ($($scene:ident [$($view:ident)+])+) => {
+        $(mod $scene {
+            $(mod $view {
+                const AT: (&str, &str) = (stringify!($scene), stringify!($view));
+                #[test]
+                fn looks_right() {
+                    super::super::looks_right(AT.0, AT.1);
+                }
+                #[test]
+                fn same_after_zooming_out() {
+                    super::super::same_after_zooming_out(AT.0, AT.1);
+                }
+                #[test]
+                fn same_after_zooming_in() {
+                    super::super::same_after_zooming_in(AT.0, AT.1);
+                }
+            })+
+        })+
+        pub const TESTED: &[(&str, &[&str])] = &[$((stringify!($scene), &[$(stringify!($view)),+])),+];
+    };
+}
+
+scenes! {
+    fills [x1 x2 small]
+    gradients [x1 x2 small]
+    images [x1 x2 small]
+    strokes [x1 x2 small]
+    corners [x1 x2 small]
+    vectors [x1 x2 small]
+    text [x1 x2 small close]
+    shadows [x1 x2 small]
+    blurs [x1 x2 small]
+    textures [x1 x2 small]
+    seeded [x1 x2 close]
+    glass [x1 x2 small]
+    glass_settings [x1 x2 close small]
+    glass_clear [x1 x2 close small]
+    glass_groups [x1 x2 far small]
+    glass_alone [x1 x2 far small]
+    glass_dark [x1 x2 close]
+    glass_checker [x1 x2 close]
+    glass_layers [x1 x2 far small]
+    fading [x1 x2 far small]
+    photos [x1 x2 small]
+    silhouettes [x1 x2 far]
+    burns [x1 x2 far]
+    grain [x1 x2 far]
+    invented_light [x1 x2 far]
+    invented_clear [x1 x2 far]
+    invented_dark [x1 x2 far]
+    invented_color [x1 x2 far]
+    masks [x1 x2 small]
+    blends [x1 x2 small]
+    clips [x1 x2 small]
+    transforms [x1 x2 small]
+    patterns [x1 x2 small]
+    seams [x1 between small]
+    wide [corner small]
+    interface [x1 x2 small]
+    dense [x1 small far]
+    faraway [near right up corner]
+    sections [x1 small]
+    dark [x1 x2]
+    clear [x1 x2]
+    turned3d [x1 x2 small]
+    shaders [x1 x2 small]
+}
+
+/// The view `scene` is looked at from first
+pub fn first(scene: &str) -> Look {
+    view(scene, TESTED.iter().find(|(name, _)| *name == scene).unwrap().1[0])
+}
+
+#[test]
+fn every_scene_is_tested() {
+    let mut tested: Vec<String> = TESTED.iter().flat_map(|(scene, views)| views.iter().map(move |view| format!("{scene} {view}"))).collect();
+    let mut there: Vec<String> = views().into_iter().flat_map(|(scene, views)| views.into_keys().map(move |view| format!("{scene} {view}"))).collect();
+    tested.sort();
+    there.sort();
+    assert_eq!(tested, there, "views.json has others than the tests do");
+    let mut scenes: Vec<&str> = TESTED.iter().map(|(scene, _)| *scene).collect();
+    scenes.sort();
+    assert_eq!(super::recorded("scenes"), scenes, "tests/visual/scenes has others than the tests do");
+}

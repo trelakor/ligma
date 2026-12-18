@@ -1,0 +1,592 @@
+//! The renderer with no window: the thread that draws, as the app runs it,
+//! fed frames Figma sent as they were recorded, and what it would show
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use super::super::super::adjust::Adjust;
+use super::super::super::effects;
+use super::super::super::present::{cover, Device, Hub, Output, Presented, Screen};
+use super::super::super::rt::Schema;
+use super::super::super::run;
+use super::super::super::tree::{self, Frame};
+use super::super::View;
+use super::super::{Gpu, Msg, Painter, Requests, EFFECT};
+use super::picture::Picture;
+
+/// What scripts/visual/capture.py recorded
+pub struct Fixture {
+    pub meta: Value,
+    pub frames: Vec<Vec<u8>>,
+    images: HashMap<String, Vec<u8>>,
+    /// Custom effects' code, by name
+    code: HashMap<String, String>,
+}
+
+impl Fixture {
+    /// Device pixels a CSS pixel where it was recorded, which Figma's own
+    /// pictures of it are drawn at, as its checkerboard's squares are sized
+    /// by the zoom in CSS pixels
+    pub fn dpr(&self) -> f64 {
+        let body = self.frames.first();
+        let header = body.and_then(|body| Some(serde_json::from_slice::<Value>(body.get(4..4 + u32::from_le_bytes(body.get(..4)?.try_into().ok()?) as usize)?).ok()?));
+        header.and_then(|header| header["dpr"].as_f64()).filter(|dpr| dpr.is_finite() && *dpr > 0.0).unwrap_or(1.0)
+    }
+
+    pub fn open(path: &Path) -> Arc<Fixture> {
+        use std::io::Read;
+        let file = std::fs::File::open(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        let mut zip = zip::ZipArchive::new(file).unwrap();
+        let mut fixture = Fixture { meta: Value::Null, frames: Vec::new(), images: HashMap::new(), code: HashMap::new() };
+        for index in 0..zip.len() {
+            let mut entry = zip.by_index(index).unwrap();
+            let name = entry.name().to_string();
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes).unwrap();
+            match name.split_once('/') {
+                Some(("images", hash)) => drop(fixture.images.insert(hash.to_string(), bytes)),
+                Some(("code", id)) => drop(fixture.code.insert(id.to_string(), String::from_utf8(bytes).unwrap())),
+                _ if name == "meta.json" => fixture.meta = serde_json::from_slice(&bytes).unwrap(),
+                _ => {
+                    let mut at = 0;
+                    while at < bytes.len() {
+                        let length = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+                        fixture.frames.push(bytes[at + 4..at + 4 + length].to_vec());
+                        at += 4 + length;
+                    }
+                }
+            }
+        }
+        // What the frames are written in, as the tab hands it over
+        let schema = path.ancestors().nth(2).unwrap().join(format!("schemas/{}.bkiwi", fixture.meta["schema"].as_str().unwrap()));
+        Schema::use_live(&std::fs::read(schema).unwrap()).expect("a schema that can be read");
+        Arc::new(fixture)
+    }
+
+}
+
+fn header(body: &[u8]) -> Value {
+    let length = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
+    serde_json::from_slice(&body[4..4 + length]).unwrap()
+}
+
+/// `body` with another header
+fn headed(body: &[u8], header: &Value) -> Vec<u8> {
+    let length = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
+    let json = serde_json::to_vec(header).unwrap();
+    [&(json.len() as u32).to_le_bytes()[..], &json, &body[4 + length..]].concat()
+}
+
+/// Where the canvas is looked at: what's at the corner of the picture, in
+/// units, pixels a unit, the picture's size in pixels, and device pixels a
+/// CSS pixel
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Look {
+    pub x: f64,
+    pub y: f64,
+    pub scale: f64,
+    pub size: (u32, u32),
+    pub dpr: f64,
+}
+
+impl Look {
+    pub fn put(&self, header: &mut Value) {
+        for (name, value) in [("ox", -self.x * self.scale), ("oy", -self.y * self.scale), ("scale", self.scale), ("dpr", self.dpr), ("cw", self.size.0 as f64 / self.dpr), ("ch", self.size.1 as f64 / self.dpr)] {
+            header[name] = value.into();
+        }
+    }
+
+    pub fn new(x: f64, y: f64, scale: f64, size: (u32, u32)) -> Look {
+        Look { x, y, scale, size, dpr: 1.0 }
+    }
+
+    /// From the nearest whole pixel, which tiles are drawn from
+    pub fn on_pixels(self) -> Look {
+        Look { x: (self.x * self.scale).round() / self.scale, y: (self.y * self.scale).round() / self.scale, ..self }
+    }
+
+    /// Moved by this many pixels
+    pub fn moved(self, x: f64, y: f64) -> Look {
+        Look { x: self.x + x / self.scale, y: self.y + y / self.scale, ..self }
+    }
+
+    /// At another zoom, the middle where it was
+    pub fn zoomed(self, scale: f64) -> Look {
+        let half = |size: u32| size as f64 / 2.0;
+        let (x, y) = (self.x + half(self.size.0) / self.scale, self.y + half(self.size.1) / self.scale);
+        Look { x: x - half(self.size.0) / scale, y: y - half(self.size.1) / scale, scale, ..self }
+    }
+}
+
+/// Images and how they come, as from the tab
+pub struct Images {
+    fixture: Mutex<Arc<Fixture>>,
+    requests: Arc<Requests>,
+    busy: AtomicUsize,
+    /// None come while it's held, and those of `lost` never do
+    held: Mutex<bool>,
+    let_go: Condvar,
+    pub lost: Mutex<bool>,
+    /// Asked for and not in the fixture
+    pub missing: Mutex<Vec<String>>,
+    stop: AtomicBool,
+}
+
+impl Images {
+    fn idle(&self) -> bool {
+        *self.held.lock().unwrap() || (self.busy.load(Ordering::SeqCst) == 0 && self.requests.queue.lock().unwrap().is_empty())
+    }
+
+    pub fn hold(&self, held: bool) {
+        *self.held.lock().unwrap() = held;
+        self.let_go.notify_all();
+    }
+
+    fn serve(&self, messages: Sender<Msg>) {
+        while !self.stop.load(Ordering::SeqCst) {
+            {
+                let mut held = self.held.lock().unwrap();
+                while *held && !self.stop.load(Ordering::SeqCst) {
+                    held = self.let_go.wait_timeout(held, Duration::from_millis(50)).unwrap().0;
+                }
+            }
+            if self.requests.queue.lock().unwrap().is_empty() {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            // Counted from before it's taken, so it's never idle between
+            self.busy.fetch_add(1, Ordering::SeqCst);
+            if let Some(request) = self.requests.take(Duration::ZERO) {
+                let _ = messages.send(self.fetch(&request.key, request.width));
+            }
+            self.busy.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    fn fetch(&self, key: &str, width: f64) -> Msg {
+        let (hash, adjust) = match key.split_once('#') {
+            Some((hash, adjust)) => (hash, Adjust::parse(adjust)),
+            None => (key, None),
+        };
+        if *self.lost.lock().unwrap() {
+            return Msg::Failed(key.to_string());
+        }
+        let fixture = self.fixture.lock().unwrap().clone();
+        match fixture.images.get(hash).map(|bytes| run::ready(bytes, width, adjust)) {
+            Some(Ok((img, _))) => Msg::Image(key.to_string(), img, Some(width)),
+            other => {
+                self.missing.lock().unwrap().push(format!("{key}: {}", other.and_then(|got| got.err()).unwrap_or("not recorded".into())));
+                Msg::Failed(key.to_string())
+            }
+        }
+    }
+}
+
+/// How much has to be drawn for `Msg::Rest` to be answered
+#[derive(Clone, Copy, PartialEq)]
+pub enum Till {
+    /// All that's left waits for the view to be still a while, or for no
+    /// more edits
+    Shown,
+    /// Nothing's left
+    Still,
+}
+
+pub struct Rest {
+    images: Arc<Images>,
+    till: Till,
+    /// Found so by the pass before, as what came in since it looked is
+    /// only taken in by the next
+    seen: bool,
+    reply: Sender<()>,
+}
+
+/// What the renderer had left to do as it last looked
+static BUSY: Mutex<String> = Mutex::new(String::new());
+/// Whether Vello had gone by then, for Skia to draw all of it
+static GONE: AtomicBool = AtomicBool::new(false);
+
+impl Painter {
+    pub(in crate::native_renderer::render) fn rested(&mut self, next: Option<Duration>) {
+        if self.rests.is_empty() {
+            return;
+        }
+        let owed = self.asked.keys().find(|key| key.starts_with(EFFECT) && !self.images.get(*key).is_some_and(|img| !img.stale) && !self.failed.contains_key(*key)).cloned();
+        let busy = [
+            ("something to draw", self.dirty || self.whole_busy()),
+            ("effects due", !self.effects_due.is_empty()),
+            ("messages held", !self.held.is_empty()),
+            ("Vello starting", self.vello_starting.is_some()),
+            ("units due", self.units_due.is_some()),
+            ("images for later", !self.images_later.is_empty()),
+            ("a render unchecked", self.unchecked.is_some()),
+            ("effects waiting", !self.effects_waiting.is_empty()),
+            ("effects running", !self.effects_running.is_empty()),
+            (owed.as_deref().unwrap_or_default(), owed.is_some()),
+        ];
+        *BUSY.lock().unwrap() = busy.iter().filter(|(_, is)| *is).map(|(what, _)| *what).chain(next.map(|_| "more to draw later")).collect::<Vec<_>>().join(", ");
+        let busy = busy.iter().any(|(_, is)| *is);
+        GONE.store(self.vello.is_none(), Ordering::SeqCst);
+        // All of the view drawn and up to date
+        let shown = !busy && self.view.as_ref().is_some_and(|view| view.canvas() == self.gpu.size && !cover(&self.layers(false), self.content(), view, self.gpu.size).1);
+        let mut rests = std::mem::take(&mut self.rests);
+        rests.retain_mut(|rest| {
+            let done = shown && rest.images.idle() && (rest.till == Till::Shown || next.is_none());
+            if done && rest.seen {
+                let _ = rest.reply.send(());
+                return false;
+            }
+            rest.seen = done;
+            true
+        });
+        self.rests = rests;
+    }
+}
+
+/// One renderer at a time in a process, as what it lets go of is kept in one
+/// place (see `visual::open`)
+pub struct Stage {
+    pub images: Arc<Images>,
+    send: Sender<Msg>,
+    painter: Option<std::thread::JoinHandle<()>>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+    hub: Arc<Hub>,
+    /// Each frame the window shows, while `watched`
+    presented: Receiver<Presented>,
+    watched: Arc<AtomicBool>,
+    /// The last frame the window showed, 0 while it shows nothing
+    showing: Arc<AtomicU64>,
+    size: (u32, u32),
+    /// Whether Vello draws, or Skia all of it
+    vello: bool,
+    seq: u64,
+    /// The first frame of the tab shown
+    first: u64,
+    /// The header of the last frame sent
+    last: Value,
+    tab: String,
+}
+
+/// With no answer from the renderer for this long it's stopped
+const LONGEST: Duration = Duration::from_secs(60);
+/// Still drawing the same after this long, it'll never be done. Not waited
+/// for as long again, as all the tests would be then
+static STUCK: AtomicU64 = AtomicU64::new(15);
+/// With no frame for this long there's none to come
+const STOPPED: Duration = Duration::from_secs(5);
+
+impl Stage {
+    /// `vello` off has Skia draw all of it, as where Vello can't start, and
+    /// more nodes than `split`, if any, are split as big files' are
+    pub fn open(fixture: &Arc<Fixture>, vello: bool, split: Option<u32>) -> Stage {
+        unsafe { SetUnhandledExceptionFilter(crashed) };
+        let (send, receive) = channel();
+        let requests = Arc::new(Requests::default());
+        let (jobs, job_queue) = channel();
+        let kept = effects::Kept::default();
+        let device = Device::open().expect("a GPU");
+        let number = device.name.bytes().fold(0xcbf29ce484222325, |hash: u64, byte| (hash ^ byte as u64).wrapping_mul(0x100000001b3));
+        super::GPU.store(number, Ordering::Relaxed);
+        let size = (64, 64);
+        let hub = Arc::new(Hub::new(size));
+        let images = Arc::new(Images {
+            fixture: Mutex::new(fixture.clone()),
+            requests: requests.clone(),
+            busy: AtomicUsize::new(0),
+            held: Mutex::new(false),
+            let_go: Condvar::new(),
+            lost: Mutex::new(false),
+            missing: Mutex::default(),
+            stop: AtomicBool::new(false),
+        });
+        if !fixture.code.is_empty() {
+            let code = images.clone();
+            let fetch: effects::Fetch = Box::new(move |id| {
+                let found = code.fixture.lock().unwrap().code.get(id).cloned();
+                found.ok_or_else(|| {
+                    code.missing.lock().unwrap().push(format!("the code of shader {id}"));
+                    "not recorded".into()
+                })
+            });
+            effects::spawn(job_queue, send.clone(), device.adapters.effects.clone(), fetch, kept.clone());
+        }
+        let wake = send.clone();
+        let (shared, screens) = (hub.clone(), device.clone());
+        let (ready, started) = channel();
+        let painter = std::thread::Builder::new()
+            .name("native-render".into())
+            .spawn(move || {
+                if let Some(split) = split {
+                    tree::SPLIT_AT.set(split);
+                }
+                let mut gpu = Gpu::new(&device, size.0, size.1).expect("Skia on the GPU");
+                gpu.watch(wake, hub.clone());
+                // Never started, rather than let go of: finding GPUs while
+                // Skia draws can deadlock NVIDIA's driver
+                if !vello {
+                    std::env::set_var("LIGMA_NATIVE_VELLO", "0");
+                }
+                let painter = Painter::new(gpu, requests, jobs, kept, hub);
+                std::env::remove_var("LIGMA_NATIVE_VELLO");
+                let _ = ready.send(());
+                painter.run(receive);
+            })
+            .unwrap();
+        // After the one that draws, as the app starts them
+        let hub = shared;
+        let _ = started.recv();
+        let (tap, presented) = channel();
+        let watched = Arc::new(AtomicBool::new(false));
+        let showing = Arc::new(AtomicU64::new(0));
+        let screen = {
+            let (hub, watched, showing) = (hub.clone(), watched.clone(), showing.clone());
+            std::thread::Builder::new().name("native-present".into()).spawn(move || {
+                let mut screen = Screen::new(&screens, Output::Layer(window()), size.0, size.1).expect("a window to show frames in");
+                screen.tap = Some(Box::new(move |frame| {
+                    let seq = if let Presented::Frame { seq, .. } = &frame { *seq } else { 0 };
+                    showing.store(seq, Ordering::SeqCst);
+                    if watched.load(Ordering::SeqCst) {
+                        let _ = tap.send(frame);
+                    }
+                }));
+                screen.run(hub);
+            })
+        };
+        let threads = (0..2)
+            .map(|_| {
+                let (images, send) = (images.clone(), send.clone());
+                std::thread::spawn(move || images.serve(send))
+            })
+            .chain(screen)
+            .collect();
+        // Figma hashes its noise on the GPU, so it's a little otherwise on
+        // each. These are the one's its pictures are from
+        let octaves = serde_json::from_str(include_str!("../../../../tests/visual/octaves.json")).unwrap();
+        let stage = Stage { images, send, painter: Some(painter), threads, hub, presented, watched, showing, size, vello, seq: 0, first: 1, last: Value::Null, tab: "visual".into() };
+        stage.tell(Msg::Octaves(octaves));
+        // And those of the seeds of noise made in Figma's own panel, which
+        // capture.py records
+        let seeded = serde_json::from_str(include_str!("../../../../tests/visual/seeded.json")).unwrap();
+        stage.tell(Msg::Seeded(seeded));
+        stage
+    }
+
+    fn tell(&self, message: Msg) {
+        self.send.send(message).expect("the renderer stopped");
+    }
+
+    /// Another tab's shown, its frames those sent next
+    pub fn tab(&mut self, name: &str) -> &mut Self {
+        self.tab = name.to_string();
+        self.first = self.seq + 1;
+        *self.hub.origin.lock().unwrap() = Some((self.tab.clone(), (0, 0)));
+        self.hub.poke();
+        self
+    }
+
+    /// Lets go of the images it has, which are as sharp as they've been shown
+    pub fn forget(&self) {
+        self.tell(Msg::Forget);
+    }
+
+    /// The number of the last frame sent
+    pub fn sent(&self) -> u64 {
+        self.seq
+    }
+
+    /// The tab shown and its last frame, for `back`
+    pub fn here(&self) -> (String, Value) {
+        (self.tab.clone(), self.last.clone())
+    }
+
+    /// A tab shown before is again
+    pub fn back(&mut self, tab: String, last: Value) {
+        self.tab(&tab);
+        self.last = last;
+    }
+
+    /// Sends a recorded frame, its header changed by `change`
+    pub fn send(&mut self, body: &[u8], change: impl FnOnce(&mut Value)) {
+        let mut header = header(body);
+        change(&mut header);
+        self.seq += 1;
+        header["seq"] = self.seq.into();
+        let mut frame = Frame::parse(headed(body, &header)).unwrap();
+        frame.tab = self.tab.clone();
+        self.last = header;
+        // The canvas's size first, as the app sends it
+        let size = frame.view().canvas();
+        if size != self.size {
+            self.size = size;
+            *self.hub.size.lock().unwrap() = size;
+            self.tell(Msg::Resize(size.0, size.1));
+        }
+        self.hub.frame_view(self.seq, frame.view(), None, frame.edits(), None, 0.0);
+        self.tell(Msg::Frame(Box::new(frame)));
+    }
+
+    /// A frame that changes nothing but what `change` does to its header, as
+    /// Figma sends while the view moves
+    pub fn nudge(&mut self, change: impl FnOnce(&mut Value)) {
+        let mut root = self.last["root"].as_u64().unwrap();
+        // One node, the same as it was
+        let mut forest = vec![2, 1, 2, 0x38];
+        loop {
+            forest.push((root & 0x7f) as u8 | if root > 0x7f { 0x80 } else { 0 });
+            root >>= 7;
+            if root == 0 {
+                break;
+            }
+        }
+        forest.extend([0x3a, 1, 0, 0, 0]);
+        let mut header = self.last.clone();
+        header["mode"] = 1.into();
+        header["released"] = Value::Array(Vec::new());
+        header["ui"] = 0.into();
+        let json = serde_json::to_vec(&header).unwrap();
+        let body = [&(json.len() as u32).to_le_bytes()[..], &json, &forest].concat();
+        self.send(&body, change);
+    }
+
+    /// The view moved
+    pub fn look(&mut self, look: Look) {
+        self.nudge(|header| look.put(header));
+    }
+
+    /// Another file's images too, as with tabs of both open
+    pub fn add_images(&self, other: &Fixture) {
+        let mut fixture = self.images.fixture.lock().unwrap();
+        let mut images = fixture.images.clone();
+        images.extend(other.images.clone());
+        let code = fixture.code.clone();
+        *fixture = Arc::new(Fixture { meta: Value::Null, frames: Vec::new(), images, code });
+    }
+
+    fn ask(&self, till: Till) -> Receiver<()> {
+        let (reply, done) = channel();
+        self.tell(Msg::Rest(Rest { images: self.images.clone(), till, seen: false, reply }));
+        done
+    }
+
+    /// Runs `act`, then hands over each frame the window shows from then on
+    /// and how it's looked at, or None where it shows nothing, till `each`
+    /// has seen enough. False where it hasn't, and nothing's shown anymore
+    pub fn watch(&mut self, act: impl FnOnce(&mut Stage), mut each: impl FnMut(Option<(u64, View, Picture)>) -> bool) -> bool {
+        // The window may still be showing the tab before, which is drawn
+        // and shown apart
+        let since = Instant::now();
+        while self.seq >= self.first && self.showing.load(Ordering::SeqCst) < self.first && since.elapsed() < STOPPED {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        while self.presented.try_recv().is_ok() {}
+        self.watched.store(true, Ordering::SeqCst);
+        act(self);
+        let mut enough = false;
+        while !enough {
+            enough = match self.presented.recv_timeout(STOPPED) {
+                Ok(Presented::Nothing) => each(None),
+                Ok(Presented::Frame { seq, view, rgba, size: (width, height) }) => each(Some((seq, view, Picture { width, height, rgba }))),
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => panic!("the window stopped showing frames"),
+            };
+        }
+        self.watched.store(false, Ordering::SeqCst);
+        enough
+    }
+
+    pub fn rest(&self, till: Till) {
+        let done = self.ask(till);
+        let start = Instant::now();
+        // The processor takes its time where it draws, and a recording of a
+        // big file as long as LIGMA_VISUAL_STUCK says
+        let stuck = std::env::var("LIGMA_VISUAL_STUCK").ok().and_then(|seconds| seconds.parse().ok()).unwrap_or_else(|| STUCK.load(Ordering::Relaxed));
+        let longest = Duration::from_secs(stuck * if super::software() { 8 } else { 1 });
+        loop {
+            match done.recv_timeout(Duration::from_millis(4)) {
+                // Looks much the same, so it'd pass unnoticed in most
+                Ok(()) if self.vello && GONE.load(Ordering::SeqCst) => self.fail("Skia drew this, as Vello had stopped"),
+                Ok(()) => return,
+                Err(RecvTimeoutError::Disconnected) => panic!("the renderer stopped"),
+                Err(RecvTimeoutError::Timeout) if start.elapsed() > longest => {
+                    STUCK.store(3, Ordering::Relaxed);
+                    let why = format!("still drawing after {longest:?}, with {} left and without {:?}", BUSY.lock().unwrap(), self.images.missing.lock().unwrap());
+                    self.fail(&why);
+                }
+                // Woken to look again
+                Err(RecvTimeoutError::Timeout) => self.tell(Msg::Gpu),
+            }
+        }
+    }
+
+    /// Fails the test that's running, with what's shown
+    fn fail(&self, why: &str) -> ! {
+        let thread = std::thread::current();
+        super::fail(thread.name().and_then(|name| name.split_once("visual::")).map_or("stuck", |(_, test)| test), &[("shown", &self.shown())], why);
+    }
+
+    /// What the window shows
+    pub fn shown(&self) -> Picture {
+        let (reply, shown) = channel();
+        self.tell(Msg::Shown(reply));
+        let (rgba, width, height) = take(&shown).expect("something shown");
+        Picture { width, height, rgba }
+    }
+
+    /// What it shows once there's nothing left to draw
+    pub fn still(&self) -> Picture {
+        self.rest(Till::Still);
+        self.shown()
+    }
+
+    /// What it shows as soon as all of it's up to date, as while editing
+    pub fn now(&self) -> Picture {
+        self.rest(Till::Shown);
+        self.shown()
+    }
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn SetUnhandledExceptionFilter(filter: unsafe extern "system" fn(*const *const u32) -> i32) -> *const std::ffi::c_void;
+}
+
+/// Says where, as the process otherwise only ends
+unsafe extern "system" fn crashed(exception: *const *const u32) -> i32 {
+    eprintln!("crashed with {:#x} in {}\n{}", unsafe { **exception }, std::thread::current().name().unwrap_or("a thread of something else's"), std::backtrace::Backtrace::force_capture());
+    0
+}
+
+/// A window that's never shown, for the layer frames are put in
+fn window() -> isize {
+    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP};
+    let window = unsafe { CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("Static"), w!("Ligma's renderer tests"), WS_POPUP, 0, 0, 1600, 1200, None, None, None, None) };
+    window.expect("a window").0 as isize
+}
+
+fn take<T>(reply: &Receiver<T>) -> T {
+    reply.recv_timeout(LONGEST).expect("the renderer answers")
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        self.images.stop.store(true, Ordering::SeqCst);
+        self.images.let_go.notify_all();
+        self.hub.stop.store(true, Ordering::SeqCst);
+        self.hub.poke();
+        let _ = self.send.send(Msg::Quit);
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+        let painted = self.painter.take().map(|painter| painter.join());
+        if painted.is_some_and(|painted| painted.is_err()) && !std::thread::panicking() {
+            panic!("the renderer crashed");
+        }
+    }
+}
