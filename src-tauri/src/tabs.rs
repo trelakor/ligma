@@ -1223,16 +1223,26 @@ pub fn select(app: &AppHandle, id: u32) -> tauri::Result<()> {
         if resume {
             crate::electron::resume(&webview);
         }
-        crate::effects::on_shown(&webview, id);
+        // WebKit throws at any script for a frozen page, so one being resumed
+        // gets the effects' update once it runs again
+        if !(cfg!(target_os = "macos") && resume) {
+            crate::effects::on_shown(&webview, id);
+        }
         #[cfg(target_os = "macos")]
         if resume {
             let app = app.clone();
             crate::wkwebview::resume(&webview, move || {
                 with_tab(&app, id, |tab| tab.suspended = false);
-                // Settings changed while it was suspended weren't sent to it
-                if let Some(webview) = app.get_webview(&label(id)) {
-                    crate::three_d::sync(&webview);
-                }
+                // Settings changed while it was suspended weren't sent to it.
+                // On the next turn of the event loop, not inside WebKit's
+                // callback, where it throws at work done in it
+                let main = app.clone();
+                let _ = main.run_on_main_thread(move || {
+                    if let Some(webview) = app.get_webview(&label(id)) {
+                        crate::effects::on_shown(&webview, id);
+                        crate::three_d::sync(&webview);
+                    }
+                });
             });
         }
     }
