@@ -1550,7 +1550,13 @@ const PAGE_JS: &str = r##"(() => {
     }
     while (root && !(onAll ? allResults(root) : actionsList(root))) root = root.parentElement;
     const list = onAll ? allResults(root) : actionsList(root);
-    if (!list) return;
+    if (!list) {
+      // Rows from the last query mustn't stay, or stay selected
+      box?.remove();
+      drawn = "";
+      if (selected >= 0) select(-1);
+      return;
+    }
     const types = editorTypes();
     const shown = devOnly || figmaFilter !== 2 || onAll
       ? plugins.filter((plugin) => plugin.editorTypes.some((type) => types.includes(type)) && (!query || plugin.name.toLowerCase().includes(query)))
