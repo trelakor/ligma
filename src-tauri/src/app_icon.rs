@@ -391,8 +391,14 @@ fn apply(app: &AppHandle, png: Option<Vec<u8>>, changed: bool) {
         apply_to(window);
     }
     // Ligma's desktop entry carries it too, for the taskbar
-    crate::desktop_entry::set_icon(app, png.as_ref().and_then(|_| path(app)), changed);
-    std::thread::spawn(move || linux::set_theme_icon(png.as_deref()));
+    crate::desktop_entry::set_icon(app, png.as_ref().and_then(|_| path(app)));
+    std::thread::spawn(move || {
+        // After the icon theme, which GNOME Shell reads again once it sees
+        // the entry change
+        if linux::set_theme_icon(png.as_deref()) || changed {
+            crate::desktop_entry::rewrite();
+        }
+    });
 }
 
 /// Gives a new window the picked icon
@@ -441,10 +447,11 @@ mod linux {
 
     /// Puts the picked icon in the user's icon theme as `ligma`, the icon
     /// Ligma's desktop entry names, so the app launcher and taskbar show it
-    /// too. The default takes it out again. Only writes what changed
-    pub fn set_theme_icon(png: Option<&[u8]>) {
+    /// too. The default takes it out again. Only writes what changed, and
+    /// says if anything did
+    pub fn set_theme_icon(png: Option<&[u8]>) -> bool {
         let Some(theme) = theme_dir() else {
-            return;
+            return false;
         };
         let picture = png.and_then(|png| image::load_from_memory(png).ok());
         let mut changed = false;
@@ -472,5 +479,6 @@ mod linux {
                 .stderr(std::process::Stdio::null())
                 .status();
         }
+        changed
     }
 }
