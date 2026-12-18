@@ -232,7 +232,8 @@ const PAGE_JS: &str = r##"(() => {
   // The interface font. Figma's tokens and rules that name Inter name the
   // font first, and the tokens for the weight of most of Figma's text, 450,
   // which Inter has and most fonts round up to 500, say 400, and Inter's
-  // own OpenType features are dropped. In a stylesheet after Figma's: each
+  // own OpenType features are dropped. In a stylesheet after Figma's, with
+  // every other rule that sets a font copied too, in Figma's order: each
   // rule's copy then wins over the rule, and loses to what the rule lost to
   const fontStyle = document.createElement("style");
   fontStyle.id = "ligma-interface-font";
@@ -253,18 +254,19 @@ const PAGE_JS: &str = r##"(() => {
   // every font
   const OWN_FEATURE = /^["'](?:ss|cv)\d\d["']/;
   const features = (value) => value.split(",").map((feature) => feature.trim());
-  // Each `{ wrap, selector, decls }`: the conditions it's in (`@media`, ...)
-  // and `[property, value, important]` for each declaration
-  const fontRules = [];
-  const scanFont = (rule, wrap, into = fontRules) => {
+  // Each sheet's `{ wrap, selector, decls }`: the conditions it's in
+  // (`@media`, ...) and `[property, value, important]` for each declaration
+  const sheetFonts = new WeakMap();
+  const scanFont = (rule, wrap, into) => {
     const decls = [];
     for (const name of rule.style) {
       const token = name.startsWith("--");
       const value = rule.style.getPropertyValue(name).trim();
-      const important = token || rule.style.getPropertyPriority(name) === "important";
+      const important = rule.style.getPropertyPriority(name) === "important";
       // Figma's tokens for fonts go by many names (`--font-family-default`,
-      // `--text-body-medium-font-family`, `--body-medium-fontFamily`, ...)
-      if ((name === "font-family" || (token && /font|family/i.test(name))) && hasFace(value)) decls.push([name, value, important]);
+      // `--text-body-medium-font-family`, `--body-medium-fontFamily`, ...).
+      // Those for other faces (mono) are copied as they are, for the order
+      if (name === "font-family" || (token && /family/i.test(name)) || (token && /font/i.test(name) && hasFace(value))) decls.push([name, value, important]);
       else if (token && /weight/i.test(name) && value === "450") decls.push([name, "400", important]);
       else if (name === "font-feature-settings" && features(value).some((feature) => OWN_FEATURE.test(feature))) {
         // Leaves the mono faces' own
@@ -274,7 +276,22 @@ const PAGE_JS: &str = r##"(() => {
       }
     }
     if (decls.length) into.push({ wrap, selector: rule.selectorText, decls });
-    return decls.length > 0;
+  };
+  const fontsOf = (sheet) => {
+    const into = [];
+    const walk = (rules, wrap) => {
+      for (const rule of rules) {
+        if (rule instanceof CSSStyleRule) scanFont(rule, wrap, into);
+        else if (rule.cssRules) {
+          const inside = condition(rule);
+          if (inside) walk(rule.cssRules, [...wrap, inside]);
+        }
+      }
+    };
+    try {
+      walk(sheet.cssRules, []);
+    } catch {}
+    return into;
   };
   const quote = (family) => `"${family.replace(/[\\"]/g, "\\$&").replace(/[\n\r\f]/g, " ")}"`;
   const fontCss = (rules, name) => {
@@ -309,22 +326,7 @@ const PAGE_JS: &str = r##"(() => {
   };
   const scanShadow = (root) => {
     const shadow = shadowFonts.get(root);
-    shadow.rules = [];
-    const walk = (rules, wrap) => {
-      for (const rule of rules) {
-        if (rule instanceof CSSStyleRule) scanFont(rule, wrap, shadow.rules);
-        else if (rule.cssRules) {
-          const inside = condition(rule);
-          if (inside) walk(rule.cssRules, [...wrap, inside]);
-        }
-      }
-    };
-    for (const sheet of root.styleSheets) {
-      if (sheet.ownerNode === shadow.style) continue;
-      try {
-        walk(sheet.cssRules, []);
-      } catch {}
-    }
+    shadow.rules = [...root.styleSheets].flatMap((sheet) => (sheet.ownerNode === shadow.style ? [] : fontsOf(sheet)));
     renderShadow(root);
   };
   const attachShadow = Element.prototype.attachShadow;
@@ -359,7 +361,8 @@ const PAGE_JS: &str = r##"(() => {
       return;
     }
     const name = quote(family);
-    fontStyle.textContent = [`:root { --ligma-font: ${name}; }`, ...fontCss(fontRules, name)].join("\n");
+    const rules = [...document.styleSheets].flatMap((sheet) => sheetFonts.get(sheet) ?? []);
+    fontStyle.textContent = [`:root { --ligma-font: ${name}; }`, ...fontCss(rules, name)].join("\n");
     if (!current.font.css) fontLink.remove();
     placeFont();
   };
@@ -372,31 +375,67 @@ const PAGE_JS: &str = r##"(() => {
     return null;
   };
 
-  const scan = () => {
+  const scan = (changed = false) => {
     let found = false;
-    let fontFound = false;
-    const walk = (rules, wrap) => {
+    let fontFound = changed;
+    const walk = (rules) => {
       for (const rule of rules) {
-        if (rule instanceof CSSStyleRule) {
-          found = scanRule(rule) || found;
-          if (wrap) fontFound = scanFont(rule, wrap) || fontFound;
-        } else if (rule.cssRules) {
-          const inside = wrap && condition(rule);
-          walk(rule.cssRules, inside ? [...wrap, inside] : null);
-        }
+        if (rule instanceof CSSStyleRule) found = scanRule(rule) || found;
+        else if (rule.cssRules) walk(rule.cssRules);
       }
     };
     for (const sheet of document.styleSheets) {
       if (scanned.has(sheet) || sheet.ownerNode === fontStyle) continue;
       try {
-        walk(sheet.cssRules, []);
+        walk(sheet.cssRules);
         scanned.add(sheet);
-      } catch {}
+      } catch {
+        continue;
+      }
+      const fonts = fontsOf(sheet);
+      sheetFonts.set(sheet, fonts);
+      fontFound = fontFound || fonts.length > 0;
     }
     if (found) render();
     if (fontFound) renderFont();
     else placeFont();
   };
+
+  // Rules Figma adds to its sheets later, and sheets it adds, changes or
+  // removes, once per task
+  const dirty = new Set();
+  let restyle = false;
+  const later = (sheetOrRoot) => {
+    if (sheetOrRoot) dirty.add(sheetOrRoot);
+    else restyle = true;
+    if (dirty.size + restyle !== 1) return;
+    setTimeout(() => {
+      const work = [...dirty];
+      const again = restyle;
+      dirty.clear();
+      restyle = false;
+      for (const item of work) {
+        if (shadowFonts.has(item)) scanShadow(item);
+        else sheetFonts.set(item, fontsOf(item));
+      }
+      if (again || work.some((item) => !shadowFonts.has(item))) scan(true);
+    });
+  };
+  for (const name of ["insertRule", "deleteRule"]) {
+    const original = CSSStyleSheet.prototype[name];
+    CSSStyleSheet.prototype[name] = function (...args) {
+      const result = original.apply(this, args);
+      const root = this.ownerNode?.getRootNode?.();
+      if (shadowFonts.has(root)) later(root);
+      else if (sheetFonts.has(this)) later(this);
+      return result;
+    };
+  }
+  const ours = (node) => node === style || node === fontStyle || node === fontLink;
+  const styles = new MutationObserver((records) => {
+    const touches = (node) => node?.nodeName === "STYLE" && !ours(node);
+    if (records.some((record) => touches(record.target) || touches(record.target.parentNode) || [...record.addedNodes, ...record.removedNodes].some(touches))) later();
+  });
 
   // The greys and the accent ramps on Figma's theme elements and editors'
   // own inside them, then the brand tokens, the canvas's and the loading
@@ -506,6 +545,7 @@ const PAGE_JS: &str = r##"(() => {
   // Figma's stylesheets, as they arrive
   document.addEventListener("DOMContentLoaded", () => {
     scan();
+    styles.observe(document.head, { childList: true, subtree: true, characterData: true });
     menuObserver.observe(document.body, { childList: true, subtree: true });
   });
   addEventListener("load", (event) => event.target instanceof HTMLLinkElement && scan(), true);
