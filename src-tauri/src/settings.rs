@@ -31,6 +31,12 @@ pub struct Settings {
     /// Size of Figma and Ligma's own interface, in percent, like a
     /// browser's zoom. The tab bar grows with it
     pub interface_scale: u32,
+    /// Font of Figma's interface and Ligma's own, a family's name, in
+    /// place of Inter (see interface_font.rs). Empty for Inter. Designs
+    /// keep their fonts
+    pub interface_font: String,
+    /// Where `interface_font` comes from: "installed" or "google"
+    pub interface_font_source: FontSource,
     /// Minutes a tab stays hidden before Ligma closes its webview to free
     /// memory. It reloads when selected. On macOS tabs sleep sooner under
     /// memory pressure. 0 keeps every tab loaded
@@ -195,6 +201,8 @@ impl Default for Settings {
             dark_theme: "figma".into(),
             app_icon: crate::app_icon::DEFAULT.into(),
             interface_scale: 100,
+            interface_font: String::new(),
+            interface_font_source: FontSource::Installed,
             sleep_tabs_after_minutes: 30,
             max_hidden_tabs_loaded: None,
             reload_snapshots: false,
@@ -259,6 +267,16 @@ pub enum ColorScheme {
     System,
     Light,
     Dark,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FontSource {
+    /// A font on this computer
+    #[default]
+    Installed,
+    /// A font from Google Fonts, loaded by each page
+    Google,
 }
 
 /// Interface scales the settings window steps through, in percent, like

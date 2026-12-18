@@ -2642,7 +2642,7 @@ const PAGE_JS: &str = r##"(() => {
     :is([${RECOLOR}], ${BARS}) > div {
       display: flex; align-items: center; gap: 4px; height: 40px; box-sizing: border-box; padding: 8px; border-radius: 13px;
       background: var(--color-bg-toolbar, var(--color-bg, #2c2c2c)); color: var(--color-text, #fff);
-      box-shadow: var(--elevation-200-canvas, 0 3px 8px rgb(0 0 0 / 0.35)); font: 500 11px/16px Inter, system-ui, sans-serif;
+      box-shadow: var(--elevation-200-canvas, 0 3px 8px rgb(0 0 0 / 0.35)); font: 500 11px/16px var(--ligma-font, Inter), system-ui, sans-serif;
     }
     [${RECOLOR}] .title { padding: 0 4px; white-space: nowrap; }
     ${BARS} .hint { padding: 0 8px 0 4px; color: var(--color-text-secondary, #b3b3b3); white-space: nowrap; }
@@ -2727,7 +2727,7 @@ const PAGE_JS: &str = r##"(() => {
     [${UPSCALE}="compare"] .frame.dragging .handle { transform: scale(1.1); }
     [${UPSCALE}="compare"] .label {
       position: absolute; top: 8px; padding: 2px 6px; border-radius: 4px; background: rgb(0 0 0 / 0.55); color: #fff;
-      font: 500 11px/16px Inter, system-ui, sans-serif; letter-spacing: 0.005em; white-space: nowrap; transition: opacity 120ms ease-out;
+      font: 500 11px/16px var(--ligma-font, Inter), system-ui, sans-serif; letter-spacing: 0.005em; white-space: nowrap; transition: opacity 120ms ease-out;
     }
     [${UPSCALE}="compare"] .label.before { left: 8px; }
     [${UPSCALE}="compare"] .label.after { right: 8px; }

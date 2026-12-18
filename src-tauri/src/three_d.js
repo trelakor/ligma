@@ -5974,7 +5974,7 @@
     [${ROOT}="panel"] {
       position: fixed; z-index: 20; width: 256px; max-height: calc(100vh - 96px); display: flex; flex-direction: column; box-sizing: border-box;
       border-radius: 13px; background: var(--color-bg, #2c2c2c); color: var(--color-text, #fff);
-      box-shadow: var(--elevation-400-menu-panel, 0 5px 17px rgb(0 0 0 / 0.2), 0 2px 7px rgb(0 0 0 / 0.15)); font: 400 11px/16px Inter, system-ui, sans-serif;
+      box-shadow: var(--elevation-400-menu-panel, 0 5px 17px rgb(0 0 0 / 0.2), 0 2px 7px rgb(0 0 0 / 0.15)); font: 400 11px/16px var(--ligma-font, Inter), system-ui, sans-serif;
       user-select: none;
     }
     [${ROOT}="panel"] .head { display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 8px 0 16px; cursor: grab; border-bottom: 1px solid var(--color-border, #444); }

@@ -25,6 +25,7 @@ mod game_mode;
 mod handoff;
 mod heal;
 mod home;
+mod interface_font;
 mod lasso;
 mod launcher;
 mod layers;
@@ -312,6 +313,7 @@ fn main() {
             tabs::update_now,
             settings::get_settings,
             settings::get_theme,
+            interface_font::get_interface_fonts,
             settings::update_settings,
             settings::get_version,
             settings::check_for_updates,
