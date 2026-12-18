@@ -391,8 +391,15 @@ fn apply(app: &AppHandle, png: Option<Vec<u8>>, changed: bool) {
         apply_to(window);
     }
     // Ligma's desktop entry carries it too, for the taskbar
-    crate::desktop_entry::set_icon(app, png.as_ref().and_then(|_| path(app)), changed);
-    std::thread::spawn(move || linux::set_theme_icon(png.as_deref()));
+    crate::desktop_entry::set_icon(app, png.as_ref().and_then(|_| path(app)));
+    std::thread::spawn(move || {
+        linux::set_theme_icon(png.as_deref());
+        // After the icon theme, which GNOME Shell reads again once it sees
+        // the entry change. At launch, `register` writes the entry
+        if changed {
+            crate::desktop_entry::rewrite();
+        }
+    });
 }
 
 /// Gives a new window the picked icon
