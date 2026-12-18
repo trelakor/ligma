@@ -63,7 +63,7 @@
   body {
     display: flex;
     flex-direction: column;
-    font: 450 11px/16px var(--ligma-font, "Inter"), -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", sans-serif;
+    font: var(--ligma-regular, 450) 11px/16px var(--ligma-font, "Inter"), -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", sans-serif;
     font-feature-settings: "cv11", "calt";
     letter-spacing: 0.005em;
     color: var(--text);
@@ -173,7 +173,7 @@
   .pages svg { flex: none; }
   .divider { flex: none; height: 1px; margin: 4px 8px; background: var(--border); }
   .divider.bottom { margin-top: auto; }
-  .count { margin-left: auto; color: var(--text-secondary); font-variant-numeric: tabular-nums; font-weight: 450; }
+  .count { margin-left: auto; color: var(--text-secondary); font-variant-numeric: tabular-nums; font-weight: var(--ligma-regular, 450); }
   /* While searching: pages with results show how many, the rest fade */
   .searching .pages button.no-hits { color: var(--text-tertiary); }
 
@@ -210,7 +210,7 @@
   /* What's New: every release, newest first, each a section */
   /* Ruled off from the switch above, like sections that are siblings */
   #releases > .release:not(.miss):first-child { border-top: 1px solid var(--border); }
-  .release h2 .date { margin-left: 6px; color: var(--text-secondary); font-weight: 450; }
+  .release h2 .date { margin-left: 6px; color: var(--text-secondary); font-weight: var(--ligma-regular, 450); }
   .release h2 .tag { margin-left: 8px; }
   .release-settings { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 16px 0 30px; }
   /* Its features' demos (dist/demos.js), above its notes */
@@ -259,7 +259,7 @@
     border-radius: 4px;
     background: var(--bg-secondary);
     color: var(--text-secondary);
-    font-weight: 450;
+    font-weight: var(--ligma-regular, 450);
     line-height: 16px;
     white-space: nowrap;
     vertical-align: top;
@@ -451,7 +451,7 @@
     background: none;
     color: var(--text);
     font: inherit;
-    font-weight: 450;
+    font-weight: var(--ligma-regular, 450);
   }
   .button:hover { background: var(--hover); }
   .button:active { background: var(--bg-secondary); }
