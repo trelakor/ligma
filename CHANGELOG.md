@@ -2,6 +2,16 @@
 
 Every release needs a section here, headed `## <version> - <date>`, before it's tagged. The release workflow puts that section in the GitHub release notes and fails without it.
 
+## 0.48.0 - 2026-12-18
+
+- Ligma runs on Linux, on x86_64 and ARM64. It brings Chromium along, as Linux has no system webview that draws Figma's canvas fast enough. It runs natively on Wayland, and on X11, in frameless windows that move, resize and snap through the desktop. Tabs, split view, sign-in, themes, downloads, notifications, Discord, game mode and the image tools all work there.
+- Linux releases come as an AppImage, a .deb (Debian, Ubuntu), an .rpm (Fedora, openSUSE) and an Arch package (Arch, Manjaro). `curl -fsSL https://www.useligma.com/install.sh | sh` installs the right one for your processor and distro. Each one updates itself, and the packages ask for your password to install an update. They need glibc 2.39 or later: Ubuntu 24.04, Debian 13, Fedora 40 or later.
+- Settings > Appearance > Interface > Font swaps Inter, Figma's interface font, for any installed font or Google Font, across Figma and Ligma's own windows. Your designs' fonts, Figma's code font and the canvas keep theirs.
+- 3D layers show their cube icon, and frame colors show, in Figma's newer layers panel, used in Design mode.
+- Making a 3D layer's image again shows it when an earlier edit had left it hidden.
+- A search on All in the Actions panel lists the matching development plugins too, where they only showed on Plugins & widgets.
+- On macOS, switching back to a tab hidden for more than 5 minutes works with Effects on, where it could close Ligma.
+
 ## 0.47.0 - 2026-12-17
 
 - Drop a GLB, glTF, OBJ, FBX or STL file on the canvas to place it as a layer showing the model, with its .mtl, .bin and textures. FBX files bring their meshes, materials and textures, binary or text, from 2006 on. The files a model names are found in its folder by themselves, and a downloaded .zip can be dropped as it is. The model is kept on the layer, so anyone with Ligma can edit it again; without Ligma it's a plain image.
