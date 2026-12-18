@@ -4300,8 +4300,11 @@
       // Still hidden while it's being changed again, so the image doesn't
       // flash up under the model drawn over it
       const busy = current.dirty || current.dragging;
-      // Hidden in Figma, not by the overlay, it stays hidden
-      const shown = index >= 0 && (current.hidden || fills[index].visible !== false);
+      // Hidden in Figma, not by the overlay, it stays hidden. An image other
+      // than the one last made, hidden, is one the overlay hid whose new
+      // image never reached the file, so it's shown again
+      const leftover = index >= 0 && fills[index].imageHash !== current.hash;
+      const shown = index >= 0 && (current.hidden || leftover || fills[index].visible !== false);
       if (index < 0) fills.push({ type: "IMAGE", imageHash: hash, scaleMode: "FILL" });
       else fills[index] = { ...fills[index], imageHash: hash, visible: shown && !busy };
       node.fills = fills;
