@@ -84,17 +84,23 @@ struct Glass {
     page: vec4<f32>,
     out: vec4<i32>,
     // From a pixel of `out` to one of the slot of what's under it, and of
-    // its shape's: how many of those one is, and where its corner is
+    // its shape's for how high it is and for its bevel: how many of those
+    // one is, and where its corner is
     under: vec4<f32>,
-    shaped: vec4<f32>,
+    high: vec4<f32>,
+    beveled: vec4<f32>,
 }
 
 fn under(g: Glass, p: vec2<f32>) -> vec2<f32> {
     return p * g.under.x + g.under.yz;
 }
 
-fn shaped(g: Glass, p: vec2<f32>) -> vec2<f32> {
-    return p * g.shaped.x + g.shaped.yz;
+fn high(g: Glass, p: vec2<f32>) -> vec2<f32> {
+    return p * g.high.x + g.high.yz;
+}
+
+fn beveled(g: Glass, p: vec2<f32>) -> vec2<f32> {
+    return p * g.beveled.x + g.beveled.yz;
 }
 
 @group(0) @binding(0) var<storage, read> blurs: array<Blur>;
@@ -623,7 +629,7 @@ fn along(low: f32, high: f32, x: f32) -> f32 {
 
 // How high a shape of glass is at `p`, in the pixels of `out`
 fn height(g: Glass, p: vec2<f32>) -> f32 {
-    return blurred(g.height, g.height_level, shaped(g, p)).a;
+    return blurred(g.height, g.height_level, high(g, p)).a;
 }
 
 // Whether what `bend` was last asked for is past a box of glass's edge
@@ -681,7 +687,7 @@ fn bend(g: Glass, here: vec2<f32>) -> Bent {
         let way = mix(unit(slope), -unit(p), g.splay);
         let lean = way * length(slope) * (g.distance - 1.0) * 0.5;
         let curved = sign(lean) * pow(abs(lean), vec2(1.4)) * g.intensity;
-        lit = smoothstep(0.0, 0.5, 2.0 - 2.0 * blurred(g.edge, g.edge_level, shaped(g, here)).a);
+        lit = smoothstep(0.0, 0.5, 2.0 - 2.0 * blurred(g.edge, g.edge_level, beveled(g, here)).a);
         push = mix(clamp(curved * g.distance, vec2(-most), vec2(most)), curved * 0.2 * most, lit);
         out = unit(way);
     }
@@ -768,7 +774,7 @@ fn glass(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) groups:
             let corner = 0.71 * length(g.to_layer.xy);
             edge = to_edge(g, mat2x2(g.to_layer.xy, g.to_layer.zw) * here + g.to_layer_at) > -g.bevel - corner;
         } else {
-            edge = blurred(g.edge, g.edge_level, shaped(g, here)).a < 0.99;
+            edge = blurred(g.edge, g.edge_level, beveled(g, here)).a < 0.99;
         }
     }
     edges[index] = u32(edge);
@@ -895,10 +901,11 @@ pub struct Glass {
     pub to_slot: [f32; 4],
     /// What's under what's under it: the page's color, or nothing
     pub page: [f32; 4],
-    /// The slot its shape's in, where it's no rectangle, from a pixel of
-    /// `out` to one of it as `under` is, and how far that's blurred for how
-    /// high it is and for its bevel, in its pixels
-    pub shape: Option<([i32; 4], [f32; 3], [f32; 2])>,
+    /// The slots its shape's in, where it's no rectangle, for how high it
+    /// is and for its bevel: each slot, from a pixel of `out` to one of it
+    /// as `under` is, and how far it's blurred, in its pixels. How high it is
+    /// is blurred much more, so it's in pixels as much bigger
+    pub shape: Option<[([i32; 4], [f32; 3], f32); 2]>,
     pub look: GlassLook,
     /// Whether it's drawn into what another effect's made from
     pub nested: bool,
@@ -1016,7 +1023,7 @@ pub struct Blurrer {
 const ROOMY_KEPT: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// A `Glass` of the shader's
-const GLASS_BYTES: usize = 224;
+const GLASS_BYTES: usize = 240;
 
 /// A `Blur` of the shader's
 const INFO_BYTES: usize = 192;
@@ -1096,9 +1103,9 @@ impl Blurrer {
             // What's blurred for it: its slot, and for glass its shape as
             // far as it bends in from its edge, and as its bevel
             let mut parts = vec![(job.slot, job.reach, level(job.reach))];
-            if let Effect::Glass(Glass { shape: Some((shape, _, reaches)), .. }) = &job.effect {
-                for reach in reaches {
-                    parts.push((*shape, (*reach, *reach), level((*reach, *reach))));
+            if let Effect::Glass(Glass { shape: Some(shapes), .. }) = &job.effect {
+                for (slot, _, reach) in shapes {
+                    parts.push((*slot, (*reach, *reach), level((*reach, *reach))));
                 }
             }
             let size = |slot: &[i32; 4], level: u32| ((slot[2] as u32).div_ceil(1 << level), (slot[3] as u32).div_ceil(1 << level));
@@ -1192,7 +1199,8 @@ impl Blurrer {
                     glasses.extend(v.to_le_bytes());
                 }
                 let from = |at: &[f32; 3]| [at[0], at[1], at[2], 0.0];
-                for v in from(under).into_iter().chain(from(&shape.map_or([0.0; 3], |(_, at, _)| at))) {
+                let shaped = |i: usize| from(&shape.as_ref().map_or([0.0; 3], |shapes| shapes[i].1));
+                for v in from(under).into_iter().chain(shaped(0)).chain(shaped(1)) {
                     glasses.extend(v.to_le_bytes());
                 }
             }

@@ -159,6 +159,8 @@ fn main(
                     info[di + 1u] = bitcast<u32>(line_xy.x);
                     info[di + 2u] = bitcast<u32>(line_xy.y);
                     info[di + 3u] = bitcast<u32>(line_c);
+                    info[di + 4u] = bitcast<u32>(p0.x);
+                    info[di + 5u] = bitcast<u32>(p0.y);
                 }
                 case DRAWTAG_FILL_RAD_GRADIENT: {
                     // Two-point conical gradient implementation based

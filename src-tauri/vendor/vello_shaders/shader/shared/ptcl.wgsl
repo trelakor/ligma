@@ -78,6 +78,8 @@ struct CmdLinGrad {
     line_x: f32,
     line_y: f32,
     line_c: f32,
+    // Ligma: where its start is
+    start: vec2<f32>,
 }
 
 struct CmdRadGrad {

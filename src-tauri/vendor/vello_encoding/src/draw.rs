@@ -22,7 +22,8 @@ impl DrawTag {
     pub const COLOR: Self = Self(0x44);
 
     /// Linear gradient fill.
-    pub const LINEAR_GRADIENT: Self = Self(0x114);
+    /// Ligma: with where its start is, for its dither
+    pub const LINEAR_GRADIENT: Self = Self(0x194);
 
     /// Radial gradient fill.
     pub const RADIAL_GRADIENT: Self = Self(0x29c);

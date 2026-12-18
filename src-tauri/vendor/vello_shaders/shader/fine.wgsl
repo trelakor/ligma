@@ -1002,7 +1002,8 @@ fn read_lin_grad(cmd_ix: u32) -> CmdLinGrad {
     let line_x = bitcast<f32>(info[info_offset]);
     let line_y = bitcast<f32>(info[info_offset + 1u]);
     let line_c = bitcast<f32>(info[info_offset + 2u]);
-    return CmdLinGrad(index, extend_mode, line_x, line_y, line_c);
+    let start = vec2(bitcast<f32>(info[info_offset + 3u]), bitcast<f32>(info[info_offset + 4u]));
+    return CmdLinGrad(index, extend_mode, line_x, line_y, line_c, start);
 }
 
 fn read_rad_grad(cmd_ix: u32) -> CmdRadGrad {
@@ -1138,6 +1139,107 @@ fn extend_mode_normalized(t: f32, mode: u32) -> f32 {
             return abs(t - 2.0 * round(0.5 * t));
         }
     }
+}
+
+// Ligma: a gradient's color at a pixel, moved up or down by up to 0.6 of an
+// 8 bit step, from pixel to pixel as if at random, as much as Figma's are
+// moved, so they don't show bands. Its alpha's left as it is, as Figma's is
+// where it's seen, and its color's kept within it. Which way a pixel's
+// moved is by where it is from `anchor`, a place of the gradient's own, so
+// it's the same wherever the gradient's drawn, in one texture or many, and
+// moves with it
+fn dithered(c: vec4<f32>, p: vec2<f32>, anchor: vec2<f32>) -> vec4<f32> {
+    if c.a <= 0.0 {
+        return c;
+    }
+    let cell = bitcast<vec2<u32>>(vec2<i32>(floor(p - anchor)));
+    var h = (cell.x * 0x8da6b343u) ^ (cell.y * 0xd8163841u);
+    h = (h ^ (h >> 16u)) * 0x7feb352du;
+    h = (h ^ (h >> 15u)) * 0x846ca68bu;
+    h = h ^ (h >> 16u);
+    let n = (f32(h >> 8u) / 8388608.0 - 1.0) * (0.6 / 255.0);
+    let rgb = vec3(c.a) - abs(vec3(c.a) - abs(c.rgb + n));
+    return vec4(clamp(rgb, vec3(0.0), vec3(c.a)), c.a);
+}
+
+// Ligma: how many of where a ramp's colors change at once its row holds past
+// its samples, as their bits, -1 after the last, and where past those how far
+// each sample's 8 bits are off is
+const HARD_STOPS = 8u;
+const RAMP_LOW = GRADIENT_WIDTH + i32(HARD_STOPS);
+
+fn hard_stop(row: i32, k: u32) -> f32 {
+    return bitcast<f32>(pack4x8unorm(textureLoad(gradients, vec2(GRADIENT_WIDTH + i32(k), row), 0)));
+}
+
+// Ligma: a ramp's sample, finer than its 8 bits
+fn ramp_sample(row: i32, i: i32) -> vec4<f32> {
+    return textureLoad(gradients, vec2(i, row), 0) + (textureLoad(gradients, vec2(RAMP_LOW + i, row), 0) - 0.5) * (1.0 / 255.0);
+}
+
+// Ligma: a ramp's color where it's at `t`, with a pixel `w` across in it, as
+// Figma has it: a pixel a hard stop falls in is each side's color as much as
+// it's on that side, where samples alone would show it a sample out at most
+fn ramp_across(row: i32, t: f32, w: f32) -> vec4<f32> {
+    let near = 0.5 * w + 1.0 / f32(GRADIENT_WIDTH - 1);
+    for (var k = 0u; k < HARD_STOPS; k += 1u) {
+        let s = hard_stop(row, k);
+        if s < 0.0 {
+            break;
+        }
+        let e = t - s;
+        if abs(e) < near {
+            let i = i32(floor(s * f32(GRADIENT_WIDTH - 1)));
+            let before = ramp_sample(row, i);
+            let after = ramp_sample(row, i + 1);
+            return mix(before, after, clamp(e / max(w, 1e-9) + 0.5, 0.0, 1.0));
+        }
+    }
+    return ramp_sample(row, i32(round(t * f32(GRADIENT_WIDTH - 1))));
+}
+
+// Ligma: where on the target a gradient's own space has its origin, from
+// how that space is reached from the target's
+fn origin_of(matrx: vec4<f32>, xlat: vec2<f32>) -> vec2<f32> {
+    let det = matrx.x * matrx.w - matrx.z * matrx.y;
+    if abs(det) < 1e-20 {
+        return vec2(0.0);
+    }
+    return -vec2(matrx.w * xlat.x - matrx.z * xlat.y, -matrx.y * xlat.x + matrx.x * xlat.y) / det;
+}
+
+// Ligma: where a point is along a radial gradient, before it's extended, and
+// whether the gradient's there at all
+fn rad_grad_at(rad: CmdRadGrad, p: vec2<f32>) -> vec2<f32> {
+    let is_strip = rad.kind == RAD_GRAD_KIND_STRIP;
+    let is_circular = rad.kind == RAD_GRAD_KIND_CIRCULAR;
+    let is_focal_on_circle = rad.kind == RAD_GRAD_KIND_FOCAL_ON_CIRCLE;
+    let is_swapped = (rad.flags & RAD_GRAD_SWAPPED) != 0u;
+    let r1_recip = select(1.0 / rad.radius, 0.0, is_circular);
+    let less_scale = select(1.0, -1.0, is_swapped || (1.0 - rad.focal_x) < 0.0);
+    let t_sign = sign(1.0 - rad.focal_x);
+    let local_xy = rad.matrx.xy * p.x + rad.matrx.zw * p.y + rad.xlat;
+    let x = local_xy.x;
+    let y = local_xy.y;
+    let xx = x * x;
+    let yy = y * y;
+    var t = 0.0;
+    var is_valid = true;
+    if is_strip {
+        let a = rad.radius - yy;
+        t = sqrt(a) + x;
+        is_valid = a >= 0.0;
+    } else if is_focal_on_circle {
+        t = (xx + yy) / x;
+        is_valid = t >= 0.0 && x != 0.0;
+    } else if rad.radius > 1.0 {
+        t = sqrt(xx + yy) - x * r1_recip;
+    } else { // radius < 1.0
+        let a = xx - yy;
+        t = less_scale * sqrt(a) - x * r1_recip;
+        is_valid = a >= 0.0 && t >= 0.0;
+    }
+    return vec2(rad.focal_x + t_sign * t, select(0.0, 1.0, is_valid));
 }
 
 fn extend_mode(t: f32, mode: u32, max: f32) -> f32 {
@@ -1949,53 +2051,44 @@ fn main(
                 let lin = read_lin_grad(cmd_ix);
                 // Ligma: from the pixels' middles, as Figma's are, here and below
                 let d = lin.line_x * (xy.x + 0.5) + lin.line_y * (xy.y + 0.5) + lin.line_c;
+                let row = i32(lin.index);
+                let hard = hard_stop(row, 0u) >= 0.0;
+                let w = abs(lin.line_x) + abs(lin.line_y);
                 for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
                     let my_d = d + lin.line_x * f32(i);
-                    let x = i32(round(extend_mode_normalized(my_d, lin.extend_mode) * f32(GRADIENT_WIDTH - 1)));
-                    fg[i] = textureLoad(gradients, vec2(x, i32(lin.index)), 0);
+                    let t = extend_mode_normalized(my_d, lin.extend_mode);
+                    if hard {
+                        fg[i] = ramp_across(row, t, w);
+                    } else {
+                        fg[i] = ramp_sample(row, i32(round(t * f32(GRADIENT_WIDTH - 1))));
+                    }
+                    fg[i] = dithered(fg[i], vec2(xy.x + f32(i) + 0.5, xy.y + 0.5), lin.start);
                 }
                 paints = true;
                 cmd_ix += 3u;
             }
             case CMD_RAD_GRAD: {
                 let rad = read_rad_grad(cmd_ix);
-                let focal_x = rad.focal_x;
-                let radius = rad.radius;
-                let is_strip = rad.kind == RAD_GRAD_KIND_STRIP;
-                let is_circular = rad.kind == RAD_GRAD_KIND_CIRCULAR;
-                let is_focal_on_circle = rad.kind == RAD_GRAD_KIND_FOCAL_ON_CIRCLE;
                 let is_swapped = (rad.flags & RAD_GRAD_SWAPPED) != 0u;
-                let r1_recip = select(1.0 / radius, 0.0, is_circular);
-                let less_scale = select(1.0, -1.0, is_swapped || (1.0 - focal_x) < 0.0);
-                let t_sign = sign(1.0 - focal_x);
+                let row = i32(rad.index);
+                let hard = hard_stop(row, 0u) >= 0.0;
+                let anchor = origin_of(rad.matrx, rad.xlat);
                 for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
                     let my_xy = vec2(xy.x + f32(i) + 0.5, xy.y + 0.5);
-                    let local_xy = rad.matrx.xy * my_xy.x + rad.matrx.zw * my_xy.y + rad.xlat;
-                    let x = local_xy.x;
-                    let y = local_xy.y;
-                    let xx = x * x;
-                    let yy = y * y;
-                    var t = 0.0;
-                    var is_valid = true;
-                    if is_strip {
-                        let a = radius - yy;
-                        t = sqrt(a) + x;
-                        is_valid = a >= 0.0;
-                    } else if is_focal_on_circle {
-                        t = (xx + yy) / x;
-                        is_valid = t >= 0.0 && x != 0.0;
-                    } else if radius > 1.0 {
-                        t = sqrt(xx + yy) - x * r1_recip;
-                    } else { // radius < 1.0
-                        let a = xx - yy;
-                        t = less_scale * sqrt(a) - x * r1_recip;
-                        is_valid = a >= 0.0 && t >= 0.0;
-                    }
-                    if is_valid {
-                        t = extend_mode_normalized(focal_x + t_sign * t, rad.extend_mode);
+                    let at = rad_grad_at(rad, my_xy);
+                    if at.y > 0.0 {
+                        var t = extend_mode_normalized(at.x, rad.extend_mode);
                         t = select(t, 1.0 - t, is_swapped);
-                        let x = i32(round(t * f32(GRADIENT_WIDTH - 1)));
-                        fg[i] = textureLoad(gradients, vec2(x, i32(rad.index)), 0);
+                        if hard {
+                            // How far along it a pixel's across, from its neighbors' where they're in it
+                            let right = rad_grad_at(rad, my_xy + vec2(1.0, 0.0));
+                            let below = rad_grad_at(rad, my_xy + vec2(0.0, 1.0));
+                            let w = abs(right.x - at.x) * right.y + abs(below.x - at.x) * below.y;
+                            fg[i] = ramp_across(row, t, w);
+                        } else {
+                            fg[i] = ramp_sample(row, i32(round(t * f32(GRADIENT_WIDTH - 1))));
+                        }
+                        fg[i] = dithered(fg[i], my_xy, anchor);
                     } else {
                         fg[i] = vec4(0.0);
                     }
@@ -2006,15 +2099,37 @@ fn main(
             case CMD_SWEEP_GRAD: {
                 let sweep = read_sweep_grad(cmd_ix);
                 let scale = 1.0 / (sweep.t1 - sweep.t0);
-                // Ligma: from 4 places of each pixel, as where it starts again
-                // is an edge
+                let row = i32(sweep.index);
+                let hard = hard_stop(row, 0u) >= 0.0;
+                let anchor = origin_of(sweep.matrx, sweep.xlat);
+                let last = f32(GRADIENT_WIDTH - 1);
+                // Ligma: where it starts again is an edge, and a pixel it falls
+                // in is each side's color as much as it's on that side, as
+                // Figma has it. Each side's taken just off it, as repeating
+                // makes the end of a turn its start
+                let after = ramp_sample(row, i32(round(extend_mode_normalized((1e-5 - sweep.t0) * scale, sweep.extend_mode) * last)));
+                let before = ramp_sample(row, i32(round(extend_mode_normalized((1.0 - 1e-5 - sweep.t0) * scale, sweep.extend_mode) * last)));
                 for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
-                    var sum = vec4(0.0);
-                    for (var j = 0u; j < 4u; j += 1u) {
-                        let my_xy = vec2(xy.x + f32(i), xy.y) + vec2(0.125, 0.375) + vec2(f32(j & 1u) * 0.5 + f32(j >> 1u) * 0.25, f32(j >> 1u) * 0.5 - f32(j & 1u) * 0.25);
-                        sum += textureLoad(gradients, vec2(i32(round(extend_mode_normalized((turned(sweep.matrx.xy * my_xy.x + sweep.matrx.zw * my_xy.y + sweep.xlat) - sweep.t0) * scale, sweep.extend_mode) * f32(GRADIENT_WIDTH - 1))), i32(sweep.index)), 0);
+                    let my_xy = vec2(xy.x + f32(i) + 0.5, xy.y + 0.5);
+                    let local = sweep.matrx.xy * my_xy.x + sweep.matrx.zw * my_xy.y + sweep.xlat;
+                    let phi = turned(local);
+                    var across = turned(local + sweep.matrx.xy) - phi;
+                    var down = turned(local + sweep.matrx.zw) - phi;
+                    across -= round(across);
+                    down -= round(down);
+                    let w = abs(across) + abs(down);
+                    let t = extend_mode_normalized((phi - sweep.t0) * scale, sweep.extend_mode);
+                    var c: vec4<f32>;
+                    if hard {
+                        c = ramp_across(row, t, w * abs(scale));
+                    } else {
+                        c = ramp_sample(row, i32(round(t * last)));
                     }
-                    fg[i] = sum * 0.25;
+                    let e = phi - round(phi);
+                    if abs(e) < 0.5 * w {
+                        c = mix(before, after, clamp(e / w + 0.5, 0.0, 1.0));
+                    }
+                    fg[i] = dithered(c, my_xy, anchor);
                 }
                 paints = true;
                 cmd_ix += 3u;

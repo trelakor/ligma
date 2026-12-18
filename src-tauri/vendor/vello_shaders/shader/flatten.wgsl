@@ -387,6 +387,17 @@ fn flatten_euler(
     }
     var last_t = 0.0;
     var lp0 = t_start;
+    // Ligma: lines between points on a curve are all inside its bend, so a
+    // curve drawn with them covers less than it does in Figma, whose curves
+    // cover what they enclose. Each point but the ends is moved out by a
+    // sixth of how far it's from the middle of the points either side, which
+    // takes the lines out by two thirds of how far they're in, so each is as
+    // much outside the curve as inside. The ends stay, as where one curve
+    // ends and the next starts is up to how the path's made. A point's line
+    // is put out once the next is known
+    var before = t_start;
+    var drawn = t_start;
+    var held = false;
     loop {
         let t0 = f32(t0_u) * dt;
         if t0 == 1.0 {
@@ -465,9 +476,13 @@ fn flatten_euler(
                     }
                     lp1 = es_seg_eval_with_offset(es, s, normalized_offset);
                 }
-                let l0 = select(lp1, lp0, offset >= 0.);
-                let l1 = select(lp0, lp1, offset >= 0.);
-                output_line_with_transform(path_ix, l0, l1, transform);
+                if held {
+                    let out = lp0 + (lp0 - 0.5 * (before + lp1)) / 6.0;
+                    output_line_with_transform(path_ix, select(out, drawn, offset >= 0.), select(drawn, out, offset >= 0.), transform);
+                    drawn = out;
+                }
+                before = lp0;
+                held = true;
                 lp0 = lp1;
             }
             last_p = this_pq1.point;
@@ -481,6 +496,9 @@ fn flatten_euler(
             t0_u = t0_u * 2u;
             dt *= 0.5;
         }
+    }
+    if held {
+        output_line_with_transform(path_ix, select(lp0, drawn, offset >= 0.), select(drawn, lp0, offset >= 0.), transform);
     }
 }
 
@@ -514,9 +532,10 @@ fn flatten_arc(
     let rot = mat2x2(c, -s, s, c);
 
     let line_ix = atomicAdd(&bump.lines, n_lines);
+    // Ligma: its points but the ends out as `flatten_euler`'s are
     for (var i = 0u; i < n_lines - 1u; i += 1u) {
         r = rot * r;
-        let p1 = transform_apply(transform, center + r);
+        let p1 = transform_apply(transform, center + r * (1.0 + (1.0 - c) / 6.0));
         write_line(line_ix + i, path_ix, p0, p1);
         p0 = p1;
     }

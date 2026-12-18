@@ -10,6 +10,13 @@ use peniko::color::{ColorSpaceTag, HueDirection, Srgb};
 use peniko::{ColorStop, ColorStops, InterpolationAlphaSpace};
 
 const N_SAMPLES: usize = 512;
+// Ligma: where a ramp's colors change at once, past its samples, as their
+// bits, or -1, for fine.wgsl to smooth each across the pixel it falls in,
+// which samples can't place closer than one of them. Past those are how far
+// each sample's 8 bits are off, in 255ths of a step, as Figma's ramps are
+// finer than 8 bits, which it dithers
+const HARD_STOPS: usize = 8;
+const ROW: usize = N_SAMPLES + HARD_STOPS + N_SAMPLES;
 const RETAINED_COUNT: usize = 64;
 
 /// Data and dimensions for a set of resolved gradient ramps.
@@ -61,7 +68,7 @@ impl RampCache {
         if self.map.len() > RETAINED_COUNT {
             self.map
                 .retain(|_key, value| value.0 < RETAINED_COUNT as u32);
-            self.data.truncate(RETAINED_COUNT * N_SAMPLES);
+            self.data.truncate(RETAINED_COUNT * ROW);
         }
     }
 
@@ -80,7 +87,7 @@ impl RampCache {
             entry.1 = self.epoch;
             entry.0
         } else if self.map.len() < RETAINED_COUNT {
-            let id = (self.data.len() / N_SAMPLES) as u32;
+            let id = (self.data.len() / ROW) as u32;
             self.data
                 .extend(make_ramp(stops, interpolation_alpha_space, space));
             self.map.insert(key, (id, self.epoch));
@@ -95,8 +102,8 @@ impl RampCache {
             }
             if let Some((old_stops, id)) = reuse {
                 self.map.remove(&old_stops);
-                let start = id as usize * N_SAMPLES;
-                for (dst, src) in self.data[start..start + N_SAMPLES]
+                let start = id as usize * ROW;
+                for (dst, src) in self.data[start..start + ROW]
                     .iter_mut()
                     .zip(make_ramp(stops, interpolation_alpha_space, space))
                 {
@@ -105,7 +112,7 @@ impl RampCache {
                 self.map.insert(key, (id, self.epoch));
                 id
             } else {
-                let id = (self.data.len() / N_SAMPLES) as u32;
+                let id = (self.data.len() / ROW) as u32;
                 self.data
                     .extend(make_ramp(stops, interpolation_alpha_space, space));
                 self.map.insert(key, (id, self.epoch));
@@ -117,8 +124,8 @@ impl RampCache {
     pub(crate) fn ramps(&self) -> Ramps<'_> {
         Ramps {
             data: &self.data,
-            width: N_SAMPLES as u32,
-            height: (self.data.len() / N_SAMPLES) as u32,
+            width: ROW as u32,
+            height: (self.data.len() / ROW) as u32,
         }
     }
 }
@@ -134,7 +141,13 @@ fn make_ramp(
     let mut this_u = stops[0].offset.max(0.0);
     let mut this_c = last_c;
     let mut j = 0;
-    (0..N_SAMPLES).map(move |i| {
+    let hard = stops
+        .windows(2)
+        .filter(|pair| pair[0].offset == pair[1].offset && pair[0].offset > 0.0 && pair[0].offset < 1.0 && pair[0].color.components != pair[1].color.components)
+        .map(|pair| pair[0].offset.to_bits())
+        .chain(core::iter::repeat((-1.0f32).to_bits()))
+        .take(HARD_STOPS);
+    let colors: Vec<[f32; 4]> = (0..N_SAMPLES).map(move |i| {
         let u = (i as f32) / (N_SAMPLES - 1) as f32;
         while u > this_u {
             last_u = this_u;
@@ -162,6 +175,11 @@ fn make_ramp(
                 }
             }
         };
-        c.premultiply().to_rgba8().to_u32()
+        c.premultiply().components.map(|v| (v * 255.0).clamp(0.0, 255.0))
     })
+    .collect();
+    let packed = |c: [f32; 4]| u32::from_le_bytes(c.map(|v| v.round() as u8));
+    let high: Vec<u32> = colors.iter().map(|c| packed(c.map(f32::round))).collect();
+    let low = colors.iter().map(|c| packed(c.map(|v| (v - v.round() + 0.5) * 255.0))).collect::<Vec<_>>();
+    high.into_iter().chain(hard).chain(low)
 }

@@ -1597,6 +1597,36 @@ pub(super) fn image_shader(kit: &Kit, img: &Img, to_node: Matrix, tile: TileMode
     Some(if cast { shader.with_color_filter(silhouette()) } else { shader })
 }
 
+/// A pattern's tile drawn into `image`, which `local` repeats over a node
+/// drawn by `ctm` at `px` pixels a unit: each pixel the average of the
+/// texels under it, sampled 4 by 4
+/// A pattern's tile drawn into an image at `scale` texels a unit, or fewer
+/// where that's too big, or none where that's still too big
+pub(super) fn tile_image(picture: &skia_safe::Picture, tile: Rect, scale: f32) -> Option<Image> {
+    const MOST: f32 = (1 << 20) as f32;
+    let scale = [scale, scale / 2.0].into_iter().find(|s| (tile.width() * s).ceil() * (tile.height() * s).ceil() <= MOST)?;
+    let (w, h) = ((tile.width() * scale).ceil().max(1.0), (tile.height() * scale).ceil().max(1.0));
+    let mut surface = skia_safe::surfaces::raster_n32_premul((w as i32, h as i32))?;
+    let canvas = surface.canvas();
+    canvas.scale((w / tile.width(), h / tile.height()));
+    canvas.draw_picture(picture, None, None);
+    Some(surface.image_snapshot())
+}
+
+pub(super) fn pattern_shader(kit: &Kit, image: &Image, local: &Matrix, ctm: &Matrix, px: f32) -> Option<Shader> {
+    let effect = kit.boxed.as_ref()?;
+    let mut to_device = *ctm;
+    to_device.post_scale((px, px), None);
+    to_device.pre_concat(local);
+    let back = to_device.invert()?;
+    let nearest = SamplingOptions::new(FilterMode::Nearest, MipmapMode::None);
+    let child = image.to_shader((TileMode::Repeat, TileMode::Repeat), nearest, None)?;
+    // Column major
+    let footprint = [back.scale_x(), back.skew_y(), back.skew_x(), back.scale_y()];
+    let uniforms: Vec<u8> = footprint.iter().flat_map(|v| v.to_le_bytes()).collect();
+    effect.make_shader(Data::new_copy(&uniforms), &[child.into()], Some(local))
+}
+
 /// What a node's custom effects drew, `image` covering `at`, drawn by `ctm`
 /// at `px` pixels a unit. Figma's canvas averages 4 by 4 smoothed samples
 /// over each pixel of it, with no mipmaps, so the pixel-wide patterns

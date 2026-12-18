@@ -196,6 +196,9 @@ pub enum Till {
     Shown,
     /// Nothing's left
     Still,
+    /// All of it's drawn but for the shaders still to run, as shown while
+    /// they do
+    Drawn,
 }
 
 pub struct Rest {
@@ -231,13 +234,19 @@ impl Painter {
             (owed.as_deref().unwrap_or_default(), owed.is_some()),
         ];
         *BUSY.lock().unwrap() = busy.iter().filter(|(_, is)| *is).map(|(what, _)| *what).chain(next.map(|_| "more to draw later")).collect::<Vec<_>>().join(", ");
+        // All but what the effects owe
+        let drawing = [0, 2, 3, 4, 5, 6].iter().any(|&at| busy[at].1);
         let busy = busy.iter().any(|(_, is)| *is);
         GONE.store(self.vello.is_none(), Ordering::SeqCst);
         // All of the view drawn and up to date
-        let shown = !busy && self.view.as_ref().is_some_and(|view| view.canvas() == self.gpu.size && !cover(&self.layers(false), self.content(), view, self.gpu.size).1);
+        let whole = self.view.as_ref().is_some_and(|view| view.canvas() == self.gpu.size && !cover(&self.layers(false), self.content(), view, self.gpu.size).1);
         let mut rests = std::mem::take(&mut self.rests);
         rests.retain_mut(|rest| {
-            let done = shown && rest.images.idle() && (rest.till == Till::Shown || next.is_none());
+            let done = match rest.till {
+                Till::Drawn => !drawing && whole,
+                Till::Shown => !busy && whole,
+                Till::Still => !busy && whole && next.is_none(),
+            } && rest.images.idle();
             if done && rest.seen {
                 let _ = rest.reply.send(());
                 return false;
@@ -286,6 +295,8 @@ impl Stage {
     /// more nodes than `split`, if any, are split as big files' are
     pub fn open(fixture: &Arc<Fixture>, vello: bool, split: Option<u32>) -> Stage {
         unsafe { SetUnhandledExceptionFilter(crashed) };
+        // Not held by a test that failed
+        crate::native_renderer::effects::HELD.store(false, Ordering::SeqCst);
         let (send, receive) = channel();
         let requests = Arc::new(Requests::default());
         let (jobs, job_queue) = channel();

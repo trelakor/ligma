@@ -151,6 +151,11 @@ pub fn spawn(jobs: Receiver<Job>, messages: Sender<Msg>, adapter: Result<wgpu::A
     }
 }
 
+/// Holds back the shaders a test asks for, to see what stands in for them
+/// meanwhile
+#[cfg(test)]
+pub static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn run(mut host: Host, jobs: Receiver<Job>, messages: Sender<Msg>, fetch: Fetch, kept: Kept) {
     // Code that couldn't be had, and when: not asked for again for a while,
     // as a tab that didn't answer may have crashed and loaded again since
@@ -171,6 +176,10 @@ fn run(mut host: Host, jobs: Receiver<Job>, messages: Sender<Msg>, fetch: Fetch,
                 }
             }
         };
+        #[cfg(test)]
+        while HELD.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         // Only the latest for each node, when several came meanwhile
         let mut latest: Vec<Job> = vec![first];
         while let Ok(job) = jobs.try_recv() {

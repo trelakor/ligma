@@ -18,7 +18,8 @@ struct DrawMonoid {
 // version of the draw monoid.
 const DRAWTAG_NOP = 0u;
 const DRAWTAG_FILL_COLOR = 0x44u;
-const DRAWTAG_FILL_LIN_GRADIENT = 0x114u;
+// Ligma: with where its start is, for its dither
+const DRAWTAG_FILL_LIN_GRADIENT = 0x194u;
 const DRAWTAG_FILL_RAD_GRADIENT = 0x29cu;
 const DRAWTAG_FILL_SWEEP_GRADIENT = 0x254u;
 const DRAWTAG_FILL_IMAGE = 0x28Cu;

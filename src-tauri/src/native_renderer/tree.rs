@@ -730,8 +730,9 @@ pub struct Tree {
     /// weakly, which still keeps its address from being reused: held
     /// strongly, this and Vello's copies kept each other's paths forever
     paths: Mutex<HashMap<usize, (std::sync::Weak<rt::Path>, Path)>>,
-    /// Pattern tiles: by source, tiling and zoom level
-    patterns: Mutex<HashMap<(u32, u64, i32), (Picture, Vec<String>)>>,
+    /// Pattern tiles: by source, tiling and zoom level, with the images
+    /// they were waiting for, and, for exact tiles, drawn into an image
+    patterns: Mutex<HashMap<(u32, u64, i32), (Picture, Vec<String>, Option<skia_safe::Image>)>>,
     /// Figma's noise octaves, see `scene::Begin`
     pub octaves: Vec<f32>,
     /// Those of each other seed noise and grain have, as the page worked
@@ -1237,7 +1238,7 @@ impl Tree {
     /// Pattern tiles drawn without image `key`, or all of them
     pub fn forget_patterns(&self, key: Option<&str>) {
         match key {
-            Some(key) => self.patterns.lock().unwrap().retain(|_, (_, missing)| !missing.iter().any(|missing| missing == key)),
+            Some(key) => self.patterns.lock().unwrap().retain(|_, (_, missing, _)| !missing.iter().any(|missing| missing == key)),
             None => self.patterns.lock().unwrap().clear(),
         }
     }
@@ -3039,19 +3040,27 @@ impl<'a> Drawer<'a> {
         };
         let ctm = self.ctm();
         let px = self.px * ctm.scale_x().hypot(ctm.skew_y()) * factor;
-        let level = px.log2().round().clamp(-12.0, 8.0) as i32;
+        // Exact tiles draw a tile into an image at 2 to 4 texels a pixel,
+        // which each pixel averages the texels under, so its edges are as
+        // sharp as Figma's wherever a tile falls on the pixels. Skia draws a
+        // tile at a pixel a pixel, smoothed out where its size isn't whole
+        let texels = self.aa && self.lens.is_none();
+        let level = match texels {
+            true => (px.log2() + 1.0).ceil().clamp(-12.0, 8.0) as i32,
+            false => px.log2().round().clamp(-12.0, 8.0) as i32,
+        };
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (format!("{tile_type:?}"), spacing[0].to_bits(), spacing[1].to_bits(), frame.left.to_bits(), frame.top.to_bits()).hash(&mut hasher);
+        (format!("{tile_type:?}"), spacing[0].to_bits(), spacing[1].to_bits(), frame.left.to_bits(), frame.top.to_bits(), texels).hash(&mut hasher);
         let key = (source, hasher.finish(), level);
         let cached = self.tree.patterns.lock().unwrap().get(&key).cloned();
-        let picture = match cached {
-            Some((picture, missing)) => {
+        let (picture, image) = match cached {
+            Some((picture, missing, image)) => {
                 for hash in missing {
                     if !self.missing_images.iter().any(|(m, _)| *m == hash) {
                         self.missing_images.push((hash, 0.0));
                     }
                 }
-                picture
+                (picture, image)
             }
             None => {
                 let mut recorder = PictureRecorder::new();
@@ -3066,14 +3075,20 @@ impl<'a> Drawer<'a> {
                     canvas.restore();
                 }
                 let missing: Vec<String> = inner.missing_images.iter().map(|(hash, _)| hash.clone()).collect();
+                // Images it has are on the GPU, which an image drawn here can't take
+                let imaged = !inner.used_images.is_empty() || !missing.is_empty();
                 self.missing_images.append(&mut inner.missing_images);
                 self.sharper_images.append(&mut inner.sharper_images);
                 self.used_images.append(&mut inner.used_images);
                 self.counts += inner.counts;
                 drop(inner);
                 let picture = recorder.finish_recording_as_picture(Some(&tile))?;
-                self.tree.patterns.lock().unwrap().insert(key, (picture.clone(), missing));
-                picture
+                let image = if texels && !imaged { draw::tile_image(&picture, tile, 2f32.powi(level)) } else { None };
+                let mut patterns = self.tree.patterns.lock().unwrap();
+                // Images of it at other zooms but those either side go
+                patterns.retain(|&(s, h, l), (_, _, kept)| kept.is_none() || (s, h) != (key.0, key.1) || (l - level).abs() <= 1);
+                patterns.insert(key, (picture.clone(), missing, image.clone()));
+                (picture, image)
             }
         };
         let along = |alignment: Option<rt::PatternAlignment>, size: f32, tile: f32| match alignment {
@@ -3086,8 +3101,16 @@ impl<'a> Drawer<'a> {
             along(paint.pattern_vertical_alignment, h, sh * factor),
         ));
         local.pre_scale((factor, factor), None);
+        if let Some(image) = image {
+            let mut texel = local;
+            texel.pre_scale((tile.width() / image.width() as f32, tile.height() / image.height() as f32), None);
+            if let Some(shader) = draw::pattern_shader(self.kit, &image, &texel, &ctm, self.px) {
+                return Some(shader);
+            }
+        }
         Some(picture.to_shader((TileMode::Repeat, TileMode::Repeat), FilterMode::Linear, &local, &tile))
     }
+
 
     /// `child` blurred by `sigma`, within the box of `node`'s layer where
     /// it's clamped to that, as background blurs are. Figma gives it in the
@@ -3239,7 +3262,7 @@ impl<'a> Drawer<'a> {
     }
 
     /// A progressive blur, more from its start to its end: blurs of radii
-    /// evenly apart, each shown about where the radius is its own
+    /// `progressive_levels` gives, each shown about where the radius is its own
     fn progressive(&mut self, node: &Node, child: u32, bounds: Rect) {
         let ext = node.ext();
         let space = Self::effect_space(node);
@@ -3252,9 +3275,7 @@ impl<'a> Drawer<'a> {
         };
         let (p0, p1) = (point(ext.start_offset, [0.0, 0.0]), point(ext.end_offset, [0.0, 1.0]));
         let (start, end) = (finite(ext.start_radius), finite(node.radius));
-        let device = self.device_scale();
-        let span = (end - start).abs() * device;
-        let levels = ((span / 6.0).ceil() as usize + 1).clamp(2, 8);
+        let levels = progressive_levels(start, end, self.device_scale());
         let mut plus = Paint::default();
         plus.set_blend_mode(BlendMode::Plus);
         let mut dest_in = Paint::default();
@@ -3262,14 +3283,10 @@ impl<'a> Drawer<'a> {
         let on_page = std::mem::take(&mut self.on_page) && self.page.is_some();
         self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds));
         super::emit::layer(self.canvas, Some(&bounds));
-        for level in 0..levels {
-            let at = level as f32 / (levels - 1) as f32;
-            let radius = start + (end - start) * at;
-            let step = 1.0 / (levels - 1) as f32;
-            let (colors, positions): (Vec<Color4f>, Vec<f32>) = [(at - step, 0.0), (at, 1.0), (at + step, 0.0)]
+        for (level, &(at, radius)) in levels.iter().enumerate() {
+            let (colors, positions): (Vec<Color4f>, Vec<f32>) = progressive_ramp(&levels, level, at)
                 .into_iter()
-                .filter(|(position, _)| (-1e-6..=1.0 + 1e-6).contains(position))
-                .map(|(position, alpha)| (Color4f::new(0.0, 0.0, 0.0, alpha), position.clamp(0.0, 1.0)))
+                .map(|(position, alpha)| (Color4f::new(0.0, 0.0, 0.0, alpha), position))
                 .unzip();
             let ramp = Gradient::new(Colors::new(&colors, Some(&positions), TileMode::Clamp, None), Interpolation::default());
             dest_in.set_shader(gradients::linear_gradient((p0, p1), &ramp, None));
@@ -3289,6 +3306,47 @@ impl<'a> Drawer<'a> {
         self.canvas.restore();
         let _ = MAX_SIGMA;
     }
+}
+
+/// Where along a progressive blur its blurs are shown, from 0 to 1, with
+/// their radii: closer together where they're small, as blurs a little apart
+/// look alike only where they're big, so the radius a pixel's shown with
+/// changes about as smoothly as Figma's, which works one out for each pixel
+pub(super) fn progressive_levels(start: f32, end: f32, device: f32) -> Vec<(f32, f32)> {
+    let device = device.max(1e-6);
+    let (low, high) = (start.min(end) * device, start.max(end) * device);
+    if high - low < 1e-3 {
+        return vec![(0.0, start), (1.0, end)];
+    }
+    let mut apart = 1.0f32;
+    let radii = loop {
+        let mut radii = vec![low];
+        while let Some(&r) = radii.last().filter(|&&r| r < high) {
+            radii.push((r + apart * (0.35 * r).max(1.0)).min(high));
+        }
+        if radii.len() <= 12 {
+            break radii;
+        }
+        apart *= 1.5;
+    };
+    let along = |r: f32| if start <= end { (r - low) / (high - low) } else { (high - r) / (high - low) };
+    let mut levels: Vec<(f32, f32)> = radii.into_iter().map(|r| (along(r), r / device)).collect();
+    levels.sort_by(|a, b| a.0.total_cmp(&b.0));
+    levels
+}
+
+/// How much of level `level` of `levels` shows from 0 to 1 along its
+/// progressive blur: all of it at its own place, none at its neighbors'
+pub(super) fn progressive_ramp(levels: &[(f32, f32)], level: usize, at: f32) -> Vec<(f32, f32)> {
+    let mut ramp = Vec::with_capacity(3);
+    if let Some(&(before, _)) = level.checked_sub(1).and_then(|before| levels.get(before)) {
+        ramp.push((before, 0.0));
+    }
+    ramp.push((at, 1.0));
+    if let Some(&(after, _)) = levels.get(level + 1) {
+        ramp.push((after, 0.0));
+    }
+    ramp
 }
 
 /// A gradient as a shader in the node's own coordinates, as draw.rs's, from

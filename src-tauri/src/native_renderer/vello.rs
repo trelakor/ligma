@@ -2049,6 +2049,8 @@ pub struct Encoder<'a> {
     pub kinds: std::collections::BTreeMap<&'static str, (u32, i64, u32)>,
     /// Cuts each thing drawn, in device pixels (see `soften`)
     soft: Option<Path>,
+    /// The outline a stroke kept inside it is cut to, in the node's space
+    inside: Option<Rect>,
     /// The soft clip to put back as each layer's popped
     /// The clip before each layer or clip, and whether Vello has a layer
     /// for it
@@ -2164,6 +2166,7 @@ impl<'a> Encoder<'a> {
             failed: None,
             fell_back: 0,
             soft: None,
+            inside: None,
             saved: Vec::new(),
             fresh: false,
             layered: false,
@@ -2917,6 +2920,7 @@ impl<'a> Encoder<'a> {
         match (node.stroke_mode, outline) {
             (Some(rt::StrokeMask::Inside), Some(outline)) => {
                 let device = outline.with_transform(&self.m);
+                let inside = self.inside.replace(*outline.bounds());
                 if self.cast.is_none() && node.stroke_geometries.iter().any(|g| g.paints.iter().any(|paint| tree::blends(paint.blend_mode))) {
                     let was = self.soften(device);
                     strokes(self);
@@ -2926,6 +2930,7 @@ impl<'a> Encoder<'a> {
                     strokes(self);
                     self.pop();
                 }
+                self.inside = inside;
             }
             (Some(rt::StrokeMask::Outside), Some(outline)) => {
                 // Kept where the outline isn't, as a clip to its outside
@@ -3147,6 +3152,18 @@ impl<'a> Encoder<'a> {
         self.saved.push((None, true, self.fresh));
     }
 
+    /// Where of `skia` shows, as far as its own box and an outline a stroke's
+    /// kept inside of go, in the node's space
+    fn shown(&self, skia: &Path) -> Rect {
+        let mut shown = *skia.bounds();
+        if let Some(inside) = self.inside {
+            if !shown.intersect(inside) {
+                return inside;
+            }
+        }
+        shown
+    }
+
     /// One paint over `path`, in the node's own coordinates
     fn paint(&mut self, node: &Node, paint: &rt::Paint, skia: &Path, path: &BezPath) {
         let kind = paint.kind.unwrap_or(PaintType::Solid);
@@ -3184,7 +3201,7 @@ impl<'a> Encoder<'a> {
         let opacity = opacity * self.fade;
         let mut image = None;
         let brush: Option<(peniko::Brush, Option<Affine>)> = match kind {
-            PaintType::Image => match self.image(paint, node.paint_size.unwrap_or([1.0, 1.0]), opacity, Some(*skia.bounds())) {
+            PaintType::Image => match self.image(paint, node.paint_size.unwrap_or([1.0, 1.0]), opacity, Some(self.shown(skia))) {
                 Picture::Drawn(brush, at, key, width) => {
                     image = Some((key, width));
                     Some((peniko::Brush::Image(brush), Some(at)))
@@ -3330,7 +3347,7 @@ impl<'a> Encoder<'a> {
     /// its texels that isn't clear solid, then sampled as the image is. False
     /// where Vello can't draw the image
     fn image_silhouette(&mut self, node: &Node, paint: &rt::Paint, skia: &Path, path: &BezPath, cast: Color4f) -> bool {
-        let (brush, key, width) = match self.image(paint, node.paint_size.unwrap_or([1.0, 1.0]), 1.0, Some(*skia.bounds())) {
+        let (brush, key, width) = match self.image(paint, node.paint_size.unwrap_or([1.0, 1.0]), 1.0, Some(self.shown(skia))) {
             Picture::Drawn(brush, at, key, width) => ((peniko::Brush::Image(brush), at), key, width),
             Picture::Nothing => return true,
             Picture::Skia => return false,
@@ -4129,21 +4146,16 @@ impl<'a> Encoder<'a> {
         let (p0, p1) = (point(ext.start_offset, [0.0, 0.0]), point(ext.end_offset, [0.0, 1.0]));
         let finite = |value: Option<f32>| value.filter(|value| value.is_finite()).unwrap_or(0.0).max(0.0);
         let (start, end) = (finite(ext.start_radius), finite(node.radius));
-        let span = (end - start).abs() * self.scale();
-        let levels = ((span / 6.0).ceil() as usize + 1).clamp(2, 8);
+        let levels = tree::progressive_levels(start, end, self.scale());
         let rect = kurbo::Rect::new(bounds.left as f64, bounds.top as f64, bounds.right as f64, bounds.bottom as f64);
         if !self.push(BlendMode::default(), 1.0, bounds) {
             return;
         }
         let on_page = std::mem::take(&mut self.on_page);
-        for level in 0..levels {
-            let at = level as f32 / (levels - 1) as f32;
-            let radius = start + (end - start) * at;
-            let step = 1.0 / (levels - 1) as f32;
-            let stops: Vec<ColorStop> = [(at - step, 0.0), (at, 1.0), (at + step, 0.0)]
+        for (level, &(at, radius)) in levels.iter().enumerate() {
+            let stops: Vec<ColorStop> = tree::progressive_ramp(&levels, level, at)
                 .into_iter()
-                .filter(|(position, _)| (-1e-6..=1.0 + 1e-6).contains(position))
-                .map(|(position, alpha)| ColorStop { offset: position.clamp(0.0, 1.0), color: DynamicColor::from_alpha_color(AlphaColor::<Srgb>::new([0.0, 0.0, 0.0, alpha])) })
+                .map(|(position, alpha)| ColorStop { offset: position, color: DynamicColor::from_alpha_color(AlphaColor::<Srgb>::new([0.0, 0.0, 0.0, alpha])) })
                 .collect();
             if !self.push(BlendMode::new(Mix::Normal, Compose::Plus), 1.0, bounds) {
                 continue;
@@ -4397,7 +4409,9 @@ impl<'a> Encoder<'a> {
                     let (left, top, width, height) = on_grid(region, g, s);
                     // Glass, at the view's pixels where it shows and a little
                     // around, for its image to be taken from between them,
-                    // and its shape, as much smaller as that's blurred least
+                    // and its shape for how high it is and for its bevel, each
+                    // as much smaller as it's blurred and as far around as
+                    // that takes from
                     let lens = match filter {
                         Filter::Glass { space, look, shape, whole, .. } => {
                             // Smaller only once what's under it has been
@@ -4405,16 +4419,20 @@ impl<'a> Encoder<'a> {
                             let out = on_grid(shown.inflate(2.0, 2.0), o, o);
                             let shape = shape.as_ref().map(|_| {
                                 let stretch = stretch(t * *space);
-                                let least = look.shape_reaches(stretch as f32).into_iter().filter(|reach| *reach > 0.0).reduce(f32::min);
-                                let ss = least.map_or(1, |least| 1u32 << blur_level(least).saturating_sub(1)) as f64 * o;
-                                // As far as each's blurred in the shape's slot
-                                let reaches = look.shape_reaches((stretch / ss) as f32);
-                                let most = reaches[0].max(reaches[1]);
-                                let levels = reaches.map(blur_level);
-                                let past = ss * (most + past_reach(most) + 2.0) as f64 + look.slope_step() as f64 * stretch;
                                 let (ol, ot) = (out.0, out.1);
-                                let reach = kurbo::Rect::new(ol, ot, ol + out.2 as f64 * o, ot + out.3 as f64 * o).inflate(past, past).intersect(tf.transform_rect_bbox(*whole).inflate(past, past));
-                                (on_grid(reach, ss * (1u32 << levels[0].max(levels[1])) as f64, ss), ss, reaches)
+                                let shown = kurbo::Rect::new(ol, ot, ol + out.2 as f64 * o, ot + out.3 as f64 * o);
+                                [0, 1].map(|part| {
+                                    let reach = look.shape_reaches(stretch as f32)[part];
+                                    let ss = if reach > 0.0 { 1u32 << blur_level(reach).saturating_sub(1) } else { 1 } as f64 * o;
+                                    // As far as it's blurred in its slot
+                                    let reach = look.shape_reaches((stretch / ss) as f32)[part];
+                                    let level = blur_level(reach);
+                                    // How high it is is taken a step either side
+                                    let step = if part == 0 { look.slope_step() as f64 * stretch } else { 0.0 };
+                                    let past = ss * (reach + past_reach(reach) + 2.0) as f64 + step;
+                                    let region = shown.inflate(past, past).intersect(tf.transform_rect_bbox(*whole).inflate(past, past));
+                                    (on_grid(region, ss * (1u32 << level) as f64, ss), ss, reach)
+                                })
                             });
                             Some((out, o, shape))
                         }
@@ -4426,7 +4444,7 @@ impl<'a> Encoder<'a> {
                         Plan::patch(encoding, effect, nothing(), Affine::IDENTITY);
                         continue;
                     }
-                    let sizes = [(width, height)].into_iter().chain(lens.iter().flat_map(|(out, _, shape)| [(out.2, out.3)].into_iter().chain(shape.iter().map(|(shape, ..)| (shape.2, shape.3)))));
+                    let sizes = [(width, height)].into_iter().chain(lens.iter().flat_map(|(out, _, shape)| [(out.2, out.3)].into_iter().chain(shape.iter().flatten().map(|(shape, ..)| (shape.2, shape.3)))));
                     if sizes.into_iter().any(|(width, height)| width > 8192 || height > 8192) {
                         return Err("blur bigger than its texture".into());
                     }
@@ -4462,20 +4480,24 @@ impl<'a> Encoder<'a> {
                         }
                         *hash = Some(hasher.finish());
                     }
-                    // Its shape in a slot of its own beside it, and from a pixel
-                    // of glass's slot to one of its shape's, from their corners
+                    // Its shape in slots of its own beside it, and from a pixel
+                    // of glass's slot to one of each, from their corners
                     let shape = match (shape, lens.as_ref().and_then(|(_, _, shape)| shape.as_ref())) {
-                        (Some((shape, effects)), Some(&((sl, st, sw, sh), ss, reaches))) => {
-                            let (sx, sy) = plan.depths[depth].room(sw, sh).ok_or("blurs past their texture")?;
-                            let to_slot = Affine::translate((sx as f64, sy as f64)) * Affine::scale(1.0 / ss) * Affine::translate((-sl, -st)) * tf * turn.inverse();
-                            let slot = kurbo::Rect::new(sx as f64, sy as f64, (sx + sw) as f64, (sy + sh) as f64);
-                            self.put(plan, effects, shape.encoding_mut(), to_slot, slot, depth + 1)?;
-                            let scene = &mut plan.depths[depth].scene;
-                            scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &slot);
-                            scene.append(shape, Some(to_slot));
-                            scene.pop_layer();
-                            let ((ol, ot, ..), o, _) = lens.as_ref().unwrap();
-                            Some(([sx, sy, sw, sh], [(o / ss) as f32, ((ol - sl) / ss) as f32, ((ot - st) / ss) as f32], reaches))
+                        (Some((shape, effects)), Some(parts)) => {
+                            let ((ol, ot, ..), o, _) = *lens.as_ref().unwrap();
+                            let mut slots = [([0; 4], [0.0; 3], 0.0); 2];
+                            for (at, &((sl, st, sw, sh), ss, reach)) in slots.iter_mut().zip(parts) {
+                                let (sx, sy) = plan.depths[depth].room(sw, sh).ok_or("blurs past their texture")?;
+                                let to_slot = Affine::translate((sx as f64, sy as f64)) * Affine::scale(1.0 / ss) * Affine::translate((-sl, -st)) * tf * turn.inverse();
+                                let slot = kurbo::Rect::new(sx as f64, sy as f64, (sx + sw) as f64, (sy + sh) as f64);
+                                self.put(plan, effects, shape.encoding_mut(), to_slot, slot, depth + 1)?;
+                                let scene = &mut plan.depths[depth].scene;
+                                scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &slot);
+                                scene.append(shape, Some(to_slot));
+                                scene.pop_layer();
+                                *at = ([sx, sy, sw, sh], [(o / ss) as f32, ((ol - sl) / ss) as f32, ((ot - st) / ss) as f32], reach);
+                            }
+                            Some(slots)
                         }
                         _ => None,
                     };
@@ -4533,7 +4555,7 @@ impl<'a> Encoder<'a> {
                             let round = |v: f64| (v * 1024.0).round() as i64;
                             (hash, to_slot.as_coeffs().map(round), [x, y, width, height], clamp.map(|clamp| [clamp.x0, clamp.y0, clamp.x1, clamp.y1].map(round)), round(sigma.0), round(sigma.1), shrink).hash(key);
                             lens.map(|(out, to_out, ..)| (out, to_out.as_coeffs().map(round))).hash(key);
-                            shape.map(|(slot, from, _)| (slot, from.map(|v| round(v as f64)))).hash(key);
+                            shape.map(|shapes| shapes.map(|(slot, from, _)| (slot, from.map(|v| round(v as f64))))).hash(key);
                             plan.page.map(packed).filter(|_| effects.iter().any(|effect| matches!(effect.kind, Kind::Page { .. }))).hash(key);
                             done.numbers().for_each(|v| ((v as f64 * 4096.0).round() as i64).hash(key));
                             for (image, level) in &self.drawn[drawn_before..] {
@@ -4884,6 +4906,13 @@ fn cast_gradient(paint: &rt::Paint, kind: PaintType, size: [f32; 2], cast: Color
     // At its very end it's taken to be as the first stop there
     if let Some((_, before)) = stops.split_last_mut() {
         before.iter_mut().for_each(|stop| stop.offset = stop.offset.min(0.998));
+    }
+    // Where it steps it's from pixel to pixel, as Figma thresholds each, so no
+    // two stops share a place, which would be a hard stop smoothed across one
+    for at in 1..stops.len() {
+        if stops[at].offset <= stops[at - 1].offset {
+            stops[at].offset = f32::from_bits(stops[at - 1].offset.to_bits() + 1);
+        }
     }
     ramp.stops = stops.as_slice().into();
     ramp.interpolation_cs = peniko::color::ColorSpaceTag::Srgb;

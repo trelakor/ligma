@@ -2,10 +2,13 @@
 //! shown after each has to be what it'd be had the page been opened like
 //! that, with nothing left of how it was
 
+use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
+use crate::native_renderer::effects::HELD;
+
 use super::picture::Picture;
-use super::stage::Stage;
+use super::stage::{Stage, Till};
 use super::{approved, check, fail, open, Allow, Look, Open};
 
 /// What's drawn again of a tile has its edges cut otherwise than all of it
@@ -85,15 +88,8 @@ fn in_one_go(edit: &str) {
     });
 }
 
-/// How far from what it was and what it is now a square of 10 pixels may be.
-/// What a shader fill drew before stands in for a moment under the new
-/// settings of the layer, so it's between less closely
-fn between(edit: &str) -> u8 {
-    match edit {
-        "shader-fill" => 48,
-        _ => 32,
-    }
-}
+/// How far from what it was and what it is now a square of 10 pixels may be
+const BETWEEN: u8 = 32;
 
 /// Each frame the window shows as a step's drawn has all of it as it was or
 /// as it is now, or between, never with something gone or elsewhere, and the
@@ -112,12 +108,28 @@ fn never_flickers(edit: &str) {
         let stage = open.tab();
         let mut seen = vec![Vec::new(); steps.len()];
         let mut sent = 0;
+        // What a shader drew before stands in for it under the layer's new
+        // settings till it's drawn again, which is shown too
+        let shaders = edit.contains("shader");
         for (index, &upto) in steps.iter().enumerate() {
+            let held = shaders && index > 0;
+            HELD.store(held, SeqCst);
             for body in &fixture.frames[sent..upto] {
                 stage.send(body, |header| LOOK.put(header));
-                if index > 0 && upto - sent > 1 {
-                    seen[index].push(stage.now().coarse());
+                if held {
+                    stage.rest(Till::Drawn);
+                    seen[index].push(stage.shown().coarse());
                 }
+                if index > 0 && upto - sent > 1 {
+                    HELD.store(false, SeqCst);
+                    seen[index].push(stage.now().coarse());
+                    HELD.store(held, SeqCst);
+                }
+            }
+            HELD.store(false, SeqCst);
+            // As the next step's taken once this is shown
+            if held {
+                stage.now();
             }
             sent = upto;
             seen[index].push(fresh[index].coarse());
@@ -148,7 +160,7 @@ fn never_flickers(edit: &str) {
                         let one = seen.at(x, y);
                         (std::array::from_fn(|c| least[c].min(one[c])), std::array::from_fn(|c| most[c].max(one[c])))
                     });
-                    if (0..4).any(|c| now[c] < least[c].saturating_sub(between(edit)) || now[c] > most[c].saturating_add(between(edit))) {
+                    if (0..4).any(|c| now[c] < least[c].saturating_sub(BETWEEN) || now[c] > most[c].saturating_add(BETWEEN)) {
                         fail(&test, &[("shown", &shown), ("before", before), ("after", after)], &format!("as step {index} was drawn, {},{} showed neither what was there nor what is now: {now:?}, between {least:?} and {most:?}", x * 10, y * 10));
                     }
                 }
