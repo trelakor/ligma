@@ -7,7 +7,9 @@
 #
 # scenes, edits, drags or overlays, with Ligma's renderer on, or figma for
 # how Figma's own renderer draws the scenes, with Ligma's off (restart.ps1
-# -Figma).
+# -Figma), after the scenes: the seeded scene's noise is made as its scene's
+# recorded, on a page of its own, __seeds, kept till Figma's pictures of it
+# are taken.
 # LIGMA_FILE has to be the key of the file to draw in, from its URL: this
 # edits it
 import base64, hashlib, json, os, re, struct, sys, time, zipfile
@@ -124,7 +126,7 @@ class Frame:
 class Tab:
     def __init__(self):
         self.p = cdp.Page(os.environ["LIGMA_FILE"])
-        self.was = self.p.eval("const left = figma.currentPage.name === '__visual'; return [left ? figma.root.children.find((c) => c.name !== '__visual').id : figma.currentPage.id, figma.viewport.center, figma.viewport.zoom]")
+        self.was = self.p.eval("const left = figma.currentPage.name.startsWith('__'); return [left ? figma.root.children.find((c) => !c.name.startsWith('__')).id : figma.currentPage.id, figma.viewport.center, figma.viewport.zoom]")
         self.dpr, self.canvas = self.p.eval("const r = document.querySelector('.gpu-view-content canvas').getBoundingClientRect(); return [devicePixelRatio, [r.x, r.y, r.width, r.height]]")
         # What the frames are written in, as Figma adds to it over time
         schema = base64.b64decode(self.p.eval(SCHEMA % open(os.path.join(DATA, "..", "..", "src", "native_renderer", "rt_schema.js"), encoding="utf-8").read().strip().rstrip(";")))
@@ -192,6 +194,56 @@ def save(path, bodies, meta, images):
         for id, data in sorted(code(bodies).items()): add(z, f"code/{id}", data)
     print(f"  {os.path.relpath(path, DATA)}: {len(bodies)} frames, {sum(map(len, bodies)) // 1024} KB, {len(images)} images, {os.path.getsize(path) // 1024} KB saved")
 
+# Scenes of noise and texture with seeds of their own, which only Figma's own
+# effects panel gives, so they're added there, by clicks sent to the tab
+# alone, on a page of their own the scenes copy them from. It's kept from
+# recording the scenes, with Ligma's renderer on, till Figma's pictures of
+# them are taken, with it off, then removed
+SEEDED = ["seeded"]
+SEEDS = [("noise", "Noise"), ("other noise", "Noise"), ("texture", "Texture")]
+
+def click(tab, at):
+    x, y = at
+    tab.p.mouse("mouseMoved", x, y, wait=True)
+    time.sleep(0.1)
+    tab.p.mouse("mousePressed", x, y, "left", 1, 1, wait=True)
+    tab.p.mouse("mouseReleased", x, y, "left", 0, 1, wait=True)
+
+def seeds(tab):
+    p = tab.p
+    p.eval("figma.root.children.find((page) => page.name === '__seeds')?.remove(); return 1")
+    ids = p.eval("const page = figma.createPage(); page.name = '__seeds'; await figma.setCurrentPageAsync(page); return %s.map(([name], i) => { const n = figma.createRectangle(); page.appendChild(n); n.resize(20, 20); n.x = i * 40; n.name = name; return n.id })" % json.dumps(SEEDS))
+    for id, (_, kind) in zip(ids, SEEDS):
+        p.key("Escape", "Escape", 27)
+        p.eval(f"figma.currentPage.selection = [await figma.getNodeByIdAsync({json.dumps(id)})]; return 1")
+        time.sleep(0.8)
+        add = p.eval("const b = document.querySelector('[data-testid=\"effectsPanel.effectsList.addButton\"]'); if (!b) return null; const r = b.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]")
+        if not add: raise SystemExit("Figma's panel has no Add effect")
+        click(tab, add)
+        time.sleep(0.6)
+        item = p.eval("const item = [...document.querySelectorAll('[data-fpl-floating-overlay] [role=menuitem]')].find((i) => i.innerText.trim().split('\\n')[0] === %s); if (!item) return null; const r = item.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]" % json.dumps(kind))
+        if not item: raise SystemExit(f"Figma's effects have no {kind}")
+        click(tab, item)
+        time.sleep(0.8)
+        if p.eval(f"return (await figma.getNodeByIdAsync({json.dumps(id)})).effects.length") != 1: raise SystemExit(f"{kind} wasn't added in Figma's panel")
+    p.eval("figma.currentPage.selection = []; return 1")
+
+# The octaves Figma's GPU gave the seeds Ligma's asked for since `before`,
+# for the tests, which haven't Figma's GPU to ask. The first take a while,
+# as the page starts on its GPU
+def seeded(tab, before):
+    path = os.path.join(DATA, "seeded.json")
+    end = time.time() + 30
+    while True:
+        known = {seed: octaves for seed, octaves in json.loads(tab.p.eval(KNOWN)).items() if seed not in before}
+        if len(known) == len(SEEDS) or time.time() > end: break
+        time.sleep(0.2)
+    if len(known) != len(SEEDS): raise SystemExit(f"Ligma asked for {len(known)} of the {len(SEEDS)} seeds' octaves")
+    with open(path, "w", newline="\n") as f: f.write("{\n" + ",\n".join(f" {json.dumps(str(seed))}: {json.dumps(octaves)}" for seed, octaves in sorted(known.items(), key=lambda item: int(item[0]))) + "\n}\n")
+
+# The octaves the page's worked out for each seed, as a JSON object
+KNOWN = "return JSON.stringify(Object.fromEntries([...(window.__ligmaHook.seeded ?? [])].filter(([, octaves]) => octaves)))"
+
 # Frames renumbered in a row, as those that went before aren't there
 def bodies(frames, view):
     return [f.body(i + 1, crop(f, *view), ui=False) for i, f in enumerate(frames)]
@@ -200,6 +252,9 @@ def bodies(frames, view):
 # at, so the tests look at it from anywhere
 def scenes(tab, names):
     for name in names or VIEWS:
+        # Ligma asks for the seeds' octaves as soon as it draws them, there
+        before = set(json.loads(tab.p.eval(KNOWN)))
+        if name in SEEDED: seeds(tab)
         errors = tab.p.eval(js("lib.js", "scenes.js", "random.js") + f"await start(); await SCENES[{json.dumps(name)}](); return errors")
         print(name, errors or "")
         x, y, scale, w, h = next(iter(VIEWS[name].values()))
@@ -212,6 +267,7 @@ def scenes(tab, names):
             if len(again.forest) == len(frame.forest): break
             frame = again
         save(f"scenes/{name}.zip", [frame.body(1, crop(frame, x, y, w, h))], {"schema": tab.schema}, tab.p.eval(IMAGES))
+        if name in SEEDED: seeded(tab, before)
 
 def edited(tab, path, frames, steps, after, images, meta={}):
     view = [EDITED[0], EDITED[1], *EDITED[3:]]
@@ -306,6 +362,11 @@ def overlays(tab, names):
 # a part of a pixel. None where Figma won't go there
 def drawn(tab, x, y, scale, w, h):
     import cv2, numpy as np
+    # Figma keeps where in a pixel its view is while it's only moved, as from
+    # one view to the next of the same scale, so it's zoomed elsewhere first,
+    # for what it draws to be where its view says
+    tab.look(x, y, scale * 0.8, w, h)
+    time.sleep(0.15)
     tab.look(x, y, scale, w, h)
     time.sleep(0.2)
     # Figma draws by itself here, so there's no frame to tell where from: the
@@ -322,26 +383,29 @@ def drawn(tab, x, y, scale, w, h):
 
 def figma(tab, names):
     import cv2
+    # With Ligma's renderer on, Figma draws with its threaded renderer, which
+    # Ligma turns on to be sent the scene, and that draws some things unlike
+    # the one Figma draws with otherwise, as glass where nothing's under it
+    if tab.p.eval("return !!window.__ligmaHook"): raise SystemExit("Ligma's renderer is on: restart.ps1 -NoBuild -Figma first, Figma's pictures are of how it draws without Ligma")
     looks = os.path.join(DATA, "figma", "looks.json")
     at = json.load(open(looks)) if os.path.exists(looks) else {}
     os.makedirs(os.path.dirname(looks), exist_ok=True)
-    # Drawn by Figma again, under what Ligma draws
-    tab.p.eval("window.__ligmaHook?.replace(false); return 1")
-    try:
-        for name in names or VIEWS:
-            tab.p.eval(js("lib.js", "scenes.js", "random.js") + f"await start(); await SCENES[{json.dumps(name)}](); return errors")
-            time.sleep(1.5)
-            print(name)
-            for view, look in VIEWS[name].items():
-                got = drawn(tab, *look)
-                if not got:
-                    print(f"  not {view}, which Figma won't go to")
-                    continue
-                picture, at[f"{name}-{view}"] = got
-                cv2.imwrite(os.path.join(DATA, "figma", f"{name}-{view}.png"), picture, [cv2.IMWRITE_PNG_COMPRESSION, 9])
-                with open(looks, "w", newline="\n") as f: f.write("{\n" + ",\n".join(f" {json.dumps(key)}: {json.dumps(look)}" for key, look in at.items()) + "\n}\n")
-    finally:
-        tab.p.eval("window.__ligmaHook?.replace(true); return 1")
+    for name in names or VIEWS:
+        if name in SEEDED and not tab.p.eval("return !!figma.root.children.find((page) => page.name === '__seeds')"):
+            print(f"{name}: not without the seeds its scene was recorded with, record it with scenes first")
+            continue
+        tab.p.eval(js("lib.js", "scenes.js", "random.js") + f"await start(); await SCENES[{json.dumps(name)}](); return errors")
+        time.sleep(1.5)
+        print(name)
+        for view, look in VIEWS[name].items():
+            got = drawn(tab, *look)
+            if not got:
+                print(f"  not {view}, which Figma won't go to")
+                continue
+            picture, at[f"{name}-{view}"] = got
+            cv2.imwrite(os.path.join(DATA, "figma", f"{name}-{view}.png"), picture, [cv2.IMWRITE_PNG_COMPRESSION, 9])
+            with open(looks, "w", newline="\n") as f: f.write("{\n" + ",\n".join(f" {json.dumps(key)}: {json.dumps(look)}" for key, look in at.items()) + "\n}\n")
+    if any(name in SEEDED for name in names or VIEWS): tab.p.eval("figma.root.children.find((page) => page.name === '__seeds')?.remove(); return 1")
 
 if __name__ == "__main__":
     what, names = sys.argv[1], sys.argv[2:]

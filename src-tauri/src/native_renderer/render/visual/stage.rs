@@ -30,6 +30,15 @@ pub struct Fixture {
 }
 
 impl Fixture {
+    /// Device pixels a CSS pixel where it was recorded, which Figma's own
+    /// pictures of it are drawn at, as its checkerboard's squares are sized
+    /// by the zoom in CSS pixels
+    pub fn dpr(&self) -> f64 {
+        let body = self.frames.first();
+        let header = body.and_then(|body| Some(serde_json::from_slice::<Value>(body.get(4..4 + u32::from_le_bytes(body.get(..4)?.try_into().ok()?) as usize)?).ok()?));
+        header.and_then(|header| header["dpr"].as_f64()).filter(|dpr| dpr.is_finite() && *dpr > 0.0).unwrap_or(1.0)
+    }
+
     pub fn open(path: &Path) -> Arc<Fixture> {
         use std::io::Read;
         let file = std::fs::File::open(path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
@@ -361,6 +370,10 @@ impl Stage {
         let octaves = serde_json::from_str(include_str!("../../../../tests/visual/octaves.json")).unwrap();
         let stage = Stage { images, send, painter: Some(painter), threads, hub, presented, watched, showing, size, vello, seq: 0, first: 1, last: Value::Null, tab: "visual".into() };
         stage.tell(Msg::Octaves(octaves));
+        // And those of the seeds of noise made in Figma's own panel, which
+        // capture.py records
+        let seeded = serde_json::from_str(include_str!("../../../../tests/visual/seeded.json")).unwrap();
+        stage.tell(Msg::Seeded(seeded));
         stage
     }
 
@@ -490,8 +503,10 @@ impl Stage {
     pub fn rest(&self, till: Till) {
         let done = self.ask(till);
         let start = Instant::now();
-        // The processor takes its time where it draws
-        let longest = Duration::from_secs(STUCK.load(Ordering::Relaxed) * if super::software() { 8 } else { 1 });
+        // The processor takes its time where it draws, and a recording of a
+        // big file as long as LIGMA_VISUAL_STUCK says
+        let stuck = std::env::var("LIGMA_VISUAL_STUCK").ok().and_then(|seconds| seconds.parse().ok()).unwrap_or_else(|| STUCK.load(Ordering::Relaxed));
+        let longest = Duration::from_secs(stuck * if super::software() { 8 } else { 1 });
         loop {
             match done.recv_timeout(Duration::from_millis(4)) {
                 // Looks much the same, so it'd pass unnoticed in most

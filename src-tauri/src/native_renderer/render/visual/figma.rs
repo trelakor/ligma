@@ -17,7 +17,7 @@ fn like_figma(scene: &str, at: &str) {
     let name = format!("{scene}-{at}");
     let (x, y, scale, w, h) = looks()[&name];
     let figma = Picture::read(&data().join(format!("figma/{name}.png"))).unwrap();
-    let shown = open(&format!("scenes/{scene}"), true, |open| open.fresh(Look::new(x, y, scale, (w, h))));
+    let shown = open(&format!("scenes/{scene}"), true, |open| open.fresh(Look { dpr: open.fixture.dpr(), ..Look::new(x, y, scale, (w, h)) }));
     no_further(&format!("figma::{scene}::{at}"), "figma", &name, &shown, "Figma", &figma);
 }
 
@@ -44,6 +44,7 @@ figma! {
     shadows [x1 x2 small]
     blurs [x1 x2 small]
     textures [x1 x2 small]
+    seeded [x1 x2 close]
     masks [x1 x2 small]
     blends [x1 x2 small]
     clips [x1 x2 small]
@@ -62,6 +63,8 @@ figma! {
     glass_clear [x1 x2 close small]
     glass_groups [x1 x2 far small]
     glass_alone [x1 x2 far small]
+    glass_dark [x1 x2 close]
+    glass_checker [x1 x2 close]
     glass_layers [x1 x2 far small]
     fading [x1 x2 far small]
     photos [x1 x2 small]
@@ -100,7 +103,7 @@ fn draws() {
     }
     let asked: Vec<Asked> = serde_json::from_slice(&std::fs::read(std::env::var_os("LIGMA_VISUAL_DRAW").unwrap()).unwrap()).unwrap();
     for Asked { recording, look: (x, y, scale, w, h), to, split } in asked {
-        open_split(&recording, true, split, |open| open.fresh(Look::new(x, y, scale, (w, h)))).write(&to);
+        open_split(&recording, true, split, |open| open.fresh(Look { dpr: open.fixture.dpr(), ..Look::new(x, y, scale, (w, h)) })).write(&to);
     }
 }
 

@@ -33,7 +33,8 @@ fn main() {
             // makes that a bit annoying - we'd have to implement `CargoWarningAdapter` for both `io::Write` and `fmt::Write`
             writeln!(CargoWarningAdapter::new(&mut target), "{err}").unwrap();
             print!("{target}");
-            return;
+            // Ligma: rather than build with the shaders as they were before
+            panic!("a shader doesn't compile: {err}");
         }
     };
 

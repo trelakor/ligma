@@ -90,19 +90,20 @@ const MASK16_WIDTH: usize = 64;
 // Height is the number of discrete slopes
 const MASK16_HEIGHT: usize = 64;
 
-// This is based on the [D3D11 standard sample pattern].
-//
-// [D3D11 standard sample pattern]: https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ne-d3d11-d3d11_standard_multisample_quality_levels
-const PATTERN_16: [u8; 16] = [1, 8, 4, 11, 15, 7, 3, 12, 0, 9, 5, 13, 2, 10, 6, 14];
-
 fn one_mask_16(slope: f64, mut translation: f64, is_pos: bool) -> u16 {
     if is_pos {
         translation = 1. - translation;
     }
     let mut result = 0;
-    for (i, item) in PATTERN_16.iter().enumerate() {
-        let mut y = (i as f64 + 0.5) * 0.0625;
-        let x = (*item as f64 + 0.5) * 0.0625;
+    for i in 0..16 {
+        // Ligma: GPUs' standard 4 sample pattern in each quarter of the
+        // pixel, as Figma's edges come out, as if drawn with it at twice the
+        // pixels and made smaller, so what covers part of a pixel covers as
+        // much of it as in Figma's. Two to each eighth down, one in each half
+        // across, which fine.wgsl's `COLUMNS16` has too
+        let row = i / 2;
+        let mut y = (row as f64 + 0.5) * 0.125;
+        let x = ((PATTERN_4[row % 4] + 4 * (i % 2) as u8) as f64 + 0.5) * 0.125;
         if !is_pos {
             y = 1. - y;
         }

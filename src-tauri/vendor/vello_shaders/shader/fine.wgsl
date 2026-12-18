@@ -55,6 +55,8 @@ var image_atlas: texture_2d<f32>;
 #ifdef msaa
 
 const MASK_LUT_INDEX: u32 = 8;
+// Ligma: a thousandth of a step of the mask tables, see where they're read
+const MASK_NUDGE = 0.001;
 
 #ifdef msaa4
 // Ligma: 4 samples a pixel where GPUs' standard pattern has them
@@ -103,6 +105,31 @@ var<workgroup> sh_part_color: array<vec4<u32>, 768>;
 // From here on it's taken as opaque, as what's 8 bits and scaled may miss 1
 const OPAQUE = 0.998;
 #endif
+
+// Ligma: the samples above `y` down a pixel, which are two to each eighth
+// down it, see vello_encoding's mask.rs. One just on it isn't, nudged as the
+// tables are, as an edge on a sixteenth, as glyphs' often are, is just on a
+// row of them
+fn rows16(y: f32) -> u32 {
+    return 2u * u32(floor(8.0 * y + 0.5 - MASK_NUDGE));
+}
+
+// Ligma: the eighth across of each of the top 8 samples, 4 bits each, which
+// the bottom 8 have too, see vello_encoding's mask.rs
+const COLUMNS16 = 0x62407351u;
+
+// Ligma: the samples at `x` across a pixel or right of it, nudged as
+// `rows16` is
+fn right16(x: f32) -> u32 {
+    let first = u32(clamp(ceil(8.0 * x - 0.5 - MASK_NUDGE), 0.0, 8.0));
+    var mask = 0u;
+    for (var i = 0u; i < 8u; i++) {
+        if ((COLUMNS16 >> (4u * i)) & 0xfu) >= first {
+            mask |= 1u << i;
+        }
+    }
+    return mask | (mask << 8u);
+}
 
 // The even-odd rule's mask, a bit a sample in order, laid out as the
 // non-zero rule's
@@ -243,8 +270,12 @@ fn ms_nonzero_pixel(segment: Segment, sub_ix: u32, last_pixel: bool) {
     // Apply sample mask
     let mask_block = u32(is_positive_slope) * (MASK_WIDTH * MASK_HEIGHT / 2u);
     let half_height = f32(MASK_HEIGHT / 2u);
-    let mask_row = floor(min(a * half_height, half_height - 1.0)) * f32(MASK_WIDTH);
-    let mask_col = floor(clamp(zf - z, 0.0, ONE_MINUS_ULP) * f32(MASK_WIDTH));
+    // Ligma: nudged, so a line exactly between two of the table's, as one
+    // with a slope of 1 in 4 or through a pixel's middle, always takes the
+    // same one, rather than whichever its distance from the tile's corner
+    // rounds it to
+    let mask_row = floor(min(a * half_height + MASK_NUDGE, half_height - 1.0)) * f32(MASK_WIDTH);
+    let mask_col = floor(clamp((zf - z) * f32(MASK_WIDTH) + MASK_NUDGE, 0.0, f32(MASK_WIDTH) - MASK_NUDGE));
     let mask_ix = mask_block + u32(mask_row + mask_col);
 #ifdef msaa8
     var mask = mask_lut[mask_ix / 4u] >> ((mask_ix % 4u) * 8u);
@@ -307,18 +338,24 @@ fn ms_nonzero_pixel(segment: Segment, sub_ix: u32, last_pixel: bool) {
     // the table's flattest still tilt, each the other way: the edges of two
     // shapes that meet there missed a sample between them
     if dy == 0.0 {
-        mask = (0xffffu << u32(round(16.0 * (xy0.y - f32(y))))) & 0xffffu;
+        mask = (0xffffu << rows16(xy0.y - f32(y))) & 0xffffu;
         if is_positive_slope {
             mask ^= 0xffffu;
         }
     }
+    // Ligma: and what's upright every sample right of it or none of a
+    // column's, where the table's steepest still tilt, so its samples half a
+    // pixel apart in a column are both on one side of it
+    if dx == 0.0 {
+        mask = right16(zf - z);
+    }
     // Intersect with y half-plane masks
     if sub_ix == 0u && !is_bump {
-        let mask_shift = u32(round(16.0 * (xy0.y - f32(y))));
+        let mask_shift = rows16(xy0.y - f32(y));
         mask &= 0xffffu << mask_shift;
     }
     if last_pixel && xy1.x != 0.0 {
-        let mask_shift = u32(round(16.0 * (xy1.y - f32(y))));
+        let mask_shift = rows16(xy1.y - f32(y));
         mask &= ~(0xffffu << mask_shift);
     }
     // Similar logic as above, only a 16 bit mask is divided into
@@ -414,8 +451,12 @@ fn ms_evenodd_pixel(segment: Segment, sub_ix: u32, last_pixel: bool) {
     // Apply sample mask
     let mask_block = u32(is_positive_slope) * (MASK_WIDTH * MASK_HEIGHT / 2u);
     let half_height = f32(MASK_HEIGHT / 2u);
-    let mask_row = floor(min(a * half_height, half_height - 1.0)) * f32(MASK_WIDTH);
-    let mask_col = floor(clamp(zf - z, 0.0, ONE_MINUS_ULP) * f32(MASK_WIDTH));
+    // Ligma: nudged, so a line exactly between two of the table's, as one
+    // with a slope of 1 in 4 or through a pixel's middle, always takes the
+    // same one, rather than whichever its distance from the tile's corner
+    // rounds it to
+    let mask_row = floor(min(a * half_height + MASK_NUDGE, half_height - 1.0)) * f32(MASK_WIDTH);
+    let mask_col = floor(clamp((zf - z) * f32(MASK_WIDTH) + MASK_NUDGE, 0.0, f32(MASK_WIDTH) - MASK_NUDGE));
     let mask_ix = mask_block + u32(mask_row + mask_col);
     let pix_ix = u32(y) * TILE_WIDTH + u32(x);
 #ifdef msaa8
@@ -458,18 +499,24 @@ fn ms_evenodd_pixel(segment: Segment, sub_ix: u32, last_pixel: bool) {
     // the table's flattest still tilt, each the other way: the edges of two
     // shapes that meet there missed a sample between them
     if dy == 0.0 {
-        mask = (0xffffu << u32(round(16.0 * (xy0.y - f32(y))))) & 0xffffu;
+        mask = (0xffffu << rows16(xy0.y - f32(y))) & 0xffffu;
         if is_positive_slope {
             mask ^= 0xffffu;
         }
     }
+    // Ligma: and what's upright every sample right of it or none of a
+    // column's, where the table's steepest still tilt, so its samples half a
+    // pixel apart in a column are both on one side of it
+    if dx == 0.0 {
+        mask = right16(zf - z);
+    }
     // Intersect with y half-plane masks
     if sub_ix == 0u && !is_bump {
-        let mask_shift = u32(round(16.0 * (xy0.y - f32(y))));
+        let mask_shift = rows16(xy0.y - f32(y));
         mask &= 0xffffu << mask_shift;
     }
     if last_pixel && xy1.x != 0.0 {
-        let mask_shift = u32(round(16.0 * (xy1.y - f32(y))));
+        let mask_shift = rows16(xy1.y - f32(y));
         mask &= ~(0xffffu << mask_shift);
     }
     if is_bump {
@@ -1413,7 +1460,9 @@ fn draw_apart(pixel: Pixel, at: u32, covered: u32, top: vec4<f32>, split: bool, 
             colors = colors.yzwx;
         }
         let opaque = select(fg.a, hides, hides >= 0.0);
-        if m == 0u || opaque <= 0.0 && mode != BLEND_KEEP {
+        // Ligma: what's clear but has color is light added to what's there,
+        // as glass's is where nothing's under it
+        if m == 0u || opaque <= 0.0 && mode != BLEND_KEEP && all(fg.rgb <= vec3(0.0)) {
             continue;
         }
         if !parted {
@@ -2094,6 +2143,11 @@ fn main(
         let coords = xy_uint + vec2(i, 0u);
         if coords.x < config.target_width && coords.y < config.target_height {
             let fg = rgba[i];
+            // Ligma: as it's drawn, where that's asked for
+            if config.premultiplied != 0u {
+                textureStore(output, vec2<i32>(coords), fg);
+                continue;
+            }
             // let fg = base_color * (1.0 - foreground.a) + foreground;
             // Max with a small epsilon to avoid NaNs
             let a_inv = 1.0 / max(fg.a, 1e-6);

@@ -157,7 +157,9 @@ pub struct ConfigUniform {
     pub view: [f32; 6],
     /// Ligma: dev tools, what the fine stage leaves out to time apart
     pub ablate: u32,
-    pub pad: u32,
+    /// Ligma: whether the target's written premultiplied, as it's drawn,
+    /// so light added over nothing is kept
+    pub premultiplied: u32,
 }
 
 /// CPU side setup and configuration.
@@ -297,7 +299,7 @@ impl RenderConfig {
                 blend_size: buffer_sizes.blend_spill.len(),
                 ptcl_size: buffer_sizes.ptcl.len(),
                 ablate: std::env::var("LIGMA_NATIVE_VELLO_ABLATE").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
-                pad: 0,
+                premultiplied: 0,
                 view: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
                 layout: *layout,
             },

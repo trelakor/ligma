@@ -46,7 +46,8 @@
     ringed: 0,
     answered: 0,
     // Set when the next frame should be a full scene: Figma is told the
-    // frame wasn't taken, and recovers by sending the whole scene
+    // frame wasn't taken, and recovers by sending the whole scene, then
+    // asks what's shown till it's caught up (see `postMessage` below)
     wantFull: false,
     error: null,
     // Memory Ligma shares with the page (see page.js)
@@ -71,56 +72,87 @@
 
   // Figma's noise hashes each octave's seed with `sin` of numbers so large
   // that the result is down to how this GPU rounds, so they're worked out
-  // here, on the GPU Figma uses: for each of the four fields, each of the
-  // three octaves' seed and its two gradient scales. As the page starts, in
-  // design files alone, so they're there before Figma's first frame
-  // Figma's noise seed, the same for every layer
-  const NOISE_SEED = 0;
-  if (/^\/(design|file)\//.test(location.pathname)) (async () => {
+  // here, on the GPU Figma uses, as its shader does: for each of the four
+  // fields, each of the three octaves' seed and its two gradient scales. Each
+  // layer's noise or texture has a seed of its own, added to each field's.
+  // Seed 0's as the page starts, in design files alone, so they're there
+  // before Figma's first frame, and others as Ligma asks for them
+  const octavesOf = async (seeds) => {
     const device = await (await navigator.gpu?.requestAdapter())?.requestDevice();
-    if (!device) return;
-    const module = device.createShaderModule({
-      code: `
-        @group(0) @binding(0) var<storage, read_write> out: array<f32, 36>;
-        @group(0) @binding(1) var<uniform> seed: vec4<i32>;
-        fn hash(x: f32) -> f32 { return fract(sin(x * 91.3458f + 12.345f) * 43758.547f); }
-        @compute @workgroup_size(1) fn main() {
-          for (var field = 0; field < 4; field++) {
-            for (var octave = 0; octave < 3; octave++) {
-              let s = fract(sin(f32(seed.x + field) * 91.3458f + f32(octave) * 57.123f + 12.345f) * 43758.547f);
-              let at = (field * 3 + octave) * 3;
-              out[at] = s;
-              out[at + 1] = hash(s + 2.6457f);
-              out[at + 2] = hash(s + 3.6055f);
-            }
+    if (!device) return null;
+    try {
+      const module = device.createShaderModule({
+        code: `
+          @group(0) @binding(0) var<storage, read_write> out: array<f32>;
+          @group(0) @binding(1) var<storage, read> seeds: array<i32>;
+          fn hash(x: f32) -> f32 { return fract(sin(x * 91.3458f + 12.345f) * 43758.547f); }
+          fn octave(seed: i32, octave: i32) -> f32 {
+            let a = f32(seed);
+            let b = f32(octave);
+            return fract(sin(a * 91.3458f + b * 57.123f + 12.345f) * 43758.547f);
           }
-        }`,
-    });
-    const pipeline = device.createComputePipeline({ layout: "auto", compute: { module, entryPoint: "main" } });
-    const output = device.createBuffer({ size: 144, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
-    const seed = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    const readback = device.createBuffer({ size: 144, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-    device.queue.writeBuffer(seed, 0, new Int32Array([NOISE_SEED, 0, 0, 0]));
-    const group = device.createBindGroup({
-      layout: pipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: output } },
-        { binding: 1, resource: { buffer: seed } },
-      ],
-    });
-    const encoder = device.createCommandEncoder();
-    const pass = encoder.beginComputePass();
-    pass.setPipeline(pipeline);
-    pass.setBindGroup(0, group);
-    pass.dispatchWorkgroups(1);
-    pass.end();
-    encoder.copyBufferToBuffer(output, 0, readback, 0, 144);
-    device.queue.submit([encoder.finish()]);
-    await readback.mapAsync(GPUMapMode.READ);
-    hook.octaves = Array.from(new Float32Array(readback.getMappedRange()));
-    readback.unmap();
-    device.destroy();
-  })().catch(() => {});
+          @compute @workgroup_size(1) fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+            for (var field = 0; field < 4; field++) {
+              for (var i = 0; i < 3; i++) {
+                let s = octave(seeds[id.x] + field, i);
+                let at = id.x * 36u + u32((field * 3 + i) * 3);
+                out[at] = s;
+                out[at + 1u] = hash(s + 2.6457f);
+                out[at + 2u] = hash(s + 3.6055f);
+              }
+            }
+          }`,
+      });
+      const pipeline = device.createComputePipeline({ layout: "auto", compute: { module, entryPoint: "main" } });
+      const size = seeds.length * 36 * 4;
+      const output = device.createBuffer({ size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+      const input = device.createBuffer({ size: seeds.length * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+      const readback = device.createBuffer({ size, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+      device.queue.writeBuffer(input, 0, new Int32Array(seeds));
+      const group = device.createBindGroup({
+        layout: pipeline.getBindGroupLayout(0),
+        entries: [
+          { binding: 0, resource: { buffer: output } },
+          { binding: 1, resource: { buffer: input } },
+        ],
+      });
+      const encoder = device.createCommandEncoder();
+      const pass = encoder.beginComputePass();
+      pass.setPipeline(pipeline);
+      pass.setBindGroup(0, group);
+      pass.dispatchWorkgroups(seeds.length);
+      pass.end();
+      encoder.copyBufferToBuffer(output, 0, readback, 0, size);
+      device.queue.submit([encoder.finish()]);
+      await readback.mapAsync(GPUMapMode.READ);
+      const all = Array.from(new Float32Array(readback.getMappedRange()));
+      readback.unmap();
+      return seeds.map((_, i) => all.slice(i * 36, i * 36 + 36));
+    } finally {
+      device.destroy();
+    }
+  };
+  if (/^\/(design|file)\//.test(location.pathname)) octavesOf([0]).then((octaves) => octaves && (hook.octaves = octaves[0])).catch(() => {});
+  // Those of each seed Ligma asked for, sent to it once worked out, and
+  // kept, for the visual tests' recordings too
+  const seeded = (hook.seeded = new Map());
+  hook.seeds = (seeds) => {
+    const wanted = [...new Set(seeds)].filter((seed) => Number.isInteger(seed) && !seeded.has(seed));
+    for (const seed of wanted) seeded.set(seed, null);
+    const send = () => {
+      const known = Object.fromEntries(seeds.filter((seed) => seeded.get(seed)).map((seed) => [seed, seeded.get(seed)]));
+      if (hook.pushTo && Object.keys(known).length) fetch(location.origin + hook.pushTo + "octaves", { method: "POST", body: JSON.stringify(known), cache: "no-store", credentials: "omit" }).catch(() => {});
+    };
+    if (!wanted.length) return send();
+    octavesOf(wanted)
+      .then((octaves) => {
+        if (!octaves) return;
+        wanted.forEach((seed, i) => seeded.set(seed, octaves[i]));
+        send();
+      })
+      .catch(() => {})
+      .finally(() => wanted.forEach((seed) => seeded.get(seed) || seeded.delete(seed)));
+  };
 
   // How long Figma's canvas waits for Ligma, from the tab's first frame or
   // from when Ligma asks for its frames, before Figma's worker draws it
@@ -171,18 +203,53 @@
   const looksLikeFrame = (frame) =>
     frame && forestParts(frame.renderTreeForest) && frame.renderLayers?.staticLayer && typeof frame.updateMode === "number";
 
+  // The media each of Figma's workers was handed with the frames it got,
+  // by the port to it. Figma has its worker let go of media it no longer
+  // shows, the worker throws for any it was never handed, as when Ligma
+  // took the frame it came with, and Figma restarts a worker that throws,
+  // till after two it gives up on its canvas with "An error occurred"
+  const handed = new WeakMap();
+  const media = (params) => [
+    ...(params?.imageUpdates ?? []).map((update) => `image ${update.imageHash}`),
+    ...(params?.emojiUpdates ?? []).map((update) => `emoji ${update.emojiIdString}`),
+    ...(params?.videoUpdates ?? []).map((update) => `video ${update.nodeId}:${update.fillIndex}`),
+  ];
+  const releases = {
+    releaseCanvasImageFromRenderWorker: (params) => `image ${params?.imageHash}`,
+    releaseCanvasEmojiFromRenderWorker: (params) => `emoji ${params?.emojiIdString}`,
+    releaseVideoTextureFromRenderWorker: (params) => `video ${params?.resourceKey}:${params?.fillIndex}`,
+  };
+
   // Figma talks to its worker in JSON-RPC over a MessagePort
   const post = MessagePort.prototype.postMessage;
   MessagePort.prototype.postMessage = function (message) {
     try {
-      if (message?.method === "init" && Array.isArray(message.params?.fonts)) {
+      const method = message?.method;
+      if (method === "init" && Array.isArray(message.params?.fonts)) {
         hook.fonts = message.params.fonts;
         sendFonts();
         sendSchema();
-      } else if (message?.method === "sendCanvasFrameToRenderWorker" && frame(message.params)) {
-        answer(this, message);
+      } else if (method === "sendCanvasFrameToRenderWorker") {
+        if (frame(message.params)) {
+          answer(this, message);
+          return;
+        }
+        const had = handed.get(this) ?? new Set();
+        handed.set(this, had);
+        for (const key of media(message.params)) had.add(key);
+      } else if (typeof method === "string" && Object.hasOwn(releases, method)) {
+        if (!handed.get(this)?.delete(releases[method](message.params))) {
+          reply(this, message, {});
+          return;
+        }
+      } else if (method === "getCanvasPresentedSceneGeneration" && !hook.toWorker) {
+        // Asked after Figma's worker restarts or a frame isn't taken, as
+        // when Ligma asks for the whole scene, till what's shown has caught
+        // up with what was taken, or Figma restarts its worker again. While
+        // Ligma takes the frames, it's what shows them
+        reply(this, message, lastTaken?.generation ?? "0");
         return;
-      } else if (message?.method === "sampleColorRegionFromRenderTree" && hook.pushTo && !hook.toWorker) {
+      } else if (method === "sampleColorRegionFromRenderTree" && hook.pushTo && !hook.toWorker) {
         sample(this, message);
         return;
       }

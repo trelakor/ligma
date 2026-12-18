@@ -614,18 +614,16 @@ fn parse_all(raw: Vec<RawNode>) -> Vec<Node> {
 
 const NOISE_OCTAVES: usize = 36;
 
-/// Figma's noise seed, the same for every layer
-const NOISE_SEED: f32 = 0.0;
-
-/// Noise octaves as Figma hashes them, where the tab couldn't say how its
-/// GPU rounds them. Any GPU's grain differs from another's, this is a likely one
-fn noise_octaves() -> Vec<f32> {
+/// Noise octaves as Figma hashes them for noise and grain of `seed`, where
+/// the tab couldn't say how its GPU rounds them. Any GPU's grain differs from
+/// another's, this is a likely one, and the larger the seed the more it does
+pub(super) fn noise_octaves(seed: i32) -> [f32; NOISE_OCTAVES] {
     let hash = |x: f32| (((x * 91.3458 + 12.345).sin() * 43758.547) as f32).rem_euclid(1.0);
-    let mut out = vec![0.0; NOISE_OCTAVES];
+    let mut out = [0.0; NOISE_OCTAVES];
     for field in 0..4 {
         for octave in 0..3 {
-            let seed = (((NOISE_SEED + field as f32) * 91.3458 + octave as f32 * 57.123 + 12.345).sin() * 43758.547).rem_euclid(1.0);
-            let at = (field * 3 + octave) * 3;
+            let seed = ((seed.wrapping_add(field) as f32 * 91.3458 + octave as f32 * 57.123 + 12.345).sin() * 43758.547).rem_euclid(1.0);
+            let at = (field as usize * 3 + octave) * 3;
             out[at] = seed;
             out[at + 1] = hash(seed + 2.6457);
             out[at + 2] = hash(seed + 3.6055);
@@ -657,7 +655,7 @@ pub struct Scene {
 
 impl Scene {
     pub fn new(begin: Begin) -> Self {
-        let noise_octaves = begin.octaves.filter(|octaves| octaves.len() == NOISE_OCTAVES).unwrap_or_else(noise_octaves);
+        let noise_octaves = begin.octaves.filter(|octaves| octaves.len() == NOISE_OCTAVES).unwrap_or_else(|| noise_octaves(0).to_vec());
         let background = if begin.p3 { begin.bg.map(Rgba::from_p3) } else { begin.bg };
         Scene { page: begin.page, background, transparent: begin.transparent, dark: begin.dark, p3: begin.p3, noise_octaves, ..Default::default() }
     }

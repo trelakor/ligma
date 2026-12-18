@@ -212,15 +212,9 @@ const COMPOSE_XOR = 11u;
 const COMPOSE_PLUS = 12u;
 const COMPOSE_PLUS_LIGHTER = 13u;
 
-// Apply general compositing operation.
-// Inputs are separated colors and alpha, output is premultiplied.
-fn blend_compose(
-    cb: vec3<f32>,
-    cs: vec3<f32>,
-    ab: f32,
-    as_: f32,
-    compose_mode: u32,
-) -> vec4<f32> {
+// Ligma: how much of the source and of the backdrop, each premultiplied, a
+// compose mode keeps
+fn compose_factors(ab: f32, as_: f32, compose_mode: u32) -> vec2<f32> {
     var fa = 0.0;
     var fb = 0.0;
     switch compose_mode {
@@ -272,13 +266,26 @@ fn blend_compose(
             fa = 1.0;
             fb = 1.0;
         }
-        case COMPOSE_PLUS_LIGHTER: {
-            return min(vec4(1.0), vec4(as_ * cs + ab * cb, as_ + ab));
-        }
         default: {}
     }
-    let as_fa = as_ * fa;
-    let ab_fb = ab * fb;
+    return vec2(fa, fb);
+}
+
+// Apply general compositing operation.
+// Inputs are separated colors and alpha, output is premultiplied.
+fn blend_compose(
+    cb: vec3<f32>,
+    cs: vec3<f32>,
+    ab: f32,
+    as_: f32,
+    compose_mode: u32,
+) -> vec4<f32> {
+    if compose_mode == COMPOSE_PLUS_LIGHTER {
+        return min(vec4(1.0), vec4(as_ * cs + ab * cb, as_ + ab));
+    }
+    let f = compose_factors(ab, as_, compose_mode);
+    let as_fa = as_ * f.x;
+    let ab_fb = ab * f.y;
     let co = as_fa * cs + ab_fb * cb;
     // Modes like COMPOSE_PLUS can generate alpha > 1.0, so clamp.
     return vec4(co, min(as_fa + ab_fb, 1.0));
@@ -320,6 +327,13 @@ fn blend_mix_compose(backdrop: vec4<f32>, src: vec4<f32>, mode: u32) -> vec4<f32
     if (mode & 0x7fffu) == BLEND_DEFAULT || mode == BLEND_OVER_COPY {
         // Both normal+src_over blend and clip case
         return backdrop * (1.0 - src.a) + src;
+    }
+    // Ligma: mixed normally, it's composed as it is, premultiplied, which is
+    // the same but keeps what has color and is clear, as glass's light where
+    // nothing's under it is, which unpremultiplied is nothing
+    if (mode >> 8u) == MIX_NORMAL && (mode & 0xffu) != COMPOSE_PLUS_LIGHTER {
+        let f = compose_factors(backdrop.a, src.a, mode & 0xffu);
+        return vec4(src.rgb * f.x + backdrop.rgb * f.y, min(src.a * f.x + backdrop.a * f.y, 1.0));
     }
     // Un-premultiply colors for blending. 
     var cs = unpremultiply(src);

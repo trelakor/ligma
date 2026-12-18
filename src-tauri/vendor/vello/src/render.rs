@@ -149,6 +149,7 @@ impl Render {
             let (layout, scene, gradient) = (kept.layout, kept.scene, kept.gradient);
             let mut cpu_config = RenderConfig::new(&layout, params.width, params.height, &params.base_color);
             cpu_config.gpu.view = params.view;
+            cpu_config.gpu.premultiplied = params.premultiplied as u32;
             self.record_coarse(&mut recording, shaders, &cpu_config, ResourceProxy::Buffer(scene), gradient, image_atlas, params, robust);
             return recording;
         }
@@ -253,6 +254,7 @@ impl Render {
         let mut cpu_config =
             RenderConfig::new(&layout, params.width, params.height, &params.base_color);
         cpu_config.gpu.view = params.view;
+        cpu_config.gpu.premultiplied = params.premultiplied as u32;
         // HACK: The coarse workgroup counts is the number of active bins.
         // Ligma: binning covers any number of bins, in blocks
         if false {

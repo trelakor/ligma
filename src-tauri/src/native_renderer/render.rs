@@ -147,6 +147,8 @@ pub enum Msg {
     Unpark(Arc<str>),
     /// Figma's noise octaves, see `scene::Begin`
     Octaves(Vec<f32>),
+    /// Those of other seeds, as the page worked them out, see `Tree::seeded`
+    Seeded(HashMap<i32, Vec<f32>>),
     Changes(Prepared),
     View(View),
     /// Image `key`, and the width it was asked for at, if it was
@@ -186,6 +188,8 @@ pub enum Msg {
     Live(Sender<Option<(Vec<u8>, Vec<u8>, u32, u32)>>),
     /// What the window shows right now, as it would be drawn
     Shown(Sender<Option<(Vec<u8>, u32, u32)>>),
+    /// What Figma sent for the layers in an area of the canvas, as text
+    Describe { area: Rect, reply: Sender<String> },
     /// See `Renderer::profile`
     Profile { id: String, x: f32, y: f32, px: f32, ss: i32, reply: Sender<String> },
     /// For each absolute point, the ids of the nodes under it, from the
@@ -1594,6 +1598,10 @@ pub struct Painter {
     tree: Option<Tree>,
     /// Figma's noise octaves, which can come before the tree does
     octaves: Vec<f32>,
+    /// Those of other seeds, kept for each tree, see `Tree::seeded`
+    seeded: HashMap<i32, Vec<f32>>,
+    /// Seeds the page was asked to work out octaves for, and when
+    seeds_asked: HashMap<i32, Instant>,
     /// How far into its pixel the view is, as Figma draws from there
     phase: (f32, f32),
     units: Vec<Unit>,
@@ -1982,6 +1990,8 @@ impl Painter {
             scene: Scene::default(),
             tree: None,
             octaves: Vec::new(),
+            seeded: HashMap::new(),
+            seeds_asked: HashMap::new(),
             phase: (0.0, 0.0),
             units: Vec::new(),
             pictures: HashMap::new(),
@@ -3046,7 +3056,7 @@ impl Painter {
             return None;
         };
         let target = self.chunked.as_ref()?.tex.clone();
-        let image = gpu::images::borrow_texture_from(&mut self.gpu.context, &out.backend(), SurfaceOrigin::TopLeft, ColorType::RGBA8888, AlphaType::Unpremul, None)?;
+        let image = gpu::images::borrow_texture_from(&mut self.gpu.context, &out.backend(), SurfaceOrigin::TopLeft, ColorType::RGBA8888, AlphaType::Premul, None)?;
         let mut surface = self.target(&target)?;
         let mut paint = Paint::default();
         paint.set_blend_mode(skia_safe::BlendMode::Src);
@@ -3166,14 +3176,14 @@ impl Painter {
         Ok((tex, Counts::default(), format!("{w}x{h} again at {x},{y} cpu={:.2}ms copied={:.2}ms", cpu.as_secs_f64() * 1000.0, started.elapsed().as_secs_f64() * 1000.0)))
     }
 
-    /// What Vello drew into `out`, unpremultiplied, copied into a texture
+    /// What Vello drew into `out`, premultiplied, copied into a texture
     /// of the kind the present thread shows
     fn vello_copy(&mut self, out: &Arc<Tex>, w: i32, h: i32) -> Result<Arc<Tex>, String> {
         let _span = super::span::span("vello copy");
         let tex = self.tex(w, h).ok_or("texture")?;
         let backend = tex.backend();
         let mut surface = self.target(&tex).ok_or("surface")?;
-        let drawn = gpu::images::borrow_texture_from(&mut self.gpu.context, &out.backend(), SurfaceOrigin::TopLeft, ColorType::RGBA8888, AlphaType::Unpremul, None).ok_or("Vello's texture")?;
+        let drawn = gpu::images::borrow_texture_from(&mut self.gpu.context, &out.backend(), SurfaceOrigin::TopLeft, ColorType::RGBA8888, AlphaType::Premul, None).ok_or("Vello's texture")?;
         let mut paint = Paint::default();
         paint.set_blend_mode(skia_safe::BlendMode::Src);
         let all = Rect::from_wh(w as f32, h as f32);
@@ -3460,7 +3470,7 @@ impl Painter {
             // be, which then isn't done again
             exact |= !rough;
             let _span = super::span::span("copy out");
-            let image = gpu::images::borrow_texture_from(&mut self.gpu.context, &out.backend(), SurfaceOrigin::TopLeft, ColorType::RGBA8888, AlphaType::Unpremul, None).ok_or("Vello's texture")?;
+            let image = gpu::images::borrow_texture_from(&mut self.gpu.context, &out.backend(), SurfaceOrigin::TopLeft, ColorType::RGBA8888, AlphaType::Premul, None).ok_or("Vello's texture")?;
             let mut paint = Paint::default();
             paint.set_blend_mode(skia_safe::BlendMode::Src);
             // Copied out each into a tile of its own, submitted at once
@@ -3518,7 +3528,7 @@ impl Painter {
         self.pipelined = false;
         let drawn = rendered.and_then(|(out, _, stats, _)| {
             let _span = super::span::span("copy out");
-            let image = gpu::images::borrow_texture_from(&mut self.gpu.context, &out.backend(), SurfaceOrigin::TopLeft, ColorType::RGBA8888, AlphaType::Unpremul, None).ok_or("Vello's texture")?;
+            let image = gpu::images::borrow_texture_from(&mut self.gpu.context, &out.backend(), SurfaceOrigin::TopLeft, ColorType::RGBA8888, AlphaType::Premul, None).ok_or("Vello's texture")?;
             let tex = self.tex(TILE, TILE).ok_or("texture")?;
             let mut surface = self.target(&tex).ok_or("surface")?;
             let mut paint = Paint::default();
@@ -5311,11 +5321,11 @@ impl Painter {
         true
     }
 
-    /// What Vello drew into `out`, unpremultiplied, drawn over `rect` of
+    /// What Vello drew into `out`, premultiplied, drawn over `rect` of
     /// `surface` and submitted, so it's read before Vello's next render
     /// draws into it. False if Skia can't read it
     fn blit(context: &mut DirectContext, surface: &mut Surface, out: &Tex, rect: &skia_safe::IRect, copy: &Paint) -> bool {
-        let Some(image) = gpu::images::borrow_texture_from(context, &out.backend(), SurfaceOrigin::TopLeft, ColorType::RGBA8888, AlphaType::Unpremul, None) else {
+        let Some(image) = gpu::images::borrow_texture_from(context, &out.backend(), SurfaceOrigin::TopLeft, ColorType::RGBA8888, AlphaType::Premul, None) else {
             return false;
         };
         let from = Rect::from_wh(rect.width() as f32, rect.height() as f32);
@@ -5718,6 +5728,24 @@ impl Painter {
                     self.park = false;
                 }
             }
+            Msg::Seeded(seeded) => {
+                let seeded: HashMap<i32, Vec<f32>> = seeded.into_iter().filter(|(seed, octaves)| octaves.len() >= 36 && self.seeded.get(seed) != Some(octaves)).collect();
+                self.seeded.extend(seeded.iter().map(|(seed, octaves)| (*seed, octaves.clone())));
+                if let Some(tree) = self.tree.as_mut().filter(|_| !seeded.is_empty()) {
+                    tree.seeded.extend(seeded.iter().map(|(seed, octaves)| (*seed, octaves.clone())));
+                    // Drawn again where they're used, as they come after
+                    // what has them is drawn with likely ones
+                    let used = tree.forest.nodes.values().any(|node| matches!(node.op, super::rt::Op::Noise | super::rt::Op::Grain) && node.ext().seed.is_some_and(|seed| seeded.contains_key(&(seed as i32))));
+                    trace(|| format!("noise octaves of seeds {:?} came, used={used}", seeded.keys().collect::<Vec<_>>()));
+                    if used {
+                        self.pictures.clear();
+                        self.thumbs.clear();
+                        self.clear_rasters();
+                        self.clear_tiles();
+                        self.dirty = true;
+                    }
+                }
+            }
             Msg::Octaves(octaves) => {
                 self.octaves = octaves.clone();
                 if let Some(tree) = &mut self.tree {
@@ -5891,6 +5919,9 @@ impl Painter {
             }
             Msg::Shown(reply) => {
                 let _ = reply.send(self.shown());
+            }
+            Msg::Describe { area, reply } => {
+                let _ = reply.send(self.tree.as_ref().map(|tree| tree.described(area)).unwrap_or_default());
             }
             Msg::Profile { id, x, y, px, ss, reply } => {
                 let _ = reply.send(self.profile(&id, x, y, px, ss));
@@ -6207,6 +6238,9 @@ impl Painter {
                 tree.octaves = self.scene.noise_octaves.clone();
             }
         }
+        if tree.seeded.len() < self.seeded.len() {
+            tree.seeded.extend(self.seeded.iter().map(|(seed, octaves)| (*seed, octaves.clone())));
+        }
         let start = Instant::now();
         let roots = tree.roots.clone();
         let applied = match if again { Ok(Default::default()) } else { tree.apply(&frame) } {
@@ -6218,6 +6252,17 @@ impl Painter {
             }
         };
         self.hub.tree_failures.store(0, std::sync::atomic::Ordering::Relaxed);
+        // Noise and grain of a seed the page hasn't worked out octaves for
+        // are drawn with likely ones till it has, asked for again now and
+        // then, as when the page loaded again meanwhile
+        let unseeded: Vec<i32> = tree.unseeded(&applied.new_nodes).into_iter().filter(|seed| self.seeds_asked.get(seed).is_none_or(|at| at.elapsed() > Duration::from_secs(2))).collect();
+        if !unseeded.is_empty() {
+            trace(|| format!("noise octaves asked for of seeds {unseeded:?}"));
+            for seed in &unseeded {
+                self.seeds_asked.insert(*seed, Instant::now());
+            }
+            super::run::want_seeds(&unseeded);
+        }
         self.whole_sum = whole_sum.or(self.whole_sum.filter(|_| !frame.edits()));
         self.seq = frame.header.seq;
         if frame.edits() {

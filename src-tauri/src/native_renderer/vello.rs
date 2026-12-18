@@ -449,6 +449,9 @@ impl Vello {
             retain: kept.id,
             reuse: kept.again,
             one_off: kept.one_off,
+            // So glass's light over nothing is kept, as Figma adds it to
+            // what it's drawn over
+            premultiplied: true,
         };
         let at = std::time::Instant::now();
         let dropped = vello::low_level::vello_encoding::DROPPED_IMAGES.load(std::sync::atomic::Ordering::Relaxed);
@@ -535,7 +538,7 @@ impl Vello {
             data: peniko::Blob::new(Arc::new([0u8; 0])),
             format: peniko::ImageFormat::Rgba8,
             // As Vello draws it
-            alpha_type: peniko::ImageAlphaType::Alpha,
+            alpha_type: peniko::ImageAlphaType::AlphaPremultiplied,
             width: width as u32,
             height: height as u32,
         };
@@ -667,16 +670,16 @@ impl Vello {
             }
             self.blurred_keys[index] = None;
             let view = texture.create_view(&Default::default());
-            let params = vello::RenderParams { base_color: AlphaColor::<Srgb>::new([0.0, 0.0, 0.0, 0.0]), width, height, antialiasing_method, view: IDENTITY, retain: 0, reuse: false, one_off: false };
+            let params = vello::RenderParams { base_color: AlphaColor::<Srgb>::new([0.0, 0.0, 0.0, 0.0]), width, height, antialiasing_method, view: IDENTITY, retain: 0, reuse: false, one_off: false, premultiplied: false };
             self.renderer.render_to_texture(&self.device, &self.queue, &depth.scene, &view, &params).map_err(|error| format!("blur's source: {error}"))?;
             self.sync("sources");
             let blurrer = self.blurrer.get_or_insert_with(|| Blurrer::new(&self.device, &self.queue));
             let mut encoder = self.device.create_command_encoder(&Default::default());
             let jobs: Vec<Job> = depth.blurs.iter().map(|blur| blur.job.clone()).collect();
-            blurrer.blur(&self.device, &mut encoder, &texture, &jobs, width, &plan.octaves)?;
+            blurrer.blur(&self.device, &mut encoder, &texture, &jobs, width)?;
             #[cfg(test)]
             for _ in 0..REPEATS.load(std::sync::atomic::Ordering::Relaxed) {
-                blurrer.blur(&self.device, &mut encoder, &texture, &jobs, width, &plan.octaves)?;
+                blurrer.blur(&self.device, &mut encoder, &texture, &jobs, width)?;
             }
             self.queue.submit([encoder.finish()]);
             if let Some(timer) = &mut blurrer.timer {
@@ -1671,6 +1674,9 @@ pub struct Effect {
     /// Its image's transform and patch in the scene's encoding
     transform: usize,
     patch: usize,
+    /// The transform of the square its image's drawn in, `bounds`, which
+    /// views make whole pixels of, if it's its own
+    square: usize,
 }
 
 
@@ -1678,10 +1684,10 @@ pub struct Effect {
 enum Filter {
     Blur,
     /// Figma's noise over it, `space` the effect's own (see `Encoder::filter`)
-    Noise { space: Affine, frequency: [f32; 2], center: [f32; 2], kind: u32, density: f32, color: [f32; 4], secondary: [f32; 4] },
+    Noise { space: Affine, frequency: [f32; 2], center: [f32; 2], kind: u32, density: f32, color: [f32; 4], secondary: [f32; 4], octaves: [f32; 36] },
     /// Moved by grain's fields, by `push` in the effect's own `space` for
     /// each 1 they are, kept to its outline if it's `clipped`
-    Grain { space: Affine, frequency: [f32; 2], center: [f32; 2], push: f64, clipped: bool },
+    Grain { space: Affine, frequency: [f32; 2], center: [f32; 2], push: f64, clipped: bool, octaves: [f32; 36] },
     /// Seen through glass, with light from `angle` as the canvas is turned.
     /// `space` is the glass's layer's, and `shape` what it's the shape of,
     /// where that's no rectangle, with all of where that is as `Kind::Blur`
@@ -1853,8 +1859,6 @@ pub struct Plan {
     depths: Vec<Depth>,
     /// What stands for what Skia drew, by page of the atlas and where
     skia: Vec<(ImageData, usize, i32, i32)>,
-    /// Figma's noise octaves, for noise and grain
-    octaves: Vec<f32>,
     /// Where blurs are drawn from, of the view this draws part of, so a
     /// blur drawn for it is the same for each part, to draw once
     pub blur_view: Option<kurbo::Rect>,
@@ -3161,7 +3165,7 @@ impl<'a> Encoder<'a> {
         let opacity = opacity * self.fade;
         let mut image = None;
         let brush: Option<(peniko::Brush, Option<Affine>)> = match kind {
-            PaintType::Image => match self.image(paint, node.paint_size.unwrap_or([1.0, 1.0]), opacity) {
+            PaintType::Image => match self.image(paint, node.paint_size.unwrap_or([1.0, 1.0]), opacity, Some(*skia.bounds())) {
                 Picture::Drawn(brush, at, key, width) => {
                     image = Some((key, width));
                     Some((peniko::Brush::Image(brush), Some(at)))
@@ -3299,7 +3303,7 @@ impl<'a> Encoder<'a> {
         };
         let bounds = self.m.map_rect(skia.bounds()).0;
         let bounds = kurbo::Rect::new(bounds.left as f64, bounds.top as f64, bounds.right as f64, bounds.bottom as f64);
-        self.effects.push(Effect { kind: Kind::Image { key, width, brush }, bounds, transform, patch });
+        self.effects.push(Effect { kind: Kind::Image { key, width, brush }, bounds, transform, patch, square: usize::MAX });
         Some(at)
     }
 
@@ -3307,7 +3311,7 @@ impl<'a> Encoder<'a> {
     /// its texels that isn't clear solid, then sampled as the image is. False
     /// where Vello can't draw the image
     fn image_silhouette(&mut self, node: &Node, paint: &rt::Paint, skia: &Path, path: &BezPath, cast: Color4f) -> bool {
-        let (brush, key, width) = match self.image(paint, node.paint_size.unwrap_or([1.0, 1.0]), 1.0) {
+        let (brush, key, width) = match self.image(paint, node.paint_size.unwrap_or([1.0, 1.0]), 1.0, Some(*skia.bounds())) {
             Picture::Drawn(brush, at, key, width) => ((peniko::Brush::Image(brush), at), key, width),
             Picture::Nothing => return true,
             Picture::Skia => return false,
@@ -3498,7 +3502,7 @@ impl<'a> Encoder<'a> {
                 // Asked for as `image` asks, so a unit casting it before
                 // it's here is drawn again once it is
                 let Some(img) = self.images.get(&key) else {
-                    let _ = self.image(paint, size, 1.0);
+                    let _ = self.image(paint, size, 1.0, None);
                     return Some(false);
                 };
                 let (w, h) = (size[0].max(1e-3), size[1].max(1e-3));
@@ -3519,7 +3523,7 @@ impl<'a> Encoder<'a> {
 
     /// Image fill `paint` of a node `size` big, as `Drawer::image` draws it,
     /// with what it asked about the image
-    fn image(&mut self, paint: &rt::Paint, size: [f32; 2], opacity: f32) -> Picture {
+    fn image(&mut self, paint: &rt::Paint, size: [f32; 2], opacity: f32, shape: Option<Rect>) -> Picture {
         let _t = timer(9);
         let Some(key) = tree::image_key(paint) else { return Picture::Nothing };
         let (w, h) = (size[0].max(1e-3), size[1].max(1e-3));
@@ -3563,8 +3567,25 @@ impl<'a> Encoder<'a> {
         // Ligma's shaders take reflect for transparent outside the image,
         // and high quality for Figma's sampling
         let extend = if tile == skia_safe::TileMode::Repeat { Extend::Repeat } else { Extend::Reflect };
+        // Across an axis of its own it covers all of its shape on, past its
+        // edge is as at its edge, so the shape's edge there is smoothed once,
+        // as Figma's is, not again by the image's own
+        let covers = |axis: Point| {
+            let Some(shape) = shape.filter(|_| extend == Extend::Reflect) else { return false };
+            let (from, to) = (local.map_point((0.0, 0.0)), local.map_point(axis));
+            let near = 1e-3 * shape.width().max(shape.height()).max(1.0);
+            let spans = |a: f32, b: f32, low: f32, high: f32| a.min(b) <= low + near && a.max(b) >= high - near;
+            if (to.y - from.y).abs() <= near {
+                spans(from.x, to.x, shape.left, shape.right)
+            } else if (to.x - from.x).abs() <= near {
+                spans(from.y, to.y, shape.top, shape.bottom)
+            } else {
+                false
+            }
+        };
+        let (x_extend, y_extend) = (if covers(Point::new(1.0, 0.0)) { Extend::Pad } else { extend }, if covers(Point::new(0.0, 1.0)) { Extend::Pad } else { extend });
         self.pictures.push((key.clone(), level, img.image.unique_id() as u64));
-        let brush = ImageBrush { image: data, sampler: ImageSampler { x_extend: extend, y_extend: extend, quality: ImageQuality::High, alpha: opacity } };
+        let brush = ImageBrush { image: data, sampler: ImageSampler { x_extend, y_extend, quality: ImageQuality::High, alpha: opacity } };
         Picture::Drawn(brush, affine(&local), key, width)
     }
 
@@ -3785,7 +3806,9 @@ impl<'a> Encoder<'a> {
     /// doesn't have yet, and which the pixels its own edge is in need too
     fn replaced(&mut self, alpha: u32, color: u32, mut bounds: Rect, solid: bool) {
         let idle = !self.fresh && self.tree.idle(alpha, color, self.faint, &self.m);
-        let past = self.past_clamp(color, bounds);
+        // A lit box of glass is drawn where nothing's under it too, which it
+        // has no bounds of its own for, as its edge is lit there
+        let past = self.past_clamp(color, bounds) || self.tree.node(color).is_some_and(|node| tree::lit_over_nothing(node));
         let under = self.tree.info(color).bounds;
         if idle && !under.is_some_and(|under| past || bounds.intersect(under)) {
             return;
@@ -3850,7 +3873,7 @@ impl<'a> Encoder<'a> {
         let rect = kurbo::Rect::new(device.left as f64, device.top as f64, device.right as f64, device.bottom as f64);
         self.scene.fill(Fill::NonZero, Affine::IDENTITY, color(BLACK), None, &rect);
         let at = self.scene.encoding().draw_data.len() - 1;
-        self.effects.push(Effect { kind: Kind::Page { at }, bounds: rect, transform: usize::MAX, patch: usize::MAX });
+        self.effects.push(Effect { kind: Kind::Page { at }, bounds: rect, transform: usize::MAX, patch: usize::MAX, square: usize::MAX });
     }
 
     /// Where node `id` covers at all if it's `solid`, or where it's opaque,
@@ -3922,16 +3945,18 @@ impl<'a> Encoder<'a> {
             return self.progressive(node, child, bounds);
         }
         let sigma = draw::tent_sigma(node.radius.filter(|radius| radius.is_finite()).unwrap_or(0.0).max(0.0) as f64);
-        self.blur_of(child, sigma, clamp, bounds, Filter::Blur);
+        self.blur_of(Some(child), sigma, clamp, bounds, Filter::Blur);
     }
 
     /// What's under glass `node`, in its child, blurred and seen through it
     fn glass(&mut self, node: &Node, id: u32, bounds: Rect) {
-        let Some(child) = node.child else { return };
-        let (mut area, shape) = self.glass.take().map_or((bounds, None), |(area, shape)| (area, Some(shape)));
+        let child = node.child;
+        let (area, shape) = self.glass.take().map_or((bounds, None), |(area, shape)| (area, Some(shape)));
         let whole = shape.and_then(|shape| self.tree.info(shape).bounds).unwrap_or(area);
-        // Figma's is only where there's something under it
-        if !self.tree.info(child).reach.is_some_and(|under| area.intersect(under)) {
+        // Figma draws a shape of it only where something's under some of it,
+        // and then all of it, lit and bending what's under it into where
+        // nothing is, and a lit box wherever it is
+        if !tree::lit_over_nothing(node) && !child.and_then(|child| self.tree.info(child).reach).is_some_and(|under| Rect::intersects2(&area, &under)) {
             return;
         }
         let m = self.m;
@@ -3999,13 +4024,9 @@ impl<'a> Encoder<'a> {
         }
         let ext = node.ext();
         let space = tree::Drawer::effect_space(node);
-        let octaves = if node.op == Op::Noise { 36 } else { 18 };
-        // Without them, or where the effect's space is flat, what's in it
-        // as it is, as Skia draws it
-        if self.tree.octaves.len() < octaves || space.invert().is_none() {
-            if self.tree.octaves.len() < octaves {
-                self.counts.approximate += 1;
-            }
+        // Where the effect's space is flat, what's in it as it is, as Skia
+        // draws it
+        if space.invert().is_none() {
             if self.push(BlendMode::default(), 1.0, bounds) {
                 self.draw(child);
                 self.pop();
@@ -4016,6 +4037,7 @@ impl<'a> Encoder<'a> {
         let frequency = [1.0 / size[0].max(1e-3), 1.0 / size[1].max(1e-3)];
         let center = ext.center_point.unwrap_or([0.0, 0.0]);
         let in_space = affine(&Matrix::concat(&m, &space));
+        let octaves = self.tree.octaves_of(ext.seed.unwrap_or(0) as i32);
         let filter = if node.op == Op::Noise {
             let color = ext.noise_color.unwrap_or(rt::Color { r: 0.0, g: 0.0, b: 0.0, a: 0.25 });
             let secondary = ext.secondary_noise_color.unwrap_or(rt::Color { r: 1.0, g: 1.0, b: 1.0, a: 0.25 });
@@ -4032,10 +4054,11 @@ impl<'a> Encoder<'a> {
                 density: ext.density.unwrap_or(0.5).clamp(0.0, 1.0),
                 color: [color.r, color.g, color.b, color.a],
                 secondary: [secondary.r, secondary.g, secondary.b, secondary.a],
+                octaves,
             }
         } else {
             let push = node.radius.filter(|radius| radius.is_finite()).unwrap_or(0.0);
-            Filter::Grain { space: in_space, frequency, center, push: push as f64, clipped: ext.clip_to_shape }
+            Filter::Grain { space: in_space, frequency, center, push: push as f64, clipped: ext.clip_to_shape, octaves }
         };
         let Some(reach) = self.tree.info(child).bounds else { return };
         let krect = |rect: Rect| {
@@ -4060,12 +4083,13 @@ impl<'a> Encoder<'a> {
         let source = std::mem::replace(&mut self.scene, scene);
         let nested = std::mem::replace(&mut self.effects, effects);
         let shown = krect(bounds);
-        let Some((transform, patch)) = self.stand_in(shown) else { return };
+        let Some((transform, patch, square)) = self.stand_in(shown) else { return };
         self.effects.push(Effect {
             kind: Kind::Blur { source, effects: nested, reach: krect(reach), sigma: (0.0, 0.0), clamp: None, turn: Affine::IDENTITY, area: shown, filter, hash: None, on_page: false },
             bounds: shown,
             transform,
             patch,
+            square,
         });
     }
 
@@ -4106,7 +4130,7 @@ impl<'a> Encoder<'a> {
                 continue;
             }
             self.on_page = on_page;
-            self.blur_of(child, draw::tent_sigma(radius as f64), Self::clamp_of(node), bounds, Filter::Blur);
+            self.blur_of(Some(child), draw::tent_sigma(radius as f64), Self::clamp_of(node), bounds, Filter::Blur);
             if self.push(BlendMode::new(Mix::Normal, Compose::DestIn), 1.0, bounds) {
                 let ramp = peniko::Gradient::new_linear(p0, p1).with_extend(Extend::Pad).with_stops(stops.as_slice());
                 self.fill(Fill::NonZero, affine(&self.m), &peniko::Brush::Gradient(ramp), None, &rect);
@@ -4120,7 +4144,7 @@ impl<'a> Encoder<'a> {
     /// `child` blurred by `sigma`, in the current space, clamped to `clamp`
     /// if it is, a box in a space of its own, then seen through glass if
     /// that's the `filter`
-    fn blur_of(&mut self, child: u32, sigma: f32, clamp: Option<(Rect, Matrix)>, bounds: Rect, filter: Filter) {
+    fn blur_of(&mut self, child: Option<u32>, sigma: f32, clamp: Option<(Rect, Matrix)>, bounds: Rect, filter: Filter) {
         let glass = matches!(filter, Filter::Glass { .. });
         // A background blur shows none of what it's over as it is, so where
         // what it blurs is see-through, it's the page. That's put under it
@@ -4129,9 +4153,10 @@ impl<'a> Encoder<'a> {
         let on_page = std::mem::take(&mut self.on_page) && !glass;
         let m = self.m;
         if sigma <= 0.0 && !glass && !on_page {
-            return self.draw(child);
+            return child.into_iter().for_each(|child| self.draw(child));
         }
-        let Some(reach) = self.tree.info(child).bounds else { return };
+        // Glass lights its edge over nothing too
+        let Some(reach) = child.and_then(|child| self.tree.info(child).bounds).or(glass.then(Rect::new_empty)) else { return };
         // Square to what it's clamped to
         let (turn, sx, sy, _) = blur_frame(&clamp.map_or(m, |(_, space)| Matrix::concat(&m, &space)));
         let in_frame = Matrix::concat(&to_matrix(turn.inverse()), &m);
@@ -4158,7 +4183,9 @@ impl<'a> Encoder<'a> {
         // once it's blurred, and what's in a layer's blur is alone
         let alone = !glass && !on_page;
         let was = (std::mem::replace(&mut self.fresh, alone), std::mem::replace(&mut self.layered, alone));
-        self.draw(child);
+        if let Some(child) = child {
+            self.draw(child);
+        }
         (self.fresh, self.layered) = was;
         self.soft = soft;
         self.view = view;
@@ -4166,7 +4193,7 @@ impl<'a> Encoder<'a> {
         let source = std::mem::replace(&mut self.scene, scene);
         let nested = std::mem::replace(&mut self.effects, effects);
         let shown = mapped(&m, bounds);
-        let Some((transform, patch)) = self.stand_in(shown) else { return };
+        let Some((transform, patch, square)) = self.stand_in(shown) else { return };
         self.effects.push(Effect {
             kind: Kind::Blur {
                 source,
@@ -4183,22 +4210,32 @@ impl<'a> Encoder<'a> {
             bounds: shown,
             transform,
             patch,
+            square,
         });
     }
 
     /// An image that stands in for an effect over `rect`, in the scene's
     /// space, which views put in place: its transform and patch in the
-    /// scene's encoding
-    fn stand_in(&mut self, rect: kurbo::Rect) -> Option<(usize, usize)> {
+    /// scene's encoding, and the transform of the square it's drawn in,
+    /// `usize::MAX` if that's shared
+    fn stand_in(&mut self, rect: kurbo::Rect) -> Option<(usize, usize, usize)> {
         let brush = ImageBrush { image: nothing(), sampler: ImageSampler { x_extend: Extend::Reflect, y_extend: Extend::Reflect, quality: ImageQuality::Low, alpha: 1.0 } };
+        // A square of its own, which a view makes whole pixels of
+        let square = Affine::new([rect.width(), 0.0, 0.0, rect.height(), rect.x0, rect.y0]);
+        let before = self.scene.encoding().transforms.len();
+        if self.soft.is_none() {
+            self.scene.encoding_mut().flags |= Encoding::FORCE_NEXT_TRANSFORM;
+        }
         // Its own transform, which a view sets, unlike any other
-        self.fill_shape(Fill::NonZero, Affine::IDENTITY, &brush, Some(Affine::scale(0.123456789)), &rect);
+        self.fill_shape(Fill::NonZero, square, &brush, Some(Affine::scale(0.123456789)), &kurbo::Rect::new(0.0, 0.0, 1.0, 1.0));
         let encoding = self.scene.encoding();
         if !matches!(encoding.resources.patches.last(), Some(Patch::Image { .. })) {
             self.fail("effect's image");
             return None;
         }
-        Some((encoding.transforms.len() - 1, encoding.resources.patches.len() - 1))
+        let n = encoding.transforms.len();
+        let own = n >= before + 2 && encoding.transforms[n - 2] == Transform::from_kurbo(&square) && square != Affine::IDENTITY;
+        Some((n - 1, encoding.resources.patches.len() - 1, if own { n - 2 } else { usize::MAX }))
     }
 
     /// What Skia draws with `draw`, over `bounds` in the current space,
@@ -4214,10 +4251,10 @@ impl<'a> Encoder<'a> {
         // drawn there is transparent
         let pixel = 2.0;
         let rect = kurbo::Rect::new((device.left - pixel) as f64, (device.top - pixel) as f64, (device.right + pixel) as f64, (device.bottom + pixel) as f64);
-        let Some((transform, patch)) = self.stand_in(rect) else { return };
+        let Some((transform, patch, square)) = self.stand_in(rect) else { return };
         static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.effects.push(Effect { kind: Kind::Skia { name: kind, id, m: self.m, cast: self.cast, draw }, bounds: rect, transform, patch });
+        self.effects.push(Effect { kind: Kind::Skia { name: kind, id, m: self.m, cast: self.cast, draw }, bounds: rect, transform, patch, square });
     }
 
     /// Puts `effects`, of a scene with `encoding` that `t` places over
@@ -4226,6 +4263,20 @@ impl<'a> Encoder<'a> {
         let c = t.as_coeffs();
         let scale = c[0].hypot(c[1]);
         for effect in effects {
+            // What its image covers part of a pixel of it has as see-through
+            // as that already, so it's drawn over whole pixels, or that's
+            // taken twice, as where its bounds are a shape's own edge
+            if effect.square < encoding.transforms.len() {
+                let b = effect.bounds;
+                let square = |r: kurbo::Rect| Affine::new([r.width(), 0.0, 0.0, r.height(), r.x0, r.y0]);
+                let shown = t.transform_rect_bbox(b);
+                let whole = kurbo::Rect::new(shown.x0.floor(), shown.y0.floor(), shown.x1.ceil(), shown.y1.ceil());
+                let placed = match t.determinant() != 0.0 && c[1] == 0.0 && c[2] == 0.0 && b.area() > 0.0 {
+                    true => t.inverse() * square(whole),
+                    false => square(b),
+                };
+                encoding.transforms[effect.square] = Transform::from_kurbo(&placed);
+            }
             match &mut effect.kind {
                 Kind::Blur { source, effects, reach, sigma, clamp, turn, area, filter, hash, on_page } => {
                     let sigma = (sigma.0 * scale, sigma.1 * scale);
@@ -4247,11 +4298,15 @@ impl<'a> Encoder<'a> {
                         Some(kurbo::Rect::new(shown.x0.clamp(boxed.x0, boxed.x1), shown.y0.clamp(boxed.y0, boxed.y1), shown.x1.clamp(boxed.x0, boxed.x1), shown.y1.clamp(boxed.y0, boxed.y1)))
                     };
                     let reached = tf.transform_rect_bbox(*reach).inflate(margin, margin);
+                    // Glass is drawn all over, as it lights its edge where
+                    // nothing's under it too
+                    let all_over = matches!(filter, Filter::Glass { .. });
                     let shows = |view: kurbo::Rect| {
                         let shown = tf.transform_rect_bbox(*area).intersect(view);
                         match nearest(shown) {
                             Some(near) if near.overlaps(reached) => shown,
                             Some(_) => kurbo::Rect::ZERO,
+                            None if all_over => shown,
                             None => shown.intersect(reached),
                         }
                     };
@@ -4367,13 +4422,13 @@ impl<'a> Encoder<'a> {
                     };
                     let done = match filter {
                         Filter::Blur => SlotEffect::Blur { page: plan.page.filter(|_| *on_page).map_or([0.0; 4], |page| *page.as_array()) },
-                        Filter::Noise { space, frequency, center, kind, density, color, secondary } => {
-                            SlotEffect::Noise { to_effect: from_slot(space), frequency: *frequency, center: *center, kind: *kind, density: *density, color: *color, secondary: *secondary }
+                        Filter::Noise { space, frequency, center, kind, density, color, secondary, octaves } => {
+                            SlotEffect::Noise { to_effect: from_slot(space), frequency: *frequency, center: *center, kind: *kind, density: *density, color: *color, secondary: *secondary, octaves: *octaves }
                         }
-                        Filter::Grain { space, frequency, center, push, clipped } => {
+                        Filter::Grain { space, frequency, center, push, clipped, octaves } => {
                             let l = (to_slot * *space).as_coeffs();
                             let push = [l[0] * *push, l[1] * *push, l[2] * *push, l[3] * *push].map(|v| v as f32);
-                            SlotEffect::Grain { to_effect: from_slot(space), frequency: *frequency, center: *center, push, clipped: *clipped }
+                            SlotEffect::Grain { to_effect: from_slot(space), frequency: *frequency, center: *center, push, clipped: *clipped, octaves: *octaves }
                         }
                         Filter::Glass { space, look, angle, .. } => {
                             let mut to_layer = from_slot(space);
@@ -4387,7 +4442,7 @@ impl<'a> Encoder<'a> {
                             // Glass shows none of what it's over as it is, so where
                             // what's bent into it is see-through, it's the page
                             let page = plan.page.map_or([0.0; 4], |page| *page.as_array());
-                            SlotEffect::Glass(Glass { to_layer, to_slot: [c[0], c[1], c[2], c[3]].map(|v| v as f32), page, shape, look: GlassLook { light: [cos as f32, sin as f32], ..look.clone() } })
+                            SlotEffect::Glass(Glass { to_layer, to_slot: [c[0], c[1], c[2], c[3]].map(|v| v as f32), page, shape, look: GlassLook { light: [cos as f32, sin as f32], ..look.clone() }, nested: depth > 0 })
                         }
                     };
                     let drawn_before = self.drawn.len();
@@ -4429,9 +4484,6 @@ impl<'a> Encoder<'a> {
                         let clamp = in_slot.transform_rect_bbox(clamp);
                         [(clamp.x0 - x as f64) as f32, (clamp.y0 - y as f64) as f32, (clamp.x1 - x as f64) as f32, (clamp.y1 - y as f64) as f32]
                     });
-                    if !blurs && plan.octaves.is_empty() {
-                        plan.octaves = self.tree.octaves.clone();
-                    }
                     let job = Job { slot: [x, y, width, height], reach: ((REACH * sigma.0) as f32, (REACH * sigma.1) as f32), clamp, effect: done };
                     let back = *turn * tf.inverse() * Affine::translate((left, top)) * Affine::scale(shrink as f64);
                     Plan::patch(encoding, effect, image.clone(), back);

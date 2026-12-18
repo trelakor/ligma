@@ -48,7 +48,9 @@ struct Config {
     view_e: f32,
     view_f: f32,
     ablate: u32,
-    pad: u32,
+    // Ligma: whether the target's written premultiplied, as it's drawn,
+    // so light added over nothing is kept
+    premultiplied: u32,
 }
 
 // Geometry of tiles and bins

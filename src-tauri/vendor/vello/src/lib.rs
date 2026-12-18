@@ -411,6 +411,10 @@ pub struct RenderParams {
     /// Ligma: the scene kept as `retain` drawn again where `view` puts it,
     /// the scene passed being left alone
     pub reuse: bool,
+    /// Ligma: the target written premultiplied, as it's drawn, rather than
+    /// with its colors apart from how much of it there is, so light added
+    /// over nothing is kept
+    pub premultiplied: bool,
 }
 
 #[cfg(feature = "wgpu")]

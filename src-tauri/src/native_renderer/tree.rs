@@ -734,6 +734,9 @@ pub struct Tree {
     patterns: Mutex<HashMap<(u32, u64, i32), (Picture, Vec<String>)>>,
     /// Figma's noise octaves, see `scene::Begin`
     pub octaves: Vec<f32>,
+    /// Those of each other seed noise and grain have, as the page worked
+    /// them out, see `octaves_of`
+    pub seeded: HashMap<i32, Vec<f32>>,
     /// Nodes changes lately sent again over some sent before, the way to
     /// what changed, which are split into units of their own children, so
     /// what's beside what changes is drawn apart from it, see `hot_after`,
@@ -797,6 +800,7 @@ impl Tree {
             paths: Mutex::default(),
             patterns: Mutex::default(),
             octaves: Vec::new(),
+            seeded: HashMap::new(),
             hot: IdMap::default(),
             hot_places: Mutex::default(),
             last_units: Mutex::default(),
@@ -808,7 +812,6 @@ impl Tree {
 
     /// The layers in `area` of the canvas, as Figma sent them, to see why
     /// something's drawn as it is
-    #[cfg(test)]
     pub fn described(&self, area: Rect) -> String {
         fn paints(out: &mut String, name: &str, geometries: &[rt::Geometry]) {
             for geometry in geometries {
@@ -821,7 +824,8 @@ impl Tree {
             let Some(node) = tree.node(id) else { return };
             let info = tree.info(id);
             let bounds = info.bounds.map(|bounds| at.map_rect(bounds).0);
-            if depth > 60 || !bounds.is_some_and(|bounds| Rect::intersects2(&bounds, area)) {
+            // What a mask's of is shown wherever it is, as glass has no bounds
+            if depth > 60 || !(name == "color: " || bounds.is_some_and(|bounds| Rect::intersects2(&bounds, area))) {
                 return;
             }
             *out += &format!("{:depth$}{name}{id} {:?}", "", node.op);
@@ -830,7 +834,21 @@ impl Tree {
             }
             if node.op == Op::Glass {
                 let ext = node.ext();
-                *out += &format!(" {:?} from {:?} of {:?}, bends {:?} by {:?}, bevel {:?}, splay {:?}", ext.glass_rect_corner_info, ext.rect_center_point, ext.fill_index, ext.refraction_distance, ext.refraction_intensity, ext.bevel_size, ext.splay);
+                *out += &format!(
+                    " {:?} from {:?} of {:?}, bends {:?} by {:?}, bevel {:?}, splay {:?}, lit {:?} at {:?}, splits {:?}, frosted {:?}, tinted {:?}",
+                    ext.glass_rect_corner_info,
+                    ext.rect_center_point,
+                    ext.fill_index,
+                    ext.refraction_distance,
+                    ext.refraction_intensity,
+                    ext.bevel_size,
+                    ext.splay,
+                    ext.light_intensity,
+                    ext.light_angle,
+                    ext.chromatic_aberration,
+                    ext.blur_radius,
+                    ext.tint_color
+                );
             }
             if node.op == Op::Blur {
                 let ext = node.ext();
@@ -838,7 +856,7 @@ impl Tree {
             }
             if matches!(node.op, Op::Grain | Op::Noise) {
                 let ext = node.ext();
-                *out += &format!(" space {:?} noise size {:?} center {:?} clipped {}", ext.node_to_canvas_space_transform, ext.noise_size, ext.center_point, ext.clip_to_shape);
+                *out += &format!(" space {:?} noise size {:?} center {:?} clipped {} seed {:?} {:?} density {:?}", ext.node_to_canvas_space_transform, ext.noise_size, ext.center_point, ext.clip_to_shape, ext.seed, ext.noise_type, ext.density);
             }
             paints(out, "fill", node.geometry.as_slice());
             paints(out, "fills", &node.fill_geometries);
@@ -846,8 +864,9 @@ impl Tree {
             if let Some(glyphs) = &node.ext().painted_glyph_geometry {
                 paints(out, "glyphs", &[rt::Geometry { paints: glyphs.paints.clone(), ..Default::default() }]);
             }
-            if let Some(b) = bounds {
-                *out += &format!(" at {:.2},{:.2} to {:.2},{:.2}{}{}\n", b.left, b.top, b.right, b.bottom, if info.blends { " blends" } else { "" }, if info.on_page { " on page" } else { "" });
+            match bounds {
+                Some(b) => *out += &format!(" at {:.2},{:.2} to {:.2},{:.2}{}{}\n", b.left, b.top, b.right, b.bottom, if info.blends { " blends" } else { "" }, if info.on_page { " on page" } else { "" }),
+                None => *out += "\n",
             }
             let within = if node.op == Op::StaticTransformBinding { Matrix::concat(&at, &rt::to_matrix(&node.transform.unwrap_or(rt::IDENTITY))) } else { at };
             for child in node.refs() {
@@ -864,6 +883,32 @@ impl Tree {
 
     /// Applies a frame. On an error the scene is as it was, and Figma has to
     /// send it whole again
+    /// Figma's noise octaves for noise and grain of `seed`, as its GPU
+    /// hashes them, or as they likely are till the page's worked them out
+    pub fn octaves_of(&self, seed: i32) -> [f32; 36] {
+        let known = if seed == 0 { Some(&self.octaves) } else { self.seeded.get(&seed) };
+        match known.filter(|octaves| octaves.len() >= 36) {
+            Some(octaves) => std::array::from_fn(|i| octaves[i]),
+            None => super::scene::noise_octaves(seed),
+        }
+    }
+
+    /// The seeds of noise and grain in `nodes` the page hasn't worked out
+    /// octaves for
+    pub fn unseeded(&self, nodes: &[u32]) -> Vec<i32> {
+        let mut seeds: Vec<i32> = nodes
+            .iter()
+            .filter_map(|id| self.forest.get(*id))
+            .filter(|node| matches!(node.op, Op::Noise | Op::Grain))
+            .filter_map(|node| node.ext().seed)
+            .map(|seed| seed as i32)
+            .filter(|seed| *seed != 0 && !self.seeded.contains_key(seed))
+            .collect();
+        seeds.sort_unstable();
+        seeds.dedup();
+        seeds
+    }
+
     pub fn apply(&mut self, frame: &Frame) -> Result<rt::Applied, String> {
         let header = &frame.header;
         if header.mode != 0 && self.roots.is_empty() {
@@ -1402,6 +1447,15 @@ impl Tree {
             }
         }
         info.reach = match node.op {
+            // A lit box of glass lights its edge where nothing's under it too,
+            // and all of a shape's drawn where something's under some of it
+            Op::Mask if node.mask_op == Some(MaskOpType::Glass) => {
+                let under = intersect(info.bounds, of(node.color_node).and_then(|color| color.reach));
+                match node.color_node.and_then(|color| self.forest.get(color)).is_some_and(|color| lit_over_nothing(color)) || under.is_some() {
+                    true => info.bounds,
+                    false => under,
+                }
+            }
             Op::Mask if matches!(node.mask_op, Some(MaskOpType::Glass | MaskOpType::BackgroundBlur)) => intersect(info.bounds, of(node.color_node).and_then(|color| color.reach)),
             // As nearly all are, with no blur in them
             op if op != Op::Blur && below.iter().all(|info| info.reach == info.bounds) => info.bounds,
@@ -1788,10 +1842,12 @@ impl Tree {
     /// Whether what `color` shows takes nothing out of what's been drawn
     /// where there's nothing under it: a background blur doesn't, and glass
     /// that's an upright box straight on the page, as Figma draws that
-    /// without a layer. `m` is how it's drawn
+    /// without a layer, unless it's lit, as its edge is lit over nothing too.
+    /// `m` is how it's drawn
     pub(super) fn idle(&self, alpha: u32, color: u32, faint: bool, m: &Matrix) -> bool {
         let Some(node) = self.forest.get(color).filter(|node| node.op == Op::Glass) else { return true };
         !faint
+            && !glass_lit(node)
             && !glass_shaped(node)
             && self.clip_of(alpha, false).is_some_and(|(fill, at)| self.boxed(fill, &Matrix::concat(m, &at)))
     }
@@ -1988,6 +2044,18 @@ fn finite(value: Option<f32>) -> f32 {
 
 pub(super) fn pass_through(mode: Option<rt::BlendMode>) -> bool {
     matches!(mode, None | Some(rt::BlendMode::None) | Some(rt::BlendMode::PassThrough))
+}
+
+/// Whether glass `node` lights its edge
+pub(super) fn glass_lit(node: &Node) -> bool {
+    node.ext().light_intensity.is_some_and(|light| light.is_finite() && light > 0.0)
+}
+
+/// Whether glass `node` lights its edge where nothing's under any of it, as
+/// Figma draws a box of it, straight over what it's on, where it draws a
+/// shape only where something's under some of it
+pub(super) fn lit_over_nothing(node: &Node) -> bool {
+    node.op == Op::Glass && glass_lit(node) && !glass_shaped(node)
 }
 
 /// Whether glass `node` is of a shape of its own, not a box
@@ -3102,10 +3170,7 @@ impl<'a> Drawer<'a> {
         let (Some(noise), Some(over)) = (&self.kit.noise, &self.kit.noise_over) else {
             return;
         };
-        if self.tree.octaves.len() < 36 {
-            self.approximate("noise");
-            return;
-        }
+        let octaves = self.tree.octaves_of(ext.seed.unwrap_or(0) as i32);
         let color = ext.noise_color.unwrap_or(rt::Color { r: 0.0, g: 0.0, b: 0.0, a: 0.25 });
         let secondary = ext.secondary_noise_color.unwrap_or(rt::Color { r: 1.0, g: 1.0, b: 1.0, a: 0.25 });
         let size = ext.noise_size.unwrap_or([1.0, 1.0]);
@@ -3132,7 +3197,7 @@ impl<'a> Drawer<'a> {
             secondary.a,
         ];
         let mut uniforms = Vec::with_capacity((values.len() + 36) * 4);
-        for value in values.into_iter().chain(self.tree.octaves.iter().take(36).copied()) {
+        for value in values.into_iter().chain(octaves) {
             uniforms.extend_from_slice(&value.to_le_bytes());
         }
         let Some(shader) = noise.make_shader(Data::new_copy(&uniforms), &[], None) else {
@@ -3156,10 +3221,7 @@ impl<'a> Drawer<'a> {
     fn grain(&mut self, node: &Node) -> Option<skia_safe::ImageFilter> {
         let ext = node.ext();
         let texture = self.kit.texture.as_ref()?;
-        if self.tree.octaves.len() < 18 {
-            self.approximate("texture");
-            return None;
-        }
+        let octaves = self.tree.octaves_of(ext.seed.unwrap_or(0) as i32);
         let size = ext.noise_size.unwrap_or([1.0, 1.0]);
         let center = ext.center_point.unwrap_or([0.0, 0.0]);
         let space = Self::effect_space(node);
@@ -3168,7 +3230,7 @@ impl<'a> Drawer<'a> {
         let [right, down] = [(1.0, 0.0), (0.0, 1.0)].map(|way| space.map_vector(way) * scale.max(1e-6).recip());
         let values = [1.0 / size[0].max(1e-3), 1.0 / size[1].max(1e-3), center[0], center[1], right.x, right.y, down.x, down.y];
         let mut uniforms = Vec::with_capacity((values.len() + 18) * 4);
-        for value in values.into_iter().chain(self.tree.octaves.iter().take(18).copied()) {
+        for value in values.into_iter().chain(octaves.into_iter().take(18)) {
             uniforms.extend_from_slice(&value.to_le_bytes());
         }
         let shader = texture.make_shader(Data::new_copy(&uniforms), &[], Some(&space))?;

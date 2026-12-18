@@ -44,36 +44,48 @@ def ours(asked):
     done = subprocess.run([TESTS, "native_renderer::render::visual::figma::draws", "--exact", "--ignored", "--nocapture", "--test-threads=1"], env={**os.environ, "LIGMA_VISUAL_DRAW": path}, capture_output=True, text=True, creationflags=subprocess.BELOW_NORMAL_PRIORITY_CLASS)
     if done.returncode: raise SystemExit(done.stdout[-3000:] + done.stderr[-3000:])
 
+# With Ligma's renderer on, what Figma sends it of each, and with it off, run
+# again the same, how Figma draws them: with Ligma's on, Figma draws with its
+# threaded renderer, which Ligma turns on to be sent the scene, and that
+# draws some things unlike the one Figma draws with otherwise. True once
+# both are there
 def record(drawings):
     import capture
-    shutil.rmtree(OUT, ignore_errors=True)
-    os.makedirs(os.path.join(OUT, "schemas"))
     tab = capture.Tab()
-    shutil.copy(os.path.join(capture.DATA, "schemas", tab.schema + ".bkiwi"), os.path.join(OUT, "schemas"))
+    on = tab.p.eval("return !!window.__ligmaHook")
+    if on:
+        shutil.rmtree(OUT, ignore_errors=True)
+        os.makedirs(os.path.join(OUT, "schemas"))
+        shutil.copy(os.path.join(capture.DATA, "schemas", tab.schema + ".bkiwi"), os.path.join(OUT, "schemas"))
+    elif not all(os.path.exists(os.path.join(OUT, name, "scene.zip")) for name, _ in drawings):
+        tab.done()
+        raise SystemExit("record them with Ligma's renderer on first, then the same with it off (restart.ps1 -NoBuild -Figma)")
+    path = os.path.join(OUT, "looks.json")
     looks = {}
     try:
         for name, code in drawings:
             told = tab.p.eval(capture.js("lib.js", "scenes.js", "random.js") + code)
             folder = os.path.join(OUT, name)
-            os.makedirs(folder)
             time.sleep(1)
-            tab.look(*VIEWS["x1"])
-            frame = tab.whole()[0]
-            while len((again := tab.whole()[0]).forest) != len(frame.forest): frame = again
-            view = VIEWS["x1"]
-            capture.save(os.path.join(folder, "scene.zip"), [frame.body(1, capture.crop(frame, *view[:2], *view[3:]))], {"schema": tab.schema}, tab.p.eval(capture.IMAGES))
-            tab.p.eval("window.__ligmaHook?.replace(false); return 1")
-            try:
-                for key, view in VIEWS.items():
-                    picture, look = capture.drawn(tab, *view)
-                    cv2.imwrite(os.path.join(folder, f"{key} figma.png"), picture)
-                    looks[f"{name}/{key}"] = look
-            finally:
-                tab.p.eval("window.__ligmaHook?.replace(true); return 1")
-            with open(os.path.join(folder, "cells.json"), "w") as f: json.dump(told, f, indent=1)
+            if on:
+                os.makedirs(folder)
+                tab.look(*VIEWS["x1"])
+                frame = tab.whole()[0]
+                while len((again := tab.whole()[0]).forest) != len(frame.forest): frame = again
+                view = VIEWS["x1"]
+                capture.save(os.path.join(folder, "scene.zip"), [frame.body(1, capture.crop(frame, *view[:2], *view[3:]))], {"schema": tab.schema}, tab.p.eval(capture.IMAGES))
+                with open(os.path.join(folder, "cells.json"), "w") as f: json.dump(told, f, indent=1)
+                continue
+            for key, view in VIEWS.items():
+                picture, look = capture.drawn(tab, *view)
+                cv2.imwrite(os.path.join(folder, f"{key} figma.png"), picture)
+                looks[f"{name}/{key}"] = look
     finally:
         tab.done()
-        with open(os.path.join(OUT, "looks.json"), "w") as f: json.dump(looks, f, indent=1)
+        if not on:
+            with open(path, "w") as f: json.dump(looks, f, indent=1)
+    if on: print("now the same with Ligma's renderer off (restart.ps1 -NoBuild -Figma), for how Figma draws them")
+    return not on
 
 def compare():
     looks = json.load(open(os.path.join(OUT, "looks.json")))
@@ -130,12 +142,12 @@ if __name__ == "__main__":
     if what != "again" and not os.environ.get("LIGMA_FILE"): raise SystemExit("set LIGMA_FILE to the key of the file to draw in, as this edits it")
     if what == "random":
         first, count = int(args[0]), int(args[1])
-        record([(f"{seed}-{on}", f"await start(); return await invent({seed}, {json.dumps(on)})") for seed in range(first, first + count) for on in [args[2] if len(args) > 2 else PAGES[seed % len(PAGES)]]])
+        recorded = record([(f"{seed}-{on}", f"await start(); return await invent({seed}, {json.dumps(on)})") for seed in range(first, first + count) for on in [args[2] if len(args) > 2 else PAGES[seed % len(PAGES)]]])
     elif what == "cells":
         with open(args[0], encoding="utf-8") as f: made = f.read()
         page = json.dumps(args[1] if len(args) > 1 else "light")
-        record([("cells", f"await start(); figma.currentPage.backgrounds = PAGES[{page}]; {{ {made} }} if (errors.length) throw new Error(errors.join('; ')); return [...new Set(figma.currentPage.children.map((n) => n.name))]")])
+        recorded = record([("cells", f"await start(); figma.currentPage.backgrounds = PAGES[{page}]; {{ {made} }} if (errors.length) throw new Error(errors.join('; ')); return [...new Set(figma.currentPage.children.map((n) => n.name))]")])
     elif what == "scenes":
         import capture
-        record([(name, f"await start(); await SCENES[{json.dumps(name)}](); figma.currentPage.backgrounds = PAGES[{json.dumps(args[0])}]; return [...new Set(figma.currentPage.children.map((n) => n.name))]") for name in args[1:] or capture.VIEWS])
-    compare()
+        recorded = record([(name, f"await start(); await SCENES[{json.dumps(name)}](); figma.currentPage.backgrounds = PAGES[{json.dumps(args[0])}]; return [...new Set(figma.currentPage.children.map((n) => n.name))]") for name in args[1:] or [name for name in capture.VIEWS if name not in capture.SEEDED]])
+    if what == "again" or recorded: compare()

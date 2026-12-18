@@ -1,6 +1,29 @@
 // The scenes the visual tests draw, each made from scratch on a page of its
 // own by capture.py. Add to them freely, but changing one that's there
 // changes its approved images too
+// Glass like that of a design: a box and text of it, lit, frosted and
+// spreading colors, over the page alone and partly over a glow
+const litGlass = async (backgrounds) => {
+  figma.currentPage.backgrounds = backgrounds;
+  const glass = (more = {}) => ({ type: "GLASS", visible: true, lightIntensity: 1, lightAngle: 74, refraction: 0.5, depth: 30, dispersion: 1, radius: 8, splay: 1, ...more });
+  const clear = solid(1, 1, 1, 0.1);
+  const glow = (p, x, y) => oval(p, x, y, 70, 70, solid(1, 0.1, 0.6), { effects: [blur(14)] });
+  const box = (more, inset = 20) => (x, y, p) => rect(p, x + inset, y + inset, 140 - 2 * inset, 120 - 2 * inset, clear, { cornerRadius: 24, effects: [glass(more)] });
+  const word = (more) => (x, y, p) => text(p, x + 4, y + 22, "Aa", 64, { style: "Black", fills: clear, effects: [glass(more)] });
+  await cells({
+    box: box(),
+    "box over a glow": (x, y, p) => { glow(p, x + 50, y + 60); box()(x, y, p); },
+    text: word(),
+    "text over a glow": (x, y, p) => { glow(p, x + 20, y + 40); word()(x, y, p); },
+    "box, sharp": box({ radius: 0, dispersion: 0, splay: 0, lightAngle: 217, depth: 14 }),
+    "box, unlit": box({ lightIntensity: 0 }),
+    "box, dim": box({ lightIntensity: 0.3 }),
+    circle: (x, y, p) => oval(p, x + 20, y + 10, 100, 100, clear, { effects: [glass()] }),
+    "no fill": (x, y, p) => rect(p, x + 20, y + 20, 100, 80, [], { cornerRadius: 24, effects: [glass()] }),
+    "text, unlit": word({ lightIntensity: 0 }),
+  });
+};
+
 const SCENES = {
   async fills() {
     await cells({
@@ -408,6 +431,36 @@ const SCENES = {
 
   // Glass and blurs with the page under them and nothing else, where some
   // leave the shadow of what they're on and some take it out
+  // Glass lit over nothing but the page and over something, as on a dark
+  // page and one with its background hidden, where Figma adds the light to
+  // the checkerboard
+  glass_dark: () => litGlass(solid(0.11, 0.11, 0.12)),
+  glass_checker: () => litGlass(solid(1, 1, 1, 1, { visible: false })),
+
+  // Noise and texture made in Figma's own effects panel, which gives each a
+  // seed of its own, where plugins can't. capture.py makes them on a page of
+  // their own, and they're copied, which keeps the seed, and made bigger
+  // with what's under them, which keeps it too
+  async seeded() {
+    const from = figma.root.children.find((page) => page.name === "__seeds");
+    if (!from) throw new Error("there's no __seeds page, capture.py makes it");
+    await from.loadAsync();
+    const copy = (name, scale, fills, inset = 0) => (x, y, p) => {
+      const n = from.children.find((n) => n.name === name).clone();
+      p.appendChild(n);
+      n.rescale(scale);
+      n.resize(140 - 2 * inset, 120 - 2 * inset);
+      Object.assign(n, { x: x + inset, y: y + inset, fills });
+    };
+    await cells({
+      noise: copy("noise", 8, solid(0.9, 0.7, 0.4)),
+      "noise big": copy("other noise", 40, solid(0.95)),
+      "noise fine": copy("other noise", 2, solid(0.4, 0.6, 0.9)),
+      texture: copy("texture", 2, gradient("LINEAR", RAINBOW), 10),
+      "texture coarse": copy("texture", 6, solid(0.3, 0.5, 0.8), 10),
+    });
+  },
+
   async glass_alone() {
     figma.currentPage.backgrounds = solid(0.95, 0.75, 0.55);
     const glass = { type: "GLASS", visible: true, lightIntensity: 0.8, lightAngle: 217, refraction: 0.6, depth: 20, dispersion: 0, radius: 4, splay: 0 };

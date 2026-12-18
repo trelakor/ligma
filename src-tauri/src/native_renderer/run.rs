@@ -192,6 +192,8 @@ fn start_pushing(webview: &Webview) -> bool {
                     use_schema(&body);
                 } else if key == "sample" {
                     frames().sample(&tab, body);
+                } else if key == "octaves" {
+                    frames().seeded.lock().unwrap().push(body);
                 } else if key.starts_with('f') {
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| super::render::trace(|| "frames come over HTTP, not shared memory".into()));
@@ -225,6 +227,16 @@ struct Frames {
     arrived: Condvar,
     /// The pixels a tab's eyedropper last asked for
     sample: Mutex<Option<(String, Vec<u8>)>>,
+    /// Seeds of noise the renderer wants the tab to work out octaves for
+    seeds: Mutex<Vec<i32>>,
+    /// Octaves the tab worked out, by seed, as it sent them
+    seeded: Mutex<Vec<Vec<u8>>>,
+}
+
+/// Has the tab drawn work out the octaves of noise and grain of `seeds`, as
+/// its GPU hashes them, see `seeds` in page_hook.js
+pub(super) fn want_seeds(seeds: &[i32]) {
+    frames().seeds.lock().unwrap().extend_from_slice(seeds);
 }
 
 fn frames() -> &'static Frames {
@@ -396,6 +408,18 @@ fn take_frames(ctx: Arc<Ctx>) {
         let sample = frames().sample.lock().unwrap().take().filter(|(from, _)| Some(from) == drawn.as_ref());
         if let Some((_, body)) = sample {
             answer_sample(&ctx, &body);
+        }
+        let seeds = std::mem::take(&mut *frames().seeds.lock().unwrap());
+        if let Some(webview) = current(&ctx).filter(|_| !seeds.is_empty()) {
+            let _ = webview.eval(format!("window.__ligmaHook?.seeds?.({})", serde_json::to_string(&seeds).unwrap_or_default()));
+        }
+        for body in std::mem::take(&mut *frames().seeded.lock().unwrap()) {
+            match serde_json::from_slice::<HashMap<i32, Vec<f32>>>(&body) {
+                Ok(seeded) => {
+                    let _ = ctx.messages.send(Msg::Seeded(seeded));
+                }
+                Err(error) => log::warn!("native renderer: noise octaves couldn't be read: {error}"),
+            }
         }
         // An image the overlay was waiting for, to show as it's cropped
         let came = ctx.cropped.lock().unwrap().take().filter(|(from, ..)| Some(from) == drawn.as_ref());
@@ -2338,6 +2362,14 @@ pub fn action(app: &AppHandle, action: &str) -> Result<String, String> {
             let shown = image::RgbaImage::from_raw(width, height, pixels).ok_or("bad size")?;
             shown.save(&action["shown:".len()..]).map_err(|error| error.to_string())?;
             Ok(String::new())
+        }
+        // left,top,right,bottom on the canvas
+        _ if action.starts_with("describe:") && super::dev() => {
+            let v: Vec<f32> = action["describe:".len()..].split(',').filter_map(|value| value.trim().parse().ok()).collect();
+            let [left, top, right, bottom] = v[..] else { return Err("describe:left,top,right,bottom".into()) };
+            let (send, receive) = mpsc::channel();
+            let _ = ctx.messages.send(Msg::Describe { area: skia_safe::Rect::from_ltrb(left, top, right, bottom), reply: send });
+            receive.recv_timeout(Duration::from_secs(30)).map_err(|_| "the renderer didn't answer".to_string())
         }
         "purge" if super::dev() => {
             let (send, receive) = mpsc::channel();
