@@ -4514,6 +4514,8 @@
     copy: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="9.5" y="9.5" width="8" height="8" rx="1.5"/><path d="M14.5 6.5H8A1.5 1.5 0 0 0 6.5 8v6.5" stroke-linecap="round"/></svg>`,
     paste: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M9.5 6.5H8A1.5 1.5 0 0 0 6.5 8v9.5A1.5 1.5 0 0 0 8 19h8a1.5 1.5 0 0 0 1.5-1.5V8A1.5 1.5 0 0 0 16 6.5h-1.5" stroke-linejoin="round"/><rect x="9.5" y="5" width="5" height="3" rx="1"/></svg>`,
     cube: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M12 5.5 18 9v6l-6 3.5L6 15V9l6-3.5Zm0 0v0M6 9l6 3.5m0 0L18 9m-6 3.5v6" stroke="var(--fpl-icon-color, var(--color-icon, currentColor))" stroke-linejoin="round"/></svg>`,
+    // On the 16 pixel grid of Figma's own layer icons
+    layer: `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2.5 13 5.25v5.5L8 13.5l-5-2.75v-5.5L8 2.5ZM3 5.25 8 8l5-2.75M8 8v5.5" stroke="var(--fpl-icon-color, var(--color-icon, currentColor))" stroke-linejoin="round"/></svg>`,
   };
 
   // Changes to the files kept with the model run one at a time for each
@@ -5949,9 +5951,13 @@
   };
   requestAnimationFrame(follow);
 
-  // The layers panel's rows, for the cube on 3D layers
-  const ROW = '[class*="object_row--row--"]';
+  // The layers panel's rows, for the cube on 3D layers. Figma's newer
+  // panel, in Design mode, has a row's type icon as its one `role="img"`
+  // outside the row's name; the older one, with layer previews (see
+  // layers.rs), has the `object_row` classes
+  const ROW = '[data-testid="layer-row"], [class*="object_row--row--"]';
   const ROW_ID = '[data-testid$="-layers-panel-row"]';
+  const ROW_CONTENT = '[data-testid="tree-grid-row-content"]';
   const LAYER_ICON = '[class*="object_row--layerIcon--"]';
   const MARKED = "data-ligma-3d-layer";
 
@@ -6129,10 +6135,41 @@
 
   // ---------- The layers panel ----------
 
-  // 3D layers show a cube in the layers panel rather than an image's icon
+  // 3D layers show a cube in the layers panel rather than an image's icon,
+  // named 3D model where the icon's named for its tooltip
+  const LABEL = "3D model";
+  const NAMES = ["data-tooltip", "aria-label"];
+  const iconOf = (row) => {
+    const old = row.querySelector(LAYER_ICON);
+    if (old) return { icon: old, cube: ICONS.cube };
+    const content = row.querySelector(ROW_CONTENT);
+    const icon = [...row.querySelectorAll('[role="img"]')].find((each) => !content?.contains(each));
+    return icon ? { icon, cube: ICONS.layer } : null;
+  };
+  // The names Figma gave the icon, put back once it's not a 3D layer's.
+  // Only while they're still ours: a row reused for another layer has
+  // Figma's names for that one
+  const names = new WeakMap();
+  const mark = (icon, cube) => {
+    const ours = icon.appendChild(document.createElement("span"));
+    ours.setAttribute(ROOT, "layer-icon");
+    ours.innerHTML = cube;
+    icon.setAttribute(MARKED, "");
+    const before = {};
+    for (const name of NAMES) {
+      if (!icon.hasAttribute(name)) continue;
+      before[name] = icon.getAttribute(name);
+      icon.setAttribute(name, LABEL);
+    }
+    names.set(icon, before);
+  };
   const unmark = (icon) => {
     icon.removeAttribute(MARKED);
     icon.querySelector(`[${ROOT}="layer-icon"]`)?.remove();
+    for (const [name, value] of Object.entries(names.get(icon) ?? {})) {
+      if (icon.getAttribute(name) === LABEL) icon.setAttribute(name, value);
+    }
+    names.delete(icon);
   };
   let marking = false;
   const markLayers = async () => {
@@ -6157,14 +6194,13 @@
         }),
       );
       for (const [row, model] of found) {
-        const icon = row.isConnected && row.querySelector(LAYER_ICON);
+        const { icon, cube } = (row.isConnected && iconOf(row)) || {};
         if (!icon) continue;
         const ours = icon.querySelector(`[${ROOT}="layer-icon"]`);
         if (model && !ours) {
-          const cube = icon.appendChild(document.createElement("span"));
-          cube.setAttribute(ROOT, "layer-icon");
-          cube.innerHTML = ICONS.cube;
-          icon.setAttribute(MARKED, "");
+          // Figma drew it again without ours, and maybe with its names
+          if (icon.hasAttribute(MARKED)) unmark(icon);
+          mark(icon, cube);
         } else if (!model && icon.hasAttribute(MARKED)) unmark(icon);
       }
     } finally {
