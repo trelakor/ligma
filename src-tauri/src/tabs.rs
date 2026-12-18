@@ -2790,10 +2790,11 @@ pub fn push_theme(app: &AppHandle) {
             let _ = window.set_background_color(Some(window_background(app)));
         }
     }
-    if let Some(theme) = theme(app) {
-        crate::settings::apply_theme(app, &theme);
-        crate::prompt::apply_theme(app, &theme);
-    }
+    // Before a tab has reported its colors and with Inter back, there's no
+    // theme, but they still need the font's null
+    let theme = theme(app).unwrap_or_else(|| serde_json::json!({ "font": null }));
+    crate::settings::apply_theme(app, &theme);
+    crate::prompt::apply_theme(app, &theme);
     #[cfg(windows)]
     crate::frame::match_theme_all(app);
 }
