@@ -119,7 +119,11 @@ fn installed() -> Vec<String> {
         fn CTFontManagerCopyAvailableFontFamilyNames() -> *mut AnyObject;
         fn CTFontCreateWithName(name: *const c_void, size: f64, matrix: *const c_void) -> *const c_void;
         fn CTFontCopyCharacterSet(font: *const c_void) -> *const c_void;
+        fn CTFontGetSymbolicTraits(font: *const c_void) -> u32;
     }
+    /// `kCTFontClassMaskTrait` and `kCTFontSymbolicClass`
+    const CLASS_MASK: u32 = 15 << 28;
+    const SYMBOLIC: u32 = 12 << 28;
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
         fn CFCharacterSetIsCharacterMember(set: *const c_void, character: u16) -> bool;
@@ -127,14 +131,17 @@ fn installed() -> Vec<String> {
     }
 
     // The characters a symbol font maps its pictures from aren't in its set,
-    // though CoreText finds glyphs for them
+    // though CoreText finds glyphs for them. Some draw pictures for letters
+    // they have (Bodoni Ornaments), and are of the symbol class
     let has_letters = |name: *mut AnyObject| unsafe {
         let font = CTFontCreateWithName(name.cast(), 12.0, std::ptr::null());
         if font.is_null() {
             return false;
         }
         let set = CTFontCopyCharacterSet(font);
-        let has = !set.is_null() && ('a'..='z').chain('A'..='Z').all(|c| CFCharacterSetIsCharacterMember(set, c as u16));
+        let has = !set.is_null()
+            && CTFontGetSymbolicTraits(font) & CLASS_MASK != SYMBOLIC
+            && ('a'..='z').chain('A'..='Z').all(|c| CFCharacterSetIsCharacterMember(set, c as u16));
         if !set.is_null() {
             CFRelease(set);
         }
@@ -269,6 +276,8 @@ mod tests {
         let fonts = installed();
         assert!(fonts.iter().any(|name| name == "Arial"));
         assert!(!fonts.iter().any(|name| name == "Wingdings" || name == "Webdings"));
+        #[cfg(target_os = "macos")]
+        assert!(!fonts.iter().any(|name| name == "Bodoni Ornaments"));
     }
 
     #[test]
