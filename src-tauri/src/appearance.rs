@@ -231,9 +231,9 @@ const PAGE_JS: &str = r##"(() => {
   };
   // The interface font. Figma's tokens and rules that name Inter name the
   // font first, and the tokens for the weight of most of Figma's text, 450,
-  // which Inter has and most fonts round up to 500, say 400. In a
-  // stylesheet after Figma's: each rule's copy then wins over the rule, and
-  // loses to what the rule lost to
+  // which Inter has and most fonts round up to 500, say 400, and Inter's
+  // own OpenType features are dropped. In a stylesheet after Figma's: each
+  // rule's copy then wins over the rule, and loses to what the rule lost to
   const fontStyle = document.createElement("style");
   fontStyle.id = "ligma-interface-font";
   const fontLink = document.createElement("link");
@@ -247,6 +247,12 @@ const PAGE_JS: &str = r##"(() => {
     UI_FACE.lastIndex = 0;
     return UI_FACE.test(value);
   };
+  // Stylistic sets and character variants are numbered per font: Inter's
+  // `ss02` (the layers' names) is another font's swash capitals, as in
+  // Windows' Comic Sans. The rest (`tnum`, `case`, ...) mean the same in
+  // every font
+  const OWN_FEATURE = /^["'](?:ss|cv)\d\d["']/;
+  const features = (value) => value.split(",").map((feature) => feature.trim());
   // Each `{ wrap, selector, decls }`: the conditions it's in (`@media`, ...)
   // and `[property, value, important]` for each declaration
   const fontRules = [];
@@ -260,6 +266,12 @@ const PAGE_JS: &str = r##"(() => {
       // `--text-body-medium-font-family`, `--body-medium-fontFamily`, ...)
       if ((name === "font-family" || (token && /font|family/i.test(name))) && hasFace(value)) decls.push([name, value, important]);
       else if (token && /weight/i.test(name) && value === "450") decls.push([name, "400", important]);
+      else if (name === "font-feature-settings" && features(value).some((feature) => OWN_FEATURE.test(feature))) {
+        // Leaves the mono faces' own
+        const family = rule.style.getPropertyValue("font-family");
+        const shared = features(value).filter((feature) => !OWN_FEATURE.test(feature));
+        if (!family || hasFace(family)) decls.push([name, shared.join(", ") || "normal", important]);
+      }
     }
     if (decls.length) into.push({ wrap, selector: rule.selectorText, decls });
     return decls.length > 0;
