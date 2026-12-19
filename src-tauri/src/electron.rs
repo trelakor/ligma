@@ -19,7 +19,8 @@ const TAB_TYPE: &str = "application/x-ligma-tab";
 /// entry (see desktop_entry.rs)
 pub fn engine() -> tauri_runtime_electron::Electron {
     std::thread::spawn(remove_cef_profile);
-    let electron = tauri_runtime_electron::Electron::default().name("Ligma").desktop_name("ligma.desktop");
+    // Figma won't open a file without WebGL, so where the GPU can't run it, it's on the CPU
+    let electron = tauri_runtime_electron::Electron::default().name("Ligma").desktop_name("ligma.desktop").webgl_fallback();
     // In development, the copy the build made (see build.rs)
     #[cfg(debug_assertions)]
     let electron = {

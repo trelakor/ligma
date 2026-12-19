@@ -16,6 +16,7 @@ The app's Rust stays the app: Tauri, its plugins, IPC and custom protocols work 
 ## Beyond Tauri's API
 
 - `Electron` picks the executable, Chromium switches, the app's name, the desktop entry its windows belong to (their Wayland app ID) and the profile directory
+- `Electron::webgl_fallback`: WebGL on the CPU (SwiftShader) where the GPU can't run it. Electron starts as usual and says whether pages have WebGL, and only if not is it started again, before any window, with `--enable-unsafe-swiftshader`, which Chromium no longer turns on itself. Machines whose GPU runs WebGL keep Chromium's default
 - `ElectronWebviewAttributes::on_pre_key_event`: key events before the page has them, for the app's shortcuts
 - `ElectronWebviewDispatcher::overlay_in`: draws a window inside another window, above its webviews, for popups. Wayland lets only the desktop place windows, so a popup window wouldn't show where the app puts it
 - `ElectronWebviewDispatcher::pointer`: where the pointer is and which buttons are down. On Wayland that's where it last was over one of the app's pages, as no app may know where it is on screen. `buttons` has the buttons alone without waiting for Electron, for checking often

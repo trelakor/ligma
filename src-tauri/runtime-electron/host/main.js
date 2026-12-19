@@ -31,6 +31,20 @@ app.commandLine.appendSwitch('password-store', 'basic')
 // quits over the lock: the app decides that
 app.requestSingleInstanceLock()
 
+// Whether pages have WebGL, for the app to start Electron again with it on the CPU if not
+// (`Electron::webgl_fallback`). Chromium knows once its GPU process has started and said what
+// it can do, and its feature status reads disabled until then
+const webgl = config.webglFallback
+  ? new Promise(resolve => {
+      app.once('gpu-info-update', () => {
+        const status = app.getGPUFeatureStatus().webgl
+        resolve(status.startsWith('enabled') || status === 'unavailable_software')
+      })
+      // A GPU process that doesn't say keeps the app waiting no longer
+      setTimeout(() => resolve(true), 3000)
+    })
+  : Promise.resolve(true)
+
 // Chrome's own user agent, without the app's and Electron's names, which sites such as Google's
 // sign-in take for an embedded browser
 const chromeMajor = process.versions.chrome.split('.')[0]
@@ -1155,7 +1169,9 @@ app.on('window-all-closed', () => {})
 // No menu, and with it none of Electron's default shortcuts, which reload, close and zoom
 Menu.setApplicationMenu(null)
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
+  // First, as the app takes no message before `ready`
+  const pagesHaveWebgl = await webgl
   prepareSession(session.defaultSession)
   for (const name of ['display-added', 'display-removed', 'display-metrics-changed']) {
     screen.on(name, () => send({ op: 'displays', displays: displays() }))
@@ -1163,7 +1179,7 @@ app.whenReady().then(() => {
   // Whether pages are dark, the app's theme or the desktop's, for the windows' `theme`. On
   // Linux the desktop's comes from its settings portal after startup, as an update
   nativeTheme.on('updated', () => send({ op: 'dark', dark: nativeTheme.shouldUseDarkColors }))
-  send({ op: 'ready', displays: displays(), version: process.versions.chrome, dark: nativeTheme.shouldUseDarkColors })
+  send({ op: 'ready', displays: displays(), version: process.versions.chrome, dark: nativeTheme.shouldUseDarkColors, webgl: pagesHaveWebgl })
   channel.resume()
 })
 channel.pause()
