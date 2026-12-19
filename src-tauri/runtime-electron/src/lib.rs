@@ -537,8 +537,10 @@ impl<T: UserEvent> ElectronRuntime<T> {
     let data_directory = attrs.data_directory.clone().or_else(|| local_data_dir().map(|dir| dir.join(&args.identifier).join("electron")));
     let executable = attrs.resolve_executable(name.as_deref());
     let mut electron_args = attrs.args.clone();
+    // Logged once the loop runs, as the app's logger comes after its runtime
+    let mut warnings = Vec::new();
     if !sandbox_available(&executable) {
-      log::warn!("tauri-runtime-electron: Chromium's sandbox can't run here, without user namespaces or its setuid helper, so pages run without it");
+      warnings.push("Chromium's sandbox can't run here, without user namespaces or its setuid helper, so pages run without it");
       electron_args.push("--no-sandbox".to_owned());
     }
     // The XDG activation token the desktop started the app with, as a switch, which Electron's
@@ -571,13 +573,16 @@ impl<T: UserEvent> ElectronRuntime<T> {
     };
     let (mut started, mut ready) = start(webgl_fallback, &electron_args)?;
     if webgl_fallback && ready["webgl"] == false {
-      log::warn!("tauri-runtime-electron: the GPU can't run WebGL here, so Electron starts again with it on the CPU");
+      warnings.push("the GPU can't run WebGL here, so pages have it on the CPU, slower, through SwiftShader");
       started.host.quit(0);
       electron_args.push(SWIFTSHADER.to_owned());
       (started, ready) = start(false, &electron_args)?;
     }
     let messages = started.messages;
     let (sender, receiver) = mpsc::channel();
+    for warning in warnings {
+      let _ = sender.send(Message::Task(Box::new(move || log::warn!("tauri-runtime-electron: {warning}"))));
+    }
     let context = Context(Arc::new(Shared {
       host: started.host,
       sender,
