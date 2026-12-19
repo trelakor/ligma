@@ -933,6 +933,14 @@ pub struct Glass {
     pub under: [f32; 3],
 }
 
+/// How far glass's shape is blurred for its bevel at least, in the view's
+/// pixels. Figma takes its shape's maps from between their pixels, as they're
+/// seldom lined up with the view's, which spreads its lit edge over about a
+/// pixel however far out it's zoomed. Blurred less, as a bevel of a unit is
+/// zoomed out, the lit edge is thinner than a pixel and shows dotted, only
+/// where the pixels along it are part covered, where Figma's is whole
+const LEAST_BEVEL: f32 = 0.6;
+
 /// What glass looks like, wherever it's drawn
 #[derive(Clone)]
 pub struct GlassLook {
@@ -964,13 +972,14 @@ impl GlassLook {
     }
 
     /// How far its shape's blurred for how high it is and for its bevel, in
-    /// a slot's pixels, `stretch` of them to its units. The height's blurred
-    /// less than that, as drawing it in pixels and taking what's between them
-    /// blurs it by about that already, but the bevel isn't, as its light's
-    /// then thin and broken where Figma's is whole
-    pub fn shape_reaches(&self, stretch: f32) -> [f32; 2] {
+    /// a slot's pixels, `stretch` of them to its units and `pixel` of them to
+    /// one of the view's. The height's blurred less than that, as drawing it
+    /// in pixels and taking what's between them blurs it by about that
+    /// already, but the bevel isn't, as its light's then thin and broken
+    /// where Figma's is whole, and never less than `LEAST_BEVEL`
+    pub fn shape_reaches(&self, stretch: f32, pixel: f32) -> [f32; 2] {
         let height = self.distance * 0.5 * stretch;
-        [(height * height - 0.85).max(0.0).sqrt(), self.bevel * stretch]
+        [(height * height - 0.85).max(0.0).sqrt(), (self.bevel * stretch).max(LEAST_BEVEL * pixel)]
     }
 }
 

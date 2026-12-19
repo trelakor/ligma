@@ -4432,10 +4432,10 @@ impl<'a> Encoder<'a> {
                                     // half that and averaged, as it's blurred
                                     // over so many of its pixels that the 16
                                     // samples each is of are plenty
-                                    let reach = look.shape_reaches(stretch as f32)[part];
+                                    let reach = look.shape_reaches(stretch as f32, 1.0)[part];
                                     let ss = if reach > 0.0 { 1u32 << glass_level(reach) } else { 1 } as f64 * o;
                                     // As far as it's blurred in its slot
-                                    let reach = look.shape_reaches((stretch / ss) as f32)[part];
+                                    let reach = look.shape_reaches((stretch / ss) as f32, (1.0 / ss) as f32)[part];
                                     let level = glass_level(reach);
                                     // How high it is is taken a step either side
                                     let step = if part == 0 { look.slope_step() as f64 * stretch } else { 0.0 };
