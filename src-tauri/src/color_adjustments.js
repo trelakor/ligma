@@ -1573,21 +1573,37 @@
     } catch {
       throw new Error("too much");
     }
+    const next = paints.map((paint, i) => (i === index ? { ...paint, imageHash: hash } : paint));
+    // The original goes in hidden with the first change, so every undo step
+    // has it: above the paint, as one below would move the open picker to
+    // another paint, and below once it closes (see settle)
+    const keep = hash !== original && ![next[index - 1], next[index + 1]].some((paint) => hidden(paint, original));
+    if (keep) next.splice(index + 1, 0, { ...paints[index], imageHash: original, visible: false });
     try {
-      node[list] = paints.map((paint, i) => (i === index ? { ...paint, imageHash: hash } : paint));
+      node[list] = next;
     } catch (error) {
       try {
         node.setSharedPluginData(PLUGIN, DATA, before);
       } catch {}
       throw error;
     }
+    if (keep) {
+      const kept = keptOn(node);
+      kept[list].push(original);
+      try {
+        node.setSharedPluginData(PLUGIN, KEPT, JSON.stringify(kept));
+      } catch {}
+    }
     target.hash = hash;
     return hash;
   };
+  const hidden = (paint, hash) => image(paint) && paint.imageHash === hash && paint.visible === false;
+  const showing = (paint, hash) => image(paint) && paint.imageHash === hash && paint.visible !== false;
 
   // Each paint adjusted gets its original as a hidden paint right below it,
-  // and one adjusted back to its original loses it. Not while its picker's
-  // open, which would then show another paint
+  // moved there if it went in above while the picker was open, and one
+  // adjusted back to its original loses it. Not while its picker's open,
+  // which would then show another paint
   const settle = (node) => {
     if (node.removed) return;
     const made = madeOn(node);
@@ -1603,9 +1619,25 @@
         const entry = image(paint) && made[paint.imageHash]?.original !== paint.imageHash && made[paint.imageHash];
         if (entry) {
           const below = paints[i - 1];
-          if (!(image(below) && below.imageHash === entry.original && below.visible === false)) {
-            paints.splice(i, 0, { ...paint, imageHash: entry.original, visible: false });
-            ours.push(entry.original);
+          const above = paints[i + 1];
+          if (hidden(below, entry.original)) {
+            // One put above as well, while the picker was open
+            if (hidden(above, entry.original) && ours.includes(entry.original)) {
+              paints.splice(i + 1, 1);
+              ours.splice(ours.indexOf(entry.original), 1);
+              keptChanged = true;
+              changed = true;
+            }
+          } else {
+            if (hidden(above, entry.original)) {
+              // Put above while the picker was open, now below
+              paints.splice(i + 1, 1);
+              paints.splice(i, 0, above);
+              if (!ours.includes(entry.original)) ours.push(entry.original);
+            } else {
+              paints.splice(i, 0, { ...paint, imageHash: entry.original, visible: false });
+              ours.push(entry.original);
+            }
             keptChanged = true;
             i++;
             changed = true;
@@ -1616,8 +1648,8 @@
               i--;
             }
           }
-        } else if (image(paint) && paint.visible === false && ours.includes(paint.imageHash) && image(paints[i + 1]) && paints[i + 1].imageHash === paint.imageHash) {
-          // An original Ligma put below one now showing it again
+        } else if (image(paint) && paint.visible === false && ours.includes(paint.imageHash) && (showing(paints[i + 1], paint.imageHash) || (showing(paints[i - 1], paint.imageHash) && made[paints[i + 1]?.imageHash]?.original !== paint.imageHash))) {
+          // An original Ligma kept by one now showing it again
           paints.splice(i, 1);
           ours.splice(ours.indexOf(paint.imageHash), 1);
           keptChanged = true;
