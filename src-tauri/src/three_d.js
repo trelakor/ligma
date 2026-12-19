@@ -4119,16 +4119,39 @@
     }
   };
 
+  // The hash of the image an editor hid while the model was drawn over
+  // it, kept on the layer, so a copy made meanwhile, or the layer after an
+  // undo, shows it again once its editor opens
+  const HIDDEN = "3d-hidden";
+  const hiddenMark = (node) => {
+    try {
+      return node.getSharedPluginData(PLUGIN, HIDDEN);
+    } catch {
+      return "";
+    }
+  };
+  const markHidden = (node, hash) => {
+    try {
+      if (!node.removed && node.getSharedPluginData(PLUGIN, HIDDEN) !== hash) node.setSharedPluginData(PLUGIN, HIDDEN, hash);
+    } catch {}
+  };
+
   const ROOT = "data-ligma-3d";
   // The layer whose editor is loading its model, so it's opened once
   let opening = null;
   // The editor last closed while its image was being made
   let closing = null;
-  const open = async (node) => {
+  // `from` is the editor open before, on another layer, whose panel this one
+  // takes the place of
+  const open = async (node, from = null) => {
     const figma = api();
     if (!figma || !state.on || opening) return;
     let settings = settingsOf(node);
     if (!settings) return;
+    // A copy of `from`'s layer made while it was being changed has the
+    // image from before, hidden, and takes the changes it was made with
+    const copied = !!from && !from.staged && settings.model === from.settings.model && hiddenMark(node) === settings.hash;
+    if (copied) settings = { ...structuredClone(from.settings), hash: settings.hash, size: settings.size };
     // Read with them, so an undo while it loads is taken in once it's open
     let stored = storedSettings(node);
     if (!STREAMS) return notify(figma, REASONS.streams);
@@ -4156,8 +4179,15 @@
     // Turned off, or another layer picked, while it loaded
     if (!state.on || node.removed || selectedModel(figma) !== node) return;
     close();
-    edit = { node, settings, scene, hash: settings.hash, stored, dirty: false, committing: null, dragging: false, timer: 0 };
+    const hidden = hiddenMark(node) === settings.hash;
+    edit = { node, settings, scene, hash: settings.hash, stored, dirty: false, committing: null, dragging: false, timer: 0, hidden, mode: from?.mode };
     build(edit);
+    if (from?.panel) for (const side of ["left", "top", "right"]) edit.panel.style[side] = from.panel.style[side];
+    if (copied) {
+      edit.dirty = true;
+      showOverlay();
+      schedule();
+    } else showImage(edit);
     drawPreview();
   };
 
@@ -4232,11 +4262,13 @@
   const hideImage = (current) => {
     if (current.hidden) return;
     current.hidden = setImageVisible(current, true);
+    if (current.hidden) markHidden(current.node, current.hash);
   };
   const showImage = (current) => {
     if (!current.hidden) return;
     current.hidden = false;
     setImageVisible(current, false);
+    markHidden(current.node, "");
   };
 
   // Makes the image again and puts it in the layer's fill in place of the
@@ -4309,6 +4341,7 @@
       else fills[index] = { ...fills[index], imageHash: hash, visible: shown && !busy };
       node.fills = fills;
       current.hidden = busy && shown;
+      markHidden(node, current.hidden ? hash : "");
       node.setSharedPluginData(PLUGIN, SETTINGS, written);
       current.stored = written;
       if (current.staged === staged) current.staged = null;
@@ -5848,6 +5881,60 @@
     if (crop.previousElementSibling !== button) crop.before(button);
   };
 
+  // Double-clicking a selected 3D layer opens its editor, in place of
+  // Figma's image editing. Figma tells a double click from two presses
+  // itself, so the second press is kept from it, with what follows it
+  const DOUBLE_CLICK = 500;
+  let lastPress = null;
+  let swallowing = false;
+  const swallow = (event) => {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  };
+  const onLayer = (figma, canvas, node, event) => {
+    try {
+      const rect = canvas.getBoundingClientRect();
+      const { bounds, zoom } = figma.viewport;
+      const [x, y] = [bounds.x + (event.clientX - rect.left) / zoom, bounds.y + (event.clientY - rect.top) / zoom];
+      const box = node.absoluteBoundingBox;
+      return !!box && x >= box.x && x <= box.x + box.width && y >= box.y && y <= box.y + box.height;
+    } catch {
+      return false;
+    }
+  };
+  for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "dblclick"]) {
+    addEventListener(
+      type,
+      (event) => {
+        if (type !== "pointerdown") {
+          if (!swallowing) return;
+          swallow(event);
+          if (type === "dblclick") swallowing = false;
+          return;
+        }
+        swallowing = false;
+        const canvas = state.on && event.button === 0 && mainCanvas();
+        if (!canvas || event.target !== canvas) {
+          lastPress = null;
+          return;
+        }
+        const before = lastPress;
+        const press = { at: event.timeStamp, x: event.clientX, y: event.clientY };
+        lastPress = press;
+        if (!before || press.at - before.at > DOUBLE_CLICK || Math.hypot(press.x - before.x, press.y - before.y) > 6) return;
+        if (event.shiftKey || event.altKey || event.metaKey || event.ctrlKey) return;
+        const figma = api();
+        const node = figma && selectedModel(figma);
+        if (!node || !onLayer(figma, canvas, node, event)) return;
+        lastPress = null;
+        swallowing = true;
+        swallow(event);
+        if (edit?.node !== node) open(node);
+      },
+      true,
+    );
+  }
+
   // Closes the editor once its layer isn't selected, takes in an undo or redo, and makes the image again once the
   // layer's resized
   const tick = () => {
@@ -5859,7 +5946,11 @@
     const current = edit;
     if (current) {
       if (current.node.removed || selectedModel(figma) !== current.node) {
+        // Another 3D layer picked, as a copy just made of this one, has the
+        // editor in its place
+        const next = selectedModel(figma);
         close();
+        if (next) open(next, current);
         return;
       }
       if (!current.committing && !current.dirty && !current.dragging) {
