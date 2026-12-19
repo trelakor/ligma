@@ -2078,7 +2078,7 @@
     setTimeout(() => ui?.edit === edit && ui.show(), 1600);
   };
   // Once the picker's closed: the last settings in, and the originals kept
-  // below, in the last change's undo step
+  // below. Figma's ended the undo step by then, so the move is one of its own
   const finish = (edit) => {
     edit.ended = true;
     edit.holding = false;
