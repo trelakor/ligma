@@ -12,7 +12,8 @@
 //! in others
 //!
 //! Repeater repeats the selected layer: along a trail, each copy a step
-//! on, turned and curving as it goes; around a ring; or in a grid. The
+//! on, turned and curving as it goes; around a ring; or in a grid. A trail
+//! or ring goes out to one side of the original, or both, mirrored. The
 //! copies can grow or shrink, fade and blend toward a color from the first
 //! to the last, evenly or easing in or out. With Keep editable, the
 //! original and its copies are kept in a group Repeater knows: select it
@@ -575,7 +576,11 @@ const PAGE_JS: &str = r##"(() => {
       icon: REPEATER_ICON,
       of: (node) => repeaterOf(node),
       saved: (group) => savedSettings(group, SETTINGS, DEFAULTS),
-      summary: (s) => (s.mode === "grid" ? `Grid · ${s.columns} × ${s.rows}` : `${s.mode === "radial" ? "Radial" : "Trail"} · ${s.copies} ${s.copies === 1 ? "copy" : "copies"}`),
+      summary: (s) => {
+        if (s.mode === "grid") return `Grid · ${s.columns} × ${s.rows}`;
+        const copies = s.both ? Math.min(s.copies, MAX_COPIES / 2) : s.copies;
+        return `${s.mode === "radial" ? "Radial" : "Trail"} · ${copies} ${copies === 1 ? "copy" : "copies"}${s.both ? " each side" : ""}`;
+      },
       open: guarded((figma, edit, run) => openRepeater(figma, edit, run)),
       thumb: () => repeaterThumb(),
       keepsSource: () => true,
@@ -661,6 +666,10 @@ const PAGE_JS: &str = r##"(() => {
     const figma = api();
     const anchor = from ?? button();
     if (!figma || !anchor) return;
+    // An instance of an effect's component, or a layer in one, can have
+    // effects added to it as any layer can, and the effect in its main
+    // component is offered to change there
+    const main = figma.currentPage.selection.length === 1 && !effectOf(figma.currentPage.selection[0]) ? mainOf(figma.currentPage.selection[0]) : null;
     // A layer inside an effect's group, its original, copies or result,
     // stands for the group, so the effect it's in can be changed
     {
@@ -704,11 +713,29 @@ const PAGE_JS: &str = r##"(() => {
       run();
     };
     let editing = null;
-    if (applied) {
+    // An instance that's also an effect's original, in its group, offers
+    // both: the effect it's in, and its main component's
+    const owner = main && effectOf(main);
+    if (applied || owner) {
       editing = body.appendChild(element("div"));
-      const item = element("button", { type: "button", className: "item", innerHTML: `${applied.icon}<span class="name">Edit ${applied.name}</span><span class="about">Change the effect already applied</span>` });
-      item.addEventListener("click", pick(() => applied.open(figma, true)));
-      editing.append(element("div", { className: "heading", textContent: "This layer" }), item, element("div", { className: "separator" }), element("div", { className: "heading", textContent: "Add an effect on top" }));
+      if (applied) {
+        const item = element("button", { type: "button", className: "item", innerHTML: `${applied.icon}<span class="name">Edit ${applied.name}</span><span class="about">Change the effect already applied</span>` });
+        item.addEventListener("click", pick(() => applied.open(figma, true)));
+        editing.append(element("div", { className: "heading", textContent: "This layer" }), item);
+      }
+      if (owner) {
+        const item = element("button", { type: "button", className: "item", innerHTML: `${owner.icon}<span class="name">Edit ${owner.name}</span><span class="about">Change it in the main component</span>` });
+        item.addEventListener(
+          "click",
+          pick(() =>
+            goTo(figma, main)
+              .then(() => owner.open(figma, true))
+              .catch(() => figma.notify("Couldn't go to the main component", { timeout: 2000 })),
+          ),
+        );
+        editing.append(element("div", { className: "heading", textContent: "Main component" }), item);
+      }
+      editing.append(element("div", { className: "separator" }), element("div", { className: "heading", textContent: applied ? "Add an effect on top" : "Add an effect" }));
     }
     const grid = body.appendChild(element("div", { className: "grid" }));
     const empty = body.appendChild(element("div", { className: "empty", hidden: true }));
@@ -1624,6 +1651,110 @@ const PAGE_JS: &str = r##"(() => {
     }
   };
 
+  // ---------- Where effects are kept ----------
+
+  // An effect's layers are kept in a group, which Figma's Create component
+  // turns into a component, keeping what's saved on it, as Frame selection
+  // and detaching an instance can make it a frame. Inside an instance it
+  // can't be changed, but its main component can (see `mainOf`)
+  const HOLDERS = ["GROUP", "FRAME", "COMPONENT"];
+  const holds = (node) => HOLDERS.includes(node?.type) && !node.id.startsWith("I");
+  // A component or frame doesn't fit itself to what's in it as a group
+  // does, so it's fitted once an effect's changed. Not in auto layout,
+  // which sizes it itself
+  const fitHolder = (holder) => {
+    if (!holder || holder.removed || holder.type === "GROUP" || !holds(holder)) return;
+    if ("layoutMode" in holder && holder.layoutMode !== "NONE") return;
+    const shown = holder.children.filter((child) => child.visible);
+    let [left, top, right, bottom] = [Infinity, Infinity, -Infinity, -Infinity];
+    for (const child of shown.length ? shown : holder.children) {
+      const [[a, c, e], [b, d, f]] = child.relativeTransform;
+      for (const [x, y] of [[0, 0], [child.width, 0], [0, child.height], [child.width, child.height]]) {
+        const [px, py] = [a * x + c * y + e, b * x + d * y + f];
+        [left, top, right, bottom] = [Math.min(left, px), Math.min(top, py), Math.max(right, px), Math.max(bottom, py)];
+      }
+    }
+    if (!Number.isFinite(left)) return;
+    const [width, height] = [Math.max(0.01, right - left), Math.max(0.01, bottom - top)];
+    if (Math.abs(left) < 0.01 && Math.abs(top) < 0.01 && Math.abs(width - holder.width) < 0.01 && Math.abs(height - holder.height) < 0.01) return;
+    for (const child of holder.children) {
+      const [[a, c, e], [b, d, f]] = child.relativeTransform;
+      child.relativeTransform = [
+        [a, c, e - left],
+        [b, d, f - top],
+      ];
+    }
+    // Moved as far as what's in it, along its own turn
+    const [[a, c, e], [b, d, f]] = holder.relativeTransform;
+    holder.relativeTransform = [
+      [a, c, e + a * left + c * top],
+      [b, d, f + b * left + d * top],
+    ];
+    holder.resizeWithoutConstraints(width, height);
+  };
+  // A copy of a main component an effect makes is an instance of it, not
+  // another main component, beside it as a copy would be, and so is a
+  // main component inside a layer it copies. A variant's copy stays a
+  // variant, as its set can only hold those
+  const isMain = (node) => node.type === "COMPONENT" && !node.id.startsWith("I") && node.parent?.type !== "COMPONENT_SET";
+  const copyOf = (node) => {
+    if (!isMain(node)) {
+      const copy = node.clone();
+      instanceMains(node, copy);
+      unflow(copy);
+      return copy;
+    }
+    const copy = node.createInstance();
+    node.parent.insertChild(node.parent.children.indexOf(node) + 1, copy);
+    unflow(copy);
+    copy.relativeTransform = node.relativeTransform;
+    return copy;
+  };
+  // In auto layout, a copy sits where it's put rather than in the flow,
+  // from the start, so what it's a copy of doesn't move to make room
+  const unflow = (copy) => {
+    try {
+      const parent = copy.parent;
+      if ("layoutMode" in parent && parent.layoutMode !== "NONE" && "layoutPositioning" in copy) copy.layoutPositioning = "ABSOLUTE";
+    } catch {}
+  };
+  // Each main component in `copy`, a copy of `node` as it was just made,
+  // by id, with the one in `node` it's a copy of
+  const mainsOf = (node, copy, mains = new Map()) => {
+    if (isMain(node) && copy.type === "COMPONENT") mains.set(copy.id, node);
+    if ("children" in node && "children" in copy && node.type !== "INSTANCE") node.children.forEach((child, i) => copy.children[i] && mainsOf(child, copy.children[i], mains));
+    return mains;
+  };
+  // In `copy`, a copy of `node`, each main component's copy swapped for an
+  // instance of the main component, as it was
+  const instanceMains = (node, copy) => {
+    if (!("children" in node) || node.type === "INSTANCE" || node.type === "COMPONENT_SET") return;
+    node.children.forEach((child, i) => {
+      const made = copy.children[i];
+      if (!made) return;
+      if (!isMain(child)) return instanceMains(child, made);
+      const instance = child.createInstance();
+      copy.insertChild(i, instance);
+      instance.relativeTransform = made.relativeTransform;
+      instance.visible = made.visible;
+      try {
+        if ("layoutPositioning" in made) instance.layoutPositioning = made.layoutPositioning;
+      } catch {}
+      for (const key of made.getSharedPluginDataKeys(PLUGIN)) instance.setSharedPluginData(PLUGIN, key, made.getSharedPluginData(PLUGIN, key));
+      made.remove();
+    });
+  };
+  // An effect with others made from it
+  const underOthers = (group) => stackOf(group).indexOf(group) > 0;
+  // While a stack's made again, each effect in it doesn't commit on its
+  // own, so one undo takes the whole remove, reorder or hide back
+  const commitUndo = (figma) => {
+    if (restacking) return;
+    try {
+      figma.commitUndo();
+    } catch {}
+  };
+
   // ---------- Repeater ----------
 
   const PLUGIN = "ligma";
@@ -1646,6 +1777,9 @@ const PAGE_JS: &str = r##"(() => {
     rows: 3,
     gapX: 16,
     gapY: 16,
+    // Copies out to both sides of the original, mirrored, rather than
+    // one, `copies` then counting each side's
+    both: false,
     endScale: 100,
     endOpacity: 100,
     ease: "even",
@@ -1662,6 +1796,7 @@ const PAGE_JS: &str = r##"(() => {
     ["Fade out", (u) => ({ mode: "trail", copies: 6, stepX: u * 0.2, stepY: u * 0.1, curve: 0, turn: 0, endScale: 100, endOpacity: 0 })],
     ["Spiral", (u) => ({ mode: "trail", copies: 30, stepX: u * 0.45, stepY: 0, curve: 20, turn: 20, endScale: 25, endOpacity: 100, ease: "out" })],
     ["Arc", (u) => ({ mode: "trail", copies: 10, stepX: u * 0.5, stepY: 0, curve: 8, turn: 8, endScale: 100, endOpacity: 100 })],
+    ["Centered", (u) => ({ mode: "trail", both: true, copies: 2, stepX: u * 1.1, stepY: 0, curve: 8, turn: 8, endScale: 100, endOpacity: 100 })],
     ["Ring", (u) => ({ mode: "radial", copies: 11, radius: u * 1.2, start: 0, sweep: 360, orient: true, endScale: 100, endOpacity: 100 })],
     ["Fan", (u) => ({ mode: "radial", copies: 6, radius: u * 2, start: -90, sweep: 90, orient: true, endScale: 100, endOpacity: 100 })],
     ["Grid", (u) => ({ mode: "grid", columns: 4, rows: 3, gapX: u * 0.15, gapY: u * 0.15, endScale: 100, endOpacity: 100 })],
@@ -1680,9 +1815,15 @@ const PAGE_JS: &str = r##"(() => {
     inOut: (t) => (t < 0.5 ? 2 * t * t : 1 - 2 * (1 - t) * (1 - t)),
   };
 
+  // Both sides make Copies on each, so each side gets half the most
+  // copies, and Copies shows what's made
+  const fitCopies = (s) => {
+    if (s.both && s.mode !== "grid") s.copies = Math.min(s.copies, MAX_COPIES / 2);
+  };
+
   const repeaterOf = (node) => {
     try {
-      return node?.type === "GROUP" && node.getSharedPluginData(PLUGIN, SETTINGS) ? node : null;
+      return holds(node) && node.getSharedPluginData(PLUGIN, SETTINGS) ? node : null;
     } catch {
       return null;
     }
@@ -1716,9 +1857,8 @@ const PAGE_JS: &str = r##"(() => {
       Object.assign(settings, fit(PRESETS[0][1](unit())));
     }
     if (run) Object.assign(settings, structuredClone(run), { editable: true });
-    try {
-      figma.commitUndo();
-    } catch {}
+    fitCopies(settings);
+    commitUndo(figma);
     const current = {
       figma,
       group,
@@ -1763,6 +1903,20 @@ const PAGE_JS: &str = r##"(() => {
   // and its opacity, each a fraction of the original's
   const layout = (settings, width, height) => {
     const s = settings;
+    if (s.both && s.mode !== "grid") {
+      // The other side is the first walked the other way, so the two
+      // mirror each other, and a copy from each side in turn, so the
+      // nearest stack next to the original. A ring's sweep is shared
+      // between its sides, a full one spaced evenly all round
+      const copies = Math.min(s.copies, MAX_COPIES / 2);
+      const one = { ...s, both: false, copies, centered: true };
+      const sweep = Math.abs(s.sweep) >= 360 ? (Math.sign(s.sweep) * 360 * copies) / (copies * 2 + 1) : s.sweep / 2;
+      const [a, b] =
+        s.mode === "trail"
+          ? [layout(one, width, height), layout({ ...one, stepX: -s.stepX, stepY: -s.stepY, curve: -s.curve, turn: -s.turn }, width, height)]
+          : [layout({ ...one, sweep }, width, height), layout({ ...one, sweep: -sweep }, width, height)];
+      return a.flatMap((spot, i) => [spot, b[i]]);
+    }
     const count = s.mode === "grid" ? Math.max(0, s.columns * s.rows - 1) : s.copies;
     const ease = EASES[s.ease] ?? EASES.even;
     const placed = [];
@@ -1776,7 +1930,8 @@ const PAGE_JS: &str = r##"(() => {
       if (s.mode === "trail") {
         // Each step turns by the curve, so the trail bends, and is as much
         // smaller or larger as the copies are, so shrinking copies spiral in
-        const angle = ((s.curve * (i - 1)) * Math.PI) / 180;
+        // a half step on for both sides, so the original is the curve's middle
+        const angle = ((s.curve * (i - (s.centered ? 0.5 : 1))) * Math.PI) / 180;
         const size = Math.max(0.01, 1 + (s.endScale / 100 - 1) * ease(count === 1 ? 1 : (i - 1) / count));
         x += (s.stepX * Math.cos(angle) - s.stepY * Math.sin(angle)) * size;
         y += (s.stepX * Math.sin(angle) + s.stepY * Math.cos(angle)) * size;
@@ -1844,7 +1999,7 @@ const PAGE_JS: &str = r##"(() => {
       current.scales.pop();
     }
     while (current.clones.length < placed.length) {
-      const clone = source.clone();
+      const clone = copyOf(source);
       clone.setSharedPluginData(PLUGIN, ROLE, "copy");
       current.clones.push(clone);
       current.scales.push(1);
@@ -1909,6 +2064,14 @@ const PAGE_JS: &str = r##"(() => {
   // `quiet` when it's made for a stack, where `restack` says if it failed
   const apply = (current, quiet = false) => {
     try {
+      // A change still waiting for the next frame, as a typed value that
+      // clicking Apply commits, is laid out first, so the copies placed
+      // are the ones the saved settings describe
+      if (current.queued) {
+        rebuild(current, current.fresh);
+        current.fresh = false;
+        if (repeating !== current) return;
+      }
       placeRepeater(current, quiet);
     } catch (error) {
       if (repeating === current) closeRepeater(current, false);
@@ -1934,6 +2097,7 @@ const PAGE_JS: &str = r##"(() => {
       result.setSharedPluginData(PLUGIN, SETTINGS, JSON.stringify(settings));
       // Shown as it's made, so one that was hidden is shown again
       result.setSharedPluginData(PLUGIN, OFF, "");
+      fitHolder(result);
       figma.currentPage.selection = [result];
     } else {
       // Plain copies, which Repeater forgets, out of the preview's group
@@ -1943,11 +2107,12 @@ const PAGE_JS: &str = r##"(() => {
         source.setSharedPluginData(PLUGIN, ROLE, "");
       }
       if (current.wrap && !current.wrap.removed) figma.ungroup(current.wrap);
+      // A component or frame it's in stays, so it's fitted to what's left
+      fitHolder(result);
       figma.currentPage.selection = [source, ...current.clones];
     }
-    try {
-      figma.commitUndo();
-    } catch {}
+    // Under others, it's committed with those made again above it
+    if (!(current.group && settings.editable && underOthers(current.group))) commitUndo(figma);
     const count = current.clones.length;
     closeRepeater(current, true);
     if (current.group && settings.editable) restackAbove(figma, current.group);
@@ -2114,6 +2279,7 @@ const PAGE_JS: &str = r##"(() => {
     const rows = [];
     const change = (key, value, fresh = false) => {
       s[key] = value;
+      fitCopies(s);
       schedule(current, fresh);
       show();
     };
@@ -2134,7 +2300,7 @@ const PAGE_JS: &str = r##"(() => {
 
     // Presets, as chips
     const presets = makeChips(PRESETS, (values) => {
-      Object.assign(s, { ease: "even" }, fit(values(unit)));
+      Object.assign(s, { ease: "even", both: false }, fit(values(unit)));
       schedule(current, s.blend);
       show();
     });
@@ -2148,7 +2314,9 @@ const PAGE_JS: &str = r##"(() => {
         ["grid", "Grid, rows and columns"],
       ],
       () => s.mode,
-      (value) => change("mode", value),
+      // Blended copies are tinted for where they fall, which a new layout
+      // moves, so they're made again
+      (value) => change("mode", value, s.blend),
     );
     mode.classList.add("wide");
     const groups = {};
@@ -2156,7 +2324,19 @@ const PAGE_JS: &str = r##"(() => {
     const orient = element("input", { type: "checkbox" });
     orient.addEventListener("change", () => change("orient", orient.checked));
     groups.radial.append(checkRow("Turn copies with the ring", orient));
-    const repeat = element("section", {}, element("label", { className: "row" }, element("span", { className: "label", textContent: "Repeat as" }), mode), groups.trail, groups.radial, groups.grid);
+    const sides = segments(
+      "Spread",
+      [
+        ["one", "One side", "Copies out to one side of the original"],
+        ["both", "Both sides", "Copies out to both sides of the original, mirrored, so it's in the middle"],
+      ],
+      () => (s.both ? "both" : "one"),
+      (value) => change("both", value === "both", s.blend),
+    );
+    const spread = element("div", { className: "row" }, element("span", { className: "label", textContent: "Spread" }), sides);
+    // Copies counts each side's when there are two
+    const counts = [groups.trail, groups.radial].map((group) => group.firstChild);
+    const repeat = element("section", {}, element("label", { className: "row" }, element("span", { className: "label", textContent: "Repeat as" }), mode), groups.trail, groups.radial, groups.grid, spread);
 
     // Toward the last copy
     const ease = select(
@@ -2225,6 +2405,14 @@ const PAGE_JS: &str = r##"(() => {
     const show = () => {
       mode.show();
       for (const [key, group] of Object.entries(groups)) group.hidden = s.mode !== key;
+      spread.hidden = s.mode === "grid";
+      sides.show();
+      const copies = s.both ? "Copies each side" : "Copies";
+      for (const row of counts) {
+        row.querySelector(".label").textContent = copies;
+        row.querySelector('input[type="range"]').setAttribute("aria-label", copies);
+        row.querySelector(".value").setAttribute("aria-label", `${copies} value`);
+      }
       for (const row of rows) row.show();
       orient.checked = s.orient;
       ease.show();
@@ -3243,7 +3431,7 @@ const PAGE_JS: &str = r##"(() => {
 
   const disintegrateOf = (node) => {
     try {
-      return node?.type === "GROUP" && node.getSharedPluginData(PLUGIN, DISINTEGRATE) ? node : null;
+      return holds(node) && node.getSharedPluginData(PLUGIN, DISINTEGRATE) ? node : null;
     } catch {
       return null;
     }
@@ -3296,9 +3484,7 @@ const PAGE_JS: &str = r##"(() => {
       run: Boolean(run),
     };
     disintegrating = current;
-    try {
-      figma.commitUndo();
-    } catch {}
+    commitUndo(figma);
     try {
       const read = await readPictures(current, figma, source, run, () => disintegrating === current, () => {
         buildDisintegratePanel(current);
@@ -3522,6 +3708,7 @@ const PAGE_JS: &str = r##"(() => {
       source.setSharedPluginData(PLUGIN, ROLE, "source");
       result.setSharedPluginData(PLUGIN, DISINTEGRATE, JSON.stringify(settings));
       result.setSharedPluginData(PLUGIN, OFF, "");
+      fitHolder(result);
       figma.currentPage.selection = [result];
       // For the next effect up a stack being made again
       if (current.run && made && !current.frame) {
@@ -3534,14 +3721,18 @@ const PAGE_JS: &str = r##"(() => {
       if (result && !result.removed) result.setSharedPluginData(PLUGIN, DISINTEGRATE, "");
       const image = current.result;
       const holder = current.wrap ?? current.group;
-      if (holder && !holder.removed) figma.ungroup(holder);
+      // A component or frame it's in stays, as its instances do
+      if (holder && !holder.removed && holder.type === "GROUP") figma.ungroup(holder);
       if (!source.removed) source.remove();
+      fitHolder(holder);
       image.name = image.name.replace(/ disintegrated$/, "");
       figma.currentPage.selection = [image];
     }
-    try {
-      figma.commitUndo();
-    } catch {}
+    // The layer pictures load on goes before the commit, so its removal
+    // isn't left for the next undo step
+    if (current.loader && !current.loader.removed) current.loader.remove();
+    // Under others, it's committed with those made again above it
+    if (!(current.group && settings.editable && underOthers(current.group))) commitUndo(figma);
     closeDisintegrate(current, true);
     if (current.group && settings.editable) restackAbove(figma, current.group);
   };
@@ -4121,7 +4312,7 @@ const PAGE_JS: &str = r##"(() => {
 
   const bitcrushOf = (node) => {
     try {
-      return node?.type === "GROUP" && node.getSharedPluginData(PLUGIN, BITCRUSH) ? node : null;
+      return holds(node) && node.getSharedPluginData(PLUGIN, BITCRUSH) ? node : null;
     } catch {
       return null;
     }
@@ -4173,9 +4364,7 @@ const PAGE_JS: &str = r##"(() => {
       run: Boolean(run),
     };
     crushing = current;
-    try {
-      figma.commitUndo();
-    } catch {}
+    commitUndo(figma);
     try {
       const read = await readPictures(current, figma, source, run, () => crushing === current, () => {
         buildBitcrushPanel(current);
@@ -4291,6 +4480,7 @@ const PAGE_JS: &str = r##"(() => {
       source.setSharedPluginData(PLUGIN, ROLE, "source");
       result.setSharedPluginData(PLUGIN, BITCRUSH, JSON.stringify(settings));
       result.setSharedPluginData(PLUGIN, OFF, "");
+      fitHolder(result);
       figma.currentPage.selection = [result];
       // For the next effect up a stack being made again
       if (current.run && made && !current.frame) {
@@ -4303,14 +4493,18 @@ const PAGE_JS: &str = r##"(() => {
       if (result && !result.removed) result.setSharedPluginData(PLUGIN, BITCRUSH, "");
       const image = current.result;
       const holder = current.wrap ?? current.group;
-      if (holder && !holder.removed) figma.ungroup(holder);
+      // A component or frame it's in stays, as its instances do
+      if (holder && !holder.removed && holder.type === "GROUP") figma.ungroup(holder);
       if (!source.removed) source.remove();
+      fitHolder(holder);
       image.name = image.name.replace(/ bitcrushed$/, "");
       figma.currentPage.selection = [image];
     }
-    try {
-      figma.commitUndo();
-    } catch {}
+    // The layer pictures load on goes before the commit, so its removal
+    // isn't left for the next undo step
+    if (current.loader && !current.loader.removed) current.loader.remove();
+    // Under others, it's committed with those made again above it
+    if (!(current.group && settings.editable && underOthers(current.group))) commitUndo(figma);
     closeBitcrush(current, true);
     if (current.group && settings.editable) restackAbove(figma, current.group);
   };
@@ -4603,7 +4797,7 @@ const PAGE_JS: &str = r##"(() => {
   let filterJob = 0;
   const filterOf = (spec, node) => {
     try {
-      return node?.type === "GROUP" && node.getSharedPluginData(PLUGIN, spec.id) ? node : null;
+      return holds(node) && node.getSharedPluginData(PLUGIN, spec.id) ? node : null;
     } catch {
       return null;
     }
@@ -5075,7 +5269,7 @@ const PAGE_JS: &str = r##"(() => {
     [${BRUSHES}] > div {
       display: flex; align-items: center; gap: 4px; height: 40px; box-sizing: border-box; padding: 8px; border-radius: 13px;
       background: var(--color-bg-toolbar, var(--color-bg, #2c2c2c)); color: var(--color-text, #fff);
-      box-shadow: var(--elevation-200-canvas, 0 3px 8px rgb(0 0 0 / 0.35)); font: 500 11px/16px Inter, system-ui, sans-serif; white-space: nowrap;
+      box-shadow: var(--elevation-200-canvas, 0 3px 8px rgb(0 0 0 / 0.35)); font: 500 11px/16px var(--ligma-font, Inter), system-ui, sans-serif; white-space: nowrap;
     }
     [${BRUSHES}] .divider { align-self: stretch; width: 1px; margin: 0 4px; background: var(--color-border, #444); }
     [${BRUSHES}] .group { display: flex; gap: 2px; }
@@ -5401,9 +5595,7 @@ const PAGE_JS: &str = r##"(() => {
       run: Boolean(run),
     };
     filtering = current;
-    try {
-      figma.commitUndo();
-    } catch {}
+    commitUndo(figma);
     try {
       const read = await readPictures(current, figma, source, run, () => filtering === current, () => {
         buildFilterPanel(current);
@@ -5519,6 +5711,7 @@ const PAGE_JS: &str = r##"(() => {
       source.setSharedPluginData(PLUGIN, ROLE, "source");
       result.setSharedPluginData(PLUGIN, spec.id, JSON.stringify(settings));
       result.setSharedPluginData(PLUGIN, OFF, "");
+      fitHolder(result);
       figma.currentPage.selection = [result];
       // For the next effect up a stack being made again
       if (current.run && made && !current.frame) {
@@ -5530,14 +5723,18 @@ const PAGE_JS: &str = r##"(() => {
       if (result && !result.removed) result.setSharedPluginData(PLUGIN, spec.id, "");
       const image = current.result;
       const holder = current.wrap ?? current.group;
-      if (holder && !holder.removed) figma.ungroup(holder);
+      // A component or frame it's in stays, as its instances do
+      if (holder && !holder.removed && holder.type === "GROUP") figma.ungroup(holder);
       if (!source.removed) source.remove();
+      fitHolder(holder);
       image.name = image.name.replace(` (${spec.name})`, "");
       figma.currentPage.selection = [image];
     }
-    try {
-      figma.commitUndo();
-    } catch {}
+    // The layer pictures load on goes before the commit, so its removal
+    // isn't left for the next undo step
+    if (current.loader && !current.loader.removed) current.loader.remove();
+    // Under others, it's committed with those made again above it
+    if (!(current.group && settings.editable && underOthers(current.group))) commitUndo(figma);
     closeFilter(current, true);
     if (current.group && settings.editable) restackAbove(figma, current.group);
   };
@@ -9454,7 +9651,7 @@ const PAGE_JS: &str = r##"(() => {
   let filling = null;
   const fillOf = (node) => {
     try {
-      return node?.type === "GROUP" && node.getSharedPluginData(PLUGIN, FILL) ? node : null;
+      return holds(node) && node.getSharedPluginData(PLUGIN, FILL) ? node : null;
     } catch {
       return null;
     }
@@ -9843,7 +10040,7 @@ const PAGE_JS: &str = r##"(() => {
     for (let at = 0; at < placed.length; at++) {
       const spot = placed[at];
       const seed = seeds[spot.which];
-      const node = seed.node.clone();
+      const node = copyOf(seed.node);
       node.setSharedPluginData(PLUGIN, ROLE, FILL_ROLE_COPY);
       const color = fillColor(current.settings, at);
       if (color) recolor(node, color);
@@ -9924,9 +10121,7 @@ const PAGE_JS: &str = r##"(() => {
     settings.seeds = [...known].map(([id, weight]) => ({ id, weight }));
     const current = { figma, group, container, source: container, settings, seeds: [], placed: [], kept: group ? group.children.filter((child) => child !== container) : [], wasVisible: container.visible };
     filling = current;
-    try {
-      figma.commitUndo();
-    } catch {}
+    commitUndo(figma);
     try {
       // Read with the shape shown, as hidden layers export nothing
       const hidden = !container.visible;
@@ -10004,6 +10199,7 @@ const PAGE_JS: &str = r##"(() => {
       container.setSharedPluginData(PLUGIN, ROLE, "source");
       result.setSharedPluginData(PLUGIN, FILL, JSON.stringify(settings));
       result.setSharedPluginData(PLUGIN, OFF, "");
+      fitHolder(result);
       figma.currentPage.selection = [result];
     } else {
       for (const node of nodes) node.setSharedPluginData(PLUGIN, ROLE, "");
@@ -10012,11 +10208,15 @@ const PAGE_JS: &str = r##"(() => {
         container.setSharedPluginData(PLUGIN, ROLE, "");
       }
       if (current.wrap && !current.wrap.removed) figma.ungroup(current.wrap);
+      // A component or frame it's in stays, so it's fitted to what's left
+      fitHolder(result);
       figma.currentPage.selection = nodes.length ? nodes : [container];
     }
-    try {
-      figma.commitUndo();
-    } catch {}
+    // The layer pictures load on goes before the commit, so its removal
+    // isn't left for the next undo step
+    if (current.loader && !current.loader.removed) current.loader.remove();
+    // Under others, it's committed with those made again above it
+    if (!(current.group && settings.editable && underOthers(current.group))) commitUndo(figma);
     const count = nodes.length;
     closeFill(current, true);
     if (current.group && settings.editable) restackAbove(figma, current.group);
@@ -10848,7 +11048,7 @@ const PAGE_JS: &str = r##"(() => {
   const VECTOR_ROLE_MADE = "made";
   const vectorOf = (spec, node) => {
     try {
-      return node?.type === "GROUP" && node.getSharedPluginData(PLUGIN, spec.id) ? node : null;
+      return holds(node) && node.getSharedPluginData(PLUGIN, spec.id) ? node : null;
     } catch {
       return null;
     }
@@ -10880,7 +11080,7 @@ const PAGE_JS: &str = r##"(() => {
         } else if (entry.clone !== undefined) {
           node = clones.get(entry.clone)?.shift();
           if (!node) {
-            node = current.seeds[entry.clone].node.clone();
+            node = copyOf(current.seeds[entry.clone].node);
             node.visible = true;
             meta.set(node, { kind: "clone", seed: entry.clone, scale: 1 });
           }
@@ -11091,9 +11291,7 @@ const PAGE_JS: &str = r##"(() => {
     }
     const current = { spec, figma, group, source, settings, kept: group ? group.children.filter((child) => child !== source) : [], made: [], meta: new WeakMap(), wasVisible: group ? true : source.visible, sourceWas: source.visible, seeds: [] };
     vectoring = current;
-    try {
-      figma.commitUndo();
-    } catch {}
+    commitUndo(figma);
     try {
       current.base = source.absoluteTransform;
       current.items = spec.seeds && !spec.ownShape ? [] : shapesOf(source, spec.shadows);
@@ -11212,6 +11410,8 @@ const PAGE_JS: &str = r##"(() => {
       source.setSharedPluginData(PLUGIN, ROLE, "source");
       result.setSharedPluginData(PLUGIN, spec.id, JSON.stringify(settings));
       result.setSharedPluginData(PLUGIN, OFF, "");
+      fitHolder(result);
+      forgetFollowed(result);
       figma.currentPage.selection = [result];
     } else {
       for (const node of made) node.setSharedPluginData(PLUGIN, ROLE, "");
@@ -11223,11 +11423,15 @@ const PAGE_JS: &str = r##"(() => {
       // What's made takes the original's place, unless it shows
       const keep = sourceShown(spec, settings);
       if (!keep && !source.removed) source.remove();
+      // A component or frame it's in stays, so it's fitted to what's left
+      fitHolder(result);
       figma.currentPage.selection = made.length ? (keep ? [source, ...made] : made) : keep ? [source] : [];
     }
-    try {
-      figma.commitUndo();
-    } catch {}
+    // What the effect keeps while open goes before the commit, so its
+    // removal isn't left for the next undo step
+    current.spec.close?.(current);
+    // Under others, it's committed with those made again above it
+    if (!(current.group && settings.editable && underOthers(current.group))) commitUndo(figma);
     closeVector(current, true);
     if (current.group && settings.editable) restackAbove(figma, current.group);
     if (!quiet) figma.notify(spec.done?.(current) ?? `${spec.name} made`, { timeout: 1500 });
@@ -14187,6 +14391,7 @@ const PAGE_JS: &str = r##"(() => {
       const old = group.children.filter((child) => child !== source);
       syncMade(current, spec.make(current) ?? []);
       for (const node of old) if (!node.removed) node.remove();
+      fitHolder(group);
     } finally {
       spec.close?.(current);
     }
@@ -14211,6 +14416,22 @@ const PAGE_JS: &str = r##"(() => {
   let following = [];
   let followFound = 0;
   const followed = new Map();
+  // Once Ligma makes an effect again itself, in its panel or by making the
+  // stack again, what it made is new to the follower, which would otherwise
+  // take its new layers, under the same group, frame or component, for an
+  // undo, and undo it. It's taken as made for the original as it is now,
+  // right away, so a change to the original before the next look is still
+  // followed
+  const forgetFollowed = (group) => {
+    try {
+      const source = effectOf(group)?.spec?.follows ? sourceOf(group) : null;
+      if (!source) return followed.delete(group.id);
+      const sig = shapeSignature(source, group);
+      followed.set(group.id, { sig, changed: 0, built: null, undos: 0, made: new Map([[sig, madeSignature(group, source)]]) });
+    } catch {
+      followed.delete(group.id);
+    }
+  };
   setInterval(() => {
     try {
       const figma = api();
@@ -14221,7 +14442,7 @@ const PAGE_JS: &str = r##"(() => {
         followFound = now;
         const keys = EFFECTS.filter((effect) => effect.spec?.follows).map((effect) => effect.id);
         try {
-          following = figma.currentPage.findAllWithCriteria({ types: ["GROUP"], sharedPluginData: { namespace: PLUGIN, keys } });
+          following = figma.currentPage.findAllWithCriteria({ types: HOLDERS, sharedPluginData: { namespace: PLUGIN, keys } });
         } catch {
           following = [];
         }
@@ -14294,12 +14515,13 @@ const PAGE_JS: &str = r##"(() => {
   // The source inside an effect's group
   const sourceOf = (group) => group.children.find((child) => child.getSharedPluginData(PLUGIN, ROLE) === "source") ?? null;
   // The stack `node` is in, outermost first: each an effect's group whose
-  // source is the next
-  const stackOf = (node) => {
+  // source is the next. `bounded`, it stops at a component, for what an
+  // instance of it shows
+  const stackOf = (node, bounded = false) => {
     if (!node) return [];
     if (!effectOf(node) && node.parent && effectOf(node.parent)) node = node.parent;
     if (!effectOf(node)) return [];
-    while (node.parent && effectOf(node.parent) && sourceOf(node.parent) === node) node = node.parent;
+    while (!(bounded && node.type === "COMPONENT") && node.parent && effectOf(node.parent) && sourceOf(node.parent) === node) node = node.parent;
     const stack = [];
     for (let at = node; at && effectOf(at); at = sourceOf(at)) stack.push(at);
     return stack;
@@ -14317,20 +14539,63 @@ const PAGE_JS: &str = r##"(() => {
       keeps = Boolean(effect?.keepsSource?.(effect.saved(group)));
     } catch {}
     for (const child of group.children) child.visible = child === source ? off || keeps : !off;
+    fitHolder(group);
   };
 
-  // Makes the stack again from `base` with `layers`, outermost first, each
-  // { effect, settings, off }, in place of `outer`. `base` is copied, so
-  // the old stack shows until the new one's made
-  let restacking = false;
-  const restack = async (figma, outer, base, layers) => {
-    if (restacking || repeating || disintegrating || crushing || filtering || filling || vectoring) return;
-    restacking = true;
-    showSection();
+  // A layer in an instance, or the instance, made from an effect's
+  // component or a component with one in it, stands for the effect in the
+  // main component, the one that can be changed. Not one from a library
+  const mainOf = (node) => {
+    try {
+      if (node?.type === "INSTANCE") {
+        const main = node.mainComponent;
+        if (main && !main.removed && !main.remote) {
+          if (effectOf(main)) return main;
+          // One whose own effect was removed holds just what it was made
+          // from, which can be an effect itself
+          const [only] = main.children;
+          if (main.children.length === 1 && effectOf(only)) return only;
+        }
+      }
+      // An instance inside another goes on to the effect its outer one's
+      // component holds, but one on the canvas stays itself
+      if (!node?.id.startsWith("I")) return null;
+      // The layer it's shown from, then up to the nearest effect, inside
+      // the component: one the component itself is in, as a Repeater
+      // repeating it, isn't what the instance shows
+      let found = null;
+      for (let at = window.figma.getNodeById(node.id.split(";").at(-1)); at && at.type !== "PAGE"; at = at.parent) {
+        if (at.removed) return null;
+        if (!found && effectOf(at)) found = at;
+        if (at.type === "COMPONENT") return at.remote ? null : found;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  };
+  // Selects `node`, on its page, in view, as Go to main component does
+  const goTo = async (figma, node) => {
+    let page = node.parent;
+    while (page && page.type !== "PAGE") page = page.parent;
+    if (page && page !== figma.currentPage) await figma.setCurrentPageAsync(page);
+    figma.currentPage.selection = [node];
+    figma.viewport.scrollAndZoomIntoView([node]);
+  };
+
+  // Makes `outer` again from `base` with `layers`, outermost first, each
+  // { effect, settings, off }, and gives what's made. `base` is copied, so
+  // the old one shows until the new one's made
+  const remake = async (figma, outer, base, layers) => {
     const parent = outer.parent;
     let top = null;
+    let copy = null;
+    let swapped = false;
     try {
-      top = base.clone();
+      top = copy = base.clone();
+      // Paired now, as they're copied, so a change to the original while
+      // the stack's made can't pair them otherwise
+      const mains = mainsOf(base, copy);
       parent.insertChild(parent.children.indexOf(outer), top);
       // A copy of a layer in a group, moved out of it, is placed as if the
       // group were at the page's origin, so it's put back where it was
@@ -14341,20 +14606,110 @@ const PAGE_JS: &str = r##"(() => {
         figma.currentPage.selection = [top];
         await effect.open(figma, false, settings);
         const made = figma.currentPage.selection[0];
-        if (!made || made === top || !effectOf(made)) throw new Error("not made");
+        // Made from what was given, not some other effect's group that
+        // came to be selected meanwhile
+        if (!made || made === top || !effectOf(made) || sourceOf(made) !== top) throw new Error("not made");
         top = made;
         if (off) setOff(top, true);
       }
-      // Where the old one was, as it was
-      top.visible = outer.visible;
-      outer.remove();
+      // The original goes where its copy is, so it stays the layer it was:
+      // a main component keeps its instances, and links, comments and
+      // effects that point at it or what's in it still do
+      if (!base.removed && !copy.removed) {
+        const home = copy.parent;
+        const at = copy.absoluteTransform;
+        home.insertChild(home.children.indexOf(copy), base);
+        base.relativeTransform = relativeFor(home, at);
+        base.visible = copy.visible;
+        const keys = new Set([...base.getSharedPluginDataKeys(PLUGIN), ...copy.getSharedPluginDataKeys(PLUGIN)]);
+        for (const key of keys) base.setSharedPluginData(PLUGIN, key, copy.getSharedPluginData(PLUGIN, key));
+        // Instances made of the copy, or of a main component in it, as a
+        // Repeater's copies, are made instances of the original's
+        if (mains.size && top !== copy && "findAll" in top)
+          for (const node of top.findAll((node) => node.type === "INSTANCE")) {
+            const main = mains.get(node.mainComponent?.id);
+            if (main && !main.removed) node.swapComponent(main);
+          }
+        if (top === copy) top = base;
+        copy.remove();
+        swapped = true;
+      }
+      if (outer.type === "GROUP") {
+        // Where the old one was, as it was. Figma may have removed it
+        // already, if taking the original out left it empty
+        top.visible = outer.visible;
+        if (!outer.removed) outer.remove();
+        return top;
+      }
+      // A component or frame stays, so its instances do: what's made goes
+      // into it in place of what was, with what's saved with it. What was
+      // is only taken out once what's made is in, and what's saved swapped
+      // last, so stopping part way loses neither. With no effects left
+      // it's just what they were made from
+      const made = effectOf(top) && top.type === "GROUP";
+      const saved = new Map(made ? top.getSharedPluginDataKeys(PLUGIN).map((key) => [key, top.getSharedPluginData(PLUGIN, key)]) : []);
+      const old = [...outer.children];
+      for (const child of made ? [...top.children] : [top]) {
+        const at = child.absoluteTransform;
+        outer.appendChild(child);
+        child.relativeTransform = relativeFor(outer, at);
+      }
+      for (const child of old) if (!child.removed) child.remove();
+      // Being an effect's source, inside its group, isn't what's made
+      for (const key of outer.getSharedPluginDataKeys(PLUGIN)) if (!saved.has(key) && key !== ROLE) outer.setSharedPluginData(PLUGIN, key, "");
+      for (const [key, value] of saved) outer.setSharedPluginData(PLUGIN, key, value);
+      // Figma removes a group once it's empty
+      if (made && !top.removed) top.remove();
+      fitHolder(outer);
+      return outer;
+    } catch (error) {
+      try {
+        // Once the original's in what was made, that stays rather than
+        // taking it away too
+        if (top && !top.removed && top !== outer && !(swapped && !base.removed)) top.remove();
+      } catch {}
+      throw error;
+    }
+  };
+
+  // Makes the stack `outer` tops again from `base`, one of the stack or
+  // the original under it, with `layers` in place of those above `base`.
+  // A frame or component in it stays, as `outer` does, holding the
+  // effects at its depth, so each is made again in place, the deepest
+  // first, from what's under it
+  let restacking = false;
+  const busy = () => restacking || repeating || disintegrating || crushing || filtering || filling || vectoring;
+  // Not while an effect's open or the stack's being made, and then the
+  // panel's drawn again, as a dropped row stays where it was dropped
+  const refuse = (figma) => {
+    if (!restacking) figma.notify("Close the open effect first", { timeout: 2000 });
+    sectionKey = "";
+    showSection();
+  };
+  const restack = async (figma, outer, base, layers) => {
+    if (busy()) return refuse(figma);
+    restacking = true;
+    showSection();
+    try {
+      const stack = stackOf(outer);
+      const end = stack.includes(base) ? stack.indexOf(base) : stack.length;
+      const starts = [0];
+      for (let i = 1; i < end; i++) if (stack[i].type !== "GROUP") starts.push(i);
+      let top = base;
+      for (let j = starts.length - 1; j >= 0; j--) {
+        const under = top;
+        top = await remake(figma, stack[starts[j]], under, layers.slice(starts[j], starts[j + 1] ?? end));
+        // Each part's what was just made, so the follower doesn't take it
+        // for an undo, even if one above it then fails. What it's made
+        // from isn't, so an edit to it still waiting is still followed
+        for (let at = top; at && at !== under && effectOf(at); at = sourceOf(at)) forgetFollowed(at);
+      }
       figma.currentPage.selection = [top];
       try {
         figma.commitUndo();
       } catch {}
     } catch {
       try {
-        if (top && !top.removed && top !== outer) top.remove();
         if (!outer.removed) figma.currentPage.selection = [outer];
       } catch {}
       figma.notify("Couldn't change the effects", { timeout: 2000 });
@@ -14436,6 +14791,14 @@ const PAGE_JS: &str = r##"(() => {
       selected = state.on && figma ? figma.currentPage.selection.length : 0;
       stack = selected === 1 ? stackOf(only) : [];
     } catch {}
+    // An instance shows its main component's, and changing them goes there
+    let main = null;
+    if (!stack.length && selected === 1) {
+      main = mainOf(only);
+      try {
+        stack = main ? stackOf(main, true) : [];
+      } catch {}
+    }
     // Shown for any selection, as Figma's own sections are, with only its
     // title and + till an effect's applied
     if (!selected || !anchor) {
@@ -14447,7 +14810,7 @@ const PAGE_JS: &str = r##"(() => {
     }
     if (!sectionStyle.isConnected) document.head.append(sectionStyle);
     const layers = layersOf(stack);
-    const key = (stack.length ? layers.map(({ group, settings, off }) => group.id + off + JSON.stringify(settings)).join("|") : "empty") + restacking;
+    const key = (stack.length ? layers.map(({ group, settings, off }) => group.id + off + JSON.stringify(settings)).join("|") : "empty") + restacking + (main ? only.id : "");
     if (section && section.previousElementSibling === anchor && key === sectionKey) return;
     sectionKey = key;
     section ??= document.createElement("div");
@@ -14461,7 +14824,7 @@ const PAGE_JS: &str = r##"(() => {
     add.setAttribute("aria-label", "Add a Ligma effect");
     Object.assign(add.dataset, { tooltip: "Add effect", tooltipType: "text" });
     add.addEventListener("click", () => {
-      if (stack.length) figma.currentPage.selection = [stack[0]];
+      if (stack.length && !main) figma.currentPage.selection = [stack[0]];
       openMenu(add);
     });
     if (!stack.length) {
@@ -14482,10 +14845,20 @@ const PAGE_JS: &str = r##"(() => {
       card.querySelector(".name").textContent = layer.effect.name;
       card.querySelector(".about").textContent = layer.effect.summary(layer.settings);
       card.setAttribute("aria-label", `Edit ${layer.effect.name}`);
-      card.addEventListener("click", () => {
+      card.addEventListener("click", async () => {
+        try {
+          if (main) await goTo(figma, layer.group);
+        } catch {
+          return;
+        }
         figma.currentPage.selection = [layer.group];
         layer.effect.open(figma, true);
       });
+      // Hiding, removing and reordering are done on the main component
+      if (main) {
+        grip.remove();
+        return;
+      }
       const eye = row.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "icon-button eye", innerHTML: layer.off ? EYE_SHUT : EYE }));
       eye.setAttribute("aria-label", "Toggle visibility");
       Object.assign(eye.dataset, { tooltip: "Toggle visibility", tooltipType: "text" });
@@ -14500,6 +14873,7 @@ const PAGE_JS: &str = r##"(() => {
           showSection();
         } else {
           // One under others: those above are made again from it
+          if (busy()) return refuse(figma);
           setOff(layer.group, !layer.off);
           restack(figma, stack[0], layer.group, layers.slice(0, i));
         }
@@ -14507,7 +14881,8 @@ const PAGE_JS: &str = r##"(() => {
       const remove = row.appendChild(Object.assign(document.createElement("button"), { type: "button", className: "icon-button remove", innerHTML: REMOVE }));
       remove.setAttribute("aria-label", `Remove ${layer.effect.name}`);
       Object.assign(remove.dataset, { tooltip: "Remove", tooltipType: "text" });
-      remove.addEventListener("click", () => restack(figma, stack[0], base, layers.filter((_, j) => j !== i)));
+      // Those under it stay as they are, so it's made again from the next
+      remove.addEventListener("click", () => restack(figma, stack[0], stack[i + 1] ?? base, layers.slice(0, i)));
       // Dragging a row moves it among the others, and letting go makes the
       // stack again in the new order
       grip.addEventListener("pointerdown", (event) => {
@@ -14542,7 +14917,8 @@ const PAGE_JS: &str = r##"(() => {
             row.style.transform = `translateY(${(to - i) * height}px)`;
             const order = [...layers];
             order.splice(to, 0, order.splice(i, 1)[0]);
-            restack(figma, stack[0], base, order);
+            const under = Math.max(i, to) + 1;
+            restack(figma, stack[0], stack[under] ?? base, order.slice(0, under));
           },
           { once: true },
         );

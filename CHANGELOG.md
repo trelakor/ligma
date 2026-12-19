@@ -2,7 +2,7 @@
 
 Every release needs a section here, headed `## <version> - <date>`, before it's tagged. The release workflow puts that section in the GitHub release notes and fails without it.
 
-## 0.47.0 - 2026-11-29
+## 0.49.0 - 2026-12-19
 
 - Ligma adjustments, in Settings > Images > Adjustments, adds adjustments to image fills and strokes, in a section of their own under the sliders of Figma's image picker: Levels, Curves, Presence (Texture, Clarity, Dehaze), Sharpen, Vibrance, Hue/Saturation, Color Balance, Black & White, Photo Filter, Channel Mixer, Color Lookup, Selective Color, Vignette, Invert and Gradient Map. It's on until you switch it off.
 - A change shows on the canvas as you drag, and the file follows, so others in it see it move. The image is made again on your GPU, and the original is kept as a hidden paint right below it, so the layer stays a plain image fill anyone can edit, with or without Ligma.
@@ -11,6 +11,45 @@ Every release needs a section here, headed `## <version> - <date>`, before it's 
 - Color Lookup has 24 looks, and Load 3D LUT for a .cube, .3dl or .look file.
 - `Ctrl+C` (`Cmd+C` on macOS) copies the adjustments you've picked, Shift-click to pick more than one, and `Ctrl+V` pastes them onto every image selected. Copy and paste adjustments carries them too.
 - Everyone in the file with Ligma sees the adjustments left on an image and can carry on editing them, and undo puts them back as they were.
+
+## 0.48.0 - 2026-12-18
+
+- Ligma runs on Linux, on x86_64 and ARM64. It brings Chromium along, as Linux has no system webview that draws Figma's canvas fast enough. It runs natively on Wayland, and on X11, in frameless windows that move, resize and snap through the desktop. Tabs, split view, sign-in, themes, downloads, notifications, Discord, game mode and the image tools all work there.
+- Linux releases come as an AppImage, a .deb (Debian, Ubuntu), an .rpm (Fedora, openSUSE) and an Arch package (Arch, Manjaro). `curl -fsSL https://www.useligma.com/install.sh | sh` installs the right one for your processor and distro. Each one updates itself, and the packages ask for your password to install an update. They need glibc 2.39 or later: Ubuntu 24.04, Debian 13, Fedora 40 or later.
+- Settings > Appearance > Interface > Font swaps Inter, Figma's interface font, for any installed font or Google Font, across Figma and Ligma's own windows. Your designs' fonts, Figma's code font and the canvas keep theirs.
+- 3D layers show their cube icon, and frame colors show, in Figma's newer layers panel, used in Design mode.
+- Making a 3D layer's image again shows it when an earlier edit had left it hidden.
+- A search on All in the Actions panel lists the matching development plugins too, where they only showed on Plugins & widgets.
+- On macOS, switching back to a tab hidden for more than 5 minutes works with Effects on, where it could close Ligma.
+
+## 0.47.0 - 2026-12-17
+
+- Drop a GLB, glTF, OBJ, FBX or STL file on the canvas to place it as a layer showing the model, with its .mtl, .bin and textures. FBX files bring their meshes, materials and textures, binary or text, from 2006 on. The files a model names are found in its folder by themselves, and a downloaded .zip can be dropped as it is. The model is kept on the layer, so anyone with Ligma can edit it again; without Ligma it's a plain image.
+- A dropped model's panel opens as it's placed, and Edit 3D in the image bar opens it again. Drag the preview to turn it, scroll to scale it, or focus it and use the arrow keys. 3D layers show a cube in the layers panel.
+- Lights mode places each light: drag suns round the model and point lights through the scene, up to eight, each with its intensity, color and size. Presets set the lighting whole, from Studio and Soft to Sunset and Night, and Copy lighting carries it to another 3D layer.
+- Standard is quick to draw. Enhanced draws as Blender's Eevee does, at about the same cost: soft shadows, contact shadows where parts touch and shade in the creases.
+- Materials take a texture each, picked or dropped on their row, and a model's own textures can be turned off. Plain gives the colors and textures way to one color, and Glass makes the model clear or frosted glass. Highlights are Realistic, as light really reflects, or Stylized, as bright as Specular says. Shading can be Cel, in flat bands as a cartoon, Halftone dots, Sketch hatching, plasticine Clay whose lumps move the surface itself, with fingerprints, Warm & cool, or Unlit, as the textures were painted, with a shadow color of its own, and Ink draws a line round the outline and creases.
+- Models without smooth normals, as STL files come, or saved with flat faces, are smoothed, keeping their sharp edges.
+- Repeater can spread copies out to both sides of the original, mirrored, so arcs come out centered rather than leaning one way. Pick Both sides under Spread, or the new Centered preset for a row of cards fanned like a hand.
+- Ligma effects stay editable after you make them into a component, where the effect went away from the Ligma Effects section and couldn't be changed. Removing or reordering effects keeps the component, so its instances stay too.
+- Selecting an instance of that component lists its effects, and opening one takes you to the main component to change it.
+- Removing, hiding or reordering effects keeps the layer they're made from, where it was swapped for a copy. Links, comments and instances of it stay.
+- One undo takes back a whole remove, hide or reorder in Ligma Effects, or a change to an effect under others, where it took several and showed half-made layers on the way.
+- Repeating a main component, or filling or scattering with one, makes instances of it rather than a new main component for every copy.
+- Reordering Ligma Effects while an effect is open says to close it first, where the rows stayed in the dropped order though nothing changed.
+- Saved plugins and widgets are back in the left sidebar and run from there again, after a Figma update hid them. Clicking a widget puts it on the canvas, and Remove takes a plugin off your saved list.
+- Development plugins are listed in the Actions panel again, and its Development filter shows only them.
+- Ligma's image tools show in the image bar for a selected image in free projects again, after another Figma update took them away.
+- People on other pages show on the pages list again, and clicking one follows them.
+
+## 0.46.5 - 2026-12-15
+
+- Ligma's image tools are back in the bar above the toolbar for a selected image in free projects: Select object, Remove background, Vectorize, Heal, Upscale and Copy and Paste adjustments. Since a Figma update the bar showed only Figma's paid AI actions.
+
+## 0.46.4 - 2026-12-15
+
+- A Figma tab that runs out of memory reloads by itself, where it closed all of Ligma. It happened most in heavy use, such as AI tools working in a file.
+- Upscaling an image works the first time after its model downloads, where it closed Ligma.
 
 ## 0.46.3 - 2026-11-26
 

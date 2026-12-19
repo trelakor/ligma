@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Ligma: a lightweight Figma desktop app for macOS and Windows</title>
-<meta name="description" content="Ligma is a free, open-source Figma desktop app for macOS and Windows, 16 MB installed. Tabs, split view, nine color themes, plugins in the sidebar and Discord presence.">
+<title>Ligma: a lightweight Figma desktop app for macOS, Windows and Linux</title>
+<meta name="description" content="Ligma is a free, open-source Figma desktop app for macOS, Windows and Linux, 16 MB installed on macOS. Tabs, split view, nine color themes, plugins in the sidebar and Discord presence.">
 <link rel="canonical" href="https://www.useligma.com/">
 <link rel="icon" href="/favicon.ico" sizes="48x48">
 <link rel="icon" href="/favicon-96.png" type="image/png" sizes="96x96">
@@ -18,7 +18,7 @@
 <meta property="og:image" content="https://www.useligma.com/social-cover.png">
 <meta property="og:image:width" content="1280">
 <meta property="og:image:height" content="640">
-<meta property="og:image:alt" content="Ligma. Same Figma. Lighter. For macOS and Windows">
+<meta property="og:image:alt" content="Ligma. Same Figma. Lighter. For macOS, Windows and Linux">
 <meta name="twitter:card" content="summary_large_image">
 <script type="application/ld+json">
 [
@@ -32,11 +32,11 @@
     "@context": "https://schema.org",
     "@type": "SoftwareApplication",
     "name": "Ligma",
-    "description": "A lightweight, open-source Figma desktop app for macOS and Windows, with tabs, split view, nine color themes, plugins in the left sidebar and Discord Rich Presence",
+    "description": "A lightweight, open-source Figma desktop app for macOS, Windows and Linux, with tabs, split view, nine color themes, plugins in the left sidebar and Discord Rich Presence",
     "url": "https://www.useligma.com/",
     "downloadUrl": "https://github.com/trelakor/ligma/releases/latest",
     "image": "https://www.useligma.com/social-cover.png",
-    "operatingSystem": "macOS, Windows",
+    "operatingSystem": "macOS, Windows, Linux",
     "applicationCategory": "DesignApplication",
     "license": "https://opensource.org/licenses/MIT",
     "isAccessibleForFree": true,
@@ -600,7 +600,7 @@
   .faq + .site-links { margin-top: clamp(72px, 9vw, 112px); }
 
   /* Install */
-  .install { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: clamp(24px, 4vw, 48px); }
+  .install { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: clamp(24px, 4vw, 48px); }
   .os { padding-top: 24px; border-top: 2px solid var(--ink); }
   .os h3 { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; }
   .os h3 small { font: 500 14px/1 var(--text); color: var(--ink-2); letter-spacing: 0; }
@@ -1311,8 +1311,8 @@
           <h2 id="ai-heading">Free AI image tools, on your computer</h2>
           <p class="lede">Figma asks for a paid plan in free projects. Ligma puts its own in the same spots in the image bar, running on your computer, so your images never leave it.</p>
           <ol class="steps">
-            <li data-step="1"><svg class="icon"><use href="#i-object"/></svg><b>Select object</b><span>Click, brush or lasso an object, then isolate it on its own layer or erase it</span><small>SAM 2.1, on Windows and Apple silicon</small></li>
-            <li data-step="2"><svg class="icon"><use href="#i-cutout"/></svg><b>Remove background</b><span>Cuts out the subject and keeps the original hidden underneath</span><small>Apple's Vision on macOS 14 and later, BiRefNet on Windows</small></li>
+            <li data-step="1"><svg class="icon"><use href="#i-object"/></svg><b>Select object</b><span>Click, brush or lasso an object, then isolate it on its own layer or erase it</span><small>SAM 2.1, on Windows, Linux and Apple silicon</small></li>
+            <li data-step="2"><svg class="icon"><use href="#i-cutout"/></svg><b>Remove background</b><span>Cuts out the subject and keeps the original hidden underneath</span><small>Apple's Vision on macOS 14 and later, BiRefNet on Windows and Linux</small></li>
             <li data-step="3"><svg class="icon"><use href="#i-vector"/></svg><b>Vectorize</b><span>Traces it into flat-colored shapes, then recolor or cut down the colors</span><small>Ligma's own tracer, nothing to download</small></li>
           </ol>
           <p class="note">Ligma asks before downloading a model the first time one is needed.</p>
@@ -1437,6 +1437,14 @@
           <li>If SmartScreen warns, choose <b>More info → Run anyway</b>.</li>
         </ol>
       </div>
+      <div class="os" data-os="linux">
+        <h3>Linux <small>x86_64 and ARM64</small></h3>
+        <ol>
+          <li>Run <code>curl -fsSL https://www.useligma.com/install.sh | sh</code>, which installs the package for your processor and distro.</li>
+          <li>Or download the <code>.AppImage</code>, make it executable and run it.</li>
+          <li>Or install the <code>.deb</code> (Debian, Ubuntu), <code>.rpm</code> (Fedora, openSUSE) or <code>.pkg.tar.zst</code> (Arch, Manjaro) package.</li>
+        </ol>
+      </div>
     </div>
   </section>
 
@@ -1485,7 +1493,7 @@
     </details>
     <details class="qa">
       <summary><h3>Does Ligma run on Linux?</h3><span class="chev" aria-hidden="true"><svg><use href="#i-chev-down"/></svg></span></summary>
-      <p>Not at the moment. Ligma runs on macOS, Apple silicon and Intel, and on Windows.</p>
+      <p>Yes. Ligma runs on Linux on x86_64 and ARM64, as an AppImage or a .deb, .rpm or Arch package, and on macOS, Apple silicon and Intel, and Windows. Linux has no system Chromium webview, so there Ligma brings Chromium along.</p>
     </details>
     <details class="qa">
       <summary><h3>How does it update?</h3><span class="chev" aria-hidden="true"><svg><use href="#i-chev-down"/></svg></span></summary>
@@ -2009,11 +2017,14 @@
     const ua = navigator.userAgentData?.platform || navigator.platform || navigator.userAgent;
     const mac = /Mac/i.test(ua);
     const win = /Win/i.test(ua);
-    const os = mac ? "macOS" : win ? "Windows" : null;
+    // Not Android, which says Linux too
+    const linux = !mac && !win && /Linux/i.test(ua) && !/Android/i.test(navigator.userAgent);
+    const os = mac ? "macOS" : win ? "Windows" : linux ? "Linux" : null;
     const buttons = document.querySelectorAll("[data-download] span");
     if (os) {
       buttons.forEach((span) => (span.textContent = `Download for ${os}`));
       if (win) $("install-os").prepend(document.querySelector('[data-os="win"]'));
+      if (linux) $("install-os").prepend(document.querySelector('[data-os="linux"]'));
     }
     try {
       const res = await fetch("https://api.github.com/repos/trelakor/ligma/releases/latest");
@@ -2021,8 +2032,18 @@
       const release = await res.json();
       const dmg = release.assets.find((a) => a.name.endsWith(".dmg"));
       const exe = release.assets.find((a) => a.name.endsWith("-setup.exe"));
-      const mine = mac ? dmg : win ? exe : null;
-      const other = mac ? exe : win ? dmg : null;
+      // The AppImage for this processor. Chromium's navigator.platform and
+      // user agent always say x86_64, but userAgentData tells the real one.
+      // There's none for 32-bit ARM
+      let system = `${navigator.platform} ${navigator.userAgent}`;
+      try {
+        const { architecture, bitness } = await navigator.userAgentData.getHighEntropyValues(["architecture", "bitness"]);
+        if (architecture) system = architecture === "arm" && bitness === "64" ? "arm64" : architecture;
+      } catch {}
+      const suffix = /aarch64|arm64/i.test(system) ? "_aarch64.AppImage" : /arm/i.test(system) ? null : "_amd64.AppImage";
+      const appImage = suffix && release.assets.find((a) => a.name.endsWith(suffix));
+      const mine = mac ? dmg : win ? exe : linux ? appImage : null;
+      const other = mac ? exe : win || linux ? dmg : null;
       const mb = (asset) => `${(asset.size / 1e6).toFixed(1)} MB`;
       if (mine) {
         for (const link of document.querySelectorAll("[data-download]")) link.href = mine.browser_download_url;

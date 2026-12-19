@@ -21,7 +21,9 @@
 //!
 //! Clipping takes a window region on Windows, which clips clicks too. On
 //! macOS it takes a layer mask, with `hitTest:` patched to match (see
-//! wkwebview.rs)
+//! wkwebview.rs). On Linux the page is masked, and passes the pointer
+//! outside its region on to the page beneath (see `clip` in
+//! runtime-electron)
 //!
 //! Which tabs are split lives with the tabs (see tabs.rs). A tab dragged
 //! over either half of a window's canvas splits it with the tab there;
@@ -330,7 +332,7 @@ const GEOMETRY_JS: &str = r#"(() => {
   };
   const SHAPES = [
     '[data-testid="design-toolbelt-wrapper"] [role="toolbar"]',
-    '[data-secondary-toolbelt="true"] [class*="secondary_toolbelt--secondaryToolbeltContainer"]',
+    '[data-secondary-toolbelt="true"] > div',
     // Ligma's own bars in its place, while recoloring or picking objects
     "[data-ligma-recolor] > div",
     '[data-ligma-objects=""] > div',
@@ -391,6 +393,7 @@ impl Region {
         subtract_all(self.add.iter().map(rect).collect(), &cut)
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     fn scaled(&self, by: f64) -> Region {
         let scale = |shapes: &[Shape]| shapes.iter().map(|s| s.map(|v| v * by)).collect();
         Region { add: scale(&self.add), cut: scale(&self.cut) }
@@ -468,8 +471,8 @@ fn regions(size: (f64, f64), geometry: Option<Geometry>, zoom: f64, ratio: f64, 
 /// repaints the page
 static APPLIED: Mutex<Option<HashMap<u32, Option<Region>>>> = Mutex::new(None);
 
-/// Clips tab `id`'s `webview` to `region`, or unclips it. On Windows with
-/// its rounded corners; on macOS square
+/// Clips tab `id`'s `webview` to `region`, or unclips it. On Windows and
+/// Linux with its rounded corners; on macOS square
 fn clip(id: u32, webview: &Webview, region: Option<Region>) {
     {
         let mut applied = APPLIED.lock().unwrap();
@@ -489,8 +492,8 @@ fn clip(id: u32, webview: &Webview, region: Option<Region>) {
     }
     #[cfg(target_os = "macos")]
     crate::wkwebview::clip(webview, region.map(|region| region.rects()));
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let _ = (webview, region);
+    #[cfg(target_os = "linux")]
+    crate::electron::clip(webview, region);
 }
 
 /// Halves tab webviews were last placed in, by tab, without uniform
@@ -650,7 +653,7 @@ pub fn canvas_on_screen(app: &AppHandle, window: &Window, active: u32) -> Option
 }
 
 /// The window marking where a dragged tab would go in a split
-const HINT: &str = "split-hint";
+pub const HINT: &str = "split-hint";
 
 /// Marks `rect`, in screen pixels, over `owner`, as where a dragged tab
 /// would go
@@ -668,13 +671,16 @@ pub fn show_hint(app: &AppHandle, owner: &Window, rect: Rect) {
                 .resizable(false)
                 .skip_taskbar(true)
                 .shadow(false);
-            // See-through on Windows; macOS needs private API for that, so
-            // there the window is faded instead
-            #[cfg(windows)]
+            // See-through on Windows and Linux; macOS needs private API for
+            // that, so there the window is faded instead
+            #[cfg(not(target_os = "macos"))]
             {
                 builder = builder.transparent(true);
             }
-            #[cfg(not(windows))]
+            // Over the page it marks, it takes the dragged tab from it
+            #[cfg(target_os = "linux")]
+            crate::electron::add_tab_drops(builder.runtime_specific_attributes_mut(), app, HINT);
+            #[cfg(target_os = "macos")]
             {
                 let brand = crate::tabs::theme(app).and_then(|theme| crate::settings::theme_color(&theme, "brand"));
                 builder = builder.background_color(brand.unwrap_or(tauri::window::Color(13, 153, 255, 255)));
@@ -739,7 +745,7 @@ pub fn watch(app: AppHandle) {
     let mut was_down = false;
     for tick in 0u64.. {
         std::thread::sleep(std::time::Duration::from_millis(16));
-        let down = crate::tabs::mouse_down();
+        let down = crate::tabs::mouse_down(&app);
         if !down && !was_down && tick % 6 != 0 {
             continue;
         }
@@ -800,7 +806,7 @@ fn carry(app: &AppHandle, from: u32) {
     let mut last = None;
     // In the target's half, or else the source's
     let mut there = true;
-    while crate::tabs::mouse_down() {
+    while crate::tabs::mouse_down(app) {
         let (Ok(at), Ok(origin), Ok(factor)) = (app.cursor_position(), window.inner_position(), window.scale_factor()) else {
             break;
         };

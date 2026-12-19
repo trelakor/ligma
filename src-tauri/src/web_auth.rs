@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use block2::RcBlock;
 use objc2::runtime::{AnyClass, AnyObject, AnyProtocol, Bool, ClassBuilder, Sel};
 use objc2::{class, msg_send, sel};
-use tauri::{AppHandle, Url};
+use tauri::{AppHandle, Manager, Url};
 
 #[link(name = "AuthenticationServices", kind = "framework")]
 extern "C" {}

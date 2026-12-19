@@ -581,13 +581,15 @@ const RUNNER_JS: &str = r#"(spec, main) => {
 /// plugins: each with a Development badge, its commands in a menu when it
 /// has some, and Remove in its … menu. The panel's filter gets a
 /// Development option that lists only them, with Import from manifest…
+/// A search on All shows the ones that match first among its results,
+/// where Figma lists the saved plugins that match
 ///
 /// Figma's panel is React's, so this only adds its own nodes next to
 /// Figma's and styles them with the class names Figma's rows use (taken
 /// from a row on screen when there is one). The Development filter hides
 /// Figma's rows and relabels the filter button with CSS, leaving Figma's
 /// nodes alone. Clicks go to Ligma as `SIGNAL_HOST` links: through
-/// `window.open` (`on_new_window`) on Windows, and on macOS as an iframe
+/// `window.open` (`on_new_window`) on Windows and Linux, and on macOS as an iframe
 /// load, which WKWebView reports to `on_navigation`
 ///
 /// The editor's left rail gets a button under Figma's for each of these
@@ -623,6 +625,8 @@ const PAGE_JS: &str = r##"(() => {
   let actionsOpen = false;
   // The Development filter is on
   let devOnly = false;
+  // The rows are among the results of a search on All
+  let onAll = false;
   // Figma's own filter: 0 All, 1 Plugins, 2 Widgets
   let figmaFilter = 0;
 
@@ -648,6 +652,14 @@ const PAGE_JS: &str = r##"(() => {
     filterLabel: "xb3r6kr xlyipyv x1lliihq",
     check: "base--check--OK8b1",
   };
+  // The Actions panel's list in `root`, which holds its sections of plugins
+  // (saved, suggested, from Community) and, first, Ligma's
+  const actionsList = (root) =>
+    root?.querySelector('[data-testid$="-extensions-section"]')?.parentElement ?? root?.querySelector('[class*="list--list"]') ?? null;
+  // The list of results of a search on All, its rows Figma's menu items
+  const allResults = (root) => root?.querySelector('[data-testid^="fullscreen-menu-item-"]')?.parentElement?.parentElement ?? null;
+  // Figma's rows in either list
+  const FIGMA_ROW = '[data-testid="extension-list-item"], button:has(> [data-testid^="fullscreen-menu-item-"])';
   const harvest = (list) => {
     const row = list.querySelector('div[data-testid="extension-list-item"]');
     const button = row?.querySelector("button");
@@ -672,9 +684,9 @@ const PAGE_JS: &str = r##"(() => {
 
   const STYLE = `
     #ligma-dev-plugins { display: flex; flex-direction: column; }
-    [class*="list--list"]:has(> #ligma-dev-plugins.ligma-only) > :not(#ligma-dev-plugins) { display: none !important; }
-    html.ligma-dev-filter #extensions-filter-dropdown-button [class*="buttonContent"] > div > span:first-child { display: none; }
-    html.ligma-dev-filter #extensions-filter-dropdown-button [class*="buttonContent"] > div::before { content: "Development"; white-space: nowrap; }
+    :has(> #ligma-dev-plugins.ligma-only) > :not(#ligma-dev-plugins) { display: none !important; }
+    html.ligma-dev-filter #extensions-filter-dropdown-button div > span:first-child { display: none; }
+    html.ligma-dev-filter #extensions-filter-dropdown-button div::before { content: "Development"; white-space: nowrap; }
     html.ligma-dev-filter #extensions-filter-dropdown-menu [role="menuitem"][aria-checked="true"]:not([data-ligma-dev]) > svg { visibility: hidden; }
     /* Where Figma's 20px plugin icons go, with their 2px margin */
     .ligma-icon { flex: none; box-sizing: border-box; width: 20px; height: 20px; margin: 2px; color: var(--color-icon-tertiary, var(--color-text-tertiary)); }
@@ -690,7 +702,7 @@ const PAGE_JS: &str = r##"(() => {
     .ligma-options:hover { background: var(--color-bg-hover, rgba(127, 127, 127, 0.15)); }
     .ligma-row:not(:hover):not(.ligma-open):not(.ligma-selected) .ligma-options { display: none; }
     .ligma-row:hover .ligma-kind, .ligma-row.ligma-open .ligma-kind, .ligma-row.ligma-selected .ligma-kind { display: none; }
-    html.ligma-selecting [data-testid="extension-list-item"][class*="colorBgHover"] { background-color: transparent !important; }
+    html.ligma-selecting :is(${FIGMA_ROW})[class*="colorBgHover"] { background-color: transparent !important; }
     html.ligma-selecting [data-testid="extension-list-item"] [data-testid="extension-options-button"] { visibility: hidden; }
     .ligma-menu { position: fixed; z-index: 2147483000; max-width: 400px; }
     /* Under Figma's rail buttons, scrolling if they don't fit */
@@ -802,10 +814,11 @@ const PAGE_JS: &str = r##"(() => {
   // Enter runs the selected one. Ligma's rows come first, so they get the
   // selection first, and give it back to Figma's first row past their last
   // (Figma keeps its selection there meanwhile, its highlight hidden). ↑
-  // from Figma's first row, or with nothing selected, comes back to them
+  // from Figma's first row, or with nothing selected, comes back to them.
+  // On All, Figma selects nothing until ↓, so ↓ past their last goes to it
   let selected = -1;
   const rows = () => [...(document.getElementById("ligma-dev-plugins")?.querySelectorAll(".ligma-row") ?? [])];
-  const figmaRows = () => [...document.querySelectorAll('[data-testid="extension-list-item"]')].filter((node) => node.offsetParent);
+  const figmaRows = () => [...document.querySelectorAll(FIGMA_ROW)].filter((node) => node.offsetParent);
   const select = (index) => {
     selected = index;
     rows().forEach((node, i) => {
@@ -817,7 +830,7 @@ const PAGE_JS: &str = r##"(() => {
   };
   // Pointing at one of Figma's rows selects it, in Figma
   addEventListener("mouseover", (e) => {
-    if (selected >= 0 && e.target.closest?.('[data-testid="extension-list-item"]')) select(-1);
+    if (selected >= 0 && e.target.closest?.(FIGMA_ROW)) select(-1);
   }, true);
 
   addEventListener("keydown", (e) => {
@@ -840,15 +853,20 @@ const PAGE_JS: &str = r##"(() => {
       return;
     }
     if (!["ArrowDown", "ArrowUp", "Enter"].includes(e.key)) return;
-    if (!document.querySelector('[data-testid="tab-extensions"][aria-selected="true"]')) return;
+    if (!onAll && !document.querySelector('[data-testid="tab-extensions"][aria-selected="true"]')) return;
     const mine = rows();
     if (!mine.length) return;
     if (selected >= 0) {
+      const theirs = figmaRows();
+      if (e.key === "ArrowDown" && selected === mine.length - 1 && !devOnly && theirs.length) {
+        select(-1);
+        if (theirs.some((node) => /colorBgHover/.test(node.className))) stop();
+        return;
+      }
       stop();
       if (e.key === "Enter") mine[selected].querySelector("button")?.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 0 }));
       else if (e.key === "ArrowUp") select(Math.max(0, selected - 1));
       else if (selected < mine.length - 1) select(selected + 1);
-      else if (!devOnly && figmaRows().length) select(-1);
       return;
     }
     if (e.key === "ArrowUp") {
@@ -896,7 +914,7 @@ const PAGE_JS: &str = r##"(() => {
       openMenu(text, commandItems(plugin), node, { byKeyboard: e.detail === 0 });
     });
     const trail = el("div", "ligma-trail");
-    if (!devOnly) trail.append(Object.assign(el("span", "ligma-kind"), { textContent: "Plugin" }));
+    if (!devOnly && !onAll) trail.append(Object.assign(el("span", "ligma-kind"), { textContent: "Plugin" }));
     const options = el("button", "ligma-options", ICONS.dots);
     options.setAttribute("aria-label", `More options for ${plugin.name}`);
     options.addEventListener("click", (e) => {
@@ -971,11 +989,12 @@ const PAGE_JS: &str = r##"(() => {
     runner: "runExtensionMenuAction: Expected PluginsMenuArgs",
     shortcuts: "[CustomKeyboardShortcuts] no menu action found",
     setup: "is disabled in release builds",
-    manifestMenu: 'type:"submenu",subtype:"manifest"',
+    // Not Figma's whole plugins menu, which builds the same submenus inline
+    manifestMenu: 'return{type:"submenu",subtype:"manifest",name:',
     unsave: '"UNSAVE_EXTENSION"',
     options: '"EXTENSION_OPTIONS_DROPDOWN"',
     saves: '"manifest schema parse error"',
-    livegraph: "[livegraph] userId changed after livegraph client creation",
+    livegraph: "[livegraph] userId changed after",
     views: '"SavedResources",["orgId"]',
   };
   let figmaRequire = null;
@@ -998,21 +1017,23 @@ const PAGE_JS: &str = r##"(() => {
       const source = String(require.m[id]);
       for (const name of missing) {
         if (modules[name] || !source.includes(SIGNS[name])) continue;
+        // What the module calls `alias.name`, imported from another
+        const load = source.match(/^[^(]*\([\w$]+,[\w$]+,([\w$]+)\)/)?.[1];
+        const quote = (name) => name.replace(/\$/g, "\\$");
+        const resolve = (alias, name) => {
+          const module = load && source.match(new RegExp(`[,;\\s]${quote(alias)}=${quote(load)}\\((\\d+)\\)`))?.[1];
+          return module && require(module)[name];
+        };
         // What the module calls `(0,alias.name)(…)` in the part matching
         // `pattern`, with the alias and name captured in pairs
         const imported = (pattern) => {
           const match = source.match(pattern);
-          const load = source.match(/^[^(]*\([\w$]+,[\w$]+,([\w$]+)\)/)?.[1];
-          if (!match || !load) return [];
+          if (!match) return [];
           const values = [];
-          for (let i = 1; i < match.length; i += 2) {
-            const quote = (name) => name.replace(/\$/g, "\\$");
-            const module = source.match(new RegExp(`[,;\\s]${quote(match[i])}=${quote(load)}\\((\\d+)\\)`))?.[1];
-            values.push(module && require(module)[match[i + 1]]);
-          }
+          for (let i = 1; i < match.length; i += 2) values.push(resolve(match[i], match[i + 1]));
           return values;
         };
-        modules[name] = { exports: require(id), imported };
+        modules[name] = { exports: require(id), source, resolve, imported };
       }
     }
     return modules[key] ?? null;
@@ -1029,17 +1050,30 @@ const PAGE_JS: &str = r##"(() => {
     const manifestMenu = figmaModule("manifestMenu");
     if (!store || !runner || !manifestMenu) return null;
     const fns = (module) => Object.values(module.exports).filter((value) => typeof value === "function");
-    // Figma's shortcuts run `run(context(state, editor()), "quick-actions",
-    // action)`, set up with the app in newer builds and in the shortcuts
-    // module in older ones
-    let [context, editor] =
-      figmaModule("setup")?.imported(/\(0,[\w$]+\.[\w$]+\)\(\(0,([\w$]+)\.([\w$]+)\)\([\w$]+\.getState\(\),\(0,([\w$]+)\.([\w$]+)\)\(\)\),"quick-actions",/) ?? [];
+    // The Redux store, whose export Figma no longer names. `window.store`
+    // has no `subscribe`, so it never matches
+    const reduxStore = Object.values(store).find((value) => typeof value?.getState === "function" && typeof value.subscribe === "function");
+    // Figma's shortcuts run `run(context(state, editor(), ...extra),
+    // "quick-actions", action)`, set up with the app in newer builds and in
+    // the shortcuts module in older ones. Newer builds also pass values
+    // read from atoms, `atoms.get(atom)`
+    const setup = figmaModule("setup");
+    const call = setup?.source.match(
+      /\(0,[\w$]+\.[\w$]+\)\(\(0,([\w$]+)\.([\w$]+)\)\([\w$]+\.getState\(\),\(0,([\w$]+)\.([\w$]+)\)\(\)((?:,[\w$]+\.[\w$]+\.get\([\w$]+\.[\w$]+\))*)\),"quick-actions",/,
+    );
+    let context = call && setup.resolve(call[1], call[2]);
+    let editor = call && setup.resolve(call[3], call[4]);
+    const extra = [...(call?.[5] ?? "").matchAll(/([\w$]+)\.([\w$]+)\.get\(([\w$]+)\.([\w$]+)\)/g)].map(([, a, b, c, d]) => [
+      setup.resolve(a, b),
+      setup.resolve(c, d),
+    ]);
     if (!context || !editor) {
       [context, editor] = figmaModule("shortcuts")?.imported(/\(0,([\w$]+)\.([\w$]+)\)\([\w$]+,\(0,([\w$]+)\.([\w$]+)\)\(\)\)/) ?? [];
     }
+    if (!reduxStore || extra.some(([atoms, atom]) => typeof atoms?.get !== "function" || atom == null)) return null;
     const core = {
-      store: () => store.globalReduxStore,
-      context,
+      store: () => reduxStore,
+      context: context && ((state, view) => context(state, view, ...extra.map(([atoms, atom]) => atoms.get(atom)))),
       editor,
       run: fns(runner).find((fn) => functionText(fn).includes("runExtensionMenuAction")),
       menuItem: fns(runner).find((fn) => functionText(fn).includes('case"run-menu-action":return{displayText:')),
@@ -1058,7 +1092,7 @@ const PAGE_JS: &str = r##"(() => {
   // stands in until the view loads
   let saves = {};
   const watchSaves = (core) => {
-    const [holder] = figmaModule("livegraph")?.imported(/let [\w$]+=([\w$]+)\.([\w$]+)\.get\(\);if\([\w$]+\)\{if\([\w$]+===[\w$]+\.userId/) ?? [];
+    const [holder] = figmaModule("livegraph")?.imported(/let [\w$]+=([\w$]+)\.([\w$]+)\.get\(\);if\([\w$]+\)\{[^]{0,400}?===[\w$]+\.userId/) ?? [];
     const views = figmaModule("views")?.exports;
     const client = holder?.get?.();
     const view = views && Object.values(views).find((value) => value?._name === "SavedResources");
@@ -1177,7 +1211,7 @@ const PAGE_JS: &str = r##"(() => {
   };
   const panelRoot = (tab) => {
     let root = tab;
-    while (root && !(root.querySelector("input") && root.querySelector('[class*="list--list"]'))) root = root.parentElement;
+    while (root && !(root.querySelector("input") && actionsList(root))) root = root.parentElement;
     return root;
   };
   // View details: Figma's details view lives in the Actions panel, so this
@@ -1500,22 +1534,34 @@ const PAGE_JS: &str = r##"(() => {
     document.documentElement.classList.toggle("ligma-dev-filter", devOnly);
     filterOption();
     let box = document.getElementById("ligma-dev-plugins");
-    if (!active) {
+    // The tabs are radio inputs, the search box the first other one
+    const SEARCH = 'input:not([type="radio"])';
+    let root = tab;
+    while (root && !root.querySelector(SEARCH)) root = root.parentElement;
+    const query = (root?.querySelector(SEARCH)?.value ?? "").trim().toLowerCase();
+    // A search on All lists the saved plugins that match among its results,
+    // so the development ones that match go first there
+    onAll = !active && !!query && document.querySelector('[data-testid="tab-all"]')?.getAttribute("aria-selected") === "true";
+    if (!active && !onAll) {
       box?.remove();
       drawn = "";
       if (selected >= 0) select(-1);
       return;
     }
-    let root = tab;
-    while (root && !(root.querySelector("input") && root.querySelector('[class*="list--list"]'))) root = root.parentElement;
-    const list = root?.querySelector('[class*="list--list"]');
-    if (!list) return;
-    const query = (root.querySelector("input")?.value ?? "").trim().toLowerCase();
+    while (root && !(onAll ? allResults(root) : actionsList(root))) root = root.parentElement;
+    const list = onAll ? allResults(root) : actionsList(root);
+    if (!list) {
+      // Rows from the last query mustn't stay, or stay selected
+      box?.remove();
+      drawn = "";
+      if (selected >= 0) select(-1);
+      return;
+    }
     const types = editorTypes();
-    const shown = devOnly || figmaFilter !== 2
+    const shown = devOnly || figmaFilter !== 2 || onAll
       ? plugins.filter((plugin) => plugin.editorTypes.some((type) => types.includes(type)) && (!query || plugin.name.toLowerCase().includes(query)))
       : [];
-    const state = JSON.stringify([devOnly, query, shown]);
+    const state = JSON.stringify([onAll, devOnly, query, shown]);
     if (box?.parentElement === list && list.firstElementChild === box && state === drawn) return;
     drawn = state;
     harvest(list);

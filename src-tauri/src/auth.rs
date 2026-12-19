@@ -142,6 +142,8 @@ pub fn on_signal(app: &AppHandle, id: u32, url: &Url) {
     {
         #[cfg(windows)]
         crate::figma_scheme::borrow();
+        #[cfg(target_os = "linux")]
+        crate::desktop_entry::borrow();
         use tauri_plugin_opener::OpenerExt;
         let _ = app.opener().open_url(url.as_str(), None::<&str>);
     }
@@ -155,6 +157,8 @@ pub fn on_signal(app: &AppHandle, id: u32, url: &Url) {
             *pending = None;
             #[cfg(windows)]
             crate::figma_scheme::restore();
+            #[cfg(target_os = "linux")]
+            crate::desktop_entry::restore();
         }
     });
 }
@@ -168,8 +172,20 @@ pub fn cancel(app: &AppHandle, error: Option<&str>) {
     app.state::<Pending>().0.lock().unwrap().take();
     #[cfg(windows)]
     crate::figma_scheme::restore();
+    #[cfg(target_os = "linux")]
+    crate::desktop_entry::restore();
     if let Some(error) = error {
         crate::prompt::show(app, "Sign in with Google", error, &["OK"], |_| {});
+    }
+}
+
+/// Handles the `figma://` links among a Ligma's command line arguments
+#[cfg(any(windows, target_os = "linux"))]
+pub fn on_args(app: &AppHandle, args: impl IntoIterator<Item = String>) {
+    for arg in args {
+        if let Some(url) = Url::parse(&arg).ok().filter(|url| url.scheme() == "figma") {
+            on_figma_link(app, &url);
+        }
     }
 }
 
@@ -202,6 +218,8 @@ fn redeem(app: &AppHandle, secret: &str) {
     let pending = app.state::<Pending>().0.lock().unwrap().take();
     #[cfg(windows)]
     crate::figma_scheme::restore();
+    #[cfg(target_os = "linux")]
+    crate::desktop_entry::restore();
     let Some((id, _)) = pending.filter(|(_, since)| since.elapsed() < WAIT) else {
         return;
     };

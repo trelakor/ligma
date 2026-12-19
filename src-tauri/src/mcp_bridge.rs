@@ -842,7 +842,7 @@ pub const PANEL_JS: &str = r##"(() => {
   };
 
   // Asks Ligma to open Settings at AI tools (see `on_signal`): through
-  // `window.open` on Windows, and on macOS as an iframe load, which
+  // `window.open` on Windows and Linux, and on macOS as an iframe load, which
   // WKWebView reports to `on_navigation`
   const openSettings = () => {
     const url = "https://mcp.ligma.invalid/settings";

@@ -31,6 +31,12 @@ pub struct Settings {
     /// Size of Figma and Ligma's own interface, in percent, like a
     /// browser's zoom. The tab bar grows with it
     pub interface_scale: u32,
+    /// Font of Figma's interface and Ligma's own, a family's name, in
+    /// place of Inter (see interface_font.rs). Empty for Inter. Designs
+    /// keep their fonts
+    pub interface_font: String,
+    /// Where `interface_font` comes from: "installed" or "google"
+    pub interface_font_source: FontSource,
     /// Minutes a tab stays hidden before Ligma closes its webview to free
     /// memory. It reloads when selected. On macOS tabs sleep sooner under
     /// memory pressure. 0 keeps every tab loaded
@@ -85,6 +91,9 @@ pub struct Settings {
     pub discord_join_requests: bool,
     /// Reopen the last session's tabs on launch, asleep until selected
     pub restore_tabs: bool,
+    /// Linux: the window manager's title bar above the tab bar, with the
+    /// window controls, rather than the tab bar's own
+    pub system_title_bar: bool,
     /// Show a tab's last image and name under it while it's hovered
     pub tab_previews: bool,
     /// Split a window between two file tabs, from a tab's menu or by
@@ -127,6 +136,9 @@ pub struct Settings {
     /// and with it, show Copy and Paste in the bar Figma shows above the
     /// toolbar for a selected image
     pub adjustments_bar: bool,
+    /// Place GLB, glTF, OBJ, FBX and STL files dropped on the canvas as images
+    /// of the model, to turn, scale and light (see three_d.rs)
+    pub three_d: bool,
     /// Photoshop's adjustments under the image picker's sliders
     pub color_adjustments: bool,
     /// In free (Starter) projects, hide the AI actions from that bar:
@@ -191,6 +203,8 @@ impl Default for Settings {
             dark_theme: "figma".into(),
             app_icon: crate::app_icon::DEFAULT.into(),
             interface_scale: 100,
+            interface_font: String::new(),
+            interface_font_source: FontSource::Installed,
             sleep_tabs_after_minutes: 30,
             max_hidden_tabs_loaded: None,
             reload_snapshots: false,
@@ -210,6 +224,7 @@ impl Default for Settings {
             discord_invites: false,
             discord_join_requests: true,
             restore_tabs: false,
+            system_title_bar: false,
             tab_previews: true,
             split_view: true,
             uniform_split: true,
@@ -226,6 +241,7 @@ impl Default for Settings {
             show_dev_mode: true,
             adjustments_clipboard: true,
             adjustments_bar: true,
+            three_d: true,
             color_adjustments: true,
             hide_free_ai_actions: true,
             local_remove_background: true,
@@ -254,6 +270,16 @@ pub enum ColorScheme {
     System,
     Light,
     Dark,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FontSource {
+    /// A font on this computer
+    #[default]
+    Installed,
+    /// A font from Google Fonts, loaded by each page
+    Google,
 }
 
 /// Interface scales the settings window steps through, in percent, like
@@ -348,9 +374,15 @@ pub fn open_window_at(app: &AppHandle, section: Option<&str>) -> tauri::Result<(
     {
         builder = builder.decorations(false);
     }
+    #[cfg(target_os = "linux")]
+    {
+        crate::electron::add_tab_shortcuts(builder.runtime_specific_attributes_mut(), app);
+        // GTK draws the frame: the desktop's shadow and rounded corners
+        builder = builder.shadow(true);
+    }
     let window = builder.build()?;
     // The app icon picked in settings, on the taskbar (see app_icon.rs)
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     crate::app_icon::apply_to(&window);
     // The size it was built with, and no accent-colored border
     #[cfg(windows)]
@@ -399,12 +431,14 @@ pub fn apply_scale(app: &AppHandle, scale: f64) {
         return;
     };
     let _ = window.set_zoom(scale);
-    let (Ok(position), Ok(old), Ok(factor)) = (window.outer_position(), window.outer_size(), window.scale_factor())
-    else {
-        return;
-    };
+    let placed = (window.outer_position(), window.outer_size(), window.scale_factor());
     let size = window_size(app);
     let _ = window.set_size(size);
+    // Where it is isn't known on Wayland, where the desktop keeps a window
+    // it resizes in place
+    let (Ok(position), Ok(old), Ok(factor)) = placed else {
+        return;
+    };
     let new = size.to_physical::<f64>(factor);
     let x = position.x as f64 + (old.width as f64 - new.width) / 2.0;
     let y = position.y as f64 + (old.height as f64 - new.height) / 2.0;
@@ -417,12 +451,15 @@ fn background(theme: &serde_json::Value) -> Option<tauri::window::Color> {
 }
 
 /// Theme color `key` (see `THEME_JS` in tabs.rs) as a window color, if
-/// it's `#rrggbb`
+/// it's `#rrggbb` or `#rgb`
 pub fn theme_color(theme: &serde_json::Value, key: &str) -> Option<tauri::window::Color> {
     let hex = theme.get(key)?.as_str()?.strip_prefix('#')?;
-    if hex.len() != 6 {
-        return None;
-    }
+    // Figma writes some as `#rgb`
+    let hex = match hex.len() {
+        3 => hex.chars().flat_map(|digit| [digit, digit]).collect(),
+        6 => hex.to_owned(),
+        _ => return None,
+    };
     let channel = |i: usize| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok();
     Some(tauri::window::Color(channel(0)?, channel(2)?, channel(4)?, 255))
 }
@@ -479,13 +516,43 @@ pub async fn get_theme(app: AppHandle, webview: Webview) -> Option<serde_json::V
     from_settings_window(&webview).then(|| crate::tabs::theme(&app)).flatten()
 }
 
-/// Saves `settings` from the settings window and applies them
+/// Changes to the settings are made one at a time, in the order they were
+/// asked for, each on what the one before left, so the settings window and
+/// Home don't undo each other's changes
+static CHANGING: tauri::async_runtime::Mutex<()> = tauri::async_runtime::Mutex::const_new(());
+
+/// `settings` with `changes`, some of them by name, put over them
+fn merged(settings: &Settings, changes: serde_json::Map<String, serde_json::Value>) -> Result<Settings, String> {
+    let mut value = serde_json::to_value(settings).map_err(|e| e.to_string())?;
+    value.as_object_mut().ok_or("settings aren't an object")?.extend(changes);
+    serde_json::from_value(value).map_err(|e| e.to_string())
+}
+
+/// Saves `changes`, some of the settings by name, from the settings window
+/// over the settings in effect and applies them. Returns the settings now
+/// in effect
 #[tauri::command]
-pub async fn set_settings(app: AppHandle, webview: Webview, settings: Settings) -> Result<(), String> {
+pub async fn update_settings(app: AppHandle, webview: Webview, changes: serde_json::Map<String, serde_json::Value>) -> Result<Settings, String> {
     if !from_settings_window(&webview) {
         return Err("not allowed".into());
     }
-    change(&app, settings)
+    let _changing = CHANGING.lock().await;
+    let settings = merged(&current(&app), changes)?;
+    change(&app, settings.clone())?;
+    Ok(settings)
+}
+
+/// Changes the settings in effect with `edit`, which says whether it
+/// changed them, then saves and applies them. Returns them if changed.
+/// Waits for other changes, so not for the main thread or an async task
+pub fn update_blocking(app: &AppHandle, edit: impl FnOnce(&mut Settings) -> bool) -> Result<Option<Settings>, String> {
+    let _changing = CHANGING.blocking_lock();
+    let mut settings = current(app);
+    if !edit(&mut settings) {
+        return Ok(None);
+    }
+    change(app, settings.clone())?;
+    Ok(Some(settings))
 }
 
 /// Saves `settings` and applies them to the running app
@@ -504,6 +571,7 @@ pub fn change(app: &AppHandle, settings: Settings) -> Result<(), String> {
     crate::adjustments::apply_settings(app, &settings);
     crate::color_adjustments::apply_settings(app, &settings);
     crate::ai_actions::apply_settings(app, &settings);
+    crate::three_d::apply_settings(app, &settings);
     crate::copy_code::apply_settings(app, &settings);
     crate::lasso::apply_settings(app, &settings);
     crate::effects::apply_settings(app, &settings);
@@ -546,5 +614,27 @@ pub async fn check_for_updates(app: AppHandle, webview: Webview) {
 pub async fn report_problem(app: AppHandle, webview: Webview) {
     if from_settings_window(&webview) {
         crate::report::open(&app, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn changes(value: serde_json::Value) -> serde_json::Map<String, serde_json::Value> {
+        value.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn merged_changes_only_what_is_named() {
+        let settings = Settings { color_scheme: ColorScheme::Dark, ..Settings::default() };
+        let out = merged(&settings, changes(serde_json::json!({ "threeD": !settings.three_d }))).unwrap();
+        assert!(out.color_scheme == ColorScheme::Dark);
+        assert_eq!(out.three_d, !settings.three_d);
+    }
+
+    #[test]
+    fn merged_turns_down_a_wrong_value() {
+        assert!(merged(&Settings::default(), changes(serde_json::json!({ "threeD": "yes" }))).is_err());
     }
 }

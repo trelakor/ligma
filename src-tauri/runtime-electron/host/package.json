@@ -1,0 +1,5 @@
+{
+  "name": "tauri-runtime-electron-host",
+  "private": true,
+  "main": "main.js"
+}
