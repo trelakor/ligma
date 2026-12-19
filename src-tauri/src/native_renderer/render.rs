@@ -689,6 +689,12 @@ fn level_near(px: f32) -> f32 {
     2f32.powf(px.max(1e-6).log2().round())
 }
 
+/// The nearest of the levels between the view and the furthest that Vello
+/// keeps at rest: the power of two below it
+fn level_below(px: f32) -> f32 {
+    (px.max(1e-6).log2() - 1e-4).floor().exp2()
+}
+
 /// The level Vello draws tiles at while the zoom goes in: the power of two
 /// at or past it, which frames only ever scale down
 fn level_up(px: f32) -> f32 {
@@ -1619,6 +1625,14 @@ pub struct Painter {
     /// smaller again for `NEEDED_FOR`, or what asks for it and what makes
     /// it smaller could take turns
     grown: HashMap<String, Instant>,
+    /// When each image was last made smaller
+    shrunk: HashMap<String, Instant>,
+    /// Images had bigger again soon after they were made smaller, and the
+    /// zoom then. A tile kept near the view, as those a zoom in draws first,
+    /// can draw one a little bigger than the view needs, which past a
+    /// halving is twice as big, so it's kept as it is while the zoom is, or
+    /// the two would take turns for good while the view's still
+    floors: HashMap<String, u32>,
     /// Images that couldn't be had, when, and how long till they're
     /// asked for again: a second, then twice as long each time, as one can
     /// fail only till the page is ready
@@ -2000,6 +2014,8 @@ impl Painter {
             wanted: HashMap::new(),
             needed: HashMap::new(),
             grown: HashMap::new(),
+            shrunk: HashMap::new(),
+            floors: HashMap::new(),
             failed: HashMap::new(),
             tiles: HashMap::new(),
             mismatched: HashMap::new(),
@@ -3250,7 +3266,7 @@ impl Painter {
             let mut found = Vec::new();
             let content = self.content();
             let mut inner = area;
-            let mut next = (px.log2() - 1e-4).floor().exp2();
+            let mut next = level_below(px);
             let room = VELLO_TILES.saturating_sub(here.len() + far.len());
             // First the level a zoom in draws first, over as much of the view
             // around its centre as half the room holds, nearest the centre
@@ -6013,6 +6029,9 @@ impl Painter {
         self.image_came_at = Instant::now();
         if self.images.get(&key).is_some_and(|kept| kept.image.width() < img.image.width()) {
             self.grown.insert(key.clone(), Instant::now());
+            if self.shrunk.get(&key).is_some_and(|at| at.elapsed() < NEEDED_FOR) {
+                self.floors.insert(key.clone(), self.zoom.0.to_bits());
+            }
         }
         self.failed.remove(&key);
 
@@ -6661,8 +6680,10 @@ impl Painter {
                 }
             }
         }
-        // And what Vello drew them with
-        let coarse_px = coarse(px.max(1e-6));
+        // And what Vello drew them with. Out of the fine tiles' reach, the
+        // nearest of the levels between it keeps at rest draw them, which
+        // would have them bigger again at once if they were made smaller
+        let coarse_px = level_below(px);
         for (unit, (drawn_px, uses)) in &self.vello_uses {
             if !near_units.contains_key(unit) {
                 continue;
@@ -6743,6 +6764,9 @@ impl Painter {
         }
         self.needed.retain(|_, (_, at)| at.elapsed() < NEEDED_FOR);
         self.grown.retain(|_, at| at.elapsed() < NEEDED_FOR);
+        self.shrunk.retain(|_, at| at.elapsed() < NEEDED_FOR);
+        let zoom = self.zoom.0.to_bits();
+        self.floors.retain(|_, at| *at == zoom);
         let needed: HashMap<String, f64> = self.needed.iter().map(|(key, (width, _))| (key.clone(), *width)).collect();
         let needed = |key: &str| needed.get(key).copied().unwrap_or(0.0);
         let mut total: usize = self.images.values().map(Img::bytes).sum();
@@ -6801,7 +6825,7 @@ impl Painter {
             let asked = (width as f64 * super::vello::ASKED).max(need.get(&key).copied().unwrap_or(0.0)).max(needed(&key));
             let kept = img.image.width().max(img.image.height()) as f64;
             let fits = fitted(img.original, asked) as f64;
-            if kept > fits * 2.0 && self.asked.get(&key) != Some(&asked) {
+            if kept > fits * 2.0 && self.asked.get(&key) != Some(&asked) && !self.floors.contains_key(&key) {
                 total = total.saturating_sub((img.bytes() as f64 * (1.0 - (fits / kept).powi(2))) as usize);
                 halve.push((key, asked, false));
             }
@@ -6812,7 +6836,7 @@ impl Painter {
             let mut smaller: Vec<(usize, String, f64)> = self
                 .images
                 .iter()
-                .filter(|(key, _)| !key.starts_with(RENDER) && !key.starts_with(EFFECT) && !in_view.contains(key.as_str()) && !fine_use.contains(key.as_str()))
+                .filter(|(key, _)| !key.starts_with(RENDER) && !key.starts_with(EFFECT) && !in_view.contains(key.as_str()) && !fine_use.contains(key.as_str()) && !self.floors.contains_key(*key))
                 .filter_map(|(key, img)| {
                     let width = coarse_need.get(key.as_str()).filter(|width| **width > 0.0)?.max(needed(key));
                     let kept = img.image.width().max(img.image.height()) as f64;
@@ -6836,7 +6860,7 @@ impl Painter {
             let mut smaller: Vec<(usize, String, f64)> = self
                 .images
                 .iter()
-                .filter(|(key, _)| !key.starts_with(RENDER) && !key.starts_with(EFFECT))
+                .filter(|(key, _)| !key.starts_with(RENDER) && !key.starts_with(EFFECT) && !self.floors.contains_key(*key))
                 .filter_map(|(key, img)| {
                     let width = need.get(key.as_str()).filter(|width| **width > 0.0)?.max(needed(key));
                     let kept = img.image.width().max(img.image.height()) as f64;
@@ -6868,7 +6892,7 @@ impl Painter {
             let mut smaller: Vec<(bool, usize, String, f64)> = self
                 .images
                 .iter()
-                .filter(|(key, img)| !key.starts_with(RENDER) && !key.starts_with(EFFECT) && !img.stale)
+                .filter(|(key, img)| !key.starts_with(RENDER) && !key.starts_with(EFFECT) && !img.stale && !self.floors.contains_key(*key))
                 .filter_map(|(key, img)| {
                     let shown = in_view_now.contains(key.as_str());
                     let width = if shown || fine_use.contains(key.as_str()) { need_now.get(key.as_str()) } else { coarse_need.get(key.as_str()) };
@@ -6973,7 +6997,7 @@ impl Painter {
             if started.elapsed() >= MAKE_SMALLER_A_PASS {
                 break;
             }
-            if self.asked.get(&key) == Some(&width) || (!forced && self.grown.get(&key).is_some_and(|at| at.elapsed() < NEEDED_FOR)) {
+            if self.asked.get(&key) == Some(&width) || self.floors.contains_key(&key) || (!forced && self.grown.get(&key).is_some_and(|at| at.elapsed() < NEEDED_FOR)) {
                 continue;
             }
             let Some(img) = self.images.get(&key) else { continue };
@@ -6982,6 +7006,7 @@ impl Painter {
             let halvings = (kept / fits).max(1).ilog2();
             let level = halvings > 0 && kept >> halvings == fits;
             self.asked.insert(key.clone(), width);
+            self.shrunk.insert(key.clone(), Instant::now());
             match level.then(|| halved(&mut self.gpu, img, halvings)).flatten() {
                 Some(small) => {
                     from.push(img.image.clone());
