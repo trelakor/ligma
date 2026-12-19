@@ -106,6 +106,10 @@ fn alloc_cmd(size: u32) {
 
 // Ligma: how many shapes have edges in the tile
 var<private> edges: u32;
+// Ligma: whether a luminance mask ends in it, which keeps each sample by its
+// own luminance, so even one edge in it is each sample's
+var<private> lit: bool;
+const LUMINANCE_MASK_TAG = 0x10000u;
 
 fn write_path(tile: Tile, tile_ix: u32, draw_flags: u32) {
     // We overload the "segments" field to store both count (written by
@@ -467,6 +471,7 @@ fn main(
                                 ptcl[cmd_offset] = CMD_SOLID;
                                 cmd_offset += 1u;
                             } else {
+                                lit = lit || blend == LUMINANCE_MASK_TAG;
                                 write_path(tile, tile_ix, draw_flags);
                                 // A soft clip's edge is spread over its pixels
                                 if alpha < 0.0 && tile.segment_count_or_ix != 0u {
@@ -512,6 +517,6 @@ fn main(
                 atomicOr(&bump.failed, STAGE_COARSE);
             }
         }
-        ptcl[blend_offset] = blend_ix | select(0u, 0x80000000u, edges > 1u);
+        ptcl[blend_offset] = blend_ix | select(0u, 0x80000000u, edges > 1u || lit && edges > 0u);
     }
 }

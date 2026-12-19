@@ -33,6 +33,15 @@ const IMAGE_QUALITY_SILHOUETTE = 3u;
 
 const LUMINANCE_MASK_LAYER = 0x10000u;
 
+// Ligma: `bg` kept by the luminance of `top` as Figma takes it, of the
+// premultiplied color, or composed with it by `mode`
+fn masked_by(bg: vec4<f32>, top: vec4<f32>, mode: u32) -> vec4<f32> {
+    if mode == LUMINANCE_MASK_LAYER {
+        return bg * clamp(sqrt(dot(top.rgb * top.rgb, vec3(0.299, 0.587, 0.114))) * top.a, 0.0, 1.0);
+    }
+    return blend_mix_compose(bg, top, mode);
+}
+
 @group(0) @binding(2)
 var<storage> ptcl: array<u32>;
 
@@ -1564,7 +1573,7 @@ fn draw_apart(pixel: Pixel, at: u32, covered: u32, top: vec4<f32>, split: bool, 
         let opaque = select(fg.a, hides, hides >= 0.0);
         // Ligma: what's clear but has color is light added to what's there,
         // as glass's is where nothing's under it
-        if m == 0u || opaque <= 0.0 && mode != BLEND_KEEP && all(fg.rgb <= vec3(0.0)) {
+        if m == 0u || opaque <= 0.0 && mode != BLEND_KEEP && mode != LUMINANCE_MASK_LAYER && all(fg.rgb <= vec3(0.0)) {
             continue;
         }
         if !parted {
@@ -1621,7 +1630,7 @@ fn draw_apart(pixel: Pixel, at: u32, covered: u32, top: vec4<f32>, split: bool, 
             // Each in turn's the first, so it needn't index them
             over = color;
             for (var part = 0u; part < 4u; part += 1u) {
-                over = vec4(over.yzw, pack4x8unorm(blend_mix_compose(unpack4x8unorm(over.x), fg, mode)));
+                over = vec4(over.yzw, pack4x8unorm(masked_by(unpack4x8unorm(over.x), fg, mode)));
             }
         }
         var some = (hit != vec4(0u)) & (hit != mask);
@@ -1938,8 +1947,11 @@ fn main(
                 let keeps = adds || replaces || end_clip.blend == LUMINANCE_MASK_LAYER;
                 var each = over && tracked;
 #ifdef apart
-                // A mask's layer clears what it doesn't cover too
-                if !over && tracked && (adds && (partly || (apart | top_apart) != 0u) || end_clip.blend == BLEND_KEEP && (apart | top_apart) != 0u) {
+                // A mask's layer clears what it doesn't cover too, and keeps
+                // each sample by the mask's there, so where its edge is
+                // what it masks' it cuts that once
+                let masks = end_clip.blend == BLEND_KEEP || end_clip.blend == LUMINANCE_MASK_LAYER;
+                if !over && tracked && (adds && (partly || (apart | top_apart) != 0u) || masks && (apart | top_apart) != 0u) {
                     each = true;
                     mode = end_clip.blend;
                 }
@@ -1977,13 +1989,7 @@ fn main(
                         let bg = rgba[i];
                         let top = fg[i] * area[i] * end_clip.alpha;
                         if end_clip.blend == LUMINANCE_MASK_LAYER {
-                            // TODO: Does this case apply more generally?
-                            // See https://github.com/linebender/vello/issues/1061
-                            // TODO: How do we handle anti-aliased edges here?
-                            // This is really an imaging model question
-                            // Ligma: Figma's luminance, of the premultiplied color
-                            let luminance = clamp(sqrt(dot(top.rgb * top.rgb, vec3(0.299, 0.587, 0.114))) * top.a, 0.0, 1.0);
-                            rgba[i] = bg * luminance;
+                            rgba[i] = masked_by(bg, top, LUMINANCE_MASK_LAYER);
                         } else if replaces {
                             rgba[i] = bg * (1.0 - area[i] * end_clip.alpha) + top;
                         } else {
