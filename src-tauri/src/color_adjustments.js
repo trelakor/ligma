@@ -810,6 +810,7 @@
     const small = await at(512);
     const histogram = { r: new Uint32Array(256), g: new Uint32Array(256), b: new Uint32Array(256), l: new Uint32Array(256) };
     let air = [0.9, 0.9, 0.9];
+    let opaque = true;
     try {
       const context = canvasOf(small.width, small.height).getContext("2d", { willReadFrequently: true });
       context.drawImage(small, 0, 0);
@@ -817,6 +818,7 @@
       const darks = new Uint32Array(256);
       for (let i = 0; i < data.length; i += 4) {
         const [r, g, b] = [data[i], data[i + 1], data[i + 2]];
+        if (data[i + 3] < 255) opaque = false;
         histogram.r[r]++;
         histogram.g[g]++;
         histogram.b[b]++;
@@ -839,12 +841,15 @@
         }
       }
       if (count) air = sum.map((value) => value / count / 255);
-    } catch {}
+    } catch {
+      opaque = false;
+    }
     return {
       width,
       height,
       jpeg: bytes[0] === 0xff && bytes[1] === 0xd8,
       histogram,
+      opaque,
       air,
       at,
       full,
@@ -902,8 +907,8 @@
             picture.then((source) => source.close()).catch(() => {});
           }
         }
-        const { histogram, width, height } = await sources.get(hash);
-        return { histogram, width, height };
+        const { histogram, width, height, opaque } = await sources.get(hash);
+        return { histogram, width, height, opaque };
       },
       draw: async (hash, u, side) => {
         const source = await sourceOf(hash);
@@ -1604,6 +1609,12 @@
             keptChanged = true;
             i++;
             changed = true;
+            // The original of an image since replaced, that nothing's made from any more
+            if (image(below) && below.visible === false && ours.includes(below.imageHash) && !paints.some((each) => image(each) && made[each.imageHash]?.original === below.imageHash)) {
+              paints.splice(i - 2, 1);
+              ours.splice(ours.indexOf(below.imageHash), 1);
+              i--;
+            }
           }
         } else if (image(paint) && paint.visible === false && ours.includes(paint.imageHash) && image(paints[i + 1]) && paints[i + 1].imageHash === paint.imageHash) {
           // An original Ligma put below one now showing it again
@@ -1942,6 +1953,9 @@
           edit.info = await ready(edit.figma, original);
           edit.loading = false;
           busy(edit);
+          // Drawn over the canvas, a see-through pixel would show the
+          // original under it
+          if (!edit.info.opaque) edit.spot = null;
           if (edit.spot) edit.overlay = canvasOverlay(edit.spot, edit.info);
         }
         const side = Math.max(416, edit.overlay?.side() ?? 0);
@@ -2531,6 +2545,7 @@
       } else {
         const by = { ArrowDown: 1, ArrowUp: -1 }[event.key];
         if (by === undefined) return false;
+        if (!items.length) return true;
         light((lit + by + items.length) % items.length);
         items[lit].scrollIntoView({ block: "nearest" });
       }
