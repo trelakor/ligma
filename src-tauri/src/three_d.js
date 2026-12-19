@@ -4130,9 +4130,33 @@
       return "";
     }
   };
+  // The layers whose image was hidden, the last few, for an undo that
+  // hides it again once its editor's closed (see `tick`)
+  const hiddenOnce = new Set();
   const markHidden = (node, hash) => {
     try {
       if (!node.removed && node.getSharedPluginData(PLUGIN, HIDDEN) !== hash) node.setSharedPluginData(PLUGIN, HIDDEN, hash);
+    } catch {}
+    if (!hash) return;
+    hiddenOnce.delete(node);
+    hiddenOnce.add(node);
+    if (hiddenOnce.size > 20) hiddenOnce.delete(hiddenOnce.values().next().value);
+  };
+  // Shows the image the editor hid, on a layer it isn't open on
+  const unhide = (node) => {
+    try {
+      const hash = node.getSharedPluginData(PLUGIN, HIDDEN);
+      if (!hash || !Array.isArray(node.fills)) return;
+      if (node.fills.some((paint) => paint.type === "IMAGE" && paint.imageHash === hash && paint.visible === false)) {
+        node.fills = node.fills.map((paint) => (paint.type === "IMAGE" && paint.imageHash === hash ? { ...paint, visible: true } : paint));
+      }
+      node.setSharedPluginData(PLUGIN, HIDDEN, "");
+    } catch {}
+  };
+
+  const commitUndo = (figma) => {
+    try {
+      figma.commitUndo();
     } catch {}
   };
 
@@ -4184,6 +4208,9 @@
     build(edit);
     if (from?.panel) for (const side of ["left", "top", "right"]) edit.panel.style[side] = from.panel.style[side];
     if (copied) {
+      // Shown too, for the same reason as in `close`
+      showImage(edit);
+      commitUndo(figma);
       edit.dirty = true;
       showOverlay();
       schedule();
@@ -4196,8 +4223,16 @@
     if (!current) return;
     edit = null;
     clearTimeout(current.timer);
+    // An image hidden under the model drawn over it is shown first, as its
+    // own undo step: Figma may have ended a step of its own with it hidden,
+    // as picking another layer or duplicating this one does, so undoing
+    // the new image lands on the old one rather than an empty layer
+    if (current.hidden) {
+      showImage(current);
+      const figma = api();
+      if (figma) commitUndo(figma);
+    }
     if (current.dirty) commit(current);
-    else showImage(current);
     // Else once its image is made
     if (current.committing) closing = current;
     else release(current.scene);
@@ -5883,7 +5918,9 @@
 
   // Double-clicking a selected 3D layer opens its editor, in place of
   // Figma's image editing. Figma tells a double click from two presses
-  // itself, so the second press is kept from it, with what follows it
+  // itself, so the second press is kept from it, with what follows it. A
+  // press the system counts as a second click is one too, as the first
+  // may only have focused the page
   const DOUBLE_CLICK = 500;
   let lastPress = null;
   let swallowing = false;
@@ -5921,7 +5958,8 @@
         const before = lastPress;
         const press = { at: event.timeStamp, x: event.clientX, y: event.clientY };
         lastPress = press;
-        if (!before || press.at - before.at > DOUBLE_CLICK || Math.hypot(press.x - before.x, press.y - before.y) > 6) return;
+        const twice = event.detail >= 2 || (before && press.at - before.at <= DOUBLE_CLICK && Math.hypot(press.x - before.x, press.y - before.y) <= 6);
+        if (!twice) return;
         if (event.shiftKey || event.altKey || event.metaKey || event.ctrlKey) return;
         const figma = api();
         const node = figma && selectedModel(figma);
@@ -5942,6 +5980,13 @@
     if (!figma) {
       close();
       return;
+    }
+    // An undo back to a step Figma ended while the editor had the image
+    // hidden, as picking another layer does, shows it again. Not undone
+    // with the next undo, which goes on past that step
+    for (const node of hiddenOnce) {
+      if (node.removed) hiddenOnce.delete(node);
+      else if (edit?.node !== node && closing?.node !== node) unhide(node);
     }
     const current = edit;
     if (current) {
