@@ -1238,29 +1238,69 @@ const SIMPLIFY_MOST: usize = 4096;
 const SIMPLIFY_KEPT_MOST: usize = 1 << 17;
 /// Points of one of its lines, flattened, past which it's left as it is
 const SIMPLIFY_POINTS: usize = 16384;
+/// Parts of a shape past which `simplified` thins it however thin it is
+const THIN_MOST: usize = 64;
 
 /// `shape` drawn by `transform`, as lines no further than `tolerance` from
 /// it, where it's small enough that's fewer than it has, or as the cells
 /// of a grid `cells` to a pixel it covers, filled by `style`, where that's
 /// fewer still and `runs_too`, with how many parts it had. Without
-/// `runs_too` the lines come whether they're fewer or not
-fn simplified(shape: &impl kurbo::Shape, transform: Affine, tolerance: f64, style: Fill, cells: f64, runs_too: bool, most: usize) -> Option<(BezPath, usize)> {
-    // Half the tolerance flattening, half leaving points out
-    let half = tolerance / 2.0;
-    // Its control points' bounds, which hold it, and how many parts it has
+/// `runs_too` the lines come whether they're fewer or not. A shape of a
+/// few parts thinner than the tolerance, unless it's a `glyph`, keeps its
+/// thickness
+fn simplified(shape: &impl kurbo::Shape, transform: Affine, tolerance: f64, style: Fill, cells: f64, runs_too: bool, most: usize, glyph: bool) -> Option<(BezPath, usize)> {
+    // Its control points' bounds, which hold it, how many parts it has, and
+    // about how thick it is, from its area and how far it is around
     let mut had = 0;
     let (mut low, mut high) = (kurbo::Point::new(f64::MAX, f64::MAX), kurbo::Point::new(f64::MIN, f64::MIN));
+    let (mut area, mut around, mut first, mut last) = (0.0, 0.0, kurbo::Point::ZERO, kurbo::Point::ZERO);
+    let mut side = |a: kurbo::Point, b: kurbo::Point| {
+        area += a.x * b.y - b.x * a.y;
+        around += (b - a).hypot();
+    };
     for element in shape.path_elements(0.1) {
         had += 1;
-        element_points(&(transform * element), |point| {
+        let element = transform * element;
+        element_points(&element, |point| {
             (low.x, low.y, high.x, high.y) = (low.x.min(point.x), low.y.min(point.y), high.x.max(point.x), high.y.max(point.y));
         });
+        match element {
+            kurbo::PathEl::MoveTo(p) => {
+                side(last, first);
+                (first, last) = (p, p);
+            }
+            kurbo::PathEl::LineTo(p) => side(last, p),
+            kurbo::PathEl::QuadTo(c, p) => {
+                side(last, c);
+                side(c, p);
+            }
+            kurbo::PathEl::CurveTo(c1, c2, p) => {
+                side(last, c1);
+                side(c1, c2);
+                side(c2, p);
+            }
+            kurbo::PathEl::ClosePath => side(last, first),
+        }
+        if let kurbo::PathEl::LineTo(p) | kurbo::PathEl::QuadTo(_, p) | kurbo::PathEl::CurveTo(_, _, p) = element {
+            last = p;
+        } else if matches!(element, kurbo::PathEl::ClosePath) {
+            last = first;
+        }
     }
+    side(last, first);
     // One of very many parts, as a traced or scanned vector is, takes far
     // longer to make fewer of than Vello takes to draw as it is
     if had == 0 || had > most || (high.x - low.x).max(high.y - low.y) > 64.0 {
         return None;
     }
+    // Half the tolerance flattening, half leaving points out, but no more
+    // than an eighth of how thick it is, as a line or a ring thinner than
+    // the tolerance would otherwise be thinned to nothing in places, and
+    // shows broken where Figma's is whole. Text, and shapes of many parts
+    // as text made a vector is, that small are thinned as they were, which
+    // is nearer how faint Figma draws them far out
+    let thick = if glyph || had > THIN_MOST { f64::MAX } else { area.abs() / around.max(1e-12) };
+    let half = (tolerance / 2.0).min(thick / 8.0).max(tolerance / 16.0);
     SCRATCH.with_borrow_mut(|(line, keep, kept, spans)| {
         let mut out = BezPath::new();
         let mut close = |line: &mut Vec<kurbo::Point>, out: &mut BezPath| {
@@ -1342,7 +1382,7 @@ fn simplified(shape: &impl kurbo::Shape, transform: Affine, tolerance: f64, styl
 /// turn, without where it's put, as that changes nothing of it: made once
 /// for every place a path's drawn the same, as a glyph is in every text of
 /// its font and size, and each instance of a component draws its shapes
-type SimpleKey = (usize, [u32; 4], u32);
+type SimpleKey = (usize, [u32; 4], u32, bool);
 
 /// Its lines, and how many parts the path had, unless it's too big to be
 /// made fewer
@@ -1357,17 +1397,18 @@ static SIMPLE: std::sync::LazyLock<[std::sync::Mutex<HashMap<SimpleKey, (std::sy
 const SIMPLE_MOST: usize = 1 << 16;
 
 /// `path`, Vello's copy `bez`, drawn by `linear`, a transform that doesn't
-/// move it, made fewer lines no further than `tolerance` from it
-fn simple(path: &Arc<rt::Path>, bez: &BezPath, linear: Affine, tolerance: f64, style: Fill) -> Simple {
+/// move it, made fewer lines no further than `tolerance` from it, as a
+/// `glyph` or not
+fn simple(path: &Arc<rt::Path>, bez: &BezPath, linear: Affine, tolerance: f64, style: Fill, glyph: bool) -> Simple {
     let c = linear.as_coeffs();
-    let key: SimpleKey = (Arc::as_ptr(path) as usize, [c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32].map(f32::to_bits), (tolerance as f32).to_bits());
+    let key: SimpleKey = (Arc::as_ptr(path) as usize, [c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32].map(f32::to_bits), (tolerance as f32).to_bits(), glyph);
     let shard = &SIMPLE[((key.0 >> 4) ^ key.1[0] as usize ^ (key.1[3] as usize >> 3)) % SIMPLE.len()];
     if let Some((held, simple)) = shard.lock().unwrap().get(&key) {
         if held.strong_count() > 0 {
             return simple.clone();
         }
     }
-    let made = simplified(bez, linear, tolerance, style, 0.0, false, SIMPLIFY_KEPT_MOST).map(Arc::new);
+    let made = simplified(bez, linear, tolerance, style, 0.0, false, SIMPLIFY_KEPT_MOST, glyph).map(Arc::new);
     let mut shard = shard.lock().unwrap();
     if shard.len() >= SIMPLE_MOST {
         shard.clear();
@@ -2406,7 +2447,7 @@ impl<'a> Encoder<'a> {
         if let Some((path, bez)) = source {
             let c = transform.as_coeffs();
             let (linear, moved) = (Affine::new([c[0], c[1], c[2], c[3], 0.0, 0.0]), Affine::translate((c[4], c[5])));
-            let made = simple(&path, &bez, linear, tolerance, style);
+            let made = simple(&path, &bez, linear, tolerance, style, false);
             drop(simple_timer);
             match made {
                 Some(made) if made.0.elements().len() > RUNS_FROM && kurbo::Shape::bounding_box(&made.0).size().max_side() <= RUNS_MOST => {
@@ -2438,7 +2479,7 @@ impl<'a> Encoder<'a> {
             self.kind = 9;
             return;
         }
-        let lines = simplified(shape, transform, tolerance, style, cells, true, SIMPLIFY_MOST);
+        let lines = simplified(shape, transform, tolerance, style, cells, true, SIMPLIFY_MOST, false);
         drop(simple_timer);
         match lines {
             Some((lines, _)) => {
@@ -2483,7 +2524,7 @@ impl<'a> Encoder<'a> {
             let parts = bez.elements().len();
             had += parts;
             let fill = fill_of(&self.tree.skia_path(path));
-            match simple(path, &bez, linear, tolerance, fill) {
+            match simple(path, &bez, linear, tolerance, fill, true) {
                 Some(made) if made.0.elements().len() < parts => out.extend((moved * made.0.clone()).elements().iter().copied()),
                 _ => out.extend((at * (*bez).clone()).elements().iter().copied()),
             }
