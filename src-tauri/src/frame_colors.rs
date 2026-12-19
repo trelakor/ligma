@@ -376,8 +376,16 @@ const PAGE_JS: &str = r##"(() => {
     });
   };
   const observer = new MutationObserver(queue);
+  // The older panel is `objects-panel`. The newer one isn't, so it's the
+  // list its rows are in
+  const panelOf = () => {
+    const named = document.querySelector('[data-testid="objects-panel"]');
+    const row = document.querySelector(ROW);
+    if (!row || named?.contains(row)) return named;
+    return row.closest('[role="treegrid"], [role="tree"], [role="grid"]') ?? row.parentElement?.parentElement ?? null;
+  };
   const watch = () => {
-    const found = state.on ? document.querySelector('[data-testid="objects-panel"]') : null;
+    const found = state.on ? panelOf() : null;
     if (found === panel) return;
     observer.disconnect();
     panel = found;
