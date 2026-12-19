@@ -24,7 +24,7 @@ use super::present::Tex;
 use super::rt::{self, MaskOpType, Node, Op, PaintType};
 use super::spatial;
 use super::tree::{self, Drawer, Place, Tree};
-use super::vello_blur::{level as blur_level, past_reach, Blurrer, Glass, GlassLook, Job};
+use super::vello_blur::{glass_level, level as blur_level, past_reach, Blurrer, Glass, GlassLook, Job};
 use super::vello_blur::Effect as SlotEffect;
 
 type Dx12 = wgpu::hal::api::Dx12;
@@ -4385,7 +4385,9 @@ impl<'a> Encoder<'a> {
                     // would average it down to anyway, as Skia does, by
                     // half as much, for each of its pixels to be of 16
                     // samples still. What's under glass too, as glass is
-                    // worked out at the view's pixels in a slot of its own
+                    // worked out at the view's pixels in a slot of its own,
+                    // though it's blurred at a finer level than other blurs
+                    // are, see `glass_level`
                     let shrink = if blurs { shrink(sigma.0.max(sigma.1)) } else { 1 } << plan.coarser;
                     let s = shrink as f64;
                     // Blurred at a level, averaged in blocks of the slot's
@@ -4394,7 +4396,11 @@ impl<'a> Encoder<'a> {
                     // piece, or each blurs other pixels together. In a frame
                     // turned off the view's pixels, that corner's at a fraction
                     // of the frame's, which a tile's would be too
-                    let level = if blurs { blur_level((blurred / s) as f32) } else { 0 };
+                    let level = match filter {
+                        _ if !blurs => 0,
+                        Filter::Glass { .. } => glass_level((blurred / s) as f32),
+                        _ => blur_level((blurred / s) as f32),
+                    };
                     let g = s * (1u32 << level) as f64;
                     let off_grid = frame.as_coeffs()[..4].iter().any(|v| (v - v.round()).abs() > 1e-6);
                     let corner = tf * kurbo::Point::new(area.x0, area.y0);
@@ -4422,14 +4428,20 @@ impl<'a> Encoder<'a> {
                                 let (ol, ot) = (out.0, out.1);
                                 let shown = kurbo::Rect::new(ol, ot, ol + out.2 as f64 * o, ot + out.3 as f64 * o);
                                 [0, 1].map(|part| {
+                                    // Drawn at the level it's blurred at, not at
+                                    // half that and averaged, as it's blurred
+                                    // over so many of its pixels that the 16
+                                    // samples each is of are plenty
                                     let reach = look.shape_reaches(stretch as f32)[part];
-                                    let ss = if reach > 0.0 { 1u32 << blur_level(reach).saturating_sub(1) } else { 1 } as f64 * o;
+                                    let ss = if reach > 0.0 { 1u32 << glass_level(reach) } else { 1 } as f64 * o;
                                     // As far as it's blurred in its slot
                                     let reach = look.shape_reaches((stretch / ss) as f32)[part];
-                                    let level = blur_level(reach);
+                                    let level = glass_level(reach);
                                     // How high it is is taken a step either side
                                     let step = if part == 0 { look.slope_step() as f64 * stretch } else { 0.0 };
-                                    let past = ss * (reach + past_reach(reach) + 2.0) as f64 + step;
+                                    // As far as it's blurred and a pixel and a
+                                    // half of its level past that
+                                    let past = ss * (reach + 1.5 * (1u32 << level) as f32 + 2.0) as f64 + step;
                                     let region = shown.inflate(past, past).intersect(tf.transform_rect_bbox(*whole).inflate(past, past));
                                     (on_grid(region, ss * (1u32 << level) as f64, ss), ss, reach)
                                 })

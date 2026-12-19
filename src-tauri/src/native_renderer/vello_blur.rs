@@ -170,12 +170,28 @@ fn tent(p: vec2<i32>, rect: vec4<i32>, step: vec2<i32>, reach: f32) -> vec4<f32>
         return (sum + (load(rect, p + step) + load(rect, p - step)) * w) / (1.0 + 2.0 * w);
     }
     var weights = 1.0;
-    for (var i = 1; f32(i) < reach; i += 1) {
-        let w = 1.0 - f32(i) / reach;
-        sum += (load(rect, p + step * i) + load(rect, p - step * i)) * w;
-        weights += 2.0 * w;
+    // Two neighbors at a time each way, taken from between them by the GPU
+    // as Figma's blur takes them, where both are in `rect`
+    let size = vec2<f32>(textureDimensions(src));
+    for (var i = 1; f32(i) < reach; i += 2) {
+        let near = 1.0 - f32(i) / reach;
+        let far = max(1.0 - f32(i + 1) / reach, 0.0);
+        let toward = far / (near + far);
+        sum += pair(rect, p + step * i, step, near, far, toward, size) + pair(rect, p - step * i, -step, near, far, toward, size);
+        weights += 2.0 * (near + far);
     }
     return sum / weights;
+}
+
+// `p` and the pixel `step` past it, weighted `near` and `far`, taken from
+// `toward` of the way from one to the other
+fn pair(rect: vec4<i32>, p: vec2<i32>, step: vec2<i32>, near: f32, far: f32, toward: f32, size: vec2<f32>) -> vec4<f32> {
+    let next = p + step;
+    if any(min(p, next) < vec2(0)) || any(max(p, next) >= rect.zw) {
+        return load(rect, p) * near + load(rect, next) * far;
+    }
+    let at = vec2<f32>(rect.xy + p) + 0.5 + vec2<f32>(step) * toward;
+    return textureSampleLevel(src, between, at / size, 0.0) * (near + far);
 }
 
 @compute @workgroup_size(16, 16)
@@ -1041,6 +1057,19 @@ pub fn level(reach: f32) -> u32 {
     (reach / MOST_REACH).log2().ceil().clamp(0.0, LEVELS as f32) as u32
 }
 
+/// Glass's shape and what's under it are blurred at a level where they reach
+/// at most this far, as Figma's blur takes as many pixels each way. Glass
+/// bends what's under it by its shape's slope and shows it bigger, so where
+/// they're blurred at a coarser level, as other blurs are, its pixels show
+/// as streaks that Figma's have none of
+const GLASS_REACH: f32 = 64.0;
+
+/// The level glass's shape or what's under it, blurred `reach` pixels, is
+/// blurred at, where it reaches at most `GLASS_REACH`
+pub fn glass_level(reach: f32) -> u32 {
+    (reach / GLASS_REACH).log2().ceil().clamp(0.0, LEVELS as f32) as u32
+}
+
 /// How far past `reach` a blur takes from, in pixels: a pixel and a half of
 /// its level each way, as it's taken from between them
 pub fn past_reach(reach: f32) -> f32 {
@@ -1099,7 +1128,12 @@ impl Blurrer {
         };
         for job in jobs {
             let blurs = job.effect.blurs();
-            let level = |reach: (f32, f32)| if blurs { level(reach.0.max(reach.1)) } else { 0 };
+            let glass = matches!(job.effect, Effect::Glass(_));
+            let level = |reach: (f32, f32)| match (blurs, glass) {
+                (false, _) => 0,
+                (true, false) => level(reach.0.max(reach.1)),
+                (true, true) => glass_level(reach.0.max(reach.1)),
+            };
             // What's blurred for it: its slot, and for glass its shape as
             // far as it bends in from its edge, and as its bevel
             let mut parts = vec![(job.slot, job.reach, level(job.reach))];
@@ -1281,6 +1315,8 @@ impl Blurrer {
             }
             if std::ptr::eq(pipeline, &self.glass) {
                 entries.push(wgpu::BindGroupEntry { binding: 6, resource: glasses.as_entire_binding() });
+            }
+            if [&self.glass, &self.horizontal, &self.vertical].into_iter().any(|with| std::ptr::eq(pipeline, with)) {
                 entries.push(wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(&self.between) });
             }
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &pipeline.get_bind_group_layout(0), entries: &entries });
