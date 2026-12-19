@@ -87,7 +87,7 @@ python scripts/visual/compare.py again          # the same again, drawn by Ligma
 
 Run `random`, `scenes` or `cells` twice, first with Ligma's renderer on for what Figma sends, then the same with it off (`restart.ps1 -NoBuild -Figma`) for how Figma draws it, which then compares them.
 
-`figma.json` only keeps each picture from getting further from Figma's than it was. To see everything that's still off, `scripts/visual/audit.py` holds Ligma's pictures to Figma's against fixed limits, 32 pixels at a time, so a thin highlight that's off isn't lost in the rest of a picture:
+`figma.json` only keeps each picture from getting further from Figma's than it was. So `npm run test:renderer` also has `scripts/visual/audit.py` hold Ligma's pictures to Figma's against fixed limits, 32 pixels at a time, so a thin highlight that's off isn't lost in the rest of a picture, and fails where more of a picture's blocks are off than `src-tauri/tests/visual/audit.json` says. `--accept` keeps where fewer are, never more. It's only run with a GPU, and needs Python with `numpy` and `opencv-python`. To see everything that's still off:
 
 ```powershell
 python scripts/visual/audit.py                  # every picture of Figma's the tests have

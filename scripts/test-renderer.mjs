@@ -1,7 +1,8 @@
 // Checks what Ligma's renderer draws for regressions (Windows): builds its
 // visual tests, runs them a few at a time out of the way of what else the
-// computer's doing, and leaves a page of what's off with the pictures side by
-// side. See docs/DEVELOPMENT.md
+// computer's doing, holds what's drawn to Figma's pictures against fixed
+// limits too (scripts/visual/audit.py), and leaves a page of what's off with
+// the pictures side by side. See docs/DEVELOPMENT.md
 //
 //   npm run test:renderer                     all of them
 //   npm run test:renderer -- blurs edits      those with either in their name
@@ -222,6 +223,24 @@ for (const queue of rounds) {
   await Promise.all(Array.from({ length: jobs }, worker));
 }
 if (tty) process.stdout.write("\r\x1b[K");
+
+// Where Figma's pictures were compared with, against fixed limits too, as
+// figma.json only keeps them from getting further off than they were. Not
+// with the software renderer, which draws otherwise than a GPU
+const audited = [...new Set(names.map(folder).filter((parts) => parts[0] === "figma" && parts.length === 3).map((parts) => parts[1]))];
+if (audited.length && software) console.log("Not audited against Figma's pictures, as that's only drawn by a GPU");
+else if (audited.length && stuck < STUCK) {
+  const audit = spawnSync("python", [path.join(root, "scripts/visual/audit.py"), "--check", ...(accept ? ["--accept"] : []), ...audited], {
+    env: { ...env, LIGMA_VISUAL_TESTS: exe },
+    encoding: "utf8",
+    maxBuffer: 1 << 26,
+  });
+  const why = audit.error ? `it needs Python with numpy and opencv-python, pip install -r scripts/feel/requirements.txt (${audit.error.message})` : (audit.stdout + audit.stderr).trim();
+  if (audit.error || audit.status) {
+    failed.push({ name: "audit", why });
+    console.log(`FAILED audit\n  ${why.split("\n").join("\n  ")}`);
+  } else console.log(why);
+}
 
 // Every test that left pictures, with why
 const shown = [];

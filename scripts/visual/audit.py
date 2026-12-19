@@ -4,6 +4,12 @@
 # docs/DEVELOPMENT.md)
 #
 #   python audit.py [scene...]                 the tests' pictures of Figma
+#   python audit.py --check [scene...]         and fails where more of a
+#                                              picture's off than audit.json
+#                                              says, as npm run test:renderer
+#                                              runs it
+#   python audit.py --check --accept [scene...]
+#                                              and keeps where less is
 #   python audit.py pair <figma.png> <ligma.png> [name]
 #                                              any two pictures of the same
 #
@@ -18,7 +24,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.normpath(os.path.join(HERE, "..", "..", "src-tauri", "tests", "visual"))
 BUILT = os.path.normpath(os.path.join(HERE, "..", "..", "src-tauri", "target", "visual"))
 OUT = os.path.join(BUILT, "audit")
-TESTS = os.path.join(BUILT, "bin", "renderer-tests.exe")
+TESTS = os.environ.get("LIGMA_VISUAL_TESTS") or os.path.join(BUILT, "bin", "renderer-tests.exe")
+# How many of each picture's blocks are off, at most
+RECORD = os.path.join(DATA, "audit.json")
 
 # Blocks of this many pixels, each half over the next, so what's on the line
 # between two is in the middle of another
@@ -186,8 +194,29 @@ def ours(asked):
     done = subprocess.run([TESTS, "native_renderer::render::visual::figma::draws", "--exact", "--ignored", "--nocapture", "--test-threads=1"], env={**os.environ, "LIGMA_VISUAL_DRAW": path}, capture_output=True, text=True, creationflags=subprocess.BELOW_NORMAL_PRIORITY_CLASS)
     if done.returncode: raise SystemExit(done.stdout[-3000:] + done.stderr[-3000:])
 
+# Fails where more of a picture's blocks are off than before, and with
+# `accept` keeps where fewer are, never more. Where more are meant, take its
+# line out of audit.json first
+def check(every, keys, accept):
+    off = dict.fromkeys(keys, 0)
+    for place in every: off[place["name"]] += max(place["blocks"], 1)
+    record = json.load(open(RECORD)) if os.path.exists(RECORD) else {}
+    worse = []
+    for key in keys:
+        was = record.get(key)
+        # A block can tip either way between runs
+        if was is not None and off[key] > was + 1 + was // 20: worse.append(f"{key}: {off[key]} blocks off, where it was {was}")
+        elif was is None and not accept: worse.append(f"{key}: {off[key]} blocks off, with nothing to say how many were before. Run npm run test:renderer -- --accept")
+        elif accept and (was is None or off[key] < was): record[key] = off[key]
+    if accept:
+        with open(RECORD, "w", newline="\n") as f: f.write(json.dumps(dict(sorted(record.items())), separators=(",", ":")).replace(',"', ',\n"') + "\n")
+    for line in worse: print(f"  {line}")
+    return not worse
+
 if __name__ == "__main__":
     args = sys.argv[1:]
+    flag = lambda name: name in args and not args.remove(name)
+    checking, accept = flag("--check"), flag("--accept")
     if args[:1] == ["pair"]:
         figma, ligma = cv2.imread(args[1]), cv2.imread(args[2])
         report([(args[3] if len(args) > 3 else "pair", figma, ligma)])
@@ -198,4 +227,5 @@ if __name__ == "__main__":
     os.makedirs(drawn, exist_ok=True)
     asked = lambda look, key: {"recording": os.path.join(DATA, "scenes", key.rsplit("-", 1)[0]), "look": look, "to": os.path.join(drawn, key + ".png")}
     ours([asked(looks[key], key) for key in keys])
-    report([(key, cv2.imread(os.path.join(DATA, "figma", key + ".png")), cv2.imread(os.path.join(drawn, key + ".png"))) for key in keys])
+    every = report([(key, cv2.imread(os.path.join(DATA, "figma", key + ".png")), cv2.imread(os.path.join(drawn, key + ".png"))) for key in keys])
+    if checking and not check(every, keys, accept): sys.exit(1)
