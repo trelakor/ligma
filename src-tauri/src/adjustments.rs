@@ -139,6 +139,11 @@ const PAGE_JS: &str = r##"(() => {
     if (!figma) return;
     let images = 0;
     let skipped = 0;
+    // Images whose filters changed but Ligma's own couldn't be made
+    let unmade = 0;
+    try {
+      figma.commitUndo();
+    } catch {}
     for (const node of figma.currentPage.selection) {
       let list = "fills";
       let index;
@@ -151,11 +156,12 @@ const PAGE_JS: &str = r##"(() => {
       }
       try {
         node[list] = paintsOf(node, list).map((paint, i) => (i === index ? { ...paint, filters: { ...filters } } : paint));
-        if (ligma !== undefined) await window.__ligmaColor?.apply(node, list, index, ligma);
         images++;
       } catch {
         skipped++;
+        continue;
       }
+      if (ligma !== undefined) await window.__ligmaColor?.apply(node, list, index, ligma).catch(() => unmade++);
     }
     if (!images && !skipped) {
       notify(figma, "No images selected");
@@ -164,7 +170,7 @@ const PAGE_JS: &str = r##"(() => {
     try {
       figma.commitUndo();
     } catch {}
-    notify(figma, `${done} ${plural(images)}${skipped ? `, ${skipped} skipped` : ""}`);
+    notify(figma, `${done} ${plural(images)}${skipped ? `, ${skipped} skipped` : ""}${unmade ? `, ${unmade} without Ligma's adjustments` : ""}`);
   };
   const paste = (at) => {
     const value = copied();

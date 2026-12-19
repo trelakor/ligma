@@ -230,18 +230,40 @@
   const DATA = "color";
   const madeOn = (node) => {
     try {
-      return JSON.parse(node.getSharedPluginData(PLUGIN, DATA) || "{}");
+      const made = JSON.parse(node.getSharedPluginData(PLUGIN, DATA) || "{}");
+      return made && typeof made === "object" && !Array.isArray(made) ? made : {};
     } catch {
       return {};
     }
   };
-  // Kept only for images the layer still shows
-  const keepMade = (node, made) => {
+  // Kept only for images the layer still shows, and `coming`, about to be.
+  // Throws if Figma won't keep it, as past its 100 kB, so the paint isn't
+  // changed without it
+  const keepMade = (node, made, coming = null) => {
     const hashes = new Set([...paintsOf(node, "fills"), ...paintsOf(node, "strokes")].map((paint) => paint.imageHash));
+    if (coming) hashes.add(coming);
     for (const hash of Object.keys(made)) if (!hashes.has(hash)) delete made[hash];
+    node.setSharedPluginData(PLUGIN, DATA, Object.keys(made).length ? JSON.stringify(made) : "");
+  };
+  // The hidden originals Ligma put below, `{ fills: [hash], strokes: [hash] }`,
+  // so only those are taken away again, never a hidden paint of the layer's own
+  const KEPT = "color-kept";
+  const keptOn = (node) => {
     try {
-      node.setSharedPluginData(PLUGIN, DATA, Object.keys(made).length ? JSON.stringify(made) : "");
-    } catch {}
+      const kept = JSON.parse(node.getSharedPluginData(PLUGIN, KEPT) || "{}");
+      return { fills: Array.isArray(kept?.fills) ? kept.fills : [], strokes: Array.isArray(kept?.strokes) ? kept.strokes : [] };
+    } catch {
+      return { fills: [], strokes: [] };
+    }
+  };
+  // A 3D layer's image is the 3D editor's (three_d.js), made again whenever
+  // its model changes, so it's left to it
+  const is3d = (node) => {
+    try {
+      return !!JSON.parse(node.getSharedPluginData(PLUGIN, "3d") || "null")?.model;
+    } catch {
+      return false;
+    }
   };
   // A paint's settings, none for one Ligma didn't adjust
   const settingsOf = (node, paint) => normal(image(paint) ? madeOn(node)[paint.imageHash]?.settings : null);
@@ -276,6 +298,7 @@
       varying vec2 fuv;
       uniform sampler2D src, blur1, blur3, blur5, dark5, tone, lut, grad;
       uniform vec2 texel;
+      uniform float drawnSrc;
       uniform vec4 sharp;
       uniform vec3 presence;
       uniform vec3 air;
@@ -366,8 +389,8 @@
       // it to edges
       sharpen: `
         vec2 r = texel * sharp.y;
-        vec3 near = texture2D(src, uv + vec2(r.x, 0.0)).rgb + texture2D(src, uv - vec2(r.x, 0.0)).rgb + texture2D(src, uv + vec2(0.0, r.y)).rgb + texture2D(src, uv - vec2(0.0, r.y)).rgb;
-        vec3 far = texture2D(src, uv + r).rgb + texture2D(src, uv - r).rgb + texture2D(src, uv + vec2(r.x, -r.y)).rgb + texture2D(src, uv + vec2(-r.x, r.y)).rgb;
+        vec3 near = texture2D(src, suv + vec2(r.x, 0.0)).rgb + texture2D(src, suv - vec2(r.x, 0.0)).rgb + texture2D(src, suv + vec2(0.0, r.y)).rgb + texture2D(src, suv - vec2(0.0, r.y)).rgb;
+        vec3 far = texture2D(src, suv + r).rgb + texture2D(src, suv - r).rgb + texture2D(src, suv + vec2(r.x, -r.y)).rgb + texture2D(src, suv + vec2(-r.x, r.y)).rgb;
         vec3 blurred = (pixel.rgb * 4.0 + near * 2.0 + far) / 16.0;
         float detail = lum(pixel.rgb - blurred);
         float limit = mix(0.03, 0.4, sharp.z);
@@ -494,10 +517,12 @@
         }`,
     };
     // Each step in a block of its own, so their names don't meet, and the
-    // color kept in range after each
+    // color kept in range after each. `src` is the picture, or what the
+    // steps below drew, read by `fuv`
     const finalOf = (order) => `${FINAL_HEAD}
       void main() {
-        vec4 pixel = texture2D(src, uv);
+        vec2 suv = drawnSrc > 0.5 ? fuv : uv;
+        vec4 pixel = texture2D(src, suv);
         vec3 c = pixel.rgb;
         ${order.map((id) => `{${BLOCKS[id]}\n        }\n        c = clamp(c, 0.0, 1.0);`).join("\n        ")}
         gl_FragColor = vec4(clamp(c, 0.0, 1.0), pixel.a);
@@ -596,6 +621,93 @@
       pass(programs.blur, done, across.texture, 0, 1 / from.height);
       return done;
     };
+    const SPATIAL = new Set(["presence", "sharpen"]);
+    // `order`'s steps drawn from `src` into `into`, or the canvas
+    const run = (order, src, into, width, height, u) => {
+      const levels = { blur1: null, blur3: null, blur5: null, dark5: null };
+      if (order.includes("presence")) {
+        let from = { texture: src.texture, width, height };
+        for (let i = 1; i <= 5; i++) {
+          const next = target(`l${i}`, Math.max(1, Math.ceil(from.width / 2)), Math.max(1, Math.ceil(from.height / 2)));
+          pass(i === 1 && !src.drawn ? programs.downSource : programs.down, next, from.texture, 1 / from.width, 1 / from.height);
+          levels[i] = next;
+          from = next;
+        }
+        levels.blur1 = blurred("l1", levels[1]);
+        levels.blur3 = blurred("l3", levels[3]);
+        levels.blur5 = blurred("l5", levels[5]);
+        const dark = target("dark", levels[5].width, levels[5].height);
+        pass(programs.dark, dark, levels.blur5.texture, 0, 0);
+        levels.dark5 = blurred("dark", dark);
+      }
+      const final = finalFor(order);
+      gl.useProgram(final);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, into ? into.buffer : null);
+      if (!into && (canvas.width !== width || canvas.height !== height)) Object.assign(canvas, { width, height });
+      gl.viewport(0, 0, width, height);
+      const bind = (unit, name, made) => {
+        gl.activeTexture(gl.TEXTURE0 + unit);
+        gl.bindTexture(gl.TEXTURE_2D, made ?? none);
+        gl.uniform1i(final.at(name), unit);
+      };
+      bind(0, "src", src.texture);
+      bind(1, "blur1", levels.blur1?.texture);
+      bind(2, "blur3", levels.blur3?.texture);
+      bind(3, "blur5", levels.blur5?.texture);
+      bind(4, "dark5", levels.dark5?.texture);
+      gl.activeTexture(gl.TEXTURE5);
+      gl.bindTexture(gl.TEXTURE_2D, u.tone ? tone : none);
+      if (u.tone && u.toneKey !== toneKey) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, u.tone);
+        toneKey = u.toneKey;
+      }
+      gl.uniform1i(final.at("tone"), 5);
+      gl.activeTexture(gl.TEXTURE6);
+      gl.bindTexture(gl.TEXTURE_2D, u.lut ? lut : none);
+      if (u.lut && u.lut.key !== lutKey) {
+        const n = u.lut.size;
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, n * n, n, 0, gl.RGBA, gl.UNSIGNED_BYTE, u.lut.data);
+        lutKey = u.lut.key;
+      }
+      gl.uniform1i(final.at("lut"), 6);
+      gl.activeTexture(gl.TEXTURE7);
+      gl.bindTexture(gl.TEXTURE_2D, u.grad ? gradient : none);
+      if (u.grad && u.gradKey !== gradientKey) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, u.grad);
+        gradientKey = u.gradKey;
+      }
+      gl.uniform1i(final.at("grad"), 7);
+      const set = (kind, name, value) => gl[`uniform${kind}`](final.at(name), value);
+      set("2fv", "texel", [1 / width, 1 / height]);
+      set("1f", "drawnSrc", src.drawn ? 1 : 0);
+      // Sharpen's radius is in the full size picture's pixels
+      set("4fv", "sharp", [u.sharp[0], Math.max(0.35, u.sharp[1] * u.scale), u.sharp[2], u.sharp[3]]);
+      set("3fv", "presence", u.presence);
+      set("3fv", "air", u.air);
+      set("3fv", "cbS", u.cb.s);
+      set("3fv", "cbM", u.cb.m);
+      set("3fv", "cbH", u.cb.h);
+      set("2fv", "cb", u.cb.flags);
+      set("4fv", "sel", u.sel.values);
+      set("2fv", "selFlags", u.sel.flags);
+      gl.uniformMatrix3fv(final.at("mixer"), false, u.mixer.m);
+      set("3fv", "mixC", u.mixer.c);
+      set("2fv", "mixFlags", u.mixer.flags);
+      set("3fv", "master", u.hsl.master);
+      set("3fv", "ranges", u.hsl.ranges);
+      set("4fv", "colorize", u.hsl.colorize);
+      set("3fv", "vib", u.vib);
+      set("4fv", "photo", u.photo);
+      set("2fv", "photoFlags", u.photoFlags);
+      set("1fv", "bw", u.bw);
+      set("4fv", "bwFlags", u.bwFlags);
+      set("2fv", "lutInfo", u.lut ? [u.lut.intensity, u.lut.size] : [0, 2]);
+      set("2fv", "gradFlags", u.gradFlags);
+      set("1f", "invert", u.invert);
+      set("4fv", "vig", u.vig);
+      set("4fv", "vig2", [u.vig2[0], u.vig2[1], width / height, u.vig2[2]]);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    };
     let drawn = null;
     let toneKey = null;
     let lutKey = null;
@@ -610,100 +722,40 @@
           gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, picture);
           drawn = picture;
         }
-        const spatial = u.order.includes("presence");
-        const levels = [source, null, null, null, null, null];
-        if (spatial) {
-          let from = { texture: source, width, height };
-          for (let i = 1; i <= 5; i++) {
-            const into = target(`l${i}`, Math.max(1, Math.ceil(from.width / 2)), Math.max(1, Math.ceil(from.height / 2)));
-            pass(i === 1 ? programs.downSource : programs.down, into, from.texture, 1 / from.width, 1 / from.height);
-            levels[i] = into;
-            from = into;
+        // Presence and Sharpen look around each pixel, so the steps below
+        // one are drawn first, and it reads what they drew rather than the
+        // picture
+        const segments = [];
+        let from = 0;
+        u.order.forEach((id, i) => {
+          if (SPATIAL.has(id) && i > from) {
+            segments.push(u.order.slice(from, i));
+            from = i;
           }
-          levels.blur1 = blurred("l1", levels[1]);
-          levels.blur3 = blurred("l3", levels[3]);
-          levels.blur5 = blurred("l5", levels[5]);
-          const dark = target("dark", levels[5].width, levels[5].height);
-          pass(programs.dark, dark, levels.blur5.texture, 0, 0);
-          levels.dark5 = blurred("dark", dark);
-        }
-        const final = finalFor(u.order);
-        gl.useProgram(final);
-        gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-        if (canvas.width !== width || canvas.height !== height) Object.assign(canvas, { width, height });
-        gl.viewport(0, 0, width, height);
-        const bind = (unit, name, made) => {
-          gl.activeTexture(gl.TEXTURE0 + unit);
-          gl.bindTexture(gl.TEXTURE_2D, made ?? none);
-          gl.uniform1i(final.at(name), unit);
-        };
-        bind(0, "src", source);
-        bind(1, "blur1", levels.blur1?.texture);
-        bind(2, "blur3", levels.blur3?.texture);
-        bind(3, "blur5", levels.blur5?.texture);
-        bind(4, "dark5", levels.dark5?.texture);
-        gl.activeTexture(gl.TEXTURE5);
-        gl.bindTexture(gl.TEXTURE_2D, u.tone ? tone : none);
-        if (u.tone && u.toneKey !== toneKey) {
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 2, 0, gl.RGBA, gl.UNSIGNED_BYTE, u.tone);
-          toneKey = u.toneKey;
-        }
-        gl.uniform1i(final.at("tone"), 5);
-        gl.activeTexture(gl.TEXTURE6);
-        gl.bindTexture(gl.TEXTURE_2D, u.lut ? lut : none);
-        if (u.lut && u.lut.key !== lutKey) {
-          const n = u.lut.size;
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, n * n, n, 0, gl.RGBA, gl.UNSIGNED_BYTE, u.lut.data);
-          lutKey = u.lut.key;
-        }
-        gl.uniform1i(final.at("lut"), 6);
-        gl.activeTexture(gl.TEXTURE7);
-        gl.bindTexture(gl.TEXTURE_2D, u.grad ? gradient : none);
-        if (u.grad && u.gradKey !== gradientKey) {
-          gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, u.grad);
-          gradientKey = u.gradKey;
-        }
-        gl.uniform1i(final.at("grad"), 7);
-        const set = (kind, name, value) => gl[`uniform${kind}`](final.at(name), value);
-        set("2fv", "texel", [1 / width, 1 / height]);
-        // Sharpen's radius is in the full size picture's pixels
-        set("4fv", "sharp", [u.sharp[0], Math.max(0.35, u.sharp[1] * u.scale), u.sharp[2], u.sharp[3]]);
-        set("3fv", "presence", u.presence);
-        set("3fv", "air", u.air);
-        set("3fv", "cbS", u.cb.s);
-        set("3fv", "cbM", u.cb.m);
-        set("3fv", "cbH", u.cb.h);
-        set("2fv", "cb", u.cb.flags);
-        set("4fv", "sel", u.sel.values);
-        set("2fv", "selFlags", u.sel.flags);
-        gl.uniformMatrix3fv(final.at("mixer"), false, u.mixer.m);
-        set("3fv", "mixC", u.mixer.c);
-        set("2fv", "mixFlags", u.mixer.flags);
-        set("3fv", "master", u.hsl.master);
-        set("3fv", "ranges", u.hsl.ranges);
-        set("4fv", "colorize", u.hsl.colorize);
-        set("3fv", "vib", u.vib);
-        set("4fv", "photo", u.photo);
-        set("2fv", "photoFlags", u.photoFlags);
-        set("1fv", "bw", u.bw);
-        set("4fv", "bwFlags", u.bwFlags);
-        set("2fv", "lutInfo", u.lut ? [u.lut.intensity, u.lut.size] : [0, 2]);
-        set("2fv", "gradFlags", u.gradFlags);
-        set("1f", "invert", u.invert);
-        set("4fv", "vig", u.vig);
-        set("4fv", "vig2", [u.vig2[0], u.vig2[1], width / height, u.vig2[2]]);
-        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        });
+        segments.push(u.order.slice(from));
+        let src = { texture: source, drawn: false };
+        segments.forEach((order, i) => {
+          const into = i === segments.length - 1 ? null : target(`stage${i % 2}`, width, height);
+          run(order, src, into, width, height, u);
+          if (into) src = { texture: into.texture, drawn: true };
+        });
         return canvas;
       },
+      lose: () => gl.getExtension("WEBGL_lose_context")?.loseContext(),
     };
   };
 
   // An original's bytes as pictures to make from, at sizes asked for, with
   // its histogram and its haze's color, read from a small one. `size` is
-  // its size, if known, so small ones decode alone. JPEGs stay JPEGs
+  // its size, if known, so small ones decode alone. JPEGs stay JPEGs. Its
+  // colors come in as sRGB, as what's made is saved without a profile, so
+  // a Display P3 photo keeps how it looks. GIFs are left alone, as only
+  // their first frame would come back
   const prepare = async (bytes, size) => {
+    if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) throw new Error("gif");
     const blob = new Blob([bytes]);
-    const options = { premultiplyAlpha: "none", colorSpaceConversion: "none" };
+    const options = { premultiplyAlpha: "none" };
     let fullPicture = size ? null : await createImageBitmap(blob, options);
     const { width, height } = size ?? fullPicture;
     const pictures = new Map();
@@ -829,6 +881,14 @@
         const blob = await encode(canvas, source.jpeg, side ? 0.9 : 0.95);
         return new Uint8Array(await blob.arrayBuffer());
       },
+      // Everything let go, once no picker's open
+      release: () => {
+        for (const made of sources.values()) made.then((source) => source.close()).catch(() => {});
+        sources.clear();
+        luts.clear();
+        gpu?.lose();
+        gpu = null;
+      },
     };
   };
 
@@ -844,7 +904,7 @@
     `    else if (type === "draw") { const out = await engine.draw(hash, u, side); postMessage({ id, out }, [out]); }`,
     `    else if (type === "make") { const out = await engine.make(hash, u, side); postMessage({ id, out }, [out.buffer]); }`,
     `  } catch (error) {`,
-    `    postMessage({ id, error: String(error) });`,
+    `    postMessage({ id, error: String(error?.message ?? error) });`,
     `  }`,
     `};`,
     `let ready = false;`,
@@ -855,6 +915,8 @@
   // The worker once it's said it's ready, or null where it can't start,
   // then or later, and the page makes the pictures itself
   let worker = null;
+  // The worker once it's ready, to let go of
+  let running = null;
   let jobId = 0;
   const jobs = new Map();
   const startWorker = () =>
@@ -875,7 +937,9 @@
         started.onmessage = ({ data }) => {
           if ("ready" in data) {
             clearTimeout(late);
-            return data.ready ? resolve(started) : stop();
+            if (!data.ready) return stop();
+            running = started;
+            return resolve(started);
           }
           const job = jobs.get(data.id);
           jobs.delete(data.id);
@@ -913,6 +977,25 @@
     return u;
   };
   let local = null;
+  // The originals and what's drawn from them let go, a while after the
+  // last picker closed: the worker ended, so all its memory goes, and the
+  // next picker starts one again
+  let idle = 0;
+  const release = () => {
+    clearTimeout(idle);
+    idle = setTimeout(() => {
+      if (ui || jobs.size || pending.size || working) return release();
+      if (running) {
+        running.terminate();
+        running = null;
+        worker = null;
+      }
+      local?.release();
+      local = null;
+      loads.clear();
+      sent.clear();
+    }, 20000);
+  };
   const engine = async () => {
     const started = await startWorker();
     if (!started) return (local ??= core(() => document.createElement("canvas")));
@@ -1089,9 +1172,15 @@
         }
     return data;
   };
+  // FNV-1a of all of a table, so two tables never share a key
+  const digest = (text) => {
+    let hash = 0x811c9dc5;
+    for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 0x01000193);
+    return (hash >>> 0).toString(36);
+  };
   const tables = new Map();
   const tableOf = (item) => {
-    const key = item.lut === "file" ? `file:${item.name}:${item.data.length}:${item.data.slice(0, 64)}` : item.lut;
+    const key = item.lut === "file" ? `file:${digest(item.data)}:${item.data.length}` : item.lut;
     if (!tables.has(key)) {
       let data = null;
       if (item.lut === "file") {
@@ -1127,8 +1216,9 @@
       else if (words[0] === "DOMAIN_MAX") max = words.slice(1, 4).map(Number);
       else if (/^[-\d.]/.test(words[0]) && words.length >= 3) values.push(words.slice(0, 3).map(Number));
     }
-    if (!(size >= 2 && size <= 128) || values.length !== size ** 3) return null;
-    return { size, read: (r, g, b) => values[(b * size + g) * size + r].map((v, i) => (v - min[i]) / (max[i] - min[i] || 1)) };
+    if (!(size >= 2 && size <= 128) || values.length !== size ** 3 || ![...min, ...max].every(Number.isFinite)) return null;
+    // Its domain is where its grid sits among the colors coming in
+    return { size, min, max, read: (r, g, b) => values[(b * size + g) * size + r] };
   };
   const from3dl = (text) => {
     const rows = [];
@@ -1169,9 +1259,9 @@
   };
   // A table made 17 across, trilinear, as base64 to keep on the layer:
   // red, green and blue bytes, red fastest
-  const keepTable = ({ size, read }) => {
+  const keepTable = ({ size, read, min = [0, 0, 0], max = [1, 1, 1] }) => {
     const sample = (r, g, b) => {
-      const at = [r, g, b].map((v) => (v * (size - 1)) / (LUT_SIZE - 1));
+      const at = [r, g, b].map((v, i) => clamp((v / (LUT_SIZE - 1) - min[i]) / (max[i] - min[i] || 1), 0, 1) * (size - 1));
       const lo = at.map(Math.floor);
       const hi = lo.map((v) => Math.min(v + 1, size - 1));
       const t = at.map((v, i) => v - lo[i]);
@@ -1326,13 +1416,22 @@
   // doesn't grow and its scrollbars stay put, and it's kept for the whole
   // edit rather than made for each image. It goes again in the same undo
   // step, so undo never brings it back
+  // Each is marked with this tab's session and when it was last used, so
+  // one left behind is told from one someone else is still using
   const LOADER = "loader";
+  const SESSION = Math.random().toString(36).slice(2);
+  const STRAY = 60000;
   const loaders = new Set();
+  const stamp = (loader) => {
+    try {
+      loader.setSharedPluginData(PLUGIN, LOADER, `${SESSION}:${Date.now()}`);
+    } catch {}
+  };
   const makeLoader = (figma, node) => {
     const loader = figma.createRectangle();
     loaders.add(loader);
     loader.name = "Ligma loading";
-    loader.setSharedPluginData(PLUGIN, LOADER, "1");
+    stamp(loader);
     figma.currentPage.insertChild(0, loader);
     loader.resizeWithoutConstraints(2, 2);
     const box = node.absoluteBoundingBox;
@@ -1346,16 +1445,23 @@
       if (!loader.removed) loader.remove();
     } catch {}
   };
-  // Any left by an edit that never finished, as when a tab closed mid-way
+  // Any left by an edit that never finished, as when a tab closed mid-way,
+  // on any page: not this tab's, and unused for a minute
   const dropStrayLoaders = (figma) => {
-    try {
-      for (const child of figma.currentPage.children.slice(0, 8)) {
-        if (!loaders.has(child) && child.getSharedPluginData(PLUGIN, LOADER)) child.remove();
-      }
-    } catch {}
+    for (const page of figma.root?.children ?? []) {
+      try {
+        for (const child of page.children.slice(0, 8)) {
+          const mark = child.getSharedPluginData(PLUGIN, LOADER);
+          if (!mark || loaders.has(child)) continue;
+          const [session, at] = mark.split(":");
+          if (session !== SESSION && !(Date.now() - Number(at) < STRAY)) child.remove();
+        }
+      } catch {}
+    }
   };
   const loaded = async (loader, hash) => {
     try {
+      stamp(loader);
       loader.fills = [{ type: "IMAGE", imageHash: hash, scaleMode: "FILL" }];
       const canvas = Object.assign(document.createElement("canvas"), { width: 2, height: 2 });
       const context = canvas.getContext("2d", { willReadFrequently: true });
@@ -1381,7 +1487,17 @@
   // `loader` loads the new image, made for it if not given; `side` makes
   // it that many pixels across, for others to see while sliders move,
   // rather than full size
-  const put = async (figma, target, list, index, s, stale = () => false, loader = null, side = 0) => {
+  // Images being made, so the engine isn't let go under one
+  let working = 0;
+  const put = async (...args) => {
+    working++;
+    try {
+      return await putting(...args);
+    } finally {
+      working--;
+    }
+  };
+  const putting = async (figma, target, list, index, s, stale = () => false, loader = null, side = 0) => {
     const { node } = target;
     const original = originalOf(node, target.hash);
     let hash = original;
@@ -1401,14 +1517,31 @@
     const paints = paintsOf(node, list);
     const was = target.hash;
     if (node.removed || paints[index]?.imageHash !== was) return false;
-    node[list] = paints.map((paint, i) => (i === index ? { ...paint, imageHash: hash } : paint));
-    target.hash = hash;
     const now = madeOn(node);
-    delete now[was];
+    // Kept while another paint of the layer still shows it
+    const uses = [...paintsOf(node, "fills"), ...paintsOf(node, "strokes")].filter((paint) => paint.imageHash === was).length;
+    if (uses <= 1) delete now[was];
     // The original keeps its settings too while they're all hidden or
     // unchanged, so they're there when the picker opens again
     if (hash !== original || added(s)) now[hash] = { original, settings: s };
-    keepMade(node, now);
+    // What it was made from goes on first: if Figma won't keep it, the
+    // paint stays as it was
+    let before = "";
+    try {
+      before = node.getSharedPluginData(PLUGIN, DATA);
+      keepMade(node, now, hash);
+    } catch {
+      throw new Error("too much");
+    }
+    try {
+      node[list] = paints.map((paint, i) => (i === index ? { ...paint, imageHash: hash } : paint));
+    } catch (error) {
+      try {
+        node.setSharedPluginData(PLUGIN, DATA, before);
+      } catch {}
+      throw error;
+    }
+    target.hash = hash;
     return hash;
   };
 
@@ -1418,8 +1551,12 @@
   const settle = (node) => {
     if (node.removed) return;
     const made = madeOn(node);
+    const kept = keptOn(node);
+    let keptChanged = false;
     for (const list of ["fills", "strokes"]) {
       const paints = [...paintsOf(node, list)];
+      const before = [...kept[list]];
+      const ours = kept[list];
       let changed = false;
       for (let i = 0; i < paints.length; i++) {
         const paint = paints[i];
@@ -1428,12 +1565,16 @@
           const below = paints[i - 1];
           if (!(image(below) && below.imageHash === entry.original && below.visible === false)) {
             paints.splice(i, 0, { ...paint, imageHash: entry.original, visible: false });
+            ours.push(entry.original);
+            keptChanged = true;
             i++;
             changed = true;
           }
-        } else if (image(paint) && paint.visible === false && image(paints[i + 1]) && paints[i + 1].imageHash === paint.imageHash) {
-          // The original below one now showing it again
+        } else if (image(paint) && paint.visible === false && ours.includes(paint.imageHash) && image(paints[i + 1]) && paints[i + 1].imageHash === paint.imageHash) {
+          // An original Ligma put below one now showing it again
           paints.splice(i, 1);
+          ours.splice(ours.indexOf(paint.imageHash), 1);
+          keptChanged = true;
           i--;
           changed = true;
         }
@@ -1441,8 +1582,23 @@
       if (changed) {
         try {
           node[list] = paints;
-        } catch {}
+        } catch {
+          kept[list] = before;
+          continue;
+        }
       }
+      // Only those still there
+      const left = new Set(paintsOf(node, list).filter((paint) => image(paint) && paint.visible === false).map((paint) => paint.imageHash));
+      const still = ours.filter((hash) => left.has(hash));
+      if (still.length !== ours.length) {
+        kept[list] = still;
+        keptChanged = true;
+      }
+    }
+    if (keptChanged) {
+      try {
+        node.setSharedPluginData(PLUGIN, KEPT, kept.fills.length || kept.strokes.length ? JSON.stringify(kept) : "");
+      } catch {}
     }
   };
 
@@ -1459,14 +1615,14 @@
     if (!match) return null;
     const first = KEY_PATTERN.exec(document.querySelector(ROW)?.dataset.onboardingKey ?? "");
     const at = { list: first && first[1] !== match[1] ? "strokes" : "fills", index: Number(match[2]) };
-    const nodes = api()?.currentPage.selection ?? [];
+    const nodes = (api()?.currentPage.selection ?? []).filter((node) => !is3d(node));
     const other = at.list === "fills" ? "strokes" : "fills";
     const has = (list) => nodes.some((node) => image(paintsOf(node, list)[at.index]));
     if (!has(at.list) && has(other)) at.list = other;
     return has(at.list) ? at : null;
   };
   const key = (figma, at) => `${figma.currentPage.selection.map((node) => node.id).join()}:${at.list}:${at.index}`;
-  const targetsOf = (figma, at) => figma.currentPage.selection.filter((node) => image(paintsOf(node, at.list)[at.index])).map((node) => ({ node, hash: paintsOf(node, at.list)[at.index].imageHash }));
+  const targetsOf = (figma, at) => figma.currentPage.selection.filter((node) => image(paintsOf(node, at.list)[at.index]) && !is3d(node)).map((node) => ({ node, hash: paintsOf(node, at.list)[at.index].imageHash }));
 
   // ---------- Drawing it over the canvas as it changes ----------
 
@@ -1655,9 +1811,11 @@
     const figma = api();
     const at = openPaint();
     if (!figma || !at) return null;
-    const targets = targetsOf(figma, at).map((target) => ({ ...target, original: originalOf(target.node, target.hash) }));
+    // Each layer keeps its own settings: a change to one adjustment goes
+    // to all of them, the rest stay each layer's own
+    const targets = targetsOf(figma, at).map((target) => ({ ...target, original: originalOf(target.node, target.hash), settings: settingsOf(target.node, paintsOf(target.node, at.list)[at.index]) }));
     if (!targets.length) return null;
-    const settings = settingsOf(targets[0].node, paintsOf(targets[0].node, at.list)[at.index]);
+    const { settings } = targets[0];
     dropStrayLoaders(figma);
     const spot = targets.length === 1 ? drawable(targets[0].node, at.list, at.index) : null;
     return { figma, ...at, targets, settings, spot, version: 0, liveVersion: 0, fullVersion: 0, loaders: {} };
@@ -1667,28 +1825,59 @@
     if (loader && !loader.removed) return loader;
     return (edit.loaders[lane] = makeLoader(edit.figma, edit.targets[0].node));
   };
+  // Each change finished is an undo step of its own: one is ended once the
+  // next starts writing, or with the originals kept below once the picker
+  // closes
   const start = (edit) => {
-    if (edit.started) return;
+    if (edit.started && !edit.stepDone) return;
     edit.started = true;
+    edit.stepDone = false;
     try {
       edit.figma.commitUndo();
     } catch {}
   };
-  const fail = (edit) => {
+  // The loaders go in the step that made them, so undo never brings one back
+  const dropLoaders = (edit) => {
+    for (const loader of Object.values(edit.loaders)) dropLoader(loader);
+    edit.loaders = {};
+  };
+  const REASONS = {
+    gif: "Ligma adjustments leave GIFs alone, to keep their animation",
+    "too much": "Couldn't keep this layer's adjustments, it has too many lookup tables",
+  };
+  const fail = (edit, error) => {
     if (edit.failed) return;
     edit.failed = true;
-    edit.figma.notify("Couldn't adjust the image", { timeout: 2000 });
+    // A GIF stays one, so it's said once
+    if (error?.message === "gif") edit.gif = true;
+    edit.figma.notify(REASONS[error?.message] ?? "Couldn't adjust the image", { timeout: 3000 });
+  };
+  // The other layers take the change to adjustment `id` as it is in the
+  // first one's
+  const spread = (edit, id) => {
+    const item = edit.settings.items[id];
+    for (const target of edit.targets.slice(1)) {
+      const s = target.settings;
+      if (!item) delete s.items[id];
+      else {
+        if (!s.items[id]) s.order = [...orderOf(s), id];
+        s.items[id] = structuredClone(item);
+      }
+      s.order = orderOf(s);
+    }
   };
 
   // A change shows at once, drawn over the picker's thumbnail and the
-  // canvas. The file follows: while a slider moves, an image 768 across a
-  // few times a second, so others in the file see it move too, then the
-  // full size one once it's let go, or a moment after a key
+  // canvas. The file follows with the full size image once it's let go, or
+  // a moment after a key. Where Ligma can't draw it over the canvas, the
+  // file gets an image 768 across once a second while a slider moves, so
+  // the canvas follows too. Each image made stays in the file's history,
+  // so no more are made than that
   const change = (edit) => {
     edit.version++;
-    edit.failed = false;
+    if (!edit.gif) edit.failed = false;
     preview(edit);
-    if (edit.holding) live(edit);
+    if (edit.holding && !edit.spot) live(edit);
     later(edit, edit.holding ? null : 250);
   };
   const later = (edit, delay) => {
@@ -1728,7 +1917,8 @@
         }
         picture.close?.();
       } while (edit.redraw && !edit.ended);
-    } catch {
+    } catch (error) {
+      if (error?.message === "gif") fail(edit, error);
       edit.loading = false;
       busy(edit);
       if (ui?.edit === edit) ui.picture(null);
@@ -1736,19 +1926,23 @@
     }
     edit.drawing = false;
   };
-  // Others in the file see it move: an image a few times a second
+  // The canvas follows while a slider moves: an image a second. One the
+  // full size image has started on is given up, so it never lands over it
   const live = async (edit) => {
     if (edit.living) return;
     edit.living = true;
     try {
       while (edit.holding && !edit.ended && !edit.failed && edit.liveVersion !== edit.version) {
-        const wait = (edit.lived ?? 0) + 350 - performance.now();
+        const wait = (edit.lived ?? 0) + 1000 - performance.now();
         if (wait > 0) await sleep(wait);
         if (!edit.holding || edit.ended) break;
         const version = edit.version;
         start(edit);
-        const s = structuredClone(edit.settings);
-        for (const target of edit.targets) await put(edit.figma, target, edit.list, edit.index, s, () => edit.fullVersion >= version, loaderOf(edit, "live"), 768);
+        const stale = () => edit.committing || edit.fullVersion >= version;
+        for (const target of edit.targets) {
+          if (stale()) break;
+          await put(edit.figma, target, edit.list, edit.index, structuredClone(target.settings), stale, loaderOf(edit, "live"), 768);
+        }
         edit.liveVersion = version;
         edit.lived = performance.now();
       }
@@ -1765,17 +1959,18 @@
     start(edit);
     const version = edit.version;
     const stale = () => edit.version !== version;
-    const s = structuredClone(edit.settings);
     for (const target of edit.targets) {
       try {
-        await put(edit.figma, target, edit.list, edit.index, s, stale, loaderOf(edit, "full"));
-      } catch {
-        fail(edit);
+        await put(edit.figma, target, edit.list, edit.index, structuredClone(target.settings), stale, loaderOf(edit, "full"));
+      } catch (error) {
+        fail(edit, error);
       }
       if (stale() || edit.failed) break;
     }
     if (!stale() && !edit.failed) {
       edit.fullVersion = version;
+      dropLoaders(edit);
+      edit.stepDone = true;
       handOff(edit, version);
     }
     edit.committing = false;
@@ -1801,8 +1996,8 @@
     );
     setTimeout(() => ui?.edit === edit && ui.show(), 1600);
   };
-  // Once the picker's closed: the last settings in, the originals kept
-  // below and one undo step for it all
+  // Once the picker's closed: the last settings in, and the originals kept
+  // below, in the last change's undo step
   const finish = (edit) => {
     edit.ended = true;
     edit.holding = false;
@@ -1811,7 +2006,7 @@
     if (!edit.failed && edit.fullVersion !== edit.version) return commit(edit);
     edit.settled = true;
     edit.overlay?.hide();
-    for (const loader of Object.values(edit.loaders)) dropLoader(loader);
+    dropLoaders(edit);
     if (!edit.started) return;
     for (const { node } of edit.targets) settle(node);
     try {
@@ -1825,21 +2020,26 @@
     edit.ended = edit.settled = true;
     clearTimeout(edit.idle);
     edit.overlay?.hide();
-    for (const loader of Object.values(edit.loaders)) dropLoader(loader);
+    dropLoaders(edit);
     if (edit.started) for (const { node } of edit.targets) pending.add(node);
   };
 
   // Pasted or reset from adjustments.rs, with the picker closed: straight
-  // to full size, the original kept below
+  // to full size, the original kept below. True once the image changed
   const apply = async (node, list, index, settings) => {
     const figma = api();
     const paint = paintsOf(node, list)[index];
-    if (!figma || !image(paint)) return;
+    if (!figma || !image(paint) || is3d(node)) return false;
     const s = normal(settings);
-    if (!added(s) && !madeOn(node)[paint.imageHash]) return;
-    await put(figma, { node, hash: paint.imageHash }, list, index, s);
-    if (!openPaint()) settle(node);
-    else pending.add(node);
+    if (!added(s) && !madeOn(node)[paint.imageHash]) return false;
+    try {
+      const done = await put(figma, { node, hash: paint.imageHash }, list, index, s);
+      if (!openPaint()) settle(node);
+      else pending.add(node);
+      return !!done;
+    } finally {
+      release();
+    }
   };
   const pending = new Set();
 
@@ -2490,6 +2690,7 @@
           // A new point, where the press was, between its neighbors
           if (points.some(([px]) => Math.abs(px - x) < 3) || points.length >= 16) return;
           at = points.findIndex(([px]) => px > x);
+          if (at < 0) at = points.length;
           c.update((item) => item[channel].splice(at, 0, [x, y]), false);
         }
         picked = at;
@@ -2666,6 +2867,10 @@
       const file = element("input", { type: "file", accept: ".cube,.3dl,.look" });
       file.hidden = true;
       let opening = "";
+      // The latest pick: a table read meanwhile for an older one, or for
+      // another picker, is let go
+      let request = 0;
+      const MAX = 8 << 20;
       // A table file's, made 17 across and kept on the layer
       const keep = (name, text) => {
         let data = null;
@@ -2679,20 +2884,27 @@
       file.addEventListener("change", async () => {
         const chosen = file.files?.[0];
         file.value = "";
-        if (chosen) keep(chosen.name, await chosen.text().catch(() => ""));
+        if (!chosen) return;
+        if (chosen.size > MAX) return api()?.notify(`${chosen.name} is too large for a 3D LUT`, { timeout: 3000 });
+        const [mine, owner] = [++request, ui];
+        opening = "";
+        c.refresh();
+        const text = await chosen.text().catch(() => "");
+        if (mine === request && ui === owner) keep(chosen.name, text);
       });
       // Photoshop's, asked of Ligma by name (see handoff.rs)
       const fromPhotoshop = async (name) => {
+        const [mine, owner] = [++request, ui];
         opening = name;
         c.refresh();
+        let text = null;
         try {
-          const text = await window.__ligmaHandOff?.("lut", new TextEncoder().encode(name), null, "", null, 20000);
-          if (typeof text !== "string") throw new Error("none");
-          keep(name, text);
-        } catch {
-          api()?.notify(`Couldn't open ${name} from Photoshop`, { timeout: 3000 });
-        }
+          text = await window.__ligmaHandOff?.("lut", new TextEncoder().encode(name), null, "", null, 20000);
+        } catch {}
+        if (mine !== request || ui !== owner) return;
         opening = "";
+        if (typeof text === "string") keep(name, text);
+        else api()?.notify(`Couldn't open ${name} from Photoshop`, { timeout: 3000 });
         c.refresh();
       };
       const text = element("span");
@@ -2718,7 +2930,11 @@
           (id) => {
             if (id === "load") file.click();
             else if (id.startsWith("photoshop:")) fromPhotoshop(id.slice("photoshop:".length));
-            else c.update((each) => (each.lut = id), true);
+            else {
+              request++;
+              opening = "";
+              c.update((each) => (each.lut = id), true);
+            }
           },
         );
       });
@@ -2946,7 +3162,10 @@
       const before = JSON.stringify(item);
       fn(item);
       edit.holding = !done;
-      if (JSON.stringify(item) !== before) change(edit);
+      if (JSON.stringify(item) !== before) {
+        spread(edit, id);
+        change(edit);
+      }
       else if (done) later(edit, 150);
       show();
     };
@@ -2956,6 +3175,14 @@
       if (!edit) return;
       fn(edit.settings);
       edit.settings.order = orderOf(edit.settings);
+      // And the same to the other layers, each with what it has
+      for (const target of edit.targets.slice(1)) {
+        try {
+          fn(target.settings);
+        } catch {}
+        const s = target.settings;
+        s.order = [...orderOf(s), ...Object.keys(s.items).filter((id) => !orderOf(s).includes(id))];
+      }
       edit.holding = false;
       change(edit);
       render();
@@ -2965,8 +3192,9 @@
       openMenu(add, MENU(), (id) => {
         expanded = id;
         changeList((s) => {
+          if (s.items[id]) return;
           s.items[id] = { on: true, ...fresh(id) };
-          s.order = [...orderOf(s).filter((each) => each !== id), id];
+          s.order = [...orderOf(s), id];
         });
       }),
     );
@@ -3002,16 +3230,17 @@
           const hash = originalOf(target.node, target.hash);
           // Asked for once: `show` asks again, so an answer that showed it
           // every time would never stop
-          if (!ui.histograms.has(hash)) {
-            ui.histograms.set(hash, null);
+          const owner = ui;
+          if (!owner.histograms.has(hash)) {
+            owner.histograms.set(hash, null);
             ready(figma, hash)
               .then((info) => {
-                ui.histograms.set(hash, info.histogram);
-                show();
+                owner.histograms.set(hash, info.histogram);
+                if (ui === owner) show();
               })
-              .catch(() => ui.histograms.delete(hash));
+              .catch(() => owner.histograms.delete(hash));
           }
-          return ui.histograms.get(hash);
+          return owner.histograms.get(hash);
         },
         // `path` a key, a [key, key] pair, or a function giving one
         slider: (label, o, path) => {
@@ -3084,7 +3313,12 @@
             });
           };
           const eye = element("button", { type: "button", className: "icon" });
-          pressed(eye, () => changeList((s) => (s.items[id].on = !s.items[id].on)));
+          pressed(eye, () => {
+            const on = settings().items[id]?.on === false;
+            changeList((s) => {
+              if (s.items[id]) s.items[id].on = on;
+            });
+          });
           const remove = element("button", { type: "button", className: "icon", title: `Remove ${NAMES[id]}` }, svg(ICONS.minus));
           remove.setAttribute("aria-label", `Remove ${NAMES[id]}`);
           pressed(remove, () => changeList((s) => delete s.items[id]));
@@ -3201,6 +3435,7 @@
       ui.overlay.remove();
       closeMenu();
       ui = null;
+      release();
     }
     if (!at) {
       for (const node of pending) {
@@ -3211,6 +3446,7 @@
     }
     if (!style.isConnected) document.head.append(style);
     if (!ui) {
+      clearTimeout(idle);
       const target = targetsOf(figma, at)[0];
       ui = build(target ? settingsOf(target.node, paintsOf(target.node, at.list)[at.index]) : blank());
       ui.key = nowKey;
@@ -3365,6 +3601,7 @@
       // Each selected layer's top image fill shown, or its stroke's
       const targets = [];
       for (const node of figma.currentPage.selection) {
+        if (is3d(node)) continue;
         for (const list of ["fills", "strokes"]) {
           const paints = paintsOf(node, list);
           const index = paints.findLastIndex((paint) => image(paint) && paint.visible !== false);
@@ -3386,8 +3623,7 @@
         for (const { node, list, index } of targets) {
           try {
             const paint = paintsOf(node, list)[index];
-            await apply(node, list, index, withPasted(settingsOf(node, paint), copied));
-            done++;
+            if (await apply(node, list, index, withPasted(settingsOf(node, paint), copied))) done++;
           } catch {}
         }
         try {
@@ -3400,16 +3636,24 @@
     true,
   );
 
+  // Figma's page changes all the time, so with the section open it's
+  // looked at a few times a second at most; Ligma's own changes show it
+  // themselves
   let queued = false;
+  let lastRun = 0;
+  const run = () => {
+    queued = false;
+    lastRun = performance.now();
+    try {
+      decorate();
+    } catch {}
+  };
   new MutationObserver((records) => {
     if (queued || records.every((record) => record.target.closest?.("[data-ligma-color]"))) return;
     queued = true;
-    requestAnimationFrame(() => {
-      queued = false;
-      try {
-        decorate();
-      } catch {}
-    });
+    const wait = ui ? lastRun + 150 - performance.now() : 0;
+    if (wait > 0) setTimeout(() => requestAnimationFrame(run), wait);
+    else requestAnimationFrame(run);
   }).observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "src"] });
 
   window.__ligmaColor = {

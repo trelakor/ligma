@@ -5,7 +5,7 @@ Every release needs a section here, headed `## <version> - <date>`, before it's 
 ## 0.49.0 - 2026-12-19
 
 - Ligma adjustments, in Settings > Images > Adjustments, adds adjustments to image fills and strokes, in a section of their own under the sliders of Figma's image picker: Levels, Curves, Presence (Texture, Clarity, Dehaze), Sharpen, Vibrance, Hue/Saturation, Color Balance, Black & White, Photo Filter, Channel Mixer, Color Lookup, Selective Color, Vignette, Invert and Gradient Map. It's on until you switch it off.
-- A change shows on the canvas as you drag, and the file follows, so others in it see it move. The image is made again on your GPU, and the original is kept as a hidden paint right below it, so the layer stays a plain image fill anyone can edit, with or without Ligma.
+- A change shows on the canvas as you drag, and the file gets it once you let go, each change its own undo step. The image is made again on your GPU, and the original is kept as a hidden paint right below it, so the layer stays a plain image fill anyone can edit, with or without Ligma. GIFs and 3D layers are left alone.
 - Adjustments stack, and the image is made from the bottom of the list up. Drag one to change the order, hide it to see the image without it, or remove it.
 - Each slider's value is a field: type in it, or drag across it or its name, as Figma's own. Hold Shift to move it ten times as fast.
 - Color Lookup has 24 looks, and Load 3D LUT for a .cube, .3dl or .look file.

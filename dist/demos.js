@@ -3033,7 +3033,7 @@
       <div class="win adj-win"></div>
       <span class="fl" style="left:36px;top:96px">Photo</span>
       <div class="adj-img" style="left:36px;top:114px;width:220px;height:124px">
-        ${stacked("220x124", ["vibrance:1>curves:1>look:1", "vibrance:1>curves:1", "curves:1>look:1>vibrance:2"])}
+        ${stacked("220x124", ["vibrance:1>curves:1>look:1", "vibrance:1>curves:1", "curves:1>look:1>vibrance:1"])}
         <i class="sel"><b></b><b></b><b></b><b></b></i>
       </div>
       ${adjustPanel(`${adjustRow("Color Lookup", "r0")}${adjustRow("Curves", "r1")}${adjustRow("Vibrance", "r2")}<i class="adj-drop"></i>`)}`,
