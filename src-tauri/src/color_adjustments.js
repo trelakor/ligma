@@ -382,7 +382,7 @@
         if (presence.x != 0.0) c += presence.x * 2.0 * (lum(mix(c, texture2D(blur1, fuv).rgb, 0.5)) - lum(texture2D(blur3, fuv).rgb));
         if (presence.y != 0.0) {
           float l = lum(c);
-          c += presence.y * 1.4 * (l - lum(texture2D(blur5, fuv).rgb)) * (1.0 - pow(abs(2.0 * l - 1.0), 2.0));
+          c += presence.y * 1.4 * (l - lum(texture2D(blur5, fuv).rgb)) * (1.0 - pow(abs(2.0 * clamp(l, 0.0, 1.0) - 1.0), 2.0));
         }`,
       // Sharpen: the picture less its blur, the detail, added back to its
       // lightness. Detail lets more of the finest through, Masking keeps
@@ -756,10 +756,46 @@
     if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) throw new Error("gif");
     const blob = new Blob([bytes]);
     const options = { premultiplyAlpha: "none" };
-    let fullPicture = size ? null : await createImageBitmap(blob, options);
+    const canvasOf = (width, height) => (typeof OffscreenCanvas === "function" ? new OffscreenCanvas(width, height) : Object.assign(document.createElement("canvas"), { width, height }));
+    // WebKit's WebGL takes a picture's colors as stored, whatever its
+    // profile, where a canvas converts them to sRGB, so a picture WebGL
+    // would read differently is drawn into a canvas first
+    const profiled = (async () => {
+      try {
+        const picture = await createImageBitmap(blob, { ...options, resizeWidth: 16, resizeHeight: 16 });
+        const context = canvasOf(16, 16).getContext("2d", { willReadFrequently: true });
+        context.drawImage(picture, 0, 0);
+        const shown = context.getImageData(0, 0, 16, 16).data;
+        const gl = canvasOf(1, 1).getContext("webgl");
+        gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, picture);
+        gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer());
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, gl.getParameter(gl.TEXTURE_BINDING_2D), 0);
+        const read = new Uint8Array(shown.length);
+        gl.readPixels(0, 0, 16, 16, gl.RGBA, gl.UNSIGNED_BYTE, read);
+        gl.getExtension("WEBGL_lose_context")?.loseContext();
+        picture.close();
+        for (let i = 0; i < shown.length; i += 4) {
+          if (shown[i + 3] < 255) continue;
+          for (let c = 0; c < 3; c++) if (Math.abs(shown[i + c] - read[i + c]) > 2) return true;
+        }
+        return false;
+      } catch {
+        return false;
+      }
+    })();
+    const inSrgb = async (made) => {
+      const picture = await made;
+      if (!(await profiled)) return picture;
+      const canvas = canvasOf(picture.width, picture.height);
+      canvas.getContext("2d").drawImage(picture, 0, 0);
+      picture.close();
+      return canvas.transferToImageBitmap?.() ?? canvas;
+    };
+    let fullPicture = size ? null : await inSrgb(createImageBitmap(blob, options));
     const { width, height } = size ?? fullPicture;
     const pictures = new Map();
-    const full = () => (fullPicture ? Promise.resolve(fullPicture) : (pictures.get("full") ?? pictures.set("full", createImageBitmap(blob, options)).get("full")));
+    const full = () => (fullPicture ? Promise.resolve(fullPicture) : (pictures.get("full") ?? pictures.set("full", inSrgb(createImageBitmap(blob, options))).get("full")));
     // The smallest of 512, 1024 and 2048 pixels across at least `side`, or
     // the full size one
     const at = (side) => {
@@ -767,7 +803,7 @@
       if (!step || step >= Math.max(width, height)) return full();
       if (!pictures.has(step)) {
         const scale = step / Math.max(width, height);
-        pictures.set(step, createImageBitmap(blob, { ...options, resizeWidth: Math.max(1, Math.round(width * scale)), resizeHeight: Math.max(1, Math.round(height * scale)), resizeQuality: "medium" }));
+        pictures.set(step, inSrgb(createImageBitmap(blob, { ...options, resizeWidth: Math.max(1, Math.round(width * scale)), resizeHeight: Math.max(1, Math.round(height * scale)), resizeQuality: "medium" })));
       }
       return pictures.get(step);
     };
@@ -775,8 +811,7 @@
     const histogram = { r: new Uint32Array(256), g: new Uint32Array(256), b: new Uint32Array(256), l: new Uint32Array(256) };
     let air = [0.9, 0.9, 0.9];
     try {
-      const canvas = typeof OffscreenCanvas === "function" ? new OffscreenCanvas(small.width, small.height) : Object.assign(document.createElement("canvas"), { width: small.width, height: small.height });
-      const context = canvas.getContext("2d", { willReadFrequently: true });
+      const context = canvasOf(small.width, small.height).getContext("2d", { willReadFrequently: true });
       context.drawImage(small, 0, 0);
       const { data } = context.getImageData(0, 0, small.width, small.height);
       const darks = new Uint32Array(256);
@@ -814,8 +849,8 @@
       at,
       full,
       close: () => {
-        fullPicture?.close();
-        for (const picture of pictures.values()) picture.then((each) => each.close()).catch(() => {});
+        fullPicture?.close?.();
+        for (const picture of pictures.values()) picture.then((each) => each.close?.()).catch(() => {});
       },
     };
   };
