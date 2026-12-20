@@ -7,6 +7,7 @@ mod app_icon;
 mod appearance;
 mod auth;
 mod background;
+mod color_adjustments;
 mod copy_code;
 #[cfg(target_os = "linux")]
 mod desktop_entry;
@@ -377,6 +378,7 @@ fn main() {
             new_home::init(&settings);
             toolbar::init(&settings);
             adjustments::init(&settings);
+            color_adjustments::init(&settings);
             ai_actions::init(&settings);
             three_d::init(&settings);
             copy_code::init(&settings);
