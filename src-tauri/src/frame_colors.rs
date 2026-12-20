@@ -76,23 +76,16 @@ const PAGE_JS: &str = r##"(() => {
   const INDENT = '[class*="object_row--indent--"]';
   // The strip of indents at the start of each row, full height, under the
   // row's name and over Figma's hover and selection, where guides go. In
-  // the newer panel, the whole row, its indents a space of their width
-  // at its start
+  // the newer panel, the row's content, `ID`, over the box behind it that
+  // Figma draws hover and selection in
   const INDENTS = '[class*="object_row--indents--"]';
-  const CONTAINER = '[data-testid="tree-grid-row-container"]';
-  const STRIP = `${INDENTS}, ${CONTAINER}`;
-  const CONTENT = '[data-testid="tree-grid-row-content"]';
+  const STRIP = `${INDENTS}, ${ID}`;
   const ICON = '[class*="object_row--layerIcon--"]';
   const CARET = '[data-testid="layers-panel-expand-caret"]';
   const MARKED = "data-ligma-frame-color";
-  // A row's type icon: in the newer panel, its one `role="img"` outside
+  // A row's type icon: in the newer panel, its first `role="img"`, before
   // its name
-  const iconOf = (row) => {
-    const old = row.querySelector(ICON);
-    if (old) return old;
-    const content = row.querySelector(CONTENT);
-    return [...row.querySelectorAll('[role="img"]')].find((each) => !content?.contains(each)) ?? null;
-  };
+  const iconOf = (row) => row.querySelector(ICON) ?? row.querySelector('[role="img"]');
 
   // Shapes' icons are outlines Figma colors through `stroke`, the rest
   // through `--fpl-icon-color`
@@ -100,9 +93,8 @@ const PAGE_JS: &str = r##"(() => {
   // With Tint rows, Figma's boxes behind the row's name take the row's
   // color in place of grey and blue: hover paler and whiter, the selected
   // row brighter still, and the band down what's in a selection softly. The
-  // newer panel's rows are drawn over with the wash instead, as they have
-  // boxes in the row's own color, behind the icon and the buttons at the
-  // end, that would cover it
+  // newer panel's rows have the wash under their guides instead, over the
+  // box Figma draws hover and selection in
   style.textContent = `
     ${ICON}[${MARKED}] .svg-container svg { stroke: var(--fpl-icon-color); }
     ${OLDER_ROW}[${MARKED}][class*="object_row--hovered--"][style*="--ligma-hover"]::after {
@@ -113,18 +105,15 @@ const PAGE_JS: &str = r##"(() => {
     }
     ${OLDER_ROW}[${MARKED}][style*="--ligma-hover"]::before {
       background-color: var(--ligma-band) !important;
-    }
-    ${CONTAINER}[${MARKED}][style*="--ligma-wash"]::after {
-      content: ""; position: absolute; inset: 0; z-index: 1; pointer-events: none; background-image: var(--ligma-wash);
     }`;
 
   // A frame's expand arrow is centered this far past where its row's last
-  // indent starts, in the older panel and the newer, and its guide drawn
-  // there, this wide
+  // indent starts, in the older panel, and its guide drawn there, this wide
   const ARROW = 16;
-  const NEWER_ARROW = 12;
   const GUIDE = 2;
-  // The newer panel's indent for each level, if a row doesn't say
+  // In the newer panel, a row's arrow is centered this far before its
+  // icon, leaves' too where they'd have one, and each level is this wide
+  const NEWER_ARROW = 8;
   const LEVEL = 24;
 
   // How many frames are directly in `node`, read again at most once a
@@ -194,7 +183,6 @@ const PAGE_JS: &str = r##"(() => {
     const strip = row.querySelector(`:is(${STRIP})[${MARKED}]`);
     if (strip) {
       for (const property of GUIDES) strip.style.removeProperty(property);
-      strip.style.removeProperty("--ligma-wash");
       strip.removeAttribute(MARKED);
     }
     const icon = iconOf(row);
@@ -234,23 +222,29 @@ const PAGE_JS: &str = r##"(() => {
     if (text) dark = 0.299 * text[0] + 0.587 * text[1] + 0.114 * text[2] > 128;
     const measured = rows.map(([row, node]) => {
       const newer = node && row.matches(NEWER_ROW);
-      const strip = node && row.querySelector(newer ? CONTAINER : INDENTS);
+      const strip = node && row.querySelector(newer ? ID : INDENTS);
       if (!strip) return { row, node };
       const box = strip.getBoundingClientRect();
       const caret = row.querySelector(CARET);
-      const top = caret && Math.round(caret.getBoundingClientRect().bottom - box.top - 2);
+      const arrowBox = (caret?.querySelector("svg") ?? caret)?.getBoundingClientRect();
+      const top = arrowBox && Math.round(arrowBox.bottom - box.top - 2);
       if (!newer) {
         const indents = [...strip.querySelectorAll(INDENT)].map((indent) => indent.getBoundingClientRect().left - box.left);
         return { row, node, strip, indents, top, arrow: ARROW, expanded: /object_row--expanded--/.test(row.className) };
       }
-      // Its indents are one space, a level wide each, before the arrow's
-      const space = strip.firstElementChild?.firstElementChild;
-      const level = Math.max(0, parseInt(row.getAttribute("aria-level"), 10) || 0);
-      const room = space?.getBoundingClientRect();
-      const start = room ? room.left - box.left : 0;
-      const each = room && level ? room.width / level : LEVEL;
-      const indents = Array.from({ length: level + 1 }, (_, i) => start + i * each);
-      return { row, node, strip, indents, top, arrow: NEWER_ARROW, expanded: row.getAttribute("aria-expanded") === "true", newer };
+      // A level for each layer it's in, the last its own arrow, told from
+      // its icon, as the row says neither its level nor whether it's open
+      const icon = iconOf(row)?.getBoundingClientRect();
+      if (!icon) return { row, node };
+      let depth = 0;
+      for (let at = node.parent; at && at.type !== "PAGE" && at.type !== "DOCUMENT"; at = at.parent) depth++;
+      const own = icon.left - box.left - NEWER_ARROW;
+      const indents = Array.from({ length: depth + 1 }, (_, i) => own - (depth - i) * LEVEL);
+      let expanded = false;
+      try {
+        expanded = !!caret && !!node.expanded;
+      } catch {}
+      return { row, node, strip, indents, top, arrow: 0, expanded, newer };
     });
     for (const { row, node, strip, indents, top, arrow, expanded, newer } of measured) {
       if (!node) {
@@ -287,18 +281,19 @@ const PAGE_JS: &str = r##"(() => {
       const set = (property, value) => {
         if (strip.style.getPropertyValue(property) !== value) strip.style.setProperty(property, value);
       };
+      // In the newer panel, the wash is the strip's last layer, under the
+      // guides
       const over = newer ? wash : "";
-      if (over) set("--ligma-wash", over);
-      else strip.style.removeProperty("--ligma-wash");
+      if (over) layers.push({ image: over, position: "0 0", size: "100% 100%" });
       if (layers.length) {
-        set(GUIDES[0], layers.map(({ color }) => `linear-gradient(${color}, ${color})`).join(", "));
+        set(GUIDES[0], layers.map(({ color, image }) => image ?? `linear-gradient(${color}, ${color})`).join(", "));
         set(GUIDES[1], layers.map(({ position }) => position).join(", "));
         set(GUIDES[2], layers.map(({ size }) => size).join(", "));
         set(GUIDES[3], "no-repeat");
       } else {
         for (const property of GUIDES) strip.style.removeProperty(property);
       }
-      if (layers.length || over) strip.setAttribute(MARKED, "");
+      if (layers.length) strip.setAttribute(MARKED, "");
       else strip.removeAttribute(MARKED);
       const icon = iconOf(row);
       if (icon) {

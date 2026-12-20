@@ -248,6 +248,23 @@ const PAGE_JS: &str = r##"(() => {
     UI_FACE.lastIndex = 0;
     return UI_FACE.test(value);
   };
+  // Figma measures some of its text in a 2D canvas, in Inter, to size what
+  // holds it, as cursor chat's bubble, so it's measured in the interface
+  // font too. A canvas font is a shorthand, its family after the size
+  const CANVAS_FACE = /(\s)(["']?)(Inter(?: Display| Variable)?|Figma Sans|Whyte(?:Inktrap)?|Apercu)\2(?=\s*(?:,|$))/i;
+  for (const Context of [window.CanvasRenderingContext2D, window.OffscreenCanvasRenderingContext2D]) {
+    const font = Context && Object.getOwnPropertyDescriptor(Context.prototype, "font");
+    if (!font?.set) continue;
+    Object.defineProperty(Context.prototype, "font", {
+      ...font,
+      set(value) {
+        const family = current?.font?.family;
+        // And at 400 for Inter's 450, as in the stylesheets
+        const named = family && typeof value === "string" && CANVAS_FACE.test(value) ? value.replace(CANVAS_FACE, (_, space, q, face) => `${space}${quote(family)}, ${q}${face}${q}`).replace(/(^|\s)450(?=\s)/, "$1400") : value;
+        font.set.call(this, named);
+      },
+    });
+  }
   // Stylistic sets and character variants are numbered per font: Inter's
   // `ss02` (the layers' names) is another font's swash capitals, as in
   // Windows' Comic Sans. The rest (`tnum`, `case`, ...) mean the same in

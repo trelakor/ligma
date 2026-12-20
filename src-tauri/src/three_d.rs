@@ -14,7 +14,7 @@
 //!
 //! A dropped model's panel opens as it's placed, as After Effects' Effect
 //! Controls do, until its X or Escape closes it; after that, Edit 3D in the
-//! image bar opens or closes it. Its list starts with the model's
+//! image bar opens or closes it, and double-clicking the layer opens it. Its list starts with the model's
 //! materials, each with its texture, from the .mtl or the file or picked
 //! or dropped there, and a way to add the files the model names but
 //! didn't come with. The

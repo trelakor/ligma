@@ -17,6 +17,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, Webview, WebviewUrl, WebviewWindowBuilder, Window};
 
 pub const WINDOW: &str = "tab-preview";
+const TITLE: &str = "Tab Preview";
 
 /// Space between the tab bar and the card, in CSS pixels
 const GAP: f64 = 4.0;
@@ -34,6 +35,10 @@ struct Open {
 
 static OPEN: Mutex<Option<Open>> = Mutex::new(None);
 static SEQ: AtomicU64 = AtomicU64::new(0);
+/// Held while the window is looked up and made. Tauri only registers a
+/// window once it's built, so two tabs pointed at quickly could each build
+/// one, and the one it doesn't keep is never hidden again
+static MAKING: Mutex<()> = Mutex::new(());
 
 /// Opens the card of tab `tab`, whose left edge is `left` CSS pixels into
 /// the tab bar
@@ -48,6 +53,7 @@ fn show(app: &AppHandle, tab: u32, left: f64) -> tauri::Result<()> {
     };
     let seq = SEQ.fetch_add(1, Ordering::Relaxed) + 1;
     *OPEN.lock().unwrap() = Some(Open { tab, seq, left, owner: owner.clone() });
+    let _making = MAKING.lock().unwrap();
     if let Some(window) = app.get_webview_window(WINDOW) {
         window.set_zoom(crate::tabs::scale(app))?;
         return window.eval("window.refresh?.()");
@@ -56,7 +62,7 @@ fn show(app: &AppHandle, tab: u32, left: f64) -> tauri::Result<()> {
     let main = owner;
     #[allow(unused_mut)]
     let mut builder = WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::App("preview.html".into()))
-        .title("Tab Preview")
+        .title(TITLE)
         .inner_size(264.0, 220.0)
         .visible(false)
         .focused(false)
@@ -118,6 +124,9 @@ pub fn hide(app: &AppHandle) {
         #[cfg(not(windows))]
         let _ = window.hide();
     }
+    // And any card window Tauri lost track of
+    #[cfg(windows)]
+    crate::frame::hide_titled(TITLE);
 }
 
 /// Closes the card's window, for when the main window goes

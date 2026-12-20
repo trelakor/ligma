@@ -524,17 +524,21 @@ impl TabState {
 /// Applies changed settings. Tabs now past a shorter timeout or a lower
 /// limit go to sleep right away
 pub fn apply_settings(app: &AppHandle, settings: &crate::settings::Settings) {
-    let rescaled = {
+    let (rescaled, previews) = {
         let mut state = app.state::<Tabs>().inner().0.lock().unwrap();
-        let scale = state.scale;
+        let (scale, previews) = (state.scale, state.previews);
         state.configure(settings);
-        state.scale != scale
+        (state.scale != scale, state.previews != previews)
     };
     if rescaled {
         apply_scale(app);
     }
     if !settings.tab_previews {
         crate::preview::hide(app);
+    }
+    // Previewed tabs drop their tooltips
+    if previews {
+        push_state(app);
     }
     if !settings.split_view {
         let windows: Vec<String> = app.state::<Tabs>().inner().0.lock().unwrap().splits.keys().cloned().collect();
@@ -3123,6 +3127,8 @@ fn push_state(app: &AppHandle) {
         system_title_bar: bool,
         /// `XDG_CURRENT_DESKTOP`, whose look the window controls take (Linux)
         desktop: Option<String>,
+        /// `tabPreviews` is on
+        previews: bool,
     }
 
     let update = crate::updater::ready_version(app);
@@ -3147,6 +3153,7 @@ fn push_state(app: &AppHandle) {
                 update: update.clone(),
                 system_title_bar: state.system_title_bar.contains(window.label()),
                 desktop: std::env::var("XDG_CURRENT_DESKTOP").ok(),
+                previews: state.previews,
             })
             .unwrap()
         };

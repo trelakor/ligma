@@ -614,7 +614,7 @@
 
   const renderBar = (state) => {
     shown = state;
-    const { tabs, active, fullscreen, theme, platform, split, update, system_title_bar, desktop } = state;
+    const { tabs, active, fullscreen, theme, platform, split, update, system_title_bar, desktop, previews } = state;
     document.body.classList.toggle("fullscreen", fullscreen);
     document.body.classList.toggle("macos", platform === "macos");
     document.body.classList.toggle("linux", platform === "linux");
@@ -650,7 +650,10 @@
       }
 
       if (tab.pinned) classes.push("pinned");
-      const node = el("div", { className: ["tab", ...classes].join(" "), title: tab.asleep ? `${tab.title} (asleep)` : tab.title });
+      // A tab with a preview card has no tooltip too
+      const carded = previews && tab.id !== active && !split?.includes(tab.id);
+      const tip = carded ? "" : tab.asleep ? `${tab.title} (asleep)` : tab.title;
+      const node = el("div", { className: ["tab", ...classes].join(" "), title: tip });
       node.dataset.id = tab.id;
       node.style.setProperty("--accent", ACCENTS[tab.kind] ?? "currentColor");
       // A file named "🎨 Thumbnails" shows 🎨 as its icon instead, except
