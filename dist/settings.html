@@ -2925,11 +2925,15 @@
   // has `commit` save the new order. A press without a drag is a click
   let dragged = false;
   let refocus = null;
+  // Counts Resets, so a drag still settling when one comes doesn't save
+  // its order over it
+  let resets = 0;
   const EASE = "cubic-bezier(0.2, 0.9, 0.3, 1)";
   const draggable = (list, slot, commit) => {
     slot.addEventListener("pointerdown", (down) => {
       if (down.button !== 0 || down.target.closest(".eye")) return;
       const stage = $("layout-stage");
+      const reset = resets;
       const startX = down.clientX;
       let grab = 0;
       let dragging = false;
@@ -2972,7 +2976,8 @@
         const done = () => {
           slot.classList.remove("lifted");
           stage.classList.remove("dragging");
-          commit([...list.children].map((el) => el.dataset.id));
+          if (reset === resets) commit([...list.children].map((el) => el.dataset.id));
+          else renderLayout();
         };
         slot.animate([{ transform: from }, { transform: "none" }], { duration: 160, easing: EASE }).finished.then(done, done);
       };
@@ -3206,6 +3211,7 @@
     if (!$("layout-stage").classList.contains("dragging")) renderLayout();
   }
   $("layout-reset").addEventListener("click", () => {
+    resets++;
     openSlot = null;
     save(undefined, { toolbarLayouts: {}, modeOrder: [], ...Object.fromEntries(MODES.map(([, , key]) => [key, true])) });
   });
