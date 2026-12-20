@@ -1894,6 +1894,53 @@ fn unspill(hash: &str) -> Option<Vec<u8>> {
     std::fs::read(original_path(hash)?).ok()
 }
 
+/// Longest side of the copy of an image fill kept on disk beside its
+/// original once it's been had as small: the biggest of the sizes it was
+/// halved through on the way. Let go far from the view and had again from
+/// that in a millisecond, rather than decoded whole again, which panning
+/// over a file of 1,900 images did 8,000 times in ten minutes, a CPU core
+/// busy the whole time
+const SMALL_COPY: u32 = 512;
+/// Its width, height, original width and height, and how many times it's
+/// been halved, each four bytes, before its texels
+const SMALL_HEADER: usize = 20;
+
+fn small_path(hash: &str) -> Option<PathBuf> {
+    original_path(hash).map(|path| path.with_extension("small"))
+}
+
+fn small_header_of(bytes: &[u8]) -> Option<(u32, u32, (u32, u32), u32)> {
+    let n = |i: usize| bytes.get(i * 4..i * 4 + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    Some((n(0)?, n(1)?, (n(2)?, n(3)?), n(4)?))
+}
+
+fn small_header(path: &std::path::Path) -> Option<(u32, u32, (u32, u32), u32)> {
+    use std::io::Read;
+    let mut header = [0u8; SMALL_HEADER];
+    std::fs::File::open(path).ok()?.read_exact(&mut header).ok()?;
+    small_header_of(&header)
+}
+
+/// Keeps `image`, `original` halved `level` times, at `path`, unless
+/// what's there is as big
+fn keep_small(path: &std::path::Path, image: &image::RgbaImage, original: (u32, u32), level: u32) {
+    if small_header(path).is_some_and(|(.., kept)| kept <= level) {
+        return;
+    }
+    static PARTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut bytes = Vec::with_capacity(SMALL_HEADER + image.as_raw().len());
+    for n in [image.width(), image.height(), original.0, original.1, level] {
+        bytes.extend(n.to_le_bytes());
+    }
+    bytes.extend_from_slice(image.as_raw());
+    // Written whole before it's there to be read, each apart from others
+    // written at the same time
+    let part = path.with_extension(format!("small-{}", PARTS.fetch_add(1, Ordering::Relaxed)));
+    if std::fs::write(&part, &bytes).is_ok() && std::fs::rename(&part, path).is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+}
+
 /// Image fills' original bytes, those used longest ago going past
 /// `ENCODED_MOST`
 #[derive(Default)]
@@ -1948,6 +1995,13 @@ fn fetch_image(ctx: &Ctx, webview: &Webview, key: &str, width: f64) -> Result<Im
     };
     let started = Instant::now();
     let short = hash.get(..8).unwrap_or(hash);
+    let small = small_path(hash);
+    if let Some((img, _)) = small.as_deref().and_then(|path| from_small(path, width, adjust)) {
+        if super::dev() {
+            log::info!("native renderer image {hash}: from its small copy for {width:.0} kept {}x{} in {} ms", img.image.width(), img.image.height(), started.elapsed().as_millis());
+        }
+        return Ok(img);
+    }
     // In view, so handed over before it was asked for
     let kept = ctx.encoded.lock().unwrap().get(hash);
     let cached = kept
@@ -2006,7 +2060,7 @@ fn fetch_image(ctx: &Ctx, webview: &Webview, key: &str, width: f64) -> Result<Im
     };
     let fetched = started.elapsed();
     let _decoding = Decoding::start();
-    let (img, whole) = ready(&bytes, width, adjust)?;
+    let (img, whole) = ready_keeping(&bytes, width, adjust, small.as_deref())?;
     // As big as it's ever kept, it's never decoded again bigger
     if whole {
         ctx.encoded.lock().unwrap().remove(hash);
@@ -2029,6 +2083,12 @@ fn fetch_image(ctx: &Ctx, webview: &Webview, key: &str, width: f64) -> Result<Im
 /// Image `bytes` as it's drawn at about `width` pixels wide, changed by
 /// `adjust`, and whether that's as big as it's ever kept
 pub(super) fn ready(bytes: &[u8], width: f64, adjust: Option<Adjust>) -> Result<(Img, bool), String> {
+    ready_keeping(bytes, width, adjust, None)
+}
+
+/// As `ready`, keeping at `small` the copy of it `from_small` has it again
+/// from
+fn ready_keeping(bytes: &[u8], width: f64, adjust: Option<Adjust>, small: Option<&std::path::Path>) -> Result<(Img, bool), String> {
     let (mut image, original, halved) = decode(bytes, width)?;
     let longest = original.0.max(original.1);
     // Kept whole, or halved as many times as it can be and still be big
@@ -2036,9 +2096,43 @@ pub(super) fn ready(bytes: &[u8], width: f64, adjust: Option<Adjust>) -> Result<
     // makes the smaller copies of images it draws from. Any other size
     // would sample differently from Figma
     let kept = halvings(longest, side(original, width));
-    for _ in halved..kept {
+    // A JPEG only as decoded at an eighth, as it's decoded at an eighth
+    // for any size as small, so halving the copy makes what decoding it
+    // again would
+    let mut small = small.filter(|_| halved == 3 || (halved == 0 && !bytes.starts_with(&[0xff, 0xd8])));
+    for level in halved..=kept {
+        if let Some(path) = small.filter(|_| image.width().max(image.height()) <= SMALL_COPY) {
+            keep_small(path, &image, original, level);
+            small = None;
+        }
+        if level < kept {
+            image = halve(&image);
+        }
+    }
+    finish(image, original, kept, adjust)
+}
+
+/// An image fill as `ready` has it, from the copy `ready_keeping` kept at
+/// `path`, if that's as big as `width` needs
+fn from_small(path: &std::path::Path, width: f64, adjust: Option<Adjust>) -> Option<(Img, bool)> {
+    let (_, _, original, level) = small_header(path)?;
+    let kept = halvings(original.0.max(original.1), side(original, width));
+    if kept < level {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let (w, h, ..) = small_header_of(&bytes)?;
+    let mut image = image::RgbaImage::from_raw(w, h, bytes.get(SMALL_HEADER..)?.to_vec())?;
+    for _ in level..kept {
         image = halve(&image);
     }
+    finish(image, original, kept, adjust).ok()
+}
+
+/// Image `image` made smaller from `original`, as it's drawn, and whether
+/// that's as big as it's ever kept
+fn finish(mut image: image::RgbaImage, original: (u32, u32), kept: u32, adjust: Option<Adjust>) -> Result<(Img, bool), String> {
+    let longest = original.0.max(original.1);
     if let Some(adjust) = adjust {
         adjust.apply(&mut image);
     }
@@ -2954,4 +3048,44 @@ fn probe_input(app: &AppHandle) {
         }
         std::thread::sleep(Duration::from_millis(5));
     });
+}
+
+#[cfg(test)]
+mod small_copies {
+    use super::*;
+
+    fn pixels(img: &Img) -> Vec<u8> {
+        img.image.peek_pixels().and_then(|pixels| pixels.bytes().map(<[u8]>::to_vec)).expect("raster pixels")
+    }
+
+    /// Had from its small copy, an image is what decoding it again makes
+    fn check(bytes: &[u8], first: f64, name: &str) {
+        let path = std::env::temp_dir().join(format!("ligma-small-copy-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        ready_keeping(bytes, first, None, Some(&path)).unwrap();
+        let mut served = 0;
+        for width in [900.0, 500.0, 300.0, 200.0, 150.0, 100.0, 60.0, 30.0, 10.0, 1.0] {
+            let (whole, _) = ready(bytes, width, None).unwrap();
+            if let Some((small, _)) = from_small(&path, width, None) {
+                served += 1;
+                assert_eq!((small.image.width(), small.image.height(), small.original), (whole.image.width(), whole.image.height(), whole.original), "{name} at {width}");
+                assert!(pixels(&small) == pixels(&whole), "{name} at {width} drawn otherwise from its small copy");
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+        assert!(served >= 4, "{name}: only {served} sizes had from the copy");
+    }
+
+    #[test]
+    fn same_as_decoded_again() {
+        let (w, h) = (1500, 900);
+        let rgba = image::RgbaImage::from_fn(w, h, |x, y| image::Rgba([(x * 7 + y * 3) as u8, (x ^ y) as u8, (x * y / 97) as u8, if (x / 40 + y / 40) % 3 == 0 { 0 } else { (x / 6) as u8 | 1 }]));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgba8(rgba.clone()).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        check(&png, 150.0, "png");
+        let rgb = image::DynamicImage::ImageRgba8(rgba).to_rgb8();
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90).encode_image(&rgb).unwrap();
+        check(&jpeg, 60.0, "jpeg");
+    }
 }
