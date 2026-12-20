@@ -4360,6 +4360,7 @@
       picture.style.setProperty("background", "none", "important");
       canvas.after(layer);
       current.overlay = { layer, picture, canvas, frame: 0 };
+      follow.start();
     }
     const overlay = current.overlay;
     cancelAnimationFrame(overlay.frame);
@@ -5926,28 +5927,33 @@
     if (document.visibilityState === "visible") tick();
   }, 250);
 
-  // Keeps the overlay over the layer as the canvas pans and zooms
+  // Keeps the overlay over the layer as the canvas pans and zooms, each
+  // frame while there's one. Asked for every frame with none, the page drew
+  // at the display's rate, hundreds of frames a second, with nothing to show
+  let following = 0;
   const follow = () => {
+    following = 0;
     const current = edit;
-    if (current?.overlay) {
-      const figma = api();
-      try {
-        const { bounds } = figma.viewport;
-        const [[, , e], [, , f]] = current.node.absoluteTransform;
-        const grow = fitGrowth(current.settings);
-        const view = `${bounds.x},${bounds.y},${figma.viewport.zoom},${e},${f},${current.node.width * grow},${current.node.height * grow}`;
-        const overlay = current.overlay;
-        if (view !== overlay.view) {
-          const box = positionOverlay(current);
-          // Drawn again sharper once zooming in has settled, not every step
-          clearTimeout(overlay.sharpen);
-          if (box && box.pixels > (overlay.pixels ?? 0) * 1.25) overlay.sharpen = setTimeout(() => current.overlay === overlay && placeOverlay(current), 150);
-        }
-      } catch {}
-    }
-    requestAnimationFrame(follow);
+    if (!current?.overlay) return;
+    const figma = api();
+    try {
+      const { bounds } = figma.viewport;
+      const [[, , e], [, , f]] = current.node.absoluteTransform;
+      const grow = fitGrowth(current.settings);
+      const view = `${bounds.x},${bounds.y},${figma.viewport.zoom},${e},${f},${current.node.width * grow},${current.node.height * grow}`;
+      const overlay = current.overlay;
+      if (view !== overlay.view) {
+        const box = positionOverlay(current);
+        // Drawn again sharper once zooming in has settled, not every step
+        clearTimeout(overlay.sharpen);
+        if (box && box.pixels > (overlay.pixels ?? 0) * 1.25) overlay.sharpen = setTimeout(() => current.overlay === overlay && placeOverlay(current), 150);
+      }
+    } catch {}
+    following = requestAnimationFrame(follow);
   };
-  requestAnimationFrame(follow);
+  follow.start = () => {
+    following ||= requestAnimationFrame(follow);
+  };
 
   // The layers panel's rows, for the cube on 3D layers
   const ROW = '[class*="object_row--row--"]';
