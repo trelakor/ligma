@@ -17,6 +17,7 @@ mod effects;
 #[cfg(target_os = "linux")]
 mod electron;
 mod emoji_picker;
+mod file_load;
 #[cfg(windows)]
 mod figma_scheme;
 mod frame_colors;
