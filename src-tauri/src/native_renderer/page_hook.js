@@ -45,10 +45,13 @@
     sent: 0,
     ringed: 0,
     answered: 0,
-    // Set when the next frame should be a full scene: Figma is told the
-    // frame wasn't taken, and recovers by sending the whole scene, then
-    // asks what's shown till it's caught up (see `postMessage` below)
+    // Set when the next frame should be a full scene, which Figma's asked
+    // for (see `wantWhole`)
     wantFull: false,
+    // Whether Figma was asked for it, rather than told a frame wasn't taken
+    askedFull: false,
+    // Frames turned down for it, as Figma couldn't be asked
+    turnedDown: 0,
     error: null,
     // Memory Ligma shares with the page (see page.js)
     shared: null,
@@ -162,7 +165,7 @@
   // Figma's worker draws the tab, sent the whole scene
   const handBackNow = () => {
     worker(true);
-    hook.wantFull = true;
+    wantWhole();
   };
   // Figma draws the tab should Ligma not ask for its frames, as when it
   // couldn't start. Not while it's hidden, as Ligma asks for a tab's frames
@@ -187,6 +190,20 @@
           if (value?.feature_flags && typeof value.feature_flags === "object") value.feature_flags.fullscreen_use_threaded_rendering = true;
         } catch {}
         options = value;
+      },
+    });
+  } catch {}
+
+  // Figma's bindings for asking its scene of the canvas worker, which its
+  // code puts on the page as it loads and takes off once it has them (see
+  // `wantWhole`)
+  let canvasBindings = null;
+  try {
+    Object.defineProperty(window, "RenderWorkerCanvasCppBindings", {
+      configurable: true,
+      get: () => canvasBindings,
+      set(value) {
+        canvasBindings = value;
       },
     });
   } catch {}
@@ -228,21 +245,36 @@
     !!params?.elementRetirements?.length ||
     !!params?.frame?.canvasOverlayImageUpdate?.added?.length ||
     !!params?.frame?.canvasOverlayImageUpdate?.removed?.length;
+  // The whole scene is wanted with the next frames. Figma's asked for it as
+  // it asks itself once a frame hasn't reached its worker, so no frame's
+  // turned down: Figma reports each one turned down as an error, restarts
+  // its worker for one it can't send again or while it's sending the whole
+  // scene, and after two restarts gives up on its canvas with "An error
+  // occurred". Should Figma no longer have that, or the whole scene not
+  // come within `ASKED_FOR` ms, a frame's turned down
+  const ASKED_FOR = 2000;
+  let askedAt = 0;
+  function wantWhole() {
+    hook.wantFull = true;
+    askedAt = performance.now();
+    try {
+      hook.askedFull = typeof canvasBindings?.requestFullFrameAfterTransportFailure === "function";
+      if (hook.askedFull) canvasBindings.requestFullFrameAfterTransportFailure();
+    } catch {
+      hook.askedFull = false;
+    }
+  }
+  function hadWhole() {
+    hook.wantFull = false;
+    hook.askedFull = false;
+  }
   // Whether a frame's turned down now for the whole scene that's wanted.
-  // Not one Figma can't send again, unless there's been no other for
-  // `HOLD` ms, as while a video plays
-  const HOLD = 1000;
-  let holding = null;
+  // Never one Figma can't send again, as then it restarts its worker
   function turnDown(params) {
-    if (!hook.wantFull || params.frame.updateMode === 0) {
-      holding = null;
-      return false;
-    }
-    if (unrepeatable(params)) {
-      holding ??= performance.now();
-      if (performance.now() - holding < HOLD) return false;
-    }
-    holding = null;
+    if (!hook.wantFull || params.frame.updateMode === 0) return false;
+    if (hook.askedFull && performance.now() - askedAt < ASKED_FOR) return false;
+    if (unrepeatable(params)) return false;
+    hook.turnedDown++;
     return true;
   }
   // Whether Figma's worker was turned down a frame for the whole scene and
@@ -301,7 +333,7 @@
     const taken = hook.toWorker || !turnDown(message.params);
     if (taken) lastTaken = { revision: String(f.transportRevision ?? "0"), generation: String(f.sceneGeneration ?? "0") };
     // A whole scene, asked for or not, is what's wanted
-    if (!taken || f.updateMode === 0) hook.wantFull = false;
+    if (!taken || f.updateMode === 0) hadWhole();
     const last = lastTaken ?? { revision: "0", generation: "0" };
     const result = {
       frameApplied: taken,
@@ -452,11 +484,10 @@
       return true;
     }
     if (f.updateMode === 0) {
-      hook.wantFull = false;
+      hadWhole();
       workerBehind = false;
-      holding = null;
     } else if (!workerBehind && turnDown(params)) {
-      hook.wantFull = false;
+      hadWhole();
       workerBehind = true;
       f.renderTreeForest = Array.isArray(f.renderTreeForest) ? [UNREADABLE.slice()] : UNREADABLE.slice();
       f.updateMode = 1;
@@ -682,7 +713,7 @@ onmessage = async (event) => {
       .then((response) => {
         if (response.status !== 204) throw new Error(`${response.status}`);
       })
-      .catch(() => (hook.wantFull = true));
+      .catch(() => wantWhole());
   }
 
   // What Figma puts over the canvas as HTML, comment pins, cursors and the
@@ -1971,7 +2002,10 @@ onmessage = async (event) => {
       freshening = setTimeout(freshWorker, 1000);
       return;
     }
-    if (manager._currentState !== "started") {
+    // Nor while Figma's seeing a restart through, its own or this, as each
+    // it hasn't seen through counts toward it giving up on its canvas
+    const recovering = manager._canvasRecoveryRestarts !== 0 || manager._canvasRecoveryTimer != null || manager._canvasRecoveryExhausted !== false;
+    if (manager._currentState !== "started" || recovering) {
       if (++tries < 60) freshening = setTimeout(freshWorker, 1000);
       return;
     }
@@ -2013,14 +2047,14 @@ onmessage = async (event) => {
     under(on);
     // Figma's worker needs the whole scene back when it draws it again,
     // which Figma's asked to send now, as nothing may change till later
-    if (!on) hook.wantFull = true;
+    if (!on) wantWhole();
     worker(!on);
     if (on) freshWorker();
     else dispatchEvent(new Event("resize"));
     return true;
   };
   hook.resync = () => {
-    hook.wantFull = true;
+    wantWhole();
     return true;
   };
   // Called by Ligma with where to hand it frames, or null to stop. Figma
@@ -2033,7 +2067,7 @@ onmessage = async (event) => {
   hook.push = (path) => {
     if (path) hook.resting = false;
     hook.pushTo = path;
-    hook.wantFull = true;
+    wantWhole();
     worker(!path);
     clearTimeout(handBack);
     clearTimeout(unasked);
@@ -2056,7 +2090,7 @@ onmessage = async (event) => {
     clearTimeout(handBack);
     clearTimeout(unasked);
     hook.pushTo = null;
-    hook.wantFull = true;
+    wantWhole();
     hook.resting = true;
     worker(false);
     if (hook.replacing) {
