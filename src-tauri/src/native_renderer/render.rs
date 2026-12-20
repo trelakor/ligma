@@ -653,6 +653,22 @@ const IN_VIEW: Duration = Duration::from_secs(2);
 /// How long a node's effects running holds up its next run
 const EFFECT_PATIENCE: Duration = Duration::from_secs(5);
 
+/// Whether as many effects' inputs as are read at once are being read,
+/// and if so has effect `key` run once fewer are, see `Painter::effects_later`
+fn reads_full(reading: &std::sync::atomic::AtomicUsize, later: &mut Vec<(String, f64)>, key: &str, width: f64) -> bool {
+    if reading.load(std::sync::atomic::Ordering::Relaxed) < EFFECT_READS {
+        return false;
+    }
+    later.retain(|(waiting, _)| waiting != key);
+    later.push((key.to_string(), width));
+    true
+}
+
+/// Effects' inputs read back from the GPU at once at most. Each holds its
+/// texture and a copy of it till it's read, which with all a file has run
+/// as it opened came to 150 MB
+const EFFECT_READS: usize = 4;
+
 /// How long an edit waits for custom effects it needs run before it's shown
 /// without them (see `effects_due`)
 const EFFECTS_HOLD: Duration = Duration::from_millis(300);
@@ -1899,6 +1915,9 @@ pub struct Painter {
     /// Effects' inputs being read back from the GPU, sent to their thread
     /// once they are
     reading: Arc<std::sync::atomic::AtomicUsize>,
+    /// Effects asked for while `EFFECT_READS` inputs were being read, run
+    /// as those are
+    effects_later: Vec<(String, f64)>,
     /// Where each effect asked for keeps what it drew once its node is
     /// sent again as another (see `stand_in`)
     effect_nodes: HashMap<String, String>,
@@ -2112,6 +2131,7 @@ impl Painter {
             effects_running: HashMap::new(),
             effects_again: HashMap::new(),
             reading: Arc::default(),
+            effects_later: Vec::new(),
             effects_new: Vec::new(),
             effects_due: Vec::new(),
             effects_since: Instant::now(),
@@ -2188,6 +2208,11 @@ impl Painter {
             let reading = self.reading.load(std::sync::atomic::Ordering::Relaxed) > 0;
             if reading {
                 self.gpu.context.check_async_work_completion();
+            }
+            if !self.effects_later.is_empty() && self.reading.load(std::sync::atomic::Ordering::Relaxed) < EFFECT_READS {
+                for (key, width) in std::mem::take(&mut self.effects_later) {
+                    self.effect(&key, width);
+                }
             }
             let waiting = Instant::now();
             let mut held = if self.effects_due.is_empty() { std::mem::take(&mut self.held) } else { Default::default() };
@@ -5533,7 +5558,7 @@ impl Painter {
         self.effects_new.clear();
         self.effects_due.clear();
         // Asked for again if their tab's drawn again
-        for (key, ..) in self.effects_waiting.drain(..) {
+        for (key, ..) in self.effects_waiting.drain(..).chain(self.effects_later.drain(..).map(|(key, width)| (key, width, Vec::new()))) {
             self.asked.remove(&key);
         }
         self.effect_nodes.clear();
@@ -5820,6 +5845,9 @@ impl Painter {
                 self.kept.lock().unwrap().retain(|key| !by_node_id(key));
                 self.waiting_areas.clear();
                 self.effects_waiting.clear();
+                for (key, _) in self.effects_later.drain(..) {
+                    self.asked.remove(&key);
+                }
                 self.kit.forget_patterns(None);
                 self.rebuild_units();
                 stats().lock().unwrap().nodes = 0;
@@ -8290,6 +8318,9 @@ impl Painter {
             let _ = self.effects.send(Job::Resize { key: key.to_string(), width });
             return;
         }
+        if reads_full(&self.reading, &mut self.effects_later, key, width) {
+            return;
+        }
         let chain = owner_node.shaders();
         let (w, h) = (node.size.0 as f32, node.size.1 as f32);
         let transform = node.transform;
@@ -8385,6 +8416,9 @@ impl Painter {
         self.effect_last.insert(key.to_string(), effect.last_drawn.clone());
         if self.kept.lock().unwrap().has(key) {
             let _ = self.effects.send(Job::Resize { key: key.to_string(), width });
+            return;
+        }
+        if effect.child.is_some() && reads_full(&self.reading, &mut self.effects_later, key, width) {
             return;
         }
         let Some(inverse) = effect.to.invert() else {
