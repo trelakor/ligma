@@ -4200,8 +4200,13 @@
     } finally {
       opening = null;
     }
-    // Turned off, or another layer picked, while it loaded
-    if (!state.on || node.removed || selectedModel(figma) !== node) return;
+    // Turned off, or another layer picked, while it loaded. Another 3D layer
+    // picked has the editor in its place, as it would once open
+    if (!state.on || node.removed || selectedModel(figma) !== node) {
+      const next = state.on && selectedModel(figma);
+      if (next && next !== node) open(next, from);
+      return;
+    }
     close();
     const hidden = hiddenMark(node) === settings.hash;
     edit = { node, settings, scene, hash: settings.hash, stored, dirty: false, committing: null, dragging: false, timer: 0, hidden, mode: from?.mode };
