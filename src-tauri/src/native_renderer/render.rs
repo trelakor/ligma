@@ -2710,6 +2710,13 @@ impl Painter {
             // the view is, as it would next, rather than off it, softer, for
             // a few frames
             if settle.is_zero() && self.vello_ready() {
+                // Only where it changed, as edits are, where that's less than
+                // half of it: all of it again took the GPU tens of
+                // milliseconds and hundreds of MB more each time an image
+                // came as a file opened
+                if self.patch_whole_vello() {
+                    return Some(Duration::ZERO);
+                }
                 if let Some(next) = self.fill_once(px, (ox, oy, width, height), phase) {
                     return next;
                 }
@@ -4957,16 +4964,8 @@ impl Painter {
     /// and `px`, `width` by `height`, each over all it leaves out of date
     /// (see `reach_of`), snapped to `PATCH_GRID` and those mostly over each
     /// other made one
-    fn patch_rects(areas: &[Rect], (x, y, phase, px): (i32, i32, (f32, f32), f32), width: i32, height: i32) -> Vec<skia_safe::IRect> {
-        let snap = |at: i32, down: bool| if down { at.div_euclid(PATCH_GRID) * PATCH_GRID } else { (at + PATCH_GRID - 1).div_euclid(PATCH_GRID) * PATCH_GRID };
-        let mut rects: Vec<skia_safe::IRect> = Vec::new();
-        for area in areas {
-            let device = reach_of(area, (x, y), phase, px);
-            let snapped = skia_safe::IRect::from_ltrb(snap(device.left, true), snap(device.top, true), snap(device.right, false), snap(device.bottom, false));
-            if let Some(rect) = skia_safe::IRect::intersect(&snapped, &skia_safe::IRect::from_wh(width, height)) {
-                rects.push(rect);
-            }
-        }
+    fn patch_rects(areas: &[Rect], at: (i32, i32, (f32, f32), f32), width: i32, height: i32) -> Vec<skia_safe::IRect> {
+        let mut rects = Self::patch_snapped(areas, at, width, height);
         let size = |rect: &skia_safe::IRect| rect.width() as i64 * rect.height() as i64;
         'merge: loop {
             for i in 0..rects.len() {
@@ -4983,6 +4982,40 @@ impl Painter {
             break;
         }
         rects
+    }
+
+    /// Where `areas` reach in the view, in device pixels, on the grid
+    /// patches are drawn on
+    fn patch_snapped(areas: &[Rect], (x, y, phase, px): (i32, i32, (f32, f32), f32), width: i32, height: i32) -> Vec<skia_safe::IRect> {
+        let snap = |at: i32, down: bool| if down { at.div_euclid(PATCH_GRID) * PATCH_GRID } else { (at + PATCH_GRID - 1).div_euclid(PATCH_GRID) * PATCH_GRID };
+        let mut rects: Vec<skia_safe::IRect> = Vec::new();
+        for area in areas {
+            let device = reach_of(area, (x, y), phase, px);
+            let snapped = skia_safe::IRect::from_ltrb(snap(device.left, true), snap(device.top, true), snap(device.right, false), snap(device.bottom, false));
+            if let Some(rect) = skia_safe::IRect::intersect(&snapped, &skia_safe::IRect::from_wh(width, height)) {
+                rects.push(rect);
+            }
+        }
+        rects
+    }
+
+    /// As `patch_rects`, of each square a tile's size of the view, the part
+    /// `areas` reach in it, for many areas, which would take long to merge
+    fn patch_cells(areas: &[Rect], at: (i32, i32, (f32, f32), f32), width: i32, height: i32) -> Vec<skia_safe::IRect> {
+        let tile = TILE;
+        let columns = (width + tile - 1) / tile;
+        let mut cells: Vec<Option<skia_safe::IRect>> = vec![None; (columns * ((height + tile - 1) / tile)) as usize];
+        for rect in Self::patch_snapped(areas, at, width, height) {
+            for row in rect.top / tile..=(rect.bottom - 1) / tile {
+                for column in rect.left / tile..=(rect.right - 1) / tile {
+                    let cell = skia_safe::IRect::from_xywh(column * tile, row * tile, tile, tile);
+                    let Some(part) = skia_safe::IRect::intersect(&rect, &cell) else { continue };
+                    let had = &mut cells[(row * columns + column) as usize];
+                    *had = Some(had.map_or(part, |had| skia_safe::IRect::from_ltrb(had.left.min(part.left), had.top.min(part.top), had.right.max(part.right), had.bottom.max(part.bottom))));
+                }
+            }
+        }
+        cells.into_iter().flatten().collect()
     }
 
     /// The units from `from` to `to` a layer `Strata` keeps over `reach`
@@ -5238,13 +5271,18 @@ impl Painter {
     fn patch_whole_vello(&mut self) -> bool {
         let started = Instant::now();
         self.settle_shown();
-        let Some(whole) = self.whole.as_ref().filter(|whole| whole.vello && !whole.stale && !whole.rough && !whole.patch.is_empty() && whole.patch.len() <= PATCHES) else {
+        let Some(whole) = self.whole.as_ref().filter(|whole| whole.vello && !whole.stale && !whole.rough && !whole.patch.is_empty()) else {
             return false;
         };
         let (width, height, px) = (whole.layer.tex.width, whole.layer.tex.height, whole.layer.px);
-        let rects = Self::patch_rects(&whole.patch, (whole.layer.x, whole.layer.y, whole.layer.phase, px), width, height);
+        let at = (whole.layer.x, whole.layer.y, whole.layer.phase, px);
+        // Many, as images coming in all over the view leave, drawn again by
+        // the tiles' squares they're in, as the view's drawn in parts at rest
+        let rects = if whole.patch.len() <= PATCHES { Self::patch_rects(&whole.patch, at, width, height) } else { Self::patch_cells(&whole.patch, at, width, height) };
         // Past half of it, drawing it all again takes about as long
-        if rects.iter().map(|rect| rect.width() as i64 * rect.height() as i64).sum::<i64>() * 2 > width as i64 * height as i64 {
+        let area = rects.iter().map(|rect| rect.width() as i64 * rect.height() as i64).sum::<i64>();
+        if rects.len() > PATCHES || area * 2 > width as i64 * height as i64 {
+            trace(|| format!("  patch whole vello not: {} areas in {} rects over {area} of {} pixels", whole.patch.len(), rects.len(), width as i64 * height as i64));
             return false;
         }
         // As in `fill_strata`
