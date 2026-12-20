@@ -30,17 +30,18 @@ use tauri::{AppHandle, Manager, Url, Webview};
 
 use crate::settings::Settings;
 
-/// Runs in Figma tabs. `__LIGMA_KEYBOARD__` is `{ figma, ligma, rev }`:
-/// Figma's changed shortcuts by action, Ligma's actions by shortcut, and
-/// when they changed. A page loaded later in the same tab may find newer
-/// ones in `localStorage`; the higher `rev` wins
+/// Runs in Figma tabs. `__LIGMA_KEYBOARD__` is `{ figma, ligma, boot, rev }`:
+/// Figma's changed shortcuts by action, Ligma's actions by shortcut, when
+/// Ligma started and how many times they've changed since. A page loaded
+/// later in the same tab may find newer ones in `localStorage`; the higher
+/// `rev` from the same launch wins
 const PAGE_JS: &str = r##"(() => {
   if (location.hostname !== "www.figma.com" || window.top !== window || window.__ligmaKeyboard) return;
   const KEY = "ligma-keyboard";
   let state = __LIGMA_KEYBOARD__;
   try {
     const stored = JSON.parse(localStorage.getItem(KEY));
-    if (stored?.rev > state.rev) state = stored;
+    if (stored?.boot === state.boot && stored.rev > state.rev) state = stored;
   } catch {}
 
   const MODIFIERS = [
@@ -333,6 +334,29 @@ const PAGE_JS: &str = r##"(() => {
     "motion-timeline-resize-big": { keys: [`${SHIFT_MOD}+ArrowLeft`, `${SHIFT_MOD}+ArrowRight`], when: "in the timeline", in: ["design"] },
   };
 
+  // Whether `combo` is one of `HELD`'s keys in this editor that's a shortcut
+  // of its own, not with the pointer, a modifier alone or keys in turn.
+  // Figma still gets those after a changed action on them runs, as Settings
+  // says, since its own can't be taken off them
+  let builtInFor;
+  let builtIns = new Set();
+  const builtIn = (combo) => {
+    const now = editorName();
+    if (builtInFor !== now) {
+      builtInFor = now;
+      builtIns = new Set();
+      for (const { keys, in: editors } of Object.values(HELD)) {
+        if (!editors.includes(now)) continue;
+        for (const key of keys) {
+          const code = key.split("+").pop();
+          if (key.includes(" ") || [DRAG, "Click", "DoubleClick"].includes(code) || MODIFIERS.some(([name]) => name === code)) continue;
+          builtIns.add(key);
+        }
+      }
+    }
+    return builtIns.has(combo);
+  };
+
   // Actions by combo, for the changed ones, and by Figma's key, the actions
   // Figma's own shortcuts are for: `changed` ones, which they no longer
   // run, and `kept` ones. Keys can be shared, and every action on one runs
@@ -501,7 +525,7 @@ const PAGE_JS: &str = r##"(() => {
       const ligma = state.ligma?.[combo];
       if (ligma) {
         swallow(event);
-        if (!event.repeat || /tab$/.test(ligma)) signal("run", { action: ligma });
+        if (!event.repeat || /^(next|previous)-tab$/.test(ligma)) signal("run", { action: ligma });
         return;
       }
       const changed = Object.keys(state.figma ?? {}).length;
@@ -518,9 +542,9 @@ const PAGE_JS: &str = r##"(() => {
       const figma = owners.get(signature(made));
       if (!actions.length && !figma?.changed.length) return;
       const runs = [...actions];
-      if (!figma?.kept.length) {
+      if (!figma?.kept.length && !builtIn(combo)) {
         swallow(event);
-      } else if (figma.changed.length) {
+      } else if (figma?.changed.length) {
         // Figma would pick among all the key's actions, changed ones too, so
         // Ligma runs the one of its own it would: the first it can run now
         swallow(event);
@@ -620,6 +644,7 @@ const PAGE_JS: &str = r##"(() => {
   window.__ligmaKeyboard = {
     // From Ligma, as shortcuts change
     set: (next) => {
+      if (next.boot === state.boot && next.rev === state.rev) return;
       state = next;
       try {
         localStorage.setItem(KEY, JSON.stringify(next));
@@ -830,8 +855,10 @@ fn shortcuts(settings: &Settings) -> Shortcuts {
 }
 
 static SHORTCUTS: Mutex<Option<Shortcuts>> = Mutex::new(None);
-/// When they last changed, for `PAGE_JS` to tell them from older ones in
-/// `localStorage`. Launch counts as a change
+/// When Ligma started, and how many times they've changed since, for
+/// `PAGE_JS` to tell them from older ones in `localStorage`. Those from an
+/// earlier launch never win, whatever the clock did since
+static BOOT: AtomicU64 = AtomicU64::new(0);
 static REV: AtomicU64 = AtomicU64::new(0);
 /// While Settings records a shortcut, Ligma's own don't run, so the keys
 /// reach it. Counts each start, so an old timeout doesn't end a newer one
@@ -848,14 +875,20 @@ fn current() -> Shortcuts {
 
 fn state() -> String {
     let shortcuts = current();
-    serde_json::json!({ "figma": shortcuts.figma, "ligma": shortcuts.ligma, "rev": REV.load(Ordering::Relaxed) }).to_string()
+    serde_json::json!({
+        "figma": shortcuts.figma,
+        "ligma": shortcuts.ligma,
+        "boot": BOOT.load(Ordering::Relaxed),
+        "rev": REV.load(Ordering::Relaxed),
+    })
+    .to_string()
 }
 
 /// Call at launch, before any tab. The menu bar was made before, on the
 /// defaults
 pub fn init(app: &AppHandle, settings: &Settings) {
     *SHORTCUTS.lock().unwrap() = Some(shortcuts(settings));
-    REV.store(now(), Ordering::Relaxed);
+    BOOT.store(now(), Ordering::Relaxed);
     if settings.keyboard_shortcuts.keys().any(|name| name.starts_with(PREFIX)) {
         update_menu(app);
     }
@@ -873,12 +906,18 @@ pub fn apply_settings(app: &AppHandle, settings: &Settings) {
     if SHORTCUTS.lock().unwrap().replace(next.clone()).as_ref() == Some(&next) {
         return;
     }
-    REV.store(now(), Ordering::Relaxed);
+    REV.fetch_add(1, Ordering::Relaxed);
     let script = format!("window.__ligmaKeyboard?.set({})", state());
     for webview in crate::tabs::scriptable_tabs(app) {
         let _ = webview.eval(&script);
     }
     update_menu(app);
+}
+
+/// Sends the shortcuts to a tab that was suspended, and so missed any
+/// change meanwhile. The page ignores ones it has
+pub fn on_resumed(webview: &Webview) {
+    let _ = webview.eval(format!("window.__ligmaKeyboard?.set({})", state()));
 }
 
 /// The Ligma action `combo` runs, unless Settings is recording one

@@ -1239,6 +1239,9 @@ pub fn select(app: &AppHandle, id: u32) -> tauri::Result<()> {
         // gets the effects' update once it runs again
         if !(cfg!(target_os = "macos") && resume) {
             crate::effects::on_shown(&webview, id);
+            if resume {
+                crate::keyboard::on_resumed(&webview);
+            }
         }
         #[cfg(target_os = "macos")]
         if resume {
@@ -1253,6 +1256,7 @@ pub fn select(app: &AppHandle, id: u32) -> tauri::Result<()> {
                     if let Some(webview) = app.get_webview(&label(id)) {
                         crate::effects::on_shown(&webview, id);
                         crate::three_d::sync(&webview);
+                        crate::keyboard::on_resumed(&webview);
                     }
                 });
             });

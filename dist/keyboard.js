@@ -98,6 +98,14 @@
         return format(combo);
       })
       .join(" ");
+  // A held action's keys that are shortcuts of their own, not with the
+  // pointer, a modifier alone or keys in turn. Figma still runs its own on
+  // them whatever else does (`builtIn` in keyboard.rs)
+  const builtInKeys = (action) =>
+    (action.held ?? []).filter((keys) => {
+      const { code } = split(keys);
+      return !keys.includes(" ") && !(code in POINTER) && !(code in MOD_SYMBOLS);
+    });
   const heldText = (event) => {
     const held = MODIFIERS.filter(([, key]) => event[key]).map(([name]) => name);
     if (macos) return held.map((mod) => MOD_SYMBOLS[mod]).join("");
@@ -224,7 +232,9 @@
   let users = null;
   const usersIndex = (all) => {
     const index = new Map();
-    for (const action of all) for (const combo of bindings(action.key)) index.set(combo, [...(index.get(combo) ?? []), action]);
+    for (const action of all) {
+      for (const combo of new Set([...bindings(action.key), ...builtInKeys(action)])) index.set(combo, [...(index.get(combo) ?? []), action]);
+    }
     return index;
   };
   const usersOf = (combo, except) => ((users ?? usersIndex(actions())).get(combo) ?? []).filter((action) => action.key !== except);
@@ -476,17 +486,28 @@
       if (about) item.append(node("span", { className: "kb-info hint", textContent: about }));
       clash.append(item);
     }
-    el.append(clash);
+    if (clash.children.length) el.append(clash);
     // Ligma's run before Figma sees the keys (see keyboard.rs), so the keys
-    // can only be theirs
+    // can only be theirs. Figma's built-in keys can't be taken off what
+    // they do, so those keep running
     const shareable = !note.key.startsWith(LIGMA) && note.others.every((other) => !other.key.startsWith(LIGMA));
+    const fixed = note.others.filter((other) => builtInKeys(other).includes(note.combo));
+    const movable = note.others.filter((other) => !fixed.includes(other));
+    const join = (items) => (items.length > 2 ? `${items.slice(0, -1).join(", ")} and ${items.at(-1)}` : items.join(" and "));
+    const movableList = join(movable.map((other) => other.label));
+    const fixedText = fixed.length
+      ? `Figma keeps ${keys} for ${join(fixed.map((other) => (other.when ? `${other.label} ${other.when}` : other.label)))}`
+      : null;
     const count = note.others.length + 1;
-    el.append(node("span", {
-      className: "hint",
-      textContent: shareable
-        ? `Keep Both runs ${count === 2 ? "both" : `all ${count}`} on ${keys}. Replace takes ${keys} off ${list}.`
-        : `Ligma's shortcuts take keys before Figma sees them, so they can't share them. Replace takes ${keys} off ${list}.`,
-    }));
+    const replaceText = movable.length ? `Replace takes ${keys} off ${movableList}.` : null;
+    const hint = shareable
+      ? [fixedText ? `${fixedText}, which still runs too.` : null, `Keep Both runs ${count === 2 ? "both" : `all ${count}`} on ${keys}.`, replaceText]
+      : [
+          "Ligma's shortcuts take keys before Figma sees them, so they can't share them.",
+          fixedText ? `${fixedText}, which stops while ${keys} is Ligma's.` : null,
+          replaceText,
+        ];
+    el.append(node("span", { className: "hint", textContent: hint.filter(Boolean).join(" ") }));
     const buttons = node("span", { className: "buttons" });
     buttons.append(button("button", "Cancel", "Cancel", () => dismiss()));
     if (shareable) {
@@ -496,14 +517,17 @@
         apply(key, index, combo);
       }));
     }
-    const replace = node("button", { className: "button primary kb-replace", type: "button", textContent: "Replace" });
-    replace.title = `Take ${keys} off ${list}`;
-    replace.addEventListener("click", () => {
-      const { key, index, combo, others } = note;
-      dismiss(false);
-      apply(key, index, combo, others);
-    });
-    buttons.append(replace);
+    // Nothing to take the keys off when only Figma's built-in ones have them
+    if (!shareable || movable.length) {
+      const replace = node("button", { className: "button primary kb-replace", type: "button", textContent: movable.length ? "Replace" : "Use Anyway" });
+      replace.title = movable.length ? `Take ${keys} off ${movableList}` : `Put ${keys} on ${labelOf(note.key)}`;
+      replace.addEventListener("click", () => {
+        const { key, index, combo } = note;
+        dismiss(false);
+        apply(key, index, combo, movable);
+      });
+      buttons.append(replace);
+    }
     el.append(buttons);
     return el;
   }
@@ -583,7 +607,7 @@
     if (!focus || !at) return;
     const target = {
       recorder: () => at.querySelector(".kb-recorder"),
-      replace: () => at.nextElementSibling?.querySelector(".kb-replace"),
+      replace: () => at.nextElementSibling?.querySelector(".kb-replace") ?? at.nextElementSibling?.querySelector(".kb-keep"),
       row: () => at.nextElementSibling?.matches(".kb-note") ? at.nextElementSibling.querySelector("button") : at.querySelector(".kb-add, .keycap-key"),
     }[focus]?.();
     target?.focus({ preventScroll: true });
