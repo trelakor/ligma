@@ -1896,6 +1896,9 @@ pub struct Painter {
     /// its input for each would mostly be for runs the next edit passes over
     effects_running: HashMap<String, (String, Instant)>,
     effects_again: HashMap<String, (String, f64)>,
+    /// Effects' inputs being read back from the GPU, sent to their thread
+    /// once they are
+    reading: Arc<std::sync::atomic::AtomicUsize>,
     /// Where each effect asked for keeps what it drew once its node is
     /// sent again as another (see `stand_in`)
     effect_nodes: HashMap<String, String>,
@@ -2108,6 +2111,7 @@ impl Painter {
             effects_waiting: Vec::new(),
             effects_running: HashMap::new(),
             effects_again: HashMap::new(),
+            reading: Arc::default(),
             effects_new: Vec::new(),
             effects_due: Vec::new(),
             effects_since: Instant::now(),
@@ -2181,9 +2185,16 @@ impl Painter {
                 super::span::begin();
             }
             self.bury();
+            let reading = self.reading.load(std::sync::atomic::Ordering::Relaxed) > 0;
+            if reading {
+                self.gpu.context.check_async_work_completion();
+            }
             let waiting = Instant::now();
             let mut held = if self.effects_due.is_empty() { std::mem::take(&mut self.held) } else { Default::default() };
             let wait = if self.dirty || !self.images_later.is_empty() || !held.is_empty() { Duration::ZERO } else { next.unwrap_or(Duration::from_millis(100)).min(Duration::from_millis(100)) };
+            // Effects' inputs read back are handed on soon after the GPU's
+            // done with them, not once there's something else to do
+            let wait = if reading { wait.min(Duration::from_millis(1)) } else { wait };
             let first = if wait.is_zero() {
                 match messages.try_recv() {
                     Ok(message) => Some(message),
@@ -8306,14 +8317,37 @@ impl Painter {
             self.ask(&images, None);
             return;
         }
-        let info = ImageInfo::new((pw, ph), ColorType::RGBA8888, AlphaType::Premul, None);
-        let mut pixels = vec![0u8; (pw * ph * 4) as usize];
-        if !surface.canvas().read_pixels(&info, &mut pixels, (pw * 4) as usize, (0, 0)) {
-            return;
-        }
         let vram = if tracing() { self.gpu.used() >> 20 } else { 0 };
         trace(|| format!("effect input {key} {pw}x{ph} vram={vram}"));
-        let _ = self.effects.send(Job::Run(Run { key: key.to_string(), node: id, chain, pixels, width: pw as u32, height: ph as u32, scale, shown: width }));
+        self.read_for_effects(&mut surface, Run { key: key.to_string(), node: id, chain, pixels: Vec::new(), width: pw as u32, height: ph as u32, scale, shown: width });
+    }
+
+    /// Hands what's drawn on `surface` to the effects' thread as `run`'s
+    /// pixels once the GPU has drawn it. Read at once, this thread waited
+    /// for the GPU to draw all it had been given first, tens of
+    /// milliseconds with tiles drawn in the same pass, as nodes with
+    /// effects came into view
+    fn read_for_effects(&mut self, surface: &mut Surface, run: Run) {
+        let (w, h) = (run.width as i32, run.height as i32);
+        let info = ImageInfo::new((w, h), ColorType::RGBA8888, AlphaType::Premul, None);
+        let (effects, reading) = (self.effects.clone(), self.reading.clone());
+        reading.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        surface.async_rescale_and_read_pixels(&info, skia_safe::IRect::from_wh(w, h), skia_safe::image::RescaleGamma::Src, skia_safe::image::RescaleMode::Nearest, move |read| {
+            reading.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(read) = read else {
+                log::warn!("native renderer: couldn't read the input of {}'s effects", run.key);
+                return;
+            };
+            let (row, data) = (read.row_bytes(0), read.data(0).cast::<u8>());
+            let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h as usize {
+                // Skia's, valid as long as `read` is
+                pixels.extend_from_slice(unsafe { std::slice::from_raw_parts(data.add(y * row), w as usize * 4) });
+            }
+            let _ = effects.send(Job::Run(Run { pixels, ..run }));
+        });
+        // Never flushed without being submitted (see `Gpu::flush`)
+        let _ = self.gpu.context.submit(SyncCpu::No);
     }
 
     /// Runs the custom effects of render tree node `id`, or its shader fill
@@ -8352,8 +8386,8 @@ impl Painter {
         let (pw, ph) = ((area.width() * scale).ceil().max(1.0) as i32, (area.height() * scale).ceil().max(1.0) as i32);
         // A shader fill runs on nothing
         let mut sharper = Vec::new();
-        let pixels = match effect.child {
-            None => vec![0u8; (pw * ph * 4) as usize],
+        let surface = match effect.child {
+            None => None,
             Some(child) => {
                 let Some(mut surface) = self.gpu.own_surface(pw, ph, 1) else {
                     return;
@@ -8380,12 +8414,7 @@ impl Painter {
                     self.ask(&images, None);
                     return;
                 }
-                let info = ImageInfo::new((pw, ph), ColorType::RGBA8888, AlphaType::Premul, None);
-                let mut pixels = vec![0u8; (pw * ph * 4) as usize];
-                if !surface.canvas().read_pixels(&info, &mut pixels, (pw * 4) as usize, (0, 0)) {
-                    return;
-                }
-                pixels
+                Some(surface)
             }
         };
         // Run now on the smaller copies here, and again once sharper ones
@@ -8402,8 +8431,13 @@ impl Painter {
         // Wanted again if it's been let go of since it last ran, as by an
         // undo or another tab, which would have it skipped
         self.kept.lock().unwrap().stale.remove(key);
-        let run = Run { key: key.to_string(), node: effect.node, chain: effect.chain, pixels, width: pw as u32, height: ph as u32, scale, shown: width };
-        let _ = self.effects.send(Job::Run(run));
+        let run = Run { key: key.to_string(), node: effect.node, chain: effect.chain, pixels: Vec::new(), width: pw as u32, height: ph as u32, scale, shown: width };
+        match surface {
+            Some(mut surface) => self.read_for_effects(&mut surface, run),
+            None => {
+                let _ = self.effects.send(Job::Run(Run { pixels: vec![0u8; (pw * ph * 4) as usize], ..run }));
+            }
+        }
     }
 
     /// Draws tile `key`: every unit over it, in order. Exact tiles take

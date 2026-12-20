@@ -232,6 +232,7 @@ impl Painter {
             ("effects waiting", !self.effects_waiting.is_empty()),
             ("effects running", !self.effects_running.is_empty()),
             (owed.as_deref().unwrap_or_default(), owed.is_some()),
+            ("effects' inputs being read", self.reading.load(Ordering::Relaxed) > 0),
         ];
         *BUSY.lock().unwrap() = busy.iter().filter(|(_, is)| *is).map(|(what, _)| *what).chain(next.map(|_| "more to draw later")).collect::<Vec<_>>().join(", ");
         // All but what the effects owe
