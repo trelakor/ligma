@@ -643,6 +643,12 @@ impl Renderer {
         self.resolver.trim();
     }
 
+    /// Ligma: and the last scene packed, kept to pack the next into, as big
+    /// as the scene was, for when nothing's drawn for long
+    pub fn free_spare(&mut self) {
+        *render::SPARE.lock().unwrap() = Vec::new();
+    }
+
     /// Ligma: how many renders haven't been checked
     pub fn unchecked(&self) -> usize {
         self.pending.len()

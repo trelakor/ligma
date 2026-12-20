@@ -795,6 +795,13 @@ impl Vello {
         pictures + pages
     }
 
+    /// And the memory kept to pack the next view's scene into, as when
+    /// nothing's drawn for long
+    pub fn release(&mut self) {
+        self.trim();
+        self.renderer.free_spare();
+    }
+
     /// Gives back the GPU memory kept for drawing the next view, as when
     /// nothing's drawn for a while: the next view takes a few milliseconds
     /// more, to make it again

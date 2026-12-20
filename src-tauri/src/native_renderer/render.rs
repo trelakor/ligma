@@ -6580,7 +6580,7 @@ impl Painter {
         self.fit_images(false);
         self.settle_tiles();
         if let Some(vello) = self.vello.as_mut() {
-            vello.trim();
+            vello.release();
         }
         self.spare.retain(|tex| (tex.width, tex.height) == (TILE, TILE) || Arc::strong_count(tex) > 1);
         if let Some(maker) = &self.maker {
