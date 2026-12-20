@@ -964,16 +964,16 @@ impl Vello {
 /// Vello's copies of the tree's paths, made once, shared by the threads
 /// encoding units. Held weakly, as Skia's are (see `Tree`)
 #[derive(Default)]
-pub struct Paths(std::sync::Mutex<HashMap<usize, (std::sync::Weak<rt::Path>, Arc<BezPath>)>>);
+pub struct Paths(std::sync::Mutex<HashMap<usize, (std::sync::Weak<rt::Path>, Arc<Outline>)>>);
 
 impl Paths {
     /// Vello's copy of `path`
-    pub fn path(&self, tree: &Tree, path: &Arc<rt::Path>) -> Arc<BezPath> {
+    pub fn path(&self, tree: &Tree, path: &Arc<rt::Path>) -> Arc<Outline> {
         let key = Arc::as_ptr(path) as usize;
         if let Some((_, made)) = self.0.lock().unwrap().get(&key) {
             return made.clone();
         }
-        let made = Arc::new(bez(&tree.skia_path(path)));
+        let made = Arc::new(Outline::of(&tree.skia_path(path)));
         self.0.lock().unwrap().insert(key, (Arc::downgrade(path), made.clone()));
         made
     }
@@ -983,7 +983,7 @@ impl Paths {
     pub fn bytes(&self) -> ((usize, usize), (usize, usize)) {
         let el = std::mem::size_of::<kurbo::PathEl>();
         let paths = self.0.lock().unwrap();
-        let copies = (paths.len(), paths.values().map(|(_, bez)| bez.elements().len() * el).sum());
+        let copies = (paths.len(), paths.values().map(|(_, outline)| outline.bytes()).sum());
         drop(paths);
         let mut simple = (0, 0);
         for shard in SIMPLE.iter() {
@@ -1026,32 +1026,150 @@ pub struct Drawable {
 
 /// Skia's `path` as Vello's
 pub fn bez(path: &Path) -> BezPath {
-    use kurbo::PathEl;
     // Sized to the path, as grown a verb at a time up to a quarter of the
     // path cache's memory went unused
     let mut out = Vec::with_capacity(path.count_verbs());
+    elements(path, |element| out.push(element));
+    out.shrink_to_fit();
+    BezPath::from_vec(out)
+}
+
+/// The parts of Skia's `path` as Vello takes them, its conics as quads
+fn elements(path: &Path, mut f: impl FnMut(kurbo::PathEl)) {
+    use kurbo::PathEl;
     let p = |point: Point| kurbo::Point::new(point.x as f64, point.y as f64);
     let mut quads = [Point::default(); 9];
     for rec in path.iter() {
         let points = rec.points();
         match rec.verb() {
-            PathVerb::Move => out.push(PathEl::MoveTo(p(points[0]))),
-            PathVerb::Line => out.push(PathEl::LineTo(p(points[1]))),
-            PathVerb::Quad => out.push(PathEl::QuadTo(p(points[1]), p(points[2]))),
+            PathVerb::Move => f(PathEl::MoveTo(p(points[0]))),
+            PathVerb::Line => f(PathEl::LineTo(p(points[1]))),
+            PathVerb::Quad => f(PathEl::QuadTo(p(points[1]), p(points[2]))),
             PathVerb::Conic => match Path::convert_conic_to_quads(points[0], points[1], points[2], rec.conic_weight(), &mut quads, 2) {
                 Some(count) => {
                     for quad in 0..count {
-                        out.push(PathEl::QuadTo(p(quads[1 + quad * 2]), p(quads[2 + quad * 2])));
+                        f(PathEl::QuadTo(p(quads[1 + quad * 2]), p(quads[2 + quad * 2])));
                     }
                 }
-                None => out.push(PathEl::LineTo(p(points[2]))),
+                None => f(PathEl::LineTo(p(points[2]))),
             },
-            PathVerb::Cubic => out.push(PathEl::CurveTo(p(points[1]), p(points[2]), p(points[3]))),
-            PathVerb::Close => out.push(PathEl::ClosePath),
+            PathVerb::Cubic => f(PathEl::CurveTo(p(points[1]), p(points[2]), p(points[3]))),
+            PathVerb::Close => f(PathEl::ClosePath),
         }
     }
-    out.shrink_to_fit();
-    BezPath::from_vec(out)
+}
+
+/// A path as Vello takes it, kept in the f32s Skia's points are, as Vello
+/// draws them in: the same parts as `bez` makes, in less than a quarter of
+/// what kurbo's take
+pub struct Outline {
+    steps: Box<[Step]>,
+    points: Box<[[f32; 2]]>,
+}
+
+#[derive(Clone, Copy)]
+enum Step {
+    Move,
+    Line,
+    Quad,
+    Curve,
+    Close,
+}
+
+impl Outline {
+    pub fn of(path: &Path) -> Self {
+        use kurbo::PathEl;
+        let (mut steps, mut points) = (Vec::with_capacity(path.count_verbs()), Vec::with_capacity(path.count_points()));
+        // Back from the f64s made of the f32s, as they were
+        let mut put = |at: kurbo::Point| points.push([at.x as f32, at.y as f32]);
+        elements(path, |element| {
+            steps.push(match element {
+                PathEl::MoveTo(p) => {
+                    put(p);
+                    Step::Move
+                }
+                PathEl::LineTo(p) => {
+                    put(p);
+                    Step::Line
+                }
+                PathEl::QuadTo(c, p) => {
+                    put(c);
+                    put(p);
+                    Step::Quad
+                }
+                PathEl::CurveTo(c1, c2, p) => {
+                    put(c1);
+                    put(c2);
+                    put(p);
+                    Step::Curve
+                }
+                PathEl::ClosePath => Step::Close,
+            })
+        });
+        Self { steps: steps.into_boxed_slice(), points: points.into_boxed_slice() }
+    }
+
+    /// How many parts it has, as `bez`'s elements
+    pub fn len(&self) -> usize {
+        self.steps.len()
+    }
+
+    /// Dev tools: what it takes
+    pub fn bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.steps.len() * std::mem::size_of::<Step>() + self.points.len() * std::mem::size_of::<[f32; 2]>()
+    }
+}
+
+pub struct OutlineElements<'a> {
+    steps: std::slice::Iter<'a, Step>,
+    points: &'a [[f32; 2]],
+}
+
+impl Iterator for OutlineElements<'_> {
+    type Item = kurbo::PathEl;
+
+    fn next(&mut self) -> Option<kurbo::PathEl> {
+        use kurbo::PathEl;
+        let p = |at: [f32; 2]| kurbo::Point::new(at[0] as f64, at[1] as f64);
+        let points = self.points;
+        let (element, used) = match *self.steps.next()? {
+            Step::Move => (PathEl::MoveTo(p(points[0])), 1),
+            Step::Line => (PathEl::LineTo(p(points[0])), 1),
+            Step::Quad => (PathEl::QuadTo(p(points[0]), p(points[1])), 2),
+            Step::Curve => (PathEl::CurveTo(p(points[0]), p(points[1]), p(points[2])), 3),
+            Step::Close => (PathEl::ClosePath, 0),
+        };
+        self.points = &points[used..];
+        Some(element)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.steps.size_hint()
+    }
+}
+
+impl kurbo::Shape for Outline {
+    type PathElementsIter<'iter> = OutlineElements<'iter>;
+
+    fn path_elements(&self, _tolerance: f64) -> OutlineElements<'_> {
+        OutlineElements { steps: self.steps.iter(), points: &self.points }
+    }
+
+    fn area(&self) -> f64 {
+        kurbo::segments(self.path_elements(0.1)).map(|segment| kurbo::ParamCurveArea::signed_area(&segment)).sum()
+    }
+
+    fn perimeter(&self, accuracy: f64) -> f64 {
+        kurbo::segments(self.path_elements(0.1)).map(|segment| kurbo::ParamCurveArclen::arclen(&segment, accuracy)).sum()
+    }
+
+    fn winding(&self, point: kurbo::Point) -> i32 {
+        self.to_path(0.1).winding(point)
+    }
+
+    fn bounding_box(&self) -> kurbo::Rect {
+        kurbo::segments(self.path_elements(0.1)).map(|segment| kurbo::ParamCurveExtrema::bounding_box(&segment)).reduce(|all, one| all.union(one)).unwrap_or_default()
+    }
 }
 
 /// Clips what's drawn in `scene` from now on, till its layer's popped, to
@@ -1423,7 +1541,7 @@ const SIMPLE_MOST: usize = 1 << 16;
 /// `path`, Vello's copy `bez`, drawn by `linear`, a transform that doesn't
 /// move it, made fewer lines no further than `tolerance` from it, as a
 /// `glyph` or not
-fn simple(path: &Arc<rt::Path>, bez: &BezPath, linear: Affine, tolerance: f64, style: Fill, glyph: bool) -> Simple {
+fn simple(path: &Arc<rt::Path>, bez: &impl kurbo::Shape, linear: Affine, tolerance: f64, style: Fill, glyph: bool) -> Simple {
     let c = linear.as_coeffs();
     let key: SimpleKey = (Arc::as_ptr(path) as usize, [c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32].map(f32::to_bits), (tolerance as f32).to_bits(), glyph);
     let shard = &SIMPLE[((key.0 >> 4) ^ key.1[0] as usize ^ (key.1[3] as usize >> 3)) % SIMPLE.len()];
@@ -2166,7 +2284,7 @@ pub struct Encoder<'a> {
     pub effects: Vec<Effect>,
     /// The tree's path being painted, and Vello's copy, which `fill`
     /// simplifies once for every place it's drawn alike
-    source: Option<(Arc<rt::Path>, Arc<BezPath>)>,
+    source: Option<(Arc<rt::Path>, Arc<Outline>)>,
     /// The text being painted: where its outline is, which `fill` draws as
     /// these lines instead, its glyphs each simplified, in device pixels,
     /// and how many parts the outline had
@@ -2471,7 +2589,7 @@ impl<'a> Encoder<'a> {
         if let Some((path, bez)) = source {
             let c = transform.as_coeffs();
             let (linear, moved) = (Affine::new([c[0], c[1], c[2], c[3], 0.0, 0.0]), Affine::translate((c[4], c[5])));
-            let made = simple(&path, &bez, linear, tolerance, style, false);
+            let made = simple(&path, &*bez, linear, tolerance, style, false);
             drop(simple_timer);
             match made {
                 Some(made) if made.0.elements().len() > RUNS_FROM && kurbo::Shape::bounding_box(&made.0).size().max_side() <= RUNS_MOST => {
@@ -2545,12 +2663,12 @@ impl<'a> Encoder<'a> {
             let c = at.as_coeffs();
             let (linear, moved) = (Affine::new([c[0], c[1], c[2], c[3], 0.0, 0.0]), Affine::translate((c[4], c[5])));
             let bez = self.paths.path(self.tree, path);
-            let parts = bez.elements().len();
+            let parts = bez.len();
             had += parts;
             let fill = fill_of(&self.tree.skia_path(path));
-            match simple(path, &bez, linear, tolerance, fill, true) {
+            match simple(path, &*bez, linear, tolerance, fill, true) {
                 Some(made) if made.0.elements().len() < parts => out.extend((moved * made.0.clone()).elements().iter().copied()),
-                _ => out.extend((at * (*bez).clone()).elements().iter().copied()),
+                _ => out.extend(kurbo::Shape::path_elements(&*bez, 0.1).map(|element| at * element)),
             }
         }
         Some((out, had))
@@ -2729,7 +2847,7 @@ impl<'a> Encoder<'a> {
                 let Some(path) = &geometry.path else { return };
                 let (skia, bez) = (self.tree.skia_path(path), self.paths.path(self.tree, path));
                 let was = self.source.replace((path.clone(), bez.clone()));
-                self.with(Some(&node.transform.unwrap_or(rt::IDENTITY)), |this| this.paints(node, &geometry.paints, &skia, &bez));
+                self.with(Some(&node.transform.unwrap_or(rt::IDENTITY)), |this| this.paints(node, &geometry.paints, &skia, &*bez));
                 self.source = was;
             }
             Op::FillStroke | Op::ScatterBrushFill | Op::ScatterBrushFillStroke => {
@@ -2945,7 +3063,7 @@ impl<'a> Encoder<'a> {
                 let Some(path) = &geometry.path else { continue };
                 let (skia, bez) = (this.tree.skia_path(path), this.paths.path(this.tree, path));
                 let was = this.source.replace((path.clone(), bez.clone()));
-                this.paints(node, &geometry.paints, &skia, &bez);
+                this.paints(node, &geometry.paints, &skia, &*bez);
                 this.source = was;
             }
         };
@@ -2957,7 +3075,7 @@ impl<'a> Encoder<'a> {
             for geometry in &node.stroke_geometries {
                 let Some(path) = &geometry.path else { continue };
                 let (skia, bez) = (self.tree.skia_path(path), self.paths.path(self.tree, path));
-                self.paints(node, &geometry.paints, &skia, &bez);
+                self.paints(node, &geometry.paints, &skia, &*bez);
             }
             return fills(self);
         }
@@ -2978,7 +3096,7 @@ impl<'a> Encoder<'a> {
                 let Some(path) = &geometry.path else { continue };
                 let (skia, bez) = (this.tree.skia_path(path), this.paths.path(this.tree, path));
                 let was = this.source.replace((path.clone(), bez.clone()));
-                this.paints(node, &geometry.paints, &skia, &bez);
+                this.paints(node, &geometry.paints, &skia, &*bez);
                 this.source = was;
             }
         };
@@ -3150,7 +3268,7 @@ impl<'a> Encoder<'a> {
     /// of Figma's samples is in the shape or not, so its paints share one
     /// edge. Here those a paint hides aren't drawn, and two or more left
     /// are drawn over all of a layer the shape cuts once
-    fn paints(&mut self, node: &Node, paints: &[Arc<rt::Paint>], skia: &Path, path: &BezPath) {
+    fn paints(&mut self, node: &Node, paints: &[Arc<rt::Paint>], skia: &Path, path: &impl kurbo::Shape) {
         let from = if self.cast.is_some() { 0 } else { paints.iter().rposition(|paint| self.hides(paint)).unwrap_or(0) };
         let shown = &paints[from..];
         // Each blends with what's under the shape, not just the paints
@@ -3207,7 +3325,7 @@ impl<'a> Encoder<'a> {
     /// Clipped to `skia`, `path` alike, in the current space, and any soft
     /// clip
     #[track_caller]
-    fn clip_shape(&mut self, skia: &Path, path: &BezPath) {
+    fn clip_shape(&mut self, skia: &Path, path: &impl kurbo::Shape) {
         if self.soft.is_some() {
             return self.clip(skia.with_transform(&self.m));
         }
@@ -3230,7 +3348,7 @@ impl<'a> Encoder<'a> {
     }
 
     /// One paint over `path`, in the node's own coordinates
-    fn paint(&mut self, node: &Node, paint: &rt::Paint, skia: &Path, path: &BezPath) {
+    fn paint(&mut self, node: &Node, paint: &rt::Paint, skia: &Path, path: &impl kurbo::Shape) {
         let kind = paint.kind.unwrap_or(PaintType::Solid);
         let opacity = paint.opacity.unwrap_or(1.0).clamp(0.0, 1.0);
         // The silhouette of a solid fill is black in Figma, and so is a
@@ -3331,7 +3449,7 @@ impl<'a> Encoder<'a> {
     /// each cut to its quarter and added to the rest in a layer of their
     /// own, so where they meet what each covers of a pixel adds up to it
     /// all, without a seam. False where Skia's to draw it
-    fn diamond(&mut self, node: &Node, paint: &rt::Paint, skia: &Path, path: &BezPath) -> bool {
+    fn diamond(&mut self, node: &Node, paint: &rt::Paint, skia: &Path, path: &impl kurbo::Shape) -> bool {
         let size = node.paint_size.unwrap_or([1.0, 1.0]);
         let ramp = match self.cast {
             Some(cast) => cast_gradient(paint, PaintType::GradientLinear, size, cast, self.lit),
@@ -3411,7 +3529,7 @@ impl<'a> Encoder<'a> {
     /// Image fill `paint`'s silhouette in `cast`, as Skia casts it: each of
     /// its texels that isn't clear solid, then sampled as the image is. False
     /// where Vello can't draw the image
-    fn image_silhouette(&mut self, node: &Node, paint: &rt::Paint, skia: &Path, path: &BezPath, cast: Color4f) -> bool {
+    fn image_silhouette(&mut self, node: &Node, paint: &rt::Paint, skia: &Path, path: &impl kurbo::Shape, cast: Color4f) -> bool {
         let (brush, key, width) = match self.image(paint, node.paint_size.unwrap_or([1.0, 1.0]), 1.0, Some(self.shown(skia))) {
             Picture::Drawn(brush, at, key, width) => ((peniko::Brush::Image(brush), at), key, width),
             Picture::Nothing => return true,
@@ -5058,5 +5176,30 @@ fn paint_name(kind: PaintType) -> &'static str {
         PaintType::GradientDiamond => "diamond",
         PaintType::GradientLinear | PaintType::GradientRadial => "gradient space",
         _ => "other paint",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kurbo::Shape as _;
+
+    #[test]
+    fn outlines_have_the_parts_vello_copies_had() {
+        let mut builder = skia_safe::PathBuilder::new();
+        builder.move_to((0.1, 0.2)).line_to((10.3, 0.7)).quad_to((12.0, 5.0), (8.25, 9.5)).cubic_to((6.0, 12.0), (1.0, 11.0), (0.33, 7.77)).close();
+        builder.move_to((20.0, 20.0)).conic_to((30.0, 20.0), (30.0, 30.0), 0.7071).line_to((25.0, 31.0));
+        builder.add_oval(Rect::from_xywh(-3.3, 4.4, 17.1, 9.9), None, None);
+        builder.add_rrect(skia_safe::RRect::new_rect_xy(Rect::from_xywh(40.0, -2.0, 33.3, 21.7), 4.5, 3.25), None, None);
+        let path = builder.detach();
+        let (outline, bez) = (Outline::of(&path), bez(&path));
+        assert_eq!(outline.path_elements(0.1).collect::<Vec<_>>(), bez.elements());
+        assert_eq!(outline.len(), bez.elements().len());
+        assert_eq!(outline.bounding_box(), bez.bounding_box());
+        assert_eq!(outline.area(), bez.area());
+        assert_eq!(outline.winding((5.0, 5.0).into()), bez.winding((5.0, 5.0).into()));
+        let empty = Outline::of(&Path::new());
+        assert_eq!(empty.path_elements(0.1).count(), 0);
+        assert_eq!(empty.bounding_box(), BezPath::new().bounding_box());
     }
 }
