@@ -5403,8 +5403,10 @@ const PAGE_JS: &str = r##"(() => {
       } catch {}
       if (area && view) {
         const drawn = paint.drawn;
-        // Above Figma's toolbar, where its own bars go
-        const belt = document.querySelector('[data-testid="design-toolbelt-wrapper"]')?.getBoundingClientRect();
+        // Above Figma's toolbar, where its own bars go, while it's at the
+        // bottom (see toolbar.rs)
+        const placed = document.documentElement.getAttribute("data-ligma-toolbar");
+        const belt = !placed || placed.startsWith("bottom") ? document.querySelector('[data-testid="design-toolbelt-wrapper"]')?.getBoundingClientRect() : null;
         const key = [area.left, area.top, area.width, area.height, view.x, view.y, view.zoom, drawn?.canvas.width, belt?.top, belt?.left, belt?.width, innerHeight, current.frame].join();
         if (key !== paint.key) {
           paint.key = key;

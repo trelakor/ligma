@@ -138,6 +138,13 @@ pub struct Settings {
     /// Each mode's toolbar, by Figma's name for the mode, as changed from
     /// Figma's (see toolbar.rs)
     pub toolbar_layouts: BTreeMap<String, ToolbarLayout>,
+    /// Where Figma's toolbars sit over the canvas: "bottom", Figma's place,
+    /// "top", a corner along the top or bottom ("top-left", "bottom-right"
+    /// and so on), or on end at a side, "left" and "right" or at their ends
+    /// ("left-top", "right-bottom" and so on) (see toolbar.rs)
+    pub toolbar_position: String,
+    /// Figma's toolbars slimmer, with smaller buttons closer together
+    pub toolbar_compact: bool,
     /// Copy and paste the adjustments of image fills, with Cmd+Shift+C in
     /// the image picker and Cmd+Shift+V, or from the picker's menu
     pub adjustments_clipboard: bool,
@@ -249,6 +256,8 @@ impl Default for Settings {
             show_dev_mode: true,
             mode_order: Vec::new(),
             toolbar_layouts: BTreeMap::new(),
+            toolbar_position: "bottom".into(),
+            toolbar_compact: false,
             adjustments_clipboard: true,
             adjustments_bar: true,
             three_d: true,

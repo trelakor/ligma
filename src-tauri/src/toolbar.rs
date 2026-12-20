@@ -42,6 +42,12 @@
 //!
 //! Figma's shortcuts and the Actions menu still reach hidden tools and
 //! modes: they're handled where Ligma can't reach
+//!
+//! Where the toolbars sit over the canvas and whether they're compact are
+//! all stylesheet, applied right away with no reload: on top, in a corner
+//! or on end at a side, turned whole with its icons turned back upright,
+//! its menus moved beside it and its tooltips told which way to open (see
+//! `PLACE_CSS` in `PAGE_JS`)
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -55,16 +61,17 @@ use std::collections::BTreeMap;
 use crate::settings::{Settings, ToolbarLayout};
 
 /// Runs in Figma tabs. `__LIGMA_TOOLBAR_MODES__` is `{ hidden, modeOrder,
-/// layouts, rev, known }`: the modes hidden and their order, by Figma's
-/// names for them, each mode's `{ order, hidden }`, the order of its slots
-/// and the tools hidden, when the tab was made, and the signatures of the
-/// toolbars Ligma has. A
+/// layouts, position, compact, rev, known }`: the modes hidden and their
+/// order, by Figma's names for them, each mode's `{ order, hidden }`, the
+/// order of its slots and the tools hidden, where the toolbars sit (see
+/// `POSITIONS`) and whether they're compact, when the tab was made, and
+/// the signatures of the toolbars Ligma has. A
 /// page loaded later in the same tab may find a newer one in
 /// `localStorage`; the higher `rev` wins
 const PAGE_JS: &str = r##"(() => {
   if (location.hostname !== "www.figma.com" || window.top !== window || !window.__ligmaModules) return;
   const KEY = "ligma-toolbar-modes";
-  const normal = (next) => ({ hidden: [], modeOrder: [], layouts: {}, ...next });
+  const normal = (next) => ({ hidden: [], modeOrder: [], layouts: {}, position: "bottom", compact: false, ...next });
   let state = normal(__LIGMA_TOOLBAR_MODES__);
   let known = { tools: {}, ...state.known };
   try {
@@ -134,14 +141,20 @@ const PAGE_JS: &str = r##"(() => {
   const QUICK_TOGGLE = (source) => source.includes('"design","illustration","handoff"') && source.includes("visibleModeCount");
   // A toolbar's row, as seen on 2026-11-17: `function b({children:e,
   // editorTheme:t}){return(0,n.jsx)("div",{className:"toolbelt_left_side--
-  // leftSideRow--xLXIr",...})}`, handed a div of the toolbar's elements
-  const ROW = (source) => source.includes("toolbelt_left_side--leftSideRow") && source.includes("editorTheme");
+  // leftSideRow--xLXIr",...})}`, handed a div of the toolbar's elements.
+  // Since 2026-12-20 its class is atomic and it's told by its test id,
+  // `"data-testid":"toolbelt-left-side-row"`
+  const ROW_MARKS = ["toolbelt_left_side--leftSideRow", '"toolbelt-left-side-row"'];
+  const ROW = (source) => ROW_MARKS.some((mark) => source.includes(mark)) && source.includes("editorTheme");
+  const ROWS = '[data-testid="toolbelt-left-side-row"], [class*="toolbelt_left_side--leftSideRow"]';
   // A group's button and its menu, its only export: `function E(e){let{
   // items:t}=e,n=t.filter(e=>!e.hidden);...}`, which draws `function I(e){
   // let{items:t,toolGroupId:u,activeToolId:p,initialToolId:h,...}=e;...}`.
   // It shows the tool in use if it's one of `items`, or else the one last
   // used, or the first
-  const GROUP = (source) => source.includes("tool_group--toolGroup--") && source.includes("initialToolId");
+  // Since 2026-12-20 it has no class of its own, and is told by the key
+  // it records with, `tool-group-${toolGroupId}`
+  const GROUP = (source) => (source.includes("tool_group--toolGroup--") || source.includes("`tool-group-${")) && source.includes("initialToolId");
 
   // The toolbar's elements: `{ id, tools }`, the slot they fill and the
   // keys Figma records their tools by, or null for dividers and the like.
@@ -172,9 +185,14 @@ const PAGE_JS: &str = r##"(() => {
     return null;
   };
   let commentTool;
-  // The mode of the toolbar a row's elements draw
-  const modeOf = (elements) => {
-    const mode = elements.find((element) => element?.props?.toolbeltMode !== undefined)?.props.toolbeltMode ?? "design";
+  // The mode of the toolbar a row's elements draw, Figma's name for it,
+  // `toolbeltMode`, on its Move. Since 2026-12-20 Move has a row of its
+  // own, and each mode's row is told by its theme, which is Dev Mode's or
+  // Design's, and by Draw's drawing tools
+  const figmaModeOf = (elements, theme) =>
+    elements.find((element) => element?.props?.toolbeltMode !== undefined)?.props.toolbeltMode ?? (theme === "dev-handoff" ? "handoff" : elements.some(drawing) ? "illustration" : "design");
+  const modeOf = (elements, theme) => {
+    const mode = figmaModeOf(elements, theme);
     return mode === "design" && activeMode === "metronome" ? "metronome" : mode;
   };
   // The row's elements in order, leaving out slots with all their tools
@@ -280,13 +298,13 @@ const PAGE_JS: &str = r##"(() => {
       {
         match: ROW,
         getter: (Row, react) => {
-          if (typeof Row !== "function" || !react || !String(Row).includes("leftSideRow") || !String(Row).includes("editorTheme")) return Row;
+          if (typeof Row !== "function" || !react || !ROW_MARKS.some((mark) => String(Row).includes(mark.replaceAll('"', ""))) || !String(Row).includes("editorTheme")) return Row;
           React ??= react;
           Mode ??= react.createContext("design");
           const Arranged = (props) => {
             react.useSyncExternalStore(subscribe, getVersion);
             const toolbar = toolbarOf(props.children);
-            const mode = toolbar ? modeOf(toolbar.props.children) : "design";
+            const mode = toolbar ? modeOf(toolbar.props.children, props.editorTheme) : "design";
             return react.createElement(Mode.Provider, { value: mode }, react.createElement(Row, { ...props, children: arrangeRow(props.children, mode) }));
           };
           Arranged.displayName = "LigmaToolbarRow";
@@ -380,6 +398,153 @@ const PAGE_JS: &str = r##"(() => {
     },
     true,
   );
+  // Moving and slimming the toolbars (`position` and `compact`), by
+  // attributes on the root: where they sit, when not at Figma's place, and
+  // whether they're compact. Compact zooms them out and closes up their
+  // tools. Positions starting "left" or "right" stand the bar on end at
+  // that side, in its middle or a corner, its icons kept upright and its
+  // chevrons pointing to where their menus open, and put the bars Figma
+  // and Ligma show over it (for a selected image, say) at the canvas's
+  // bottom beside it. The canvas's edges come from `place`
+  const PLACED = "data-ligma-toolbar";
+  const COMPACT = "data-ligma-toolbar-compact";
+  // A menu opened from a bar on end, moved beside it (see `aside`)
+  const ASIDE = "data-ligma-toolbar-menu";
+  // The tooltip side a tool had before the bar moved, to put back
+  const TIP = "data-ligma-toolbar-tip";
+  const BELT = '[data-testid="positioned-design-toolbelt"]';
+  const WRAPPER = '[data-testid="design-toolbelt-wrapper"]';
+  const HAS_TOOLS = ':has([data-testid="toolbelt-tracked-group"], [data-testid="toolbelt-pinned-selection-tools"])';
+  const MAIN = `${WRAPPER} > ${HAS_TOOLS}`;
+  const OVER = `${WRAPPER} > :not(${HAS_TOOLS})`;
+  const ZOOM = 0.84;
+  const ON_END = `:is([${PLACED}^="left"], [${PLACED}^="right"])`;
+  const onEnd = () => /^(left|right)/.test(state.position);
+  const edge = (side) => `var(--ligma-canvas-${side}, 0px)`;
+  const zoom = "var(--ligma-toolbar-zoom, 1)";
+  // A bar on end in a corner turns about a corner of its own, then moves
+  // back into its place: by its height, which is Figma's 48px, and its
+  // length, the 100% of a translation along it
+  const CORNERS = {
+    "left-top": ["0 0", "48px 0"],
+    "left-bottom": ["100% 0", "calc(48px - 100%) 48px"],
+    "right-top": ["0 0", "100% 0"],
+    "right-bottom": ["100% 0", "0 48px"],
+  };
+  const PLACE_CSS = `
+    html[${COMPACT}] { --ligma-toolbar-zoom: ${ZOOM}; }
+    html[${COMPACT}] :is(${MAIN}, ${OVER}) { zoom: ${ZOOM}; }
+    html[${COMPACT}] ${WRAPPER} [data-testid="toolbelt-left-side-row"] { padding-inline: 4px !important; gap: 4px !important; }
+    html[${PLACED}^="top"] ${BELT} { top: calc(${edge("top")} + 12px) !important; bottom: auto !important; }
+    html[${PLACED}^="top"] ${OVER} { top: calc(100% + 8px) !important; bottom: auto !important; height: auto !important; }
+    html[${PLACED}$="-left"] ${BELT} { left: calc(${edge("left")} + 12px) !important; right: auto !important; justify-content: flex-start !important; }
+    html[${PLACED}$="-right"] ${BELT} { right: calc(${edge("right")} + 12px) !important; left: auto !important; margin-right: 0 !important; justify-content: flex-end !important; }
+    html[${PLACED}$="-left"] ${OVER} { left: 0 !important; right: auto !important; }
+    html[${PLACED}$="-right"] ${OVER} { right: 0 !important; left: auto !important; }
+    html${ON_END} ${BELT} { top: calc(${edge("top")} + 12px) !important; bottom: calc(${edge("bottom")} + 12px) !important; margin: 0 !important; }
+    html[${PLACED}^="left"] ${BELT} { left: calc(${edge("left")} + 12px) !important; right: auto !important; justify-content: flex-start !important; }
+    html[${PLACED}^="right"] ${BELT} { right: calc(${edge("right")} + 12px) !important; left: auto !important; justify-content: flex-end !important; }
+    html[${PLACED}$="-top"] ${BELT} { align-items: flex-start !important; }
+    html[${PLACED}$="-bottom"] ${BELT} { align-items: flex-end !important; }
+    html:is([${PLACED}="left"], [${PLACED}="right"]) ${BELT} { width: 0 !important; align-items: center !important; justify-content: center !important; }
+    html[${PLACED}="left"] ${BELT} { left: calc(${edge("left")} + 12px + 24px * ${zoom}) !important; }
+    html[${PLACED}="right"] ${BELT} { right: calc(${edge("right")} + 12px + 24px * ${zoom}) !important; }
+    html${ON_END} ${WRAPPER} { flex: none !important; pointer-events: none !important; }
+    html${ON_END} :is(${MAIN}, ${OVER}) { pointer-events: all; }
+    html${ON_END} ${MAIN} { rotate: 90deg; }
+    ${Object.entries(CORNERS).map(([position, [origin, by]]) => `html[${PLACED}="${position}"] ${MAIN} { transform-origin: ${origin}; translate: ${by}; }`).join("\n")}
+    html${ON_END} ${MAIN} :is(button:not([data-tooltip^="set-tool-"]), fieldset) svg { rotate: -90deg; }
+    html[${PLACED}^="left"] ${MAIN} button[data-testid$="-chevron"] svg { rotate: -180deg; }
+    html[${PLACED}^="right"] ${MAIN} button[data-testid$="-chevron"] svg { rotate: 0deg; }
+    html${ON_END} ${OVER} { position: fixed !important; inset: auto !important; height: auto !important; bottom: calc((${edge("bottom")} + 12px) / ${zoom}) !important; }
+    html[${PLACED}^="left"] ${OVER} { left: calc((${edge("left")} + 20px + 48px * ${zoom}) / ${zoom}) !important; }
+    html[${PLACED}^="right"] ${OVER} { right: calc((${edge("right")} + 20px + 48px * ${zoom}) / ${zoom}) !important; }
+    [${ASIDE}] { left: var(--ligma-menu-left) !important; top: var(--ligma-menu-top) !important; }
+  `;
+  // Tooltips open away from the edge the bar is on, so they don't cover it
+  const tipSide = () => (state.position.startsWith("top") ? "below" : state.position.startsWith("left") ? "right" : state.position.startsWith("right") ? "left" : null);
+  const TIP_ATTRIBUTES = ["above", "below", "left", "right"].map((side) => `data-tooltip-show-${side}`);
+  const retip = (event) => {
+    const tool = event.target.closest?.(`${onEnd() ? MAIN : WRAPPER} [data-tooltip], [${TIP}]`);
+    if (!tool) return;
+    const side = tipSide();
+    if (!tool.hasAttribute(TIP)) {
+      if (!side) return;
+      tool.setAttribute(TIP, TIP_ATTRIBUTES.find((name) => tool.getAttribute(name) === "true") ?? "");
+    }
+    for (const name of TIP_ATTRIBUTES) tool.removeAttribute(name);
+    const was = tool.getAttribute(TIP);
+    if (side) tool.setAttribute(`data-tooltip-show-${side}`, "true");
+    else {
+      if (was) tool.setAttribute(was, "true");
+      tool.removeAttribute(TIP);
+    }
+  };
+  addEventListener("pointerover", retip, true);
+  addEventListener("focusin", retip, true);
+  // A menu a bar on end opens, which Figma puts above or below the tool,
+  // over the bar: beside the bar instead, level with the tool's group
+  const aside = () => {
+    const open = document.querySelector(`${MAIN} [aria-expanded="true"][aria-controls]`);
+    const menu = open && document.getElementById(open.getAttribute("aria-controls"))?.closest('[style*="position: absolute"], [style*="position: fixed"]');
+    const bar = document.querySelector(MAIN)?.getBoundingClientRect();
+    if (!menu || !bar) return;
+    const { width, height } = menu.getBoundingClientRect();
+    const tool = (open.parentElement ?? open).getBoundingClientRect();
+    const left = state.position.startsWith("left") ? bar.right + 8 : bar.left - 8 - width;
+    menu.setAttribute(ASIDE, "");
+    menu.style.setProperty("--ligma-menu-left", `${Math.max(8, Math.min(innerWidth - width - 8, left))}px`);
+    menu.style.setProperty("--ligma-menu-top", `${Math.max(8, Math.min(innerHeight - height - 8, tool.top))}px`);
+  };
+  // The canvas's edges, for the stylesheet, kept as panels open, close and
+  // change size, while the bars are off Figma's place
+  let watch = null;
+  const edges = () => {
+    const canvas = document.querySelector("canvas");
+    if (canvas !== watch.canvas) {
+      watch.resize.disconnect();
+      if (canvas) watch.resize.observe(canvas);
+      watch.canvas = canvas;
+    }
+    const box = canvas?.getBoundingClientRect();
+    if (!box?.width) return;
+    const root = document.documentElement.style;
+    root.setProperty("--ligma-canvas-top", `${box.top}px`);
+    root.setProperty("--ligma-canvas-left", `${box.left}px`);
+    root.setProperty("--ligma-canvas-right", `${innerWidth - box.right}px`);
+    root.setProperty("--ligma-canvas-bottom", `${innerHeight - box.bottom}px`);
+  };
+  let frame = 0;
+  const tick = () => {
+    if (frame) return;
+    frame = requestAnimationFrame(() => {
+      frame = 0;
+      if (!watch) return;
+      edges();
+      if (onEnd()) aside();
+    });
+  };
+  const place = () => {
+    const root = document.documentElement;
+    root.toggleAttribute(COMPACT, !!state.compact);
+    const moved = state.position !== "bottom";
+    if (moved) root.setAttribute(PLACED, state.position);
+    else root.removeAttribute(PLACED);
+    if (moved && !watch) {
+      watch = { canvas: null, resize: new ResizeObserver(tick), mutations: new MutationObserver(tick) };
+      watch.mutations.observe(document, { childList: true, subtree: true });
+      addEventListener("resize", tick);
+      tick();
+    }
+    if (!onEnd()) for (const menu of document.querySelectorAll(`[${ASIDE}]`)) menu.removeAttribute(ASIDE);
+    if (!moved && watch) {
+      watch.resize.disconnect();
+      watch.mutations.disconnect();
+      removeEventListener("resize", tick);
+      watch = null;
+    }
+  };
+
   const style = document.createElement("style");
   const restyle = () => {
     const toggles = [];
@@ -388,12 +553,14 @@ const PAGE_JS: &str = r##"(() => {
     const hidden = toggles.join(", ");
     const drawn = hiddenOf("illustration")
       .filter((key) => DRAWING.includes(key))
-      .map((key) => `[class*="drawing_tools--toolWrapper"]:has([data-tooltip="${CSS.escape(key)}"])`);
+      .map((key) => `[class*="drawing_tools--toolWrapper"]:has([data-tooltip="${CSS.escape(key)}"]), :has(> [data-tooltip="${CSS.escape(key)}"])`);
     style.textContent = [
       hidden ? `:is(${hidden}), [class*="mode_toggle_switch_divider--hideIfLast"]:has(+ :is(${hidden})) { display: none !important; }` : "",
       `[${SINGLE_ATTRIBUTE}] ~ * [data-testid$="-chevron"] { display: none !important; }`,
       drawn.length ? `:is(${drawn.join(", ")}) { display: none !important; }` : "",
+      PLACE_CSS,
     ].join("\n");
+    place();
   };
   restyle();
   const mount = () => {
@@ -450,7 +617,8 @@ const PAGE_JS: &str = r##"(() => {
     // Draw's drawing tools are pictures: a tool, and over it its color
     if (drawing(element)) {
       const tools = DRAWING.map((key) => {
-        const wrapper = row.querySelector(`[class*="drawing_tools--toolWrapper"]:has([data-tooltip="${key}"])`);
+        // Since 2026-12-20 its wrapper has no class of its own
+        const wrapper = row.querySelector(`[class*="drawing_tools--toolWrapper"]:has([data-tooltip="${key}"])`) ?? row.querySelector(`[data-tooltip="${key}"]`)?.parentElement;
         const images = [...(wrapper?.querySelectorAll("img") ?? [])].map((img) => img.src).filter((src) => src.startsWith("https://static.figma.com/"));
         return wrapper && { key, name: key.replace("set-tool-", "").replace(/^./, (c) => c.toUpperCase()), images };
       });
@@ -465,15 +633,20 @@ const PAGE_JS: &str = r##"(() => {
   // shows too), Draw's and Dev Mode's, those that can be read
   const readToolbars = () => {
     const toolbars = {};
-    const rows = [...document.querySelectorAll('[class*="toolbelt_left_side--leftSideRow"]')].map((row) => {
+    const rows = [...document.querySelectorAll(ROWS)].map((row) => {
       const props = outermost(fiberOf(row), (p) => "editorTheme" in p && "children" in p);
-      return [row, toolbarOf(props?.children)?.props.children ?? []];
+      // The mode its parent draws it for, where Figma hands it one
+      let mode;
+      for (let fiber = fiberOf(row), i = 0; fiber && i < 8 && !mode; fiber = fiber.return, i++) {
+        if (typeof fiber.memoizedProps?.toolbeltMode === "string") mode = fiber.memoizedProps.toolbeltMode;
+      }
+      const elements = toolbarOf(props?.children)?.props.children ?? [];
+      return [row, elements, mode ?? figmaModeOf(elements, props?.editorTheme)];
     });
     // The toolbar on screen first, for Comment's tool id
     for (const [, elements] of rows) elements.forEach(slotOf);
-    rows: for (const [row, elements] of rows) {
-      const mode = elements.find((element) => element?.props?.toolbeltMode !== undefined)?.props.toolbeltMode;
-      if (!mode || toolbars[mode]) continue;
+    rows: for (const [row, elements, mode] of rows) {
+      if (!elements.some(slotOf) || toolbars[mode]) continue;
       const slots = [];
       for (const element of elements) {
         const slot = slotOf(element);
@@ -647,6 +820,9 @@ const PAGE_JS: &str = r##"(() => {
     const changed = ["hidden", "modeOrder", "layouts"].some((key) => JSON.stringify(next[key]) !== JSON.stringify(was[key]));
     const newly = next.hidden.filter((mode) => !was.hidden.includes(mode));
     state = next;
+    // Where the bars sit and how big is all stylesheet, with nothing to
+    // wrap or reload for
+    if (next.position !== was.position || next.compact !== was.compact) restyle();
     if (!changed) return;
     restyle();
     redraw();
@@ -667,11 +843,12 @@ const PAGE_JS: &str = r##"(() => {
   // read, for it to go after Actions
   window.__ligmaToolbarEffects = () => {
     if (!patched) return undefined;
-    for (const row of document.querySelectorAll('[class*="toolbelt_left_side--leftSideRow"]')) {
-      const toolbar = toolbarOf(outermost(fiberOf(row), (p) => "editorTheme" in p && "children" in p)?.children);
+    for (const row of document.querySelectorAll(ROWS)) {
+      const props = outermost(fiberOf(row), (p) => "editorTheme" in p && "children" in p);
+      const toolbar = toolbarOf(props?.children);
       const elements = toolbar?.props.children;
-      if (!elements?.some((element) => element?.props?.toolbeltMode === "design")) continue;
-      const mode = modeOf(elements);
+      if (!elements || figmaModeOf(elements, props.editorTheme) !== "design") continue;
+      const mode = modeOf(elements, props.editorTheme);
       const hidden = hiddenOf(mode);
       if (hidden.includes(EFFECTS_KEY)) return { hidden: true };
       const slots = new Map();
@@ -750,7 +927,16 @@ struct Layout {
     hidden: Vec<&'static str>,
     mode_order: Vec<String>,
     layouts: BTreeMap<String, ToolbarLayout>,
+    /// Where the toolbars sit, one of `POSITIONS`, and whether they're
+    /// compact
+    position: &'static str,
+    compact: bool,
 }
+
+/// The places the toolbars can sit, the first Figma's own. Those starting
+/// "left" or "right" stand them on end at that side, in its middle or at
+/// one end
+const POSITIONS: [&str; 12] = ["bottom", "top", "left", "right", "bottom-left", "bottom-right", "top-left", "top-right", "left-top", "left-bottom", "right-top", "right-bottom"];
 
 static LAYOUT: Mutex<Option<Layout>> = Mutex::new(None);
 /// and when it last changed, for `PAGE_JS` to tell it from older ones in
@@ -788,6 +974,8 @@ fn layout(settings: &Settings) -> Layout {
         .collect(),
         mode_order: settings.mode_order.clone(),
         layouts: settings.toolbar_layouts.clone(),
+        position: POSITIONS.into_iter().find(|&position| position == settings.toolbar_position).unwrap_or(POSITIONS[0]),
+        compact: settings.toolbar_compact,
     }
 }
 

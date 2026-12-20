@@ -700,6 +700,46 @@
   .slot .chev svg { flex: none; width: calc(24px * var(--u)); height: calc(24px * var(--u)); transition: transform 0.15s cubic-bezier(0.2, 0.9, 0.3, 1); }
   .mode .tool { width: calc(28px * var(--u)); height: calc(28px * var(--u)); padding: calc(2px * var(--u)); border-radius: calc(3px * var(--u)); }
   .mode .tool.text { width: auto; padding: 0 calc(8px * var(--u)); white-space: nowrap; }
+  /* Compact, as toolbar.rs draws it: zoomed out, its tools closer */
+  .stage.compact .bar .tools { gap: calc(4px * var(--u)); padding: 0 calc(4px * var(--u)); }
+  /* Position: a small canvas with the toolbar's places, each a pill lying
+     along the top or bottom or standing on end at a side. At a corner the
+     two meet in an L, each half a place of its own. Each spot is placed,
+     and its pill within it, by `showPosition` */
+  .position-name { color: var(--text-secondary); white-space: nowrap; }
+  .spots {
+    position: relative;
+    flex: none;
+    width: 120px;
+    height: 76px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--stage);
+    box-sizing: content-box;
+  }
+  .spot {
+    position: absolute;
+    padding: 0;
+    border: 0;
+    border-radius: 3px;
+    background: none;
+    color: color-mix(in srgb, var(--text) 24%, transparent);
+  }
+  .spot::before {
+    content: "";
+    position: absolute;
+    left: var(--pill-x);
+    top: var(--pill-y);
+    width: var(--pill-w);
+    height: var(--pill-h);
+    border-radius: var(--pill-r, 2px);
+    background: currentColor;
+    transition: background-color 0.12s, box-shadow 0.12s;
+  }
+  .spot:hover { color: color-mix(in srgb, var(--text) 50%, transparent); }
+  .spot[aria-checked="true"] { color: var(--brand); }
+  .spot:focus-visible { outline: none; }
+  .spot:focus-visible::before { box-shadow: 0 0 0 2px var(--stage), 0 0 0 3.5px var(--brand); }
   /* The mode whose toolbar is shown, as Figma marks the one you're in */
   .mode.current .tool, .mode.current:hover .tool {
     background: var(--bg);
@@ -1031,6 +1071,19 @@
           <div class="tray" id="layout-tray" role="group" hidden></div>
         </div>
       </div>
+      <div class="row" data-keywords="toolbar position move place top left right bottom corner side vertical">
+        <span class="label" id="toolbar-position-label">Position
+          <div class="hint">Where the toolbar sits on the canvas. At the sides it stands on end, and in a corner it can lie along the edge or stand on end.</div>
+        </span>
+        <span class="position-name" id="toolbar-position-name" aria-hidden="true"></span>
+        <div class="spots" id="toolbar-position" role="radiogroup" aria-labelledby="toolbar-position-label"></div>
+      </div>
+      <label class="row" data-keywords="toolbar compact small slim smaller dense">
+        <span class="label">Compact toolbar
+          <div class="hint">Smaller tools, closer together</div>
+        </span>
+        <input type="checkbox" class="switch" id="toolbar-compact">
+      </label>
       <label class="row" data-keywords="pencil procreate draw tool">
         <span class="label">Lasso fill<span class="tag">Editable files</span>
           <div class="hint">Under Pencil: draw around an area to fill it, like Procreate</div>
@@ -1495,7 +1548,7 @@
     });
   }
   for (const el of document.querySelectorAll(".picker[data-options]")) picker(el);
-  const fields = ["restore", "system-title-bar", "previews", "split-view", "uniform-split", "sleep", "sleep-after", "limit", "max-hidden", "snapshots", "game-mode", "figma-notifications", "whats-new-after-updates", "discord", "discord-file", "discord-hide-files", "discord-tool", "discord-invites", "discord-join-requests", "rail-plugins", "rail-widgets", "actions-plugins-tab", "layer-previews", "frame-colors", "frame-palette", "frame-tint", "adjustments-clipboard", "adjustments-bar", "color-adjustments", "three-d", "hide-free-ai-actions", "local-remove-background", "use-background-model", "local-vectorize", "local-select-object", "local-heal", "local-upscale", "image-bar-icons", "copy-as-code", "lasso-fill", "effects-library", "classic-home", "new-home", "new-home-start", "new-home-tab-search", "ligma-mcp"];
+  const fields = ["restore", "system-title-bar", "previews", "split-view", "uniform-split", "sleep", "sleep-after", "limit", "max-hidden", "snapshots", "game-mode", "figma-notifications", "whats-new-after-updates", "discord", "discord-file", "discord-hide-files", "discord-tool", "discord-invites", "discord-join-requests", "rail-plugins", "rail-widgets", "actions-plugins-tab", "layer-previews", "frame-colors", "frame-palette", "frame-tint", "adjustments-clipboard", "adjustments-bar", "color-adjustments", "three-d", "hide-free-ai-actions", "local-remove-background", "use-background-model", "local-vectorize", "local-select-object", "local-heal", "local-upscale", "image-bar-icons", "copy-as-code", "lasso-fill", "toolbar-compact", "effects-library", "classic-home", "new-home", "new-home-start", "new-home-tab-search", "ligma-mcp"];
   // Where you are in the file, per product: switch and setting
   const whereFields = {
     "discord-page": "discordShowPage",
@@ -2251,6 +2304,8 @@
     $("image-bar-icons").checked = settings.imageBarIcons;
     $("copy-as-code").checked = settings.copyAsCode;
     $("lasso-fill").checked = settings.lassoFill;
+    $("toolbar-compact").checked = settings.toolbarCompact;
+    showPosition();
     $("effects-library").checked = settings.effectsLibrary;
     showLayout();
     $("classic-home").checked = settings.classicHome;
@@ -2359,6 +2414,7 @@
       imageBarIcons: $("image-bar-icons").checked,
       copyAsCode: $("copy-as-code").checked,
       lassoFill: $("lasso-fill").checked,
+      toolbarCompact: $("toolbar-compact").checked,
       effectsLibrary: $("effects-library").checked,
       classicHome: $("classic-home").checked,
       ligmaHome: $("new-home").checked,
@@ -3069,17 +3125,77 @@
     }
   };
   // Figma's size, or smaller to fit the stage
+  // Compact zooms out as toolbar.rs does
   const fitLayout = () => {
     const stage = $("layout-stage");
     if (!stage.clientWidth) return;
-    stage.style.setProperty("--u", "1");
+    const compact = !!settings?.toolbarCompact;
+    stage.classList.toggle("compact", compact);
+    const unit = compact ? 0.84 : 1;
+    stage.style.setProperty("--u", String(unit));
     const room = stage.clientWidth - 24;
-    stage.style.setProperty("--u", String(Math.min(1, room / $("layout-bar").offsetWidth)));
+    stage.style.setProperty("--u", String(Math.min(unit, (unit * room) / $("layout-bar").offsetWidth)));
   };
-  new ResizeObserver(() => {
-    fitLayout();
-    if (openSlot) renderTray();
-  }).observe($("layout-stage"));
+
+  // The toolbar's place on the canvas, as toolbar.rs takes it: one stop in
+  // the tab order, arrow keys moving to the nearest pill that way. Each is
+  // its value, name, the spot it takes on the 120 by 76 canvas and its pill
+  // there, as x, y, width and height, and the pill's corners, square where
+  // a corner's two pills meet
+  const SPOTS = [
+    ["top-left", "Top left", [0, 0, 40, 16], [4, 4, 32, 4], "2px 2px 2px 0"],
+    ["top", "Top", [40, 0, 40, 16], [44, 4, 32, 4]],
+    ["top-right", "Top right", [80, 0, 40, 16], [84, 4, 32, 4], "2px 2px 0 2px"],
+    ["left-top", "Top left, on end", [0, 16, 18, 14], [4, 8, 4, 20], "0 0 2px 2px"],
+    ["right-top", "Top right, on end", [102, 16, 18, 14], [112, 8, 4, 20], "0 0 2px 2px"],
+    ["left", "Left", [0, 30, 18, 16], [4, 31, 4, 14]],
+    ["right", "Right", [102, 30, 18, 16], [112, 31, 4, 14]],
+    ["left-bottom", "Bottom left, on end", [0, 46, 18, 14], [4, 48, 4, 20], "2px 2px 0 0"],
+    ["right-bottom", "Bottom right, on end", [102, 46, 18, 14], [112, 48, 4, 20], "2px 2px 0 0"],
+    ["bottom-left", "Bottom left", [0, 60, 40, 16], [4, 68, 32, 4], "0 2px 2px 2px"],
+    ["bottom", "Bottom", [40, 60, 40, 16], [44, 68, 32, 4]],
+    ["bottom-right", "Bottom right", [80, 60, 40, 16], [84, 68, 32, 4], "2px 0 2px 2px"],
+  ];
+  const spotOf = () => SPOTS.find(([spot]) => spot === settings.toolbarPosition) ?? SPOTS.find(([spot]) => spot === "bottom");
+  function showPosition() {
+    const picked = spotOf();
+    const focused = $("toolbar-position").contains(document.activeElement);
+    $("toolbar-position-name").textContent = picked[1];
+    $("toolbar-position").replaceChildren(...SPOTS.map((item) => {
+      const [spot, name, [x, y, w, h], [px, py, pw, ph], corners] = item;
+      const button = node("button", { type: "button", className: "spot", title: name, tabIndex: item === picked ? 0 : -1 });
+      button.dataset.spot = spot;
+      Object.assign(button.style, { left: `${x}px`, top: `${y}px`, width: `${w}px`, height: `${h}px` });
+      for (const [key, value] of Object.entries({ x: px - x, y: py - y, w: pw, h: ph })) button.style.setProperty(`--pill-${key}`, `${value}px`);
+      if (corners) button.style.setProperty("--pill-r", corners);
+      button.setAttribute("role", "radio");
+      button.setAttribute("aria-label", name);
+      button.setAttribute("aria-checked", String(item === picked));
+      button.addEventListener("click", () => spot !== settings.toolbarPosition && save(undefined, { toolbarPosition: spot }, button));
+      return button;
+    }));
+    if (focused) $("toolbar-position").querySelector('[tabindex="0"]').focus();
+  }
+  $("toolbar-position").addEventListener("keydown", (e) => {
+    const way = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+    if (!way) return;
+    e.preventDefault();
+    const from = spotOf();
+    const middle = ([, , , [x, y, w, h]]) => [x + w / 2, y + h / 2];
+    const [fx, fy] = middle(from);
+    // Ahead that way, the nearest, with straying to the side counting double
+    let best = null;
+    let bestScore = Infinity;
+    for (const item of SPOTS) {
+      const [x, y] = middle(item);
+      const ahead = (x - fx) * way[0] + (y - fy) * way[1];
+      if (item === from || ahead <= 1) continue;
+      const score = ahead + 2 * Math.abs((x - fx) * way[1] + (y - fy) * way[0]);
+      if (score < bestScore) [best, bestScore] = [item, score];
+    }
+    if (best) save(undefined, { toolbarPosition: best[0] }, e.target);
+  });
+
   function showLayout() {
     if (!$("layout-stage").classList.contains("dragging")) renderLayout();
   }
