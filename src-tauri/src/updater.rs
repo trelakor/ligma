@@ -54,8 +54,7 @@ static CHECKING: Mutex<()> = Mutex::new(());
 
 pub fn start(app: &AppHandle) {
     app.manage(Pending::default());
-    // Debug builds would replace themselves with the release build
-    if cfg!(debug_assertions) {
+    if updates_off().is_some() {
         return;
     }
     // After a failure, don't offer the same update again straight away
@@ -80,6 +79,20 @@ pub fn start(app: &AppHandle) {
         }
         std::thread::sleep(CHECK_EVERY);
     });
+}
+
+/// Why this build doesn't update itself, if it doesn't. A debug build would
+/// replace itself with the release build, and on Linux a build that isn't a
+/// package (`tauri build --no-bundle`, say) is taken for an AppImage, which
+/// the update would overwrite it with
+fn updates_off() -> Option<&'static str> {
+    if cfg!(debug_assertions) {
+        Some("Updates are off in debug builds")
+    } else if cfg!(target_os = "linux") && tauri::utils::platform::bundle_type().is_none() {
+        Some("Updates are off in builds that aren't installed from a package")
+    } else {
+        None
+    }
 }
 
 /// The version downloaded and waiting to be installed, for the tab bar's
@@ -129,8 +142,8 @@ pub fn offer_last_failure(app: &AppHandle) {
 pub fn check_now(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
-        if cfg!(debug_assertions) {
-            tell(&app, "Updates are off in debug builds".into());
+        if let Some(reason) = updates_off() {
+            tell(&app, reason.into());
             return;
         }
         match tauri::async_runtime::block_on(check(&app)) {
