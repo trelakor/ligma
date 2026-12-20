@@ -20,6 +20,9 @@ const SHIM: &str = include_str!("effect_host.js");
 /// enough for a first run that compiles its shaders
 const PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Shader modules, layouts and pipelines kept for effects to make again
+const MADE: usize = 128;
+
 /// Ligma's GPU objects for effects, by id
 enum Res {
     Buffer(wgpu::Buffer),
@@ -36,6 +39,20 @@ enum Res {
     Commands(wgpu::CommandBuffer),
 }
 
+impl Res {
+    /// The same object again, for those kept between runs
+    fn share(&self) -> Option<Res> {
+        Some(match self {
+            Res::Module(module) => Res::Module(module.clone()),
+            Res::Layout(layout) => Res::Layout(layout.clone()),
+            Res::PipelineLayout(layout) => Res::PipelineLayout(layout.clone()),
+            Res::Render(pipeline) => Res::Render(pipeline.clone()),
+            Res::Compute(pipeline) => Res::Compute(pipeline.clone()),
+            _ => return None,
+        })
+    }
+}
+
 struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -50,6 +67,11 @@ struct Gpu {
     logs: Vec<String>,
     /// Dev tools: time in each op this run
     ops: HashMap<String, (u32, std::time::Duration)>,
+    /// What objects were made from, for those that can be made once: an
+    /// effect makes its shaders and pipelines again each run, and turning
+    /// them into the GPU's code was much of its time
+    keys: HashMap<u32, u64>,
+    made: HashMap<u64, Res>,
 }
 
 type Fail = String;
@@ -73,6 +95,7 @@ impl Gpu {
         let gone: Vec<u32> = self.owners.iter().filter(|(_, owner)| owner.as_str() == node).map(|(&id, _)| id).collect();
         for id in gone {
             self.owners.remove(&id);
+            self.keys.remove(&id);
             match self.objects.remove(&id) {
                 Some(Res::Texture(texture)) => texture.destroy(),
                 Some(Res::Buffer(buffer)) => buffer.destroy(),
@@ -124,7 +147,7 @@ impl Gpu {
 
     fn call(&mut self, op: &str, args: Json, bytes: Option<&[u8]>) -> Result<Json, Fail> {
         let at = std::time::Instant::now();
-        let result = self.call_inner(op, args, bytes);
+        let result = self.made_once(op, args, bytes);
         if super::render::tracing() {
             if !self.ops.contains_key(op) {
                 self.ops.insert(op.to_string(), Default::default());
@@ -135,6 +158,63 @@ impl Gpu {
             }
         }
         result
+    }
+
+    /// `op`, made from what made the same object before if it can be
+    fn made_once(&mut self, op: &str, args: Json, bytes: Option<&[u8]>) -> Result<Json, Fail> {
+        let kind = match op {
+            "createShaderModule" => 0u8,
+            "createBindGroupLayout" => 1,
+            "createPipelineLayout" => 2,
+            "createRenderPipeline" => 3,
+            "createComputePipeline" => 4,
+            // Kept only so layouts and pipelines made with it can be
+            "getBindGroupLayout" => 5,
+            _ => return self.call_inner(op, args, bytes),
+        };
+        let Some(key) = self.key(kind, &args) else {
+            return self.call_inner(op, args, bytes);
+        };
+        if let Some(res) = self.made.get(&key).and_then(Res::share) {
+            let id = self.add(res);
+            self.keys.insert(id, key);
+            return Ok(id.into());
+        }
+        // Only what was made without an error, which would be lost made again
+        let errors = self.errors.lock().unwrap().len();
+        let made = self.call_inner(op, args, bytes)?;
+        if let (Some(id), true) = (made.as_u64().map(|id| id as u32), self.errors.lock().unwrap().len() == errors) {
+            self.keys.insert(id, key);
+            if kind != 5 {
+                if self.made.len() >= MADE {
+                    self.made.clear();
+                }
+                if let Some(res) = self.objects.get(&id).and_then(Res::share) {
+                    self.made.insert(key, res);
+                }
+            }
+        }
+        Ok(made)
+    }
+
+    /// What `args` make, with the objects in them by what made those, or
+    /// none if one of those can't be told
+    fn key(&self, kind: u8, args: &Json) -> Option<u64> {
+        fn plain(gpu: &Gpu, value: &Json) -> Option<Json> {
+            Some(match value {
+                Json::Object(map) => match map.get("$").and_then(Json::as_u64) {
+                    Some(id) => serde_json::json!({ "$": gpu.keys.get(&(id as u32))? }),
+                    None => Json::Object(map.iter().filter(|(name, _)| name.as_str() != "label").map(|(name, value)| Some((name.clone(), plain(gpu, value)?))).collect::<Option<_>>()?),
+                },
+                Json::Array(items) => Json::Array(items.iter().map(|item| plain(gpu, item)).collect::<Option<_>>()?),
+                other => other.clone(),
+            })
+        }
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::hash::DefaultHasher::new();
+        kind.hash(&mut hasher);
+        plain(self, args)?.to_string().hash(&mut hasher);
+        Some(hasher.finish())
     }
 
     fn call_inner(&mut self, op: &str, args: Json, bytes: Option<&[u8]>) -> Result<Json, Fail> {
@@ -351,6 +431,7 @@ impl Gpu {
             }
             "drop" => {
                 if let Some(id) = arg(0).get("$").and_then(Json::as_u64) {
+                    self.keys.remove(&(id as u32));
                     match self.objects.remove(&(id as u32)) {
                         Some(Res::Texture(texture)) => texture.destroy(),
                         Some(Res::Buffer(buffer)) => buffer.destroy(),
@@ -1027,7 +1108,7 @@ impl Host {
                 caught.push(error.to_string());
             }
         }));
-        let gpu = Rc::new(RefCell::new(Gpu { device, queue, objects: HashMap::new(), next: 0, owners: HashMap::new(), owner: None, errors, scopes: Vec::new(), logs: Vec::new(), ops: HashMap::new() }));
+        let gpu = Rc::new(RefCell::new(Gpu { device, queue, objects: HashMap::new(), next: 0, owners: HashMap::new(), owner: None, errors, scopes: Vec::new(), logs: Vec::new(), ops: HashMap::new(), keys: HashMap::new(), made: HashMap::new() }));
         let runtime = Runtime::new().map_err(|error| error.to_string())?;
         runtime.set_memory_limit(512 << 20);
         runtime.set_max_stack_size(4 << 20);
