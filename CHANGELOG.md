@@ -2,7 +2,7 @@
 
 Every release needs a section here, headed `## <version> - <date>`, before it's tagged. The release workflow puts that section in the GitHub release notes and fails without it.
 
-## 0.49.0 - 2026-12-19
+## 0.49.0 - 2026-12-20
 
 - Ligma adjustments, in Settings > Images > Adjustments, adds adjustments to image fills and strokes, in a section of their own under the sliders of Figma's image picker: Levels, Curves, Presence (Texture, Clarity, Dehaze), Sharpen, Vibrance, Hue/Saturation, Color Balance, Black & White, Photo Filter, Channel Mixer, Color Lookup, Selective Color, Vignette, Invert and Gradient Map. It's on until you switch it off.
 - A change shows on the canvas as you drag, and the file gets it once you let go, each change its own undo step. The image is made again on your GPU, and the original is kept as a hidden paint right below it, so the layer stays a plain image fill anyone can edit, with or without Ligma. GIFs and 3D layers are left alone.
@@ -11,6 +11,13 @@ Every release needs a section here, headed `## <version> - <date>`, before it's 
 - Color Lookup has 24 looks, and Load 3D LUT for a .cube, .3dl or .look file.
 - `Ctrl+C` (`Cmd+C` on macOS) copies the adjustments you've picked, Shift-click to pick more than one, and `Ctrl+V` pastes them onto every image selected. Copy and paste adjustments carries them too.
 - Everyone in the file with Ligma sees the adjustments left on an image and can carry on editing them, and undo puts them back as they were.
+- Double-click a 3D layer to open its panel, where Figma started editing the image. With the panel open, selecting another 3D layer moves it there, as does duplicating the layer (`Ctrl+D`, `Cmd+D` on macOS, or Alt-drag), and a copy made mid-change takes that change.
+- Undo no longer leaves a 3D layer's image hidden, which made the layer look empty.
+- Frame colors show in Figma's newer layers panel again, where nothing was colored. Tint's wash now sits under the guides.
+- With a custom interface font, cursor chat's bubble fits its text.
+- A tab's preview card no longer stays stuck on screen on Windows after hovering tabs quickly, and a tab with a preview card no longer also shows a tooltip.
+- On Linux, Figma opens on machines whose GPU can't run WebGL, such as virtual machines or broken drivers, with WebGL on the processor instead. It's slower there, and Ligma only does it where the GPU can't.
+- On Linux, a build that wasn't installed from a package no longer replaces itself with the AppImage when it updates. Check for Updates says updates are off in it.
 
 ## 0.48.0 - 2026-12-18
 
