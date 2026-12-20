@@ -3,7 +3,8 @@
 ## Requirements
 
 - [Rust](https://rustup.rs) (stable)
-- Node.js (only for the Tauri CLI)
+- Node.js, for the Tauri CLI and, on Linux, Electron, which `npm install` downloads
+- On Linux, D-Bus's and OpenSSL's development packages. On Fedora: `sudo dnf install dbus-devel openssl-devel`. On Ubuntu: `sudo apt install libdbus-1-dev libssl-dev pkg-config`
 
 ## Build and run
 
@@ -12,6 +13,8 @@ npm install
 npm run dev     # debug build, opens the app
 npm run build   # release bundle in src-tauri/target/release/bundle/
 ```
+
+On Linux, `npm run build -- --bundles appimage,deb,rpm,pacman` builds the Linux packages, as `tauri.conf.json` lists only the macOS and Windows ones, the same as the release workflow. The pacman bundle is a PKGBUILD and an archive of the files it packages: `makepkg` in `src-tauri/target/release/bundle/pacman` makes the `.pkg.tar.zst`, as the release workflow's `pacman` job does on Arch. Without the update signing key, add `--config '{"bundle":{"createUpdaterArtifacts":false}}'`. Ligma's windows on Linux are Electron's, the version `package.json` pins, which the build copies into Ligma's resources (`copy_electron` in `src-tauri/build.rs`). `LIGMA_ELECTRON_DIST` builds with another copy of the same version, and `TAURI_ELECTRON_PATH` runs Ligma with another Electron
 
 The macOS icon is `assets/Ligma.icon`, an Icon Composer document, so it follows macOS 26's dark, tinted and clear icon styles. Edit it in Icon Composer (Xcode 26 or later, in Xcode > Open Developer Tool). The Windows icon is `assets/icon-windows.png`. Regenerate the icons after editing either, on macOS with Xcode 26 or later:
 

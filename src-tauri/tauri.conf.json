@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Ligma",
-  "version": "0.46.0",
+  "version": "0.49.0",
   "identifier": "dev.ligma.client",
   "build": {
     "frontendDist": "../dist",
@@ -52,7 +52,8 @@
         "installerIcon": "icons/icon.ico"
       }
     },
-    "shortDescription": "Lightweight desktop app for Figma"
+    "shortDescription": "Lightweight desktop app for Figma",
+    "homepage": "https://www.useligma.com"
   },
   "plugins": {
     "updater": {

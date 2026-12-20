@@ -27,6 +27,8 @@ extern "system" {
     fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     fn ShowWindow(hwnd: isize, command: i32) -> i32;
     fn SetWindowLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
+    fn FindWindowExW(parent: isize, after: isize, class: *const u16, title: *const u16) -> isize;
+    fn GetWindowThreadProcessId(hwnd: isize, process: *mut u32) -> u32;
 }
 
 /// The owner, in `SetWindowLongPtrW`
@@ -40,6 +42,15 @@ const SWP_NOMOVE: u32 = 0x0002;
 const SWP_NOZORDER: u32 = 0x0004;
 const SWP_NOACTIVATE: u32 = 0x0010;
 const SWP_FRAMECHANGED: u32 = 0x0020;
+
+/// Whether `window` is the one in front taking input. Not its own focus,
+/// which moves to its webview once that takes the keys
+pub fn is_foreground(window: &WebviewWindow) -> bool {
+    let Ok(hwnd) = window.hwnd() else {
+        return false;
+    };
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() == hwnd }
+}
 
 /// Has Windows work out `window`'s frame again. A window made hidden keeps
 /// the default frame, title bar and all, until it's first shown, so a size
@@ -80,6 +91,41 @@ pub fn show_inactive(window: &WebviewWindow, shown: bool) {
     };
     unsafe {
         ShowWindow(hwnd.0 as isize, if shown { SW_SHOWNOACTIVATE } else { SW_HIDE });
+    }
+}
+
+/// Hides every window of Ligma's titled `title`, those Tauri no longer
+/// knows of too
+pub fn hide_titled(title: &str) {
+    let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
+    let id = std::process::id();
+    let mut after = 0;
+    loop {
+        let hwnd = unsafe { FindWindowExW(0, after, std::ptr::null(), title.as_ptr()) };
+        if hwnd == 0 {
+            return;
+        }
+        let mut process = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut process);
+            if process == id {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+        after = hwnd;
+    }
+}
+
+/// Shows and hides `window` at once, without Windows' fade, for one whose
+/// page animates itself
+pub fn no_transitions(window: &WebviewWindow) {
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    // DWMWA_TRANSITIONS_FORCEDISABLED
+    let disabled: i32 = 1;
+    unsafe {
+        DwmSetWindowAttribute(hwnd.0 as isize, 3, (&disabled as *const i32).cast(), 4);
     }
 }
 

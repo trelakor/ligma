@@ -33,6 +33,15 @@ jobs:
           - platform: windows-latest
             args: ""
             rust-targets: ""
+          # Not an older Ubuntu: the ONNX Runtime ort links in needs glibc
+          # 2.38 and GCC 13's libstdc++, which Ubuntu 22.04 doesn't have
+          - platform: ubuntu-24.04
+            args: --bundles appimage,deb,rpm
+            rust-targets: ""
+          # The same for 64-bit ARM, on GitHub's ARM runner
+          - platform: ubuntu-24.04-arm
+            args: --bundles appimage,deb,rpm
+            rust-targets: ""
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
@@ -41,6 +50,12 @@ jobs:
         with:
           node-version: lts/*
           cache: npm
+
+      # D-Bus and OpenSSL for Ligma, and patchelf for the AppImage
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdbus-1-dev libssl-dev patchelf
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -53,4 +68,5 @@ jobs:
 
       - run: npm ci
 
-      - run: npx tauri build --no-bundle ${{ matrix.args }}
+      # --bundles only picks what to bundle, which --no-bundle skips
+      - run: npx tauri build --no-bundle ${{ runner.os != 'Linux' && matrix.args || '' }}

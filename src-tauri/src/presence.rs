@@ -36,6 +36,7 @@ use crate::discord_ipc::Ipc;
 
 /// Application ID from the Discord Developer Portal. Empty: presence off
 const CLIENT_ID: &str = "1563151879788167309";
+
 const LOGO_URL: &str = "https://raw.githubusercontent.com/trelakor/ligma/main/assets/discord-logo.png";
 /// The other app icons (Settings > App Icon) as the large image instead of
 /// the logo, `<id>.png` here, rendered by `npm run discord-icons`
@@ -378,6 +379,10 @@ fn register_launch(_app: &AppHandle) {
             .create(format!(r"{key}\shell\open\command"))
             .and_then(|key| key.set_string("", format!("\"{exe}\"")));
     }
+    // A `discord-<id>://` handler, as Discord's RPC library registers on
+    // Linux (see desktop_entry.rs)
+    #[cfg(target_os = "linux")]
+    crate::desktop_entry::register_discord(CLIENT_ID);
     // Discord reads the command from its games folder, if it's installed
     #[cfg(target_os = "macos")]
     {

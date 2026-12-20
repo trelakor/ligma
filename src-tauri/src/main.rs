@@ -7,10 +7,15 @@ mod app_icon;
 mod appearance;
 mod auth;
 mod background;
+mod color_adjustments;
 mod copy_code;
+#[cfg(target_os = "linux")]
+mod desktop_entry;
 mod discord_ipc;
 mod downloads;
 mod effects;
+#[cfg(target_os = "linux")]
+mod electron;
 mod emoji_picker;
 #[cfg(windows)]
 mod figma_scheme;
@@ -21,7 +26,9 @@ mod game_mode;
 mod handoff;
 mod heal;
 mod home;
+mod interface_font;
 mod lasso;
+mod launcher;
 mod layers;
 mod loading_logo;
 mod mcp_bridge;
@@ -35,7 +42,7 @@ mod page_avatars;
 mod plugins;
 mod presence;
 mod preview;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod pressure;
 mod prompt;
 mod report;
@@ -43,6 +50,7 @@ mod settings;
 mod split;
 mod tab_menu;
 mod tabs;
+mod three_d;
 #[cfg(target_os = "macos")]
 mod titlebar;
 mod toolbar;
@@ -57,6 +65,8 @@ mod web_auth;
 mod whats_new;
 #[cfg(target_os = "macos")]
 mod wkwebview;
+#[cfg(target_os = "linux")]
+mod x11;
 
 use std::process::Child;
 use std::sync::Mutex;
@@ -80,9 +90,15 @@ fn font_agent_path() -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("FigmaAgent/figma_agent.exe"))
 }
 
+/// Figma has no font agent for Linux; figma-agent-linux, which stands in
+/// for it, installs here when it isn't run as a service
 #[cfg(not(any(target_os = "macos", windows)))]
 fn font_agent_path() -> Option<std::path::PathBuf> {
-    None
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| Some(std::path::PathBuf::from(std::env::var_os("HOME")?).join(".local/share")))?;
+    Some(data.join("figma-agent/figma-agent"))
 }
 
 /// Starts Figma's local font helper if it isn't already running. figma.com
@@ -116,7 +132,7 @@ fn start_font_agent() -> Option<Child> {
 /// settings window, when that has focus). Other platforms have no menu bar: on Windows it would
 /// show as a strip inside the window
 #[cfg(target_os = "macos")]
-fn build_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+fn build_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::DynRuntime>> {
     use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 
     let name = app.package_info().name.clone();
@@ -203,27 +219,44 @@ fn shut_down(app: &tauri::AppHandle) {
     }
     #[cfg(windows)]
     figma_scheme::restore();
+    #[cfg(target_os = "linux")]
+    desktop_entry::restore();
+}
+
+/// The engine Ligma's webviews run on: the system webview on macOS
+/// (WKWebView) and Windows (WebView2), and Chromium through Electron on
+/// Linux, which has no system Chromium webview to borrow (see electron.rs)
+#[cfg(target_os = "linux")]
+fn engine() -> tauri_runtime_electron::Electron {
+    electron::engine()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn engine() -> tauri_runtime_wry::Wry {
+    tauri_runtime_wry::Wry::default()
 }
 
 fn main() {
-    let builder = tauri::Builder::default();
+    let builder = tauri::Builder::default().runtime(engine());
     #[cfg(target_os = "macos")]
-    let builder = builder.menu(build_menu).on_web_content_process_terminate(tabs::on_process_terminated);
+    let builder = builder.menu(build_menu);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let builder = builder.on_web_content_process_terminate(|webview, _| tabs::on_process_terminated(webview));
 
     builder
         // First, so a second launch exits before anything else starts. It
-        // brings this window forward, and on Windows the `figma://` link
-        // that started it to `figma_scheme`
+        // brings this window forward, and on Windows and Linux the
+        // `figma://` link that started it to `auth`
         .plugin(tauri_plugin_single_instance::init(|app, _args, _| {
             if let Some(window) = tabs::focused_window(app) {
                 let _ = window.unminimize();
                 let _ = window.set_focus();
             }
             // Off the main thread: a link may open a tab
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             {
                 let app = app.clone();
-                std::thread::spawn(move || figma_scheme::on_args(&app, _args));
+                std::thread::spawn(move || auth::on_args(&app, _args));
             }
         }))
         // Ligma opens links from Rust. The plugin's own handler would catch
@@ -237,6 +270,10 @@ fn main() {
         .plugin(
             tauri_plugin_window_state::Builder::default()
                 .with_filter(|label| label == tabs::MAIN)
+                // Its title bar comes from settings (`systemTitleBar`)
+                .with_state_flags(
+                    tauri_plugin_window_state::StateFlags::all() - tauri_plugin_window_state::StateFlags::DECORATIONS,
+                )
                 .build(),
         )
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -269,13 +306,17 @@ fn main() {
             tabs::tab_menu,
             tabs::move_tab_to,
             tabs::tear_off_tab,
+            tabs::drag_tab_started,
+            tabs::drop_tab_on_bar,
+            tabs::drag_tab_ended,
             tabs::set_split_ratio,
             tabs::window_control,
             tabs::update_now,
             settings::get_settings,
             toolbar::get_toolbar_layout,
             settings::get_theme,
-            settings::set_settings,
+            interface_font::get_interface_fonts,
+            settings::update_settings,
             settings::get_version,
             settings::check_for_updates,
             settings::report_problem,
@@ -330,13 +371,17 @@ fn main() {
             let settings = settings::load(app.handle());
             appearance::init(app.handle(), &settings);
             app_icon::init(app.handle(), &settings);
+            #[cfg(target_os = "linux")]
+            desktop_entry::register(app.handle());
             layers::init(&settings);
             frame_colors::init(&settings);
             home::init(&settings);
             new_home::init(&settings);
             toolbar::init(app.handle(), &settings);
             adjustments::init(&settings);
+            color_adjustments::init(&settings);
             ai_actions::init(&settings);
+            three_d::init(&settings);
             copy_code::init(&settings);
             lasso::init(&settings);
             effects::init(&settings);
@@ -360,6 +405,7 @@ fn main() {
                     tabs::close_other_windows(&handle);
                     tab_menu::close(&handle);
                     preview::close(&handle);
+                    launcher::close(&handle);
                     emoji_picker::close(&handle);
                     split::close(&handle);
                     prompt::close_all(&handle);
@@ -374,10 +420,10 @@ fn main() {
             updater::offer_last_failure(app.handle());
             whats_new::offer(app.handle());
             // Started by a `figma://` link
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             {
                 let app = app.handle().clone();
-                std::thread::spawn(move || figma_scheme::on_args(&app, std::env::args().skip(1)));
+                std::thread::spawn(move || auth::on_args(&app, std::env::args().skip(1)));
             }
 
             let handle = app.handle().clone();
@@ -408,10 +454,21 @@ fn main() {
         })
         .build(tauri::generate_context!())
         .expect("error while building Ligma")
-        .run(|app, event| {
-            if let RunEvent::Exit = event {
+        .run(|app, event| match event {
+            RunEvent::Exit => {
                 shut_down(app);
                 updater::install_on_quit(app);
             }
+            // A link a second Ligma was started with, on Linux
+            #[cfg(target_os = "linux")]
+            RunEvent::Opened { urls } => {
+                if let Some(window) = tabs::focused_window(app) {
+                    let _ = window.unminimize();
+                    let _ = window.set_focus();
+                }
+                let app = app.clone();
+                std::thread::spawn(move || auth::on_args(&app, urls.into_iter().map(String::from)));
+            }
+            _ => {}
         });
 }

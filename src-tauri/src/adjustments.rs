@@ -1,9 +1,10 @@
 //! Image adjustments (Settings > Images): copies the seven
 //! sliders of an image fill or stroke (Exposure, Contrast, Saturation,
-//! Temperature, Tint, Highlights and Shadows) and pastes them onto the
-//! images of the selected layers, leaving the images themselves
-//! alone. Figma's Copy/Paste Properties brings the whole fill, image and
-//! all. Video fills have no sliders
+//! Temperature, Tint, Highlights and Shadows), and Ligma's own
+//! (color_adjustments.rs), and pastes them onto the images of the
+//! selected layers. Figma's sliders leave the images alone, Ligma's make
+//! them again from their originals. Figma's Copy/Paste Properties brings
+//! the whole fill, image and all. Video fills have no sliders
 //!
 //! With the image picker open, Cmd+Shift+C (Ctrl+Shift+C) copies its
 //! adjustments, unless a text field has focus: Figma's Copy as PNG does
@@ -119,7 +120,9 @@ const PAGE_JS: &str = r##"(() => {
         fills.findLast((paint) => adjustable(paint) && paint.visible !== false) ??
         fills.findLast(adjustable);
       if (!paint) continue;
-      keep({ filters: Object.fromEntries(FILTERS.map((key) => [key, paint.filters?.[key] ?? 0])), armed: true });
+      // With Ligma's own (color_adjustments.rs), while they're on
+      const ligma = window.__ligmaColor?.settingsOf(node, paint) ?? undefined;
+      keep({ filters: Object.fromEntries(FILTERS.map((key) => [key, paint.filters?.[key] ?? 0])), ligma, armed: true });
       notify(figma, "Adjustments copied");
       return true;
     }
@@ -129,12 +132,18 @@ const PAGE_JS: &str = r##"(() => {
   // Sets `filters` on one image of each selected layer, as one undo step:
   // the paint `at`, `{ list, index }`, whose picker is open or row is
   // highlighted or was clicked, or else, and in layers without it, the
-  // layer's topmost image fill shown
-  const adjust = (filters, done, at) => {
+  // layer's topmost image fill shown. With `ligma`, Ligma's own too, which
+  // makes the image again
+  const adjust = async (filters, done, at, ligma) => {
     const figma = api();
     if (!figma) return;
     let images = 0;
     let skipped = 0;
+    // Images whose filters changed but Ligma's own couldn't be made
+    let unmade = 0;
+    try {
+      figma.commitUndo();
+    } catch {}
     for (const node of figma.currentPage.selection) {
       let list = "fills";
       let index;
@@ -150,7 +159,9 @@ const PAGE_JS: &str = r##"(() => {
         images++;
       } catch {
         skipped++;
+        continue;
       }
+      if (ligma !== undefined) await window.__ligmaColor?.apply(node, list, index, ligma).catch(() => unmade++);
     }
     if (!images && !skipped) {
       notify(figma, "No images selected");
@@ -159,13 +170,13 @@ const PAGE_JS: &str = r##"(() => {
     try {
       figma.commitUndo();
     } catch {}
-    notify(figma, `${done} ${plural(images)}${skipped ? `, ${skipped} skipped` : ""}`);
+    notify(figma, `${done} ${plural(images)}${skipped ? `, ${skipped} skipped` : ""}${unmade ? `, ${unmade} without Ligma's adjustments` : ""}`);
   };
   const paste = (at) => {
-    const filters = copied()?.filters;
-    if (filters) adjust(filters, "Adjustments pasted to", at);
+    const value = copied();
+    if (value?.filters) adjust(value.filters, "Adjustments pasted to", at, value.ligma);
   };
-  const reset = (at) => adjust(Object.fromEntries(FILTERS.map((key) => [key, 0])), "Adjustments reset on", at);
+  const reset = (at) => adjust(Object.fromEntries(FILTERS.map((key) => [key, 0])), "Adjustments reset on", at, null);
 
   const visible = (node) => node.getClientRects().length > 0;
   // The nearest box around `start` that `holds`, short of the whole page
@@ -230,7 +241,7 @@ const PAGE_JS: &str = r##"(() => {
   };
 
   // Asks Ligma for the menu (see `on_signal`): through `window.open` on
-  // Windows, and on macOS as an iframe load, which WKWebView reports to
+  // Windows and Linux, and on macOS as an iframe load, which WKWebView reports to
   // `on_navigation`. Copy then reads the fill at `index`
   let menuPaint;
   const openMenu = (at) => {
@@ -342,8 +353,10 @@ const PAGE_JS: &str = r##"(() => {
   // top image fill. Only with the setting for them, `bar`. Not while
   // cropping, when the bar holds Crop's own controls in a group instead.
   // Crop is told by its icon
-  const BAR = '[data-secondary-toolbelt="true"] [class*="secondary_toolbelt--secondaryToolbeltContainer"]';
-  const CROP = 'path[d^="M8.5 5a.5.5 0 0 1 .5.5V15h6V9"]';
+  const BAR = '[data-secondary-toolbelt="true"] > div';
+  // By the shape of its frame, which Figma has drawn starting from
+  // different corners
+  const CROP = 'path[d*=".5.5V15h6V9"]';
   const BAR_ICONS = {
     copy: `<svg width="24" height="24" fill="none" viewBox="0 0 24 24"><rect ${STROKE} x="9.5" y="9.5" width="9" height="9" rx="1.5"/><path ${STROKE} d="M14.5 9.5V7A1.5 1.5 0 0 0 13 5.5H7A1.5 1.5 0 0 0 5.5 7v6A1.5 1.5 0 0 0 7 14.5h2.5"/></svg>`,
     paste: `<svg width="24" height="24" fill="none" viewBox="0 0 24 24"><path ${STROKE} d="M9.5 6.5H8A1.5 1.5 0 0 0 6.5 8v10A1.5 1.5 0 0 0 8 19.5h8a1.5 1.5 0 0 0 1.5-1.5V8A1.5 1.5 0 0 0 16 6.5h-1.5"/><rect ${STROKE} x="9.5" y="5" width="5" height="3" rx="1"/></svg>`,

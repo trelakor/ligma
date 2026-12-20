@@ -45,8 +45,10 @@ pub const PAGE_JS: &str = r##"(() => {
       const source = Function.prototype.toString.call(require.m[id]);
       try {
         if (!found.store && source.includes(SIGNS.store)) {
-          const store = require(id).globalReduxStore;
-          if (store?.getState && store.subscribe) watchStore((found.store = store));
+          // Whose export Figma no longer names. `window.store` has no
+          // `subscribe`, so it never matches
+          const store = Object.values(require(id)).find((value) => typeof value?.getState === "function" && typeof value.subscribe === "function");
+          if (store) watchStore((found.store = store));
         } else if (!found.follow && source.includes(SIGNS.follow) && source.includes(".observeUser(")) {
           const exports = require(id);
           found.follow = Object.keys(exports)
@@ -74,7 +76,7 @@ pub const PAGE_JS: &str = r##"(() => {
 
   const STYLE = `
     .ligma-page-people { display: flex; flex: none; align-items: center; gap: 4px; margin-left: auto; padding: 0 8px 0 4px; }
-    [class*="pageRowButton"]:has(.ligma-page-people) > [class*="renameableNode"] { min-width: 0; }
+    [data-page-row-id] button:has(.ligma-page-people) > div:first-child { min-width: 0; }
     .ligma-page-person { display: flex; flex: none; align-items: center; justify-content: center; box-sizing: border-box; width: 16px; height: 16px; overflow: hidden; border-radius: 50%; background: var(--ligma-person); box-shadow: 0 0 0 1px var(--ligma-person); color: #fff; font-size: 9px; font-weight: 600; line-height: 1; }
     .ligma-page-person[data-following] { box-shadow: 0 0 0 2px var(--ligma-person); }
     .ligma-page-person img { display: block; width: 100%; height: 100%; object-fit: cover; }
@@ -172,7 +174,8 @@ pub const PAGE_JS: &str = r##"(() => {
     watchRows(rows[0]);
     const pages = peopleByPage(multiplayer);
     for (const row of rows) {
-      const slot = row.querySelector('[class*="pageRowRight"]');
+      // The empty box on the right of the row's button, after its name
+      const slot = row.querySelector(":scope > div > button > div:last-child:not(:first-child)");
       let strip = row.querySelector(".ligma-page-people");
       const people = pages.get(row.dataset.pageRowId) ?? [];
       if (!slot || !people.length) {

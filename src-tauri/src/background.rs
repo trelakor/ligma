@@ -2,8 +2,8 @@
 //! image bar's Remove background in free projects, which Ligma puts in
 //! place of Figma's (see ai_actions.rs). On macOS 14 and later, Apple's
 //! Vision finds the image's subject, as Preview's Remove Background does.
-//! On Windows it's BiRefNet (MIT), an ONNX model run on the CPU with ONNX
-//! Runtime. Macs with Apple silicon can use BiRefNet instead of Vision. The
+//! On Windows and Linux it's BiRefNet (MIT), an ONNX model run on the CPU
+//! with ONNX Runtime. Macs with Apple silicon can use BiRefNet instead of Vision. The
 //! model is 224 MB, so it's downloaded when it's first needed (see
 //! models.rs)
 //!
@@ -24,8 +24,15 @@ pub fn available() -> bool {
     true
 }
 
+/// Linux can too, where ONNX Runtime runs (see build.rs)
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn available() -> bool {
+    cfg!(birefnet)
+}
+
 enum Failure {
     /// Nothing to keep was found
+    #[cfg_attr(not(any(birefnet, target_os = "macos")), allow(dead_code))]
     NoSubject,
     /// The model wasn't downloaded, or the page cancelled the job
     #[cfg_attr(not(birefnet), allow(dead_code))]
@@ -58,7 +65,7 @@ fn cut_out(app: &AppHandle, tab: u32, job: u64, bytes: &[u8]) -> Result<String, 
     return birefnet::remove(app, tab, job, bytes);
     #[cfg(not(birefnet))]
     {
-        let _ = (app, tab, job);
+        let _ = (app, tab, job, bytes);
         Err(Failure::Failed)
     }
 }

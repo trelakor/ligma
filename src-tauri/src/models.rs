@@ -347,7 +347,7 @@ mod download {
         fn downloads(&self) -> impl Iterator<Item = &'static Download> + '_ {
             #[cfg(target_os = "macos")]
             let runtime = Some(&RUNTIME);
-            #[cfg(windows)]
+            #[cfg(not(target_os = "macos"))]
             let runtime: Option<&'static Download> = None;
             runtime.into_iter().chain(self.files.iter().copied())
         }
@@ -477,8 +477,9 @@ mod download {
             let (doing, model) = (self.doing, self.model);
             // Upscale's model is on GitHub, the others on Hugging Face
             let host = if self.files.iter().all(|download| download.url.starts_with("https://github.com/")) { "GitHub" } else { "Hugging Face" };
-            let message = if cfg!(windows) {
-                format!("{doing} on this PC needs {model}, a {own} MB model that Ligma downloads once from {host}. You can remove it in Settings.")
+            let message = if !cfg!(target_os = "macos") {
+                let device = if cfg!(windows) { "this PC" } else { "this computer" };
+                format!("{doing} on {device} needs {model}, a {own} MB model that Ligma downloads once from {host}. You can remove it in Settings.")
             } else if runtime {
                 format!(
                     "{doing} with {model} needs the {own} MB model and ONNX Runtime to run it, {} MB in all, that Ligma downloads once from {}. You can remove them in Settings.",
@@ -617,9 +618,9 @@ mod download {
         result
     }
 
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     fn extract(_: &Path, _: &str, _: &Path) -> Result<(), String> {
-        Err("nothing to extract on Windows".to_owned())
+        Err("ONNX Runtime is linked in here, nothing to extract".to_owned())
     }
 
     /// ONNX Runtime, loaded from `folder` on macOS. Once loaded it stays,
@@ -631,7 +632,7 @@ mod download {
         }
         #[cfg(target_os = "macos")]
         let builder = ort::init_from(folder.join(RUNTIME.file)).map_err(|error| error.to_string())?;
-        #[cfg(windows)]
+        #[cfg(not(target_os = "macos"))]
         let builder = {
             let _ = folder;
             ort::init()

@@ -17,10 +17,16 @@
 (() => {
   const SIZE = [480, 267];
   const EASE = "cubic-bezier(0.45, 0, 0.2, 1)";
+  // The 3D demo's mug: frames as it turns, and pixels across each (`MUG`)
+  const MUG_TURN = 10;
+  const MUG_SWEEP = 8;
+  const MUG_SIDE = 228;
 
   // Demos per release, in the order of its notes
   const RELEASES = {
-    "0.47.0": ["toolbar-layout", "toolbar-figma"],
+    "0.50.0": ["toolbar-layout", "toolbar-figma"],
+    "0.49.0": ["adjust", "adjust-order", "adjust-paste"],
+    "0.47.0": ["3d-models"],
     "0.45.0": ["fx-library", "fx-repeater", "fx-disintegrate", "fx-bitcrush", "fx-dither", "fx-halftone", "fx-modulate", "fx-chromatic", "fx-fisheye", "fx-liquify", "fx-displace", "fx-motion", "fx-glow", "fx-shadow", "fx-reflection", "fx-rim", "fx-glitter", "fx-sticker", "fx-screen", "fx-shapeFill", "fx-warp", "fx-scatter", "fx-pattern", "fx-extrude", "fx-longShadow", "fx-outline", "fx-blend", "fx-roughen", "fx-pucker", "fx-round", "fx-envelope", "fx-polar", "fx-kaleidoscope", "fx-section"],
     "0.44.0": ["color-frames", "settings-search"],
     "0.43.0": ["heal", "upscale"],
@@ -82,6 +88,9 @@
     external: svg('<path d="M6.5 3.5h-3v9h9v-3M9 3.5h3.5V7M12.5 3.5 7.5 8.5"/>', 12),
     right: svg('<path d="m6 4 4 4-4 4"/>', 12),
     // The image bar
+    cube3d: svg('<path d="M8 2.5 13 5.3v5.4L8 13.5 3 10.7V5.3z"/><path d="M3 5.3 8 8l5-2.7M8 8v5.5"/>', 14),
+    eye3d: svg('<path d="M2 8s2.2-4 6-4 6 4 6 4-2.2 4-6 4-6-4-6-4z"/><circle cx="8" cy="8" r="1.8"/>', 14),
+    sun3d: svg('<circle cx="8" cy="8" r="2.5"/><path d="M8 2v1.5M8 12.5V14M2 8h1.5M12.5 8H14M3.8 3.8l1 1M11.2 11.2l1 1M3.8 12.2l1-1M11.2 4.8l1-1"/>', 14),
     crop: svg('<path d="M5 2.5V11h8.5M2.5 5H11v8.5"/>'),
     heal: svg('<rect x="2" y="5.5" width="12" height="5" rx="2.5" transform="rotate(-45 8 8)"/><path d="M6.6 6.6l2.8 2.8" stroke-width="2.6" stroke-linecap="butt"/>'),
     upscale: svg('<path d="M3 13V9M3 13h4M3 13l4-4M13 3v4M13 3H9M13 3 9 7"/>'),
@@ -207,6 +216,126 @@
   const LOGO_COLOR = '<svg viewBox="0 0 24 24" width="24" height="24"><path d="M9 3a3 3 0 0 1 3 3v3H9a3 3 0 0 1 0-6z" fill="#00cf66"/><path d="M12 9H9a3 3 0 0 0 0 6h3z" fill="#ff0026"/><path d="M12 15H9a3 3 0 0 0 0 6h3z" fill="#904bff"/><circle cx="15" cy="18" r="3" fill="#00baff"/></svg>';
 
   const DEMOS = {
+    "3d-models": {
+      title: "3D models",
+      steps: [
+        { caption: "Drop a GLB, glTF, OBJ, FBX or STL file", ms: 900, at: [86, 232] },
+        { caption: "Drop a GLB, glTF, OBJ, FBX or STL file", ms: 1200, at: [127, 141], move: 900 },
+        { caption: "It's placed as a layer, its panel open", ms: 1600 },
+        { caption: "Drag the preview to turn it", ms: 750, at: [326, 110], move: 700 },
+        { caption: "Drag the preview to turn it", ms: 1300, at: [392, 108], move: 1000 },
+        { caption: "Enhanced adds soft shadows and shade", ms: 700, at: [404, 198] },
+        { caption: "Enhanced adds soft shadows and shade", ms: 1500, click: true },
+        { caption: "Lights mode places each light", ms: 700, at: [290, 74] },
+        { caption: "Lights mode places each light", ms: 900, click: true },
+        { caption: "Drag a light round the model", ms: 600, at: [302, 98] },
+        { caption: "Drag a light round the model", ms: 1500, along: "M302 98 Q355 46 408 98", move: 1200 },
+        { caption: "Or set it all up with a preset", ms: 650, at: [420, 171] },
+        { caption: "Or set it all up with a preset", ms: 2200, click: true },
+      ],
+      html: `
+        <div class="win fxwin"></div>
+        <span class="fl m-name">Mug</span>
+        <div class="m-layer"><div class="mug"><canvas class="turn" data-model="turn" data-size="150x150"></canvas><canvas class="still enh" data-model="enhanced" data-size="150x150"></canvas><canvas class="sweep" data-model="sweep" data-size="150x150"></canvas><canvas class="still sun" data-model="sunset" data-size="150x150"></canvas></div><i class="sel"><b></b><b></b><b></b><b></b></i><span class="dims">400 × 400</span></div>
+        <span class="m-file">${ICON.file}mug.glb</span>
+        <div class="p3d">
+          <div class="p3-head"><b>3D</b><span>mug.glb</span>${ICON.close}</div>
+          <div class="p3-stage">
+            <div class="mug"><canvas class="turn" data-model="turn" data-size="92x92"></canvas><canvas class="still enh" data-model="enhanced" data-size="92x92"></canvas></div>
+            <span class="p3-modes"><span class="p3-m cube">${ICON.cube3d}</span><span class="p3-m lamp">${ICON.sun3d}</span></span>
+          </div>
+          <div class="p3-body obj">
+            <div class="p3-row"><span class="lab">Y Rotation</span><span class="track"><i class="fill"></i><i class="thumb"></i></span><span class="val"><em class="a">−100°</em><em class="b">−29°</em></span></div>
+            <div class="p3-row"><span class="lab">Renderer</span><span class="seg"><span class="std">Standard</span><span class="enh">Enhanced</span></span></div>
+          </div>
+          <div class="p3-body lights">
+            <div class="thumbs">
+              <span class="thumb"><canvas data-model="enhanced" data-size="34x34"></canvas>Default</span>
+              <span class="thumb"><canvas data-model="studio" data-size="34x34"></canvas>Studio</span>
+              <span class="thumb sunset"><canvas data-model="sunset" data-size="34x34"></canvas>Sunset</span>
+            </div>
+            <div class="l-head">Lights<span>${ICON.sun3d}${ICON.plus}</span></div>
+            <div class="l-row"><span class="kind">${ICON.sun3d}</span><i class="dot"></i>Sun 1<span class="eye">${ICON.eye3d}</span></div>
+          </div>
+        </div>
+        <svg class="l-ring" viewBox="0 0 480 267" width="480" height="267"><path d="M302 98 Q355 46 408 98"/></svg>
+        <span class="l-knob drag"></span>
+        <span class="l-knob set"></span>`,
+      css: `
+        .m-name { left: 52px; top: 48px; opacity: 0; transition: opacity 200ms; }
+        .m-layer { position: absolute; left: 52px; top: 66px; width: 150px; height: 150px; opacity: 0; transform: scale(.96); transition: opacity 250ms var(--demo-ease), transform 320ms var(--demo-ease); }
+        .at-2 .m-name, .at-2 .m-layer { opacity: 1; transform: none; }
+        .mug { position: absolute; inset: 0; overflow: hidden; }
+        .mug canvas { position: absolute; left: 0; top: 0; height: 100%; }
+        .mug .turn { width: ${MUG_TURN * 100}%; }
+        .at-4 .mug .turn { transform: translateX(-${((MUG_TURN - 1) * 100) / MUG_TURN}%); transition: transform 1000ms steps(${MUG_TURN}, jump-none); }
+        .mug .sweep { width: ${MUG_SWEEP * 100}%; opacity: 0; }
+        .at-9 .m-layer .sweep { opacity: 1; }
+        .at-10 .m-layer .sweep { transform: translateX(-${((MUG_SWEEP - 1) * 100) / MUG_SWEEP}%); transition: transform 1200ms steps(${MUG_SWEEP}, jump-none); }
+        .mug .still { width: 100%; opacity: 0; transition: opacity 500ms var(--demo-ease); }
+        .at-6 .mug .enh { opacity: 1; }
+        .at-12 .m-layer .sun { opacity: 1; }
+        .m-file { position: absolute; left: 80px; top: 238px; display: flex; align-items: center; gap: 4px; height: 22px; padding: 0 8px 0 4px; border-radius: 5px; background: var(--bg); box-shadow: var(--d-shadow), 0 0 0 .5px rgba(127, 127, 127, .3); transition: transform 900ms var(--demo-ease), opacity 160ms; }
+        .at-1 .m-file { transform: translate(41px, -91px); }
+        .at-2 .m-file { opacity: 0; }
+        .p3d { position: absolute; left: 246px; top: 18px; width: 218px; height: 232px; overflow: hidden; border-radius: 13px; background: var(--bg); box-shadow: var(--d-shadow), 0 0 0 .5px rgba(127, 127, 127, .3); opacity: 0; transform: translateY(6px); transition: opacity 200ms var(--demo-ease), transform 320ms var(--demo-ease); }
+        .at-2 .p3d { opacity: 1; transform: none; transition-delay: 150ms; }
+        .p3-head { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 8px 0 12px; border-bottom: 1px solid var(--border); }
+        .p3-head span { flex: 1; color: var(--text-secondary); }
+        .p3-head svg { color: var(--text-secondary); }
+        .p3-stage { position: relative; height: 88px; margin: 8px 8px 0; overflow: hidden; border-radius: 5px; background: repeating-conic-gradient(var(--bg-secondary) 0 25%, var(--bg) 0 50%) 0 0 / 12px 12px; }
+        .p3-stage .mug { left: 59px; top: 2px; right: auto; bottom: auto; width: 84px; height: 84px; transition: filter 250ms, transform 400ms var(--demo-ease); }
+        .at-8 .p3-stage .mug { filter: grayscale(1) opacity(.55); transform: scale(.72); }
+        .p3-modes { position: absolute; left: 4px; top: 4px; display: flex; gap: 2px; padding: 2px; border-radius: 7px; background: rgb(0 0 0 / .5); }
+        .p3-m { display: grid; place-items: center; width: 20px; height: 20px; border-radius: 5px; color: rgb(255 255 255 / .75); transition: background-color 120ms, color 120ms; }
+        .p3-m.cube { background: var(--brand); color: #fff; }
+        .at-8 .p3-m.cube { background: none; color: rgb(255 255 255 / .75); }
+        .at-8 .p3-m.lamp { background: var(--brand); color: #fff; }
+        .p3-body { position: absolute; left: 0; right: 0; top: 134px; padding: 4px 12px; transition: opacity 160ms; }
+        .p3-body.lights { top: 133px; padding-top: 0; opacity: 0; }
+        .at-8 .p3-body.obj { opacity: 0; }
+        .at-8 .p3-body.lights { opacity: 1; }
+        .p3-row { display: grid; grid-template-columns: 64px 1fr 34px; column-gap: 6px; align-items: center; height: 28px; }
+        .p3-row .lab { color: var(--text-secondary); white-space: nowrap; }
+        .p3-row .track { position: relative; height: 12px; background: linear-gradient(var(--border), var(--border)) 0 50% / 100% 2px no-repeat; }
+        .p3-row .fill { position: absolute; left: 0; top: 5px; width: 22%; height: 2px; background: var(--brand); }
+        .p3-row .thumb { position: absolute; top: 0; left: calc(22% - 6px); width: 12px; height: 12px; border-radius: 50%; background: #fff; box-shadow: 0 0 0 1px rgb(0 0 0 / .2), 0 1px 3px rgb(0 0 0 / .3); }
+        .at-4 .p3-row .fill { width: 42%; transition: width 1000ms var(--demo-ease); }
+        .at-4 .p3-row .thumb { left: calc(42% - 6px); transition: left 1000ms var(--demo-ease); }
+        .p3-row .val { text-align: right; font-variant-numeric: tabular-nums; }
+        .p3-row .val em { font-style: normal; }
+        .p3-row .val .b { display: none; }
+        .at-4 .p3-row .val .a { display: none; }
+        .at-4 .p3-row .val .b { display: inline; }
+        .p3-row .seg { grid-column: 2 / 4; display: flex; gap: 2px; justify-self: start; padding: 2px; border-radius: 5px; background: var(--bg-secondary); }
+        .p3-row .seg span { padding: 0 6px; border-radius: 4px; color: var(--text-secondary); line-height: 20px; }
+        .p3-row .seg .std { background: var(--bg); color: var(--text); box-shadow: 0 0 0 1px var(--border); }
+        .at-6 .p3-row .seg .std { background: none; color: var(--text-secondary); box-shadow: none; }
+        .at-6 .p3-row .seg .enh { background: var(--bg); color: var(--text); box-shadow: 0 0 0 1px var(--border); }
+        .thumbs { display: flex; gap: 2px; margin: 0 -4px; }
+        .thumbs .thumb { display: flex; flex: 1; flex-direction: column; align-items: center; gap: 1px; padding: 3px 0 0; border-radius: 5px; color: var(--text-secondary); line-height: 14px; }
+        .thumbs canvas { width: 34px; height: 34px; border-radius: 4px; background: repeating-conic-gradient(var(--bg-secondary) 0 25%, var(--bg) 0 50%) 0 0 / 8px 8px; }
+        .at-12 .thumbs .sunset { color: var(--text); }
+        .at-12 .thumbs .sunset canvas { box-shadow: 0 0 0 2px var(--brand); }
+        .l-head { display: flex; align-items: center; justify-content: space-between; height: 22px; margin-top: 2px; font-weight: 550; }
+        .l-head span { display: flex; gap: 6px; color: var(--text-secondary); }
+        .l-row { display: flex; align-items: center; gap: 6px; height: 22px; margin: 0 -6px; padding: 0 6px; border-radius: 5px; background: color-mix(in srgb, var(--brand) 18%, transparent); }
+        .l-row .kind { display: grid; color: var(--text-secondary); }
+        .l-row .dot { width: 9px; height: 9px; border-radius: 50%; background: #fff; box-shadow: inset 0 0 0 1px rgb(0 0 0 / .25); transition: background-color 300ms; }
+        .at-12 .l-row .dot { background: #ff9a52; }
+        .l-row .eye { display: grid; margin-left: auto; color: var(--text-secondary); }
+        .l-ring { position: absolute; left: 0; top: 0; opacity: 0; transition: opacity 200ms; }
+        .l-ring path { fill: none; stroke: rgb(255 255 255 / .35); stroke-dasharray: 3 3; }
+        .at-9 .l-ring { opacity: 1; }
+        .at-12 .l-ring { opacity: 0; }
+        .l-knob { position: absolute; left: 0; top: 0; width: 14px; height: 14px; margin: -7px 0 0 -7px; border: 2px solid #fff; border-radius: 50%; background: var(--brand); box-shadow: 0 0 0 1px rgb(0 0 0 / .35), 0 0 10px 2px rgb(255 220 120 / .55); opacity: 0; transition: opacity 200ms; }
+        .l-knob.drag { margin: 0; offset-path: path("M302 98 Q355 46 408 98"); offset-distance: 0%; offset-rotate: 0deg; }
+        .at-8 .l-knob.drag { opacity: 1; }
+        .at-10 .l-knob.drag { offset-distance: 100%; transition: opacity 200ms, offset-distance 1200ms linear; }
+        .at-12 .l-knob.drag { opacity: 0; }
+        .l-knob.set { transform: translate(282px, 128px); background: #ff9a52; }
+        .at-12 .l-knob.set { opacity: 1; }`,
+    },
     "color-frames": {
       title: "Color frames",
       pointer: false,
@@ -1157,6 +1286,191 @@
   // effect opens, 2 with its slider moved and 3 with a preset. Canvases
   // with `data-fx` are painted when their scene plays: `name:v`, or steps
   // joined by `>` for effects stacked in that order, on `data-src`
+
+  // ---------- 3D models: a mug, ray marched once a page ----------
+
+  // Ligma's own renderer runs in Figma's page, so the demo's model is drawn
+  // here by a small ray marcher, lit as Ligma lights it at each step:
+  // turning as Standard draws it, then with Enhanced's soft shadows and
+  // shade in the creases, then under the Studio and Sunset presets. Drawn a
+  // piece at a time, once a page, and copied into each scene that shows it
+  const MUG = (() => {
+    const length3 = (x, y, z) => Math.sqrt(x * x + y * y + z * z);
+    // The mug, glazed, with coffee in it: the distance to it and what's there
+    const field = (x, y, z) => {
+      const q = Math.hypot(x, z);
+      const bx = q - 0.42;
+      const by = Math.abs(y + 0.02) - 0.44;
+      const body = Math.min(Math.max(bx, by), 0) + Math.hypot(Math.max(bx, 0), Math.max(by, 0)) - 0.07;
+      const hx = q - 0.39;
+      const hy = Math.max(-0.36 - y, y - 1);
+      const hole = Math.min(Math.max(hx, hy), 0) + Math.hypot(Math.max(hx, 0), Math.max(hy, 0)) - 0.02;
+      let d = Math.max(body, -hole);
+      const ring = Math.hypot(Math.hypot(x - 0.5, y - 0.02) - 0.22, z) - 0.06;
+      d = Math.min(d, Math.max(ring, 0.44 - x));
+      const coffee = Math.max(Math.abs(y - 0.24) - 0.005, q - 0.395);
+      return coffee < d ? [coffee, 1] : [d, 0];
+    };
+    const LOOKS = [
+      { color: [0.1, 0.3, 0.78], power: 70, spec: 0.55 },
+      { color: [0.06, 0.025, 0.012], power: 160, spec: 0.8 },
+    ];
+    const norm = ([x, y, z]) => {
+      const l = Math.hypot(x, y, z) || 1;
+      return [x / l, y / l, z / l];
+    };
+    const LIGHTS = {
+      default: { lights: [[[-0.7, 0.55, 0.45], [1, 1, 1]]], sky: [0.38, 0.38, 0.38] },
+      studio: { lights: [[[-0.6, 0.45, 0.65], [1.05, 1, 0.95]], [[0.8, 0.15, 0.5], [0.3, 0.32, 0.36]], [[0.35, 0.55, -0.75], [1, 1, 1]]], sky: [0.2, 0.2, 0.22] },
+      sunset: { lights: [[[-0.95, 0.1, 0.3], [2, 0.95, 0.4]]], sky: [0.16, 0.2, 0.42] },
+    };
+    // `turn` about the upright, seen from a little above
+    const draw = (canvas, at, side, turn, lit, enhanced) => {
+      const context = canvas.getContext("2d");
+      const image = context.createImageData(side, side);
+      const data = image.data;
+      const tilt = 0.42;
+      const [ct, st, cy, sy] = [Math.cos(tilt), Math.sin(tilt), Math.cos(turn), Math.sin(turn)];
+      // From the camera's space into the mug's: undo the tilt, then the turn
+      const into = ([x, y, z]) => {
+        const [y1, z1] = [y * ct + z * st, -y * st + z * ct];
+        return [x * cy - z1 * sy, y1, x * sy + z1 * cy];
+      };
+      const { lights, sky } = typeof lit === "string" ? LIGHTS[lit] : lit;
+      const toLights = lights.map(([d, color]) => [into(norm(d)), color]);
+      const up = into([0, 1, 0]);
+      const eye = into([0, 0, 4.2]);
+      const at3 = (o, d, t) => [o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t];
+      const normal = (p) => {
+        const e = 0.0015;
+        const [x, y, z] = p;
+        return norm([field(x + e, y, z)[0] - field(x - e, y, z)[0], field(x, y + e, z)[0] - field(x, y - e, z)[0], field(x, y, z + e)[0] - field(x, y, z - e)[0]]);
+      };
+      const shadow = (o, d) => {
+        let lit = 1;
+        let t = 0.02;
+        for (let i = 0; i < 40 && t < 3; i++) {
+          const h = field(...at3(o, d, t))[0];
+          lit = Math.min(lit, (7 * h) / t);
+          if (lit < 0.002) return 0;
+          t += Math.min(Math.max(h, 0.01), 0.2);
+        }
+        return Math.max(0, Math.min(1, lit));
+      };
+      const occlusion = (p, n) => {
+        let covered = 0;
+        let weight = 1;
+        for (let i = 1; i <= 5; i++) {
+          const h = 0.02 + (0.14 * i) / 5;
+          covered += (h - field(...at3(p, n, h))[0]) * weight;
+          weight *= 0.8;
+        }
+        return Math.max(0, Math.min(1, 1 - 3.4 * covered));
+      };
+      const tone = (v) => {
+        const over = Math.max(v - 0.8, 0);
+        return Math.round(255 * Math.pow(Math.min(v, 0.8) + 0.2 * (1 - Math.exp(-over / 0.2)), 1 / 2.2));
+      };
+      const lens = Math.tan(0.24);
+      for (let py = 0; py < side; py++) {
+        for (let px = 0; px < side; px++) {
+          const u = ((px + 0.5) / side) * 2 - 1;
+          const v = 1 - ((py + 0.5) / side) * 2;
+          const d = into(norm([u * lens, (v - 0.04) * lens, -1]));
+          // Only rays that pass near the mug
+          const b = eye[0] * d[0] + eye[1] * d[1] + eye[2] * d[2];
+          const c = eye[0] ** 2 + eye[1] ** 2 + eye[2] ** 2 - 1.05;
+          if (b * b - c < 0) continue;
+          let t = -b - Math.sqrt(b * b - c);
+          let hit = -1;
+          for (let i = 0; i < 90; i++) {
+            const [h, which] = field(...at3(eye, d, t));
+            if (h < 0.0008) {
+              hit = which;
+              break;
+            }
+            t += h;
+            if (t > 6) break;
+          }
+          if (hit < 0) continue;
+          const p = at3(eye, d, t);
+          const n = normal(p);
+          const look = LOOKS[hit];
+          const view = [-d[0], -d[1], -d[2]];
+          const nv = Math.max(0, n[0] * view[0] + n[1] * view[1] + n[2] * view[2]);
+          const ao = enhanced ? occlusion(p, n) : 1;
+          const upness = n[0] * up[0] + n[1] * up[1] + n[2] * up[2];
+          const ambient = 0.45 + 0.55 * (upness * 0.5 + 0.5);
+          const out = [0, 0, 0];
+          for (let k = 0; k < 3; k++) out[k] = look.color[k] * sky[k] * ambient * ao;
+          for (const [l, color] of toLights) {
+            const nl = n[0] * l[0] + n[1] * l[1] + n[2] * l[2];
+            if (nl <= 0) continue;
+            const lit = enhanced ? shadow(at3(p, n, 0.004), l) : 1;
+            const h = norm([l[0] + view[0], l[1] + view[1], l[2] + view[2]]);
+            const spec = Math.pow(Math.max(0, n[0] * h[0] + n[1] * h[1] + n[2] * h[2]), look.power) * look.spec * (enhanced ? 0.4 + 0.6 * ao : 1);
+            for (let k = 0; k < 3; k++) out[k] += color[k] * lit * (look.color[k] * nl + spec);
+          }
+          // A faint sheen of the surroundings toward the edges
+          const sheen = Math.pow(1 - nv, 4) * 0.25 * ao;
+          const i = (py * side + px) * 4;
+          for (let k = 0; k < 3; k++) data[i + k] = tone(out[k] + sky[k] * sheen);
+          data[i + 3] = 255;
+        }
+      }
+      context.putImageData(image, at, 0);
+    };
+    const canvas = (frames) => Object.assign(document.createElement("canvas"), { width: MUG_SIDE * frames, height: MUG_SIDE });
+    const art = { turn: canvas(MUG_TURN), sweep: canvas(MUG_SWEEP), enhanced: canvas(1), studio: canvas(1), sunset: canvas(1) };
+    // The key light dragged over the top of the mug, from its left to its
+    // right, as the handle goes in Lights mode
+    const swept = (i) => {
+      const turn = -1 + (2 * i) / (MUG_SWEEP - 1);
+      return { lights: [[[Math.sin(turn) * 0.8, 0.62, 0.5], [1, 1, 1]]], sky: [0.38, 0.38, 0.38] };
+    };
+    const START = -1.75;
+    const END = -0.5;
+    const jobs = [
+      ...Array.from({ length: MUG_TURN }, (_, i) => () => draw(art.turn, i * MUG_SIDE, MUG_SIDE, START + ((END - START) * i) / (MUG_TURN - 1), "default", false)),
+      () => draw(art.enhanced, 0, MUG_SIDE, END, "default", true),
+      ...Array.from({ length: MUG_SWEEP }, (_, i) => () => draw(art.sweep, i * MUG_SIDE, MUG_SIDE, END, swept(i), true)),
+      () => draw(art.studio, 0, MUG_SIDE, END, "studio", true),
+      () => draw(art.sunset, 0, MUG_SIDE, END, "sunset", true),
+    ];
+    const waiting = new Set();
+    let started = false;
+    // Each square frame fitted inside its place in `target`, in the
+    // middle, so a wide thumbnail shows the mug as it is, not stretched
+    const copy = (target) => {
+      const source = art[target.dataset.model];
+      const frames = source.width / MUG_SIDE;
+      const context = target.getContext("2d");
+      const [w, h] = [target.width / frames, target.height];
+      const fit = Math.min(w, h);
+      context.clearRect(0, 0, target.width, target.height);
+      for (let i = 0; i < frames; i++) context.drawImage(source, i * MUG_SIDE, 0, MUG_SIDE, MUG_SIDE, i * w + (w - fit) / 2, (h - fit) / 2, fit, fit);
+    };
+    // A piece at a time, so the page carries on while it's drawn
+    const next = () => {
+      const job = jobs.shift();
+      if (!job) return;
+      job();
+      for (const target of waiting) target.isConnected ? copy(target) : waiting.delete(target);
+      setTimeout(next, 0);
+    };
+    return (target) => {
+      const frames = { turn: MUG_TURN, sweep: MUG_SWEEP }[target.dataset.model] ?? 1;
+      const [w, h] = target.dataset.size.split("x").map(Number);
+      const sharp = Math.min(2, Math.max(1, devicePixelRatio || 1));
+      Object.assign(target, { width: Math.round(w * sharp) * frames, height: Math.round(h * sharp) });
+      waiting.add(target);
+      copy(target);
+      if (!started) {
+        started = true;
+        setTimeout(next, 0);
+      }
+    };
+  })();
 
   const fxCanvas = (w, h) => Object.assign(document.createElement("canvas"), { width: w, height: h });
   const fxContext = (canvas) => canvas.getContext("2d", { willReadFrequently: true });
@@ -2538,6 +2852,260 @@
       .at-5 .e2 { transform: translateY(-28px); }`,
   };
 
+  // Ligma adjustments (color_adjustments.js): the section it adds under
+  // the sliders of Figma's image picker, at its real size and with its own
+  // icons, beside the image it changes. Each scene is larger, so the
+  // picker fits whole at 240 wide
+  const MOD = /Mac/.test(navigator.userAgent) ? "Cmd" : "Ctrl";
+  const ADJUST_STROKE = 'stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"';
+  const ADJUST_ICON = {
+    chevron: `<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M6.5 5L9.5 8L6.5 11" ${ADJUST_STROKE}/></svg>`,
+    plus: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M12 7.5V16.5M7.5 12H16.5" ${ADJUST_STROKE}/></svg>`,
+    minus: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M7.5 12H16.5" ${ADJUST_STROKE}/></svg>`,
+    eye: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M5.5 12C6.6 9.9 9 8.5 12 8.5C15 8.5 17.4 9.9 18.5 12C17.4 14.1 15 15.5 12 15.5C9 15.5 6.6 14.1 5.5 12Z" ${ADJUST_STROKE}/><circle cx="12" cy="12" r="1.75" ${ADJUST_STROKE}/></svg>`,
+    hidden: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M7.2 9.6C6.5 10.3 5.9 11.1 5.5 12C6.6 14.1 9 15.5 12 15.5C12.9 15.5 13.8 15.4 14.6 15.1M10 8.7C10.6 8.6 11.3 8.5 12 8.5C15 8.5 17.4 9.9 18.5 12C18.1 12.8 17.6 13.5 17 14.1M6.5 6.5L17.5 17.5" ${ADJUST_STROKE}/></svg>`,
+  };
+
+  // Each adjustment as the demos paint it, at `v` 1 or 2: a rough match of
+  // what the shader does, enough to see the change
+  const clamp255 = (x) => Math.max(0, Math.min(255, x));
+  Object.assign(FX, {
+    vibrance(src, v) {
+      const [vibrance, saturation] = [[0, 0], [0.6, 0], [0.6, 0.25]][v];
+      return recolor(src, (d, i) => {
+        const [r, g, b] = [d[i], d[i + 1], d[i + 2]];
+        const sat = (Math.max(r, g, b) - Math.min(r, g, b)) / 255;
+        const mean = (r + g + b) / 3;
+        const k = 1 + vibrance * (1 - sat) * 1.4 + saturation;
+        for (let j = 0; j < 3; j++) d[i + j] = clamp255(mean + (d[i + j] - mean) * k);
+      });
+    },
+    curves(src) {
+      return recolor(src, (d, i) => {
+        for (let j = 0; j < 3; j++) {
+          const x = d[i + j] / 255;
+          d[i + j] = clamp255((x + 0.6 * (x * x * (3 - 2 * x) - x)) * 255);
+        }
+      });
+    },
+    look(src) {
+      return recolor(src, (d, i) => {
+        const l = lum(d, i);
+        const shift = [l * 0.1 - (1 - l) * 0.08, l * 0.02 + (1 - l) * 0.04, -l * 0.1 + (1 - l) * 0.12];
+        for (let j = 0; j < 3; j++) {
+          const x = Math.max(0, Math.min(1, d[i + j] / 255 + shift[j]));
+          d[i + j] = clamp255((x + 0.3 * (x * x * (3 - 2 * x) - x)) * 255);
+        }
+      });
+    },
+  });
+
+  // Figma's own sliders, the last two of its seven, as the picker's
+  // scrolled to show Ligma's section under them
+  const figmaSliders = ["Highlights", "Shadows"].map((name) => `<div class="adj-fs"><span>${name}</span><span class="adj-ftk"><i></i></span></div>`).join("");
+  // A row of the list: its name, open or not, then its eye and remove
+  const adjustRow = (name, cls = "", open = false) =>
+    `<div class="adj-ai ${cls}"><span class="adj-an${open ? " open" : ""}">${ADJUST_ICON.chevron}<span>${name}</span></span><span class="adj-ab adj-eye o">${ADJUST_ICON.eye}</span><span class="adj-ab adj-eye c">${ADJUST_ICON.hidden}</span><span class="adj-ab">${ADJUST_ICON.minus}</span></div>`;
+  // A slider of an open adjustment, filled from its middle: where the
+  // knob is in percent and the value shown, before and after
+  const adjustSlider = (cls, name, [a, b], [ta, tb]) =>
+    `<div class="adj-ar ${cls}" style="--a:${a};--b:${b}"><span class="adj-al">${name}</span><span class="adj-at"><i class="adj-af"></i><i class="adj-am"></i><i class="adj-ak"></i></span><span class="adj-av"><em class="va">${ta}</em><em class="vb">${tb}</em></span></div>`;
+  const adjustPanel = (list) => `
+    <div class="adj-ap">
+      ${figmaSliders}
+      <div class="adj-as">
+        <div class="adj-ah"><b>Adjustments</b><span class="adj-tag">Ligma</span><span class="adj-ab adj-add">${ADJUST_ICON.plus}</span></div>
+        <div class="adj-list">${list}</div>
+        <p class="adj-note">Made by Ligma as a new image, with the original kept hidden below it</p>
+      </div>
+    </div>`;
+  // Its + menu, grouped as the app's, in a window too
+  // short for all of it, so it scrolls
+  const ADJUST_MENU = `<div class="adj-menu">${[["Levels"], ["Curves"], "-", ["Presence", "Texture, Clarity, Dehaze"], ["Sharpen"], "-", ["Vibrance"], ["Hue/Saturation"], ["Color Balance"]]
+    .map((entry) => (entry === "-" ? '<i class="adj-sep"></i>' : `<span class="adj-mi${entry[0] === "Vibrance" ? " adj-vib" : ""}"><span></span><span>${entry[0]}</span>${entry[1] ? `<span class="adj-hint">${entry[1]}</span>` : ""}</span>`))
+    .join("")}<i class="adj-bar"></i></div>`;
+  // Figma's message at the bottom of the canvas
+  const toast = (cls, text) => `<span class="adj-toast ${cls}">${text}</span>`;
+
+  const ADJUST_STYLE = `
+    .demo-scene .adj-win { left: 12px; top: 12px; width: 516px; height: 276px; background: var(--d-canvas); }
+    .demo-scene .adj-img { position: absolute; }
+    .demo-scene .adj-img canvas { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; transition: opacity 500ms var(--demo-ease); }
+    .demo-scene .adj-img canvas:first-child { opacity: 1; }
+    .demo-scene .adj-ap { position: absolute; left: 284px; top: 12px; width: 240px; height: 276px; overflow: hidden; border-radius: 13px; background: var(--bg); box-shadow: var(--d-shadow), 0 0 0 .5px rgba(127, 127, 127, .3); transition: opacity 200ms var(--demo-ease), transform 300ms var(--demo-ease); }
+    .demo-scene .adj-fs { display: grid; grid-template-columns: 87px 1fr; align-items: center; height: 32px; padding: 0 18px 0 16px; color: var(--text-secondary); }
+    .demo-scene .adj-ftk { position: relative; height: 16px; border-radius: 8px; background: var(--bg-secondary); box-shadow: inset 0 0 0 1px var(--border); }
+    .demo-scene .adj-ftk i, .demo-scene .adj-ak { position: absolute; top: 0; width: 16px; height: 16px; margin-left: -8px; border-radius: 8px; background: #fff; box-shadow: 0 0 0 1px rgb(0 0 0 / .2), 0 1px 3px rgb(0 0 0 / .3); }
+    .demo-scene .adj-ftk i { left: 50%; }
+    .demo-scene .adj-as { margin-top: 8px; border-top: 1px solid var(--border); }
+    .demo-scene .adj-ah { display: flex; align-items: center; gap: 4px; height: 40px; padding: 0 12px 0 16px; }
+    .demo-scene .adj-ah b { font-weight: 550; }
+    .demo-scene .adj-ah .adj-tag { margin-left: 4px; padding: 0 4px; border-radius: 4px; box-shadow: inset 0 0 0 1px var(--border); color: var(--text-secondary); }
+    .demo-scene .adj-ab { display: grid; flex: none; place-items: center; width: 24px; height: 24px; border-radius: 5px; color: var(--text-secondary); transition: background-color 120ms; }
+    .demo-scene .adj-ab.adj-add { margin-left: auto; color: var(--text); }
+    .demo-scene .adj-list { position: relative; }
+    .demo-scene .adj-ai { position: relative; display: flex; align-items: center; height: 32px; padding: 0 12px; border-radius: 5px; background: var(--bg); transition: transform 600ms var(--demo-ease), box-shadow 160ms, background-color 120ms; }
+    .demo-scene .adj-an { display: flex; flex: 1; align-items: center; gap: 2px; min-width: 0; }
+    .demo-scene .adj-an svg { color: var(--text-secondary); }
+    .demo-scene .adj-an.open svg { transform: rotate(90deg); }
+    .demo-scene .adj-eye.c { display: none; }
+    .demo-scene .adj-ae { padding: 0 16px 8px; }
+    .demo-scene .adj-ar { --p: var(--a); display: grid; grid-template-columns: 88px 1fr 36px; column-gap: 4px; align-items: center; height: 32px; }
+    .demo-scene .adj-al { color: var(--text-secondary); }
+    .demo-scene .adj-at { position: relative; height: 16px; border-radius: 8px; background: var(--bg-secondary); box-shadow: inset 0 0 0 1px var(--border); }
+    .demo-scene .adj-af { position: absolute; top: 0; bottom: 0; left: min(50%, calc(var(--p) * 1%)); width: calc(max(var(--p) - 50, 50 - var(--p)) * 1%); border-radius: 8px; background: var(--brand); }
+    .demo-scene .adj-am { position: absolute; top: 6px; left: 50%; width: 4px; height: 4px; margin-left: -2px; border-radius: 2px; background: var(--d-text3); }
+    .demo-scene .adj-ak { left: calc(var(--p) * 1%); }
+    .demo-scene .adj-af, .demo-scene .adj-ak { transition: left 300ms var(--demo-ease), width 300ms var(--demo-ease); }
+    .demo-scene .adj-av { height: 24px; padding: 0 4px; border-radius: 5px; color: var(--text-secondary); line-height: 24px; text-align: right; font-variant-numeric: tabular-nums; transition: box-shadow 120ms; }
+    .demo-scene .adj-av em { font-style: normal; }
+    .demo-scene .adj-av .vb { display: none; }
+    .demo-scene .adj-note { margin: 4px 0 0; padding: 0 16px 8px; color: var(--text-secondary); }
+    .demo-scene .adj-menu { position: absolute; left: 264px; top: 129px; width: 248px; height: 163px; overflow: hidden; padding: 8px; border-radius: 13px; background: #1e1e1e; color: #fff; box-shadow: var(--d-shadow); opacity: 0; transform: translateY(-4px); transition: opacity 120ms, transform 200ms var(--demo-ease); }
+    .demo-scene .adj-menu .adj-mi { display: grid; grid-template-columns: 16px auto 1fr; align-items: center; gap: 8px; height: 24px; padding: 0 8px; border-radius: 5px; white-space: nowrap; }
+    .demo-scene .adj-menu .adj-hint { color: rgba(255, 255, 255, .7); }
+    .demo-scene .adj-menu .adj-sep { display: block; height: 1px; margin: 8px -8px; background: rgba(255, 255, 255, .1); }
+    .demo-scene .adj-menu .adj-bar { position: absolute; right: 3px; top: 10px; width: 4px; height: 66px; border-radius: 2px; background: rgba(179, 179, 179, .5); }
+    .demo-scene .adj-toast { position: absolute; left: 270px; top: 252px; z-index: 2; height: 32px; padding: 0 12px; border-radius: 6px; background: #1e1e1e; color: #fff; line-height: 32px; white-space: nowrap; box-shadow: var(--d-shadow); opacity: 0; transform: translate(-50%, 6px); transition: opacity 160ms, transform 260ms var(--demo-ease); }
+    .demo-scene .adj-keys { position: absolute; left: 28px; top: 24px; display: flex; gap: 4px; opacity: 0; transition: opacity 160ms; }
+    .demo-scene .adj-keys kbd { margin: 0; height: 22px; padding: 0 7px; line-height: 22px; font-size: 12px; }`;
+
+  DEMOS.adjust = {
+    title: "Adjustments",
+    size: [540, 300],
+    steps: [
+      { caption: "Adjustments for images, under Figma's sliders", ms: 1600, at: [170, 230] },
+      { caption: "Add one from the + menu", ms: 750, at: [500, 105], move: 800 },
+      { caption: "Add one from the + menu", ms: 900, click: true },
+      { caption: "Add one from the + menu", ms: 650, at: [330, 279], move: 600 },
+      { caption: "Add one from the + menu", ms: 800, click: true },
+      { caption: "It shows on the canvas as you drag", ms: 650, at: [430, 173], move: 600 },
+      { caption: "It shows on the canvas as you drag", ms: 1700, at: [453, 173], move: 1000 },
+      { caption: "Or drag across its value", ms: 700, at: [494, 205], move: 600 },
+      { caption: "Or drag across its value", ms: 2000, at: [519, 205], move: 800 },
+    ],
+    html: `
+      <div class="win adj-win"></div>
+      <span class="fl" style="left:36px;top:96px">Photo</span>
+      <div class="adj-img" style="left:36px;top:114px;width:220px;height:124px">
+        <canvas data-size="220x124" data-src="photo" data-fx="vibrance:0"></canvas>
+        <canvas class="i1" data-size="220x124" data-src="photo" data-fx="vibrance:1"></canvas>
+        <canvas class="i2" data-size="220x124" data-src="photo" data-fx="vibrance:2"></canvas>
+        <i class="sel"><b></b><b></b><b></b><b></b></i>
+      </div>
+      ${adjustPanel(`<div class="adj-added">${adjustRow("Vibrance", "", true)}<div class="adj-ae">${adjustSlider("s1", "Vibrance", [50, 80], ["0", "60"])}${adjustSlider("s2", "Saturation", [50, 62], ["0", "25"])}</div></div>`)}
+      ${ADJUST_MENU}`,
+    css: `
+      .adj-added { display: none; }
+      .at-4 .adj-added { display: block; }
+      .at-1 .adj-add { background: var(--bg-secondary); }
+      .at-2 .adj-menu { opacity: 1; transform: none; }
+      .at-3 .adj-vib { background: var(--brand); }
+      .at-4 .adj-menu { opacity: 0; transition: none; }
+      .at-4 .adj-add { background: none; }
+      .at-6 .s1 { --p: var(--b); }
+      .at-6 .s1 :is(.adj-af, .adj-ak) { transition-duration: 1000ms; }
+      .at-6 .s1 .va, .at-8 .s2 .va { display: none; }
+      .at-6 .s1 .vb, .at-8 .s2 .vb { display: inline; color: var(--text); }
+      .at-6 .i1 { opacity: 1; transition-duration: 1000ms; }
+      .at-7 .s2 .adj-av { box-shadow: inset 0 0 0 1px var(--border); }
+      .at-8 .s2 { --p: var(--b); }
+      .at-8 .s2 :is(.adj-af, .adj-ak) { transition-duration: 800ms; }
+      .at-8 .i2 { opacity: 1; transition-duration: 800ms; }`,
+  };
+
+  // A photo with Vibrance, Curves and Color Lookup, made from the bottom
+  // of the list up: each canvas is one way the list can be
+  const stacked = (size, fx) => fx.map((chain, i) => `<canvas class="o${i}" data-size="${size}" data-src="photo" data-fx="${chain}"></canvas>`).join("");
+
+  DEMOS["adjust-order"] = {
+    title: "Adjustment order",
+    size: [540, 300],
+    steps: [
+      { caption: "The image is made from the bottom up", ms: 1700, at: [170, 230] },
+      { caption: "Hide one to see the image without it", ms: 750, at: [476, 141], move: 800 },
+      { caption: "Hide one to see the image without it", ms: 1600, click: true },
+      { caption: "Hide one to see the image without it", ms: 1000, click: true },
+      { caption: "Drag them to change the order", ms: 650, at: [336, 205], move: 600 },
+      { caption: "Drag them to change the order", ms: 1000, at: [336, 141], move: 800 },
+      { caption: "Drag them to change the order", ms: 2000 },
+    ],
+    html: `
+      <div class="win adj-win"></div>
+      <span class="fl" style="left:36px;top:96px">Photo</span>
+      <div class="adj-img" style="left:36px;top:114px;width:220px;height:124px">
+        ${stacked("220x124", ["vibrance:1>curves:1>look:1", "vibrance:1>curves:1", "curves:1>look:1>vibrance:1"])}
+        <i class="sel"><b></b><b></b><b></b><b></b></i>
+      </div>
+      ${adjustPanel(`${adjustRow("Color Lookup", "r0")}${adjustRow("Curves", "r1")}${adjustRow("Vibrance", "r2")}<i class="adj-drop"></i>`)}`,
+    css: `
+      .at-2 .o0 { opacity: 0; }
+      .at-2 .o1 { opacity: 1; }
+      .at-2 .r0 .adj-an span { color: var(--d-text3); }
+      .at-2 .r0 .adj-eye.o { display: none; }
+      .at-2 .r0 .adj-eye.c { display: grid; }
+      .at-3 .o0 { opacity: 1; }
+      .at-3 .o1 { opacity: 0; }
+      .at-3 .r0 .adj-an span { color: inherit; }
+      .at-3 .r0 .adj-eye.o { display: grid; }
+      .at-3 .r0 .adj-eye.c { display: none; }
+      .at-1 .r0 .adj-eye.o, .at-1 .r0 .adj-eye.c { background: var(--bg-secondary); color: var(--text); }
+      .at-4 .r0 .adj-eye.o { background: none; color: var(--text-secondary); }
+      .at-4 .r2 { background: var(--bg-secondary); }
+      .at-5 .r2 { z-index: 1; transform: translateY(-64px); background: var(--bg); box-shadow: var(--d-shadow); }
+      .at-5 :is(.r0, .r1) { transform: translateY(32px); }
+      .adj-drop { position: absolute; left: 16px; right: 16px; top: -1px; height: 2px; border-radius: 1px; background: var(--brand); opacity: 0; transition: opacity 120ms; }
+      .at-5 .adj-drop { opacity: 1; transition-delay: 500ms; }
+      .at-6 .adj-drop { opacity: 0; transition-delay: 0ms; }
+      .at-6 .r2 { box-shadow: none; transition: transform 600ms var(--demo-ease), box-shadow 160ms; }
+      .at-6 .o0 { opacity: 0; }
+      .at-6 .o2 { opacity: 1; }`,
+  };
+
+  DEMOS["adjust-paste"] = {
+    title: "Copy adjustments",
+    size: [540, 300],
+    steps: [
+      { caption: "Copy them onto other images", ms: 1500, at: [200, 200] },
+      { caption: "Shift-click rows to pick them", ms: 750, at: [344, 141], move: 800 },
+      { caption: "Shift-click rows to pick them", ms: 650, click: true },
+      { caption: "Shift-click rows to pick them", ms: 550, at: [330, 173], move: 450 },
+      { caption: "Shift-click rows to pick them", ms: 900, click: true },
+      { caption: `${MOD}+C copies them`, ms: 1600 },
+      { caption: "Select another image", ms: 750, at: [140, 214], move: 800 },
+      { caption: "Select another image", ms: 900, click: true },
+      { caption: `${MOD}+V pastes them`, ms: 2400 },
+    ],
+    html: `
+      <div class="win adj-win"></div>
+      <span class="fl" style="left:32px;top:52px">Photo</span>
+      <div class="adj-img adj-a" style="left:32px;top:70px;width:140px;height:79px">
+        ${stacked("140x79", ["vibrance:1>curves:1>look:1"])}
+        <i class="sel"><b></b><b></b><b></b><b></b></i>
+      </div>
+      <span class="fl" style="left:60px;top:150px">Photo 2</span>
+      <div class="adj-img adj-b" style="left:60px;top:168px;width:140px;height:79px">
+        ${stacked("140x79", ["vibrance:0", "curves:1>look:1"])}
+        <i class="sel"><b></b><b></b><b></b><b></b></i>
+      </div>
+      ${adjustPanel(`${adjustRow("Color Lookup", "r0")}${adjustRow("Curves", "r1")}${adjustRow("Vibrance", "r2")}`)}
+      <span class="adj-keys k1"><kbd>${MOD}</kbd><kbd>C</kbd></span>
+      <span class="adj-keys k2"><kbd>${MOD}</kbd><kbd>V</kbd></span>
+      ${toast("t1", "Copied 2 adjustments")}${toast("t2", "Adjustments pasted to 1 image")}`,
+    css: `
+      .adj-b .sel { opacity: 0; }
+      .at-2 .r0, .at-4 .r1 { background: color-mix(in srgb, var(--brand) 15%, var(--bg)); }
+      .at-5 .k1, .at-5 .t1 { opacity: 1; transform: translateX(-50%); }
+      .at-5 .k1 { transform: none; }
+      .at-6 .k1, .at-6 .t1 { opacity: 0; }
+      .at-7 .adj-ap { opacity: 0; transform: translateY(6px); }
+      .at-7 .adj-a .sel { opacity: 0; }
+      .at-7 .adj-b .sel { opacity: 1; }
+      .at-8 .k2 { opacity: 1; }
+      .at-8 .t2 { opacity: 1; transform: translateX(-50%); transition-delay: 300ms; }
+      .at-8 .adj-b .o1 { opacity: 1; transition-delay: 200ms; }`,
+  };
+
   // Shared by every scene and the carousel
   const STYLE = `
     .demos {
@@ -3054,7 +3622,7 @@
     const at = mode === "light" ? '[data-mode="light"]' : "";
     return `.demo-themes${at} .ted { ${themeVars("figma", mode)} } .demo-themes.at-2${at} .ted { ${themeVars("grove", mode)} } .demo-themes.at-4${at} .ted { ${themeVars("lagoon", mode)} }`;
   }).join("\n");
-  const CSS = STYLE + FX_STYLE + TOOLBAR_STYLE + sceneStyle + themeStyle;
+  const CSS = STYLE + FX_STYLE + TOOLBAR_STYLE + ADJUST_STYLE + sceneStyle + themeStyle;
   const style = document.createElement("style");
   style.textContent = CSS;
   document.head.append(style);
@@ -3285,6 +3853,8 @@
     }
     // Effects at work (`paintEffect`)
     for (const canvas of scene.querySelectorAll("canvas[data-fx]")) paintEffect(canvas);
+    // The 3D demo's mug (`MUG`)
+    for (const canvas of scene.querySelectorAll("canvas[data-model]")) MUG(canvas);
     // Settings' app icons (app-icons.js) and the themes' orbs (themes.js)
     for (const img of scene.querySelectorAll("img[data-icon]")) {
       img.alt = "";

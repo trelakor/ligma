@@ -68,12 +68,15 @@ fn in_dir(dir: PathBuf, file: &str) -> Option<PathBuf> {
 }
 
 /// Folders an app keeps its settings in: %APPDATA% on Windows, Application
-/// Support on macOS
+/// Support on macOS, ~/.config (`XDG_CONFIG_HOME`) on Linux
 fn app_data(name: &str) -> Option<PathBuf> {
     if cfg!(windows) {
         Some(PathBuf::from(std::env::var_os("APPDATA")?).join(name))
-    } else {
+    } else if cfg!(target_os = "macos") {
         Some(home()?.join("Library/Application Support").join(name))
+    } else {
+        let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|dir| dir.is_absolute());
+        Some(config.or_else(|| Some(home()?.join(".config")))?.join(name))
     }
 }
 

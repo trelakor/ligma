@@ -131,6 +131,9 @@ mod esrgan {
             Missing::Cancelled => "cancelled",
             Missing::Failed => "failed",
         })?;
+        // Any ONNX Runtime call before the runtime is loaded from the
+        // models folder makes ort look for it elsewhere, and panic
+        crate::models::environment(&folder).map_err(failed)?;
         let options = Arc::new(RunOptions::new().map_err(failed)?);
         let terminate = options.clone();
         crate::handoff::on_cancel(tab, job, move || {
@@ -160,11 +163,14 @@ mod esrgan {
 
     /// A session for the model at `model`, on the graphics card if `gpu`
     /// and there's one to use: DirectML on Windows, picking the fastest
-    /// card, and Core ML on Macs. Where it can't, ONNX Runtime runs it on
+    /// card, and Core ML on Macs. Where it can't, and on Linux, whose ONNX
+    /// Runtime build has no graphics card support, ONNX Runtime runs it on
     /// the CPU instead. With whether it's meant for the graphics card
     fn session(environment: &'static ort::environment::Environment, model: &Path, gpu: bool) -> Result<(Session, bool), String> {
         #[cfg(windows)]
         let gpu = gpu && directml();
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let gpu = false && gpu;
         let builder = Session::builder(environment).map_err(|error| error.to_string())?;
         let mut builder = if gpu {
             #[cfg(windows)]
@@ -174,6 +180,9 @@ mod esrgan {
                 .with_compute_units(ort::ep::coreml::ComputeUnits::All)
                 .with_model_format(ort::ep::coreml::ModelFormat::MLProgram)
                 .build()];
+            // Never used: `gpu` is false here
+            #[cfg(not(any(windows, target_os = "macos")))]
+            let providers: [ort::ep::ExecutionProviderDispatch; 0] = [];
             builder
                 // DirectML runs nodes one at a time, in buffers it lays out itself
                 .with_memory_pattern(false)

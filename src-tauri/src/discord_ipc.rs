@@ -33,13 +33,29 @@ fn open(i: u32) -> io::Result<Socket> {
         .open(format!(r"\\?\pipe\discord-ipc-{i}"))
 }
 
+/// Where Discord puts its socket: the runtime folder, or on Linux the
+/// Flatpak's or Snap's folder within it, or Vesktop's
 #[cfg(unix)]
 fn open(i: u32) -> io::Result<Socket> {
     let dir = ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"]
         .iter()
         .find_map(std::env::var_os)
         .unwrap_or_else(|| "/tmp".into());
-    Socket::connect(std::path::Path::new(&dir).join(format!("discord-ipc-{i}")))
+    let dir = std::path::Path::new(&dir);
+    let name = format!("discord-ipc-{i}");
+    let sandboxes: &[&str] = if cfg!(target_os = "linux") {
+        &["app/com.discordapp.Discord", "snap.discord", ".flatpak/dev.vencord.Vesktop/xdg-run", "app/dev.vencord.Vesktop"]
+    } else {
+        &[]
+    };
+    let mut result = Socket::connect(dir.join(&name));
+    for sandbox in sandboxes {
+        if result.is_ok() {
+            break;
+        }
+        result = Socket::connect(dir.join(sandbox).join(&name));
+    }
+    result
 }
 
 fn nonce() -> String {

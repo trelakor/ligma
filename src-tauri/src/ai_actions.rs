@@ -61,7 +61,7 @@ const PAGE_JS: &str = r##"(() => {
     if (stored?.rev > state.rev) state = stored;
   } catch {}
 
-  const BADGE = '[class*="paid_status_badge_base--badge"]';
+  const BADGE = '[data-onboarding-key="file_paid_status_badge_onboarding_key"]';
   const fileKey = () => /^\/(?:design|file|board|slides|proto)\/([^/]+)/.exec(location.pathname)?.[1];
   const free = () => {
     const file = window.INITIAL_OPTIONS?.editing_file;
@@ -170,6 +170,8 @@ const PAGE_JS: &str = r##"(() => {
     done: (job, result) => jobs.get(job)?.done(result),
     failed: (job, reason) => jobs.get(job)?.failed(reason),
   };
+  // For Color Lookup (color_adjustments.rs), to ask for Photoshop's tables
+  window.__ligmaHandOff = handOff;
 
   // Figma's canvas, the largest
   const mainCanvas = () =>
@@ -2533,7 +2535,7 @@ const PAGE_JS: &str = r##"(() => {
       run: (bar, crop) => upscaleImage(bar, crop),
     },
   ];
-  const OURS = ["[data-ligma-adjustments-bar]", ...BUTTONS.map(({ attribute }) => `[${attribute}]`)].join(", ");
+  const OURS = ["[data-ligma-adjustments-bar]", "[data-ligma-3d-bar]", ...BUTTONS.map(({ attribute }) => `[${attribute}]`)].join(", ");
   const placeButtons = (bar, crop) => {
     let last = [...bar.querySelectorAll("[data-ligma-adjustments-bar]")].pop() ?? crop;
     for (const { attribute, on, label, icon, run } of BUTTONS) {
@@ -2563,8 +2565,10 @@ const PAGE_JS: &str = r##"(() => {
 
   // The image bar's Crop, by its icon. Everything else in the bar but
   // Ligma's buttons is an AI action, its divider or the More menu
-  const BAR = '[data-secondary-toolbelt="true"] [class*="secondary_toolbelt--secondaryToolbeltContainer"]';
-  const CROP = 'path[d^="M8.5 5a.5.5 0 0 1 .5.5V15h6V9"]';
+  const BAR = '[data-secondary-toolbelt="true"] > div';
+  // By the shape of its frame, which Figma has drawn starting from
+  // different corners
+  const CROP = 'path[d*=".5.5V15h6V9"]';
   const HIDDEN = "data-ligma-ai-hidden";
   // Icons only in the image bar: each of its buttons with an icon shows
   // only that, with its name as its tooltip, as Figma's toolbar does.
@@ -2640,7 +2644,7 @@ const PAGE_JS: &str = r##"(() => {
     :is([${RECOLOR}], ${BARS}) > div {
       display: flex; align-items: center; gap: 4px; height: 40px; box-sizing: border-box; padding: 8px; border-radius: 13px;
       background: var(--color-bg-toolbar, var(--color-bg, #2c2c2c)); color: var(--color-text, #fff);
-      box-shadow: var(--elevation-200-canvas, 0 3px 8px rgb(0 0 0 / 0.35)); font: 500 11px/16px Inter, system-ui, sans-serif;
+      box-shadow: var(--elevation-200-canvas, 0 3px 8px rgb(0 0 0 / 0.35)); font: 500 11px/16px var(--ligma-font, Inter), system-ui, sans-serif;
     }
     [${RECOLOR}] .title { padding: 0 4px; white-space: nowrap; }
     ${BARS} .hint { padding: 0 8px 0 4px; color: var(--color-text-secondary, #b3b3b3); white-space: nowrap; }
@@ -2725,7 +2729,7 @@ const PAGE_JS: &str = r##"(() => {
     [${UPSCALE}="compare"] .frame.dragging .handle { transform: scale(1.1); }
     [${UPSCALE}="compare"] .label {
       position: absolute; top: 8px; padding: 2px 6px; border-radius: 4px; background: rgb(0 0 0 / 0.55); color: #fff;
-      font: 500 11px/16px Inter, system-ui, sans-serif; letter-spacing: 0.005em; white-space: nowrap; transition: opacity 120ms ease-out;
+      font: 500 11px/16px var(--ligma-font, Inter), system-ui, sans-serif; letter-spacing: 0.005em; white-space: nowrap; transition: opacity 120ms ease-out;
     }
     [${UPSCALE}="compare"] .label.before { left: 8px; }
     [${UPSCALE}="compare"] .label.after { right: 8px; }

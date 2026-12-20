@@ -353,7 +353,7 @@ const PAGE_JS: &str = r##"(() => {
   };
 
   // Asks Ligma for something (see `on_signal`): through `window.open` on
-  // Windows, and on macOS as an iframe load, which WKWebView reports to
+  // Windows and Linux, and on macOS as an iframe load, which WKWebView reports to
   // `on_navigation`
   const signal = (path) => {
     const url = `https://toolbar.ligma.invalid${path}`;
