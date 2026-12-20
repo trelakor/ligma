@@ -1487,6 +1487,15 @@ impl Tree {
     }
 
     /// Skia's copy of `path`, made once
+    /// Dev tools: the paths Skia has copies of, what those copies take,
+    /// and what the tree's own take
+    pub fn path_bytes(&self) -> (usize, usize, usize) {
+        let paths = self.paths.lock().unwrap();
+        let skia = paths.values().map(|(_, path)| path.approximate_bytes_used()).sum();
+        let own = paths.values().filter_map(|(path, _)| path.upgrade()).map(|path| path.points.capacity() * std::mem::size_of::<rt::Vector>() + path.verbs.capacity() * std::mem::size_of::<rt::Verb>()).sum();
+        (paths.len(), skia, own)
+    }
+
     pub fn skia_path(&self, path: &Arc<rt::Path>) -> Path {
         let key = Arc::as_ptr(path) as usize;
         if let Some((_, skia)) = self.paths.lock().unwrap().get(&key) {

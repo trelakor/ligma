@@ -68,6 +68,9 @@ static HEAP: AtomicUsize = AtomicUsize::new(0);
 static HEAP1: AtomicUsize = AtomicUsize::new(0);
 static DEVICE: AtomicUsize = AtomicUsize::new(0);
 static PIPELINE: AtomicUsize = AtomicUsize::new(0);
+static COMPUTE: AtomicUsize = AtomicUsize::new(0);
+static ALLOCATOR: AtomicUsize = AtomicUsize::new(0);
+static LIST: AtomicUsize = AtomicUsize::new(0);
 /// Pipelines made, and the ns that took
 pub static PIPELINES: AtomicUsize = AtomicUsize::new(0);
 pub static PIPELINES_NS: AtomicUsize = AtomicUsize::new(0);
@@ -79,6 +82,39 @@ unsafe extern "system" fn pipeline(this: *mut c_void, desc: *const c_void, riid:
     let result = real(this, desc, riid, out);
     PIPELINES.fetch_add(1, Ordering::Relaxed);
     PIPELINES_NS.fetch_add(started.elapsed().as_nanos() as usize, Ordering::Relaxed);
+    if result.is_ok() && !out.is_null() {
+        record(this, *out, 0, "pipeline");
+    }
+    result
+}
+
+unsafe extern "system" fn compute(this: *mut c_void, desc: *const c_void, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    type Real = unsafe extern "system" fn(*mut c_void, *const c_void, *const GUID, *mut *mut c_void) -> HRESULT;
+    let real: Real = std::mem::transmute(COMPUTE.load(Ordering::SeqCst));
+    let result = real(this, desc, riid, out);
+    if result.is_ok() && !out.is_null() {
+        record(this, *out, 0, "compute pipeline");
+    }
+    result
+}
+
+// Command allocators and lists hold the driver's memory for what's
+// recorded in them, as much as the most ever recorded, till they go
+unsafe extern "system" fn allocator(this: *mut c_void, kind: i32, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    let real: unsafe extern "system" fn(*mut c_void, i32, *const GUID, *mut *mut c_void) -> HRESULT = std::mem::transmute(ALLOCATOR.load(Ordering::SeqCst));
+    let result = real(this, kind, riid, out);
+    if result.is_ok() && !out.is_null() {
+        record(this, *out, 0, "command allocator");
+    }
+    result
+}
+
+unsafe extern "system" fn list(this: *mut c_void, mask: u32, kind: i32, allocator: *mut c_void, state: *mut c_void, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    let real: unsafe extern "system" fn(*mut c_void, u32, i32, *mut c_void, *mut c_void, *const GUID, *mut *mut c_void) -> HRESULT = std::mem::transmute(LIST.load(Ordering::SeqCst));
+    let result = real(this, mask, kind, allocator, state, riid, out);
+    if result.is_ok() && !out.is_null() {
+        record(this, *out, 0, "command list");
+    }
     result
 }
 
@@ -109,6 +145,9 @@ pub fn install(device: &ID3D12Device) {
         COMMITTED.store(patch(vtable, std::mem::offset_of!(ID3D12Device_Vtbl, CreateCommittedResource), committed as *const () as usize), Ordering::SeqCst);
         HEAP.store(patch(vtable, std::mem::offset_of!(ID3D12Device_Vtbl, CreateHeap), heap as *const () as usize), Ordering::SeqCst);
         PIPELINE.store(patch(vtable, std::mem::offset_of!(ID3D12Device_Vtbl, CreateGraphicsPipelineState), pipeline as *const () as usize), Ordering::SeqCst);
+        COMPUTE.store(patch(vtable, std::mem::offset_of!(ID3D12Device_Vtbl, CreateComputePipelineState), compute as *const () as usize), Ordering::SeqCst);
+        ALLOCATOR.store(patch(vtable, std::mem::offset_of!(ID3D12Device_Vtbl, CreateCommandAllocator), allocator as *const () as usize), Ordering::SeqCst);
+        LIST.store(patch(vtable, std::mem::offset_of!(ID3D12Device_Vtbl, CreateCommandList), list as *const () as usize), Ordering::SeqCst);
         if let Ok(device4) = device.cast::<ID3D12Device4>() {
             let vtable = device4.vtable() as *const _ as *const c_void;
             COMMITTED1.store(patch(vtable, std::mem::offset_of!(ID3D12Device4_Vtbl, CreateCommittedResource1), committed1 as *const () as usize), Ordering::SeqCst);

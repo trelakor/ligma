@@ -978,6 +978,23 @@ impl Paths {
         made
     }
 
+    /// Dev tools: the copies and what they take, and the same of the
+    /// simplified paths
+    pub fn bytes(&self) -> ((usize, usize), (usize, usize)) {
+        let el = std::mem::size_of::<kurbo::PathEl>();
+        let paths = self.0.lock().unwrap();
+        let copies = (paths.len(), paths.values().map(|(_, bez)| bez.elements().len() * el).sum());
+        drop(paths);
+        let mut simple = (0, 0);
+        for shard in SIMPLE.iter() {
+            for (_, made) in shard.lock().unwrap().values() {
+                simple.0 += 1;
+                simple.1 += made.as_ref().map_or(0, |made| made.0.elements().len() * el);
+            }
+        }
+        (copies, simple)
+    }
+
     /// Lets go of copies of paths the tree no longer has, and what was
     /// simplified of them, every few seconds
     pub fn prune(&self) {

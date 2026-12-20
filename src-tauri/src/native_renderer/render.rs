@@ -2366,7 +2366,16 @@ impl Painter {
             self.effects_waiting.len(),
             self.effects_running.len(),
             self.vello.as_ref().map_or_else(|| "no vello".to_string(), |vello| vello.holds()),
-        ) + &self.image_holds()
+        ) + &self.path_holds()
+            + &self.image_holds()
+    }
+
+    /// Dev tools: the copies of the scene's paths, for the trace
+    fn path_holds(&self) -> String {
+        let mb = |bytes: usize| bytes as f64 / (1024.0 * 1024.0);
+        let (skia, skia_bytes, own) = self.tree.as_ref().map_or((0, 0, 0), |tree| tree.path_bytes());
+        let ((vello, vello_bytes), (simple, simple_bytes)) = self.vello_paths.bytes();
+        format!(" | paths tree {:.0}MB skia={skia} {:.0}MB vello={vello} {:.0}MB simplified={simple} {:.0}MB", mb(own), mb(skia_bytes), mb(vello_bytes), mb(simple_bytes))
     }
 
     /// Dev tools: what images take, by kind and by size, and the biggest,
