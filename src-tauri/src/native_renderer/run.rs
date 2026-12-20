@@ -2082,6 +2082,7 @@ fn fetch_image(ctx: &Ctx, webview: &Webview, key: &str, width: f64) -> Result<Im
 
 /// Image `bytes` as it's drawn at about `width` pixels wide, changed by
 /// `adjust`, and whether that's as big as it's ever kept
+#[cfg(test)]
 pub(super) fn ready(bytes: &[u8], width: f64, adjust: Option<Adjust>) -> Result<(Img, bool), String> {
     ready_keeping(bytes, width, adjust, None)
 }
