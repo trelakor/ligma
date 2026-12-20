@@ -2852,11 +2852,13 @@
     if (pencil >= 0) tools.splice(pencil + 1, 0, LASSO);
     return tools;
   };
-  const layoutOf = () => settings.toolbarLayouts?.[editMode] ?? {};
+  const layoutOf = (mode = editMode) => settings.toolbarLayouts?.[mode] ?? {};
   const hiddenTools = () => layoutOf().hidden ?? [];
-  const saveLayout = (change) => {
-    const layout = { order: layoutOf().order ?? [], hidden: hiddenTools(), ...change };
-    save(undefined, { toolbarLayouts: { ...settings.toolbarLayouts, [editMode]: layout } });
+  // A drag passes its own mode, which a click on the switch can change
+  // while the dropped tool settles
+  const saveLayout = (change, mode = editMode) => {
+    const layout = { order: layoutOf(mode).order ?? [], hidden: layoutOf(mode).hidden ?? [], ...change };
+    save(undefined, { toolbarLayouts: { ...settings.toolbarLayouts, [mode]: layout } });
   };
   const isOff = (tool) => (tool.key === LASSO.key ? !settings.lassoFill || hiddenTools().includes("toolPencil") : hiddenTools().includes(tool.key));
   // Figma's keys, for the slot's eye: the lasso goes with Pencil
@@ -3037,6 +3039,7 @@
     bar.replaceChildren();
     const list = slots();
     if (!list.some((slot) => slot.id === openSlot)) openSlot = null;
+    const mode = editMode;
     const tools = node("div", { className: "tools" });
     tools.setAttribute("role", "list");
     tools.setAttribute("aria-label", "Tools");
@@ -3082,7 +3085,7 @@
       }
       el.append(eyeButton(name, off, () => setHidden(keysOf(slot), !off)));
       tools.append(el);
-      draggable(tools, el, (ids) => saveLayout({ order: ids }));
+      draggable(tools, el, (ids) => saveLayout({ order: ids }, mode));
     }
     if (!list.length) tools.append(node("span", { className: "empty", textContent: "Open a design file to see this toolbar here" }));
     const area = node("div", { className: "switch-area" });
@@ -3136,6 +3139,9 @@
     const room = stage.clientWidth - 24;
     stage.style.setProperty("--u", String(Math.min(unit, (unit * room) / $("layout-bar").offsetWidth)));
   };
+  // Again whenever the stage resizes, as when Editor shows after Settings
+  // opened on another page
+  new ResizeObserver(() => fitLayout()).observe($("layout-stage"));
 
   // The toolbar's place on the canvas, as toolbar.rs takes it: one stop in
   // the tab order, arrow keys moving to the nearest pill that way. Each is

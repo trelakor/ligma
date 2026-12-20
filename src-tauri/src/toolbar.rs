@@ -556,7 +556,7 @@ const PAGE_JS: &str = r##"(() => {
       .map((key) => `[class*="drawing_tools--toolWrapper"]:has([data-tooltip="${CSS.escape(key)}"]), :has(> [data-tooltip="${CSS.escape(key)}"])`);
     style.textContent = [
       hidden ? `:is(${hidden}), [class*="mode_toggle_switch_divider--hideIfLast"]:has(+ :is(${hidden})) { display: none !important; }` : "",
-      `[${SINGLE_ATTRIBUTE}] ~ * [data-testid$="-chevron"] { display: none !important; }`,
+      `[${SINGLE_ATTRIBUTE}] + * [data-testid$="-chevron"] { display: none !important; }`,
       drawn.length ? `:is(${drawn.join(", ")}) { display: none !important; }` : "",
       PLACE_CSS,
     ].join("\n");
@@ -578,13 +578,15 @@ const PAGE_JS: &str = r##"(() => {
     const key = node && Object.keys(node).find((name) => name.startsWith("__reactFiber$"));
     return key ? node[key] : null;
   };
-  // The outermost of the first run of components whose props `has`
+  // The outermost of the first run of components whose props `has`. The
+  // row's mode (`Mode`) sits between Figma's row and Ligma's, whose props
+  // keep the slots left out
   const outermost = (fiber, has) => {
     let found = null;
     for (; fiber; fiber = fiber.return) {
       const props = fiber.memoizedProps;
       if (props && typeof props === "object" && has(props)) found = props;
-      else if (found) break;
+      else if (found && !(Mode && (fiber.type === Mode || fiber.type === Mode.Provider))) break;
     }
     return found;
   };
