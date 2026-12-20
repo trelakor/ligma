@@ -204,7 +204,9 @@ impl Staging {
             Some((index, _)) => self.free.swap_remove(index),
             None => device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("ligma.staging"),
-                size: len.next_power_of_two(),
+                // As the pool sizes buffers: a power of two left up to half
+                // of one as big as the whole view's scene unused
+                size: ResourcePool::size_class(len, SIZE_CLASS_BITS),
                 usage: BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC,
                 mapped_at_creation: true,
             }),
