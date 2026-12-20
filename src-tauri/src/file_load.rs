@@ -60,8 +60,12 @@ pub const PAGE_JS: &str = r##"(() => {
   };
 
   const COPIED = ["type", "crossorigin", "integrity", "referrerpolicy", "media", "nomodule"];
-  const retry = (failed, script, url, attempt) => {
-    if (attempt >= RETRY_AFTER.length) return reload();
+  // `place` is the failed stylesheet tag the next one takes the place of
+  const retry = (failed, script, url, attempt, place = failed) => {
+    if (attempt >= RETRY_AFTER.length) {
+      if (place !== failed) place.remove();
+      return reload();
+    }
     setTimeout(() => {
       const again = document.createElement(script ? "script" : "link");
       for (const name of COPIED) {
@@ -74,16 +78,23 @@ pub const PAGE_JS: &str = r##"(() => {
         again.rel = "stylesheet";
         again.href = url;
       }
-      again.onload = () => failed.dispatchEvent(new Event("load"));
-      again.onerror = () => {
-        again.remove();
-        retry(failed, script, url, attempt + 1);
-      };
+      // Listeners rather than `onload`/`onerror`, which the bundler sets on
+      // a tag it finds for its chunk, and which would end the retries
+      handled.add(again);
+      again.addEventListener("load", () => failed.dispatchEvent(new Event("load")), { once: true });
+      again.addEventListener(
+        "error",
+        () => {
+          if (script) again.remove();
+          retry(failed, script, url, attempt + 1, again);
+        },
+        { once: true },
+      );
       // A stylesheet keeps its place among the others, which decides which
       // of their rules win
-      if (!script && failed.isConnected) {
-        failed.before(again);
-        failed.remove();
+      if (!script && place.isConnected) {
+        place.before(again);
+        place.remove();
       } else document.head.append(again);
     }, RETRY_AFTER[attempt]);
   };
