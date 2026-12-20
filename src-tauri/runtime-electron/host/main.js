@@ -36,12 +36,14 @@ app.requestSingleInstanceLock()
 // it can do, and its feature status reads disabled until then
 const webgl = config.webglFallback
   ? new Promise(resolve => {
-      app.once('gpu-info-update', () => {
-        const status = app.getGPUFeatureStatus().webgl
+      const check = () => {
+        const status = app.getGPUFeatureStatus().webgl ?? ''
         resolve(status.startsWith('enabled') || status === 'unavailable_software')
-      })
-      // A GPU process that doesn't say keeps the app waiting no longer
-      setTimeout(() => resolve(true), 3000)
+      }
+      app.once('gpu-info-update', check)
+      // A GPU process that doesn't say keeps the app waiting no longer, and what Chromium knows
+      // by then decides. The fallback still tries the GPU first, so a slow one still draws
+      setTimeout(check, 3000)
     })
   : Promise.resolve(true)
 
