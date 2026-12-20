@@ -3,8 +3,8 @@
 //! version, the system, the problem and the log's last lines, for the user
 //! to read and edit before submitting. A report too long for a link is
 //! also put on the clipboard to paste. Nothing is sent otherwise, and the
-//! log keeps no Figma file names or links. A panic is remembered, so the
-//! next launch offers to report it
+//! log keeps no Figma file names or links. A panic or crash is remembered,
+//! so the next launch offers to report it
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -44,7 +44,8 @@ pub fn log_plugin<R: Runtime>() -> TauriPlugin<R> {
     builder.build()
 }
 
-/// Logs panics, and remembers the last one to offer a report next launch
+/// Logs panics and crashes, and remembers the last to offer a report next
+/// launch
 pub fn catch_panics(app: &AppHandle) {
     if let Ok(dir) = app.path().app_config_dir() {
         let _ = CRASH_PATH.set(dir.join(CRASH_FILE));
@@ -52,13 +53,103 @@ pub fn catch_panics(app: &AppHandle) {
     let default = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         log::error!("{info}");
-        if let Some(path) = CRASH_PATH.get() {
-            let _ = path.parent().map(std::fs::create_dir_all);
-            let _ = std::fs::write(path, info.to_string());
-        }
+        remember(&info.to_string());
         default(info);
     }));
+    #[cfg(windows)]
+    crashes::catch();
     log::info!("Ligma {} on {}", app.package_info().version, system());
+}
+
+fn remember(problem: &str) {
+    if let Some(path) = CRASH_PATH.get() {
+        let _ = path.parent().map(std::fs::create_dir_all);
+        let _ = std::fs::write(path, problem);
+    }
+}
+
+/// Crashes outside Rust, as one in a graphics driver, which otherwise end
+/// the app with nothing in the log
+#[cfg(windows)]
+mod crashes {
+    use std::ffi::c_void;
+    use std::sync::OnceLock;
+
+    #[repr(C)]
+    struct Record {
+        code: u32,
+        _flags: u32,
+        _inner: *const Record,
+        address: *const c_void,
+        parameters: u32,
+        information: [usize; 15],
+    }
+
+    #[repr(C)]
+    struct Pointers {
+        record: *const Record,
+        _context: *const c_void,
+    }
+
+    /// Takes the exception's `Pointers`
+    type Filter = unsafe extern "system" fn(*const c_void) -> i32;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetUnhandledExceptionFilter(filter: Option<Filter>) -> Option<Filter>;
+        fn GetModuleHandleExW(flags: u32, address: *const u16, module: *mut *mut u8) -> i32;
+        fn GetModuleFileNameW(module: *mut u8, name: *mut u16, size: u32) -> u32;
+    }
+
+    const FROM_ADDRESS: u32 = 0x4;
+    const UNCHANGED_REFCOUNT: u32 = 0x2;
+    const ACCESS_VIOLATION: u32 = 0xc000_0005;
+
+    /// One set before, as a library's, still called after
+    static BEFORE: OnceLock<Option<Filter>> = OnceLock::new();
+
+    pub fn catch() {
+        let before = unsafe { SetUnhandledExceptionFilter(Some(crashed)) };
+        let _ = BEFORE.set(before);
+    }
+
+    /// The module `address` is in and how far into it, like
+    /// "nvwgf2umx.dll+0x1a2b3c"
+    fn place(address: usize) -> String {
+        let mut module = std::ptr::null_mut();
+        if unsafe { GetModuleHandleExW(FROM_ADDRESS | UNCHANGED_REFCOUNT, address as *const u16, &mut module) } == 0 {
+            return format!("{address:#x}");
+        }
+        let mut name = [0u16; 260];
+        let length = unsafe { GetModuleFileNameW(module, name.as_mut_ptr(), name.len() as u32) } as usize;
+        let path = String::from_utf16_lossy(&name[..length.min(name.len())]);
+        let file = path.rsplit('\\').next().unwrap_or(&path);
+        format!("{file}+{:#x}", address - module as usize)
+    }
+
+    unsafe extern "system" fn crashed(pointers: *const c_void) -> i32 {
+        if let Some(record) = unsafe { pointers.cast::<Pointers>().as_ref().and_then(|pointers| pointers.record.as_ref()) } {
+            let thread = std::thread::current().name().unwrap_or("unnamed").to_owned();
+            let mut problem = format!("Ligma crashed with {:#010x} in {} on thread {thread}", record.code, place(record.address as usize));
+            if record.code == ACCESS_VIOLATION && record.parameters >= 2 {
+                let doing = match record.information[0] {
+                    0 => "reading",
+                    1 => "writing",
+                    _ => "running",
+                };
+                problem += &format!(", {doing} {:#x}", record.information[1]);
+            }
+            problem += &format!("\n{}", std::backtrace::Backtrace::force_capture());
+            super::remember(&problem);
+            log::error!("{problem}");
+            log::logger().flush();
+        }
+        match BEFORE.get().copied().flatten() {
+            Some(before) => unsafe { before(pointers) },
+            // On to Windows, which ends the app as before
+            None => 0,
+        }
+    }
 }
 
 /// Offers to report a panic from the last run, if there was one

@@ -294,7 +294,7 @@ impl Stage {
     /// `vello` off has Skia draw all of it, as where Vello can't start, and
     /// more nodes than `split`, if any, are split as big files' are
     pub fn open(fixture: &Arc<Fixture>, vello: bool, split: Option<u32>) -> Stage {
-        unsafe { SetUnhandledExceptionFilter(crashed) };
+        unsafe { SetUnhandledExceptionFilter(Some(crashed)) };
         // Not held by a test that failed
         crate::native_renderer::effects::HELD.store(false, Ordering::SeqCst);
         let (send, receive) = channel();
@@ -564,12 +564,12 @@ impl Stage {
 
 #[link(name = "kernel32")]
 extern "system" {
-    fn SetUnhandledExceptionFilter(filter: unsafe extern "system" fn(*const *const u32) -> i32) -> *const std::ffi::c_void;
+    fn SetUnhandledExceptionFilter(filter: Option<unsafe extern "system" fn(*const std::ffi::c_void) -> i32>) -> Option<unsafe extern "system" fn(*const std::ffi::c_void) -> i32>;
 }
 
 /// Says where, as the process otherwise only ends
-unsafe extern "system" fn crashed(exception: *const *const u32) -> i32 {
-    eprintln!("crashed with {:#x} in {}\n{}", unsafe { **exception }, std::thread::current().name().unwrap_or("a thread of something else's"), std::backtrace::Backtrace::force_capture());
+unsafe extern "system" fn crashed(exception: *const std::ffi::c_void) -> i32 {
+    eprintln!("crashed with {:#x} in {}\n{}", unsafe { **exception.cast::<*const u32>() }, std::thread::current().name().unwrap_or("a thread of something else's"), std::backtrace::Backtrace::force_capture());
     0
 }
 
