@@ -27,6 +27,7 @@ mod handoff;
 mod heal;
 mod home;
 mod interface_font;
+mod keyboard;
 mod lasso;
 mod launcher;
 mod layers;
@@ -127,88 +128,100 @@ fn start_font_agent() -> Option<Child> {
 }
 
 /// macOS menu bar. The app menu opens the settings window and checks for
-/// updates. File and Window
-/// hold the tab shortcuts, and Help reports a problem; Cmd+W closes the tab, not the window (or the
-/// settings window, when that has focus). Other platforms have no menu bar: on Windows it would
-/// show as a strip inside the window
+/// updates. File and Window hold Ligma's tab actions, on the shortcuts set
+/// in Settings > Keyboard (see keyboard.rs), and Help reports a problem;
+/// Cmd+W closes the tab, not the window (or the settings window, when that
+/// has focus). Other platforms have no menu bar: on Windows it would show
+/// as a strip inside the window
 #[cfg(target_os = "macos")]
-fn build_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::DynRuntime>> {
-    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+pub fn build_menu(app: &tauri::AppHandle) -> tauri::Result<tauri::menu::Menu<tauri::DynRuntime>> {
+    use tauri::menu::{IsMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
+
+    // Ligma action `id`, on its shortcut. One the menu bar can't take is
+    // left off, so the item still shows
+    let item = |id: &str, text: &str| -> tauri::Result<MenuItem<tauri::DynRuntime>> {
+        let menu_id = format!("keyboard:{id}");
+        let accelerator = keyboard::accelerator(id);
+        MenuItem::with_id(app, &menu_id, text, true, accelerator.as_deref())
+            .or_else(|_| MenuItem::with_id(app, &menu_id, text, true, None::<&str>))
+    };
+    let tab_items: Vec<MenuItem<tauri::DynRuntime>> = (1..=8)
+        .map(|n| (format!("tab-{n}"), format!("Show Tab {n}")))
+        .chain([("last-tab".to_owned(), "Show Last Tab".to_owned())])
+        .filter(|(id, _)| keyboard::has_shortcut(id))
+        .map(|(id, text)| item(&id, &text))
+        .collect::<tauri::Result<_>>()?;
 
     let name = app.package_info().name.clone();
-    Menu::with_items(
+    let app_menu = Submenu::with_items(
         app,
+        &name,
+        true,
         &[
-            &Submenu::with_items(
-                app,
-                &name,
-                true,
-                &[
-                    &PredefinedMenuItem::about(app, None, None)?,
-                    &PredefinedMenuItem::separator(app)?,
-                    &MenuItem::with_id(app, "settings", "Settings…", true, Some("CmdOrCtrl+,"))?,
-                    &MenuItem::with_id(app, "check-for-updates", "Check for Updates…", true, None::<&str>)?,
-                    &PredefinedMenuItem::separator(app)?,
-                    &PredefinedMenuItem::services(app, None)?,
-                    &PredefinedMenuItem::separator(app)?,
-                    &PredefinedMenuItem::hide(app, None)?,
-                    &PredefinedMenuItem::hide_others(app, None)?,
-                    &PredefinedMenuItem::show_all(app, None)?,
-                    &PredefinedMenuItem::separator(app)?,
-                    &PredefinedMenuItem::quit(app, None)?,
-                ],
-            )?,
-            &Submenu::with_items(
-                app,
-                "File",
-                true,
-                &[
-                    &MenuItem::with_id(app, "new-tab", "New Tab", true, Some("CmdOrCtrl+T"))?,
-                    &MenuItem::with_id(app, "close-tab", "Close Tab", true, Some("CmdOrCtrl+W"))?,
-                ],
-            )?,
-            &Submenu::with_items(
-                app,
-                "Edit",
-                true,
-                &[
-                    &PredefinedMenuItem::undo(app, None)?,
-                    &PredefinedMenuItem::redo(app, None)?,
-                    &PredefinedMenuItem::separator(app)?,
-                    &PredefinedMenuItem::cut(app, None)?,
-                    &PredefinedMenuItem::copy(app, None)?,
-                    &PredefinedMenuItem::paste(app, None)?,
-                    &PredefinedMenuItem::select_all(app, None)?,
-                ],
-            )?,
-            &Submenu::with_items(
-                app,
-                "Window",
-                true,
-                &[
-                    &PredefinedMenuItem::minimize(app, None)?,
-                    &PredefinedMenuItem::maximize(app, None)?,
-                    &PredefinedMenuItem::separator(app)?,
-                    &MenuItem::with_id(app, "next-tab", "Show Next Tab", true, Some("Ctrl+Tab"))?,
-                    &MenuItem::with_id(
-                        app,
-                        "previous-tab",
-                        "Show Previous Tab",
-                        true,
-                        Some("Ctrl+Shift+Tab"),
-                    )?,
-                    &PredefinedMenuItem::separator(app)?,
-                    &PredefinedMenuItem::fullscreen(app, None)?,
-                ],
-            )?,
-            &Submenu::with_items(
-                app,
-                "Help",
-                true,
-                &[&MenuItem::with_id(app, "report-problem", "Report a Problem…", true, None::<&str>)?],
-            )?,
+            &PredefinedMenuItem::about(app, None, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &item("settings", "Settings…")?,
+            &MenuItem::with_id(app, "check-for-updates", "Check for Updates…", true, None::<&str>)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::services(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::hide(app, None)?,
+            &PredefinedMenuItem::hide_others(app, None)?,
+            &PredefinedMenuItem::show_all(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::quit(app, None)?,
         ],
-    )
+    )?;
+    let file = Submenu::with_items(
+        app,
+        "File",
+        true,
+        &[
+            &item("new-tab", "New Tab")?,
+            &item("close-tab", "Close Tab")?,
+            &item("close-other-tabs", "Close Other Tabs")?,
+            &PredefinedMenuItem::separator(app)?,
+            &item("reload-tab", "Reload Tab")?,
+            &item("pin-tab", "Pin or Unpin Tab")?,
+            &item("move-to-new-window", "Move Tab to New Window")?,
+            &PredefinedMenuItem::separator(app)?,
+            &item("copy-link", "Copy Link to Tab")?,
+            &item("open-in-browser", "Open Tab in Browser")?,
+        ],
+    )?;
+    let edit = Submenu::with_items(
+        app,
+        "Edit",
+        true,
+        &[
+            &PredefinedMenuItem::undo(app, None)?,
+            &PredefinedMenuItem::redo(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &PredefinedMenuItem::cut(app, None)?,
+            &PredefinedMenuItem::copy(app, None)?,
+            &PredefinedMenuItem::paste(app, None)?,
+            &PredefinedMenuItem::select_all(app, None)?,
+        ],
+    )?;
+    let (minimize, maximize) = (PredefinedMenuItem::minimize(app, None)?, PredefinedMenuItem::maximize(app, None)?);
+    let (separator, next, previous, home) = (
+        PredefinedMenuItem::separator(app)?,
+        item("next-tab", "Show Next Tab")?,
+        item("previous-tab", "Show Previous Tab")?,
+        item("home", "Show Home")?,
+    );
+    let (last_separator, fullscreen) = (PredefinedMenuItem::separator(app)?, PredefinedMenuItem::fullscreen(app, None)?);
+    let mut window_items: Vec<&dyn IsMenuItem<tauri::DynRuntime>> = vec![&minimize, &maximize, &separator, &next, &previous, &home];
+    window_items.extend(tab_items.iter().map(|item| item as &dyn IsMenuItem<tauri::DynRuntime>));
+    window_items.extend([&last_separator as &dyn IsMenuItem<tauri::DynRuntime>, &fullscreen]);
+    let window = Submenu::with_items(app, "Window", true, &window_items)?;
+    let help = Submenu::with_items(
+        app,
+        "Help",
+        true,
+        &[&MenuItem::with_id(app, "report-problem", "Report a Problem…", true, None::<&str>)?],
+    )?;
+    Menu::with_items(app, &[&app_menu, &file, &edit, &window, &help])
 }
 
 /// Undoes what Ligma started or borrowed, before it quits. Also run when an
@@ -280,8 +293,6 @@ fn main() {
         .plugin(tauri_plugin_clipboard_manager::init())
         .on_menu_event(|app, event| {
             let _ = match event.id().as_ref() {
-                "new-tab" => tabs::new_tab(app),
-                "settings" => settings::open_window(app),
                 "check-for-updates" => {
                     updater::check_now(app);
                     Ok(())
@@ -290,10 +301,10 @@ fn main() {
                     report::open(app, None);
                     Ok(())
                 }
-                "close-tab" if settings::close_if_focused(app) => Ok(()),
-                "close-tab" => tabs::close_active(app),
-                "next-tab" => tabs::cycle(app, 1),
-                "previous-tab" => tabs::cycle(app, -1),
+                id if id.starts_with("keyboard:") => {
+                    keyboard::run(app, &id["keyboard:".len()..]);
+                    Ok(())
+                }
                 id if id.starts_with("tab-menu:") => tabs::on_menu(app, &id["tab-menu:".len()..]),
                 _ => Ok(()),
             };
@@ -351,6 +362,8 @@ fn main() {
             prompt::prompt_answer,
             prompt::prompt_open_setting,
             whats_new::get_releases,
+            keyboard::get_keyboard,
+            keyboard::set_keyboard_recording,
         ])
         .setup(|app| {
             report::catch_panics(app.handle());
@@ -387,6 +400,7 @@ fn main() {
             game_mode::init(&settings);
             notifications::init(&settings);
             mcp_bridge::init(&settings);
+            keyboard::init(app.handle(), &settings);
             app.manage(tabs::Tabs::new(&settings));
             app.manage(presence::start(app.handle(), &settings));
             updater::start(app.handle());

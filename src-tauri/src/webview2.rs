@@ -2,10 +2,10 @@
 //! preview images, a fix for Figma's plugin downloads, and the downloads
 //! Figma tabs hand Ligma their images with (Windows only)
 
-use tauri::{AppHandle, Manager, Webview};
+use tauri::{Manager, Webview};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2_19, ICoreWebView2_22, ICoreWebView2_3, COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG,
-    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN,
+    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
     COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS,
     COREWEBVIEW2_PERMISSION_STATE_ALLOW, COREWEBVIEW2_PHYSICAL_KEY_STATUS, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
@@ -19,15 +19,16 @@ use windows::Win32::Foundation::HGLOBAL;
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
 use windows::Win32::System::Com::{IStream, STREAM_SEEK_CUR, STREAM_SEEK_SET};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_MENU, VK_SHIFT, VK_T, VK_TAB, VK_W,
+    GetAsyncKeyState, GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MENU, VK_RMENU, VK_RWIN, VK_SHIFT,
 };
 use windows_core::{w, Interface};
 
-/// The tab shortcuts macOS has in its menu bar, which Windows doesn't have:
-/// `Ctrl+T` new tab, `Ctrl+W` close tab (or the settings window, when that
-/// has focus), `Ctrl+Tab` / `Ctrl+Shift+Tab` switch tabs. Added to every
-/// webview that can have keyboard focus, before the page sees the keys;
-/// figma.com leaves them to the browser anyway
+/// Ligma's own shortcuts (see keyboard.rs), which macOS has in its menu
+/// bar and Windows doesn't: `Ctrl+T` new tab, `Ctrl+W` close tab (or the
+/// settings window, when that has focus), `Ctrl+Tab` / `Ctrl+Shift+Tab`
+/// switch tabs by default. Added to every webview that can have keyboard
+/// focus, before the page sees the keys; figma.com leaves them to the
+/// browser anyway
 pub fn add_tab_shortcuts(webview: &Webview) {
     let app = webview.app_handle().clone();
     let _ = webview.with_webview(move |platform| unsafe {
@@ -42,33 +43,30 @@ pub fn add_tab_shortcuts(webview: &Webview) {
             args.KeyEventKind(&mut kind)?;
             args.VirtualKey(&mut key)?;
             args.PhysicalKeyStatus(&mut status)?;
-            let down = |key: VIRTUAL_KEY| GetKeyState(key.0 as i32) < 0;
-            if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN || !down(VK_CONTROL) || down(VK_MENU) {
+            if kind != COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN && kind != COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN {
                 return Ok(());
             }
-            let shift = down(VK_SHIFT);
-            let action: fn(&AppHandle) -> tauri::Result<()> = match VIRTUAL_KEY(key as u16) {
-                VK_T if !shift => crate::tabs::new_tab,
-                VK_W if !shift => |app| match crate::settings::close_if_focused(app) {
-                    true => Ok(()),
-                    false => crate::tabs::close_active(app),
-                },
-                VK_TAB if shift => |app| crate::tabs::cycle(app, -1),
-                VK_TAB => |app| crate::tabs::cycle(app, 1),
-                _ => return Ok(()),
+            let down = |key: VIRTUAL_KEY| GetKeyState(key.0 as i32) < 0;
+            let (control, alt) = (down(VK_CONTROL), down(VK_MENU));
+            // AltGr is Ctrl+Alt to Windows, and types characters
+            if control && alt && down(VK_RMENU) {
+                return Ok(());
+            }
+            let Some(code) = crate::keyboard::code_from_vk(key) else {
+                return Ok(());
+            };
+            let meta = down(VK_LWIN) || down(VK_RWIN);
+            let combo = crate::keyboard::combo(control, alt, down(VK_SHIFT), meta, &code);
+            let Some(action) = crate::keyboard::action_for(&combo) else {
+                return Ok(());
             };
             args.SetHandled(true)?;
-            // Held keys repeat, as menu shortcuts do on macOS, except
-            // closing, which would take every tab with it
-            if status.WasKeyDown.as_bool() && key as u16 == VK_W.0 {
+            // Held keys repeat, as menu shortcuts do on macOS, for switching
+            // tabs only: closing would take every tab with it
+            if status.WasKeyDown.as_bool() && !crate::keyboard::repeats(action) {
                 return Ok(());
             }
-            // Off the main thread: opening or waking a tab creates a
-            // webview, which would block on itself here
-            let app = app.clone();
-            std::thread::spawn(move || {
-                let _ = action(&app);
-            });
+            crate::keyboard::run(&app, action);
             Ok(())
         }));
         let mut token = 0;
