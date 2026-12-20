@@ -1745,7 +1745,7 @@ fn follow_canvas(ctx: &Ctx, view: &View) {
 }
 
 fn sample_memory(ctx: Arc<Ctx>) {
-    let Some(memory) = GpuMemory::new() else {
+    let Some(mut memory) = GpuMemory::new() else {
         return;
     };
     while !ctx.stop.load(Ordering::Relaxed) {
@@ -2924,8 +2924,8 @@ fn compare(a: &[u8], b: &[u8], width: u32, height: u32, covered: bool) -> (f64, 
 fn bench(ctx: &Ctx) -> Result<PathBuf, String> {
     let webview = current(ctx).ok_or("no file")?;
     set_status("Benchmark: Figma");
-    let memory = GpuMemory::new();
-    let before = memory.as_ref().map(GpuMemory::sample).unwrap_or_default();
+    let mut memory = GpuMemory::new();
+    let before = memory.as_mut().map(GpuMemory::sample).unwrap_or_default();
     *ctx.recorded.lock().unwrap() = Some(Vec::new());
     *ctx.peak.lock().unwrap() = Some(before);
     stats().lock().unwrap().log = Some(Vec::new());
@@ -2945,7 +2945,7 @@ fn bench(ctx: &Ctx) -> Result<PathBuf, String> {
     let mut warm: Vec<f64> = replay.iter().map(|&(_, warm)| warm).collect();
     cold.sort_by(f64::total_cmp);
     warm.sort_by(f64::total_cmp);
-    let after = memory.as_ref().map(GpuMemory::sample).unwrap_or_default();
+    let after = memory.as_mut().map(GpuMemory::sample).unwrap_or_default();
     let mut following_sorted = following.clone();
     following_sorted.sort_by(f64::total_cmp);
 

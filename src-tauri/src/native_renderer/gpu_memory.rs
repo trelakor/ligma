@@ -6,6 +6,7 @@
 //! it's freed too, and so climbs past what's used after a busy moment
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use windows::core::w;
 use windows::Win32::System::Performance::{
@@ -13,9 +14,19 @@ use windows::Win32::System::Performance::{
     PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_LARGE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
 };
 
+/// The process list is read again after this even if no process started or
+/// stopped using the card
+const WALK_AGAIN: Duration = Duration::from_secs(30);
+
 pub struct GpuMemory {
     query: PDH_HQUERY,
     local: PDH_HCOUNTER,
+    /// WebView2's processes under Ligma, the processes on the card when
+    /// they were found, and when, as reading the process list takes the
+    /// kernel 10 ms or more on a busy machine
+    under: Vec<u32>,
+    on_card: Vec<u32>,
+    walked: Option<Instant>,
 }
 
 // The handles are only used from the thread that samples
@@ -44,7 +55,7 @@ impl GpuMemory {
                 return None;
             }
             PdhCollectQueryData(query);
-            Some(Self { query, local })
+            Some(Self { query, local, under: Vec::new(), on_card: Vec::new(), walked: None })
         }
     }
 
@@ -77,13 +88,21 @@ impl GpuMemory {
         out
     }
 
-    pub fn sample(&self) -> Sample {
+    pub fn sample(&mut self) -> Sample {
         let by_process = self.by_process();
         let me = std::process::id();
-        let descendants = descendants(me);
+        let mut on_card: Vec<u32> = by_process.keys().copied().collect();
+        on_card.sort_unstable();
+        // Found again only when a process starts or stops using the card, as
+        // a new WebView2 process does
+        if on_card != self.on_card || self.walked.is_none_or(|at| at.elapsed() > WALK_AGAIN) {
+            self.under = descendants(me);
+            self.on_card = on_card;
+            self.walked = Some(Instant::now());
+        }
         Sample {
             ligma: by_process.get(&me).copied().unwrap_or(0),
-            webview: descendants.iter().filter_map(|pid| by_process.get(pid)).sum(),
+            webview: self.under.iter().filter_map(|pid| by_process.get(pid)).sum(),
         }
     }
 }

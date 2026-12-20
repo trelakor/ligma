@@ -100,7 +100,7 @@ pub fn follow(app: &AppHandle) {
 }
 
 fn run(app: AppHandle) {
-    let memory = GpuMemory::new();
+    let mut memory = GpuMemory::new();
     let mut shown: Option<Webview> = None;
     let mut tab: Option<Webview> = None;
     let mut ticked: Option<Instant> = None;
@@ -132,7 +132,7 @@ fn run(app: AppHandle) {
         tab = crate::tabs::active_file_in(&app, crate::tabs::MAIN).filter(|file| file.editor == "design").map(|file| file.webview);
         let ligma = super::ON.load(Ordering::Relaxed) && tab.as_ref().is_some_and(|tab| super::run::draws(tab.label()));
         let active = usize::from(!ligma);
-        let sample = memory.as_ref().map(GpuMemory::sample);
+        let sample = memory.as_mut().map(GpuMemory::sample);
         // Figma's renderer draws in the browser's GPU process with the rest
         // of the page, so it's what the page counts it made (see gpu_count.js)
         let figma = if ligma { None } else { tab.as_ref().and_then(|tab| super::run::eval_value(tab, "window.__ligmaGpuBytes ?? null")).and_then(|value| value.as_f64()) };
@@ -173,8 +173,13 @@ fn run(app: AppHandle) {
             let _ = before.eval("window.__ligmaStats?.remove()");
         }
         if let Some(tab) = tab.clone() {
-            let script = format!("(window.__ligmaStats || {PANEL_JS}).tick({model})");
-            if let Some(Value::Array(frames)) = eval(&tab, &script) {
+            // The panel's script only when it isn't there, as the page parses
+            // all of what it's sent on its main thread
+            let mut answer = eval(&tab, &format!("window.__ligmaStats?.tick({model}) ?? false"));
+            if answer == Some(Value::Bool(false)) {
+                answer = eval(&tab, &format!("(window.__ligmaStats || {PANEL_JS}).tick({model})"));
+            }
+            if let Some(Value::Array(frames)) = answer {
                 if !ligma {
                     let mut records = RECORDS.lock().unwrap();
                     let record = records[1].get_or_insert_with(Record::default);
