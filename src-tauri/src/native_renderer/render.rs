@@ -6918,18 +6918,20 @@ impl Painter {
         let images = &self.images;
         self.wanted.retain(|key, _| images.contains_key(key));
         // Small copies of images far off are let go past their own budget,
-        // the biggest first
-        let mut small: Vec<(String, usize)> = self
+        // those needed longest ago first, and of those the biggest. The
+        // biggest first, panning back and forth over a file of many images
+        // let go of those just passed over as soon as those far off
+        let mut small: Vec<(Option<Instant>, String, usize)> = self
             .images
             .iter()
             .filter(|(key, img)| !key.starts_with(RENDER) && !key.starts_with(EFFECT) && !need.contains_key(key.as_str()) && img.image.width().max(img.image.height()) <= PLACEHOLDER)
-            .map(|(key, img)| (key.clone(), img.bytes()))
+            .map(|(key, img)| (self.wanted.get(key).copied(), key.clone(), img.bytes()))
             .collect();
-        let mut kept: usize = small.iter().map(|(_, bytes)| bytes).sum();
+        let mut kept: usize = small.iter().map(|(.., bytes)| bytes).sum();
         if kept > PLACEHOLDERS {
-            small.sort_by(|a, b| b.1.cmp(&a.1));
+            small.sort_by(|a, b| a.0.cmp(&b.0).then(b.2.cmp(&a.2)));
             let mut gone = Vec::new();
-            for (key, bytes) in small {
+            for (_, key, bytes) in small {
                 if kept <= PLACEHOLDERS {
                     break;
                 }
