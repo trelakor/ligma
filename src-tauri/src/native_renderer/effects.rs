@@ -306,6 +306,9 @@ fn shrunk(pixels: &[u8], width: u32, height: u32, scale: f32, shown: f64) -> Res
     let pixels = small.as_deref().unwrap_or(pixels);
     let info = ImageInfo::new((kw as i32, kh as i32), ColorType::RGBA8888, AlphaType::Premul, None);
     let image = skia_safe::images::raster_from_data(&info, Data::new_copy(pixels), (kw * 4) as usize).ok_or("couldn't make the image")?;
+    // Its smaller copies made here rather than as it's uploaded, on the
+    // render thread
+    let image = image.with_default_mipmaps().unwrap_or(image);
     // A pixel to a pixel at its scale, so the last column and row, which the
     // box only partly covers, reach a little past it
     let area = Rect::from_wh(width as f32 / scale, height as f32 / scale);
