@@ -8,7 +8,7 @@ use skia_safe::{Color4f, Paint, PaintStyle, Path, PathBuilder, PictureRecorder, 
 use super::super::super::overlay::{self, Decoder, Drawn};
 use super::super::super::present::CACHED;
 use super::super::super::tree::Frame;
-use super::{data, fail, open, Fixture, Look};
+use super::{check, data, fail, near, open, Allow, Fixture, Look};
 
 /// Bytes it may keep once nothing's drawn, as its atlases and what it
 /// uploads through stay
@@ -79,5 +79,42 @@ fn whats_over_the_scene() {
         if most == 0 || left > LEFT {
             fail(test, &[], &format!("{} MB at most as the view moved, and {} MB still kept 5 s on", most >> 20, left >> 20));
         }
+    });
+}
+
+/// Zoomed in on images and back out, what they took close up is let go of
+/// at rest, with nothing drawn again for it, and had again closer
+#[test]
+fn images_zoomed_in_on() {
+    let test = "memory::images_zoomed_in_on";
+    let size = (820, 720);
+    let (out, close) = (Look::new(-10.0, -10.0, 0.25, size), Look::new(20.0, 20.0, 6.0, size));
+    open("scenes/images", true, |open| {
+        let (far, closer) = (open.fresh(out), open.fresh(close));
+        open.stage.forget();
+        let stage = open.start(out);
+        stage.still();
+        let before = stage.sleep();
+        for (x, y) in [(20.0, 20.0), (300.0, 20.0), (580.0, 20.0), (20.0, 160.0), (300.0, 160.0), (580.0, 160.0)] {
+            stage.look(Look::new(x, y, 6.0, size));
+            stage.still();
+        }
+        stage.look(out);
+        let shown = stage.still();
+        let after = stage.sleep();
+        println!("{test}: {} KB of images at rest, and {} KB after zooming in", before >> 10, after >> 10);
+        if after > before * 3 / 2 {
+            fail(test, &[], &format!("{} KB of images are kept from zooming in, where the view took {} KB before", after >> 10, before >> 10));
+        }
+        check(test, &stage.still(), "before resting", &shown, &Allow { most: 1, some: 0, line: 0 });
+        let again = stage.sleep();
+        assert!(again == after, "{again} bytes of images after resting again, where it had {after}");
+        // Drawn again with what's left
+        stage.look(Look { x: out.x + 1.0, ..out });
+        stage.still();
+        stage.look(out);
+        check(test, &stage.still(), "drawn from nothing", &far, &near("images"));
+        stage.look(close);
+        check(test, &stage.still(), "close up drawn from nothing", &closer, &near("images"));
     });
 }

@@ -411,6 +411,13 @@ impl Stage {
         self.tell(Msg::Forget);
     }
 
+    /// Left alone for long, and the bytes its images take then
+    pub fn sleep(&self) -> usize {
+        let (reply, done) = channel();
+        self.tell(Msg::Sleep(reply));
+        take(&done)
+    }
+
     /// The number of the last frame sent
     pub fn sent(&self) -> u64 {
         self.seq

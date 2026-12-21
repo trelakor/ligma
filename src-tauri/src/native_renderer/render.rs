@@ -204,6 +204,9 @@ pub enum Msg {
     /// Lets go of every image, so the next come as they first did
     #[cfg(test)]
     Forget,
+    /// What it does left alone for long, sent back the bytes of its images
+    #[cfg(test)]
+    Sleep(Sender<usize>),
     Quit,
 }
 
@@ -2329,7 +2332,7 @@ impl Painter {
                 self.fit_images(false);
             } else if !self.freed && self.drawn.elapsed() > FREE_AFTER {
                 self.freed = true;
-                self.release();
+                self.sleep();
             }
             // Where the time went while frames waited on this thread
             if let Some((took, steps)) = super::span::end(SLOW_STEP, idle) {
@@ -6058,6 +6061,11 @@ impl Painter {
                 self.images.clear();
                 self.asked.clear();
             }
+            #[cfg(test)]
+            Msg::Sleep(reply) => {
+                self.sleep();
+                let _ = reply.send(self.images.values().map(Img::bytes).sum());
+            }
             Msg::Quit => return false,
         }
         true
@@ -6659,6 +6667,13 @@ impl Painter {
         }
     }
 
+    /// At rest for long, only what the view needs is kept, images as big as
+    /// it shows them, as those of places visited since would be for good
+    fn sleep(&mut self) {
+        self.fit_images_to(0, false);
+        self.release();
+    }
+
     /// Gives back the GPU memory an offscreen render took, whole views drawn
     /// supersampled, which Skia would otherwise keep for reuse
     fn release(&mut self) {
@@ -6686,8 +6701,13 @@ impl Painter {
     /// till it's had bigger again, so it'd flicker. `soon`, only those
     /// nowhere near the view go
     fn fit_images(&mut self, soon: bool) {
+        self.fit_images_to(self.images_budget(), soon);
+    }
+
+    /// `fit_images` within `budget`, which with none is what the view and
+    /// what's near it need now
+    fn fit_images_to(&mut self, budget: usize, soon: bool) {
         let _span = super::span::span("fit images");
-        let budget = self.images_budget();
         // As run.rs sizes images it fetches
         let fitted = super::run::fitted;
         // Pictures of other zooms are quick to record again, and hold on to
@@ -6860,7 +6880,7 @@ impl Painter {
         if total > budget {
             // Those not in view, needed longest ago (or never) first, and of
             // those the biggest
-            let can_go = |key: &String, img: &Img| !key.starts_with(RENDER) && !in_view.contains(key.as_str()) && !((soon || key.starts_with(EFFECT)) && need.contains_key(key.as_str())) && needed(key) == 0.0 && img.image.width().max(img.image.height()) > PLACEHOLDER;
+            let can_go = |key: &String, img: &Img| !key.starts_with(RENDER) && !in_view.contains(key.as_str()) && !((soon || budget == 0 || key.starts_with(EFFECT)) && need.contains_key(key.as_str())) && needed(key) == 0.0 && img.image.width().max(img.image.height()) > PLACEHOLDER;
             // What custom effects drew is kept under more than one key: a
             // texture kept under keys still in use stays as it is, and one
             // let go is let go under each, or making it smaller under one
@@ -6897,7 +6917,7 @@ impl Painter {
         // what it showed them at, with a step to spare for zooming in, and
         // swapped in once here. Vello draws from a mipmap level of them as
         // big, so they look the same
-        let shown = std::mem::take(&mut self.vello_shown);
+        let shown = if budget > 0 { std::mem::take(&mut self.vello_shown) } else { HashMap::new() };
         let mut halve: Vec<(String, f64, bool)> = Vec::new();
         for (key, width) in shown {
             let Some(img) = self.images.get(&key) else { continue };
@@ -6942,7 +6962,7 @@ impl Painter {
         // Those in view alone past it, as far out with many images each
         // zoomed in on before: each more than twice what it's drawn at is
         // had again at that, the same on screen
-        if total > budget {
+        if total > budget && budget > 0 {
             let mut smaller: Vec<(usize, String, f64)> = self
                 .images
                 .iter()
@@ -6974,7 +6994,7 @@ impl Painter {
         // again as it zooms back in, blurry meanwhile, and all that draws
         // them drawn again
         let zooming = !SETTLE.saturating_sub(self.zoom.1.elapsed()).is_zero();
-        if total > budget && !zooming {
+        if total > budget && budget > 0 && !zooming {
             let mut smaller: Vec<(bool, usize, String, f64)> = self
                 .images
                 .iter()
@@ -7001,6 +7021,9 @@ impl Painter {
             trace(|| format!("images past the budget: {} made as small as the view needs now", halve.len().saturating_sub(fewer)));
         }
         self.make_smaller(halve);
+        if budget == 0 {
+            self.make_smaller_at_rest(need_now);
+        }
         let images = &self.images;
         self.wanted.retain(|key, _| images.contains_key(key));
         // Small copies of images far off are let go past their own budget,
@@ -7109,6 +7132,40 @@ impl Painter {
             trace(|| format!("made {made} images smaller on the GPU in {:.1}ms", started.elapsed().as_secs_f64() * 1000.0));
         }
         drop(from);
+    }
+
+    /// Has images kept no more than twice as big as the tiles a level above
+    /// the view, which `needed` is for, take them, for those not to have them
+    /// again as it moves on. Each is a mipmap level of what's kept, and what's
+    /// drawn with them stays as it is, as drawn again it could ask for them
+    /// bigger, over and over
+    fn make_smaller_at_rest(&mut self, needed: HashMap<String, f64>) {
+        let _purpose = super::gpu_census::purpose("image");
+        // Kept till the GPU has read them, as in `make_smaller`
+        let mut from: Vec<Image> = Vec::new();
+        let was = self.images.values().map(Img::bytes).sum::<usize>();
+        let above = (level_up(self.zoom.0) / self.zoom.0.max(1e-6)) as f64;
+        for (key, width) in needed {
+            let Some(img) = self.images.get(&key).filter(|img| width > 0.0 && !img.stale && !key.starts_with(RENDER) && !key.starts_with(EFFECT)) else { continue };
+            let kept = img.image.width().max(img.image.height()) as u32;
+            let fits = |width: f64| super::run::fitted(img.original, width).max(1);
+            let mut halvings = (kept / fits(width * above)).max(1).ilog2();
+            if halvings == 0 {
+                continue;
+            }
+            // Without mipmaps itself, it's sampled well up to 4 texels a pixel
+            if kept >> halvings > fits(width) && (kept >> halvings) as f64 > 4.0 / super::vello::ASKED * width {
+                halvings += 1;
+            }
+            let Some(small) = halved(&mut self.gpu, img, halvings) else { continue };
+            from.push(img.image.clone());
+            self.images.insert(key.clone(), small);
+            self.asked.remove(&key);
+        }
+        if !from.is_empty() {
+            let _ = self.gpu.context.flush_and_submit();
+            trace(|| format!("made {} images smaller at rest, {} MB rather than {}", from.len(), self.images.values().map(Img::bytes).sum::<usize>() >> 20, was >> 20));
+        }
     }
 
     /// Pictures hold on to images they drew, so those that drew one of
