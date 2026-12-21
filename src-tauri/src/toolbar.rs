@@ -868,12 +868,12 @@ const PAGE_JS: &str = r##"(() => {
   setTimeout(reportSoon, 2000);
 
   // Changed the layout after the toolbar loaded: reload, once the tab is
-  // shown and Figma has no edits still saving
+  // shown, Figma has no edits still saving and no effect is open
   let reloading = false;
   const reloadWhenReady = () => {
     if (reloading || !custom()) return;
     if (document.visibilityState !== "visible") return;
-    if (window.__ligmaCanRest && !window.__ligmaCanRest()) {
+    if ((window.__ligmaCanRest && !window.__ligmaCanRest()) || window.__ligmaEffectsBusy?.()) {
       setTimeout(reloadWhenReady, 1000);
       return;
     }
@@ -892,6 +892,8 @@ const PAGE_JS: &str = r##"(() => {
     const changed = ["hidden", "modeOrder", "layouts", "modeSwitch", "agent"].some((key) => JSON.stringify(next[key]) !== JSON.stringify(was[key]));
     const newly = next.hidden.filter((mode) => !was.hidden.includes(mode));
     state = next;
+    // Shown again before the page reloaded, a mode isn't left after
+    leaving = leaving.filter((mode) => state.hidden.includes(mode));
     // Where the bars sit and how big is all stylesheet, with nothing to
     // wrap or reload for
     if (next.position !== was.position || next.compact !== was.compact) restyle();
@@ -902,7 +904,7 @@ const PAGE_JS: &str = r##"(() => {
       // Left now, unless the page reloads first to wrap the toolbar, then
       // as it's drawn again
       if (patched || !late()) leave(newly);
-      else leaving = [...new Set([...leaving, ...newly])].filter((mode) => state.hidden.includes(mode));
+      else leaving = [...new Set([...leaving, ...newly])];
     }
     if (!custom() || patched) return;
     if (late()) reloadWhenReady();

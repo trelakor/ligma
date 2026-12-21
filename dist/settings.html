@@ -2887,7 +2887,7 @@
     const toolbar = reported?.toolbars?.[design ? "design" : editMode];
     // What a page reported, as far as it makes sense, from a toolbar.json
     // that can be older than this Settings or edited by hand
-    const list = Array.isArray(toolbar) ? toolbar.filter((slot) => typeof slot?.id === "string" && Array.isArray(slot.tools) && slot.tools.length && slot.tools.every((tool) => tool && typeof tool === "object")) : [];
+    const list = Array.isArray(toolbar) ? toolbar.filter((slot) => typeof slot?.id === "string" && Array.isArray(slot.tools) && slot.tools.length && slot.tools.every((tool) => tool && typeof tool === "object" && !Array.isArray(tool))) : [];
     if (design && list.length && settings.effectsLibrary) {
       const actions = list.findIndex((slot) => slot.id === "Actions");
       list.splice(actions >= 0 ? actions + 1 : list.length, 0, EFFECTS);

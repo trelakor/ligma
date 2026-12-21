@@ -14698,6 +14698,9 @@ const PAGE_JS: &str = r##"(() => {
   // first, from what's under it
   let restacking = false;
   const busy = () => restacking || repeating || disintegrating || crushing || filtering || filling || vectoring;
+  // An effect open, its preview on the canvas until it's applied or
+  // cancelled, holds off a reload for the toolbar's layout (see toolbar.rs)
+  window.__ligmaEffectsBusy = () => !!busy();
   // Not while an effect's open or the stack's being made, and then the
   // panel's drawn again, as a dropped row stays where it was dropped
   const refuse = (figma) => {
