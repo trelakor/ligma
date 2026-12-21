@@ -3484,6 +3484,10 @@
     try {
       const imported = await invoke("import_figma_flags");
       if (!imported || !Object.keys(imported).length) return;
+      // With Figma's values for the experiments in the file, which may not
+      // be listed yet
+      const read = await invoke("get_figma_flags", { names: Object.keys(imported) });
+      if (read) catalog = read;
       const next = { ...flagChanges() };
       for (const [name, on] of Object.entries(imported)) {
         if (figmaValue(name) === on) delete next[name];

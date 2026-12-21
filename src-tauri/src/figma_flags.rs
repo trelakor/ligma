@@ -26,7 +26,7 @@
 //! account. The last list read is kept in the cache folder for when no
 //! file is open
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -41,8 +41,9 @@ use crate::settings::Settings;
 /// later in the same tab may find a newer one in `localStorage`; the higher
 /// `rev` wins
 ///
-/// `window.__ligmaFigmaFlags` has `read()`, Figma's own values from before
-/// the page's changes, `set(state)`, for a change in Settings, and
+/// `window.__ligmaFigmaFlags` has `read(known)`, Figma's own values from
+/// before the page's changes, with the experiments among the names `known`
+/// and those its code has, `set(state)`, for a change in Settings, and
 /// `reload()`, which reloads the page if it loaded with other changes: now
 /// if it's on screen, otherwise once it is
 const PAGE_JS: &str = r##"(() => {
@@ -166,33 +167,41 @@ const PAGE_JS: &str = r##"(() => {
       }
     }
   };
-  // The experiments' parts with no flag, by name, and whether they're on. Looks
-  // through the modules loaded since the last time for names whose hash
-  // is an experiment's
+  // The experiments' parts with no flag, by name, and whether they're on,
+  // and the names of the experiments they're from. A name is one of
+  // `known`, found on another page, or in a module loaded since the last
+  // time, and an experiment's if its hash is
   const alone = {};
+  const names = new Set();
   const searched = new Set();
-  const findExperiments = () => {
-    if (!experiments.size) return alone;
+  const findExperiments = (known) => {
+    if (!experiments.size) return;
     const paired = new Set(Object.keys(figma).flatMap((name) => pairsOf(name).map(([each, part]) => (part ? `${each}.${part}` : each))));
+    const seen = new Set();
+    const look = (name) => {
+      if (seen.has(name)) return;
+      seen.add(name);
+      const experiment = experiments.get(gateKey(name, hashUsed));
+      if (!experiment) return;
+      names.add(name);
+      const main = switchOf(experiment.value);
+      for (const part of booleansOf(experiment.value)) {
+        const row = part === main ? name : `${name}.${part}`;
+        if (!paired.has(row) && !paired.has(`${name}.${part}`)) alone[row] = experiment.value[part];
+      }
+    };
+    for (const name of known) {
+      look(name);
+      // Or a row's, `name.part`
+      if (name.includes(".")) look(name.slice(0, name.lastIndexOf(".")));
+    }
     let modules = null;
     window.rspackChunk_figma_web_bundler?.push([[Symbol("ligma")], {}, (require) => (modules = require.m)]);
-    const seen = new Set();
     for (const id in modules) {
       if (searched.has(id)) continue;
       searched.add(id);
-      for (const [, name] of Function.prototype.toString.call(modules[id]).matchAll(/"([A-Za-z0-9][\w.-]{4,127})"/g)) {
-        if (seen.has(name)) continue;
-        seen.add(name);
-        const experiment = experiments.get(gateKey(name, hashUsed));
-        if (!experiment) continue;
-        const main = switchOf(experiment.value);
-        for (const part of booleansOf(experiment.value)) {
-          const row = part === main ? name : `${name}.${part}`;
-          if (!paired.has(row) && !paired.has(`${name}.${part}`)) alone[row] = experiment.value[part];
-        }
-      }
+      for (const [, name] of Function.prototype.toString.call(modules[id]).matchAll(/"([A-Za-z0-9][\w.-]{4,127})"/g)) look(name);
     }
-    return alone;
   };
   let options = window.INITIAL_OPTIONS;
   try {
@@ -246,13 +255,12 @@ const PAGE_JS: &str = r##"(() => {
   };
   Object.defineProperty(window, "__ligmaFigmaFlags", {
     value: {
-      read: () => {
+      read: (known = []) => {
         if (!figma) return null;
-        let found = alone;
         try {
-          found = findExperiments();
+          findExperiments(known);
         } catch {}
-        return { flags: { ...found, ...figma }, experiments: Object.keys(found), signedIn };
+        return { flags: { ...alone, ...figma }, experiments: Object.keys(alone), experimentNames: [...names], signedIn };
       },
       set,
       reload,
@@ -339,6 +347,10 @@ pub struct Catalog {
     /// Those of `flags` that are experiments with no flag of their own
     #[serde(default)]
     pub experiments: Vec<String>,
+    /// Every experiment's name found so far. A page only has the names in
+    /// the code it's loaded, so it's given these too
+    #[serde(default)]
+    pub experiment_names: BTreeSet<String>,
     /// Read from a signed-in page: the account's own values. Otherwise
     /// those Figma gives everyone signed out
     pub signed_in: bool,
@@ -362,12 +374,21 @@ pub struct Listed {
 struct Read {
     flags: BTreeMap<String, bool>,
     experiments: Vec<String>,
+    experiment_names: Vec<String>,
     signed_in: bool,
 }
 
+/// Asks a page for its flags, and for the experiments among `known`
+fn read_script(known: &BTreeSet<String>) -> String {
+    let known: Vec<&String> = known.iter().filter(|name| is_flag_name(name)).collect();
+    format!("window.__ligmaFigmaFlags?.read({}) ?? null", serde_json::to_string(&known).unwrap())
+}
+
 /// Figma's flags from the first loaded tab that has them, the active
-/// file's first. Blocks for each tab's answer
-fn read_from_tabs(app: &AppHandle) -> Option<Catalog> {
+/// file's first, and the experiments among `known`. Blocks for each tab's
+/// answer
+fn read_from_tabs(app: &AppHandle, known: &BTreeSet<String>) -> Option<Catalog> {
+    let script = read_script(known);
     let mut tabs = crate::tabs::scriptable_tabs(app);
     if let Some(active) = crate::tabs::active_file(app) {
         tabs.retain(|webview| webview.label() != active.webview.label());
@@ -375,7 +396,7 @@ fn read_from_tabs(app: &AppHandle) -> Option<Catalog> {
     }
     for webview in tabs {
         let (tx, rx) = std::sync::mpsc::channel();
-        if webview.eval_with_callback("window.__ligmaFigmaFlags?.read() ?? null", move |json| drop(tx.send(json))).is_err() {
+        if webview.eval_with_callback(&script, move |json| drop(tx.send(json))).is_err() {
             continue;
         }
         let Ok(json) = rx.recv_timeout(READ_TIMEOUT) else {
@@ -387,7 +408,8 @@ fn read_from_tabs(app: &AppHandle) -> Option<Catalog> {
         let flags: BTreeMap<String, bool> = read.flags.into_iter().filter(|(name, _)| is_flag_name(name)).collect();
         if !flags.is_empty() {
             let experiments = read.experiments.into_iter().filter(|name| flags.contains_key(name)).collect();
-            return Some(Catalog { flags, experiments, signed_in: read.signed_in, read_at: now() });
+            let experiment_names = read.experiment_names.into_iter().filter(|name| is_flag_name(name)).collect();
+            return Some(Catalog { flags, experiments, experiment_names, signed_in: read.signed_in, read_at: now() });
         }
     }
     None
@@ -441,15 +463,28 @@ fn write_cache(app: &AppHandle, catalog: &Catalog) {
 }
 
 /// Figma's flags, for the settings window: from a loaded tab, or the last
-/// ones read when no tab has them. None before any Figma page has loaded
+/// ones read when no tab has them. None before any Figma page has loaded.
+/// `names`, from a file being imported, may have experiments not found yet
 #[tauri::command]
-pub async fn get_figma_flags(app: AppHandle, webview: Webview) -> Option<Listed> {
+pub async fn get_figma_flags(app: AppHandle, webview: Webview, names: Option<Vec<String>>) -> Option<Listed> {
     if !crate::settings::from_settings_window(&webview) {
         return None;
     }
     let (read, waiting) = {
         let app = app.clone();
-        tauri::async_runtime::spawn_blocking(move || (read_from_tabs(&app), waiting_in_tabs(&app))).await.ok()?
+        tauri::async_runtime::spawn_blocking(move || {
+            let found = read_cache(&app).map(|catalog| catalog.experiment_names).unwrap_or_default();
+            let mut known = found.clone();
+            known.extend(FLAGS.lock().unwrap().keys().cloned());
+            known.extend(names.unwrap_or_default());
+            let read = read_from_tabs(&app, &known).map(|mut catalog| {
+                catalog.experiment_names.extend(found);
+                catalog
+            });
+            (read, waiting_in_tabs(&app))
+        })
+        .await
+        .ok()?
     };
     let catalog = match read {
         Some(catalog) => {
@@ -545,6 +580,21 @@ mod tests {
         assert_eq!(parse_export(r#"{"ai_assistant_nux":"yes"}"#), None);
         assert_eq!(parse_export(r#"{"<script>":true}"#), None);
         assert_eq!(parse_export("[]"), None);
+    }
+
+    #[test]
+    fn asks_for_known_names() {
+        let known = ["exp_a", "GM-Q3.part", "\"]);alert(1)//"].map(str::to_owned).into();
+        assert_eq!(read_script(&known), r#"window.__ligmaFigmaFlags?.read(["GM-Q3.part","exp_a"]) ?? null"#);
+        assert_eq!(read_script(&BTreeSet::new()), "window.__ligmaFigmaFlags?.read([]) ?? null");
+    }
+
+    #[test]
+    fn reads_a_cache_without_experiments() {
+        let kept: Catalog = serde_json::from_str(r#"{"flags":{"a":true},"signedIn":true,"readAt":1}"#).unwrap();
+        assert!(kept.experiments.is_empty() && kept.experiment_names.is_empty());
+        let next = serde_json::to_string(&Catalog { experiment_names: ["exp_a".to_owned()].into(), ..kept }).unwrap();
+        assert!(serde_json::from_str::<Catalog>(&next).unwrap().experiment_names.contains("exp_a"));
     }
 
     #[test]
