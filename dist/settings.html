@@ -3147,6 +3147,17 @@
 
   const CHEVRON = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m5.5 7 2.5 2.5L10.5 7" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const rowTemplate = node("div", { className: "flag" }, `<span class="flag-name"></span><button type="button" class="picker flag-value" aria-haspopup="listbox" aria-expanded="false"><span class="picker-label"></span>${CHEVRON}</button>`);
+  // Why a description isn't certain, from what figma-flags wrote it from:
+  // `basis` "name" is a flag that isn't in Figma's web app, "engine" one only
+  // its canvas engine reads. figma-flags' tables say the same
+  function flagUncertainty({ basis, confidence }) {
+    if (basis === "name") return "Guessed from its name: it's read outside Figma's web app, by its servers or other apps";
+    if (confidence === "low" && basis === "engine") return "Guessed from its name: only Figma's canvas engine reads it, which shows nothing more";
+    if (confidence === "low") return "Guessed from its name: Figma's code reads it without showing what it does";
+    if (confidence === "medium") return "Likely: Figma's code points to this without fully showing it";
+    return null;
+  }
+
   function flagRow(name, area) {
     const row = rowTemplate.cloneNode(true);
     const [label, button] = row.children;
@@ -3157,10 +3168,8 @@
       row.classList.add("described");
       const text = node("div", { className: "flag-text" });
       const description = node("span", { className: "flag-description", textContent: info.description });
-      // "name" is a flag that isn't in Figma's web app at all, read only by
-      // its servers or other apps, so its name was all there was to go on
-      const guess = info.basis === "name" ? " · Not in Figma's web app, so guessed from its name" : info.confidence === "low" ? " · Guessed from its name" : "";
-      if (guess) description.append(node("span", { className: "flag-guess", textContent: guess }));
+      const why = flagUncertainty(info);
+      if (why) description.append(node("span", { className: "flag-guess", textContent: ` · ${why}` }));
       text.append(node("span", { className: "flag-title", textContent: info.title }), description, label);
       row.prepend(text);
     }
