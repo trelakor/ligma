@@ -311,10 +311,11 @@ pub async fn menu_ready(app: AppHandle, webview: Webview, seq: u64, width: f64, 
     });
 }
 
-/// Hides menu `seq` once its window minimizes, hides or moves from `start`, or, on
-/// Windows, once the menu isn't the window in front. Losing focus hides it
-/// too, but under load a menu can be shown after the click elsewhere that
-/// should have dismissed it, and then it never gets focus to lose
+/// Hides menu `seq` once its window minimizes, hides or moves from
+/// `start`, or, on Windows, once the menu isn't the window in front. Losing
+/// focus hides it too, but under load a menu can be shown after the click
+/// elsewhere that should have dismissed it, and then it never gets focus to
+/// lose
 fn watch(app: &AppHandle, seq: u64, owner: &Window, start: Option<PhysicalPosition<i32>>, window: &WebviewWindow) {
     #[cfg(windows)]
     let mut was_foreground = false;
