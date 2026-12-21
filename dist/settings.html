@@ -915,7 +915,10 @@
   .flag.described.changed .flag-name { font-weight: inherit; }
   .flag.described.changed .flag-title { font-weight: 650; }
   .flag.described.changed::before { top: 16px; }
-  .flag-value { width: 112px; justify-content: space-between; }
+  /* Its tag right after its name, which is cut off rather than the tag */
+  .flag > .flag-name { flex: 0 1 auto; }
+  .flag > .tag { flex: none; margin-left: -6px; cursor: help; }
+  .flag-value { flex: none; width: 112px; margin-left: auto; justify-content: space-between; }
   .flag-value .picker-label { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .flag:not(.changed) .flag-value .picker-label { color: var(--text-secondary); }
   .menu .note { margin-left: auto; padding-left: 16px; opacity: 0.6; font-variant-numeric: tabular-nums; }
@@ -3004,7 +3007,8 @@
   const areaButton = $("flag-area");
   const count = new Intl.NumberFormat();
   const AREA_NAMES = Object.fromEntries(window.LIGMA_FLAG_AREAS.map(({ id, name }) => [id, name]));
-  // { flags, signedIn, readAt }, or null until a file has loaded once
+  // { flags, experiments, signedIn, readAt }, or null until a file has
+  // loaded once
   let catalog = null;
   // Each flag's { title, description, area, confidence, basis }, from the
   // figma-flags repository, which writes them from Figma's own code and
@@ -3039,8 +3043,7 @@
       // Built again with titles and areas, after an open menu closes, so
       // the button it returns focus to is still there
       flagNames = "";
-      if (menu) rebuildAfterMenu = true;
-      else showFlags();
+      updateFlags();
     } catch (error) {
       console.warn("Couldn't read the flags' descriptions:", error);
     }
@@ -3084,7 +3087,27 @@
   // the other dropdowns (`picker`), with the current option over its button.
   // `options` are [value, text, note]
   let menu = null;
-  let rebuildAfterMenu = false;
+  let flagsToShow = false;
+  let flagsToFilter = false;
+  // Shows what's been read, once no menu is open over the rows and none is
+  // pressed, as a click needs its row in place. Only presses on the list
+  // count: one that drags the window has no end
+  let pressing = false;
+  addEventListener("pointerdown", (e) => (pressing = flagList.contains(e.target)), true);
+  for (const type of ["pointerup", "pointercancel"]) {
+    addEventListener(type, () => {
+      pressing = false;
+      if (flagsToShow) setTimeout(updateFlags);
+    }, true);
+  }
+  function updateFlags(filter = false) {
+    flagsToFilter ||= filter;
+    flagsToShow = !!menu || pressing;
+    if (flagsToShow) return;
+    showFlags();
+    if (flagsToFilter) filterFlags();
+    flagsToFilter = false;
+  }
   const MENU_CHECK = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m4.5 8.5 2.5 2.5 4.5-5.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   function closeMenu(focus = true) {
     if (!menu) return;
@@ -3095,10 +3118,7 @@
     removeEventListener("pointerdown", menuOutside, true);
     removeEventListener("scroll", menuQuiet, true);
     removeEventListener("resize", menuQuiet);
-    if (rebuildAfterMenu) {
-      rebuildAfterMenu = false;
-      showFlags();
-    }
+    if (flagsToShow) updateFlags();
     // The list may have been built again, with a new button for the flag
     const { name } = button.dataset;
     const target = button.isConnected || !name ? button : document.querySelector(`button[data-name="${CSS.escape(name)}"]`);
@@ -3201,8 +3221,11 @@
       text.append(title, node("span", { className: "flag-description", textContent: info.description }), label);
       row.prepend(text);
     }
+    // One with no flag, so figma-flags has nothing on it
+    const experiment = !info && catalog.experiments?.includes(name);
+    if (experiment) label.after(node("span", { className: "tag", textContent: "Experiment", title: "An A/B test Figma runs, listed by its name in Figma's code" }));
     button.dataset.name = name;
-    const folded = fold([name, info?.title, info?.description].filter(Boolean).join(" "));
+    const folded = fold([name, info?.title, info?.description, experiment && "experiment"].filter(Boolean).join(" "));
     flagRows.set(name, { row, button, text: button.firstChild, area, folded, label: info?.title ?? name });
     return row;
   }
@@ -3252,7 +3275,10 @@
       flagGroups.set(id, { group, n, size: inArea.length });
       list.append(group);
     }
+    // A flag's button keeps focus in the new list
+    const focused = flagList.contains(document.activeElement) ? document.activeElement.dataset.name : null;
     flagList.replaceChildren(list);
+    if (focused) flagRows.get(focused)?.button.focus({ preventScroll: true });
     if (flagArea !== "all" && !flagGroups.has(flagArea)) flagArea = "all";
   }
 
@@ -3267,11 +3293,21 @@
     } else {
       // Flags changed here that Figma has stopped sending stay listed, to set back
       const names = [...new Set([...Object.keys(catalog.flags), ...Object.keys(changes)])].sort();
-      const key = names.join(",");
+      // Rows show which are experiments, found as files load more code
+      const key = [names, [...(catalog.experiments ?? [])].sort()].join(";");
       if (key !== flagNames) {
         flagNames = key;
+        // The first row in view stays where it is, once scrolled to the list
+        const main = document.querySelector("main");
+        const under = document.querySelector(".flag-bar").getBoundingClientRect().bottom;
+        const topOf = ({ row }) => row.getBoundingClientRect().top;
+        const scrolled = flagList.getBoundingClientRect().top < under;
+        const [first, was] = (scrolled && [...flagRows].find(([, flag]) => !flag.row.hidden && topOf(flag) >= under)) || [];
+        const before = was && topOf(was);
         buildFlags(names);
         filterFlags();
+        const now = flagRows.get(first);
+        if (now && !now.row.hidden) main.scrollTop += topOf(now) - before;
       }
     }
     let total = 0;
@@ -3379,9 +3415,8 @@
     }
     flagsLoading = false;
     flagsRead = true;
-    showFlags();
     // Rows go to the view their new values belong in
-    if (valuesChanged) filterFlags();
+    updateFlags(valuesChanged);
   }
 
   flagList.addEventListener("click", (e) => {
@@ -3479,9 +3514,15 @@
     try {
       const imported = await invoke("import_figma_flags");
       if (!imported || !Object.keys(imported).length) return;
+      // With Figma's values for the experiments in the file, which may not
+      // be listed yet
+      const read = await invoke("get_figma_flags", { names: Object.keys(imported) });
+      if (read) catalog = read;
+      // An experiment that hasn't started here is off already
+      const unset = new Set(read?.unset);
       const next = { ...flagChanges() };
       for (const [name, on] of Object.entries(imported)) {
-        if (figmaValue(name) === on) delete next[name];
+        if (figmaValue(name) === on || (!on && unset.has(name))) delete next[name];
         else next[name] = on;
       }
       flagSaving(next);

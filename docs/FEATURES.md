@@ -141,6 +141,8 @@ Figma turns its features on and off for each account with feature flags, many of
 - Ligma reads the list from a file loaded in a tab, before its changes, and keeps the last one read for when no file is open. Until a file has loaded once, the page asks for one. Read while signed out, it shows the values everyone gets.
 - Flags are Figma's internal switches, so most do nothing visible, some only work for Figma staff, and some can stop files from opening, which Settings warns of above the list. Figma reads them in the page; checks Figma's servers make aren't affected.
 - Figma puts every flag's value in the page it serves (`INITIAL_OPTIONS`), both as a plain list and as the starting values of its Statsig client, which most of the editor asks. Its code reads them once, the first time any is asked for. Ligma writes the changes into both before that (see `src-tauri/src/figma_flags.rs`).
+- Figma's experiments (A/B tests) are apart from its flags. For an account in one, the experiment decides instead of the flag it's named after, as `exp_one_agent_ergonomics` does for `one_agent_ergonomics`, so switching a flag switches its experiment too, and Default shows the experiment's value. `LINKED` in `figma_flags.rs` has those whose names don't match.
+- Experiments with no flag are listed by name, tagged Experiment, with a row for each other part that's on or off (`name.part`). Figma sends only hashes of their names, so Ligma finds the names in the code loaded by the file it reads the list from, the active one if it can, and remembers them: more can be listed as you use other files. Those with a choice of variants rather than on or off aren't listed.
 
 ## AI tools (MCP)
 
