@@ -207,6 +207,16 @@ const PAGE_JS: &str = r##"(() => {
       for (const [, name] of Function.prototype.toString.call(modules[id]).matchAll(/"([A-Za-z0-9][\w.-]{4,127})"/g)) look(name);
     }
   };
+  // Those of `known` whose experiment is here without the part they name,
+  // as before it starts
+  const unsetOf = (known) =>
+    known.filter((name) => {
+      if (Object.hasOwn(figma, name)) return false;
+      const here = pairsOf(name)
+        .map(([each, part]) => [experiments.get(gateKey(each, hashUsed)), part])
+        .filter(([experiment]) => experiment);
+      return here.length > 0 && !here.some(([{ value }, part]) => typeof value[part] === "boolean");
+    });
   let options = window.INITIAL_OPTIONS;
   try {
     patch(options);
@@ -264,7 +274,7 @@ const PAGE_JS: &str = r##"(() => {
         try {
           findExperiments(known);
         } catch {}
-        return { flags: { ...alone, ...figma }, experiments: Object.keys(alone), experimentNames: [...names], signedIn };
+        return { flags: { ...alone, ...figma }, experiments: Object.keys(alone), experimentNames: [...names], unset: unsetOf(known), signedIn };
       },
       set,
       reload,
@@ -369,6 +379,9 @@ pub struct Catalog {
 pub struct Listed {
     #[serde(flatten)]
     catalog: Catalog,
+    /// Names asked about that are experiments' here, with no value to
+    /// switch yet
+    unset: Vec<String>,
     waiting: bool,
 }
 
@@ -379,6 +392,7 @@ struct Read {
     flags: BTreeMap<String, bool>,
     experiments: Vec<String>,
     experiment_names: Vec<String>,
+    unset: Vec<String>,
     signed_in: bool,
 }
 
@@ -390,8 +404,8 @@ fn read_script(known: &BTreeSet<String>) -> String {
 
 /// Figma's flags from the first loaded tab that has them, the active
 /// file's first, and the experiments among `known`. Blocks for each tab's
-/// answer
-fn read_from_tabs(app: &AppHandle, known: &BTreeSet<String>) -> Option<Catalog> {
+/// answer. With those of `known` that are `Listed::unset`
+fn read_from_tabs(app: &AppHandle, known: &BTreeSet<String>) -> Option<(Catalog, Vec<String>)> {
     let script = read_script(known);
     let mut tabs = crate::tabs::scriptable_tabs(app);
     if let Some(active) = crate::tabs::active_file(app) {
@@ -413,7 +427,7 @@ fn read_from_tabs(app: &AppHandle, known: &BTreeSet<String>) -> Option<Catalog> 
         if !flags.is_empty() {
             let experiments = read.experiments.into_iter().filter(|name| flags.contains_key(name)).collect();
             let experiment_names = read.experiment_names.into_iter().filter(|name| is_flag_name(name)).collect();
-            return Some(Catalog { flags, experiments, experiment_names, signed_in: read.signed_in, read_at: now() });
+            return Some((Catalog { flags, experiments, experiment_names, signed_in: read.signed_in, read_at: now() }, read.unset));
         }
     }
     None
@@ -481,23 +495,23 @@ pub async fn get_figma_flags(app: AppHandle, webview: Webview, names: Option<Vec
             let mut known = found.clone();
             known.extend(FLAGS.lock().unwrap().keys().cloned());
             known.extend(names.unwrap_or_default());
-            let read = read_from_tabs(&app, &known).map(|mut catalog| {
+            let read = read_from_tabs(&app, &known).map(|(mut catalog, unset)| {
                 catalog.experiment_names.extend(found);
-                catalog
+                (catalog, unset)
             });
             (read, waiting_in_tabs(&app))
         })
         .await
         .ok()?
     };
-    let catalog = match read {
-        Some(catalog) => {
+    let (catalog, unset) = match read {
+        Some((catalog, unset)) => {
             write_cache(&app, &catalog);
-            catalog
+            (catalog, unset)
         }
-        None => read_cache(&app)?,
+        None => (read_cache(&app)?, Vec::new()),
     };
-    Some(Listed { catalog, waiting })
+    Some(Listed { catalog, unset, waiting })
 }
 
 /// Reloads each Figma page that loaded with other flags than Settings has
