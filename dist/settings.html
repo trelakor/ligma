@@ -912,13 +912,43 @@
   .flag-title { font-weight: 550; line-height: 16px; overflow-wrap: anywhere; }
   .flag-description { color: var(--text-secondary); line-height: 16px; overflow-wrap: anywhere; }
   .flag.described .flag-name { flex: none; color: var(--text-tertiary); }
-  .flag-title .tag { margin-left: 4px; font-weight: var(--ligma-regular, 450); cursor: help; }
+  /* Its description isn't certain, with why in a tooltip */
+  .flag-why { display: inline-block; width: 16px; height: 16px; margin-left: 2px; color: var(--text-tertiary); vertical-align: top; }
+  .flag-why:hover { color: var(--text); }
+  .flag-why svg { display: block; }
+  /* Drawn like Figma's tooltips */
+  .tooltip {
+    position: fixed;
+    z-index: 110;
+    width: max-content;
+    max-width: 224px;
+    padding: 4px 8px;
+    border-radius: 5px;
+    background: var(--menu);
+    color: var(--menu-text);
+    box-shadow: var(--menu-shadow);
+    text-wrap: pretty;
+    pointer-events: none;
+  }
+  .tooltip[hidden] { display: none; }
+  .tooltip::before {
+    content: "";
+    position: absolute;
+    bottom: 100%;
+    left: var(--arrow);
+    width: 12px;
+    height: 6px;
+    margin-left: -6px;
+    background: var(--menu);
+    clip-path: polygon(50% 0, 100% 100%, 0 100%);
+  }
+  .tooltip.above::before { top: 100%; bottom: auto; clip-path: polygon(0 0, 100% 0, 50% 100%); }
   .flag.described.changed .flag-name { font-weight: inherit; }
   .flag.described.changed .flag-title { font-weight: 650; }
   .flag:is(.described, .paired).changed::before { top: 16px; }
   /* The experiments it switches too, under its name */
   .flag.paired .flag-name { flex: none; }
-  .flag-experiments { color: var(--text-secondary); line-height: 16px; overflow-wrap: anywhere; cursor: help; }
+  .flag-experiments { color: var(--text-secondary); line-height: 16px; overflow-wrap: anywhere; }
   .flag-value { width: 112px; justify-content: space-between; }
   .flag-value .picker-label { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .flag:not(.changed) .flag-value .picker-label { color: var(--text-secondary); }
@@ -3002,29 +3032,32 @@
   // page: Default, Figma's own value read from a loaded file, or On or Off
   // in its place (`figmaFlags`), which files take when they next load. The
   // list is grouped by area, guessed from each name (dist/flag-areas.js),
-  // with the experiments that have no flag in a group of their own
+  // after the experiments that have no flag, in a group of their own
   const flagsTab = $("tab-flags");
   const flagList = $("flag-list");
   const flagFilter = $("flag-filter");
   const areaButton = $("flag-area");
   const count = new Intl.NumberFormat();
   const EXPERIMENTS = "experiments";
-  const FLAG_AREAS = [...window.LIGMA_FLAG_AREAS, { id: EXPERIMENTS, name: "Experiments" }];
+  const FLAG_AREAS = [{ id: EXPERIMENTS, name: "Experiments" }, ...window.LIGMA_FLAG_AREAS];
   const AREA_NAMES = Object.fromEntries(FLAG_AREAS.map(({ id, name }) => [id, name]));
   // { flags, experiments, experimentNames, switches, signedIn, readAt }, or
   // null until a file has loaded once
   let catalog = null;
   // Each flag's { title, description, area, confidence, basis }, from the
   // figma-flags repository, which writes them from Figma's own code and
-  // keeps them up to date. Kept here for a day, and used as kept offline
+  // keeps them up to date, and each experiment's, by its row's name. Kept
+  // here for a day, and used as kept offline
   const FLAG_INFO_URL = "https://raw.githubusercontent.com/trelakor/figma-flags/main/flags.json";
   const FLAG_INFO_KEY = "ligma-flag-info";
   const FLAG_INFO_AGE = 24 * 60 * 60 * 1000;
   let flagInfo = {};
+  let experimentInfo = {};
   let flagInfoAt = 0;
   try {
     const kept = JSON.parse(localStorage.getItem(FLAG_INFO_KEY));
-    if (kept?.flags) ({ flags: flagInfo, at: flagInfoAt } = kept);
+    // Kept by an older Ligma, it has no experiments and is read again
+    if (kept?.flags) ({ flags: flagInfo, experiments: experimentInfo = {}, at: flagInfoAt } = kept.experiments ? kept : { ...kept, at: 0 });
   } catch {}
   let flagInfoLoading = false;
   async function loadFlagInfo() {
@@ -3033,16 +3066,24 @@
     try {
       const response = await fetch(FLAG_INFO_URL, { cache: "no-cache" });
       if (!response.ok) throw new Error(`${response.status}`);
-      const { flags } = await response.json();
-      const next = {};
-      for (const [name, flag] of Object.entries(flags ?? {})) {
-        if (typeof flag?.title !== "string" || typeof flag.description !== "string") continue;
-        next[name] = { title: flag.title, description: flag.description, area: flag.area, confidence: flag.confidence, basis: flag.basis };
-      }
-      flagInfo = next;
+      const { flags, experiments } = await response.json();
+      const described = (entries) => {
+        const next = {};
+        for (const [name, { title, description, area, confidence, basis }] of entries) {
+          if (typeof title === "string" && typeof description === "string") next[name] = { title, description, area, confidence, basis };
+        }
+        return next;
+      };
+      flagInfo = described(Object.entries(flags ?? {}));
+      // An experiment's own text is its `enabled` part's, and its other
+      // parts have theirs
+      experimentInfo = described(Object.entries(experiments ?? {}).flatMap(([name, experiment]) => [
+        [name, experiment],
+        ...Object.entries(experiment.parts ?? {}).map(([part, text]) => [`${name}.${part}`, { ...experiment, title: text?.title, description: text?.description }]),
+      ]));
       flagInfoAt = Date.now();
       try {
-        localStorage.setItem(FLAG_INFO_KEY, JSON.stringify({ flags: flagInfo, at: flagInfoAt }));
+        localStorage.setItem(FLAG_INFO_KEY, JSON.stringify({ flags: flagInfo, experiments: experimentInfo, at: flagInfoAt }));
       } catch {}
       // Built again with titles and areas, after an open menu closes, so
       // the button it returns focus to is still there
@@ -3060,6 +3101,7 @@
     if (name in flags) return !!experiments?.includes(name);
     return !!experimentNames?.some((each) => name === each || name.replace(/\.[^.]*$/, "") === each);
   };
+  const infoOf = (name) => (isExperiment(name) ? experimentInfo : flagInfo)[name];
   // Its area from figma-flags, else guessed from its name
   const flagAreaOf = (name) => (window.LIGMA_FLAG_AREAS.some(({ id }) => id === flagInfo[name]?.area) ? flagInfo[name].area : window.ligmaFlagArea(name));
   let flagsRead = false;
@@ -3093,6 +3135,48 @@
     const figma = figmaValue(name);
     return figma == null ? "Default" : `Default (${figma ? "On" : "Off"})`;
   };
+
+  // What `data-tip` says, in a tooltip like Figma's: a moment after the
+  // pointer comes over it, or at once if another was just up
+  const tooltip = node("div", { className: "tooltip", role: "tooltip", hidden: true });
+  document.body.append(tooltip);
+  let tipOn = null;
+  let tipTimer = 0;
+  let tipGoneAt = 0;
+  function showTip() {
+    if (!tipOn?.isConnected) return;
+    tooltip.textContent = tipOn.dataset.tip;
+    tooltip.hidden = false;
+    const box = tipOn.getBoundingClientRect();
+    const { offsetWidth: width, offsetHeight: height } = tooltip;
+    const middle = box.left + box.width / 2;
+    const left = Math.min(Math.max(8, middle - width / 2), innerWidth - width - 8);
+    const above = box.bottom + 8 + height > innerHeight - 8;
+    tooltip.classList.toggle("above", above);
+    tooltip.style.left = `${left}px`;
+    tooltip.style.top = `${above ? box.top - 8 - height : box.bottom + 8}px`;
+    tooltip.style.setProperty("--arrow", `${Math.min(Math.max(12, middle - left), width - 12)}px`);
+  }
+  function hideTip() {
+    clearTimeout(tipTimer);
+    tipOn = null;
+    if (tooltip.hidden) return;
+    tooltip.hidden = true;
+    tipGoneAt = performance.now();
+  }
+  document.addEventListener("pointerover", (e) => {
+    const target = e.target.closest?.("[data-tip]") ?? null;
+    if (target === tipOn) return;
+    hideTip();
+    if (!target) return;
+    tipOn = target;
+    tipTimer = setTimeout(showTip, performance.now() - tipGoneAt < 300 ? 0 : 300);
+  });
+  document.documentElement.addEventListener("pointerleave", hideTip);
+  addEventListener("pointerdown", hideTip, true);
+  addEventListener("keydown", hideTip, true);
+  addEventListener("scroll", hideTip, true);
+  addEventListener("blur", hideTip);
 
   // One menu at a time, for the area and each flag's value, drawn like
   // the other dropdowns (`picker`), with the current option over its button.
@@ -3203,21 +3287,21 @@
 
   const CHEVRON = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m5.5 7 2.5 2.5L10.5 7" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const rowTemplate = node("div", { className: "flag" }, `<span class="flag-name"></span><button type="button" class="picker flag-value" aria-haspopup="listbox" aria-expanded="false"><span class="picker-label"></span>${CHEVRON}</button>`);
-  // A description that isn't certain, its tag and why, from what figma-flags
-  // wrote it from: `basis` "name" is a flag that isn't in Figma's web app,
+  const QUESTION = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M6.5 6.6a1.5 1.5 0 1 1 2.3 1.27c-.5.32-.8.63-.8 1.13"/><path d="M8 10.9v.01" stroke-width="1.3"/></svg>';
+  // Why a description isn't certain, from what figma-flags wrote it from: `basis` "name" is a flag that isn't in Figma's web app,
   // "engine" one only its canvas engine reads
   function flagUncertainty({ basis, confidence }) {
-    if (basis === "name") return ["Guess", "Guessed from its name. Only Figma's servers or other apps read it, so its code shows nothing"];
-    if (confidence === "low" && basis === "engine") return ["Guess", "Guessed from its name. Only Figma's canvas engine reads it, so its code shows nothing"];
-    if (confidence === "low") return ["Guess", "Guessed from its name. Figma's code reads it but doesn't show what it does"];
-    if (confidence === "medium") return ["Likely", "Figma's code points to this but doesn't fully show it"];
+    if (basis === "name") return "Guessed from its name. Only Figma's servers or other apps read it, so its code shows nothing.";
+    if (confidence === "low" && basis === "engine") return "Guessed from its name. Only Figma's canvas engine reads it, so its code shows nothing.";
+    if (confidence === "low") return "Guessed from its name. Figma's code reads it but doesn't show what it does.";
+    if (confidence === "medium") return "Likely right. Figma's code points to this but doesn't fully show it.";
     return null;
   }
 
   function flagRow(name, area) {
     const row = rowTemplate.cloneNode(true);
     const [label, button] = row.children;
-    const info = flagInfo[name];
+    const info = infoOf(name);
     label.textContent = name;
     label.title = name;
     const switches = catalog.switches?.[name];
@@ -3225,17 +3309,21 @@
     if (info) {
       row.classList.add("described");
       const title = node("span", { className: "flag-title", textContent: info.title });
-      const unsure = flagUncertainty(info);
-      if (unsure) {
-        const [tag, why] = unsure;
-        title.append(node("span", { className: "tag", textContent: tag, title: why }));
+      const why = flagUncertainty(info);
+      if (why) {
+        const icon = node("span", { className: "flag-why", role: "img", ariaLabel: why }, QUESTION);
+        icon.dataset.tip = why;
+        title.append(icon);
       }
       text.append(title, node("span", { className: "flag-description", textContent: info.description }));
     }
     if (switches) {
       row.classList.add("paired");
       const names = switches.map((each) => (each === name ? "the experiment of the same name" : each));
-      text.append(label, node("span", { className: "flag-experiments", textContent: `Also switches ${names.join(" and ")}`, title: "An A/B test Figma runs for the same feature. On and Off set it too, and Default leaves it as Figma has it" }));
+      const line = node("span", { className: "flag-experiments" });
+      line.append(node("span", { textContent: `Also switches ${names.join(" and ")}` }));
+      line.firstChild.dataset.tip = "An A/B test Figma runs for the same feature. On and Off set it too, and Default leaves it as Figma has it.";
+      text.append(label, line);
     } else if (info) text.append(label);
     if (text.firstChild) row.prepend(text);
     button.dataset.name = name;
@@ -3274,7 +3362,7 @@
     const byArea = new Map(FLAG_AREAS.map(({ id }) => [id, []]));
     for (const name of names) byArea.get(isExperiment(name) ? EXPERIMENTS : flagAreaOf(name)).push(name);
     // By title, as they read, and flags without one by name after them
-    const order = (name) => flagInfo[name]?.title ?? `\uffff${name}`;
+    const order = (name) => infoOf(name)?.title ?? `\uffff${name}`;
     for (const inArea of byArea.values()) inArea.sort((a, b) => order(a).localeCompare(order(b)));
     const list = document.createDocumentFragment();
     for (const [id, inArea] of byArea) {
@@ -3286,13 +3374,14 @@
       const head = node("div", { className: "flag-group", id: `flag-group-${id}`, textContent: AREA_NAMES[id] });
       head.append(n);
       group.append(head);
-      if (id === EXPERIMENTS) group.append(node("div", { className: "hint", textContent: "A/B tests Figma runs that have no flag, by their names in Figma's code" }));
+      if (id === EXPERIMENTS) group.append(node("div", { className: "hint", textContent: "A/B tests Figma runs that have no flag of their own" }));
       group.append(...inArea.map((name) => flagRow(name, id)));
       flagGroups.set(id, { group, n, size: inArea.length });
       list.append(group);
     }
     // A flag's button keeps focus in the new list
     const focused = flagList.contains(document.activeElement) ? document.activeElement.dataset.name : null;
+    hideTip();
     flagList.replaceChildren(list);
     if (focused) flagRows.get(focused)?.button.focus({ preventScroll: true });
     if (flagArea !== "all" && !flagGroups.has(flagArea)) flagArea = "all";
