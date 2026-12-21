@@ -127,8 +127,8 @@ Like the Figma desktop app's Plugins > Development > Import plugin from manifest
 
 Figma turns its features on and off for each account with feature flags, many of them experiments it tries on some people first. Settings > Figma Flags lists every flag Figma sends and switches any of them.
 
-- Each flag shows its value for your account. Switch one and Ligma keeps the change in `"figmaFlags"`, by name, over what Figma sends; a changed flag shows Figma's own value beside it. Switching it back to Figma's value drops the change. Reset All drops every change.
-- The filter finds flags by any part of their name, and All, On, Off and Changed narrow the list.
+- Like Chrome's flags page, each flag is Default, Figma's value for your account (shown as Default (On) or Default (Off)), or On or Off in its place. On and Off hold even if Figma changes its value later. Ligma keeps them in `"figmaFlags"`, by name; Default drops a flag from it. Changed flags are marked with a dot, and Reset All sets every flag back to Default.
+- Flags are grouped by area: Canvas & editing, Design systems, Prototyping & motion, Dev Mode, AI, Figma Make, FigJam, Slides, Sites, Buzz, Files & sharing, Community & plugins, Interface & onboarding, Plans & admin, Desktop & mobile, Performance & internals, and Other. Figma sends no descriptions or groups, only names, so areas are guessed from the words in each name (`dist/flag-areas.js`) and a few land in the wrong one. The area menu shows one area, the filter finds flags by any part of their name, and All, On, Off and Changed narrow the list.
 - Files take changes when they load. Reload Files reloads the open files that loaded with other changes, each once it's on screen.
 - Ligma reads the list from a file loaded in a tab, before its changes, and keeps the last one read for when no file is open. Until a file has loaded once, the page asks for one. Read while signed out, it shows the values everyone gets.
 - Flags are Figma's internal switches, so most do nothing visible, some only work for Figma staff, and some can stop files from opening. Figma reads them in the page; checks Figma's servers make aren't affected.
