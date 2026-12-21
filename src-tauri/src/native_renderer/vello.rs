@@ -158,9 +158,15 @@ pub struct Adapters {
 }
 
 impl Adapters {
+/// Held while Vello's shaders are made or GPUs found, as letting go of one
+/// found while shaders are made can deadlock NVIDIA's driver, as when the
+/// renderer's started again before the last had
+static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     pub fn find(skia: &ID3D12Device) -> Self {
         let started = std::time::Instant::now();
         let luid: LUID = unsafe { skia.GetAdapterLuid() };
+        let _starting = STARTING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let find = |compiler: wgpu::Dx12Compiler| {
             let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
             desc.backends = wgpu::Backends::DX12;
@@ -194,6 +200,7 @@ pub fn start(device: &ID3D12Device, adapter: Result<wgpu::Adapter, String>) -> s
     let _ = std::thread::Builder::new().name("native-vello-start".into()).stack_size(64 << 20).spawn(move || {
         let device = device;
         let started = std::time::Instant::now();
+        let _starting = STARTING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let made = adapter.and_then(|adapter| Vello::new(&device.0, &adapter));
         match &made {
             Ok(_) => {
