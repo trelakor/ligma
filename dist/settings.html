@@ -911,11 +911,14 @@
   .flag-title { font-weight: 550; line-height: 16px; overflow-wrap: anywhere; }
   .flag-description { color: var(--text-secondary); line-height: 16px; overflow-wrap: anywhere; }
   .flag.described .flag-name { flex: none; color: var(--text-tertiary); }
-  :is(.flag-title, .flag-name) .tag { margin-left: 4px; font-weight: var(--ligma-regular, 450); cursor: help; }
+  .flag-title .tag { margin-left: 4px; font-weight: var(--ligma-regular, 450); cursor: help; }
   .flag.described.changed .flag-name { font-weight: inherit; }
   .flag.described.changed .flag-title { font-weight: 650; }
   .flag.described.changed::before { top: 16px; }
-  .flag-value { width: 112px; justify-content: space-between; }
+  /* Its tag right after its name, which is cut off rather than the tag */
+  .flag > .flag-name { flex: 0 1 auto; }
+  .flag > .tag { flex: none; margin-left: -6px; cursor: help; }
+  .flag-value { flex: none; width: 112px; margin-left: auto; justify-content: space-between; }
   .flag-value .picker-label { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .flag:not(.changed) .flag-value .picker-label { color: var(--text-secondary); }
   .menu .note { margin-left: auto; padding-left: 16px; opacity: 0.6; font-variant-numeric: tabular-nums; }
@@ -3204,7 +3207,7 @@
     }
     // One with no flag, so figma-flags has nothing on it
     const experiment = !info && catalog.experiments?.includes(name);
-    if (experiment) label.append(node("span", { className: "tag", textContent: "Experiment", title: "An A/B test Figma runs, listed by its name in Figma's code" }));
+    if (experiment) label.after(node("span", { className: "tag", textContent: "Experiment", title: "An A/B test Figma runs, listed by its name in Figma's code" }));
     button.dataset.name = name;
     const folded = fold([name, info?.title, info?.description, experiment && "experiment"].filter(Boolean).join(" "));
     flagRows.set(name, { row, button, text: button.firstChild, area, folded, label: info?.title ?? name });

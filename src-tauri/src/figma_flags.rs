@@ -81,12 +81,13 @@ const PAGE_JS: &str = r##"(() => {
   const LINKED = { uxp_ai_agent_in_quick_actions: ["GM-TierUpgrades-2026Q3-XP-AutoOpenQuickAction", "aqua_enabled"] };
   const booleansOf = (value) => Object.keys(value ?? {}).filter((part) => typeof value[part] === "boolean");
   // The part of an experiment's value that turns it on: `enabled`, as in
-  // most and those not started yet, which have none, or its only boolean
+  // most and those not started yet, which have none, or its only part, if
+  // that's a boolean
   const switchOf = (value) => {
     if (!isObject(value)) return null;
-    if (!Object.keys(value).length || typeof value.enabled === "boolean") return "enabled";
-    const booleans = booleansOf(value);
-    return booleans.length === 1 && !("enabled" in value) ? booleans[0] : null;
+    const parts = Object.keys(value);
+    if (!parts.length || typeof value.enabled === "boolean") return "enabled";
+    return parts.length === 1 ? (booleansOf(value)[0] ?? null) : null;
   };
   // The experiments a name switches, each with the part of its value, or
   // null for `switchOf`: those that go with a flag, or only the one named.
@@ -154,7 +155,9 @@ const PAGE_JS: &str = r##"(() => {
       hashUsed = values.hash_used;
       for (const [key, config] of Object.entries(values.dynamic_configs)) {
         if (!isExperiment(config)) continue;
-        experiments.set(key, { value: isObject(config.value) ? { ...config.value } : {}, enrolled: config.is_experiment_active === true && config.is_user_in_experiment === true });
+        // In it, or put in a group of it by hand
+        const enrolled = (config.is_experiment_active === true && config.is_user_in_experiment === true) || String(config.rule_id).endsWith(":id_override");
+        experiments.set(key, { value: isObject(config.value) ? { ...config.value } : {}, enrolled });
       }
     }
     for (const name of Object.keys(figma)) {
