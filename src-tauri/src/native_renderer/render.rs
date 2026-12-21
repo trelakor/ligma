@@ -6064,7 +6064,8 @@ impl Painter {
             #[cfg(test)]
             Msg::Sleep(reply) => {
                 self.sleep();
-                let _ = reply.send(self.images.values().map(Img::bytes).sum());
+                let gone = self.vello.as_ref().map_or(0, |vello| vello.pictures_gone(&self.images));
+                let _ = reply.send(self.images.values().map(Img::bytes).sum::<usize>() + gone);
             }
             Msg::Quit => return false,
         }
@@ -6681,7 +6682,7 @@ impl Painter {
         self.fit_images(false);
         self.settle_tiles();
         if let Some(vello) = self.vello.as_mut() {
-            vello.release();
+            vello.release(&self.images);
         }
         self.spare.retain(|tex| (tex.width, tex.height) == (TILE, TILE) || Arc::strong_count(tex) > 1);
         if let Some(maker) = &self.maker {

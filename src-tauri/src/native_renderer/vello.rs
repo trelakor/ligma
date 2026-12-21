@@ -801,9 +801,11 @@ impl Vello {
         pictures + pages
     }
 
-    /// And the memory kept to pack the next view's scene into, as when
-    /// nothing's drawn for long
-    pub fn release(&mut self) {
+    /// And the memory kept to pack the next view's scene into, and pictures
+    /// of images let go of since the last view was drawn, as when nothing's
+    /// drawn for long
+    pub fn release(&mut self, images: &HashMap<String, Img>) {
+        self.drop_pictures(images);
         self.trim();
         self.renderer.free_spare();
     }
@@ -887,6 +889,22 @@ impl Vello {
         if self.kept_pictures.elapsed() < std::time::Duration::from_millis(250) {
             return;
         }
+        self.drop_pictures(images);
+    }
+
+    /// Bytes of images Skia no longer has as they were, held by pictures
+    #[cfg(test)]
+    pub fn pictures_gone(&self, images: &HashMap<String, Img>) -> usize {
+        let gone: HashMap<u32, usize> = self
+            .pictures
+            .iter()
+            .filter(|((key, _), picture)| images.get(key).is_none_or(|img| img.image.unique_id() != picture.id))
+            .map(|(_, picture)| (picture.id, picture.backend.width() as usize * picture.backend.height() as usize * 4 * 4 / 3))
+            .collect();
+        gone.values().sum()
+    }
+
+    fn drop_pictures(&mut self, images: &HashMap<String, Img>) {
         self.kept_pictures = std::time::Instant::now();
         let gone: Vec<(String, u32)> =
             self.pictures.iter().filter(|((key, _), picture)| images.get(key).is_none_or(|img| img.image.unique_id() != picture.id)).map(|(key, _)| key.clone()).collect();
