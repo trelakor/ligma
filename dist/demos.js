@@ -24,6 +24,7 @@
 
   // Demos per release, in the order of its notes
   const RELEASES = {
+    "0.50.0": ["keyboard", "keyboard-conflict", "figma-flags"],
     "0.49.0": ["adjust", "adjust-order", "adjust-paste"],
     "0.47.0": ["3d-models"],
     "0.45.0": ["fx-library", "fx-repeater", "fx-disintegrate", "fx-bitcrush", "fx-dither", "fx-halftone", "fx-modulate", "fx-chromatic", "fx-fisheye", "fx-liquify", "fx-displace", "fx-motion", "fx-glow", "fx-shadow", "fx-reflection", "fx-rim", "fx-glitter", "fx-sticker", "fx-screen", "fx-shapeFill", "fx-warp", "fx-scatter", "fx-pattern", "fx-extrude", "fx-longShadow", "fx-outline", "fx-blend", "fx-roughen", "fx-pucker", "fx-round", "fx-envelope", "fx-polar", "fx-kaleidoscope", "fx-section"],
@@ -3105,6 +3106,256 @@
       .at-8 .adj-b .o1 { opacity: 1; transition-delay: 200ms; }`,
   };
 
+  // Settings' window at its Keyboard (keyboard.js) and Figma Flags pages,
+  // cropped to the page
+  const PICK = svg('<path d="m5.5 7 2.5 2.5L10.5 7"/>');
+  const TICK = svg('<path d="m4.5 8.5 2.5 2.5 4.5-5.5"/>');
+  const KEYS = svg('<rect x="2" y="4" width="12" height="8" rx="1.5"/><path d="M4.5 6.5h.01M7 6.5h.01M9.5 6.5h.01M11.5 6.5h.01M4.5 9.5h1M7.5 9.5h3.5"/>');
+  const RESET = svg('<path d="M4 7.5A4.5 4.5 0 1 1 5.3 11"/><path d="M3.5 4.5v3h3"/>');
+  // Typed into a search box a letter at a time from step `at-<n>`, set in
+  // the scene's CSS as `.at-<n> .typed b { max-width: 1em }`
+  const typed = (text) => [...text].map((c, i) => `<b style="transition:max-width 0s ${i * 90}ms">${c === " " ? "&nbsp;" : c}</b>`).join("");
+  const keycap = (keys, cls = "") => `<span class="kc ${cls}">${keys}</span>`;
+  const kbRow = (name, info, keys, cls = "") =>
+    `<div class="kr ${cls}"><span class="kn"><b>${name}<i class="kdot"></i></b><small>${info}</small></span><span class="kk">${keys}</span><span class="kt"><i class="kreset">${RESET}</i><i class="kadd">${ICON.plus}</i></span></div>`;
+  const kbBar = (q) =>
+    `<div class="kbar"><div class="find">${ICON.search}<span class="q"><span class="ph">Filter shortcuts</span><span class="typed">${typed(q)}</span><i class="caret"></i></span><span class="clear">${CLEAR}</span><span class="kbtn">${KEYS}</span></div><span class="spick">Design${PICK}</span><span class="kchk"><i></i>Changed</span></div>`;
+  const SELECTION = (frame, group, rest = "") => `
+    <h5>Selection</h5>
+    ${kbRow("Frame selection", "Also called wrap in frame or group in frame", frame, "kframe")}
+    ${kbRow("Group selection", "Also called group layers or group objects", group, "kgroup")}
+    ${rest}`;
+  const flagRow = (title, about, guess, name, value, cls = "") =>
+    `<div class="frow ${cls}"><span class="ftext"><b>${title}${guess ? `<span class="ftag">${guess}</span>` : ""}</b><span>${about}</span><code>${name}</code></span><span class="spick fv"><span class="fvl">${value}</span>${PICK}</span></div>`;
+
+  DEMOS.keyboard = {
+    title: "Keyboard shortcuts",
+    size: [540, 300],
+    steps: [
+      { caption: "Change any Figma or Ligma shortcut", ms: 1500, at: [420, 262] },
+      { caption: "Find an action by any name for it", ms: 700, at: [160, 100] },
+      { caption: "Find an action by any name for it", ms: 400, click: true },
+      { caption: "Find an action by any name for it", ms: 1500 },
+      { caption: "Click a shortcut, then press the keys", ms: 750, at: [452, 200] },
+      { caption: "Click a shortcut, then press the keys", ms: 1300, click: true },
+      { caption: "It changes at once, in open files too", ms: 2400 },
+    ],
+    html: `
+      <div class="win spage">
+        <div class="shead">Settings</div>
+        <div class="spt">Keyboard</div>
+        ${kbBar("group")}
+        <div class="kls">
+          <div class="kl kall">
+            <h5>Ligma</h5>
+            ${kbRow("New tab", "Opens a new tab on Home, or Figma's files", keycap("⌘T"))}
+            ${kbRow("Close tab", "Closes the tab you're on, or settings when they have focus", keycap("⌘W"))}
+            ${kbRow("Show next tab", "Shows the tab to the right, round to the first after the last", keycap("⌃⇥"))}
+            ${kbRow("Show previous tab", "Shows the tab to the left, round to the last before the first", keycap("⌃⇧⇥"))}
+          </div>
+          <div class="kl kfound">
+            ${SELECTION(keycap("⌥⌘G"), `${keycap("⌘G", "kold")}${keycap('<span>Press keys</span><i class="caret"></i>', "krec")}${keycap("⌃G", "knew")}`, kbRow("Ungroup selection", "Also called unwrap", `${keycap("⌘⌫")}${keycap("⇧⌘G")}`))}
+          </div>
+        </div>
+      </div>`,
+    css: `
+      .at-2 .find { border-color: var(--brand); }
+      .at-2 .find .ph { display: none; }
+      .at-2 .find .caret { opacity: 1; animation: demo-blink 1s steps(1) infinite; }
+      .at-3 .find .typed b { max-width: 1em; }
+      .at-3 .find .clear { opacity: 1; transition-delay: 450ms; }
+      .kfound { opacity: 0; }
+      .at-3 .kall { opacity: 0; transition-delay: 450ms; }
+      .at-3 .kfound { opacity: 1; transition-delay: 450ms; }
+      .at-4 .find { border-color: transparent; }
+      .at-4 .find .caret { opacity: 0; animation: none; }
+      .at-4 .kgroup { background: var(--hover, var(--bg-secondary)); }
+      .at-4 .kgroup .kadd { opacity: 1; }
+      .krec, .knew { display: none; }
+      .at-5 .kold { display: none; }
+      .at-5 .krec { display: inline-flex; }
+      .at-6 .krec { display: none; }
+      .at-6 .knew { display: inline-flex; }
+      .at-6 .kgroup .kdot { display: block; }
+      .at-6 .kgroup .kreset { opacity: 1; }`,
+  };
+
+  DEMOS["keyboard-conflict"] = {
+    title: "Shortcuts in use",
+    size: [540, 300],
+    steps: [
+      { caption: "Keys another action has ask first", ms: 1200, at: [420, 262] },
+      { caption: "Keys another action has ask first", ms: 750, at: [506, 164] },
+      { caption: "Keys another action has ask first", ms: 1000, click: true },
+      { caption: "Keys another action has ask first", ms: 2000 },
+      { caption: "Keep Both runs both, and Replace moves them", ms: 800, at: [475, 242] },
+      { caption: "Keep Both runs both, and Replace moves them", ms: 2400, click: true },
+    ],
+    html: `
+      <div class="win spage">
+        <div class="shead">Settings</div>
+        ${kbBar("group")}
+        <div class="kl">
+          ${SELECTION(keycap("⌥⌘G", "kgone"), `${keycap("⌘G")}${keycap('<span>Press keys</span><i class="caret"></i>', "krec")}${keycap("⌥⌘G", "knew")}`, `
+            <div class="knote"><div class="kni">
+              <span><b>⌥⌘G is already Frame selection</b><small>In the Object menu. Also called wrap in frame or group in frame.</small></span>
+              <span class="knb"><small>Keep Both runs both on ⌥⌘G. Replace takes ⌥⌘G off Frame selection.</small><span class="sbtn">Cancel</span><span class="sbtn">Keep Both</span><span class="sbtn primary">Replace</span></span>
+            </div></div>
+            ${kbRow("Select children", "Also called select sublayers or select nested layers", keycap("↩"))}`)}
+        </div>
+      </div>`,
+    css: `
+      .find .typed b { max-width: 1em; }
+      .find .clear { opacity: 1; }
+      .find .ph { display: none; }
+      .at-1 .kgroup { background: var(--hover, var(--bg-secondary)); }
+      .at-1 .kgroup .kadd { opacity: 1; }
+      .krec, .knew { display: none; }
+      .at-2 .krec { display: inline-flex; }
+      .at-3 .krec { display: none; }
+      .knote { display: grid; grid-template-rows: 0fr; opacity: 0; transition: grid-template-rows 260ms var(--demo-ease), opacity 200ms; }
+      .at-3 .knote { grid-template-rows: 1fr; opacity: 1; }
+      .at-4 .primary { background: color-mix(in srgb, var(--brand) 88%, #000); }
+      .at-5 .knote { grid-template-rows: 0fr; opacity: 0; }
+      .at-5 .kgone { display: none; }
+      .at-5 .knew { display: inline-flex; }
+      .at-5 :is(.kgroup, .kframe) .kdot { display: block; }
+      .at-5 :is(.kgroup, .kframe) .kreset { opacity: 1; }
+      .at-5 .kgroup { background: none; }
+      .at-5 .kgroup .kadd { opacity: 0; }`,
+  };
+
+  DEMOS["figma-flags"] = {
+    title: "Figma flags",
+    size: [540, 300],
+    steps: [
+      { caption: "Every Figma flag, with what it does", ms: 2000, at: [420, 280] },
+      { caption: "Find one by what it does", ms: 700, at: [170, 66] },
+      { caption: "Find one by what it does", ms: 400, click: true },
+      { caption: "Find one by what it does", ms: 1600 },
+      { caption: "Default is Figma's value for your account", ms: 750, at: [452, 195] },
+      { caption: "Default is Figma's value for your account", ms: 1300, click: true },
+      { caption: "Or set it On or Off", ms: 650, at: [428, 221] },
+      { caption: "Files take it when they reload", ms: 2600, click: true },
+    ],
+    html: `
+      <div class="win spage fwin">
+        <div class="shead">Settings</div>
+        <div class="fbar">
+          <div class="find">${ICON.search}<span class="q"><span class="ph">Filter 2,082 flags</span><span class="typed">${typed("alt text")}</span><i class="caret"></i></span><span class="clear">${CLEAR}</span></div>
+          <div class="fviews"><span class="spick">All areas${PICK}</span><span class="fseg"><span class="on">All<em>2,082</em></span><span>On<em><i class="was">909</i><i class="now">910</i></em></span><span>Off<em><i class="was">1,173</i><i class="now">1,172</i></em></span><span>Changed<em><i class="was">0</i><i class="now">1</i></em></span></span></div>
+        </div>
+        <div class="fls">
+          <div class="flist fall">
+            <div class="fg">Canvas &amp; editing<em>160</em></div>
+            ${flagRow("Custom shaders", "Lets you write your own shader effects and fills in a code editor", "Likely", "custom_shaders", "Default (Off)")}
+            ${flagRow("Vector editing on 3D layers", "Lets layers with 3D transforms be edited in vector edit mode", "Likely", "vec_cartwheel_vector_edit", "Default (On)")}
+          </div>
+          <div class="flist ffound">
+            <div class="fg">Files &amp; sharing<em>1 of 73</em></div>
+            ${flagRow("Alt text for comment images", "Lets people add and view alt text on images attached to comments", "", "comments_media_alt_text", '<i class="was">Default (Off)</i><i class="now">On</i>', "falt")}
+          </div>
+        </div>
+        <div class="smenu fmenu"><span class="on">${TICK}Default (Off)</span><span class="fon">${TICK}On</span><span>${TICK}Off</span></div>
+        <div class="fapply"><span>Open files take your changes when they reload</span><span class="sbtn primary">Reload Files</span></div>
+      </div>`,
+    css: `
+      .at-2 .find { border-color: var(--brand); }
+      .at-2 .find .ph { display: none; }
+      .at-2 .find .caret { opacity: 1; animation: demo-blink 1s steps(1) infinite; }
+      .at-3 .find .typed b { max-width: 1em; }
+      .at-3 .find .clear { opacity: 1; transition-delay: 700ms; }
+      .ffound { opacity: 0; }
+      .at-3 .fall { opacity: 0; transition-delay: 700ms; }
+      .at-3 .ffound { opacity: 1; transition-delay: 700ms; }
+      .at-4 .find { border-color: transparent; }
+      .at-4 .find .caret { opacity: 0; animation: none; }
+      .at-4 .falt { background: var(--hover, var(--bg-secondary)); }
+      .at-4 .falt .fv { border-color: var(--border); }
+      .at-5 .fmenu { opacity: 1; transform: none; }
+      .at-6 .fmenu .on { background: none; color: inherit; }
+      .at-6 .fmenu .fon { background: var(--brand); color: #fff; }
+      .at-7 .fmenu { opacity: 0; transform: translateY(-4px); transition-duration: 120ms; }
+      .now { display: none; }
+      .at-7 :is(.fseg, .falt) .was { display: none; }
+      .at-7 :is(.fseg, .falt) .now { display: inline; }
+      .at-7 .falt::before { opacity: 1; }
+      .at-7 .falt b { font-weight: 650; }
+      .at-7 .falt .fvl { color: var(--text); }
+      .at-7 .falt .fv { border-color: var(--brand); }
+      .at-7 .fapply { transform: none; transition-delay: 250ms; }`,
+  };
+
+  // Settings' Keyboard and Figma Flags pages (settings.html, keyboard.js)
+  const PAGE_STYLE = `
+    .demo-scene .spage { left: 16px; top: 12px; width: 508px; height: 300px; }
+    .demo-scene .shead { display: grid; place-items: center; height: 30px; border-bottom: 1px solid var(--border); font-weight: 600; }
+    .demo-scene .spt { padding: 10px 16px 6px; font-size: 13px; font-weight: 600; line-height: 20px; }
+    .demo-scene .spick { display: flex; flex: none; align-items: center; gap: 2px; height: 24px; padding: 0 2px 0 8px; border: 1px solid transparent; border-radius: 5px; background: var(--bg-secondary); white-space: nowrap; transition: border-color 160ms; }
+    .demo-scene .spick svg { color: var(--text-secondary); }
+    .demo-scene .sbtn { display: inline-flex; flex: none; align-items: center; height: 24px; padding: 0 8px; border: 1px solid var(--border); border-radius: 5px; white-space: nowrap; transition: background-color 160ms; }
+    .demo-scene .sbtn.primary { border-color: transparent; background: var(--brand); color: #fff; font-weight: 550; }
+    .demo-scene .kdot { display: none; flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--brand); }
+    .demo-scene .smenu { position: absolute; z-index: 2; padding: 8px; border-radius: 13px; background: var(--d-menu); box-shadow: var(--d-shadow); opacity: 0; transform: translateY(-4px); transition: opacity 160ms, transform 160ms var(--demo-ease); }
+    .demo-scene .smenu > span { display: flex; align-items: center; gap: 4px; height: 24px; padding: 0 16px 0 8px; border-radius: 5px; white-space: nowrap; }
+    .demo-scene .smenu > span svg { visibility: hidden; }
+    .demo-scene .smenu > .on { background: var(--brand); color: #fff; }
+    .demo-scene .smenu > .on svg { visibility: visible; }
+
+    .demo-scene .kbar { display: flex; align-items: center; gap: 8px; margin: 8px 16px 6px; }
+    .demo-scene .kbar .find { flex: 1; min-width: 0; }
+    .demo-scene .kbtn { display: grid; flex: none; place-items: center; width: 22px; height: 22px; margin-right: 2px; color: var(--text-secondary); }
+    .demo-scene .kchk { display: flex; flex: none; align-items: center; gap: 6px; color: var(--text-secondary); white-space: nowrap; }
+    .demo-scene .kchk i { width: 12px; height: 12px; border-radius: 3px; box-shadow: inset 0 0 0 1px var(--text-secondary); }
+    .demo-scene .kls { position: relative; }
+    .demo-scene .kl { transition: opacity 200ms; }
+    .demo-scene .kls .kl { position: absolute; left: 0; right: 0; top: 0; }
+    .demo-scene .kl h5 { margin: 0; padding: 8px 16px 2px; font-size: 11px; font-weight: 600; line-height: 16px; }
+    .demo-scene .kr { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 2px 8px 2px 16px; transition: background-color 160ms; }
+    .demo-scene .kn { display: flex; flex: 1; flex-direction: column; min-width: 0; }
+    .demo-scene .kn b { display: flex; align-items: center; gap: 6px; font-weight: 450; }
+    .demo-scene .kn small { overflow: hidden; color: var(--text-secondary); font-size: 11px; white-space: nowrap; text-overflow: ellipsis; }
+    .demo-scene .kk { display: flex; flex: none; gap: 4px; }
+    .demo-scene .kc { display: inline-flex; flex: none; align-items: center; height: 20px; padding: 0 6px; border-radius: 4px; background: var(--bg-secondary); box-shadow: inset 0 0 0 1px var(--border), inset 0 -1px 0 var(--border); letter-spacing: .04em; white-space: nowrap; }
+    .demo-scene .kc.krec { padding: 0 8px; background: color-mix(in srgb, var(--brand) 14%, var(--bg)); box-shadow: inset 0 0 0 1px var(--brand); color: var(--text-secondary); }
+    .demo-scene .kc.krec .caret { width: 1px; height: 11px; margin-left: 3px; background: var(--brand); animation: demo-blink 1s steps(1) infinite; }
+    .demo-scene .kt { display: flex; flex: none; gap: 2px; width: 42px; color: var(--text-secondary); }
+    .demo-scene .kt i { display: grid; place-items: center; width: 20px; height: 20px; opacity: 0; transition: opacity 160ms; }
+    .demo-scene .kt i svg { width: 14px; height: 14px; }
+    .demo-scene .knote { margin: 0 12px 4px 16px; }
+    .demo-scene .kni { display: flex; flex-direction: column; gap: 6px; min-height: 0; overflow: hidden; border-radius: 5px; background: var(--bg-secondary); }
+    .demo-scene .kni > span:first-child { display: flex; flex-direction: column; padding: 8px 10px 0; }
+    .demo-scene .kni b { font-weight: 450; }
+    .demo-scene .kni small, .demo-scene .knb small { color: var(--text-secondary); font-size: 11px; }
+    .demo-scene .knb { display: flex; align-items: center; gap: 6px; padding: 0 6px 6px 10px; }
+    .demo-scene .knb small { flex: 1; min-width: 0; margin-right: 6px; line-height: 14px; }
+
+    .demo-scene .fwin { height: 276px; }
+    .demo-scene .fbar { display: flex; flex-direction: column; gap: 8px; padding: 10px 16px 8px; border-bottom: 1px solid var(--border); }
+    .demo-scene .fviews { display: flex; align-items: center; gap: 8px; }
+    .demo-scene .fseg { display: flex; gap: 2px; padding: 2px; border-radius: 6px; background: var(--bg-secondary); }
+    .demo-scene .fseg > span { display: flex; align-items: center; gap: 5px; height: 20px; padding: 0 7px; border-radius: 4px; color: var(--text-secondary); white-space: nowrap; }
+    .demo-scene .fseg > .on { background: var(--bg); box-shadow: 0 0 0 1px var(--border); color: var(--text); font-weight: 550; }
+    .demo-scene .fseg em { color: var(--d-text3); font-style: normal; font-variant-numeric: tabular-nums; font-weight: 450; }
+    .demo-scene .fseg > .on em { color: var(--text-secondary); }
+    .demo-scene .fseg i, .demo-scene .fv i { font-style: normal; }
+    .demo-scene .fls { position: relative; }
+    .demo-scene .flist { position: absolute; left: 0; right: 0; top: 0; transition: opacity 200ms; }
+    .demo-scene .fg { display: flex; align-items: center; gap: 6px; height: 32px; padding: 4px 16px 0; font-weight: 600; }
+    .demo-scene .fg em { color: var(--text-secondary); font-style: normal; font-weight: 450; }
+    .demo-scene .frow { position: relative; display: flex; align-items: center; gap: 12px; padding: 8px 16px; transition: background-color 160ms; }
+    .demo-scene .frow::before { content: ""; position: absolute; left: 6px; top: 14px; width: 5px; height: 5px; border-radius: 50%; background: var(--brand); opacity: 0; }
+    .demo-scene .ftext { display: flex; flex: 1; flex-direction: column; gap: 2px; min-width: 0; }
+    .demo-scene .ftext b { font-weight: 550; }
+    .demo-scene .ftext > span { color: var(--text-secondary); }
+    .demo-scene .ftag { display: inline-block; margin-left: 4px; padding: 0 5px; border-radius: 4px; background: var(--bg-secondary); color: var(--text-secondary); font-weight: 450; line-height: 16px; vertical-align: top; }
+    .demo-scene .ftext code { color: var(--d-text3); font: 11px/16px "Roboto Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .demo-scene .fv { justify-content: space-between; width: 112px; }
+    .demo-scene .fvl { color: var(--text-secondary); }
+    .demo-scene .fmenu { left: 356px; top: 167px; min-width: 156px; }
+    .demo-scene .fapply { position: absolute; left: 0; right: 0; bottom: 0; display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 44px; padding: 8px 16px; border-top: 1px solid var(--border); background: var(--bg); transform: translateY(100%); transition: transform 300ms var(--demo-ease); }
+  `;
+
   // Shared by every scene and the carousel
   const STYLE = `
     .demos {
@@ -3393,7 +3644,7 @@
     const at = mode === "light" ? '[data-mode="light"]' : "";
     return `.demo-themes${at} .ted { ${themeVars("figma", mode)} } .demo-themes.at-2${at} .ted { ${themeVars("grove", mode)} } .demo-themes.at-4${at} .ted { ${themeVars("lagoon", mode)} }`;
   }).join("\n");
-  const CSS = STYLE + FX_STYLE + TOOLBAR_STYLE + ADJUST_STYLE + sceneStyle + themeStyle;
+  const CSS = STYLE + FX_STYLE + TOOLBAR_STYLE + ADJUST_STYLE + PAGE_STYLE + sceneStyle + themeStyle;
   const style = document.createElement("style");
   style.textContent = CSS;
   document.head.append(style);

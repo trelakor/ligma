@@ -35,6 +35,7 @@
     --switch-off: rgba(255, 255, 255, 0.2);
     --hover: rgba(255, 255, 255, 0.06);
     --danger: #f24822;
+    --warning: #ffc21a;
     /* Figma's menus */
     --menu: #1e1e1e;
     --menu-text: #ffffff;
@@ -52,14 +53,15 @@
       --text-tertiary: rgba(0, 0, 0, 0.3);
       --switch-off: rgba(0, 0, 0, 0.18);
       --hover: rgba(0, 0, 0, 0.04);
+      --warning: #b86200;
       --menu: #ffffff;
       --menu-text: rgba(0, 0, 0, 0.9);
       --menu-shadow: 0 0 0.5px rgba(0, 0, 0, 0.15), 0 5px 17px rgba(0, 0, 0, 0.2), 0 2px 7px rgba(0, 0, 0, 0.15);
     }
   }
   /* Set by `applyTheme` from the theme's background */
-  :root.dark { color-scheme: dark; --switch-off: rgba(255, 255, 255, 0.2); --hover: rgba(255, 255, 255, 0.06); --menu: #1e1e1e; --menu-text: #ffffff; --menu-shadow: 0 5px 17px rgba(0, 0, 0, 0.2), 0 2px 7px rgba(0, 0, 0, 0.15), inset 0 0 0 0.5px rgba(255, 255, 255, 0.12); }
-  :root.light { color-scheme: light; --switch-off: rgba(0, 0, 0, 0.18); --hover: rgba(0, 0, 0, 0.04); --menu: #ffffff; --menu-text: rgba(0, 0, 0, 0.9); --menu-shadow: 0 0 0.5px rgba(0, 0, 0, 0.15), 0 5px 17px rgba(0, 0, 0, 0.2), 0 2px 7px rgba(0, 0, 0, 0.15); }
+  :root.dark { color-scheme: dark; --switch-off: rgba(255, 255, 255, 0.2); --hover: rgba(255, 255, 255, 0.06); --warning: #ffc21a; --menu: #1e1e1e; --menu-text: #ffffff; --menu-shadow: 0 5px 17px rgba(0, 0, 0, 0.2), 0 2px 7px rgba(0, 0, 0, 0.15), inset 0 0 0 0.5px rgba(255, 255, 255, 0.12); }
+  :root.light { color-scheme: light; --switch-off: rgba(0, 0, 0, 0.18); --hover: rgba(0, 0, 0, 0.04); --warning: #b86200; --menu: #ffffff; --menu-text: rgba(0, 0, 0, 0.9); --menu-shadow: 0 0 0.5px rgba(0, 0, 0, 0.15), 0 5px 17px rgba(0, 0, 0, 0.2), 0 2px 7px rgba(0, 0, 0, 0.15); }
 
   * { box-sizing: border-box; margin: 0; }
   html, body { height: 100%; background: var(--bg); }
@@ -841,6 +843,10 @@
   .segmented .n { color: var(--text-tertiary); font-variant-numeric: tabular-nums; font-weight: var(--ligma-regular, 450); }
   .segmented button[aria-pressed="true"] .n { color: var(--text-secondary); }
   .segmented button:disabled { color: var(--text-tertiary); }
+  /* What to expect before switching any */
+  .flag-warning { display: flex; gap: 8px; margin: 4px 16px 8px; padding: 8px 10px; border-radius: 6px; background: color-mix(in srgb, var(--warning) 10%, var(--bg)); text-wrap: pretty; }
+  .flag-warning svg { flex: none; color: var(--warning); }
+  .flag-warning b { font-weight: 600; }
   .flag-source { display: flex; align-items: center; gap: 12px; min-height: 28px; padding: 0 16px 4px; }
   .flag-source .hint { flex: 1; min-width: 0; margin: 0; }
   .flag-list { flex: 1; padding-bottom: 12px; }
@@ -903,7 +909,7 @@
   .flag-title { font-weight: 550; line-height: 16px; overflow-wrap: anywhere; }
   .flag-description { color: var(--text-secondary); line-height: 16px; overflow-wrap: anywhere; }
   .flag.described .flag-name { flex: none; color: var(--text-tertiary); }
-  .flag-guess { color: var(--text-tertiary); }
+  .flag-title .tag { margin-left: 4px; font-weight: var(--ligma-regular, 450); cursor: help; }
   .flag.described.changed .flag-name { font-weight: inherit; }
   .flag.described.changed .flag-title { font-weight: 650; }
   .flag.described.changed::before { top: 16px; }
@@ -1550,9 +1556,13 @@
     <div class="page-title">Figma Flags</div>
     <section id="figma-flags">
       <div class="row" data-keywords="feature flags experiments ab tests a/b statsig rollout beta hidden features labs">
-        <span class="label">Figma turns features on and off for each account, often to test them on some people first. Switch any of them here. Files pick up changes when they reload.
-          <div class="hint">Figma names these for its engineers and gives no descriptions. Titles and descriptions come from trelakor/figma-flags on GitHub, written from Figma's own code, and some are guessed from a flag's name. Some flags only work for Figma staff, and some can stop files from opening.</div>
+        <span class="label">Turn Figma's features on or off, including ones it's still testing
+          <div class="hint">Descriptions come from trelakor/figma-flags on GitHub</div>
         </span>
+      </div>
+      <div class="flag-warning" role="note">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7.13 2.5a1 1 0 0 1 1.74 0l5.2 9a1 1 0 0 1-.87 1.5H2.8a1 1 0 0 1-.87-1.5z"/><path d="M8 6.5v2.5M8 11h.01"/></svg>
+        <span><b>Experimental.</b> Flags are Figma's internal switches, so many won't change anything you can see, and some can break features or stop files from opening. Change a few at a time, and use Reset All if something goes wrong.</span>
       </div>
       <div class="flag-source">
         <span class="hint" id="flag-source" aria-live="polite"></span>
@@ -3157,14 +3167,14 @@
 
   const CHEVRON = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m5.5 7 2.5 2.5L10.5 7" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const rowTemplate = node("div", { className: "flag" }, `<span class="flag-name"></span><button type="button" class="picker flag-value" aria-haspopup="listbox" aria-expanded="false"><span class="picker-label"></span>${CHEVRON}</button>`);
-  // Why a description isn't certain, from what figma-flags wrote it from:
-  // `basis` "name" is a flag that isn't in Figma's web app, "engine" one only
-  // its canvas engine reads. figma-flags' tables say the same
+  // A description that isn't certain, its tag and why, from what figma-flags
+  // wrote it from: `basis` "name" is a flag that isn't in Figma's web app,
+  // "engine" one only its canvas engine reads
   function flagUncertainty({ basis, confidence }) {
-    if (basis === "name") return "Guessed from its name: it's read outside Figma's web app, by its servers or other apps";
-    if (confidence === "low" && basis === "engine") return "Guessed from its name: only Figma's canvas engine reads it, which shows nothing more";
-    if (confidence === "low") return "Guessed from its name: Figma's code reads it without showing what it does";
-    if (confidence === "medium") return "Likely: Figma's code points to this without fully showing it";
+    if (basis === "name") return ["Guess", "Guessed from its name. Only Figma's servers or other apps read it, so its code shows nothing"];
+    if (confidence === "low" && basis === "engine") return ["Guess", "Guessed from its name. Only Figma's canvas engine reads it, so its code shows nothing"];
+    if (confidence === "low") return ["Guess", "Guessed from its name. Figma's code reads it but doesn't show what it does"];
+    if (confidence === "medium") return ["Likely", "Figma's code points to this but doesn't fully show it"];
     return null;
   }
 
@@ -3177,10 +3187,13 @@
     if (info) {
       row.classList.add("described");
       const text = node("div", { className: "flag-text" });
-      const description = node("span", { className: "flag-description", textContent: info.description });
-      const why = flagUncertainty(info);
-      if (why) description.append(node("span", { className: "flag-guess", textContent: ` · ${why}` }));
-      text.append(node("span", { className: "flag-title", textContent: info.title }), description, label);
+      const title = node("span", { className: "flag-title", textContent: info.title });
+      const unsure = flagUncertainty(info);
+      if (unsure) {
+        const [tag, why] = unsure;
+        title.append(node("span", { className: "tag", textContent: tag, title: why }));
+      }
+      text.append(title, node("span", { className: "flag-description", textContent: info.description }), label);
       row.prepend(text);
     }
     button.dataset.name = name;
@@ -3286,8 +3299,8 @@
     $("flag-source").textContent = !catalog
       ? ""
       : catalog.signedIn
-        ? `Your account's flags, read from Figma ${when(catalog.readAt)}`
-        : `Read while signed out, so these are the values everyone gets. Sign in and open a file to see your account's.`;
+        ? `Your flags, read ${when(catalog.readAt)}`
+        : `Everyone's flags, read while signed out. Sign in and open a file to see yours.`;
     $("flag-apply").hidden = !flagsWaiting;
     $("flag-apply-text").textContent = "Open files take your changes when they reload";
   }
