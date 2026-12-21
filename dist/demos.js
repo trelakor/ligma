@@ -3126,7 +3126,7 @@
     ${kbRow("Group selection", "Also called group layers or group objects", group, "kgroup")}
     ${rest}`;
   const flagRow = (title, about, guess, name, value, cls = "") =>
-    `<div class="frow ${cls}"><span class="ftext"><b>${title}</b><span>${about}${guess ? `<em> · ${guess}</em>` : ""}</span><code>${name}</code></span><span class="spick fv"><span class="fvl">${value}</span>${PICK}</span></div>`;
+    `<div class="frow ${cls}"><span class="ftext"><b>${title}${guess ? `<span class="ftag">${guess}</span>` : ""}</b><span>${about}</span><code>${name}</code></span><span class="spick fv"><span class="fvl">${value}</span>${PICK}</span></div>`;
 
   DEMOS.keyboard = {
     title: "Keyboard shortcuts",
@@ -3248,8 +3248,8 @@
         <div class="fls">
           <div class="flist fall">
             <div class="fg">Canvas &amp; editing<em>160</em></div>
-            ${flagRow("Custom shaders", "Lets you write your own shader effects and fills in a code editor", "Likely: Figma's code points to this without fully showing it", "custom_shaders", "Default (Off)")}
-            ${flagRow("Vector editing on 3D layers", "Lets layers with 3D transforms be edited in vector edit mode", "Likely: Figma's code points to this without fully showing it", "vec_cartwheel_vector_edit", "Default (On)")}
+            ${flagRow("Custom shaders", "Lets you write your own shader effects and fills in a code editor", "Likely", "custom_shaders", "Default (Off)")}
+            ${flagRow("Vector editing on 3D layers", "Lets layers with 3D transforms be edited in vector edit mode", "Likely", "vec_cartwheel_vector_edit", "Default (On)")}
           </div>
           <div class="flist ffound">
             <div class="fg">Files &amp; sharing<em>1 of 73</em></div>
@@ -3348,7 +3348,7 @@
     .demo-scene .ftext { display: flex; flex: 1; flex-direction: column; gap: 2px; min-width: 0; }
     .demo-scene .ftext b { font-weight: 550; }
     .demo-scene .ftext > span { color: var(--text-secondary); }
-    .demo-scene .ftext em { color: var(--d-text3); font-style: normal; }
+    .demo-scene .ftag { display: inline-block; margin-left: 4px; padding: 0 5px; border-radius: 4px; background: var(--bg-secondary); color: var(--text-secondary); font-weight: 450; line-height: 16px; vertical-align: top; }
     .demo-scene .ftext code { color: var(--d-text3); font: 11px/16px "Roboto Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
     .demo-scene .fv { justify-content: space-between; width: 112px; }
     .demo-scene .fvl { color: var(--text-secondary); }
