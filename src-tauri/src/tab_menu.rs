@@ -6,12 +6,19 @@
 //! `show` keeps the items and has the page `refresh`. The page fetches
 //! them (`get_menu`), draws them, and reports its size (`menu_ready`);
 //! only then is the window placed at the cursor and shown. It hides when
-//! it loses focus, and `menu_pick` runs the chosen item through the
-//! menu's `Pick`: `tabs::on_menu` for a tab's menu. Toolbar modes (see
-//! toolbar.rs) use it too, with checked items, and image adjustments (see
-//! adjustments.rs), with shortcuts and items that can't be picked
+//! it loses focus, stops being the window in front or its window
+//! minimizes or moves (`watch`), and `menu_pick` runs the chosen item
+//! through the menu's `Pick`: `tabs::on_menu` for a tab's menu. Toolbar
+//! modes (see toolbar.rs) use it too, with checked items, and image
+//! adjustments (see adjustments.rs), with shortcuts and items that can't
+//! be picked
+//!
+//! Each menu has a `seq` the page sends back, so under load an answer
+//! for an earlier menu can't show, place or pick from a later one
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use serde::Serialize;
 use tauri::{
@@ -20,6 +27,7 @@ use tauri::{
 };
 
 pub const WINDOW: &str = "tab-menu";
+const TITLE: &str = "Tab Menu";
 
 /// A menu item: the action `tabs::on_menu` runs, and its text. None is a
 /// separator
@@ -42,6 +50,8 @@ pub struct Extras {
 /// The menu being opened or shown
 struct Open {
     tab: u32,
+    /// Tells a page's answer for this menu from one for an earlier menu
+    seq: u64,
     items: Vec<Item>,
     extras: Extras,
     pick: Pick,
@@ -49,9 +59,19 @@ struct Open {
     at: PhysicalPosition<f64>,
     /// The window it's for, which it's kept above
     owner: Window,
+    /// Where `owner` was when it was asked for, so a move while the menu
+    /// is drawn dismisses it too (see `watch`)
+    owner_at: Option<PhysicalPosition<i32>>,
 }
 
 static OPEN: Mutex<Option<Open>> = Mutex::new(None);
+static SEQ: AtomicU64 = AtomicU64::new(0);
+/// Held while the window is looked up and made. Tauri only registers a
+/// window once it's built, so two menus opened quickly could each build
+/// one, and the one it doesn't keep is never hidden again
+static MAKING: Mutex<()> = Mutex::new(());
+/// The menu last shown, which losing focus dismisses
+static SHOWN: AtomicU64 = AtomicU64::new(0);
 
 /// Opens a menu for tab `tab` at the cursor. With `extras.checked`, every
 /// item can be checked, and those it names are
@@ -62,7 +82,17 @@ pub fn show(app: &AppHandle, tab: u32, items: Vec<Item>, extras: Extras, pick: P
     let Some(owner) = crate::tabs::window_of(app, tab).or_else(|| crate::tabs::focused_window(app)) else {
         return Ok(());
     };
-    *OPEN.lock().unwrap() = Some(Open { tab, items, extras, pick, at, owner: owner.clone() });
+    let owner_at = owner.inner_position().ok();
+    // Numbered under the lock, so of two menus opened at once the one kept
+    // is the later
+    {
+        let mut open = OPEN.lock().unwrap();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+        *open = Some(Open { tab, seq, items, extras, pick, at, owner: owner.clone(), owner_at });
+    }
+    let _making = MAKING.lock().unwrap();
+    // Any menu still up goes until this one is drawn
+    hide_window(app);
     if let Some(window) = app.get_webview_window(WINDOW) {
         window.set_zoom(crate::tabs::scale(app))?;
         return window.eval("window.refresh?.()");
@@ -71,7 +101,7 @@ pub fn show(app: &AppHandle, tab: u32, items: Vec<Item>, extras: Extras, pick: P
     let main = owner;
     #[allow(unused_mut)]
     let mut builder = WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::App("menu.html".into()))
-        .title("Tab Menu")
+        .title(TITLE)
         .inner_size(200.0, 100.0)
         .visible(false)
         .decorations(false)
@@ -112,10 +142,11 @@ pub fn show(app: &AppHandle, tab: u32, items: Vec<Item>, extras: Extras, pick: P
     let menu = window.clone();
     window.on_window_event(move |event| {
         // Only a shown menu: the new window can lose focus before it's
-        // shown, while the page is still asking for its items
+        // shown, while the page is still asking for its items. And only
+        // that menu, not one opened since
         if let WindowEvent::Focused(false) = event {
             if menu.is_visible().unwrap_or(false) {
-                hide(&handle);
+                dismiss(&handle, SHOWN.load(Ordering::Relaxed));
             }
         }
     });
@@ -127,13 +158,40 @@ pub fn is_open() -> bool {
     OPEN.lock().unwrap().is_some()
 }
 
-/// Hides the menu, if shown
+fn is_open_seq(seq: u64) -> bool {
+    OPEN.lock().unwrap().as_ref().is_some_and(|open| open.seq == seq)
+}
+
+/// Hides the menu. Whether or not one is open: a menu shown just as it was
+/// dismissed would otherwise stay on screen
 pub fn hide(app: &AppHandle) {
     OPEN.lock().unwrap().take();
+    hide_window(app);
+}
+
+/// Hides menu `seq`, unless a later one has been opened since. On the main
+/// thread, like showing one (see `menu_ready`), so a dismissal can't land
+/// after a later menu is shown and hide that
+fn dismiss(app: &AppHandle, seq: u64) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let mut open = OPEN.lock().unwrap();
+        if open.as_ref().is_none_or(|open| open.seq == seq) {
+            open.take();
+            drop(open);
+            hide_window(&handle);
+        }
+    });
+}
+
+fn hide_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(WINDOW) {
         release(&window);
         let _ = window.hide();
     }
+    // And any menu window Tauri lost track of
+    #[cfg(windows)]
+    crate::frame::hide_titled(TITLE);
 }
 
 /// Closes the menu window, for when the main window goes
@@ -172,6 +230,7 @@ fn from_menu(webview: &Webview) -> bool {
 
 #[derive(Serialize)]
 pub struct Menu {
+    seq: u64,
     /// `[action, text]`, or null for a separator
     items: Vec<Item>,
     #[serde(flatten)]
@@ -185,20 +244,22 @@ pub async fn get_menu(app: AppHandle, webview: Webview) -> Option<Menu> {
     if !from_menu(&webview) {
         return None;
     }
-    let (items, extras) = OPEN.lock().unwrap().as_ref().map(|open| (open.items.clone(), open.extras.clone()))?;
+    let (seq, items, extras) =
+        OPEN.lock().unwrap().as_ref().map(|open| (open.seq, open.items.clone(), open.extras.clone()))?;
     // A zoom set before the page loaded doesn't last
     let _ = webview.set_zoom(crate::tabs::scale(&app));
-    Some(Menu { items, extras, theme: crate::tabs::theme(&app) })
+    Some(Menu { seq, items, extras, theme: crate::tabs::theme(&app) })
 }
 
-/// The page has drawn the menu at `width` by `height` CSS pixels: place it
-/// at the cursor, inside the screen, and show it
+/// The page has drawn menu `seq` at `width` by `height` CSS pixels: place
+/// it at the cursor, inside the screen, and show it
 #[tauri::command]
-pub async fn menu_ready(app: AppHandle, webview: Webview, width: f64, height: f64) {
+pub async fn menu_ready(app: AppHandle, webview: Webview, seq: u64, width: f64, height: f64) {
     if !from_menu(&webview) {
         return;
     }
-    let Some((at, owner)) = OPEN.lock().unwrap().as_ref().map(|open| (open.at, open.owner.clone())) else {
+    let open = OPEN.lock().unwrap().as_ref().filter(|open| open.seq == seq).map(|open| (open.at, open.owner.clone(), open.owner_at));
+    let Some((at, owner, owner_at)) = open else {
         return;
     };
     let Some(window) = app.get_webview_window(WINDOW) else {
@@ -224,14 +285,64 @@ pub async fn menu_ready(app: AppHandle, webview: Webview, width: f64, height: f6
             y = (y - h).max(top);
         }
     }
-    // No accent-colored border
+    // On the main thread, in turn with `dismiss`, so an earlier menu's
+    // answer can't show the window after a later one's has
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if !is_open_seq(seq) {
+            return;
+        }
+        // No accent-colored border
+        #[cfg(windows)]
+        crate::frame::match_theme(&window);
+        let _ = window.set_size(LogicalSize::new(width, height));
+        let _ = window.set_position(PhysicalPosition::new(x.round() as i32, y.round() as i32));
+        set_owner(&window, &owner);
+        SHOWN.store(seq, Ordering::Relaxed);
+        let _ = window.show();
+        let _ = window.set_focus();
+        // Hidden from another thread while it was being shown. A later
+        // menu shows itself
+        if !is_open_seq(seq) {
+            hide_window(&handle);
+            return;
+        }
+        std::thread::spawn(move || watch(&handle, seq, &owner, owner_at, &window));
+    });
+}
+
+/// Hides menu `seq` once its window minimizes, hides or moves from
+/// `start`, or, on Windows, once the menu isn't the window in front. Losing
+/// focus hides it too, but under load a menu can be shown after the click
+/// elsewhere that should have dismissed it, and then it never gets focus to
+/// lose
+fn watch(app: &AppHandle, seq: u64, owner: &Window, start: Option<PhysicalPosition<i32>>, window: &WebviewWindow) {
     #[cfg(windows)]
-    crate::frame::match_theme(&window);
-    let _ = window.set_size(LogicalSize::new(width, height));
-    let _ = window.set_position(PhysicalPosition::new(x.round() as i32, y.round() as i32));
-    set_owner(&window, &owner);
-    let _ = window.show();
-    let _ = window.set_focus();
+    let mut was_foreground = false;
+    #[cfg(not(windows))]
+    let _ = window;
+    for tick in 0u32.. {
+        std::thread::sleep(Duration::from_millis(150));
+        if !is_open_seq(seq) {
+            return;
+        }
+        let gone = owner.is_minimized().unwrap_or(true)
+            || !owner.is_visible().unwrap_or(false)
+            || owner.inner_position().ok() != start;
+        // A second to come to the front, for a slow `set_focus`
+        #[cfg(windows)]
+        let gone = gone || {
+            let foreground = crate::frame::is_foreground(window);
+            was_foreground |= foreground;
+            !foreground && (was_foreground || tick >= 6)
+        };
+        #[cfg(not(windows))]
+        let _ = tick;
+        if gone {
+            dismiss(app, seq);
+            return;
+        }
+    }
 }
 
 /// Keeps `window`, the tab menu or preview, above `owner` from now on, for
@@ -297,16 +408,21 @@ unsafe fn set_parent(ns_window: *mut objc2::runtime::AnyObject, parent: *mut obj
     let _: () = msg_send![parent, addChildWindow: ns_window, ordered: 1isize];
 }
 
-/// Runs `action` from the menu, or just closes it when None (Esc)
+/// Runs `action` from menu `seq`, or just closes it when None (Esc). A pick
+/// from an earlier menu, made before the page drew a later one, is dropped
 #[tauri::command]
-pub async fn menu_pick(app: AppHandle, webview: Webview, action: Option<String>) {
+pub async fn menu_pick(app: AppHandle, webview: Webview, seq: u64, action: Option<String>) {
     if !from_menu(&webview) {
         return;
     }
-    let open = OPEN.lock().unwrap().take();
-    if let Some(window) = app.get_webview_window(WINDOW) {
-        let _ = window.hide();
-    }
+    let open = {
+        let mut open = OPEN.lock().unwrap();
+        if open.as_ref().is_some_and(|open| open.seq != seq) {
+            return;
+        }
+        open.take()
+    };
+    hide_window(&app);
     let (Some(open), Some(action)) = (open, action) else {
         return;
     };
