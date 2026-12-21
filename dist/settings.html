@@ -2991,7 +2991,7 @@
   const AREA_NAMES = Object.fromEntries(window.LIGMA_FLAG_AREAS.map(({ id, name }) => [id, name]));
   // { flags, signedIn, readAt }, or null until a file has loaded once
   let catalog = null;
-  // Each flag's { title, description, area, confidence }, from the
+  // Each flag's { title, description, area, confidence, basis }, from the
   // figma-flags repository, which writes them from Figma's own code and
   // keeps them up to date. Kept here for a day, and used as kept offline
   const FLAG_INFO_URL = "https://raw.githubusercontent.com/trelakor/figma-flags/main/flags.json";
@@ -3014,7 +3014,7 @@
       const next = {};
       for (const [name, flag] of Object.entries(flags ?? {})) {
         if (typeof flag?.title !== "string" || typeof flag.description !== "string") continue;
-        next[name] = { title: flag.title, description: flag.description, area: flag.area, confidence: flag.confidence };
+        next[name] = { title: flag.title, description: flag.description, area: flag.area, confidence: flag.confidence, basis: flag.basis };
       }
       flagInfo = next;
       flagInfoAt = Date.now();
@@ -3157,7 +3157,10 @@
       row.classList.add("described");
       const text = node("div", { className: "flag-text" });
       const description = node("span", { className: "flag-description", textContent: info.description });
-      if (info.confidence === "low") description.append(node("span", { className: "flag-guess", textContent: " · Guessed from its name" }));
+      // "name" is a flag that isn't in Figma's web app at all, read only by
+      // its servers or other apps, so its name was all there was to go on
+      const guess = info.basis === "name" ? " · Not in Figma's web app, so guessed from its name" : info.confidence === "low" ? " · Guessed from its name" : "";
+      if (guess) description.append(node("span", { className: "flag-guess", textContent: guess }));
       text.append(node("span", { className: "flag-title", textContent: info.title }), description, label);
       row.prepend(text);
     }
