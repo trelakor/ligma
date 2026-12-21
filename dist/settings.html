@@ -958,6 +958,11 @@
   .flag-any::placeholder { color: var(--text-secondary); }
   .flag-any:hover { border-color: var(--border); }
   .flag-any:focus { border-color: var(--brand); outline: none; }
+  /* Opens the experiments with nothing to set, at the end of theirs */
+  .flag-more { min-height: 40px; padding-block: 8px; color: var(--text-secondary); }
+  .flag-more[hidden] { display: none; }
+  .flag-more:hover { color: var(--text); }
+  .flag-more:focus-visible { outline-offset: -2px; }
   .flag-none { flex: none; width: 112px; padding-left: 8px; color: var(--text-tertiary); }
   .menu .note { margin-left: auto; padding-left: 16px; opacity: 0.6; font-variant-numeric: tabular-nums; }
   .flag-skeleton { height: 32px; padding: 11px 16px; }
@@ -3162,6 +3167,7 @@
   let flagsLoadAgain = false;
   let flagView = "all";
   let flagArea = "all";
+  let unavailableShown = false;
   // Changed since files were last asked to reload. Open files say so too,
   // when the list is read
   let flagsWaiting = false;
@@ -3178,6 +3184,7 @@
   const flagRows = new Map();
   const flagGroups = new Map();
   let flagNames = "";
+  const settableRows = () => [...flagRows.keys()].filter(hasSwitch).length;
   const flagChanges = () => settings?.figmaFlags ?? {};
   // The versions picked, for experiments' parts that aren't on or off
   const variantChanges = () => settings?.figmaVariants ?? {};
@@ -3362,6 +3369,7 @@
 
   const CHEVRON = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m5.5 7 2.5 2.5L10.5 7" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const rowTemplate = node("div", { className: "flag" }, `<span class="flag-name"></span><button type="button" class="picker flag-value" aria-haspopup="listbox" aria-expanded="false"><span class="picker-label"></span>${CHEVRON}</button>`);
+  const MORE = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.5 4.5 10 8l-3.5 3.5"/></svg>';
   const QUESTION = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M6.5 6.6a1.5 1.5 0 1 1 2.3 1.27c-.5.32-.8.63-.8 1.13"/><path d="M8 10.9v.01" stroke-width="1.3"/></svg>';
   // Why a description isn't certain, from what figma-flags wrote it from: `basis` "name" is a flag that isn't in Figma's web app,
   // "engine" one only its canvas engine reads
@@ -3464,7 +3472,8 @@
     for (const name of names) byArea.get(isExperiment(name) ? EXPERIMENTS : flagAreaOf(name)).push(name);
     // By title, as they read, and flags without one by name after them
     const order = (name) => infoOf(name)?.title ?? `\uffff${name}`;
-    for (const inArea of byArea.values()) inArea.sort((a, b) => order(a).localeCompare(order(b)));
+    // Experiments with nothing to set go last, behind a button
+    for (const inArea of byArea.values()) inArea.sort((a, b) => hasSwitch(b) - hasSwitch(a) || order(a).localeCompare(order(b)));
     const list = document.createDocumentFragment();
     for (const [id, inArea] of byArea) {
       if (!inArea.length) continue;
@@ -3476,15 +3485,20 @@
       head.append(n);
       group.append(head);
       if (id === EXPERIMENTS) group.append(node("div", { className: "hint", textContent: "Figma's A/B tests, including those it isn't running for you" }));
+      const size = inArea.filter(hasSwitch).length;
       group.append(...inArea.map((name) => flagRow(name, id)));
-      flagGroups.set(id, { group, n, size: inArea.length });
+      const more = size < inArea.length ? node("button", { type: "button", className: "kb-more flag-more" }, `${MORE}<span></span>`) : null;
+      if (more) flagRows.get(inArea[size]).row.before(more);
+      flagGroups.set(id, { group, n, size, all: inArea.length, more });
       list.append(group);
     }
     // A flag's button keeps focus in the new list
     const focused = flagList.contains(document.activeElement) ? document.activeElement.dataset.name : null;
+    const onMore = document.activeElement?.matches(".flag-more");
     hideTip();
     flagList.replaceChildren(list);
     if (focused) flagRows.get(focused)?.button.focus({ preventScroll: true });
+    else if (onMore) flagList.querySelector(".flag-more")?.focus({ preventScroll: true });
     if (flagArea !== "all" && !flagGroups.has(flagArea)) flagArea = "all";
   }
 
@@ -3542,9 +3556,11 @@
       }
       row.classList.toggle("changed", change !== null);
       if (flagArea !== "all" && area !== flagArea) continue;
-      total++;
-      if (flagOn(name)) on++;
-      else if (hasSwitch(name)) off++;
+      if (hasSwitch(name)) {
+        total++;
+        if (flagOn(name)) on++;
+        else off++;
+      }
       changed += isChanged(name);
     }
     const counts = { all: total, on, off, changed };
@@ -3555,7 +3571,7 @@
     areaButton.disabled = !catalog;
     areaButton.querySelector(".picker-label").textContent = flagArea === "all" ? "All areas" : AREA_NAMES[flagArea];
     flagFilter.disabled = !catalog;
-    flagFilter.placeholder = catalog ? `Filter ${count.format(flagRows.size)} flags` : "Filter flags";
+    flagFilter.placeholder = catalog ? `Filter ${count.format(settableRows())} flags` : "Filter flags";
     $("flags-reset").hidden = changedAnywhere === 0;
     $("flags-export").disabled = !catalog && changedAnywhere === 0;
     $("flags-reset").textContent = `Reset All (${count.format(changedAnywhere)})`;
@@ -3581,14 +3597,22 @@
         (flagView === "on" && flagOn(name)) ||
         (flagView === "off" && hasSwitch(name) && !flagOn(name)) ||
         (flagView === "changed" && isChanged(name));
-      row.hidden = (flagArea !== "all" && area !== flagArea) || !inView || !terms.every((term) => folded.includes(term));
-      if (!row.hidden) shownIn.set(area, (shownIn.get(area) ?? 0) + 1);
+      // The filter finds those with nothing to set too
+      const closed = !hasSwitch(name) && flagView === "all" && !terms.length && !unavailableShown;
+      row.hidden = (flagArea !== "all" && area !== flagArea) || !inView || closed || !terms.every((term) => folded.includes(term));
+      if (!row.hidden && (hasSwitch(name) || flagView !== "all" || terms.length)) shownIn.set(area, (shownIn.get(area) ?? 0) + 1);
     }
     let shown = 0;
-    for (const [id, { group, n, size }] of flagGroups) {
+    for (const [id, { group, n, size, all, more }] of flagGroups) {
       const visible = shownIn.get(id) ?? 0;
+      const of = terms.length ? all : size;
       group.hidden = visible === 0;
-      n.textContent = visible === size ? count.format(size) : `${count.format(visible)} of ${count.format(size)}`;
+      n.textContent = visible === of ? count.format(of) : `${count.format(visible)} of ${count.format(of)}`;
+      if (more) {
+        more.hidden = flagView !== "all" || terms.length > 0;
+        more.setAttribute("aria-expanded", unavailableShown);
+        more.lastChild.textContent = `${unavailableShown ? "Hide" : "Show"} unavailable (${count.format(all - size)})`;
+      }
       shown += visible;
     }
     flagList.querySelector(".flag-empty")?.remove();
@@ -3644,6 +3668,10 @@
   }
 
   flagList.addEventListener("click", (e) => {
+    if (e.target.closest(".flag-more")) {
+      unavailableShown = !unavailableShown;
+      return filterFlags();
+    }
     const button = e.target.closest(".flag-value");
     if (!button) return;
     if (menu?.button === button) return closeMenu();
@@ -3686,7 +3714,7 @@
   });
   const openAreas = () => {
     const sizes = [...flagGroups].map(([id, { size }]) => [id, AREA_NAMES[id], count.format(size)]);
-    openMenu(areaButton, "Area", [["all", "All areas", count.format(flagRows.size)], ...sizes], flagArea, (id) => {
+    openMenu(areaButton, "Area", [["all", "All areas", count.format(settableRows())], ...sizes], flagArea, (id) => {
       flagArea = id;
       showFlags();
       filterFlags();
@@ -3754,7 +3782,7 @@
     // Rows with a value of their own, of flags or of versions
     const every = (variants) =>
       Object.fromEntries([...flagRows.keys()].filter((name) => hasSwitch(name) && flagSetBy(name) === name && isVariant(name) === variants && (!variants || flagValue(name) !== null)).map((name) => [name, variants ? flagValue(name) : flagOn(name)]));
-    const options = [...(changed ? [["changed", "Changed flags", count.format(changed)]] : []), ...(catalog ? [["all", "All flags", count.format(flagRows.size)]] : [])];
+    const options = [...(changed ? [["changed", "Changed flags", count.format(changed)]] : []), ...(catalog ? [["all", "All flags", count.format(settableRows())]] : [])];
     openMenu(e.currentTarget, "Export", options, null, (which) =>
       which === "all" ? exportFlags(every(false), every(true), "figma-flags-all.json") : exportFlags(flagChanges(), variantChanges(), "figma-flags.json"));
   });
