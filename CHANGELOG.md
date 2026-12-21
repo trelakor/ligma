@@ -2,6 +2,11 @@
 
 Every release needs a section here, headed `## <version> - <date>`, before it's tagged. The release workflow puts that section in the GitHub release notes and fails without it.
 
+## 0.50.2 - 2026-12-21
+
+- Settings > Figma Flags can export the flags you changed, or every flag's value, as a JSON file, and import one back. Import also takes a Ligma `settings.json`.
+- An imported flag is only marked changed where its value differs from Figma's own for your account, so importing every flag doesn't change them all.
+
 ## 0.50.1 - 2026-12-21
 
 - What's New shows the main features of 0.50.0 as demos: changing a shortcut, keys another action already has, and switching a Figma flag.
