@@ -366,17 +366,18 @@ pub async fn reload_figma_flags(app: AppHandle, webview: Webview) {
     }
 }
 
-/// Saves `flags`, the ones changed in Settings, as a JSON file of each
-/// name's value, where the user picks. Ok(false) if the dialog was cancelled
+/// Saves `flags`, the ones changed in Settings or all of them, as a JSON
+/// file of each name's value, where the user picks, suggesting `file` as
+/// its name. Ok(false) if the dialog was cancelled
 #[tauri::command]
-pub async fn export_figma_flags(webview: Webview, flags: BTreeMap<String, bool>) -> Result<bool, String> {
+pub async fn export_figma_flags(webview: Webview, flags: BTreeMap<String, bool>, file: String) -> Result<bool, String> {
     if !crate::settings::from_settings_window(&webview) {
         return Err("not allowed".into());
     }
     let picked = rfd::AsyncFileDialog::new()
         .set_parent(&webview.window())
         .set_title("Export Figma Flags")
-        .set_file_name("figma-flags.json")
+        .set_file_name(file)
         .add_filter("JSON", &["json"])
         .save_file()
         .await;

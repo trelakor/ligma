@@ -1568,8 +1568,8 @@
       </div>
       <div class="flag-source">
         <span class="hint" id="flag-source" aria-live="polite"></span>
-        <button class="button" id="flags-import" title="Switch the flags in a file you exported">Import</button>
-        <button class="button" id="flags-export" title="Save the flags you changed as a JSON file">Export</button>
+        <button class="button" id="flags-import" title="Set flags from a file you exported">Import</button>
+        <button class="button" id="flags-export" aria-haspopup="listbox" aria-expanded="false" title="Save flags as a JSON file">Export</button>
         <button class="button" id="flags-reset" hidden>Reset All</button>
       </div>
       <div class="hint" id="flags-error" role="alert" hidden></div>
@@ -3300,7 +3300,7 @@
     flagFilter.disabled = !catalog;
     flagFilter.placeholder = catalog ? `Filter ${count.format(flagRows.size)} flags` : "Filter flags";
     $("flags-reset").hidden = changedAnywhere === 0;
-    $("flags-export").disabled = changedAnywhere === 0;
+    $("flags-export").disabled = !catalog && changedAnywhere === 0;
     $("flags-reset").textContent = `Reset All (${count.format(changedAnywhere)})`;
     $("flag-source").textContent = !catalog
       ? ""
@@ -3449,25 +3449,42 @@
     flagSaving({});
     filterFlags();
   });
-  // A file of the flags changed here, to keep or share, and back
+  // A file of the flags changed here, or of every flag's value, to keep or
+  // share, and back
   const flagsError = (text) => {
     $("flags-error").hidden = !text;
     $("flags-error").textContent = text ?? "";
   };
-  $("flags-export").addEventListener("click", async () => {
+  const exportFlags = async (flags, file) => {
     flagsError(null);
     try {
-      await invoke("export_figma_flags", { flags: flagChanges() });
+      await invoke("export_figma_flags", { flags, file });
     } catch (error) {
       flagsError(String(error));
     }
+  };
+  $("flags-export").addEventListener("click", (e) => {
+    const changes = flagChanges();
+    const changed = Object.keys(changes).length;
+    const every = () => Object.fromEntries([...flagRows.keys()].map((name) => [name, flagOn(name)]));
+    const options = [...(changed ? [["changed", "Changed flags", count.format(changed)]] : []), ...(catalog ? [["all", "All flags", count.format(flagRows.size)]] : [])];
+    openMenu(e.currentTarget, "Export", options, null, (which) =>
+      which === "all" ? exportFlags(every(), "figma-flags-all.json") : exportFlags(changes, "figma-flags.json"));
   });
+  // Each flag in the file takes its value there, changed only where that
+  // isn't Figma's own value for this account, so a file of every flag
+  // doesn't change them all
   $("flags-import").addEventListener("click", async () => {
     flagsError(null);
     try {
       const imported = await invoke("import_figma_flags");
       if (!imported || !Object.keys(imported).length) return;
-      flagSaving({ ...flagChanges(), ...imported });
+      const next = { ...flagChanges() };
+      for (const [name, on] of Object.entries(imported)) {
+        if (figmaValue(name) === on) delete next[name];
+        else next[name] = on;
+      }
+      flagSaving(next);
       filterFlags();
     } catch (error) {
       flagsError(String(error));
