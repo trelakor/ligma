@@ -998,7 +998,9 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
         builder = builder.initialization_script(crate::native_renderer::GPU_COUNT_JS);
     }
     #[cfg(windows)]
-    if crate::native_renderer::hooks_tabs(app) {
+    let hooked = crate::native_renderer::hooks_tabs(app);
+    #[cfg(windows)]
+    if hooked {
         builder = builder.initialization_script(crate::native_renderer::PAGE_HOOK_JS).transparent(true);
     }
     #[cfg(target_os = "macos")]
@@ -1036,7 +1038,7 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
     }
     #[cfg(windows)]
     {
-        crate::native_renderer::webview_made(webview.label());
+        crate::native_renderer::webview_made(webview.label(), hooked);
         crate::webview2::drop_request_filters(&webview);
         crate::three_d::listen(&webview);
         crate::webview2::add_tab_shortcuts(&webview);

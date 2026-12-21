@@ -1311,13 +1311,24 @@ fn take_over(ctx: &Ctx, webview: &Webview) {
         Some(Value::Null) => {
             if ctx.hooked.lock().unwrap().insert(label) {
                 set_status("Loading the tab again for the native renderer");
-                crate::webview2::hook_and_reload(webview, super::PAGE_HOOK_JS);
+                hook(webview);
             }
         }
         // Figma's threaded renderer isn't running in it yet, or its frames
         // aren't as expected, so Figma's renderer keeps drawing
         _ => {}
     }
+}
+
+/// Webviews whose pages all start with Ligma's hook. WebView2 keeps a script
+/// for good, so it's given each once, however often the renderer's switched
+static HOOKED: Mutex<std::collections::BTreeSet<String>> = Mutex::new(std::collections::BTreeSet::new());
+
+/// Loads `webview` again with Ligma's hook in it
+fn hook(webview: &Webview) {
+    let _ = webview.eval("sessionStorage.removeItem('ligmaNativeOff')");
+    let new = HOOKED.lock().unwrap().insert(webview.label().into());
+    crate::webview2::hook_and_reload(webview, new.then_some(super::PAGE_HOOK_JS));
 }
 
 /// Loads every Figma tab again as the renderer's switched, so nothing of
@@ -1328,8 +1339,7 @@ pub fn reload_tabs(app: &AppHandle, on: bool) {
             continue;
         }
         if on {
-            let _ = webview.eval("sessionStorage.removeItem('ligmaNativeOff')");
-            crate::webview2::hook_and_reload(&webview, super::PAGE_HOOK_JS);
+            hook(&webview);
         } else {
             let _ = webview.eval("sessionStorage.setItem('ligmaNativeOff', '1'); location.reload()");
         }
@@ -1703,8 +1713,14 @@ pub fn draws(label: &str) -> bool {
 
 /// What tab `label`'s webview before had set up doesn't carry over to one
 /// made again under that label
-pub fn webview_made(label: &str) {
+pub fn webview_made(label: &str, hooked: bool) {
     pushed().tabs.lock().unwrap().remove(label);
+    let mut with = HOOKED.lock().unwrap();
+    if hooked {
+        with.insert(label.into());
+    } else {
+        with.remove(label);
+    }
 }
 
 pub fn tab_shown() {

@@ -127,10 +127,11 @@ pub fn tab_shown() {
     run::tab_shown();
 }
 
-/// A tab's webview was made, maybe again under the same label
+/// A tab's webview was made, maybe again under the same label, with Ligma's
+/// hook in its pages or not
 #[cfg(windows)]
-pub fn webview_made(label: &str) {
-    run::webview_made(label);
+pub fn webview_made(label: &str, hooked: bool) {
+    run::webview_made(label, hooked);
 }
 
 fn enabled(settings: &Settings) -> bool {
@@ -377,6 +378,15 @@ pub async fn native_action(app: AppHandle, webview: Webview, action: String) -> 
     // Ligma's own tab bar too in a dev build, for its dev tools
     if !from_overlay(&webview) && !(dev() && webview.label() == crate::tabs::MAIN) {
         return Err("not allowed".into());
+    }
+    // Dev tools: as the settings window does
+    if dev() && action == "switch" {
+        let switched = move || crate::settings::update_blocking(&app, |settings| {
+            settings.native_renderer = !settings.native_renderer;
+            true
+        });
+        let settings = tauri::async_runtime::spawn_blocking(switched).await.map_err(|error| error.to_string())??;
+        return Ok(settings.is_some_and(|settings| settings.native_renderer).to_string());
     }
     #[cfg(windows)]
     return run::action(&app, &action);

@@ -147,10 +147,11 @@ pub fn drop_request_filters(webview: &Webview) {
     });
 }
 
-/// Makes `webview` see-through wherever its page is, and runs `script` as
-/// each of its pages starts from now on, then loads it again so it runs.
-/// For a tab opened before the native renderer was turned on
-pub fn hook_and_reload(webview: &Webview, script: &'static str) {
+/// Makes `webview` see-through wherever its page is, and runs `script`, if
+/// it doesn't have it yet, as each of its pages starts from now on, then
+/// loads it again so it runs. For a tab opened before the native renderer
+/// was turned on
+pub fn hook_and_reload(webview: &Webview, script: Option<&'static str>) {
     let _ = webview.with_webview(move |platform| unsafe {
         let Some(platform) = platform.downcast_ref::<tauri_runtime_wry::Webview>() else {
             return;
@@ -162,7 +163,10 @@ pub fn hook_and_reload(webview: &Webview, script: &'static str) {
         let Ok(core) = platform.controller().CoreWebView2() else {
             return;
         };
-        let script = windows_core::HSTRING::from(script);
+        let Some(script) = script.map(windows_core::HSTRING::from) else {
+            let _ = core.Reload();
+            return;
+        };
         let reload = core.clone();
         let handler = webview2_com::AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |_, _| {
             let _ = reload.Reload();
