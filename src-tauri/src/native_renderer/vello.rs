@@ -987,7 +987,7 @@ impl Paths {
         drop(paths);
         let mut simple = (0, 0);
         for shard in SIMPLE.iter() {
-            for (_, made) in shard.lock().unwrap().values() {
+            for (_, made, _) in shard.lock().unwrap().values() {
                 simple.0 += 1;
                 simple.1 += made.as_ref().map_or(0, |made| made.0.elements().len() * el);
             }
@@ -1531,9 +1531,19 @@ type SimpleKey = (usize, [u32; 4], u32, bool);
 type Simple = Option<Arc<(BezPath, usize)>>;
 
 /// Shards of the paths simplified, by their key, with the path they're of
-/// held weakly, so one let go of isn't taken for another made where it was
-static SIMPLE: std::sync::LazyLock<[std::sync::Mutex<HashMap<SimpleKey, (std::sync::Weak<rt::Path>, Simple)>>; 16]> =
+/// held weakly, so one let go of isn't taken for another made where it was,
+/// and the sweep they were last used by (see `prune_simple`)
+#[allow(clippy::type_complexity)]
+static SIMPLE: std::sync::LazyLock<[std::sync::Mutex<HashMap<SimpleKey, (std::sync::Weak<rt::Path>, Simple, u32)>>; 16]> =
     std::sync::LazyLock::new(|| std::array::from_fn(|_| std::sync::Mutex::new(HashMap::new())));
+
+/// Sweeps of the paths simplified so far, one every 2 s while anything's
+/// drawn and none while nothing is
+static SWEEPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Sweeps one's kept unused for, half a minute of drawing: each zoom has its
+/// own, so those of every zoom the view's been at would pile up
+const SIMPLE_KEPT: u32 = 15;
 
 /// Simplified paths kept in a shard at most, past which it starts over
 const SIMPLE_MOST: usize = 1 << 16;
@@ -1545,8 +1555,10 @@ fn simple(path: &Arc<rt::Path>, bez: &impl kurbo::Shape, linear: Affine, toleran
     let c = linear.as_coeffs();
     let key: SimpleKey = (Arc::as_ptr(path) as usize, [c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32].map(f32::to_bits), (tolerance as f32).to_bits(), glyph);
     let shard = &SIMPLE[((key.0 >> 4) ^ key.1[0] as usize ^ (key.1[3] as usize >> 3)) % SIMPLE.len()];
-    if let Some((held, simple)) = shard.lock().unwrap().get(&key) {
+    let sweep = SWEEPS.load(std::sync::atomic::Ordering::Relaxed);
+    if let Some((held, simple, used)) = shard.lock().unwrap().get_mut(&key) {
         if held.strong_count() > 0 {
+            *used = sweep;
             return simple.clone();
         }
     }
@@ -1555,14 +1567,20 @@ fn simple(path: &Arc<rt::Path>, bez: &impl kurbo::Shape, linear: Affine, toleran
     if shard.len() >= SIMPLE_MOST {
         shard.clear();
     }
-    shard.insert(key, (Arc::downgrade(path), made.clone()));
+    shard.insert(key, (Arc::downgrade(path), made.clone(), sweep));
     made
 }
 
-/// Lets go of simplified paths of paths the tree no longer has
+/// Lets go of simplified paths of paths the tree no longer has, and of
+/// those not used for a while
 fn prune_simple() {
+    let sweep = SWEEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     for shard in SIMPLE.iter() {
-        shard.lock().unwrap().retain(|_, (path, _)| path.strong_count() > 0);
+        let mut shard = shard.lock().unwrap();
+        shard.retain(|_, (path, _, used)| path.strong_count() > 0 && sweep.wrapping_sub(*used) <= SIMPLE_KEPT);
+        if shard.capacity() > 1024 && shard.len() < shard.capacity() / 4 {
+            shard.shrink_to_fit();
+        }
     }
 }
 
@@ -5201,5 +5219,28 @@ mod tests {
         let empty = Outline::of(&Path::new());
         assert_eq!(empty.path_elements(0.1).count(), 0);
         assert_eq!(empty.bounding_box(), BezPath::new().bounding_box());
+    }
+
+    #[test]
+    fn zooms_left_behind_are_let_go() {
+        let path = Arc::new(rt::Path { fill_rule: None, verbs: Vec::new(), points: Vec::new(), metadata: None, content_hash: None, extra: Default::default() });
+        let mut shape = BezPath::new();
+        shape.move_to((0.0, 0.0));
+        for step in 0..64 {
+            shape.quad_to((step as f64, 40.0), (step as f64 + 0.5, (step % 7) as f64));
+        }
+        shape.close_path();
+        let at = |zoom: f64| simple(&path, &shape, Affine::scale(zoom), 0.1, Fill::NonZero, false);
+        let kept = || SIMPLE.iter().map(|shard| shard.lock().unwrap().keys().filter(|key| key.0 == Arc::as_ptr(&path) as usize).count()).sum::<usize>();
+        for step in 0..200 {
+            at(1.0 + step as f64 * 0.01);
+        }
+        assert_eq!(kept(), 200);
+        // Drawn at one of them for a while
+        for _ in 0..=SIMPLE_KEPT {
+            at(1.5);
+            prune_simple();
+        }
+        assert_eq!(kept(), 1);
     }
 }
