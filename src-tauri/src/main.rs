@@ -14,6 +14,7 @@ mod desktop_entry;
 mod discord_ipc;
 mod downloads;
 mod effects;
+mod figma_flags;
 #[cfg(target_os = "linux")]
 mod electron;
 mod emoji_picker;
@@ -314,6 +315,8 @@ fn main() {
             tabs::window_control,
             tabs::update_now,
             settings::get_settings,
+            figma_flags::get_figma_flags,
+            figma_flags::reload_figma_flags,
             settings::get_theme,
             interface_font::get_interface_fonts,
             settings::update_settings,
@@ -376,6 +379,7 @@ fn main() {
             layers::init(&settings);
             frame_colors::init(&settings);
             home::init(&settings);
+            figma_flags::init(&settings);
             new_home::init(&settings);
             toolbar::init(&settings);
             adjustments::init(&settings);
