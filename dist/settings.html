@@ -14,8 +14,9 @@
      (src-tauri/src/plugins.rs) and switches them on and off. Keyboard changes
      Figma's and Ligma's shortcuts (dist/keyboard.js, src-tauri/src/keyboard.rs). What's New lists every
      release's notes (dist/changelog.js, src-tauri/src/whats_new.rs), under demos of its
-     features (dist/demos.js). Figma Flags lists Figma's feature flags by area
-     (dist/flag-areas.js) and sets them (src-tauri/src/figma_flags.rs). About checks for updates and reports a
+     features (dist/demos.js). Figma Flags lists Figma's feature flags by area,
+     with their titles and descriptions from the figma-flags repository
+     (dist/flag-areas.js), and sets them (src-tauri/src/figma_flags.rs). About checks for updates and reports a
      problem (src-tauri/src/report.rs). The window has no native title bar:
      the header is its own, and its colors follow the active Figma tab's
      theme (`applyTheme`, from `get_theme` and tabs.rs) -->
@@ -895,6 +896,17 @@
     background: var(--brand);
   }
   .flag.changed .flag-name { font-weight: 600; }
+  /* With a title and description from figma-flags, as Chrome lists its
+     flags: the title, what it does, then its name */
+  .flag.described { align-items: center; height: auto; min-height: 32px; padding: 8px 16px; contain-intrinsic-size: auto 64px; }
+  .flag-text { display: flex; flex: 1; flex-direction: column; gap: 2px; min-width: 0; }
+  .flag-title { font-weight: 550; line-height: 16px; overflow-wrap: anywhere; }
+  .flag-description { color: var(--text-secondary); line-height: 16px; overflow-wrap: anywhere; }
+  .flag.described .flag-name { flex: none; color: var(--text-tertiary); }
+  .flag-guess { color: var(--text-tertiary); }
+  .flag.described.changed .flag-name { font-weight: inherit; }
+  .flag.described.changed .flag-title { font-weight: 650; }
+  .flag.described.changed::before { top: 16px; }
   .flag-value { width: 112px; justify-content: space-between; }
   .flag-value .picker-label { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .flag:not(.changed) .flag-value .picker-label { color: var(--text-secondary); }
@@ -1539,7 +1551,7 @@
     <section id="figma-flags">
       <div class="row" data-keywords="feature flags experiments ab tests a/b statsig rollout beta hidden features labs">
         <span class="label">Figma turns features on and off for each account, often to test them on some people first. Switch any of them here. Files pick up changes when they reload.
-          <div class="hint">Figma names these for its engineers and gives no descriptions, so areas are guessed from the names. Some flags only work for Figma staff, and some can stop files from opening.</div>
+          <div class="hint">Figma names these for its engineers and gives no descriptions. Titles and descriptions come from trelakor/figma-flags on GitHub, written from Figma's own code, and some are guessed from a flag's name. Some flags only work for Figma staff, and some can stop files from opening.</div>
         </span>
       </div>
       <div class="flag-source">
@@ -2979,6 +2991,46 @@
   const AREA_NAMES = Object.fromEntries(window.LIGMA_FLAG_AREAS.map(({ id, name }) => [id, name]));
   // { flags, signedIn, readAt }, or null until a file has loaded once
   let catalog = null;
+  // Each flag's { title, description, area, confidence }, from the
+  // figma-flags repository, which writes them from Figma's own code and
+  // keeps them up to date. Kept here for a day, and used as kept offline
+  const FLAG_INFO_URL = "https://raw.githubusercontent.com/trelakor/figma-flags/main/flags.json";
+  const FLAG_INFO_KEY = "ligma-flag-info";
+  const FLAG_INFO_AGE = 24 * 60 * 60 * 1000;
+  let flagInfo = {};
+  let flagInfoAt = 0;
+  try {
+    const kept = JSON.parse(localStorage.getItem(FLAG_INFO_KEY));
+    if (kept?.flags) ({ flags: flagInfo, at: flagInfoAt } = kept);
+  } catch {}
+  let flagInfoLoading = false;
+  async function loadFlagInfo() {
+    if (flagInfoLoading || Date.now() - flagInfoAt < FLAG_INFO_AGE) return;
+    flagInfoLoading = true;
+    try {
+      const response = await fetch(FLAG_INFO_URL, { cache: "no-cache" });
+      if (!response.ok) throw new Error(`${response.status}`);
+      const { flags } = await response.json();
+      const next = {};
+      for (const [name, flag] of Object.entries(flags ?? {})) {
+        if (typeof flag?.title !== "string" || typeof flag.description !== "string") continue;
+        next[name] = { title: flag.title, description: flag.description, area: flag.area, confidence: flag.confidence };
+      }
+      flagInfo = next;
+      flagInfoAt = Date.now();
+      try {
+        localStorage.setItem(FLAG_INFO_KEY, JSON.stringify({ flags: flagInfo, at: flagInfoAt }));
+      } catch {}
+      // Built again with titles and areas
+      flagNames = "";
+      showFlags();
+    } catch (error) {
+      console.warn("Couldn't read the flags' descriptions:", error);
+    }
+    flagInfoLoading = false;
+  }
+  // Its area from figma-flags, else guessed from its name
+  const flagAreaOf = (name) => (window.LIGMA_FLAG_AREAS.some(({ id }) => id === flagInfo[name]?.area) ? flagInfo[name].area : window.ligmaFlagArea(name));
   let flagsRead = false;
   let flagsLoading = false;
   let flagView = "all";
@@ -3098,10 +3150,20 @@
   function flagRow(name, area) {
     const row = rowTemplate.cloneNode(true);
     const [label, button] = row.children;
+    const info = flagInfo[name];
     label.textContent = name;
     label.title = name;
+    if (info) {
+      row.classList.add("described");
+      const text = node("div", { className: "flag-text" });
+      const description = node("span", { className: "flag-description", textContent: info.description });
+      if (info.confidence === "low") description.append(node("span", { className: "flag-guess", textContent: " · Guessed from its name" }));
+      text.append(node("span", { className: "flag-title", textContent: info.title }), description, label);
+      row.prepend(text);
+    }
     button.dataset.name = name;
-    flagRows.set(name, { row, button, text: button.firstChild, area, folded: name.toLowerCase() });
+    const folded = fold([name, info?.title, info?.description].filter(Boolean).join(" "));
+    flagRows.set(name, { row, button, text: button.firstChild, area, folded, label: info?.title ?? name });
     return row;
   }
 
@@ -3133,7 +3195,10 @@
     flagRows.clear();
     flagGroups.clear();
     const byArea = new Map(window.LIGMA_FLAG_AREAS.map(({ id }) => [id, []]));
-    for (const name of names) byArea.get(window.ligmaFlagArea(name)).push(name);
+    for (const name of names) byArea.get(flagAreaOf(name)).push(name);
+    // By title, as they read, and flags without one by name after them
+    const order = (name) => flagInfo[name]?.title ?? `\uffff${name}`;
+    for (const inArea of byArea.values()) inArea.sort((a, b) => order(a).localeCompare(order(b)));
     const list = document.createDocumentFragment();
     for (const [id, inArea] of byArea) {
       if (!inArea.length) continue;
@@ -3173,11 +3238,11 @@
     let on = 0;
     let changed = 0;
     let changedAnywhere = 0;
-    for (const [name, { row, button, text, area }] of flagRows) {
+    for (const [name, { row, button, text, area, label: title }] of flagRows) {
       const choice = flagChoice(name);
       const label = choiceText(name, choice);
       text.textContent = label;
-      button.setAttribute("aria-label", `${name}: ${label}`);
+      button.setAttribute("aria-label", `${title}: ${label}`);
       row.classList.toggle("changed", choice !== "default");
       changedAnywhere += choice !== "default";
       if (flagArea !== "all" && area !== flagArea) continue;
@@ -3234,7 +3299,7 @@
     const where = flagArea === "all" ? "" : ` in ${AREA_NAMES[flagArea]}`;
     flagList.append(
       typed
-        ? flagEmpty(`No flags${where} match “${typed}”`, flagArea === "all" && flagView === "all" ? "Flags are named in lowercase with underscores, like ai_assistant_nux" : "Try All areas, or another word")
+        ? flagEmpty(`No flags${where} match “${typed}”`, flagArea === "all" && flagView === "all" ? "Flags are found by their title, description or name, like ai_assistant_nux" : "Try All areas, or another word")
         : flagView === "changed"
           ? flagEmpty(`No flags changed${where}`, "Set a flag to On or Off and it shows here")
           : flagEmpty(`No flags ${flagView}${where}`, "Try All, or another area"),
@@ -3253,6 +3318,7 @@
   }).observe(document.querySelector(".flag-bar"));
 
   async function loadFlags() {
+    loadFlagInfo();
     if (flagsLoading) return;
     flagsLoading = true;
     let valuesChanged = false;
