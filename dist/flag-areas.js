@@ -1,6 +1,8 @@
 // Areas of Figma for its feature flags (Settings > Figma Flags). Figma
-// sends no descriptions or groups, only names like `ai_assistant_nux`, so a
-// flag's area is guessed from its name: the first area in `MATCH` whose
+// sends no descriptions or groups, only names like `ai_assistant_nux`.
+// The figma-flags repository gives most flags an area, and the ids here
+// are its own; a flag it doesn't have yet is guessed from its name: the
+// first area in `MATCH` whose
 // prefixes start the name, else the first with one of the name's words.
 // Many prefixes are Figma teams' (`ce_`, `fspc_`, `uxp_`), so those go by
 // words. What matches neither is Other
