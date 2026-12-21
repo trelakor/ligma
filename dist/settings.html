@@ -2791,8 +2791,18 @@
   let flagsLoading = false;
   let flagView = "all";
   let flagArea = "all";
-  // Changed since files were last asked to reload
+  // Changed since files were last asked to reload. Open files say so too,
+  // when the list is read
   let flagsWaiting = false;
+  // The last flag change's save, which files are asked to reload after
+  let flagSave = Promise.resolve();
+  let flagEdits = 0;
+  // A save that fails is reported under the page's description
+  const flagSaving = (changes) => {
+    flagEdits++;
+    flagsWaiting = true;
+    flagSave = save(undefined, { figmaFlags: changes }, $("figma-flags").querySelector(".label"));
+  };
   // Each flag's row, and each area's group, with how many flags it has
   const flagRows = new Map();
   const flagGroups = new Map();
@@ -2907,8 +2917,7 @@
     const next = { ...flagChanges() };
     if (choice === "default") delete next[name];
     else next[name] = choice === "on";
-    flagsWaiting = true;
-    save(undefined, { figmaFlags: next });
+    flagSaving(next);
   }
 
   // While Figma's flags are read for the first time
@@ -3054,15 +3063,26 @@
   async function loadFlags() {
     if (flagsLoading) return;
     flagsLoading = true;
+    let valuesChanged = false;
     try {
+      // So open files have a change made just before when they're asked
+      await flagSave;
+      const edits = flagEdits;
       const read = await invoke("get_figma_flags");
-      if (read) catalog = read;
+      if (read) {
+        const { waiting, ...next } = read;
+        valuesChanged = !!catalog && JSON.stringify(catalog.flags) !== JSON.stringify(next.flags);
+        catalog = next;
+        if (edits === flagEdits) flagsWaiting = waiting;
+      }
     } catch (error) {
       console.warn("Couldn't read Figma's flags:", error);
     }
     flagsLoading = false;
     flagsRead = true;
     showFlags();
+    // Rows go to the view their new values belong in
+    if (valuesChanged) filterFlags();
   }
 
   flagList.addEventListener("click", (e) => {
@@ -3127,14 +3147,14 @@
     });
   }
   $("flags-reset").addEventListener("click", () => {
-    flagsWaiting = true;
-    save(undefined, { figmaFlags: {} });
+    flagSaving({});
     filterFlags();
   });
-  $("flags-reload").addEventListener("click", () => {
-    invoke("reload_figma_flags");
+  $("flags-reload").addEventListener("click", async () => {
     flagsWaiting = false;
     $("flag-apply").hidden = true;
+    await flagSave;
+    invoke("reload_figma_flags");
   });
   // A file opened meanwhile may have newer flags
   addEventListener("focus", () => current === flagsTab && loadFlags());

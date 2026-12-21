@@ -22,7 +22,7 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Webview};
@@ -148,6 +148,14 @@ const PAGE_JS: &str = r##"(() => {
         } catch {}
       },
       reload,
+      // Loaded with other flags, and not yet asked to reload
+      waiting: () => !!stale() && !reloadWhenShown && !reloading,
+      // As the tab is shown: `next` may be newer than what it has, if it
+      // was suspended, and files were asked to reload with `requested`
+      shown: (next, requested) => {
+        if (next.rev > state.rev) state = next;
+        if (requested >= state.rev) reload();
+      },
     },
   });
 })()"##;
@@ -157,6 +165,9 @@ static FLAGS: Mutex<BTreeMap<String, bool>> = Mutex::new(BTreeMap::new());
 /// and when they last changed, for `PAGE_JS` to tell them from older ones
 /// in `localStorage`. Launch counts as a change
 static REV: AtomicU64 = AtomicU64::new(0);
+/// The `REV` files were last asked to reload with, for those that couldn't
+/// be told then (see `on_shown`)
+static RELOAD_REV: AtomicU64 = AtomicU64::new(0);
 
 /// Where the last list read is kept
 const CACHE: &str = "figma-flags.json";
@@ -205,6 +216,13 @@ pub fn apply_settings(app: &AppHandle, settings: &Settings) {
     }
 }
 
+/// For a tab as it's shown. One suspended when files were asked to reload,
+/// which can't run scripts, missed it, and its flags too
+pub fn on_shown(webview: &Webview) {
+    let script = format!("window.__ligmaFigmaFlags?.shown({}, {})", state(), RELOAD_REV.load(Ordering::Relaxed));
+    let _ = webview.eval(&script);
+}
+
 /// Figma's flags for this account, before Ligma's changes
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -216,6 +234,15 @@ pub struct Catalog {
     /// When, in milliseconds since 1970
     #[serde(default)]
     pub read_at: u64,
+}
+
+/// What the settings window gets: the list, and whether an open file is
+/// still to reload for changes made to it
+#[derive(Serialize)]
+pub struct Listed {
+    #[serde(flatten)]
+    catalog: Catalog,
+    waiting: bool,
 }
 
 /// What a tab's `read()` sends
@@ -253,6 +280,33 @@ fn read_from_tabs(app: &AppHandle) -> Option<Catalog> {
     None
 }
 
+/// Whether a loaded tab has other flags than Settings has now, and hasn't
+/// been asked to reload yet. Tabs are asked together, and have
+/// `READ_TIMEOUT` between them to answer
+fn waiting_in_tabs(app: &AppHandle) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut asked = 0;
+    for webview in crate::tabs::scriptable_tabs(app) {
+        let tx = tx.clone();
+        if webview.eval_with_callback("window.__ligmaFigmaFlags?.waiting() ?? false", move |json| drop(tx.send(json))).is_ok() {
+            asked += 1;
+        }
+    }
+    drop(tx);
+    let deadline = Instant::now() + READ_TIMEOUT;
+    for _ in 0..asked {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        match rx.recv_timeout(left) {
+            Ok(json) if json == "true" => return true,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    false
+}
+
 fn cache_path(app: &AppHandle) -> Option<std::path::PathBuf> {
     Some(app.path().app_cache_dir().ok()?.join(CACHE))
 }
@@ -276,21 +330,22 @@ fn write_cache(app: &AppHandle, catalog: &Catalog) {
 /// Figma's flags, for the settings window: from a loaded tab, or the last
 /// ones read when no tab has them. None before any Figma page has loaded
 #[tauri::command]
-pub async fn get_figma_flags(app: AppHandle, webview: Webview) -> Option<Catalog> {
+pub async fn get_figma_flags(app: AppHandle, webview: Webview) -> Option<Listed> {
     if !crate::settings::from_settings_window(&webview) {
         return None;
     }
-    let read = {
+    let (read, waiting) = {
         let app = app.clone();
-        tauri::async_runtime::spawn_blocking(move || read_from_tabs(&app)).await.ok().flatten()
+        tauri::async_runtime::spawn_blocking(move || (read_from_tabs(&app), waiting_in_tabs(&app))).await.ok()?
     };
-    match read {
+    let catalog = match read {
         Some(catalog) => {
             write_cache(&app, &catalog);
-            Some(catalog)
+            catalog
         }
-        None => read_cache(&app),
-    }
+        None => read_cache(&app)?,
+    };
+    Some(Listed { catalog, waiting })
 }
 
 /// Reloads each Figma page that loaded with other flags than Settings has
@@ -300,6 +355,7 @@ pub async fn reload_figma_flags(app: AppHandle, webview: Webview) {
     if !crate::settings::from_settings_window(&webview) {
         return;
     }
+    RELOAD_REV.store(REV.load(Ordering::Relaxed), Ordering::Relaxed);
     for webview in crate::tabs::scriptable_tabs(&app) {
         let label = webview.label().to_owned();
         let _ = webview.eval_with_callback("window.__ligmaFigmaFlags?.reload() ?? null", move |did| {
