@@ -26,6 +26,7 @@ use super::spatial;
 use super::tree::{self, Drawer, Place, Tree};
 use super::vello_blur::{glass_level, level as blur_level, past_reach, Blurrer, Glass, GlassLook, Job};
 use super::vello_blur::Effect as SlotEffect;
+use super::{vello_blur, vello_glass};
 
 type Dx12 = wgpu::hal::api::Dx12;
 
@@ -157,16 +158,16 @@ pub struct Adapters {
     pub effects: Result<wgpu::Adapter, String>,
 }
 
-impl Adapters {
 /// Held while Vello's shaders are made or GPUs found, as letting go of one
 /// found while shaders are made can deadlock NVIDIA's driver, as when the
 /// renderer's started again before the last had
 static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+impl Adapters {
     pub fn find(skia: &ID3D12Device) -> Self {
         let started = std::time::Instant::now();
-        let luid: LUID = unsafe { skia.GetAdapterLuid() };
         let _starting = STARTING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let luid: LUID = unsafe { skia.GetAdapterLuid() };
         let find = |compiler: wgpu::Dx12Compiler| {
             let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
             desc.backends = wgpu::Backends::DX12;
@@ -199,8 +200,8 @@ pub fn start(device: &ID3D12Device, adapter: Result<wgpu::Adapter, String>) -> s
     let device = SendDevice(device.clone());
     let _ = std::thread::Builder::new().name("native-vello-start".into()).stack_size(64 << 20).spawn(move || {
         let device = device;
-        let started = std::time::Instant::now();
         let _starting = STARTING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let started = std::time::Instant::now();
         let made = adapter.and_then(|adapter| Vello::new(&device.0, &adapter));
         match &made {
             Ok(_) => {
@@ -326,7 +327,7 @@ impl Vello {
     pub fn holds(&self) -> String {
         let mb = |bytes: u64| bytes as f64 / (1024.0 * 1024.0);
         let blurred: Vec<&wgpu::Texture> = self.blurred.iter().flatten().map(|(texture, ..)| texture).collect();
-        let blurred_bytes: u64 = blurred.iter().map(|texture| texture.width() as u64 * texture.height() as u64 * 4).sum();
+        let blurred_bytes = blurred.iter().map(|texture| texture.width() as u64 * texture.height() as u64 * 4).sum::<u64>() + self.blurrer.as_ref().map_or(0, Blurrer::holds);
         format!(
             "vello pages={} pieces={} {:.0}MB pictures={} blurred={} {:.0}MB renders={}",
             self.pages.len(),
@@ -656,16 +657,9 @@ impl Vello {
             let fits = self.blurred[index].as_ref().is_some_and(|(texture, _, needed)| texture.width() >= width && texture.height() >= height && needed.elapsed() < PAGE_KEPT);
             if !fits {
                 self.blurred_keys[index] = None;
-                let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("ligma blurred"),
-                    size: wgpu::Extent3d { width: step(width), height: step(height), depth_or_array_layers: 1 },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                });
+                vello_blur::drop_from_card(&self.device, self.blurred[index].take().map(|(texture, ..)| [texture]));
+                let usage = wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST;
+                let texture = vello_blur::on_card(&self.device, "ligma blurred", step(width), step(height), wgpu::TextureFormat::Rgba8Unorm, usage);
                 self.blurred[index] = Some((texture, std::time::Instant::now(), std::time::Instant::now()));
             }
             let Some((texture, used, _)) = self.blurred[index].as_mut() else { return Err("no blur texture".into()) };
@@ -684,7 +678,10 @@ impl Vello {
             }
             self.blurred_keys[index] = None;
             #[cfg(test)]
-            BLURRED_PIXELS.fetch_add(width as u64 * height as u64, std::sync::atomic::Ordering::Relaxed);
+            {
+                BLURRED_PIXELS.fetch_add(width as u64 * height as u64, std::sync::atomic::Ordering::Relaxed);
+                BLURRED_MOST.fetch_max(width as u64 * height as u64, std::sync::atomic::Ordering::Relaxed);
+            }
             let view = texture.create_view(&Default::default());
             let params = vello::RenderParams { base_color: AlphaColor::<Srgb>::new([0.0, 0.0, 0.0, 0.0]), width, height, antialiasing_method, view: IDENTITY, retain: 0, reuse: false, one_off: false, premultiplied: false };
             self.renderer.render_to_texture(&self.device, &self.queue, &depth.scene, &view, &params).map_err(|error| format!("blur's source: {error}"))?;
@@ -693,6 +690,8 @@ impl Vello {
             let mut encoder = self.device.create_command_encoder(&Default::default());
             let jobs: Vec<Job> = depth.blurs.iter().map(|blur| blur.job.clone()).collect();
             blurrer.blur(&self.device, &mut encoder, &texture, &jobs, width)?;
+            #[cfg(test)]
+            BLURS_HELD.fetch_max(blurrer.holds() + self.blurred.iter().flatten().map(|(texture, ..)| texture.width() as u64 * texture.height() as u64 * 4).sum::<u64>(), std::sync::atomic::Ordering::Relaxed);
             #[cfg(test)]
             for _ in 0..REPEATS.load(std::sync::atomic::Ordering::Relaxed) {
                 blurrer.blur(&self.device, &mut encoder, &texture, &jobs, width)?;
@@ -1908,8 +1907,9 @@ enum Filter {
     /// Seen through glass, with light from `angle` as the canvas is turned.
     /// `space` is the glass's layer's, and `shape` what it's the shape of,
     /// where that's no rectangle, with all of where that is as `Kind::Blur`
-    /// has its `area`
-    Glass { space: Affine, look: GlassLook, angle: f64, shape: Option<(vello::Scene, Vec<Effect>)>, whole: kurbo::Rect },
+    /// has its `area`. Where that's paths alone, `plain` is its node and the
+    /// matrix it's drawn by
+    Glass { space: Affine, look: GlassLook, angle: f64, shape: Option<(vello::Scene, Vec<Effect>)>, whole: kurbo::Rect, plain: Option<(Matrix, u32)> },
 }
 
 /// The most `t` makes of a distance of 1, along either axis
@@ -2009,9 +2009,15 @@ pub static RENDER_TIMES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(V
 /// How many more times each is drawn than it takes, for `visual::speed`
 #[cfg(test)]
 pub static REPEATS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-/// Pixels drawn for blurs, for `visual::close`
+/// Pixels drawn for blurs, and most at once, for `visual::close`
 #[cfg(test)]
 pub static BLURRED_PIXELS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+pub static BLURRED_MOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The most bytes blurs' textures took, for `visual::close`
+#[cfg(test)]
+pub static BLURS_HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// How many times smaller a blur of `sigma` pixels has its source drawn:
 /// half what the blur averages it down by (see vello_blur.rs)
@@ -2023,6 +2029,23 @@ fn shrink(sigma: f64) -> i32 {
 /// How far Figma's blurs reach, each way, for how wide they are (see
 /// `draw::tent_sigma`)
 const REACH: f64 = 2.449489742783178;
+
+/// What's under glass drawn as far around as it could be bent from, for
+/// `visual::close`
+#[cfg(test)]
+pub static LOOSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// All glass this deep if not 0, as clear and as spread out as Figma has it,
+/// for `visual::close`
+#[cfg(test)]
+pub static DEEP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+fn loose() -> bool {
+    #[cfg(test)]
+    return LOOSE.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(test))]
+    false
+}
 
 /// Most blurs inside each other, each a texture, past which they're left out.
 /// Background blurs stacked on each other each have the ones under them inside
@@ -4224,9 +4247,15 @@ impl<'a> Encoder<'a> {
             bevel: number(ext.bevel_size),
             dispersion: number(ext.chromatic_aberration).max(0.0),
         };
+        #[cfg(test)]
+        let look = match DEEP.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => look,
+            deep => GlassLook { distance: deep as f32, intensity: 1.0, dispersion: 1.0, ..look },
+        };
         // All of the shape near what's shown, however little of it that is,
         // where it isn't a box with those corners
-        let shape = shape.filter(|_| tree::glass_shaped(node)).map(|alpha| ext.fill_index.unwrap_or(alpha)).map(|shape| {
+        let plain = shape.filter(|_| tree::glass_shaped(node)).map(|alpha| ext.fill_index.unwrap_or(alpha));
+        let shape = plain.map(|shape| {
             let scene = std::mem::replace(&mut self.scene, vello::Scene::new());
             let effects = std::mem::take(&mut self.effects);
             let (soft, within, view) = (self.soft.take(), self.within.take(), self.view);
@@ -4244,9 +4273,13 @@ impl<'a> Encoder<'a> {
             let rect = Matrix::concat(&turn, &m).map_rect(rect).0;
             kurbo::Rect::new(rect.left as f64, rect.top as f64, rect.right as f64, rect.bottom as f64)
         };
-        let filter = Filter::Glass { space: affine(&Matrix::concat(&m, &space)), look, angle: number(ext.light_angle) as f64, shape, whole: in_frame(&whole) };
+        let plain = plain.filter(|_| shape.as_ref().is_some_and(|(_, effects): &(_, Vec<Effect>)| effects.is_empty())).map(|shape| (m, shape));
+        let filter = Filter::Glass { space: affine(&Matrix::concat(&m, &space)), look, angle: number(ext.light_angle) as f64, shape, whole: in_frame(&whole), plain };
         self.on_page = true;
-        self.blur_of(child, draw::tent_sigma(number(ext.blur_radius).max(0.0) as f64), None, area, filter);
+        let radius = number(ext.blur_radius).max(0.0);
+        #[cfg(test)]
+        let radius = if DEEP.load(std::sync::atomic::Ordering::Relaxed) > 0 { 0.0 } else { radius };
+        self.blur_of(child, draw::tent_sigma(radius as f64), None, area, filter);
     }
 
     /// The box `node`'s blur is clamped to, as background blurs are to their
@@ -4582,12 +4615,33 @@ impl<'a> Encoder<'a> {
                     };
                     // Glass bends what's under it in from its edge alone, but a
                     // shape's slope is from how high it is around there too
-                    if let Filter::Glass { space, look, shape, whole, .. } = filter {
+                    if let Filter::Glass { space, look, shape, whole, plain, .. } = filter {
                         let (area, past) = match shape {
                             Some(_) => (*whole, blur_margin.max((look.slope_step() as f64 * stretch(t * *space)).ceil() + 2.0)),
                             None => (*area, blur_margin),
                         };
                         region = region.intersect(tf.transform_rect_bbox(area).inflate(past, past));
+                        // Only what's seen through it where it shows, where
+                        // it's bent from so far that's worth working out
+                        if margin > 0.25 * shown.width().max(shown.height()) && !loose() {
+                            let to_layer = (tf * turn.inverse() * *space).inverse();
+                            let shown = shown.inflate(3.0, 3.0);
+                            let high = plain.as_ref().zip(self.kit).and_then(|((m, shape), kit)| {
+                                vello_glass::High::of(look, shown, to_layer, tf * turn.inverse(), |canvas| {
+                                    canvas.concat(m);
+                                    let mut drawer = Drawer::new(self.tree, self.images, kit, canvas, 1.0);
+                                    drawer.casting(Some(BLACK));
+                                    drawer.draw(*shape);
+                                })
+                            });
+                            if shape.is_none() || high.is_some() {
+                                let seen = vello_glass::seen(look, shown, to_layer, high.as_ref());
+                                let seen = region.intersect(seen.inflate(blur_margin + 2.0, blur_margin + 2.0));
+                                if seen.width() > 0.0 && seen.height() > 0.0 {
+                                    region = seen;
+                                }
+                            }
+                        }
                     }
                     // A wide blur's source is drawn smaller, which the blur
                     // would average it down to anyway, as Skia does, by

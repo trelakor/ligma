@@ -3,9 +3,9 @@
 
 use std::sync::atomic::Ordering;
 
-use super::super::super::vello::BLURRED_PIXELS;
+use super::super::super::vello::{BLURRED_MOST, BLURRED_PIXELS, BLURS_HELD, DEEP, LOOSE};
 use super::picture::Picture;
-use super::{fail, open, Look};
+use super::{fail, open, view, Look};
 
 /// How far off a square of 10 pixels may be from the step before scaled up,
 /// which is softer
@@ -15,7 +15,7 @@ const SOFTER: u8 = 32;
 /// glass where it shows, and what's under it and its shape around that for
 /// each tile, where it took hundreds while what's under it was drawn at the
 /// view's pixels as far as it's blurred
-const MOST_BLURRED: f64 = 24.0;
+const MOST_BLURRED: f64 = 12.0;
 
 /// The middle of `picture`, twice as big, taken from between its pixels
 fn closer(picture: &Picture) -> Picture {
@@ -88,4 +88,104 @@ fn split_colors() {
 #[test]
 fn clear() {
     up_close("glass_clear", 31.0, 225.0);
+}
+
+/// How far off it may be where edges land elsewhere in a texture, which are
+/// rounded otherwise there
+const ROUNDED: u8 = 8;
+
+/// Most pixels a view's blurs are drawn over at once, for each of its own
+const MOST_AT_ONCE: f64 = 20.0;
+
+/// All over the scenes with glass at any zoom, it's drawn the same whether
+/// all that it could be bent from is drawn under it or only what it is, and
+/// what it is is few times the view's pixels
+#[test]
+fn seen_through_glass() {
+    let size = (640, 480);
+    let mut most = (0.0, String::new());
+    let mut all = [0.0; 2];
+    for scene in ["glass", "glass_settings", "glass_clear", "glass_groups", "glass_layers", "glass_checker"] {
+        open(&format!("scenes/{scene}"), true, |open| {
+            let whole = view(scene, "x1");
+            for i in 0..36 {
+                // Spread evenly however many there are
+                let at = |step: f64| (i as f64 * step + 0.5).fract();
+                let scale = [6.0, 17.3, 40.0, 97.0, 256.0][i % 5];
+                let middle = (whole.x + at(0.7548776662466927) * whole.size.0 as f64, whole.y + at(0.5698402909980532) * whole.size.1 as f64);
+                let look = Look::new(middle.0 - size.0 as f64 / scale / 2.0, middle.1 - size.1 as f64 / scale / 2.0, scale, size);
+                let mut draw = |loose: bool| {
+                    LOOSE.store(loose, Ordering::Relaxed);
+                    BLURRED_MOST.store(0, Ordering::Relaxed);
+                    // Without Figma's pixel grid, whose lines are light or dark by
+                    // what's under them, which the least rounding turns over
+                    let fixture = open.fixture.clone();
+                    let stage = open.tab();
+                    stage.send(&fixture.frames[0], |header| {
+                        look.put(header);
+                        header["grid"] = false.into();
+                    });
+                    let shown = stage.still();
+                    LOOSE.store(false, Ordering::Relaxed);
+                    (shown, BLURRED_MOST.load(Ordering::Relaxed) as f64 / (size.0 * size.1) as f64)
+                };
+                let ((shown, few), (expected, many)) = (draw(false), draw(true));
+                let test = format!("close::seen_through_glass::{scene} at {:.1},{:.1} zoomed {scale}", middle.0, middle.1);
+                let apart = shown.apart(&expected, ROUNDED);
+                println!("{test}: {few:.2} times the view's pixels at once, where all it could be bent from is {many:.2}, {apart}");
+                if apart.pixels > 0 {
+                    fail(&test, &[("shown", &shown), ("with all it could be bent from", &expected), ("differences", &shown.differences(&expected))], &format!("something's missing: {apart}"));
+                }
+                if few > MOST_AT_ONCE {
+                    fail(&test, &[("shown", &shown)], &format!("drew {few:.1} times the view's pixels for its blurs at once, where {MOST_AT_ONCE} is the most"));
+                }
+                if few > most.0 {
+                    most = (few, test);
+                }
+                all = [all[0] + few, all[1] + many];
+            }
+        });
+    }
+    println!("at most {:.1} times the view's pixels, {}. {:.0} in all rather than {:.0}", most.0, most.1, all[0], all[1]);
+}
+
+/// Most bytes the blurs' textures take for each of a view's pixels
+const MOST_HELD: f64 = 260.0;
+
+/// Clear glass as deep as it gets, and as deep as a card's, over more of it, up
+/// close all over it, as text over a card, which took gigabytes and seconds a
+/// view while all it could be bent from was drawn under each, and blurred
+#[test]
+fn deep_glass_over_more() {
+    let size = (1280, 800);
+    let mut most = (0.0, String::new());
+    for (deep, scales) in [(100, [36.0, 120.0, 250.0]), (15, [250.0; 3])] {
+        DEEP.store(deep, Ordering::Relaxed);
+        for scene in ["glass_clear", "glass_checker", "glass_groups"] {
+            open(&format!("scenes/{scene}"), true, |open| {
+                let whole = view(scene, "x1");
+                for i in 0..16 {
+                    let at = |step: f64| (i as f64 * step + 0.5).fract();
+                    let scale = scales[i % 3];
+                    let middle = (whole.x + at(0.7548776662466927) * whole.size.0 as f64, whole.y + at(0.5698402909980532) * whole.size.1 as f64);
+                    let stage = open.start(Look::new(middle.0 - size.0 as f64 / 2.0, middle.1 - size.1 as f64 / 2.0, 1.0, size));
+                    stage.still();
+                    BLURS_HELD.store(0, Ordering::Relaxed);
+                    let started = std::time::Instant::now();
+                    stage.look(Look::new(middle.0 - size.0 as f64 / scale / 2.0, middle.1 - size.1 as f64 / scale / 2.0, scale, size));
+                    stage.still();
+                    let took = started.elapsed().as_secs_f64() * 1000.0;
+                    let held = BLURS_HELD.load(Ordering::Relaxed) as f64 / (size.0 * size.1) as f64;
+                    let test = format!("close::deep_glass_over_more::{scene} {deep} deep at {:.1},{:.1} zoomed {scale}", middle.0, middle.1);
+                    println!("{test}: blurs hold {held:.0} bytes a pixel, in {took:.0} ms");
+                    if held > most.0 {
+                        most = (held, test);
+                    }
+                }
+            });
+        }
+    }
+    DEEP.store(0, Ordering::Relaxed);
+    println!("at most {:.0} bytes a pixel, {}", most.0, most.1);
+    assert!(most.0 <= MOST_HELD, "{}: blurs held {:.0} bytes a pixel of the view, where {MOST_HELD} is the most", most.1, most.0);
 }

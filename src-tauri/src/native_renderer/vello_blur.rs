@@ -7,6 +7,10 @@
 //! what their layer drew, as draw.rs's shaders do them for Skia
 
 use vello::wgpu;
+use wgpu::hal::api::Dx12;
+use windows::core::Interface as _;
+use windows::Win32::Graphics::Direct3D12::{ID3D12Device1, ID3D12Pageable, ID3D12Resource, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 
 const SHADER: &str = r#"
 struct Blur {
@@ -21,7 +25,9 @@ struct Blur {
     clamp: vec4<f32>,
     // Noise's and grain's octaves, for the seed of their own
     octave_set: u32,
-    pad: u32,
+    // Whether it's glass over what isn't blurred, taken from its slot as it
+    // was drawn. `work` is then where the glass goes, on its way to its own
+    direct: u32,
     level: u32,
     // 1 to a box, 2 to a flat one, which takes none of what's outside it away
     clamped: u32,
@@ -113,6 +119,7 @@ fn beveled(g: Glass, p: vec2<f32>) -> vec2<f32> {
 @group(0) @binding(5) var<storage, read> octaves: array<vec4<f32>>;
 @group(0) @binding(6) var<storage, read> glasses: array<Glass>;
 @group(0) @binding(7) var between: sampler;
+@group(0) @binding(8) var drawn_in: texture_2d<f32>;
 
 struct At {
     blur: Blur,
@@ -520,6 +527,35 @@ fn seen(rect: vec4<i32>, level: u32, p: vec2<f32>) -> vec4<f32> {
     return textureSampleLevel(src, between, (vec2<f32>(rect.xy) + u + 0.5) / vec2<f32>(textureDimensions(src)), 0.0);
 }
 
+// What's under glass at `p` in the slot's pixels, blurred, or as it was
+// drawn, premultiplied, where it isn't
+fn beneath(b: Blur, p: vec2<f32>) -> vec4<f32> {
+    if b.direct == 0u {
+        return seen(b.work, b.level, p);
+    }
+    let u = p - 0.5;
+    let i = vec2<i32>(floor(u));
+    if all(i >= vec2(0)) && all(i + 1 < b.slot.zw) {
+        let c = textureSampleLevel(drawn_in, between, (vec2<f32>(b.slot.xy) + p) / vec2<f32>(textureDimensions(drawn_in)), 0.0);
+        // All there, it's the same premultiplied
+        if c.a >= 1.0 || c.a <= 0.0 {
+            return c * c.a;
+        }
+    }
+    let f = u - floor(u);
+    let top = mix(solid(b, i), solid(b, i + vec2(1, 0)), f.x);
+    let bottom = mix(solid(b, i + vec2(0, 1)), solid(b, i + vec2(1, 1)), f.x);
+    return mix(top, bottom, f.y);
+}
+
+fn solid(b: Blur, p: vec2<i32>) -> vec4<f32> {
+    if any(p < vec2(0)) || any(p >= b.slot.zw) {
+        return vec4(0.0);
+    }
+    let c = textureLoad(drawn_in, b.slot.xy + p, 0);
+    return vec4(c.rgb * c.a, c.a);
+}
+
 // Scaled back up to the slot, bilinear, divided by the blur of the area
 // it's clamped to if it is, premultiplied
 @compute @workgroup_size(16, 16)
@@ -726,7 +762,7 @@ fn through(b: Blur, g: Glass, here: vec2<f32>, bent: Bent) -> vec4<f32> {
     // blurred anyway
     let spread = length(by) * g.dispersion;
     if g.dispersion < 0.001 || spread < 0.1 {
-        c = seen(b.work, b.level, under(g, here + by));
+        c = beneath(b, under(g, here + by));
     } else {
         var steps = 6;
         if 0.4 * spread <= 1.0 + 0.6 * b.full_reach.x / g.under.x {
@@ -739,9 +775,9 @@ fn through(b: Blur, g: Glass, here: vec2<f32>, bent: Bent) -> vec4<f32> {
                 t = select(0.396 * f32(i) - 0.198, 0.0, steps == 1);
             }
             let w = 1.0 - abs(2.0 * t);
-            let red = seen(b.work, b.level, under(g, here + by * (1.0 + (t + 0.5) * g.dispersion)));
-            let green = seen(b.work, b.level, under(g, here + by * (1.0 + t * g.dispersion)));
-            let blue = seen(b.work, b.level, under(g, here + by * (1.0 + (t - 0.5) * g.dispersion)));
+            let red = beneath(b, under(g, here + by * (1.0 + (t + 0.5) * g.dispersion)));
+            let green = beneath(b, under(g, here + by * (1.0 + t * g.dispersion)));
+            let blue = beneath(b, under(g, here + by * (1.0 + (t - 0.5) * g.dispersion)));
             // As much there as the most of them, so where the page shows
             // through one and not another it's darker, as it is in Figma
             c += vec4(red.r, green.g, blue.b, max(max(red.a, green.a), blue.a)) * w;
@@ -876,7 +912,7 @@ fn glass(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) groups:
         }
         c = select(all / f32(SAMPLES), within / f32(max(counted, 1u)), counted > 0u);
     }
-    textureStore(slot_out, g.out.xy + a.p, c);
+    textureStore(slot_out, select(g.out.xy, a.blur.work.xy, a.blur.direct != 0u) + a.p, c);
 }
 "#;
 
@@ -961,7 +997,7 @@ pub struct GlassLook {
 
 impl GlassLook {
     /// Whether its corners are all the same
-    fn even(&self) -> bool {
+    pub fn even(&self) -> bool {
         self.radii.iter().all(|r| *r == self.radii[0]) && self.smoothings.iter().all(|s| *s == self.smoothings[0])
     }
 
@@ -1021,6 +1057,78 @@ struct Batch {
     small: Vec<[u32; 4]>,
     big: Vec<[u32; 4]>,
     glass: Vec<[u32; 4]>,
+    /// Glass over what isn't blurred
+    direct: Vec<[u32; 4]>,
+}
+
+/// Textures from this size up ask to stay in the card's own memory, and go
+/// before a bigger one's made
+const BIG: u64 = 32 << 20;
+
+fn bytes(width: u32, height: u32, format: wgpu::TextureFormat) -> u64 {
+    width as u64 * height as u64 * format.block_copy_size(None).unwrap_or(4) as u64
+}
+
+/// A texture for shaders to write, which asks Windows to keep it in the card's
+/// own memory if it's big. Windows puts some in the computer's now and then, more
+/// as the card's fills up, where shaders take seconds over what takes 20 ms
+pub fn on_card(device: &wgpu::Device, label: &str, width: u32, height: u32, format: wgpu::TextureFormat, usage: wgpu::TextureUsages) -> wgpu::Texture {
+    let desc = wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage,
+        view_formats: &[],
+    };
+    let dxgi = match format {
+        wgpu::TextureFormat::Rgba8Unorm => DXGI_FORMAT_R8G8B8A8_UNORM,
+        wgpu::TextureFormat::Rgba16Float => DXGI_FORMAT_R16G16B16A16_FLOAT,
+        _ => return device.create_texture(&desc),
+    };
+    let big = bytes(width, height, format) >= BIG;
+    match big.then(|| kept_on_card(device, width, height, dxgi)).flatten() {
+        Some(raw) => {
+            let hal = unsafe { <Dx12 as wgpu::hal::Api>::Device::texture_from_raw(raw, format, desc.dimension, desc.size, 1, 1) };
+            unsafe { device.create_texture_from_hal::<Dx12>(hal, &desc, wgpu::TextureUses::UNINITIALIZED) }
+        }
+        None => device.create_texture(&desc),
+    }
+}
+
+fn kept_on_card(device: &wgpu::Device, width: u32, height: u32, format: DXGI_FORMAT) -> Option<ID3D12Resource> {
+    let raw: ID3D12Device1 = unsafe { device.as_hal::<Dx12>() }?.raw_device().cast().ok()?;
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: width as u64,
+        Height: height,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut made: Option<ID3D12Resource> = None;
+    unsafe { raw.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) }.ok()?;
+    let made = made?;
+    let page: ID3D12Pageable = made.cast().ok()?;
+    let _ = unsafe { raw.SetResidencyPriority(1, &Some(page), &D3D12_RESIDENCY_PRIORITY_HIGH) };
+    Some(made)
+}
+
+/// Lets go of `textures` before bigger ones take their place, waiting for the
+/// GPU to be done with them if they're big, so both are never held at once
+pub fn drop_from_card<const N: usize>(device: &wgpu::Device, textures: Option<[wgpu::Texture; N]>) {
+    let Some(textures) = textures else { return };
+    let big = textures.iter().map(|texture| bytes(texture.width(), texture.height(), texture.format())).sum::<u64>() >= BIG;
+    drop(textures);
+    if big {
+        let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+    }
 }
 
 pub struct Blurrer {
@@ -1033,8 +1141,8 @@ pub struct Blurrer {
     between: wgpu::Sampler,
     /// Two textures blurs are worked on in, kept while big enough
     pub work: Option<(wgpu::Texture, wgpu::Texture, u32, u32)>,
-    /// What noise and grain make, on its way back to their slots, kept
-    /// while big enough
+    /// What noise, grain and glass over what isn't blurred make, on its way
+    /// back to their slots, kept while big enough
     pub filtered: Option<(wgpu::Texture, u32, u32)>,
     /// When each of `work` and `filtered` was last needed at more than a
     /// quarter of its size, a while past which it's made smaller
@@ -1090,6 +1198,12 @@ pub fn past_reach(reach: f32) -> f32 {
 const WORK_ROWS: u32 = 1024;
 
 impl Blurrer {
+    /// Bytes its own textures take
+    pub fn holds(&self) -> u64 {
+        let work = self.work.as_ref().map_or(0, |(texture, ..)| 2 * bytes(texture.width(), texture.height(), texture.format()));
+        work + self.filtered.as_ref().map_or(0, |(texture, ..)| bytes(texture.width(), texture.height(), texture.format()))
+    }
+
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("ligma blur"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
         let pipeline = |entry: &str| {
@@ -1121,12 +1235,13 @@ impl Blurrer {
         let mut batches: Vec<Batch> = vec![Batch::default()];
         let mut filters: Vec<[u32; 4]> = Vec::new();
         let width = width.max(16);
-        // Where each is worked on, shelved: blurs in the work textures, noise
-        // and grain in the filtered one
+        // Where each is worked on, shelved: blurs in the work textures, noise,
+        // grain and glass over what isn't blurred in the filtered one
         let mut shelves = [(0u32, 0u32, 0u32); 2];
-        let mut work_rows = 0;
-        // Where each of noise and grain is in the filtered texture, and its
-        // slot
+        // How much of the work textures and the filtered one they take
+        let mut work_size = (0, 0);
+        let mut filtered_width = 0;
+        // Where each of those is in the filtered texture, and its slot
         let mut filtered: Vec<([u32; 4], [i32; 4])> = Vec::new();
         let tile = |list: &mut Vec<[u32; 4]>, index: usize, w: u32, h: u32| {
             for ty in 0..h.div_ceil(16) {
@@ -1138,6 +1253,10 @@ impl Blurrer {
         for job in jobs {
             let blurs = job.effect.blurs();
             let glass = matches!(job.effect, Effect::Glass(_));
+            // Up close glass bends from many times the view, which through
+            // the work textures took 16 more bytes a pixel and most of the
+            // time, only to be copied
+            let direct = glass && job.reach == (0.0, 0.0);
             let level = |reach: (f32, f32)| match (blurs, glass) {
                 (false, _) => 0,
                 (true, false) => level(reach.0.max(reach.1)),
@@ -1145,7 +1264,8 @@ impl Blurrer {
             };
             // What's blurred for it: its slot, and for glass its shape as
             // far as it bends in from its edge, and as its bevel
-            let mut parts = vec![(job.slot, job.reach, level(job.reach))];
+            let own = if direct { job.shown() } else { job.slot };
+            let mut parts = vec![(own, job.reach, level(job.reach))];
             if let Effect::Glass(Glass { shape: Some(shapes), .. }) = &job.effect {
                 for (slot, _, reach) in shapes {
                     parts.push((*slot, (*reach, *reach), level((*reach, *reach))));
@@ -1155,35 +1275,35 @@ impl Blurrer {
             if parts.iter().any(|(slot, _, level)| size(slot, *level).0 > width) {
                 return Err("blur wider than its texture".into());
             }
-            let shelf = &mut shelves[usize::from(!blurs)];
-            let place = |shelf: &mut (u32, u32, u32)| -> Vec<[u32; 4]> {
-                let (x, y, row) = shelf;
-                let place = |(slot, _, level): &([i32; 4], (f32, f32), u32)| {
-                    let (w, h) = size(slot, *level);
-                    if *x + w > width {
-                        (*x, *y, *row) = (0, *y + *row, 0);
-                    }
-                    let at = [*x, *y, w, h];
-                    *x += w;
-                    *row = (*row).max(h);
-                    at
-                };
-                parts.iter().map(place).collect()
+            let [shelf, aside] = &mut shelves;
+            let place = |(x, y, row): &mut (u32, u32, u32), (slot, _, level): &([i32; 4], (f32, f32), u32)| {
+                let (w, h) = size(slot, *level);
+                if *x + w > width {
+                    (*x, *y, *row) = (0, *y + *row, 0);
+                }
+                let at = [*x, *y, w, h];
+                *x += w;
+                *row = (*row).max(h);
+                at
             };
+            let first = usize::from(!blurs || direct);
+            let mut works: Vec<[u32; 4]> = parts[..first].iter().map(|part| place(aside, part)).collect();
             let was = *shelf;
-            let mut works = place(shelf);
-            if blurs && shelf.1 + shelf.2 > WORK_ROWS && was != (0, 0, 0) {
+            works.extend(parts[first..].iter().map(|part| place(shelf, part)));
+            if shelf.1 + shelf.2 > WORK_ROWS && was != (0, 0, 0) {
                 batches.push(Batch::default());
                 *shelf = (0, 0, 0);
-                works = place(shelf);
+                works.truncate(first);
+                works.extend(parts[first..].iter().map(|part| place(shelf, part)));
             }
-            if blurs {
-                work_rows = work_rows.max(shelf.1 + shelf.2);
-            }
+            let wide = |works: &[[u32; 4]]| works.iter().map(|work| work[0] + work[2]).max().unwrap_or(0);
+            work_size = (work_size.0.max(wide(&works[first..])), work_size.1.max(shelf.1 + shelf.2));
+            filtered_width = filtered_width.max(wide(&works[..first]));
             let index = infos.len() / INFO_BYTES;
             for ((slot, reach, level), work) in parts.iter().zip(&works) {
                 let scale = (1u32 << level) as f32;
                 let own = index == infos.len() / INFO_BYTES;
+                let slot = if own { &job.slot } else { slot };
                 for v in slot.iter().copied().chain(work.iter().map(|&v| v as i32)) {
                     infos.extend(v.to_le_bytes());
                 }
@@ -1200,7 +1320,7 @@ impl Blurrer {
                     sets.len() - 1
                 }));
                 infos.extend((set as u32).to_le_bytes());
-                infos.extend(0u32.to_le_bytes());
+                infos.extend((direct as u32).to_le_bytes());
                 infos.extend(level.to_le_bytes());
                 let clamped = clamp.map_or(0u32, |[x0, y0, x1, y1]| if x1 > x0 && y1 > y0 { 1 } else { 2 });
                 infos.extend(clamped.to_le_bytes());
@@ -1249,34 +1369,30 @@ impl Blurrer {
             }
             let [_, _, w, h] = job.shown().map(|v| v as u32);
             if let (true, Some(batch)) = (blurs, batches.last_mut()) {
-                for (i, work) in works.iter().enumerate() {
+                for (i, work) in works.iter().enumerate().skip(first) {
                     tile(&mut batch.small, index + i, work[2], work[3]);
                 }
-                let list = if matches!(job.effect, Effect::Glass(_)) { &mut batch.glass } else { &mut batch.big };
+                let list = match (direct, glass) {
+                    (true, _) => &mut batch.direct,
+                    (_, true) => &mut batch.glass,
+                    _ => &mut batch.big,
+                };
                 tile(list, index, w, h);
+                filtered.extend(works[..first].first().map(|work| (*work, job.shown())));
             } else {
                 tile(&mut filters, index, w, h);
                 filtered.extend(works.first().map(|work| (*work, job.slot)));
             }
         }
-        let heights = [work_rows, shelves[1].1 + shelves[1].2];
-        if heights.iter().any(|&height| height > 8192) {
+        let filtered_size = (filtered_width, shelves[1].1 + shelves[1].2);
+        if work_size.1.max(filtered_size.1) > 8192 {
             return Err("blurs past their textures".into());
         }
         let step = |size: u32| size.div_ceil(256) * 256;
         let make = |label: &str, w: u32, h: u32, format: wgpu::TextureFormat, usage: wgpu::TextureUsages| {
-            device.create_texture(&wgpu::TextureDescriptor {
-                label: Some(label),
-                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format,
-                usage,
-                view_formats: &[],
-            })
+            on_card(device, label, w, h, format, usage)
         };
-        let fits = |has: Option<(u32, u32)>, height: u32, needed: &mut std::time::Instant| {
+        let fits = |has: Option<(u32, u32)>, (width, height): (u32, u32), needed: &mut std::time::Instant| {
             let Some((w, h)) = has else { return false };
             if w as u64 * h as u64 <= 4 * step(width) as u64 * step(height) as u64 {
                 *needed = std::time::Instant::now();
@@ -1284,13 +1400,15 @@ impl Blurrer {
             w >= width && h >= height && needed.elapsed() < ROOMY_KEPT
         };
         let [work_needed, filtered_needed] = &mut self.needed;
-        if batches.iter().any(|batch| !batch.small.is_empty()) && !fits(self.work.as_ref().map(|(_, _, w, h)| (*w, *h)), heights[0], work_needed) {
-            let (w, h) = (step(width), step(heights[0]));
+        if batches.iter().any(|batch| !batch.small.is_empty()) && !fits(self.work.as_ref().map(|(_, _, w, h)| (*w, *h)), work_size, work_needed) {
+            let (w, h) = (step(work_size.0), step(work_size.1));
             let usage = wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING;
+            drop_from_card(device, self.work.take().map(|(a, b, ..)| [a, b]));
             self.work = Some((make("ligma blur work", w, h, wgpu::TextureFormat::Rgba16Float, usage), make("ligma blur work", w, h, wgpu::TextureFormat::Rgba16Float, usage), w, h));
         }
-        if !filters.is_empty() && !fits(self.filtered.as_ref().map(|(_, w, h)| (*w, *h)), heights[1], filtered_needed) {
-            let (w, h) = (step(width), step(heights[1]));
+        if !filtered.is_empty() && !fits(self.filtered.as_ref().map(|(_, w, h)| (*w, *h)), filtered_size, filtered_needed) {
+            let (w, h) = (step(filtered_size.0), step(filtered_size.1));
+            drop_from_card(device, self.filtered.take().map(|(texture, ..)| [texture]));
             self.filtered = Some((make("ligma filtered", w, h, wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC), w, h));
         }
         let buffer = |bytes: &[u8]| {
@@ -1307,7 +1425,7 @@ impl Blurrer {
         let glasses = if glasses.is_empty() { vec![0; GLASS_BYTES] } else { glasses };
         let glasses = buffer(&glasses);
         let texture_view = texture.create_view(&Default::default());
-        let mut pass = |label: &'static str, pipeline: &wgpu::ComputePipeline, tiles: &[[u32; 4]], src: &wgpu::TextureView, out: &wgpu::TextureView, slot: bool| {
+        let mut pass = |label: &'static str, pipeline: &wgpu::ComputePipeline, tiles: &[[u32; 4]], src: &wgpu::TextureView, under: &wgpu::TextureView, out: &wgpu::TextureView, slot: bool| {
             if tiles.is_empty() {
                 return;
             }
@@ -1324,6 +1442,7 @@ impl Blurrer {
             }
             if std::ptr::eq(pipeline, &self.glass) {
                 entries.push(wgpu::BindGroupEntry { binding: 6, resource: glasses.as_entire_binding() });
+                entries.push(wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(under) });
             }
             if [&self.glass, &self.horizontal, &self.vertical].into_iter().any(|with| std::ptr::eq(pipeline, with)) {
                 entries.push(wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(&self.between) });
@@ -1339,20 +1458,24 @@ impl Blurrer {
             let x = count.min(65535);
             compute.dispatch_workgroups(x, count.div_ceil(x), 1);
         };
-        if let Some((a, b, _, _)) = &self.work {
-            let (a_view, b_view) = (a.create_view(&Default::default()), b.create_view(&Default::default()));
-            for Batch { small, big, glass } in &batches {
-                pass("blur.down", &self.down, small, &texture_view, &a_view, false);
-                pass("blur.horizontal", &self.horizontal, small, &a_view, &b_view, false);
-                pass("blur.vertical", &self.vertical, small, &b_view, &a_view, false);
-                pass("blur.up", &self.up, big, &a_view, &texture_view, true);
-                pass("blur.glass", &self.glass, glass, &a_view, &texture_view, true);
+        let work = self.work.as_ref().map(|(a, b, _, _)| [a, b].map(|work| work.create_view(&Default::default())));
+        let aside = self.filtered.as_ref().map(|(filtered, _, _)| filtered.create_view(&Default::default()));
+        for Batch { small, big, glass, direct } in &batches {
+            if let Some([a, b]) = &work {
+                pass("blur.down", &self.down, small, &texture_view, a, a, false);
+                pass("blur.horizontal", &self.horizontal, small, a, a, b, false);
+                pass("blur.vertical", &self.vertical, small, b, b, a, false);
+                pass("blur.up", &self.up, big, a, a, &texture_view, true);
+                pass("blur.glass", &self.glass, glass, a, a, &texture_view, true);
+            }
+            if let Some(aside) = &aside {
+                pass("blur.direct", &self.glass, direct, work.as_ref().map_or(&texture_view, |[a, _]| a), &texture_view, aside, true);
             }
         }
-        // Noise and grain go from their slots to the filtered texture, then
-        // back to the slots
-        if let (false, Some((out, _, _))) = (filters.is_empty(), &self.filtered) {
-            pass("blur.noise", &self.filter, &filters, &texture_view, &out.create_view(&Default::default()), true);
+        // Those go from their slots to the filtered texture, then back to the
+        // slots
+        if let (false, Some((out, _, _)), Some(aside)) = (filtered.is_empty(), &self.filtered, &aside) {
+            pass("blur.noise", &self.filter, &filters, &texture_view, &texture_view, aside, true);
             drop(pass);
             for (work, slot) in &filtered {
                 encoder.copy_texture_to_texture(

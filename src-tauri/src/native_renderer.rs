@@ -90,6 +90,8 @@ mod tree;
 mod vello;
 #[cfg(windows)]
 mod vello_blur;
+#[cfg(windows)]
+mod vello_glass;
 
 /// The native renderer's window, and the overlay webview in it
 pub const WINDOW: &str = "native-renderer";
