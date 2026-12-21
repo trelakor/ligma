@@ -138,22 +138,24 @@ const PAGE_JS: &str = r##"(() => {
     sync();
     if (reloadWhenShown) reload();
   });
+  // For the page's next load too
+  const set = (next) => {
+    state = next;
+    try {
+      localStorage.setItem(KEY, JSON.stringify(next));
+    } catch {}
+  };
   Object.defineProperty(window, "__ligmaFigmaFlags", {
     value: {
       read: () => (figma ? { flags: figma, signedIn } : null),
-      set: (next) => {
-        state = next;
-        try {
-          localStorage.setItem(KEY, JSON.stringify(next));
-        } catch {}
-      },
+      set,
       reload,
       // Loaded with other flags, and not yet asked to reload
       waiting: () => !!stale() && !reloadWhenShown && !reloading,
       // As the tab is shown: `next` may be newer than what it has, if it
       // was suspended, and files were asked to reload with `requested`
       shown: (next, requested) => {
-        if (next.rev > state.rev) state = next;
+        if (next.rev > state.rev) set(next);
         if (requested >= state.rev) reload();
       },
     },

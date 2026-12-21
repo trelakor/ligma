@@ -3065,9 +3065,9 @@
     flagsLoading = true;
     let valuesChanged = false;
     try {
+      const edits = flagEdits;
       // So open files have a change made just before when they're asked
       await flagSave;
-      const edits = flagEdits;
       const read = await invoke("get_figma_flags");
       if (read) {
         const { waiting, ...next } = read;
