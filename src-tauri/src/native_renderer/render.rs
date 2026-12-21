@@ -207,6 +207,9 @@ pub enum Msg {
     /// What it does left alone for long, sent back the bytes of its images
     #[cfg(test)]
     Sleep(Sender<usize>),
+    /// Runs every custom effect again, as if their nodes had changed
+    #[cfg(test)]
+    Rerun,
     Quit,
 }
 
@@ -1942,8 +1945,12 @@ pub struct Painter {
     effects_slow: Option<Instant>,
     held: std::collections::VecDeque<Msg>,
     /// The images each effect's node draws, and how wide, kept while the
-    /// effect is, as it runs again on them whenever the node changes
-    effect_images: HashMap<String, Vec<(String, f64)>>,
+    /// effect is, as it runs again on them whenever the node changes, and
+    /// when it last did
+    effect_images: HashMap<String, (Instant, Vec<(String, f64)>)>,
+    /// Images made smaller than what's asked for them again takes, not had
+    /// at that since
+    lessened: std::collections::HashSet<String>,
     /// Where units were drawn without images or effects not here yet, or
     /// with them at another size, by image: drawn again once they come,
     /// though the pictures that drew them may have gone by then
@@ -2143,6 +2150,7 @@ impl Painter {
             effect_nodes: HashMap::new(),
             effect_last: HashMap::new(),
             effect_images: HashMap::new(),
+            lessened: Default::default(),
             waiting_areas: HashMap::new(),
             image_units: HashMap::new(),
             versions: Default::default(),
@@ -5958,7 +5966,11 @@ impl Painter {
                 self.kept.lock().unwrap().stale.remove(&key);
                 self.effects_done(&key);
                 let wait = self.failed.get(&key).map_or(Duration::from_secs(1), |(_, wait)| (*wait * 2).min(FAILED_MOST));
-                self.failed.insert(key, (Instant::now(), wait));
+                self.failed.insert(key.clone(), (Instant::now(), wait));
+                // Effects that waited for it run on what's kept of it
+                if self.lessened.remove(&key) {
+                    self.wake_effects(&key);
+                }
             }
             Msg::Skipped(key) => {
                 self.asked.remove(&key);
@@ -6062,6 +6074,15 @@ impl Painter {
                 self.asked.clear();
             }
             #[cfg(test)]
+            Msg::Rerun => {
+                let effects: Vec<(String, f64)> = self.vello_uses.values().flat_map(|(_, uses)| uses).filter(|(key, ..)| key.starts_with(EFFECT)).map(|(key, width, _)| (key.clone(), *width)).collect();
+                for (key, width) in effects {
+                    self.kept.lock().unwrap().retain(|kept| kept != key);
+                    self.asked.remove(&key);
+                    self.ask(&[(key, width)], None);
+                }
+            }
+            #[cfg(test)]
             Msg::Sleep(reply) => {
                 self.sleep();
                 let gone = self.vello.as_ref().map_or(0, |vello| vello.pictures_gone(&self.images));
@@ -6122,6 +6143,7 @@ impl Painter {
             }
         }
         self.image_came_at = Instant::now();
+        self.lessened.remove(&key);
         if self.images.get(&key).is_some_and(|kept| kept.image.width() < img.image.width()) {
             self.grown.insert(key.clone(), Instant::now());
             if self.shrunk.get(&key).is_some_and(|at| at.elapsed() < NEEDED_FOR) {
@@ -6272,6 +6294,14 @@ impl Painter {
             self.asked.remove(&again);
             self.ask(&[(again, width)], None);
         }
+    }
+
+    /// Whether image `key` was made smaller than `width` takes, or not as it
+    /// comes, and isn't back yet
+    fn is_lessened(&self, key: &str, width: f64) -> bool {
+        let asked = self.asked.get(key).copied().unwrap_or(0.0);
+        let right = self.images.get(key).is_some_and(|img| img.image.width().max(img.image.height()) as u32 == super::run::fitted(img.original, asked));
+        self.lessened.contains(key) && !(right && asked * 1.05 >= width)
     }
 
     /// Runs again the effects that waited on image `key`, which may itself
@@ -6818,14 +6848,19 @@ impl Painter {
         let in_view_now = in_view.clone();
         // And the images effects run on, wherever those effects are needed,
         // as they run again on them each time their node changes
-        self.vello_in_view.retain(|_, (_, at)| at.elapsed() < IN_VIEW);
+        self.vello_in_view.retain(|_, (_, at)| budget > 0 && at.elapsed() < IN_VIEW);
         for (key, (width, _)) in &self.vello_in_view {
             let entry = need.entry(key.clone()).or_insert(0.0);
             *entry = entry.max(*width as f64);
             in_view.insert(key.clone());
         }
-        for (effect, images) in &self.effect_images {
-            if !need.contains_key(effect) {
+        let mut total: usize = self.images.values().map(Img::bytes).sum();
+        // Past the budget not once they've run, as they take them at their
+        // full size however far out the view is, a file's worth of them each
+        // time it's opened. They're had again first if they do run again
+        let ran = |effect: &str, at: &Instant| (budget == 0 || at.elapsed() >= NEEDED_FOR) && !self.effects_waiting.iter().any(|(waiting, ..)| waiting == effect);
+        for (effect, (at, images)) in &self.effect_images {
+            if !need.contains_key(effect) || total > budget && ran(effect, at) {
                 continue;
             }
             let (shown, close) = (in_view.contains(effect), fine_use.contains(effect));
@@ -6876,12 +6911,11 @@ impl Painter {
         self.floors.retain(|_, at| *at == zoom);
         let needed: HashMap<String, f64> = self.needed.iter().map(|(key, (width, _))| (key.clone(), *width)).collect();
         let needed = |key: &str| needed.get(key).copied().unwrap_or(0.0);
-        let mut total: usize = self.images.values().map(Img::bytes).sum();
         trace(|| format!("images {} MB, {} near the view, {} in it{}", total >> 20, need.len(), in_view.len(), if soon { ", soon" } else { "" }));
         if total > budget {
             // Those not in view, needed longest ago (or never) first, and of
             // those the biggest
-            let can_go = |key: &String, img: &Img| !key.starts_with(RENDER) && !in_view.contains(key.as_str()) && !((soon || budget == 0 || key.starts_with(EFFECT)) && need.contains_key(key.as_str())) && needed(key) == 0.0 && img.image.width().max(img.image.height()) > PLACEHOLDER;
+            let can_go = |key: &String, img: &Img| !key.starts_with(RENDER) && !in_view.contains(key.as_str()) && !((soon || budget == 0 || key.starts_with(EFFECT)) && need.contains_key(key.as_str())) && (budget == 0 || needed(key) == 0.0) && img.image.width().max(img.image.height()) > PLACEHOLDER;
             // What custom effects drew is kept under more than one key: a
             // texture kept under keys still in use stays as it is, and one
             // let go is let go under each, or making it smaller under one
@@ -7088,6 +7122,7 @@ impl Painter {
         let small = Img { image, original: img.original, area: img.area, stale: img.stale };
         let total = total - bytes + small.bytes();
         self.images.insert(key.to_string(), small);
+        self.lessened.insert(key.to_string());
         total
     }
 
@@ -7123,7 +7158,8 @@ impl Painter {
                 Some(small) => {
                     from.push(img.image.clone());
                     made += 1;
-                    self.take_image(key, small, false);
+                    self.take_image(key.clone(), small, false);
+                    self.lessened.insert(key);
                 }
                 None => self.request(&key, width, None),
             }
@@ -7146,8 +7182,18 @@ impl Painter {
         let mut from: Vec<Image> = Vec::new();
         let was = self.images.values().map(Img::bytes).sum::<usize>();
         let above = (level_up(self.zoom.0) / self.zoom.0.max(1e-6)) as f64;
-        for (key, width) in needed {
-            let Some(img) = self.images.get(&key).filter(|img| width > 0.0 && !img.stale && !key.starts_with(RENDER) && !key.starts_with(EFFECT)) else { continue };
+        // What custom effects drew is kept under more than one key
+        let mut shared: HashMap<u32, Vec<String>> = HashMap::new();
+        for (key, img) in self.images.iter().filter(|(key, _)| key.starts_with(EFFECT)) {
+            shared.entry(img.image.unique_id()).or_default().push(key.clone());
+        }
+        for (key, &width) in &needed {
+            let Some(img) = self.images.get(key).filter(|img| width > 0.0 && !img.stale && !key.starts_with(RENDER)) else { continue };
+            let others = shared.get(&img.image.unique_id()).map_or(&[][..], Vec::as_slice);
+            // The one that needs it the biggest makes it smaller for all
+            if others.iter().any(|other| needed.get(other).is_some_and(|&wider| wider > width || wider == width && other > key)) {
+                continue;
+            }
             let kept = img.image.width().max(img.image.height()) as u32;
             let fits = |width: f64| super::run::fitted(img.original, width).max(1);
             let mut halvings = (kept / fits(width * above)).max(1).ilog2();
@@ -7160,8 +7206,13 @@ impl Painter {
             }
             let Some(small) = halved(&mut self.gpu, img, halvings) else { continue };
             from.push(img.image.clone());
-            self.images.insert(key.clone(), small);
-            self.asked.remove(&key);
+            for key in if others.is_empty() { std::slice::from_ref(key) } else { others } {
+                if let Some(img) = self.images.get_mut(key) {
+                    img.image = small.image.clone();
+                }
+                self.asked.remove(key);
+                self.lessened.insert(key.clone());
+            }
         }
         if !from.is_empty() {
             let _ = self.gpu.context.flush_and_submit();
@@ -8543,7 +8594,12 @@ impl Painter {
                 sharper = drawer.sharper_images.drain(..).filter(|(sharper, _)| sharper != key).collect();
                 let used: Vec<(String, f64)> = drawer.used_images.drain(..).filter(|(used, _)| used != key).collect();
                 drop(drawer);
-                self.effect_images.insert(key.to_string(), used);
+                // Images let go of since it last ran are had again first, and
+                // what it drew then is shown till they're back, rather than
+                // what it draws on small copies of them
+                let gone: Vec<(String, f64)> = used.iter().filter(|(image, width)| self.is_lessened(image, *width)).cloned().collect();
+                self.effect_images.insert(key.to_string(), (Instant::now(), used));
+                let images = if images.is_empty() && self.images.contains_key(key) { gone } else { images };
                 if !images.is_empty() {
                     // Asked for still: run again once one of those images comes,
                     // not each time what draws it is recorded or another image comes

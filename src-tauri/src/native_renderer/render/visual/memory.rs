@@ -82,6 +82,42 @@ fn whats_over_the_scene() {
     });
 }
 
+/// Images custom effects ran on go once they've run, as those take them at
+/// their full size however far out the view is, and are back before they
+/// run again, with what they drew shown meanwhile
+#[test]
+fn images_shaders_ran_on() {
+    if super::software() {
+        return;
+    }
+    let test = "memory::images_shaders_ran_on";
+    let size = (1100, 900);
+    let (out, near) = (Look::new(-10.0, -10.0, 0.05, size), Look::new(-10.0, -10.0, 1.0, size));
+    open("scenes/shaders", true, |open| {
+        open.stage.forget();
+        let stage = open.start(out);
+        stage.still();
+        let left = stage.sleep();
+        println!("{test}: {} KB of images at rest far out", left >> 10);
+        assert!(left <= 3000 << 10, "{test}: {} KB of images are kept, where what the shaders drew takes 2700", left >> 10);
+        stage.look(near);
+        let shown = stage.still();
+        let left = stage.sleep();
+        println!("{test}: {} KB of images at rest up close", left >> 10);
+        let mut frames = 0;
+        let until = Instant::now() + Duration::from_millis(1500);
+        stage.watch(|stage| stage.rerun(), |frame| {
+            if let Some((_, _, frame)) = frame {
+                frames += 1;
+                check(test, &frame, "while they run again", &shown, &Allow { most: 1, some: 0, line: 0 });
+            }
+            Instant::now() > until
+        });
+        println!("{test}: {frames} frames shown while they ran again");
+        check(test, &stage.still(), "once they've run again", &shown, &Allow { most: 1, some: 0, line: 0 });
+    });
+}
+
 /// Zoomed in on images and back out, what they took close up is let go of
 /// at rest, with nothing drawn again for it, and had again closer
 #[test]

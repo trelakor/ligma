@@ -411,6 +411,11 @@ impl Stage {
         self.tell(Msg::Forget);
     }
 
+    /// Has every custom effect run again, as if their nodes had changed
+    pub fn rerun(&self) {
+        self.tell(Msg::Rerun);
+    }
+
     /// Left alone for long, and the bytes its images take then
     pub fn sleep(&self) -> usize {
         let (reply, done) = channel();
