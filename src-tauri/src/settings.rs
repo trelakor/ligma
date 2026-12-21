@@ -202,6 +202,11 @@ pub struct Settings {
     /// over the values Figma gives the account (see figma_flags.rs).
     /// Flags not named keep Figma's
     pub figma_flags: BTreeMap<String, bool>,
+    /// The versions picked there for Figma's experiments that have more than
+    /// on and off, by the name of their part (`exp_name.variant`). Apart
+    /// from the flags, as an older Ligma can't read a settings file with
+    /// anything but on and off in those
+    pub figma_variants: BTreeMap<String, crate::figma_flags::Variant>,
 }
 
 impl Default for Settings {
@@ -270,6 +275,7 @@ impl Default for Settings {
             ligma_mcp: true,
             keyboard_shortcuts: BTreeMap::new(),
             figma_flags: BTreeMap::new(),
+            figma_variants: BTreeMap::new(),
         }
     }
 }

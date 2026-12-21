@@ -17,9 +17,12 @@
 //! Experiments are apart from the gates, in `dynamic_configs` there. One
 //! named after a flag (`exp_one_agent_ergonomics`) decides in its place
 //! for an account that's in it, whatever the flag says, so a change is
-//! written into both. `LINKED` has those named otherwise. The rest have
-//! rows of their own, those with a value to switch. Statsig only sends
-//! hashes of their names, which are found in the code Figma has loaded
+//! written into both. `LINKED` has those named otherwise. The rest are set
+//! by themselves, a part of their value at a time: on or off, or for some
+//! text or a number that picks a version (`figmaVariants`). One Figma sends
+//! empty, or not at all, as it isn't running for the account, is put there.
+//! Statsig only sends hashes of their names, which come from figma-flags'
+//! list, through Settings, and the code Figma has loaded
 //!
 //! The settings window lists the flags a loaded Figma page found before
 //! any change (`get_figma_flags`), so it shows what Figma gave this
@@ -36,8 +39,9 @@ use tauri::{AppHandle, Manager, Webview};
 
 use crate::settings::Settings;
 
-/// Runs in Figma tabs. `__LIGMA_FIGMA_FLAGS__` is `{ flags, rev }`: the
-/// flags switched in Settings, by name, when the tab was made. A page loaded
+/// Runs in Figma tabs. `__LIGMA_FIGMA_FLAGS__` is `{ flags, variants, rev }`:
+/// the flags switched and the versions picked in Settings, by name, when the
+/// tab was made. A page loaded
 /// later in the same tab may find a newer one in `localStorage`; the higher
 /// `rev` wins
 ///
@@ -62,6 +66,8 @@ const PAGE_JS: &str = r##"(() => {
   // The experiments each flag switches, by the flag's name. It and others
   // by name have no prototype, whose properties a flag may be named after
   const switches = Object.create(null);
+  // The flag each of those goes with, by the name of its part (`rowOf`)
+  const linkedTo = Object.create(null);
   let hashUsed = null;
   let signedIn = false;
   let applied = null;
@@ -107,9 +113,12 @@ const PAGE_JS: &str = r##"(() => {
     if (dot > 0) pairs.push([name.slice(0, dot), name.slice(dot + 1)]);
     return pairs;
   };
+  // A part of an experiment, as Settings names it
+  const rowOf = (name, part) => (part === "enabled" ? name : `${name}.${part}`);
   // The flag an experiment goes with by name
   const flagOf = (name) => [name, name.replace(/^exp_/, ""), name.replace(/_experiment$/, "")].find((each) => Object.hasOwn(figma, each));
   const isExperiment = (config) => isObject(config) && "is_user_in_experiment" in config;
+  const changesOf = ({ flags, variants = {} }) => JSON.stringify([flags, variants]);
   const patch = (options) => {
     if (!isObject(options)) return;
     const flags = isObject(options.feature_flags) ? options.feature_flags : null;
@@ -133,15 +142,27 @@ const PAGE_JS: &str = r##"(() => {
     const boot = options.statsig_bootstrap_values;
     const sets = [boot].flat().filter(isObject);
     const gateSets = sets.filter((values) => isObject(values.feature_gates));
-    for (const [name, on] of Object.entries(state.flags)) {
+    const isFlag = (name) => Object.hasOwn(figma, name);
+    // An experiment set by itself has the last word over a flag's
+    const changes = [...Object.entries(state.flags), ...Object.entries(state.variants ?? {})].sort(([a], [b]) => isFlag(b) - isFlag(a));
+    for (const [name, on] of changes) {
       // The sets `readExperiments` reads, so a flag switches every one it names
       for (const values of sets) {
-        for (const [each, linked] of pairsOf(name)) {
-          const config = values.dynamic_configs?.[gateKey(each, values.hash_used)];
-          const part = isExperiment(config) && (linked ?? switchOf(config.value));
+        if (!isObject(values.dynamic_configs)) continue;
+        const configOf = (each) => values.dynamic_configs[gateKey(each, values.hash_used)];
+        let pairs = pairsOf(name).filter(([each]) => isExperiment(configOf(each)));
+        if (!isFlag(name) && !pairs.length) {
+          // Figma sent none, so it's made
+          const pair = pairsOf(name).at(-1);
+          const key = gateKey(pair[0], values.hash_used);
+          if (key == null || values.dynamic_configs[key]) continue;
+          values.dynamic_configs[key] = { name: key, value: {}, rule_id: "", group: "", is_device_based: false, is_user_in_experiment: false, is_experiment_active: false, secondary_exposures: [] };
+          pairs = [pair];
+        }
+        for (const [each, linked] of pairs) {
+          const config = configOf(each);
+          const part = linked ?? switchOf(config.value);
           if (!part) continue;
-          // With no flag, only a part that's there
-          if (!Object.hasOwn(figma, name) && typeof config.value?.[part] !== "boolean") continue;
           // How Statsig marks a value set by hand, which Figma takes from
           // an account that isn't in the experiment too. It then takes every
           // part, so the one a flag decided until now gets the flag's value
@@ -152,8 +173,12 @@ const PAGE_JS: &str = r##"(() => {
             config.rule_id = `${config.rule_id}:id_override`;
           }
           config.value = { ...config.value, [part]: on };
+          // `name.part` is one experiment's, and `name` is another's only
+          // if it has a dot itself
+          if (!isFlag(name)) break;
         }
       }
+      if (typeof on !== "boolean") continue;
       if (flags) flags[name] = on;
       if (statsig) statsig[name] = on;
       for (const values of gateSets) {
@@ -164,7 +189,7 @@ const PAGE_JS: &str = r##"(() => {
         else values.feature_gates[key] = { name: key, value: on, rule_id: "default", id_type: "userID", secondary_exposures: [] };
       }
     }
-    applied = JSON.stringify(state.flags);
+    applied = changesOf(state);
   };
   const readExperiments = (boot) => {
     for (const values of [boot].flat()) {
@@ -183,6 +208,7 @@ const PAGE_JS: &str = r##"(() => {
         const part = experiment && (linked ?? switchOf(experiment.value));
         if (!part) continue;
         (switches[name] ??= []).push(each);
+        linkedTo[rowOf(each, part)] = name;
         const on = experiment.value?.[part];
         // A linked one adds to its flag, any other replaces it
         if (linked) figma[name] ||= on === true;
@@ -210,7 +236,7 @@ const PAGE_JS: &str = r##"(() => {
       const flags = paired.has(name) ? switchOf(experiment.value) : null;
       for (const part of booleansOf(experiment.value)) {
         if (part === flags || paired.has(`${name}.${part}`)) continue;
-        alone[part === "enabled" ? name : `${name}.${part}`] = experiment.value[part];
+        alone[rowOf(name, part)] = experiment.value[part];
       }
     };
     for (const name of known) {
@@ -236,6 +262,14 @@ const PAGE_JS: &str = r##"(() => {
         .filter(([experiment]) => experiment);
       return here.length > 0 && !here.some(([{ value }, part]) => typeof value?.[part] === "boolean");
     });
+  // What Figma sent for each experiment found, the parts Settings can show
+  const sentParts = () =>
+    Object.fromEntries(
+      [...names].map((name) => {
+        const parts = Object.entries(experiments.get(gateKey(name, hashUsed))?.value ?? {});
+        return [name, Object.fromEntries(parts.filter(([, value]) => typeof value === "boolean" || Number.isFinite(value) || (typeof value === "string" && value.length <= 128)))];
+      }),
+    );
   let options = window.INITIAL_OPTIONS;
   try {
     patch(options);
@@ -254,7 +288,7 @@ const PAGE_JS: &str = r##"(() => {
 
   let reloading = false;
   let reloadWhenShown = false;
-  const stale = () => figma && applied !== JSON.stringify(state.flags);
+  const stale = () => figma && applied !== changesOf(state);
   // Says what it did, for Ligma's log
   const reload = () => {
     if (!figma) return "no flags";
@@ -293,7 +327,7 @@ const PAGE_JS: &str = r##"(() => {
         try {
           findExperiments(known);
         } catch {}
-        return { flags: { ...alone, ...figma }, experiments: Object.keys(alone), experimentNames: [...names], switches: { ...switches }, unset: unsetOf(known), signedIn };
+        return { flags: { ...alone, ...figma }, experiments: Object.keys(alone), experimentNames: [...names], switches: { ...switches }, linked: { ...linkedTo }, sent: sentParts(), unset: unsetOf(known), signedIn };
       },
       set,
       reload,
@@ -309,8 +343,27 @@ const PAGE_JS: &str = r##"(() => {
   });
 })()"##;
 
+/// What a part of an experiment can be: on or off, or what picks a version
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum Part {
+    Switch(bool),
+    Number(serde_json::Number),
+    Text(String),
+}
+
+/// A version picked in Settings, for a part that isn't on or off
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum Variant {
+    Number(serde_json::Number),
+    Text(String),
+}
+
 /// The flags switched in Settings,
 static FLAGS: Mutex<BTreeMap<String, bool>> = Mutex::new(BTreeMap::new());
+/// the versions picked,
+static VARIANTS: Mutex<BTreeMap<String, Variant>> = Mutex::new(BTreeMap::new());
 /// and when they last changed, for `PAGE_JS` to tell them from older ones
 /// in `localStorage`. Launch counts as a change
 static REV: AtomicU64 = AtomicU64::new(0);
@@ -329,7 +382,8 @@ fn now() -> u64 {
 
 fn state() -> String {
     let flags = serde_json::to_string(&*FLAGS.lock().unwrap()).unwrap();
-    format!(r#"{{"flags":{flags},"rev":{}}}"#, REV.load(Ordering::Relaxed))
+    let variants = serde_json::to_string(&*VARIANTS.lock().unwrap()).unwrap();
+    format!(r#"{{"flags":{flags},"variants":{variants},"rev":{}}}"#, REV.load(Ordering::Relaxed))
 }
 
 /// Flags Figma would never name: kept out of the settings, in case the page
@@ -342,6 +396,7 @@ fn is_flag_name(name: &str) -> bool {
 /// Call at launch, before any tab
 pub fn init(settings: &Settings) {
     *FLAGS.lock().unwrap() = settings.figma_flags.clone();
+    *VARIANTS.lock().unwrap() = settings.figma_variants.clone();
     REV.store(now(), Ordering::Relaxed);
 }
 
@@ -354,10 +409,12 @@ pub fn page_js() -> String {
 pub fn apply_settings(app: &AppHandle, settings: &Settings) {
     {
         let mut flags = FLAGS.lock().unwrap();
-        if *flags == settings.figma_flags {
+        let mut variants = VARIANTS.lock().unwrap();
+        if *flags == settings.figma_flags && *variants == settings.figma_variants {
             return;
         }
         *flags = settings.figma_flags.clone();
+        *variants = settings.figma_variants.clone();
     }
     REV.store(now(), Ordering::Relaxed);
     let script = format!("window.__ligmaFigmaFlags?.set({})", state());
@@ -388,6 +445,13 @@ pub struct Catalog {
     /// The experiments a flag switches too, by the flag's name
     #[serde(default)]
     pub switches: BTreeMap<String, Vec<String>>,
+    /// The flag that goes with each of those, by the name of the part it
+    /// switches, as in `experiments`
+    #[serde(default)]
+    pub linked: BTreeMap<String, String>,
+    /// The parts Figma sent of each experiment found on the page
+    #[serde(default)]
+    pub sent: BTreeMap<String, BTreeMap<String, Part>>,
     /// Read from a signed-in page: the account's own values. Otherwise
     /// those Figma gives everyone signed out
     pub signed_in: bool,
@@ -416,6 +480,8 @@ struct Read {
     experiments: Vec<String>,
     experiment_names: Vec<String>,
     switches: BTreeMap<String, Vec<String>>,
+    linked: BTreeMap<String, String>,
+    sent: BTreeMap<String, BTreeMap<String, Part>>,
     unset: Vec<String>,
     signed_in: bool,
 }
@@ -453,7 +519,14 @@ fn read_from_tabs(app: &AppHandle, known: &BTreeSet<String>) -> Option<(Catalog,
             let experiment_names = read.experiment_names.into_iter().filter(|name| is_flag_name(name)).collect();
             let mut switches = read.switches;
             switches.retain(|flag, experiments| flags.contains_key(flag) && experiments.iter().all(|name| is_flag_name(name)));
-            return Some((Catalog { flags, experiments, experiment_names, switches, signed_in: read.signed_in, read_at: now() }, read.unset));
+            let mut linked = read.linked;
+            linked.retain(|part, flag| is_flag_name(part) && flags.contains_key(flag));
+            let mut sent = read.sent;
+            sent.retain(|name, parts| {
+                parts.retain(|part, _| is_flag_name(part));
+                is_flag_name(name)
+            });
+            return Some((Catalog { flags, experiments, experiment_names, switches, linked, sent, signed_in: read.signed_in, read_at: now() }, read.unset));
         }
     }
     None
@@ -508,7 +581,8 @@ fn write_cache(app: &AppHandle, catalog: &Catalog) {
 
 /// Figma's flags, for the settings window: from a loaded tab, or the last
 /// ones read when no tab has them. None before any Figma page has loaded.
-/// `names`, from a file being imported, may have experiments not found yet
+/// `names`, from figma-flags or a file being imported, may have experiments
+/// not found yet
 #[tauri::command]
 pub async fn get_figma_flags(app: AppHandle, webview: Webview, names: Option<Vec<String>>) -> Option<Listed> {
     if !crate::settings::from_settings_window(&webview) {
@@ -520,6 +594,7 @@ pub async fn get_figma_flags(app: AppHandle, webview: Webview, names: Option<Vec
             let found = read_cache(&app).map(|catalog| catalog.experiment_names).unwrap_or_default();
             let mut known = found.clone();
             known.extend(FLAGS.lock().unwrap().keys().cloned());
+            known.extend(VARIANTS.lock().unwrap().keys().cloned());
             known.extend(names.unwrap_or_default());
             let read = read_from_tabs(&app, &known).map(|(mut catalog, unset)| {
                 catalog.experiment_names.extend(found);
@@ -556,11 +631,26 @@ pub async fn reload_figma_flags(app: AppHandle, webview: Webview) {
     }
 }
 
-/// Saves `flags`, the ones changed in Settings or all of them, as a JSON
-/// file of each name's value, where the user picks, suggesting `file` as
-/// its name. Ok(false) if the dialog was cancelled
+/// Flags and versions in a file, or picked in Settings
+#[derive(Debug, Default, PartialEq, Serialize)]
+pub struct Exported {
+    flags: BTreeMap<String, bool>,
+    variants: BTreeMap<String, Variant>,
+}
+
+/// The file for `exported`: each flag's name and value, or with versions
+/// too, both as in `settings.json`, where a Ligma that doesn't know them
+/// still finds the flags
+fn export_json(exported: &Exported) -> String {
+    let Exported { flags, variants } = exported;
+    if variants.is_empty() { serde_json::to_string_pretty(flags) } else { serde_json::to_string_pretty(&serde_json::json!({ "figmaFlags": flags, "figmaVariants": variants })) }.unwrap()
+}
+
+/// Saves `flags` and `variants`, the ones changed in Settings or all of
+/// them, as a JSON file, where the user picks, suggesting `file` as its
+/// name. Ok(false) if the dialog was cancelled
 #[tauri::command]
-pub async fn export_figma_flags(webview: Webview, flags: BTreeMap<String, bool>, file: String) -> Result<bool, String> {
+pub async fn export_figma_flags(webview: Webview, flags: BTreeMap<String, bool>, variants: BTreeMap<String, Variant>, file: String) -> Result<bool, String> {
     if !crate::settings::from_settings_window(&webview) {
         return Err("not allowed".into());
     }
@@ -574,26 +664,30 @@ pub async fn export_figma_flags(webview: Webview, flags: BTreeMap<String, bool>,
     let Some(picked) = picked else {
         return Ok(false);
     };
-    let json = serde_json::to_string_pretty(&flags).map_err(|error| error.to_string())?;
+    let json = export_json(&Exported { flags, variants });
     std::fs::write(picked.path(), json + "\n").map_err(|error| format!("Couldn't save the file: {error}"))?;
     Ok(true)
 }
 
 /// The flags in an exported file, or in a `settings.json` under
-/// `figmaFlags`
-fn parse_export(json: &str) -> Option<BTreeMap<String, bool>> {
+/// `figmaFlags`, and the versions under `figmaVariants`
+fn parse_export(json: &str) -> Option<Exported> {
     let value: serde_json::Value = serde_json::from_str(json).ok()?;
-    let object = value.get("figmaFlags").unwrap_or(&value).as_object()?;
-    object
-        .iter()
-        .map(|(name, on)| Some((name.clone(), on.as_bool()?)).filter(|_| is_flag_name(name)))
-        .collect()
+    let variants = value.get("figmaVariants");
+    let flags = match value.get("figmaFlags") {
+        Some(flags) => flags.as_object()?.clone(),
+        None if variants.is_some() => serde_json::Map::new(),
+        None => value.as_object()?.clone(),
+    };
+    let variants: BTreeMap<String, Variant> = variants.map_or(Some(BTreeMap::new()), |variants| serde_json::from_value(variants.clone()).ok())?;
+    let flags = flags.into_iter().map(|(name, on)| Some((name, on.as_bool()?))).collect::<Option<BTreeMap<_, _>>>()?;
+    flags.keys().chain(variants.keys()).all(|name| is_flag_name(name)).then_some(Exported { flags, variants })
 }
 
 /// Asks for a file Export Figma Flags saved and returns its flags, for
 /// Settings to switch. Ok(None) if the dialog was cancelled
 #[tauri::command]
-pub async fn import_figma_flags(webview: Webview) -> Result<Option<BTreeMap<String, bool>>, String> {
+pub async fn import_figma_flags(webview: Webview) -> Result<Option<Exported>, String> {
     if !crate::settings::from_settings_window(&webview) {
         return Err("not allowed".into());
     }
@@ -617,10 +711,17 @@ mod tests {
     #[test]
     fn imports_exports_and_settings() {
         let flags = BTreeMap::from([("ai_assistant_nux".to_owned(), true), ("cmd_f_search_worker".to_owned(), false)]);
-        let exported = serde_json::to_string_pretty(&flags).unwrap();
-        assert_eq!(parse_export(&exported), Some(flags.clone()));
+        let only_flags = Exported { flags: flags.clone(), ..Exported::default() };
+        let exported = export_json(&only_flags);
+        assert_eq!(exported, serde_json::to_string_pretty(&flags).unwrap());
+        assert_eq!(parse_export(&exported).as_ref(), Some(&only_flags));
         let settings = format!(r#"{{"theme":"grove","figmaFlags":{exported}}}"#);
-        assert_eq!(parse_export(&settings), Some(flags));
+        assert_eq!(parse_export(&settings), Some(only_flags));
+        let variants = BTreeMap::from([("exp_a.variant".to_owned(), Variant::Text("banner".into())), ("exp_b.ms".to_owned(), Variant::Number(300.into()))]);
+        let both = Exported { flags, variants };
+        assert_eq!(parse_export(&export_json(&both)), Some(both));
+        assert_eq!(parse_export(r#"{"figmaVariants":{"exp_a.variant":true}}"#), None);
+        assert_eq!(parse_export(r#"{"figmaVariants":{"<script>":"a"}}"#), None);
         assert_eq!(parse_export(r#"{"ai_assistant_nux":"yes"}"#), None);
         assert_eq!(parse_export(r#"{"<script>":true}"#), None);
         assert_eq!(parse_export("[]"), None);
@@ -636,7 +737,7 @@ mod tests {
     #[test]
     fn reads_a_cache_without_experiments() {
         let kept: Catalog = serde_json::from_str(r#"{"flags":{"a":true},"signedIn":true,"readAt":1}"#).unwrap();
-        assert!(kept.experiments.is_empty() && kept.experiment_names.is_empty() && kept.switches.is_empty());
+        assert!(kept.experiments.is_empty() && kept.experiment_names.is_empty() && kept.switches.is_empty() && kept.linked.is_empty() && kept.sent.is_empty());
         let next = serde_json::to_string(&Catalog { experiment_names: ["exp_a".to_owned()].into(), ..kept }).unwrap();
         assert!(serde_json::from_str::<Catalog>(&next).unwrap().experiment_names.contains("exp_a"));
     }
