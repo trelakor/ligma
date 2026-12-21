@@ -3087,19 +3087,28 @@
   // the other dropdowns (`picker`), with the current option over its button.
   // `options` are [value, text, note]
   let menu = null;
-  let rebuildAfterMenu = false;
-  let filterAfterMenu = false;
-  // Shows what's been read, once no menu is open over the rows
+  let flagsToShow = false;
+  let flagsToFilter = false;
+  // Shows what's been read, once no menu is open over the rows and nothing's
+  // pressed, as a click needs its row in place
+  let pressing = false;
+  addEventListener("pointerdown", () => (pressing = true), true);
+  for (const type of ["pointerup", "pointercancel"]) {
+    addEventListener(type, () => {
+      pressing = false;
+      if (flagsToShow) setTimeout(updateFlags);
+    }, true);
+  }
   function updateFlags(filter = false) {
-    filterAfterMenu ||= filter;
-    rebuildAfterMenu = !!menu;
-    if (menu) return;
+    flagsToFilter ||= filter;
+    flagsToShow = !!menu || pressing;
+    if (flagsToShow) return;
     showFlags();
-    if (filterAfterMenu) filterFlags();
-    filterAfterMenu = false;
+    if (flagsToFilter) filterFlags();
+    flagsToFilter = false;
   }
   const MENU_CHECK = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m4.5 8.5 2.5 2.5 4.5-5.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-  function closeMenu(focus = true, pressed = false) {
+  function closeMenu(focus = true) {
     if (!menu) return;
     const { el, button } = menu;
     menu = null;
@@ -3108,19 +3117,14 @@
     removeEventListener("pointerdown", menuOutside, true);
     removeEventListener("scroll", menuQuiet, true);
     removeEventListener("resize", menuQuiet);
-    if (rebuildAfterMenu) {
-      rebuildAfterMenu = false;
-      // A press elsewhere may be on a row, which its click needs in place
-      if (pressed) addEventListener("pointerup", () => setTimeout(updateFlags), { capture: true, once: true });
-      else updateFlags();
-    }
+    if (flagsToShow) updateFlags();
     // The list may have been built again, with a new button for the flag
     const { name } = button.dataset;
     const target = button.isConnected || !name ? button : document.querySelector(`button[data-name="${CSS.escape(name)}"]`);
     if (focus) target?.focus();
   }
   const menuQuiet = () => closeMenu(false);
-  const menuOutside = (e) => menu && !menu.el.contains(e.target) && !menu.button.contains(e.target) && closeMenu(false, true);
+  const menuOutside = (e) => menu && !menu.el.contains(e.target) && !menu.button.contains(e.target) && closeMenu(false);
   function openMenu(button, label, options, value, choose) {
     closeMenu(false);
     const el = node("div", { className: "menu", tabIndex: -1 });
@@ -3292,8 +3296,17 @@
       const key = [names, [...(catalog.experiments ?? [])].sort()].join(";");
       if (key !== flagNames) {
         flagNames = key;
+        // The first row in view stays where it is, once scrolled to the list
+        const main = document.querySelector("main");
+        const under = document.querySelector(".flag-bar").getBoundingClientRect().bottom;
+        const topOf = ({ row }) => row.getBoundingClientRect().top;
+        const scrolled = flagList.getBoundingClientRect().top < under;
+        const [first, was] = (scrolled && [...flagRows].find(([, flag]) => !flag.row.hidden && topOf(flag) >= under)) || [];
+        const before = was && topOf(was);
         buildFlags(names);
         filterFlags();
+        const now = flagRows.get(first);
+        if (now && !now.row.hidden) main.scrollTop += topOf(now) - before;
       }
     }
     let total = 0;
