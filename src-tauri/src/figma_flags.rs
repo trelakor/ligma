@@ -80,7 +80,7 @@ const PAGE_JS: &str = r##"(() => {
   // search box in the toolbar, and Figma's agent toolbar needs it
   const LINKED = { uxp_ai_agent_in_quick_actions: ["GM-TierUpgrades-2026Q3-XP-AutoOpenQuickAction", "aqua_enabled"] };
   const booleansOf = (value) => Object.keys(value ?? {}).filter((part) => typeof value[part] === "boolean");
-  // The part of an experiment's value that turns it on: `enabled`, as in
+  // The part of its experiment's value a flag switches: `enabled`, as in
   // most and those not started yet, which have none, or its only part, if
   // that's a boolean
   const switchOf = (value) => {
@@ -91,14 +91,15 @@ const PAGE_JS: &str = r##"(() => {
   };
   // The experiments a name switches, each with the part of its value, or
   // null for `switchOf`: those that go with a flag, or only the one named.
-  // An experiment's other parts are named `name.part`
+  // A name with no flag is its experiment's `enabled`, and `name.part` any
+  // other part, whatever else is in the value, which can change
   const pairsOf = (name) => {
-    const pairs = [[name, null]];
     if (Object.hasOwn(figma, name)) {
-      pairs.push([`exp_${name}`, null], [`${name}_experiment`, null]);
+      const pairs = [name, `exp_${name}`, `${name}_experiment`].map((each) => [each, null]);
       if (Object.hasOwn(LINKED, name)) pairs.push(LINKED[name]);
       return pairs;
     }
+    const pairs = [[name, "enabled"]];
     const dot = name.lastIndexOf(".");
     if (dot > 0) pairs.push([name.slice(0, dot), name.slice(dot + 1)]);
     return pairs;
@@ -129,8 +130,8 @@ const PAGE_JS: &str = r##"(() => {
           const config = values.dynamic_configs?.[gateKey(each, values.hash_used)];
           const part = isExperiment(config) && (linked ?? switchOf(config.value));
           if (!part) continue;
-          // A `name.part` only switches a part that's there
-          if (linked && !Object.hasOwn(figma, name) && typeof config.value?.[part] !== "boolean") continue;
+          // With no flag, only a part that's there
+          if (!Object.hasOwn(figma, name) && typeof config.value?.[part] !== "boolean") continue;
           config.value = { ...config.value, [part]: on };
           // How Statsig marks a value set by hand, which Figma takes from
           // an account that isn't in the experiment too
@@ -187,10 +188,10 @@ const PAGE_JS: &str = r##"(() => {
       const experiment = experiments.get(gateKey(name, hashUsed));
       if (!experiment) return;
       names.add(name);
-      const main = switchOf(experiment.value);
+      const flags = paired.has(name) ? switchOf(experiment.value) : null;
       for (const part of booleansOf(experiment.value)) {
-        const row = part === main ? name : `${name}.${part}`;
-        if (!paired.has(row) && !paired.has(`${name}.${part}`)) alone[row] = experiment.value[part];
+        if (part === flags || paired.has(`${name}.${part}`)) continue;
+        alone[part === "enabled" ? name : `${name}.${part}`] = experiment.value[part];
       }
     };
     for (const name of known) {

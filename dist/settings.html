@@ -3007,8 +3007,8 @@
   const areaButton = $("flag-area");
   const count = new Intl.NumberFormat();
   const AREA_NAMES = Object.fromEntries(window.LIGMA_FLAG_AREAS.map(({ id, name }) => [id, name]));
-  // { flags, experiments, signedIn, readAt }, or null until a file has
-  // loaded once
+  // { flags, experiments, experimentNames, signedIn, readAt }, or null
+  // until a file has loaded once
   let catalog = null;
   // Each flag's { title, description, area, confidence, basis }, from the
   // figma-flags repository, which writes them from Figma's own code and
@@ -3259,7 +3259,10 @@
       flagGroups.set(id, { group, n, size: inArea.length });
       list.append(group);
     }
+    // A flag's button keeps focus in the new list
+    const focused = flagList.contains(document.activeElement) ? document.activeElement.dataset.name : null;
     flagList.replaceChildren(list);
+    if (focused) flagRows.get(focused)?.button.focus({ preventScroll: true });
     if (flagArea !== "all" && !flagGroups.has(flagArea)) flagArea = "all";
   }
 
@@ -3387,7 +3390,8 @@
     }
     flagsLoading = false;
     flagsRead = true;
-    showFlags();
+    if (menu) rebuildAfterMenu = true;
+    else showFlags();
     // Rows go to the view their new values belong in
     if (valuesChanged) filterFlags();
   }
@@ -3491,9 +3495,12 @@
       // be listed yet
       const read = await invoke("get_figma_flags", { names: Object.keys(imported) });
       if (read) catalog = read;
+      // An experiment without this part here, as before it starts, is off
+      const known = new Set(catalog?.experimentNames);
+      const absent = (name) => figmaValue(name) == null && (known.has(name) || known.has(name.slice(0, Math.max(0, name.lastIndexOf(".")))));
       const next = { ...flagChanges() };
       for (const [name, on] of Object.entries(imported)) {
-        if (figmaValue(name) === on) delete next[name];
+        if (figmaValue(name) === on || (!on && absent(name))) delete next[name];
         else next[name] = on;
       }
       flagSaving(next);
