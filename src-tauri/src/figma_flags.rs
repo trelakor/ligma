@@ -366,9 +366,74 @@ pub async fn reload_figma_flags(app: AppHandle, webview: Webview) {
     }
 }
 
+/// Saves `flags`, the ones changed in Settings, as a JSON file of each
+/// name's value, where the user picks. Ok(false) if the dialog was cancelled
+#[tauri::command]
+pub async fn export_figma_flags(webview: Webview, flags: BTreeMap<String, bool>) -> Result<bool, String> {
+    if !crate::settings::from_settings_window(&webview) {
+        return Err("not allowed".into());
+    }
+    let picked = rfd::AsyncFileDialog::new()
+        .set_parent(&webview.window())
+        .set_title("Export Figma Flags")
+        .set_file_name("figma-flags.json")
+        .add_filter("JSON", &["json"])
+        .save_file()
+        .await;
+    let Some(picked) = picked else {
+        return Ok(false);
+    };
+    let json = serde_json::to_string_pretty(&flags).map_err(|error| error.to_string())?;
+    std::fs::write(picked.path(), json + "\n").map_err(|error| format!("Couldn't save the file: {error}"))?;
+    Ok(true)
+}
+
+/// The flags in an exported file, or in a `settings.json` under
+/// `figmaFlags`
+fn parse_export(json: &str) -> Option<BTreeMap<String, bool>> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let object = value.get("figmaFlags").unwrap_or(&value).as_object()?;
+    object
+        .iter()
+        .map(|(name, on)| Some((name.clone(), on.as_bool()?)).filter(|_| is_flag_name(name)))
+        .collect()
+}
+
+/// Asks for a file Export Figma Flags saved and returns its flags, for
+/// Settings to switch. Ok(None) if the dialog was cancelled
+#[tauri::command]
+pub async fn import_figma_flags(webview: Webview) -> Result<Option<BTreeMap<String, bool>>, String> {
+    if !crate::settings::from_settings_window(&webview) {
+        return Err("not allowed".into());
+    }
+    let picked = rfd::AsyncFileDialog::new()
+        .set_parent(&webview.window())
+        .set_title("Import Figma Flags")
+        .add_filter("JSON", &["json"])
+        .pick_file()
+        .await;
+    let Some(picked) = picked else {
+        return Ok(None);
+    };
+    let json = std::fs::read_to_string(picked.path()).map_err(|error| format!("Couldn't read the file: {error}"))?;
+    parse_export(&json).map(Some).ok_or_else(|| "That file isn't a list of Figma flags".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imports_exports_and_settings() {
+        let flags = BTreeMap::from([("ai_assistant_nux".to_owned(), true), ("cmd_f_search_worker".to_owned(), false)]);
+        let exported = serde_json::to_string_pretty(&flags).unwrap();
+        assert_eq!(parse_export(&exported), Some(flags.clone()));
+        let settings = format!(r#"{{"theme":"grove","figmaFlags":{exported}}}"#);
+        assert_eq!(parse_export(&settings), Some(flags));
+        assert_eq!(parse_export(r#"{"ai_assistant_nux":"yes"}"#), None);
+        assert_eq!(parse_export(r#"{"<script>":true}"#), None);
+        assert_eq!(parse_export("[]"), None);
+    }
 
     #[test]
     fn flag_names_are_figmas() {

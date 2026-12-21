@@ -849,6 +849,8 @@
   .flag-warning b { font-weight: 600; }
   .flag-source { display: flex; align-items: center; gap: 12px; min-height: 28px; padding: 0 16px 4px; }
   .flag-source .hint { flex: 1; min-width: 0; margin: 0; }
+  .flag-source .button:disabled { opacity: 0.4; }
+  #flags-error { padding: 0 16px 4px; color: var(--danger); }
   .flag-list { flex: 1; padding-bottom: 12px; }
   .flag-area[hidden] { display: none; }
   /* An area's name, stuck under the bar while its flags scroll */
@@ -1566,8 +1568,11 @@
       </div>
       <div class="flag-source">
         <span class="hint" id="flag-source" aria-live="polite"></span>
+        <button class="button" id="flags-import" title="Switch the flags in a file you exported">Import</button>
+        <button class="button" id="flags-export" title="Save the flags you changed as a JSON file">Export</button>
         <button class="button" id="flags-reset" hidden>Reset All</button>
       </div>
+      <div class="hint" id="flags-error" role="alert" hidden></div>
     </section>
     <div class="flag-bar">
       <div class="search">
@@ -3295,6 +3300,7 @@
     flagFilter.disabled = !catalog;
     flagFilter.placeholder = catalog ? `Filter ${count.format(flagRows.size)} flags` : "Filter flags";
     $("flags-reset").hidden = changedAnywhere === 0;
+    $("flags-export").disabled = changedAnywhere === 0;
     $("flags-reset").textContent = `Reset All (${count.format(changedAnywhere)})`;
     $("flag-source").textContent = !catalog
       ? ""
@@ -3442,6 +3448,30 @@
   $("flags-reset").addEventListener("click", () => {
     flagSaving({});
     filterFlags();
+  });
+  // A file of the flags changed here, to keep or share, and back
+  const flagsError = (text) => {
+    $("flags-error").hidden = !text;
+    $("flags-error").textContent = text ?? "";
+  };
+  $("flags-export").addEventListener("click", async () => {
+    flagsError(null);
+    try {
+      await invoke("export_figma_flags", { flags: flagChanges() });
+    } catch (error) {
+      flagsError(String(error));
+    }
+  });
+  $("flags-import").addEventListener("click", async () => {
+    flagsError(null);
+    try {
+      const imported = await invoke("import_figma_flags");
+      if (!imported || !Object.keys(imported).length) return;
+      flagSaving({ ...flagChanges(), ...imported });
+      filterFlags();
+    } catch (error) {
+      flagsError(String(error));
+    }
   });
   $("flags-reload").addEventListener("click", async () => {
     flagsWaiting = false;
