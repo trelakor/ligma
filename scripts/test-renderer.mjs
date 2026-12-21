@@ -9,6 +9,11 @@
 //   npm run test:renderer -- --accept         what's drawn now is right
 //   npm run test:renderer -- --software       drawn by the processor, as where
 //                                             there's no GPU
+//   npm run test:renderer -- --checks         with D3D12 checking all that's
+//                                             asked of it, slower. A test
+//                                             crashes where something's let go
+//                                             of before the GPU's done with it. A
+//                                             picture may be a hair off with it on
 //   npm run test:renderer -- --speed          how long the GPU takes over
 //                                             some, against the last time
 //   npm run test:renderer -- --jobs 5         at once, 3 unless it's said
@@ -29,6 +34,7 @@ const args = process.argv.slice(2);
 const flag = (name) => args.includes(name) && !!args.splice(args.indexOf(name), 1);
 const accept = flag("--accept");
 const software = flag("--software");
+const checks = flag("--checks");
 const speed = flag("--speed");
 const build = !flag("--no-build");
 let jobs = 3;
@@ -99,6 +105,7 @@ delete env.LIGMA_VISUAL_ACCEPT;
 delete env.LIGMA_VISUAL_SOFTWARE;
 if (accept) env.LIGMA_VISUAL_ACCEPT = "1";
 if (software) env.LIGMA_VISUAL_SOFTWARE = "1";
+if (checks) Object.assign(env, { LIGMA_NATIVE_DEV: "1", LIGMA_NATIVE_D3D_DEBUG: "1" });
 
 if (speed) {
   await times();

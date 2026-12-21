@@ -44,6 +44,7 @@ npm run test:renderer -- shadows edits  # only tests with either in their name
 npm run test:renderer -- --accept text  # what's drawn now is right, keep it
 npm run test:renderer -- --speed        # GPU time of some scenes against the last run
 npm run test:renderer -- --software     # without a GPU
+npm run test:renderer -- --checks       # with D3D12 checking what it's asked, as for memory freed too soon
 ```
 
 What's off is listed with why, and `src-tauri/target/visual/report.html` shows each picture next to the one it should be and where they differ. The tests are in `src-tauri/src/native_renderer/render/visual/`:

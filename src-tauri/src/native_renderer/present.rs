@@ -2024,9 +2024,19 @@ impl Screen {
         Ok(())
     }
 
+    /// Waits for the GPU to be done with all it was asked, presenting too,
+    /// which reads the swap chain's buffers after what Skia waits for
+    fn wait_done(&mut self) {
+        let _ = self.context.flush_submit_and_sync_cpu();
+        self.frames += 1;
+        if unsafe { self.queue.Signal(&self.fence, self.frames) }.is_ok() {
+            let _ = unsafe { self.fence.SetEventOnCompletion(self.frames, HANDLE::default()) };
+        }
+    }
+
     fn resize(&mut self, (width, height): (u32, u32)) -> Result<(), String> {
         self.buffers.clear();
-        let _ = self.context.flush_submit_and_sync_cpu();
+        self.wait_done();
         // Skia may still hold the old buffers in its cache
         self.context.free_gpu_resources();
         self.size = (width.max(1), height.max(1));
@@ -2388,7 +2398,7 @@ impl Screen {
             complete = Some(kept_of(&source, &pieces));
         }
         drop((current, current_clean, complete, handed, left));
-        let _ = self.context.flush_submit_and_sync_cpu();
+        self.wait_done();
         drop(self);
         done();
     }
