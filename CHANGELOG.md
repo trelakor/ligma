@@ -2,6 +2,12 @@
 
 Every release needs a section here, headed `## <version> - <date>`, before it's tagged. The release workflow puts that section in the GitHub release notes and fails without it.
 
+## 0.50.3 - 2026-12-21
+
+- Settings > Figma Flags overrides Figma's experiments (A/B tests) too. An account in an experiment got its feature whatever the flag said, so turning off `one_agent_ergonomics` and `uxp_ai_agent_in_quick_actions` left Figma's agent toolbar in place. Now it goes, and flags already turned off take effect once files reload.
+- Default shows what your account really gets, counting an experiment it's in.
+- Experiments with no flag of their own are listed too, tagged Experiment, by their names in Figma's code.
+
 ## 0.50.2 - 2026-12-21
 
 - Settings > Figma Flags can export the flags you changed, or every flag's value, as a JSON file, and import one back. Import also takes a Ligma `settings.json`.

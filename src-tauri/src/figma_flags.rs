@@ -14,6 +14,13 @@
 //! object, keyed by a hash of each name, so the setter writes them there
 //! too. That makes a change apply when a page loads
 //!
+//! Experiments are apart from the gates, in `dynamic_configs` there. One
+//! named after a flag (`exp_one_agent_ergonomics`) decides in its place
+//! for an account that's in it, whatever the flag says, so a change is
+//! written into both. `LINKED` has those named otherwise. The rest have
+//! rows of their own, those with a value to switch. Statsig only sends
+//! hashes of their names, which are found in the code Figma has loaded
+//!
 //! The settings window lists the flags a loaded Figma page found before
 //! any change (`get_figma_flags`), so it shows what Figma gave this
 //! account. The last list read is kept in the cache folder for when no
@@ -49,6 +56,9 @@ const PAGE_JS: &str = r##"(() => {
 
   // Figma's values before any change, and the changes the page loaded with
   let figma = null;
+  // Figma's experiments before any change, by key: `{ value, enrolled }`
+  const experiments = new Map();
+  let hashUsed = null;
   let signedIn = false;
   let applied = null;
   const isObject = (value) => value !== null && typeof value === "object";
@@ -64,6 +74,30 @@ const PAGE_JS: &str = r##"(() => {
     }
     return String(key >>> 0);
   };
+  // Flags whose feature an experiment of another name turns on too, and
+  // the part of its value that does. This one puts the agent and its
+  // search box in the toolbar, and Figma's agent toolbar needs it
+  const LINKED = { uxp_ai_agent_in_quick_actions: ["GM-TierUpgrades-2026Q3-XP-AutoOpenQuickAction", "aqua_enabled"] };
+  const booleansOf = (value) => Object.keys(value ?? {}).filter((part) => typeof value[part] === "boolean");
+  // The part of an experiment's value that turns it on: `enabled`, as in
+  // most and those not started yet, which have none, or its only boolean
+  const switchOf = (value) => {
+    if (!isObject(value)) return null;
+    if (!Object.keys(value).length || typeof value.enabled === "boolean") return "enabled";
+    const booleans = booleansOf(value);
+    return booleans.length === 1 && !("enabled" in value) ? booleans[0] : null;
+  };
+  // The experiments that go with a flag, by name, each with the part of
+  // its value to switch, or null for `switchOf`. An experiment with
+  // several has a row for each, `name.part`
+  const pairsOf = (name) => {
+    const pairs = [name, `exp_${name}`, `${name}_experiment`].map((each) => [each, null]);
+    if (Object.hasOwn(LINKED, name)) pairs.push(LINKED[name]);
+    const dot = name.lastIndexOf(".");
+    if (dot > 0) pairs.push([name.slice(0, dot), name.slice(dot + 1)]);
+    return pairs;
+  };
+  const isExperiment = (config) => isObject(config) && "is_user_in_experiment" in config;
   const patch = (options) => {
     if (!isObject(options)) return;
     const flags = isObject(options.feature_flags) ? options.feature_flags : null;
@@ -77,12 +111,24 @@ const PAGE_JS: &str = r##"(() => {
         figma[name] = (labmate ? statsig[name] : flags?.[name]) === true;
       }
       signedIn = !!options.user_data?.id;
+      readExperiments(options.statsig_bootstrap_values);
     }
     // Signed in, Statsig's client starts from these and Figma asks it for
     // most of its gates (`getFeatureGate`)
     const boot = options.statsig_bootstrap_values;
     const gateSets = (Array.isArray(boot) ? boot : [boot]).filter((values) => isObject(values?.feature_gates));
     for (const [name, on] of Object.entries(state.flags)) {
+      for (const values of gateSets) {
+        for (const [each, linked] of pairsOf(name)) {
+          const config = values.dynamic_configs?.[gateKey(each, values.hash_used)];
+          const part = isExperiment(config) && (linked ?? switchOf(config.value));
+          if (!part) continue;
+          config.value = { ...config.value, [part]: on };
+          // How Statsig marks a value set by hand, which Figma takes from
+          // an account that isn't in the experiment too
+          if (!String(config.rule_id).endsWith(":id_override")) config.rule_id = `${config.rule_id}:id_override`;
+        }
+      }
       if (flags) flags[name] = on;
       if (statsig) statsig[name] = on;
       for (const values of gateSets) {
@@ -94,6 +140,53 @@ const PAGE_JS: &str = r##"(() => {
       }
     }
     applied = JSON.stringify(state.flags);
+  };
+  const readExperiments = (boot) => {
+    for (const values of [boot].flat()) {
+      if (!isObject(values?.dynamic_configs)) continue;
+      hashUsed = values.hash_used;
+      for (const [key, config] of Object.entries(values.dynamic_configs)) {
+        if (!isExperiment(config)) continue;
+        experiments.set(key, { value: isObject(config.value) ? { ...config.value } : {}, enrolled: config.is_experiment_active === true && config.is_user_in_experiment === true });
+      }
+    }
+    for (const name of Object.keys(figma)) {
+      for (const [each, linked] of pairsOf(name)) {
+        const experiment = experiments.get(gateKey(each, hashUsed));
+        const on = experiment?.value[linked ?? switchOf(experiment.value)];
+        // A linked one adds to its flag, any other replaces it
+        if (linked) figma[name] ||= on === true;
+        else if (experiment?.enrolled && typeof on === "boolean") figma[name] = on;
+      }
+    }
+  };
+  // The experiments with no flag, by name, and whether they're on. Looks
+  // through the modules loaded since the last time for names whose hash
+  // is an experiment's
+  const alone = {};
+  const searched = new Set();
+  const findExperiments = () => {
+    if (!experiments.size) return alone;
+    const paired = new Set(Object.keys(figma).flatMap((name) => pairsOf(name).map(([each, part]) => (part ? `${each}.${part}` : each))));
+    let modules = null;
+    window.rspackChunk_figma_web_bundler?.push([[Symbol("ligma")], {}, (require) => (modules = require.m)]);
+    const seen = new Set();
+    for (const id in modules) {
+      if (searched.has(id)) continue;
+      searched.add(id);
+      for (const [, name] of Function.prototype.toString.call(modules[id]).matchAll(/"([A-Za-z0-9][\w.-]{4,127})"/g)) {
+        if (seen.has(name)) continue;
+        seen.add(name);
+        const experiment = experiments.get(gateKey(name, hashUsed));
+        if (!experiment || paired.has(name)) continue;
+        const only = switchOf(experiment.value);
+        for (const part of only ? [only] : booleansOf(experiment.value)) {
+          if (typeof experiment.value[part] !== "boolean" || paired.has(`${name}.${part}`)) continue;
+          alone[only ? name : `${name}.${part}`] = experiment.value[part];
+        }
+      }
+    }
+    return alone;
   };
   let options = window.INITIAL_OPTIONS;
   try {
@@ -147,7 +240,14 @@ const PAGE_JS: &str = r##"(() => {
   };
   Object.defineProperty(window, "__ligmaFigmaFlags", {
     value: {
-      read: () => (figma ? { flags: figma, signedIn } : null),
+      read: () => {
+        if (!figma) return null;
+        let found = alone;
+        try {
+          found = findExperiments();
+        } catch {}
+        return { flags: { ...found, ...figma }, experiments: Object.keys(found), signedIn };
+      },
       set,
       reload,
       // Loaded with other flags, and not yet asked to reload
@@ -230,6 +330,9 @@ pub fn on_shown(webview: &Webview) {
 #[serde(rename_all = "camelCase")]
 pub struct Catalog {
     pub flags: BTreeMap<String, bool>,
+    /// Those of `flags` that are experiments with no flag of their own
+    #[serde(default)]
+    pub experiments: Vec<String>,
     /// Read from a signed-in page: the account's own values. Otherwise
     /// those Figma gives everyone signed out
     pub signed_in: bool,
@@ -252,6 +355,7 @@ pub struct Listed {
 #[serde(rename_all = "camelCase")]
 struct Read {
     flags: BTreeMap<String, bool>,
+    experiments: Vec<String>,
     signed_in: bool,
 }
 
@@ -276,7 +380,8 @@ fn read_from_tabs(app: &AppHandle) -> Option<Catalog> {
         };
         let flags: BTreeMap<String, bool> = read.flags.into_iter().filter(|(name, _)| is_flag_name(name)).collect();
         if !flags.is_empty() {
-            return Some(Catalog { flags, signed_in: read.signed_in, read_at: now() });
+            let experiments = read.experiments.into_iter().filter(|name| flags.contains_key(name)).collect();
+            return Some(Catalog { flags, experiments, signed_in: read.signed_in, read_at: now() });
         }
     }
     None
