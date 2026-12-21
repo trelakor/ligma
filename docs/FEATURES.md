@@ -45,7 +45,7 @@ Figma loads installed fonts through its font helper, `FigmaAgent`. If the helper
 
 ## Settings
 
-Settings (macOS: Ligma > Settings…, `Cmd+,`; Windows and Linux: the gear next to minimize) holds the options from `settings.json`, one page per category, in groups: General (the home page and notifications), Appearance (interface scale, font, color scheme and themes), App Icon and Tabs & Memory; Editor (toolbar modes, lasso fill, layer previews and copy as code), Images (the image bar, adjustments, AI actions in free projects and their models) and Plugins; AI Tools and Discord; then About. The search above the pages finds a setting on any of them by its name, its description or a related word, and shows every match with its controls, under its page's name; clicking a page then opens it at its first match. `Ctrl+F` (`Cmd+F`) or typing with nothing focused starts a search, and `Esc` clears it. Changes are saved and apply right away.
+Settings (macOS: Ligma > Settings…, `Cmd+,`; Windows and Linux: the gear next to minimize) holds the options from `settings.json`, one page per category, in groups: General (the home page and notifications), Appearance (interface scale, font, color scheme and themes), App Icon and Tabs & Memory; Editor (toolbar modes, lasso fill, layer previews and copy as code), Images (the image bar, adjustments, AI actions in free projects and their models) and Plugins; AI Tools and Discord; Figma Flags; then What's New and About. The search above the pages finds a setting on any of them by its name, its description or a related word, and shows every match with its controls, under its page's name; clicking a page then opens it at its first match. `Ctrl+F` (`Cmd+F`) or typing with nothing focused starts a search, and `Esc` clears it. Changes are saved and apply right away.
 
 `settings.json` is created on first launch in `%APPDATA%\dev.ligma.client` (Windows), `~/Library/Application Support/dev.ligma.client` (macOS) or `~/.config/dev.ligma.client` (Linux). After editing it by hand, restart Ligma.
 
@@ -122,6 +122,17 @@ Like the Figma desktop app's Plugins > Development > Import plugin from manifest
 - Ligma runs the code against the plugin API Figma's web editor offers on the page (`window.figma`, as in the developer console), so it needs a file you can edit. `figma.showUI`, messages with the UI, `figma.command`, the `run` and `close` events and `closePlugin` work as in the app. `figma.clientStorage` is kept per plugin in figma.com's IndexedDB.
 - **Unlike the desktop app, plugins aren't sandboxed:** they run with the page's access, so import only ones you trust.
 - Widgets, plugin parameters (quick actions) and the manifest's `build` command aren't supported (see `src-tauri/src/plugins.rs`).
+
+## Figma flags
+
+Figma turns its features on and off for each account with feature flags, many of them experiments it tries on some people first. Settings > Figma Flags lists every flag Figma sends and switches any of them.
+
+- Each flag shows its value for your account. Switch one and Ligma keeps the change in `"figmaFlags"`, by name, over what Figma sends; a changed flag shows Figma's own value beside it. Switching it back to Figma's value drops the change. Reset All drops every change.
+- The filter finds flags by any part of their name, and All, On, Off and Changed narrow the list.
+- Files take changes when they load. Reload Files reloads the open files that loaded with other changes, each once it's on screen.
+- Ligma reads the list from a file loaded in a tab, before its changes, and keeps the last one read for when no file is open. Until a file has loaded once, the page asks for one. Read while signed out, it shows the values everyone gets.
+- Flags are Figma's internal switches, so most do nothing visible, some only work for Figma staff, and some can stop files from opening. Figma reads them in the page; checks Figma's servers make aren't affected.
+- Figma puts every flag's value in the page it serves (`INITIAL_OPTIONS`) and its code reads them once, the first time any is asked for. Ligma writes the changes in before that (see `src-tauri/src/figma_flags.rs`).
 
 ## AI tools (MCP)
 
