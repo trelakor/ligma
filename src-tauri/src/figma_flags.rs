@@ -9,7 +9,10 @@
 //! first time any flag is asked for, then keeps that copy. The page sets
 //! `INITIAL_OPTIONS` itself, with `Object.assign(window, …)`, so `PAGE_JS`
 //! puts a setter there and writes the user's choices into both before
-//! anything reads them. That makes a change apply when a page loads
+//! anything reads them. Signed in, most gates are asked of Statsig's client
+//! instead, which starts from `statsig_bootstrap_values` in the same
+//! object, keyed by a hash of each name, so the setter writes them there
+//! too. That makes a change apply when a page loads
 //!
 //! The settings window lists the flags a loaded Figma page found before
 //! any change (`get_figma_flags`), so it shows what Figma gave this
@@ -49,6 +52,18 @@ const PAGE_JS: &str = r##"(() => {
   let signedIn = false;
   let applied = null;
   const isObject = (value) => value !== null && typeof value === "object";
+  // Statsig's key for a gate's name in `statsig_bootstrap_values`, with
+  // its `hash_used` (its JavaScript client's `_DJB2`)
+  const gateKey = (name, hash) => {
+    if (hash === "none") return name;
+    if (hash !== "djb2") return null;
+    let key = 0;
+    for (let i = 0; i < name.length; i++) {
+      key = (key << 5) - key + name.charCodeAt(i);
+      key &= key;
+    }
+    return String(key >>> 0);
+  };
   const patch = (options) => {
     if (!isObject(options)) return;
     const flags = isObject(options.feature_flags) ? options.feature_flags : null;
@@ -63,9 +78,20 @@ const PAGE_JS: &str = r##"(() => {
       }
       signedIn = !!options.user_data?.id;
     }
+    // Signed in, Statsig's client starts from these and Figma asks it for
+    // most of its gates (`getFeatureGate`)
+    const boot = options.statsig_bootstrap_values;
+    const gateSets = (Array.isArray(boot) ? boot : [boot]).filter((values) => isObject(values?.feature_gates));
     for (const [name, on] of Object.entries(state.flags)) {
       if (flags) flags[name] = on;
       if (statsig) statsig[name] = on;
+      for (const values of gateSets) {
+        const key = gateKey(name, values.hash_used);
+        if (key == null) continue;
+        const gate = values.feature_gates[key];
+        if (isObject(gate)) gate.value = on;
+        else values.feature_gates[key] = { name: key, value: on, rule_id: "default", id_type: "userID", secondary_exposures: [] };
+      }
     }
     applied = JSON.stringify(state.flags);
   };
@@ -88,14 +114,18 @@ const PAGE_JS: &str = r##"(() => {
   let reloading = false;
   let reloadWhenShown = false;
   const stale = () => figma && applied !== JSON.stringify(state.flags);
+  // Says what it did, for Ligma's log
   const reload = () => {
-    if (reloading || !stale()) return;
+    if (!figma) return "no flags";
+    if (reloading) return "reloading";
+    if (!stale()) return "up to date";
     if (document.visibilityState !== "visible") {
       reloadWhenShown = true;
-      return;
+      return "once shown";
     }
     reloading = true;
     location.reload();
+    return "reloading";
   };
   const sync = () => {
     try {
@@ -271,7 +301,10 @@ pub async fn reload_figma_flags(app: AppHandle, webview: Webview) {
         return;
     }
     for webview in crate::tabs::scriptable_tabs(&app) {
-        let _ = webview.eval("window.__ligmaFigmaFlags?.reload()");
+        let label = webview.label().to_owned();
+        let _ = webview.eval_with_callback("window.__ligmaFigmaFlags?.reload() ?? null", move |did| {
+            log::debug!("Figma flags in {label}: {did}");
+        });
     }
 }
 

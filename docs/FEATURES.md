@@ -132,7 +132,7 @@ Figma turns its features on and off for each account with feature flags, many of
 - Files take changes when they load. Reload Files reloads the open files that loaded with other changes, each once it's on screen.
 - Ligma reads the list from a file loaded in a tab, before its changes, and keeps the last one read for when no file is open. Until a file has loaded once, the page asks for one. Read while signed out, it shows the values everyone gets.
 - Flags are Figma's internal switches, so most do nothing visible, some only work for Figma staff, and some can stop files from opening. Figma reads them in the page; checks Figma's servers make aren't affected.
-- Figma puts every flag's value in the page it serves (`INITIAL_OPTIONS`) and its code reads them once, the first time any is asked for. Ligma writes the changes in before that (see `src-tauri/src/figma_flags.rs`).
+- Figma puts every flag's value in the page it serves (`INITIAL_OPTIONS`), both as a plain list and as the starting values of its Statsig client, which most of the editor asks. Its code reads them once, the first time any is asked for. Ligma writes the changes into both before that (see `src-tauri/src/figma_flags.rs`).
 
 ## AI tools (MCP)
 
