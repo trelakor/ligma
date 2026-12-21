@@ -3094,16 +3094,22 @@
     }
     flagInfoLoading = false;
   }
+  // What an object has for a flag's name, which may also be the name of a
+  // property every object has, like `constructor`
+  const byName = (object, name) => (object && Object.hasOwn(object, name) ? object[name] : undefined);
   // An experiment with no flag. One changed here that Figma sends no value
   // for now is known by its name, or its experiment's in `name.part`
   const isExperiment = (name) => {
     const { flags, experiments, experimentNames } = catalog;
-    if (name in flags) return !!experiments?.includes(name);
+    if (Object.hasOwn(flags, name)) return !!experiments?.includes(name);
     return !!experimentNames?.some((each) => name === each || name.replace(/\.[^.]*$/, "") === each);
   };
-  const infoOf = (name) => (isExperiment(name) ? experimentInfo : flagInfo)[name];
+  const infoOf = (name) => byName(isExperiment(name) ? experimentInfo : flagInfo, name);
   // Its area from figma-flags, else guessed from its name
-  const flagAreaOf = (name) => (window.LIGMA_FLAG_AREAS.some(({ id }) => id === flagInfo[name]?.area) ? flagInfo[name].area : window.ligmaFlagArea(name));
+  const flagAreaOf = (name) => {
+    const area = byName(flagInfo, name)?.area;
+    return window.LIGMA_FLAG_AREAS.some(({ id }) => id === area) ? area : window.ligmaFlagArea(name);
+  };
   let flagsRead = false;
   let flagsLoading = false;
   let flagView = "all";
@@ -3126,9 +3132,9 @@
   let flagNames = "";
   const flagChanges = () => settings?.figmaFlags ?? {};
   // Figma's own value, or null for a flag it no longer sends
-  const figmaValue = (name) => catalog?.flags[name] ?? null;
-  const flagChoice = (name) => (name in flagChanges() ? (flagChanges()[name] ? "on" : "off") : "default");
-  const flagOn = (name) => flagChanges()[name] ?? figmaValue(name) ?? false;
+  const figmaValue = (name) => byName(catalog?.flags, name) ?? null;
+  const flagChoice = (name) => ({ true: "on", false: "off" })[byName(flagChanges(), name)] ?? "default";
+  const flagOn = (name) => byName(flagChanges(), name) ?? figmaValue(name) ?? false;
   const choiceText = (name, choice) => {
     if (choice === "on") return "On";
     if (choice === "off") return "Off";
@@ -3304,7 +3310,7 @@
     const info = infoOf(name);
     label.textContent = name;
     label.title = name;
-    const switches = catalog.switches?.[name];
+    const switches = byName(catalog.switches, name);
     const text = node("div", { className: "flag-text" });
     if (info) {
       row.classList.add("described");

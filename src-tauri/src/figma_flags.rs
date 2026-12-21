@@ -59,8 +59,9 @@ const PAGE_JS: &str = r##"(() => {
   let figma = null;
   // Figma's experiments before any change, by key: `{ value, enrolled }`
   const experiments = new Map();
-  // The experiments each flag switches, by the flag's name
-  const switches = {};
+  // The experiments each flag switches, by the flag's name. It and others
+  // by name have no prototype, whose properties a flag may be named after
+  const switches = Object.create(null);
   let hashUsed = null;
   let signedIn = false;
   let applied = null;
@@ -117,19 +118,24 @@ const PAGE_JS: &str = r##"(() => {
     if (!figma) {
       // Read from where Figma's code will read them (see the module's notes)
       const labmate = flags?.labmate_data_statsig_client_reads === true && statsig;
-      figma = {};
+      figma = Object.create(null);
       for (const name of new Set([...Object.keys(statsig ?? {}), ...Object.keys(flags ?? {})])) {
         figma[name] = (labmate ? statsig[name] : flags?.[name]) === true;
       }
       signedIn = !!options.user_data?.id;
-      readExperiments(options.statsig_bootstrap_values);
+      // The changes are written whether or not these can be read
+      try {
+        readExperiments(options.statsig_bootstrap_values);
+      } catch {}
     }
     // Signed in, Statsig's client starts from these and Figma asks it for
     // most of its gates (`getFeatureGate`)
     const boot = options.statsig_bootstrap_values;
-    const gateSets = (Array.isArray(boot) ? boot : [boot]).filter((values) => isObject(values?.feature_gates));
+    const sets = [boot].flat().filter(isObject);
+    const gateSets = sets.filter((values) => isObject(values.feature_gates));
     for (const [name, on] of Object.entries(state.flags)) {
-      for (const values of gateSets) {
+      // The sets `readExperiments` reads, so a flag switches every one it names
+      for (const values of sets) {
         for (const [each, linked] of pairsOf(name)) {
           const config = values.dynamic_configs?.[gateKey(each, values.hash_used)];
           const part = isExperiment(config) && (linked ?? switchOf(config.value));
@@ -168,7 +174,7 @@ const PAGE_JS: &str = r##"(() => {
         if (!isExperiment(config)) continue;
         // In it, or put in a group of it by hand
         const enrolled = (config.is_experiment_active === true && config.is_user_in_experiment === true) || String(config.rule_id).endsWith(":id_override");
-        experiments.set(key, { value: isObject(config.value) ? { ...config.value } : {}, enrolled });
+        experiments.set(key, { value: isObject(config.value) ? { ...config.value } : null, enrolled });
       }
     }
     for (const name of Object.keys(figma)) {
@@ -177,7 +183,7 @@ const PAGE_JS: &str = r##"(() => {
         const part = experiment && (linked ?? switchOf(experiment.value));
         if (!part) continue;
         (switches[name] ??= []).push(each);
-        const on = experiment.value[part];
+        const on = experiment.value?.[part];
         // A linked one adds to its flag, any other replaces it
         if (linked) figma[name] ||= on === true;
         else if (experiment.enrolled && typeof on === "boolean") figma[name] = on;
@@ -188,7 +194,7 @@ const PAGE_JS: &str = r##"(() => {
   // and the names of the experiments they're from. A name is one of
   // `known`, found on another page, or in a module loaded since the last
   // time, and an experiment's if its hash is
-  const alone = {};
+  const alone = Object.create(null);
   const names = new Set();
   const searched = new Set();
   const findExperiments = (known) => {
@@ -228,7 +234,7 @@ const PAGE_JS: &str = r##"(() => {
       const here = pairsOf(name)
         .map(([each, part]) => [experiments.get(gateKey(each, hashUsed)), part])
         .filter(([experiment]) => experiment);
-      return here.length > 0 && !here.some(([{ value }, part]) => typeof value[part] === "boolean");
+      return here.length > 0 && !here.some(([{ value }, part]) => typeof value?.[part] === "boolean");
     });
   let options = window.INITIAL_OPTIONS;
   try {
@@ -287,7 +293,7 @@ const PAGE_JS: &str = r##"(() => {
         try {
           findExperiments(known);
         } catch {}
-        return { flags: { ...alone, ...figma }, experiments: Object.keys(alone), experimentNames: [...names], switches, unset: unsetOf(known), signedIn };
+        return { flags: { ...alone, ...figma }, experiments: Object.keys(alone), experimentNames: [...names], switches: { ...switches }, unset: unsetOf(known), signedIn };
       },
       set,
       reload,
@@ -327,9 +333,10 @@ fn state() -> String {
 }
 
 /// Flags Figma would never name: kept out of the settings, in case the page
-/// that sent them isn't Figma's
+/// that sent them isn't Figma's. `__proto__` can't be set by name in the
+/// pages' scripts
 fn is_flag_name(name: &str) -> bool {
-    (1..=128).contains(&name.len()) && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    (1..=128).contains(&name.len()) && name != "__proto__" && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
 }
 
 /// Call at launch, before any tab
@@ -640,6 +647,7 @@ mod tests {
         assert!(is_flag_name("ui3p_collab_tool_shortcuts_in_fd"));
         assert!(!is_flag_name(""));
         assert!(!is_flag_name("<script>"));
+        assert!(!is_flag_name("__proto__"));
         assert!(!is_flag_name(&"a".repeat(129)));
     }
 }
