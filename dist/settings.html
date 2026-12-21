@@ -3089,10 +3089,11 @@
   let menu = null;
   let flagsToShow = false;
   let flagsToFilter = false;
-  // Shows what's been read, once no menu is open over the rows and nothing's
-  // pressed, as a click needs its row in place
+  // Shows what's been read, once no menu is open over the rows and none is
+  // pressed, as a click needs its row in place. Only presses on the list
+  // count: one that drags the window has no end
   let pressing = false;
-  addEventListener("pointerdown", () => (pressing = true), true);
+  addEventListener("pointerdown", (e) => (pressing = flagList.contains(e.target)), true);
   for (const type of ["pointerup", "pointercancel"]) {
     addEventListener(type, () => {
       pressing = false;

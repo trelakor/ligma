@@ -104,6 +104,8 @@ const PAGE_JS: &str = r##"(() => {
     if (dot > 0) pairs.push([name.slice(0, dot), name.slice(dot + 1)]);
     return pairs;
   };
+  // The flag an experiment goes with by name
+  const flagOf = (name) => [name, name.replace(/^exp_/, ""), name.replace(/_experiment$/, "")].find((each) => Object.hasOwn(figma, each));
   const isExperiment = (config) => isObject(config) && "is_user_in_experiment" in config;
   const patch = (options) => {
     if (!isObject(options)) return;
@@ -132,10 +134,16 @@ const PAGE_JS: &str = r##"(() => {
           if (!part) continue;
           // With no flag, only a part that's there
           if (!Object.hasOwn(figma, name) && typeof config.value?.[part] !== "boolean") continue;
-          config.value = { ...config.value, [part]: on };
           // How Statsig marks a value set by hand, which Figma takes from
-          // an account that isn't in the experiment too
-          if (!String(config.rule_id).endsWith(":id_override")) config.rule_id = `${config.rule_id}:id_override`;
+          // an account that isn't in the experiment too. It then takes every
+          // part, so the one a flag decided until now gets the flag's value
+          if (!String(config.rule_id).endsWith(":id_override")) {
+            const flag = flagOf(each);
+            const its = flag && switchOf(config.value);
+            if (its && typeof config.value[its] === "boolean") config.value = { ...config.value, [its]: figma[flag] };
+            config.rule_id = `${config.rule_id}:id_override`;
+          }
+          config.value = { ...config.value, [part]: on };
         }
       }
       if (flags) flags[name] = on;
