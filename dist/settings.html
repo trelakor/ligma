@@ -3021,9 +3021,11 @@
       try {
         localStorage.setItem(FLAG_INFO_KEY, JSON.stringify({ flags: flagInfo, at: flagInfoAt }));
       } catch {}
-      // Built again with titles and areas
+      // Built again with titles and areas, after an open menu closes, so
+      // the button it returns focus to is still there
       flagNames = "";
-      showFlags();
+      if (menu) rebuildAfterMenu = true;
+      else showFlags();
     } catch (error) {
       console.warn("Couldn't read the flags' descriptions:", error);
     }
@@ -3067,6 +3069,7 @@
   // the other dropdowns (`picker`), with the current option over its button.
   // `options` are [value, text, note]
   let menu = null;
+  let rebuildAfterMenu = false;
   const MENU_CHECK = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m4.5 8.5 2.5 2.5 4.5-5.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   function closeMenu(focus = true) {
     if (!menu) return;
@@ -3077,7 +3080,14 @@
     removeEventListener("pointerdown", menuOutside, true);
     removeEventListener("scroll", menuQuiet, true);
     removeEventListener("resize", menuQuiet);
-    if (focus) button.focus();
+    if (rebuildAfterMenu) {
+      rebuildAfterMenu = false;
+      showFlags();
+    }
+    // The list may have been built again, with a new button for the flag
+    const { name } = button.dataset;
+    const target = button.isConnected || !name ? button : document.querySelector(`button[data-name="${CSS.escape(name)}"]`);
+    if (focus) target?.focus();
   }
   const menuQuiet = () => closeMenu(false);
   const menuOutside = (e) => menu && !menu.el.contains(e.target) && !menu.button.contains(e.target) && closeMenu(false);
