@@ -157,6 +157,11 @@ const MOST_HELD: f64 = 260.0;
 /// view while all it could be bent from was drawn under each, and blurred
 #[test]
 fn deep_glass_over_more() {
+    // Windows' own software renderer crashes on glass this deep, where D3D12
+    // finds nothing wrong with what it's asked, and has no memory of its own
+    if super::software() {
+        return;
+    }
     let size = (1280, 800);
     let mut most = (0.0, String::new());
     for (deep, scales) in [(100, [36.0, 120.0, 250.0]), (15, [250.0; 3])] {

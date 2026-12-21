@@ -25,9 +25,7 @@ struct Blur {
     clamp: vec4<f32>,
     // Noise's and grain's octaves, for the seed of their own
     octave_set: u32,
-    // Whether it's glass over what isn't blurred, taken from its slot as it
-    // was drawn. `work` is then where the glass goes, on its way to its own
-    direct: u32,
+    pad: u32,
     level: u32,
     // 1 to a box, 2 to a flat one, which takes none of what's outside it away
     clamped: u32,
@@ -527,10 +525,15 @@ fn seen(rect: vec4<i32>, level: u32, p: vec2<f32>) -> vec4<f32> {
     return textureSampleLevel(src, between, (vec2<f32>(rect.xy) + u + 0.5) / vec2<f32>(textureDimensions(src)), 0.0);
 }
 
+// The glass is over what isn't blurred, taken from its slot as it was drawn,
+// and `work` is where it goes, on its way to its own. Made into a shader of
+// its own, as told apart while it runs it crashes Windows' software renderer
+override clear: bool = false;
+
 // What's under glass at `p` in the slot's pixels, blurred, or as it was
 // drawn, premultiplied, where it isn't
 fn beneath(b: Blur, p: vec2<f32>) -> vec4<f32> {
-    if b.direct == 0u {
+    if !clear {
         return seen(b.work, b.level, p);
     }
     let u = p - 0.5;
@@ -912,7 +915,7 @@ fn glass(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) groups:
         }
         c = select(all / f32(SAMPLES), within / f32(max(counted, 1u)), counted > 0u);
     }
-    textureStore(slot_out, select(g.out.xy, a.blur.work.xy, a.blur.direct != 0u) + a.p, c);
+    textureStore(slot_out, select(g.out.xy, a.blur.work.xy, clear) + a.p, c);
 }
 "#;
 
@@ -1138,6 +1141,7 @@ pub struct Blurrer {
     filter: wgpu::ComputePipeline,
     up: wgpu::ComputePipeline,
     glass: wgpu::ComputePipeline,
+    clear_glass: wgpu::ComputePipeline,
     between: wgpu::Sampler,
     /// Two textures blurs are worked on in, kept while big enough
     pub work: Option<(wgpu::Texture, wgpu::Texture, u32, u32)>,
@@ -1206,18 +1210,19 @@ impl Blurrer {
 
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("ligma blur"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
-        let pipeline = |entry: &str| {
+        let with = |entry: &str, constants: &[(&str, f64)]| {
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: None,
                 module: &module,
                 entry_point: Some(entry),
                 // What's shared by a tile is always written before it's read
-                compilation_options: wgpu::PipelineCompilationOptions { zero_initialize_workgroup_memory: false, ..Default::default() },
+                compilation_options: wgpu::PipelineCompilationOptions { constants, zero_initialize_workgroup_memory: false },
                 cache: None,
             })
         };
-        Self { down: pipeline("down"), horizontal: pipeline("horizontal"), vertical: pipeline("vertical"), filter: pipeline("effect"), up: pipeline("up"), glass: pipeline("glass"), between: device.create_sampler(&wgpu::SamplerDescriptor { label: Some("ligma blur between"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() }), work: None, filtered: None, needed: [std::time::Instant::now(); 2], timer: vello::Timer::new(device, queue) }
+        let pipeline = |entry: &str| with(entry, &[]);
+        Self { down: pipeline("down"), horizontal: pipeline("horizontal"), vertical: pipeline("vertical"), filter: pipeline("effect"), up: pipeline("up"), glass: pipeline("glass"), clear_glass: with("glass", &[("clear", 1.0)]), between: device.create_sampler(&wgpu::SamplerDescriptor { label: Some("ligma blur between"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() }), work: None, filtered: None, needed: [std::time::Instant::now(); 2], timer: vello::Timer::new(device, queue) }
     }
 
     /// Blurs `jobs` in place in `texture`, Vello's, as the next of
@@ -1320,7 +1325,7 @@ impl Blurrer {
                     sets.len() - 1
                 }));
                 infos.extend((set as u32).to_le_bytes());
-                infos.extend((direct as u32).to_le_bytes());
+                infos.extend(0u32.to_le_bytes());
                 infos.extend(level.to_le_bytes());
                 let clamped = clamp.map_or(0u32, |[x0, y0, x1, y1]| if x1 > x0 && y1 > y0 { 1 } else { 2 });
                 infos.extend(clamped.to_le_bytes());
@@ -1440,11 +1445,11 @@ impl Blurrer {
             if std::ptr::eq(pipeline, &self.filter) {
                 entries.push(wgpu::BindGroupEntry { binding: 5, resource: octaves.as_entire_binding() });
             }
-            if std::ptr::eq(pipeline, &self.glass) {
+            if [&self.glass, &self.clear_glass].into_iter().any(|with| std::ptr::eq(pipeline, with)) {
                 entries.push(wgpu::BindGroupEntry { binding: 6, resource: glasses.as_entire_binding() });
                 entries.push(wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(under) });
             }
-            if [&self.glass, &self.horizontal, &self.vertical].into_iter().any(|with| std::ptr::eq(pipeline, with)) {
+            if [&self.glass, &self.clear_glass, &self.horizontal, &self.vertical].into_iter().any(|with| std::ptr::eq(pipeline, with)) {
                 entries.push(wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(&self.between) });
             }
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &pipeline.get_bind_group_layout(0), entries: &entries });
@@ -1469,7 +1474,7 @@ impl Blurrer {
                 pass("blur.glass", &self.glass, glass, a, a, &texture_view, true);
             }
             if let Some(aside) = &aside {
-                pass("blur.direct", &self.glass, direct, work.as_ref().map_or(&texture_view, |[a, _]| a), &texture_view, aside, true);
+                pass("blur.direct", &self.clear_glass, direct, work.as_ref().map_or(&texture_view, |[a, _]| a), &texture_view, aside, true);
             }
         }
         // Those go from their slots to the filtered texture, then back to the
