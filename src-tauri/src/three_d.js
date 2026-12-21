@@ -4119,16 +4119,63 @@
     }
   };
 
+  // The hash of the image an editor hid while the model was drawn over
+  // it, kept on the layer, so a copy made meanwhile, or the layer after an
+  // undo, shows it again once its editor opens
+  const HIDDEN = "3d-hidden";
+  const hiddenMark = (node) => {
+    try {
+      return node.getSharedPluginData(PLUGIN, HIDDEN);
+    } catch {
+      return "";
+    }
+  };
+  // The layers whose image was hidden, the last few, for an undo that
+  // hides it again once its editor's closed (see `tick`)
+  const hiddenOnce = new Set();
+  const markHidden = (node, hash) => {
+    try {
+      if (!node.removed && node.getSharedPluginData(PLUGIN, HIDDEN) !== hash) node.setSharedPluginData(PLUGIN, HIDDEN, hash);
+    } catch {}
+    if (!hash) return;
+    hiddenOnce.delete(node);
+    hiddenOnce.add(node);
+    if (hiddenOnce.size > 20) hiddenOnce.delete(hiddenOnce.values().next().value);
+  };
+  // Shows the image the editor hid, on a layer it isn't open on
+  const unhide = (node) => {
+    try {
+      const hash = node.getSharedPluginData(PLUGIN, HIDDEN);
+      if (!hash || !Array.isArray(node.fills)) return;
+      if (node.fills.some((paint) => paint.type === "IMAGE" && paint.imageHash === hash && paint.visible === false)) {
+        node.fills = node.fills.map((paint) => (paint.type === "IMAGE" && paint.imageHash === hash ? { ...paint, visible: true } : paint));
+      }
+      node.setSharedPluginData(PLUGIN, HIDDEN, "");
+    } catch {}
+  };
+
+  const commitUndo = (figma) => {
+    try {
+      figma.commitUndo();
+    } catch {}
+  };
+
   const ROOT = "data-ligma-3d";
   // The layer whose editor is loading its model, so it's opened once
   let opening = null;
   // The editor last closed while its image was being made
   let closing = null;
-  const open = async (node) => {
+  // `from` is the editor open before, on another layer, whose panel this one
+  // takes the place of
+  const open = async (node, from = null) => {
     const figma = api();
     if (!figma || !state.on || opening) return;
     let settings = settingsOf(node);
     if (!settings) return;
+    // A copy of `from`'s layer made while it was being changed has the
+    // image from before, hidden, and takes the changes it was made with
+    const copied = !!from && !from.staged && settings.model === from.settings.model && hiddenMark(node) === settings.hash;
+    if (copied) settings = { ...structuredClone(from.settings), hash: settings.hash, size: settings.size };
     // Read with them, so an undo while it loads is taken in once it's open
     let stored = storedSettings(node);
     if (!STREAMS) return notify(figma, REASONS.streams);
@@ -4153,11 +4200,26 @@
     } finally {
       opening = null;
     }
-    // Turned off, or another layer picked, while it loaded
-    if (!state.on || node.removed || selectedModel(figma) !== node) return;
+    // Turned off, or another layer picked, while it loaded. Another 3D layer
+    // picked has the editor in its place, as it would once open
+    if (!state.on || node.removed || selectedModel(figma) !== node) {
+      const next = state.on && selectedModel(figma);
+      if (next && next !== node) open(next, from);
+      return;
+    }
     close();
-    edit = { node, settings, scene, hash: settings.hash, stored, dirty: false, committing: null, dragging: false, timer: 0 };
+    const hidden = hiddenMark(node) === settings.hash;
+    edit = { node, settings, scene, hash: settings.hash, stored, dirty: false, committing: null, dragging: false, timer: 0, hidden, mode: from?.mode };
     build(edit);
+    if (from?.panel) for (const side of ["left", "top", "right"]) edit.panel.style[side] = from.panel.style[side];
+    if (copied) {
+      // Shown too, for the same reason as in `close`
+      showImage(edit);
+      commitUndo(figma);
+      edit.dirty = true;
+      showOverlay();
+      schedule();
+    } else showImage(edit);
     drawPreview();
   };
 
@@ -4166,8 +4228,16 @@
     if (!current) return;
     edit = null;
     clearTimeout(current.timer);
+    // An image hidden under the model drawn over it is shown first, as its
+    // own undo step: Figma may have ended a step of its own with it hidden,
+    // as picking another layer or duplicating this one does, so undoing
+    // the new image lands on the old one rather than an empty layer
+    if (current.hidden) {
+      showImage(current);
+      const figma = api();
+      if (figma) commitUndo(figma);
+    }
     if (current.dirty) commit(current);
-    else showImage(current);
     // Else once its image is made
     if (current.committing) closing = current;
     else release(current.scene);
@@ -4232,11 +4302,13 @@
   const hideImage = (current) => {
     if (current.hidden) return;
     current.hidden = setImageVisible(current, true);
+    if (current.hidden) markHidden(current.node, current.hash);
   };
   const showImage = (current) => {
     if (!current.hidden) return;
     current.hidden = false;
     setImageVisible(current, false);
+    markHidden(current.node, "");
   };
 
   // Makes the image again and puts it in the layer's fill in place of the
@@ -4300,12 +4372,16 @@
       // Still hidden while it's being changed again, so the image doesn't
       // flash up under the model drawn over it
       const busy = current.dirty || current.dragging;
-      // Hidden in Figma, not by the overlay, it stays hidden
-      const shown = index >= 0 && (current.hidden || fills[index].visible !== false);
+      // Hidden in Figma, not by the overlay, it stays hidden. An image other
+      // than the one last made, hidden, is one the overlay hid whose new
+      // image never reached the file, so it's shown again
+      const leftover = index >= 0 && fills[index].imageHash !== current.hash;
+      const shown = index >= 0 && (current.hidden || leftover || fills[index].visible !== false);
       if (index < 0) fills.push({ type: "IMAGE", imageHash: hash, scaleMode: "FILL" });
       else fills[index] = { ...fills[index], imageHash: hash, visible: shown && !busy };
       node.fills = fills;
       current.hidden = busy && shown;
+      markHidden(node, current.hidden ? hash : "");
       node.setSharedPluginData(PLUGIN, SETTINGS, written);
       current.stored = written;
       if (current.staged === staged) current.staged = null;
@@ -4515,6 +4591,8 @@
     copy: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor"><rect x="9.5" y="9.5" width="8" height="8" rx="1.5"/><path d="M14.5 6.5H8A1.5 1.5 0 0 0 6.5 8v6.5" stroke-linecap="round"/></svg>`,
     paste: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M9.5 6.5H8A1.5 1.5 0 0 0 6.5 8v9.5A1.5 1.5 0 0 0 8 19h8a1.5 1.5 0 0 0 1.5-1.5V8A1.5 1.5 0 0 0 16 6.5h-1.5" stroke-linejoin="round"/><rect x="9.5" y="5" width="5" height="3" rx="1"/></svg>`,
     cube: `<svg width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M12 5.5 18 9v6l-6 3.5L6 15V9l6-3.5Zm0 0v0M6 9l6 3.5m0 0L18 9m-6 3.5v6" stroke="var(--fpl-icon-color, var(--color-icon, currentColor))" stroke-linejoin="round"/></svg>`,
+    // On the 16 pixel grid of Figma's own layer icons
+    layer: `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2.5 13 5.25v5.5L8 13.5l-5-2.75v-5.5L8 2.5ZM3 5.25 8 8l5-2.75M8 8v5.5" stroke="var(--fpl-icon-color, var(--color-icon, currentColor))" stroke-linejoin="round"/></svg>`,
   };
 
   // Changes to the files kept with the model run one at a time for each
@@ -5844,6 +5922,63 @@
     if (crop.previousElementSibling !== button) crop.before(button);
   };
 
+  // Double-clicking a selected 3D layer opens its editor, in place of
+  // Figma's image editing. Figma tells a double click from two presses
+  // itself, so the second press is kept from it, with what follows it. A
+  // press the system counts as a second click is one too, as the first
+  // may only have focused the page
+  const DOUBLE_CLICK = 500;
+  let lastPress = null;
+  let swallowing = false;
+  const swallow = (event) => {
+    event.preventDefault();
+    event.stopImmediatePropagation();
+  };
+  const onLayer = (figma, canvas, node, event) => {
+    try {
+      const rect = canvas.getBoundingClientRect();
+      const { bounds, zoom } = figma.viewport;
+      const [x, y] = [bounds.x + (event.clientX - rect.left) / zoom, bounds.y + (event.clientY - rect.top) / zoom];
+      const box = node.absoluteBoundingBox;
+      return !!box && x >= box.x && x <= box.x + box.width && y >= box.y && y <= box.y + box.height;
+    } catch {
+      return false;
+    }
+  };
+  for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click", "dblclick"]) {
+    addEventListener(
+      type,
+      (event) => {
+        if (type !== "pointerdown") {
+          if (!swallowing) return;
+          swallow(event);
+          if (type === "dblclick") swallowing = false;
+          return;
+        }
+        swallowing = false;
+        const canvas = state.on && event.button === 0 && mainCanvas();
+        if (!canvas || event.target !== canvas) {
+          lastPress = null;
+          return;
+        }
+        const before = lastPress;
+        const press = { at: event.timeStamp, x: event.clientX, y: event.clientY };
+        lastPress = press;
+        const twice = event.detail >= 2 || (before && press.at - before.at <= DOUBLE_CLICK && Math.hypot(press.x - before.x, press.y - before.y) <= 6);
+        if (!twice) return;
+        if (event.shiftKey || event.altKey || event.metaKey || event.ctrlKey) return;
+        const figma = api();
+        const node = figma && selectedModel(figma);
+        if (!node || !onLayer(figma, canvas, node, event)) return;
+        lastPress = null;
+        swallowing = true;
+        swallow(event);
+        if (edit?.node !== node) open(node);
+      },
+      true,
+    );
+  }
+
   // Closes the editor once its layer isn't selected, takes in an undo or redo, and makes the image again once the
   // layer's resized
   const tick = () => {
@@ -5852,10 +5987,21 @@
       close();
       return;
     }
+    // An undo back to a step Figma ended while the editor had the image
+    // hidden, as picking another layer does, shows it again. Not undone
+    // with the next undo, which goes on past that step
+    for (const node of hiddenOnce) {
+      if (node.removed) hiddenOnce.delete(node);
+      else if (edit?.node !== node && closing?.node !== node) unhide(node);
+    }
     const current = edit;
     if (current) {
       if (current.node.removed || selectedModel(figma) !== current.node) {
+        // Another 3D layer picked, as a copy just made of this one, has the
+        // editor in its place
+        const next = selectedModel(figma);
         close();
+        if (next) open(next, current);
         return;
       }
       if (!current.committing && !current.dirty && !current.dragging) {
@@ -5955,9 +6101,13 @@
     following ||= requestAnimationFrame(follow);
   };
 
-  // The layers panel's rows, for the cube on 3D layers
-  const ROW = '[class*="object_row--row--"]';
+  // The layers panel's rows, for the cube on 3D layers. Figma's newer
+  // panel, in Design mode, has a row's type icon as its one `role="img"`
+  // outside the row's name; the older one, with layer previews (see
+  // layers.rs), has the `object_row` classes
+  const ROW = '[data-testid="layer-row"], [data-testid="layer-row-with-children"], [class*="object_row--row--"]';
   const ROW_ID = '[data-testid$="-layers-panel-row"]';
+  const ROW_CONTENT = '[data-testid="tree-grid-row-content"]';
   const LAYER_ICON = '[class*="object_row--layerIcon--"]';
   const MARKED = "data-ligma-3d-layer";
 
@@ -5971,7 +6121,7 @@
     [${ROOT}="panel"] {
       position: fixed; z-index: 20; width: 256px; max-height: calc(100vh - 96px); display: flex; flex-direction: column; box-sizing: border-box;
       border-radius: 13px; background: var(--color-bg, #2c2c2c); color: var(--color-text, #fff);
-      box-shadow: var(--elevation-400-menu-panel, 0 5px 17px rgb(0 0 0 / 0.2), 0 2px 7px rgb(0 0 0 / 0.15)); font: 400 11px/16px Inter, system-ui, sans-serif;
+      box-shadow: var(--elevation-400-menu-panel, 0 5px 17px rgb(0 0 0 / 0.2), 0 2px 7px rgb(0 0 0 / 0.15)); font: 400 11px/16px var(--ligma-font, Inter), system-ui, sans-serif;
       user-select: none;
     }
     [${ROOT}="panel"] .head { display: flex; align-items: center; gap: 8px; height: 40px; padding: 0 8px 0 16px; cursor: grab; border-bottom: 1px solid var(--color-border, #444); }
@@ -6135,10 +6285,41 @@
 
   // ---------- The layers panel ----------
 
-  // 3D layers show a cube in the layers panel rather than an image's icon
+  // 3D layers show a cube in the layers panel rather than an image's icon,
+  // named 3D model where the icon's named for its tooltip
+  const LABEL = "3D model";
+  const NAMES = ["data-tooltip", "aria-label"];
+  const iconOf = (row) => {
+    const old = row.querySelector(LAYER_ICON);
+    if (old) return { icon: old, cube: ICONS.cube };
+    const content = row.querySelector(ROW_CONTENT);
+    const icon = [...row.querySelectorAll('[role="img"]')].find((each) => !content?.contains(each));
+    return icon ? { icon, cube: ICONS.layer } : null;
+  };
+  // The names Figma gave the icon, put back once it's not a 3D layer's.
+  // Only while they're still ours: a row reused for another layer has
+  // Figma's names for that one
+  const names = new WeakMap();
+  const mark = (icon, cube) => {
+    const ours = icon.appendChild(document.createElement("span"));
+    ours.setAttribute(ROOT, "layer-icon");
+    ours.innerHTML = cube;
+    icon.setAttribute(MARKED, "");
+    const before = {};
+    for (const name of NAMES) {
+      if (!icon.hasAttribute(name)) continue;
+      before[name] = icon.getAttribute(name);
+      icon.setAttribute(name, LABEL);
+    }
+    names.set(icon, before);
+  };
   const unmark = (icon) => {
     icon.removeAttribute(MARKED);
     icon.querySelector(`[${ROOT}="layer-icon"]`)?.remove();
+    for (const [name, value] of Object.entries(names.get(icon) ?? {})) {
+      if (icon.getAttribute(name) === LABEL) icon.setAttribute(name, value);
+    }
+    names.delete(icon);
   };
   let marking = false;
   const markLayers = async () => {
@@ -6163,14 +6344,13 @@
         }),
       );
       for (const [row, model] of found) {
-        const icon = row.isConnected && row.querySelector(LAYER_ICON);
+        const { icon, cube } = (row.isConnected && iconOf(row)) || {};
         if (!icon) continue;
         const ours = icon.querySelector(`[${ROOT}="layer-icon"]`);
         if (model && !ours) {
-          const cube = icon.appendChild(document.createElement("span"));
-          cube.setAttribute(ROOT, "layer-icon");
-          cube.innerHTML = ICONS.cube;
-          icon.setAttribute(MARKED, "");
+          // Figma drew it again without ours, and maybe with its names
+          if (icon.hasAttribute(MARKED)) unmark(icon);
+          mark(icon, cube);
         } else if (!model && icon.hasAttribute(MARKED)) unmark(icon);
       }
     } finally {

@@ -158,8 +158,8 @@ fn bool_block(done: impl FnOnce(bool) + Send + 'static) -> RcBlock<dyn Fn(Bool)>
     })
 }
 
-/// Freezes a hidden tab. `done` gets whether it worked, on the main thread.
-/// Not called if the SPI is missing
+/// Freezes a hidden tab. `done` gets whether it worked, on the main thread,
+/// false if WebKit threw. Not called if the SPI is missing
 pub fn try_suspend(webview: &Webview, done: impl FnOnce(bool) + Send + 'static) {
     let _ = webview.with_webview(move |platform| unsafe {
         let Some(platform) = platform.downcast_ref::<tauri_runtime_wry::Webview>() else {
@@ -168,9 +168,13 @@ pub fn try_suspend(webview: &Webview, done: impl FnOnce(bool) + Send + 'static) 
         let view = platform.inner() as *mut AnyObject;
         if responds(view, sel!(_suspendPage:)) {
             let block = bool_block(done);
-            catching("_suspendPage:", || {
+            let called = catching("_suspendPage:", || {
                 let _: () = msg_send![view, _suspendPage: &*block];
             });
+            // The tab was marked suspended before; it isn't
+            if !called {
+                block.call((Bool::NO,));
+            }
         }
     });
 }

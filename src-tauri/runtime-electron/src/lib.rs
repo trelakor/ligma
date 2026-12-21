@@ -58,7 +58,11 @@ pub struct Electron {
   name: Option<String>,
   desktop_name: Option<String>,
   data_directory: Option<PathBuf>,
+  webgl_fallback: bool,
 }
+
+/// The switch that lets Chromium fall back to WebGL on the CPU, through SwiftShader
+const SWIFTSHADER: &str = "--enable-unsafe-swiftshader";
 
 impl Electron {
   /// The Electron executable. Defaults to `TAURI_ELECTRON_PATH`, then `electron/electron` next
@@ -91,6 +95,16 @@ impl Electron {
   /// the app's local data directory
   pub fn data_directory(mut self, path: impl Into<PathBuf>) -> Self {
     self.data_directory = Some(path.into());
+    self
+  }
+
+  /// WebGL on the CPU, through SwiftShader, where the GPU can't run it: in VMs, without a GPU or
+  /// with a broken driver. Chromium no longer falls back to it unless started with
+  /// `--enable-unsafe-swiftshader`, as a page that crashes the GPU process would then have it too,
+  /// and SwiftShader runs pages' shaders as code on the CPU. So Electron starts without it, says
+  /// whether pages have WebGL, and starts again with it only if not, before any window
+  pub fn webgl_fallback(mut self) -> Self {
+    self.webgl_fallback = true;
     self
   }
 
@@ -521,17 +535,12 @@ impl<T: UserEvent> ElectronRuntime<T> {
     let attrs = args.runtime_init_attrs;
     let name = attrs.name.clone().or(args.app_id.clone());
     let data_directory = attrs.data_directory.clone().or_else(|| local_data_dir().map(|dir| dir.join(&args.identifier).join("electron")));
-    let config = json!({
-      "schemes": args.custom_schemes,
-      "name": name,
-      "desktopName": attrs.desktop_name,
-      "userData": data_directory,
-      "switches": [],
-    });
     let executable = attrs.resolve_executable(name.as_deref());
     let mut electron_args = attrs.args.clone();
+    // Logged once the loop runs, as the app's logger comes after its runtime
+    let mut warnings = Vec::new();
     if !sandbox_available(&executable) {
-      log::warn!("tauri-runtime-electron: Chromium's sandbox can't run here, without user namespaces or its setuid helper, so pages run without it");
+      warnings.push("Chromium's sandbox can't run here, without user namespaces or its setuid helper, so pages run without it");
       electron_args.push("--no-sandbox".to_owned());
     }
     // The XDG activation token the desktop started the app with, as a switch, which Electron's
@@ -542,16 +551,38 @@ impl<T: UserEvent> ElectronRuntime<T> {
     {
       electron_args.push(format!("--xdg-activation-token={token}"));
     }
-    let started = Host::start(&executable, config, &electron_args)
-      .map_err(|error| Error::CreateWindow(format!("failed to start Electron at {}: {error}", executable.display()).into()))?;
-    let mut messages = started.messages;
-    // Electron says it's ready with the displays, which the app may ask for before any window
-    let (ready, _) = host::read_message(&mut messages)
-      .map_err(|error| Error::CreateWindow(format!("Electron didn't start: {error}").into()))?;
-    if ready["op"] != "ready" {
-      return Err(Error::CreateWindow(format!("Electron sent {ready} before it was ready").into()));
+    let webgl_fallback = attrs.webgl_fallback && !electron_args.iter().any(|arg| arg == SWIFTSHADER);
+    let start = |ask_webgl: bool, switches: &[String]| -> Result<(host::Started, Value)> {
+      let config = json!({
+        "schemes": args.custom_schemes,
+        "name": name,
+        "desktopName": attrs.desktop_name,
+        "userData": data_directory,
+        "switches": [],
+        "webglFallback": ask_webgl,
+      });
+      let mut started = Host::start(&executable, config, switches)
+        .map_err(|error| Error::CreateWindow(format!("failed to start Electron at {}: {error}", executable.display()).into()))?;
+      // Electron says it's ready with the displays, which the app may ask for before any window
+      let (ready, _) = host::read_message(&mut started.messages)
+        .map_err(|error| Error::CreateWindow(format!("Electron didn't start: {error}").into()))?;
+      if ready["op"] != "ready" {
+        return Err(Error::CreateWindow(format!("Electron sent {ready} before it was ready").into()));
+      }
+      Ok((started, ready))
+    };
+    let (mut started, mut ready) = start(webgl_fallback, &electron_args)?;
+    if webgl_fallback && ready["webgl"] == false {
+      warnings.push("the GPU can't run WebGL here, so pages have it on the CPU, slower, through SwiftShader");
+      started.host.quit(0);
+      electron_args.push(SWIFTSHADER.to_owned());
+      (started, ready) = start(false, &electron_args)?;
     }
+    let messages = started.messages;
     let (sender, receiver) = mpsc::channel();
+    for warning in warnings {
+      let _ = sender.send(Message::Task(Box::new(move || log::warn!("tauri-runtime-electron: {warning}"))));
+    }
     let context = Context(Arc::new(Shared {
       host: started.host,
       sender,

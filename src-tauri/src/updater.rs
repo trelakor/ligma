@@ -54,9 +54,7 @@ static CHECKING: Mutex<()> = Mutex::new(());
 
 pub fn start(app: &AppHandle) {
     app.manage(Pending::default());
-    // Debug builds would replace themselves with the release build, and so
-    // would release builds run from where cargo built them
-    if cfg!(debug_assertions) || built_here() {
+    if updates_off().is_some() {
         return;
     }
     // After a failure, don't offer the same update again straight away
@@ -87,6 +85,23 @@ pub fn start(app: &AppHandle) {
 /// an installed Ligma
 fn built_here() -> bool {
     std::env::current_exe().is_ok_and(|exe| exe.components().any(|part| part.as_os_str() == "target"))
+}
+
+/// Why this build doesn't update itself, if it doesn't. A debug build would
+/// replace itself with the release build, and on Linux a build that isn't a
+/// package (`tauri build --no-bundle`, say) is taken for an AppImage, which
+/// the update would overwrite it with. A release build run from where cargo
+/// built it would be replaced too
+fn updates_off() -> Option<&'static str> {
+    if cfg!(debug_assertions) {
+        Some("Updates are off in debug builds")
+    } else if cfg!(target_os = "linux") && tauri::utils::platform::bundle_type().is_none() {
+        Some("Updates are off in builds that aren't installed from a package")
+    } else if built_here() {
+        Some("Updates are off in builds run from where they were built")
+    } else {
+        None
+    }
 }
 
 /// The version downloaded and waiting to be installed, for the tab bar's
@@ -136,8 +151,8 @@ pub fn offer_last_failure(app: &AppHandle) {
 pub fn check_now(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
-        if cfg!(debug_assertions) || built_here() {
-            tell(&app, "Updates are off in development builds".into());
+        if let Some(reason) = updates_off() {
+            tell(&app, reason.into());
             return;
         }
         match tauri::async_runtime::block_on(check(&app)) {
@@ -164,14 +179,17 @@ async fn check(app: &AppHandle) -> tauri_plugin_updater::Result<bool> {
     // On Windows the installer quits Ligma without the usual exit, so this
     // does its cleanup first
     let handle = app.clone();
-    let updater = app
-        .updater_builder()
-        .on_before_exit(move || {
-            WOUND_DOWN.store(true, Ordering::SeqCst);
-            crate::shut_down(&handle);
-            handle.cleanup_before_exit();
-        })
-        .build()?;
+    let mut updater = app.updater_builder().on_before_exit(move || {
+        WOUND_DOWN.store(true, Ordering::SeqCst);
+        crate::shut_down(&handle);
+        handle.cleanup_before_exit();
+    });
+    // Tauri's updater has no installer for pacman packages, which have
+    // their own entry in latest.json for `install` to install
+    if pacman() {
+        updater = updater.target(format!("linux-{}-pacman", std::env::consts::ARCH));
+    }
+    let updater = updater.build()?;
     let Some(update) = updater.check().await? else {
         return Ok(false);
     };
@@ -280,11 +298,44 @@ fn install(app: &AppHandle) -> tauri_plugin_updater::Result<()> {
         return Ok(());
     };
     log::info!("Installing Ligma {}", update.version);
-    let result = update.install(&bytes);
+    let result = if pacman() { install_pacman(app, &bytes) } else { update.install(&bytes) };
     if result.is_err() {
         *app.state::<Pending>().0.lock().unwrap() = Some((update, bytes));
     }
     result
+}
+
+/// Whether Ligma was installed from its pacman package (Arch Linux)
+fn pacman() -> bool {
+    use tauri::utils::config::BundleType;
+    cfg!(target_os = "linux") && matches!(tauri::utils::platform::bundle_type(), Some(BundleType::Pacman))
+}
+
+/// Installs a pacman package with `pacman -U`, as root through pkexec, which
+/// asks for the password. It's kept in Ligma's own cache folder meanwhile,
+/// where other users can't swap it before root reads it
+fn install_pacman(app: &AppHandle, bytes: &[u8]) -> tauri_plugin_updater::Result<()> {
+    use tauri_plugin_updater::Error;
+
+    // A .pkg.tar.zst starts with zstd's magic number
+    if !bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        return Err(Error::InvalidUpdaterFormat);
+    }
+    let dir = app.path().app_cache_dir().map_err(|_| Error::TempDirNotFound)?;
+    std::fs::create_dir_all(&dir)?;
+    let package = dir.join("update.pkg.tar.zst");
+    std::fs::write(&package, bytes)?;
+    let status = std::process::Command::new("pkexec")
+        .args(["/usr/bin/pacman", "-U", "--noconfirm"])
+        .arg(&package)
+        .status();
+    let _ = std::fs::remove_file(&package);
+    match status?.code() {
+        Some(0) => Ok(()),
+        // The password prompt was dismissed, or the password was wrong
+        Some(126 | 127) => Err(Error::AuthenticationFailed),
+        _ => Err(Error::PackageInstallFailed),
+    }
 }
 
 /// Installs an update the user chose to install later. Ligma is quitting

@@ -27,6 +27,8 @@ extern "system" {
     fn SetWindowPos(hwnd: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     fn ShowWindow(hwnd: isize, command: i32) -> i32;
     fn SetWindowLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
+    fn FindWindowExW(parent: isize, after: isize, class: *const u16, title: *const u16) -> isize;
+    fn GetWindowThreadProcessId(hwnd: isize, process: *mut u32) -> u32;
 }
 
 /// The owner, in `SetWindowLongPtrW`
@@ -89,6 +91,28 @@ pub fn show_inactive(window: &WebviewWindow, shown: bool) {
     };
     unsafe {
         ShowWindow(hwnd.0 as isize, if shown { SW_SHOWNOACTIVATE } else { SW_HIDE });
+    }
+}
+
+/// Hides every window of Ligma's titled `title`, those Tauri no longer
+/// knows of too
+pub fn hide_titled(title: &str) {
+    let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
+    let id = std::process::id();
+    let mut after = 0;
+    loop {
+        let hwnd = unsafe { FindWindowExW(0, after, std::ptr::null(), title.as_ptr()) };
+        if hwnd == 0 {
+            return;
+        }
+        let mut process = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut process);
+            if process == id {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+        after = hwnd;
     }
 }
 

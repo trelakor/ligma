@@ -7,6 +7,7 @@
 //! the gear by the window controls elsewhere)
 //! edits the same file and applies each change right away
 
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -31,6 +32,12 @@ pub struct Settings {
     /// Size of Figma and Ligma's own interface, in percent, like a
     /// browser's zoom. The tab bar grows with it
     pub interface_scale: u32,
+    /// Font of Figma's interface and Ligma's own, a family's name, in
+    /// place of Inter (see interface_font.rs). Empty for Inter. Designs
+    /// keep their fonts
+    pub interface_font: String,
+    /// Where `interface_font` comes from: "installed" or "google"
+    pub interface_font_source: FontSource,
     /// Minutes a tab stays hidden before Ligma closes its webview to free
     /// memory. It reloads when selected. On macOS tabs sleep sooner under
     /// memory pressure. 0 keeps every tab loaded
@@ -133,6 +140,8 @@ pub struct Settings {
     /// Place GLB, glTF, OBJ, FBX and STL files dropped on the canvas as images
     /// of the model, to turn, scale and light (see three_d.rs)
     pub three_d: bool,
+    /// Photoshop's adjustments under the image picker's sliders
+    pub color_adjustments: bool,
     /// In free (Starter) projects, hide the AI actions from that bar:
     /// Select area, Remove background, Edit with prompt and More
     pub hide_free_ai_actions: bool,
@@ -199,6 +208,14 @@ pub struct Settings {
     /// Frame times and GPU memory over the canvas, of whichever renderer
     /// draws it, beside the one used before. Only while `experimental` is on
     pub renderer_stats: bool,
+    /// Shortcuts changed in Settings > Keyboard (see keyboard.rs): for each
+    /// of Figma's actions, by its name, or Ligma's, as "ligma:new-tab", the
+    /// shortcuts that run it in place of its own. An empty list for none
+    pub keyboard_shortcuts: BTreeMap<String, Vec<String>>,
+    /// Figma's feature flags switched in Settings > Figma Flags, by name,
+    /// over the values Figma gives the account (see figma_flags.rs).
+    /// Flags not named keep Figma's
+    pub figma_flags: BTreeMap<String, bool>,
 }
 
 impl Default for Settings {
@@ -209,6 +226,8 @@ impl Default for Settings {
             dark_theme: "figma".into(),
             app_icon: crate::app_icon::DEFAULT.into(),
             interface_scale: 100,
+            interface_font: String::new(),
+            interface_font_source: FontSource::Installed,
             sleep_tabs_after_minutes: 30,
             max_hidden_tabs_loaded: None,
             reload_snapshots: false,
@@ -246,6 +265,7 @@ impl Default for Settings {
             adjustments_clipboard: true,
             adjustments_bar: true,
             three_d: true,
+            color_adjustments: true,
             hide_free_ai_actions: true,
             local_remove_background: true,
             use_background_model: false,
@@ -266,6 +286,8 @@ impl Default for Settings {
             native_renderer: false,
             overlay_sync: false,
             renderer_stats: false,
+            keyboard_shortcuts: BTreeMap::new(),
+            figma_flags: BTreeMap::new(),
         }
     }
 }
@@ -277,6 +299,16 @@ pub enum ColorScheme {
     System,
     Light,
     Dark,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FontSource {
+    /// A font on this computer
+    #[default]
+    Installed,
+    /// A font from Google Fonts, loaded by each page
+    Google,
 }
 
 /// Interface scales the settings window steps through, in percent, like
@@ -576,6 +608,7 @@ pub fn change(app: &AppHandle, settings: Settings) -> Result<(), String> {
     crate::new_home::apply_settings(app, &settings);
     crate::toolbar::apply_settings(app, &settings);
     crate::adjustments::apply_settings(app, &settings);
+    crate::color_adjustments::apply_settings(app, &settings);
     crate::ai_actions::apply_settings(app, &settings);
     crate::three_d::apply_settings(app, &settings);
     crate::copy_code::apply_settings(app, &settings);
@@ -583,6 +616,8 @@ pub fn change(app: &AppHandle, settings: Settings) -> Result<(), String> {
     crate::effects::apply_settings(app, &settings);
     crate::mcp_bridge::apply_settings(app, &settings);
     crate::native_renderer::apply_settings(app, &settings);
+    crate::keyboard::apply_settings(app, &settings);
+    crate::figma_flags::apply_settings(app, &settings);
     if plugins_changed {
         crate::plugins::push(app);
     }

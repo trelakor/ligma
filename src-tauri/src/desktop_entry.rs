@@ -94,21 +94,22 @@ pub fn register(app: &AppHandle) {
         if let Some(dir) = applications_dir() {
             let _ = std::fs::remove_file(dir.join("dev.ligma.client.figma.desktop"));
         }
-        if write_entry(ENTRY, "Ligma", Some(FIGMA)) && is_free(FIGMA) {
+        if write_entry(ENTRY, "Ligma", Some(FIGMA), false) && is_free(FIGMA) {
             set_default(ENTRY, FIGMA);
         }
     });
 }
 
-/// Names `icon` in Ligma's entry from now on, or Ligma's own with None.
-/// `rewrite` writes the entry now, rather than at `register`
-pub fn set_icon(app: &AppHandle, icon: Option<PathBuf>, rewrite: bool) {
+/// Names `icon` in Ligma's entry from now on, or Ligma's own with None
+pub fn set_icon(app: &AppHandle, icon: Option<PathBuf>) {
     *ICON.lock().unwrap() = icon.or_else(|| write_default_icon(app));
-    if rewrite {
-        std::thread::spawn(|| {
-            write_entry(ENTRY, "Ligma", Some(FIGMA));
-        });
-    }
+}
+
+/// Writes Ligma's entry now, even if it hasn't changed. GNOME Shell keeps
+/// showing an app's old icon until a desktop entry changes, so this tells it
+/// to look again after a new icon has gone in the same file
+pub fn rewrite() {
+    write_entry(ENTRY, "Ligma", Some(FIGMA), true);
 }
 
 /// Points `figma://` at Ligma while a sign-in waits, keeping the app that
@@ -149,15 +150,15 @@ pub fn register_discord(client_id: &str) {
     let client_id = client_id.to_owned();
     std::thread::spawn(move || {
         let (file_name, mime_type) = (format!("discord-{client_id}.desktop"), format!("x-scheme-handler/discord-{client_id}"));
-        if write_entry(&file_name, "Ligma", Some(&mime_type)) || default_for(&mime_type).as_deref() != Some(file_name.as_str()) {
+        if write_entry(&file_name, "Ligma", Some(&mime_type), false) || default_for(&mime_type).as_deref() != Some(file_name.as_str()) {
             set_default(&file_name, &mime_type);
         }
     });
 }
 
 /// Writes desktop entry `file_name`, running this Ligma with a link of
-/// `mime_type`. True if it wrote something new
-fn write_entry(file_name: &str, name: &str, mime_type: Option<&str>) -> bool {
+/// `mime_type`, unless it's there already and not `force`d. True if it wrote it
+fn write_entry(file_name: &str, name: &str, mime_type: Option<&str>, force: bool) -> bool {
     let (Some(exe), Some(dir)) = (executable(), applications_dir()) else {
         return false;
     };
@@ -169,7 +170,7 @@ fn write_entry(file_name: &str, name: &str, mime_type: Option<&str>) -> bool {
         icon()
     );
     let path = dir.join(file_name);
-    if std::fs::read_to_string(&path).ok().as_deref() == Some(entry.as_str()) {
+    if !force && std::fs::read_to_string(&path).ok().as_deref() == Some(entry.as_str()) {
         return false;
     }
     if std::fs::create_dir_all(&dir).is_err() || std::fs::write(&path, entry).is_err() {

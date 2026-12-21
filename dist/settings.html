@@ -8,11 +8,15 @@
      change is saved and applied right away. Each category has its own
      page, picked in the sidebar, and the search above it finds a setting
      on any page (`runSearch`). Appearance picks the color scheme and
-     the themes (dist/themes.js, src-tauri/src/appearance.rs). App Icon
+     the themes (dist/themes.js, src-tauri/src/appearance.rs), and the
+     interface font (src-tauri/src/interface_font.rs). App Icon
      picks the app's icon (dist/app-icons.js, src-tauri/src/app_icon.rs). Plugins imports development plugins
-     (src-tauri/src/plugins.rs) and switches them on and off. What's New lists every
+     (src-tauri/src/plugins.rs) and switches them on and off. Keyboard changes
+     Figma's and Ligma's shortcuts (dist/keyboard.js, src-tauri/src/keyboard.rs). What's New lists every
      release's notes (dist/changelog.js, src-tauri/src/whats_new.rs), under demos of its
-     features (dist/demos.js). About checks for updates and reports a
+     features (dist/demos.js). Figma Flags lists Figma's feature flags by area,
+     with their titles and descriptions from the figma-flags repository
+     (dist/flag-areas.js), and sets them (src-tauri/src/figma_flags.rs). About checks for updates and reports a
      problem (src-tauri/src/report.rs). The window has no native title bar:
      the header is its own, and its colors follow the active Figma tab's
      theme (`applyTheme`, from `get_theme` and tabs.rs) -->
@@ -62,7 +66,7 @@
   body {
     display: flex;
     flex-direction: column;
-    font: 450 11px/16px "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", sans-serif;
+    font: var(--ligma-regular, 450) 11px/16px var(--ligma-font, "Inter"), -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", sans-serif;
     font-feature-settings: "cv11", "calt";
     letter-spacing: 0.005em;
     color: var(--text);
@@ -172,7 +176,7 @@
   .pages svg { flex: none; }
   .divider { flex: none; height: 1px; margin: 4px 8px; background: var(--border); }
   .divider.bottom { margin-top: auto; }
-  .count { margin-left: auto; color: var(--text-secondary); font-variant-numeric: tabular-nums; font-weight: 450; }
+  .count { margin-left: auto; color: var(--text-secondary); font-variant-numeric: tabular-nums; font-weight: var(--ligma-regular, 450); }
   /* While searching: pages with results show how many, the rest fade */
   .searching .pages button.no-hits { color: var(--text-tertiary); }
 
@@ -209,7 +213,7 @@
   /* What's New: every release, newest first, each a section */
   /* Ruled off from the switch above, like sections that are siblings */
   #releases > .release:not(.miss):first-child { border-top: 1px solid var(--border); }
-  .release h2 .date { margin-left: 6px; color: var(--text-secondary); font-weight: 450; }
+  .release h2 .date { margin-left: 6px; color: var(--text-secondary); font-weight: var(--ligma-regular, 450); }
   .release h2 .tag { margin-left: 8px; }
   .release-settings { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 16px 0 30px; }
   /* Its features' demos (dist/demos.js), above its notes */
@@ -258,7 +262,7 @@
     border-radius: 4px;
     background: var(--bg-secondary);
     color: var(--text-secondary);
-    font-weight: 450;
+    font-weight: var(--ligma-regular, 450);
     line-height: 16px;
     white-space: nowrap;
     vertical-align: top;
@@ -395,6 +399,26 @@
   .menu [role="option"] svg { flex: none; visibility: hidden; }
   .menu [aria-selected="true"] svg { visibility: visible; }
   .menu .on { background: var(--brand); color: #fff; }
+  /* The interface font: a menu with a search, over Inter, the fonts
+     installed and Google Fonts', each name in its own font */
+  .font-picker { max-width: 176px; }
+  .font-picker .picker-label { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .font-menu { display: flex; flex-direction: column; width: 264px; padding: 8px 0; }
+  .font-menu .search { margin: 0 8px 6px; }
+  .font-list {
+    position: relative;
+    overflow-y: auto;
+    padding: 0 8px;
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in srgb, var(--menu-text) 25%, transparent) transparent;
+  }
+  .font-menu [role="option"] { gap: 4px; height: 28px; padding: 0 12px 0 4px; }
+  .font-menu [role="option"][hidden], .font-group[hidden], .font-empty[hidden] { display: none; }
+  .font-name { min-width: 0; overflow: hidden; font-size: 13px; font-weight: 400; line-height: 20px; text-overflow: ellipsis; }
+  .font-menu .tick { display: grid; flex: none; place-items: center; width: 16px; height: 16px; }
+  .font-menu .note { flex: none; margin-left: auto; padding-left: 8px; opacity: 0.6; }
+  .font-group { padding: 10px 8px 4px; color: color-mix(in srgb, var(--menu-text) 60%, transparent); font-weight: 550; }
+  .font-empty { padding: 6px 8px 8px; color: color-mix(in srgb, var(--menu-text) 60%, transparent); }
   /* Fields that scrub (`scrub` below): the cursor says so until you type */
   .scrub, .scrub input { cursor: ew-resize; }
   .scrub:focus-within, .scrub:focus-within input { cursor: text; }
@@ -430,7 +454,7 @@
     background: none;
     color: var(--text);
     font: inherit;
-    font-weight: 450;
+    font-weight: var(--ligma-regular, 450);
   }
   .button:hover { background: var(--hover); }
   .button:active { background: var(--bg-secondary); }
@@ -620,7 +644,300 @@
     cursor: text;
   }
 
-  .switch:focus-visible, #close:focus-visible, .button:focus-visible, .icon-button:focus-visible, nav button:focus-visible, .icon-choice:focus-visible, .manual summary:focus-visible {
+  /* Keyboard: the filter and the editor above the list, kept in view */
+  .kb-bar {
+    position: sticky;
+    z-index: 3;
+    top: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 16px 6px;
+    background: var(--bg);
+  }
+  .searching .kb-bar, .searching .kb-status-row, .searching .kb-missing, .searching .kb-more, .searching .kb-empty { display: none; }
+  .kb-search { flex: 1; min-width: 0; }
+  .kb-search.keys { border-color: var(--brand); }
+  .kb-search .icon-button[aria-pressed="true"] { color: var(--brand); }
+  .kb-search #kb-by-keys { width: 24px; height: 24px; margin-right: 1px; }
+  .kb-keys-chip { margin-left: 4px; }
+  .kb-keys-chip[hidden] { display: none; }
+  .kb-keys-chip.listening { box-shadow: inset 0 0 0 1px var(--brand); color: var(--text-secondary); }
+  .kb-changed-chip { flex: none; margin-right: -8px; color: var(--text-secondary); }
+  .kb-changed-chip:has(input:checked) { color: var(--text); }
+  .kb-changed-chip .count { margin-left: 2px; }
+  #kb-editor:disabled { color: var(--text-secondary); }
+  #kb-editor:disabled svg { visibility: hidden; }
+  .kb-status-row { display: flex; align-items: center; gap: 16px; min-height: 32px; padding: 0 16px 4px; }
+  .kb-status-row .hint { flex: 1; min-width: 0; margin: 0; }
+  #kb-reset-all.confirm { border-color: var(--danger); color: var(--danger); }
+
+  /* One action a row: its name, then its shortcuts as keys */
+  .kb-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 32px;
+    padding: 4px 8px 4px 16px;
+  }
+  .kb-row:hover, .kb-row:focus-within { background: var(--hover); }
+  /* Clear of the bar above when scrolled to */
+  .kb-row, .kb-more, .kb-note { scroll-margin: 48px 0 8px; }
+  .kb-name { display: flex; flex: 1; flex-direction: column; min-width: 0; }
+  .kb-title { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .kb-title > span:first-child, .kb-info { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  /* Where Figma has the action, and what else it's called */
+  .kb-info { color: var(--text-secondary); }
+  .kb-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--brand); }
+  .kb-keys { display: flex; flex: none; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 4px; max-width: 60%; }
+  .kb-tools { display: flex; flex: none; gap: 2px; width: 42px; }
+  .keycap {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    height: 20px;
+    border-radius: 4px;
+    background: var(--bg-secondary);
+    box-shadow: inset 0 0 0 1px var(--border), inset 0 -1px 0 var(--border);
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .keycap.fixed { padding: 0 6px; color: var(--text-secondary); }
+  .kb-when { margin-right: 2px; color: var(--text-secondary); white-space: nowrap; }
+  .keycap-key {
+    height: 100%;
+    padding: 0 6px;
+    border: 0;
+    border-radius: 4px;
+    background: none;
+    color: inherit;
+    font: inherit;
+    letter-spacing: 0.04em;
+  }
+  .keycap-remove {
+    display: none;
+    place-items: center;
+    width: 16px;
+    height: 16px;
+    margin: 0 2px 0 -3px;
+    padding: 0;
+    border: 0;
+    border-radius: 3px;
+    background: none;
+    color: var(--text-secondary);
+  }
+  .keycap:hover .keycap-remove, .keycap:focus-within .keycap-remove { display: grid; }
+  .keycap-remove:hover { background: var(--hover); color: var(--text); }
+  .keycap:hover { box-shadow: inset 0 0 0 1px var(--text-tertiary), inset 0 -1px 0 var(--text-tertiary); }
+  .kb-recorder {
+    padding: 0 8px;
+    background: color-mix(in srgb, var(--brand) 14%, var(--bg));
+    box-shadow: inset 0 0 0 1px var(--brand);
+    color: var(--text-secondary);
+    outline: 0;
+  }
+  .kb-recorder .kb-held { letter-spacing: 0.04em; }
+  .kb-recorder::after {
+    content: "";
+    width: 1px;
+    height: 11px;
+    margin-left: 3px;
+    background: var(--brand);
+    animation: kb-caret 1s steps(1) infinite;
+  }
+  @keyframes kb-caret { 50% { opacity: 0; } }
+  .kb-add, .kb-reset { width: 20px; height: 20px; color: var(--text-secondary); }
+  .kb-add:hover, .kb-reset:hover { color: var(--text); }
+  .kb-add { opacity: 0; }
+  .kb-row:hover .kb-add, .kb-add:focus-visible { opacity: 1; }
+
+  /* What a new shortcut needs answering, under its row */
+  .kb-note {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin: 0 12px 4px 16px;
+    padding: 6px 6px 6px 10px;
+    border-radius: 5px;
+    background: var(--bg-secondary);
+  }
+  .kb-note.error .kb-note-text { color: var(--danger); }
+  .kb-note-text { flex: 1; min-width: 0; text-wrap: pretty; }
+  .kb-note.conflict { flex-wrap: wrap; align-items: flex-start; padding: 8px 6px 6px 10px; }
+  .kb-note.conflict .kb-note-text { flex-basis: 100%; }
+  /* Each action already on the keys, as a reminder of what it does */
+  .kb-clash { flex-basis: 100%; display: flex; flex-direction: column; gap: 8px; margin: -2px 0 2px; padding: 0; list-style: none; }
+  .kb-clash li { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+  .kb-clash-name { font-weight: 550; }
+  .kb-clash .kb-info { white-space: normal; text-wrap: pretty; }
+  .kb-note.conflict > .hint { flex: 1; min-width: 0; margin: 0; align-self: center; }
+  .kb-note .buttons { display: flex; flex: none; gap: 6px; }
+  .keycap.shared .keycap-key::after { content: ""; display: inline-block; width: 4px; height: 4px; margin-left: 4px; border-radius: 50%; background: var(--text-secondary); vertical-align: middle; }
+
+  .kb-section h2 + .section-hint { margin-top: -2px; }
+  .kb-more {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    width: 100%;
+    min-height: 32px;
+    padding: 6px 16px 2px 12px;
+    border: 0;
+    background: none;
+    color: var(--text);
+    font: inherit;
+    font-weight: 550;
+    text-align: left;
+  }
+  .kb-more svg { flex: none; color: var(--text-secondary); transition: transform 160ms cubic-bezier(0.2, 0.9, 0.3, 1); }
+  .kb-more[aria-expanded="true"] svg { transform: rotate(90deg); }
+  .kb-more .count { margin-left: 4px; }
+  .kb-more + .section-hint { padding-left: 32px; }
+  .kb-missing, .kb-empty { padding: 40px 24px; text-align: center; }
+  .kb-missing .title, .kb-empty .title { font-size: 13px; font-weight: 550; line-height: 20px; }
+  .kb-missing .hint { max-width: 340px; margin: 4px auto 12px; }
+  .kb-missing { padding-top: 28px; border-bottom: 1px solid var(--border); }
+  .keycap-key:focus-visible, .keycap-remove:focus-visible, .kb-more:focus-visible, .kb-recorder:focus-visible, .picker:focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
+
+  /* Figma flags: a filter and the list's views, stuck to the top while the
+     list scrolls under them, then a row per flag. Changes wait in a bar at
+     the bottom until files reload */
+  #flags-panel { display: flex; flex-direction: column; min-height: 100%; padding-bottom: 0; }
+  #flags-panel[hidden] { display: none; }
+  .flag-bar {
+    position: sticky;
+    z-index: 2;
+    top: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 16px 8px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg);
+  }
+  #figma-flags .label, #figma-flags .hint { max-width: 460px; text-wrap: wrap; }
+  .flag-bar .search:has(input:disabled) { opacity: 0.5; pointer-events: none; }
+  .flag-views { display: flex; align-items: center; gap: 8px; }
+  #flag-area { min-width: 0; max-width: 168px; }
+  #flag-area .picker-label { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  #flag-area:disabled { opacity: 0.5; }
+  .segmented { display: flex; flex: none; gap: 2px; padding: 2px; border-radius: 6px; background: var(--bg-secondary); }
+  .segmented button {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    height: 20px;
+    padding: 0 7px;
+    border: 0;
+    border-radius: 4px;
+    background: none;
+    color: var(--text-secondary);
+    font: inherit;
+    white-space: nowrap;
+  }
+  .segmented button:hover { color: var(--text); }
+  .segmented button[aria-pressed="true"] { background: var(--bg); color: var(--text); font-weight: 550; box-shadow: 0 0 0 1px var(--border); }
+  .segmented .n { color: var(--text-tertiary); font-variant-numeric: tabular-nums; font-weight: var(--ligma-regular, 450); }
+  .segmented button[aria-pressed="true"] .n { color: var(--text-secondary); }
+  .segmented button:disabled { color: var(--text-tertiary); }
+  .flag-source { display: flex; align-items: center; gap: 12px; min-height: 28px; padding: 0 16px 4px; }
+  .flag-source .hint { flex: 1; min-width: 0; margin: 0; }
+  .flag-list { flex: 1; padding-bottom: 12px; }
+  .flag-area[hidden] { display: none; }
+  /* An area's name, stuck under the bar while its flags scroll */
+  .flag-group {
+    position: sticky;
+    z-index: 1;
+    top: var(--flag-bar-height, 80px);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 32px;
+    padding: 4px 16px 0;
+    background: var(--bg);
+    font-weight: 550;
+  }
+  .flag-group .n { color: var(--text-secondary); font-variant-numeric: tabular-nums; font-weight: var(--ligma-regular, 450); }
+  .flag {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    height: 32px;
+    padding: 0 16px;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 32px;
+  }
+  .flag[hidden] { display: none; }
+  .flag:hover { background: var(--hover); }
+  .flag-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    font: 11px/16px "Roboto Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    letter-spacing: 0;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    -webkit-user-select: text;
+    user-select: text;
+    cursor: text;
+  }
+  /* Changed from Default, marked as Chrome marks its flags */
+  .flag.changed::before {
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: 6px;
+    width: 5px;
+    height: 5px;
+    margin-top: -2.5px;
+    border-radius: 50%;
+    background: var(--brand);
+  }
+  .flag.changed .flag-name { font-weight: 600; }
+  /* With a title and description from figma-flags, as Chrome lists its
+     flags: the title, what it does, then its name */
+  .flag.described { align-items: center; height: auto; min-height: 32px; padding: 8px 16px; contain-intrinsic-size: auto 64px; }
+  .flag-text { display: flex; flex: 1; flex-direction: column; gap: 2px; min-width: 0; }
+  .flag-title { font-weight: 550; line-height: 16px; overflow-wrap: anywhere; }
+  .flag-description { color: var(--text-secondary); line-height: 16px; overflow-wrap: anywhere; }
+  .flag.described .flag-name { flex: none; color: var(--text-tertiary); }
+  .flag-guess { color: var(--text-tertiary); }
+  .flag.described.changed .flag-name { font-weight: inherit; }
+  .flag.described.changed .flag-title { font-weight: 650; }
+  .flag.described.changed::before { top: 16px; }
+  .flag-value { width: 112px; justify-content: space-between; }
+  .flag-value .picker-label { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .flag:not(.changed) .flag-value .picker-label { color: var(--text-secondary); }
+  .menu .note { margin-left: auto; padding-left: 16px; opacity: 0.6; font-variant-numeric: tabular-nums; }
+  .flag-skeleton { height: 32px; padding: 11px 16px; }
+  .flag-skeleton i { display: block; height: 10px; border-radius: 3px; background: var(--bg-secondary); animation: shimmer 1.2s ease-in-out infinite alternate; }
+  @keyframes shimmer { to { opacity: 0.45; } }
+  .flag-empty { padding: 48px 24px; text-align: center; }
+  .flag-empty .title { font-size: 13px; font-weight: 550; line-height: 20px; overflow-wrap: anywhere; }
+  .flag-empty .hint { max-width: 320px; margin: 4px auto 0; }
+  .flag-apply {
+    position: sticky;
+    z-index: 2;
+    bottom: 0;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-height: 44px;
+    padding: 8px 16px;
+    border-top: 1px solid var(--border);
+    background: var(--bg);
+  }
+  .flag-apply[hidden] { display: none; }
+  .flag-apply .label { color: var(--text); }
+  .button.primary { border-color: transparent; background: var(--brand); color: #fff; font-weight: 550; }
+  .button.primary:hover { background: color-mix(in srgb, var(--brand) 88%, #000); }
+  .button.primary:active { background: color-mix(in srgb, var(--brand) 78%, #000); }
+  /* Search across settings finds the page, not each flag */
+  .searching .flag-bar, .searching .flag-list, .searching .flag-apply { display: none; }
+
+  .switch:focus-visible, #close:focus-visible, .button:focus-visible, .icon-button:focus-visible, nav button:focus-visible, .icon-choice:focus-visible, .manual summary:focus-visible, .segmented button:focus-visible {
     outline: 2px solid var(--brand);
     outline-offset: 1px;
   }
@@ -628,11 +945,15 @@
 
   @media (prefers-reduced-motion: reduce) {
     .flash { animation: none; }
+    .flag-skeleton i { animation: none; }
     .switch, .switch::before, .orb, .icon-choice img, .manual summary svg { transition: none; }
     .icon-choice:hover img, .icon-choice:active img { transform: none; }
     .orb .mesh::before { animation: none; }
+    .kb-recorder::after { animation: none; }
+    .kb-more svg { transition: none; }
   }
 </style>
+<script src="font.js"></script>
 </head>
 <body>
 <header data-tauri-drag-region>
@@ -680,6 +1001,10 @@
       <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"><path d="M3 5.5h2.2a1.3 1.3 0 1 1 2.6 0H10v2.2a1.3 1.3 0 1 1 0 2.6v2.2H7.8a1.3 1.3 0 1 0-2.6 0H3z"/></svg>
       Plugins<span class="count" aria-hidden="true"></span>
     </button>
+    <button role="tab" id="tab-keyboard" aria-controls="keyboard-panel">
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="12" height="8" rx="1.5"/><path d="M4.5 6.5h.01M7 6.5h.01M9.5 6.5h.01M11.5 6.5h.01M4.5 9.5h1M7.5 9.5h3.5"/></svg>
+      Keyboard<span class="count" aria-hidden="true"></span>
+    </button>
     <div class="divider" aria-hidden="true"></div>
     <button role="tab" id="tab-ai" aria-controls="ai-panel">
       <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"><path d="M8 2.5l1.4 3.6 3.6 1.4-3.6 1.4L8 12.5 6.6 8.9 3 7.5l3.6-1.4z"/></svg>
@@ -688,6 +1013,11 @@
     <button role="tab" id="tab-discord" aria-controls="discord-panel">
       <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"><path d="M2.5 4.5a1.5 1.5 0 0 1 1.5-1.5h8a1.5 1.5 0 0 1 1.5 1.5v5.5a1.5 1.5 0 0 1-1.5 1.5H7.5L4.5 14v-2.5a2 2 0 0 1-2-2z"/></svg>
       Discord<span class="count" aria-hidden="true"></span>
+    </button>
+    <div class="divider" aria-hidden="true"></div>
+    <button role="tab" id="tab-flags" aria-controls="flags-panel">
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 13.5v-11"/><path d="M4 3h8l-1.75 2.75L12 8.5H4"/></svg>
+      Figma Flags<span class="count" aria-hidden="true"></span>
     </button>
     <div class="divider bottom" aria-hidden="true"></div>
     <button role="tab" id="tab-whats-new" aria-controls="whats-new">
@@ -756,6 +1086,12 @@
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"><path d="M4 8h8M8 4v8"/></svg>
           </button>
         </span>
+      </div>
+      <div class="row" id="interface-font-row" data-keywords="font typeface typography text google fonts inter installed">
+        <span class="label">Font
+          <div class="hint">For Figma's interface and Ligma's windows, not your designs</div>
+        </span>
+        <button type="button" class="picker font-picker" id="interface-font" aria-haspopup="dialog" aria-expanded="false"><span class="picker-label"></span><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m5.5 7 2.5 2.5L10.5 7" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
       </div>
       <label class="row" id="system-title-bar-row" data-keywords="window decorations frame kde gnome titlebar" hidden>
         <span class="label">Use system title bar
@@ -974,6 +1310,12 @@
         </span>
         <input type="checkbox" class="switch" id="adjustments-bar">
       </label>
+      <label class="row" data-keywords="levels curves clarity texture dehaze sharpen vibrance hue saturation color balance black white photo filter channel mixer lookup lut cube selective vignette invert picker">
+        <span class="label">Ligma adjustments
+          <div class="hint">Levels, Curves, Clarity, Hue/Saturation and more under the image picker's sliders</div>
+        </span>
+        <input type="checkbox" class="switch" id="color-adjustments">
+      </label>
     </section>
     <section>
       <h2>3D models</h2>
@@ -1105,6 +1447,34 @@
     </section>
   </div>
 
+  <div role="tabpanel" id="keyboard-panel" aria-labelledby="tab-keyboard" hidden>
+    <div class="page-title">Keyboard</div>
+    <div class="kb-bar">
+      <div class="search kb-search">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"><circle cx="7" cy="7" r="4"/><path d="m10 10 3 3"/></svg>
+        <input type="search" id="kb-filter" placeholder="Filter shortcuts" aria-label="Filter shortcuts" autocomplete="off" spellcheck="false">
+        <span class="keycap kb-keys-chip" id="kb-keys-chip" hidden></span>
+        <button class="icon-button" id="kb-filter-clear" title="Clear" aria-label="Clear filter" hidden>
+          <svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="m3.5 3.5 9 9M12.5 3.5l-9 9"/></svg>
+        </button>
+        <button class="icon-button" id="kb-by-keys" title="Find by keys" aria-label="Find by keys" aria-pressed="false">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="12" height="8" rx="1.5"/><path d="M4.5 6.5h.01M7 6.5h.01M9.5 6.5h.01M11.5 6.5h.01M4.5 9.5h1M7.5 9.5h3.5"/></svg>
+        </button>
+      </div>
+      <button type="button" class="picker" id="kb-editor" aria-haspopup="listbox" aria-expanded="false" aria-label="Editor"><span class="picker-label"></span><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m5.5 7 2.5 2.5L10.5 7" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+      <label class="chip kb-changed-chip">
+        <input type="checkbox" id="kb-changed">
+        <span class="box"></span>
+        Changed<span class="count" id="kb-changed-count"></span>
+      </label>
+    </div>
+    <div class="kb-status-row">
+      <div class="hint" id="kb-status"></div>
+      <button class="button" id="kb-reset-all" hidden>Reset All</button>
+    </div>
+    <div id="kb-list"></div>
+  </div>
+
   <div role="tabpanel" id="ai-panel" aria-labelledby="tab-ai" hidden>
     <div class="page-title">AI Tools</div>
     <section id="ai-tools">
@@ -1203,6 +1573,44 @@
     </section>
   </div>
 
+  <div role="tabpanel" id="flags-panel" aria-labelledby="tab-flags" hidden>
+    <div class="page-title">Figma Flags</div>
+    <section id="figma-flags">
+      <div class="row" data-keywords="feature flags experiments ab tests a/b statsig rollout beta hidden features labs">
+        <span class="label">Figma turns features on and off for each account, often to test them on some people first. Switch any of them here. Files pick up changes when they reload.
+          <div class="hint">Figma names these for its engineers and gives no descriptions. Titles and descriptions come from trelakor/figma-flags on GitHub, written from Figma's own code, and some are guessed from a flag's name. Some flags only work for Figma staff, and some can stop files from opening.</div>
+        </span>
+      </div>
+      <div class="flag-source">
+        <span class="hint" id="flag-source" aria-live="polite"></span>
+        <button class="button" id="flags-reset" hidden>Reset All</button>
+      </div>
+    </section>
+    <div class="flag-bar">
+      <div class="search">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"><circle cx="7" cy="7" r="4"/><path d="m10 10 3 3"/></svg>
+        <input type="search" id="flag-filter" placeholder="Filter flags" aria-label="Filter Figma's flags" aria-controls="flag-list" autocomplete="off" spellcheck="false">
+        <button class="icon-button" id="flag-filter-clear" title="Clear" aria-label="Clear filter" hidden>
+          <svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="m3.5 3.5 9 9M12.5 3.5l-9 9"/></svg>
+        </button>
+      </div>
+      <div class="flag-views">
+        <button type="button" class="picker" id="flag-area" aria-haspopup="listbox" aria-expanded="false" aria-label="Area"><span class="picker-label">All areas</span><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m5.5 7 2.5 2.5L10.5 7" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <div class="segmented" role="group" aria-label="Show">
+          <button type="button" data-view="all" aria-pressed="true">All<span class="n"></span></button>
+          <button type="button" data-view="on" aria-pressed="false">On<span class="n"></span></button>
+          <button type="button" data-view="off" aria-pressed="false">Off<span class="n"></span></button>
+          <button type="button" data-view="changed" aria-pressed="false">Changed<span class="n"></span></button>
+        </div>
+      </div>
+    </div>
+    <div class="flag-list" id="flag-list" aria-label="Figma's flags"></div>
+    <div class="flag-apply" id="flag-apply" role="status" hidden>
+      <span class="label" id="flag-apply-text"></span>
+      <button class="button primary" id="flags-reload">Reload Files</button>
+    </div>
+  </div>
+
   <div role="tabpanel" id="whats-new" aria-labelledby="tab-whats-new" hidden>
     <div class="page-title">What's New</div>
     <section>
@@ -1248,6 +1656,7 @@
 <script src="changelog.js"></script>
 <script src="demos.js"></script>
 <script src="app-icons.js"></script>
+<script src="flag-areas.js"></script>
 <script>
   const invoke = (cmd, args) => window.__TAURI_INTERNALS__.invoke(cmd, args);
   const $ = (id) => document.getElementById(id);
@@ -1357,8 +1766,8 @@
       }
     });
   }
-  for (const el of document.querySelectorAll(".picker")) picker(el);
-  const fields = ["restore", "system-title-bar", "previews", "split-view", "uniform-split", "sleep", "sleep-after", "limit", "max-hidden", "snapshots", "game-mode", "figma-notifications", "whats-new-after-updates", "discord", "discord-file", "discord-hide-files", "discord-tool", "discord-invites", "discord-join-requests", "rail-plugins", "rail-widgets", "actions-plugins-tab", "layer-previews", "frame-colors", "frame-palette", "frame-tint", "adjustments-clipboard", "adjustments-bar", "three-d", "hide-free-ai-actions", "local-remove-background", "use-background-model", "local-vectorize", "local-select-object", "local-heal", "local-upscale", "image-bar-icons", "copy-as-code", "lasso-fill", "effects-library", "classic-home", "new-home", "new-home-start", "new-home-tab-search", "ligma-mcp", "experimental-features", "renderer", "overlay-sync", "renderer-stats"];
+  for (const el of document.querySelectorAll(".picker[data-options]")) picker(el);
+  const fields = ["restore", "system-title-bar", "previews", "split-view", "uniform-split", "sleep", "sleep-after", "limit", "max-hidden", "snapshots", "game-mode", "figma-notifications", "whats-new-after-updates", "discord", "discord-file", "discord-hide-files", "discord-tool", "discord-invites", "discord-join-requests", "rail-plugins", "rail-widgets", "actions-plugins-tab", "layer-previews", "frame-colors", "frame-palette", "frame-tint", "adjustments-clipboard", "adjustments-bar", "color-adjustments", "three-d", "hide-free-ai-actions", "local-remove-background", "use-background-model", "local-vectorize", "local-select-object", "local-heal", "local-upscale", "image-bar-icons", "copy-as-code", "lasso-fill", "effects-library", "classic-home", "new-home", "new-home-start", "new-home-tab-search", "ligma-mcp", "experimental-features", "renderer", "overlay-sync", "renderer-stats"];
   // Where you are in the file, per product: switch and setting
   const whereFields = {
     "discord-page": "discordShowPage",
@@ -1402,15 +1811,17 @@
   $("close").addEventListener("click", close);
   addEventListener("keydown", (e) => {
     // Ctrl+F (⌘F) searches, and so does typing with nothing focused
+    // On Figma Flags, both filter the flags instead
+    const field = current === flagsTab && !searching && !flagFilter.disabled ? flagFilter : search;
     if ((macos ? e.metaKey : e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "f") {
       e.preventDefault();
-      search.focus();
-      search.select();
+      field.focus();
+      field.select();
       return;
     }
     const idle = document.activeElement === document.body || tabs.includes(document.activeElement);
     if (idle && e.key.length === 1 && e.key !== " " && !e.ctrlKey && !e.metaKey && !e.altKey) {
-      search.focus();
+      field.focus();
       return;
     }
     if (e.key !== "Escape") return;
@@ -1439,6 +1850,8 @@
     if (focus) tab.focus();
     document.querySelector("main").scrollTop = 0;
     localStorage.setItem("settingsPage", tab.id);
+    // Once the page's script has run
+    if (tab.id === "tab-flags") setTimeout(loadFlags);
   };
   // Picking a page during a search opens it at its first result
   const openPage = (tab, focus = false) => {
@@ -1665,6 +2078,7 @@
     return 0.2126 * r + 0.7152 * g + 0.0722 * b;
   };
   window.applyTheme = (theme) => {
+    ligmaFont(theme?.font);
     if (!theme?.bg) return;
     const root = document.documentElement;
     for (const [cssVar, key] of Object.entries(THEME_VARS)) {
@@ -1738,6 +2152,211 @@
     if (html) created.innerHTML = html;
     return created;
   };
+
+  // The interface font (src-tauri/src/interface_font.rs): a menu with a
+  // search, Inter first, then the fonts installed and Google Fonts', most
+  // popular first. Each name shows in its font once scrolled to; a Google
+  // font's comes from Google with only the letters of its name
+  const fontButton = $("interface-font");
+  const FONT_FALLBACK = '-apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", sans-serif';
+  const FONT_CHECK = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m4.5 8.5 2.5 2.5 4.5-5.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const SEARCH_ICON = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"><circle cx="7" cy="7" r="4"/><path d="m10 10 3 3"/></svg>';
+  const quoteFamily = (family) => `"${family.replace(/[\\"]/g, "\\$&")}"`;
+  function showFont() {
+    fontButton.querySelector(".picker-label").textContent = settings.interfaceFont || "Inter";
+  }
+  // `{ installed, google }`, once asked for
+  let fonts = null;
+  // Google fonts' previews, each under a name of its own so the font in use
+  // keeps all its letters
+  const previewStyle = document.head.appendChild(document.createElement("style"));
+  const previewNames = new Map();
+  const preview = (el, entry) => {
+    if (!entry.family) {
+      el.style.fontFamily = `"Inter", ${FONT_FALLBACK}`;
+      return;
+    }
+    if (entry.source === "installed") {
+      el.style.fontFamily = `${quoteFamily(entry.family)}, ${FONT_FALLBACK}`;
+      return;
+    }
+    let name = previewNames.get(entry.family);
+    if (!name) {
+      name = `ligma-preview-${previewNames.size}`;
+      previewNames.set(entry.family, name);
+      fetch(`https://fonts.googleapis.com/css2?family=${entry.query}&text=${encodeURIComponent(entry.family)}&display=swap`)
+        .then((response) => (response.ok ? response.text() : ""))
+        .then((css) => previewStyle.append(css.replace(/font-family:\s*'[^']*'/g, `font-family: "${name}"`)))
+        .catch(() => {});
+    }
+    el.style.fontFamily = `"${name}", ${FONT_FALLBACK}`;
+  };
+
+  let fontMenu = null;
+  let closeFontMenu = () => {};
+  let openingFontMenu = false;
+  async function openFontMenu() {
+    if (openingFontMenu) return;
+    openingFontMenu = true;
+    // Asked again next time if it failed
+    fonts ??= await invoke("get_interface_fonts").catch(() => null);
+    openingFontMenu = false;
+    if (fontMenu) return;
+    const offered = fonts ?? { installed: [], google: [] };
+    const installed = new Set(offered.installed);
+    const sections = [
+      [null, [{ family: "", source: "installed", label: "Inter", note: "Default" }]],
+      ["Installed", offered.installed.map((family) => ({ family, source: "installed" }))],
+      // A family installed is listed once, unless it's the Google font in use
+      ["Google Fonts", offered.google.filter((font) => !installed.has(font.family) || (settings.interfaceFontSource === "google" && settings.interfaceFont === font.family)).map((font) => ({ ...font, source: "google" }))],
+    ];
+    const menu = (fontMenu = node("div", { className: "menu font-menu" }));
+    menu.setAttribute("role", "dialog");
+    menu.setAttribute("aria-label", "Font");
+    const search = node("label", { className: "search" }, `${SEARCH_ICON}<input type="search" placeholder="Search fonts" aria-label="Search fonts" autocomplete="off" spellcheck="false">`);
+    const input = search.querySelector("input");
+    input.setAttribute("role", "combobox");
+    input.setAttribute("aria-expanded", "true");
+    input.setAttribute("aria-controls", "font-list");
+    input.setAttribute("aria-autocomplete", "list");
+    const list = node("div", { className: "font-list", id: "font-list" });
+    list.setAttribute("role", "listbox");
+    list.setAttribute("aria-label", "Fonts");
+    const empty = node("div", { className: "font-empty", textContent: "No fonts match", hidden: true });
+    const options = [];
+    const groups = [];
+    const observer = new IntersectionObserver((seen) => {
+      for (const { target, isIntersecting } of seen) {
+        if (!isIntersecting) continue;
+        observer.unobserve(target);
+        preview(target.querySelector(".font-name"), options[target.dataset.index].entry);
+      }
+    }, { root: list, rootMargin: "160px 0px" });
+    for (const [title, entries] of sections) {
+      if (!entries.length) continue;
+      const group = title && { el: node("div", { className: "font-group", textContent: title }), options: [] };
+      if (group) {
+        group.el.setAttribute("role", "presentation");
+        groups.push(group);
+        list.append(group.el);
+      }
+      for (const entry of entries) {
+        const picked = entry.family === settings.interfaceFont && (!entry.family || entry.source === settings.interfaceFontSource);
+        const el = node("div", { id: `font-${options.length}` }, `<span class="tick">${picked ? FONT_CHECK : ""}</span><span class="font-name"></span>${entry.note ? `<span class="note">${entry.note}</span>` : ""}`);
+        el.dataset.index = options.length;
+        el.setAttribute("role", "option");
+        el.setAttribute("aria-selected", picked);
+        const label = entry.label ?? entry.family;
+        el.querySelector(".font-name").textContent = label;
+        const option = { el, entry, text: `${label} ${entry.note ?? ""}`.toLowerCase(), picked };
+        options.push(option);
+        group?.options.push(option);
+        list.append(el);
+        observer.observe(el);
+      }
+    }
+    list.append(empty);
+    menu.append(search, list);
+    document.body.append(menu);
+    fontButton.setAttribute("aria-expanded", "true");
+
+    let active = -1;
+    const highlight = (i, scroll = false) => {
+      options[active]?.el.classList.remove("on");
+      active = i;
+      const el = options[i]?.el;
+      if (!el) return input.removeAttribute("aria-activedescendant");
+      el.classList.add("on");
+      input.setAttribute("aria-activedescendant", el.id);
+      if (scroll) el.scrollIntoView({ block: "nearest" });
+    };
+    const shown = () => options.flatMap((option, i) => (option.el.hidden ? [] : [i]));
+    const filter = () => {
+      const query = input.value.trim().toLowerCase();
+      for (const option of options) option.el.hidden = !!query && !option.text.includes(query);
+      for (const group of groups) group.el.hidden = group.options.every((option) => option.el.hidden);
+      const visible = shown();
+      empty.hidden = visible.length > 0;
+      list.scrollTop = 0;
+      highlight(visible.includes(active) && !query ? active : visible[0] ?? -1);
+    };
+    const choose = (entry) => {
+      closeFontMenu();
+      if (entry.family === settings.interfaceFont && (!entry.family || entry.source === settings.interfaceFontSource)) return;
+      save(undefined, { interfaceFont: entry.family, interfaceFontSource: entry.source }, fontButton);
+    };
+
+    // Beside the button, below it if there's room, with the list as tall
+    // as the window allows
+    const box = fontButton.getBoundingClientRect();
+    const below = innerHeight - box.bottom - 12;
+    const above = box.top - 12;
+    list.style.maxHeight = `${Math.max(120, Math.min(320, Math.max(below, above) - search.offsetHeight - 22))}px`;
+    menu.style.left = `${Math.min(Math.max(8, box.right - menu.offsetWidth), innerWidth - menu.offsetWidth - 8)}px`;
+    menu.style.top = `${below >= menu.offsetHeight || below >= above ? box.bottom + 4 : box.top - 4 - menu.offsetHeight}px`;
+    // On the font in use
+    const current = Math.max(0, options.findIndex((option) => option.picked));
+    highlight(current);
+    list.scrollTop = options[current].el.offsetTop - (list.clientHeight - options[current].el.offsetHeight) / 2;
+
+    input.addEventListener("input", filter);
+    input.addEventListener("keydown", (e) => {
+      // Keys the menu takes go no further: Esc would close the window too
+      if (e.key !== "Tab") e.stopPropagation();
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        const visible = shown();
+        if (!visible.length) return;
+        const at = visible.indexOf(active);
+        const step = e.key === "ArrowDown" ? 1 : -1;
+        highlight(visible[at < 0 ? 0 : (at + step + visible.length) % visible.length], true);
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        if (options[active]) choose(options[active].entry);
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        if (input.value) {
+          input.value = "";
+          filter();
+        } else closeFontMenu();
+      } else if (e.key === "Tab") closeFontMenu(false);
+    });
+    list.addEventListener("pointermove", (e) => {
+      const el = e.target.closest('[role="option"]');
+      if (el && Number(el.dataset.index) !== active) highlight(Number(el.dataset.index));
+    });
+    list.addEventListener("click", (e) => {
+      const el = e.target.closest('[role="option"]');
+      if (el) choose(options[el.dataset.index].entry);
+    });
+    const outside = (e) => !menu.contains(e.target) && !fontButton.contains(e.target) && closeFontMenu(false);
+    // The page scrolling or the window resizing, not the list scrolling
+    const quiet = (e) => !(e.target instanceof Node && menu.contains(e.target)) && closeFontMenu(false);
+    // Focus stays in the search, which takes the keys
+    menu.addEventListener("mousedown", (e) => e.target !== input && e.preventDefault());
+    closeFontMenu = (focus = true) => {
+      if (fontMenu !== menu) return;
+      fontMenu = null;
+      observer.disconnect();
+      menu.remove();
+      fontButton.setAttribute("aria-expanded", "false");
+      removeEventListener("pointerdown", outside, true);
+      removeEventListener("scroll", quiet, true);
+      removeEventListener("resize", quiet);
+      if (focus) fontButton.focus();
+    };
+    addEventListener("pointerdown", outside, true);
+    addEventListener("scroll", quiet, true);
+    addEventListener("resize", quiet);
+    input.focus();
+  }
+  fontButton.addEventListener("click", () => (fontMenu ? closeFontMenu() : openFontMenu()));
+  fontButton.addEventListener("keydown", (e) => {
+    if ((e.key === "ArrowDown" || e.key === "ArrowUp") && !fontMenu) {
+      e.preventDefault();
+      openFontMenu();
+    }
+  });
 
   // App icons (dist/app-icons.js, src-tauri/src/app_icon.rs). Windows
   // icons fill their square, so they're shown and set without the macOS
@@ -1866,6 +2485,7 @@
 
   function show() {
     showAppearance();
+    showFont();
     showAppIcon();
     const sleeping = settings.sleepTabsAfterMinutes > 0;
     const limited = settings.maxHiddenTabsLoaded != null;
@@ -1905,6 +2525,7 @@
     $("frame-tint").checked = settings.frameTint;
     $("adjustments-clipboard").checked = settings.adjustmentsClipboard;
     $("adjustments-bar").checked = settings.adjustmentsBar;
+    $("color-adjustments").checked = settings.colorAdjustments;
     $("three-d").checked = settings.threeD;
     $("hide-free-ai-actions").checked = settings.hideFreeAiActions;
     $("local-remove-background").checked = settings.localRemoveBackground;
@@ -1960,7 +2581,9 @@
       for (const input of $(id).querySelectorAll("input, .picker")) input.disabled = !enabled;
     }
     lockMcpClients();
+    showFlags();
     refreshSearch();
+    window.showKeyboard?.();
   }
 
   function whole(input, min, fallback) {
@@ -2019,6 +2642,7 @@
       frameTint: $("frame-tint").checked,
       adjustmentsClipboard: $("adjustments-clipboard").checked,
       adjustmentsBar: $("adjustments-bar").checked,
+      colorAdjustments: $("color-adjustments").checked,
       threeD: $("three-d").checked,
       hideFreeAiActions: $("hide-free-ai-actions").checked,
       localRemoveBackground: $("local-remove-background").checked,
@@ -2394,6 +3018,467 @@
     invoke("get_mcp_config", { kind }).then((text) => { $(id).textContent = text ?? ""; });
   }
 
+
+  // Figma's flags (src-tauri/src/figma_flags.rs), set as in Chrome's flags
+  // page: Default, Figma's own value read from a loaded file, or On or Off
+  // in its place (`figmaFlags`), which files take when they next load. The
+  // list is grouped by area, guessed from each name (dist/flag-areas.js)
+  const flagsTab = $("tab-flags");
+  const flagList = $("flag-list");
+  const flagFilter = $("flag-filter");
+  const areaButton = $("flag-area");
+  const count = new Intl.NumberFormat();
+  const AREA_NAMES = Object.fromEntries(window.LIGMA_FLAG_AREAS.map(({ id, name }) => [id, name]));
+  // { flags, signedIn, readAt }, or null until a file has loaded once
+  let catalog = null;
+  // Each flag's { title, description, area, confidence, basis }, from the
+  // figma-flags repository, which writes them from Figma's own code and
+  // keeps them up to date. Kept here for a day, and used as kept offline
+  const FLAG_INFO_URL = "https://raw.githubusercontent.com/trelakor/figma-flags/main/flags.json";
+  const FLAG_INFO_KEY = "ligma-flag-info";
+  const FLAG_INFO_AGE = 24 * 60 * 60 * 1000;
+  let flagInfo = {};
+  let flagInfoAt = 0;
+  try {
+    const kept = JSON.parse(localStorage.getItem(FLAG_INFO_KEY));
+    if (kept?.flags) ({ flags: flagInfo, at: flagInfoAt } = kept);
+  } catch {}
+  let flagInfoLoading = false;
+  async function loadFlagInfo() {
+    if (flagInfoLoading || Date.now() - flagInfoAt < FLAG_INFO_AGE) return;
+    flagInfoLoading = true;
+    try {
+      const response = await fetch(FLAG_INFO_URL, { cache: "no-cache" });
+      if (!response.ok) throw new Error(`${response.status}`);
+      const { flags } = await response.json();
+      const next = {};
+      for (const [name, flag] of Object.entries(flags ?? {})) {
+        if (typeof flag?.title !== "string" || typeof flag.description !== "string") continue;
+        next[name] = { title: flag.title, description: flag.description, area: flag.area, confidence: flag.confidence, basis: flag.basis };
+      }
+      flagInfo = next;
+      flagInfoAt = Date.now();
+      try {
+        localStorage.setItem(FLAG_INFO_KEY, JSON.stringify({ flags: flagInfo, at: flagInfoAt }));
+      } catch {}
+      // Built again with titles and areas, after an open menu closes, so
+      // the button it returns focus to is still there
+      flagNames = "";
+      if (menu) rebuildAfterMenu = true;
+      else showFlags();
+    } catch (error) {
+      console.warn("Couldn't read the flags' descriptions:", error);
+    }
+    flagInfoLoading = false;
+  }
+  // Its area from figma-flags, else guessed from its name
+  const flagAreaOf = (name) => (window.LIGMA_FLAG_AREAS.some(({ id }) => id === flagInfo[name]?.area) ? flagInfo[name].area : window.ligmaFlagArea(name));
+  let flagsRead = false;
+  let flagsLoading = false;
+  let flagView = "all";
+  let flagArea = "all";
+  // Changed since files were last asked to reload. Open files say so too,
+  // when the list is read
+  let flagsWaiting = false;
+  // The last flag change's save, which files are asked to reload after
+  let flagSave = Promise.resolve();
+  let flagEdits = 0;
+  // A save that fails is reported under the page's description
+  const flagSaving = (changes) => {
+    flagEdits++;
+    flagsWaiting = true;
+    flagSave = save(undefined, { figmaFlags: changes }, $("figma-flags").querySelector(".label"));
+  };
+  // Each flag's row, and each area's group, with how many flags it has
+  const flagRows = new Map();
+  const flagGroups = new Map();
+  let flagNames = "";
+  const flagChanges = () => settings?.figmaFlags ?? {};
+  // Figma's own value, or null for a flag it no longer sends
+  const figmaValue = (name) => catalog?.flags[name] ?? null;
+  const flagChoice = (name) => (name in flagChanges() ? (flagChanges()[name] ? "on" : "off") : "default");
+  const flagOn = (name) => flagChanges()[name] ?? figmaValue(name) ?? false;
+  const choiceText = (name, choice) => {
+    if (choice === "on") return "On";
+    if (choice === "off") return "Off";
+    const figma = figmaValue(name);
+    return figma == null ? "Default" : `Default (${figma ? "On" : "Off"})`;
+  };
+
+  // One menu at a time, for the area and each flag's value, drawn like
+  // the other dropdowns (`picker`), with the current option over its button.
+  // `options` are [value, text, note]
+  let menu = null;
+  let rebuildAfterMenu = false;
+  const MENU_CHECK = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m4.5 8.5 2.5 2.5 4.5-5.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  function closeMenu(focus = true) {
+    if (!menu) return;
+    const { el, button } = menu;
+    menu = null;
+    el.remove();
+    button.setAttribute("aria-expanded", "false");
+    removeEventListener("pointerdown", menuOutside, true);
+    removeEventListener("scroll", menuQuiet, true);
+    removeEventListener("resize", menuQuiet);
+    if (rebuildAfterMenu) {
+      rebuildAfterMenu = false;
+      showFlags();
+    }
+    // The list may have been built again, with a new button for the flag
+    const { name } = button.dataset;
+    const target = button.isConnected || !name ? button : document.querySelector(`button[data-name="${CSS.escape(name)}"]`);
+    if (focus) target?.focus();
+  }
+  const menuQuiet = () => closeMenu(false);
+  const menuOutside = (e) => menu && !menu.el.contains(e.target) && !menu.button.contains(e.target) && closeMenu(false);
+  function openMenu(button, label, options, value, choose) {
+    closeMenu(false);
+    const el = node("div", { className: "menu", tabIndex: -1 });
+    el.setAttribute("role", "listbox");
+    el.setAttribute("aria-label", label);
+    for (const [i, [key, text, note]] of options.entries()) {
+      const option = node("div", { id: `flag-menu-${i}` }, MENU_CHECK);
+      option.setAttribute("role", "option");
+      option.setAttribute("aria-selected", key === value);
+      option.append(node("span", { textContent: text }));
+      if (note != null) option.append(node("span", { className: "note", textContent: note }));
+      el.append(option);
+    }
+    document.body.append(el);
+    menu = { el, button };
+    button.setAttribute("aria-expanded", "true");
+    const items = [...el.children];
+    let active = Math.max(0, options.findIndex(([key]) => key === value));
+    const highlight = (i) => {
+      active = i;
+      items.forEach((item, j) => item.classList.toggle("on", j === i));
+      el.setAttribute("aria-activedescendant", items[i].id);
+    };
+    const pick = (i) => {
+      const changed = options[i][0] !== value;
+      closeMenu();
+      if (changed) choose(options[i][0]);
+    };
+    const box = button.getBoundingClientRect();
+    el.style.minWidth = `${box.width + 44}px`;
+    el.style.left = `${Math.min(Math.max(8, box.left - 28), innerWidth - el.offsetWidth - 8)}px`;
+    el.style.top = `${Math.min(Math.max(8, box.top - 8 - active * 24 + (box.height - 24) / 2), innerHeight - el.offsetHeight - 8)}px`;
+    highlight(active);
+    el.addEventListener("pointermove", (e) => {
+      const item = e.target.closest('[role="option"]');
+      if (item) highlight(items.indexOf(item));
+    });
+    el.addEventListener("click", (e) => {
+      const item = e.target.closest('[role="option"]');
+      if (item) pick(items.indexOf(item));
+    });
+    el.addEventListener("keydown", (e) => {
+      // Keys the menu takes go no further: Esc would close the window too
+      if (e.key !== "Tab") e.stopPropagation();
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        highlight((active + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length);
+      } else if (e.key === "Home" || e.key === "End") {
+        e.preventDefault();
+        highlight(e.key === "Home" ? 0 : items.length - 1);
+      } else if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        pick(active);
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        closeMenu();
+      } else if (e.key === "Tab") closeMenu();
+    });
+    addEventListener("pointerdown", menuOutside, true);
+    addEventListener("scroll", menuQuiet, true);
+    addEventListener("resize", menuQuiet);
+    el.focus();
+  }
+
+  const CHEVRON = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m5.5 7 2.5 2.5L10.5 7" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const rowTemplate = node("div", { className: "flag" }, `<span class="flag-name"></span><button type="button" class="picker flag-value" aria-haspopup="listbox" aria-expanded="false"><span class="picker-label"></span>${CHEVRON}</button>`);
+  // Why a description isn't certain, from what figma-flags wrote it from:
+  // `basis` "name" is a flag that isn't in Figma's web app, "engine" one only
+  // its canvas engine reads. figma-flags' tables say the same
+  function flagUncertainty({ basis, confidence }) {
+    if (basis === "name") return "Guessed from its name: it's read outside Figma's web app, by its servers or other apps";
+    if (confidence === "low" && basis === "engine") return "Guessed from its name: only Figma's canvas engine reads it, which shows nothing more";
+    if (confidence === "low") return "Guessed from its name: Figma's code reads it without showing what it does";
+    if (confidence === "medium") return "Likely: Figma's code points to this without fully showing it";
+    return null;
+  }
+
+  function flagRow(name, area) {
+    const row = rowTemplate.cloneNode(true);
+    const [label, button] = row.children;
+    const info = flagInfo[name];
+    label.textContent = name;
+    label.title = name;
+    if (info) {
+      row.classList.add("described");
+      const text = node("div", { className: "flag-text" });
+      const description = node("span", { className: "flag-description", textContent: info.description });
+      const why = flagUncertainty(info);
+      if (why) description.append(node("span", { className: "flag-guess", textContent: ` · ${why}` }));
+      text.append(node("span", { className: "flag-title", textContent: info.title }), description, label);
+      row.prepend(text);
+    }
+    button.dataset.name = name;
+    const folded = fold([name, info?.title, info?.description].filter(Boolean).join(" "));
+    flagRows.set(name, { row, button, text: button.firstChild, area, folded, label: info?.title ?? name });
+    return row;
+  }
+
+  function setFlag(name, choice) {
+    const next = { ...flagChanges() };
+    if (choice === "default") delete next[name];
+    else next[name] = choice === "on";
+    flagSaving(next);
+  }
+
+  // While Figma's flags are read for the first time
+  const skeleton = () => Array.from({ length: 10 }, (_, i) => node("div", { className: "flag-skeleton" }, `<i style="width: ${[46, 62, 38, 54, 70, 42, 58, 34, 66, 50][i]}%"></i>`));
+
+  const flagEmpty = (title, hint) => {
+    const empty = node("div", { className: "flag-empty" });
+    empty.append(node("div", { className: "title", textContent: title }), node("div", { className: "hint", textContent: hint }));
+    return empty;
+  };
+
+  const when = (ms) => {
+    const date = new Date(ms);
+    const time = date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    if (date.toDateString() === new Date().toDateString()) return `today at ${time}`;
+    return `${date.toLocaleDateString([], { month: "short", day: "numeric" })} at ${time}`;
+  };
+
+  // The list, in areas, built again only when the flags in it change
+  function buildFlags(names) {
+    flagRows.clear();
+    flagGroups.clear();
+    const byArea = new Map(window.LIGMA_FLAG_AREAS.map(({ id }) => [id, []]));
+    for (const name of names) byArea.get(flagAreaOf(name)).push(name);
+    // By title, as they read, and flags without one by name after them
+    const order = (name) => flagInfo[name]?.title ?? `\uffff${name}`;
+    for (const inArea of byArea.values()) inArea.sort((a, b) => order(a).localeCompare(order(b)));
+    const list = document.createDocumentFragment();
+    for (const [id, inArea] of byArea) {
+      if (!inArea.length) continue;
+      const group = node("div", { className: "flag-area" });
+      group.setAttribute("role", "group");
+      group.setAttribute("aria-labelledby", `flag-group-${id}`);
+      const n = node("span", { className: "n" });
+      const head = node("div", { className: "flag-group", id: `flag-group-${id}`, textContent: AREA_NAMES[id] });
+      head.append(n);
+      group.append(head, ...inArea.map((name) => flagRow(name, id)));
+      flagGroups.set(id, { group, n, size: inArea.length });
+      list.append(group);
+    }
+    flagList.replaceChildren(list);
+    if (flagArea !== "all" && !flagGroups.has(flagArea)) flagArea = "all";
+  }
+
+  function showFlags() {
+    if (!settings) return;
+    const changes = flagChanges();
+    if (!catalog) {
+      flagRows.clear();
+      flagGroups.clear();
+      flagNames = "";
+      flagList.replaceChildren(...(flagsRead ? [flagEmpty("Open a file to see Figma's flags", "Ligma reads them from Figma as a file loads, and keeps them for next time")] : skeleton()));
+    } else {
+      // Flags changed here that Figma has stopped sending stay listed, to set back
+      const names = [...new Set([...Object.keys(catalog.flags), ...Object.keys(changes)])].sort();
+      const key = names.join(",");
+      if (key !== flagNames) {
+        flagNames = key;
+        buildFlags(names);
+        filterFlags();
+      }
+    }
+    let total = 0;
+    let on = 0;
+    let changed = 0;
+    let changedAnywhere = 0;
+    for (const [name, { row, button, text, area, label: title }] of flagRows) {
+      const choice = flagChoice(name);
+      const label = choiceText(name, choice);
+      text.textContent = label;
+      button.setAttribute("aria-label", `${title}: ${label}`);
+      row.classList.toggle("changed", choice !== "default");
+      changedAnywhere += choice !== "default";
+      if (flagArea !== "all" && area !== flagArea) continue;
+      total++;
+      on += flagOn(name);
+      changed += choice !== "default";
+    }
+    const counts = { all: total, on, off: total - on, changed };
+    for (const button of document.querySelectorAll(".segmented button")) {
+      button.querySelector(".n").textContent = catalog ? count.format(counts[button.dataset.view]) : "";
+      button.disabled = !catalog;
+    }
+    areaButton.disabled = !catalog;
+    areaButton.querySelector(".picker-label").textContent = flagArea === "all" ? "All areas" : AREA_NAMES[flagArea];
+    flagFilter.disabled = !catalog;
+    flagFilter.placeholder = catalog ? `Filter ${count.format(flagRows.size)} flags` : "Filter flags";
+    $("flags-reset").hidden = changedAnywhere === 0;
+    $("flags-reset").textContent = `Reset All (${count.format(changedAnywhere)})`;
+    $("flag-source").textContent = !catalog
+      ? ""
+      : catalog.signedIn
+        ? `Your account's flags, read from Figma ${when(catalog.readAt)}`
+        : `Read while signed out, so these are the values everyone gets. Sign in and open a file to see your account's.`;
+    $("flag-apply").hidden = !flagsWaiting;
+    $("flag-apply-text").textContent = "Open files take your changes when they reload";
+  }
+
+  // The area, view and filter, over every row. Changing a flag leaves it
+  // where it is until one of them changes, so it doesn't vanish from On or Off
+  function filterFlags() {
+    const terms = fold(flagFilter.value).split(/\s+/).filter(Boolean);
+    $("flag-filter-clear").hidden = !flagFilter.value;
+    if (!catalog) return;
+    const shownIn = new Map();
+    for (const [name, { row, area, folded }] of flagRows) {
+      const inView =
+        flagView === "all" ||
+        (flagView === "on" && flagOn(name)) ||
+        (flagView === "off" && !flagOn(name)) ||
+        (flagView === "changed" && flagChoice(name) !== "default");
+      row.hidden = (flagArea !== "all" && area !== flagArea) || !inView || !terms.every((term) => folded.includes(term));
+      if (!row.hidden) shownIn.set(area, (shownIn.get(area) ?? 0) + 1);
+    }
+    let shown = 0;
+    for (const [id, { group, n, size }] of flagGroups) {
+      const visible = shownIn.get(id) ?? 0;
+      group.hidden = visible === 0;
+      n.textContent = visible === size ? count.format(size) : `${count.format(visible)} of ${count.format(size)}`;
+      shown += visible;
+    }
+    flagList.querySelector(".flag-empty")?.remove();
+    if (shown) return;
+    const typed = flagFilter.value.trim();
+    const where = flagArea === "all" ? "" : ` in ${AREA_NAMES[flagArea]}`;
+    flagList.append(
+      typed
+        ? flagEmpty(`No flags${where} match “${typed}”`, flagArea === "all" && flagView === "all" ? "Flags are found by their title, description or name, like ai_assistant_nux" : "Try All areas, or another word")
+        : flagView === "changed"
+          ? flagEmpty(`No flags changed${where}`, "Set a flag to On or Off and it shows here")
+          : flagEmpty(`No flags ${flagView}${where}`, "Try All, or another area"),
+    );
+  }
+
+  // Back to the top of the list, if it's scrolled under the bar
+  const toListTop = () => {
+    const main = document.querySelector("main");
+    const under = flagList.getBoundingClientRect().top - main.getBoundingClientRect().top - document.querySelector(".flag-bar").offsetHeight;
+    if (under < 0) main.scrollTop += under;
+  };
+  // Areas' names stick right under the bar, however tall it is
+  new ResizeObserver(([entry]) => {
+    $("flags-panel").style.setProperty("--flag-bar-height", `${entry.target.offsetHeight}px`);
+  }).observe(document.querySelector(".flag-bar"));
+
+  async function loadFlags() {
+    loadFlagInfo();
+    if (flagsLoading) return;
+    flagsLoading = true;
+    let valuesChanged = false;
+    try {
+      const edits = flagEdits;
+      // So open files have a change made just before when they're asked
+      await flagSave;
+      const read = await invoke("get_figma_flags");
+      if (read) {
+        const { waiting, ...next } = read;
+        valuesChanged = !!catalog && JSON.stringify(catalog.flags) !== JSON.stringify(next.flags);
+        catalog = next;
+        if (edits === flagEdits) flagsWaiting = waiting;
+      }
+    } catch (error) {
+      console.warn("Couldn't read Figma's flags:", error);
+    }
+    flagsLoading = false;
+    flagsRead = true;
+    showFlags();
+    // Rows go to the view their new values belong in
+    if (valuesChanged) filterFlags();
+  }
+
+  flagList.addEventListener("click", (e) => {
+    const button = e.target.closest(".flag-value");
+    if (!button) return;
+    if (menu?.button === button) return closeMenu();
+    const name = button.dataset.name;
+    const options = ["default", "on", "off"].map((choice) => [choice, choiceText(name, choice)]);
+    openMenu(button, name, options, flagChoice(name), (choice) => setFlag(name, choice));
+  });
+  flagList.addEventListener("keydown", (e) => {
+    if ((e.key === "ArrowDown" || e.key === "ArrowUp") && e.target.matches(".flag-value") && !menu) {
+      e.preventDefault();
+      e.target.click();
+    }
+  });
+  const openAreas = () => {
+    const sizes = [...flagGroups].map(([id, { size }]) => [id, AREA_NAMES[id], count.format(size)]);
+    openMenu(areaButton, "Area", [["all", "All areas", count.format(flagRows.size)], ...sizes], flagArea, (id) => {
+      flagArea = id;
+      showFlags();
+      filterFlags();
+      toListTop();
+    });
+  };
+  areaButton.addEventListener("click", () => (menu?.button === areaButton ? closeMenu() : openAreas()));
+  areaButton.addEventListener("keydown", (e) => {
+    if ((e.key === "ArrowDown" || e.key === "ArrowUp") && !menu) {
+      e.preventDefault();
+      openAreas();
+    }
+  });
+  flagFilter.addEventListener("input", () => {
+    filterFlags();
+    toListTop();
+  });
+  flagFilter.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && flagFilter.value) {
+      // Clears the filter rather than closing the window
+      e.preventDefault();
+      e.stopPropagation();
+      flagFilter.value = "";
+      filterFlags();
+    } else if (e.key === "Enter" || e.key === "ArrowDown") {
+      const first = [...flagRows.values()].find(({ row }) => !row.hidden);
+      if (!first) return;
+      e.preventDefault();
+      first.button.focus();
+    }
+  });
+  $("flag-filter-clear").addEventListener("click", () => {
+    flagFilter.value = "";
+    filterFlags();
+    flagFilter.focus();
+  });
+  for (const button of document.querySelectorAll(".segmented button")) {
+    button.addEventListener("click", () => {
+      flagView = button.dataset.view;
+      for (const other of document.querySelectorAll(".segmented button")) other.setAttribute("aria-pressed", other === button);
+      filterFlags();
+      toListTop();
+    });
+  }
+  $("flags-reset").addEventListener("click", () => {
+    flagSaving({});
+    filterFlags();
+  });
+  $("flags-reload").addEventListener("click", async () => {
+    flagsWaiting = false;
+    $("flag-apply").hidden = true;
+    await flagSave;
+    invoke("reload_figma_flags");
+  });
+  // A file opened meanwhile may have newer flags
+  addEventListener("focus", () => current === flagsTab && loadFlags());
+
   invoke("get_theme").then(window.applyTheme);
   invoke("get_settings").then((loaded) => {
     settings = applied = loaded;
@@ -2406,5 +3491,6 @@
     show();
   };
 </script>
+<script src="keyboard.js"></script>
 </body>
 </html>

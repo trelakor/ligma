@@ -524,17 +524,21 @@ impl TabState {
 /// Applies changed settings. Tabs now past a shorter timeout or a lower
 /// limit go to sleep right away
 pub fn apply_settings(app: &AppHandle, settings: &crate::settings::Settings) {
-    let rescaled = {
+    let (rescaled, previews) = {
         let mut state = app.state::<Tabs>().inner().0.lock().unwrap();
-        let scale = state.scale;
+        let (scale, previews) = (state.scale, state.previews);
         state.configure(settings);
-        state.scale != scale
+        (state.scale != scale, state.previews != previews)
     };
     if rescaled {
         apply_scale(app);
     }
     if !settings.tab_previews {
         crate::preview::hide(app);
+    }
+    // Previewed tabs drop their tooltips
+    if previews {
+        push_state(app);
     }
     if !settings.split_view {
         let windows: Vec<String> = app.state::<Tabs>().inner().0.lock().unwrap().splits.keys().cloned().collect();
@@ -965,6 +969,8 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
             }
         })
         .initialization_script(BEFOREUNLOAD_JS)
+        .initialization_script(crate::file_load::PAGE_JS)
+        .initialization_script(crate::figma_flags::page_js())
         .initialization_script(crate::auth::PAGE_JS)
         .initialization_script(NEW_WINDOW_JS)
         .initialization_script(MAIN_MENU_JS)
@@ -978,7 +984,9 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
         .initialization_script(crate::home::page_js())
         .initialization_script(crate::new_home::SETTINGS_JS)
         .initialization_script(crate::toolbar::page_js())
+        .initialization_script(crate::keyboard::page_js())
         .initialization_script(crate::adjustments::page_js())
+        .initialization_script(crate::color_adjustments::page_js())
         .initialization_script(crate::ai_actions::page_js())
         .initialization_script(crate::three_d::page_js())
         .initialization_script(crate::copy_code::page_js())
@@ -1095,6 +1103,10 @@ fn on_navigation(app: &AppHandle, id: u32, url: &Url) -> bool {
         crate::plugins::on_signal(app, id, url);
         return false;
     }
+    if url.host_str() == Some(crate::keyboard::SIGNAL_HOST) {
+        crate::keyboard::on_signal(app, url);
+        return false;
+    }
     if url.host_str() == Some(crate::toolbar::SIGNAL_HOST) {
         crate::toolbar::on_signal(app, id, url);
         return false;
@@ -1172,6 +1184,8 @@ fn figma_link_later(app: &AppHandle, url: Url) {
 fn on_new_window(app: &AppHandle, id: u32, url: Url) {
     if url.host_str() == Some(crate::plugins::SIGNAL_HOST) {
         crate::plugins::on_signal(app, id, &url);
+    } else if url.host_str() == Some(crate::keyboard::SIGNAL_HOST) {
+        crate::keyboard::on_signal(app, &url);
     } else if url.host_str() == Some(crate::toolbar::SIGNAL_HOST) {
         crate::toolbar::on_signal(app, id, &url);
     } else if url.host_str() == Some(crate::adjustments::SIGNAL_HOST) {
@@ -1347,16 +1361,32 @@ pub fn select(app: &AppHandle, id: u32) -> tauri::Result<()> {
         if resume {
             crate::electron::resume(&webview);
         }
-        crate::effects::on_shown(&webview, id);
+        // WebKit throws at any script for a frozen page, so one being resumed
+        // gets the effects' update once it runs again
+        if !(cfg!(target_os = "macos") && resume) {
+            crate::effects::on_shown(&webview, id);
+            crate::figma_flags::on_shown(&webview);
+            if resume {
+                crate::keyboard::on_resumed(&webview);
+            }
+        }
         #[cfg(target_os = "macos")]
         if resume {
             let app = app.clone();
             crate::wkwebview::resume(&webview, move || {
                 with_tab(&app, id, |tab| tab.suspended = false);
-                // Settings changed while it was suspended weren't sent to it
-                if let Some(webview) = app.get_webview(&label(id)) {
-                    crate::three_d::sync(&webview);
-                }
+                // Settings changed while it was suspended weren't sent to it.
+                // On the next turn of the event loop, not inside WebKit's
+                // callback, where it throws at work done in it
+                let main = app.clone();
+                let _ = main.run_on_main_thread(move || {
+                    if let Some(webview) = app.get_webview(&label(id)) {
+                        crate::effects::on_shown(&webview, id);
+                        crate::three_d::sync(&webview);
+                        crate::figma_flags::on_shown(&webview);
+                        crate::keyboard::on_resumed(&webview);
+                    }
+                });
             });
         }
     }
@@ -2488,25 +2518,28 @@ pub fn cycle(app: &AppHandle, offset: isize) -> tauri::Result<()> {
     select(app, id)
 }
 
-/// Runs tab shortcut `action` ("new", "close", "next" or "previous"), off
-/// the main thread, as opening or waking a tab creates a webview (see
-/// `electron::add_tab_shortcuts`)
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn run_shortcut(app: &AppHandle, action: &str) {
-    let action: fn(&AppHandle) -> tauri::Result<()> = match action {
-        "new" => new_tab,
-        "close" => |app| match crate::settings::close_if_focused(app) {
-            true => Ok(()),
-            false => close_active(app),
-        },
-        "next" => |app| cycle(app, 1),
-        "previous" => |app| cycle(app, -1),
-        _ => return,
+/// The focused window's active tab
+pub fn active_tab(app: &AppHandle) -> u32 {
+    app.state::<Tabs>().inner().0.lock().unwrap().active()
+}
+
+/// Selects the focused window's tab at `index`, if there's one there, or
+/// with `usize::MAX` its last
+pub fn select_nth(app: &AppHandle, index: usize) -> tauri::Result<()> {
+    let id = {
+        let state = app.state::<Tabs>().inner().0.lock().unwrap();
+        let tabs: Vec<u32> = state.tabs_in(&state.focused).map(|tab| tab.id).collect();
+        let found = if index == usize::MAX { tabs.last() } else { tabs.get(index) };
+        match found {
+            Some(&id) => id,
+            None => return Ok(()),
+        }
     };
-    let app = app.clone();
-    std::thread::spawn(move || {
-        let _ = action(&app);
-    });
+    select(app, id)
+}
+
+pub fn is_pinned(app: &AppHandle, id: u32) -> bool {
+    with_tab(app, id, |tab| tab.pinned).unwrap_or(false)
 }
 
 /// Opens a new tab: Ligma's home page while it's on, else Figma's file
@@ -2924,26 +2957,45 @@ pub fn sync_theme(app: &AppHandle) {
             if state.active() != active || state.theme.as_ref() == Some(&theme) {
                 return;
             }
-            state.theme = Some(theme.clone());
+            state.theme = Some(theme);
         }
-        push_state(&app);
-        repaint_page_backgrounds(&app);
-        #[cfg(target_os = "linux")]
-        for (label, window) in app.windows() {
-            if is_tab_window(&label) {
-                let _ = window.set_background_color(Some(window_background(&app)));
-            }
-        }
-        crate::settings::apply_theme(&app, &theme);
-        crate::prompt::apply_theme(&app, &theme);
-        #[cfg(windows)]
-        crate::frame::match_theme_all(&app);
+        push_theme(&app);
     });
 }
 
-/// The active tab's Figma theme colors (see `THEME_JS`), once known
+/// Passes the theme to Ligma's own windows, after it changed
+pub fn push_theme(app: &AppHandle) {
+    push_state(app);
+    repaint_page_backgrounds(app);
+    #[cfg(target_os = "linux")]
+    for (label, window) in app.windows() {
+        if is_tab_window(&label) {
+            let _ = window.set_background_color(Some(window_background(app)));
+        }
+    }
+    // Before a tab has reported its colors and with Inter back, there's no
+    // theme, but they still need the font's null
+    let theme = theme(app).unwrap_or_else(|| serde_json::json!({ "font": null }));
+    crate::settings::apply_theme(app, &theme);
+    crate::prompt::apply_theme(app, &theme);
+    #[cfg(windows)]
+    crate::frame::match_theme_all(app);
+}
+
+/// The active tab's Figma theme colors (see `THEME_JS`), once known, and
+/// the interface font (`font`, see interface_font.rs), for Ligma's own
+/// pages. Only the font before a tab has reported its colors
 pub fn theme(app: &AppHandle) -> Option<serde_json::Value> {
-    app.state::<Tabs>().inner().0.lock().unwrap().theme.clone()
+    let theme = app.state::<Tabs>().inner().0.lock().unwrap().theme.clone();
+    let font = serde_json::to_value(crate::appearance::font(app)).unwrap_or_default();
+    match theme {
+        Some(serde_json::Value::Object(mut theme)) => {
+            theme.insert("font".into(), font);
+            Some(theme.into())
+        }
+        _ if !font.is_null() => Some(serde_json::json!({ "font": font })),
+        theme => theme,
+    }
 }
 
 /// What a tab of `kind` shows until its page draws, and between pages,
@@ -3252,9 +3304,12 @@ fn push_state(app: &AppHandle) {
         system_title_bar: bool,
         /// `XDG_CURRENT_DESKTOP`, whose look the window controls take (Linux)
         desktop: Option<String>,
+        /// `tabPreviews` is on
+        previews: bool,
     }
 
     let update = crate::updater::ready_version(app);
+    let theme = theme(app);
     // Not `get_webview_window`: that returns None once the window holds
     // more than one webview
     for window in tab_windows(app) {
@@ -3269,12 +3324,13 @@ fn push_state(app: &AppHandle) {
                 tabs: &tabs,
                 active: state.active_in(window.label()),
                 fullscreen,
-                theme: &state.theme,
+                theme: &theme,
                 platform: std::env::consts::OS,
                 split: state.splits.get(window.label()).copied(),
                 update: update.clone(),
                 system_title_bar: state.system_title_bar.contains(window.label()),
                 desktop: std::env::var("XDG_CURRENT_DESKTOP").ok(),
+                previews: state.previews,
             })
             .unwrap()
         };

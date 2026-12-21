@@ -6,7 +6,7 @@ A lightweight desktop app for [Figma](https://www.figma.com), with far more to w
 
 <a href="../../releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/download-macos-dark.png"><img src="assets/readme/download-macos-light.png" width="236" height="48" alt="Download for macOS"></picture></a>&nbsp;&nbsp;<a href="../../releases/latest"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/readme/download-windows-dark.png"><img src="assets/readme/download-windows-light.png" width="252" height="48" alt="Download for Windows"></picture></a>
 
-Also on Linux: [AppImage, .deb and .rpm](../../releases/latest)
+Also on Linux: [AppImage, .deb, .rpm and .pkg.tar.zst](../../releases/latest)
 
 [Website](https://www.useligma.com/) · [Features](docs/FEATURES.md) · [Changelog](CHANGELOG.md) · [Discussions](../../discussions)
 
@@ -64,6 +64,7 @@ Ligma asks before downloading a model the first time one is needed.
 - **Google sign-in** that works like the desktop app's, alongside it or without it
 - **Desktop notifications** for comments, mentions and the rest of Figma's bell, which open the file when clicked
 - **Discord Rich Presence** showing your file, page and tool, with optional invites to files
+- **Figma flags** you switch yourself: every feature flag Figma sends your account, the ones it's testing on some people too, with what each one does
 - **Local fonts** through Figma's font helper
 - **Automatic updates** in the background, without signing you out
 
@@ -81,12 +82,19 @@ xattr -dr com.apple.quarantine /Applications/Ligma.app
 
 **Windows:** run the `-setup.exe` installer. The first time, it walks you through installing and picking a theme, then opens Ligma. Reinstalls go straight through. If SmartScreen warns, choose More info > Run anyway.
 
-**Linux** (x86_64): make the `.AppImage` executable and run it, or install the `.deb` (Debian, Ubuntu) or `.rpm` (Fedora, openSUSE) package:
+**Linux** (x86_64 and ARM64): the install script picks the package for your processor and distro and installs it:
+
+```sh
+curl -fsSL https://www.useligma.com/install.sh | sh
+```
+
+Or make the `.AppImage` executable and run it, or install the `.deb` (Debian, Ubuntu), `.rpm` (Fedora, openSUSE) or `.pkg.tar.zst` (Arch, Manjaro) package. On ARM, the files end in `_aarch64.AppImage`, `_arm64.deb`, `.aarch64.rpm` and `-aarch64.pkg.tar.zst`:
 
 ```sh
 chmod +x Ligma_*_amd64.AppImage && ./Ligma_*_amd64.AppImage
 sudo apt install ./Ligma_*_amd64.deb
 sudo dnf install ./Ligma-*.x86_64.rpm
+sudo pacman -U ./ligma-bin-*-x86_64.pkg.tar.zst
 ```
 
 To report a problem, use **Report…** in Settings (or **Help > Report a Problem…** on macOS). It opens a GitHub issue filled in with your version, system and log.

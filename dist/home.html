@@ -38,7 +38,8 @@
     --danger: #dc3412;
     --ok: #0f8a49;
     --ease: cubic-bezier(0.16, 1, 0.3, 1);
-    --font: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", sans-serif;
+    /* The interface font, from Ligma's settings (`applyTheme`) */
+    --font: var(--ligma-font, "Inter"), -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", sans-serif;
   }
   @media (prefers-color-scheme: dark) {
     :root:not([data-mode="light"]) {
@@ -98,7 +99,7 @@
   body {
     background: var(--bg);
     color: var(--text);
-    font: 450 11px/16px var(--font);
+    font: var(--ligma-regular, 450) 11px/16px var(--font);
     font-feature-settings: "cv11", "calt", "tnum";
     letter-spacing: 0.005em;
     -webkit-font-smoothing: antialiased;
@@ -107,6 +108,8 @@
     user-select: none;
     overflow: hidden;
   }
+  /* Inter's character variants would pick another font's */
+  :root[data-ligma-font] body { font-feature-settings: "tnum"; }
   ::selection { background: var(--sel-strong); }
   button { font: inherit; color: inherit; background: none; border: 0; padding: 0; margin: 0; cursor: default; }
   /* Focus rings show once the keyboard is used to move around, and go
@@ -122,7 +125,7 @@
     background: var(--bg);
     box-shadow: inset 0 0 0 1px var(--line), inset 0 -1px 0 var(--line);
     color: var(--text2);
-    font: 450 11px/16px var(--font);
+    font: var(--ligma-regular, 450) 11px/16px var(--font);
   }
   .i { flex: none; width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.2; stroke-linecap: round; stroke-linejoin: round; }
   /* Figma's icons (fig): a 24px grid around a 16px glyph, so they take a
@@ -235,7 +238,7 @@
   #head { display: flex; align-items: center; gap: 8px; height: 48px; padding: 0 16px 0 32px; }
   #head h1 { display: flex; align-items: baseline; gap: 8px; min-width: 0; margin: 0; font-size: 13px; line-height: 20px; font-weight: 550; white-space: nowrap; }
   #head h1 span { overflow: hidden; text-overflow: ellipsis; }
-  #head h1 small { color: var(--text2); font-size: 11px; font-weight: 450; }
+  #head h1 small { color: var(--text2); font-size: 11px; font-weight: var(--ligma-regular, 450); }
   .menu-btn { display: none; width: 32px; height: 32px; place-items: center; border-radius: 5px; }
   .menu-btn:hover { background: var(--hover); }
   .grow { flex: 1; }
@@ -294,7 +297,7 @@
     line-height: 20px;
     font-weight: 550;
   }
-  .sec h2 small { color: var(--text2); font-size: 11px; font-weight: 450; }
+  .sec h2 small { color: var(--text2); font-size: 11px; font-weight: var(--ligma-regular, 450); }
   /* Room above the first row for its focus ring, clear of the heading */
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 20px 16px; padding: 8px 0 28px; }
 
@@ -306,7 +309,7 @@
   .fold:hover { background: var(--hover); }
   .fold .chev { width: 12px; height: 12px; color: var(--text2); transition: transform 160ms var(--ease); }
   .fold[aria-expanded="false"] .chev { transform: rotate(-90deg); }
-  .fold small { color: var(--text2); font-size: 11px; font-weight: 450; }
+  .fold small { color: var(--text2); font-size: 11px; font-weight: var(--ligma-regular, 450); }
   .all { display: flex; align-items: center; gap: 2px; height: 24px; margin-left: 8px; padding: 0 4px 0 8px; border-radius: 5px; color: var(--text2); font-size: 11px; }
   .fold + .all, .fold + .lay { margin-left: auto; }
   /* Starred on Home: one strip of every starred file, as many in view as
@@ -631,7 +634,7 @@
   .pf > .i { color: var(--text2); }
   .chips { display: contents; }
   .chip { display: flex; flex: none; align-items: center; gap: 2px; height: 24px; padding: 0 2px 0 8px; border-radius: 4px; background: var(--sel); color: var(--accent-text); font-weight: 550; }
-  .chip i { font-style: normal; font-weight: 450; opacity: 0.75; }
+  .chip i { font-style: normal; font-weight: var(--ligma-regular, 450); opacity: 0.75; }
   .chip button { display: grid; place-items: center; width: 20px; height: 20px; border-radius: 3px; }
   .chip button:hover { background: rgba(0, 0, 0, 0.06); }
   .chip .i { width: 12px; height: 12px; }
@@ -643,7 +646,7 @@
     outline: 0;
     background: none;
     color: var(--text);
-    font: 450 16px/24px var(--font);
+    font: var(--ligma-regular, 450) 16px/24px var(--font);
     -webkit-user-select: text;
     user-select: text;
   }
@@ -652,7 +655,7 @@
   .pb.split { display: grid; grid-template-columns: minmax(0, 1fr) 248px; gap: 8px; }
   .pb.split > div + div { padding-left: 8px; border-left: 1px solid var(--line); }
   .ph { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 8px; color: var(--text2); font-weight: 550; }
-  .ph small { margin-left: auto; font-size: 11px; font-weight: 450; }
+  .ph small { margin-left: auto; font-size: 11px; font-weight: var(--ligma-regular, 450); }
   .pr { display: flex; align-items: center; gap: 12px; height: 32px; padding: 0 8px; border-radius: 6px; font-size: 13px; line-height: 20px; }
   .pr.file { height: 44px; }
   .pr[aria-selected="true"] { background: var(--sel); }
@@ -751,7 +754,7 @@
   .hname.editing, .hdesc.editing { width: 240px; padding: 0 2px; overflow: visible; background: none; }
   .hdesc.editing { width: 360px; }
   #head .ptitle small { flex: none; margin: 0 6px 0 2px; color: var(--text2); font-size: 11px; }
-  .hdesc { flex: 0 1 auto; min-width: 0; max-width: 420px; height: 28px; padding: 0 6px; overflow: hidden; border-radius: 5px; color: var(--text2); font-weight: 450; line-height: 28px; text-overflow: ellipsis; white-space: nowrap; }
+  .hdesc { flex: 0 1 auto; min-width: 0; max-width: 420px; height: 28px; padding: 0 6px; overflow: hidden; border-radius: 5px; color: var(--text2); font-weight: var(--ligma-regular, 450); line-height: 28px; text-overflow: ellipsis; white-space: nowrap; }
   .hdesc:hover { background: var(--hover); color: var(--text); }
   /* No description yet: the way to add one shows with the pointer or keys */
   .hdesc.blank { color: var(--text3); opacity: 0; transition: opacity 120ms; }
@@ -782,7 +785,7 @@
   .wt small { color: var(--text2); font-size: 11px; line-height: 16px; }
   .wb { flex: 1; min-height: 0; overflow-y: auto; padding: 0 8px 8px; }
   .ws h3 { display: flex; align-items: center; gap: 6px; height: 36px; margin: 0; padding: 12px 8px 4px; color: var(--text2); font-size: 11px; line-height: 16px; font-weight: 550; }
-  .ws h3 a, .ws h3 button { display: flex; align-items: center; gap: 2px; margin-left: auto; padding: 2px 4px; border-radius: 4px; font-weight: 450; }
+  .ws h3 a, .ws h3 button { display: flex; align-items: center; gap: 2px; margin-left: auto; padding: 2px 4px; border-radius: 4px; font-weight: var(--ligma-regular, 450); }
   .ws h3 a:hover, .ws h3 button:hover { background: var(--hover); color: var(--text); }
   .ws h3 .i { width: 12px; height: 12px; }
   .ws h3 .fi { width: 18px; height: 18px; margin: -3px; }
@@ -790,11 +793,11 @@
   .about:hover { background: var(--hover); }
   .about.blank { color: var(--text2); }
   .about.static:hover { background: none; }
-  .wb textarea { display: block; width: 100%; min-height: 56px; padding: 6px 8px; border: 0; border-radius: 5px; outline: 1px solid var(--accent); background: var(--bg); color: var(--text); font: 450 13px/20px var(--font); resize: none; -webkit-user-select: text; user-select: text; }
+  .wb textarea { display: block; width: 100%; min-height: 56px; padding: 6px 8px; border: 0; border-radius: 5px; outline: 1px solid var(--accent); background: var(--bg); color: var(--text); font: var(--ligma-regular, 450) 13px/20px var(--font); resize: none; -webkit-user-select: text; user-select: text; }
   .mem { display: grid; grid-template-columns: 24px minmax(0, 1fr) auto; gap: 10px; align-items: center; min-height: 44px; padding: 4px 8px; border-radius: 6px; }
   .mem .av { width: 24px; height: 24px; }
   .mem .tm { width: 24px; height: 24px; border-radius: 6px; font-size: 11px; }
-  .mem b { display: block; overflow: hidden; font-weight: 450; font-size: 13px; line-height: 20px; text-overflow: ellipsis; white-space: nowrap; }
+  .mem b { display: block; overflow: hidden; font-weight: var(--ligma-regular, 450); font-size: 13px; line-height: 20px; text-overflow: ellipsis; white-space: nowrap; }
   .mem b i { color: var(--text2); font-style: normal; }
   .mem small { display: block; overflow: hidden; color: var(--text2); font-size: 11px; line-height: 16px; text-overflow: ellipsis; white-space: nowrap; }
   .mem .role { color: var(--text2); white-space: nowrap; }
@@ -823,7 +826,7 @@
   #invite-sugg .opt { display: grid; grid-template-columns: 20px minmax(0, 1fr); gap: 0 8px; align-items: center; min-height: 0; padding: 5px 6px; border-radius: 5px; color: var(--text); cursor: default; }
   #invite-sugg .av { width: 20px; height: 20px; font-size: 10px; }
   #invite-sugg .ln { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
-  #invite-sugg b { flex: 1; min-width: 0; overflow: hidden; font-weight: 450; font-size: 13px; line-height: 18px; text-overflow: ellipsis; white-space: nowrap; }
+  #invite-sugg b { flex: 1; min-width: 0; overflow: hidden; font-weight: var(--ligma-regular, 450); font-size: 13px; line-height: 18px; text-overflow: ellipsis; white-space: nowrap; }
   #invite-sugg small { display: block; overflow: hidden; color: var(--text2); font-size: 11px; line-height: 16px; text-overflow: ellipsis; white-space: nowrap; }
   #invite-sugg .why { flex: none; max-width: 45%; overflow: hidden; color: var(--text2); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
   #invite-sugg mark { background: none; color: inherit; font-weight: 650; }
@@ -845,7 +848,7 @@
   .setp .srow { display: flex; align-items: center; gap: 16px; min-height: 56px; padding: 10px 0; border-top: 1px solid var(--line); border-bottom: 0; }
   .setp .sec h2 + .srow, .setp .sec h2 + .seats .srow:first-child { border-top: 0; }
   .setp .srow .st { flex: 1; min-width: 0; }
-  .setp .srow b { display: block; font-size: 13px; line-height: 20px; font-weight: 450; }
+  .setp .srow b { display: block; font-size: 13px; line-height: 20px; font-weight: var(--ligma-regular, 450); }
   .setp .srow small { display: block; color: var(--text2); font-size: 11px; line-height: 16px; }
   .setp .srow .ctl { display: flex; flex: none; align-items: center; gap: 6px; }
   .setp .srow .av { flex: none; width: 24px; height: 24px; }
@@ -897,7 +900,7 @@
   .kbd :is(.dtile .dgo, .dtile.new):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   /* What the team pays, and the seats it pays for */
   .amount { margin: 6px 0 0; font-size: 22px; line-height: 28px; font-weight: 600; letter-spacing: -0.01em; font-variant-numeric: tabular-nums; }
-  .amount small { margin-left: 4px; color: var(--text2); font-size: 13px; font-weight: 450; letter-spacing: 0; }
+  .amount small { margin-left: 4px; color: var(--text2); font-size: 13px; font-weight: var(--ligma-regular, 450); letter-spacing: 0; }
   .renews { margin: 2px 0 0; color: var(--text2); font-size: 11px; line-height: 16px; }
   .seatmix { display: flex; flex-direction: column; gap: 2px; margin: 14px 0 0; padding: 10px 0 0; border-top: 1px solid var(--line); }
   .seatmix div { display: flex; justify-content: space-between; gap: 12px; font-variant-numeric: tabular-nums; }
@@ -922,13 +925,13 @@
   .dhero .about.blank { color: var(--text3); }
   .dhero .about.static { margin-left: 0; padding: 0; }
   .dhero .about.editing { padding: 0; }
-  .dhero .about textarea { display: block; width: 100%; min-height: 56px; padding: 4px 8px; border: 0; border-radius: 5px; outline: 1px solid var(--accent); background: var(--bg); color: var(--text); font: 450 13px/20px var(--font); resize: none; -webkit-user-select: text; user-select: text; }
+  .dhero .about textarea { display: block; width: 100%; min-height: 56px; padding: 4px 8px; border: 0; border-radius: 5px; outline: 1px solid var(--accent); background: var(--bg); color: var(--text); font: var(--ligma-regular, 450) 13px/20px var(--font); resize: none; -webkit-user-select: text; user-select: text; }
   .facts { margin: 6px 0 0; color: var(--text2); font-size: 11px; line-height: 16px; font-variant-numeric: tabular-nums; }
   .dacts { display: flex; align-items: center; gap: 6px; }
-  .dacts .btn { font-weight: 450; }
+  .dacts .btn { font-weight: var(--ligma-regular, 450); }
   .dacts .btn[aria-pressed="true"] .fi { color: #e6a800; }
   .btn.sm.icon { width: 28px; padding: 0; justify-content: center; }
-  .dash .sec h2 .hact, .panel h2 .hact { display: flex; align-self: center; align-items: center; gap: 4px; height: 24px; margin-left: auto; padding: 0 8px; border-radius: 5px; color: var(--text2); font-size: 11px; font-weight: 450; }
+  .dash .sec h2 .hact, .panel h2 .hact { display: flex; align-self: center; align-items: center; gap: 4px; height: 24px; margin-left: auto; padding: 0 8px; border-radius: 5px; color: var(--text2); font-size: 11px; font-weight: var(--ligma-regular, 450); }
   .dash .sec h2 .hact:hover { background: var(--hover); color: var(--text); }
   .dash .sec h2 .hact .i { width: 12px; height: 12px; }
   .dinvite { padding: 0 0 8px; }
@@ -954,7 +957,7 @@
   .btn.warn { color: #e03e1a; }
   .sform { display: grid; gap: 10px; width: 100%; padding-top: 4px; }
   .sform label { display: grid; gap: 4px; color: var(--text2); font-size: 11px; line-height: 16px; }
-  .sform input, .sform textarea { height: 32px; padding: 0 8px; border: 0; border-radius: 5px; background: var(--bg); box-shadow: inset 0 0 0 1px var(--line); color: var(--text); font: 450 13px/20px var(--font); outline: none; -webkit-user-select: text; user-select: text; }
+  .sform input, .sform textarea { height: 32px; padding: 0 8px; border: 0; border-radius: 5px; background: var(--bg); box-shadow: inset 0 0 0 1px var(--line); color: var(--text); font: var(--ligma-regular, 450) 13px/20px var(--font); outline: none; -webkit-user-select: text; user-select: text; }
   .sform textarea { height: 64px; padding: 6px 8px; resize: none; }
   .sform input:focus, .sform textarea:focus { box-shadow: inset 0 0 0 1px var(--accent); }
   .fhint { color: var(--text2); }
@@ -971,7 +974,7 @@
   .flow .fb { gap: 14px; padding: 16px 20px 4px; }
   .flow .fwhat { display: grid; gap: 8px; padding: 12px 14px; border-radius: 8px; background: color-mix(in srgb, var(--text) 5%, var(--menu)); }
   .flow .fwhat div { display: grid; grid-template-columns: 112px minmax(0, 1fr); gap: 12px; font-size: 13px; line-height: 18px; }
-  .flow .fwhat b { color: var(--text2); font-weight: 450; }
+  .flow .fwhat b { color: var(--text2); font-weight: var(--ligma-regular, 450); }
   .flow.danger .fwhat { background: color-mix(in srgb, var(--danger) 9%, var(--menu)); }
   .flow .fhint.ok { color: var(--text); }
   .flow .ff { display: flex; justify-content: flex-end; gap: 8px; padding: 16px 20px 18px; }
@@ -1006,7 +1009,7 @@
   .ac h3 { display: flex; align-items: center; gap: 8px; margin: 28px 0 0; font-size: 13px; line-height: 20px; font-weight: 550; }
   .ac h3:first-child { margin-top: 16px; }
   .ac h3 .btn { margin-left: auto; font: 550 11px/16px var(--font); }
-  .ac h3 .btn.quiet { font-weight: 450; }
+  .ac h3 .btn.quiet { font-weight: var(--ligma-regular, 450); }
   .srow.apart { margin-top: 16px; }
   .lede { max-width: 62ch; margin: 2px 0 4px; color: var(--text2); }
   .srow { display: flex; align-items: center; gap: 16px; min-height: 56px; padding: 10px 0; border-bottom: 1px solid var(--line); }
@@ -1025,7 +1028,7 @@
   .btn.danger { color: var(--danger); }
   .btn.danger.solid { background: var(--danger); color: #fff; box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.12); }
   .btn.danger.solid:hover { background: var(--danger); filter: brightness(0.94); }
-  .btn.quiet { box-shadow: none; color: var(--text2); font-weight: 450; }
+  .btn.quiet { box-shadow: none; color: var(--text2); font-weight: var(--ligma-regular, 450); }
   .btn.quiet:hover { color: var(--text); }
   .btn.busy { position: relative; color: transparent !important; pointer-events: none; }
   .btn.busy::after { content: ""; position: absolute; inset: 0; margin: auto; width: 12px; height: 12px; border: 1.5px solid #fff; border-right-color: transparent; border-radius: 50%; animation: spin 700ms linear infinite; }
@@ -1051,7 +1054,7 @@
     border-radius: 5px;
     background: var(--bg2);
     color: var(--text);
-    font: 450 13px/20px var(--font);
+    font: var(--ligma-regular, 450) 13px/20px var(--font);
     outline: none;
     -webkit-user-select: text;
     user-select: text;
@@ -1088,10 +1091,10 @@
   .kbd :is(.opt, .scope) input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .pol { padding: 12px 0; border-bottom: 1px solid var(--line); }
   .pol:last-child { border-bottom: 0; }
-  .pol > b { display: block; font-size: 11px; line-height: 16px; font-weight: 450; color: var(--text2); }
+  .pol > b { display: block; font-size: 11px; line-height: 16px; font-weight: var(--ligma-regular, 450); color: var(--text2); }
   /* Token scopes, in Figma's groups */
   .scopes-g { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px 16px; }
-  .scopes-g h4 { grid-column: 1 / -1; margin: 4px 0 -6px; color: var(--text2); font-size: 11px; line-height: 16px; font-weight: 450; }
+  .scopes-g h4 { grid-column: 1 / -1; margin: 4px 0 -6px; color: var(--text2); font-size: 11px; line-height: 16px; font-weight: var(--ligma-regular, 450); }
   .form label.scope { display: grid; grid-template-columns: 14px minmax(0, 1fr); gap: 2px 8px; align-items: start; align-content: start; color: var(--text); }
   .scope input { margin-top: 1px; }
   .scope code { font: 500 11px/16px ui-monospace, "Cascadia Mono", "SF Mono", Consolas, monospace; }
@@ -6201,6 +6204,7 @@ function applyTheme() {
   const dark = pref.mode === "dark" || (pref.mode === "system" && darkQuery.matches);
   const mode = dark ? "dark" : "light";
   const root = document.documentElement;
+  applyFont(Live.appearance?.font);
   root.dataset.mode = mode;
   root.style.colorScheme = mode;
   document.body.dataset.preferredTheme = mode;
@@ -6217,6 +6221,27 @@ function applyTheme() {
   for (const [name, value] of Object.entries(tokens)) root.style.setProperty("--" + name, value);
 }
 darkQuery.addEventListener("change", applyTheme);
+// The interface font picked in Ligma's settings (interface_font.rs), and
+// Google Fonts' stylesheet for one from there, as dist/font.js does
+function applyFont(font) {
+  const root = document.documentElement;
+  const family = font?.family;
+  root.toggleAttribute("data-ligma-font", !!family);
+  if (family) {
+    root.style.setProperty("--ligma-font", `"${family.replace(/[\\"]/g, "\\$&").replace(/[\n\r\f]/g, " ")}"`);
+    root.style.setProperty("--ligma-regular", "400");
+  } else {
+    root.style.removeProperty("--ligma-font");
+    root.style.removeProperty("--ligma-regular");
+  }
+  let link = document.getElementById("ligma-font-css");
+  if (!font?.css) return link?.remove();
+  if (!link) {
+    link = Object.assign(document.createElement("link"), { id: "ligma-font-css", rel: "stylesheet" });
+    document.head.append(link);
+  }
+  if (link.href !== font.css) link.href = font.css;
+}
 
 // Asks Ligma for something it does itself (new_home.rs): through
 // window.open on Windows and Linux, and on macOS as an iframe load, which

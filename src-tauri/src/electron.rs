@@ -19,7 +19,8 @@ const TAB_TYPE: &str = "application/x-ligma-tab";
 /// entry (see desktop_entry.rs)
 pub fn engine() -> tauri_runtime_electron::Electron {
     std::thread::spawn(remove_cef_profile);
-    let electron = tauri_runtime_electron::Electron::default().name("Ligma").desktop_name("ligma.desktop");
+    // Figma won't open a file without WebGL, so where the GPU can't run it, it's on the CPU
+    let electron = tauri_runtime_electron::Electron::default().name("Ligma").desktop_name("ligma.desktop").webgl_fallback();
     // In development, the copy the build made (see build.rs)
     #[cfg(debug_assertions)]
     let electron = {
@@ -73,34 +74,31 @@ fn dispatcher(webview: &Webview) -> Option<ElectronWebviewDispatcher<EventLoopMe
     webview.dispatcher().as_electron().cloned()
 }
 
-/// The tab shortcuts macOS has in its menu bar, as `webview2::add_tab_shortcuts`
-/// adds them on Windows: `Ctrl+T` new tab, `Ctrl+W` close tab (or the
-/// settings window, when that has focus), `Ctrl+Tab` / `Ctrl+Shift+Tab`
-/// switch tabs. Taken before the page sees them. Held keys repeat, as menu
-/// shortcuts do on macOS, except closing, which would take every tab with it
+/// Ligma's own shortcuts (see keyboard.rs), which macOS has in its menu
+/// bar, as `webview2::add_tab_shortcuts` adds them on Windows: `Ctrl+T` new
+/// tab, `Ctrl+W` close tab (or the settings window, when that has focus),
+/// `Ctrl+Tab` / `Ctrl+Shift+Tab` switch tabs by default. Taken before the
+/// page sees them. Held keys repeat, as menu shortcuts do on macOS, for
+/// switching tabs only
 pub fn add_tab_shortcuts(attributes: &mut DynWebviewAttributes, app: &AppHandle) {
-    const VK_TAB: i32 = 0x09;
-    const VK_T: i32 = 0x54;
-    const VK_W: i32 = 0x57;
     let Some(attributes) = attributes.as_electron_mut() else {
         return;
     };
     let app = app.clone();
     attributes.on_pre_key_event(move |event: KeyEvent| {
-        if event.kind != KeyEventKind::KeyDown || !event.ctrl || event.alt || event.meta {
+        if event.kind != KeyEventKind::KeyDown {
             return false;
         }
-        let action = match event.key_code {
-            VK_T if !event.shift => "new",
-            VK_W if !event.shift => "close",
-            VK_TAB if event.shift => "previous",
-            VK_TAB => "next",
-            _ => return false,
+        let Some(code) = crate::keyboard::code_from_vk(event.key_code as u32) else {
+            return false;
         };
-        if !(event.repeat && action == "close") {
-            // Electron waits for the answer, so the shortcut runs after it
-            let app = app.clone();
-            std::thread::spawn(move || crate::tabs::run_shortcut(&app, action));
+        let combo = crate::keyboard::combo(event.ctrl, event.alt, event.shift, event.meta, &code);
+        let Some(action) = crate::keyboard::action_for(&combo) else {
+            return false;
+        };
+        // Electron waits for the answer, so the shortcut runs after it
+        if !event.repeat || crate::keyboard::repeats(action) {
+            crate::keyboard::run(&app, action);
         }
         true
     });
