@@ -2400,7 +2400,7 @@ impl Painter {
         let mb = |bytes: usize| bytes as f64 / (1024.0 * 1024.0);
         let (skia, skia_bytes, own) = self.tree.as_ref().map_or((0, 0, 0), |tree| tree.path_bytes());
         let ((vello, vello_bytes), (simple, simple_bytes)) = self.vello_paths.bytes();
-        format!(" | paths tree {:.0}MB skia={skia} {:.0}MB vello={vello} {:.0}MB simplified={simple} {:.0}MB", mb(own), mb(skia_bytes), mb(vello_bytes), mb(simple_bytes))
+        format!(" | paths tree {:.0}MB skia={skia} {:.0}MB vello={vello} {:.0}MB simplified={simple} {:.0}MB | trees parked={} | present skia cache={:.0}MB", mb(own), mb(skia_bytes), mb(vello_bytes), mb(simple_bytes), self.parked.len(), mb(super::present::CACHED.load(std::sync::atomic::Ordering::Relaxed)))
     }
 
     /// Dev tools: what images take, by kind and by size, and the biggest,

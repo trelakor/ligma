@@ -12,6 +12,7 @@ use serde_json::Value;
 
 use super::super::super::adjust::Adjust;
 use super::super::super::effects;
+use super::super::super::overlay::Overlay;
 use super::super::super::present::{cover, Device, Hub, Output, Presented, Screen};
 use super::super::super::rt::Schema;
 use super::super::super::run;
@@ -282,6 +283,8 @@ pub struct Stage {
     /// The header of the last frame sent
     last: Value,
     tab: String,
+    /// What Figma draws over the scene in the next frame sent
+    pub over: Overlay,
 }
 
 /// With no answer from the renderer for this long it's stopped
@@ -381,7 +384,7 @@ impl Stage {
         // Figma hashes its noise on the GPU, so it's a little otherwise on
         // each. These are the one's its pictures are from
         let octaves = serde_json::from_str(include_str!("../../../../tests/visual/octaves.json")).unwrap();
-        let stage = Stage { images, send, painter: Some(painter), threads, hub, presented, watched, showing, size, vello, seq: 0, first: 1, last: Value::Null, tab: "visual".into() };
+        let stage = Stage { images, send, painter: Some(painter), threads, hub, presented, watched, showing, size, vello, seq: 0, first: 1, last: Value::Null, tab: "visual".into(), over: None };
         stage.tell(Msg::Octaves(octaves));
         // And those of the seeds of noise made in Figma's own panel, which
         // capture.py records
@@ -440,7 +443,7 @@ impl Stage {
             *self.hub.size.lock().unwrap() = size;
             self.tell(Msg::Resize(size.0, size.1));
         }
-        self.hub.frame_view(self.seq, frame.view(), None, frame.edits(), None, 0.0);
+        self.hub.frame_view(self.seq, frame.view(), self.over.take(), frame.edits(), None, 0.0);
         self.tell(Msg::Frame(Box::new(frame)));
     }
 

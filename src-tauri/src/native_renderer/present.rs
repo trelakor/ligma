@@ -1070,6 +1070,9 @@ pub struct Screen {
     /// The GPU was removed or reset, see `Hub::lost`
     lost: bool,
     _adapters: super::vello::Adapters,
+    /// When a frame was last drawn, and what Skia keeps last let go of
+    drew: Instant,
+    cleaned: Instant,
     /// Handed each frame the window shows, for tests
     #[cfg(test)]
     pub tap: Option<Tap>,
@@ -1878,7 +1881,8 @@ impl Screen {
         // made again here, on the thread that shows every frame
         let mut options = gpu::ContextOptions::new();
         options.runtime_program_cache_size = 1024;
-        let context = unsafe { gpu::direct_contexts::make_d3d(&backend, &options) }.ok_or("Skia couldn't start on D3D12")?;
+        let mut context = unsafe { gpu::direct_contexts::make_d3d(&backend, &options) }.ok_or("Skia couldn't start on D3D12")?;
+        context.set_resource_cache_limit(CACHE_MOST);
         let desc = |composition: bool| DXGI_SWAP_CHAIN_DESC1 {
             Width: width.max(1),
             Height: height.max(1),
@@ -1947,6 +1951,8 @@ impl Screen {
             ahead_px: (0.0, 0.0),
             on_screen: std::collections::VecDeque::new(),
             _adapters: device.adapters.clone(),
+            drew: Instant::now(),
+            cleaned: Instant::now(),
             #[cfg(test)]
             tap: None,
         };
@@ -2039,6 +2045,21 @@ impl Screen {
         device.is_some_and(|device| unsafe { device.GetDeviceRemovedReason() }.is_err())
     }
 
+    /// Lets go of what Skia made for frames and hasn't used for a moment,
+    /// till a while after the last. It keeps a mask of each big outline
+    /// Figma draws over the scene, for the next time the same one's drawn,
+    /// though each frame has its own: they'd pile up to all its cache may
+    /// take, and stay
+    fn clean(&mut self) {
+        if self.cleaned.elapsed() < CLEAN_EVERY || self.drew.elapsed() > CLEAN_FOR {
+            return;
+        }
+        self.cleaned = Instant::now();
+        self.context.perform_deferred_cleanup(CACHE_KEPT, None);
+        super::committed::tidy();
+        CACHED.store(self.context.resource_cache_usage().resource_bytes, Ordering::Relaxed);
+    }
+
     pub fn run(mut self, hub: Arc<Hub>) {
         drawing();
         // The snapshot frames are composed of: the latest the GPU has drawn
@@ -2074,6 +2095,7 @@ impl Screen {
                 hub.lost.store(true, Ordering::Relaxed);
                 break;
             }
+            self.clean();
             if !room {
                 let waiting = Instant::now();
                 unsafe { WaitForSingleObjectEx(self.waitable, 250, true) };
@@ -2418,6 +2440,7 @@ impl Screen {
     /// for, as the GPU draws it meanwhile
     fn frame(&mut self, snapshot: &Snapshot, pieces: &[Piece], view: &View, overlay: Option<&super::overlay::Drawn>, seq: u64, gate: Option<(&Hub, (u64, Instant))>) {
         let start = Instant::now();
+        self.drew = start;
         let index = unsafe { self.swap_chain.GetCurrentBackBufferIndex() } as usize;
         if index >= self.buffers.len() {
             return;
@@ -2448,6 +2471,7 @@ impl Screen {
             log::warn!("native renderer: {error:?}");
         }
         self.context.submit(SyncCpu::No);
+        CACHED.store(self.context.resource_cache_usage().resource_bytes, Ordering::Relaxed);
         drop(images);
         self.frames += 1;
         let read: Vec<Arc<Tex>> = pieces.iter().map(|piece| snapshot.layers[piece.layer].tex.clone()).collect();
@@ -2591,6 +2615,17 @@ impl Screen {
         }
     }
 }
+
+/// Most Skia keeps to draw frames with, which only what Figma draws over the
+/// scene takes much of
+const CACHE_MOST: usize = 64 << 20;
+/// How long it keeps what no frame has used since, how often that's looked
+/// at, and how long after the last frame, by when all it can let go of is
+const CACHE_KEPT: Duration = Duration::from_millis(500);
+const CLEAN_EVERY: Duration = Duration::from_millis(250);
+const CLEAN_FOR: Duration = Duration::from_secs(4);
+/// Bytes it had as last looked at, for the trace and tests
+pub static CACHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// How long what a tab showed last is kept once another's shown, for when
 /// it's back

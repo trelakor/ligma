@@ -9,6 +9,7 @@
 mod edits;
 mod close;
 mod figma;
+mod memory;
 mod moving;
 mod overlays;
 mod picture;
