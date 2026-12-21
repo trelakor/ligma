@@ -879,6 +879,7 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
         .initialization_script(crate::home::page_js())
         .initialization_script(crate::new_home::SETTINGS_JS)
         .initialization_script(crate::toolbar::page_js())
+        .initialization_script(crate::keyboard::page_js())
         .initialization_script(crate::adjustments::page_js())
         .initialization_script(crate::color_adjustments::page_js())
         .initialization_script(crate::ai_actions::page_js())
@@ -978,6 +979,10 @@ fn on_navigation(app: &AppHandle, id: u32, url: &Url) -> bool {
         crate::plugins::on_signal(app, id, url);
         return false;
     }
+    if url.host_str() == Some(crate::keyboard::SIGNAL_HOST) {
+        crate::keyboard::on_signal(app, url);
+        return false;
+    }
     if url.host_str() == Some(crate::toolbar::SIGNAL_HOST) {
         crate::toolbar::on_signal(app, id, url);
         return false;
@@ -1055,6 +1060,8 @@ fn figma_link_later(app: &AppHandle, url: Url) {
 fn on_new_window(app: &AppHandle, id: u32, url: Url) {
     if url.host_str() == Some(crate::plugins::SIGNAL_HOST) {
         crate::plugins::on_signal(app, id, &url);
+    } else if url.host_str() == Some(crate::keyboard::SIGNAL_HOST) {
+        crate::keyboard::on_signal(app, &url);
     } else if url.host_str() == Some(crate::toolbar::SIGNAL_HOST) {
         crate::toolbar::on_signal(app, id, &url);
     } else if url.host_str() == Some(crate::adjustments::SIGNAL_HOST) {
@@ -1235,6 +1242,9 @@ pub fn select(app: &AppHandle, id: u32) -> tauri::Result<()> {
         if !(cfg!(target_os = "macos") && resume) {
             crate::effects::on_shown(&webview, id);
             crate::figma_flags::on_shown(&webview);
+            if resume {
+                crate::keyboard::on_resumed(&webview);
+            }
         }
         #[cfg(target_os = "macos")]
         if resume {
@@ -1250,6 +1260,7 @@ pub fn select(app: &AppHandle, id: u32) -> tauri::Result<()> {
                         crate::effects::on_shown(&webview, id);
                         crate::three_d::sync(&webview);
                         crate::figma_flags::on_shown(&webview);
+                        crate::keyboard::on_resumed(&webview);
                     }
                 });
             });
@@ -2368,25 +2379,28 @@ pub fn cycle(app: &AppHandle, offset: isize) -> tauri::Result<()> {
     select(app, id)
 }
 
-/// Runs tab shortcut `action` ("new", "close", "next" or "previous"), off
-/// the main thread, as opening or waking a tab creates a webview (see
-/// `electron::add_tab_shortcuts`)
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub fn run_shortcut(app: &AppHandle, action: &str) {
-    let action: fn(&AppHandle) -> tauri::Result<()> = match action {
-        "new" => new_tab,
-        "close" => |app| match crate::settings::close_if_focused(app) {
-            true => Ok(()),
-            false => close_active(app),
-        },
-        "next" => |app| cycle(app, 1),
-        "previous" => |app| cycle(app, -1),
-        _ => return,
+/// The focused window's active tab
+pub fn active_tab(app: &AppHandle) -> u32 {
+    app.state::<Tabs>().inner().0.lock().unwrap().active()
+}
+
+/// Selects the focused window's tab at `index`, if there's one there, or
+/// with `usize::MAX` its last
+pub fn select_nth(app: &AppHandle, index: usize) -> tauri::Result<()> {
+    let id = {
+        let state = app.state::<Tabs>().inner().0.lock().unwrap();
+        let tabs: Vec<u32> = state.tabs_in(&state.focused).map(|tab| tab.id).collect();
+        let found = if index == usize::MAX { tabs.last() } else { tabs.get(index) };
+        match found {
+            Some(&id) => id,
+            None => return Ok(()),
+        }
     };
-    let app = app.clone();
-    std::thread::spawn(move || {
-        let _ = action(&app);
-    });
+    select(app, id)
+}
+
+pub fn is_pinned(app: &AppHandle, id: u32) -> bool {
+    with_tab(app, id, |tab| tab.pinned).unwrap_or(false)
 }
 
 /// Opens a new tab: Ligma's home page while it's on, else Figma's file

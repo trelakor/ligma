@@ -11,7 +11,8 @@
      the themes (dist/themes.js, src-tauri/src/appearance.rs), and the
      interface font (src-tauri/src/interface_font.rs). App Icon
      picks the app's icon (dist/app-icons.js, src-tauri/src/app_icon.rs). Plugins imports development plugins
-     (src-tauri/src/plugins.rs) and switches them on and off. What's New lists every
+     (src-tauri/src/plugins.rs) and switches them on and off. Keyboard changes
+     Figma's and Ligma's shortcuts (dist/keyboard.js, src-tauri/src/keyboard.rs). What's New lists every
      release's notes (dist/changelog.js, src-tauri/src/whats_new.rs), under demos of its
      features (dist/demos.js). Figma Flags lists Figma's feature flags by area
      (dist/flag-areas.js) and sets them (src-tauri/src/figma_flags.rs). About checks for updates and reports a
@@ -642,6 +643,162 @@
     cursor: text;
   }
 
+  /* Keyboard: the filter and the editor above the list, kept in view */
+  .kb-bar {
+    position: sticky;
+    z-index: 3;
+    top: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 16px 6px;
+    background: var(--bg);
+  }
+  .searching .kb-bar, .searching .kb-status-row, .searching .kb-missing, .searching .kb-more, .searching .kb-empty { display: none; }
+  .kb-search { flex: 1; min-width: 0; }
+  .kb-search.keys { border-color: var(--brand); }
+  .kb-search .icon-button[aria-pressed="true"] { color: var(--brand); }
+  .kb-search #kb-by-keys { width: 24px; height: 24px; margin-right: 1px; }
+  .kb-keys-chip { margin-left: 4px; }
+  .kb-keys-chip[hidden] { display: none; }
+  .kb-keys-chip.listening { box-shadow: inset 0 0 0 1px var(--brand); color: var(--text-secondary); }
+  .kb-changed-chip { flex: none; margin-right: -8px; color: var(--text-secondary); }
+  .kb-changed-chip:has(input:checked) { color: var(--text); }
+  .kb-changed-chip .count { margin-left: 2px; }
+  #kb-editor:disabled { color: var(--text-secondary); }
+  #kb-editor:disabled svg { visibility: hidden; }
+  .kb-status-row { display: flex; align-items: center; gap: 16px; min-height: 32px; padding: 0 16px 4px; }
+  .kb-status-row .hint { flex: 1; min-width: 0; margin: 0; }
+  #kb-reset-all.confirm { border-color: var(--danger); color: var(--danger); }
+
+  /* One action a row: its name, then its shortcuts as keys */
+  .kb-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 32px;
+    padding: 4px 8px 4px 16px;
+  }
+  .kb-row:hover, .kb-row:focus-within { background: var(--hover); }
+  /* Clear of the bar above when scrolled to */
+  .kb-row, .kb-more, .kb-note { scroll-margin: 48px 0 8px; }
+  .kb-name { display: flex; flex: 1; flex-direction: column; min-width: 0; }
+  .kb-title { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .kb-title > span:first-child, .kb-info { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  /* Where Figma has the action, and what else it's called */
+  .kb-info { color: var(--text-secondary); }
+  .kb-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--brand); }
+  .kb-keys { display: flex; flex: none; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 4px; max-width: 60%; }
+  .kb-tools { display: flex; flex: none; gap: 2px; width: 42px; }
+  .keycap {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    height: 20px;
+    border-radius: 4px;
+    background: var(--bg-secondary);
+    box-shadow: inset 0 0 0 1px var(--border), inset 0 -1px 0 var(--border);
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .keycap.fixed { padding: 0 6px; color: var(--text-secondary); }
+  .kb-when { margin-right: 2px; color: var(--text-secondary); white-space: nowrap; }
+  .keycap-key {
+    height: 100%;
+    padding: 0 6px;
+    border: 0;
+    border-radius: 4px;
+    background: none;
+    color: inherit;
+    font: inherit;
+    letter-spacing: 0.04em;
+  }
+  .keycap-remove {
+    display: none;
+    place-items: center;
+    width: 16px;
+    height: 16px;
+    margin: 0 2px 0 -3px;
+    padding: 0;
+    border: 0;
+    border-radius: 3px;
+    background: none;
+    color: var(--text-secondary);
+  }
+  .keycap:hover .keycap-remove, .keycap:focus-within .keycap-remove { display: grid; }
+  .keycap-remove:hover { background: var(--hover); color: var(--text); }
+  .keycap:hover { box-shadow: inset 0 0 0 1px var(--text-tertiary), inset 0 -1px 0 var(--text-tertiary); }
+  .kb-recorder {
+    padding: 0 8px;
+    background: color-mix(in srgb, var(--brand) 14%, var(--bg));
+    box-shadow: inset 0 0 0 1px var(--brand);
+    color: var(--text-secondary);
+    outline: 0;
+  }
+  .kb-recorder .kb-held { letter-spacing: 0.04em; }
+  .kb-recorder::after {
+    content: "";
+    width: 1px;
+    height: 11px;
+    margin-left: 3px;
+    background: var(--brand);
+    animation: kb-caret 1s steps(1) infinite;
+  }
+  @keyframes kb-caret { 50% { opacity: 0; } }
+  .kb-add, .kb-reset { width: 20px; height: 20px; color: var(--text-secondary); }
+  .kb-add:hover, .kb-reset:hover { color: var(--text); }
+  .kb-add { opacity: 0; }
+  .kb-row:hover .kb-add, .kb-add:focus-visible { opacity: 1; }
+
+  /* What a new shortcut needs answering, under its row */
+  .kb-note {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin: 0 12px 4px 16px;
+    padding: 6px 6px 6px 10px;
+    border-radius: 5px;
+    background: var(--bg-secondary);
+  }
+  .kb-note.error .kb-note-text { color: var(--danger); }
+  .kb-note-text { flex: 1; min-width: 0; text-wrap: pretty; }
+  .kb-note.conflict { flex-wrap: wrap; align-items: flex-start; padding: 8px 6px 6px 10px; }
+  .kb-note.conflict .kb-note-text { flex-basis: 100%; }
+  /* Each action already on the keys, as a reminder of what it does */
+  .kb-clash { flex-basis: 100%; display: flex; flex-direction: column; gap: 8px; margin: -2px 0 2px; padding: 0; list-style: none; }
+  .kb-clash li { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+  .kb-clash-name { font-weight: 550; }
+  .kb-clash .kb-info { white-space: normal; text-wrap: pretty; }
+  .kb-note.conflict > .hint { flex: 1; min-width: 0; margin: 0; align-self: center; }
+  .kb-note .buttons { display: flex; flex: none; gap: 6px; }
+  .keycap.shared .keycap-key::after { content: ""; display: inline-block; width: 4px; height: 4px; margin-left: 4px; border-radius: 50%; background: var(--text-secondary); vertical-align: middle; }
+
+  .kb-section h2 + .section-hint { margin-top: -2px; }
+  .kb-more {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    width: 100%;
+    min-height: 32px;
+    padding: 6px 16px 2px 12px;
+    border: 0;
+    background: none;
+    color: var(--text);
+    font: inherit;
+    font-weight: 550;
+    text-align: left;
+  }
+  .kb-more svg { flex: none; color: var(--text-secondary); transition: transform 160ms cubic-bezier(0.2, 0.9, 0.3, 1); }
+  .kb-more[aria-expanded="true"] svg { transform: rotate(90deg); }
+  .kb-more .count { margin-left: 4px; }
+  .kb-more + .section-hint { padding-left: 32px; }
+  .kb-missing, .kb-empty { padding: 40px 24px; text-align: center; }
+  .kb-missing .title, .kb-empty .title { font-size: 13px; font-weight: 550; line-height: 20px; }
+  .kb-missing .hint { max-width: 340px; margin: 4px auto 12px; }
+  .kb-missing { padding-top: 28px; border-bottom: 1px solid var(--border); }
+  .keycap-key:focus-visible, .keycap-remove:focus-visible, .kb-more:focus-visible, .kb-recorder:focus-visible, .picker:focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
+
   /* Figma flags: a filter and the list's views, stuck to the top while the
      list scrolls under them, then a row per flag. Changes wait in a bar at
      the bottom until files reload */
@@ -780,6 +937,8 @@
     .switch, .switch::before, .orb, .icon-choice img, .manual summary svg { transition: none; }
     .icon-choice:hover img, .icon-choice:active img { transform: none; }
     .orb .mesh::before { animation: none; }
+    .kb-recorder::after { animation: none; }
+    .kb-more svg { transition: none; }
   }
 </style>
 <script src="font.js"></script>
@@ -829,6 +988,10 @@
     <button role="tab" id="tab-plugins" aria-controls="plugins-panel">
       <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"><path d="M3 5.5h2.2a1.3 1.3 0 1 1 2.6 0H10v2.2a1.3 1.3 0 1 1 0 2.6v2.2H7.8a1.3 1.3 0 1 0-2.6 0H3z"/></svg>
       Plugins<span class="count" aria-hidden="true"></span>
+    </button>
+    <button role="tab" id="tab-keyboard" aria-controls="keyboard-panel">
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="12" height="8" rx="1.5"/><path d="M4.5 6.5h.01M7 6.5h.01M9.5 6.5h.01M11.5 6.5h.01M4.5 9.5h1M7.5 9.5h3.5"/></svg>
+      Keyboard<span class="count" aria-hidden="true"></span>
     </button>
     <div class="divider" aria-hidden="true"></div>
     <button role="tab" id="tab-ai" aria-controls="ai-panel">
@@ -1243,6 +1406,34 @@
       <div id="plugin-list"></div>
       <div class="row empty" id="no-plugins">None imported yet</div>
     </section>
+  </div>
+
+  <div role="tabpanel" id="keyboard-panel" aria-labelledby="tab-keyboard" hidden>
+    <div class="page-title">Keyboard</div>
+    <div class="kb-bar">
+      <div class="search kb-search">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"><circle cx="7" cy="7" r="4"/><path d="m10 10 3 3"/></svg>
+        <input type="search" id="kb-filter" placeholder="Filter shortcuts" aria-label="Filter shortcuts" autocomplete="off" spellcheck="false">
+        <span class="keycap kb-keys-chip" id="kb-keys-chip" hidden></span>
+        <button class="icon-button" id="kb-filter-clear" title="Clear" aria-label="Clear filter" hidden>
+          <svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="m3.5 3.5 9 9M12.5 3.5l-9 9"/></svg>
+        </button>
+        <button class="icon-button" id="kb-by-keys" title="Find by keys" aria-label="Find by keys" aria-pressed="false">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="12" height="8" rx="1.5"/><path d="M4.5 6.5h.01M7 6.5h.01M9.5 6.5h.01M11.5 6.5h.01M4.5 9.5h1M7.5 9.5h3.5"/></svg>
+        </button>
+      </div>
+      <button type="button" class="picker" id="kb-editor" aria-haspopup="listbox" aria-expanded="false" aria-label="Editor"><span class="picker-label"></span><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m5.5 7 2.5 2.5L10.5 7" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+      <label class="chip kb-changed-chip">
+        <input type="checkbox" id="kb-changed">
+        <span class="box"></span>
+        Changed<span class="count" id="kb-changed-count"></span>
+      </label>
+    </div>
+    <div class="kb-status-row">
+      <div class="hint" id="kb-status"></div>
+      <button class="button" id="kb-reset-all" hidden>Reset All</button>
+    </div>
+    <div id="kb-list"></div>
   </div>
 
   <div role="tabpanel" id="ai-panel" aria-labelledby="tab-ai" hidden>
@@ -2344,6 +2535,7 @@
     lockMcpClients();
     showFlags();
     refreshSearch();
+    window.showKeyboard?.();
   }
 
   function whole(input, min, fallback) {
@@ -3171,5 +3363,6 @@
     show();
   };
 </script>
+<script src="keyboard.js"></script>
 </body>
 </html>

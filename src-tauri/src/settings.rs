@@ -194,6 +194,10 @@ pub struct Settings {
     /// It was `mcpBridge`, off by default, with Figma MCP Bridge. That key
     /// is no longer read, so it's on for everyone once
     pub ligma_mcp: bool,
+    /// Shortcuts changed in Settings > Keyboard (see keyboard.rs): for each
+    /// of Figma's actions, by its name, or Ligma's, as "ligma:new-tab", the
+    /// shortcuts that run it in place of its own. An empty list for none
+    pub keyboard_shortcuts: BTreeMap<String, Vec<String>>,
     /// Figma's feature flags switched in Settings > Figma Flags, by name,
     /// over the values Figma gives the account (see figma_flags.rs).
     /// Flags not named keep Figma's
@@ -264,6 +268,7 @@ impl Default for Settings {
             ligma_home_start: "home".into(),
             ligma_home_new_tab_search: true,
             ligma_mcp: true,
+            keyboard_shortcuts: BTreeMap::new(),
             figma_flags: BTreeMap::new(),
         }
     }
@@ -582,6 +587,7 @@ pub fn change(app: &AppHandle, settings: Settings) -> Result<(), String> {
     crate::lasso::apply_settings(app, &settings);
     crate::effects::apply_settings(app, &settings);
     crate::mcp_bridge::apply_settings(app, &settings);
+    crate::keyboard::apply_settings(app, &settings);
     crate::figma_flags::apply_settings(app, &settings);
     let plugins_changed = {
         let current = app.state::<Current>();
