@@ -120,6 +120,7 @@ python scripts/feel/t_image.py native   # photos pasted, up to a camera's
 python scripts/feel/t_type.py native    # letters typed at 8, 16 and 33 a second
 python scripts/feel/t_far.py native     # a drag with the whole page in view
 python scripts/feel/t_overlay.py native # whether HTML over the canvas moves in step with it through a pan
+python scripts/feel/t_step.py native    # the same on the page as it is, adding nothing to the file
 python scripts/feel/t_pins.py native    # the same with a real comment pin, which needs a comment in view
 python scripts/feel/t_3d.py native      # layers turned in 3D and frames with a perspective, saved as images
 python scripts/feel/t_overlays.py native # everything Figma draws over the canvas, saved as an image of each state

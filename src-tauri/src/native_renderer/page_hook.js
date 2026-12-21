@@ -846,7 +846,19 @@ onmessage = async (event) => {
   let asked = false;
   // `at` is when the page's frame that moved the HTML ended, for Ligma to
   // show the frame as Chrome shows the HTML, or 0 where the HTML hasn't moved
-  const drawn = (at) => ring([new Uint8Array(new Float64Array([shown, at]).buffer)], RING_DRAWN);
+  // `taken` once Chrome has taken that frame of the page's to draw
+  const drawn = (at, taken = 0) => ring([new Uint8Array(new Float64Array([shown, at, taken]).buffer)], RING_DRAWN);
+  // The page's frame ends with its layout, painting and handing over to
+  // Chrome's compositor, which take from nothing to milliseconds after its
+  // callbacks. A task can't run before that, and one this urgent runs next
+  const postTask = window.scheduler?.postTask?.bind(window.scheduler);
+  let takes = -1;
+  function htmlMoved(time) {
+    drawn(systemNow());
+    if (takes === time || !postTask) return;
+    takes = time;
+    postTask(() => drawn(systemNow(), 1), { priority: "user-blocking" }).catch(() => {});
+  }
   // A frame callback of the page's has ended
   function ended(time) {
     lead();
@@ -854,7 +866,7 @@ onmessage = async (event) => {
     if (info === looked && seq === lookedTo) {
       // Told of each later callback of a frame that moved the HTML, as the
       // frame ends with the last
-      if (movedIn === time) drawn(systemNow());
+      if (movedIn === time) htmlMoved(time);
       return;
     }
     looked = info;
@@ -869,9 +881,9 @@ onmessage = async (event) => {
     if (latest > shown) {
       shown = latest;
       movedIn = time;
-      drawn(systemNow());
+      htmlMoved(time);
     } else if (movedIn === time) {
-      drawn(systemNow());
+      htmlMoved(time);
     }
   }
   function sentFrame(seq, view) {

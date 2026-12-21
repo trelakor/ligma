@@ -1452,7 +1452,8 @@ const RING_MORE: u32 = 1;
 /// The part goes on from the one before
 const RING_REST: u32 = 2;
 /// The part is no frame's: it's the last frame sent the page has moved its
-/// own part for, and when, in ms since 1970, as two doubles
+/// own part for, when, in ms since 1970, and whether Chrome's taken that
+/// from the page to draw, as three doubles
 const RING_DRAWN: u32 = 4;
 
 /// Windows rounds timed waits up to its timer tick, 15.6ms unless an app
@@ -1571,9 +1572,9 @@ fn read_ring(tab: String, ring: crate::webview2::Shared) {
                 }
                 let bytes = unsafe { std::slice::from_raw_parts(data.add(at + 8), len as usize) };
                 if flags & RING_DRAWN != 0 {
-                    if let Some(mark) = bytes.get(..16) {
+                    if let Some(mark) = bytes.get(..24) {
                         let double = |at: usize| f64::from_le_bytes(mark[at..at + 8].try_into().unwrap());
-                        page_drew(&tab, double(0) as u64, double(8));
+                        page_drew(&tab, double(0) as u64, double(8), double(16) > 0.0);
                     }
                     read += size as u64;
                     continue;
@@ -1612,9 +1613,14 @@ fn read_ring(tab: String, ring: crate::webview2::Shared) {
 /// What tab `tab` puts over the canvas is at the view of frame `seq`, moved
 /// there by a frame callback that ended at `at`, in ms since 1970, or there
 /// already if 0, so the frame can be shown (see `Hub::drawn`)
-fn page_drew(tab: &str, seq: u64, at: f64) {
+fn page_drew(tab: &str, seq: u64, at: f64, taken: bool) {
     let Some(ctx) = CTX.lock().unwrap().clone() else { return };
     if ctx.framing.lock().unwrap().as_ref().is_none_or(|(framing, _)| framing != tab) {
+        return;
+    }
+    if taken {
+        super::present::page_taken(seq, at);
+        super::render::trace(|| format!("page's frame {seq} taken {:.1}ms ago", super::render::since_epoch_ms() - at));
         return;
     }
     ctx.hub.drawn(seq, at);

@@ -324,14 +324,28 @@ static AWAITING_PAGE: AtomicBool = AtomicBool::new(false);
 /// the canvas for a frame, in ms since 1970, as bits
 static PAGE_ENDED: AtomicU64 = AtomicU64::new(0);
 
-/// How long after the page's frame callbacks end a frame held for the page
-/// is presented, in ms, so Chrome's frame and it are taken for the same
-/// refresh. Chrome shows its own two to four refreshes of a 200 Hz screen
-/// after it began, whenever its callbacks ended, so there's no telling
-/// which: measured there with scripts/feel/t_pins.py, the two came on the
-/// same refresh for five frames in six at 2, the rest a refresh apart, as
-/// often one way as the other, and for fewer at 1.5, 2.5 and 3
-const PAGE_SHOWS_AFTER: f64 = 2.0;
+/// How long after Chrome's taken the page's HTML to draw a frame held for the
+/// page is presented, in ms, so the HTML's on screen no later than it. Chrome
+/// shows the HTML 5 or 10 ms after it's taken it on a 200 Hz screen, and a
+/// frame's shown about 8 after it's presented. Measured there with
+/// scripts/feel/t_step.py, the HTML trailed 2 frames in 1069 at 1, where going
+/// by when the page's callbacks ended it did up to one in ten
+const PAGE_SHOWS_AFTER: f64 = 1.0;
+
+/// The last frame whose HTML Chrome's taken from the page to draw, and when,
+/// in ms since 1970, as bits
+static PAGE_TAKEN: AtomicU64 = AtomicU64::new(0);
+static PAGE_TAKEN_AT: AtomicU64 = AtomicU64::new(0);
+
+/// Longest after the page's callbacks end that's waited for, in ms: it's
+/// taken within 3, and the page may not say
+const TAKEN_MOST: f64 = 6.0;
+
+/// Chrome's taken the page's HTML for frame `seq` to draw, at `at`
+pub fn page_taken(seq: u64, at: f64) {
+    PAGE_TAKEN_AT.store(at.to_bits(), Ordering::Relaxed);
+    PAGE_TAKEN.store(seq, Ordering::Release);
+}
 
 /// Longest a frame waits for that, in ms, should the page's callbacks go on
 /// ending one after another
@@ -2510,14 +2524,19 @@ impl Screen {
         // waits
         if HOLD_FOR_PAGE.load(Ordering::Relaxed) {
             let began = super::render::since_epoch_ms();
+            AWAITING_PAGE.store(true, Ordering::Relaxed);
+            let _awaiting = Awaiting;
             loop {
                 let now = super::render::since_epoch_ms();
-                let left = f64::from_bits(PAGE_ENDED.load(Ordering::Relaxed)) + PAGE_SHOWS_AFTER - now;
-                if left <= 0.0 || left > PAGE_SHOWS_AFTER || now - began > PAGE_WAIT_MOST {
+                let taken = PAGE_TAKEN.load(Ordering::Acquire) >= seq;
+                let left = if taken { f64::from_bits(PAGE_TAKEN_AT.load(Ordering::Relaxed)) + PAGE_SHOWS_AFTER } else { f64::from_bits(PAGE_ENDED.load(Ordering::Relaxed)) + TAKEN_MOST } - now;
+                if left <= 0.0 || left > TAKEN_MOST || now - began > PAGE_WAIT_MOST {
                     break;
                 }
                 // The timer's late by up to a ms, so the last of it's spun
-                if left > 0.7 {
+                if !taken {
+                    super::run::sleep_fine(Duration::from_micros(150));
+                } else if left > 0.7 {
                     super::run::sleep_fine(Duration::from_secs_f64((left - 0.6) / 1000.0));
                 } else {
                     std::hint::spin_loop();

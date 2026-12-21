@@ -51,6 +51,12 @@ function fail(message) {
 // What's started from here is as low
 os.setPriority(os.constants.priority.PRIORITY_LOW);
 
+// One that doesn't parse leaves Figma's renderer drawing without a word
+for (const script of fs.readdirSync(path.join(root, "src-tauri/src/native_renderer")).filter((name) => name.endsWith(".js"))) {
+  const { status, stderr } = spawnSync(process.execPath, ["--check", path.join(root, "src-tauri/src/native_renderer", script)]);
+  if (status !== 0) fail(`${script} doesn't parse\n${stderr}`);
+}
+
 let exe = path.join(out, "bin/renderer-tests.exe");
 if (build) {
   const cargo = spawnSync("cargo", ["test", "--manifest-path", path.join(root, "src-tauri/Cargo.toml"), "--bin", "ligma", "--no-run", "--message-format", "json-render-diagnostics"], {
