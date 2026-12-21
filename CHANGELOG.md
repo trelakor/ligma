@@ -2,6 +2,12 @@
 
 Every release needs a section here, headed `## <version> - <date>`, before it's tagged. The release workflow puts that section in the GitHub release notes and fails without it.
 
+## 0.50.1 - 2026-12-21
+
+- What's New shows the main features of 0.50.0 as demos: changing a shortcut, keys another action already has, and switching a Figma flag.
+- Settings > Figma Flags is shorter, and says up front that flags are experimental: many won't change anything you can see, and some can break features or stop files from opening.
+- A flag whose description isn't certain is tagged Guess or Likely beside its title. Hover the tag to see why.
+
 ## 0.50.0 - 2026-12-21
 
 - Settings > Keyboard changes the shortcut of any Figma action, and of Ligma's own: new, close and switch tabs, show Home or a tab by its place, reload, pin, copy a tab's link, open it in the browser or a window of its own, close other tabs, and open settings. Click a shortcut to change it, its × to remove it, or + to add one, then press the keys. An action can have several.
