@@ -328,6 +328,8 @@ fn main() {
             settings::get_settings,
             figma_flags::get_figma_flags,
             figma_flags::reload_figma_flags,
+            figma_flags::export_figma_flags,
+            figma_flags::import_figma_flags,
             settings::get_theme,
             interface_font::get_interface_fonts,
             settings::update_settings,
