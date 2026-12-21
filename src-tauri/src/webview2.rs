@@ -388,12 +388,34 @@ pub struct Shared {
     pub len: usize,
 }
 
-// The memory stays mapped for as long as Ligma runs (see `share`)
+// The memory stays mapped till it's let go of by `unshare`
 unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
 
-struct Kept(#[allow(dead_code)] ICoreWebView2SharedBuffer);
+struct Kept(ICoreWebView2SharedBuffer);
 unsafe impl Send for Kept {}
+
+/// The memory shared with each tab, by its label
+static KEPT: std::sync::Mutex<Vec<(String, Shared, Kept)>> = std::sync::Mutex::new(Vec::new());
+
+/// Lets go of the `len` bytes shared with tab `label`, closed since and read
+/// no more. On the main thread, where tabs are made and memory's shared with
+/// them, so one made again since keeps what it was given
+pub fn unshare(app: &tauri::AppHandle, label: String, len: usize) {
+    let at = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if at.get_webview(&label).is_some() {
+            return;
+        }
+        KEPT.lock().unwrap().retain(|(kept, shared, Kept(buffer))| {
+            let gone = *kept == label && shared.len == len;
+            if gone {
+                let _ = unsafe { buffer.Close() };
+            }
+            !gone
+        });
+    });
+}
 
 /// Hands tab `webview`'s page `len` bytes of memory shared with Ligma, the
 /// same each time it's asked for the tab, as an ArrayBuffer through the
@@ -401,7 +423,6 @@ unsafe impl Send for Kept {}
 /// its `additionalData`. `done` gets it, on the main thread, or None where
 /// WebView2 is too old to share memory
 pub fn share(webview: &Webview, len: usize, data: &'static str, done: impl FnOnce(Option<Shared>) + Send + 'static) {
-    static KEPT: std::sync::Mutex<Vec<(String, Shared, Kept)>> = std::sync::Mutex::new(Vec::new());
     let label = webview.label().to_string();
     let result = webview.with_webview(move |platform| unsafe {
         let Some(platform) = platform.downcast_ref::<tauri_runtime_wry::Webview>() else {

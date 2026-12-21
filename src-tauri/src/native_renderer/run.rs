@@ -690,6 +690,8 @@ fn release_tab(ctx: &Ctx, label: &str) {
             ctx.replaced.lock().unwrap().retain(|replaced| replaced.label() != label);
             rest(&webview);
         }
+    } else {
+        ctx.replaced.lock().unwrap().retain(|replaced| replaced.label() != label);
     }
 }
 
@@ -1133,6 +1135,12 @@ fn sync(ctx: Arc<Ctx>) {
     let mut mirrored: Option<(String, String)> = None;
     let mut autoran = false;
     while !ctx.stop.load(Ordering::Relaxed) {
+        // A tab closed is parked as the one beside it's shown, a moment
+        // before it's gone
+        let closed: Vec<String> = ctx.parked.lock().unwrap().iter().filter(|tab| ctx.app.get_webview(tab).is_none()).cloned().collect();
+        for tab in closed {
+            release_tab(&ctx, &tab);
+        }
         let Some(file) = crate::tabs::active_file_in(&ctx.app, crate::tabs::MAIN).filter(|file| file.editor == "design") else {
             set_status("Open a Figma Design file");
             *ctx.webview.lock().unwrap() = None;
@@ -1518,6 +1526,8 @@ fn read_ring(tab: String, ring: crate::webview2::Shared) {
                 let mut reading = READING.lock().unwrap();
                 if ctx.app.get_webview(&tab).is_none() {
                     reading.retain(|reading| *reading != tab);
+                    drop(reading);
+                    crate::webview2::unshare(&ctx.app, tab, ring.len);
                     return;
                 }
                 drop(reading);
