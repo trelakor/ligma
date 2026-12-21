@@ -866,6 +866,7 @@
     background: var(--bg);
     font-weight: 550;
   }
+  .flag-area > .hint { margin: 0; padding: 0 16px 6px; }
   .flag-group .n { color: var(--text-secondary); font-variant-numeric: tabular-nums; font-weight: var(--ligma-regular, 450); }
   .flag {
     position: relative;
@@ -906,7 +907,7 @@
   .flag.changed .flag-name { font-weight: 600; }
   /* With a title and description from figma-flags, as Chrome lists its
      flags: the title, what it does, then its name */
-  .flag.described { align-items: center; height: auto; min-height: 32px; padding: 8px 16px; contain-intrinsic-size: auto 64px; }
+  .flag:is(.described, .paired) { align-items: center; height: auto; min-height: 32px; padding: 8px 16px; contain-intrinsic-size: auto 64px; }
   .flag-text { display: flex; flex: 1; flex-direction: column; gap: 2px; min-width: 0; }
   .flag-title { font-weight: 550; line-height: 16px; overflow-wrap: anywhere; }
   .flag-description { color: var(--text-secondary); line-height: 16px; overflow-wrap: anywhere; }
@@ -914,11 +915,11 @@
   .flag-title .tag { margin-left: 4px; font-weight: var(--ligma-regular, 450); cursor: help; }
   .flag.described.changed .flag-name { font-weight: inherit; }
   .flag.described.changed .flag-title { font-weight: 650; }
-  .flag.described.changed::before { top: 16px; }
-  /* Its tag right after its name, which is cut off rather than the tag */
-  .flag > .flag-name { flex: 0 1 auto; }
-  .flag > .tag { flex: none; margin-left: -6px; cursor: help; }
-  .flag-value { flex: none; width: 112px; margin-left: auto; justify-content: space-between; }
+  .flag:is(.described, .paired).changed::before { top: 16px; }
+  /* The experiments it switches too, under its name */
+  .flag.paired .flag-name { flex: none; }
+  .flag-experiments { color: var(--text-secondary); line-height: 16px; overflow-wrap: anywhere; cursor: help; }
+  .flag-value { width: 112px; justify-content: space-between; }
   .flag-value .picker-label { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .flag:not(.changed) .flag-value .picker-label { color: var(--text-secondary); }
   .menu .note { margin-left: auto; padding-left: 16px; opacity: 0.6; font-variant-numeric: tabular-nums; }
@@ -3000,15 +3001,18 @@
   // Figma's flags (src-tauri/src/figma_flags.rs), set as in Chrome's flags
   // page: Default, Figma's own value read from a loaded file, or On or Off
   // in its place (`figmaFlags`), which files take when they next load. The
-  // list is grouped by area, guessed from each name (dist/flag-areas.js)
+  // list is grouped by area, guessed from each name (dist/flag-areas.js),
+  // with the experiments that have no flag in a group of their own
   const flagsTab = $("tab-flags");
   const flagList = $("flag-list");
   const flagFilter = $("flag-filter");
   const areaButton = $("flag-area");
   const count = new Intl.NumberFormat();
-  const AREA_NAMES = Object.fromEntries(window.LIGMA_FLAG_AREAS.map(({ id, name }) => [id, name]));
-  // { flags, experiments, signedIn, readAt }, or null until a file has
-  // loaded once
+  const EXPERIMENTS = "experiments";
+  const FLAG_AREAS = [...window.LIGMA_FLAG_AREAS, { id: EXPERIMENTS, name: "Experiments" }];
+  const AREA_NAMES = Object.fromEntries(FLAG_AREAS.map(({ id, name }) => [id, name]));
+  // { flags, experiments, experimentNames, switches, signedIn, readAt }, or
+  // null until a file has loaded once
   let catalog = null;
   // Each flag's { title, description, area, confidence, basis }, from the
   // figma-flags repository, which writes them from Figma's own code and
@@ -3049,6 +3053,13 @@
     }
     flagInfoLoading = false;
   }
+  // An experiment with no flag. One changed here that Figma sends no value
+  // for now is known by its name, or its experiment's in `name.part`
+  const isExperiment = (name) => {
+    const { flags, experiments, experimentNames } = catalog;
+    if (name in flags) return !!experiments?.includes(name);
+    return !!experimentNames?.some((each) => name === each || name.replace(/\.[^.]*$/, "") === each);
+  };
   // Its area from figma-flags, else guessed from its name
   const flagAreaOf = (name) => (window.LIGMA_FLAG_AREAS.some(({ id }) => id === flagInfo[name]?.area) ? flagInfo[name].area : window.ligmaFlagArea(name));
   let flagsRead = false;
@@ -3209,23 +3220,26 @@
     const info = flagInfo[name];
     label.textContent = name;
     label.title = name;
+    const switches = catalog.switches?.[name];
+    const text = node("div", { className: "flag-text" });
     if (info) {
       row.classList.add("described");
-      const text = node("div", { className: "flag-text" });
       const title = node("span", { className: "flag-title", textContent: info.title });
       const unsure = flagUncertainty(info);
       if (unsure) {
         const [tag, why] = unsure;
         title.append(node("span", { className: "tag", textContent: tag, title: why }));
       }
-      text.append(title, node("span", { className: "flag-description", textContent: info.description }), label);
-      row.prepend(text);
+      text.append(title, node("span", { className: "flag-description", textContent: info.description }));
     }
-    // One with no flag, so figma-flags has nothing on it
-    const experiment = !info && catalog.experiments?.includes(name);
-    if (experiment) label.after(node("span", { className: "tag", textContent: "Experiment", title: "An A/B test Figma runs, listed by its name in Figma's code" }));
+    if (switches) {
+      row.classList.add("paired");
+      const names = switches.map((each) => (each === name ? "the experiment of the same name" : each));
+      text.append(label, node("span", { className: "flag-experiments", textContent: `Also switches ${names.join(" and ")}`, title: "An A/B test Figma runs for the same feature. On and Off set it too, and Default leaves it as Figma has it" }));
+    } else if (info) text.append(label);
+    if (text.firstChild) row.prepend(text);
     button.dataset.name = name;
-    const folded = fold([name, info?.title, info?.description, experiment && "experiment"].filter(Boolean).join(" "));
+    const folded = fold([name, info?.title, info?.description, area === EXPERIMENTS && "experiment", ...(switches ?? [])].filter(Boolean).join(" "));
     flagRows.set(name, { row, button, text: button.firstChild, area, folded, label: info?.title ?? name });
     return row;
   }
@@ -3257,8 +3271,8 @@
   function buildFlags(names) {
     flagRows.clear();
     flagGroups.clear();
-    const byArea = new Map(window.LIGMA_FLAG_AREAS.map(({ id }) => [id, []]));
-    for (const name of names) byArea.get(flagAreaOf(name)).push(name);
+    const byArea = new Map(FLAG_AREAS.map(({ id }) => [id, []]));
+    for (const name of names) byArea.get(isExperiment(name) ? EXPERIMENTS : flagAreaOf(name)).push(name);
     // By title, as they read, and flags without one by name after them
     const order = (name) => flagInfo[name]?.title ?? `\uffff${name}`;
     for (const inArea of byArea.values()) inArea.sort((a, b) => order(a).localeCompare(order(b)));
@@ -3271,7 +3285,9 @@
       const n = node("span", { className: "n" });
       const head = node("div", { className: "flag-group", id: `flag-group-${id}`, textContent: AREA_NAMES[id] });
       head.append(n);
-      group.append(head, ...inArea.map((name) => flagRow(name, id)));
+      group.append(head);
+      if (id === EXPERIMENTS) group.append(node("div", { className: "hint", textContent: "A/B tests Figma runs that have no flag, by their names in Figma's code" }));
+      group.append(...inArea.map((name) => flagRow(name, id)));
       flagGroups.set(id, { group, n, size: inArea.length });
       list.append(group);
     }
@@ -3293,8 +3309,9 @@
     } else {
       // Flags changed here that Figma has stopped sending stay listed, to set back
       const names = [...new Set([...Object.keys(catalog.flags), ...Object.keys(changes)])].sort();
-      // Rows show which are experiments, found as files load more code
-      const key = [names, [...(catalog.experiments ?? [])].sort()].join(";");
+      // Experiments, found as files load more code, have their own group,
+      // and flags' rows name those they switch
+      const key = JSON.stringify([names, names.filter(isExperiment), catalog.switches]);
       if (key !== flagNames) {
         flagNames = key;
         // The first row in view stays where it is, once scrolled to the list

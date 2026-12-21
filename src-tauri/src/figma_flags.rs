@@ -59,6 +59,8 @@ const PAGE_JS: &str = r##"(() => {
   let figma = null;
   // Figma's experiments before any change, by key: `{ value, enrolled }`
   const experiments = new Map();
+  // The experiments each flag switches, by the flag's name
+  const switches = {};
   let hashUsed = null;
   let signedIn = false;
   let applied = null;
@@ -172,10 +174,13 @@ const PAGE_JS: &str = r##"(() => {
     for (const name of Object.keys(figma)) {
       for (const [each, linked] of pairsOf(name)) {
         const experiment = experiments.get(gateKey(each, hashUsed));
-        const on = experiment?.value[linked ?? switchOf(experiment.value)];
+        const part = experiment && (linked ?? switchOf(experiment.value));
+        if (!part) continue;
+        (switches[name] ??= []).push(each);
+        const on = experiment.value[part];
         // A linked one adds to its flag, any other replaces it
         if (linked) figma[name] ||= on === true;
-        else if (experiment?.enrolled && typeof on === "boolean") figma[name] = on;
+        else if (experiment.enrolled && typeof on === "boolean") figma[name] = on;
       }
     }
   };
@@ -282,7 +287,7 @@ const PAGE_JS: &str = r##"(() => {
         try {
           findExperiments(known);
         } catch {}
-        return { flags: { ...alone, ...figma }, experiments: Object.keys(alone), experimentNames: [...names], unset: unsetOf(known), signedIn };
+        return { flags: { ...alone, ...figma }, experiments: Object.keys(alone), experimentNames: [...names], switches, unset: unsetOf(known), signedIn };
       },
       set,
       reload,
@@ -373,6 +378,9 @@ pub struct Catalog {
     /// the code it's loaded, so it's given these too
     #[serde(default)]
     pub experiment_names: BTreeSet<String>,
+    /// The experiments a flag switches too, by the flag's name
+    #[serde(default)]
+    pub switches: BTreeMap<String, Vec<String>>,
     /// Read from a signed-in page: the account's own values. Otherwise
     /// those Figma gives everyone signed out
     pub signed_in: bool,
@@ -400,6 +408,7 @@ struct Read {
     flags: BTreeMap<String, bool>,
     experiments: Vec<String>,
     experiment_names: Vec<String>,
+    switches: BTreeMap<String, Vec<String>>,
     unset: Vec<String>,
     signed_in: bool,
 }
@@ -435,7 +444,9 @@ fn read_from_tabs(app: &AppHandle, known: &BTreeSet<String>) -> Option<(Catalog,
         if !flags.is_empty() {
             let experiments = read.experiments.into_iter().filter(|name| flags.contains_key(name)).collect();
             let experiment_names = read.experiment_names.into_iter().filter(|name| is_flag_name(name)).collect();
-            return Some((Catalog { flags, experiments, experiment_names, signed_in: read.signed_in, read_at: now() }, read.unset));
+            let mut switches = read.switches;
+            switches.retain(|flag, experiments| flags.contains_key(flag) && experiments.iter().all(|name| is_flag_name(name)));
+            return Some((Catalog { flags, experiments, experiment_names, switches, signed_in: read.signed_in, read_at: now() }, read.unset));
         }
     }
     None
@@ -618,7 +629,7 @@ mod tests {
     #[test]
     fn reads_a_cache_without_experiments() {
         let kept: Catalog = serde_json::from_str(r#"{"flags":{"a":true},"signedIn":true,"readAt":1}"#).unwrap();
-        assert!(kept.experiments.is_empty() && kept.experiment_names.is_empty());
+        assert!(kept.experiments.is_empty() && kept.experiment_names.is_empty() && kept.switches.is_empty());
         let next = serde_json::to_string(&Catalog { experiment_names: ["exp_a".to_owned()].into(), ..kept }).unwrap();
         assert!(serde_json::from_str::<Catalog>(&next).unwrap().experiment_names.contains("exp_a"));
     }
