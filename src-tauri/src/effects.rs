@@ -1238,7 +1238,8 @@ const PAGE_JS: &str = r##"(() => {
   // Keeps the button after Actions, or where the toolbar's layout puts it
   // (see toolbar.rs), as Figma draws its toolbar again
   const place = () => {
-    const actions = document.querySelector('[data-testid="Actions-tool"]');
+    // Figma's agent toolbar draws Dev Mode's Actions, hidden, first
+    const actions = [...document.querySelectorAll('[data-testid="Actions-tool"]')].find((button) => getComputedStyle(button).visibility !== "hidden") ?? document.querySelector('[data-testid="Actions-tool"]');
     const mine = button();
     const where = window.__ligmaToolbarEffects?.();
     const parent = where ? where.parent : actions?.parentElement;

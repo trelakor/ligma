@@ -145,6 +145,11 @@ pub struct Settings {
     pub toolbar_position: String,
     /// Figma's toolbars slimmer, with smaller buttons closer together
     pub toolbar_compact: bool,
+    /// Figma's mode switch: "figma", as Figma draws it for the account,
+    /// "switch", side by side, or "menu" (see toolbar.rs)
+    pub toolbar_mode_switch: String,
+    /// Figma's Agent button in the toolbar, on accounts that have it
+    pub toolbar_agent: bool,
     /// Copy and paste the adjustments of image fills, with Cmd+Shift+C in
     /// the image picker and Cmd+Shift+V, or from the picker's menu
     pub adjustments_clipboard: bool,
@@ -258,6 +263,8 @@ impl Default for Settings {
             toolbar_layouts: BTreeMap::new(),
             toolbar_position: "bottom".into(),
             toolbar_compact: false,
+            toolbar_mode_switch: "figma".into(),
+            toolbar_agent: true,
             adjustments_clipboard: true,
             adjustments_bar: true,
             three_d: true,

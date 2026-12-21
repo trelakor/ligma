@@ -31,6 +31,13 @@
 //! Mode toggle. A stylesheet hides it, with no reload, when the mode it
 //! goes to is hidden
 //!
+//! Accounts in Figma's agent toolbar test get the switch as a menu, an
+//! Agent button, and Actions opened in the toolbar itself. Ligma draws the
+//! switch side by side or as a menu as set, applies hidden modes and their
+//! order in the menu, and leaves the Agent button out if it's turned off,
+//! through the module that draws all three, rewritten as it loads (see
+//! `TOOLBELT`), with the other modules
+//!
 //! Hiding the mode a file is in switches it to the first one shown, in the
 //! switch's order, or the next if Figma doesn't take it. Only then: Figma
 //! puts some accounts in a mode on its own, and would put them back
@@ -71,7 +78,7 @@ use crate::settings::{Settings, ToolbarLayout};
 const PAGE_JS: &str = r##"(() => {
   if (location.hostname !== "www.figma.com" || window.top !== window || !window.__ligmaModules) return;
   const KEY = "ligma-toolbar-modes";
-  const normal = (next) => ({ hidden: [], modeOrder: [], layouts: {}, position: "bottom", compact: false, ...next });
+  const normal = (next) => ({ hidden: [], modeOrder: [], layouts: {}, position: "bottom", compact: false, modeSwitch: "figma", agent: true, ...next });
   let state = normal(__LIGMA_TOOLBAR_MODES__);
   let known = { tools: {}, ...state.known };
   try {
@@ -80,7 +87,8 @@ const PAGE_JS: &str = r##"(() => {
   } catch {}
   const orderOf = (mode) => state.layouts[mode]?.order ?? [];
   const hiddenOf = (mode) => state.layouts[mode]?.hidden ?? [];
-  const custom = () => !!(state.hidden.length || state.modeOrder.length || Object.keys(state.layouts).some((mode) => orderOf(mode).length || hiddenOf(mode).length));
+  const custom = () =>
+    !!(state.hidden.length || state.modeOrder.length || state.modeSwitch !== "figma" || !state.agent || Object.keys(state.layouts).some((mode) => orderOf(mode).length || hiddenOf(mode).length));
   const listeners = new Set();
   const subscribe = (listener) => {
     listeners.add(listener);
@@ -134,6 +142,14 @@ const PAGE_JS: &str = r##"(() => {
   // is `{ mode, icon, label }`, `mode` one of "illustration" (Draw),
   // "design", "metronome" (Motion) and "handoff" (Dev Mode)
   const MODULE = (source) => source.includes('"toolbelt-mode-segmented-control"');
+  // Figma's toolbar, as seen on 2026-12-20, where it draws the mode
+  // switch, `(0,_.jsx)(sI,{showModePicker:eo,...})`, side by side or, on
+  // accounts trying Figma's agent toolbar, as a menu, the menu itself,
+  // `(0,_.jsx)(sA,{modes:S,activeMode:C,isLoadingMode:...})`, which
+  // isn't a module of its own, and that toolbar's Agent button, `(0,_.jsx)
+  // (oK,{showDisabledTools:B,modeWhileSwitching:...})`. Each is drawn
+  // through `__ligmaToolbarWrap` instead
+  const TOOLBELT = (source) => source.includes('"design-toolbelt-mode-picker"');
   // The quick toggle's module: atoms, among them the modes the picker
   // lists, most recently used first (so the one you're in first), derived
   // from the others: `(0,r.eU)(e=>{...return e(a).filter(e=>"metronome"===
@@ -233,44 +249,83 @@ const PAGE_JS: &str = r##"(() => {
 
   // The mode the switch was last drawn in
   let drawnMode = null;
+  // What the switch, side by side or a menu, does as it draws: keeps its
+  // props for `leave` and the mode for the rows, and hands back its modes
+  // without those hidden (but the one the file is in) and in their order
+  const drawSwitch = (react, props) => {
+    react.useSyncExternalStore(subscribe, getVersion);
+    shown = props;
+    // Motion draws Design's toolbar: the rows draw again for its own
+    activeMode = props.activeMode;
+    react.useEffect(() => {
+      if (props.activeMode === "metronome" || drawnMode === "metronome") redraw();
+      drawnMode = props.activeMode;
+    }, [props.activeMode]);
+    react.useEffect(() => () => {
+      if (shown === props) shown = null;
+    });
+    // Once, when the page reloaded for a hidden mode has drawn the file:
+    // Figma doesn't take a switch before
+    react.useEffect(() => {
+      const left = leaving;
+      leaving = [];
+      if (!left.length) return;
+      const ready = () => document.querySelector("canvas") && !document.querySelector('[class*="progress_bar--"]');
+      const wait = () => (ready() ? leave(left) : setTimeout(wait, 500));
+      wait();
+    }, []);
+    if (!Array.isArray(props.modes)) return null;
+    const kept = props.modes.filter((item) => item.mode === props.activeMode || !state.hidden.includes(item.mode));
+    return arrange(
+      kept.map((item) => item.mode),
+      state.modeOrder,
+    ).map((mode) => kept.find((item) => item.mode === mode));
+  };
+  // Figma's toolbar draws its mode switch, the switch's menu and the Agent
+  // button through this (see `TOOLBELT`): the switch side by side or as a
+  // menu, as set, the menu's modes as the switch's, and the Agent button
+  // only if it's shown
+  const wraps = new Map();
+  window.__ligmaToolbarWrap = (Component, kind) => {
+    // A function, or memo's object, as the switch is
+    if (!Component || (typeof Component !== "function" && typeof Component !== "object")) return Component;
+    if (wraps.has(Component)) return wraps.get(Component);
+    const Wrapped = (props) => {
+      // Found as it draws: Figma may draw this before Ligma's handed React
+      const react = (React ??= findReact());
+      if (kind === "menu") {
+        const modes = drawSwitch(react, props);
+        if (!modes) return react.createElement(Component, props);
+        return modes.length < 2 ? null : react.createElement(Component, { ...props, modes });
+      }
+      react.useSyncExternalStore(subscribe, getVersion);
+      if (kind === "agent") return state.agent ? react.createElement(Component, props) : null;
+      return react.createElement(Component, state.modeSwitch === "figma" || !("showModePicker" in props) ? props : { ...props, showModePicker: state.modeSwitch === "menu" });
+    };
+    Wrapped.displayName = `LigmaToolbar-${kind}`;
+    wraps.set(Component, Wrapped);
+    return Wrapped;
+  };
   let patched = false;
   const install = () => {
     patched = true;
     window.__ligmaModules.patch([
+      {
+        match: TOOLBELT,
+        source: (source) =>
+          source
+            .replace(/\(([\w$]+)(,\{showModePicker:)/, '(window.__ligmaToolbarWrap($1,"control")$2')
+            .replace(/\(([\w$]+)(,\{modes:[\w$]+,activeMode:[\w$]+,isLoadingMode:)/, '(window.__ligmaToolbarWrap($1,"menu")$2')
+            .replace(/\(([\w$]+)(,\{showDisabledTools:[\w$]+,modeWhileSwitching:)/, '(window.__ligmaToolbarWrap($1,"agent")$2'),
+      },
       {
         match: MODULE,
         getter: (Switch, react) => {
           if (typeof Switch !== "function" || !react || !String(Switch).includes("activeMode")) return Switch;
           React ??= react;
           const Modes = (props) => {
-            react.useSyncExternalStore(subscribe, getVersion);
-            shown = props;
-            // Motion draws Design's toolbar: the rows draw again for its own
-            activeMode = props.activeMode;
-            react.useEffect(() => {
-              if (props.activeMode === "metronome" || drawnMode === "metronome") redraw();
-              drawnMode = props.activeMode;
-            }, [props.activeMode]);
-            react.useEffect(() => () => {
-              if (shown === props) shown = null;
-            });
-            // Once, when the page reloaded for a hidden mode has drawn the
-            // file: Figma doesn't take a switch before
-            react.useEffect(() => {
-              const left = leaving;
-              leaving = [];
-              if (!left.length) return;
-              const ready = () => document.querySelector("canvas") && !document.querySelector('[class*="progress_bar--"]');
-              const wait = () => (ready() ? leave(left) : setTimeout(wait, 500));
-              wait();
-            }, []);
-            if (!Array.isArray(props.modes)) return react.createElement(Switch, props);
-            const kept = props.modes.filter((item) => item.mode === props.activeMode || !state.hidden.includes(item.mode));
-            const modes = arrange(
-              kept.map((item) => item.mode),
-              state.modeOrder,
-            ).map((mode) => kept.find((item) => item.mode === mode));
-            if (modes.every((item, i) => item === props.modes[i]) && modes.length === props.modes.length) return react.createElement(Switch, props);
+            const modes = drawSwitch(react, props);
+            if (!modes || (modes.every((item, i) => item === props.modes[i]) && modes.length === props.modes.length)) return react.createElement(Switch, props);
             if (modes.length < 2) return null;
             return react.createElement(Switch, { ...props, modes });
           };
@@ -417,6 +472,8 @@ const PAGE_JS: &str = r##"(() => {
   const HAS_TOOLS = ':has([data-testid="toolbelt-tracked-group"], [data-testid="toolbelt-pinned-selection-tools"])';
   const MAIN = `${WRAPPER} > ${HAS_TOOLS}`;
   const OVER = `${WRAPPER} > :not(${HAS_TOOLS})`;
+  // The mode switch as a menu, its chevron its last part
+  const PICKER = '[data-testid="design-toolbelt-mode-picker"]';
   const ZOOM = 0.84;
   const ON_END = `:is([${PLACED}^="left"], [${PLACED}^="right"])`;
   const onEnd = () => /^(left|right)/.test(state.position);
@@ -454,8 +511,8 @@ const PAGE_JS: &str = r##"(() => {
     html${ON_END} ${MAIN} { rotate: 90deg; }
     ${Object.entries(CORNERS).map(([position, [origin, by]]) => `html[${PLACED}="${position}"] ${MAIN} { transform-origin: ${origin}; translate: ${by}; }`).join("\n")}
     html${ON_END} ${MAIN} :is(button:not([data-tooltip^="set-tool-"]), fieldset) svg { rotate: -90deg; }
-    html[${PLACED}^="left"] ${MAIN} button[data-testid$="-chevron"] svg { rotate: -180deg; }
-    html[${PLACED}^="right"] ${MAIN} button[data-testid$="-chevron"] svg { rotate: 0deg; }
+    html[${PLACED}^="left"] ${MAIN} :is(button[data-testid$="-chevron"], ${PICKER} > span:last-child) svg { rotate: -180deg; }
+    html[${PLACED}^="right"] ${MAIN} :is(button[data-testid$="-chevron"], ${PICKER} > span:last-child) svg { rotate: 0deg; }
     html${ON_END} ${OVER} { position: fixed !important; inset: auto !important; height: auto !important; bottom: calc((${edge("bottom")} + 12px) / ${zoom}) !important; }
     html[${PLACED}^="left"] ${OVER} { left: calc((${edge("left")} + 20px + 48px * ${zoom}) / ${zoom}) !important; }
     html[${PLACED}^="right"] ${OVER} { right: calc((${edge("right")} + 20px + 48px * ${zoom}) / ${zoom}) !important; }
@@ -486,7 +543,9 @@ const PAGE_JS: &str = r##"(() => {
   // over the bar: beside the bar instead, level with the tool's group
   const aside = () => {
     const open = document.querySelector(`${MAIN} [aria-expanded="true"][aria-controls]`);
-    const menu = open && document.getElementById(open.getAttribute("aria-controls"))?.closest('[style*="position: absolute"], [style*="position: fixed"]');
+    const popup = open && document.getElementById(open.getAttribute("aria-controls"));
+    // Placed by its own style, or, as the mode switch's menu, by a class
+    const menu = popup && (popup.closest('[style*="position: absolute"], [style*="position: fixed"]') ?? (/^(absolute|fixed)$/.test(getComputedStyle(popup).position) ? popup : null));
     const bar = document.querySelector(MAIN)?.getBoundingClientRect();
     if (!menu || !bar) return;
     const { width, height } = menu.getBoundingClientRect();
@@ -521,15 +580,26 @@ const PAGE_JS: &str = r##"(() => {
       frame = 0;
       if (!watch) return;
       edges();
+      mark();
       if (onEnd()) aside();
     });
+  };
+  // Figma's agent toolbar opens Actions in the toolbar itself, a panel
+  // that can't stand on end and keeps its list at the bottom middle: it
+  // opens in Figma's place
+  const PANEL = `${WRAPPER} [data-testid="quick-actions-v2"]`;
+  const mark = () => {
+    const root = document.documentElement;
+    const at = state.position === "bottom" || document.querySelector(PANEL) ? null : state.position;
+    if (root.getAttribute(PLACED) === at) return;
+    if (at) root.setAttribute(PLACED, at);
+    else root.removeAttribute(PLACED);
   };
   const place = () => {
     const root = document.documentElement;
     root.toggleAttribute(COMPACT, !!state.compact);
     const moved = state.position !== "bottom";
-    if (moved) root.setAttribute(PLACED, state.position);
-    else root.removeAttribute(PLACED);
+    mark();
     if (moved && !watch) {
       watch = { canvas: null, resize: new ResizeObserver(tick), mutations: new MutationObserver(tick) };
       watch.mutations.observe(document, { childList: true, subtree: true });
@@ -664,7 +734,7 @@ const PAGE_JS: &str = r##"(() => {
     return toolbars;
   };
   const readModes = () => {
-    const control = document.querySelector('[data-testid="toolbelt-mode-segmented-control"], [class*="toolbelt_mode_segmented_control--container"]');
+    const control = document.querySelector('[data-testid="toolbelt-mode-segmented-control"], [class*="toolbelt_mode_segmented_control--container"], [data-testid="design-toolbelt-mode-picker"]');
     const props = outermost(fiberOf(control), (p) => Array.isArray(p.modes) && "activeMode" in p);
     return props?.modes.map((item) => ({ mode: item.mode, name: String(item.label ?? item.mode), icon: item.icon })) ?? null;
   };
@@ -814,12 +884,12 @@ const PAGE_JS: &str = r##"(() => {
     location.reload();
   };
   // Too late for a module, once it has loaded without being wrapped
-  const late = () => [MODULE, ROW, GROUP].some((match) => window.__ligmaModules.arrived(match));
+  const late = () => [TOOLBELT, MODULE, ROW, GROUP].some((match) => window.__ligmaModules.arrived(match));
 
   const apply = (next) => {
     next = normal(next);
     const was = state;
-    const changed = ["hidden", "modeOrder", "layouts"].some((key) => JSON.stringify(next[key]) !== JSON.stringify(was[key]));
+    const changed = ["hidden", "modeOrder", "layouts", "modeSwitch", "agent"].some((key) => JSON.stringify(next[key]) !== JSON.stringify(was[key]));
     const newly = next.hidden.filter((mode) => !was.hidden.includes(mode));
     state = next;
     // Where the bars sit and how big is all stylesheet, with nothing to
@@ -841,10 +911,10 @@ const PAGE_JS: &str = r##"(() => {
   // Where Ligma's Effects button goes (see effects.rs), a slot of Design's
   // toolbar (and Motion's) of its own, after Actions unless moved: `{
   // hidden }`, or `{ parent, after }`, the element it follows, null to go
-  // first. Undefined while the layout is Figma's, or the toolbar can't be
-  // read, for it to go after Actions
+  // first. Read whether or not the layout is Figma's: Figma's agent
+  // toolbar draws Dev Mode's Actions first. Undefined if the toolbar can't
+  // be read, for it to go after Actions
   window.__ligmaToolbarEffects = () => {
-    if (!patched) return undefined;
     for (const row of document.querySelectorAll(ROWS)) {
       const props = outermost(fiberOf(row), (p) => "editorTheme" in p && "children" in p);
       const toolbar = toolbarOf(props?.children);
@@ -933,7 +1003,15 @@ struct Layout {
     /// compact
     position: &'static str,
     compact: bool,
+    /// The mode switch, one of `MODE_SWITCHES`, and whether the Agent
+    /// button shows
+    mode_switch: &'static str,
+    agent: bool,
 }
+
+/// The mode switch as Figma draws it for the account, side by side, or as
+/// a menu
+const MODE_SWITCHES: [&str; 3] = ["figma", "switch", "menu"];
 
 /// The places the toolbars can sit, the first Figma's own. Those starting
 /// "left" or "right" stand them on end at that side, in its middle or at
@@ -978,6 +1056,8 @@ fn layout(settings: &Settings) -> Layout {
         layouts: settings.toolbar_layouts.clone(),
         position: POSITIONS.into_iter().find(|&position| position == settings.toolbar_position).unwrap_or(POSITIONS[0]),
         compact: settings.toolbar_compact,
+        mode_switch: MODE_SWITCHES.into_iter().find(|&switch| switch == settings.toolbar_mode_switch).unwrap_or(MODE_SWITCHES[0]),
+        agent: settings.toolbar_agent,
     }
 }
 

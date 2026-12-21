@@ -9,6 +9,9 @@ Every release needs a section here, headed `## <version> - <date>`, before it's 
 - Click a mode in the switch to arrange its own toolbar: Draw, Design, Motion and Dev Mode each keep their own. Draw's pen, brush and pencil move together and hide one by one, and with Effects on, its button moves and hides like the rest.
 - Position, under Tools and modes, moves Figma's toolbar off the bottom of the canvas: to the top, a corner, or standing on end at the left or right, in the middle or at either end. Pick a place on the small canvas, or move between them with the arrow keys. Its icons stay upright, its menus and tooltips open away from the edge it's on, and the bar Figma shows over it for a selected image goes to the bottom beside it.
 - Compact toolbar makes Figma's toolbar smaller, with its tools closer together.
+- Mode switch shows Figma's modes side by side or in a menu, whichever Figma gave your account. Hidden modes and their order apply in the menu too.
+- Agent button hides the Agent button Figma adds to the toolbar on some accounts.
+- On accounts where Figma moved Actions' search into the toolbar, Ligma's Effects button shows again, development plugins show and turn up in searches, and the toolbar comes back to the bottom while Actions is open.
 - Arranging the toolbar works again with Figma's latest toolbar, which put Move in a place of its own that stays first.
 - The settings window is wider, and What's New's demos with it.
 

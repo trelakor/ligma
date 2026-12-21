@@ -1084,6 +1084,18 @@
         </span>
         <input type="checkbox" class="switch" id="toolbar-compact">
       </label>
+      <label class="row" data-keywords="toolbar modes switch menu dropdown picker segmented draw design motion dev mode">
+        <span class="label">Mode switch<span class="tag">Reloads open files</span>
+          <div class="hint">Figma's modes side by side or in a menu. Some accounts get the menu from Figma.</div>
+        </span>
+        <button type="button" class="picker" id="toolbar-mode-switch" aria-haspopup="listbox" aria-expanded="false" data-options='[["figma","As Figma shows it"],["switch","Side by side"],["menu","Menu"]]'><span class="picker-label"></span><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m5.5 7 2.5 2.5L10.5 7" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+      </label>
+      <label class="row" data-keywords="toolbar agent ai assistant button hide remove">
+        <span class="label">Agent button<span class="tag">Reloads open files</span>
+          <div class="hint">Figma's Agent button in the toolbar, on accounts that have it</div>
+        </span>
+        <input type="checkbox" class="switch" id="toolbar-agent">
+      </label>
       <label class="row" data-keywords="pencil procreate draw tool">
         <span class="label">Lasso fill<span class="tag">Editable files</span>
           <div class="hint">Under Pencil: draw around an area to fill it, like Procreate</div>
@@ -1548,7 +1560,7 @@
     });
   }
   for (const el of document.querySelectorAll(".picker[data-options]")) picker(el);
-  const fields = ["restore", "system-title-bar", "previews", "split-view", "uniform-split", "sleep", "sleep-after", "limit", "max-hidden", "snapshots", "game-mode", "figma-notifications", "whats-new-after-updates", "discord", "discord-file", "discord-hide-files", "discord-tool", "discord-invites", "discord-join-requests", "rail-plugins", "rail-widgets", "actions-plugins-tab", "layer-previews", "frame-colors", "frame-palette", "frame-tint", "adjustments-clipboard", "adjustments-bar", "color-adjustments", "three-d", "hide-free-ai-actions", "local-remove-background", "use-background-model", "local-vectorize", "local-select-object", "local-heal", "local-upscale", "image-bar-icons", "copy-as-code", "lasso-fill", "toolbar-compact", "effects-library", "classic-home", "new-home", "new-home-start", "new-home-tab-search", "ligma-mcp"];
+  const fields = ["restore", "system-title-bar", "previews", "split-view", "uniform-split", "sleep", "sleep-after", "limit", "max-hidden", "snapshots", "game-mode", "figma-notifications", "whats-new-after-updates", "discord", "discord-file", "discord-hide-files", "discord-tool", "discord-invites", "discord-join-requests", "rail-plugins", "rail-widgets", "actions-plugins-tab", "layer-previews", "frame-colors", "frame-palette", "frame-tint", "adjustments-clipboard", "adjustments-bar", "color-adjustments", "three-d", "hide-free-ai-actions", "local-remove-background", "use-background-model", "local-vectorize", "local-select-object", "local-heal", "local-upscale", "image-bar-icons", "copy-as-code", "lasso-fill", "toolbar-compact", "toolbar-mode-switch", "toolbar-agent", "effects-library", "classic-home", "new-home", "new-home-start", "new-home-tab-search", "ligma-mcp"];
   // Where you are in the file, per product: switch and setting
   const whereFields = {
     "discord-page": "discordShowPage",
@@ -2305,6 +2317,8 @@
     $("copy-as-code").checked = settings.copyAsCode;
     $("lasso-fill").checked = settings.lassoFill;
     $("toolbar-compact").checked = settings.toolbarCompact;
+    $("toolbar-mode-switch").value = settings.toolbarModeSwitch;
+    $("toolbar-agent").checked = settings.toolbarAgent;
     showPosition();
     $("effects-library").checked = settings.effectsLibrary;
     showLayout();
@@ -2415,6 +2429,8 @@
       copyAsCode: $("copy-as-code").checked,
       lassoFill: $("lasso-fill").checked,
       toolbarCompact: $("toolbar-compact").checked,
+      toolbarModeSwitch: $("toolbar-mode-switch").value,
+      toolbarAgent: $("toolbar-agent").checked,
       effectsLibrary: $("effects-library").checked,
       classicHome: $("classic-home").checked,
       ligmaHome: $("new-home").checked,
