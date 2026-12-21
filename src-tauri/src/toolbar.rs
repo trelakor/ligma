@@ -899,7 +899,9 @@ const PAGE_JS: &str = r##"(() => {
     restyle();
     redraw();
     if (newly.length) {
-      if (patched || !window.__ligmaModules.arrived(MODULE)) leave(newly);
+      // Left now, unless the page reloads first to wrap the toolbar, then
+      // as it's drawn again
+      if (patched || !late()) leave(newly);
       else leaving = [...new Set([...leaving, ...newly])].filter((mode) => state.hidden.includes(mode));
     }
     if (!custom() || patched) return;

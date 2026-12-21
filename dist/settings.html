@@ -2885,7 +2885,9 @@
   const slots = () => {
     const design = editMode === "design" || editMode === "metronome";
     const toolbar = reported?.toolbars?.[design ? "design" : editMode];
-    const list = Array.isArray(toolbar) ? [...toolbar] : [];
+    // What a page reported, as far as it makes sense, from a toolbar.json
+    // that can be older than this Settings or edited by hand
+    const list = Array.isArray(toolbar) ? toolbar.filter((slot) => typeof slot?.id === "string" && Array.isArray(slot.tools) && slot.tools.length && slot.tools.every((tool) => tool && typeof tool === "object")) : [];
     if (design && list.length && settings.effectsLibrary) {
       const actions = list.findIndex((slot) => slot.id === "Actions");
       list.splice(actions >= 0 ? actions + 1 : list.length, 0, EFFECTS);
@@ -3050,7 +3052,17 @@
     }
   };
 
+  // The editor's drawn whenever settings show, so one that can't be drawn
+  // leaves the rest of Settings working
   const renderLayout = () => {
+    try {
+      drawLayout();
+    } catch (error) {
+      console.warn("Couldn't draw the toolbar:", error);
+      $("layout-bar").replaceChildren(node("span", { className: "empty", textContent: "Open a design file to see this toolbar here" }));
+    }
+  };
+  const drawLayout = () => {
     const bar = $("layout-bar");
     const active = document.activeElement;
     const focused = active?.closest?.("#layout-stage [data-id], #layout-stage [data-key]");

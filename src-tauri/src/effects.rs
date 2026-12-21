@@ -850,9 +850,20 @@ const PAGE_JS: &str = r##"(() => {
     const fourth = tiles[COLUMNS * 3]?.cell;
     if (fourth) body.style.maxHeight = `${Math.floor(fourth.getBoundingClientRect().top - body.getBoundingClientRect().top) - 2}px`;
     const box = anchor.getBoundingClientRect();
-    menu.style.left = `${Math.max(8, Math.min(innerWidth - menu.offsetWidth - 8, box.left + box.width / 2 - menu.offsetWidth / 2))}px`;
-    menu.style.top = `${Math.max(8, from ? Math.min(innerHeight - menu.offsetHeight - 8, box.bottom + 4) : box.top - menu.offsetHeight - 12)}px`;
-    if (from) menu.style.left = `${Math.max(8, box.right - menu.offsetWidth)}px`;
+    const [width, height] = [menu.offsetWidth, menu.offsetHeight];
+    const across = (at) => `${Math.max(8, Math.min(innerWidth - width - 8, at))}px`;
+    const down = (at) => `${Math.max(8, Math.min(innerHeight - height - 8, at))}px`;
+    // Off the toolbar, on its canvas side, wherever it's been moved (see
+    // toolbar.rs)
+    const placed = from ? "" : (document.documentElement.getAttribute("data-ligma-toolbar") ?? "bottom");
+    if (from) [menu.style.left, menu.style.top] = [`${Math.max(8, box.right - width)}px`, down(box.bottom + 4)];
+    else if (/^(left|right)/.test(placed)) {
+      menu.style.left = across(placed.startsWith("left") ? box.right + 12 : box.left - width - 12);
+      menu.style.top = down(box.top + box.height / 2 - height / 2);
+    } else {
+      menu.style.left = across(box.left + box.width / 2 - width / 2);
+      menu.style.top = down(placed.startsWith("top") ? box.bottom + 12 : box.top - height - 12);
+    }
     // Held at its first height, so searching doesn't move it
     menu.style.height = `${menu.offsetHeight}px`;
     filter();
