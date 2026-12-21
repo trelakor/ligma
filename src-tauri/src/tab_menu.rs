@@ -59,6 +59,9 @@ struct Open {
     at: PhysicalPosition<f64>,
     /// The window it's for, which it's kept above
     owner: Window,
+    /// Where `owner` was when it was asked for, so a move while the menu
+    /// is drawn dismisses it too (see `watch`)
+    owner_at: Option<PhysicalPosition<i32>>,
 }
 
 static OPEN: Mutex<Option<Open>> = Mutex::new(None);
@@ -79,12 +82,13 @@ pub fn show(app: &AppHandle, tab: u32, items: Vec<Item>, extras: Extras, pick: P
     let Some(owner) = crate::tabs::window_of(app, tab).or_else(|| crate::tabs::focused_window(app)) else {
         return Ok(());
     };
+    let owner_at = owner.inner_position().ok();
     // Numbered under the lock, so of two menus opened at once the one kept
     // is the later
     {
         let mut open = OPEN.lock().unwrap();
         let seq = SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-        *open = Some(Open { tab, seq, items, extras, pick, at, owner: owner.clone() });
+        *open = Some(Open { tab, seq, items, extras, pick, at, owner: owner.clone(), owner_at });
     }
     let _making = MAKING.lock().unwrap();
     // Any menu still up goes until this one is drawn
@@ -254,8 +258,8 @@ pub async fn menu_ready(app: AppHandle, webview: Webview, seq: u64, width: f64, 
     if !from_menu(&webview) {
         return;
     }
-    let open = OPEN.lock().unwrap().as_ref().filter(|open| open.seq == seq).map(|open| (open.at, open.owner.clone()));
-    let Some((at, owner)) = open else {
+    let open = OPEN.lock().unwrap().as_ref().filter(|open| open.seq == seq).map(|open| (open.at, open.owner.clone(), open.owner_at));
+    let Some((at, owner, owner_at)) = open else {
         return;
     };
     let Some(window) = app.get_webview_window(WINDOW) else {
@@ -303,16 +307,15 @@ pub async fn menu_ready(app: AppHandle, webview: Webview, seq: u64, width: f64, 
             hide_window(&handle);
             return;
         }
-        std::thread::spawn(move || watch(&handle, seq, &owner, &window));
+        std::thread::spawn(move || watch(&handle, seq, &owner, owner_at, &window));
     });
 }
 
-/// Hides menu `seq` once its window minimizes, hides or moves, or, on
+/// Hides menu `seq` once its window minimizes, hides or moves from `start`, or, on
 /// Windows, once the menu isn't the window in front. Losing focus hides it
 /// too, but under load a menu can be shown after the click elsewhere that
 /// should have dismissed it, and then it never gets focus to lose
-fn watch(app: &AppHandle, seq: u64, owner: &Window, window: &WebviewWindow) {
-    let start = owner.inner_position().ok();
+fn watch(app: &AppHandle, seq: u64, owner: &Window, start: Option<PhysicalPosition<i32>>, window: &WebviewWindow) {
     #[cfg(windows)]
     let mut was_foreground = false;
     #[cfg(not(windows))]
