@@ -124,6 +124,8 @@ pub const PAGE_JS: &str = r##"(() => {
   // Time on screen only: a hidden tab's page runs slowly, and a tab
   // loading behind others has all the time it needs
   let since = null;
+  // Hidden and shown again between checks counts from the showing
+  document.addEventListener("visibilitychange", () => (since = null));
   setInterval(() => {
     if (document.visibilityState !== "visible" || !loading()) {
       since = null;
