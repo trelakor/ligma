@@ -198,6 +198,10 @@ pub struct Settings {
     /// of Figma's actions, by its name, or Ligma's, as "ligma:new-tab", the
     /// shortcuts that run it in place of its own. An empty list for none
     pub keyboard_shortcuts: BTreeMap<String, Vec<String>>,
+    /// Figma's feature flags switched in Settings > Figma Flags, by name,
+    /// over the values Figma gives the account (see figma_flags.rs).
+    /// Flags not named keep Figma's
+    pub figma_flags: BTreeMap<String, bool>,
 }
 
 impl Default for Settings {
@@ -265,6 +269,7 @@ impl Default for Settings {
             ligma_home_new_tab_search: true,
             ligma_mcp: true,
             keyboard_shortcuts: BTreeMap::new(),
+            figma_flags: BTreeMap::new(),
         }
     }
 }
@@ -583,6 +588,7 @@ pub fn change(app: &AppHandle, settings: Settings) -> Result<(), String> {
     crate::effects::apply_settings(app, &settings);
     crate::mcp_bridge::apply_settings(app, &settings);
     crate::keyboard::apply_settings(app, &settings);
+    crate::figma_flags::apply_settings(app, &settings);
     let plugins_changed = {
         let current = app.state::<Current>();
         let mut current = current.0.lock().unwrap();
