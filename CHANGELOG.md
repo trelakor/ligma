@@ -2,6 +2,17 @@
 
 Every release needs a section here, headed `## <version> - <date>`, before it's tagged. The release workflow puts that section in the GitHub release notes and fails without it.
 
+## 0.50.0 - 2026-12-21
+
+- Settings > Keyboard changes the shortcut of any Figma action, and of Ligma's own: new, close and switch tabs, show Home or a tab by its place, reload, pin, copy a tab's link, open it in the browser or a window of its own, close other tabs, and open settings. Click a shortcut to change it, its × to remove it, or + to add one, then press the keys. An action can have several.
+- Each action says where it is in Figma's menus and the other words Figma's Actions search finds it by, which the filter searches too. Filter with the keyboard button by pressing a shortcut to see what it runs, or show only what's changed.
+- Keys another action has ask first: Keep Both runs every action on them, and Replace takes them off the other. A change applies at once, in open files too and in every editor that has the action, and Figma's menus and tooltips show it.
+- Settings > Figma Flags switches Figma's feature flags, which turn its features and experiments on and off for each account. As on Chrome's flags page, each flag is Default, Figma's value for your account, or On or Off in its place, and On and Off hold even if Figma changes its value later. Reset All sets every flag back to Default.
+- Each flag shows a title and what it does, from figma-flags (github.com/trelakor/figma-flags), which reads every flag Figma sends every few hours and writes them from Figma's own code. Descriptions that aren't certain say so, and why. Flags are grouped by area, and the filter finds them by any word of their title, description or name.
+- Files take changed flags when they load, and Reload Files reloads the open ones. Flags are Figma's internal switches, so most do nothing visible, some only work for Figma staff, and some can stop files from opening.
+- A file no longer stays stuck on Figma's loading screen when one of Figma's scripts or stylesheets fails to download. Ligma downloads it again, and if that keeps failing, or the loading screen sits for 3 minutes, reloads the tab, at most twice in 10 minutes.
+- A tab's menu no longer stays on screen when its window loses focus, minimizes or moves, or when menus are opened quickly one after another.
+
 ## 0.49.0 - 2026-12-20
 
 - Ligma adjustments, in Settings > Images > Adjustments, adds adjustments to image fills and strokes, in a section of their own under the sliders of Figma's image picker: Levels, Curves, Presence (Texture, Clarity, Dehaze), Sharpen, Vibrance, Hue/Saturation, Color Balance, Black & White, Photo Filter, Channel Mixer, Color Lookup, Selective Color, Vignette, Invert and Gradient Map. It's on until you switch it off.
