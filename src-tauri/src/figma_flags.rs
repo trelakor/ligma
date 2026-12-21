@@ -87,12 +87,16 @@ const PAGE_JS: &str = r##"(() => {
     const booleans = booleansOf(value);
     return booleans.length === 1 && !("enabled" in value) ? booleans[0] : null;
   };
-  // The experiments that go with a flag, by name, each with the part of
-  // its value to switch, or null for `switchOf`. An experiment with
-  // several has a row for each, `name.part`
+  // The experiments a name switches, each with the part of its value, or
+  // null for `switchOf`: those that go with a flag, or only the one named.
+  // An experiment's other parts are named `name.part`
   const pairsOf = (name) => {
-    const pairs = [name, `exp_${name}`, `${name}_experiment`].map((each) => [each, null]);
-    if (Object.hasOwn(LINKED, name)) pairs.push(LINKED[name]);
+    const pairs = [[name, null]];
+    if (Object.hasOwn(figma, name)) {
+      pairs.push([`exp_${name}`, null], [`${name}_experiment`, null]);
+      if (Object.hasOwn(LINKED, name)) pairs.push(LINKED[name]);
+      return pairs;
+    }
     const dot = name.lastIndexOf(".");
     if (dot > 0) pairs.push([name.slice(0, dot), name.slice(dot + 1)]);
     return pairs;
@@ -123,6 +127,8 @@ const PAGE_JS: &str = r##"(() => {
           const config = values.dynamic_configs?.[gateKey(each, values.hash_used)];
           const part = isExperiment(config) && (linked ?? switchOf(config.value));
           if (!part) continue;
+          // A `name.part` only switches a part that's there
+          if (linked && !Object.hasOwn(figma, name) && typeof config.value?.[part] !== "boolean") continue;
           config.value = { ...config.value, [part]: on };
           // How Statsig marks a value set by hand, which Figma takes from
           // an account that isn't in the experiment too
@@ -160,7 +166,7 @@ const PAGE_JS: &str = r##"(() => {
       }
     }
   };
-  // The experiments with no flag, by name, and whether they're on. Looks
+  // The experiments' parts with no flag, by name, and whether they're on. Looks
   // through the modules loaded since the last time for names whose hash
   // is an experiment's
   const alone = {};
@@ -178,11 +184,11 @@ const PAGE_JS: &str = r##"(() => {
         if (seen.has(name)) continue;
         seen.add(name);
         const experiment = experiments.get(gateKey(name, hashUsed));
-        if (!experiment || paired.has(name)) continue;
-        const only = switchOf(experiment.value);
-        for (const part of only ? [only] : booleansOf(experiment.value)) {
-          if (typeof experiment.value[part] !== "boolean" || paired.has(`${name}.${part}`)) continue;
-          alone[only ? name : `${name}.${part}`] = experiment.value[part];
+        if (!experiment) continue;
+        const main = switchOf(experiment.value);
+        for (const part of booleansOf(experiment.value)) {
+          const row = part === main ? name : `${name}.${part}`;
+          if (!paired.has(row) && !paired.has(`${name}.${part}`)) alone[row] = experiment.value[part];
         }
       }
     }

@@ -3271,7 +3271,8 @@
     } else {
       // Flags changed here that Figma has stopped sending stay listed, to set back
       const names = [...new Set([...Object.keys(catalog.flags), ...Object.keys(changes)])].sort();
-      const key = names.join(",");
+      // Rows show which are experiments, found as files load more code
+      const key = [names, [...(catalog.experiments ?? [])].sort()].join(";");
       if (key !== flagNames) {
         flagNames = key;
         buildFlags(names);
