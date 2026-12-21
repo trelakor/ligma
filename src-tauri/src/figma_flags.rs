@@ -1,0 +1,381 @@
+//! Figma flags (Settings > Figma Flags): every feature flag Figma sends an
+//! account, each switched on or off as the user likes
+//!
+//! Figma turns its features on and off per account with flags, many of
+//! them experiments, and puts their values in the page it serves, in
+//! `INITIAL_OPTIONS`: `labmate_data.statsig` has every flag's value and
+//! `feature_flags` the ones that are on. Its code reads one or the other
+//! (`labmate_data` once `labmate_data_statsig_client_reads` is on) the
+//! first time any flag is asked for, then keeps that copy. The page sets
+//! `INITIAL_OPTIONS` itself, with `Object.assign(window, …)`, so `PAGE_JS`
+//! puts a setter there and writes the user's choices into both before
+//! anything reads them. Signed in, most gates are asked of Statsig's client
+//! instead, which starts from `statsig_bootstrap_values` in the same
+//! object, keyed by a hash of each name, so the setter writes them there
+//! too. That makes a change apply when a page loads
+//!
+//! The settings window lists the flags a loaded Figma page found before
+//! any change (`get_figma_flags`), so it shows what Figma gave this
+//! account. The last list read is kept in the cache folder for when no
+//! file is open
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Manager, Webview};
+
+use crate::settings::Settings;
+
+/// Runs in Figma tabs. `__LIGMA_FIGMA_FLAGS__` is `{ flags, rev }`: the
+/// flags switched in Settings, by name, when the tab was made. A page loaded
+/// later in the same tab may find a newer one in `localStorage`; the higher
+/// `rev` wins
+///
+/// `window.__ligmaFigmaFlags` has `read()`, Figma's own values from before
+/// the page's changes, `set(state)`, for a change in Settings, and
+/// `reload()`, which reloads the page if it loaded with other changes: now
+/// if it's on screen, otherwise once it is
+const PAGE_JS: &str = r##"(() => {
+  if (location.hostname !== "www.figma.com" || window.top !== window || window.__ligmaFigmaFlags) return;
+  const KEY = "ligma-figma-flags";
+  let state = __LIGMA_FIGMA_FLAGS__;
+  try {
+    const stored = JSON.parse(localStorage.getItem(KEY));
+    if (stored?.rev > state.rev) state = stored;
+  } catch {}
+
+  // Figma's values before any change, and the changes the page loaded with
+  let figma = null;
+  let signedIn = false;
+  let applied = null;
+  const isObject = (value) => value !== null && typeof value === "object";
+  // Statsig's key for a gate's name in `statsig_bootstrap_values`, with
+  // its `hash_used` (its JavaScript client's `_DJB2`)
+  const gateKey = (name, hash) => {
+    if (hash === "none") return name;
+    if (hash !== "djb2") return null;
+    let key = 0;
+    for (let i = 0; i < name.length; i++) {
+      key = (key << 5) - key + name.charCodeAt(i);
+      key &= key;
+    }
+    return String(key >>> 0);
+  };
+  const patch = (options) => {
+    if (!isObject(options)) return;
+    const flags = isObject(options.feature_flags) ? options.feature_flags : null;
+    const statsig = isObject(options.labmate_data?.statsig) ? options.labmate_data.statsig : null;
+    if (!flags && !statsig) return;
+    if (!figma) {
+      // Read from where Figma's code will read them (see the module's notes)
+      const labmate = flags?.labmate_data_statsig_client_reads === true && statsig;
+      figma = {};
+      for (const name of new Set([...Object.keys(statsig ?? {}), ...Object.keys(flags ?? {})])) {
+        figma[name] = (labmate ? statsig[name] : flags?.[name]) === true;
+      }
+      signedIn = !!options.user_data?.id;
+    }
+    // Signed in, Statsig's client starts from these and Figma asks it for
+    // most of its gates (`getFeatureGate`)
+    const boot = options.statsig_bootstrap_values;
+    const gateSets = (Array.isArray(boot) ? boot : [boot]).filter((values) => isObject(values?.feature_gates));
+    for (const [name, on] of Object.entries(state.flags)) {
+      if (flags) flags[name] = on;
+      if (statsig) statsig[name] = on;
+      for (const values of gateSets) {
+        const key = gateKey(name, values.hash_used);
+        if (key == null) continue;
+        const gate = values.feature_gates[key];
+        if (isObject(gate)) gate.value = on;
+        else values.feature_gates[key] = { name: key, value: on, rule_id: "default", id_type: "userID", secondary_exposures: [] };
+      }
+    }
+    applied = JSON.stringify(state.flags);
+  };
+  let options = window.INITIAL_OPTIONS;
+  try {
+    patch(options);
+    Object.defineProperty(window, "INITIAL_OPTIONS", {
+      configurable: true,
+      enumerable: true,
+      get: () => options,
+      set: (next) => {
+        options = next;
+        try {
+          patch(next);
+        } catch {}
+      },
+    });
+  } catch {}
+
+  let reloading = false;
+  let reloadWhenShown = false;
+  const stale = () => figma && applied !== JSON.stringify(state.flags);
+  // Says what it did, for Ligma's log
+  const reload = () => {
+    if (!figma) return "no flags";
+    if (reloading) return "reloading";
+    if (!stale()) return "up to date";
+    if (document.visibilityState !== "visible") {
+      reloadWhenShown = true;
+      return "once shown";
+    }
+    reloading = true;
+    location.reload();
+    return "reloading";
+  };
+  const sync = () => {
+    try {
+      const stored = JSON.parse(localStorage.getItem(KEY));
+      if (stored?.rev > state.rev) state = stored;
+    } catch {}
+  };
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible") return;
+    sync();
+    if (reloadWhenShown) reload();
+  });
+  // For the page's next load too
+  const set = (next) => {
+    state = next;
+    try {
+      localStorage.setItem(KEY, JSON.stringify(next));
+    } catch {}
+  };
+  Object.defineProperty(window, "__ligmaFigmaFlags", {
+    value: {
+      read: () => (figma ? { flags: figma, signedIn } : null),
+      set,
+      reload,
+      // Loaded with other flags, and not yet asked to reload
+      waiting: () => !!stale() && !reloadWhenShown && !reloading,
+      // As the tab is shown: `next` may be newer than what it has, if it
+      // was suspended, and files were asked to reload with `requested`
+      shown: (next, requested) => {
+        if (next.rev > state.rev) set(next);
+        if (requested >= state.rev) reload();
+      },
+    },
+  });
+})()"##;
+
+/// The flags switched in Settings,
+static FLAGS: Mutex<BTreeMap<String, bool>> = Mutex::new(BTreeMap::new());
+/// and when they last changed, for `PAGE_JS` to tell them from older ones
+/// in `localStorage`. Launch counts as a change
+static REV: AtomicU64 = AtomicU64::new(0);
+/// The `REV` files were last asked to reload with, for those that couldn't
+/// be told then (see `on_shown`)
+static RELOAD_REV: AtomicU64 = AtomicU64::new(0);
+
+/// Where the last list read is kept
+const CACHE: &str = "figma-flags.json";
+/// How long a tab has to answer
+const READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_millis() as u64)
+}
+
+fn state() -> String {
+    let flags = serde_json::to_string(&*FLAGS.lock().unwrap()).unwrap();
+    format!(r#"{{"flags":{flags},"rev":{}}}"#, REV.load(Ordering::Relaxed))
+}
+
+/// Flags Figma would never name: kept out of the settings, in case the page
+/// that sent them isn't Figma's
+fn is_flag_name(name: &str) -> bool {
+    (1..=128).contains(&name.len()) && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+/// Call at launch, before any tab
+pub fn init(settings: &Settings) {
+    *FLAGS.lock().unwrap() = settings.figma_flags.clone();
+    REV.store(now(), Ordering::Relaxed);
+}
+
+/// `PAGE_JS`, for a new Figma tab
+pub fn page_js() -> String {
+    PAGE_JS.replace("__LIGMA_FIGMA_FLAGS__", &state())
+}
+
+/// Sends changed flags to every loaded tab, for its next load
+pub fn apply_settings(app: &AppHandle, settings: &Settings) {
+    {
+        let mut flags = FLAGS.lock().unwrap();
+        if *flags == settings.figma_flags {
+            return;
+        }
+        *flags = settings.figma_flags.clone();
+    }
+    REV.store(now(), Ordering::Relaxed);
+    let script = format!("window.__ligmaFigmaFlags?.set({})", state());
+    for webview in crate::tabs::scriptable_tabs(app) {
+        let _ = webview.eval(&script);
+    }
+}
+
+/// For a tab as it's shown. One suspended when files were asked to reload,
+/// which can't run scripts, missed it, and its flags too
+pub fn on_shown(webview: &Webview) {
+    let script = format!("window.__ligmaFigmaFlags?.shown({}, {})", state(), RELOAD_REV.load(Ordering::Relaxed));
+    let _ = webview.eval(&script);
+}
+
+/// Figma's flags for this account, before Ligma's changes
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Catalog {
+    pub flags: BTreeMap<String, bool>,
+    /// Read from a signed-in page: the account's own values. Otherwise
+    /// those Figma gives everyone signed out
+    pub signed_in: bool,
+    /// When, in milliseconds since 1970
+    #[serde(default)]
+    pub read_at: u64,
+}
+
+/// What the settings window gets: the list, and whether an open file is
+/// still to reload for changes made to it
+#[derive(Serialize)]
+pub struct Listed {
+    #[serde(flatten)]
+    catalog: Catalog,
+    waiting: bool,
+}
+
+/// What a tab's `read()` sends
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Read {
+    flags: BTreeMap<String, bool>,
+    signed_in: bool,
+}
+
+/// Figma's flags from the first loaded tab that has them, the active
+/// file's first. Blocks for each tab's answer
+fn read_from_tabs(app: &AppHandle) -> Option<Catalog> {
+    let mut tabs = crate::tabs::scriptable_tabs(app);
+    if let Some(active) = crate::tabs::active_file(app) {
+        tabs.retain(|webview| webview.label() != active.webview.label());
+        tabs.insert(0, active.webview);
+    }
+    for webview in tabs {
+        let (tx, rx) = std::sync::mpsc::channel();
+        if webview.eval_with_callback("window.__ligmaFigmaFlags?.read() ?? null", move |json| drop(tx.send(json))).is_err() {
+            continue;
+        }
+        let Ok(json) = rx.recv_timeout(READ_TIMEOUT) else {
+            continue;
+        };
+        let Ok(Some(read)) = serde_json::from_str::<Option<Read>>(&json) else {
+            continue;
+        };
+        let flags: BTreeMap<String, bool> = read.flags.into_iter().filter(|(name, _)| is_flag_name(name)).collect();
+        if !flags.is_empty() {
+            return Some(Catalog { flags, signed_in: read.signed_in, read_at: now() });
+        }
+    }
+    None
+}
+
+/// Whether a loaded tab has other flags than Settings has now, and hasn't
+/// been asked to reload yet. Tabs are asked together, and have
+/// `READ_TIMEOUT` between them to answer
+fn waiting_in_tabs(app: &AppHandle) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut asked = 0;
+    for webview in crate::tabs::scriptable_tabs(app) {
+        let tx = tx.clone();
+        if webview.eval_with_callback("window.__ligmaFigmaFlags?.waiting() ?? false", move |json| drop(tx.send(json))).is_ok() {
+            asked += 1;
+        }
+    }
+    drop(tx);
+    let deadline = Instant::now() + READ_TIMEOUT;
+    for _ in 0..asked {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        match rx.recv_timeout(left) {
+            Ok(json) if json == "true" => return true,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    false
+}
+
+fn cache_path(app: &AppHandle) -> Option<std::path::PathBuf> {
+    Some(app.path().app_cache_dir().ok()?.join(CACHE))
+}
+
+fn read_cache(app: &AppHandle) -> Option<Catalog> {
+    serde_json::from_str(&std::fs::read_to_string(cache_path(app)?).ok()?).ok()
+}
+
+fn write_cache(app: &AppHandle, catalog: &Catalog) {
+    let Some(path) = cache_path(app) else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(error) = std::fs::write(&path, serde_json::to_string(catalog).unwrap()) {
+        log::warn!("Couldn't keep Figma's flags: {error}");
+    }
+}
+
+/// Figma's flags, for the settings window: from a loaded tab, or the last
+/// ones read when no tab has them. None before any Figma page has loaded
+#[tauri::command]
+pub async fn get_figma_flags(app: AppHandle, webview: Webview) -> Option<Listed> {
+    if !crate::settings::from_settings_window(&webview) {
+        return None;
+    }
+    let (read, waiting) = {
+        let app = app.clone();
+        tauri::async_runtime::spawn_blocking(move || (read_from_tabs(&app), waiting_in_tabs(&app))).await.ok()?
+    };
+    let catalog = match read {
+        Some(catalog) => {
+            write_cache(&app, &catalog);
+            catalog
+        }
+        None => read_cache(&app)?,
+    };
+    Some(Listed { catalog, waiting })
+}
+
+/// Reloads each Figma page that loaded with other flags than Settings has
+/// now, once it's on screen
+#[tauri::command]
+pub async fn reload_figma_flags(app: AppHandle, webview: Webview) {
+    if !crate::settings::from_settings_window(&webview) {
+        return;
+    }
+    RELOAD_REV.store(REV.load(Ordering::Relaxed), Ordering::Relaxed);
+    for webview in crate::tabs::scriptable_tabs(&app) {
+        let label = webview.label().to_owned();
+        let _ = webview.eval_with_callback("window.__ligmaFigmaFlags?.reload() ?? null", move |did| {
+            log::debug!("Figma flags in {label}: {did}");
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flag_names_are_figmas() {
+        assert!(is_flag_name("ai_assistant_nux"));
+        assert!(is_flag_name("ui3p_collab_tool_shortcuts_in_fd"));
+        assert!(!is_flag_name(""));
+        assert!(!is_flag_name("<script>"));
+        assert!(!is_flag_name(&"a".repeat(129)));
+    }
+}

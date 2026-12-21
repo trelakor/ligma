@@ -7,6 +7,7 @@
 //! the gear by the window controls elsewhere)
 //! edits the same file and applies each change right away
 
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
@@ -193,6 +194,10 @@ pub struct Settings {
     /// It was `mcpBridge`, off by default, with Figma MCP Bridge. That key
     /// is no longer read, so it's on for everyone once
     pub ligma_mcp: bool,
+    /// Figma's feature flags switched in Settings > Figma Flags, by name,
+    /// over the values Figma gives the account (see figma_flags.rs).
+    /// Flags not named keep Figma's
+    pub figma_flags: BTreeMap<String, bool>,
 }
 
 impl Default for Settings {
@@ -259,6 +264,7 @@ impl Default for Settings {
             ligma_home_start: "home".into(),
             ligma_home_new_tab_search: true,
             ligma_mcp: true,
+            figma_flags: BTreeMap::new(),
         }
     }
 }
@@ -576,6 +582,7 @@ pub fn change(app: &AppHandle, settings: Settings) -> Result<(), String> {
     crate::lasso::apply_settings(app, &settings);
     crate::effects::apply_settings(app, &settings);
     crate::mcp_bridge::apply_settings(app, &settings);
+    crate::figma_flags::apply_settings(app, &settings);
     let plugins_changed = {
         let current = app.state::<Current>();
         let mut current = current.0.lock().unwrap();
