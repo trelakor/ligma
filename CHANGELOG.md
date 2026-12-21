@@ -2,6 +2,13 @@
 
 Every release needs a section here, headed `## <version> - <date>`, before it's tagged. The release workflow puts that section in the GitHub release notes and fails without it.
 
+## 0.50.4 - 2026-12-21
+
+- Settings > Figma Flags lists Figma's experiments (A/B tests) with no flag of their own in a group above the flags, with titles and descriptions from figma-flags.
+- A flag that switches an experiment too names it in its row, and filtering by the experiment's name finds the flag.
+- A question mark beside a title replaces the Guess and Likely tags. Hover it to see why the description isn't certain.
+- A flag named like one of JavaScript's built-in properties can't leave the list empty or stop your changes from applying.
+
 ## 0.50.3 - 2026-12-21
 
 - Settings > Figma Flags overrides Figma's experiments (A/B tests) too. An account in an experiment got its feature whatever the flag said, so turning off `one_agent_ergonomics` and `uxp_ai_agent_in_quick_actions` left Figma's agent toolbar in place. Now it goes, and flags already turned off take effect once files reload.
