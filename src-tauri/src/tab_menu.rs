@@ -67,9 +67,6 @@ static SEQ: AtomicU64 = AtomicU64::new(0);
 /// window once it's built, so two menus opened quickly could each build
 /// one, and the one it doesn't keep is never hidden again
 static MAKING: Mutex<()> = Mutex::new(());
-/// Held while `menu_ready` places and shows a menu, so an earlier menu's
-/// can't show the window after a later one's has
-static SHOWING: Mutex<()> = Mutex::new(());
 /// The menu last shown, which losing focus dismisses
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 
@@ -82,8 +79,13 @@ pub fn show(app: &AppHandle, tab: u32, items: Vec<Item>, extras: Extras, pick: P
     let Some(owner) = crate::tabs::window_of(app, tab).or_else(|| crate::tabs::focused_window(app)) else {
         return Ok(());
     };
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed) + 1;
-    *OPEN.lock().unwrap() = Some(Open { tab, seq, items, extras, pick, at, owner: owner.clone() });
+    // Numbered under the lock, so of two menus opened at once the one kept
+    // is the later
+    {
+        let mut open = OPEN.lock().unwrap();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+        *open = Some(Open { tab, seq, items, extras, pick, at, owner: owner.clone() });
+    }
     let _making = MAKING.lock().unwrap();
     // Any menu still up goes until this one is drawn
     hide_window(app);
@@ -163,14 +165,19 @@ pub fn hide(app: &AppHandle) {
     hide_window(app);
 }
 
-/// Hides menu `seq`, unless a later one has been opened since
+/// Hides menu `seq`, unless a later one has been opened since. On the main
+/// thread, like showing one (see `menu_ready`), so a dismissal can't land
+/// after a later menu is shown and hide that
 fn dismiss(app: &AppHandle, seq: u64) {
-    let mut open = OPEN.lock().unwrap();
-    if open.as_ref().is_none_or(|open| open.seq == seq) {
-        open.take();
-        drop(open);
-        hide_window(app);
-    }
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let mut open = OPEN.lock().unwrap();
+        if open.as_ref().is_none_or(|open| open.seq == seq) {
+            open.take();
+            drop(open);
+            hide_window(&handle);
+        }
+    });
 }
 
 fn hide_window(app: &AppHandle) {
@@ -247,7 +254,6 @@ pub async fn menu_ready(app: AppHandle, webview: Webview, seq: u64, width: f64, 
     if !from_menu(&webview) {
         return;
     }
-    let _showing = SHOWING.lock().unwrap();
     let open = OPEN.lock().unwrap().as_ref().filter(|open| open.seq == seq).map(|open| (open.at, open.owner.clone()));
     let Some((at, owner)) = open else {
         return;
@@ -275,22 +281,30 @@ pub async fn menu_ready(app: AppHandle, webview: Webview, seq: u64, width: f64, 
             y = (y - h).max(top);
         }
     }
-    // No accent-colored border
-    #[cfg(windows)]
-    crate::frame::match_theme(&window);
-    let _ = window.set_size(LogicalSize::new(width, height));
-    let _ = window.set_position(PhysicalPosition::new(x.round() as i32, y.round() as i32));
-    set_owner(&window, &owner);
-    SHOWN.store(seq, Ordering::Relaxed);
-    let _ = window.show();
-    let _ = window.set_focus();
-    // Dismissed or replaced while it was being shown. A later menu shows
-    // itself
-    if !is_open_seq(seq) {
-        hide_window(&app);
-        return;
-    }
-    std::thread::spawn(move || watch(&app, seq, &owner, &window));
+    // On the main thread, in turn with `dismiss`, so an earlier menu's
+    // answer can't show the window after a later one's has
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if !is_open_seq(seq) {
+            return;
+        }
+        // No accent-colored border
+        #[cfg(windows)]
+        crate::frame::match_theme(&window);
+        let _ = window.set_size(LogicalSize::new(width, height));
+        let _ = window.set_position(PhysicalPosition::new(x.round() as i32, y.round() as i32));
+        set_owner(&window, &owner);
+        SHOWN.store(seq, Ordering::Relaxed);
+        let _ = window.show();
+        let _ = window.set_focus();
+        // Hidden from another thread while it was being shown. A later
+        // menu shows itself
+        if !is_open_seq(seq) {
+            hide_window(&handle);
+            return;
+        }
+        std::thread::spawn(move || watch(&handle, seq, &owner, &window));
+    });
 }
 
 /// Hides menu `seq` once its window minimizes, hides or moves, or, on
