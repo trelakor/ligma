@@ -864,6 +864,7 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
             }
         })
         .initialization_script(BEFOREUNLOAD_JS)
+        .initialization_script(crate::file_load::PAGE_JS)
         .initialization_script(crate::figma_flags::page_js())
         .initialization_script(crate::auth::PAGE_JS)
         .initialization_script(NEW_WINDOW_JS)

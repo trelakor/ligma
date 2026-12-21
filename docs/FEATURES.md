@@ -14,6 +14,7 @@ How Ligma behaves, in detail. For the short version, see the [README](../README.
 - Shortcuts: `Ctrl+T` (`Cmd+T` on macOS) new tab, `Ctrl+W` (`Cmd+W`) close tab, `Ctrl+Tab` / `Ctrl+Shift+Tab` switch tabs. While the settings window has focus, `Ctrl+W` (`Cmd+W`) closes it instead. Middle-click also closes a tab.
 - Background tabs give memory back, and while a game is in front every tab sleeps (game mode, see [Memory](MEMORY.md)).
 - A Design or FigJam file comes back where you left it after its tab sleeps, is reloaded or is reopened from last time: the same page, position and zoom, and mode. Ligma keeps them in the file's address, which Figma opens at, so there's no jump after it loads. Opening a file from Home does too, from the last place kept per file in the page's `localStorage`, while a link to a layer or page still goes there (see `src-tauri/src/view_state.rs`).
+- A file doesn't stay stuck on Figma's loading screen. When one of Figma's scripts or stylesheets fails to download, which Figma never notices for the script that starts its editor, Ligma downloads it again; if that keeps failing, or the loading screen sits for 3 minutes with Figma idle, the tab reloads, at most twice in 10 minutes (see `src-tauri/src/file_load.rs`).
 
 ## Browsing
 
