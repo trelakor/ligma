@@ -150,7 +150,7 @@ const PAGE_JS: &str = r##"(() => {
       const left = leaving;
       leaving = [];
       leave(left);
-    } else setTimeout(() => leaveByToggle(tries + 1), 500);
+    } else setTimeout(() => leaveByToggle(fileDrawn() ? tries + 1 : 0), 500);
   };
   const fileDrawn = () => !!document.querySelector("canvas") && !document.querySelector('[class*="progress_bar--"]');
   // The switch's module, as seen on 2026-10-29: `function f(e){let{modes:
@@ -293,6 +293,16 @@ const PAGE_JS: &str = r##"(() => {
         if (shown === props) shown = null;
       };
     });
+    // Gone with its file, unless another switch took its place: the next
+    // file's rows aren't in its mode
+    react.useEffect(
+      () => () => {
+        if (shown) return;
+        activeMode = drawnMode = null;
+        redraw();
+      },
+      [],
+    );
     // Once, when the page reloaded for a hidden mode has drawn the file:
     // Figma doesn't take a switch before
     react.useEffect(() => {
@@ -515,6 +525,23 @@ const PAGE_JS: &str = r##"(() => {
   // in the toolbar (see `mark`)
   const placed = () => document.documentElement.getAttribute(PLACED) ?? "bottom";
   const onEnd = () => /^(left|right)/.test(placed());
+  // Where a node of the bars is. Older WebKits divide the boxes of what's
+  // zoomed, as compact bars are, by its zoom
+  let divides = null;
+  const boxOf = (node) => {
+    const box = node.getBoundingClientRect();
+    if (!state.compact || !node.closest(`:is(${MAIN}, ${OVER})`)) return box;
+    if (divides === null) {
+      const probe = document.createElement("div");
+      probe.style.cssText = "position: fixed; width: 100px; height: 1px; zoom: 0.5; visibility: hidden";
+      document.documentElement.append(probe);
+      divides = probe.getBoundingClientRect().width > 75;
+      probe.remove();
+    }
+    return divides ? new DOMRect(box.x * ZOOM, box.y * ZOOM, box.width * ZOOM, box.height * ZOOM) : box;
+  };
+  // For Effects' library, which opens beside its button (see effects.rs)
+  window.__ligmaToolbarBox = boxOf;
   const edge = (side) => `var(--ligma-canvas-${side}, 0px)`;
   const zoom = "var(--ligma-toolbar-zoom, 1)";
   // A bar on end in a corner turns about a corner of its own, then moves
@@ -584,10 +611,11 @@ const PAGE_JS: &str = r##"(() => {
     const popup = open && document.getElementById(open.getAttribute("aria-controls"));
     // Placed by its own style, or, as the mode switch's menu, by a class
     const menu = popup && (popup.closest('[style*="position: absolute"], [style*="position: fixed"]') ?? (/^(absolute|fixed)$/.test(getComputedStyle(popup).position) ? popup : null));
-    const bar = document.querySelector(MAIN)?.getBoundingClientRect();
-    if (!menu || !bar) return;
+    const main = document.querySelector(MAIN);
+    if (!menu || !main) return;
+    const bar = boxOf(main);
     const { width, height } = menu.getBoundingClientRect();
-    const tool = (open.parentElement ?? open).getBoundingClientRect();
+    const tool = boxOf(open.parentElement ?? open);
     const left = placed().startsWith("left") ? bar.right + 8 : bar.left - 8 - width;
     menu.setAttribute(ASIDE, "");
     menu.style.setProperty("--ligma-menu-left", `${Math.max(8, Math.min(innerWidth - width - 8, left))}px`);
@@ -637,15 +665,15 @@ const PAGE_JS: &str = r##"(() => {
   const PANEL = `${WRAPPER} [data-testid="quick-actions-v2"]`;
   const mark = () => {
     const root = document.documentElement;
-    const at = state.position === "bottom" || document.querySelector(PANEL) ? null : state.position;
+    const at = state.position === "bottom" || !inDesign() || document.querySelector(PANEL) ? null : state.position;
     if (root.getAttribute(PLACED) === at) return;
     if (at) root.setAttribute(PLACED, at);
     else root.removeAttribute(PLACED);
   };
   const place = () => {
     const root = document.documentElement;
-    root.toggleAttribute(COMPACT, !!state.compact);
-    const moved = state.position !== "bottom";
+    root.toggleAttribute(COMPACT, !!state.compact && inDesign());
+    const moved = state.position !== "bottom" && inDesign();
     mark();
     if (moved && !watch) {
       watch = { canvas: null, resize: new ResizeObserver(tick), mutations: new MutationObserver(tick) };
@@ -941,11 +969,11 @@ const PAGE_JS: &str = r##"(() => {
   };
   // Once the toolbar's drawn, and each time the tab's shown again
   let tries = 0;
+  let soon = setTimeout(() => reportSoon(), 2000);
   const reportSoon = () => {
     if (report() || ++tries > 30) return;
-    setTimeout(reportSoon, 2000);
+    soon = setTimeout(reportSoon, 2000);
   };
-  setTimeout(reportSoon, 2000);
 
   // What a reload would lose: an effect open or about to be made again, an
   // AI action, a 3D model or an image's colors being changed, and an AI
@@ -1039,7 +1067,9 @@ const PAGE_JS: &str = r##"(() => {
       const slots = new Map();
       for (const element of elements) {
         const slot = slotOf(element);
-        if (slot && !slots.has(slot.id)) slots.set(slot.id, slot);
+        let id = slot?.id;
+        while (id && slots.has(id)) id += "+";
+        if (id) slots.set(id, slot);
       }
       const ids = [...slots.keys()];
       ids.splice(ids.includes("Actions") ? ids.indexOf("Actions") + 1 : ids.length, 0, EFFECTS);
@@ -1057,6 +1087,7 @@ const PAGE_JS: &str = r##"(() => {
         return found;
       };
       const drawn = new Map();
+      const seen = new Set();
       for (let child = fiber.child; child; child = child.sibling) {
         // In the row itself, not a menu drawn elsewhere
         const last = nodes(child.child ?? null)
@@ -1065,8 +1096,10 @@ const PAGE_JS: &str = r##"(() => {
           .at(-1);
         // Slots are keyed by their ids once moved, and told by their props
         // while in Figma's order
-        const id = child.key ?? slotOf({ type: child.elementType, props: child.memoizedProps })?.id;
-        if (id && last && !drawn.has(id)) drawn.set(id, last);
+        let id = child.key ?? slotOf({ type: child.elementType, props: child.memoizedProps })?.id;
+        while (id && seen.has(id)) id += "+";
+        seen.add(id);
+        if (id && last) drawn.set(id, last);
       }
       for (let i = order.indexOf(EFFECTS) - 1; i >= 0; i--) {
         const slot = slots.get(order[i]);
@@ -1097,17 +1130,23 @@ const PAGE_JS: &str = r##"(() => {
   addEventListener("storage", (event) => event.key === KEY && sync());
   // Figma can open a design file, or leave one, without loading the page
   // again, and only Design files are changed
-  let design = inDesign();
+  const fileOf = () => (inDesign() ? location.pathname.split("/")[2] : null);
+  let file = fileOf();
   const moved = () => {
-    if (inDesign() === design) return;
-    design = !design;
-    restyle();
-    redraw();
-    if (!design) return;
+    const next = fileOf();
+    if (next === file) return;
+    const other = (next === null) !== (file === null);
+    file = next;
+    if (other) {
+      restyle();
+      redraw();
+    }
+    if (next === null) return;
     if (custom() && !patched && late()) reloadWhenReady();
     sends = 0;
     tries = 0;
-    reportSoon();
+    clearTimeout(soon);
+    soon = setTimeout(reportSoon, 2000);
   };
   for (const name of ["pushState", "replaceState"]) {
     const own = history[name];

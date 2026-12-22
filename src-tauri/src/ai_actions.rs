@@ -171,7 +171,7 @@ const PAGE_JS: &str = r##"(() => {
     failed: (job, reason) => jobs.get(job)?.failed(reason),
   };
   // Work a reload for the toolbar's layout would lose (see toolbar.rs)
-  window.__ligmaAiBusy = () => !!(busy || picking || healing || upscaling || jobs.size);
+  window.__ligmaAiBusy = () => !!(busy || picking || healing || upscaling || recolor || jobs.size);
   // For Color Lookup (color_adjustments.rs), to ask for Photoshop's tables
   window.__ligmaHandOff = handOff;
 

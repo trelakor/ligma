@@ -849,7 +849,7 @@ const PAGE_JS: &str = r##"(() => {
     // shown, then the tab chosen last
     const fourth = tiles[COLUMNS * 3]?.cell;
     if (fourth) body.style.maxHeight = `${Math.floor(fourth.getBoundingClientRect().top - body.getBoundingClientRect().top) - 2}px`;
-    const box = anchor.getBoundingClientRect();
+    const box = window.__ligmaToolbarBox?.(anchor) ?? anchor.getBoundingClientRect();
     const [width, height] = [menu.offsetWidth, menu.offsetHeight];
     const across = (at) => `${Math.max(8, Math.min(innerWidth - width - 8, at))}px`;
     const down = (at) => `${Math.max(8, Math.min(innerHeight - height - 8, at))}px`;

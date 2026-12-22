@@ -3386,6 +3386,20 @@
     if (hide) hidden.push(...keys);
     saveLayout({ hidden });
   };
+  // A group shown again gets back the tools hidden one by one before it
+  // was hidden
+  const hiddenBefore = new Map();
+  const toggleSlot = (slot, off) => {
+    const keys = keysOf(slot);
+    const at = `${editMode} ${slot.id}`;
+    if (!off) {
+      hiddenBefore.set(at, hiddenTools().filter((key) => keys.includes(key)));
+      setHidden(keys, true);
+      return;
+    }
+    saveLayout({ hidden: [...hiddenTools().filter((key) => !keys.includes(key)), ...(hiddenBefore.get(at) ?? [])] });
+    hiddenBefore.delete(at);
+  };
   // A tool's face: its icon, or Draw's pictures of it
   const face = (tool, off) => {
     if (!Array.isArray(tool.images)) return icon(tool.icon);
@@ -3585,7 +3599,7 @@
         chev.addEventListener("click", toggle);
         el.append(chev);
       }
-      el.append(eyeButton(name, off, () => setHidden(keysOf(slot), !off)));
+      el.append(eyeButton(name, off, () => toggleSlot(slot, off)));
       tools.append(el);
       draggable(tools, el, (ids) => saveLayout({ order: orderToSave(ids, figmaOrder, layoutOf(mode).order) }, mode));
     }
