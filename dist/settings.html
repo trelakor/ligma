@@ -951,7 +951,19 @@
   .flag-experiments { color: var(--text-secondary); line-height: 16px; overflow-wrap: anywhere; }
   .flag-value { width: 112px; justify-content: space-between; }
   .flag-value .picker-label { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .flag-value svg { flex: none; }
   .flag:not(.changed) .flag-value .picker-label { color: var(--text-secondary); }
+  /* An experiment's part that takes any number or text */
+  .flag-any { width: 112px; height: 24px; padding: 0 8px; border: 1px solid transparent; border-radius: 5px; background: var(--bg-secondary); color: var(--text); font: inherit; letter-spacing: inherit; }
+  .flag-any::placeholder { color: var(--text-secondary); }
+  .flag-any:hover { border-color: var(--border); }
+  .flag-any:focus { border-color: var(--brand); outline: none; }
+  /* Opens the experiments with nothing to set, at the end of theirs */
+  .flag-more { min-height: 40px; padding-block: 8px; color: var(--text-secondary); }
+  .flag-more[hidden] { display: none; }
+  .flag-more:hover { color: var(--text); }
+  .flag-more:focus-visible { outline-offset: -2px; }
+  .flag-none { flex: none; width: 112px; padding-left: 8px; color: var(--text-tertiary); }
   .menu .note { margin-left: auto; padding-left: 16px; opacity: 0.6; font-variant-numeric: tabular-nums; }
   .flag-skeleton { height: 32px; padding: 11px 16px; }
   .flag-skeleton i { display: block; height: 10px; border-radius: 3px; background: var(--bg-secondary); animation: shimmer 1.2s ease-in-out infinite alternate; }
@@ -3032,7 +3044,7 @@
   // page: Default, Figma's own value read from a loaded file, or On or Off
   // in its place (`figmaFlags`), which files take when they next load. The
   // list is grouped by area, guessed from each name (dist/flag-areas.js),
-  // after the experiments that have no flag, in a group of their own
+  // after the experiments, in a group of their own
   const flagsTab = $("tab-flags");
   const flagList = $("flag-list");
   const flagFilter = $("flag-filter");
@@ -3041,23 +3053,25 @@
   const EXPERIMENTS = "experiments";
   const FLAG_AREAS = [{ id: EXPERIMENTS, name: "Experiments" }, ...window.LIGMA_FLAG_AREAS];
   const AREA_NAMES = Object.fromEntries(FLAG_AREAS.map(({ id, name }) => [id, name]));
-  // { flags, experiments, experimentNames, switches, signedIn, readAt }, or
-  // null until a file has loaded once
+  // { flags, experiments, experimentNames, switches, linked, sent, signedIn,
+  // readAt }, or null until a file has loaded once
   let catalog = null;
   // Each flag's { title, description, area, confidence, basis }, from the
   // figma-flags repository, which writes them from Figma's own code and
-  // keeps them up to date, and each experiment's, by its row's name. Kept
-  // here for a day, and used as kept offline
+  // keeps them up to date, and each experiment's, with its `parts`, each
+  // { type, default, title, description, options }. Kept here for a day,
+  // and used as kept offline
   const FLAG_INFO_URL = "https://raw.githubusercontent.com/trelakor/figma-flags/main/flags.json";
   const FLAG_INFO_KEY = "ligma-flag-info";
+  // Goes up when more is kept, for what an older Ligma kept to be read again
+  const FLAG_INFO_VERSION = 2;
   const FLAG_INFO_AGE = 24 * 60 * 60 * 1000;
   let flagInfo = {};
   let experimentInfo = {};
   let flagInfoAt = 0;
   try {
     const kept = JSON.parse(localStorage.getItem(FLAG_INFO_KEY));
-    // Kept by an older Ligma, it has no experiments and is read again
-    if (kept?.flags) ({ flags: flagInfo, experiments: experimentInfo = {}, at: flagInfoAt } = kept.experiments ? kept : { ...kept, at: 0 });
+    if (kept?.flags) ({ flags: flagInfo, experiments: experimentInfo, at: flagInfoAt } = kept.version === FLAG_INFO_VERSION ? kept : { ...kept, experiments: {}, at: 0 });
   } catch {}
   let flagInfoLoading = false;
   async function loadFlagInfo() {
@@ -3075,20 +3089,25 @@
         return next;
       };
       flagInfo = described(Object.entries(flags ?? {}));
-      // An experiment's own text is its `enabled` part's, and its other
-      // parts have theirs
-      experimentInfo = described(Object.entries(experiments ?? {}).flatMap(([name, experiment]) => [
-        [name, experiment],
-        ...Object.entries(experiment.parts ?? {}).map(([part, text]) => [`${name}.${part}`, { ...experiment, title: text?.title, description: text?.description }]),
-      ]));
+      experimentInfo = described(Object.entries(experiments ?? {}));
+      for (const [name, info] of Object.entries(experimentInfo)) {
+        info.parts = Object.fromEntries(
+          Object.entries(experiments[name].parts ?? {}).map(([part, { type, default: fallback, title, description, options }]) => [part, { type, default: fallback, title, description, options }]),
+        );
+        // Figma's code no longer reads it
+        if (experiments[name].removed) info.removed = true;
+      }
       flagInfoAt = Date.now();
       try {
-        localStorage.setItem(FLAG_INFO_KEY, JSON.stringify({ flags: flagInfo, experiments: experimentInfo, at: flagInfoAt }));
+        localStorage.setItem(FLAG_INFO_KEY, JSON.stringify({ version: FLAG_INFO_VERSION, flags: flagInfo, experiments: experimentInfo, at: flagInfoAt }));
       } catch {}
       // Built again with titles and areas, after an open menu closes, so
       // the button it returns focus to is still there
       flagNames = "";
       updateFlags();
+      // An open file is asked for the experiments named there
+      if (flagsLoading) flagsLoadAgain = true;
+      else loadFlags();
     } catch (error) {
       console.warn("Couldn't read the flags' descriptions:", error);
     }
@@ -3097,14 +3116,47 @@
   // What an object has for a flag's name, which may also be the name of a
   // property every object has, like `constructor`
   const byName = (object, name) => (object && Object.hasOwn(object, name) ? object[name] : undefined);
-  // An experiment with no flag. One changed here that Figma sends no value
-  // for now is known by its name, or its experiment's in `name.part`
-  const isExperiment = (name) => {
-    const { flags, experiments, experimentNames } = catalog;
-    if (Object.hasOwn(flags, name)) return !!experiments?.includes(name);
-    return !!experimentNames?.some((each) => name === each || name.replace(/\.[^.]*$/, "") === each);
-  };
-  const infoOf = (name) => byName(isExperiment(name) ? experimentInfo : flagInfo, name);
+  // The experiments' rows, by name: one for each part of each experiment
+  // figma-flags lists or a file had, named after the experiment for the part
+  // `enabled` and `name.part` for others. Each is { experiment, part, type,
+  // about, info, flag }: `type` is "boolean", "string" or "number", or null
+  // for an experiment with nothing to set, `about` what figma-flags has for
+  // the part, and `flag` the flag that switches it
+  let experimentRows = new Map();
+  function readExperimentRows() {
+    experimentRows = new Map();
+    if (!catalog) return;
+    const { flags, experiments = [], sent = {}, linked = {}, switches = {} } = catalog;
+    const listed = Object.keys(experimentInfo).filter((name) => !experimentInfo[name].removed);
+    for (const experiment of new Set([...listed, ...Object.keys(sent)])) {
+      const info = byName(experimentInfo, experiment);
+      const values = byName(sent, experiment) ?? {};
+      const parts = new Map(Object.entries(info?.parts ?? {}));
+      // Others Figma sends too: the code may read them where figma-flags
+      // didn't see it, but only on and off mean anything without it
+      for (const [part, value] of Object.entries(values)) if (!parts.has(part) && (!info || typeof value === "boolean")) parts.set(part, null);
+      if (!parts.size) experimentRows.set(experiment, { experiment, type: null, info });
+      for (const [part, about] of parts) {
+        const type = about?.type ?? (Object.hasOwn(values, part) ? typeof values[part] : "boolean");
+        const own = about?.title ? { ...info, title: about.title, description: about.description } : info && part !== "enabled" ? { ...info, title: `${info.title} (${part})` } : info;
+        experimentRows.set(part === "enabled" ? experiment : `${experiment}.${part}`, { experiment, part, type, about, info: part === "enabled" ? info : own });
+      }
+    }
+    // From a list kept by an older Ligma
+    for (const name of experiments) if (!experimentRows.has(name)) experimentRows.set(name, { experiment: name, part: "enabled", type: "boolean" });
+    for (const [name, flag] of Object.entries(linked)) {
+      const row = experimentRows.get(name);
+      experimentRows.set(name, { experiment: name, ...row, type: "boolean", info: row?.info ?? byName(flagInfo, flag), flag });
+    }
+    if (!catalog.linked) for (const name of Object.values(switches).flat()) for (const [row, { experiment }] of experimentRows) if (experiment === name) experimentRows.delete(row);
+    // One with its flag's own name is in the flag's row
+    for (const name of experimentRows.keys()) if (Object.hasOwn(flags, name) && !experiments.includes(name)) experimentRows.delete(name);
+  }
+  // One changed here that's in neither list now is known by its name, or its
+  // experiment's in `name.part`
+  const isExperiment = (name) =>
+    experimentRows.has(name) || (!Object.hasOwn(catalog.flags, name) && !!catalog.experimentNames?.some((each) => name === each || name.replace(/\.[^.]*$/, "") === each));
+  const infoOf = (name) => (isExperiment(name) ? experimentRows.get(name)?.info : byName(flagInfo, name));
   // Its area from figma-flags, else guessed from its name
   const flagAreaOf = (name) => {
     const area = byName(flagInfo, name)?.area;
@@ -3112,8 +3164,10 @@
   };
   let flagsRead = false;
   let flagsLoading = false;
+  let flagsLoadAgain = false;
   let flagView = "all";
   let flagArea = "all";
+  let unavailableShown = false;
   // Changed since files were last asked to reload. Open files say so too,
   // when the list is read
   let flagsWaiting = false;
@@ -3121,25 +3175,50 @@
   let flagSave = Promise.resolve();
   let flagEdits = 0;
   // A save that fails is reported under the page's description
-  const flagSaving = (changes) => {
+  const flagSaving = (flags, variants = variantChanges()) => {
     flagEdits++;
     flagsWaiting = true;
-    flagSave = save(undefined, { figmaFlags: changes }, $("figma-flags").querySelector(".label"));
+    flagSave = save(undefined, { figmaFlags: flags, figmaVariants: variants }, $("figma-flags").querySelector(".label"));
   };
   // Each flag's row, and each area's group, with how many flags it has
   const flagRows = new Map();
   const flagGroups = new Map();
   let flagNames = "";
+  const settableRows = () => [...flagRows.keys()].filter(hasSwitch).length;
   const flagChanges = () => settings?.figmaFlags ?? {};
-  // Figma's own value, or null for a flag it no longer sends
-  const figmaValue = (name) => byName(catalog?.flags, name) ?? null;
-  const flagChoice = (name) => ({ true: "on", false: "off" })[byName(flagChanges(), name)] ?? "default";
-  const flagOn = (name) => byName(flagChanges(), name) ?? figmaValue(name) ?? false;
-  const choiceText = (name, choice) => {
-    if (choice === "on") return "On";
-    if (choice === "off") return "Off";
+  // The versions picked, for experiments' parts that aren't on or off
+  const variantChanges = () => settings?.figmaVariants ?? {};
+  const isVariant = (name) => ["string", "number"].includes(experimentRows.get(name)?.type) || Object.hasOwn(variantChanges(), name);
+  const hasSwitch = (name) => experimentRows.get(name)?.type !== null;
+  // The flag a row sets: an experiment's that goes with one, or its own
+  const flagSetBy = (name) => experimentRows.get(name)?.flag ?? name;
+  // Figma's own value, or null for a flag it no longer sends. For an
+  // experiment it sent no value for, what its code takes then
+  const figmaValue = (name) => {
+    const { experiment, part, about } = experimentRows.get(name) ?? {};
+    return byName(catalog?.flags, flagSetBy(name)) ?? byName(byName(catalog?.sent, experiment), part) ?? about?.default ?? null;
+  };
+  // One that follows a flag can have a change of its own in settings, from an
+  // import, which the page takes over the flag's
+  const flagChange = (name) => {
+    const changes = isVariant(name) ? variantChanges() : flagChanges();
+    return byName(changes, name) ?? byName(changes, flagSetBy(name)) ?? null;
+  };
+  const flagValue = (name) => flagChange(name) ?? figmaValue(name);
+  // A version is on if it isn't the one that changes nothing
+  const flagOn = (name) => {
+    const value = flagValue(name);
+    return isVariant(name) ? value !== null && value !== (experimentRows.get(name)?.about?.default ?? "control") : value === true;
+  };
+  const valueText = (name, value) => {
+    if (typeof value === "boolean") return value ? "On" : "Off";
+    return experimentRows.get(name)?.about?.options?.find((option) => option.value === value)?.title ?? `${value}`;
+  };
+  // A row's text for `change`, or null for Default
+  const choiceText = (name, change) => {
+    if (change !== null) return valueText(name, change);
     const figma = figmaValue(name);
-    return figma == null ? "Default" : `Default (${figma ? "On" : "Off"})`;
+    return figma === null ? "Default" : `Default (${valueText(name, figma)})`;
   };
 
   // What `data-tip` says, in a tooltip like Figma's: a moment after the
@@ -3201,9 +3280,11 @@
       if (flagsToShow) setTimeout(updateFlags);
     }, true);
   }
+  // A value typed for an experiment, not set yet
+  const typing = () => document.activeElement?.matches(".flag-any") && document.activeElement.value !== document.activeElement.dataset.was;
   function updateFlags(filter = false) {
     flagsToFilter ||= filter;
-    flagsToShow = !!menu || pressing;
+    flagsToShow = !!menu || pressing || typing();
     if (flagsToShow) return;
     showFlags();
     if (flagsToFilter) filterFlags();
@@ -3293,6 +3374,7 @@
 
   const CHEVRON = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m5.5 7 2.5 2.5L10.5 7" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const rowTemplate = node("div", { className: "flag" }, `<span class="flag-name"></span><button type="button" class="picker flag-value" aria-haspopup="listbox" aria-expanded="false"><span class="picker-label"></span>${CHEVRON}</button>`);
+  const MORE = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.5 4.5 10 8l-3.5 3.5"/></svg>';
   const QUESTION = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M6.5 6.6a1.5 1.5 0 1 1 2.3 1.27c-.5.32-.8.63-.8 1.13"/><path d="M8 10.9v.01" stroke-width="1.3"/></svg>';
   // Why a description isn't certain, from what figma-flags wrote it from: `basis` "name" is a flag that isn't in Figma's web app,
   // "engine" one only its canvas engine reads
@@ -3304,9 +3386,26 @@
     return null;
   }
 
+  // What sets an experiment's part, if not a menu
+  function otherControl(name) {
+    const row = experimentRows.get(name);
+    if (!hasSwitch(name)) {
+      const none = node("span", { className: "flag-none", tabIndex: -1, textContent: "Nothing to set" });
+      none.dataset.tip = row.info ? "Figma's code only counts who's in it, so nothing changes with it" : "Figma hasn't given it anything to set yet";
+      return none;
+    }
+    const number = (row?.type ?? typeof flagChange(name)) === "number";
+    if (isVariant(name) && !row?.about?.options?.length) return node("input", { className: "flag-any", type: "text", inputMode: number ? "decimal" : "text", autocomplete: "off", spellcheck: false, maxLength: 128 });
+    return null;
+  }
+
   function flagRow(name, area) {
     const row = rowTemplate.cloneNode(true);
-    const [label, button] = row.children;
+    const label = row.firstChild;
+    const other = otherControl(name);
+    if (other) row.lastChild.replaceWith(other);
+    const button = row.lastChild;
+    const flag = experimentRows.get(name)?.flag;
     const info = infoOf(name);
     label.textContent = name;
     label.title = name;
@@ -3330,19 +3429,29 @@
       line.append(node("span", { textContent: `Also switches ${names.join(" and ")}` }));
       line.firstChild.dataset.tip = "An A/B test Figma runs for the same feature. On and Off set it too, and Default leaves it as Figma has it.";
       text.append(label, line);
+    } else if (flag) {
+      row.classList.add("paired");
+      const line = node("span", { className: "flag-experiments" });
+      line.append(node("span", { textContent: `Follows ${flag}` }));
+      line.firstChild.dataset.tip = "The flag for the same feature. Changing either one changes both.";
+      text.append(label, line);
     } else if (info) text.append(label);
     if (text.firstChild) row.prepend(text);
     button.dataset.name = name;
-    const folded = fold([name, info?.title, info?.description, area === EXPERIMENTS && "experiment", ...(switches ?? [])].filter(Boolean).join(" "));
-    flagRows.set(name, { row, button, text: button.firstChild, area, folded, label: info?.title ?? name });
+    const folded = fold([name, info?.title, info?.description, area === EXPERIMENTS && "experiment", flag, ...(switches ?? [])].filter(Boolean).join(" "));
+    flagRows.set(name, { row, button, text: button.querySelector(".picker-label"), area, folded, label: info?.title ?? name });
     return row;
   }
 
-  function setFlag(name, choice) {
-    const next = { ...flagChanges() };
-    if (choice === "default") delete next[name];
-    else next[name] = choice === "on";
-    flagSaving(next);
+  // Sets a row's flag or version to `change`, or null for Default
+  function setFlag(name, change) {
+    const key = flagSetBy(name);
+    const next = { ...(isVariant(name) ? variantChanges() : flagChanges()) };
+    if (change === null) delete next[key];
+    else next[key] = change;
+    for (const [row, { flag }] of experimentRows) if (flag === key && row !== key) delete next[row];
+    if (isVariant(name)) flagSaving(flagChanges(), next);
+    else flagSaving(next);
   }
 
   // While Figma's flags are read for the first time
@@ -3369,7 +3478,8 @@
     for (const name of names) byArea.get(isExperiment(name) ? EXPERIMENTS : flagAreaOf(name)).push(name);
     // By title, as they read, and flags without one by name after them
     const order = (name) => infoOf(name)?.title ?? `\uffff${name}`;
-    for (const inArea of byArea.values()) inArea.sort((a, b) => order(a).localeCompare(order(b)));
+    // Experiments with nothing to set go last, behind a button
+    for (const inArea of byArea.values()) inArea.sort((a, b) => hasSwitch(b) - hasSwitch(a) || order(a).localeCompare(order(b)));
     const list = document.createDocumentFragment();
     for (const [id, inArea] of byArea) {
       if (!inArea.length) continue;
@@ -3380,22 +3490,32 @@
       const head = node("div", { className: "flag-group", id: `flag-group-${id}`, textContent: AREA_NAMES[id] });
       head.append(n);
       group.append(head);
-      if (id === EXPERIMENTS) group.append(node("div", { className: "hint", textContent: "A/B tests Figma runs that have no flag of their own" }));
+      if (id === EXPERIMENTS) group.append(node("div", { className: "hint", textContent: "Figma's A/B tests, including those it isn't running for you" }));
+      const size = inArea.filter(hasSwitch).length;
       group.append(...inArea.map((name) => flagRow(name, id)));
-      flagGroups.set(id, { group, n, size: inArea.length });
+      const more = size < inArea.length ? node("button", { type: "button", className: "kb-more flag-more" }, `${MORE}<span></span>`) : null;
+      if (more) flagRows.get(inArea[size]).row.before(more);
+      flagGroups.set(id, { group, n, size, all: inArea.length, more });
       list.append(group);
     }
     // A flag's button keeps focus in the new list
     const focused = flagList.contains(document.activeElement) ? document.activeElement.dataset.name : null;
+    const onMore = document.activeElement?.matches(".flag-more");
     hideTip();
     flagList.replaceChildren(list);
     if (focused) flagRows.get(focused)?.button.focus({ preventScroll: true });
+    else if (onMore) flagList.querySelector(".flag-more")?.focus({ preventScroll: true });
     if (flagArea !== "all" && !flagGroups.has(flagArea)) flagArea = "all";
   }
 
+  // Changed from Default. An experiment that follows a flag is counted and
+  // shown as the flag, unless only experiments are listed
+  const isChanged = (name) => flagChange(name) !== null && (flagArea === EXPERIMENTS || !experimentRows.get(name)?.flag || Object.hasOwn(flagChanges(), name));
+
   function showFlags() {
     if (!settings) return;
-    const changes = flagChanges();
+    readExperimentRows();
+    const changes = { ...flagChanges(), ...variantChanges() };
     if (!catalog) {
       flagRows.clear();
       flagGroups.clear();
@@ -3403,10 +3523,10 @@
       flagList.replaceChildren(...(flagsRead ? [flagEmpty("Open a file to see Figma's flags", "Ligma reads them from Figma as a file loads, and keeps them for next time")] : skeleton()));
     } else {
       // Flags changed here that Figma has stopped sending stay listed, to set back
-      const names = [...new Set([...Object.keys(catalog.flags), ...Object.keys(changes)])].sort();
+      const names = [...new Set([...Object.keys(catalog.flags), ...experimentRows.keys(), ...Object.keys(changes)])].sort();
       // Experiments, found as files load more code, have their own group,
       // and flags' rows name those they switch
-      const key = JSON.stringify([names, names.filter(isExperiment), catalog.switches]);
+      const key = JSON.stringify([names, names.filter(isExperiment), catalog.switches, [...experimentRows.values()].map(({ type, flag }) => [type, flag])]);
       if (key !== flagNames) {
         flagNames = key;
         // The first row in view stays where it is, once scrolled to the list
@@ -3424,21 +3544,32 @@
     }
     let total = 0;
     let on = 0;
+    let off = 0;
     let changed = 0;
-    let changedAnywhere = 0;
+    const changedAnywhere = Object.keys(flagChanges()).length + Object.keys(variantChanges()).length;
     for (const [name, { row, button, text, area, label: title }] of flagRows) {
-      const choice = flagChoice(name);
-      const label = choiceText(name, choice);
-      text.textContent = label;
-      button.setAttribute("aria-label", `${title}: ${label}`);
-      row.classList.toggle("changed", choice !== "default");
-      changedAnywhere += choice !== "default";
+      const change = flagChange(name);
+      if (hasSwitch(name)) {
+        const label = choiceText(name, change);
+        button.setAttribute("aria-label", `${title}: ${label}`);
+        if (text) {
+          text.textContent = label;
+          button.title = isVariant(name) ? label : "";
+        } else if (button !== document.activeElement || !typing()) {
+          button.placeholder = choiceText(name, null);
+          button.value = button.dataset.was = change ?? "";
+        }
+      }
+      row.classList.toggle("changed", change !== null);
       if (flagArea !== "all" && area !== flagArea) continue;
-      total++;
-      on += flagOn(name);
-      changed += choice !== "default";
+      if (hasSwitch(name)) {
+        total++;
+        if (flagOn(name)) on++;
+        else off++;
+      }
+      changed += isChanged(name);
     }
-    const counts = { all: total, on, off: total - on, changed };
+    const counts = { all: total, on, off, changed };
     for (const button of document.querySelectorAll(".segmented button")) {
       button.querySelector(".n").textContent = catalog ? count.format(counts[button.dataset.view]) : "";
       button.disabled = !catalog;
@@ -3446,7 +3577,7 @@
     areaButton.disabled = !catalog;
     areaButton.querySelector(".picker-label").textContent = flagArea === "all" ? "All areas" : AREA_NAMES[flagArea];
     flagFilter.disabled = !catalog;
-    flagFilter.placeholder = catalog ? `Filter ${count.format(flagRows.size)} flags` : "Filter flags";
+    flagFilter.placeholder = catalog ? `Filter ${count.format(settableRows())} flags` : "Filter flags";
     $("flags-reset").hidden = changedAnywhere === 0;
     $("flags-export").disabled = !catalog && changedAnywhere === 0;
     $("flags-reset").textContent = `Reset All (${count.format(changedAnywhere)})`;
@@ -3470,17 +3601,26 @@
       const inView =
         flagView === "all" ||
         (flagView === "on" && flagOn(name)) ||
-        (flagView === "off" && !flagOn(name)) ||
-        (flagView === "changed" && flagChoice(name) !== "default");
-      row.hidden = (flagArea !== "all" && area !== flagArea) || !inView || !terms.every((term) => folded.includes(term));
-      if (!row.hidden) shownIn.set(area, (shownIn.get(area) ?? 0) + 1);
+        (flagView === "off" && hasSwitch(name) && !flagOn(name)) ||
+        (flagView === "changed" && isChanged(name));
+      // The filter finds those with nothing to set too
+      const closed = !hasSwitch(name) && flagView === "all" && !terms.length && !unavailableShown;
+      row.hidden = (flagArea !== "all" && area !== flagArea) || !inView || closed || !terms.every((term) => folded.includes(term));
+      if (!row.hidden && (hasSwitch(name) || flagView !== "all" || terms.length)) shownIn.set(area, (shownIn.get(area) ?? 0) + 1);
     }
     let shown = 0;
-    for (const [id, { group, n, size }] of flagGroups) {
+    for (const [id, { group, n, size, all, more }] of flagGroups) {
       const visible = shownIn.get(id) ?? 0;
-      group.hidden = visible === 0;
-      n.textContent = visible === size ? count.format(size) : `${count.format(visible)} of ${count.format(size)}`;
-      shown += visible;
+      const of = terms.length ? all : size;
+      const canOpen = more && flagView === "all" && !terms.length;
+      group.hidden = visible === 0 && !(canOpen && (flagArea === "all" || flagArea === id));
+      n.textContent = visible === of ? count.format(of) : `${count.format(visible)} of ${count.format(of)}`;
+      if (more) {
+        more.hidden = !canOpen;
+        more.setAttribute("aria-expanded", unavailableShown);
+        more.lastChild.textContent = `${unavailableShown ? "Hide" : "Show"} unavailable (${count.format(all - size)})`;
+      }
+      if (!group.hidden) shown++;
     }
     flagList.querySelector(".flag-empty")?.remove();
     if (shown) return;
@@ -3515,10 +3655,10 @@
       const edits = flagEdits;
       // So open files have a change made just before when they're asked
       await flagSave;
-      const read = await invoke("get_figma_flags");
+      const read = await invoke("get_figma_flags", { names: Object.keys(experimentInfo) });
       if (read) {
         const { waiting, ...next } = read;
-        valuesChanged = !!catalog && JSON.stringify(catalog.flags) !== JSON.stringify(next.flags);
+        valuesChanged = !!catalog && JSON.stringify([catalog.flags, catalog.sent]) !== JSON.stringify([next.flags, next.sent]);
         catalog = next;
         if (edits === flagEdits) flagsWaiting = waiting;
       }
@@ -3529,16 +3669,50 @@
     flagsRead = true;
     // Rows go to the view their new values belong in
     updateFlags(valuesChanged);
+    if (!flagsLoadAgain) return;
+    flagsLoadAgain = false;
+    loadFlags();
   }
 
   flagList.addEventListener("click", (e) => {
+    if (e.target.closest(".flag-more")) {
+      unavailableShown = !unavailableShown;
+      return filterFlags();
+    }
     const button = e.target.closest(".flag-value");
     if (!button) return;
     if (menu?.button === button) return closeMenu();
     const name = button.dataset.name;
-    const options = ["default", "on", "off"].map((choice) => [choice, choiceText(name, choice)]);
-    openMenu(button, name, options, flagChoice(name), (choice) => setFlag(name, choice));
+    const change = flagChange(name);
+    const known = experimentRows.get(name)?.about?.options?.map(({ value }) => value) ?? [];
+    const values = isVariant(name) ? [...new Set([...known, figmaValue(name), change])].filter((value) => value !== null) : [true, false];
+    const options = [null, ...values].map((value) => [value, choiceText(name, value), isVariant(name) && value !== null ? value : null]);
+    openMenu(button, name, options, change, (choice) => setFlag(name, choice));
   });
+  // A number or text typed for an experiment: Enter or leaving the field
+  // sets it, empty for Default, and Esc puts back what it was
+  flagList.addEventListener("change", (e) => {
+    const input = e.target.closest(".flag-any");
+    if (!input) return;
+    const { name } = input.dataset;
+    const typed = input.value.trim();
+    const value = input.inputMode === "decimal" ? Number(typed) : typed;
+    if (typed && !Number.isNaN(value) && value !== Infinity && value !== -Infinity) input.value = `${value}`;
+    else input.value = typed ? input.dataset.was : "";
+    if (input.value === input.dataset.was) return;
+    input.dataset.was = input.value;
+    setFlag(name, input.value === "" ? null : value);
+  });
+  flagList.addEventListener("keydown", (e) => {
+    if (!e.target.matches(".flag-any")) return;
+    if (e.key === "Enter") e.target.blur();
+    else if (e.key === "Escape" && typing()) {
+      e.preventDefault();
+      e.stopPropagation();
+      e.target.value = e.target.dataset.was;
+    }
+  });
+  flagList.addEventListener("focusout", () => setTimeout(() => flagsToShow && updateFlags()));
   flagList.addEventListener("keydown", (e) => {
     if ((e.key === "ArrowDown" || e.key === "ArrowUp") && e.target.matches(".flag-value") && !menu) {
       e.preventDefault();
@@ -3547,7 +3721,7 @@
   });
   const openAreas = () => {
     const sizes = [...flagGroups].map(([id, { size }]) => [id, AREA_NAMES[id], count.format(size)]);
-    openMenu(areaButton, "Area", [["all", "All areas", count.format(flagRows.size)], ...sizes], flagArea, (id) => {
+    openMenu(areaButton, "Area", [["all", "All areas", count.format(settableRows())], ...sizes], flagArea, (id) => {
       flagArea = id;
       showFlags();
       filterFlags();
@@ -3593,7 +3767,7 @@
     });
   }
   $("flags-reset").addEventListener("click", () => {
-    flagSaving({});
+    flagSaving({}, {});
     filterFlags();
   });
   // A file of the flags changed here, or of every flag's value, to keep or
@@ -3602,21 +3776,22 @@
     $("flags-error").hidden = !text;
     $("flags-error").textContent = text ?? "";
   };
-  const exportFlags = async (flags, file) => {
+  const exportFlags = async (flags, variants, file) => {
     flagsError(null);
     try {
-      await invoke("export_figma_flags", { flags, file });
+      await invoke("export_figma_flags", { flags, variants, file });
     } catch (error) {
       flagsError(String(error));
     }
   };
   $("flags-export").addEventListener("click", (e) => {
-    const changes = flagChanges();
-    const changed = Object.keys(changes).length;
-    const every = () => Object.fromEntries([...flagRows.keys()].map((name) => [name, flagOn(name)]));
-    const options = [...(changed ? [["changed", "Changed flags", count.format(changed)]] : []), ...(catalog ? [["all", "All flags", count.format(flagRows.size)]] : [])];
+    const changed = Object.keys(flagChanges()).length + Object.keys(variantChanges()).length;
+    // Rows with a value of their own, of flags or of versions
+    const every = (variants) =>
+      Object.fromEntries([...flagRows.keys()].filter((name) => hasSwitch(name) && flagSetBy(name) === name && isVariant(name) === variants && (!variants || flagValue(name) !== null)).map((name) => [name, variants ? flagValue(name) : flagOn(name)]));
+    const options = [...(changed ? [["changed", "Changed flags", count.format(changed)]] : []), ...(catalog ? [["all", "All flags", count.format(settableRows())]] : [])];
     openMenu(e.currentTarget, "Export", options, null, (which) =>
-      which === "all" ? exportFlags(every(), "figma-flags-all.json") : exportFlags(changes, "figma-flags.json"));
+      which === "all" ? exportFlags(every(false), every(true), "figma-flags-all.json") : exportFlags(flagChanges(), variantChanges(), "figma-flags.json"));
   });
   // Each flag in the file takes its value there, changed only where that
   // isn't Figma's own value for this account, so a file of every flag
@@ -3625,19 +3800,32 @@
     flagsError(null);
     try {
       const imported = await invoke("import_figma_flags");
-      if (!imported || !Object.keys(imported).length) return;
+      if (!imported) return;
+      const named = [...Object.keys(imported.flags), ...Object.keys(imported.variants)];
+      if (!named.length) return;
       // With Figma's values for the experiments in the file, which may not
       // be listed yet
-      const read = await invoke("get_figma_flags", { names: Object.keys(imported) });
+      const read = await invoke("get_figma_flags", { names: [...Object.keys(experimentInfo), ...named] });
       if (read) catalog = read;
+      if (catalog) readExperimentRows();
       // An experiment that hasn't started here is off already
       const unset = new Set(read?.unset);
       const next = { ...flagChanges() };
-      for (const [name, on] of Object.entries(imported)) {
-        if (figmaValue(name) === on || (!on && unset.has(name))) delete next[name];
-        else next[name] = on;
+      for (const [name, on] of Object.entries(imported.flags)) {
+        // An experiment that follows a flag sets the flag, unless the file has it
+        const key = flagSetBy(name);
+        if (key !== name) delete next[name];
+        if (key !== name && Object.hasOwn(imported.flags, key)) continue;
+        const figma = figmaValue(name);
+        if (figma === on || (figma === null && !on && unset.has(name))) delete next[key];
+        else next[key] = on;
       }
-      flagSaving(next);
+      const variants = { ...variantChanges() };
+      for (const [name, value] of Object.entries(imported.variants)) {
+        if (figmaValue(name) === value) delete variants[name];
+        else variants[name] = value;
+      }
+      flagSaving(next, variants);
       filterFlags();
     } catch (error) {
       flagsError(String(error));
