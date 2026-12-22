@@ -38,6 +38,12 @@ The Windows installer is one click: it installs over any earlier version and ope
 
 `npm run test:effects` runs the part of `effects.rs` that makes Extrude 3D and Long Shadow again as their original changes, against a stand-in for Figma whose layers take as long to read as the real ones. It checks edits and undo are followed, and that looking for them never holds Figma's page up. Run it after any change there, it takes under a minute
 
+## Testing the images Figma decodes
+
+`npm run test:images` runs `page_hook.js` in a hidden Edge or Chrome that reaches no network, against stand-ins for Figma's image decoder, its workers and its publisher. It checks that images made smaller in Figma's own worker look as they did, that exports and Figma's renderer still get them whole, and how long they hold the page up. Run it after any change to how `page_hook.js` handles images, it takes under a minute
+
+The stand-ins only call Ligma as Figma did when they were written, so check in a real file too: `__ligmaHook.images.there` in the page's console should be close to `deferred`, with `stretched`, `scaled` and `failed` at 0
+
 ## Testing what the native renderer draws
 
 `npm run test:renderer` draws pages and edits recorded from Figma with Ligma's renderer, in a window that's never shown, and checks every pixel. Run it after any change to the renderer. All of it takes about eight minutes on Windows, at idle priority so the computer stays usable, and part of it seconds:

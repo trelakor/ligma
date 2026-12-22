@@ -64,6 +64,14 @@
     // Figma's image publishers that left images for its worker undecoded
     // meanwhile
     skipped: new Set(),
+    // One given an image made smaller as Ligma handed drawing back has Figma
+    // decode it again
+    again: (publisher) =>
+      queueMicrotask(() => {
+        try {
+          publisher.abandonInFlightDecodes();
+        } catch {}
+      }),
     // Changes when the scene might have, for what's worked out from it to
     // be worked out again
     playback: 0,
@@ -1182,7 +1190,7 @@ onmessage = async (event) => {
           source.replace(
             /_attemptPublish\(([\w$]+),([\w$]+),([\w$]+)\)\{/,
             (all, publication, session, given) =>
-              `${all}{const h=window.__ligmaHook;if(h&&!h.toWorker&&h.skipped){if(${given}?.kind==="pixels")try{${given}.decoded.image?.close?.()}catch{}h.skipped.add(this);return!0}}`,
+              `${all}{const h=window.__ligmaHook;if(h&&!h.toWorker&&h.skipped){if(${given}?.kind==="pixels")try{${given}.decoded.image?.close?.()}catch{}h.skipped.add(this);return!0}if(h?.isSmall?.(${given}?.decoded?.image)){try{${given}.decoded.image.close()}catch{}h.again(this);return!0}}`,
           ),
       },
       {
@@ -1487,7 +1495,10 @@ onmessage = async (event) => {
   // those it does within seconds of decoding them, for layer previews, which
   // need no more than `PREVIEW` pixels across, so as soon as it's decoded an
   // image is kept no larger than that, 4 MB rather than up to 64. An image
-  // not drawn with after `KEEP_FULL` ms is kept only `SAFETY` pixels across. Before Figma draws layers for an export, a thumbnail or a
+  // not drawn with after `KEEP_FULL` ms is kept only `SAFETY` pixels across.
+  // Both are made where Figma decodes it, in its worker (`inWorker`), as
+  // made here each held Figma up 10 ms or more, with thousands in a file.
+  // Before Figma draws layers for an export, a thumbnail or a
   // preview, it makes sure their images are loaded (`loadAllImagesUnder`),
   // and those it's about to draw are decoded again then, as Figma decoded
   // them (`imagesNeeded`). What it draws without asking gets the smaller copy
@@ -1501,7 +1512,64 @@ onmessage = async (event) => {
   // Images Figma decodes larger than it draws, made smaller on a canvas, it
   // writes as bytes (`written`) rather than copying from a bitmap, and those
   // are kept the same way
-  hook.images = { deferred: 0, written: 0, drawn: 0, fromSafety: 0, shrunk: 0, restored: 0, failed: 0, keptMB: 0 };
+  hook.images = { deferred: 0, written: 0, drawn: 0, fromSafety: 0, shrunk: 0, restored: 0, failed: 0, keptMB: 0, there: 0, stretched: 0, scaled: 0, twice: 0 };
+  // Runs in Figma's decoding worker before its own code. What `asked` marks
+  // comes back made smaller, with its size, its smallest copy and the hash of
+  // its file. Anything else, or whatever goes wrong, comes back as it was
+  const inWorker = (PREVIEW, SAFETY) => {
+    const asked = new Map();
+    addEventListener("message", ({ data }) => {
+      const mark = data?.ligma;
+      const array = data?.request?.array ?? data?.array;
+      if (!mark || !(array instanceof Uint8Array)) return;
+      const hash = crypto.subtle.digest("SHA-1", array).then((digest) => Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join(""));
+      hash.catch(() => {});
+      asked.set(data.id, { mark, hash });
+    });
+    const post = self.postMessage.bind(self);
+    const smaller = (bitmap, most) => {
+      const scale = most / Math.max(bitmap.width, bitmap.height);
+      return createImageBitmap(bitmap, {
+        resizeWidth: Math.max(1, Math.round(bitmap.width * scale)),
+        resizeHeight: Math.max(1, Math.round(bitmap.height * scale)),
+        resizeQuality: "high",
+        premultiplyAlpha: "none",
+        colorSpaceConversion: "none",
+      });
+    };
+    const answer = async (message, transfer, { mark, hash }) => {
+      const result = message.result ?? message;
+      const { bitmap } = result;
+      const { width, height } = bitmap;
+      const across = Math.max(width, height);
+      const ligma = { token: mark.token, hash: await hash.catch(() => null), width, height, tiny: null };
+      let sent = transfer;
+      try {
+        // One Figma asked for smaller it makes so from the whole
+        const [mostWide, mostHigh] = mark.most;
+        const over = (mostWide > 0 && width > mostWide) || (mostHigh > 0 && height > mostHigh);
+        // Unless it's a long one, of under half the pixels it may have
+        const fits = !over || (mark.long && mostWide > 0 && mostHigh > 0 && width * height < mostWide * mostHigh * 0.5);
+        if (fits && ligma.hash && across > SAFETY) {
+          const tiny = await smaller(bitmap, SAFETY);
+          const small = across > PREVIEW ? await smaller(bitmap, PREVIEW) : bitmap;
+          if (small !== bitmap) bitmap.close();
+          result.bitmap = small;
+          ligma.tiny = tiny;
+          sent = [small, tiny];
+        }
+      } catch {}
+      result.ligma = ligma;
+      post(message, sent);
+    };
+    self.postMessage = (message, transfer) => {
+      const found = asked.get(message?.id);
+      if (found) asked.delete(message.id);
+      if (found && (message.result ?? message)?.bitmap instanceof ImageBitmap) answer(message, transfer, found);
+      else post(message, transfer);
+    };
+  };
+  hook.imageWorker = () => `try{(${inWorker})(${PREVIEW},${SAFETY})}catch{}`;
   try {
     const createTexture = GPUDevice.prototype.createTexture;
     const createView = GPUTexture.prototype.createView;
@@ -1525,27 +1593,41 @@ onmessage = async (event) => {
     // Pixels kept, which Figma closing doesn't close
     const kept = new WeakSet();
     let keptBytes = 0;
+    // The pixels a bitmap has, where one made smaller says its image's size
+    const wide = Object.getOwnPropertyDescriptor(ImageBitmap.prototype, "width").get;
+    const high = Object.getOwnPropertyDescriptor(ImageBitmap.prototype, "height").get;
+    const pixels = (bitmap) => ({ width: wide.call(bitmap), height: high.call(bitmap) });
+    const bytesOf = (bitmap) => wide.call(bitmap) * high.call(bitmap) * 4;
+    // Those that came smaller from the worker: the smallest copy of each
+    const smalls = new WeakMap();
+    // All that hold fewer pixels than they say, or none
+    const lesser = new WeakSet();
     const keep = (bitmap) => {
       kept.add(bitmap);
-      keptBytes += bitmap.width * bitmap.height * 4;
+      keptBytes += bytesOf(bitmap);
       hook.images.keptMB = Math.round(keptBytes / 1e6);
     };
     const letGo = (bitmap) => {
       if (!bitmap || !kept.has(bitmap)) return;
       kept.delete(bitmap);
-      keptBytes -= bitmap.width * bitmap.height * 4;
+      keptBytes -= bytesOf(bitmap);
       hook.images.keptMB = Math.round(keptBytes / 1e6);
       try {
         close.call(bitmap);
       } catch {}
     };
     ImageBitmap.prototype.close = function () {
-      if (!kept.has(this)) return close.call(this);
+      if (kept.has(this)) return;
+      const tiny = smalls.get(this);
+      if (tiny) close.call(tiny);
+      smalls.delete(this);
+      return close.call(this);
     };
     // What's kept of an image let go of, its bitmap or its bytes
     const release = (pending) => {
       if (!pending) return;
       if (pending.bitmap) letGo(pending.bitmap);
+      if (pending.tiny) letGo(pending.tiny);
       if (pending.data) {
         keptBytes -= pending.data.byteLength;
         hook.images.keptMB = Math.round(keptBytes / 1e6);
@@ -1572,35 +1654,160 @@ onmessage = async (event) => {
       return found?.decode ?? null;
     };
 
+    // What the image being asked of the worker is marked with, while Figma
+    // asks for it, and whether it was
+    let asking = null;
+    let marked = false;
+    let tokens = 0;
+    const hashing = new Map();
+    // Those that came back smaller, till Figma has them
+    const cameSmaller = new Set();
+    // A digest reads its bytes before it returns, all but shared ones, so
+    // they needn't be copied for it
+    const hashOf = (bytes) => {
+      const shared = window.SharedArrayBuffer && (bytes.buffer ?? bytes) instanceof SharedArrayBuffer;
+      return crypto.subtle.digest("SHA-1", shared ? bytes.slice() : bytes).then((digest) => [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join(""));
+    };
+    const posted = Worker.prototype.postMessage;
+    Worker.prototype.postMessage = function (data) {
+      if (asking && data && (data.array ?? data.request?.array) instanceof Uint8Array && data.id !== undefined && (data.operation ?? "decode") === "decode") {
+        data.ligma = asking;
+        marked = true;
+      }
+      return posted.apply(this, arguments);
+    };
+    // What the worker sends back, before Figma has it
+    hook.decodedThere = (data) => {
+      const result = data?.result ?? data;
+      const ligma = result?.ligma;
+      if (!ligma) return;
+      delete result.ligma;
+      if (ligma.hash) {
+        hashing.get(ligma.token)?.(ligma.hash);
+        hashing.delete(ligma.token);
+      }
+      const { bitmap } = result;
+      if (!ligma.tiny || !(bitmap instanceof ImageBitmap)) return;
+      Object.defineProperties(bitmap, { width: { value: ligma.width }, height: { value: ligma.height } });
+      smalls.set(bitmap, ligma.tiny);
+      if (wide.call(bitmap) !== ligma.width) {
+        lesser.add(bitmap);
+        cameSmaller.add(ligma.token);
+      }
+      hook.images.there++;
+    };
+    let astray = 0;
+    // Whether a bitmap's smaller than its image, which Figma's worker, drawing
+    // the canvas, can't be given
+    hook.isSmall = (bitmap) => lesser.has(bitmap);
+    // Figma's copy of an image for its worker: while Ligma draws it's only
+    // ever closed (see `_attemptPublish`)
+    hook.copyOf = (bitmap) => {
+      if (!(bitmap instanceof ImageBitmap)) return structuredClone(bitmap);
+      const copy = hook.toWorker ? structuredClone(bitmap) : { close() {} };
+      if (!hook.toWorker || lesser.has(bitmap)) lesser.add(copy);
+      return copy;
+    };
+
     // How Figma decodes images on the main thread, as its wasm gets it
     hook.imageIo = (value) => {
       if (!value || typeof value.decodeImage !== "function" || value.__ligmaDecode) return value;
       const decode = value.decodeImage;
       value.__ligmaDecode = decode;
       value.decodeImage = function (bytes, ...rest) {
-        const decoded = decode.apply(this, arguments);
+        // As Figma has it: its type, the most it's to be across (0 for as it
+        // is), whether a bitmap will do, and whether it's to be no more than
+        // Figma's viewer takes either
+        const [, mostWide, mostHigh, bitmaps, capped] = rest;
+        const cap = capped ? hook.mostAcross?.() : 0;
+        const within = (most) => (cap > 0 ? (most > 0 ? Math.min(most, cap) : cap) : most);
+        const mark = !hook.toWorker && bitmaps && cap !== undefined ? { token: ++tokens, most: [within(mostWide), within(mostHigh)], long: !!capped } : null;
+        asking = mark;
+        marked = false;
+        let decoded;
         try {
-          const copy = bytes instanceof Uint8Array ? bytes.slice() : bytes instanceof ArrayBuffer ? new Uint8Array(bytes.slice(0)) : null;
-          if (copy) {
-            const hash = crypto.subtle.digest("SHA-1", copy).then((digest) => [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join(""));
-            Promise.resolve(decoded).then(
-              (result) => {
-                if (result?.bitmap instanceof ImageBitmap) decodes.set(result.bitmap, { hash, rest });
-                else if (result?.rgba instanceof Uint8Array && result.width > 1 && result.height > 1) {
-                  recent.push({ width: result.width, height: result.height, sample: sample(result.rgba), decode: { hash, rest }, at: performance.now() });
-                  if (recent.length > 64) recent.shift();
-                }
-              },
-              () => {},
-            );
-          }
+          decoded = decode.apply(this, arguments);
+        } finally {
+          asking = null;
+        }
+        // Should Figma change so that none is asked of its worker anymore,
+        // it's all as it was before, but slower
+        if (!marked && !hook.toWorker && !hook.images.there && ++astray === 50) console.warn("Ligma: Figma's images aren't made smaller in its worker, so opening large files holds the page up");
+        // Where Figma then wanted the whole to make its own smaller one from,
+        // it's decoded again
+        if (marked)
+          decoded = Promise.resolve(decoded).then((result) => {
+            if (!cameSmaller.delete(mark.token) || result?.bitmap) return result;
+            hook.images.twice++;
+            return decode.apply(this, arguments);
+          });
+        try {
+          if (!(bytes instanceof Uint8Array || bytes instanceof ArrayBuffer)) return decoded;
+          let hash;
+          if (marked) {
+            // Hashed there. The bytes stay as they are, for where the worker
+            // gave up on them
+            hash = new Promise((resolve) => hashing.set(mark.token, resolve));
+            const settle = () => {
+              const resolve = hashing.get(mark.token);
+              if (!resolve) return;
+              hashing.delete(mark.token);
+              resolve(hashOf(bytes));
+            };
+            Promise.resolve(decoded).then(settle, settle);
+          } else hash = hashOf(bytes);
+          hash.catch(() => {});
+          Promise.resolve(decoded).then(
+            (result) => {
+              if (result?.bitmap instanceof ImageBitmap) decodes.set(result.bitmap, { hash, rest });
+              else if (result?.rgba instanceof Uint8Array && result.width > 1 && result.height > 1) {
+                recent.push({ width: result.width, height: result.height, sample: sample(result.rgba), decode: { hash, rest }, at: performance.now() });
+                if (recent.length > 64) recent.shift();
+              }
+            },
+            () => {},
+          );
         } catch {}
         return decoded;
       };
+      const scale = value.scaleImage;
+      if (typeof scale === "function")
+        value.scaleImage = function (bitmap, width, height) {
+          if (lesser.has(bitmap) && (width > wide.call(bitmap) || height > high.call(bitmap))) hook.images.scaled++;
+          return scale.apply(this, arguments);
+        };
       io = value;
       return value;
     };
     window.__ligmaModules?.patch([
+      {
+        // The worker Figma decodes images in, of which it has two kinds
+        many: true,
+        match: (source) => source.includes("importScripts(") && source.includes("workerUnavailable") && source.includes("this.worker.onmessage="),
+        source: (source) => {
+          const starts = source.match(/new Blob\(\[`(?=[^`]*?try \{\s*importScripts\()/);
+          const answers = source.match(/this\.worker\.onmessage=([\w$]+)=>\{/);
+          if (!starts || !answers) return source;
+          return source
+            .replace(starts[0], () => `${starts[0]}\${window.__ligmaHook?.imageWorker?.()??""}`)
+            .replace(answers[0], () => `${answers[0]}window.__ligmaHook?.decodedThere?.(${answers[1]}.data);`);
+        },
+      },
+      {
+        // Figma copies each image it decodes for its worker, all of its
+        // pixels, on the main thread, which is let go of while Ligma draws
+        match: (source) => /publishDecodedImage\([^)]*\)\{[^}]*\?structuredClone\(/.test(source),
+        source: (source) => source.replace(/(publishDecodedImage\([^)]*\)\{[^}]*\?)structuredClone\(([\w$]+)\)/, "$1(window.__ligmaHook?.copyOf?.($2)??structuredClone($2))"),
+      },
+      {
+        // The most pixels across Figma's viewer takes, as its decoder's told
+        match: (source) => /\(\(\)=>[\w$]+\.[\w$]+\?\.maxImageDecodeSizeForViewer\(\)\)/.test(source),
+        source: (source) =>
+          source.replace(
+            /\((\(\)=>[\w$]+\.[\w$]+\?\.maxImageDecodeSizeForViewer\(\))\)/,
+            "((most=>(window.__ligmaHook&&(window.__ligmaHook.mostAcross=()=>most()??0),most))($1))",
+          ),
+      },
       {
         match: (source) => source.includes("decodeImage(") && source.includes("decodeAsync(") && source.includes("cancelCurrentImageWorkers("),
         getter: (value) => hook.imageIo(value),
@@ -1688,7 +1895,7 @@ onmessage = async (event) => {
     });
     const full = (image, bitmap) => bitmap.width === image.size.width && bitmap.height === image.size.height;
     // Whether what's kept of an image is smaller than it
-    const smallerKept = (image, pending) => !!pending?.bitmap && !full(image, pending.bitmap);
+    const smallerKept = (image, pending) => !!pending?.bitmap && !full(image, pixels(pending.bitmap));
     // A texture for the image with `pending`'s pixels
     const upload = (image, pending) => {
       if (pending.data) {
@@ -1703,14 +1910,15 @@ onmessage = async (event) => {
         return texture;
       }
       const bitmap = pending.bitmap;
-      const small = !full(image, bitmap);
-      const texture = createTexture.call(image.device, small ? { ...image.descriptor, size: [bitmap.width, bitmap.height] } : image.descriptor);
+      const { width, height } = pixels(bitmap);
+      const small = !full(image, { width, height });
+      const texture = createTexture.call(image.device, small ? { ...image.descriptor, size: [width, height] } : image.descriptor);
       try {
-        copyExternal.call(image.device.queue, { ...pending.source, source: bitmap }, { ...pending.destination, texture }, small ? [bitmap.width, bitmap.height] : pending.copySize);
+        copyExternal.call(image.device.queue, { ...pending.source, source: bitmap }, { ...pending.destination, texture }, small ? [width, height] : pending.copySize);
       } catch {
         hook.images.failed++;
       }
-      letGo(bitmap);
+      release(pending);
       return texture;
     };
     // The image's texture, made and given its pixels if not yet
@@ -1777,9 +1985,16 @@ onmessage = async (event) => {
     // What's kept of the image made no more than `most` pixels across
     const keepSmaller = (image, most) => {
       const pending = image.pending;
-      const { width, height } = pending?.bitmap ?? image.size;
+      const { width, height } = pending?.bitmap ? pixels(pending.bitmap) : image.size;
       const scale = pending && most / Math.max(width, height);
       if (!(scale < 1)) return;
+      if (most === SAFETY && pending.tiny) {
+        const { tiny, bitmap, ...rest } = pending;
+        image.pending = { ...rest, bitmap: tiny };
+        letGo(bitmap);
+        hook.images.shrunk++;
+        return;
+      }
       let source = pending.bitmap;
       if (!source) {
         try {
@@ -1810,7 +2025,11 @@ onmessage = async (event) => {
     // drawn or let go of
     const pend = (image, bitmap, pending, again = false) => {
       keep(bitmap);
-      image.pending = { ...pending, bitmap };
+      // Made smaller already, it stays that size here
+      const tiny = smalls.get(bitmap) ?? null;
+      smalls.delete(bitmap);
+      if (tiny) keep(tiny);
+      image.pending = { ...pending, bitmap, tiny };
       image.copied = { source: pending.source, destination: pending.destination };
       shrinkLater(image, again);
     };
@@ -1841,8 +2060,32 @@ onmessage = async (event) => {
         () => {},
       );
     };
+    // One made smaller, copied to a texture that isn't kept as a stand-in,
+    // as big as it says it is, and again once it's been decoded whole
+    const stretched = (queue, source, destination, copySize) => {
+      hook.images.stretched++;
+      const bitmap = source.source;
+      const { width, height } = bitmap;
+      const decode = decodes.get(bitmap);
+      const canvas = new OffscreenCanvas(width, height);
+      canvas.getContext("2d").drawImage(bitmap, 0, 0, wide.call(bitmap), high.call(bitmap), 0, 0, width, height);
+      copyExternal.call(queue, { ...source, source: canvas }, withTexture(destination), copySize);
+      if (!decode) return;
+      const to = new WeakRef(destination.texture);
+      const { texture: _, ...rest } = destination;
+      again(decode, { width, height }).then(
+        (sharp) => {
+          const texture = to.deref();
+          if (!sharp) return;
+          if (texture) copyExternal.call(queue, { ...source, source: sharp }, withTexture({ ...rest, texture }), copySize);
+          close.call(sharp);
+        },
+        () => {},
+      );
+    };
     GPUQueue.prototype.copyExternalImageToTexture = function (source, destination, copySize) {
       const image = images.get(destination?.texture);
+      if (lesser.has(source?.source) && !(image && !image.texture && whole(source, destination, copySize, image))) return stretched(this, source, destination, copySize);
       if (!image) return copyExternal.apply(this, arguments);
       if (!image.texture && whole(source, destination, copySize, image)) {
         release(image.pending);
@@ -1864,28 +2107,33 @@ onmessage = async (event) => {
     // did at first, from the file's bytes. Given up on after `RESTORE_WAIT`
     // ms, for Figma to go ahead as it would have
     const RESTORE_WAIT = 15000;
-    const restore = async (image) => {
-      const smaller = image.texture ? !full(image, image.texture) : smallerKept(image, image.pending);
-      if (!smaller || !image.decode || !io?.__ligmaDecode) return;
-      const hash = await image.decode.hash;
+    // An image decoded again, whole, as a bitmap of `size`
+    const again = async (decode, size) => {
+      if (!io?.__ligmaDecode) return null;
+      const hash = await decode.hash;
       const bytes = await window.figma?.getImageByHash?.(hash)?.getBytesAsync?.();
-      if (!bytes) return;
-      const result = await io.__ligmaDecode.call(io, bytes, ...image.decode.rest);
+      if (!bytes) return null;
+      const result = await io.__ligmaDecode.call(io, bytes, ...decode.rest);
       let bitmap = result?.bitmap;
+      const { width, height } = size;
       // Decoded to bytes, as Figma writes those
-      if (!bitmap && result?.rgba instanceof Uint8Array && result.width === image.size.width && result.height === image.size.height) {
-        const { width, height } = image.size;
+      if (!bitmap && result?.rgba instanceof Uint8Array && result.width === width && result.height === height) {
         bitmap = await createImageBitmap(new ImageData(new Uint8ClampedArray(result.rgba.buffer, result.rgba.byteOffset, width * height * 4), width, height), {
           premultiplyAlpha: "none",
           colorSpaceConversion: "none",
         }).catch(() => null);
       }
-      if (!(bitmap instanceof ImageBitmap) || !full(image, bitmap)) {
-        try {
-          bitmap?.close?.();
-        } catch {}
-        return;
-      }
+      if (bitmap instanceof ImageBitmap && wide.call(bitmap) === width && high.call(bitmap) === height) return bitmap;
+      try {
+        bitmap?.close?.();
+      } catch {}
+      return null;
+    };
+    const restore = async (image) => {
+      const smaller = image.texture ? !full(image, image.texture) : smallerKept(image, image.pending);
+      if (!smaller || !image.decode || !io?.__ligmaDecode) return;
+      const bitmap = await again(image.decode, image.size);
+      if (!bitmap) return;
       if (image.texture && image.copied) {
         // Bind groups made with the smaller one keep it till they're gone
         keep(bitmap);
