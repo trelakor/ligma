@@ -64,10 +64,10 @@ impl Drop for Render {
 /// Ligma: scenes with as many draw objects have tiles put down past
 /// `PAUSE_AFTER` commands, so frames to show get a turn between dispatches, see
 /// `PAUSE_NEVER` in fine.wgsl. Set by tests
-pub static PAUSE_DRAWS: AtomicU32 = AtomicU32::new(1000);
+pub static PAUSE_DRAWS: AtomicU32 = AtomicU32::new(200);
 pub static PAUSE_AFTER: AtomicU32 = AtomicU32::new(400);
 /// Draw objects a round's added for, which all may be in one tile
-const PAUSE_EACH: u32 = 300;
+const PAUSE_EACH: u32 = 100;
 /// `PAUSED_MOST` in fine.wgsl
 const PAUSED_MOST: u32 = 64;
 /// How many there are, and where each is

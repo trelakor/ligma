@@ -719,6 +719,18 @@ const BATCH_TILES: usize = 4;
 const BATCH_UNITS: usize = 400;
 /// Tiles kept drawn by Vello, 1 MB each, past those the view needs
 const VELLO_TILES: usize = 64;
+/// Of those, left for tiles the view's just moved off, which levels to zoom to
+/// don't take: with none, a pan back and forth drew them all again each time
+const PANNED_TILES: usize = 16;
+/// Tiles with nothing in them kept, all of which share a texture
+const BLANK_TILES: usize = 512;
+/// Whether it's always past its budget of GPU memory
+#[cfg(test)]
+static PRESSED_IN_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Tiles Vello's drawn, and of those at the level the view's drawn at the ones
+/// let go of and drawn again
+#[cfg(test)]
+static TILES_DRAWN: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
 /// Why a tile isn't drawn yet: its units are encoded over several passes
 const UNFINISHED: &str = "units encoded in part";
 /// How long a pass encodes units for tiles at most, past which those made
@@ -1856,6 +1868,16 @@ pub struct Painter {
     budget: Option<u64>,
     /// Past `budget`, so nothing's kept that isn't needed
     pressed: bool,
+    /// Bytes past it
+    over: u64,
+    /// `VELLO_TILES`, or more on the biggest screens
+    most_tiles: usize,
+    /// The level the view's drawn at
+    level: u32,
+    /// What tiles with nothing in them show
+    blank: Option<Arc<Tex>>,
+    #[cfg(test)]
+    drawn_before: std::collections::HashSet<TileKey>,
     /// Dev tools: see `verify_tile`
     verifying: bool,
     verified: u64,
@@ -2125,6 +2147,12 @@ impl Painter {
             cleaned: Instant::now(),
             budget: None,
             pressed: false,
+            over: 0,
+            most_tiles: VELLO_TILES,
+            level: 0,
+            blank: None,
+            #[cfg(test)]
+            drawn_before: Default::default(),
             verifying: false,
             verified: 0,
             pyramid: Vec::new(),
@@ -2430,7 +2458,7 @@ impl Painter {
             super::run::ENCODED_HELD.0.load(std::sync::atomic::Ordering::Relaxed),
             mb(super::run::ENCODED_HELD.1.load(std::sync::atomic::Ordering::Relaxed)),
             self.tiles.len(),
-            mb(self.tiles.len() * (TILE * TILE * 4) as usize),
+            mb(self.drawn_count() * (TILE * TILE * 4) as usize),
             self.rasters.len(),
             mb(self.raster_bytes),
             self.pictures.len(),
@@ -2509,11 +2537,13 @@ impl Painter {
     /// composes them
     fn shown_tiles(&self) -> std::collections::HashSet<TileKey> {
         let Some(view) = self.view.as_ref() else { return std::collections::HashSet::new() };
-        // By texture, as `layers` leaves some tiles out
-        let keys: HashMap<usize, TileKey> = self.tiles.iter().map(|(key, tile)| (Arc::as_ptr(&tile.tex) as usize, *key)).collect();
+        // By texture and place, as `layers` leaves some tiles out and those
+        // with nothing in them share one
+        let keys: HashMap<(usize, i32, i32, u32), TileKey> = self.tiles.iter().map(|(key, tile)| ((Arc::as_ptr(&tile.tex) as usize, key.x * TILE, key.y * TILE, key.px), *key)).collect();
         let layers = self.layers(true);
         let (pieces, _) = cover(&layers, self.content(), view, self.gpu.size);
-        pieces.iter().filter_map(|piece| keys.get(&(Arc::as_ptr(&layers[piece.layer].tex) as usize)).copied()).collect()
+        let of = |layer: &Layer| (Arc::as_ptr(&layer.tex) as usize, layer.x, layer.y, layer.px.to_bits());
+        pieces.iter().filter_map(|piece| keys.get(&of(&layers[piece.layer])).copied()).collect()
     }
 
     /// The view's area in units and its zoom
@@ -3335,6 +3365,7 @@ impl Painter {
         let level_for = |px: f32| if out { level_near(px) } else { level_up(px) };
         let level = if zooming { level_for(px) } else { px };
         let here = over(level, area);
+        self.level = level.to_bits();
         // Where the zoom will be in a moment, at the level it'll be drawn at
         // Not once the view's stopped, as Figma's frames come every few
         // milliseconds while it zooms, and what's ahead of a zoom that's
@@ -3370,7 +3401,9 @@ impl Painter {
             let content = self.content();
             let mut inner = area;
             let mut next = level_below(px);
-            let room = VELLO_TILES.saturating_sub(here.len() + far.len());
+            // Those with nothing in them take none
+            let drawn = |keys: &[TileKey]| keys.iter().filter(|key| !self.is_blank(key)).count();
+            let room = VELLO_TILES.saturating_sub(drawn(&here) + drawn(&far) + PANNED_TILES);
             // First the level a zoom in draws first, over as much of the view
             // around its centre as half the room holds, nearest the centre
             // first, so it starts sharp rather than from what's at rest
@@ -3380,12 +3413,12 @@ impl Painter {
                 let center = area.center();
                 let mut part = 1.0;
                 let mut tiles = over(up, area);
-                while tiles.len() > room / 2 && part > 0.25 {
+                while drawn(&tiles) > room / 2 && part > 0.25 {
                     part *= 0.85;
                     let (w, h) = (area.width() * part, area.height() * part);
                     tiles = over(up, Rect::from_xywh(center.x - w / 2.0, center.y - h / 2.0, w, h));
                 }
-                if tiles.len() <= room / 2 {
+                if drawn(&tiles) <= room / 2 {
                     let off = |key: &TileKey| {
                         let at = key.area();
                         (at.center_x() - center.x).hypot(at.center_y() - center.y)
@@ -3404,7 +3437,7 @@ impl Painter {
                 }
                 let inside = |tile: Rect| tile.left >= inner.left && tile.top >= inner.top && tile.right <= inner.right && tile.bottom <= inner.bottom;
                 let tiles: Vec<TileKey> = over(next, reach).into_iter().filter(|key| !inside(key.area())).collect();
-                if found.len() + tiles.len() > room {
+                if drawn(&found) + drawn(&tiles) > room {
                     break;
                 }
                 found.extend(tiles);
@@ -3446,12 +3479,14 @@ impl Painter {
         // room, after what's not needed
         let keep: Vec<TileKey> = here.iter().chain(&far).copied().collect();
         let spare: Vec<TileKey> = ahead.iter().chain(&levels).copied().collect();
+        // The biggest screens take most of `VELLO_TILES` for the view alone
+        self.most_tiles = VELLO_TILES.max(keep.iter().filter(|key| !self.is_blank(key)).count() + PANNED_TILES);
         // Tiles frames show stay till what's drawn for the view covers them,
         // so what's ahead waits while there's no room, rather than drawn to
         // go again. What's only left from where the view was makes room
-        let full = self.tiles.len() >= VELLO_TILES && {
+        let full = self.drawn_count() >= self.most_tiles && {
             let shown = self.shown_tiles();
-            self.tiles.keys().filter(|key| Some(key.px) == furthest || keep.contains(key) || spare.contains(key) || shown.contains(key)).count() >= VELLO_TILES
+            self.tiles.keys().filter(|key| !self.is_blank(key)).filter(|key| Some(key.px) == furthest || keep.contains(key) || spare.contains(key) || shown.contains(key)).count() >= self.most_tiles
         };
         let ahead_missing: Vec<TileKey> = if full { Vec::new() } else { ahead.iter().copied().filter(|key| !ready(&self.tiles, key)).collect() };
         let between_missing: Vec<TileKey> = if full || zooming || self.moved.elapsed() < PAN_STILL { Vec::new() } else { levels.iter().copied().filter(|key| !ready(&self.tiles, key)).collect() };
@@ -3485,7 +3520,8 @@ impl Painter {
             true => [(missing, false, false), (ahead_missing, false, true), (far_missing, false, true), (Vec::new(), false, true), (Vec::new(), false, true)],
             false => [(missing, true, false), (ahead_missing, true, true), (far_missing, !moving, true), (between_missing, true, true), (far_rough, true, true)],
         };
-        for (keys, exact, later) in todo {
+        for (mut keys, exact, later) in todo {
+            keys.retain(|key| !self.put_blank(*key));
             if keys.is_empty() {
                 continue;
             }
@@ -3517,6 +3553,42 @@ impl Painter {
         let view = self.view.clone()?;
         self.update_reason(&view, px, width, height);
         None
+    }
+
+    /// Whether there's a tile at `key` with nothing in it
+    fn is_blank(&self, key: &TileKey) -> bool {
+        self.tiles.get(key).zip(self.blank.as_ref()).is_some_and(|(tile, blank)| Arc::ptr_eq(&tile.tex, blank))
+    }
+
+    /// Tiles with a texture of their own
+    fn drawn_count(&self) -> usize {
+        self.tiles.keys().filter(|key| !self.is_blank(key)).count()
+    }
+
+    /// Puts the tile at `key` where nothing's drawn in it, as `vello_render_at`
+    /// would find, all of which share a texture. Around a page there are more
+    /// of them than of any other, and each took the GPU as long as one that
+    /// draws a little, and a texture of its own
+    fn put_blank(&mut self, key: TileKey) -> bool {
+        let (area, px) = (key.area(), key.px());
+        let drawing = self.drawn_tiles.as_ref().is_some_and(|drawn| drawn.tiles.iter().any(|tile| tile.key == key));
+        if drawing || self.units.iter().any(|unit| Rect::intersects2(&unit.bounds, &area) && unit.bounds.width().max(unit.bounds.height()) * px >= 0.5) {
+            return false;
+        }
+        if self.blank.is_none() {
+            let Some(tex) = self.tex(TILE, TILE) else { return false };
+            let Some(mut surface) = self.target(&tex) else { return false };
+            surface.canvas().clear(Color4f::new(0.0, 0.0, 0.0, 0.0));
+            drop(surface);
+            let _ = self.gpu.context.flush_and_submit();
+            self.blank = Some(tex);
+        }
+        let Some(tex) = self.blank.clone() else { return false };
+        let Some(image) = gpu::images::borrow_texture_from(&mut self.gpu.context, &tex.backend(), SurfaceOrigin::TopLeft, ColorType::RGBA8888, AlphaType::Premul, None) else { return false };
+        self.put_tile(key, Tile { image, tex, used: self.frame, counts: Counts::default(), stale: false, dirt: Vec::new(), seen: false, exact: true, draft: false, vello: true, drawn: 0 });
+        self.drew = true;
+        self.dirty = true;
+        true
     }
 
     /// Draws the first of `keys` and those near it with Vello, or Skia where
@@ -3728,6 +3800,12 @@ impl Painter {
             }
         };
         let exact = drawn.exact;
+        #[cfg(test)]
+        for tile in &drawn.tiles {
+            let again = !self.drawn_before.insert(tile.key) && !self.tiles.contains_key(&tile.key) && tile.key.px == self.level;
+            TILES_DRAWN[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            TILES_DRAWN[1].fetch_add(again as usize, std::sync::atomic::Ordering::Relaxed);
+        }
         for DrawnTile { key, tex, stale, seen, dirt, draft } in drawn.tiles {
             let Some(image) = gpu::images::borrow_texture_from(&mut self.gpu.context, &tex.backend(), SurfaceOrigin::TopLeft, ColorType::RGBA8888, AlphaType::Premul, None) else {
                 self.retire(tex);
@@ -3852,8 +3930,8 @@ impl Painter {
         (left..=right).map(|x| TileKey { x: first.x + x, ..first }).collect()
     }
 
-    /// Tiles past `VELLO_TILES` go, those shown longest ago first and those
-    /// of `later` after, never those frames show, those of `keep` or the
+    /// Tiles past `most_tiles` go, those of other levels than the view's first,
+    /// then those shown longest ago and those of `later` after, never those frames show, those of `keep` or the
     /// furthest level
     fn evict_vello(&mut self, keep: &[TileKey], later: &[TileKey], furthest: Option<u32>) {
         let _span = super::span::span("evict vello");
@@ -3879,17 +3957,34 @@ impl Painter {
         // budget by at most that while a level's drawn
         let shown_tiles = self.shown_tiles();
         let shown = |key: &TileKey| shown_tiles.contains(key);
-        let extra = self.tiles.len().saturating_sub(VELLO_TILES);
-        let out_of_view = if self.pressed { self.tiles.keys().filter(|key| Some(key.px) != furthest && !keep.contains(key) && !later.contains(key) && !shown(key)).count() } else { 0 };
+        let (blank, drawn): (Vec<TileKey>, Vec<TileKey>) = self.tiles.keys().copied().partition(|key| self.is_blank(key));
+        let extra = drawn.len().saturating_sub(self.most_tiles);
+        // Only as many as it's over by, and never the last few passed at this
+        // level, as moving takes it past the budget for as long as it lasts,
+        // and a pan's soon back over them
+        let over = if self.pressed { self.over.div_ceil((TILE * TILE * 4) as u64) as usize } else { 0 };
+        let out_of_view = if over > 0 {
+            let (passed, others): (Vec<&TileKey>, Vec<&TileKey>) = drawn.iter().filter(|key| Some(key.px) != furthest && !keep.contains(key) && !later.contains(key) && !shown(key)).partition(|key| key.px == self.level);
+            (others.len() + passed.len().saturating_sub(PANNED_TILES)).min(over)
+        } else {
+            0
+        };
         let extra = extra.max(out_of_view);
-        if extra == 0 {
+        let blank_extra = blank.len().saturating_sub(BLANK_TILES);
+        if extra == 0 && blank_extra == 0 {
             return;
         }
-        // Longest unused first, then those ahead
-        let mut old: Vec<(bool, u64, TileKey)> = self.tiles.iter().filter(|(key, _)| Some(key.px) != furthest && !keep.contains(key) && !shown(key)).map(|(key, tile)| (later.contains(key), tile.used, *key)).collect();
-        old.sort_unstable_by_key(|(ahead, used, _)| (*ahead, *used));
-        trace(|| format!("  tiles evicted: {} of {}, {} shown kept", extra.min(old.len()), self.tiles.len(), shown_tiles.len()));
-        for (_, _, key) in old.into_iter().take(extra) {
+        // Those of other levels first, as a pan's soon back over what it's
+        // passed, then longest unused first, then those ahead
+        let gone = |keys: &[TileKey], extra: usize| {
+            let mut old: Vec<(bool, bool, u64, TileKey)> = keys.iter().filter(|key| Some(key.px) != furthest && !keep.contains(key) && !shown(key)).map(|key| (later.contains(key), key.px == self.level, self.tiles[key].used, *key)).collect();
+            old.sort_unstable_by_key(|(ahead, level, used, _)| (*ahead, *level, *used));
+            old.truncate(extra);
+            old
+        };
+        let old = [gone(&drawn, extra), gone(&blank, blank_extra)].concat();
+        trace(|| format!("  tiles evicted: {} of {} and {} blank, {} shown kept", old.len(), drawn.len(), blank.len(), shown_tiles.len()));
+        for (.., key) in old {
             if let Some(tile) = self.tiles.remove(&key) {
                 self.drop_tile(tile);
             }
@@ -5594,6 +5689,10 @@ impl Painter {
 
     /// Keeps `tex` to use again once the present thread has let go of it
     fn retire(&mut self, tex: Arc<Tex>) {
+        // Others may still show it
+        if self.blank.as_ref().is_some_and(|blank| Arc::ptr_eq(blank, &tex)) {
+            return;
+        }
         self.spare.push(tex);
         // Others than tiles come in sizes rarely the same twice, so only the
         // latest of them are kept
@@ -5656,6 +5755,8 @@ impl Painter {
 
     fn clear_tiles(&mut self) {
         let _span = super::span::span("clear tiles");
+        #[cfg(test)]
+        self.drawn_before.clear();
         self.pending = None;
         if let Some(drawn) = self.drawn_tiles.take() {
             if let Some(vello) = self.vello.as_mut() {
@@ -6706,13 +6807,17 @@ impl Painter {
     /// images far from it, and none of it's kept till it's back under
     fn govern(&mut self) {
         let _span = super::span::span("govern");
-        let Some(budget) = self.budget else { return };
+        let budget = self.budget;
+        #[cfg(test)]
+        let budget = if PRESSED_IN_TEST.load(std::sync::atomic::Ordering::Relaxed) { Some(0) } else { budget };
+        let Some(budget) = budget else { return };
         let was = self.pressed;
         // At rest it takes what it takes, and the budget's set again once
         // it's let go of what moving took; letting go of what's in use
         // then would only have it made again, over and over
         let moving = self.moved.elapsed() < VELLO_STILL || !SETTLE.saturating_sub(self.zoom.1.elapsed()).is_zero();
-        self.pressed = moving && self.gpu.used() > budget;
+        self.over = if moving { (self.gpu.used() as u64).saturating_sub(budget as u64) } else { 0 };
+        self.pressed = self.over > 0;
         if !self.pressed {
             return;
         }
@@ -7289,7 +7394,7 @@ impl Painter {
         stats.images = self.images.len();
         stats.image_bytes = self.images.values().map(Img::bytes).sum();
         stats.tiles = self.tiles.len();
-        stats.tile_bytes = self.tiles.len() * (TILE * TILE * 4) as usize;
+        stats.tile_bytes = self.drawn_count() * (TILE * TILE * 4) as usize;
         stats.cache_bytes = self.gpu.context.resource_cache_usage().resource_bytes;
         stats.vram_device = self.gpu.used();
     }

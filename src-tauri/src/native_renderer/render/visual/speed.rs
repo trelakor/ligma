@@ -149,7 +149,7 @@ fn waits() {
         views = vec![(parts[0].to_string(), at(1), at(2), at(3))];
     }
     for (scene, x, y, scale) in views {
-        for (name, draws) in [("", 1000), ("whole", u32::MAX), ("in rounds", 1000)] {
+        for (name, draws) in [("", 200), ("whole", u32::MAX), ("in rounds", 200)] {
             ::vello::PAUSE_DRAWS.store(draws, Ordering::Relaxed);
             let (stop, warm) = (std::sync::atomic::AtomicBool::new(false), std::sync::atomic::AtomicBool::new(false));
             let (mut waits, drawn) = std::thread::scope(|scope| {
@@ -202,5 +202,5 @@ fn waits() {
             println!("waits {short} at {scale} {name}: half {:.2} most of 10 {:.2} of 100 {:.2} longest {:.2} ms, {} of them, drawn in {drawn:.1} ms", at(0.5), at(0.9), at(0.99), at(1.0), waits.len());
         }
     }
-    ::vello::PAUSE_DRAWS.store(1000, Ordering::Relaxed);
+    ::vello::PAUSE_DRAWS.store(200, Ordering::Relaxed);
 }

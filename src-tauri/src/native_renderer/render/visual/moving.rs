@@ -1,7 +1,9 @@
 //! What's shown while the view moves
 
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use super::super::{PRESSED_IN_TEST, TILES_DRAWN};
 use super::picture::Picture;
 use super::stage::Stage;
 use super::{check, fail, near, open, Allow, Look, Open};
@@ -182,6 +184,54 @@ fn tabs(scene: &str) {
             if !right {
                 fail(&test, &[], &format!("nothing was shown, back on {name}"));
             }
+        }
+    });
+}
+
+/// Panning back over what was just in view draws none of it again, however
+/// much is drawn ahead for a zoom: when that took all the room there was,
+/// each pass over a busy tile waited for the GPU to draw it again
+#[test]
+fn back_and_forth() {
+    laps("moving::back_and_forth", (1920, 1200), 3);
+}
+
+/// On a screen whose view alone takes nearly all the tiles kept
+#[test]
+fn back_and_forth_on_a_big_screen() {
+    laps("moving::back_and_forth_on_a_big_screen", (3840, 2160), 1);
+}
+
+/// Nor while it's past its budget of GPU memory, as it is for as long as
+/// it's moved in a big file
+#[test]
+fn back_and_forth_past_the_budget() {
+    PRESSED_IN_TEST.store(true, Ordering::Relaxed);
+    laps("moving::back_and_forth_past_the_budget", (1920, 1200), 1);
+    PRESSED_IN_TEST.store(false, Ordering::Relaxed);
+}
+
+/// Three laps of `far` steps there and back
+fn laps(test: &str, size: (u32, u32), far: i32) {
+    let look = Look { size, ..super::scenes::first("dense") }.on_pixels();
+    open("scenes/dense", true, |open| {
+        let drawn = || TILES_DRAWN.each_ref().map(|count| count.load(Ordering::Relaxed));
+        let stage = open.start(look);
+        stage.still();
+        let mut laps = Vec::new();
+        for _ in 0..3 {
+            let before = drawn();
+            for step in (1..=far).chain((0..far).rev()) {
+                stage.look(look.moved(step as f64 * 500.0, 0.0));
+                stage.now();
+            }
+            stage.still();
+            let after = drawn();
+            laps.push([after[0] - before[0], after[1] - before[1]]);
+        }
+        println!("{test}: tiles drawn in each lap, and of those again at the view's level: {laps:?}");
+        if laps[0][0] == 0 || laps.iter().any(|lap| lap[1] > 0) {
+            fail(test, &[], &format!("tiles drawn in each lap, and of those again at the view's level, which should be none: {laps:?}"));
         }
     });
 }
