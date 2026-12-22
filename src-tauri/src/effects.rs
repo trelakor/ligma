@@ -14351,8 +14351,12 @@ const PAGE_JS: &str = r##"(() => {
   // Extrude 3D and Long Shadow with Update with the original are made
   // again, where they are, a moment after their original's shape, outline,
   // text or font changes, without touching the original, so typing in it
-  // goes on. Their groups on the page are found every few seconds, and
-  // each original's look checked as a hash of its outlines and paints
+  // goes on. Each original's look is checked as a hash of its outlines and
+  // paints, which takes Figma's page a quarter of a millisecond a layer, so
+  // it's done a few milliseconds at a time while the page has nothing else
+  // to do, never as the view moves: those the selection is in right after
+  // input, as that's what's edited, and all of them every few seconds, for
+  // what others and plugins edit
   // A transform rounded to what a look can tell apart, a quarter of a
   // point and a thousandth of a turn or scale, so the hundredths Figma's
   // places drift by, as a group's layers do while it's turned, never read
@@ -14361,22 +14365,34 @@ const PAGE_JS: &str = r##"(() => {
   // With `group`, where the original is in it too, so the original moved
   // or turned on its own is a change, and the whole group moved or turned
   // isn't, what's made going with it
-  const shapeSignature = (root, group = null) => {
+  const shapeSignature = (root, group = null) => finished(shapeSteps(root, group));
+  // What a generator returns, run to its end
+  const finished = (steps) => {
+    for (;;) {
+      const { done, value } = steps.next();
+      if (done) return value;
+    }
+  };
+  // It, stopping after each layer
+  const shapeSteps = function* (root, group) {
     let h = 5381;
     const add = (text) => {
       for (let i = 0; i < text.length; i++) h = ((h * 33) ^ text.charCodeAt(i)) >>> 0;
     };
     const base = invert(root.absoluteTransform);
-    const walk = (node, top) => {
+    const walk = function* (node, top) {
       if (!top && node.visible === false) return;
       add(node.type);
       if ("fillGeometry" in node) for (const g of node.fillGeometry) add(g.data);
       if ("strokeGeometry" in node) for (const g of node.strokeGeometry) add(g.data);
       for (const key of ["fills", "strokes"]) if (key in node) add(node[key] === window.figma.mixed ? "mixed" : JSON.stringify(node[key]));
       add(roughly(multiply(base, node.absoluteTransform)));
-      if ("children" in node && node.type !== "BOOLEAN_OPERATION") for (const child of node.children) walk(child, false);
+      if ("children" in node && node.type !== "BOOLEAN_OPERATION") for (const child of node.children) {
+        yield;
+        yield* walk(child, false);
+      }
     };
-    walk(root, true);
+    yield* walk(root, true);
     if (group) add(roughly(multiply(invert(group.absoluteTransform), root.absoluteTransform)));
     return h;
   };
@@ -14398,14 +14414,16 @@ const PAGE_JS: &str = r##"(() => {
     if (stackOf(group).indexOf(group) > 0) restackAbove(figma, group);
   };
   // What's made in an effect's group, as a hash of its layers
-  const madeSignature = (group, source) => {
+  const madeSignature = (group, source) => finished(madeSteps(group, source));
+  const madeSteps = function* (group, source) {
     let h = 5381;
     const base = invert(group.absoluteTransform);
     const add = (text) => {
       for (let i = 0; i < text.length; i++) h = ((h * 33) ^ text.charCodeAt(i)) >>> 0;
     };
     for (const child of group.children) {
-      if (child === source) continue;
+      yield;
+      if (child === source || child.removed) continue;
       add(child.id);
       if (child.type === "VECTOR") for (const path of child.vectorPaths) add(path.data);
       // Where it is in the group, so the group moved or turned is no change
@@ -14413,8 +14431,6 @@ const PAGE_JS: &str = r##"(() => {
     }
     return h;
   };
-  let following = [];
-  let followFound = 0;
   const followed = new Map();
   // Once Ligma makes an effect again itself, in its panel or by making the
   // stack again, what it made is new to the follower, which would otherwise
@@ -14432,73 +14448,171 @@ const PAGE_JS: &str = r##"(() => {
       followed.delete(group.id);
     }
   };
-  setInterval(() => {
+  const FOLLOWS = () => EFFECTS.filter((effect) => effect.spec?.follows);
+  const followsOf = (node) => FOLLOWS().find((effect) => effect.of(node)) ?? null;
+  // Looks at `group` and makes it again where its original has changed and
+  // been left alone for a moment. True where there's more to see to soon.
+  // Edited between its steps, what it finds is neither the look before nor
+  // after, which reads as a change that isn't there the next time
+  const follow = function* (figma, group) {
+    if (group.removed) return false;
+    const effect = followsOf(group);
+    if (!effect) return false;
+    const settings = { ...structuredClone(effect.spec.defaults), ...effect.saved(group) };
+    if (!settings.follow || isOff(group)) return false;
+    const source = sourceOf(group);
+    if (!source) return false;
+    const sig = yield* shapeSteps(source, group);
+    const made = yield* madeSteps(group, source);
+    let known = followed.get(group.id);
+    // First seen, it's taken to match its original, once it's been seen
+    // the same twice
+    if (!known) {
+      const seen = firstSeen.get(group.id);
+      if (seen?.sig === sig && seen.made === made) {
+        firstSeen.delete(group.id);
+        followed.set(group.id, { sig, changed: 0, built: null, undos: 0, made: new Map([[sig, made]]) });
+        return false;
+      }
+      firstSeen.set(group.id, { sig, made });
+      return true;
+    }
+    if (known.made.get(sig) === made) {
+      // As made for the original as it is
+      known.sig = sig;
+      known.changed = 0;
+      if (known.built !== sig) known.built = null;
+      known.undos = 0;
+      return false;
+    }
+    // What was made for the original as it is now has been undone,
+    // in however many steps undo takes it: what the original's change
+    // was is undone too, so undo takes back both. Never more than a few
+    // Its layers themselves, not moved or changed by hand, as undo
+    // swaps them back for those made before
+    const ids = group.children.filter((child) => child !== source).map((child) => child.id).join();
+    if (known.built === sig && ids !== known.ids) {
+      if (known.undos++ >= 8) return false;
+      try {
+        figma.triggerUndo();
+      } catch {}
+      return true;
+    }
+    if (known.built === sig) return false;
+    const now = performance.now();
+    if (known.sig !== sig) {
+      Object.assign(known, { sig, changed: now });
+      return true;
+    }
+    if (!known.changed) return false;
+    // Once it's stopped changing for a moment
+    if (now - known.changed <= 450) return true;
+    known.changed = 0;
+    refreshVector(figma, group, effect, settings);
+    // As it is now, the group fitted to what's made again
+    const after = shapeSignature(source, group);
+    known.made.set(sig, madeSignature(group, source));
+    known.made.set(after, madeSignature(group, source));
+    known.ids = group.children.filter((child) => child !== source).map((child) => child.id).join();
+    known.sig = after;
+    known.built = after;
+    known.undos = 0;
+    return false;
+  };
+  const firstSeen = new Map();
+  const LOOK_AGAIN = 300;
+  const LOOK_AT_ALL = 4000;
+  // Finding them all takes a big page a tenth of a second, which can't be
+  // done in parts, so it waits for a moment without input, but not forever.
+  // One just made is the selection's, so it's not waited on
+  const FIND_ALL = 20000;
+  const FIND_ALL_MOST = 60000;
+  // Of the page's time at once, and how long it's left alone after the view
+  // moves
+  const LOOK_FOR = 4;
+  const VIEW_STILL = 400;
+  let looking = null;
+  let following = [];
+  let followingOn = null;
+  let followFound = -Infinity;
+  let lookedAtAll = -Infinity;
+  let lookSoon = new Set();
+  let touched = performance.now();
+  let movedView = 0;
+  let viewWas = "";
+  for (const type of ["pointerdown", "pointerup", "keydown", "keyup", "input", "paste", "drop"]) addEventListener(type, () => (touched = performance.now()), { capture: true, passive: true });
+  // The effects' groups the selection is or is in
+  const selectedGroups = (figma) => {
+    const groups = new Map();
+    for (const node of figma.currentPage.selection.slice(0, 20)) for (let at = node; at && at.type !== "PAGE"; at = at.parent) if (HOLDERS.includes(at.type) && followsOf(at)) groups.set(at.id, at);
+    return groups;
+  };
+  // Those to look at now, the selection's first
+  const look = function* (figma) {
+    const page = figma.currentPage.id;
+    const now = performance.now();
+    if (followingOn !== page) {
+      followingOn = page;
+      followFound = -Infinity;
+      lookSoon.clear();
+    }
+    if (now - followFound > (now - touched > 1000 ? FIND_ALL : FIND_ALL_MOST)) {
+      followFound = now;
+      following = figma.currentPage.findAllWithCriteria({ types: HOLDERS, sharedPluginData: { namespace: PLUGIN, keys: FOLLOWS().map((effect) => effect.id) } }).map((group) => group.id);
+      yield;
+    }
+    const groups = now - touched < 1500 || lookSoon.size ? selectedGroups(figma) : new Map();
+    const all = now - lookedAtAll > LOOK_AT_ALL;
+    if (all) lookedAtAll = now;
+    const ids = new Set([...groups.keys(), ...lookSoon, ...(all ? following : [])]);
+    lookSoon = new Set();
+    for (const id of ids) {
+      yield;
+      const group = groups.get(id) ?? figma.getNodeById(id);
+      if (!group) {
+        followed.delete(id);
+        firstSeen.delete(id);
+        continue;
+      }
+      // One that can't be read leaves the rest to be
+      try {
+        if (yield* follow(figma, group)) lookSoon.add(id);
+      } catch {}
+    }
+  };
+  const whenIdle = window.requestIdleCallback ? (run) => requestIdleCallback(run) : (run) => setTimeout(() => run({ timeRemaining: () => LOOK_FOR }), 30);
+  const lookOn = (deadline) => {
+    let next = LOOK_AGAIN;
     try {
       const figma = api();
-      if (!state.on || !figma || document.visibilityState !== "visible") return;
-      if (repeating || disintegrating || crushing || filtering || filling || vectoring || restacking) return;
-      const now = performance.now();
-      if (now - followFound > 4000) {
-        followFound = now;
-        const keys = EFFECTS.filter((effect) => effect.spec?.follows).map((effect) => effect.id);
-        try {
-          following = figma.currentPage.findAllWithCriteria({ types: HOLDERS, sharedPluginData: { namespace: PLUGIN, keys } });
-        } catch {
-          following = [];
+      const busy = repeating || disintegrating || crushing || filtering || filling || vectoring || restacking;
+      if (!state.on || !figma || busy || document.visibilityState !== "visible") {
+        looking = null;
+      } else {
+        const now = performance.now();
+        const { center, zoom } = figma.viewport;
+        const view = [center.x, center.y, zoom].join();
+        if (view !== viewWas) {
+          viewWas = view;
+          movedView = now;
+        }
+        if (now - movedView >= VIEW_STILL) {
+          looking ??= look(figma);
+          const till = now + Math.min(LOOK_FOR, deadline.timeRemaining());
+          let done;
+          do done = looking.next().done;
+          while (!done && performance.now() < till);
+          if (done) looking = null;
+          else next = 0;
         }
       }
-      for (const group of following) {
-        if (group.removed) continue;
-        const effect = effectOf(group);
-        if (!effect?.spec?.follows) continue;
-        const settings = { ...structuredClone(effect.spec.defaults), ...effect.saved(group) };
-        if (!settings.follow || isOff(group)) continue;
-        const source = sourceOf(group);
-        if (!source) continue;
-        const sig = shapeSignature(source, group);
-        const now2 = madeSignature(group, source);
-        let known = followed.get(group.id);
-        // First seen, it's taken to match its original
-        if (!known) followed.set(group.id, (known = { sig, changed: 0, built: null, undos: 0, made: new Map([[sig, now2]]) }));
-        if (known.made.get(sig) === now2) {
-          // As made for the original as it is
-          known.sig = sig;
-          known.changed = 0;
-          if (known.built !== sig) known.built = null;
-          known.undos = 0;
-          continue;
-        }
-        // What was made for the original as it is now has been undone,
-        // in however many steps undo takes it: what the original's change
-        // was is undone too, so undo takes back both. Never more than a few
-        // Its layers themselves, not moved or changed by hand, as undo
-        // swaps them back for those made before
-        const ids = group.children.filter((child) => child !== source).map((child) => child.id).join();
-        if (known.built === sig && ids !== known.ids) {
-          if (known.undos++ < 8)
-            try {
-              figma.triggerUndo();
-            } catch {}
-          continue;
-        }
-        if (known.built === sig) continue;
-        if (known.sig !== sig) Object.assign(known, { sig, changed: now });
-        // Once it's stopped changing for a moment
-        else if (known.changed && now - known.changed > 450) {
-          known.changed = 0;
-          refreshVector(figma, group, effect, settings);
-          // As it is now, the group fitted to what's made again
-          const after = shapeSignature(source, group);
-          known.made.set(sig, madeSignature(group, source));
-          known.made.set(after, madeSignature(group, source));
-          known.ids = group.children.filter((child) => child !== source).map((child) => child.id).join();
-          known.sig = after;
-          known.built = after;
-          known.undos = 0;
-        }
-      }
-    } catch {}
-  }, 300);
+    } catch {
+      looking = null;
+    }
+    if (next) setTimeout(() => whenIdle(lookOn), next);
+    else whenIdle(lookOn);
+  };
+  whenIdle(lookOn);
 
   // ---------- Ligma effects in the right panel ----------
 

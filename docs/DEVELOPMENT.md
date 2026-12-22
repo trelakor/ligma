@@ -34,6 +34,10 @@ The installers have their own art, drawn in `assets/installer/installer.html` an
 
 The Windows installer is one click: it installs over any earlier version and opens Ligma. It's built from `src-tauri/installer/installer.nsi`, Tauri's NSIS template with Ligma's changes marked `Ligma:`. When it's opened by hand, it shows Ligma's own window in place of the NSIS wizard: a small WebView2 program in `src-tauri/installer/ui` that reads the wizard's progress and hands the wizard back if the install stops on an error. A first install, with no earlier Ligma in the registry, walks through a welcome (with a desktop shortcut checkbox), the install, a theme, saved to `settings.json` along with `last-version` so What's New stays quiet, and an Open Ligma button. Reinstalls show only the install and open Ligma by themselves. To see the first-install steps on a PC with Ligma, uninstall it first. `scripts/installer-ui.mjs` builds it before Tauri bundles (`beforeBundleCommand`), and without WebView2 the installer falls back to the wizard's progress page. The updater's `/P /UPDATE` installs never show either. The template is tied to the Tauri CLI version in `package-lock.json`, so when the CLI is upgraded, start from Tauri's new template and carry the marked changes over.
 
+## Testing how effects follow their original
+
+`npm run test:effects` runs the part of `effects.rs` that makes Extrude 3D and Long Shadow again as their original changes, against a stand-in for Figma whose layers take as long to read as the real ones. It checks edits and undo are followed, and that looking for them never holds Figma's page up. Run it after any change there, it takes under a minute
+
 ## Testing what the native renderer draws
 
 `npm run test:renderer` draws pages and edits recorded from Figma with Ligma's renderer, in a window that's never shown, and checks every pixel. Run it after any change to the renderer. All of it takes about eight minutes on Windows, at idle priority so the computer stays usable, and part of it seconds:

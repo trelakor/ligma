@@ -15,6 +15,7 @@
     "google-fonts": "node scripts/google-fonts.mjs",
     "prune": "node scripts/prune-worktrees.mjs",
     "test:renderer": "node scripts/test-renderer.mjs",
+    "test:effects": "node scripts/test-effects.mjs",
     "graphics": "node scripts/graphics.mjs",
     "postinstall": "node scripts/install-electron.mjs"
   },
