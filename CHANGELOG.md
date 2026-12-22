@@ -2,7 +2,7 @@
 
 Every release needs a section here, headed `## <version> - <date>`, before it's tagged. The release workflow puts that section in the GitHub release notes and fails without it.
 
-## 0.51.0 - 2026-12-21
+## 0.50.5 - 2026-12-21
 
 - Settings > Figma Flags lists every experiment (A/B test) figma-flags knows, including those Figma isn't running for your account. You can set these too.
 - An experiment that picks between versions has a menu of them, and one that takes any number or text has a field. Reset All, Export and Import cover them as well.
