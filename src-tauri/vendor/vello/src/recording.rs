@@ -203,6 +203,11 @@ impl Recording {
         self.push(Command::Clear(buf, 0, None));
     }
 
+    /// Ligma: commands to clear the buffer's first `size` bytes.
+    pub fn clear_first(&mut self, buf: BufferProxy, size: u64) {
+        self.push(Command::Clear(buf, 0, Some(size)));
+    }
+
     /// Commands to free the given buffer.
     pub fn free_buffer(&mut self, buf: BufferProxy) {
         self.push(Command::FreeBuffer(buf));

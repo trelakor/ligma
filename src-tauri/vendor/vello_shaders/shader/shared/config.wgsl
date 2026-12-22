@@ -51,6 +51,8 @@ struct Config {
     // Ligma: whether the target's written premultiplied, as it's drawn,
     // so light added over nothing is kept
     premultiplied: u32,
+    // Ligma: how fine's dealt out in rounds, see `PAUSE_NEVER` in fine.wgsl
+    pause: u32,
 }
 
 // Geometry of tiles and bins

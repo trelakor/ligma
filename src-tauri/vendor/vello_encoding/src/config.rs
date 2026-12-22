@@ -160,6 +160,8 @@ pub struct ConfigUniform {
     /// Ligma: whether the target's written premultiplied, as it's drawn,
     /// so light added over nothing is kept
     pub premultiplied: u32,
+    /// Ligma: how fine's dealt out in rounds, see `PAUSE_NEVER` in fine.wgsl
+    pub pause: u32,
 }
 
 /// CPU side setup and configuration.
@@ -300,6 +302,7 @@ impl RenderConfig {
                 ptcl_size: buffer_sizes.ptcl.len(),
                 ablate: std::env::var("LIGMA_NATIVE_VELLO_ABLATE").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
                 premultiplied: 0,
+                pause: 0,
                 view: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
                 layout: *layout,
             },

@@ -113,6 +113,38 @@ var<workgroup> sh_part_mask: array<vec2<u32>, 768>;
 var<workgroup> sh_part_color: array<vec4<u32>, 768>;
 // From here on it's taken as opaque, as what's 8 bits and scaled may miss 1
 const OPAQUE = 0.998;
+
+// Ligma: a GPU only gets to a frame waiting to be shown between dispatches,
+// and one tile thousands of shapes fall in took a dispatch tens of
+// milliseconds on its own. So past so much work a tile's put down as it is,
+// and taken up again by the next dispatch. The low bits of `config.pause` say
+// which this is, those above how much work that is
+const PAUSE_NEVER = 0u;
+// Every tile, from its start
+const PAUSE_FIRST = 1u;
+// Those put down, by where they are in `paused`
+const PAUSE_NEXT = 2u;
+// Those still left, to their end
+const PAUSE_LAST = 3u;
+// Must be kept in sync with vello's render.rs. Tiles past as many are drawn
+// to their end at once
+const PAUSED_MOST = 64u;
+// What a tile's put down as, after which come its threads' own
+const PAUSED_THREADS = 256u;
+const PAUSED_STACK = 384u;
+const PAUSED_MASKS = 896u;
+const PAUSED_COLORS = 1664u;
+const PAUSED_SIZE = 2432u;
+struct Paused {
+    count: atomic<u32>,
+    // The tile, from 1, and 0 once it's done, the command it's at and how
+    // deep in clips and layers that is
+    tiles: array<vec4<u32>, PAUSED_MOST>,
+    state: array<vec4<u32>>,
+}
+@group(0) @binding(9)
+var<storage, read_write> paused: Paused;
+var<workgroup> sh_paused: vec4<u32>;
 #endif
 
 // Ligma: the samples above `y` down a pixel, which are two to each eighth
@@ -154,7 +186,6 @@ var<storage> mask_lut: array<u32, 2048u>;
 #endif
 
 const WG_SIZE = 64u;
-var<workgroup> sh_count: array<u32, WG_SIZE>;
 
 // This array contains the winding number of the top left corner of each
 // 16 pixel wide row of pixels, relative to the top left corner of the row
@@ -199,9 +230,6 @@ const SEG_SIZE = 5u;
 // See cpu_shaders/util.rs for explanation of these.
 const ONE_MINUS_ULP: f32 = 0.99999994;
 const ROBUST_EPSILON: f32 = 2e-7;
-
-// Ligma: segments per tile above which each thread rasterizes its own
-const DENSE_SEGS = 128u;
 
 fn ms_nonzero_pixel(segment: Segment, sub_ix: u32, last_pixel: bool) {
     // Coordinates are relative to tile origin
@@ -581,16 +609,19 @@ fn fill_path_ms(fill: CmdFill, local_id: vec2<u32>, result: ptr<function, array<
         atomicStore(&sh_samples[th_ix * sample_count + i], 0x80808080u);
     }
     workgroupBarrier();
-    // Ligma: with many segments, as a shape far smaller than its points
-    // are many has in one tile, each thread rasterizes its own whole,
-    // with no waiting on the others between batches. The same masks
-    // add up in another order, to the same
-    if n_segs > DENSE_SEGS {
-        for (var seg_ix = th_ix; seg_ix < n_segs; seg_ix += WG_SIZE) {
-            let segment = segments[fill.seg_data + seg_ix];
-            var count = 0u;
-            let xy0 = segment.point0;
-            let xy1 = segment.point1;
+    // Ligma: segments shared out with no waiting on other threads, as each wait
+    // takes longer than what's a shape's in a tile: with few, several threads
+    // each take every so many of one's pixels, with many, each thread takes
+    // every so many segments. The same masks add up in another order, to the
+    // same
+    let share = max(WG_SIZE / max(n_segs, 1u), 1u);
+    let part = th_ix % share;
+    for (var seg_ix = th_ix / share; seg_ix < n_segs; seg_ix += WG_SIZE) {
+        let segment = segments[fill.seg_data + seg_ix];
+        // Coordinates are relative to tile origin
+        let xy0 = segment.point0;
+        let xy1 = segment.point1;
+        if part == 0u {
             var y_edge_f = f32(TILE_HEIGHT);
             var delta = select(-1, 1, xy1.x <= xy0.x);
             if xy0.x == 0.0 {
@@ -598,80 +629,20 @@ fn fill_path_ms(fill: CmdFill, local_id: vec2<u32>, result: ptr<function, array<
             } else if xy1.x == 0.0 {
                 y_edge_f = xy1.y;
             }
-            // discard horizontal lines aligned to pixel grid
-            if !(xy0.y == xy1.y && xy0.y == floor(xy0.y)) {
-                count = span(xy0.x, xy1.x) + span(xy0.y, xy1.y) - 1u;
-            }
             let y_edge = u32(ceil(y_edge_f));
             if y_edge < TILE_HEIGHT {
                 atomicAdd(&sh_winding_y[y_edge >> 2u], u32(delta) << ((y_edge & 3u) << 3u));
             }
-            for (var sub_ix = 0u; sub_ix < count; sub_ix += 1u) {
+        }
+        // discard horizontal lines aligned to pixel grid
+        if !(xy0.y == xy1.y && xy0.y == floor(xy0.y)) {
+            let count = span(xy0.x, xy1.x) + span(xy0.y, xy1.y) - 1u;
+            for (var sub_ix = part; sub_ix < count; sub_ix += share) {
                 ms_nonzero_pixel(segment, sub_ix, sub_ix + 1u == count);
             }
         }
-        workgroupBarrier();
-    } else {
-        let n_batch = (n_segs + (WG_SIZE - 1u)) / WG_SIZE;
-        for (var batch = 0u; batch < n_batch; batch++) {
-            let seg_ix = batch * WG_SIZE + th_ix;
-            let seg_off = fill.seg_data + seg_ix;
-            var count = 0u;
-            let slice_size = min(n_segs - batch * WG_SIZE, WG_SIZE);
-            // TODO: might save a register rewriting this in terms of limit
-            if th_ix < slice_size {
-                let segment = segments[seg_off];
-                let xy0 = segment.point0;
-                let xy1 = segment.point1;
-                var y_edge_f = f32(TILE_HEIGHT);
-                var delta = select(-1, 1, xy1.x <= xy0.x);
-                if xy0.x == 0.0 {
-                    y_edge_f = xy0.y;
-                } else if xy1.x == 0.0 {
-                    y_edge_f = xy1.y;
-                }
-                // discard horizontal lines aligned to pixel grid
-                if !(xy0.y == xy1.y && xy0.y == floor(xy0.y)) {
-                    count = span(xy0.x, xy1.x) + span(xy0.y, xy1.y) - 1u;
-                }
-                let y_edge = u32(ceil(y_edge_f));
-                if y_edge < TILE_HEIGHT {
-                    atomicAdd(&sh_winding_y[y_edge >> 2u], u32(delta) << ((y_edge & 3u) << 3u));
-                }
-            }
-            // workgroup prefix sum of counts
-            sh_count[th_ix] = count;
-            let lg_n = firstLeadingBit(slice_size * 2u - 1u);
-            for (var i = 0u; i < lg_n; i++) {
-                workgroupBarrier();
-                if th_ix >= 1u << i {
-                    count += sh_count[th_ix - (1u << i)];
-                }
-                workgroupBarrier();
-                sh_count[th_ix] = count;
-            }
-            let total = workgroupUniformLoad(&sh_count[slice_size - 1u]);
-            for (var i = th_ix; i < total; i += WG_SIZE) {
-                // binary search to find pixel
-                var lo = 0u;
-                var hi = slice_size;
-                let goal = i;
-                while hi > lo + 1u {
-                    let mid = (lo + hi) >> 1u;
-                    if goal >= sh_count[mid - 1u] {
-                        lo = mid;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                let el_ix = lo;
-                let last_pixel = i + 1u == sh_count[el_ix];
-                let sub_ix = i - select(0u, sh_count[el_ix - 1u], el_ix > 0u);
-                ms_nonzero_pixel(segments[fill.seg_data + batch * WG_SIZE + el_ix], sub_ix, last_pixel);
-            }
-            workgroupBarrier();
-        }
     }
+    workgroupBarrier();
     var area: array<f32, PIXELS_PER_THREAD>;
     let major = (th_ix * PIXELS_PER_THREAD) >> 2u;
     var packed_w = atomicLoad(&sh_winding[major]);
@@ -825,97 +796,39 @@ fn fill_path_ms_evenodd(fill: CmdFill, local_id: vec2<u32>, result: ptr<function
         atomicStore(&sh_samples[th_ix * sample_count + i], 0u);
     }
     workgroupBarrier();
-    // Ligma: with many segments, as a shape far smaller than its points
-    // are many has in one tile, each thread rasterizes its own whole,
-    // with no waiting on the others between batches. The same masks
-    // add up in another order, to the same
-    if n_segs > DENSE_SEGS {
-        for (var seg_ix = th_ix; seg_ix < n_segs; seg_ix += WG_SIZE) {
-            let segment = segments[fill.seg_data + seg_ix];
-            var count = 0u;
-            // Coordinates are relative to tile origin
-            let xy0 = segment.point0;
-            let xy1 = segment.point1;
+    // Ligma: segments shared out with no waiting on other threads, as each wait
+    // takes longer than what's a shape's in a tile: with few, several threads
+    // each take every so many of one's pixels, with many, each thread takes
+    // every so many segments. The same masks add up in another order, to the
+    // same
+    let share = max(WG_SIZE / max(n_segs, 1u), 1u);
+    let part = th_ix % share;
+    for (var seg_ix = th_ix / share; seg_ix < n_segs; seg_ix += WG_SIZE) {
+        let segment = segments[fill.seg_data + seg_ix];
+        // Coordinates are relative to tile origin
+        let xy0 = segment.point0;
+        let xy1 = segment.point1;
+        if part == 0u {
             var y_edge_f = f32(TILE_HEIGHT);
             if xy0.x == 0.0 {
                 y_edge_f = xy0.y;
             } else if xy1.x == 0.0 {
                 y_edge_f = xy1.y;
             }
-            // discard horizontal lines aligned to pixel grid
-            if !(xy0.y == xy1.y && xy0.y == floor(xy0.y)) {
-                count = span(xy0.x, xy1.x) + span(xy0.y, xy1.y) - 1u;
-            }
             let y_edge = u32(ceil(y_edge_f));
             if y_edge < TILE_HEIGHT {
                 atomicXor(&sh_winding_y[0], 1u << y_edge);
             }
-            for (var sub_ix = 0u; sub_ix < count; sub_ix += 1u) {
+        }
+        // discard horizontal lines aligned to pixel grid
+        if !(xy0.y == xy1.y && xy0.y == floor(xy0.y)) {
+            let count = span(xy0.x, xy1.x) + span(xy0.y, xy1.y) - 1u;
+            for (var sub_ix = part; sub_ix < count; sub_ix += share) {
                 ms_evenodd_pixel(segment, sub_ix, sub_ix + 1u == count);
             }
         }
-        workgroupBarrier();
-    } else {
-        let n_batch = (n_segs + (WG_SIZE - 1u)) / WG_SIZE;
-        for (var batch = 0u; batch < n_batch; batch++) {
-            let seg_ix = batch * WG_SIZE + th_ix;
-            let seg_off = fill.seg_data + seg_ix;
-            var count = 0u;
-            let slice_size = min(n_segs - batch * WG_SIZE, WG_SIZE);
-            // TODO: might save a register rewriting this in terms of limit
-            if th_ix < slice_size {
-                let segment = segments[seg_off];
-                // Coordinates are relative to tile origin
-                let xy0 = segment.point0;
-                let xy1 = segment.point1;
-                var y_edge_f = f32(TILE_HEIGHT);
-                if xy0.x == 0.0 {
-                    y_edge_f = xy0.y;
-                } else if xy1.x == 0.0 {
-                    y_edge_f = xy1.y;
-                }
-                // discard horizontal lines aligned to pixel grid
-                if !(xy0.y == xy1.y && xy0.y == floor(xy0.y)) {
-                    count = span(xy0.x, xy1.x) + span(xy0.y, xy1.y) - 1u;
-                }
-                let y_edge = u32(ceil(y_edge_f));
-                if y_edge < TILE_HEIGHT {
-                    atomicXor(&sh_winding_y[0], 1u << y_edge);
-                }
-            }
-            // workgroup prefix sum of counts
-            sh_count[th_ix] = count;
-            let lg_n = firstLeadingBit(slice_size * 2u - 1u);
-            for (var i = 0u; i < lg_n; i++) {
-                workgroupBarrier();
-                if th_ix >= 1u << i {
-                    count += sh_count[th_ix - (1u << i)];
-                }
-                workgroupBarrier();
-                sh_count[th_ix] = count;
-            }
-            let total = workgroupUniformLoad(&sh_count[slice_size - 1u]);
-            for (var i = th_ix; i < total; i += WG_SIZE) {
-                // binary search to find pixel
-                var lo = 0u;
-                var hi = slice_size;
-                let goal = i;
-                while hi > lo + 1u {
-                    let mid = (lo + hi) >> 1u;
-                    if goal >= sh_count[mid - 1u] {
-                        lo = mid;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                let el_ix = lo;
-                let last_pixel = i + 1u == sh_count[el_ix];
-                let sub_ix = i - select(0u, sh_count[el_ix - 1u], el_ix > 0u);
-                ms_evenodd_pixel(segments[fill.seg_data + batch * WG_SIZE + el_ix], sub_ix, last_pixel);
-            }
-            workgroupBarrier();
-        }
     }
+    workgroupBarrier();
     var area: array<f32, PIXELS_PER_THREAD>;
     var scan_x = atomicLoad(&sh_winding[local_id.y]);
     // prefix sum over GF(2) is equivalent to carry-less multiplication
@@ -1681,9 +1594,33 @@ fn main(
         // We use ptcl[0] for this so we don't use up a binding for bump.
         return;
     }
+    let local_xy = vec2(f32(local_id.x * PIXELS_PER_THREAD), f32(local_id.y));
+#ifdef apart
+    let pause = config.pause & 3u;
+    let pause_after = config.pause >> 2u;
+    let resumes = pause >= PAUSE_NEXT;
+    // Where it's put down, once it is
+    var slot = 0xffffffffu;
+    var resumed = vec4(0u);
+    if resumes {
+        slot = wg_id.x;
+        if all(local_id == vec3(0u)) {
+            sh_paused = paused.tiles[slot];
+        }
+        resumed = workgroupUniformLoad(&sh_paused);
+        if resumed.x == 0u {
+            return;
+        }
+    }
+    let tile_ix = select(wg_id.y * config.width_in_tiles + wg_id.x, resumed.x - 1u, resumes);
+    let xy = vec2(f32((tile_ix % config.width_in_tiles) * TILE_WIDTH), f32((tile_ix / config.width_in_tiles) * TILE_HEIGHT)) + local_xy;
+    var pauses = pause == PAUSE_FIRST || pause == PAUSE_NEXT;
+    var work = 0u;
+    let thread = local_id.y * 4u + local_id.x;
+#else
     let tile_ix = wg_id.y * config.width_in_tiles + wg_id.x;
     let xy = vec2(f32(global_id.x * PIXELS_PER_THREAD), f32(global_id.y));
-    let local_xy = vec2(f32(local_id.x * PIXELS_PER_THREAD), f32(local_id.y));
+#endif
     var rgba: array<vec4<f32>, PIXELS_PER_THREAD>;
     let base_color = unpack4x8unorm(config.base_color);
     for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
@@ -1728,12 +1665,72 @@ fn main(
 #endif
 #endif
     cmd_ix += 1u;
+#ifdef apart
+    if resumes {
+        cmd_ix = resumed.y;
+        clip_depth = resumed.z;
+        let kept_at = slot * PAUSED_SIZE;
+        let state = paused.state[kept_at + PAUSED_THREADS + thread * 2u];
+        apart = state.x;
+        track_depth = state.y;
+        levels = state.z;
+        under_apart = state.w;
+        under_at = paused.state[kept_at + PAUSED_THREADS + thread * 2u + 1u].x;
+        for (var i = 0u; i < min(clip_depth, BLEND_STACK_SPLIT); i += 1u) {
+            sh_blend_stack[blend_at + i] = paused.state[kept_at + PAUSED_STACK + blend_at + i];
+        }
+        for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
+            rgba[i] = bitcast<vec4<f32>>(paused.state[kept_at + part_at + i]);
+            for (var level = 0u; level <= levels; level += 1u) {
+                let at = part_at + level * 256u + i;
+                sh_part_mask[at] = paused.state[kept_at + PAUSED_MASKS + at].xy;
+                sh_part_color[at] = paused.state[kept_at + PAUSED_COLORS + at];
+            }
+        }
+    }
+#endif
     // main interpretation loop
     while true {
         let tag = ptcl[cmd_ix];
         if tag == CMD_END {
             break;
         }
+#ifdef apart
+        // Ligma: only where what the last fill covers isn't needed anymore
+        if pauses && work >= pause_after && (tag == CMD_FILL || tag == CMD_SOLID) {
+            if !resumes {
+                if all(local_id == vec3(0u)) {
+                    sh_paused.x = atomicAdd(&paused.count, 1u);
+                }
+                slot = workgroupUniformLoad(&sh_paused).x;
+                pauses = slot < PAUSED_MOST;
+            }
+            if pauses {
+                let keep_at = slot * PAUSED_SIZE;
+                paused.state[keep_at + PAUSED_THREADS + thread * 2u] = vec4(apart, track_depth, levels, under_apart);
+                paused.state[keep_at + PAUSED_THREADS + thread * 2u + 1u].x = under_at;
+                for (var i = 0u; i < min(clip_depth, BLEND_STACK_SPLIT); i += 1u) {
+                    paused.state[keep_at + PAUSED_STACK + blend_at + i] = sh_blend_stack[blend_at + i];
+                }
+                for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
+                    paused.state[keep_at + part_at + i] = bitcast<vec4<u32>>(rgba[i]);
+                    for (var level = 0u; level <= levels; level += 1u) {
+                        let at = part_at + level * 256u + i;
+                        paused.state[keep_at + PAUSED_MASKS + at] = vec4(sh_part_mask[at], 0u, 0u);
+                        paused.state[keep_at + PAUSED_COLORS + at] = sh_part_color[at];
+                    }
+                }
+                if all(local_id == vec3(0u)) {
+                    paused.tiles[slot] = vec4(tile_ix + 1u, cmd_ix, clip_depth, 0u);
+                }
+                return;
+            }
+        }
+        work += 1u;
+        if tag == CMD_FILL {
+            work += ptcl[cmd_ix + 1u] >> 7u;
+        }
+#endif
         // Ligma: dev tools, kinds of command left out to time apart
         let ablate = config.ablate;
         if ablate != 0u {
@@ -2257,6 +2254,9 @@ fn main(
                 rgba[i] = resolve(part_at + levels * 256u + i);
             }
         }
+    }
+    if resumes && all(local_id == vec3(0u)) {
+        paused.tiles[slot] = vec4(0u);
     }
 #endif
     let xy_uint = vec2<u32>(xy);

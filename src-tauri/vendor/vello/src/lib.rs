@@ -111,6 +111,7 @@
 mod debug;
 mod recording;
 mod render;
+pub use render::{PAUSE_AFTER, PAUSE_DRAWS};
 mod scene;
 mod shaders;
 

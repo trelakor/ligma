@@ -14,6 +14,7 @@ mod moving;
 mod overlays;
 mod picture;
 mod pieces;
+mod rounds;
 mod scenes;
 mod seams;
 mod settings;
@@ -135,7 +136,8 @@ fn open_split<R>(name: &str, vello: bool, split: Option<u32>, test: impl FnOnce(
     });
     let out = test(&mut had);
     let missing = std::mem::take(&mut *had.stage.images.missing.lock().unwrap());
-    assert!(missing.is_empty(), "images asked for that aren't there: {missing:?}");
+    // A recording of a file of your own may be without some
+    assert!(missing.is_empty() || std::path::Path::new(name).is_absolute(), "images asked for that aren't there: {missing:?}");
     *slot = Some(had);
     out
 }

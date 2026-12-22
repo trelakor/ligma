@@ -261,7 +261,7 @@ pub(crate) fn full_shaders(
     let fine_msaa16_apart = if aa_support.msaa16 {
         Some(add_shader!(
             fine_msaa16_apart,
-            fine_resources,
+            fine_resources.into_iter().chain([Buffer]).collect::<Vec<_>>(),
             CpuShaderType::Missing
         ))
     } else {

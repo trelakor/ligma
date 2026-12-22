@@ -142,6 +142,8 @@ impl Timer {
     pub fn read(&mut self) -> String {
         let mut totals: Vec<(&'static str, f64, u32)> = Vec::new();
         let mut each = String::new();
+        // The longest, as a frame to show waits for it
+        let mut longest = ("", 0.0);
         for (read, labels, mapped, _) in std::mem::take(&mut self.pending) {
             if !mapped.load(std::sync::atomic::Ordering::Relaxed) {
                 continue;
@@ -157,6 +159,9 @@ impl Timer {
                 each += &format!("{:.3}(fine{fine:.3}),", last.saturating_sub(first) as f64 * self.period / 1e6);
                 for (index, label) in labels.iter().enumerate() {
                     let ms = stamps[index * 2 + 1].saturating_sub(stamps[index * 2]) as f64 * self.period / 1e6;
+                    if ms > longest.1 {
+                        longest = (*label, ms);
+                    }
                     match totals.iter_mut().find(|(l, ..)| l == label) {
                         Some(total) => {
                             total.1 += ms;
@@ -170,7 +175,7 @@ impl Timer {
         }
         totals.sort_by(|a, b| b.1.total_cmp(&a.1));
         let all: f64 = totals.iter().map(|t| t.1).sum();
-        let mut out = format!(" passes={all:.1} renders={each}");
+        let mut out = format!(" passes={all:.1} longest={}:{:.3} renders={each}", longest.0, longest.1);
         for (label, ms, count) in totals.iter().take(24) {
             out += &format!(" {label}={ms:.3}/{count}");
         }

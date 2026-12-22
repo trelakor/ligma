@@ -14,6 +14,8 @@
 //                                             crashes where something's let go
 //                                             of before the GPU's done with it. A
 //                                             picture may be a hair off with it on
+//   npm run test:renderer -- --waits dense    how long a frame to show waits for
+//                                             the GPU while busy scenes are drawn
 //   npm run test:renderer -- --speed          how long the GPU takes over
 //                                             some, against the last time
 //   npm run test:renderer -- --jobs 5         at once, 3 unless it's said
@@ -36,6 +38,7 @@ const accept = flag("--accept");
 const software = flag("--software");
 const checks = flag("--checks");
 const speed = flag("--speed");
+const waits = flag("--waits");
 const build = !flag("--no-build");
 let jobs = 3;
 if (args.includes("--jobs")) jobs = Math.max(1, Number(args.splice(args.indexOf("--jobs"), 2)[1]) || jobs);
@@ -112,6 +115,11 @@ delete env.LIGMA_VISUAL_SOFTWARE;
 if (accept) env.LIGMA_VISUAL_ACCEPT = "1";
 if (software) env.LIGMA_VISUAL_SOFTWARE = "1";
 if (checks) Object.assign(env, { LIGMA_NATIVE_DEV: "1", LIGMA_NATIVE_D3D_DEBUG: "1" });
+
+if (waits) {
+  const { status } = spawnSync(exe, [`${PREFIX}speed::waits`, "--exact", "--ignored", "--nocapture", "--test-threads=1"], { env: { ...env, LIGMA_VISUAL_SPEED: args.join(" ") }, stdio: "inherit" });
+  process.exit(status ?? 1);
+}
 
 if (speed) {
   await times();

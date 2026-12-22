@@ -3,6 +3,7 @@
 
 //! Take an encoded scene and create a graph to render it
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use crate::recording::{BufferProxy, ImageFormat, ImageProxy, Recording, ResourceProxy};
 use crate::shaders::FullShaders;
 use crate::{AaConfig, RenderParams};
@@ -60,9 +61,29 @@ impl Drop for Render {
     }
 }
 
+/// Ligma: scenes with as many draw objects have tiles put down past
+/// `PAUSE_AFTER` commands, so frames to show get a turn between dispatches, see
+/// `PAUSE_NEVER` in fine.wgsl. Set by tests
+pub static PAUSE_DRAWS: AtomicU32 = AtomicU32::new(1000);
+pub static PAUSE_AFTER: AtomicU32 = AtomicU32::new(400);
+/// Draw objects a round's added for, which all may be in one tile
+const PAUSE_EACH: u32 = 300;
+/// `PAUSED_MOST` in fine.wgsl
+const PAUSED_MOST: u32 = 64;
+/// How many there are, and where each is
+const PAUSED_TILES: u64 = 16 + PAUSED_MOST as u64 * 16;
+/// `PAUSED_SIZE` in fine.wgsl
+const PAUSED_SIZE: u64 = 2432 * 16;
+
+/// Ligma: `ConfigUniform::pause` for a scene
+fn pause(config: &vello_encoding::RenderConfig) -> u32 {
+    if config.gpu.layout.n_draw_objects < PAUSE_DRAWS.load(Ordering::Relaxed) { 0 } else { 1 | PAUSE_AFTER.load(Ordering::Relaxed) << 2 }
+}
+
 /// Resources produced by pipeline, needed for fine rasterization.
 struct FineResources {
     aa_config: AaConfig,
+    config: vello_encoding::ConfigUniform,
 
     config_buf: ResourceProxy,
     bump_buf: ResourceProxy,
@@ -150,6 +171,7 @@ impl Render {
             let mut cpu_config = RenderConfig::new(&layout, params.width, params.height, &params.base_color);
             cpu_config.gpu.view = params.view;
             cpu_config.gpu.premultiplied = params.premultiplied as u32;
+            cpu_config.gpu.pause = pause(&cpu_config);
             self.record_coarse(&mut recording, shaders, &cpu_config, ResourceProxy::Buffer(scene), gradient, image_atlas, params, robust);
             return recording;
         }
@@ -255,6 +277,7 @@ impl Render {
             RenderConfig::new(&layout, params.width, params.height, &params.base_color);
         cpu_config.gpu.view = params.view;
         cpu_config.gpu.premultiplied = params.premultiplied as u32;
+        cpu_config.gpu.pause = pause(&cpu_config);
         // HACK: The coarse workgroup counts is the number of active bins.
         // Ligma: binning covers any number of bins, in blocks
         if false {
@@ -589,6 +612,7 @@ impl Render {
         self.fine_wg_count = Some(wg_counts.fine);
         self.fine_resources = Some(FineResources {
             aa_config: params.antialiasing_method,
+            config: cpu_config.gpu,
             config_buf,
             bump_buf,
             tile_buf,
@@ -691,22 +715,46 @@ impl Render {
                 };
                 // Ligma: each tile's drawn by one or the other
                 let apart = shaders.fine_msaa16_apart.filter(|_| fine.aa_config == AaConfig::Msaa16);
-                for fine_shader in [Some(fine_shader), apart].into_iter().flatten() {
-                    recording.dispatch(
-                        fine_shader,
-                        fine_wg_count,
-                        [
-                            fine.config_buf,
-                            fine.segments_buf,
-                            fine.ptcl_buf,
-                            fine.info_bin_data_buf,
-                            fine.blend_spill_buf,
-                            ResourceProxy::Image(fine.out_image),
-                            fine.gradient_image,
-                            fine.image_atlas,
-                            self.mask_buf.unwrap(),
-                        ],
-                    );
+                let mask_buf = self.mask_buf.unwrap();
+                let resources = |config_buf| {
+                    [
+                        config_buf,
+                        fine.segments_buf,
+                        fine.ptcl_buf,
+                        fine.info_bin_data_buf,
+                        fine.blend_spill_buf,
+                        ResourceProxy::Image(fine.out_image),
+                        fine.gradient_image,
+                        fine.image_atlas,
+                        mask_buf,
+                    ]
+                };
+                recording.dispatch(fine_shader, fine_wg_count, resources(fine.config_buf));
+                if let Some(apart) = apart {
+                    let pauses = fine.config.pause != 0;
+                    let paused = BufferProxy::new(PAUSED_TILES + if pauses { PAUSED_MOST as u64 * PAUSED_SIZE } else { 16 }, if pauses { "vello.paused" } else { "vello.paused_none" });
+                    if pauses {
+                        recording.clear_first(paused, PAUSED_TILES);
+                    }
+                    let with = |config_buf| resources(config_buf).into_iter().chain([paused.into()]).collect::<Vec<_>>();
+                    recording.dispatch(apart, fine_wg_count, with(fine.config_buf));
+                    if pauses {
+                        // The tiles put down, from where they are, and the
+                        // last time to their end
+                        let mut config = fine.config;
+                        let mut round = |recording: &mut Recording, name, pause| {
+                            config.pause = config.pause & !3 | pause;
+                            ResourceProxy::Buffer(recording.upload_uniform(name, bytemuck::bytes_of(&config)))
+                        };
+                        let (next, last) = (round(recording, "vello.config_next", 2), round(recording, "vello.config_last", 3));
+                        let rounds = (fine.config.layout.n_draw_objects / PAUSE_EACH).clamp(2, 64);
+                        for index in 1..=rounds {
+                            recording.dispatch(apart, (PAUSED_MOST, 1, 1), with(if index < rounds { next } else { last }));
+                        }
+                        recording.free_resource(next);
+                        recording.free_resource(last);
+                    }
+                    recording.free_buffer(paused);
                 }
             }
         }
