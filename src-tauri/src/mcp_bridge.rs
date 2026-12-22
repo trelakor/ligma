@@ -218,7 +218,7 @@ fn sync(app: &AppHandle) {
 }
 
 /// A random id, for sessions and messages
-fn new_id() -> String {
+pub fn new_id() -> String {
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
     let part = |salt: u64| {
         let mut hasher = RandomState::new().build_hasher();
@@ -479,6 +479,9 @@ fn runner() -> &'static str {
 /// - `start({ id, method, params })` hands a tool call to the plugin, and
 ///   returns "ok", "loading" while the file loads, or why it can't
 /// - `take(id)` returns its answer once there is one, else null
+/// - `owes()` is true while a tool call has no answer or one not yet
+///   taken, so the page isn't reloaded for a setting meanwhile, until
+///   Ligma has stopped waiting for it (`REQUEST_TIMEOUT`)
 /// - `busy()` is true while tool calls are pending and for a few minutes
 ///   after, so the tab isn't frozen or put to sleep meanwhile
 ///
@@ -496,6 +499,7 @@ fn runner() -> &'static str {
 const RUNNER_JS: &str = r#"(() => {
   if (window.__ligmaMcp) return;
   const BUSY_FOR = 5 * 60 * 1000;
+  const OWED_FOR = 185 * 1000;
   const BRIDGE = "@figwright/bridge";
   const YIELD = "@figwright/yield";
   const answers = new Map();
@@ -638,6 +642,7 @@ __PLUGIN_JS__
         return JSON.stringify({ tag: BRIDGE, kind: "tool-error", id, code: "INTERNAL_ERROR", message: `The answer couldn't be sent: ${error?.message ?? error}` });
       }
     },
+    owes: () => waiting.size + answers.size > 0 && Date.now() - lastUsed < OWED_FOR,
     busy: () => waiting.size > 0 || Date.now() - lastUsed < BUSY_FOR,
   };
 })()"#;

@@ -56,8 +56,8 @@
 //! its menus moved beside it and its tooltips told which way to open (see
 //! `PLACE_CSS` in `PAGE_JS`)
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -78,6 +78,8 @@ use crate::settings::{Settings, ToolbarLayout};
 const PAGE_JS: &str = r##"(() => {
   if (location.hostname !== "www.figma.com" || window.top !== window || !window.__ligmaModules) return;
   const KEY = "ligma-toolbar-modes";
+  // Proves to Ligma that a request is this script's, not a plugin's frame's
+  const TOKEN = "__LIGMA_TOOLBAR_TOKEN__";
   const normal = (next) => ({ hidden: [], modeOrder: [], layouts: {}, position: "bottom", compact: false, modeSwitch: "figma", agent: true, ...next });
   let state = normal(__LIGMA_TOOLBAR_MODES__);
   let known = { tools: {}, ...state.known };
@@ -428,8 +430,8 @@ const PAGE_JS: &str = r##"(() => {
   // Asks Ligma for something (see `on_signal`): through `window.open` on
   // Windows and Linux, and on macOS as an iframe load, which WKWebView reports to
   // `on_navigation`
-  const signal = (path) => {
-    const url = `https://toolbar.ligma.invalid${path}`;
+  const signal = (path, data = "") => {
+    const url = `https://toolbar.ligma.invalid${path}?token=${TOKEN}&data=${encodeURIComponent(data)}`;
     if (navigator.userAgent.includes("Mac")) {
       const frame = document.createElement("iframe");
       frame.style.display = "none";
@@ -442,7 +444,7 @@ const PAGE_JS: &str = r##"(() => {
   };
 
   // Right-clicking the switch asks Ligma for its menu
-  const SWITCH = `[class*="toolbelt_mode_segmented_control--container"], [data-testid="toolbelt-mode-segmented-control"], ${TOGGLE}`;
+  const SWITCH = `[class*="toolbelt_mode_segmented_control--container"], [data-testid="toolbelt-mode-segmented-control"], [data-testid="design-toolbelt-mode-picker"], ${TOGGLE}`;
   addEventListener(
     "contextmenu",
     (event) => {
@@ -669,7 +671,7 @@ const PAGE_JS: &str = r##"(() => {
   };
   const fromConfig = (config) => ({
     key: config.recordingKey,
-    name: config.text ?? text(() => config.getText?.(false)),
+    name: typeof config.text === "string" ? config.text : text(() => config.getText?.(false)),
     icon: config.icon ?? (() => config.getIcon?.({ numUnreadComments: 0, isActive: false })),
   });
   // The tools of the row's element `element`, or null if they can't be
@@ -696,7 +698,9 @@ const PAGE_JS: &str = r##"(() => {
       });
       return tools.every(Boolean) ? tools : null;
     }
-    if (props.toolId === "QUICK_ACTIONS") return [{ key: "actions", name: String(props.tooltipText ?? "Actions"), icon: props.icon }];
+    // Since 2026-12-21 its icon can animate, which can't be drawn, around
+    // the plain one, `idleIcon`
+    if (props.toolId === "QUICK_ACTIONS") return [{ key: "actions", name: String(props.tooltipText ?? "Actions"), icon: props.icon?.props?.idleIcon ?? props.icon }];
     // Comment's tooltip counts unread comments
     const name = String(props.tooltipText ?? "");
     return [{ key: "toolComment", name: /\d/.test(name) ? "Comment" : name, icon: props.icon }];
@@ -723,7 +727,7 @@ const PAGE_JS: &str = r##"(() => {
       for (const element of elements) {
         const slot = slotOf(element);
         if (!slot) continue;
-        const tools = toolsOf(element, row);
+        const tools = toolsOf(element, row)?.filter((tool) => typeof tool.key === "string");
         if (!tools?.length) continue rows;
         let id = slot.id;
         while (slots.some((other) => other.id === id)) id += "+";
@@ -829,7 +833,10 @@ const PAGE_JS: &str = r##"(() => {
   };
 
   // Tells Ligma the toolbars that differ from what Ligma has, and the modes
-  // when the switch is on screen to read them from
+  // when the switch is on screen to read them from. Again until Ligma says
+  // it has them (`__ligmaToolbarKnown`), a few times at most
+  let sends = 0;
+  let resend = 0;
   const report = () => {
     const toolbars = readToolbars();
     if (!toolbars.design) return false;
@@ -839,7 +846,7 @@ const PAGE_JS: &str = r##"(() => {
     );
     const changed = Object.keys(sigs).filter((mode) => sigs[mode] !== known.tools[mode]);
     const modesSig = modes ? JSON.stringify(modes.map((item) => [item.mode, item.name])) : known.modes;
-    if (!changed.length && modesSig === known.modes) return true;
+    if ((!changed.length && modesSig === known.modes) || sends >= 5) return true;
     const react = findReact();
     if (!react) return true;
     const icon = markup(react);
@@ -855,9 +862,16 @@ const PAGE_JS: &str = r##"(() => {
       layout.modesSig = modesSig;
       layout.modes = modes.map((item) => ({ mode: item.mode, name: item.name, icon: icon(item.icon) }));
     }
-    known = { tools: { ...known.tools, ...sigs }, modes: modesSig };
-    signal(`/layout?data=${encodeURIComponent(JSON.stringify(layout))}`);
+    sends++;
+    signal("/layout", JSON.stringify(layout));
+    clearTimeout(resend);
+    resend = setTimeout(report, 3000);
     return true;
+  };
+  // From Ligma, once it has saved a report
+  window.__ligmaToolbarKnown = (next) => {
+    known = { tools: {}, ...next };
+    sends = 0;
   };
   // Once the toolbar's drawn, and each time the tab's shown again
   let tries = 0;
@@ -868,13 +882,19 @@ const PAGE_JS: &str = r##"(() => {
   setTimeout(reportSoon, 2000);
 
   // Changed the layout after the toolbar loaded: reload, once the tab is
-  // shown, Figma has no edits still saving and no effect is open
+  // shown, Figma has no edits still saving, no effect is open or about to
+  // be made again, and no AI tool is owed an answer. `calm` the second time
+  // in a row, as effects take a moment to notice their original changed
   let reloading = false;
-  const reloadWhenReady = () => {
+  const reloadWhenReady = (calm = false) => {
     if (reloading || !custom()) return;
     if (document.visibilityState !== "visible") return;
-    if ((window.__ligmaCanRest && !window.__ligmaCanRest()) || window.__ligmaEffectsBusy?.()) {
+    if ((window.__ligmaCanRest && !window.__ligmaCanRest()) || window.__ligmaEffectsBusy?.() || window.__ligmaMcp?.owes()) {
       setTimeout(reloadWhenReady, 1000);
+      return;
+    }
+    if (!calm) {
+      setTimeout(() => reloadWhenReady(true), 400);
       return;
     }
     reloading = true;
@@ -990,6 +1010,7 @@ const PAGE_JS: &str = r##"(() => {
     if (document.visibilityState !== "visible") return;
     sync();
     if (custom() && !patched && late()) reloadWhenReady();
+    sends = 0;
     report();
   });
   if (custom()) install();
@@ -1034,12 +1055,74 @@ static REV: AtomicU64 = AtomicU64::new(0);
 #[serde(rename_all = "camelCase", default)]
 struct Reported {
     sigs: BTreeMap<String, String>,
-    toolbars: BTreeMap<String, serde_json::Value>,
+    toolbars: BTreeMap<String, Vec<Slot>>,
     modes_sig: Option<String>,
-    modes: serde_json::Value,
+    modes: Option<Vec<Mode>>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Slot {
+    id: String,
+    tools: Vec<Tool>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Tool {
+    key: String,
+    name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    icon: Option<String>,
+    /// In place of an icon, Draw's pictures of it
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    images: Option<Vec<String>>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct Mode {
+    mode: String,
+    name: String,
+    #[serde(default)]
+    icon: String,
+}
+
+impl Reported {
+    /// `text` as a report, only of Figma's own modes, so what's kept can't
+    /// grow past one toolbar for each
+    fn parse(text: &str) -> Option<Self> {
+        let mut reported: Self = serde_json::from_str(text).ok()?;
+        let is_mode = |name: &str| MODES.iter().any(|&(_, _, mode)| mode == name);
+        reported.sigs.retain(|mode, _| is_mode(mode));
+        reported.toolbars.retain(|mode, _| is_mode(mode));
+        if let Some(modes) = &mut reported.modes {
+            modes.retain(|item| is_mode(&item.mode));
+        }
+        Some(reported)
+    }
+
+    /// Takes `report`: pages report the toolbars that changed, and the
+    /// modes only with the switch on screen
+    fn merge(&mut self, report: Self) {
+        self.sigs.extend(report.sigs);
+        self.toolbars.extend(report.toolbars);
+        if report.modes_sig.is_some() {
+            self.modes_sig = report.modes_sig;
+            self.modes = report.modes;
+        }
+    }
+
+    /// The signatures, for pages to tell what Ligma has
+    fn known(&self) -> serde_json::Value {
+        serde_json::json!({ "tools": self.sigs, "modes": self.modes_sig })
+    }
 }
 
 static REPORTED: Mutex<Option<Reported>> = Mutex::new(None);
+/// Set while `REPORTED` couldn't be saved, so pages report it again
+static UNSAVED: AtomicBool = AtomicBool::new(false);
+
+/// What `PAGE_JS` puts in its requests, new each launch. A plugin's frame
+/// can load `SIGNAL_HOST` too, but can't read this
+static TOKEN: LazyLock<String> = LazyLock::new(crate::mcp_bridge::new_id);
 
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_millis() as u64)
@@ -1068,11 +1151,8 @@ fn layout(settings: &Settings) -> Layout {
 fn state() -> String {
     let mut state = serde_json::to_value(LAYOUT.lock().unwrap().clone().unwrap_or_default()).unwrap();
     state["rev"] = REV.load(Ordering::Relaxed).into();
-    let reported = REPORTED.lock().unwrap();
-    state["known"] = serde_json::json!({
-        "tools": reported.as_ref().map(|reported| reported.sigs.clone()).unwrap_or_default(),
-        "modes": reported.as_ref().and_then(|reported| reported.modes_sig.clone()),
-    });
+    let saved = REPORTED.lock().unwrap().clone().filter(|_| !UNSAVED.load(Ordering::Relaxed));
+    state["known"] = saved.unwrap_or_default().known();
     state.to_string()
 }
 
@@ -1086,13 +1166,13 @@ pub fn init(app: &AppHandle, settings: &Settings) {
     REV.store(now(), Ordering::Relaxed);
     let reported = reported_path(app)
         .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|text| serde_json::from_str::<Reported>(&text).ok());
+        .and_then(|text| Reported::parse(&text));
     *REPORTED.lock().unwrap() = reported;
 }
 
 /// `PAGE_JS`, for a new Figma tab
 pub fn page_js() -> String {
-    PAGE_JS.replace("__LIGMA_TOOLBAR_MODES__", &state())
+    PAGE_JS.replace("__LIGMA_TOOLBAR_TOKEN__", &TOKEN).replace("__LIGMA_TOOLBAR_MODES__", &state())
 }
 
 /// Origin of the links `PAGE_JS` opens to ask for the menu and to report
@@ -1123,6 +1203,10 @@ fn shows<'a>(settings: &'a mut Settings, action: &str) -> Option<&'a mut bool> {
 /// the switch's order. Or a page's report of the layout. Not from within
 /// the webview's own callback, which is still deciding on the page
 pub fn on_signal(app: &AppHandle, tab: u32, url: &Url) {
+    let value = |key: &str| url.query_pairs().find(|(name, _)| name == key).map(|(_, value)| value.into_owned());
+    if value("token").as_deref() != Some(TOKEN.as_str()) {
+        return;
+    }
     match url.path() {
         "/menu" => {
             let app = app.clone();
@@ -1143,57 +1227,61 @@ pub fn on_signal(app: &AppHandle, tab: u32, url: &Url) {
             });
         }
         "/layout" => {
-            let Some((_, data)) = url.query_pairs().find(|(name, _)| name == "data") else {
+            let Some(report) = value("data").filter(|data| data.len() <= 1 << 20).and_then(|data| Reported::parse(&data)) else {
+                log::warn!("A page's report of the toolbar couldn't be read");
                 return;
             };
-            if data.len() > 1 << 20 {
-                return;
-            }
-            let Ok(layout) = serde_json::from_str::<Reported>(&data) else {
-                return;
-            };
-            if layout.toolbars.values().any(|slots| !slots.is_array()) {
-                return;
-            }
-            // Pages report the toolbars that changed, and the modes only
-            // with the switch on screen
-            let merged = {
-                let mut reported = REPORTED.lock().unwrap();
-                let mut merged = reported.clone().unwrap_or_default();
-                merged.sigs.extend(layout.sigs);
-                merged.toolbars.extend(layout.toolbars);
-                if layout.modes_sig.is_some() {
-                    merged.modes_sig = layout.modes_sig;
-                    merged.modes = layout.modes;
-                }
-                *reported = Some(merged.clone());
-                merged
-            };
-            if let Some(path) = reported_path(app) {
-                if let Err(error) = std::fs::write(path, serde_json::to_string(&merged).unwrap()) {
-                    log::error!("Couldn't save the toolbar's layout: {error}");
-                }
-            }
-            if let Some(window) = app.get_webview_window(crate::settings::WINDOW) {
-                let _ = window.eval(format!("window.applyToolbarLayout?.({})", serde_json::to_string(&merged).unwrap()));
-            }
+            let app = app.clone();
+            std::thread::spawn(move || take_report(&app, tab, report));
         }
         _ => {}
     }
 }
 
-/// Turns the mode picked in the menu on or off
-fn on_pick(app: &AppHandle, _tab: u32, action: &str) {
-    let mut settings = crate::settings::current(app);
-    let Some(shown) = shows(&mut settings, action) else {
-        return;
-    };
-    *shown = !*shown;
-    if let Err(error) = crate::settings::change(app, settings.clone()) {
-        log::error!("Couldn't save settings: {error}");
-        return;
+/// Keeps `report`, shows it in Settings and, once it's saved, tells tab
+/// `tab`, which otherwise sends it again
+fn take_report(app: &AppHandle, tab: u32, report: Reported) {
+    // Locked while saving, so an older report isn't saved over a newer one
+    let mut reported = REPORTED.lock().unwrap();
+    let merged = reported.get_or_insert_default();
+    merged.merge(report);
+    let merged = merged.clone();
+    let text = serde_json::to_string(&merged).unwrap();
+    let saved = reported_path(app).ok_or_else(|| "no config folder".to_string()).and_then(|path| std::fs::write(path, &text).map_err(|error| error.to_string()));
+    UNSAVED.store(saved.is_err(), Ordering::Relaxed);
+    drop(reported);
+    if let Some(window) = app.get_webview_window(crate::settings::WINDOW) {
+        let _ = window.eval(format!("window.applyToolbarLayout?.({text})"));
     }
-    crate::settings::show_in_window(app, &settings);
+    match saved {
+        Ok(()) => {
+            if let Some(webview) = crate::tabs::scriptable(app, tab) {
+                let _ = webview.eval(format!("window.__ligmaToolbarKnown?.({})", merged.known()));
+            }
+        }
+        Err(error) => log::error!("Couldn't save the toolbar's layout: {error}"),
+    }
+}
+
+/// Turns the mode picked in the menu on or off. On a thread, as the
+/// settings may be changing
+fn on_pick(app: &AppHandle, _tab: u32, action: &str) {
+    let (app, action) = (app.clone(), action.to_owned());
+    std::thread::spawn(move || {
+        let changed = crate::settings::update_blocking(&app, |settings| {
+            let shown = shows(settings, &action);
+            let found = shown.is_some();
+            if let Some(shown) = shown {
+                *shown = !*shown;
+            }
+            found
+        });
+        match changed {
+            Ok(Some(settings)) => crate::settings::show_in_window(&app, &settings),
+            Ok(None) => {}
+            Err(error) => log::error!("Couldn't save settings: {error}"),
+        }
+    });
 }
 
 /// The toolbar as last reported, for the settings window to draw
@@ -1215,5 +1303,47 @@ pub fn apply_settings(app: &AppHandle, settings: &Settings) {
     let script = format!("window.__ligmaToolbarModes?.({})", state());
     for webview in crate::tabs::scriptable_tabs(app) {
         let _ = webview.eval(&script);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn report(mode: &str, name: &str) -> String {
+        serde_json::json!({
+            "sigs": { mode: name },
+            "toolbars": { mode: [{ "id": "FrameTools", "tools": [{ "key": "toolFrame", "name": name, "icon": "<svg/>" }] }] },
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn a_report_keeps_only_figmas_modes() {
+        assert_eq!(Reported::parse(&report("design", "Frame")).unwrap().toolbars.len(), 1);
+        let other = Reported::parse(&report("made-up", "Frame")).unwrap();
+        assert!(other.toolbars.is_empty() && other.sigs.is_empty());
+    }
+
+    #[test]
+    fn a_report_of_another_shape_is_turned_down() {
+        for toolbars in [r#"{"design":{}}"#, r#"{"design":[{"id":"a","tools":[{"key":null,"name":"A"}]}]}"#, r#"{"design":[{"id":1,"tools":[]}]}"#] {
+            assert!(Reported::parse(&format!(r#"{{"toolbars":{toolbars}}}"#)).is_none(), "{toolbars}");
+        }
+    }
+
+    #[test]
+    fn a_report_replaces_only_what_it_names() {
+        let mut kept = Reported::parse(&report("design", "Frame")).unwrap();
+        kept.modes_sig = Some("modes".into());
+        kept.merge(Reported::parse(&report("handoff", "Spec")).unwrap());
+        assert_eq!(kept.toolbars.len(), 2);
+        assert_eq!(kept.modes_sig.as_deref(), Some("modes"));
+        assert_eq!(kept.known()["tools"]["design"], "Frame");
+    }
+
+    #[test]
+    fn the_page_gets_its_token() {
+        assert!(!page_js().contains("__LIGMA_TOOLBAR_"));
     }
 }
