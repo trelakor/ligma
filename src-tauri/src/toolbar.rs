@@ -483,7 +483,8 @@ const PAGE_JS: &str = r##"(() => {
 
   // Asks Ligma for something (see `on_signal`): through `window.open` on
   // Windows and Linux, and on macOS as an iframe load, which WKWebView reports to
-  // `on_navigation`
+  // `on_navigation`. Neither WebView2 nor Electron blocks popups, so a
+  // report needs no click
   const signal = (path, data = "") => {
     const url = `https://toolbar.ligma.invalid${path}?token=${TOKEN}&data=${encodeURIComponent(data)}`;
     if (navigator.userAgent.includes("Mac")) {
@@ -539,9 +540,10 @@ const PAGE_JS: &str = r##"(() => {
   // Where a node of the bars is. Older WebKits divide the boxes of what's
   // zoomed, as compact bars are, by its zoom
   let divides = null;
+  const zoomOf = (node) => (document.documentElement.hasAttribute(COMPACT) && node.closest(`:is(${MAIN}, ${OVER})`) ? ZOOM : 1);
   const boxOf = (node) => {
     const box = node.getBoundingClientRect();
-    if (!state.compact || !node.closest(`:is(${MAIN}, ${OVER})`)) return box;
+    if (zoomOf(node) === 1) return box;
     if (divides === null) {
       const probe = document.createElement("div");
       probe.style.cssText = "position: fixed; width: 100px; height: 1px; zoom: 0.5; visibility: hidden";
@@ -551,8 +553,10 @@ const PAGE_JS: &str = r##"(() => {
     }
     return divides ? new DOMRect(box.x * ZOOM, box.y * ZOOM, box.width * ZOOM, box.height * ZOOM) : box;
   };
-  // For Effects' library, which opens beside its button (see effects.rs)
+  // For Effects' library, which opens beside its button (see effects.rs),
+  // and the split view's cutouts (see split.rs)
   window.__ligmaToolbarBox = boxOf;
+  window.__ligmaToolbarZoom = zoomOf;
   const edge = (side) => `var(--ligma-canvas-${side}, 0px)`;
   const zoom = "var(--ligma-toolbar-zoom, 1)";
   // A bar on end in a corner turns about a corner of its own, then moves
@@ -999,7 +1003,11 @@ const PAGE_JS: &str = r##"(() => {
       }));
       layout.sigs[mode] = sig + blank;
     }
-    if (modes) Object.assign(layout, { modes: modes.map((item) => ({ mode: item.mode, name: item.name, icon: icon(item.icon) })), modesSig });
+    if (modes) {
+      blank = "";
+      layout.modes = modes.map((item) => ({ mode: item.mode, name: item.name, icon: icon(item.icon) }));
+      layout.modesSig = modesSig + blank;
+    }
     sends++;
     sent = layout.sigs;
     signal("/layout", JSON.stringify(layout));
@@ -1069,8 +1077,9 @@ const PAGE_JS: &str = r##"(() => {
     if (!inDesign()) return true;
     const drawn = document.querySelector(SWITCHES);
     const olderSwitch = !!document.querySelector(TOGGLE) && !drawn;
-    // Its button in the toolbar's bar, outside the rows and the switch
-    const agent = () => !drawn || [...document.querySelectorAll(`${WRAPPER} button`)].some((button) => !button.closest(`:is(${ROWS}, ${SWITCHES})`));
+    // Its button in the toolbar's bar, outside the rows, Move's place of its
+    // own and the switch
+    const agent = () => !drawn || [...document.querySelectorAll(`${MAIN} button`)].some((button) => !button.closest(`:is(${ROWS}, ${SWITCHES}, [data-testid="toolbelt-pinned-selection-tools"])`));
     const switchChanged = state.hidden.length || state.modeOrder.length || (state.modeSwitch !== "figma" && (!drawn || (state.modeSwitch === "menu") !== drawn.matches(PICKER))) || (!state.agent && agent());
     return (olderSwitch || !switchChanged) && !toolsChanged();
   };
@@ -1314,8 +1323,8 @@ impl Reported {
     }
 
     /// Takes `report`: pages report the toolbars that changed, and the
-    /// modes only with the switch on screen. A tool reported without a
-    /// picture keeps the one it had. A file that can only be viewed has few
+    /// modes only with the switch on screen. A tool or mode reported without
+    /// a picture keeps the one it had. A file that can only be viewed has few
     /// tools, and maybe modes, which don't take the place of an editable one's
     fn merge(&mut self, mut report: Self) {
         let edits = |slots: &Vec<Slot>| slots.iter().any(|slot| matches!(slot.id.as_str(), "FrameTools" | "ShapeTools" | "PenTools"));
@@ -1333,6 +1342,12 @@ impl Reported {
         self.sigs.extend(report.sigs);
         self.toolbars.extend(report.toolbars);
         if report.modes_sig.is_some() {
+            let had = self.modes.iter().flatten();
+            for item in report.modes.iter_mut().flatten().filter(|item| item.icon.is_empty()) {
+                if let Some(had) = had.clone().find(|had| had.mode == item.mode) {
+                    item.icon.clone_from(&had.icon);
+                }
+            }
             self.modes_sig = report.modes_sig;
             self.modes = report.modes;
         }
@@ -1610,6 +1625,15 @@ mod tests {
         assert_eq!(kept.toolbars["design"][0].tools[0].icon.as_deref(), Some("<svg/>"));
         kept.merge(Reported::parse(&report("design", "Frames").replace("<svg/>", "<svg></svg>")).unwrap());
         assert_eq!(kept.toolbars["design"][0].tools[0].name, "Frames");
+    }
+
+    #[test]
+    fn a_mode_without_a_picture_keeps_the_one_it_had() {
+        let modes = |sig: &str, icon: &str| Reported::parse(&serde_json::json!({ "modesSig": sig, "modes": [{ "mode": "design", "name": sig, "icon": icon }] }).to_string()).unwrap();
+        let mut kept = modes("a", "<svg/>");
+        kept.merge(modes("b", ""));
+        let mode = &kept.modes.unwrap()[0];
+        assert_eq!((mode.name.as_str(), mode.icon.as_str()), ("b", "<svg/>"));
     }
 
     #[test]
