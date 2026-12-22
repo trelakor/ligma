@@ -325,7 +325,8 @@ const GEOMETRY_JS: &str = r#"(() => {
   const floating = [];
   const add = (el) => {
     const style = getComputedStyle(el);
-    const e = el.getBoundingClientRect();
+    // Compact, the toolbar is zoomed (see toolbar.rs)
+    const e = window.__ligmaToolbarBox?.(el) ?? el.getBoundingClientRect();
     if (style.display === "none" || style.visibility === "hidden" || !area(e)) return;
     if (area(e) > innerWidth * innerHeight * 0.4) return;
     floating.push([e.left, e.top, e.right, e.bottom, parseFloat(style.borderTopLeftRadius) || 0]);

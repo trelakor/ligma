@@ -82,7 +82,18 @@ const PAGE_JS: &str = r##"(() => {
   const TOKEN = "__LIGMA_TOOLBAR_TOKEN__";
   const normal = (next) => ({ hidden: [], modeOrder: [], layouts: {}, position: "bottom", compact: false, modeSwitch: "figma", agent: true, ...next });
   let state = normal(__LIGMA_TOOLBAR_MODES__);
+  // What Ligma has said since the tab was made, kept for when it reloads
+  const KNOWN_KEY = "ligma-toolbar-known";
   let known = { tools: {}, ...state.known };
+  const learn = (next) => {
+    known = { tools: {}, ...next };
+    try {
+      sessionStorage.setItem(KNOWN_KEY, JSON.stringify(known));
+    } catch {}
+  };
+  try {
+    known = JSON.parse(sessionStorage.getItem(KNOWN_KEY)) ?? known;
+  } catch {}
   try {
     const stored = JSON.parse(localStorage.getItem(KEY));
     if (stored?.rev > state.rev) state = normal(stored);
@@ -632,7 +643,7 @@ const PAGE_JS: &str = r##"(() => {
     // be larger still
     const size = (canvas) => (canvas ? canvas.offsetWidth * canvas.offsetHeight : 0);
     const canvas = [...document.querySelectorAll("canvas")]
-      .filter((canvas) => !canvas.closest("[data-ligma-color], [data-ligma-3d], [data-ligma-effects-ui]"))
+      .filter((canvas) => !canvas.closest("[data-ligma-color], [data-ligma-3d], [data-ligma-effects-ui], [data-ligma-heal]"))
       .reduce((best, canvas) => (size(canvas) > size(best) ? canvas : best), null);
     if (canvas !== watch.canvas) {
       watch.resize.disconnect();
@@ -998,7 +1009,7 @@ const PAGE_JS: &str = r##"(() => {
   };
   // From Ligma, once it has saved a report, `mine` if this page's
   window.__ligmaToolbarKnown = (next, mine) => {
-    known = { tools: {}, ...next };
+    learn(next);
     if (!mine) return;
     for (const [mode, sig] of Object.entries(sent)) if (known.tools[mode] !== sig) declined.add(sig);
     sent = {};
@@ -1155,7 +1166,7 @@ const PAGE_JS: &str = r##"(() => {
   };
   // From Ligma, when the setting changes
   window.__ligmaToolbarModes = (next) => {
-    if (next.known) known = { tools: {}, ...next.known };
+    if (next.known) learn(next.known);
     try {
       localStorage.setItem(KEY, JSON.stringify(next));
     } catch {}
@@ -1183,6 +1194,7 @@ const PAGE_JS: &str = r##"(() => {
       redraw();
     }
     if (next === null) return;
+    declined.clear();
     sends = 0;
     tries = 0;
     clearTimeout(soon);
