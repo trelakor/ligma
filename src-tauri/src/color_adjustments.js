@@ -2032,7 +2032,9 @@
   };
   const commits = new Set();
   // Work a reload for the toolbar's layout would lose (see toolbar.rs)
-  window.__ligmaColorBusy = () => commits.size > 0 || !!(ui?.edit && !ui.edit.failed && ui.edit.fullVersion !== ui.edit.version);
+  // An edit's originals only move below once its picker's closed
+  let applying = 0;
+  window.__ligmaColorBusy = () => commits.size > 0 || applying > 0 || !!(ui?.edit && !ui.edit.settled && (ui.edit.started || (!ui.edit.failed && ui.edit.fullVersion !== ui.edit.version)));
   const commit = async (edit) => {
     if (edit.holding || edit.failed || edit.fullVersion === edit.version) return;
     if (edit.committing) {
@@ -2118,12 +2120,14 @@
     if (!figma || !image(paint) || is3d(node)) return false;
     const s = normal(settings);
     if (!added(s) && !madeOn(node)[paint.imageHash]) return false;
+    applying++;
     try {
       const done = await put(figma, { node, hash: paint.imageHash }, list, index, s);
       if (!openPaint()) settle(node);
       else pending.add(node);
       return !!done;
     } finally {
+      applying--;
       release();
     }
   };

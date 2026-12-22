@@ -3696,6 +3696,7 @@
       if (!zips.length) return place(figma, models, dropped.filter((file) => COMPANION.test(file.name)), target);
       // A model downloaded as a .zip, as Sketchfab gives them, is read from
       // it with its textures, and from any .zip inside it
+      placing++;
       (async () => {
         const inside = [];
         // One limit for all of them, as they're all held until placed
@@ -3717,7 +3718,7 @@
         if (!found.length) notify(figma, zips.length > 1 ? "There's no 3D model in these files" : `There's no 3D model in ${zips[0].name}`);
         // Images dropped beside the .zip are still placed
         if (found.length || all.some((file) => !file.archive && COMPANION.test(file.name))) place(figma, found, all.filter((file) => COMPANION.test(file.name)), target);
-      })();
+      })().finally(() => placing--);
     },
     true,
   );
@@ -3805,7 +3806,17 @@
     return node;
   };
 
-  const place = async (figma, models, companions, { page, origin, zoom }) => {
+  // Drops being read and placed
+  let placing = 0;
+  const place = async (...drop) => {
+    placing++;
+    try {
+      await placeModels(...drop);
+    } finally {
+      placing--;
+    }
+  };
+  const placeModels = async (figma, models, companions, { page, origin, zoom }) => {
     const toast = models.length ? notify(figma, models.length > 1 ? `Placing ${models.length} models` : `Placing ${models[0].name}`, 60000) : null;
     const made = [];
     const images = [];
@@ -6372,7 +6383,7 @@
   }).observe(document, { childList: true, subtree: true });
 
   // Work a reload for the toolbar's layout would lose (see toolbar.rs)
-  window.__ligma3dBusy = () => !!(opening || closing || commits.size || edit?.dirty || edit?.dragging);
+  window.__ligma3dBusy = () => !!(placing || opening || closing || commits.size || edit?.dirty || edit?.dragging);
   // From Ligma: the setting when it changes
   window.__ligma3d = {
     siblings: (job, files) => waiting.get(job)?.(files.map(([name, value]) => [name.toLowerCase(), fromBase64(value)])),

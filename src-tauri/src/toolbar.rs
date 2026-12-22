@@ -1017,7 +1017,7 @@ const PAGE_JS: &str = r##"(() => {
     const changed = Object.entries(toolbars)
       .map(([mode, slots]) => [mode, slots, signature(slots.map((slot) => [slot.id, sketch(slot.tools)]))])
       .filter(([mode, , sig]) => sig !== known.tools[mode] && !blanks.has(sig));
-    if (changed.some(([, , sig]) => declined.has(sig))) return true;
+    if (changed.some(([mode, , sig]) => mode === "design" && declined.has(sig))) return true;
     let modes = readModes();
     const modesSig = modes && signature(sketch(modes));
     if (modesSig === known.modes || blanks.has(modesSig)) modes = null;
@@ -1078,10 +1078,13 @@ const PAGE_JS: &str = r##"(() => {
 
   // What a reload would lose: an effect open or about to be made again, an
   // AI action, a 3D model or an image's colors being changed, an AI tool's
-  // answer, a comment being written, and a plugin's window, whose frame is
-  // there without a size while none is open
+  // answer, a comment or a field being written in, and a plugin's window,
+  // whose frame is there without a size while none is open
+  let entered = null;
+  addEventListener("focusin", ({ target }) => (entered = target.matches?.("input:not(.focus-target)") ? [target, target.value] : null), true);
   const writing = () => {
     const field = document.activeElement;
+    if (field && field === entered?.[0]) return field.value !== entered[1];
     return !!field?.matches('textarea, [contenteditable]:not([contenteditable="false"], .focus-target)') && !!(field.value ?? field.textContent).trim();
   };
   const working = () => writing() || document.getElementById("plugin-iframe-in-modal")?.offsetWidth > 0 || ["__ligmaEffectsBusy", "__ligmaAiBusy", "__ligma3dBusy", "__ligmaColorBusy"].some((busy) => window[busy]?.()) || !!window.__ligmaMcp?.owes();
