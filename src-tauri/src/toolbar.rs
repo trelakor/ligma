@@ -263,8 +263,12 @@ const PAGE_JS: &str = r##"(() => {
       if (props.activeMode === "metronome" || drawnMode === "metronome") redraw();
       drawnMode = props.activeMode;
     }, [props.activeMode]);
-    react.useEffect(() => () => {
-      if (shown === props) shown = null;
+    // Set again, as drawing again with the same props clears it first
+    react.useEffect(() => {
+      shown = props;
+      return () => {
+        if (shown === props) shown = null;
+      };
     });
     // Once, when the page reloaded for a hidden mode has drawn the file:
     // Figma doesn't take a switch before
@@ -288,13 +292,20 @@ const PAGE_JS: &str = r##"(() => {
   // menu, as set, the menu's modes as the switch's, and the Agent button
   // only if it's shown
   const wraps = new Map();
+  let searched = false;
   window.__ligmaToolbarWrap = (Component, kind) => {
     // A function, or memo's object, as the switch is
     if (!Component || (typeof Component !== "function" && typeof Component !== "object")) return Component;
     if (wraps.has(Component)) return wraps.get(Component);
+    // Figma may draw this before Ligma's handed React. It's looked for
+    // once, as Figma draws often, and without it Figma's own shows
+    if (!React && !searched) {
+      searched = true;
+      React = findReact();
+    }
+    const react = React;
+    if (!react) return Component;
     const Wrapped = (props) => {
-      // Found as it draws: Figma may draw this before Ligma's handed React
-      const react = (React ??= findReact());
       if (kind === "menu") {
         const modes = drawSwitch(react, props);
         if (!modes) return react.createElement(Component, props);
@@ -406,7 +417,7 @@ const PAGE_JS: &str = r##"(() => {
   const leave = (hidden, tried = 0) => {
     if (shown) {
       const { modes, activeMode, onModeSwitch } = shown;
-      if (!hidden.includes(activeMode) || !Array.isArray(modes) || typeof onModeSwitch !== "function") return;
+      if (!hidden.includes(activeMode) || !state.hidden.includes(activeMode) || !Array.isArray(modes) || typeof onModeSwitch !== "function") return;
       const kept = modes.filter((item) => !item.disabled && !state.hidden.includes(item.mode));
       const order = arrange(
         kept.map((item) => item.mode),
@@ -616,6 +627,13 @@ const PAGE_JS: &str = r##"(() => {
       watch = null;
     }
   };
+  // On Windows and Linux this runs before the page has its root element
+  const mount = () => {
+    if (style.isConnected) return true;
+    const parent = document.head ?? document.documentElement;
+    parent?.append(style);
+    return !!parent;
+  };
 
   const style = document.createElement("style");
   const restyle = () => {
@@ -632,16 +650,16 @@ const PAGE_JS: &str = r##"(() => {
       drawn.length ? `:is(${drawn.join(", ")}) { display: none !important; }` : "",
       PLACE_CSS,
     ].join("\n");
-    place();
+    if (mount()) place();
   };
   restyle();
-  const mount = () => {
-    if (style.isConnected) return true;
-    const parent = document.head ?? document.documentElement;
-    parent?.append(style);
-    return !!parent;
-  };
-  if (!mount()) new MutationObserver((_, observer) => mount() && observer.disconnect()).observe(document, { childList: true });
+  if (!style.isConnected) {
+    new MutationObserver((_, observer) => {
+      if (!mount()) return;
+      observer.disconnect();
+      place();
+    }).observe(document, { childList: true });
+  }
 
   // The layout as Figma has it, for Settings to show: read from the props
   // Figma hands its components, above Ligma's wrappers, so with nothing

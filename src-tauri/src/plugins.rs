@@ -733,7 +733,6 @@ const PAGE_JS: &str = r##"(() => {
   const editorTypes = () =>
     ({ design: ["figma", "dev"], file: ["figma", "dev"], board: ["figjam"], slides: ["slides"], buzz: ["buzz"] })[location.pathname.split("/")[1]] ?? [];
 
-  // Closes the Actions panel, as Figma does when a plugin starts
   // The Actions panel's search box, near its tab `tab`. The tabs are radio
   // inputs, the search box the first text field after them. Figma's agent
   // toolbar has a textarea, in the toolbar's place
@@ -746,6 +745,7 @@ const PAGE_JS: &str = r##"(() => {
   // The Actions button on screen. Figma's agent toolbar draws others,
   // hidden, for the modes not shown
   const actionsButton = () => [...document.querySelectorAll('[aria-label="Actions"]')].find((button) => button.offsetParent && getComputedStyle(button).visibility !== "hidden");
+  // Closes the Actions panel, as Figma does when a plugin starts
   const closeActions = () => {
     if (document.querySelector('[data-testid="tab-extensions"]')) actionsButton()?.click();
   };

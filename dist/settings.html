@@ -3276,15 +3276,18 @@
   // Icons come from Figma's page: kept to plain shapes before they're shown
   const SVG_TAGS = new Set(["svg", "g", "path", "circle", "ellipse", "rect", "line", "polyline", "polygon", "defs", "clipPath", "mask", "linearGradient", "radialGradient", "stop"]);
   const SVG_ATTRIBUTES = /^(d|fill|fill-rule|fill-opacity|clip-rule|clip-path|mask|stroke|stroke-width|stroke-linecap|stroke-linejoin|stroke-miterlimit|stroke-dasharray|stroke-opacity|opacity|transform|viewBox|cx|cy|r|rx|ry|x|y|x1|x2|y1|y2|width|height|points|id|offset|stop-color|stop-opacity|gradientUnits|gradientTransform)$/;
+  // Icons drawn from React elements name no namespace
+  const isSvg = (el) => [null, "http://www.w3.org/2000/svg"].includes(el.namespaceURI);
   const icons = new Map();
   const icon = (markup) => {
     if (!icons.has(markup)) {
       let clean = "";
       const svg = new DOMParser().parseFromString(markup || "<svg/>", "image/svg+xml").documentElement;
-      if (svg.localName === "svg") {
+      if (svg.localName === "svg" && isSvg(svg)) {
         const strip = (el) => {
-          for (const child of [...el.children]) {
-            if (!SVG_TAGS.has(child.localName)) child.remove();
+          // Comments too: text in one can be markup once parsed as HTML
+          for (const child of [...el.childNodes]) {
+            if (child.nodeType !== Node.ELEMENT_NODE || !isSvg(child) || !SVG_TAGS.has(child.localName)) child.remove();
             else strip(child);
           }
           for (const { name, value } of [...el.attributes]) {
@@ -3324,7 +3327,7 @@
   // Ligma's Effects button, with Effects on: a slot of Design's toolbar,
   // and so Motion's, after Actions unless moved (effects.rs)
   const EFFECTS = { id: "LigmaEffects", tools: [{ key: "ligmaEffects", name: "Effects", icon: `<svg width="24" height="24" fill="none" viewBox="0 0 24 24"><path stroke="var(--fpl-icon-color, var(--color-icon))" stroke-linecap="round" stroke-linejoin="round" d="M10 6.5c.55 3.9 1.6 4.95 5.5 5.5-3.9.55-4.95 1.6-5.5 5.5-.55-3.9-1.6-4.95-5.5-5.5 3.9-.55 4.95-1.6 5.5-5.5Z"/><path stroke="var(--fpl-icon-color, var(--color-icon))" stroke-linecap="round" stroke-linejoin="round" d="M17 4.5c.24 1.6.9 2.26 2.5 2.5-1.6.24-2.26.9-2.5 2.5-.24-1.6-.9-2.26-2.5-2.5 1.6-.24 2.26-.9 2.5-2.5Z"/></svg>` }] };
-  const slots = () => {
+  const figmaSlots = () => {
     const design = editMode === "design" || editMode === "metronome";
     const toolbar = reported?.toolbars?.[design ? "design" : editMode];
     // What a page reported, as far as it makes sense, from a toolbar.json
@@ -3334,21 +3337,30 @@
       const actions = list.findIndex((slot) => slot.id === "Actions");
       list.splice(actions >= 0 ? actions + 1 : list.length, 0, EFFECTS);
     }
+    return list;
+  };
+  const slots = () => {
+    const list = figmaSlots();
     const order = arrange(
       list.map((slot) => slot.id),
       layoutOf().order ?? [],
     );
     return order.map((id) => list.find((slot) => slot.id === id));
   };
-  const modes = () => {
+  const figmaModes = () => {
     const list = Array.isArray(reported?.modes) && reported.modes.length ? reported.modes : MODES.map(([mode, name]) => ({ mode, name }));
-    const known = list.filter((item) => MODES.some(([mode]) => mode === item.mode));
+    return list.filter((item) => MODES.some(([mode]) => mode === item.mode));
+  };
+  const modes = () => {
+    const known = figmaModes();
     const order = arrange(
       known.map((item) => item.mode),
       settings.modeOrder ?? [],
     );
     return order.map((mode) => known.find((item) => item.mode === mode));
   };
+  // An order to save: none when it's Figma's own, which reloads no file
+  const orderToSave = (ids, figma) => (ids.join() === figma.join() ? [] : ids);
   const modeShown = (mode) => settings[MODES.find(([key]) => key === mode)[2]] !== false;
 
   const eyeButton = (name, off, onClick, blocked) => {
@@ -3394,6 +3406,7 @@
       if (down.button !== 0 || down.target.closest(".eye")) return;
       const stage = $("layout-stage");
       const reset = resets;
+      const before = [...list.children].map((el) => el.dataset.id).join();
       const startX = down.clientX;
       let grab = 0;
       let dragging = false;
@@ -3436,7 +3449,8 @@
         const done = () => {
           slot.classList.remove("lifted");
           stage.classList.remove("dragging");
-          if (reset === resets) commit([...list.children].map((el) => el.dataset.id));
+          const ids = [...list.children].map((el) => el.dataset.id);
+          if (reset === resets && ids.join() !== before) commit(ids);
           else renderLayout();
         };
         slot.animate([{ transform: from }, { transform: "none" }], { duration: 160, easing: EASE }).finished.then(done, done);
@@ -3515,6 +3529,7 @@
     const list = slots();
     if (!list.some((slot) => slot.id === openSlot)) openSlot = null;
     const mode = editMode;
+    const figmaOrder = figmaSlots().map((slot) => slot.id);
     const tools = node("div", { className: "tools" });
     tools.setAttribute("role", "list");
     tools.setAttribute("aria-label", "Tools");
@@ -3560,7 +3575,7 @@
       }
       el.append(eyeButton(name, off, () => setHidden(keysOf(slot), !off)));
       tools.append(el);
-      draggable(tools, el, (ids) => saveLayout({ order: ids }, mode));
+      draggable(tools, el, (ids) => saveLayout({ order: orderToSave(ids, figmaOrder) }, mode));
     }
     if (!list.length) tools.append(node("span", { className: "empty", textContent: "Open a design file to see this toolbar here" }));
     const area = node("div", { className: "switch-area" });
@@ -3589,7 +3604,7 @@
       const key = MODES.find(([mode]) => mode === item.mode)[2];
       el.append(button, eyeButton(item.name, off, () => save(undefined, { [key]: off })));
       switcher.append(el);
-      draggable(switcher, el, (ids) => save(undefined, { modeOrder: ids }));
+      draggable(switcher, el, (ids) => save(undefined, { modeOrder: orderToSave(ids, figmaModes().map((item) => item.mode)) }));
     }
     area.append(switcher);
     bar.append(tools, node("div", { className: "bar-divider" }), area);
