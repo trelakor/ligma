@@ -211,6 +211,37 @@ fn back_and_forth_past_the_budget() {
     PRESSED_IN_TEST.store(false, Ordering::Relaxed);
 }
 
+/// Nor does going round in circles, where what's drawn ahead of the pan is
+/// soon no longer where it's headed, but is what it comes to next
+#[test]
+fn round_and_round() {
+    let test = "moving::round_and_round";
+    let look = Look { size: (1600, 1000), ..super::scenes::first("dense") };
+    let look = look.zoomed(look.scale * 1.2).on_pixels();
+    PRESSED_IN_TEST.store(true, Ordering::Relaxed);
+    open("scenes/dense", true, |open| {
+        let drawn = || TILES_DRAWN.each_ref().map(|count| count.load(Ordering::Relaxed));
+        let stage = open.start(look);
+        stage.still();
+        let mut laps = Vec::new();
+        for _ in 0..4 {
+            let before = drawn();
+            for step in 0..60 {
+                let (sin, cos) = (step as f64 / 60.0 * std::f64::consts::TAU).sin_cos();
+                stage.look(look.moved(360.0 * (cos - 1.0), 200.0 * sin));
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            let after = drawn();
+            laps.push([after[0] - before[0], after[1] - before[1]]);
+        }
+        println!("{test}: tiles drawn in each lap, and of those again at the view's level: {laps:?}");
+        if laps[0][0] == 0 || laps[1..].iter().any(|lap| lap[1] > 0) {
+            fail(test, &[], &format!("tiles drawn in each lap, and of those again at the view's level, which after the first should be none: {laps:?}"));
+        }
+    });
+    PRESSED_IN_TEST.store(false, Ordering::Relaxed);
+}
+
 /// Three laps of `far` steps there and back
 fn laps(test: &str, size: (u32, u32), far: i32) {
     let look = Look { size, ..super::scenes::first("dense") }.on_pixels();
