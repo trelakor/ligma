@@ -854,6 +854,29 @@ fn compose(latest: &Arc<Snapshot>, before: Option<&Arc<Snapshot>>, view: &View, 
     (Arc::new(Snapshot { layers, ..Snapshot::clone(latest) }), pieces, hole, undrawn)
 }
 
+/// Set in the serial of a snapshot `extended` made, so it's never taken for
+/// the one it has layers of
+const EXTENDED: u64 = 1 << 63;
+
+/// `before` shown again at `view`, where it's new to the view filled from
+/// `latest`'s layers. `before` has only what its frame showed of it, so a
+/// zoom out while something changed found nothing past its edges, though the
+/// latest had it, and the view froze till all that changed was drawn. As
+/// `compose` has it
+fn extended(before: &Arc<Snapshot>, latest: &Arc<Snapshot>, view: &View, size: (u32, u32)) -> (Arc<Snapshot>, Vec<Piece>, Option<skia_safe::Region>, bool) {
+    let (pieces, hole, undrawn) = cover_over(&before.layers, before.layers.len(), before.content, view, size);
+    if hole.is_none() || before.tab != latest.tab {
+        return (before.clone(), pieces, hole, undrawn);
+    }
+    let has: std::collections::HashSet<_> = before.layers.iter().map(key_of).collect();
+    let mut layers = before.layers.clone();
+    layers.extend(latest.layers.iter().filter(|layer| !has.contains(&key_of(layer))).cloned());
+    let (pieces, hole, undrawn) = cover_over(&layers, before.layers.len(), latest.content, view, size);
+    // Drawn once the GPU passes what the latest is, as it's the later
+    let snapshot = Snapshot { layers, fence: latest.fence.clone(), value: latest.value, serial: latest.serial | EXTENDED, content: latest.content, ..Snapshot::clone(before) };
+    (Arc::new(snapshot), pieces, hole, undrawn)
+}
+
 /// `snapshot` with only the layers `pieces` show, for a frame of it to be
 /// shown again, at other views too, without holding the rest
 fn kept_of(snapshot: &Snapshot, pieces: &[Piece]) -> Arc<Snapshot> {
@@ -2283,10 +2306,10 @@ impl Screen {
                     }
                     skia_safe::region::Iterator::new(&out).map(|rect| rect.width() as i64 * rect.height() as i64).sum::<i64>()
                 };
-                match before.as_ref().map(|before| (before, cover_over(&before.layers, before.layers.len(), before.content, &view, self.size))) {
-                    Some((before, (kept, kept_hole, kept_undrawn))) if !lacks(&kept_hole) => {
+                match before.as_ref().map(|before| extended(before, &snapshot, &view, self.size)) {
+                    Some((before, kept, kept_hole, kept_undrawn)) if !lacks(&kept_hole) => {
                         super::render::trace(|| format!("present keeps to the last frame's snapshot, as the latest leaves out {}px it showed, drawn={} edits={} of {}", missing(&hole), snapshot.seq, before.edits, snapshot.edits));
-                        (source, pieces, hole, undrawn) = (before.clone(), kept, kept_hole, kept_undrawn);
+                        (source, pieces, hole, undrawn) = (before, kept, kept_hole, kept_undrawn);
                         path = 2;
                         again = true;
                     }
@@ -2803,3 +2826,55 @@ half4 main(half4 src, half4 dst) {
     return half4(half3(c + clamp(t, 0.0, 1.0) * d), dst.a);
 }
 ";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view(x: f64, zoom: f64) -> View {
+        let (cw, ch) = (400.0, 300.0);
+        serde_json::from_value(serde_json::json!({ "x": x, "y": x, "w": cw / zoom, "h": ch / zoom, "zoom": zoom, "cw": cw, "ch": ch, "dpr": 1.0, "page": "0:1", "visible": true })).unwrap()
+    }
+
+    /// Zoomed out while something in the middle is out of date in the latest,
+    /// what the last frame had of it shows, and the latest around it
+    #[test]
+    fn zooms_out_past_what_a_frame_showed() {
+        let device = Device::open().unwrap();
+        let fence = Arc::new(Fence(unsafe { device.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap()));
+        let layer = |at: i32, width: i32, height: i32, drawn: u64, dirt: Vec<skia_safe::IRect>| Layer { tex: Tex::new(&device.device, width, height).unwrap(), x: at, y: at, phase: (0.0, 0.0), px: 1.0, counts: Default::default(), kind: LayerKind::Whole, drawn, dirt };
+        let snapshot = |serial: u64, layers: Vec<Layer>| {
+            Arc::new(Snapshot {
+                seq: serial,
+                changes: serial,
+                fence: fence.clone(),
+                value: serial,
+                serial,
+                layers,
+                content: Some(Rect::from_ltrb(-1e4, -1e4, 1e4, 1e4)),
+                whole_at: None,
+                background: Color4f::new(1.0, 1.0, 1.0, 1.0),
+                transparent: false,
+                dark: false,
+                pending: true,
+                tab: None,
+                edits: serial,
+            })
+        };
+        let before = snapshot(1, vec![layer(0, 400, 300, 1, vec![])]);
+        let latest = snapshot(2, vec![layer(-600, 1600, 1500, 2, vec![skia_safe::IRect::from_xywh(700, 700, 40, 40)])]);
+        let (size, out) = ((400, 300), view(-50.0, 0.8));
+        assert!(compose(&latest, Some(&before), &out, size).2.is_some(), "the latest leaves out what changed");
+        assert!(cover_over(&before.layers, 1, before.content, &out, size).2, "the last frame has nothing past its edges");
+        let (shown, pieces, hole, undrawn) = extended(&before, &latest, &out, size);
+        assert!(hole.is_none() && !undrawn, "all of it's covered: {hole:?}");
+        assert_eq!(pieces[0].layer, 0, "the last frame's first");
+        assert!(pieces.iter().any(|piece| piece.layer == 1), "the latest around it");
+        // Drawn only once the GPU's done with both, and as of the older
+        assert_eq!((shown.value, shown.edits), (2, 1));
+        assert!(shown.serial != before.serial && shown.serial != latest.serial);
+        // Where it has all that's in view, it's the last frame's alone
+        let inside = extended(&before, &latest, &view(10.0, 1.25), size);
+        assert!(Arc::ptr_eq(&inside.0, &before) && inside.2.is_none());
+    }
+}
