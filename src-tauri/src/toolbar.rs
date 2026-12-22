@@ -572,7 +572,9 @@ const PAGE_JS: &str = r##"(() => {
   // change size, while the bars are off Figma's place
   let watch = null;
   const edges = () => {
-    const canvas = document.querySelector("canvas");
+    // The file's, the largest: panels have others
+    const size = (canvas) => (canvas ? canvas.offsetWidth * canvas.offsetHeight : 0);
+    const canvas = [...document.querySelectorAll("canvas")].reduce((best, canvas) => (size(canvas) > size(best) ? canvas : best), null);
     if (canvas !== watch.canvas) {
       watch.resize.disconnect();
       if (canvas) watch.resize.observe(canvas);
@@ -692,9 +694,17 @@ const PAGE_JS: &str = r##"(() => {
     name: typeof config.text === "string" ? config.text : text(() => config.getText?.(false)),
     icon: config.icon ?? (() => config.getIcon?.({ numUnreadComments: 0, isActive: false })),
   });
-  // The tools of the row's element `element`, or null if they can't be
-  // read
-  const toolsOf = (element, row) => {
+  // The tools of a slot whose names and pictures come from the page, while
+  // it's hidden. Ligma keeps the pictures it has
+  const HIDDEN_NAMES = { toolDefault: "Move", toolHand: "Hand tool", toolScale: "Scale", "set-tool-pen": "Pen", "set-tool-brush": "Brush", "set-tool-pencil": "Pencil" };
+  const hiddenTools = (keys, mode) => {
+    // Motion shows Design's toolbar, less what's hidden from its own
+    const hidden = hiddenOf(mode === "design" && activeMode === "metronome" ? activeMode : mode);
+    return keys.every((key) => hidden.includes(key)) ? keys.map((key) => ({ key, name: HIDDEN_NAMES[key] })) : null;
+  };
+  // The tools of the row's element `element`, in `mode`'s toolbar, or null
+  // if they can't be read
+  const toolsOf = (element, row, mode) => {
     const props = element.props;
     if (Array.isArray(props.tools)) return props.tools.map(fromConfig);
     if (props.config) return [fromConfig(props.config)];
@@ -704,7 +714,7 @@ const PAGE_JS: &str = r##"(() => {
       if (group) return group.items.map(fromConfig);
       // Dev Mode's Move is a tool of its own, the row's first
       const single = outermost(fiberOf(row.querySelector("button")), (p) => p.config);
-      return single?.config.recordingKey === "toolDefault" ? [fromConfig(single.config)] : null;
+      return single?.config.recordingKey === "toolDefault" ? [fromConfig(single.config)] : hiddenTools(slotOf(element).tools, mode);
     }
     // Draw's drawing tools are pictures: a tool, and over it its color
     if (drawing(element)) {
@@ -714,7 +724,7 @@ const PAGE_JS: &str = r##"(() => {
         const images = [...(wrapper?.querySelectorAll("img") ?? [])].map((img) => img.src).filter((src) => src.startsWith("https://static.figma.com/"));
         return wrapper && { key, name: key.replace("set-tool-", "").replace(/^./, (c) => c.toUpperCase()), images };
       });
-      return tools.every(Boolean) ? tools : null;
+      return tools.every(Boolean) ? tools : hiddenTools(DRAWING, mode);
     }
     // Since 2026-12-21 its icon can animate, which can't be drawn, around
     // the plain one, `idleIcon`
@@ -745,7 +755,7 @@ const PAGE_JS: &str = r##"(() => {
       for (const element of elements) {
         const slot = slotOf(element);
         if (!slot) continue;
-        const tools = toolsOf(element, row)?.filter((tool) => typeof tool.key === "string");
+        const tools = toolsOf(element, row, mode)?.filter((tool) => typeof tool.key === "string");
         if (!tools?.length) continue rows;
         let id = slot.id;
         while (slots.some((other) => other.id === id)) id += "+";
@@ -850,6 +860,15 @@ const PAGE_JS: &str = r##"(() => {
     };
   };
 
+  // A short stand-in for `value`, to tell it from others
+  const signature = (value) => {
+    let [a, b] = [0xdeadbeef, 0x41c6ce57];
+    for (const c of JSON.stringify(value)) {
+      a = Math.imul(a ^ c.codePointAt(0), 2654435761);
+      b = Math.imul(b ^ c.codePointAt(0), 1597334677);
+    }
+    return `${(a >>> 0).toString(36)}-${(b >>> 0).toString(36)}`;
+  };
   // Tells Ligma the toolbars that differ from what Ligma has, and the modes
   // when the switch is on screen to read them from. Again until Ligma says
   // it has them (`__ligmaToolbarKnown`), a few times at most
@@ -858,28 +877,23 @@ const PAGE_JS: &str = r##"(() => {
   const report = () => {
     const toolbars = readToolbars();
     if (!toolbars.design) return false;
-    const modes = readModes();
-    const sigs = Object.fromEntries(
-      Object.entries(toolbars).map(([mode, slots]) => [mode, JSON.stringify(slots.map((slot) => [slot.id, slot.tools.map((tool) => [tool.key, tool.name, tool.images])]))]),
-    );
-    const changed = Object.keys(sigs).filter((mode) => sigs[mode] !== known.tools[mode]);
-    const modesSig = modes ? JSON.stringify(modes.map((item) => [item.mode, item.name])) : known.modes;
-    if ((!changed.length && modesSig === known.modes) || sends >= 5) return true;
     const react = findReact();
-    if (!react) return true;
+    if (!react || sends >= 5) return true;
     const icon = markup(react);
     const layout = { sigs: {}, toolbars: {} };
-    for (const mode of changed) {
-      layout.sigs[mode] = sigs[mode];
-      layout.toolbars[mode] = toolbars[mode].map((slot) => ({
+    for (const [mode, slots] of Object.entries(toolbars)) {
+      const drawn = slots.map((slot) => ({
         id: slot.id,
         tools: slot.tools.map((tool) => (tool.images ? { key: tool.key, name: tool.name, images: tool.images } : { key: tool.key, name: tool.name, icon: icon(tool.icon) })),
       }));
+      const sig = signature(drawn);
+      if (sig === known.tools[mode]) continue;
+      layout.sigs[mode] = sig;
+      layout.toolbars[mode] = drawn;
     }
-    if (modes && modesSig !== known.modes) {
-      layout.modesSig = modesSig;
-      layout.modes = modes.map((item) => ({ mode: item.mode, name: item.name, icon: icon(item.icon) }));
-    }
+    const modes = readModes()?.map((item) => ({ mode: item.mode, name: item.name, icon: icon(item.icon) }));
+    if (modes && signature(modes) !== known.modes) Object.assign(layout, { modes, modesSig: signature(modes) });
+    if (!layout.modes && !Object.keys(layout.sigs).length) return true;
     sends++;
     signal("/layout", JSON.stringify(layout));
     clearTimeout(resend);
@@ -890,6 +904,7 @@ const PAGE_JS: &str = r##"(() => {
   window.__ligmaToolbarKnown = (next) => {
     known = { tools: {}, ...next };
     sends = 0;
+    clearTimeout(resend);
   };
   // Once the toolbar's drawn, and each time the tab's shown again
   let tries = 0;
@@ -973,7 +988,7 @@ const PAGE_JS: &str = r##"(() => {
       const ids = [...slots.keys()];
       ids.splice(ids.includes("Actions") ? ids.indexOf("Actions") + 1 : ids.length, 0, EFFECTS);
       const order = arrange(ids, orderOf(mode));
-      const parent = row.querySelector(`div.${String(toolbar.props.className).trim().split(/\s+/).join(".")}`);
+      const parent = row.querySelector(`div.${String(toolbar.props.className).trim().split(/\s+/).map((name) => CSS.escape(name)).join(".")}`);
       const fiber = fiberOf(parent);
       if (!parent || !fiber) return undefined;
       // The last element drawn for the slot shown before it
@@ -1103,6 +1118,12 @@ struct Mode {
     icon: String,
 }
 
+impl Tool {
+    fn drawn(&self) -> bool {
+        self.icon.as_ref().is_some_and(|icon| !icon.is_empty()) || self.images.as_ref().is_some_and(|images| !images.is_empty())
+    }
+}
+
 impl Reported {
     /// `text` as a report, only of Figma's own modes, so what's kept can't
     /// grow past one toolbar for each
@@ -1118,8 +1139,17 @@ impl Reported {
     }
 
     /// Takes `report`: pages report the toolbars that changed, and the
-    /// modes only with the switch on screen
-    fn merge(&mut self, report: Self) {
+    /// modes only with the switch on screen. A tool reported without a
+    /// picture keeps the one it had
+    fn merge(&mut self, mut report: Self) {
+        for (mode, slots) in &mut report.toolbars {
+            let had: Vec<&Tool> = self.toolbars.get(mode).into_iter().flatten().flat_map(|slot| &slot.tools).collect();
+            for tool in slots.iter_mut().flat_map(|slot| &mut slot.tools).filter(|tool| !tool.drawn()) {
+                if let Some(had) = had.iter().find(|had| had.key == tool.key) {
+                    *tool = (*had).clone();
+                }
+            }
+        }
         self.sigs.extend(report.sigs);
         self.toolbars.extend(report.toolbars);
         if report.modes_sig.is_some() {
@@ -1206,6 +1236,24 @@ const MODES: [(&str, &str, &str); 4] = [
     ("dev", "Dev Mode", "handoff"),
 ];
 
+/// `MODES` in `order`, those it leaves out after the one before them in
+/// Figma's order, or first, as `arrange` in `PAGE_JS` puts them
+fn arranged_modes(order: &[String]) -> Vec<(&'static str, &'static str, &'static str)> {
+    let mut placed: Vec<_> = Vec::new();
+    for mode in order.iter().filter_map(|name| MODES.iter().find(|mode| mode.2 == name)) {
+        if !placed.contains(mode) {
+            placed.push(*mode);
+        }
+    }
+    for (i, mode) in MODES.iter().enumerate() {
+        if !placed.contains(mode) {
+            let after = MODES[..i].iter().rev().find_map(|before| placed.iter().position(|mode| mode == before));
+            placed.insert(after.map_or(0, |at| at + 1), *mode);
+        }
+    }
+    placed
+}
+
 /// The setting that shows mode `action` (see `MODES`)
 fn shows<'a>(settings: &'a mut Settings, action: &str) -> Option<&'a mut bool> {
     match action {
@@ -1230,11 +1278,7 @@ pub fn on_signal(app: &AppHandle, tab: u32, url: &Url) {
             let app = app.clone();
             std::thread::spawn(move || {
                 let mut settings = crate::settings::current(&app);
-                let mut modes = MODES.to_vec();
-                let rank = |name: &str| settings.mode_order.iter().position(|mode| mode == name).unwrap_or(usize::MAX);
-                if !settings.mode_order.is_empty() {
-                    modes.sort_by_key(|&(_, _, name)| rank(name));
-                }
+                let modes = arranged_modes(&settings.mode_order);
                 let items = modes.iter().map(|&(action, text, _)| Some((action, text))).collect();
                 let checked = modes
                     .iter()
@@ -1358,6 +1402,23 @@ mod tests {
         assert_eq!(kept.toolbars.len(), 2);
         assert_eq!(kept.modes_sig.as_deref(), Some("modes"));
         assert_eq!(kept.known()["tools"]["design"], "Frame");
+    }
+
+    #[test]
+    fn a_tool_without_a_picture_keeps_the_one_it_had() {
+        let mut kept = Reported::parse(&report("design", "Frame")).unwrap();
+        kept.merge(Reported::parse(&report("design", "Frames").replace("<svg/>", "")).unwrap());
+        assert_eq!(kept.toolbars["design"][0].tools[0].icon.as_deref(), Some("<svg/>"));
+        kept.merge(Reported::parse(&report("design", "Frames").replace("<svg/>", "<svg></svg>")).unwrap());
+        assert_eq!(kept.toolbars["design"][0].tools[0].name, "Frames");
+    }
+
+    #[test]
+    fn modes_left_out_follow_figmas_order() {
+        let order = |names: &[&str]| arranged_modes(&names.iter().map(|name| name.to_string()).collect::<Vec<_>>()).iter().map(|mode| mode.0).collect::<Vec<_>>();
+        assert_eq!(order(&[]), ["draw", "design", "motion", "dev"]);
+        assert_eq!(order(&["design", "handoff", "illustration"]), ["design", "motion", "dev", "draw"]);
+        assert_eq!(order(&["handoff", "handoff", "made-up"]), ["draw", "design", "motion", "dev"]);
     }
 
     #[test]

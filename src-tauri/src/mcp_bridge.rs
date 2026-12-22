@@ -504,6 +504,8 @@ const RUNNER_JS: &str = r#"(() => {
   const YIELD = "@figwright/yield";
   const answers = new Map();
   const waiting = new Set();
+  // When each call not yet taken came, for `owes`
+  const owed = new Map();
   let api = null;
   let onmessage = null;
   let lastUsed = 0;
@@ -621,6 +623,8 @@ __PLUGIN_JS__
       }
       if (typeof onmessage !== "function") return "Figwright's plugin didn't start in this tab";
       waiting.add(id);
+      for (const [old, at] of owed) if (Date.now() - at > OWED_FOR) owed.delete(old);
+      owed.set(id, Date.now());
       lastUsed = Date.now();
       logged("start", id, method, params);
       try {
@@ -636,13 +640,14 @@ __PLUGIN_JS__
       if (!answers.has(id)) return null;
       const answer = answers.get(id);
       answers.delete(id);
+      owed.delete(id);
       try {
         return JSON.stringify(answer);
       } catch (error) {
         return JSON.stringify({ tag: BRIDGE, kind: "tool-error", id, code: "INTERNAL_ERROR", message: `The answer couldn't be sent: ${error?.message ?? error}` });
       }
     },
-    owes: () => waiting.size + answers.size > 0 && Date.now() - lastUsed < OWED_FOR,
+    owes: () => [...owed.values()].some((at) => Date.now() - at < OWED_FOR),
     busy: () => waiting.size > 0 || Date.now() - lastUsed < BUSY_FOR,
   };
 })()"#;
