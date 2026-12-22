@@ -1936,9 +1936,10 @@ const PAGE_JS: &str = r##"(() => {
       }
     } catch {
       figma.notify("Couldn't heal the image", { timeout: 3000 });
+    } finally {
+      healCommits--;
+      current.committing = false;
     }
-    healCommits--;
-    current.committing = false;
   };
 
   for (const type of POINTER_TYPES) {

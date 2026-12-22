@@ -634,6 +634,8 @@ const PAGE_JS: &str = r##"(() => {
     // Placed by its own style, or, as the mode switch's menu, by a class
     const menu = popup && (popup.closest('[style*="position: absolute"], [style*="position: fixed"]') ?? (/^(absolute|fixed)$/.test(getComputedStyle(popup).position) ? popup : null));
     const main = document.querySelector(MAIN);
+    // Figma can use a closed menu's container for another
+    unaside(menu);
     if (!menu || !main) return;
     const bar = boxOf(main);
     const { width, height } = menu.getBoundingClientRect();
@@ -643,8 +645,8 @@ const PAGE_JS: &str = r##"(() => {
     menu.style.setProperty("--ligma-menu-left", `${Math.max(8, Math.min(innerWidth - width - 8, left))}px`);
     menu.style.setProperty("--ligma-menu-top", `${Math.max(8, Math.min(innerHeight - height - 8, tool.top))}px`);
   };
-  const unaside = () => {
-    for (const menu of document.querySelectorAll(`[${ASIDE}]`)) menu.removeAttribute(ASIDE);
+  const unaside = (but = null) => {
+    for (const menu of document.querySelectorAll(`[${ASIDE}]`)) if (menu !== but) menu.removeAttribute(ASIDE);
   };
   // The canvas's edges, for the stylesheet, kept as panels open, close and
   // change size, while the bars are off Figma's place
@@ -1072,10 +1074,12 @@ const PAGE_JS: &str = r##"(() => {
   // `calm` the second time in a row, as effects take a moment to notice
   // their original changed
   let reloading = false;
+  let waiting = 0;
   const reloadWhenReady = (calm = false) => {
+    clearTimeout(waiting);
     if (reloading || !custom() || !inDesign() || document.visibilityState !== "visible") return;
     if (!fileDrawn() || (window.__ligmaCanRest && !window.__ligmaCanRest()) || working()) {
-      setTimeout(reloadWhenReady, 1000);
+      waiting = setTimeout(reloadWhenReady, 1000);
       return;
     }
     if (needless()) {
@@ -1085,7 +1089,7 @@ const PAGE_JS: &str = r##"(() => {
       return;
     }
     if (!calm) {
-      setTimeout(() => reloadWhenReady(true), 400);
+      waiting = setTimeout(() => reloadWhenReady(true), 400);
       return;
     }
     reloading = true;
@@ -1138,7 +1142,7 @@ const PAGE_JS: &str = r##"(() => {
       // Left now, unless there's no switch yet, or the page reloads first to
       // wrap the toolbar: then as it's drawn
       if ((shown || document.querySelector(TOGGLE)) && (patched || !late() || needless())) leave(newly);
-      else {
+      else if (inDesign()) {
         leaving = [...new Set([...leaving, ...newly])];
         leaveByToggle();
       }
@@ -1241,8 +1245,9 @@ const PAGE_JS: &str = r##"(() => {
       restyle();
       redraw();
     }
+    // Hidden before this file opened, a mode isn't left
+    leaving = [];
     if (next === null) return;
-    leaveByToggle();
     declined.clear();
     sends = 0;
     tries = 0;
