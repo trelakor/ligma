@@ -3364,7 +3364,9 @@
   // Figma's own, which reloads no file
   const orderToSave = (ids, figma, saved = []) => {
     const all = arrange([...saved, ...ids.filter((id) => !saved.includes(id))], ids);
-    return all.join() === figma.join() ? [] : all;
+    const own = [...figma];
+    if (all.includes(EFFECTS.id) && !own.includes(EFFECTS.id)) own.splice(own.includes("Actions") ? own.indexOf("Actions") + 1 : own.length, 0, EFFECTS.id);
+    return all.join() === own.join() ? [] : all;
   };
   const modeShown = (mode) => settings[MODES.find(([key]) => key === mode)[2]] !== false;
 

@@ -204,7 +204,10 @@ const PAGE_JS: &str = r##"(() => {
   const slotOf = (element) => {
     const props = element?.props;
     if (!props || typeof props !== "object") return null;
-    if (props.toolGroupId && Array.isArray(props.tools)) return { id: props.toolGroupId, tools: props.tools.map((tool) => tool.recordingKey) };
+    if (props.toolGroupId && Array.isArray(props.tools)) {
+      const tools = props.tools.filter((tool) => !tool.hidden).map((tool) => tool.recordingKey);
+      return tools.length ? { id: props.toolGroupId, tools } : null;
+    }
     if (props.toolbeltMode !== undefined && props.activateTool) return { id: "SelectTools", tools: props.toolbeltMode === "handoff" ? ["toolDefault"] : MOVE };
     if (drawing(element)) return { id: "DrawingTools", tools: DRAWING };
     const key = props.config?.recordingKey;
@@ -592,9 +595,12 @@ const PAGE_JS: &str = r##"(() => {
   // change size, while the bars are off Figma's place
   let watch = null;
   const edges = () => {
-    // The file's, the largest: panels have others
+    // The file's, the largest: panels have others. Ligma's own over it can
+    // be larger still
     const size = (canvas) => (canvas ? canvas.offsetWidth * canvas.offsetHeight : 0);
-    const canvas = [...document.querySelectorAll("canvas")].reduce((best, canvas) => (size(canvas) > size(best) ? canvas : best), null);
+    const canvas = [...document.querySelectorAll("canvas")]
+      .filter((canvas) => !canvas.closest("[data-ligma-color], [data-ligma-3d], [data-ligma-effects-ui]"))
+      .reduce((best, canvas) => (size(canvas) > size(best) ? canvas : best), null);
     if (canvas !== watch.canvas) {
       watch.resize.disconnect();
       if (canvas) watch.resize.observe(canvas);
@@ -727,15 +733,15 @@ const PAGE_JS: &str = r##"(() => {
   // if they can't be read
   const toolsOf = (element, row, mode) => {
     const props = element.props;
-    if (Array.isArray(props.tools)) return props.tools.map(fromConfig);
+    if (Array.isArray(props.tools)) return props.tools.filter((tool) => !tool.hidden).map(fromConfig);
     if (props.config) return [fromConfig(props.config)];
     if (props.toolbeltMode !== undefined) {
       const chevron = row.querySelector('[data-testid="SelectTools-chevron"]');
       const group = outermost(fiberOf(chevron), (p) => Array.isArray(p.items) && "toolGroupId" in p);
-      if (group) return group.items.map(fromConfig);
-      // Dev Mode's Move is a tool of its own, the row's first
-      const single = outermost(fiberOf(row.querySelector("button")), (p) => p.config);
-      return single?.config.recordingKey === "toolDefault" ? [fromConfig(single.config)] : hiddenTools(slotOf(element).tools, mode);
+      if (group) return group.items.filter((tool) => !tool.hidden).map(fromConfig);
+      // Dev Mode's Move is a tool of its own
+      const single = [...row.querySelectorAll("button")].map((button) => outermost(fiberOf(button), (p) => p.config)).find((props) => props?.config.recordingKey === "toolDefault");
+      return single ? [fromConfig(single.config)] : hiddenTools(slotOf(element).tools, mode);
     }
     // Draw's drawing tools are pictures: a tool, and over it its color
     if (drawing(element)) {
@@ -967,10 +973,26 @@ const PAGE_JS: &str = r##"(() => {
   };
   // Too late for a module, once it has loaded without being wrapped
   const late = () => [TOOLBELT, MODULE, ROW, GROUP].some((match) => window.__ligmaModules.arrived(match));
+  // Whether the tools are other than Figma has them. Ligma's Effects
+  // button is placed with nothing wrapped
+  const toolsChanged = () => {
+    const toolbars = readToolbars();
+    return Object.entries(state.layouts).some(([mode, layout]) => {
+      if (layout?.hidden?.some((key) => key !== EFFECTS_KEY)) return true;
+      const order = (layout?.order ?? []).filter((id) => id !== EFFECTS);
+      const ids = toolbars[mode === "metronome" ? "design" : mode]?.map((slot) => slot.id);
+      return order.length > 0 && (!ids || arrange(ids, order).join() !== ids.join());
+    });
+  };
   // Wrapping would change nothing here: the older switch needs it only for
   // tools, and other editors not at all
   const SWITCHES = '[data-testid="toolbelt-mode-segmented-control"], [class*="toolbelt_mode_segmented_control--container"], [data-testid="design-toolbelt-mode-picker"]';
-  const needless = () => !inDesign() || (!arranged() && !!document.querySelector(TOGGLE) && !document.querySelector(SWITCHES));
+  const needless = () => {
+    if (!inDesign()) return true;
+    const olderSwitch = !!document.querySelector(TOGGLE) && !document.querySelector(SWITCHES);
+    const switchChanged = state.hidden.length || state.modeOrder.length || state.modeSwitch !== "figma" || !state.agent;
+    return (olderSwitch || !switchChanged) && !toolsChanged();
+  };
 
   const apply = (next) => {
     next = normal(next);
