@@ -11,9 +11,12 @@
      the themes (dist/themes.js, src-tauri/src/appearance.rs), and the
      interface font (src-tauri/src/interface_font.rs). App Icon
      picks the app's icon (dist/app-icons.js, src-tauri/src/app_icon.rs). Plugins imports development plugins
-     (src-tauri/src/plugins.rs) and switches them on and off. What's New lists every
+     (src-tauri/src/plugins.rs) and switches them on and off. Keyboard changes
+     Figma's and Ligma's shortcuts (dist/keyboard.js, src-tauri/src/keyboard.rs). What's New lists every
      release's notes (dist/changelog.js, src-tauri/src/whats_new.rs), under demos of its
-     features (dist/demos.js). About checks for updates and reports a
+     features (dist/demos.js). Figma Flags lists Figma's feature flags by area,
+     with their titles and descriptions from the figma-flags repository
+     (dist/flag-areas.js), and sets them (src-tauri/src/figma_flags.rs). About checks for updates and reports a
      problem (src-tauri/src/report.rs). The window has no native title bar:
      the header is its own, and its colors follow the active Figma tab's
      theme (`applyTheme`, from `get_theme` and tabs.rs) -->
@@ -32,6 +35,7 @@
     --switch-off: rgba(255, 255, 255, 0.2);
     --hover: rgba(255, 255, 255, 0.06);
     --danger: #f24822;
+    --warning: #ffc21a;
     /* Figma's menus */
     --menu: #1e1e1e;
     --menu-text: #ffffff;
@@ -49,14 +53,15 @@
       --text-tertiary: rgba(0, 0, 0, 0.3);
       --switch-off: rgba(0, 0, 0, 0.18);
       --hover: rgba(0, 0, 0, 0.04);
+      --warning: #b86200;
       --menu: #ffffff;
       --menu-text: rgba(0, 0, 0, 0.9);
       --menu-shadow: 0 0 0.5px rgba(0, 0, 0, 0.15), 0 5px 17px rgba(0, 0, 0, 0.2), 0 2px 7px rgba(0, 0, 0, 0.15);
     }
   }
   /* Set by `applyTheme` from the theme's background */
-  :root.dark { color-scheme: dark; --switch-off: rgba(255, 255, 255, 0.2); --hover: rgba(255, 255, 255, 0.06); --menu: #1e1e1e; --menu-text: #ffffff; --menu-shadow: 0 5px 17px rgba(0, 0, 0, 0.2), 0 2px 7px rgba(0, 0, 0, 0.15), inset 0 0 0 0.5px rgba(255, 255, 255, 0.12); }
-  :root.light { color-scheme: light; --switch-off: rgba(0, 0, 0, 0.18); --hover: rgba(0, 0, 0, 0.04); --menu: #ffffff; --menu-text: rgba(0, 0, 0, 0.9); --menu-shadow: 0 0 0.5px rgba(0, 0, 0, 0.15), 0 5px 17px rgba(0, 0, 0, 0.2), 0 2px 7px rgba(0, 0, 0, 0.15); }
+  :root.dark { color-scheme: dark; --switch-off: rgba(255, 255, 255, 0.2); --hover: rgba(255, 255, 255, 0.06); --warning: #ffc21a; --menu: #1e1e1e; --menu-text: #ffffff; --menu-shadow: 0 5px 17px rgba(0, 0, 0, 0.2), 0 2px 7px rgba(0, 0, 0, 0.15), inset 0 0 0 0.5px rgba(255, 255, 255, 0.12); }
+  :root.light { color-scheme: light; --switch-off: rgba(0, 0, 0, 0.18); --hover: rgba(0, 0, 0, 0.04); --warning: #b86200; --menu: #ffffff; --menu-text: rgba(0, 0, 0, 0.9); --menu-shadow: 0 0 0.5px rgba(0, 0, 0, 0.15), 0 5px 17px rgba(0, 0, 0, 0.2), 0 2px 7px rgba(0, 0, 0, 0.15); }
 
   * { box-sizing: border-box; margin: 0; }
   html, body { height: 100%; background: var(--bg); }
@@ -810,7 +815,352 @@
   .sub .name { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
   .sub .tag { margin-left: 0; }
 
-  .switch:focus-visible, #close:focus-visible, .button:focus-visible, .icon-button:focus-visible, nav button:focus-visible, .icon-choice:focus-visible, .manual summary:focus-visible {
+  /* Keyboard: the filter and the editor above the list, kept in view */
+  .kb-bar {
+    position: sticky;
+    z-index: 3;
+    top: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 16px 6px;
+    background: var(--bg);
+  }
+  .searching .kb-bar, .searching .kb-status-row, .searching .kb-missing, .searching .kb-more, .searching .kb-empty { display: none; }
+  .kb-search { flex: 1; min-width: 0; }
+  .kb-search.keys { border-color: var(--brand); }
+  .kb-search .icon-button[aria-pressed="true"] { color: var(--brand); }
+  .kb-search #kb-by-keys { width: 24px; height: 24px; margin-right: 1px; }
+  .kb-keys-chip { margin-left: 4px; }
+  .kb-keys-chip[hidden] { display: none; }
+  .kb-keys-chip.listening { box-shadow: inset 0 0 0 1px var(--brand); color: var(--text-secondary); }
+  .kb-changed-chip { flex: none; margin-right: -8px; color: var(--text-secondary); }
+  .kb-changed-chip:has(input:checked) { color: var(--text); }
+  .kb-changed-chip .count { margin-left: 2px; }
+  #kb-editor:disabled { color: var(--text-secondary); }
+  #kb-editor:disabled svg { visibility: hidden; }
+  .kb-status-row { display: flex; align-items: center; gap: 16px; min-height: 32px; padding: 0 16px 4px; }
+  .kb-status-row .hint { flex: 1; min-width: 0; margin: 0; }
+  #kb-reset-all.confirm { border-color: var(--danger); color: var(--danger); }
+
+  /* One action a row: its name, then its shortcuts as keys */
+  .kb-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 32px;
+    padding: 4px 8px 4px 16px;
+  }
+  .kb-row:hover, .kb-row:focus-within { background: var(--hover); }
+  /* Clear of the bar above when scrolled to */
+  .kb-row, .kb-more, .kb-note { scroll-margin: 48px 0 8px; }
+  .kb-name { display: flex; flex: 1; flex-direction: column; min-width: 0; }
+  .kb-title { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .kb-title > span:first-child, .kb-info { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  /* Where Figma has the action, and what else it's called */
+  .kb-info { color: var(--text-secondary); }
+  .kb-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--brand); }
+  .kb-keys { display: flex; flex: none; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 4px; max-width: 60%; }
+  .kb-tools { display: flex; flex: none; gap: 2px; width: 42px; }
+  .keycap {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    height: 20px;
+    border-radius: 4px;
+    background: var(--bg-secondary);
+    box-shadow: inset 0 0 0 1px var(--border), inset 0 -1px 0 var(--border);
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .keycap.fixed { padding: 0 6px; color: var(--text-secondary); }
+  .kb-when { margin-right: 2px; color: var(--text-secondary); white-space: nowrap; }
+  .keycap-key {
+    height: 100%;
+    padding: 0 6px;
+    border: 0;
+    border-radius: 4px;
+    background: none;
+    color: inherit;
+    font: inherit;
+    letter-spacing: 0.04em;
+  }
+  .keycap-remove {
+    display: none;
+    place-items: center;
+    width: 16px;
+    height: 16px;
+    margin: 0 2px 0 -3px;
+    padding: 0;
+    border: 0;
+    border-radius: 3px;
+    background: none;
+    color: var(--text-secondary);
+  }
+  .keycap:hover .keycap-remove, .keycap:focus-within .keycap-remove { display: grid; }
+  .keycap-remove:hover { background: var(--hover); color: var(--text); }
+  .keycap:hover { box-shadow: inset 0 0 0 1px var(--text-tertiary), inset 0 -1px 0 var(--text-tertiary); }
+  .kb-recorder {
+    padding: 0 8px;
+    background: color-mix(in srgb, var(--brand) 14%, var(--bg));
+    box-shadow: inset 0 0 0 1px var(--brand);
+    color: var(--text-secondary);
+    outline: 0;
+  }
+  .kb-recorder .kb-held { letter-spacing: 0.04em; }
+  .kb-recorder::after {
+    content: "";
+    width: 1px;
+    height: 11px;
+    margin-left: 3px;
+    background: var(--brand);
+    animation: kb-caret 1s steps(1) infinite;
+  }
+  @keyframes kb-caret { 50% { opacity: 0; } }
+  .kb-add, .kb-reset { width: 20px; height: 20px; color: var(--text-secondary); }
+  .kb-add:hover, .kb-reset:hover { color: var(--text); }
+  .kb-add { opacity: 0; }
+  .kb-row:hover .kb-add, .kb-add:focus-visible { opacity: 1; }
+
+  /* What a new shortcut needs answering, under its row */
+  .kb-note {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    margin: 0 12px 4px 16px;
+    padding: 6px 6px 6px 10px;
+    border-radius: 5px;
+    background: var(--bg-secondary);
+  }
+  .kb-note.error .kb-note-text { color: var(--danger); }
+  .kb-note-text { flex: 1; min-width: 0; text-wrap: pretty; }
+  .kb-note.conflict { flex-wrap: wrap; align-items: flex-start; padding: 8px 6px 6px 10px; }
+  .kb-note.conflict .kb-note-text { flex-basis: 100%; }
+  /* Each action already on the keys, as a reminder of what it does */
+  .kb-clash { flex-basis: 100%; display: flex; flex-direction: column; gap: 8px; margin: -2px 0 2px; padding: 0; list-style: none; }
+  .kb-clash li { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+  .kb-clash-name { font-weight: 550; }
+  .kb-clash .kb-info { white-space: normal; text-wrap: pretty; }
+  .kb-note.conflict > .hint { flex: 1; min-width: 0; margin: 0; align-self: center; }
+  .kb-note .buttons { display: flex; flex: none; gap: 6px; }
+  .keycap.shared .keycap-key::after { content: ""; display: inline-block; width: 4px; height: 4px; margin-left: 4px; border-radius: 50%; background: var(--text-secondary); vertical-align: middle; }
+
+  .kb-section h2 + .section-hint { margin-top: -2px; }
+  .kb-more {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    width: 100%;
+    min-height: 32px;
+    padding: 6px 16px 2px 12px;
+    border: 0;
+    background: none;
+    color: var(--text);
+    font: inherit;
+    font-weight: 550;
+    text-align: left;
+  }
+  .kb-more svg { flex: none; color: var(--text-secondary); transition: transform 160ms cubic-bezier(0.2, 0.9, 0.3, 1); }
+  .kb-more[aria-expanded="true"] svg { transform: rotate(90deg); }
+  .kb-more .count { margin-left: 4px; }
+  .kb-more + .section-hint { padding-left: 32px; }
+  .kb-missing, .kb-empty { padding: 40px 24px; text-align: center; }
+  .kb-missing .title, .kb-empty .title { font-size: 13px; font-weight: 550; line-height: 20px; }
+  .kb-missing .hint { max-width: 340px; margin: 4px auto 12px; }
+  .kb-missing { padding-top: 28px; border-bottom: 1px solid var(--border); }
+  .keycap-key:focus-visible, .keycap-remove:focus-visible, .kb-more:focus-visible, .kb-recorder:focus-visible, .picker:focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
+
+  /* Figma flags: a filter and the list's views, stuck to the top while the
+     list scrolls under them, then a row per flag. Changes wait in a bar at
+     the bottom until files reload */
+  #flags-panel { display: flex; flex-direction: column; min-height: 100%; padding-bottom: 0; }
+  #flags-panel[hidden] { display: none; }
+  .flag-bar {
+    position: sticky;
+    z-index: 2;
+    top: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 16px 8px;
+    border-bottom: 1px solid var(--border);
+    background: var(--bg);
+  }
+  #figma-flags .label, #figma-flags .hint { max-width: 460px; text-wrap: wrap; }
+  .flag-bar .search:has(input:disabled) { opacity: 0.5; pointer-events: none; }
+  .flag-views { display: flex; align-items: center; gap: 8px; }
+  #flag-area { min-width: 0; max-width: 168px; }
+  #flag-area .picker-label { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  #flag-area:disabled { opacity: 0.5; }
+  .segmented { display: flex; flex: none; gap: 2px; padding: 2px; border-radius: 6px; background: var(--bg-secondary); }
+  .segmented button {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    height: 20px;
+    padding: 0 7px;
+    border: 0;
+    border-radius: 4px;
+    background: none;
+    color: var(--text-secondary);
+    font: inherit;
+    white-space: nowrap;
+  }
+  .segmented button:hover { color: var(--text); }
+  .segmented button[aria-pressed="true"] { background: var(--bg); color: var(--text); font-weight: 550; box-shadow: 0 0 0 1px var(--border); }
+  .segmented .n { color: var(--text-tertiary); font-variant-numeric: tabular-nums; font-weight: var(--ligma-regular, 450); }
+  .segmented button[aria-pressed="true"] .n { color: var(--text-secondary); }
+  .segmented button:disabled { color: var(--text-tertiary); }
+  /* What to expect before switching any */
+  .flag-warning { display: flex; gap: 8px; margin: 4px 16px 8px; padding: 8px 10px; border-radius: 6px; background: color-mix(in srgb, var(--warning) 10%, var(--bg)); text-wrap: pretty; }
+  .flag-warning svg { flex: none; color: var(--warning); }
+  .flag-warning b { font-weight: 600; }
+  .flag-source { display: flex; align-items: center; gap: 12px; min-height: 28px; padding: 0 16px 4px; }
+  .flag-source .hint { flex: 1; min-width: 0; margin: 0; }
+  .flag-source .button:disabled { opacity: 0.4; }
+  #flags-error { padding: 0 16px 4px; color: var(--danger); }
+  .flag-list { flex: 1; padding-bottom: 12px; }
+  .flag-area[hidden] { display: none; }
+  /* An area's name, stuck under the bar while its flags scroll */
+  .flag-group {
+    position: sticky;
+    z-index: 1;
+    top: var(--flag-bar-height, 80px);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 32px;
+    padding: 4px 16px 0;
+    background: var(--bg);
+    font-weight: 550;
+  }
+  .flag-area > .hint { margin: 0; padding: 0 16px 6px; }
+  .flag-group .n { color: var(--text-secondary); font-variant-numeric: tabular-nums; font-weight: var(--ligma-regular, 450); }
+  .flag {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    height: 32px;
+    padding: 0 16px;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 32px;
+  }
+  .flag[hidden] { display: none; }
+  .flag:hover { background: var(--hover); }
+  .flag-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    font: 11px/16px "Roboto Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    letter-spacing: 0;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+    -webkit-user-select: text;
+    user-select: text;
+    cursor: text;
+  }
+  /* Changed from Default, marked as Chrome marks its flags */
+  .flag.changed::before {
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: 6px;
+    width: 5px;
+    height: 5px;
+    margin-top: -2.5px;
+    border-radius: 50%;
+    background: var(--brand);
+  }
+  .flag.changed .flag-name { font-weight: 600; }
+  /* With a title and description from figma-flags, as Chrome lists its
+     flags: the title, what it does, then its name */
+  .flag:is(.described, .paired) { align-items: center; height: auto; min-height: 32px; padding: 8px 16px; contain-intrinsic-size: auto 64px; }
+  .flag-text { display: flex; flex: 1; flex-direction: column; gap: 2px; min-width: 0; }
+  .flag-title { font-weight: 550; line-height: 16px; overflow-wrap: anywhere; }
+  .flag-description { color: var(--text-secondary); line-height: 16px; overflow-wrap: anywhere; }
+  .flag.described .flag-name { flex: none; color: var(--text-tertiary); }
+  /* Its description isn't certain, with why in a tooltip */
+  .flag-why { display: inline-block; width: 16px; height: 16px; margin-left: 2px; color: var(--text-tertiary); vertical-align: top; }
+  .flag-why:hover { color: var(--text); }
+  .flag-why svg { display: block; }
+  /* Drawn like Figma's tooltips */
+  .tooltip {
+    position: fixed;
+    z-index: 110;
+    width: max-content;
+    max-width: 224px;
+    padding: 4px 8px;
+    border-radius: 5px;
+    background: var(--menu);
+    color: var(--menu-text);
+    box-shadow: var(--menu-shadow);
+    text-wrap: pretty;
+    pointer-events: none;
+  }
+  .tooltip[hidden] { display: none; }
+  .tooltip::before {
+    content: "";
+    position: absolute;
+    bottom: 100%;
+    left: var(--arrow);
+    width: 12px;
+    height: 6px;
+    margin-left: -6px;
+    background: var(--menu);
+    clip-path: polygon(50% 0, 100% 100%, 0 100%);
+  }
+  .tooltip.above::before { top: 100%; bottom: auto; clip-path: polygon(0 0, 100% 0, 50% 100%); }
+  .flag.described.changed .flag-name { font-weight: inherit; }
+  .flag.described.changed .flag-title { font-weight: 650; }
+  .flag:is(.described, .paired).changed::before { top: 16px; }
+  /* The experiments it switches too, under its name */
+  .flag.paired .flag-name { flex: none; }
+  .flag-experiments { color: var(--text-secondary); line-height: 16px; overflow-wrap: anywhere; }
+  .flag-value { width: 112px; justify-content: space-between; }
+  .flag-value .picker-label { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+  .flag-value svg { flex: none; }
+  .flag:not(.changed) .flag-value .picker-label { color: var(--text-secondary); }
+  /* An experiment's part that takes any number or text */
+  .flag-any { width: 112px; height: 24px; padding: 0 8px; border: 1px solid transparent; border-radius: 5px; background: var(--bg-secondary); color: var(--text); font: inherit; letter-spacing: inherit; }
+  .flag-any::placeholder { color: var(--text-secondary); }
+  .flag-any:hover { border-color: var(--border); }
+  .flag-any:focus { border-color: var(--brand); outline: none; }
+  /* Opens the experiments with nothing to set, at the end of theirs */
+  .flag-more { min-height: 40px; padding-block: 8px; color: var(--text-secondary); }
+  .flag-more[hidden] { display: none; }
+  .flag-more:hover { color: var(--text); }
+  .flag-more:focus-visible { outline-offset: -2px; }
+  .flag-none { flex: none; width: 112px; padding-left: 8px; color: var(--text-tertiary); }
+  .menu .note { margin-left: auto; padding-left: 16px; opacity: 0.6; font-variant-numeric: tabular-nums; }
+  .flag-skeleton { height: 32px; padding: 11px 16px; }
+  .flag-skeleton i { display: block; height: 10px; border-radius: 3px; background: var(--bg-secondary); animation: shimmer 1.2s ease-in-out infinite alternate; }
+  @keyframes shimmer { to { opacity: 0.45; } }
+  .flag-empty { padding: 48px 24px; text-align: center; }
+  .flag-empty .title { font-size: 13px; font-weight: 550; line-height: 20px; overflow-wrap: anywhere; }
+  .flag-empty .hint { max-width: 320px; margin: 4px auto 0; }
+  .flag-apply {
+    position: sticky;
+    z-index: 2;
+    bottom: 0;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-height: 44px;
+    padding: 8px 16px;
+    border-top: 1px solid var(--border);
+    background: var(--bg);
+  }
+  .flag-apply[hidden] { display: none; }
+  .flag-apply .label { color: var(--text); }
+  .button.primary { border-color: transparent; background: var(--brand); color: #fff; font-weight: 550; }
+  .button.primary:hover { background: color-mix(in srgb, var(--brand) 88%, #000); }
+  .button.primary:active { background: color-mix(in srgb, var(--brand) 78%, #000); }
+  /* Search across settings finds the page, not each flag */
+  .searching .flag-bar, .searching .flag-list, .searching .flag-apply { display: none; }
+
+  .switch:focus-visible, #close:focus-visible, .button:focus-visible, .icon-button:focus-visible, nav button:focus-visible, .icon-choice:focus-visible, .manual summary:focus-visible, .segmented button:focus-visible {
     outline: 2px solid var(--brand);
     outline-offset: 1px;
   }
@@ -818,9 +1168,12 @@
 
   @media (prefers-reduced-motion: reduce) {
     .flash { animation: none; }
+    .flag-skeleton i { animation: none; }
     .switch, .switch::before, .orb, .icon-choice img, .manual summary svg { transition: none; }
     .icon-choice:hover img, .icon-choice:active img { transform: none; }
     .orb .mesh::before { animation: none; }
+    .kb-recorder::after { animation: none; }
+    .kb-more svg { transition: none; }
   }
 </style>
 <script src="font.js"></script>
@@ -871,6 +1224,10 @@
       <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"><path d="M3 5.5h2.2a1.3 1.3 0 1 1 2.6 0H10v2.2a1.3 1.3 0 1 1 0 2.6v2.2H7.8a1.3 1.3 0 1 0-2.6 0H3z"/></svg>
       Plugins<span class="count" aria-hidden="true"></span>
     </button>
+    <button role="tab" id="tab-keyboard" aria-controls="keyboard-panel">
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="12" height="8" rx="1.5"/><path d="M4.5 6.5h.01M7 6.5h.01M9.5 6.5h.01M11.5 6.5h.01M4.5 9.5h1M7.5 9.5h3.5"/></svg>
+      Keyboard<span class="count" aria-hidden="true"></span>
+    </button>
     <div class="divider" aria-hidden="true"></div>
     <button role="tab" id="tab-ai" aria-controls="ai-panel">
       <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"><path d="M8 2.5l1.4 3.6 3.6 1.4-3.6 1.4L8 12.5 6.6 8.9 3 7.5l3.6-1.4z"/></svg>
@@ -879,6 +1236,11 @@
     <button role="tab" id="tab-discord" aria-controls="discord-panel">
       <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"><path d="M2.5 4.5a1.5 1.5 0 0 1 1.5-1.5h8a1.5 1.5 0 0 1 1.5 1.5v5.5a1.5 1.5 0 0 1-1.5 1.5H7.5L4.5 14v-2.5a2 2 0 0 1-2-2z"/></svg>
       Discord<span class="count" aria-hidden="true"></span>
+    </button>
+    <div class="divider" aria-hidden="true"></div>
+    <button role="tab" id="tab-flags" aria-controls="flags-panel">
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 13.5v-11"/><path d="M4 3h8l-1.75 2.75L12 8.5H4"/></svg>
+      Figma Flags<span class="count" aria-hidden="true"></span>
     </button>
     <div class="divider bottom" aria-hidden="true"></div>
     <button role="tab" id="tab-whats-new" aria-controls="whats-new">
@@ -1307,6 +1669,34 @@
     </section>
   </div>
 
+  <div role="tabpanel" id="keyboard-panel" aria-labelledby="tab-keyboard" hidden>
+    <div class="page-title">Keyboard</div>
+    <div class="kb-bar">
+      <div class="search kb-search">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"><circle cx="7" cy="7" r="4"/><path d="m10 10 3 3"/></svg>
+        <input type="search" id="kb-filter" placeholder="Filter shortcuts" aria-label="Filter shortcuts" autocomplete="off" spellcheck="false">
+        <span class="keycap kb-keys-chip" id="kb-keys-chip" hidden></span>
+        <button class="icon-button" id="kb-filter-clear" title="Clear" aria-label="Clear filter" hidden>
+          <svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="m3.5 3.5 9 9M12.5 3.5l-9 9"/></svg>
+        </button>
+        <button class="icon-button" id="kb-by-keys" title="Find by keys" aria-label="Find by keys" aria-pressed="false">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="12" height="8" rx="1.5"/><path d="M4.5 6.5h.01M7 6.5h.01M9.5 6.5h.01M11.5 6.5h.01M4.5 9.5h1M7.5 9.5h3.5"/></svg>
+        </button>
+      </div>
+      <button type="button" class="picker" id="kb-editor" aria-haspopup="listbox" aria-expanded="false" aria-label="Editor"><span class="picker-label"></span><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m5.5 7 2.5 2.5L10.5 7" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+      <label class="chip kb-changed-chip">
+        <input type="checkbox" id="kb-changed">
+        <span class="box"></span>
+        Changed<span class="count" id="kb-changed-count"></span>
+      </label>
+    </div>
+    <div class="kb-status-row">
+      <div class="hint" id="kb-status"></div>
+      <button class="button" id="kb-reset-all" hidden>Reset All</button>
+    </div>
+    <div id="kb-list"></div>
+  </div>
+
   <div role="tabpanel" id="ai-panel" aria-labelledby="tab-ai" hidden>
     <div class="page-title">AI Tools</div>
     <section id="ai-tools">
@@ -1405,6 +1795,51 @@
     </section>
   </div>
 
+  <div role="tabpanel" id="flags-panel" aria-labelledby="tab-flags" hidden>
+    <div class="page-title">Figma Flags</div>
+    <section id="figma-flags">
+      <div class="row" data-keywords="feature flags experiments ab tests a/b statsig rollout beta hidden features labs">
+        <span class="label">Turn Figma's features on or off, including ones it's still testing
+          <div class="hint">Descriptions come from trelakor/figma-flags on GitHub</div>
+        </span>
+      </div>
+      <div class="flag-warning" role="note">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7.13 2.5a1 1 0 0 1 1.74 0l5.2 9a1 1 0 0 1-.87 1.5H2.8a1 1 0 0 1-.87-1.5z"/><path d="M8 6.5v2.5M8 11h.01"/></svg>
+        <span><b>Experimental.</b> Flags are Figma's internal switches, so many won't change anything you can see, and some can break features or stop files from opening. Change a few at a time, and use Reset All if something goes wrong.</span>
+      </div>
+      <div class="flag-source">
+        <span class="hint" id="flag-source" aria-live="polite"></span>
+        <button class="button" id="flags-import" title="Set flags from a file you exported">Import</button>
+        <button class="button" id="flags-export" aria-haspopup="listbox" aria-expanded="false" title="Save flags as a JSON file">Export</button>
+        <button class="button" id="flags-reset" hidden>Reset All</button>
+      </div>
+      <div class="hint" id="flags-error" role="alert" hidden></div>
+    </section>
+    <div class="flag-bar">
+      <div class="search">
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"><circle cx="7" cy="7" r="4"/><path d="m10 10 3 3"/></svg>
+        <input type="search" id="flag-filter" placeholder="Filter flags" aria-label="Filter Figma's flags" aria-controls="flag-list" autocomplete="off" spellcheck="false">
+        <button class="icon-button" id="flag-filter-clear" title="Clear" aria-label="Clear filter" hidden>
+          <svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="m3.5 3.5 9 9M12.5 3.5l-9 9"/></svg>
+        </button>
+      </div>
+      <div class="flag-views">
+        <button type="button" class="picker" id="flag-area" aria-haspopup="listbox" aria-expanded="false" aria-label="Area"><span class="picker-label">All areas</span><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m5.5 7 2.5 2.5L10.5 7" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <div class="segmented" role="group" aria-label="Show">
+          <button type="button" data-view="all" aria-pressed="true">All<span class="n"></span></button>
+          <button type="button" data-view="on" aria-pressed="false">On<span class="n"></span></button>
+          <button type="button" data-view="off" aria-pressed="false">Off<span class="n"></span></button>
+          <button type="button" data-view="changed" aria-pressed="false">Changed<span class="n"></span></button>
+        </div>
+      </div>
+    </div>
+    <div class="flag-list" id="flag-list" aria-label="Figma's flags"></div>
+    <div class="flag-apply" id="flag-apply" role="status" hidden>
+      <span class="label" id="flag-apply-text"></span>
+      <button class="button primary" id="flags-reload">Reload Files</button>
+    </div>
+  </div>
+
   <div role="tabpanel" id="whats-new" aria-labelledby="tab-whats-new" hidden>
     <div class="page-title">What's New</div>
     <section>
@@ -1450,6 +1885,7 @@
 <script src="changelog.js"></script>
 <script src="demos.js"></script>
 <script src="app-icons.js"></script>
+<script src="flag-areas.js"></script>
 <script>
   const invoke = (cmd, args) => window.__TAURI_INTERNALS__.invoke(cmd, args);
   const $ = (id) => document.getElementById(id);
@@ -1595,15 +2031,17 @@
   $("close").addEventListener("click", close);
   addEventListener("keydown", (e) => {
     // Ctrl+F (⌘F) searches, and so does typing with nothing focused
+    // On Figma Flags, both filter the flags instead
+    const field = current === flagsTab && !searching && !flagFilter.disabled ? flagFilter : search;
     if ((macos ? e.metaKey : e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "f") {
       e.preventDefault();
-      search.focus();
-      search.select();
+      field.focus();
+      field.select();
       return;
     }
     const idle = document.activeElement === document.body || tabs.includes(document.activeElement);
     if (idle && e.key.length === 1 && e.key !== " " && !e.ctrlKey && !e.metaKey && !e.altKey) {
-      search.focus();
+      field.focus();
       return;
     }
     if (e.key !== "Escape") return;
@@ -1632,6 +2070,8 @@
     if (focus) tab.focus();
     document.querySelector("main").scrollTop = 0;
     localStorage.setItem("settingsPage", tab.id);
+    // Once the page's script has run
+    if (tab.id === "tab-flags") setTimeout(loadFlags);
   };
   // Picking a page during a search opens it at its first result
   const openPage = (tab, focus = false) => {
@@ -2358,7 +2798,9 @@
       for (const input of $(id).querySelectorAll("input, .picker")) input.disabled = !enabled;
     }
     lockMcpClients();
+    showFlags();
     refreshSearch();
+    window.showKeyboard?.();
   }
 
   function whole(input, min, fallback) {
@@ -2808,7 +3250,7 @@
   ];
   const LASSO = { key: "ligmaLasso", name: "Lasso fill", ligma: true, icon: `<svg width="24" height="24" fill="none" viewBox="0 0 24 24"><path fill="currentColor" d="m10.197 17.884.33.06q.496.073.98.05a.5.5 0 0 1 .043 1 6 6 0 0 1-1.169-.062l-.393-.07-.097-.031a.501.501 0 0 1 .205-.958zm4.23-.859a.5.5 0 0 1 .534.846q-.667.422-1.377.694a.5.5 0 0 1-.357-.934 7 7 0 0 0 1.2-.606m-7.703-.582a.5.5 0 0 1 .63-.053l.077.065.126.124q.193.18.402.321l.29.186q.146.088.29.168a.5.5 0 0 1-.483.876 8 8 0 0 1-.328-.19l-.326-.21a4 4 0 0 1-.527-.422l-.163-.158-.062-.08a.5.5 0 0 1 .074-.627m10.105-1.63a.5.5 0 0 1 .726.68l-.231.291-.25.287q-.258.282-.526.541a.5.5 0 0 1-.695-.719q.245-.236.481-.496l.221-.254q.107-.127.204-.256zm-11.322-1.85a.5.5 0 0 1 .54.328l.025.098.062.376q.11.557.301 1.06a.5.5 0 0 1-.935.355 7.5 7.5 0 0 1-.347-1.224l-.071-.428-.004-.101a.5.5 0 0 1 .43-.464m13.012-1.264a.5.5 0 0 1 .429.563 6.3 6.3 0 0 1-.393 1.48.5.5 0 0 1-.93-.37 5.3 5.3 0 0 0 .331-1.245.5.5 0 0 1 .563-.428M5.46 9.622a.5.5 0 0 1 .944.332c-.166.47-.279.958-.342 1.448l-.022.099a.501.501 0 0 1-.97-.228l.065-.416a8 8 0 0 1 .325-1.235m12.753-.865c.287.434.5.922.631 1.443a.501.501 0 0 1-.97.244 3.7 3.7 0 0 0-.496-1.136l.418-.275zm-8.182-.42a.5.5 0 0 1 .47.877l-.277.191q-.14.099-.28.205l-.086.053a.5.5 0 0 1-.516-.85l.301-.221q.15-.107.299-.207zm7.49.278a.5.5 0 0 1 .692.142l-.835.551a.5.5 0 0 1 .143-.693m-9.706-2.28a.5.5 0 0 1 .538.838l-.286.242q-.413.376-.738.807a.5.5 0 1 1-.797-.604A7 7 0 0 1 7.73 6.39zm5.392 1.105.109.488a7 7 0 0 0-1.247.414l-.097.03a.501.501 0 0 1-.303-.947l.366-.15a8 8 0 0 1 1.063-.323zm1.943-.59.204.033q.605.112 1.129.363l.172.087.084.056a.5.5 0 0 1-.461.865l-.094-.04-.268-.126a3.6 3.6 0 0 0-.906-.248.5.5 0 0 1 .14-.99m-2.052.102a.5.5 0 0 1 .218.976zM10.62 5.001a.5.5 0 0 1 .25.946l-.094.036q-.374.099-.714.228l-.098.026a.5.5 0 0 1-.255-.962l.397-.137a9 9 0 0 1 .414-.122z"/></svg>` };
   // Figma's own arrow for a group of tools
-  const CHEVRON = '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path fill="currentColor" d="M13.647 10.647a.5.5 0 0 1 .707.707l-2.5 2.5a.5.5 0 0 1-.707 0l-2.5-2.5a.5.5 0 0 1 .707-.707l2.146 2.146z"/></svg>';
+  const GROUP_ARROW = '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path fill="currentColor" d="M13.647 10.647a.5.5 0 0 1 .707.707l-2.5 2.5a.5.5 0 0 1-.707 0l-2.5-2.5a.5.5 0 0 1 .707-.707l2.146 2.146z"/></svg>';
   const EYE = '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M1 6s1.8-3.5 5-3.5S11 6 11 6 9.2 9.5 6 9.5 1 6 1 6Z" stroke="currentColor"/><circle cx="6" cy="6" r="1.5" fill="currentColor"/></svg>';
   const EYE_OFF = '<svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true"><path d="M2.6 3.6C1.6 4.6 1 6 1 6s1.8 3.5 5 3.5c.9 0 1.7-.3 2.4-.7M4.6 2.7c.4-.1.9-.2 1.4-.2C9.2 2.5 11 6 11 6s-.4.8-1.1 1.7M1.5 1.5l9 9" stroke="currentColor" stroke-linecap="round"/></svg>';
 
@@ -2887,7 +3329,7 @@
     const toolbar = reported?.toolbars?.[design ? "design" : editMode];
     // What a page reported, as far as it makes sense, from a toolbar.json
     // that can be older than this Settings or edited by hand
-    const list = Array.isArray(toolbar) ? toolbar.filter((slot) => typeof slot?.id === "string" && Array.isArray(slot.tools) && slot.tools.length && slot.tools.every((tool) => tool && typeof tool === "object" && !Array.isArray(tool))) : [];
+    const list = Array.isArray(toolbar) ? toolbar.filter((slot) => typeof slot?.id === "string" && Array.isArray(slot.tools) && slot.tools.length && slot.tools.every((tool) => typeof tool?.key === "string")) : [];
     if (design && list.length && settings.effectsLibrary) {
       const actions = list.findIndex((slot) => slot.id === "Actions");
       list.splice(actions >= 0 ? actions + 1 : list.length, 0, EFFECTS);
@@ -3111,7 +3553,7 @@
         };
         button.setAttribute("aria-expanded", String(openSlot === slot.id));
         button.addEventListener("click", toggle);
-        const chev = node("button", { type: "button", className: "chev", tabIndex: -1 }, CHEVRON);
+        const chev = node("button", { type: "button", className: "chev", tabIndex: -1 }, GROUP_ARROW);
         chev.setAttribute("aria-label", name);
         chev.addEventListener("click", toggle);
         el.append(chev);
@@ -3260,6 +3702,807 @@
     if (settings) showLayout();
   };
 
+
+  // Figma's flags (src-tauri/src/figma_flags.rs), set as in Chrome's flags
+  // page: Default, Figma's own value read from a loaded file, or On or Off
+  // in its place (`figmaFlags`), which files take when they next load. The
+  // list is grouped by area, guessed from each name (dist/flag-areas.js),
+  // after the experiments, in a group of their own
+  const flagsTab = $("tab-flags");
+  const flagList = $("flag-list");
+  const flagFilter = $("flag-filter");
+  const areaButton = $("flag-area");
+  const count = new Intl.NumberFormat();
+  const EXPERIMENTS = "experiments";
+  const FLAG_AREAS = [{ id: EXPERIMENTS, name: "Experiments" }, ...window.LIGMA_FLAG_AREAS];
+  const AREA_NAMES = Object.fromEntries(FLAG_AREAS.map(({ id, name }) => [id, name]));
+  // { flags, experiments, experimentNames, switches, linked, sent, signedIn,
+  // readAt }, or null until a file has loaded once
+  let catalog = null;
+  // Each flag's { title, description, area, confidence, basis }, from the
+  // figma-flags repository, which writes them from Figma's own code and
+  // keeps them up to date, and each experiment's, with its `parts`, each
+  // { type, default, title, description, options }. Kept here for a day,
+  // and used as kept offline
+  const FLAG_INFO_URL = "https://raw.githubusercontent.com/trelakor/figma-flags/main/flags.json";
+  const FLAG_INFO_KEY = "ligma-flag-info";
+  // Goes up when more is kept, for what an older Ligma kept to be read again
+  const FLAG_INFO_VERSION = 2;
+  const FLAG_INFO_AGE = 24 * 60 * 60 * 1000;
+  let flagInfo = {};
+  let experimentInfo = {};
+  let flagInfoAt = 0;
+  try {
+    const kept = JSON.parse(localStorage.getItem(FLAG_INFO_KEY));
+    if (kept?.flags) ({ flags: flagInfo, experiments: experimentInfo, at: flagInfoAt } = kept.version === FLAG_INFO_VERSION ? kept : { ...kept, experiments: {}, at: 0 });
+  } catch {}
+  let flagInfoLoading = false;
+  async function loadFlagInfo() {
+    if (flagInfoLoading || Date.now() - flagInfoAt < FLAG_INFO_AGE) return;
+    flagInfoLoading = true;
+    try {
+      const response = await fetch(FLAG_INFO_URL, { cache: "no-cache" });
+      if (!response.ok) throw new Error(`${response.status}`);
+      const { flags, experiments } = await response.json();
+      const described = (entries) => {
+        const next = {};
+        for (const [name, { title, description, area, confidence, basis }] of entries) {
+          if (typeof title === "string" && typeof description === "string") next[name] = { title, description, area, confidence, basis };
+        }
+        return next;
+      };
+      flagInfo = described(Object.entries(flags ?? {}));
+      experimentInfo = described(Object.entries(experiments ?? {}));
+      for (const [name, info] of Object.entries(experimentInfo)) {
+        info.parts = Object.fromEntries(
+          Object.entries(experiments[name].parts ?? {}).map(([part, { type, default: fallback, title, description, options }]) => [part, { type, default: fallback, title, description, options }]),
+        );
+        // Figma's code no longer reads it
+        if (experiments[name].removed) info.removed = true;
+      }
+      flagInfoAt = Date.now();
+      try {
+        localStorage.setItem(FLAG_INFO_KEY, JSON.stringify({ version: FLAG_INFO_VERSION, flags: flagInfo, experiments: experimentInfo, at: flagInfoAt }));
+      } catch {}
+      // Built again with titles and areas, after an open menu closes, so
+      // the button it returns focus to is still there
+      flagNames = "";
+      updateFlags();
+      // An open file is asked for the experiments named there
+      if (flagsLoading) flagsLoadAgain = true;
+      else loadFlags();
+    } catch (error) {
+      console.warn("Couldn't read the flags' descriptions:", error);
+    }
+    flagInfoLoading = false;
+  }
+  // What an object has for a flag's name, which may also be the name of a
+  // property every object has, like `constructor`
+  const byName = (object, name) => (object && Object.hasOwn(object, name) ? object[name] : undefined);
+  // The experiments' rows, by name: one for each part of each experiment
+  // figma-flags lists or a file had, named after the experiment for the part
+  // `enabled` and `name.part` for others. Each is { experiment, part, type,
+  // about, info, flag }: `type` is "boolean", "string" or "number", or null
+  // for an experiment with nothing to set, `about` what figma-flags has for
+  // the part, and `flag` the flag that switches it
+  let experimentRows = new Map();
+  function readExperimentRows() {
+    experimentRows = new Map();
+    if (!catalog) return;
+    const { flags, experiments = [], sent = {}, linked = {}, switches = {} } = catalog;
+    const listed = Object.keys(experimentInfo).filter((name) => !experimentInfo[name].removed);
+    for (const experiment of new Set([...listed, ...Object.keys(sent)])) {
+      const info = byName(experimentInfo, experiment);
+      const values = byName(sent, experiment) ?? {};
+      const parts = new Map(Object.entries(info?.parts ?? {}));
+      // Others Figma sends too: the code may read them where figma-flags
+      // didn't see it, but only on and off mean anything without it
+      for (const [part, value] of Object.entries(values)) if (!parts.has(part) && (!info || typeof value === "boolean")) parts.set(part, null);
+      if (!parts.size) experimentRows.set(experiment, { experiment, type: null, info });
+      for (const [part, about] of parts) {
+        const type = about?.type ?? (Object.hasOwn(values, part) ? typeof values[part] : "boolean");
+        const own = about?.title ? { ...info, title: about.title, description: about.description } : info && part !== "enabled" ? { ...info, title: `${info.title} (${part})` } : info;
+        experimentRows.set(part === "enabled" ? experiment : `${experiment}.${part}`, { experiment, part, type, about, info: part === "enabled" ? info : own });
+      }
+    }
+    // From a list kept by an older Ligma
+    for (const name of experiments) if (!experimentRows.has(name)) experimentRows.set(name, { experiment: name, part: "enabled", type: "boolean" });
+    for (const [name, flag] of Object.entries(linked)) {
+      const row = experimentRows.get(name);
+      experimentRows.set(name, { experiment: name, ...row, type: "boolean", info: row?.info ?? byName(flagInfo, flag), flag });
+    }
+    if (!catalog.linked) for (const name of Object.values(switches).flat()) for (const [row, { experiment }] of experimentRows) if (experiment === name) experimentRows.delete(row);
+    // One with its flag's own name is in the flag's row
+    for (const name of experimentRows.keys()) if (Object.hasOwn(flags, name) && !experiments.includes(name)) experimentRows.delete(name);
+  }
+  // One changed here that's in neither list now is known by its name, or its
+  // experiment's in `name.part`
+  const isExperiment = (name) =>
+    experimentRows.has(name) || (!Object.hasOwn(catalog.flags, name) && !!catalog.experimentNames?.some((each) => name === each || name.replace(/\.[^.]*$/, "") === each));
+  const infoOf = (name) => (isExperiment(name) ? experimentRows.get(name)?.info : byName(flagInfo, name));
+  // Its area from figma-flags, else guessed from its name
+  const flagAreaOf = (name) => {
+    const area = byName(flagInfo, name)?.area;
+    return window.LIGMA_FLAG_AREAS.some(({ id }) => id === area) ? area : window.ligmaFlagArea(name);
+  };
+  let flagsRead = false;
+  let flagsLoading = false;
+  let flagsLoadAgain = false;
+  let flagView = "all";
+  let flagArea = "all";
+  let unavailableShown = false;
+  // Changed since files were last asked to reload. Open files say so too,
+  // when the list is read
+  let flagsWaiting = false;
+  // The last flag change's save, which files are asked to reload after
+  let flagSave = Promise.resolve();
+  let flagEdits = 0;
+  // A save that fails is reported under the page's description
+  const flagSaving = (flags, variants = variantChanges()) => {
+    flagEdits++;
+    flagsWaiting = true;
+    flagSave = save(undefined, { figmaFlags: flags, figmaVariants: variants }, $("figma-flags").querySelector(".label"));
+  };
+  // Each flag's row, and each area's group, with how many flags it has
+  const flagRows = new Map();
+  const flagGroups = new Map();
+  let flagNames = "";
+  const settableRows = () => [...flagRows.keys()].filter(hasSwitch).length;
+  const flagChanges = () => settings?.figmaFlags ?? {};
+  // The versions picked, for experiments' parts that aren't on or off
+  const variantChanges = () => settings?.figmaVariants ?? {};
+  const isVariant = (name) => ["string", "number"].includes(experimentRows.get(name)?.type) || Object.hasOwn(variantChanges(), name);
+  const hasSwitch = (name) => experimentRows.get(name)?.type !== null;
+  // The flag a row sets: an experiment's that goes with one, or its own
+  const flagSetBy = (name) => experimentRows.get(name)?.flag ?? name;
+  // Figma's own value, or null for a flag it no longer sends. For an
+  // experiment it sent no value for, what its code takes then
+  const figmaValue = (name) => {
+    const { experiment, part, about } = experimentRows.get(name) ?? {};
+    return byName(catalog?.flags, flagSetBy(name)) ?? byName(byName(catalog?.sent, experiment), part) ?? about?.default ?? null;
+  };
+  // One that follows a flag can have a change of its own in settings, from an
+  // import, which the page takes over the flag's
+  const flagChange = (name) => {
+    const changes = isVariant(name) ? variantChanges() : flagChanges();
+    return byName(changes, name) ?? byName(changes, flagSetBy(name)) ?? null;
+  };
+  const flagValue = (name) => flagChange(name) ?? figmaValue(name);
+  // A version is on if it isn't the one that changes nothing
+  const flagOn = (name) => {
+    const value = flagValue(name);
+    return isVariant(name) ? value !== null && value !== (experimentRows.get(name)?.about?.default ?? "control") : value === true;
+  };
+  const valueText = (name, value) => {
+    if (typeof value === "boolean") return value ? "On" : "Off";
+    return experimentRows.get(name)?.about?.options?.find((option) => option.value === value)?.title ?? `${value}`;
+  };
+  // A row's text for `change`, or null for Default
+  const choiceText = (name, change) => {
+    if (change !== null) return valueText(name, change);
+    const figma = figmaValue(name);
+    return figma === null ? "Default" : `Default (${valueText(name, figma)})`;
+  };
+
+  // What `data-tip` says, in a tooltip like Figma's: a moment after the
+  // pointer comes over it, or at once if another was just up
+  const tooltip = node("div", { className: "tooltip", role: "tooltip", hidden: true });
+  document.body.append(tooltip);
+  let tipOn = null;
+  let tipTimer = 0;
+  let tipGoneAt = 0;
+  function showTip() {
+    if (!tipOn?.isConnected) return;
+    tooltip.textContent = tipOn.dataset.tip;
+    tooltip.hidden = false;
+    const box = tipOn.getBoundingClientRect();
+    const { offsetWidth: width, offsetHeight: height } = tooltip;
+    const middle = box.left + box.width / 2;
+    const left = Math.min(Math.max(8, middle - width / 2), innerWidth - width - 8);
+    const above = box.bottom + 8 + height > innerHeight - 8;
+    tooltip.classList.toggle("above", above);
+    tooltip.style.left = `${left}px`;
+    tooltip.style.top = `${above ? box.top - 8 - height : box.bottom + 8}px`;
+    tooltip.style.setProperty("--arrow", `${Math.min(Math.max(12, middle - left), width - 12)}px`);
+  }
+  function hideTip() {
+    clearTimeout(tipTimer);
+    tipOn = null;
+    if (tooltip.hidden) return;
+    tooltip.hidden = true;
+    tipGoneAt = performance.now();
+  }
+  document.addEventListener("pointerover", (e) => {
+    const target = e.target.closest?.("[data-tip]") ?? null;
+    if (target === tipOn) return;
+    hideTip();
+    if (!target) return;
+    tipOn = target;
+    tipTimer = setTimeout(showTip, performance.now() - tipGoneAt < 300 ? 0 : 300);
+  });
+  document.documentElement.addEventListener("pointerleave", hideTip);
+  addEventListener("pointerdown", hideTip, true);
+  addEventListener("keydown", hideTip, true);
+  addEventListener("scroll", hideTip, true);
+  addEventListener("blur", hideTip);
+
+  // One menu at a time, for the area and each flag's value, drawn like
+  // the other dropdowns (`picker`), with the current option over its button.
+  // `options` are [value, text, note]
+  let menu = null;
+  let flagsToShow = false;
+  let flagsToFilter = false;
+  // Shows what's been read, once no menu is open over the rows and none is
+  // pressed, as a click needs its row in place. Only presses on the list
+  // count: one that drags the window has no end
+  let pressing = false;
+  addEventListener("pointerdown", (e) => (pressing = flagList.contains(e.target)), true);
+  for (const type of ["pointerup", "pointercancel"]) {
+    addEventListener(type, () => {
+      pressing = false;
+      if (flagsToShow) setTimeout(updateFlags);
+    }, true);
+  }
+  // A value typed for an experiment, not set yet
+  const typing = () => document.activeElement?.matches(".flag-any") && document.activeElement.value !== document.activeElement.dataset.was;
+  function updateFlags(filter = false) {
+    flagsToFilter ||= filter;
+    flagsToShow = !!menu || pressing || typing();
+    if (flagsToShow) return;
+    showFlags();
+    if (flagsToFilter) filterFlags();
+    flagsToFilter = false;
+  }
+  const MENU_CHECK = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m4.5 8.5 2.5 2.5 4.5-5.5" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  function closeMenu(focus = true) {
+    if (!menu) return;
+    const { el, button } = menu;
+    menu = null;
+    el.remove();
+    button.setAttribute("aria-expanded", "false");
+    removeEventListener("pointerdown", menuOutside, true);
+    removeEventListener("scroll", menuQuiet, true);
+    removeEventListener("resize", menuQuiet);
+    if (flagsToShow) updateFlags();
+    // The list may have been built again, with a new button for the flag
+    const { name } = button.dataset;
+    const target = button.isConnected || !name ? button : document.querySelector(`button[data-name="${CSS.escape(name)}"]`);
+    if (focus) target?.focus();
+  }
+  const menuQuiet = () => closeMenu(false);
+  const menuOutside = (e) => menu && !menu.el.contains(e.target) && !menu.button.contains(e.target) && closeMenu(false);
+  function openMenu(button, label, options, value, choose) {
+    closeMenu(false);
+    const el = node("div", { className: "menu", tabIndex: -1 });
+    el.setAttribute("role", "listbox");
+    el.setAttribute("aria-label", label);
+    for (const [i, [key, text, note]] of options.entries()) {
+      const option = node("div", { id: `flag-menu-${i}` }, MENU_CHECK);
+      option.setAttribute("role", "option");
+      option.setAttribute("aria-selected", key === value);
+      option.append(node("span", { textContent: text }));
+      if (note != null) option.append(node("span", { className: "note", textContent: note }));
+      el.append(option);
+    }
+    document.body.append(el);
+    menu = { el, button };
+    button.setAttribute("aria-expanded", "true");
+    const items = [...el.children];
+    let active = Math.max(0, options.findIndex(([key]) => key === value));
+    const highlight = (i) => {
+      active = i;
+      items.forEach((item, j) => item.classList.toggle("on", j === i));
+      el.setAttribute("aria-activedescendant", items[i].id);
+    };
+    const pick = (i) => {
+      const changed = options[i][0] !== value;
+      closeMenu();
+      if (changed) choose(options[i][0]);
+    };
+    const box = button.getBoundingClientRect();
+    el.style.minWidth = `${box.width + 44}px`;
+    el.style.left = `${Math.min(Math.max(8, box.left - 28), innerWidth - el.offsetWidth - 8)}px`;
+    el.style.top = `${Math.min(Math.max(8, box.top - 8 - active * 24 + (box.height - 24) / 2), innerHeight - el.offsetHeight - 8)}px`;
+    highlight(active);
+    el.addEventListener("pointermove", (e) => {
+      const item = e.target.closest('[role="option"]');
+      if (item) highlight(items.indexOf(item));
+    });
+    el.addEventListener("click", (e) => {
+      const item = e.target.closest('[role="option"]');
+      if (item) pick(items.indexOf(item));
+    });
+    el.addEventListener("keydown", (e) => {
+      // Keys the menu takes go no further: Esc would close the window too
+      if (e.key !== "Tab") e.stopPropagation();
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        highlight((active + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length);
+      } else if (e.key === "Home" || e.key === "End") {
+        e.preventDefault();
+        highlight(e.key === "Home" ? 0 : items.length - 1);
+      } else if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        pick(active);
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        closeMenu();
+      } else if (e.key === "Tab") closeMenu();
+    });
+    addEventListener("pointerdown", menuOutside, true);
+    addEventListener("scroll", menuQuiet, true);
+    addEventListener("resize", menuQuiet);
+    el.focus();
+  }
+
+  const CHEVRON = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m5.5 7 2.5 2.5L10.5 7" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  const rowTemplate = node("div", { className: "flag" }, `<span class="flag-name"></span><button type="button" class="picker flag-value" aria-haspopup="listbox" aria-expanded="false"><span class="picker-label"></span>${CHEVRON}</button>`);
+  const MORE = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.5 4.5 10 8l-3.5 3.5"/></svg>';
+  const QUESTION = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.5"/><path d="M6.5 6.6a1.5 1.5 0 1 1 2.3 1.27c-.5.32-.8.63-.8 1.13"/><path d="M8 10.9v.01" stroke-width="1.3"/></svg>';
+  // Why a description isn't certain, from what figma-flags wrote it from: `basis` "name" is a flag that isn't in Figma's web app,
+  // "engine" one only its canvas engine reads
+  function flagUncertainty({ basis, confidence }) {
+    if (basis === "name") return "Guessed from its name. Only Figma's servers or other apps read it, so its code shows nothing.";
+    if (confidence === "low" && basis === "engine") return "Guessed from its name. Only Figma's canvas engine reads it, so its code shows nothing.";
+    if (confidence === "low") return "Guessed from its name. Figma's code reads it but doesn't show what it does.";
+    if (confidence === "medium") return "Likely right. Figma's code points to this but doesn't fully show it.";
+    return null;
+  }
+
+  // What sets an experiment's part, if not a menu
+  function otherControl(name) {
+    const row = experimentRows.get(name);
+    if (!hasSwitch(name)) {
+      const none = node("span", { className: "flag-none", tabIndex: -1, textContent: "Nothing to set" });
+      none.dataset.tip = row.info ? "Figma's code only counts who's in it, so nothing changes with it" : "Figma hasn't given it anything to set yet";
+      return none;
+    }
+    const number = (row?.type ?? typeof flagChange(name)) === "number";
+    if (isVariant(name) && !row?.about?.options?.length) return node("input", { className: "flag-any", type: "text", inputMode: number ? "decimal" : "text", autocomplete: "off", spellcheck: false, maxLength: 128 });
+    return null;
+  }
+
+  function flagRow(name, area) {
+    const row = rowTemplate.cloneNode(true);
+    const label = row.firstChild;
+    const other = otherControl(name);
+    if (other) row.lastChild.replaceWith(other);
+    const button = row.lastChild;
+    const flag = experimentRows.get(name)?.flag;
+    const info = infoOf(name);
+    label.textContent = name;
+    label.title = name;
+    const switches = byName(catalog.switches, name);
+    const text = node("div", { className: "flag-text" });
+    if (info) {
+      row.classList.add("described");
+      const title = node("span", { className: "flag-title", textContent: info.title });
+      const why = flagUncertainty(info);
+      if (why) {
+        const icon = node("span", { className: "flag-why", role: "img", ariaLabel: why }, QUESTION);
+        icon.dataset.tip = why;
+        title.append(icon);
+      }
+      text.append(title, node("span", { className: "flag-description", textContent: info.description }));
+    }
+    if (switches) {
+      row.classList.add("paired");
+      const names = switches.map((each) => (each === name ? "the experiment of the same name" : each));
+      const line = node("span", { className: "flag-experiments" });
+      line.append(node("span", { textContent: `Also switches ${names.join(" and ")}` }));
+      line.firstChild.dataset.tip = "An A/B test Figma runs for the same feature. On and Off set it too, and Default leaves it as Figma has it.";
+      text.append(label, line);
+    } else if (flag) {
+      row.classList.add("paired");
+      const line = node("span", { className: "flag-experiments" });
+      line.append(node("span", { textContent: `Follows ${flag}` }));
+      line.firstChild.dataset.tip = "The flag for the same feature. Changing either one changes both.";
+      text.append(label, line);
+    } else if (info) text.append(label);
+    if (text.firstChild) row.prepend(text);
+    button.dataset.name = name;
+    const folded = fold([name, info?.title, info?.description, area === EXPERIMENTS && "experiment", flag, ...(switches ?? [])].filter(Boolean).join(" "));
+    flagRows.set(name, { row, button, text: button.querySelector(".picker-label"), area, folded, label: info?.title ?? name });
+    return row;
+  }
+
+  // Sets a row's flag or version to `change`, or null for Default
+  function setFlag(name, change) {
+    const key = flagSetBy(name);
+    const next = { ...(isVariant(name) ? variantChanges() : flagChanges()) };
+    if (change === null) delete next[key];
+    else next[key] = change;
+    for (const [row, { flag }] of experimentRows) if (flag === key && row !== key) delete next[row];
+    if (isVariant(name)) flagSaving(flagChanges(), next);
+    else flagSaving(next);
+  }
+
+  // While Figma's flags are read for the first time
+  const skeleton = () => Array.from({ length: 10 }, (_, i) => node("div", { className: "flag-skeleton" }, `<i style="width: ${[46, 62, 38, 54, 70, 42, 58, 34, 66, 50][i]}%"></i>`));
+
+  const flagEmpty = (title, hint) => {
+    const empty = node("div", { className: "flag-empty" });
+    empty.append(node("div", { className: "title", textContent: title }), node("div", { className: "hint", textContent: hint }));
+    return empty;
+  };
+
+  const when = (ms) => {
+    const date = new Date(ms);
+    const time = date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    if (date.toDateString() === new Date().toDateString()) return `today at ${time}`;
+    return `${date.toLocaleDateString([], { month: "short", day: "numeric" })} at ${time}`;
+  };
+
+  // The list, in areas, built again only when the flags in it change
+  function buildFlags(names) {
+    flagRows.clear();
+    flagGroups.clear();
+    const byArea = new Map(FLAG_AREAS.map(({ id }) => [id, []]));
+    for (const name of names) byArea.get(isExperiment(name) ? EXPERIMENTS : flagAreaOf(name)).push(name);
+    // By title, as they read, and flags without one by name after them
+    const order = (name) => infoOf(name)?.title ?? `\uffff${name}`;
+    // Experiments with nothing to set go last, behind a button
+    for (const inArea of byArea.values()) inArea.sort((a, b) => hasSwitch(b) - hasSwitch(a) || order(a).localeCompare(order(b)));
+    const list = document.createDocumentFragment();
+    for (const [id, inArea] of byArea) {
+      if (!inArea.length) continue;
+      const group = node("div", { className: "flag-area" });
+      group.setAttribute("role", "group");
+      group.setAttribute("aria-labelledby", `flag-group-${id}`);
+      const n = node("span", { className: "n" });
+      const head = node("div", { className: "flag-group", id: `flag-group-${id}`, textContent: AREA_NAMES[id] });
+      head.append(n);
+      group.append(head);
+      if (id === EXPERIMENTS) group.append(node("div", { className: "hint", textContent: "Figma's A/B tests, including those it isn't running for you" }));
+      const size = inArea.filter(hasSwitch).length;
+      group.append(...inArea.map((name) => flagRow(name, id)));
+      const more = size < inArea.length ? node("button", { type: "button", className: "kb-more flag-more" }, `${MORE}<span></span>`) : null;
+      if (more) flagRows.get(inArea[size]).row.before(more);
+      flagGroups.set(id, { group, n, size, all: inArea.length, more });
+      list.append(group);
+    }
+    // A flag's button keeps focus in the new list
+    const focused = flagList.contains(document.activeElement) ? document.activeElement.dataset.name : null;
+    const onMore = document.activeElement?.matches(".flag-more");
+    hideTip();
+    flagList.replaceChildren(list);
+    if (focused) flagRows.get(focused)?.button.focus({ preventScroll: true });
+    else if (onMore) flagList.querySelector(".flag-more")?.focus({ preventScroll: true });
+    if (flagArea !== "all" && !flagGroups.has(flagArea)) flagArea = "all";
+  }
+
+  // Changed from Default. An experiment that follows a flag is counted and
+  // shown as the flag, unless only experiments are listed
+  const isChanged = (name) => flagChange(name) !== null && (flagArea === EXPERIMENTS || !experimentRows.get(name)?.flag || Object.hasOwn(flagChanges(), name));
+
+  function showFlags() {
+    if (!settings) return;
+    readExperimentRows();
+    const changes = { ...flagChanges(), ...variantChanges() };
+    if (!catalog) {
+      flagRows.clear();
+      flagGroups.clear();
+      flagNames = "";
+      flagList.replaceChildren(...(flagsRead ? [flagEmpty("Open a file to see Figma's flags", "Ligma reads them from Figma as a file loads, and keeps them for next time")] : skeleton()));
+    } else {
+      // Flags changed here that Figma has stopped sending stay listed, to set back
+      const names = [...new Set([...Object.keys(catalog.flags), ...experimentRows.keys(), ...Object.keys(changes)])].sort();
+      // Experiments, found as files load more code, have their own group,
+      // and flags' rows name those they switch
+      const key = JSON.stringify([names, names.filter(isExperiment), catalog.switches, [...experimentRows.values()].map(({ type, flag }) => [type, flag])]);
+      if (key !== flagNames) {
+        flagNames = key;
+        // The first row in view stays where it is, once scrolled to the list
+        const main = document.querySelector("main");
+        const under = document.querySelector(".flag-bar").getBoundingClientRect().bottom;
+        const topOf = ({ row }) => row.getBoundingClientRect().top;
+        const scrolled = flagList.getBoundingClientRect().top < under;
+        const [first, was] = (scrolled && [...flagRows].find(([, flag]) => !flag.row.hidden && topOf(flag) >= under)) || [];
+        const before = was && topOf(was);
+        buildFlags(names);
+        filterFlags();
+        const now = flagRows.get(first);
+        if (now && !now.row.hidden) main.scrollTop += topOf(now) - before;
+      }
+    }
+    let total = 0;
+    let on = 0;
+    let off = 0;
+    let changed = 0;
+    const changedAnywhere = Object.keys(flagChanges()).length + Object.keys(variantChanges()).length;
+    for (const [name, { row, button, text, area, label: title }] of flagRows) {
+      const change = flagChange(name);
+      if (hasSwitch(name)) {
+        const label = choiceText(name, change);
+        button.setAttribute("aria-label", `${title}: ${label}`);
+        if (text) {
+          text.textContent = label;
+          button.title = isVariant(name) ? label : "";
+        } else if (button !== document.activeElement || !typing()) {
+          button.placeholder = choiceText(name, null);
+          button.value = button.dataset.was = change ?? "";
+        }
+      }
+      row.classList.toggle("changed", change !== null);
+      if (flagArea !== "all" && area !== flagArea) continue;
+      if (hasSwitch(name)) {
+        total++;
+        if (flagOn(name)) on++;
+        else off++;
+      }
+      changed += isChanged(name);
+    }
+    const counts = { all: total, on, off, changed };
+    for (const button of document.querySelectorAll(".segmented button")) {
+      button.querySelector(".n").textContent = catalog ? count.format(counts[button.dataset.view]) : "";
+      button.disabled = !catalog;
+    }
+    areaButton.disabled = !catalog;
+    areaButton.querySelector(".picker-label").textContent = flagArea === "all" ? "All areas" : AREA_NAMES[flagArea];
+    flagFilter.disabled = !catalog;
+    flagFilter.placeholder = catalog ? `Filter ${count.format(settableRows())} flags` : "Filter flags";
+    $("flags-reset").hidden = changedAnywhere === 0;
+    $("flags-export").disabled = !catalog && changedAnywhere === 0;
+    $("flags-reset").textContent = `Reset All (${count.format(changedAnywhere)})`;
+    $("flag-source").textContent = !catalog
+      ? ""
+      : catalog.signedIn
+        ? `Your flags, read ${when(catalog.readAt)}`
+        : `Everyone's flags, read while signed out. Sign in and open a file to see yours.`;
+    $("flag-apply").hidden = !flagsWaiting;
+    $("flag-apply-text").textContent = "Open files take your changes when they reload";
+  }
+
+  // The area, view and filter, over every row. Changing a flag leaves it
+  // where it is until one of them changes, so it doesn't vanish from On or Off
+  function filterFlags() {
+    const terms = fold(flagFilter.value).split(/\s+/).filter(Boolean);
+    $("flag-filter-clear").hidden = !flagFilter.value;
+    if (!catalog) return;
+    const shownIn = new Map();
+    for (const [name, { row, area, folded }] of flagRows) {
+      const inView =
+        flagView === "all" ||
+        (flagView === "on" && flagOn(name)) ||
+        (flagView === "off" && hasSwitch(name) && !flagOn(name)) ||
+        (flagView === "changed" && isChanged(name));
+      // The filter finds those with nothing to set too
+      const closed = !hasSwitch(name) && flagView === "all" && !terms.length && !unavailableShown;
+      row.hidden = (flagArea !== "all" && area !== flagArea) || !inView || closed || !terms.every((term) => folded.includes(term));
+      if (!row.hidden && (hasSwitch(name) || flagView !== "all" || terms.length)) shownIn.set(area, (shownIn.get(area) ?? 0) + 1);
+    }
+    let shown = 0;
+    for (const [id, { group, n, size, all, more }] of flagGroups) {
+      const visible = shownIn.get(id) ?? 0;
+      const of = terms.length ? all : size;
+      const canOpen = more && flagView === "all" && !terms.length;
+      group.hidden = visible === 0 && !(canOpen && (flagArea === "all" || flagArea === id));
+      n.textContent = visible === of ? count.format(of) : `${count.format(visible)} of ${count.format(of)}`;
+      if (more) {
+        more.hidden = !canOpen;
+        more.setAttribute("aria-expanded", unavailableShown);
+        more.lastChild.textContent = `${unavailableShown ? "Hide" : "Show"} unavailable (${count.format(all - size)})`;
+      }
+      if (!group.hidden) shown++;
+    }
+    flagList.querySelector(".flag-empty")?.remove();
+    if (shown) return;
+    const typed = flagFilter.value.trim();
+    const where = flagArea === "all" ? "" : ` in ${AREA_NAMES[flagArea]}`;
+    flagList.append(
+      typed
+        ? flagEmpty(`No flags${where} match “${typed}”`, flagArea === "all" && flagView === "all" ? "Flags are found by their title, description or name, like ai_assistant_nux" : "Try All areas, or another word")
+        : flagView === "changed"
+          ? flagEmpty(`No flags changed${where}`, "Set a flag to On or Off and it shows here")
+          : flagEmpty(`No flags ${flagView}${where}`, "Try All, or another area"),
+    );
+  }
+
+  // Back to the top of the list, if it's scrolled under the bar
+  const toListTop = () => {
+    const main = document.querySelector("main");
+    const under = flagList.getBoundingClientRect().top - main.getBoundingClientRect().top - document.querySelector(".flag-bar").offsetHeight;
+    if (under < 0) main.scrollTop += under;
+  };
+  // Areas' names stick right under the bar, however tall it is
+  new ResizeObserver(([entry]) => {
+    $("flags-panel").style.setProperty("--flag-bar-height", `${entry.target.offsetHeight}px`);
+  }).observe(document.querySelector(".flag-bar"));
+
+  async function loadFlags() {
+    loadFlagInfo();
+    if (flagsLoading) return;
+    flagsLoading = true;
+    let valuesChanged = false;
+    try {
+      const edits = flagEdits;
+      // So open files have a change made just before when they're asked
+      await flagSave;
+      const read = await invoke("get_figma_flags", { names: Object.keys(experimentInfo) });
+      if (read) {
+        const { waiting, ...next } = read;
+        valuesChanged = !!catalog && JSON.stringify([catalog.flags, catalog.sent]) !== JSON.stringify([next.flags, next.sent]);
+        catalog = next;
+        if (edits === flagEdits) flagsWaiting = waiting;
+      }
+    } catch (error) {
+      console.warn("Couldn't read Figma's flags:", error);
+    }
+    flagsLoading = false;
+    flagsRead = true;
+    // Rows go to the view their new values belong in
+    updateFlags(valuesChanged);
+    if (!flagsLoadAgain) return;
+    flagsLoadAgain = false;
+    loadFlags();
+  }
+
+  flagList.addEventListener("click", (e) => {
+    if (e.target.closest(".flag-more")) {
+      unavailableShown = !unavailableShown;
+      return filterFlags();
+    }
+    const button = e.target.closest(".flag-value");
+    if (!button) return;
+    if (menu?.button === button) return closeMenu();
+    const name = button.dataset.name;
+    const change = flagChange(name);
+    const known = experimentRows.get(name)?.about?.options?.map(({ value }) => value) ?? [];
+    const values = isVariant(name) ? [...new Set([...known, figmaValue(name), change])].filter((value) => value !== null) : [true, false];
+    const options = [null, ...values].map((value) => [value, choiceText(name, value), isVariant(name) && value !== null ? value : null]);
+    openMenu(button, name, options, change, (choice) => setFlag(name, choice));
+  });
+  // A number or text typed for an experiment: Enter or leaving the field
+  // sets it, empty for Default, and Esc puts back what it was
+  flagList.addEventListener("change", (e) => {
+    const input = e.target.closest(".flag-any");
+    if (!input) return;
+    const { name } = input.dataset;
+    const typed = input.value.trim();
+    const value = input.inputMode === "decimal" ? Number(typed) : typed;
+    if (typed && !Number.isNaN(value) && value !== Infinity && value !== -Infinity) input.value = `${value}`;
+    else input.value = typed ? input.dataset.was : "";
+    if (input.value === input.dataset.was) return;
+    input.dataset.was = input.value;
+    setFlag(name, input.value === "" ? null : value);
+  });
+  flagList.addEventListener("keydown", (e) => {
+    if (!e.target.matches(".flag-any")) return;
+    if (e.key === "Enter") e.target.blur();
+    else if (e.key === "Escape" && typing()) {
+      e.preventDefault();
+      e.stopPropagation();
+      e.target.value = e.target.dataset.was;
+    }
+  });
+  flagList.addEventListener("focusout", () => setTimeout(() => flagsToShow && updateFlags()));
+  flagList.addEventListener("keydown", (e) => {
+    if ((e.key === "ArrowDown" || e.key === "ArrowUp") && e.target.matches(".flag-value") && !menu) {
+      e.preventDefault();
+      e.target.click();
+    }
+  });
+  const openAreas = () => {
+    const sizes = [...flagGroups].map(([id, { size }]) => [id, AREA_NAMES[id], count.format(size)]);
+    openMenu(areaButton, "Area", [["all", "All areas", count.format(settableRows())], ...sizes], flagArea, (id) => {
+      flagArea = id;
+      showFlags();
+      filterFlags();
+      toListTop();
+    });
+  };
+  areaButton.addEventListener("click", () => (menu?.button === areaButton ? closeMenu() : openAreas()));
+  areaButton.addEventListener("keydown", (e) => {
+    if ((e.key === "ArrowDown" || e.key === "ArrowUp") && !menu) {
+      e.preventDefault();
+      openAreas();
+    }
+  });
+  flagFilter.addEventListener("input", () => {
+    filterFlags();
+    toListTop();
+  });
+  flagFilter.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && flagFilter.value) {
+      // Clears the filter rather than closing the window
+      e.preventDefault();
+      e.stopPropagation();
+      flagFilter.value = "";
+      filterFlags();
+    } else if (e.key === "Enter" || e.key === "ArrowDown") {
+      const first = [...flagRows.values()].find(({ row }) => !row.hidden);
+      if (!first) return;
+      e.preventDefault();
+      first.button.focus();
+    }
+  });
+  $("flag-filter-clear").addEventListener("click", () => {
+    flagFilter.value = "";
+    filterFlags();
+    flagFilter.focus();
+  });
+  for (const button of document.querySelectorAll(".segmented button")) {
+    button.addEventListener("click", () => {
+      flagView = button.dataset.view;
+      for (const other of document.querySelectorAll(".segmented button")) other.setAttribute("aria-pressed", other === button);
+      filterFlags();
+      toListTop();
+    });
+  }
+  $("flags-reset").addEventListener("click", () => {
+    flagSaving({}, {});
+    filterFlags();
+  });
+  // A file of the flags changed here, or of every flag's value, to keep or
+  // share, and back
+  const flagsError = (text) => {
+    $("flags-error").hidden = !text;
+    $("flags-error").textContent = text ?? "";
+  };
+  const exportFlags = async (flags, variants, file) => {
+    flagsError(null);
+    try {
+      await invoke("export_figma_flags", { flags, variants, file });
+    } catch (error) {
+      flagsError(String(error));
+    }
+  };
+  $("flags-export").addEventListener("click", (e) => {
+    const changed = Object.keys(flagChanges()).length + Object.keys(variantChanges()).length;
+    // Rows with a value of their own, of flags or of versions
+    const every = (variants) =>
+      Object.fromEntries([...flagRows.keys()].filter((name) => hasSwitch(name) && flagSetBy(name) === name && isVariant(name) === variants && (!variants || flagValue(name) !== null)).map((name) => [name, variants ? flagValue(name) : flagOn(name)]));
+    const options = [...(changed ? [["changed", "Changed flags", count.format(changed)]] : []), ...(catalog ? [["all", "All flags", count.format(settableRows())]] : [])];
+    openMenu(e.currentTarget, "Export", options, null, (which) =>
+      which === "all" ? exportFlags(every(false), every(true), "figma-flags-all.json") : exportFlags(flagChanges(), variantChanges(), "figma-flags.json"));
+  });
+  // Each flag in the file takes its value there, changed only where that
+  // isn't Figma's own value for this account, so a file of every flag
+  // doesn't change them all
+  $("flags-import").addEventListener("click", async () => {
+    flagsError(null);
+    try {
+      const imported = await invoke("import_figma_flags");
+      if (!imported) return;
+      const named = [...Object.keys(imported.flags), ...Object.keys(imported.variants)];
+      if (!named.length) return;
+      // With Figma's values for the experiments in the file, which may not
+      // be listed yet
+      const read = await invoke("get_figma_flags", { names: [...Object.keys(experimentInfo), ...named] });
+      if (read) catalog = read;
+      if (catalog) readExperimentRows();
+      // An experiment that hasn't started here is off already
+      const unset = new Set(read?.unset);
+      const next = { ...flagChanges() };
+      for (const [name, on] of Object.entries(imported.flags)) {
+        // An experiment that follows a flag sets the flag, unless the file has it
+        const key = flagSetBy(name);
+        if (key !== name) delete next[name];
+        if (key !== name && Object.hasOwn(imported.flags, key)) continue;
+        const figma = figmaValue(name);
+        if (figma === on || (figma === null && !on && unset.has(name))) delete next[key];
+        else next[key] = on;
+      }
+      const variants = { ...variantChanges() };
+      for (const [name, value] of Object.entries(imported.variants)) {
+        if (figmaValue(name) === value) delete variants[name];
+        else variants[name] = value;
+      }
+      flagSaving(next, variants);
+      filterFlags();
+    } catch (error) {
+      flagsError(String(error));
+    }
+  });
+  $("flags-reload").addEventListener("click", async () => {
+    flagsWaiting = false;
+    $("flag-apply").hidden = true;
+    await flagSave;
+    invoke("reload_figma_flags");
+  });
+  // A file opened meanwhile may have newer flags
+  addEventListener("focus", () => current === flagsTab && loadFlags());
+
   invoke("get_theme").then(window.applyTheme);
   invoke("get_settings").then((loaded) => {
     settings = applied = loaded;
@@ -3272,5 +4515,6 @@
     show();
   };
 </script>
+<script src="keyboard.js"></script>
 </body>
 </html>

@@ -2,7 +2,7 @@
 
 Every release needs a section here, headed `## <version> - <date>`, before it's tagged. The release workflow puts that section in the GitHub release notes and fails without it.
 
-## 0.50.0 - 2026-12-20
+## 0.50.6 - 2026-12-21
 
 - Tools and modes, in Settings > Editor > Toolbar, shows Figma's toolbar as your files have it. Drag a tool to move it, or a mode to move it within the switch, and hover one and click its eye to hide it. Hidden ones stay in Settings, greyed, to bring back, and the toolbar closes up around them in Figma. It takes the place of the checkboxes for the modes to switch between.
 - Open a group to hide its tools one by one, so it can lose its first tool and keep the rest. A group left with one tool loses its arrow, except Pencil while Lasso fill is on, which shows in the group after Pencil.
@@ -14,6 +14,48 @@ Every release needs a section here, headed `## <version> - <date>`, before it's 
 - On accounts where Figma moved Actions' search into the toolbar, Ligma's Effects button shows again, development plugins show and turn up in searches, and the toolbar comes back to the bottom while Actions is open.
 - Arranging the toolbar works again with Figma's latest toolbar, which put Move in a place of its own that stays first.
 - The settings window is wider, and What's New's demos with it.
+
+## 0.50.5 - 2026-12-21
+
+- Settings > Figma Flags lists every experiment (A/B test) figma-flags knows, including those Figma isn't running for your account. You can set these too.
+- An experiment that picks between versions has a menu of them, and one that takes any number or text has a field. Reset All, Export and Import cover them as well.
+- An experiment that goes with a flag has its own row, which names the flag. Changing either one changes both.
+- Experiments with nothing to set are at the end of the group, behind Show unavailable.
+
+## 0.50.4 - 2026-12-21
+
+- Settings > Figma Flags lists Figma's experiments (A/B tests) with no flag of their own in a group above the flags, with titles and descriptions from figma-flags.
+- A flag that switches an experiment too names it in its row, and filtering by the experiment's name finds the flag.
+- A question mark beside a title replaces the Guess and Likely tags. Hover it to see why the description isn't certain.
+- A flag named like one of JavaScript's built-in properties can't leave the list empty or stop your changes from applying.
+
+## 0.50.3 - 2026-12-21
+
+- Settings > Figma Flags overrides Figma's experiments (A/B tests) too. An account in an experiment got its feature whatever the flag said, so turning off `one_agent_ergonomics` and `uxp_ai_agent_in_quick_actions` left Figma's agent toolbar in place. Now it goes, and flags already turned off take effect once files reload.
+- Default shows what your account really gets, counting an experiment it's in.
+- Experiments with no flag of their own are listed too, tagged Experiment, by their names in Figma's code.
+
+## 0.50.2 - 2026-12-21
+
+- Settings > Figma Flags can export the flags you changed, or every flag's value, as a JSON file, and import one back. Import also takes a Ligma `settings.json`.
+- An imported flag is only marked changed where its value differs from Figma's own for your account, so importing every flag doesn't change them all.
+
+## 0.50.1 - 2026-12-21
+
+- What's New shows the main features of 0.50.0 as demos: changing a shortcut, keys another action already has, and switching a Figma flag.
+- Settings > Figma Flags is shorter, and says up front that flags are experimental: many won't change anything you can see, and some can break features or stop files from opening.
+- A flag whose description isn't certain is tagged Guess or Likely beside its title. Hover the tag to see why.
+
+## 0.50.0 - 2026-12-21
+
+- Settings > Keyboard changes the shortcut of any Figma action, and of Ligma's own: new, close and switch tabs, show Home or a tab by its place, reload, pin, copy a tab's link, open it in the browser or a window of its own, close other tabs, and open settings. Click a shortcut to change it, its × to remove it, or + to add one, then press the keys. An action can have several.
+- Each action says where it is in Figma's menus and the other words Figma's Actions search finds it by, which the filter searches too. Filter with the keyboard button by pressing a shortcut to see what it runs, or show only what's changed.
+- Keys another action has ask first: Keep Both runs every action on them, and Replace takes them off the other. A change applies at once, in open files too and in every editor that has the action, and Figma's menus and tooltips show it.
+- Settings > Figma Flags switches Figma's feature flags, which turn its features and experiments on and off for each account. As on Chrome's flags page, each flag is Default, Figma's value for your account, or On or Off in its place, and On and Off hold even if Figma changes its value later. Reset All sets every flag back to Default.
+- Each flag shows a title and what it does, from figma-flags (github.com/trelakor/figma-flags), which reads every flag Figma sends every few hours and writes them from Figma's own code. Descriptions that aren't certain say so, and why. Flags are grouped by area, and the filter finds them by any word of their title, description or name.
+- Files take changed flags when they load, and Reload Files reloads the open ones. Flags are Figma's internal switches, so most do nothing visible, some only work for Figma staff, and some can stop files from opening.
+- A file no longer stays stuck on Figma's loading screen when one of Figma's scripts or stylesheets fails to download. Ligma downloads it again, and if that keeps failing, or the loading screen sits for 3 minutes, reloads the tab, at most twice in 10 minutes.
+- A tab's menu no longer stays on screen when its window loses focus, minimizes or moves, or when menus are opened quickly one after another.
 
 ## 0.49.0 - 2026-12-20
 
