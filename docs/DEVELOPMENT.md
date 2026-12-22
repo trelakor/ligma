@@ -137,6 +137,7 @@ python scripts/feel/t_pins.py native    # the same with a real comment pin, whic
 python scripts/feel/t_3d.py native      # layers turned in 3D and frames with a perspective, saved as images
 python scripts/feel/t_overlays.py native # everything Figma draws over the canvas, saved as an image of each state
 python scripts/feel/t_worker.py native  # Figma keeps its canvas worker, and never shows "An error occurred"
+python scripts/feel/t_layers.py         # what Figma's page costs Chrome each frame of a pan, on the page as it is
 scripts/feel/restart.ps1 -NoBuild -Figma
 python scripts/feel/ready.py
 python scripts/feel/t_suite.py figma    # the same with Figma's renderer, to compare
