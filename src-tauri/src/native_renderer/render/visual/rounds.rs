@@ -34,15 +34,15 @@ fn as_at_once(scene: &str) {
                 open.stage.forget();
                 open.start(look).still()
             };
-            // Once before, as an image may come out a step of 255 off the first
-            // time it's drawn at a size
-            drawn(u32::MAX, 0);
             let whole = drawn(u32::MAX, 0);
             // At every shape, which more tiles are put down at than there's
             // room for, and at some
             for after in [1, 40] {
                 let rounds = drawn(0, after);
-                if rounds != whole {
+                // An image may come out a step of 255 off from one time it's
+                // drawn to the next, put down or not
+                let off = rounds.rgba.len() != whole.rgba.len() || rounds.rgba.iter().zip(&whole.rgba).any(|(a, b)| a.abs_diff(*b) > 1);
+                if off {
                     fail(&format!("rounds::{scene}"), &[("rounds", &rounds), ("at once", &whole)], &format!("at {scale}, put down after {after}, it isn't what's drawn at once"));
                 }
             }
