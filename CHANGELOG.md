@@ -2,6 +2,13 @@
 
 Every release needs a section here, headed `## <version> - <date>`, before it's tagged. The release workflow puts that section in the GitHub release notes and fails without it.
 
+## 0.51.0 - 2026-12-21
+
+- Settings > Figma Flags lists every experiment (A/B test) figma-flags knows, including those Figma isn't running for your account. You can set these too.
+- An experiment that picks between versions has a menu of them, and one that takes any number or text has a field. Reset All, Export and Import cover them as well.
+- An experiment that goes with a flag has its own row, which names the flag. Changing either one changes both.
+- Experiments with nothing to set are at the end of the group, behind Show unavailable.
+
 ## 0.50.4 - 2026-12-21
 
 - Settings > Figma Flags lists Figma's experiments (A/B tests) with no flag of their own in a group above the flags, with titles and descriptions from figma-flags.
