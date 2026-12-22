@@ -1253,8 +1253,9 @@ const PAGE_JS: &str = r##"(() => {
     const actions = [...document.querySelectorAll('[data-testid="Actions-tool"]')].find((button) => getComputedStyle(button).visibility !== "hidden") ?? document.querySelector('[data-testid="Actions-tool"]');
     const mine = button();
     const where = window.__ligmaToolbarEffects?.();
-    const parent = where ? where.parent : actions?.parentElement;
-    const after = where ? where.after : actions;
+    // Actions hidden in Settings is in a wrapper that isn't displayed
+    const after = where ? where.after : (actions?.closest("[data-ligma-hidden-actions]") ?? actions);
+    const parent = where ? where.parent : after?.parentElement;
     if (!state.on || !parent || where?.hidden || !api()) {
       mine?.remove();
       return;

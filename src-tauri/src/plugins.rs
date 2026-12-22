@@ -744,7 +744,9 @@ const PAGE_JS: &str = r##"(() => {
   };
   // The Actions button on screen. Figma's agent toolbar draws others,
   // hidden, for the modes not shown
-  const actionsButton = () => [...document.querySelectorAll('[aria-label="Actions"]')].find((button) => button.offsetParent && getComputedStyle(button).visibility !== "hidden");
+  // Hidden in Settings, it's still in the page (see toolbar.rs)
+  const actionsButton = () =>
+    [...document.querySelectorAll('[aria-label="Actions"]')].find((button) => (button.closest("[data-ligma-hidden-actions]")?.parentElement ?? button).offsetParent && getComputedStyle(button).visibility !== "hidden");
   // Closes the Actions panel, as Figma does when a plugin starts
   const closeActions = () => {
     if (document.querySelector('[data-testid="tab-extensions"]')) actionsButton()?.click();

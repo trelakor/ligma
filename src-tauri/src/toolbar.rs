@@ -226,10 +226,13 @@ const PAGE_JS: &str = r##"(() => {
   // Design's, and by Draw's drawing tools
   const figmaModeOf = (elements, theme) =>
     elements.find((element) => element?.props?.toolbeltMode !== undefined)?.props.toolbeltMode ?? (theme === "dev-handoff" ? "handoff" : elements.some(drawing) ? "illustration" : "design");
-  const modeOf = (elements, theme) => {
-    const mode = figmaModeOf(elements, theme);
-    return mode === "design" && activeMode === "metronome" ? "metronome" : mode;
-  };
+  // Motion draws Design's toolbar. Until the switch is wrapped, its mode is
+  // read from the page
+  const ownMode = (mode) => (mode === "design" && (activeMode ?? switchProps()?.activeMode) === "metronome" ? "metronome" : mode);
+  const modeOf = (elements, theme) => ownMode(figmaModeOf(elements, theme));
+  // Around Actions while it's hidden, kept in the page for plugins.rs,
+  // which opens and closes its panel with it
+  const HIDDEN_ACTIONS = "data-ligma-hidden-actions";
   // The row's elements in order, leaving out slots with all their tools
   // hidden. Dividers and the like keep their places
   const arrangeSlots = (elements, mode) => {
@@ -248,7 +251,9 @@ const PAGE_JS: &str = r##"(() => {
     arrange(ids, orderOf(mode)).forEach((id, n) => {
       const from = at[ids.indexOf(id)];
       const element = elements[from];
-      out[at[n]] = slots[from].tools.every((tool) => hidden.includes(tool)) ? false : React.cloneElement(element, { key: id });
+      const off = slots[from].tools.every((tool) => hidden.includes(tool));
+      if (off && slots[from].id === "Actions") out[at[n]] = React.createElement("span", { key: id, [HIDDEN_ACTIONS]: "", style: { display: "none" } }, element);
+      else out[at[n]] = off ? false : React.cloneElement(element, { key: id });
     });
     return out;
   };
@@ -725,8 +730,7 @@ const PAGE_JS: &str = r##"(() => {
   // it's hidden. Ligma keeps the pictures it has
   const HIDDEN_NAMES = { toolDefault: "Move", toolHand: "Hand tool", toolScale: "Scale", "set-tool-pen": "Pen", "set-tool-brush": "Brush", "set-tool-pencil": "Pencil" };
   const hiddenTools = (keys, mode) => {
-    // Motion shows Design's toolbar, less what's hidden from its own
-    const hidden = hiddenOf(mode === "design" && activeMode === "metronome" ? activeMode : mode);
+    const hidden = hiddenOf(ownMode(mode));
     return keys.every((key) => hidden.includes(key)) ? keys.map((key) => ({ key, name: HIDDEN_NAMES[key] })) : null;
   };
   // The tools of the row's element `element`, in `mode`'s toolbar, or null
@@ -792,11 +796,9 @@ const PAGE_JS: &str = r##"(() => {
     }
     return toolbars;
   };
-  const readModes = () => {
-    const control = document.querySelector('[data-testid="toolbelt-mode-segmented-control"], [class*="toolbelt_mode_segmented_control--container"], [data-testid="design-toolbelt-mode-picker"]');
-    const props = outermost(fiberOf(control), (p) => Array.isArray(p.modes) && "activeMode" in p);
-    return props?.modes.map((item) => ({ mode: item.mode, name: String(item.label ?? item.mode), icon: item.icon })) ?? null;
-  };
+  const SWITCHES = '[data-testid="toolbelt-mode-segmented-control"], [class*="toolbelt_mode_segmented_control--container"], [data-testid="design-toolbelt-mode-picker"]';
+  const switchProps = () => outermost(fiberOf(document.querySelector(SWITCHES)), (p) => Array.isArray(p.modes) && "activeMode" in p);
+  const readModes = () => switchProps()?.modes.map((item) => ({ mode: item.mode, name: String(item.label ?? item.mode), icon: item.icon })) ?? null;
 
   // React, for drawing icons, from Figma's own modules if no wrapper has
   // been handed it. Looked for a few times at most, as it reads them all
@@ -986,7 +988,6 @@ const PAGE_JS: &str = r##"(() => {
   };
   // Wrapping would change nothing here: the older switch needs it only for
   // tools, and other editors not at all
-  const SWITCHES = '[data-testid="toolbelt-mode-segmented-control"], [class*="toolbelt_mode_segmented_control--container"], [data-testid="design-toolbelt-mode-picker"]';
   const needless = () => {
     if (!inDesign()) return true;
     const olderSwitch = !!document.querySelector(TOGGLE) && !document.querySelector(SWITCHES);
@@ -1094,6 +1095,29 @@ const PAGE_JS: &str = r##"(() => {
     } catch {}
   };
   addEventListener("storage", (event) => event.key === KEY && sync());
+  // Figma can open a design file, or leave one, without loading the page
+  // again, and only Design files are changed
+  let design = inDesign();
+  const moved = () => {
+    if (inDesign() === design) return;
+    design = !design;
+    restyle();
+    redraw();
+    if (!design) return;
+    if (custom() && !patched && late()) reloadWhenReady();
+    sends = 0;
+    tries = 0;
+    reportSoon();
+  };
+  for (const name of ["pushState", "replaceState"]) {
+    const own = history[name];
+    history[name] = function (...args) {
+      const result = own.apply(this, args);
+      moved();
+      return result;
+    };
+  }
+  addEventListener("popstate", moved);
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState !== "visible") return;
     sync();

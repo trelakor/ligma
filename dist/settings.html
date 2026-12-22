@@ -3319,7 +3319,7 @@
   // while the dropped tool settles
   const saveLayout = (change, mode = editMode) => {
     const layout = { order: layoutOf(mode).order ?? [], hidden: layoutOf(mode).hidden ?? [], ...change };
-    save(undefined, { toolbarLayouts: { ...settings.toolbarLayouts, [mode]: layout } });
+    save(undefined, { toolbarLayouts: { ...settings.toolbarLayouts, [mode]: layout } }, $("layout-stage"));
   };
   const isOff = (tool) => (tool.key === LASSO.key ? !settings.lassoFill || hiddenTools().includes("toolPencil") : hiddenTools().includes(tool.key));
   // Figma's keys, for the slot's eye: the lasso goes with Pencil
@@ -3396,7 +3396,7 @@
   const toggleTool = (tool) => {
     if (tool.key === LASSO.key) {
       $("lasso-fill").checked = !settings.lassoFill;
-      save();
+      save(undefined, {}, $("layout-stage"));
     } else setHidden([tool.key], !hiddenTools().includes(tool.key));
   };
 
@@ -3614,9 +3614,9 @@
         renderLayout();
       });
       const key = MODES.find(([mode]) => mode === item.mode)[2];
-      el.append(button, eyeButton(item.name, off, () => save(undefined, { [key]: off })));
+      el.append(button, eyeButton(item.name, off, () => save(undefined, { [key]: off }, $("layout-stage"))));
       switcher.append(el);
-      draggable(switcher, el, (ids) => save(undefined, { modeOrder: orderToSave(ids, figmaModes().map((item) => item.mode), settings.modeOrder) }));
+      draggable(switcher, el, (ids) => save(undefined, { modeOrder: orderToSave(ids, figmaModes().map((item) => item.mode), settings.modeOrder) }, $("layout-stage")));
     }
     area.append(switcher);
     bar.append(tools, node("div", { className: "bar-divider" }), area);
@@ -3713,7 +3713,7 @@
   $("layout-reset").addEventListener("click", () => {
     resets++;
     openSlot = null;
-    save(undefined, { toolbarLayouts: {}, modeOrder: [], ...Object.fromEntries(MODES.map(([, , key]) => [key, true])) });
+    save(undefined, { toolbarLayouts: {}, modeOrder: [], ...Object.fromEntries(MODES.map(([, , key]) => [key, true])) }, $("layout-stage"));
   });
   $("layout-stage").addEventListener("keydown", (e) => {
     if (e.key !== "Escape" || !openSlot) return;
