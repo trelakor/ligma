@@ -34,3 +34,21 @@ Ligma is a lightweight desktop app for Figma on macOS, Windows and Linux, built 
 
 - Do not put periods at the end of comments
 - Do not put periods at the end of user-facing strings, unless the string is more than one sentence long
+
+## Settings Descriptions
+
+Strict rule for every setting in `dist/settings.html` and `dist/keyboard.js`, new or changed: it has no description. Clarify the name first. Add one only if the name, its section heading and its control can't tell the user something they need, which must be one of:
+
+- What an unfamiliar feature does, when no short name can say it
+- A cost or side effect, e.g. "May slow down large files"
+- A requirement or limit, e.g. "Needs macOS 14 or later"
+- A safety or privacy risk, e.g. "Not sandboxed, so only import plugins you trust"
+- How to use it, when nothing in the app shows how, e.g. a shortcut or gesture
+
+A description that is allowed:
+
+- Is one short sentence or fragment that fits on one line of the settings window, about 70 characters at most
+- Never restates or rephrases the name, says what on or off obviously does, or explains how it works inside
+- Never lists details the user will see on turning it on
+
+Figma's own flags and shortcuts are exempt, as their text comes from figma-flags and Figma. Put words people may search for in `data-keywords`, not in a description. Before committing, remove each description you added and read the row without it: if it still makes sense, leave it out

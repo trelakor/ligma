@@ -1084,6 +1084,7 @@
   </div>
 </nav>
 <main>
+  <!-- No description (.hint) on a setting unless AGENTS.md's Settings Descriptions allows it -->
   <div role="tabpanel" id="general" aria-labelledby="tab-general">
     <div class="page-title">General</div>
     <section>
@@ -1414,16 +1415,12 @@
     <div class="page-title">Plugins</div>
     <section>
       <h2>Left sidebar</h2>
-      <label class="row" data-keywords="rail">
-        <span class="label">Show plugins
-          <div class="hint">Your development and saved plugins</div>
-        </span>
+      <label class="row" data-keywords="rail development saved">
+        <span class="label">Show plugins</span>
         <input type="checkbox" class="switch" id="rail-plugins">
       </label>
-      <label class="row" data-keywords="rail">
-        <span class="label">Show widgets
-          <div class="hint">Your saved widgets</div>
-        </span>
+      <label class="row" data-keywords="rail saved">
+        <span class="label">Show widgets</span>
         <input type="checkbox" class="switch" id="rail-widgets">
       </label>
     </section>
@@ -1635,7 +1632,7 @@
       <h2>Help</h2>
       <div class="row" data-keywords="bug issue feedback github log support">
         <span class="label">Report a problem
-          <div class="hint">Opens a GitHub issue with your system info and log to review before sending</div>
+          <div class="hint">Opens a GitHub issue with your system info and log to review</div>
         </span>
         <button class="button" id="report">Report…</button>
       </div>
