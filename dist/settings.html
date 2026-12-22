@@ -3198,7 +3198,12 @@
     const { experiment, part, about } = experimentRows.get(name) ?? {};
     return byName(catalog?.flags, flagSetBy(name)) ?? byName(byName(catalog?.sent, experiment), part) ?? about?.default ?? null;
   };
-  const flagChange = (name) => byName(isVariant(name) ? variantChanges() : flagChanges(), flagSetBy(name)) ?? null;
+  // One that follows a flag can have a change of its own in settings, from an
+  // import, which the page takes over the flag's
+  const flagChange = (name) => {
+    const changes = isVariant(name) ? variantChanges() : flagChanges();
+    return byName(changes, name) ?? byName(changes, flagSetBy(name)) ?? null;
+  };
   const flagValue = (name) => flagChange(name) ?? figmaValue(name);
   // A version is on if it isn't the one that changes nothing
   const flagOn = (name) => {
@@ -3444,6 +3449,7 @@
     const next = { ...(isVariant(name) ? variantChanges() : flagChanges()) };
     if (change === null) delete next[key];
     else next[key] = change;
+    for (const [row, { flag }] of experimentRows) if (flag === key && row !== key) delete next[row];
     if (isVariant(name)) flagSaving(flagChanges(), next);
     else flagSaving(next);
   }
@@ -3504,7 +3510,7 @@
 
   // Changed from Default. An experiment that follows a flag is counted and
   // shown as the flag, unless only experiments are listed
-  const isChanged = (name) => flagChange(name) !== null && (flagArea === EXPERIMENTS || !experimentRows.get(name)?.flag);
+  const isChanged = (name) => flagChange(name) !== null && (flagArea === EXPERIMENTS || !experimentRows.get(name)?.flag || Object.hasOwn(flagChanges(), name));
 
   function showFlags() {
     if (!settings) return;
@@ -3606,14 +3612,15 @@
     for (const [id, { group, n, size, all, more }] of flagGroups) {
       const visible = shownIn.get(id) ?? 0;
       const of = terms.length ? all : size;
-      group.hidden = visible === 0;
+      const canOpen = more && flagView === "all" && !terms.length;
+      group.hidden = visible === 0 && !(canOpen && (flagArea === "all" || flagArea === id));
       n.textContent = visible === of ? count.format(of) : `${count.format(visible)} of ${count.format(of)}`;
       if (more) {
-        more.hidden = flagView !== "all" || terms.length > 0;
+        more.hidden = !canOpen;
         more.setAttribute("aria-expanded", unavailableShown);
         more.lastChild.textContent = `${unavailableShown ? "Hide" : "Show"} unavailable (${count.format(all - size)})`;
       }
-      shown += visible;
+      if (!group.hidden) shown++;
     }
     flagList.querySelector(".flag-empty")?.remove();
     if (shown) return;
@@ -3805,9 +3812,13 @@
       const unset = new Set(read?.unset);
       const next = { ...flagChanges() };
       for (const [name, on] of Object.entries(imported.flags)) {
+        // An experiment that follows a flag sets the flag, unless the file has it
+        const key = flagSetBy(name);
+        if (key !== name) delete next[name];
+        if (key !== name && Object.hasOwn(imported.flags, key)) continue;
         const figma = figmaValue(name);
-        if (figma === on || (figma === null && !on && unset.has(name))) delete next[name];
-        else next[name] = on;
+        if (figma === on || (figma === null && !on && unset.has(name))) delete next[key];
+        else next[key] = on;
       }
       const variants = { ...variantChanges() };
       for (const [name, value] of Object.entries(imported.variants)) {
