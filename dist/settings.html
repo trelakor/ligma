@@ -3744,7 +3744,8 @@
     renderLayout();
   });
   invoke("get_toolbar_layout").then((layout) => {
-    reported = layout;
+    // A page's report since is newer
+    reported ??= layout;
     if (settings) renderLayout();
   });
   // From Ligma, when a file's page reports a change

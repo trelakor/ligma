@@ -155,13 +155,15 @@ const PAGE_JS: &str = r##"(() => {
   } catch {}
   // Accounts with the older switch draw none for `drawSwitch` to leave it
   // by: once the file's drawn, the toggle does
+  let leaver = 0;
   const leaveByToggle = (tries = 0) => {
-    if (!leaving.length || tries > 60) return;
+    clearTimeout(leaver);
+    if (!leaving.length || !inDesign() || tries > 60) return;
     if (!shown && document.querySelector(TOGGLE) && fileDrawn()) {
       const left = leaving;
       leaving = [];
       leave(left);
-    } else setTimeout(() => leaveByToggle(fileDrawn() ? tries + 1 : 0), 500);
+    } else leaver = setTimeout(() => leaveByToggle(fileDrawn() ? tries + 1 : 0), 500);
   };
   const fileDrawn = () => !!document.querySelector("canvas") && !document.querySelector('[class*="progress_bar--"]');
   // The switch's module, as seen on 2026-10-29: `function f(e){let{modes:
@@ -520,13 +522,15 @@ const PAGE_JS: &str = r##"(() => {
   // bottom beside it. The canvas's edges come from `place`
   const PLACED = "data-ligma-toolbar";
   const COMPACT = "data-ligma-toolbar-compact";
+  // Set while the bars are zoomed, by `--ligma-toolbar-zoom`
+  const ZOOMED = "data-ligma-toolbar-zoomed";
   // A menu opened from a bar on end, moved beside it (see `aside`)
   const ASIDE = "data-ligma-toolbar-menu";
   // The tooltip side a tool had before the bar moved, to put back
   const TIP = "data-ligma-toolbar-tip";
   const BELT = '[data-testid="positioned-design-toolbelt"]';
   const WRAPPER = '[data-testid="design-toolbelt-wrapper"]';
-  const HAS_TOOLS = ':has([data-testid="toolbelt-tracked-group"], [data-testid="toolbelt-pinned-selection-tools"])';
+  const HAS_TOOLS = `:has([data-testid="toolbelt-tracked-group"], [data-testid="toolbelt-pinned-selection-tools"], ${ROWS})`;
   const MAIN = `${WRAPPER} > ${HAS_TOOLS}`;
   const OVER = `${WRAPPER} > :not(${HAS_TOOLS})`;
   // The mode switch as a menu, its chevron its last part
@@ -540,7 +544,9 @@ const PAGE_JS: &str = r##"(() => {
   // Where a node of the bars is. Older WebKits divide the boxes of what's
   // zoomed, as compact bars are, by its zoom
   let divides = null;
-  const zoomOf = (node) => (document.documentElement.hasAttribute(COMPACT) && node.closest(`:is(${MAIN}, ${OVER})`) ? ZOOM : 1);
+  // The bars' zoom now: compact's, or less for a bar on end to fit
+  let scale = 1;
+  const zoomOf = (node) => (scale !== 1 && node.closest(`:is(${MAIN}, ${OVER})`) ? scale : 1);
   const boxOf = (node) => {
     const box = node.getBoundingClientRect();
     if (zoomOf(node) === 1) return box;
@@ -551,7 +557,7 @@ const PAGE_JS: &str = r##"(() => {
       divides = probe.getBoundingClientRect().width > 75;
       probe.remove();
     }
-    return divides ? new DOMRect(box.x * ZOOM, box.y * ZOOM, box.width * ZOOM, box.height * ZOOM) : box;
+    return divides ? new DOMRect(box.x * scale, box.y * scale, box.width * scale, box.height * scale) : box;
   };
   // For Effects' library, which opens beside its button (see effects.rs),
   // and the split view's cutouts (see split.rs)
@@ -569,8 +575,7 @@ const PAGE_JS: &str = r##"(() => {
     "right-bottom": ["100% 0", "0 48px"],
   };
   const PLACE_CSS = `
-    html[${COMPACT}] { --ligma-toolbar-zoom: ${ZOOM}; }
-    html[${COMPACT}] :is(${MAIN}, ${OVER}) { zoom: ${ZOOM}; }
+    html[${ZOOMED}] :is(${MAIN}, ${OVER}) { zoom: ${zoom}; }
     html[${COMPACT}] ${WRAPPER} :is(${ROWS}) { padding-inline: 4px !important; gap: 4px !important; }
     html[${PLACED}^="top"] ${BELT} { top: calc(${edge("top")} + 12px) !important; bottom: auto !important; }
     html[${PLACED}^="top"] ${OVER} { top: calc(100% + 8px) !important; bottom: auto !important; height: auto !important; }
@@ -664,6 +669,20 @@ const PAGE_JS: &str = r##"(() => {
     root.setProperty("--ligma-canvas-right", `${innerWidth - box.right}px`);
     root.setProperty("--ligma-canvas-bottom", `${innerHeight - box.bottom}px`);
   };
+  // Zooms the bars as compact does, or further for a bar on end longer than
+  // the canvas, 12px off its edges
+  const fit = () => {
+    const usual = state.compact && inDesign() ? ZOOM : 1;
+    const main = onEnd() && watch?.canvas && document.querySelector(MAIN);
+    const length = main ? boxOf(main).height / scale : 0;
+    const room = main ? watch.canvas.getBoundingClientRect().height - 24 : 0;
+    const to = length > 0 && room > 0 ? Math.max(0.5, Math.min(usual, Math.floor((room / length) * 100) / 100)) : usual;
+    if (to === scale) return;
+    scale = to;
+    const root = document.documentElement;
+    root.toggleAttribute(ZOOMED, scale !== 1);
+    root.style.setProperty("--ligma-toolbar-zoom", scale);
+  };
   let frame = 0;
   const tick = () => {
     if (frame) return;
@@ -672,6 +691,7 @@ const PAGE_JS: &str = r##"(() => {
       if (!watch) return;
       edges();
       mark();
+      fit();
       if (onEnd()) aside();
       else unaside();
     });
@@ -705,6 +725,7 @@ const PAGE_JS: &str = r##"(() => {
       removeEventListener("resize", tick);
       watch = null;
     }
+    fit();
   };
   // On Windows and Linux this runs before the page has its root element
   const mount = () => {
@@ -985,7 +1006,7 @@ const PAGE_JS: &str = r##"(() => {
     if (changed.some(([, , sig]) => declined.has(sig))) return true;
     let modes = readModes();
     const modesSig = modes && signature(sketch(modes));
-    if (modesSig === known.modes) modes = null;
+    if (modesSig === known.modes || blanks.has(modesSig)) modes = null;
     if (!modes && !changed.length) return true;
     // Reads all of Figma's modules, so only with something to draw
     const react = findReact();
@@ -1023,6 +1044,7 @@ const PAGE_JS: &str = r##"(() => {
   window.__ligmaToolbarKnown = (next, mine) => {
     learn(next);
     if (!mine) return;
+    if (known.modes?.endsWith("?")) blanks.add(known.modes.slice(0, -1));
     for (const [mode, sig] of Object.entries(sent)) {
       const plain = sig.replace("?", "");
       if (known.tools[mode] !== sig) declined.add(plain);
@@ -1041,9 +1063,10 @@ const PAGE_JS: &str = r##"(() => {
   };
 
   // What a reload would lose: an effect open or about to be made again, an
-  // AI action, a 3D model or an image's colors being changed, and an AI
-  // tool's answer
-  const working = () => ["__ligmaEffectsBusy", "__ligmaAiBusy", "__ligma3dBusy", "__ligmaColorBusy"].some((busy) => window[busy]?.()) || !!window.__ligmaMcp?.owes();
+  // AI action, a 3D model or an image's colors being changed, an AI tool's
+  // answer, and a plugin's window, whose frame is there without a size
+  // while none is open
+  const working = () => document.getElementById("plugin-iframe-in-modal")?.offsetWidth > 0 || ["__ligmaEffectsBusy", "__ligmaAiBusy", "__ligma3dBusy", "__ligmaColorBusy"].some((busy) => window[busy]?.()) || !!window.__ligmaMcp?.owes();
   // Changed the layout after the toolbar loaded: reload, once the tab is
   // shown, Figma has no edits still saving and nothing's being worked on.
   // `calm` the second time in a row, as effects take a moment to notice
@@ -1219,6 +1242,7 @@ const PAGE_JS: &str = r##"(() => {
       redraw();
     }
     if (next === null) return;
+    leaveByToggle();
     declined.clear();
     sends = 0;
     tries = 0;
