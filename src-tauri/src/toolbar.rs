@@ -87,10 +87,13 @@ const PAGE_JS: &str = r##"(() => {
     const stored = JSON.parse(localStorage.getItem(KEY));
     if (stored?.rev > state.rev) state = normal(stored);
   } catch {}
-  const orderOf = (mode) => state.layouts[mode]?.order ?? [];
-  const hiddenOf = (mode) => state.layouts[mode]?.hidden ?? [];
+  // Slides, Buzz and the like may draw their toolbars with the same parts
+  const inDesign = () => /^\/(design|file)\//.test(location.pathname);
+  const orderOf = (mode) => (inDesign() && state.layouts[mode]?.order) || [];
+  const hiddenOf = (mode) => (inDesign() && state.layouts[mode]?.hidden) || [];
+  const arranged = () => Object.values(state.layouts).some((layout) => layout?.order?.length || layout?.hidden?.length);
   const custom = () =>
-    !!(state.hidden.length || state.modeOrder.length || state.modeSwitch !== "figma" || !state.agent || Object.keys(state.layouts).some((mode) => orderOf(mode).length || hiddenOf(mode).length));
+    !!(state.hidden.length || state.modeOrder.length || state.modeSwitch !== "figma" || !state.agent || arranged());
   const listeners = new Set();
   const subscribe = (listener) => {
     listeners.add(listener);
@@ -303,18 +306,13 @@ const PAGE_JS: &str = r##"(() => {
   // menu, as set, the menu's modes as the switch's, and the Agent button
   // only if it's shown
   const wraps = new Map();
-  let searched = false;
   window.__ligmaToolbarWrap = (Component, kind) => {
     // A function, or memo's object, as the switch is
     if (!Component || (typeof Component !== "function" && typeof Component !== "object")) return Component;
     if (wraps.has(Component)) return wraps.get(Component);
-    // Figma may draw this before Ligma's handed React. It's looked for
-    // once, as Figma draws often, and without it Figma's own shows
-    if (!React && !searched) {
-      searched = true;
-      React = findReact();
-    }
-    const react = React;
+    // Figma may draw this before Ligma's handed React. Without it Figma's
+    // own shows
+    const react = findReact();
     if (!react) return Component;
     const Wrapped = (props) => {
       if (kind === "menu") {
@@ -405,11 +403,13 @@ const PAGE_JS: &str = r##"(() => {
             const hidden = apart ? [] : hiddenOf(mode ?? "design");
             const items = all?.filter((item) => !hidden.includes(item.recordingKey));
             if (!items || items.length === all.length) return react.createElement(Group, props);
-            if (!items.length) return null;
-            const group = react.createElement(Group, { ...props, items });
+            // Those Figma shows of them
+            const left = items.filter((item) => !item.hidden);
+            if (!left.length) return null;
+            const group = react.createElement(Group, { ...props, items, key: "group" });
             // Pencil keeps its arrow for the lasso (see lasso.rs)
-            if (items.length > 1 || (items[0].recordingKey === "toolPencil" && window.__ligmaLassoOn?.())) return group;
-            return [react.createElement("span", { key: "single", hidden: true, [SINGLE_ATTRIBUTE]: "" }), react.createElement(react.Fragment, { key: "group" }, group)];
+            if (left.length > 1 || (left[0].recordingKey === "toolPencil" && window.__ligmaLassoOn?.())) return group;
+            return [react.createElement("span", { key: "single", hidden: true, [SINGLE_ATTRIBUTE]: "" }), group];
           };
           Tools.displayName = "LigmaToolbarGroup";
           return Tools;
@@ -793,9 +793,11 @@ const PAGE_JS: &str = r##"(() => {
   };
 
   // React, for drawing icons, from Figma's own modules if no wrapper has
-  // been handed it
+  // been handed it. Looked for a few times at most, as it reads them all
+  let searches = 0;
   const findReact = () => {
-    if (React) return React;
+    if (React || searches >= 3) return React;
+    searches++;
     let require = null;
     try {
       window.rspackChunk_figma_web_bundler.push([[Symbol("ligma")], {}, (r) => (require = r)]);
@@ -805,7 +807,7 @@ const PAGE_JS: &str = r##"(() => {
       if (source.length > 40000 || !source.includes("useSyncExternalStore") || !source.includes("forwardRef") || !source.includes("createElement")) continue;
       try {
         const exports = require(id);
-        if (exports?.useSyncExternalStore && exports.createElement) return exports;
+        if (exports?.useSyncExternalStore && exports.createElement) return (React = exports);
       } catch {}
     }
     return null;
@@ -896,6 +898,7 @@ const PAGE_JS: &str = r##"(() => {
   let sends = 0;
   let resend = 0;
   const report = () => {
+    if (!inDesign()) return true;
     const toolbars = readToolbars();
     if (!toolbars.design) return false;
     const react = findReact();
@@ -921,9 +924,10 @@ const PAGE_JS: &str = r##"(() => {
     resend = setTimeout(report, 3000);
     return true;
   };
-  // From Ligma, once it has saved a report
-  window.__ligmaToolbarKnown = (next) => {
+  // From Ligma, once it has saved a report, `mine` if this page's
+  window.__ligmaToolbarKnown = (next, mine) => {
     known = { tools: {}, ...next };
+    if (!mine) return;
     sends = 0;
     clearTimeout(resend);
   };
@@ -945,7 +949,7 @@ const PAGE_JS: &str = r##"(() => {
   // their original changed
   let reloading = false;
   const reloadWhenReady = (calm = false) => {
-    if (reloading || !custom()) return;
+    if (reloading || !custom() || needless()) return;
     if (document.visibilityState !== "visible") return;
     if ((window.__ligmaCanRest && !window.__ligmaCanRest()) || working()) {
       setTimeout(reloadWhenReady, 1000);
@@ -963,6 +967,10 @@ const PAGE_JS: &str = r##"(() => {
   };
   // Too late for a module, once it has loaded without being wrapped
   const late = () => [TOOLBELT, MODULE, ROW, GROUP].some((match) => window.__ligmaModules.arrived(match));
+  // Wrapping would change nothing here: the older switch needs it only for
+  // tools, and other editors not at all
+  const SWITCHES = '[data-testid="toolbelt-mode-segmented-control"], [class*="toolbelt_mode_segmented_control--container"], [data-testid="design-toolbelt-mode-picker"]';
+  const needless = () => !inDesign() || (!arranged() && !!document.querySelector(TOGGLE) && !document.querySelector(SWITCHES));
 
   const apply = (next) => {
     next = normal(next);
@@ -981,7 +989,7 @@ const PAGE_JS: &str = r##"(() => {
     if (newly.length) {
       // Left now, unless the page reloads first to wrap the toolbar, then
       // as it's drawn again
-      if (patched || !late()) leave(newly);
+      if (patched || !late() || needless()) leave(newly);
       else leaving = [...new Set([...leaving, ...newly])];
     }
     if (!custom() || patched) return;
@@ -1326,8 +1334,8 @@ pub fn on_signal(app: &AppHandle, tab: u32, url: &Url) {
     }
 }
 
-/// Keeps `report`, shows it in Settings and, once it's saved, tells tab
-/// `tab`, which otherwise sends it again
+/// Keeps `report`, shows it in Settings and, once it's saved, tells the
+/// tabs. `tab`, which sent it, otherwise sends it again
 fn take_report(app: &AppHandle, tab: u32, report: Reported) {
     // Locked while saving, so an older report isn't saved over a newer one
     let mut reported = REPORTED.lock().unwrap();
@@ -1343,8 +1351,9 @@ fn take_report(app: &AppHandle, tab: u32, report: Reported) {
     }
     match saved {
         Ok(()) => {
-            if let Some(webview) = crate::tabs::scriptable(app, tab) {
-                let _ = webview.eval(format!("window.__ligmaToolbarKnown?.({})", merged.known()));
+            // The others too, to report theirs again when it differs
+            for (id, webview) in crate::tabs::scriptable_tabs_with_ids(app) {
+                let _ = webview.eval(format!("window.__ligmaToolbarKnown?.({}, {})", merged.known(), id == tab));
             }
         }
         Err(error) => log::error!("Couldn't save the toolbar's layout: {error}"),
