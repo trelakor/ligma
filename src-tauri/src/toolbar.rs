@@ -951,6 +951,10 @@ const PAGE_JS: &str = r##"(() => {
   // it has them (`__ligmaToolbarKnown`), a few times at most
   let sends = 0;
   let resend = 0;
+  // What this page last sent, and what of it Ligma didn't keep: a file
+  // that can only be viewed isn't reported again
+  let sent = {};
+  const declined = new Set();
   const report = () => {
     if (!inDesign()) return true;
     const toolbars = readToolbars();
@@ -959,6 +963,7 @@ const PAGE_JS: &str = r##"(() => {
     const changed = Object.entries(toolbars)
       .map(([mode, slots]) => [mode, slots, signature(slots.map((slot) => [slot.id, sketch(slot.tools)]))])
       .filter(([mode, , sig]) => sig !== known.tools[mode]);
+    if (changed.some(([, , sig]) => declined.has(sig))) return true;
     let modes = readModes();
     const modesSig = modes && signature(sketch(modes));
     if (modesSig === known.modes) modes = null;
@@ -985,6 +990,7 @@ const PAGE_JS: &str = r##"(() => {
     }
     if (modes) Object.assign(layout, { modes: modes.map((item) => ({ mode: item.mode, name: item.name, icon: icon(item.icon) })), modesSig });
     sends++;
+    sent = layout.sigs;
     signal("/layout", JSON.stringify(layout));
     clearTimeout(resend);
     resend = setTimeout(report, 3000);
@@ -994,6 +1000,8 @@ const PAGE_JS: &str = r##"(() => {
   window.__ligmaToolbarKnown = (next, mine) => {
     known = { tools: {}, ...next };
     if (!mine) return;
+    for (const [mode, sig] of Object.entries(sent)) if (known.tools[mode] !== sig) declined.add(sig);
+    sent = {};
     sends = 0;
     clearTimeout(resend);
   };
@@ -1015,12 +1023,12 @@ const PAGE_JS: &str = r##"(() => {
   // their original changed
   let reloading = false;
   const reloadWhenReady = (calm = false) => {
-    if (reloading || !custom() || needless()) return;
-    if (document.visibilityState !== "visible") return;
+    if (reloading || !custom() || !inDesign() || document.visibilityState !== "visible") return;
     if (!fileDrawn() || (window.__ligmaCanRest && !window.__ligmaCanRest()) || working()) {
       setTimeout(reloadWhenReady, 1000);
       return;
     }
+    if (needless()) return;
     if (!calm) {
       setTimeout(() => reloadWhenReady(true), 400);
       return;
@@ -1048,8 +1056,11 @@ const PAGE_JS: &str = r##"(() => {
   // tools, and other editors not at all
   const needless = () => {
     if (!inDesign()) return true;
-    const olderSwitch = !!document.querySelector(TOGGLE) && !document.querySelector(SWITCHES);
-    const switchChanged = state.hidden.length || state.modeOrder.length || state.modeSwitch !== "figma" || !state.agent;
+    const drawn = document.querySelector(SWITCHES);
+    const olderSwitch = !!document.querySelector(TOGGLE) && !drawn;
+    // Its button in the toolbar's bar, outside the rows and the switch
+    const agent = () => !drawn || [...document.querySelectorAll(`${WRAPPER} button`)].some((button) => !button.closest(`:is(${ROWS}, ${SWITCHES})`));
+    const switchChanged = state.hidden.length || state.modeOrder.length || (state.modeSwitch !== "figma" && (!drawn || (state.modeSwitch === "menu") !== drawn.matches(PICKER))) || (!state.agent && agent());
     return (olderSwitch || !switchChanged) && !toolsChanged();
   };
 
@@ -1293,11 +1304,12 @@ impl Reported {
     /// Takes `report`: pages report the toolbars that changed, and the
     /// modes only with the switch on screen. A tool reported without a
     /// picture keeps the one it had. A file that can only be viewed has few
-    /// tools, which don't take the place of an editable one's
+    /// tools, and maybe modes, which don't take the place of an editable one's
     fn merge(&mut self, mut report: Self) {
         let edits = |slots: &Vec<Slot>| slots.iter().any(|slot| matches!(slot.id.as_str(), "FrameTools" | "ShapeTools" | "PenTools"));
-        report.toolbars.retain(|mode, slots| edits(slots) || !self.toolbars.get(mode).is_some_and(edits));
-        report.sigs.retain(|mode, _| report.toolbars.contains_key(mode));
+        if report.toolbars.get("design").is_some_and(|slots| !edits(slots)) && self.toolbars.get("design").is_some_and(edits) {
+            return;
+        }
         for (mode, slots) in &mut report.toolbars {
             let had: Vec<&Tool> = self.toolbars.get(mode).into_iter().flatten().flat_map(|slot| &slot.tools).collect();
             for tool in slots.iter_mut().flat_map(|slot| &mut slot.tools).filter(|tool| !tool.drawn()) {
@@ -1459,6 +1471,9 @@ pub fn on_signal(app: &AppHandle, tab: u32, url: &Url) {
 /// Keeps `report`, shows it in Settings and, once it's saved, tells the
 /// tabs. `tab`, which sent it, otherwise sends it again
 fn take_report(app: &AppHandle, tab: u32, report: Reported) {
+    // Until it's sent on, so an older one isn't shown over a newer one
+    static SENDING: Mutex<()> = Mutex::new(());
+    let _sending = SENDING.lock().unwrap();
     // Locked while saving, so an older report isn't saved over a newer one
     let mut reported = REPORTED.lock().unwrap();
     let merged = reported.get_or_insert_default();

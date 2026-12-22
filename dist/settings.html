@@ -3366,7 +3366,8 @@
     const all = arrange([...saved, ...ids.filter((id) => !saved.includes(id))], ids);
     const own = [...figma];
     if (all.includes(EFFECTS.id) && !own.includes(EFFECTS.id)) own.splice(own.includes("Actions") ? own.indexOf("Actions") + 1 : own.length, 0, EFFECTS.id);
-    return all.join() === own.join() ? [] : all;
+    // Slots Figma no longer has don't count
+    return all.filter((id) => own.includes(id)).join() === own.join() ? [] : all;
   };
   const modeShown = (mode) => settings[MODES.find(([key]) => key === mode)[2]] !== false;
 
