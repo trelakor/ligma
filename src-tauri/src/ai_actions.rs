@@ -170,8 +170,10 @@ const PAGE_JS: &str = r##"(() => {
     done: (job, result) => jobs.get(job)?.done(result),
     failed: (job, reason) => jobs.get(job)?.failed(reason),
   };
+  // Heals being handed to Figma, which can outlast Heal
+  let healCommits = 0;
   // Work a reload for the toolbar's layout would lose (see toolbar.rs)
-  window.__ligmaAiBusy = () => !!(busy || picking || healing || upscaling || recolor || jobs.size);
+  window.__ligmaAiBusy = () => !!(busy || healCommits || picking || healing || upscaling || recolor || jobs.size);
   // For Color Lookup (color_adjustments.rs), to ask for Photoshop's tables
   window.__ligmaHandOff = handOff;
 
@@ -1905,6 +1907,7 @@ const PAGE_JS: &str = r##"(() => {
   const commitHeal = async (current) => {
     if (current.committing) return;
     current.committing = true;
+    healCommits++;
     const { figma, node } = current;
     try {
       while (current.dirty && !node.removed) {
@@ -1934,6 +1937,7 @@ const PAGE_JS: &str = r##"(() => {
     } catch {
       figma.notify("Couldn't heal the image", { timeout: 3000 });
     }
+    healCommits--;
     current.committing = false;
   };
 

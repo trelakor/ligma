@@ -602,9 +602,10 @@ const PAGE_JS: &str = r##"(() => {
   const tipSide = () => (placed().startsWith("top") ? "below" : placed().startsWith("left") ? "right" : placed().startsWith("right") ? "left" : null);
   const TIP_ATTRIBUTES = ["above", "below", "left", "right"].map((side) => `data-tooltip-show-${side}`);
   const retip = (event) => {
-    const tool = event.target.closest?.(`${onEnd() ? MAIN : WRAPPER} [data-tooltip], [${TIP}]`);
+    const tool = event.target.closest?.(`${WRAPPER} [data-tooltip], [${TIP}]`);
     if (!tool) return;
-    const side = tipSide();
+    // The bar over it stays level while it's on end
+    const side = onEnd() && !tool.closest(MAIN) ? null : tipSide();
     if (!tool.hasAttribute(TIP)) {
       if (!side) return;
       tool.setAttribute(TIP, TIP_ATTRIBUTES.find((name) => tool.getAttribute(name) === "true") ?? "");
@@ -1047,7 +1048,12 @@ const PAGE_JS: &str = r##"(() => {
       setTimeout(reloadWhenReady, 1000);
       return;
     }
-    if (needless()) return;
+    if (needless()) {
+      const left = leaving;
+      leaving = [];
+      leave(left);
+      return;
+    }
     if (!calm) {
       setTimeout(() => reloadWhenReady(true), 400);
       return;

@@ -4165,6 +4165,8 @@
   let opening = null;
   // The editor last closed while its image was being made
   let closing = null;
+  // Edits whose image is being made, `closing` or not
+  const commits = new Set();
   // `from` is the editor open before, on another layer, whose panel this one
   // takes the place of
   const open = async (node, from = null) => {
@@ -4326,6 +4328,7 @@
     let finished;
     let made = false;
     current.committing = new Promise((done) => (finished = done));
+    commits.add(current);
     try {
       const settings = { ...current.settings };
       const { staged, scene } = current;
@@ -4403,6 +4406,7 @@
       current.failed = true;
     } finally {
       current.committing = null;
+      commits.delete(current);
       finished();
       if (!current.dirty && !current.again) showImage(current);
       hideOverlay(current, 2500);
@@ -6368,7 +6372,7 @@
   }).observe(document, { childList: true, subtree: true });
 
   // Work a reload for the toolbar's layout would lose (see toolbar.rs)
-  window.__ligma3dBusy = () => !!(opening || closing || edit?.dirty || edit?.dragging || edit?.committing);
+  window.__ligma3dBusy = () => !!(opening || closing || commits.size || edit?.dirty || edit?.dragging);
   // From Ligma: the setting when it changes
   window.__ligma3d = {
     siblings: (job, files) => waiting.get(job)?.(files.map(([name, value]) => [name.toLowerCase(), fromBase64(value)])),
