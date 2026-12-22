@@ -591,6 +591,7 @@ const PAGE_JS: &str = r##"(() => {
     html${ON_END} ${MAIN} { rotate: 90deg; }
     ${Object.entries(CORNERS).map(([position, [origin, by]]) => `html[${PLACED}="${position}"] ${MAIN} { transform-origin: ${origin}; translate: ${by}; }`).join("\n")}
     html${ON_END} ${MAIN} :is(button:not([data-tooltip^="set-tool-"]), fieldset) svg { rotate: -90deg; }
+    html${ON_END} ${MAIN} [data-testid="Pencil-tool"]::before { rotate: -90deg; }
     html[${PLACED}^="left"] ${MAIN} :is(button[data-testid$="-chevron"], ${PICKER} > span:last-child) svg { rotate: -180deg; }
     html[${PLACED}^="right"] ${MAIN} :is(button[data-testid$="-chevron"], ${PICKER} > span:last-child) svg { rotate: 0deg; }
     html${ON_END} ${OVER} { position: fixed !important; inset: auto !important; height: auto !important; bottom: calc((${edge("bottom")} + 12px) / ${zoom}) !important; }
@@ -971,6 +972,8 @@ const PAGE_JS: &str = r##"(() => {
   // that can only be viewed isn't reported again
   let sent = {};
   const declined = new Set();
+  // What it sent with icons it couldn't draw, tried once a page
+  const blanks = new Set();
   const report = () => {
     if (!inDesign()) return true;
     const toolbars = readToolbars();
@@ -978,7 +981,7 @@ const PAGE_JS: &str = r##"(() => {
     const sketch = (tools) => tools.map((tool) => [tool.key ?? tool.mode, tool.name, tool.images ?? outlined(tool.icon)]);
     const changed = Object.entries(toolbars)
       .map(([mode, slots]) => [mode, slots, signature(slots.map((slot) => [slot.id, sketch(slot.tools)]))])
-      .filter(([mode, , sig]) => sig !== known.tools[mode]);
+      .filter(([mode, , sig]) => sig !== known.tools[mode] && !blanks.has(sig));
     if (changed.some(([, , sig]) => declined.has(sig))) return true;
     let modes = readModes();
     const modesSig = modes && signature(sketch(modes));
@@ -1020,7 +1023,11 @@ const PAGE_JS: &str = r##"(() => {
   window.__ligmaToolbarKnown = (next, mine) => {
     learn(next);
     if (!mine) return;
-    for (const [mode, sig] of Object.entries(sent)) if (known.tools[mode] !== sig) declined.add(sig);
+    for (const [mode, sig] of Object.entries(sent)) {
+      const plain = sig.replace("?", "");
+      if (known.tools[mode] !== sig) declined.add(plain);
+      else if (sig !== plain) blanks.add(plain);
+    }
     sent = {};
     sends = 0;
     clearTimeout(resend);
@@ -1105,10 +1112,13 @@ const PAGE_JS: &str = r##"(() => {
     restyle();
     redraw();
     if (newly.length) {
-      // Left now, unless the page reloads first to wrap the toolbar, then
-      // as it's drawn again
-      if (patched || !late() || needless()) leave(newly);
-      else leaving = [...new Set([...leaving, ...newly])];
+      // Left now, unless there's no switch yet, or the page reloads first to
+      // wrap the toolbar: then as it's drawn
+      if ((shown || document.querySelector(TOGGLE)) && (patched || !late() || needless())) leave(newly);
+      else {
+        leaving = [...new Set([...leaving, ...newly])];
+        leaveByToggle();
+      }
     }
     if (!custom() || patched) return;
     if (late()) reloadWhenReady();

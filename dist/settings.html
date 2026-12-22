@@ -3388,7 +3388,7 @@
     saveLayout({ hidden });
   };
   // A group shown again gets back the tools hidden one by one before it
-  // was hidden
+  // was hidden, while Settings stays open
   const hiddenBefore = new Map();
   const toggleSlot = (slot, off) => {
     const keys = keysOf(slot);
@@ -3714,14 +3714,14 @@
     const from = spotOf();
     const middle = ([, , , [x, y, w, h]]) => [x + w / 2, y + h / 2];
     const [fx, fy] = middle(from);
-    // Ahead that way, the nearest, with straying to the side counting double
+    // Ahead that way, the nearest, with straying to the side counting triple
     let best = null;
     let bestScore = Infinity;
     for (const item of SPOTS) {
       const [x, y] = middle(item);
       const ahead = (x - fx) * way[0] + (y - fy) * way[1];
       if (item === from || ahead <= 1) continue;
-      const score = ahead + 2 * Math.abs((x - fx) * way[1] + (y - fy) * way[0]);
+      const score = ahead + 3 * Math.abs((x - fx) * way[1] + (y - fy) * way[0]);
       if (score < bestScore) [best, bestScore] = [item, score];
     }
     if (best) save(undefined, { toolbarPosition: best[0] }, $("toolbar-position"));
