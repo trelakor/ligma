@@ -145,20 +145,23 @@ pub struct Settings {
     /// In free (Starter) projects, hide the AI actions from that bar:
     /// Select area, Remove background, Edit with prompt and More
     pub hide_free_ai_actions: bool,
-    /// and put Ligma's own Remove background in their place, which works
-    /// on this device (macOS 14 and later, and Windows, see background.rs)
+    /// and put Ligma's own tools in their place, those of the ones below
+    /// that are on:
+    pub replace_free_ai_actions: bool,
+    /// Remove background, which works on this device (macOS 14
+    /// and later, and Windows, see background.rs)
     pub local_remove_background: bool,
     /// On a Mac with Apple silicon, remove backgrounds with BiRefNet, the
     /// model Windows uses, rather than Apple's Vision
     pub use_background_model: bool,
-    /// With `hide_free_ai_actions`, also put Ligma's own Vectorize in the
+    /// With `replace_free_ai_actions`, also put Ligma's own Vectorize in the
     /// image bar, which traces the image on this device (see vectorize.rs)
     pub local_vectorize: bool,
-    /// With `hide_free_ai_actions`, also put Ligma's own Select object in
+    /// With `replace_free_ai_actions`, also put Ligma's own Select object in
     /// the image bar, which picks out objects with a model on this device
     /// (see objects.rs)
     pub local_select_object: bool,
-    /// With `hide_free_ai_actions`, also put Ligma's own Spot healing in
+    /// With `replace_free_ai_actions`, also put Ligma's own Spot healing in
     /// the image bar, which fills what's painted over from the image around
     /// it (see heal.rs)
     pub local_heal: bool,
@@ -258,6 +261,7 @@ impl Default for Settings {
             three_d: true,
             color_adjustments: true,
             hide_free_ai_actions: true,
+            replace_free_ai_actions: true,
             local_remove_background: true,
             use_background_model: false,
             local_vectorize: true,

@@ -777,7 +777,6 @@
   .kb-note .buttons { display: flex; flex: none; gap: 6px; }
   .keycap.shared .keycap-key::after { content: ""; display: inline-block; width: 4px; height: 4px; margin-left: 4px; border-radius: 50%; background: var(--text-secondary); vertical-align: middle; }
 
-  .kb-section h2 + .section-hint { margin-top: -2px; }
   .kb-more {
     display: flex;
     align-items: center;
@@ -1085,13 +1084,14 @@
   </div>
 </nav>
 <main>
+  <!-- No description (.hint) on a setting unless AGENTS.md's Settings Descriptions allows it -->
   <div role="tabpanel" id="general" aria-labelledby="tab-general">
     <div class="page-title">General</div>
     <section>
       <h2>Home</h2>
-      <label class="row" data-keywords="start file browser recents starred drafts">
+      <label class="row" data-keywords="start file browser recents starred drafts search">
         <span class="label">Ligma's home page
-          <div class="hint">A faster home of Ligma's own, with starred files, Recents and search</div>
+          <div class="hint">Replaces Figma's home page with a faster one</div>
         </span>
         <input type="checkbox" class="switch" id="new-home">
       </label>
@@ -1101,13 +1101,13 @@
       </label>
       <label class="row nested" id="new-home-tab-search-row" data-keywords="new tab arc search launcher">
         <span class="label">Search in new tabs
-          <div class="hint">A new tab starts as search over the current tab, and opens what you pick</div>
+          <div class="hint">New tabs open a search over the current tab</div>
         </span>
         <input type="checkbox" class="switch" id="new-home-tab-search">
       </label>
-      <label class="row" data-keywords="new old file browser">
+      <label class="row" data-keywords="new old file browser usual">
         <span class="label">Use the classic home page
-          <div class="hint">Keeps Figma's usual home page on accounts trying its new one</div>
+          <div class="hint">For accounts Figma has moved to its new home page</div>
         </span>
         <input type="checkbox" class="switch" id="classic-home">
       </label>
@@ -1115,9 +1115,7 @@
     <section>
       <h2>Notifications</h2>
       <label class="row" data-keywords="bell alerts comments replies mentions invites desktop">
-        <span class="label">Show Figma notifications
-          <div class="hint">Comments, mentions, invites and the rest of Figma's bell, on your desktop</div>
-        </span>
+        <span class="label">Show Figma notifications</span>
         <input type="checkbox" class="switch" id="figma-notifications">
       </label>
     </section>
@@ -1127,10 +1125,8 @@
     <div class="page-title">Appearance</div>
     <section>
       <h2>Interface</h2>
-      <div class="row" data-keywords="zoom size bigger smaller larger text">
-        <span class="label">Interface scale
-          <div class="hint">Zooms Figma and Ligma's windows together</div>
-        </span>
+      <div class="row" data-keywords="zoom size bigger smaller larger text windows">
+        <span class="label">Interface scale</span>
         <span class="stepper">
           <button class="icon-button" id="scale-down" title="Smaller" aria-label="Smaller">
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round"><path d="M4 8h8"/></svg>
@@ -1141,16 +1137,12 @@
           </button>
         </span>
       </div>
-      <div class="row" id="interface-font-row" data-keywords="font typeface typography text google fonts inter installed">
-        <span class="label">Font
-          <div class="hint">For Figma's interface and Ligma's windows, not your designs</div>
-        </span>
+      <div class="row" id="interface-font-row" data-keywords="font typeface typography text google fonts inter installed interface windows">
+        <span class="label">Font</span>
         <button type="button" class="picker font-picker" id="interface-font" aria-haspopup="dialog" aria-expanded="false"><span class="picker-label"></span><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m5.5 7 2.5 2.5L10.5 7" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
       </div>
-      <label class="row" id="system-title-bar-row" data-keywords="window decorations frame kde gnome titlebar" hidden>
-        <span class="label">Use system title bar
-          <div class="hint">In new windows, and after Ligma restarts</div>
-        </span>
+      <label class="row" id="system-title-bar-row" data-keywords="window decorations frame kde gnome titlebar restart" hidden>
+        <span class="label">Use system title bar<span class="tag">New windows only</span></span>
         <input type="checkbox" class="switch" id="system-title-bar">
       </label>
     </section>
@@ -1160,7 +1152,7 @@
     </section>
     <section>
       <h2 id="themes-heading">Themes</h2>
-      <div class="hint section-hint">One for light mode, one for dark. They color Figma's interface, not the canvas.</div>
+      <div class="hint section-hint">Pick one for light mode and one for dark</div>
       <div class="themes" id="themes" aria-labelledby="themes-heading" data-unit data-keywords="colors palette light dark mode"></div>
     </section>
   </div>
@@ -1169,11 +1161,10 @@
     <div class="page-title">App Icon</div>
     <section>
       <h2>Current icon</h2>
-      <div class="current-icon" data-unit data-keywords="dock taskbar logo">
+      <div class="current-icon" data-unit data-keywords="dock finder taskbar start menu logo">
         <img id="app-icon-current" src="app-icon-macos.png" alt="">
         <span class="label">
           <span class="name" id="app-icon-name"></span>
-          <span class="hint" id="app-icon-hint">In the Dock and Finder, and kept after updates</span>
           <span class="hint" id="app-icon-error" role="alert" hidden></span>
         </span>
         <button class="button" id="app-icon-reset">Use Ligma's icon</button>
@@ -1187,46 +1178,38 @@
     <section>
       <h2>Tabs</h2>
       <label class="row" data-keywords="restore session startup launch">
-        <span class="label">Reopen tabs from last time
-          <div class="hint">Each loads when you select it</div>
-        </span>
+        <span class="label">Reopen tabs from last time</span>
         <input type="checkbox" class="switch" id="restore">
       </label>
       <label class="row" data-keywords="hover thumbnail card">
-        <span class="label">Preview tabs on hover
-          <div class="hint">Shows how a tab last looked</div>
-        </span>
+        <span class="label">Preview tabs on hover</span>
         <input type="checkbox" class="switch" id="previews">
       </label>
       <label class="row" data-keywords="side by side two files compare">
         <span class="label">Split view
-          <div class="hint">Two files side by side, from a tab's menu or by dragging a tab onto the canvas</div>
+          <div class="hint">Drag a tab onto the canvas, or use its menu</div>
         </span>
         <input type="checkbox" class="switch" id="split-view">
       </label>
       <label class="row nested" id="uniform-split-row" data-keywords="split view layers properties">
         <span class="label">Share panels and toolbar
-          <div class="hint">One set of panels for both files, so objects drag between them</div>
+          <div class="hint">Also lets you drag objects between the files</div>
         </span>
         <input type="checkbox" class="switch" id="uniform-split">
       </label>
     </section>
     <section>
       <h2>Memory</h2>
-      <label class="row" data-keywords="sleep performance ram unload">
-        <span class="label">Put hidden tabs to sleep
-          <div class="hint">Frees a hidden tab's memory. It reloads when selected.</div>
-        </span>
+      <label class="row" data-keywords="sleep performance ram unload free memory reload">
+        <span class="label">Put hidden tabs to sleep</span>
         <input type="checkbox" class="switch" id="sleep">
       </label>
       <label class="row nested" id="sleep-after-row" data-keywords="minutes timeout">
         <span class="label">After being hidden for</span>
         <span class="field scrub"><input type="number" id="sleep-after" min="1" step="1">min</span>
       </label>
-      <label class="row nested" id="limit-row" data-keywords="maximum">
-        <span class="label">Limit hidden tabs kept loaded
-          <div class="hint">Past the limit, the oldest sleeps first</div>
-        </span>
+      <label class="row nested" id="limit-row" data-keywords="maximum oldest sleep">
+        <span class="label">Limit hidden tabs kept loaded</span>
         <input type="checkbox" class="switch" id="limit">
       </label>
       <label class="row nested" id="max-hidden-row" data-keywords="maximum limit">
@@ -1234,14 +1217,12 @@
         <span class="field scrub"><input type="number" id="max-hidden" min="0" step="1">tabs</span>
       </label>
       <label class="row nested" id="snapshots-row" data-keywords="loading screen snapshot">
-        <span class="label">Show last image while a tab reloads
-          <div class="hint">In place of Figma's loading screen</div>
-        </span>
+        <span class="label">Show last image while a tab reloads</span>
         <input type="checkbox" class="switch" id="snapshots">
       </label>
       <label class="row" data-keywords="games gaming performance ram sleep">
         <span class="label">Game mode
-          <div class="hint">Every tab sleeps while a game is in front</div>
+          <div class="hint">Puts every tab to sleep while a game is focused</div>
         </span>
         <input type="checkbox" class="switch" id="game-mode">
       </label>
@@ -1253,9 +1234,7 @@
     <section>
       <h2>Toolbar</h2>
       <div class="row stack" data-keywords="mode switch dev mode">
-        <span class="label">Modes to switch between
-          <div class="hint">In the toolbar's switch, also changed by right-clicking it. Hiding one reloads open files.</div>
-        </span>
+        <span class="label">Modes to switch between<span class="tag">Hiding reloads open files</span></span>
         <div class="chips" role="group" aria-label="Modes to switch between">
           <label class="chip"><input type="checkbox" id="mode-draw"><span class="box"></span>Draw</label>
           <label class="chip"><input type="checkbox" id="mode-design"><span class="box"></span>Design</label>
@@ -1265,28 +1244,26 @@
       </div>
       <label class="row" data-keywords="pencil procreate draw tool">
         <span class="label">Lasso fill<span class="tag">Editable files</span>
-          <div class="hint">Under Pencil: draw around an area to fill it, like Procreate</div>
+          <div class="hint">Draw around an area to fill it. Found under Pencil.</div>
         </span>
         <input type="checkbox" class="switch" id="lasso-fill">
       </label>
-      <label class="row" data-keywords="effects repeater disintegrate shatter bitcrush pixelate glitch dither halftone liquify warp extrude brush shape fill blend kaleidoscope">
+      <label class="row" data-keywords="effects repeater disintegrate shatter bitcrush pixelate glitch dither halftone liquify warp extrude brush shape fill blend kaleidoscope layers">
         <span class="label">Effects<span class="tag">Editable files</span>
-          <div class="hint">A button after Actions with 32 effects made right in the file, as layers you can change later</div>
+          <div class="hint">Adds a toolbar button with 32 editable effects</div>
         </span>
         <input type="checkbox" class="switch" id="effects-library">
       </label>
     </section>
     <section>
       <h2>Layers</h2>
-      <label class="row" data-keywords="thumbnail layers panel">
-        <span class="label">Show layer previews<span class="tag">Reloads open files</span>
-          <div class="hint">A thumbnail of each layer, in every mode. Large files may feel slower.</div>
-        </span>
+      <label class="row" data-keywords="thumbnail layers panel slower performance">
+        <span class="label">Show layer previews<span class="tag">Reloads open files</span><span class="tag">Slower in large files</span></span>
         <input type="checkbox" class="switch" id="layer-previews">
       </label>
-      <label class="row">
+      <label class="row" data-keywords="rainbow icons guide">
         <span class="label">Color frames
-          <div class="hint">Frames in the layers panel take turns through the rainbow, on their icons, with a guide in their color down everything in them. Frames inside a frame are a shade darker, so it's clear where each one starts and ends.</div>
+          <div class="hint">Colors frames in the layers panel to show nesting</div>
         </span>
         <input type="checkbox" class="switch" id="frame-colors">
       </label>
@@ -1294,18 +1271,16 @@
         <span class="label">Palette</span>
         <button type="button" class="picker" id="frame-palette" aria-haspopup="listbox" aria-expanded="false" data-options='[["rainbow","Rainbow","linear-gradient(90deg, oklch(0.78 0.15 25) 0% 17%, oklch(0.78 0.15 60) 17% 33%, oklch(0.78 0.15 95) 33% 50%, oklch(0.78 0.15 150) 50% 67%, oklch(0.78 0.15 240) 67% 83%, oklch(0.78 0.15 305) 83% 100%)"],["sunset","Sunset","linear-gradient(90deg, oklch(0.83 0.15 345) 0% 25%, oklch(0.72 0.15 18) 25% 50%, oklch(0.83 0.15 52) 50% 75%, oklch(0.72 0.15 85) 75% 100%)"],["ocean","Ocean","linear-gradient(90deg, oklch(0.83 0.15 170) 0% 25%, oklch(0.72 0.15 207) 25% 50%, oklch(0.83 0.15 243) 50% 75%, oklch(0.72 0.15 280) 75% 100%)"],["forest","Forest","linear-gradient(90deg, oklch(0.83 0.15 95) 0% 25%, oklch(0.72 0.15 125) 25% 50%, oklch(0.83 0.15 155) 50% 75%, oklch(0.72 0.15 185) 75% 100%)"],["aurora","Aurora","linear-gradient(90deg, oklch(0.83 0.15 150) 0% 25%, oklch(0.72 0.15 203) 25% 50%, oklch(0.83 0.15 257) 50% 75%, oklch(0.72 0.15 310) 75% 100%)"],["candy","Candy","linear-gradient(90deg, oklch(0.83 0.15 280) 0% 25%, oklch(0.72 0.15 313) 25% 50%, oklch(0.83 0.15 347) 50% 75%, oklch(0.72 0.15 20) 75% 100%)"],["ember","Ember","linear-gradient(90deg, oklch(0.83 0.15 15) 0% 25%, oklch(0.72 0.15 43) 25% 50%, oklch(0.83 0.15 72) 50% 75%, oklch(0.72 0.15 100) 75% 100%)"]]'><span class="picker-label"></span><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m5.5 7 2.5 2.5L10.5 7" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
       </label>
-      <label class="row nested" id="frame-tint-row">
-        <span class="label">Tint rows
-          <div class="hint">Each layer's row also takes a light wash of its frame's color, fading toward its name. Hover and selection take its color too, instead of grey and blue.</div>
-        </span>
+      <label class="row nested" id="frame-tint-row" data-keywords="layer color wash hover selection">
+        <span class="label">Tint rows</span>
         <input type="checkbox" class="switch" id="frame-tint">
       </label>
     </section>
     <section>
       <h2>Code</h2>
-      <label class="row" data-keywords="tailwind react css export dev mode">
-        <span class="label">Copy as code without Dev Mode<span class="tag">Editable files</span>
-          <div class="hint">Tailwind and React in the right-click menu on every plan, in files opened after</div>
+      <label class="row" data-keywords="tailwind react css export dev mode plan">
+        <span class="label">Copy as code without Dev Mode<span class="tag">Editable files</span><span class="tag">Newly opened files</span>
+          <div class="hint">Adds Tailwind and React to the right-click menu</div>
         </span>
         <input type="checkbox" class="switch" id="copy-as-code">
       </label>
@@ -1316,10 +1291,8 @@
     <div class="page-title">Images</div>
     <section>
       <h2>Image bar</h2>
-      <label class="row" data-keywords="toolbar buttons labels compact">
-        <span class="label">Icons only
-          <div class="hint">The bar above a selected image shows names on hover</div>
-        </span>
+      <label class="row" data-keywords="toolbar buttons labels compact names hover">
+        <span class="label">Icons only</span>
         <input type="checkbox" class="switch" id="image-bar-icons">
       </label>
     </section>
@@ -1327,80 +1300,72 @@
       <h2>Adjustments</h2>
       <label class="row" data-keywords="exposure contrast sliders clipboard copy paste">
         <span class="label">Copy and paste adjustments
-          <div class="hint" id="adjustments-hint">MOD+Shift+C copies an image's sliders. MOD+Shift+V pastes them onto selected images.</div>
+          <div class="hint" id="adjustments-hint">MOD+Shift+C to copy, MOD+Shift+V to paste</div>
         </span>
         <input type="checkbox" class="switch" id="adjustments-clipboard">
       </label>
       <label class="row nested" id="adjustments-bar-row" data-keywords="image bar">
-        <span class="label">Show in the image bar
-          <div class="hint">After Crop</div>
-        </span>
+        <span class="label">Show in the image bar</span>
         <input type="checkbox" class="switch" id="adjustments-bar">
       </label>
       <label class="row" data-keywords="levels curves clarity texture dehaze sharpen vibrance hue saturation color balance black white photo filter channel mixer lookup lut cube selective vignette invert picker">
         <span class="label">Ligma adjustments
-          <div class="hint">Levels, Curves, Clarity, Hue/Saturation and more under the image picker's sliders</div>
+          <div class="hint">Adds Levels, Curves, Clarity and more to the image picker</div>
         </span>
         <input type="checkbox" class="switch" id="color-adjustments">
       </label>
     </section>
     <section>
       <h2>3D models</h2>
-      <label class="row" data-keywords="3d model glb gltf obj fbx stl drop import rotate light after effects">
+      <label class="row" data-keywords="3d model glb gltf obj fbx stl drop import rotate light after effects scale">
         <span class="label">Place 3D models
-          <div class="hint">Drop GLB, glTF, OBJ, FBX or STL files on the canvas to rotate, scale and light them</div>
+          <div class="hint">Drop GLB, glTF, OBJ, FBX or STL files on the canvas</div>
         </span>
         <input type="checkbox" class="switch" id="three-d">
       </label>
     </section>
     <section>
-      <h2>AI actions</h2>
-      <label class="row" data-keywords="free plan remove background select area local on device">
-        <span class="label">Hide in free projects
-          <div class="hint" id="hide-free-ai-actions-hint">Hides Select area, Remove background, Edit with prompt and More</div>
-        </span>
+      <h2>AI actions in free files</h2>
+      <label class="row" data-keywords="plan starter projects select area remove background edit with prompt more">
+        <span class="label">Hide Figma's AI actions</span>
         <input type="checkbox" class="switch" id="hide-free-ai-actions">
+      </label>
+      <label class="row" id="replace-free-ai-actions-row" data-keywords="plan starter projects image tools local on device">
+        <span class="label">Replace them with Ligma's</span>
+        <input type="checkbox" class="switch" id="replace-free-ai-actions">
       </label>
       <label class="row nested" id="local-select-object-row" data-keywords="isolate erase sam segment" hidden>
         <span class="label">Select objects
-          <div class="hint">Point at an object to isolate or erase it, in place of Select area</div>
+          <div class="hint">Point at an object to isolate or erase it</div>
         </span>
         <input type="checkbox" class="switch" id="local-select-object">
       </label>
-      <label class="row nested" id="local-remove-background-row" data-keywords="cutout subject vision birefnet">
-        <span class="label">Remove backgrounds
-          <div class="hint" id="local-remove-background-hint">With Apple's Vision, as Preview does. Needs macOS 14 or later.</div>
-        </span>
+      <label class="row nested" id="local-remove-background-row" data-keywords="cutout subject vision birefnet apple">
+        <span class="label">Remove backgrounds<span class="tag" id="local-remove-background-tag">macOS 14 or later</span></span>
         <input type="checkbox" class="switch" id="local-remove-background">
       </label>
       <label class="row nested deeper" id="use-background-model-row" data-keywords="birefnet vision model" hidden>
-        <span class="label">Use BiRefNet instead of Vision
-          <div class="hint">The open model Ligma uses on Windows and Linux</div>
-        </span>
+        <span class="label">Use BiRefNet instead of Vision<span class="tag">Downloads a model</span></span>
         <input type="checkbox" class="switch" id="use-background-model">
       </label>
-      <label class="row nested" id="local-vectorize-row" data-keywords="vector trace svg shapes">
-        <span class="label">Vectorize
-          <div class="hint">Turns the image into flat-colored shapes you can recolor</div>
-        </span>
+      <label class="row nested" id="local-vectorize-row" data-keywords="vector trace svg shapes flat recolor">
+        <span class="label">Vectorize</span>
         <input type="checkbox" class="switch" id="local-vectorize">
       </label>
-      <label class="row nested" id="local-heal-row" data-keywords="heal retouch photoshop remove object inpaint">
+      <label class="row nested" id="local-heal-row" data-keywords="heal retouch photoshop remove object inpaint fill">
         <span class="label">Spot healing
-          <div class="hint">Paint over a spot or object to fill it from the image around it</div>
+          <div class="hint">Paint over something to remove it</div>
         </span>
         <input type="checkbox" class="switch" id="local-heal">
       </label>
-      <label class="row nested" id="local-upscale-row" data-keywords="enlarge resolution sharpen 2x 4x" hidden>
-        <span class="label">Upscale
-          <div class="hint">2 or 4 times as large and sharper, as a photo, an illustration or fast</div>
-        </span>
+      <label class="row nested" id="local-upscale-row" data-keywords="enlarge resolution sharpen 2x 4x larger sharper photo illustration fast" hidden>
+        <span class="label">Upscale</span>
         <input type="checkbox" class="switch" id="local-upscale">
       </label>
     </section>
     <section class="models" data-keywords="download models storage disk">
       <h2>Models</h2>
-      <div class="hint section-hint">Downloaded the first time they're needed, or here ahead of time</div>
+      <div class="hint section-hint">Downloaded when first needed</div>
       <div class="row" id="objects-model-row" data-keywords="sam select objects" hidden>
         <span class="label">Object model
           <div class="hint" id="objects-model-hint"></div>
@@ -1438,25 +1403,19 @@
     <div class="page-title">Plugins</div>
     <section>
       <h2>Left sidebar</h2>
-      <label class="row" data-keywords="rail">
-        <span class="label">Show plugins
-          <div class="hint">Your development and saved plugins, one click to run</div>
-        </span>
+      <label class="row" data-keywords="rail development saved">
+        <span class="label">Show plugins</span>
         <input type="checkbox" class="switch" id="rail-plugins">
       </label>
-      <label class="row" data-keywords="rail">
-        <span class="label">Show widgets
-          <div class="hint">Your saved widgets, one click to put on the canvas</div>
-        </span>
+      <label class="row" data-keywords="rail saved">
+        <span class="label">Show widgets</span>
         <input type="checkbox" class="switch" id="rail-widgets">
       </label>
     </section>
     <section>
       <h2>Actions menu</h2>
-      <label class="row" data-keywords="widgets tab">
-        <span class="label">Open on Plugins &amp; widgets
-          <div class="hint">Rather than on All</div>
-        </span>
+      <label class="row" data-keywords="widgets tab all">
+        <span class="label">Open on Plugins &amp; widgets</span>
         <input type="checkbox" class="switch" id="actions-plugins-tab">
       </label>
     </section>
@@ -1464,7 +1423,7 @@
       <h2>Development plugins</h2>
       <div class="row" data-keywords="manifest import local dev">
         <span class="label">Import plugin from manifest<span class="tag">Editable files</span>
-          <div class="hint">They aren't sandboxed like in the Figma app, so only import plugins you trust</div>
+          <div class="hint">Not sandboxed, so only import plugins you trust</div>
         </span>
         <button class="button" id="import-plugin">Import…</button>
       </div>
@@ -1506,9 +1465,9 @@
     <div class="page-title">AI Tools</div>
     <section id="ai-tools">
       <h2>MCP server</h2>
-      <label class="row" data-keywords="mcp figwright claude code cursor codex agent">
+      <label class="row" data-keywords="mcp figwright claude code cursor codex agent server">
         <span class="label">Connect AI tools to your files<span class="tag">Editable files</span>
-          <div class="hint">Claude Code, Cursor, Codex and others read and edit open files, through Figwright's MCP server</div>
+          <div class="hint">Lets Claude Code, Cursor, Codex and others read and edit open files</div>
         </span>
         <input type="checkbox" class="switch" id="ligma-mcp">
       </label>
@@ -1523,12 +1482,12 @@
       <div id="mcp-clients"></div>
       <div class="row empty" id="no-mcp-clients" hidden>
         <span class="label">No AI tools found
-          <div class="hint">Add the MCP server to yours by hand, below</div>
+          <div class="hint">Set yours up by hand below</div>
         </span>
       </div>
       <details class="manual" data-unit data-keywords="json npx node config command manual">
         <summary><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 4.5 10 8l-3.5 3.5"/></svg>Set up by hand</summary>
-        <div class="hint">For an AI tool not listed above, add this to its MCP settings. It starts the server with npx, which needs Node.js 20.19 or later.</div>
+        <div class="hint">Add this to your AI tool's MCP settings. Needs Node.js 20.19 or later.</div>
         <div class="snippet">
           <div class="snippet-head"><span>JSON</span><button class="icon-button" id="copy-mcp-json" title="Copy" aria-label="Copy JSON"></button></div>
           <pre id="mcp-json"></pre>
@@ -1545,27 +1504,23 @@
     <div class="page-title">Discord</div>
     <section>
       <h2>Rich Presence</h2>
-      <label class="row" data-keywords="status profile activity">
-        <span class="label">Show what you're working on
-          <div class="hint">The open file, where you are in it and your tool, on your profile</div>
-        </span>
+      <label class="row" data-keywords="status profile activity open file tool">
+        <span class="label">Show what you're working on</span>
         <input type="checkbox" class="switch" id="discord">
       </label>
-      <label class="row nested" id="discord-file-row" data-keywords="privacy name">
-        <span class="label">Show file name
-          <div class="hint">Off, it says “Editing a file”</div>
-        </span>
+      <label class="row nested" id="discord-file-row" data-keywords="privacy name editing">
+        <span class="label">Show file name</span>
         <input type="checkbox" class="switch" id="discord-file">
       </label>
       <label class="row nested deeper" id="discord-hide-files-row" data-keywords="privacy private">
         <span class="label">Hide files by default
-          <div class="hint">Show each one from its tab's menu</div>
+          <div class="hint">Show individual files from their tab's menu</div>
         </span>
         <input type="checkbox" class="switch" id="discord-hide-files">
       </label>
       <div class="row nested deeper stack" id="discord-where-row" data-keywords="page slide chat asset webpage figjam make buzz sites">
         <span class="label">Show where you are
-          <div class="hint">The page, slide, chat, asset or webpage, under the file's name</div>
+          <div class="hint">The open page, slide, chat, asset or webpage</div>
         </span>
         <div class="chips" role="group" aria-label="Show where you are in">
           <label class="chip" title="Page in Figma Design"><input type="checkbox" id="discord-page"><span class="box"></span>Design</label>
@@ -1577,9 +1532,7 @@
         </div>
       </div>
       <label class="row nested" id="discord-tool-row" data-keywords="icon">
-        <span class="label">Show selected tool
-          <div class="hint">Its icon, named on hover</div>
-        </span>
+        <span class="label">Show selected tool</span>
         <input type="checkbox" class="switch" id="discord-tool">
       </label>
     </section>
@@ -1587,13 +1540,13 @@
       <h2>Invites</h2>
       <label class="row" id="discord-invites-row" data-keywords="join friends">
         <span class="label">Invites to files
-          <div class="hint">Discord friends with access in Figma can join the open file</div>
+          <div class="hint">Friends need access to the file in Figma</div>
         </span>
         <input type="checkbox" class="switch" id="discord-invites">
       </label>
       <label class="row nested" id="discord-join-requests-row" data-keywords="join friends ask">
         <span class="label">Ask me about join requests
-          <div class="hint">Off, requests only show in Discord</div>
+          <div class="hint">When off, requests only show in Discord</div>
         </span>
         <input type="checkbox" class="switch" id="discord-join-requests">
       </label>
@@ -1604,13 +1557,11 @@
     <div class="page-title">Figma Flags</div>
     <section id="figma-flags">
       <div class="row" data-keywords="feature flags experiments ab tests a/b statsig rollout beta hidden features labs">
-        <span class="label">Turn Figma's features on or off, including ones it's still testing
-          <div class="hint">Descriptions come from trelakor/figma-flags on GitHub</div>
-        </span>
+        <span class="label">Turn Figma's features on or off, including ones it's still testing</span>
       </div>
       <div class="flag-warning" role="note">
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7.13 2.5a1 1 0 0 1 1.74 0l5.2 9a1 1 0 0 1-.87 1.5H2.8a1 1 0 0 1-.87-1.5z"/><path d="M8 6.5v2.5M8 11h.01"/></svg>
-        <span><b>Experimental.</b> Flags are Figma's internal switches, so many won't change anything you can see, and some can break features or stop files from opening. Change a few at a time, and use Reset All if something goes wrong.</span>
+        <span><b>Experimental.</b> Many flags do nothing visible, and some can break features or stop files from opening. If something goes wrong, use Reset All.</span>
       </div>
       <div class="flag-source">
         <span class="hint" id="flag-source" aria-live="polite"></span>
@@ -1648,10 +1599,8 @@
   <div role="tabpanel" id="whats-new" aria-labelledby="tab-whats-new" hidden>
     <div class="page-title">What's New</div>
     <section>
-      <label class="row" data-keywords="changelog release notes updates history version popup">
-        <span class="label">Show after updates
-          <div class="hint">What changed since the version you last used, the first time Ligma opens after an update</div>
-        </span>
+      <label class="row" data-keywords="changelog release notes updates history version popup what changed">
+        <span class="label">Show after updates</span>
         <input type="checkbox" class="switch" id="whats-new-after-updates">
       </label>
     </section>
@@ -1662,10 +1611,8 @@
     <div class="page-title">About</div>
     <section>
       <h2>Updates</h2>
-      <div class="row" data-keywords="version upgrade">
-        <span class="label"><span id="version">Ligma</span>
-          <div class="hint">Checked on launch and every 6 hours</div>
-        </span>
+      <div class="row" data-keywords="version upgrade automatic">
+        <span class="label"><span id="version">Ligma</span></span>
         <button class="button" id="check-updates">Check for Updates</button>
       </div>
     </section>
@@ -1673,7 +1620,7 @@
       <h2>Help</h2>
       <div class="row" data-keywords="bug issue feedback github log support">
         <span class="label">Report a problem
-          <div class="hint">Opens a GitHub issue with your system and log, for you to edit before sending</div>
+          <div class="hint">Opens a GitHub issue with your system info and log to review</div>
         </span>
         <button class="button" id="report">Report…</button>
       </div>
@@ -1801,7 +1748,7 @@
     });
   }
   for (const el of document.querySelectorAll(".picker[data-options]")) picker(el);
-  const fields = ["restore", "system-title-bar", "previews", "split-view", "uniform-split", "sleep", "sleep-after", "limit", "max-hidden", "snapshots", "game-mode", "figma-notifications", "whats-new-after-updates", "discord", "discord-file", "discord-hide-files", "discord-tool", "discord-invites", "discord-join-requests", "rail-plugins", "rail-widgets", "actions-plugins-tab", "layer-previews", "frame-colors", "frame-palette", "frame-tint", "adjustments-clipboard", "adjustments-bar", "color-adjustments", "three-d", "hide-free-ai-actions", "local-remove-background", "use-background-model", "local-vectorize", "local-select-object", "local-heal", "local-upscale", "image-bar-icons", "copy-as-code", "lasso-fill", "effects-library", "classic-home", "new-home", "new-home-start", "new-home-tab-search", "ligma-mcp"];
+  const fields = ["restore", "system-title-bar", "previews", "split-view", "uniform-split", "sleep", "sleep-after", "limit", "max-hidden", "snapshots", "game-mode", "figma-notifications", "whats-new-after-updates", "discord", "discord-file", "discord-hide-files", "discord-tool", "discord-invites", "discord-join-requests", "rail-plugins", "rail-widgets", "actions-plugins-tab", "layer-previews", "frame-colors", "frame-palette", "frame-tint", "adjustments-clipboard", "adjustments-bar", "color-adjustments", "three-d", "hide-free-ai-actions", "replace-free-ai-actions", "local-remove-background", "use-background-model", "local-vectorize", "local-select-object", "local-heal", "local-upscale", "image-bar-icons", "copy-as-code", "lasso-fill", "effects-library", "classic-home", "new-home", "new-home-start", "new-home-tab-search", "ligma-mcp"];
   // Where you are in the file, per product: switch and setting
   const whereFields = {
     "discord-page": "discordShowPage",
@@ -1830,9 +1777,7 @@
   $("system-title-bar-row").hidden = !navigator.userAgent.includes("Linux");
   // Removing backgrounds uses macOS's Vision, or on Windows and Linux a
   // model downloaded the first time
-  if (!macos) {
-    $("local-remove-background-hint").textContent = "With BiRefNet, an open model";
-  }
+  if (!macos) $("local-remove-background-tag").remove();
   // The chips' checkmark
   for (const box of document.querySelectorAll(".chip .box")) box.innerHTML = '<svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m3.5 8.5 3 3 6-7"/></svg>';
   // The platform's shortcuts
@@ -2400,7 +2345,6 @@
     img.style.maskSize = "100% 100%";
   };
   const iconName = (id) => LIGMA_APP_ICONS.find((icon) => icon.id === id)?.name ?? "Ligma";
-  if (!macos) $("app-icon-hint").textContent = "On the taskbar and in the Start menu, and kept after updates";
   const iconChoices = [];
   $("app-icon-collections").replaceChildren(...LIGMA_APP_ICON_COLLECTIONS.map((collection) => {
     const section = node("section");
@@ -2560,6 +2504,7 @@
     $("color-adjustments").checked = settings.colorAdjustments;
     $("three-d").checked = settings.threeD;
     $("hide-free-ai-actions").checked = settings.hideFreeAiActions;
+    $("replace-free-ai-actions").checked = settings.replaceFreeAiActions;
     $("local-remove-background").checked = settings.localRemoveBackground;
     $("use-background-model").checked = settings.useBackgroundModel;
     $("local-vectorize").checked = settings.localVectorize;
@@ -2575,6 +2520,7 @@
     $("new-home-start").value = settings.ligmaHomeStart;
     $("new-home-tab-search").checked = settings.ligmaHomeNewTabSearch;
     $("ligma-mcp").checked = settings.ligmaMcp;
+    const replacing = settings.hideFreeAiActions && settings.replaceFreeAiActions;
     // Without sleep nothing is unloaded, so the other memory options do nothing
     for (const [id, enabled] of [
       ["sleep-after-row", sleeping],
@@ -2583,12 +2529,13 @@
       ["snapshots-row", sleeping],
       ["uniform-split-row", settings.splitView],
       ["adjustments-bar-row", settings.adjustmentsClipboard],
-      ["local-remove-background-row", settings.hideFreeAiActions],
-      ["use-background-model-row", settings.hideFreeAiActions && settings.localRemoveBackground],
-      ["local-vectorize-row", settings.hideFreeAiActions],
-      ["local-select-object-row", settings.hideFreeAiActions],
-      ["local-heal-row", settings.hideFreeAiActions],
-      ["local-upscale-row", settings.hideFreeAiActions],
+      ["replace-free-ai-actions-row", settings.hideFreeAiActions],
+      ["local-remove-background-row", replacing],
+      ["use-background-model-row", replacing && settings.localRemoveBackground],
+      ["local-vectorize-row", replacing],
+      ["local-select-object-row", replacing],
+      ["local-heal-row", replacing],
+      ["local-upscale-row", replacing],
       ["mcp-status-row", settings.ligmaMcp],
       ["new-home-start-row", settings.ligmaHome],
       ["new-home-tab-search-row", settings.ligmaHome],
@@ -2670,6 +2617,7 @@
       colorAdjustments: $("color-adjustments").checked,
       threeD: $("three-d").checked,
       hideFreeAiActions: $("hide-free-ai-actions").checked,
+      replaceFreeAiActions: $("replace-free-ai-actions").checked,
       localRemoveBackground: $("local-remove-background").checked,
       useBackgroundModel: $("use-background-model").checked,
       localVectorize: $("local-vectorize").checked,
@@ -2815,9 +2763,7 @@
       hint = `Installed, ${megabytes(state.bytes)}`;
       button.textContent = "Remove";
     } else {
-      const what = MODELS[name].what + (macos ? " and ONNX Runtime to run it" : "");
-      const from = name === "upscale" ? "GitHub" : macos ? "Hugging Face and GitHub" : "Hugging Face";
-      hint = `${what}, ${megabytes(state.bytes)} from ${from}`;
+      hint = `${MODELS[name].what}, ${megabytes(state.bytes)}`;
       button.textContent = "Download";
     }
     $(`${name}-model-hint`).textContent = hint;
@@ -2916,18 +2862,16 @@
     let hint = "";
     if (status.on && status.files === 0) {
       text = "No files open";
-      hint = "Files connect once they're open in a tab";
     } else if (status.on && status.refused) {
       text = "The MCP server is another version";
       hint = `Ligma needs Figwright ${status.version}. Update your AI tool below, then restart it`;
     } else if (status.on && status.connected === 0) {
       text = "Waiting for the MCP server";
-      hint = "Your AI tool starts it once it's added there";
+      hint = "Add it to your AI tool below";
     } else if (status.on) {
       text = status.connected === status.files
         ? `Connected: ${files(status.connected)}`
         : `Connected: ${status.connected} of ${files(status.files)}`;
-      hint = `Figwright ${status.version}`;
     }
     $("mcp-status").textContent = text;
     $("mcp-status-hint").textContent = hint;
@@ -3490,7 +3434,7 @@
       const head = node("div", { className: "flag-group", id: `flag-group-${id}`, textContent: AREA_NAMES[id] });
       head.append(n);
       group.append(head);
-      if (id === EXPERIMENTS) group.append(node("div", { className: "hint", textContent: "Figma's A/B tests, including those it isn't running for you" }));
+      if (id === EXPERIMENTS) group.append(node("div", { className: "hint", textContent: "Figma's A/B tests, including ones you're not in" }));
       const size = inArea.filter(hasSwitch).length;
       group.append(...inArea.map((name) => flagRow(name, id)));
       const more = size < inArea.length ? node("button", { type: "button", className: "kb-more flag-more" }, `${MORE}<span></span>`) : null;

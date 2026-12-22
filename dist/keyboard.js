@@ -147,22 +147,6 @@
   const moreLabel = (key) => catalog()?.more.find((action) => action.name === key)?.label ?? catalog()?.held?.find((action) => action.name === key)?.label;
   const labelOf = (key) => ligmaAction(key)?.label ?? figmaAction(key)?.label ?? moreLabel(key) ?? humanize(key);
 
-  // What Ligma's own do
-  const LIGMA_INFO = {
-    "new-tab": "Opens a new tab on Home, or Figma's files",
-    "close-tab": "Closes the tab you're on, or settings when they have focus",
-    "close-other-tabs": "Closes every tab in the window but the one you're on",
-    "next-tab": "Shows the tab to the right, round to the first after the last",
-    "previous-tab": "Shows the tab to the left, round to the last before the first",
-    home: "Shows the Home tab",
-    "last-tab": "Shows the window's last tab",
-    "reload-tab": "Loads the tab you're on again",
-    "pin-tab": "Pins the tab you're on to the left, or unpins it",
-    "copy-link": "Copies the link to the tab's file",
-    "open-in-browser": "Opens the tab's file in your web browser",
-    "move-to-new-window": "Moves the tab you're on to a window of its own",
-    settings: "Opens Ligma's settings",
-  };
   // What Figma knows of an action (`describe` in keyboard.rs): where it is
   // in its menus, what else Actions search finds it by, and whether it
   // needs edit access
@@ -184,15 +168,12 @@
     const list = words.length > 1 ? `${words.slice(0, -1).join(", ")} or ${words.at(-1)}` : words[0];
     return `Also called ${list}`;
   };
-  // What `key` is, or null where neither Ligma nor Figma says: for its row,
-  // one plain sentence, what else Figma calls it where it does, as that
-  // says what it does, else where it is. `full` has everything, for the
-  // tooltip and a clash
+  // What `key` is, or null where Figma doesn't say or it's Ligma's own, as
+  // those names say enough: for its row, one plain sentence, what else Figma
+  // calls it where it does, as that says what it does, else where it is.
+  // `full` has everything, for the tooltip and a clash
   const detail = (key, { full = false } = {}) => {
-    if (key.startsWith(LIGMA)) {
-      const id = key.slice(LIGMA.length);
-      return LIGMA_INFO[id] ?? (/^tab-\d$/.test(id) ? `Shows the window's tab ${id.slice(4)}, if it has one` : null);
-    }
+    if (key.startsWith(LIGMA)) return null;
     const info = infoOf(key);
     if (!full) return calledAlso(info?.also?.slice(0, 2)) ?? whereIs(info?.menu);
     const sentences = [whereIs(info?.menu), calledAlso(info?.also), info?.edit ? "Only in files you can edit" : null].filter(Boolean);
@@ -582,11 +563,10 @@
           render();
         });
         section.append(head);
-        if (!filtering && !changedOnly) section.append(node("div", { className: "section-hint hint", textContent: "Figma's actions with no shortcut of their own" }));
+        if (!filtering && !changedOnly) section.append(node("div", { className: "section-hint hint", textContent: "Figma actions with no default shortcut" }));
         if (open) for (const action of items) section.append(...row(action));
       } else {
         section.append(node("h2", { textContent: name === "Ligma" ? "Ligma" : name }));
-        if (name === "Ligma") section.append(node("div", { className: "section-hint hint", textContent: "Ligma's own, for tabs and windows, wherever you are in it" }));
         for (const action of items) section.append(...row(action));
       }
       sections.push(section);
