@@ -8,7 +8,7 @@
 
 use std::ffi::{c_char, c_void, CStr};
 use std::hash::{Hash, Hasher};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -55,13 +55,50 @@ struct Cache {
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
 
+/// Where compiled programs are kept
+pub(super) fn dir() -> Option<PathBuf> {
+    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("dev.ligma.client").join("native-shaders");
+    let _ = std::fs::create_dir_all(&dir);
+    Some(dir)
+}
+
+/// The program kept in `file`
+pub(super) fn kept(file: &Path) -> Option<Vec<u8>> {
+    let bytes = std::fs::read(file).ok()?;
+    // One cut short, by a crash or a full disk, is compiled again
+    if !whole(&bytes) {
+        let _ = std::fs::remove_file(file);
+        return None;
+    }
+    Some(bytes)
+}
+
+pub(super) fn keep(file: &Path, bytes: &[u8]) {
+    // Written aside first, so a file is never read half written, each
+    // writer to its own, as threads or another Ligma may compile it too
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let part = file.with_extension(format!("{}-{}.part", std::process::id(), WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+    if std::fs::write(&part, bytes).is_err() || std::fs::rename(&part, file).is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+}
+
+/// Puts `with` in `slot` of a table of functions, returning what was there
+pub(super) unsafe fn replace(slot: *mut *const c_void, with: *const c_void) -> Option<*const c_void> {
+    let mut old = 0;
+    if VirtualProtect(slot as *mut c_void, 8, PAGE_READWRITE, &mut old) == 0 {
+        return None;
+    }
+    let original = slot.read_volatile();
+    slot.write_volatile(with);
+    VirtualProtect(slot as *mut c_void, 8, old, &mut old);
+    Some(original)
+}
+
 /// Points Ligma's import of D3DCompile at the cache, once
 pub fn install() {
     CACHE.get_or_init(|| {
-        let dir = std::env::var_os("LOCALAPPDATA").map(|local| PathBuf::from(local).join("dev.ligma.client").join("native-shaders"));
-        if let Some(dir) = &dir {
-            let _ = std::fs::create_dir_all(dir);
-        }
+        let dir = dir();
         let original = match unsafe { patch(b"d3dcompiler_47.dll", b"D3DCompile", cached as *const c_void) } {
             Some(original) => unsafe { std::mem::transmute::<*const c_void, Compile>(original) },
             None => {
@@ -113,15 +150,7 @@ unsafe fn patch(dll: &[u8], function: &[u8], with: *const c_void) -> Option<*con
                 if entry & (1 << 63) == 0 {
                     let imported = CStr::from_ptr(base.add(entry as usize + 2) as *const c_char).to_bytes();
                     if imported == function {
-                        let slot = base.add(thunks + index * 8) as *mut *const c_void;
-                        let mut old = 0;
-                        if VirtualProtect(slot as *mut c_void, 8, PAGE_READWRITE, &mut old) == 0 {
-                            return None;
-                        }
-                        let original = slot.read_volatile();
-                        slot.write_volatile(with);
-                        VirtualProtect(slot as *mut c_void, 8, old, &mut old);
-                        return Some(original);
+                        return replace(base.add(thunks + index * 8) as *mut *const c_void, with);
                     }
                 }
                 index += 1;
@@ -199,7 +228,7 @@ fn key(source: &[u8], entry: &[u8], target: &[u8], flags: (u32, u32), defines: &
 }
 
 /// Whether `bytes` is a whole compiled program, by the size its header gives
-fn whole(bytes: &[u8]) -> bool {
+pub(super) fn whole(bytes: &[u8]) -> bool {
     bytes.len() >= 32 && bytes.starts_with(b"DXBC") && u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]) as usize == bytes.len()
 }
 
@@ -271,18 +300,12 @@ unsafe fn cached_inner(
     }
     let key = key(text, string(entry), string(target), (flags1, flags2), &macros);
     let file = cache.dir.as_ref().map(|dir| dir.join(format!("{key:032x}.dxbc")));
-    let known = file.as_ref().and_then(|file| std::fs::read(file).ok());
-    if let (Some(bytes), Some(file)) = (&known, &file) {
-        // One cut short, by a crash or a full disk, is compiled again
-        if !whole(bytes) {
-            let _ = std::fs::remove_file(file);
-        } else if let Some(made) = blob(bytes) {
-            *code = made;
-            if !errors.is_null() {
-                *errors = std::ptr::null_mut();
-            }
-            return HRESULT(0);
+    if let Some(made) = file.as_ref().and_then(|file| blob(&kept(file)?)) {
+        *code = made;
+        if !errors.is_null() {
+            *errors = std::ptr::null_mut();
         }
+        return HRESULT(0);
     }
     let start = Instant::now();
     let result = compile();
@@ -291,13 +314,7 @@ unsafe fn cached_inner(
         let made = ID3DBlob::from_raw_borrowed(&*code).unwrap();
         let bytes = std::slice::from_raw_parts(made.GetBufferPointer() as *const u8, made.GetBufferSize());
         if let Some(file) = &file {
-            // Written aside first, so a file is never read half written, each
-            // writer to its own, as threads or another Ligma may compile it too
-            static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let part = file.with_extension(format!("{}-{}.part", std::process::id(), WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
-            if std::fs::write(&part, bytes).is_err() || std::fs::rename(&part, file).is_err() {
-                let _ = std::fs::remove_file(&part);
-            }
+            keep(file, bytes);
         }
     }
     super::render::trace(|| format!("compiled {} program {:.1}ms", String::from_utf8_lossy(string(target)), took.as_secs_f64() * 1000.0));

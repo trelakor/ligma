@@ -202,6 +202,7 @@ pub fn start(device: &ID3D12Device, adapter: Result<wgpu::Adapter, String>) -> s
         let device = device;
         let _starting = STARTING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let started = std::time::Instant::now();
+        super::dxc_cache::install();
         let made = adapter.and_then(|adapter| Vello::new(&device.0, &adapter));
         match &made {
             Ok(_) => {
@@ -277,20 +278,24 @@ impl Vello {
             super::render::trace(|| format!("Vello error: {error}"));
             flag.store(true, std::sync::atomic::Ordering::Relaxed);
         }));
-        let renderer = vello::Renderer::new(
-            &device,
-            vello::RendererOptions { antialiasing_support: vello::AaSupport { area: std::env::var_os("LIGMA_NATIVE_VELLO_AREA").is_some(), msaa4: std::env::var_os("LIGMA_NATIVE_VELLO_MSAA4").is_some(), msaa8: false, msaa16: true }, ..Default::default() },
-        )
-        .map_err(|error| format!("renderer: {error}"))?;
+        // Blurs' shaders are made here too, off the render thread, as they take
+        // a while, which the first view with a blur would wait on
+        let (renderer, blurrer) = std::thread::scope(|scope| {
+            let blurrer = scope.spawn(|| Blurrer::new(&device, &queue));
+            let renderer = vello::Renderer::new(
+                &device,
+                vello::RendererOptions { antialiasing_support: vello::AaSupport { area: std::env::var_os("LIGMA_NATIVE_VELLO_AREA").is_some(), msaa4: std::env::var_os("LIGMA_NATIVE_VELLO_MSAA4").is_some(), msaa8: false, msaa16: true }, ..Default::default() },
+            );
+            (renderer, blurrer.join())
+        });
+        let renderer = renderer.map_err(|error| format!("renderer: {error}"))?;
+        let blurrer = blurrer.map_err(|_| "blurs' shaders")?;
         let raw = Self::raw_device(&device)?;
         let fence = |name: &str| -> Result<Shared<ID3D12Fence>, String> {
             let skia_fence: ID3D12Fence = unsafe { skia.CreateFence(0, D3D12_FENCE_FLAG_SHARED) }.map_err(|error| format!("{name}: {error}"))?;
             let handle = shared_handle(skia, &skia_fence.cast().map_err(|error| error.to_string())?)?;
             Ok(Shared { skia: skia_fence, vello: open(&raw, handle)? })
         };
-        // Made here, off the render thread, as its shaders take a while to
-        // make, which the first view with a blur would wait on
-        let blurrer = Blurrer::new(&device, &queue);
         Ok(Self {
             atlas_drawn: fence("atlas fence")?,
             view_drawn: fence("view fence")?,

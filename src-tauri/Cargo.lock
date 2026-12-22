@@ -2490,6 +2490,7 @@ dependencies = [
  "log",
  "lz4_flex",
  "mac-notification-sys",
+ "mach-dxcompiler-rs",
  "notify-rust",
  "objc2",
  "ort",
@@ -2598,6 +2599,7 @@ version = "0.1.7+2026.10.26-141dd7f.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ae7b01febf4806c6a95a217784adcd0f0d19413eef5afb1fbea60656ea28c081"
 dependencies = [
+ "cc",
  "lhash",
 ]
 

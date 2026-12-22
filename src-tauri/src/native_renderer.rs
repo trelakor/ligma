@@ -45,6 +45,8 @@ mod committed;
 #[cfg(windows)]
 mod draw;
 #[cfg(windows)]
+mod dxc_cache;
+#[cfg(windows)]
 mod effect_host;
 #[cfg(windows)]
 mod effects;

@@ -1221,8 +1221,15 @@ impl Blurrer {
                 cache: None,
             })
         };
-        let pipeline = |entry: &str| with(entry, &[]);
-        Self { down: pipeline("down"), horizontal: pipeline("horizontal"), vertical: pipeline("vertical"), filter: pipeline("effect"), up: pipeline("up"), glass: pipeline("glass"), clear_glass: with("glass", &[("clear", 1.0)]), between: device.create_sampler(&wgpu::SamplerDescriptor { label: Some("ligma blur between"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() }), work: None, filtered: None, needed: [std::time::Instant::now(); 2], timer: vello::Timer::new(device, queue) }
+        // All at once, as glass takes seconds the first time, and with the
+        // room DXC goes deep in
+        let programs: [(&str, &[(&str, f64)]); 7] = [("down", &[]), ("horizontal", &[]), ("vertical", &[]), ("effect", &[]), ("up", &[]), ("glass", &[]), ("glass", &[("clear", 1.0)])];
+        let with = &with;
+        let [down, horizontal, vertical, filter, up, glass, clear_glass] = std::thread::scope(|scope| {
+            programs.map(|(entry, constants)| std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(scope, move || with(entry, constants)).ok()).map(|made| made.and_then(|made| made.join().ok()))
+        });
+        let or = |made: Option<wgpu::ComputePipeline>, index: usize| made.unwrap_or_else(|| with(programs[index].0, programs[index].1));
+        Self { down: or(down, 0), horizontal: or(horizontal, 1), vertical: or(vertical, 2), filter: or(filter, 3), up: or(up, 4), glass: or(glass, 5), clear_glass: or(clear_glass, 6), between: device.create_sampler(&wgpu::SamplerDescriptor { label: Some("ligma blur between"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() }), work: None, filtered: None, needed: [std::time::Instant::now(); 2], timer: vello::Timer::new(device, queue) }
     }
 
     /// Blurs `jobs` in place in `texture`, Vello's, as the next of
