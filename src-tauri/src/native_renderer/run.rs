@@ -1810,6 +1810,7 @@ fn fetch(ctx: Arc<Ctx>, requests: Arc<super::render::Requests>) {
         let Some(webview) = current(&ctx) else {
             // Asked for again once there's a tab to ask, not at once
             sleep(100);
+            requests.fetched(&key, width, None);
             let _ = ctx.messages.send(Msg::Skipped(key));
             continue;
         };
@@ -1830,6 +1831,7 @@ fn fetch(ctx: Arc<Ctx>, requests: Arc<super::render::Requests>) {
         }
         super::mark(|| format!("image {} asked", key.get(..8).unwrap_or(&key)));
         let fetched = fetch_image(&ctx, &webview, &key, width);
+        requests.fetched(&key, width, fetched.as_ref().ok().map(|img| img.original));
         match fetched {
             Ok(img) => {
                 let _ = ctx.messages.send(Msg::Image(key, img, Some(width)));
@@ -3120,5 +3122,27 @@ mod small_copies {
         let mut jpeg = Vec::new();
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90).encode_image(&rgb).unwrap();
         check(&jpeg, 60.0, "jpeg");
+    }
+    /// Asked for while it's being fetched, an image waits for that, and is
+    /// fetched again only where it needs it bigger
+    #[test]
+    fn fetched_once_at_a_time() {
+        let requests = super::super::render::Requests::default();
+        let ask = |width: f64| requests.send(Request { key: "image".into(), width, at: None });
+        let take = || requests.take(Duration::ZERO).map(|request| request.width);
+        ask(300.0);
+        assert_eq!(take(), Some(300.0));
+        ask(310.0);
+        assert_eq!(take(), None, "fetched twice at once");
+        requests.fetched("image", 300.0, Some((1600, 900)));
+        assert_eq!(take(), None, "fetched again for the same size");
+        ask(300.0);
+        assert_eq!(take(), Some(300.0), "asked for since");
+        ask(900.0);
+        requests.fetched("image", 300.0, Some((1600, 900)));
+        assert_eq!(take(), Some(900.0), "needed bigger");
+        ask(910.0);
+        requests.fetched("image", 900.0, None);
+        assert_eq!(take(), Some(910.0), "couldn't be had");
     }
 }

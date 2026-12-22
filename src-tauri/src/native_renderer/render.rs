@@ -238,10 +238,13 @@ pub struct Request {
 /// that's where the eye is, and of those as near the widest, as what's
 /// biggest on screen is what the view is waiting on most. An image asked
 /// for again before it's taken is fetched once, at the larger width, as
-/// near as it's drawn
+/// near as it's drawn, and one asked for while it's being fetched waits for
+/// that, which may well be as big as it needs
 #[derive(Default)]
 pub struct Requests {
     queue: std::sync::Mutex<Vec<Request>>,
+    /// Image fills being fetched
+    fetching: std::sync::Mutex<std::collections::HashSet<String>>,
     added: std::sync::Condvar,
     /// The view, in units, as of the last frame
     view: std::sync::Mutex<Option<Rect>>,
@@ -267,19 +270,40 @@ impl Requests {
         *self.view.lock().unwrap() = Some(view);
     }
 
-    /// The one nearest the middle of the view, waiting up to `timeout` for
-    /// one
+    /// The one nearest the middle of the view of those not being fetched
+    /// already, waiting up to `timeout` for one. `fetched` once it's been
     pub fn take(&self, timeout: Duration) -> Option<Request> {
         let view = *self.view.lock().unwrap();
         let mut queue = self.queue.lock().unwrap();
-        if queue.is_empty() {
+        let free = |queue: &Vec<Request>| {
+            let fetching = self.fetching.lock().unwrap();
+            (0..queue.len()).filter(|&i| !fetching.contains(&queue[i].key)).collect::<Vec<usize>>()
+        };
+        if free(&queue).is_empty() {
             queue = self.added.wait_timeout(queue, timeout).unwrap().0;
         }
         // In steps of a tenth of the view, so of those about as near, the
         // widest
         let key = |request: &Request| ((rank(request.at, view) * 10.0).floor() as i64, std::cmp::Reverse(request.width.max(0.0) as i64));
-        let first = (0..queue.len()).min_by_key(|&i| (key(&queue[i]), i))?;
-        Some(queue.remove(first))
+        let first = free(&queue).into_iter().min_by_key(|&i| (key(&queue[i]), i))?;
+        let request = queue.remove(first);
+        if !request.key.starts_with(RENDER) {
+            self.fetching.lock().unwrap().insert(request.key.clone());
+        }
+        Some(request)
+    }
+
+    /// Image fill `key` has been fetched for `width`, `original` its size
+    /// if it could be. What's been asked of it since goes if that came to
+    /// the same
+    pub fn fetched(&self, key: &str, width: f64, original: Option<(u32, u32)>) {
+        let mut queue = self.queue.lock().unwrap();
+        self.fetching.lock().unwrap().remove(key);
+        if let Some(original) = original {
+            let fits = super::run::fitted(original, width);
+            queue.retain(|queued| queued.key != key || super::run::fitted(original, queued.width) != fits);
+        }
+        self.added.notify_all();
     }
 }
 
@@ -1079,8 +1103,20 @@ const FIT_SOON: Duration = Duration::from_millis(250);
 /// Images let go are kept this many pixels on their longest side, so
 /// there's something to show where they're drawn till they come again
 const PLACEHOLDER: i32 = 256;
-/// Bytes of those kept of images nothing near the view draws
+/// Bytes of those kept of images nothing near the view draws, once it's
+/// been at rest for long, and twice that till then, as the furthest level's
+/// tiles draw them again after an edit
 const PLACEHOLDERS: usize = 32 << 20;
+/// Less of them in tests, whose files have few images
+#[cfg(test)]
+static PLACEHOLDERS_IN_TEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(PLACEHOLDERS);
+
+fn placeholders() -> usize {
+    #[cfg(test)]
+    return PLACEHOLDERS_IN_TEST.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(test))]
+    PLACEHOLDERS
+}
 /// How long an image stays as big as it was last needed near the view.
 /// Made smaller sooner, panning back and forth over a file of many images
 /// had them again at one size and the other every few seconds, each time
@@ -1756,6 +1792,8 @@ pub struct Painter {
     /// drawn again as they were don't say what they use otherwise, and
     /// what the view shows would be let go and had again over and over
     vello_in_view: HashMap<String, (f32, Instant)>,
+    /// Whether there was more to draw as it last looked
+    unfinished: bool,
     /// Units encoded for Vello, by unit and level, see `Encoded`
     fragments: HashMap<(usize, bool, i32), Encoded>,
     /// When fragments unused for `FRAGMENTS_KEPT` were last let go
@@ -2029,6 +2067,7 @@ impl Painter {
             vello_uses: HashMap::new(),
             vello_shown: HashMap::new(),
             vello_in_view: HashMap::new(),
+            unfinished: false,
             fragments: HashMap::new(),
             swept: Instant::now(),
             gpu,
@@ -2303,6 +2342,7 @@ impl Painter {
             self.dirty = false;
             self.publish();
             next = self.fill();
+            self.unfinished = next.is_some();
             // With nothing more to draw at once, the whole view Vello drew
             // last is shown once it's drawn
             if next != Some(Duration::ZERO) && self.unchecked.is_some() && !self.unchecked_busy() {
@@ -5983,7 +6023,9 @@ impl Painter {
                 // is on its way. It's still shown till then, unless what's
                 // here is as sharp
                 self.kept.lock().unwrap().stale.remove(&key);
-                let superseded = width.is_some_and(|width| self.asked.get(&key).is_some_and(|&asked| asked != width));
+                let fill = !key.starts_with(RENDER) && !key.starts_with(EFFECT);
+                let same = |asked: f64, width: f64| asked == width || fill && super::run::fitted(img.original, asked) == super::run::fitted(img.original, width);
+                let superseded = width.is_some_and(|width| self.asked.get(&key).is_some_and(|&asked| !same(asked, width)));
                 let sharper = self.images.get(&key).is_none_or(|kept| kept.stale || kept.image.width() < img.image.width());
                 if superseded && !sharper {
                     trace(|| format!("image {key} for {width:?} came after one asked since"));
@@ -7064,7 +7106,13 @@ impl Painter {
         // Small copies of images far off are let go past their own budget,
         // those needed longest ago first, and of those the biggest. The
         // biggest first, panning back and forth over a file of many images
-        // let go of those just passed over as soon as those far off
+        // let go of those just passed over as soon as those far off.
+        // Not with tiles still to draw or images on their way, as the
+        // furthest level's draw all of them: let go before that, each had
+        // again draws those tiles again, which has others let go meanwhile
+        // had again, over and over for as long as the file's open
+        let most = if budget == 0 { placeholders() } else { placeholders() * 2 };
+        let coming = || self.asked.keys().any(|key| !key.starts_with(RENDER) && !key.starts_with(EFFECT) && !self.images.contains_key(key) && !self.failed.contains_key(key));
         let mut small: Vec<(Option<Instant>, String, usize)> = self
             .images
             .iter()
@@ -7072,11 +7120,11 @@ impl Painter {
             .map(|(key, img)| (self.wanted.get(key).copied(), key.clone(), img.bytes()))
             .collect();
         let mut kept: usize = small.iter().map(|(.., bytes)| bytes).sum();
-        if kept > PLACEHOLDERS {
+        if kept > most && !self.unfinished && !coming() {
             small.sort_by(|a, b| a.0.cmp(&b.0).then(b.2.cmp(&a.2)));
             let mut gone = Vec::new();
             for (_, key, bytes) in small {
-                if kept <= PLACEHOLDERS {
+                if kept <= most {
                     break;
                 }
                 self.images.remove(&key);
@@ -8416,6 +8464,13 @@ impl Painter {
             let asked = self.asked.get(key).copied().unwrap_or(0.0);
             if *width > asked * 1.05 {
                 self.asked.insert(key.clone(), *width);
+                // Kept in halvings, what's here may be as big as that takes
+                let fill = !key.starts_with(RENDER) && !key.starts_with(EFFECT);
+                let fits = |img: &Img| !img.stale && img.image.width().max(img.image.height()) as u32 == super::run::fitted(img.original, *width);
+                let awaited = || self.lessened.contains(key) || self.effects_waiting.iter().any(|(.., on)| on.contains(key));
+                if fill && asked > 0.0 && self.images.get(key).is_some_and(fits) && !awaited() {
+                    continue;
+                }
                 self.request(key, *width, at);
             }
         }

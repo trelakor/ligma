@@ -8,6 +8,7 @@ use skia_safe::{Color4f, Paint, PaintStyle, Path, PathBuilder, PictureRecorder, 
 use super::super::super::overlay::{self, Decoder, Drawn};
 use super::super::super::present::CACHED;
 use super::super::super::tree::Frame;
+use super::super::{PLACEHOLDERS, PLACEHOLDERS_IN_TEST};
 use super::{check, data, fail, near, open, Allow, Fixture, Look};
 
 /// Bytes it may keep once nothing's drawn, as its atlases and what it
@@ -153,4 +154,30 @@ fn images_zoomed_in_on() {
         stage.look(close);
         check(test, &stage.still(), "close up drawn from nothing", &closer, &near("images"));
     });
+}
+
+/// Far from more images than are kept, the tile of the whole file has each
+/// it lets go of once, not over and over, each drawing it again
+#[test]
+fn images_far_off() {
+    let test = "memory::images_far_off";
+    let size = (820, 720);
+    PLACEHOLDERS_IN_TEST.store(1 << 10, Ordering::Relaxed);
+    open("scenes/images", true, |open| {
+        open.stage.forget();
+        let stage = open.start(Look::new(9000.0, 9000.0, 1.0, size));
+        stage.still();
+        // Till those kept in case they're needed again are let go
+        std::thread::sleep(Duration::from_secs(11));
+        let left = stage.sleep();
+        let before = stage.images.asked.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_secs(5));
+        let after = stage.images.asked.load(Ordering::SeqCst);
+        println!("{test}: {before} asked for, {} more at rest, {left} bytes kept", after - before);
+        assert!(left <= 1 << 10, "{test}: {left} bytes of images are kept");
+        if after != before {
+            fail(test, &[], &format!("{} images were asked for again with nothing changing", after - before));
+        }
+    });
+    PLACEHOLDERS_IN_TEST.store(PLACEHOLDERS, Ordering::Relaxed);
 }

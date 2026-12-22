@@ -136,6 +136,8 @@ pub struct Images {
     pub lost: Mutex<bool>,
     /// Asked for and not in the fixture
     pub missing: Mutex<Vec<String>>,
+    /// How many have been asked for
+    pub asked: AtomicUsize,
     stop: AtomicBool,
 }
 
@@ -163,8 +165,12 @@ impl Images {
             }
             // Counted from before it's taken, so it's never idle between
             self.busy.fetch_add(1, Ordering::SeqCst);
-            if let Some(request) = self.requests.take(Duration::ZERO) {
-                let _ = messages.send(self.fetch(&request.key, request.width));
+            if let Some(request) = self.requests.take(Duration::from_millis(1)) {
+                self.asked.fetch_add(1, Ordering::SeqCst);
+                let fetched = self.fetch(&request.key, request.width);
+                let original = if let Msg::Image(_, img, _) = &fetched { Some(img.original) } else { None };
+                self.requests.fetched(&request.key, request.width, original);
+                let _ = messages.send(fetched);
             }
             self.busy.fetch_sub(1, Ordering::SeqCst);
         }
@@ -319,6 +325,7 @@ impl Stage {
             let_go: Condvar::new(),
             lost: Mutex::new(false),
             missing: Mutex::default(),
+            asked: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
         });
         if !fixture.code.is_empty() {
