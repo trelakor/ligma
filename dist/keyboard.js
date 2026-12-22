@@ -582,11 +582,10 @@
           render();
         });
         section.append(head);
-        if (!filtering && !changedOnly) section.append(node("div", { className: "section-hint hint", textContent: "Figma's actions with no shortcut of their own" }));
+        if (!filtering && !changedOnly) section.append(node("div", { className: "section-hint hint", textContent: "Figma actions with no default shortcut" }));
         if (open) for (const action of items) section.append(...row(action));
       } else {
         section.append(node("h2", { textContent: name === "Ligma" ? "Ligma" : name }));
-        if (name === "Ligma") section.append(node("div", { className: "section-hint hint", textContent: "Ligma's own, for tabs and windows, wherever you are in it" }));
         for (const action of items) section.append(...row(action));
       }
       sections.push(section);
