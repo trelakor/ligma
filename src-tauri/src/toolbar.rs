@@ -709,7 +709,8 @@ const PAGE_JS: &str = r##"(() => {
     style.textContent = [
       hidden ? `:is(${hidden}), [class*="mode_toggle_switch_divider--hideIfLast"]:has(+ :is(${hidden})) { display: none !important; }` : "",
       `[${SINGLE_ATTRIBUTE}] + * [data-testid$="-chevron"] { display: none !important; }`,
-      drawn.length ? `:is(${drawn.join(", ")}) { display: none !important; }` : "",
+      // Draw's row only: others have a Pen of the same name
+      drawn.length ? `:is(${ROWS}):has([data-tooltip="set-tool-brush"]) :is(${drawn.join(", ")}) { display: none !important; }` : "",
       PLACE_CSS,
     ].join("\n");
     if (mount()) place();
@@ -928,6 +929,23 @@ const PAGE_JS: &str = r##"(() => {
     }
     return `${(a >>> 0).toString(36)}-${(b >>> 0).toString(36)}`;
   };
+  // An icon as its component's source and props, to tell a changed one
+  // without drawing it, which takes React
+  const outline = (node) => {
+    if (!node || typeof node !== "object") return node ?? null;
+    if (Array.isArray(node)) return node.map(outline);
+    let type = node.type;
+    while (type && typeof type === "object" && (type.type || type.render)) type = type.type ?? type.render;
+    const { children, ...props } = node.props ?? {};
+    return [String(type), Object.entries(props).filter(([, value]) => typeof value === "string" || typeof value === "number"), outline(children)];
+  };
+  const outlined = (icon) => {
+    try {
+      return outline(typeof icon === "function" ? icon() : icon);
+    } catch {
+      return null;
+    }
+  };
   // Tells Ligma the toolbars that differ from what Ligma has, and the modes
   // when the switch is on screen to read them from. Again until Ligma says
   // it has them (`__ligmaToolbarKnown`), a few times at most
@@ -937,23 +955,35 @@ const PAGE_JS: &str = r##"(() => {
     if (!inDesign()) return true;
     const toolbars = readToolbars();
     if (!toolbars.design) return false;
+    const sketch = (tools) => tools.map((tool) => [tool.key ?? tool.mode, tool.name, tool.images ?? outlined(tool.icon)]);
+    const changed = Object.entries(toolbars)
+      .map(([mode, slots]) => [mode, slots, signature(slots.map((slot) => [slot.id, sketch(slot.tools)]))])
+      .filter(([mode, , sig]) => sig !== known.tools[mode]);
+    let modes = readModes();
+    const modesSig = modes && signature(sketch(modes));
+    if (modesSig === known.modes) modes = null;
+    if (!modes && !changed.length) return true;
+    // Reads all of Figma's modules, so only with something to draw
     const react = findReact();
     if (!react || sends >= 5) return true;
-    const icon = markup(react);
+    const draw = markup(react);
+    // One that can't be drawn yet is tried again the next time
+    let blank = "";
+    const icon = (from) => {
+      const drawn = draw(from);
+      if (from && !drawn) blank = "?";
+      return drawn;
+    };
     const layout = { sigs: {}, toolbars: {} };
-    for (const [mode, slots] of Object.entries(toolbars)) {
-      const drawn = slots.map((slot) => ({
+    for (const [mode, slots, sig] of changed) {
+      blank = "";
+      layout.toolbars[mode] = slots.map((slot) => ({
         id: slot.id,
         tools: slot.tools.map((tool) => (tool.images ? { key: tool.key, name: tool.name, images: tool.images } : { key: tool.key, name: tool.name, icon: icon(tool.icon) })),
       }));
-      const sig = signature(drawn);
-      if (sig === known.tools[mode]) continue;
-      layout.sigs[mode] = sig;
-      layout.toolbars[mode] = drawn;
+      layout.sigs[mode] = sig + blank;
     }
-    const modes = readModes()?.map((item) => ({ mode: item.mode, name: item.name, icon: icon(item.icon) }));
-    if (modes && signature(modes) !== known.modes) Object.assign(layout, { modes, modesSig: signature(modes) });
-    if (!layout.modes && !Object.keys(layout.sigs).length) return true;
+    if (modes) Object.assign(layout, { modes: modes.map((item) => ({ mode: item.mode, name: item.name, icon: icon(item.icon) })), modesSig });
     sends++;
     signal("/layout", JSON.stringify(layout));
     clearTimeout(resend);
@@ -987,7 +1017,7 @@ const PAGE_JS: &str = r##"(() => {
   const reloadWhenReady = (calm = false) => {
     if (reloading || !custom() || needless()) return;
     if (document.visibilityState !== "visible") return;
-    if ((window.__ligmaCanRest && !window.__ligmaCanRest()) || working()) {
+    if (!fileDrawn() || (window.__ligmaCanRest && !window.__ligmaCanRest()) || working()) {
       setTimeout(reloadWhenReady, 1000);
       return;
     }
@@ -1142,11 +1172,14 @@ const PAGE_JS: &str = r##"(() => {
       redraw();
     }
     if (next === null) return;
-    if (custom() && !patched && late()) reloadWhenReady();
     sends = 0;
     tries = 0;
     clearTimeout(soon);
-    soon = setTimeout(reportSoon, 2000);
+    // The file before can still be drawn
+    soon = setTimeout(() => {
+      if (custom() && !patched && late()) reloadWhenReady();
+      reportSoon();
+    }, 2000);
   };
   for (const name of ["pushState", "replaceState"]) {
     const own = history[name];
@@ -1259,8 +1292,12 @@ impl Reported {
 
     /// Takes `report`: pages report the toolbars that changed, and the
     /// modes only with the switch on screen. A tool reported without a
-    /// picture keeps the one it had
+    /// picture keeps the one it had. A file that can only be viewed has few
+    /// tools, which don't take the place of an editable one's
     fn merge(&mut self, mut report: Self) {
+        let edits = |slots: &Vec<Slot>| slots.iter().any(|slot| matches!(slot.id.as_str(), "FrameTools" | "ShapeTools" | "PenTools"));
+        report.toolbars.retain(|mode, slots| edits(slots) || !self.toolbars.get(mode).is_some_and(edits));
+        report.sigs.retain(|mode, _| report.toolbars.contains_key(mode));
         for (mode, slots) in &mut report.toolbars {
             let had: Vec<&Tool> = self.toolbars.get(mode).into_iter().flatten().flat_map(|slot| &slot.tools).collect();
             for tool in slots.iter_mut().flat_map(|slot| &mut slot.tools).filter(|tool| !tool.drawn()) {
@@ -1522,6 +1559,21 @@ mod tests {
         assert_eq!(kept.toolbars.len(), 2);
         assert_eq!(kept.modes_sig.as_deref(), Some("modes"));
         assert_eq!(kept.known()["tools"]["design"], "Frame");
+    }
+
+    #[test]
+    fn a_file_only_viewed_leaves_an_editable_ones_tools() {
+        let slots = |ids: &[&str]| {
+            let slots: Vec<_> = ids.iter().map(|id| serde_json::json!({ "id": id, "tools": [{ "key": id, "name": id }] })).collect();
+            Reported::parse(&serde_json::json!({ "sigs": { "design": ids.join(",") }, "toolbars": { "design": slots } }).to_string()).unwrap()
+        };
+        let mut kept = slots(&["SelectTools"]);
+        kept.merge(slots(&["SelectTools", "CommentTools"]));
+        assert_eq!(kept.sigs["design"], "SelectTools,CommentTools");
+        kept.merge(slots(&["SelectTools", "FrameTools"]));
+        kept.merge(slots(&["SelectTools", "CommentTools"]));
+        assert_eq!(kept.sigs["design"], "SelectTools,FrameTools");
+        assert_eq!(kept.toolbars["design"][1].id, "FrameTools");
     }
 
     #[test]

@@ -3411,7 +3411,10 @@
     if (tool.key === LASSO.key) {
       $("lasso-fill").checked = !settings.lassoFill;
       save(undefined, {}, $("layout-stage"));
-    } else setHidden([tool.key], !hiddenTools().includes(tool.key));
+    } else {
+      hiddenBefore.delete(`${editMode} ${openSlot}`);
+      setHidden([tool.key], !hiddenTools().includes(tool.key));
+    }
   };
 
   // Drags `slot` along its list, the others making way, and on letting go
@@ -3443,6 +3446,8 @@
       const move = (e) => {
         if (!dragging) {
           if (Math.abs(e.clientX - startX) < 4) return;
+          // Drawn again since it was pressed
+          if (!slot.isConnected) return up(e);
           dragging = true;
           slot.setPointerCapture(down.pointerId);
           slot.classList.add("lifted");
@@ -3726,6 +3731,7 @@
   }
   $("layout-reset").addEventListener("click", () => {
     resets++;
+    hiddenBefore.clear();
     openSlot = null;
     save(undefined, { toolbarLayouts: {}, modeOrder: [], ...Object.fromEntries(MODES.map(([, , key]) => [key, true])) }, $("layout-stage"));
   });
