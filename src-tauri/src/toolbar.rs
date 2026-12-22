@@ -767,16 +767,30 @@ const PAGE_JS: &str = r##"(() => {
   // The layout as Figma has it, for Settings to show: read from the props
   // Figma hands its components, above Ligma's wrappers, so with nothing
   // left out or moved
-  const fiberOf = (node) => {
+  // The fibers from `node`'s up to the root, those on screen: React keeps
+  // two of each, a node's and their parents' can be either, and only those
+  // reached from the root down are sure to be the last drawn
+  const fibersOf = (node) => {
     const key = node && Object.keys(node).find((name) => name.startsWith("__reactFiber$"));
-    return key ? node[key] : null;
+    const path = [];
+    for (let fiber = key ? node[key] : null; fiber; fiber = fiber.return) path.push(fiber);
+    let at = path.at(-1)?.stateNode?.current;
+    if (!at) return path;
+    const drawn = [at];
+    for (const fiber of path.slice(0, -1).reverse()) {
+      at = at.child;
+      while (at && at !== fiber && at !== fiber.alternate) at = at.sibling;
+      if (!at) return path;
+      drawn.push(at);
+    }
+    return drawn.reverse();
   };
   // The outermost of the first run of components whose props `has`. The
   // row's mode (`Mode`) sits between Figma's row and Ligma's, whose props
   // keep the slots left out
-  const outermost = (fiber, has) => {
+  const outermost = (fibers, has) => {
     let found = null;
-    for (; fiber; fiber = fiber.return) {
+    for (const fiber of fibers) {
       const props = fiber.memoizedProps;
       if (props && typeof props === "object" && has(props)) found = props;
       else if (found && !(Mode && (fiber.type === Mode || fiber.type === Mode.Provider))) break;
@@ -810,10 +824,10 @@ const PAGE_JS: &str = r##"(() => {
     if (props.config) return [fromConfig(props.config)];
     if (props.toolbeltMode !== undefined) {
       const chevron = row.querySelector('[data-testid="SelectTools-chevron"]');
-      const group = outermost(fiberOf(chevron), (p) => Array.isArray(p.items) && "toolGroupId" in p);
+      const group = outermost(fibersOf(chevron), (p) => Array.isArray(p.items) && "toolGroupId" in p);
       if (group) return group.items.filter((tool) => !tool.hidden).map(fromConfig);
       // Dev Mode's Move is a tool of its own
-      const single = [...row.querySelectorAll("button")].map((button) => outermost(fiberOf(button), (p) => p.config)).find((props) => props?.config.recordingKey === "toolDefault");
+      const single = [...row.querySelectorAll("button")].map((button) => outermost(fibersOf(button), (p) => p.config)).find((props) => props?.config.recordingKey === "toolDefault");
       return single ? [fromConfig(single.config)] : hiddenTools(slotOf(element).tools, mode);
     }
     // Draw's drawing tools are pictures: a tool, and over it its color
@@ -838,12 +852,10 @@ const PAGE_JS: &str = r##"(() => {
   const readToolbars = () => {
     const toolbars = {};
     const rows = [...document.querySelectorAll(ROWS)].map((row) => {
-      const props = outermost(fiberOf(row), (p) => "editorTheme" in p && "children" in p);
+      const fibers = fibersOf(row);
+      const props = outermost(fibers, (p) => "editorTheme" in p && "children" in p);
       // The mode its parent draws it for, where Figma hands it one
-      let mode;
-      for (let fiber = fiberOf(row), i = 0; fiber && i < 8 && !mode; fiber = fiber.return, i++) {
-        if (typeof fiber.memoizedProps?.toolbeltMode === "string") mode = fiber.memoizedProps.toolbeltMode;
-      }
+      const mode = fibers.slice(0, 8).find((fiber) => typeof fiber.memoizedProps?.toolbeltMode === "string")?.memoizedProps.toolbeltMode;
       const elements = toolbarOf(props?.children)?.props.children ?? [];
       return [row, elements, mode ?? figmaModeOf(elements, props?.editorTheme)];
     });
@@ -866,7 +878,7 @@ const PAGE_JS: &str = r##"(() => {
     return toolbars;
   };
   const SWITCHES = '[data-testid="toolbelt-mode-segmented-control"], [class*="toolbelt_mode_segmented_control--container"], [data-testid="design-toolbelt-mode-picker"]';
-  const switchProps = () => outermost(fiberOf(document.querySelector(SWITCHES)), (p) => Array.isArray(p.modes) && "activeMode" in p);
+  const switchProps = () => outermost(fibersOf(document.querySelector(SWITCHES)), (p) => Array.isArray(p.modes) && "activeMode" in p);
   const readModes = () => switchProps()?.modes.map((item) => ({ mode: item.mode, name: String(item.label ?? item.mode), icon: item.icon })) ?? null;
 
   // React, for drawing icons, from Figma's own modules if no wrapper has
@@ -1066,9 +1078,13 @@ const PAGE_JS: &str = r##"(() => {
 
   // What a reload would lose: an effect open or about to be made again, an
   // AI action, a 3D model or an image's colors being changed, an AI tool's
-  // answer, and a plugin's window, whose frame is there without a size
-  // while none is open
-  const working = () => document.getElementById("plugin-iframe-in-modal")?.offsetWidth > 0 || ["__ligmaEffectsBusy", "__ligmaAiBusy", "__ligma3dBusy", "__ligmaColorBusy"].some((busy) => window[busy]?.()) || !!window.__ligmaMcp?.owes();
+  // answer, a comment being written, and a plugin's window, whose frame is
+  // there without a size while none is open
+  const writing = () => {
+    const field = document.activeElement;
+    return !!field?.matches('textarea, [contenteditable]:not([contenteditable="false"], .focus-target)') && !!(field.value ?? field.textContent).trim();
+  };
+  const working = () => writing() || document.getElementById("plugin-iframe-in-modal")?.offsetWidth > 0 || ["__ligmaEffectsBusy", "__ligmaAiBusy", "__ligma3dBusy", "__ligmaColorBusy"].some((busy) => window[busy]?.()) || !!window.__ligmaMcp?.owes();
   // Changed the layout after the toolbar loaded: reload, once the tab is
   // shown, Figma has no edits still saving and nothing's being worked on.
   // `calm` the second time in a row, as effects take a moment to notice
@@ -1099,7 +1115,8 @@ const PAGE_JS: &str = r##"(() => {
     location.reload();
   };
   // Too late for a module, once it has loaded without being wrapped
-  const late = () => [TOOLBELT, MODULE, ROW, GROUP].some((match) => window.__ligmaModules.arrived(match));
+  let arrived = false;
+  const late = () => (arrived ||= [TOOLBELT, MODULE, ROW, GROUP].some((match) => window.__ligmaModules.arrived(match)));
   // Whether the tools are other than Figma has them. Ligma's Effects
   // button is placed with nothing wrapped
   const toolsChanged = () => {
@@ -1161,7 +1178,7 @@ const PAGE_JS: &str = r##"(() => {
   // be read, for it to go after Actions
   window.__ligmaToolbarEffects = () => {
     for (const row of document.querySelectorAll(ROWS)) {
-      const props = outermost(fiberOf(row), (p) => "editorTheme" in p && "children" in p);
+      const props = outermost(fibersOf(row), (p) => "editorTheme" in p && "children" in p);
       const toolbar = toolbarOf(props?.children);
       const elements = toolbar?.props.children;
       if (!elements || figmaModeOf(elements, props.editorTheme) !== "design") continue;
@@ -1179,7 +1196,7 @@ const PAGE_JS: &str = r##"(() => {
       ids.splice(ids.includes("Actions") ? ids.indexOf("Actions") + 1 : ids.length, 0, EFFECTS);
       const order = arrange(ids, orderOf(mode));
       const parent = row.querySelector(`div.${String(toolbar.props.className).trim().split(/\s+/).map((name) => CSS.escape(name)).join(".")}`);
-      const fiber = fiberOf(parent);
+      const [fiber] = fibersOf(parent);
       if (!parent || !fiber) return undefined;
       // The last element drawn for the slot shown before it
       const nodes = (child) => {
