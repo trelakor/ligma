@@ -3503,7 +3503,12 @@
       sub.append(square, name);
       tray.append(sub);
     }
-    // Under its slot, as far as the stage allows
+    placeTray();
+  };
+  // Under its slot, as far as the stage allows
+  const placeTray = () => {
+    const tray = $("layout-tray");
+    if (tray.hidden) return;
     const anchor = $("layout-bar").querySelector(`.slot[data-id="${CSS.escape(openSlot)}"]`);
     tray.style.marginLeft = "0px";
     if (anchor) {
@@ -3636,7 +3641,10 @@
   };
   // Again whenever the stage resizes, as when Editor shows after Settings
   // opened on another page
-  new ResizeObserver(() => fitLayout()).observe($("layout-stage"));
+  new ResizeObserver(() => {
+    fitLayout();
+    placeTray();
+  }).observe($("layout-stage"));
 
   // The toolbar's place on the canvas, as toolbar.rs takes it: one stop in
   // the tab order, arrow keys moving to the nearest pill that way. Each is

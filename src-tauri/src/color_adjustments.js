@@ -2030,6 +2030,9 @@
     } catch {}
     edit.living = false;
   };
+  const commits = new Set();
+  // Work a reload for the toolbar's layout would lose (see toolbar.rs)
+  window.__ligmaColorBusy = () => commits.size > 0 || !!(ui?.edit && !ui.edit.failed && ui.edit.fullVersion !== ui.edit.version);
   const commit = async (edit) => {
     if (edit.holding || edit.failed || edit.fullVersion === edit.version) return;
     if (edit.committing) {
@@ -2037,6 +2040,7 @@
       return;
     }
     edit.committing = true;
+    commits.add(edit);
     start(edit);
     const version = edit.version;
     const stale = () => edit.version !== version;
@@ -2055,6 +2059,7 @@
       handOff(edit, version);
     }
     edit.committing = false;
+    commits.delete(edit);
     if (edit.ended) finish(edit);
     else if (edit.again) {
       edit.again = false;

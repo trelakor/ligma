@@ -6367,6 +6367,8 @@
     });
   }).observe(document, { childList: true, subtree: true });
 
+  // Work a reload for the toolbar's layout would lose (see toolbar.rs)
+  window.__ligma3dBusy = () => !!(opening || closing || edit?.dirty || edit?.dragging || edit?.committing);
   // From Ligma: the setting when it changes
   window.__ligma3d = {
     siblings: (job, files) => waiting.get(job)?.(files.map(([name, value]) => [name.toLowerCase(), fromBase64(value)])),

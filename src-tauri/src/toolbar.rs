@@ -139,6 +139,17 @@ const PAGE_JS: &str = r##"(() => {
     leaving = JSON.parse(sessionStorage.getItem(LEAVE_KEY)) ?? [];
     sessionStorage.removeItem(LEAVE_KEY);
   } catch {}
+  // Accounts with the older switch draw none for `drawSwitch` to leave it
+  // by: once the file's drawn, the toggle does
+  const leaveByToggle = (tries = 0) => {
+    if (!leaving.length || tries > 60) return;
+    if (!shown && document.querySelector(TOGGLE) && fileDrawn()) {
+      const left = leaving;
+      leaving = [];
+      leave(left);
+    } else setTimeout(() => leaveByToggle(tries + 1), 500);
+  };
+  const fileDrawn = () => !!document.querySelector("canvas") && !document.querySelector('[class*="progress_bar--"]');
   // The switch's module, as seen on 2026-10-29: `function f(e){let{modes:
   // t,activeMode:n,onModeSwitch:l,...}=e;...}`, its only export. Each mode
   // is `{ mode, icon, label }`, `mode` one of "illustration" (Draw),
@@ -240,6 +251,7 @@ const PAGE_JS: &str = r##"(() => {
   const arrangeRow = (children, mode) => {
     if (!orderOf(mode).length && !hiddenOf(mode).length) return children;
     const toolbar = toolbarOf(children);
+    if (!toolbar) return children;
     const swap = (child) => (child === toolbar ? React.cloneElement(child, undefined, ...arrangeSlots(child.props.children, mode)) : child);
     return Array.isArray(children) ? children.map(swap) : swap(children);
   };
@@ -276,8 +288,7 @@ const PAGE_JS: &str = r##"(() => {
       const left = leaving;
       leaving = [];
       if (!left.length) return;
-      const ready = () => document.querySelector("canvas") && !document.querySelector('[class*="progress_bar--"]');
-      const wait = () => (ready() ? leave(left) : setTimeout(wait, 500));
+      const wait = () => (fileDrawn() ? leave(left) : setTimeout(wait, 500));
       wait();
     }, []);
     if (!Array.isArray(props.modes)) return null;
@@ -368,11 +379,11 @@ const PAGE_JS: &str = r##"(() => {
         getter: (Row, react) => {
           if (typeof Row !== "function" || !react || !ROW_MARKS.some((mark) => String(Row).includes(mark.replaceAll('"', ""))) || !String(Row).includes("editorTheme")) return Row;
           React ??= react;
-          Mode ??= react.createContext("design");
+          Mode ??= react.createContext(null);
           const Arranged = (props) => {
             react.useSyncExternalStore(subscribe, getVersion);
             const toolbar = toolbarOf(props.children);
-            const mode = toolbar ? modeOf(toolbar.props.children, props.editorTheme) : "design";
+            const mode = toolbar ? modeOf(toolbar.props.children, props.editorTheme) : null;
             return react.createElement(Mode.Provider, { value: mode }, react.createElement(Row, { ...props, children: arrangeRow(props.children, mode) }));
           };
           Arranged.displayName = "LigmaToolbarRow";
@@ -384,11 +395,14 @@ const PAGE_JS: &str = r##"(() => {
         getter: (Group, react) => {
           if (typeof Group !== "function" || !react || !String(Group).includes("items")) return Group;
           React ??= react;
-          Mode ??= react.createContext("design");
+          Mode ??= react.createContext(null);
           const Tools = (props) => {
             react.useSyncExternalStore(subscribe, getVersion);
-            const hidden = hiddenOf(react.useContext(Mode));
+            const mode = react.useContext(Mode);
             const all = Array.isArray(props.items) ? props.items : null;
+            // Move in a place of its own isn't in Settings to show again
+            const apart = mode === null && all?.every((item) => MOVE.includes(item.recordingKey));
+            const hidden = apart ? [] : hiddenOf(mode ?? "design");
             const items = all?.filter((item) => !hidden.includes(item.recordingKey));
             if (!items || items.length === all.length) return react.createElement(Group, props);
             if (!items.length) return null;
@@ -489,7 +503,10 @@ const PAGE_JS: &str = r##"(() => {
   const PICKER = '[data-testid="design-toolbelt-mode-picker"]';
   const ZOOM = 0.84;
   const ON_END = `:is([${PLACED}^="left"], [${PLACED}^="right"])`;
-  const onEnd = () => /^(left|right)/.test(state.position);
+  // Where the bars are now, which isn't `position` while Actions is open
+  // in the toolbar (see `mark`)
+  const placed = () => document.documentElement.getAttribute(PLACED) ?? "bottom";
+  const onEnd = () => /^(left|right)/.test(placed());
   const edge = (side) => `var(--ligma-canvas-${side}, 0px)`;
   const zoom = "var(--ligma-toolbar-zoom, 1)";
   // A bar on end in a corner turns about a corner of its own, then moves
@@ -504,7 +521,7 @@ const PAGE_JS: &str = r##"(() => {
   const PLACE_CSS = `
     html[${COMPACT}] { --ligma-toolbar-zoom: ${ZOOM}; }
     html[${COMPACT}] :is(${MAIN}, ${OVER}) { zoom: ${ZOOM}; }
-    html[${COMPACT}] ${WRAPPER} [data-testid="toolbelt-left-side-row"] { padding-inline: 4px !important; gap: 4px !important; }
+    html[${COMPACT}] ${WRAPPER} :is(${ROWS}) { padding-inline: 4px !important; gap: 4px !important; }
     html[${PLACED}^="top"] ${BELT} { top: calc(${edge("top")} + 12px) !important; bottom: auto !important; }
     html[${PLACED}^="top"] ${OVER} { top: calc(100% + 8px) !important; bottom: auto !important; height: auto !important; }
     html[${PLACED}$="-left"] ${BELT} { left: calc(${edge("left")} + 12px) !important; right: auto !important; justify-content: flex-start !important; }
@@ -532,7 +549,7 @@ const PAGE_JS: &str = r##"(() => {
     [${ASIDE}] { left: var(--ligma-menu-left) !important; top: var(--ligma-menu-top) !important; }
   `;
   // Tooltips open away from the edge the bar is on, so they don't cover it
-  const tipSide = () => (state.position.startsWith("top") ? "below" : state.position.startsWith("left") ? "right" : state.position.startsWith("right") ? "left" : null);
+  const tipSide = () => (placed().startsWith("top") ? "below" : placed().startsWith("left") ? "right" : placed().startsWith("right") ? "left" : null);
   const TIP_ATTRIBUTES = ["above", "below", "left", "right"].map((side) => `data-tooltip-show-${side}`);
   const retip = (event) => {
     const tool = event.target.closest?.(`${onEnd() ? MAIN : WRAPPER} [data-tooltip], [${TIP}]`);
@@ -563,10 +580,13 @@ const PAGE_JS: &str = r##"(() => {
     if (!menu || !bar) return;
     const { width, height } = menu.getBoundingClientRect();
     const tool = (open.parentElement ?? open).getBoundingClientRect();
-    const left = state.position.startsWith("left") ? bar.right + 8 : bar.left - 8 - width;
+    const left = placed().startsWith("left") ? bar.right + 8 : bar.left - 8 - width;
     menu.setAttribute(ASIDE, "");
     menu.style.setProperty("--ligma-menu-left", `${Math.max(8, Math.min(innerWidth - width - 8, left))}px`);
     menu.style.setProperty("--ligma-menu-top", `${Math.max(8, Math.min(innerHeight - height - 8, tool.top))}px`);
+  };
+  const unaside = () => {
+    for (const menu of document.querySelectorAll(`[${ASIDE}]`)) menu.removeAttribute(ASIDE);
   };
   // The canvas's edges, for the stylesheet, kept as panels open, close and
   // change size, while the bars are off Figma's place
@@ -597,6 +617,7 @@ const PAGE_JS: &str = r##"(() => {
       edges();
       mark();
       if (onEnd()) aside();
+      else unaside();
     });
   };
   // Figma's agent toolbar opens Actions in the toolbar itself, a panel
@@ -621,7 +642,7 @@ const PAGE_JS: &str = r##"(() => {
       addEventListener("resize", tick);
       tick();
     }
-    if (!onEnd()) for (const menu of document.querySelectorAll(`[${ASIDE}]`)) menu.removeAttribute(ASIDE);
+    if (!onEnd()) unaside();
     if (!moved && watch) {
       watch.resize.disconnect();
       watch.mutations.disconnect();
@@ -914,15 +935,19 @@ const PAGE_JS: &str = r##"(() => {
   };
   setTimeout(reportSoon, 2000);
 
+  // What a reload would lose: an effect open or about to be made again, an
+  // AI action, a 3D model or an image's colors being changed, and an AI
+  // tool's answer
+  const working = () => ["__ligmaEffectsBusy", "__ligmaAiBusy", "__ligma3dBusy", "__ligmaColorBusy"].some((busy) => window[busy]?.()) || !!window.__ligmaMcp?.owes();
   // Changed the layout after the toolbar loaded: reload, once the tab is
-  // shown, Figma has no edits still saving, no effect is open or about to
-  // be made again, and no AI tool is owed an answer. `calm` the second time
-  // in a row, as effects take a moment to notice their original changed
+  // shown, Figma has no edits still saving and nothing's being worked on.
+  // `calm` the second time in a row, as effects take a moment to notice
+  // their original changed
   let reloading = false;
   const reloadWhenReady = (calm = false) => {
     if (reloading || !custom()) return;
     if (document.visibilityState !== "visible") return;
-    if ((window.__ligmaCanRest && !window.__ligmaCanRest()) || window.__ligmaEffectsBusy?.() || window.__ligmaMcp?.owes()) {
+    if ((window.__ligmaCanRest && !window.__ligmaCanRest()) || working()) {
       setTimeout(reloadWhenReady, 1000);
       return;
     }
@@ -1047,6 +1072,7 @@ const PAGE_JS: &str = r##"(() => {
     report();
   });
   if (custom()) install();
+  leaveByToggle();
 })()"##;
 
 /// The layout set in Settings, as `PAGE_JS` takes it: the modes hidden and
