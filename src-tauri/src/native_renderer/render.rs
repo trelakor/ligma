@@ -720,8 +720,7 @@ const BATCH_UNITS: usize = 400;
 /// Tiles kept drawn by Vello, 1 MB each, past those the view needs
 const VELLO_TILES: usize = 64;
 /// Of those, left for tiles the view's just moved off, which levels to zoom to
-/// don't take: with none, a pan back and forth drew them all again each time.
-/// As many of them are kept once it's still
+/// don't take: with none, a pan back and forth drew them all again each time
 const PANNED_TILES: usize = 16;
 /// Tiles with nothing in them kept, all of which share a texture
 const BLANK_TILES: usize = 512;
@@ -3984,14 +3983,12 @@ impl Painter {
         }
     }
 
-    /// Lets go of all but the last `PANNED_TILES` of the tiles kept for where
-    /// the view's been, once it's still
+    /// Lets go of the tiles kept for where the view's been, once it's rested
     fn drop_passed(&mut self) {
         let shown = self.shown_tiles();
         let newest = self.tiles.values().map(|tile| tile.used).max().unwrap_or(0);
-        let mut passed: Vec<(u64, TileKey)> = self.tiles.iter().filter(|(key, tile)| tile.used < newest && !self.is_blank(key) && !shown.contains(key)).map(|(key, tile)| (tile.used, *key)).collect();
-        passed.sort_unstable_by_key(|(used, _)| std::cmp::Reverse(*used));
-        for (_, key) in passed.into_iter().skip(PANNED_TILES) {
+        let passed: Vec<TileKey> = self.tiles.iter().filter(|(key, tile)| tile.used < newest && !self.is_blank(key) && !shown.contains(key)).map(|(key, _)| *key).collect();
+        for key in passed {
             if let Some(tile) = self.tiles.remove(&key) {
                 self.drop_tile(tile);
             }
