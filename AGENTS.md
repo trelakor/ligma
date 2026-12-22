@@ -40,10 +40,11 @@ Ligma is a lightweight desktop app for Figma on macOS, Windows and Linux, built 
 Strict rule for every setting in `dist/settings.html` and `dist/keyboard.js`, new or changed: it has no description. Clarify the name first. Add one only if the name, its section heading and its control can't tell the user something they need, which must be one of:
 
 - What an unfamiliar feature does, when no short name can say it
-- A cost or side effect, e.g. "May slow down large files"
-- A requirement or limit, e.g. "Needs macOS 14 or later"
+- A cost, side effect, requirement or limit too long for a label
 - A safety or privacy risk, e.g. "Not sandboxed, so only import plugins you trust"
 - How to use it, when nothing in the app shows how, e.g. a shortcut or gesture
+
+A caveat that fits in a few words is a label (`.tag`) beside the name, not a description, e.g. "Reloads open files", "Slower in large files" or "macOS 14 or later".
 
 A description that is allowed:
 

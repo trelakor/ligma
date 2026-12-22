@@ -5,7 +5,8 @@
 //! with prompt and the More menu, all AI actions, are hidden with their
 //! divider. On by default
 //!
-//! In their place goes Ligma's own Remove background, which works on this
+//! In their place go Ligma's own tools, each with its own setting, unless
+//! the one to replace them is off. Its Remove background works on this
 //! device (see background.rs), where it can. It hides the top image fill
 //! of each selected layer and adds its cut-out as a new fill above it,
 //! through Figma's console plugin API, `window.figma`, as one undo step.
@@ -2822,24 +2823,32 @@ fn state() -> String {
 }
 
 fn local(settings: &Settings) -> bool {
-    settings.local_remove_background && crate::background::available()
+    settings.replace_free_ai_actions && settings.local_remove_background && crate::background::available()
+}
+
+fn vectorize(settings: &Settings) -> bool {
+    settings.replace_free_ai_actions && settings.local_vectorize
+}
+
+fn heal(settings: &Settings) -> bool {
+    settings.replace_free_ai_actions && settings.local_heal
 }
 
 fn upscale(settings: &Settings) -> bool {
-    settings.local_upscale && crate::models::supported()
+    settings.replace_free_ai_actions && settings.local_upscale && crate::models::supported()
 }
 
 fn objects(settings: &Settings) -> bool {
-    settings.local_select_object && crate::models::supported()
+    settings.replace_free_ai_actions && settings.local_select_object && crate::models::supported()
 }
 
 /// Call at launch, before any tab
 pub fn init(settings: &Settings) {
     ON.store(settings.hide_free_ai_actions, Ordering::Relaxed);
     LOCAL.store(local(settings), Ordering::Relaxed);
-    VECTORIZE.store(settings.local_vectorize, Ordering::Relaxed);
+    VECTORIZE.store(vectorize(settings), Ordering::Relaxed);
     OBJECTS.store(objects(settings), Ordering::Relaxed);
-    HEAL.store(settings.local_heal, Ordering::Relaxed);
+    HEAL.store(heal(settings), Ordering::Relaxed);
     UPSCALE.store(upscale(settings), Ordering::Relaxed);
     ICONS.store(settings.image_bar_icons, Ordering::Relaxed);
     REV.store(now(), Ordering::Relaxed);
@@ -2854,9 +2863,9 @@ pub fn page_js() -> String {
 pub fn apply_settings(app: &AppHandle, settings: &Settings) {
     let on = ON.swap(settings.hide_free_ai_actions, Ordering::Relaxed) != settings.hide_free_ai_actions;
     let local = LOCAL.swap(local(settings), Ordering::Relaxed) != local(settings);
-    let vectorize = VECTORIZE.swap(settings.local_vectorize, Ordering::Relaxed) != settings.local_vectorize;
+    let vectorize = VECTORIZE.swap(vectorize(settings), Ordering::Relaxed) != vectorize(settings);
     let objects = OBJECTS.swap(objects(settings), Ordering::Relaxed) != objects(settings);
-    let heal = HEAL.swap(settings.local_heal, Ordering::Relaxed) != settings.local_heal;
+    let heal = HEAL.swap(heal(settings), Ordering::Relaxed) != heal(settings);
     let upscale = UPSCALE.swap(upscale(settings), Ordering::Relaxed) != upscale(settings);
     let icons = ICONS.swap(settings.image_bar_icons, Ordering::Relaxed) != settings.image_bar_icons;
     if !on && !local && !vectorize && !objects && !heal && !upscale && !icons {
@@ -2866,5 +2875,18 @@ pub fn apply_settings(app: &AppHandle, settings: &Settings) {
     let script = format!("window.__ligmaFreeAiActions?.({})", state());
     for webview in crate::tabs::scriptable_tabs(app) {
         let _ = webview.eval(&script);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tools_need_the_setting_to_replace_figmas() {
+        let on = Settings::default();
+        assert!(vectorize(&on) && heal(&on));
+        let off = Settings { replace_free_ai_actions: false, ..Settings::default() };
+        assert!(!local(&off) && !vectorize(&off) && !objects(&off) && !heal(&off) && !upscale(&off));
     }
 }

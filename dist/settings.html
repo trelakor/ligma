@@ -1138,15 +1138,11 @@
         </span>
       </div>
       <div class="row" id="interface-font-row" data-keywords="font typeface typography text google fonts inter installed interface windows">
-        <span class="label">Font
-          <div class="hint">Doesn't affect your designs</div>
-        </span>
+        <span class="label">Font</span>
         <button type="button" class="picker font-picker" id="interface-font" aria-haspopup="dialog" aria-expanded="false"><span class="picker-label"></span><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m5.5 7 2.5 2.5L10.5 7" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
       </div>
       <label class="row" id="system-title-bar-row" data-keywords="window decorations frame kde gnome titlebar restart" hidden>
-        <span class="label">Use system title bar
-          <div class="hint">Applies to new windows</div>
-        </span>
+        <span class="label">Use system title bar<span class="tag">New windows only</span></span>
         <input type="checkbox" class="switch" id="system-title-bar">
       </label>
     </section>
@@ -1204,10 +1200,8 @@
     </section>
     <section>
       <h2>Memory</h2>
-      <label class="row" data-keywords="sleep performance ram unload">
-        <span class="label">Put hidden tabs to sleep
-          <div class="hint">Frees memory, but tabs reload when selected</div>
-        </span>
+      <label class="row" data-keywords="sleep performance ram unload free memory reload">
+        <span class="label">Put hidden tabs to sleep</span>
         <input type="checkbox" class="switch" id="sleep">
       </label>
       <label class="row nested" id="sleep-after-row" data-keywords="minutes timeout">
@@ -1228,7 +1222,7 @@
       </label>
       <label class="row" data-keywords="games gaming performance ram sleep">
         <span class="label">Game mode
-          <div class="hint">Puts every tab to sleep while a game is in front</div>
+          <div class="hint">Puts every tab to sleep while a game is focused</div>
         </span>
         <input type="checkbox" class="switch" id="game-mode">
       </label>
@@ -1240,9 +1234,7 @@
     <section>
       <h2>Toolbar</h2>
       <div class="row stack" data-keywords="mode switch dev mode">
-        <span class="label">Modes to switch between
-          <div class="hint">Hiding one reloads open files</div>
-        </span>
+        <span class="label">Modes to switch between<span class="tag">Hiding reloads open files</span></span>
         <div class="chips" role="group" aria-label="Modes to switch between">
           <label class="chip"><input type="checkbox" id="mode-draw"><span class="box"></span>Draw</label>
           <label class="chip"><input type="checkbox" id="mode-design"><span class="box"></span>Design</label>
@@ -1265,10 +1257,8 @@
     </section>
     <section>
       <h2>Layers</h2>
-      <label class="row" data-keywords="thumbnail layers panel slower">
-        <span class="label">Show layer previews<span class="tag">Reloads open files</span>
-          <div class="hint">May slow down large files</div>
-        </span>
+      <label class="row" data-keywords="thumbnail layers panel slower performance">
+        <span class="label">Show layer previews<span class="tag">Reloads open files</span><span class="tag">Slower in large files</span></span>
         <input type="checkbox" class="switch" id="layer-previews">
       </label>
       <label class="row" data-keywords="rainbow icons guide">
@@ -1289,8 +1279,8 @@
     <section>
       <h2>Code</h2>
       <label class="row" data-keywords="tailwind react css export dev mode plan">
-        <span class="label">Copy as code without Dev Mode<span class="tag">Editable files</span>
-          <div class="hint">Adds Tailwind and React to the right-click menu in newly opened files</div>
+        <span class="label">Copy as code without Dev Mode<span class="tag">Editable files</span><span class="tag">Newly opened files</span>
+          <div class="hint">Adds Tailwind and React to the right-click menu</div>
         </span>
         <input type="checkbox" class="switch" id="copy-as-code">
       </label>
@@ -1335,12 +1325,14 @@
       </label>
     </section>
     <section>
-      <h2>AI actions</h2>
-      <label class="row" data-keywords="free plan remove background select area local on device">
-        <span class="label">Hide in free projects
-          <div class="hint" id="hide-free-ai-actions-hint">Select area, Remove background, Edit with prompt and More</div>
-        </span>
+      <h2>AI actions in free files</h2>
+      <label class="row" data-keywords="plan starter projects select area remove background edit with prompt more">
+        <span class="label">Hide Figma's AI actions</span>
         <input type="checkbox" class="switch" id="hide-free-ai-actions">
+      </label>
+      <label class="row" id="replace-free-ai-actions-row" data-keywords="plan starter projects image tools local on device">
+        <span class="label">Replace them with Ligma's</span>
+        <input type="checkbox" class="switch" id="replace-free-ai-actions">
       </label>
       <label class="row nested" id="local-select-object-row" data-keywords="isolate erase sam segment" hidden>
         <span class="label">Select objects
@@ -1349,15 +1341,11 @@
         <input type="checkbox" class="switch" id="local-select-object">
       </label>
       <label class="row nested" id="local-remove-background-row" data-keywords="cutout subject vision birefnet apple">
-        <span class="label">Remove backgrounds
-          <div class="hint" id="local-remove-background-hint">Needs macOS 14 or later</div>
-        </span>
+        <span class="label">Remove backgrounds<span class="tag" id="local-remove-background-tag">macOS 14 or later</span></span>
         <input type="checkbox" class="switch" id="local-remove-background">
       </label>
       <label class="row nested deeper" id="use-background-model-row" data-keywords="birefnet vision model" hidden>
-        <span class="label">Use BiRefNet instead of Vision
-          <div class="hint">An open model, downloaded when first needed</div>
-        </span>
+        <span class="label">Use BiRefNet instead of Vision<span class="tag">Downloads a model</span></span>
         <input type="checkbox" class="switch" id="use-background-model">
       </label>
       <label class="row nested" id="local-vectorize-row" data-keywords="vector trace svg shapes flat recolor">
@@ -1760,7 +1748,7 @@
     });
   }
   for (const el of document.querySelectorAll(".picker[data-options]")) picker(el);
-  const fields = ["restore", "system-title-bar", "previews", "split-view", "uniform-split", "sleep", "sleep-after", "limit", "max-hidden", "snapshots", "game-mode", "figma-notifications", "whats-new-after-updates", "discord", "discord-file", "discord-hide-files", "discord-tool", "discord-invites", "discord-join-requests", "rail-plugins", "rail-widgets", "actions-plugins-tab", "layer-previews", "frame-colors", "frame-palette", "frame-tint", "adjustments-clipboard", "adjustments-bar", "color-adjustments", "three-d", "hide-free-ai-actions", "local-remove-background", "use-background-model", "local-vectorize", "local-select-object", "local-heal", "local-upscale", "image-bar-icons", "copy-as-code", "lasso-fill", "effects-library", "classic-home", "new-home", "new-home-start", "new-home-tab-search", "ligma-mcp"];
+  const fields = ["restore", "system-title-bar", "previews", "split-view", "uniform-split", "sleep", "sleep-after", "limit", "max-hidden", "snapshots", "game-mode", "figma-notifications", "whats-new-after-updates", "discord", "discord-file", "discord-hide-files", "discord-tool", "discord-invites", "discord-join-requests", "rail-plugins", "rail-widgets", "actions-plugins-tab", "layer-previews", "frame-colors", "frame-palette", "frame-tint", "adjustments-clipboard", "adjustments-bar", "color-adjustments", "three-d", "hide-free-ai-actions", "replace-free-ai-actions", "local-remove-background", "use-background-model", "local-vectorize", "local-select-object", "local-heal", "local-upscale", "image-bar-icons", "copy-as-code", "lasso-fill", "effects-library", "classic-home", "new-home", "new-home-start", "new-home-tab-search", "ligma-mcp"];
   // Where you are in the file, per product: switch and setting
   const whereFields = {
     "discord-page": "discordShowPage",
@@ -1789,7 +1777,7 @@
   $("system-title-bar-row").hidden = !navigator.userAgent.includes("Linux");
   // Removing backgrounds uses macOS's Vision, or on Windows and Linux a
   // model downloaded the first time
-  if (!macos) $("local-remove-background-hint").remove();
+  if (!macos) $("local-remove-background-tag").remove();
   // The chips' checkmark
   for (const box of document.querySelectorAll(".chip .box")) box.innerHTML = '<svg width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m3.5 8.5 3 3 6-7"/></svg>';
   // The platform's shortcuts
@@ -2516,6 +2504,7 @@
     $("color-adjustments").checked = settings.colorAdjustments;
     $("three-d").checked = settings.threeD;
     $("hide-free-ai-actions").checked = settings.hideFreeAiActions;
+    $("replace-free-ai-actions").checked = settings.replaceFreeAiActions;
     $("local-remove-background").checked = settings.localRemoveBackground;
     $("use-background-model").checked = settings.useBackgroundModel;
     $("local-vectorize").checked = settings.localVectorize;
@@ -2531,6 +2520,7 @@
     $("new-home-start").value = settings.ligmaHomeStart;
     $("new-home-tab-search").checked = settings.ligmaHomeNewTabSearch;
     $("ligma-mcp").checked = settings.ligmaMcp;
+    const replacing = settings.hideFreeAiActions && settings.replaceFreeAiActions;
     // Without sleep nothing is unloaded, so the other memory options do nothing
     for (const [id, enabled] of [
       ["sleep-after-row", sleeping],
@@ -2539,12 +2529,13 @@
       ["snapshots-row", sleeping],
       ["uniform-split-row", settings.splitView],
       ["adjustments-bar-row", settings.adjustmentsClipboard],
-      ["local-remove-background-row", settings.hideFreeAiActions],
-      ["use-background-model-row", settings.hideFreeAiActions && settings.localRemoveBackground],
-      ["local-vectorize-row", settings.hideFreeAiActions],
-      ["local-select-object-row", settings.hideFreeAiActions],
-      ["local-heal-row", settings.hideFreeAiActions],
-      ["local-upscale-row", settings.hideFreeAiActions],
+      ["replace-free-ai-actions-row", settings.hideFreeAiActions],
+      ["local-remove-background-row", replacing],
+      ["use-background-model-row", replacing && settings.localRemoveBackground],
+      ["local-vectorize-row", replacing],
+      ["local-select-object-row", replacing],
+      ["local-heal-row", replacing],
+      ["local-upscale-row", replacing],
       ["mcp-status-row", settings.ligmaMcp],
       ["new-home-start-row", settings.ligmaHome],
       ["new-home-tab-search-row", settings.ligmaHome],
@@ -2626,6 +2617,7 @@
       colorAdjustments: $("color-adjustments").checked,
       threeD: $("three-d").checked,
       hideFreeAiActions: $("hide-free-ai-actions").checked,
+      replaceFreeAiActions: $("replace-free-ai-actions").checked,
       localRemoveBackground: $("local-remove-background").checked,
       useBackgroundModel: $("use-background-model").checked,
       localVectorize: $("local-vectorize").checked,
