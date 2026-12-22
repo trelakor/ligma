@@ -1537,7 +1537,7 @@ fn simplified(shape: &impl kurbo::Shape, transform: Affine, tolerance: f64, styl
         // Small with many contours, as text far out is, each takes lines
         // however small, which what covers the grid's cells doesn't
         let out = match out.elements().len() > RUNS_FROM && (high.x - low.x).max(high.y - low.y) <= RUNS_MOST {
-            true => runs(&out, style, cells).filter(|runs| runs.elements().len() < out.elements().len()).unwrap_or(out),
+            true => runs(&out, style, cells).filter(|(_, boxes)| boxes * 5 < out.elements().len()).map_or(out, |(runs, _)| runs),
             false => out,
         };
         (out.elements().len() < had).then_some((out, had))
@@ -1618,16 +1618,17 @@ fn small_runs(lines: &BezPath, style: Fill, cells: f64) -> Option<BezPath> {
     if lines.elements().len() <= RUNS_FROM || kurbo::Shape::bounding_box(lines).size().max_side() > RUNS_MOST {
         return None;
     }
-    runs(lines, style, cells).filter(|runs| runs.elements().len() < lines.elements().len())
+    runs(lines, style, cells).filter(|(_, boxes)| boxes * 5 < lines.elements().len()).map(|(runs, _)| runs)
 }
 
 /// Pixels across a shape's at most to be drawn as the cells it covers
 const RUNS_MOST: f64 = 8.0;
 
 /// What `lines`, closed contours of lines alone, covers filled by `style`,
-/// as rectangles of the cells of a grid `cells` to a pixel whose centres
-/// it covers, as Vello's samples take them, those of rows alike merged
-fn runs(lines: &BezPath, style: Fill, cells: f64) -> Option<BezPath> {
+/// as the outline of the cells of a grid `cells` to a pixel whose centres
+/// it covers, as Vello's samples take them. And how many boxes they'd be,
+/// with rows alike merged, which says whether it's worth it
+fn runs(lines: &BezPath, style: Fill, cells: f64) -> Option<(BezPath, usize)> {
     let bounds = kurbo::Shape::bounding_box(lines);
     let (x0, y0) = ((bounds.x0 * cells).floor() / cells, (bounds.y0 * cells).floor() / cells);
     let rows = ((bounds.y1 - y0) * cells).ceil().max(1.0) as usize;
@@ -1670,18 +1671,9 @@ fn runs(lines: &BezPath, style: Fill, cells: f64) -> Option<BezPath> {
     edge(last, start);
     // Each row's covered cells, as runs from one to before another
     let cell = |x: f64| (((x - x0) * cells - 0.5).ceil() as i32).clamp(0, columns);
-    let mut out = BezPath::new();
-    let mut rect = |from: i32, to: i32, top: usize, bottom: usize| {
-        let (left, right) = (x0 + from as f64 / cells, x0 + to as f64 / cells);
-        let (top, bottom) = (y0 + top as f64 / cells, y0 + bottom as f64 / cells);
-        out.move_to((left, top));
-        out.line_to((right, top));
-        out.line_to((right, bottom));
-        out.line_to((left, bottom));
-        out.close_path();
-    };
-    let (mut open, mut since): (Vec<(i32, i32)>, usize) = (Vec::new(), 0);
-    let mut spans = Vec::new();
+    let mut outline = Outlined::default();
+    let (mut open, mut spans): (Vec<(i32, i32)>, Vec<(i32, i32)>) = Default::default();
+    let mut boxes = 0;
     for (row, list) in crossings.iter_mut().enumerate() {
         list.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         spans.clear();
@@ -1701,17 +1693,95 @@ fn runs(lines: &BezPath, style: Fill, cells: f64) -> Option<BezPath> {
             }
         }
         if spans != open {
-            for &(from, to) in &open {
-                rect(from, to, since, row);
-            }
-            open.clone_from(&spans);
-            since = row;
+            boxes += open.len();
+            outline.row(row as i32, &spans);
+            std::mem::swap(&mut open, &mut spans);
         }
     }
-    for &(from, to) in &open {
-        rect(from, to, since, rows);
+    boxes += open.len();
+    outline.row(rows as i32, &[]);
+    Some((outline.path(|x, y| kurbo::Point::new(x0 + x as f64 / cells, y0 + y as f64 / cells)), boxes))
+}
+
+/// The outline of cells covered row by row, down: wound one way around
+/// what's covered and the other around holes
+#[derive(Default)]
+struct Outlined {
+    /// Its upright edges, by where they are, from the row they start above to
+    /// the one they end above, and whether they're what's covered's left
+    edges: Vec<(i32, i32, i32, bool)>,
+    /// The edges either end of each meets, by its top and bottom
+    meets: Vec<[usize; 2]>,
+    /// Those down to the row it's at, left to right
+    open: Vec<usize>,
+}
+
+impl Outlined {
+    /// From `row` on, `spans` are covered
+    fn row(&mut self, row: i32, spans: &[(i32, i32)]) {
+        // A right edge before a left one where they meet at a corner, as each
+        // is an end of what's to that side of it
+        let order = |x: i32, left: bool| x * 2 + left as i32;
+        let (mut was, mut now) = (std::mem::take(&mut self.open).into_iter().peekable(), spans.iter().flat_map(|&(from, to)| [(from, true), (to, false)]).peekable());
+        // What's covered above or below it but not both starts and ends at
+        // those that end or start here, one after the other
+        let mut before: Option<(usize, usize)> = None;
+        loop {
+            let above = was.peek().map(|&at| order(self.edges[at].0, self.edges[at].3));
+            let below = now.peek().map(|&(x, left)| order(x, left));
+            if above.is_some() && above == below {
+                self.open.extend(was.next());
+                now.next();
+                continue;
+            }
+            let end = match (above, below) {
+                (None, None) => break,
+                (Some(above), below) if below.is_none_or(|below| above < below) => {
+                    let at = was.next().unwrap();
+                    self.edges[at].2 = row;
+                    (at, 1)
+                }
+                _ => {
+                    let (x, left) = now.next().unwrap();
+                    self.edges.push((x, row, row, left));
+                    self.meets.push([usize::MAX; 2]);
+                    self.open.push(self.edges.len() - 1);
+                    (self.edges.len() - 1, 0)
+                }
+            };
+            match before.take() {
+                None => before = Some(end),
+                Some(other) => {
+                    self.meets[end.0][end.1] = other.0;
+                    self.meets[other.0][other.1] = end.0;
+                }
+            }
+        }
     }
-    Some(out)
+
+    /// Up its left edges and down its right ones
+    fn path(&self, place: impl Fn(i32, i32) -> kurbo::Point) -> BezPath {
+        let mut out = BezPath::new();
+        let mut done = vec![false; self.edges.len()];
+        for first in 0..self.edges.len() {
+            let mut at = first;
+            while !done[at] {
+                done[at] = true;
+                let (x, top, bottom, left) = self.edges[at];
+                let (from, to) = if left { (bottom, top) } else { (top, bottom) };
+                match at == first {
+                    true => out.move_to(place(x, from)),
+                    false => out.line_to(place(x, from)),
+                }
+                out.line_to(place(x, to));
+                at = self.meets[at][if left { 0 } else { 1 }];
+                if at == first {
+                    out.close_path();
+                }
+            }
+        }
+        out
+    }
 }
 
 thread_local! {
@@ -3133,16 +3203,21 @@ impl<'a> Encoder<'a> {
                 this.source = was;
             }
         };
+        let strokes = |this: &mut Self| {
+            for geometry in &node.stroke_geometries {
+                let Some(path) = &geometry.path else { continue };
+                let (skia, bez) = (this.tree.skia_path(path), this.paths.path(this.tree, path));
+                let was = this.source.replace((path.clone(), bez.clone()));
+                this.paints(node, &geometry.paints, &skia, &*bez);
+                this.source = was;
+            }
+        };
         let stroked = node.stroke_geometries.iter().any(|g| !g.paints.is_empty());
         // An outside stroke under fills that hide all of what's inside it
         // needs no clip, whose edge would meet the fill's and leave a seam
         // of what's beneath where both cover part of a pixel
         if stroked && node.stroke_mode == Some(rt::StrokeMask::Outside) && self.fills_hide(node) {
-            for geometry in &node.stroke_geometries {
-                let Some(path) = &geometry.path else { continue };
-                let (skia, bez) = (self.tree.skia_path(path), self.paths.path(self.tree, path));
-                self.paints(node, &geometry.paints, &skia, &*bez);
-            }
+            strokes(self);
             return fills(self);
         }
         fills(self);
@@ -3157,15 +3232,6 @@ impl<'a> Encoder<'a> {
             [first, rest @ ..] => Some(rest.iter().fold(first.clone(), |all, path| all.op(path, skia_safe::PathOp::Union).unwrap_or(all))),
         };
         drop(outline_timer);
-        let strokes = |this: &mut Self| {
-            for geometry in &node.stroke_geometries {
-                let Some(path) = &geometry.path else { continue };
-                let (skia, bez) = (this.tree.skia_path(path), this.paths.path(this.tree, path));
-                let was = this.source.replace((path.clone(), bez.clone()));
-                this.paints(node, &geometry.paints, &skia, &*bez);
-                this.source = was;
-            }
-        };
         match (node.stroke_mode, outline) {
             (Some(rt::StrokeMask::Inside), Some(outline)) => {
                 let device = outline.with_transform(&self.m);
@@ -5280,6 +5346,50 @@ fn paint_name(kind: PaintType) -> &'static str {
 mod tests {
     use super::*;
     use kurbo::Shape as _;
+
+    /// What covers some of a grid's cells, whichever they are, is outlined
+    /// once around, corners that touch and holes too
+    #[test]
+    fn covered_cells_are_outlined_once() {
+        let mut seed = 7u64;
+        let mut random = |most: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % most
+        };
+        for round in 0..400 {
+            let (columns, rows, some) = (1 + random(12) as usize, 1 + random(12) as usize, 1 + random(9));
+            let covered: Vec<Vec<bool>> = (0..rows).map(|_| (0..columns).map(|_| random(10) < some).collect()).collect();
+            // As boxes, some over others, from a corner that isn't at a cell
+            let mut lines = BezPath::new();
+            let corner = |x: usize, y: usize| (3.25 + x as f64 / 4.0, -7.5 + y as f64 / 4.0);
+            let cell = |lines: &mut BezPath, x: usize, y: usize| {
+                lines.move_to(corner(x, y));
+                lines.line_to(corner(x + 1, y));
+                lines.line_to(corner(x + 1, y + 1));
+                lines.line_to(corner(x, y + 1));
+                lines.close_path();
+            };
+            for y in 0..rows {
+                for x in (0..columns).filter(|&x| covered[y][x]) {
+                    cell(&mut lines, x, y);
+                    if random(4) == 0 {
+                        cell(&mut lines, x, y);
+                    }
+                }
+            }
+            if lines.elements().is_empty() {
+                continue;
+            }
+            let (outline, boxes) = runs(&lines, Fill::NonZero, 4.0).unwrap();
+            assert!(outline.elements().len() <= boxes * 5, "{round}: {} parts for {boxes} boxes", outline.elements().len());
+            for y in 0..rows {
+                for x in 0..columns {
+                    let at = kurbo::Point::new(3.25 + (x as f64 + 0.5) / 4.0, -7.5 + (y as f64 + 0.5) / 4.0);
+                    assert_eq!(outline.winding(at).abs(), covered[y][x] as i32, "{round}: at {x},{y} of {covered:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn outlines_have_the_parts_vello_copies_had() {

@@ -384,6 +384,32 @@ half4 main(float2 p) {
 }
 "#;
 
+/// `BOX` of a repeating image of up to `TEXELS_MOST` texels, given as they are
+/// rather than in a texture, which each took longer to make than to draw. An
+/// effect can't index them but by a loop's count
+const TEXELS: &str = r#"
+uniform float2x2 footprint;
+uniform half4 texels[16];
+uniform float2 size;
+half4 main(float2 p) {
+    half4 sum = half4(0);
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j++) {
+            float2 o = float2((float(i) + 0.5) / 4.0 - 0.5, (float(j) + 0.5) / 4.0 - 0.5);
+            float2 t = floor(mod(p + footprint * o, size));
+            float at = t.y * size.x + t.x;
+            for (int k = 0; k < 16; k++) {
+                if (float(k) == at) {
+                    sum += texels[k];
+                }
+            }
+        }
+    }
+    return sum / 16.0;
+}
+"#;
+const TEXELS_MOST: usize = 16;
+
 /// A magnified image: nearest texels whose edges are blended over one
 /// pixel, as Figma's canvas shows them. `image` is sampled nearest, as Skia
 /// takes a child's linear sampling for nearest
@@ -412,6 +438,7 @@ pub struct Kit {
     pub(super) noise_over: Option<Blender>,
     pub(super) texture: Option<RuntimeEffect>,
     boxed: Option<RuntimeEffect>,
+    texels: Option<RuntimeEffect>,
     sharp: Option<RuntimeEffect>,
     /// Recorded pattern tiles, and the images they were waiting for
     patterns: RefCell<HashMap<PatternKey, (skia_safe::Picture, Vec<String>, Vec<(String, bool)>)>>,
@@ -442,8 +469,9 @@ impl Kit {
             .ok()
             .and_then(|effect| effect.make_blender(Data::new_copy(&[]), None));
         let boxed = RuntimeEffect::make_for_shader(BOX, None).map_err(|error| log::warn!("native renderer: box: {error}")).ok();
+        let texels = RuntimeEffect::make_for_shader(TEXELS, None).map_err(|error| log::warn!("native renderer: texels: {error}")).ok();
         let sharp = RuntimeEffect::make_for_shader(SHARP, None).map_err(|error| log::warn!("native renderer: sharp: {error}")).ok();
-        Self { blenders, diamond, luminance, divide, noise, noise_over, texture, boxed, sharp, patterns: RefCell::new(HashMap::new()) }
+        Self { blenders, diamond, luminance, divide, noise, noise_over, texture, boxed, texels, sharp, patterns: RefCell::new(HashMap::new()) }
     }
 
     /// Forgets pattern tiles drawn without image `key`, or all of them
@@ -1614,15 +1642,25 @@ pub(super) fn tile_image(picture: &skia_safe::Picture, tile: Rect, scale: f32) -
 }
 
 pub(super) fn pattern_shader(kit: &Kit, image: &Image, local: &Matrix, ctm: &Matrix, px: f32) -> Option<Shader> {
-    let effect = kit.boxed.as_ref()?;
     let mut to_device = *ctm;
     to_device.post_scale((px, px), None);
     to_device.pre_concat(local);
     let back = to_device.invert()?;
-    let nearest = SamplingOptions::new(FilterMode::Nearest, MipmapMode::None);
-    let child = image.to_shader((TileMode::Repeat, TileMode::Repeat), nearest, None)?;
     // Column major
     let footprint = [back.scale_x(), back.skew_y(), back.skew_x(), back.scale_y()];
+    let (w, h) = (image.width() as usize, image.height() as usize);
+    let few = kit.texels.as_ref().filter(|_| w * h <= TEXELS_MOST).zip(image.peek_pixels());
+    if let Some((effect, pixels)) = few {
+        let mut texels = [0f32; TEXELS_MOST * 4];
+        let info = skia_safe::ImageInfo::new((w as i32, h as i32), skia_safe::ColorType::RGBAF32, skia_safe::AlphaType::Premul, None);
+        if pixels.read_pixels(&info, &mut texels, w * 16, (0, 0)) {
+            let uniforms: Vec<u8> = footprint.iter().chain(&texels).chain(&[w as f32, h as f32]).flat_map(|v| v.to_le_bytes()).collect();
+            return effect.make_shader(Data::new_copy(&uniforms), &[], Some(local));
+        }
+    }
+    let effect = kit.boxed.as_ref()?;
+    let nearest = SamplingOptions::new(FilterMode::Nearest, MipmapMode::None);
+    let child = image.to_shader((TileMode::Repeat, TileMode::Repeat), nearest, None)?;
     let uniforms: Vec<u8> = footprint.iter().flat_map(|v| v.to_le_bytes()).collect();
     effect.make_shader(Data::new_copy(&uniforms), &[child.into()], Some(local))
 }
@@ -1681,5 +1719,40 @@ fn gradient(kit: &Kit, paint: &FigmaPaint, w: f32, h: f32) -> Option<Shader> {
             kit.diamond.as_ref()?.make_shader(Data::new_copy(&[]), &[ramp.into()], Some(&local))
         }
         _ => gradients::sweep_gradient(center, (0.0, 360.0), &spec, &local),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pattern's tile of few texels draws as it does from a texture
+    #[test]
+    fn few_texels_as_a_texture() {
+        let mut without = Kit::new();
+        without.texels = None;
+        let with = Kit::new();
+        assert!(with.texels.is_some());
+        for (w, h) in [(1, 1), (2, 1), (1, 3), (3, 2), (5, 3), (4, 4), (16, 1)] {
+            let mut tile = skia_safe::surfaces::raster_n32_premul((w, h)).unwrap();
+            for at in 0..w * h {
+                let color = Color4f::new((at * 37 % 11) as f32 / 10.0, (at * 53 % 7) as f32 / 6.0, (at * 29 % 5) as f32 / 4.0, 1.0 - (at % 3) as f32 * 0.3);
+                tile.canvas().draw_rect(Rect::from_xywh((at % w) as f32, (at / w) as f32, 1.0, 1.0), Paint::new(color, None).set_blend_mode(skia_safe::BlendMode::Src));
+            }
+            let tile = tile.image_snapshot();
+            for (scale, turn, px) in [(0.37, 0.0, 1.0), (1.3, 20.0, 0.31), (0.93, -75.0, 1.0)] {
+                let mut ctm = Matrix::translate((3.3, 5.7));
+                ctm.pre_rotate(turn, None).pre_scale((scale, scale * 0.8), None);
+                let drawn = |kit: &Kit| {
+                    let mut surface = skia_safe::surfaces::raster_n32_premul((60, 50)).unwrap();
+                    let shader = pattern_shader(kit, &tile, &Matrix::translate((-20.3, -11.1)), &ctm, px).unwrap();
+                    surface.canvas().scale((px, px)).concat(&ctm);
+                    surface.canvas().draw_paint(Paint::default().set_shader(shader));
+                    surface.peek_pixels().unwrap().bytes().unwrap().to_vec()
+                };
+                let apart = drawn(&without).iter().zip(&drawn(&with)).map(|(a, b)| a.abs_diff(*b)).max();
+                assert!(apart <= Some(1), "{w}x{h} at {scale} turned {turn}: {apart:?} apart");
+            }
+        }
     }
 }
