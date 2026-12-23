@@ -18,7 +18,6 @@ use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, Webview, WebviewBu
 use super::adjust::Adjust;
 use super::draw::{Img, RENDER, RENDER_LIMIT};
 use super::gpu_memory::GpuMemory;
-use super::image_store;
 use super::present::{Device, Hub, Output, Screen};
 use super::render::{Gpu, Msg, Offscreen, Painter, Request, View};
 use super::scene::{Batch, Begin, Changes, Scene};
@@ -184,13 +183,6 @@ fn start_pushing(webview: &Webview) -> bool {
             webview,
             prefix,
             move |key, body| {
-                if let Some(hash) = key.strip_prefix("o-") {
-                    return image_store::path(hash.split('?').next().unwrap_or(hash));
-                }
-                if let Some(hash) = key.strip_prefix("k-") {
-                    image_store::keep_soon(hash, body);
-                    return None;
-                }
                 if let Some(family) = key.strip_prefix("font-") {
                     // Figma's interface font, for the overlay
                     if let Err(error) = super::overlay::add_font(family, &body) {
@@ -209,7 +201,6 @@ fn start_pushing(webview: &Webview) -> bool {
                 } else {
                     pushed().put(key, body);
                 }
-                None
             },
             move |added| {
                 // Kept as it's set up, not as it's waited for, so one set up
@@ -225,7 +216,7 @@ fn start_pushing(webview: &Webview) -> bool {
         }
     }
     let path = serde_json::to_string(&format!("/__ligma_native/{}/", pushed().secret)).unwrap();
-    eval_value(webview, &format!("window.__ligmaNative.pushTo({path}, \"{}\")", image_store::known())).and_then(|value| value.as_bool()) == Some(true)
+    eval_value(webview, &format!("window.__ligmaNative.pushTo({path})")).and_then(|value| value.as_bool()) == Some(true)
 }
 
 /// Frames of Figma's render tree, as tabs hand them over (see
@@ -1893,8 +1884,49 @@ const IMAGE_LIMIT: u32 = 4096;
 
 /// Most of image fills' original bytes kept in memory, of those kept
 /// smaller than they can be, to decode bigger when zoomed into. Past it
-/// those used longest ago are read from disk again (see `image_store`)
+/// those used longest ago are read from disk again (see `originals_dir`)
 const ENCODED_MOST: usize = 16 << 20;
+
+/// Where image fills' original bytes go once read, so one needed again, as
+/// when zoomed into, is read from disk. Asked of the page again, each read
+/// held Figma's frames up some 300 ms, and a file's 546 images were read
+/// 13,843 times. Those of Ligmas that have quit are removed
+fn originals_dir() -> Option<&'static std::path::Path> {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let root = std::env::temp_dir();
+        let dir = root.join(format!("ligma-originals-{}", std::process::id()));
+        for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().starts_with("ligma-originals-") && entry.path() != dir {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(dir)
+    })
+    .as_deref()
+}
+
+fn original_path(hash: &str) -> Option<std::path::PathBuf> {
+    (!hash.is_empty() && hash.chars().all(|c| c.is_ascii_alphanumeric())).then(|| originals_dir().map(|dir| dir.join(hash))).flatten()
+}
+
+/// Image fill `hash`'s original bytes put on disk, if they aren't yet
+fn spill(hash: &str, bytes: &[u8]) {
+    let Some(path) = original_path(hash) else { return };
+    if path.exists() {
+        return;
+    }
+    // Written whole before it's there to be read
+    let part = path.with_extension("part");
+    if std::fs::write(&part, bytes).is_ok() && std::fs::rename(&part, &path).is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+}
+
+fn unspill(hash: &str) -> Option<Vec<u8>> {
+    std::fs::read(original_path(hash)?).ok()
+}
 
 /// Longest side of the copy of an image fill kept on disk beside its
 /// original once it's been had as small: the biggest of the sizes it was
@@ -1908,7 +1940,7 @@ const SMALL_COPY: u32 = 512;
 const SMALL_HEADER: usize = 20;
 
 fn small_path(hash: &str) -> Option<PathBuf> {
-    image_store::path(hash).map(|path| path.with_extension("small"))
+    original_path(hash).map(|path| path.with_extension("small"))
 }
 
 fn small_header_of(bytes: &[u8]) -> Option<(u32, u32, (u32, u32), u32)> {
@@ -1999,16 +2031,8 @@ fn fetch_image(ctx: &Ctx, webview: &Webview, key: &str, width: f64) -> Result<Im
     let short = hash.get(..8).unwrap_or(hash);
     let small = small_path(hash);
     if let Some((img, _)) = small.as_deref().and_then(|path| from_small(path, width, adjust)) {
-        image_store::used(hash);
         if super::dev() {
             log::info!("native renderer image {hash}: from its small copy for {width:.0} kept {}x{} in {} ms", img.image.width(), img.image.height(), started.elapsed().as_millis());
-        }
-        return Ok(img);
-    }
-    if let Some(img) = from_copy(hash, small.as_deref(), width, adjust) {
-        image_store::used(hash);
-        if super::dev() {
-            log::info!("native renderer image {hash}: from its copy for {width:.0} kept {}x{} in {} ms", img.image.width(), img.image.height(), started.elapsed().as_millis());
         }
         return Ok(img);
     }
@@ -2016,7 +2040,7 @@ fn fetch_image(ctx: &Ctx, webview: &Webview, key: &str, width: f64) -> Result<Im
     let kept = ctx.encoded.lock().unwrap().get(hash);
     let cached = kept
         .or_else(|| {
-            let bytes = Arc::new(image_store::read(hash)?);
+            let bytes = Arc::new(unspill(hash)?);
             super::mark(|| format!("image {short} read from disk"));
             ctx.encoded.lock().unwrap().insert(hash, bytes.clone());
             Some(bytes)
@@ -2029,7 +2053,7 @@ fn fetch_image(ctx: &Ctx, webview: &Webview, key: &str, width: f64) -> Result<Im
             let wait = if pushed().encoding() { ENCODED_WAIT } else { Duration::ZERO };
             let bytes = Arc::new(pushed().wait(&format!("i{hash}"), Instant::now() + wait)?);
             super::mark(|| format!("image {short} was handed over"));
-            image_store::keep(hash, &bytes);
+            spill(hash, &bytes);
             ctx.encoded.lock().unwrap().insert(hash, bytes.clone());
             Some(bytes)
         });
@@ -2063,22 +2087,14 @@ fn fetch_image(ctx: &Ctx, webview: &Webview, key: &str, width: f64) -> Result<Im
             };
             let bytes = Arc::new(bytes);
             super::mark(|| format!("image {short} read, the job started after {} ms, read after {} ms", started_in_page.as_millis(), asked.elapsed().as_millis()));
-            image_store::keep(hash, &bytes);
+            spill(hash, &bytes);
             ctx.encoded.lock().unwrap().insert(hash, bytes.clone());
             bytes
         }
     };
     let fetched = started.elapsed();
     let _decoding = Decoding::start();
-    let (img, whole) = match ready_keeping(&bytes, width, adjust, small.as_deref(), Some(hash)) {
-        Ok(ready) => ready,
-        Err(error) => {
-            // Should what's on disk be at fault, it's read from the page next
-            image_store::forget(hash);
-            ctx.encoded.lock().unwrap().remove(hash);
-            return Err(error);
-        }
-    };
+    let (img, whole) = ready_keeping(&bytes, width, adjust, small.as_deref())?;
     // As big as it's ever kept, it's never decoded again bigger
     if whole {
         ctx.encoded.lock().unwrap().remove(hash);
@@ -2102,12 +2118,12 @@ fn fetch_image(ctx: &Ctx, webview: &Webview, key: &str, width: f64) -> Result<Im
 /// `adjust`, and whether that's as big as it's ever kept
 #[cfg(test)]
 pub(super) fn ready(bytes: &[u8], width: f64, adjust: Option<Adjust>) -> Result<(Img, bool), String> {
-    ready_keeping(bytes, width, adjust, None, None)
+    ready_keeping(bytes, width, adjust, None)
 }
 
 /// As `ready`, keeping at `small` the copy of it `from_small` has it again
-/// from, and that of `hash` `from_copy` does once it's been had as big before
-fn ready_keeping(bytes: &[u8], width: f64, adjust: Option<Adjust>, small: Option<&std::path::Path>, hash: Option<&str>) -> Result<(Img, bool), String> {
+/// from
+fn ready_keeping(bytes: &[u8], width: f64, adjust: Option<Adjust>, small: Option<&std::path::Path>) -> Result<(Img, bool), String> {
     let (mut image, original, halved) = decode(bytes, width)?;
     let longest = original.0.max(original.1);
     // Kept whole, or halved as many times as it can be and still be big
@@ -2128,62 +2144,7 @@ fn ready_keeping(bytes: &[u8], width: f64, adjust: Option<Adjust>, small: Option
             image = halve(&image);
         }
     }
-    if let Some(hash) = hash {
-        keep_copy(hash, &image, original, kept);
-    }
     finish(image, original, kept, adjust)
-}
-
-/// Longest side of the copies kept of images had more than once as big.
-/// Zooming in and out over a file of 1,900 images had 381 of them again
-/// 2,100 times at up to 1024 pixels, each decoded whole in 44 ms and up to
-/// 200, all blurry till then
-const COPY_MOST: u32 = 2048;
-
-/// Each image's size, and how many times it was halved each time it was
-/// decoded
-static DECODED: Mutex<Option<HashMap<String, ((u32, u32), Vec<u32>)>>> = Mutex::new(None);
-
-/// Keeps `image`, `hash` of size `original` halved `level` times, once it's
-/// been decoded as big before
-fn keep_copy(hash: &str, image: &image::RgbaImage, original: (u32, u32), level: u32) {
-    {
-        let mut decoded = DECODED.lock().unwrap();
-        let (_, levels) = decoded.get_or_insert_default().entry(hash.to_string()).or_insert((original, Vec::new()));
-        if !levels.contains(&level) {
-            levels.push(level);
-            return;
-        }
-    }
-    let longest = image.width().max(image.height());
-    if longest <= SMALL_COPY || longest > COPY_MOST {
-        return;
-    }
-    let mut bytes = Vec::new();
-    for n in [image.width(), image.height()] {
-        bytes.extend(n.to_le_bytes());
-    }
-    bytes.extend(lz4_flex::block::compress_prepend_size(image.as_raw()));
-    image_store::keep_at(hash, level, &bytes);
-}
-
-/// An image fill from the copy `keep_copy` kept, texel for texel what
-/// decoding it again makes
-fn from_copy(hash: &str, small: Option<&std::path::Path>, width: f64, adjust: Option<Adjust>) -> Option<Img> {
-    let known = DECODED.lock().unwrap().as_ref().and_then(|decoded| decoded.get(hash).map(|(original, _)| *original));
-    let original = known.or_else(|| small_header(small?).map(|(_, _, original, _)| original))?;
-    let level = halvings(original.0.max(original.1), side(original, width));
-    let bytes = image_store::read_at(hash, level)?;
-    copy_of(&bytes).and_then(|image| finish(image, original, level, adjust).ok()).map(|(img, _)| img)
-}
-
-fn copy_of(bytes: &[u8]) -> Option<image::RgbaImage> {
-    let n = |i: usize| bytes.get(i * 4..i * 4 + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-    let (w, h) = (n(0)?, n(1)?);
-    if w.max(h) > COPY_MOST || n(2)? != w * h * 4 {
-        return None;
-    }
-    image::RgbaImage::from_raw(w, h, lz4_flex::block::decompress_size_prepended(bytes.get(8..)?).ok()?)
 }
 
 /// An image fill as `ready` has it, from the copy `ready_keeping` kept at
@@ -3136,7 +3097,7 @@ mod small_copies {
     fn check(bytes: &[u8], first: f64, name: &str) {
         let path = std::env::temp_dir().join(format!("ligma-small-copy-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_file(&path);
-        ready_keeping(bytes, first, None, Some(&path), None).unwrap();
+        ready_keeping(bytes, first, None, Some(&path)).unwrap();
         let mut served = 0;
         for width in [900.0, 500.0, 300.0, 200.0, 150.0, 100.0, 60.0, 30.0, 10.0, 1.0] {
             let (whole, _) = ready(bytes, width, None).unwrap();
@@ -3148,34 +3109,6 @@ mod small_copies {
         }
         let _ = std::fs::remove_file(&path);
         assert!(served >= 4, "{name}: only {served} sizes had from the copy");
-    }
-
-    /// What's had from a copy is what decoding it again makes, a JPEG too,
-    /// and it's only kept once it's been had as big before
-    #[test]
-    fn copies_are_as_decoded() {
-        let photo = image::RgbaImage::from_fn(1500, 900, |x, y| image::Rgba([(x * 7 ^ y) as u8, (x + y * 3) as u8, (x * y / 50) as u8, 255]));
-        let (mut png, mut jpeg) = (std::io::Cursor::new(Vec::new()), std::io::Cursor::new(Vec::new()));
-        photo.write_to(&mut png, image::ImageFormat::Png).unwrap();
-        image::DynamicImage::ImageRgba8(photo).to_rgb8().write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
-        for (hash, bytes) in [("aa00000000000000000000000000000000000001", png.into_inner()), ("aa00000000000000000000000000000000000002", jpeg.into_inner())] {
-            for width in [1500.0, 500.0] {
-                let texels = |img: &Img| {
-                    let info = skia_safe::ImageInfo::new(img.image.dimensions(), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
-                    let mut texels = vec![0u8; img.image.width() as usize * img.image.height() as usize * 4];
-                    assert!(img.image.read_pixels(&info, &mut texels, img.image.width() as usize * 4, (0, 0), skia_safe::image::CachingHint::Allow));
-                    texels
-                };
-                let decoded = ready_keeping(&bytes, width, None, None, Some(hash)).unwrap().0;
-                assert!(from_copy(hash, None, width, None).is_none());
-                ready_keeping(&bytes, width, None, None, Some(hash)).unwrap();
-                let copy = from_copy(hash, None, width, None).unwrap();
-                assert_eq!((copy.image.dimensions(), copy.original), (decoded.image.dimensions(), decoded.original));
-                assert!(texels(&copy) == texels(&decoded));
-            }
-            image_store::forget(hash);
-            assert!(from_copy(hash, None, 500.0, None).is_none());
-        }
     }
 
     #[test]

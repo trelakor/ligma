@@ -57,8 +57,6 @@ mod gpu_memory;
 #[cfg(windows)]
 mod hud;
 #[cfg(windows)]
-mod image_store;
-#[cfg(windows)]
 mod gpu_census;
 #[cfg(windows)]
 mod monitor;
