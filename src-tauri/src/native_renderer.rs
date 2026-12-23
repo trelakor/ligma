@@ -73,6 +73,8 @@ mod profile;
 #[cfg(windows)]
 mod shader_cache;
 #[cfg(windows)]
+mod shrink;
+#[cfg(windows)]
 mod span;
 #[cfg(windows)]
 mod spatial;

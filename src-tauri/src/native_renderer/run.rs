@@ -1911,20 +1911,31 @@ fn original_path(hash: &str) -> Option<std::path::PathBuf> {
     (!hash.is_empty() && hash.chars().all(|c| c.is_ascii_alphanumeric())).then(|| originals_dir().map(|dir| dir.join(hash))).flatten()
 }
 
+/// Originals on disk, and whether each is all there yet. Known here, as
+/// looking on disk for each image, and naming its file only once it's whole,
+/// took about as much of the processor as decoding it
+static SPILLED: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
+
 /// Image fill `hash`'s original bytes put on disk, if they aren't yet
 fn spill(hash: &str, bytes: &[u8]) {
     let Some(path) = original_path(hash) else { return };
-    if path.exists() {
-        return;
-    }
-    // Written whole before it's there to be read
-    let part = path.with_extension("part");
-    if std::fs::write(&part, bytes).is_ok() && std::fs::rename(&part, &path).is_err() {
-        let _ = std::fs::remove_file(&part);
-    }
+    match SPILLED.lock().unwrap().get_or_insert_default().entry(hash.to_string()) {
+        std::collections::hash_map::Entry::Occupied(_) => return,
+        std::collections::hash_map::Entry::Vacant(entry) => entry.insert(false),
+    };
+    let written = std::fs::write(&path, bytes).is_ok();
+    let mut spilled = SPILLED.lock().unwrap();
+    let spilled = spilled.get_or_insert_default();
+    match written {
+        true => spilled.insert(hash.to_string(), true),
+        false => spilled.remove(hash),
+    };
 }
 
 fn unspill(hash: &str) -> Option<Vec<u8>> {
+    if SPILLED.lock().unwrap().as_ref()?.get(hash) != Some(&true) {
+        return None;
+    }
     std::fs::read(original_path(hash)?).ok()
 }
 
@@ -1948,30 +1959,40 @@ fn small_header_of(bytes: &[u8]) -> Option<(u32, u32, (u32, u32), u32)> {
     Some((n(0)?, n(1)?, (n(2)?, n(3)?), n(4)?))
 }
 
-fn small_header(path: &std::path::Path) -> Option<(u32, u32, (u32, u32), u32)> {
-    use std::io::Read;
-    let mut header = [0u8; SMALL_HEADER];
-    std::fs::File::open(path).ok()?.read_exact(&mut header).ok()?;
-    small_header_of(&header)
+/// The small copies on disk by the path each is asked for at: the file it's
+/// in, its original's size and how many times it's been halved
+type Smalls = HashMap<PathBuf, (PathBuf, (u32, u32), u32)>;
+static SMALLS: Mutex<Option<Smalls>> = Mutex::new(None);
+
+fn small_at(path: &std::path::Path) -> Option<(PathBuf, (u32, u32), u32)> {
+    SMALLS.lock().unwrap().as_ref()?.get(path).cloned()
 }
 
 /// Keeps `image`, `original` halved `level` times, at `path`, unless
 /// what's there is as big
 fn keep_small(path: &std::path::Path, image: &image::RgbaImage, original: (u32, u32), level: u32) {
-    if small_header(path).is_some_and(|(.., kept)| kept <= level) {
+    if small_at(path).is_some_and(|(.., kept)| kept <= level) {
         return;
     }
-    static PARTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static FILES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut bytes = Vec::with_capacity(SMALL_HEADER + image.as_raw().len());
     for n in [image.width(), image.height(), original.0, original.1, level] {
         bytes.extend(n.to_le_bytes());
     }
     bytes.extend_from_slice(image.as_raw());
-    // Written whole before it's there to be read, each apart from others
-    // written at the same time
-    let part = path.with_extension(format!("small-{}", PARTS.fetch_add(1, Ordering::Relaxed)));
-    if std::fs::write(&part, &bytes).is_ok() && std::fs::rename(&part, path).is_err() {
-        let _ = std::fs::remove_file(&part);
+    // In a file of its own, as others may be written or read at the same time
+    let file = path.with_extension(format!("small-{}", FILES.fetch_add(1, Ordering::Relaxed)));
+    if std::fs::write(&file, &bytes).is_err() {
+        return;
+    }
+    let mut smalls = SMALLS.lock().unwrap();
+    let smalls = smalls.get_or_insert_default();
+    let gone = match smalls.get(path) {
+        Some((.., kept)) if *kept <= level => Some(file),
+        _ => smalls.insert(path.to_path_buf(), (file, original, level)).map(|(gone, ..)| gone),
+    };
+    if let Some(gone) = gone {
+        let _ = std::fs::remove_file(gone);
     }
 }
 
@@ -2134,14 +2155,14 @@ fn ready_keeping(bytes: &[u8], width: f64, adjust: Option<Adjust>, small: Option
     // A JPEG only as decoded at an eighth, as it's decoded at an eighth
     // for any size as small, so halving the copy makes what decoding it
     // again would
-    let mut small = small.filter(|_| halved == 3 || (halved == 0 && !bytes.starts_with(&[0xff, 0xd8])));
+    let mut small = small.filter(|_| halved == 3 || !bytes.starts_with(&[0xff, 0xd8]));
     for level in halved..=kept {
         if let Some(path) = small.filter(|_| image.width().max(image.height()) <= SMALL_COPY) {
             keep_small(path, &image, original, level);
             small = None;
         }
         if level < kept {
-            image = halve(&image);
+            image = super::shrink::halve(&image);
         }
     }
     finish(image, original, kept, adjust)
@@ -2150,16 +2171,16 @@ fn ready_keeping(bytes: &[u8], width: f64, adjust: Option<Adjust>, small: Option
 /// An image fill as `ready` has it, from the copy `ready_keeping` kept at
 /// `path`, if that's as big as `width` needs
 fn from_small(path: &std::path::Path, width: f64, adjust: Option<Adjust>) -> Option<(Img, bool)> {
-    let (_, _, original, level) = small_header(path)?;
+    let (file, original, level) = small_at(path)?;
     let kept = halvings(original.0.max(original.1), side(original, width));
     if kept < level {
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
+    let bytes = std::fs::read(file).ok()?;
     let (w, h, ..) = small_header_of(&bytes)?;
     let mut image = image::RgbaImage::from_raw(w, h, bytes.get(SMALL_HEADER..)?.to_vec())?;
     for _ in level..kept {
-        image = halve(&image);
+        image = super::shrink::halve(&image);
     }
     finish(image, original, kept, adjust).ok()
 }
@@ -2171,7 +2192,7 @@ fn finish(mut image: image::RgbaImage, original: (u32, u32), kept: u32, adjust: 
     if let Some(adjust) = adjust {
         adjust.apply(&mut image);
     }
-    let image = premultiplied(&image).ok_or("couldn't make the image")?;
+    let image = premultiplied(image).ok_or("couldn't make the image")?;
     // Its smaller copies made here, which Skia otherwise makes as it's
     // uploaded, on the render thread, a hundred milliseconds or more for a
     // big one, holding up all it draws
@@ -2189,7 +2210,8 @@ fn side((w, h): (u32, u32), width: f64) -> f64 {
 /// already: a JPEG to be halved is decoded straight at up to an eighth its
 /// size, each pixel about the mean of those it stands for, as halving
 /// makes it, in a fraction of the time of decoding it whole, which for a
-/// big photo shown small was most of it
+/// big photo shown small was most of it. A PNG's halved as it's decoded, no
+/// smaller than the copy of it `ready_keeping` keeps
 fn decode(bytes: &[u8], width: f64) -> Result<(image::RgbaImage, (u32, u32), u32), String> {
     if bytes.starts_with(&[0xff, 0xd8]) {
         let mut decoder = jpeg_decoder::Decoder::new(bytes);
@@ -2211,6 +2233,12 @@ fn decode(bytes: &[u8], width: f64) -> Result<(image::RgbaImage, (u32, u32), u32
                     }
                 }
             }
+        }
+    }
+    if bytes.starts_with(b"\x89PNG") {
+        let small = |longest: u32| (0..16).find(|k| longest >> k <= SMALL_COPY).unwrap_or(0);
+        if let Some(halved) = super::shrink::png(bytes, |size| halvings(size.0.max(size.1), side(size, width)).min(small(size.0.max(size.1)))) {
+            return Ok(halved);
         }
     }
     let image = image::load_from_memory(bytes).map_err(|error| error.to_string())?.to_rgba8();
@@ -2240,13 +2268,12 @@ pub(super) fn halvings(longest: u32, side: f64) -> u32 {
     k
 }
 
-/// `image` half the size, each pixel the mean of 2 by 2, weighted by alpha
 /// `image` as Skia takes it, its colors premultiplied as Figma's are. Left
 /// unpremultiplied, the GPU filters it before premultiplying, so the colors
 /// of transparent texels, often white, bleed into the edges next to them
-fn premultiplied(image: &image::RgbaImage) -> Option<skia_safe::Image> {
+fn premultiplied(image: image::RgbaImage) -> Option<skia_safe::Image> {
     let (iw, ih) = image.dimensions();
-    let mut pixels = image.as_raw().clone();
+    let mut pixels = image.into_raw();
     for texel in pixels.chunks_exact_mut(4) {
         let a = texel[3] as u32;
         if a < 255 {
@@ -2257,26 +2284,6 @@ fn premultiplied(image: &image::RgbaImage) -> Option<skia_safe::Image> {
     }
     let info = skia_safe::ImageInfo::new((iw as i32, ih as i32), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
     skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&pixels), (iw * 4) as usize)
-}
-
-fn halve(image: &image::RgbaImage) -> image::RgbaImage {
-    let (w, h) = ((image.width() / 2).max(1), (image.height() / 2).max(1));
-    image::RgbaImage::from_fn(w, h, |x, y| {
-        let mut sum = [0u32; 4];
-        for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-            let p = image.get_pixel((x * 2 + dx).min(image.width() - 1), (y * 2 + dy).min(image.height() - 1));
-            let a = p[3] as u32;
-            for c in 0..3 {
-                sum[c] += p[c] as u32 * a;
-            }
-            sum[3] += a;
-        }
-        if sum[3] == 0 {
-            return image::Rgba([0, 0, 0, 0]);
-        }
-        let color = |c: usize| ((sum[c] + sum[3] / 2) / sum[3]) as u8;
-        image::Rgba([color(0), color(1), color(2), ((sum[3] + 2) / 4) as u8])
-    })
 }
 
 /// Node `id` as Figma renders it, about `width` pixels wide
@@ -2291,7 +2298,7 @@ fn fetch_node(webview: &Webview, id: &str, width: f64) -> Result<Img, String> {
     let scale = value["scale"].as_f64().ok_or("no scale")? as f32;
     let image = image::load_from_memory(&bytes).map_err(|error| error.to_string())?.to_rgba8();
     let (iw, ih) = image.dimensions();
-    let image = premultiplied(&image).ok_or("couldn't make the image")?;
+    let image = premultiplied(image).ok_or("couldn't make the image")?;
     // Figma's export starts at the render bounds and rounds its size up
     let area = Rect::from_xywh(rb[0], rb[1], iw as f32 / scale, ih as f32 / scale);
     Ok(Img { image, original: (iw, ih), area: Some(area), stale: false })
@@ -3096,7 +3103,6 @@ mod small_copies {
     /// Had from its small copy, an image is what decoding it again makes
     fn check(bytes: &[u8], first: f64, name: &str) {
         let path = std::env::temp_dir().join(format!("ligma-small-copy-test-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_file(&path);
         ready_keeping(bytes, first, None, Some(&path)).unwrap();
         let mut served = 0;
         for width in [900.0, 500.0, 300.0, 200.0, 150.0, 100.0, 60.0, 30.0, 10.0, 1.0] {
@@ -3107,7 +3113,7 @@ mod small_copies {
                 assert!(pixels(&small) == pixels(&whole), "{name} at {width} drawn otherwise from its small copy");
             }
         }
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(small_at(&path).unwrap().0);
         assert!(served >= 4, "{name}: only {served} sizes had from the copy");
     }
 

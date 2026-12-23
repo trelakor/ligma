@@ -110,6 +110,8 @@ lz4_flex = { version = "0.11", default-features = false, features = ["safe-encod
 # JPEG images decoded straight to an eighth, a quarter or half their size
 # where that's all the view needs (src/native_renderer/run.rs)
 jpeg-decoder = { version = "0.3", default-features = false }
+# PNG images halved as they're decoded (src/native_renderer/shrink.rs)
+png = "0.18"
 # figma:// registration in src/figma_scheme.rs
 windows-registry = "0.6"
 # Remove background in src/background.rs: ONNX Runtime, linked in, to run
@@ -187,6 +189,38 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.gpu-allocator]
+opt-level = 3
+
+# Decoding images, most of what the renderer takes of the processor as a
+# file's images come, took 40 to 50% longer at "s"
+[profile.release.package.image]
+opt-level = 3
+
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.fdeflate]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
+
+[profile.release.package.jpeg-decoder]
+opt-level = 3
+
+[profile.release.package.zune-jpeg]
+opt-level = 3
+
+[profile.release.package.zune-core]
+opt-level = 3
+
+[profile.release.package.image-webp]
+opt-level = 3
+
+[profile.release.package.simd-adler32]
+opt-level = 3
+
+[profile.release.package.crc32fast]
 opt-level = 3
 
 [patch.crates-io]

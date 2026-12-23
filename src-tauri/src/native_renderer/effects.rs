@@ -45,7 +45,7 @@ pub type Kept = Arc<Mutex<Results>>;
 struct Full {
     /// Compressed, or left as it is till the thread's idle, as one run
     /// after another while an effect's edited replaces it each time
-    data: Vec<u8>,
+    data: std::sync::Arc<Vec<u8>>,
     raw: bool,
     width: u32,
     height: u32,
@@ -245,7 +245,7 @@ fn one(host: &mut Host, fetch: &Fetch, missing: &mut HashMap<String, (String, In
     let mut results = kept.lock().unwrap();
     results.clock += 1;
     let used = results.clock;
-    results.put(&job.key, Full { data: pixels, raw: true, width: job.width, height: job.height, scale: job.scale, used });
+    results.put(&job.key, Full { data: pixels.into(), raw: true, width: job.width, height: job.height, scale: job.scale, used });
     img
 }
 
@@ -267,7 +267,7 @@ fn compress_one(kept: &Kept, older: bool) -> bool {
     // Unless it's been run again or used since
     if let Some(full) = all.get_mut(&key).filter(|full| full.raw && full.used == used) {
         *bytes = *bytes - full.counted() + compressed.len();
-        full.data = compressed;
+        full.data = compressed.into();
         full.raw = false;
     }
     true
@@ -283,8 +283,8 @@ fn resize(kept: &Kept, key: &str, width: f64) -> Result<Img, String> {
         full.used = used;
         (full.data.clone(), full.raw, full.width, full.height, full.scale)
     };
-    let pixels = if raw { data } else { lz4_flex::decompress_size_prepended(&data).map_err(|error| error.to_string())? };
-    shrunk(&pixels, w, h, scale, width)
+    let unpacked = if raw { None } else { Some(lz4_flex::decompress_size_prepended(&data).map_err(|error| error.to_string())?) };
+    shrunk(unpacked.as_ref().unwrap_or(&data), w, h, scale, width)
 }
 
 /// `pixels`, `width` by `height` at `scale` pixels a unit, smaller where
@@ -324,7 +324,16 @@ fn halve(pixels: &[u8], width: u32, height: u32) -> (Vec<u8>, u32, u32) {
     for y in 0..hh {
         let rows = [y * 2, (y * 2 + 1).min(h - 1)];
         let rows = &rows[..if rows[0] == rows[1] { 1 } else { 2 }];
-        for x in 0..hw {
+        // Those of 2 by 2, all but at an odd edge
+        let whole = if rows.len() == 2 { w / 2 } else { 0 };
+        let row = |row: usize| &pixels[row * w * 4..][..whole * 8];
+        let (upper, lower) = (row(rows[0]), row(rows[rows.len() - 1]));
+        for ((a, b), out) in upper.chunks_exact(8).zip(lower.chunks_exact(8)).zip(out[y * hw * 4..].chunks_exact_mut(4)) {
+            for c in 0..4 {
+                out[c] = ((a[c] as u16 + a[c + 4] as u16 + b[c] as u16 + b[c + 4] as u16 + 2) >> 2) as u8;
+            }
+        }
+        for x in whole..hw {
             let columns = [x * 2, (x * 2 + 1).min(w - 1)];
             let columns = &columns[..if columns[0] == columns[1] { 1 } else { 2 }];
             let n = (rows.len() * columns.len()) as u32;
@@ -372,6 +381,9 @@ mod tests {
         let (out, w, h) = halve(&pixels, 3, 1);
         assert_eq!((w, h), (2, 1));
         assert_eq!(out, vec![20, 30, 40, 50, 200, 100, 0, 255]);
+        // 3 by 2: 2 by 2 averaged, and the 2 of the last column
+        let pixels: Vec<u8> = [10u8, 21, 200, 30, 41, 101].iter().flat_map(|&v| [v, v, v, 255]).collect();
+        assert_eq!(halve(&pixels, 3, 2), (vec![26, 26, 26, 255, 151, 151, 151, 255], 2, 1));
         let (out, w, h) = halve(&[7; 4 * 5 * 3], 5, 3);
         assert_eq!((w, h), (3, 2));
         assert!(out.iter().all(|&value| value == 7));
