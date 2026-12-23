@@ -1107,6 +1107,11 @@ const IMAGES_A_PASS: Duration = Duration::from_millis(6);
 /// many bytes. Then those needed longest ago go, never any in view, down
 /// to three quarters of it, so it's seldom
 const IMAGES_BUDGET: usize = 128 << 20;
+/// And past that at most, four times what came back after it was let go since the
+/// view last rested, in a quarter of the GPU memory that's free. Going round
+/// a file, what any one view needs is well past the budget, so each let go of
+/// the last one's, and 260 images were had 3,075 times in 45 s
+const IMAGES_BACK_MOST: usize = 384 << 20;
 
 /// What the process's GPU memory may grow to past where it is at rest,
 /// before what's kept only in case it's needed again is let go and no more
@@ -1811,6 +1816,8 @@ pub struct Painter {
     /// How wide Vello showed each image it drew since images were last
     /// fitted, the widest
     vello_shown: HashMap<String, f32>,
+    /// And before images were last fitted
+    vello_shown_before: HashMap<String, f32>,
     /// Images Vello drew over the view, how wide, and when last. Fragments
     /// drawn again as they were don't say what they use otherwise, and
     /// what the view shows would be let go and had again over and over
@@ -2020,6 +2027,8 @@ pub struct Painter {
     /// Images made smaller than what's asked for them again takes, not had
     /// at that since
     lessened: std::collections::HashSet<String>,
+    /// Bytes of images had again after being let go since the view rested
+    images_back: usize,
     /// Where units were drawn without images or effects not here yet, or
     /// with them at another size, by image: drawn again once they come,
     /// though the pictures that drew them may have gone by then
@@ -2098,6 +2107,7 @@ impl Painter {
             vello_starting,
             vello_uses: HashMap::new(),
             vello_shown: HashMap::new(),
+            vello_shown_before: HashMap::new(),
             vello_in_view: HashMap::new(),
             unfinished: false,
             fragments: HashMap::new(),
@@ -2227,6 +2237,7 @@ impl Painter {
             effect_last: HashMap::new(),
             effect_images: HashMap::new(),
             lessened: Default::default(),
+            images_back: 0,
             waiting_areas: HashMap::new(),
             image_units: HashMap::new(),
             versions: Default::default(),
@@ -6313,7 +6324,11 @@ impl Painter {
             }
         }
         self.image_came_at = Instant::now();
-        self.lessened.remove(&key);
+        if self.lessened.remove(&key) && upload && self.images_back < IMAGES_BACK_MOST {
+            let (used, budget) = self.gpu.used_and_budget();
+            let free = budget.saturating_sub(used) as usize;
+            self.images_back = (self.images_back + img.bytes() * 4).min(IMAGES_BACK_MOST).min(free / 4);
+        }
         if self.images.get(&key).is_some_and(|kept| kept.image.width() < img.image.width()) {
             self.grown.insert(key.clone(), Instant::now());
             if self.shrunk.get(&key).is_some_and(|at| at.elapsed() < NEEDED_FOR) {
@@ -6798,6 +6813,7 @@ impl Painter {
     /// only make again, as an edit's first draw would wait on that
     fn trim(&mut self) {
         let _span = super::span::span("trim");
+        self.images_back = 0;
         self.fit_images(false);
         // The whole view before this one only stands in while zooming, and
         // what's shown lets go of textures dropped here once it's done
@@ -6826,7 +6842,7 @@ impl Painter {
     /// over, and all that drew them drawn again each time, which takes
     /// more of the GPU, and its memory, than keeping them
     fn images_budget(&self) -> usize {
-        IMAGES_BUDGET
+        IMAGES_BUDGET + self.images_back
     }
 
     /// Holds the process's GPU memory to what it takes at rest and a little
@@ -7125,8 +7141,18 @@ impl Painter {
         // Those Vello drew far bigger than it showed them are had again at
         // what it showed them at, with a step to spare for zooming in, and
         // swapped in once here. Vello draws from a mipmap level of them as
-        // big, so they look the same
-        let shown = if budget > 0 { std::mem::take(&mut self.vello_shown) } else { HashMap::new() };
+        // big, so they look the same. While the view moves only past the
+        // budget, as those made smaller zooming out are had again zooming
+        // back in
+        let mut shown = if budget > 0 { std::mem::take(&mut self.vello_shown) } else { HashMap::new() };
+        if budget > 0 && total <= budget && self.drawn.elapsed() <= IDLE {
+            self.vello_shown_before = std::mem::take(&mut shown);
+        } else {
+            for (key, width) in self.vello_shown_before.drain() {
+                let widest = shown.entry(key).or_insert(0.0);
+                *widest = widest.max(width);
+            }
+        }
         let mut halve: Vec<(String, f64, bool)> = Vec::new();
         for (key, width) in shown {
             let Some(img) = self.images.get(&key) else { continue };
