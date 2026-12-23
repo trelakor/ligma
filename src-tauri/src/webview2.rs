@@ -24,6 +24,8 @@ use windows::Win32::System::Com::{IStream, STREAM_SEEK_CUR, STREAM_SEEK_SET};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MENU, VK_RMENU, VK_RWIN, VK_SHIFT,
 };
+use windows::Win32::System::Com::{STGM_READ, STGM_SHARE_DENY_NONE};
+use windows::Win32::UI::Shell::SHCreateStreamOnFileEx;
 use windows_core::{w, Interface};
 
 /// Ligma's own shortcuts (see keyboard.rs), which macOS has in its menu
@@ -320,13 +322,14 @@ pub fn try_suspend(webview: &Webview, done: impl FnOnce(bool) + Send + 'static) 
 /// Answers the requests tab `webview` makes to addresses starting with
 /// `prefix` itself, with an empty response, so they never reach the
 /// network: `on` gets the rest of the address and the request's body, on
-/// the main thread. How the native renderer's page script hands Ligma what
-/// it reads, as Figma tabs get no IPC. `added` is told whether that's set
-/// up
+/// the main thread, and may give a file to answer with instead, or if that
+/// can't be read, sends the page to what follows `?` in the address. How the
+/// native renderer's page script hands Ligma what it reads, as Figma tabs
+/// get no IPC. `added` is told whether that's set up
 pub fn intercept(
     webview: &Webview,
     prefix: String,
-    on: impl Fn(&str, Vec<u8>) + Send + 'static,
+    on: impl Fn(&str, Vec<u8>) -> Option<std::path::PathBuf> + Send + 'static,
     added: impl FnOnce(bool) + Send + 'static,
 ) {
     let result = webview.with_webview(move |platform| unsafe {
@@ -369,8 +372,18 @@ pub fn intercept(
                     body.extend_from_slice(&buffer[..read as usize]);
                 }
             }
-            on(rest, body);
-            let response = environment.CreateWebResourceResponse(None, 204, w!("No Content"), w!(""))?;
+            let otherwise = rest.split_once('?').map(|(_, url)| url).filter(|url| url.starts_with("https://") && !url.contains(['\r', '\n']));
+            let response = match on(rest, body) {
+                Some(path) => match SHCreateStreamOnFileEx(&windows_core::HSTRING::from(path.as_path()), (STGM_READ | STGM_SHARE_DENY_NONE).0, 0, false, None) {
+                    // Not in the browser's cache as well
+                    Ok(file) => environment.CreateWebResourceResponse(&file, 200, w!("OK"), w!("Content-Type: application/octet-stream\r\nCache-Control: no-store"))?,
+                    Err(_) => match otherwise {
+                        Some(url) => environment.CreateWebResourceResponse(None, 307, w!("Temporary Redirect"), &windows_core::HSTRING::from(format!("Location: {url}\r\nCache-Control: no-store")))?,
+                        None => environment.CreateWebResourceResponse(None, 404, w!("Not Found"), w!(""))?,
+                    },
+                },
+                None => environment.CreateWebResourceResponse(None, 204, w!("No Content"), w!(""))?,
+            };
             args.SetResponse(&response)?;
             Ok(())
         }));

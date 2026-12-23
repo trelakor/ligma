@@ -424,15 +424,45 @@
       for (const entry of list.getEntries()) seen(entry.name);
     }).observe({ type: "resource", buffered: true });
   } catch {}
-  // The rest as Figma starts each download, passed on untouched, so the
-  // cache is read the moment it has the image
+  // The images Ligma has on disk from an earlier run, by the start of their
+  // hashes. Figma downloads every image in a file each time it's opened, and
+  // WebView2's cache doesn't hold a big file's, so its frames were slow for
+  // the three minutes 1,900 images took to come again. Ligma answers those
+  const kept = new Set();
+  const hashIn = (url) => IMAGE_URL.exec(url)?.slice(1).join("");
+  // Those Ligma's reading itself, as it draws them
+  const reading = new Set();
+  // And the rest, handed over as Figma has each, for the next time. Copied,
+  // as Figma hands its own to a worker
+  const keep = (hash, bytes) => {
+    if (!pushTo || !(bytes instanceof ArrayBuffer) || !bytes.byteLength || reading.has(hash) || kept.has(hash.slice(0, 12))) return;
+    const buffer = bytes.slice();
+    inWorker({ buffer, hash, to: `${location.origin}${pushTo}k-${hash}` }, [buffer])?.catch(() => {});
+  };
+  // Figma asks for the addresses of a hundred images at a time and downloads
+  // them a few at a time. Known from here on, Ligma needn't wait for its turn
+  const listed = function () {
+    try {
+      const answer = typeof this.response === "string" ? JSON.parse(this.response) : this.response;
+      for (const url of Object.values(answer?.meta?.s3_urls ?? {})) if (typeof url === "string") seen(url);
+    } catch {}
+  };
+  // The rest as Figma starts each download, so the cache is read the moment
+  // it has the image
   try {
     const open = XMLHttpRequest.prototype.open;
     XMLHttpRequest.prototype.open = function (method, url, ...rest) {
+      let from = url;
       try {
-        seen(String(url));
+        const address = String(url);
+        seen(address);
+        if (/\/image\/batch(?:[?#]|$)/.test(address)) this.addEventListener("load", listed, { once: true });
+        const hash = String(method).toUpperCase() === "GET" && hashIn(address);
+        // With its own address after, should Ligma no longer have it
+        if (hash && pushTo && kept.has(hash.slice(0, 12))) from = `${location.origin}${pushTo}o-${hash}?${new URL(address, location.href)}`;
+        else if (hash) this.addEventListener("load", () => this.responseType === "arraybuffer" && keep(hash, this.response), { once: true });
       } catch {}
-      return open.call(this, method, url, ...rest);
+      return open.call(this, method, from, ...rest);
     };
   } catch {}
   const hex = (buffer) => Array.from(new Uint8Array(buffer), (b) => b.toString(16).padStart(2, "0")).join("");
@@ -441,11 +471,13 @@
   // handed to Ligma from there
   const WORKER = `
     const hex = ${hex.toString()};
-    onmessage = async ({ data: { id, url, hash, to } }) => {
+    onmessage = async ({ data: { id, url, buffer, hash, to } }) => {
       try {
-        const response = await fetch(url, { cache: "force-cache" });
-        if (!response.ok) throw new Error(String(response.status));
-        const buffer = await response.arrayBuffer();
+        if (!buffer) {
+          const response = await fetch(url, { cache: "force-cache" });
+          if (!response.ok) throw new Error(String(response.status));
+          buffer = await response.arrayBuffer();
+        }
         if (hex(await crypto.subtle.digest("SHA-1", buffer)) !== hash) throw new Error("not the image");
         if (to) {
           const sent = await fetch(to, { method: "POST", body: buffer, cache: "no-store", credentials: "omit" });
@@ -461,7 +493,7 @@
   let worker;
   const workerJobs = new Map();
   let workerNext = 0;
-  const inWorker = (message) => {
+  const inWorker = (message, given = []) => {
     if (worker === undefined) {
       try {
         worker = new Worker(URL.createObjectURL(new Blob([WORKER], { type: "text/javascript" })));
@@ -480,7 +512,7 @@
     return new Promise((resolve, reject) => {
       const id = ++workerNext;
       workerJobs.set(id, { resolve, reject });
-      worker.postMessage({ ...message, id });
+      worker.postMessage({ ...message, id }, given);
     });
   };
   // Handed to Ligma under `key` when there's one and Ligma takes them
@@ -508,8 +540,10 @@
   };
   // How long an image is waited on from the cache before Figma's asked too
   const CACHE_FIRST_MS = 250;
+  const DOWNLOAD_MS = 20000;
   // An image fill's original bytes, from whichever comes first, or PUSHED
   const imageBytes = async (figma, hash, key) => {
+    reading.add(hash);
     // Figma downloads images a few at a time, those its render worker asks
     // for first. With Ligma drawing, its worker asks for none, so as a file
     // opened the images in view came after hundreds elsewhere, and Figma's
@@ -540,9 +574,11 @@
     cached.catch(() => {});
     // Not one just brought in, which has no address till Figma's uploaded
     // it, as a photo past 4096 pixels that Figma's made smaller, under a
-    // hash of its own, came the 250 ms later
+    // hash of its own, came the 250 ms later. With an address it's on its
+    // way, which asking Figma wouldn't hurry
     const fresh = !imageUrls.has(hash) && window.__ligmaHook?.imported?.size > 0;
-    const soon = fresh ? null : await Promise.race([cached.then((bytes) => ({ bytes }), () => null), new Promise((resolve) => setTimeout(resolve, CACHE_FIRST_MS, null))]);
+    const wait = imageUrls.has(hash) ? DOWNLOAD_MS : CACHE_FIRST_MS;
+    const soon = fresh ? null : await Promise.race([cached.then((bytes) => ({ bytes }), () => null), new Promise((resolve) => setTimeout(resolve, wait, null))]);
     if (soon) {
       stop();
       return soon.bytes;
@@ -1239,9 +1275,12 @@
     },
     guides: guidesIn,
 
-    // Hands Ligma results at `path` on this site from now on
-    pushTo(path) {
+    // Hands Ligma results at `path` on this site from now on, and has it
+    // answer Figma's downloads of the images it has, whose hashes start with
+    // each 12 characters of `images`
+    pushTo(path, images = "") {
       pushTo = path;
+      for (let i = 0; i < images.length; i += 12) kept.add(images.slice(i, i + 12));
       for (const [key, entry] of store) if (entry.state === "done" && !entry.pushing && !entry.pushed) push(key, entry);
       return true;
     },

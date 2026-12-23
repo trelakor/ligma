@@ -7,6 +7,7 @@
 // What Figma, exports and its own renderer then get must be what they'd have
 // got before, and Figma's page mustn't be held up by it. Takes another
 // page_hook.js to run instead, to compare with. `BROWSER` picks the browser
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -15,6 +16,7 @@ import { spawn } from "node:child_process";
 const root = path.join(import.meta.dirname, "..");
 const read = (file) => fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n");
 const hook = read(process.argv[2] ?? path.join(root, "src-tauri/src/native_renderer/page_hook.js"));
+const page = read(path.join(root, "src-tauri/src/native_renderer/page.js"));
 const modules = read(path.join(root, "src-tauri/src/modules.rs")).match(/pub const PAGE_JS: &str = r##"([\s\S]*?)"##;/)?.[1];
 if (!modules) throw new Error("PAGE_JS isn't where it was in modules.rs");
 
@@ -424,6 +426,9 @@ try {
   const pages = await (await fetch(`http://127.0.0.1:${port}/json`)).json();
   const socket = new WebSocket(pages.find((p) => p.type === "page").webSocketDebuggerUrl);
   await new Promise((resolve, reject) => ((socket.onopen = resolve), (socket.onerror = reject)));
+  // The SHA-1 of an image, and those Ligma's handed
+  const PHOTO = createHash("sha1").update("a photo").digest("hex");
+  const handed = [];
   let ids = 0;
   const waiting = new Map();
   const send = (method, params = {}) =>
@@ -448,6 +453,11 @@ try {
     if (pathname === "/chunk.js") answer(params.requestId, "text/javascript", CHUNK);
     else if (pathname === "/decode-worker.js") answer(params.requestId, "text/javascript", WORKER);
     else if (pathname === "/design/test") answer(params.requestId, "text/html", '<!doctype html><title>Images</title><script src="/chunk.js"></script>');
+    else if (/\/img\/|^\/__ligma_native\/test\/o-/.test(pathname)) answer(params.requestId, "image/png", pathname.startsWith("/figma-alpha/img/" + PHOTO.slice(0, 4)) ? "a photo" : pathname);
+    else if (pathname.startsWith("/__ligma_native/test/k-")) {
+      handed.push([pathname.split("k-")[1], params.request.postData]);
+      send("Fetch.fulfillRequest", { requestId: params.requestId, responseCode: 204 });
+    }
     else send("Fetch.failRequest", { requestId: params.requestId, errorReason: "Aborted" });
   };
   const evaluate = async (expression) => {
@@ -471,6 +481,35 @@ try {
   // Made smaller in the page, each took 10 ms or more
   const most = 5;
   checks.push([`${count} photos hold the page up under ${most} ms each`, each / count < most ? null : `${(each / count).toFixed(1)} ms each`, `${(each / count).toFixed(1)} ms`]);
+
+  // Figma's own downloads, of an image Ligma has on disk, as it's told, and
+  // of one it doesn't
+  await evaluate(page);
+  const [has, not] = ["0123456789abcdef0123456789abcdef01234567", "f123456789abcdef0123456789abcdef01234567"];
+  const at = (hash) => `/figma-alpha/img/${hash.slice(0, 4)}/${hash.slice(4, 8)}/${hash.slice(8)}`;
+  const got = await evaluate(`(async () => {
+    window.__ligmaNative.pushTo("/__ligma_native/test/", "${has.slice(0, 12)}");
+    const get = (method, url) => new Promise((resolve) => {
+      const request = new XMLHttpRequest();
+      request.onloadend = () => resolve(request.responseText);
+      request.open(method, url);
+      request.send();
+    });
+    return [await get("GET", "${at(has)}?signed"), await get("GET", "${at(not)}?signed"), await get("POST", "${at(has)}")];
+  })()`);
+  // One that isn't what its address says it is isn't handed over
+  await evaluate(`Promise.all(["${at(PHOTO)}", "${at(not)}"].map((url) => new Promise((resolve) => {
+    const request = new XMLHttpRequest();
+    request.responseType = "arraybuffer";
+    request.onloadend = resolve;
+    request.open("GET", url);
+    request.send();
+  })))`);
+  for (let i = 0; i < 40 && !handed.length; i++) await wait(50);
+  await wait(200);
+  checks.push(["and is handed those it doesn't", String(handed) === String([[PHOTO, "a photo"]]) ? null : `handed ${JSON.stringify(handed)}`]);
+  const expected = [`/__ligma_native/test/o-${has}`, at(not), at(has)];
+  checks.push(["Ligma answers Figma's downloads of the images it has, and no others", String(got) === String(expected) ? null : `${got}, not ${expected}`]);
 
   for (const [name, error, said] of checks) {
     if (error) failed++;
