@@ -682,9 +682,13 @@ const PAGE_JS: &str = r##"(() => {
     check: '<svg width="24" height="24" fill="none" viewBox="0 0 24 24"><path fill="var(--fpl-icon-color, var(--color-icon))" d="M15.584 7.722a.5.5 0 0 1 .832.555l-5 7.5a.502.502 0 0 1-.77.076l-3-3a.5.5 0 0 1 .708-.707l2.568 2.569z"/></svg>',
   };
 
+  // No rule here can have :has() on any element: the browser would work out
+  // the whole page's styles again for each element added or removed, as a
+  // comment pin coming into view is (see scripts/feel/t_restyle.py)
   const STYLE = `
     #ligma-dev-plugins { display: flex; flex-direction: column; }
-    :has(> #ligma-dev-plugins.ligma-only) > :not(#ligma-dev-plugins) { display: none !important; }
+    /* It's the first in the list */
+    html.ligma-dev-filter #ligma-dev-plugins.ligma-only ~ * { display: none !important; }
     html.ligma-dev-filter #extensions-filter-dropdown-button div > span:first-child { display: none; }
     html.ligma-dev-filter #extensions-filter-dropdown-button div::before { content: "Development"; white-space: nowrap; }
     html.ligma-dev-filter #extensions-filter-dropdown-menu [role="menuitem"][aria-checked="true"]:not([data-ligma-dev]) > svg { visibility: hidden; }
@@ -1740,5 +1744,36 @@ pub async fn reveal_plugin(app: AppHandle, webview: Webview, manifest: String) {
     let known = load(&app).iter().any(|entry| entry.manifest == Path::new(&manifest));
     if from_settings_window(&webview) && known {
         let _ = app.opener().reveal_item_in_dir(&manifest);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A rule with `:has()` on any element, not on a kind of element, has
+    /// the browser work out every element's styles again whenever one's added
+    /// to Figma's page or removed, 15 ms and more each time
+    #[test]
+    fn no_rule_has_any_element_with() {
+        let mut folders = vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))];
+        let mut found = Vec::new();
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|kind| kind == "rs" || kind == "js" || kind == "css") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    for (number, line) in text.lines().enumerate().filter(|(_, line)| line.contains(" {")) {
+                        // On its own, what's before is a space, a combinator,
+                        // a comma or a quote
+                        let alone = |at: usize| line[..at].chars().next_back().is_none_or(|before| " \t>+~,*'\"`".contains(before));
+                        if line.match_indices(concat!(":", "has(")).any(|(at, _)| alone(at)) {
+                            found.push(format!("{}:{}: {}", path.display(), number + 1, line.trim()));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(found.is_empty(), "{}", found.join("\n"));
     }
 }

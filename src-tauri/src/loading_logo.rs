@@ -50,7 +50,8 @@ pub const PAGE_JS: &str = r##"(() => {
   const CSS = `
     @keyframes ${SEEN} { from { opacity: 1; } to { opacity: 1; } }
     ${FIGMA_LOGO} { animation: ${SEEN} 1s infinite; }
-    ${FIGMA_LOGO} > :not([data-ligma-logo]) { display: none !important; }
+    ${FIGMA_LOGO}:not([data-ligma-logo-in]) { visibility: hidden; }
+    [data-ligma-logo-in] > :not([data-ligma-logo]) { display: none !important; }
     [data-ligma-logo] { position: relative; width: 22px; height: 32px; margin: -1px auto; color: var(--color-icon); pointer-events: none; }
     [data-ligma-logo] div { position: absolute; box-sizing: border-box; }
     ${PIECES} { animation: 4s infinite; will-change: transform; }
@@ -133,6 +134,7 @@ pub const PAGE_JS: &str = r##"(() => {
     lastSeen = now;
     if (figmaLogo.querySelector("[data-ligma-logo]")) return;
     figmaLogo.insertAdjacentHTML("beforeend", LOGO);
+    figmaLogo.setAttribute("data-ligma-logo-in", "");
     shown = figmaLogo.lastElementChild;
     sync(shown);
   };

@@ -2628,20 +2628,20 @@ const PAGE_JS: &str = r##"(() => {
     [${SHIMMER}] { position: absolute; overflow: hidden; pointer-events: none; transition: opacity 200ms ease-out; }
     [${SHIMMER}].done { opacity: 0; }
     [${SHIMMER}] > div { position: absolute; left: 0; top: 0; overflow: hidden; transform-origin: 0 0; background: rgb(255 255 255 / 0.12); }
-    :is([${SHIMMER}="vectorize"], [${SHIMMER}="objects"]) > div { background: rgb(24 160 251 / 0.16); }
+    [${SHIMMER}="vectorize"] > div, [${SHIMMER}="objects"] > div { background: rgb(24 160 251 / 0.16); }
     [${SHIMMER}] > div::after {
       content: ""; position: absolute; inset: 0;
       background: linear-gradient(100deg, transparent 20%, rgb(255 255 255 / 0.45) 50%, transparent 80%);
       animation: ligma-shimmer 1.6s ease-in-out infinite;
     }
-    :is([${SHIMMER}="vectorize"], [${SHIMMER}="objects"]) > div::after { background: linear-gradient(100deg, transparent 20%, rgb(190 226 255 / 0.4) 50%, transparent 80%); }
+    [${SHIMMER}="vectorize"] > div::after, [${SHIMMER}="objects"] > div::after { background: linear-gradient(100deg, transparent 20%, rgb(190 226 255 / 0.4) 50%, transparent 80%); }
     @keyframes ligma-shimmer { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
     @media (prefers-reduced-motion: reduce) { [${SHIMMER}] > div::after { animation: none; opacity: 0; } }
     html[${ICONS}] ${BAR} > button:has(> svg) > span { display: none; }
     html[${ICONS}] ${BAR} > button:has(> svg) { padding-left: 4px; padding-right: 4px; }
     :is(html[${RECOLORING}], html[${PICKING}], html[${HEALING}], html[${UPSCALING}]) [data-secondary-toolbelt] { display: none !important; }
     :is([${RECOLOR}], ${BARS}).floating { position: fixed; left: 50%; bottom: 72px; transform: translateX(-50%); z-index: 10; }
-    :is([${RECOLOR}], ${BARS}) > div {
+    [${RECOLOR}] > div, [${OBJECTS}=""] > div, [${HEAL}=""] > div, [${UPSCALE}=""] > div {
       display: flex; align-items: center; gap: 4px; height: 40px; box-sizing: border-box; padding: 8px; border-radius: 13px;
       background: var(--color-bg-toolbar, var(--color-bg, #2c2c2c)); color: var(--color-text, #fff);
       box-shadow: var(--elevation-200-canvas, 0 3px 8px rgb(0 0 0 / 0.35)); font: 500 11px/16px var(--ligma-font, Inter), system-ui, sans-serif;
@@ -2664,7 +2664,7 @@ const PAGE_JS: &str = r##"(() => {
     ${BARS} .field input:focus { border-color: var(--color-border-selected, #0d99ff); }
     [${OBJECTS}="overlay"] { position: absolute; overflow: hidden; pointer-events: none; }
     [${OBJECTS}="overlay"] svg { position: absolute; left: 0; top: 0; overflow: visible; transform-origin: 0 0; }
-    [${OBJECTS}="overlay"] :is(path, rect) { vector-effect: non-scaling-stroke; fill-rule: evenodd; stroke-linejoin: round; }
+    [${OBJECTS}="overlay"] path, [${OBJECTS}="overlay"] rect { vector-effect: non-scaling-stroke; fill-rule: evenodd; stroke-linejoin: round; }
     [${OBJECTS}="overlay"] .hover { fill: color-mix(in srgb, var(--color-border-selected, #0d99ff) 18%, transparent); stroke: var(--color-border-selected, #0d99ff); stroke-width: 1.5px; }
     [${OBJECTS}="overlay"] .picked { fill: color-mix(in srgb, var(--color-border-selected, #0d99ff) 30%, transparent); stroke: #fff; stroke-width: 1.5px; }
     [${OBJECTS}="overlay"] .ants { fill: none; stroke: var(--color-border-selected, #0d99ff); stroke-width: 1.5px; stroke-dasharray: 4 4; animation: ligma-ants 400ms linear infinite; }

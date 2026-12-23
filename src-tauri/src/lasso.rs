@@ -1128,7 +1128,7 @@ const PAGE_JS: &str = r##"(() => {
     html[${LASSO}="active"] ${CONTAINER}[data-ligma-styled="fill"] > ${STYLED} > :first-child h2 span::after { content: "Fill"; visibility: visible; position: absolute; left: 0; }
     [${LASSO}="other"][data-ligma-place="after"] { border-top: 1px solid var(--color-border); margin-top: 8px; }
     [${LASSO}="other"][data-ligma-place="before"] { border-bottom: 1px solid var(--color-border); margin-bottom: 8px; }
-    html:not([${LASSO}="active"]) :is([${LASSO}="stroke"], [${LASSO}="remove"], [${LASSO}="other"], [${LASSO}="remove-style"]) { display: none !important; }
+    ${["stroke", "remove", "other", "remove-style"].map((part) => `html:not([${LASSO}="active"]) [${LASSO}="${part}"]`).join(", ")} { display: none !important; }
     [${LASSO}="stroke"] { border-top: 1px solid var(--color-border); margin-top: 8px; }
     [role="menu"]:has([${LASSO}][aria-checked="true"]) [role="menuitemradio"][aria-checked="true"]:not([${LASSO}]) > span > svg:first-child { visibility: hidden; }
     [${LASSO}="overlay"] { position: absolute; pointer-events: none; overflow: visible; z-index: 1; }
