@@ -526,6 +526,8 @@ const PAGE_JS: &str = r##"(() => {
   const ZOOMED = "data-ligma-toolbar-zoomed";
   // A menu opened from a bar on end, moved beside it (see `aside`)
   const ASIDE = "data-ligma-toolbar-menu";
+  // Figma's Actions panel, moved to the bar: "side" along it only
+  const FOLLOWS = "data-ligma-toolbar-actions";
   // The tooltip side a tool had before the bar moved, to put back
   const TIP = "data-ligma-toolbar-tip";
   const BELT = '[data-testid="positioned-design-toolbelt"]';
@@ -605,6 +607,8 @@ const PAGE_JS: &str = r##"(() => {
     html[${PLACED}^="left"] ${OVER} { left: calc((${edge("left")} + 20px + 48px * ${zoom}) / ${zoom}) !important; }
     html[${PLACED}^="right"] ${OVER} { right: calc((${edge("right")} + 20px + 48px * ${zoom}) / ${zoom}) !important; }
     [${ASIDE}] { left: var(--ligma-menu-left) !important; top: var(--ligma-menu-top) !important; }
+    html[${PLACED}] [${FOLLOWS}] { left: var(--ligma-actions-left) !important; right: auto !important; margin-inline: 0 !important; }
+    html[${PLACED}] [${FOLLOWS}="beside"] { top: var(--ligma-actions-top) !important; bottom: auto !important; }
   `;
   // Tooltips open away from the edge the bar is on, so they don't cover it
   const tipSide = () => (placed().startsWith("top") ? "below" : placed().startsWith("left") ? "right" : placed().startsWith("right") ? "left" : null);
@@ -646,6 +650,29 @@ const PAGE_JS: &str = r##"(() => {
     menu.setAttribute(ASIDE, "");
     menu.style.setProperty("--ligma-menu-left", `${Math.max(8, Math.min(innerWidth - width - 8, left))}px`);
     menu.style.setProperty("--ligma-menu-top", `${Math.max(8, Math.min(innerHeight - height - 8, tool.top))}px`);
+  };
+  // The panel Actions opens, which Figma puts at the bottom middle: below a
+  // bar at the top, beside one on end, level with Actions, or above one in
+  // a bottom corner. In the agent toolbar the bar is the panel (see `mark`)
+  const follow = () => {
+    const panel = document.querySelector('[data-testid="quick-actions-v2"]');
+    const main = document.querySelector(MAIN);
+    const at = placed();
+    if (!panel || !main || at === "bottom" || panel.closest(WRAPPER)) return;
+    const bar = boxOf(main);
+    const { width, height } = panel.getBoundingClientRect();
+    const canvas = watch.canvas?.getBoundingClientRect();
+    let left = at.endsWith("-left") ? bar.left : at.endsWith("-right") ? bar.right - width : (bar.left + bar.right - width) / 2;
+    let top = bar.bottom + 8;
+    if (onEnd()) {
+      // Hidden, or in a mode's row not shown, it has no box
+      const button = [...main.querySelectorAll('[aria-label="Actions"]')].find((button) => button.offsetParent && getComputedStyle(button).visibility !== "hidden");
+      left = at.startsWith("left") ? bar.right + 8 : bar.left - 8 - width;
+      top = Math.max((canvas?.top ?? 0) + watch.ruler + 12, Math.min((canvas?.bottom ?? innerHeight) - 12 - height, (button ? boxOf(button) : bar).top));
+    }
+    panel.setAttribute(FOLLOWS, at.startsWith("bottom") ? "side" : "beside");
+    panel.style.setProperty("--ligma-actions-left", `${Math.max(8, Math.min(innerWidth - width - 8, left))}px`);
+    panel.style.setProperty("--ligma-actions-top", `${Math.max(8, top)}px`);
   };
   const unaside = (but = null) => {
     for (const menu of document.querySelectorAll(`[${ASIDE}]`)) if (menu !== but) menu.removeAttribute(ASIDE);
@@ -749,6 +776,7 @@ const PAGE_JS: &str = r##"(() => {
       fit();
       if (onEnd()) aside();
       else unaside();
+      follow();
     });
   };
   // Figma's agent toolbar opens Actions in the toolbar itself, a panel
