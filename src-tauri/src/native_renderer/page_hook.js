@@ -447,11 +447,9 @@
     const started = performance.now();
     let nodes = 0;
     // In the page's idle time, as slices between its frames held up the
-    // frames of a pan as the file opened. Waited for no more than a second,
-    // and then a slice short enough not to
-    const idle = () => new Promise((resolve) => (window.requestIdleCallback ? requestIdleCallback(resolve, { timeout: 1000 }) : setTimeout(resolve, 50)));
-    let deadline = await idle();
-    let slice = performance.now();
+    // frames of a pan as the file opened
+    const slices = window.__ligmaModules.slices();
+    await slices.next();
     const under = (node) => {
       try {
         const ids = sceneGraph()?.().get(node.id)?.reversedChildrenGuids;
@@ -465,11 +463,7 @@
       const next = [];
       for (const at of level) {
         if (nodes >= ASKED) break;
-        const room = deadline?.didTimeout === false ? deadline.timeRemaining() > 1 : performance.now() - slice < 2;
-        if (!room) {
-          deadline = await idle();
-          slice = performance.now();
-        }
+        if (!slices.room()) await slices.next();
         if (mine !== walk) return;
         try {
           const node = typeof at === "string" ? figma.getNodeById(at) : at;

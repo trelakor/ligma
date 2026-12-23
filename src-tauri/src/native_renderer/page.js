@@ -215,18 +215,15 @@
     const mine = ++guides.walk;
     const found = new Set();
     const queue = [page];
-    const idle = () => new Promise((resolve) => requestIdleCallback(resolve, { timeout: 1000 }));
+    const slices = window.__ligmaModules.slices();
     guides.walking = true;
     guides.edited = false;
     let busy = 0;
-    let deadline = await idle();
-    let slice = performance.now();
+    await slices.next();
     for (let at = 0; at < queue.length; at++) {
-      const room = deadline.didTimeout ? performance.now() - slice < 2 : deadline.timeRemaining() > 1;
-      if (!room) {
-        busy += performance.now() - slice;
-        deadline = await idle();
-        slice = performance.now();
+      if (!slices.room()) {
+        busy += slices.took();
+        await slices.next();
       }
       if (mine !== guides.walk) return;
       const node = queue[at];
@@ -243,7 +240,7 @@
     }
     for (const id of guides.frames.keys()) if (!found.has(id)) guides.frames.delete(id);
     guides.walking = false;
-    guides.nextWalk = performance.now() + Math.max(5000, 20 * (busy + performance.now() - slice));
+    guides.nextWalk = performance.now() + Math.max(5000, 20 * (busy + slices.took()));
     readLater();
   }
   // Those in `area` of the canvas, read for no longer than `limit` ms: past

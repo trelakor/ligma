@@ -192,6 +192,7 @@ pub const PAGE_JS: &str = r##"(() => {
   const LOOK_BUSY = 2;
   const LOOK_WAIT = 200;
   const LOOK_AGAIN = 2000;
+  const SLICE = 3;
   const look = (visit) => {
     const seen = new Set();
     let ids = [];
@@ -234,8 +235,35 @@ pub const PAGE_JS: &str = r##"(() => {
     };
   };
 
+  // For work that can wait and takes long, as going over a file's layers
+  // does: `room` says whether there's time for more now, and `next` waits for
+  // there to be. A slice is no longer than a frame of a fast screen can
+  // spare even where the page is idle for far longer, as a pan that starts
+  // meanwhile would wait for it
+  const slices = () => {
+    let deadline = null;
+    let began = 0;
+    const left = () => (deadline?.didTimeout === false ? deadline.timeRemaining() : 0);
+    const idle = () => new Promise((resolve) => (window.requestIdleCallback ? requestIdleCallback(resolve, { timeout: 1000 }) : setTimeout(resolve, 50)));
+    // What's come meanwhile goes first
+    const turn = () => new Promise((resolve) => (window.scheduler?.postTask ? scheduler.postTask(resolve, { priority: "background" }) : setTimeout(resolve)));
+    return {
+      room: () => {
+        const took = performance.now() - began;
+        return deadline?.didTimeout === false ? took < SLICE && deadline.timeRemaining() > 1 : took < LOOK_BUSY;
+      },
+      next: async () => {
+        if (left() > 2 * SLICE) await turn();
+        else deadline = await idle();
+        began = performance.now();
+      },
+      took: () => performance.now() - began,
+    };
+  };
+
   window.__ligmaModules = {
     look,
+    slices,
     patch: (more) => {
       patches.push(...more);
       if (!hooked) hook();
