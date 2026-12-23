@@ -7,7 +7,6 @@
 // What Figma, exports and its own renderer then get must be what they'd have
 // got before, and Figma's page mustn't be held up by it. Takes another
 // page_hook.js to run instead, to compare with. `BROWSER` picks the browser
-import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -426,9 +425,6 @@ try {
   const pages = await (await fetch(`http://127.0.0.1:${port}/json`)).json();
   const socket = new WebSocket(pages.find((p) => p.type === "page").webSocketDebuggerUrl);
   await new Promise((resolve, reject) => ((socket.onopen = resolve), (socket.onerror = reject)));
-  // The SHA-1 of an image, and those Ligma's handed
-  const PHOTO = createHash("sha1").update("a photo").digest("hex");
-  const handed = [];
   let ids = 0;
   const waiting = new Map();
   const send = (method, params = {}) =>
@@ -453,11 +449,7 @@ try {
     if (pathname === "/chunk.js") answer(params.requestId, "text/javascript", CHUNK);
     else if (pathname === "/decode-worker.js") answer(params.requestId, "text/javascript", WORKER);
     else if (pathname === "/design/test") answer(params.requestId, "text/html", '<!doctype html><title>Images</title><script src="/chunk.js"></script>');
-    else if (/\/img\/|^\/__ligma_native\/test\/o-/.test(pathname)) answer(params.requestId, "image/png", pathname.startsWith("/figma-alpha/img/" + PHOTO.slice(0, 4)) ? "a photo" : pathname);
-    else if (pathname.startsWith("/__ligma_native/test/k-")) {
-      handed.push([pathname.split("k-")[1], params.request.postData]);
-      send("Fetch.fulfillRequest", { requestId: params.requestId, responseCode: 204 });
-    }
+    else if (pathname.includes("/img/")) answer(params.requestId, "image/png", "a photo");
     else send("Fetch.failRequest", { requestId: params.requestId, errorReason: "Aborted" });
   };
   const evaluate = async (expression) => {
@@ -482,34 +474,39 @@ try {
   const most = 5;
   checks.push([`${count} photos hold the page up under ${most} ms each`, each / count < most ? null : `${(each / count).toFixed(1)} ms each`, `${(each / count).toFixed(1)} ms`]);
 
-  // Figma's own downloads, of an image Ligma has on disk, as it's told, and
-  // of one it doesn't
+  // Figma's told of images as they come, but for while the view moves
   await evaluate(page);
-  const [has, not] = ["0123456789abcdef0123456789abcdef01234567", "f123456789abcdef0123456789abcdef01234567"];
-  const at = (hash) => `/figma-alpha/img/${hash.slice(0, 4)}/${hash.slice(4, 8)}/${hash.slice(8)}`;
-  const got = await evaluate(`(async () => {
-    window.__ligmaNative.pushTo("/__ligma_native/test/", "${has.slice(0, 12)}");
-    const get = (method, url) => new Promise((resolve) => {
+  const told = await evaluate(`(async () => {
+    const still = window.__ligmaHook.still;
+    let rested;
+    const get = async (name) => {
       const request = new XMLHttpRequest();
-      request.onloadend = () => resolve(request.responseText);
-      request.open(method, url);
+      const events = [];
+      const came = new Promise((resolve) => {
+        request.open("GET", "/figma-alpha/img/0123/4567/" + name.repeat(32));
+        request.responseType = "arraybuffer";
+        request.addEventListener("load", () => events.push("load " + request.response.byteLength));
+        request.onreadystatechange = () => request.readyState === 4 && events.push("done");
+        request.addEventListener("loadend", () => resolve(events.push("end")));
+      });
       request.send();
-    });
-    return [await get("GET", "${at(has)}?signed"), await get("GET", "${at(not)}?signed"), await get("POST", "${at(has)}")];
+      return { request, events, came };
+    };
+    const first = await get("a");
+    await first.came;
+    window.__ligmaHook.still = () => new Promise((resolve) => (rested = resolve));
+    const moving = await get("b");
+    const left = await get("c");
+    for (let i = 0; i < 100 && (moving.request.readyState !== 4 || left.request.readyState !== 4); i++) await new Promise((resolve) => setTimeout(resolve, 20));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const before = moving.events.length + left.events.length;
+    window.__ligmaHook.still = still;
+    rested();
+    await Promise.race([moving.came, left.came]);
+    return [first.events, before, moving.events.length ? moving.events : left.events];
   })()`);
-  // One that isn't what its address says it is isn't handed over
-  await evaluate(`Promise.all(["${at(PHOTO)}", "${at(not)}"].map((url) => new Promise((resolve) => {
-    const request = new XMLHttpRequest();
-    request.responseType = "arraybuffer";
-    request.onloadend = resolve;
-    request.open("GET", url);
-    request.send();
-  })))`);
-  for (let i = 0; i < 40 && !handed.length; i++) await wait(50);
-  await wait(200);
-  checks.push(["and is handed those it doesn't", String(handed) === String([[PHOTO, "a photo"]]) ? null : `handed ${JSON.stringify(handed)}`]);
-  const expected = [`/__ligma_native/test/o-${has}`, at(not), at(has)];
-  checks.push(["Ligma answers Figma's downloads of the images it has, and no others", String(got) === String(expected) ? null : `${got}, not ${expected}`]);
+  const once = ["done", "load 7", "end"];
+  checks.push(["Figma's told an image has come once the view's still", JSON.stringify(told) === JSON.stringify([once, 0, once]) ? null : JSON.stringify(told)]);
 
   for (const [name, error, said] of checks) {
     if (error) failed++;

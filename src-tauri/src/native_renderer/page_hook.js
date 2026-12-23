@@ -663,7 +663,44 @@ onmessage = async (event) => {
     pageLog.long = [];
     return log;
   }
+  // Any change in a frame, even of one layer, has Figma go over all of its
+  // file: 60 ms a frame of a pan, where one that only moves the view takes
+  // 13. With an image or two of a file's hundreds done each frame as it
+  // opens, all of them were. Ligma draws images it has itself, so Figma's
+  // told its own have come, and are decoded, once the view's been still,
+  // many at a time
+  const watchView = (() => {
+    const STILL = 150;
+    const EVERY = 200;
+    const AT_LAST = 30000;
+    let at = "";
+    let moved = -Infinity;
+    let last = -Infinity;
+    let timer = 0;
+    const waiting = [];
+    const tell = () => {
+      timer = 0;
+      const now = performance.now();
+      const wait = Math.min(Math.max(moved + STILL, last + EVERY), (waiting[0]?.since ?? now) + AT_LAST) - now;
+      if (wait > 0 && !hook.toWorker) return void (timer = setTimeout(tell, wait));
+      last = now;
+      for (const { resolve } of waiting.splice(0)) resolve();
+    };
+    // Resolves once Figma may be told
+    hook.still = () =>
+      new Promise((resolve) => {
+        waiting.push({ resolve, since: performance.now() });
+        if (!timer) tell();
+      });
+    return ({ canvasToPixels: { scale = 1, offset } = {} }) => {
+      const now = `${scale} ${offset?.x} ${offset?.y}`;
+      if (now === at) return;
+      at = now;
+      moved = performance.now();
+    };
+  })();
   function send(f) {
+    watchView(f);
     const whole = rect ?? measure() ?? [0, 0, innerWidth, innerHeight];
     const [cx, cy, cw, ch] = inWindow(whole);
     const dpr = f.devicePixelRatio ?? devicePixelRatio;
@@ -1778,7 +1815,7 @@ onmessage = async (event) => {
             () => {},
           );
         } catch {}
-        return decoded;
+        return hook.toWorker ? decoded : Promise.resolve(decoded).then((result) => hook.still().then(() => result));
       };
       const scale = value.scaleImage;
       if (typeof scale === "function")
