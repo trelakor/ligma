@@ -290,6 +290,7 @@ const TREE_FAILURES: u32 = 4;
 /// sent them, starting from a whole scene. A frame missing, or one the render
 /// thread can't apply, has Figma send the whole scene again
 fn take_frames(ctx: Arc<Ctx>) {
+    ahead();
     use super::tree::Frame;
     if let Some(replay) = super::replay::Replay::load() {
         return replay_frames(ctx, replay);
@@ -957,6 +958,7 @@ fn open(app: &AppHandle) -> Result<(), String> {
             .spawn(move || match device.and_then(|device| Screen::new(&device, output, size.width, size.height)) {
                 Ok(screen) => {
                     let _ = shown.send(Ok(()));
+                    ahead();
                     screen.run(hub);
                 }
                 Err(error) => {
@@ -1499,6 +1501,16 @@ pub(super) fn sleep_fine(duration: Duration) {
     }
 }
 
+/// Puts this thread, one each frame goes through, ahead of others: those
+/// decoding and fetching images, and other programs' when they keep the
+/// processor busy
+fn ahead() {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+}
+
 /// Takes the frames tab `tab` writes to `ring`, as they're written, till the
 /// renderer stops. One reader a tab
 fn read_ring(tab: String, ring: crate::webview2::Shared) {
@@ -1512,12 +1524,8 @@ fn read_ring(tab: String, ring: crate::webview2::Shared) {
         reading.push(tab.clone());
     }
     std::thread::spawn(move || {
-        // Ahead of the threads decoding and fetching images: Figma's main
-        // thread waits on this one when the ring's full
-        unsafe {
-            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
-            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-        }
+        // Figma's main thread waits on this one too when the ring's full
+        ahead();
         let ring = ring;
         let base = ring.ptr;
         let capacity = (ring.len - RING_HEADER) as u64;

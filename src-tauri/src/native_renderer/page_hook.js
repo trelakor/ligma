@@ -708,6 +708,9 @@ onmessage = async (event) => {
       last = now;
       for (const { resolve } of waiting.splice(0)) resolve();
     };
+    // Whether the view's on the move, when Ligma's other scripts leave what
+    // can wait: a few milliseconds of theirs is a frame of a fast screen
+    hook.moving = () => !hook.toWorker && performance.now() - moved < STILL;
     // Resolves once Figma may be told
     hook.still = () =>
       new Promise((resolve) => {

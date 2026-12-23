@@ -218,11 +218,18 @@
     guide(ctx, graph, 1000 / 120, SCALE_MS, room ? "8.3 ms" : "");
     const step = graph.w / FRAMES;
     const start = FRAMES - times.length;
-    times.forEach((ms, i) => {
-      const h = Math.max(Math.min(ms / SCALE_MS, 1) * graph.h, 0.5);
-      ctx.fillStyle = color ?? (ms <= 1000 / 120 + 0.5 ? GOOD : ms <= 1000 / 60 + 0.5 ? WARNING : CRITICAL);
-      ctx.fillRect(graph.x + (start + i) * step, graph.y + graph.h - h, Math.max(step - 0.5, 0.5), h);
-    });
+    // Those of a color at once
+    const ofColor = (ms) => color ?? (ms <= 1000 / 120 + 0.5 ? GOOD : ms <= 1000 / 60 + 0.5 ? WARNING : CRITICAL);
+    for (const each of color ? [color] : [GOOD, WARNING, CRITICAL]) {
+      ctx.beginPath();
+      times.forEach((ms, i) => {
+        if (ofColor(ms) !== each) return;
+        const h = Math.max(Math.min(ms / SCALE_MS, 1) * graph.h, 0.5);
+        ctx.rect(graph.x + (start + i) * step, graph.y + graph.h - h, Math.max(step - 0.5, 0.5), h);
+      });
+      ctx.fillStyle = each;
+      ctx.fill();
+    }
     line(ctx, graph.x, graph.y + graph.h + 0.5, graph.x + graph.w, GRID);
   }
 
@@ -428,17 +435,16 @@
     const ctx = canvas.getContext("2d");
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, WIDTH, HEIGHT);
-    // Laid out once unseen for its height, then drawn on its background
-    ctx.save();
-    ctx.globalAlpha = 0;
+    // Drawn before its background, put behind it, which is as tall as it
     const height = panel(ctx, active, before);
-    ctx.restore();
     style(canvas, "height", `${HEIGHT}px`);
+    ctx.save();
+    ctx.globalCompositeOperation = "destination-over";
     ctx.fillStyle = SURFACE;
     ctx.beginPath();
     ctx.roundRect(0, 0, WIDTH, height, 8);
     ctx.fill();
-    panel(ctx, active, before);
+    ctx.restore();
   }
 
   return (window.__ligmaStats = {

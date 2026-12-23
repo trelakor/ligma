@@ -6358,7 +6358,7 @@
     }
   };
   setInterval(() => {
-    if (document.visibilityState === "visible") markLayers();
+    if (document.visibilityState === "visible" && !window.__ligmaHook?.moving?.()) markLayers();
   }, 500);
 
   // `document`, not its <html>: WebView2 runs this before there is one

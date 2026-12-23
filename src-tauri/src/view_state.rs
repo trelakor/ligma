@@ -144,7 +144,7 @@ pub const PAGE_JS: &str = r##"(() => {
     } catch {}
   };
 
-  setInterval(() => document.visibilityState === "visible" && keep(), EVERY);
+  setInterval(() => document.visibilityState === "visible" && !window.__ligmaHook?.moving?.() && keep(), EVERY);
   document.addEventListener("visibilitychange", () => document.visibilityState === "hidden" && keep());
   addEventListener("pagehide", keep);
 })()"##;
