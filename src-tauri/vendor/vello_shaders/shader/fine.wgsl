@@ -1297,19 +1297,23 @@ fn figma_texel(image: CmdImage, uv: vec2<f32>) -> vec4<f32> {
 // average of nearest samples over where it falls on the image, 4 by 4 or
 // enough to take every texel there. Magnified, nearest texels whose edges
 // are blended over a pixel
-fn figma_sample(image: CmdImage, uv: vec2<f32>) -> vec4<f32> {
+fn figma_sample(image: CmdImage, at: vec2<f32>) -> vec4<f32> {
     let dx = image.matrx.xy;
     let dy = image.matrx.zw;
     // A pixel's width in texels across each axis's texel edges
     let w = max(vec2(length(vec2(dx.x, dy.x)), length(vec2(dx.y, dy.y))), vec2(1e-4));
     if max(w.x, w.y) < 1.0 {
-        let t = uv - 0.5;
+        let t = at - 0.5;
         let i = floor(t) + 0.5;
         let f = clamp((t - floor(t) - 0.5) / w + 0.5, vec2(0.0), vec2(1.0));
         let top = mix(figma_texel(image, i), figma_texel(image, i + vec2(1.0, 0.0)), f.x);
         let bottom = mix(figma_texel(image, i + vec2(0.0, 1.0)), figma_texel(image, i + vec2(1.0, 1.0)), f.x);
         return mix(top, bottom, f.y);
     }
+    // Samples often fall right between two texels, where rounding, not the
+    // same in every draw, picked one. Always the earlier one, as Figma's
+    // canvas mostly does, by less than a GPU's sampler tells apart
+    let uv = at - 1.0 / 256.0;
     let n = vec2<u32>(clamp(ceil(w), vec2(4.0), vec2(16.0)));
     // Ligma: unturned, the samples across fall on the same columns down
     // each row, and where they fall on two at most each way, each of those

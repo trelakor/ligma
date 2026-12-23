@@ -39,9 +39,11 @@ fn as_at_once(scene: &str) {
             // room for, and at some
             for after in [1, 40] {
                 let rounds = drawn(0, after);
-                // An image may come out a step of 255 off from one time it's
-                // drawn to the next, put down or not
-                let off = rounds.rgba.len() != whole.rgba.len() || rounds.rgba.iter().zip(&whole.rgba).any(|(a, b)| a.abs_diff(*b) > 1);
+                // Where a draw starts depends on how its tiles were
+                // grouped, and rounding with it: by a step of 255, and by one
+                // of 16 samples of an edge that falls right on it
+                let steps = || rounds.rgba.chunks_exact(4).zip(whole.rgba.chunks_exact(4)).map(|(a, b)| a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0));
+                let off = rounds.rgba.len() != whole.rgba.len() || steps().any(|step| step > 16) || steps().filter(|step| *step > 1).count() > 8;
                 if off {
                     fail(&format!("rounds::{scene}"), &[("rounds", &rounds), ("at once", &whole)], &format!("at {scale}, put down after {after}, it isn't what's drawn at once"));
                 }
