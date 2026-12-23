@@ -121,6 +121,9 @@ struct Clears {
     outgrown: Vec<(u64, ID3D12Resource)>,
 }
 
+/// Lists sent for each word from the GPU of how far it's come
+const SIGNALLED: u64 = 8;
+
 impl Clears {
     fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> windows::core::Result<Self> {
         unsafe {
@@ -248,7 +251,12 @@ impl Clears {
         self.list.Close()?;
         self.queue.ExecuteCommandLists(&[Some(self.list.cast::<ID3D12CommandList>()?)]);
         self.sent += 1;
-        self.queue.Signal(&self.fence, self.sent)
+        // Not after each, which took as long as sending it. What waits for
+        // one waits for the next that is
+        match self.sent % SIGNALLED {
+            0 => self.queue.Signal(&self.fence, self.sent),
+            _ => Ok(()),
+        }
     }
 }
 

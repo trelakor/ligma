@@ -41,6 +41,7 @@ use windows::Win32::Graphics::Dxgi::{
 use super::draw::{blends_through, blurs_behind, Counts, Encoder, Img, Kit, EFFECT, RENDER, RENDER_LIMIT};
 use super::effects::{Job, Kept, Run};
 use super::present::{checker_paint, cover, grid_paint, view_at, Device, Fence, Hub, Layer, LayerKind, Patterns, Snapshot, Tex, CHECKER, GRID_COLOR, GRID_LINES};
+use super::rt::{IdMap, IdSet};
 use super::scene::{Kind, Prepared, Scene};
 use super::tree::{Drawer, Frame, Place, Tree};
 use super::stats;
@@ -1691,7 +1692,7 @@ pub struct Painter {
     phase: (f32, f32),
     units: Vec<Unit>,
     /// By unit, zoom level and whether edges are anti-aliased
-    pictures: HashMap<(usize, bool, i32, bool), Recorded>,
+    pictures: IdMap<(usize, bool, i32, bool), Recorded>,
     images: HashMap<String, Img>,
     /// Widths images were asked for at
     asked: HashMap<String, f64>,
@@ -1716,10 +1717,10 @@ pub struct Painter {
     /// asked for again: a second, then twice as long each time, as one can
     /// fail only till the page is ready
     failed: HashMap<String, (Instant, Duration)>,
-    tiles: HashMap<TileKey, Tile>,
+    tiles: IdMap<TileKey, Tile>,
     /// Tiles drawn again for not matching the whole view, and how often,
     /// see `verify_tiles`
-    mismatched: HashMap<TileKey, u32>,
+    mismatched: IdMap<TileKey, u32>,
     /// Where tiles are drawn before they're kept, by the margin around the
     /// tile and how many samples a pixel takes along each side
     scratch: Vec<(i32, i32, Surface)>,
@@ -1729,7 +1730,7 @@ pub struct Painter {
     made: u64,
     /// Units drawn into images of their own, by unit, picture level, whether
     /// anti-aliased and scale (as bits), and the bytes they take
-    rasters: HashMap<(usize, bool, i32, bool, u32), Raster>,
+    rasters: IdMap<(usize, bool, i32, bool, u32), Raster>,
     raster_bytes: usize,
     rasters_off: bool,
     /// Draws the whole view (see vello.rs) once it's started, unless
@@ -1794,7 +1795,7 @@ pub struct Painter {
     /// tiles are drawn rather than it drawn again
     vello_too_big: Option<Instant>,
     /// Tiles Vello couldn't draw, which Skia draws
-    vello_cant: std::collections::HashSet<TileKey>,
+    vello_cant: IdSet<TileKey>,
     /// The scene Vello keeps on the GPU, drawn again for each view inside
     /// it at its zoom
     scene_kept: Option<KeptScene>,
@@ -1812,7 +1813,7 @@ pub struct Painter {
     vello_starting: Option<std::sync::mpsc::Receiver<Result<super::vello::Vello, String>>>,
     /// Images units drew with when Vello last drew them, and where, and at
     /// what pixels a unit, by unit, as pictures keep them
-    vello_uses: HashMap<(usize, bool), (f32, Vec<(String, f64, Rect)>)>,
+    vello_uses: IdMap<(usize, bool), (f32, Vec<(String, f64, Rect)>)>,
     /// How wide Vello showed each image it drew since images were last
     /// fitted, the widest
     vello_shown: HashMap<String, f32>,
@@ -1825,7 +1826,7 @@ pub struct Painter {
     /// Whether there was more to draw as it last looked
     unfinished: bool,
     /// Units encoded for Vello, by unit and level, see `Encoded`
-    fragments: HashMap<(usize, bool, i32), Encoded>,
+    fragments: IdMap<(usize, bool, i32), Encoded>,
     /// When fragments unused for `FRAGMENTS_KEPT` were last let go
     swept: Instant,
     /// Images of units made for the tile or view being drawn
@@ -1893,7 +1894,7 @@ pub struct Painter {
     /// What tiles with nothing in them show
     blank: Option<Arc<Tex>>,
     #[cfg(test)]
-    drawn_before: std::collections::HashSet<TileKey>,
+    drawn_before: IdSet<TileKey>,
     /// Dev tools: see `verify_tile`
     verifying: bool,
     verified: u64,
@@ -1948,7 +1949,7 @@ pub struct Painter {
     park: bool,
     /// Units drawn small at powers of two, on pages of their own, for the
     /// view while it moves: by unit and power
-    thumbs: HashMap<(usize, bool, i32), Thumb>,
+    thumbs: IdMap<(usize, bool, i32), Thumb>,
     thumb_pages: Vec<ThumbPage>,
     thumbs_made: usize,
     /// Thumbs are being made ahead, and there's no room left for them
@@ -2105,12 +2106,12 @@ impl Painter {
             image_came_at: Instant::now(),
             far_redrawn: Instant::now(),
             vello_starting,
-            vello_uses: HashMap::new(),
+            vello_uses: Default::default(),
             vello_shown: HashMap::new(),
             vello_shown_before: HashMap::new(),
             vello_in_view: HashMap::new(),
             unfinished: false,
-            fragments: HashMap::new(),
+            fragments: Default::default(),
             swept: Instant::now(),
             gpu,
             kit: Kit::new(),
@@ -2121,7 +2122,7 @@ impl Painter {
             seeds_asked: HashMap::new(),
             phase: (0.0, 0.0),
             units: Vec::new(),
-            pictures: HashMap::new(),
+            pictures: Default::default(),
             images: HashMap::new(),
             asked: HashMap::new(),
             wanted: HashMap::new(),
@@ -2130,12 +2131,12 @@ impl Painter {
             shrunk: HashMap::new(),
             floors: HashMap::new(),
             failed: HashMap::new(),
-            tiles: HashMap::new(),
-            mismatched: HashMap::new(),
+            tiles: Default::default(),
+            mismatched: Default::default(),
             scratch: Vec::new(),
             pending: None,
             made: 0,
-            rasters: HashMap::new(),
+            rasters: Default::default(),
             raster_bytes: 0,
             rasters_made: 0,
             slice: None,
@@ -2203,7 +2204,7 @@ impl Painter {
             whole_sum: None,
             parked: Vec::new(),
             park: true,
-            thumbs: HashMap::new(),
+            thumbs: Default::default(),
             thumb_pages: Vec::new(),
             thumbs_made: 0,
             thumbs_ahead: false,
@@ -2555,11 +2556,11 @@ impl Painter {
 
     /// The tiles frames of the view show now, as the present thread
     /// composes them
-    fn shown_tiles(&self) -> std::collections::HashSet<TileKey> {
-        let Some(view) = self.view.as_ref() else { return std::collections::HashSet::new() };
+    fn shown_tiles(&self) -> IdSet<TileKey> {
+        let Some(view) = self.view.as_ref() else { return Default::default() };
         // By texture and place, as `layers` leaves some tiles out and those
         // with nothing in them share one
-        let keys: HashMap<(usize, i32, i32, u32), TileKey> = self.tiles.iter().map(|(key, tile)| ((Arc::as_ptr(&tile.tex) as usize, key.x * TILE, key.y * TILE, key.px), *key)).collect();
+        let keys: IdMap<(usize, i32, i32, u32), TileKey> = self.tiles.iter().map(|(key, tile)| ((Arc::as_ptr(&tile.tex) as usize, key.x * TILE, key.y * TILE, key.px), *key)).collect();
         let layers = self.layers(true);
         let (pieces, _) = cover(&layers, self.content(), view, self.gpu.size);
         let of = |layer: &Layer| (Arc::as_ptr(&layer.tex) as usize, layer.x, layer.y, layer.px.to_bits());
@@ -2955,7 +2956,7 @@ impl Painter {
             self.update_reason(&view, px, width, height);
             return None;
         }
-        let ready = |tiles: &HashMap<TileKey, Tile>, key: &TileKey| tiles.get(key).is_some_and(|tile| !tile.stale && (!tile.draft || key.px != pxb));
+        let ready = |tiles: &IdMap<TileKey, Tile>, key: &TileKey| tiles.get(key).is_some_and(|tile| !tile.stale && (!tile.draft || key.px != pxb));
         let mut order: Vec<(TileKey, bool)> = Vec::new();
         // Where tiles are missing, the coarse level first: it covers four
         // or more tiles' worth at once, so a pan finds something drawn
@@ -3477,7 +3478,7 @@ impl Painter {
         }
         // Once it's still, only exact tiles will do, as one drawn while it
         // zoomed can be of the same level, with images as sharp as there are
-        let ready = |tiles: &HashMap<TileKey, Tile>, key: &TileKey| tiles.get(key).is_some_and(|tile| !tile.stale && (zooming || ((tile.exact || Some(key.px) == furthest) && !tile.draft)));
+        let ready = |tiles: &IdMap<TileKey, Tile>, key: &TileKey| tiles.get(key).is_some_and(|tile| !tile.stale && (zooming || ((tile.exact || Some(key.px) == furthest) && !tile.draft)));
         // Where there's no tile at all first, nearest the middle first, then
         // those out of date or drawn roughly, which frames show meanwhile, so
         // the edge a pan uncovers isn't left blank behind them
@@ -3975,6 +3976,12 @@ impl Painter {
             let _heaps = super::span::span("tidy heaps");
             super::committed::tidy();
         }
+        let (blank, drawn): (Vec<TileKey>, Vec<TileKey>) = self.tiles.keys().copied().partition(|key| self.is_blank(key));
+        let extra = drawn.len().saturating_sub(self.most_tiles);
+        let blank_extra = blank.len().saturating_sub(BLANK_TILES);
+        if extra == 0 && blank_extra == 0 {
+            return;
+        }
         // Past the budget, what's not shown goes. What frames show now
         // stays, however far from the zoom, till what's drawn for the view
         // covers it, as what's under it is a level far blurrier and the
@@ -3982,12 +3989,6 @@ impl Painter {
         // budget by at most that while a level's drawn
         let shown_tiles = self.shown_tiles();
         let shown = |key: &TileKey| shown_tiles.contains(key);
-        let (blank, drawn): (Vec<TileKey>, Vec<TileKey>) = self.tiles.keys().copied().partition(|key| self.is_blank(key));
-        let extra = drawn.len().saturating_sub(self.most_tiles);
-        let blank_extra = blank.len().saturating_sub(BLANK_TILES);
-        if extra == 0 && blank_extra == 0 {
-            return;
-        }
         let gone = |keys: &[TileKey], extra: usize| {
             let mut old: Vec<(bool, u64, TileKey)> = keys.iter().filter(|key| Some(key.px) != furthest && !keep.contains(key) && !shown(key)).map(|key| (later.contains(key), self.tiles[key].used, *key)).collect();
             old.sort_unstable_by_key(|(later, used, _)| (*later, *used));
@@ -5219,7 +5220,6 @@ impl Painter {
     /// rest it's split into that show, beside each other, one they showed
     /// as it was, in the same order. `sharper` is as `fill_strata` has it
     fn regroup_strata(&mut self, at: (i32, i32, u32), phase: (f32, f32), layers: &[Option<(usize, usize, u64)>; 3], sharper: &[u64; 3], reach: Rect) {
-        use super::rt::IdMap;
         let Some(strata) = self.strata.as_ref().filter(|strata| strata.at == at && strata.phase == phase) else { return };
         let shown = |unit: &Unit| unit.place.is_some() && Rect::intersects2(&unit.bounds, &reach);
         // Of each split, how many of what it's split into show
@@ -6730,7 +6730,6 @@ impl Painter {
     fn settle_units(&mut self) {
         let Some((count, seq, at)) = self.units_due.take() else { return };
         let _span = super::span::span("settle units");
-        use super::rt::IdMap;
         type IdSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<super::rt::IdHasher>>;
         // A slot hashed a byte at a time, as `IdHasher` once took a `usize`:
         // gone units' areas come in the map's order, and patches of the
@@ -6967,7 +6966,7 @@ impl Painter {
         });
         // Units near the view, whether they're in it, and whether tiles of
         // this zoom draw them
-        let near_units: HashMap<(usize, bool), (bool, bool)> = self
+        let near_units: IdMap<(usize, bool), (bool, bool)> = self
             .units
             .iter()
             .filter(|unit| near.is_none_or(|near| Rect::intersects2(&unit.bounds, &near)))
@@ -7753,7 +7752,7 @@ impl Painter {
             }
         };
         let stale: Vec<(TileKey, Vec<Rect>)> = self.tiles.keys().filter_map(|key| hits(*key)).collect();
-        let mut hit: HashMap<TileKey, Vec<Rect>> = self.drawn_tiles.iter().flat_map(|drawn| drawn.tiles.iter().map(|tile| tile.key)).filter_map(hits).collect();
+        let mut hit: IdMap<TileKey, Vec<Rect>> = self.drawn_tiles.iter().flat_map(|drawn| drawn.tiles.iter().map(|tile| tile.key)).filter_map(hits).collect();
         let view = self.view_area().map(|(view, _)| view);
         for (key, dirt) in stale {
             if let Some(tile) = self.tiles.get_mut(&key) {
@@ -7809,7 +7808,6 @@ impl Painter {
     /// gone, all it's split into new, beside each other where it was among
     /// the rest. What's drawn there is the same, though the units aren't
     fn regroup(&mut self, olds: &[Unit], owners: &[Option<usize>]) {
-        use super::rt::IdMap;
         type IdSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<super::rt::IdHasher>>;
         if owners.iter().all(Option::is_none) {
             return;
@@ -7873,7 +7871,6 @@ impl Painter {
             // space as an edit moves the group's bounds, which would make it
             // new and drawn again, so a unit that draws the same as one before
             // keeps being that one
-            use super::rt::IdMap;
             type IdSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<super::rt::IdHasher>>;
             let olds = std::mem::take(&mut self.units);
             let tree_units = {
@@ -8152,7 +8149,7 @@ impl Painter {
         let key = (slot, section, level, aa);
         if !self.pictures.contains_key(&key) {
             let started = Instant::now();
-            let slow = |pictures: &HashMap<_, Recorded>| {
+            let slow = |pictures: &IdMap<_, Recorded>| {
                 let took = started.elapsed();
                 if took > Duration::from_millis(15) {
                     let counts = pictures.get(&key).map(|recorded: &Recorded| recorded.counts).unwrap_or_default();

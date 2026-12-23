@@ -1631,9 +1631,10 @@ pub struct NodeExt {
 
 // ---------------------------------------------------------------- resident scene
 
-/// A map keyed by node ids or path hashes. They need no protection from
+/// A map keyed by numbers: node ids, path hashes or tiles. They need no protection from
 /// crafted keys, and SipHash was a fifth of a large frame's decode time
 pub type IdMap<K, V> = HashMap<K, V, BuildHasherDefault<IdHasher>>;
+pub type IdSet<K> = std::collections::HashSet<K, BuildHasherDefault<IdHasher>>;
 
 #[derive(Clone, Copy, Default)]
 pub struct IdHasher(u64);
