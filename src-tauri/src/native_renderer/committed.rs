@@ -103,12 +103,15 @@ struct Allocator {
 /// targets cleared, others copied zeros into. Depth and stencil, which
 /// Skia clears before it uses, are discarded instead. Each goes in a
 /// command list of its own, sent at once, as Skia gives no word of when it
-/// sends its own. They all come from one command allocator, reset whenever
-/// the GPU's done with all it holds
+/// sends its own. `SIGNALLED` of them come from a command allocator, then
+/// the next from another the GPU's done with, as one never gives back the
+/// memory it took for the most lists it ever held
 struct Clears {
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
-    allocator: ID3D12CommandAllocator,
+    /// Each with the fence value once the GPU's done with what it holds,
+    /// the last being the one in use
+    allocators: std::collections::VecDeque<(ID3D12CommandAllocator, u64)>,
     list: ID3D12GraphicsCommandList,
     fence: ID3D12Fence,
     sent: u64,
@@ -124,6 +127,9 @@ struct Clears {
 /// Lists sent for each word from the GPU of how far it's come
 const SIGNALLED: u64 = 8;
 
+/// Command allocators kept besides those in use
+const SPARE: usize = 2;
+
 impl Clears {
     fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> windows::core::Result<Self> {
         unsafe {
@@ -132,7 +138,8 @@ impl Clears {
             list.Close()?;
             let fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
             let views = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default() })?;
-            Ok(Clears { device: device.clone(), queue: queue.clone(), allocator, list, fence, sent: 0, views, zeros: None, outgrown: Vec::new() })
+            let allocators = std::collections::VecDeque::from([(allocator, SIGNALLED)]);
+            Ok(Clears { device: device.clone(), queue: queue.clone(), allocators, list, fence, sent: 0, views, zeros: None, outgrown: Vec::new() })
         }
     }
 
@@ -228,10 +235,26 @@ impl Clears {
 
     /// Starts a command list for `resource`, just placed
     unsafe fn begin(&mut self, resource: &ID3D12Resource) -> windows::core::Result<()> {
-        if self.fence.GetCompletedValue() >= self.sent {
-            self.allocator.Reset()?;
+        let until = (self.sent / SIGNALLED + 1) * SIGNALLED;
+        if self.allocators.back().is_none_or(|(_, held)| *held != until) {
+            let done = self.fence.GetCompletedValue();
+            let allocator = match self.allocators.front() {
+                Some((oldest, held)) if *held <= done => {
+                    oldest.Reset()?;
+                    let oldest = oldest.clone();
+                    self.allocators.pop_front();
+                    // The rest the GPU's done with were for a burst
+                    while self.allocators.len() > SPARE && self.allocators.front().is_some_and(|(_, held)| *held <= done) {
+                        self.allocators.pop_front();
+                    }
+                    oldest
+                }
+                _ => self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?,
+            };
+            self.allocators.push_back((allocator, until));
         }
-        self.list.Reset(&self.allocator, None)?;
+        let Some((allocator, _)) = self.allocators.back() else { return Ok(()) };
+        self.list.Reset(allocator, None)?;
         let barrier = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -258,6 +281,24 @@ impl Clears {
             _ => Ok(()),
         }
     }
+}
+
+/// Clears `resource`, a render target, as many times as `bursts` says, the
+/// GPU done with each burst before the next
+#[cfg(test)]
+pub fn clear_in_test(device: &ID3D12Device, queue: &ID3D12CommandQueue, resource: &ID3D12Resource, bursts: &[usize]) -> impl Drop {
+    struct Kept(#[allow(dead_code)] Clears);
+    impl Drop for Kept {
+        fn drop(&mut self) {}
+    }
+    let mut clears = Clears::new(device, queue).unwrap();
+    for &times in bursts {
+        for _ in 0..times {
+            clears.clear(resource, false).unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+    Kept(clears)
 }
 
 /// A barrier taking all of `resource`, borrowed, from `before` to `after`

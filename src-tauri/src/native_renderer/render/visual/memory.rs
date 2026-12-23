@@ -3,8 +3,13 @@
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use windows::core::Interface;
+use windows::Win32::Graphics::{Direct3D12::*, Dxgi::{Common::*, *}};
+
 use skia_safe::{Color4f, Paint, PaintStyle, Path, PathBuilder, PictureRecorder, Point, Rect};
 
+use super::super::super::committed;
+use super::super::super::effects::HOSTS;
 use super::super::super::overlay::{self, Decoder, Drawn};
 use super::super::super::present::CACHED;
 use super::super::super::stats;
@@ -106,6 +111,7 @@ fn images_shaders_ran_on() {
         let shown = stage.still();
         let left = stage.sleep();
         println!("{test}: {} KB of images at rest up close", left >> 10);
+        stage.still();
         let mut frames = 0;
         let until = Instant::now() + Duration::from_millis(1500);
         stage.watch(|stage| stage.rerun(), |frame| {
@@ -117,6 +123,38 @@ fn images_shaders_ran_on() {
         });
         println!("{test}: {frames} frames shown while they ran again");
         check(test, &stage.still(), "once they've run again", &shown, &Allow { most: 1, some: 0, line: 0 });
+    });
+}
+
+/// What runs shaders goes once they've all run, and is back to run them
+/// again just the same
+#[test]
+fn what_runs_shaders() {
+    if super::software() {
+        return;
+    }
+    let test = "memory::what_runs_shaders";
+    let counts = || HOSTS.each_ref().map(|count| count.load(Ordering::SeqCst));
+    open("scenes/shaders", true, |open| {
+        open.stage.forget();
+        let stage = open.start(Look::new(-10.0, -10.0, 1.0, (1100, 900)));
+        let shown = stage.still();
+        let gone = |when: &str| {
+            let until = Instant::now() + Duration::from_secs(5);
+            loop {
+                let [made, gone] = counts();
+                if gone == made {
+                    return made;
+                }
+                assert!(Instant::now() < until, "{test}: what runs shaders was still there {when}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let made = gone("5 s after they ran");
+        assert!(made > 0, "{test}: nothing ran the shaders");
+        stage.rerun();
+        check(test, &stage.still(), "once they've run again", &shown, &Allow { most: 1, some: 0, line: 0 });
+        assert!(gone("5 s after they ran again") > made, "{test}: the shaders didn't run again");
     });
 }
 
@@ -235,4 +273,80 @@ fn views_too_big_drawn_once() {
         assert!(views > 40 && again <= 3, "{test}: {again} of {views} views drawn again");
     });
     BLUR_ROOM_IN_TEST.store(room, Ordering::Relaxed);
+}
+
+/// Memory this process has that the GPU uses, its own and the processor's,
+/// as D3D12 counts it, with what the driver keeps for itself
+fn gpu_used() -> u64 {
+    let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory1() }.unwrap();
+    (0..)
+        .map_while(|at| unsafe { factory.EnumAdapters1(at) }.ok())
+        .filter_map(|adapter| adapter.cast::<IDXGIAdapter3>().ok())
+        .flat_map(|adapter| [DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL].map(|group| (adapter.clone(), group)))
+        .filter_map(|(adapter, group)| {
+            let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            unsafe { adapter.QueryVideoMemoryInfo(0, group, &mut info) }.ok()?;
+            Some(info.CurrentUsage)
+        })
+        .sum()
+}
+
+/// Moving goes on for hours without taking more and more of it
+#[test]
+fn moving_on_and_on() {
+    let test = "memory::moving_on_and_on";
+    let look = Look { size: (1600, 1000), ..super::scenes::first("dense") };
+    let look = look.zoomed(look.scale * 1.2).on_pixels();
+    open("scenes/dense", true, |open| {
+        let stage = open.start(look);
+        let mut used = Vec::new();
+        for _ in 0..5 {
+            for step in 0..400 {
+                let (sin, cos) = (step as f64 / 200.0 * std::f64::consts::TAU).sin_cos();
+                stage.look(look.moved(1500.0 * (cos - 1.0), 900.0 * sin).zoomed(look.scale * (step as f64 / 200.0 * std::f64::consts::TAU).sin().exp2()));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            stage.still();
+            // Past `IDLE`
+            std::thread::sleep(Duration::from_millis(3600));
+            used.push(gpu_used() >> 20);
+        }
+        println!("{test}: MB at rest after each: {used:?}");
+        // The first are still settling
+        assert!(used[4] <= used[1] + 16, "{test}: more and more memory at rest after moving, in MB: {used:?}");
+    });
+}
+
+/// Clearing many textures at once, as opening a file does, leaves none of
+/// what the driver took for it once the next are cleared
+#[test]
+fn clearing_many() {
+    let test = "memory::clearing_many";
+    let device = super::super::super::present::Device::open().unwrap().device;
+    let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&Default::default()) }.unwrap();
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 256,
+        Height: 256,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ..Default::default()
+    };
+    let mut texture: Option<ID3D12Resource> = None;
+    // Placed, as what's cleared is
+    let mut heap: Option<ID3D12Heap> = None;
+    let heap_desc = D3D12_HEAP_DESC { SizeInBytes: 1 << 20, Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, ..Default::default() };
+    unsafe { device.CreateHeap(&heap_desc, &mut heap) }.unwrap();
+    unsafe { device.CreatePlacedResource(&heap.unwrap(), 0, &desc, D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut texture) }.unwrap();
+    let texture = texture.unwrap();
+    let few = committed::clear_in_test(&device, &queue, &texture, &[50, 50]);
+    let before = gpu_used() >> 20;
+    let many = committed::clear_in_test(&device, &queue, &texture, &[1003, 50]);
+    let after = gpu_used() >> 20;
+    drop((few, many));
+    println!("{test}: {before} MB after clearing a few, {after} MB after clearing many");
+    assert!(after <= before + 32, "{test}: {before} MB after clearing a few, but {after} MB after clearing many");
 }

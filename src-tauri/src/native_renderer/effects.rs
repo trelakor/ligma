@@ -6,9 +6,9 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use skia_safe::{AlphaType, ColorType, Data, ImageInfo, Rect};
 
@@ -155,22 +155,60 @@ pub fn spawn(jobs: Receiver<Job>, messages: Sender<Msg>, adapter: Result<wgpu::A
         .stack_size(16 << 20)
         .spawn(move || {
             super::shader_cache::install();
-            let start = Instant::now();
-            match adapter.and_then(|adapter| Host::new(&adapter)) {
-                Ok(host) => {
-                    trace(|| format!("effects set up {:.0}ms", start.elapsed().as_secs_f64() * 1000.0));
-                    run(host, jobs, messages, fetch, kept);
-                }
-                Err(error) => {
-                    log::warn!("native renderer: effects: {error}");
-                    while let Ok(job) = jobs.recv() {
-                        let _ = messages.send(Msg::Failed(job.key().to_string()));
-                    }
-                }
-            }
+            run(Hosted { adapter, host: None, code: HashMap::new() }, jobs, messages, fetch, kept);
         });
     if let Err(error) = started {
         log::warn!("native renderer: effects thread: {error}");
+    }
+}
+
+/// What runs effects, there only while there are some to run: its device
+/// and what it keeps take 25 MB of GPU memory and as much of the
+/// processor's, which files without effects have no use for, nor those
+/// whose effects have all run
+struct Hosted {
+    adapter: Result<wgpu::Adapter, String>,
+    /// Or why it couldn't be set up
+    host: Option<Result<Host, String>>,
+    /// Effects' code by name, for when it's set up again
+    code: HashMap<String, String>,
+}
+
+/// How many have been set up, and let go
+#[cfg(test)]
+pub static HOSTS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+/// How long it's kept with nothing to run, as editing an effect runs it
+/// again and again
+const HOST_KEPT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
+
+impl Hosted {
+    fn get(&mut self) -> Result<&mut Host, String> {
+        let adapter = &self.adapter;
+        let host = self.host.get_or_insert_with(|| {
+            let start = Instant::now();
+            let host = adapter.as_ref().map_err(String::clone).and_then(Host::new);
+            #[cfg(test)]
+            HOSTS[0].fetch_add(host.is_ok() as usize, Ordering::SeqCst);
+            match &host {
+                Ok(_) => trace(|| format!("effects set up {:.0}ms", start.elapsed().as_secs_f64() * 1000.0)),
+                Err(error) => log::warn!("native renderer: effects: {error}"),
+            }
+            host
+        });
+        host.as_mut().map_err(|error| error.clone())
+    }
+
+    /// Lets it go, unless it's one that couldn't be set up, which isn't
+    /// tried again
+    fn rest(&mut self) {
+        if let Some(Ok(host)) = self.host.take_if(|host| host.is_ok()) {
+            let start = Instant::now();
+            drop(host);
+            #[cfg(test)]
+            HOSTS[1].fetch_add(1, Ordering::SeqCst);
+            trace(|| format!("effects let go {:.0}ms", start.elapsed().as_secs_f64() * 1000.0));
+        }
     }
 }
 
@@ -179,7 +217,7 @@ pub fn spawn(jobs: Receiver<Job>, messages: Sender<Msg>, adapter: Result<wgpu::A
 #[cfg(test)]
 pub static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn run(mut host: Host, jobs: Receiver<Job>, messages: Sender<Msg>, fetch: Fetch, kept: Kept) {
+fn run(mut hosted: Hosted, jobs: Receiver<Job>, messages: Sender<Msg>, fetch: Fetch, kept: Kept) {
     // Code that couldn't be had, and when: not asked for again for a while,
     // as a tab that didn't answer may have crashed and loaded again since
     let mut missing: HashMap<String, (String, Instant)> = HashMap::new();
@@ -193,9 +231,17 @@ fn run(mut host: Host, jobs: Receiver<Job>, messages: Sender<Msg>, fetch: Fetch,
                 if compress_one(&kept, false) {
                     continue;
                 }
-                match jobs.recv() {
+                let next = match &hosted.host {
+                    Some(Ok(_)) => jobs.recv_timeout(HOST_KEPT),
+                    _ => jobs.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                };
+                match next {
                     Ok(job) => job,
-                    Err(_) => break,
+                    Err(RecvTimeoutError::Timeout) => {
+                        hosted.rest();
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
                 }
             }
         };
@@ -224,7 +270,7 @@ fn run(mut host: Host, jobs: Receiver<Job>, messages: Sender<Msg>, fetch: Fetch,
             }
             let ran = matches!(job, Job::Run(_));
             let done = match job {
-                Job::Run(run) => one(&mut host, &fetch, &mut missing, &kept, run),
+                Job::Run(run) => one(&mut hosted, &fetch, &mut missing, &kept, run),
                 Job::Resize { key, width } => resize(&kept, &key, width),
             };
             match done {
@@ -244,19 +290,26 @@ fn run(mut host: Host, jobs: Receiver<Job>, messages: Sender<Msg>, fetch: Fetch,
     }
 }
 
-fn one(host: &mut Host, fetch: &Fetch, missing: &mut HashMap<String, (String, Instant)>, kept: &Kept, job: Run) -> Result<Img, String> {
+fn one(hosted: &mut Hosted, fetch: &Fetch, missing: &mut HashMap<String, (String, Instant)>, kept: &Kept, job: Run) -> Result<Img, String> {
+    hosted.get()?;
+    let Hosted { host: Some(Ok(host)), code, .. } = hosted else { return Err("not set up".into()) };
     for (id, _) in &job.chain {
         if host.has(id) {
+            continue;
+        }
+        if let Some(code) = code.get(id) {
+            host.load(id, code)?;
             continue;
         }
         if let Some((error, _)) = missing.get(id).filter(|(_, at)| at.elapsed() < std::time::Duration::from_secs(10)) {
             return Err(error.clone());
         }
         let start = Instant::now();
-        let code = fetch(id).inspect_err(|error| {
+        let fetched = fetch(id).inspect_err(|error| {
             missing.insert(id.clone(), (error.clone(), Instant::now()));
         })?;
-        host.load(id, &code)?;
+        host.load(id, &fetched)?;
+        code.insert(id.clone(), fetched);
         trace(|| format!("effect {id} loaded {:.0}ms", start.elapsed().as_secs_f64() * 1000.0));
     }
     let chain: Vec<(String, String)> = job.chain.iter().map(|(id, params)| (id.clone(), params.to_string())).collect();

@@ -227,7 +227,8 @@ impl Painter {
         if self.rests.is_empty() {
             return;
         }
-        let owed = self.asked.keys().find(|key| key.starts_with(EFFECT) && !self.images.get(*key).is_some_and(|img| !img.stale) && !self.failed.contains_key(*key)).cloned();
+        let there = |key: &str, width: f64| self.images.get(key).is_some_and(|img| !img.stale) && !self.is_lessened(key, width);
+        let owed = self.asked.iter().find(|(key, &width)| key.starts_with(EFFECT) && !there(key, width) && !self.failed.contains_key(*key)).map(|(key, _)| key.clone());
         let busy = [
             ("something to draw", self.dirty || self.whole_busy()),
             ("effects due", !self.effects_due.is_empty()),

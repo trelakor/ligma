@@ -71,6 +71,7 @@ static PIPELINE: AtomicUsize = AtomicUsize::new(0);
 static COMPUTE: AtomicUsize = AtomicUsize::new(0);
 static ALLOCATOR: AtomicUsize = AtomicUsize::new(0);
 static LIST: AtomicUsize = AtomicUsize::new(0);
+static DESCRIPTORS: AtomicUsize = AtomicUsize::new(0);
 /// Pipelines made, and the ns that took
 pub static PIPELINES: AtomicUsize = AtomicUsize::new(0);
 pub static PIPELINES_NS: AtomicUsize = AtomicUsize::new(0);
@@ -118,6 +119,18 @@ unsafe extern "system" fn list(this: *mut c_void, mask: u32, kind: i32, allocato
     result
 }
 
+// What shaders bind comes through these, in the driver's GPU memory where
+// shaders see them
+unsafe extern "system" fn descriptors(this: *mut c_void, desc: *const D3D12_DESCRIPTOR_HEAP_DESC, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    let real: unsafe extern "system" fn(*mut c_void, *const D3D12_DESCRIPTOR_HEAP_DESC, *const GUID, *mut *mut c_void) -> HRESULT = std::mem::transmute(DESCRIPTORS.load(Ordering::SeqCst));
+    let result = real(this, desc, riid, out);
+    if result.is_ok() && !out.is_null() {
+        let seen = (*desc).Flags.contains(D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE);
+        record(this, *out, if seen { (*desc).NumDescriptors as u64 * 32 } else { 0 }, if seen { "descriptors shaders see" } else { "descriptors" });
+    }
+    result
+}
+
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| super::dev() && std::env::var("LIGMA_NATIVE_CENSUS").is_ok_and(|value| value == "1"))
@@ -148,6 +161,7 @@ pub fn install(device: &ID3D12Device) {
         COMPUTE.store(patch(vtable, std::mem::offset_of!(ID3D12Device_Vtbl, CreateComputePipelineState), compute as *const () as usize), Ordering::SeqCst);
         ALLOCATOR.store(patch(vtable, std::mem::offset_of!(ID3D12Device_Vtbl, CreateCommandAllocator), allocator as *const () as usize), Ordering::SeqCst);
         LIST.store(patch(vtable, std::mem::offset_of!(ID3D12Device_Vtbl, CreateCommandList), list as *const () as usize), Ordering::SeqCst);
+        DESCRIPTORS.store(patch(vtable, std::mem::offset_of!(ID3D12Device_Vtbl, CreateDescriptorHeap), descriptors as *const () as usize), Ordering::SeqCst);
         if let Ok(device4) = device.cast::<ID3D12Device4>() {
             let vtable = device4.vtable() as *const _ as *const c_void;
             COMMITTED1.store(patch(vtable, std::mem::offset_of!(ID3D12Device4_Vtbl, CreateCommittedResource1), committed1 as *const () as usize), Ordering::SeqCst);

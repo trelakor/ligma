@@ -689,11 +689,11 @@ const IN_VIEW: Duration = Duration::from_secs(2);
 const EFFECT_PATIENCE: Duration = Duration::from_secs(5);
 
 /// Whether effects' inputs not run yet take as much as they may with one of
-/// `bytes` more, and if so has effect `key` run once they take less, see
-/// `Painter::effects_later`
-fn inputs_full(inputs: &std::sync::atomic::AtomicUsize, bytes: usize, later: &mut Vec<(String, f64)>, key: &str, width: f64) -> bool {
+/// `bytes` more, or this pass has `spent` as long as it may drawing them, and
+/// if so has effect `key` run later, see `Painter::effects_later`
+fn inputs_full(inputs: &std::sync::atomic::AtomicUsize, bytes: usize, spent: Duration, later: &mut Vec<(String, f64)>, key: &str, width: f64) -> bool {
     let taken = inputs.load(std::sync::atomic::Ordering::Relaxed);
-    if taken == 0 || taken + bytes <= EFFECT_INPUTS {
+    if spent < INPUTS_A_PASS && (taken == 0 || taken + bytes <= EFFECT_INPUTS) {
         return false;
     }
     later.retain(|(waiting, _)| waiting != key);
@@ -707,6 +707,11 @@ fn inputs_full(inputs: &std::sync::atomic::AtomicUsize, bytes: usize, later: &mu
 /// as it opened came to hundreds of megabytes. A few are enough for that
 /// thread to never wait for one
 const EFFECT_INPUTS: usize = 24 << 20;
+
+/// Time a pass spends at most drawing effects' inputs, past the last begun:
+/// a few milliseconds each with much in them, 42 of a file's in one pass held
+/// frames up 160 ms
+const INPUTS_A_PASS: Duration = Duration::from_millis(5);
 
 /// How long an edit waits for custom effects it needs run before it's shown
 /// without them (see `effects_due`)
@@ -2028,8 +2033,10 @@ pub struct Painter {
     reading: Arc<std::sync::atomic::AtomicUsize>,
     /// Bytes of those, and of those read that haven't run yet
     inputs: Arc<std::sync::atomic::AtomicUsize>,
-    /// Effects asked for while `EFFECT_INPUTS` of them were yet to run, run
-    /// as those have
+    /// How long this pass has drawn effects' inputs
+    inputs_took: Duration,
+    /// Effects asked for while `EFFECT_INPUTS` of them were yet to run, or
+    /// past `INPUTS_A_PASS`, run as those have
     effects_later: Vec<(String, f64)>,
     /// Where each effect asked for keeps what it drew once its node is
     /// sent again as another (see `stand_in`)
@@ -2258,6 +2265,7 @@ impl Painter {
             effects_again: HashMap::new(),
             reading: Arc::default(),
             inputs: Arc::default(),
+            inputs_took: Duration::ZERO,
             effects_later: Vec::new(),
             effects_new: Vec::new(),
             effects_due: Vec::new(),
@@ -2338,9 +2346,10 @@ impl Painter {
             if reading {
                 self.gpu.context.check_async_work_completion();
             }
+            self.inputs_took = Duration::ZERO;
             if !self.effects_later.is_empty() && self.inputs.load(std::sync::atomic::Ordering::Relaxed) <= EFFECT_INPUTS / 2 {
                 for (key, width) in std::mem::take(&mut self.effects_later) {
-                    self.effect(&key, width);
+                    self.request(&key, width, None);
                 }
             }
             let waiting = Instant::now();
@@ -2348,7 +2357,8 @@ impl Painter {
             let wait = if self.dirty || !self.images_later.is_empty() || !held.is_empty() { Duration::ZERO } else { next.unwrap_or(Duration::from_millis(100)).min(Duration::from_millis(100)) };
             // Effects' inputs read back are handed on soon after the GPU's
             // done with them, not once there's something else to do
-            let wait = if reading { wait.min(Duration::from_millis(1)) } else { wait };
+            let later = !self.effects_later.is_empty() && self.inputs.load(std::sync::atomic::Ordering::Relaxed) <= EFFECT_INPUTS / 2;
+            let wait = if reading || later { wait.min(Duration::from_millis(1)) } else { wait };
             let first = if wait.is_zero() {
                 match messages.try_recv() {
                     Ok(message) => Some(message),
@@ -7357,7 +7367,17 @@ impl Painter {
         }
         self.make_smaller(halve);
         if budget == 0 {
+            // What custom effects drew is had back as big as the view shows
+            // it, as it's kept here. Tiles from before it was made smaller
+            // still show it sharp, but would be blurred once drawn again,
+            // for as long as setting up to run effects takes
+            let back: Vec<(String, f64)> = need_now
+                .iter()
+                .filter(|(key, &width)| key.starts_with(EFFECT) && in_view_now.contains(key.as_str()) && self.is_lessened(key, width) && self.kept.lock().unwrap().has(key))
+                .map(|(key, &width)| (key.clone(), width))
+                .collect();
             self.make_smaller_at_rest(need_now);
+            self.ask(&back, None);
         }
         let images = &self.images;
         self.wanted.retain(|key, _| images.contains_key(key));
@@ -8736,7 +8756,9 @@ impl Painter {
     /// node's effects for it
     fn request(&mut self, key: &str, width: f64, at: Option<Rect>) {
         if key.starts_with(EFFECT) {
+            let began = Instant::now();
             self.effect(key, width);
+            self.inputs_took += began.elapsed();
         } else {
             self.requests.send(Request { key: key.to_string(), width, at });
         }
@@ -8789,7 +8811,7 @@ impl Painter {
         // A pixel a unit, unless that's more than a GPU texture takes
         let scale = (RENDER_LIMIT as f32 / w.max(h)).min(1.0);
         let (pw, ph) = ((w * scale).ceil().max(1.0) as i32, (h * scale).ceil().max(1.0) as i32);
-        if inputs_full(&self.inputs, (pw * ph * 4) as usize, &mut self.effects_later, key, width) {
+        if inputs_full(&self.inputs, (pw * ph * 4) as usize, self.inputs_took, &mut self.effects_later, key, width) {
             return;
         }
         // Its own memory, given back as soon as it's read
@@ -8883,7 +8905,7 @@ impl Painter {
         let area = effect.area;
         let scale = (RENDER_LIMIT as f32 / area.width().max(area.height())).min(1.0);
         let (pw, ph) = ((area.width() * scale).ceil().max(1.0) as i32, (area.height() * scale).ceil().max(1.0) as i32);
-        if effect.child.is_some() && inputs_full(&self.inputs, (pw * ph * 4) as usize, &mut self.effects_later, key, width) {
+        if effect.child.is_some() && inputs_full(&self.inputs, (pw * ph * 4) as usize, self.inputs_took, &mut self.effects_later, key, width) {
             return;
         }
         // A shader fill runs on nothing
