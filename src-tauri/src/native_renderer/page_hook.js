@@ -400,10 +400,15 @@
   };
 
   // As a file opens, Figma sends the rest of its scene in batches about a
-  // second apart. At times the batches stop with nodes in view never sent,
+  // second apart. At times the batches stopped with nodes in view never sent,
   // as on 2026-11-16 with 2,749 of them, images and all, till their bounds
   // were asked for 60 s later. So once the batches stop, the bounds of what's
-  // in and near the view are asked for, a few milliseconds at a time
+  // big enough in view to be missed are asked for, which takes in all that's
+  // in each. Asked of every node, as they once were, Figma sent a few more nodes
+  // each time, in 220 frames where the batches take 12, which kept it and
+  // Ligma busy for minutes on a file of 100,000
+  const ASKED = 200;
+  const ASKED_SIZE = 48;
   const SETTLED = 2000;
   const OPENING = 60000;
   let opened = -Infinity;
@@ -422,32 +427,37 @@
     const figma = window.figma;
     const view = figma?.viewport?.bounds;
     if (!view || !figma.currentPage) return;
-    const pad = Math.max(view.width, view.height) / 2;
-    const area = { x: view.x - pad, y: view.y - pad, right: view.x + view.width + pad, bottom: view.y + view.height + pad };
-    const near = (box) => box && box.x < area.right && box.x + box.width > area.x && box.y < area.bottom && box.y + box.height > area.y;
+    const least = ASKED_SIZE / figma.viewport.zoom;
+    const seen = (box) =>
+      box && box.width >= least && box.height >= least && box.x < view.x + view.width && box.x + box.width > view.x && box.y < view.y + view.height && box.y + box.height > view.y;
     const started = performance.now();
     let nodes = 0;
-    const left = [...figma.currentPage.children];
     // In the page's idle time, as slices between its frames held up the
     // frames of a pan as the file opened. Waited for no more than a second,
     // and then a slice short enough not to
     const idle = () => new Promise((resolve) => (window.requestIdleCallback ? requestIdleCallback(resolve, { timeout: 1000 }) : setTimeout(resolve, 50)));
     let deadline = await idle();
-    if (mine !== walk) return;
     let slice = performance.now();
-    while (left.length) {
-      const room = deadline?.didTimeout === false ? deadline.timeRemaining() > 1 : performance.now() - slice < 2;
-      if (!room) {
-        deadline = await idle();
+    // Those furthest out first
+    let level = [...figma.currentPage.children];
+    while (level.length && nodes < ASKED) {
+      const under = [];
+      for (const node of level) {
+        if (nodes >= ASKED) break;
+        const room = deadline?.didTimeout === false ? deadline.timeRemaining() > 1 : performance.now() - slice < 2;
+        if (!room) {
+          deadline = await idle();
+          slice = performance.now();
+        }
         if (mine !== walk) return;
-        slice = performance.now();
+        try {
+          if (!node.visible || !seen(node.absoluteBoundingBox)) continue;
+          nodes++;
+          void node.absoluteRenderBounds;
+          if ("children" in node) under.push(...node.children);
+        } catch {}
       }
-      const node = left.pop();
-      nodes++;
-      try {
-        const rendered = node.absoluteRenderBounds;
-        if ((near(rendered) || near(node.absoluteBoundingBox)) && "children" in node) left.push(...node.children);
-      } catch {}
+      level = under;
     }
     hook.boundsAsked = { nodes, ms: Math.round(performance.now() - started) };
   }
