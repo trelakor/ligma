@@ -339,7 +339,7 @@ pub(super) struct Info {
     /// Has something only drawn close to Figma's look
     approximate: Option<&'static str>,
     /// Has an image or video fill, or may
-    images: bool,
+    pub images: bool,
     /// Has a plane drawn with a perspective
     perspective: bool,
     /// A plane under it drawn with a perspective blends with what's drawn
@@ -3032,44 +3032,50 @@ impl<'a> Drawer<'a> {
 
     /// A pattern fill: its source drawn into a tile, which repeats
     fn pattern(&mut self, paint: &rt::Paint, w: f32, h: f32) -> Option<skia_safe::Shader> {
+        let laid = Pattern::laid(paint)?;
+        let ctm = self.ctm();
+        let px = self.px * ctm.scale_x().hypot(ctm.skew_y()) * laid.factor;
+        let texels = self.aa && self.lens.is_none();
+        let (picture, image) = self.pattern_tile(&laid, px, texels)?;
+        let (local, tile) = (laid.local(paint, w, h), laid.tile);
+        if let Some(image) = image {
+            let mut texel = local;
+            texel.pre_scale((tile.width() / image.width() as f32, tile.height() / image.height() as f32), None);
+            if let Some(shader) = draw::pattern_shader(self.kit, &image, &texel, &ctm, self.px) {
+                return Some(shader);
+            }
+        }
+        Some(picture.to_shader((TileMode::Repeat, TileMode::Repeat), FilterMode::Linear, &local, &tile))
+    }
+
+    /// Pattern `laid`'s tile, for where it's drawn at `px` pixels a unit of
+    /// its source: as a picture, and with `texels` as an image, unless it
+    /// has images in it or that's too big
+    pub(super) fn pattern_tile(&mut self, laid: &Pattern, px: f32, texels: bool) -> Option<(Picture, Option<skia_safe::Image>)> {
         if self.patterns >= 3 {
             return None;
         }
-        let source = paint.pattern_source_node_id?;
-        let frame = paint.pattern_source_absolute_bounds?.to_skia();
-        let (sw, sh) = (frame.width().max(1e-3), frame.height().max(1e-3));
-        let factor = paint.pattern_scale.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(1.0);
-        let spacing = paint.pattern_spacing.unwrap_or([0.0, 0.0]);
-        let (cw, ch) = (sw * (1.0 + spacing[0]).max(0.01), sh * (1.0 + spacing[1]).max(0.01));
-        let tile_type = paint.pattern_tile_type.unwrap_or(rt::PatternTileType::Rectangular);
-        let (tile, placements): (Rect, Vec<(f32, f32)>) = match tile_type {
-            rt::PatternTileType::HorizontalHexagonal => (Rect::from_wh(cw, ch * 2.0), vec![(0.0, 0.0), (cw / 2.0, ch), (-cw / 2.0, ch)]),
-            rt::PatternTileType::VerticalHexagonal => (Rect::from_wh(cw * 2.0, ch), vec![(0.0, 0.0), (cw, ch / 2.0), (cw, -ch / 2.0)]),
-            _ => (Rect::from_wh(cw, ch), vec![(0.0, 0.0)]),
-        };
-        let ctm = self.ctm();
-        let px = self.px * ctm.scale_x().hypot(ctm.skew_y()) * factor;
+        let &Pattern { source, frame, tile, .. } = laid;
         // Exact tiles draw a tile into an image at 2 to 4 texels a pixel,
         // which each pixel averages the texels under, so its edges are as
         // sharp as Figma's wherever a tile falls on the pixels. Skia draws a
         // tile at a pixel a pixel, smoothed out where its size isn't whole
-        let texels = self.aa && self.lens.is_none();
         let level = match texels {
-            true => (px.log2() + 1.0).ceil().clamp(-12.0, 8.0) as i32,
+            true => Pattern::level(px),
             false => px.log2().round().clamp(-12.0, 8.0) as i32,
         };
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (format!("{tile_type:?}"), spacing[0].to_bits(), spacing[1].to_bits(), frame.left.to_bits(), frame.top.to_bits(), texels).hash(&mut hasher);
+        (format!("{:?}", laid.kind), laid.spacing[0].to_bits(), laid.spacing[1].to_bits(), frame.left.to_bits(), frame.top.to_bits(), texels).hash(&mut hasher);
         let key = (source, hasher.finish(), level);
         let cached = self.tree.patterns.lock().unwrap().get(&key).cloned();
-        let (picture, image) = match cached {
+        match cached {
             Some((picture, missing, image)) => {
                 for hash in missing {
                     if !self.missing_images.iter().any(|(m, _)| *m == hash) {
                         self.missing_images.push((hash, 0.0));
                     }
                 }
-                (picture, image)
+                Some((picture, image))
             }
             None => {
                 let mut recorder = PictureRecorder::new();
@@ -3077,7 +3083,7 @@ impl<'a> Drawer<'a> {
                 let mut inner = Drawer::new(self.tree, self.images, self.kit, canvas, 2f32.powi(level));
                 inner.patterns = self.patterns + 1;
                 inner.aa = self.aa;
-                for (x, y) in placements {
+                for &(x, y) in &laid.placements {
                     canvas.save();
                     canvas.translate((x - frame.left, y - frame.top));
                     inner.draw(source);
@@ -3094,32 +3100,18 @@ impl<'a> Drawer<'a> {
                 let picture = recorder.finish_recording_as_picture(Some(&tile))?;
                 let image = if texels && !imaged { draw::tile_image(&picture, tile, 2f32.powi(level)) } else { None };
                 let mut patterns = self.tree.patterns.lock().unwrap();
-                // Images of it at other zooms but those either side go
-                patterns.retain(|&(s, h, l), (_, _, kept)| kept.is_none() || (s, h) != (key.0, key.1) || (l - level).abs() <= 1);
+                // Images of it at other zooms but those either side go, and
+                // small ones only further off, as a zoom's soon back to them
+                patterns.retain(|&(s, h, l), (_, _, kept)| {
+                    let Some(kept) = kept else { return true };
+                    let reach = if kept.width() * kept.height() <= 64 * 64 { 4 } else { 1 };
+                    (s, h) != (key.0, key.1) || (l - level).abs() <= reach
+                });
                 patterns.insert(key, (picture.clone(), missing, image.clone()));
-                (picture, image)
-            }
-        };
-        let along = |alignment: Option<rt::PatternAlignment>, size: f32, tile: f32| match alignment {
-            Some(rt::PatternAlignment::Center) => (size - tile) / 2.0,
-            Some(rt::PatternAlignment::End) => size - tile,
-            _ => 0.0,
-        };
-        let mut local = Matrix::translate((
-            along(paint.pattern_horizontal_alignment, w, sw * factor),
-            along(paint.pattern_vertical_alignment, h, sh * factor),
-        ));
-        local.pre_scale((factor, factor), None);
-        if let Some(image) = image {
-            let mut texel = local;
-            texel.pre_scale((tile.width() / image.width() as f32, tile.height() / image.height() as f32), None);
-            if let Some(shader) = draw::pattern_shader(self.kit, &image, &texel, &ctm, self.px) {
-                return Some(shader);
+                Some((picture, image))
             }
         }
-        Some(picture.to_shader((TileMode::Repeat, TileMode::Repeat), FilterMode::Linear, &local, &tile))
     }
-
 
     /// `child` blurred by `sigma`, within the box of `node`'s layer where
     /// it's clamped to that, as background blurs are. Figma gives it in the
@@ -3356,6 +3348,54 @@ pub(super) fn progressive_ramp(levels: &[(f32, f32)], level: usize, at: f32) -> 
         ramp.push((after, 0.0));
     }
     ramp
+}
+
+/// A pattern fill's tile, and where in it its source is drawn
+pub(super) struct Pattern {
+    pub source: u32,
+    frame: Rect,
+    kind: rt::PatternTileType,
+    spacing: [f32; 2],
+    pub tile: Rect,
+    placements: Vec<(f32, f32)>,
+    pub factor: f32,
+}
+
+impl Pattern {
+    pub fn laid(paint: &rt::Paint) -> Option<Pattern> {
+        let source = paint.pattern_source_node_id?;
+        let frame = paint.pattern_source_absolute_bounds?.to_skia();
+        let (sw, sh) = (frame.width().max(1e-3), frame.height().max(1e-3));
+        let factor = paint.pattern_scale.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(1.0);
+        let spacing = paint.pattern_spacing.unwrap_or([0.0, 0.0]);
+        let (cw, ch) = (sw * (1.0 + spacing[0]).max(0.01), sh * (1.0 + spacing[1]).max(0.01));
+        let kind = paint.pattern_tile_type.unwrap_or(rt::PatternTileType::Rectangular);
+        let (tile, placements) = match kind {
+            rt::PatternTileType::HorizontalHexagonal => (Rect::from_wh(cw, ch * 2.0), vec![(0.0, 0.0), (cw / 2.0, ch), (-cw / 2.0, ch)]),
+            rt::PatternTileType::VerticalHexagonal => (Rect::from_wh(cw * 2.0, ch), vec![(0.0, 0.0), (cw, ch / 2.0), (cw, -ch / 2.0)]),
+            _ => (Rect::from_wh(cw, ch), vec![(0.0, 0.0)]),
+        };
+        Some(Pattern { source, frame, kind, spacing, tile, placements, factor })
+    }
+
+    /// The power of two of texels a unit its image has where it's drawn at
+    /// `px` pixels a unit
+    pub fn level(px: f32) -> i32 {
+        (px.log2() + 1.0).ceil().clamp(-12.0, 8.0) as i32
+    }
+
+    /// Places the tile, from its corner, over a node `w` by `h`
+    pub fn local(&self, paint: &rt::Paint, w: f32, h: f32) -> Matrix {
+        let along = |alignment: Option<rt::PatternAlignment>, size: f32, tile: f32| match alignment {
+            Some(rt::PatternAlignment::Center) => (size - tile) / 2.0,
+            Some(rt::PatternAlignment::End) => size - tile,
+            _ => 0.0,
+        };
+        let (sw, sh) = (self.frame.width().max(1e-3), self.frame.height().max(1e-3));
+        let mut local = Matrix::translate((along(paint.pattern_horizontal_alignment, w, sw * self.factor), along(paint.pattern_vertical_alignment, h, sh * self.factor)));
+        local.pre_scale((self.factor, self.factor), None);
+        local
+    }
 }
 
 /// A gradient as a shader in the node's own coordinates, as draw.rs's, from

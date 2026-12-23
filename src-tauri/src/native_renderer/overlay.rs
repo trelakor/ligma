@@ -1441,17 +1441,49 @@ fn font_named(family: &str, size: f32, attributes: u32) -> Option<Font> {
 /// small text, so light text on dark comes out bolder and brighter than
 /// Figma's renderer draws it
 fn draw_text(canvas: &Canvas, text: &str, origin: impl Into<Point>, font: &Font, paint: &Paint) {
+    let path = outlines(text, font);
+    canvas.save();
+    canvas.translate(origin.into());
+    canvas.draw_path(&path, paint);
+    canvas.restore();
+}
+
+/// `text`'s outlines from its origin, the same path each time it's drawn, as
+/// Skia keeps the mask it makes of a path only for that same one, and made
+/// every label's again on the CPU each frame of a pan
+fn outlines(text: &str, font: &Font) -> Path {
+    type Key = (String, u32, u32, u32);
+    /// Those drawn, and when each last was, counting the texts drawn
+    static DRAWN: LazyLock<Mutex<(HashMap<Key, (Path, u64)>, u64)>> = LazyLock::new(Default::default);
+    let key = (text.to_string(), font.typeface().unique_id(), font.size().to_bits(), font.skew_x().to_bits());
+    let mut drawn = DRAWN.lock().unwrap();
+    let (paths, now) = &mut *drawn;
+    *now += 1;
+    if let Some((path, used)) = paths.get_mut(&key) {
+        *used = *now;
+        return path.clone();
+    }
     let glyphs = font.str_to_glyphs_vec(text);
     let mut at = vec![Point::default(); glyphs.len()];
-    font.get_pos(&glyphs, &mut at, Some(origin.into()));
-    let mut outlines = PathBuilder::new();
+    font.get_pos(&glyphs, &mut at, None);
+    let mut path = PathBuilder::new();
     for (glyph, at) in glyphs.iter().zip(at) {
         if let Some(outline) = font.get_path(*glyph) {
-            outlines.add_path_with_offset(&outline, at, None);
+            path.add_path_with_offset(&outline, at, None);
         }
     }
-    canvas.draw_path(&outlines.detach(), paint);
+    let path = path.detach();
+    // A zoom draws each at another size every frame
+    if paths.len() >= TEXTS_KEPT {
+        let since = *now - TEXTS_KEPT as u64 / 2;
+        paths.retain(|_, (_, used)| *used > since);
+    }
+    paths.insert(key, (path.clone(), *now));
+    path
 }
+
+/// Texts' outlines kept
+const TEXTS_KEPT: usize = 512;
 
 fn font_of(v: &Value, field: &str) -> Option<Font> {
     let family = v.get(field).map(Value::str).filter(|f| !f.is_empty()).unwrap_or("Inter");

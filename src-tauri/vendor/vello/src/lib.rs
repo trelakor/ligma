@@ -120,7 +120,7 @@ pub mod util;
 #[cfg(feature = "wgpu")]
 mod wgpu_engine;
 #[cfg(feature = "wgpu")]
-pub use wgpu_engine::{RUN_PARTS, Timer};
+pub use wgpu_engine::{MADE, RUN_PARTS, Timer};
 
 pub mod low_level {
     //! Utilities which can be used to create an alternative Vello renderer to [`Renderer`][crate::Renderer].
@@ -648,6 +648,18 @@ impl Renderer {
     /// as the scene was, for when nothing's drawn for long
     pub fn free_spare(&mut self) {
         *render::SPARE.lock().unwrap() = Vec::new();
+    }
+
+    /// Ligma: has the next render go after `encoder`'s work, submitted with
+    /// it. None of it may use what `Queue::write_buffer` writes for that
+    /// render, as those writes go first
+    pub fn lead(&mut self, encoder: wgpu::CommandEncoder) {
+        self.engine.lead = Some(encoder);
+    }
+
+    /// Ligma: what `lead` was given, where no render's taken it
+    pub fn take_lead(&mut self) -> Option<wgpu::CommandEncoder> {
+        self.engine.lead.take()
     }
 
     /// Ligma: how many renders haven't been checked

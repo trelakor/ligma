@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::super::{PRESSED_IN_TEST, TILES_DRAWN};
+use super::super::super::vello::{SHARED_MADE, SKIA_DREW};
 use super::picture::Picture;
 use super::stage::Stage;
 use super::{check, fail, near, open, Allow, Look, Open};
@@ -240,6 +241,61 @@ fn round_and_round() {
         }
     });
     PRESSED_IN_TEST.store(false, Ordering::Relaxed);
+}
+
+/// Zooming in and out over the same again, tiles are drawn a few at once and
+/// into buffers there already, as each render and each buffer made for one
+/// takes the CPU a while however little's drawn
+#[test]
+fn zooms_cheaply() {
+    let test = "moving::zooms_cheaply";
+    let look = Look { size: (1600, 1000), ..super::scenes::first("dense") };
+    open("scenes/dense", true, |open| {
+        let counts = || [TILES_DRAWN[0].load(Ordering::Relaxed), vello::MADE[0].load(Ordering::Relaxed), vello::MADE[1].load(Ordering::Relaxed)];
+        let stage = open.start(look);
+        stage.still();
+        let mut laps = Vec::new();
+        for _ in 0..3 {
+            let before = counts();
+            for step in 0..90 {
+                let out = (step as f64 / 90.0 * std::f64::consts::TAU).cos() * 2.0 - 2.0;
+                stage.look(look.zoomed(look.scale * out.exp2()));
+                std::thread::sleep(Duration::from_millis(12));
+            }
+            let after = counts();
+            laps.push([0, 1, 2].map(|at| after[at] - before[at]));
+        }
+        println!("{test}: tiles, renders and buffers made in each lap: {laps:?}");
+        if laps[0][0] == 0 || laps[1..].iter().any(|[tiles, renders, made]| *renders > *tiles || *made > *renders * 2) {
+            fail(test, &[], &format!("tiles, renders and buffers made in each lap, which after the first should be no more renders than tiles and two buffers each: {laps:?}"));
+        }
+    });
+}
+
+/// Zooming over patterns, Skia draws none of them, each of which took it a
+/// tenth of a millisecond at each zoom, and the textures it shares with Vello
+/// aren't made again for each shape of the tiles drawn at once
+#[test]
+fn zooms_over_patterns_cheaply() {
+    let test = "moving::zooms_over_patterns_cheaply";
+    let look = Look { size: (1600, 1000), ..super::scenes::first("patterns") };
+    open("scenes/patterns", true, |open| {
+        let counts = || [&SKIA_DREW, &SHARED_MADE].map(|count| count.load(Ordering::Relaxed));
+        let before = counts();
+        let stage = open.start(look);
+        stage.still();
+        for step in 0..180 {
+            let out = (step as f64 / 90.0 * std::f64::consts::TAU).cos() * 2.0 - 2.0;
+            stage.look(look.zoomed(look.scale * out.exp2()));
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        let after = counts();
+        let [drew, made] = [0, 1].map(|at| after[at] - before[at]);
+        println!("{test}: Skia drew {drew}, shared textures made {made}");
+        if drew > 0 || made > 8 {
+            fail(test, &[], &format!("Skia drew {drew}, which should be none, and {made} shared textures were made, which should be 8 at most"));
+        }
+    });
 }
 
 /// Three laps of `far` steps there and back

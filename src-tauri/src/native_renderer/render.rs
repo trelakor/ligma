@@ -718,8 +718,17 @@ const EFFECTS_SLOW: Duration = Duration::from_secs(2);
 
 /// Tiles a side Vello draws at most at once
 const VELLO_BLOCK: i32 = 1;
-/// Tiles a row Vello draws at most at once, while they draw few units
-const BATCH_TILES: usize = 4;
+/// Tiles across and down Vello draws at most at once, while they draw few
+/// units. What it draws them into is no bigger than the view's
+const BATCH_WIDE: usize = 4;
+const BATCH_TALL: usize = 2;
+/// Tiles as far as those can reach around the first
+const BATCH_CELLS: usize = (2 * BATCH_WIDE - 1) * (2 * BATCH_TALL - 1);
+/// Blocks of tiles drawn at once, the most first. No more than four, as what's
+/// under glass and blurs is held as big as the block
+const BATCHES: [(i32, i32); 5] = [(4, 1), (2, 2), (3, 1), (2, 1), (1, 2)];
+/// Pixels of images Vello's atlas has room for at its smallest
+const BATCH_IMAGES: u64 = 700_000;
 /// Units the tiles Vello draws at once draw at most, past the first's
 const BATCH_UNITS: usize = 400;
 /// Tiles kept drawn by Vello, 1 MB each, past those the view needs
@@ -2558,13 +2567,11 @@ impl Painter {
     /// composes them
     fn shown_tiles(&self) -> IdSet<TileKey> {
         let Some(view) = self.view.as_ref() else { return Default::default() };
-        // By texture and place, as `layers` leaves some tiles out and those
-        // with nothing in them share one
-        let keys: IdMap<(usize, i32, i32, u32), TileKey> = self.tiles.iter().map(|(key, tile)| ((Arc::as_ptr(&tile.tex) as usize, key.x * TILE, key.y * TILE, key.px), *key)).collect();
-        let layers = self.layers(true);
+        let mut keys = Vec::with_capacity(self.tiles.len());
+        let layers = self.layers_of(true, |key| keys.push(*key));
         let (pieces, _) = cover(&layers, self.content(), view, self.gpu.size);
-        let of = |layer: &Layer| (Arc::as_ptr(&layer.tex) as usize, layer.x, layer.y, layer.px.to_bits());
-        pieces.iter().filter_map(|piece| keys.get(&of(&layers[piece.layer])).copied()).collect()
+        // Any past the tiles are whole views
+        pieces.iter().filter_map(|piece| keys.get(piece.layer).copied()).collect()
     }
 
     /// The view's area in units and its zoom
@@ -3505,10 +3512,12 @@ impl Painter {
         let spare: Vec<TileKey> = ahead.iter().chain(resting).copied().collect();
         // The biggest screens take most of `VELLO_TILES` for the view alone
         self.most_tiles = VELLO_TILES.max(keep.iter().filter(|key| !self.is_blank(key)).count() + PANNED_TILES);
+        missing.retain(|key| !self.put_blank(*key));
         // Tiles frames show stay till what's drawn for the view covers them,
         // so what's ahead waits while there's no room, rather than drawn to
-        // go again. What's only left from where the view was makes room
-        let full = self.drawn_count() >= self.most_tiles && {
+        // go again. What's only left from where the view was makes room. Not
+        // asked where the view's own are missing, which are drawn first
+        let full = missing.is_empty() && self.drawn_count() >= self.most_tiles && {
             let shown = self.shown_tiles();
             self.tiles.keys().filter(|key| !self.is_blank(key)).filter(|key| Some(key.px) == furthest || keep.contains(key) || spare.contains(key) || shown.contains(key)).count() >= self.most_tiles
         };
@@ -3544,8 +3553,10 @@ impl Painter {
             true => [(missing, false, false), (ahead_missing, false, true), (far_missing, false, true), (Vec::new(), false, true), (Vec::new(), false, true)],
             false => [(missing, true, false), (ahead_missing, true, true), (far_missing, !moving, true), (between_missing, true, true), (far_rough, true, true)],
         };
-        for (mut keys, exact, later) in todo {
-            keys.retain(|key| !self.put_blank(*key));
+        for (index, (mut keys, exact, later)) in todo.into_iter().enumerate() {
+            if index > 0 {
+                keys.retain(|key| !self.put_blank(*key));
+            }
             if keys.is_empty() {
                 continue;
             }
@@ -3864,94 +3875,129 @@ impl Painter {
         self.vello_cant.insert(key);
     }
 
-    /// `first`, and the tiles of `keys` beside it in its row while together
-    /// they draw few units, as each render takes a millisecond or two however
-    /// little it draws, and a zoom's tiles mostly draw little. A unit over
-    /// several is drawn once for them all. Not those drawing images the
-    /// others don't, as Vello's atlas would grow to hold all of them at once
+    /// `first`, and the tiles of `keys` around it, all of a block, while
+    /// together they draw few units, as each render takes a millisecond or
+    /// two however little it draws, and a zoom's tiles mostly draw little. A
+    /// unit over several is drawn once for them all. Not where their images
+    /// need Vello's atlas bigger than any of them would alone, as it'd grow
+    /// to hold all of them at once
     fn batch(&self, first: TileKey, keys: &[TileKey]) -> Vec<TileKey> {
         let px = first.px();
-        let (top, bottom) = ((first.y * TILE) as f32 / px, ((first.y + 1) * TILE) as f32 / px);
-        let mut held = [0usize; 2 * BATCH_TILES - 1];
-        let reach = BATCH_TILES as i32 - 1;
+        let (over_x, over_y) = (BATCH_WIDE as i32 - 1, BATCH_TALL as i32 - 1);
+        let side = 2 * BATCH_WIDE - 1;
+        let cell = |x: i32, y: i32| (y + over_y) as usize * side + (x + over_x) as usize;
+        let mut held = [0usize; BATCH_CELLS];
+        let mut wanted = [false; BATCH_CELLS];
+        for key in keys {
+            let (x, y) = (key.x - first.x, key.y - first.y);
+            if key.px == first.px && x.abs() <= over_x && y.abs() <= over_y {
+                wanted[cell(x, y)] = true;
+            }
+        }
+        wanted[cell(0, 0)] = true;
+        if wanted.iter().filter(|&&wanted| wanted).count() == 1 {
+            return vec![first];
+        }
         let column = |at: f32| (at * px / TILE as f32).floor() as i32 - first.x;
-        let mut in_row = Vec::new();
+        let row = |at: f32| (at * px / TILE as f32).floor() as i32 - first.y;
+        let mut around = Vec::new();
         for unit in &self.units {
             let b = &unit.bounds;
-            if b.bottom <= top || b.top >= bottom || b.width().max(b.height()) * px < 0.5 {
+            if b.width().max(b.height()) * px < 0.5 {
                 continue;
             }
-            let (from, to) = (column(b.left).max(-reach), column(b.right).min(reach));
-            if from > to {
+            let (left, right) = (column(b.left).max(-over_x), column(b.right).min(over_x));
+            let (top, bottom) = (row(b.top).max(-over_y), row(b.bottom).min(over_y));
+            if left > right || top > bottom {
                 continue;
             }
-            for x in from..=to {
-                held[(x + reach) as usize] += 1;
+            for y in top..=bottom {
+                for x in left..=right {
+                    held[cell(x, y)] += 1;
+                }
             }
-            in_row.push((from, to, unit));
+            around.push((left, top, right, bottom, unit));
         }
         // Too many alone, which dense tiles mostly are, it's drawn alone
         // without looking up what draws images
-        if held[reach as usize] > BATCH_UNITS {
+        if held[cell(0, 0)] > BATCH_UNITS {
             return vec![first];
         }
-        // The images each tile draws, where units drew them last, or the
-        // unit for those not drawn yet the tree says draw images
-        let mut images: [Vec<u64>; 2 * BATCH_TILES - 1] = Default::default();
+        for (cell, wanted) in wanted.iter_mut().enumerate() {
+            *wanted &= held[cell] <= BATCH_UNITS;
+        }
+        // The images each tile draws and the room they take, where units
+        // drew them last, or the unit for those not drawn yet the tree says
+        // draw images, which could be of any size
+        let mut images: [Vec<(u64, u64)>; BATCH_CELLS] = std::array::from_fn(|_| Vec::new());
         let hash = |what: &dyn Fn(&mut std::collections::hash_map::DefaultHasher)| {
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             what(&mut hasher);
             hasher.finish()
         };
-        for &(from, to, unit) in &in_row {
-            if (from..=to).all(|x| held[(x + reach) as usize] > BATCH_UNITS) {
+        for &(left, top, right, bottom, unit) in &around {
+            if (top..=bottom).all(|y| (left..=right).all(|x| !wanted[cell(x, y)])) {
                 continue;
             }
             match self.vello_uses.get(&(unit.slot, unit.section)) {
-                Some((_, uses)) => {
-                    for (key, _, at) in uses {
-                        if at.bottom <= top || at.top >= bottom {
+                Some((drawn_px, uses)) => {
+                    for (key, width, at) in uses {
+                        let (from, to) = (column(at.left).max(left), column(at.right).min(right));
+                        let (from_y, to_y) = (row(at.top).max(top), row(at.bottom).min(bottom));
+                        if from > to || from_y > to_y {
                             continue;
                         }
-                        let id = hash(&|hasher| key.hash(hasher));
-                        for x in column(at.left).max(from)..=column(at.right).min(to) {
-                            images[(x + reach) as usize].push(id);
+                        let image = (hash(&|hasher| key.hash(hasher)), self.atlas_room(key, width * (px / drawn_px.max(1e-6)) as f64));
+                        for y in from_y..=to_y {
+                            for x in from..=to {
+                                images[cell(x, y)].push(image);
+                            }
                         }
                     }
                 }
                 None if unit.custom || unit.place.as_ref().is_none_or(|place| self.tree.as_ref().is_none_or(|tree| tree.draws_images(place.id))) => {
-                    let id = hash(&|hasher| (unit.slot, unit.section).hash(hasher));
-                    for x in from..=to {
-                        images[(x + reach) as usize].push(id);
+                    let image = (hash(&|hasher| (unit.slot, unit.section).hash(hasher)), BATCH_IMAGES);
+                    for y in top..=bottom {
+                        for x in left..=right {
+                            images[cell(x, y)].push(image);
+                        }
                     }
                 }
                 None => {}
             }
         }
-        let (mut left, mut right) = (0, 0);
-        let mut total = held[reach as usize];
-        let mut drawing = images[reach as usize].clone();
-        // Units over `x` not over the tiles already taken
-        let more = |x: i32, left: i32, right: i32| in_row.iter().filter(|(from, to, _)| (*from..=*to).contains(&x) && (*to < left || *from > right)).count();
-        while right - left + 1 < BATCH_TILES as i32 {
-            let next = [right + 1, left - 1].into_iter().find(|&x| {
-                let at = (x + reach) as usize;
-                x.abs() <= reach
-                    && keys.contains(&TileKey { x: first.x + x, ..first })
-                    && held[at] <= BATCH_UNITS
-                    && (drawing.is_empty() || images[at].iter().all(|id| drawing.contains(id)))
-                    && total + more(x, left, right) <= BATCH_UNITS
-            });
-            let Some(x) = next else { break };
-            total += more(x, left, right);
-            drawing.extend_from_slice(&images[(x + reach) as usize]);
-            if x > right {
-                right = x;
-            } else {
-                left = x;
+        let room = |cells: &mut dyn Iterator<Item = (i32, i32)>| {
+            let mut counted = IdSet::<u64>::default();
+            cells.flat_map(|(x, y)| &images[cell(x, y)]).filter(|(id, _)| counted.insert(*id)).map(|(_, room)| room).sum::<u64>()
+        };
+        for (w, h) in BATCHES {
+            for y in 1 - h..=0 {
+                for x in 1 - w..=0 {
+                    let cells = || (y..y + h).flat_map(move |y| (x..x + w).map(move |x| (x, y)));
+                    if !cells().all(|(x, y)| wanted[cell(x, y)]) {
+                        continue;
+                    }
+                    let units = around.iter().filter(|(left, top, right, bottom, _)| *left < x + w && *right >= x && *top < y + h && *bottom >= y).count();
+                    if units > BATCH_UNITS {
+                        continue;
+                    }
+                    let most = cells().map(|at| room(&mut std::iter::once(at))).max().unwrap_or(0);
+                    if room(&mut cells()) <= most.max(BATCH_IMAGES) {
+                        return cells().map(|(x, y)| TileKey { x: first.x + x, y: first.y + y, ..first }).collect();
+                    }
+                }
             }
         }
-        (left..=right).map(|x| TileKey { x: first.x + x, ..first }).collect()
+        vec![first]
+    }
+
+    /// Pixels image `key` takes in Vello's atlas drawn `width` wide
+    fn atlas_room(&self, key: &str, width: f64) -> u64 {
+        let width = width.max(1.0);
+        let Some(img) = self.images.get(key) else { return (width * width * 4.0) as u64 };
+        let (full_width, full_height) = (img.image.width() as u64, img.image.height() as u64);
+        let level = (full_width as f64 / width).max(1.0).log2().floor() as u32;
+        ((full_width >> level).max(1) + 2) * ((full_height >> level).max(1) + 2)
     }
 
     /// Tiles past `most_tiles` go, those longest unused first and those of
@@ -4532,7 +4578,7 @@ impl Painter {
         pictures.sort_unstable();
         pictures.dedup();
         // Past what Vello's atlas holds, it'd draw from where other images are
-        let area = vello.atlas_area(&pictures, used_pages) + under_area;
+        let area = vello.atlas_area(&pictures, used_pages) + under_area + plan.patterns_area;
         self.atlas_used = area;
         if area > ATLAS_MOST {
             self.vello = Some(vello);
@@ -5839,9 +5885,13 @@ impl Painter {
         self.whole.as_ref().is_some_and(|whole| whole.at == at && !whole.stale && whole.patch.is_empty() && !whole.rough)
     }
 
-    /// What's drawn and up to date: tiles, and the whole view
     /// What's drawn, with tiles being drawn again as they were if `stale`
     fn layers(&self, stale: bool) -> Vec<Layer> {
+        self.layers_of(stale, |_| {})
+    }
+
+    /// `layers`, tiles first, telling `tile` which each of those is
+    fn layers_of(&self, stale: bool, mut tile_of: impl FnMut(&TileKey)) -> Vec<Layer> {
         // A tile out of date since before the whole view was drawn is older
         // than it wherever they meet. Preferred anywhere it would show the
         // view as it was seconds ago, so it's under all else, there only for
@@ -5863,6 +5913,7 @@ impl Painter {
             })
         };
         let tiles = self.tiles.iter().filter(|(key, tile)| !under(key, tile) && (!tile.stale || stale)).map(|(key, tile)| {
+            tile_of(key);
             let mut layer = Layer {
                 tex: tile.tex.clone(),
                 x: key.x * TILE,
@@ -5900,7 +5951,11 @@ impl Painter {
             }
             Some(layer)
         });
-        tiles.chain(whole).chain(self.last_whole.clone()).collect()
+        let mut layers = Vec::with_capacity(self.tiles.len() + 2);
+        layers.extend(tiles);
+        layers.extend(whole);
+        layers.extend(self.last_whole.clone());
+        layers
     }
 
     /// Hands the present thread a snapshot of what's drawn and up to date,

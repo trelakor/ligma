@@ -51,12 +51,18 @@ pub(crate) struct WgpuEngine {
     /// Ligma: the last recording's submission
     pub(crate) submitted: Option<wgpu::SubmissionIndex>,
     bind_groups: BindGroups,
+    /// Ligma: the numbers of the rows `Command::WriteRows` last wrote into
+    /// an image
+    rows: Option<(ResourceId, std::sync::Arc<Vec<u64>>)>,
+    /// Ligma: work not submitted yet that the next recording's goes after,
+    /// in the same submission
+    pub(crate) lead: Option<CommandEncoder>,
 }
 
 /// Ligma: bind groups kept by shader and the buffers they bind, made once
 /// rather than for each dispatch as the pool hands a render the same buffers
 /// each time. None binding an image is kept, and none past a buffer of its
-/// being destroyed or `POOL_KEPT` recordings unused, so none holds a buffer
+/// being destroyed or `SMALL_KEPT` recordings unused, so none holds a buffer
 /// that'd otherwise be gone for long
 #[derive(Default)]
 struct BindGroups {
@@ -74,6 +80,8 @@ impl BindGroups {
 
 /// Dev tools: time `run_recording` took by part, in ns
 pub static RUN_PARTS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+/// Ligma: for tests, recordings run and buffers made for them
+pub static MADE: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
 struct Part<'a>(usize, &'a mut std::time::Instant);
 impl Drop for Part<'_> {
     fn drop(&mut self) {
@@ -321,8 +329,68 @@ struct ResourcePool {
     recordings: u64,
 }
 
+/// Ligma: the buffers masks are looked up in, for 16, 8 and 4 samples, each
+/// always the same, so one kept isn't written again
+pub(crate) const MASK_LUTS: [&str; 3] = ["vello.mask_lut", "vello.mask_lut_8", "vello.mask_lut_4"];
+
 /// Ligma: recordings a free buffer's kept for without being used
 const POOL_KEPT: u64 = 6;
+
+/// Ligma: up to this big, a storage buffer's as big as the next power of two,
+/// from the least, and kept however little's asked for. Making one takes
+/// longer than all a small one's memory is worth, and the bind groups it was
+/// in with it, and most of a render's were made again for each tile, a few KB
+/// bigger than the last
+const SMALL_BUFFER: u64 = 256 << 10;
+const LEAST_BUFFER: u64 = 64 << 10;
+/// Ligma: and for this long
+const SMALL_KEPT: u64 = 60;
+
+/// Ligma: what an image's place in the buffer it's written from is aligned to
+const IMAGE_ALIGN: usize = 512;
+
+/// Ligma: bytes between an image's rows in the buffer it's written from
+fn image_row(image: &peniko::ImageData, block_size: u32) -> usize {
+    ((image.width * block_size) as usize).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize)
+}
+
+/// Ligma: a buffer with all the images `recording` writes from memory, in
+/// turn, their rows as far apart as `image_row`
+fn write_buffer(device: &Device, recording: &Recording, overrides: &HashMap<u64, wgpu::TexelCopyTextureInfoBase<Texture>>) -> Buffer {
+    let images = || {
+        recording.commands.iter().filter_map(|command| match command {
+            Command::WriteImage(proxy, _, image) if !overrides.contains_key(&image.data.id()) => {
+                Some((image, proxy.format.to_wgpu().block_copy_size(None).unwrap_or(4)))
+            }
+            _ => None,
+        })
+    };
+    let bytes = |(image, block): (&peniko::ImageData, u32)| (image_row(image, block) * image.height as usize).next_multiple_of(IMAGE_ALIGN);
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("vello images"),
+        size: images().map(bytes).sum::<usize>().max(4) as u64,
+        usage: BufferUsages::COPY_SRC,
+        mapped_at_creation: true,
+    });
+    {
+        let mut mapped = buffer.slice(..).get_mapped_range_mut().expect("mapped as it was made");
+        let mut at = 0;
+        for (image, block) in images() {
+            let (row, width) = (image_row(image, block), (image.width * block) as usize);
+            for (y, texels) in image.data.data().chunks_exact(width.max(1)).take(image.height as usize).enumerate() {
+                mapped.slice(at + y * row..at + y * row + width).copy_from_slice(texels);
+            }
+            at += bytes((image, block));
+        }
+    }
+    buffer.unmap();
+    buffer
+}
+
+/// Ligma: how long a free buffer of `size` is kept for, in recordings
+fn kept_for(size: u64) -> u64 {
+    if size <= SMALL_BUFFER { SMALL_KEPT } else { POOL_KEPT }
+}
 
 /// The transient bind map contains short-lifetime resources.
 ///
@@ -334,6 +402,9 @@ struct TransientBindMap<'a> {
     bufs: HashMap<ResourceId, TransientBuf<'a>>,
     // TODO: create transient image type
     images: HashMap<ResourceId, &'a TextureView>,
+    /// Ligma: the last bind group made binding an image, by its shader and
+    /// what's bound, as fine's last stage is run over the same up to 64 times
+    last: Option<(usize, Vec<(ResourceId, u64, u64)>, BindGroup)>,
 }
 
 enum TransientBuf<'a> {
@@ -610,8 +681,10 @@ impl WgpuEngine {
             self.timer_tried = true;
             self.timer = Timer::new(device, queue);
         }
-        let mut encoder =
-            device.create_command_encoder(&CommandEncoderDescriptor { label: Some(label) });
+        MADE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut encoder = self.lead.take().unwrap_or_else(|| {
+            device.create_command_encoder(&CommandEncoderDescriptor { label: Some(label) })
+        });
         #[cfg(feature = "wgpu-profiler")]
         let query = profiler.begin_query(label, &mut encoder);
         // Ligma: dispatches share a compute pass until something else needs
@@ -620,12 +693,13 @@ impl WgpuEngine {
         // command lists for each pass. Timed, each has a pass of its own
         let merge = self.timer.is_none() && cfg!(not(feature = "wgpu-profiler"));
         let mut pass: Option<wgpu::ComputePass<'static>> = None;
+        let mut written: Option<(Buffer, u64)> = None;
         let recordings = self.pool.recordings;
         let mut lap = std::time::Instant::now();
         for command in &recording.commands {
             let part = match command {
                 Command::Upload(..) | Command::UploadUniform(..) => 0,
-                Command::UploadImage(..) | Command::WriteImage(..) => 1,
+                Command::UploadImage(..) | Command::WriteImage(..) | Command::WriteRows(..) => 1,
                 Command::Dispatch(..) | Command::DispatchIndirect(..) => 2,
                 _ => 3,
             };
@@ -640,9 +714,14 @@ impl WgpuEngine {
                         | BufferUsages::COPY_DST
                         | BufferUsages::STORAGE
                         | BufferUsages::VERTEX;
+                    let written = MASK_LUTS.contains(&buf_proxy.name) && self.pool.bufs.get(&(buf_proxy.name, usage)).is_some_and(|bufs| !bufs.is_empty());
                     let buf = self
                         .pool
                         .get_buf(buf_proxy.size, buf_proxy.name, usage, device);
+                    if written {
+                        self.bind_map.insert_buf(buf_proxy, buf);
+                        continue;
+                    }
                     if Staging::takes(bytes) {
                         pass = None;
                     }
@@ -751,18 +830,25 @@ impl WgpuEngine {
                                 image.data.id()
                             );
                         }
-                        queue.write_texture(
+                        // Ligma: from a buffer with all this recording writes,
+                        // as each written by itself had one of its own
+                        let (buffer, at) = written.get_or_insert_with(|| (write_buffer(device, recording, &self.image_overrides), 0));
+                        let row = image_row(image, block_size);
+                        pass = None;
+                        encoder.copy_buffer_to_texture(
+                            wgpu::TexelCopyBufferInfo {
+                                buffer,
+                                layout: wgpu::TexelCopyBufferLayout {
+                                    offset: *at,
+                                    bytes_per_row: Some(row as u32),
+                                    rows_per_image: None,
+                                },
+                            },
                             wgpu::TexelCopyTextureInfo {
                                 texture,
                                 mip_level: 0,
                                 origin: wgpu::Origin3d { x: *x, y: *y, z: 0 },
                                 aspect: TextureAspect::All,
-                            },
-                            image.data.data(),
-                            wgpu::TexelCopyBufferLayout {
-                                offset: 0,
-                                bytes_per_row: Some(image.width * block_size),
-                                rows_per_image: None,
                             },
                             wgpu::Extent3d {
                                 width: image.width,
@@ -770,7 +856,38 @@ impl WgpuEngine {
                                 depth_or_array_layers: 1,
                             },
                         );
+                        *at += (row * image.height as usize).next_multiple_of(IMAGE_ALIGN) as u64;
                     }
+                }
+                Command::WriteRows(proxy, rows, stamps) => {
+                    let had = self.rows.take().filter(|(id, _)| *id == proxy.id && self.bind_map.image_map.contains_key(id)).map(|(_, had)| had).unwrap_or_default();
+                    let (texture, _) = self.bind_map.get_or_create_image(*proxy, device);
+                    let width = proxy.width as usize;
+                    let changed = |row: &usize| had.get(*row) != stamps.get(*row);
+                    let count = rows.len() / width;
+                    if let Some(first) = (0..count).find(changed) {
+                        let last = (first..count).rfind(changed).unwrap_or(first);
+                        queue.write_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                texture,
+                                mip_level: 0,
+                                origin: wgpu::Origin3d { x: 0, y: first as u32, z: 0 },
+                                aspect: TextureAspect::All,
+                            },
+                            bytemuck::cast_slice(&rows[first * width..(last + 1) * width]),
+                            wgpu::TexelCopyBufferLayout {
+                                offset: 0,
+                                bytes_per_row: Some(proxy.width * 4),
+                                rows_per_image: None,
+                            },
+                            wgpu::Extent3d {
+                                width: proxy.width,
+                                height: (last + 1 - first) as u32,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                    }
+                    self.rows = Some((proxy.id, stamps.clone()));
                 }
                 Command::Dispatch(shader_id, wg_size, bindings) => {
                     let (x, y, z) = *wg_size;
@@ -1075,7 +1192,7 @@ impl WgpuEngine {
         for (kind, bufs) in &mut self.pool.bufs {
             let most = most.get(kind).filter(|(_, at)| at + POOL_KEPT > recordings).map_or(0, |(size, _)| *size);
             bufs.retain(|(buf, at)| {
-                let keep = at + POOL_KEPT > recordings && buf.size() <= most.saturating_mul(2);
+                let keep = at + kept_for(buf.size()) > recordings && buf.size() <= most.saturating_mul(2).max(SMALL_BUFFER);
                 if !keep {
                     self.bind_groups.forget(buf);
                     buf.destroy();
@@ -1085,7 +1202,7 @@ impl WgpuEngine {
         }
         self.pool.bufs.retain(|_, bufs| !bufs.is_empty());
         self.pool.most.retain(|_, (_, at)| *at + POOL_KEPT > recordings);
-        self.bind_groups.kept.retain(|_, (_, at)| *at + POOL_KEPT > recordings);
+        self.bind_groups.kept.retain(|_, (_, at)| *at + SMALL_KEPT > recordings);
         for id in free_images {
             if let Some((texture, _view)) = self.bind_map.image_map.remove(&id) {
                 // TODO: have a pool to avoid needless re-allocation
@@ -1108,7 +1225,8 @@ impl WgpuEngine {
     pub fn recycle_download(&mut self, buf: Buffer) {
         let recordings = self.pool.recordings;
         let bufs = self.pool.bufs.entry(("download", buf.usage())).or_default();
-        if bufs.is_empty() {
+        // One for each render not yet checked, which a few are at once
+        if bufs.len() < 4 {
             bufs.push((buf, recordings));
         }
     }
@@ -1309,6 +1427,15 @@ impl BindMap {
 
 const SIZE_CLASS_BITS: u32 = 2;
 
+/// Ligma: what's bound, to tell the same from another
+fn bound(binding: &ResourceProxy) -> (ResourceId, u64, u64) {
+    match binding {
+        ResourceProxy::Buffer(proxy) => (proxy.id, 0, 0),
+        ResourceProxy::BufferRange { proxy, offset, size } => (proxy.id, *offset, *size),
+        ResourceProxy::Image(proxy) => (proxy.id, 0, 0),
+    }
+}
+
 impl ResourcePool {
     /// Get a buffer from the pool or create one.
     fn get_buf(
@@ -1318,7 +1445,10 @@ impl ResourcePool {
         usage: BufferUsages,
         device: &Device,
     ) -> Buffer {
-        let rounded_size = Self::size_class(size, SIZE_CLASS_BITS);
+        let rounded_size = match usage.contains(BufferUsages::STORAGE) && size <= SMALL_BUFFER {
+            true => size.next_power_of_two().max(LEAST_BUFFER),
+            false => Self::size_class(size, SIZE_CLASS_BITS),
+        };
         let kind = (name, usage);
         let recordings = self.recordings;
         let most = self.most.entry(kind).or_insert((0, recordings));
@@ -1332,6 +1462,7 @@ impl ResourcePool {
                 return bufs.swap_remove(index).0;
             }
         }
+        MADE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(name),
             size: rounded_size,
@@ -1392,7 +1523,7 @@ impl<'a> TransientBindMap<'a> {
                 }
             }
         }
-        TransientBindMap { bufs, images }
+        TransientBindMap { bufs, images, last: None }
     }
 
     fn materialize_gpu_buf_for_indirect(
@@ -1430,6 +1561,15 @@ impl<'a> TransientBindMap<'a> {
         bindings: &[ResourceProxy],
         kept: Option<(&mut BindGroups, usize, u64)>,
     ) -> BindGroup {
+        let same = |(binding, last): (&ResourceProxy, &(ResourceId, u64, u64))| bound(binding) == *last;
+        if let (Some((_, shader, _)), Some((last_shader, last, bind_group))) = (&kept, &self.last)
+            && shader == last_shader
+            && bindings.len() == last.len()
+            && bindings.iter().zip(last).all(same)
+        {
+            return bind_group.clone();
+        }
+        let shader = kept.as_ref().map(|(_, shader, _)| *shader);
         for proxy in bindings {
             match proxy {
                 ResourceProxy::Buffer(proxy)
@@ -1580,6 +1720,8 @@ impl<'a> TransientBindMap<'a> {
                 cache.kept.clear();
             }
             cache.kept.insert(key, (bind_group.clone(), recording));
+        } else if let Some(shader) = shader {
+            self.last = Some((shader, bindings.iter().map(bound).collect(), bind_group.clone()));
         }
         bind_group
     }

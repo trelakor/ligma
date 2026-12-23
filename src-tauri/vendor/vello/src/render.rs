@@ -203,15 +203,7 @@ impl Render {
                 }
             };
             if ramps.height > 0 {
-                let data: &[u8] = bytemuck::cast_slice(ramps.data);
-                let image = peniko::ImageData {
-                    data: peniko::Blob::new(std::sync::Arc::new(data.to_vec())),
-                    format: peniko::ImageFormat::Rgba8,
-                    alpha_type: peniko::ImageAlphaType::Alpha,
-                    width: ramps.width,
-                    height: ramps.height,
-                };
-                recording.write_image(proxy, 0, 0, image);
+                recording.write_rows(proxy, ramps.shared.clone(), ramps.stamps.clone());
             }
             ResourceProxy::Image(proxy)
         } else if ramps.height == 0 {
@@ -698,7 +690,7 @@ impl Render {
                             _ => make_mask_lut_4(),
                         })
                         .clone();
-                    let buf = recording.upload("vello.mask_lut", mask_lut);
+                    let buf = recording.upload(crate::wgpu_engine::MASK_LUTS[index], mask_lut);
                     self.mask_buf = Some(buf.into());
                 }
                 let fine_shader = match fine.aa_config {

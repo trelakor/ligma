@@ -6,7 +6,7 @@
 //! effects, Skia draws into an atlas at the same zoom first, which Vello
 //! places where it goes, under the same clips, masks and layers
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use skia_safe::RoundOut as _;
@@ -96,6 +96,10 @@ pub struct Vello {
     /// What Skia drew onto the atlas for earlier views, drawn again from
     /// here where it would be the same, and the views drawn
     pieces: HashMap<PieceKey, Piece>,
+    /// Pieces drawn and not kept, and the last view each was in: one's kept
+    /// once it's drawn again, as an edit does, as each takes a texture of its
+    /// own and none's the same from one step of a zoom to the next
+    pieces_drawn: HashMap<PieceKey, u64>,
     piece_bytes: usize,
     views: u64,
     /// Vello's copies of paths, by the path they're of
@@ -106,6 +110,8 @@ pub struct Vello {
     pictures: HashMap<(String, u32), Held>,
     /// Parts of pictures views put in the atlas alone, see `part`
     parts: HashMap<(String, u32), Vec<Part>>,
+    /// Patterns' tiles, by their images' ids, and the last view to draw each
+    patterns: HashMap<u32, (ImageData, u64)>,
     /// When `keep_pictures` last looked over them
     kept_pictures: std::time::Instant,
     barriers: Barriers,
@@ -313,12 +319,14 @@ impl Vello {
             kept: [None, None, None],
             pages: Vec::new(),
             pieces: HashMap::new(),
+            pieces_drawn: HashMap::new(),
             piece_bytes: 0,
             views: 0,
 
             broken,
             pictures: HashMap::new(),
             parts: HashMap::new(),
+            patterns: HashMap::new(),
             kept_pictures: std::time::Instant::now(),
             barriers: Barriers { allocators: Vec::new(), list: None },
             skia: SendDevice(skia.clone()),
@@ -361,16 +369,29 @@ impl Vello {
         if let Some(target) = slot.as_ref().filter(|target| target.tex.width >= width && target.tex.height >= height) {
             return Ok(target.tex.clone());
         }
+        let (width, height) = Self::grown(slot.as_ref().map(|target| &*target.tex), width, height);
         let target = Self::make(skia, vello, width, height)?;
         let tex = target.tex.clone();
         *slot = Some(target);
         Ok(tex)
     }
 
+    /// How big to make a texture again that's too small for `width` by
+    /// `height`: as tiles are drawn in turn in wide groups and in tall ones,
+    /// so it holds both, and isn't made again each time. Windows also counts
+    /// each one shared as taken for good, though the GPU has it back
+    fn grown(had: Option<&Tex>, width: i32, height: i32) -> (i32, i32) {
+        let (wide, tall) = had.map_or((width, height), |had| (had.width.max(width), had.height.max(height)));
+        if wide as i64 * tall as i64 <= TARGET_GROWN { (wide, tall) } else { (width, height) }
+    }
+
     fn make(skia: &ID3D12Device, vello: &wgpu::Device, width: i32, height: i32) -> Result<Target, String> {
         // In steps, so a slightly bigger view doesn't make another
         let step = |size: i32| (size + 255) / 256 * 256;
         let (width, height) = (step(width), step(height));
+        super::render::trace(|| format!("  vello texture {width}x{height}"));
+        #[cfg(test)]
+        SHARED_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tex = Tex::new_shared(skia, width, height).ok_or("shared texture")?;
         let handle = shared_handle(skia, &tex.resource().cast().map_err(|error| error.to_string())?)?;
         let raw = open(&Self::raw_device(vello)?, handle)?;
@@ -397,7 +418,9 @@ impl Vello {
     /// Page `index` of the atlas, for Skia to draw into, at least `width` by
     /// `height`
     fn page(&mut self, skia: &ID3D12Device, index: usize, width: i32, height: i32) -> Result<Arc<Tex>, String> {
-        if self.pages.first().is_some_and(|page| page.target.tex.width < width || page.target.tex.height < height) {
+        let had = self.pages.first().map(|page| page.target.tex.clone());
+        let (width, height) = Self::grown(had.as_deref(), width, height);
+        if had.is_some_and(|had| had.width < width || had.height < height) {
             self.pages.clear();
         }
         while self.pages.len() <= index {
@@ -495,6 +518,11 @@ impl Vello {
             vello::RUN_PARTS.iter().map(|n| (n.swap(0, std::sync::atomic::Ordering::Relaxed) / 100_000) as f64 / 10.0).collect::<Vec<_>>()
         );
         drop(render_span);
+        // Where what was to be drawn with them failed, blurs still go, as
+        // they're kept as drawn
+        if let Some(blurs) = self.renderer.take_lead() {
+            self.queue.submit([blurs.finish()]);
+        }
         self.sync("main");
         self.renders = self.renderer.unchecked() - unchecked;
         for depth in &plan.depths {
@@ -701,9 +729,14 @@ impl Vello {
             for _ in 0..REPEATS.load(std::sync::atomic::Ordering::Relaxed) {
                 blurrer.blur(&self.device, &mut encoder, &texture, &jobs, width)?;
             }
-            self.queue.submit([encoder.finish()]);
-            if let Some(timer) = &mut blurrer.timer {
-                timer.submitted();
+            // Submitted with what's drawn next, which draws what's blurred,
+            // but where it's timed
+            match &mut blurrer.timer {
+                Some(timer) => {
+                    self.queue.submit([encoder.finish()]);
+                    timer.submitted();
+                }
+                None => self.renderer.lead(encoder),
             }
             self.sync("blurs");
             self.blurred_keys[index] = key;
@@ -799,6 +832,19 @@ impl Vello {
         Some((data, rect))
     }
 
+    /// Pattern's tile `image` as Vello's, the same each time while views
+    /// draw it, so it's in the atlas once
+    fn pattern(&mut self, image: skia_safe::Image) -> ImageData {
+        let views = self.views;
+        let (data, view) = self.patterns.entry(image.unique_id()).or_insert_with(|| {
+            let (width, height) = (image.width() as u32, image.height() as u32);
+            let data = peniko::Blob::new(Arc::new(Texels(image)));
+            (ImageData { data, format: peniko::ImageFormat::Rgba8, alpha_type: peniko::ImageAlphaType::AlphaPremultiplied, width, height }, views)
+        });
+        *view = views;
+        data.clone()
+    }
+
     /// Pixels pictures `keys` take in Vello's atlas, with its pages
     pub fn atlas_area(&self, keys: &[(String, u32)], pages: usize) -> u64 {
         let pictures: u64 = keys.iter().filter_map(|key| self.pictures.get(key)).map(|picture| (picture.data.width as u64 + 2) * (picture.data.height as u64 + 2)).sum();
@@ -821,6 +867,8 @@ impl Vello {
     pub fn trim(&mut self) {
         let _span = super::span::span("vello trim");
         self.pieces.clear();
+        self.pieces_drawn.clear();
+        self.patterns.clear();
         self.piece_bytes = 0;
         for part in self.parts.drain().flat_map(|(_, parts)| parts) {
             self.renderer.override_image(&part.data, None);
@@ -846,6 +894,11 @@ impl Vello {
         }
     }
 
+    /// Whether the piece at `key`, drawn in this view, was in one lately
+    fn drawn_again(&mut self, key: &PieceKey) -> bool {
+        self.pieces_drawn.insert(key.clone(), self.views).is_some_and(|last| last < self.views)
+    }
+
     fn keep_piece(&mut self, key: PieceKey, piece: Piece) {
         self.piece_bytes += piece_bytes(&piece);
         if let Some(old) = self.pieces.insert(key, piece) {
@@ -860,6 +913,7 @@ impl Vello {
         self.views += 1;
         let views = self.views;
         let renderer = &mut self.renderer;
+        self.patterns.retain(|_, (_, view)| *view + PATTERN_VIEWS >= views);
         self.parts.retain(|_, parts| {
             parts.retain(|part| {
                 let kept = part.view + PART_VIEWS >= views;
@@ -871,6 +925,7 @@ impl Vello {
             !parts.is_empty()
         });
         self.pieces.retain(|_, piece| piece.view + PIECE_VIEWS >= views);
+        self.pieces_drawn.retain(|_, last| *last + PIECE_VIEWS >= views);
         self.piece_bytes = self.pieces.values().map(piece_bytes).sum();
         if self.piece_bytes > PIECES_KEPT {
             let mut by_age: Vec<(u64, PieceKey)> = self.pieces.iter().map(|(key, piece)| (piece.view, key.clone())).collect();
@@ -2079,6 +2134,10 @@ enum Kind {
         /// from the atlas. None where it repeats, drawn whole
         brush: Option<Affine>,
     },
+    /// A pattern fill, whose tile each view has drawn into an image for the
+    /// zoom it's at. Drawn `px` pixels a unit of its source in the scene's
+    /// space
+    Pattern { laid: tree::Pattern, px: f32 },
     /// What Skia draws, with `m` from what's drawn to the scene's space,
     /// which each view has it draw onto the atlas at the zoom it's at
     Skia {
@@ -2212,6 +2271,9 @@ pub struct Plan {
     /// fit their textures otherwise
     pub coarser: u32,
     depths: Vec<Depth>,
+    /// Patterns' tiles it draws, and the pixels they take in Vello's atlas
+    patterns: HashSet<u64>,
+    pub patterns_area: u64,
     /// What stands for what Skia drew, by page of the atlas and where
     skia: Vec<(ImageData, usize, i32, i32)>,
     /// Where blurs are drawn from, of the view this draws part of, so a
@@ -3352,7 +3414,7 @@ impl<'a> Encoder<'a> {
         let transforms = self.scene.encoding().transforms.len();
         self.fill(Fill::NonZero, affine(&self.m), &peniko::Brush::Image(brush), Some(local), &at);
         let skia = Path::rect(Rect::new(at.x0 as f32, at.y0 as f32, at.x1 as f32, at.y1 as f32), None);
-        self.image_drawn(patches, transforms, Some(affine(&self.m) * local), key, width, &skia);
+        self.image_drawn(patches, transforms, Some(affine(&self.m) * local), Kind::Image { key, width, brush: None }, &skia);
         self.m = was;
         self.counts.native += 1;
         true
@@ -3531,8 +3593,12 @@ impl<'a> Encoder<'a> {
             return;
         }
         let opacity = opacity * self.fade;
-        let mut image = None;
+        let (mut image, mut pattern) = (None, None);
         let brush: Option<(peniko::Brush, Option<Affine>)> = match kind {
+            PaintType::Pattern => self.pattern(node, paint, opacity).map(|(brush, at, laid, px)| {
+                pattern = Some((laid, px));
+                (peniko::Brush::Image(brush), Some(at))
+            }),
             PaintType::Image => match self.image(paint, node.paint_size.unwrap_or([1.0, 1.0]), opacity, Some(self.shown(skia))) {
                 Picture::Drawn(brush, at, key, width) => {
                     image = Some((key, width));
@@ -3585,7 +3651,10 @@ impl<'a> Encoder<'a> {
         self.fill(fill_of(skia), affine(&self.m), &brush, brush_transform, path);
         if let Some((key, width)) = image {
             let placed = brush_transform.filter(|_| !repeats).map(|at| affine(&self.m) * at);
-            self.image_drawn(patches, transforms, placed, key, width, skia);
+            self.image_drawn(patches, transforms, placed, Kind::Image { key, width, brush: None }, skia);
+        }
+        if let Some((laid, px)) = pattern {
+            self.image_drawn(patches, transforms, None, Kind::Pattern { laid, px }, skia);
         }
         if blended {
             self.pop();
@@ -3646,7 +3715,7 @@ impl<'a> Encoder<'a> {
     /// `patches` and `transforms` before, placed by `placed` unless it
     /// repeats, with its level picked for each view (see `Kind::Image`):
     /// where its sampling's encoded, if it was drawn
-    fn image_drawn(&mut self, patches: usize, transforms: usize, placed: Option<Affine>, key: String, width: f32, skia: &Path) -> Option<usize> {
+    fn image_drawn(&mut self, patches: usize, transforms: usize, placed: Option<Affine>, mut kind: Kind, skia: &Path) -> Option<usize> {
         let path = Transform::from_kurbo(&affine(&self.m));
         let encoding = self.scene.encoding_mut();
         if encoding.resources.patches.len() <= patches {
@@ -3671,7 +3740,10 @@ impl<'a> Encoder<'a> {
         };
         let bounds = self.m.map_rect(skia.bounds()).0;
         let bounds = kurbo::Rect::new(bounds.left as f64, bounds.top as f64, bounds.right as f64, bounds.bottom as f64);
-        self.effects.push(Effect { kind: Kind::Image { key, width, brush }, bounds, transform, patch, square: usize::MAX });
+        if let Kind::Image { brush: placed, .. } = &mut kind {
+            *placed = brush;
+        }
+        self.effects.push(Effect { kind, bounds, transform, patch, square: usize::MAX });
         Some(at)
     }
 
@@ -3696,7 +3768,7 @@ impl<'a> Encoder<'a> {
         let repeats = matches!(&brush.0, peniko::Brush::Image(image) if image.sampler.x_extend == Extend::Repeat || image.sampler.y_extend == Extend::Repeat);
         self.fill(fill_of(skia), affine(&self.m), &brush.0, Some(brush.1), path);
         let placed = (!repeats).then(|| affine(&self.m) * brush.1);
-        if let Some(at) = self.image_drawn(patches, transforms, placed, key, width, skia) {
+        if let Some(at) = self.image_drawn(patches, transforms, placed, Kind::Image { key, width, brush: None }, skia) {
             // Ligma's shaders take the quality otherwise unused for it
             self.scene.encoding_mut().draw_data[at] |= 3 << 12;
         }
@@ -3955,6 +4027,25 @@ impl<'a> Encoder<'a> {
         self.pictures.push((key.clone(), level, img.image.unique_id() as u64));
         let brush = ImageBrush { image: data, sampler: ImageSampler { x_extend, y_extend, quality: ImageQuality::High, alpha: opacity } };
         Picture::Drawn(brush, affine(&local), key, width)
+    }
+
+    /// Pattern fill `paint`'s brush, placed from 0 to 1 across its tile, its
+    /// tile, and how many pixels a unit of its source is. None where Skia's
+    /// to draw it: it has images, which are on the GPU, or up close its
+    /// tile's too big for an image
+    fn pattern(&mut self, node: &Node, paint: &rt::Paint, opacity: f32) -> Option<(ImageBrush, Affine, tree::Pattern, f32)> {
+        let laid = tree::Pattern::laid(paint)?;
+        let size = node.paint_size.unwrap_or([1.0, 1.0]);
+        let px = self.m.scale_x().hypot(self.m.skew_y()) * laid.factor;
+        // A fragment's shown up to twice as big as it's encoded
+        let most = if self.retained { px * 2.0 } else { px };
+        if !px.is_finite() || px <= 0.0 || self.tree.info(laid.source).images || !super::draw::tile_fits(laid.tile, 2f32.powi(tree::Pattern::level(most))) {
+            return None;
+        }
+        let mut local = laid.local(paint, size[0].max(1e-3), size[1].max(1e-3));
+        local.pre_scale((laid.tile.width(), laid.tile.height()), None);
+        let sampler = ImageSampler { x_extend: Extend::Repeat, y_extend: Extend::Repeat, quality: ImageQuality::High, alpha: opacity };
+        Some((ImageBrush { image: nothing(), sampler }, affine(&local), laid, px))
     }
 
     fn mask(&mut self, node: &Node, id: u32, bounds: Rect) {
@@ -5056,6 +5147,23 @@ impl<'a> Encoder<'a> {
                     }
                     Plan::patch_image(encoding, effect, data);
                 }
+                Kind::Pattern { laid, px } => {
+                    let shown = t.transform_rect_bbox(effect.bounds).intersect(view);
+                    if shown.width() <= 0.0 || shown.height() <= 0.0 {
+                        Plan::patch_image(encoding, effect, nothing());
+                        continue;
+                    }
+                    let level = tree::Pattern::level(*px * scale as f32);
+                    let canvas = skia_safe::Canvas::new_null();
+                    let mut drawer = Drawer::new(self.tree, self.images, self.kit.ok_or("no Kit")?, &canvas, 1.0);
+                    let (_, image) = drawer.pattern_tile(laid, *px * scale as f32, true).ok_or("pattern")?;
+                    let image = image.ok_or_else(|| format!("a pattern's tile at 2^{level}"))?;
+                    let data = self.vello.as_deref_mut().ok_or("no Vello")?.pattern(image);
+                    if plan.patterns.insert(data.data.id()) {
+                        plan.patterns_area += (data.width as u64 + 2) * (data.height as u64 + 2);
+                    }
+                    Plan::patch_image(encoding, effect, data);
+                }
                 Kind::Page { at } => encoding.draw_data[*at] = plan.page.map_or(0, packed),
                 Kind::Skia { name, id, m, cast, draw } => {
                     let whole = t.transform_rect_bbox(effect.bounds);
@@ -5096,6 +5204,8 @@ impl<'a> Encoder<'a> {
                         continue;
                     }
                     self.fell_back += width as i64 * height as i64;
+                    #[cfg(test)]
+                    SKIA_DREW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let entry = self.kinds.entry(name).or_default();
                     entry.0 += 1;
                     entry.1 += width as i64 * height as i64;
@@ -5125,7 +5235,8 @@ impl<'a> Encoder<'a> {
                     };
                     drop(drawer);
                     canvas.restore();
-                    if let Some(key) = key.filter(|_| asked.missing.is_empty() && asked.sharper.is_empty()) {
+                    let again = |key: &PieceKey| self.vello.as_deref_mut().is_some_and(|vello| vello.drawn_again(key));
+                    if let Some(key) = key.filter(|_| asked.missing.is_empty() && asked.sharper.is_empty()).filter(again) {
                         let image = self.pages[page].image_snapshot_with_bounds(IRect::from_xywh(x, y, width, height));
                         if let (Some(image), Some(vello)) = (image, self.vello.as_deref_mut()) {
                             let images = asked.used.iter().filter_map(|(key, _)| self.images.get(key).map(|img| (key.clone(), img.image.unique_id()))).collect();
@@ -5166,6 +5277,31 @@ const PART_VIEWS: u64 = 4;
 /// Times bigger than a view needs a part of an image kept may be for the
 /// view to take it, rather than a new part copied
 const PART_SLACK: u64 = 4;
+
+/// Pixels a texture drawn to may grow to for holding the last shape asked for
+/// as well as this one: four tiles across and two down
+const TARGET_GROWN: i64 = 2048 * 1024;
+
+/// An image Skia drew in memory, as its texels
+struct Texels(skia_safe::Image);
+
+impl AsRef<[u8]> for Texels {
+    fn as_ref(&self) -> &[u8] {
+        let Some(pixels) = self.0.peek_pixels() else { return &[] };
+        let bytes = pixels.row_bytes() * pixels.height().max(0) as usize;
+        // The image's own, which nothing writes to, as long as it's there
+        unsafe { std::slice::from_raw_parts(pixels.addr().cast::<u8>(), bytes) }
+    }
+}
+
+/// Textures made that Skia and Vello share, and what Skia drew for Vello
+#[cfg(test)]
+pub static SHARED_MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+pub static SKIA_DREW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Views a pattern's tile is kept as Vello's after the last that drew it
+const PATTERN_VIEWS: u64 = 60;
 
 /// Part of a picture in Vello's atlas, see `Vello::part`
 struct Part {

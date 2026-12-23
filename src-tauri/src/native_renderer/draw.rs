@@ -1625,22 +1625,35 @@ pub(super) fn image_shader(kit: &Kit, img: &Img, to_node: Matrix, tile: TileMode
     Some(if cast { shader.with_color_filter(silhouette()) } else { shader })
 }
 
-/// A pattern's tile drawn into `image`, which `local` repeats over a node
-/// drawn by `ctm` at `px` pixels a unit: each pixel the average of the
-/// texels under it, sampled 4 by 4
+/// Texels a unit a pattern's `tile` is drawn into an image at, see `tile_image`
+fn tile_scale(tile: Rect, scale: f32) -> Option<f32> {
+    const MOST: f32 = (1 << 20) as f32;
+    [scale, scale / 2.0].into_iter().find(|s| (tile.width() * s).ceil() * (tile.height() * s).ceil() <= MOST)
+}
+
+/// Whether `tile_image` has an image of it at `scale`, no side of which is
+/// longer than Vello's atlas takes
+pub(super) fn tile_fits(tile: Rect, scale: f32) -> bool {
+    tile_scale(tile, scale).is_some_and(|scale| tile.width().max(tile.height()) * scale <= 4096.0)
+}
+
 /// A pattern's tile drawn into an image at `scale` texels a unit, or fewer
 /// where that's too big, or none where that's still too big
 pub(super) fn tile_image(picture: &skia_safe::Picture, tile: Rect, scale: f32) -> Option<Image> {
-    const MOST: f32 = (1 << 20) as f32;
-    let scale = [scale, scale / 2.0].into_iter().find(|s| (tile.width() * s).ceil() * (tile.height() * s).ceil() <= MOST)?;
+    let scale = tile_scale(tile, scale)?;
     let (w, h) = ((tile.width() * scale).ceil().max(1.0), (tile.height() * scale).ceil().max(1.0));
-    let mut surface = skia_safe::surfaces::raster_n32_premul((w as i32, h as i32))?;
+    // As Vello's atlas takes them
+    let info = skia_safe::ImageInfo::new((w as i32, h as i32), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
+    let mut surface = skia_safe::surfaces::raster(&info, None, None)?;
     let canvas = surface.canvas();
     canvas.scale((w / tile.width(), h / tile.height()));
     canvas.draw_picture(picture, None, None);
     Some(surface.image_snapshot())
 }
 
+/// A pattern's tile drawn into `image`, which `local` repeats over a node
+/// drawn by `ctm` at `px` pixels a unit: each pixel the average of the
+/// texels under it, sampled 4 by 4
 pub(super) fn pattern_shader(kit: &Kit, image: &Image, local: &Matrix, ctm: &Matrix, px: f32) -> Option<Shader> {
     let mut to_device = *ctm;
     to_device.post_scale((px, px), None);

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::hash::Hash;
 use std::hash::Hasher;
 
@@ -17,12 +19,18 @@ const N_SAMPLES: usize = 512;
 // finer than 8 bits, which it dithers
 const HARD_STOPS: usize = 8;
 const ROW: usize = N_SAMPLES + HARD_STOPS + N_SAMPLES;
-const RETAINED_COUNT: usize = 64;
+// Ligma: 256 rather than 64, past which every tile worked its gradients out
+// again
+const RETAINED_COUNT: usize = 256;
 
 /// Data and dimensions for a set of resolved gradient ramps.
-#[derive(Copy, Clone, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Ramps<'a> {
     pub data: &'a [u32],
+    /// Ligma: the same, to hold on to
+    pub shared: Arc<Vec<u32>>,
+    /// Ligma: for each row, a number no other had, to tell those changed by
+    pub stamps: Arc<Vec<u64>>,
     pub width: u32,
     pub height: u32,
 }
@@ -59,7 +67,17 @@ impl BitEq for GradientCacheKey {
 pub(crate) struct RampCache {
     epoch: u64,
     map: HashMap<CacheKey<GradientCacheKey>, (u32, u64)>,
-    data: Vec<u32>,
+    /// Ligma: shared with what uploads it, which lets it go once it has, so
+    /// the next row written doesn't copy it all
+    data: Arc<Vec<u32>>,
+    /// Ligma: see `Ramps::stamps`
+    stamps: Arc<Vec<u64>>,
+}
+
+/// Ligma: a number for a row, see `Ramps::stamps`
+fn stamp() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl RampCache {
@@ -68,7 +86,10 @@ impl RampCache {
         if self.map.len() > RETAINED_COUNT {
             self.map
                 .retain(|_key, value| value.0 < RETAINED_COUNT as u32);
-            self.data.truncate(RETAINED_COUNT * ROW);
+            if self.data.len() > RETAINED_COUNT * ROW {
+                Arc::make_mut(&mut self.data).truncate(RETAINED_COUNT * ROW);
+                Arc::make_mut(&mut self.stamps).truncate(RETAINED_COUNT);
+            }
         }
     }
 
@@ -88,8 +109,9 @@ impl RampCache {
             entry.0
         } else if self.map.len() < RETAINED_COUNT {
             let id = (self.data.len() / ROW) as u32;
-            self.data
+            Arc::make_mut(&mut self.data)
                 .extend(make_ramp(stops, interpolation_alpha_space, space));
+            Arc::make_mut(&mut self.stamps).push(stamp());
             self.map.insert(key, (id, self.epoch));
             id
         } else {
@@ -103,18 +125,20 @@ impl RampCache {
             if let Some((old_stops, id)) = reuse {
                 self.map.remove(&old_stops);
                 let start = id as usize * ROW;
-                for (dst, src) in self.data[start..start + ROW]
+                for (dst, src) in Arc::make_mut(&mut self.data)[start..start + ROW]
                     .iter_mut()
                     .zip(make_ramp(stops, interpolation_alpha_space, space))
                 {
                     *dst = src;
                 }
+                Arc::make_mut(&mut self.stamps)[id as usize] = stamp();
                 self.map.insert(key, (id, self.epoch));
                 id
             } else {
                 let id = (self.data.len() / ROW) as u32;
-                self.data
+                Arc::make_mut(&mut self.data)
                     .extend(make_ramp(stops, interpolation_alpha_space, space));
+                Arc::make_mut(&mut self.stamps).push(stamp());
                 self.map.insert(key, (id, self.epoch));
                 id
             }
@@ -124,6 +148,8 @@ impl RampCache {
     pub(crate) fn ramps(&self) -> Ramps<'_> {
         Ramps {
             data: &self.data,
+            shared: self.data.clone(),
+            stamps: self.stamps.clone(),
             width: ROW as u32,
             height: (self.data.len() / ROW) as u32,
         }

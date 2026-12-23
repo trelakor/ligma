@@ -693,39 +693,6 @@ fn cover_over(layers: &[Layer], behind: usize, content: Option<Rect>, view: &Vie
         let octaves = (at / drawn).log2();
         if octaves < 0.0 { -octaves * 2.0 } else { octaves }
     };
-    let mut ranked: Vec<(f32, usize)> = layers
-        .iter()
-        .enumerate()
-        .map(|(i, layer)| {
-            // One drawn from the fraction of a pixel the view is at is
-            // sharper there than one moved to it
-            let off = if !preview && layer.px == drawn && !at_phase(layer) { 1.1 } else { 0.0 };
-            let rank = match (layer.kind, layer.px == drawn) {
-                (LayerKind::Tile, true) => off,
-                (LayerKind::Whole, true) => off + 1.0,
-                (LayerKind::Draft, true) => off + 1.2,
-                (LayerKind::Whole, false) => 1.5 + distance(layer.px),
-                // One drawn from where the view is stays till the next is,
-                // over tiles moved to it, which sample what's fine in it,
-                // as custom effects draw, otherwise, so it'd change back
-                // and forth as each change came
-                (LayerKind::Stale, true) if !preview && at_phase(layer) && (px_x, px_y) != (0.0, 0.0) => 1.05,
-                // Shown only till what changed is drawn again, so where it
-                // lands on the grid doesn't matter
-                (LayerKind::Stale, _) => 1.3 + distance(layer.px),
-                // Under all up to date, however coarse
-                (LayerKind::Old, _) => 100.0 + distance(layer.px),
-                _ => 2.0 + distance(layer.px),
-            };
-            (if i >= behind { rank + 1000.0 } else { rank }, i)
-        })
-        .collect();
-    // Of those ranked the same, the one drawn last first: a tile out of date
-    // since before the whole view was drawn would show it as it was before
-    // whatever came since, an image that came showing and going again
-    ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then(layers[b.1].drawn.cmp(&layers[a.1].drawn)));
-    let mut left = skia_safe::Region::new();
-    left.set_rect(content_at(content, view, size));
     let place = |layer: &Layer| {
         let same = layer.px == px;
         let unstretched = sx == 1.0 && sy == 1.0;
@@ -758,6 +725,43 @@ fn cover_over(layers: &[Layer], behind: usize, content: Option<Rect>, view: &Vie
         };
         (dest, square)
     };
+    let shown = content_at(content, view, size);
+    let outer = |dest: &Rect| skia_safe::IRect::from_ltrb(dest.left.floor() as i32, dest.top.floor() as i32, dest.right.ceil() as i32, dest.bottom.ceil() as i32);
+    // Most are nowhere near what's shown
+    let mut ranked: Vec<(f32, usize)> = layers
+        .iter()
+        .enumerate()
+        .filter(|(_, layer)| skia_safe::IRect::intersects(&outer(&place(layer).0), &shown))
+        .map(|(i, layer)| {
+            // One drawn from the fraction of a pixel the view is at is
+            // sharper there than one moved to it
+            let off = if !preview && layer.px == drawn && !at_phase(layer) { 1.1 } else { 0.0 };
+            let rank = match (layer.kind, layer.px == drawn) {
+                (LayerKind::Tile, true) => off,
+                (LayerKind::Whole, true) => off + 1.0,
+                (LayerKind::Draft, true) => off + 1.2,
+                (LayerKind::Whole, false) => 1.5 + distance(layer.px),
+                // One drawn from where the view is stays till the next is,
+                // over tiles moved to it, which sample what's fine in it,
+                // as custom effects draw, otherwise, so it'd change back
+                // and forth as each change came
+                (LayerKind::Stale, true) if !preview && at_phase(layer) && (px_x, px_y) != (0.0, 0.0) => 1.05,
+                // Shown only till what changed is drawn again, so where it
+                // lands on the grid doesn't matter
+                (LayerKind::Stale, _) => 1.3 + distance(layer.px),
+                // Under all up to date, however coarse
+                (LayerKind::Old, _) => 100.0 + distance(layer.px),
+                _ => 2.0 + distance(layer.px),
+            };
+            (if i >= behind { rank + 1000.0 } else { rank }, i)
+        })
+        .collect();
+    // Of those ranked the same, the one drawn last first: a tile out of date
+    // since before the whole view was drawn would show it as it was before
+    // whatever came since, an image that came showing and going again
+    ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then(layers[b.1].drawn.cmp(&layers[a.1].drawn)));
+    let mut left = skia_safe::Region::new();
+    left.set_rect(shown);
     let mut pieces = Vec::new();
     // What nothing covers, out of date or not, once some is left out as out
     // of date
@@ -773,7 +777,7 @@ fn cover_over(layers: &[Layer], behind: usize, content: Option<Rect>, view: &Vie
             }
             let layer = &layers[i];
             let (dest, square) = place(layer);
-            let covers = if outward { skia_safe::IRect::from_ltrb(dest.left.floor() as i32, dest.top.floor() as i32, dest.right.ceil() as i32, dest.bottom.ceil() as i32) } else { dest.round() };
+            let covers = if outward { outer(&dest) } else { dest.round() };
             let mut clip = skia_safe::Region::new();
             clip.set_rect(covers);
             if !clip.op_region(&left, skia_safe::region::RegionOp::Intersect) {

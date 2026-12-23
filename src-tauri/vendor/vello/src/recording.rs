@@ -69,6 +69,9 @@ pub enum Command {
     /// Commands the data to be uploaded to the given image.
     UploadImage(ImageProxy, Vec<u8>),
     WriteImage(ImageProxy, [u32; 2], ImageData),
+    /// Ligma: rows of RGBA pixels as wide as the image, from its top. Those
+    /// with the same numbers as the last written this way aren't written again
+    WriteRows(ImageProxy, std::sync::Arc<Vec<u32>>, std::sync::Arc<Vec<u64>>),
     Download(BufferProxy),
     /// Commands to clear the buffer from an offset on for a length of the given size.
     /// If the size is [None], it clears until the end.
@@ -154,6 +157,11 @@ impl Recording {
 
     pub fn write_image(&mut self, proxy: ImageProxy, x: u32, y: u32, image: ImageData) {
         self.push(Command::WriteImage(proxy, [x, y], image));
+    }
+
+    /// Ligma: see `Command::WriteRows`
+    pub fn write_rows(&mut self, proxy: ImageProxy, rows: std::sync::Arc<Vec<u32>>, stamps: std::sync::Arc<Vec<u64>>) {
+        self.push(Command::WriteRows(proxy, rows, stamps));
     }
 
     pub fn dispatch<R>(&mut self, shader: ShaderId, wg_size: (u32, u32, u32), resources: R)

@@ -669,7 +669,9 @@ unsafe fn placed(
             return None;
         }
     }
-    let _ = resource.SetName(windows::core::w!("Ligma placed"));
+    if super::gpu_census::on() {
+        let _ = resource.SetName(windows::core::w!("Ligma placed"));
+    }
     // Skia hands over an empty holder
     let old = *allocation;
     if !old.is_null() {

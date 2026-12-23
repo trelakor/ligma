@@ -1423,56 +1423,78 @@ impl Blurrer {
             drop_from_card(device, self.filtered.take().map(|(texture, ..)| [texture]));
             self.filtered = Some((make("ligma filtered", w, h, wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC), w, h));
         }
-        let buffer = |bytes: &[u8]| {
-            use wgpu::util::DeviceExt as _;
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytes, usage: wgpu::BufferUsages::STORAGE })
+        // All it reads in one buffer, as making each took longer than writing
+        // them does
+        let align = device.limits().min_storage_buffer_offset_alignment.max(1) as usize;
+        let mut read: Vec<u8> = Vec::new();
+        let mut put = |bytes: &mut dyn Iterator<Item = u8>| {
+            read.resize(read.len().next_multiple_of(align), 0);
+            let from = read.len();
+            read.extend(bytes);
+            (from as u64, (read.len() - from) as u64)
         };
-        let infos = buffer(&infos);
+        let infos = put(&mut infos.into_iter());
         // Each octave a vec4
         if sets.is_empty() {
             sets.push([0.0; 36]);
         }
-        let octaves: Vec<u8> = sets.iter().flat_map(|set| (0..12).flat_map(move |i| (0..4).map(move |j| if j < 3 { set[i * 3 + j] } else { 0.0 }))).flat_map(f32::to_le_bytes).collect();
-        let octaves = buffer(&octaves);
+        let octaves = put(&mut sets.iter().flat_map(|set| (0..12).flat_map(move |i| (0..4).map(move |j| if j < 3 { set[i * 3 + j] } else { 0.0 }))).flat_map(f32::to_le_bytes));
         let glasses = if glasses.is_empty() { vec![0; GLASS_BYTES] } else { glasses };
-        let glasses = buffer(&glasses);
+        let glasses = put(&mut glasses.into_iter());
+        let mut list = |tiles: &[[u32; 4]]| (tiles.len() as u32, put(&mut tiles.iter().flatten().flat_map(|v| v.to_le_bytes())));
+        let lists: Vec<_> = batches.iter().map(|Batch { small, big, glass, direct }| [small, big, glass, direct].map(|tiles| list(tiles))).collect();
+        let filters = list(&filters);
+        let read = {
+            use wgpu::util::DeviceExt as _;
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("ligma blurs"), contents: &read, usage: wgpu::BufferUsages::STORAGE })
+        };
+        let part = |(offset, size): (u64, u64)| wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &read, offset, size: std::num::NonZeroU64::new(size) });
         let texture_view = texture.create_view(&Default::default());
-        let mut pass = |label: &'static str, pipeline: &wgpu::ComputePipeline, tiles: &[[u32; 4]], src: &wgpu::TextureView, under: &wgpu::TextureView, out: &wgpu::TextureView, slot: bool| {
-            if tiles.is_empty() {
+        // All in one pass, wgpu putting the barriers each needs between them,
+        // as each pass takes two command lists. Timed, each has its own
+        let mut shared = match &self.timer {
+            Some(_) => None,
+            None => Some(encoder.begin_compute_pass(&Default::default()).forget_lifetime()),
+        };
+        let mut pass = |label: &'static str, pipeline: &wgpu::ComputePipeline, (count, tiles): (u32, (u64, u64)), src: &wgpu::TextureView, under: &wgpu::TextureView, out: &wgpu::TextureView, slot: bool| {
+            if count == 0 {
                 return;
             }
-            let list = buffer(&tiles.iter().flatten().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
             let out_binding = if slot { 4 } else { 3 };
             let mut entries = vec![
-                wgpu::BindGroupEntry { binding: 0, resource: infos.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: list.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 0, resource: part(infos) },
+                wgpu::BindGroupEntry { binding: 1, resource: part(tiles) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(src) },
                 wgpu::BindGroupEntry { binding: out_binding, resource: wgpu::BindingResource::TextureView(out) },
             ];
             if std::ptr::eq(pipeline, &self.filter) {
-                entries.push(wgpu::BindGroupEntry { binding: 5, resource: octaves.as_entire_binding() });
+                entries.push(wgpu::BindGroupEntry { binding: 5, resource: part(octaves) });
             }
             if [&self.glass, &self.clear_glass].into_iter().any(|with| std::ptr::eq(pipeline, with)) {
-                entries.push(wgpu::BindGroupEntry { binding: 6, resource: glasses.as_entire_binding() });
+                entries.push(wgpu::BindGroupEntry { binding: 6, resource: part(glasses) });
                 entries.push(wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(under) });
             }
             if [&self.glass, &self.clear_glass, &self.horizontal, &self.vertical].into_iter().any(|with| std::ptr::eq(pipeline, with)) {
                 entries.push(wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(&self.between) });
             }
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &pipeline.get_bind_group_layout(0), entries: &entries });
-            let mut compute = match &mut self.timer {
-                Some(timer) => encoder.begin_compute_pass(&timer.pass(label)),
-                None => encoder.begin_compute_pass(&Default::default()),
+            let mut timed;
+            let compute = match (&mut self.timer, &mut shared) {
+                (Some(timer), _) => {
+                    timed = encoder.begin_compute_pass(&timer.pass(label)).forget_lifetime();
+                    &mut timed
+                }
+                (None, Some(shared)) => shared,
+                (None, None) => return,
             };
             compute.set_pipeline(pipeline);
             compute.set_bind_group(0, &group, &[]);
-            let count = tiles.len() as u32;
             let x = count.min(65535);
             compute.dispatch_workgroups(x, count.div_ceil(x), 1);
         };
         let work = self.work.as_ref().map(|(a, b, _, _)| [a, b].map(|work| work.create_view(&Default::default())));
         let aside = self.filtered.as_ref().map(|(filtered, _, _)| filtered.create_view(&Default::default()));
-        for Batch { small, big, glass, direct } in &batches {
+        for [small, big, glass, direct] in lists {
             if let Some([a, b]) = &work {
                 pass("blur.down", &self.down, small, &texture_view, a, a, false);
                 pass("blur.horizontal", &self.horizontal, small, a, a, b, false);
@@ -1487,8 +1509,9 @@ impl Blurrer {
         // Those go from their slots to the filtered texture, then back to the
         // slots
         if let (false, Some((out, _, _)), Some(aside)) = (filtered.is_empty(), &self.filtered, &aside) {
-            pass("blur.noise", &self.filter, &filters, &texture_view, &texture_view, aside, true);
+            pass("blur.noise", &self.filter, filters, &texture_view, &texture_view, aside, true);
             drop(pass);
+            drop(shared.take());
             for (work, slot) in &filtered {
                 encoder.copy_texture_to_texture(
                     wgpu::TexelCopyTextureInfo { texture: out, mip_level: 0, origin: wgpu::Origin3d { x: work[0], y: work[1], z: 0 }, aspect: wgpu::TextureAspect::All },
