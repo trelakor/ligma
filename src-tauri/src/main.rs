@@ -326,6 +326,7 @@ fn main() {
             tabs::window_control,
             tabs::update_now,
             settings::get_settings,
+            toolbar::get_toolbar_layout,
             figma_flags::get_figma_flags,
             figma_flags::reload_figma_flags,
             figma_flags::export_figma_flags,
@@ -396,7 +397,7 @@ fn main() {
             home::init(&settings);
             figma_flags::init(&settings);
             new_home::init(&settings);
-            toolbar::init(&settings);
+            toolbar::init(app.handle(), &settings);
             adjustments::init(&settings);
             color_adjustments::init(&settings);
             ai_actions::init(&settings);

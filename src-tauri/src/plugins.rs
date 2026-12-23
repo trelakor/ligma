@@ -733,10 +733,23 @@ const PAGE_JS: &str = r##"(() => {
   const editorTypes = () =>
     ({ design: ["figma", "dev"], file: ["figma", "dev"], board: ["figjam"], slides: ["slides"], buzz: ["buzz"] })[location.pathname.split("/")[1]] ?? [];
 
+  // The Actions panel's search box, near its tab `tab`. The tabs are radio
+  // inputs, the search box the first text field after them. Figma's agent
+  // toolbar has a textarea, in the toolbar's place
+  const SEARCH = '[data-testid="quick-actions-search-input"], textarea, input:not([type="radio"]):not([type="checkbox"])';
+  const searchBox = (tab) => {
+    let root = tab;
+    while (root && !root.querySelector(SEARCH)) root = root.parentElement;
+    return root?.querySelector(SEARCH) ?? null;
+  };
+  // The Actions button on screen. Figma's agent toolbar draws others,
+  // hidden, for the modes not shown
+  // Hidden in Settings, it's still in the page (see toolbar.rs)
+  const actionsButton = () =>
+    [...document.querySelectorAll('[aria-label="Actions"]')].find((button) => (button.closest("[data-ligma-hidden-actions]")?.parentElement ?? button).offsetParent && getComputedStyle(button).visibility !== "hidden");
   // Closes the Actions panel, as Figma does when a plugin starts
   const closeActions = () => {
-    const button = [...document.querySelectorAll('[aria-label="Actions"]')].find((button) => button.offsetParent);
-    if (document.querySelector('[data-testid="tab-extensions"]')) button?.click();
+    if (document.querySelector('[data-testid="tab-extensions"]')) actionsButton()?.click();
   };
 
   // A menu like Figma's (the … and command menus) under `anchor`, an
@@ -1209,11 +1222,6 @@ const PAGE_JS: &str = r##"(() => {
     }
     return null;
   };
-  const panelRoot = (tab) => {
-    let root = tab;
-    while (root && !(root.querySelector("input") && actionsList(root))) root = root.parentElement;
-    return root;
-  };
   // View details: Figma's details view lives in the Actions panel, so this
   // opens Plugins & widgets there and picks View details from the plugin's
   // own … menu, kept out of sight. If its row isn't in the list, it
@@ -1225,7 +1233,7 @@ const PAGE_JS: &str = r##"(() => {
     const root = document.documentElement;
     root.classList.add("ligma-hide-options");
     try {
-      const actions = () => [...document.querySelectorAll('[aria-label="Actions"]')].find((button) => button.offsetParent)?.click();
+      const actions = () => actionsButton()?.click();
       // Another plugin's details are open, which has no way to the list
       // but back: close it to start over
       const details = () => document.querySelector('[data-testid="extension-details-view"]');
@@ -1248,9 +1256,9 @@ const PAGE_JS: &str = r##"(() => {
       const label = translate?.("qa.extensions.view_details") ?? "View details";
       for (const search of [false, true]) {
         if (search) {
-          const input = panelRoot(tab)?.querySelector("input");
+          const input = searchBox(tab);
           if (!input) return;
-          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, plugin.name);
+          Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), "value").set.call(input, plugin.name);
           input.dispatchEvent(new Event("input", { bubbles: true }));
           await wait(500);
           await until(rows, 3000);
@@ -1534,11 +1542,10 @@ const PAGE_JS: &str = r##"(() => {
     document.documentElement.classList.toggle("ligma-dev-filter", devOnly);
     filterOption();
     let box = document.getElementById("ligma-dev-plugins");
-    // The tabs are radio inputs, the search box the first other one
-    const SEARCH = 'input:not([type="radio"])';
     let root = tab;
-    while (root && !root.querySelector(SEARCH)) root = root.parentElement;
-    const query = (root?.querySelector(SEARCH)?.value ?? "").trim().toLowerCase();
+    const search = searchBox(tab);
+    while (root && search && !root.contains(search)) root = root.parentElement;
+    const query = (search?.value ?? "").trim().toLowerCase();
     // A search on All lists the saved plugins that match among its results,
     // so the development ones that match go first there
     onAll = !active && !!query && document.querySelector('[data-testid="tab-all"]')?.getAttribute("aria-selected") === "true";

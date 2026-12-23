@@ -849,10 +849,21 @@ const PAGE_JS: &str = r##"(() => {
     // shown, then the tab chosen last
     const fourth = tiles[COLUMNS * 3]?.cell;
     if (fourth) body.style.maxHeight = `${Math.floor(fourth.getBoundingClientRect().top - body.getBoundingClientRect().top) - 2}px`;
-    const box = anchor.getBoundingClientRect();
-    menu.style.left = `${Math.max(8, Math.min(innerWidth - menu.offsetWidth - 8, box.left + box.width / 2 - menu.offsetWidth / 2))}px`;
-    menu.style.top = `${Math.max(8, from ? Math.min(innerHeight - menu.offsetHeight - 8, box.bottom + 4) : box.top - menu.offsetHeight - 12)}px`;
-    if (from) menu.style.left = `${Math.max(8, box.right - menu.offsetWidth)}px`;
+    const box = window.__ligmaToolbarBox?.(anchor) ?? anchor.getBoundingClientRect();
+    const [width, height] = [menu.offsetWidth, menu.offsetHeight];
+    const across = (at) => `${Math.max(8, Math.min(innerWidth - width - 8, at))}px`;
+    const down = (at) => `${Math.max(8, Math.min(innerHeight - height - 8, at))}px`;
+    // Off the toolbar, on its canvas side, wherever it's been moved (see
+    // toolbar.rs)
+    const placed = from ? "" : (document.documentElement.getAttribute("data-ligma-toolbar") ?? "bottom");
+    if (from) [menu.style.left, menu.style.top] = [`${Math.max(8, box.right - width)}px`, down(box.bottom + 4)];
+    else if (/^(left|right)/.test(placed)) {
+      menu.style.left = across(placed.startsWith("left") ? box.right + 12 : box.left - width - 12);
+      menu.style.top = down(box.top + box.height / 2 - height / 2);
+    } else {
+      menu.style.left = across(box.left + box.width / 2 - width / 2);
+      menu.style.top = down(placed.startsWith("top") ? box.bottom + 12 : box.top - height - 12);
+    }
     // Held at its first height, so searching doesn't move it
     menu.style.height = `${menu.offsetHeight}px`;
     filter();
@@ -1235,15 +1246,21 @@ const PAGE_JS: &str = r##"(() => {
     requestAnimationFrame(next);
   };
 
-  // Keeps the button after Actions, as Figma draws its toolbar again
+  // Keeps the button after Actions, or where the toolbar's layout puts it
+  // (see toolbar.rs), as Figma draws its toolbar again
   const place = () => {
-    const actions = document.querySelector('[data-testid="Actions-tool"]');
+    // Figma's agent toolbar draws Dev Mode's Actions, hidden, first
+    const actions = [...document.querySelectorAll('[data-testid="Actions-tool"]')].find((button) => getComputedStyle(button).visibility !== "hidden") ?? document.querySelector('[data-testid="Actions-tool"]');
     const mine = button();
-    if (!state.on || !actions || !api()) {
+    const where = window.__ligmaToolbarEffects?.();
+    // Actions hidden in Settings is in a wrapper that isn't displayed
+    const after = where ? where.after : (actions?.closest("[data-ligma-hidden-actions]") ?? actions);
+    const parent = where ? where.parent : after?.parentElement;
+    if (!state.on || !parent || where?.hidden || !api()) {
       mine?.remove();
       return;
     }
-    if (mine && mine.previousElementSibling === actions) return;
+    if (mine && mine.parentElement === parent && (after ? mine.previousElementSibling === after : parent.firstElementChild === mine)) return;
     const made = mine ?? document.createElement("button");
     if (!mine) {
       made.type = "button";
@@ -1255,8 +1272,9 @@ const PAGE_JS: &str = r##"(() => {
       made.innerHTML = ICON;
       made.addEventListener("click", () => (menu ? closeMenu() : openMenu()));
     }
-    made.className = actions.className;
-    actions.after(made);
+    made.className = (actions ?? parent.querySelector("button"))?.className ?? made.className;
+    if (after) after.after(made);
+    else parent.prepend(made);
   };
 
   // ---------- Controls drawn as Figma's ----------
@@ -5398,8 +5416,10 @@ const PAGE_JS: &str = r##"(() => {
       } catch {}
       if (area && view) {
         const drawn = paint.drawn;
-        // Above Figma's toolbar, where its own bars go
-        const belt = document.querySelector('[data-testid="design-toolbelt-wrapper"]')?.getBoundingClientRect();
+        // Above Figma's toolbar, where its own bars go, while it's at the
+        // bottom (see toolbar.rs)
+        const placed = document.documentElement.getAttribute("data-ligma-toolbar");
+        const belt = !placed || placed.startsWith("bottom") ? document.querySelector('[data-testid="design-toolbelt-wrapper"]')?.getBoundingClientRect() : null;
         const key = [area.left, area.top, area.width, area.height, view.x, view.y, view.zoom, drawn?.canvas.width, belt?.top, belt?.left, belt?.width, innerHeight, current.frame].join();
         if (key !== paint.key) {
           paint.key = key;
@@ -14679,6 +14699,12 @@ const PAGE_JS: &str = r##"(() => {
   // first, from what's under it
   let restacking = false;
   const busy = () => restacking || repeating || disintegrating || crushing || filtering || filling || vectoring;
+  // An effect open, its preview on the canvas until it's applied or
+  // cancelled, or one about to be made again as its original changed, holds
+  // off a reload for the toolbar's layout (see toolbar.rs). Not for long
+  // after the change, as its layer may since be gone
+  const catchingUp = () => [...followed.values()].some((known) => known.changed && performance.now() - known.changed < 5000);
+  window.__ligmaEffectsBusy = () => !!busy() || catchingUp();
   // Not while an effect's open or the stack's being made, and then the
   // panel's drawn again, as a dropped row stays where it was dropped
   const refuse = (figma) => {
