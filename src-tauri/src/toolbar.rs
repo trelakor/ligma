@@ -648,8 +648,57 @@ const PAGE_JS: &str = r##"(() => {
   const unaside = (but = null) => {
     for (const menu of document.querySelectorAll(`[${ASIDE}]`)) if (menu !== but) menu.removeAttribute(ASIDE);
   };
-  // The canvas's edges, for the stylesheet, kept as panels open, close and
-  // change size, while the bars are off Figma's place
+  // Figma's own module loader
+  const requireFigma = () => {
+    let require = null;
+    try {
+      window.rspackChunk_figma_web_bundler.push([[Symbol("ligma")], {}, (r) => (require = r)]);
+    } catch {}
+    return require;
+  };
+  // Whether Figma's rulers show, which it draws in the canvas, along its
+  // top and left. Its preferences are looked for a few times at most, as
+  // that can read every module
+  const RULER = 20;
+  const PREFERENCES = /Error\("AppStateTsApi is null"\);return [\w$]+\.[\w$]+\.editorPreferences\(\)/;
+  let preferences = null;
+  let lookups = 0;
+  let lookedUp = -Infinity;
+  const rulersShow = () => {
+    if (!preferences && lookups < 3 && performance.now() - lookedUp > 2000) {
+      lookups++;
+      lookedUp = performance.now();
+      const require = requireFigma();
+      const text = (value) => Function.prototype.toString.call(value);
+      const id = Object.keys(require?.m ?? {}).find((id) => PREFERENCES.test(text(require.m[id])));
+      try {
+        if (id) preferences = Object.values(require(id)).find((value) => typeof value === "function" && PREFERENCES.test(text(value))) ?? null;
+      } catch {}
+    }
+    try {
+      return !!preferences?.().renderRulers.getCopy();
+    } catch {
+      return false;
+    }
+  };
+  // Figma hides the rulers while a panel is dragged wider, so they're read
+  // again once the pointer is let go
+  let pressed = false;
+  addEventListener("pointerdown", () => (pressed = true), { capture: true, passive: true });
+  for (const type of ["pointerup", "pointercancel", "blur"]) {
+    addEventListener(
+      type,
+      () => {
+        if (!pressed) return;
+        pressed = false;
+        if (watch) tick();
+      },
+      { capture: true, passive: true },
+    );
+  }
+  // The canvas's edges, inside its rulers, for the stylesheet, kept as
+  // panels open, close and change size, while the bars are off Figma's
+  // place
   let watch = null;
   const edges = () => {
     // The file's, the largest: panels have others. Ligma's own over it can
@@ -665,9 +714,10 @@ const PAGE_JS: &str = r##"(() => {
     }
     const box = canvas?.getBoundingClientRect();
     if (!box?.width) return;
+    if (!pressed || watch.ruler === null) watch.ruler = rulersShow() ? RULER : 0;
     const root = document.documentElement.style;
-    root.setProperty("--ligma-canvas-top", `${box.top}px`);
-    root.setProperty("--ligma-canvas-left", `${box.left}px`);
+    root.setProperty("--ligma-canvas-top", `${box.top + watch.ruler}px`);
+    root.setProperty("--ligma-canvas-left", `${box.left + watch.ruler}px`);
     root.setProperty("--ligma-canvas-right", `${innerWidth - box.right}px`);
     root.setProperty("--ligma-canvas-bottom", `${innerHeight - box.bottom}px`);
   };
@@ -677,7 +727,7 @@ const PAGE_JS: &str = r##"(() => {
     const usual = state.compact && inDesign() ? ZOOM : 1;
     const main = onEnd() && watch?.canvas && document.querySelector(MAIN);
     const length = main ? boxOf(main).height / scale : 0;
-    const room = main ? watch.canvas.getBoundingClientRect().height - 24 : 0;
+    const room = main ? watch.canvas.getBoundingClientRect().height - watch.ruler - 24 : 0;
     const to = length > 0 && room > 0 ? Math.max(0.5, Math.min(usual, Math.floor((room / length) * 100) / 100)) : usual;
     if (to === scale) return;
     scale = to;
@@ -715,7 +765,7 @@ const PAGE_JS: &str = r##"(() => {
     const moved = state.position !== "bottom" && inDesign();
     mark();
     if (moved && !watch) {
-      watch = { canvas: null, resize: new ResizeObserver(tick), mutations: new MutationObserver(tick) };
+      watch = { canvas: null, ruler: null, resize: new ResizeObserver(tick), mutations: new MutationObserver(tick) };
       watch.mutations.observe(document, { childList: true, subtree: true });
       addEventListener("resize", tick);
       tick();
@@ -887,10 +937,7 @@ const PAGE_JS: &str = r##"(() => {
   const findReact = () => {
     if (React || searches >= 3) return React;
     searches++;
-    let require = null;
-    try {
-      window.rspackChunk_figma_web_bundler.push([[Symbol("ligma")], {}, (r) => (require = r)]);
-    } catch {}
+    const require = requireFigma();
     for (const id in require?.m ?? {}) {
       const source = Function.prototype.toString.call(require.m[id]);
       if (source.length > 40000 || !source.includes("useSyncExternalStore") || !source.includes("forwardRef") || !source.includes("createElement")) continue;
