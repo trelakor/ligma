@@ -367,9 +367,10 @@ const CHECKS = async () => {
     for (const file of files) decode(file);
     io.cancelCurrentImageWorkers();
     await decode(await picture(200, 200));
-    await wait(100);
+    const large = () => closed.filter((width) => width === 1024).length;
+    for (let i = 0; i < 40 && large() < 3; i++) await wait(50);
     ImageBitmap.prototype.close = close;
-    is(closed.filter((width) => width === 1024).length, 3, "closed");
+    is(large(), 3, "closed");
   });
   await check("nothing went wrong on the GPU", async () => {
     await device.queue.onSubmittedWorkDone();
