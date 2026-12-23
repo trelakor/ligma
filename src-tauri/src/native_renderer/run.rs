@@ -2004,8 +2004,8 @@ fn keep_small(path: &std::path::Path, image: &image::RgbaImage, original: (u32, 
     }
 }
 
-/// Image fills' original bytes, those used longest ago going past
-/// `ENCODED_MOST`
+/// Image fills' original bytes that aren't on disk, those used longest ago
+/// going past `ENCODED_MOST`
 #[derive(Default)]
 struct Encoded {
     held: HashMap<String, (Arc<Vec<u8>>, u64)>,
@@ -2033,6 +2033,11 @@ impl Encoded {
     }
 
     fn insert(&mut self, hash: &str, bytes: Arc<Vec<u8>>) {
+        // Read again from disk in a millisecond or so, where Windows holds it
+        // too while there's room
+        if SPILLED.lock().unwrap().as_ref().is_some_and(|spilled| spilled.get(hash) == Some(&true)) {
+            return;
+        }
         self.uses += 1;
         self.bytes += bytes.len();
         if let Some((old, _)) = self.held.insert(hash.to_string(), (bytes, self.uses)) {

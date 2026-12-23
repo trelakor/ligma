@@ -6957,6 +6957,10 @@ impl Painter {
     /// it shows them, as those of places visited since would be for good
     fn sleep(&mut self) {
         self.fit_images_to(0, false);
+        // Units encoded for the last views: the next view after a rest this
+        // long would encode again most of them anyway
+        let fragments = std::mem::take(&mut self.fragments);
+        std::thread::spawn(move || drop(fragments));
         self.release();
     }
 

@@ -66,6 +66,19 @@ impl Encoding {
         Self::default()
     }
 
+    /// Ligma: gives back the room left in it, up to half of it as it grew,
+    /// for one that's kept
+    pub fn fit(&mut self) {
+        self.path_tags.shrink_to_fit();
+        self.path_data.shrink_to_fit();
+        self.draw_tags.shrink_to_fit();
+        self.draw_data.shrink_to_fit();
+        self.transforms.shrink_to_fit();
+        self.styles.shrink_to_fit();
+        self.resources.patches.shrink_to_fit();
+        self.resources.color_stops.shrink_to_fit();
+    }
+
     /// Returns `true` if the encoding is empty.
     pub fn is_empty(&self) -> bool {
         self.path_tags.is_empty()

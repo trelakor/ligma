@@ -1065,7 +1065,6 @@ impl Paths {
     /// Dev tools: the copies and what they take, and the same of the
     /// simplified paths
     pub fn bytes(&self) -> ((usize, usize), (usize, usize)) {
-        let el = std::mem::size_of::<kurbo::PathEl>();
         let paths = self.0.lock().unwrap();
         let copies = (paths.len(), paths.values().map(|(_, outline)| outline.bytes()).sum());
         drop(paths);
@@ -1073,7 +1072,7 @@ impl Paths {
         for shard in SIMPLE.iter() {
             for (_, made, _) in shard.lock().unwrap().values() {
                 simple.0 += 1;
-                simple.1 += made.as_ref().map_or(0, |made| made.0.elements().len() * el);
+                simple.1 += made.as_ref().map_or(0, |made| std::mem::size_of_val(&*made.0.points) + std::mem::size_of_val(&*made.0.ends));
             }
         }
         (copies, simple)
@@ -1612,7 +1611,97 @@ type SimpleKey = (usize, [u32; 4], u32, bool);
 
 /// Its lines, and how many parts the path had, unless it's too big to be
 /// made fewer
-type Simple = Option<Arc<(BezPath, usize)>>;
+type Simple = Option<Arc<(Lines, usize)>>;
+
+/// Closed contours of lines alone, in a third or less of the memory kurbo's
+/// path of them takes, as thousands are kept
+struct Lines {
+    points: Box<[kurbo::Point]>,
+    /// Where in `points` each contour ends
+    ends: Box<[u32]>,
+    bounds: kurbo::Rect,
+}
+
+impl Lines {
+    /// Those of `path`, of closed contours of lines alone
+    fn of(path: &BezPath) -> Self {
+        let (mut points, mut ends) = (Vec::with_capacity(path.elements().len()), Vec::new());
+        for element in path.elements() {
+            match *element {
+                kurbo::PathEl::MoveTo(p) | kurbo::PathEl::LineTo(p) => points.push(p),
+                kurbo::PathEl::ClosePath => ends.push(points.len() as u32),
+                kurbo::PathEl::QuadTo(..) | kurbo::PathEl::CurveTo(..) => unreachable!("lines alone"),
+            }
+        }
+        Self { points: points.into(), ends: ends.into(), bounds: kurbo::Shape::bounding_box(path) }
+    }
+
+    /// How many parts the path of them has
+    fn len(&self) -> usize {
+        self.points.len() + self.ends.len()
+    }
+
+    /// The path of them, moved by `by`
+    fn elements(&self, by: kurbo::Vec2) -> LineElements<'_> {
+        LineElements { points: &self.points, ends: self.ends.iter(), at: 0, end: None, by }
+    }
+
+    fn path(&self, by: kurbo::Vec2) -> BezPath {
+        let mut path = Vec::with_capacity(self.len());
+        path.extend(self.elements(by));
+        BezPath::from_vec(path)
+    }
+}
+
+struct LineElements<'a> {
+    points: &'a [kurbo::Point],
+    ends: std::slice::Iter<'a, u32>,
+    at: usize,
+    /// Where the contour it's in ends, none between two
+    end: Option<usize>,
+    by: kurbo::Vec2,
+}
+
+impl Iterator for LineElements<'_> {
+    type Item = kurbo::PathEl;
+
+    fn next(&mut self) -> Option<kurbo::PathEl> {
+        let starts = self.end.is_none();
+        if starts {
+            self.end = Some(*self.ends.next()? as usize);
+        } else if self.end == Some(self.at) {
+            self.end = None;
+            return Some(kurbo::PathEl::ClosePath);
+        }
+        let p = self.points[self.at] + self.by;
+        self.at += 1;
+        Some(if starts { kurbo::PathEl::MoveTo(p) } else { kurbo::PathEl::LineTo(p) })
+    }
+}
+
+impl kurbo::Shape for Lines {
+    type PathElementsIter<'iter> = LineElements<'iter>;
+
+    fn path_elements(&self, _tolerance: f64) -> LineElements<'_> {
+        self.elements(kurbo::Vec2::ZERO)
+    }
+
+    fn area(&self) -> f64 {
+        self.path(kurbo::Vec2::ZERO).area()
+    }
+
+    fn perimeter(&self, accuracy: f64) -> f64 {
+        self.path(kurbo::Vec2::ZERO).perimeter(accuracy)
+    }
+
+    fn winding(&self, point: kurbo::Point) -> i32 {
+        self.path(kurbo::Vec2::ZERO).winding(point)
+    }
+
+    fn bounding_box(&self) -> kurbo::Rect {
+        self.bounds
+    }
+}
 
 /// Shards of the paths simplified, by their key, with the path they're of
 /// held weakly, so one let go of isn't taken for another made where it was,
@@ -1646,7 +1735,7 @@ fn simple(path: &Arc<rt::Path>, bez: &impl kurbo::Shape, linear: Affine, toleran
             return simple.clone();
         }
     }
-    let made = simplified(bez, linear, tolerance, style, 0.0, false, SIMPLIFY_KEPT_MOST, glyph).map(Arc::new);
+    let made = simplified(bez, linear, tolerance, style, 0.0, false, SIMPLIFY_KEPT_MOST, glyph).map(|(path, had)| Arc::new((Lines::of(&path), had)));
     let mut shard = shard.lock().unwrap();
     if shard.len() >= SIMPLE_MOST {
         shard.clear();
@@ -2803,18 +2892,18 @@ impl<'a> Encoder<'a> {
         let source = self.source.as_ref().filter(|(_, bez)| std::ptr::addr_eq(Arc::as_ptr(bez), shape_at)).cloned();
         if let Some((path, bez)) = source {
             let c = transform.as_coeffs();
-            let (linear, moved) = (Affine::new([c[0], c[1], c[2], c[3], 0.0, 0.0]), Affine::translate((c[4], c[5])));
+            let (linear, moved) = (Affine::new([c[0], c[1], c[2], c[3], 0.0, 0.0]), kurbo::Vec2::new(c[4], c[5]));
             let made = simple(&path, &*bez, linear, tolerance, style, false);
             drop(simple_timer);
             match made {
-                Some(made) if made.0.elements().len() > RUNS_FROM && kurbo::Shape::bounding_box(&made.0).size().max_side() <= RUNS_MOST => {
-                    let lines = moved * made.0.clone();
+                Some(made) if made.0.len() > RUNS_FROM && made.0.bounds.size().max_side() <= RUNS_MOST => {
+                    let lines = made.0.path(moved);
                     match small_runs(&lines, style, cells) {
                         Some(runs) if runs.elements().len() < made.1 => {
                             self.kind = 3;
                             self.fill_shape(style, Affine::IDENTITY, brush, brush_at(Affine::IDENTITY), &runs)
                         }
-                        _ if made.0.elements().len() < made.1 => {
+                        _ if made.0.len() < made.1 => {
                             self.kind = 4;
                             self.fill_shape(style, Affine::IDENTITY, brush, brush_at(Affine::IDENTITY), &lines)
                         }
@@ -2824,8 +2913,9 @@ impl<'a> Encoder<'a> {
                         }
                     }
                 }
-                Some(made) if made.0.elements().len() < made.1 => {
+                Some(made) if made.0.len() < made.1 => {
                     self.kind = 4;
+                    let moved = Affine::translate(moved);
                     self.fill_shape(style, moved, brush, brush_at(moved), &made.0)
                 }
                 _ => {
@@ -2876,13 +2966,13 @@ impl<'a> Encoder<'a> {
             m.pre_rotate(glyph.rotation.unwrap_or(0.0).to_degrees(), None);
             let at = text * affine(&m);
             let c = at.as_coeffs();
-            let (linear, moved) = (Affine::new([c[0], c[1], c[2], c[3], 0.0, 0.0]), Affine::translate((c[4], c[5])));
+            let (linear, moved) = (Affine::new([c[0], c[1], c[2], c[3], 0.0, 0.0]), kurbo::Vec2::new(c[4], c[5]));
             let bez = self.paths.path(self.tree, path);
             let parts = bez.len();
             had += parts;
             let fill = fill_of(&self.tree.skia_path(path));
             match simple(path, &*bez, linear, tolerance, fill, true) {
-                Some(made) if made.0.elements().len() < parts => out.extend((moved * made.0.clone()).elements().iter().copied()),
+                Some(made) if made.0.len() < parts => out.extend(made.0.elements(moved)),
                 _ => out.extend(kurbo::Shape::path_elements(&*bez, 0.1).map(|element| at * element)),
             }
         }
@@ -2933,6 +3023,8 @@ impl<'a> Encoder<'a> {
         let cuts = self.cuts.take().unwrap_or_default();
         let soft = self.tree.info(place.id).blends;
         self.retained = false;
+        // Kept for as long as the view shows it
+        self.scene.encoding_mut().fit();
         let fragment = Fragment {
             scene: std::mem::replace(&mut self.scene, scene),
             level,
@@ -5561,6 +5653,24 @@ mod tests {
         let empty = Outline::of(&Path::new());
         assert_eq!(empty.path_elements(0.1).count(), 0);
         assert_eq!(empty.bounding_box(), BezPath::new().bounding_box());
+    }
+
+    #[test]
+    fn kept_lines_are_as_they_were_made() {
+        let mut path = BezPath::new();
+        for contour in 0..3 {
+            path.move_to((contour as f64, 0.1));
+            for step in 1..4 + contour {
+                path.line_to((step as f64 / 3.0, contour as f64 * 0.7));
+            }
+            path.close_path();
+        }
+        let lines = Lines::of(&path);
+        assert_eq!(lines.len(), path.elements().len());
+        assert_eq!(lines.path(kurbo::Vec2::ZERO), path);
+        assert_eq!(lines.bounding_box(), path.bounding_box());
+        assert_eq!(lines.path(kurbo::Vec2::new(0.3, -7.1)), Affine::translate((0.3, -7.1)) * path);
+        assert_eq!(Lines::of(&BezPath::new()).elements(kurbo::Vec2::ZERO).count(), 0);
     }
 
     #[test]
