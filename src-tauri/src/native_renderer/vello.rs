@@ -2166,6 +2166,18 @@ struct Depth {
 /// texture keeps its shape from one to the next
 const BLUR_ROW: i32 = 2048;
 
+/// How tall the texture blurs are drawn from is at most
+#[cfg(not(test))]
+pub fn blur_room() -> i32 {
+    8192
+}
+#[cfg(test)]
+pub static BLUR_ROOM_IN_TEST: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(8192);
+#[cfg(test)]
+pub fn blur_room() -> i32 {
+    BLUR_ROOM_IN_TEST.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Depth {
     /// Room for `width` by `height`, in rows `BLUR_ROW` wide, or wider for
     /// one that is
@@ -2176,7 +2188,7 @@ impl Depth {
             shelf.y += shelf.row;
             shelf.row = 0;
         }
-        if shelf.y + height > 8192 {
+        if shelf.y + height > blur_room() {
             return None;
         }
         let at = (shelf.x, shelf.y);

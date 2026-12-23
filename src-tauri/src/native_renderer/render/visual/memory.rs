@@ -208,3 +208,31 @@ fn tiles_moved_off() {
         assert!(before > 0 && after <= before + 10, "{test}: {before} MB of tiles at rest, but {after} MB after a pan away and back");
     });
 }
+
+/// Views whose blurs or images don't fit are drawn again coarser, once: not
+/// each time, as when the tiles between, which fit, had the next as fine as
+/// ever
+#[test]
+fn views_too_big_drawn_once() {
+    let test = "memory::views_too_big_drawn_once";
+    use crate::native_renderer::vello::BLUR_ROOM_IN_TEST;
+    let look = Look { size: (1600, 1000), ..super::scenes::first("dense") };
+    let look = look.zoomed(look.scale * 0.7).on_pixels();
+    let room = BLUR_ROOM_IN_TEST.swap(256, Ordering::Relaxed);
+    open("scenes/dense", true, |open| {
+        let stage = open.start(look);
+        stage.still();
+        let drawn = || [0, 1].map(|i| super::super::DRAWN_IN_TEST[i].load(Ordering::Relaxed));
+        let before = drawn();
+        for step in 1..40 {
+            stage.look(look.zoomed(look.scale * (1.0 - (step % 5) as f64 * 0.02)).on_pixels());
+            stage.still();
+        }
+        let after = drawn();
+        let (views, again) = (after[1] - before[1], (after[0] - before[0]) - (after[1] - before[1]));
+        println!("{test}: {views} views, {again} of them drawn again");
+        // 8 to 15 when tiles had it forgotten
+        assert!(views > 40 && again <= 3, "{test}: {again} of {views} views drawn again");
+    });
+    BLUR_ROOM_IN_TEST.store(room, Ordering::Relaxed);
+}

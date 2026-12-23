@@ -650,6 +650,10 @@ const SLOW_PASS: Duration = Duration::from_millis(30);
 /// Steps of a slow pass shorter than this aren't traced
 const SLOW_STEP: Duration = Duration::from_millis(3);
 
+/// Views Vello drew in tests, each time over that didn't fit and all told
+#[cfg(test)]
+static DRAWN_IN_TEST: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+
 /// Most times blurs' sources are drawn at half again to fit their textures
 const COARSEST_BLURS: u32 = 3;
 
@@ -1736,6 +1740,13 @@ pub struct Painter {
     /// fit their textures otherwise, and how tall those were last
     blur_coarser: u32,
     blur_rows: i32,
+    /// Both as views that didn't fit of about each size last took them at about each zoom, by
+    /// the quarter of a power of two the zoom's nearest, whether only part of
+    /// what's in them is drawn, and the power of two of their pixels.
+    /// Kept as one for all, each tile, which has room to spare, had the next
+    /// whole view drawn too fine to fit, then again: half a second for
+    /// nothing, each time, of a file of 1,900 images
+    coarser_at: HashMap<(i32, bool, u32), (u32, u32)>,
     /// Where blurs are drawn from while a patch of the whole view is drawn,
     /// see `Plan::blur_view`
     blur_view: Option<vello::kurbo::Rect>,
@@ -2074,6 +2085,7 @@ impl Painter {
             over_at: None,
             mid_at: None,
             blur_rows: 0,
+            coarser_at: Default::default(),
             vello_restarts: Vec::new(),
             vello_too_big: None,
             vello_cant: Default::default(),
@@ -4134,7 +4146,12 @@ impl Painter {
         if !self.pipelined {
             self.settle_tiles();
         }
+        let like = ((px.max(1e-6).log2() * 4.0).round() as i32, self.only.is_some(), (w.max(1) as u32 * h.max(1) as u32).ilog2());
+        // One that fit, or like none before, starts as the last did
+        (self.image_coarser, self.blur_coarser) = self.coarser_at.get(&like).copied().unwrap_or((self.image_coarser, self.blur_coarser));
         loop {
+            #[cfg(test)]
+            DRAWN_IN_TEST[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             match self.vello_render_at(left, top, phase, w, h, px, reach, budget, copy, kept) {
                 Err(why) if (why.starts_with("images need") || why == "images past Vello's atlas") && self.image_coarser < COARSEST_IMAGES => {
                     self.image_coarser += 1;
@@ -4145,13 +4162,19 @@ impl Painter {
                     trace(|| format!("  blurs a level coarser, {} in all, as {why}", self.blur_coarser));
                 }
                 done => {
+                    #[cfg(test)]
+                    DRAWN_IN_TEST[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     if done.is_ok() && self.image_coarser > 0 && self.atlas_used * 4 < ATLAS_MOST / 2 {
                         self.image_coarser -= 1;
                     }
                     // Back a level once they'd fit at it with room to spare
-                    if done.is_ok() && self.blur_coarser > 0 && self.blur_rows < 8192 / 8 {
+                    if done.is_ok() && self.blur_coarser > 0 && self.blur_rows < super::vello::blur_room() / 8 {
                         self.blur_coarser -= 1;
                     }
+                    match (self.image_coarser, self.blur_coarser) {
+                        (0, 0) => self.coarser_at.remove(&like),
+                        coarser => self.coarser_at.insert(like, coarser),
+                    };
                     return done;
                 }
             }
