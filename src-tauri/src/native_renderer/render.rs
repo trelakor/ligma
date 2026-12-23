@@ -688,10 +688,12 @@ const IN_VIEW: Duration = Duration::from_secs(2);
 /// How long a node's effects running holds up its next run
 const EFFECT_PATIENCE: Duration = Duration::from_secs(5);
 
-/// Whether as many effects' inputs as are read at once are being read,
-/// and if so has effect `key` run once fewer are, see `Painter::effects_later`
-fn reads_full(reading: &std::sync::atomic::AtomicUsize, later: &mut Vec<(String, f64)>, key: &str, width: f64) -> bool {
-    if reading.load(std::sync::atomic::Ordering::Relaxed) < EFFECT_READS {
+/// Whether effects' inputs not run yet take as much as they may with one of
+/// `bytes` more, and if so has effect `key` run once they take less, see
+/// `Painter::effects_later`
+fn inputs_full(inputs: &std::sync::atomic::AtomicUsize, bytes: usize, later: &mut Vec<(String, f64)>, key: &str, width: f64) -> bool {
+    let taken = inputs.load(std::sync::atomic::Ordering::Relaxed);
+    if taken == 0 || taken + bytes <= EFFECT_INPUTS {
         return false;
     }
     later.retain(|(waiting, _)| waiting != key);
@@ -699,10 +701,12 @@ fn reads_full(reading: &std::sync::atomic::AtomicUsize, later: &mut Vec<(String,
     true
 }
 
-/// Effects' inputs read back from the GPU at once at most. Each holds its
-/// texture and a copy of it till it's read, which with all a file has run
-/// as it opened came to 150 MB
-const EFFECT_READS: usize = 4;
+/// Bytes of effects' inputs drawn and not run yet at most, but for one
+/// bigger alone. Each holds its texture and a copy of it till it's read, then
+/// memory till the effects' thread comes to it, which with all a file has run
+/// as it opened came to hundreds of megabytes. A few are enough for that
+/// thread to never wait for one
+const EFFECT_INPUTS: usize = 24 << 20;
 
 /// How long an edit waits for custom effects it needs run before it's shown
 /// without them (see `effects_due`)
@@ -1154,6 +1158,21 @@ fn placeholders() -> usize {
 /// fetched, decoded and uploaded again and what draws them drawn again,
 /// blurrier then sharper
 const NEEDED_FOR: Duration = Duration::from_secs(10);
+/// How long an effect that's only run once has its images as big as it took
+/// them, past the budget. One run again is likely being edited, but as a
+/// file opens each runs once, and all of a file's together took hundreds of
+/// megabytes
+const RAN_ONCE_FOR: Duration = Duration::from_millis(500);
+
+/// What an effect ran on
+struct EffectImages {
+    /// When it last ran
+    at: Instant,
+    /// Whether it had drawn its node before
+    again: bool,
+    /// The images its node draws, and how wide
+    images: Vec<(String, f64)>,
+}
 
 /// Settings that trade memory for quality, which can be set by environment
 /// variable in a dev build to measure them
@@ -2007,8 +2026,10 @@ pub struct Painter {
     /// Effects' inputs being read back from the GPU, sent to their thread
     /// once they are
     reading: Arc<std::sync::atomic::AtomicUsize>,
-    /// Effects asked for while `EFFECT_READS` inputs were being read, run
-    /// as those are
+    /// Bytes of those, and of those read that haven't run yet
+    inputs: Arc<std::sync::atomic::AtomicUsize>,
+    /// Effects asked for while `EFFECT_INPUTS` of them were yet to run, run
+    /// as those have
     effects_later: Vec<(String, f64)>,
     /// Where each effect asked for keeps what it drew once its node is
     /// sent again as another (see `stand_in`)
@@ -2031,9 +2052,8 @@ pub struct Painter {
     effects_slow: Option<Instant>,
     held: std::collections::VecDeque<Msg>,
     /// The images each effect's node draws, and how wide, kept while the
-    /// effect is, as it runs again on them whenever the node changes, and
-    /// when it last did
-    effect_images: HashMap<String, (Instant, Vec<(String, f64)>)>,
+    /// effect is, as it runs again on them whenever the node changes
+    effect_images: HashMap<String, EffectImages>,
     /// Images made smaller than what's asked for them again takes, not had
     /// at that since
     lessened: std::collections::HashSet<String>,
@@ -2237,6 +2257,7 @@ impl Painter {
             effects_running: HashMap::new(),
             effects_again: HashMap::new(),
             reading: Arc::default(),
+            inputs: Arc::default(),
             effects_later: Vec::new(),
             effects_new: Vec::new(),
             effects_due: Vec::new(),
@@ -2317,7 +2338,7 @@ impl Painter {
             if reading {
                 self.gpu.context.check_async_work_completion();
             }
-            if !self.effects_later.is_empty() && self.reading.load(std::sync::atomic::Ordering::Relaxed) < EFFECT_READS {
+            if !self.effects_later.is_empty() && self.inputs.load(std::sync::atomic::Ordering::Relaxed) <= EFFECT_INPUTS / 2 {
                 for (key, width) in std::mem::take(&mut self.effects_later) {
                     self.effect(&key, width);
                 }
@@ -6390,14 +6411,17 @@ impl Painter {
             }
         }
         self.image_came_at = Instant::now();
-        if self.lessened.remove(&key) && upload && self.images_back < IMAGES_BACK_MOST {
+        // Had bigger for an effect to run on, not by the view, which needs it
+        // no bigger once that's run
+        let for_effect = self.effects_waiting.iter().any(|(.., on)| on.contains(&key));
+        if self.lessened.remove(&key) && upload && !for_effect && self.images_back < IMAGES_BACK_MOST {
             let (used, budget) = self.gpu.used_and_budget();
             let free = budget.saturating_sub(used) as usize;
             self.images_back = (self.images_back + img.bytes() * 4).min(IMAGES_BACK_MOST).min(free / 4);
         }
         if self.images.get(&key).is_some_and(|kept| kept.image.width() < img.image.width()) {
             self.grown.insert(key.clone(), Instant::now());
-            if self.shrunk.get(&key).is_some_and(|at| at.elapsed() < NEEDED_FOR) {
+            if !for_effect && self.shrunk.get(&key).is_some_and(|at| at.elapsed() < NEEDED_FOR) {
                 self.floors.insert(key.clone(), self.zoom.0.to_bits());
             }
         }
@@ -6416,7 +6440,10 @@ impl Painter {
         // again. The same image only sharper leaves thumbs of what drew it
         // as they are
         let sharper = !key.starts_with(RENDER) && !key.starts_with(EFFECT) && self.images.get(&key).is_some_and(|kept| !kept.stale && kept.area == img.area);
-        let drew = self.image_units.remove(&key).unwrap_or_default();
+        // Made smaller from what's here, still as big as what's drawn takes
+        // it, all that's drawn stays as it is
+        let smaller = sharper && !upload;
+        let drew = if smaller { Default::default() } else { self.image_units.remove(&key).unwrap_or_default() };
         if sharper {
             for unit in drew {
                 self.version_next += 1;
@@ -6472,6 +6499,10 @@ impl Painter {
             self.images.insert(last, Img { stale: true, ..img.clone() });
         }
         self.images.insert(key.clone(), img);
+        if smaller {
+            self.update_memory();
+            return;
+        }
         {
             let _span = super::span::span("drop tiles");
             self.drop_tiles(&areas);
@@ -7117,13 +7148,13 @@ impl Painter {
         // Past the budget not once they've run, as they take them at their
         // full size however far out the view is, a file's worth of them each
         // time it's opened. They're had again first if they do run again
-        let ran = |effect: &str, at: &Instant| (budget == 0 || at.elapsed() >= NEEDED_FOR) && !self.effects_waiting.iter().any(|(waiting, ..)| waiting == effect);
-        for (effect, (at, images)) in &self.effect_images {
-            if !need.contains_key(effect) || total > budget && ran(effect, at) {
+        let ran = |effect: &str, on: &EffectImages| (budget == 0 || on.at.elapsed() >= if on.again { NEEDED_FOR } else { RAN_ONCE_FOR }) && !self.effects_waiting.iter().any(|(waiting, ..)| waiting == effect);
+        for (effect, on) in &self.effect_images {
+            if !need.contains_key(effect) || total > budget && ran(effect, on) {
                 continue;
             }
             let (shown, close) = (in_view.contains(effect), fine_use.contains(effect));
-            for (key, width) in images {
+            for (key, width) in &on.images {
                 let entry = need.entry(key.clone()).or_insert(0.0);
                 *entry = entry.max(*width);
                 if need_now.contains_key(effect) {
@@ -8745,9 +8776,6 @@ impl Painter {
             let _ = self.effects.send(Job::Resize { key: key.to_string(), width });
             return;
         }
-        if reads_full(&self.reading, &mut self.effects_later, key, width) {
-            return;
-        }
         let chain = owner_node.shaders();
         let (w, h) = (node.size.0 as f32, node.size.1 as f32);
         let transform = node.transform;
@@ -8761,6 +8789,9 @@ impl Painter {
         // A pixel a unit, unless that's more than a GPU texture takes
         let scale = (RENDER_LIMIT as f32 / w.max(h)).min(1.0);
         let (pw, ph) = ((w * scale).ceil().max(1.0) as i32, (h * scale).ceil().max(1.0) as i32);
+        if inputs_full(&self.inputs, (pw * ph * 4) as usize, &mut self.effects_later, key, width) {
+            return;
+        }
         // Its own memory, given back as soon as it's read
         let Some(mut surface) = self.gpu.own_surface(pw, ph, 1) else {
             return;
@@ -8786,7 +8817,7 @@ impl Painter {
         }
         let vram = if tracing() { self.gpu.used() >> 20 } else { 0 };
         trace(|| format!("effect input {key} {pw}x{ph} vram={vram}"));
-        self.read_for_effects(&mut surface, Run { key: key.to_string(), node: id, chain, pixels: Vec::new(), width: pw as u32, height: ph as u32, scale, shown: width });
+        self.read_for_effects(&mut surface, Run { key: key.to_string(), node: id, chain, pixels: Vec::new(), width: pw as u32, height: ph as u32, scale, shown: width, _input: None });
     }
 
     /// Hands what's drawn on `surface` to the effects' thread as `run`'s
@@ -8799,6 +8830,7 @@ impl Painter {
         let info = ImageInfo::new((w, h), ColorType::RGBA8888, AlphaType::Premul, None);
         let (effects, reading) = (self.effects.clone(), self.reading.clone());
         reading.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let run = Run { _input: Some(super::effects::Input::new((w * h * 4) as usize, &self.inputs)), ..run };
         surface.async_rescale_and_read_pixels(&info, skia_safe::IRect::from_wh(w, h), skia_safe::image::RescaleGamma::Src, skia_safe::image::RescaleMode::Nearest, move |read| {
             reading.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             let Some(read) = read else {
@@ -8845,15 +8877,15 @@ impl Painter {
             let _ = self.effects.send(Job::Resize { key: key.to_string(), width });
             return;
         }
-        if effect.child.is_some() && reads_full(&self.reading, &mut self.effects_later, key, width) {
-            return;
-        }
         let Some(inverse) = effect.to.invert() else {
             return;
         };
         let area = effect.area;
         let scale = (RENDER_LIMIT as f32 / area.width().max(area.height())).min(1.0);
         let (pw, ph) = ((area.width() * scale).ceil().max(1.0) as i32, (area.height() * scale).ceil().max(1.0) as i32);
+        if effect.child.is_some() && inputs_full(&self.inputs, (pw * ph * 4) as usize, &mut self.effects_later, key, width) {
+            return;
+        }
         // A shader fill runs on nothing
         let mut sharper = Vec::new();
         let surface = match effect.child {
@@ -8878,7 +8910,8 @@ impl Painter {
                 // what it drew then is shown till they're back, rather than
                 // what it draws on small copies of them
                 let gone: Vec<(String, f64)> = used.iter().filter(|(image, width)| self.is_lessened(image, *width)).cloned().collect();
-                self.effect_images.insert(key.to_string(), (Instant::now(), used));
+                let again = self.images.contains_key(key);
+                self.effect_images.insert(key.to_string(), EffectImages { at: Instant::now(), again, images: used });
                 let images = if images.is_empty() && self.images.contains_key(key) { gone } else { images };
                 if !images.is_empty() {
                     // Asked for still: run again once one of those images comes,
@@ -8906,7 +8939,7 @@ impl Painter {
         // Wanted again if it's been let go of since it last ran, as by an
         // undo or another tab, which would have it skipped
         self.kept.lock().unwrap().stale.remove(key);
-        let run = Run { key: key.to_string(), node: effect.node, chain: effect.chain, pixels: Vec::new(), width: pw as u32, height: ph as u32, scale, shown: width };
+        let run = Run { key: key.to_string(), node: effect.node, chain: effect.chain, pixels: Vec::new(), width: pw as u32, height: ph as u32, scale, shown: width, _input: None };
         match surface {
             Some(mut surface) => self.read_for_effects(&mut surface, run),
             None => {

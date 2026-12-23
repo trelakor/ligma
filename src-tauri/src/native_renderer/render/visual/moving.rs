@@ -303,6 +303,7 @@ fn laps(test: &str, size: (u32, u32), far: i32) {
     let look = Look { size, ..super::scenes::first("dense") }.on_pixels();
     open("scenes/dense", true, |open| {
         let drawn = || TILES_DRAWN.each_ref().map(|count| count.load(Ordering::Relaxed));
+        let opened = drawn();
         let stage = open.start(look);
         stage.still();
         let mut laps = Vec::new();
@@ -317,7 +318,8 @@ fn laps(test: &str, size: (u32, u32), far: i32) {
             laps.push([after[0] - before[0], after[1] - before[1]]);
         }
         println!("{test}: tiles drawn in each lap, and of those again at the view's level: {laps:?}");
-        if laps[0][0] == 0 || laps.iter().any(|lap| lap[1] > 0) {
+        // The first lap's may all have been drawn ahead before it began
+        if drawn()[0] == opened[0] || laps.iter().any(|lap| lap[1] > 0) {
             fail(test, &[], &format!("tiles drawn in each lap, and of those again at the view's level, which should be none: {laps:?}"));
         }
     });

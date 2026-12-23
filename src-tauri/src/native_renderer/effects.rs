@@ -5,6 +5,7 @@
 //! so another size of it doesn't run them again
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -118,6 +119,28 @@ pub struct Run {
     pub scale: f32,
     /// Pixels wide it's shown at, which its result is kept about the size of
     pub shown: f64,
+    /// Its input counted as in memory till it's run
+    pub _input: Option<Input>,
+}
+
+/// An input's bytes, counted in what all those not run yet take till it's
+/// dropped
+pub struct Input {
+    bytes: usize,
+    all: Arc<AtomicUsize>,
+}
+
+impl Input {
+    pub fn new(bytes: usize, all: &Arc<AtomicUsize>) -> Self {
+        all.fetch_add(bytes, Ordering::Relaxed);
+        Self { bytes, all: all.clone() }
+    }
+}
+
+impl Drop for Input {
+    fn drop(&mut self) {
+        self.all.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
 }
 
 /// Effect code by name, from the page
@@ -195,6 +218,7 @@ fn run(mut host: Host, jobs: Receiver<Job>, messages: Sender<Msg>, fetch: Fetch,
             // Moving a node asks again each frame, and what it was a frame
             // ago would show it going back there once it's stopped
             if matches!(job, Job::Run(_)) && kept.lock().unwrap().stale.remove(&key) {
+                drop(job);
                 let _ = messages.send(Msg::Skipped(key));
                 continue;
             }
