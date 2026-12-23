@@ -5269,7 +5269,7 @@ const CROP_TEXELS: f64 = 4.0;
 const CROP_GRID: f64 = 64.0;
 
 /// Part of an image past which it's put in Vello's atlas whole
-const CROP_WORTH: f64 = 0.75;
+pub const CROP_WORTH: f64 = 0.75;
 
 /// Views a part of an image no view's drawn is kept for, see `Vello::part`
 const PART_VIEWS: u64 = 4;

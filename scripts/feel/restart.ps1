@@ -35,5 +35,8 @@ $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=9222"
 $env:LIGMA_NATIVE_DEV = "1"
 if ($Trace) { $env:LIGMA_NATIVE_TRACE = "1" } else { Remove-Item Env:LIGMA_NATIVE_TRACE -ErrorAction SilentlyContinue }
 if ($Vello) { $env:LIGMA_NATIVE_VELLO = "1" } else { Remove-Item Env:LIGMA_NATIVE_VELLO -ErrorAction SilentlyContinue }
+# Ligma and its pages start at this shell's priority, which something may have
+# lowered
+(Get-Process -Id $PID).PriorityClass = "Normal"
 if ($Exe) { Start-Process $Exe } else { Start-Process "$release\ligma.exe" }
 "started"

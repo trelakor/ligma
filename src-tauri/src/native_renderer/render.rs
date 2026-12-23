@@ -3926,10 +3926,11 @@ impl Painter {
         for (cell, wanted) in wanted.iter_mut().enumerate() {
             *wanted &= held[cell] <= BATCH_UNITS;
         }
-        // The images each tile draws and the room they take, where units
-        // drew them last, or the unit for those not drawn yet the tree says
-        // draw images, which could be of any size
-        let mut images: [Vec<(u64, u64)>; BATCH_CELLS] = std::array::from_fn(|_| Vec::new());
+        // The images each tile draws, with the room what it shows of each
+        // takes and the room all of it would, where units drew them last. For
+        // those not drawn yet, the unit, if the tree says it draws images,
+        // which could be of any size
+        let mut images: [Vec<(u64, u64, u64)>; BATCH_CELLS] = std::array::from_fn(|_| Vec::new());
         let hash = |what: &dyn Fn(&mut std::collections::hash_map::DefaultHasher)| {
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             what(&mut hasher);
@@ -3947,16 +3948,22 @@ impl Painter {
                         if from > to || from_y > to_y {
                             continue;
                         }
-                        let image = (hash(&|hasher| key.hash(hasher)), self.atlas_room(key, width * (px / drawn_px.max(1e-6)) as f64));
+                        let id = hash(&|hasher| key.hash(hasher));
+                        let whole = self.atlas_room(key, width * (px / drawn_px.max(1e-6)) as f64);
                         for y in from_y..=to_y {
                             for x in from..=to {
-                                images[cell(x, y)].push(image);
+                                // About as much of it as shows in the tile
+                                let area = TileKey { x: first.x + x, y: first.y + y, ..first }.area();
+                                let across = at.right.min(area.right) - at.left.max(area.left);
+                                let down = at.bottom.min(area.bottom) - at.top.max(area.top);
+                                let shown = (across.max(0.0) * down.max(0.0)) as f64 / (at.width() as f64 * at.height() as f64).max(1e-12);
+                                images[cell(x, y)].push((id, (whole as f64 * shown.min(1.0)) as u64, whole));
                             }
                         }
                     }
                 }
                 None if unit.custom || unit.place.as_ref().is_none_or(|place| self.tree.as_ref().is_none_or(|tree| tree.draws_images(place.id))) => {
-                    let image = (hash(&|hasher| (unit.slot, unit.section).hash(hasher)), BATCH_IMAGES);
+                    let image = (hash(&|hasher| (unit.slot, unit.section).hash(hasher)), BATCH_IMAGES, BATCH_IMAGES);
                     for y in top..=bottom {
                         for x in left..=right {
                             images[cell(x, y)].push(image);
@@ -3967,8 +3974,12 @@ impl Painter {
             }
         }
         let room = |cells: &mut dyn Iterator<Item = (i32, i32)>| {
-            let mut counted = IdSet::<u64>::default();
-            cells.flat_map(|(x, y)| &images[cell(x, y)]).filter(|(id, _)| counted.insert(*id)).map(|(_, room)| room).sum::<u64>()
+            let mut parts = IdMap::<u64, (u64, u64)>::default();
+            for (id, part, whole) in cells.flat_map(|(x, y)| &images[cell(x, y)]) {
+                parts.entry(*id).or_insert((0, *whole)).0 += part;
+            }
+            // Shown for the most part, it's there whole (see `Encoder::put`)
+            parts.values().map(|&(part, whole)| if part as f64 > whole as f64 * super::vello::CROP_WORTH { whole } else { part }).sum::<u64>()
         };
         for (w, h) in BATCHES {
             for y in 1 - h..=0 {
