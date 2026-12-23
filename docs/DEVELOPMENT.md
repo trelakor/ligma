@@ -122,6 +122,7 @@ scripts/feel/restart.ps1 -Trace         # builds, starts Ligma with its renderer
 python scripts/feel/ready.py            # waits for the file
 python scripts/feel/t_suite.py native   # pans, zooms, selects, drags, types, pastes images
 python scripts/feel/t_more.py native    # color picker drags, resizes, drawing, zooming
+python scripts/feel/t_open.py           # what opening the file costs, on a slow connection
 python scripts/feel/t_fill.py native    # shader fills picked from the fill picker
 python scripts/feel/t_shader.py native  # shader effects applied, scrubbed and switched
 python scripts/feel/t_pop.py native     # how long the view keeps changing once a pan or zoom stops
