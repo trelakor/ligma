@@ -22,6 +22,13 @@
 ///   with `many` takes every module it matches, not only the first
 /// - `arrived(match)` says whether a module `match` accepts has already
 ///   loaded, so it's too late to patch it
+/// - `look(visit)` is for what's only read, found in the modules loaded so
+///   far: `visit(source, id, require)` has each once, or again if it gives
+///   `false`. `soon()` goes through those not visited yet a few
+///   milliseconds at a time while the page is idle, as going through all of
+///   them at once, 52 MB of source, froze it for 10 ms a text looked for,
+///   just as a file opened. `now()` does go through them at once, for what
+///   can't wait, as a click
 pub const PAGE_JS: &str = r##"(() => {
   if (location.hostname !== "www.figma.com" || window.top !== window || window.__ligmaModules) return;
   const GLOBAL = "rspackChunk_figma_web_bundler";
@@ -170,7 +177,65 @@ pub const PAGE_JS: &str = r##"(() => {
     true,
   );
 
+  let loaded = null;
+  const require = () => {
+    if (!loaded) {
+      try {
+        window[GLOBAL]?.push([[Symbol("ligma")], {}, (given) => (loaded = given)]);
+      } catch {}
+    }
+    return loaded?.m ? loaded : null;
+  };
+  // How long a look goes on for at a time, whether the page is idle or has
+  // been busy for `LOOK_WAIT`, and how often it looks for modules come since
+  const LOOK_FOR = 4;
+  const LOOK_BUSY = 2;
+  const LOOK_WAIT = 200;
+  const LOOK_AGAIN = 2000;
+  const look = (visit) => {
+    const seen = new Set();
+    let ids = [];
+    let at = 0;
+    let going = false;
+    let listed = -Infinity;
+    const list = () => {
+      listed = performance.now();
+      ids = Object.keys(require()?.m ?? {}).filter((id) => !seen.has(id));
+      at = 0;
+    };
+    const next = () => {
+      const id = ids[at++];
+      if (seen.has(id)) return;
+      seen.add(id);
+      let again = false;
+      try {
+        again = visit(Function.prototype.toString.call(loaded.m[id]), id, loaded) === false;
+      } catch {}
+      if (again) seen.delete(id);
+    };
+    const later = () => (window.requestIdleCallback ? requestIdleCallback(slice, { timeout: LOOK_WAIT }) : setTimeout(slice, 30));
+    const slice = (deadline) => {
+      const till = performance.now() + (deadline && !deadline.didTimeout ? Math.min(LOOK_FOR, deadline.timeRemaining()) : LOOK_BUSY);
+      while (at < ids.length && performance.now() < till) next();
+      going = at < ids.length;
+      if (going) later();
+    };
+    return {
+      soon: () => {
+        if (going || performance.now() - listed < LOOK_AGAIN) return;
+        list();
+        going = ids.length > 0;
+        if (going) later();
+      },
+      now: () => {
+        list();
+        while (at < ids.length) next();
+      },
+    };
+  };
+
   window.__ligmaModules = {
+    look,
     patch: (more) => {
       patches.push(...more);
       if (!hooked) hook();

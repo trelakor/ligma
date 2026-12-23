@@ -171,6 +171,24 @@ const PAGE_JS: &str = r##"(() => {
     menu: (exports) => values(exports).find((value) => typeof value === "function" && value.length === 1 && String(value).includes("GetFullscreenMenuItems")),
   };
 
+  // Looks through a module for what's still missing. `false` where it has
+  // one, but not yet as it's needed
+  const visit = (source, id) => {
+    let whole = true;
+    seen.add(id);
+    for (const name of Object.keys(SIGNS)) {
+      if (found[name] || !SIGNS[name](source)) continue;
+      try {
+        const picked = PICK[name](figmaRequire(id), source);
+        if (picked) found[name] = picked;
+        else whole = false;
+      } catch {
+        whole = false;
+      }
+    }
+    if (!whole) seen.delete(id);
+    return whole;
+  };
   // Looks through the modules loaded since last time for the ones still
   // missing. True once all are found
   const scan = () => {
@@ -187,18 +205,7 @@ const PAGE_JS: &str = r##"(() => {
     if (!modules) return false;
     for (const id of Object.keys(modules)) {
       if (seen.has(id)) continue;
-      seen.add(id);
-      const source = Function.prototype.toString.call(modules[id]);
-      for (const name of missing) {
-        if (found[name] || !SIGNS[name](source)) continue;
-        try {
-          const picked = PICK[name](figmaRequire(id), source);
-          if (picked) found[name] = picked;
-          else seen.delete(id);
-        } catch {
-          seen.delete(id);
-        }
-      }
+      visit(Function.prototype.toString.call(modules[id]), id);
     }
     return ESSENTIAL.every((name) => found[name]);
   };
@@ -715,9 +722,16 @@ const PAGE_JS: &str = r##"(() => {
 
   // Finds Figma's modules once the editor is up, so the first key press
   // doesn't wait on it, while there are shortcuts to change
+  let looking = null;
   const ready = () => {
     if (!Object.keys(state.figma ?? {}).length) return;
-    if (scan() && rawTable()) {
+    // In the page's idle time, where a key press can't wait for it
+    looking ??= window.__ligmaModules?.look((source, id, require) => {
+      figmaRequire = require;
+      return visit(source, id);
+    });
+    looking?.soon();
+    if (ESSENTIAL.every((name) => found[name]) && rawTable()) {
       build();
       wrap();
       refresh();

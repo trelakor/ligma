@@ -11,19 +11,22 @@
   if (window.__ligmaNative) return "ready";
   if (location.hostname !== "www.figma.com" || window.top !== window) return "unavailable";
 
-  // Figma's modules: `require` and each module's source, for those whose
-  // source has `marker`
+  // Figma's modules by what their source has, found in the page's idle time
+  // (see `look` in modules.rs), so none may be there at first
+  const PACKAGER = "_tryS3ArtifactFallback";
+  const STATUSES = "knownCodeComponentIds(){";
+  const PREFERENCES = "get activeCanvasPixelPreview(){";
+  const CANVAS_VIEW = "get shouldStayZoomedToFit(){";
+  const marked = new Map([PACKAGER, STATUSES, PREFERENCES, CANVAS_VIEW].map((marker) => [marker, []]));
   let figmaRequire;
+  let looking = null;
   const modulesWith = (marker) => {
-    if (!figmaRequire) window.rspackChunk_figma_web_bundler?.push([[Symbol("ligma")], {}, (r) => (figmaRequire = r)]);
-    if (!figmaRequire?.m) return [];
-    const ids = [];
-    for (const id of Object.keys(figmaRequire.m)) {
-      try {
-        if (Function.prototype.toString.call(figmaRequire.m[id]).includes(marker)) ids.push(id);
-      } catch {}
-    }
-    return ids;
+    looking ??= window.__ligmaModules?.look((source, id, require) => {
+      figmaRequire = require;
+      for (const [marker, ids] of marked) if (source.includes(marker)) ids.push(id);
+    });
+    looking?.soon();
+    return marked.get(marker);
   };
   // The first of the exports of modules with `marker` that has a function
   // `name`. Only modules Figma has loaded already are asked for
@@ -42,9 +45,9 @@
   // Figma's packager of custom effects' code, found among its modules by
   // what it does. Figma loads it some time after the file opens, so till
   // it's found it's looked for again, now and then
+  const SOUGHT_AGAIN = 500;
   let packager = null;
   let packagerSought = -Infinity;
-  let packagerWait = 1000;
   // The export of a module with `marker` that's a class with method `name`
   const classWith = (marker, name) => {
     for (const id of modulesWith(marker)) {
@@ -60,21 +63,18 @@
   // Figma exports the packager's class and makes the one it uses when it
   // first needs it, with a store for each effect's status, as made here
   const madePackager = () => {
-    const Packager = classWith("_tryS3ArtifactFallback", "ensurePackaged");
-    const Store = Packager && classWith("knownCodeComponentIds(){", "setStatus");
+    const Packager = classWith(PACKAGER, "ensurePackaged");
+    const Store = Packager && classWith(STATUSES, "setStatus");
     try {
       return Store ? new Packager(new Store()) : null;
     } catch {
       return null;
     }
   };
-  // Each look reads every module's source, so it's made less often while
-  // it's not found, up to every half a minute
   const effectPackager = () => {
-    if (!packager && performance.now() - packagerSought > packagerWait) {
+    if (!packager && performance.now() - packagerSought > SOUGHT_AGAIN) {
       packagerSought = performance.now();
-      packager = exportWith("_tryS3ArtifactFallback", "ensurePackaged") ?? madePackager();
-      packagerWait = Math.min(packagerWait * 2, 30000);
+      packager = exportWith(PACKAGER, "ensurePackaged") ?? madePackager();
     }
     return packager;
   };
@@ -85,10 +85,10 @@
   let previewState = null;
   let previewSought = -Infinity;
   const figmaState = () => {
-    if (!previewState && performance.now() - previewSought > 5000) {
+    if (!previewState?.view && performance.now() - previewSought > SOUGHT_AGAIN) {
       previewSought = performance.now();
-      const prefs = exportWith("get activeCanvasPixelPreview(){", "editorPreferences");
-      if (prefs) previewState = { prefs, view: exportWith("get shouldStayZoomedToFit(){", "canvasViewState") };
+      const prefs = previewState?.prefs ?? exportWith(PREFERENCES, "editorPreferences");
+      if (prefs) previewState = { prefs, view: exportWith(CANVAS_VIEW, "canvasViewState") };
     }
     return previewState;
   };

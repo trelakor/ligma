@@ -985,9 +985,8 @@ const PAGE_JS: &str = r##"(() => {
 
   // Figma's own code for saved plugins, found by text in its modules like
   // `RUNNER_JS` finds its plugin host. Each piece is looked up when first
-  // needed, as some load with the panels that use them. One pass over the
-  // modules not yet looked through looks for all that are missing, at most
-  // every 5 seconds unless `now`, for a click
+  // needed, as some load with the panels that use them, in the page's idle
+  // time unless `now`, for a click
   const SIGNS = {
     store: "This API is intended only for debugging",
     runner: "runExtensionMenuAction: Expected PluginsMenuArgs",
@@ -1001,51 +1000,36 @@ const PAGE_JS: &str = r##"(() => {
     livegraph: "[livegraph] userId changed after",
     views: '"SavedResources",["orgId"]',
   };
-  let figmaRequire = null;
   const modules = {};
-  const seen = new Set();
-  let scanned = -Infinity;
+  let looking = null;
+  const visit = (source, id, require) => {
+    for (const name of Object.keys(SIGNS)) {
+      if (modules[name] || !source.includes(SIGNS[name])) continue;
+      // What the module calls `alias.name`, imported from another
+      const load = source.match(/^[^(]*\([\w$]+,[\w$]+,([\w$]+)\)/)?.[1];
+      const quote = (name) => name.replace(/\$/g, "\\$");
+      const resolve = (alias, name) => {
+        const module = load && source.match(new RegExp(`[,;\\s]${quote(alias)}=${quote(load)}\\((\\d+)\\)`))?.[1];
+        return module && require(module)[name];
+      };
+      // What the module calls `(0,alias.name)(…)` in the part matching
+      // `pattern`, with the alias and name captured in pairs
+      const imported = (pattern) => {
+        const match = source.match(pattern);
+        if (!match) return [];
+        const values = [];
+        for (let i = 1; i < match.length; i += 2) values.push(resolve(match[i], match[i + 1]));
+        return values;
+      };
+      modules[name] = { exports: require(id), source, resolve, imported };
+      schedule();
+    }
+  };
   const figmaModule = (key, now = false) => {
     if (modules[key]) return modules[key];
-    if (!now && performance.now() - scanned < 5000) return null;
-    scanned = performance.now();
-    if (!figmaRequire) {
-      const chunks = globalThis.rspackChunk_figma_web_bundler ?? globalThis.webpackChunk_figma_web_bundler;
-      try {
-        chunks?.push([[Symbol("ligma")], {}, (r) => { figmaRequire = r; }]);
-      } catch {}
-    }
-    const require = figmaRequire;
-    if (!require?.m) return null;
-    const missing = Object.keys(SIGNS).filter((name) => !modules[name]);
-    for (const id of Object.keys(require.m)) {
-      // Each module's looked through once, as what's missing only shrinks,
-      // and all of them again for one that's never found stalled the page
-      // some 100 ms every time
-      if (seen.has(id)) continue;
-      seen.add(id);
-      const source = String(require.m[id]);
-      for (const name of missing) {
-        if (modules[name] || !source.includes(SIGNS[name])) continue;
-        // What the module calls `alias.name`, imported from another
-        const load = source.match(/^[^(]*\([\w$]+,[\w$]+,([\w$]+)\)/)?.[1];
-        const quote = (name) => name.replace(/\$/g, "\\$");
-        const resolve = (alias, name) => {
-          const module = load && source.match(new RegExp(`[,;\\s]${quote(alias)}=${quote(load)}\\((\\d+)\\)`))?.[1];
-          return module && require(module)[name];
-        };
-        // What the module calls `(0,alias.name)(…)` in the part matching
-        // `pattern`, with the alias and name captured in pairs
-        const imported = (pattern) => {
-          const match = source.match(pattern);
-          if (!match) return [];
-          const values = [];
-          for (let i = 1; i < match.length; i += 2) values.push(resolve(match[i], match[i + 1]));
-          return values;
-        };
-        modules[name] = { exports: require(id), source, resolve, imported };
-      }
-    }
+    looking ??= window.__ligmaModules?.look(visit);
+    if (now) looking?.now();
+    else looking?.soon();
     return modules[key] ?? null;
   };
   const functionText = (fn) => Function.prototype.toString.call(fn);

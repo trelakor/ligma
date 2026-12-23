@@ -20,43 +20,37 @@ pub const PAGE_JS: &str = r##"(() => {
   // page) and the function its pictures in the top right follow people
   // with, found by text in their modules, as seen on 2026-11-11:
   // `function(user, mySessionID, dispatch, inPrototype, multiplayer,
-  // presenter, onPresenter)`, which calls `observeUser(sessionID)`. One pass
-  // over the modules (some 60 ms) looks for what's missing, at most every 5
-  // seconds unless `now`, for a click
+  // presenter, onPresenter)`, which calls `observeUser(sessionID)`. Looked
+  // for in the page's idle time unless `now`, for a click
   const SIGNS = {
     store: "This API is intended only for debugging",
     follow: '"spotlight.prototype_observation_started"',
   };
-  let figmaRequire = null;
   const found = {};
-  let scanned = -Infinity;
-  const figma = (now = false) => {
-    if (found.store && found.follow) return found;
-    if (!now && performance.now() - scanned < 5000) return found.store ? found : null;
-    scanned = performance.now();
-    if (!figmaRequire) {
-      try {
-        globalThis.rspackChunk_figma_web_bundler?.push([[Symbol("ligma")], {}, (r) => { figmaRequire = r; }]);
-      } catch {}
+  let looking = null;
+  // Again another time, `false`, where it has the text and not yet what's
+  // looked for
+  const visit = (source, id, require) => {
+    if (!found.store && source.includes(SIGNS.store)) {
+      // Whose export Figma no longer names. `window.store` has no
+      // `subscribe`, so it never matches
+      const store = Object.values(require(id)).find((value) => typeof value?.getState === "function" && typeof value.subscribe === "function");
+      if (store) watchStore((found.store = store));
+      return !!store;
     }
-    const require = figmaRequire;
-    if (!require?.m) return null;
-    for (const id of Object.keys(require.m)) {
-      const source = Function.prototype.toString.call(require.m[id]);
-      try {
-        if (!found.store && source.includes(SIGNS.store)) {
-          // Whose export Figma no longer names. `window.store` has no
-          // `subscribe`, so it never matches
-          const store = Object.values(require(id)).find((value) => typeof value?.getState === "function" && typeof value.subscribe === "function");
-          if (store) watchStore((found.store = store));
-        } else if (!found.follow && source.includes(SIGNS.follow) && source.includes(".observeUser(")) {
-          const exports = require(id);
-          found.follow = Object.keys(exports)
-            .map((key) => exports[key])
-            .find((value) => typeof value === "function" && Function.prototype.toString.call(value).includes(".observeUser("));
-        }
-      } catch {}
-      if (found.store && found.follow) break;
+    if (!found.follow && source.includes(SIGNS.follow) && source.includes(".observeUser(")) {
+      const exports = require(id);
+      found.follow = Object.keys(exports)
+        .map((key) => exports[key])
+        .find((value) => typeof value === "function" && Function.prototype.toString.call(value).includes(".observeUser("));
+      return !!found.follow;
+    }
+  };
+  const figma = (now = false) => {
+    if (!found.store || !found.follow) {
+      looking ??= window.__ligmaModules?.look(visit);
+      if (now) looking?.now();
+      else looking?.soon();
     }
     return found.store ? found : null;
   };

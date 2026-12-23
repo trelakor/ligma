@@ -421,7 +421,21 @@
     if (now - opened > OPENING || forestLength(f.renderTreeForest) < 16384) return;
     clearTimeout(settling);
     settling = setTimeout(askBounds, SETTLED);
+    sceneGraph();
   }
+  // Figma's scene, whose nodes have their children's ids, found among its
+  // modules. A node's `children` in the plugin API makes a node of every one
+  // of them at once, which froze the page 260 ms for 1,137
+  let graph = null;
+  let graphLook = null;
+  const sceneGraph = () => {
+    if (graph) return graph;
+    graphLook ??= window.__ligmaModules?.look((source, id, require) => {
+      if (!graph && source.includes("getActiveTSSceneGraph:()=>")) graph = require(id).getActiveTSSceneGraph;
+    });
+    graphLook?.soon();
+    return graph;
+  };
   async function askBounds() {
     const mine = ++walk;
     const figma = window.figma;
@@ -438,11 +452,18 @@
     const idle = () => new Promise((resolve) => (window.requestIdleCallback ? requestIdleCallback(resolve, { timeout: 1000 }) : setTimeout(resolve, 50)));
     let deadline = await idle();
     let slice = performance.now();
+    const under = (node) => {
+      try {
+        const ids = sceneGraph()?.().get(node.id)?.reversedChildrenGuids;
+        if (Array.isArray(ids)) return [...ids].reverse();
+      } catch {}
+      return node.children ?? [];
+    };
     // Those furthest out first
-    let level = [...figma.currentPage.children];
+    let level = under(figma.currentPage);
     while (level.length && nodes < ASKED) {
-      const under = [];
-      for (const node of level) {
+      const next = [];
+      for (const at of level) {
         if (nodes >= ASKED) break;
         const room = deadline?.didTimeout === false ? deadline.timeRemaining() > 1 : performance.now() - slice < 2;
         if (!room) {
@@ -451,13 +472,14 @@
         }
         if (mine !== walk) return;
         try {
-          if (!node.visible || !seen(node.absoluteBoundingBox)) continue;
+          const node = typeof at === "string" ? figma.getNodeById(at) : at;
+          if (!node?.visible || !seen(node.absoluteBoundingBox)) continue;
           nodes++;
           void node.absoluteRenderBounds;
-          if ("children" in node) under.push(...node.children);
+          if ("children" in node) next.push(...under(node));
         } catch {}
       }
-      level = under;
+      level = next;
     }
     hook.boundsAsked = { nodes, ms: Math.round(performance.now() - started) };
   }
