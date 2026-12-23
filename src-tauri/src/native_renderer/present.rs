@@ -386,6 +386,9 @@ pub struct Hub {
     pub shared: Mutex<Option<crate::webview2::Shared>>,
     /// Frames of the render tree from the one shown now on
     frames: Mutex<std::collections::VecDeque<FrameView>>,
+    /// Frames that ever came, of every tab and every load of its page, each
+    /// of which counts its own from 0
+    came: AtomicU64,
     /// The frame last shown, for tracing
     pub shown_seq: AtomicU64,
     /// The tab the last frame shown whole was drawn from
@@ -411,6 +414,7 @@ impl Hub {
             tree_failures: std::sync::atomic::AtomicU32::new(0),
             shared: Mutex::new(None),
             frames: Mutex::new(std::collections::VecDeque::new()),
+            came: AtomicU64::new(0),
             shown_seq: AtomicU64::new(0),
             whole_tab: Mutex::new(None),
             changes: Mutex::new(0),
@@ -458,7 +462,8 @@ impl Hub {
             self.page_drawn.store(0, Ordering::Relaxed);
             self.page_says.store(false, Ordering::Relaxed);
         }
-        frames.push_back(FrameView { seq, view: view.clone(), overlay, edits, made, came: Instant::now(), sent });
+        let nth = self.came.fetch_add(1, Ordering::Relaxed) + 1;
+        frames.push_back(FrameView { nth, seq, view: view.clone(), overlay, edits, made, came: Instant::now(), sent });
         while frames.len() > 256 {
             frames.pop_front();
         }
@@ -481,12 +486,12 @@ impl Hub {
     /// None while the next is an edit not drawn yet, to show nothing new
     /// till it is
     /// The latest frame to show with what's drawn up to frame `seq`, and
-    /// the oldest frame after `shown` up to it, which it's shown in place
-    /// of. Else how long till one changing the scene is shown without it
-    fn pick(&self, seq: u64, shown: u64) -> Result<Picked, Option<Duration>> {
+    /// the oldest frame that came after the `timed`th up to it, which it's
+    /// shown in place of. Else how long till one changing the scene is shown without it
+    fn pick(&self, seq: u64, timed: u64) -> Result<Picked, Option<Duration>> {
         let mut frames = self.frames.lock().unwrap();
         if frames.is_empty() {
-            return self.view.lock().unwrap().clone().map(|view| Picked { view, overlay: None, seq, oldest: None, wait: None, came: None, sent: 0.0, gate: None }).ok_or(None);
+            return self.view.lock().unwrap().clone().map(|view| Picked { view, overlay: None, nth: timed, seq, oldest: None, wait: None, came: None, sent: 0.0, gate: None }).ok_or(None);
         }
         let mut take = None;
         let mut wait = None;
@@ -518,10 +523,10 @@ impl Hub {
             take = Some(i);
         }
         let take = take.ok_or(wait)?;
-        let oldest = frames.iter().take(take + 1).filter(|frame| frame.seq > shown).find_map(|frame| frame.made);
+        let oldest = frames.iter().take(take + 1).filter(|frame| frame.nth > timed).find_map(|frame| frame.made);
         frames.drain(..take);
         let frame = frames.front().ok_or(wait)?;
-        Ok(Picked { view: frame.view.clone(), overlay: frame.overlay.clone(), seq: frame.seq, oldest, wait, came: Some(frame.came), sent: frame.sent, gate })
+        Ok(Picked { view: frame.view.clone(), overlay: frame.overlay.clone(), nth: frame.nth, seq: frame.seq, oldest, wait, came: Some(frame.came), sent: frame.sent, gate })
     }
 
     /// Waits till the page has drawn frame `seq`, or `until`
@@ -555,6 +560,8 @@ impl Hub {
 }
 
 struct FrameView {
+    /// See `Hub::came`
+    nth: u64,
     seq: u64,
     view: View,
     overlay: Overlay,
@@ -568,6 +575,7 @@ struct FrameView {
 struct Picked {
     view: View,
     overlay: Overlay,
+    nth: u64,
     seq: u64,
     oldest: Option<Made>,
     /// How long till a frame after it that changes the scene is shown
@@ -1092,7 +1100,7 @@ pub struct Screen {
     covered: Option<Covered>,
     /// For Show stats: the oldest frame of Figma's not shown yet, as those
     /// passed over while the render thread was behind count too, the last
-    /// one shown, and when
+    /// one looked at (see `Hub::came`), and when one was last shown
     owed: Option<Made>,
     timed: u64,
     timed_at: f64,
@@ -1894,10 +1902,8 @@ impl Drop for Screen {
 }
 
 impl Screen {
-    /// Another tab's drawn: its frames are timed from now, by its own
-    /// numbers, as each tab counts its frames from its own start
+    /// Another tab's drawn: its frames are timed from now
     fn tab_drawn(&mut self) {
-        self.timed = 0;
         self.timed_at = 0.0;
         self.owed = None;
         super::hud::tab_drawn();
@@ -2172,7 +2178,7 @@ impl Screen {
                 current_clean = None;
             }
             let picked = current.as_ref().ok_or(None).and_then(|snapshot| hub.pick(snapshot.changes, self.timed).map(|picked| (snapshot.clone(), picked)));
-            let (snapshot, Picked { view, overlay, seq, oldest, wait, came, sent, gate }) = match picked {
+            let (snapshot, Picked { view, overlay, nth, seq, oldest, wait, came, sent, gate }) = match picked {
                 Ok(picked) => picked,
                 Err(wait) => {
                     // The render thread pokes once there's more, and the GPU
@@ -2184,6 +2190,7 @@ impl Screen {
             if let Some(oldest) = oldest.filter(|oldest| self.owed.is_none_or(|owed| oldest.at < owed.at)) {
                 self.owed = Some(oldest);
             }
+            self.timed = nth;
             let size = match &self.layer {
                 Some(_) => view.canvas(),
                 None => *hub.size.lock().unwrap(),
@@ -2218,7 +2225,7 @@ impl Screen {
                     // As it was last seen, out of date or not
                     let (pieces, ..) = cover_over(&kept.layers, kept.layers.len(), kept.content, &kept_view, self.size);
                     let _ = self.place(placed(&hub, &kept_view));
-                    self.frame(&kept, &pieces, &kept_view, None, self.timed, None);
+                    self.frame(&kept, &pieces, &kept_view, None, kept.changes, None);
                     self.tab_drawn();
                     room = false;
                     shown = Some((kept.serial, kept_view.clone(), None, self.size));
@@ -2262,9 +2269,7 @@ impl Screen {
             if shown.as_ref() == Some(&now) {
                 // Nothing to show that isn't on screen already, so it's
                 // not waiting for anything
-                if self.owed.take().is_some() {
-                    self.timed = seq;
-                }
+                self.owed = None;
                 drop(snapshot);
                 let timeout = wait.into_iter().chain(wake).min().unwrap_or(Duration::from_millis(100));
                 seen = hub.wait(seen, timeout.clamp(Duration::from_millis(1), Duration::from_millis(100)));
@@ -2379,9 +2384,7 @@ impl Screen {
             if shown.as_ref() == Some(&then) {
                 // As on screen already, till what's new to the view's
                 // waited for long enough
-                if self.owed.take().is_some() {
-                    self.timed = seq;
-                }
+                self.owed = None;
                 drop((snapshot, source, before));
                 let hold = standing.then(|| HOLD_MOST.saturating_sub(held.map_or(Duration::ZERO, |at| at.elapsed())));
                 let timeout = wait.into_iter().chain(wake).chain(hold).min().unwrap_or(Duration::from_millis(100));
@@ -2399,9 +2402,7 @@ impl Screen {
             if let Some(looks) = &looks {
                 let same = look.as_ref().is_some_and(|(was, at)| shown.as_ref() == Some(at) && (&at.1, at.2, at.3) == (&then.1, then.2, then.3) && was == looks);
                 if same && *hub.whole_tab.lock().unwrap() == source.tab {
-                    if self.owed.take().is_some() {
-                        self.timed = seq;
-                    }
+                    self.owed = None;
                     look = Some((looks.clone(), then.clone()));
                     shown = Some(then);
                     complete_view = Some(view.clone());
@@ -2621,13 +2622,12 @@ impl Screen {
         // While it was waiting at the last one shown, the time since counts
         // to the frame rate however long, as that's a stutter, not the view
         // at rest
-        if let Some(owed) = self.owed.take().filter(|_| seq != self.timed) {
+        if let Some(owed) = self.owed.take() {
             let late = (presented - owed.at).max(0.0);
             if late > 50.0 {
                 super::render::trace(|| format!("shown late: seq={seq} {late:.1}ms after Figma sent the oldest frame waiting"));
             }
             super::hud::presented(owed.figma, late as f32, owed.at < self.timed_at);
-            self.timed = seq;
             self.timed_at = presented;
         }
         let mut stats = stats().lock().unwrap();
@@ -2834,6 +2834,25 @@ mod tests {
     fn view(x: f64, zoom: f64) -> View {
         let (cw, ch) = (400.0, 300.0);
         serde_json::from_value(serde_json::json!({ "x": x, "y": x, "w": cw / zoom, "h": ch / zoom, "zoom": zoom, "cw": cw, "ch": ch, "dpr": 1.0, "page": "0:1", "visible": true })).unwrap()
+    }
+
+    /// A page loaded again counts its frames from 0 again, below the last
+    /// one timed, and they're timed all the same
+    #[test]
+    fn times_frames_after_a_reload() {
+        let hub = Hub::new((400, 300));
+        let mut timed = 0;
+        let mut times = |seq: u64| {
+            hub.frame_view(seq, view(seq as f64, 1.0), None, false, Some(Made { at: seq as f64, figma: 1.0 }), 0.0);
+            let picked = hub.pick(seq, timed).ok().unwrap();
+            timed = picked.nth;
+            // Picked again with nothing new, it isn't timed again
+            assert!(hub.pick(seq, timed).ok().unwrap().oldest.is_none());
+            picked.oldest.map(|made| made.at)
+        };
+        for seq in [1, 2, 1000, 1, 2, 3] {
+            assert_eq!(times(seq), Some(seq as f64));
+        }
     }
 
     /// Zoomed out while something in the middle is out of date in the latest,
