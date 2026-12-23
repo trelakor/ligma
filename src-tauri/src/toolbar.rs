@@ -596,6 +596,8 @@ const PAGE_JS: &str = r##"(() => {
     html${ON_END} ${MAIN} { rotate: 90deg; }
     ${Object.entries(CORNERS).map(([position, [origin, by]]) => `html[${PLACED}="${position}"] ${MAIN} { transform-origin: ${origin}; translate: ${by}; }`).join("\n")}
     html${ON_END} ${MAIN} :is(button:not([data-tooltip^="set-tool-"]), fieldset) svg { rotate: -90deg; }
+    /* Turned, the switch's icons would be over the inputs that take its clicks */
+    html${ON_END} ${MAIN} fieldset svg { pointer-events: none; }
     html${ON_END} ${MAIN} [data-testid="Pencil-tool"]::before { rotate: -90deg; }
     html[${PLACED}^="left"] ${MAIN} :is(button[data-testid$="-chevron"], ${PICKER} > span:last-child) svg { rotate: -180deg; }
     html[${PLACED}^="right"] ${MAIN} :is(button[data-testid$="-chevron"], ${PICKER} > span:last-child) svg { rotate: 0deg; }
@@ -688,8 +690,9 @@ const PAGE_JS: &str = r##"(() => {
   for (const type of ["pointerup", "pointercancel", "blur"]) {
     addEventListener(
       type,
-      () => {
-        if (!pressed) return;
+      (event) => {
+        // The window's own only: focus also moves as a drag starts
+        if (type === "blur" && event.target !== window) return;
         pressed = false;
         if (watch) tick();
       },
