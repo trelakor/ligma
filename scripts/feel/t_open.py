@@ -4,7 +4,8 @@
 # with -Trace. Changes nothing in the file and puts the view back. Prints how
 # often the page and Ligma drew, and how many of the pan's frames had
 # something changed in them, each of which Figma goes over all of its file
-# for. Other programs keeping the processor busy make it worse:
+# for. Fails if Figma's own renderer loaded the file as well. Other programs
+# keeping the processor busy make it worse:
 #
 #   python scripts/feel/t_open.py --mbit 12 --seconds 25
 import argparse, ctypes, json, math, os, re, time
@@ -18,6 +19,9 @@ args.add_argument("--zoom", type=float, default=0.05)
 args = args.parse_args()
 TRACE = os.path.join(os.environ["TEMP"], "ligma-trace.txt")
 WATCH = "window.__drawn = []; (function drew(at) { window.__drawn.push(at); requestAnimationFrame(drew) })(performance.now())"
+# Seconds between moves, less than a refresh of a fast screen, or they'd limit
+# the frames there can be
+STEP = 0.004
 FULL = {"offline": False, "latency": 0, "downloadThroughput": -1, "uploadThroughput": -1}
 
 page = cdp.Page()
@@ -59,10 +63,10 @@ try:
     page.mouse("mousePressed", x + 200, y, "middle", 4, 1, wait=True)
     began, step = time.time(), 0
     while time.time() - began < args.seconds:
-        angle = step * 0.008 / 0.9 * 2 * math.pi
+        angle = step * STEP / 0.9 * 2 * math.pi
         page.mouse("mouseMoved", x + 200 * math.cos(angle), y + 130 * math.sin(angle), "middle", 4)
         step += 1
-        while time.time() < began + step * 0.008:
+        while time.time() < began + step * STEP:
             time.sleep(0.0004)
     page.mouse("mouseReleased", x + 200, y, "middle", 0, 1, wait=True)
     until = since + args.seconds * 1000
@@ -89,3 +93,7 @@ within = lambda times: [b - a for a, b in zip(times, times[1:]) if since <= a an
 show("page", within(drawn))
 show("Ligma", within(shown))
 print(f"{changed} of the pan's {frames} frames had something changed")
+# Handed the scene while Ligma draws it, Figma's renderer loads the file and
+# its images as well, a gigabyte of GPU memory more
+if value("!!(window.__ligmaHook?.workerScene || window.__ligmaHook?.freshWorkers) && !window.__ligmaHook.toWorker"):
+    raise SystemExit("FAILED: Figma's own renderer loaded the file too")

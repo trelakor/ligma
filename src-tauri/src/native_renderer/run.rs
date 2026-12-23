@@ -320,7 +320,7 @@ fn take_frames(ctx: Arc<Ctx>) {
         set_status(why);
         let framing = ctx.framing.lock().unwrap().as_ref().map(|(tab, _)| tab.clone());
         *ctx.given_up.lock().unwrap() = framing;
-        stop_framing(&ctx, true);
+        stop_framing(&ctx, Stop::GivenUp);
     };
     let mut tabs: HashMap<String, Tab> = HashMap::new();
     let mut drawn: Option<String> = None;
@@ -639,13 +639,24 @@ fn replay_frames(ctx: Arc<Ctx>, replay: super::replay::Replay) {
     }
 }
 
+/// Why a tab's to stop handing over frames
+#[derive(Clone, Copy, PartialEq)]
+enum Stop {
+    /// Another's drawn, or none
+    Left,
+    /// Its frames can't be drawn
+    GivenUp,
+    /// It loaded again: its page is a new one that hands none over yet
+    Loaded,
+}
+
 /// Stops the tab handing over frames, and draws the plugin API's scene
-/// again. One left hidden is parked instead, unless it's `reloaded`
-fn stop_framing(ctx: &Ctx, reloaded: bool) {
+/// again. One left hidden is parked instead
+fn stop_framing(ctx: &Ctx, why: Stop) {
     let framing = ctx.framing.lock().unwrap().take();
     if let Some((label, _)) = framing {
         let active = crate::tabs::active_file_in(&ctx.app, crate::tabs::MAIN).map(|file| file.webview.label().to_string());
-        let hidden = !reloaded && active.as_ref().is_some_and(|active| *active != label) && !shown(ctx, &label);
+        let hidden = why == Stop::Left && active.as_ref().is_some_and(|active| *active != label) && !shown(ctx, &label);
         let drawn = ctx.replaced.lock().unwrap().iter().any(|replaced| replaced.label() == label);
         if hidden && drawn && ctx.tree.load(Ordering::Relaxed) {
             let gone = {
@@ -660,10 +671,10 @@ fn stop_framing(ctx: &Ctx, reloaded: bool) {
                 if others > PARKED { oldest.map(|at| parked.remove(at)) } else { None }
             };
             if let Some(gone) = gone {
-                release_tab(ctx, &gone);
+                release_tab(ctx, &gone, false);
             }
         } else {
-            release_tab(ctx, &label);
+            release_tab(ctx, &label, why == Stop::Loaded);
         }
     }
     ctx.tree.store(false, Ordering::Relaxed);
@@ -675,11 +686,13 @@ fn stop_framing(ctx: &Ctx, reloaded: bool) {
 pub(super) const PARKED: usize = 2;
 
 /// Has tab `label` stop handing over frames: shown, it draws its canvas
-/// again, hidden, it rests (see `rest`)
-fn release_tab(ctx: &Ctx, label: &str) {
+/// again, hidden, it rests (see `rest`). One that's `loaded` again has
+/// nothing to stop, and isn't told to: its new page would have Figma's
+/// renderer load the whole file too, till Ligma asks for its frames
+fn release_tab(ctx: &Ctx, label: &str, loaded: bool) {
     let _ = ctx.messages.send(Msg::Unpark(label.into()));
     ctx.parked.lock().unwrap().retain(|tab| tab != label);
-    if let Some(webview) = ctx.app.get_webview(label) {
+    if let Some(webview) = ctx.app.get_webview(label).filter(|_| !loaded) {
         if shown(ctx, label) {
             super::mark(|| format!("{label} handed back to Figma's renderer"));
             let _ = webview.eval("window.__ligmaHook?.push(null)");
@@ -735,7 +748,7 @@ fn start_framing(ctx: &Ctx, webview: &Webview) -> bool {
     if was_parked {
         super::mark(|| format!("{label} drawn again from where it was parked"));
         if framing.is_some() {
-            stop_framing(ctx, false);
+            stop_framing(ctx, Stop::Left);
         }
         *ctx.framing.lock().unwrap() = Some((label, Instant::now()));
         ctx.tree.store(true, Ordering::Relaxed);
@@ -751,7 +764,7 @@ fn start_framing(ctx: &Ctx, webview: &Webview) -> bool {
         return false;
     }
     if framing.is_some() {
-        stop_framing(ctx, false);
+        stop_framing(ctx, Stop::Left);
     }
     let path = serde_json::to_string(&format!("/__ligma_native/{}/", pushed().secret)).unwrap();
     // With Figma's noise octaves, asked for here rather than as the first
@@ -1141,7 +1154,7 @@ fn sync(ctx: Arc<Ctx>) {
         // before it's gone
         let closed: Vec<String> = ctx.parked.lock().unwrap().iter().filter(|tab| ctx.app.get_webview(tab).is_none()).cloned().collect();
         for tab in closed {
-            release_tab(&ctx, &tab);
+            release_tab(&ctx, &tab, false);
         }
         let Some(file) = crate::tabs::active_file_in(&ctx.app, crate::tabs::MAIN).filter(|file| file.editor == "design") else {
             set_status("Open a Figma Design file");
@@ -1174,11 +1187,11 @@ fn sync(ctx: Arc<Ctx>) {
         }
         let framing = ctx.framing.lock().unwrap().as_ref().map(|(tab, _)| tab.clone());
         if framing.as_ref().is_some_and(|tab| *tab != label || reloaded) {
-            stop_framing(&ctx, framing.as_deref() == Some(label.as_str()));
+            stop_framing(&ctx, if framing.as_deref() == Some(label.as_str()) { Stop::Loaded } else { Stop::Left });
         }
         // One parked that loaded again starts over
         if reloaded && ctx.parked.lock().unwrap().contains(&label) {
-            release_tab(&ctx, &label);
+            release_tab(&ctx, &label, true);
         }
         let shared_here = ctx.shared.lock().unwrap().as_ref().is_some_and(|(tab, _)| *tab == label);
         let unshared = ctx.unshared.lock().unwrap().as_deref() == Some(label.as_str());
