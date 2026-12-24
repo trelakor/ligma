@@ -1130,6 +1130,11 @@ pub struct Screen {
 #[cfg(test)]
 pub type Tap = Box<dyn FnMut(Presented) + Send>;
 
+/// When each frame was presented, of which frame of Figma's, and how long it
+/// took to draw, while a bench watches
+#[cfg(test)]
+pub static SHOWN: Mutex<Option<Vec<(Instant, u64, Duration)>>> = Mutex::new(None);
+
 /// What the window shows from now on
 #[cfg(test)]
 pub enum Presented {
@@ -2578,6 +2583,10 @@ impl Screen {
             self.lost = true;
         }
         super::monitor::presented(called.elapsed());
+        #[cfg(test)]
+        if let Some(shown) = SHOWN.lock().unwrap().as_mut() {
+            shown.push((Instant::now(), seq, rendered));
+        }
         let presented = super::render::since_epoch_ms();
         if super::render::tracing() {
             self.trace_on_screen(seq, presented);

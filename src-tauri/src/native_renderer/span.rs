@@ -80,6 +80,28 @@ pub fn begin() {
     });
 }
 
+/// A pass as a bench takes it in: when it began, how long it was busy, how
+/// long each step took past those within it, and all of it as traced
+#[cfg(test)]
+pub struct Timed {
+    pub began: Instant,
+    pub took: Duration,
+    pub steps: Vec<(&'static str, Duration)>,
+    pub tree: String,
+}
+
+/// Every pass, while a bench watches
+#[cfg(test)]
+pub static PASSES: std::sync::Mutex<Option<Vec<Timed>>> = std::sync::Mutex::new(None);
+
+/// Whether a bench wants passes timed
+pub fn watched() -> bool {
+    #[cfg(test)]
+    return PASSES.lock().unwrap().is_some();
+    #[cfg(not(test))]
+    false
+}
+
 /// Ends the pass, and how long it was busy, all but `idle`, with where
 /// that went: steps of at least `least` and what their children don't
 /// account for
@@ -88,6 +110,12 @@ pub fn end(least: Duration, idle: Duration) -> Option<(Duration, String)> {
     pass.nodes[0].took = pass.began.elapsed().saturating_sub(idle);
     let mut out = String::new();
     write_node(&pass.nodes, 0, least, &mut out);
+    #[cfg(test)]
+    if let Some(passes) = PASSES.lock().unwrap().as_mut() {
+        let within = |node: &Node| node.children.iter().map(|&child| pass.nodes[child].took).sum::<Duration>();
+        let steps = pass.nodes.iter().map(|node| (node.name, node.took.saturating_sub(within(node)))).collect();
+        passes.push(Timed { began: pass.began, took: pass.nodes[0].took, steps, tree: out.clone() });
+    }
     Some((pass.nodes[0].took, out))
 }
 

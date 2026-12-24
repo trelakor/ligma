@@ -625,7 +625,7 @@ fn views_too_big_drawn_once() {
 
 /// Memory this process has that the GPU uses, its own and the processor's,
 /// as D3D12 counts it, with what the driver keeps for itself
-fn gpu_used() -> u64 {
+pub(super) fn gpu_used() -> u64 {
     let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory1() }.unwrap();
     (0..)
         .map_while(|at| unsafe { factory.EnumAdapters1(at) }.ok())

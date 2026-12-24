@@ -2395,7 +2395,7 @@ impl Painter {
         // Time busy, passes and the slowest this second, while tracing
         let mut second = (Duration::ZERO, 0u32, Duration::ZERO, Instant::now());
         loop {
-            if tracing() {
+            if tracing() || super::span::watched() {
                 super::span::begin();
             }
             self.bury();

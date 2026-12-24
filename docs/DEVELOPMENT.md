@@ -54,6 +54,7 @@ npm run test:renderer -- shadows edits  # only tests with either in their name
 npm run test:renderer -- --accept text  # what's drawn now is right, keep it
 npm run test:renderer -- --speed        # GPU time of some scenes against the last run
 npm run test:renderer -- --waits dense  # how long a frame waits for the GPU while a busy scene's drawn
+npm run test:renderer -- --steady photos  # how even frames are while a file opens and after, and what held them up
 npm run test:renderer -- --software     # without a GPU
 npm run test:renderer -- --checks       # with D3D12 checking what it's asked, as for memory freed too soon
 ```

@@ -21,6 +21,7 @@ mod settings;
 mod skia;
 mod speed;
 mod stage;
+mod steady;
 
 pub(super) use stage::Rest;
 
@@ -163,9 +164,13 @@ fn fail(test: &str, pictures: &[(&str, &Picture)], why: &str) -> ! {
 /// What the renderer said went wrong in this test's process, the last of it
 static TROUBLE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+/// How many renders ran out of room, each drawn again
+static RAN_OUT: AtomicU64 = AtomicU64::new(0);
+
 /// Each line of the renderer's trace, traced or not, as it's otherwise only
 /// the log that says why Skia draws what Vello should
 pub(super) fn heard(line: String) -> impl FnOnce() -> String {
+    RAN_OUT.fetch_add(line.contains("ran out of room") as u64, Ordering::Relaxed);
     if ["can't", "didn't start", "error", "stopped", "ran out", "lost"].iter().any(|trouble| line.contains(trouble)) {
         let mut heard = TROUBLE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if heard.len() >= 12 {
