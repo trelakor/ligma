@@ -1474,6 +1474,11 @@ const RING_REST: u32 = 2;
 /// own part for, when, in ms since 1970, and whether Chrome's taken that
 /// from the page to draw, as three doubles
 const RING_DRAWN: u32 = 4;
+/// Above its flags, the first part of several says how many KB they are
+/// together, so room's made for them once, as the page waits meanwhile
+const RING_LENGTH: u32 = 8;
+/// More than that at once isn't believed
+const RING_LONGEST: usize = 512 << 20;
 
 /// Windows rounds timed waits up to its timer tick, 15.6ms unless an app
 /// asks for finer, so frames waited on by the present thread would come late
@@ -1528,10 +1533,82 @@ fn ahead() {
     }
 }
 
+/// What the page writes to a ring
+enum Part {
+    Frame(Vec<u8>),
+    /// See `RING_DRAWN`
+    Drew(u64, f64, bool),
+}
+
+/// Takes what's come in the ring at `base` since last time, `partial` being
+/// the start of a frame whose rest hasn't. False if nothing has
+fn take_parts(base: *mut u8, capacity: u64, partial: &mut Option<Vec<u8>>, mut take: impl FnMut(Part)) -> bool {
+    use std::sync::atomic::{fence, Ordering::{Acquire, Release}};
+    let data = unsafe { base.add(RING_HEADER) };
+    let written = unsafe { std::ptr::read_volatile(base as *const f64) } as u64;
+    let mut read = unsafe { std::ptr::read_volatile((base as *const f64).add(1)) } as u64;
+    fence(Acquire);
+    // The page loaded again and starts from what's been read
+    if written < read {
+        read = written;
+        *partial = None;
+    }
+    let came = read < written;
+    while read < written {
+        let at = (read % capacity) as usize;
+        let room = capacity as usize - at;
+        let len = if room >= 8 { unsafe { std::ptr::read_unaligned(data.add(at) as *const u32) } } else { RING_WRAP };
+        if len == RING_WRAP {
+            read += room as u64;
+            continue;
+        }
+        let flags = unsafe { std::ptr::read_unaligned(data.add(at + 4) as *const u32) };
+        let size = 8 + (len as usize).div_ceil(8) * 8;
+        if size > room || read + size as u64 > written {
+            log::warn!("native renderer: frames in shared memory aren't as expected");
+            read = written;
+            *partial = None;
+            break;
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(data.add(at + 8), len as usize) };
+        if flags & RING_DRAWN != 0 {
+            if let Some(mark) = bytes.get(..24) {
+                let double = |at: usize| f64::from_le_bytes(mark[at..at + 8].try_into().unwrap());
+                take(Part::Drew(double(0) as u64, double(8), double(16) > 0.0));
+            }
+            read += size as u64;
+            continue;
+        }
+        // A frame's first part, or the rest of the one begun
+        if flags & RING_REST == 0 {
+            let mut body = Vec::new();
+            let _ = body.try_reserve_exact((len as usize).max(((flags >> RING_LENGTH) as usize) << 10).min(RING_LONGEST));
+            *partial = Some(body);
+        }
+        if let Some(body) = partial.as_mut() {
+            body.extend_from_slice(bytes);
+        }
+        if flags & RING_MORE == 0 {
+            if let Some(body) = partial.take() {
+                take(Part::Frame(body));
+            }
+        }
+        read += size as u64;
+        // Room for the page as soon as there is, for a frame it waits
+        // to write the rest of
+        fence(Release);
+        unsafe { std::ptr::write_volatile((base as *mut f64).add(1), read as f64) };
+    }
+    if came {
+        fence(Release);
+        unsafe { std::ptr::write_volatile((base as *mut f64).add(1), read as f64) };
+    }
+    came
+}
+
 /// Takes the frames tab `tab` writes to `ring`, as they're written, till the
 /// renderer stops. One reader a tab
 fn read_ring(tab: String, ring: crate::webview2::Shared) {
-    use std::sync::atomic::{fence, Ordering::{Acquire, Release}};
     static READING: Mutex<Vec<String>> = Mutex::new(Vec::new());
     {
         let mut reading = READING.lock().unwrap();
@@ -1546,7 +1623,6 @@ fn read_ring(tab: String, ring: crate::webview2::Shared) {
         let ring = ring;
         let base = ring.ptr;
         let capacity = (ring.len - RING_HEADER) as u64;
-        let data = unsafe { base.add(RING_HEADER) };
         let mut partial: Option<Vec<u8>> = None;
         let mut checked = Instant::now();
         // Whether the tab's the one drawn, which the others' rings are
@@ -1570,61 +1646,12 @@ fn read_ring(tab: String, ring: crate::webview2::Shared) {
                 drawn = ctx.framing.lock().unwrap().as_ref().is_none_or(|(framing, _)| *framing == tab);
             }
             drop(ctx);
-            let written = unsafe { std::ptr::read_volatile(base as *const f64) } as u64;
-            let mut read = unsafe { std::ptr::read_volatile((base as *const f64).add(1)) } as u64;
-            fence(Acquire);
-            // The page loaded again and starts from what's been read
-            if written < read {
-                read = written;
-                partial = None;
-            }
-            let came = read < written;
-            while read < written {
-                let at = (read % capacity) as usize;
-                let room = capacity as usize - at;
-                let len = if room >= 8 { unsafe { std::ptr::read_unaligned(data.add(at) as *const u32) } } else { RING_WRAP };
-                if len == RING_WRAP {
-                    read += room as u64;
-                    continue;
-                }
-                let flags = unsafe { std::ptr::read_unaligned(data.add(at + 4) as *const u32) };
-                let size = 8 + (len as usize).div_ceil(8) * 8;
-                if size > room || read + size as u64 > written {
-                    log::warn!("native renderer: frames in shared memory aren't as expected");
-                    read = written;
-                    partial = None;
-                    break;
-                }
-                let bytes = unsafe { std::slice::from_raw_parts(data.add(at + 8), len as usize) };
-                if flags & RING_DRAWN != 0 {
-                    if let Some(mark) = bytes.get(..24) {
-                        let double = |at: usize| f64::from_le_bytes(mark[at..at + 8].try_into().unwrap());
-                        page_drew(&tab, double(0) as u64, double(8), double(16) > 0.0);
-                    }
-                    read += size as u64;
-                    continue;
-                }
-                // A frame's first part, or the rest of the one begun
-                if flags & RING_REST == 0 {
-                    partial = Some(Vec::with_capacity(len as usize));
-                }
-                if let Some(body) = partial.as_mut() {
-                    body.extend_from_slice(bytes);
-                }
-                if flags & RING_MORE == 0 {
-                    if let Some(body) = partial.take() {
-                        frames().put(&tab, body);
-                    }
-                }
-                read += size as u64;
-                // Room for the page as soon as there is, for a frame it waits
-                // to write the rest of
-                fence(Release);
-                unsafe { std::ptr::write_volatile((base as *mut f64).add(1), read as f64) };
-            }
+            let came = take_parts(base, capacity, &mut partial, |part| match part {
+                Part::Frame(body) => frames().put(&tab, body),
+                Part::Drew(seq, at, taken) => page_drew(&tab, seq, at, taken),
+            });
             if came {
-                fence(Release);
-                unsafe { std::ptr::write_volatile((base as *mut f64).add(1), read as f64) };
+                continue;
             } else if !drawn {
                 std::thread::sleep(Duration::from_millis(4));
             } else {
@@ -3111,6 +3138,85 @@ fn probe_input(app: &AppHandle) {
         }
         std::thread::sleep(Duration::from_millis(5));
     });
+}
+
+#[cfg(test)]
+mod ring {
+    use super::*;
+
+    /// A ring as page_hook.js fills it, `ring` there, a part at a time
+    struct Ring {
+        memory: Vec<u64>,
+        capacity: usize,
+    }
+
+    impl Ring {
+        fn new(capacity: usize) -> Ring {
+            Ring { memory: vec![0; (RING_HEADER + capacity) / 8], capacity }
+        }
+
+        fn base(&mut self) -> *mut u8 {
+            self.memory.as_mut_ptr() as *mut u8
+        }
+
+        fn write(&mut self, bytes: &[u8], flags: u32) {
+            let capacity = self.capacity;
+            let base = self.base();
+            unsafe {
+                let written = base as *mut f64;
+                let mut at = *written as usize % capacity;
+                if capacity - at < bytes.len() + 8 {
+                    if capacity - at >= 8 {
+                        *(base.add(RING_HEADER + at) as *mut u32) = RING_WRAP;
+                    }
+                    *written += (capacity - at) as f64;
+                    at = 0;
+                }
+                *(base.add(RING_HEADER + at) as *mut u32) = bytes.len() as u32;
+                *(base.add(RING_HEADER + at + 4) as *mut u32) = flags;
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), base.add(RING_HEADER + at + 8), bytes.len());
+                *written += (8 + bytes.len().div_ceil(8) * 8) as f64;
+            }
+        }
+    }
+
+    #[test]
+    fn room_for_a_scene_in_parts_is_made_once() {
+        let scene: Vec<u8> = (0..10_000_001u32).map(|i| (i % 251) as u8).collect();
+        let mut ring = Ring::new(3 << 20);
+        let (mut partial, mut rooms, mut whole) = (None, Vec::new(), Vec::new());
+        let parts = scene.chunks(1_500_000).count();
+        for (i, part) in scene.chunks(1_500_000).enumerate() {
+            let mut flags = if i + 1 < parts { RING_MORE } else { 0 } | if i > 0 { RING_REST } else { 0 };
+            if i == 0 {
+                flags |= (scene.len().div_ceil(1024) as u32) << RING_LENGTH;
+            }
+            ring.write(part, flags);
+            let (base, capacity) = (ring.base(), ring.capacity as u64);
+            assert!(take_parts(base, capacity, &mut partial, |part| if let Part::Frame(body) = part { whole.push(body) }));
+            rooms.extend(partial.as_ref().map(Vec::capacity));
+        }
+        assert!(whole.len() == 1 && whole[0] == scene, "the scene isn't as it was sent");
+        rooms.dedup();
+        assert_eq!(rooms, [scene.len().div_ceil(1024) * 1024], "room made as its parts came");
+    }
+
+    #[test]
+    fn small_frames_and_marks_come_as_they_were_sent() {
+        let mut ring = Ring::new(4096);
+        let mut partial = None;
+        for i in 0..500usize {
+            let frame = vec![i as u8; i * 7 % 900];
+            ring.write(&frame, 0);
+            let mark: Vec<u8> = [i as f64, 2.5, 1.0].iter().flat_map(|double| double.to_le_bytes()).collect();
+            ring.write(&mark, RING_DRAWN);
+            let (base, capacity) = (ring.base(), ring.capacity as u64);
+            let mut came = Vec::new();
+            assert!(take_parts(base, capacity, &mut partial, |part| came.push(part)));
+            assert!(matches!(&came[..], [Part::Frame(body), Part::Drew(seq, at, true)] if *body == frame && body.capacity() < frame.len() + 16 && (*seq, *at) == (i as u64, 2.5)));
+            assert!(!take_parts(base, capacity, &mut partial, |_| panic!("nothing was sent")));
+        }
+    }
 }
 
 #[cfg(test)]

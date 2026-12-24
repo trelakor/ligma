@@ -1017,20 +1017,6 @@ onmessage = async (event) => {
     // Where the next byte to write is: in which chunk, and how far into it
     let chunk = 0;
     let within = 0;
-    const copy = (count, to) => {
-      while (count > 0) {
-        const from = chunks[chunk];
-        const take = Math.min(count, from.length - within);
-        if (take > 0) bytes.set(within === 0 && take === from.length ? from : from.subarray(within, within + take), to);
-        to += take;
-        count -= take;
-        within += take;
-        if (within >= from.length) {
-          chunk++;
-          within = 0;
-        }
-      }
-    };
     let offset = 0;
     let waiting = 0;
     let read = positions[1];
@@ -1065,8 +1051,21 @@ onmessage = async (event) => {
         continue;
       }
       view.setUint32(at, part, true);
-      view.setUint32(at + 4, (offset + part < length ? 1 : 0) | (offset ? 2 : 0) | flags, true);
-      copy(part, at + 8);
+      // The first of several says how long they are together, in KB
+      const more = offset + part < length;
+      view.setUint32(at + 4, (more ? 1 : 0) | (offset ? 2 : 0) | flags | (more && !offset ? Math.min(Math.ceil(length / 1024), 0xffffff) << 8 : 0), true);
+      for (let left = part, to = at + 8; left > 0; ) {
+        const from = chunks[chunk];
+        const take = Math.min(left, from.length - within);
+        if (take > 0) bytes.set(within === 0 && take === from.length ? from : from.subarray(within, within + take), to);
+        to += take;
+        left -= take;
+        within += take;
+        if (within >= from.length) {
+          chunk++;
+          within = 0;
+        }
+      }
       positions[0] = written + 8 + Math.ceil(part / 8) * 8;
       offset += part;
     } while (offset < length);
