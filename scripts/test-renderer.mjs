@@ -250,13 +250,20 @@ function run(group) {
 }
 
 progress();
+const lasted = [];
 for (const queue of rounds) {
   const worker = async () => {
-    for (let group; stuck < STUCK && (group = queue.shift()); ) await run(group);
+    for (let group; stuck < STUCK && (group = queue.shift()); ) {
+      const began = Date.now();
+      await run(group);
+      lasted.push([Math.round((Date.now() - began) / 1000), folder(group[0]).slice(0, 2).join("::"), group.length]);
+    }
   };
   await Promise.all(Array.from({ length: jobs }, worker));
 }
 if (tty) process.stdout.write("\r\x1b[K");
+// For parts that take as long as each other
+if (parts > 1) console.log(`Longest: ${lasted.sort((a, b) => b[0] - a[0]).slice(0, 8).map(([took, first, count]) => `${took} s for the ${count} from ${first}`).join(", ")}`);
 
 // Where Figma's pictures were compared with, against fixed limits too, as
 // figma.json only keeps them from getting further off than they were. Not
