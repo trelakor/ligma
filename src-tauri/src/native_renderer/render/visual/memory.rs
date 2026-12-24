@@ -14,7 +14,7 @@ use super::super::super::overlay::{self, Decoder, Drawn};
 use super::super::super::present::CACHED;
 use super::super::super::stats;
 use super::super::super::tree::Frame;
-use super::super::{PLACEHOLDERS, PLACEHOLDERS_IN_TEST};
+use super::super::{IMAGES_BUDGET, IMAGES_BUDGET_IN_TEST, PLACEHOLDERS, PLACEHOLDERS_IN_TEST};
 use super::{check, data, fail, near, open, Allow, Fixture, Look};
 
 /// Bytes it may keep once nothing's drawn, as its atlases and what it
@@ -193,6 +193,121 @@ fn images_zoomed_in_on() {
         stage.look(close);
         check(test, &stage.still(), "close up drawn from nothing", &closer, &near("images"));
     });
+}
+
+/// Images have less room while it's held, however the test ends
+struct Budget;
+
+impl Budget {
+    fn of(bytes: usize) -> Self {
+        IMAGES_BUDGET_IN_TEST.store(bytes, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for Budget {
+    fn drop(&mut self) {
+        IMAGES_BUDGET_IN_TEST.store(IMAGES_BUDGET, Ordering::Relaxed);
+    }
+}
+
+/// KB of images kept once the view's rested a few seconds, not for as long
+/// as all but what it needs is let go of after
+fn held_soon(stage: &super::Stage) -> usize {
+    stage.still();
+    // Past `IDLE`
+    std::thread::sleep(Duration::from_millis(3800));
+    stats().lock().unwrap().image_bytes >> 10
+}
+
+/// Zoomed in on what shaders drew and back out, it's not kept as big as it
+/// was close up till the view's rested for long, and is sharp close up again
+#[test]
+fn shaders_zoomed_in_on() {
+    if super::software() {
+        return;
+    }
+    let test = "memory::shaders_zoomed_in_on";
+    let size = (1100, 900);
+    let (out, close) = (Look::new(-10.0, -10.0, 0.05, size), Look::new(-10.0, -10.0, 2.0, size));
+    let _budget = Budget::of(256 << 10);
+    open("scenes/shaders", true, |open| {
+        open.stage.forget();
+        let stage = open.start(close);
+        let shown = stage.still();
+        let near = held_soon(stage);
+        stage.look(out);
+        // Tiles of all of a file this small are drawn at a pixel a unit, and
+        // may have them back once, so the least it comes to
+        let mut soon = near;
+        let until = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < until {
+            soon = soon.min(stats().lock().unwrap().image_bytes >> 10);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let rested = stage.sleep() >> 10;
+        println!("{test}: {near} KB of images close up, {soon} KB soon after back out, {rested} KB rested long");
+        assert!(soon <= rested * 6 / 5, "{test}: {soon} KB of images are kept back out, where {rested} KB are needed");
+        stage.look(close);
+        check(test, &stage.still(), "close up again", &shown, &Allow { most: 1, some: 0, line: 0 });
+    });
+}
+
+/// Zooming in elsewhere, images seen lately are made small once they're far
+/// past what images may take, not kept till the zoom's over, and are sharp
+/// again back where they are
+#[test]
+fn images_zoomed_away_from() {
+    let test = "memory::images_zoomed_away_from";
+    let size = (820, 720);
+    let look = Look::new(20.0, 20.0, 3.0, size);
+    let _budget = Budget::of(1 << 20);
+    open("scenes/images", true, |open| {
+        open.stage.forget();
+        let stage = open.start(look);
+        let shown = stage.still();
+        let before = held_soon(stage);
+        let mut least = before;
+        for step in 0..150 {
+            let at = 20.0 + (step + 1) as f64 * 60.0;
+            stage.look(Look::new(at, at, 3.0 * ((step + 1) as f64 / 75.0).exp2(), size));
+            std::thread::sleep(Duration::from_millis(8));
+            least = least.min(stats().lock().unwrap().image_bytes >> 10);
+        }
+        println!("{test}: {before} KB of images seen, {least} KB kept zooming in elsewhere");
+        assert!(least * 3 <= before * 2, "{test}: {least} KB of images are kept zooming in elsewhere, of {before} KB seen");
+        stage.look(look);
+        check(test, &stage.still(), "back there", &shown, &Allow { most: 1, some: 0, line: 0 });
+    });
+}
+
+/// With far less room than what's in view takes, drawing still comes to an
+/// end, rather than images made smaller and had again over and over
+#[test]
+fn no_room_for_images() {
+    let test = "memory::no_room_for_images";
+    for (scene, size) in [("scenes/shaders", (1100, 900)), ("scenes/images", (820, 720))] {
+        if super::software() && scene.ends_with("shaders") {
+            continue;
+        }
+        for room in [1 << 10, 256 << 10] {
+            let _budget = Budget::of(room);
+            open(scene, true, |open| {
+                open.stage.forget();
+                let stage = open.start(Look::new(-10.0, -10.0, 0.05, size));
+                for scale in [0.05, 1.0, 0.3, 2.0, 0.05] {
+                    stage.look(Look::new(-10.0, -10.0, scale, size));
+                    stage.still();
+                }
+                let before = stage.images.asked.load(Ordering::SeqCst);
+                // Images are fitted to the view again meanwhile
+                std::thread::sleep(Duration::from_millis(1500));
+                stage.still();
+                let more = stage.images.asked.load(Ordering::SeqCst) - before;
+                assert!(more == 0, "{test}: {more} images of {scene} asked for again at rest with room for {} KB", room >> 10);
+            });
+        }
+    }
 }
 
 /// Far from more images than are kept, the tile of the whole file has each

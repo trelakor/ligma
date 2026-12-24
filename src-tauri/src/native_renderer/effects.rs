@@ -364,16 +364,22 @@ fn resize(kept: &Kept, key: &str, width: f64) -> Result<Img, String> {
     shrunk(unpacked.as_ref().unwrap_or(&data), w, h, scale, width)
 }
 
+/// Times what effects drew, `width` by `height`, is halved to show `shown`
+/// pixels wide
+pub fn halvings((width, height): (u32, u32), shown: f64) -> u32 {
+    let longest = width.max(height);
+    super::run::halvings(longest, longest as f64 * shown * 1.25 / width.max(1) as f64)
+}
+
 /// `pixels`, `width` by `height` at `scale` pixels a unit, smaller where
 /// they show at `shown` pixels wide, filtered on premultiplied colors
 fn shrunk(pixels: &[u8], width: u32, height: u32, scale: f32, shown: f64) -> Result<Img, String> {
     if pixels.len() != (width * height * 4) as usize {
         return Err("wrong size".into());
     }
-    let longest = width.max(height);
     let (mut kw, mut kh) = (width, height);
     let mut small: Option<Vec<u8>> = None;
-    for _ in 0..super::run::halvings(longest, longest as f64 * shown * 1.25 / width.max(1) as f64) {
+    for _ in 0..halvings((width, height), shown) {
         if kw == 1 && kh == 1 {
             break;
         }

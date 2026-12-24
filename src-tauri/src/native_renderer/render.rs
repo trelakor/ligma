@@ -1130,7 +1130,30 @@ const IMAGES_BUDGET: usize = 128 << 20;
 /// view last rested, in a quarter of the GPU memory that's free. Going round
 /// a file, what any one view needs is well past the budget, so each let go of
 /// the last one's, and 260 images were had 3,075 times in 45 s
-const IMAGES_BACK_MOST: usize = 384 << 20;
+const IMAGES_BACK_MOST: usize = 64 << 20;
+
+/// Less in tests, whose files have few images
+#[cfg(test)]
+static IMAGES_BUDGET_IN_TEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(IMAGES_BUDGET);
+
+fn budget_of_images() -> usize {
+    #[cfg(test)]
+    return IMAGES_BUDGET_IN_TEST.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(test))]
+    IMAGES_BUDGET
+}
+
+/// What images may take with those seen lately but no longer near the view:
+/// past it they're made small too, longest since seen first. Each kept for
+/// `NEEDED_FOR` whatever they took together, zooming in on a file held all
+/// that was seen on the way, 300 MB of it, for ten seconds
+fn seen_most() -> usize {
+    budget_of_images() / 2 * 3
+}
+
+/// Though not those seen this lately, as Figma sends nodes again as others
+/// while a file loads, and till those are drawn nothing says it uses them
+const JUST_SEEN: Duration = Duration::from_millis(300);
 
 /// What the process's GPU memory may grow to past where it is at rest,
 /// before what's kept only in case it's needed again is let go and no more
@@ -2451,7 +2474,7 @@ impl Painter {
                 if self.zoom.1.elapsed() >= SETTLE && self.fitted.elapsed() > Duration::from_secs(1) {
                     self.fitted = Instant::now();
                     self.fit_images(false);
-                } else if self.fitted.elapsed() > FIT_SOON && self.images.values().map(Img::bytes).sum::<usize>() > self.images_budget() {
+                } else if self.fitted.elapsed() > FIT_SOON && self.images_held() > self.images_budget() {
                     // Past the budget as more come into view, those it's
                     // left behind go at once, zooming too, not a second on
                     self.fitted = Instant::now();
@@ -2515,7 +2538,7 @@ impl Painter {
             self.units.len(),
             self.tree.as_ref().map_or(0, |tree| tree.forest.nodes.len()),
             self.images.len(),
-            mb(self.images.values().map(Img::bytes).sum()),
+            mb(self.images_held()),
             super::run::ENCODED_HELD.0.load(std::sync::atomic::Ordering::Relaxed),
             mb(super::run::ENCODED_HELD.1.load(std::sync::atomic::Ordering::Relaxed)),
             self.tiles.len(),
@@ -6364,7 +6387,7 @@ impl Painter {
             Msg::Sleep(reply) => {
                 self.sleep();
                 let gone = self.vello.as_ref().map_or(0, |vello| vello.pictures_gone(&self.images));
-                let _ = reply.send(self.images.values().map(Img::bytes).sum::<usize>() + gone);
+                let _ = reply.send(self.images_held() + gone);
             }
             Msg::Quit => return false,
         }
@@ -6424,7 +6447,7 @@ impl Painter {
         // Had bigger for an effect to run on, not by the view, which needs it
         // no bigger once that's run
         let for_effect = self.effects_waiting.iter().any(|(.., on)| on.contains(&key));
-        if self.lessened.remove(&key) && upload && !for_effect && self.images_back < IMAGES_BACK_MOST {
+        if self.lessened.remove(&key) && upload && !for_effect && !key.starts_with(EFFECT) && self.images_back < IMAGES_BACK_MOST {
             let (used, budget) = self.gpu.used_and_budget();
             let free = budget.saturating_sub(used) as usize;
             self.images_back = (self.images_back + img.bytes() * 4).min(IMAGES_BACK_MOST).min(free / 4);
@@ -6948,7 +6971,14 @@ impl Painter {
     /// over, and all that drew them drawn again each time, which takes
     /// more of the GPU, and its memory, than keeping them
     fn images_budget(&self) -> usize {
-        IMAGES_BUDGET + self.images_back
+        budget_of_images() + self.images_back
+    }
+
+    /// Bytes the images kept take, each texture once, as what custom effects
+    /// drew is kept under up to three keys
+    fn images_held(&self) -> usize {
+        let mut seen = std::collections::HashSet::new();
+        self.images.iter().filter(|(key, img)| !key.starts_with(EFFECT) || seen.insert(img.image.unique_id())).map(|(_, img)| img.bytes()).sum()
     }
 
     /// Holds the process's GPU memory to what it takes at rest and a little
@@ -6988,7 +7018,7 @@ impl Painter {
             self.gpu.context.perform_deferred_cleanup(UNUSED, None);
             super::committed::tidy();
         }
-        if self.fitted.elapsed() > FIT_SOON && self.images.values().map(Img::bytes).sum::<usize>() > self.images_budget() {
+        if self.fitted.elapsed() > FIT_SOON && self.images_held() > self.images_budget() {
             self.fitted = Instant::now();
             self.fit_images(true);
         }
@@ -7149,12 +7179,13 @@ impl Painter {
         // And the images effects run on, wherever those effects are needed,
         // as they run again on them each time their node changes
         self.vello_in_view.retain(|_, (_, at)| budget > 0 && at.elapsed() < IN_VIEW);
+        let seen_at: HashMap<String, Instant> = self.vello_in_view.iter().map(|(key, (_, at))| (key.clone(), *at)).collect();
         for (key, (width, _)) in &self.vello_in_view {
             let entry = need.entry(key.clone()).or_insert(0.0);
             *entry = entry.max(*width as f64);
             in_view.insert(key.clone());
         }
-        let mut total: usize = self.images.values().map(Img::bytes).sum();
+        let mut total = self.images_held();
         // Past the budget not once they've run, as they take them at their
         // full size however far out the view is, a file's worth of them each
         // time it's opened. They're had again first if they do run again
@@ -7222,31 +7253,60 @@ impl Painter {
             // would save nothing
             let in_use: std::collections::HashSet<u32> = self.images.iter().filter(|(key, img)| !can_go(key, img)).map(|(_, img)| img.image.unique_id()).collect();
             let mut seen = std::collections::HashSet::new();
-            let mut aside: Vec<(Option<Instant>, usize, String, u32)> = self
+            let mut aside: Vec<(Option<Instant>, usize, String)> = self
                 .images
                 .iter()
                 .filter(|(key, img)| can_go(key, img) && !in_use.contains(&img.image.unique_id()) && seen.insert(img.image.unique_id()))
-                .map(|(key, img)| (self.wanted.get(key).copied(), img.bytes(), key.clone(), img.image.unique_id()))
+                .map(|(key, img)| (self.wanted.get(key).copied(), img.bytes(), key.clone()))
                 .collect();
             aside.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
             let mut gone = Vec::new();
-            for (_, _, key, id) in aside {
+            for (_, _, key) in aside {
                 if total <= budget * 3 / 4 {
                     break;
                 }
-                total = self.shrink(&key, total);
-                // The same small copy under its other keys
-                if let Some(small) = self.images.get(&key).cloned() {
-                    for (other, img) in self.images.iter_mut().filter(|(other, img)| **other != key && img.image.unique_id() == id) {
-                        total = total.saturating_sub(img.bytes()) + small.bytes();
-                        *img = Img { stale: img.stale, ..small.clone() };
-                        self.asked.remove(other.as_str());
-                        gone.push(other.clone());
-                    }
-                }
+                total = self.shrink_shared(&key, total, &mut gone);
                 gone.push(key);
             }
             self.forget_images(&gone);
+        }
+        // Zooming, the same for those seen lately. At rest and panning they're
+        // made smaller below, at less cost
+        let zooming = !SETTLE.saturating_sub(self.zoom.1.elapsed()).is_zero();
+        let most = budget.max(seen_most());
+        if zooming && budget > 0 && total > most {
+            let started = Instant::now();
+            // What effects yet to run take, or one's images would go as the
+            // others it waits on come, and it'd never run
+            let waited: std::collections::HashSet<&String> = self
+                .effects_waiting
+                .iter()
+                .flat_map(|(effect, _, on)| on.iter().chain(self.effect_images.get(effect).into_iter().flat_map(|taken| taken.images.iter().map(|(key, _)| key))))
+                .collect();
+            let near = |key: &String| need_now.contains_key(key) || waited.contains(key) || seen_at.get(key).is_some_and(|at| at.elapsed() < JUST_SEEN);
+            // What custom effects drew only with all it's kept under, as below
+            let in_use: std::collections::HashSet<u32> = self.images.iter().filter(|(key, _)| key.starts_with(EFFECT) && near(key)).map(|(_, img)| img.image.unique_id()).collect();
+            let mut once = std::collections::HashSet::new();
+            let mut aside: Vec<(Option<Instant>, usize, String)> = self
+                .images
+                .iter()
+                .filter(|(key, img)| !key.starts_with(RENDER) && !near(key) && img.image.width().max(img.image.height()) > PLACEHOLDER)
+                .filter(|(key, img)| !key.starts_with(EFFECT) || !in_use.contains(&img.image.unique_id()) && once.insert(img.image.unique_id()))
+                .map(|(key, img)| (seen_at.get(key).copied(), img.bytes(), key.clone()))
+                .collect();
+            aside.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+            let mut gone = Vec::new();
+            for (_, _, key) in aside {
+                if total <= most || started.elapsed() >= MAKE_SMALLER_A_PASS {
+                    break;
+                }
+                total = self.shrink_shared(&key, total, &mut gone);
+                self.needed.remove(&key);
+                gone.push(key);
+            }
+            trace(|| format!("{} images seen lately made small, {} MB left", gone.len(), total >> 20));
+            self.forget_images(&gone);
+            self.update_memory();
         }
         // Those Vello drew far bigger than it showed them are had again at
         // what it showed them at, with a step to spare for zooming in, and
@@ -7338,7 +7398,6 @@ impl Painter {
         // while zooming, as those made smaller as the view zooms out are had
         // again as it zooms back in, blurry meanwhile, and all that draws
         // them drawn again
-        let zooming = !SETTLE.saturating_sub(self.zoom.1.elapsed()).is_zero();
         if total > budget && budget > 0 && !zooming {
             let mut smaller: Vec<(bool, usize, String, f64)> = self
                 .images
@@ -7366,6 +7425,10 @@ impl Painter {
             trace(|| format!("images past the budget: {} made as small as the view needs now", halve.len().saturating_sub(fewer)));
         }
         self.make_smaller(halve);
+        // What custom effects drew, which is left out above
+        if budget > 0 && self.images_held() > budget && !zooming {
+            self.make_effects_smaller(&need_now);
+        }
         if budget == 0 {
             // What custom effects drew is had back as big as the view shows
             // it, as it's kept here. Tiles from before it was made smaller
@@ -7412,6 +7475,24 @@ impl Painter {
             }
             self.forget_images(&gone);
         }
+    }
+
+    /// `shrink`, with the same small copy under the other keys what custom
+    /// effects drew is kept under, each noted in `gone`
+    fn shrink_shared(&mut self, key: &str, total: usize, gone: &mut Vec<String>) -> usize {
+        let Some(id) = self.images.get(key).map(|img| img.image.unique_id()) else {
+            return total;
+        };
+        let total = self.shrink(key, total);
+        if let Some(small) = self.images.get(key).filter(|_| key.starts_with(EFFECT)).cloned() {
+            for (other, img) in self.images.iter_mut().filter(|(other, img)| *other != key && img.image.unique_id() == id) {
+                *img = Img { stale: img.stale, ..small.clone() };
+                self.asked.remove(other.as_str());
+                self.lessened.insert(other.clone());
+                gone.push(other.clone());
+            }
+        }
+        total
     }
 
     /// Keeps image `key` as a small copy, shown where it's drawn till it's
@@ -7497,6 +7578,54 @@ impl Painter {
         drop(from);
     }
 
+    /// Has what custom effects drew kept no bigger than it comes for tiles a
+    /// level above the view, which `needed` is for. What's asked for bigger
+    /// again after isn't made smaller again at this zoom, see `floors`
+    fn make_effects_smaller(&mut self, needed: &HashMap<String, f64>) {
+        let _purpose = super::gpu_census::purpose("image");
+        let above = (level_up(self.zoom.0) / self.zoom.0.max(1e-6)) as f64;
+        // By texture, as each is kept under up to three keys
+        let mut shared: HashMap<u32, (f64, Vec<String>)> = HashMap::new();
+        for (key, img) in self.images.iter().filter(|(key, _)| key.starts_with(EFFECT)) {
+            let (width, keys) = shared.entry(img.image.unique_id()).or_default();
+            *width = width.max(needed.get(key).copied().unwrap_or(0.0) * above);
+            keys.push(key.clone());
+        }
+        let started = Instant::now();
+        // Kept till the GPU has read them, as in `make_smaller`
+        let mut from: Vec<Image> = Vec::new();
+        for (width, keys) in shared.into_values() {
+            if width <= 0.0 || keys.iter().any(|key| self.floors.contains_key(key)) {
+                continue;
+            }
+            if started.elapsed() >= MAKE_SMALLER_A_PASS {
+                break;
+            }
+            let Some(img) = self.images.get(&keys[0]) else { continue };
+            let longest = img.original.0.max(img.original.1);
+            let halvings = super::effects::halvings(img.original, width).saturating_sub((longest / img.image.width().max(img.image.height()).max(1) as u32).max(1).ilog2());
+            if halvings == 0 {
+                continue;
+            }
+            let Some(small) = halved(&mut self.gpu, img, halvings) else { continue };
+            from.push(img.image.clone());
+            for key in keys {
+                if let Some(img) = self.images.get_mut(&key) {
+                    img.image = small.image.clone();
+                }
+                if self.asked.contains_key(&key) {
+                    self.asked.insert(key.clone(), width);
+                }
+                self.shrunk.insert(key, Instant::now());
+            }
+        }
+        if !from.is_empty() {
+            let _ = self.gpu.context.flush_and_submit();
+            self.update_memory();
+            trace(|| format!("made {} effects' images smaller, {} MB left", from.len(), self.images_held() >> 20));
+        }
+    }
+
     /// Has images kept no more than twice as big as the tiles a level above
     /// the view, which `needed` is for, take them, for those not to have them
     /// again as it moves on. Each is a mipmap level of what's kept, and what's
@@ -7506,7 +7635,7 @@ impl Painter {
         let _purpose = super::gpu_census::purpose("image");
         // Kept till the GPU has read them, as in `make_smaller`
         let mut from: Vec<Image> = Vec::new();
-        let was = self.images.values().map(Img::bytes).sum::<usize>();
+        let was = self.images_held();
         let above = (level_up(self.zoom.0) / self.zoom.0.max(1e-6)) as f64;
         // What custom effects drew is kept under more than one key
         let mut shared: HashMap<u32, Vec<String>> = HashMap::new();
@@ -7542,7 +7671,7 @@ impl Painter {
         }
         if !from.is_empty() {
             let _ = self.gpu.context.flush_and_submit();
-            trace(|| format!("made {} images smaller at rest, {} MB rather than {}", from.len(), self.images.values().map(Img::bytes).sum::<usize>() >> 20, was >> 20));
+            trace(|| format!("made {} images smaller at rest, {} MB rather than {}", from.len(), self.images_held() >> 20, was >> 20));
         }
     }
 
@@ -7565,7 +7694,7 @@ impl Painter {
         let _span = super::span::span("update memory");
         let mut stats = stats().lock().unwrap();
         stats.images = self.images.len();
-        stats.image_bytes = self.images.values().map(Img::bytes).sum();
+        stats.image_bytes = self.images_held();
         stats.tiles = self.tiles.len();
         stats.tile_bytes = self.drawn_count() * (TILE * TILE * 4) as usize;
         stats.cache_bytes = self.gpu.context.resource_cache_usage().resource_bytes;
