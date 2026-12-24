@@ -37,7 +37,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_DESC,
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     D3D12_RESOURCE_STATES, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
     D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -153,17 +153,25 @@ impl Clears {
         }
     }
 
-    /// `resource`, just placed, in the state Skia makes render targets in,
-    /// render target or depth write, as clearing and discarding take
-    fn clear(&mut self, resource: &ID3D12Resource, depth: bool) -> windows::core::Result<()> {
+    /// `resource`, a render target or depth buffer just placed, in `state`:
+    /// what clearing and discarding take, or a resolve's destination for what
+    /// Skia draws antialiased into
+    fn clear(&mut self, resource: &ID3D12Resource, depth: bool, state: D3D12_RESOURCE_STATES) -> windows::core::Result<()> {
         unsafe {
             self.begin(resource)?;
+            let takes = if depth { D3D12_RESOURCE_STATE_DEPTH_WRITE } else { D3D12_RESOURCE_STATE_RENDER_TARGET };
+            if state != takes {
+                self.list.ResourceBarrier(&[transition(resource, state, takes)]);
+            }
             if depth {
                 self.list.DiscardResource(resource, None);
             } else {
                 let view = self.views.GetCPUDescriptorHandleForHeapStart();
                 self.device.CreateRenderTargetView(resource, None, view);
                 self.list.ClearRenderTargetView(view, &[0.0; 4], None);
+            }
+            if state != takes {
+                self.list.ResourceBarrier(&[transition(resource, takes, state)]);
             }
             self.send()
         }
@@ -331,7 +339,7 @@ pub fn leave_in_test(device: &ID3D12Device, queue: &ID3D12CommandQueue, desc: &D
         let skias = allocator(device, queue);
         let this = &**(&skias as *const MemoryAllocator as *const *mut Allocator);
         let mut allocation = std::ptr::null_mut();
-        let resource = placed(this, D3D12_HEAP_TYPE_DEFAULT, desc, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_RENDER_TARGET, &mut allocation, None).unwrap();
+        let resource = placed(this, D3D12_HEAP_TYPE_DEFAULT, desc, D3D12_RESOURCE_STATE_RENDER_TARGET, &mut allocation, None).unwrap();
         let heap = (*allocation).pool.lock().unwrap().slabs[(*allocation).slab].as_ref().unwrap().heap.clone();
         heap.cast::<ID3DDestructionNotifier>().unwrap().RegisterDestructionCallback(Some(freed), &FREED as *const AtomicBool as *const c_void).unwrap();
         drop((heap, resource));
@@ -357,7 +365,7 @@ pub fn clear_in_test(device: &ID3D12Device, queue: &ID3D12CommandQueue, resource
     let mut clears = Clears::new(device, queue).unwrap();
     for &times in bursts {
         for _ in 0..times {
-            clears.clear(resource, false).unwrap();
+            clears.clear(resource, false, D3D12_RESOURCE_STATE_RENDER_TARGET).unwrap();
             most = most.max(clears.allocators.len());
         }
         // However busy it is with what else runs
@@ -905,7 +913,7 @@ unsafe fn placed(
     if let (true, Some(clears)) = (texture, &this.clears) {
         let depth = desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0;
         let mut locked = clears.lock().unwrap();
-        let sent = if targets { locked.clear(&resource, depth) } else { locked.zero(&resource, &desc, state) };
+        let sent = if targets { locked.clear(&resource, depth, state) } else { locked.zero(&resource, &desc, state) };
         if let Err(error) = sent {
             drop(locked);
             log::warn!("native renderer: clear: {error}");
