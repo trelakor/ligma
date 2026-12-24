@@ -6,7 +6,9 @@
 //
 // What Figma, exports and its own renderer then get must be what they'd have
 // got before, and Figma's page mustn't be held up by it. Takes another
-// page_hook.js to run instead, to compare with. `BROWSER` picks the browser
+// page_hook.js to run instead, to compare with. `BROWSER` picks the browser,
+// `GPU=1` runs it on the computer's GPU. What's checked of the textures
+// Figma's done with (`PARKING`) runs in a tab of its own meanwhile
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -15,6 +17,10 @@ import { spawn } from "node:child_process";
 const root = path.join(import.meta.dirname, "..");
 const read = (file) => fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n");
 const hook = read(process.argv[2] ?? path.join(root, "src-tauri/src/native_renderer/page_hook.js"));
+const counting = read(path.join(root, "src-tauri/src/native_renderer/gpu_count.js"));
+// Without the 10 s wait before textures not used are let go of
+const hasty = hook.replace("const PARK_AFTER = 10000;", "const PARK_AFTER = 400;");
+if (hasty === hook) console.warn("PARK_AFTER isn't where it was in page_hook.js");
 const page = read(path.join(root, "src-tauri/src/native_renderer/page.js"));
 const modules = read(path.join(root, "src-tauri/src/modules.rs")).match(/pub const PAGE_JS: &str = r##"([\s\S]*?)"##;/)?.[1];
 if (!modules) throw new Error("PAGE_JS isn't where it was in modules.rs");
@@ -414,6 +420,412 @@ const CHECKS = async () => {
   return checks;
 };
 
+// Textures Figma's done with for now, let go of and brought back, against
+// ones Ligma doesn't touch, made with `natives`
+const NATIVES = `window.__natives = { createTexture: GPUDevice.prototype.createTexture, createBindGroup: GPUDevice.prototype.createBindGroup, setBindGroup: GPURenderPassEncoder.prototype.setBindGroup, beginRenderPass: GPUCommandEncoder.prototype.beginRenderPass, createView: GPUTexture.prototype.createView };`;
+const PARKING = async () => {
+  const natives = window.__natives;
+  const { parked } = window.__ligmaHook;
+  if (!parked) return [["textures Figma's done with are let go of", "none are", ""]];
+  const checks = [];
+  const is = (value, expected, what) => {
+    if (JSON.stringify(value) !== JSON.stringify(expected)) throw new Error(`${what}: ${JSON.stringify(value)}, not ${JSON.stringify(expected)}`);
+  };
+  const ok = (value, what) => { if (!value) throw new Error(what); };
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const device = await (await navigator.gpu.requestAdapter()).requestDevice();
+  const { queue } = device;
+  const errors = [];
+  device.onuncapturederror = (event) => errors.push(event.error.message);
+  const U = GPUTextureUsage;
+  const drawn = U.TEXTURE_BINDING | U.COPY_DST | U.RENDER_ATTACHMENT;
+
+  // Each check's own, destroyed after it
+  let made = [];
+  const texture = (descriptor) => {
+    const one = device.createTexture({ format: "rgba8unorm", usage: drawn, ...descriptor });
+    made.push(one);
+    return one;
+  };
+  // The same texture twice, Figma's and one that's never let go of
+  const both = (descriptor) => {
+    const full = { format: "rgba8unorm", usage: drawn, ...descriptor };
+    const control = natives.createTexture.call(device, { ...full, usage: full.usage | U.COPY_SRC });
+    made.push(control);
+    return [texture(descriptor), control];
+  };
+  const check = async (name, run) => {
+    try {
+      checks.push([name, null, (await run()) ?? ""]);
+    } catch (error) {
+      checks.push([name, String(error?.message ?? error), ""]);
+    }
+    for (const one of made) one.destroy();
+    made = [];
+    for (let i = 0; i < 100 && parked.now; i++) await wait(20);
+  };
+  const allParked = async (count) => {
+    for (let i = 0; i < 400 && parked.now !== count; i++) await wait(20);
+    is(parked.now, count, "parked");
+  };
+  const noise = (width, height, bytes, seed, blank = () => false) => {
+    const out = new Uint8Array(width * height * bytes);
+    for (let y = 0, i = 0; y < height; y++) for (let x = 0; x < width; x++) for (let b = 0; b < bytes; b++, i++) if (!blank(x, y)) out[i] = (Math.imul(i + seed, 2654435761) >>> 13) & 0x7b;
+    return out;
+  };
+  const fill = (to, data, width, height, bytes, mipLevel = 0) => queue.writeTexture({ texture: to, mipLevel }, data, { bytesPerRow: width * bytes, rowsPerImage: height }, [width, height]);
+  const read = async (from, bytes = 4, mipLevel = 0) => {
+    const width = Math.max(1, from.width >> mipLevel);
+    const height = Math.max(1, from.height >> mipLevel);
+    const row = Math.ceil((width * bytes) / 256) * 256;
+    const buffer = device.createBuffer({ size: row * height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    const encoder = device.createCommandEncoder();
+    encoder.copyTextureToBuffer({ texture: from, mipLevel }, { buffer, bytesPerRow: row, rowsPerImage: height }, [width, height]);
+    queue.submit([encoder.finish()]);
+    await buffer.mapAsync(GPUMapMode.READ);
+    const mapped = new Uint8Array(buffer.getMappedRange());
+    const out = new Uint8Array(width * height * bytes);
+    for (let y = 0; y < height; y++) out.set(mapped.subarray(y * row, y * row + width * bytes), y * width * bytes);
+    buffer.destroy();
+    return out;
+  };
+  const differ = (a, b) => a.length !== b.length || a.some((value, i) => value !== b[i]);
+  const same = (a, b, what) => ok(!differ(a, b), `${what} differs`);
+  const alike = async ([one, control], what, bytes = 4, level = 0) => {
+    const pixels = await read(control, bytes, level);
+    ok(pixels.some((value) => value), `${what} is blank`);
+    same(await read(one, bytes, level), pixels, what);
+  };
+
+  const module = device.createShaderModule({
+    code: `
+      @group(0) @binding(0) var source: texture_2d<f32>;
+      @vertex fn corner(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(f32(i & 1u) * 4 - 1, f32(i >> 1u) * 4 - 1, 0, 1); }
+      @fragment fn copied(@builtin(position) at: vec4f) -> @location(0) vec4f { return textureLoad(source, vec2u(at.xy) % textureDimensions(source), 0); }
+      @fragment fn plain() -> @location(0) vec4f { return vec4f(0.2, 0.4, 0.6, 0.5); }
+      @group(0) @binding(1) var<storage, read_write> sums: array<u32>;
+      @compute @workgroup_size(64) fn sum(@builtin(global_invocation_id) id: vec3u) {
+        let at = vec2u(id.x % 64, id.x / 64);
+        sums[id.x] = pack4x8unorm(textureLoad(source, at, 0));
+      }`,
+  });
+  const blend = { color: { srcFactor: "one", dstFactor: "one-minus-src-alpha" }, alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha" } };
+  const pipeline = (entryPoint, more = {}, target = {}) => device.createRenderPipeline({ layout: "auto", vertex: { module }, fragment: { module, entryPoint, targets: [{ format: "rgba8unorm", ...target }] }, ...more });
+  const copying = pipeline("copied");
+  const washing = pipeline("plain", {}, { blend });
+  const grouped = (view, layout = copying.getBindGroupLayout(0)) => device.createBindGroup({ layout, entries: [{ binding: 0, resource: view }] });
+  const pass = (view, loadOp, run, more = {}) => {
+    const encoder = device.createCommandEncoder();
+    const drawing = encoder.beginRenderPass({ colorAttachments: [{ view, loadOp, storeOp: "store" }], ...more });
+    run(drawing);
+    drawing.end();
+    queue.submit([encoder.finish()]);
+  };
+  const wash = (view, loadOp = "load") =>
+    pass(view, loadOp, (drawing) => {
+      drawing.setPipeline(washing);
+      drawing.setScissorRect(40, 30, 100, 90);
+      drawing.draw(3);
+    });
+
+  await check("a texture not used for a while is given back, and drawn with again as it was, with the bind group kept", async () => {
+    const before = window.__ligmaGpuBytes;
+    const from = texture({ size: [1143, 1143] });
+    const target = texture({ size: { width: 700, height: 500 } });
+    fill(from, noise(1143, 1143, 4, 1, (x, y) => x > 500 || y > 300), 1143, 1143, 4);
+    const group = grouped(from.createView());
+    const view = target.createView();
+    const draw = () => pass(view, "clear", (drawing) => (drawing.setPipeline(copying), drawing.setBindGroup(0, group), drawing.draw(3)));
+    draw();
+    const pixels = await read(target);
+    ok(pixels.some((value) => value), "nothing's drawn");
+    const full = window.__ligmaGpuBytes - before;
+    ok(full >= 1143 * 1143 * 4 + 700 * 500 * 4, `only ${full} bytes used`);
+    await allParked(2);
+    await wait(50);
+    ok(window.__ligmaGpuBytes - before < full - 1143 * 1143 * 4, `${window.__ligmaGpuBytes - before} bytes still used of ${full}`);
+    is([from.width, from.height, from.usage, from.format], [1143, 1143, drawn, "rgba8unorm"], "what it says of itself");
+    const kept = parked.keptMB;
+    for (let round = 0; round < 2; round++) {
+      draw();
+      same(await read(target), pixels, `draw ${round}`);
+    }
+    return `${parked.freedMB || (full / 1e6).toFixed(1)} MB off the GPU, ${kept} MB kept`;
+  });
+  await check("what's in a render target stays under what's drawn over it later", async () => {
+    const pair = both({ size: [901, 600] });
+    const data = noise(901, 600, 4, 2, (x, y) => (x >> 6) % 3 === 0 && y > 100);
+    const views = pair.map((one) => (fill(one, data, 901, 600, 4), one.createView()));
+    views.forEach((view) => wash(view));
+    await allParked(1);
+    views.forEach((view) => wash(view));
+    await alike(pair, "a target drawn over");
+    await allParked(1);
+    views.forEach((view) => wash(view, "clear"));
+    await alike(pair, "a target cleared");
+    // Made while it's parked
+    await allParked(1);
+    pair.forEach((one) => wash(one.createView()));
+    await alike(pair, "one seen through a new view");
+  });
+  await check("copies to and from a parked texture are right, in part too", async () => {
+    const pairs = [3, 4, 5, 6].map((seed) => {
+      const pair = both({ size: [512, 300], usage: drawn | U.COPY_SRC });
+      pair.forEach((one) => fill(one, noise(512, 300, 4, seed), 512, 300, 4));
+      return pair;
+    });
+    await allParked(4);
+    const data = noise(256, 40, 4, 9);
+    const bytes = device.createBuffer({ size: data.length, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+    queue.writeBuffer(bytes, 0, data);
+    const canvas = new OffscreenCanvas(64, 64);
+    const context = canvas.getContext("2d");
+    context.fillStyle = "#38c";
+    context.fillRect(0, 0, 64, 64);
+    for (const side of [0, 1]) {
+      const [a, b, c, d] = pairs.map((pair) => pair[side]);
+      const encoder = device.createCommandEncoder();
+      encoder.copyTextureToTexture({ texture: a, origin: [5, 6] }, { texture: b, origin: [70, 80] }, [130, 140]);
+      encoder.copyBufferToTexture({ buffer: bytes, bytesPerRow: 1024 }, { texture: c, origin: { x: 9, y: 9 } }, [256, 40]);
+      queue.submit([encoder.finish()]);
+      queue.writeTexture({ texture: c, origin: [200, 200] }, data, { bytesPerRow: 1024 }, [256, 40]);
+      queue.copyExternalImageToTexture({ source: canvas }, { texture: d, origin: [33, 44] }, [64, 64]);
+    }
+    for (const [i, pair] of pairs.entries()) await alike(pair, `texture ${i}`);
+    bytes.destroy();
+  });
+  await check("so are those of other formats, sizes and smaller levels", async () => {
+    const kinds = [["r8unorm", 1, 1003, 333, 1], ["rg8unorm", 2, 700, 130, 1], ["bgra8unorm", 4, 333, 777, 4], ["rgba8unorm", 4, 1030, 1100, 11], ["rgba16float", 8, 300, 200, 1]];
+    const pairs = kinds.map(([format, bytes, width, height, mipLevelCount], seed) => {
+      const pair = both({ size: [width, height], format, mipLevelCount, viewFormats: format === "rgba8unorm" ? ["rgba8unorm-srgb"] : [] });
+      for (let level = 0; level < mipLevelCount; level++) {
+        const [w, h] = [Math.max(1, width >> level), Math.max(1, height >> level)];
+        const data = noise(w, h, bytes, seed + level + 1, (x) => x > 90 && x < 200);
+        pair.forEach((one) => fill(one, data, w, h, bytes, level));
+      }
+      return pair;
+    });
+    await allParked(kinds.length);
+    pairs[3][0].createView({ format: "rgba8unorm-srgb", baseMipLevel: 1, mipLevelCount: 1 });
+    // The smallest levels can be a texel, which may be blank
+    for (const [i, [format, bytes, , , levels]] of kinds.entries()) for (let level = 0; level < Math.min(levels, 7); level++) await alike(pairs[i], `${format} level ${level}`, bytes, level);
+    const target = both({ size: [300, 300] });
+    await allParked(kinds.length + 1);
+    for (const side of [0, 1]) {
+      const group = grouped(pairs[3][side].createView({ format: "rgba8unorm-srgb", baseMipLevel: 1, mipLevelCount: 1 }));
+      pass(target[side].createView(), "clear", (drawing) => (drawing.setPipeline(copying), drawing.setBindGroup(0, group), drawing.draw(3)));
+    }
+    await alike(target, "one drawn from an sRGB view of a level");
+  });
+  await check("a stencil keeps what's in it", async () => {
+    const face = (compare, passOp) => ({ compare, passOp });
+    const stencil = (compare, passOp) => ({ format: "stencil8", stencilFront: face(compare, passOp), stencilBack: face(compare, passOp) });
+    const setting = pipeline("plain", { depthStencil: stencil("always", "replace") });
+    const testing = pipeline("plain", { depthStencil: stencil("equal", "keep") }, { blend });
+    const stencils = both({ size: [512, 512], format: "stencil8", usage: U.RENDER_ATTACHMENT });
+    const targets = both({ size: [512, 512] });
+    const draw = (side, using, stencilLoadOp, scissor) =>
+      pass(targets[side].createView(), "clear", (drawing) => {
+        drawing.setPipeline(using);
+        drawing.setStencilReference(7);
+        drawing.setScissorRect(...scissor);
+        drawing.draw(3);
+      }, { depthStencilAttachment: { view: stencils[side].createView(), stencilLoadOp, stencilStoreOp: "store", stencilClearValue: 0 } });
+    for (const side of [0, 1]) draw(side, setting, "clear", [50, 60, 200, 100]);
+    await allParked(2);
+    for (const side of [0, 1]) draw(side, testing, "load", [0, 0, 512, 512]);
+    await alike(targets, "what's drawn through it");
+    await allParked(2);
+    for (const side of [0, 1]) draw(side, testing, "clear", [0, 0, 512, 512]);
+    ok(!(await read(targets[0])).some((value) => value), "drawn through one that's cleared");
+  });
+  await check("a compute pass takes a parked one, and what's in a render bundle stays", async () => {
+    const [one, bundled, target] = [1, 2, 3].map(() => texture({ size: [256, 256] }));
+    const data = noise(256, 256, 4, 11);
+    for (const to of [one, bundled]) fill(to, data, 256, 256, 4);
+    const summing = device.createComputePipeline({ layout: "auto", compute: { module, entryPoint: "sum" } });
+    const sums = device.createBuffer({ size: 4096 * 4, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+    const group = device.createBindGroup({ layout: summing.getBindGroupLayout(0), entries: [{ binding: 0, resource: one.createView() }, { binding: 1, resource: { buffer: sums } }] });
+    const bundling = device.createRenderBundleEncoder({ colorFormats: ["rgba8unorm"] });
+    bundling.setPipeline(copying);
+    bundling.setBindGroup(0, grouped(bundled.createView()));
+    bundling.draw(3);
+    const bundle = bundling.finish();
+    await allParked(2);
+    await wait(600);
+    is(parked.now, 2, "parked, all but the one in the bundle");
+    const out = device.createBuffer({ size: 4096 * 4, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    const encoder = device.createCommandEncoder();
+    const computing = encoder.beginComputePass();
+    computing.setPipeline(summing);
+    computing.setBindGroup(0, group);
+    computing.dispatchWorkgroups(64);
+    computing.end();
+    encoder.copyBufferToBuffer(sums, 0, out, 0, 4096 * 4);
+    queue.submit([encoder.finish()]);
+    await out.mapAsync(GPUMapMode.READ);
+    const summed = new Uint8Array(out.getMappedRange());
+    for (let i = 0; i < 4096 * 4; i++) if (summed[i] !== data[Math.floor(i / 256) * 1024 + (i % 256)]) throw new Error(`the compute pass read ${summed[i]} at ${i}`);
+    pass(target.createView(), "clear", (drawing) => drawing.executeBundles([bundle]));
+    same(await read(target), data, "what the bundle drew");
+    for (const buffer of [sums, out]) buffer.destroy();
+  });
+  await check("one an encoder has taken isn't parked till that's submitted, or Figma's dropped it", async () => {
+    const pair = both({ size: [300, 300] });
+    pair.forEach((one) => fill(one, noise(300, 300, 4, 12), 300, 300, 4));
+    const encoders = pair.map((one) => {
+      const encoder = device.createCommandEncoder();
+      const drawing = encoder.beginRenderPass({ colorAttachments: [{ view: one.createView(), loadOp: "load", storeOp: "store" }] });
+      drawing.setPipeline(washing);
+      drawing.setScissorRect(10, 10, 50, 50);
+      drawing.draw(3);
+      drawing.end();
+      return encoder;
+    });
+    await wait(1000);
+    is(parked.now, 0, "parked with an encoder open");
+    const commands = encoders.map((encoder) => encoder.finish());
+    await wait(600);
+    is(parked.now, 0, "parked with commands not submitted");
+    queue.submit(commands);
+    await allParked(1);
+    await alike(pair, "what they drew");
+    await allParked(1);
+    (() => device.createCommandEncoder().copyTextureToTexture({ texture: pair[0] }, { texture: pair[1] }, [9, 9]))();
+    await wait(600);
+    is(parked.now, 0, "parked with one still held");
+    for (let i = 0; i < 50 && !parked.now; i++) gc(), await wait(20);
+    is(parked.now, 1, "parked once that's dropped");
+  });
+  await check("one written while it's copied off the GPU keeps what's written", async () => {
+    const pair = both({ size: [400, 400] });
+    pair.forEach((one) => fill(one, noise(400, 400, 4, 13), 400, 400, 4));
+    const { mapAsync } = GPUBuffer.prototype;
+    const late = noise(400, 400, 4, 14);
+    let writes = 0;
+    GPUBuffer.prototype.mapAsync = function () {
+      if (this.label === "Ligma parking" && !writes++) pair.forEach((one) => fill(one, late, 400, 400, 4));
+      return mapAsync.apply(this, arguments);
+    };
+    await allParked(1);
+    GPUBuffer.prototype.mapAsync = mapAsync;
+    ok(writes > 1, "it wasn't copied again");
+    await alike(pair, "what's written");
+  });
+  await check("one in steady use is never parked", async () => {
+    const before = parked.parked;
+    const from = texture({ size: [512, 512] });
+    const target = texture({ size: [512, 512] });
+    const group = grouped(from.createView());
+    const view = target.createView();
+    for (let start = performance.now(); performance.now() - start < 2000; await wait(50)) pass(view, "clear", (drawing) => (drawing.setPipeline(copying), drawing.setBindGroup(0, group), drawing.draw(3)));
+    is(parked.parked - before, 0, "parked");
+  });
+  await check("none is parked while the view moves", async () => {
+    const hook = window.__ligmaHook;
+    const { moving } = hook;
+    const one = texture({ size: [512, 512] });
+    fill(one, noise(512, 512, 4, 18), 512, 512, 4);
+    hook.moving = () => true;
+    await wait(1000);
+    hook.moving = moving;
+    is(parked.now, 0, "parked");
+    await allParked(1);
+  });
+  await check("those that can't be put back exactly are left alone", async () => {
+    texture({ size: [512, 512], sampleCount: 4, usage: U.RENDER_ATTACHMENT });
+    texture({ size: [512, 512], format: "depth24plus", usage: U.RENDER_ATTACHMENT });
+    texture({ size: [64, 64, 64], dimension: "3d", usage: U.TEXTURE_BINDING });
+    texture({ size: [512, 512, 2], usage: U.TEXTURE_BINDING });
+    await wait(1000);
+    is(parked.now, 0, "parked");
+  });
+  await check("one destroyed while parked lets go of its pixels, and fails as it would after", async () => {
+    const before = window.__ligmaGpuBytes;
+    const one = texture({ size: [512, 512] });
+    fill(one, noise(512, 512, 4, 15), 512, 512, 4);
+    const view = one.createView();
+    await allParked(1);
+    ok(parked.keptMB > 0, "nothing's kept");
+    one.destroy();
+    await allParked(0);
+    is([parked.keptMB, window.__ligmaGpuBytes - before], [0, 0], "kept, and still used");
+    device.pushErrorScope("validation");
+    wash(view);
+    ok(await device.popErrorScope(), "drawing to it worked");
+  });
+  await check("an image drawn with is given back too, and drawn again as it was", async () => {
+    const canvas = new OffscreenCanvas(900, 700);
+    const context = canvas.getContext("2d");
+    for (let i = 0; i < 300; i++) (context.fillStyle = `hsl(${i * 37} 80% 50%)`), context.fillRect((i * 97) % 900, (i * 61) % 700, 90, 70);
+    const bitmap = await createImageBitmap(canvas);
+    const image = texture({ label: "Image", size: [900, 700] });
+    queue.copyExternalImageToTexture({ source: bitmap }, { texture: image }, [900, 700]);
+    const group = grouped(image.createView());
+    const target = texture({ size: [900, 700] });
+    const draw = () => pass(target.createView(), "clear", (drawing) => (drawing.setPipeline(copying), drawing.setBindGroup(0, group), drawing.draw(3)));
+    draw();
+    const pixels = await read(target);
+    await allParked(2);
+    draw();
+    same(await read(target), pixels, "it");
+  });
+  await check("a lost device is no trouble", async () => {
+    const other = await (await navigator.gpu.requestAdapter()).requestDevice();
+    const one = other.createTexture({ size: [512, 512], format: "rgba8unorm", usage: drawn });
+    other.queue.writeTexture({ texture: one }, noise(512, 512, 4, 16), { bytesPerRow: 2048 }, [512, 512]);
+    await allParked(1);
+    other.destroy();
+    await other.lost;
+    const encoder = other.createCommandEncoder();
+    encoder.beginRenderPass({ colorAttachments: [{ view: one.createView(), loadOp: "load", storeOp: "store" }] }).end();
+    other.queue.submit([encoder.finish()]);
+    one.destroy();
+    await allParked(0);
+  });
+  await check("the calls Figma makes the most take little longer, and one's parked and brought back quickly", async () => {
+    const from = texture({ size: [1024, 1024] });
+    const target = texture({ size: [256, 256] });
+    const view = from.createView();
+    const group = grouped(view);
+    const layout = copying.getBindGroupLayout(0);
+    const count = 3000;
+    const timed = (run) => {
+      const times = [0, 1, 2, 3, 4].map(() => {
+        const start = performance.now();
+        run();
+        return ((performance.now() - start) * 1000) / count;
+      });
+      return Math.min(...times);
+    };
+    const setting = (set) =>
+      timed(() => {
+        const encoder = device.createCommandEncoder();
+        const drawing = encoder.beginRenderPass({ colorAttachments: [{ view: target.createView(), loadOp: "clear", storeOp: "store" }] });
+        for (let i = 0; i < count; i++) set.call(drawing, 0, group);
+        drawing.end();
+        queue.submit([encoder.finish()]);
+      });
+    const grouping = (create) => timed(() => { for (let i = 0; i < count; i++) create.call(device, { layout, entries: [{ binding: 0, resource: view }] }); });
+    const set = [natives.setBindGroup, GPURenderPassEncoder.prototype.setBindGroup].map(setting);
+    const create = [natives.createBindGroup, GPUDevice.prototype.createBindGroup].map(grouping);
+    ok(set[1] - set[0] < 1, `setBindGroup takes ${(set[1] - set[0]).toFixed(2)} µs more`);
+    ok(create[1] - create[0] < 10, `createBindGroup takes ${(create[1] - create[0]).toFixed(2)} µs more`);
+    fill(from, noise(1024, 1024, 4, 17), 1024, 1024, 4);
+    await allParked(2);
+    const { backMs, back } = parked;
+    wash(view);
+    is(parked.back - back, 1, "brought back");
+    const say = (pair) => pair.map((time) => time.toFixed(2)).join(" to ");
+    return `setBindGroup ${say(set)} µs, createBindGroup ${say(create)} µs, 4 MB back in ${(parked.backMs - backMs).toFixed(1)} ms, the longest ${parked.longestMs.toFixed(1)} ms`;
+  });
+  await check("nothing went wrong on the GPU as textures came and went", async () => {
+    await queue.onSubmittedWorkDone();
+    is([errors.slice(0, 3), parked.failed], [[], 0], "its errors, and failures");
+  });
+  return checks;
+};
+
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), "ligma-images-"));
 const running = spawn(
   browser,
@@ -426,8 +838,12 @@ const running = spawn(
     "--disable-background-networking",
     "--disable-component-update",
     "--host-resolver-rules=MAP * ~NOTFOUND",
+    "--js-flags=--expose-gc",
+    "--disable-background-timer-throttling",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding",
     // On the CPU, so it's the same everywhere and leaves the GPU be
-    "--use-webgpu-adapter=swiftshader",
+    ...(process.env.GPU ? [] : ["--use-webgpu-adapter=swiftshader"]),
     "--enable-unsafe-webgpu",
     "--enable-unsafe-swiftshader",
     "about:blank",
@@ -440,48 +856,54 @@ try {
   const portFile = path.join(profile, "DevToolsActivePort");
   for (let i = 0; i < 150 && !fs.existsSync(portFile); i++) await wait(100);
   const port = fs.readFileSync(portFile, "utf8").split("\n")[0];
-  const pages = await (await fetch(`http://127.0.0.1:${port}/json`)).json();
-  const socket = new WebSocket(pages.find((p) => p.type === "page").webSocketDebuggerUrl);
-  await new Promise((resolve, reject) => ((socket.onopen = resolve), (socket.onerror = reject)));
-  let ids = 0;
-  const waiting = new Map();
-  const send = (method, params = {}) =>
-    new Promise((resolve, reject) => {
-      waiting.set(++ids, { resolve, reject });
-      socket.send(JSON.stringify({ id: ids, method, params }));
-    });
-  const answer = (requestId, type, body) =>
-    send("Fetch.fulfillRequest", { requestId, responseCode: 200, responseHeaders: [{ name: "content-type", value: type }], body: Buffer.from(body).toString("base64") });
-  let loaded;
-  const load = new Promise((resolve) => (loaded = resolve));
-  socket.onmessage = ({ data }) => {
-    const { id, method, params, result, error } = JSON.parse(data);
-    if (id) {
-      const { resolve, reject } = waiting.get(id);
-      waiting.delete(id);
-      return error ? reject(new Error(error.message)) : resolve(result);
-    }
-    if (method === "Page.loadEventFired") loaded();
-    if (method !== "Fetch.requestPaused") return;
-    const { pathname } = new URL(params.request.url);
-    if (pathname === "/chunk.js") answer(params.requestId, "text/javascript", CHUNK);
-    else if (pathname === "/decode-worker.js") answer(params.requestId, "text/javascript", WORKER);
-    else if (pathname === "/design/test") answer(params.requestId, "text/html", '<!doctype html><title>Images</title><script src="/chunk.js"></script>');
-    else if (pathname.includes("/img/")) answer(params.requestId, "image/png", "a photo");
-    else send("Fetch.failRequest", { requestId: params.requestId, errorReason: "Aborted" });
+  // A tab with Figma's page in it, and `scripts` run as it starts
+  const open = async (scripts) => {
+    const { webSocketDebuggerUrl } = await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: "PUT" })).json();
+    const socket = new WebSocket(webSocketDebuggerUrl);
+    await new Promise((resolve, reject) => ((socket.onopen = resolve), (socket.onerror = reject)));
+    let ids = 0;
+    const waiting = new Map();
+    const send = (method, params = {}) =>
+      new Promise((resolve, reject) => {
+        waiting.set(++ids, { resolve, reject });
+        socket.send(JSON.stringify({ id: ids, method, params }));
+      });
+    const answer = (requestId, type, body) =>
+      send("Fetch.fulfillRequest", { requestId, responseCode: 200, responseHeaders: [{ name: "content-type", value: type }], body: Buffer.from(body).toString("base64") });
+    let loaded;
+    const load = new Promise((resolve) => (loaded = resolve));
+    socket.onmessage = ({ data }) => {
+      const { id, method, params, result, error } = JSON.parse(data);
+      if (id) {
+        const { resolve, reject } = waiting.get(id);
+        waiting.delete(id);
+        return error ? reject(new Error(error.message)) : resolve(result);
+      }
+      if (method === "Page.loadEventFired") loaded();
+      if (method !== "Fetch.requestPaused") return;
+      const { pathname } = new URL(params.request.url);
+      if (pathname === "/chunk.js") answer(params.requestId, "text/javascript", CHUNK);
+      else if (pathname === "/decode-worker.js") answer(params.requestId, "text/javascript", WORKER);
+      else if (pathname === "/design/test") answer(params.requestId, "text/html", '<!doctype html><title>Images</title><script src="/chunk.js"></script>');
+      else if (pathname.includes("/img/")) answer(params.requestId, "image/png", "a photo");
+      else send("Fetch.failRequest", { requestId: params.requestId, errorReason: "Aborted" });
+    };
+    const evaluate = async (expression) => {
+      const { result, exceptionDetails } = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+      if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
+      return result.value;
+    };
+    await send("Page.enable");
+    await send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
+    for (const source of scripts) await send("Page.addScriptToEvaluateOnNewDocument", { source });
+    await send("Page.navigate", { url: "https://www.figma.com/design/test" });
+    await load;
+    return { send, evaluate };
   };
-  const evaluate = async (expression) => {
-    const { result, exceptionDetails } = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
-    if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text);
-    return result.value;
-  };
-  await send("Page.enable");
-  await send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
-  await send("Page.addScriptToEvaluateOnNewDocument", { source: modules });
-  await send("Page.addScriptToEvaluateOnNewDocument", { source: hook });
-  await send("Page.navigate", { url: "https://www.figma.com/design/test" });
-  await load;
-  const checks = await evaluate(`(${CHECKS})()`);
+  const [{ send, evaluate }, parking] = await Promise.all([open([modules, hook]), open([counting, NATIVES, modules, hasty])]);
+  // The one that waits for frames in front, as they stop in one that's behind
+  await send("Page.bringToFront");
+  const [checks, others] = await Promise.all([evaluate(`(${CHECKS})()`), parking.evaluate(`(${PARKING})()`)]);
 
   await send("Performance.enable");
   const busy = async () => (await send("Performance.getMetrics")).metrics.find((m) => m.name === "TaskDuration").value * 1000;
@@ -526,6 +948,7 @@ try {
   const once = ["done", "load 7", "end"];
   checks.push(["Figma's told an image has come once the view's still", JSON.stringify(told) === JSON.stringify([once, 0, once]) ? null : JSON.stringify(told)]);
 
+  checks.push(...others);
   for (const [name, error, said] of checks) {
     if (error) failed++;
     console.log(`${error ? "FAILED" : "passed"}  ${name}${error ? `\n        ${error}` : said ? ` (${said})` : ""}`);

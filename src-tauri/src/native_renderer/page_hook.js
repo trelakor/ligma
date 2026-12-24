@@ -1550,6 +1550,420 @@ onmessage = async (event) => {
     addEventListener("change", (event) => event.target instanceof HTMLInputElement && event.target.type === "file" && files(event.target.files), true);
   }
 
+  // The browser only frees what Figma destroyed as its GPU's next given
+  // something to do, and once the last preview is drawn nothing is: what
+  // drew them, atlases of 64 MB, stayed for as long as the file was open.
+  // So once Figma's done destroying, the GPU's given nothing to do
+  const FREE_AFTER = 500;
+  const freeing = new WeakMap();
+  const freeSoon = (device) => {
+    if (!device) return;
+    clearTimeout(freeing.get(device));
+    const free = () => {
+      try {
+        device.queue.submit([device.createCommandEncoder().finish()]);
+      } catch {}
+    };
+    freeing.set(device, setTimeout(free, FREE_AFTER));
+  };
+
+  // While Ligma draws the canvas, Figma's main thread draws previews, exports
+  // and what its shaders make for a few seconds now and then, and keeps the
+  // textures for it for good, 150 MB of them. So one it hasn't used for
+  // `PARK_AFTER` ms is parked: its pixels are copied off the GPU, but for
+  // blank parts, which most of a preview's target is, and it's destroyed. As
+  // Figma next uses it, it's made again with those same pixels, ahead of what
+  // uses it. Figma keeps the texture, views and bind groups it has, and those
+  // made of the new texture go in their place in each call that takes them.
+  // One with a use not submitted yet can't be parked, nor one in a render
+  // bundle, as what's in a bundle can't be changed. This is under what stands
+  // in for images below, so it parks the textures they're drawn with too
+  const PARK_AFTER = 10000;
+  // Each time one's brought back it waits twice as long, up to this
+  const PARK_AT_MOST = 80000;
+  // Smaller ones aren't worth it, 128 px square
+  const PARK_FROM = 65536;
+  // Copied off the GPU, and looked through, this much at a time
+  const PARK_BAND = 1 << 18;
+  // How many there are, what they'd take on the GPU and what their pixels
+  // take off it, and how many were ever parked and brought back
+  hook.parked = { now: 0, freedMB: 0, keptMB: 0, parked: 0, back: 0, backMs: 0, longestMs: 0, failed: 0 };
+  try {
+    const { createTexture, createBindGroup, createCommandEncoder } = GPUDevice.prototype;
+    const { createView, destroy } = GPUTexture.prototype;
+    const { writeTexture, copyExternalImageToTexture, submit } = GPUQueue.prototype;
+    const { beginRenderPass, beginComputePass, finish, copyTextureToBuffer } = GPUCommandEncoder.prototype;
+    // Each of Figma's textures that may be parked: `real` is the one on the
+    // GPU, Figma's own at first, or null while parked, and `version` counts
+    // them. `last` is when it was last used, by `clock`, `by` the encoder
+    // that last took it and `others` those before that may still hold it
+    const states = new WeakMap();
+    // Each view of one: what it's of, Figma's descriptor, and the view of
+    // the texture it has now
+    const viewsOf = new WeakMap();
+    // Each bind group with one in it, with what it takes to make it again
+    const groups = new WeakMap();
+    const tracked = new Set();
+    let clock = 0;
+
+    // Whether each device is lost, and all it had with it
+    const devices = new WeakMap();
+    const deviceOf = (device) => {
+      let of = devices.get(device);
+      if (!of) {
+        devices.set(device, (of = { lost: false }));
+        const known = of;
+        device.lost.then(() => (known.lost = true));
+      }
+      return of;
+    };
+    // Each encoder, its passes and its commands: whether they're submitted.
+    // Those Figma drops don't count once they're collected
+    const encoders = new WeakMap();
+    const pending = (encoder) => !!encoder && !encoder.submitted && !!encoder.ref.deref();
+    const unsubmitted = (state) => {
+      for (const encoder of state.others) if (!pending(encoder)) state.others.delete(encoder);
+      return state.others.size > 0 || pending(state.by);
+    };
+
+    const texel = (format) => (/^stencil8$|^r8unorm$/.test(format) ? 1 : /^(rg8unorm|r16float)$/.test(format) ? 2 : /^((rgba|bgra)8unorm(-srgb)?|rg16float)$/.test(format) ? 4 : format === "rgba16float" ? 8 : 0);
+    const parkable = (descriptor) => {
+      const bytes = texel(descriptor?.format);
+      if (!bytes || (descriptor.sampleCount ?? 1) !== 1 || (descriptor.dimension ?? "2d") !== "2d" || descriptor.usage & (GPUTextureUsage.TRANSIENT_ATTACHMENT ?? 0)) return null;
+      const { size } = descriptor;
+      const [width, height = 1, layers = 1] = Array.isArray(size) ? size : [size?.width, size?.height, size?.depthOrArrayLayers];
+      return layers === 1 && width * height * bytes >= PARK_FROM ? { width, height, bytes } : null;
+    };
+    GPUDevice.prototype.createTexture = function (descriptor) {
+      const of = parkable(descriptor);
+      if (!of) return createTexture.apply(this, arguments);
+      const { usage } = descriptor;
+      const own = { ...descriptor, size: [of.width, of.height], usage: usage | GPUTextureUsage.COPY_SRC };
+      const texture = createTexture.call(this, own);
+      if (own.usage !== usage) Object.defineProperty(texture, "usage", { value: usage });
+      own.usage |= GPUTextureUsage.COPY_DST;
+      const levels = own.mipLevelCount ?? 1;
+      const now = ++clock;
+      const state = { ...of, device: this, on: deviceOf(this), descriptor: own, levels, real: texture, version: 0, pieces: null, last: now, by: null, others: new Set(), seen: 0, since: 0, wait: PARK_AFTER, pinned: false, dead: false };
+      states.set(texture, state);
+      if (!tracked.size) setTimeout(sweep, PARK_AFTER / 5);
+      tracked.add(new WeakRef(state));
+      return texture;
+    };
+
+    // Made again with its pixels, even as Figma's about to clear it, as it
+    // may yet drop the encoder that would
+    const bringBack = (state) => {
+      const start = performance.now();
+      const { device, descriptor, bytes, pieces } = state;
+      const texture = createTexture.call(device, descriptor);
+      for (const { level, x, y, width, height, data } of pieces)
+        writeTexture.call(device.queue, { texture, mipLevel: level, origin: [x, y] }, data, { bytesPerRow: width * bytes, rowsPerImage: height }, [width, height]);
+      state.real = texture;
+      state.pieces = null;
+      state.version++;
+      state.wait = Math.min(state.wait * 2, PARK_AT_MOST);
+      const took = performance.now() - start;
+      hook.parked.back++;
+      hook.parked.backMs += took;
+      hook.parked.longestMs = Math.max(hook.parked.longestMs, took);
+    };
+    // Its texture for something that uses it now, in an encoder or not
+    const use = (state, by) => {
+      state.last = ++clock;
+      if (by && by !== state.by) {
+        if (state.by && !state.by.submitted) state.others.add(state.by);
+        state.by = by;
+      }
+      if (!state.real && !state.dead) bringBack(state);
+    };
+    const viewNow = (of) => {
+      const { state } = of;
+      if (of.version !== state.version && !state.dead) {
+        of.view = createView.call(state.real, of.descriptor);
+        of.version = state.version;
+      }
+      return of.view;
+    };
+    // A view, or a texture given as one, to use in its place
+    const inPlace = (view, by) => {
+      const of = view && viewsOf.get(view);
+      const state = of ? of.state : view && states.get(view);
+      if (!state) return view;
+      use(state, by);
+      return of ? viewNow(of) : (state.real ?? view);
+    };
+    const place = (where, by) => {
+      const state = where && states.get(where.texture);
+      if (!state) return where;
+      use(state, by);
+      return !state.real || state.real === where.texture ? where : { ...where, texture: state.real };
+    };
+
+    GPUTexture.prototype.createView = function (descriptor) {
+      const state = states.get(this);
+      if (!state) return createView.apply(this, arguments);
+      // Of one that's parked, it's made as it's used
+      const view = createView.call(state.real ?? this, descriptor);
+      viewsOf.set(view, { state, descriptor: descriptor && { ...descriptor }, view, version: state.real ? state.version : -1 });
+      return view;
+    };
+    GPUTexture.prototype.destroy = function () {
+      const state = states.get(this);
+      if (state && !state.dead) {
+        state.dead = true;
+        state.last = ++clock;
+        state.pieces = null;
+        if (state.real && state.real !== this) destroy.call(state.real);
+      }
+      return destroy.call(this);
+    };
+
+    const sameGroup = (device, descriptor) => createBindGroup.call(device, { ...descriptor, entries: descriptor.entries.map((e) => ({ ...e, resource: inPlace(e.resource, null) })) });
+    const copied = (resource) => (Object.getPrototypeOf(resource) === Object.prototype ? { ...resource } : resource);
+    const versions = (of) => {
+      let sum = 0;
+      for (const state of of) sum += state.version;
+      return sum;
+    };
+    GPUDevice.prototype.createBindGroup = function (descriptor) {
+      const entries = descriptor?.entries;
+      let of = null;
+      let same = true;
+      if (Array.isArray(entries))
+        for (const entry of entries) {
+          const resource = entry?.resource;
+          const state = resource && (viewsOf.get(resource)?.state ?? states.get(resource));
+          if (!state) continue;
+          (of ??= []).push(state);
+          if (inPlace(resource, null) !== resource) same = false;
+        }
+      if (!of) return createBindGroup.apply(this, arguments);
+      const own = { ...descriptor, entries: entries.map((e) => ({ ...e, resource: copied(e.resource) })) };
+      const group = same ? createBindGroup.call(this, descriptor) : sameGroup(this, own);
+      groups.set(group, { device: this, descriptor: own, of, group, version: versions(of) });
+      return group;
+    };
+    const groupNow = (kept, by, pinned) => {
+      const { of } = kept;
+      for (const state of of) {
+        use(state, by);
+        if (pinned) state.pinned = true;
+      }
+      const version = versions(of);
+      if (version !== kept.version) {
+        if (!of.some((state) => state.dead)) kept.group = sameGroup(kept.device, kept.descriptor);
+        kept.version = version;
+      }
+      return kept.group;
+    };
+    for (const [pass, pinned] of [
+      [GPURenderPassEncoder, false],
+      [GPUComputePassEncoder, false],
+      [GPURenderBundleEncoder, true],
+    ]) {
+      const { setBindGroup } = pass.prototype;
+      pass.prototype.setBindGroup = function (index, group) {
+        const kept = group && groups.get(group);
+        if (!kept) return setBindGroup.apply(this, arguments);
+        const now = groupNow(kept, encoders.get(this), pinned);
+        if (now === group) return setBindGroup.apply(this, arguments);
+        const args = [...arguments];
+        args[1] = now;
+        return setBindGroup.apply(this, args);
+      };
+    }
+
+    const inside = (pass, by) => {
+      if (by) encoders.set(pass, by);
+      return pass;
+    };
+    GPUCommandEncoder.prototype.beginComputePass = function () {
+      return inside(beginComputePass.apply(this, arguments), encoders.get(this));
+    };
+    GPUCommandEncoder.prototype.beginRenderPass = function (descriptor) {
+      const by = encoders.get(this);
+      const swap = (a) => {
+        if (!a) return a;
+        const view = inPlace(a.view, by);
+        const resolveTarget = inPlace(a.resolveTarget, by);
+        return view === a.view && resolveTarget === a.resolveTarget ? a : { ...a, view, ...(resolveTarget && { resolveTarget }) };
+      };
+      const colors = descriptor?.colorAttachments;
+      if (!Array.isArray(colors)) return inside(beginRenderPass.apply(this, arguments), by);
+      const colorAttachments = colors.map(swap);
+      const depth = descriptor.depthStencilAttachment;
+      const depthStencilAttachment = swap(depth);
+      if (depthStencilAttachment === depth && colorAttachments.every((a, i) => a === colors[i])) return inside(beginRenderPass.apply(this, arguments), by);
+      return inside(beginRenderPass.call(this, { ...descriptor, colorAttachments, ...(depth && { depthStencilAttachment }) }), by);
+    };
+    for (const [name, at] of [
+      ["copyTextureToTexture", [0, 1]],
+      ["copyTextureToBuffer", [0]],
+      ["copyBufferToTexture", [1]],
+    ]) {
+      const copy = GPUCommandEncoder.prototype[name];
+      GPUCommandEncoder.prototype[name] = function (...args) {
+        const by = encoders.get(this);
+        for (const i of at) args[i] = place(args[i], by);
+        return copy.apply(this, args);
+      };
+    }
+    GPUQueue.prototype.writeTexture = function (destination, data, layout, size) {
+      return writeTexture.call(this, place(destination, null), data, layout, size);
+    };
+    GPUQueue.prototype.copyExternalImageToTexture = function (source, destination, copySize) {
+      return copyExternalImageToTexture.call(this, source, place(destination, null), copySize);
+    };
+
+    GPUDevice.prototype.createCommandEncoder = function () {
+      const encoder = createCommandEncoder.apply(this, arguments);
+      encoders.set(encoder, { submitted: false, ref: new WeakRef(encoder) });
+      return encoder;
+    };
+    GPUCommandEncoder.prototype.finish = function () {
+      const commands = finish.apply(this, arguments);
+      const of = encoders.get(this);
+      if (of) {
+        of.ref = new WeakRef(commands);
+        encoders.set(commands, of);
+      }
+      return commands;
+    };
+    GPUQueue.prototype.submit = function (commands) {
+      if (!Array.isArray(commands)) commands = [...commands];
+      const submitted = submit.call(this, commands);
+      for (const one of commands) {
+        const of = encoders.get(one);
+        if (of) of.submitted = true;
+      }
+      return submitted;
+    };
+
+    // What's not blank in rows copied off the GPU, `stride` bytes each, in
+    // tiles of 256 bytes by 64 rows, joined where they can be, or all of it
+    // when it's to be `whole`
+    const TILE = 256;
+    const TILE_ROWS = 64;
+    const packed = (mapped, stride, bytes, level, top, width, height, whole) => {
+      const words = new Uint32Array(mapped);
+      const all = new Uint8Array(mapped);
+      const across = stride / TILE;
+      let pieces = [];
+      for (let y = 0; y < height; y += TILE_ROWS) {
+        const rows = Math.min(TILE_ROWS, height - y);
+        for (let tile = 0, from = -1; tile <= across; tile++) {
+          let blank = true;
+          for (let row = 0; tile < across && blank && row < rows; row++) {
+            const start = ((y + row) * stride + tile * TILE) / 4;
+            let any = 0;
+            for (let i = 0; i < TILE / 4; i++) any |= words[start + i];
+            blank = any === 0;
+          }
+          if (!blank && from < 0) from = tile;
+          if (!blank || from < 0) continue;
+          const x = from * TILE;
+          const wide = Math.min(tile * TILE, width * bytes) - x;
+          from = -1;
+          const above = pieces.find((piece) => piece.left === x && piece.wide === wide && piece.y + piece.height === top + y);
+          if (above) above.height += rows;
+          else pieces.push({ level, left: x, x: x / bytes, y: top + y, wide, width: wide / bytes, height: rows });
+        }
+      }
+      if (whole && pieces.length) pieces = [{ level, left: 0, x: 0, y: top, wide: width * bytes, width, height }];
+      for (const piece of pieces) {
+        const { left, wide, height } = piece;
+        const data = (piece.data = new Uint8Array(wide * height));
+        for (let row = 0; row < height; row++) {
+          const start = (piece.y - top + row) * stride + left;
+          data.set(all.subarray(start, start + wide), row * wide);
+        }
+      }
+      return pieces;
+    };
+    const park = async (state) => {
+      const { device, real, width, height, bytes, last, descriptor } = state;
+      const queue = device.queue;
+      // Left for later while the view moves too
+      const not = () => state.last !== last || state.on.lost || hook.toWorker || hook.moving();
+      if (not() || unsubmitted(state)) return;
+      // Stencils can only be copied and written whole
+      const whole = descriptor.format === "stencil8";
+      const strideOf = (width) => Math.ceil((width * bytes) / 256) * 256;
+      const most = strideOf(width);
+      const band = whole ? most * height : Math.min(most * height, Math.max(PARK_BAND, most * TILE_ROWS));
+      let buffer = null;
+      const pieces = [];
+      try {
+        for (let level = 0; level < state.levels; level++) {
+          const across = Math.max(1, width >> level);
+          const down = Math.max(1, height >> level);
+          const stride = strideOf(across);
+          const rows = whole ? down : Math.max(TILE_ROWS, Math.floor(band / stride / TILE_ROWS) * TILE_ROWS);
+          for (let y = 0; y < down; y += rows) {
+            const tall = Math.min(rows, down - y);
+            const size = stride * tall;
+            device.pushErrorScope("out-of-memory");
+            device.pushErrorScope("validation");
+            buffer ??= device.createBuffer({ label: "Ligma parking", size: band, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+            const encoder = createCommandEncoder.call(device);
+            copyTextureToBuffer.call(encoder, { texture: real, mipLevel: level, origin: [0, y] }, { buffer, bytesPerRow: stride, rowsPerImage: tall }, [across, tall]);
+            submit.call(queue, [finish.call(encoder)]);
+            const errors = [device.popErrorScope(), device.popErrorScope()];
+            const [wrong, ...others] = await Promise.all([...errors, buffer.mapAsync(GPUMapMode.READ, 0, size)]);
+            if (wrong || others[0]) throw wrong ?? others[0];
+            if (not()) return;
+            pieces.push(...packed(buffer.getMappedRange(0, size), stride, bytes, level, y, across, tall, whole));
+            buffer.unmap();
+          }
+        }
+        state.real = null;
+        state.pieces = pieces;
+        destroy.call(real);
+        hook.parked.parked++;
+      } catch {
+        // Left as it is from now on
+        state.pinned = true;
+        if (!state.on.lost) hook.parked.failed++;
+      } finally {
+        buffer?.destroy();
+        freeSoon(device);
+      }
+    };
+    // Those not used for long enough parked, one at a time
+    const sweep = async () => {
+      const now = performance.now();
+      const idle = [];
+      for (const ref of tracked) {
+        const state = ref.deref();
+        if (!state || state.dead || state.on.lost) tracked.delete(ref);
+        else if (state.seen !== state.last) {
+          state.seen = state.last;
+          state.since = now;
+          if (state.others.size) unsubmitted(state);
+        } else if (state.real && !state.pinned && now - state.since >= state.wait) idle.push(ref);
+      }
+      for (const ref of idle) {
+        const state = ref.deref();
+        if (state) await park(state);
+      }
+      const parked = hook.parked;
+      let freed = 0;
+      let kept = 0;
+      parked.now = 0;
+      for (const ref of tracked) {
+        const state = ref.deref();
+        if (!state?.pieces) continue;
+        parked.now++;
+        freed += state.width * state.height * state.bytes;
+        for (const { data } of state.pieces) kept += data.byteLength;
+      }
+      parked.freedMB = Math.round(freed / 1e5) / 10;
+      parked.keptMB = Math.round(kept / 1e5) / 10;
+      if (tracked.size) setTimeout(sweep, PARK_AFTER / 5);
+    };
+  } catch {}
+
   // Figma's main thread decodes the images in a file as it opens and copies
   // each to its own GPU, for what it still draws itself while Ligma draws the
   // canvas: layer previews, thumbnails and exports. Of 319 in a file, it drew
@@ -2017,23 +2431,7 @@ onmessage = async (event) => {
       }
       return of.view;
     };
-    // The browser only frees what Figma destroyed as its GPU's next given
-    // something to do, and once the last preview is drawn nothing is: what
-    // drew them, atlases of 64 MB, stayed for as long as the file was open.
-    // So once Figma's done destroying, the GPU's given nothing to do
-    const FREE_AFTER = 500;
     const madeBy = new WeakMap();
-    const freeing = new WeakMap();
-    const freeSoon = (device) => {
-      if (!device) return;
-      clearTimeout(freeing.get(device));
-      const free = () => {
-        try {
-          device.queue.submit([device.createCommandEncoder().finish()]);
-        } catch {}
-      };
-      freeing.set(device, setTimeout(free, FREE_AFTER));
-    };
     const withTexture = (where) => (where && images.has(where.texture) ? { ...where, texture: texture(where.texture) } : where);
 
     GPUTexture.prototype.createView = function (descriptor) {
