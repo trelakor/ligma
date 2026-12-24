@@ -1392,6 +1392,9 @@ pub struct Asked {
     pub missing: Vec<(String, f64)>,
     pub sharper: Vec<(String, f64)>,
     pub used: Vec<(String, f64)>,
+    /// Images that would be drawn otherwise if they came any bigger: with
+    /// under 2 texels a pixel, short of the mipmap level drawn then
+    pub finer: Vec<String>,
     /// Where images are drawn, in units, for those nearest the middle of
     /// the view to be had first, and those out of it to be let go
     pub places: Vec<(String, Rect)>,
@@ -5224,6 +5227,9 @@ impl<'a> Encoder<'a> {
                     if (img.image.width() as f32) < wants && (img.original.0 as f32) > img.image.width() as f32 && img.image.width() < 4096 && !self.asked.sharper.iter().any(|(sharper, _)| sharper == key) {
                         self.asked.sharper.push((key.clone(), wants as f64));
                     }
+                    if texels < 2.0 && img.original.0 as f32 > img.image.width() as f32 && !self.asked.finer.contains(key) {
+                        self.asked.finer.push(key.clone());
+                    }
                     let level = if texels <= 4.0 { 0 } else { (texels / 2.0).log2().floor().clamp(0.0, 12.0) as u32 };
                     let level = (level + self.coarser).min(12);
                     // Blurs' sources note each image they draw, to be drawn
@@ -5332,6 +5338,7 @@ impl<'a> Encoder<'a> {
                         let canvas = self.pages[page].canvas();
                         canvas.draw_image(&image, (x as f32, y as f32), None);
                         self.counts += counts;
+                        self.asked.finer.extend(used.iter().map(|(key, _)| key.clone()));
                         self.asked.used.append(&mut used);
                         let entry = self.kinds.entry(name).or_default();
                         entry.0 += 1;
@@ -5368,7 +5375,7 @@ impl<'a> Encoder<'a> {
                         missing: std::mem::take(&mut drawer.missing_images),
                         sharper: std::mem::take(&mut drawer.sharper_images),
                         used: std::mem::take(&mut drawer.used_images),
-                        places: Vec::new(),
+                        ..Default::default()
                     };
                     drop(drawer);
                     canvas.restore();
@@ -5383,6 +5390,8 @@ impl<'a> Encoder<'a> {
                     self.counts += counts;
                     self.asked.missing.append(&mut asked.missing);
                     self.asked.sharper.append(&mut asked.sharper);
+                    // Skia samples between mipmap levels
+                    self.asked.finer.extend(asked.used.iter().map(|(key, _)| key.clone()));
                     self.asked.used.append(&mut asked.used);
                     let image = slot_image(width, height);
                     Plan::patch(encoding, effect, image.clone(), t.inverse() * Affine::translate((left as f64, top as f64)));

@@ -2176,8 +2176,8 @@ pub struct Painter {
     /// though the pictures that drew them may have gone by then
     waiting_areas: HashMap<String, Vec<Rect>>,
     /// Units that drew with each image, missing or at some size, which are
-    /// drawn again once it comes, and the least zoom any was drawn at with
-    /// it smaller than that takes, or infinity
+    /// drawn again once it comes, and the least zoom any was drawn at that
+    /// it bigger would have drawn otherwise, or infinity
     image_units: HashMap<String, HashMap<(usize, bool), f32>>,
     /// Units drawn with images that have come sharper since, by the least
     /// zoom drawn again for them: what's further out had them big enough
@@ -4773,6 +4773,7 @@ impl Painter {
                             unit_asked.missing.append(&mut drawn.missing);
                             unit_asked.sharper.append(&mut drawn.sharper);
                             unit_asked.used.append(&mut drawn.used);
+                            unit_asked.finer.append(&mut drawn.finer);
                             unit_asked.places.append(&mut drawn.places);
                             asked.push(((unit.slot, unit.section), unit.bounds, unit_asked));
                         }
@@ -4897,9 +4898,9 @@ impl Painter {
         let tex = if !copy { out } else { self.vello_copy(&out, tw, th)? };
         let asked_span = super::span::span("units asked");
         for (unit, bounds, asked) in asked {
-            let super::vello::Asked { missing, sharper, used, places } = asked;
-            let big_enough: Vec<String> = used.iter().map(|(key, _)| key.clone()).collect();
-            let too_small: Vec<String> = sharper.iter().map(|(key, _)| key.clone()).collect();
+            let super::vello::Asked { missing, sharper, used, finer, places } = asked;
+            let drawn: Vec<String> = used.iter().map(|(key, _)| key.clone()).collect();
+            let too_small: Vec<String> = sharper.iter().map(|(key, _)| key.clone()).chain(finer).collect();
             let not_here: Vec<String> = missing.iter().map(|(key, _)| key.clone()).collect();
             let images: Vec<(String, f64)> = missing.iter().chain(&sharper).cloned().collect();
             // Where each image's drawn in the unit, each place apart, as an
@@ -4933,7 +4934,7 @@ impl Painter {
             }
             let waiting: Vec<String> = missing.into_iter().map(|(key, _)| key).collect();
             self.wait_for(&waiting, bounds);
-            self.drew_with(big_enough, unit, f32::INFINITY);
+            self.drew_with(drawn, unit, f32::INFINITY);
             self.drew_with(too_small, unit, px);
             self.drew_with(not_here, unit, 0.0);
             let mut widest: HashMap<String, f64> = HashMap::new();
@@ -8197,14 +8198,16 @@ impl Painter {
     /// What's drawn over `areas`, where images came sharper, drawn again
     /// from the zoom each says on, and shown as it is meanwhile. What the
     /// GPU still draws too, as images come while it does, which otherwise
-    /// stayed blurry for good
+    /// stayed blurry for good. As far in as the view, all of it, for the view
+    /// to come out the same whichever size of an image came first
     fn sharpen(&mut self, areas: &[(Rect, f32)]) {
         let _span = super::span::span("sharpen");
-        let areas: Vec<(Rect, f32)> = areas.iter().filter(|(_, from)| from.is_finite()).copied().collect();
         if areas.is_empty() {
             return;
         }
-        let reaches = |at: &Rect, px: f32| areas.iter().any(|(area, from)| px >= from * 0.999 && Rect::intersects2(at, area));
+        let zoom = self.zoom.0;
+        let drawn_otherwise = |px: f32, from: f32| px >= from.min(zoom) * 0.999;
+        let reaches = |at: &Rect, px: f32| areas.iter().any(|(area, from)| drawn_otherwise(px, *from) && Rect::intersects2(at, area));
         let over = |key: TileKey| {
             let reach = self.margin(key) as f32 / key.px();
             reaches(&key.area().with_outset((reach, reach)), key.px())
@@ -8235,7 +8238,7 @@ impl Painter {
             unchecked.blurry = true;
         }
         if let Some(chunked) = &mut self.chunked {
-            chunked.blurry |= chunked.next > 0 && areas.iter().any(|(_, from)| f32::from_bits(chunked.at.2) >= from * 0.999);
+            chunked.blurry |= chunked.next > 0 && areas.iter().any(|(_, from)| drawn_otherwise(f32::from_bits(chunked.at.2), *from));
         }
         self.dirty = true;
     }
@@ -8757,8 +8760,8 @@ impl Painter {
         self.pictures.get(&key)
     }
 
-    /// Notes that unit `unit` drew with images `keys`, those smaller than it
-    /// takes from zoom `from` on, see `image_units`
+    /// Notes that unit `unit` drew with images `keys`, which bigger would be
+    /// drawn otherwise from zoom `from` on, see `image_units`
     fn drew_with(&mut self, keys: Vec<String>, unit: (usize, bool), from: f32) {
         for key in keys {
             let least = self.image_units.entry(key).or_default().entry(unit).or_insert(f32::INFINITY);
