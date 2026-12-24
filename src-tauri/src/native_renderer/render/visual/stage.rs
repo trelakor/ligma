@@ -170,7 +170,9 @@ impl Images {
                 }
             }
             if self.requests.queue.lock().unwrap().is_empty() {
-                std::thread::sleep(Duration::from_millis(1));
+                // Woken as seldom as the app's while what that takes is
+                // measured
+                std::thread::sleep(Duration::from_millis(if super::bare() { 15 } else { 1 }));
                 continue;
             }
             // Counted from before it's taken, so it's never idle between
@@ -400,7 +402,7 @@ impl Stage {
         let threads = (0..FETCHES.load(Ordering::Relaxed))
             .map(|_| {
                 let (images, send) = (images.clone(), send.clone());
-                std::thread::spawn(move || images.serve(send))
+                std::thread::Builder::new().name("images".into()).spawn(move || images.serve(send)).unwrap()
             })
             .chain(screen)
             .collect();

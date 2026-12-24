@@ -48,6 +48,8 @@ use super::stats;
 
 #[cfg(test)]
 mod visual;
+#[cfg(test)]
+pub(super) use visual::bare;
 
 /// Figma's viewport, from `view()` in page.js
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize, PartialEq)]
@@ -345,6 +347,10 @@ fn tracing_units() -> bool {
 /// Lines are written on a thread of their own, so tracing doesn't hold up
 /// the thread tracing, and lines from different threads stay whole
 pub(super) fn trace(line: impl FnOnce() -> String) {
+    #[cfg(test)]
+    if visual::bare() {
+        return;
+    }
     #[cfg(test)]
     let line = visual::heard(line());
     if tracing() {
@@ -2494,7 +2500,7 @@ impl Painter {
             }
             self.let_go_of_unused();
             #[cfg(test)]
-            {
+            if !visual::bare() {
                 let gone = self.vello.as_ref().map_or(0, |vello| vello.pictures_gone(&self.images));
                 let holds = [self.images_held(), self.gpu.context.resource_cache_usage().resource_bytes, self.gpu.context.resource_cache_purgeable_bytes(), gone];
                 for (held, now) in HOLDS.iter().zip(holds) {

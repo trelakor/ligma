@@ -2525,7 +2525,7 @@ impl Screen {
             overlay.paint(canvas, (sx as f32, sy as f32), self.ahead_px);
         }
         #[cfg(test)]
-        if let Some(tap) = self.tap.as_mut().filter(|_| !super::span::watched() && self.layer.as_ref().is_none_or(|layer| layer.at.is_some())) {
+        if let Some(tap) = self.tap.as_mut().filter(|_| !super::span::watched() && !super::render::bare() && self.layer.as_ref().is_none_or(|layer| layer.at.is_some())) {
             let mut rgba = vec![0; (size.0 * size.1 * 4) as usize];
             let info = skia_safe::ImageInfo::new((size.0 as i32, size.1 as i32), ColorType::RGBA8888, AlphaType::Premul, None);
             assert!(canvas.read_pixels(&info, &mut rgba, size.0 as usize * 4, (0, 0)), "the frame can't be read");

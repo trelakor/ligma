@@ -8,6 +8,7 @@
 
 mod edits;
 mod close;
+mod cpu;
 mod figma;
 mod memory;
 mod moving;
@@ -28,7 +29,7 @@ pub(super) use stage::Rest;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use picture::{Allow, Picture};
@@ -167,6 +168,14 @@ static TROUBLE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 /// How many renders ran out of room, each drawn again
 static RAN_OUT: AtomicU64 = AtomicU64::new(0);
+
+/// While what the renderer takes of the processor is measured, all that only
+/// tests have it do, its trace and frames read back, is left out
+static BARE: AtomicBool = AtomicBool::new(false);
+
+pub fn bare() -> bool {
+    BARE.load(Ordering::Relaxed)
+}
 
 /// Each line of the renderer's trace, traced or not, as it's otherwise only
 /// the log that says why Skia draws what Vello should
