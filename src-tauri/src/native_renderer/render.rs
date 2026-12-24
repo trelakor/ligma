@@ -214,6 +214,9 @@ pub enum Msg {
     /// Runs every custom effect again, as if their nodes had changed
     #[cfg(test)]
     Rerun,
+    /// How many each of its long-lived maps and lists has
+    #[cfg(test)]
+    Sizes(Sender<Vec<(&'static str, usize)>>),
     Quit,
 }
 
@@ -6611,6 +6614,10 @@ impl Painter {
                 let gone = self.vello.as_ref().map_or(0, |vello| vello.pictures_gone(&self.images));
                 SPARES_IN_TEST.store(self.spare.len() + self.maker.as_ref().map_or(0, |maker| maker.ready.lock().unwrap().len()), std::sync::atomic::Ordering::Relaxed);
                 let _ = reply.send(self.images.bytes() + gone);
+            }
+            #[cfg(test)]
+            Msg::Sizes(reply) => {
+                let _ = reply.send(self.sizes());
             }
             Msg::Quit => return false,
         }

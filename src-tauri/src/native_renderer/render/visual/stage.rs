@@ -70,6 +70,17 @@ impl Fixture {
         Arc::new(fixture)
     }
 
+    /// With `others`' images and effects' code too, as with tabs of all of
+    /// them open
+    pub fn with(&self, others: &[Arc<Fixture>]) -> Arc<Fixture> {
+        let (mut images, mut code) = (self.images.clone(), self.code.clone());
+        for other in others {
+            images.extend(other.images.clone());
+            code.extend(other.code.clone());
+        }
+        Arc::new(Fixture { meta: self.meta.clone(), frames: self.frames.clone(), images, code })
+    }
+
     /// Its images' bytes, biggest first
     pub fn images(&self) -> Vec<&[u8]> {
         let mut images: Vec<&[u8]> = self.images.values().map(|bytes| &bytes[..]).collect();
@@ -458,6 +469,18 @@ impl Stage {
         let (reply, done) = channel();
         self.tell(Msg::Sleep(reply));
         take(&done)
+    }
+
+    /// How many each of the renderer's long-lived maps and lists has
+    pub fn sizes(&self) -> Vec<(&'static str, usize)> {
+        let (reply, sizes) = channel();
+        self.tell(Msg::Sizes(reply));
+        take(&sizes)
+    }
+
+    /// Tab `name`, left hidden, is closed
+    pub fn closed(&self, name: &str) {
+        self.tell(Msg::Unpark(name.into()));
     }
 
     /// The number of the last frame sent

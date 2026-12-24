@@ -78,6 +78,11 @@ impl Results {
         self.kept.contains_key(key)
     }
 
+    #[cfg(test)]
+    pub fn count(&self) -> usize {
+        self.kept.len()
+    }
+
     /// Drops what's kept for keys `keep` says no to
     pub fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
         let mut bytes = self.bytes;

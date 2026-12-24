@@ -1055,6 +1055,21 @@ impl Vello {
         let _ = self.device.poll(wgpu::PollType::Poll);
     }
 
+    /// How many each of its long-lived maps and lists has
+    #[cfg(test)]
+    pub fn sizes(&self) -> [(&'static str, usize); 8] {
+        [
+            ("vello pages", self.pages.len()),
+            ("vello pieces", self.pieces.len()),
+            ("vello pieces drawn", self.pieces_drawn.len()),
+            ("vello pictures", self.pictures.len()),
+            ("vello parts", self.parts.values().map(Vec::len).sum()),
+            ("vello patterns", self.patterns.len()),
+            ("vello blurred", self.blurred.len()),
+            ("vello blurred keys", self.blurred_keys.len()),
+        ]
+    }
+
     /// Bytes of images Skia no longer has as they were, held by pictures
     #[cfg(test)]
     pub fn pictures_gone(&self, images: &HashMap<String, Img>) -> usize {

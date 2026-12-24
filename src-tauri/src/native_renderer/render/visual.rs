@@ -22,6 +22,7 @@ mod scenes;
 mod seams;
 mod settings;
 mod skia;
+mod soak;
 mod speed;
 mod stage;
 mod steady;

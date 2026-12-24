@@ -244,7 +244,7 @@ fn hook() {
 }
 
 /// Bytes the process has to itself
-fn private() -> usize {
+pub(super) fn private() -> usize {
     let mut info = [0usize; 10];
     info[0] = 80;
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), info.as_mut_ptr(), 80) };
@@ -253,7 +253,7 @@ fn private() -> usize {
 
 /// Those, and of its heaps in use and committed. Goes over all of them,
 /// which nothing's allocated during
-fn heaps() -> [usize; 3] {
+pub(super) fn heaps() -> [usize; 3] {
     let mut all = [std::ptr::null_mut(); 256];
     let count = unsafe { GetProcessHeaps(256, all.as_mut_ptr()) } as usize;
     let (mut used, mut free) = (0, 0);
