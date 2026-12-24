@@ -668,6 +668,44 @@ fn one_queue() {
     assert!(vello.is_some_and(|queue| queue == gpu.queue), "memory::one_queue: Skia has a queue of its own");
 }
 
+/// Small images made smaller on the GPU share its memory, rather than take
+/// 64 KiB each however small
+#[test]
+fn halved_share_memory() {
+    let mut gpu = Gpu::new(&Device::open().unwrap(), 64, 64).unwrap();
+    let info = skia_safe::ImageInfo::new((256, 256), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
+    let pixels: Vec<u8> = (0..256 * 256u32).flat_map(|at| [(at % 256) as u8, (at / 256) as u8, 128, 255]).collect();
+    let image = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&pixels), 256 * 4).unwrap();
+    let big = super::super::super::draw::Img { image: super::super::upload(&mut gpu.context, image), original: (256, 256), area: None, stale: false, uploaded: None };
+    let (mut kept, mut before) = (Vec::new(), 0);
+    // The first few have what's made once made
+    for pass in 0..41 {
+        let mut sheet = None;
+        for _ in 0..10 {
+            kept.push(super::super::halved(&mut gpu, &mut sheet, &big, 3).unwrap().image);
+        }
+        drop(sheet);
+        let _ = gpu.context.flush_submit_and_sync_cpu();
+        if pass == 0 {
+            before = gpu.used();
+        }
+    }
+    gpu.context.free_gpu_resources();
+    super::super::super::committed::trim();
+    let took = gpu.used().saturating_sub(before) >> 10;
+    println!("memory::halved_share_memory: 400 images of 4 KiB take {took} KiB");
+    assert!(took < 400 * 24, "400 images of 4 KiB take {took} KiB");
+    // Each is the one it's from, an eighth as big
+    let last = kept.pop().unwrap().make_raster_image(&mut gpu.context, None).unwrap();
+    assert_eq!((last.width(), last.height()), (32, 32));
+    let last = last.peek_pixels().unwrap();
+    for (x, y) in [(0, 0), (31, 0), (0, 31), (17, 9), (31, 31)] {
+        let got = last.get_color((x, y));
+        let near = |got: u8, at: i32| (got as i32 - (at * 8 + 4)).abs() <= 1;
+        assert!(near(got.r(), x) && near(got.g(), y) && got.b().abs_diff(128) <= 1 && got.a() == 255, "{got:?} at {x},{y}");
+    }
+}
+
 /// Memory this process has that the GPU uses, its own and the processor's,
 /// as D3D12 counts it, with what the driver keeps for itself
 pub(super) fn gpu_used() -> u64 {

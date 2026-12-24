@@ -1101,16 +1101,17 @@ static UPLOADED_HERE: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomic
 /// copied on the GPU. Not yet submitted. Without mipmaps of its own, as
 /// Skia making those on the GPU leaves textures it records wrongly (see
 /// `draw::sampled`): it's kept as big as the view needs, which takes it
-/// as it is, and halved again should the view need it smaller still
-fn halved(gpu: &mut Gpu, img: &Img, halvings: u32) -> Option<Img> {
+/// as it is, and halved again should the view need it smaller still. Small
+/// ones are drawn on `sheet`, made once for all of a pass, and copied off
+/// it: textures that can be drawn on would each take 64 KiB at least, spread
+/// among those drawn on for a moment, whose heaps then stay
+fn halved(gpu: &mut Gpu, sheet: &mut Option<Surface>, img: &Img, halvings: u32) -> Option<Img> {
     let mut paint = Paint::default();
     paint.set_blend_mode(skia_safe::BlendMode::Src);
     let image = if img.image.has_mipmaps() {
         let (w, h) = ((img.image.width() >> halvings).max(1), (img.image.height() >> halvings).max(1));
-        let mut surface = gpu.own_surface(w, h, 0)?;
         let level = SamplingOptions::new(FilterMode::Linear, MipmapMode::Nearest);
-        surface.canvas().draw_image_rect_with_sampling_options(&img.image, None, Rect::from_iwh(w, h), level, &paint);
-        surface.image_snapshot()
+        drawn_smaller(gpu, sheet, &img.image, (w, h), level, &paint)?
     } else {
         // One made smaller before has no levels: halved a step at a time,
         // each pixel sampled between four, their mean, as a level is made
@@ -1118,13 +1119,30 @@ fn halved(gpu: &mut Gpu, img: &Img, halvings: u32) -> Option<Img> {
         let linear = SamplingOptions::new(FilterMode::Linear, MipmapMode::None);
         for _ in 0..halvings {
             let (w, h) = ((image.width() >> 1).max(1), (image.height() >> 1).max(1));
-            let mut surface = gpu.own_surface(w, h, 0)?;
-            surface.canvas().draw_image_rect_with_sampling_options(&image, None, Rect::from_iwh(w, h), linear, &paint);
-            image = surface.image_snapshot();
+            image = drawn_smaller(gpu, sheet, &image, (w, h), linear, &paint)?;
         }
         image
     };
     Some(Img { image, original: img.original, area: img.area, stale: img.stale, uploaded: None })
+}
+
+/// How wide and high what `halved` draws small images on is, bigger than
+/// any it draws there, as Skia copies only parts of a surface
+const SHEET: i32 = 513;
+
+/// `image` drawn `w` by `h` big, on `sheet` if that's small, see `halved`
+fn drawn_smaller(gpu: &mut Gpu, sheet: &mut Option<Surface>, image: &Image, (w, h): (i32, i32), sampling: SamplingOptions, paint: &Paint) -> Option<Image> {
+    if w >= SHEET || h >= SHEET {
+        let mut surface = gpu.own_surface(w, h, 0)?;
+        surface.canvas().draw_image_rect_with_sampling_options(image, None, Rect::from_iwh(w, h), sampling, paint);
+        return Some(surface.image_snapshot());
+    }
+    if sheet.is_none() {
+        *sheet = gpu.own_surface(SHEET, SHEET, 0);
+    }
+    let sheet = sheet.as_mut()?;
+    sheet.canvas().draw_image_rect_with_sampling_options(image, None, Rect::from_iwh(w, h), sampling, paint);
+    sheet.image_snapshot_with_bounds(skia_safe::IRect::from_wh(w, h))
 }
 
 /// Time a pass of the render thread spends at most making images smaller
@@ -7794,6 +7812,7 @@ impl Painter {
         // What they're made from, kept till the GPU has read them (see
         // `Gpu::flush`)
         let mut from: Vec<Image> = Vec::new();
+        let mut sheet = None;
         let mut smaller = smaller.into_iter();
         while let Some((key, width, forced)) = smaller.next() {
             // A few milliseconds' worth a pass, the rest at the next
@@ -7816,7 +7835,7 @@ impl Painter {
                 continue;
             }
             self.shrunk.insert(key.clone(), Instant::now());
-            match level.then(|| halved(&mut self.gpu, img, halvings)).flatten() {
+            match level.then(|| halved(&mut self.gpu, &mut sheet, img, halvings)).flatten() {
                 Some(small) => {
                     from.push(img.image.clone());
                     made += 1;
@@ -7849,6 +7868,7 @@ impl Painter {
         let started = Instant::now();
         // Kept till the GPU has read them, as in `make_smaller`
         let mut from: Vec<Image> = Vec::new();
+        let mut sheet = None;
         for (width, keys) in shared.into_values() {
             if width <= 0.0 || keys.iter().any(|key| self.floors.contains_key(key)) {
                 continue;
@@ -7862,7 +7882,7 @@ impl Painter {
             if halvings == 0 {
                 continue;
             }
-            let Some(small) = halved(&mut self.gpu, img, halvings) else { continue };
+            let Some(small) = halved(&mut self.gpu, &mut sheet, img, halvings) else { continue };
             from.push(img.image.clone());
             for key in keys {
                 if let Some(img) = self.images.get_mut(&key) {
@@ -7890,6 +7910,7 @@ impl Painter {
         let _purpose = super::gpu_census::purpose("image");
         // Kept till the GPU has read them, as in `make_smaller`
         let mut from: Vec<Image> = Vec::new();
+        let mut sheet = None;
         let was = self.images_held();
         let above = (level_up(self.zoom.0) / self.zoom.0.max(1e-6)) as f64;
         // What custom effects drew is kept under more than one key
@@ -7914,7 +7935,7 @@ impl Painter {
             if kept >> halvings > fits(width) && (kept >> halvings) as f64 > 4.0 / super::vello::ASKED * width {
                 halvings += 1;
             }
-            let Some(small) = halved(&mut self.gpu, img, halvings) else { continue };
+            let Some(small) = halved(&mut self.gpu, &mut sheet, img, halvings) else { continue };
             from.push(img.image.clone());
             for key in if others.is_empty() { std::slice::from_ref(key) } else { others } {
                 if let Some(img) = self.images.get_mut(key) {
