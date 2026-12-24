@@ -20,7 +20,7 @@ use super::super::super::rt::Schema;
 use super::super::super::run;
 use super::super::super::stats;
 use super::super::super::tree::{Frame, Tree};
-use super::super::super::vello::{gpus, luid, queue_of, Encoder, Paths};
+use super::super::super::vello::{gpus, luid, queue_of, Encoder, Paths, HELD};
 use super::super::{Gpu, HOLDS, IMAGES_BUDGET, IMAGES_BUDGET_IN_TEST, PLACEHOLDERS, PLACEHOLDERS_IN_TEST, UNUSED_MOST, UPLOADED_HERE};
 use super::{check, data, fail, near, open, Allow, Fixture, Look};
 
@@ -738,6 +738,43 @@ fn what_copies_images() {
         open.start(look).still();
         assert!(!uploads.at_rest(), "no image was copied");
         assert_eq!(UPLOADED_HERE.load(Ordering::Relaxed), before, "images the render thread copied to the GPU itself");
+    });
+}
+
+/// MB of Vello's own GPU memory at most while `moves` goes on, and after
+fn vello_held(moves: impl FnOnce()) -> (u64, u64) {
+    *HELD.lock().unwrap() = Some((0, 0));
+    moves();
+    let (most, last) = HELD.lock().unwrap().take().unwrap();
+    (most >> 20, last >> 20)
+}
+
+/// Moving over many blurs takes no more of Vello's memory than they need,
+/// 260 MB before, and what they took goes a few seconds after they're
+/// passed, while the view still moves
+#[test]
+fn vello_lets_go_moving() {
+    let test = "memory::vello_lets_go_moving";
+    let size = (1600, 1000);
+    open("scenes/blurs", true, |open| {
+        let stage = open.start(Look::new(-10.0, -10.0, 2.0, size));
+        stage.still();
+        let (most, last) = vello_held(|| {
+            for step in 0..20 {
+                stage.look(Look::new(-10.0 + step as f64 * 20.0, -10.0, 2.0, size));
+                stage.now();
+            }
+            let until = Instant::now() + Duration::from_millis(4600);
+            let mut step = 0.0;
+            while Instant::now() < until {
+                step += 1.0;
+                stage.look(Look::new(step * 2.0, step, 24.0, (300, 200)));
+                stage.now();
+            }
+        });
+        println!("{test}: {most} MB at most, {last} MB once passed");
+        assert!(most > 0 && most <= 180, "{test}: Vello held {most} MB drawing many blurs");
+        assert!(last <= 55, "{test}: Vello held {last} MB still, 4.6 s after many blurs");
     });
 }
 

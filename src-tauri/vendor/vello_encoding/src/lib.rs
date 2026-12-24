@@ -39,6 +39,7 @@ mod estimate;
 mod glyph;
 mod glyph_cache;
 mod image_cache;
+mod lately;
 mod mask;
 pub mod math;
 mod monoid;
@@ -58,6 +59,7 @@ pub use draw::{
 };
 pub use encoding::{Encoding, Resources, StreamOffsets};
 pub use glyph::{FontEmbolden, Glyph, GlyphRun};
+pub use lately::Lately;
 pub use mask::{make_mask_lut, make_mask_lut_4, make_mask_lut_16};
 pub use math::Transform;
 pub use monoid::Monoid;

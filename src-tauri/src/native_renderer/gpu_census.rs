@@ -25,6 +25,10 @@ struct Entry {
     thread: String,
     kind: &'static str,
     purpose: &'static str,
+    /// The heap it's placed in, 0 for what has memory of its own
+    heap: usize,
+    /// What it was named once made, as wgpu's labels
+    name: String,
 }
 
 thread_local! {
@@ -54,9 +58,9 @@ fn live() -> &'static Mutex<HashMap<usize, Entry>> {
     LIVE.get_or_init(Default::default)
 }
 
-/// Each object kind's own Release, by its vtable
-fn releases() -> &'static Mutex<HashMap<usize, usize>> {
-    static RELEASES: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+/// Each object kind's own Release and SetName, by its vtable
+fn releases() -> &'static Mutex<HashMap<usize, [usize; 2]>> {
+    static RELEASES: OnceLock<Mutex<HashMap<usize, [usize; 2]>>> = OnceLock::new();
     RELEASES.get_or_init(Default::default)
 }
 
@@ -64,6 +68,9 @@ static COMMITTED: AtomicUsize = AtomicUsize::new(0);
 static COMMITTED1: AtomicUsize = AtomicUsize::new(0);
 static COMMITTED2: AtomicUsize = AtomicUsize::new(0);
 static COMMITTED3: AtomicUsize = AtomicUsize::new(0);
+static PLACED: AtomicUsize = AtomicUsize::new(0);
+static PLACED1: AtomicUsize = AtomicUsize::new(0);
+static PLACED2: AtomicUsize = AtomicUsize::new(0);
 static HEAP: AtomicUsize = AtomicUsize::new(0);
 static HEAP1: AtomicUsize = AtomicUsize::new(0);
 static DEVICE: AtomicUsize = AtomicUsize::new(0);
@@ -156,6 +163,7 @@ pub fn install(device: &ID3D12Device) {
     unsafe {
         let vtable = device.vtable() as *const _ as *const c_void;
         COMMITTED.store(patch(vtable, std::mem::offset_of!(ID3D12Device_Vtbl, CreateCommittedResource), committed as *const () as usize), Ordering::SeqCst);
+        PLACED.store(patch(vtable, std::mem::offset_of!(ID3D12Device_Vtbl, CreatePlacedResource), placed as *const () as usize), Ordering::SeqCst);
         HEAP.store(patch(vtable, std::mem::offset_of!(ID3D12Device_Vtbl, CreateHeap), heap as *const () as usize), Ordering::SeqCst);
         PIPELINE.store(patch(vtable, std::mem::offset_of!(ID3D12Device_Vtbl, CreateGraphicsPipelineState), pipeline as *const () as usize), Ordering::SeqCst);
         COMPUTE.store(patch(vtable, std::mem::offset_of!(ID3D12Device_Vtbl, CreateComputePipelineState), compute as *const () as usize), Ordering::SeqCst);
@@ -169,10 +177,12 @@ pub fn install(device: &ID3D12Device) {
         }
         if let Ok(device8) = device.cast::<ID3D12Device8>() {
             let vtable = device8.vtable() as *const _ as *const c_void;
+            PLACED1.store(patch(vtable, std::mem::offset_of!(ID3D12Device8_Vtbl, CreatePlacedResource1), placed1 as *const () as usize), Ordering::SeqCst);
             COMMITTED2.store(patch(vtable, std::mem::offset_of!(ID3D12Device8_Vtbl, CreateCommittedResource2), committed2 as *const () as usize), Ordering::SeqCst);
         }
         if let Ok(device10) = device.cast::<ID3D12Device10>() {
             let vtable = device10.vtable() as *const _ as *const c_void;
+            PLACED2.store(patch(vtable, std::mem::offset_of!(ID3D12Device10_Vtbl, CreatePlacedResource2), placed2 as *const () as usize), Ordering::SeqCst);
             COMMITTED3.store(patch(vtable, std::mem::offset_of!(ID3D12Device10_Vtbl, CreateCommittedResource3), committed3 as *const () as usize), Ordering::SeqCst);
         }
     }
@@ -184,6 +194,10 @@ unsafe fn record(device: *mut c_void, object: *mut c_void, bytes: u64, kind: &'s
 }
 
 unsafe fn record_shaped(device: *mut c_void, object: *mut c_void, bytes: u64, kind: &'static str, shape: (u64, u32, i32)) {
+    record_in(device, object, bytes, kind, shape, 0);
+}
+
+unsafe fn record_in(device: *mut c_void, object: *mut c_void, bytes: u64, kind: &'static str, shape: (u64, u32, i32), heap: usize) {
     let _ = device;
     if object.is_null() {
         return;
@@ -194,18 +208,31 @@ unsafe fn record_shaped(device: *mut c_void, object: *mut c_void, bytes: u64, ki
     {
         let mut releases = releases().lock().unwrap();
         if !releases.contains_key(&(vtable as usize)) {
-            let real = patch(vtable, 2 * 8, release as *const () as usize);
+            // Slots of IUnknown and ID3D12Object
+            let real = [patch(vtable, 2 * 8, release as *const () as usize), patch(vtable, 6 * 8, set_name as *const () as usize)];
             releases.insert(vtable as usize, real);
         }
     }
     let purpose = PURPOSE.with(|cell| cell.get());
-    live().lock().unwrap().insert(object as usize, Entry { bytes, shape, thread, kind, purpose });
+    live().lock().unwrap().insert(object as usize, Entry { bytes, shape, thread, kind, purpose, heap, name: String::new() });
+}
+
+unsafe extern "system" fn set_name(this: *mut c_void, name: *const u16) -> HRESULT {
+    let vtable = *(this as *const *const c_void);
+    let Some([_, real]) = releases().lock().unwrap().get(&(vtable as usize)).copied() else {
+        return HRESULT(0);
+    };
+    if let Some(entry) = live().lock().unwrap().get_mut(&(this as usize)) {
+        entry.name = windows::core::PCWSTR(name).to_string().unwrap_or_default();
+    }
+    let real: unsafe extern "system" fn(*mut c_void, *const u16) -> HRESULT = std::mem::transmute(real);
+    real(this, name)
 }
 
 unsafe extern "system" fn release(this: *mut c_void) -> u32 {
     let vtable = *(this as *const *const c_void);
     let real = releases().lock().unwrap().get(&(vtable as usize)).copied();
-    let Some(real) = real else {
+    let Some([real, _]) = real else {
         return 0;
     };
     let real: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(real);
@@ -332,8 +359,71 @@ unsafe extern "system" fn committed3(
     result
 }
 
+unsafe extern "system" fn placed(
+    this: *mut c_void,
+    heap: *mut c_void,
+    offset: u64,
+    desc: *const D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+    clear: *const D3D12_CLEAR_VALUE,
+    riid: *const GUID,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let real: unsafe extern "system" fn(*mut c_void, *mut c_void, u64, *const D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, *const D3D12_CLEAR_VALUE, *const GUID, *mut *mut c_void) -> HRESULT = std::mem::transmute(PLACED.load(Ordering::SeqCst));
+    let result = real(this, heap, offset, desc, state, clear, riid, out);
+    if result.is_ok() && !out.is_null() {
+        record_in(this, *out, size(this, &*desc), "placed", ((*desc).Width, (*desc).Height, (*desc).Format.0), heap as usize);
+    }
+    result
+}
+
+unsafe extern "system" fn placed1(
+    this: *mut c_void,
+    heap: *mut c_void,
+    offset: u64,
+    desc: *const D3D12_RESOURCE_DESC1,
+    state: D3D12_RESOURCE_STATES,
+    clear: *const D3D12_CLEAR_VALUE,
+    riid: *const GUID,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let real: unsafe extern "system" fn(*mut c_void, *mut c_void, u64, *const D3D12_RESOURCE_DESC1, D3D12_RESOURCE_STATES, *const D3D12_CLEAR_VALUE, *const GUID, *mut *mut c_void) -> HRESULT = std::mem::transmute(PLACED1.load(Ordering::SeqCst));
+    let result = real(this, heap, offset, desc, state, clear, riid, out);
+    if result.is_ok() && !out.is_null() {
+        let desc = desc_of(&*desc);
+        record_in(this, *out, size(this, &desc), "placed", (desc.Width, desc.Height, desc.Format.0), heap as usize);
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn placed2(
+    this: *mut c_void,
+    heap: *mut c_void,
+    offset: u64,
+    desc: *const D3D12_RESOURCE_DESC1,
+    layout: D3D12_BARRIER_LAYOUT,
+    clear: *const D3D12_CLEAR_VALUE,
+    formats: u32,
+    castable: *const c_void,
+    riid: *const GUID,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    let real: unsafe extern "system" fn(*mut c_void, *mut c_void, u64, *const D3D12_RESOURCE_DESC1, D3D12_BARRIER_LAYOUT, *const D3D12_CLEAR_VALUE, u32, *const c_void, *const GUID, *mut *mut c_void) -> HRESULT =
+        std::mem::transmute(PLACED2.load(Ordering::SeqCst));
+    let result = real(this, heap, offset, desc, layout, clear, formats, castable, riid, out);
+    if result.is_ok() && !out.is_null() {
+        let desc = desc_of(&*desc);
+        record_in(this, *out, size(this, &desc), "placed", (desc.Width, desc.Height, desc.Format.0), heap as usize);
+    }
+    result
+}
+
 fn heap_name(desc: &D3D12_HEAP_DESC) -> &'static str {
     match desc.Properties.Type {
+        // As gpu-allocator makes those it uploads through, in system memory
+        D3D12_HEAP_TYPE_CUSTOM if desc.Properties.MemoryPoolPreference == D3D12_MEMORY_POOL_L0 && desc.Properties.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK => "readback heap",
+        D3D12_HEAP_TYPE_CUSTOM if desc.Properties.MemoryPoolPreference == D3D12_MEMORY_POOL_L0 => "upload heap",
         D3D12_HEAP_TYPE_UPLOAD => "upload heap",
         D3D12_HEAP_TYPE_READBACK => "readback heap",
         _ => "heap",
@@ -358,21 +448,47 @@ unsafe extern "system" fn heap1(this: *mut c_void, desc: *const D3D12_HEAP_DESC,
     result
 }
 
-/// What's held, by thread and kind, biggest first
+/// What's held, by thread and kind, biggest first, with how much of heaps
+/// what's placed in them takes, and what that is
 pub fn report() -> String {
     let live = live().lock().unwrap();
-    let mut sums: HashMap<(String, String), (u64, usize)> = HashMap::new();
-    for entry in live.values() {
-        let sum = sums.entry((entry.thread.clone(), format!("{} {}", entry.kind, entry.purpose))).or_default();
-        sum.0 += entry.bytes;
-        sum.1 += 1;
+    let mb = |bytes: u64| bytes as f64 / 1e6;
+    let kind = |entry: &Entry| format!("{} {} on {}", entry.kind, entry.purpose, entry.thread);
+    let mut used: HashMap<usize, u64> = HashMap::new();
+    let mut inside: HashMap<String, HashMap<String, (u64, usize)>> = HashMap::new();
+    for entry in live.values().filter(|entry| entry.heap != 0) {
+        *used.entry(entry.heap).or_default() += entry.bytes;
+        let (width, height, format) = entry.shape;
+        let what = match (entry.name.is_empty(), format) {
+            (false, _) => entry.name.clone(),
+            (true, 0) => format!("buffers {}", entry.purpose),
+            (true, _) => format!("{width}x{height} format {format} {}", entry.purpose),
+        };
+        let sum = live.get(&entry.heap).map(|heap| inside.entry(kind(heap)).or_default().entry(what).or_default());
+        if let Some(sum) = sum {
+            *sum = (sum.0 + entry.bytes, sum.1 + 1);
+        }
+    }
+    let mut sums: HashMap<String, (u64, usize, u64)> = HashMap::new();
+    for (object, entry) in live.iter().filter(|(_, entry)| entry.heap == 0) {
+        let sum = sums.entry(kind(entry)).or_default();
+        *sum = (sum.0 + entry.bytes, sum.1 + 1, sum.2 + used.get(object).copied().unwrap_or(0));
     }
     let mut rows: Vec<_> = sums.into_iter().collect();
-    rows.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
-    let total: u64 = live.values().filter(|entry| !entry.kind.starts_with("upload") && !entry.kind.starts_with("readback")).map(|entry| entry.bytes).sum();
-    let mut out = format!("{:.1} MB on the GPU\n", total as f64 / 1e6);
-    for ((thread, kind), (bytes, count)) in rows {
-        out += &format!("{:>8.1} MB {count:>5} {kind} on {thread}\n", bytes as f64 / 1e6);
+    rows.sort_by_key(|(_, (bytes, ..))| std::cmp::Reverse(*bytes));
+    let total: u64 = live.values().filter(|entry| entry.heap == 0 && !entry.kind.starts_with("upload") && !entry.kind.starts_with("readback")).map(|entry| entry.bytes).sum();
+    let mut out = format!("{:.1} MB on the GPU\n", mb(total));
+    for (kind, (bytes, count, used)) in rows {
+        let Some(inside) = inside.remove(&kind) else {
+            out += &format!("{:>8.1} MB {count:>5} {kind}\n", mb(bytes));
+            continue;
+        };
+        out += &format!("{:>8.1} MB {count:>5} {kind}, {:.1} MB of it used\n", mb(bytes), mb(used));
+        let mut inside: Vec<_> = inside.into_iter().collect();
+        inside.sort_by_key(|(_, (bytes, _))| std::cmp::Reverse(*bytes));
+        for (what, (bytes, count)) in inside.into_iter().take(12) {
+            out += &format!("{:>16.1} MB {count:>5} {what}\n", mb(bytes));
+        }
     }
     // The commonest shapes of textures, which says what they're for
     let mut shapes: HashMap<(u64, u32, i32, &'static str), (u64, usize)> = HashMap::new();

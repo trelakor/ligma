@@ -14,7 +14,7 @@ use skia_safe::RoundOut as _;
 use skia_safe::{Color4f, IRect, Matrix, Path, PathFillType, PathVerb, Point, Rect};
 use vello::kurbo::{self, Affine, BezPath};
 use vello::peniko::{self, color::AlphaColor, color::DynamicColor, color::Srgb, BlendMode, ColorStop, Compose, Extend, Fill, ImageBrush, ImageData, ImageQuality, ImageSampler, Mix};
-use vello::low_level::vello_encoding::{Encoding, Patch, Transform};
+use vello::low_level::vello_encoding::{Encoding, Lately, Patch, Transform};
 use vello::wgpu;
 use windows::core::{Interface, HRESULT};
 use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE, LUID};
@@ -124,10 +124,9 @@ pub struct Vello {
     skia: SendDevice,
     blurrer: Option<Blurrer>,
     /// The textures blurs' sources are drawn into, by how deep in other
-    /// blurs they are, when each was last used, and when it was last
-    /// needed at more than a quarter of its size, past which it's made
-    /// smaller
-    blurred: Vec<Option<(wgpu::Texture, std::time::Instant, std::time::Instant)>>,
+    /// blurs they are, when each was last used, and how big it was needed
+    /// lately, see `vello_blur::remade`
+    blurred: Vec<Option<(wgpu::Texture, std::time::Instant, Lately<2>)>>,
     /// What each of `blurred` holds, where it's blurs alone of sources
     /// that don't change, for a view drawing the same to use it again
     blurred_keys: Vec<Option<u64>>,
@@ -641,6 +640,11 @@ impl Vello {
         let _ = self.device.poll(wgpu::PollType::Poll);
         unsafe { skia_queue.Wait(&self.view_drawn.skia, value) }.map_err(|error| format!("wait: {error}"))?;
         rendered?;
+        #[cfg(test)]
+        if let Some(held) = HELD.lock().unwrap().as_mut() {
+            let now = self.device.generate_allocator_report().map_or(0, |report| report.total_reserved_bytes);
+            *held = (held.0.max(now), now);
+        }
         // Drawn without an image its atlas had no room for
         if left_out {
             return Err("images past Vello's atlas".into());
@@ -771,21 +775,20 @@ impl Vello {
             while self.blurred_keys.len() <= index {
                 self.blurred_keys.push(None);
             }
-            let step = |size: u32| size.div_ceil(256) * 256;
-            let roomy = |texture: &wgpu::Texture| texture.width() as u64 * texture.height() as u64 > 4 * step(width) as u64 * step(height) as u64;
-            if let Some((_, _, needed)) = self.blurred[index].as_mut().filter(|(texture, ..)| !roomy(texture)) {
-                *needed = std::time::Instant::now();
-            }
-            let fits = self.blurred[index].as_ref().is_some_and(|(texture, _, needed)| texture.width() >= width && texture.height() >= height && needed.elapsed() < PAGE_KEPT);
-            if !fits {
+            let key = depth.key.as_ref().map(std::hash::Hasher::finish);
+            let has = self.blurred[index].as_ref().map(|(texture, ..)| (texture.width(), texture.height()));
+            let mut lately = self.blurred[index].as_ref().map_or_else(Lately::default, |(_, _, lately)| *lately);
+            // The same as the last view drew there, which it still holds
+            let same = key.is_some() && self.blurred_keys[index] == key && has.is_some_and(|(w, h)| w >= width && h >= height);
+            if let Some((width, height)) = vello_blur::remade(has, (width, height), &mut lately).filter(|_| !same) {
                 self.blurred_keys[index] = None;
-                vello_blur::drop_from_card(&self.device, self.blurred[index].take().map(|(texture, ..)| [texture]));
+                vello_blur::drop_from_card(&self.device, self.blurred[index].take().map(|(texture, ..)| [texture]), (width, height));
                 let usage = wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST;
-                let texture = vello_blur::on_card(&self.device, "ligma blurred", step(width), step(height), wgpu::TextureFormat::Rgba8Unorm, usage);
-                self.blurred[index] = Some((texture, std::time::Instant::now(), std::time::Instant::now()));
+                let texture = vello_blur::on_card(&self.device, "ligma blurred", width, height, wgpu::TextureFormat::Rgba8Unorm, usage);
+                self.blurred[index] = Some((texture, std::time::Instant::now(), lately));
             }
-            let Some((texture, used, _)) = self.blurred[index].as_mut() else { return Err("no blur texture".into()) };
-            *used = std::time::Instant::now();
+            let Some((texture, used, needed)) = self.blurred[index].as_mut() else { return Err("no blur texture".into()) };
+            (*used, *needed) = (std::time::Instant::now(), lately);
             let texture = texture.clone();
             for blur in &depth.blurs {
                 let [x, y, ..] = blur.job.shown();
@@ -793,9 +796,7 @@ impl Vello {
                 let base = wgpu::TexelCopyTextureInfoBase { texture: texture.clone(), mip_level: 0, origin, aspect: wgpu::TextureAspect::All };
                 self.renderer.override_image(&blur.image, Some(base));
             }
-            // The same as the last view drew there, which it still holds
-            let key = depth.key.as_ref().map(std::hash::Hasher::finish);
-            if key.is_some() && self.blurred_keys[index] == key {
+            if same {
                 continue;
             }
             self.blurred_keys[index] = None;
@@ -834,6 +835,12 @@ impl Vello {
         for slot in self.blurred.iter_mut().skip(plan.depths.len()) {
             if slot.as_ref().is_some_and(|(_, used, _)| used.elapsed() > PAGE_KEPT) {
                 *slot = None;
+            }
+        }
+        // And those they were blurred in
+        if self.blurred.iter().all(Option::is_none) {
+            if let Some(blurrer) = &mut self.blurrer {
+                (blurrer.work, blurrer.filtered) = (None, None);
             }
         }
         Ok(())
@@ -2360,6 +2367,11 @@ pub static REPEATS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 pub static BLURRED_PIXELS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 #[cfg(test)]
 pub static BLURRED_MOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The most bytes Vello's own GPU memory came to and what it last did, while
+/// `visual::memory` asks
+#[cfg(test)]
+pub static HELD: std::sync::Mutex<Option<(u64, u64)>> = std::sync::Mutex::new(None);
 
 /// The most bytes blurs' textures took, for `visual::close`
 #[cfg(test)]

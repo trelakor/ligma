@@ -1,6 +1,7 @@
 // Copyright 2022 the Vello Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
+use crate::Lately;
 use guillotiere::{AllocId, AtlasAllocator, size2};
 use peniko::ImageData;
 use std::collections::HashMap;
@@ -34,8 +35,9 @@ struct ResidentImage {
     last_used_generation: u64,
 }
 
-/// Ligma: renders that take less than half the atlas before it's halved
-const ROOMY_RENDERS: u32 = 120;
+/// Ligma: pixels of an atlas that's kept however little of it's needed, as
+/// making one takes longer than its memory's worth
+const SMALL: i64 = 1 << 20;
 
 pub(crate) struct ImageCache {
     atlas: AtlasAllocator,
@@ -48,8 +50,8 @@ pub(crate) struct ImageCache {
     /// This is exposed through [`Images::evicted`] for renderer-side debug logging, and also
     /// prevents repeated stale-eviction scans during the same resolve pass.
     evicted_in_resolve: usize,
-    /// Ligma: renders in a row that took less than half the atlas
-    roomy: u32,
+    /// Ligma: the widest and highest image and the pixels of all of them
+    lately: Lately<3>,
     /// Map from image blob id to atlas residency.
     map: HashMap<u64, ResidentImage>,
     /// Images that must be uploaded in the current resolve pass, with atlas locations.
@@ -73,7 +75,7 @@ impl ImageCache {
             max_size,
             generation: 0,
             evicted_in_resolve: 0,
-            roomy: 0,
+            lately: Lately::default(),
             map: HashMap::default(),
             images: Vec::default(),
         }
@@ -85,17 +87,20 @@ impl ImageCache {
         self.images.clear();
         // Ligma: packed afresh each frame with only the images it draws, so
         // what earlier frames drew doesn't crowd it out, at the size the last
-        // frame needed, halved once renders have taken less than half of
-        // that for a while, so a texture isn't made each time renders that
-        // need more and less take turns
-        let used: i64 = self.map.values().map(|resident| resident.image.width as i64 * resident.image.height as i64).sum();
+        // frame needed, or no more than twice what's been needed lately
+        let used = self.map.values().map(|resident| &resident.image).fold([0; 3], |[width, height, pixels]: [u32; 3], image| {
+            [width.max(image.width), height.max(image.height), pixels.saturating_add(image.width * image.height)]
+        });
+        let [width, height, pixels] = self.lately.most(used);
         let size = self.atlas.size();
         let mut size = (size.width, size.height);
-        let smaller = shrunk(size);
-        self.roomy = if smaller != size && used * 2 <= smaller.0 as i64 * smaller.1 as i64 { self.roomy + 1 } else { 0 };
-        if self.roomy > ROOMY_RENDERS {
+        loop {
+            let smaller = shrunk(size);
+            let fits = smaller.0 >= width as i32 && smaller.1 >= height as i32 && smaller.0 as i64 * smaller.1 as i64 >= 2 * pixels as i64;
+            if smaller == size || !fits || size.0 as i64 * size.1 as i64 <= SMALL {
+                break;
+            }
             size = smaller;
-            self.roomy = 0;
         }
         self.map.clear();
         self.atlas = AtlasAllocator::new(size2(size.0, size.1));

@@ -6,7 +6,7 @@
 //! glass if that's what it's for. Noise and grain are done the same way, over
 //! what their layer drew, as draw.rs's shaders do them for Skia
 
-use vello::wgpu;
+use vello::{low_level::vello_encoding::Lately, wgpu};
 use wgpu::hal::api::Dx12;
 use windows::core::Interface as _;
 use windows::Win32::Graphics::Direct3D12::{ID3D12Device1, ID3D12Pageable, ID3D12Resource, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON};
@@ -1123,13 +1123,15 @@ fn kept_on_card(device: &wgpu::Device, width: u32, height: u32, format: DXGI_FOR
     Some(made)
 }
 
-/// Lets go of `textures` before bigger ones take their place, waiting for the
-/// GPU to be done with them if they're big, so both are never held at once
-pub fn drop_from_card<const N: usize>(device: &wgpu::Device, textures: Option<[wgpu::Texture; N]>) {
+/// Lets go of `textures` before ones of `size` take their place, waiting for
+/// the GPU to be done with them if they're big and those are bigger, so both
+/// are never held at once
+pub fn drop_from_card<const N: usize>(device: &wgpu::Device, textures: Option<[wgpu::Texture; N]>, size: (u32, u32)) {
     let Some(textures) = textures else { return };
     let big = textures.iter().map(|texture| bytes(texture.width(), texture.height(), texture.format())).sum::<u64>() >= BIG;
+    let bigger = textures.iter().any(|texture| size.0 as u64 * size.1 as u64 > texture.width() as u64 * texture.height() as u64);
     drop(textures);
-    if big {
+    if big && bigger {
         let _ = device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
     }
 }
@@ -1148,16 +1150,31 @@ pub struct Blurrer {
     /// What noise, grain and glass over what isn't blurred make, on its way
     /// back to their slots, kept while big enough
     pub filtered: Option<(wgpu::Texture, u32, u32)>,
-    /// When each of `work` and `filtered` was last needed at more than a
-    /// quarter of its size, a while past which it's made smaller
-    needed: [std::time::Instant; 2],
+    /// How big each of `work` and `filtered` was needed lately
+    needed: [Lately<2>; 2],
     /// Dev tools
     pub timer: Option<vello::Timer>,
 }
 
-/// How long a texture blurs are worked on in is kept at more than four
-/// times the size it's needed at
-const ROOMY_KEPT: std::time::Duration = std::time::Duration::from_secs(3);
+/// Pixels of a texture that's kept however little of it's needed
+const SMALL: u64 = 1 << 19;
+
+/// How big to make a texture that has to hold `size`, where it's `has` now,
+/// None where it's fine as it is: made again if it's too small, or more than
+/// twice as big as holds all that was needed `lately`. One too small is made
+/// for `size` alone, as one wide and one high enough for all takes far more.
+/// Small ones are kept, as making one takes longer than its memory's worth
+pub fn remade(has: Option<(u32, u32)>, size: (u32, u32), lately: &mut Lately<2>) -> Option<(u32, u32)> {
+    let step = |size: u32| size.max(1).div_ceil(256) * 256;
+    let area = |(width, height): (u32, u32)| width as u64 * height as u64;
+    let [width, height] = lately.most([size.0, size.1]);
+    let all = (step(width), step(height));
+    match has.filter(|has| has.0 >= size.0 && has.1 >= size.1) {
+        Some(has) if area(has) <= (2 * area(all)).max(SMALL) => None,
+        Some(_) => Some(all),
+        None => Some((step(size.0), step(size.1))),
+    }
+}
 
 /// A `Glass` of the shader's
 const GLASS_BYTES: usize = 240;
@@ -1229,7 +1246,7 @@ impl Blurrer {
             programs.map(|(entry, constants)| std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(scope, move || with(entry, constants)).ok()).map(|made| made.and_then(|made| made.join().ok()))
         });
         let or = |made: Option<wgpu::ComputePipeline>, index: usize| made.unwrap_or_else(|| with(programs[index].0, programs[index].1));
-        Self { down: or(down, 0), horizontal: or(horizontal, 1), vertical: or(vertical, 2), filter: or(filter, 3), up: or(up, 4), glass: or(glass, 5), clear_glass: or(clear_glass, 6), between: device.create_sampler(&wgpu::SamplerDescriptor { label: Some("ligma blur between"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() }), work: None, filtered: None, needed: [std::time::Instant::now(); 2], timer: vello::Timer::new(device, queue) }
+        Self { down: or(down, 0), horizontal: or(horizontal, 1), vertical: or(vertical, 2), filter: or(filter, 3), up: or(up, 4), glass: or(glass, 5), clear_glass: or(clear_glass, 6), between: device.create_sampler(&wgpu::SamplerDescriptor { label: Some("ligma blur between"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() }), work: None, filtered: None, needed: Default::default(), timer: vello::Timer::new(device, queue) }
     }
 
     /// Blurs `jobs` in place in `texture`, Vello's, as the next of
@@ -1400,27 +1417,18 @@ impl Blurrer {
         if work_size.1.max(filtered_size.1) > 8192 {
             return Err("blurs past their textures".into());
         }
-        let step = |size: u32| size.div_ceil(256) * 256;
         let make = |label: &str, w: u32, h: u32, format: wgpu::TextureFormat, usage: wgpu::TextureUsages| {
             on_card(device, label, w, h, format, usage)
         };
-        let fits = |has: Option<(u32, u32)>, (width, height): (u32, u32), needed: &mut std::time::Instant| {
-            let Some((w, h)) = has else { return false };
-            if w as u64 * h as u64 <= 4 * step(width) as u64 * step(height) as u64 {
-                *needed = std::time::Instant::now();
-            }
-            w >= width && h >= height && needed.elapsed() < ROOMY_KEPT
-        };
         let [work_needed, filtered_needed] = &mut self.needed;
-        if batches.iter().any(|batch| !batch.small.is_empty()) && !fits(self.work.as_ref().map(|(_, _, w, h)| (*w, *h)), work_size, work_needed) {
-            let (w, h) = (step(work_size.0), step(work_size.1));
+        let blurs = batches.iter().any(|batch| !batch.small.is_empty());
+        if let Some((w, h)) = blurs.then(|| remade(self.work.as_ref().map(|(_, _, w, h)| (*w, *h)), work_size, work_needed)).flatten() {
             let usage = wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING;
-            drop_from_card(device, self.work.take().map(|(a, b, ..)| [a, b]));
+            drop_from_card(device, self.work.take().map(|(a, b, ..)| [a, b]), (w, h));
             self.work = Some((make("ligma blur work", w, h, wgpu::TextureFormat::Rgba16Float, usage), make("ligma blur work", w, h, wgpu::TextureFormat::Rgba16Float, usage), w, h));
         }
-        if !filtered.is_empty() && !fits(self.filtered.as_ref().map(|(_, w, h)| (*w, *h)), filtered_size, filtered_needed) {
-            let (w, h) = (step(filtered_size.0), step(filtered_size.1));
-            drop_from_card(device, self.filtered.take().map(|(texture, ..)| [texture]));
+        if let Some((w, h)) = (!filtered.is_empty()).then(|| remade(self.filtered.as_ref().map(|(_, w, h)| (*w, *h)), filtered_size, filtered_needed)).flatten() {
+            drop_from_card(device, self.filtered.take().map(|(texture, ..)| [texture]), (w, h));
             self.filtered = Some((make("ligma filtered", w, h, wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC), w, h));
         }
         // All it reads in one buffer, as making each took longer than writing
