@@ -1719,9 +1719,12 @@ impl Gpu {
                 unsafe { WaitForSingleObject(event, INFINITE) };
                 // The present thread shows a snapshot once it's drawn
                 hub.poke();
-                if stopped.load(std::sync::atomic::Ordering::Relaxed) || wake.send(Msg::Gpu).is_err() {
+                if stopped.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
                 }
+                // It goes on with nothing listening any more, as the event's
+                // set once more as it's stopped
+                let _ = wake.send(Msg::Gpu);
             }
             let _ = unsafe { windows::Win32::Foundation::CloseHandle(event) };
         });

@@ -1003,3 +1003,25 @@ fn clearing_many() {
     // Two to spare, and what the next are cleared from
     assert!(left <= 8, "{test}: {left} command allocators are kept once the next are cleared, of {most}");
 }
+/// The event the GPU says it's done with stays till the renderer lets go of
+/// it, which sets it then: closed as nothing listened any more, another's
+/// that had its number since was set instead
+#[test]
+fn gpu_done_event_stays() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetHandleInformation(handle: windows::Win32::Foundation::HANDLE, flags: *mut u32) -> i32;
+    }
+    let mut gpu = Gpu::new(&Device::open().unwrap(), 64, 64).unwrap();
+    let (wake, messages) = std::sync::mpsc::channel();
+    gpu.watch(wake, std::sync::Arc::new(super::super::super::present::Hub::new((64, 64))));
+    let event = gpu.done.as_ref().unwrap().0;
+    drop(messages);
+    let done = gpu.signal();
+    let until = Instant::now() + Duration::from_secs(5);
+    while gpu.passed() < done && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(unsafe { GetHandleInformation(event, &mut 0) } != 0, "memory::gpu_done_event_stays: it's closed with the renderer still to set it");
+}
