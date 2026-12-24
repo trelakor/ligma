@@ -20,7 +20,7 @@ use super::super::super::rt::Schema;
 use super::super::super::stats;
 use super::super::super::tree::{Frame, Tree};
 use super::super::super::vello::{queue_of, Encoder, Paths};
-use super::super::{Gpu, HOLDS, IMAGES_BUDGET, IMAGES_BUDGET_IN_TEST, PLACEHOLDERS, PLACEHOLDERS_IN_TEST, UNUSED_MOST};
+use super::super::{Gpu, HOLDS, IMAGES_BUDGET, IMAGES_BUDGET_IN_TEST, PLACEHOLDERS, PLACEHOLDERS_IN_TEST, UNUSED_MOST, UPLOADED_HERE};
 use super::{check, data, fail, near, open, Allow, Fixture, Look};
 
 /// Bytes it may keep once nothing's drawn, as its atlases and what it
@@ -704,6 +704,26 @@ fn halved_share_memory() {
         let near = |got: u8, at: i32| (got as i32 - (at * 8 + 4)).abs() <= 1;
         assert!(near(got.r(), x) && near(got.g(), y) && got.b().abs_diff(128) <= 1 && got.a() == 255, "{got:?} at {x},{y}");
     }
+}
+
+/// What copies images goes once none have come for a while, and is back for
+/// the next
+#[test]
+fn what_copies_images() {
+    open("scenes/photos", true, |open| {
+        open.stage.forget();
+        let look = Look::new(0.0, 0.0, 0.5, (1100, 900));
+        open.start(look).still();
+        let uploads = open.stage.images.requests.uploads.clone();
+        // Past `NEEDED_FOR`
+        std::thread::sleep(Duration::from_millis(10500));
+        assert!(uploads.at_rest(), "what copied images is still held with none to copy");
+        let before = UPLOADED_HERE.load(Ordering::Relaxed);
+        open.stage.forget();
+        open.start(look).still();
+        assert!(!uploads.at_rest(), "no image was copied");
+        assert_eq!(UPLOADED_HERE.load(Ordering::Relaxed), before, "images the render thread copied to the GPU itself");
+    });
 }
 
 /// Memory this process has that the GPU uses, its own and the processor's,

@@ -85,12 +85,19 @@ pub struct Uploads(OnceLock<Mutex<Copier>>);
 struct Copier {
     device: ID3D12Device,
     small: SmallImages,
-    queue: ID3D12CommandQueue,
-    allocator: ID3D12CommandAllocator,
-    list: ID3D12GraphicsCommandList,
+    engine: Option<Engine>,
     fence: ID3D12Fence,
     sent: u64,
     done: HANDLE,
+}
+
+/// What a copy's sent with, made as images come and let go of once they
+/// don't: it takes 12 MB of the process's memory and as much of the GPU's
+#[derive(Clone)]
+struct Engine {
+    queue: ID3D12CommandQueue,
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
 }
 
 unsafe impl Send for Copier {}
@@ -108,6 +115,19 @@ impl Uploads {
             Ok(copier) => drop(self.0.set(Mutex::new(copier))),
             Err(error) => log::warn!("native renderer: images are copied to the GPU as they're drawn: {error}"),
         }
+    }
+
+    /// Lets go of what copies images till another comes, unless it's copying
+    /// one now
+    pub fn rest(&self) {
+        if let Some(Ok(mut copier)) = self.0.get().map(Mutex::try_lock) {
+            copier.engine = None;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn at_rest(&self) -> bool {
+        self.0.get().is_some_and(|copier| copier.lock().unwrap().engine.is_none())
     }
 
     /// `img` copied to the GPU, where it can be. The render thread does it
@@ -157,15 +177,33 @@ struct Level<'a> {
     height: usize,
 }
 
-impl Copier {
+impl Engine {
     fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
         unsafe {
             let queue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_COPY, ..Default::default() })?;
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
             list.Close()?;
-            Ok(Self { device: device.clone(), small: SmallImages::new(device), queue, allocator, list, fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?, sent: 0, done: CreateEventW(None, false, false, None)? })
+            Ok(Self { queue, allocator, list })
         }
+    }
+}
+
+impl Copier {
+    fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
+        let fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }?;
+        Ok(Self { device: device.clone(), small: SmallImages::new(device), engine: None, fence, sent: 0, done: unsafe { CreateEventW(None, false, false, None) }? })
+    }
+
+    /// What the next copy's recorded and sent with, ready to record it
+    unsafe fn engine(&mut self) -> windows::core::Result<Engine> {
+        let engine = match &self.engine {
+            Some(engine) => engine.clone(),
+            None => self.engine.insert(Engine::new(&self.device)?).clone(),
+        };
+        engine.allocator.Reset()?;
+        engine.list.Reset(&engine.allocator, None)?;
+        Ok(engine)
     }
 
     fn make(&self, heap: D3D12_HEAP_TYPE, desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> windows::core::Result<ID3D12Resource> {
@@ -208,10 +246,9 @@ impl Copier {
                 }
             }
             buffer.Unmap(0, None);
-            self.allocator.Reset()?;
-            self.list.Reset(&self.allocator, None)?;
+            let engine = self.engine()?;
             if shares {
-                self.list.ResourceBarrier(&[super::committed::aliasing(&texture)]);
+                engine.list.ResourceBarrier(&[super::committed::aliasing(&texture)]);
             }
             for (index, place) in places.iter().enumerate() {
                 // Both borrowed, not dropped
@@ -225,9 +262,9 @@ impl Copier {
                     Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *place },
                 };
-                self.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                engine.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
             }
-            self.send()?;
+            self.send(&engine)?;
         }
         Ok(texture)
     }
@@ -241,8 +278,7 @@ impl Copier {
             let mut total = 0u64;
             self.device.GetCopyableFootprints(&desc, 0, 1, 0, Some(&mut place), None, None, Some(&mut total));
             let buffer = self.make(D3D12_HEAP_TYPE_READBACK, &buffer(total), D3D12_RESOURCE_STATE_COPY_DEST)?;
-            self.allocator.Reset()?;
-            self.list.Reset(&self.allocator, None)?;
+            let engine = self.engine()?;
             // Both borrowed, not dropped
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(&buffer),
@@ -254,8 +290,8 @@ impl Copier {
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
             };
-            self.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-            self.send()?;
+            engine.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            self.send(&engine)?;
             let mut at = std::ptr::null_mut();
             buffer.Map(0, Some(&D3D12_RANGE { Begin: 0, End: total as usize }), Some(&mut at))?;
             let (wide, high) = (desc.Width as usize * 4, desc.Height as usize);
@@ -269,11 +305,11 @@ impl Copier {
     }
 
     /// Has the GPU do what's recorded, and waits for it
-    unsafe fn send(&mut self) -> windows::core::Result<()> {
-        self.list.Close()?;
-        self.queue.ExecuteCommandLists(&[Some(self.list.cast::<ID3D12CommandList>()?)]);
+    unsafe fn send(&mut self, engine: &Engine) -> windows::core::Result<()> {
+        engine.list.Close()?;
+        engine.queue.ExecuteCommandLists(&[Some(engine.list.cast::<ID3D12CommandList>()?)]);
         self.sent += 1;
-        self.queue.Signal(&self.fence, self.sent)?;
+        engine.queue.Signal(&self.fence, self.sent)?;
         if self.fence.GetCompletedValue() < self.sent {
             self.fence.SetEventOnCompletion(self.sent, self.done)?;
             WaitForSingleObject(self.done, INFINITE);

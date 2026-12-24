@@ -2643,6 +2643,7 @@ impl Painter {
             if !self.fitted_still && !self.unfinished && self.moved.elapsed().min(self.came.elapsed()) > NEEDED_FOR {
                 self.fitted_still = true;
                 self.fit_images_to(0, false);
+                self.requests.uploads.rest();
                 self.update_memory();
             }
             // Where the time went while frames waited on this thread

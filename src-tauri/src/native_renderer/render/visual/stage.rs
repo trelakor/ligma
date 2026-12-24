@@ -138,7 +138,7 @@ impl Look {
 /// Images and how they come, as from the tab
 pub struct Images {
     fixture: Mutex<Arc<Fixture>>,
-    requests: Arc<Requests>,
+    pub requests: Arc<Requests>,
     busy: AtomicUsize,
     /// None come while it's held, and those of `lost` never do
     held: Mutex<bool>,
