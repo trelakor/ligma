@@ -397,7 +397,7 @@ fn names(at: usize) -> Vec<(String, String)> {
 }
 
 /// Bytes and how many of each place now
-fn now() -> Vec<(usize, i64, i64)> {
+pub(super) fn now() -> Vec<(usize, i64, i64)> {
     ALL.iter().enumerate().filter(|(_, place)| place.hash.load(Ordering::Relaxed) != 0).map(|(at, place)| (at, place.bytes.load(Ordering::Relaxed), place.count.load(Ordering::Relaxed))).collect()
 }
 
@@ -568,8 +568,31 @@ fn heap() {
     }
 }
 
-/// Says who holds what of each of `seen`
-fn say_who(seen: Vec<(String, Vec<(usize, i64, i64)>)>) {
+/// With `LIGMA_VISUAL_WHO=1`, what's allocated is counted from here on
+pub(super) fn counts() -> bool {
+    let counting = std::env::var_os("LIGMA_VISUAL_WHO").is_some();
+    if counting {
+        LazyLock::force(&REAL);
+        LazyLock::force(&HELD);
+        hook();
+        ON.store(true, Ordering::SeqCst);
+    }
+    counting
+}
+
+/// Says who holds more now than `before`, what `now` said then
+pub(super) fn say_grown(before: &[(usize, i64, i64)]) {
+    ON.store(false, Ordering::SeqCst);
+    let was: IdMap<usize, (i64, i64)> = before.iter().map(|&(place, bytes, count)| (place, (bytes, count))).collect();
+    let grown: Vec<_> = now().into_iter().map(|(place, bytes, count)| (place, was.get(&place).copied().unwrap_or_default(), bytes, count)).map(|(place, was, bytes, count)| (place, bytes - was.0, count - was.1)).collect();
+    symbols();
+    println!("heap: {} KB more", grown.iter().map(|(_, bytes, _)| bytes).sum::<i64>() >> 10);
+    for (bytes, count, what) in who(&grown, &mut IdMap::default()).iter().take_while(|(bytes, ..)| *bytes > 12 << 10).take(40) {
+        println!("  {:7} KB {count:>8}  {what}", bytes >> 10);
+    }
+}
+
+fn symbols() {
     unsafe {
         // Only what's asked about, with lines and names as they were written
         SymSetOptions(0x2 | 0x4 | 0x10);
@@ -579,6 +602,11 @@ fn say_who(seen: Vec<(String, Vec<(usize, i64, i64)>)>) {
         SymInitializeW(GetCurrentProcess(), path.as_ptr(), 1);
         SymRefreshModuleList(GetCurrentProcess());
     }
+}
+
+/// Says who holds what of each of `seen`
+fn say_who(seen: Vec<(String, Vec<(usize, i64, i64)>)>) {
+    symbols();
     let mut known = IdMap::default();
     for (when, held) in seen {
         let by = who(&held, &mut known);

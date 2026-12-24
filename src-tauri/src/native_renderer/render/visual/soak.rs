@@ -7,15 +7,17 @@
 //! apart. Takes minutes, so it's run by name:
 //! `renderer-tests soak:: --ignored --nocapture --test-threads=1`, for
 //! `LIGMA_VISUAL_SOAK` seconds, and with `LIGMA_VISUAL_OWN` as in
-//! `speed::waits`, over a recording of your own
+//! `speed::waits`, over a recording of your own. `LIGMA_NATIVE_DEV=1` with
+//! `LIGMA_NATIVE_CENSUS=1` says what of the GPU's memory it was, and
+//! `LIGMA_VISUAL_WHO=1` who holds more of the heaps
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::super::super::{committed, gpu_census};
-use super::super::Painter;
-use super::heap::heaps;
+use super::super::{Painter, PASSES};
+use super::heap::{self, heaps};
 use super::memory::gpu_used;
 use super::stage::{Fixture, Stage, Till};
 use super::{data, Look, RAN_OUT};
@@ -152,8 +154,8 @@ fn growing(rounds: &[Held], every: usize) -> Vec<String> {
         let (before, after) = (of(before, name), of(after, name));
         let (most, least) = (*before.iter().max()?, *after.iter().min()?);
         let room = match *name {
-            // Which Windows trims as it sees fit
-            "KB private" => most / 10,
+            // Up and down by a third, as heaps give back what's free of them
+            "KB private" => most / 3,
             name if name.starts_with("KB") => most / 100 + (1 << 10),
             _ => most / 100 + 2,
         };
@@ -291,6 +293,8 @@ fn rested(stage: &Stage) -> Held {
     stage.still();
     stage.sleep();
     std::thread::sleep(Duration::from_millis(300));
+    // The tests' own
+    PASSES.lock().unwrap().clear();
     let mut held = process();
     held.extend(stage.sizes());
     held
@@ -314,9 +318,17 @@ fn all_day() {
     let mut stage = opened(&files, &edits);
     let (began, ran_out) = (Instant::now(), RAN_OUT.load(Ordering::Relaxed));
     let mut rounds = Vec::new();
+    // With LIGMA_VISUAL_WHO=1, who holds more of the heaps at the end than
+    // once the first rounds have settled
+    let (mut counting, mut settled) = (false, None);
     while rounds.len() < CYCLE * 3 || began.elapsed() < lasts(240) {
         let number = rounds.len();
         rounds.push(round(&mut stage, &files, &edits, number));
+        if number == 0 {
+            counting = heap::counts();
+        } else if counting && settled.is_none() && number % CYCLE == CYCLE - 1 && began.elapsed() > lasts(240) / 3 {
+            settled = Some((number, heap::now()));
+        }
         // With LIGMA_NATIVE_CENSUS=1, what of the GPU's memory it was
         if gpu_census::on() && number % CYCLE == CYCLE - 1 {
             println!("after round {number}:\n{}", gpu_census::report());
@@ -324,6 +336,10 @@ fn all_day() {
     }
     println!("{} rounds in {:.0} s, {} drawn twice for room", rounds.len(), began.elapsed().as_secs_f64(), RAN_OUT.load(Ordering::Relaxed) - ran_out);
     say(&rounds);
+    if let Some((number, settled)) = settled {
+        println!("since round {number}:");
+        heap::say_grown(&settled);
+    }
     let growing = growing(&rounds, CYCLE);
     assert!(growing.is_empty(), "soak::all_day: these go on growing:\n  {}", growing.join("\n  "));
 }
