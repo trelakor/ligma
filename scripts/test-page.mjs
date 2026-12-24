@@ -1,0 +1,383 @@
+// What Ligma's canvas renderer runs in Figma's page, page_hook.js and page.js,
+// against stand-ins for the page, in node alone:
+//
+//   npm run test:page
+//
+// Frames have to reach Ligma as Figma made them, and nothing may hold the page
+// up or memory for longer than it's needed: files of images already decoded,
+// all of a wide frame's layers at once, or work while nothing's traced or the
+// tab's hidden. Takes another page_hook.js and page.js to run instead, to
+// compare with
+import fs from "node:fs";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+
+if (!globalThis.gc) {
+  const { status } = spawnSync(process.execPath, ["--expose-gc", ...process.argv.slice(1)], { stdio: "inherit" });
+  process.exit(status ?? 1);
+}
+
+const from = path.join(import.meta.dirname, "../src-tauri/src/native_renderer");
+const read = (file) => fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n");
+const hookCode = read(process.argv[2] ?? path.join(from, "page_hook.js"));
+const pageCode = read(process.argv[3] ?? path.join(from, "page.js"));
+
+const page = globalThis;
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const counts = {};
+const count = (what) => (counts[what] = (counts[what] ?? 0) + 1);
+const listeners = {};
+const listen = (type, run) => (listeners[type] ??= []).push(run);
+const tell = (type, event = {}) => {
+  for (const run of listeners[type] ?? []) run({ type, ...event });
+};
+const timers = [];
+
+class Element {
+  style = { setProperty() {} };
+  dataset = {};
+  append() {}
+  remove() {}
+  querySelector() {
+    return null;
+  }
+  getBoundingClientRect() {
+    return { left: 40, top: 40, width: 1600, height: 1000, right: 1640, bottom: 1040 };
+  }
+}
+const canvas = Object.assign(new Element(), { parentElement: new Element() });
+const observed = [];
+const preference = (value) => ({ getCopy: () => value });
+const shown = { guides: false };
+const modules = {
+  1: { prefs: { editorPreferences: () => ({ activeCanvasPixelPreview: preference(false), renderGrid: preference(true), showFrameGrids: preference(shown.guides) }) } },
+  2: { view: { canvasViewState: () => ({ activeCanvasRetinaMode: preference(false), showOutlines: preference(false), showFrameGridsViewOnly: preference(false) }) } },
+  3: { getActiveTSSceneGraph: () => ({ get: (id) => scene.get(id) }) },
+};
+const sources = { 1: "get activeCanvasPixelPreview(){", 2: "get shouldStayZoomedToFit(){", 3: "getActiveTSSceneGraph:()=>l" };
+const scene = new Map();
+// Layers made for the plugin API in one go, without a breath for the page
+let made = 0;
+let mostMade = 0;
+const breathe = async () => {
+  mostMade = Math.max(mostMade, made);
+  made = 0;
+  await null;
+};
+let info = { x: 40, y: 40, width: 1600, height: 1000, offsetX: 0, offsetY: 0, zoomScale: 1, isZooming: false, isPanning: false };
+const calls = (names) => {
+  const made = class {};
+  for (const name of names) made.prototype[name] = () => ({});
+  return made;
+};
+
+Object.assign(page, {
+  window: page,
+  top: page,
+  location: { hostname: "www.figma.com", origin: "https://www.figma.com", pathname: "/design/test" },
+  innerWidth: 1920,
+  innerHeight: 1080,
+  devicePixelRatio: 1,
+  Element,
+  HTMLInputElement: class extends Element {},
+  addEventListener: listen,
+  removeEventListener() {},
+  dispatchEvent: () => true,
+  setInterval: (run) => timers.push(run),
+  document: {
+    hidden: false,
+    visibilityState: "visible",
+    head: new Element(),
+    documentElement: new Element(),
+    body: new Element(),
+    timeline: { currentTime: 0 },
+    addEventListener: listen,
+    createElement: () => new Element(),
+    getElementById: () => null,
+    querySelector: (selector) => (count("queries"), selector.includes("canvas") ? canvas : null),
+    getElementsByTagName: () => (count("element counts"), { length: 12000 }),
+  },
+  ResizeObserver: class {
+    observe() {}
+    disconnect() {}
+  },
+  PerformanceObserver: class {
+    observe({ type }) {
+      observed.push(type);
+    }
+  },
+  MessagePort: class {
+    postMessage() {
+      count("passed on");
+    }
+    dispatchEvent(event) {
+      this.answers = [...(this.answers ?? []), event.data];
+    }
+  },
+  MessageEvent: class {
+    constructor(type, { data }) {
+      Object.assign(this, { type, data });
+    }
+  },
+  Worker: class {
+    postMessage() {}
+    addEventListener() {}
+  },
+  ImageBitmap: class {
+    get width() {
+      return 9;
+    }
+    get height() {
+      return 9;
+    }
+    close() {}
+  },
+  GPUDevice: calls(["createTexture", "createBindGroup", "createCommandEncoder"]),
+  GPUTexture: calls(["createView", "destroy"]),
+  GPUQueue: calls(["writeTexture", "copyExternalImageToTexture", "submit"]),
+  GPUCommandEncoder: calls(["beginRenderPass", "beginComputePass", "finish", "copyTextureToBuffer", "copyTextureToTexture", "copyBufferToTexture"]),
+  GPURenderPassEncoder: calls(["setBindGroup"]),
+  GPUComputePassEncoder: calls(["setBindGroup"]),
+  GPURenderBundleEncoder: calls(["setBindGroup"]),
+  frames: [],
+  requestAnimationFrame: (run) => page.frames.push(run),
+  scheduler: { postTask: (run) => Promise.resolve().then(run) },
+  chrome: { webview: { addEventListener: listen } },
+  fetch: async () => (count("requests"), { ok: true, status: 204 }),
+  _fullscreen_: {
+    getViewportInfo: () => info,
+    updateViewportInfo(x, y, width, height, offsetX, offsetY, zoomScale, isZooming, isPanning) {
+      info = { x, y, width, height, offsetX, offsetY, zoomScale, isZooming, isPanning };
+    },
+    onFrame() {},
+  },
+  figma: { currentPage: { id: "0:1", selection: [] }, viewport: { zoom: 1 } },
+  __ligmaModules: {
+    patch() {},
+    look: (visit) => ({
+      soon() {
+        for (const id in sources) visit(sources[id], id, (id) => modules[id]);
+      },
+    }),
+    // A slice of three layers at a time
+    slices: () => {
+      let left = 0;
+      return { room: () => left-- > 0, next: async () => ((left = 3), breathe()), took: () => 1 };
+    },
+  },
+});
+Object.defineProperty(page, "sessionStorage", { value: { getItem: () => null } });
+Object.defineProperty(page, "navigator", { value: {} });
+
+(0, eval)(`(() => {\nconst findSchema = null;\n${hookCode}\n})();`);
+(0, eval)(pageCode);
+const hook = page.__ligmaHook;
+
+const checks = [];
+const check = async (name, run) => {
+  try {
+    checks.push([name, null, (await run()) ?? ""]);
+  } catch (error) {
+    checks.push([name, String(error?.message ?? error), ""]);
+  }
+};
+const is = (value, expected, what) => {
+  if (JSON.stringify(value) !== JSON.stringify(expected)) throw new Error(`${what}: ${JSON.stringify(value)}, not ${JSON.stringify(expected)}`);
+};
+const ok = (value, what) => {
+  if (!value) throw new Error(what);
+};
+
+// The ring, read as `take_parts` in run.rs does, with each part's flags
+const CAPACITY = 1 << 20;
+const memory = new ArrayBuffer(CAPACITY + 64);
+tell("sharedbufferreceived", { additionalData: { ligmaFrames: true }, getBuffer: () => memory });
+const positions = new Float64Array(memory, 0, 2);
+const bytes = new Uint8Array(memory, 64);
+const view = new DataView(memory, 64);
+let parts = [];
+const take = () => {
+  while (positions[1] < positions[0]) {
+    const at = positions[1] % CAPACITY;
+    const length = CAPACITY - at >= 8 ? view.getUint32(at, true) : 0xffffffff;
+    if (length === 0xffffffff) {
+      positions[1] += CAPACITY - at;
+      continue;
+    }
+    parts.push({ flags: view.getUint32(at + 4, true), bytes: bytes.slice(at + 8, at + 8 + length) });
+    positions[1] += 8 + Math.ceil(length / 8) * 8;
+  }
+};
+const taken = () => {
+  take();
+  const came = parts;
+  parts = [];
+  const frames = came.filter(({ flags }) => !(flags & 4));
+  const body = Buffer.concat(frames.map(({ bytes }) => bytes));
+  const length = body.length && body.readUInt32LE(0);
+  return { frames, header: body.length ? JSON.parse(body.subarray(4, 4 + length)) : null, rest: body.subarray(4 + length) };
+};
+let revision = 0;
+const port = new MessagePort();
+const frame = (more = {}) => ({
+  renderTreeForest: [new Uint8Array(13)],
+  renderLayers: { staticLayer: { treeRootId: 1 }, dynamicLayers: [] },
+  updateMode: 1,
+  canvasRootNodeId: 7,
+  releasedNodeIds: [],
+  canvasToPixels: { scale: 0.5, offset: { x: -120.25 - revision, y: 64.5 } },
+  devicePixelRatio: 1,
+  backgroundColor: { red: 0.25, green: 0.5, blue: 0.75, alpha: 1 },
+  checkerboardStyle: 2,
+  pixelGrid: true,
+  uiCommands: new Uint8Array(1800).fill(3),
+  transportRevision: BigInt(++revision),
+  sceneGeneration: BigInt(revision),
+  ...more,
+});
+const send = (frame) => port.postMessage({ jsonrpc: "2.0", id: revision, method: "sendCanvasFrameToRenderWorker", params: { frame } });
+
+hook.push("/secret/");
+hook.replacing = true;
+await check("a frame reaches Ligma as Figma made it, and is answered as taken", async () => {
+  send(frame({ updateMode: 0 }));
+  taken();
+  tell("pointermove", { timeStamp: performance.now() - 2, target: page.document.body });
+  send(frame({ renderTreeForest: [new Uint8Array(40).fill(1), new Uint8Array(9).fill(2)] }));
+  const { frames, header, rest } = taken();
+  const { session, at, page: log, ...told } = header;
+  is(told, { seq: 2, mode: 1, root: 7, released: [], ox: -121.25, oy: 64.5, scale: 0.5, dpr: 1, bg: [0.25, 0.5, 0.75, 1], checker: 2, grid: true, preview: 0, outline: -1, cx: 40, cy: 40, cw: 1600, ch: 1000, visible: true, ui: 1800 }, "what it says");
+  ok(Math.abs(at - Date.now()) < 20, `sent ${at - Date.now()} ms from now`);
+  is([log.moves, log.last >= 2 && log.last < 50], [1, true], "the pointer's moves, and how long ago");
+  is([...rest.subarray(0, 49)], [...Array(40).fill(1), ...Array(9).fill(2)], "its forest");
+  is([rest.length, rest.at(-1), frames.length], [49 + 1800, 3, 1], "its overlay, and parts");
+  await wait(5);
+  const { id, result } = port.answers.at(-1);
+  is([id, result.frameApplied, result.lastPresentedSceneGeneration, counts["passed on"]], [2, true, "2", undefined], "the answer");
+});
+await check("one with a longer header than any before is whole, and so is the next", async () => {
+  const released = Array.from({ length: 5000 }, (_, i) => i);
+  send(frame({ releasedNodeIds: released }));
+  is(taken().header.released, released, "nodes released");
+  send(frame());
+  const { header, rest } = taken();
+  is([header.released, rest.length], [[], 13 + 1800], "the next one's");
+});
+await check("a scene in parts says how long it is with the first, for room to be made once", async () => {
+  // Read as the page waits for room
+  const { now } = performance;
+  Object.defineProperty(performance, "now", { configurable: true, value: () => (take(), now.call(performance)) });
+  const forest = [1, 2, 3].map((n) => new Uint8Array(900_000).fill(n));
+  send(frame({ updateMode: 0, renderTreeForest: forest }));
+  delete performance.now;
+  const { frames, header, rest } = taken();
+  ok(frames.length > 2, `${frames.length} parts`);
+  is([header.mode, Buffer.compare(rest.subarray(0, 2_700_000), Buffer.concat(forest))], [0, 0], "the scene");
+  const whole = frames.reduce((sum, { bytes }) => sum + bytes.length, 0);
+  is(frames[0].flags >>> 8, Math.ceil(whole / 1024), "KB, with the first part");
+  is(frames.slice(1).every(({ flags }) => flags >>> 8 === 0), true, "none with the rest");
+});
+await check("nothing's worked out for a trace unless Ligma traces", async () => {
+  const before = counts["element counts"] ?? 0;
+  const { now } = performance;
+  for (let i = 0; i < 3; i++) {
+    Object.defineProperty(performance, "now", { configurable: true, value: () => now.call(performance) + i * 2000 });
+    send(frame());
+    is(taken().header.page.memory, undefined, "its memory");
+  }
+  delete performance.now;
+  is([(counts["element counts"] ?? 0) - before, observed.includes("long-animation-frame")], [0, false], "the page's elements counted, and long frames watched");
+  hook.push("/secret/", true);
+  hook.push("/secret/", true);
+  send(frame());
+  const { memory, long, first, ran } = taken().header.page;
+  is([memory.dom, long, typeof first, typeof ran], [12000, [], "number", "number"], "what a trace gets");
+  is(observed.filter((type) => type === "long-animation-frame").length, 1, "long frames watched while it traces");
+});
+await check("what's worked out from the scene is again as it changes, and each second", async () => {
+  const at = hook.playback;
+  send(frame());
+  const same = hook.playback;
+  send(frame({ renderTreeForest: new Uint8Array(17) }));
+  const { now } = performance;
+  ok(same - at <= 1 && hook.playback > same, "not as a frame changed it");
+  const changed = hook.playback;
+  Object.defineProperty(performance, "now", { configurable: true, value: () => now.call(performance) + 1000 });
+  for (const run of timers) run();
+  const later = hook.playback;
+  delete performance.now;
+  ok(later > changed, "not a second later");
+  taken();
+});
+await check("a hidden tab isn't looked through for the layers panel, and is once it's shown", async () => {
+  Object.assign(page.document, { hidden: true, visibilityState: "hidden" });
+  const before = counts.queries;
+  for (const run of timers) run();
+  is(counts.queries - before, 0, "looks while hidden");
+  Object.assign(page.document, { hidden: false, visibilityState: "visible" });
+  tell("visibilitychange");
+  is(counts.queries - before, 1, "looks as it's shown");
+});
+await check("an image's file isn't kept while Figma waits to be told it's come", async () => {
+  // The view on the move
+  let moving = true;
+  const pan = (async () => {
+    for (; moving; await wait(20)) send(frame()), taken();
+  })();
+  const worker = new Worker();
+  let id = 0;
+  const io = hook.imageIo({
+    decodeImage: (array, type) => {
+      worker.postMessage({ array, type, id: id++ });
+      return wait(5).then(() => ({ bitmap: new ImageBitmap(), width: 9, height: 9 }));
+    },
+  });
+  let told = 0;
+  const files = Array.from({ length: 20 }, () => {
+    const file = new Uint8Array(100_000);
+    io.decodeImage(file, "image/png", 0, 0, true, false).then(({ width }) => (told += width));
+    return new WeakRef(file);
+  });
+  for (let i = 0; i < 3; i++) await wait(60), gc();
+  const held = files.filter((file) => file.deref()).length;
+  const early = told;
+  moving = false;
+  await pan;
+  await wait(400);
+  is([early, held], [0, 0], "told as the view moved, and files held");
+  is(told, 20 * 9, "told once it's still");
+});
+await check("layout guides are found without making all of a wide frame's layers at once", async () => {
+  const layer = (id, type, children = [], more = {}) => {
+    scene.set(id, { type, reversedChildrenGuids: children.toReversed() });
+    const node = { id, type, visible: true, width: 100, height: 100, absoluteTransform: [[1, 0, 0], [0, 1, 0]], parent: null, ...(type === "TEXT" ? {} : { layoutGrids: [] }), ...more };
+    if (type !== "TEXT") Object.defineProperty(node, "children", { enumerable: true, get: () => ((made += children.length), children.map((id) => nodes.get(id))) });
+    nodes.set(id, node);
+    return id;
+  };
+  const nodes = new Map();
+  const grid = { pattern: "GRID", visible: true, sectionSize: 10, color: { r: 1, g: 0, b: 0, a: 0.1 } };
+  const texts = Array.from({ length: 600 }, (_, i) => layer(`2:${i}`, "TEXT"));
+  const frames = Array.from({ length: 500 }, (_, i) => layer(`3:${i}`, "FRAME", [], { layoutGrids: i % 100 === 0 ? [{ ...grid, sectionSize: 10 + i }] : [] }));
+  const hidden = layer("4:1", "FRAME", [layer("4:2", "FRAME", [], { layoutGrids: [grid] })], { visible: false });
+  layer("0:1", "PAGE", [layer("1:1", "FRAME", [...texts, ...frames]), hidden], { selection: [] });
+  let asked = 0;
+  Object.assign(page.figma, { currentPage: nodes.get("0:1"), getNodeById: (id) => (asked++, made++, nodes.get(id) ?? null) });
+  shown.guides = true;
+  mostMade = 0;
+  page.__ligmaNative.guides([0, 0, 10, 10], false, false);
+  await wait(200);
+  await breathe();
+  const found = page.__ligmaNative.guides([0, 0, 10, 10], false, true);
+  shown.guides = false;
+  is(found.map(({ grids }) => grids[0].size).sort((a, b) => a - b), [10, 110, 210, 310, 410], "sizes of those found");
+  ok(mostMade <= 12, `${mostMade} layers made at once`);
+  ok(asked < 600, `${asked} layers made, texts among them, which have none`);
+  return `${mostMade} at once, ${asked} in all of 1,103`;
+});
+await check("nothing went wrong", async () => is(hook.error, null, "the hook's error"));
+
+const failed = checks.filter(([, error]) => error).length;
+for (const [name, error, said] of checks) console.log(`${error ? "FAILED" : "passed"}  ${name}${error ? `\n        ${error}` : said ? ` (${said})` : ""}`);
+console.log(failed ? `${failed} of ${checks.length} failed` : `all ${checks.length} passed`);
+process.exit(failed ? 1 : 0);

@@ -44,6 +44,10 @@ The Windows installer is one click: it installs over any earlier version and ope
 
 The stand-ins only call Ligma as Figma did when they were written, so check in a real file too: `__ligmaHook.images.there` in the page's console should be close to `deferred`, with `stretched`, `scaled` and `failed` at 0, and `__ligmaHook.parked.failed` too
 
+## Testing what runs in Figma's page
+
+`npm run test:page` runs `page_hook.js` and `page.js` in node alone, against stand-ins for the page. It checks that frames reach Ligma as Figma made them, and that nothing there holds Figma's page up or keeps memory longer than it's needed. Run it after any change to either, it takes a few seconds
+
 ## Testing what the native renderer draws
 
 `npm run test:renderer` draws pages and edits recorded from Figma with Ligma's renderer, in a window that's never shown, and checks every pixel. Run it after any change to the renderer. All of it takes about eight minutes on Windows, at idle priority so the computer stays usable, and part of it seconds:

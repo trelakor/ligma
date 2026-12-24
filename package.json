@@ -17,6 +17,7 @@
     "test:renderer": "node scripts/test-renderer.mjs",
     "test:effects": "node scripts/test-effects.mjs",
     "test:images": "node scripts/test-images.mjs",
+    "test:page": "node scripts/test-page.mjs",
     "graphics": "node scripts/graphics.mjs",
     "postinstall": "node scripts/install-electron.mjs"
   },

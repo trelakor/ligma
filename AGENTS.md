@@ -9,7 +9,7 @@ Ligma is a lightweight desktop app for Figma on macOS, Windows and Linux, built 
 - `dist/` holds Ligma's own pages: the tab bar (`index.html`), settings, menus, tab previews and prompts. `dist/themes.js` is the source of truth for themes
 - `site/` is the project website, published to GitHub Pages from `main`
 - `scripts/` holds the release notes, Discord asset, memory measuring and worktree pruning scripts, `docs/` the feature, memory and development docs
-- `src-tauri/src/native_renderer/` is Ligma's own canvas renderer on Windows. After any change to it or to `src-tauri/vendor/vello*`, run `npm run test:renderer` and look at what it reports, see `docs/DEVELOPMENT.md`. Don't accept a changed picture without having looked at it. After a change to how `page_hook.js` handles images, run `npm run test:images` too
+- `src-tauri/src/native_renderer/` is Ligma's own canvas renderer on Windows. After any change to it or to `src-tauri/vendor/vello*`, run `npm run test:renderer` and look at what it reports, see `docs/DEVELOPMENT.md`. Don't accept a changed picture without having looked at it. After a change to `page_hook.js` or `page.js`, run `npm run test:page` too, and `npm run test:images` where it's how images are handled
 - `PRODUCT.md` describes the product, its users and its voice, read it before UI or copy changes
 - Every release needs a `## <version> - <date>` section in `CHANGELOG.md`, the release workflow fails without it. See `docs/DEVELOPMENT.md` for releasing
 - All three platforms are supported, keep `cfg(target_os = ...)` paths in step and don't break the other platforms' builds
