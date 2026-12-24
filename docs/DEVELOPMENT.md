@@ -64,7 +64,7 @@ npm run test:renderer -- --speed        # GPU time of some scenes against the la
 npm run test:renderer -- --waits dense  # how long a frame waits for the GPU while a busy scene's drawn
 npm run test:renderer -- --steady photos  # how even frames are while a file opens and after, and what held them up
 npm run test:renderer -- --software     # without a GPU
-npm run test:renderer -- --checks       # with D3D12 checking what it's asked, as for memory freed too soon
+npm run test:renderer -- --checks       # with D3D12 checking what it's asked, as for memory freed too soon, failing a test on what it finds
 ```
 
 What's off is listed with why, and `src-tauri/target/visual/report.html` shows each picture next to the one it should be and where they differ. The tests are in `src-tauri/src/native_renderer/render/visual/`:

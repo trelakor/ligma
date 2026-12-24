@@ -10,10 +10,13 @@
 //   npm run test:renderer -- --software       drawn by the processor, as where
 //                                             there's no GPU
 //   npm run test:renderer -- --checks         with D3D12 checking all that's
-//                                             asked of it, slower. A test
-//                                             crashes where something's let go
+//                                             asked of it, slower. A test fails
+//                                             on what it finds, as something let go
 //                                             of before the GPU's done with it. A
-//                                             picture may be a hair off with it on
+//                                             picture may be a hair off with it on.
+//                                             With LIGMA_NATIVE_D3D_DEBUG=2 it
+//                                             checks what the GPU does too, far
+//                                             slower still
 //   npm run test:renderer -- --waits dense    how long a frame to show waits for
 //                                             the GPU while busy scenes are drawn
 //   npm run test:renderer -- --steady photos  how even frames are as the view
@@ -132,7 +135,7 @@ delete env.LIGMA_VISUAL_ACCEPT;
 delete env.LIGMA_VISUAL_SOFTWARE;
 if (accept) env.LIGMA_VISUAL_ACCEPT = "1";
 if (software) env.LIGMA_VISUAL_SOFTWARE = "1";
-if (checks) Object.assign(env, { LIGMA_NATIVE_DEV: "1", LIGMA_NATIVE_D3D_DEBUG: "1" });
+if (checks) Object.assign(env, { LIGMA_NATIVE_DEV: "1", LIGMA_NATIVE_D3D_DEBUG: process.env.LIGMA_NATIVE_D3D_DEBUG || "1" });
 
 if (waits || steady) {
   const { status } = spawnSync(exe, [`${PREFIX}${waits ? "speed::waits" : "steady::steady"}`, "--exact", "--ignored", "--nocapture", "--test-threads=1"], { env: { ...env, LIGMA_VISUAL_SPEED: args.join(" ") }, stdio: "inherit" });
@@ -212,6 +215,8 @@ function folder(name) {
 
 const started = Date.now();
 const failed = [];
+// What D3D12 found wrong, of those with no pictures to show it with
+const wrongs = [];
 let done = 0;
 const tty = process.stdout.isTTY;
 // With the renderer stuck in so many, it'd be in the rest too
@@ -225,11 +230,26 @@ function report(name, why) {
   console.log(`FAILED ${name.slice(PREFIX.length)}\n  ${why.trim().split("\n").join("\n  ")}`);
 }
 
+// The same said of one resource after another once, with how often
+function listing(messages) {
+  const kinds = new Map();
+  for (const { severity, id, text, thread, from } of messages) {
+    const key = `${id} ${thread}`;
+    const kind = kinds.get(key) ?? { why: `D3D12 ${severity} #${id} on ${thread}: ${text}${from}`, times: 0 };
+    kind.times++;
+    kinds.set(key, kind);
+  }
+  return [...kinds.values()].map(({ why, times }) => `${why}${times > 1 ? `\n  and ${times - 1} more of it` : ""}`).join("\n");
+}
+
 function run(group) {
   return new Promise((resolve) => {
     const child = spawn(exe, [...group, "--exact", "--test-threads=1"], { env, stdio: ["ignore", "pipe", "pipe"] });
     const left = new Set(group);
     const broken = new Set();
+    // What D3D12 found wrong in each, or after it, before the next
+    const found = new Map();
+    let current = group[0];
     let said = "";
     let line = "";
     child.stderr.on("data", (data) => (said += data));
@@ -239,10 +259,16 @@ function run(group) {
       const lines = line.split(/\r?\n/);
       line = lines.pop();
       for (const text of lines) {
-        const [, name, how] = text.match(/^test (\S+) \.\.\. (ok|FAILED|ignored)$/) ?? [];
-        if (!left.delete(name)) continue;
+        if (text.startsWith("D3D12 {")) {
+          found.set(current, [...(found.get(current) ?? []), JSON.parse(text.slice(6))]);
+          continue;
+        }
+        // On a line apart from its name after what's found in it
+        const [, name, how] = text.match(/^(?:test (\S+))?(?: \.\.\. )?(ok|FAILED|ignored)?$/) ?? [];
+        if (name) current = name;
+        if (!how || !left.delete(current)) continue;
         done++;
-        if (how === "FAILED") broken.add(name);
+        if (how === "FAILED") broken.add(current);
         progress();
       }
     });
@@ -250,6 +276,11 @@ function run(group) {
       for (const name of broken) {
         const [, why = "for a reason it didn't give"] = said.match(new RegExp(`thread '${name}'[^\\n]*panicked at [^\\n]*\\n([\\s\\S]*?)\\n(?:note: |stack backtrace|\\r?\\n)`)) ?? [];
         report(name, why);
+      }
+      for (const [name, messages] of found) {
+        const why = listing(messages);
+        report(name, why);
+        wrongs.push({ name: name.slice(PREFIX.length), why });
       }
       const [first] = left;
       const crash = said.indexOf("crashed with ");
@@ -308,6 +339,7 @@ for (const name of names) {
   };
   look(parts);
 }
+for (const { name, why } of wrongs) shown.push({ name, why, pictures: [] });
 const page = path.join(out, "report.html");
 fs.rmSync(page, { force: true });
 if (shown.length) {
@@ -360,7 +392,7 @@ for (const section of document.querySelectorAll("section")) {
 
 const took = `${Math.round((Date.now() - started) / 1000)} s`;
 if (accept) console.log(`${names.length - failed.length} of ${names.length} accepted in ${took}, ${shown.length} drawn otherwise than before${failed.length ? `, ${failed.length} failed, which can't be accepted` : ""}`);
-else console.log(failed.length ? `${failed.length} of ${names.length} failed in ${took}` : `All ${names.length} passed in ${took}`);
+else console.log(failed.length ? `${new Set(failed.map(({ name }) => name)).size} of ${names.length} failed in ${took}` : `All ${names.length} passed in ${took}`);
 if (stuck >= STUCK) console.log(`The renderer never stopped drawing in ${stuck} of them, so the rest weren't run`);
 if (shown.length) console.log(`See ${pathToFileURL(page)}`);
 process.exitCode = failed.length ? 1 : 0;

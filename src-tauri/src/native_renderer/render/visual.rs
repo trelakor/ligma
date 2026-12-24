@@ -7,6 +7,7 @@
 //! docs/DEVELOPMENT.md. What's off is left in target/visual
 
 mod edits;
+mod checks;
 mod close;
 mod cpu;
 mod figma;

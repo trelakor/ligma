@@ -1553,67 +1553,6 @@ pub struct Gpu {
     vello: Option<super::vello::Opened>,
 }
 
-/// Dev tools: with LIGMA_NATIVE_D3D_DEBUG set, D3D12 checks everything
-/// asked of it, and with it set to 2 what the GPU does too, which is slow.
-/// True if it's on
-fn debug_layer() -> bool {
-    use windows::Win32::Graphics::Direct3D12::{D3D12GetDebugInterface, ID3D12Debug, ID3D12Debug1};
-    let Some(level) = std::env::var("LIGMA_NATIVE_D3D_DEBUG").ok().filter(|_| super::dev()) else {
-        return false;
-    };
-    let mut debug: Option<ID3D12Debug> = None;
-    if unsafe { D3D12GetDebugInterface(&mut debug) }.is_err() {
-        log::warn!("native renderer: D3D12's debug layer isn't installed");
-        return false;
-    }
-    let Some(debug) = debug else { return false };
-    unsafe { debug.EnableDebugLayer() };
-    let gpu = level == "2" && debug.cast::<ID3D12Debug1>().is_ok_and(|debug| {
-        unsafe { debug.SetEnableGPUBasedValidation(true) };
-        true
-    });
-    log::info!("native renderer: D3D12 validation on{}", if gpu { ", with the GPU's" } else { "" });
-    true
-}
-
-/// Dev tools: what D3D12's debug layer finds goes to the trace as it's
-/// found, and what's wrong rather than only slow to the log too
-fn report_validation(device: &ID3D12Device) {
-    use windows::Win32::Graphics::Direct3D12::{ID3D12InfoQueue, D3D12_MESSAGE, D3D12_MESSAGE_SEVERITY_INFO, D3D12_MESSAGE_SEVERITY_MESSAGE, D3D12_MESSAGE_SEVERITY_WARNING};
-    struct Queue(ID3D12InfoQueue);
-    unsafe impl Send for Queue {}
-    let Ok(queue) = device.cast::<ID3D12InfoQueue>() else { return };
-    let queue = Queue(queue);
-    std::thread::spawn(move || {
-        let queue = queue;
-        loop {
-            let count = unsafe { queue.0.GetNumStoredMessages() };
-            for index in 0..count {
-                let mut size = 0usize;
-                if unsafe { queue.0.GetMessage(index, None, &mut size) }.is_err() || size == 0 {
-                    continue;
-                }
-                let mut bytes = vec![0u64; size.div_ceil(8)];
-                let message = bytes.as_mut_ptr() as *mut D3D12_MESSAGE;
-                if unsafe { queue.0.GetMessage(index, Some(message), &mut size) }.is_err() {
-                    continue;
-                }
-                let message = unsafe { &*message };
-                if message.Severity == D3D12_MESSAGE_SEVERITY_INFO || message.Severity == D3D12_MESSAGE_SEVERITY_MESSAGE {
-                    continue;
-                }
-                let text = unsafe { std::ffi::CStr::from_ptr(message.pDescription as *const std::ffi::c_char) }.to_string_lossy().into_owned();
-                if message.Severity != D3D12_MESSAGE_SEVERITY_WARNING {
-                    log::warn!("native renderer: D3D12 {:?}: {text}", message.Severity);
-                }
-                trace(|| format!("D3D12 {:?} {:?}: {text}", message.Severity, message.ID));
-            }
-            unsafe { queue.0.ClearStoredMessages() };
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    });
-}
-
 fn hardware_adapter(factory: &IDXGIFactory4) -> windows::core::Result<(IDXGIAdapter1, ID3D12Device)> {
     // Windows' own, which the processor draws for, as tests use where
     // there's no GPU
@@ -1648,11 +1587,11 @@ fn hardware_adapter(factory: &IDXGIFactory4) -> windows::core::Result<(IDXGIAdap
 impl Device {
     pub fn open() -> Result<Self, String> {
         super::shader_cache::install();
-        let validate = debug_layer();
+        let validate = super::validation::enable();
         let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory1() }.map_err(|error| format!("DXGI: {error}"))?;
         let (adapter, device) = hardware_adapter(&factory).map_err(|error| format!("adapter: {error}"))?;
         if validate {
-            report_validation(&device);
+            super::validation::listen(&device);
         }
         super::gpu_census::install(&device);
         let desc = unsafe { adapter.GetDesc1() }.map_err(|error| error.to_string())?;

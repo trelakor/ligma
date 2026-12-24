@@ -97,6 +97,8 @@ mod texels;
 #[cfg(windows)]
 mod uploads;
 #[cfg(windows)]
+mod validation;
+#[cfg(windows)]
 mod vello;
 #[cfg(windows)]
 mod vello_blur;

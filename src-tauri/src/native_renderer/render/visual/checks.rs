@@ -1,0 +1,193 @@
+//! That what D3D12 finds wrong fails tests, with `--checks`
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use vello::wgpu;
+use windows::core::Interface;
+use windows::Win32::Graphics::Direct3D::ID3DDestructionNotifier;
+use windows::Win32::Graphics::Direct3D12::*;
+
+use super::super::super::committed;
+use super::super::super::draw::Img;
+use super::super::super::present::Device;
+use super::super::super::validation;
+use super::super::super::vello::{start, Kept, Plan, Vello};
+use super::super::Gpu;
+
+/// Something asked wrong of the device of any thread is heard of: Skia's,
+/// which the present thread and what copies images have too, Vello's and
+/// that of effects
+#[test]
+fn heard() {
+    if !validation::enable() {
+        return println!("checks::heard: only with --checks");
+    }
+    let device = Device::open().unwrap();
+    let raw = |adapter: &Result<wgpu::Adapter, String>| {
+        let (device, _queue) = pollster::block_on(adapter.as_ref().unwrap().request_device(&Default::default())).unwrap();
+        let raw: ID3D12Device = unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }.unwrap().raw_device().clone();
+        raw
+    };
+    for (whose, device) in [("Skia's", device.device.clone()), ("Vello's", raw(&device.adapters.vello)), ("effects'", raw(&device.adapters.effects))] {
+        *validation::EXPECTED.lock().unwrap() = Some(Vec::new());
+        // Of no size
+        let desc = D3D12_HEAP_DESC { Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, ..Default::default() };
+        let mut heap: Option<ID3D12Heap> = None;
+        let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+        let heard = validation::EXPECTED.lock().unwrap().take().unwrap();
+        assert!(made.is_err() && heard.len() == 1 && heard[0].starts_with("ERROR"), "checks::heard: {heard:?} of {whose} device");
+    }
+}
+
+/// Keeps the GPU from what's asked of `gpu` from now on till it's let go, so
+/// all of it's certain to be under way
+struct Behind(ID3D12Fence);
+
+impl Behind {
+    fn hold(gpu: &Gpu) -> Self {
+        let fence: ID3D12Fence = unsafe { gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        unsafe { gpu.queue.Wait(&fence, 1) }.unwrap();
+        *validation::EXPECTED.lock().unwrap() = Some(Vec::new());
+        // Let go in the end, should something wait for the GPU
+        let later = SendFence(fence.clone());
+        std::thread::spawn(move || {
+            let later = later;
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            unsafe { later.0.Signal(1) }.unwrap();
+        });
+        Behind(fence)
+    }
+
+    /// Whether it's still held
+    fn holds(&self) -> bool {
+        unsafe { self.0.GetCompletedValue() == 0 }
+    }
+
+    /// Lets it go on, and what was found wrong meanwhile
+    fn found(self, gpu: &mut Gpu) -> Vec<String> {
+        unsafe { self.0.Signal(1) }.unwrap();
+        let _ = gpu.context.flush_submit_and_sync_cpu();
+        validation::EXPECTED.lock().unwrap().take().unwrap()
+    }
+}
+
+/// An image Skia lets go of while the GPU's yet to copy it for Vello keeps
+/// its memory till it has, its heap too where it shares one. So does one
+/// Vello has already, only made ready to be copied
+#[test]
+fn images_let_go_of_under_way() {
+    let mut gpu = Gpu::new(&Device::open().unwrap(), 64, 64).unwrap();
+    let mut vello = vello_of(&mut gpu);
+    let smaller = |gpu: &mut Gpu, side: i32| {
+        let info = skia_safe::ImageInfo::new((side * 4, side * 4), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
+        let image = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&vec![255; (side * side * 64) as usize]), side as usize * 16).unwrap();
+        let big = Img { image: super::super::upload(&mut gpu.context, image), original: (side as u32 * 4, side as u32 * 4), area: None, stale: false, uploaded: None };
+        let mut sheet = None;
+        super::super::halved(gpu, &mut sheet, &big, 2).unwrap()
+    };
+    // Each in heaps of another size, enough of them for a heap left empty to
+    // be let go of
+    for (side, had) in [(32, false), (256, false), (32, true), (256, true)] {
+        let mut images: HashMap<String, Img> = (0..40).map(|at| (at.to_string(), smaller(&mut gpu, side))).collect();
+        let mut scene = vello::Scene::new();
+        let mut pictures = Vec::new();
+        for (key, img) in &images {
+            let picture = vello.picture(key, img, 0).expect("a picture");
+            scene.draw_image(&vello::peniko::ImageBrush::new(picture), vello::kurbo::Affine::IDENTITY);
+            pictures.push((key.clone(), 0));
+        }
+        if had {
+            vello.render(&gpu.device, &gpu.queue, &scene, 256, 256, 0, &pictures, &Plan::new(), Kept::NOT).unwrap();
+            // Skia reads them again, so they're made ready again
+            let mut surface = gpu.surface(64, 64, 1).unwrap();
+            for img in images.values() {
+                surface.canvas().draw_image(&img.image, (0, 0), None);
+            }
+            let _ = gpu.context.flush_submit_and_sync_cpu();
+        }
+        GONE.store(0, Ordering::Relaxed);
+        for img in images.values() {
+            let (backend, _) = skia_safe::gpu::images::get_backend_texture_from_image(&img.image, false).unwrap();
+            let notifier = backend.d3d_texture_resource_info().unwrap().resource.cast::<ID3DDestructionNotifier>().unwrap();
+            unsafe { notifier.RegisterDestructionCallback(Some(gone), std::ptr::null()) }.unwrap();
+        }
+        let behind = Behind::hold(&gpu);
+        vello.render(&gpu.device, &gpu.queue, &scene, 256, 256, 0, &pictures, &Plan::new(), Kept::NOT).unwrap();
+        images.clear();
+        vello.keep_pictures(&images, usize::MAX);
+        vello.collect();
+        gpu.context.purge_unlocked_resources(skia_safe::gpu::PurgeResourceOptions::AllResources);
+        // Only as it submits does it let go of what was drawn before
+        let mut surface = gpu.surface(64, 64, 1).unwrap();
+        surface.canvas().clear(skia_safe::Color::WHITE);
+        let _ = gpu.context.flush_and_submit();
+        committed::trim();
+        let early = GONE.load(Ordering::Relaxed);
+        assert!(behind.holds(), "checks::images_let_go_of_under_way: the GPU was waited for");
+        let found = behind.found(&mut gpu);
+        assert_eq!(early, 0, "checks::images_let_go_of_under_way: {side} pixels wide, had {had}: gone before the GPU was done with them");
+        assert!(found.is_empty(), "checks::images_let_go_of_under_way: {side} pixels wide, had {had}: {found:#?}");
+        // Gone since, or nothing would have been checked
+        vello.release(&images);
+        gpu.context.purge_unlocked_resources(skia_safe::gpu::PurgeResourceOptions::AllResources);
+        assert!(GONE.load(Ordering::Relaxed) > 30, "checks::images_let_go_of_under_way: {side} pixels wide, had {had}: still held");
+    }
+}
+
+/// Textures gone, of those told to say so
+static GONE: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "system" fn gone(_: *mut c_void) {
+    GONE.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Vello, started on `gpu`
+fn vello_of(gpu: &mut Gpu) -> Vello {
+    let opened = gpu.vello.take();
+    start(&gpu.device, gpu.adapters.vello.clone(), opened).recv().unwrap().unwrap()
+}
+
+/// Vello let go of after an error waits for what the GPU's yet to draw of it
+#[test]
+fn vello_let_go_of_under_way() {
+    if !validation::enable() {
+        return println!("checks::vello_let_go_of_under_way: only with --checks");
+    }
+    let mut gpu = Gpu::new(&Device::open().unwrap(), 64, 64).unwrap();
+    let mut vello = vello_of(&mut gpu);
+    let info = skia_safe::ImageInfo::new((64, 64), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
+    let image = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&[255; 64 * 64 * 4]), 64 * 4).unwrap();
+    let img = Img { image: super::super::upload(&mut gpu.context, image), original: (64, 64), area: None, stale: false, uploaded: None };
+    let _ = gpu.context.flush_submit_and_sync_cpu();
+    let mut scene = vello::Scene::new();
+    scene.draw_image(&vello::peniko::ImageBrush::new(vello.picture("one", &img, 0).unwrap()), vello::kurbo::Affine::IDENTITY);
+    let behind = Behind::hold(&gpu);
+    vello.render(&gpu.device, &gpu.queue, &scene, 256, 256, 0, &[("one".into(), 0)], &Plan::new(), Kept::NOT).unwrap();
+    drop(img);
+    // Which it waits for, so till `Behind` lets it go on
+    drop(vello);
+    let found = behind.found(&mut gpu);
+    assert!(found.is_empty(), "checks::vello_let_go_of_under_way: {found:#?}");
+}
+
+struct SendFence(ID3D12Fence);
+
+unsafe impl Send for SendFence {}
+
+/// With the renderer started again before the last has stopped, neither frees
+/// what the other let go of, as the queue it waits for isn't the one that
+/// draws with it
+#[test]
+fn textures_of_the_renderer_before() {
+    use super::super::super::present::{buried, done, drawing, Tex};
+    let device = Device::open().unwrap();
+    drawing(true);
+    drawing(true);
+    drop(Tex::new(&device.device, 64, 64).unwrap());
+    assert!(buried().is_empty(), "checks::textures_of_the_renderer_before: freed while both draw");
+    done(true);
+    assert_eq!(buried().len(), 1, "checks::textures_of_the_renderer_before: not freed once one's stopped");
+    done(true);
+}
