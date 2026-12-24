@@ -390,7 +390,8 @@ fn small_images_share_memory() {
         kept.push(img.uploaded.take().expect("copied").wrap(&mut gpu.context, &img.image).unwrap());
     }
     let _ = gpu.context.flush_submit_and_sync_cpu();
-    let took_up = (gpu.used() - before) >> 10;
+    // What tests before let go of can still be going back
+    let took_up = gpu.used().saturating_sub(before) >> 10;
     assert!(took_up < 400 * 40, "400 images of 22 KiB with their mipmaps take {took_up} KiB");
     // And it's given back
     drop(kept);
