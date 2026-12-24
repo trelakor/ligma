@@ -1941,7 +1941,11 @@ onmessage = async (event) => {
     };
     GPUDevice.prototype.createTexture = function (descriptor) {
       const size = plain(descriptor);
-      if (!size) return createTexture.apply(this, arguments);
+      if (!size) {
+        const texture = createTexture.apply(this, arguments);
+        madeBy.set(texture, this);
+        return texture;
+      }
       const standIn = createTexture.call(this, { label: "Image", size: [1, 1], format: descriptor.format, usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
       Object.defineProperties(standIn, {
         width: { value: size.width },
@@ -2013,6 +2017,23 @@ onmessage = async (event) => {
       }
       return of.view;
     };
+    // The browser only frees what Figma destroyed as its GPU's next given
+    // something to do, and once the last preview is drawn nothing is: what
+    // drew them, atlases of 64 MB, stayed for as long as the file was open.
+    // So once Figma's done destroying, the GPU's given nothing to do
+    const FREE_AFTER = 500;
+    const madeBy = new WeakMap();
+    const freeing = new WeakMap();
+    const freeSoon = (device) => {
+      if (!device) return;
+      clearTimeout(freeing.get(device));
+      const free = () => {
+        try {
+          device.queue.submit([device.createCommandEncoder().finish()]);
+        } catch {}
+      };
+      freeing.set(device, setTimeout(free, FREE_AFTER));
+    };
     const withTexture = (where) => (where && images.has(where.texture) ? { ...where, texture: texture(where.texture) } : where);
 
     GPUTexture.prototype.createView = function (descriptor) {
@@ -2030,6 +2051,7 @@ onmessage = async (event) => {
         image.pending = null;
         image.texture?.destroy();
       }
+      freeSoon(image?.device ?? madeBy.get(this));
       return destroy.call(this);
     };
 

@@ -372,6 +372,23 @@ const CHECKS = async () => {
     ImageBitmap.prototype.close = close;
     is(large(), 3, "closed");
   });
+  await check("what Figma destroys is freed once it's done, by giving the GPU something to do once", async () => {
+    const submit = device.queue.submit;
+    let submits = 0;
+    device.queue.submit = function (...args) {
+      submits++;
+      return submit.apply(this, args);
+    };
+    const textures = Array.from({ length: 5 }, () => device.createTexture({ label: "TileAtlas", size: [256, 256], format: "rgba8unorm", usage }));
+    for (const texture of textures) {
+      texture.destroy();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    is(submits, 0, "submits while it's destroying");
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    delete device.queue.submit;
+    is(submits, 1, "submits after");
+  });
   await check("nothing went wrong on the GPU", async () => {
     await device.queue.onSubmittedWorkDone();
     is(errors, [], "its errors");
