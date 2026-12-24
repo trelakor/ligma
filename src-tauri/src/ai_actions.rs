@@ -61,12 +61,15 @@ const PAGE_JS: &str = r##"(() => {
     if (stored?.rev > state.rev) state = stored;
   } catch {}
 
+  const dom = window.__ligmaDom;
+  // All there are, without going over the page when there's none
+  const every = (selector) => (dom.find(selector) ? document.querySelectorAll(selector) : []);
   const BADGE = '[data-onboarding-key="file_paid_status_badge_onboarding_key"]';
   const fileKey = () => /^\/(?:design|file|board|slides|proto)\/([^/]+)/.exec(location.pathname)?.[1];
   const free = () => {
     const file = window.INITIAL_OPTIONS?.editing_file;
     if (file?.key && file.key === fileKey()) return window.INITIAL_OPTIONS.plan_tier === "starter";
-    return /^free$/i.test(document.querySelector(BADGE)?.textContent.trim() ?? "");
+    return /^free$/i.test(dom.find(BADGE)?.textContent.trim() ?? "");
   };
 
   // The plugin API, if the file can be edited
@@ -2579,13 +2582,13 @@ const PAGE_JS: &str = r##"(() => {
     const on = !!state.icons;
     document.documentElement.toggleAttribute(ICONS, on);
     if (!on) {
-      for (const button of document.querySelectorAll(`[${ICON_TIP}]`)) {
+      for (const button of every(`[${ICON_TIP}]`)) {
         button.removeAttribute(ICON_TIP);
         for (const key of ["tooltip", "tooltipType", "tooltipShowAbove"]) delete button.dataset[key];
       }
       return;
     }
-    for (const button of document.querySelectorAll(`${BAR} > button`)) {
+    for (const button of every(`${BAR} > button`)) {
       if (button.dataset.tooltip || !button.querySelector(":scope > svg")) continue;
       const name = button.querySelector(":scope > span")?.textContent.trim();
       if (!name) continue;
@@ -2606,11 +2609,11 @@ const PAGE_JS: &str = r##"(() => {
       if (!picking?.working) closePicking();
       closeHealing();
       closeUpscaling();
-      for (const node of document.querySelectorAll(`[${HIDDEN}]`)) node.removeAttribute(HIDDEN);
-      for (const { attribute } of BUTTONS) for (const node of document.querySelectorAll(`[${attribute}]`)) node.remove();
+      for (const node of every(`[${HIDDEN}]`)) node.removeAttribute(HIDDEN);
+      for (const { attribute } of BUTTONS) for (const node of every(`[${attribute}]`)) node.remove();
       return;
     }
-    for (const bar of document.querySelectorAll(BAR)) {
+    for (const bar of every(BAR)) {
       const crop = bar.querySelector(CROP)?.closest("button");
       if (!crop || crop.parentElement !== bar) continue;
       for (const child of bar.children) {
@@ -2756,16 +2759,7 @@ const PAGE_JS: &str = r##"(() => {
   };
   if (!mount()) new MutationObserver((_, observer) => mount() && observer.disconnect()).observe(document, { childList: true });
 
-  // `document`, not its <html>: WebView2 runs this before there is one
-  let queued = false;
-  new MutationObserver(() => {
-    if (queued) return;
-    queued = true;
-    requestAnimationFrame(() => {
-      queued = false;
-      tidy();
-    });
-  }).observe(document, { childList: true, subtree: true });
+  dom.changed(tidy);
 
   // From Ligma, when the setting changes
   window.__ligmaFreeAiActions = (next) => {
