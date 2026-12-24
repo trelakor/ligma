@@ -2306,6 +2306,10 @@ onmessage = async (event) => {
             return decode.apply(this, arguments);
           });
         try {
+    // Figma's told of an image once the view's still. Made out here, as from
+    // where it's decoded this would hold its file till then, 100 MB of them
+    // in a pan as a file opens
+    const onceStill = (result) => hook.still().then(() => result);
           if (!(bytes instanceof Uint8Array || bytes instanceof ArrayBuffer)) return decoded;
           let hash;
           if (marked) {
@@ -2332,7 +2336,7 @@ onmessage = async (event) => {
             () => {},
           );
         } catch {}
-        return hook.toWorker ? decoded : Promise.resolve(decoded).then((result) => hook.still().then(() => result));
+        return hook.toWorker ? decoded : Promise.resolve(decoded).then(onceStill);
       };
       const scale = value.scaleImage;
       if (typeof scale === "function")
