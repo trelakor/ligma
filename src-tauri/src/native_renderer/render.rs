@@ -2120,6 +2120,8 @@ pub struct Painter {
     lessened: std::collections::HashSet<String>,
     /// Bytes of images had again after being let go since the view rested
     images_back: usize,
+    /// What images took when Vello last let go of those gone since
+    images_were: usize,
     /// Bytes of images as they were last fitted to it
     fitted_to: usize,
     /// Images still to be made smaller at rest, a few milliseconds' worth a
@@ -2348,6 +2350,7 @@ impl Painter {
             effect_images: HashMap::new(),
             lessened: Default::default(),
             images_back: 0,
+            images_were: 0,
             fitted_to: 0,
             halve_later: Vec::new(),
             for_next: Default::default(),
@@ -2405,9 +2408,13 @@ impl Painter {
     /// unused longest goes as soon as the GPU's done with it. Not where
     /// Skia draws the view, which uses its layers and masks again
     fn let_go_of_unused(&mut self) {
-        if self.vello.is_none() {
-            return;
+        let held = self.images_held();
+        let Some(vello) = self.vello.as_mut() else { return };
+        // Vello's pictures of images let go of keep them too
+        if held > self.images_were || held < self.images_were && vello.keep_pictures(&self.images, self.images_were - held) {
+            self.images_were = held;
         }
+        vello.collect();
         let unused = self.gpu.context.resource_cache_purgeable_bytes();
         if unused > UNUSED_MOST {
             let _span = super::span::span("let go of unused");
@@ -4792,7 +4799,7 @@ impl Painter {
         vello.spare = scene;
         {
             let _span = super::span::span("keep pictures");
-            vello.keep_pictures(&self.images);
+            vello.keep_pictures(&self.images, 0);
             self.vello_paths.prune();
         }
         lap(&mut steps);

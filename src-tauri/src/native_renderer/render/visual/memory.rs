@@ -386,8 +386,8 @@ fn images_zoomed_away_from() {
 }
 
 /// Images made small or sharp again while the view moves leave little of what
-/// they took behind in what Skia keeps to use again, rather than all of it
-/// till nothing's made for a while
+/// they took behind, in what Skia keeps to use again or in Vello's pictures
+/// of them, rather than all of it till nothing's made for a while
 #[test]
 fn images_let_go_of_moving() {
     let test = "memory::images_let_go_of_moving";
@@ -399,11 +399,11 @@ fn images_let_go_of_moving() {
         open.stage.add_images(&fixture.enlarged(3));
         let stage = open.start(Look::new(0.0, 0.0, 6.0, size));
         stage.still();
-        let (mut images, mut unused) = ((usize::MAX, 0), 0);
+        let (mut images, mut unused, mut gone) = ((usize::MAX, 0), 0, 0);
         let mut heard = || {
-            let [held, _, skia, _] = HOLDS.each_ref().map(|held| held.load(Ordering::Relaxed) >> 10);
+            let [held, _, skia, vello] = HOLDS.each_ref().map(|held| held.load(Ordering::Relaxed) >> 10);
             images = (images.0.min(held), images.1.max(held));
-            unused = unused.max(skia);
+            (unused, gone) = (unused.max(skia), gone.max(vello));
         };
         // Over each of them and away, a few times
         for step in 0..300 {
@@ -414,8 +414,9 @@ fn images_let_go_of_moving() {
                 heard();
             }
         }
-        println!("{test}: {} to {} KB of images, at most {unused} KB unused in Skia's cache", images.0, images.1);
+        println!("{test}: {} to {} KB of images, at most {unused} KB unused in Skia's cache and {gone} KB of images gone kept by Vello", images.0, images.1);
         assert!(unused <= UNUSED_MOST >> 10, "{test}: Skia keeps {unused} KB nothing uses");
+        assert!(gone <= 16 << 10, "{test}: Vello keeps {gone} KB of images let go of");
     });
 }
 

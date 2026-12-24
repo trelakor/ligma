@@ -34,6 +34,10 @@ type Dx12 = wgpu::hal::api::Dx12;
 /// draws in one
 const PAGES: usize = 4;
 
+/// Bytes of images let go of whose pictures go at once, not at the next look
+/// over them, see `Vello::keep_pictures`
+const GONE_MOST: usize = 8 << 20;
+
 /// How long a page of the atlas no view has needed is kept
 const PAGE_KEPT: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -942,15 +946,22 @@ impl Vello {
         }
     }
 
-    /// Lets go of pictures of images Skia no longer has as they were
-    pub fn keep_pictures(&mut self, images: &HashMap<String, Img>) {
+    /// Lets go of pictures of images Skia no longer has as they were, of
+    /// which `gone` bytes went since the last time. Whether it did
+    pub fn keep_pictures(&mut self, images: &HashMap<String, Img>, gone: usize) -> bool {
         // A few times a second, as looking over them all took a millisecond
         // of each tile with many images. Those of images gone meanwhile are
-        // held till then
-        if self.kept_pictures.elapsed() < std::time::Duration::from_millis(250) {
-            return;
+        // held till then, unless they take as much as `GONE_MOST`
+        if gone < GONE_MOST && self.kept_pictures.elapsed() < std::time::Duration::from_millis(250) {
+            return false;
         }
         self.drop_pictures(images);
+        true
+    }
+
+    /// Frees what's been let go of that the GPU's done with
+    pub fn collect(&self) {
+        let _ = self.device.poll(wgpu::PollType::Poll);
     }
 
     /// Bytes of images Skia no longer has as they were, held by pictures
