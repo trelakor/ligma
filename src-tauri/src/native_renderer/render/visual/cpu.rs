@@ -19,7 +19,7 @@ use super::super::super::present::SHOWN;
 use super::super::super::span::PASSES;
 use super::memory::{gpu_used, ALLOCATED};
 use super::stage::{Stage, Till};
-use super::{open, Look, BARE};
+use super::{check, near, open, view, Look, BARE};
 
 const STEP: Duration = Duration::from_millis(5);
 
@@ -40,6 +40,7 @@ extern "system" {
 
 #[link(name = "ntdll")]
 extern "system" {
+    fn NtQueryInformationThread(thread: *mut c_void, class: u32, into: *mut c_void, length: u32, needed: *mut u32) -> i32;
     fn NtQuerySystemInformation(class: u32, into: *mut c_void, length: u32, needed: *mut u32) -> i32;
 }
 
@@ -106,6 +107,19 @@ fn a_ms() -> f64 {
     })
 }
 
+/// What runs a thread with no name: the library it began in
+fn library_of(thread: *mut c_void) -> Option<String> {
+    use windows::Win32::System::LibraryLoader::*;
+    const BEGAN_AT: u32 = 9;
+    let (mut at, mut module, mut path) = (0u64, Default::default(), [0u16; 260]);
+    if unsafe { NtQueryInformationThread(thread, BEGAN_AT, (&raw mut at).cast(), 8, std::ptr::null_mut()) } < 0 {
+        return None;
+    }
+    unsafe { GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, windows::core::PCWSTR(at as *const u16), &mut module) }.ok()?;
+    let length = unsafe { GetModuleFileNameW(Some(module), &mut path) } as usize;
+    String::from_utf16_lossy(&path[..length]).rsplit('\\').next().map(|name| format!("a thread of {name}"))
+}
+
 /// This process's threads, opened, by id, with their names
 fn opened(access: u32) -> Vec<(u32, *mut c_void, String)> {
     use windows::Win32::System::Diagnostics::ToolHelp::*;
@@ -116,9 +130,9 @@ fn opened(access: u32) -> Vec<(u32, *mut c_void, String)> {
     let mut more = unsafe { Thread32First(all, &mut entry) }.is_ok();
     while more {
         if entry.th32OwnerProcessID == std::process::id() {
-            let thread = unsafe { OpenThread(access | 0x0800, 0, entry.th32ThreadID) };
+            let thread = unsafe { OpenThread(access | 0x0840, 0, entry.th32ThreadID) };
             if !thread.is_null() {
-                let name = unsafe { GetThreadDescription(windows::Win32::Foundation::HANDLE(thread)) }.ok().and_then(|name| unsafe { name.to_string() }.ok()).unwrap_or_default();
+                let name = unsafe { GetThreadDescription(windows::Win32::Foundation::HANDLE(thread)) }.ok().and_then(|name| unsafe { name.to_string() }.ok()).filter(|name| !name.is_empty()).or_else(|| library_of(thread)).unwrap_or_default();
                 found.push((entry.th32ThreadID, thread, name));
             }
         }
@@ -410,6 +424,34 @@ fn moving(stage: &mut Stage, began: Instant, lasts: Duration, look: impl Fn(f64)
         next += STEP;
         std::thread::sleep(next.saturating_duration_since(Instant::now()));
     }
+}
+
+/// With nothing on screen changing, the threads that draw and show frames
+/// are woken about once a second each, and show what comes then as before
+#[test]
+fn rests() {
+    let test = "cpu::rests";
+    open("scenes/text", true, |open| {
+        let look = view("text", "x1");
+        let there = look.moved(300.0, 200.0);
+        let expected = open.fresh(there);
+        let stage = open.start(look);
+        stage.rest(Till::Still);
+        // What frames took is let go of by then
+        std::thread::sleep(Duration::from_secs(8));
+        let (before, began) = (switches(), Instant::now());
+        std::thread::sleep(Duration::from_secs(4));
+        let (after, took) = (switches(), began.elapsed().as_secs_f64());
+        for (id, (name, _)) in threads() {
+            if ["native-render", "native-present"].contains(&name.as_str()) {
+                let woken = (after[&id] - before[&id]) as f64 / took;
+                println!("{test}: {name} woken {woken:.1} times a second");
+                assert!(woken < 4.0, "{name} is woken {woken:.1} times a second at rest");
+            }
+        }
+        stage.look(there);
+        check(test, &stage.still(), "the same drawn from nothing", &expected, &near("text"));
+    });
 }
 
 #[test]

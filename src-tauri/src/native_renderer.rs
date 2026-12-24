@@ -73,6 +73,8 @@ mod present;
 #[cfg(windows)]
 mod profile;
 #[cfg(windows)]
+mod rest;
+#[cfg(windows)]
 mod shader_cache;
 #[cfg(windows)]
 mod shrink;
@@ -137,6 +139,19 @@ fn show_stats_if(app: &AppHandle, settings: &Settings) {
 pub fn tab_shown() {
     #[cfg(windows)]
     run::tab_shown();
+}
+
+/// Call once tabs' webviews were moved in their windows, for the canvas drawn
+/// under them to go with them
+pub fn tabs_placed() {
+    #[cfg(windows)]
+    run::tabs_placed();
+}
+
+/// Call as a tab's page loads and once it has, for the renderer to find it
+pub fn page_loads() {
+    #[cfg(windows)]
+    run::page_loads();
 }
 
 /// A tab's webview was made, maybe again under the same label, with Ligma's

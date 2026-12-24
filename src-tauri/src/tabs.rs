@@ -962,6 +962,7 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
         // In case a new page starts at the default zoom
         .on_page_load(move |webview, payload| {
             started(id);
+            crate::native_renderer::page_loads();
             if let PageLoadEvent::Finished = payload.event() {
                 let _ = webview.set_zoom(scale(webview.app_handle()));
                 crate::plugins::push_to(&webview);
@@ -3122,6 +3123,7 @@ pub fn layout(app: &AppHandle) {
         fit_tab_bar(app, window.label());
     }
     crate::split::forget_placed();
+    crate::native_renderer::tabs_placed();
     refresh_splits(app);
     push_state(app);
 }

@@ -143,7 +143,7 @@ Object.assign(page, {
   requestAnimationFrame: (run) => page.frames.push(run),
   scheduler: { postTask: (run) => Promise.resolve().then(run) },
   chrome: { webview: { addEventListener: listen } },
-  fetch: async () => (count("requests"), { ok: true, status: 204 }),
+  fetch: async (url) => (count(String(url).endsWith("/wake") ? "wakes" : "requests"), { ok: true, status: 204 }),
   _fullscreen_: {
     getViewportInfo: () => info,
     updateViewportInfo(x, y, width, height, offsetX, offsetY, zoomScale, isZooming, isPanning) {
@@ -374,6 +374,23 @@ await check("layout guides are found without making all of a wide frame's layers
   ok(mostMade <= 12, `${mostMade} layers made at once`);
   ok(asked < 600, `${asked} layers made, texts among them, which have none`);
   return `${mostMade} at once, ${asked} in all of 1,103`;
+});
+await check("Ligma's told of a frame, and of input before it, only while it rests", async () => {
+  const rests = new Float64Array(memory, 16, 1);
+  const wakes = (run) => {
+    const before = counts.wakes ?? 0;
+    run();
+    return (counts.wakes ?? 0) - before;
+  };
+  const moved = () => tell("pointermove", { timeStamp: performance.now(), target: page.document.body });
+  is(wakes(() => send(frame({ updateMode: 0 }))), 0, "told of a frame while it looks");
+  is(wakes(moved), 0, "told of input while it looks");
+  rests[0] = 1;
+  is(wakes(() => (moved(), moved(), send(frame()))), 1, "told of input and a frame");
+  is(rests[0], 0, "whether it's still to be told");
+  rests[0] = 1;
+  is(wakes(() => send(frame())), 1, "told of a frame");
+  is(taken().frames.length, 3, "frames");
 });
 await check("nothing went wrong", async () => is(hook.error, null, "the hook's error"));
 

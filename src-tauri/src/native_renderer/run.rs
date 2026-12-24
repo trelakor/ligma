@@ -20,6 +20,7 @@ use super::draw::{Img, RENDER, RENDER_LIMIT};
 use super::gpu_memory::GpuMemory;
 use super::present::{Device, Hub, Output, Screen};
 use super::render::{Gpu, Msg, Offscreen, Painter, Request, View};
+use super::rest::{Nudge, Resting, LULL, TICKS};
 use super::scene::{Batch, Begin, Changes, Scene};
 use super::{percentile, stats, OVERLAY, WINDOW};
 
@@ -80,6 +81,29 @@ struct Ctx {
     /// Frames of the render tree are drawn, rather than the plugin API's
     /// scene
     tree: AtomicBool,
+    /// Images the render thread asks for
+    requests: Arc<super::render::Requests>,
+    /// What `sync`, `poll_view` and `sample_memory` rest on
+    tabs: Nudge,
+    views: Nudge,
+    memory: Nudge,
+}
+
+impl Ctx {
+    /// Another tab's to be drawn, or none
+    fn tab_changed(&self) {
+        frames().tell();
+        self.views.tell();
+    }
+
+    /// Has the threads that rest see that it's stopped
+    fn stopped(&self) {
+        frames().tell();
+        self.requests.stop();
+        for nudge in [&self.tabs, &self.views, &self.memory] {
+            nudge.tell();
+        }
+    }
 }
 
 /// What page.js read, handed over by the page as each job is done rather
@@ -192,8 +216,11 @@ fn start_pushing(webview: &Webview) -> bool {
                     use_schema(&body);
                 } else if key == "sample" {
                     frames().sample(&tab, body);
+                } else if key == "wake" {
+                    wake_reader(&tab);
                 } else if key == "octaves" {
                     frames().seeded.lock().unwrap().push(body);
+                    frames().tell();
                 } else if key.starts_with('f') {
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| super::render::trace(|| "frames come over HTTP, not shared memory".into()));
@@ -231,12 +258,20 @@ struct Frames {
     seeds: Mutex<Vec<i32>>,
     /// Octaves the tab worked out, by seed, as it sent them
     seeded: Mutex<Vec<Vec<u8>>>,
+    /// There's something else for the thread that takes them
+    told: AtomicBool,
 }
 
 /// Has the tab drawn work out the octaves of noise and grain of `seeds`, as
 /// its GPU hashes them, see `seeds` in page_hook.js
 pub(super) fn want_seeds(seeds: &[i32]) {
     frames().seeds.lock().unwrap().extend_from_slice(seeds);
+    frames().tell();
+}
+
+/// A frame couldn't be applied, so the whole scene's to be asked for
+pub(super) fn frame_failed() {
+    frames().tell();
 }
 
 fn frames() -> &'static Frames {
@@ -253,6 +288,15 @@ impl Frames {
         }
         waiting.push((tab.to_string(), body));
         self.arrived.notify_all();
+        drop(waiting);
+        TICKS.lock().unwrap().frame_came();
+    }
+
+    /// Has what waits for frames look at what else there is
+    fn tell(&self) {
+        let _waiting = self.waiting.lock().unwrap();
+        self.told.store(true, Ordering::Relaxed);
+        self.arrived.notify_all();
     }
 
     fn sample(&self, tab: &str, body: Vec<u8>) {
@@ -264,7 +308,8 @@ impl Frames {
 
     fn take(&self, timeout: Duration) -> Vec<(String, Vec<u8>)> {
         let waiting = self.waiting.lock().unwrap();
-        let (mut waiting, _) = self.arrived.wait_timeout_while(waiting, timeout, |waiting| waiting.is_empty() && self.sample.lock().unwrap().is_none()).unwrap();
+        let (mut waiting, _) = self.arrived.wait_timeout_while(waiting, timeout, |waiting| waiting.is_empty() && !self.told.load(Ordering::Relaxed) && self.sample.lock().unwrap().is_none()).unwrap();
+        self.told.store(false, Ordering::Relaxed);
         std::mem::take(&mut *waiting)
     }
 }
@@ -279,6 +324,7 @@ fn use_schema(bytes: &[u8]) {
     if super::rt::Schema::use_live(bytes) == Some(true) {
         super::mark(|| format!("reading Figma's render tree with its own schema, {} bytes", bytes.len()));
         RESCHEMA.store(true, Ordering::Relaxed);
+        frames().tell();
     }
 }
 
@@ -326,8 +372,14 @@ fn take_frames(ctx: Arc<Ctx>) {
     let mut drawn: Option<String> = None;
     let mut asked: Option<Instant> = None;
     let mut resyncs = 0u32;
+    // Whether something's waited for that isn't told of
+    let mut waits = true;
     while !ctx.stop.load(Ordering::Relaxed) {
-        let came = frames().take(Duration::from_millis(100));
+        let came = frames().take(if waits { Duration::from_millis(100) } else { LULL });
+        if came.is_empty() {
+            TICKS.lock().unwrap().look();
+        }
+        waits = false;
         let tab = ctx.framing.lock().unwrap().as_ref().map(|(tab, _)| tab.clone());
         let parked = ctx.parked.lock().unwrap().clone();
         tabs.retain(|label, _| Some(label) == tab.as_ref() || parked.contains(label));
@@ -439,13 +491,15 @@ fn take_frames(ctx: Arc<Ctx>) {
             let shown = seq <= state.ahead;
             pass_on(&ctx, &mut state.overlay, frame, state.since, shown);
         }
+        waits = state.next.is_none() || !state.pending.is_empty();
         if let Some((key, width)) = state.overlay.as_mut().and_then(super::overlay::Decoder::wanted) {
             if let Some((tab, webview)) = drawn.clone().zip(current(&ctx)) {
                 let ctx = ctx.clone();
                 std::thread::spawn(move || match fetch_image(&ctx, &webview, &key, width as f64) {
                     Ok(fetched) => {
-                        // Taken within a tenth of a second, frames or not
                         *ctx.cropped.lock().unwrap() = Some((tab, key, fetched.image));
+                        // Taken now, frames or not
+                        frames().tell();
                     }
                     Err(error) => log::warn!("native renderer: the image being cropped couldn't be read: {error}"),
                 });
@@ -455,6 +509,7 @@ fn take_frames(ctx: Arc<Ctx>) {
             give_up("What Figma draws over the canvas couldn't be read");
             state.overlay = super::overlay::Decoder::new();
             state.next = None;
+            waits = true;
             continue;
         }
         // One missing a while is lost, so Figma sends the whole scene again.
@@ -472,6 +527,7 @@ fn take_frames(ctx: Arc<Ctx>) {
             if whole || since.elapsed() > Duration::from_millis(500) {
                 log::info!("native renderer: frame {} didn't come, asking for the whole scene", state.next.unwrap_or(0));
                 state.next = None;
+                waits = true;
             }
         }
     }
@@ -678,6 +734,7 @@ fn stop_framing(ctx: &Ctx, why: Stop) {
         }
     }
     ctx.tree.store(false, Ordering::Relaxed);
+    ctx.tab_changed();
 }
 
 /// Tabs parked at most, see `Ctx::parked`. Each keeps its render tree in
@@ -692,6 +749,7 @@ pub(super) const PARKED: usize = 2;
 fn release_tab(ctx: &Ctx, label: &str, loaded: bool) {
     let _ = ctx.messages.send(Msg::Unpark(label.into()));
     ctx.parked.lock().unwrap().retain(|tab| tab != label);
+    ctx.tab_changed();
     if let Some(webview) = ctx.app.get_webview(label).filter(|_| !loaded) {
         if shown(ctx, label) {
             super::mark(|| format!("{label} handed back to Figma's renderer"));
@@ -752,6 +810,7 @@ fn start_framing(ctx: &Ctx, webview: &Webview) -> bool {
         }
         *ctx.framing.lock().unwrap() = Some((label, Instant::now()));
         ctx.tree.store(true, Ordering::Relaxed);
+        ctx.tab_changed();
         let _ = webview.eval("dispatchEvent(new Event('resize'))");
         return true;
     }
@@ -793,6 +852,7 @@ fn start_framing(ctx: &Ctx, webview: &Webview) -> bool {
         }
     }
     *ctx.framing.lock().unwrap() = Some((label, Instant::now()));
+    ctx.tab_changed();
     // Figma draws when something changes, so it's asked to now
     let _ = webview.eval("dispatchEvent(new Event('resize'))");
     true
@@ -833,7 +893,7 @@ pub fn stop(app: &AppHandle) {
         // After it's marked stopped, which `open` looks at after asking for
         // them, so they're never left on
         ctx.stop.store(true, Ordering::SeqCst);
-        fine_timers(false);
+        TICKS.lock().unwrap().run(false);
         ctx.hub.stop.store(true, Ordering::Relaxed);
         ctx.hub.poke();
         let _ = ctx.messages.send(Msg::Quit);
@@ -841,6 +901,10 @@ pub fn stop(app: &AppHandle) {
         // every thread holding the hub is done
         *ctx.hub.snapshot.lock().unwrap() = None;
         *ctx.hub.clean.lock().unwrap() = None;
+        for (_, nudge) in READING.lock().unwrap().iter() {
+            nudge.tell();
+        }
+        ctx.stopped();
     }
     if let Some(window) = app.get_window(WINDOW) {
         let _ = window.destroy();
@@ -921,6 +985,10 @@ fn open(app: &AppHandle) -> Result<(), String> {
         unshared: Mutex::new(None),
         canvas: Mutex::new((0, 0)),
         tree: AtomicBool::new(false),
+        requests: requests.clone(),
+        tabs: Nudge::new(),
+        views: Nudge::new(),
+        memory: Nudge::new(),
     });
     {
         // Turned off as it started, which found nothing to stop, or started
@@ -999,9 +1067,9 @@ fn open(app: &AppHandle) -> Result<(), String> {
         window_event(&events, event);
     });
 
-    fine_timers(true);
+    TICKS.lock().unwrap().run(true);
     if ctx.stop.load(Ordering::SeqCst) {
-        fine_timers(false);
+        TICKS.lock().unwrap().run(false);
         return Ok(());
     }
     spawn("native-view", ctx.clone(), poll_view);
@@ -1035,10 +1103,11 @@ fn window_event(events: &Arc<Ctx>, event: &WindowEvent) {
             events.hub.stop.store(true, Ordering::Relaxed);
             events.hub.poke();
             let _ = events.messages.send(Msg::Quit);
+            events.stopped();
             let mut current = CTX.lock().unwrap();
             if current.as_ref().is_some_and(|current| Arc::ptr_eq(current, events)) {
                 *current = None;
-                fine_timers(false);
+                TICKS.lock().unwrap().run(false);
             }
         }
         _ => {}
@@ -1153,6 +1222,14 @@ fn current(ctx: &Ctx) -> Option<Webview> {
 fn sync(ctx: Arc<Ctx>) {
     let mut mirrored: Option<(String, String)> = None;
     let mut autoran = false;
+    let mut told = Instant::now();
+    // Looked at often for a moment after it's told of a tab shown, closed or
+    // loaded again, and seldom else
+    let mut pause = |ctx: &Ctx| {
+        if ctx.tabs.wait(Duration::from_millis(if told.elapsed() < LULL { 100 } else { 500 })) {
+            told = Instant::now();
+        }
+    };
     while !ctx.stop.load(Ordering::Relaxed) {
         // A tab closed is parked as the one beside it's shown, a moment
         // before it's gone
@@ -1165,16 +1242,23 @@ fn sync(ctx: Arc<Ctx>) {
             set_status("Open a Figma Design file");
             *ctx.webview.lock().unwrap() = None;
             mirrored = None;
-            sleep(500);
+            TICKS.lock().unwrap().opens(false);
+            pause(&ctx);
             continue;
         };
-        let ready = eval_value(&file.webview, PAGE_JS);
+        // All of it only where it isn't there, as it's tens of kilobytes,
+        // sent through the browser to the page and read by it each time
+        let ready = match eval_value(&file.webview, "window.__ligmaNative ? 'ready' : null") {
+            Some(Value::Null) => eval_value(&file.webview, PAGE_JS),
+            ready => ready,
+        };
         match ready.as_ref().and_then(Value::as_str) {
             Some("ready") => {}
             // The tab loaded again, so what was read from it is gone
             Some("installed") => mirrored = None,
             _ => {
                 set_status("Waiting for the file to load");
+                TICKS.lock().unwrap().opens(true);
                 sleep(100);
                 continue;
             }
@@ -1228,7 +1312,12 @@ fn sync(ctx: Arc<Ctx>) {
             if ctx.tree.load(Ordering::Relaxed) {
                 mirrored = None;
                 take_over(&ctx, &file.webview);
-                sleep(100);
+                let replaced = ctx.replaced.lock().unwrap().iter().any(|replaced| replaced.label() == file.webview.label());
+                TICKS.lock().unwrap().opens(!replaced);
+                match replaced {
+                    true => pause(&ctx),
+                    false => sleep(100),
+                }
                 continue;
             }
             if since < Duration::from_secs(5) {
@@ -1245,10 +1334,18 @@ fn sync(ctx: Arc<Ctx>) {
         // own renderer: reading the plugin API's scene instead froze a big
         // file for seconds at a time, and drew it no better
         if !separate_window() {
+            let given_up = ctx.given_up.lock().unwrap().as_deref() == Some(file.webview.label());
             match eval_value(&file.webview, "window.__ligmaHook ? !window.__ligmaHook.error : false") {
-                Some(Value::Bool(true)) | None => set_status("Waiting for Figma's scene"),
-                Some(_) => set_status("Figma's renderer draws this tab, as Ligma couldn't take over from it"),
+                Some(Value::Bool(true)) | None if !given_up => set_status("Waiting for Figma's scene"),
+                // Till it loads again
+                _ => {
+                    set_status("Figma's renderer draws this tab, as Ligma couldn't take over from it");
+                    TICKS.lock().unwrap().opens(false);
+                    pause(&ctx);
+                    continue;
+                }
             }
+            TICKS.lock().unwrap().opens(true);
             sleep(50);
             continue;
         }
@@ -1461,7 +1558,8 @@ fn changes(ctx: &Ctx, webview: &Webview) -> Result<bool, String> {
 /// page_hook.js): a header of the bytes written in all and those read, as
 /// doubles, then parts of frames one after another, round, each its length,
 /// its `RING_MORE` and `RING_REST` flags and its bytes, to 8 bytes. A frame
-/// bigger than what's free goes in parts as Ligma reads the ones before
+/// bigger than what's free goes in parts as Ligma reads the ones before. The
+/// header's third number says Ligma's to be told of the next (see `Resting`)
 const RING_BYTES: usize = 8 << 20;
 const RING_HEADER: usize = 64;
 /// Where there wasn't room for a part before the end, so the next is at the
@@ -1480,22 +1578,6 @@ const RING_DRAWN: u32 = 4;
 const RING_LENGTH: u32 = 8;
 /// More than that at once isn't believed
 const RING_LONGEST: usize = 512 << 20;
-
-/// Windows rounds timed waits up to its timer tick, 15.6ms unless an app
-/// asks for finer, so frames waited on by the present thread would come late
-fn fine_timers(on: bool) {
-    #[link(name = "winmm")]
-    extern "system" {
-        fn timeBeginPeriod(period: u32) -> u32;
-        fn timeEndPeriod(period: u32) -> u32;
-    }
-    static ON: AtomicBool = AtomicBool::new(false);
-    if ON.swap(on, Ordering::Relaxed) != on {
-        unsafe {
-            if on { timeBeginPeriod(1) } else { timeEndPeriod(1) };
-        }
-    }
-}
 
 /// Sleeps about `duration`, within a fraction of a millisecond. A plain
 /// sleep lasts till the system timer's next tick, 15.6ms apart unless some
@@ -1607,16 +1689,26 @@ fn take_parts(base: *mut u8, capacity: u64, partial: &mut Option<Vec<u8>>, mut t
     came
 }
 
+/// The tabs whose rings are read, and what each reader rests on
+static READING: Mutex<Vec<(String, Arc<Nudge>)>> = Mutex::new(Vec::new());
+
+/// Tab `tab`'s about to write to its ring, or has, which its reader rests on
+fn wake_reader(tab: &str) {
+    if let Some((_, nudge)) = READING.lock().unwrap().iter().find(|(reading, _)| reading == tab) {
+        nudge.tell();
+    }
+}
+
 /// Takes the frames tab `tab` writes to `ring`, as they're written, till the
 /// renderer stops. One reader a tab
 fn read_ring(tab: String, ring: crate::webview2::Shared) {
-    static READING: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let nudge = Arc::new(Nudge::new());
     {
         let mut reading = READING.lock().unwrap();
-        if reading.contains(&tab) {
+        if reading.iter().any(|(reading, _)| *reading == tab) {
             return;
         }
-        reading.push(tab.clone());
+        reading.push((tab.clone(), nudge.clone()));
     }
     std::thread::spawn(move || {
         // Figma's main thread waits on this one too when the ring's full
@@ -1629,6 +1721,7 @@ fn read_ring(tab: String, ring: crate::webview2::Shared) {
         // Whether the tab's the one drawn, which the others' rings are
         // looked at less often for, as only it sends frames
         let mut drawn = true;
+        let mut resting = Resting::new(base);
         loop {
             let Some(ctx) = CTX.lock().unwrap().clone() else { break };
             if checked.elapsed() > Duration::from_millis(500) {
@@ -1638,7 +1731,7 @@ fn read_ring(tab: String, ring: crate::webview2::Shared) {
                 // one made since isn't left with none
                 let mut reading = READING.lock().unwrap();
                 if ctx.app.get_webview(&tab).is_none() {
-                    reading.retain(|reading| *reading != tab);
+                    reading.retain(|(reading, _)| *reading != tab);
                     drop(reading);
                     crate::webview2::unshare(&ctx.app, tab, ring.len);
                     return;
@@ -1652,14 +1745,15 @@ fn read_ring(tab: String, ring: crate::webview2::Shared) {
                 Part::Drew(seq, at, taken) => page_drew(&tab, seq, at, taken),
             });
             if came {
+                resting.came();
                 continue;
-            } else if !drawn {
-                std::thread::sleep(Duration::from_millis(4));
-            } else {
-                sleep_fine(Duration::from_micros(if super::present::awaiting_page() { 100 } else { 500 }));
             }
+            resting.wait(&nudge, || match drawn {
+                true => sleep_fine(Duration::from_micros(if super::present::awaiting_page() { 100 } else { 500 })),
+                false => std::thread::sleep(Duration::from_millis(4)),
+            });
         }
-        READING.lock().unwrap().retain(|reading| *reading != tab);
+        READING.lock().unwrap().retain(|(reading, _)| *reading != tab);
     });
 }
 
@@ -1714,11 +1808,16 @@ fn shared_view(shared: crate::webview2::Shared) -> Option<(u64, View, f64)> {
     None
 }
 
+/// How often where the tab is in the window is looked at, though it's told of
+const PLACED: Duration = Duration::from_millis(500);
+
 /// Follows Figma's viewport: read from memory the tab shares, written every
 /// frame it draws, the moment it changes, or else asked for about once a
 /// frame
 fn poll_view(ctx: Arc<Ctx>) {
     let mut seen = 0;
+    let mut changed = Instant::now();
+    let mut told = false;
     let mut placed = Instant::now() - Duration::from_secs(1);
     while !ctx.stop.load(Ordering::Relaxed) {
         if ctx.hub.lost.load(Ordering::Relaxed) {
@@ -1726,13 +1825,16 @@ fn poll_view(ctx: Arc<Ctx>) {
             return;
         }
         let start = Instant::now();
-        if placed.elapsed() > Duration::from_millis(100) {
+        // Told of as a tab's shown or moved, so this is only in case it
+        // isn't
+        if std::mem::take(&mut told) || placed.elapsed() > PLACED {
             placed = Instant::now();
             place(&ctx);
         }
         // Frames of Figma's render tree carry the view
         if ctx.tree.load(Ordering::Relaxed) {
-            std::thread::sleep(Duration::from_millis(20));
+            told = ctx.views.wait(PLACED);
+            changed = Instant::now();
             continue;
         }
         let shared = ctx.shared.lock().unwrap().as_ref().map(|(_, shared)| *shared);
@@ -1742,9 +1844,16 @@ fn poll_view(ctx: Arc<Ctx>) {
                     seen = count;
                     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs_f64() * 1000.0;
                     super::render::trace(|| format!("view x={:.1} y={:.1} zoom={:.3} {:.1}ms after the page wrote it", view.x, view.y, view.zoom, now - at));
+                    changed = Instant::now();
                     send_view(&ctx, view);
                 }
-                sleep_fine(Duration::from_millis(1));
+                // Only followed closely while it moves: what's drawn moves
+                // with Figma's frames, which carry it
+                if changed.elapsed() > LULL && !separate_window() {
+                    told = ctx.views.wait(Duration::from_millis(50));
+                } else {
+                    sleep_fine(Duration::from_millis(1));
+                }
                 continue;
             }
         }
@@ -1754,6 +1863,11 @@ fn poll_view(ctx: Arc<Ctx>) {
             if let Some(view) = view {
                 send_view(&ctx, view);
             }
+        }
+        // No file's open
+        if current(&ctx).is_none() {
+            told = ctx.views.wait(Duration::from_millis(100));
+            continue;
         }
         let elapsed = start.elapsed();
         std::thread::sleep(Duration::from_millis(8).saturating_sub(elapsed));
@@ -1786,6 +1900,29 @@ pub fn tab_shown() {
     let ctx = CTX.lock().unwrap().clone();
     if let Some(ctx) = ctx {
         place(&ctx);
+        ctx.tabs.tell();
+    }
+}
+
+/// Tabs were moved in their windows, looked at by a thread of its own, as
+/// what moved them may hold what that takes
+pub fn tabs_placed() {
+    if let Some(ctx) = &*CTX.lock().unwrap() {
+        ctx.views.tell();
+    }
+}
+
+/// A tab's page loads, or has
+pub fn page_loads() {
+    if let Some(ctx) = &*CTX.lock().unwrap() {
+        ctx.tabs.tell();
+    }
+}
+
+/// The GPU's gone, and the renderer's to start over
+pub(super) fn gpu_lost() {
+    if let Some(ctx) = &*CTX.lock().unwrap() {
+        ctx.views.tell();
     }
 }
 
@@ -1837,7 +1974,7 @@ fn sample_memory(ctx: Arc<Ctx>) {
         // Only what shows it or a benchmark reads it, and each sample takes
         // a few percent of a core. The stats panel samples its own
         if !(super::dev() || separate_window() || ctx.peak.lock().unwrap().is_some()) {
-            sleep(500);
+            ctx.memory.wait(NEVER);
             continue;
         }
         let sample = memory.sample();
@@ -1857,7 +1994,7 @@ fn sample_memory(ctx: Arc<Ctx>) {
 /// Fetches the images the render thread asks for
 fn fetch(ctx: Arc<Ctx>, requests: Arc<super::render::Requests>) {
     while !ctx.stop.load(Ordering::Relaxed) {
-        let Some(Request { key, width, .. }) = requests.take(Duration::from_millis(500)) else {
+        let Some(Request { key, width, .. }) = requests.take(NEVER) else {
             continue;
         };
         let Some(webview) = current(&ctx) else {
@@ -1898,6 +2035,9 @@ fn fetch(ctx: Arc<Ctx>, requests: Arc<super::render::Requests>) {
         }
     }
 }
+
+/// Longer than anything's waited for that's told of
+const NEVER: Duration = Duration::from_secs(3600);
 
 /// Images read from the page at once
 const FETCHES: usize = 12;
@@ -3143,6 +3283,7 @@ fn bench(ctx: &Ctx) -> Result<PathBuf, String> {
     let before = memory.as_mut().map(GpuMemory::sample).unwrap_or_default();
     *ctx.recorded.lock().unwrap() = Some(Vec::new());
     *ctx.peak.lock().unwrap() = Some(before);
+    ctx.memory.tell();
     stats().lock().unwrap().log = Some(Vec::new());
     let figma = job(&webview, "bench(6000)", Duration::from_secs(60));
     let views = ctx.recorded.lock().unwrap().take().unwrap_or_default();

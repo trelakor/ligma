@@ -1033,15 +1033,27 @@ onmessage = async (event) => {
   window.chrome?.webview?.addEventListener("sharedbufferreceived", (event) => {
     if (!event.additionalData?.ligmaFrames) return;
     const buffer = event.getBuffer();
-    const positions = new Float64Array(buffer, 0, 2);
+    const positions = new Float64Array(buffer, 0, 3);
     // Starting from what Ligma has read
     positions[0] = positions[1];
     shared = { positions, bytes: new Uint8Array(buffer, RING_HEADER), view: new DataView(buffer, RING_HEADER), capacity: buffer.byteLength - RING_HEADER };
     ringRest = 0;
     ringRested = 0;
   });
+  // With nothing written for a while, Ligma stops looking for what is, and
+  // says so in the ring's third number. It's told here once something's about
+  // to be, by input, which Figma takes longer to draw for than this takes to
+  // reach Ligma, and else as it's written. Told after it's written too, as it
+  // may have stopped looking meanwhile
+  function wake() {
+    if (!shared?.positions[2] || !hook.pushTo) return;
+    shared.positions[2] = 0;
+    fetch(location.origin + hook.pushTo + "wake", { method: "POST", cache: "no-store", credentials: "omit" }).catch(() => {});
+  }
+  for (const type of ["pointermove", "pointerdown", "wheel", "keydown"]) addEventListener(type, wake, { capture: true, passive: true });
   function ring(chunks, flags = 0) {
     if (!shared || (ringRest && performance.now() < ringRest)) return false;
+    wake();
     const { positions, bytes, view, capacity } = shared;
     let length = 0;
     for (const part of chunks) length += part.length;
@@ -1102,6 +1114,7 @@ onmessage = async (event) => {
     } while (offset < length);
     ringRested = 0;
     hook.ringed++;
+    wake();
     return true;
   }
 

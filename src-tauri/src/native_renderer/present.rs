@@ -2134,6 +2134,13 @@ impl Screen {
         CACHED.store(self.context.resource_cache_usage().resource_bytes, Ordering::Relaxed);
     }
 
+    /// How long it waits to be poked, `till` something's due if it is:
+    /// longer once what frames took is let go of (see `clean`)
+    fn longest(&self, till: Option<Duration>) -> Duration {
+        let most = if self.drew.elapsed() > CLEAN_FOR { super::rest::LULL } else { Duration::from_millis(100) };
+        till.unwrap_or(most).clamp(Duration::from_millis(1), most)
+    }
+
     pub fn run(mut self, hub: Arc<Hub>) {
         drawing(false);
         // The snapshot frames are composed of: the latest the GPU has drawn
@@ -2167,6 +2174,7 @@ impl Screen {
             if self.lost {
                 log::warn!("native renderer: the GPU was removed or reset");
                 hub.lost.store(true, Ordering::Relaxed);
+                super::run::gpu_lost();
                 break;
             }
             self.clean();
@@ -2209,7 +2217,7 @@ impl Screen {
                 Err(wait) => {
                     // The render thread pokes once there's more, and the GPU
                     // has drawn it
-                    seen = hub.wait(seen, wait.unwrap_or(Duration::from_millis(100)).clamp(Duration::from_millis(1), Duration::from_millis(100)));
+                    seen = hub.wait(seen, self.longest(wait));
                     continue;
                 }
             };
@@ -2263,7 +2271,7 @@ impl Screen {
                 // Another tab's, not shown over this one
                 if snapshot.tab.is_some() && snapshot.tab.as_deref() != showing.as_deref() && snapshot.tab != whole_tab {
                     let _ = self.place(None);
-                    seen = hub.wait(seen, Duration::from_millis(100));
+                    seen = hub.wait(seen, self.longest(None));
                     continue;
                 }
                 let at = placed(&hub, &view);
@@ -2297,8 +2305,7 @@ impl Screen {
                 // not waiting for anything
                 self.owed = None;
                 drop(snapshot);
-                let timeout = wait.into_iter().chain(wake).min().unwrap_or(Duration::from_millis(100));
-                seen = hub.wait(seen, timeout.clamp(Duration::from_millis(1), Duration::from_millis(100)));
+                seen = hub.wait(seen, self.longest(wait.into_iter().chain(wake).min()));
                 continue;
             }
             // Each frame is of one snapshot, all of one moment of the page,
@@ -2415,8 +2422,7 @@ impl Screen {
                 self.owed = None;
                 drop((snapshot, source, before));
                 let hold = standing.then(|| HOLD_MOST.saturating_sub(held.map_or(Duration::ZERO, |at| at.elapsed())));
-                let timeout = wait.into_iter().chain(wake).chain(hold).min().unwrap_or(Duration::from_millis(100));
-                seen = hub.wait(seen, timeout.clamp(Duration::from_millis(1), Duration::from_millis(100)));
+                seen = hub.wait(seen, self.longest(wait.into_iter().chain(wake).chain(hold).min()));
                 continue;
             }
             if !(hole.is_some() && undrawn) && !standing {
@@ -2435,8 +2441,7 @@ impl Screen {
                     shown = Some(then);
                     complete_view = Some(view.clone());
                     complete = Some(kept_of(&source, &pieces));
-                    let timeout = wait.into_iter().chain(wake).min().unwrap_or(Duration::from_millis(100));
-                    seen = hub.wait(seen, timeout.clamp(Duration::from_millis(1), Duration::from_millis(100)));
+                    seen = hub.wait(seen, self.longest(wait.into_iter().chain(wake).min()));
                     continue;
                 }
             }

@@ -255,6 +255,8 @@ pub struct Requests {
     added: std::sync::Condvar,
     /// The view, in units, as of the last frame
     view: std::sync::Mutex<Option<Rect>>,
+    /// None are waited for any more
+    stopped: std::sync::atomic::AtomicBool,
     /// What copies what's had to the GPU
     pub uploads: Arc<super::uploads::Uploads>,
 }
@@ -279,6 +281,14 @@ impl Requests {
         *self.view.lock().unwrap() = Some(view);
     }
 
+    /// Has what waits to take one stop waiting, for good
+    pub fn stop(&self) {
+        // Locked so it's not missed between a look and a wait for it
+        let _queue = self.queue.lock().unwrap();
+        self.stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.added.notify_all();
+    }
+
     /// The one nearest the middle of the view of those not being fetched
     /// already, waiting up to `timeout` for one. `fetched` once it's been
     pub fn take(&self, timeout: Duration) -> Option<Request> {
@@ -288,7 +298,7 @@ impl Requests {
             let fetching = self.fetching.lock().unwrap();
             (0..queue.len()).filter(|&i| !fetching.contains(&queue[i].key)).collect::<Vec<usize>>()
         };
-        if free(&queue).is_empty() {
+        if free(&queue).is_empty() && !self.stopped.load(std::sync::atomic::Ordering::Relaxed) {
             queue = self.added.wait_timeout(queue, timeout).unwrap().0;
         }
         // In steps of a tenth of the view, so of those about as near, the
@@ -1985,6 +1995,8 @@ pub struct Painter {
     /// When a frame was last drawn, and whether memory was given back since
     drawn: Instant,
     released: bool,
+    /// It rests, see `resting`
+    rested: bool,
     /// Whether images were fitted again once what moving needed was past
     refitted: bool,
     /// Whether images were made as small as the view needs since it last
@@ -2289,6 +2301,7 @@ impl Painter {
             between: Vec::new(),
             drawn: Instant::now(),
             released: true,
+            rested: false,
             refitted: true,
             fitted_still: true,
             came: Instant::now(),
@@ -2471,7 +2484,13 @@ impl Painter {
             }
             let waiting = Instant::now();
             let mut held = if self.effects_due.is_empty() { std::mem::take(&mut self.held) } else { Default::default() };
-            let wait = if self.dirty || !self.images_later.is_empty() || !held.is_empty() { Duration::ZERO } else { next.unwrap_or(Duration::from_millis(100)).min(Duration::from_millis(100)) };
+            let resting = self.resting(next);
+            let most = if resting { super::rest::LULL } else { Duration::from_millis(100) };
+            let wait = if self.dirty || !self.images_later.is_empty() || !held.is_empty() { Duration::ZERO } else { next.unwrap_or(most).min(most) };
+            if self.rested != resting {
+                self.rested = resting;
+                super::rest::TICKS.lock().unwrap().draws(!resting);
+            }
             let later = !self.effects_later.is_empty() && self.inputs.load(std::sync::atomic::Ordering::Relaxed) <= EFFECT_INPUTS / 2;
             let wait = if later { wait.min(Duration::from_millis(1)) } else { wait };
             let first = if wait.is_zero() {
@@ -2643,6 +2662,12 @@ impl Painter {
             #[cfg(test)]
             self.rested(next);
         }
+    }
+
+    /// Nothing's left to draw or let go of soon, so it's only woken by what
+    /// comes, and looks at what's let go of over time once a second
+    fn resting(&self, next: Option<Duration>) -> bool {
+        next.is_none() && !self.dirty && self.released && self.halve_later.is_empty() && self.effects_later.is_empty() && self.graves.is_empty() && self.moved.elapsed() > IDLE
     }
 
     /// Dev tools: what it holds, for the trace, once a second
@@ -6907,6 +6932,7 @@ impl Painter {
                 // be taken in again though it's the same as the last
                 self.whole_sum = None;
                 self.hub.tree_failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                super::run::frame_failed();
                 return;
             }
         };

@@ -527,6 +527,7 @@ fn place(id: u32, webview: &Webview, half: Option<Rect>) {
         },
     };
     let _ = webview.set_bounds(bounds);
+    crate::native_renderer::tabs_placed();
 }
 
 /// Forgets where tab webviews were placed, once they've all been fit to
