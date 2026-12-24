@@ -266,7 +266,7 @@ impl Painter {
         let busy = busy.iter().any(|(_, is)| *is);
         GONE.store(self.vello.is_none(), Ordering::SeqCst);
         // All of the view drawn and up to date
-        let whole = self.view.as_ref().is_some_and(|view| view.canvas() == self.gpu.size && !cover(&self.layers(false), self.content(), view, self.gpu.size).1);
+        let whole = self.view.as_ref().is_some_and(|view| view.canvas() == self.gpu.size && !cover(&self.layers(false), self.content, view, self.gpu.size).1);
         let mut rests = std::mem::take(&mut self.rests);
         rests.retain_mut(|rest| {
             let done = match rest.till {

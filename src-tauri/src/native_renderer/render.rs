@@ -40,6 +40,7 @@ use windows::Win32::Graphics::Dxgi::{
 
 use super::draw::{blends_through, blurs_behind, Counts, Encoder, Img, Kit, EFFECT, RENDER, RENDER_LIMIT};
 use super::effects::{Job, Kept, Run};
+use super::images::Images;
 use super::present::{checker_paint, cover, grid_paint, view_at, Device, Fence, Hub, Layer, LayerKind, Patterns, Snapshot, Tex, CHECKER, GRID_COLOR, GRID_LINES};
 use super::rt::{IdMap, IdSet};
 use super::scene::{Kind, Prepared, Scene};
@@ -1820,9 +1821,11 @@ pub struct Painter {
     /// How far into its pixel the view is, as Figma draws from there
     phase: (f32, f32),
     units: Vec<Unit>,
+    /// Where there's anything drawn, in units, all `units` cover
+    content: Option<Rect>,
     /// By unit, zoom level and whether edges are anti-aliased
     pictures: IdMap<(usize, bool, i32, bool), Recorded>,
-    images: HashMap<String, Img>,
+    images: Images,
     /// Widths images were asked for at
     asked: HashMap<String, f64>,
     /// When each image was last needed near the view
@@ -2223,6 +2226,11 @@ pub struct Painter {
 /// when an image it drew last came sharper
 type Mark = ((usize, bool), [u32; 4], u64, u64);
 
+/// Where there's anything drawn, in units
+fn content(units: &[Unit]) -> Option<Rect> {
+    units.iter().map(|unit| unit.bounds).reduce(|all, bounds| Rect::join2(all, bounds))
+}
+
 impl Painter {
     pub fn new(mut gpu: Gpu, requests: Arc<Requests>, effects: Sender<Job>, kept: Kept, hub: Arc<Hub>) -> Self {
         let opened = gpu.vello.take();
@@ -2276,8 +2284,9 @@ impl Painter {
             seeds_asked: HashMap::new(),
             phase: (0.0, 0.0),
             units: Vec::new(),
+            content: None,
             pictures: Default::default(),
-            images: HashMap::new(),
+            images: Images::default(),
             asked: HashMap::new(),
             wanted: HashMap::new(),
             needed: HashMap::new(),
@@ -2456,7 +2465,7 @@ impl Painter {
     /// unused longest goes as soon as the GPU's done with it. Not where
     /// Skia draws the view, which uses its layers and masks again
     fn let_go_of_unused(&mut self) {
-        let held = self.images_held();
+        let held = self.images.bytes();
         let Some(vello) = self.vello.as_mut() else { return };
         // Vello's pictures of images let go of keep them too
         if held > self.images_were || held < self.images_were && vello.keep_pictures(&self.images, self.images_were - held) {
@@ -2502,7 +2511,7 @@ impl Painter {
             #[cfg(test)]
             if !visual::bare() {
                 let gone = self.vello.as_ref().map_or(0, |vello| vello.pictures_gone(&self.images));
-                let holds = [self.images_held(), self.gpu.context.resource_cache_usage().resource_bytes, self.gpu.context.resource_cache_purgeable_bytes(), gone];
+                let holds = [self.images.bytes(), self.gpu.context.resource_cache_usage().resource_bytes, self.gpu.context.resource_cache_purgeable_bytes(), gone];
                 for (held, now) in HOLDS.iter().zip(holds) {
                     held.store(now, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -2698,7 +2707,7 @@ impl Painter {
             self.units.len(),
             self.tree.as_ref().map_or(0, |tree| tree.forest.nodes.len()),
             self.images.len(),
-            mb(self.images_held()),
+            mb(self.images.bytes()),
             super::run::ENCODED_HELD.0.load(std::sync::atomic::Ordering::Relaxed),
             mb(super::run::ENCODED_HELD.1.load(std::sync::atomic::Ordering::Relaxed)),
             self.tiles.len(),
@@ -2783,7 +2792,7 @@ impl Painter {
         let Some(view) = self.view.as_ref() else { return Default::default() };
         let mut keys = Vec::with_capacity(self.tiles.len());
         let layers = self.layers_of(true, |key| keys.push(*key));
-        let (pieces, _) = cover(&layers, self.content(), view, self.gpu.size);
+        let (pieces, _) = cover(&layers, self.content, view, self.gpu.size);
         // Any past the tiles are whole views
         pieces.iter().filter_map(|piece| keys.get(piece.layer).copied()).collect()
     }
@@ -2822,7 +2831,7 @@ impl Painter {
     /// furthest level first, as it covers the most and has the fewest, and
     /// each level's area and zoom
     fn pyramid(&self, center: (f32, f32), width: i32, height: i32, cp: f32) -> (Vec<TileKey>, Vec<(Rect, f32)>) {
-        let Some(content) = self.content() else { return (Vec::new(), Vec::new()) };
+        let Some(content) = self.content else { return (Vec::new(), Vec::new()) };
         let mut levels = Vec::new();
         // The furthest is all there is, wherever the view is and however
         // far in it's zoomed, so no zoom out ever finds nothing drawn
@@ -2859,13 +2868,6 @@ impl Painter {
             kept.push((area, pk));
         }
         (keys, kept)
-    }
-
-    /// Where there's anything drawn, in units
-    fn content(&self) -> Option<Rect> {
-        let mut units = self.units.iter().map(|unit| unit.bounds);
-        let first = units.next()?;
-        Some(units.fold(first, |all, bounds| Rect::join2(all, bounds)))
     }
 
     /// Draws what the view needs next: the whole view while the zoom changes or when most of it is missing,
@@ -3126,7 +3128,7 @@ impl Painter {
         }
         // Frames are composed only of what's up to date, all of the view,
         // so where that isn't drawn yet the whole view's drawn first
-        if cover(&self.layers(false), self.content(), &view, self.gpu.size).1 && !self.whole_at(&view) {
+        if cover(&self.layers(false), self.content, &view, self.gpu.size).1 && !self.whole_at(&view) {
             if self.whole_busy() {
                 return Some(Duration::from_millis(1));
             }
@@ -3640,7 +3642,7 @@ impl Painter {
         // places left took, the nearest first, as many as `VELLO_TILES` has
         if !zooming {
             let mut found = Vec::new();
-            let content = self.content();
+            let content = self.content;
             let mut inner = area;
             let mut next = level_below(px);
             // Those with nothing in them take none
@@ -6257,7 +6259,7 @@ impl Painter {
             // No change since that's waiting
             self.seq
         } else {
-            let covers = |layers: &[Layer]| self.view.as_ref().is_none_or(|view| !super::present::cover(layers, self.content(), view, self.gpu.size).1);
+            let covers = |layers: &[Layer]| self.view.as_ref().is_none_or(|view| !super::present::cover(layers, self.content, view, self.gpu.size).1);
             let mut fresh = self.layers(false);
             if self.last_whole.is_some() {
                 fresh.pop();
@@ -6289,7 +6291,7 @@ impl Painter {
             value,
             serial: self.serial,
             layers,
-            content: self.content(),
+            content: self.content,
             whole_at,
             background,
             transparent,
@@ -6604,7 +6606,7 @@ impl Painter {
                 self.sleep();
                 let gone = self.vello.as_ref().map_or(0, |vello| vello.pictures_gone(&self.images));
                 SPARES_IN_TEST.store(self.spare.len() + self.maker.as_ref().map_or(0, |maker| maker.ready.lock().unwrap().len()), std::sync::atomic::Ordering::Relaxed);
-                let _ = reply.send(self.images_held() + gone);
+                let _ = reply.send(self.images.bytes() + gone);
             }
             Msg::Quit => return false,
         }
@@ -7015,12 +7017,16 @@ impl Painter {
                     if let Some(images) = images {
                         self.effect_images.insert(now.clone(), images);
                     }
-                    self.images.entry(now).or_insert(img);
+                    if !self.images.contains_key(&now) {
+                        self.images.insert(now, img);
+                    }
                 }
                 // Unless something drawn since stands in, as a node can go a
                 // frame after the one it was sent again as came
                 (None, Some(node)) => {
-                    self.images.entry(node).or_insert(img);
+                    if !self.images.contains_key(&node) {
+                        self.images.insert(node, img);
+                    }
                 }
                 (None, None) => {}
             }
@@ -7211,20 +7217,13 @@ impl Painter {
         budget_of_images() + self.images_back
     }
 
-    /// Bytes the images kept take, each texture once, as what custom effects
-    /// drew is kept under up to three keys
-    fn images_held(&self) -> usize {
-        let mut seen = std::collections::HashSet::new();
-        self.images.iter().filter(|(key, img)| !key.starts_with(EFFECT) || seen.insert(img.image.unique_id())).map(|(_, img)| img.bytes()).sum()
-    }
-
     /// Whether images past the budget are to be let go of while the view moves
     fn fit_due(&self) -> bool {
         let since = self.fitted.elapsed();
         if since < FIT_AGAIN {
             return false;
         }
-        let (held, budget) = (self.images_held(), self.images_budget());
+        let (held, budget) = (self.images.bytes(), self.images_budget());
         held > budget && (since > FIT_SOON || held > budget.max(seen_most()) && held > self.fitted_to + FIT_GREW)
     }
 
@@ -7312,7 +7311,7 @@ impl Painter {
     /// nowhere near the view go
     fn fit_images(&mut self, soon: bool) {
         self.fit_images_to(self.images_budget(), soon);
-        self.fitted_to = self.images_held();
+        self.fitted_to = self.images.bytes();
     }
 
     /// `fit_images` within `budget`, which with none is what the view and
@@ -7436,7 +7435,7 @@ impl Painter {
             *entry = entry.max(*width as f64);
             in_view.insert(key.clone());
         }
-        let mut total = self.images_held();
+        let mut total = self.images.bytes();
         // Past the budget not once they've run, as they take them at their
         // full size however far out the view is, a file's worth of them each
         // time it's opened. They're had again first if they do run again
@@ -7710,7 +7709,7 @@ impl Painter {
         }
         self.make_smaller(halve);
         // What custom effects drew, which is left out above
-        if budget > 0 && self.images_held() > budget && !zooming {
+        if budget > 0 && self.images.bytes() > budget && !zooming {
             self.make_effects_smaller(&need_now);
         }
         if budget == 0 {
@@ -7770,11 +7769,12 @@ impl Painter {
         };
         let total = self.shrink(sheet, key, total);
         if let Some(small) = self.images.get(key).filter(|_| key.starts_with(EFFECT)).cloned() {
-            for (other, img) in self.images.iter_mut().filter(|(other, img)| *other != key && img.image.unique_id() == id) {
-                *img = Img { stale: img.stale, ..small.clone() };
-                self.asked.remove(other.as_str());
+            let others: Vec<String> = self.images.iter().filter(|(other, img)| *other != key && img.image.unique_id() == id).map(|(other, _)| other.clone()).collect();
+            for other in others {
+                self.images.change(&other, |img| *img = Img { stale: img.stale, ..small.clone() });
+                self.asked.remove(&other);
                 self.lessened.insert(other.clone());
-                gone.push(other.clone());
+                gone.push(other);
             }
         }
         total
@@ -7900,9 +7900,7 @@ impl Painter {
             let Some(small) = halved(&mut self.gpu, &mut sheet, img, halvings) else { continue };
             from.push(img.image.clone());
             for key in keys {
-                if let Some(img) = self.images.get_mut(&key) {
-                    img.image = small.image.clone();
-                }
+                self.images.change(&key, |img| img.image = small.image.clone());
                 if self.asked.contains_key(&key) {
                     self.asked.insert(key.clone(), width);
                 }
@@ -7912,7 +7910,7 @@ impl Painter {
         if !from.is_empty() {
             let _ = self.gpu.context.flush_and_submit();
             self.update_memory();
-            trace(|| format!("made {} effects' images smaller, {} MB left", from.len(), self.images_held() >> 20));
+            trace(|| format!("made {} effects' images smaller, {} MB left", from.len(), self.images.bytes() >> 20));
         }
     }
 
@@ -7926,7 +7924,7 @@ impl Painter {
         // Kept till the GPU has read them, as in `make_smaller`
         let mut from: Vec<Image> = Vec::new();
         let mut sheet = None;
-        let was = self.images_held();
+        let was = self.images.bytes();
         let above = (level_up(self.zoom.0) / self.zoom.0.max(1e-6)) as f64;
         // What custom effects drew is kept under more than one key
         let mut shared: HashMap<u32, Vec<String>> = HashMap::new();
@@ -7953,16 +7951,14 @@ impl Painter {
             let Some(small) = halved(&mut self.gpu, &mut sheet, img, halvings) else { continue };
             from.push(img.image.clone());
             for key in if others.is_empty() { std::slice::from_ref(key) } else { others } {
-                if let Some(img) = self.images.get_mut(key) {
-                    img.image = small.image.clone();
-                }
+                self.images.change(key, |img| img.image = small.image.clone());
                 self.asked.remove(key);
                 self.lessened.insert(key.clone());
             }
         }
         if !from.is_empty() {
             let _ = self.gpu.context.flush_and_submit();
-            trace(|| format!("made {} images smaller at rest, {} MB rather than {}", from.len(), self.images_held() >> 20, was >> 20));
+            trace(|| format!("made {} images smaller at rest, {} MB rather than {}", from.len(), self.images.bytes() >> 20, was >> 20));
         }
     }
 
@@ -7985,7 +7981,7 @@ impl Painter {
         let _span = super::span::span("update memory");
         let mut stats = stats().lock().unwrap();
         stats.images = self.images.len();
-        stats.image_bytes = self.images_held();
+        stats.image_bytes = self.images.bytes();
         stats.tiles = self.tiles.len();
         stats.tile_bytes = self.drawn_count() * (TILE * TILE * 4) as usize;
         stats.cache_bytes = self.gpu.context.resource_cache_usage().resource_bytes;
@@ -8569,6 +8565,7 @@ impl Painter {
                 }
             }
             drop(alone_span);
+            self.content = content(&units);
             self.units = units;
             self.take_moved(&olds, &moved);
             if kept_parts.contains(&true) {
@@ -8629,6 +8626,7 @@ impl Painter {
                 }
             };
         }
+        self.content = content(&units);
         self.units = units;
         let mut backdrops = Vec::new();
         fn blurs(scene: &Scene, slot: usize, out: &mut Vec<(Rect, f32)>) {
