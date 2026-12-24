@@ -412,23 +412,37 @@ fn images_shaders_ran_on_soon() {
 fn nothing_drawn_at_rest() {
     let test = "memory::nothing_drawn_at_rest";
     let _budget = Budget::of(256 << 10);
-    let scenes: &[_] = if super::software() { &["photos"] } else { &["photos", "shaders"] };
+    let scenes: &[_] = if super::software() { &["images", "photos"] } else { &["images", "photos", "shaders"] };
     for name in scenes {
         open(&format!("scenes/{name}"), true, |open| {
+            // Many times bigger than they're shown, as photos are
+            let fixture = open.fixture.clone();
+            open.stage.add_images(&fixture.enlarged(4));
             open.stage.forget();
-            let look = super::scenes::first(name);
-            let stage = open.start(look.zoomed(look.scale * 3.0));
+            // Out, in on a place of it, where the rest's let go of, and out
+            let first = super::scenes::first(name);
+            let out = first.zoomed(first.scale * 0.3);
+            let stage = open.start(out);
             stage.still();
-            stage.look(look.zoomed(look.scale * 0.3));
+            for step in (0..90).chain((0..90).rev()) {
+                stage.look(out.zoomed(out.scale * (step as f64 / 14.0).exp2()));
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            stage.look(out);
             let shown = stage.still();
             let drawn = || super::super::DRAWN_IN_TEST[0].load(Ordering::Relaxed) + super::super::TILES_DRAWN[0].load(Ordering::Relaxed);
             let kept = || stats().lock().unwrap().image_bytes >> 10;
             let before = (drawn(), kept());
-            // Past `NEEDED_FOR`, twice as what comes for that counts anew
-            std::thread::sleep(Duration::from_millis(24_000));
-            println!("{test}: {name}: {} drawn at rest, {} KB of images then {} KB", drawn() - before.0, before.1, kept());
-            assert!(drawn() == before.0, "{test}: {name}: {} views and tiles drawn at rest", drawn() - before.0);
+            // Past `NEEDED_FOR`
+            std::thread::sleep(Duration::from_millis(11_500));
+            let after = (drawn(), kept());
+            let least = stage.sleep() >> 10;
+            println!("{test}: {name}: {} drawn at rest, images {} KB, then {} KB, {least} KB rested long", after.0 - before.0, before.1, after.1);
+            assert!(after.0 == before.0, "{test}: {name}: {} views and tiles drawn at rest", after.0 - before.0);
+            assert!(after.1 <= least * 6 / 5, "{test}: {name}: {} KB of images 11 s after moving, where {least} KB are needed", after.1);
             check(test, &stage.still(), "once rested", &shown, &Allow { most: 1, some: 0, line: 0 });
+            stage.add_images(&fixture);
+            stage.forget();
         });
     }
 }

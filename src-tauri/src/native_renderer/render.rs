@@ -6587,12 +6587,12 @@ impl Painter {
             self.images.insert(last, Img { stale: true, ..img.clone() });
         }
         self.images.insert(key.clone(), img);
-        self.came = Instant::now();
-        self.fitted_still = false;
         if smaller {
             self.update_memory();
             return;
         }
+        self.came = Instant::now();
+        self.fitted_still = false;
         {
             let _span = super::span::span("drop tiles");
             self.drop_tiles(&areas);
