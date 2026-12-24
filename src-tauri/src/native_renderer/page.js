@@ -211,6 +211,26 @@
       })),
     };
   };
+  // What has neither layout guides nor layers under it, as Figma's scene
+  // names it
+  const LEAVES = new Set(["TEXT", "VECTOR", "STAR", "LINE", "ELLIPSE", "RECTANGLE", "ROUNDED_RECTANGLE", "REGULAR_POLYGON", "SLICE"]);
+  // What's in `node`, as ids where Figma's scene has them (see `sceneGraph`
+  // in page_hook.js): `children` makes a node of every one of them at once,
+  // which froze the page 260 ms for 1,137
+  const childrenOf = (figma, node) => {
+    try {
+      const ids = window.__ligmaHook?.sceneGraph?.()?.().get(node.id)?.reversedChildrenGuids;
+      if (Array.isArray(ids) && (!ids.length || ids.slice(0, 8).some((id) => figma.getNodeById(id)))) return [...ids].reverse();
+    } catch {}
+    return node.children;
+  };
+  const isLeaf = (id) => {
+    try {
+      return LEAVES.has(window.__ligmaHook.sceneGraph()().get(id).type);
+    } catch {
+      return false;
+    }
+  };
   async function findGuides(page) {
     const mine = ++guides.walk;
     const found = new Set();
@@ -226,16 +246,18 @@
         await slices.next();
       }
       if (mine !== guides.walk) return;
-      const node = queue[at];
+      const from = queue[at];
       queue[at] = null;
       try {
-        if (node !== page && !node.visible) continue;
+        if (typeof from === "string" && isLeaf(from)) continue;
+        const node = typeof from === "string" ? window.figma.getNodeById(from) : from;
+        if (!node || (node !== page && !node.visible)) continue;
         if (gridsOf(node).length) {
           found.add(node.id);
           if (!guides.frames.has(node.id)) readLater();
           guides.frames.set(node.id, { node, as: guidesOf(node, new Map()) });
         }
-        if ("children" in node) queue.push(...node.children);
+        if ("children" in node) for (const child of childrenOf(window.figma, node)) queue.push(child);
       } catch {}
     }
     for (const id of guides.frames.keys()) if (!found.has(id)) guides.frames.delete(id);

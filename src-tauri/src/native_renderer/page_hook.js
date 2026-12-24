@@ -442,6 +442,7 @@
     const view = figma?.viewport?.bounds;
     if (!view || !figma.currentPage) return;
     const least = ASKED_SIZE / figma.viewport.zoom;
+  hook.sceneGraph = sceneGraph;
     const seen = (box) =>
       box && box.width >= least && box.height >= least && box.x < view.x + view.width && box.x + box.width > view.x && box.y < view.y + view.height && box.y + box.height > view.y;
     const started = performance.now();
