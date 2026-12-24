@@ -2165,6 +2165,9 @@ pub struct Painter {
     /// The images each effect's node draws, and how wide, kept while the
     /// effect is, as it runs again on them whenever the node changes
     effect_images: HashMap<String, EffectImages>,
+    /// Whether what custom effects drew came since what's of nodes gone was
+    /// last looked for
+    effects_came: bool,
     /// Images made smaller than what's asked for them again takes, not had
     /// at that since
     lessened: std::collections::HashSet<String>,
@@ -2405,6 +2408,7 @@ impl Painter {
             effect_nodes: HashMap::new(),
             effect_last: HashMap::new(),
             effect_images: HashMap::new(),
+            effects_came: false,
             lessened: Default::default(),
             images_back: 0,
             images_were: 0,
@@ -6671,6 +6675,7 @@ impl Painter {
             }
         }
         self.image_came_at = Instant::now();
+        self.effects_came |= key.starts_with(EFFECT);
         // Had bigger for an effect to run on, not by the view, which needs it
         // no bigger once that's run
         let for_effect = self.effects_waiting.iter().any(|(.., on)| on.contains(&key));
@@ -6975,10 +6980,15 @@ impl Painter {
         // nodes that changed, as they do over and over as a file loads, is
         // kept for what they are now, shown till their effects have run
         // again, rather than the node without them meanwhile
+        // Nothing to look for where no node came or went, nor what one drew,
+        // as in a frame that only moves the view, of which there are
+        // hundreds a second
+        let sweep = !same || std::mem::take(&mut self.effects_came);
         let gone = |key: &str| tree_effect_of(key).is_some_and(|(id, content, _)| tree.node(id).is_none() || tree.content(id) != content);
-        let changed: Vec<(String, Option<String>)> = self
-            .images
-            .keys()
+        let changed: Vec<(String, Option<String>)> = sweep
+            .then(|| self.images.keys())
+            .into_iter()
+            .flatten()
             .filter_map(|key| {
                 let (id, content, fill) = tree_effect_of(key)?;
                 if tree.node(id).is_none() {
@@ -7031,7 +7041,7 @@ impl Painter {
                 (None, None) => {}
             }
         }
-        {
+        if sweep {
             let mut kept = self.kept.lock().unwrap();
             kept.retain(|key| !gone(key));
             let asked: Vec<String> = self.asked.keys().filter(|key| gone(key)).cloned().collect();
@@ -7039,11 +7049,11 @@ impl Painter {
                 self.asked.remove(&key);
                 kept.stale.insert(key);
             }
+            self.effect_images.retain(|key, _| !gone(key));
         }
-        self.effect_images.retain(|key, _| !gone(key));
         // Those of runs whose node has gone are kept a while for what they
         // draw, if they come
-        if self.effect_last.len() > 512 {
+        if sweep && self.effect_last.len() > 512 {
             self.effect_last.retain(|key, _| !gone(key));
         }
         // What the page's color shows in is drawn again as that changes
