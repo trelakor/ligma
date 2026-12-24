@@ -2488,11 +2488,11 @@ impl Painter {
     }
 
     pub fn run(mut self, messages: Receiver<Msg>) {
-        super::present::drawing();
+        super::present::drawing(true);
         self.serve(messages);
         let _ = self.gpu.context.flush_submit_and_sync_cpu();
         drop(self);
-        super::present::done();
+        super::present::done(true);
     }
 
     fn serve(&mut self, messages: Receiver<Msg>) {

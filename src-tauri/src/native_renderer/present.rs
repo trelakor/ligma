@@ -89,21 +89,31 @@ unsafe impl Send for Graves {}
 
 static GRAVES: std::sync::Mutex<Graves> = std::sync::Mutex::new(Graves(Vec::new()));
 
-/// Textures let go of since last asked, see `Tex`
+/// Textures let go of since last asked, see `Tex`. None while the renderer's
+/// started again before the last has stopped, as the queue of whichever asks
+/// tells nothing of what the other's still to do with them: the last leaves
+/// its own once its queue's done
 pub fn buried() -> Vec<ID3D12Resource> {
+    if RENDERING.load(std::sync::atomic::Ordering::SeqCst) > 1 {
+        return Vec::new();
+    }
     std::mem::take(&mut GRAVES.lock().unwrap().0)
 }
 
-/// The render and present threads running
+/// The render and present threads running, and the render threads alone
 static DRAWING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static RENDERING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-pub fn drawing() {
+/// One of them starting, the render thread if it `renders`
+pub fn drawing(renders: bool) {
+    RENDERING.fetch_add(renders as usize, std::sync::atomic::Ordering::SeqCst);
     DRAWING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// One of them ending, its GPU done with all it asked: the last frees the
 /// textures let go of, as no thread's left to
-pub fn done() {
+pub fn done(renders: bool) {
+    RENDERING.fetch_sub(renders as usize, std::sync::atomic::Ordering::SeqCst);
     if DRAWING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
         drop(buried());
     }
@@ -2125,7 +2135,7 @@ impl Screen {
     }
 
     pub fn run(mut self, hub: Arc<Hub>) {
-        drawing();
+        drawing(false);
         // The snapshot frames are composed of: the latest the GPU has drawn
         let mut current: Option<Arc<Snapshot>> = None;
         // Snapshots handed over since, oldest first, till the GPU's drawn
@@ -2457,7 +2467,7 @@ impl Screen {
         drop((current, current_clean, complete, handed, left));
         self.wait_done();
         drop(self);
-        done();
+        done(false);
     }
 
     /// Moves the layer to `at` in the window, or hides it. True where it's
