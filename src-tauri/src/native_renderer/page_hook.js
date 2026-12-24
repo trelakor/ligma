@@ -25,13 +25,15 @@
   // Date.now() keeps to it only to the ms, rounded down, so the drift is the
   // most Date.now() has been ahead, set again once that's over a ms off
   let drift = null;
+  const origin = performance.timeOrigin;
   const systemNow = () => {
-    const precise = performance.timeOrigin + performance.now();
+    const precise = origin + performance.now();
     const ahead = Date.now() - precise;
     if (drift == null || ahead > drift || ahead < drift - 1) drift = ahead;
     return precise + drift;
   };
 
+  let edits = 0;
   const hook = (window.__ligmaHook = {
     // Ligma draws frames, Figma's worker gets none
     replacing: false,
@@ -73,13 +75,13 @@
         } catch {}
       }),
     // Changes when the scene might have, for what's worked out from it to
-    // be worked out again
-    playback: 0,
+    // be worked out again, and each second regardless
+    get playback() {
+      return edits + Math.floor(performance.now() / 1000);
+    },
     // Figma's noise octaves, once worked out (see below)
     octaves: null,
   });
-  // And now and then regardless
-  setInterval(() => hook.playback++, 1000);
 
   // Figma's noise hashes each octave's seed with `sin` of numbers so large
   // that the result is down to how this GPU rounds, so they're worked out
@@ -223,7 +225,12 @@
   // The scene, which Figma sends as one buffer or, since November 2026, as
   // slices of one, 8 MB each for a whole scene
   const forestParts = (forest) => (forest instanceof Uint8Array ? [forest] : Array.isArray(forest) && forest.every((part) => part instanceof Uint8Array) ? forest : null);
-  const forestLength = (forest) => forestParts(forest).reduce((sum, part) => sum + part.length, 0);
+  const forestLength = (forest) => {
+    if (!Array.isArray(forest)) return forest.length;
+    let length = 0;
+    for (const part of forest) length += part.length;
+    return length;
+  };
 
   const looksLikeFrame = (frame) =>
     frame && forestParts(frame.renderTreeForest) && frame.renderLayers?.staticLayer && typeof frame.updateMode === "number";
@@ -415,10 +422,9 @@
   let settling = 0;
   // The walk going on: one starting ends the one before
   let walk = 0;
-  function loading(f) {
-    const now = performance.now();
-    if (f.updateMode === 0) opened = now;
-    if (now - opened > OPENING || forestLength(f.renderTreeForest) < 16384) return;
+  function loading(f, length) {
+    if (f.updateMode === 0) opened = performance.now();
+    if (length < 16384 || performance.now() - opened > OPENING) return;
     clearTimeout(settling);
     settling = setTimeout(askBounds, SETTLED);
     sceneGraph();
@@ -436,13 +442,13 @@
     graphLook?.soon();
     return graph;
   };
+  hook.sceneGraph = sceneGraph;
   async function askBounds() {
     const mine = ++walk;
     const figma = window.figma;
     const view = figma?.viewport?.bounds;
     if (!view || !figma.currentPage) return;
     const least = ASKED_SIZE / figma.viewport.zoom;
-  hook.sceneGraph = sceneGraph;
     const seen = (box) =>
       box && box.width >= least && box.height >= least && box.x < view.x + view.width && box.x + box.width > view.x && box.y < view.y + view.height && box.y + box.height > view.y;
     const started = performance.now();
@@ -494,7 +500,7 @@
 
   // Whether a frame changes the scene, rather than only the view or what's
   // over it (see `Frame::edits` in tree.rs)
-  const changes = (f) => f.updateMode === 0 || forestLength(f.renderTreeForest) > 16 || !!f.releasedNodeIds?.length;
+  const changes = (f, length) => f.updateMode === 0 || length > 16 || !!f.releasedNodeIds?.length;
 
   // True when Ligma takes the frame in place of Figma's worker
   function frame(params) {
@@ -505,11 +511,13 @@
     }
     hook.frames++;
     if (hook.frames === 1) handBackUnasked();
-    if (!hook.toWorker) loading(f);
-    if (!hook.panels?.dragging && changes(f)) hook.playback++;
+    const length = forestLength(f.renderTreeForest);
+    const edited = changes(f, length);
+    if (!hook.toWorker) loading(f, length);
+    if (!hook.panels?.dragging && edited) edits++;
     if (hook.pushTo) {
       try {
-        send(f);
+        send(f, edited);
       } catch (error) {
         hook.error = String(error);
       }
@@ -628,20 +636,33 @@ onmessage = async (event) => {
     return [left, top, Math.max(0, Math.min(x + width, innerWidth) - left), Math.max(0, Math.min(y + height, innerHeight) - top)];
   };
   const encoder = new TextEncoder();
+  // Where each frame's length and JSON are written, used again for the next
+  let headers = new Uint8Array(4096);
+  const headed = (json) => {
+    const most = 4 + json.length * 3;
+    if (headers.length < most) headers = new Uint8Array(most);
+    const { written } = encoder.encodeInto(json, headers.subarray(4));
+    new DataView(headers.buffer).setUint32(0, written, true);
+    return headers.subarray(0, 4 + written);
+  };
   // What the page went through since the frame before, for Ligma's trace:
   // the pointer moves it got, by when the browser had them and when the page
   // ran them, and its long tasks, so time a frame took to come can be put
   // down to input coming late or the page being busy
+  // Ligma times frames by `moves` and `last` alone. The rest is worked out
+  // only while it traces, as counting the page's elements each second and
+  // naming the scripts of its long frames take the page's own time
   const pageLog = { moves: 0, first: 0, last: 0, ran: 0, long: [] };
+  let tracing = false;
   const moved = (event) => {
-    const now = performance.now();
     if (!pageLog.moves) pageLog.first = event.timeStamp;
     pageLog.moves++;
     pageLog.last = event.timeStamp;
-    pageLog.ran = Math.max(pageLog.ran, now - event.timeStamp);
+    if (tracing) pageLog.ran = Math.max(pageLog.ran, performance.now() - event.timeStamp);
   };
   for (const type of ["pointermove", "wheel"]) addEventListener(type, moved, { capture: true, passive: true });
-  try {
+  const trace = () => {
+    tracing = true;
     new PerformanceObserver((list) => {
       for (const entry of list.getEntries()) {
         if (entry.duration < 30 || pageLog.long.length > 8) continue;
@@ -651,7 +672,7 @@ onmessage = async (event) => {
         pageLog.long.push({ at: Math.round(entry.startTime), ms: Math.round(entry.duration), block: Math.round(entry.blockingDuration), layout: Math.round(entry.styleAndLayoutStart ? entry.startTime + entry.duration - entry.styleAndLayoutStart : 0), scripts });
       }
     }).observe({ type: "long-animation-frame" });
-  } catch {}
+  };
   // The page's memory, about once a second, and once what the browser says
   // the machine is
   let memoryAt = -Infinity;
@@ -674,8 +695,10 @@ onmessage = async (event) => {
   function pageSince() {
     const now = performance.now();
     const tenths = (ms) => Math.round(ms * 10) / 10;
-    const log = { frame: tenths(now - (document.timeline?.currentTime ?? now)), moves: pageLog.moves, first: tenths(now - pageLog.first), last: tenths(now - pageLog.last), ran: Math.round(pageLog.ran), long: pageLog.long, memory: pageMemory() };
+    const log = { frame: tenths(now - (document.timeline?.currentTime ?? now)), moves: pageLog.moves, last: tenths(now - pageLog.last) };
+    if (tracing) Object.assign(log, { first: tenths(now - pageLog.first), ran: Math.round(pageLog.ran), long: pageLog.long, memory: pageMemory() });
     pageLog.moves = 0;
+    if (!tracing) return log;
     pageLog.ran = 0;
     pageLog.long = [];
     return log;
@@ -690,7 +713,7 @@ onmessage = async (event) => {
     const STILL = 150;
     const EVERY = 200;
     const AT_LAST = 30000;
-    let at = "";
+    let at = [];
     let moved = -Infinity;
     let last = -Infinity;
     let timer = 0;
@@ -713,13 +736,12 @@ onmessage = async (event) => {
         if (!timer) tell();
       });
     return ({ canvasToPixels: { scale = 1, offset } = {} }) => {
-      const now = `${scale} ${offset?.x} ${offset?.y}`;
-      if (now === at) return;
-      at = now;
+      if (Object.is(scale, at[0]) && Object.is(offset?.x, at[1]) && Object.is(offset?.y, at[2])) return;
+      at = [scale, offset?.x, offset?.y];
       moved = performance.now();
     };
   })();
-  function send(f) {
+  function send(f, edited) {
     watchView(f);
     const whole = rect ?? measure() ?? [0, 0, innerWidth, innerHeight];
     const [cx, cy, cw, ch] = inWindow(whole);
@@ -730,7 +752,7 @@ onmessage = async (event) => {
     let guides;
     try {
       const { scale = 1, offset } = f.canvasToPixels ?? {};
-      guides = window.__ligmaNative?.guides?.([-(offset?.x ?? 0) / scale, -(offset?.y ?? 0) / scale, (whole[2] * dpr) / scale, (whole[3] * dpr) / scale], changes(f), f.updateMode === 0);
+      guides = window.__ligmaNative?.guides?.([-(offset?.x ?? 0) / scale, -(offset?.y ?? 0) / scale, (whole[2] * dpr) / scale, (whole[3] * dpr) / scale], edited, f.updateMode === 0);
     } catch {}
     // While a frame's dragged or an auto layout's items slide, Figma draws
     // the scene in parts, so they move without it being sent again, and the
@@ -745,7 +767,7 @@ onmessage = async (event) => {
           masks: Array.from(layer.maskAlphaRootIds ?? []),
         }))
       : undefined;
-    const header = encoder.encode(
+    const header = headed(
       JSON.stringify({
         session,
         seq: ++seq,
@@ -774,11 +796,9 @@ onmessage = async (event) => {
         page: pageSince(),
       }),
     );
-    const lead = new Uint8Array(4);
-    new DataView(lead.buffer).setUint32(0, header.length, true);
     // Written from where Figma left them, not copied into one buffer first,
     // which for a whole scene held the page up for tens of milliseconds
-    const chunks = [lead, header, ...forestParts(f.renderTreeForest), ui];
+    const chunks = [header, ...forestParts(f.renderTreeForest), ui];
     hook.sent++;
     if (ring(chunks)) {
       sentFrame(seq, viewOf(f, whole, dpr));
@@ -922,17 +942,27 @@ onmessage = async (event) => {
   // `at` is when the page's frame that moved the HTML ended, for Ligma to
   // show the frame as Chrome shows the HTML, or 0 where the HTML hasn't moved
   // `taken` once Chrome has taken that frame of the page's to draw
-  const drawn = (at, taken = 0) => ring([new Uint8Array(new Float64Array([shown, at, taken]).buffer)], RING_DRAWN);
+  const mark = new Float64Array(3);
+  const marked = [new Uint8Array(mark.buffer)];
+  const drawn = (at, taken = 0) => {
+    mark[0] = shown;
+    mark[1] = at;
+    mark[2] = taken;
+    ring(marked, RING_DRAWN);
+  };
   // The page's frame ends with its layout, painting and handing over to
   // Chrome's compositor, which take from nothing to milliseconds after its
   // callbacks. A task can't run before that, and one this urgent runs next
   const postTask = window.scheduler?.postTask?.bind(window.scheduler);
+  const URGENT = { priority: "user-blocking" };
+  const nowTaken = () => drawn(systemNow(), 1);
+  const ignore = () => {};
   let takes = -1;
   function htmlMoved(time) {
     drawn(systemNow());
     if (takes === time || !postTask) return;
     takes = time;
-    postTask(() => drawn(systemNow(), 1), { priority: "user-blocking" }).catch(() => {});
+    postTask(nowTaken, URGENT).catch(ignore);
   }
   // A frame callback of the page's has ended
   function ended(time) {
@@ -1011,9 +1041,10 @@ onmessage = async (event) => {
     ringRested = 0;
   });
   function ring(chunks, flags = 0) {
-    if (!shared || performance.now() < ringRest) return false;
+    if (!shared || (ringRest && performance.now() < ringRest)) return false;
     const { positions, bytes, view, capacity } = shared;
-    const length = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+    let length = 0;
+    for (const part of chunks) length += part.length;
     // Where the next byte to write is: in which chunk, and how far into it
     let chunk = 0;
     let within = 0;
@@ -1170,7 +1201,7 @@ onmessage = async (event) => {
       down = null;
       if (!panels.dragging) return;
       panels.dragging = false;
-      hook.playback++;
+      edits++;
       input = performance.now();
       // After Figma has seen the drag end
       if (!waiting) waiting = setTimeout(catchUp, QUIET);
@@ -1427,7 +1458,8 @@ onmessage = async (event) => {
     };
     const sizes = new ResizeObserver(place);
     // The panel's scroller, found again should the panel be made anew
-    setInterval(() => {
+    const find = () => {
+      if (document.hidden) return;
       if (scroller?.isConnected && scroller.querySelector('[class*="objects_panel--rowContainer"]')) return;
       const rows = document.querySelector('[class*="objects_panel--rowContainer"]');
       let found = rows?.parentElement;
@@ -1438,7 +1470,9 @@ onmessage = async (event) => {
       sizes.observe(scroller);
       sizes.observe(rows);
       place();
-    }, 1000);
+    };
+    setInterval(find, 1000);
+    document.addEventListener("visibilitychange", find);
     // And again once the rows the scroll brings into view are made
     let again = 0;
     addEventListener(
@@ -1863,8 +1897,8 @@ onmessage = async (event) => {
     const LEAST = 4;
     // Used again each time, all but for the largest stencils, as so much made
     // for each band has the browser stop to collect it
-    const scratches = [new Uint32Array(PARK_BAND / 2), new Uint32Array(PARK_BAND / 2)];
-    const scratch = (which, length) => (length > scratches[which].length ? new Uint32Array(length) : scratches[which].subarray(0, length));
+    const scratches = [];
+    const scratch = (which, length) => (length > PARK_BAND / 2 ? new Uint32Array(length) : (scratches[which] ??= new Uint32Array(PARK_BAND / 2)).subarray(0, length));
     const squeezed = (words, across, to) => {
       const { length } = words;
       let size = 0;
@@ -2272,6 +2306,10 @@ onmessage = async (event) => {
       return copy;
     };
 
+    // Figma's told of an image once the view's still. Made out here, as from
+    // where it's decoded this would hold its file till then, 100 MB of them
+    // in a pan as a file opens
+    const onceStill = (result) => hook.still().then(() => result);
     // How Figma decodes images on the main thread, as its wasm gets it
     hook.imageIo = (value) => {
       if (!value || typeof value.decodeImage !== "function" || value.__ligmaDecode) return value;
@@ -2305,10 +2343,6 @@ onmessage = async (event) => {
             return decode.apply(this, arguments);
           });
         try {
-    // Figma's told of an image once the view's still. Made out here, as from
-    // where it's decoded this would hold its file till then, 100 MB of them
-    // in a pan as a file opens
-    const onceStill = (result) => hook.still().then(() => result);
           if (!(bytes instanceof Uint8Array || bytes instanceof ArrayBuffer)) return decoded;
           let hash;
           if (marked) {
@@ -2890,14 +2924,18 @@ onmessage = async (event) => {
     wantWhole();
     return true;
   };
-  // Called by Ligma with where to hand it frames, or null to stop. Figma
+  // Called by Ligma with where to hand it frames, or null to stop, and
+  // whether it traces them. Figma
   // then sends the whole scene, for Ligma to start from, or for its worker
   // when Ligma stops. Figma's canvas holds still till Ligma draws, a frame
   // or two, rather than its worker loading the whole scene and its images
   // again. Unless Ligma hasn't taken over by `HAND_BACK` ms, as when it
   // reads the page another way
   let handBack = 0;
-  hook.push = (path) => {
+  hook.push = (path, traced = false) => {
+    try {
+      if (traced && !tracing) trace();
+    } catch {}
     if (path) hook.resting = false;
     hook.pushTo = path;
     wantWhole();

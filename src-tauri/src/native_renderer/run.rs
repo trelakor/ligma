@@ -770,7 +770,7 @@ fn start_framing(ctx: &Ctx, webview: &Webview) -> bool {
     // With Figma's noise octaves, asked for here rather than as the first
     // frame comes, which waited on the page for as long as Figma kept it
     // busy, a second or more as a file opened
-    let pushed = eval_value(webview, &format!("window.__ligmaHook.push({path}) ? [{OCTAVES}] : null"));
+    let pushed = eval_value(webview, &format!("window.__ligmaHook.push({path}, {}) ? [{OCTAVES}] : null", super::render::tracing()));
     let Some(Value::Array(pushed)) = pushed else { return false };
     match pushed.into_iter().next().and_then(|octaves| serde_json::from_value::<Vec<f32>>(octaves).ok()) {
         Some(octaves) => {
