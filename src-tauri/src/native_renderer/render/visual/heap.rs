@@ -251,21 +251,63 @@ fn private() -> usize {
     info[9]
 }
 
-/// Those, and of its heaps in use and taken from Windows. Goes over all of
-/// them, which nothing's allocated during
+/// Those, and of its heaps in use and committed. Goes over all of them,
+/// which nothing's allocated during
 fn heaps() -> [usize; 3] {
     let mut all = [std::ptr::null_mut(); 256];
     let count = unsafe { GetProcessHeaps(256, all.as_mut_ptr()) } as usize;
-    let (mut used, mut committed) = (0, 0);
+    let (mut used, mut free) = (0, 0);
     for &heap in &all[..count.min(256)] {
         let mut summary = Summary { size: size_of::<Summary>() as u32, ..Default::default() };
         if unsafe { HeapSummary(heap, 0, &mut summary) } != 0 {
             used += summary.allocated;
-            committed += summary.committed;
+            free += free_of(heap).iter().map(|(_, committed, _)| committed).sum::<usize>();
         }
     }
-    [private(), used, committed]
+    [private(), used, used + free]
 }
+
+/// Bytes of the `size` at `at` that are committed. The heap gives Windows
+/// back the pages in blocks it still has as free, which `HeapSummary`
+/// counts as committed all the same, 80 MB of them with a big file open
+fn committed(at: usize, size: usize) -> usize {
+    use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT};
+    let (mut from, end, mut bytes) = (at, at + size, 0);
+    while from < end {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        if unsafe { VirtualQuery(Some(from as *const c_void), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            break;
+        }
+        let next = (info.BaseAddress as usize + info.RegionSize).min(end);
+        if info.State == MEM_COMMIT {
+            bytes += next - from;
+        }
+        from = next;
+    }
+    bytes
+}
+
+/// What's free of `heap`, by its size, as `FREE_SIZES`: bytes, how many of
+/// them are committed, and how many blocks
+fn free_of(heap: Handle) -> [(usize, usize, usize); 6] {
+    let mut free = [(0, 0, 0); 6];
+    let mut entry: Entry = unsafe { std::mem::zeroed() };
+    unsafe {
+        HeapLock(heap);
+        while HeapWalk(heap, &mut entry) != 0 {
+            // Neither in use, a region nor uncommitted
+            if entry.flags & 0b111 == 0 {
+                let size = entry.size as usize;
+                let free = &mut free[FREE_SIZES.iter().position(|&most| size < most).unwrap_or(5)];
+                *free = (free.0 + size, free.1 + if size < 8 << 10 { size } else { committed(entry.at as usize, size) }, free.2 + 1);
+            }
+        }
+        HeapUnlock(heap);
+    }
+    free
+}
+
+const FREE_SIZES: [usize; 5] = [1 << 10, 4 << 10, 16 << 10, 64 << 10, 512 << 10];
 
 #[repr(C)]
 struct Entry {
@@ -287,21 +329,8 @@ fn say_free() {
         if unsafe { HeapSummary(heap, 0, &mut summary) } == 0 || summary.committed < 2 << 20 {
             continue;
         }
-        let mut free = [(0usize, 0usize); 6];
-        let mut entry: Entry = unsafe { std::mem::zeroed() };
-        unsafe {
-            HeapLock(heap);
-            while HeapWalk(heap, &mut entry) != 0 {
-                // Neither in use, a region nor uncommitted
-                if entry.flags & 0b111 == 0 {
-                    let size = entry.size as usize;
-                    let bucket = [1 << 10, 4 << 10, 16 << 10, 64 << 10, 512 << 10].iter().position(|&most| size < most).unwrap_or(5);
-                    free[bucket] = (free[bucket].0 + size / 1024, free[bucket].1 + 1);
-                }
-            }
-            HeapUnlock(heap);
-        }
-        println!("  heap {heap:?}: {:.1} MB in use of {:.1}, free under 1, 4, 16, 64, 512 KB and over, KB and how many: {free:?}", summary.allocated as f64 / 1048576.0, summary.committed as f64 / 1048576.0);
+        let free = free_of(heap).map(|(bytes, committed, count)| (bytes >> 10, committed >> 10, count));
+        println!("  heap {heap:?}: {:.1} MB in use of {:.1}, free under 1, 4, 16, 64, 512 KB and over, KB, KB of it committed and how many: {free:?}", summary.allocated as f64 / 1048576.0, summary.committed as f64 / 1048576.0);
     }
 }
 
