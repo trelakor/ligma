@@ -2311,7 +2311,7 @@ fn premultiplied(image: image::RgbaImage) -> Option<skia_safe::Image> {
         }
     }
     let info = skia_safe::ImageInfo::new((iw as i32, ih as i32), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
-    skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&pixels), (iw * 4) as usize)
+    skia_safe::images::raster_from_data(&info, skia_safe::Data::new_with_owner(pixels), (iw * 4) as usize)
 }
 
 /// Node `id` as Figma renders it, about `width` pixels wide
@@ -3157,6 +3157,16 @@ mod small_copies {
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90).encode_image(&rgb).unwrap();
         check(&jpeg, 60.0, "jpeg");
     }
+
+    /// A decoded image is never held twice over, tens of MB for a big one
+    #[test]
+    fn decoded_held_once() {
+        let decoded = image::RgbaImage::from_pixel(64, 48, image::Rgba([200, 100, 50, 128]));
+        let at = decoded.as_ptr() as usize;
+        let image = premultiplied(decoded).unwrap();
+        assert_eq!(image.peek_pixels().unwrap().addr() as usize, at, "copied to hand it to Skia");
+    }
+
     /// Asked for while it's being fetched, an image waits for that, and is
     /// fetched again only where it needs it bigger
     #[test]
