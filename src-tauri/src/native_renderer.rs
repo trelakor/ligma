@@ -91,6 +91,8 @@ mod scene;
 #[cfg(windows)]
 mod tree;
 #[cfg(windows)]
+mod uploads;
+#[cfg(windows)]
 mod vello;
 #[cfg(windows)]
 mod vello_blur;

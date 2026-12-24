@@ -39,6 +39,7 @@ pub struct Results {
     clock: u64,
     /// Runs asked for of what's since changed or gone, not to be run
     pub stale: std::collections::HashSet<String>,
+    pub uploads: Arc<super::uploads::Uploads>,
 }
 
 pub type Kept = Arc<Mutex<Results>>;
@@ -274,7 +275,9 @@ fn run(mut hosted: Hosted, jobs: Receiver<Job>, messages: Sender<Msg>, fetch: Fe
                 Job::Resize { key, width } => resize(&kept, &key, width),
             };
             match done {
-                Ok(img) => {
+                Ok(mut img) => {
+                    let uploads = kept.lock().unwrap().uploads.clone();
+                    uploads.upload(&mut img);
                     let _ = messages.send(Msg::Image(key, img, None));
                     // Once it's sent, those before it, so no more than the
                     // latest is left as it is while runs keep coming
@@ -395,7 +398,7 @@ fn shrunk(pixels: &[u8], width: u32, height: u32, scale: f32, shown: f64) -> Res
     // A pixel to a pixel at its scale, so the last column and row, which the
     // box only partly covers, reach a little past it
     let area = Rect::from_wh(width as f32 / scale, height as f32 / scale);
-    Ok(Img { image, original: (width, height), area: Some(area), stale: false })
+    Ok(Img { image, original: (width, height), area: Some(area), stale: false, uploaded: None })
 }
 
 /// Premultiplied `pixels`, `width` by `height`, half the size, each pixel

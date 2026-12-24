@@ -249,6 +249,8 @@ pub struct Requests {
     added: std::sync::Condvar,
     /// The view, in units, as of the last frame
     view: std::sync::Mutex<Option<Rect>>,
+    /// What copies what's had to the GPU
+    pub uploads: Arc<super::uploads::Uploads>,
 }
 
 impl Requests {
@@ -1088,6 +1090,10 @@ fn upload(context: &mut skia_safe::gpu::DirectContext, image: Image) -> Image {
         .unwrap_or(image)
 }
 
+/// Images the render thread copied to the GPU itself
+#[cfg(test)]
+static UPLOADED_HERE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// `img` `halvings` times half as big, its mipmap level that far down
 /// copied on the GPU. Not yet submitted. Without mipmaps of its own, as
 /// Skia making those on the GPU leaves textures it records wrongly (see
@@ -1115,7 +1121,7 @@ fn halved(gpu: &mut Gpu, img: &Img, halvings: u32) -> Option<Img> {
         }
         image
     };
-    Some(Img { image, original: img.original, area: img.area, stale: img.stale })
+    Some(Img { image, original: img.original, area: img.area, stale: img.stale, uploaded: None })
 }
 
 /// Time a pass of the render thread spends at most making images smaller
@@ -2161,6 +2167,8 @@ type Mark = ((usize, bool), [u32; 4], u64, u64);
 impl Painter {
     pub fn new(gpu: Gpu, requests: Arc<Requests>, effects: Sender<Job>, kept: Kept, hub: Arc<Hub>) -> Self {
         let vello_starting = (std::env::var_os("LIGMA_NATIVE_VELLO").as_deref() != Some(std::ffi::OsStr::new("0"))).then(|| super::vello::start(&gpu.device, gpu.adapters.vello.clone()));
+        requests.uploads.start(&gpu.device);
+        kept.lock().unwrap().uploads = requests.uploads.clone();
         Self {
             vello: None,
             vello_paths: Default::default(),
@@ -2401,6 +2409,7 @@ impl Painter {
             self.bury();
             let reading = self.reading.load(std::sync::atomic::Ordering::Relaxed) > 0;
             if reading {
+                let _span = super::span::span("take inputs back");
                 self.gpu.context.check_async_work_completion();
             }
             self.inputs_took = Duration::ZERO;
@@ -6580,11 +6589,18 @@ impl Painter {
         let mut img = img;
         if upload {
             let _span = super::span::span("upload image");
-            img.image = self::upload(&mut self.gpu.context, img.image);
-            // Its copy on the way up is let go once the GPU has it, not
-            // with those of every other image that came in meanwhile
-            if img.bytes() > 1 << 20 {
-                let _ = self.gpu.context.flush_and_submit();
+            match img.uploaded.take().and_then(|uploaded| uploaded.wrap(&mut self.gpu.context, &img.image)) {
+                Some(image) => img.image = image,
+                None => {
+                    #[cfg(test)]
+                    UPLOADED_HERE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    img.image = self::upload(&mut self.gpu.context, img.image);
+                    // Its copy on the way up is let go once the GPU has it, not
+                    // with those of every other image that came in meanwhile
+                    if img.bytes() > 1 << 20 {
+                        let _ = self.gpu.context.flush_and_submit();
+                    }
+                }
             }
         }
         let vram = if tracing() { self.gpu.used() >> 20 } else { 0 };
@@ -7642,7 +7658,7 @@ impl Painter {
         // waits on all the GPU has to do, once per image let go, which
         // stalled moving the view (see `draw::sampled`)
         let image = surface.image_snapshot();
-        let small = Img { image, original: img.original, area: img.area, stale: img.stale };
+        let small = Img { image, original: img.original, area: img.area, stale: img.stale, uploaded: None };
         let total = total - bytes + small.bytes();
         self.images.insert(key.to_string(), small);
         self.lessened.insert(key.to_string());
@@ -9113,6 +9129,7 @@ impl Painter {
         let (effects, reading) = (self.effects.clone(), self.reading.clone());
         reading.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let run = Run { _input: Some(super::effects::Input::new((w * h * 4) as usize, &self.inputs)), ..run };
+        let asking = super::span::span("ask for it back");
         surface.async_rescale_and_read_pixels(&info, skia_safe::IRect::from_wh(w, h), skia_safe::image::RescaleGamma::Src, skia_safe::image::RescaleMode::Nearest, move |read| {
             reading.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             let Some(read) = read else {
@@ -9127,6 +9144,7 @@ impl Painter {
             }
             let _ = effects.send(Job::Run(Run { pixels, ..run }));
         });
+        drop(asking);
         // Never flushed without being submitted (see `Gpu::flush`)
         let _ = self.gpu.context.submit(SyncCpu::No);
     }
@@ -9173,9 +9191,11 @@ impl Painter {
         let surface = match effect.child {
             None => None,
             Some(child) => {
+                let making = super::span::span("make its surface");
                 let Some(mut surface) = self.gpu.own_surface(pw, ph, 1) else {
                     return;
                 };
+                drop(making);
                 let canvas = surface.canvas();
                 canvas.clear(Color4f::new(0.0, 0.0, 0.0, 0.0));
                 canvas.scale((scale, scale));

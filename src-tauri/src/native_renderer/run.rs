@@ -1838,9 +1838,10 @@ fn fetch(ctx: Arc<Ctx>, requests: Arc<super::render::Requests>) {
         // Figma can take a while to render a node, the first time a custom
         // effect runs most of all, so image fills don't wait behind it
         if let Some(id) = key.strip_prefix(RENDER) {
-            let (ctx, id) = (ctx.clone(), id.to_string());
+            let (ctx, id, requests) = (ctx.clone(), id.to_string(), requests.clone());
             std::thread::spawn(move || match fetch_node(&webview, &id, width) {
-                Ok(img) => {
+                Ok(mut img) => {
+                    requests.uploads.upload(&mut img);
                     let _ = ctx.messages.send(Msg::Image(key, img, Some(width)));
                 }
                 Err(error) => {
@@ -1854,7 +1855,8 @@ fn fetch(ctx: Arc<Ctx>, requests: Arc<super::render::Requests>) {
         let fetched = fetch_image(&ctx, &webview, &key, width);
         requests.fetched(&key, width, fetched.as_ref().ok().map(|img| img.original));
         match fetched {
-            Ok(img) => {
+            Ok(mut img) => {
+                requests.uploads.upload(&mut img);
                 let _ = ctx.messages.send(Msg::Image(key, img, Some(width)));
             }
             Err(error) => {
@@ -2223,7 +2225,7 @@ fn finish(mut image: image::RgbaImage, original: (u32, u32), kept: u32, adjust: 
     // uploaded, on the render thread, a hundred milliseconds or more for a
     // big one, holding up all it draws
     let image = image.with_default_mipmaps().unwrap_or(image);
-    Ok((Img { image, original, area: None, stale: false }, kept == halvings(longest, f64::INFINITY)))
+    Ok((Img { image, original, area: None, stale: false, uploaded: None }, kept == halvings(longest, f64::INFINITY)))
 }
 
 /// The longest side an image `original` big needs to show `width` pixels
@@ -2327,7 +2329,7 @@ fn fetch_node(webview: &Webview, id: &str, width: f64) -> Result<Img, String> {
     let image = premultiplied(image).ok_or("couldn't make the image")?;
     // Figma's export starts at the render bounds and rounds its size up
     let area = Rect::from_xywh(rb[0], rb[1], iw as f32 / scale, ih as f32 / scale);
-    Ok(Img { image, original: (iw, ih), area: Some(area), stale: false })
+    Ok(Img { image, original: (iw, ih), area: Some(area), stale: false, uploaded: None })
 }
 
 /// Figma's render of node `id` at `scale`, and the bounds it covers

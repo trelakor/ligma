@@ -353,6 +353,8 @@ pub struct Img {
     pub area: Option<Rect>,
     /// Out of date, shown until the new one comes
     pub stale: bool,
+    /// On the GPU already, for `image` to be drawn from there
+    pub uploaded: Option<super::uploads::Uploaded>,
 }
 
 impl Img {

@@ -177,7 +177,10 @@ impl Images {
             self.busy.fetch_add(1, Ordering::SeqCst);
             if let Some(request) = self.requests.take(Duration::from_millis(1)) {
                 self.asked.fetch_add(1, Ordering::SeqCst);
-                let fetched = self.fetch(&request.key, request.width);
+                let mut fetched = self.fetch(&request.key, request.width);
+                if let Msg::Image(_, img, _) = &mut fetched {
+                    self.requests.uploads.upload(img);
+                }
                 let original = if let Msg::Image(_, img, _) = &fetched { Some(img.original) } else { None };
                 self.requests.fetched(&request.key, request.width, original);
                 let _ = messages.send(fetched);

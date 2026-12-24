@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use super::super::super::present::SHOWN;
 use super::super::super::span::{Timed, PASSES};
 use super::memory::gpu_used;
+use super::super::{Device, Gpu, Img, UPLOADED_HERE};
 use super::stage::{Stage, Till};
 use super::{open, Look, RAN_OUT};
 
@@ -114,6 +115,30 @@ fn moving(what: &str, stage: &mut Stage, start: Look, lasts: f64) {
     slowest(began, &passes);
     println!("  what came before the frames that took the longest to come");
     slowest(began, &gaps);
+    beside(&gaps, &passes);
+}
+
+/// What the render thread did for a millisecond or more as frames took over
+/// `LONG` to come, more often than it did as any frame came
+fn beside(gaps: &[Timed], passes: &[Timed]) {
+    const LONG: Duration = Duration::from_micros(7500);
+    let mut steps: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    let long = gaps.iter().filter(|gap| gap.took > LONG).count();
+    for gap in gaps {
+        let from = passes.partition_point(|pass| pass.began + pass.took < gap.began);
+        let at_once = passes[from..].iter().take_while(|pass| pass.began < gap.began + gap.took);
+        let did: std::collections::BTreeSet<&str> = at_once.flat_map(|pass| &pass.steps).filter(|(_, took)| took.as_millis() >= 1).map(|(name, _)| *name).collect();
+        for name in did {
+            let step = steps.entry(name).or_default();
+            *step = (step.0 + usize::from(gap.took > LONG), step.1 + 1);
+        }
+    }
+    let mut steps: Vec<_> = steps.into_iter().collect();
+    steps.sort_by_key(|(_, (slow, _))| std::cmp::Reverse(*slow));
+    println!("  what was drawn meanwhile, of {long} frames that took over {LONG:?} to come, and of all {}", gaps.len());
+    for (name, (slow, all)) in steps.into_iter().take(12) {
+        println!("    {slow:4} of {all:4}  {name}");
+    }
 }
 
 /// What the slowest one in 20 of `passes` spent their time in, past what
@@ -207,6 +232,97 @@ fn steady() {
             let passes = PASSES.lock().unwrap().take().unwrap_or_default();
             println!("still: {:.3} processors, {} passes in {:.1} s", (cpu_time() - cpu) / began.elapsed().as_secs_f64(), passes.len(), began.elapsed().as_secs_f64());
             println!("  busiest: {}", busiest(&by_thread, began.elapsed()));
+            slowest(began, &passes);
         });
     }
+}
+
+/// Every level of `image`'s pixels, as they are on the GPU
+fn levels(gpu: &mut Gpu, image: &skia_safe::Image) -> Vec<Vec<u8>> {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D12::*;
+    let (texture, _) = skia_safe::gpu::images::get_backend_texture_from_image(image, true).unwrap();
+    let _ = gpu.context.flush_and_submit();
+    let info = texture.d3d_texture_resource_info().unwrap();
+    let texture = info.resource.clone();
+    unsafe {
+        let desc = texture.GetDesc();
+        let count = desc.MipLevels as usize;
+        let mut places = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count];
+        let mut total = 0;
+        gpu.device.GetCopyableFootprints(&desc, 0, count as u32, 0, Some(places.as_mut_ptr()), None, None, Some(&mut total));
+        let buffer = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: total, Height: 1, DepthOrArraySize: 1, MipLevels: 1, SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() };
+        let mut read: Option<ID3D12Resource> = None;
+        gpu.device.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut read).unwrap();
+        let read = read.unwrap();
+        let allocator: ID3D12CommandAllocator = gpu.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        let list: ID3D12GraphicsCommandList = gpu.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+        let state = info.resource_state;
+        let moved = |from, to| list.ResourceBarrier(&[super::super::super::committed::transition(&texture, from, to)]);
+        moved(state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        for (index, place) in places.iter().enumerate() {
+            let from = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&texture), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: index as u32 } };
+            let to = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&read), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *place } };
+            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        }
+        moved(D3D12_RESOURCE_STATE_COPY_SOURCE, state);
+        list.Close().unwrap();
+        gpu.queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+        let fence: ID3D12Fence = gpu.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        gpu.queue.Signal(&fence, 1).unwrap();
+        fence.SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default()).unwrap();
+        let mut at = std::ptr::null_mut();
+        read.Map(0, None, Some(&mut at)).unwrap();
+        places
+            .iter()
+            .map(|place| {
+                let one = &place.Footprint;
+                (0..one.Height).flat_map(|y| std::slice::from_raw_parts((at as *const u8).add(place.Offset as usize + (y * one.RowPitch) as usize), one.Width as usize * 4).to_vec()).collect()
+            })
+            .collect()
+    }
+}
+
+/// Images copied to the GPU on the threads that had them are the same there
+/// as Skia copies them, each smaller copy too
+#[test]
+fn images_are_copied_as_skia_does() {
+    let mut gpu = Gpu::new(&Device::open().unwrap(), 64, 64).unwrap();
+    let uploads = super::super::super::uploads::Uploads::default();
+    uploads.start(&gpu.device);
+    let mut seed = 7u32;
+    for (width, height) in [(1, 1), (2, 1), (1, 7), (3, 3), (5, 1), (64, 64), (101, 37), (300, 2), (257, 640), (1023, 511)] {
+        let pixels: Vec<u8> = (0..width * height)
+            .flat_map(|_| {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let [a, colors @ ..] = seed.to_be_bytes();
+                let [r, g, b] = colors.map(|color| (color as u32 * a as u32 / 255) as u8);
+                [r, g, b, a]
+            })
+            .collect();
+        let info = skia_safe::ImageInfo::new((width, height), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
+        let image = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&pixels), width as usize * 4).unwrap();
+        let mut img = Img { image: image.with_default_mipmaps().unwrap_or(image), original: (width as u32, height as u32), area: None, stale: false, uploaded: None };
+        uploads.upload(&mut img);
+        let ours = img.uploaded.take().expect("copied").wrap(&mut gpu.context, &img.image).unwrap();
+        let skias = super::super::upload(&mut gpu.context, img.image.clone());
+        assert_eq!(ours.has_mipmaps(), skias.has_mipmaps());
+        let (ours, skias) = (levels(&mut gpu, &ours), levels(&mut gpu, &skias));
+        assert_eq!(ours.len(), skias.len(), "{width}x{height}");
+        for (level, (ours, skias)) in ours.iter().zip(&skias).enumerate() {
+            assert!(ours == skias, "{width}x{height}'s level {level} isn't as Skia makes it");
+        }
+    }
+}
+
+/// None of the images a file has as it opens is copied to the GPU by the
+/// render thread, which draws nothing meanwhile
+#[test]
+fn images_come_without_the_render_thread() {
+    let before = UPLOADED_HERE.load(Ordering::Relaxed);
+    open("scenes/photos", true, |open| {
+        open.stage.forget();
+        open.start(Look::new(0.0, 0.0, 0.5, (1100, 900))).still();
+    });
+    assert_eq!(UPLOADED_HERE.load(Ordering::Relaxed), before, "images the render thread copied to the GPU itself");
 }
