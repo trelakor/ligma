@@ -5868,6 +5868,7 @@
 
   // Edit 3D before Crop in the bar Figma shows above the toolbar for a
   // selected image, for one 3D layer. Crop is told by its icon
+  const dom = window.__ligmaDom;
   const BAR = '[data-secondary-toolbelt="true"] > div';
   // By the shape of its frame, which Figma has drawn starting from
   // different corners
@@ -5881,9 +5882,9 @@
     }
   };
   const addBarButton = () => {
-    const bar = document.querySelector(BAR);
-    for (const ours of document.querySelectorAll("[data-ligma-3d-bar]")) {
-      if (ours.parentElement !== bar) ours.remove();
+    const bar = dom.find(BAR);
+    if (dom.find("[data-ligma-3d-bar]")) {
+      for (const ours of document.querySelectorAll("[data-ligma-3d-bar]")) if (ours.parentElement !== bar) ours.remove();
     }
     if (!bar) return;
     const figma = state.on && api();
@@ -6069,8 +6070,20 @@
   let resizing = null;
   let failedSize = "";
   let lastSize = "";
+  // With no editor open there's only something to see to for a while after a
+  // press, a key or a change to the page: a layer picked, resized or undone
+  const STIRRED = 2000;
+  let stirred = performance.now();
+  const stir = () => (stirred = performance.now());
+  for (const type of ["pointerdown", "pointerup", "keydown", "keyup", "input"]) addEventListener(type, stir, { capture: true, passive: true });
+  dom.changed(stir);
   setInterval(() => {
-    if (document.visibilityState === "visible") tick();
+    if (document.visibilityState !== "visible") return;
+    if (!edit && !closing) {
+      if (dom.moving()) return stir();
+      if (performance.now() - stirred > STIRRED) return;
+    }
+    tick();
   }, 250);
 
   // Keeps the overlay over the layer as the canvas pans and zooms, each
@@ -6321,57 +6334,94 @@
     }
     names.delete(icon);
   };
-  let marking = false;
+  // Whether each row's layer is a 3D one, by the row, the file and the
+  // layer. It stays one or not, so it's looked up once for each row that
+  // comes to show it
+  const looked = new WeakMap();
+  const LAYERS = '[data-testid="objects-panel"]';
+  let panel = null;
+  // False if some couldn't be told yet
   const markLayers = async () => {
-    if (marking) return;
     const figma = state.on && api();
-    const rows = document.querySelectorAll(ROW);
+    const marked = dom.find(`[${MARKED}]`);
     if (!figma) {
-      for (const icon of document.querySelectorAll(`[${MARKED}]`)) unmark(icon);
-      return;
+      if (marked) for (const icon of document.querySelectorAll(`[${MARKED}]`)) unmark(icon);
+      return !state.on;
     }
-    if (!rows.length) return;
-    marking = true;
-    try {
-      const found = await Promise.all(
-        [...rows].map(async (row) => {
-          const id = row.querySelector(ROW_ID)?.dataset.testid?.slice(0, -"-layers-panel-row".length);
-          let node = null;
-          try {
-            node = id ? await figma.getNodeByIdAsync(id) : null;
-          } catch {}
-          return [row, isModel(node)];
-        }),
-      );
-      for (const [row, model] of found) {
-        const { icon, cube } = (row.isConnected && iconOf(row)) || {};
-        if (!icon) continue;
-        const ours = icon.querySelector(`[${ROOT}="layer-icon"]`);
-        if (model && !ours) {
-          // Figma drew it again without ours, and maybe with its names
-          if (icon.hasAttribute(MARKED)) unmark(icon);
-          mark(icon, cube);
-        } else if (!model && icon.hasAttribute(MARKED)) unmark(icon);
-      }
-    } finally {
-      marking = false;
+    let told = true;
+    const found = await Promise.all(
+      [...(panel?.querySelectorAll(ROW) ?? [])].map(async (row) => {
+        const id = row.querySelector(ROW_ID)?.dataset.testid?.slice(0, -"-layers-panel-row".length);
+        const key = `${location.pathname} ${id}`;
+        const known = looked.get(row);
+        if (!id || known?.key === key) return [row, !!id && known.model];
+        let node = null;
+        try {
+          node = await figma.getNodeByIdAsync(id);
+        } catch {}
+        const model = isModel(node);
+        if (node) looked.set(row, { key, model });
+        else told = false;
+        return [row, model];
+      }),
+    );
+    for (const [row, model] of found) {
+      if (!model && !marked) continue;
+      const { icon, cube } = (row.isConnected && iconOf(row)) || {};
+      if (!icon) continue;
+      const ours = icon.querySelector(`[${ROOT}="layer-icon"]`);
+      if (model && !ours) {
+        // Figma drew it again without ours, and maybe with its names
+        if (icon.hasAttribute(MARKED)) unmark(icon);
+        mark(icon, cube);
+      } else if (!model && icon.hasAttribute(MARKED)) unmark(icon);
     }
+    return told;
   };
-  setInterval(() => {
-    if (document.visibilityState === "visible" && !window.__ligmaHook?.moving?.()) markLayers();
-  }, 500);
-
-  // `document`, not its <html>: WebView2 runs this before there is one
-  let queued = false;
-  new MutationObserver(() => {
-    if (queued) return;
-    queued = true;
-    requestAnimationFrame(() => {
-      queued = false;
-      addStyle();
-      addBarButton();
-    });
-  }).observe(document, { childList: true, subtree: true });
+  // As the rows change, twice a second at most, and not while the view
+  // moves or the tab's hidden. Tried again with the page's next change
+  // where the layers couldn't be told
+  const MARK_EVERY = 500;
+  let markedAt = -Infinity;
+  let marking = false;
+  let markTimer = 0;
+  let missed = false;
+  const markSoon = () => {
+    markTimer ||= setTimeout(async () => {
+      markTimer = 0;
+      missed = document.visibilityState !== "visible";
+      if (missed) return;
+      if (marking || dom.moving()) {
+        markedAt = performance.now();
+        return markSoon();
+      }
+      marking = true;
+      try {
+        missed = !(await markLayers());
+      } finally {
+        marking = false;
+        markedAt = performance.now();
+      }
+      // The plugin API can come after the panel, as the file loads
+      if (missed && markedAt < 60000) markSoon();
+    }, Math.max(0, markedAt + MARK_EVERY - performance.now()));
+  };
+  const rowsChanged = new MutationObserver(markSoon);
+  const watchLayers = () => {
+    const now = dom.find(LAYERS);
+    if (now !== panel) {
+      rowsChanged.disconnect();
+      panel = now;
+      if (!panel) return;
+      rowsChanged.observe(panel, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-testid"] });
+      markSoon();
+    } else if (missed && panel) markSoon();
+  };
+  dom.changed(() => {
+    addStyle();
+    addBarButton();
+    watchLayers();
+  });
 
   // From Ligma: the setting when it changes
   window.__ligma3d = {
@@ -6383,6 +6433,7 @@
       state = next;
       if (!state.on) close();
       addBarButton();
+      markSoon();
     },
   };
   // From another tab, or while this one was frozen and missed it
@@ -6396,5 +6447,9 @@
     if (event.key === KEY) sync();
     if (event.key === COPIED) edit?.syncPaste?.();
   });
-  document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && sync());
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible") return;
+    sync();
+    if (missed) markSoon();
+  });
 })();
