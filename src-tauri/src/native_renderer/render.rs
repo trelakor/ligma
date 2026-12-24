@@ -2525,6 +2525,7 @@ impl Painter {
                 for (held, now) in HOLDS.iter().zip(holds) {
                     held.store(now, std::sync::atomic::Ordering::Relaxed);
                 }
+                self.watch_images(gone);
             }
             self.inputs_took = Duration::ZERO;
             if !self.effects_later.is_empty() && self.inputs.load(std::sync::atomic::Ordering::Relaxed) <= EFFECT_INPUTS / 2 {
@@ -6494,6 +6495,10 @@ impl Painter {
                 self.effects_done(&key);
             }
             Msg::Image(key, img, width) => {
+                #[cfg(test)]
+                if width.is_some() {
+                    self.watch_came(&key, &img);
+                }
                 self.effects_done(&key);
                 // Fetches run side by side, so one asked for before can come
                 // after: it's of a view gone by, and what's asked for since

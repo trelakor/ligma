@@ -27,6 +27,7 @@ mod soak;
 mod speed;
 mod stage;
 mod steady;
+mod zooming;
 
 pub(super) use stage::Rest;
 

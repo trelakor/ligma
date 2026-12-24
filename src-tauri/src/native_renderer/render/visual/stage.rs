@@ -20,6 +20,7 @@ use super::super::super::tree::{self, Frame};
 use super::super::View;
 use super::super::{Gpu, Msg, Painter, Requests, EFFECT};
 use super::picture::Picture;
+use super::zooming::COMING;
 
 /// What scripts/visual/capture.py recorded
 pub struct Fixture {
@@ -205,6 +206,7 @@ impl Images {
                 let mut fetched = self.fetch(&request.key, request.width);
                 if let Msg::Image(_, img, _) = &mut fetched {
                     self.requests.uploads.upload(img);
+                    COMING.fetch_add(img.bytes(), Ordering::Relaxed);
                 }
                 let original = if let Msg::Image(_, img, _) = &fetched { Some(img.original) } else { None };
                 self.requests.fetched(&request.key, request.width, original);
