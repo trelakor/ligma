@@ -464,6 +464,32 @@ fn images_let_go_of_moving() {
     });
 }
 
+/// Images that come bigger zooming in don't leave those they replace held by
+/// Vello's pictures of them, though more is held in all than before they came
+#[test]
+fn images_come_bigger() {
+    let test = "memory::images_come_bigger";
+    let size = (3000, 2000);
+    open("scenes/images", true, |open| {
+        open.stage.forget();
+        let fixture = open.fixture.clone();
+        open.stage.add_images(&fixture.enlarged(3));
+        let stage = open.start(Look::new(0.0, 0.0, 0.8, size));
+        stage.still();
+        let mut gone = 0;
+        for scale in [1.7, 3.4, 6.8] {
+            stage.look(Look::new(0.0, 0.0, scale, size));
+            let since = Instant::now();
+            while since.elapsed() < Duration::from_millis(1500) {
+                gone = gone.max(HOLDS[3].load(Ordering::Relaxed) >> 10);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        println!("{test}: at most {gone} KB of images replaced kept by Vello, of {} KB", stats().lock().unwrap().image_bytes >> 10);
+        assert!(gone <= 10 << 10, "{test}: Vello keeps {gone} KB of images bigger ones replaced");
+    });
+}
+
 /// Far out, images custom effects ran on go soon after those have, though
 /// there's room for them, not once the view's been left alone for long
 #[test]

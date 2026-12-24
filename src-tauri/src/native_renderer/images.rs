@@ -18,6 +18,8 @@ pub struct Images {
 #[derive(Default)]
 struct Held {
     bytes: usize,
+    /// Of those let go of since `gone` was last cleared
+    gone: usize,
     /// How many keys each that effects drew is under, by its texture's id
     keys: IdMap<u32, usize>,
 }
@@ -44,6 +46,7 @@ impl Held {
             self.keys.remove(&id);
         }
         self.bytes -= img.bytes();
+        self.gone += img.bytes();
     }
 }
 
@@ -51,6 +54,17 @@ impl Images {
     /// Bytes they take, each texture once
     pub fn bytes(&self) -> usize {
         self.held.bytes
+    }
+
+    /// Bytes of those let go of or replaced since `clear_gone`, which may be
+    /// held elsewhere still. What they take in all doesn't say, as it grows
+    /// where a bigger one replaces another
+    pub fn gone(&self) -> usize {
+        self.held.gone
+    }
+
+    pub fn clear_gone(&mut self) {
+        self.held.gone = 0;
     }
 
     pub fn insert(&mut self, key: String, img: Img) {
@@ -77,10 +91,12 @@ impl Images {
     pub fn retain(&mut self, mut keep: impl FnMut(&String, &mut Img) -> bool) {
         let held = &mut self.held;
         self.by_key.retain(|key, img| {
+            let gone = held.gone;
             held.take(key, img);
             let kept = keep(key, img);
             if kept {
                 held.add(key, img);
+                held.gone = gone;
             }
             kept
         });
@@ -141,5 +157,10 @@ mod tests {
         }
         images.clear();
         assert_eq!(images.bytes(), 0);
+        // A bigger one in place of another lets go of that
+        images.insert("a".into(), kinds[0].clone());
+        images.insert("a".into(), kinds[4].clone());
+        images.retain(|_, _| true);
+        assert_eq!(images.gone(), kinds[0].bytes());
     }
 }
