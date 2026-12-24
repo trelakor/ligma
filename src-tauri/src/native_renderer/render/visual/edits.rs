@@ -324,3 +324,23 @@ edits! {
     turn_in_3d "turn-in-3d"
     type_text "type"
 }
+
+/// The whole scene sent again after a frame that couldn't be taken in is
+/// taken, though it's the same as the last whole one, as that frame left the
+/// tree without what it had
+#[test]
+fn whole_again_after_a_bad_frame() {
+    let test = "edits::whole_again_after_a_bad_frame";
+    open("edits/move", true, |open| {
+        let fixture = open.fixture.clone();
+        let there = Look { x: 60.0, y: 40.0, ..LOOK };
+        let expected = open.fresh(there);
+        let stage = open.start(LOOK);
+        stage.still();
+        stage.nudge(|header| header["root"] = u32::MAX.into());
+        stage.send(&fixture.frames[0], |header| LOOK.put(header));
+        stage.still();
+        stage.look(there);
+        check(test, &stage.still(), "opened there", &expected, &super::NEAR);
+    });
+}
