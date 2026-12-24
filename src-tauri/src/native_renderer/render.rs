@@ -6576,7 +6576,15 @@ impl Painter {
             }
             #[cfg(test)]
             Msg::Rerun => {
-                let effects: Vec<(String, f64)> = self.vello_uses.values().flat_map(|(_, uses)| uses).filter(|(key, ..)| key.starts_with(EFFECT)).map(|(key, width, _)| (key.clone(), *width)).collect();
+                // As wide as this zoom shows them, which may not be the one
+                // they were last drawn at
+                let zoom = self.zoom.0;
+                let effects: Vec<(String, f64)> = self
+                    .vello_uses
+                    .values()
+                    .flat_map(|(px, uses)| uses.iter().map(move |(key, width, _)| (key.clone(), width * (zoom / px.max(1e-6)) as f64)))
+                    .filter(|(key, _)| key.starts_with(EFFECT))
+                    .collect();
                 for (key, width) in effects {
                     self.kept.lock().unwrap().retain(|kept| kept != key);
                     self.asked.remove(&key);

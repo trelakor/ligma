@@ -275,21 +275,25 @@ impl Clears {
 }
 
 /// Clears `resource`, a render target, as many times as `bursts` says, the
-/// GPU done with each burst before the next
+/// GPU done with each burst before the next, and sends back how many command
+/// allocators were in use at most, and are at the end
 #[cfg(test)]
-pub fn clear_in_test(device: &ID3D12Device, queue: &ID3D12CommandQueue, resource: &ID3D12Resource, bursts: &[usize]) -> impl Drop {
-    struct Kept(#[allow(dead_code)] Clears);
-    impl Drop for Kept {
-        fn drop(&mut self) {}
-    }
+pub fn clear_in_test(device: &ID3D12Device, queue: &ID3D12CommandQueue, resource: &ID3D12Resource, bursts: &[usize]) -> (usize, usize) {
+    let mut most = 0;
     let mut clears = Clears::new(device, queue).unwrap();
     for &times in bursts {
         for _ in 0..times {
             clears.clear(resource, false).unwrap();
+            most = most.max(clears.allocators.len());
         }
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        // However busy it is with what else runs
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while unsafe { clears.fence.GetCompletedValue() } < clears.sent / SIGNALLED * SIGNALLED {
+            assert!(std::time::Instant::now() < until, "the GPU never came to the end of {times} clears");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
-    Kept(clears)
+    (most, clears.allocators.len())
 }
 
 /// A barrier taking all of `resource`, borrowed, from `before` to `after`

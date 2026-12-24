@@ -849,7 +849,8 @@ fn paths_held_once() {
 }
 
 /// Clearing many textures at once, as opening a file does, leaves none of
-/// what the driver took for it once the next are cleared
+/// what that took of ours once the next are cleared. The driver keeps some of
+/// its own for good, more the further behind the GPU was
 #[test]
 fn clearing_many() {
     let test = "memory::clearing_many";
@@ -873,11 +874,8 @@ fn clearing_many() {
     unsafe { device.CreateHeap(&heap_desc, &mut heap) }.unwrap();
     unsafe { device.CreatePlacedResource(&heap.unwrap(), 0, &desc, D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut texture) }.unwrap();
     let texture = texture.unwrap();
-    let few = committed::clear_in_test(&device, &queue, &texture, &[50, 50]);
-    let before = gpu_used() >> 20;
-    let many = committed::clear_in_test(&device, &queue, &texture, &[1003, 50]);
-    let after = gpu_used() >> 20;
-    drop((few, many));
-    println!("{test}: {before} MB after clearing a few, {after} MB after clearing many");
-    assert!(after <= before + 32, "{test}: {before} MB after clearing a few, but {after} MB after clearing many");
+    let (most, left) = committed::clear_in_test(&device, &queue, &texture, &[1003, 50]);
+    println!("{test}: cleared from {most} command allocators at most, {left} once the next were cleared");
+    // Two to spare, and what the next are cleared from
+    assert!(left <= 8, "{test}: {left} command allocators are kept once the next are cleared, of {most}");
 }
