@@ -658,6 +658,8 @@ const PAGE_JS: &str = r##"(() => {
     root?.querySelector('[data-testid$="-extensions-section"]')?.parentElement ?? root?.querySelector('[class*="list--list"]') ?? null;
   // The list of results of a search on All, its rows Figma's menu items
   const allResults = (root) => root?.querySelector('[data-testid^="fullscreen-menu-item-"]')?.parentElement?.parentElement ?? null;
+  // Plugins & widgets, there while the panel's open
+  const TAB = '[data-testid="tab-extensions"]';
   // Figma's rows in either list
   const FIGMA_ROW = '[data-testid="extension-list-item"], button:has(> [data-testid^="fullscreen-menu-item-"])';
   const harvest = (list) => {
@@ -857,7 +859,7 @@ const PAGE_JS: &str = r##"(() => {
       return;
     }
     if (!["ArrowDown", "ArrowUp", "Enter"].includes(e.key)) return;
-    if (!onAll && !document.querySelector('[data-testid="tab-extensions"][aria-selected="true"]')) return;
+    if (!onAll && window.__ligmaDom.find(TAB)?.getAttribute("aria-selected") !== "true") return;
     const mine = rows();
     if (!mine.length) return;
     if (selected >= 0) {
@@ -1085,11 +1087,14 @@ const PAGE_JS: &str = r##"(() => {
   // `installedPluginVersions` is older and misses newer saves, so it only
   // stands in until the view loads
   let saves = {};
+  // Found once, as each takes reading all of a module
+  let holder = null;
+  let view = null;
+  let convert = null;
   const watchSaves = (core) => {
-    const [holder] = figmaModule("livegraph")?.imported(/let [\w$]+=([\w$]+)\.([\w$]+)\.get\(\);if\([\w$]+\)\{[^]{0,400}?===[\w$]+\.userId/) ?? [];
-    const views = figmaModule("views")?.exports;
+    holder ??= figmaModule("livegraph")?.imported(/let [\w$]+=([\w$]+)\.([\w$]+)\.get\(\);if\([\w$]+\)\{[^]{0,400}?===[\w$]+\.userId/)[0];
+    view ??= Object.values(figmaModule("views")?.exports ?? {}).find((value) => value?._name === "SavedResources");
     const client = holder?.get?.();
-    const view = views && Object.values(views).find((value) => value?._name === "SavedResources");
     if (!client || !view) return;
     const orgId = core.store().getState().currentUserOrgId ?? null;
     if (saves.client === client && saves.orgId === orgId) return;
@@ -1106,11 +1111,18 @@ const PAGE_JS: &str = r##"(() => {
       console.error("Ligma: couldn't watch saved plugins", error);
     }
   };
+  const same = (a, b) => a.length === b.length && a.every((value, i) => value === b[i]);
+  // What was last given, and what it was made from
+  const NONE = [];
+  let savedList = NONE;
+  let savedFrom = [];
   const savedPlugins = (core, types) => {
     const state = core.store()?.getState();
-    const convert = Object.values(figmaModule("saves")?.exports ?? {}).find(
+    convert ??= Object.values(figmaModule("saves")?.exports ?? {}).find(
       (value) => typeof value === "function" && functionText(value).includes("/community/icon"),
     );
+    const from = [convert, saves.data, state?.installedPluginVersions, state?.currentUserOrgId, state?.user?.id, types.join()];
+    if (same(from, savedFrom)) return savedList;
     let saved;
     if (saves.data && convert) {
       // Figma's own conversion, into what the store has for each
@@ -1128,12 +1140,13 @@ const PAGE_JS: &str = r##"(() => {
     } else if (state?.installedPluginVersions?.loaded) {
       saved = Object.values(state.installedPluginVersions.plugins);
     } else {
-      return [];
+      return NONE;
     }
     const seen = new Set();
-    return saved.filter(
+    savedFrom = from;
+    return (savedList = saved.filter(
       (plugin) => plugin && !seen.has(plugin.plugin_id) && seen.add(plugin.plugin_id) && (plugin.manifest?.editorType ?? ["figma"]).some((type) => types.includes(type)),
-    );
+    ));
   };
   const isWidget = (plugin) => !!plugin.manifest?.containsWidget;
   // Runs a menu action of a saved plugin, which Figma looks for in the saved
@@ -1350,9 +1363,11 @@ const PAGE_JS: &str = r##"(() => {
     ]);
   };
   let railDrawn = "";
+  // What the rail was last seen to be right for
+  let railFrom = [];
   let watchedStore = null;
   const renderRail = () => {
-    const top = document.querySelector('[data-testid="navigation-bar"] > [data-testid="navigation-bar-top-section"]');
+    const top = window.__ligmaDom.find('[data-testid="navigation-bar"] > [data-testid="navigation-bar-top-section"]');
     let rail = document.getElementById("ligma-rail");
     if (!top) {
       rail?.remove();
@@ -1379,8 +1394,11 @@ const PAGE_JS: &str = r##"(() => {
     // Not while a button is being dragged
     if (dragging) return;
     const types = railTypes();
+    const all = core ? savedPlugins(core, types) : NONE;
+    const from = [top, all, plugins, railShows, types.join(), storedOrder(), rail?.childElementCount];
+    if (rail?.previousElementSibling === top && same(from, railFrom)) return;
     const dev = railShows.plugins ? plugins.filter((plugin) => plugin.editorTypes.some((type) => types.includes(type))) : [];
-    const saved = (core ? savedPlugins(core, types) : []).filter((plugin) => railShows[isWidget(plugin) ? "widgets" : "plugins"]);
+    const saved = all.filter((plugin) => railShows[isWidget(plugin) ? "widgets" : "plugins"]);
     const state = JSON.stringify([dev, saved.map((plugin) => [plugin.plugin_id, plugin.name, plugin.redirect_icon_url, plugin.installed_by, plugin.current_plugin_version_id])]);
     const entries = [
       ...dev.map((plugin) => [`dev:${plugin.manifest}`, () => devRailButton(plugin)]),
@@ -1399,7 +1417,10 @@ const PAGE_JS: &str = r##"(() => {
     }
     const keys = entries.map(([key]) => key);
     const shown = rail ? railButtons(rail).map((button) => button.dataset.ligmaKey) : [];
-    if (rail?.previousElementSibling === top && state === railDrawn && JSON.stringify(shown) === JSON.stringify(keys)) return;
+    if (rail?.previousElementSibling === top && state === railDrawn && JSON.stringify(shown) === JSON.stringify(keys)) {
+      railFrom = from;
+      return;
+    }
     railDrawn = state;
     harvestRail(top);
     if (!rail) {
@@ -1419,9 +1440,16 @@ const PAGE_JS: &str = r##"(() => {
   // storage, for every file and tab; plugins not in this editor keep their
   // places after the ones in it
   const ORDER_KEY = "ligma-rail-order";
+  const storedOrder = () => {
+    try {
+      return localStorage.getItem(ORDER_KEY);
+    } catch {
+      return null;
+    }
+  };
   const railOrder = () => {
     try {
-      const order = JSON.parse(localStorage.getItem(ORDER_KEY));
+      const order = JSON.parse(storedOrder());
       return Array.isArray(order) ? order : [];
     } catch {
       return [];
@@ -1512,7 +1540,7 @@ const PAGE_JS: &str = r##"(() => {
       document.head.append(Object.assign(el("style"), { id: "ligma-dev-style", textContent: STYLE }));
     }
     renderRail();
-    const tab = document.querySelector('[data-testid="tab-extensions"]');
+    const tab = window.__ligmaDom.find(TAB);
     // Just opened on All: over to Plugins & widgets, if so set. Opened on
     // another tab (Assets), it stays there
     const opened = !!tab && !actionsOpen;
