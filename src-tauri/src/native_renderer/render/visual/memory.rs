@@ -1003,6 +1003,41 @@ fn clearing_many() {
     // Two to spare, and what the next are cleared from
     assert!(left <= 8, "{test}: {left} command allocators are kept once the next are cleared, of {most}");
 }
+
+/// A heap several things share stays as long as anything placed in it does,
+/// though nothing else holds it. Skia gives back the place of what Vello may
+/// still be drawing with, which can be the last in its heap
+#[test]
+fn heaps_stay_with_whats_in_them() {
+    use std::sync::atomic::AtomicUsize;
+    use windows::Win32::Graphics::Direct3D::ID3DDestructionNotifier;
+    unsafe extern "system" fn gone(count: *mut std::ffi::c_void) {
+        unsafe { &*count.cast::<AtomicUsize>() }.fetch_add(1, Ordering::SeqCst);
+    }
+    static GONE: AtomicUsize = AtomicUsize::new(0);
+    let device = Device::open().unwrap().device;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 256,
+        Height: 256,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    let heap_desc = D3D12_HEAP_DESC { SizeInBytes: 1 << 20, Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, ..Default::default() };
+    let (mut heap, mut texture) = (None::<ID3D12Heap>, None::<ID3D12Resource>);
+    unsafe { device.CreateHeap(&heap_desc, &mut heap) }.unwrap();
+    let heap = heap.unwrap();
+    unsafe { device.CreatePlacedResource(&heap, 0, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut texture) }.unwrap();
+    unsafe { heap.cast::<ID3DDestructionNotifier>().unwrap().RegisterDestructionCallback(Some(gone), std::ptr::from_ref(&GONE).cast_mut().cast()) }.unwrap();
+    drop(heap);
+    assert_eq!(GONE.load(Ordering::SeqCst), 0, "memory::heaps_stay_with_whats_in_them: the heap went before what's in it");
+    drop(texture);
+    assert_eq!(GONE.load(Ordering::SeqCst), 1, "memory::heaps_stay_with_whats_in_them: the heap's never let go of");
+}
+
 /// The event the GPU says it's done with stays till the renderer lets go of
 /// it, which sets it then: closed as nothing listened any more, another's
 /// that had its number since was set instead

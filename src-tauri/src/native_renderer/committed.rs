@@ -367,7 +367,11 @@ pub fn clear_in_test(device: &ID3D12Device, queue: &ID3D12CommandQueue, resource
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
-    (most, clears.allocators.len())
+    let left = clears.allocators.len();
+    // It's done with those since it last signalled too, before they go
+    unsafe { queue.Signal(&clears.fence, clears.sent + 1) }.unwrap();
+    unsafe { clears.fence.SetEventOnCompletion(clears.sent + 1, Default::default()) }.unwrap();
+    (most, left)
 }
 
 /// A barrier taking all of `resource`, borrowed, from `before` to `after`
