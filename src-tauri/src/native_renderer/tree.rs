@@ -24,7 +24,7 @@ use skia_safe::{
 
 use super::adjust::Adjust;
 use super::draw::{self, Counts, Img, Kit, MAX_SIGMA};
-use super::rt::{self, Forest, IdMap, MaskOpType, Node, Op, PaintType, Schema};
+use super::rt::{self, Forest, HashWrite, IdMap, MaskOpType, Node, Op, PaintType, Schema};
 use super::scene::Rgba;
 use super::spatial;
 
@@ -575,16 +575,6 @@ const fn split_at() -> u32 {
 /// encoding them for Vello again takes milliseconds each time
 const SPLIT_POINTS: u32 = 50_000;
 
-/// Feeds what's written to a hasher
-struct HashWrite<'a>(&'a mut std::collections::hash_map::DefaultHasher);
-
-impl std::fmt::Write for HashWrite<'_> {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        self.0.write(s.as_bytes());
-        Ok(())
-    }
-}
-
 /// A hash of what `node` draws of itself, by everything of it but the
 /// nodes it refers to, see `Tree::contents`
 /// What `node` draws of itself, and that but for its matrix
@@ -638,36 +628,14 @@ fn own_hash(node: &Node) -> (u64, u64) {
         HashWrite(&mut hasher),
         "{op:?}{paint_size:?}{stroke_mode:?}{bg_blur_expansion_for_frame_fill:?}{is_created_from_brush:?}{blend_mode:?}{opacity:?}{mask_op:?}{color:?}{radius:?}{ext:?}{extra:?}"
     );
-    // Paths and glyphs by their bits, as written out as text they took
-    // over a second of a big file's whole scene. How many of each kind
-    // first, so a fill moved to the strokes changes the hash
+    // Paths by their bits, as written out as text they took over a second
+    // of a big file's whole scene. How many of each kind first, so a fill
+    // moved to the strokes changes the hash
     (geometry.is_some(), fill_geometries.len(), stroke_geometries.len()).hash(&mut hasher);
     for geometry in geometry.iter().chain(fill_geometries).chain(stroke_geometries) {
-        let rt::Geometry { path, paints, glyph_batch, glyph_metadata, extra } = geometry;
-        path.as_deref().map(path_hash).hash(&mut hasher);
+        let rt::Geometry { path, paints, glyphs, extra } = geometry;
+        (path.as_deref().map(rt::Path::content), glyphs).hash(&mut hasher);
         let _ = write!(HashWrite(&mut hasher), "{paints:?}{extra:?}");
-        for rt::GlyphMetadata { advance, rotation, extra } in glyph_metadata {
-            floats(&mut hasher, &[advance.unwrap_or(f32::NAN), rotation.unwrap_or(f32::NAN)]);
-            if !extra.is_empty() {
-                let _ = write!(HashWrite(&mut hasher), "{extra:?}");
-            }
-        }
-        if let Some(batch) = glyph_batch {
-            let rt::GlyphBatch { glyphs, decoration_paths, should_round_y, extra } = &**batch;
-            let _ = write!(HashWrite(&mut hasher), "{should_round_y:?}{extra:?}");
-            for rt::Glyph { path, position, font_size, rotation, style_id, emoji_paints, preserve_fractional_y, extra } in glyphs {
-                path.as_deref().map(path_hash).hash(&mut hasher);
-                let [x, y] = position.unwrap_or([f32::NAN; 2]);
-                floats(&mut hasher, &[x, y, font_size.unwrap_or(f32::NAN), rotation.unwrap_or(f32::NAN)]);
-                (style_id, preserve_fractional_y).hash(&mut hasher);
-                if !emoji_paints.is_empty() || !extra.is_empty() {
-                    let _ = write!(HashWrite(&mut hasher), "{emoji_paints:?}{extra:?}");
-                }
-            }
-            for path in decoration_paths {
-                path_hash(path).hash(&mut hasher);
-            }
-        }
         0xfeu8.hash(&mut hasher);
     }
     (children.len(), child.is_some(), alpha_node.is_some(), color_node.is_some()).hash(&mut hasher);
@@ -677,28 +645,6 @@ fn own_hash(node: &Node) -> (u64, u64) {
     across.hash(&mut hasher);
     let _ = write!(HashWrite(&mut hasher), "{transform:?}");
     (hasher.finish(), free)
-}
-
-/// A hash of a path's outline: Figma's own, when it sends one
-fn path_hash(path: &rt::Path) -> u64 {
-    if let Some(hash) = path.content_hash {
-        return hash;
-    }
-    let rt::Path { fill_rule, outline, metadata, content_hash: _, extra } = path;
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    let _ = std::fmt::Write::write_fmt(&mut HashWrite(&mut hasher), format_args!("{fill_rule:?}{metadata:?}{extra:?}"));
-    for verb in outline.verbs() {
-        hasher.write_u8(*verb as u8);
-    }
-    let points = outline.points();
-    // SAFETY: a `Point` is two f32s
-    floats(&mut hasher, unsafe { std::slice::from_raw_parts(points.as_ptr().cast::<f32>(), points.len() * 2) });
-    hasher.finish()
-}
-
-fn floats(hasher: &mut std::collections::hash_map::DefaultHasher, values: &[f32]) {
-    // SAFETY: any f32's bytes are 4 u8s
-    hasher.write(unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values)) });
 }
 
 /// Nested nodes drawn at most, against a tree that refers to itself

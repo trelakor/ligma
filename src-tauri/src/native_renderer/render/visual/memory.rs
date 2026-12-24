@@ -821,14 +821,15 @@ unsafe impl GlobalAlloc for Counted {
 }
 
 /// A scene's paths are held by Skia alone, not again by the tree or by what
-/// draws them, against what Figma sent of it
+/// draws them, and glyphs, which nothing draws, not at all, against what
+/// Figma sent of it
 #[test]
 fn paths_held_once() {
     let test = "memory::paths_held_once";
     // All but paths takes more of the second
-    for (name, most) in [("text", 1.0), ("interface", 1.7)] {
+    for (name, most_held, most) in [("text", 0.4, 1.0), ("interface", 1.1, 1.7)] {
         let fixture = Fixture::open(&data().join(format!("scenes/{name}.zip")));
-        let most = (fixture.frames[0].len() as f64 * most) as isize;
+        let [most_held, most] = [most_held, most].map(|most| (fixture.frames[0].len() as f64 * most) as isize);
         let frame = Frame::parse(fixture.frames[0].clone()).unwrap();
         let (images, paths) = (HashMap::new(), Paths::default());
         let before = HEAP.get();
@@ -842,8 +843,8 @@ fn paths_held_once() {
         let drawn: Vec<_> = units.iter().map(|unit| encoder.fragment(&unit.place, (unit.bounds.left, unit.bounds.top), 0)).collect();
         drop(encoder);
         let drawing = HEAP.get() - before;
-        println!("{test}: {name}: {scene} bytes held of the scene, {drawing} of drawing {} units, of {most}", drawn.len());
-        assert!(scene > 0 && scene < most, "{name}: the scene holds {scene} bytes, over {most}");
+        println!("{test}: {name}: {scene} bytes held of the scene, of {most_held}, {drawing} of drawing {} units, of {most}", drawn.len());
+        assert!(scene > 0 && scene < most_held, "{name}: the scene holds {scene} bytes, over {most_held}");
         assert!(drawing > 0 && drawing < most, "{name}: drawing holds {drawing} bytes, over {most}");
     }
 }

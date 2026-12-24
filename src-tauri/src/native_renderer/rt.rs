@@ -25,8 +25,10 @@
 // Not wired into the renderer yet
 #![allow(dead_code)]
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
+use std::fmt::Write;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::{Arc, LazyLock};
 
 use skia_safe::{PathVerb, Point};
@@ -459,6 +461,27 @@ impl std::ops::Deref for Extra {
 impl std::fmt::Debug for Extra {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         (**self).fmt(f)
+    }
+}
+
+/// Feeds what's written to a hasher
+pub(super) struct HashWrite<'a>(pub &'a mut DefaultHasher);
+
+impl std::fmt::Write for HashWrite<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.write(s.as_bytes());
+        Ok(())
+    }
+}
+
+fn hash_floats(hasher: &mut DefaultHasher, values: &[f32]) {
+    // SAFETY: any f32's bytes are 4 u8s
+    hasher.write(unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values)) });
+}
+
+fn hash_extra(hasher: &mut DefaultHasher, extra: &Extra) {
+    if !extra.is_empty() {
+        let _ = write!(HashWrite(hasher), "{extra:?}");
     }
 }
 
@@ -1280,6 +1303,23 @@ pub struct Path {
 }
 
 impl Path {
+    /// A hash of its outline: Figma's own, when it sends one
+    pub fn content(&self) -> u64 {
+        if let Some(hash) = self.content_hash {
+            return hash;
+        }
+        let Path { fill_rule, outline, metadata, content_hash: _, extra } = self;
+        let mut hasher = DefaultHasher::new();
+        let _ = write!(HashWrite(&mut hasher), "{fill_rule:?}{metadata:?}{extra:?}");
+        for verb in outline.verbs() {
+            hasher.write_u8(*verb as u8);
+        }
+        let points = outline.points();
+        // SAFETY: a `Point` is two f32s
+        hash_floats(&mut hasher, unsafe { std::slice::from_raw_parts(points.as_ptr().cast::<f32>(), points.len() * 2) });
+        hasher.finish()
+    }
+
     fn fill_type(&self) -> skia_safe::PathFillType {
         match self.fill_rule {
             Some(WindingRule::Odd) => skia_safe::PathFillType::EvenOdd,
@@ -1409,23 +1449,18 @@ pub struct Glyph {
     pub extra: Extra,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct GlyphMetadata {
-    /// In em
-    pub advance: Option<f32>,
-    pub rotation: Option<f32>,
-    pub extra: Extra,
-}
-
-/// A text fill's glyphs. The fill's own path already holds the laid out
-/// outline, so drawing can ignore these
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct GlyphBatch {
-    pub glyphs: Vec<Glyph>,
-    /// Underlines and strikethroughs
-    pub decoration_paths: Vec<Arc<Path>>,
-    pub should_round_y: bool,
-    pub extra: Extra,
+impl Glyph {
+    fn hash_to(&self, hasher: &mut DefaultHasher) {
+        let Glyph { path, position, font_size, rotation, style_id, emoji_paints, preserve_fractional_y, extra } = self;
+        path.as_deref().map(Path::content).hash(hasher);
+        let [x, y] = position.unwrap_or([f32::NAN; 2]);
+        hash_floats(hasher, &[x, y, font_size.unwrap_or(f32::NAN), rotation.unwrap_or(f32::NAN)]);
+        (style_id, preserve_fractional_y).hash(hasher);
+        if !emoji_paints.is_empty() {
+            let _ = write!(HashWrite(hasher), "{emoji_paints:?}");
+        }
+        hash_extra(hasher, extra);
+    }
 }
 
 /// A path and the paints filling it, bottom first
@@ -1433,8 +1468,9 @@ pub struct GlyphBatch {
 pub struct Geometry {
     pub path: Option<Arc<Path>>,
     pub paints: Box<[Arc<Paint>]>,
-    pub glyph_batch: Option<Box<GlyphBatch>>,
-    pub glyph_metadata: Box<[GlyphMetadata]>,
+    /// A hash of a text fill's glyphs, 0 for none, which only say whether
+    /// it changed: its path already holds the laid out outline
+    pub glyphs: u64,
     pub extra: Extra,
 }
 
@@ -2394,35 +2430,63 @@ impl<'a> Frame<'a> {
         Ok(g)
     }
 
-    fn glyph_metadata(&mut self, plan: u32) -> R<GlyphMetadata> {
-        let mut g = GlyphMetadata::default();
-        self.record(plan, |fr, m| {
-            match GlyphMetadataS::of(m) {
-                Some(GlyphMetadataS::Advance) => g.advance = Some(fr.f32_of(m.ty)?),
-                Some(GlyphMetadataS::Rotation) => g.rotation = Some(fr.f32_of(m.ty)?),
-                None => fr.keep(m, &mut g.extra)?,
-            }
-            Ok(())
-        })?;
-        Ok(g)
+    /// Hashes a list, each by `f`, with how many there are
+    fn hashed(&mut self, mut f: impl FnMut(&mut Self, &mut DefaultHasher) -> R<()>) -> R<u64> {
+        let mut hasher = DefaultHasher::new();
+        let n = self.rd.uint()?;
+        n.hash(&mut hasher);
+        for _ in 0..n {
+            f(self, &mut hasher)?;
+        }
+        Ok(hasher.finish())
     }
 
-    fn glyph_batch(&mut self, plan: u32) -> R<GlyphBatch> {
-        let mut b = GlyphBatch::default();
+    fn glyph_metadata(&mut self, plan: u32, hasher: &mut DefaultHasher) -> R<()> {
+        let (mut of, mut extra) = ([f32::NAN; 2], Extra::default());
         self.record(plan, |fr, m| {
-            match GlyphBatchS::of(m) {
-                Some(GlyphBatchS::Glyphs) => b.glyphs = fr.array(|fr| fr.glyph(m.sub))?,
-                Some(GlyphBatchS::DecorationGeometryPathIndices) => b.decoration_paths = fr.paths_of(m.ty)?,
-                Some(GlyphBatchS::ShouldRoundY) => b.should_round_y = fr.bool_of(m.ty)?,
-                None => fr.keep(m, &mut b.extra)?,
+            match GlyphMetadataS::of(m) {
+                Some(GlyphMetadataS::Advance) => of[0] = fr.f32_of(m.ty)?,
+                Some(GlyphMetadataS::Rotation) => of[1] = fr.f32_of(m.ty)?,
+                None => fr.keep(m, &mut extra)?,
             }
             Ok(())
         })?;
-        Ok(b)
+        hash_floats(hasher, &of);
+        hash_extra(hasher, &extra);
+        Ok(())
+    }
+
+    fn glyph_batch(&mut self, plan: u32) -> R<u64> {
+        let (mut glyphs, mut decorations, mut rounds, mut extra) = (0, 0, false, Extra::default());
+        self.record(plan, |fr, m| {
+            match GlyphBatchS::of(m) {
+                Some(GlyphBatchS::Glyphs) => {
+                    glyphs = fr.hashed(|fr, hasher| {
+                        fr.glyph(m.sub)?.hash_to(hasher);
+                        Ok(())
+                    })?
+                }
+                Some(GlyphBatchS::DecorationGeometryPathIndices) => {
+                    decorations = fr.hashed(|fr, hasher| {
+                        let index = fr.u32_of(m.ty)?;
+                        fr.path_ref(index)?.content().hash(hasher);
+                        Ok(())
+                    })?
+                }
+                Some(GlyphBatchS::ShouldRoundY) => rounds = fr.bool_of(m.ty)?,
+                None => fr.keep(m, &mut extra)?,
+            }
+            Ok(())
+        })?;
+        let mut hasher = DefaultHasher::new();
+        (glyphs, decorations, rounds).hash(&mut hasher);
+        hash_extra(&mut hasher, &extra);
+        Ok(hasher.finish())
     }
 
     fn geometry(&mut self, plan: u32) -> R<Geometry> {
         let mut g = Geometry::default();
+        let mut glyphs = [0; 2];
         self.record(plan, |fr, m| {
             match GeometryS::of(m) {
                 Some(GeometryS::PathIndex) => {
@@ -2430,12 +2494,17 @@ impl<'a> Frame<'a> {
                     g.path = Some(fr.path_ref(i)?);
                 }
                 Some(GeometryS::PaintIndices) => g.paints = fr.paints_of(m.ty)?.into(),
-                Some(GeometryS::GlyphBatch) => g.glyph_batch = Some(Box::new(fr.glyph_batch(m.sub)?)),
-                Some(GeometryS::GlyphMetadata) => g.glyph_metadata = fr.array(|fr| fr.glyph_metadata(m.sub))?.into(),
+                Some(GeometryS::GlyphBatch) => glyphs[0] = fr.glyph_batch(m.sub)?,
+                Some(GeometryS::GlyphMetadata) => glyphs[1] = fr.hashed(|fr, hasher| fr.glyph_metadata(m.sub, hasher))?,
                 None => fr.keep(m, &mut g.extra)?,
             }
             Ok(())
         })?;
+        if glyphs != [0; 2] {
+            let mut hasher = DefaultHasher::new();
+            glyphs.hash(&mut hasher);
+            g.glyphs = hasher.finish();
+        }
         Ok(g)
     }
 
@@ -3201,13 +3270,9 @@ mod tests {
         assert_eq!(p.image.as_ref().unwrap().hex(), "7b01a39d30dcafb15e6a3027bd702f6d54e91fe1");
         assert_eq!(p.image_scale_mode, Some(ImageScaleMode::Tile));
 
-        // Text (21:6): glyphs at its font size
+        // Text (21:6)
         at(22, [1.0, 0.0, 89.0, 0.0, 1.0, 926.0], 0.01);
-        let n = node(22);
-        let batch = n.geometry.as_ref().unwrap().glyph_batch.as_ref().unwrap();
-        assert!(!batch.glyphs.is_empty());
-        assert_eq!(batch.glyphs[0].font_size, Some(53.0));
-        assert!(batch.glyphs.iter().all(|g| g.path.is_some()));
+        assert_ne!(node(22).geometry.as_ref().unwrap().glyphs, 0);
 
         // Noise effect (2771:730)
         let n = node(12403);
