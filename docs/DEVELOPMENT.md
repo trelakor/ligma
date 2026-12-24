@@ -48,6 +48,10 @@ The stand-ins only call Ligma as Figma did when they were written, so check in a
 
 `npm run test:page` runs `page_hook.js` and `page.js` in node alone, against stand-ins for the page. It checks that frames reach Ligma as Figma made them, and that nothing there holds Figma's page up or keeps memory longer than it's needed. Run it after any change to either, it takes a few seconds
 
+`npm run test:scripts` runs all the other scripts Ligma adds to Figma's page in a hidden Edge or Chrome that reaches no network, against a stand-in for the page. It checks that what they add still comes and goes with Figma's own, and that they search, measure, look up and write next to nothing while the page is edited, left alone, panned or hidden, then lists the time each took. Run it after any change to one of them, it takes under a minute. `npm run test:scripts -- main` runs those of a git ref instead, to compare with, and `ALL=1` turns on the settings that are off at first
+
+Figma's page changes all the time, so a script that looks for something in it as it changes uses `window.__ligmaDom` (`dom.rs`) rather than `document.querySelector` and an observer of its own
+
 ## Testing what the native renderer draws
 
 `npm run test:renderer` draws pages and edits recorded from Figma with Ligma's renderer, in a window that's never shown, and checks every pixel. Run it after any change to the renderer. All of it takes about eight minutes on Windows, at idle priority so the computer stays usable, and part of it seconds:
