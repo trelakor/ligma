@@ -385,6 +385,58 @@ fn images_zoomed_away_from() {
     });
 }
 
+/// Far out, images custom effects ran on go soon after those have, though
+/// there's room for them, not once the view's been left alone for long
+#[test]
+fn images_shaders_ran_on_soon() {
+    if super::software() {
+        return;
+    }
+    let test = "memory::images_shaders_ran_on_soon";
+    open("scenes/shaders", true, |open| {
+        open.stage.forget();
+        let stage = open.start(Look::new(-10.0, -10.0, 0.05, (1100, 900)));
+        let soon = held_soon(stage);
+        let shown = stage.still();
+        let left = stage.sleep() >> 10;
+        println!("{test}: {soon} KB of images soon after opening, {left} KB left alone for long");
+        assert!(soon <= left + 400, "{test}: {soon} KB of images are kept, where {left} KB are needed");
+        check(test, &stage.still(), "before that", &shown, &Allow { most: 1, some: 0, line: 0 });
+    });
+}
+
+/// Zooming out elsewhere in a frame, an image of it that's far off is made as
+/// small as tiles that far draw it, though the frame's still in view, and is
+/// sharp again back where it is
+#[test]
+fn images_zoomed_past() {
+    let test = "memory::images_zoomed_past";
+    let size = (200, 100);
+    let (photo, away) = (Look::new(700.0, 300.0, 4.0, size), Look::new(10.0, 10.0, 0.95, size));
+    let _budget = Budget::of(1 << 20);
+    open("scenes/interface", true, |open| {
+        let fixture = open.fixture.clone();
+        // Many times bigger than it's shown, as photos are
+        open.stage.add_images(&fixture.enlarged(4));
+        open.stage.forget();
+        let stage = open.start(photo);
+        let shown = stage.still();
+        let before = stats().lock().unwrap().image_bytes >> 10;
+        let mut least = before;
+        for step in 0..150 {
+            stage.look(away.zoomed(0.95 - step as f64 * 0.0036));
+            std::thread::sleep(Duration::from_millis(8));
+            least = least.min(stats().lock().unwrap().image_bytes >> 10);
+        }
+        println!("{test}: {before} KB of images seen, {least} KB kept zooming elsewhere in the frame");
+        assert!(least * 2 <= before, "{test}: {least} KB of images are kept zooming elsewhere in the frame, of {before} KB seen");
+        stage.look(photo);
+        check(test, &stage.still(), "back there", &shown, &Allow { most: 1, some: 0, line: 0 });
+        stage.add_images(&fixture);
+        stage.forget();
+    });
+}
+
 /// With far less room than what's in view takes, drawing still comes to an
 /// end, rather than images made smaller and had again over and over
 #[test]

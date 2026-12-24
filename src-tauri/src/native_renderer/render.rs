@@ -1163,6 +1163,10 @@ const HEADROOM: u64 = 48 << 20;
 const UNUSED: Duration = Duration::from_millis(250);
 /// How often images past the budget are let go while the view moves
 const FIT_SOON: Duration = Duration::from_millis(250);
+/// Or once this many bytes more have come since, though not sooner than
+/// this after the last time: a hundred megabytes and more came between two
+const FIT_GREW: usize = 32 << 20;
+const FIT_AGAIN: Duration = Duration::from_millis(30);
 /// Images let go are kept this many pixels on their longest side, so
 /// there's something to show where they're drawn till they come again
 const PLACEHOLDER: i32 = 256;
@@ -2093,6 +2097,8 @@ pub struct Painter {
     lessened: std::collections::HashSet<String>,
     /// Bytes of images had again after being let go since the view rested
     images_back: usize,
+    /// Bytes of images as they were last fitted to it
+    fitted_to: usize,
     /// Where units were drawn without images or effects not here yet, or
     /// with them at another size, by image: drawn again once they come,
     /// though the pictures that drew them may have gone by then
@@ -2306,6 +2312,7 @@ impl Painter {
             effect_images: HashMap::new(),
             lessened: Default::default(),
             images_back: 0,
+            fitted_to: 0,
             waiting_areas: HashMap::new(),
             image_units: HashMap::new(),
             versions: Default::default(),
@@ -2480,7 +2487,7 @@ impl Painter {
                 if self.zoom.1.elapsed() >= SETTLE && self.fitted.elapsed() > Duration::from_secs(1) {
                     self.fitted = Instant::now();
                     self.fit_images(false);
-                } else if self.fitted.elapsed() > FIT_SOON && self.images_held() > self.images_budget() {
+                } else if self.fit_due() {
                     // Past the budget as more come into view, those it's
                     // left behind go at once, zooming too, not a second on
                     self.fitted = Instant::now();
@@ -7002,6 +7009,16 @@ impl Painter {
         self.images.iter().filter(|(key, img)| !key.starts_with(EFFECT) || seen.insert(img.image.unique_id())).map(|(_, img)| img.bytes()).sum()
     }
 
+    /// Whether images past the budget are to be let go of while the view moves
+    fn fit_due(&self) -> bool {
+        let since = self.fitted.elapsed();
+        if since < FIT_AGAIN {
+            return false;
+        }
+        let (held, budget) = (self.images_held(), self.images_budget());
+        held > budget && (since > FIT_SOON || held > budget.max(seen_most()) && held > self.fitted_to + FIT_GREW)
+    }
+
     /// Holds the process's GPU memory to what it takes at rest and a little
     /// more: past that, what's kept only in case it's needed again goes,
     /// Skia's spares, textures kept to use again, tiles out of view and
@@ -7039,7 +7056,7 @@ impl Painter {
             self.gpu.context.perform_deferred_cleanup(UNUSED, None);
             super::committed::tidy();
         }
-        if self.fitted.elapsed() > FIT_SOON && self.images_held() > self.images_budget() {
+        if self.fit_due() {
             self.fitted = Instant::now();
             self.fit_images(true);
         }
@@ -7084,6 +7101,7 @@ impl Painter {
     /// nowhere near the view go
     fn fit_images(&mut self, soon: bool) {
         self.fit_images_to(self.images_budget(), soon);
+        self.fitted_to = self.images_held();
     }
 
     /// `fit_images` within `budget`, which with none is what the view and
@@ -7145,6 +7163,9 @@ impl Painter {
         // draw the others at
         let mut fine_use: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut coarse_need: HashMap<String, f64> = HashMap::new();
+        // And what Vello's draw those at, an image drawn bigger further off
+        // apart from that
+        let mut fine_need: HashMap<String, f64> = HashMap::new();
         for (&(slot, section, level, _), recorded) in &self.pictures {
             let Some(&(shown, close)) = near_units.get(&(slot, section)) else {
                 continue;
@@ -7188,6 +7209,8 @@ impl Painter {
                 }
                 if close {
                     fine_use.insert(key.clone());
+                    let entry = fine_need.entry(key.clone()).or_insert(0.0);
+                    *entry = entry.max(width * (px / drawn_px.max(1e-6)) as f64);
                 } else {
                     let entry = coarse_need.entry(key.clone()).or_insert(0.0);
                     *entry = entry.max(width * (coarse_px / drawn_px.max(1e-6)).min(1.0) as f64);
@@ -7211,6 +7234,23 @@ impl Painter {
         // full size however far out the view is, a file's worth of them each
         // time it's opened. They're had again first if they do run again
         let ran = |effect: &str, on: &EffectImages| (budget == 0 || on.at.elapsed() >= if on.again { NEEDED_FOR } else { RAN_ONCE_FOR }) && !self.effects_waiting.iter().any(|(waiting, ..)| waiting == effect);
+        // What effects yet to run take, or one's images would go as the
+        // others it waits on come, and it'd never run
+        let mut waited: std::collections::HashSet<String> = self.effects_waiting.iter().flat_map(|(.., on)| on).cloned().collect();
+        // And what those that have ran on, with how wide the view shows it,
+        // as it is or through them, which ran at a pixel a unit
+        let mut ran_on: HashMap<String, f64> = HashMap::new();
+        for (effect, on) in &self.effect_images {
+            if !ran(effect, on) {
+                waited.extend(on.images.iter().map(|(key, _)| key.clone()));
+                continue;
+            }
+            let through = if need_now.contains_key(effect) { px as f64 } else { 0.0 };
+            for (key, width) in &on.images {
+                let shown = ran_on.entry(key.clone()).or_insert_with(|| need_now.get(key).copied().unwrap_or(0.0));
+                *shown = shown.max(width * through);
+            }
+        }
         for (effect, on) in &self.effect_images {
             if !need.contains_key(effect) || total > budget && ran(effect, on) {
                 continue;
@@ -7291,20 +7331,40 @@ impl Painter {
             }
             self.forget_images(&gone);
         }
+        let mut halve: Vec<(String, f64, bool)> = Vec::new();
+        // However much room is left, those effects have run on that are many
+        // times what the view shows of them, as far out: a single one can be
+        // 90 MB, for what's a few pixels wide. Closer they're kept, as there
+        // effects are edited, and run again each time
+        if budget > 0 {
+            let mut gone = Vec::new();
+            for (key, width) in ran_on.into_iter().filter(|(key, _)| !waited.contains(key) && !key.starts_with(RENDER) && !key.starts_with(EFFECT)) {
+                let Some(img) = self.images.get(&key) else { continue };
+                let kept = img.image.width().max(img.image.height()) as f64;
+                let fits = if width > 0.0 { fitted(img.original, width) as f64 } else { PLACEHOLDER as f64 };
+                if kept < fits * 4.0 {
+                    continue;
+                }
+                if width > 0.0 {
+                    total = total.saturating_sub((img.bytes() as f64 * (1.0 - (fits / kept).powi(2))) as usize);
+                    halve.push((key, width, true));
+                } else {
+                    total = self.shrink(&key, total);
+                    gone.push(key);
+                }
+            }
+            self.forget_images(&gone);
+        }
         // Zooming, the same for those seen lately. At rest and panning they're
         // made smaller below, at less cost
         let zooming = !SETTLE.saturating_sub(self.zoom.1.elapsed()).is_zero();
         let most = budget.max(seen_most());
         if zooming && budget > 0 && total > most {
             let started = Instant::now();
-            // What effects yet to run take, or one's images would go as the
-            // others it waits on come, and it'd never run
-            let waited: std::collections::HashSet<&String> = self
-                .effects_waiting
-                .iter()
-                .flat_map(|(effect, _, on)| on.iter().chain(self.effect_images.get(effect).into_iter().flat_map(|taken| taken.images.iter().map(|(key, _)| key))))
-                .collect();
-            let near = |key: &String| need_now.contains_key(key) || waited.contains(key) || seen_at.get(key).is_some_and(|at| at.elapsed() < JUST_SEEN);
+            // Images by where each is, as a frame of many is one unit, near
+            // the view though most of them are far off
+            let there = |key: &String| if key.starts_with(EFFECT) { need_now.contains_key(key) } else { in_view_now.contains(key) };
+            let near = |key: &String| there(key) || waited.contains(key) || seen_at.get(key).is_some_and(|at| at.elapsed() < JUST_SEEN);
             // What custom effects drew only with all it's kept under, as below
             let in_use: std::collections::HashSet<u32> = self.images.iter().filter(|(key, _)| key.starts_with(EFFECT) && near(key)).map(|(_, img)| img.image.unique_id()).collect();
             let mut once = std::collections::HashSet::new();
@@ -7320,6 +7380,19 @@ impl Painter {
             for (_, _, key) in aside {
                 if total <= most || started.elapsed() >= MAKE_SMALLER_A_PASS {
                     break;
+                }
+                // Tiles around the view draw it still: as big as those take
+                // it, with a step to spare next to the view
+                let width = fine_need.get(&key).map_or(0.0, |width| width * 2.0).max(coarse_need.get(&key).copied().unwrap_or(0.0));
+                if width > 0.0 && !key.starts_with(EFFECT) {
+                    let Some(img) = self.images.get(&key) else { continue };
+                    let (kept, fits) = (img.image.width().max(img.image.height()) as f64, fitted(img.original, width) as f64);
+                    if kept > fits {
+                        total = total.saturating_sub((img.bytes() as f64 * (1.0 - (fits / kept).powi(2))) as usize);
+                        self.needed.remove(&key);
+                        halve.push((key, width, true));
+                    }
+                    continue;
                 }
                 total = self.shrink_shared(&key, total, &mut gone);
                 self.needed.remove(&key);
@@ -7344,7 +7417,6 @@ impl Painter {
                 *widest = widest.max(width);
             }
         }
-        let mut halve: Vec<(String, f64, bool)> = Vec::new();
         for (key, width) in shown {
             let Some(img) = self.images.get(&key) else { continue };
             if key.starts_with(RENDER) || key.starts_with(EFFECT) || img.stale {
