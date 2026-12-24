@@ -39,6 +39,31 @@ fn moved(start: Look, at: f64) -> Option<Look> {
     (t < 3.5).then(|| look.zoomed(start.scale * zoom))
 }
 
+/// Where the view is `at` seconds into a tour of what `start` shows, from
+/// all of the page into one place, about it, out and on to the next
+fn toured(start: Look, at: f64) -> Option<Look> {
+    const INTO: f64 = 0.65;
+    const ABOUT: f64 = 1.4;
+    const OUT: f64 = 0.5;
+    // Parts of the view across and down
+    const PLACES: [(f64, f64); 7] = [(0.1, 0.2), (0.4, 0.25), (0.75, 0.15), (0.85, 0.55), (0.5, 0.6), (0.2, 0.7), (0.6, 0.9)];
+    let lap = INTO + ABOUT + OUT;
+    let (across, down) = PLACES[(at / lap) as usize % PLACES.len()];
+    let (t, near, far) = (at % lap, 1.0f64, 0.0156f64);
+    let wide = (start.size.0 as f64, start.size.1 as f64);
+    let (mut x, mut y) = (start.x + across * wide.0 / start.scale, start.y + down * wide.1 / start.scale);
+    let scale = if t < INTO {
+        far * (near / far).powf(t / INTO)
+    } else if t < INTO + ABOUT {
+        let turn = (t - INTO) / ABOUT * std::f64::consts::TAU;
+        (x, y) = (x + 0.35 * 2500.0 * turn.sin(), y + 0.25 * 2500.0 * (2.0 * turn).sin());
+        near
+    } else {
+        near * (0.05 / near).powf((t - INTO - ABOUT) / OUT)
+    };
+    Some(Look { x: x - wide.0 / 2.0 / scale, y: y - wide.1 / 2.0 / scale, scale, ..start })
+}
+
 /// Half, most of 20, of 100, and the longest
 fn spread(mut all: Vec<f64>) -> String {
     all.sort_by(f64::total_cmp);
@@ -73,7 +98,7 @@ fn private_bytes() -> u64 {
     memory.PrivateUsage as u64
 }
 
-fn moving(what: &str, stage: &mut Stage, start: Look, lasts: f64) {
+fn moving(what: &str, stage: &mut Stage, path: impl Fn(f64) -> Option<Look>, lasts: f64) {
     let since = |stage: &Stage| (stage.images.asked.load(Ordering::Relaxed), RAN_OUT.load(Ordering::Relaxed));
     let before = since(stage);
     PASSES.lock().unwrap().replace(Vec::new());
@@ -90,7 +115,7 @@ fn moving(what: &str, stage: &mut Stage, start: Look, lasts: f64) {
         });
         let mut next = began;
         while began.elapsed().as_secs_f64() < lasts {
-            if let Some(look) = moved(start, (next - began).as_secs_f64()) {
+            if let Some(look) = path((next - began).as_secs_f64()) {
                 stage.look(look);
                 sent.push((stage.sent(), Instant::now()));
             }
@@ -243,9 +268,14 @@ fn steady() {
         // Started with nothing of it drawn or had, as a file just opened
         open(&scene, true, |open| {
             let stage = open.start(look);
-            moving("opening", stage, look, lasts("LIGMA_VISUAL_OPENING", 16.0));
+            moving("opening", stage, |at| moved(look, at), lasts("LIGMA_VISUAL_OPENING", 16.0));
             stage.rest(Till::Shown);
-            moving("settled", stage, look, lasts("LIGMA_VISUAL_SETTLED", 16.0));
+            moving("settled", stage, |at| moved(look, at), lasts("LIGMA_VISUAL_SETTLED", 16.0));
+            let touring = lasts("LIGMA_VISUAL_TOUR", 0.0);
+            if touring > 0.0 {
+                stage.rest(Till::Shown);
+                moving("tour", stage, |at| toured(look, at), touring);
+            }
             stage.rest(Till::Still);
             let (by_thread, cpu, began) = (threads(), cpu_time(), Instant::now());
             PASSES.lock().unwrap().replace(Vec::new());
