@@ -1180,6 +1180,8 @@ const JUST_SEEN: Duration = Duration::from_millis(300);
 const HEADROOM: u64 = 48 << 20;
 /// How long Skia keeps what it could use again but hasn't while drawing
 const UNUSED: Duration = Duration::from_millis(250);
+/// Bytes of that at most while Vello draws, see `let_go_of_unused`
+const UNUSED_MOST: usize = 24 << 20;
 /// How often images past the budget are let go while the view moves
 const FIT_SOON: Duration = Duration::from_millis(250);
 /// Or once this many bytes more have come since, though not sooner than
@@ -1735,8 +1737,8 @@ impl Gpu {
         gpu::surfaces::render_target(&mut self.context, gpu::Budgeted::Yes, &info, samples, SurfaceOrigin::TopLeft, None, false, None)
     }
 
-    /// A surface outside Skia's cache, whose memory goes as soon as nothing
-    /// holds it, rather than staying in the cache to be used again
+    /// A surface outside Skia's budget till nothing holds it, when it's kept
+    /// to be used again as any other, see `let_go_of_unused`
     fn own_surface(&mut self, width: i32, height: i32, samples: usize) -> Option<Surface> {
         let info = ImageInfo::new((width, height), ColorType::RGBA8888, AlphaType::Premul, None);
         gpu::surfaces::render_target(&mut self.context, gpu::Budgeted::No, &info, samples, SurfaceOrigin::TopLeft, None, false, None)
@@ -2395,6 +2397,25 @@ impl Painter {
         }
     }
 
+    /// Skia keeps all that's let go of to use again, surfaces and images
+    /// outside its budget too, which few of are ever the same size: effects'
+    /// inputs once read, images a sharper or smaller one replaced, and what
+    /// they were uploaded through. As a file opens hundreds of megabytes of
+    /// it came within half a second, so past `UNUSED_MOST` what's been
+    /// unused longest goes as soon as the GPU's done with it. Not where
+    /// Skia draws the view, which uses its layers and masks again
+    fn let_go_of_unused(&mut self) {
+        if self.vello.is_none() {
+            return;
+        }
+        let unused = self.gpu.context.resource_cache_purgeable_bytes();
+        if unused > UNUSED_MOST {
+            let _span = super::span::span("let go of unused");
+            self.gpu.context.purge_unlocked_resource_bytes(unused - UNUSED_MOST, true);
+        }
+        super::committed::tidy();
+    }
+
     pub fn run(mut self, messages: Receiver<Msg>) {
         super::present::drawing();
         self.serve(messages);
@@ -2418,10 +2439,11 @@ impl Painter {
             }
             self.bury();
             let reading = self.reading.load(std::sync::atomic::Ordering::Relaxed) > 0;
-            if reading {
+            {
                 let _span = super::span::span("take inputs back");
                 self.gpu.context.check_async_work_completion();
             }
+            self.let_go_of_unused();
             #[cfg(test)]
             {
                 let gone = self.vello.as_ref().map_or(0, |vello| vello.pictures_gone(&self.images));

@@ -20,7 +20,7 @@ use super::super::super::rt::Schema;
 use super::super::super::stats;
 use super::super::super::tree::{Frame, Tree};
 use super::super::super::vello::{Encoder, Paths};
-use super::super::{IMAGES_BUDGET, IMAGES_BUDGET_IN_TEST, PLACEHOLDERS, PLACEHOLDERS_IN_TEST};
+use super::super::{HOLDS, IMAGES_BUDGET, IMAGES_BUDGET_IN_TEST, PLACEHOLDERS, PLACEHOLDERS_IN_TEST, UNUSED_MOST};
 use super::{check, data, fail, near, open, Allow, Fixture, Look};
 
 /// Bytes it may keep once nothing's drawn, as its atlases and what it
@@ -382,6 +382,40 @@ fn images_zoomed_away_from() {
         assert!(least * 3 <= before * 2, "{test}: {least} KB of images are kept zooming in elsewhere, of {before} KB seen");
         stage.look(look);
         check(test, &stage.still(), "back there", &shown, &Allow { most: 1, some: 0, line: 0 });
+    });
+}
+
+/// Images made small or sharp again while the view moves leave little of what
+/// they took behind in what Skia keeps to use again, rather than all of it
+/// till nothing's made for a while
+#[test]
+fn images_let_go_of_moving() {
+    let test = "memory::images_let_go_of_moving";
+    let size = (1100, 900);
+    let _budget = Budget::of(1 << 20);
+    open("scenes/images", true, |open| {
+        open.stage.forget();
+        let fixture = open.fixture.clone();
+        open.stage.add_images(&fixture.enlarged(3));
+        let stage = open.start(Look::new(0.0, 0.0, 6.0, size));
+        stage.still();
+        let (mut images, mut unused) = ((usize::MAX, 0), 0);
+        let mut heard = || {
+            let [held, _, skia, _] = HOLDS.each_ref().map(|held| held.load(Ordering::Relaxed) >> 10);
+            images = (images.0.min(held), images.1.max(held));
+            unused = unused.max(skia);
+        };
+        // Over each of them and away, a few times
+        for step in 0..300 {
+            let at = [(0.0, 0.0), (280.0, 0.0), (560.0, 0.0), (0.0, 140.0), (280.0, 140.0), (9000.0, 9000.0)][step / 10 % 6];
+            stage.look(Look::new(at.0 + (step % 10) as f64, at.1, 6.0, size));
+            for _ in 0..4 {
+                std::thread::sleep(Duration::from_millis(2));
+                heard();
+            }
+        }
+        println!("{test}: {} to {} KB of images, at most {unused} KB unused in Skia's cache", images.0, images.1);
+        assert!(unused <= UNUSED_MOST >> 10, "{test}: Skia keeps {unused} KB nothing uses");
     });
 }
 
