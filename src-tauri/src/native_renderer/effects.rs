@@ -317,6 +317,8 @@ fn one(hosted: &mut Hosted, fetch: &Fetch, missing: &mut HashMap<String, (String
     }
     let chain: Vec<(String, String)> = job.chain.iter().map(|(id, params)| (id.clone(), params.to_string())).collect();
     let start = Instant::now();
+    #[cfg(test)]
+    let _timed = super::span::alone("run effects");
     let pixels = host.run(&job.node, &chain, &job.pixels, job.width, job.height, job.scale, 0.0)?;
     let ran = start.elapsed();
     dump(&job, &pixels);

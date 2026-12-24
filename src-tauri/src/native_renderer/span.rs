@@ -83,9 +83,10 @@ pub fn begin() {
 /// A pass as a bench takes it in: when it began, how long it was busy, how
 /// long each step took past those within it, and all of it as traced
 #[cfg(test)]
+#[derive(Clone)]
 pub struct Timed {
-    /// Whether it's of the thread that shows frames
-    pub shows: bool,
+    /// The thread's name
+    pub thread: String,
     pub began: Instant,
     pub took: Duration,
     pub steps: Vec<(&'static str, Duration)>,
@@ -104,6 +105,28 @@ pub fn watched() -> bool {
     false
 }
 
+/// Times what a thread without passes does till dropped, as one named
+/// `name`, while a bench watches
+#[cfg(test)]
+pub struct Alone(Option<Span>);
+
+#[cfg(test)]
+pub fn alone(name: &'static str) -> Alone {
+    Alone(watched().then(|| {
+        begin();
+        span(name)
+    }))
+}
+
+#[cfg(test)]
+impl Drop for Alone {
+    fn drop(&mut self) {
+        if self.0.take().is_some() {
+            end(Duration::ZERO, Duration::ZERO);
+        }
+    }
+}
+
 /// Ends the pass, and how long it was busy, all but `idle`, with where
 /// that went: steps of at least `least` and what their children don't
 /// account for
@@ -116,8 +139,8 @@ pub fn end(least: Duration, idle: Duration) -> Option<(Duration, String)> {
     if let Some(passes) = PASSES.lock().unwrap().as_mut() {
         let within = |node: &Node| node.children.iter().map(|&child| pass.nodes[child].took).sum::<Duration>();
         let steps = pass.nodes.iter().map(|node| (node.name, node.took.saturating_sub(within(node)))).collect();
-        let shows = std::thread::current().name() == Some("native-present");
-        passes.push(Timed { shows, began: pass.began, took: pass.nodes[0].took, steps, tree: out.clone() });
+        let thread = std::thread::current().name().unwrap_or_default().to_string();
+        passes.push(Timed { thread, began: pass.began, took: pass.nodes[0].took, steps, tree: out.clone() });
     }
     Some((pass.nodes[0].took, out))
 }

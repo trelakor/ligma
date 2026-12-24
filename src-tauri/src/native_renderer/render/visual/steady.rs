@@ -91,7 +91,8 @@ fn moving(what: &str, stage: &mut Stage, start: Look, lasts: f64) {
     });
     let cpu = (cpu_time() - cpu) / began.elapsed().as_secs_f64();
     let busiest = busiest(&by_thread, began.elapsed());
-    let (gaps, passes): (Vec<Timed>, Vec<Timed>) = PASSES.lock().unwrap().take().unwrap_or_default().into_iter().partition(|pass| pass.shows);
+    let (gaps, passes): (Vec<Timed>, Vec<Timed>) = PASSES.lock().unwrap().take().unwrap_or_default().into_iter().partition(|pass| pass.thread == "native-present");
+    let (passes, others): (Vec<Timed>, Vec<Timed>) = passes.into_iter().partition(|pass| pass.thread == "native-render");
     // Those as the view rested waited for it to move again
     let gaps: Vec<Timed> = gaps.into_iter().filter(|gap| moves(&sent, gap.began)).collect();
     let shown = SHOWN.lock().unwrap().take().unwrap_or_default();
@@ -115,18 +116,17 @@ fn moving(what: &str, stage: &mut Stage, start: Look, lasts: f64) {
     slowest(began, &passes);
     println!("  what came before the frames that took the longest to come");
     slowest(began, &gaps);
-    beside(&gaps, &passes);
+    beside(&gaps, &[passes, others].concat());
 }
 
-/// What the render thread did for a millisecond or more as frames took over
-/// `LONG` to come, more often than it did as any frame came
+/// What else was done for a millisecond or more as frames took over
+/// `LONG` to come, more often than as any frame came
 fn beside(gaps: &[Timed], passes: &[Timed]) {
     const LONG: Duration = Duration::from_micros(7500);
     let mut steps: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
     let long = gaps.iter().filter(|gap| gap.took > LONG).count();
     for gap in gaps {
-        let from = passes.partition_point(|pass| pass.began + pass.took < gap.began);
-        let at_once = passes[from..].iter().take_while(|pass| pass.began < gap.began + gap.took);
+        let at_once = passes.iter().filter(|pass| pass.began < gap.began + gap.took && pass.began + pass.took > gap.began);
         let did: std::collections::BTreeSet<&str> = at_once.flat_map(|pass| &pass.steps).filter(|(_, took)| took.as_millis() >= 1).map(|(name, _)| *name).collect();
         for name in did {
             let step = steps.entry(name).or_default();

@@ -93,7 +93,10 @@ impl Uploads {
         let mut levels = vec![Level { bytes, row, height }];
         levels.extend(smaller.iter().map(|(bytes, width, height)| Level { bytes, row: width * 4, height: *height }));
         let _purpose = super::gpu_census::purpose("image");
-        let made = copier.lock().unwrap().copy((width, height), &levels);
+        let mut copier = copier.lock().unwrap();
+        #[cfg(test)]
+        let _timed = super::span::alone("copy an image");
+        let made = copier.copy((width, height), &levels);
         match made {
             Ok(texture) => img.uploaded = Some(Uploaded { texture, levels: levels.len() as u32 }),
             Err(error) => log::warn!("native renderer: an image couldn't be copied to the GPU: {error}"),
