@@ -468,9 +468,16 @@ const PARKING = async () => {
     for (let i = 0; i < 400 && parked.now !== count; i++) await wait(20);
     is(parked.now, count, "parked");
   };
+  // Detail that packs to nothing smaller, each byte its own
+  const detail = (i, seed) => (Math.imul(i + seed, 2654435761) >>> 13) & 0x7b;
+  const dense = (width, height, bytes, seed) => Uint8Array.from({ length: width * height * bytes }, (_, i) => detail(i, seed));
+  // Flat colors with a little of it between them, and parts that are blank
   const noise = (width, height, bytes, seed, blank = () => false) => {
     const out = new Uint8Array(width * height * bytes);
-    for (let y = 0, i = 0; y < height; y++) for (let x = 0; x < width; x++) for (let b = 0; b < bytes; b++, i++) if (!blank(x, y)) out[i] = (Math.imul(i + seed, 2654435761) >>> 13) & 0x7b;
+    for (let y = 0, i = 0; y < height; y++)
+      for (let x = 0; x < width; x++)
+        for (let b = 0; b < bytes; b++, i++)
+          if (!blank(x, y)) out[i] = (x * bytes) % 256 < 20 || y % 50 < 2 ? detail(i, seed) : detail((((x * bytes) >> 8) + Math.floor(y / 50) * 7) * 4 + b, seed) | 1;
     return out;
   };
   const fill = (to, data, width, height, bytes, mipLevel = 0) => queue.writeTexture({ texture: to, mipLevel }, data, { bytesPerRow: width * bytes, rowsPerImage: height }, [width, height]);
@@ -543,6 +550,7 @@ const PARKING = async () => {
     ok(full >= 1143 * 1143 * 4 + 700 * 500 * 4, `only ${full} bytes used`);
     await allParked(2);
     await wait(50);
+    is(parked.kinds.unlabelled?.now, 2, "parked, by label");
     ok(window.__ligmaGpuBytes - before < full - 1143 * 1143 * 4, `${window.__ligmaGpuBytes - before} bytes still used of ${full}`);
     is([from.width, from.height, from.usage, from.format], [1143, 1143, drawn, "rgba8unorm"], "what it says of itself");
     const kept = parked.keptMB;
@@ -550,7 +558,7 @@ const PARKING = async () => {
       draw();
       same(await read(target), pixels, `draw ${round}`);
     }
-    return `${parked.freedMB || (full / 1e6).toFixed(1)} MB off the GPU, ${kept} MB kept`;
+    return `${(full / 1e6).toFixed(1)} MB off the GPU, ${kept.toFixed(2)} MB kept`;
   });
   await check("what's in a render target stays under what's drawn over it later", async () => {
     const pair = both({ size: [901, 600] });
@@ -731,6 +739,45 @@ const PARKING = async () => {
     hook.moving = moving;
     is(parked.now, 0, "parked");
     await allParked(1);
+  });
+  await check("one that packs badly stays where it is, and is only looked through again once it's changed", async () => {
+    const pair = both({ size: [1024, 1024], label: "Photo" });
+    const target = texture({ size: [256, 256], label: "Target" });
+    const data = dense(1024, 1024, 4, 21);
+    pair.forEach((one) => fill(one, data, 1024, 1024, 4));
+    const read0 = parked.readMB;
+    for (let i = 0; i < 400 && !parked.dense; i++) await wait(20);
+    const once = parked.readMB - read0;
+    is([parked.kinds.Photo?.dense, parked.kinds.Photo?.now], [1, 0], "left as dense, and parked");
+    ok(once < 1.5, `${once} MB of its 4 were read`);
+    const group = grouped(pair[0].createView());
+    const view = target.createView();
+    pass(view, "clear", (drawing) => (drawing.setPipeline(copying), drawing.setBindGroup(0, group), drawing.draw(3)));
+    // What's drawn of it is as dense
+    for (let i = 0; i < 400 && !parked.kinds.Target?.dense; i++) await wait(20);
+    await wait(1200);
+    is([parked.kinds.Photo.dense, parked.kinds.Target?.dense], [1, 1], "left as dense once drawn with");
+    ok(parked.readMB - read0 - once < 0.5, "it was read again");
+    // The rest of it blank, there's little left to keep
+    const flat = noise(1024, 1024, 4, 22, (x, y) => y > 300);
+    pair.forEach((one) => fill(one, flat, 1024, 1024, 4));
+    await allParked(1);
+    is([parked.kinds.Photo.now, parked.kinds.Photo.dense], [1, 0], "parked once changed, and dense");
+    await alike(pair, "it");
+    return `${once.toFixed(1)} MB of 4.2 read once`;
+  });
+  await check("what repeats across or down packs small, and is as it was", async () => {
+    const down = new Uint8Array(512 * 512 * 4).map((_, i) => detail(i % 2048, 23));
+    const across = new Uint8Array(512 * 512 * 4).map((_, i) => detail((i >> 11) * 4 + (i % 4), 24) | 1);
+    const pairs = [down, across].map((data) => {
+      const pair = both({ size: [512, 512] });
+      pair.forEach((one) => fill(one, data, 512, 512, 4));
+      return pair;
+    });
+    await allParked(2);
+    const { keptMB } = parked;
+    ok(keptMB < 0.1, `${keptMB} MB kept`);
+    for (const pair of pairs) await alike(pair, "it");
   });
   await check("those that can't be put back exactly are left alone", async () => {
     texture({ size: [512, 512], sampleCount: 4, usage: U.RENDER_ATTACHMENT });

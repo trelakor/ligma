@@ -1570,24 +1570,32 @@ onmessage = async (event) => {
   // While Ligma draws the canvas, Figma's main thread draws previews, exports
   // and what its shaders make for a few seconds now and then, and keeps the
   // textures for it for good, 150 MB of them. So one it hasn't used for
-  // `PARK_AFTER` ms is parked: its pixels are copied off the GPU, but for
-  // blank parts, which most of a preview's target is, and it's destroyed. As
+  // `PARK_AFTER` ms is parked: its pixels are copied off the GPU, packed (see
+  // `packed`), as most of a preview's target is blank, and it's destroyed. As
   // Figma next uses it, it's made again with those same pixels, ahead of what
   // uses it. Figma keeps the texture, views and bind groups it has, and those
   // made of the new texture go in their place in each call that takes them.
   // One with a use not submitted yet can't be parked, nor one in a render
   // bundle, as what's in a bundle can't be changed. This is under what stands
-  // in for images below, so it parks the textures they're drawn with too
+  // in for images below, so it parks the textures they're drawn with too.
+  // One that packs to more than a `PARK_WITHIN`th of its size, as photos and
+  // most of what shaders draw do in any way that loses nothing, would only
+  // move from the GPU's memory to the computer's. It stays, `dense`, and
+  // isn't looked through again till something's drawn or copied to it
   const PARK_AFTER = 10000;
-  // Each time one's brought back it waits twice as long, up to this
+  // Each time one's brought back, or found dense, it waits twice as long, up
+  // to this
   const PARK_AT_MOST = 80000;
+  const PARK_WITHIN = 4;
   // Smaller ones aren't worth it, 128 px square
   const PARK_FROM = 65536;
   // Copied off the GPU, and looked through, this much at a time
   const PARK_BAND = 1 << 18;
   // How many there are, what they'd take on the GPU and what their pixels
-  // take off it, and how many were ever parked and brought back
-  hook.parked = { now: 0, freedMB: 0, keptMB: 0, parked: 0, back: 0, backMs: 0, longestMs: 0, failed: 0 };
+  // take off it, those left as they're dense, the same by label (`kinds`),
+  // what was read off the GPU in all, and how many were ever parked and
+  // brought back
+  hook.parked = { now: 0, freedMB: 0, keptMB: 0, dense: 0, denseMB: 0, kinds: {}, readMB: 0, parked: 0, back: 0, backMs: 0, longestMs: 0, failed: 0 };
   try {
     const { createTexture, createBindGroup, createCommandEncoder } = GPUDevice.prototype;
     const { createView, destroy } = GPUTexture.prototype;
@@ -1643,34 +1651,39 @@ onmessage = async (event) => {
       if (own.usage !== usage) Object.defineProperty(texture, "usage", { value: usage });
       own.usage |= GPUTextureUsage.COPY_DST;
       const levels = own.mipLevelCount ?? 1;
+      let size = 0;
+      for (let level = 0; level < levels; level++) size += Math.max(1, of.width >> level) * Math.max(1, of.height >> level) * of.bytes;
       const now = ++clock;
-      const state = { ...of, device: this, on: deviceOf(this), descriptor: own, levels, real: texture, version: 0, pieces: null, last: now, by: null, others: new Set(), seen: 0, since: 0, wait: PARK_AFTER, pinned: false, dead: false };
+      const state = { ...of, device: this, on: deviceOf(this), descriptor: own, levels, size, real: texture, version: 0, pieces: null, last: now, by: null, others: new Set(), seen: 0, since: 0, wait: PARK_AFTER, pinned: false, dense: false, dead: false };
       states.set(texture, state);
       if (!tracked.size) setTimeout(sweep, PARK_AFTER / 5);
       tracked.add(new WeakRef(state));
       return texture;
     };
 
+    const waitLonger = (state) => (state.wait = Math.min(state.wait * 2, PARK_AT_MOST));
     // Made again with its pixels, even as Figma's about to clear it, as it
     // may yet drop the encoder that would
     const bringBack = (state) => {
       const start = performance.now();
       const { device, descriptor, bytes, pieces } = state;
       const texture = createTexture.call(device, descriptor);
-      for (const { level, x, y, width, height, data } of pieces)
-        writeTexture.call(device.queue, { texture, mipLevel: level, origin: [x, y] }, data, { bytesPerRow: width * bytes, rowsPerImage: height }, [width, height]);
+      for (const { level, left, y, wide, height, data } of pieces)
+        writeTexture.call(device.queue, { texture, mipLevel: level, origin: [left / bytes, y] }, unpacked(data, Math.ceil(wide / 4), height), { bytesPerRow: Math.ceil(wide / 4) * 4, rowsPerImage: height }, [wide / bytes, height]);
       state.real = texture;
       state.pieces = null;
       state.version++;
-      state.wait = Math.min(state.wait * 2, PARK_AT_MOST);
+      waitLonger(state);
       const took = performance.now() - start;
       hook.parked.back++;
       hook.parked.backMs += took;
       hook.parked.longestMs = Math.max(hook.parked.longestMs, took);
     };
-    // Its texture for something that uses it now, in an encoder or not
-    const use = (state, by) => {
+    // Its texture for something that uses it now, in an encoder or not, and
+    // may change it (`writes`), as anything may that takes one for storage
+    const use = (state, by, writes) => {
       state.last = ++clock;
+      if (writes || state.descriptor.usage & GPUTextureUsage.STORAGE_BINDING) state.dense = false;
       if (by && by !== state.by) {
         if (state.by && !state.by.submitted) state.others.add(state.by);
         state.by = by;
@@ -1686,17 +1699,17 @@ onmessage = async (event) => {
       return of.view;
     };
     // A view, or a texture given as one, to use in its place
-    const inPlace = (view, by) => {
+    const inPlace = (view, by, writes = false) => {
       const of = view && viewsOf.get(view);
       const state = of ? of.state : view && states.get(view);
       if (!state) return view;
-      use(state, by);
+      use(state, by, writes);
       return of ? viewNow(of) : (state.real ?? view);
     };
-    const place = (where, by) => {
+    const place = (where, by, writes) => {
       const state = where && states.get(where.texture);
       if (!state) return where;
-      use(state, by);
+      use(state, by, writes);
       return !state.real || state.real === where.texture ? where : { ...where, texture: state.real };
     };
 
@@ -1747,7 +1760,7 @@ onmessage = async (event) => {
     const groupNow = (kept, by, pinned) => {
       const { of } = kept;
       for (const state of of) {
-        use(state, by);
+        use(state, by, false);
         if (pinned) state.pinned = true;
       }
       const version = versions(of);
@@ -1785,8 +1798,8 @@ onmessage = async (event) => {
       const by = encoders.get(this);
       const swap = (a) => {
         if (!a) return a;
-        const view = inPlace(a.view, by);
-        const resolveTarget = inPlace(a.resolveTarget, by);
+        const view = inPlace(a.view, by, true);
+        const resolveTarget = inPlace(a.resolveTarget, by, true);
         return view === a.view && resolveTarget === a.resolveTarget ? a : { ...a, view, ...(resolveTarget && { resolveTarget }) };
       };
       const colors = descriptor?.colorAttachments;
@@ -1805,15 +1818,15 @@ onmessage = async (event) => {
       const copy = GPUCommandEncoder.prototype[name];
       GPUCommandEncoder.prototype[name] = function (...args) {
         const by = encoders.get(this);
-        for (const i of at) args[i] = place(args[i], by);
+        for (const i of at) args[i] = place(args[i], by, i === 1);
         return copy.apply(this, args);
       };
     }
     GPUQueue.prototype.writeTexture = function (destination, data, layout, size) {
-      return writeTexture.call(this, place(destination, null), data, layout, size);
+      return writeTexture.call(this, place(destination, null, true), data, layout, size);
     };
     GPUQueue.prototype.copyExternalImageToTexture = function (source, destination, copySize) {
-      return copyExternalImageToTexture.call(this, source, place(destination, null), copySize);
+      return copyExternalImageToTexture.call(this, source, place(destination, null, true), copySize);
     };
 
     GPUDevice.prototype.createCommandEncoder = function () {
@@ -1840,6 +1853,64 @@ onmessage = async (event) => {
       return submitted;
     };
 
+    // Rows of `across` words each, packed so that nothing's lost and they're
+    // quick to unpack: words as they are, one repeated, or as in the row
+    // above, each led by how many shifted by which of those it is
+    const AS_IS = 0;
+    const REPEATED = 1;
+    const AS_ABOVE = 2;
+    // Shorter ones go as they are, so it's never more than a word longer
+    const LEAST = 4;
+    // Used again each time, all but for the largest stencils, as so much made
+    // for each band has the browser stop to collect it
+    const scratches = [new Uint32Array(PARK_BAND / 2), new Uint32Array(PARK_BAND / 2)];
+    const scratch = (which, length) => (length > scratches[which].length ? new Uint32Array(length) : scratches[which].subarray(0, length));
+    const squeezed = (words, across, to) => {
+      const { length } = words;
+      let size = 0;
+      let plain = -1;
+      for (let at = 0; at < length; ) {
+        const word = words[at];
+        let repeated = at + 1;
+        while (repeated < length && words[repeated] === word) repeated++;
+        let above = at;
+        if (at >= across) while (above < length && words[above] === words[above - across]) above++;
+        const end = Math.max(repeated, above);
+        if (end - at < LEAST) {
+          if (plain < 0) to[(plain = size++)] = AS_IS;
+          to[plain] += 4;
+          to[size++] = word;
+          at++;
+          continue;
+        }
+        plain = -1;
+        to[size++] = ((end - at) << 2) | (above === end ? AS_ABOVE : REPEATED);
+        if (above !== end) to[size++] = word;
+        at = end;
+      }
+      return to.slice(0, size);
+    };
+    // In as few calls as can be rather than word by word, as it's run too
+    // seldom for the browser to have made it fast
+    const unpacked = (data, across, height) => {
+      const words = scratch(0, across * height);
+      for (let from = 0, at = 0; from < data.length; ) {
+        const kind = data[from] & 3;
+        const end = at + (data[from++] >>> 2);
+        if (kind === REPEATED) words.fill(data[from++], at, end);
+        else if (kind === AS_IS) {
+          if (end - at > 8) words.set(data.subarray(from, from + end - at), at);
+          else for (let i = 0; at + i < end; i++) words[at + i] = data[from + i];
+          from += end - at;
+        } else {
+          // Twice as many rows each time, as those copied can be copied too
+          const row = at - across;
+          for (let to = at; to < end; to += to - row) words.copyWithin(to, row, Math.min(to, row + end - to));
+        }
+        at = end;
+      }
+      return words;
+    };
     // What's not blank in rows copied off the GPU, `stride` bytes each, in
     // tiles of 256 bytes by 64 rows, joined where they can be, or all of it
     // when it's to be `whole`
@@ -1847,7 +1918,6 @@ onmessage = async (event) => {
     const TILE_ROWS = 64;
     const packed = (mapped, stride, bytes, level, top, width, height, whole) => {
       const words = new Uint32Array(mapped);
-      const all = new Uint8Array(mapped);
       const across = stride / TILE;
       let pieces = [];
       for (let y = 0; y < height; y += TILE_ROWS) {
@@ -1862,22 +1932,26 @@ onmessage = async (event) => {
           }
           if (!blank && from < 0) from = tile;
           if (!blank || from < 0) continue;
-          const x = from * TILE;
-          const wide = Math.min(tile * TILE, width * bytes) - x;
+          const left = from * TILE;
+          const wide = Math.min(tile * TILE, width * bytes) - left;
           from = -1;
-          const above = pieces.find((piece) => piece.left === x && piece.wide === wide && piece.y + piece.height === top + y);
+          const above = pieces.find((piece) => piece.left === left && piece.wide === wide && piece.y + piece.height === top + y);
           if (above) above.height += rows;
-          else pieces.push({ level, left: x, x: x / bytes, y: top + y, wide, width: wide / bytes, height: rows });
+          else pieces.push({ level, left, y: top + y, wide, height: rows });
         }
       }
-      if (whole && pieces.length) pieces = [{ level, left: 0, x: 0, y: top, wide: width * bytes, width, height }];
+      if (whole && pieces.length) pieces = [{ level, left: 0, y: top, wide: width * bytes, height }];
+      const all = scratch(0, words.length);
+      const to = scratch(1, words.length + 1);
       for (const piece of pieces) {
         const { left, wide, height } = piece;
-        const data = (piece.data = new Uint8Array(wide * height));
+        // In whole words, the last with what's past the row's end in it
+        const across = Math.ceil(wide / 4);
         for (let row = 0; row < height; row++) {
-          const start = (piece.y - top + row) * stride + left;
-          data.set(all.subarray(start, start + wide), row * wide);
+          const start = ((piece.y - top + row) * stride + left) / 4;
+          all.set(words.subarray(start, start + across), row * across);
         }
+        piece.data = squeezed(all.subarray(0, across * height), across, to);
       }
       return pieces;
     };
@@ -1894,6 +1968,7 @@ onmessage = async (event) => {
       const band = whole ? most * height : Math.min(most * height, Math.max(PARK_BAND, most * TILE_ROWS));
       let buffer = null;
       const pieces = [];
+      let kept = 0;
       try {
         for (let level = 0; level < state.levels; level++) {
           const across = Math.max(1, width >> level);
@@ -1913,8 +1988,16 @@ onmessage = async (event) => {
             const [wrong, ...others] = await Promise.all([...errors, buffer.mapAsync(GPUMapMode.READ, 0, size)]);
             if (wrong || others[0]) throw wrong ?? others[0];
             if (not()) return;
-            pieces.push(...packed(buffer.getMappedRange(0, size), stride, bytes, level, y, across, tall, whole));
+            hook.parked.readMB += size / 1e6;
+            const found = packed(buffer.getMappedRange(0, size), stride, bytes, level, y, across, tall, whole);
             buffer.unmap();
+            for (const { data } of found) kept += data.byteLength;
+            if (kept * PARK_WITHIN > state.size) {
+              state.dense = true;
+              waitLonger(state);
+              return;
+            }
+            pieces.push(...found);
           }
         }
         state.real = null;
@@ -1941,25 +2024,25 @@ onmessage = async (event) => {
           state.seen = state.last;
           state.since = now;
           if (state.others.size) unsubmitted(state);
-        } else if (state.real && !state.pinned && now - state.since >= state.wait) idle.push(ref);
+        } else if (state.real && !state.pinned && !state.dense && now - state.since >= state.wait) idle.push(ref);
       }
       for (const ref of idle) {
         const state = ref.deref();
         if (state) await park(state);
       }
-      const parked = hook.parked;
-      let freed = 0;
-      let kept = 0;
-      parked.now = 0;
+      const none = () => ({ now: 0, freedMB: 0, keptMB: 0, dense: 0, denseMB: 0 });
+      const all = none();
+      const kinds = {};
       for (const ref of tracked) {
         const state = ref.deref();
-        if (!state?.pieces) continue;
-        parked.now++;
-        freed += state.width * state.height * state.bytes;
-        for (const { data } of state.pieces) kept += data.byteLength;
+        if (!state?.pieces && !state?.dense) continue;
+        for (const of of [all, (kinds[state.descriptor.label || "unlabelled"] ??= none())]) {
+          of[state.pieces ? "now" : "dense"]++;
+          of[state.pieces ? "freedMB" : "denseMB"] += state.size / 1e6;
+          for (const { data } of state.pieces ?? []) of.keptMB += data.byteLength / 1e6;
+        }
       }
-      parked.freedMB = Math.round(freed / 1e5) / 10;
-      parked.keptMB = Math.round(kept / 1e5) / 10;
+      Object.assign(hook.parked, all, { kinds });
       if (tracked.size) setTimeout(sweep, PARK_AFTER / 5);
     };
   } catch {}
