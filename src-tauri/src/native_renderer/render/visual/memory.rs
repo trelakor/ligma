@@ -13,10 +13,11 @@ use skia_safe::{Color4f, Paint, PaintStyle, Path, PathBuilder, PictureRecorder, 
 
 use super::super::super::committed;
 use super::super::super::effect_host::{Host, MOST};
-use super::super::super::effects::HOSTS;
+use super::super::super::effects::{self, HOSTS};
 use super::super::super::overlay::{self, Decoder, Drawn};
 use super::super::super::present::{Device, CACHED};
 use super::super::super::rt::Schema;
+use super::super::super::run;
 use super::super::super::stats;
 use super::super::super::tree::{Frame, Tree};
 use super::super::super::vello::{gpus, luid, queue_of, Encoder, Paths};
@@ -847,6 +848,20 @@ fn paths_held_once() {
         assert!(scene > 0 && scene < most_held, "{name}: the scene holds {scene} bytes, over {most_held}");
         assert!(drawing > 0 && drawing < most, "{name}: drawing holds {drawing} bytes, over {most}");
     }
+}
+
+/// Neither a decoded image nor what effects drew is copied for Skia to make
+/// smaller ones of, which are made again as it's copied to the GPU
+#[test]
+fn decoded_once() {
+    let image = image::RgbaImage::from_fn(1024, 700, |x, y| image::Rgba([x as u8, y as u8, (x ^ y) as u8, 255]));
+    let mut png = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let (img, _) = run::ready(png.get_ref(), 1024.0, None).unwrap();
+    assert_eq!((img.image.width(), img.image.height()), (1024, 700));
+    assert!(!img.image.has_mipmaps(), "Skia made smaller copies of it");
+    let drew = effects::shrunk(&vec![255; 640 * 400 * 4], 640, 400, 1.0, 640.0).unwrap();
+    assert!(!drew.image.has_mipmaps(), "Skia made smaller copies of what effects drew");
 }
 
 /// Clearing many textures at once, as opening a file does, leaves none of

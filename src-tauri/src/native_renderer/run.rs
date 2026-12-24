@@ -2221,10 +2221,6 @@ fn finish(mut image: image::RgbaImage, original: (u32, u32), kept: u32, adjust: 
         adjust.apply(&mut image);
     }
     let image = premultiplied(image).ok_or("couldn't make the image")?;
-    // Its smaller copies made here, which Skia otherwise makes as it's
-    // uploaded, on the render thread, a hundred milliseconds or more for a
-    // big one, holding up all it draws
-    let image = image.with_default_mipmaps().unwrap_or(image);
     Ok((Img { image, original, area: None, stale: false, uploaded: None }, kept == halvings(longest, f64::INFINITY)))
 }
 
@@ -2269,7 +2265,7 @@ fn decode(bytes: &[u8], width: f64) -> Result<(image::RgbaImage, (u32, u32), u32
             return Ok(halved);
         }
     }
-    let image = image::load_from_memory(bytes).map_err(|error| error.to_string())?.to_rgba8();
+    let image = image::load_from_memory(bytes).map_err(|error| error.to_string())?.into_rgba8();
     let original = image.dimensions();
     Ok((image, original, 0))
 }
@@ -2317,7 +2313,7 @@ fn fetch_node(webview: &Webview, id: &str, width: f64) -> Result<Img, String> {
         .map_err(|error| error.to_string())?;
     let rb: [f32; 4] = serde_json::from_value(value["rb"].clone()).map_err(|_| "no bounds")?;
     let scale = value["scale"].as_f64().ok_or("no scale")? as f32;
-    let image = image::load_from_memory(&bytes).map_err(|error| error.to_string())?.to_rgba8();
+    let image = image::load_from_memory(&bytes).map_err(|error| error.to_string())?.into_rgba8();
     let (iw, ih) = image.dimensions();
     let image = premultiplied(image).ok_or("couldn't make the image")?;
     // Figma's export starts at the render bounds and rounds its size up
@@ -2333,7 +2329,7 @@ fn fetch_render(webview: &Webview, id: &str, scale: f64) -> Result<(image::RgbaI
         .decode(value["png"].as_str().ok_or("no image")?)
         .map_err(|error| error.to_string())?;
     let rb: [f32; 4] = serde_json::from_value(value["rb"].clone()).map_err(|_| "no bounds")?;
-    let image = image::load_from_memory(&bytes).map_err(|error| error.to_string())?.to_rgba8();
+    let image = image::load_from_memory(&bytes).map_err(|error| error.to_string())?.into_rgba8();
     Ok((image, Rect::from_xywh(rb[0], rb[1], rb[2], rb[3])))
 }
 

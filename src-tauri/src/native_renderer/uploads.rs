@@ -131,16 +131,27 @@ impl Uploads {
     }
 
     /// `img` copied to the GPU, where it can be. The render thread does it
-    /// otherwise
+    /// otherwise, with its smaller copies made here, which take a hundred
+    /// milliseconds or more for a big one, holding up all it draws. Only
+    /// then, as Skia copies all of it to make them
     pub fn upload(&self, img: &mut Img) {
-        let Some(copier) = self.0.get() else { return };
-        let info = img.image.image_info();
-        if info.color_type() != ColorType::RGBA8888 || img.image.is_texture_backed() {
-            return;
+        img.uploaded = self.uploaded(&img.image);
+        if img.uploaded.is_none() && !img.image.is_texture_backed() {
+            if let Some(image) = img.image.with_default_mipmaps() {
+                img.image = image;
+            }
         }
-        let Some(pixels) = img.image.peek_pixels() else { return };
+    }
+
+    fn uploaded(&self, image: &Image) -> Option<Uploaded> {
+        let copier = self.0.get()?;
+        let info = image.image_info();
+        if info.color_type() != ColorType::RGBA8888 || image.is_texture_backed() {
+            return None;
+        }
+        let pixels = image.peek_pixels()?;
         let (width, height, row) = (info.width() as usize, info.height() as usize, pixels.row_bytes());
-        let Some(bytes) = pixels.bytes() else { return };
+        let bytes = pixels.bytes()?;
         // Made before the others are waited for
         let smaller = smaller(bytes, row, width, height);
         let mut levels = vec![Level { bytes, row, height }];
@@ -151,8 +162,11 @@ impl Uploads {
         let _timed = super::span::alone("copy an image");
         let made = copier.copy((width, height), &levels);
         match made {
-            Ok(texture) => img.uploaded = Some(Uploaded { texture, levels: levels.len() as u32 }),
-            Err(error) => log::warn!("native renderer: an image couldn't be copied to the GPU: {error}"),
+            Ok(texture) => Some(Uploaded { texture, levels: levels.len() as u32 }),
+            Err(error) => {
+                log::warn!("native renderer: an image couldn't be copied to the GPU: {error}");
+                None
+            }
         }
     }
 }
