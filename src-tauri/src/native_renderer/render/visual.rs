@@ -11,6 +11,7 @@ mod close;
 mod figma;
 mod memory;
 mod moving;
+mod opening;
 mod overlays;
 mod picture;
 mod pieces;

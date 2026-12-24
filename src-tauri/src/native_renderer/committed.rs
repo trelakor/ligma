@@ -388,6 +388,7 @@ impl Pool {
             Alignment: 0,
             Flags: D3D12_HEAP_FLAGS(self.kind.flags.0 | not_zeroed),
         };
+        let _purpose = super::gpu_census::purpose("skia shared");
         let mut heap: Option<ID3D12Heap> = None;
         unsafe { device.CreateHeap(&desc, &mut heap) }.map_err(|error| log::warn!("native renderer: GPU memory: {error}")).ok()?;
         let heap = heap?;
@@ -462,6 +463,31 @@ pub fn tidy() {
     for pool in pools {
         pool.lock().unwrap().trim(EMPTY_KEPT);
     }
+}
+
+/// Dev tools: MB of each kind's heaps, MB placed in them, and what takes the
+/// most of that
+#[cfg(test)]
+pub fn holds() -> (Vec<(u64, u64)>, Vec<(String, u64, usize)>) {
+    let pools: Vec<_> = POOLS.lock().unwrap().iter().filter_map(std::sync::Weak::upgrade).collect();
+    let heaps = pools
+        .iter()
+        .map(|pool| {
+            let pool = pool.lock().unwrap();
+            let used: usize = pool.slabs.iter().flatten().map(|slab| slab.in_use).sum();
+            ((pool.slabs.iter().flatten().count() as u64 * pool.kind.slab) >> 20, (used as u64 * pool.kind.slot) >> 20)
+        })
+        .collect();
+    let mut by: std::collections::HashMap<String, (u64, usize)> = std::collections::HashMap::new();
+    for (what, bytes) in PLACED.lock().unwrap().values() {
+        let entry = by.entry(what.clone()).or_default();
+        entry.0 += bytes;
+        entry.1 += 1;
+    }
+    let mut by: Vec<_> = by.into_iter().map(|(what, (bytes, count))| (what, bytes >> 10, count)).collect();
+    by.sort_by_key(|(_, bytes, _)| std::cmp::Reverse(*bytes));
+    by.truncate(10);
+    (heaps, by)
 }
 
 /// Frees heaps nothing is placed in, kept meanwhile for what's made next

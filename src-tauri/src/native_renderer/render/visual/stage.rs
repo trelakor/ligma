@@ -234,6 +234,8 @@ pub struct Rest {
 static BUSY: Mutex<String> = Mutex::new(String::new());
 /// Whether Vello had gone by then, for Skia to draw all of it
 static GONE: AtomicBool = AtomicBool::new(false);
+/// Images had at once
+pub static FETCHES: AtomicUsize = AtomicUsize::new(2);
 
 impl Painter {
     pub(in crate::native_renderer::render) fn rested(&mut self, next: Option<Duration>) {
@@ -395,7 +397,7 @@ impl Stage {
                 screen.run(hub);
             })
         };
-        let threads = (0..2)
+        let threads = (0..FETCHES.load(Ordering::Relaxed))
             .map(|_| {
                 let (images, send) = (images.clone(), send.clone());
                 std::thread::spawn(move || images.serve(send))
@@ -447,6 +449,11 @@ impl Stage {
     /// The number of the last frame sent
     pub fn sent(&self) -> u64 {
         self.seq
+    }
+
+    /// The number of the frame the window shows
+    pub fn showing(&self) -> u64 {
+        self.showing.load(Ordering::SeqCst)
     }
 
     /// The tab shown and its last frame, for `back`

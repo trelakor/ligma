@@ -1147,6 +1147,14 @@ const IMAGES_BACK_MOST: usize = 64 << 20;
 #[cfg(test)]
 static IMAGES_BUDGET_IN_TEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(IMAGES_BUDGET);
 
+/// Tests: how long each pass of the render thread was busy, in ms
+#[cfg(test)]
+static PASSES: std::sync::Mutex<Vec<f64>> = std::sync::Mutex::new(Vec::new());
+/// Bytes of images, of Skia's cache, of what's unused in it, and of images
+/// let go of that Vello's pictures keep, before it waits for each pass
+#[cfg(test)]
+static HOLDS: [std::sync::atomic::AtomicUsize; 4] = [const { std::sync::atomic::AtomicUsize::new(0) }; 4];
+
 fn budget_of_images() -> usize {
     #[cfg(test)]
     return IMAGES_BUDGET_IN_TEST.load(std::sync::atomic::Ordering::Relaxed);
@@ -2398,6 +2406,8 @@ impl Painter {
     fn serve(&mut self, messages: Receiver<Msg>) {
         super::profile::register();
         super::monitor::start();
+        // What Skia makes only as it's flushed
+        let _purpose = super::gpu_census::purpose("skia");
         // How long until there's more to draw, if there is
         let mut next: Option<Duration> = Some(Duration::ZERO);
         // Time busy, passes and the slowest this second, while tracing
@@ -2411,6 +2421,14 @@ impl Painter {
             if reading {
                 let _span = super::span::span("take inputs back");
                 self.gpu.context.check_async_work_completion();
+            }
+            #[cfg(test)]
+            {
+                let gone = self.vello.as_ref().map_or(0, |vello| vello.pictures_gone(&self.images));
+                let holds = [self.images_held(), self.gpu.context.resource_cache_usage().resource_bytes, self.gpu.context.resource_cache_purgeable_bytes(), gone];
+                for (held, now) in HOLDS.iter().zip(holds) {
+                    held.store(now, std::sync::atomic::Ordering::Relaxed);
+                }
             }
             self.inputs_took = Duration::ZERO;
             if !self.effects_later.is_empty() && self.inputs.load(std::sync::atomic::Ordering::Relaxed) <= EFFECT_INPUTS / 2 {
@@ -2439,6 +2457,8 @@ impl Painter {
                 }
             };
             let idle = waiting.elapsed();
+            #[cfg(test)]
+            let busy = Instant::now();
             let mut message = held.pop_front();
             held.extend(first);
             if message.is_none() {
@@ -2578,6 +2598,8 @@ impl Painter {
                 }
             }
             self.dirty = next == Some(Duration::ZERO);
+            #[cfg(test)]
+            PASSES.lock().unwrap().push(busy.elapsed().as_secs_f64() * 1000.0);
             #[cfg(test)]
             self.rested(next);
         }

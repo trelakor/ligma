@@ -449,6 +449,7 @@ impl Vello {
         kept: Kept,
     ) -> Result<Arc<Tex>, String> {
         let _span = super::span::span("vello submit");
+        let _purpose = super::gpu_census::purpose("vello");
         let out = Self::target(skia, &self.device, &mut self.out, width, height)?;
         self.signalled += 1;
         let value = self.signalled;
