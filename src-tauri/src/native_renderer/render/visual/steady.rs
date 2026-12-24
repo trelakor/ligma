@@ -64,17 +64,27 @@ fn moves(sent: &[(u64, Instant)], at: Instant) -> bool {
     sent.get(next).is_some_and(|(_, sent)| *sent - at < STEP * 3)
 }
 
+/// Memory this process has of its own
+fn private_bytes() -> u64 {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+    let mut memory = PROCESS_MEMORY_COUNTERS_EX::default();
+    let size = std::mem::size_of_val(&memory) as u32;
+    let _ = unsafe { GetProcessMemoryInfo(windows::Win32::System::Threading::GetCurrentProcess(), &mut memory as *mut _ as *mut _, size) };
+    memory.PrivateUsage as u64
+}
+
 fn moving(what: &str, stage: &mut Stage, start: Look, lasts: f64) {
     let since = |stage: &Stage| (stage.images.asked.load(Ordering::Relaxed), RAN_OUT.load(Ordering::Relaxed));
     let before = since(stage);
     PASSES.lock().unwrap().replace(Vec::new());
     SHOWN.lock().unwrap().replace(Vec::new());
-    let (stop, most) = (AtomicBool::new(false), AtomicU64::new(0));
+    let (stop, most, held) = (AtomicBool::new(false), AtomicU64::new(0), AtomicU64::new(0));
     let (mut sent, by_thread, cpu, began) = (Vec::new(), threads(), cpu_time(), Instant::now());
     std::thread::scope(|scope| {
         scope.spawn(|| {
             while !stop.load(Ordering::Relaxed) {
                 most.fetch_max(gpu_used(), Ordering::Relaxed);
+                held.fetch_max(private_bytes(), Ordering::Relaxed);
                 std::thread::sleep(Duration::from_millis(20));
             }
         });
@@ -98,11 +108,14 @@ fn moving(what: &str, stage: &mut Stage, start: Look, lasts: f64) {
     let shown = SHOWN.lock().unwrap().take().unwrap_or_default();
     let after = since(stage);
     let ms = |took: Duration| took.as_secs_f64() * 1000.0;
-    println!("{what}: {} steps, {} images had, {} MB of the GPU at most, {:.2} processors, {} drawn twice for room", sent.len(), after.0 - before.0, most.load(Ordering::Relaxed) >> 20, cpu, after.1 - before.1);
+    println!("{what}: {} steps, {} images had, {} MB of the GPU and {} of the process at most, {:.2} processors, {} drawn twice for room", sent.len(), after.0 - before.0, most.load(Ordering::Relaxed) >> 20, held.load(Ordering::Relaxed) >> 20, cpu, after.1 - before.1);
     println!("  busiest: {busiest}");
     // Between frames while the view moves, and how long each step took to
     // be on screen, or one after it
     println!("  frames   {}", spread(gaps.iter().map(|gap| ms(gap.took)).collect()));
+    if std::env::var_os("LIGMA_VISUAL_RAW").is_some() {
+        println!("raw {what} {}", gaps.iter().map(|gap| format!("{:.2}", ms(gap.took))).collect::<Vec<_>>().join(" "));
+    }
     let mut frames = shown.iter().peekable();
     let mut late = Vec::new();
     for (seq, at) in &sent {
@@ -116,6 +129,8 @@ fn moving(what: &str, stage: &mut Stage, start: Look, lasts: f64) {
     slowest(began, &passes);
     println!("  what came before the frames that took the longest to come");
     slowest(began, &gaps);
+    println!("  what the threads beside it did");
+    spent(&others);
     beside(&gaps, &[passes, others].concat());
 }
 
@@ -144,12 +159,23 @@ fn beside(gaps: &[Timed], passes: &[Timed]) {
 /// What the slowest one in 20 of `passes` spent their time in, past what
 /// steps within took, and the longest of each
 fn slowest(began: Instant, passes: &[Timed]) {
-    let ms = |took: Duration| took.as_secs_f64() * 1000.0;
     let mut took: Vec<Duration> = passes.iter().map(|pass| pass.took).collect();
     took.sort();
     let slow = took.get(took.len() * 19 / 20).copied().unwrap_or_default();
+    spent(&passes.iter().filter(|pass| pass.took >= slow).cloned().collect::<Vec<_>>());
+    let mut worst: Vec<&Timed> = passes.iter().collect();
+    worst.sort_by_key(|pass| std::cmp::Reverse(pass.took));
+    for pass in worst.into_iter().take(6) {
+        println!("    worst at {:5.2} s: {}", pass.began.saturating_duration_since(began).as_secs_f64(), pass.tree);
+    }
+}
+
+/// What `passes` spent their time in, past what steps within took, and the
+/// longest of each
+fn spent(passes: &[Timed]) {
+    let ms = |took: Duration| took.as_secs_f64() * 1000.0;
     let mut steps: BTreeMap<&str, (Duration, usize, Duration)> = BTreeMap::new();
-    for pass in passes.iter().filter(|pass| pass.took >= slow) {
+    for pass in passes {
         for (name, took) in &pass.steps {
             let step = steps.entry(name).or_default();
             *step = (step.0 + *took, step.1 + 1, step.2.max(*took));
@@ -159,11 +185,6 @@ fn slowest(began: Instant, passes: &[Timed]) {
     steps.sort_by_key(|(_, (all, ..))| std::cmp::Reverse(*all));
     for (name, (all, count, longest)) in steps.into_iter().take(12) {
         println!("    {:7.1} ms in {count:4}, longest {:6.2}  {name}", ms(all), ms(longest));
-    }
-    let mut worst: Vec<&Timed> = passes.iter().collect();
-    worst.sort_by_key(|pass| std::cmp::Reverse(pass.took));
-    for pass in worst.into_iter().take(6) {
-        println!("    worst at {:5.2} s: {}", pass.began.saturating_duration_since(began).as_secs_f64(), pass.tree);
     }
 }
 
