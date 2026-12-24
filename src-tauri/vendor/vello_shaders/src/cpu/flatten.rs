@@ -89,7 +89,6 @@ fn write_line(
     bbox.add_pt(p1);
     lines[line_ix] = LineSoup {
         path_ix,
-        _padding: Default::default(),
         p0: p0.to_array(),
         p1: p1.to_array(),
     };

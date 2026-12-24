@@ -196,7 +196,6 @@ impl Style {
 #[repr(C)]
 pub struct LineSoup {
     pub path_ix: u32,
-    pub _padding: u32,
     pub p0: [f32; 2],
     pub p1: [f32; 2],
 }
@@ -220,8 +219,6 @@ pub struct PathSegment {
     // Points are relative to tile origin
     pub point0: [f32; 2],
     pub point1: [f32; 2],
-    pub y_edge: f32,
-    pub _padding: u32,
 }
 
 /// Path segment type.

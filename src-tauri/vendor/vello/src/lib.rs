@@ -627,7 +627,17 @@ impl Renderer {
             };
             buf.unmap();
             self.engine.recycle_download(buf);
+            let room = if one_off { &vello_encoding::ONE_OFF } else { &vello_encoding::CAPACITY };
+            let sizes = || room.all().map(|room| room.load(std::sync::atomic::Ordering::Relaxed));
+            let had = sizes();
             let fits = fit(&bump, one_off, rooms, least);
+            // What renders started with goes as soon as they're known to
+            // need far less, rather than with the renders after
+            for (index, name) in ["", "vello.ptcl_buf", "vello.tile_buf", "vello.seg_counts_buf", "vello.segments_buf", "", "vello.lines_buf"].into_iter().enumerate() {
+                if sizes()[index] <= had[index] / 4 {
+                    self.engine.outgrown(name, had[index] as u64 * vello_encoding::ELEMENT_BYTES[index] as u64);
+                }
+            }
             self.ran_out.push(fits.is_some());
             if let Some(why) = fits {
                 short = Some(why);
@@ -963,6 +973,9 @@ pub fn reset_room() {
     for crossings in &vello_encoding::CROSSINGS {
         crossings.store(1f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
     }
+    for flattened in &vello_encoding::FLATTENED {
+        flattened.store(1f32.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
     for words in &PTCL_PER_TILE {
         words.store(PTCL_PER_TILE_AT_FIRST.to_bits(), std::sync::atomic::Ordering::Relaxed);
     }
@@ -989,10 +1002,18 @@ pub fn hold_peak(held: bool) {
     PEAK_HELD.store(held, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Ligma: whether the most a buffer took, at `at`, is forgotten
+/// Ligma: whether the most the buffer at `index` took, at `at`, is
+/// forgotten. Those a render has its own estimate of room for before it's
+/// drawn, which are the biggest, are held for a while as the view moves
+/// rather than till it stops, long enough that making them again is rare
 #[cfg(feature = "wgpu")]
-fn forgotten(at: Option<std::time::Instant>) -> bool {
-    at.is_none_or(|at| at.elapsed() > PEAK_KEPT && !PEAK_HELD.load(std::sync::atomic::Ordering::Relaxed))
+fn forgotten(index: usize, at: Option<std::time::Instant>) -> bool {
+    let kept = match (PEAK_HELD.load(std::sync::atomic::Ordering::Relaxed), index) {
+        (false, _) => PEAK_KEPT,
+        (true, 3 | 4 | 6) => 2 * PEAK_KEPT,
+        (true, _) => std::time::Duration::MAX,
+    };
+    at.is_none_or(|at| at.elapsed() > kept)
 }
 
 /// Ligma: sizes the buffers coarse allocates from to what renders take,
@@ -1009,6 +1030,13 @@ fn size_class(x: u32) -> u32 {
 /// to the end, the most lately, coming down slowly, as what the command
 /// lists of one whose tiles ran out will take is known only from that
 static PTCL_PER_TILE: [std::sync::atomic::AtomicU32; 2] = [std::sync::atomic::AtomicU32::new(PTCL_PER_TILE_AT_FIRST.to_bits()), std::sync::atomic::AtomicU32::new(PTCL_PER_TILE_AT_FIRST.to_bits())];
+
+/// Ligma: the least room each buffer has, in the order of `Capacity::all`:
+/// 4 MB for command lists and for tiles, which a busy view after a sparse one
+/// otherwise took more than and was drawn twice, as what those take isn't
+/// known before it's drawn
+#[cfg(feature = "wgpu")]
+const LEAST_ROOM: [u32; 7] = [1 << 18, 1 << 20, 1 << 19, 1 << 18, 1 << 18, 1 << 18, 1 << 18];
 
 /// Ligma: about what views took
 const PTCL_PER_TILE_AT_FIRST: f32 = 6.0;
@@ -1064,11 +1092,28 @@ pub fn room_for_whole(one_off: bool) {
             continue;
         }
         let cap = vello_encoding::most(index);
-        let floor = if index == 1 { 1 << 19 } else { 1 << 18 };
+        let floor = LEAST_ROOM[index];
         room.fetch_max(size_class(need.saturating_add(need / 4).max(floor)).min(cap), Relaxed);
-        if need >= taken.0 || forgotten(taken.1) {
+        if need >= taken.0 || forgotten(index, taken.1) {
             *taken = (need.min(cap), Some(std::time::Instant::now()), taken.2);
         }
+    }
+}
+
+/// Ligma: once a render's told what a scene's segments come to, one-offs not
+/// yet drawn start with that and room for the most seen of the rest, rather
+/// than Vello's sizes, which were 160 MB more in the middle of a move
+#[cfg(feature = "wgpu")]
+fn start_one_offs() {
+    use std::sync::atomic::Ordering::Relaxed;
+    if TAKEN_ONE_OFF.lock().unwrap().iter().any(|(_, at, _)| at.is_some()) {
+        return;
+    }
+    for (room, start) in vello_encoding::ONE_OFF.all().into_iter().zip([1 << 18, 1 << 21, 1 << 19, 1 << 19, 1 << 19, 1 << 18, 1 << 19]) {
+        room.fetch_min(start, Relaxed);
+    }
+    for [renders, one_offs] in [&vello_encoding::CROSSINGS, &vello_encoding::FLATTENED, &PTCL_PER_TILE] {
+        one_offs.store(renders.load(Relaxed), Relaxed);
     }
 }
 
@@ -1086,6 +1131,13 @@ fn fit(bump: &BumpAllocators, one_off: bool, had: [u32; 7], least: u32) -> Optio
         let next = if now > was { now } else { was * 0.75 + now * 0.25 };
         vello_encoding::CROSSINGS[one_off as usize].store(next.clamp(0.5, 4.0).to_bits(), Relaxed);
     }
+    // And the lines each was flattened to
+    if least >= 1 << 16 {
+        let flattened = &vello_encoding::FLATTENED[one_off as usize];
+        let (was, now) = (f32::from_bits(flattened.load(Relaxed)), took[6] as f32 / least as f32);
+        let next = if now > was { now } else { was * 0.75 + now * 0.25 };
+        flattened.store(next.clamp(1.0, 8.0).to_bits(), Relaxed);
+    }
     // The stage of each, in the order the GPU fills them: those past the
     // first that ran out never ran to the end, so what they took isn't what
     // they'd take
@@ -1099,11 +1151,14 @@ fn fit(bump: &BumpAllocators, one_off: bool, had: [u32; 7], least: u32) -> Optio
         let next = if now > was { now } else { was * 0.75 + now * 0.25 };
         PTCL_PER_TILE[one_off as usize].store(next.clamp(1.0, 32.0).to_bits(), Relaxed);
     }
+    if !one_off {
+        start_one_offs();
+    }
     let mut short = (bump.failed != 0).then(|| format!("failed={:#x}", bump.failed));
     let mut too_big = false;
     let mut taken = if one_off { TAKEN_ONE_OFF.lock().unwrap() } else { TAKEN.lock().unwrap() };
     for (index, ((((room, took), have), taken), name)) in room.into_iter().zip(took).zip(had).zip(taken.iter_mut()).zip(names).enumerate() {
-        if took >= taken.0 || forgotten(taken.1) {
+        if took >= taken.0 || forgotten(index, taken.1) {
             *taken = (took, Some(std::time::Instant::now()), taken.2);
         }
         if ran(index) {
@@ -1112,9 +1167,8 @@ fn fit(bump: &BumpAllocators, one_off: bool, had: [u32; 7], least: u32) -> Optio
         let most = taken.0;
         let cap = vello_encoding::most(index);
         // A quarter more than it's taken lately, in the pool's size classes
-        // so its buffers are used again, the command lists' 2MB at least,
-        // which views often take more than
-        let floor = if name == "ptcl" { 1 << 19 } else { 1 << 18 };
+        // so its buffers are used again
+        let floor = LEAST_ROOM[index];
         let want = size_class(most.saturating_add(most / 4).max(floor)).min(cap);
         if took > have || took > have - have / 8 || (bump.failed == 0 && want < have - have / 4) {
             room.store(want.max(took.min(cap)), Relaxed);

@@ -177,7 +177,7 @@ pub struct RenderConfig {
 
 /// Ligma: the room each buffer the GPU allocates from has, beyond what's
 /// set aside up front, set from what renders needed. Vello's own sizes to
-/// start with
+/// start with, as what the first will need isn't known
 pub struct Capacity {
     pub binning: AtomicU32,
     pub ptcl: AtomicU32,
@@ -188,31 +188,19 @@ pub struct Capacity {
     pub lines: AtomicU32,
 }
 
-pub static CAPACITY: Capacity = Capacity {
-    binning: AtomicU32::new(1 << 18),
-    ptcl: AtomicU32::new(1 << 23),
-    tile: AtomicU32::new(1 << 21),
-    seg_counts: AtomicU32::new(1 << 21),
-    segments: AtomicU32::new(1 << 21),
-    blend: AtomicU32::new(1 << 20),
-    lines: AtomicU32::new(1 << 21),
-};
+pub static CAPACITY: Capacity = Capacity::new();
 
 /// Ligma: the room renders set apart as one-offs take, as tiles far out
 /// that take far more than the view, so it never grows to what they take
-pub static ONE_OFF: Capacity = Capacity {
-    binning: AtomicU32::new(1 << 18),
-    ptcl: AtomicU32::new(1 << 23),
-    tile: AtomicU32::new(1 << 21),
-    seg_counts: AtomicU32::new(1 << 21),
-    segments: AtomicU32::new(1 << 21),
-    blend: AtomicU32::new(1 << 20),
-    lines: AtomicU32::new(1 << 21),
-};
+pub static ONE_OFF: Capacity = Capacity::new();
 
 /// Ligma: the tiles each segment crossed in renders lately, as `f32` bits,
 /// of renders and of one-offs, as large shapes and clips cross many
 pub static CROSSINGS: [AtomicU32; 2] = [AtomicU32::new(0x3f80_0000), AtomicU32::new(0x3f80_0000)];
+
+/// Ligma: the lines each segment was flattened to, as `CROSSINGS`, more for
+/// curves the closer they're seen
+pub static FLATTENED: [AtomicU32; 2] = [AtomicU32::new(0x3f80_0000), AtomicU32::new(0x3f80_0000)];
 
 /// Ligma: the segments the scene last encoded has at least
 pub static LEAST: AtomicU32 = AtomicU32::new(0);
@@ -220,7 +208,23 @@ pub static LEAST: AtomicU32 = AtomicU32::new(0);
 /// Ligma: whether the render being encoded is a one-off, see `ONE_OFF`
 pub static ENCODING_ONE_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// Ligma: the room each starts with, in the order of `Capacity::all`
+const START: [u32; 7] = [1 << 18, 1 << 23, 1 << 21, 1 << 21, 1 << 21, 1 << 20, 1 << 21];
+
 impl Capacity {
+    const fn new() -> Self {
+        let [binning, ptcl, tile, seg_counts, segments, blend, lines] = START;
+        Self {
+            binning: AtomicU32::new(binning),
+            ptcl: AtomicU32::new(ptcl),
+            tile: AtomicU32::new(tile),
+            seg_counts: AtomicU32::new(seg_counts),
+            segments: AtomicU32::new(segments),
+            blend: AtomicU32::new(blend),
+            lines: AtomicU32::new(lines),
+        }
+    }
+
     /// In the order of `PER_TAGS`
     pub fn all(&self) -> [&AtomicU32; 7] {
         [&self.binning, &self.ptcl, &self.tile, &self.seg_counts, &self.segments, &self.blend, &self.lines]
@@ -228,7 +232,7 @@ impl Capacity {
 
     /// Back to the room it starts with
     pub fn reset(&self) {
-        for (room, start) in self.all().into_iter().zip([1 << 18, 1 << 23, 1 << 21, 1 << 21, 1 << 21, 1 << 20, 1 << 21]) {
+        for (room, start) in self.all().into_iter().zip(START) {
             room.store(start, Ordering::Relaxed);
         }
     }
@@ -267,13 +271,14 @@ impl RenderConfig {
         let room = |at: &AtomicU32| at.load(Ordering::Relaxed);
         let one_off = ENCODING_ONE_OFF.load(Ordering::Relaxed);
         let capacity = if one_off { &ONE_OFF } else { &CAPACITY };
-        // Ligma: each segment flattens to a line at least, a few to more,
+        // Ligma: each segment flattens to a line at least, and to as many
         // and crosses as many tiles as they did lately, so there's room for
         // that many from the start rather than running out to render again
         let least = layout.path_tags_size().saturating_sub(3 * layout.n_paths);
         LEAST.store(least, Ordering::Relaxed);
-        let crossings = (least as f32 * f32::from_bits(CROSSINGS[one_off as usize].load(Ordering::Relaxed)) * 1.125).min(most(3).min(most(4)) as f32) as u32;
-        capacity.lines.fetch_max(least.saturating_add(least / 16).next_multiple_of(1 << 16).min(most(6)), Ordering::Relaxed);
+        let lately = |each: &[AtomicU32; 2]| least as f32 * f32::from_bits(each[one_off as usize].load(Ordering::Relaxed)) * 1.25;
+        let crossings = lately(&CROSSINGS).min(most(3).min(most(4)) as f32) as u32;
+        capacity.lines.fetch_max((lately(&FLATTENED).min(most(6) as f32) as u32).next_multiple_of(1 << 16).min(most(6)), Ordering::Relaxed);
         capacity.seg_counts.fetch_max(crossings.next_multiple_of(1 << 16).min(most(3)), Ordering::Relaxed);
         capacity.segments.fetch_max(crossings.next_multiple_of(1 << 16).min(most(4)), Ordering::Relaxed);
         // Never past what the device can hold, as one past it is an error

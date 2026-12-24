@@ -6,7 +6,13 @@ struct Segment {
     // Points are relative to tile origin
     point0: vec2<f32>,
     point1: vec2<f32>,
-    y_edge: f32,
+}
+
+// Ligma: where a segment meets its tile's left edge, which path_tiling has
+// only those that do start or end at, rather than kept in each, as only
+// area antialiasing asks, and it took a third of their memory
+fn left_edge(segment: Segment) -> f32 {
+    return select(select(1e9, segment.point1.y, segment.point1.x == 0.0), segment.point0.y, segment.point0.x == 0.0);
 }
 
 // A line segment produced by flattening and ready for rasterization.
@@ -18,10 +24,11 @@ struct Segment {
 // slice of segments.
 struct LineSoup {
     path_ix: u32,
-    // Note: this creates an alignment gap. Don't worry about
-    // this now, but maybe move to scalars.
-    p0: vec2<f32>,
-    p1: vec2<f32>,
+    // Ligma: scalars, as points would leave a gap of a sixth of its memory
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
 }
 
 // An intermediate data structure for sorting tile segments.

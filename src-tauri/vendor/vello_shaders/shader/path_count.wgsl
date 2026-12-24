@@ -57,9 +57,11 @@ fn main(
     if global_id.x < n_lines {
         let line = lines[global_id.x];
         // coarse rasterization logic to count number of tiles touched by line
-        let is_down = line.p1.y >= line.p0.y;
-        let xy0 = select(line.p1, line.p0, is_down);
-        let xy1 = select(line.p0, line.p1, is_down);
+        let p0 = vec2(line.x0, line.y0);
+        let p1 = vec2(line.x1, line.y1);
+        let is_down = p1.y >= p0.y;
+        let xy0 = select(p1, p0, is_down);
+        let xy1 = select(p0, p1, is_down);
         let s0 = xy0 * TILE_SCALE;
         let s1 = xy1 * TILE_SCALE;
         let count_x = span(s0.x, s1.x) - 1u;

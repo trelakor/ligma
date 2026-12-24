@@ -60,13 +60,15 @@ fn fill_path(area: &mut [f32], segments: &[PathSegment], fill: &CmdFill, x_tile:
             segment.point1[0] - segment.point0[0],
             segment.point1[1] - segment.point0[1],
         ];
+        // Ligma: as `left_edge` in segment.wgsl
+        let left = [segment.point0, segment.point1].into_iter().find(|point| point[0] == 0.0).map_or(1e9, |point| point[1]);
         for yi in 0..TILE_HEIGHT {
             let y = segment.point0[1] - (y_tile + yi as f32);
             let y0 = y.clamp(0.0, 1.0);
             let y1 = (y + delta[1]).clamp(0.0, 1.0);
             let dy = y0 - y1;
             let y_edge =
-                delta[0].signum() * (y_tile + yi as f32 - segment.y_edge + 1.0).clamp(0.0, 1.0);
+                delta[0].signum() * (y_tile + yi as f32 - left + 1.0).clamp(0.0, 1.0);
             if dy != 0.0 {
                 let vec_y_recip = delta[1].recip();
                 let t0 = (y0 - y) * vec_y_recip;

@@ -413,6 +413,20 @@ enum TransientBuf<'a> {
 }
 
 impl WgpuEngine {
+    /// Ligma: lets go of free buffers named `name` of `size` or more
+    pub(crate) fn outgrown(&mut self, name: &str, size: u64) {
+        self.pool.most.retain(|(kind, _), _| *kind != name);
+        for (_, bufs) in self.pool.bufs.iter_mut().filter(|((kind, _), _)| *kind == name) {
+            bufs.retain(|(buf, _)| {
+                if buf.size() >= size {
+                    self.bind_groups.forget(buf);
+                    buf.destroy();
+                }
+                buf.size() < size
+            });
+        }
+    }
+
     /// Ligma: gives back the buffers kept to use again, and the persistent
     /// image `atlas`, for when nothing's drawn for a while
     pub(crate) fn trim(&mut self, atlas: Option<ImageProxy>) {

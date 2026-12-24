@@ -113,7 +113,6 @@ fn path_tiling_main(
                 xy1 = Vec2::new(x_clip, yt);
             }
         }
-        let mut y_edge = 1e9;
         // Apply numerical robustness logic
         let mut p0 = xy0 - tile_xy;
         let mut p1 = xy1 - tile_xy;
@@ -132,14 +131,10 @@ fn path_tiling_main(
                 }
             } else if p0.y == 0.0 {
                 p0.x = EPSILON;
-            } else {
-                y_edge = p0.y;
             }
         } else if p1.x == 0.0 {
             if p1.y == 0.0 {
                 p1.x = EPSILON;
-            } else {
-                y_edge = p1.y;
             }
         }
         if p0.x == p0.x.floor() && p0.x != 0.0 {
@@ -154,8 +149,6 @@ fn path_tiling_main(
         let segment = PathSegment {
             point0: p0.to_array(),
             point1: p1.to_array(),
-            y_edge,
-            _padding: Default::default(),
         };
         assert!(p0.x >= 0.0 && p0.x <= TILE_WIDTH as f32);
         assert!(p0.y >= 0.0 && p0.y <= TILE_HEIGHT as f32);

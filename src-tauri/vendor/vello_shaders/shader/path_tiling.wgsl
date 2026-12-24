@@ -49,9 +49,11 @@ fn main(
         let seg_within_line = counts & 0xffffu;
 
         // coarse rasterization logic
-        let is_down = line.p1.y >= line.p0.y;
-        var xy0 = select(line.p1, line.p0, is_down);
-        var xy1 = select(line.p0, line.p1, is_down);
+        let from_xy = vec2(line.x0, line.y0);
+        let to_xy = vec2(line.x1, line.y1);
+        let is_down = to_xy.y >= from_xy.y;
+        var xy0 = select(to_xy, from_xy, is_down);
+        var xy1 = select(from_xy, to_xy, is_down);
         let s0 = xy0 * TILE_SCALE;
         let s1 = xy1 * TILE_SCALE;
         let count_x = span(s0.x, s1.x) - 1u;
@@ -124,7 +126,6 @@ fn main(
                 xy1 = vec2(x_clip, yt);
             }
         }
-        var y_edge = 1e9;
         // Apply numerical robustness logic
         var p0 = xy0 - tile_xy;
         var p1 = xy1 - tile_xy;
@@ -144,14 +145,10 @@ fn main(
                 }
             } else if p0.y == 0.0 {
                 p0.x = EPSILON;
-            } else {
-                y_edge = p0.y;
             }
         } else if p1.x == 0.0 {
             if p1.y == 0.0 {
                 p1.x = EPSILON;
-            } else {
-                y_edge = p1.y;
             }
         }
         // Hacky approach to numerical robustness in fine.
@@ -170,7 +167,7 @@ fn main(
             p0 = p1;
             p1 = tmp;
         }
-        let segment = Segment(p0, p1, y_edge);
+        let segment = Segment(p0, p1);
         segments[seg_start + seg_within_slice] = segment;
     }
 }
