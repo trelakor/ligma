@@ -179,12 +179,14 @@ if (!names.length) fail(`no test has ${args.join(" or ")} in its name`);
 const groups = new Map();
 for (const name of names) {
   const [kind, recording] = name.slice(PREFIX.length).split("::");
-  const key = { scenes: recording, figma: recording, seams: recording, moving: recording, edits: `edits ${recording}`, skia: `skia ${recording}` }[kind] ?? kind;
+  const key = { scenes: recording, figma: recording, seams: recording, moving: recording, edits: `edits ${recording}`, skia: `skia ${recording}`, close: name, pieces: name }[kind] ?? kind;
   groups.set(key, [...(groups.get(key) ?? []), name]);
 }
 const shares = Array.from({ length: parts }, () => []);
-const size = (share) => share.reduce((sum, group) => sum + group.length, 0);
-for (const group of [...groups.values()].sort((a, b) => b.length - a.length)) shares.reduce((least, share) => (size(share) < size(least) ? share : least)).push(group);
+// Without a GPU, one with glass seen up close takes as long as dozens do
+const weight = (group) => group.length * (/::close::/.test(group[0]) ? 25 : /::pieces::.*glass/.test(group[0]) ? 5 : 1);
+const size = (share) => share.reduce((sum, group) => sum + weight(group), 0);
+for (const group of [...groups.values()].sort((a, b) => weight(b) - weight(a))) shares.reduce((least, share) => (size(share) < size(least) ? share : least)).push(group);
 const all = shares[part - 1];
 names = all.flat();
 if (!names.length) fail(`they don't make ${parts} parts`);
