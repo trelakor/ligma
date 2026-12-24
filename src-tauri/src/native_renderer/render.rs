@@ -6573,6 +6573,8 @@ impl Painter {
                 self.forget_images(&keys);
                 self.images.clear();
                 self.asked.clear();
+                // Which a test may have had drawn from other images
+                self.kept.lock().unwrap().retain(|_| false);
             }
             #[cfg(test)]
             Msg::Rerun => {
