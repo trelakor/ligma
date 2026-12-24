@@ -69,11 +69,12 @@ const UPLOADS: usize = 5;
 /// How long a heap left empty is kept for what's made next
 const EMPTY_KEPT: std::time::Duration = std::time::Duration::from_secs(1);
 
-// Small targets get small heaps, as one that lasts keeps its whole heap
+// What's small gets small heaps, as one that lasts keeps its whole heap: a
+// tour of a big file left 6 MB spread over 32 MB of them
 static KINDS_PLACED: [Kind; 6] = [
-    Kind { heap: D3D12_HEAP_TYPE_DEFAULT, flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, slab: 4 << 20, slot: 4 << 10, largest: 64 << 10 },
-    Kind { heap: D3D12_HEAP_TYPE_DEFAULT, flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, slab: 8 << 20, slot: 64 << 10, largest: 1 << 20 },
-    Kind { heap: D3D12_HEAP_TYPE_DEFAULT, flags: D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, slab: 4 << 20, slot: 64 << 10, largest: 1 << 20 },
+    Kind { heap: D3D12_HEAP_TYPE_DEFAULT, flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, slab: 1 << 20, slot: 4 << 10, largest: 64 << 10 },
+    Kind { heap: D3D12_HEAP_TYPE_DEFAULT, flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, slab: 1 << 20, slot: 64 << 10, largest: 1 << 20 },
+    Kind { heap: D3D12_HEAP_TYPE_DEFAULT, flags: D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, slab: 2 << 20, slot: 64 << 10, largest: 1 << 20 },
     Kind { heap: D3D12_HEAP_TYPE_DEFAULT, flags: D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, slab: 16 << 20, slot: 64 << 10, largest: 4 << 20 },
     Kind { heap: D3D12_HEAP_TYPE_DEFAULT, flags: D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, slab: 32 << 20, slot: 1 << 20, largest: 32 << 20 },
     Kind { heap: D3D12_HEAP_TYPE_UPLOAD, flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, slab: 4 << 20, slot: 64 << 10, largest: 1 << 20 },
@@ -537,7 +538,7 @@ fn zeroed_only(device: &ID3D12Device) -> bool {
 
 /// Up to 128 pixels square with their mipmaps, of which a page shows
 /// hundreds
-static SMALL_IMAGES: Kind = Kind { heap: D3D12_HEAP_TYPE_DEFAULT, flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, slab: 4 << 20, slot: 4 << 10, largest: 96 << 10 };
+static SMALL_IMAGES: Kind = Kind { heap: D3D12_HEAP_TYPE_DEFAULT, flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, slab: 1 << 20, slot: 4 << 10, largest: 96 << 10 };
 
 /// Shared heaps for small images with their mipmaps, copied to the GPU in
 /// `uploads.rs`, which would take at least 64 KiB each. Nothing's cleared,
