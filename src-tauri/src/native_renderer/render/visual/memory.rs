@@ -764,17 +764,22 @@ fn vello_lets_go_moving() {
                 stage.look(Look::new(-10.0 + step as f64 * 20.0, -10.0, 2.0, size));
                 stage.now();
             }
-            let until = Instant::now() + Duration::from_millis(4600);
-            let mut step = 0.0;
-            while Instant::now() < until {
+            let (passed, mut slowest, mut step) = (Instant::now(), Duration::ZERO, 0.0);
+            // What's let go is seen to while drawing, which can take a second
+            // without a GPU
+            while passed.elapsed() < Duration::from_millis(4600) + 4 * slowest {
                 step += 1.0;
+                let began = Instant::now();
                 stage.look(Look::new(step * 2.0, step, 24.0, (300, 200)));
                 stage.now();
+                slowest = slowest.max(began.elapsed());
             }
         });
         println!("{test}: {most} MB at most, {last} MB once passed");
         assert!(most > 0 && most <= 180, "{test}: Vello held {most} MB drawing many blurs");
-        assert!(last <= 55, "{test}: Vello held {last} MB still, 4.6 s after many blurs");
+        // It reserves memory in bigger steps without a GPU
+        let few = if super::software() { 75 } else { 55 };
+        assert!(last <= few, "{test}: Vello held {last} MB still, 4.6 s after many blurs");
     });
 }
 

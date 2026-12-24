@@ -184,7 +184,7 @@ for (const name of names) {
 }
 const shares = Array.from({ length: parts }, () => []);
 // Without a GPU, one with glass seen up close takes as long as dozens do
-const weight = (group) => group.length * (/::close::/.test(group[0]) ? 25 : /::pieces::.*glass/.test(group[0]) ? 5 : 1);
+const weight = (group) => group.length * (/::close::seen/.test(group[0]) ? 60 : /::close::/.test(group[0]) ? 25 : /::pieces::.*glass/.test(group[0]) ? 5 : 1);
 const size = (share) => share.reduce((sum, group) => sum + weight(group), 0);
 for (const group of [...groups.values()].sort((a, b) => weight(b) - weight(a))) shares.reduce((least, share) => (size(share) < size(least) ? share : least)).push(group);
 const all = shares[part - 1];
