@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use super::super::super::present::SHOWN;
 use super::super::super::span::{Timed, PASSES};
 use super::memory::gpu_used;
-use super::super::{Device, Gpu, Img, UPLOADED_HERE};
+use super::super::{Device, Gpu, Img, TILES_DRAWN, UPLOADED_HERE, WAITED_FOR_TILES};
 use super::stage::{Stage, Till};
 use super::{open, Look, RAN_OUT};
 
@@ -360,4 +360,28 @@ fn images_come_without_the_render_thread() {
         open.start(Look::new(0.0, 0.0, 0.5, (1100, 900))).still();
     });
     assert_eq!(UPLOADED_HERE.load(Ordering::Relaxed), before, "images the render thread copied to the GPU itself");
+}
+
+/// While the view moves the render thread goes on taking in frames and
+/// images as the GPU draws tiles, rather than waiting for it
+#[test]
+fn tiles_arent_waited_for() {
+    if super::software() {
+        return;
+    }
+    open("scenes/dense", true, |open| {
+        open.stage.forget();
+        let start = Look::new(0.0, 0.0, 0.2, (1100, 900));
+        let stage = open.start(start);
+        stage.rest(Till::Shown);
+        let counts = || [&TILES_DRAWN[0], &WAITED_FOR_TILES].map(|count| count.load(Ordering::Relaxed));
+        let before = counts();
+        for step in 0..400 {
+            stage.look(moved(start, step as f64 * 0.005).unwrap());
+            std::thread::sleep(STEP);
+        }
+        let [drawn, waited] = [0, 1].map(|at| counts()[at] - before[at]);
+        assert!(drawn >= 4, "only {drawn} tiles drawn as the view moved");
+        assert_eq!(waited, 0, "times the render thread waited for the GPU to draw tiles, of {drawn} drawn");
+    });
 }

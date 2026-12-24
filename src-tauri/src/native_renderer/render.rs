@@ -1090,6 +1090,10 @@ fn upload(context: &mut skia_safe::gpu::DirectContext, image: Image) -> Image {
         .unwrap_or(image)
 }
 
+/// Times the render thread waited for the GPU to draw tiles
+#[cfg(test)]
+static WAITED_FOR_TILES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Images the render thread copied to the GPU itself
 #[cfg(test)]
 static UPLOADED_HERE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1425,14 +1429,16 @@ impl TileKey {
     }
 }
 
-/// Tiles Vello's drawn and copied out, put once it's checked it had room
-/// for them, which waits for the GPU. Checked after the next are handed to
-/// it, so the GPU draws them while the CPU encodes those
+/// Tiles Vello's drawn and copied out, put once the GPU's done and it's
+/// checked it had room for them. The next are encoded and handed to the GPU
+/// meanwhile
 struct DrawnTiles {
     tiles: Vec<DrawnTile>,
     first: TileKey,
-    /// Vello's renders unchecked, these last
+    /// Vello's renders since those before
     renders: usize,
+    /// The GPU's done with them past this
+    fence: u64,
     exact: bool,
     counts: Counts,
     stats: String,
@@ -1925,8 +1931,10 @@ pub struct Painter {
     slice: Option<Duration>,
     /// Set while what's drawn is wanted without the page's color under it
     off_page: bool,
-    /// Tiles Vello drew last, not yet checked
-    drawn_tiles: Option<DrawnTiles>,
+    /// Tiles Vello drew last, not yet checked, oldest first
+    drawn_tiles: std::collections::VecDeque<DrawnTiles>,
+    /// While the view moves, no tile it doesn't show yet is drawn till then
+    ahead_from: Instant,
     /// Set while tiles are rendered, which leave those drawn before them
     /// to check after
     pipelined: bool,
@@ -2257,7 +2265,8 @@ impl Painter {
             rasters_made: 0,
             slice: None,
             off_page: false,
-            drawn_tiles: None,
+            drawn_tiles: Default::default(),
+            ahead_from: Instant::now(),
             pipelined: false,
             rasters_off: super::dev() && std::env::var("LIGMA_NATIVE_RASTERS").is_ok_and(|value| value == "0"),
             spare: Vec::new(),
@@ -2551,19 +2560,25 @@ impl Painter {
                 }
                 self.settle_units();
             }
+            // Tiles are put once the GPU's done with them, which wakes this
+            // thread, rather than waited for
+            self.settle_drawn();
             // The latest frame is handed over before more is drawn, which
             // takes a while, and again with what's drawn
             self.dirty = false;
             self.publish();
             next = self.fill();
+            // With tiles it's done with meanwhile, there may be more to draw
+            if self.settle_drawn() {
+                next = Some(Duration::ZERO);
+            } else if !self.drawn_tiles.is_empty() {
+                next = Some(next.map_or(UNCHECKED_LOOK, |next| next.min(UNCHECKED_LOOK)));
+            }
             self.unfinished = next.is_some();
             // With nothing more to draw at once, the whole view Vello drew
             // last is shown once it's drawn
             if next != Some(Duration::ZERO) && self.unchecked.is_some() && !self.unchecked_busy() {
                 self.settle_unchecked();
-            }
-            if next != Some(Duration::ZERO) {
-                self.settle_tiles();
             }
             self.publish();
             if std::mem::take(&mut self.drew) {
@@ -3731,6 +3746,15 @@ impl Painter {
             if keys.is_empty() {
                 continue;
             }
+            // The GPU draws one lot while the next is encoded, and more wait
+            // for it, though this thread doesn't
+            if self.drawn_tiles.len() > 1 || !self.drawn_tiles.is_empty() && keys.iter().all(|key| self.is_drawing(key)) {
+                return Some(UNCHECKED_LOOK);
+            }
+            let wait = self.ahead_from.saturating_duration_since(Instant::now());
+            if later && moving && !wait.is_zero() {
+                return Some(wait);
+            }
             if keys.iter().any(|key| Some(key.px) == furthest && self.tiles.contains_key(key)) {
                 self.far_redrawn = Instant::now();
             }
@@ -3738,6 +3762,7 @@ impl Painter {
             self.vello_or_skia(&keys, exact);
             self.evict_vello(&keep, &spare, furthest);
             if later && moving {
+                self.ahead_from = self.ahead_from.max(Instant::now() + started.elapsed());
                 return Some(started.elapsed());
             }
             self.dirty = true;
@@ -3766,6 +3791,11 @@ impl Painter {
         self.tiles.get(key).zip(self.blank.as_ref()).is_some_and(|(tile, blank)| Arc::ptr_eq(&tile.tex, blank))
     }
 
+    /// Whether Vello's drawn the tile at `key`, not yet checked
+    fn is_drawing(&self, key: &TileKey) -> bool {
+        self.drawn_tiles.iter().flat_map(|drawn| &drawn.tiles).any(|tile| tile.key == *key)
+    }
+
     /// Tiles with a texture of their own
     fn drawn_count(&self) -> usize {
         self.tiles.keys().filter(|key| !self.is_blank(key)).count()
@@ -3777,8 +3807,7 @@ impl Painter {
     /// draws a little, and a texture of its own
     fn put_blank(&mut self, key: TileKey) -> bool {
         let (area, px) = (key.area(), key.px());
-        let drawing = self.drawn_tiles.as_ref().is_some_and(|drawn| drawn.tiles.iter().any(|tile| tile.key == key));
-        if drawing || self.units.iter().any(|unit| Rect::intersects2(&unit.bounds, &area) && unit.bounds.width().max(unit.bounds.height()) * px >= 0.5) {
+        if self.is_drawing(&key) || self.units.iter().any(|unit| Rect::intersects2(&unit.bounds, &area) && unit.bounds.width().max(unit.bounds.height()) * px >= 0.5) {
             return false;
         }
         if self.blank.is_none() {
@@ -3802,8 +3831,7 @@ impl Painter {
     fn vello_or_skia(&mut self, keys: &[TileKey], exact: bool) {
         let _span = super::span::span("vello or skia");
         // Those drawn and not yet checked are put once checked
-        let drawing = |key: &TileKey| self.drawn_tiles.as_ref().is_some_and(|drawn| drawn.tiles.iter().any(|tile| tile.key == *key));
-        let keys: Vec<TileKey> = keys.iter().copied().filter(|key| !drawing(key)).collect();
+        let keys: Vec<TileKey> = keys.iter().copied().filter(|key| !self.is_drawing(key)).collect();
         if keys.is_empty() {
             self.settle_tiles();
             return;
@@ -3881,14 +3909,9 @@ impl Painter {
                 tiles.push(DrawnTile::new(key, tex));
             }
             let _ = self.gpu.context.flush_and_submit();
-            Ok(DrawnTiles { tiles, first, renders: 0, exact, counts, stats, started, submitted: started.elapsed(), span: (x0, y0, x1 - x0 + 1, y1 - y0 + 1) })
+            Ok(DrawnTiles { tiles, first, renders: 0, fence: self.gpu.signal(), exact, counts, stats, started, submitted: started.elapsed(), span: (x0, y0, x1 - x0 + 1, y1 - y0 + 1) })
         });
-        // Those drawn before are checked now these are with the GPU, which
-        // leaves these the renders unchecked
-        self.settle_tiles();
-        let mut drawn = drawn.map_err(fail)?;
-        drawn.renders = self.vello.as_ref().map_or(0, |vello| vello.unchecked());
-        self.drawn_tiles = Some(drawn);
+        self.await_check(drawn.map_err(fail)?);
         Ok(())
     }
 
@@ -3937,15 +3960,12 @@ impl Painter {
             drop(surface);
             let _ = self.gpu.context.flush_and_submit();
             let stats = format!("patched {}x{} at {},{} {stats}", part.width(), part.height(), part.left, part.top);
-            Ok(DrawnTiles { tiles: vec![DrawnTile::new(key, tex)], first: key, renders: 0, exact: true, counts, stats, started, submitted: started.elapsed(), span: (key.x, key.y, 1, 1) })
+            Ok(DrawnTiles { tiles: vec![DrawnTile::new(key, tex)], first: key, renders: 0, fence: self.gpu.signal(), exact: true, counts, stats, started, submitted: started.elapsed(), span: (key.x, key.y, 1, 1) })
         });
-        self.settle_tiles();
-        let mut drawn = match drawn {
-            Ok(drawn) => drawn,
+        match drawn {
+            Ok(drawn) => self.await_check(drawn),
             Err(why) => return Some(Err((key, why))),
-        };
-        drawn.renders = self.vello.as_ref().map_or(0, |vello| vello.unchecked());
-        self.drawn_tiles = Some(drawn);
+        }
         self.verify_patch(key);
         Some(Ok(()))
     }
@@ -3979,12 +3999,44 @@ impl Painter {
         }
     }
 
-    /// Puts the tiles Vello drew last once it's checked it had room for
-    /// them, waiting for the GPU to draw them
+    /// Keeps `drawn`, just handed to the GPU, till it's checked, after any
+    /// before it
+    fn await_check(&mut self, mut drawn: DrawnTiles) {
+        let before: usize = self.drawn_tiles.iter().map(|drawn| drawn.renders).sum();
+        drawn.renders = self.vello.as_ref().map_or(0, |vello| vello.unchecked()).saturating_sub(before);
+        self.drawn_tiles.push_back(drawn);
+    }
+
+    /// Puts the tiles Vello drew that the GPU's done with, and whether there
+    /// were any
+    fn settle_drawn(&mut self) -> bool {
+        let waiting = self.drawn_tiles.len();
+        while self.drawn_tiles.front().is_some_and(|drawn| drawn.fence <= self.gpu.passed()) {
+            self.settle_next();
+        }
+        self.drawn_tiles.len() < waiting
+    }
+
+    /// Puts all the tiles Vello drew, waiting for the GPU to draw them
     fn settle_tiles(&mut self) {
-        let Some(drawn) = self.drawn_tiles.take() else { return };
+        #[cfg(test)]
+        if self.drawn_tiles.back().is_some_and(|drawn| drawn.fence > self.gpu.passed()) {
+            WAITED_FOR_TILES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        while !self.drawn_tiles.is_empty() {
+            self.settle_next();
+        }
+    }
+
+    /// Puts the first of the tiles Vello drew once it's checked it had room
+    /// for them
+    fn settle_next(&mut self) {
+        let Some(drawn) = self.drawn_tiles.pop_front() else { return };
         let _span = super::span::span("settle tiles");
         let at = Instant::now();
+        // As long as it took the GPU, for what the view shows to have the
+        // rest of its time
+        self.ahead_from = self.ahead_from.max(at + at.duration_since(drawn.started).saturating_sub(drawn.submitted));
         let checked = match self.vello.as_mut() {
             Some(vello) => vello.check(drawn.renders).map(|short| (short, vello.waited, std::mem::take(&mut vello.stages))),
             None => Err("no Vello".into()),
@@ -6032,7 +6084,7 @@ impl Painter {
         #[cfg(test)]
         self.drawn_before.clear();
         self.pending = None;
-        if let Some(drawn) = self.drawn_tiles.take() {
+        while let Some(drawn) = self.drawn_tiles.pop_front() {
             if let Some(vello) = self.vello.as_mut() {
                 let _ = vello.check(drawn.renders);
             }
@@ -8215,13 +8267,11 @@ impl Painter {
                 tile.stale = true;
             }
         }
-        if let Some(drawn) = self.drawn_tiles.as_mut() {
-            for tile in &mut drawn.tiles {
-                if let Some(new) = hit.remove(&tile.key) {
-                    tile.seen = (tile.seen || !tile.stale) && view.is_some_and(|view| Rect::intersects2(&view, &tile.key.area()));
-                    soil_tile(&mut tile.dirt, tile.stale, new);
-                    tile.stale = true;
-                }
+        for tile in self.drawn_tiles.iter_mut().flat_map(|drawn| &mut drawn.tiles) {
+            if let Some(new) = hit.remove(&tile.key) {
+                tile.seen = (tile.seen || !tile.stale) && view.is_some_and(|view| Rect::intersects2(&view, &tile.key.area()));
+                soil_tile(&mut tile.dirt, tile.stale, new);
+                tile.stale = true;
             }
         }
         if let Some(pending) = &self.pending {
