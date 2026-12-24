@@ -1293,6 +1293,65 @@ fn figma_texel(image: CmdImage, uv: vec2<f32>) -> vec4<f32> {
     return select(texel, vec4(0.0), outside);
 }
 
+// Ligma: where 4 samples a row are, along one axis. As `fma`s, which a compiler
+// may not add up in another order, as it'd round one onto the next texel
+fn figma_at(at: f32, dx: f32, dy: f32, x: vec4<f32>, y: f32) -> vec4<f32> {
+    return fma(vec4(dy), vec4(y), fma(vec4(dx), x, vec4(at)));
+}
+
+// Ligma: `figma_texel` for 4 at once. Where they are along one axis of it
+fn figma_along(at: vec4<f32>, mode: u32, extent: f32, offset: f32) -> vec4<i32> {
+    var p = floor(at);
+    // The same for the whole tile, so it doesn't diverge
+    if mode == EXTEND_REPEAT {
+        p = p - floor(p / extent) * extent;
+    }
+    return vec4<i32>(clamp(p, vec4(0.0), vec4(extent - 1.0)) + offset);
+}
+
+fn figma_load(image: CmdImage, at_x: vec4<f32>, at_y: vec4<f32>) -> array<vec4<f32>, 4> {
+    let x = figma_along(at_x, image.x_extend_mode, image.extents.x, image.atlas_offset.x);
+    let y = figma_along(at_y, image.y_extend_mode, image.extents.y, image.atlas_offset.y);
+    return array(
+        textureLoad(image_atlas, vec2(x.x, y.x), 0),
+        textureLoad(image_atlas, vec2(x.y, y.y), 0),
+        textureLoad(image_atlas, vec2(x.z, y.z), 0),
+        textureLoad(image_atlas, vec2(x.w, y.w), 0),
+    );
+}
+
+// What they are, once loaded
+fn figma_colors(image: CmdImage, loaded: array<vec4<f32>, 4>, at_x: vec4<f32>, at_y: vec4<f32>) -> array<vec4<f32>, 4> {
+    var a = loaded[0];
+    var b = loaded[1];
+    var c = loaded[2];
+    var d = loaded[3];
+    if image.alpha_type != PREMULTIPLIED_ALPHA {
+        a = premul_alpha(a);
+        b = premul_alpha(b);
+        c = premul_alpha(c);
+        d = premul_alpha(d);
+    }
+    if image.quality == IMAGE_QUALITY_SILHOUETTE {
+        a = vec4(select(0.0, 1.0, a.a > 0.0));
+        b = vec4(select(0.0, 1.0, b.a > 0.0));
+        c = vec4(select(0.0, 1.0, c.a > 0.0));
+        d = vec4(select(0.0, 1.0, d.a > 0.0));
+    }
+    if image.x_extend_mode == EXTEND_REFLECT || image.y_extend_mode == EXTEND_REFLECT {
+        let x = floor(at_x);
+        let y = floor(at_y);
+        let out_x = (x < vec4(0.0)) | (x >= vec4(image.extents.x));
+        let out_y = (y < vec4(0.0)) | (y >= vec4(image.extents.y));
+        let out = (out_x & vec4(image.x_extend_mode == EXTEND_REFLECT)) | (out_y & vec4(image.y_extend_mode == EXTEND_REFLECT));
+        a = select(a, vec4(0.0), out.x);
+        b = select(b, vec4(0.0), out.y);
+        c = select(c, vec4(0.0), out.z);
+        d = select(d, vec4(0.0), out.w);
+    }
+    return array(a, b, c, d);
+}
+
 // Ligma: an image as Figma's canvas shows it. Shrunk, each pixel's the
 // average of nearest samples over where it falls on the image, 4 by 4 or
 // enough to take every texel there. Magnified, nearest texels whose edges
@@ -1346,11 +1405,39 @@ fn figma_sample(image: CmdImage, at: vec2<f32>) -> vec4<f32> {
             return sum / f32(n.x * n.y);
         }
     }
+    // Ligma: 4 a row loaded together, and all of a 4 by 4's, as one after
+    // another each waits for the last. Added up in the order of their rows
+    // either way, as another would round otherwise
     var sum = vec4(0.0);
+    if all(n == vec2(4u)) {
+        let o = vec4(-0.375, -0.125, 0.125, 0.375);
+        var x = array(figma_at(uv.x, dx.x, dy.x, o, o.x), figma_at(uv.x, dx.x, dy.x, o, o.y), figma_at(uv.x, dx.x, dy.x, o, o.z), figma_at(uv.x, dx.x, dy.x, o, o.w));
+        var y = array(figma_at(uv.y, dx.y, dy.y, o, o.x), figma_at(uv.y, dx.y, dy.y, o, o.y), figma_at(uv.y, dx.y, dy.y, o, o.z), figma_at(uv.y, dx.y, dy.y, o, o.w));
+        let raw0 = figma_load(image, x[0], y[0]);
+        let raw1 = figma_load(image, x[1], y[1]);
+        let raw2 = figma_load(image, x[2], y[2]);
+        let raw3 = figma_load(image, x[3], y[3]);
+        let row0 = figma_colors(image, raw0, x[0], y[0]);
+        let row1 = figma_colors(image, raw1, x[1], y[1]);
+        let row2 = figma_colors(image, raw2, x[2], y[2]);
+        let row3 = figma_colors(image, raw3, x[3], y[3]);
+        sum = row0[0] + row0[1] + row0[2] + row0[3];
+        sum = sum + row1[0] + row1[1] + row1[2] + row1[3];
+        sum = sum + row2[0] + row2[1] + row2[2] + row2[3];
+        sum = sum + row3[0] + row3[1] + row3[2] + row3[3];
+        return sum / 16.0;
+    }
     for (var j = 0u; j < n.y; j += 1u) {
-        for (var k = 0u; k < n.x; k += 1u) {
-            let o = vec2((f32(k) + 0.5) / f32(n.x) - 0.5, (f32(j) + 0.5) / f32(n.y) - 0.5);
-            sum += figma_texel(image, uv + dx * o.x + dy * o.y);
+        let oy = (f32(j) + 0.5) / f32(n.y) - 0.5;
+        for (var k = 0u; k < n.x; k += 4u) {
+            let ox = (vec4(f32(k), f32(k + 1u), f32(k + 2u), f32(k + 3u)) + 0.5) / f32(n.x) - 0.5;
+            let x = figma_at(uv.x, dx.x, dy.x, ox, oy);
+            let y = figma_at(uv.y, dx.y, dy.y, ox, oy);
+            let four = figma_colors(image, figma_load(image, x, y), x, y);
+            sum += four[0];
+            sum = select(sum, sum + four[1], k + 1u < n.x);
+            sum = select(sum, sum + four[2], k + 2u < n.x);
+            sum = select(sum, sum + four[3], k + 3u < n.x);
         }
     }
     return sum / f32(n.x * n.y);
@@ -2032,6 +2119,10 @@ fn main(
                 let blur_rgba = unpack4x8unorm(blur.rgba_color);
 
                 for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
+                    // Ligma: what isn't covered needs no color, here and below
+                    if area[i] == 0.0 {
+                        continue;
+                    }
                     // Transform fragment location to local 'uv' space of the rounded rectangle.
                     let my_xy = vec2(xy.x + f32(i), xy.y);
                     let local_xy = blur.matrx.xy * my_xy.x + blur.matrx.zw * my_xy.y + blur.xlat;
@@ -2062,6 +2153,9 @@ fn main(
                 let hard = hard_stop(row, 0u) >= 0.0;
                 let w = abs(lin.line_x) + abs(lin.line_y);
                 for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
+                    if area[i] == 0.0 {
+                        continue;
+                    }
                     let my_d = d + lin.line_x * f32(i);
                     let t = extend_mode_normalized(my_d, lin.extend_mode);
                     if hard {
@@ -2081,6 +2175,9 @@ fn main(
                 let hard = hard_stop(row, 0u) >= 0.0;
                 let anchor = origin_of(rad.matrx, rad.xlat);
                 for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
+                    if area[i] == 0.0 {
+                        continue;
+                    }
                     let my_xy = vec2(xy.x + f32(i) + 0.5, xy.y + 0.5);
                     let at = rad_grad_at(rad, my_xy);
                     if at.y > 0.0 {
@@ -2117,6 +2214,9 @@ fn main(
                 let after = ramp_sample(row, i32(round(extend_mode_normalized((1e-5 - sweep.t0) * scale, sweep.extend_mode) * last)));
                 let before = ramp_sample(row, i32(round(extend_mode_normalized((1.0 - 1e-5 - sweep.t0) * scale, sweep.extend_mode) * last)));
                 for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
+                    if area[i] == 0.0 {
+                        continue;
+                    }
                     let my_xy = vec2(xy.x + f32(i) + 0.5, xy.y + 0.5);
                     let local = sweep.matrx.xy * my_xy.x + sweep.matrx.zw * my_xy.y + sweep.xlat;
                     let phi = turned(local);
@@ -2204,6 +2304,9 @@ fn main(
                         // their loads are in flight together
                         var sampled: array<vec4<f32>, PIXELS_PER_THREAD>;
                         for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
+                            if area[i] == 0.0 {
+                                continue;
+                            }
                             let my_xy = vec2(xy.x + f32(i) + 0.5, xy.y + 0.5);
                             sampled[i] = figma_sample(image, image.matrx.xy * my_xy.x + image.matrx.zw * my_xy.y + image.xlat);
                         }

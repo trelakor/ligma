@@ -146,16 +146,16 @@ impl Timer {
         }
     }
 
-    /// Each stage's time since last read, in ms, once the GPU's done
-    pub fn read(&mut self) -> String {
+    /// Each stage's time in the first `most` not read yet, in ms, once the
+    /// GPU's done
+    pub fn read(&mut self, most: usize) -> String {
         let mut totals: Vec<(&'static str, f64, u32)> = Vec::new();
         let mut each = String::new();
         // The longest, as a frame to show waits for it
         let mut longest = ("", 0.0);
-        for (read, labels, mapped, _) in std::mem::take(&mut self.pending) {
-            if !mapped.load(std::sync::atomic::Ordering::Relaxed) {
-                continue;
-            }
+        let mut stages = String::new();
+        let done = self.pending.iter().take(most).take_while(|(_, _, mapped, _)| mapped.load(std::sync::atomic::Ordering::Relaxed)).count();
+        for (read, labels, ..) in self.pending.drain(..done) {
             if let Ok(view) = read.slice(..).get_mapped_range() {
                 let stamps: &[u64] = bytemuck::cast_slice(&view);
                 let first = stamps.first().copied().unwrap_or(0);
@@ -167,6 +167,7 @@ impl Timer {
                 each += &format!("{:.3}(fine{fine:.3}),", last.saturating_sub(first) as f64 * self.period / 1e6);
                 for (index, label) in labels.iter().enumerate() {
                     let ms = stamps[index * 2 + 1].saturating_sub(stamps[index * 2]) as f64 * self.period / 1e6;
+                    stages += &format!("{label}:{ms:.4},");
                     if ms > longest.1 {
                         longest = (*label, ms);
                     }
@@ -180,10 +181,11 @@ impl Timer {
                 }
             }
             read.unmap();
+            stages.push('|');
         }
         totals.sort_by(|a, b| b.1.total_cmp(&a.1));
         let all: f64 = totals.iter().map(|t| t.1).sum();
-        let mut out = format!(" passes={all:.1} longest={}:{:.3} renders={each}", longest.0, longest.1);
+        let mut out = format!(" passes={all:.1} longest={}:{:.3} renders={each} each=[{stages}]", longest.0, longest.1);
         for (label, ms, count) in totals.iter().take(24) {
             out += &format!(" {label}={ms:.3}/{count}");
         }

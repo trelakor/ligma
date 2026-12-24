@@ -10,6 +10,7 @@ mod edits;
 mod close;
 mod cpu;
 mod figma;
+mod gpu_times;
 mod heap;
 mod memory;
 mod moving;
@@ -100,6 +101,11 @@ impl Open {
         self.stage.tab(&name)
     }
 
+    /// The tab that's shown
+    fn tab_shown(&mut self) -> &mut Stage {
+        &mut self.stage
+    }
+
     /// The whole scene of a recording, seen from `look`
     fn start(&mut self, look: Look) -> &mut Stage {
         let fixture = self.fixture.clone();
@@ -171,6 +177,9 @@ static TROUBLE: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// How many renders ran out of room, each drawn again
 static RAN_OUT: AtomicU64 = AtomicU64::new(0);
 
+/// What the renderer said of each draw it timed, once asked to keep it
+static LINES: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
 /// While what the renderer takes of the processor is measured, all that only
 /// tests have it do, its trace and frames read back, is left out
 static BARE: AtomicBool = AtomicBool::new(false);
@@ -183,6 +192,9 @@ pub fn bare() -> bool {
 /// the log that says why Skia draws what Vello should
 pub(super) fn heard(line: String) -> impl FnOnce() -> String {
     RAN_OUT.fetch_add(line.contains("ran out of room") as u64, Ordering::Relaxed);
+    if let Some(lines) = LINES.lock().unwrap().as_mut().filter(|_| line.contains("each=[")) {
+        lines.push(line.clone());
+    }
     if ["can't", "didn't start", "error", "stopped", "ran out", "lost"].iter().any(|trouble| line.contains(trouble)) {
         let mut heard = TROUBLE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if heard.len() >= 12 {

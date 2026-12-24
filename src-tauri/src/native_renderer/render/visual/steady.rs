@@ -41,7 +41,7 @@ pub(super) fn moved(start: Look, at: f64) -> Option<Look> {
 
 /// Where the view is `at` seconds into a tour of what `start` shows, from
 /// all of the page into one place, about it, out and on to the next
-fn toured(start: Look, at: f64) -> Option<Look> {
+pub(super) fn toured(start: Look, at: f64) -> Option<Look> {
     const INTO: f64 = 0.65;
     const ABOUT: f64 = 1.4;
     const OUT: f64 = 0.5;

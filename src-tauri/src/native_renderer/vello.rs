@@ -596,8 +596,17 @@ impl Vello {
         let rendered = blurred.and_then(|()| self.renderer.render_to_texture(&self.device, &self.queue, scene, &view, &params).map_err(|error| format!("render: {error}")));
         // Timed on their own, with nothing between them
         #[cfg(test)]
-        for _ in 0..REPEATS.load(std::sync::atomic::Ordering::Relaxed) {
+        for index in 0..REPEATS.load(std::sync::atomic::Ordering::Relaxed) {
+            // Each way it's compared drawn in turn
+            let ways = WAYS.lock().unwrap().clone();
+            if let Some(way) = ways.get(index % ways.len().max(1)) {
+                std::env::set_var("LIGMA_NATIVE_VELLO_ABLATE", way.to_string());
+            }
             self.renderer.render_to_texture(&self.device, &self.queue, scene, &view, &params).map_err(|error| format!("render again: {error}"))?;
+        }
+        #[cfg(test)]
+        if !WAYS.lock().unwrap().is_empty() {
+            std::env::remove_var("LIGMA_NATIVE_VELLO_ABLATE");
         }
         self.stages += &format!(
             " record={:.1} run={:.1} {:?}",
@@ -724,9 +733,9 @@ impl Vello {
             self.blurred_keys.clear();
         }
         self.waited = at.elapsed();
-        self.stages += &self.renderer.times();
+        self.stages += &self.renderer.times(renders);
         if let Some(timer) = self.blurrer.as_mut().and_then(|blurrer| blurrer.timer.as_mut()) {
-            self.stages += &timer.read();
+            self.stages += &timer.read(usize::MAX);
         }
         #[cfg(test)]
         if std::env::var_os("LIGMA_NATIVE_VELLO_TIMES").is_some() {
@@ -2374,6 +2383,9 @@ type SkiaDraw = Box<dyn for<'d> Fn(&mut Drawer<'d>) + Send>;
 /// What each render's stages took the GPU, for `visual::speed`
 #[cfg(test)]
 pub static RENDER_TIMES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+/// `LIGMA_NATIVE_VELLO_ABLATE`s drawn in turn, for `visual::gpu_times`
+#[cfg(test)]
+pub static WAYS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 /// How many more times each is drawn than it takes, for `visual::speed`
 #[cfg(test)]
 pub static REPEATS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

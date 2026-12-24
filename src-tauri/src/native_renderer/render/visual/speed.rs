@@ -17,7 +17,7 @@ const AGAIN: usize = 24;
 const LASTS: Duration = Duration::from_millis(2500);
 
 /// Views of what's slowest of each kind
-const VIEWS: &[(&str, f64, f64, f64)] = &[
+pub(super) const VIEWS: &[(&str, f64, f64, f64)] = &[
     ("dense", 0.0, 0.0, 0.6),
     // Far out, where shapes are drawn with fewer lines
     ("dense", 0.0, 0.0, 0.2),

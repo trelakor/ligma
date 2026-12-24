@@ -677,12 +677,12 @@ impl Renderer {
         self.pending.len()
     }
 
-    /// Ligma: dev tools, each stage's GPU time since asked last, once
-    /// checked
-    pub fn times(&mut self) -> String {
+    /// Ligma: dev tools, each stage's GPU time in the first `renders` since
+    /// asked last, once checked
+    pub fn times(&mut self, renders: usize) -> String {
         let t = *LAST_TOOK.lock().unwrap();
         let took = format!(" took=binning {} ptcl {} tile {} seg_counts {} segments {} blend {} lines {}", t[0], t[1], t[2], t[3], t[4], t[5], t[6]);
-        self.engine.timer.as_mut().map(|timer| timer.read()).unwrap_or_default() + &took
+        self.engine.timer.as_mut().map(|timer| timer.read(renders)).unwrap_or_default() + &took
     }
 
     /// Overwrite `image` with `texture`.
