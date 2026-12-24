@@ -27,6 +27,10 @@ jobs:
   pictures:
     runs-on: windows-latest
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
 
@@ -42,12 +46,12 @@ jobs:
           shared-key: renderer
           cache-on-failure: true
 
-      - run: node scripts/test-renderer.mjs --software
+      - run: node scripts/test-renderer.mjs --software --part ${{ matrix.part }}/4
 
       - if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: renderer-report
+          name: renderer-report-${{ matrix.part }}
           path: |
             src-tauri/target/visual
             !src-tauri/target/visual/bin

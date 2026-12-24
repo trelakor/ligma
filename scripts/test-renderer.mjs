@@ -21,6 +21,8 @@
 //   npm run test:renderer -- --speed          how long the GPU takes over
 //                                             some, against the last time
 //   npm run test:renderer -- --jobs 5         at once, 3 unless it's said
+//   npm run test:renderer -- --part 1/4       a quarter of them, for four computers
+//                                             to do all between them
 //   npm run test:renderer -- --no-build       with the last build
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -45,6 +47,9 @@ const steady = flag("--steady");
 const build = !flag("--no-build");
 let jobs = 3;
 if (args.includes("--jobs")) jobs = Math.max(1, Number(args.splice(args.indexOf("--jobs"), 2)[1]) || jobs);
+let [part, parts] = [1, 1];
+if (args.includes("--part")) [part, parts] = (args.splice(args.indexOf("--part"), 2)[1] ?? "").split("/").map(Number);
+if (!(part >= 1 && part <= parts)) fail("--part takes which part and how many there are, as 1/4");
 const wrong = args.find((arg) => arg.startsWith("-"));
 if (wrong) fail(`${wrong} isn't one of the options, see scripts/test-renderer.mjs`);
 if (process.platform !== "win32") fail("Ligma's renderer is only on Windows");
@@ -164,7 +169,7 @@ const listed = (...more) =>
     .map((line) => line.slice(0, -6));
 // Not those that only run when asked, as the speed and compare.py's
 const ignored = new Set(listed("--ignored"));
-const names = listed()
+let names = listed()
   .filter((name) => !ignored.has(name))
   .filter((name) => !args.length || args.some((what) => name.slice(PREFIX.length).includes(what)));
 if (!names.length) fail(`no test has ${args.join(" or ")} in its name`);
@@ -177,7 +182,12 @@ for (const name of names) {
   const key = { scenes: recording, figma: recording, seams: recording, moving: recording, edits: `edits ${recording}`, skia: `skia ${recording}` }[kind] ?? kind;
   groups.set(key, [...(groups.get(key) ?? []), name]);
 }
-const all = [...groups.values()].sort((a, b) => b.length - a.length);
+const shares = Array.from({ length: parts }, () => []);
+const size = (share) => share.reduce((sum, group) => sum + group.length, 0);
+for (const group of [...groups.values()].sort((a, b) => b.length - a.length)) shares.reduce((least, share) => (size(share) < size(least) ? share : least)).push(group);
+const all = shares[part - 1];
+names = all.flat();
+if (!names.length) fail(`they don't make ${parts} parts`);
 // Skia's are compared with what's approved, so that's first
 const bySkia = (group) => group[0].startsWith(`${PREFIX}skia::`);
 const rounds = accept ? [all.filter((group) => !bySkia(group)), all.filter(bySkia)] : [all];

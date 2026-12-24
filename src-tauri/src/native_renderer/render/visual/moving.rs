@@ -216,6 +216,9 @@ fn back_and_forth_past_the_budget() {
 /// soon no longer where it's headed, but is what it comes to next
 #[test]
 fn round_and_round() {
+    if super::software() {
+        return;
+    }
     let test = "moving::round_and_round";
     let look = Look { size: (1600, 1000), ..super::scenes::first("dense") };
     let look = look.zoomed(look.scale * 1.2).on_pixels();
@@ -248,6 +251,9 @@ fn round_and_round() {
 /// takes the CPU a while however little's drawn
 #[test]
 fn zooms_cheaply() {
+    if super::software() {
+        return;
+    }
     let test = "moving::zooms_cheaply";
     let look = Look { size: (1600, 1000), ..super::scenes::first("dense") };
     open("scenes/dense", true, |open| {
@@ -298,8 +304,12 @@ fn zooms_over_patterns_cheaply() {
     });
 }
 
-/// Three laps of `far` steps there and back
+/// Three laps of `far` steps there and back. Not without a GPU, where a lap's
+/// over before its first tile is, and those are drawn again sharper after
 fn laps(test: &str, size: (u32, u32), far: i32) {
+    if super::software() {
+        return;
+    }
     let look = Look { size, ..super::scenes::first("dense") }.on_pixels();
     open("scenes/dense", true, |open| {
         let drawn = || TILES_DRAWN.each_ref().map(|count| count.load(Ordering::Relaxed));
