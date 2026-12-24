@@ -6335,9 +6335,14 @@
     names.delete(icon);
   };
   // Whether each row's layer is a 3D one, by the row, the file and the
-  // layer. It stays one or not, so it's looked up once for each row that
-  // comes to show it
+  // layer, so it's looked up as a row comes to show it. One that is stays
+  // so. One that isn't is looked at once more, a few seconds after, as what
+  // makes it one may come after the layer when someone else placed it
   const looked = new WeakMap();
+  const LOOK_AGAIN = 4000;
+  let againTimer = 0;
+  // Time hidden doesn't count: the tab may not have been told anything then
+  let shownAt = -Infinity;
   const LAYERS = '[data-testid="objects-panel"]';
   let panel = null;
   // False if some couldn't be told yet
@@ -6349,22 +6354,34 @@
       return !state.on;
     }
     let told = true;
+    // When the first of those to look at again was looked at
+    let first = Infinity;
     const found = await Promise.all(
       [...(panel?.querySelectorAll(ROW) ?? [])].map(async (row) => {
         const id = row.querySelector(ROW_ID)?.dataset.testid?.slice(0, -"-layers-panel-row".length);
         const key = `${location.pathname} ${id}`;
-        const known = looked.get(row);
-        if (!id || known?.key === key) return [row, !!id && known.model];
+        if (!id) return [row, false];
+        const now = performance.now();
+        let known = looked.get(row);
+        if (known?.key !== key) known = null;
+        const since = known && Math.max(known.at, shownAt);
+        if (known && (known.sure || now - since < LOOK_AGAIN)) {
+          if (!known.sure) first = Math.min(first, since);
+          return [row, known.model];
+        }
         let node = null;
         try {
           node = await figma.getNodeByIdAsync(id);
         } catch {}
         const model = isModel(node);
-        if (node) looked.set(row, { key, model });
+        if (node) looked.set(row, { key, model, at: now, sure: model || !!known });
         else told = false;
+        if (node && !model && !known) first = Math.min(first, now);
         return [row, model];
       }),
     );
+    clearTimeout(againTimer);
+    if (first < Infinity) againTimer = setTimeout(markSoon, Math.max(0, first + LOOK_AGAIN - performance.now()));
     for (const [row, model] of found) {
       if (!model && !marked) continue;
       const { icon, cube } = (row.isConnected && iconOf(row)) || {};
@@ -6449,6 +6466,7 @@
   });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState !== "visible") return;
+    shownAt = performance.now();
     sync();
     if (missed) markSoon();
   });

@@ -80,6 +80,12 @@ const scripts = [
 ].map(([module, name]) => {
   let source = constant(module, name).replace("__LIGMA_THEMES__", () => read("dist/themes.js")).replace("__LIGMA_LUTS__", "[]");
   if (states[module] && (!name || name === "PAGE_JS")) source = source.replace(/__LIGMA_(?!THEMES|LUTS)[A-Z0-9_]+__/, () => (module === "plugins" ? states[module] : JSON.stringify(states[module])));
+  if (module === "three_d") {
+    // Without the wait before a layer's looked at again
+    const hasty = source.replace("const LOOK_AGAIN = 4000;", "const LOOK_AGAIN = 1500;");
+    if (hasty === source && !ref) throw new Error("LOOK_AGAIN isn't where it was in three_d.js");
+    source = hasty;
+  }
   return `${source};\n//# sourceURL=ligma/${name && name !== "PANEL_JS" && name !== "PAGE_JS" ? `${module}.${name}` : module}.js`;
 });
 
@@ -132,6 +138,7 @@ const BEFORE = () => {
   };
 
   const nodes = (window.__nodes = new Map());
+  const looks = (window.__looks = new Map());
   const layer = (id, model) => ({ id, type: "RECTANGLE", name: id, fills: [], getSharedPluginData: () => (model ? "{}" : ""), getPluginData: () => "", parent: null });
   for (let i = 0; i < 400; i++) nodes.set(`1:${i}`, layer(`1:${i}`, i % 10 === 3));
   const page = { id: "0:1", type: "PAGE", selection: [], findAllWithCriteria: () => [], children: [] };
@@ -144,7 +151,7 @@ const BEFORE = () => {
       get bounds() { return { x: window.__view.x, y: window.__view.y, width: 1000, height: 800 }; },
       get zoom() { return window.__view.zoom; },
     },
-    getNodeByIdAsync: async (id) => (count("lookups"), nodes.get(id) ?? null),
+    getNodeByIdAsync: async (id) => (count("lookups"), looks.set(id, (looks.get(id) ?? 0) + 1), nodes.get(id) ?? null),
     getNodeById: (id) => (count("lookups"), nodes.get(id) ?? null),
     on() {},
     off() {},
@@ -268,6 +275,30 @@ const CHECKS = async () => {
     window.__hide(false);
     await until(() => marked().includes("1:93"), "it isn't marked");
     ok(!hidden, "it was marked while hidden");
+  });
+  // As when someone else placed it
+  const becomes = (i) => (window.__nodes.get(`1:${i}`).getSharedPluginData = () => "{}");
+  await check("one that's only told to be 3D 1 s after its row is marked too, with each looked up twice at most", async () => {
+    const ids = [200, 201, 202, 203, 204, 205];
+    panel.append(...ids.map(drawn));
+    await wait(1000);
+    is(marked().includes("1:201"), false, "marked before");
+    becomes(201);
+    // The rows go on changing, as when layers are moved
+    for (const start = performance.now(); performance.now() - start < 5000; await wait(100)) panel.append(panel.lastElementChild);
+    is(marked(), models(), "marked");
+    is(ids.map((i) => window.__looks.get(`1:${i}`)), [2, 2, 2, 1, 2, 2], "times each was looked up");
+  });
+  await check("so is one told while the tab was hidden, or just after it's shown", async () => {
+    panel.append(drawn(210));
+    await until(() => window.__looks.get("1:210"), "it isn't looked up");
+    window.__hide(true);
+    await wait(2500);
+    is(window.__looks.get("1:210"), 1, "times looked up while hidden");
+    window.__hide(false);
+    await wait(700);
+    becomes(210);
+    await until(() => marked().includes("1:210"), "it isn't marked", 4000);
   });
   await check("a new layers panel, and turning 3D off and on, too", async () => {
     window.__ligma3d.set({ on: false, rev: 2, session: 1 });
