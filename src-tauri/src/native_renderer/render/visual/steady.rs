@@ -350,6 +350,32 @@ fn small_images_share_memory() {
     assert!(left < 5 << 10, "{left} KiB left once the images are gone");
 }
 
+/// What effects run on is read by their thread as it was drawn, though the
+/// render thread's let go of it and drawn more since
+#[test]
+fn whats_drawn_is_read_elsewhere() {
+    let mut gpu = Gpu::new(&Device::open().unwrap(), 64, 64).unwrap();
+    let uploads = super::super::super::uploads::Uploads::default();
+    uploads.start(&gpu.device);
+    let mut drawn = Vec::new();
+    for (step, (width, height)) in [(1, 1), (300, 200), (300, 200), (77, 512), (1500, 900)].into_iter().enumerate() {
+        let mut surface = gpu.own_surface(width, height, 1).unwrap();
+        surface.canvas().clear(skia_safe::Color4f::new(0.2 * step as f32, 0.0, 1.0, 1.0));
+        surface.canvas().draw_circle((width as f32 / 3.0, height as f32 / 2.0), height as f32 / 3.0, &skia_safe::Paint::new(skia_safe::Color4f::new(1.0, 0.5, 0.0, 0.5), None));
+        let info = skia_safe::ImageInfo::new((width, height), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        assert!(surface.read_pixels(&info, &mut pixels, width as usize * 4, (0, 0)));
+        drawn.push((gpu.hand_over(surface).unwrap(), pixels));
+    }
+    std::thread::spawn(move || {
+        for (index, (drawn, pixels)) in drawn.into_iter().enumerate() {
+            assert!(uploads.read(drawn).unwrap() == pixels, "the one drawn {index} from the first isn't read as it was drawn");
+        }
+    })
+    .join()
+    .unwrap();
+}
+
 /// None of the images a file has as it opens is copied to the GPU by the
 /// render thread, which draws nothing meanwhile
 #[test]

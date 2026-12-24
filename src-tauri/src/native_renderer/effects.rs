@@ -15,6 +15,7 @@ use skia_safe::{AlphaType, ColorType, Data, ImageInfo, Rect};
 use super::draw::Img;
 use super::effect_host::Host;
 use super::render::{trace, Msg};
+use super::uploads::Drawn;
 
 pub enum Job {
     Run(Run),
@@ -112,7 +113,10 @@ pub struct Run {
     pub node: String,
     /// Each effect's code by name, and its settings
     pub chain: Vec<(String, serde_json::Value)>,
-    /// The node as drawn without its effects, premultiplied RGBA
+    /// The node as drawn without its effects, all transparent if there's
+    /// nothing to draw, as for a shader fill
+    pub drawn: Option<Drawn>,
+    /// Its pixels, premultiplied RGBA, once this thread's read them
     pub pixels: Vec<u8>,
     pub width: u32,
     pub height: u32,
@@ -293,7 +297,7 @@ fn run(mut hosted: Hosted, jobs: Receiver<Job>, messages: Sender<Msg>, fetch: Fe
     }
 }
 
-fn one(hosted: &mut Hosted, fetch: &Fetch, missing: &mut HashMap<String, (String, Instant)>, kept: &Kept, job: Run) -> Result<Img, String> {
+fn one(hosted: &mut Hosted, fetch: &Fetch, missing: &mut HashMap<String, (String, Instant)>, kept: &Kept, mut job: Run) -> Result<Img, String> {
     hosted.get()?;
     let Hosted { host: Some(Ok(host)), code, .. } = hosted else { return Err("not set up".into()) };
     for (id, _) in &job.chain {
@@ -316,9 +320,16 @@ fn one(hosted: &mut Hosted, fetch: &Fetch, missing: &mut HashMap<String, (String
         trace(|| format!("effect {id} loaded {:.0}ms", start.elapsed().as_secs_f64() * 1000.0));
     }
     let chain: Vec<(String, String)> = job.chain.iter().map(|(id, params)| (id.clone(), params.to_string())).collect();
-    let start = Instant::now();
     #[cfg(test)]
     let _timed = super::span::alone("run effects");
+    job.pixels = match job.drawn.take() {
+        Some(drawn) => {
+            let uploads = kept.lock().unwrap().uploads.clone();
+            uploads.read(drawn).map_err(|error| format!("couldn't read what they run on: {error}"))?
+        }
+        None => vec![0; (job.width * job.height * 4) as usize],
+    };
+    let start = Instant::now();
     let pixels = host.run(&job.node, &chain, &job.pixels, job.width, job.height, job.scale, 0.0)?;
     let ran = start.elapsed();
     dump(&job, &pixels);

@@ -704,10 +704,9 @@ fn inputs_full(inputs: &std::sync::atomic::AtomicUsize, bytes: usize, spent: Dur
 }
 
 /// Bytes of effects' inputs drawn and not run yet at most, but for one
-/// bigger alone. Each holds its texture and a copy of it till it's read, then
-/// memory till the effects' thread comes to it, which with all a file has run
-/// as it opened came to hundreds of megabytes. A few are enough for that
-/// thread to never wait for one
+/// bigger alone. Each holds its texture till the effects' thread comes to it,
+/// which with all a file has run as it opened came to hundreds of megabytes.
+/// A few are enough for that thread to never wait for one
 const EFFECT_INPUTS: usize = 24 << 20;
 
 /// Time a pass spends at most drawing effects' inputs, past the last begun:
@@ -1520,6 +1519,7 @@ pub struct Gpu {
     size: (u32, u32),
     pub adapter: String,
     memory: Option<IDXGIAdapter3>,
+    handed: super::uploads::Handed,
     adapters: super::vello::Adapters,
     /// Vello's device, till Vello's started on it
     vello: Option<super::vello::Opened>,
@@ -1667,6 +1667,7 @@ impl Gpu {
             memory,
             adapters: device.adapters.clone(),
             vello,
+            handed: Default::default(),
         };
         log::info!("native renderer: started on {}, {:?}, {:.0} MB of GPU memory", gpu.adapter, config(), gpu.used() as f64 / 1e6);
         trace(|| format!("started on {}, {:?}, {:.0} MB of GPU memory", gpu.adapter, config(), gpu.used() as f64 / 1e6));
@@ -1769,6 +1770,14 @@ impl Gpu {
     fn flush(&mut self, surface: &mut Surface) {
         let _span = super::span::span("skia flush");
         let _ = self.context.flush_and_submit_surface(surface, None);
+    }
+
+    /// What's drawn on `surface`, sent to the GPU, for another thread to read
+    fn hand_over(&mut self, mut surface: Surface) -> Option<super::uploads::Drawn> {
+        let _ = self.context.flush_surface_with_access(&mut surface, skia_safe::surface::BackendSurfaceAccess::Present, &gpu::FlushInfo::default());
+        let _ = self.context.submit(SyncCpu::No);
+        let done = (self.fence.clone(), self.signal());
+        self.handed.hand(surface, done)
     }
 }
 
@@ -2099,10 +2108,7 @@ pub struct Painter {
     /// its input for each would mostly be for runs the next edit passes over
     effects_running: HashMap<String, (String, Instant)>,
     effects_again: HashMap<String, (String, f64)>,
-    /// Effects' inputs being read back from the GPU, sent to their thread
-    /// once they are
-    reading: Arc<std::sync::atomic::AtomicUsize>,
-    /// Bytes of those, and of those read that haven't run yet
+    /// Bytes of effects' inputs drawn that haven't run yet
     inputs: Arc<std::sync::atomic::AtomicUsize>,
     /// How long this pass has drawn effects' inputs
     inputs_took: Duration,
@@ -2355,7 +2361,6 @@ impl Painter {
             effects_waiting: Vec::new(),
             effects_running: HashMap::new(),
             effects_again: HashMap::new(),
-            reading: Arc::default(),
             inputs: Arc::default(),
             inputs_took: Duration::ZERO,
             effects_later: Vec::new(),
@@ -2464,9 +2469,9 @@ impl Painter {
                 super::span::begin();
             }
             self.bury();
-            let reading = self.reading.load(std::sync::atomic::Ordering::Relaxed) > 0;
+            self.gpu.handed.tidy();
             {
-                let _span = super::span::span("take inputs back");
+                let _span = super::span::span("what the GPU has done");
                 self.gpu.context.check_async_work_completion();
             }
             self.let_go_of_unused();
@@ -2487,10 +2492,8 @@ impl Painter {
             let waiting = Instant::now();
             let mut held = if self.effects_due.is_empty() { std::mem::take(&mut self.held) } else { Default::default() };
             let wait = if self.dirty || !self.images_later.is_empty() || !held.is_empty() { Duration::ZERO } else { next.unwrap_or(Duration::from_millis(100)).min(Duration::from_millis(100)) };
-            // Effects' inputs read back are handed on soon after the GPU's
-            // done with them, not once there's something else to do
             let later = !self.effects_later.is_empty() && self.inputs.load(std::sync::atomic::Ordering::Relaxed) <= EFFECT_INPUTS / 2;
-            let wait = if reading || later { wait.min(Duration::from_millis(1)) } else { wait };
+            let wait = if later { wait.min(Duration::from_millis(1)) } else { wait };
             let first = if wait.is_zero() {
                 match messages.try_recv() {
                     Ok(message) => Some(message),
@@ -9225,39 +9228,22 @@ impl Painter {
         }
         let vram = if tracing() { self.gpu.used() >> 20 } else { 0 };
         trace(|| format!("effect input {key} {pw}x{ph} vram={vram}"));
-        self.read_for_effects(&mut surface, Run { key: key.to_string(), node: id, chain, pixels: Vec::new(), width: pw as u32, height: ph as u32, scale, shown: width, _input: None });
+        self.read_for_effects(surface, Run { key: key.to_string(), node: id, chain, drawn: None, pixels: Vec::new(), width: pw as u32, height: ph as u32, scale, shown: width, _input: None });
     }
 
-    /// Hands what's drawn on `surface` to the effects' thread as `run`'s
-    /// pixels once the GPU has drawn it. Read at once, this thread waited
-    /// for the GPU to draw all it had been given first, tens of
-    /// milliseconds with tiles drawn in the same pass, as nodes with
-    /// effects came into view
-    fn read_for_effects(&mut self, surface: &mut Surface, run: Run) {
+    /// Hands what's drawn on `surface` to the effects' thread, which reads it
+    /// once the GPU has drawn it. Read here, this thread waited for the GPU
+    /// to draw all it had been given first, tens of milliseconds with tiles
+    /// drawn in the same pass, as nodes with effects came into view, and
+    /// Skia took as long again to make room to read a big one into
+    fn read_for_effects(&mut self, surface: Surface, run: Run) {
         let _span = super::span::span("submit effect input");
-        let (w, h) = (run.width as i32, run.height as i32);
-        let info = ImageInfo::new((w, h), ColorType::RGBA8888, AlphaType::Premul, None);
-        let (effects, reading) = (self.effects.clone(), self.reading.clone());
-        reading.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let run = Run { _input: Some(super::effects::Input::new((w * h * 4) as usize, &self.inputs)), ..run };
-        let asking = super::span::span("ask for it back");
-        surface.async_rescale_and_read_pixels(&info, skia_safe::IRect::from_wh(w, h), skia_safe::image::RescaleGamma::Src, skia_safe::image::RescaleMode::Nearest, move |read| {
-            reading.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-            let Some(read) = read else {
-                log::warn!("native renderer: couldn't read the input of {}'s effects", run.key);
-                return;
-            };
-            let (row, data) = (read.row_bytes(0), read.data(0).cast::<u8>());
-            let mut pixels = Vec::with_capacity((w * h * 4) as usize);
-            for y in 0..h as usize {
-                // Skia's, valid as long as `read` is
-                pixels.extend_from_slice(unsafe { std::slice::from_raw_parts(data.add(y * row), w as usize * 4) });
-            }
-            let _ = effects.send(Job::Run(Run { pixels, ..run }));
-        });
-        drop(asking);
-        // Never flushed without being submitted (see `Gpu::flush`)
-        let _ = self.gpu.context.submit(SyncCpu::No);
+        let Some(drawn) = self.gpu.hand_over(surface) else {
+            log::warn!("native renderer: couldn't read the input of {}'s effects", run.key);
+            return;
+        };
+        let input = super::effects::Input::new((run.width * run.height * 4) as usize, &self.inputs);
+        let _ = self.effects.send(Job::Run(Run { drawn: Some(drawn), _input: Some(input), ..run }));
     }
 
     /// Runs the custom effects of render tree node `id`, or its shader fill
@@ -9354,11 +9340,11 @@ impl Painter {
         // Wanted again if it's been let go of since it last ran, as by an
         // undo or another tab, which would have it skipped
         self.kept.lock().unwrap().stale.remove(key);
-        let run = Run { key: key.to_string(), node: effect.node, chain: effect.chain, pixels: Vec::new(), width: pw as u32, height: ph as u32, scale, shown: width, _input: None };
+        let run = Run { key: key.to_string(), node: effect.node, chain: effect.chain, drawn: None, pixels: Vec::new(), width: pw as u32, height: ph as u32, scale, shown: width, _input: None };
         match surface {
-            Some(mut surface) => self.read_for_effects(&mut surface, run),
+            Some(surface) => self.read_for_effects(surface, run),
             None => {
-                let _ = self.effects.send(Job::Run(Run { pixels: vec![0u8; (pw * ph * 4) as usize], ..run }));
+                let _ = self.effects.send(Job::Run(run));
             }
         }
     }

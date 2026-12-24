@@ -1,13 +1,14 @@
 //! Copies images that came to the GPU, on the threads that decode them and
-//! run effects. Skia does it on the render thread, up to 40 ms for a big
-//! one, in which nothing's drawn, and on the queue it draws with, which
-//! frames wait on
+//! run effects, and what effects run on back from it. Skia does it on the
+//! render thread, up to 40 ms for a big one, in which nothing's drawn, and
+//! on the queue it draws with, which frames wait on
 
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use skia_safe::gpu::d3d::TextureResourceInfo;
 use skia_safe::gpu::{self, Protected, SurfaceOrigin};
-use skia_safe::{ColorType, Image};
+use skia_safe::surface::BackendHandleAccess;
+use skia_safe::{ColorType, Image, Surface};
 use windows::core::Interface;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -43,6 +44,36 @@ impl Uploaded {
         };
         let texture = gpu::backend_textures::make_d3d((image.width(), image.height()), &info, "ligma image");
         gpu::images::borrow_texture_from(context, &texture, SurfaceOrigin::TopLeft, image.color_type(), image.alpha_type(), image.color_space())
+    }
+}
+
+/// What the render thread drew for another to read, held till it's read
+pub struct Drawn {
+    texture: TextureResourceInfo,
+    /// The GPU's done drawing it once this passes the value with it
+    done: (ID3D12Fence, u64),
+    /// Gone once it's read
+    _held: Arc<()>,
+}
+
+/// Surfaces handed to other threads to read, held till they have: Skia has
+/// the next one of a size draw on the texture of one let go
+#[derive(Default)]
+pub struct Handed(Vec<(Surface, Weak<()>)>);
+
+impl Handed {
+    /// `surface`, submitted already and left ready to present, drawn once
+    /// `done` passes the value with it
+    pub fn hand(&mut self, mut surface: Surface, done: (ID3D12Fence, u64)) -> Option<Drawn> {
+        let texture = gpu::surfaces::get_backend_texture(&mut surface, BackendHandleAccess::FlushRead)?.d3d_texture_resource_info()?;
+        let held = Arc::new(());
+        self.0.push((surface, Arc::downgrade(&held)));
+        Some(Drawn { texture, done, _held: held })
+    }
+
+    /// Lets go of those read
+    pub fn tidy(&mut self) {
+        self.0.retain(|(_, held)| held.strong_count() > 0);
     }
 }
 
@@ -106,6 +137,20 @@ impl Uploads {
     }
 }
 
+impl Uploads {
+    /// The pixels of `drawn`, row by row, waiting for the GPU to draw them
+    pub fn read(&self, drawn: Drawn) -> Result<Vec<u8>, String> {
+        let (fence, value) = &drawn.done;
+        // Waited for first, as images are copied meanwhile. With no event,
+        // it returns once it's passed
+        if unsafe { fence.GetCompletedValue() } < *value {
+            unsafe { fence.SetEventOnCompletion(*value, HANDLE::default()) }.map_err(|error| error.to_string())?;
+        }
+        let copier = self.0.get().ok_or("nothing to read it with")?;
+        copier.lock().unwrap().read(&drawn.texture.resource).map_err(|error| error.to_string())
+    }
+}
+
 struct Level<'a> {
     bytes: &'a [u8],
     row: usize,
@@ -151,17 +196,7 @@ impl Copier {
         let mut places = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); levels.len()];
         let mut total = 0u64;
         unsafe { self.device.GetCopyableFootprints(&desc, 0, levels.len() as u32, 0, Some(places.as_mut_ptr()), None, None, Some(&mut total)) };
-        let buffer = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: total,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            ..Default::default()
-        };
-        let buffer = self.make(D3D12_HEAP_TYPE_UPLOAD, &buffer, D3D12_RESOURCE_STATE_GENERIC_READ)?;
+        let buffer = self.make(D3D12_HEAP_TYPE_UPLOAD, &buffer(total), D3D12_RESOURCE_STATE_GENERIC_READ)?;
         unsafe {
             let mut at = std::ptr::null_mut();
             buffer.Map(0, Some(&D3D12_RANGE::default()), Some(&mut at))?;
@@ -192,16 +227,71 @@ impl Copier {
                 };
                 self.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
             }
-            self.list.Close()?;
-            self.queue.ExecuteCommandLists(&[Some(self.list.cast::<ID3D12CommandList>()?)]);
-            self.sent += 1;
-            self.queue.Signal(&self.fence, self.sent)?;
-            if self.fence.GetCompletedValue() < self.sent {
-                self.fence.SetEventOnCompletion(self.sent, self.done)?;
-                WaitForSingleObject(self.done, INFINITE);
-            }
+            self.send()?;
         }
         Ok(texture)
+    }
+
+    /// The pixels of `texture`, 4 bytes each, which has one level and is in
+    /// the common state
+    fn read(&mut self, texture: &ID3D12Resource) -> windows::core::Result<Vec<u8>> {
+        unsafe {
+            let desc = texture.GetDesc();
+            let mut place = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let mut total = 0u64;
+            self.device.GetCopyableFootprints(&desc, 0, 1, 0, Some(&mut place), None, None, Some(&mut total));
+            let buffer = self.make(D3D12_HEAP_TYPE_READBACK, &buffer(total), D3D12_RESOURCE_STATE_COPY_DEST)?;
+            self.allocator.Reset()?;
+            self.list.Reset(&self.allocator, None)?;
+            // Both borrowed, not dropped
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&buffer),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: place },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            self.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            self.send()?;
+            let mut at = std::ptr::null_mut();
+            buffer.Map(0, Some(&D3D12_RANGE { Begin: 0, End: total as usize }), Some(&mut at))?;
+            let (wide, high) = (desc.Width as usize * 4, desc.Height as usize);
+            let mut pixels = Vec::with_capacity(wide * high);
+            for y in 0..high {
+                pixels.extend_from_slice(std::slice::from_raw_parts((at as *const u8).add(y * place.Footprint.RowPitch as usize), wide));
+            }
+            buffer.Unmap(0, Some(&D3D12_RANGE::default()));
+            Ok(pixels)
+        }
+    }
+
+    /// Has the GPU do what's recorded, and waits for it
+    unsafe fn send(&mut self) -> windows::core::Result<()> {
+        self.list.Close()?;
+        self.queue.ExecuteCommandLists(&[Some(self.list.cast::<ID3D12CommandList>()?)]);
+        self.sent += 1;
+        self.queue.Signal(&self.fence, self.sent)?;
+        if self.fence.GetCompletedValue() < self.sent {
+            self.fence.SetEventOnCompletion(self.sent, self.done)?;
+            WaitForSingleObject(self.done, INFINITE);
+        }
+        Ok(())
+    }
+}
+
+fn buffer(bytes: u64) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: bytes,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
     }
 }
 
