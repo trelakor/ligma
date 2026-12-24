@@ -10,6 +10,7 @@ mod edits;
 mod close;
 mod cpu;
 mod figma;
+mod heap;
 mod memory;
 mod moving;
 mod opening;

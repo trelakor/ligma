@@ -70,6 +70,11 @@ impl Fixture {
         Arc::new(fixture)
     }
 
+    /// Bytes it takes
+    pub fn size(&self) -> usize {
+        self.frames.iter().chain(self.images.values()).map(Vec::capacity).sum()
+    }
+
     /// With its images `by` times as big, shown the same size
     pub fn enlarged(&self, by: u32) -> Fixture {
         let enlarged = |bytes: &Vec<u8>| {

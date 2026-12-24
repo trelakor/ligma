@@ -19,7 +19,7 @@ const STEP: Duration = Duration::from_millis(5);
 const ROUND: f64 = 4.0;
 
 /// Where the view is `at` seconds on, or None while it rests
-fn moved(start: Look, at: f64) -> Option<Look> {
+pub(super) fn moved(start: Look, at: f64) -> Option<Look> {
     let (round, t) = ((at / ROUND).floor(), at % ROUND);
     let smooth = |t: f64| {
         let t = t.clamp(0.0, 1.0);

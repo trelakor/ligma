@@ -1,0 +1,539 @@
+//! Who holds the process's heaps. Every module's calls to Windows' heap are
+//! counted, Rust's, Skia's and the GPU driver's alike, with where one each
+//! KB or so came from. Not a test that fails, as it's for a recording of a
+//! big file of your own, as `opening` is: `LIGMA_VISUAL_OWN="path|x|y|scale"`,
+//! and `LIGMA_VISUAL_WHO=1` for who holds what, which slows it down
+
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use super::super::super::rt::IdMap;
+use super::super::PASSES;
+use super::stage::{Till, FETCHES};
+use super::{open, Look};
+
+type Handle = *mut c_void;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetProcessHeaps(count: u32, heaps: *mut Handle) -> u32;
+    fn GetModuleHandleA(name: *const u8) -> *mut u8;
+    fn GetProcAddress(module: *mut u8, name: *const u8) -> usize;
+    fn HeapSummary(heap: Handle, flags: u32, summary: *mut Summary) -> i32;
+    fn RtlCaptureStackBackTrace(skip: u32, count: u32, frames: *mut usize, hash: *mut u32) -> u16;
+    fn GetCurrentProcess() -> Handle;
+    fn VirtualProtect(at: *mut c_void, size: usize, protect: u32, before: *mut u32) -> i32;
+    fn K32EnumProcessModules(process: Handle, modules: *mut *mut u8, bytes: u32, needed: *mut u32) -> i32;
+    fn K32GetModuleBaseNameW(process: Handle, module: *mut u8, name: *mut u16, count: u32) -> u32;
+    fn K32GetProcessMemoryInfo(process: Handle, info: *mut usize, bytes: u32) -> i32;
+}
+
+#[link(name = "dbghelp")]
+extern "system" {
+    fn SymSetOptions(options: u32) -> u32;
+    fn SymInitializeW(process: Handle, path: *const u16, invade: i32) -> i32;
+    fn SymRefreshModuleList(process: Handle) -> i32;
+    fn SymAddrIncludeInlineTrace(process: Handle, at: u64) -> u32;
+    fn SymQueryInlineTrace(process: Handle, start: u64, context: u32, at: u64, again: u64, first: *mut u32, index: *mut u32) -> i32;
+    fn SymFromInlineContextW(process: Handle, at: u64, context: u32, past: *mut u64, symbol: *mut Symbol) -> i32;
+    fn SymGetLineFromInlineContextW(process: Handle, at: u64, context: u32, base: u64, past: *mut u32, line: *mut Line) -> i32;
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Summary {
+    size: u32,
+    allocated: usize,
+    committed: usize,
+    reserved: usize,
+    most: usize,
+}
+
+#[repr(C)]
+struct Symbol {
+    size: u32,
+    kind: u32,
+    reserved: [u64; 2],
+    index: u32,
+    bytes: u32,
+    base: u64,
+    flags: u32,
+    value: u64,
+    address: u64,
+    register: u32,
+    scope: u32,
+    tag: u32,
+    length: u32,
+    most: u32,
+    name: [u16; 1024],
+}
+
+#[repr(C)]
+struct Line {
+    size: u32,
+    key: *mut c_void,
+    number: u32,
+    file: *const u16,
+    address: u64,
+}
+
+/// Of every this many bytes a thread allocates, one place is found
+const EVERY: usize = 4096;
+const DEEP: usize = 48;
+/// Past when images are made smaller at rest
+const RESTS: Duration = Duration::from_secs(11);
+const PLACES: usize = 1 << 16;
+
+struct Place {
+    hash: AtomicU64,
+    frames: [AtomicUsize; DEEP],
+    bytes: AtomicI64,
+    count: AtomicI64,
+}
+
+static ALL: [Place; PLACES] = [const { Place { hash: AtomicU64::new(0), frames: [const { AtomicUsize::new(0) }; DEEP], bytes: AtomicI64::new(0), count: AtomicI64::new(0) } }; PLACES];
+
+struct Held {
+    place: u32,
+    count: u32,
+    bytes: u64,
+}
+
+/// What's held of what had its place found, by where it is
+static HELD: LazyLock<[Mutex<IdMap<usize, Held>>; 256]> = LazyLock::new(|| std::array::from_fn(|_| Mutex::default()));
+static ON: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static SINCE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// What's allocated to count isn't itself
+    static WITHIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn shard(at: usize) -> &'static Mutex<IdMap<usize, Held>> {
+    &HELD[(at >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56]
+}
+
+fn count(place: u32, count: i64, bytes: i64) {
+    let place = &ALL[place as usize];
+    place.count.fetch_add(count, Ordering::Relaxed);
+    place.bytes.fetch_add(bytes, Ordering::Relaxed);
+}
+
+fn gone(at: usize) {
+    if at == 0 || !ON.load(Ordering::Relaxed) || WITHIN.replace(true) {
+        return;
+    }
+    if let Some(held) = shard(at).lock().unwrap().remove(&at) {
+        count(held.place, -(held.count as i64), -(held.bytes as i64));
+    }
+    WITHIN.set(false);
+}
+
+fn took(at: usize, size: usize) {
+    if at == 0 || !ON.load(Ordering::Relaxed) || WITHIN.get() {
+        return;
+    }
+    // Let go of by what isn't counted
+    gone(at);
+    let since = SINCE.get() + size;
+    if since < EVERY {
+        SINCE.set(since);
+        return;
+    }
+    SINCE.set(0);
+    WITHIN.set(true);
+    let mut frames = [0usize; DEEP];
+    let deep = unsafe { RtlCaptureStackBackTrace(2, DEEP as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+    let hash = frames[..deep].iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &frame| (hash ^ frame as u64).wrapping_mul(0x100_0000_01b3).rotate_left(17)) | 1;
+    let mut place = hash as usize % PLACES;
+    loop {
+        match ALL[place].hash.compare_exchange(0, hash, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => {
+                for (kept, frame) in ALL[place].frames.iter().zip(frames) {
+                    kept.store(frame, Ordering::Relaxed);
+                }
+                break;
+            }
+            Err(other) if other == hash => break,
+            Err(_) => place = (place + 1) % PLACES,
+        }
+    }
+    let held = Held { place: place as u32, count: (since / size.max(1)).max(1) as u32, bytes: since as u64 };
+    count(held.place, held.count as i64, held.bytes as i64);
+    shard(at).lock().unwrap().insert(at, held);
+    WITHIN.set(false);
+}
+
+/// Windows' own, as this program's calls to them are replaced as well
+struct Real {
+    alloc: unsafe extern "system" fn(Handle, u32, usize) -> *mut c_void,
+    realloc: unsafe extern "system" fn(Handle, u32, *mut c_void, usize) -> *mut c_void,
+    free: unsafe extern "system" fn(Handle, u32, *mut c_void) -> i32,
+}
+
+static REAL: LazyLock<Real> = LazyLock::new(|| unsafe {
+    let kernel = GetModuleHandleA(c"kernel32.dll".as_ptr().cast());
+    let of = |name: &std::ffi::CStr| GetProcAddress(kernel, name.as_ptr().cast());
+    Real { alloc: std::mem::transmute(of(c"HeapAlloc")), realloc: std::mem::transmute(of(c"HeapReAlloc")), free: std::mem::transmute(of(c"HeapFree")) }
+});
+
+unsafe extern "system" fn alloc(heap: Handle, flags: u32, size: usize) -> *mut c_void {
+    let at = unsafe { (REAL.alloc)(heap, flags, size) };
+    took(at as usize, size);
+    at
+}
+
+unsafe extern "system" fn realloc(heap: Handle, flags: u32, from: *mut c_void, size: usize) -> *mut c_void {
+    gone(from as usize);
+    let at = unsafe { (REAL.realloc)(heap, flags, from, size) };
+    took(at as usize, size);
+    at
+}
+
+unsafe extern "system" fn free(heap: Handle, flags: u32, at: *mut c_void) -> i32 {
+    gone(at as usize);
+    unsafe { (REAL.free)(heap, flags, at) }
+}
+
+fn modules() -> Vec<*mut u8> {
+    let mut modules = vec![std::ptr::null_mut(); 1024];
+    let mut bytes = 0;
+    unsafe { K32EnumProcessModules(GetCurrentProcess(), modules.as_mut_ptr(), 8192, &mut bytes) };
+    modules.truncate(bytes as usize / 8);
+    modules
+}
+
+/// Has every module there is by now call the ones above, but for those
+/// Windows' own are in
+fn hook() {
+    let names = [
+        ([c"HeapAlloc", c"RtlAllocateHeap"], alloc as *const () as usize),
+        ([c"HeapReAlloc", c"RtlReAllocateHeap"], realloc as *const () as usize),
+        ([c"HeapFree", c"RtlFreeHeap"], free as *const () as usize),
+    ];
+    let own = [c"kernel32.dll", c"kernelbase.dll", c"ntdll.dll"].map(|name| unsafe { GetModuleHandleA(name.as_ptr().cast()) });
+    let ours: Vec<(usize, usize)> = names
+        .iter()
+        .flat_map(|(names, ours)| names.iter().flat_map(|name| own.map(|module| (unsafe { GetProcAddress(module, name.as_ptr().cast()) }, *ours))))
+        .filter(|(real, _)| *real != 0)
+        .collect();
+    for module in modules().into_iter().filter(|module| !own.contains(module)) {
+        unsafe {
+            let u32_at = |at: usize| module.add(at).cast::<u32>().read_unaligned() as usize;
+            let optional = u32_at(0x3c) + 24;
+            // The table of addresses imported
+            let (table, size) = (u32_at(optional + 112 + 12 * 8), u32_at(optional + 112 + 12 * 8 + 4));
+            for slot in (0..size / 8).map(|index| module.add(table).cast::<usize>().add(index)) {
+                if let Some((_, other)) = ours.iter().find(|(real, _)| *real == *slot) {
+                    let mut before = 0;
+                    if VirtualProtect(slot.cast(), 8, 4, &mut before) != 0 {
+                        slot.write_volatile(*other);
+                        VirtualProtect(slot.cast(), 8, before, &mut before);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Bytes the process has to itself
+fn private() -> usize {
+    let mut info = [0usize; 10];
+    info[0] = 80;
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), info.as_mut_ptr(), 80) };
+    info[9]
+}
+
+/// Those, and of its heaps in use and taken from Windows. Goes over all of
+/// them, which nothing's allocated during
+fn heaps() -> [usize; 3] {
+    let mut all = [std::ptr::null_mut(); 256];
+    let count = unsafe { GetProcessHeaps(256, all.as_mut_ptr()) } as usize;
+    let (mut used, mut committed) = (0, 0);
+    for &heap in &all[..count.min(256)] {
+        let mut summary = Summary { size: size_of::<Summary>() as u32, ..Default::default() };
+        if unsafe { HeapSummary(heap, 0, &mut summary) } != 0 {
+            used += summary.allocated;
+            committed += summary.committed;
+        }
+    }
+    [private(), used, committed]
+}
+
+/// What's at `at`, inlined ones first, as (function, file:line)
+fn names(at: usize) -> Vec<(String, String)> {
+    let process = unsafe { GetCurrentProcess() };
+    // The call, not what comes after it
+    let at = at as u64 - 1;
+    let mut out = Vec::new();
+    unsafe {
+        let inlined = SymAddrIncludeInlineTrace(process, at);
+        let (mut context, mut index) = (0, 0);
+        if inlined == 0 || SymQueryInlineTrace(process, at, 0, at, at, &mut context, &mut index) == 0 {
+            context = 0;
+        }
+        let contexts: Vec<u32> = if context == 0 { vec![0] } else { (0..=inlined).map(|more| context + more).collect() };
+        for context in contexts {
+            let mut symbol: Box<Symbol> = Box::new(std::mem::zeroed());
+            (symbol.size, symbol.most) = (88, 1000);
+            let mut past = 0;
+            if SymFromInlineContextW(process, at, context, &mut past, &mut *symbol) == 0 {
+                continue;
+            }
+            let name = String::from_utf16_lossy(&symbol.name[..symbol.length.min(1000) as usize]);
+            let mut line: Line = std::mem::zeroed();
+            line.size = size_of::<Line>() as u32;
+            let mut past = 0;
+            let place = if SymGetLineFromInlineContextW(process, at, context, 0, &mut past, &mut line) != 0 {
+                let mut length = 0;
+                while *line.file.add(length) != 0 {
+                    length += 1;
+                }
+                let file = String::from_utf16_lossy(std::slice::from_raw_parts(line.file, length));
+                format!("{}:{}", file.replace('\\', "/"), line.number)
+            } else {
+                String::new()
+            };
+            out.push((name, place));
+        }
+    }
+    if out.is_empty() {
+        let module = modules().into_iter().filter(|&module| module as u64 <= at).max();
+        let mut name = [0u16; 128];
+        let length = module.map_or(0, |module| unsafe { K32GetModuleBaseNameW(process, module, name.as_mut_ptr(), 128) });
+        out.push((String::from_utf16_lossy(&name[..length as usize]), String::new()));
+    }
+    out
+}
+
+/// Bytes and how many of each place now
+fn now() -> Vec<(usize, i64, i64)> {
+    ALL.iter().enumerate().filter(|(_, place)| place.hash.load(Ordering::Relaxed) != 0).map(|(at, place)| (at, place.bytes.load(Ordering::Relaxed), place.count.load(Ordering::Relaxed))).collect()
+}
+
+fn held() -> i64 {
+    ALL.iter().map(|place| place.bytes.load(Ordering::Relaxed)).sum()
+}
+
+/// The places `held` are from, by the steps of ours that led there, or by
+/// what else asked for it
+fn who(held: &[(usize, i64, i64)], known: &mut IdMap<usize, Vec<(String, String)>>) -> Vec<(i64, i64, String)> {
+    let mut by: std::collections::HashMap<String, (i64, i64)> = Default::default();
+    for &(place, bytes, count) in held.iter().filter(|(_, bytes, _)| *bytes != 0) {
+        let mut ours = Vec::new();
+        let mut first = String::new();
+        for frame in ALL[place].frames.iter().map(|frame| frame.load(Ordering::Relaxed)).take_while(|frame| *frame != 0) {
+            for (name, file) in known.entry(frame).or_insert_with(|| names(frame)) {
+                let short = |name: &str| name.rsplit("::").take(2).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("::").chars().take(60).collect::<String>();
+                if name.contains("Fixture::open") {
+                    ours = vec!["the recording".into()];
+                } else if let Some((_, file)) = file.split_once("native_renderer/") {
+                    if !file.starts_with("render/visual/memory.rs") && !file.starts_with("render/visual/heap.rs") {
+                        ours.push(format!("{} {file}", short(name)));
+                    }
+                } else if first.is_empty() && ours.is_empty() {
+                    let rust = ["/library/", "/rustc/", "/hashbrown", "alloc::", "core::", "std::", "hashbrown::"].iter().any(|std| file.contains(std) || name.starts_with(std) || name.contains("alloc::") || name.contains("raw_vec"));
+                    let windows = ["malloc", "calloc", "realloc", "operator new", "_malloc", "_calloc", "_realloc", "sk_malloc", "__rust", "ucrtbase"].iter().any(|own| name.starts_with(own));
+                    if !rust && !windows {
+                        first = short(name);
+                    }
+                }
+            }
+        }
+        let steps = std::env::var("LIGMA_VISUAL_STEPS").ok().and_then(|steps| steps.parse().ok()).unwrap_or(3);
+        ours.truncate(steps);
+        if ours.iter().any(|step| step == "the recording") {
+            continue;
+        }
+        let entry = by.entry(format!("{first} | {}", ours.join(" < "))).or_default();
+        *entry = (entry.0 + bytes, entry.1 + count);
+    }
+    let mut by: Vec<_> = by.into_iter().map(|(what, (bytes, count))| (bytes, count, what)).collect();
+    by.sort_by_key(|(bytes, ..)| std::cmp::Reverse(*bytes));
+    by
+}
+
+#[test]
+#[ignore = "only says what it takes"]
+fn heap() {
+    let Ok(own) = std::env::var("LIGMA_VISUAL_OWN") else { return };
+    let parts: Vec<&str> = own.split('|').collect();
+    let at = |index: usize| parts[index].parse::<f64>().unwrap();
+    let look = Look::new(at(1), at(2), at(3), (1920, 1080));
+    let counting = std::env::var_os("LIGMA_VISUAL_WHO").is_some();
+    // As many as the app decodes at once
+    FETCHES.store(8, Ordering::Relaxed);
+    let asleep = std::env::var("LIGMA_VISUAL_ASLEEP").ok().and_then(|seconds| seconds.parse().ok()).unwrap_or(6);
+    let mut seen = Vec::new();
+    if counting {
+        LazyLock::force(&REAL);
+        LazyLock::force(&HELD);
+        hook();
+        ON.store(true, Ordering::SeqCst);
+    }
+    let empty = heaps();
+    open(parts[0], true, |open| {
+        let fixture = open.fixture.clone();
+        let stage = open.tab();
+        std::thread::sleep(Duration::from_secs(2));
+        if counting {
+            // The GPU driver's there by now
+            hook();
+        }
+        // All but the recording, which the app doesn't have
+        let recording = fixture.size();
+        let first = empty.map(|bytes| bytes + recording);
+        let mb = |bytes: usize, before: usize| (bytes as f64 - before as f64) / 1048576.0;
+        let say = |what: &str, most: usize| {
+            let now = heaps();
+            println!("heap: {what}: private {:.1}, heaps {:.1} in use, {:.1} committed, most private {:.1} MB", mb(now[0], first[0]), mb(now[1], first[1]), mb(now[2], first[2]), mb(most, first[0]));
+        };
+        say("nothing open", 0);
+        if counting {
+            seen.push(("nothing open".into(), now()));
+        }
+        // Runs `act` as the most there is meanwhile is looked for
+        let watch = |what: &str, seen: &mut Vec<(String, Vec<(usize, i64, i64)>)>, act: &mut dyn FnMut()| {
+            let (stop, most) = (AtomicBool::new(false), AtomicUsize::new(0));
+            PASSES.lock().unwrap().clear();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let mut peak = (0, Vec::new());
+                    while !stop.load(Ordering::Relaxed) {
+                        most.fetch_max(private(), Ordering::Relaxed);
+                        if counting && held() > peak.0 + (2 << 20) {
+                            peak = (held(), now());
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    if counting {
+                        seen.push((format!("most while {what}"), peak.1));
+                    }
+                });
+                act();
+                stop.store(true, Ordering::Relaxed);
+            });
+            let mut passes: Vec<f64> = PASSES.lock().unwrap().iter().copied().filter(|took| *took >= 0.5).collect();
+            passes.sort_by(f64::total_cmp);
+            let part = |part: f64| passes.get(((passes.len().max(1) - 1) as f64 * part) as usize).copied().unwrap_or(0.0);
+            println!("heap: {what}: {} passes, {:.0} ms in all, p50 {:.2} p95 {:.2} p99 {:.2}", passes.len(), passes.iter().sum::<f64>(), part(0.5), part(0.95), part(0.99));
+            most.load(Ordering::Relaxed)
+        };
+        let began = Instant::now();
+        let mut shown = Duration::ZERO;
+        let most = watch("opening", &mut seen, &mut || {
+            stage.send(&fixture.frames[0], |header| look.put(header));
+            stage.rest(Till::Drawn);
+            shown = began.elapsed();
+            stage.rest(Till::Still);
+        });
+        println!("heap: drawn after {:.2} s, still after {:.2} s", shown.as_secs_f64(), began.elapsed().as_secs_f64());
+        std::thread::sleep(RESTS);
+        say("open, at rest", most);
+        if counting {
+            seen.push(("open, at rest".into(), now()));
+        }
+        let most = watch("on tour", &mut seen, &mut || {
+            let began = Instant::now();
+            let mut next = began;
+            while next - began < Duration::from_secs(8) {
+                if let Some(look) = super::steady::moved(look, (next - began).as_secs_f64()) {
+                    stage.look(look);
+                }
+                next += Duration::from_millis(5);
+                std::thread::sleep(next.saturating_duration_since(Instant::now()));
+            }
+            stage.rest(Till::Still);
+        });
+        std::thread::sleep(RESTS);
+        say("after a tour", most);
+        if counting {
+            seen.push(("after a tour".into(), now()));
+        }
+        stage.sleep();
+        std::thread::sleep(Duration::from_secs(asleep));
+        say("asleep", 0);
+        if counting {
+            seen.push(("asleep".into(), now()));
+        }
+        ON.store(false, Ordering::SeqCst);
+    });
+    if counting {
+        say_who(seen);
+    }
+}
+
+/// Says who holds what of each of `seen`
+fn say_who(seen: Vec<(String, Vec<(usize, i64, i64)>)>) {
+    unsafe {
+        // Only what's asked about, with lines and names as they were written
+        SymSetOptions(0x2 | 0x4 | 0x10);
+        // Beside the program, or where it was built
+        let beside = std::env::current_exe().unwrap().parent().unwrap().display().to_string();
+        let path: Vec<u16> = format!("{beside};{}/target/debug/deps\0", env!("CARGO_MANIFEST_DIR")).encode_utf16().collect();
+        SymInitializeW(GetCurrentProcess(), path.as_ptr(), 1);
+        SymRefreshModuleList(GetCurrentProcess());
+    }
+    let mut known = IdMap::default();
+    for (when, held) in seen {
+        let by = who(&held, &mut known);
+        println!("\nheap: {when}: {:.1} MB", by.iter().map(|(bytes, ..)| bytes).sum::<i64>() as f64 / 1048576.0);
+        for (bytes, count, what) in by.iter().take_while(|(bytes, ..)| *bytes > 300 << 10).take(70) {
+            println!("  {:7.1} MB {count:>8}  {what}", *bytes as f64 / 1048576.0);
+        }
+    }
+}
+
+/// Of the page's data and what's worked out of it to draw it alone, which
+/// needs no GPU
+#[test]
+#[ignore = "only says what it takes"]
+fn scene() {
+    use super::super::super::rt::Schema;
+    use super::super::super::tree::{Frame, Tree};
+    use super::super::super::vello::{Encoder, Paths};
+    let Ok(own) = std::env::var("LIGMA_VISUAL_OWN") else { return };
+    let fixture = super::Fixture::open(&super::data().join(format!("{}.zip", own.split('|').next().unwrap())));
+    LazyLock::force(&REAL);
+    LazyLock::force(&HELD);
+    if std::env::var_os("LIGMA_VISUAL_WHO").is_some() {
+        hook();
+        ON.store(true, Ordering::SeqCst);
+    }
+    let mut before = heaps();
+    let mut say = |what: &str| {
+        let now = heaps();
+        println!("heap: {what}: {:+.1} MB in use, {:+.1} committed", (now[1] as f64 - before[1] as f64) / 1048576.0, (now[2] as f64 - before[2] as f64) / 1048576.0);
+        before = now;
+    };
+    let began = Instant::now();
+    let frame = Frame::parse(fixture.frames[0].clone()).unwrap();
+    say("the frame");
+    let mut tree = Tree::new(Schema::current());
+    tree.apply(&frame).unwrap();
+    println!("heap: taken in after {:.0} ms", began.elapsed().as_secs_f64() * 1000.0);
+    say("the tree");
+    drop(frame);
+    say("without the frame");
+    let began = Instant::now();
+    let units = tree.units();
+    println!("heap: {} units after {:.0} ms", units.len(), began.elapsed().as_secs_f64() * 1000.0);
+    say("units");
+    let mut seen = vec![("the tree and units".to_string(), now())];
+    let (images, paths) = (Default::default(), Paths::default());
+    let began = Instant::now();
+    let mut encoder = Encoder::worker(&tree, &images, &paths, true, 4000, 4000);
+    encoder.px = Some(0.01875);
+    let drawn: Vec<_> = units.iter().map(|unit| encoder.fragment(&unit.place, (unit.bounds.left, unit.bounds.top), -5)).collect();
+    drop(encoder);
+    println!("heap: {} encoded after {:.0} ms", drawn.len(), began.elapsed().as_secs_f64() * 1000.0);
+    say("encoded");
+    seen.push(("encoded too".into(), now()));
+    ON.store(false, Ordering::SeqCst);
+    println!("heap: {} bytes a node, {} a paint, {} a path", size_of::<super::super::super::rt::Node>(), size_of::<super::super::super::rt::Paint>(), size_of::<super::super::super::rt::Path>());
+    if seen.iter().any(|(_, held)| !held.is_empty()) {
+        say_who(seen);
+    }
+}
