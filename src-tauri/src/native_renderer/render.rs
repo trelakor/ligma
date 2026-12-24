@@ -7291,6 +7291,7 @@ impl Painter {
     /// it shows them, as those of places visited since would be for good
     fn sleep(&mut self) {
         self.fit_images_to(0, false);
+        self.forget_effects_gone();
         // Units encoded for the last views: the next view after a rest this
         // long would encode again most of them anyway
         let fragments = std::mem::take(&mut self.fragments);
@@ -7776,6 +7777,62 @@ impl Painter {
             }
             self.forget_images(&gone);
         }
+        if !self.unfinished && self.effects_running.is_empty() && self.effects_waiting.is_empty() {
+            self.drop_stand_ins(&need, most);
+        }
+    }
+
+    /// Lets go of small copies of what custom effects drew for nodes as they
+    /// were before edits, one for each step of a slider, past `most` bytes,
+    /// the oldest first. Those also kept for a node that's here, or that
+    /// something near the view draws, stay
+    fn drop_stand_ins(&mut self, need: &HashMap<String, f64>, most: usize) {
+        let live = |key: &str| {
+            need.contains_key(key) || tree_effect_of(key).is_some_and(|(id, content, _)| self.tree.as_ref().is_some_and(|tree| tree.node(id).is_some() && tree.content(id) == content))
+        };
+        // By texture, whose ids go up, as each is kept under up to three keys
+        let mut aside: std::collections::BTreeMap<u32, (usize, bool, Vec<String>)> = Default::default();
+        for (key, img) in self.images.iter().filter(|(key, _)| key.starts_with(EFFECT)) {
+            let small = img.image.width().max(img.image.height()) <= PLACEHOLDER;
+            let (bytes, stays, keys) = aside.entry(img.image.unique_id()).or_default();
+            *bytes = img.bytes();
+            *stays |= !small || live(key);
+            keys.push(key.clone());
+        }
+        aside.retain(|_, (_, stays, _)| !*stays);
+        let mut kept: usize = aside.values().map(|(bytes, ..)| bytes).sum();
+        let mut gone = Vec::new();
+        for (bytes, _, keys) in aside.into_values() {
+            if kept <= most {
+                break;
+            }
+            kept -= bytes;
+            for key in keys {
+                self.images.remove(&key);
+                self.asked.remove(&key);
+                gone.push(key);
+            }
+        }
+        self.forget_images(&gone);
+    }
+
+    /// Forgets what's noted of effects of nodes gone or changed since, once
+    /// none's on its way that could still draw for them
+    fn forget_effects_gone(&mut self) {
+        let Some(tree) = self.tree.as_ref().filter(|_| self.effects_running.is_empty()) else { return };
+        let images = &self.images;
+        let gone = |key: &str| {
+            key.starts_with(EFFECT) && !images.contains_key(key) && tree_effect_of(key).is_none_or(|(id, content, _)| tree.node(id).is_none() || tree.content(id) != content)
+        };
+        self.lessened.retain(|key| !gone(key));
+        self.for_next.retain(|key| !gone(key));
+        self.failed.retain(|key, _| !gone(key));
+        self.waiting_areas.retain(|key, _| !gone(key));
+        self.image_units.retain(|key, _| !gone(key));
+        self.effect_nodes.retain(|key, _| !gone(key));
+        self.effect_last.retain(|key, _| !gone(key));
+        // Those had already come, or there'd be runs left to skip
+        self.kept.lock().unwrap().stale.clear();
     }
 
     /// `shrink`, with the same small copy under the other keys what custom

@@ -231,6 +231,49 @@ exports.render = (device, frame) => {
     assert!(biggest > 0 && most <= biggest + more, "{test}: {} KB for four in a row, where one takes {} KB", most >> 10, biggest >> 10);
 }
 
+/// Once edits of what shaders run on are undone and it's rested, what's kept
+/// of their images and noted of them is as it was, rather than one more of
+/// each step there's been
+#[test]
+fn nothing_left_of_edits() {
+    let test = "memory::nothing_left_of_edits";
+    if super::software() {
+        return;
+    }
+    let look = Look::new(0.0, 0.0, 1.0, (780, 680));
+    let mut left = Vec::new();
+    // Copies kept in case an edit's undone go at once
+    PLACEHOLDERS_IN_TEST.store(0, Ordering::Relaxed);
+    for name in ["shader-settings", "resize-a-shader", "shader-fill", "edit-under-a-shader"] {
+        open(&format!("edits/{name}"), true, |open| {
+            let fixture = open.fixture.clone();
+            let stage = open.tab();
+            let mut rested = |frames: &[Vec<u8>]| {
+                for body in frames.iter().chain(&fixture.frames[..1]) {
+                    stage.send(body, |header| look.put(header));
+                    stage.now();
+                }
+                stage.still();
+                stage.sleep();
+                (stage.still(), stage.sizes())
+            };
+            let (shown, before) = rested(&[]);
+            let (again, after) = rested(&fixture.frames);
+            check(&format!("{test}: {name}"), &again, "before the edits", &shown, &Allow { most: 1, some: 0, line: 0 });
+            // Those needed lately are noted for a few seconds, and the others
+            // only of images that are kept
+            let lately = |what: &str| ["images needed", "images grown", "images shrunk", "images wanted", "images' units"].contains(&what);
+            for ((what, before), (_, after)) in before.into_iter().zip(after) {
+                if ["effects", "images", "areas waiting"].iter().any(|kind| what.starts_with(kind)) && !lately(what) && after > before {
+                    left.push(format!("{name}: {what}: {before}, then {after}"));
+                }
+            }
+        });
+    }
+    PLACEHOLDERS_IN_TEST.store(PLACEHOLDERS, Ordering::Relaxed);
+    assert!(left.is_empty(), "{test}: once undone, these are left:\n  {}", left.join("\n  "));
+}
+
 /// Zoomed in on images and back out, what they took close up is let go of
 /// at rest, with nothing drawn again for it, and had again closer
 #[test]

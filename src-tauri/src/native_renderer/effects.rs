@@ -300,6 +300,7 @@ fn run(mut hosted: Hosted, jobs: Receiver<Job>, messages: Sender<Msg>, fetch: Fe
             }
         }
     }
+    hosted.rest();
 }
 
 fn one(hosted: &mut Hosted, fetch: &Fetch, missing: &mut HashMap<String, (String, Instant)>, kept: &Kept, mut job: Run) -> Result<Img, String> {
