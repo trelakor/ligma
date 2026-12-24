@@ -197,7 +197,7 @@
   // Over the frames in the graph
   const summary = (times) => {
     if (!times.length) return null;
-    const sorted = [...times].sort((a, b) => a - b);
+    const sorted = Float64Array.from(times).sort();
     const at = (p) => sorted[Math.round((sorted.length - 1) * p)];
     return { p50: at(0.5), p95: at(0.95), max: at(1) };
   };
