@@ -91,6 +91,8 @@ mod scene;
 #[cfg(windows)]
 mod tree;
 #[cfg(windows)]
+mod texels;
+#[cfg(windows)]
 mod uploads;
 #[cfg(windows)]
 mod vello;

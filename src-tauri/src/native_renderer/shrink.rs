@@ -24,28 +24,7 @@ fn halve_rows(upper: &[u8], lower: &[u8], out: &mut [u8]) {
         let doubled = |row: &[u8]| [row, row].concat();
         return halve_rows(&doubled(upper), &doubled(lower), out);
     }
-    // In blocks, as those all opaque, most of them, need no dividing
-    for ((upper, lower), out) in upper.chunks(128).zip(lower.chunks(128)).zip(out.chunks_mut(64)) {
-        let opaque = upper.chunks_exact(4).zip(lower.chunks_exact(4)).fold(255, |all, (a, b)| all & a[3] & b[3]) == 255;
-        for ((a, b), out) in upper.chunks_exact(8).zip(lower.chunks_exact(8)).zip(out.chunks_exact_mut(4)) {
-            if opaque {
-                for c in 0..4 {
-                    out[c] = ((a[c] as u16 + a[c + 4] as u16 + b[c] as u16 + b[c + 4] as u16 + 2) >> 2) as u8;
-                }
-                continue;
-            }
-            let alpha = [a[3] as u32, a[7] as u32, b[3] as u32, b[7] as u32];
-            let sum: u32 = alpha.iter().sum();
-            if sum == 0 {
-                out.fill(0);
-                continue;
-            }
-            for c in 0..3 {
-                out[c] = ((a[c] as u32 * alpha[0] + a[c + 4] as u32 * alpha[1] + b[c] as u32 * alpha[2] + b[c + 4] as u32 * alpha[3] + sum / 2) / sum) as u8;
-            }
-            out[3] = ((sum + 2) / 4) as u8;
-        }
-    }
+    super::texels::weighted_mean(upper, lower, out);
 }
 
 /// An image being halved as its rows come

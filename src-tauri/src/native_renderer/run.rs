@@ -2302,14 +2302,7 @@ pub(super) fn halvings(longest: u32, side: f64) -> u32 {
 fn premultiplied(image: image::RgbaImage) -> Option<skia_safe::Image> {
     let (iw, ih) = image.dimensions();
     let mut pixels = image.into_raw();
-    for texel in pixels.chunks_exact_mut(4) {
-        let a = texel[3] as u32;
-        if a < 255 {
-            for c in &mut texel[..3] {
-                *c = ((*c as u32 * a + 127) / 255) as u8;
-            }
-        }
-    }
+    super::texels::premultiply(&mut pixels);
     let info = skia_safe::ImageInfo::new((iw as i32, ih as i32), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
     skia_safe::images::raster_from_data(&info, skia_safe::Data::new_with_owner(pixels), (iw * 4) as usize)
 }

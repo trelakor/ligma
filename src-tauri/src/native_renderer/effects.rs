@@ -427,11 +427,7 @@ fn halve(pixels: &[u8], width: u32, height: u32) -> (Vec<u8>, u32, u32) {
         let whole = if rows.len() == 2 { w / 2 } else { 0 };
         let row = |row: usize| &pixels[row * w * 4..][..whole * 8];
         let (upper, lower) = (row(rows[0]), row(rows[rows.len() - 1]));
-        for ((a, b), out) in upper.chunks_exact(8).zip(lower.chunks_exact(8)).zip(out[y * hw * 4..].chunks_exact_mut(4)) {
-            for c in 0..4 {
-                out[c] = ((a[c] as u16 + a[c + 4] as u16 + b[c] as u16 + b[c + 4] as u16 + 2) >> 2) as u8;
-            }
-        }
+        super::texels::mean(upper, lower, &mut out[y * hw * 4..][..whole * 4], false);
         for x in whole..hw {
             let columns = [x * 2, (x * 2 + 1).min(w - 1)];
             let columns = &columns[..if columns[0] == columns[1] { 1 } else { 2 }];

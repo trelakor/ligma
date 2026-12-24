@@ -345,6 +345,15 @@ fn smaller(pixels: &[u8], row: usize, width: usize, height: usize) -> Vec<(Vec<u
         let (across, down) = (weights(w), weights(h));
         let shift = across.iter().sum::<u32>().ilog2() + down.iter().sum::<u32>().ilog2();
         let mut to = vec![0u8; to_w * to_h * 4];
+        // Both sides even, as nearly all of the big ones are
+        if w % 2 == 0 && h % 2 == 0 {
+            for (y, to) in to.chunks_exact_mut(to_w * 4).enumerate() {
+                super::texels::mean(&from[y * 2 * row..][..w * 4], &from[(y * 2 + 1) * row..][..w * 4], to, true);
+            }
+            levels.push((to, to_w, to_h));
+            (w, h) = (to_w, to_h);
+            continue;
+        }
         let mut sums = vec![0u32; w * 4];
         for (y, to) in to.chunks_exact_mut(to_w * 4).enumerate() {
             sums.fill(0);
