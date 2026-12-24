@@ -7303,6 +7303,7 @@ impl Painter {
     /// what's near it need now
     fn fit_images_to(&mut self, budget: usize, soon: bool) {
         let _span = super::span::span("fit images");
+        let mut sheet = None;
         // As run.rs sizes images it fetches
         let fitted = super::run::fitted;
         // Pictures of other zooms are quick to record again, and hold on to
@@ -7516,7 +7517,7 @@ impl Painter {
                 if total <= budget * 3 / 4 {
                     break;
                 }
-                total = self.shrink_shared(&key, total, &mut gone);
+                total = self.shrink_shared(&mut sheet, &key, total, &mut gone);
                 gone.push(key);
             }
             self.forget_images(&gone);
@@ -7539,7 +7540,7 @@ impl Painter {
                     total = total.saturating_sub((img.bytes() as f64 * (1.0 - (fits / kept).powi(2))) as usize);
                     halve.push((key, width, true));
                 } else {
-                    total = self.shrink(&key, total);
+                    total = self.shrink(&mut sheet, &key, total);
                     gone.push(key);
                 }
             }
@@ -7568,7 +7569,7 @@ impl Painter {
                 if total <= most || started.elapsed() >= MAKE_SMALLER_A_PASS {
                     break;
                 }
-                total = self.shrink_shared(&key, total, &mut gone);
+                total = self.shrink_shared(&mut sheet, &key, total, &mut gone);
                 self.needed.remove(&key);
                 gone.push(key);
             }
@@ -7747,11 +7748,11 @@ impl Painter {
 
     /// `shrink`, with the same small copy under the other keys what custom
     /// effects drew is kept under, each noted in `gone`
-    fn shrink_shared(&mut self, key: &str, total: usize, gone: &mut Vec<String>) -> usize {
+    fn shrink_shared(&mut self, sheet: &mut Option<Surface>, key: &str, total: usize, gone: &mut Vec<String>) -> usize {
         let Some(id) = self.images.get(key).map(|img| img.image.unique_id()) else {
             return total;
         };
-        let total = self.shrink(key, total);
+        let total = self.shrink(sheet, key, total);
         if let Some(small) = self.images.get(key).filter(|_| key.starts_with(EFFECT)).cloned() {
             for (other, img) in self.images.iter_mut().filter(|(other, img)| *other != key && img.image.unique_id() == id) {
                 *img = Img { stale: img.stale, ..small.clone() };
@@ -7766,7 +7767,7 @@ impl Painter {
     /// Keeps image `key` as a small copy, shown where it's drawn till it's
     /// asked for again at the size needed, rather than nothing. Returns
     /// `total` less what that saves
-    fn shrink(&mut self, key: &str, total: usize) -> usize {
+    fn shrink(&mut self, sheet: &mut Option<Surface>, key: &str, total: usize) -> usize {
         let _span = super::span::span("shrink");
         let _purpose = super::gpu_census::purpose("image");
         let Some(img) = self.images.remove(key) else {
@@ -7781,19 +7782,15 @@ impl Painter {
             return total;
         }
         let (sw, sh) = (((w as f32 * scale).round() as i32).max(1), ((h as f32 * scale).round() as i32).max(1));
-        let Some(mut surface) = self.gpu.own_surface(sw, sh, 1) else {
-            return total - bytes;
-        };
-        let canvas = surface.canvas();
-        canvas.clear(Color4f::new(0.0, 0.0, 0.0, 0.0));
         let sampling = super::draw::sampled(&img.image, FilterMode::Linear, MipmapMode::Linear);
         let mut paint = Paint::default();
         paint.set_blend_mode(skia_safe::BlendMode::Src);
-        canvas.draw_image_rect_with_sampling_options(&img.image, None, Rect::from_wh(sw as f32, sh as f32), sampling, &paint);
         // Kept on the GPU without mipmaps, as reading it back to make them
         // waits on all the GPU has to do, once per image let go, which
         // stalled moving the view (see `draw::sampled`)
-        let image = surface.image_snapshot();
+        let Some(image) = drawn_smaller(&mut self.gpu, sheet, &img.image, (sw, sh), sampling, &paint) else {
+            return total - bytes;
+        };
         let small = Img { image, original: img.original, area: img.area, stale: img.stale, uploaded: None };
         let total = total - bytes + small.bytes();
         self.images.insert(key.to_string(), small);
