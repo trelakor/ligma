@@ -11,17 +11,20 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::super::super::present::SHOWN;
 use super::super::super::span::PASSES;
-use super::memory::{gpu_used, ALLOCATED};
+use super::memory::{gpu_used, made, ALLOCATED};
 use super::stage::{Stage, Till};
 use super::{check, near, open, view, Look, BARE};
 
 const STEP: Duration = Duration::from_millis(5);
+
+/// Times what the renderer holds was added up, the driver asked too
+pub static MEMORY_LOOKED: AtomicU64 = AtomicU64::new(0);
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -452,6 +455,36 @@ fn rests() {
         stage.look(there);
         check(test, &stage.still(), "the same drawn from nothing", &expected, &near("text"));
     });
+}
+
+/// Over what's drawn already, frames of a moving view look at what's held
+/// far less than once each
+#[test]
+fn moves() {
+    let test = "cpu::moves";
+    open("scenes/text", true, |open| {
+        let look = view("text", "x1");
+        let stage = open.start(look);
+        stage.rest(Till::Still);
+        SHOWN.lock().unwrap().replace(Vec::new());
+        let looked = MEMORY_LOOKED.load(Ordering::Relaxed);
+        moving(stage, Instant::now(), Duration::from_secs(2), |at| look.moved(20.0 * (at * 6.0).sin(), 0.0));
+        let looked = MEMORY_LOOKED.load(Ordering::Relaxed) - looked;
+        let shown = SHOWN.lock().unwrap().take().unwrap_or_default().len() as u64;
+        println!("{test}: looked at what's held {looked} times in {shown} frames");
+        assert!(shown > 50 && looked * 4 < shown, "what's held is looked at {looked} times in {shown} frames");
+    });
+}
+
+/// A frame's times are only noted as it's shown, not sorted
+#[test]
+fn frames_are_noted() {
+    let mut stats = super::super::super::Stats::default();
+    let mut note = |times: usize| (0..times).for_each(|at| stats.record_frame(1.0, at as f64, 1, 0, 0, 1.0, false));
+    note(200);
+    let before = made();
+    note(1000);
+    assert_eq!(made() - before, 0, "noting frames allocates");
 }
 
 #[test]

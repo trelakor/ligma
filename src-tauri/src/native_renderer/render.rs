@@ -6254,7 +6254,8 @@ impl Painter {
         };
         // Only what's drawn tells snapshots apart, so one that's the same
         // as of a later frame isn't shown again
-        if self.published.is_none_or(|(last, _, _)| last != signature) {
+        let drawn = self.published.is_none_or(|(last, _, _)| last != signature);
+        if drawn {
             self.serial += 1;
         }
         self.published = Some((signature, self.seq, value));
@@ -6293,7 +6294,10 @@ impl Painter {
         if std::mem::take(&mut self.fresh) {
             super::mark(|| "drew new images".into());
         }
-        self.update_memory();
+        // The driver's asked, so not each frame the view only moves
+        if drawn {
+            self.update_memory();
+        }
     }
 
     /// The approximate reason of a unit in view, if any, for the overlay
@@ -8028,6 +8032,8 @@ impl Painter {
 
     fn update_memory(&mut self) {
         let _span = super::span::span("update memory");
+        #[cfg(test)]
+        visual::MEMORY_LOOKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut stats = stats().lock().unwrap();
         stats.images = self.images.len();
         stats.image_bytes = self.images.bytes();

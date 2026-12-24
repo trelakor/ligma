@@ -2626,8 +2626,7 @@ impl Screen {
         }
         // Textures of snapshots before, let go of
         let letting_go = super::span::span("let go of textures");
-        let kept: std::collections::HashSet<usize> = snapshot.layers.iter().map(|layer| Arc::as_ptr(&layer.tex) as usize).collect();
-        self.images.retain(|key, _| kept.contains(key));
+        self.images.retain(|key, _| snapshot.layers.iter().any(|layer| Arc::as_ptr(&layer.tex) as usize == *key));
         drop(letting_go);
         let px = view.px(size.0);
         super::render::trace(|| {

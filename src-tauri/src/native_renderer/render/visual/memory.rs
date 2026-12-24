@@ -909,6 +909,11 @@ thread_local! {
     static MADE: Cell<u64> = const { Cell::new(0) };
 }
 
+/// How many this thread has made
+pub fn made() -> u64 {
+    MADE.get()
+}
+
 /// Allocations the threads that draw and show frames have made, as of their
 /// last pass
 pub static ALLOCATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];

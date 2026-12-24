@@ -352,13 +352,19 @@ impl Stats {
         if self.recent.len() > 120 {
             self.recent.pop_front();
         }
+        if let Some(log) = &mut self.log {
+            log.push(frame_ms);
+        }
+    }
+
+    /// With how long the last frames took, which is only worked out when
+    /// it's asked for
+    fn timed(mut self) -> Self {
         let mut sorted: Vec<f64> = self.recent.iter().copied().collect();
         sorted.sort_by(f64::total_cmp);
         self.frame_p50 = percentile(&sorted, 0.5);
         self.frame_p95 = percentile(&sorted, 0.95);
-        if let Some(log) = &mut self.log {
-            log.push(frame_ms);
-        }
+        self
     }
 
     /// Whether the frame just shown has parts of the view not drawn yet
@@ -400,7 +406,7 @@ fn from_overlay(webview: &Webview) -> bool {
 
 #[tauri::command]
 pub async fn get_native_stats(webview: Webview) -> Option<Stats> {
-    from_overlay(&webview).then(|| stats().lock().unwrap().clone())
+    from_overlay(&webview).then(|| stats().lock().unwrap().clone().timed())
 }
 
 /// An overlay button: "tint" or "untint" the nodes only drawn close to
