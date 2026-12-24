@@ -906,6 +906,29 @@ fn decoded_once() {
     assert!(!drew.image.has_mipmaps(), "Skia made smaller copies of what effects drew");
 }
 
+/// A texture let go of before the GPU cleared it keeps its memory till it
+/// has, as writing to memory that's freed loses the GPU, and no longer
+#[test]
+fn let_go_uncleared() {
+    let test = "memory::let_go_uncleared";
+    let device = super::super::super::present::Device::open().unwrap().device;
+    let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&Default::default()) }.unwrap();
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 256,
+        Height: 256,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ..Default::default()
+    };
+    let (early, after) = committed::leave_in_test(&device, &queue, &desc);
+    assert!(!early, "{test}: memory was freed with the GPU yet to clear it");
+    assert!(after, "{test}: memory was kept once the GPU had cleared it");
+}
+
 /// Clearing many textures at once, as opening a file does, leaves none of
 /// what that took of ours once the next are cleared. The driver keeps some of
 /// its own for good, more the further behind the GPU was

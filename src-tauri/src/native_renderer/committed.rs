@@ -97,7 +97,7 @@ struct Allocator {
     pools: [Arc<Mutex<Pool>>; 6],
     /// None if it couldn't be set up, and render targets get memory of
     /// their own, which starts cleared
-    clears: Option<Mutex<Clears>>,
+    clears: Option<Arc<Mutex<Clears>>>,
 }
 
 /// Clears textures as they're placed, to transparent, on the queue Skia
@@ -124,7 +124,15 @@ struct Clears {
     zeros: Option<(ID3D12Resource, u64)>,
     /// Zeros outgrown, let go once the GPU passes the fence value with each
     outgrown: Vec<(u64, ID3D12Resource)>,
+    /// What Skia let go of before the GPU had cleared it, each with the heap
+    /// it's in. Skia only waits for the work it sent itself, and heaps freed
+    /// while they're written to lose the GPU
+    leaving: Vec<(u64, ID3D12Resource, ID3D12Heap)>,
 }
+
+// D3D12 devices, queues and resources are free-threaded, and the rest is
+// only used with `Clears` locked
+unsafe impl Send for Clears {}
 
 /// Lists sent for each word from the GPU of how far it's come
 const SIGNALLED: u64 = 8;
@@ -141,7 +149,7 @@ impl Clears {
             let fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
             let views = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: 1, ..Default::default() })?;
             let allocators = std::collections::VecDeque::from([(allocator, SIGNALLED)]);
-            Ok(Clears { device: device.clone(), queue: queue.clone(), allocators, list, fence, sent: 0, views, zeros: None, outgrown: Vec::new() })
+            Ok(Clears { device: device.clone(), queue: queue.clone(), allocators, list, fence, sent: 0, views, zeros: None, outgrown: Vec::new(), leaving: Vec::new() })
         }
     }
 
@@ -237,6 +245,7 @@ impl Clears {
 
     /// Starts a command list for `resource`, just placed
     unsafe fn begin(&mut self, resource: &ID3D12Resource) -> windows::core::Result<()> {
+        self.tidy();
         let until = (self.sent / SIGNALLED + 1) * SIGNALLED;
         if self.allocators.back().is_none_or(|(_, held)| *held != until) {
             let done = self.fence.GetCompletedValue();
@@ -261,6 +270,25 @@ impl Clears {
         Ok(())
     }
 
+    /// Keeps `resource`, cleared by the list sent `at`th, and its `heap` till
+    /// the GPU's done with them, if it isn't yet
+    fn leave(&mut self, at: u64, resource: ID3D12Resource, heap: ID3D12Heap) {
+        if unsafe { self.fence.GetCompletedValue() } >= at {
+            return;
+        }
+        // Not to wait for more to be cleared, which may be long
+        let _ = unsafe { self.queue.Signal(&self.fence, self.sent) };
+        self.leaving.push((self.sent, resource, heap));
+    }
+
+    /// Lets go of what's left that the GPU's done with
+    fn tidy(&mut self) {
+        if !self.leaving.is_empty() {
+            let done = unsafe { self.fence.GetCompletedValue() };
+            self.leaving.retain(|(until, ..)| *until > done);
+        }
+    }
+
     unsafe fn send(&mut self) -> windows::core::Result<()> {
         self.list.Close()?;
         self.queue.ExecuteCommandLists(&[Some(self.list.cast::<ID3D12CommandList>()?)]);
@@ -271,6 +299,52 @@ impl Clears {
             0 => self.queue.Signal(&self.fence, self.sent),
             _ => Ok(()),
         }
+    }
+}
+
+impl Drop for Clears {
+    /// Not before the GPU's done with what it sent, which nobody else
+    /// waits for. One that's lost says it's done with everything
+    fn drop(&mut self) {
+        unsafe {
+            if self.fence.GetCompletedValue() < self.sent && self.queue.Signal(&self.fence, self.sent).is_ok() {
+                // Without an event it returns once it's there
+                let _ = self.fence.SetEventOnCompletion(self.sent, Default::default());
+            }
+        }
+    }
+}
+
+/// Lets go of a texture as `desc` says as Skia does of one it never drew
+/// with, before the GPU got to clearing it: whether its heap was freed by
+/// then, and whether it was once the GPU had
+#[cfg(test)]
+pub fn leave_in_test(device: &ID3D12Device, queue: &ID3D12CommandQueue, desc: &D3D12_RESOURCE_DESC) -> (bool, bool) {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    unsafe extern "system" fn freed(flag: *mut c_void) {
+        (*(flag as *const AtomicBool)).store(true, SeqCst);
+    }
+    static FREED: AtomicBool = AtomicBool::new(false);
+    unsafe {
+        let stall: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+        queue.Wait(&stall, 1).unwrap();
+        let skias = allocator(device, queue);
+        let this = &**(&skias as *const MemoryAllocator as *const *mut Allocator);
+        let mut allocation = std::ptr::null_mut();
+        let resource = placed(this, D3D12_HEAP_TYPE_DEFAULT, desc, windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_RENDER_TARGET, &mut allocation, None).unwrap();
+        let heap = (*allocation).pool.lock().unwrap().slabs[(*allocation).slab].as_ref().unwrap().heap.clone();
+        heap.cast::<ID3DDestructionNotifier>().unwrap().RegisterDestructionCallback(Some(freed), &FREED as *const AtomicBool as *const c_void).unwrap();
+        drop((heap, resource));
+        unref(allocation);
+        trim();
+        let early = FREED.load(SeqCst);
+        stall.Signal(1).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !FREED.load(SeqCst) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            trim();
+        }
+        (early, FREED.load(SeqCst))
     }
 }
 
@@ -338,6 +412,8 @@ struct Alloc {
     slab: usize,
     first: usize,
     count: usize,
+    /// A texture cleared: which list did, itself and its heap, for `leave`
+    cleared: Option<(u64, ID3D12Resource, ID3D12Heap, Arc<Mutex<Clears>>)>,
 }
 
 #[repr(C)]
@@ -462,8 +538,16 @@ static PLACED: std::sync::LazyLock<Mutex<std::collections::HashMap<(usize, usize
 /// The pools of the allocators made, to trim
 static POOLS: Mutex<Vec<std::sync::Weak<Mutex<Pool>>>> = Mutex::new(Vec::new());
 
+/// The clears of the allocators made, to let go of what's left with them
+static CLEARS: Mutex<Vec<std::sync::Weak<Mutex<Clears>>>> = Mutex::new(Vec::new());
+
+fn tidy_clears() {
+    CLEARS.lock().unwrap().retain(|clears| clears.upgrade().inspect(|clears| clears.lock().unwrap().tidy()).is_some());
+}
+
 /// Frees heaps left empty for a while
 pub fn tidy() {
+    tidy_clears();
     let pools: Vec<_> = POOLS.lock().unwrap().iter().filter_map(std::sync::Weak::upgrade).collect();
     for pool in pools {
         pool.lock().unwrap().trim(EMPTY_KEPT);
@@ -497,6 +581,7 @@ pub fn holds() -> (Vec<(u64, u64)>, Vec<(String, u64, usize)>) {
 
 /// Frees heaps nothing is placed in, kept meanwhile for what's made next
 pub fn trim() {
+    tidy_clears();
     let mut pools = POOLS.lock().unwrap();
     pools.retain(|pool| pool.strong_count() > 0);
     let mut kept = Vec::new();
@@ -607,7 +692,8 @@ pub fn allocator(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> MemoryAll
     let zeroed_only = zeroed_only(device);
     let pools: [Arc<Mutex<Pool>>; 6] = std::array::from_fn(|kind| Arc::new(Mutex::new(Pool { kind: &KINDS_PLACED[kind], not_zeroed: !zeroed_only, slabs: Vec::new() })));
     POOLS.lock().unwrap().extend(pools.iter().map(Arc::downgrade));
-    let clears = Clears::new(device, queue).map_err(|error| log::warn!("native renderer: clears: {error}")).ok().map(Mutex::new);
+    let clears = Clears::new(device, queue).map_err(|error| log::warn!("native renderer: clears: {error}")).ok().map(|clears| Arc::new(Mutex::new(clears)));
+    CLEARS.lock().unwrap().extend(clears.iter().map(Arc::downgrade));
     let allocator = Box::into_raw(Box::new(Allocator { vtable: &VTABLE, refs: AtomicI32::new(1), device: device.clone(), zeroed_only, pools, clears }));
     // A handle is a pointer to the object, which it now owns
     unsafe { std::mem::transmute::<*mut Allocator, MemoryAllocator>(allocator) }
@@ -627,7 +713,7 @@ unsafe extern "system" fn dispose(this: *mut Allocator) {
 }
 
 unsafe extern "system" fn destroy_alloc(this: *mut Alloc, flags: u32) -> *mut c_void {
-    release_slots(&*this);
+    release_slots(&mut *this);
     if flags & 1 != 0 {
         drop(Box::from_raw(this));
     } else {
@@ -637,11 +723,15 @@ unsafe extern "system" fn destroy_alloc(this: *mut Alloc, flags: u32) -> *mut c_
 }
 
 unsafe extern "system" fn dispose_alloc(this: *mut Alloc) {
-    release_slots(&*this);
+    release_slots(&mut *this);
     drop(Box::from_raw(this));
 }
 
-fn release_slots(alloc: &Alloc) {
+fn release_slots(alloc: &mut Alloc) {
+    // What's placed there next is cleared after it, on the same queue
+    if let Some((at, resource, heap, clears)) = alloc.cleared.take() {
+        clears.lock().unwrap().leave(at, resource, heap);
+    }
     alloc.pool.lock().unwrap().give(alloc.slab, alloc.first, alloc.count);
 }
 
@@ -807,15 +897,19 @@ unsafe fn placed(
         pool.lock().unwrap().give(slab, first, count);
         return None;
     };
+    let mut cleared = None;
     if let (true, Some(clears)) = (texture, &this.clears) {
         let depth = desc.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0;
-        let cleared = if targets { clears.lock().unwrap().clear(&resource, depth) } else { clears.lock().unwrap().zero(&resource, &desc, state) };
-        if let Err(error) = cleared {
+        let mut locked = clears.lock().unwrap();
+        let sent = if targets { locked.clear(&resource, depth) } else { locked.zero(&resource, &desc, state) };
+        if let Err(error) = sent {
+            drop(locked);
             log::warn!("native renderer: clear: {error}");
             drop(resource);
             pool.lock().unwrap().give(slab, first, count);
             return None;
         }
+        cleared = Some((locked.sent, resource.clone(), heap, clears.clone()));
     }
     if super::gpu_census::on() {
         let _ = resource.SetName(windows::core::w!("Ligma placed"));
@@ -825,7 +919,7 @@ unsafe fn placed(
     if !old.is_null() {
         unref(old);
     }
-    *allocation = Box::into_raw(Box::new(Alloc { vtable: &ALLOC_VTABLE, refs: AtomicI32::new(1), pool: pool.clone(), slab, first, count }));
+    *allocation = Box::into_raw(Box::new(Alloc { vtable: &ALLOC_VTABLE, refs: AtomicI32::new(1), pool: pool.clone(), slab, first, count, cleared }));
     Some(resource)
 }
 

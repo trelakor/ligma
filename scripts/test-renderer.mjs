@@ -90,6 +90,16 @@ if (build) {
   }
 }
 if (!fs.existsSync(exe)) fail("there's no build yet, run it without --no-build");
+// One from before the last change would pass or fail for what's no longer so
+if (!build) {
+  const { mtimeMs } = fs.statSync(exe);
+  const newer = ["src-tauri/src", "src-tauri/vendor", "src-tauri/Cargo.lock"].flatMap((from) => {
+    const at = path.join(root, from);
+    const files = fs.statSync(at).isDirectory() ? fs.readdirSync(at, { recursive: true, withFileTypes: true }).filter((file) => file.isFile()).map((file) => path.join(file.parentPath, file.name)) : [at];
+    return files.filter((file) => fs.statSync(file).mtimeMs > mtimeMs);
+  });
+  if (newer.length) fail(`the last build is from before ${path.relative(root, newer[0])} changed${newer.length > 1 ? `, and ${newer.length - 1} more` : ""}, run it without --no-build`);
+}
 
 // Windows' own software renderer crashes on Vello's shaders as of Windows 11
 // 26200, where the one Microsoft gives out for testing doesn't
