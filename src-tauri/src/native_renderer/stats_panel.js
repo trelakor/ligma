@@ -155,10 +155,16 @@
     element.style[name] = value;
   };
 
+  // Set only when it changes, as each set has it parsed again
+  let fontSet = null;
+  const setFont = (ctx, font) => {
+    if (font !== fontSet) ctx.font = fontSet = font;
+  };
+
   const text = (ctx, x, y, parts) => {
     let at = x;
     for (const [part, color, font] of parts) {
-      ctx.font = font ?? FONT;
+      setFont(ctx, font ?? FONT);
       ctx.fillStyle = color;
       ctx.fillText(part, at, y);
       at += ctx.measureText(part).width;
@@ -167,7 +173,7 @@
   };
   const textRight = (ctx, right, y, parts) => {
     const width = parts.reduce((sum, [part, , font]) => {
-      ctx.font = font ?? FONT;
+      setFont(ctx, font ?? FONT);
       return sum + ctx.measureText(part).width;
     }, 0);
     text(ctx, right - width, y, parts);
@@ -263,7 +269,7 @@
     y += 14;
     const name = text(ctx, PAD + 8, y, [[NAMES[column.renderer], ink, BOLD], [ligma ? " (experimental)" : "", MUTED]]);
     if (inUse) {
-      ctx.font = TAG;
+      setFont(ctx, TAG);
       const tagWidth = ctx.measureText("In use").width + 12;
       const tagX = PAD + 8 + name + 8;
       ctx.beginPath();
@@ -356,6 +362,7 @@
     ctx.roundRect(PAD, start + 2, 3, y - start - 2, 1.5);
     ctx.fill();
     ctx.restore();
+    fontSet = null;
     return y;
   }
 
@@ -434,6 +441,7 @@
     }
     const ctx = canvas.getContext("2d");
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    fontSet = null;
     ctx.clearRect(0, 0, WIDTH, HEIGHT);
     // Drawn before its background, put behind it, which is as tall as it
     const height = panel(ctx, active, before);
