@@ -70,16 +70,6 @@ impl Fixture {
         Arc::new(fixture)
     }
 
-    /// With its images `by` times as big, shown the same size
-    pub fn enlarged(&self, by: u32) -> Fixture {
-        let enlarged = |bytes: &Vec<u8>| {
-            let image = image::load_from_memory(bytes).unwrap();
-            let mut out = Vec::new();
-            image.resize_exact(image.width() * by, image.height() * by, image::imageops::FilterType::Triangle).write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).unwrap();
-            out
-        };
-        Fixture { meta: Value::Null, frames: Vec::new(), images: self.images.iter().map(|(hash, bytes)| (hash.clone(), enlarged(bytes))).collect(), code: HashMap::new() }
-    }
 }
 
 fn header(body: &[u8]) -> Value {

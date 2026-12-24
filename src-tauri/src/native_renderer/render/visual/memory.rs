@@ -405,36 +405,32 @@ fn images_shaders_ran_on_soon() {
     });
 }
 
-/// Zooming out elsewhere in a frame, an image of it that's far off is made as
-/// small as tiles that far draw it, though the frame's still in view, and is
-/// sharp again back where it is
+/// Images made smaller once the view rests leave what's drawn as it is, for
+/// as long as it takes: each drawn again took as much memory as moving, and
+/// had the next made smaller only once that was over
 #[test]
-fn images_zoomed_past() {
-    let test = "memory::images_zoomed_past";
-    let size = (200, 100);
-    let (photo, away) = (Look::new(700.0, 300.0, 4.0, size), Look::new(10.0, 10.0, 0.95, size));
-    let _budget = Budget::of(1 << 20);
-    open("scenes/interface", true, |open| {
-        let fixture = open.fixture.clone();
-        // Many times bigger than it's shown, as photos are
-        open.stage.add_images(&fixture.enlarged(4));
-        open.stage.forget();
-        let stage = open.start(photo);
-        let shown = stage.still();
-        let before = stats().lock().unwrap().image_bytes >> 10;
-        let mut least = before;
-        for step in 0..150 {
-            stage.look(away.zoomed(0.95 - step as f64 * 0.0036));
-            std::thread::sleep(Duration::from_millis(8));
-            least = least.min(stats().lock().unwrap().image_bytes >> 10);
-        }
-        println!("{test}: {before} KB of images seen, {least} KB kept zooming elsewhere in the frame");
-        assert!(least * 2 <= before, "{test}: {least} KB of images are kept zooming elsewhere in the frame, of {before} KB seen");
-        stage.look(photo);
-        check(test, &stage.still(), "back there", &shown, &Allow { most: 1, some: 0, line: 0 });
-        stage.add_images(&fixture);
-        stage.forget();
-    });
+fn nothing_drawn_at_rest() {
+    let test = "memory::nothing_drawn_at_rest";
+    let _budget = Budget::of(256 << 10);
+    let scenes: &[_] = if super::software() { &["photos"] } else { &["photos", "shaders"] };
+    for name in scenes {
+        open(&format!("scenes/{name}"), true, |open| {
+            open.stage.forget();
+            let look = super::scenes::first(name);
+            let stage = open.start(look.zoomed(look.scale * 3.0));
+            stage.still();
+            stage.look(look.zoomed(look.scale * 0.3));
+            let shown = stage.still();
+            let drawn = || super::super::DRAWN_IN_TEST[0].load(Ordering::Relaxed) + super::super::TILES_DRAWN[0].load(Ordering::Relaxed);
+            let kept = || stats().lock().unwrap().image_bytes >> 10;
+            let before = (drawn(), kept());
+            // Past `NEEDED_FOR`, twice as what comes for that counts anew
+            std::thread::sleep(Duration::from_millis(24_000));
+            println!("{test}: {name}: {} drawn at rest, {} KB of images then {} KB", drawn() - before.0, before.1, kept());
+            assert!(drawn() == before.0, "{test}: {name}: {} views and tiles drawn at rest", drawn() - before.0);
+            check(test, &stage.still(), "once rested", &shown, &Allow { most: 1, some: 0, line: 0 });
+        });
+    }
 }
 
 /// With far less room than what's in view takes, drawing still comes to an

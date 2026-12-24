@@ -2106,6 +2106,12 @@ pub struct Painter {
     images_back: usize,
     /// Bytes of images as they were last fitted to it
     fitted_to: usize,
+    /// Images still to be made smaller at rest, a few milliseconds' worth a
+    /// pass
+    halve_later: Vec<(String, f64, bool)>,
+    /// What custom effects drew that's had again for what's drawn next, as
+    /// what's drawn now was before it was let go of
+    for_next: std::collections::HashSet<String>,
     /// Where units were drawn without images or effects not here yet, or
     /// with them at another size, by image: drawn again once they come,
     /// though the pictures that drew them may have gone by then
@@ -2321,6 +2327,8 @@ impl Painter {
             lessened: Default::default(),
             images_back: 0,
             fitted_to: 0,
+            halve_later: Vec::new(),
+            for_next: Default::default(),
             waiting_areas: HashMap::new(),
             image_units: HashMap::new(),
             versions: Default::default(),
@@ -2490,6 +2498,7 @@ impl Painter {
                 self.released = false;
                 self.refitted = false;
                 self.freed = false;
+                self.halve_later.clear();
                 // Images sized for where the view was go while it moves on,
                 // not only once it stops
                 if self.zoom.1.elapsed() >= SETTLE && self.fitted.elapsed() > Duration::from_secs(1) {
@@ -2501,6 +2510,10 @@ impl Painter {
                     self.fitted = Instant::now();
                     self.fit_images(true);
                 }
+            } else if !self.halve_later.is_empty() {
+                let later = std::mem::take(&mut self.halve_later);
+                self.make_smaller(later);
+                self.update_memory();
             } else if !self.released && self.drawn.elapsed() > IDLE {
                 // Layers and scratch from drawing tiles stay with the GPU
                 // driver for reuse until given back
@@ -6454,6 +6467,7 @@ impl Painter {
         self.requests.set_view(Rect::from_xywh(view.x as f32, view.y as f32, view.w as f32, view.h as f32));
         self.view = Some(view);
         self.moved = now;
+        self.halve_later.clear();
         // As many as were let go of, while the first tiles are drawn
         if std::mem::take(&mut self.asleep) {
             if let Some(maker) = &self.maker {
@@ -6514,9 +6528,9 @@ impl Painter {
         // again. The same image only sharper leaves thumbs of what drew it
         // as they are
         let sharper = !key.starts_with(RENDER) && !key.starts_with(EFFECT) && self.images.get(&key).is_some_and(|kept| !kept.stale && kept.area == img.area);
-        // Made smaller from what's here, still as big as what's drawn takes
-        // it, all that's drawn stays as it is
-        let smaller = sharper && !upload;
+        // Made smaller, from what's here or had again, all that's drawn stays
+        // as it is, drawn with it as big or bigger
+        let smaller = self.for_next.remove(&key) || sharper && (!upload || self.images.get(&key).is_some_and(|kept| kept.image.width() > img.image.width()));
         let drew = if smaller { Default::default() } else { self.image_units.remove(&key).unwrap_or_default() };
         if sharper {
             for unit in drew {
@@ -7180,9 +7194,6 @@ impl Painter {
         // draw the others at
         let mut fine_use: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut coarse_need: HashMap<String, f64> = HashMap::new();
-        // And what Vello's draw those at, an image drawn bigger further off
-        // apart from that
-        let mut fine_need: HashMap<String, f64> = HashMap::new();
         for (&(slot, section, level, _), recorded) in &self.pictures {
             let Some(&(shown, close)) = near_units.get(&(slot, section)) else {
                 continue;
@@ -7226,8 +7237,6 @@ impl Painter {
                 }
                 if close {
                     fine_use.insert(key.clone());
-                    let entry = fine_need.entry(key.clone()).or_insert(0.0);
-                    *entry = entry.max(width * (px / drawn_px.max(1e-6)) as f64);
                 } else {
                     let entry = coarse_need.entry(key.clone()).or_insert(0.0);
                     *entry = entry.max(width * (coarse_px / drawn_px.max(1e-6)).min(1.0) as f64);
@@ -7378,10 +7387,7 @@ impl Painter {
         let most = budget.max(seen_most());
         if zooming && budget > 0 && total > most {
             let started = Instant::now();
-            // Images by where each is, as a frame of many is one unit, near
-            // the view though most of them are far off
-            let there = |key: &String| if key.starts_with(EFFECT) { need_now.contains_key(key) } else { in_view_now.contains(key) };
-            let near = |key: &String| there(key) || waited.contains(key) || seen_at.get(key).is_some_and(|at| at.elapsed() < JUST_SEEN);
+            let near = |key: &String| need_now.contains_key(key) || waited.contains(key) || seen_at.get(key).is_some_and(|at| at.elapsed() < JUST_SEEN);
             // What custom effects drew only with all it's kept under, as below
             let in_use: std::collections::HashSet<u32> = self.images.iter().filter(|(key, _)| key.starts_with(EFFECT) && near(key)).map(|(_, img)| img.image.unique_id()).collect();
             let mut once = std::collections::HashSet::new();
@@ -7397,19 +7403,6 @@ impl Painter {
             for (_, _, key) in aside {
                 if total <= most || started.elapsed() >= MAKE_SMALLER_A_PASS {
                     break;
-                }
-                // Tiles around the view draw it still: as big as those take
-                // it, with a step to spare next to the view
-                let width = fine_need.get(&key).map_or(0.0, |width| width * 2.0).max(coarse_need.get(&key).copied().unwrap_or(0.0));
-                if width > 0.0 && !key.starts_with(EFFECT) {
-                    let Some(img) = self.images.get(&key) else { continue };
-                    let (kept, fits) = (img.image.width().max(img.image.height()) as f64, fitted(img.original, width) as f64);
-                    if kept > fits {
-                        total = total.saturating_sub((img.bytes() as f64 * (1.0 - (fits / kept).powi(2))) as usize);
-                        self.needed.remove(&key);
-                        halve.push((key, width, true));
-                    }
-                    continue;
                 }
                 total = self.shrink_shared(&key, total, &mut gone);
                 self.needed.remove(&key);
@@ -7551,6 +7544,7 @@ impl Painter {
                 .collect();
             self.make_smaller_at_rest(need_now);
             self.ask(&back, None);
+            self.for_next.extend(back.into_iter().map(|(key, _)| key));
         }
         let images = &self.images;
         self.wanted.retain(|key, _| images.contains_key(key));
@@ -7656,9 +7650,13 @@ impl Painter {
         // What they're made from, kept till the GPU has read them (see
         // `Gpu::flush`)
         let mut from: Vec<Image> = Vec::new();
-        for (key, width, forced) in smaller {
+        let mut smaller = smaller.into_iter();
+        while let Some((key, width, forced)) = smaller.next() {
             // A few milliseconds' worth a pass, the rest at the next
             if started.elapsed() >= MAKE_SMALLER_A_PASS {
+                if self.drawn.elapsed() > IDLE {
+                    self.halve_later = std::iter::once((key, width, forced)).chain(smaller).collect();
+                }
                 break;
             }
             if self.asked.get(&key) == Some(&width) || self.floors.contains_key(&key) || (!forced && self.grown.get(&key).is_some_and(|at| at.elapsed() < NEEDED_FOR)) {
@@ -7670,6 +7668,9 @@ impl Painter {
             let halvings = (kept / fits).max(1).ilog2();
             let level = halvings > 0 && kept >> halvings == fits;
             self.asked.insert(key.clone(), width);
+            if kept == fits {
+                continue;
+            }
             self.shrunk.insert(key.clone(), Instant::now());
             match level.then(|| halved(&mut self.gpu, img, halvings)).flatten() {
                 Some(small) => {
@@ -8973,6 +8974,7 @@ impl Painter {
 
     fn ask(&mut self, images: &[(String, f64)], at: Option<Rect>) {
         for (key, width) in images {
+            self.for_next.remove(key);
             if self.failed.get(key).is_some_and(|(at, wait)| at.elapsed() < *wait) {
                 continue;
             }
