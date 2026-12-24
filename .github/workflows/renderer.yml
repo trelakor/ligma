@@ -55,3 +55,30 @@ jobs:
           path: |
             src-tauri/target/visual
             !src-tauri/target/visual/bin
+
+  # The renderer's only on Windows, but shares modules with the rest of
+  # Ligma, which has to go on building for the others
+  others:
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [macos-latest, ubuntu-24.04]
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libdbus-1-dev libssl-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          shared-key: others
+          cache-on-failure: true
+
+      - run: cargo check --manifest-path src-tauri/Cargo.toml --bin ligma
