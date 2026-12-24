@@ -65,6 +65,7 @@ const PAGE_JS: &str = r##"(() => {
     }
   };
 
+  const dom = window.__ligmaDom;
   const BUTTON = "data-ligma-effects";
   const ROOT = "data-ligma-effects-ui";
   const STROKE = 'stroke="var(--fpl-icon-color, var(--color-icon))" stroke-linecap="round" stroke-linejoin="round"';
@@ -626,7 +627,7 @@ const PAGE_JS: &str = r##"(() => {
   // ---------- The toolbar button and the library ----------
 
   let menu = null;
-  const button = () => document.querySelector(`[${BUTTON}]`);
+  const button = () => dom.find(`[${BUTTON}]`);
   let menuKeys = null;
   const closeMenu = () => {
     menu?.remove();
@@ -1237,7 +1238,7 @@ const PAGE_JS: &str = r##"(() => {
 
   // Keeps the button after Actions, as Figma draws its toolbar again
   const place = () => {
-    const actions = document.querySelector('[data-testid="Actions-tool"]');
+    const actions = dom.find('[data-testid="Actions-tool"]');
     const mine = button();
     if (!state.on || !actions || !api()) {
       mine?.remove();
@@ -14556,7 +14557,7 @@ const PAGE_JS: &str = r##"(() => {
       followFound = -Infinity;
       lookSoon.clear();
     }
-    if (now - followFound > (now - touched > 1000 ? FIND_ALL : FIND_ALL_MOST)) {
+    if (now - followFound > (now - Math.max(touched, movedView) > 1000 ? FIND_ALL : FIND_ALL_MOST)) {
       followFound = now;
       following = figma.currentPage.findAllWithCriteria({ types: HOLDERS, sharedPluginData: { namespace: PLUGIN, keys: FOLLOWS().map((effect) => effect.id) } }).map((group) => group.id);
       yield;
@@ -14897,12 +14898,13 @@ const PAGE_JS: &str = r##"(() => {
   const showSection = () => {
     const figma = api();
     const anchor = document.getElementById("effects-panel")?.closest(".cachedSubtree");
-    let section = document.querySelector(`[${SECTION}]`);
-    const [only] = figma?.currentPage.selection ?? [];
+    let section = dom.find(`[${SECTION}]`);
+    const selection = figma?.currentPage.selection ?? [];
+    const [only] = selection;
     let stack = [];
     let selected = 0;
     try {
-      selected = state.on && figma ? figma.currentPage.selection.length : 0;
+      selected = state.on ? selection.length : 0;
       stack = selected === 1 ? stackOf(only) : [];
     } catch {}
     // An instance shows its main component's, and changing them goes there
@@ -15060,14 +15062,16 @@ const PAGE_JS: &str = r##"(() => {
       crushers = null;
       return;
     }
-    ticking ??= setInterval(tick, 500);
+    ticking ??= setInterval(keepUp, 500);
     if (!style.isConnected && document.head) document.head.append(style);
     place();
     try {
       showSection();
     } catch {}
   };
-  ticking = setInterval(tick, 500);
+  // Not while the view moves, which changes neither, nor with no one looking
+  const keepUp = () => document.visibilityState === "visible" && !dom.moving() && tick();
+  ticking = setInterval(keepUp, 500);
 
   const applyState = (next) => {
     state = next;
@@ -15088,7 +15092,11 @@ const PAGE_JS: &str = r##"(() => {
     } catch {}
   };
   addEventListener("storage", (event) => event.key === KEY && sync());
-  document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && sync());
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible") return;
+    sync();
+    if (state.on) tick();
+  });
 })()"##;
 
 /// The setting,
