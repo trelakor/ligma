@@ -447,6 +447,43 @@ fn nothing_drawn_at_rest() {
     }
 }
 
+/// Images that come in sharper up close have nothing further out drawn
+/// again that had them big enough
+#[test]
+fn sharper_up_close() {
+    let test = "memory::sharper_up_close";
+    for name in ["images", "photos"] {
+        open(&format!("scenes/{name}"), true, |open| {
+            let fixture = open.fixture.clone();
+            open.stage.add_images(&fixture.enlarged(4));
+            open.stage.forget();
+            let first = super::scenes::first(name);
+            let (out, up) = (first.zoomed(first.scale * 0.3), first.zoomed(first.scale * 5.0));
+            let stage = open.start(out);
+            let shown = stage.still();
+            let asked = stage.images.asked.load(Ordering::SeqCst);
+            stage.look(up);
+            let close = stage.still();
+            let asked = stage.images.asked.load(Ordering::SeqCst) - asked;
+            assert!(asked > 0, "{test}: {name}: nothing asked for up close");
+            let drawn = || [super::super::DRAWN_IN_TEST[0].load(Ordering::Relaxed), super::super::TILES_DRAWN[0].load(Ordering::Relaxed), super::super::TILES_DRAWN[1].load(Ordering::Relaxed)];
+            let before = drawn();
+            stage.look(out);
+            let last = stage.still();
+            let after = drawn();
+            println!("{test}: {name}: {asked} asked for up close, {} views and {} tiles drawn back out, {} again", after[0] - before[0], after[1] - before[1], after[2] - before[2]);
+            assert!(after[2] == before[2], "{test}: {name}: {} tiles drawn again", after[2] - before[2]);
+            check(test, &last, "back out", &shown, &Allow { most: 1, some: 0, line: 0 });
+            // Up close they show as they came
+            stage.forget();
+            stage.look(up);
+            check(test, &close, "up close", &stage.still(), &Allow { most: 1, some: 0, line: 0 });
+            stage.add_images(&fixture);
+            stage.forget();
+        });
+    }
+}
+
 /// With far less room than what's in view takes, drawing still comes to an
 /// end, rather than images made smaller and had again over and over
 #[test]

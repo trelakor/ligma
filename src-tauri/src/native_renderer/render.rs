@@ -2117,8 +2117,12 @@ pub struct Painter {
     /// though the pictures that drew them may have gone by then
     waiting_areas: HashMap<String, Vec<Rect>>,
     /// Units that drew with each image, missing or at some size, which are
-    /// drawn again once it comes
-    image_units: HashMap<String, std::collections::HashSet<(usize, bool)>>,
+    /// drawn again once it comes, and the least zoom any was drawn at with
+    /// it smaller than that takes, or infinity
+    image_units: HashMap<String, HashMap<(usize, bool), f32>>,
+    /// Units drawn with images that have come sharper since, by the least
+    /// zoom drawn again for them: what's further out had them big enough
+    sharper_from: super::rt::IdMap<(usize, bool), f32>,
     /// Counts up for a unit when what it draws changes but what it is
     /// doesn't, as when an image it drew comes
     versions: super::rt::IdMap<(usize, bool), u64>,
@@ -2331,6 +2335,7 @@ impl Painter {
             for_next: Default::default(),
             waiting_areas: HashMap::new(),
             image_units: HashMap::new(),
+            sharper_from: Default::default(),
             versions: Default::default(),
             sharpened: Default::default(),
             version_next: 0,
@@ -4750,7 +4755,9 @@ impl Painter {
         let asked_span = super::span::span("units asked");
         for (unit, bounds, asked) in asked {
             let super::vello::Asked { missing, sharper, used, places } = asked;
-            let drew: Vec<String> = used.iter().chain(&missing).chain(&sharper).map(|(key, _)| key.clone()).collect();
+            let big_enough: Vec<String> = used.iter().map(|(key, _)| key.clone()).collect();
+            let too_small: Vec<String> = sharper.iter().map(|(key, _)| key.clone()).collect();
+            let not_here: Vec<String> = missing.iter().map(|(key, _)| key.clone()).collect();
             let images: Vec<(String, f64)> = missing.iter().chain(&sharper).cloned().collect();
             // Where each image's drawn in the unit, each place apart, as an
             // image used across a frame would span it: the whole unit for
@@ -4783,7 +4790,9 @@ impl Painter {
             }
             let waiting: Vec<String> = missing.into_iter().map(|(key, _)| key).collect();
             self.wait_for(&waiting, bounds);
-            self.drew_with(drew, unit);
+            self.drew_with(big_enough, unit, f32::INFINITY);
+            self.drew_with(too_small, unit, px);
+            self.drew_with(not_here, unit, 0.0);
             let mut widest: HashMap<String, f64> = HashMap::new();
             for (key, width) in used.into_iter().chain(images) {
                 let entry = widest.entry(key).or_insert(0.0);
@@ -6533,14 +6542,17 @@ impl Painter {
         let smaller = self.for_next.remove(&key) || sharper && (!upload || self.images.get(&key).is_some_and(|kept| kept.image.width() > img.image.width()));
         let drew = if smaller { Default::default() } else { self.image_units.remove(&key).unwrap_or_default() };
         if sharper {
-            for unit in drew {
+            self.image_units.insert(key.clone(), drew.keys().map(|&unit| (unit, f32::INFINITY)).collect());
+            for (unit, from) in drew {
+                let least = self.sharper_from.entry(unit).or_insert(f32::INFINITY);
+                *least = least.min(from);
                 self.version_next += 1;
                 self.sharpened.insert(unit, self.version_next);
                 self.touched.push(unit);
                 self.revision += 1;
             }
         } else {
-            self.bump(drew);
+            self.bump(drew.into_keys());
         }
         let pictures_span = super::span::span("pictures with it");
         let waiting: Vec<(usize, bool, i32, bool)> =
@@ -6953,7 +6965,7 @@ impl Painter {
                 self.sharpened.retain(|(slot, _), _| now.contains(slot));
                 self.vello_uses.retain(|(slot, _), _| now.contains(slot));
                 self.image_units.retain(|_, units| {
-                    units.retain(|(slot, _)| now.contains(slot));
+                    units.retain(|(slot, _), _| now.contains(slot));
                     !units.is_empty()
                 });
                 let gone: Vec<_> = self.rasters.keys().filter(|(slot, ..)| !now.contains(slot)).copied().collect();
@@ -7915,6 +7927,8 @@ impl Painter {
         // at, as images coming in had all of tens of thousands marked again
         // each, a millisecond a pass
         let touched = std::mem::take(&mut self.touched);
+        let from = std::mem::take(&mut self.sharper_from);
+        let from = |key: &(usize, bool)| from.get(key).copied().unwrap_or(0.0);
         if !std::mem::take(&mut self.units_rebuilt) && self.checked.len() == self.units.len() {
             let (mut areas, mut sharper) = (Vec::new(), Vec::new());
             for key in touched {
@@ -7926,7 +7940,7 @@ impl Painter {
                     continue;
                 }
                 if (old.1, old.2) == (mark.1, mark.2) {
-                    sharper.push(rect(&mark.1));
+                    sharper.push((rect(&mark.1), from(&mark.0)));
                 } else {
                     areas.push(rect(&old.1));
                     areas.push(rect(&mark.1));
@@ -7952,7 +7966,7 @@ impl Painter {
         let mut areas: Vec<Rect> = Vec::new();
         // Where only images came sharper: what's drawn shows the same, so
         // it's shown till it's drawn again
-        let mut sharper: Vec<Rect> = Vec::new();
+        let mut sharper: Vec<(Rect, f32)> = Vec::new();
         // The same units in the same order, as when images come, compared
         // in place, as maps of tens of thousands took milliseconds each
         if now.len() == self.checked.len() && now.iter().zip(&self.checked).all(|(new, old)| new.0 == old.0) {
@@ -7961,7 +7975,7 @@ impl Painter {
                     continue;
                 }
                 if (old.1, old.2) == (mark.1, mark.2) {
-                    sharper.push(rect(&mark.1));
+                    sharper.push((rect(&mark.1), from(&mark.0)));
                 } else {
                     areas.push(rect(&old.1));
                     areas.push(rect(&mark.1));
@@ -7997,7 +8011,7 @@ impl Painter {
         for mark in &now {
             match before(&mark.0) {
                 Some(old) if *old == *mark => {}
-                Some(old) if (old.1, old.2) == (mark.1, mark.2) => sharper.push(rect(&mark.1)),
+                Some(old) if (old.1, old.2) == (mark.1, mark.2) => sharper.push((rect(&mark.1), from(&mark.0))),
                 Some(old) => {
                     areas.push(rect(&old.1));
                     areas.push(rect(&mark.1));
@@ -8027,18 +8041,20 @@ impl Painter {
         self.sharpen(&sharper);
     }
 
-    /// What's drawn over `areas`, where images came sharper, drawn again,
-    /// and shown as it is meanwhile. What the GPU still draws too, as
-    /// images come while it does, which otherwise stayed blurry for good
-    fn sharpen(&mut self, areas: &[Rect]) {
+    /// What's drawn over `areas`, where images came sharper, drawn again
+    /// from the zoom each says on, and shown as it is meanwhile. What the
+    /// GPU still draws too, as images come while it does, which otherwise
+    /// stayed blurry for good
+    fn sharpen(&mut self, areas: &[(Rect, f32)]) {
         let _span = super::span::span("sharpen");
+        let areas: Vec<(Rect, f32)> = areas.iter().filter(|(_, from)| from.is_finite()).copied().collect();
         if areas.is_empty() {
             return;
         }
+        let reaches = |at: &Rect, px: f32| areas.iter().any(|(area, from)| px >= from * 0.999 && Rect::intersects2(at, area));
         let over = |key: TileKey| {
             let reach = self.margin(key) as f32 / key.px();
-            let area = key.area().with_outset((reach, reach));
-            areas.iter().any(|other| Rect::intersects2(&area, other))
+            reaches(&key.area().with_outset((reach, reach)), key.px())
         };
         let tiles: Vec<TileKey> = self.tiles.keys().copied().filter(|key| over(*key)).collect();
         let drawn: Vec<bool> = self.drawn_tiles.iter().flat_map(|drawn| &drawn.tiles).map(|tile| over(tile.key)).collect();
@@ -8057,7 +8073,7 @@ impl Painter {
         }
         let over = |layer: &Layer| {
             let at = Rect::from_xywh(layer.x as f32 / layer.px, layer.y as f32 / layer.px, layer.tex.width as f32 / layer.px, layer.tex.height as f32 / layer.px);
-            areas.iter().any(|area| Rect::intersects2(&at, area))
+            reaches(&at, layer.px)
         };
         if let Some(whole) = self.whole.as_mut().filter(|whole| over(&whole.layer)) {
             whole.patched = true;
@@ -8066,7 +8082,7 @@ impl Painter {
             unchecked.blurry = true;
         }
         if let Some(chunked) = &mut self.chunked {
-            chunked.blurry |= chunked.next > 0;
+            chunked.blurry |= chunked.next > 0 && areas.iter().any(|(_, from)| f32::from_bits(chunked.at.2) >= from * 0.999);
         }
         self.dirty = true;
     }
@@ -8544,7 +8560,7 @@ impl Painter {
                 self.ask(&images, Some(bounds));
                 let missing: Vec<String> = images.into_iter().map(|(key, _)| key).collect();
                 self.wait_for(&missing, bounds);
-                self.drew_with(drew, (slot, section));
+                self.drew_with(drew, (slot, section), 0.0);
                 self.pictures.insert(key, Recorded { picture, counts, reason, missing, waiting, sources: Vec::new(), uses });
                 slow(&self.pictures);
                 return self.pictures.get(&key);
@@ -8583,17 +8599,19 @@ impl Painter {
             self.ask_exact(&exact, Some(bounds));
             let missing: Vec<String> = images.into_iter().chain(exact).map(|(key, _)| key).collect();
             self.wait_for(&missing, bounds);
-            self.drew_with(drew, (slot, section));
+            self.drew_with(drew, (slot, section), 0.0);
             self.pictures.insert(key, Recorded { picture, counts, reason, missing, waiting, sources, uses });
             slow(&self.pictures);
         }
         self.pictures.get(&key)
     }
 
-    /// Notes that unit `unit` drew with images `keys`, see `image_units`
-    fn drew_with(&mut self, keys: Vec<String>, unit: (usize, bool)) {
+    /// Notes that unit `unit` drew with images `keys`, those smaller than it
+    /// takes from zoom `from` on, see `image_units`
+    fn drew_with(&mut self, keys: Vec<String>, unit: (usize, bool), from: f32) {
         for key in keys {
-            self.image_units.entry(key).or_default().insert(unit);
+            let least = self.image_units.entry(key).or_default().entry(unit).or_insert(f32::INFINITY);
+            *least = least.min(from);
         }
     }
 
