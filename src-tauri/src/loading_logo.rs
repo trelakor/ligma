@@ -145,8 +145,7 @@ pub const PAGE_JS: &str = r##"(() => {
   let settling = false;
   const settle = () => {
     settling = false;
-    if (document.querySelector(FIGMA_LOGO)) return;
-    loading.disconnect();
+    if (!document.querySelector(FIGMA_LOGO)) finish();
   };
   const loading = new MutationObserver((records) => {
     if (shown && !shown.isConnected && !settling) {
@@ -161,8 +160,13 @@ pub const PAGE_JS: &str = r##"(() => {
       }
     }
   });
+  // The logo isn't kept once it's gone, nor what Figma had it in
+  const finish = () => {
+    loading.disconnect();
+    shown = null;
+  };
   loading.observe(document, { childList: true, subtree: true });
-  setTimeout(() => loading.disconnect(), 60000);
+  setTimeout(finish, 60000);
   addEventListener("animationstart", (event) => {
     if (event.animationName === SEEN) show(event.target);
     // A piece's animation starts over when Figma hides the logo and shows it again
