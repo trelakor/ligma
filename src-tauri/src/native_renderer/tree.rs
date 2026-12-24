@@ -684,12 +684,15 @@ fn path_hash(path: &rt::Path) -> u64 {
     if let Some(hash) = path.content_hash {
         return hash;
     }
-    let rt::Path { fill_rule, verbs, points, metadata, content_hash: _, extra } = path;
+    let rt::Path { fill_rule, outline, metadata, content_hash: _, extra } = path;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     let _ = std::fmt::Write::write_fmt(&mut HashWrite(&mut hasher), format_args!("{fill_rule:?}{metadata:?}{extra:?}"));
-    // SAFETY: `Verb` is a u8
-    hasher.write(unsafe { std::slice::from_raw_parts(verbs.as_ptr().cast::<u8>(), verbs.len()) });
-    floats(&mut hasher, points.as_flattened());
+    for verb in outline.verbs() {
+        hasher.write_u8(*verb as u8);
+    }
+    let points = outline.points();
+    // SAFETY: a `Point` is two f32s
+    floats(&mut hasher, unsafe { std::slice::from_raw_parts(points.as_ptr().cast::<f32>(), points.len() * 2) });
     hasher.finish()
 }
 
@@ -726,10 +729,6 @@ pub struct Tree {
     /// What each node draws of itself, see `own_hash`
     /// and that but for its matrix, see `look`
     owns: IdMap<u32, (u64, u64)>,
-    /// Skia's copy of each path, by the path's address. The path is held
-    /// weakly, which still keeps its address from being reused: held
-    /// strongly, this and Vello's copies kept each other's paths forever
-    paths: Mutex<HashMap<usize, (std::sync::Weak<rt::Path>, Path)>>,
     /// Pattern tiles: by source, tiling and zoom level, with the images
     /// they were waiting for, and, for exact tiles, drawn into an image
     patterns: Mutex<HashMap<(u32, u64, i32), (Picture, Vec<String>, Option<skia_safe::Image>)>>,
@@ -798,7 +797,6 @@ impl Tree {
             plans: Mutex::default(),
             contents: IdMap::default(),
             owns: IdMap::default(),
-            paths: Mutex::default(),
             patterns: Mutex::default(),
             octaves: Vec::new(),
             seeded: HashMap::new(),
@@ -816,7 +814,7 @@ impl Tree {
     pub fn described(&self, area: Rect) -> String {
         fn paints(out: &mut String, name: &str, geometries: &[rt::Geometry]) {
             for geometry in geometries {
-                let path = geometry.path.as_ref().map(|path| path.points.len());
+                let path = geometry.path.as_ref().map(|path| path.outline.count_points());
                 let paints: Vec<String> = geometry.paints.iter().map(|paint| format!("{:?} {:?} a{:.2} o{:.2}", paint.kind.unwrap_or(PaintType::Solid), paint.blend_mode, paint.color.map_or(1.0, |c| c.a), paint.opacity.unwrap_or(1.0))).collect();
                 *out += &format!(" {name}({path:?}) [{}]", paints.join(", "));
             }
@@ -863,7 +861,7 @@ impl Tree {
             paints(out, "fills", &node.fill_geometries);
             paints(out, "strokes", &node.stroke_geometries);
             if let Some(glyphs) = &node.ext().painted_glyph_geometry {
-                paints(out, "glyphs", &[rt::Geometry { paints: glyphs.paints.clone(), ..Default::default() }]);
+                paints(out, "glyphs", &[rt::Geometry { paints: glyphs.paints.clone().into(), ..Default::default() }]);
             }
             match bounds {
                 Some(b) => *out += &format!(" at {:.2},{:.2} to {:.2},{:.2}{}{}\n", b.left, b.top, b.right, b.bottom, if info.blends { " blends" } else { "" }, if info.on_page { " on page" } else { "" }),
@@ -974,7 +972,6 @@ impl Tree {
             }
         }
         if header.mode == 0 || !released.is_empty() {
-            self.paths.lock().unwrap().retain(|_, (path, _)| path.strong_count() > 0);
             self.patterns.lock().unwrap().clear();
         } else if !applied.new_nodes.is_empty() {
             // A pattern's source can change
@@ -1104,7 +1101,7 @@ impl Tree {
             return;
         };
         let (parts, at): (&[u32], Matrix) = match (node.op, &node.child, node.transform) {
-            (Op::Group, ..) => (node.children.as_slice(), at),
+            (Op::Group, ..) => (&node.children, at),
             (Op::OcclusionScope | Op::Metadata | Op::CompositeTileGrid, Some(child), _) => (std::slice::from_ref(child), at),
             (Op::SpatialPlane, ..) => match &node.ext().spatial_plane_content_id {
                 Some(content) => (std::slice::from_ref(content), at),
@@ -1228,7 +1225,7 @@ impl Tree {
             let Some(node) = self.node(id) else { continue };
             *counts.entry(format!("{:?}", node.op)).or_default() += 1;
             for geometry in node.geometry.iter().chain(&node.fill_geometries).chain(&node.stroke_geometries) {
-                points += geometry.path.as_ref().map_or(0, |path| path.points.len());
+                points += geometry.path.as_ref().map_or(0, |path| path.outline.count_points());
             }
             stack.extend(node.children.iter().copied().chain(node.child).chain(node.alpha_node).chain(node.color_node));
         }
@@ -1299,7 +1296,7 @@ impl Tree {
         let below: Vec<Info> = refs.iter().map(|&child| self.info_at(child, depth + 1)).collect();
         info.count = below.iter().fold(1, |count, info| count.saturating_add(info.count));
         info.cut = below.iter().any(|info| info.cut.is_some()).then_some(depth);
-        let own = node.geometry.iter().chain(&node.fill_geometries).chain(&node.stroke_geometries).filter_map(|g| g.path.as_ref()).map(|path| path.points.len() as u32).sum::<u32>();
+        let own = node.geometry.iter().chain(&node.fill_geometries).chain(&node.stroke_geometries).filter_map(|g| g.path.as_ref()).map(|path| path.outline.count_points() as u32).sum::<u32>();
         info.points = below.iter().fold(own, |points, info| points.saturating_add(info.points));
         info.custom = below.iter().any(|info| info.custom);
         info.on_page = below.iter().any(|info| info.on_page);
@@ -1486,24 +1483,13 @@ impl Tree {
         info
     }
 
-    /// Skia's copy of `path`, made once
-    /// Dev tools: the paths Skia has copies of, what those copies take,
-    /// and what the tree's own take
-    pub fn path_bytes(&self) -> (usize, usize, usize) {
-        let paths = self.paths.lock().unwrap();
-        let skia = paths.values().map(|(_, path)| path.approximate_bytes_used()).sum();
-        let own = paths.values().filter_map(|(path, _)| path.upgrade()).map(|path| path.points.capacity() * std::mem::size_of::<rt::Vector>() + path.verbs.capacity() * std::mem::size_of::<rt::Verb>()).sum();
-        (paths.len(), skia, own)
+    /// Dev tools: the paths there are, and what they take
+    pub fn path_bytes(&self) -> (usize, usize) {
+        (self.forest.paths.len(), self.forest.paths.values().map(|path| path.outline.approximate_bytes_used()).sum())
     }
 
-    pub fn skia_path(&self, path: &Arc<rt::Path>) -> Path {
-        let key = Arc::as_ptr(path) as usize;
-        if let Some((_, skia)) = self.paths.lock().unwrap().get(&key) {
-            return skia.clone();
-        }
-        let skia = path.to_skia();
-        self.paths.lock().unwrap().insert(key, (Arc::downgrade(path), skia.clone()));
-        skia
+    pub fn skia_path(&self, path: &rt::Path) -> Path {
+        (*path.outline).clone()
     }
 
     /// The units to draw tiles from, bottom first

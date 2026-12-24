@@ -124,7 +124,7 @@ pub fn resolve_solid_paths_only(encoding: &Encoding, packed: &mut Vec<u8>) -> La
         buffer_size,
         path_tag_padded,
     } = SceneBufferSizes::new(encoding, &StreamOffsets::default());
-    data.reserve(buffer_size);
+    make_room(data, buffer_size);
     // Path tag stream
     layout.path_tag_base = size_to_words(data.len());
     data.extend_from_slice(bytemuck::cast_slice(&encoding.path_tags));
@@ -155,6 +155,14 @@ pub fn resolve_solid_paths_only(encoding: &Encoding, packed: &mut Vec<u8>) -> La
     layout.n_draw_objects = layout.n_paths;
     assert_eq!(buffer_size, data.len());
     layout
+}
+
+/// Ligma: room for a scene packed, and a little more for the next, where
+/// `reserve` makes up to twice as much for one a little bigger than the last
+fn make_room(data: &mut Vec<u8>, size: usize) {
+    if data.capacity() < size {
+        data.reserve_exact(size + size / 8);
+    }
 }
 
 /// Resolver for late bound resources.
@@ -213,7 +221,7 @@ impl Resolver {
             buffer_size,
             path_tag_padded,
         } = SceneBufferSizes::new(encoding, &patch_sizes);
-        data.reserve(buffer_size);
+        make_room(data, buffer_size);
         // Path tag stream
         layout.path_tag_base = size_to_words(data.len());
         {

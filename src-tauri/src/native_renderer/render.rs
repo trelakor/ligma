@@ -2575,9 +2575,9 @@ impl Painter {
     /// Dev tools: the copies of the scene's paths, for the trace
     fn path_holds(&self) -> String {
         let mb = |bytes: usize| bytes as f64 / (1024.0 * 1024.0);
-        let (skia, skia_bytes, own) = self.tree.as_ref().map_or((0, 0, 0), |tree| tree.path_bytes());
+        let (paths, bytes) = self.tree.as_ref().map_or((0, 0), |tree| tree.path_bytes());
         let ((vello, vello_bytes), (simple, simple_bytes)) = self.vello_paths.bytes();
-        format!(" | paths tree {:.0}MB skia={skia} {:.0}MB vello={vello} {:.0}MB simplified={simple} {:.0}MB | trees parked={} | present skia cache={:.0}MB", mb(own), mb(skia_bytes), mb(vello_bytes), mb(simple_bytes), self.parked.len(), mb(super::present::CACHED.load(std::sync::atomic::Ordering::Relaxed)))
+        format!(" | paths tree={paths} {:.0}MB vello={vello} {:.0}MB simplified={simple} {:.0}MB | trees parked={} | present skia cache={:.0}MB", mb(bytes), mb(vello_bytes), mb(simple_bytes), self.parked.len(), mb(super::present::CACHED.load(std::sync::atomic::Ordering::Relaxed)))
     }
 
     /// Dev tools: what images take, by kind and by size, and the biggest,
@@ -4536,6 +4536,10 @@ impl Painter {
                         open.push((fill, m, alone));
                     }
                 };
+                encoder.scene.encoding_mut().reserve(shown.iter().filter_map(|(_, key)| match &*fragments.get(key.as_ref()?)?.made {
+                    Ok(fragment) => Some(fragment.scene.encoding()),
+                    Err(_) => None,
+                }));
                 for &(index, key) in &shown {
                     if encoder.failed.is_some() {
                         break;

@@ -1,5 +1,8 @@
 //! What's let go of once it's of no more use, as Ligma's left open all day
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -12,8 +15,10 @@ use super::super::super::committed;
 use super::super::super::effects::HOSTS;
 use super::super::super::overlay::{self, Decoder, Drawn};
 use super::super::super::present::CACHED;
+use super::super::super::rt::Schema;
 use super::super::super::stats;
-use super::super::super::tree::Frame;
+use super::super::super::tree::{Frame, Tree};
+use super::super::super::vello::{Encoder, Paths};
 use super::super::{IMAGES_BUDGET, IMAGES_BUDGET_IN_TEST, PLACEHOLDERS, PLACEHOLDERS_IN_TEST};
 use super::{check, data, fail, near, open, Allow, Fixture, Look};
 
@@ -462,6 +467,72 @@ fn moving_on_and_on() {
         // The first are still settling
         assert!(used[4] <= used[1] + 16, "{test}: more and more memory at rest after moving, in MB: {used:?}");
     });
+}
+
+/// Counts what each thread holds, but for Skia, which allocates its own
+struct Counted;
+
+#[global_allocator]
+static COUNTED: Counted = Counted;
+
+thread_local! {
+    static HEAP: Cell<isize> = const { Cell::new(0) };
+}
+
+impl Counted {
+    fn count(bytes: isize) {
+        let _ = HEAP.try_with(|held| held.set(held.get() + bytes));
+    }
+}
+
+unsafe impl GlobalAlloc for Counted {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        Self::count(layout.size() as isize);
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        Self::count(layout.size() as isize);
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+        Self::count(-(layout.size() as isize));
+        unsafe { System.dealloc(at, layout) }
+    }
+
+    unsafe fn realloc(&self, at: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        Self::count(size as isize - layout.size() as isize);
+        unsafe { System.realloc(at, layout, size) }
+    }
+}
+
+/// A scene's paths are held by Skia alone, not again by the tree or by what
+/// draws them, against what Figma sent of it
+#[test]
+fn paths_held_once() {
+    let test = "memory::paths_held_once";
+    // All but paths takes more of the second
+    for (name, most) in [("text", 1.0), ("interface", 1.7)] {
+        let fixture = Fixture::open(&data().join(format!("scenes/{name}.zip")));
+        let most = (fixture.frames[0].len() as f64 * most) as isize;
+        let frame = Frame::parse(fixture.frames[0].clone()).unwrap();
+        let (images, paths) = (HashMap::new(), Paths::default());
+        let before = HEAP.get();
+        let mut tree = Tree::new(Schema::current());
+        tree.apply(&frame).unwrap();
+        let scene = HEAP.get() - before;
+        let units = tree.units();
+        let before = HEAP.get();
+        let mut encoder = Encoder::worker(&tree, &images, &paths, true, 4000, 4000);
+        encoder.px = Some(1.0);
+        let drawn: Vec<_> = units.iter().map(|unit| encoder.fragment(&unit.place, (unit.bounds.left, unit.bounds.top), 0)).collect();
+        drop(encoder);
+        let drawing = HEAP.get() - before;
+        println!("{test}: {name}: {scene} bytes held of the scene, {drawing} of drawing {} units, of {most}", drawn.len());
+        assert!(scene > 0 && scene < most, "{name}: the scene holds {scene} bytes, over {most}");
+        assert!(drawing > 0 && drawing < most, "{name}: drawing holds {drawing} bytes, over {most}");
+    }
 }
 
 /// Clearing many textures at once, as opening a file does, leaves none of

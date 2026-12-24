@@ -29,6 +29,8 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, LazyLock};
 
+use skia_safe::{PathVerb, Point};
+
 type R<T> = Result<T, String>;
 
 // ---------------------------------------------------------------- schema
@@ -437,7 +439,28 @@ pub enum Value {
 }
 
 /// Fields a type here doesn't know, by name
-pub type Extra = Vec<(Arc<str>, Value)>;
+#[derive(Clone, Default, PartialEq)]
+pub struct Extra(Option<Box<Vec<(Arc<str>, Value)>>>);
+
+impl Extra {
+    fn push(&mut self, field: (Arc<str>, Value)) {
+        self.0.get_or_insert_default().push(field);
+    }
+}
+
+impl std::ops::Deref for Extra {
+    type Target = [(Arc<str>, Value)];
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_deref().map_or(&[], |fields| fields)
+    }
+}
+
+impl std::fmt::Debug for Extra {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        (**self).fmt(f)
+    }
+}
 
 // ---------------------------------------------------------------- binding fields by name
 
@@ -1170,23 +1193,29 @@ pub struct Paint {
     pub extra: Extra,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Verb {
-    Close,
-    Move,
-    Line,
-    Quad,
-    Cubic,
+/// Skia's path of an outline, the one copy of it there is, which Vello and
+/// the tree read too
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Outline(skia_safe::Path);
+
+// SAFETY: a path's only read once it's made, its bounds are worked out by
+// then (see `Outline::new`), and what else Skia works out of it as it's
+// asked for it keeps atomically
+unsafe impl Sync for Outline {}
+
+impl Outline {
+    pub fn new(path: skia_safe::Path) -> Self {
+        path.bounds();
+        Outline(path)
+    }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum PathCmd {
-    Move(Vector),
-    Line(Vector),
-    Quad(Vector, Vector),
-    Cubic(Vector, Vector, Vector),
-    Close,
+impl std::ops::Deref for Outline {
+    type Target = skia_safe::Path;
+
+    fn deref(&self) -> &skia_safe::Path {
+        &self.0
+    }
 }
 
 /// The analytic shape Figma sends with some paths for fast paths
@@ -1237,13 +1266,13 @@ impl PathMetadata {
 }
 
 /// An outline in its node's local space, the shape within
-/// `[0, paint_size]`. `verbs` and `points` hold the commands compactly,
-/// `commands()` reads them back
+/// `[0, paint_size]`
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Path {
     pub fill_rule: Option<WindingRule>,
-    pub verbs: Vec<Verb>,
-    pub points: Vec<Vector>,
+    /// The commands, or of a path that came with only its analytic shape,
+    /// that
+    pub outline: Outline,
     pub metadata: Option<PathMetadata>,
     /// Key of the worker's path cache. Later frames send only the hash
     pub content_hash: Option<u64>,
@@ -1251,134 +1280,118 @@ pub struct Path {
 }
 
 impl Path {
-    pub fn commands(&self) -> Commands<'_> {
-        Commands { verbs: self.verbs.iter(), points: &self.points }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.verbs.is_empty() && self.metadata.as_ref().is_none_or(|m| matches!(m.shape(), Shape::Bezier))
-    }
-
-    pub fn fill_type(&self) -> skia_safe::PathFillType {
+    fn fill_type(&self) -> skia_safe::PathFillType {
         match self.fill_rule {
             Some(WindingRule::Odd) => skia_safe::PathFillType::EvenOdd,
             _ => skia_safe::PathFillType::Winding,
         }
     }
 
-    /// The commands as a Skia path. A path that came with only its
-    /// analytic shape is built from that
-    pub fn to_skia(&self) -> skia_safe::Path {
+    /// Makes `outline` of the analytic shape
+    fn shape_outline(&mut self) {
         let mut b = skia_safe::PathBuilder::new_with_fill_type(self.fill_type());
-        if self.verbs.is_empty() {
-            if let Some(m) = &self.metadata {
-                match m.shape() {
-                    Shape::Rect(r) => {
-                        b.add_rect(r.to_skia(), None, None);
-                    }
-                    Shape::RoundedRect { bounds, radii, .. } => {
-                        let radii = radii.map(|r| skia_safe::Vector::new(r, r));
-                        b.add_rrect(skia_safe::RRect::new_rect_radii(bounds.to_skia(), &radii), None, None);
-                    }
-                    Shape::Ellipse { bounds, .. } => {
-                        b.add_oval(bounds.to_skia(), None, None);
-                    }
-                    _ => {}
-                }
+        match self.metadata.as_ref().map(PathMetadata::shape) {
+            Some(Shape::Rect(r)) => {
+                b.add_rect(r.to_skia(), None, None);
             }
-            return b.detach();
+            Some(Shape::RoundedRect { bounds, radii, .. }) => {
+                let radii = radii.map(|r| skia_safe::Vector::new(r, r));
+                b.add_rrect(skia_safe::RRect::new_rect_radii(bounds.to_skia(), &radii), None, None);
+            }
+            Some(Shape::Ellipse { bounds, .. }) => {
+                b.add_oval(bounds.to_skia(), None, None);
+            }
+            _ => {}
         }
-        b.inc_reserve(self.points.len(), self.verbs.len(), 0);
-        let pt = |p: Vector| skia_safe::Point::new(p[0], p[1]);
-        for cmd in self.commands() {
-            match cmd {
-                PathCmd::Move(p) => b.move_to(pt(p)),
-                PathCmd::Line(p) => b.line_to(pt(p)),
-                PathCmd::Quad(c, p) => b.quad_to(pt(c), pt(p)),
-                PathCmd::Cubic(c1, c2, p) => b.cubic_to(pt(c1), pt(c2), pt(p)),
-                PathCmd::Close => b.close(),
+        self.outline = Outline::new(b.detach());
+    }
+}
+
+/// A path's commands while it's read, kept for the next
+#[derive(Default)]
+struct Commands {
+    verbs: Vec<PathVerb>,
+    points: Vec<Point>,
+}
+
+impl Commands {
+    /// Reads Figma's path blob: an opcode byte, then little-endian f32
+    /// coordinates. 0 close, 1 move, 2 line, 3 quad, 4 cubic
+    fn read(&mut self, b: &[u8]) -> R<()> {
+        self.verbs.clear();
+        self.points.clear();
+        let f = |at: usize| f32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+        let mut q = 0;
+        while q < b.len() {
+            let (verb, n) = match b[q] {
+                0 => (PathVerb::Close, 0),
+                1 => (PathVerb::Move, 1),
+                2 => (PathVerb::Line, 1),
+                3 => (PathVerb::Quad, 2),
+                4 => (PathVerb::Cubic, 3),
+                op => return Err(format!("unknown path opcode {op} at offset {q} of a path")),
             };
+            q += 1;
+            if q + n * 8 > b.len() {
+                return Err("a path's commands end in the middle of a command".into());
+            }
+            for _ in 0..n {
+                self.points.push(Point::new(f(q), f(q + 4)));
+                q += 8;
+            }
+            self.verbs.push(verb);
+        }
+        Ok(())
+    }
+
+    fn path(&self, fill: skia_safe::PathFillType) -> skia_safe::Path {
+        // Each contour starts with one move, as Skia takes them as they are
+        let mut last = PathVerb::Close;
+        let whole = self.verbs.iter().all(|&verb| {
+            let follows = (verb == PathVerb::Move) == (last == PathVerb::Close);
+            last = verb;
+            follows
+        });
+        if whole && last != PathVerb::Move {
+            let path = skia_safe::Path::raw(&self.points, &self.verbs, &[], fill, None);
+            if path.count_verbs() == self.verbs.len() {
+                return path;
+            }
+        }
+        self.built(fill)
+    }
+
+    fn built(&self, fill: skia_safe::PathFillType) -> skia_safe::Path {
+        let mut b = skia_safe::PathBuilder::new_with_fill_type(fill);
+        b.inc_reserve(self.points.len(), self.verbs.len(), 0);
+        let mut points = &self.points[..];
+        for verb in &self.verbs {
+            let used = match verb {
+                PathVerb::Close => {
+                    b.close();
+                    0
+                }
+                PathVerb::Move => {
+                    b.move_to(points[0]);
+                    1
+                }
+                PathVerb::Quad => {
+                    b.quad_to(points[0], points[1]);
+                    2
+                }
+                PathVerb::Cubic => {
+                    b.cubic_to(points[0], points[1], points[2]);
+                    3
+                }
+                _ => {
+                    b.line_to(points[0]);
+                    1
+                }
+            };
+            points = &points[used..];
         }
         b.detach()
     }
-}
-
-pub struct Commands<'a> {
-    verbs: std::slice::Iter<'a, Verb>,
-    points: &'a [Vector],
-}
-
-impl Iterator for Commands<'_> {
-    type Item = PathCmd;
-
-    fn next(&mut self) -> Option<PathCmd> {
-        let verb = *self.verbs.next()?;
-        let p = self.points;
-        Some(match verb {
-            Verb::Close => PathCmd::Close,
-            Verb::Move => {
-                self.points = &p[1..];
-                PathCmd::Move(p[0])
-            }
-            Verb::Line => {
-                self.points = &p[1..];
-                PathCmd::Line(p[0])
-            }
-            Verb::Quad => {
-                self.points = &p[2..];
-                PathCmd::Quad(p[0], p[1])
-            }
-            Verb::Cubic => {
-                self.points = &p[3..];
-                PathCmd::Cubic(p[0], p[1], p[2])
-            }
-        })
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.verbs.size_hint()
-    }
-}
-
-/// Figma's path blob: an opcode byte, then little-endian f32 coordinates.
-/// 0 close, 1 move, 2 line, 3 quad, 4 cubic
-fn parse_commands(b: &[u8], verbs: &mut Vec<Verb>, points: &mut Vec<Vector>) -> R<()> {
-    let (mut verb_count, mut point_count, mut q) = (0, 0, 0);
-    while q < b.len() {
-        let n = match b[q] {
-            0 => 0,
-            1 | 2 => 1,
-            3 => 2,
-            4 => 3,
-            op => return Err(format!("unknown path opcode {op} at offset {q} of a path")),
-        };
-        q += 1 + n * 8;
-        verb_count += 1;
-        point_count += n;
-    }
-    if q != b.len() {
-        return Err("a path's commands end in the middle of a command".into());
-    }
-    verbs.reserve_exact(verb_count);
-    points.reserve_exact(point_count);
-    let f = |at: usize| f32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
-    let mut q = 0;
-    while q < b.len() {
-        let (verb, n) = match b[q] {
-            0 => (Verb::Close, 0),
-            1 => (Verb::Move, 1),
-            2 => (Verb::Line, 1),
-            3 => (Verb::Quad, 2),
-            _ => (Verb::Cubic, 3),
-        };
-        q += 1;
-        for _ in 0..n {
-            points.push([f(q), f(q + 4)]);
-            q += 8;
-        }
-        verbs.push(verb);
-    }
-    Ok(())
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1419,9 +1432,9 @@ pub struct GlyphBatch {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Geometry {
     pub path: Option<Arc<Path>>,
-    pub paints: Vec<Arc<Paint>>,
+    pub paints: Box<[Arc<Paint>]>,
     pub glyph_batch: Option<Box<GlyphBatch>>,
-    pub glyph_metadata: Vec<GlyphMetadata>,
+    pub glyph_metadata: Box<[GlyphMetadata]>,
     pub extra: Extra,
 }
 
@@ -1464,7 +1477,7 @@ pub struct Node {
     pub id: u32,
     pub op: Op,
     /// GROUP: drawn in order, first at the bottom
-    pub children: Vec<u32>,
+    pub children: Box<[u32]>,
     /// The single child of STATIC_TRANSFORM_BINDING, BLEND, BLUR, METADATA
     /// and the effect ops
     pub child: Option<u32>,
@@ -1476,10 +1489,10 @@ pub struct Node {
     /// FILL: the path and its paints
     pub geometry: Option<Geometry>,
     /// FILL_STROKE and SCATTER_BRUSH_FILL
-    pub fill_geometries: Vec<Geometry>,
+    pub fill_geometries: Box<[Geometry]>,
     /// FILL_STROKE: widened outlines, kept inside or outside the fill path
     /// per `stroke_mode`
-    pub stroke_geometries: Vec<Geometry>,
+    pub stroke_geometries: Box<[Geometry]>,
     pub stroke_mode: Option<StrokeMask>,
     pub bg_blur_expansion_for_frame_fill: Option<f32>,
     pub is_created_from_brush: bool,
@@ -1504,13 +1517,13 @@ impl Default for Node {
         Node {
             id: 0,
             op: Op::Unknown(0),
-            children: Vec::new(),
+            children: Default::default(),
             child: None,
             transform: None,
             paint_size: None,
             geometry: None,
-            fill_geometries: Vec::new(),
-            stroke_geometries: Vec::new(),
+            fill_geometries: Default::default(),
+            stroke_geometries: Default::default(),
             stroke_mode: None,
             bg_blur_expansion_for_frame_fill: None,
             is_created_from_brush: false,
@@ -1522,7 +1535,7 @@ impl Default for Node {
             color: None,
             radius: None,
             ext: None,
-            extra: Vec::new(),
+            extra: Extra::default(),
         }
     }
 }
@@ -1734,6 +1747,7 @@ impl Forest {
             paints: Vec::new(),
             new_nodes: Vec::new(),
             pattern_refs: Vec::new(),
+            commands: Commands::default(),
             root: None,
             stubs: 0,
             external: 0,
@@ -1779,6 +1793,7 @@ struct Frame<'a> {
     paints: Vec<Arc<Paint>>,
     new_nodes: Vec<u32>,
     pattern_refs: Vec<u32>,
+    commands: Commands,
     root: Option<u32>,
     stubs: usize,
     external: usize,
@@ -2193,7 +2208,7 @@ impl<'a> Frame<'a> {
                     let n = fr.rd.uint()? as usize;
                     let at = fr.rd.p;
                     let bytes = fr.rd.take(n)?;
-                    parse_commands(bytes, &mut p.verbs, &mut p.points).map_err(|e| format!("{e}, at byte {at}"))?;
+                    fr.commands.read(bytes).map_err(|e| format!("{e}, at byte {at}"))?;
                     has_commands = true;
                 }
                 Some(PathS::Metadata) => p.metadata = Some(fr.path_metadata(m.sub)?),
@@ -2202,6 +2217,11 @@ impl<'a> Frame<'a> {
             }
             Ok(())
         })?;
+        match has_commands && !self.commands.verbs.is_empty() {
+            true => p.outline = Outline::new(self.commands.path(p.fill_type())),
+            false if p.metadata.is_some() => p.shape_outline(),
+            false => {}
+        }
         Ok((p, has_commands))
     }
 
@@ -2409,9 +2429,9 @@ impl<'a> Frame<'a> {
                     let i = fr.u32_of(m.ty)?;
                     g.path = Some(fr.path_ref(i)?);
                 }
-                Some(GeometryS::PaintIndices) => g.paints = fr.paints_of(m.ty)?,
+                Some(GeometryS::PaintIndices) => g.paints = fr.paints_of(m.ty)?.into(),
                 Some(GeometryS::GlyphBatch) => g.glyph_batch = Some(Box::new(fr.glyph_batch(m.sub)?)),
-                Some(GeometryS::GlyphMetadata) => g.glyph_metadata = fr.array(|fr| fr.glyph_metadata(m.sub))?,
+                Some(GeometryS::GlyphMetadata) => g.glyph_metadata = fr.array(|fr| fr.glyph_metadata(m.sub))?.into(),
                 None => fr.keep(m, &mut g.extra)?,
             }
             Ok(())
@@ -2480,7 +2500,7 @@ impl<'a> Frame<'a> {
             let Some(slot) = S::of(m) else { return fr.keep(m, &mut n.extra) };
             match slot {
                 S::Op => op = Some(fr.en(m)?),
-                S::ChildIndices => n.children = fr.u32s(m.ty)?,
+                S::ChildIndices => n.children = fr.u32s(m.ty)?.into(),
                 S::ChildIndex => n.child = Some(fr.u32_of(m.ty)?),
                 S::Radius => n.radius = Some(fr.f32_of(m.ty)?),
                 S::Clamp => n.ext_mut().clamp = Some(fr.rect(m)?),
@@ -2494,8 +2514,8 @@ impl<'a> Frame<'a> {
                 S::BgBlurExpansionForFrameFill => n.bg_blur_expansion_for_frame_fill = Some(fr.f32_of(m.ty)?),
                 S::IsEllipse => n.ext_mut().is_ellipse = fr.bool_of(m.ty)?,
                 S::IsCreatedFromBrush => n.is_created_from_brush = fr.bool_of(m.ty)?,
-                S::FillGeometries => n.fill_geometries = fr.array(|fr| fr.geometry(m.sub))?,
-                S::StrokeGeometries => n.stroke_geometries = fr.array(|fr| fr.geometry(m.sub))?,
+                S::FillGeometries => n.fill_geometries = fr.array(|fr| fr.geometry(m.sub))?.into(),
+                S::StrokeGeometries => n.stroke_geometries = fr.array(|fr| fr.geometry(m.sub))?.into(),
                 S::StrokeMode => n.stroke_mode = Some(fr.en(m)?),
                 S::PaintedGlyphGeometry => n.ext_mut().painted_glyph_geometry = Some(fr.glyph_geometry(m.sub)?),
                 S::AlphaNodeIndex => n.alpha_node = Some(fr.u32_of(m.ty)?),
@@ -3056,6 +3076,34 @@ mod tests {
         assert_eq!(schema_from_wasm(b"not wasm"), None);
     }
 
+    /// Paths taken by Skia as they are come out as its builder makes them,
+    /// and those it can't take so are made by it
+    #[test]
+    fn paths_as_skia_builds_them() {
+        const CLOSE: PathVerb = PathVerb::Close;
+        const CUBIC: PathVerb = PathVerb::Cubic;
+        const LINE: PathVerb = PathVerb::Line;
+        const MOVE: PathVerb = PathVerb::Move;
+        const QUAD: PathVerb = PathVerb::Quad;
+        let fill = skia_safe::PathFillType::EvenOdd;
+        for verbs in [
+            &[][..],
+            &[MOVE, LINE, QUAD, CUBIC, CLOSE],
+            &[MOVE, CUBIC, CLOSE, MOVE, QUAD, LINE],
+            &[MOVE, CLOSE],
+            &[MOVE, LINE, MOVE, LINE, CLOSE],
+            &[MOVE, LINE, CLOSE, LINE, LINE, CLOSE],
+            &[MOVE, MOVE, LINE, CLOSE, CLOSE],
+            &[LINE, LINE, CLOSE, MOVE],
+        ] {
+            let count = verbs.iter().map(|verb| [1, 1, 2, 0, 3, 0][*verb as usize]).sum::<usize>();
+            let points = (0..count).map(|at| Point::new(at as f32 * 1.7 % 5.0, at as f32 * 0.3 + 0.1)).collect();
+            let commands = Commands { verbs: verbs.to_vec(), points };
+            let (path, built) = (commands.path(fill), commands.built(fill));
+            assert_eq!((path.verbs(), path.points(), path.bounds(), path.fill_type()), (built.verbs(), built.points(), built.bounds(), fill), "{verbs:?}");
+        }
+    }
+
     #[test]
     fn full_scene() {
         let Some(bytes) = capture(r"rt\f0_forest.bin") else { return };
@@ -3101,7 +3149,7 @@ mod tests {
         let path = n.geometry.as_ref().unwrap().path.clone().unwrap();
         let meta = path.metadata.as_ref().unwrap();
         assert_eq!(meta.shape(), Shape::Rect(Rect { x: 0.0, y: 0.0, w: 3370.0, h: 801.0 }));
-        let sk = path.to_skia();
+        let sk = &path.outline;
         assert_eq!(sk.bounds(), &skia_safe::Rect::from_xywh(0.0, 0.0, 3370.0, 801.0));
 
         // Rotated, with a linear gradient (143:9)
@@ -3185,7 +3233,7 @@ mod tests {
 
         // Every path converts
         let t = Instant::now();
-        let verbs: usize = forest.paths.values().map(|p| p.to_skia().count_verbs()).sum();
+        let verbs: usize = forest.paths.values().map(|p| p.outline.count_verbs()).sum();
         eprintln!("to_skia on {} paths, {verbs} verbs: {:?}", forest.paths.len(), t.elapsed());
     }
 
@@ -3380,7 +3428,7 @@ mod tests {
         assert_eq!(applied.new_nodes, vec![5, 6]);
         let five = forest.get(5).unwrap();
         assert_eq!(five.op, Op::Group);
-        assert_eq!(five.extra, vec![(Arc::from("futureThing"), Value::Uint(7))]);
+        assert_eq!(*five.extra, vec![(Arc::from("futureThing"), Value::Uint(7))]);
         let six = forest.get(6).unwrap();
         assert_eq!(six.op, Op::Unknown(98));
         assert_eq!(six.child, Some(5));

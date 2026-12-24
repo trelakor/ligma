@@ -535,6 +535,17 @@ impl Scene {
         #[cfg(feature = "bump_estimate")]
         self.estimator.append(&other.estimator, t.as_ref());
     }
+
+    /// Ligma: a copy that takes no more than what's in it, for one that's
+    /// kept
+    pub fn fitted(&self) -> Self {
+        Self {
+            encoding: self.encoding.clone(),
+            merge: None,
+            #[cfg(feature = "bump_estimate")]
+            estimator: self.estimator.clone(),
+        }
+    }
 }
 
 impl From<Encoding> for Scene {

@@ -1045,19 +1045,20 @@ impl Vello {
     }
 }
 
-/// Vello's copies of the tree's paths, made once, shared by the threads
-/// encoding units. Held weakly, as Skia's are (see `Tree`)
+/// The tree's paths as Vello takes them, made once, shared by the threads
+/// encoding units. The tree's are held weakly, which still keeps their
+/// addresses from being used again
 #[derive(Default)]
 pub struct Paths(std::sync::Mutex<HashMap<usize, (std::sync::Weak<rt::Path>, Arc<Outline>)>>);
 
 impl Paths {
     /// Vello's copy of `path`
-    pub fn path(&self, tree: &Tree, path: &Arc<rt::Path>) -> Arc<Outline> {
+    pub fn path(&self, path: &Arc<rt::Path>) -> Arc<Outline> {
         let key = Arc::as_ptr(path) as usize;
         if let Some((_, made)) = self.0.lock().unwrap().get(&key) {
             return made.clone();
         }
-        let made = Arc::new(Outline::of(&tree.skia_path(path)));
+        let made = Arc::new(Outline::of(path.outline.clone()));
         self.0.lock().unwrap().insert(key, (Arc::downgrade(path), made.clone()));
         made
     }
@@ -1142,70 +1143,71 @@ fn elements(path: &Path, mut f: impl FnMut(kurbo::PathEl)) {
     }
 }
 
-/// A path as Vello takes it, kept in the f32s Skia's points are, as Vello
-/// draws them in: the same parts as `bez` makes, in less than a quarter of
-/// what kurbo's take
+/// A path as Vello takes it, read straight from Skia's, the same parts as
+/// `bez` makes
 pub struct Outline {
-    steps: Box<[Step]>,
-    points: Box<[[f32; 2]]>,
-}
-
-#[derive(Clone, Copy)]
-enum Step {
-    Move,
-    Line,
-    Quad,
-    Curve,
-    Close,
+    path: rt::Outline,
+    /// Its parts, where Skia's has conics, which are quads here
+    quads: Option<(Box<[PathVerb]>, Box<[Point]>)>,
 }
 
 impl Outline {
-    pub fn of(path: &Path) -> Self {
+    pub fn of(path: rt::Outline) -> Self {
         use kurbo::PathEl;
-        let (mut steps, mut points) = (Vec::with_capacity(path.count_verbs()), Vec::with_capacity(path.count_points()));
+        if path.conic_weights().is_empty() {
+            return Self { path, quads: None };
+        }
+        let (mut verbs, mut points) = (Vec::new(), Vec::new());
         // Back from the f64s made of the f32s, as they were
-        let mut put = |at: kurbo::Point| points.push([at.x as f32, at.y as f32]);
-        elements(path, |element| {
-            steps.push(match element {
+        let mut put = |at: kurbo::Point| points.push(Point::new(at.x as f32, at.y as f32));
+        elements(&path, |element| {
+            verbs.push(match element {
                 PathEl::MoveTo(p) => {
                     put(p);
-                    Step::Move
+                    PathVerb::Move
                 }
                 PathEl::LineTo(p) => {
                     put(p);
-                    Step::Line
+                    PathVerb::Line
                 }
                 PathEl::QuadTo(c, p) => {
                     put(c);
                     put(p);
-                    Step::Quad
+                    PathVerb::Quad
                 }
                 PathEl::CurveTo(c1, c2, p) => {
                     put(c1);
                     put(c2);
                     put(p);
-                    Step::Curve
+                    PathVerb::Cubic
                 }
-                PathEl::ClosePath => Step::Close,
+                PathEl::ClosePath => PathVerb::Close,
             })
         });
-        Self { steps: steps.into_boxed_slice(), points: points.into_boxed_slice() }
+        Self { path, quads: Some((verbs.into(), points.into())) }
+    }
+
+    fn parts(&self) -> (&[PathVerb], &[Point]) {
+        match &self.quads {
+            Some((verbs, points)) => (verbs, points),
+            None => (self.path.verbs(), self.path.points()),
+        }
     }
 
     /// How many parts it has, as `bez`'s elements
     pub fn len(&self) -> usize {
-        self.steps.len()
+        self.parts().0.len()
     }
 
-    /// Dev tools: what it takes
+    /// Dev tools: what it takes besides Skia's
     pub fn bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + self.steps.len() * std::mem::size_of::<Step>() + self.points.len() * std::mem::size_of::<[f32; 2]>()
+        std::mem::size_of::<Self>() + self.quads.as_ref().map_or(0, |(verbs, points)| std::mem::size_of_val(&**verbs) + std::mem::size_of_val(&**points))
     }
 }
 
 pub struct OutlineElements<'a> {
-    steps: std::slice::Iter<'a, Step>,
-    points: &'a [[f32; 2]],
+    verbs: std::slice::Iter<'a, PathVerb>,
+    points: &'a [Point],
 }
 
 impl Iterator for OutlineElements<'_> {
@@ -1213,21 +1215,22 @@ impl Iterator for OutlineElements<'_> {
 
     fn next(&mut self) -> Option<kurbo::PathEl> {
         use kurbo::PathEl;
-        let p = |at: [f32; 2]| kurbo::Point::new(at[0] as f64, at[1] as f64);
+        let p = |at: Point| kurbo::Point::new(at.x as f64, at.y as f64);
         let points = self.points;
-        let (element, used) = match *self.steps.next()? {
-            Step::Move => (PathEl::MoveTo(p(points[0])), 1),
-            Step::Line => (PathEl::LineTo(p(points[0])), 1),
-            Step::Quad => (PathEl::QuadTo(p(points[0]), p(points[1])), 2),
-            Step::Curve => (PathEl::CurveTo(p(points[0]), p(points[1]), p(points[2])), 3),
-            Step::Close => (PathEl::ClosePath, 0),
+        let (element, used) = match *self.verbs.next()? {
+            PathVerb::Move => (PathEl::MoveTo(p(points[0])), 1),
+            PathVerb::Line => (PathEl::LineTo(p(points[0])), 1),
+            PathVerb::Quad => (PathEl::QuadTo(p(points[0]), p(points[1])), 2),
+            PathVerb::Cubic => (PathEl::CurveTo(p(points[0]), p(points[1]), p(points[2])), 3),
+            PathVerb::Close => (PathEl::ClosePath, 0),
+            PathVerb::Conic => unreachable!("made quads"),
         };
         self.points = &points[used..];
         Some(element)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.steps.size_hint()
+        self.verbs.size_hint()
     }
 }
 
@@ -1235,7 +1238,8 @@ impl kurbo::Shape for Outline {
     type PathElementsIter<'iter> = OutlineElements<'iter>;
 
     fn path_elements(&self, _tolerance: f64) -> OutlineElements<'_> {
-        OutlineElements { steps: self.steps.iter(), points: &self.points }
+        let (verbs, points) = self.parts();
+        OutlineElements { verbs: verbs.iter(), points }
     }
 
     fn area(&self) -> f64 {
@@ -1613,10 +1617,11 @@ type SimpleKey = (usize, [u32; 4], u32, bool);
 /// made fewer
 type Simple = Option<Arc<(Lines, usize)>>;
 
-/// Closed contours of lines alone, in a third or less of the memory kurbo's
-/// path of them takes, as thousands are kept
+/// Closed contours of lines alone, in a sixth or less of the memory kurbo's
+/// path of them takes, as thousands are kept. They're a few pixels big and
+/// Vello takes f32s, so nothing's lost of where they're drawn
 struct Lines {
-    points: Box<[kurbo::Point]>,
+    points: Box<[[f32; 2]]>,
     /// Where in `points` each contour ends
     ends: Box<[u32]>,
     bounds: kurbo::Rect,
@@ -1628,7 +1633,7 @@ impl Lines {
         let (mut points, mut ends) = (Vec::with_capacity(path.elements().len()), Vec::new());
         for element in path.elements() {
             match *element {
-                kurbo::PathEl::MoveTo(p) | kurbo::PathEl::LineTo(p) => points.push(p),
+                kurbo::PathEl::MoveTo(p) | kurbo::PathEl::LineTo(p) => points.push([p.x as f32, p.y as f32]),
                 kurbo::PathEl::ClosePath => ends.push(points.len() as u32),
                 kurbo::PathEl::QuadTo(..) | kurbo::PathEl::CurveTo(..) => unreachable!("lines alone"),
             }
@@ -1654,7 +1659,7 @@ impl Lines {
 }
 
 struct LineElements<'a> {
-    points: &'a [kurbo::Point],
+    points: &'a [[f32; 2]],
     ends: std::slice::Iter<'a, u32>,
     at: usize,
     /// Where the contour it's in ends, none between two
@@ -1673,7 +1678,8 @@ impl Iterator for LineElements<'_> {
             self.end = None;
             return Some(kurbo::PathEl::ClosePath);
         }
-        let p = self.points[self.at] + self.by;
+        let [x, y] = self.points[self.at];
+        let p = kurbo::Point::new(x as f64, y as f64) + self.by;
         self.at += 1;
         Some(if starts { kurbo::PathEl::MoveTo(p) } else { kurbo::PathEl::LineTo(p) })
     }
@@ -2496,6 +2502,8 @@ pub struct Encoder<'a> {
     kit: Option<&'a Kit>,
     pub vello: Option<&'a mut Vello>,
     pub scene: vello::Scene,
+    /// What the next fragment is encoded into
+    scratch: vello::Scene,
     /// Levels coarser than the view needs images are drawn at, so they fit
     /// Vello's atlas where there are too many at the size the view needs
     pub coarser: u32,
@@ -2637,6 +2645,7 @@ impl<'a> Encoder<'a> {
             images,
             kit: None,
             scene: vello::Scene::new(),
+            scratch: vello::Scene::new(),
             coarser: 0,
             vello: None,
             skia: None,
@@ -2967,7 +2976,7 @@ impl<'a> Encoder<'a> {
             let at = text * affine(&m);
             let c = at.as_coeffs();
             let (linear, moved) = (Affine::new([c[0], c[1], c[2], c[3], 0.0, 0.0]), kurbo::Vec2::new(c[4], c[5]));
-            let bez = self.paths.path(self.tree, path);
+            let bez = self.paths.path(path);
             let parts = bez.len();
             had += parts;
             let fill = fill_of(&self.tree.skia_path(path));
@@ -3014,7 +3023,7 @@ impl<'a> Encoder<'a> {
         self.shows = self.px.map_or(2.0, |px| (px / scale).clamp(1.0, 2.0));
         let mut post = Matrix::scale((scale, scale));
         post.pre_translate((-origin.0, -origin.1));
-        let scene = std::mem::replace(&mut self.scene, vello::Scene::new());
+        let scene = std::mem::replace(&mut self.scene, std::mem::take(&mut self.scratch));
         let (asked, counts, pictures) = (std::mem::take(&mut self.asked), std::mem::take(&mut self.counts), std::mem::take(&mut self.pictures));
         let effects = std::mem::take(&mut self.effects);
         self.retained = true;
@@ -3023,10 +3032,13 @@ impl<'a> Encoder<'a> {
         let cuts = self.cuts.take().unwrap_or_default();
         let soft = self.tree.info(place.id).blends;
         self.retained = false;
-        // Kept for as long as the view shows it
-        self.scene.encoding_mut().fit();
+        let mut made = std::mem::replace(&mut self.scene, scene);
+        // Most have one, in room for four
+        self.effects.shrink_to_fit();
         let fragment = Fragment {
-            scene: std::mem::replace(&mut self.scene, scene),
+            // Kept for as long as the view shows it, so a copy with no room
+            // left in it, the room it grew to for the next
+            scene: made.fitted(),
             level,
             origin,
             asked: std::mem::replace(&mut self.asked, asked),
@@ -3036,6 +3048,8 @@ impl<'a> Encoder<'a> {
             cuts,
             soft,
         };
+        made.reset();
+        self.scratch = made;
         fragment
     }
 
@@ -3152,7 +3166,7 @@ impl<'a> Encoder<'a> {
                 self.counts.native += 1;
                 let Some(geometry) = &node.geometry else { return };
                 let Some(path) = &geometry.path else { return };
-                let (skia, bez) = (self.tree.skia_path(path), self.paths.path(self.tree, path));
+                let (skia, bez) = (self.tree.skia_path(path), self.paths.path(path));
                 let was = self.source.replace((path.clone(), bez.clone()));
                 self.with(Some(&node.transform.unwrap_or(rt::IDENTITY)), |this| this.paints(node, &geometry.paints, &skia, &*bez));
                 self.source = was;
@@ -3368,7 +3382,7 @@ impl<'a> Encoder<'a> {
         let fills = |this: &mut Self| {
             for geometry in &node.fill_geometries {
                 let Some(path) = &geometry.path else { continue };
-                let (skia, bez) = (this.tree.skia_path(path), this.paths.path(this.tree, path));
+                let (skia, bez) = (this.tree.skia_path(path), this.paths.path(path));
                 let was = this.source.replace((path.clone(), bez.clone()));
                 this.paints(node, &geometry.paints, &skia, &*bez);
                 this.source = was;
@@ -3377,7 +3391,7 @@ impl<'a> Encoder<'a> {
         let strokes = |this: &mut Self| {
             for geometry in &node.stroke_geometries {
                 let Some(path) = &geometry.path else { continue };
-                let (skia, bez) = (this.tree.skia_path(path), this.paths.path(this.tree, path));
+                let (skia, bez) = (this.tree.skia_path(path), this.paths.path(path));
                 let was = this.source.replace((path.clone(), bez.clone()));
                 this.paints(node, &geometry.paints, &skia, &*bez);
                 this.source = was;
@@ -5644,13 +5658,13 @@ mod tests {
         builder.add_oval(Rect::from_xywh(-3.3, 4.4, 17.1, 9.9), None, None);
         builder.add_rrect(skia_safe::RRect::new_rect_xy(Rect::from_xywh(40.0, -2.0, 33.3, 21.7), 4.5, 3.25), None, None);
         let path = builder.detach();
-        let (outline, bez) = (Outline::of(&path), bez(&path));
+        let (outline, bez) = (Outline::of(rt::Outline::new(path.clone())), bez(&path));
         assert_eq!(outline.path_elements(0.1).collect::<Vec<_>>(), bez.elements());
         assert_eq!(outline.len(), bez.elements().len());
         assert_eq!(outline.bounding_box(), bez.bounding_box());
         assert_eq!(outline.area(), bez.area());
         assert_eq!(outline.winding((5.0, 5.0).into()), bez.winding((5.0, 5.0).into()));
-        let empty = Outline::of(&Path::new());
+        let empty = Outline::of(rt::Outline::default());
         assert_eq!(empty.path_elements(0.1).count(), 0);
         assert_eq!(empty.bounding_box(), BezPath::new().bounding_box());
     }
@@ -5659,9 +5673,9 @@ mod tests {
     fn kept_lines_are_as_they_were_made() {
         let mut path = BezPath::new();
         for contour in 0..3 {
-            path.move_to((contour as f64, 0.1));
+            path.move_to((contour as f64, 0.125));
             for step in 1..4 + contour {
-                path.line_to((step as f64 / 3.0, contour as f64 * 0.7));
+                path.line_to((step as f64 / 4.0, contour as f64 * 0.75));
             }
             path.close_path();
         }
@@ -5675,7 +5689,7 @@ mod tests {
 
     #[test]
     fn zooms_left_behind_are_let_go() {
-        let path = Arc::new(rt::Path { fill_rule: None, verbs: Vec::new(), points: Vec::new(), metadata: None, content_hash: None, extra: Default::default() });
+        let path = Arc::new(rt::Path::default());
         let mut shape = BezPath::new();
         shape.move_to((0.0, 0.0));
         for step in 0..64 {

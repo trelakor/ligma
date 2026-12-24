@@ -66,17 +66,31 @@ impl Encoding {
         Self::default()
     }
 
-    /// Ligma: gives back the room left in it, up to half of it as it grew,
-    /// for one that's kept
-    pub fn fit(&mut self) {
-        self.path_tags.shrink_to_fit();
-        self.path_data.shrink_to_fit();
-        self.draw_tags.shrink_to_fit();
-        self.draw_data.shrink_to_fit();
-        self.transforms.shrink_to_fit();
-        self.styles.shrink_to_fit();
-        self.resources.patches.shrink_to_fit();
-        self.resources.color_stops.shrink_to_fit();
+    /// Ligma: makes room for `others` to be appended, a little more than they
+    /// take, where growing an append at a time ended with up to twice as much
+    /// and copied what's there each time
+    pub fn reserve<'a>(&mut self, others: impl Iterator<Item = &'a Self>) {
+        let mut more = [0; 6];
+        for other in others {
+            let streams = [
+                other.path_tags.len(),
+                other.path_data.len(),
+                other.draw_tags.len(),
+                other.draw_data.len(),
+                other.transforms.len(),
+                other.styles.len(),
+            ];
+            for (more, len) in more.iter_mut().zip(streams) {
+                *more += len;
+            }
+        }
+        let [tags, data, draws, draw_data, transforms, styles] = more.map(|len| len + len / 8);
+        self.path_tags.reserve_exact(tags);
+        self.path_data.reserve_exact(data);
+        self.draw_tags.reserve_exact(draws);
+        self.draw_data.reserve_exact(draw_data);
+        self.transforms.reserve_exact(transforms);
+        self.styles.reserve_exact(styles);
     }
 
     /// Returns `true` if the encoding is empty.
