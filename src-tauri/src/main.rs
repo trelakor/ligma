@@ -12,6 +12,7 @@ mod copy_code;
 #[cfg(target_os = "linux")]
 mod desktop_entry;
 mod discord_ipc;
+mod dom;
 mod downloads;
 mod effects;
 mod figma_flags;

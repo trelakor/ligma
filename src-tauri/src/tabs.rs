@@ -208,12 +208,13 @@ const MAIN_MENU_JS: &str = r#"(() => {
       if (parseFloat(value)) next.style.setProperty(`${box}-${side}`, value);
     }
   };
+  const MENU = '[role="menu"]';
   const hide = (root) => {
     // An item, its label as it comes in, or a menu
     const items = [root.closest(ITEM), ...root.querySelectorAll(ITEM)];
     for (const item of items) {
       if (!item || item.hasAttribute("data-ligma-hidden")) continue;
-      if (!item.closest('[role="menu"]') || !HIDE.has(item.textContent.trim())) continue;
+      if (!item.closest(MENU) || !HIDE.has(item.textContent.trim())) continue;
       // Before it's hidden, while its spacing still shows
       const computed = getComputedStyle(item);
       if (!visible(item, "previousElementSibling")) handOver(item, computed, "nextElementSibling", "top");
@@ -222,6 +223,7 @@ const MAIN_MENU_JS: &str = r#"(() => {
     }
   };
   new MutationObserver((records) => {
+    if (!window.__ligmaDom.find(MENU)) return;
     for (const record of records) {
       for (const node of record.addedNodes) if (node.nodeType === Node.ELEMENT_NODE) hide(node);
     }
@@ -969,6 +971,7 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
             }
         })
         .initialization_script(BEFOREUNLOAD_JS)
+        .initialization_script(crate::dom::PAGE_JS)
         .initialization_script(crate::file_load::PAGE_JS)
         .initialization_script(crate::figma_flags::page_js())
         .initialization_script(crate::auth::PAGE_JS)

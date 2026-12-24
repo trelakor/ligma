@@ -142,6 +142,7 @@ const PAGE_JS: &str = r##"(() => {
     }
   };
   const menuObserver = new MutationObserver((records) => {
+    if (window.__ligmaDom && !window.__ligmaDom.find(MENU)) return;
     for (const record of records) {
       for (const node of record.addedNodes) if (node.nodeType === Node.ELEMENT_NODE) markMenus(node);
     }
