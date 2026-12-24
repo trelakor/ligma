@@ -1078,6 +1078,13 @@ pub(super) fn eval_value(webview: &Webview, script: &str) -> Option<Value> {
 /// handed over by the page as it's done where it can be (see `Pushed`),
 /// otherwise read from it in pieces
 fn read_key(webview: &Webview, key: &str, timeout: Duration) -> Result<Vec<u8>, String> {
+    let read = read_kept(webview, key, timeout);
+    // Read or failed, the page needn't keep it
+    let _ = webview.eval(format!("window.__ligmaNative.drop({})", serde_json::to_string(key).unwrap()));
+    read
+}
+
+fn read_kept(webview: &Webview, key: &str, timeout: Duration) -> Result<Vec<u8>, String> {
     let key_json = serde_json::to_string(key).unwrap();
     let start = Instant::now();
     let mut pushing = pushed().tabs.lock().unwrap().contains(webview.label());
@@ -1086,7 +1093,6 @@ fn read_key(webview: &Webview, key: &str, timeout: Duration) -> Result<Vec<u8>, 
             // Asked about now and then all the same, in case it can't be
             // handed over
             if let Some(body) = pushed().wait(key, Instant::now() + Duration::from_millis(250)) {
-                let _ = webview.eval(format!("window.__ligmaNative.drop({key_json})"));
                 return Ok(body);
             }
         }
@@ -1095,7 +1101,6 @@ fn read_key(webview: &Webview, key: &str, timeout: Duration) -> Result<Vec<u8>, 
         match status["state"].as_str() {
             Some("done") if status["pushed"].as_bool() == Some(true) => {
                 let body = pushed().wait(key, Instant::now() + Duration::from_secs(2)).ok_or("lost on its way")?;
-                let _ = webview.eval(format!("window.__ligmaNative.drop({key_json})"));
                 return Ok(body);
             }
             Some("done") if status["pushing"].as_bool() == Some(true) => {}
@@ -1119,7 +1124,6 @@ fn read_key(webview: &Webview, key: &str, timeout: Duration) -> Result<Vec<u8>, 
         out.push_str(&piece);
         at = end;
     }
-    let _ = webview.eval(format!("window.__ligmaNative.drop({key_json})"));
     if binary {
         return base64::engine::general_purpose::STANDARD.decode(out).map_err(|error| error.to_string());
     }
