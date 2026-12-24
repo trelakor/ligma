@@ -204,16 +204,31 @@ impl Adapters {
     }
 }
 
-/// Starts Vello on its own thread, as making its shaders takes a moment
-pub fn start(device: &ID3D12Device, adapter: Result<wgpu::Adapter, String>) -> std::sync::mpsc::Receiver<Result<Vello, String>> {
+/// Vello's device, and the queue it draws on
+pub type Opened = (wgpu::Device, wgpu::Queue);
+
+/// Opens Vello's device ahead of `start`, unless the shaders of one before
+/// are still being made, which can take seconds
+pub fn open_ahead(adapter: &wgpu::Adapter) -> Option<Opened> {
+    let _starting = STARTING.try_lock().ok()?;
+    open_device(adapter).ok()
+}
+
+/// The queue it draws on, for Skia to draw on too
+pub fn queue_of(opened: &Opened) -> Option<ID3D12CommandQueue> {
+    Some(unsafe { opened.1.as_hal::<Dx12>() }?.as_raw().clone())
+}
+
+/// Starts Vello on its own thread, as making its shaders takes a moment, on
+/// its device `opened` ahead if it was
+pub fn start(device: &ID3D12Device, adapter: Result<wgpu::Adapter, String>, opened: Option<Opened>) -> std::sync::mpsc::Receiver<Result<Vello, String>> {
     let (send, receive) = std::sync::mpsc::channel();
     let device = SendDevice(device.clone());
     let _ = std::thread::Builder::new().name("native-vello-start".into()).stack_size(64 << 20).spawn(move || {
         let device = device;
         let _starting = STARTING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let started = std::time::Instant::now();
-        super::dxc_cache::install();
-        let made = adapter.and_then(|adapter| Vello::new(&device.0, &adapter));
+        let made = opened.map_or_else(|| open_device(&adapter?), Ok).and_then(|opened| Vello::new(&device.0, opened));
         match &made {
             Ok(_) => {
                 log::info!("native renderer: Vello started in {:.0}ms", started.elapsed().as_secs_f64() * 1000.0);
@@ -252,25 +267,29 @@ fn instance_flags() -> wgpu::InstanceFlags {
     }
 }
 
+fn open_device(adapter: &wgpu::Adapter) -> Result<Opened, String> {
+    super::dxc_cache::install();
+    pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("ligma vello"),
+        // Dev tools: timing what's drawn on the GPU
+        required_features: adapter.features()
+            & (wgpu::Features::CLEAR_TEXTURE
+                | if std::env::var_os("LIGMA_NATIVE_VELLO_TIMES").is_some() { wgpu::Features::TIMESTAMP_QUERY } else { wgpu::Features::empty() }),
+        // Its table of what shaders bind, kept in GPU memory, is as big
+        // as this says, 32 MB at the most there could be, where a render
+        // takes a few hundred
+        required_limits: wgpu::Limits { max_non_sampler_bindings: BINDINGS, ..adapter.limits() },
+        // Small blocks of GPU memory, rather than ones far bigger than
+        // what's in them, and memory of its own for anything bigger,
+        // given back the moment it's let go
+        memory_hints: wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: (4 << 20)..(4 << 20) },
+        ..Default::default()
+    }))
+    .map_err(|error| format!("device: {error}"))
+}
+
 impl Vello {
-    fn new(skia: &ID3D12Device, adapter: &wgpu::Adapter) -> Result<Self, String> {
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("ligma vello"),
-            // Dev tools: timing what's drawn on the GPU
-            required_features: adapter.features()
-                & (wgpu::Features::CLEAR_TEXTURE
-                    | if std::env::var_os("LIGMA_NATIVE_VELLO_TIMES").is_some() { wgpu::Features::TIMESTAMP_QUERY } else { wgpu::Features::empty() }),
-            // Its table of what shaders bind, kept in GPU memory, is as big
-            // as this says, 32 MB at the most there could be, where a render
-            // takes a few hundred
-            required_limits: wgpu::Limits { max_non_sampler_bindings: BINDINGS, ..adapter.limits() },
-            // Small blocks of GPU memory, rather than ones far bigger than
-            // what's in them, and memory of its own for anything bigger,
-            // given back the moment it's let go
-            memory_hints: wgpu::MemoryHints::Manual { suballocated_device_memory_block_size: (4 << 20)..(4 << 20) },
-            ..Default::default()
-        }))
-        .map_err(|error| format!("device: {error}"))?;
+    fn new(skia: &ID3D12Device, (device, queue): Opened) -> Result<Self, String> {
         // A buffer past what the device takes is an error that stops every
         // render after, and the pool makes buffers up to a quarter bigger
         // than asked. A render needing more than this is drawn in tiles

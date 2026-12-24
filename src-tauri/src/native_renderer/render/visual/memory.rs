@@ -15,12 +15,12 @@ use super::super::super::committed;
 use super::super::super::effect_host::{Host, MOST};
 use super::super::super::effects::HOSTS;
 use super::super::super::overlay::{self, Decoder, Drawn};
-use super::super::super::present::CACHED;
+use super::super::super::present::{Device, CACHED};
 use super::super::super::rt::Schema;
 use super::super::super::stats;
 use super::super::super::tree::{Frame, Tree};
-use super::super::super::vello::{Encoder, Paths};
-use super::super::{HOLDS, IMAGES_BUDGET, IMAGES_BUDGET_IN_TEST, PLACEHOLDERS, PLACEHOLDERS_IN_TEST, UNUSED_MOST};
+use super::super::super::vello::{queue_of, Encoder, Paths};
+use super::super::{Gpu, HOLDS, IMAGES_BUDGET, IMAGES_BUDGET_IN_TEST, PLACEHOLDERS, PLACEHOLDERS_IN_TEST, UNUSED_MOST};
 use super::{check, data, fail, near, open, Allow, Fixture, Look};
 
 /// Bytes it may keep once nothing's drawn, as its atlases and what it
@@ -656,6 +656,16 @@ fn views_too_big_drawn_once() {
         assert!(views > 40 && again <= 3, "{test}: {again} of {views} views drawn again");
     });
     BLUR_ROOM_IN_TEST.store(room, Ordering::Relaxed);
+}
+
+/// Skia and Vello draw on one queue, as each takes 15 MB of the process's
+/// memory and as much again of the GPU's
+#[test]
+fn one_queue() {
+    let device = Device::open().unwrap();
+    let gpu = Gpu::new(&device, 64, 64).unwrap();
+    let vello = gpu.vello.as_ref().and_then(queue_of);
+    assert!(vello.is_some_and(|queue| queue == gpu.queue), "memory::one_queue: Skia has a queue of its own");
 }
 
 /// Memory this process has that the GPU uses, its own and the processor's,

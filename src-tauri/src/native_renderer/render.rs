@@ -1515,6 +1515,8 @@ pub struct Gpu {
     pub adapter: String,
     memory: Option<IDXGIAdapter3>,
     adapters: super::vello::Adapters,
+    /// Vello's device, till Vello's started on it
+    vello: Option<super::vello::Opened>,
 }
 
 /// Dev tools: with LIGMA_NATIVE_D3D_DEBUG set, D3D12 checks everything
@@ -1628,7 +1630,13 @@ impl Device {
 
 impl Gpu {
     pub fn new(device: &Device, width: u32, height: u32) -> Result<Self, String> {
-        let queue: ID3D12CommandQueue = unsafe { device.device.CreateCommandQueue(&Default::default()) }.map_err(|error| format!("queue: {error}"))?;
+        // The queue Vello draws on: what either draws waits for the other's
+        // before it anyway, and one more takes 30 MB for as long as it's there
+        let vello = device.adapters.vello.as_ref().ok().and_then(super::vello::open_ahead);
+        let queue = match vello.as_ref().and_then(super::vello::queue_of) {
+            Some(queue) => queue,
+            None => unsafe { device.device.CreateCommandQueue(&Default::default()) }.map_err(|error| format!("queue: {error}"))?,
+        };
         let fence: ID3D12Fence = unsafe { device.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(|error| format!("fence: {error}"))?;
         let memory = device.adapter.cast::<IDXGIAdapter3>().ok();
         let backend = BackendContext { adapter: device.adapter.clone(), device: device.device.clone(), queue: queue.clone(), memory_allocator: Some(super::committed::allocator(&device.device, &queue)), protected_context: Protected::No };
@@ -1652,6 +1660,7 @@ impl Gpu {
             adapter: format!("{} (D3D12)", device.name),
             memory,
             adapters: device.adapters.clone(),
+            vello,
         };
         log::info!("native renderer: started on {}, {:?}, {:.0} MB of GPU memory", gpu.adapter, config(), gpu.used() as f64 / 1e6);
         trace(|| format!("started on {}, {:?}, {:.0} MB of GPU memory", gpu.adapter, config(), gpu.used() as f64 / 1e6));
@@ -2177,8 +2186,9 @@ pub struct Painter {
 type Mark = ((usize, bool), [u32; 4], u64, u64);
 
 impl Painter {
-    pub fn new(gpu: Gpu, requests: Arc<Requests>, effects: Sender<Job>, kept: Kept, hub: Arc<Hub>) -> Self {
-        let vello_starting = (std::env::var_os("LIGMA_NATIVE_VELLO").as_deref() != Some(std::ffi::OsStr::new("0"))).then(|| super::vello::start(&gpu.device, gpu.adapters.vello.clone()));
+    pub fn new(mut gpu: Gpu, requests: Arc<Requests>, effects: Sender<Job>, kept: Kept, hub: Arc<Hub>) -> Self {
+        let opened = gpu.vello.take();
+        let vello_starting = (std::env::var_os("LIGMA_NATIVE_VELLO").as_deref() != Some(std::ffi::OsStr::new("0"))).then(|| super::vello::start(&gpu.device, gpu.adapters.vello.clone(), opened));
         requests.uploads.start(&gpu.device);
         kept.lock().unwrap().uploads = requests.uploads.clone();
         Self {
@@ -3234,7 +3244,7 @@ impl Painter {
                 self.vello_restarts.push(Instant::now());
                 log::warn!("native renderer: Vello stopped after an error, starting it again");
                 trace(|| "Vello stopped after an error, starting it again".into());
-                self.vello_starting = Some(super::vello::start(&self.gpu.device, self.gpu.adapters.vello.clone()));
+                self.vello_starting = Some(super::vello::start(&self.gpu.device, self.gpu.adapters.vello.clone(), None));
             } else {
                 log::warn!("native renderer: Vello stopped after an error, Skia draws the view");
                 trace(|| "Vello stopped after an error, Skia draws the view".into());
