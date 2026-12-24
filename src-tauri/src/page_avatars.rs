@@ -160,8 +160,8 @@ pub const PAGE_JS: &str = r##"(() => {
 
   let grid = null;
   const render = () => {
+    if (!window.__ligmaDom.find("[data-page-row-id]")) return;
     const rows = document.querySelectorAll("[data-page-row-id]");
-    if (!rows.length) return;
     const multiplayer = figma()?.store.getState().multiplayer;
     if (!Array.isArray(multiplayer?.allUsers)) return;
     addStyle();
@@ -229,6 +229,10 @@ pub const PAGE_JS: &str = r##"(() => {
   // The pages list comes and goes with files and the panel, so it's looked
   // for every second while the tab is shown
   setInterval(() => {
-    if (document.visibilityState === "visible" && !grid?.isConnected) render();
+    if (document.visibilityState !== "visible" || grid?.isConnected) return;
+    // Not kept from being let go of once it's gone
+    rowsObserver.disconnect();
+    grid = null;
+    render();
   }, 1000);
 })()"##;

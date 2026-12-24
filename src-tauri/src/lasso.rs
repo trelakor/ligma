@@ -81,7 +81,7 @@ const PAGE_JS: &str = r##"(() => {
   // Whether the lasso is the Creation tools group's tool: from picking it
   // until Pen or Pencil is picked, from the menu or by their shortcuts
   let picked = false;
-  const group = () => document.querySelector(CHEVRON)?.closest('[role="group"]');
+  const group = () => window.__ligmaDom.find(CHEVRON)?.closest('[role="group"]');
   // With the lasso picked, Figma's Pencil is on: the lasso is on with it
   const pencil = () => group()?.querySelector('[data-testid="Pencil-tool"]');
   const active = () => state.on && picked && pencil()?.getAttribute("aria-pressed") === "true";
@@ -145,7 +145,7 @@ const PAGE_JS: &str = r##"(() => {
   // lasso's item is Pencil's, copied, with its own icon and name and no
   // shortcut, checked while the lasso is on
   const menu = () => {
-    const chevron = document.querySelector(CHEVRON);
+    const chevron = window.__ligmaDom.find(CHEVRON);
     return chevron?.id ? document.querySelector(`[role="menu"][aria-labelledby="${CSS.escape(chevron.id)}"]`) : null;
   };
   const items = (list) => [...list.querySelectorAll('[role="menuitemradio"]')];

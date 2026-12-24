@@ -1145,7 +1145,7 @@ pub const PANEL_JS: &str = r##"(() => {
       return;
     }
     if (!style.isConnected) (document.head ?? document.documentElement).append(style);
-    const anchor = document.querySelector(`${ANCHOR}:not([data-ligma-mcp])`);
+    const anchor = window.__ligmaDom.find(`${ANCHOR}:not([data-ligma-mcp])`);
     if (anchor && !template) {
       template = anchor.cloneNode(true);
       build();
@@ -1155,32 +1155,22 @@ pub const PANEL_JS: &str = r##"(() => {
       if (anchor.nextElementSibling !== root) anchor.after(root);
       return;
     }
-    const panel = document.querySelector(PANEL);
+    const panel = window.__ligmaDom.find(PANEL);
     const head = panel && listsProperties(panel) && [...panel.children].find((child) => child !== root);
     if (!head) root.remove();
     else if (head.nextElementSibling !== root) head.after(root);
   };
 
-  let observer = null;
-  let queued = false;
+  let stop = null;
   let ticking = 0;
   const watch = () => {
-    if (status?.on && !observer) {
-      observer = new MutationObserver(() => {
-        if (queued) return;
-        queued = true;
-        requestAnimationFrame(() => {
-          queued = false;
-          place();
-        });
-      });
-      // The document itself: Figma's page replaces what's in it as it loads
-      observer.observe(document, { childList: true, subtree: true });
+    if (status?.on && !stop) {
+      stop = window.__ligmaDom.changed(place);
       // Times like "2m" move on
       ticking = setInterval(() => root?.isConnected && !document.hidden && render(), 15000);
-    } else if (!status?.on && observer) {
-      observer.disconnect();
-      observer = null;
+    } else if (!status?.on && stop) {
+      stop();
+      stop = null;
       clearInterval(ticking);
     }
     place();

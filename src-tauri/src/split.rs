@@ -151,10 +151,10 @@ pub const CARRY_JS: &str = r#"(() => {
   let out = null;
   let held = false;
   addEventListener("pointerdown", (e) => {
-    const figma = api();
     press = null;
     held = e.button === 0;
-    if (e.button !== 0 || !figma || !inside(window.__ligmaSplitHalves?.mine, e.clientX, e.clientY)) return;
+    const figma = held && inside(window.__ligmaSplitHalves?.mine, e.clientX, e.clientY) && api();
+    if (!figma) return;
     const pointer = world(figma, e.clientX, e.clientY);
     if (pointer) press = { pointer, nodes: null };
   }, true);
@@ -168,9 +168,10 @@ pub const CARRY_JS: &str = r#"(() => {
     });
   };
   addEventListener("pointermove", (e) => {
+    if (!press || !(e.buttons & 1)) return;
     const figma = api();
     const halves = window.__ligmaSplitHalves;
-    if (!press || !figma || !halves || !(e.buttons & 1)) return;
+    if (!figma || !halves) return;
     if (!press.nodes) {
       const selection = figma.currentPage.selection;
       if (!selection.length) return (press = null);
