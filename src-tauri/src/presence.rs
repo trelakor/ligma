@@ -446,14 +446,18 @@ pub fn sync(app: &AppHandle) {
         let _ = tx.send(Message::Status(status));
         return;
     }
+    // Read over the whole page, so not while the view moves
     let script = format!(
-        "[{}, {}, {}, {}]",
+        "window.__ligmaDom?.moving() ? \"moving\" : [{}, {}, {}, {}]",
         if show_tool { TOOL_JS } else { "null" },
         if invite.is_some() { PEOPLE_JS } else { "1" },
         if show_subtext { format!("{SUBTEXT_JS}({:?})", active.view) } else { "null".to_owned() },
         if invite.is_some() { format!("{SHARED_JS}({:?})", active.key) } else { "null".to_owned() },
     );
     let _ = active.webview.eval_with_callback(script, move |json| {
+        if json == r#""moving""# {
+            return;
+        }
         let (tool, people, subtext, shared) =
             serde_json::from_str::<(Option<String>, i32, Option<String>, Option<bool>)>(&json)
                 .unwrap_or((None, 1, None, None));
