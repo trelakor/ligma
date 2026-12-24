@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex};
 
 use skia_safe::gpu::d3d::MemoryAllocator;
 use windows::core::Interface;
+use windows::Win32::Graphics::Direct3D::ID3DDestructionNotifier;
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12CommandAllocator, ID3D12CommandList, ID3D12CommandQueue, ID3D12DescriptorHeap, ID3D12Device, ID3D12Fence, D3D12_DESCRIPTOR_HEAP_DESC,
     D3D12_DESCRIPTOR_HEAP_TYPE_RTV, ID3D12GraphicsCommandList, ID3D12Heap, ID3D12Resource,
@@ -36,7 +37,7 @@ use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_DESC,
     D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
     D3D12_RESOURCE_STATES, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
-    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
+    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_TRANSITION_BARRIER, D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0,
     D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -255,18 +256,7 @@ impl Clears {
         }
         let Some((allocator, _)) = self.allocators.back() else { return Ok(()) };
         self.list.Reset(allocator, None)?;
-        let barrier = D3D12_RESOURCE_BARRIER {
-            Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
-            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-            Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
-                    pResourceBefore: std::mem::ManuallyDrop::new(None),
-                    // Borrowed, not dropped
-                    pResourceAfter: std::mem::transmute_copy(resource),
-                }),
-            },
-        };
-        self.list.ResourceBarrier(&[barrier]);
+        self.list.ResourceBarrier(&[aliasing(resource)]);
         Ok(())
     }
 
@@ -312,6 +302,21 @@ pub(super) unsafe fn transition(resource: &ID3D12Resource, before: D3D12_RESOURC
                 Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                 StateBefore: before,
                 StateAfter: after,
+            }),
+        },
+    }
+}
+
+/// A barrier before `resource`, borrowed, is first used in memory others
+/// were placed in
+pub(super) unsafe fn aliasing(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                pResourceBefore: std::mem::ManuallyDrop::new(None),
+                pResourceAfter: std::mem::transmute_copy(resource),
             }),
         },
     }
@@ -405,22 +410,29 @@ impl Pool {
     /// Gives back slots, and a heap left empty unless it's the only one
     /// with room
     fn give(&mut self, index: usize, first: usize, count: usize) {
-        if super::gpu_census::on() {
-            PLACED.lock().unwrap().remove(&(self as *const Pool as usize, index, first));
-        }
-        let Some(Some(slab)) = self.slabs.get_mut(index) else {
-            return;
-        };
-        slab.used[first..first + count].fill(false);
-        slab.in_use -= count;
-        if slab.in_use == 0 {
-            slab.emptied = std::time::Instant::now();
+        if self.free(index, first, count) {
             let slots = self.slots();
             let others_have_room = self.slabs.iter().enumerate().any(|(other, slab)| other != index && slab.as_ref().is_some_and(|slab| slab.in_use < slots));
             if others_have_room {
                 self.slabs[index] = None;
             }
         }
+    }
+
+    /// Gives back slots, and whether that left their heap empty
+    fn free(&mut self, index: usize, first: usize, count: usize) -> bool {
+        if super::gpu_census::on() {
+            PLACED.lock().unwrap().remove(&(self as *const Pool as usize, index, first));
+        }
+        let Some(Some(slab)) = self.slabs.get_mut(index) else {
+            return false;
+        };
+        slab.used[first..first + count].fill(false);
+        slab.in_use -= count;
+        if slab.in_use == 0 {
+            slab.emptied = std::time::Instant::now();
+        }
+        slab.in_use == 0
     }
 
     fn slots(&self) -> usize {
@@ -491,13 +503,77 @@ pub fn made() -> (u64, f64) {
     (MADE.load(Relaxed), MAKING_NS.load(Relaxed) as f64 / 1e6)
 }
 
+/// Older Windows can't skip clearing
+fn zeroed_only(device: &ID3D12Device) -> bool {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+    unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &mut options as *mut _ as *mut c_void, std::mem::size_of_val(&options) as u32) }.is_err()
+}
+
+/// Up to 128 pixels square with their mipmaps, of which a page shows
+/// hundreds
+static SMALL_IMAGES: Kind = Kind { heap: D3D12_HEAP_TYPE_DEFAULT, flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, slab: 4 << 20, slot: 4 << 10, largest: 96 << 10 };
+
+/// Shared heaps for small images with their mipmaps, copied to the GPU in
+/// `uploads.rs`, which would take at least 64 KiB each. Nothing's cleared,
+/// as every pixel is copied over
+pub struct SmallImages {
+    device: ID3D12Device,
+    pool: Arc<Mutex<Pool>>,
+}
+
+/// Slots given back once the resource placed in them is gone
+struct Slots {
+    pool: Arc<Mutex<Pool>>,
+    slab: usize,
+    first: usize,
+    count: usize,
+}
+
+impl SmallImages {
+    pub fn new(device: &ID3D12Device) -> Self {
+        let pool = Arc::new(Mutex::new(Pool { kind: &SMALL_IMAGES, not_zeroed: !zeroed_only(device), slabs: Vec::new() }));
+        POOLS.lock().unwrap().push(Arc::downgrade(&pool));
+        Self { device: device.clone(), pool }
+    }
+
+    /// A texture as `desc` says, if it's small enough, in the common state.
+    /// Its place is given back once nothing holds it: Vello and Skia each
+    /// hold it till the GPU's done with it, and neither knows of the other
+    pub fn place(&self, desc: &D3D12_RESOURCE_DESC) -> Option<ID3D12Resource> {
+        if small_tiles(desc) > 16 {
+            return None;
+        }
+        let desc = D3D12_RESOURCE_DESC { Alignment: SMALL_IMAGES.slot, ..*desc };
+        let info = unsafe { self.device.GetResourceAllocationInfo(0, &[desc]) };
+        if info.Alignment != SMALL_IMAGES.slot || info.SizeInBytes > SMALL_IMAGES.largest || info.SizeInBytes == 0 {
+            return None;
+        }
+        let count = info.SizeInBytes.div_ceil(SMALL_IMAGES.slot) as usize;
+        let (slab, first, heap) = self.pool.lock().unwrap().take(&self.device, count)?;
+        let mut resource: Option<ID3D12Resource> = None;
+        let made = unsafe { self.device.CreatePlacedResource(&heap, first as u64 * SMALL_IMAGES.slot, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut resource) };
+        let slots = Box::into_raw(Box::new(Slots { pool: self.pool.clone(), slab, first, count }));
+        let told = made.and_then(|_| resource.as_ref().ok_or_else(windows::core::Error::empty)?.cast::<ID3DDestructionNotifier>()).and_then(|notifier| unsafe { notifier.RegisterDestructionCallback(Some(gone), slots.cast()) });
+        if let Err(error) = told {
+            log::warn!("native renderer: GPU memory: {error}");
+            drop(resource);
+            unsafe { gone(slots.cast()) };
+            return None;
+        }
+        resource
+    }
+}
+
+/// Called as the resource placed in `slots` goes. A heap left empty is freed
+/// by `tidy`, as the resource isn't done with it yet
+unsafe extern "system" fn gone(slots: *mut c_void) {
+    let slots = Box::from_raw(slots.cast::<Slots>());
+    slots.pool.lock().unwrap().free(slots.slab, slots.first, slots.count);
+}
+
 /// An allocator for a Skia context on `device` drawing with `queue`
 pub fn allocator(device: &ID3D12Device, queue: &ID3D12CommandQueue) -> MemoryAllocator {
-    // Older Windows can't skip clearing
-    let zeroed_only = {
-        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
-        unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &mut options as *mut _ as *mut c_void, std::mem::size_of_val(&options) as u32) }.is_err()
-    };
+    let zeroed_only = zeroed_only(device);
     let pools: [Arc<Mutex<Pool>>; 6] = std::array::from_fn(|kind| Arc::new(Mutex::new(Pool { kind: &KINDS_PLACED[kind], not_zeroed: !zeroed_only, slabs: Vec::new() })));
     POOLS.lock().unwrap().extend(pools.iter().map(Arc::downgrade));
     let clears = Clears::new(device, queue).map_err(|error| log::warn!("native renderer: clears: {error}")).ok().map(Mutex::new);

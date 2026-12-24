@@ -14,6 +14,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
 
+use super::committed::SmallImages;
 use super::draw::Img;
 
 /// An image's texture with its mipmaps, all there, for Skia to wrap
@@ -52,6 +53,7 @@ pub struct Uploads(OnceLock<Mutex<Copier>>);
 
 struct Copier {
     device: ID3D12Device,
+    small: SmallImages,
     queue: ID3D12CommandQueue,
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
@@ -117,7 +119,7 @@ impl Copier {
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY)?;
             let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, &allocator, None)?;
             list.Close()?;
-            Ok(Self { device: device.clone(), queue, allocator, list, fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?, sent: 0, done: CreateEventW(None, false, false, None)? })
+            Ok(Self { device: device.clone(), small: SmallImages::new(device), queue, allocator, list, fence: device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?, sent: 0, done: CreateEventW(None, false, false, None)? })
         }
     }
 
@@ -142,7 +144,9 @@ impl Copier {
             ..Default::default()
         };
         // In the common state, which a copy takes it from and leaves it in
-        let texture = self.make(D3D12_HEAP_TYPE_DEFAULT, &desc, D3D12_RESOURCE_STATE_COMMON)?;
+        let placed = self.small.place(&desc);
+        let shares = placed.is_some();
+        let texture = placed.map_or_else(|| self.make(D3D12_HEAP_TYPE_DEFAULT, &desc, D3D12_RESOURCE_STATE_COMMON), Ok)?;
         let _ = unsafe { texture.SetName(windows::core::w!("Ligma image")) };
         let mut places = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); levels.len()];
         let mut total = 0u64;
@@ -171,6 +175,9 @@ impl Copier {
             buffer.Unmap(0, None);
             self.allocator.Reset()?;
             self.list.Reset(&self.allocator, None)?;
+            if shares {
+                self.list.ResourceBarrier(&[super::committed::aliasing(&texture)]);
+            }
             for (index, place) in places.iter().enumerate() {
                 // Both borrowed, not dropped
                 let to = D3D12_TEXTURE_COPY_LOCATION {

@@ -291,7 +291,8 @@ fn images_are_copied_as_skia_does() {
     let uploads = super::super::super::uploads::Uploads::default();
     uploads.start(&gpu.device);
     let mut seed = 7u32;
-    for (width, height) in [(1, 1), (2, 1), (1, 7), (3, 3), (5, 1), (64, 64), (101, 37), (300, 2), (257, 640), (1023, 511)] {
+    // Again at the end where those before were
+    for (width, height) in [(1, 1), (2, 1), (1, 7), (3, 3), (5, 1), (64, 64), (101, 37), (300, 2), (257, 640), (1023, 511), (128, 128), (64, 64), (100, 100)] {
         let pixels: Vec<u8> = (0..width * height)
             .flat_map(|_| {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -313,6 +314,40 @@ fn images_are_copied_as_skia_does() {
             assert!(ours == skias, "{width}x{height}'s level {level} isn't as Skia makes it");
         }
     }
+}
+
+/// Images kept small, of which a page has hundreds, don't each take a page of
+/// the GPU's memory
+#[test]
+fn small_images_share_memory() {
+    let mut gpu = Gpu::new(&Device::open().unwrap(), 64, 64).unwrap();
+    let uploads = super::super::super::uploads::Uploads::default();
+    uploads.start(&gpu.device);
+    let info = skia_safe::ImageInfo::new((64, 64), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
+    let mut kept = Vec::new();
+    let mut before = 0;
+    // The first few have what's made once made
+    for count in 0..410u32 {
+        if count == 10 {
+            let _ = gpu.context.flush_submit_and_sync_cpu();
+            before = gpu.used();
+        }
+        let pixels = count.to_le_bytes().repeat(64 * 64);
+        let image = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&pixels), 64 * 4).unwrap();
+        let mut img = Img { image: image.with_default_mipmaps().unwrap_or(image), original: (64, 64), area: None, stale: false, uploaded: None };
+        uploads.upload(&mut img);
+        kept.push(img.uploaded.take().expect("copied").wrap(&mut gpu.context, &img.image).unwrap());
+    }
+    let _ = gpu.context.flush_submit_and_sync_cpu();
+    let took_up = (gpu.used() - before) >> 10;
+    assert!(took_up < 400 * 40, "400 images of 22 KiB with their mipmaps take {took_up} KiB");
+    // And it's given back
+    drop(kept);
+    let _ = gpu.context.flush_submit_and_sync_cpu();
+    gpu.context.free_gpu_resources();
+    super::super::super::committed::trim();
+    let left = gpu.used().saturating_sub(before) >> 10;
+    assert!(left < 5 << 10, "{left} KiB left once the images are gone");
 }
 
 /// None of the images a file has as it opens is copied to the GPU by the
