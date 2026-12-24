@@ -518,6 +518,36 @@ fn tiles_moved_off() {
     });
 }
 
+/// Textures kept to use again go once it's asleep, and what's drawn next is
+/// as it was
+#[test]
+fn no_spares_asleep() {
+    let test = "memory::no_spares_asleep";
+    let look = Look { size: (1600, 1000), ..super::scenes::first("dense") };
+    let look = look.zoomed(look.scale * 1.2).on_pixels();
+    let away = look.moved(300.0, 200.0);
+    open("scenes/dense", true, |open| {
+        let stage = open.start(look);
+        stage.still();
+        for step in 0..60 {
+            stage.look(look.moved(step as f64 * 20.0, 0.0));
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        stage.look(away);
+        let shown = stage.still();
+        stage.look(look);
+        stage.still();
+        // Past `IDLE`, when those only shown moments ago are let go of
+        std::thread::sleep(Duration::from_millis(3600));
+        stage.sleep();
+        let spares = super::super::SPARES_IN_TEST.load(Ordering::Relaxed);
+        println!("{test}: {spares} textures to spare asleep");
+        assert!(spares <= 1, "{test}: {spares} textures kept to use again asleep");
+        stage.look(away);
+        check(test, &stage.still(), "after sleeping", &shown, &near("dense"));
+    });
+}
+
 /// Views whose blurs or images don't fit are drawn again coarser, once: not
 /// each time, as when the tiles between, which fit, had the next as fine as
 /// ever

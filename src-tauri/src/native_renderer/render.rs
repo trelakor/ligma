@@ -823,6 +823,10 @@ const SPARE: usize = 12;
 /// Free tiles' textures kept to use again past the GPU budget
 const SPARE_PRESSED: usize = 4;
 
+/// Textures kept to use again once asleep
+#[cfg(test)]
+static SPARES_IN_TEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Tiles' textures made ahead, for when none's free to use again
 const MADE_AHEAD: usize = 2;
 
@@ -834,7 +838,8 @@ struct Maker {
 }
 
 enum Making {
-    Tiles,
+    /// Till there are this many
+    Tiles(usize),
     Free(Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource>),
 }
 
@@ -856,8 +861,8 @@ impl Maker {
                 let device = device;
                 while let Ok(making) = works.recv() {
                     match making {
-                        Making::Tiles => {
-                            while made.lock().unwrap().len() < MADE_AHEAD {
+                        Making::Tiles(count) => {
+                            while made.lock().unwrap().len() < count {
                                 let Some(tex) = Tex::new(&device.0, TILE, TILE) else { break };
                                 made.lock().unwrap().push(tex);
                             }
@@ -873,7 +878,7 @@ impl Maker {
     /// A tile's texture made ahead, if there's one, and another made
     fn take(&self) -> Option<Arc<Tex>> {
         let tex = self.ready.lock().unwrap().pop();
-        let _ = self.work.send(Making::Tiles);
+        let _ = self.work.send(Making::Tiles(MADE_AHEAD));
         tex
     }
 }
@@ -1973,6 +1978,8 @@ pub struct Painter {
     fitted_still: bool,
     came: Instant,
     freed: bool,
+    /// Asleep since the view last moved, with no tiles' textures to spare
+    asleep: bool,
     drew: bool,
     /// Figma's checkerboard, and the pixel grid it draws when zoomed in
     checker: Option<skia_safe::RuntimeEffect>,
@@ -2252,6 +2259,7 @@ impl Painter {
             fitted_still: true,
             came: Instant::now(),
             freed: true,
+            asleep: false,
             checker: skia_safe::RuntimeEffect::make_for_shader(CHECKER, None)
                 .map_err(|error| log::warn!("native renderer: checker: {error}"))
                 .ok(),
@@ -6412,6 +6420,7 @@ impl Painter {
             Msg::Sleep(reply) => {
                 self.sleep();
                 let gone = self.vello.as_ref().map_or(0, |vello| vello.pictures_gone(&self.images));
+                SPARES_IN_TEST.store(self.spare.len() + self.maker.as_ref().map_or(0, |maker| maker.ready.lock().unwrap().len()), std::sync::atomic::Ordering::Relaxed);
                 let _ = reply.send(self.images_held() + gone);
             }
             Msg::Quit => return false,
@@ -6445,6 +6454,12 @@ impl Painter {
         self.requests.set_view(Rect::from_xywh(view.x as f32, view.y as f32, view.w as f32, view.h as f32));
         self.view = Some(view);
         self.moved = now;
+        // As many as were let go of, while the first tiles are drawn
+        if std::mem::take(&mut self.asleep) {
+            if let Some(maker) = &self.maker {
+                let _ = maker.work.send(Making::Tiles(SPARE));
+            }
+        }
         self.fitted_still = false;
         self.dirty = true;
     }
@@ -7071,6 +7086,8 @@ impl Painter {
         let fragments = std::mem::take(&mut self.fragments);
         std::thread::spawn(move || drop(fragments));
         self.release();
+        self.spare.retain(|tex| Arc::strong_count(tex) > 1);
+        self.asleep = true;
     }
 
     /// Gives back the GPU memory an offscreen render took, whole views drawn
