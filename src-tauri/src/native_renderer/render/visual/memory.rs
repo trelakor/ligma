@@ -19,7 +19,7 @@ use super::super::super::present::{Device, CACHED};
 use super::super::super::rt::Schema;
 use super::super::super::stats;
 use super::super::super::tree::{Frame, Tree};
-use super::super::super::vello::{queue_of, Encoder, Paths};
+use super::super::super::vello::{gpus, luid, queue_of, Encoder, Paths};
 use super::super::{Gpu, HOLDS, IMAGES_BUDGET, IMAGES_BUDGET_IN_TEST, PLACEHOLDERS, PLACEHOLDERS_IN_TEST, UNUSED_MOST, UPLOADED_HERE};
 use super::{check, data, fail, near, open, Allow, Fixture, Look};
 
@@ -666,6 +666,20 @@ fn one_queue() {
     let gpu = Gpu::new(&device, 64, 64).unwrap();
     let vello = gpu.vello.as_ref().and_then(queue_of);
     assert!(vello.is_some_and(|queue| queue == gpu.queue), "memory::one_queue: Skia has a queue of its own");
+}
+
+/// No GPU but the one that's drawn with is opened, as its driver would keep
+/// tens of MB. The same one can be listed twice, for a virtual display
+#[test]
+fn one_gpu() {
+    let device = Device::open().unwrap();
+    let ours = unsafe { device.device.GetAdapterLuid() };
+    let opened = gpus(ours, vello::wgpu::Dx12Compiler::Fxc);
+    assert_eq!(opened.iter().filter_map(luid).collect::<Vec<_>>(), [ours], "memory::one_gpu: others were opened");
+    // And DXGI goes on listing them all
+    let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory1() }.unwrap();
+    let listed = (0..).map_while(|at| unsafe { factory.EnumAdapters1(at) }.ok()).count();
+    assert!(listed > 1, "memory::one_gpu: only {listed} listed");
 }
 
 /// Small images made smaller on the GPU share its memory, rather than take

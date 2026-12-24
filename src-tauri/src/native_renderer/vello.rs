@@ -7,7 +7,8 @@
 //! places where it goes, under the same clips, masks and layers
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::ffi::c_void;
+use std::sync::{Arc, OnceLock};
 
 use skia_safe::RoundOut as _;
 use skia_safe::{Color4f, IRect, Matrix, Path, PathFillType, PathVerb, Point, Rect};
@@ -15,9 +16,10 @@ use vello::kurbo::{self, Affine, BezPath};
 use vello::peniko::{self, color::AlphaColor, color::DynamicColor, color::Srgb, BlendMode, ColorStop, Compose, Extend, Fill, ImageBrush, ImageData, ImageQuality, ImageSampler, Mix};
 use vello::low_level::vello_encoding::{Encoding, Patch, Transform};
 use vello::wgpu;
-use windows::core::Interface;
+use windows::core::{Interface, HRESULT};
 use windows::Win32::Foundation::{CloseHandle, GENERIC_ALL, HANDLE, LUID};
 use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Device, ID3D12Fence, ID3D12Resource, D3D12_FENCE_FLAG_SHARED};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, DXGI_ERROR_NOT_FOUND};
 
 use super::draw::{self, Counts, Img, Kit};
 use super::present::Tex;
@@ -158,10 +160,10 @@ struct SendDevice(ID3D12Device);
 unsafe impl Send for SendDevice {}
 
 /// Skia's GPU as wgpu draws with it, on D3D12 devices of its own, for Vello
-/// and for custom effects. Looking for it opens every GPU there is and lets
-/// go of the others, which NVIDIA's driver can deadlock on while anything
-/// draws. So they're found before that, and held by each thread that draws
-/// till it ends
+/// and for custom effects. Looking for it can open every GPU there is and
+/// let go of the others (see `Only`), which NVIDIA's driver can deadlock on
+/// while anything draws. So they're found before that, and held by each
+/// thread that draws till it ends
 #[derive(Clone)]
 pub struct Adapters {
     pub vello: Result<wgpu::Adapter, String>,
@@ -173,23 +175,86 @@ pub struct Adapters {
 /// renderer's started again before the last had
 static STARTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+thread_local! {
+    /// The one GPU this thread has DXGI list
+    static ONLY: std::cell::Cell<Option<LUID>> = const { std::cell::Cell::new(None) };
+}
+
+type EnumAdapters1 = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT;
+
+/// DXGI's own
+static ENUM_ADAPTERS: OnceLock<EnumAdapters1> = OnceLock::new();
+
+unsafe extern "system" fn enum_adapters(this: *mut c_void, index: u32, out: *mut *mut c_void) -> HRESULT {
+    let Some(&listed) = ENUM_ADAPTERS.get() else { return DXGI_ERROR_NOT_FOUND };
+    let Some(only) = ONLY.get() else { return listed(this, index, out) };
+    if index > 0 {
+        return DXGI_ERROR_NOT_FOUND;
+    }
+    for index in 0.. {
+        let result = listed(this, index, out);
+        if result.is_err() {
+            return result;
+        }
+        let adapter = IDXGIAdapter1::from_raw(*out);
+        if adapter.GetDesc1().is_ok_and(|desc| desc.AdapterLuid == only) {
+            *out = adapter.into_raw();
+            return result;
+        }
+    }
+    DXGI_ERROR_NOT_FOUND
+}
+
+/// While it's held, DXGI lists one GPU alone to this thread. wgpu opens each
+/// that's listed to find out what it can do, and their drivers keep much of
+/// what that takes once they're let go: 20 MB where a virtual display has
+/// the same one listed again
+struct Only;
+
+impl Only {
+    /// With `STARTING` held
+    fn new(luid: LUID) -> Self {
+        if ENUM_ADAPTERS.get().is_none() {
+            if let Ok(factory) = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() } {
+                // Every factory has the same table
+                let slot = std::ptr::addr_of!(Interface::vtable(&factory).EnumAdapters1);
+                let _ = ENUM_ADAPTERS.set(unsafe { slot.read() });
+                unsafe { super::shader_cache::replace(slot as *mut *const c_void, enum_adapters as *const c_void) };
+            }
+        }
+        ONLY.set(Some(luid));
+        Only
+    }
+}
+
+impl Drop for Only {
+    fn drop(&mut self) {
+        ONLY.set(None);
+    }
+}
+
+/// `luid`'s GPU as wgpu has it, with any other it opened
+pub fn gpus(luid: LUID, compiler: wgpu::Dx12Compiler) -> Vec<wgpu::Adapter> {
+    let _only = Only::new(luid);
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::DX12;
+    desc.flags = instance_flags();
+    desc.backend_options.dx12.shader_compiler = compiler;
+    pollster::block_on(wgpu::Instance::new(desc).enumerate_adapters(wgpu::Backends::DX12))
+}
+
+/// Which GPU it is
+pub fn luid(adapter: &wgpu::Adapter) -> Option<LUID> {
+    Some(unsafe { adapter.as_hal::<Dx12>()?.as_raw().GetDesc1() }.ok()?.AdapterLuid)
+}
+
 impl Adapters {
     pub fn find(skia: &ID3D12Device) -> Self {
         let started = std::time::Instant::now();
         let _starting = STARTING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let luid: LUID = unsafe { skia.GetAdapterLuid() };
         let find = |compiler: wgpu::Dx12Compiler| {
-            let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-            desc.backends = wgpu::Backends::DX12;
-            desc.flags = instance_flags();
-            desc.backend_options.dx12.shader_compiler = compiler;
-            let instance = wgpu::Instance::new(desc);
-            let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::DX12));
-            let found = adapters.into_iter().find(|adapter| {
-                let Some(hal) = (unsafe { adapter.as_hal::<Dx12>() }) else { return false };
-                let Ok(desc) = (unsafe { hal.as_raw().GetDesc1() }) else { return false };
-                desc.AdapterLuid.LowPart == luid.LowPart && desc.AdapterLuid.HighPart == luid.HighPart
-            });
+            let found = gpus(luid, compiler).into_iter().find(|adapter| self::luid(adapter) == Some(luid));
             found.ok_or("no wgpu adapter for Skia's GPU".to_string())
         };
         let adapters = Adapters {
