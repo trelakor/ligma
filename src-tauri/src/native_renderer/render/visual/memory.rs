@@ -195,6 +195,38 @@ fn images_zoomed_in_on() {
     });
 }
 
+/// The same while edits go on being drawn, as in a file others work in,
+/// where it's never at rest
+#[test]
+fn images_among_edits() {
+    let test = "memory::images_among_edits";
+    let size = (820, 720);
+    let out = Look::new(-10.0, -10.0, 0.25, size);
+    open("scenes/images", true, |open| {
+        open.stage.forget();
+        let fixture = open.fixture.clone();
+        let stage = open.start(out);
+        stage.still();
+        let before = stage.sleep() >> 10;
+        for (x, y) in [(20.0, 20.0), (300.0, 20.0), (580.0, 20.0), (20.0, 160.0), (300.0, 160.0), (580.0, 160.0)] {
+            stage.look(Look::new(x, y, 6.0, size));
+            stage.still();
+        }
+        stage.look(out);
+        let shown = stage.still();
+        let asked = stage.images.asked.load(Ordering::SeqCst);
+        for _ in 0..13 {
+            stage.send(&fixture.frames[0], |header| out.put(header));
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        let after = stats().lock().unwrap().image_bytes >> 10;
+        let more = stage.images.asked.load(Ordering::SeqCst) - asked;
+        println!("{test}: {before} KB of images at rest, {after} KB among edits after zooming in, {more} asked for");
+        assert!(after <= before * 3 / 2, "{test}: {after} KB of images are kept, where {before} KB are needed");
+        check(test, &stage.still(), "before", &shown, &near("images"));
+    });
+}
+
 /// Images have less room while it's held, however the test ends
 struct Budget;
 

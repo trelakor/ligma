@@ -1964,6 +1964,10 @@ pub struct Painter {
     released: bool,
     /// Whether images were fitted again once what moving needed was past
     refitted: bool,
+    /// Whether images were made as small as the view needs since it last
+    /// moved, and since an image last came, which it's been since `came`
+    fitted_still: bool,
+    came: Instant,
     freed: bool,
     drew: bool,
     /// Figma's checkerboard, and the pixel grid it draws when zoomed in
@@ -2239,6 +2243,8 @@ impl Painter {
             drawn: Instant::now(),
             released: true,
             refitted: true,
+            fitted_still: true,
+            came: Instant::now(),
             freed: true,
             checker: skia_safe::RuntimeEffect::make_for_shader(CHECKER, None)
                 .map_err(|error| log::warn!("native renderer: checker: {error}"))
@@ -2493,6 +2499,14 @@ impl Painter {
             } else if !self.freed && self.drawn.elapsed() > FREE_AFTER {
                 self.freed = true;
                 self.sleep();
+            }
+            // Images far bigger than the view shows them go once it's been
+            // still a while, edits or not: a file others work in is drawn
+            // again every few seconds, so never gets to any of the above
+            if !self.fitted_still && !self.unfinished && self.moved.elapsed().min(self.came.elapsed()) > NEEDED_FOR {
+                self.fitted_still = true;
+                self.fit_images_to(0, false);
+                self.update_memory();
             }
             // Where the time went while frames waited on this thread
             if let Some((took, steps)) = super::span::end(SLOW_STEP, idle) {
@@ -6420,6 +6434,7 @@ impl Painter {
         self.requests.set_view(Rect::from_xywh(view.x as f32, view.y as f32, view.w as f32, view.h as f32));
         self.view = Some(view);
         self.moved = now;
+        self.fitted_still = false;
         self.dirty = true;
     }
 
@@ -6532,6 +6547,8 @@ impl Painter {
             self.images.insert(last, Img { stale: true, ..img.clone() });
         }
         self.images.insert(key.clone(), img);
+        self.came = Instant::now();
+        self.fitted_still = false;
         if smaller {
             self.update_memory();
             return;
