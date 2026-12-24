@@ -2032,7 +2032,7 @@ pub struct Painter {
     /// The level the view's drawn at
     level: u32,
     /// What tiles with nothing in them show
-    blank: Option<Arc<Tex>>,
+    blank: Option<(Arc<Tex>, Image)>,
     #[cfg(test)]
     drawn_before: IdSet<TileKey>,
     /// Dev tools: see `verify_tile`
@@ -3828,7 +3828,7 @@ impl Painter {
 
     /// Whether there's a tile at `key` with nothing in it
     fn is_blank(&self, key: &TileKey) -> bool {
-        self.tiles.get(key).zip(self.blank.as_ref()).is_some_and(|(tile, blank)| Arc::ptr_eq(&tile.tex, blank))
+        self.tiles.get(key).zip(self.blank.as_ref()).is_some_and(|(tile, (blank, _))| Arc::ptr_eq(&tile.tex, blank))
     }
 
     /// Whether Vello's drawn the tile at `key`, not yet checked
@@ -3855,11 +3855,11 @@ impl Painter {
             let Some(mut surface) = self.target(&tex) else { return false };
             surface.canvas().clear(Color4f::new(0.0, 0.0, 0.0, 0.0));
             drop(surface);
-            let _ = self.gpu.context.flush_and_submit();
-            self.blank = Some(tex);
+            let Some(image) = self.finish(&tex.backend(), false) else { return false };
+            self.blank = Some((tex, image));
         }
-        let Some(tex) = self.blank.clone() else { return false };
-        let Some(image) = gpu::images::borrow_texture_from(&mut self.gpu.context, &tex.backend(), SurfaceOrigin::TopLeft, ColorType::RGBA8888, AlphaType::Premul, None) else { return false };
+        // Wrapped once, as Skia keeps track of a texture's state by the wrap
+        let Some((tex, image)) = self.blank.clone() else { return false };
         self.put_tile(key, Tile { image, tex, used: self.frame, counts: Counts::default(), stale: false, dirt: Vec::new(), seen: false, exact: true, draft: false, vello: true, drawn: 0 });
         self.drew = true;
         self.dirty = true;
@@ -6057,7 +6057,7 @@ impl Painter {
     /// Keeps `tex` to use again once the present thread has let go of it
     fn retire(&mut self, tex: Arc<Tex>) {
         // Others may still show it
-        if self.blank.as_ref().is_some_and(|blank| Arc::ptr_eq(blank, &tex)) {
+        if self.blank.as_ref().is_some_and(|(blank, _)| Arc::ptr_eq(blank, &tex)) {
             return;
         }
         self.spare.push(tex);
@@ -10320,9 +10320,16 @@ impl Painter {
         let size = self.gpu.size;
         let (pieces, _) = cover(&snapshot.layers, snapshot.content, view, size);
         let mut images: Vec<Option<Image>> = vec![None; snapshot.layers.len()];
+        let mut wrapped: HashMap<*const Tex, Image> = HashMap::new();
         for piece in &pieces {
-            let backend = snapshot.layers[piece.layer].tex.backend();
-            images[piece.layer] = gpu::images::borrow_texture_from(&mut self.gpu.context, &backend, SurfaceOrigin::TopLeft, ColorType::RGBA8888, AlphaType::Premul, None);
+            let tex = &snapshot.layers[piece.layer].tex;
+            // Once each, though layers with nothing in them share one, as
+            // Skia keeps track of a texture's state by the wrap
+            images[piece.layer] = match wrapped.get(&Arc::as_ptr(tex)) {
+                Some(image) => Some(Image::clone(image)),
+                None => gpu::images::borrow_texture_from(&mut self.gpu.context, &tex.backend(), SurfaceOrigin::TopLeft, ColorType::RGBA8888, AlphaType::Premul, None)
+                    .inspect(|image| _ = wrapped.insert(Arc::as_ptr(tex), image.clone())),
+            };
         }
         let mut target = self.gpu.surface(size.0 as i32, size.1 as i32, 1)?;
         self.patterns.paint(target.canvas(), &snapshot, &images, &pieces, view, size);
