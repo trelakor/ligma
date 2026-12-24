@@ -75,7 +75,7 @@ fn seconds(time: &windows::Win32::Foundation::FILETIME) -> f64 {
     (((time.dwHighDateTime as u64) << 32) | time.dwLowDateTime as u64) as f64 / 1e7
 }
 
-fn cpu_time() -> f64 {
+pub(super) fn cpu_time() -> f64 {
     use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
     let mut times = [windows::Win32::Foundation::FILETIME::default(); 4];
     let [made, ended, kernel, user] = &mut times;
@@ -214,7 +214,7 @@ fn spent(passes: &[Timed]) {
 }
 
 /// Seconds of the processor each thread's taken, by name
-fn threads() -> BTreeMap<String, f64> {
+pub(super) fn threads() -> BTreeMap<String, f64> {
     use windows::Win32::Foundation::{CloseHandle, FILETIME};
     use windows::Win32::System::Diagnostics::ToolHelp::*;
     use windows::Win32::System::Threading::*;
@@ -241,7 +241,7 @@ fn threads() -> BTreeMap<String, f64> {
 }
 
 /// The busiest threads since `before`, in processors
-fn busiest(before: &BTreeMap<String, f64>, lasted: Duration) -> String {
+pub(super) fn busiest(before: &BTreeMap<String, f64>, lasted: Duration) -> String {
     let mut by: Vec<(f64, String)> = threads().into_iter().map(|(name, took)| ((took - before.get(&name).unwrap_or(&0.0)) / lasted.as_secs_f64(), name)).filter(|(took, _)| *took >= 0.001).collect();
     by.sort_by(|a, b| b.0.total_cmp(&a.0));
     by.iter().take(7).map(|(took, name)| format!("{} {took:.3}", if name.is_empty() { "unnamed" } else { name })).collect::<Vec<_>>().join(", ")

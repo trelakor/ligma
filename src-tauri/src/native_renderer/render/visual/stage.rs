@@ -70,6 +70,13 @@ impl Fixture {
         Arc::new(fixture)
     }
 
+    /// Its images' bytes, biggest first
+    pub fn images(&self) -> Vec<&[u8]> {
+        let mut images: Vec<&[u8]> = self.images.values().map(|bytes| &bytes[..]).collect();
+        images.sort_by_key(|bytes| std::cmp::Reverse(bytes.len()));
+        images
+    }
+
     /// Bytes it takes
     pub fn size(&self) -> usize {
         self.frames.iter().chain(self.images.values()).map(Vec::capacity).sum()

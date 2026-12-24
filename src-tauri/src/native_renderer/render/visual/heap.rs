@@ -10,7 +10,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use super::super::super::rt::IdMap;
-use super::super::PASSES;
+use super::super::{PASSES, UPLOADED_HERE};
 use super::stage::{Till, FETCHES};
 use super::{open, Look};
 
@@ -21,6 +21,11 @@ extern "system" {
     fn GetProcessHeaps(count: u32, heaps: *mut Handle) -> u32;
     fn GetModuleHandleA(name: *const u8) -> *mut u8;
     fn GetProcAddress(module: *mut u8, name: *const u8) -> usize;
+    fn HeapWalk(heap: Handle, entry: *mut Entry) -> i32;
+    fn HeapCompact(heap: Handle, flags: u32) -> usize;
+    fn HeapSetInformation(heap: Handle, class: i32, info: *const c_void, bytes: usize) -> i32;
+    fn HeapLock(heap: Handle) -> i32;
+    fn HeapUnlock(heap: Handle) -> i32;
     fn HeapSummary(heap: Handle, flags: u32, summary: *mut Summary) -> i32;
     fn RtlCaptureStackBackTrace(skip: u32, count: u32, frames: *mut usize, hash: *mut u32) -> u16;
     fn GetCurrentProcess() -> Handle;
@@ -262,6 +267,60 @@ fn heaps() -> [usize; 3] {
     [private(), used, committed]
 }
 
+#[repr(C)]
+struct Entry {
+    at: *mut c_void,
+    size: u32,
+    overhead: u8,
+    region: u8,
+    flags: u16,
+    rest: [usize; 3],
+}
+
+/// Of each heap with much of it free, what's free by size, in KB, but for
+/// what the heap keeps for small blocks, which aren't told apart
+fn say_free() {
+    let mut all = [std::ptr::null_mut(); 256];
+    let count = unsafe { GetProcessHeaps(256, all.as_mut_ptr()) } as usize;
+    for &heap in &all[..count.min(256)] {
+        let mut summary = Summary { size: size_of::<Summary>() as u32, ..Default::default() };
+        if unsafe { HeapSummary(heap, 0, &mut summary) } == 0 || summary.committed < 2 << 20 {
+            continue;
+        }
+        let mut free = [(0usize, 0usize); 6];
+        let mut entry: Entry = unsafe { std::mem::zeroed() };
+        unsafe {
+            HeapLock(heap);
+            while HeapWalk(heap, &mut entry) != 0 {
+                // Neither in use, a region nor uncommitted
+                if entry.flags & 0b111 == 0 {
+                    let size = entry.size as usize;
+                    let bucket = [1 << 10, 4 << 10, 16 << 10, 64 << 10, 512 << 10].iter().position(|&most| size < most).unwrap_or(5);
+                    free[bucket] = (free[bucket].0 + size / 1024, free[bucket].1 + 1);
+                }
+            }
+            HeapUnlock(heap);
+        }
+        println!("  heap {heap:?}: {:.1} MB in use of {:.1}, free under 1, 4, 16, 64, 512 KB and over, KB and how many: {free:?}", summary.allocated as f64 / 1048576.0, summary.committed as f64 / 1048576.0);
+    }
+}
+
+/// What's free of the heaps, and what asking Windows for it back gives
+fn say_compacted() {
+    let mb = |[private, used, committed]: [usize; 3]| [private, used, committed].map(|bytes| (bytes as f64 / 104857.6).round() / 10.0);
+    println!("heap: private, in use and committed, MB: {:?}", mb(heaps()));
+    say_free();
+    let mut all = [std::ptr::null_mut(); 256];
+    let count = unsafe { GetProcessHeaps(256, all.as_mut_ptr()) } as usize;
+    for &heap in &all[..count.min(256)] {
+        unsafe { HeapCompact(heap, 0) };
+    }
+    println!("heap: compacted: {:?}", mb(heaps()));
+    unsafe { HeapSetInformation(std::ptr::null_mut(), 3, [1u32, 0].as_ptr().cast(), 8) };
+    println!("heap: optimized: {:?}", mb(heaps()));
+    say_free();
+}
+
 /// What's at `at`, inlined ones first, as (function, file:line)
 fn names(at: usize) -> Vec<(String, String)> {
     let process = unsafe { GetCurrentProcess() };
@@ -421,7 +480,8 @@ fn heap() {
             println!("heap: {what}: {} passes, {:.0} ms in all, p50 {:.2} p95 {:.2} p99 {:.2}", passes.len(), passes.iter().sum::<f64>(), part(0.5), part(0.95), part(0.99));
             most.load(Ordering::Relaxed)
         };
-        let began = Instant::now();
+        let (began, busy, here) = (Instant::now(), super::steady::cpu_time(), UPLOADED_HERE.load(Ordering::Relaxed));
+        let threads = super::steady::threads();
         let mut shown = Duration::ZERO;
         let most = watch("opening", &mut seen, &mut || {
             stage.send(&fixture.frames[0], |header| look.put(header));
@@ -429,11 +489,22 @@ fn heap() {
             shown = began.elapsed();
             stage.rest(Till::Still);
         });
-        println!("heap: drawn after {:.2} s, still after {:.2} s", shown.as_secs_f64(), began.elapsed().as_secs_f64());
+        println!(
+            "heap: drawn after {:.2} s, still after {:.2} s, {:.2} s of the processor, {} images copied to the GPU as they were drawn",
+            shown.as_secs_f64(),
+            began.elapsed().as_secs_f64(),
+            super::steady::cpu_time() - busy,
+            UPLOADED_HERE.load(Ordering::Relaxed) - here
+        );
+        // In seconds rather than processors
+        println!("heap: opening took of each thread: {}", super::steady::busiest(&threads, Duration::from_secs(1)));
         std::thread::sleep(RESTS);
         say("open, at rest", most);
         if counting {
             seen.push(("open, at rest".into(), now()));
+        }
+        if std::env::var_os("LIGMA_VISUAL_OPENED").is_some() {
+            return;
         }
         let most = watch("on tour", &mut seen, &mut || {
             let began = Instant::now();
@@ -459,6 +530,9 @@ fn heap() {
             seen.push(("asleep".into(), now()));
         }
         ON.store(false, Ordering::SeqCst);
+        if std::env::var_os("LIGMA_VISUAL_FREE").is_some() {
+            say_compacted();
+        }
     });
     if counting {
         say_who(seen);
@@ -536,4 +610,61 @@ fn scene() {
     if seen.iter().any(|(_, held)| !held.is_empty()) {
         say_who(seen);
     }
+}
+
+/// Images decoded by as many threads as the app does while a scene's taken
+/// in and encoded, and what that leaves, which needs no GPU
+#[test]
+#[ignore = "only says what it takes"]
+fn decoding() {
+    use super::super::super::run;
+    use super::super::super::rt::Schema;
+    use super::super::super::tree::{Frame, Tree};
+    use super::super::super::vello::{Encoder, Paths};
+    let Ok(own) = std::env::var("LIGMA_VISUAL_OWN") else { return };
+    let fixture = super::Fixture::open(&super::data().join(format!("{}.zip", own.split('|').next().unwrap())));
+    let images = fixture.images();
+    let (next, stop, most) = (AtomicUsize::new(0), AtomicBool::new(false), AtomicUsize::new(0));
+    let first = heaps();
+    let began = Instant::now();
+    let (tree, drawn, took) = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !stop.load(Ordering::Relaxed) {
+                most.fetch_max(private(), Ordering::Relaxed);
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut took = Duration::ZERO;
+                    while let Some(bytes) = images.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let at = Instant::now();
+                        for width in [2000.0, 200.0] {
+                            let _ = std::hint::black_box(run::ready(bytes, width, None));
+                        }
+                        took += at.elapsed();
+                    }
+                    took
+                })
+            })
+            .collect();
+        let mut tree = Tree::new(Schema::current());
+        tree.apply(&Frame::parse(fixture.frames[0].clone()).unwrap()).unwrap();
+        let mut drawn = Vec::new();
+        for level in [-6, -5, -4] {
+            let (had, paths) = (Default::default(), Paths::default());
+            let mut encoder = Encoder::worker(&tree, &had, &paths, true, 4000, 4000);
+            encoder.px = Some(2f32.powi(level));
+            drawn = tree.units().iter().map(|unit| encoder.fragment(&unit.place, (unit.bounds.left, unit.bounds.top), level)).collect::<Vec<_>>();
+        }
+        let took: Duration = threads.into_iter().map(|thread| thread.join().unwrap()).sum();
+        stop.store(true, Ordering::Relaxed);
+        (tree, drawn, took)
+    });
+    let now = heaps();
+    let mb = |at: usize| (now[at] as f64 - first[at] as f64) / 1048576.0;
+    println!("heap: {} images decoded in {:.2} s, {:.2} s of the processor, private {:.0} MB more at most, then {:.0}, heaps {:.0} in use of {:.0}", images.len(), began.elapsed().as_secs_f64(), took.as_secs_f64(), (most.load(Ordering::Relaxed) as f64 - first[0] as f64) / 1048576.0, mb(0), mb(1), mb(2));
+    say_compacted();
+    drop((drawn, tree));
 }
