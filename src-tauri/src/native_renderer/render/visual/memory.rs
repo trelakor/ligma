@@ -12,6 +12,7 @@ use windows::Win32::Graphics::{Direct3D12::*, Dxgi::{Common::*, *}};
 use skia_safe::{Color4f, Paint, PaintStyle, Path, PathBuilder, PictureRecorder, Point, Rect};
 
 use super::super::super::committed;
+use super::super::super::effect_host::{Host, MOST};
 use super::super::super::effects::HOSTS;
 use super::super::super::overlay::{self, Decoder, Drawn};
 use super::super::super::present::CACHED;
@@ -161,6 +162,72 @@ fn what_runs_shaders() {
         check(test, &stage.still(), "once they've run again", &shown, &Allow { most: 1, some: 0, line: 0 });
         assert!(gone("5 s after they ran again") > made, "{test}: the shaders didn't run again");
     });
+}
+
+/// Effects one after the other on a node draw what they do one at a time,
+/// in the memory of the biggest, not of all of them
+#[test]
+fn effects_in_a_chain() {
+    // Moves its input a pixel and turns its colors round, six times over,
+    // each into a texture of its own
+    const CODE: &str = r#"
+const WGSL = `
+@group(0) @binding(0) var under: texture_2d<f32>;
+@vertex fn corner(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+  return vec4f(f32(i32(i) / 2) * 4.0 - 1.0, f32(i32(i) % 2) * 4.0 - 1.0, 0.0, 1.0);
+}
+@fragment fn pixel(@builtin(position) at: vec4f) -> @location(0) vec4f {
+  let size = vec2i(textureDimensions(under));
+  return textureLoad(under, (vec2i(at.xy) + vec2i(1, TURN)) % size, 0).gbra;
+}`;
+exports.setup = (device, frame) => {
+  const module = device.createShaderModule({ code: WGSL.replace("TURN", "NAME") });
+  const targets = [{ format: "rgba8unorm" }];
+  frame.state = device.createRenderPipeline({ layout: "auto", vertex: { module, entryPoint: "corner" }, fragment: { module, entryPoint: "pixel", targets }, primitive: { topology: "triangle-list" } });
+};
+exports.render = (device, frame) => {
+  const { input, output, state: pipeline } = frame;
+  let from = input;
+  for (let pass = 0; pass < 6; pass++) {
+    const usage = GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT;
+    const to = pass === 5 ? output : device.createTexture({ size: [output.width, output.height], format: "rgba8unorm", usage });
+    const encoder = device.createCommandEncoder();
+    const drawing = encoder.beginRenderPass({ colorAttachments: [{ view: to.createView(), loadOp: "clear", storeOp: "store", clearValue: [0, 0, 0, 0] }] });
+    drawing.setPipeline(pipeline);
+    drawing.setBindGroup(0, device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: from.createView() }] }));
+    drawing.draw(3);
+    drawing.end();
+    device.queue.submit([encoder.finish()]);
+    from = to;
+  }
+};"#;
+    let test = "memory::effects_in_a_chain";
+    let device = super::super::super::present::Device::open().unwrap();
+    let mut host = Host::new(device.adapters.effects.as_ref().unwrap()).unwrap();
+    let names = ["2", "3", "5", "7"];
+    for name in names {
+        host.load(name, &CODE.replace("NAME", name)).unwrap();
+    }
+    let side = 1024u32;
+    let input: Vec<u8> = (0..side * side).flat_map(|at| [(at % 251) as u8, (at / side % 253) as u8, (at % 7 * 36) as u8, 255]).collect();
+    let chain = |names: &[&str]| names.iter().map(|name| (name.to_string(), "{}".to_string())).collect::<Vec<_>>();
+    let mut run = |names: &[&str], input: &[u8]| {
+        MOST.store(0, Ordering::SeqCst);
+        let drawn = host.run("1:2", &chain(names), input, side, side, 1.0, 0.0).unwrap();
+        (drawn, MOST.load(Ordering::SeqCst))
+    };
+    let (mut one_by_one, mut biggest) = (input.clone(), 0);
+    for name in names {
+        let (drawn, most) = run(&[name], &one_by_one);
+        (one_by_one, biggest) = (drawn, biggest.max(most));
+    }
+    assert!(one_by_one != input, "{test}: the effects drew nothing");
+    let (drawn, most) = run(&names, &input);
+    println!("{test}: {} KB for one, {} KB for four in a row", biggest >> 10, most >> 10);
+    assert!(drawn == one_by_one, "{test}: they draw something else in a row");
+    // Its own output, and the last one's still there for it to draw to
+    let more = 2 * (side * side * 4) as usize;
+    assert!(biggest > 0 && most <= biggest + more, "{test}: {} KB for four in a row, where one takes {} KB", most >> 10, biggest >> 10);
 }
 
 /// Zoomed in on images and back out, what they took close up is let go of

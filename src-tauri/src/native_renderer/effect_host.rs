@@ -67,6 +67,8 @@ struct Gpu {
     logs: Vec<String>,
     /// Dev tools: time in each op this run
     ops: HashMap<String, (u32, std::time::Duration)>,
+    /// Dev tools: the most memory taken and set aside this run, in bytes
+    most: (u64, u64),
     /// What objects were made from, for those that can be made once: an
     /// effect makes its shaders and pipelines again each run, and turning
     /// them into the GPU's code was much of its time
@@ -88,6 +90,15 @@ impl Gpu {
             self.owners.insert(self.next, owner.clone());
         }
         self.next
+    }
+
+    /// Notes the memory held now, for `most`
+    fn measure(&mut self) {
+        if cfg!(test) || super::render::tracing() {
+            if let Some(report) = self.device.generate_allocator_report() {
+                self.most = (self.most.0.max(report.total_allocated_bytes), self.most.1.max(report.total_reserved_bytes));
+            }
+        }
     }
 
     /// Lets go of everything made running node `node`
@@ -438,6 +449,12 @@ impl Gpu {
                         _ => {}
                     }
                 }
+                Ok(Json::Null)
+            }
+            // What was let go of is free once the GPU's done with it
+            "settle" => {
+                self.measure();
+                let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
                 Ok(Json::Null)
             }
             "pushErrorScope" => {
@@ -1088,6 +1105,10 @@ pub struct Host {
     deadline: Rc<Cell<Option<std::time::Instant>>>,
 }
 
+/// The most bytes of GPU memory a chain of effects has taken
+#[cfg(test)]
+pub static MOST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 impl Host {
     pub fn new(adapter: &wgpu::Adapter) -> Result<Self, String> {
         let features = adapter.features() & wgpu::Features::FLOAT32_FILTERABLE;
@@ -1108,7 +1129,7 @@ impl Host {
                 caught.push(error.to_string());
             }
         }));
-        let gpu = Rc::new(RefCell::new(Gpu { device, queue, objects: HashMap::new(), next: 0, owners: HashMap::new(), owner: None, errors, scopes: Vec::new(), logs: Vec::new(), ops: HashMap::new(), keys: HashMap::new(), made: HashMap::new() }));
+        let gpu = Rc::new(RefCell::new(Gpu { device, queue, objects: HashMap::new(), next: 0, owners: HashMap::new(), owner: None, errors, scopes: Vec::new(), logs: Vec::new(), ops: HashMap::new(), most: (0, 0), keys: HashMap::new(), made: HashMap::new() }));
         let runtime = Runtime::new().map_err(|error| error.to_string())?;
         runtime.set_memory_limit(512 << 20);
         runtime.set_max_stack_size(4 << 20);
@@ -1251,8 +1272,10 @@ impl Host {
             }
         });
         let mut gpu = self.gpu.borrow_mut();
-        let held = |gpu: &Gpu| gpu.device.generate_allocator_report().map_or((0, 0), |report| (report.total_allocated_bytes >> 20, report.total_reserved_bytes >> 20));
-        let during = held(&gpu);
+        gpu.measure();
+        let during = std::mem::take(&mut gpu.most);
+        #[cfg(test)]
+        MOST.fetch_max(during.0 as usize, std::sync::atomic::Ordering::SeqCst);
         gpu.owner = None;
         gpu.objects.remove(&input_id);
         gpu.objects.remove(&output_id);
@@ -1269,11 +1292,13 @@ impl Host {
         output.destroy();
         gpu.release(node);
         let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
-        let after = held(&gpu);
+        gpu.measure();
+        let after = std::mem::take(&mut gpu.most);
+        let mb = |(taken, reserved): (u64, u64)| (taken >> 20, reserved >> 20);
         let mut ops: Vec<_> = gpu.ops.drain().collect();
         ops.sort_by_key(|(_, (_, took))| std::cmp::Reverse(*took));
         let ops: Vec<String> = ops.iter().take(8).map(|(op, (n, took))| format!("{op}x{n}={:.1}", took.as_secs_f64() * 1000.0)).collect();
-        super::render::trace(|| format!("effect memory {node} {width}x{height} during={during:?} after={after:?} objects={} js={:.1} read={:.1} ops={}", gpu.objects.len(), js.as_secs_f64() * 1000.0, read.as_secs_f64() * 1000.0, ops.join(" ")));
+        super::render::trace(|| format!("effect memory {node} {width}x{height} during={:?} after={:?} chain={} objects={} js={:.1} read={:.1} ops={}", mb(during), mb(after), chain.len(), gpu.objects.len(), js.as_secs_f64() * 1000.0, read.as_secs_f64() * 1000.0, ops.join(" ")));
         pixels
     }
 }

@@ -207,6 +207,12 @@
   };
 
   const limits = JSON.parse(N("limits", "[]"));
+  // Buffers and textures made by the effect running
+  let made = [];
+  const kept = (object) => {
+    made.push(object);
+    return object;
+  };
   const scopes = [];
   const device = {
     label: "",
@@ -215,8 +221,8 @@
     features: new Set(JSON.parse(N("features", "[]"))),
     lost: new Promise(() => {}),
     onuncapturederror: null,
-    createBuffer: (desc) => new GPUBuffer(call("createBuffer", desc), desc),
-    createTexture: (desc) => new GPUTexture(call("createTexture", desc), desc),
+    createBuffer: (desc) => kept(new GPUBuffer(call("createBuffer", desc), desc)),
+    createTexture: (desc) => kept(new GPUTexture(call("createTexture", desc), desc)),
     createSampler: (desc) => new GPUObject(call("createSampler", desc ?? {}), desc?.label),
     createShaderModule: (desc) => new GPUShaderModule(call("createShaderModule", { code: desc.code, label: desc.label }), desc.label),
     createBindGroupLayout: (desc) => new GPUObject(call("createBindGroupLayout", desc), desc.label),
@@ -267,6 +273,7 @@
     const target = new GPUTexture(output, { size, format: "rgba8unorm", usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.TEXTURE_BINDING });
     const between = [];
     let from = source;
+    made = [];
     try {
       for (const [index, [id, params]] of chain.entries()) {
         const effect = effects.get(id);
@@ -306,6 +313,14 @@
         frameState.frame += 1;
         frameState.params = params;
         await effect.render(device, frame());
+        // What it drew with goes before the next makes its own, so a chain
+        // takes the memory of its biggest effect, not of all of them
+        if (!last) {
+          for (const object of made) if (object !== to) object.destroy();
+          from.destroy();
+          made = [];
+          call("settle", []);
+        }
         from = to;
       }
     } finally {
