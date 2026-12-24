@@ -2160,6 +2160,8 @@ impl Screen {
                 break;
             }
             self.clean();
+            #[cfg(test)]
+            super::render::allocated(1);
             if !room {
                 let _span = super::span::span("room in the swap chain");
                 let waiting = Instant::now();

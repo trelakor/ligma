@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use super::super::super::present::SHOWN;
 use super::super::super::span::PASSES;
-use super::memory::gpu_used;
+use super::memory::{gpu_used, ALLOCATED};
 use super::stage::{Stage, Till};
 use super::{open, Look, BARE};
 
@@ -36,6 +36,11 @@ extern "system" {
     fn QueryProcessCycleTime(process: *mut c_void, cycles: *mut u64) -> i32;
     fn RtlLookupFunctionEntry(pc: u64, base: *mut u64, history: *mut c_void) -> *mut c_void;
     fn RtlVirtualUnwind(kind: u32, base: u64, pc: u64, entry: *mut c_void, context: *mut Context, data: *mut *mut c_void, frame: *mut u64, pointers: *mut c_void) -> *mut c_void;
+}
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtQuerySystemInformation(class: u32, into: *mut c_void, length: u32, needed: *mut u32) -> i32;
 }
 
 #[link(name = "dbghelp")]
@@ -131,6 +136,34 @@ fn threads() -> HashMap<u32, (String, u64)> {
         (id, (name, cycles))
     };
     opened(0).into_iter().map(took).collect()
+}
+
+/// How often each of this process's threads has been switched to, by id: at
+/// rest, how often it woke
+pub fn switches() -> HashMap<u32, u32> {
+    const PROCESSES: u32 = 5;
+    // Where in SYSTEM_PROCESS_INFORMATION its threads begin, and in each,
+    // SYSTEM_THREAD_INFORMATION, its id and count are
+    const THREADS: usize = 0x100;
+    const THREAD: usize = 80;
+    let mut into = vec![0u64; 1 << 18];
+    let mut needed = 0;
+    while unsafe { NtQuerySystemInformation(PROCESSES, into.as_mut_ptr().cast(), (into.len() * 8) as u32, &mut needed) } < 0 {
+        assert!(into.len() < 1 << 24, "the system's processes can't be had");
+        into = vec![0; into.len() * 2];
+    }
+    let base = into.as_ptr().cast::<u8>();
+    let number = |at: usize| unsafe { std::ptr::read_unaligned(base.add(at).cast::<u32>()) };
+    let mut at = 0;
+    loop {
+        if number(at + 0x50) == std::process::id() {
+            return (0..number(at + 4) as usize).map(|index| at + THREADS + index * THREAD).map(|thread| (number(thread + 48), number(thread + 64))).collect();
+        }
+        match number(at) {
+            0 => return HashMap::new(),
+            next => at += next as usize,
+        }
+    }
 }
 
 /// By thread, cycles with these frames, the innermost first
@@ -292,6 +325,8 @@ fn taken(what: &str, stage: &mut Stage, lasts: Duration, act: impl FnOnce(&mut S
     if spans {
         PASSES.lock().unwrap().replace(Vec::new());
     }
+    let allocations = || [0, 1].map(|thread: usize| ALLOCATED[thread].load(Ordering::Relaxed));
+    let (woken, allocated) = (switches(), allocations());
     let (before, all, began) = (threads(), cycles_of_all(), Instant::now());
     let stacks = std::thread::scope(|scope| {
         let sampling = only.as_ref().map(|only| std::thread::Builder::new().name("bench".into()).spawn_scoped(scope, || sample(only, &stop)).unwrap());
@@ -307,6 +342,11 @@ fn taken(what: &str, stage: &mut Stage, lasts: Duration, act: impl FnOnce(&mut S
         sampling.map(|sampling| sampling.join().unwrap())
     });
     let (all, after, took) = (cycles_of_all() - all, threads(), began.elapsed().as_secs_f64());
+    let mut wakes: BTreeMap<String, u32> = BTreeMap::new();
+    for (id, now) in switches() {
+        let name = after.get(&id).map_or("ended since", |(name, _)| name.as_str());
+        *wakes.entry(name.into()).or_default() += now.wrapping_sub(woken.get(&id).copied().unwrap_or(0));
+    }
     let shown = SHOWN.lock().unwrap().take().unwrap_or_default();
     let passes = PASSES.lock().unwrap().take().unwrap_or_default();
     let me = std::thread::current().name().unwrap_or_default().to_string();
@@ -329,6 +369,12 @@ fn taken(what: &str, stage: &mut Stage, lasts: Duration, act: impl FnOnce(&mut S
     let mut by: Vec<_> = by.into_iter().map(|(name, took)| (ms(took), name)).filter(|(took, _)| *took >= 0.5).collect();
     by.sort_by(|a, b| b.0.total_cmp(&a.0));
     println!("  {}", by.iter().take(14).map(|(took, name)| format!("{} {:.1}", if name.is_empty() { "unnamed" } else { name }, took)).collect::<Vec<_>>().join(", "));
+    wakes.retain(|name, _| !["bench", me.as_str()].contains(&name.as_str()));
+    let mut wakes: Vec<(f64, String)> = wakes.into_iter().map(|(name, count)| (count as f64 / took, name)).filter(|(count, _)| *count >= 0.05).collect();
+    wakes.sort_by(|a, b| b.0.total_cmp(&a.0));
+    println!("  woken a second {:.1}: {}", wakes.iter().map(|(count, _)| count).sum::<f64>(), wakes.iter().take(14).map(|(count, name)| format!("{} {count:.1}", if name.is_empty() { "unnamed" } else { name })).collect::<Vec<_>>().join(", "));
+    let made = allocations();
+    println!("  allocations a frame: drawing {:.0}, showing {:.0}", (made[0] - allocated[0]) as f64 / shown.len().max(1) as f64, (made[1] - allocated[1]) as f64 / shown.len().max(1) as f64);
     let mut gaps: Vec<f64> = shown.windows(2).map(|two| (two[1].0 - two[0].0).as_secs_f64() * 1000.0).collect();
     let mut drawing: Vec<f64> = shown.iter().map(|(.., took)| took.as_secs_f64() * 1000.0).collect();
     let spread = |all: &mut Vec<f64>| {

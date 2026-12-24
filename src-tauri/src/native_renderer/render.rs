@@ -50,7 +50,7 @@ use super::stats;
 #[cfg(test)]
 mod visual;
 #[cfg(test)]
-pub(super) use visual::bare;
+pub(super) use visual::{allocated, bare};
 
 /// Figma's viewport, from `view()` in page.js
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize, PartialEq)]
@@ -2699,6 +2699,8 @@ impl Painter {
             self.dirty = next == Some(Duration::ZERO);
             #[cfg(test)]
             PASSES.lock().unwrap().push(busy.elapsed().as_secs_f64() * 1000.0);
+            #[cfg(test)]
+            visual::allocated(0);
             #[cfg(test)]
             self.rested(next);
         }

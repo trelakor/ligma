@@ -3,7 +3,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::core::Interface;
@@ -902,11 +902,24 @@ static COUNTED: Counted = Counted;
 
 thread_local! {
     static HEAP: Cell<isize> = const { Cell::new(0) };
+    static MADE: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Allocations the threads that draw and show frames have made, as of their
+/// last pass
+pub static ALLOCATED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Says how many this thread, one of those, has made by now
+pub fn allocated(thread: usize) {
+    ALLOCATED[thread].store(MADE.get(), Ordering::Relaxed);
 }
 
 impl Counted {
     fn count(bytes: isize) {
         let _ = HEAP.try_with(|held| held.set(held.get() + bytes));
+        if bytes > 0 {
+            let _ = MADE.try_with(|made| made.set(made.get() + 1));
+        }
     }
 }
 

@@ -29,6 +29,7 @@ mod stage;
 mod steady;
 mod zooming;
 
+pub use memory::allocated;
 pub(super) use stage::Rest;
 
 use std::collections::{BTreeMap, HashMap};
