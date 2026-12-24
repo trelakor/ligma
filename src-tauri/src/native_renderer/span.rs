@@ -84,6 +84,8 @@ pub fn begin() {
 /// long each step took past those within it, and all of it as traced
 #[cfg(test)]
 pub struct Timed {
+    /// Whether it's of the thread that shows frames
+    pub shows: bool,
     pub began: Instant,
     pub took: Duration,
     pub steps: Vec<(&'static str, Duration)>,
@@ -114,7 +116,8 @@ pub fn end(least: Duration, idle: Duration) -> Option<(Duration, String)> {
     if let Some(passes) = PASSES.lock().unwrap().as_mut() {
         let within = |node: &Node| node.children.iter().map(|&child| pass.nodes[child].took).sum::<Duration>();
         let steps = pass.nodes.iter().map(|node| (node.name, node.took.saturating_sub(within(node)))).collect();
-        passes.push(Timed { began: pass.began, took: pass.nodes[0].took, steps, tree: out.clone() });
+        let shows = std::thread::current().name() == Some("native-present");
+        passes.push(Timed { shows, began: pass.began, took: pass.nodes[0].took, steps, tree: out.clone() });
     }
     Some((pass.nodes[0].took, out))
 }

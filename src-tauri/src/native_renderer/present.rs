@@ -553,6 +553,7 @@ impl Hub {
 
     /// Waits until poked after `seen`, or `timeout`, and returns the count
     fn wait(&self, seen: u64, timeout: Duration) -> u64 {
+        let _span = super::span::span("wait for something new");
         let changes = self.changes.lock().unwrap();
         let (changes, _) = self.changed.wait_timeout_while(changes, timeout, |changes| *changes == seen).unwrap();
         *changes
@@ -2116,6 +2117,7 @@ impl Screen {
         if self.cleaned.elapsed() < CLEAN_EVERY || self.drew.elapsed() > CLEAN_FOR {
             return;
         }
+        let _span = super::span::span("clean");
         self.cleaned = Instant::now();
         self.context.perform_deferred_cleanup(CACHE_KEPT, None);
         super::committed::tidy();
@@ -2159,6 +2161,7 @@ impl Screen {
             }
             self.clean();
             if !room {
+                let _span = super::span::span("room in the swap chain");
                 let waiting = Instant::now();
                 unsafe { WaitForSingleObjectEx(self.waitable, 250, true) };
                 let waited = waiting.elapsed();
@@ -2167,6 +2170,7 @@ impl Screen {
                 }
                 room = true;
             }
+            let taking = super::span::span("take what's drawn");
             let latest = hub.snapshot.lock().unwrap().clone();
             let same = |a: &Snapshot, b: &Snapshot| (a.serial, a.seq) == (b.serial, b.seq);
             if let Some(latest) = latest.filter(|latest| current.as_ref().is_none_or(|current| !same(current, latest)) && handed.back().is_none_or(|last| !same(last, latest))) {
@@ -2186,6 +2190,7 @@ impl Screen {
             if current_clean.as_ref().is_some_and(|clean| complete.as_ref().is_some_and(|complete| complete.edits > clean.edits || complete.serial == clean.serial)) {
                 current_clean = None;
             }
+            drop(taking);
             let picked = current.as_ref().ok_or(None).and_then(|snapshot| hub.pick(snapshot.changes, self.timed).map(|picked| (snapshot.clone(), picked)));
             let (snapshot, Picked { view, overlay, nth, seq, oldest, wait, came, sent, gate }) = match picked {
                 Ok(picked) => picked,
@@ -2291,6 +2296,7 @@ impl Screen {
             // view: no frame shows the page as it was before one already
             // did, nor nothing where one just showed something. What's new
             // to the view comes in as it's drawn
+            let choosing = super::span::span("choose what to show");
             let covered = self.covered.as_ref().and_then(|covered| covered.at(&view, self.size, snapshot.tab.as_deref()));
             let lacks = |hole: &Option<skia_safe::Region>| hole.as_ref().zip(covered.as_ref()).is_some_and(|(hole, covered)| hole.intersects_region(covered));
             let before = complete.clone().filter(|before| before.tab == snapshot.tab);
@@ -2379,6 +2385,7 @@ impl Screen {
                                 format!("present held: seq={seq} px={:.3} drawn={drawn_seq} hole={hole} size={}x{} layers={}", view.px(self.size.0), self.size.0, self.size.1, levels.join(","))
                             });
                             drop((snapshot, source, before));
+                            let _span = super::span::span("held for what's new to the view");
                             let left = HOLD_MOST.saturating_sub(held.map_or(Duration::ZERO, |at| at.elapsed()));
                             seen = hub.wait(seen, left.max(Duration::from_millis(1)).min(Duration::from_millis(100)));
                             continue;
@@ -2422,6 +2429,7 @@ impl Screen {
                 }
             }
             PATH.store(path, Ordering::Relaxed);
+            drop(choosing);
             self.frame(&source, &pieces, &view, overlay.as_ref(), seq, gate.map(|gate| (&*hub, gate)));
             complete_view = Some(view.clone());
             room = false;
@@ -2496,6 +2504,7 @@ impl Screen {
     /// in frame `seq`, presented once the page has drawn the frame `gate` is
     /// for, as the GPU draws it meanwhile
     fn frame(&mut self, snapshot: &Snapshot, pieces: &[Piece], view: &View, overlay: Option<&super::overlay::Drawn>, seq: u64, gate: Option<(&Hub, (u64, Instant))>) {
+        let _span = super::span::span("frame");
         let start = Instant::now();
         self.drew = start;
         let index = unsafe { self.swap_chain.GetCurrentBackBufferIndex() } as usize;
@@ -2516,7 +2525,7 @@ impl Screen {
             overlay.paint(canvas, (sx as f32, sy as f32), self.ahead_px);
         }
         #[cfg(test)]
-        if let Some(tap) = self.tap.as_mut().filter(|_| self.layer.as_ref().is_none_or(|layer| layer.at.is_some())) {
+        if let Some(tap) = self.tap.as_mut().filter(|_| !super::span::watched() && self.layer.as_ref().is_none_or(|layer| layer.at.is_some())) {
             let mut rgba = vec![0; (size.0 * size.1 * 4) as usize];
             let info = skia_safe::ImageInfo::new((size.0 as i32, size.1 as i32), ColorType::RGBA8888, AlphaType::Premul, None);
             assert!(canvas.read_pixels(&info, &mut rgba, size.0 as usize * 4, (0, 0)), "the frame can't be read");
@@ -2524,10 +2533,12 @@ impl Screen {
         }
         let encoded = start.elapsed();
         // Left ready to present, and what it reads held till the GPU's done
+        let submitting = super::span::span("submit");
         if let Err(error) = self.context.flush_surface_with_access(surface, skia_safe::surface::BackendSurfaceAccess::Present, &gpu::FlushInfo::default()) {
             log::warn!("native renderer: {error:?}");
         }
         self.context.submit(SyncCpu::No);
+        drop(submitting);
         CACHED.store(self.context.resource_cache_usage().resource_bytes, Ordering::Relaxed);
         drop(images);
         self.frames += 1;
@@ -2578,7 +2589,10 @@ impl Screen {
         }
         let call_at = super::render::since_epoch_ms();
         let called = Instant::now();
-        let result = unsafe { self.swap_chain.Present(1, DXGI_PRESENT(0)) };
+        let result = {
+            let _span = super::span::span("present");
+            unsafe { self.swap_chain.Present(1, DXGI_PRESENT(0)) }
+        };
         if result.is_err() && self.removed() {
             self.lost = true;
         }
@@ -2586,14 +2600,18 @@ impl Screen {
         #[cfg(test)]
         if let Some(shown) = SHOWN.lock().unwrap().as_mut() {
             shown.push((Instant::now(), seq, rendered));
+            super::span::end(Duration::from_millis(1), Duration::ZERO);
+            super::span::begin();
         }
         let presented = super::render::since_epoch_ms();
         if super::render::tracing() {
             self.trace_on_screen(seq, presented);
         }
         // Textures of snapshots before, let go of
+        let letting_go = super::span::span("let go of textures");
         let kept: std::collections::HashSet<usize> = snapshot.layers.iter().map(|layer| Arc::as_ptr(&layer.tex) as usize).collect();
         self.images.retain(|key, _| kept.contains(key));
+        drop(letting_go);
         let px = view.px(size.0);
         super::render::trace(|| {
             // How much of the view's from layers drawn coarser than it, and
@@ -2643,6 +2661,7 @@ impl Screen {
             super::hud::presented(owed.figma, late as f32, owed.at < self.timed_at);
             self.timed_at = presented;
         }
+        let _span = super::span::span("stats");
         let mut stats = stats().lock().unwrap();
         stats.holes(false);
         stats.record_frame(encoded.as_secs_f64() * 1000.0, rendered.as_secs_f64() * 1000.0, counts.native, counts.approximate, counts.skipped, view.zoom, snapshot.pending);

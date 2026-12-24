@@ -9107,6 +9107,7 @@ impl Painter {
     /// milliseconds with tiles drawn in the same pass, as nodes with
     /// effects came into view
     fn read_for_effects(&mut self, surface: &mut Surface, run: Run) {
+        let _span = super::span::span("submit effect input");
         let (w, h) = (run.width as i32, run.height as i32);
         let info = ImageInfo::new((w, h), ColorType::RGBA8888, AlphaType::Premul, None);
         let (effects, reading) = (self.effects.clone(), self.reading.clone());
@@ -9181,12 +9182,14 @@ impl Painter {
                 canvas.translate((-area.left, -area.top));
                 canvas.concat(&inverse);
                 // The surface's own pixels, which its matrix already maps to
+                let drawing = super::span::span("record effect input");
                 let mut drawer = Drawer::new(tree, &self.images, &self.kit, canvas, 1.0);
                 drawer.draw(child);
                 let images: Vec<(String, f64)> = drawer.missing_images.drain(..).filter(|(missing, _)| missing != key).collect();
                 sharper = drawer.sharper_images.drain(..).filter(|(sharper, _)| sharper != key).collect();
                 let used: Vec<(String, f64)> = drawer.used_images.drain(..).filter(|(used, _)| used != key).collect();
                 drop(drawer);
+                drop(drawing);
                 // Images let go of since it last ran are had again first, and
                 // what it drew then is shown till they're back, rather than
                 // what it draws on small copies of them
