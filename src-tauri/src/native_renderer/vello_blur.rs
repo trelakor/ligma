@@ -1227,8 +1227,9 @@ impl Blurrer {
 
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("ligma blur"), source: wgpu::ShaderSource::Wgsl(SHADER.into()) });
-        let with = |entry: &str, constants: &[(&str, f64)]| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let made_on = device.clone();
+        let with = move |(entry, constants): (&str, &[(&str, f64)])| {
+            made_on.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: None,
                 module: &module,
@@ -1240,13 +1241,10 @@ impl Blurrer {
         };
         // All at once, as glass takes seconds the first time, and with the
         // room DXC goes deep in
-        let programs: [(&str, &[(&str, f64)]); 7] = [("down", &[]), ("horizontal", &[]), ("vertical", &[]), ("effect", &[]), ("up", &[]), ("glass", &[]), ("glass", &[("clear", 1.0)])];
-        let with = &with;
-        let [down, horizontal, vertical, filter, up, glass, clear_glass] = std::thread::scope(|scope| {
-            programs.map(|(entry, constants)| std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(scope, move || with(entry, constants)).ok()).map(|made| made.and_then(|made| made.join().ok()))
-        });
-        let or = |made: Option<wgpu::ComputePipeline>, index: usize| made.unwrap_or_else(|| with(programs[index].0, programs[index].1));
-        Self { down: or(down, 0), horizontal: or(horizontal, 1), vertical: or(vertical, 2), filter: or(filter, 3), up: or(up, 4), glass: or(glass, 5), clear_glass: or(clear_glass, 6), between: device.create_sampler(&wgpu::SamplerDescriptor { label: Some("ligma blur between"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() }), work: None, filtered: None, needed: Default::default(), timer: vello::Timer::new(device, queue) }
+        const PROGRAMS: [(&str, &[(&str, f64)]); 7] = [("down", &[]), ("horizontal", &[]), ("vertical", &[]), ("effect", &[]), ("up", &[]), ("glass", &[]), ("glass", &[("clear", 1.0)])];
+        let mut made = super::pool::spread(PROGRAMS.len(), PROGRAMS.to_vec(), with.clone()).into_iter().zip(PROGRAMS).map(|(made, program)| made.unwrap_or_else(|| with(program)));
+        let [down, horizontal, vertical, filter, up, glass, clear_glass] = std::array::from_fn(|_| made.next().unwrap());
+        Self { down, horizontal, vertical, filter, up, glass, clear_glass, between: device.create_sampler(&wgpu::SamplerDescriptor { label: Some("ligma blur between"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() }), work: None, filtered: None, needed: Default::default(), timer: vello::Timer::new(device, queue) }
     }
 
     /// Blurs `jobs` in place in `texture`, Vello's, as the next of

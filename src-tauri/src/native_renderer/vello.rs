@@ -421,13 +421,14 @@ impl Vello {
         // Blurs' shaders are made here too, off the render thread, as they take
         // a while, which the first view with a blur would wait on
         let (renderer, blurrer) = std::thread::scope(|scope| {
-            let blurrer = scope.spawn(|| Blurrer::new(&device, &queue));
+            // It makes some itself, which goes deep
+            let blurrer = std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(scope, || Blurrer::new(&device, &queue)).map_err(|error| error.to_string())?;
             let renderer = vello::Renderer::new(
                 &device,
                 vello::RendererOptions { antialiasing_support: vello::AaSupport { area: std::env::var_os("LIGMA_NATIVE_VELLO_AREA").is_some(), msaa4: std::env::var_os("LIGMA_NATIVE_VELLO_MSAA4").is_some(), msaa8: false, msaa16: true }, ..Default::default() },
             );
-            (renderer, blurrer.join())
-        });
+            Ok::<_, String>((renderer, blurrer.join()))
+        })?;
         let renderer = renderer.map_err(|error| format!("renderer: {error}"))?;
         let blurrer = blurrer.map_err(|_| "blurs' shaders")?;
         let raw = Self::raw_device(&device)?;

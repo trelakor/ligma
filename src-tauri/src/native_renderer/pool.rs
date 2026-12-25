@@ -141,3 +141,44 @@ pub fn run<R: Send>(threads: usize, work: &(dyn Fn() -> R + Sync)) -> Vec<R> {
     drop(status);
     results.into_inner().unwrap()
 }
+
+/// `work` done on each of `items`, on up to `threads` threads made for it,
+/// with room to go deep in, and the caller's, for work that takes a second or
+/// more, as making shaders does. What each returned is in their order, none
+/// where it panicked. A thread yet to begin once the caller has run out of
+/// items is let go, never waited for: with every core busy, starting eight
+/// took up to two seconds
+pub fn spread<T: Send + 'static, R: Send + 'static>(threads: usize, items: Vec<T>, work: impl Fn(T) -> R + Send + Sync + 'static) -> Vec<Option<R>> {
+    let mut results: Vec<Option<R>> = items.iter().map(|_| None).collect();
+    let (left, work) = (Arc::new(Mutex::new(items.into_iter().enumerate())), Arc::new(work));
+    let (send, done) = channel();
+    let step = move || {
+        let Some((index, item)) = left.lock().unwrap().next() else { return false };
+        let _ = send.send((index, std::panic::catch_unwind(AssertUnwindSafe(|| work(item))).ok()));
+        true
+    };
+    for _ in 1..threads.min(results.len()) {
+        let step = step.clone();
+        let _ = std::thread::Builder::new().name("ligma maker".into()).stack_size(64 << 20).spawn(move || while step() {});
+    }
+    while step() {}
+    for _ in 0..results.len() {
+        let Ok((index, result)) = done.recv() else { break };
+        results[index] = result;
+    }
+    results
+}
+
+#[cfg(test)]
+mod tests {
+    /// Each item's done once, in order, and one that panics loses no other
+    #[test]
+    fn spread_over_threads() {
+        let done = super::spread(4, (0..100).collect(), |n: i32| {
+            assert!(n != 40);
+            n * 2
+        });
+        assert_eq!(done, (0..100).map(|n| (n != 40).then_some(n * 2)).collect::<Vec<_>>());
+        assert_eq!(super::spread(4, Vec::<i32>::new(), |n| n), []);
+    }
+}

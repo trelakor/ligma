@@ -615,6 +615,29 @@ fn whats_drawn_is_read_elsewhere() {
     .unwrap();
 }
 
+/// How long Vello takes to start, beside `LIGMA_VISUAL_BUSY` threads that
+/// keep the processor busy
+#[test]
+#[ignore = "only says how long things take"]
+fn starting() {
+    let busy = std::env::var("LIGMA_VISUAL_BUSY").ok().and_then(|threads| threads.parse().ok()).unwrap_or(0);
+    let gpu = Gpu::new(&Device::open().unwrap(), 64, 64).unwrap();
+    let stop = AtomicBool::new(false);
+    let took: Vec<f64> = std::thread::scope(|scope| {
+        for _ in 0..busy {
+            scope.spawn(|| while !stop.load(Ordering::Relaxed) { std::hint::spin_loop() });
+        }
+        let took = (0..8).map(|_| {
+            let began = Instant::now();
+            super::super::super::vello::start(&gpu.device, gpu.adapters.vello.clone(), None).recv().unwrap().unwrap();
+            began.elapsed().as_secs_f64() * 1000.0
+        }).collect();
+        stop.store(true, Ordering::Relaxed);
+        took
+    });
+    println!("Vello started beside {busy} busy threads: {}", spread(took));
+}
+
 /// None of the images a file has as it opens is copied to the GPU by the
 /// render thread, which draws nothing meanwhile
 #[test]

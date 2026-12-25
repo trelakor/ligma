@@ -471,7 +471,7 @@ impl WgpuEngine {
     ) {
         use std::num::NonZeroUsize;
 
-        if let Some(mut new_shaders) = self.shaders_to_initialise.take() {
+        if let Some(new_shaders) = self.shaders_to_initialise.take() {
             let num_threads = num_threads
                 .map(NonZeroUsize::get)
                 .unwrap_or_else(|| {
@@ -484,61 +484,36 @@ impl WgpuEngine {
                 })
                 .min(new_shaders.len());
             log::info!("Initialising shader modules in parallel using {num_threads} threads");
-            let remainder = new_shaders.split_off(num_threads);
+            // Ligma: this thread makes them too, and those made for it aren't
+            // joined, as one can take seconds to begin with every core busy
+            let count = new_shaders.len();
             let (tx, rx) = std::sync::mpsc::channel::<(ShaderId, WgpuShader)>();
-
-            // We expect each initialisation to take much longer than acquiring a lock, so we just
-            // use a mutex for our work queue
-            let work_queue = std::sync::Mutex::new(remainder.into_iter());
-            let work_queue = &work_queue;
-            std::thread::scope(|scope| {
-                let pipeline_cache = self.pipeline_cache.as_ref();
-                let tx = tx;
-                new_shaders
-                    .into_iter()
-                    .map(|it| {
-                        let tx = tx.clone();
-                        std::thread::Builder::new()
-                            .name("Vello shader initialisation worker thread".into())
-                            .spawn_scoped(scope, move || {
-                                let shader = Self::create_compute_pipeline(
-                                    device,
-                                    it.label,
-                                    it.wgsl,
-                                    it.entries,
-                                    pipeline_cache,
-                                );
-                                // We know the rx can only be closed if all the tx references are dropped
-                                tx.send((it.shader_id, shader)).unwrap();
-                                while let Ok(mut guard) = work_queue.lock() {
-                                    if let Some(value) = guard.next() {
-                                        drop(guard);
-                                        let shader = Self::create_compute_pipeline(
-                                            device,
-                                            value.label,
-                                            value.wgsl,
-                                            value.entries,
-                                            pipeline_cache,
-                                        );
-                                        tx.send((value.shader_id, shader)).unwrap();
-                                    } else {
-                                        break;
-                                    }
-                                }
-                                // Another thread panicked or we finished.
-                                // If another thread panicked, we ignore that here and finish our processing
-                                drop(tx);
-                            })
-                            .expect("failed to spawn thread");
-                    })
-                    .for_each(drop);
-                // Drop the initial sender, to mean that there will be no more senders if and only if all other threads have finished
-                drop(tx);
-
-                while let Ok((id, value)) = rx.recv() {
-                    self.shaders[id.0].wgpu = Some(value);
-                }
-            });
+            let work_queue = std::sync::Arc::new(std::sync::Mutex::new(new_shaders.into_iter()));
+            let (device, pipeline_cache) = (device.clone(), self.pipeline_cache.clone());
+            let work = move || loop {
+                let next = work_queue.lock().unwrap().next();
+                let Some(value) = next else { break };
+                let shader = Self::create_compute_pipeline(
+                    &device,
+                    value.label,
+                    value.wgsl,
+                    value.entries,
+                    pipeline_cache.as_ref(),
+                );
+                let _ = tx.send((value.shader_id, shader));
+            };
+            for _ in 1..num_threads {
+                let _ = std::thread::Builder::new()
+                    .name("Vello shader initialisation worker thread".into())
+                    .stack_size(64 << 20)
+                    .spawn(work.clone());
+            }
+            // Dropped once it's out of shaders, so a thread that panics with
+            // one ends the wait below
+            work();
+            for (id, value) in rx.iter().take(count) {
+                self.shaders[id.0].wgpu = Some(value);
+            }
         }
     }
 

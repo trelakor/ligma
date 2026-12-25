@@ -595,21 +595,21 @@ impl Node {
 
 /// Parses nodes' paths on all cores: text outlines make up most of a page
 fn parse_all(raw: Vec<RawNode>) -> Vec<Node> {
-    let threads = super::cores().clamp(1, 16);
-    let chunk = raw.len().div_ceil(threads).max(1);
+    let threads = super::cores().clamp(1, super::pool::MOST);
+    // Smaller than a share each, as a thread may begin late or not at all
+    let chunk = raw.len().div_ceil(threads * 4).max(16);
     let mut raw = raw;
     let mut chunks = Vec::new();
     while !raw.is_empty() {
         let rest = raw.split_off(chunk.min(raw.len()));
         chunks.push(std::mem::replace(&mut raw, rest));
     }
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = chunks
-            .into_iter()
-            .map(|chunk| scope.spawn(move || chunk.into_iter().map(Node::parse).collect::<Vec<_>>()))
-            .collect();
-        handles.into_iter().flat_map(|handle| handle.join().unwrap_or_default()).collect()
-    })
+    let threads = threads.min(chunks.len());
+    let left = std::sync::Mutex::new(chunks.into_iter().enumerate());
+    let next = || left.lock().unwrap().next();
+    let mut parsed: Vec<(usize, Vec<Node>)> = super::pool::run(threads, &|| std::iter::from_fn(next).map(|(index, chunk)| (index, chunk.into_iter().map(Node::parse).collect())).collect::<Vec<_>>()).into_iter().flatten().collect();
+    parsed.sort_unstable_by_key(|&(index, _)| index);
+    parsed.into_iter().flat_map(|(_, nodes)| nodes).collect()
 }
 
 const NOISE_OCTAVES: usize = 36;
