@@ -1398,8 +1398,11 @@ fn figma_places(dx: vec2<f32>, dy: vec2<f32>, at: vec2<f32>) -> FigmaPlaces {
 // Ligma: how much of the 4 samples at `x` and `y`, each smoothed between the
 // texels around it, is texel `at`
 fn figma_near(x: vec4<f32>, y: vec4<f32>, at: vec2<f32>) -> f32 {
-    let none = vec4(0.0);
-    return dot(max(none, 1.0 - abs(x - at.x)), max(none, 1.0 - abs(y - at.y)));
+    return dot(figma_tent(x - at.x), figma_tent(y - at.y));
+}
+
+fn figma_tent(away: vec4<f32>) -> vec4<f32> {
+    return max(vec4(0.0), 1.0 - abs(away));
 }
 
 // Ligma: `at`, along one axis of an image that repeats, from the middle of its
@@ -1414,6 +1417,30 @@ fn figma_least(at: array<vec4<f32>, 4>) -> f32 {
     return min(min(least.x, least.y), min(least.z, least.w));
 }
 
+// Ligma: how far the places in every other row or column, where they're `along`
+// it, are moved: half of `extent`
+fn figma_moved(along: vec4<f32>, length: f32, extent: f32) -> vec4<f32> {
+    return fract(floor(along / length) * 0.5) * extent;
+}
+
+// Ligma: the sum of 4 places on an image, each smoothed between the texels
+// around it
+fn figma_mixed(image: CmdImage, x: vec4<f32>, y: vec4<f32>) -> vec4<f32> {
+    let i = floor(x);
+    let j = floor(y);
+    let f = x - i;
+    let g = y - j;
+    let one = vec4(1.0);
+    let a = figma_colors(image, figma_load(image, i, j), i, j);
+    let b = figma_colors(image, figma_load(image, i + one, j), i + one, j);
+    let c = figma_colors(image, figma_load(image, i, j + one), i, j + one);
+    let d = figma_colors(image, figma_load(image, i + one, j + one), i + one, j + one);
+    return mix(mix(a[0], b[0], f.x), mix(c[0], d[0], f.x), g.x)
+        + mix(mix(a[1], b[1], f.y), mix(c[1], d[1], f.y), g.y)
+        + mix(mix(a[2], b[2], f.z), mix(c[2], d[2], f.z), g.z)
+        + mix(mix(a[3], b[3], f.w), mix(c[3], d[3], f.w), g.w);
+}
+
 // Ligma: `figma_sample` of texels smoothed into each other, as Figma's canvas
 // shows a pattern's tile. Each texel's taken once
 fn figma_smoothed(image: CmdImage, at: vec2<f32>) -> vec4<f32> {
@@ -1421,13 +1448,15 @@ fn figma_smoothed(image: CmdImage, at: vec2<f32>) -> vec4<f32> {
     let e = image.extents;
     let g = image.gap;
     if image.quality == IMAGE_QUALITY_SMOOTHED_ROWS {
-        for (var i = 0u; i < 4u; i += 1u) {
-            places.x[i] += fract(floor(places.y[i] / e.y) * 0.5) * e.x;
-        }
+        places.x[0] += figma_moved(places.y[0], e.y, e.x);
+        places.x[1] += figma_moved(places.y[1], e.y, e.x);
+        places.x[2] += figma_moved(places.y[2], e.y, e.x);
+        places.x[3] += figma_moved(places.y[3], e.y, e.x);
     } else if image.quality == IMAGE_QUALITY_SMOOTHED_COLUMNS {
-        for (var i = 0u; i < 4u; i += 1u) {
-            places.y[i] += fract(floor(places.x[i] / e.x) * 0.5) * e.y;
-        }
+        places.y[0] += figma_moved(places.x[0], e.x, e.y);
+        places.y[1] += figma_moved(places.x[1], e.x, e.y);
+        places.y[2] += figma_moved(places.x[2], e.x, e.y);
+        places.y[3] += figma_moved(places.x[3], e.x, e.y);
     }
     let x = array(figma_into(places.x[0], e.x, g.x), figma_into(places.x[1], e.x, g.x), figma_into(places.x[2], e.x, g.x), figma_into(places.x[3], e.x, g.x));
     let y = array(figma_into(places.y[0], e.y, g.y), figma_into(places.y[1], e.y, g.y), figma_into(places.y[2], e.y, g.y), figma_into(places.y[3], e.y, g.y));
@@ -1438,13 +1467,22 @@ fn figma_smoothed(image: CmdImage, at: vec2<f32>) -> vec4<f32> {
     // Far apart, as zoomed far out, or those in one row are from those in
     // the next, which is moved, each is smoothed by itself
     if any(size > vec2(8u)) {
-        for (var i = 0u; i < 16u; i += 1u) {
-            let t = vec2(x[i / 4u][i % 4u], y[i / 4u][i % 4u]);
-            let texel = floor(t);
-            let f = t - texel;
-            let top = mix(figma_texel(image, texel), figma_texel(image, texel + vec2(1.0, 0.0)), f.x);
-            let bottom = mix(figma_texel(image, texel + vec2(0.0, 1.0)), figma_texel(image, texel + vec2(1.0, 1.0)), f.x);
-            sum += mix(top, bottom, f.y);
+        sum = figma_mixed(image, x[0], y[0]) + figma_mixed(image, x[1], y[1]) + figma_mixed(image, x[2], y[2]) + figma_mixed(image, x[3], y[3]);
+        return sum / 16.0;
+    }
+    // Each 4 places are two across by two down where it isn't turned, so how
+    // much of them is a texel is that of its column by that of its row
+    if image.quality == IMAGE_QUALITY_SMOOTHED && image.matrx.y == 0.0 && image.matrx.z == 0.0 {
+        let left = vec4(x[0].x, x[1].x, x[2].x, x[3].x) - first.x;
+        let right = vec4(x[0].y, x[1].y, x[2].y, x[3].y) - first.x;
+        let top = vec4(y[0].x, y[1].x, y[2].x, y[3].x) - first.y;
+        let bottom = vec4(y[0].z, y[1].z, y[2].z, y[3].z) - first.y;
+        for (var j = 0u; j < size.y; j += 1u) {
+            let down = figma_tent(top - f32(j)) + figma_tent(bottom - f32(j));
+            for (var i = 0u; i < size.x; i += 1u) {
+                let across = figma_tent(left - f32(i)) + figma_tent(right - f32(i));
+                sum += figma_texel(image, first + vec2(f32(i), f32(j))) * dot(across, down);
+            }
         }
         return sum / 16.0;
     }
@@ -1458,24 +1496,54 @@ fn figma_smoothed(image: CmdImage, at: vec2<f32>) -> vec4<f32> {
     return sum / 16.0;
 }
 
-// Ligma: 1 for each of 16 samples that's at `edge` or past it along one axis
-fn figma_past(at: array<vec4<f32>, 4>, edge: f32) -> array<vec4<f32>, 4> {
+// Ligma: a bit for each of 16 samples, 4 for each 4 of `figma_places`, that's
+// at `edge` or past it along one axis
+fn figma_past(at: array<vec4<f32>, 4>, edge: f32) -> u32 {
     let edges = vec4(edge);
-    return array(step(edges, at[0]), step(edges, at[1]), step(edges, at[2]), step(edges, at[3]));
+    let bits = vec4(1u, 2u, 4u, 8u);
+    return dot(vec4<u32>(at[0] >= edges), bits) | (dot(vec4<u32>(at[1] >= edges), bits) << 4u)
+        | (dot(vec4<u32>(at[2] >= edges), bits) << 8u) | (dot(vec4<u32>(at[3] >= edges), bits) << 12u);
 }
 
-fn figma_count(a: array<vec4<f32>, 4>) -> f32 {
-    return dot(a[0] + a[1] + a[2] + a[3], vec4(1.0));
+// Ligma: `figma_past` of the edges that much of a pixel from its middle, for
+// an image that isn't turned: across, down, and across and down again. Along
+// either axis the samples are at 8 places an eighth of a pixel apart, two at
+// each, and these are the bits of those from each place on
+fn figma_past_flat(t: vec4<f32>) -> vec4<u32> {
+    let from_ = vec4<u32>(clamp(ceil(t * 8.0 + 3.5), vec4(0.0), vec4(8.0)));
+    let across = vec4(0xfaffffffu, 0xaafafafau, 0xa0aaaaaau, 0x00a0a0a0u);
+    let down = vec4(0xfffcffffu, 0xfcccffccu, 0xccc0ccccu, 0xc000cc00u);
+    let half_ = min(from_ >> vec4(1u), vec4(3u));
+    let bits = vec4(across[half_.x], down[half_.y], across[half_.z], down[half_.w]) >> ((from_ & vec4(1u)) << vec4(4u));
+    return select(bits & vec4(0xffffu), vec4(0u), from_ == vec4(8u));
 }
 
-fn figma_both(a: array<vec4<f32>, 4>, b: array<vec4<f32>, 4>) -> f32 {
-    return dot(a[0], b[0]) + dot(a[1], b[1]) + dot(a[2], b[2]) + dot(a[3], b[3]);
+// Ligma: an image over a pixel, and which of the 16 places in it it isn't
+// clear at, 4 bits for each 4 of `figma_places`, where that's asked for
+struct FigmaSample {
+    color: vec4<f32>,
+    shown: u32,
+}
+
+// Ligma: `alpha`s of 4 places, a bit for each that isn't clear
+fn figma_bits(alpha: vec4<f32>) -> u32 {
+    return dot(vec4<u32>(alpha > vec4(0.0)), vec4(1u, 2u, 4u, 8u));
+}
+
+fn figma_count(places: u32) -> f32 {
+    return f32(countOneBits(places));
+}
+
+// Ligma: those in a row of texels of these alphas that aren't on a clear one
+fn figma_row(columns: vec3<u32>, alpha: vec3<f32>) -> u32 {
+    let shown = select(vec3(0u), columns, alpha > vec3(0.0));
+    return shown.x | shown.y | shown.z;
 }
 
 // Ligma: an image as Figma's canvas shows it: each pixel's the average of
 // nearest texels at 16 places in it, a turned square of 4 in each quarter,
 // or where that'd miss texels, of enough in a grid to take each
-fn figma_sample(image: CmdImage, at: vec2<f32>) -> vec4<f32> {
+fn figma_sample(image: CmdImage, at: vec2<f32>, asked: bool) -> FigmaSample {
     let dx = image.matrx.xy;
     let dy = image.matrx.zw;
     // A pixel's width in texels across each axis's texel edges
@@ -1489,12 +1557,9 @@ fn figma_sample(image: CmdImage, at: vec2<f32>) -> vec4<f32> {
     // Figma takes at as few places
     let few = max(w.x, w.y) <= 4.0;
     if image.quality >= IMAGE_QUALITY_SMOOTHED_ROWS && (few || image.x_extend_mode == EXTEND_REPEAT) {
-        return figma_smoothed(image, at);
+        return FigmaSample(figma_smoothed(image, at), 0xffffu);
     }
     if few {
-        let places = figma_places(dx, dy, uv);
-        let x = places.x;
-        let y = places.y;
         // Where they fall on three texels each way at most, each of those is
         // taken once for as many as fall on it. A little further than they
         // go, as none may be rounded past them
@@ -1502,46 +1567,59 @@ fn figma_sample(image: CmdImage, at: vec2<f32>) -> vec4<f32> {
         let first = floor(uv - reach);
         let size = floor(uv + reach) - first;
         if all(size == vec2(0.0)) {
-            return figma_texel(image, first);
+            return FigmaSample(figma_texel(image, first), 0xffffu);
         }
         if all(size <= vec2(2.0)) {
-            // How many fall on each comes from how many are past each edge
-            // between them, and past both of a corner, in far fewer steps
-            // than looking for each
-            let x1 = figma_past(x, first.x + 1.0);
-            let y1 = figma_past(y, first.y + 1.0);
-            let column = figma_count(x1);
-            let row = figma_count(y1);
-            let corner = figma_both(x1, y1);
-            // Those of a third column and row, and past both edges with each
-            var column2 = 0.0;
-            var row2 = 0.0;
-            var right = 0.0;
-            var below = 0.0;
-            var last = 0.0;
-            let more = any(size > vec2(1.0));
-            if more {
-                let x2 = figma_past(x, first.x + 2.0);
-                let y2 = figma_past(y, first.y + 2.0);
-                column2 = figma_count(x2);
-                row2 = figma_count(y2);
-                right = figma_both(x2, y1);
-                below = figma_both(x1, y2);
-                last = figma_both(x2, y2);
+            // Which fall on each comes from which are past each edge between
+            // them, in far fewer steps than looking for each
+            let edges = vec4(first + 1.0, first + 2.0);
+            var past: vec4<u32>;
+            if dx.y == 0.0 && dy.x == 0.0 && dx.x > 0.0 && dy.y > 0.0 {
+                past = figma_past_flat((edges - uv.xyxy) / vec4(dx.x, dy.y, dx.x, dy.y));
+            } else {
+                let places = figma_places(dx, dy, uv);
+                past = vec4(figma_past(places.x, edges.x), figma_past(places.y, edges.y), figma_past(places.x, edges.z), figma_past(places.y, edges.w));
             }
-            sum = figma_texel(image, first) * (16.0 - column - row + corner);
-            sum += figma_texel(image, first + vec2(1.0, 0.0)) * (column - column2 - corner + right);
-            sum += figma_texel(image, first + vec2(0.0, 1.0)) * (row - row2 - corner + below);
-            sum += figma_texel(image, first + vec2(1.0, 1.0)) * (corner - right - below + last);
-            if more {
-                sum += figma_texel(image, first + vec2(2.0, 0.0)) * (column2 - right);
-                sum += figma_texel(image, first + vec2(2.0, 1.0)) * (right - last);
-                sum += figma_texel(image, first + vec2(0.0, 2.0)) * (row2 - below);
-                sum += figma_texel(image, first + vec2(1.0, 2.0)) * (below - last);
-                sum += figma_texel(image, first + vec2(2.0, 2.0)) * last;
+            let columns = vec3(0xffffu ^ past.x, past.x & ~past.z, past.z);
+            let rows = vec3(0xffffu ^ past.y, past.y & ~past.w, past.w);
+            let t00 = figma_texel(image, first);
+            let t10 = figma_texel(image, first + vec2(1.0, 0.0));
+            let t01 = figma_texel(image, first + vec2(0.0, 1.0));
+            let t11 = figma_texel(image, first + vec2(1.0, 1.0));
+            sum = t00 * figma_count(columns.x & rows.x);
+            sum += t10 * figma_count(columns.y & rows.x);
+            sum += t01 * figma_count(columns.x & rows.y);
+            sum += t11 * figma_count(columns.y & rows.y);
+            var least = min(min(t00.a, t10.a), min(t01.a, t11.a));
+            // Of the third column, the third row, and the corner of both
+            var ends = vec3(0.0);
+            var sides = vec2(0.0);
+            if any(size > vec2(1.0)) {
+                let t20 = figma_texel(image, first + vec2(2.0, 0.0));
+                let t21 = figma_texel(image, first + vec2(2.0, 1.0));
+                let t02 = figma_texel(image, first + vec2(0.0, 2.0));
+                let t12 = figma_texel(image, first + vec2(1.0, 2.0));
+                let t22 = figma_texel(image, first + vec2(2.0, 2.0));
+                sum += t20 * figma_count(columns.z & rows.x);
+                sum += t21 * figma_count(columns.z & rows.y);
+                sum += t02 * figma_count(columns.x & rows.z);
+                sum += t12 * figma_count(columns.y & rows.z);
+                sum += t22 * figma_count(columns.z & rows.z);
+                ends = vec3(t20.a, t21.a, t22.a);
+                sides = vec2(t02.a, t12.a);
+                least = min(least, min(min(ends.x, min(ends.y, ends.z)), min(sides.x, sides.y)));
             }
-            return sum / 16.0;
+            var shown = 0xffffu;
+            if asked && least <= 0.0 && sum.a > 0.0 {
+                shown = figma_row(columns, vec3(t00.a, t10.a, ends.x)) & rows.x;
+                shown |= figma_row(columns, vec3(t01.a, t11.a, ends.y)) & rows.y;
+                shown |= figma_row(columns, vec3(sides, ends.z)) & rows.z;
+            }
+            return FigmaSample(sum / 16.0, shown);
         }
+        let places = figma_places(dx, dy, uv);
+        let x = places.x;
+        let y = places.y;
         // All loaded together, as one after another each waits for the last
         let raw0 = figma_load(image, x[0], y[0]);
         let raw1 = figma_load(image, x[1], y[1]);
@@ -1555,7 +1633,14 @@ fn figma_sample(image: CmdImage, at: vec2<f32>) -> vec4<f32> {
         sum = sum + four1[0] + four1[1] + four1[2] + four1[3];
         sum = sum + four2[0] + four2[1] + four2[2] + four2[3];
         sum = sum + four3[0] + four3[1] + four3[2] + four3[3];
-        return sum / 16.0;
+        var shown = 0xffffu;
+        if asked {
+            shown = figma_bits(vec4(four0[0].a, four0[1].a, four0[2].a, four0[3].a));
+            shown |= figma_bits(vec4(four1[0].a, four1[1].a, four1[2].a, four1[3].a)) << 4u;
+            shown |= figma_bits(vec4(four2[0].a, four2[1].a, four2[2].a, four2[3].a)) << 8u;
+            shown |= figma_bits(vec4(four3[0].a, four3[1].a, four3[2].a, four3[3].a)) << 12u;
+        }
+        return FigmaSample(sum / 16.0, shown);
     }
     let n = vec2<u32>(clamp(ceil(w), vec2(4.0), vec2(16.0)));
     for (var j = 0u; j < n.y; j += 1u) {
@@ -1571,28 +1656,17 @@ fn figma_sample(image: CmdImage, at: vec2<f32>) -> vec4<f32> {
             sum = select(sum, sum + four[3], k + 3u < n.x);
         }
     }
-    return sum / f32(n.x * n.y);
+    return FigmaSample(sum / f32(n.x * n.y), 0xffffu);
 }
 
 #ifdef apart
-// Ligma: which of a pixel's samples, laid out as `ms_mask` is, have some of
-// the image, with the pixel's middle at `at` on it. The places
-// `figma_sample` takes texels at are those shapes' edges are cut at
-fn figma_shown(image: CmdImage, at: vec2<f32>) -> u32 {
-    let places = figma_places(image.matrx.xy, image.matrx.zw, at - 1.0 / 256.0);
-    var ordered = 0u;
-    for (var i = 0u; i < 4u; i += 1u) {
-        let x = places.x[i];
-        let y = places.y[i];
-        let shown = vec4<u32>(vec4(
-            figma_texel(image, vec2(x.x, y.x)).a,
-            figma_texel(image, vec2(x.y, y.y)).a,
-            figma_texel(image, vec2(x.z, y.z)).a,
-            figma_texel(image, vec2(x.w, y.w)).a,
-        ) > vec4(0.0));
-        ordered |= (shown.x | (shown.y << 1u) | (shown.z << 8u) | (shown.w << 9u)) << (2u * i);
-    }
-    return ms_from_ordered(ordered);
+// Ligma: the samples of a pixel `figma_sample` has an image not clear at
+fn figma_shown(shown: u32) -> u32 {
+    // Of each 4, the first two are in the upper 8 and the others in the lower
+    var halves = vec2(shown, shown >> 2u) & vec2(0x3333u);
+    halves = (halves | (halves >> vec2(2u))) & vec2(0x0f0fu);
+    halves = (halves | (halves >> vec2(4u))) & vec2(0xffu);
+    return ms_from_ordered(halves.x | (halves.y << 8u));
 }
 #endif
 
@@ -2456,41 +2530,44 @@ fn main(
                         }
                     }
                     case IMAGE_QUALITY_HIGH, IMAGE_QUALITY_SILHOUETTE, IMAGE_QUALITY_SMOOTHED, IMAGE_QUALITY_SMOOTHED_ROWS, IMAGE_QUALITY_SMOOTHED_COLUMNS: {
-                        // Ligma: each pixel's sampled before any is drawn, so
-                        // their loads are in flight together
-                        var sampled: array<vec4<f32>, PIXELS_PER_THREAD>;
-                        for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
-                            if area[i] == 0.0 {
-                                continue;
-                            }
-                            let my_xy = vec2(xy.x + f32(i) + 0.5, xy.y + 0.5);
-                            sampled[i] = figma_sample(image, image.matrx.xy * my_xy.x + image.matrx.zw * my_xy.y + image.xlat);
-                        }
                         let alpha = select(image.alpha, 1.0, image.quality == IMAGE_QUALITY_SILHOUETTE);
+                        var asked = false;
+                        // Ligma: the samples each pixel's in, two in each word,
+                        // as an array written by index is kept in memory
+                        var shown = vec2(0xffffffffu);
 #ifdef apart
                         // Ligma: along its own edge it's only in some of a
                         // pixel's samples, as shapes are along theirs, so
                         // what's drawn over it along the same edge, as its
                         // inner shadow is, shows none of it
                         let texels = max(length(vec2(image.matrx.x, image.matrx.z)), length(vec2(image.matrx.y, image.matrx.w)));
-                        if clip_depth == track_depth && texels <= 4.0 && image.quality <= IMAGE_QUALITY_SILHOUETTE {
-                            for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
-                                if sampled[i].a <= 0.0 || sampled[i].a >= OPAQUE {
-                                    continue;
-                                }
-                                let my_xy = vec2(xy.x + f32(i) + 0.5, xy.y + 0.5);
-                                let shown = figma_shown(image, image.matrx.xy * my_xy.x + image.matrx.zw * my_xy.y + image.xlat);
-                                if shown != MS_ALL && shown != 0u {
-                                    sampled[i] *= 16.0 / f32(countOneBits(shown));
-                                    ms_mask[i] &= shown;
-                                    partly = true;
-                                }
-                            }
-                        }
+                        asked = clip_depth == track_depth && texels <= 4.0 && image.quality <= IMAGE_QUALITY_SILHOUETTE;
 #endif
                         for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
-                            fg[i] = pixel_format(sampled[i] * alpha, image.format);
+                            if area[i] == 0.0 {
+                                continue;
+                            }
+                            let my_xy = vec2(xy.x + f32(i) + 0.5, xy.y + 0.5);
+                            let one = figma_sample(image, image.matrx.xy * my_xy.x + image.matrx.zw * my_xy.y + image.xlat, asked);
+                            var color = one.color * alpha;
+#ifdef apart
+                            if one.shown != 0xffffu && one.shown != 0u {
+                                color *= 16.0 / f32(countOneBits(one.shown));
+                                let clear = ~((figma_shown(one.shown) ^ MS_ALL) >> ((i & 1u) * 4u));
+                                shown &= select(vec2(clear, 0xffffffffu), vec2(0xffffffffu, clear), i > 1u);
+                            }
+#endif
+                            fg[i] = pixel_format(color, image.format);
                         }
+#ifdef apart
+                        if any(shown != vec2(0xffffffffu)) {
+                            ms_mask[0] &= shown.x;
+                            ms_mask[1] &= shown.x << 4u;
+                            ms_mask[2] &= shown.y;
+                            ms_mask[3] &= shown.y << 4u;
+                            partly = true;
+                        }
+#endif
                     }
                 }
                 paints = true;
