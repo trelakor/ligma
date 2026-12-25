@@ -1976,7 +1976,7 @@ impl Screen {
             queue: queue.clone(),
             protected_context: Protected::No,
         };
-        let spares = super::spares::keep();
+        let spares = super::spares::keep(&device.device)?;
         // Room for every program the overlay needs, as past Skia's 256 they're
         // made again here, on the thread that shows every frame
         let mut options = gpu::ContextOptions::new();

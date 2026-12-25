@@ -1751,7 +1751,7 @@ impl Gpu {
         let fence: ID3D12Fence = unsafe { device.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(|error| format!("fence: {error}"))?;
         let memory = device.adapter.cast::<IDXGIAdapter3>().ok();
         let backend = BackendContext { adapter: device.adapter.clone(), device: device.device.clone(), queue: queue.clone(), memory_allocator: Some(super::committed::allocator(&device.device, &queue)), protected_context: Protected::No };
-        let spares = super::spares::keep();
+        let spares = super::spares::keep(&device.device)?;
         // Room for every program a file needs, as past Skia's 256 they were
         // made again while panning
         let mut options = gpu::ContextOptions::new();

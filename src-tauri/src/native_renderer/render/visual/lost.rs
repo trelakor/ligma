@@ -5,13 +5,13 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use windows::core::Interface;
-use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Device5};
+use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory4};
 
 use super::super::super::present::Device;
 use super::super::super::validation::EXPECTED;
 use super::super::super::vello::FAIL_START;
-use super::super::{FAIL_VELLO, LOSE_VELLO, STOP_VELLO};
+use super::super::{Gpu, FAIL_VELLO, LOSE_VELLO, STOP_VELLO};
 use super::stage::{Fixture, Stage};
 use super::{data, near, Look};
 
@@ -73,6 +73,36 @@ fn removed() {
     println!("lost::removed: handles and threads at rest: {held:?}");
     let grew = held[held.len() - 1].0.saturating_sub(held[1].0);
     assert!(grew < 60, "lost::removed: {grew} handles left behind: {held:?}");
+}
+
+/// Skia uses what it makes without asking whether it was, so on a GPU that's
+/// gone there's something for each, of any size it grows to
+#[test]
+fn spared() {
+    super::close();
+    let device = Device::open().unwrap();
+    let gpu = Gpu::new(&device, 64, 64).unwrap();
+    let on = &device.device;
+    *EXPECTED.lock().unwrap() = Some(Vec::new());
+    unsafe { on.cast::<ID3D12Device5>().unwrap().RemoveDevice() }
+    let direct = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    let allocator: ID3D12CommandAllocator = unsafe { on.CreateCommandAllocator(direct) }.expect("an allocator");
+    let _: ID3D12GraphicsCommandList = unsafe { on.CreateCommandList(0, direct, &allocator, None) }.expect("a list");
+    let _: ID3D12Fence = unsafe { on.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.expect("a fence");
+    let kinds = [D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_DESCRIPTOR_HEAP_TYPE_DSV];
+    for (at, kind) in kinds.into_iter().enumerate() {
+        for size in [32, 256, 2048] {
+            for flags in [D3D12_DESCRIPTOR_HEAP_FLAG_NONE, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE].into_iter().take(if at < 2 { 2 } else { 1 }) {
+                let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: kind, NumDescriptors: size, Flags: flags, NodeMask: 0 };
+                let made: windows::core::Result<ID3D12DescriptorHeap> = unsafe { on.CreateDescriptorHeap(&desc) };
+                assert!(made.is_ok(), "no heap of {size} of {kind:?} {flags:?}: {made:?}");
+            }
+        }
+    }
+    // Neither does one that starts on it crash
+    assert!(Gpu::new(&device, 64, 64).is_err(), "started on a GPU that's gone");
+    drop(gpu);
+    EXPECTED.lock().unwrap().take();
 }
 
 /// How many of its tiles Skia drew
