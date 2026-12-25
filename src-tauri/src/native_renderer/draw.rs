@@ -1659,13 +1659,18 @@ pub(super) fn pattern_shader(kit: &Kit, image: &Image, gap: [f32; 2], moved: [bo
     let mut to_device = *ctm;
     to_device.post_scale((px, px), None);
     to_device.pre_concat(local);
-    let back = to_device.invert()?;
+    smoothed(kit, image, TileMode::Repeat, gap, moved, local, &to_device.invert()?)
+}
+
+/// `image`, placed by `local`, taken at 16 places in each pixel, each
+/// smoothed between its texels. `back` is from pixels to those
+fn smoothed(kit: &Kit, image: &Image, tile: TileMode, gap: [f32; 2], moved: [bool; 2], local: &Matrix, back: &Matrix) -> Option<Shader> {
     // Column major
     let footprint = [back.scale_x(), back.skew_y(), back.skew_x(), back.scale_y()];
     let moved = moved.map(|moved| moved as u32 as f32);
     let effect = kit.smoothed.as_ref()?;
     let nearest = SamplingOptions::new(FilterMode::Nearest, MipmapMode::None);
-    let child = image.to_shader((TileMode::Repeat, TileMode::Repeat), nearest, None)?;
+    let child = image.to_shader((tile, tile), nearest, None)?;
     let uniforms: Vec<u8> = footprint.iter().chain(&[image.width() as f32, image.height() as f32]).chain(&gap).chain(&moved).flat_map(|v| v.to_le_bytes()).collect();
     effect.make_shader(Data::new_copy(&uniforms), &[child.into()], Some(local))
 }
@@ -1689,12 +1694,8 @@ pub(super) fn effect_shader(kit: &Kit, image: &Image, at: Rect, ctm: &Matrix, px
         return image.to_shader((TileMode::Clamp, TileMode::Clamp), sampled(image, FilterMode::Linear, MipmapMode::Linear), &local);
     }
     if aa {
-        if let (Some(effect), Some(back)) = (&kit.boxed, to_device.invert()) {
-            let child = image.to_shader((TileMode::Clamp, TileMode::Clamp), linear, None)?;
-            // Column major
-            let footprint = [back.scale_x(), back.skew_y(), back.skew_x(), back.scale_y()];
-            let uniforms: Vec<u8> = footprint.iter().flat_map(|v| v.to_le_bytes()).collect();
-            return effect.make_shader(Data::new_copy(&uniforms), &[child.into()], Some(&local));
+        if let (Some(_), Some(back)) = (&kit.smoothed, to_device.invert()) {
+            return smoothed(kit, image, TileMode::Clamp, [0.0; 2], [false; 2], &local, &back);
         }
     }
     image.to_shader((TileMode::Clamp, TileMode::Clamp), linear, &local)

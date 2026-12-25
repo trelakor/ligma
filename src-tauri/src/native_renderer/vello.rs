@@ -1723,6 +1723,10 @@ const SIMPLIFY_MOST: usize = 4096;
 /// The same for a path simplified once for every place it's drawn, as a
 /// text's is, whose thousands of glyph contours come to a few pixels far out
 const SIMPLIFY_KEPT_MOST: usize = 1 << 17;
+
+/// Of how an image is sampled, as encoded: Ligma's shaders smooth its texels
+/// into each other, as Figma does those of patterns and what effects drew
+const SMOOTHED: u32 = 1 << 17;
 /// Points of one of its lines, flattened, past which it's left as it is
 const SIMPLIFY_POINTS: usize = 16384;
 /// Parts of a shape past which `simplified` thins it however thin it is
@@ -3879,7 +3883,9 @@ impl<'a> Encoder<'a> {
         let transforms = self.scene.encoding().transforms.len();
         self.fill(Fill::NonZero, affine(&self.m), &peniko::Brush::Image(brush), Some(local), &at);
         let skia = Path::rect(Rect::new(at.x0 as f32, at.y0 as f32, at.x1 as f32, at.y1 as f32), None);
-        self.image_drawn(patches, transforms, Some(affine(&self.m) * local), Kind::Image { key, width, brush: None }, &skia);
+        if let Some(at) = self.image_drawn(patches, transforms, Some(affine(&self.m) * local), Kind::Image { key, width, brush: None }, &skia) {
+            self.scene.encoding_mut().draw_data[at] |= SMOOTHED;
+        }
         self.m = was;
         self.counts.native += 1;
         true
@@ -4116,14 +4122,17 @@ impl<'a> Encoder<'a> {
         self.fill(fill_of(skia), affine(&self.m), &brush, brush_transform, path);
         if let Some((key, width)) = image {
             let placed = brush_transform.filter(|_| !repeats).map(|at| affine(&self.m) * at);
-            self.image_drawn(patches, transforms, placed, Kind::Image { key, width, brush: None }, skia);
+            if let Some(at) = self.image_drawn(patches, transforms, placed, Kind::Image { key, width, brush: None }, skia) {
+                if kind == PaintType::CustomEffect {
+                    self.scene.encoding_mut().draw_data[at] |= SMOOTHED;
+                }
+            }
         }
         if let Some((laid, px)) = pattern {
             let moved = laid.moved();
             if let Some(at) = self.image_drawn(patches, transforms, None, Kind::Pattern { laid, px }, skia) {
-                // Ligma's shaders smooth its texels into each other for it
                 let kept = &mut self.scene.encoding_mut().draw_data[at];
-                *kept |= 1 << 17;
+                *kept |= SMOOTHED;
                 // And move every other row or column of it
                 if moved[0] || moved[1] {
                     *kept = *kept & !(3 << 12) | (moved[1] as u32) << 12;
