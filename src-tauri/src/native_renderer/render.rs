@@ -1589,6 +1589,12 @@ pub struct Gpu {
     vello: Option<super::vello::Opened>,
 }
 
+/// How many tiles past tile `from` the one `at` units along is, at `px`
+/// pixels a unit. What's drawn can reach further than tiles are counted to
+fn tiles_from(at: f32, px: f32, from: i32) -> i32 {
+    ((at * px / TILE as f32).floor() as i32).saturating_sub(from)
+}
+
 fn hardware_adapter(factory: &IDXGIFactory4) -> windows::core::Result<(IDXGIAdapter1, ID3D12Device)> {
     // Windows' own, which the processor draws for, as tests use where
     // there's no GPU
@@ -4170,8 +4176,8 @@ impl Painter {
         if wanted.iter().filter(|&&wanted| wanted).count() == 1 {
             return vec![first];
         }
-        let column = |at: f32| (at * px / TILE as f32).floor() as i32 - first.x;
-        let row = |at: f32| (at * px / TILE as f32).floor() as i32 - first.y;
+        let column = |at: f32| tiles_from(at, px, first.x);
+        let row = |at: f32| tiles_from(at, px, first.y);
         let mut around = Vec::new();
         for unit in &self.units {
             let b = &unit.bounds;

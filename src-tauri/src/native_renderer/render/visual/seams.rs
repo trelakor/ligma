@@ -1,6 +1,7 @@
 //! Lines where there should be none: where tiles meet, and where things of
 //! one color that touch do
 
+use super::super::{tiles_from, TILE};
 use super::picture::Picture;
 use super::{check, fail, near, open, Look};
 
@@ -132,4 +133,17 @@ fn what_touches_on_the_pixels_has_no_line() {
             }
         }
     });
+}
+
+/// Units with no end, or nothing in them, are over the tiles they would be
+/// by any other count
+#[test]
+fn units_without_end() {
+    for from in [i32::MIN / TILE, -7, 0, 7, i32::MAX / TILE] {
+        assert!(tiles_from(f32::NEG_INFINITY, 1.0, from) < -1000 && tiles_from(f32::INFINITY, 1.0, from) > 1000, "from {from}");
+        assert!(tiles_from(-1e30, 256.0, from) < -1000 && tiles_from(1e30, 256.0, from) > 1000, "from {from}");
+        assert_eq!(tiles_from(f32::NAN, 1.0, from), -from);
+    }
+    let tile = TILE as f32;
+    assert_eq!([tiles_from(-0.5, 1.0, 3), tiles_from(tile, 1.0, 3), tiles_from(tile * 4.0, 0.5, -1)], [-4, -2, 3]);
 }
