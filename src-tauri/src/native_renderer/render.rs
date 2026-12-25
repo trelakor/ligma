@@ -47,6 +47,7 @@ use super::scene::{Kind, Prepared, Scene};
 use super::tree::{Drawer, Frame, Place, Tree};
 use super::stats;
 
+mod matching;
 #[cfg(test)]
 mod visual;
 #[cfg(test)]
@@ -775,6 +776,16 @@ static PRESSED_IN_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// let go of and drawn again
 #[cfg(test)]
 static TILES_DRAWN: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+/// Units encoded, units drawn, pixels Vello drew, units matched with those
+/// before them, units looked at for changes and areas merged to patch
+#[cfg(test)]
+static WORK: [std::sync::atomic::AtomicUsize; 6] = [const { std::sync::atomic::AtomicUsize::new(0) }; 6];
+/// How often changes taken in were made units of, and how many milliseconds
+/// longer each takes to take in
+#[cfg(test)]
+static SETTLED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static SLOWED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Why a tile isn't drawn yet: its units are encoded over several passes
 const UNFINISHED: &str = "units encoded in part";
 /// How long a pass encodes units for tiles at most, past which those made
@@ -1051,6 +1062,15 @@ fn dirt_in(dirt: &[Rect], layer: &Layer) -> Vec<skia_safe::IRect> {
 /// After a change, how long the whole view is kept up with every frame, as
 /// Figma does, rather than tile by tile
 const EDITING: Duration = Duration::from_millis(400);
+
+/// The slots and bounds of the units `Painter::rebuild_units` last matched
+/// others with, and how many before and after them it left as they were
+#[derive(Default)]
+struct Replaced {
+    start: usize,
+    end: usize,
+    units: Vec<(usize, Rect)>,
+}
 
 /// While something's edited, what's under the units it changes in the whole
 /// view, drawn once and kept by Vello, so each frame only those units and
@@ -2174,6 +2194,13 @@ pub struct Painter {
     /// let go of those. Only units going and `bump` put them there, as all
     /// else adds for units as they're drawn
     slot_strays: bool,
+    /// Whether two units before had the same key, see `rebuild_units`
+    repeats: bool,
+    /// How many units at either end the last `rebuild_units` left as they
+    /// were at the last check, and of how many, unless there was another
+    /// between
+    unmatched: Option<(usize, usize, usize)>,
+    replaced: Replaced,
     /// Textures let go of, freed once the queue passes each fence value
     graves: Vec<(u64, Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource>)>,
     maker: Option<Maker>,
@@ -2383,6 +2410,9 @@ impl Painter {
             units_rebuilt: true,
             checked_at: Default::default(),
             slot_strays: false,
+            repeats: false,
+            unmatched: None,
+            replaced: Replaced::default(),
             graves: Vec::new(),
             maker: None,
             kept,
@@ -4852,6 +4882,10 @@ impl Painter {
         // Tiles further out than the coarse level take several times what
         // the view does, all there is drawn small
         let kept = super::vello::Kept { one_off: px < coarse(self.zoom.0), ..kept };
+        #[cfg(test)]
+        for (count, more) in WORK.iter().zip([made_count, units, (w * h) as usize]) {
+            count.fetch_add(more, std::sync::atomic::Ordering::Relaxed);
+        }
         let rendered = vello.render(&self.gpu.device, &self.gpu.queue, &scene, tw, th, used_pages, &pictures, &plan, kept);
         // Coarse tiles under the view draw most of the file, small
         let near_zoom = (px.max(1e-6) / self.zoom.0.max(1e-6)).log2().abs() < 1.0;
@@ -7070,6 +7104,7 @@ impl Painter {
         if first {
             self.units_due = None;
             self.rebuild_units();
+            self.unmatched = None;
             self.waiting_areas.clear();
             self.pictures.clear();
             self.thumbs.clear();
@@ -7099,24 +7134,22 @@ impl Painter {
     fn settle_units(&mut self) {
         let Some((count, seq, at)) = self.units_due.take() else { return };
         let _span = super::span::span("settle units");
-        type IdSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<super::rt::IdHasher>>;
-        // A slot hashed a byte at a time, as `IdHasher` once took a `usize`:
-        // gone units' areas come in the map's order, and patches of the
-        // whole view merge in theirs
-        #[derive(PartialEq, Eq)]
-        struct Slot(usize);
-        impl Hash for Slot {
-            fn hash<H: Hasher>(&self, state: &mut H) {
-                state.write(&self.0.to_ne_bytes());
-            }
-        }
-        let before: IdMap<Slot, Rect> = self.units.iter().map(|unit| (Slot(unit.slot), unit.bounds)).collect();
+        #[cfg(test)]
+        SETTLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let strays = self.slot_strays;
         self.rebuild_units();
         {
-            let now: IdSet<usize> = self.units.iter().map(|unit| unit.slot).collect();
-            let went: Vec<(usize, Rect)> = before.iter().filter(|(slot, _)| !now.contains(&slot.0)).map(|(slot, bounds)| (slot.0, *bounds)).collect();
-            let came: Vec<usize> = (0..self.units.len()).filter(|&at| !before.contains_key(&Slot(self.units[at].slot))).collect();
+            let Replaced { start, end, units: before } = std::mem::take(&mut self.replaced);
+            let middle = start..self.units.len() - end;
+            let was: IdSet<usize> = before.iter().map(|(slot, _)| *slot).collect();
+            let now: IdSet<usize> = self.units[middle.clone()].iter().map(|unit| unit.slot).collect();
+            let went: Vec<(usize, Rect)> = before.iter().filter(|(slot, _)| !now.contains(slot)).copied().collect();
+            let came: Vec<usize> = middle.clone().filter(|&at| !was.contains(&self.units[at].slot)).collect();
+            // Those here before too, but drawn in another order
+            let old_order: Vec<usize> = before.iter().map(|(slot, _)| *slot).filter(|slot| now.contains(slot)).collect();
+            let new_order: Vec<usize> = middle.filter(|&at| was.contains(&self.units[at].slot)).collect();
+            let slots: Vec<usize> = new_order.iter().map(|&at| self.units[at].slot).collect();
+            let reordered: Vec<usize> = matching::reordered(&old_order, &slots).into_iter().map(|index| new_order[index]).collect();
             // Those keyed by slots hold none that no unit had, so with none
             // gone there's nothing to let go of
             let any_gone = !went.is_empty();
@@ -7125,20 +7158,24 @@ impl Painter {
             // they're split into changes as they did
             let mut areas: Vec<Rect> = went.iter().filter(|(slot, _)| !self.regroups.contains_key(slot)).map(|(_, bounds)| *bounds).collect();
             areas.extend(came.iter().map(|&at| &self.units[at]).filter(|unit| !self.regrouped.contains_key(&unit.slot)).map(|unit| unit.bounds));
+            areas.extend(reordered.iter().map(|&at| self.units[at].bounds));
             let inherited: Vec<(usize, Instant)> = self.regrouped.iter().filter_map(|(&part, (owner, _))| self.changing.get(owner).map(|&at| (part, at))).collect();
             self.changing.extend(inherited);
             if strays || any_gone {
                 let _span = super::span::span("let go of units gone");
-                self.pictures.retain(|(slot, _, _, _), _| now.contains(slot));
-                self.thumbs.retain(|(slot, _, _), _| now.contains(slot));
-                self.versions.retain(|(slot, _), _| now.contains(slot));
-                self.sharpened.retain(|(slot, _), _| now.contains(slot));
-                self.vello_uses.retain(|(slot, _), _| now.contains(slot));
+                let gone: IdSet<usize> = went.iter().map(|(slot, _)| *slot).collect();
+                let all: Option<IdSet<usize>> = strays.then(|| self.units.iter().map(|unit| unit.slot).collect());
+                let kept = |slot: &usize| all.as_ref().map_or_else(|| !gone.contains(slot), |all| all.contains(slot));
+                self.pictures.retain(|(slot, _, _, _), _| kept(slot));
+                self.thumbs.retain(|(slot, _, _), _| kept(slot));
+                self.versions.retain(|(slot, _), _| kept(slot));
+                self.sharpened.retain(|(slot, _), _| kept(slot));
+                self.vello_uses.retain(|(slot, _), _| kept(slot));
                 self.image_units.retain(|_, units| {
-                    units.retain(|(slot, _), _| now.contains(slot));
+                    units.retain(|(slot, _), _| kept(slot));
                     !units.is_empty()
                 });
-                let gone: Vec<_> = self.rasters.keys().filter(|(slot, ..)| !now.contains(slot)).copied().collect();
+                let gone: Vec<_> = self.rasters.keys().filter(|(slot, ..)| !kept(slot)).copied().collect();
                 for key in gone {
                     if let Some(raster) = self.rasters.remove(&key) {
                         self.raster_bytes -= footprint(&raster.image);
@@ -7163,7 +7200,7 @@ impl Painter {
                 self.changing.retain(|_, at| at.elapsed() < CHANGED_LATELY);
                 // Not those that draw, where they're drawn, what part of a
                 // unit gone drew, as what changed is beside them
-                let new = came.iter().map(|&at| &self.units[at]).filter(|unit| !self.regrouped.contains_key(&unit.slot) && !self.unchanged.contains(&unit.slot));
+                let new = came.iter().chain(&reordered).map(|&at| &self.units[at]).filter(|unit| !self.regrouped.contains_key(&unit.slot) && !self.unchanged.contains(&unit.slot));
                 self.changing.extend(new.map(|unit| (unit.slot, now)).collect::<Vec<_>>());
                 self.edited = Instant::now();
                 self.sent = Some(at);
@@ -8075,6 +8112,16 @@ impl Painter {
         hasher.finish()
     }
 
+    /// The levels to look for what's encoded of `count` units at: of
+    /// thousands, only those any unit's encoded at
+    fn levels_for(&self, count: usize) -> Vec<i32> {
+        if count * 33 < self.fragments.len() {
+            return (-16..=16).collect();
+        }
+        let any: std::collections::BTreeSet<i32> = self.fragments.keys().map(|(.., level)| *level).collect();
+        any.into_iter().collect()
+    }
+
     /// Hands units `moved` drew from, as they were, what was encoded of
     /// them, which draws just what they do now but for where: the unit at
     /// each index, the slot of the one gone, and how far it moved
@@ -8090,9 +8137,10 @@ impl Painter {
             let Some(place) = &unit.place else { continue };
             handed.push((from, unit.slot, by, place.clips.len(), self.stamp(&olds[old], Some(olds[old].content)), self.stamp(unit, Some(tree.content(place.id)))));
         }
+        let levels = self.levels_for(handed.len());
         let mut count = 0;
         for (from, to, ((x, y), stays), clips, was, now) in handed {
-            for level in -16..=16 {
+            for &level in &levels {
                 let Some(encoded) = self.fragments.get(&(from, false, level)) else { continue };
                 // One that blends has the clips it's in drawn in it
                 if encoded.stamp != was || encoded.made.as_ref().as_ref().map_or(true, |fragment| stays && fragment.soft) {
@@ -8148,13 +8196,26 @@ impl Painter {
         let touched = std::mem::take(&mut self.touched);
         let from = std::mem::take(&mut self.sharper_from);
         let from = |key: &(usize, bool)| from.get(key).copied().unwrap_or(0.0);
-        if !std::mem::take(&mut self.units_rebuilt) && self.checked.len() == self.units.len() {
-            let (mut areas, mut sharper) = (Vec::new(), Vec::new());
+        let rebuilt = std::mem::take(&mut self.units_rebuilt) || self.checked.len() != self.units.len();
+        // Made again, only those between the ones left as they were at either
+        // end are compared otherwise, see `rebuild_units`
+        let (start, end) = match (rebuilt, self.unmatched.take()) {
+            (true, Some((start, end, of))) if self.checked.len() == of => (start, end),
+            _ => (0, 0),
+        };
+        let (mut areas, mut sharper) = (Vec::new(), Vec::new());
+        if !rebuilt || start + end > 0 {
             for key in touched {
                 let Some(&at) = self.checked_at.get(&key) else { continue };
+                let at = match at {
+                    _ if !rebuilt || at < start => at,
+                    _ if at >= self.checked.len() - end => at + self.units.len() - self.checked.len(),
+                    _ => continue,
+                };
                 let unit = &self.units[at];
                 let mark = ((unit.slot, unit.section), bits(&unit.bounds), self.mark(unit), self.sharpened.get(&(unit.slot, unit.section)).copied().unwrap_or(0));
-                let old = &self.checked[at];
+                let old_at = if at < start { at } else { at + self.checked.len() - self.units.len() };
+                let old = &self.checked[old_at];
                 if *old == mark {
                     continue;
                 }
@@ -8164,32 +8225,38 @@ impl Painter {
                     areas.push(rect(&old.1));
                     areas.push(rect(&mark.1));
                 }
-                self.checked[at] = mark;
+                self.checked[old_at] = mark;
             }
+        }
+        if !rebuilt {
             areas.retain(|area: &Rect| area.width() > 0.0 || area.height() > 0.0);
             trace(|| format!("  check found {} areas changed, {} sharper", areas.len(), sharper.len()));
             self.drop_tiles(&areas);
             self.sharpen(&sharper);
             return;
         }
-        let now: Vec<Mark> = self
-            .units
+        let now: Vec<Mark> = self.units[start..self.units.len() - end]
             .iter()
             .map(|unit| ((unit.slot, unit.section), bits(&unit.bounds), self.mark(unit), self.sharpened.get(&(unit.slot, unit.section)).copied().unwrap_or(0)))
             .collect();
-        // Where each was at the check before, as `checked` still has them
-        let before_at = std::mem::replace(&mut self.checked_at, now.iter().enumerate().map(|(at, mark)| (mark.0, at)).collect());
-        if now == self.checked {
-            return;
+        #[cfg(test)]
+        WORK[4].fetch_add(now.len(), std::sync::atomic::Ordering::Relaxed);
+        // Those between as they were, in place of which they're kept, with
+        // where each is
+        let was: Vec<Mark> = self.checked.splice(start..self.checked.len() - end, now.iter().copied()).collect();
+        let same_order = now.len() == was.len() && now.iter().zip(&was).all(|(new, old)| new.0 == old.0);
+        if now.len() != was.len() || start + end == 0 && !same_order {
+            self.checked_at = self.checked.iter().enumerate().map(|(at, mark)| (mark.0, at)).collect();
+        } else if !same_order {
+            for mark in &was {
+                self.checked_at.remove(&mark.0);
+            }
+            self.checked_at.extend(now.iter().enumerate().map(|(at, mark)| (mark.0, start + at)));
         }
-        let mut areas: Vec<Rect> = Vec::new();
-        // Where only images came sharper: what's drawn shows the same, so
-        // it's shown till it's drawn again
-        let mut sharper: Vec<(Rect, f32)> = Vec::new();
         // The same units in the same order, as when images come, compared
         // in place, as maps of tens of thousands took milliseconds each
-        if now.len() == self.checked.len() && now.iter().zip(&self.checked).all(|(new, old)| new.0 == old.0) {
-            for (old, mark) in self.checked.iter().zip(&now) {
+        if same_order {
+            for (old, mark) in was.iter().zip(&now) {
                 if old == mark {
                     continue;
                 }
@@ -8200,17 +8267,15 @@ impl Painter {
                     areas.push(rect(&mark.1));
                 }
             }
-            self.checked = now;
             areas.retain(|area| area.width() > 0.0 || area.height() > 0.0);
             trace(|| format!("  check found {} areas changed, {} sharper", areas.len(), sharper.len()));
             self.drop_tiles(&areas);
             self.sharpen(&sharper);
             return;
         }
-        // By where `checked_at` had them and has them now, rather than maps
-        // of tens of thousands made again each time
-        let before = |key: &(usize, bool)| before_at.get(key).and_then(|&at| self.checked.get(at)).filter(|mark| mark.0 == *key);
-        let after = &self.checked_at;
+        let before_at: IdMap<(usize, bool), usize> = was.iter().enumerate().map(|(at, mark)| (mark.0, at)).collect();
+        let before = |key: &(usize, bool)| before_at.get(key).map(|&at| &was[at]);
+        let after: IdSet<(usize, bool)> = now.iter().map(|mark| mark.0).collect();
         // Units split into others that draw all they did the same, where
         // they were, change nothing there (see `regroup`), when the check
         // before saw them as they were then, and what they're split into is
@@ -8219,8 +8284,8 @@ impl Painter {
         if self.regroups_checked {
             for mark in now.iter().filter(|mark| !mark.0 .1) {
                 let Some(&(owner, part)) = self.regrouped.get(&mark.0 .0) else { continue };
-                let was = self.regroups.get(&owner).is_some_and(|(owner_mark, ..)| before(&(owner, false)).is_some_and(|old| old.2 == *owner_mark));
-                if was && mark.2 == part && !after.contains_key(&(owner, false)) {
+                let same = self.regroups.get(&owner).is_some_and(|(owner_mark, ..)| before(&(owner, false)).is_some_and(|old| old.2 == *owner_mark));
+                if same && mark.2 == part && !after.contains(&(owner, false)) {
                     *split.entry(owner).or_default() += 1;
                 }
             }
@@ -8239,21 +8304,15 @@ impl Painter {
                 None => areas.push(rect(&mark.1)),
             }
         }
-        for mark in &self.checked {
-            if !after.contains_key(&mark.0) && !(!mark.0 .1 && split.contains_key(&mark.0 .0)) {
+        for mark in &was {
+            if !after.contains(&mark.0) && !(!mark.0 .1 && split.contains_key(&mark.0 .0)) {
                 areas.push(rect(&mark.1));
             }
         }
         // Of those here before and now, any drawn in another order
-        let old_order = self.checked.iter().filter(|mark| after.contains_key(&mark.0));
-        let new_order = now.iter().filter(|mark| before(&mark.0).is_some());
-        for (old, new) in old_order.zip(new_order) {
-            if old.0 != new.0 {
-                areas.push(rect(&old.1));
-                areas.push(rect(&new.1));
-            }
-        }
-        self.checked = now;
+        let old_order: Vec<_> = was.iter().map(|mark| mark.0).filter(|key| after.contains(key)).collect();
+        let (new_order, new_bounds): (Vec<_>, Vec<_>) = now.iter().filter(|mark| before(&mark.0).is_some()).map(|mark| (mark.0, mark.1)).unzip();
+        areas.extend(matching::reordered(&old_order, &new_order).into_iter().map(|index| rect(&new_bounds[index])));
         areas.retain(|area| area.width() > 0.0 || area.height() > 0.0);
         trace(|| format!("  check found {} areas changed, {} sharper", areas.len(), sharper.len()));
         self.drop_tiles(&areas);
@@ -8404,10 +8463,6 @@ impl Painter {
     /// gone, all it's split into new, beside each other where it was among
     /// the rest. What's drawn there is the same, though the units aren't
     fn regroup(&mut self, olds: &[Unit], owners: &[Option<usize>]) {
-        type IdSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<super::rt::IdHasher>>;
-        if owners.iter().all(Option::is_none) {
-            return;
-        }
         let old_at: IdMap<usize, usize> = olds.iter().enumerate().filter(|(_, old)| old.place.is_some() && !old.section).map(|(index, old)| (old.slot, index)).collect();
         let now: IdSet<usize> = self.units.iter().map(|unit| unit.slot).collect();
         // By the slot of the one split, the first and last index of what
@@ -8467,16 +8522,36 @@ impl Painter {
             // space as an edit moves the group's bounds, which would make it
             // new and drawn again, so a unit that draws the same as one before
             // keeps being that one
-            type IdSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<super::rt::IdHasher>>;
             let olds = std::mem::take(&mut self.units);
             let tree_units = {
                 let _span = super::span::span("tree units");
                 tree.units()
             };
-            let fresh: IdSet<usize> = tree_units.iter().map(|unit| unit.key).collect();
+            let slot_of = |key: usize| if self.aliases.is_empty() { key } else { self.aliases.get(&key).copied().unwrap_or(key) };
+            // Those the same as before at either end, nearly all of a big
+            // file's as something small in it is edited, go on as they were,
+            // and only those between are matched with those between before.
+            // Not where one of those is known by what one outside is
+            let as_was = |(unit, old): &(&super::tree::TreeUnit, &Unit)| unit.regroups.is_none() && !old.section && old.place.is_some() && slot_of(unit.key) == old.slot;
+            let whole = self.repeats || self.looks.len() != olds.len();
+            let start = if whole { 0 } else { tree_units.iter().zip(&olds).take_while(as_was).count() };
+            let end = if whole { 0 } else { tree_units[start..].iter().rev().zip(olds[start..].iter().rev()).take_while(as_was).count() };
+            let apart = {
+                let was: IdSet<usize> = olds[start..olds.len() - end].iter().map(|old| old.slot).collect();
+                tree_units[start..tree_units.len() - end].iter().all(|unit| {
+                    let slot = slot_of(unit.key);
+                    (was.contains(&unit.key) || !self.looks.contains_key(&unit.key)) && (slot == unit.key || was.contains(&slot))
+                }) && (self.aliases.is_empty() || !was.iter().any(|slot| self.aliases.contains_key(slot)))
+            };
+            let (start, end) = if apart { (start, end) } else { (0, 0) };
+            let middle = start..tree_units.len() - end;
+            let gone = &olds[start..olds.len() - end];
+            #[cfg(test)]
+            WORK[3].fetch_add(middle.len() + gone.len(), std::sync::atomic::Ordering::Relaxed);
+            let fresh: IdSet<usize> = tree_units[middle.clone()].iter().map(|unit| unit.key).collect();
             // Keys repeat only where a hash collides, and then a key's look,
             // once a unit took it, is gone for those after it
-            let repeats = fresh.len() != tree_units.len();
+            let repeats = fresh.len() != middle.len();
             // Looks stay where they are as units take them, and the slots not
             // in `fresh` taken are noted, as none after may take those again
             let mut taken: IdSet<usize> = IdSet::default();
@@ -8486,21 +8561,29 @@ impl Painter {
             // be taken, with their place among them all. A list of all those
             // took over a millisecond a frame while something's dragged, and
             // places kept as in it pick the same one it did
-            let mut was: Option<IdMap<u64, (usize, Vec<(usize, usize, Rect)>)>> = None;
+            let mut was: Option<IdMap<u64, matching::Gone>> = None;
             // An alias's slot is in `was` till a near match takes it, which
             // takes its look too, so it's never an alias after
             let mut was_at: Option<IdMap<usize, Rect>> = None;
             let mut aliases = IdMap::default();
             let mut units: Vec<Unit> = Vec::with_capacity(tree_units.len());
+            let clear = tree.background().is_none_or(|(color, ..)| color.is_none());
+            // Over nothing but the page, glass and background blurs are put
+            // in place of what's under them, see `Drawer::replaced`
+            let made = |unit: &super::tree::TreeUnit, slot: usize, bounds: Rect| {
+                let blends = unit.blends || unit.on_page && clear;
+                Unit { slot, section: false, bounds, custom: unit.custom, alone: !blends, place: Some(unit.place.clone()), blends, on_page: unit.on_page, content: unit.content }
+            };
+            let as_before = |(unit, old): (&super::tree::TreeUnit, &Unit)| made(unit, old.slot, if old.slot == unit.key { unit.bounds } else { old.bounds });
+            units.extend(tree_units[..start].iter().zip(&olds).map(as_before));
             // Of each, the slot of the unit before it's split from, see
             // `regroup`, and whether it draws what part of one gone drew
-            let mut owners: Vec<Option<usize>> = Vec::with_capacity(tree_units.len());
-            let mut kept_parts: Vec<bool> = Vec::with_capacity(tree_units.len());
+            let mut owners: Vec<Option<usize>> = Vec::with_capacity(middle.len());
+            let mut kept_parts: Vec<bool> = Vec::with_capacity(middle.len());
             // Units that draw what one gone drew, moved, see `take_moved`
             let mut moved: Vec<(usize, usize, ((f32, f32), bool))> = Vec::new();
-            let clear = tree.background().is_none_or(|(color, ..)| color.is_none());
             let looks_span = super::span::span("unit looks");
-            for unit in tree_units {
+            for unit in &tree_units[middle.clone()] {
                 owners.push(unit.regroups.map(|key| self.aliases.get(&key).copied().unwrap_or(key)));
                 kept_parts.push(unit.kept_part);
                 let (mut slot, mut bounds) = (unit.key, unit.bounds);
@@ -8509,7 +8592,7 @@ impl Painter {
                     slot = alias;
                     let was_at = was_at.get_or_insert_with(|| {
                         let mut was_at = IdMap::default();
-                        for old in olds.iter().filter(|old| !fresh.contains(&old.slot) && self.looks.contains_key(&old.slot)) {
+                        for old in gone.iter().filter(|old| !fresh.contains(&old.slot) && self.looks.contains_key(&old.slot)) {
                             was_at.entry(old.slot).or_insert(old.bounds);
                         }
                         was_at
@@ -8523,47 +8606,23 @@ impl Painter {
                 if !kept {
                     let look = tree.look(&unit.place);
                     let by_what = was.get_or_insert_with(|| {
-                        let mut was: IdMap<u64, (usize, Vec<(usize, usize, Rect)>)> = IdMap::default();
-                        for old in olds.iter().filter(|old| !fresh.contains(&old.slot)) {
+                        let mut was: IdMap<u64, matching::Gone> = IdMap::default();
+                        for old in gone.iter().filter(|old| !fresh.contains(&old.slot)) {
                             if let Some(look) = self.looks.get(&old.slot) {
                                 was.entry(look.what).or_default();
                             }
                         }
                         if !was.is_empty() {
-                            for old in &olds {
-                                let Some((count, gone)) = self.looks.get(&old.slot).and_then(|look| was.get_mut(&look.what)) else { continue };
-                                if !fresh.contains(&old.slot) {
-                                    gone.push((*count, old.slot, old.bounds));
-                                }
-                                *count += 1;
+                            for old in gone {
+                                let Some(all) = self.looks.get(&old.slot).and_then(|look| was.get_mut(&look.what)) else { continue };
+                                all.add((!fresh.contains(&old.slot)).then_some((old.slot, old.bounds)));
                             }
                         }
                         was
                     });
-                    let near = by_what.get_mut(&look.what).and_then(|(count, gone)| {
-                        let same = gone
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, (_, old, _))| !taken.contains(old) && self.looks.get(old).is_some_and(|old| old.same(&look)))
-                            .min_by_key(|(_, (at, ..))| *at)
-                            .map(|(index, _)| (index, None));
-                        // Else one that draws the same but moved, as what's
-                        // dragged does, a new unit, whose fragments it takes
-                        let (index, by) = same.or_else(|| {
-                            if unit.custom {
-                                return None;
-                            }
-                            gone.iter().enumerate().filter(|(_, (_, old, _))| !taken.contains(old)).find_map(|(index, (_, old, _))| self.looks.get(old).and_then(|old| look.moved(old)).map(|by| (index, Some(by))))
-                        })?;
-                        let (at, slot, bounds) = gone.swap_remove(index);
-                        // Taking one from a list of them all moved its last
-                        // to where that one was
-                        *count -= 1;
-                        if let Some(last) = gone.iter_mut().find(|(was_at, ..)| *was_at == *count) {
-                            last.0 = at;
-                        }
-                        Some((slot, bounds, by))
-                    });
+                    // Else one that draws the same but moved, as what's
+                    // dragged does, a new unit, whose fragments it takes
+                    let near = by_what.get_mut(&look.what).and_then(|gone| gone.take(&look, &self.looks, &taken, unit.custom));
                     match near {
                         Some((near, near_bounds, None)) => {
                             (slot, bounds) = (near, near_bounds);
@@ -8582,20 +8641,17 @@ impl Painter {
                 if slot != unit.key {
                     aliases.insert(unit.key, slot);
                 }
-                let content = unit.content;
-                // Over nothing but the page, glass and background blurs are
-                // put in place of what's under them, see `Drawer::replaced`
-                let blends = unit.blends || unit.on_page && clear;
-                units.push(Unit { slot, section: false, bounds, custom: unit.custom, alone: !blends, place: Some(unit.place), blends, on_page: unit.on_page, content });
+                units.push(made(unit, slot, bounds));
             }
             drop(looks_span);
+            units.extend(tree_units[middle.end..].iter().zip(&olds[olds.len() - end..]).map(as_before));
             {
                 let _span = super::span::span("drop looks");
                 // The looks of old units none took go, and of keys whose
                 // units took others' looks. Every unit's slot has a look, so
                 // as many looks as units are theirs alone
                 if !repeats {
-                    for old in &olds {
+                    for old in gone {
                         if !fresh.contains(&old.slot) && !taken.contains(&old.slot) {
                             self.looks.remove(&old.slot);
                         }
@@ -8609,7 +8665,16 @@ impl Painter {
                     self.looks.retain(|slot, _| slots.contains(slot));
                 }
             }
-            self.aliases = aliases;
+            if start + end > 0 && !self.aliases.is_empty() {
+                let went: IdSet<usize> = gone.iter().map(|old| old.slot).collect();
+                self.aliases.retain(|_, slot| !went.contains(slot));
+                self.aliases.extend(aliases);
+            } else {
+                self.aliases = aliases;
+            }
+            self.repeats = repeats;
+            self.unmatched = checked.then_some((start, end, olds.len()));
+            self.replaced = Replaced { start, end, units: gone.iter().map(|old| (old.slot, old.bounds)).collect() };
             let alone_span = super::span::span("units alone");
             let page = self.page_color().is_some();
             for i in 0..units.len() {
@@ -8622,15 +8687,20 @@ impl Painter {
             drop(alone_span);
             self.content = content(&units);
             self.units = units;
-            self.take_moved(&olds, &moved);
+            self.take_moved(gone, &moved);
             if kept_parts.contains(&true) {
-                let olds_at: IdSet<usize> = olds.iter().map(|old| old.slot).collect();
-                self.unchanged = self.units.iter().zip(&kept_parts).filter(|(unit, &kept)| kept && !olds_at.contains(&unit.slot)).map(|(unit, _)| unit.slot).collect();
+                let was: IdSet<usize> = gone.iter().map(|old| old.slot).collect();
+                self.unchanged = self.units[middle.clone()].iter().zip(&kept_parts).filter(|(unit, &kept)| kept && !was.contains(&unit.slot)).map(|(unit, _)| unit.slot).collect();
             }
-            self.regroup(&olds, &owners);
+            if owners.iter().any(Option::is_some) {
+                let owners: Vec<Option<usize>> = std::iter::repeat_n(None, start).chain(owners).chain(std::iter::repeat_n(None, end)).collect();
+                self.regroup(&olds, &owners);
+            }
             self.regroups_checked = checked;
             return;
         }
+        self.unmatched = None;
+        self.replaced = Replaced { start: 0, end: 0, units: self.units.iter().map(|unit| (unit.slot, unit.bounds)).collect() };
         let mut units = Vec::new();
         fn add(scene: &Scene, slot: usize, units: &mut Vec<Unit>) {
             let Some(node) = scene.node(slot) else {
