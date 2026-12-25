@@ -3564,8 +3564,7 @@ impl<'a> Encoder<'a> {
                 self.draw(alpha);
                 (self.cast, self.alpha_only) = (None, false);
                 if self.push(BlendMode::new(Mix::Normal, Compose::SrcIn), 1.0, bounds) {
-                    let rect = kurbo::Rect::new(bounds.left as f64, bounds.top as f64, bounds.right as f64, bounds.bottom as f64);
-                    self.fill(Fill::NonZero, affine(&self.m), color(shade), None, &rect);
+                    self.tint(bounds, shade);
                     self.pop();
                 }
                 self.pop();
@@ -3873,7 +3872,7 @@ impl<'a> Encoder<'a> {
         // Each blends with what's under the shape, not just the paints
         // under it
         let together = shown.len() > 1 && self.cast.is_none() && !switches().nolayers && shown.iter().all(|paint| mix(paint.blend_mode).is_none() && !tree::blends(paint.blend_mode));
-        if let Some((cover_skia, cover)) = together.then(|| self.covering(skia)).flatten() {
+        if let Some((cover_skia, cover)) = together.then(|| self.covering(skia.bounds())).flatten() {
             self.clip_shape(skia, path);
             for paint in shown {
                 self.paint(node, paint, &cover_skia, &cover);
@@ -3903,11 +3902,11 @@ impl<'a> Encoder<'a> {
         }
     }
 
-    /// A quad in the current space over the device pixels `skia` touches
-    /// and one more all around, so it covers each of them whole
-    fn covering(&self, skia: &Path) -> Option<(Path, BezPath)> {
+    /// A quad in the current space over the device pixels `bounds` touch and
+    /// one more all around, so it covers each of them whole
+    fn covering(&self, bounds: &Rect) -> Option<(Path, BezPath)> {
         let inverse = self.m.invert()?;
-        let device: IRect = self.m.map_rect(skia.bounds()).0.round_out();
+        let device: IRect = self.m.map_rect(bounds).0.round_out();
         let device = device.with_outset((1, 1));
         let corners = [(device.left, device.top), (device.right, device.top), (device.right, device.bottom), (device.left, device.bottom)].map(|(x, y)| inverse.map_point((x as f32, y as f32)));
         let mut quad = skia_safe::PathBuilder::new();
@@ -4164,11 +4163,20 @@ impl<'a> Encoder<'a> {
             return true;
         }
         if self.push(BlendMode::new(Mix::Normal, Compose::SrcIn), 1.0, bounds) {
-            self.fill(fill_of(skia), affine(&self.m), color(cast), None, path);
+            self.tint(*skia.bounds(), cast);
             self.pop();
         }
         self.pop();
         true
+    }
+
+    /// `shade` over all of each pixel `bounds` are in, in place of what's in
+    /// the layer drawn into: over a part of one, along an edge, that edge
+    /// would count twice
+    fn tint(&mut self, bounds: Rect, shade: Color4f) {
+        if let Some((_, cover)) = self.covering(&bounds) {
+            self.fill(Fill::NonZero, affine(&self.m), color(shade), None, &cover);
+        }
     }
 
     /// What node `id` covers, drawn solid, or as a silhouette where
