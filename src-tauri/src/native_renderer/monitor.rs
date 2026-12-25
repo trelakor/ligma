@@ -274,9 +274,19 @@ pub(super) fn system_processes(buffer: &mut Vec<u64>, threads_of: u32) -> Vec<Pr
     out
 }
 
-/// The processes under `root`, and under them, and so on
-pub(super) fn descendants(processes: &[ProcessInfo], root: u32) -> Vec<u32> {
+/// Those of Ligma's pages, itself left out: what it started, and WebView2,
+/// which an earlier Ligma may have started
+pub(super) fn pages(processes: &[ProcessInfo]) -> Vec<u32> {
+    under(processes, std::process::id(), crate::webview2::BROWSER.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// The processes under `root`, and under them, and so on, and `browser` and
+/// those under it
+fn under(processes: &[ProcessInfo], root: u32, browser: u32) -> Vec<u32> {
     let mut found = vec![root];
+    if processes.iter().any(|process| process.pid == browser && browser != 0) {
+        found.push(browser);
+    }
     let mut at = 0;
     while at < found.len() {
         let parent = found[at];
@@ -353,7 +363,7 @@ impl Monitor {
         // Ligma's process and those under it
         let all = system_processes(&mut self.buffer, me);
         let mut ours = vec![me];
-        ours.extend(descendants(&all, me));
+        ours.extend(pages(&all));
         let gpu = self.pdh.as_ref().map(Pdh::sample).unwrap_or_default();
         let mut rows: Vec<Row> = Vec::new();
         let mut seen = HashMap::new();
@@ -579,5 +589,24 @@ impl Pdh {
         out.dedicated = Self::array(self.dedicated, false).iter().map(|(_, value)| value).sum();
         out.shared = Self::array(self.adapter_shared, false).iter().map(|(_, value)| value).sum();
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webview2_counts_whoever_started_it() {
+        let process = |pid, parent| ProcessInfo { pid, parent, name: String::new(), cpu: 0, working_set: 0, private: 0, faults: 0, threads: Vec::new() };
+        // Ligma is 10. An earlier one, 5, started 20, and has ended
+        let taken_on = [process(1, 0), process(10, 1), process(11, 10), process(20, 5), process(21, 20), process(22, 21), process(30, 1)];
+        assert_eq!(under(&taken_on, 10, 20), [20, 11, 21, 22]);
+        // Started by Ligma itself, it isn't there twice
+        let own = [process(1, 0), process(10, 1), process(20, 10), process(21, 20)];
+        assert_eq!(under(&own, 10, 20), [20, 21]);
+        // Not known yet, or ended since
+        assert_eq!(under(&own, 10, 0), [20, 21]);
+        assert_eq!(under(&own, 10, 99), [20, 21]);
     }
 }

@@ -96,7 +96,9 @@ impl GpuMemory {
         // Found again only when a process starts or stops using the card, as
         // a new WebView2 process does
         if on_card != self.on_card || self.walked.is_none_or(|at| at.elapsed() > WALK_AGAIN) {
-            self.under = descendants(me);
+            // From one query of Windows', as Toolhelp's snapshot takes tens
+            // of milliseconds
+            self.under = super::monitor::pages(&super::monitor::system_processes(&mut Vec::new(), 0));
             self.on_card = on_card;
             self.walked = Some(Instant::now());
         }
@@ -115,8 +117,3 @@ impl Drop for GpuMemory {
     }
 }
 
-/// Processes started by `root`, and by them, and so on, from one query of
-/// Windows', as Toolhelp's snapshot takes tens of milliseconds
-fn descendants(root: u32) -> Vec<u32> {
-    super::monitor::descendants(&super::monitor::system_processes(&mut Vec::new(), 0), root)
-}

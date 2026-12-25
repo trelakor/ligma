@@ -2,6 +2,8 @@
 //! preview images, a fix for Figma's plugin downloads, and the downloads
 //! Figma tabs hand Ligma their images with (Windows only)
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use tauri::{Manager, Webview};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2Environment12, ICoreWebView2SharedBuffer, ICoreWebView2_17, ICoreWebView2_19, ICoreWebView2_22,
@@ -77,6 +79,10 @@ pub fn add_tab_shortcuts(webview: &Webview) {
     });
 }
 
+/// The process WebView2 runs the tabs' pages under, or 0. It's not always one
+/// Ligma started: one started just after another ended takes on that one's
+pub static BROWSER: AtomicU32 = AtomicU32::new(0);
+
 /// Has `on_gone` hear when WebView2 itself ends under `webview`, which
 /// leaves it blank for good, and loads the page again where only its own
 /// process ended, crashed or killed, which leaves it blank till it does
@@ -88,6 +94,10 @@ pub fn on_process_failed(webview: &Webview, on_gone: impl Fn() + Send + 'static)
         let Ok(core) = platform.controller().CoreWebView2() else {
             return;
         };
+        let mut browser = 0;
+        if core.BrowserProcessId(&mut browser).is_ok() {
+            BROWSER.store(browser, Ordering::Relaxed);
+        }
         // Not again within a while, as a page that ends as it loads would
         // otherwise load over and over
         let mut reloaded: Option<std::time::Instant> = None;
