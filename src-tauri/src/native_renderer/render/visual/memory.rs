@@ -735,6 +735,36 @@ fn no_spares_asleep() {
     });
 }
 
+/// What the last frames read is let go of once the view's still, though no
+/// frame's drawn after them: the tiles of all it had moved over stayed, tens
+/// of megabytes, till it moved again
+#[test]
+fn frames_let_go_still() {
+    let test = "memory::frames_let_go_still";
+    let look = Look { size: (1600, 1000), ..super::scenes::first("dense") };
+    let look = look.zoomed(look.scale * 1.2).on_pixels();
+    open("scenes/dense", true, |open| {
+        let stage = open.start(look);
+        let rested = |stage: &mut super::Stage| {
+            stage.still();
+            // Past `IDLE`, and long enough for the present thread to look
+            std::thread::sleep(Duration::from_millis(4600));
+            stage.sleep();
+            // Those let go of are freed the next time each thread wakes
+            std::thread::sleep(Duration::from_millis(2200));
+            super::super::super::present::HELD.load(Ordering::Relaxed) >> 20
+        };
+        let before = rested(stage);
+        for step in (0..120).chain((0..120).rev()) {
+            stage.look(look.moved(step as f64 * 20.0, 0.0));
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        let after = rested(stage);
+        println!("{test}: {before} MB of textures at rest, and {after} MB after a pan away and back");
+        assert!(before > 0 && after <= before + 10, "{test}: {before} MB of textures at rest, but {after} MB after a pan away and back");
+    });
+}
+
 /// Views whose blurs or images don't fit are drawn again coarser, once: not
 /// each time, as when the tiles between, which fit, had the next as fine as
 /// ever

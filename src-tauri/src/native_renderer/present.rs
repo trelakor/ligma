@@ -81,6 +81,10 @@ pub struct Tex {
     quality: u32,
 }
 
+/// Bytes of all there are
+#[cfg(test)]
+pub static HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Textures let go of, for the render thread to free once its queue has
 /// passed all it was asked to do with them
 struct Graves(Vec<ID3D12Resource>);
@@ -121,6 +125,8 @@ pub fn done(renders: bool) {
 
 impl Drop for Tex {
     fn drop(&mut self) {
+        #[cfg(test)]
+        HELD.fetch_sub((self.width * self.height * 4) as usize, std::sync::atomic::Ordering::Relaxed);
         let resource = unsafe { std::mem::ManuallyDrop::take(&mut self.resource) };
         let mut graves = GRAVES.lock().unwrap();
         // With neither thread running, both waited for their GPU work, and
@@ -158,6 +164,8 @@ impl Tex {
             .ok()?;
         let resource = resource?;
         let _ = unsafe { resource.SetName(windows::core::w!("Ligma shared texture")) };
+        #[cfg(test)]
+        HELD.fetch_add((width * height * 4) as usize, std::sync::atomic::Ordering::Relaxed);
         Some(Arc::new(Tex { resource: std::mem::ManuallyDrop::new(resource), width, height, quality: DXGI_STANDARD_MULTISAMPLE_QUALITY_PATTERN }))
     }
 
@@ -185,6 +193,8 @@ impl Tex {
             .ok()?;
         let resource = resource?;
         let _ = unsafe { resource.SetName(windows::core::w!("Ligma Vello texture")) };
+        #[cfg(test)]
+        HELD.fetch_add((width * height * 4) as usize, std::sync::atomic::Ordering::Relaxed);
         Some(Arc::new(Tex { resource: std::mem::ManuallyDrop::new(resource), width, height, quality: 0 }))
     }
 
@@ -2164,6 +2174,20 @@ impl Screen {
         CACHED.store(self.context.resource_cache_usage().resource_bytes, Ordering::Relaxed);
     }
 
+    /// Lets go of the textures frames read that the GPU's done with
+    fn let_go_of_read(&mut self) {
+        let done = unsafe { self.fence.GetCompletedValue() };
+        while self.reading.front().is_some_and(|(frame, _)| *frame <= done) {
+            self.reading.pop_front();
+        }
+    }
+
+    /// Lets go of the textures of snapshots before `snapshot`
+    fn let_go_of_images(&mut self, snapshot: &Snapshot) {
+        let _span = super::span::span("let go of textures");
+        self.images.retain(|key, _| snapshot.layers.iter().any(|layer| Arc::as_ptr(&layer.tex) as usize == *key));
+    }
+
     /// How long it waits to be poked, `till` something's due if it is:
     /// longer once what frames took is let go of (see `clean`)
     fn longest(&self, till: Option<Duration>) -> Duration {
@@ -2336,6 +2360,7 @@ impl Screen {
                 // Nothing to show that isn't on screen already, so it's
                 // not waiting for anything
                 self.owed = None;
+                self.let_go_of_read();
                 drop(snapshot);
                 seen = hub.wait(seen, self.longest(wait.into_iter().chain(wake).min()));
                 continue;
@@ -2469,6 +2494,10 @@ impl Screen {
                 let same = look.as_ref().is_some_and(|(was, at)| shown.as_ref() == Some(at) && (&at.1, at.2, at.3) == (&then.1, then.2, then.3) && was == looks);
                 if same && *hub.whole_tab.lock().unwrap() == source.tab {
                     self.owed = None;
+                    // No frame's drawn to let go of what the last ones read
+                    // that the render thread has since
+                    self.let_go_of_read();
+                    self.let_go_of_images(&source);
                     look = Some((looks.clone(), then.clone()));
                     shown = Some(then);
                     complete_view = Some(view.clone());
@@ -2607,10 +2636,7 @@ impl Screen {
         } else {
             self.reading.push_back((self.frames, read));
         }
-        let done = unsafe { self.fence.GetCompletedValue() };
-        while self.reading.front().is_some_and(|(frame, _)| *frame <= done) {
-            self.reading.pop_front();
-        }
+        self.let_go_of_read();
         let rendered = start.elapsed();
         if let Some((hub, (seq, until))) = gate {
             hub.wait_drawn(seq, until);
@@ -2663,9 +2689,7 @@ impl Screen {
             self.trace_on_screen(seq, presented);
         }
         // Textures of snapshots before, let go of
-        let letting_go = super::span::span("let go of textures");
-        self.images.retain(|key, _| snapshot.layers.iter().any(|layer| Arc::as_ptr(&layer.tex) as usize == *key));
-        drop(letting_go);
+        self.let_go_of_images(snapshot);
         let px = view.px(size.0);
         super::render::trace(|| {
             // How much of the view's from layers drawn coarser than it, and
