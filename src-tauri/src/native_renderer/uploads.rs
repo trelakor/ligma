@@ -77,8 +77,8 @@ impl Handed {
     }
 }
 
-/// One image is copied at a time, so no more than one's copy on the way up
-/// is held
+/// One image is copied at a time, a part at a time where it's big, all
+/// through one buffer
 #[derive(Default)]
 pub struct Uploads(OnceLock<Mutex<Copier>>);
 
@@ -86,9 +86,14 @@ struct Copier {
     device: ID3D12Device,
     small: SmallImages,
     engine: Option<Engine>,
+    /// Up and down
+    through: [Option<Through>; 2],
     fence: ID3D12Fence,
     sent: u64,
     done: HANDLE,
+    /// Buffers made to copy through
+    #[cfg(test)]
+    made: usize,
 }
 
 /// What a copy's sent with, made as images come and let go of once they
@@ -98,6 +103,35 @@ struct Engine {
     queue: ID3D12CommandQueue,
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
+}
+
+/// Bytes of the buffer pixels are copied through. One made for each image,
+/// as big as it is, took as long to make and let go of as to copy through,
+/// and hundreds come as a file opens
+const THROUGH: usize = 4 << 20;
+
+/// A buffer of `THROUGH` bytes, `at` being where it's mapped
+#[derive(Clone)]
+struct Through {
+    buffer: ID3D12Resource,
+    at: *mut u8,
+}
+
+impl Through {
+    /// `rows` of `wide` pixels from its byte `at` on, borrowing the buffer
+    fn rows(&self, at: usize, wide: usize, rows: usize) -> D3D12_TEXTURE_COPY_LOCATION {
+        let footprint = D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R8G8B8A8_UNORM, Width: wide as u32, Height: rows as u32, Depth: 1, RowPitch: pitch(wide) as u32 };
+        D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(&self.buffer) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: at as u64, Footprint: footprint } },
+        }
+    }
+}
+
+/// Bytes from one row of `wide` pixels to the next in a buffer
+fn pitch(wide: usize) -> usize {
+    (wide * 4).next_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT as usize)
 }
 
 unsafe impl Send for Copier {}
@@ -122,12 +156,22 @@ impl Uploads {
     pub fn rest(&self) {
         if let Some(Ok(mut copier)) = self.0.get().map(Mutex::try_lock) {
             copier.engine = None;
+            copier.through = Default::default();
         }
     }
 
     #[cfg(test)]
     pub fn at_rest(&self) -> bool {
-        self.0.get().is_some_and(|copier| copier.lock().unwrap().engine.is_none())
+        self.0.get().is_some_and(|copier| {
+            let copier = copier.lock().unwrap();
+            copier.engine.is_none() && copier.through.iter().all(Option::is_none)
+        })
+    }
+
+    /// Buffers made to copy through so far
+    #[cfg(test)]
+    pub fn buffers_made(&self) -> usize {
+        self.0.get().map_or(0, |copier| copier.lock().unwrap().made)
     }
 
     /// `img` copied to the GPU, where it can be. The render thread does it
@@ -206,7 +250,7 @@ impl Engine {
 impl Copier {
     fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
         let fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }?;
-        Ok(Self { device: device.clone(), small: SmallImages::new(device), engine: None, fence, sent: 0, done: unsafe { CreateEventW(None, false, false, None) }? })
+        Ok(Self { device: device.clone(), small: SmallImages::new(device), engine: None, through: Default::default(), fence, sent: 0, done: unsafe { CreateEventW(None, false, false, None) }?, #[cfg(test)] made: 0 })
     }
 
     /// What the next copy's recorded and sent with, ready to record it
@@ -245,38 +289,39 @@ impl Copier {
         let shares = placed.is_some();
         let texture = placed.map_or_else(|| self.make(D3D12_HEAP_TYPE_DEFAULT, &desc, D3D12_RESOURCE_STATE_COMMON), Ok)?;
         let _ = unsafe { texture.SetName(windows::core::w!("Ligma image")) };
-        let mut places = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); levels.len()];
-        let mut total = 0u64;
-        unsafe { self.device.GetCopyableFootprints(&desc, 0, levels.len() as u32, 0, Some(places.as_mut_ptr()), None, None, Some(&mut total)) };
-        let buffer = self.make(D3D12_HEAP_TYPE_UPLOAD, &buffer(total), D3D12_RESOURCE_STATE_GENERIC_READ)?;
         unsafe {
-            let mut at = std::ptr::null_mut();
-            buffer.Map(0, Some(&D3D12_RANGE::default()), Some(&mut at))?;
-            for (level, place) in levels.iter().zip(&places) {
-                let to = (at as *mut u8).add(place.Offset as usize);
-                let wide = place.Footprint.Width as usize * 4;
-                for y in 0..level.height {
-                    std::ptr::copy_nonoverlapping(level.bytes[y * level.row..][..wide].as_ptr(), to.add(y * place.Footprint.RowPitch as usize), wide);
-                }
-            }
-            buffer.Unmap(0, None);
-            let engine = self.engine()?;
+            let through = self.through(D3D12_HEAP_TYPE_UPLOAD)?;
+            let mut engine = self.engine()?;
             if shares {
                 engine.list.ResourceBarrier(&[super::committed::aliasing(&texture)]);
             }
-            for (index, place) in places.iter().enumerate() {
-                // Both borrowed, not dropped
-                let to = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&texture),
-                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: index as u32 },
-                };
-                let from = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: std::mem::transmute_copy(&buffer),
-                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *place },
-                };
-                engine.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            let mut used = 0usize;
+            for (index, level) in levels.iter().enumerate() {
+                let wide = (size.0 >> index).max(1);
+                let pitch = pitch(wide);
+                let mut y = 0;
+                while y < level.height {
+                    let at = used.next_multiple_of(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as usize);
+                    let rows = (THROUGH.saturating_sub(at) / pitch).min(level.height - y);
+                    if rows == 0 {
+                        self.send(&engine)?;
+                        engine = self.engine()?;
+                        used = 0;
+                        continue;
+                    }
+                    for row in 0..rows {
+                        std::ptr::copy_nonoverlapping(level.bytes[(y + row) * level.row..][..wide * 4].as_ptr(), through.at.add(at + row * pitch), wide * 4);
+                    }
+                    // Both borrowed, not dropped
+                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&texture),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: index as u32 },
+                    };
+                    engine.list.CopyTextureRegion(&to, 0, y as u32, 0, &through.rows(at, wide, rows), None);
+                    used = at + rows * pitch;
+                    y += rows;
+                }
             }
             self.send(&engine)?;
         }
@@ -288,34 +333,45 @@ impl Copier {
     fn read(&mut self, texture: &ID3D12Resource) -> windows::core::Result<Vec<u8>> {
         unsafe {
             let desc = texture.GetDesc();
-            let mut place = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-            let mut total = 0u64;
-            self.device.GetCopyableFootprints(&desc, 0, 1, 0, Some(&mut place), None, None, Some(&mut total));
-            let buffer = self.make(D3D12_HEAP_TYPE_READBACK, &buffer(total), D3D12_RESOURCE_STATE_COPY_DEST)?;
-            let engine = self.engine()?;
-            // Both borrowed, not dropped
-            let to = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(&buffer),
-                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: place },
-            };
-            let from = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: std::mem::transmute_copy(texture),
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-            };
-            engine.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
-            self.send(&engine)?;
-            let mut at = std::ptr::null_mut();
-            buffer.Map(0, Some(&D3D12_RANGE { Begin: 0, End: total as usize }), Some(&mut at))?;
-            let (wide, high) = (desc.Width as usize * 4, desc.Height as usize);
-            let mut pixels = Vec::with_capacity(wide * high);
-            for y in 0..high {
-                pixels.extend_from_slice(std::slice::from_raw_parts((at as *const u8).add(y * place.Footprint.RowPitch as usize), wide));
+            let (wide, high) = (desc.Width as usize, desc.Height as usize);
+            let through = self.through(D3D12_HEAP_TYPE_READBACK)?;
+            let pitch = pitch(wide);
+            let mut pixels = Vec::with_capacity(wide * 4 * high);
+            for y in (0..high).step_by(THROUGH / pitch) {
+                let rows = (THROUGH / pitch).min(high - y);
+                let engine = self.engine()?;
+                // Both borrowed, not dropped
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let band = D3D12_BOX { left: 0, top: y as u32, front: 0, right: wide as u32, bottom: (y + rows) as u32, back: 1 };
+                engine.list.CopyTextureRegion(&through.rows(0, wide, rows), 0, 0, 0, &from, Some(&band));
+                self.send(&engine)?;
+                for row in 0..rows {
+                    pixels.extend_from_slice(std::slice::from_raw_parts(through.at.add(row * pitch), wide * 4));
+                }
             }
-            buffer.Unmap(0, Some(&D3D12_RANGE::default()));
             Ok(pixels)
         }
+    }
+
+    /// The buffer pixels go up through, or down
+    fn through(&mut self, heap: D3D12_HEAP_TYPE) -> windows::core::Result<Through> {
+        let down = heap == D3D12_HEAP_TYPE_READBACK;
+        if let Some(through) = &self.through[down as usize] {
+            return Ok(through.clone());
+        }
+        let state = if down { D3D12_RESOURCE_STATE_COPY_DEST } else { D3D12_RESOURCE_STATE_GENERIC_READ };
+        #[cfg(test)]
+        {
+            self.made += 1;
+        }
+        let buffer = self.make(heap, &buffer(THROUGH as u64), state)?;
+        let mut at = std::ptr::null_mut();
+        unsafe { buffer.Map(0, None, Some(&mut at)) }?;
+        Ok(self.through[down as usize].insert(Through { buffer, at: at as *mut u8 }).clone())
     }
 
     /// Has the GPU do what's recorded, and waits for it

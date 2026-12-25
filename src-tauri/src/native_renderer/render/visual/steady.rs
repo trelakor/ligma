@@ -342,8 +342,9 @@ fn images_are_copied_as_skia_does() {
     let uploads = super::super::super::uploads::Uploads::default();
     uploads.start(&gpu.device);
     let mut seed = 7u32;
-    // Again at the end where those before were
-    for (width, height) in [(1, 1), (2, 1), (1, 7), (3, 3), (5, 1), (64, 64), (101, 37), (300, 2), (257, 640), (1023, 511), (128, 128), (64, 64), (100, 100)] {
+    // Again at the end where those before were. The big ones take several
+    // times what's copied at once, one with rows of an odd length
+    for (width, height) in [(2600, 1900), (1237, 2311), (1, 1), (2, 1), (1, 7), (3, 3), (5, 1), (64, 64), (101, 37), (300, 2), (257, 640), (1023, 511), (128, 128), (64, 64), (100, 100)] {
         let pixels: Vec<u8> = (0..width * height)
             .flat_map(|_| {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -400,6 +401,23 @@ fn small_images_share_memory() {
     super::super::super::committed::trim();
     let left = gpu.used().saturating_sub(before) >> 10;
     assert!(left < 5 << 10, "{left} KiB left once the images are gone");
+}
+
+/// Images are all copied through the same buffer, as making one for each
+/// took as long as copying it
+#[test]
+fn images_share_a_buffer() {
+    let device = Device::open().unwrap().device;
+    let uploads = super::super::super::uploads::Uploads::default();
+    uploads.start(&device);
+    for (width, height) in [(64, 64), (2600, 1900), (300, 200), (1024, 1024), (8, 3000)] {
+        let info = skia_safe::ImageInfo::new((width, height), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
+        let image = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&vec![7; (width * height * 4) as usize]), width as usize * 4).unwrap();
+        let mut img = Img { image, original: (width as u32, height as u32), area: None, stale: false, uploaded: None };
+        uploads.upload(&mut img);
+        assert!(img.uploaded.is_some(), "{width}x{height} wasn't copied");
+    }
+    assert_eq!(uploads.buffers_made(), 1, "buffers made to copy 5 images");
 }
 
 /// What effects run on is read by their thread as it was drawn, though the
