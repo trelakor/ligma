@@ -162,6 +162,11 @@ pub struct ConfigUniform {
     pub premultiplied: u32,
     /// Ligma: how fine's dealt out in rounds, see `PAUSE_NEVER` in fine.wgsl
     pub pause: u32,
+    /// Ligma: `parts` is 16 bytes aligned in the shaders
+    pub pad: u32,
+    /// Ligma: rectangles of the tiles drawn, the first across and down and
+    /// past the last, a byte each. All of them if the first's 0
+    pub parts: [u32; 8],
 }
 
 /// CPU side setup and configuration.
@@ -308,6 +313,8 @@ impl RenderConfig {
                 ablate: std::env::var("LIGMA_NATIVE_VELLO_ABLATE").ok().and_then(|v| v.parse().ok()).unwrap_or(0),
                 premultiplied: 0,
                 pause: 0,
+                pad: 0,
+                parts: [0; 8],
                 view: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
                 layout: *layout,
             },

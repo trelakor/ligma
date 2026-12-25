@@ -416,6 +416,10 @@ pub struct RenderParams {
     /// with its colors apart from how much of it there is, so light added
     /// over nothing is kept
     pub premultiplied: bool,
+    /// Ligma: rectangles of the target's 16 pixel tiles drawn, the first
+    /// across and down and past the last, the rest left clear. All of them if
+    /// the first's 0
+    pub parts: [[u8; 4]; 8],
 }
 
 #[cfg(feature = "wgpu")]

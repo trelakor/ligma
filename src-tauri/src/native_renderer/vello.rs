@@ -638,6 +638,7 @@ impl Vello {
             retain: kept.id,
             reuse: kept.again,
             one_off: kept.one_off,
+            parts: kept.parts,
             // So glass's light over nothing is kept, as Figma adds it to
             // what it's drawn over
             premultiplied: true,
@@ -891,7 +892,7 @@ impl Vello {
                 BLURRED_MOST.fetch_max(width as u64 * height as u64, std::sync::atomic::Ordering::Relaxed);
             }
             let view = texture.create_view(&Default::default());
-            let params = vello::RenderParams { base_color: AlphaColor::<Srgb>::new([0.0, 0.0, 0.0, 0.0]), width, height, antialiasing_method, view: IDENTITY, retain: 0, reuse: false, one_off: false, premultiplied: false };
+            let params = vello::RenderParams { base_color: AlphaColor::<Srgb>::new([0.0, 0.0, 0.0, 0.0]), width, height, antialiasing_method, view: IDENTITY, retain: 0, reuse: false, one_off: false, premultiplied: false, parts: [[0; 4]; 8] };
             self.renderer.render_to_texture(&self.device, &self.queue, &depth.scene, &view, &params).map_err(|error| format!("blur's source: {error}"))?;
             self.sync("sources");
             let blurrer = self.blurrer.get_or_insert_with(|| Blurrer::new(&self.device, &self.queue));
@@ -1646,6 +1647,12 @@ impl Fragment {
         let ratio = px as f64 / 2f64.powi(self.level);
         Affine::translate((self.origin.0 as f64 * px as f64 - left, self.origin.1 as f64 * px as f64 - top)) * Affine::scale(ratio)
     }
+
+    /// Whether leaving it out moves nothing others in a view draw from, as a
+    /// blur's place among theirs
+    pub fn placed_apart(&self) -> bool {
+        self.effects.iter().all(|effect| matches!(effect.kind, Kind::Image { .. }))
+    }
 }
 
 /// Whether node `id` is one paint drawn once, solid or any gradient but a
@@ -2362,15 +2369,17 @@ pub struct Kept {
     /// Takes far more of Vello's buffers than the view, see
     /// `vello::RenderParams::one_off`
     pub one_off: bool,
+    /// See `vello::RenderParams::parts`
+    pub parts: [[u8; 4]; 8],
 }
 
 impl Kept {
     /// Neither kept nor drawn again
-    pub const NOT: Kept = Kept { id: 0, again: false, view: IDENTITY, one_off: false };
+    pub const NOT: Kept = Kept { id: 0, again: false, view: IDENTITY, one_off: false, parts: [[0; 4]; 8] };
 
     /// Kept as `id`, its corner put at (`x`, `y`) in the target
     pub fn at(id: u64, again: bool, x: f32, y: f32) -> Kept {
-        Kept { id, again, view: [1.0, 0.0, 0.0, 1.0, x, y], one_off: false }
+        Kept { id, again, view: [1.0, 0.0, 0.0, 1.0, x, y], one_off: false, parts: [[0; 4]; 8] }
     }
 }
 
@@ -2692,6 +2701,9 @@ pub struct Plan {
     /// Where blurs are drawn from, of the view this draws part of, so a
     /// blur drawn for it is the same for each part, to draw once
     pub blur_view: Option<kurbo::Rect>,
+    /// The only parts of the view shown of it, the rest of which is drawn as
+    /// it takes least. All of it if there are none
+    pub parts: Vec<kurbo::Rect>,
 }
 
 /// What Skia drew for one of `Kind::Skia`, placed in a view by `placed`,
@@ -2840,6 +2852,10 @@ pub struct Encoder<'a> {
     from_post: Matrix,
     pub counts: Counts,
     pub asked: Asked,
+    /// Within a blur not drawn, which takes its place among the others all
+    /// the same: what's sampled from another place comes out rounded
+    /// otherwise
+    leaving: bool,
     /// Images views have drawn, at the levels they drew them
     pub drawn: Vec<(String, u32)>,
     /// And how wide they showed, in device pixels
@@ -3000,6 +3016,7 @@ impl<'a> Encoder<'a> {
             px: None,
             shows: 2.0,
             pictures: Vec::new(),
+            leaving: false,
             drawn: Vec::new(),
             shown: Vec::new(),
             picked: HashMap::new(),
@@ -5174,6 +5191,9 @@ impl<'a> Encoder<'a> {
         let c = t.as_coeffs();
         let scale = c[0].hypot(c[1]);
         for effect in effects {
+            if self.leaving && !matches!(effect.kind, Kind::Blur { .. } | Kind::Image { .. }) {
+                continue;
+            }
             // What its image covers part of a pixel of it has as see-through
             // as that already, so it's drawn over whole pixels, or that's
             // taken twice, as where its bounds are a shape's own edge
@@ -5222,6 +5242,10 @@ impl<'a> Encoder<'a> {
                             None => shown.intersect(reached),
                         }
                     };
+                    let hidden = self.leaving || depth == 0 && !plan.parts.is_empty() && plan.parts.iter().all(|part| {
+                        let shown = shows(frame.inverse().transform_rect_bbox(*part));
+                        shown.width() <= 0.0 || shown.height() <= 0.0
+                    });
                     let shown = shows(view_f);
                     if shown.width() <= 0.0 || shown.height() <= 0.0 {
                         Plan::patch(encoding, effect, nothing(), Affine::IDENTITY);
@@ -5403,7 +5427,12 @@ impl<'a> Encoder<'a> {
                                 let (sx, sy) = plan.depths[depth].room(sw, sh).ok_or("blurs past their texture")?;
                                 let to_slot = Affine::translate((sx as f64, sy as f64)) * Affine::scale(1.0 / ss) * Affine::translate((-sl, -st)) * tf * turn.inverse();
                                 let slot = kurbo::Rect::new(sx as f64, sy as f64, (sx + sw) as f64, (sy + sh) as f64);
+                                let was = std::mem::replace(&mut self.leaving, hidden);
                                 self.put(plan, effects, shape.encoding_mut(), to_slot, slot, depth + 1)?;
+                                self.leaving = was;
+                                if hidden {
+                                    continue;
+                                }
                                 let scene = &mut plan.depths[depth].scene;
                                 scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &slot);
                                 scene.append(shape, Some(to_slot));
@@ -5458,7 +5487,13 @@ impl<'a> Encoder<'a> {
                         }
                     };
                     let drawn_before = self.drawn.len();
+                    let was = std::mem::replace(&mut self.leaving, hidden);
                     self.put(plan, effects, source.encoding_mut(), to_slot, slot, depth + 1)?;
+                    self.leaving = was;
+                    if hidden {
+                        Plan::patch(encoding, effect, nothing(), Affine::IDENTITY);
+                        continue;
+                    }
                     let depth_key = &mut plan.depths[depth].key;
                     match (plain, *hash, depth_key.as_mut()) {
                         (true, Some(hash), Some(key)) => {
@@ -5536,6 +5571,11 @@ impl<'a> Encoder<'a> {
                     }
                     if texels < 2.0 && img.original.0 as f32 > img.image.width() as f32 && !self.asked.finer.contains(key) {
                         self.asked.finer.push(key.clone());
+                    }
+                    if self.leaving || depth == 0 && !plan.parts.is_empty() && !plan.parts.iter().any(|part| shown.overlaps(*part)) {
+                        self.shown.push((key.clone(), *width * scale as f32));
+                        Plan::patch_image(encoding, effect, nothing());
+                        continue;
                     }
                     let level = if texels <= 4.0 { 0 } else { (texels / 2.0).log2().floor().clamp(0.0, 12.0) as u32 };
                     let level = (level + self.coarser).min(12);

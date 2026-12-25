@@ -502,6 +502,13 @@ impl Stage {
         }
     }
 
+    /// As if images came sharper where these are in the picture at `look`,
+    /// left, top, width and height
+    pub fn sharpen(&self, look: Look, places: &[[f64; 4]]) {
+        let at = |[x, y, w, h]: [f64; 4]| skia_safe::Rect::from_xywh((look.x + x / look.scale) as f32, (look.y + y / look.scale) as f32, (w / look.scale) as f32, (h / look.scale) as f32);
+        self.tell(Msg::Sharpen(places.iter().copied().map(at).collect()));
+    }
+
     /// Left alone for long, and the bytes its images take then
     pub fn sleep(&self) -> usize {
         let (reply, done) = channel();

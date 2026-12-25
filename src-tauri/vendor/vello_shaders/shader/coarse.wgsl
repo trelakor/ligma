@@ -215,6 +215,28 @@ fn main(
     let bin_tile_x = N_TILE_X * wg_id.x;
     let bin_tile_y = N_TILE_Y * wg_id.y;
 
+    // Ligma: of those, the ones drawn, see `config.parts`, a bit each, and
+    // the rectangle around them
+    var drawn = vec2(~0u);
+    var around = vec4(0, 0, i32(N_TILE_X), i32(N_TILE_Y));
+    if config.parts[0].x != 0u {
+        drawn = vec2(0u);
+        around = around.zwxy;
+        let bin = vec4(i32(bin_tile_x), i32(bin_tile_y), i32(bin_tile_x), i32(bin_tile_y));
+        for (var i = 0u; i < 8u; i += 1u) {
+            let part = clamp(vec4<i32>(unpack4xU8(config.parts[i / 4u][i % 4u])) - bin, vec4(0), vec4(8));
+            if part.x >= part.z || part.y >= part.w {
+                continue;
+            }
+            around = vec4(min(around.xy, part.xy), max(around.zw, part.zw));
+            let row = (1u << u32(part.z)) - (1u << u32(part.x));
+            for (var y = u32(part.y); y < u32(part.w); y += 1u) {
+                drawn[y / 4u] |= row << (8u * (y % 4u));
+            }
+        }
+        around = vec4(min(around.xy, around.zw), around.zw);
+    }
+
     let tile_x = local_id.x % N_TILE_X;
     let tile_y = local_id.x / N_TILE_X;
     let this_tile_ix = (bin_tile_y + tile_y) * config.width_in_tiles + bin_tile_x + tile_x;
@@ -303,10 +325,10 @@ fn main(
             sh_tile_stride[local_id.x] = stride;
             let dx = i32(path.bbox.x) - i32(bin_tile_x);
             let dy = i32(path.bbox.y) - i32(bin_tile_y);
-            let x0 = clamp(dx, 0, i32(N_TILE_X));
-            let y0 = clamp(dy, 0, i32(N_TILE_Y));
-            let x1 = clamp(i32(path.bbox.z) - i32(bin_tile_x), 0, i32(N_TILE_X));
-            let y1 = clamp(i32(path.bbox.w) - i32(bin_tile_y), 0, i32(N_TILE_Y));
+            let x0 = clamp(dx, around.x, around.z);
+            let y0 = clamp(dy, around.y, around.w);
+            let x1 = clamp(i32(path.bbox.z) - i32(bin_tile_x), around.x, around.z);
+            let y1 = clamp(i32(path.bbox.w) - i32(bin_tile_y), around.y, around.w);
             sh_tile_width[local_id.x] = u32(x1 - x0);
             sh_tile_x0y0[local_id.x] = u32(x0) | u32(y0 << 16u);
             tile_count = u32(x1 - x0) * u32(y1 - y0);
@@ -345,6 +367,10 @@ fn main(
             let x0y0 = sh_tile_x0y0[el_ix];
             let x = (x0y0 & 0xffffu) + seq_ix % width;
             let y = (x0y0 >> 16u) + seq_ix / width;
+            let at = y * N_TILE_X + x;
+            if (drawn[at / 32u] & (1u << (at % 32u))) == 0u {
+                continue;
+            }
             let tile_ix = sh_tile_base[el_ix] + sh_tile_stride[el_ix] * y + x;
             let tile = tiles[tile_ix];
             let is_clip = (tag & 1u) != 0u;

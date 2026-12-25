@@ -13,9 +13,9 @@ use super::super::super::shader_cache::ASKED;
 use super::super::super::span::{Timed, PASSES};
 use super::super::super::vello::WAITS_FOR_GPU;
 use super::memory::gpu_used;
-use super::super::{Device, Gpu, Img, TILES_DRAWN, UPLOADED_HERE, WAITED_FOR_TILES};
+use super::super::{Device, Gpu, Img, DRAWN_AGAIN, TILE, TILES_DRAWN, UPLOADED_HERE, WAITED_FOR_TILES};
 use super::stage::{Stage, Till, FETCHES};
-use super::{open, Look, RAN_OUT};
+use super::{check, near, open, Look, RAN_OUT};
 
 const STEP: Duration = Duration::from_millis(5);
 /// A pan, a zoom in, a pan, a zoom back out and a rest take this long
@@ -805,4 +805,32 @@ fn tiles_arent_waited_for() {
         assert!(drawn >= 4, "only {drawn} tiles drawn as the view moved");
         assert_eq!(waited, 0, "times the render thread waited for the GPU to draw tiles, of {drawn} drawn");
     });
+}
+
+/// Of tiles in which images come sharper, only where those are is drawn
+/// again, however far apart, and comes out as drawing all of it does
+#[test]
+fn only_what_changed_is_drawn_again() {
+    if super::software() {
+        return;
+    }
+    let test = "steady::only_what_changed_is_drawn_again";
+    for scene in ["photos", "interface", "blurs"] {
+        let look = super::scenes::first(scene).on_pixels();
+        open(&format!("scenes/{scene}"), true, |open| {
+            let stage = open.start(look);
+            let shown = stage.still();
+            let counts = || DRAWN_AGAIN.each_ref().map(|count| count.load(Ordering::Relaxed));
+            let before = counts();
+            let (w, h) = (look.size.0 as f64, look.size.1 as f64);
+            stage.sharpen(look, &[[40.0, 40.0, 30.0, 30.0], [w - 70.0, h - 70.0, 30.0, 30.0]]);
+            let again = stage.still();
+            let [tiles, pixels] = [0, 1].map(|at| counts()[at] - before[at]);
+            let whole = tiles * (TILE * TILE) as usize;
+            println!("{test}: {scene}: {tiles} tiles drawn again, {pixels} pixels of their {whole}");
+            assert!(tiles > 0, "{test}: {scene}: nothing drawn again");
+            assert!(pixels * 10 < whole, "{test}: {scene}: {pixels} pixels of tiles drawn again, of the {whole} in them");
+            check(test, &again, "before", &shown, &near(scene));
+        });
+    }
 }
