@@ -448,6 +448,25 @@ unsafe extern "system" fn heap1(this: *mut c_void, desc: *const D3D12_HEAP_DESC,
     result
 }
 
+/// Bytes held on the GPU by thread and kind, and how much of heaps is used,
+/// and of what's placed in heaps by name
+#[cfg(test)]
+pub fn sums() -> HashMap<String, (u64, u64)> {
+    let live = live().lock().unwrap();
+    let kind = |entry: &Entry| format!("{} {} on {}", entry.kind, entry.purpose, entry.thread);
+    let mut sums: HashMap<String, (u64, u64)> = HashMap::new();
+    for entry in live.values() {
+        if entry.heap == 0 {
+            sums.entry(kind(entry)).or_default().0 += entry.bytes;
+        } else if let Some(heap) = live.get(&entry.heap) {
+            sums.entry(kind(heap)).or_default().1 += entry.bytes;
+            let what = if entry.name.is_empty() { format!("unnamed {}", entry.purpose) } else { entry.name.clone() };
+            sums.entry(format!("  in {}: {what}", heap.purpose)).or_default().0 += entry.bytes;
+        }
+    }
+    sums
+}
+
 /// What's held, by thread and kind, biggest first, with how much of heaps
 /// what's placed in them takes, and what that is
 pub fn report() -> String {

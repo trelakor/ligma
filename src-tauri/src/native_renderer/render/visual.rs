@@ -31,6 +31,7 @@ mod soak;
 mod speed;
 mod stage;
 mod steady;
+mod touring;
 mod zooming;
 
 pub use cpu::{LAYERS_LISTED, MEMORY_LOOKED};

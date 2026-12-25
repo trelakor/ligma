@@ -19,15 +19,15 @@ use super::{open, Look, RAN_OUT};
 /// Bytes of images copied to the GPU and not yet taken in
 pub static COMING: AtomicUsize = AtomicUsize::new(0);
 
-const WHY: [&str; 9] = ["shown", "too big", "near", "just seen", "seen", "small", "others", "coming", "replaced"];
+pub const WHY: [&str; 9] = ["shown", "too big", "near", "just seen", "seen", "small", "others", "coming", "replaced"];
 
 #[derive(Default)]
 pub struct Watched {
     passes: Vec<Pass>,
     came: Vec<Came>,
     /// Where each image is drawn, and all there is, from the first pass
-    places: Vec<(u32, Rect)>,
-    all: Rect,
+    pub places: Vec<(u32, Rect)>,
+    pub all: Rect,
     /// How wide each image on screen was the pass before
     widths: HashMap<String, i32>,
 }
@@ -52,6 +52,12 @@ struct Came {
 }
 
 pub static WATCHED: Mutex<Option<Watched>> = Mutex::new(None);
+
+impl Watched {
+    pub fn passes(&self) -> impl Iterator<Item = (Instant, [usize; WHY.len()])> + '_ {
+        self.passes.iter().map(|pass| (pass.at, pass.bytes))
+    }
+}
 
 impl Painter {
     /// How many pixels wide each image on screen is needed, and how much of
@@ -121,6 +127,7 @@ impl Painter {
                 bytes[4] += img.bytes();
             }
         }
+        self.watch_ages(&shown.keys().map(|key| key.to_string()).collect());
         bytes[7] = COMING.load(Ordering::Relaxed);
         bytes[8] = gone;
         watched.widths = widths;
@@ -139,7 +146,7 @@ impl Painter {
 }
 
 /// The middles of `count` places far apart with the most images about them
-fn places(images: &[(u32, Rect)], count: usize) -> Vec<(f64, f64)> {
+pub fn places(images: &[(u32, Rect)], count: usize) -> Vec<(f64, f64)> {
     let about = |x: f32, y: f32, (w, h): (f32, f32)| images.iter().filter(|(_, at)| Rect::intersects2(at, &Rect::from_xywh(x - w / 2.0, y - h / 2.0, w, h))).count();
     let mut by: Vec<(usize, f32, f32)> = images.iter().map(|(_, at)| (at.center_x(), at.center_y())).map(|(x, y)| (about(x, y, (1920.0, 1080.0)).min(6) * 4 + about(x, y, (7680.0, 4320.0)), x, y)).collect();
     by.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.total_cmp(&b.1)).then(a.2.total_cmp(&b.2)));
