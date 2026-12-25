@@ -811,6 +811,10 @@ static TILES_DRAWN: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::at
 /// before them, units looked at for changes and areas merged to patch
 #[cfg(test)]
 static WORK: [std::sync::atomic::AtomicUsize; 6] = [const { std::sync::atomic::AtomicUsize::new(0) }; 6];
+/// Has an edit made after this last till the next, however long that takes
+/// to draw, as where the processor draws it takes longer than one lasts
+#[cfg(test)]
+static EDITS_LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
 /// Why a tile isn't drawn yet: its units are encoded over several passes
 const UNFINISHED: &str = "units encoded in part";
 /// How long a pass encodes units for tiles at most, past which those made
@@ -3096,7 +3100,7 @@ impl Painter {
         let behind = in_view.iter().any(|key| self.tiles.get(key).is_some_and(|tile| tile.stale));
         // While something's changing, what changed is drawn into the whole
         // view at once, each frame, as Figma draws it, and tiles wait
-        let editing = EDITING.saturating_sub(self.edited.elapsed());
+        let editing = EDITING.saturating_sub(self.since_edit());
         // While the zoom changes, Figma changes what it shows of some nodes
         // each frame, which isn't an edit to keep up with exactly
         let settle = SETTLE.saturating_sub(self.zoom.1.elapsed());
@@ -3189,7 +3193,7 @@ impl Painter {
         let between = phase != (0.0, 0.0);
         // Drawn a part at a time once tiles show it all exactly, as they
         // draw what's missing sooner, and would be drawn twice
-        if self.chunked.as_ref().is_some_and(|chunked| chunked.at != (ox, oy, pxb) || chunked.phase != phase || self.edited.elapsed() < chunked.started.elapsed() || chunked.edits != self.edits || !still) {
+        if self.chunked.as_ref().is_some_and(|chunked| chunked.at != (ox, oy, pxb) || chunked.phase != phase || self.since_edit() < chunked.started.elapsed() || chunked.edits != self.edits || !still) {
             if let Some(chunked) = self.chunked.take() {
                 self.retire(chunked.tex);
             }
@@ -3299,7 +3303,7 @@ impl Painter {
                 // Drawn once the view's been still a while, as a tile of it
                 // takes tens of milliseconds no frame can be drawn in. Vello
                 // draws it, as Skia records every unit of a big file for it
-                let still = VELLO_STILL.saturating_sub(self.moved.elapsed().min(self.edited.elapsed()));
+                let still = VELLO_STILL.saturating_sub(self.moved.elapsed().min(self.since_edit()));
                 if !still.is_zero() {
                     return Some(still);
                 }
@@ -3321,7 +3325,7 @@ impl Painter {
         // Then the view's tiles exactly, before anything else, once it's
         // still, nor while the page changes, as while a file loads, which
         // would draw them again soon anyway
-        let refine = REFINE_AFTER.saturating_sub(self.moved.elapsed().min(self.edited.elapsed()));
+        let refine = REFINE_AFTER.saturating_sub(self.moved.elapsed().min(self.since_edit()));
         if refine.is_zero() {
             order.extend(rough.iter().map(|&key| (key, true)));
         }
@@ -3334,7 +3338,7 @@ impl Painter {
         // does, drawn once the view's been still a while, as a tile of it
         // is hundreds of milliseconds no frame can be drawn in
         let vello = self.vello.is_some();
-        let still = VELLO_STILL.saturating_sub(self.moved.elapsed().min(self.edited.elapsed()));
+        let still = VELLO_STILL.saturating_sub(self.moved.elapsed().min(self.since_edit()));
         if !vello || still.is_zero() {
             order.extend(pyramid.iter().copied().filter(|key| Some(key.px) == furthest && !self.tiles.contains_key(key)).map(|key| (key, false)));
         }
@@ -3429,7 +3433,7 @@ impl Painter {
             }
         }
         // Nothing's drawn while it starts, so not while the view moves
-        if self.vello_again.is_some_and(|at| Instant::now() >= at) && self.moved.elapsed().min(self.edited.elapsed()) >= VELLO_STILL {
+        if self.vello_again.is_some_and(|at| Instant::now() >= at) && self.moved.elapsed().min(self.since_edit()) >= VELLO_STILL {
             self.vello_again = None;
             self.vello_restarts.push(Instant::now());
             log::warn!("native renderer: starting Vello again");
@@ -3636,7 +3640,7 @@ impl Painter {
         let _span = super::span::span("fill kept");
         let pxb = px.to_bits();
         let at = (ox, oy, pxb);
-        let inside = self.scene_kept.as_ref().filter(|kept| kept.px == pxb && (!self.kept_stale || (kept.built.elapsed() < KEPT_CHANGES && self.edited.elapsed() >= EDITING)) && ox >= kept.left && oy >= kept.top && ox + width <= kept.left + kept.width && oy + height <= kept.top + kept.height);
+        let inside = self.scene_kept.as_ref().filter(|kept| kept.px == pxb && (!self.kept_stale || (kept.built.elapsed() < KEPT_CHANGES && self.since_edit() >= EDITING)) && ox >= kept.left && oy >= kept.top && ox + width <= kept.left + kept.width && oy + height <= kept.top + kept.height);
         if inside.is_some_and(|kept| self.kept_drawn == Some((kept.id, at))) {
             // Built again once it's been kept a while
             return Some(self.kept_stale.then(|| KEPT_CHANGES.saturating_sub(self.scene_kept.as_ref().map_or(Duration::ZERO, |kept| kept.built.elapsed()))));
@@ -3990,7 +3994,7 @@ impl Painter {
             }
         }
         let (at, key) = first?;
-        let wait = at.saturating_duration_since(now).max(VELLO_STILL.saturating_sub(self.moved.elapsed().min(self.edited.elapsed())));
+        let wait = at.saturating_duration_since(now).max(VELLO_STILL.saturating_sub(self.moved.elapsed().min(self.since_edit())));
         if !wait.is_zero() {
             return Some(wait);
         }
@@ -4600,7 +4604,7 @@ impl Painter {
                     whole.patched = last.blurry;
                 }
                 // At rest alone, as it waits for the GPU
-                if !last.rough && self.moved.elapsed() >= PAN_STILL && self.edited.elapsed() >= EDITING {
+                if !last.rough && self.moved.elapsed() >= PAN_STILL && self.since_edit() >= EDITING {
                     self.verify_tiles();
                 }
             }
@@ -5374,6 +5378,15 @@ impl Painter {
     /// Whether a view was too big for Vello's buffers a moment ago
     fn too_big(&self) -> bool {
         self.vello_too_big.is_some_and(|at| at.elapsed() < TOO_BIG_FOR)
+    }
+
+    /// How long ago the last edit was
+    fn since_edit(&self) -> Duration {
+        #[cfg(test)]
+        if EDITS_LAST.lock().unwrap().is_some_and(|from| self.edited >= from) {
+            return Duration::ZERO;
+        }
+        self.edited.elapsed()
     }
 
     fn whole_busy(&self) -> bool {
@@ -7453,7 +7466,7 @@ impl Painter {
             });
             let panning = self.moved.elapsed() < PAN_STILL;
             if !areas.is_empty() && seen && !panning {
-                if self.edited.elapsed() >= EDITING {
+                if self.since_edit() >= EDITING {
                     self.changing.clear();
                 }
                 let now = Instant::now();

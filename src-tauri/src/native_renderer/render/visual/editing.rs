@@ -16,7 +16,7 @@ use super::super::super::present::SHOWN;
 use super::super::super::rt::Value;
 use super::super::super::span::{Timed, PASSES};
 use super::super::super::tree::TOLD_APART;
-use super::super::{Painter, TILES_DRAWN, WORK};
+use super::super::{Painter, EDITS_LAST, TILES_DRAWN, WORK};
 use super::memory::gpu_used;
 use super::page::{Fields, Page};
 use super::picture::Picture;
@@ -532,6 +532,9 @@ fn work_of(name: &str, steps: usize) -> [usize; 5] {
     stage.tab("edited").send(&page.whole(), |header| scene.look.put(header));
     stage.still();
     let counts = || [&TOLD_APART, &WORK[3], &WORK[4], &WORK[0], &TILES_DRAWN[0]].map(|count| count.load(Ordering::SeqCst));
+    // What's drawn once an edit's over isn't counted, which a slow computer
+    // gets to between two
+    EDITS_LAST.lock().unwrap().replace(Instant::now());
     let mut before = counts();
     for (index, frame) in edit.first.iter().chain(&edit.steps).take(steps).enumerate() {
         stage.send(frame, |header| scene.look.put(header));
@@ -541,6 +544,7 @@ fn work_of(name: &str, steps: usize) -> [usize; 5] {
         }
     }
     let after = counts();
+    EDITS_LAST.lock().unwrap().take();
     let work = std::array::from_fn(|at| (after[at] - before[at]).div_ceil(steps - 6));
     println!("{name}: {work:?} each");
     work
