@@ -65,6 +65,8 @@ struct Ctx {
     /// scene the render thread keeps, so they're drawn again at once when
     /// they're back, rather than Figma sending its whole scene again
     parked: Mutex<Vec<String>>,
+    /// Tabs closed since `sync` last looked
+    closed: Mutex<Vec<String>>,
     hooked: Mutex<std::collections::HashSet<String>>,
     /// The tab handing over frames of Figma's render tree, and when it was
     /// asked to
@@ -772,6 +774,32 @@ fn release_tab(ctx: &Ctx, label: &str, loaded: bool) {
     }
 }
 
+/// Tab `label` is closed for good, so nothing's kept of it: the render
+/// thread kept what it drew last till another tab was drawn
+fn let_go_of_tab(ctx: &Ctx, label: &str) {
+    super::mark(|| format!("{label} closed"));
+    let hidden = {
+        let mut parked = ctx.parked.lock().unwrap();
+        parked.retain(|tab| tab != label);
+        !parked.is_empty()
+    };
+    let drawn = {
+        let mut framing = ctx.framing.lock().unwrap();
+        if framing.as_ref().is_some_and(|(tab, _)| tab == label) {
+            *framing = None;
+            ctx.tree.store(false, Ordering::Relaxed);
+        }
+        framing.is_some()
+    };
+    let _ = ctx.messages.send(Msg::Closed(label.into()));
+    // No tab's left that they'd be decoded again for
+    if !hidden && !drawn {
+        ctx.encoded.lock().unwrap().clear();
+    }
+    ctx.replaced.lock().unwrap().retain(|replaced| replaced.label() != label);
+    ctx.tab_changed();
+}
+
 /// Whether tab `label` is shown: the one drawn, the main window's, one of a
 /// split, or the one shown in another window, which Ligma doesn't draw in
 fn shown(ctx: &Ctx, label: &str) -> bool {
@@ -1004,6 +1032,7 @@ fn open(app: &AppHandle) -> Result<(), String> {
         hub: Arc::new(Hub::new((size.width, size.height))),
         replaced: Mutex::new(Vec::new()),
         parked: Mutex::new(Vec::new()),
+        closed: Mutex::new(Vec::new()),
         hooked: Mutex::default(),
         framing: Mutex::new(None),
         given_up: Mutex::new(None),
@@ -1259,6 +1288,9 @@ fn sync(ctx: Arc<Ctx>) {
         }
     };
     while !ctx.stop.load(Ordering::Relaxed) {
+        for tab in std::mem::take(&mut *ctx.closed.lock().unwrap()) {
+            let_go_of_tab(&ctx, &tab);
+        }
         // A tab closed is parked as the one beside it's shown, a moment
         // before it's gone
         let closed: Vec<String> = ctx.parked.lock().unwrap().iter().filter(|tab| ctx.app.get_webview(tab).is_none()).cloned().collect();
@@ -1933,6 +1965,14 @@ pub fn tab_shown() {
     }
 }
 
+/// Tab `label` is closed for good, not asleep, hidden or loading again
+pub fn tab_closed(label: &str) {
+    if let Some(ctx) = &*CTX.lock().unwrap() {
+        ctx.closed.lock().unwrap().push(label.into());
+        ctx.tabs.tell();
+    }
+}
+
 /// Tabs were moved in their windows, looked at by a thread of its own, as
 /// what moved them may hold what that takes
 pub fn tabs_placed() {
@@ -2368,6 +2408,13 @@ impl Encoded {
         }
         ENCODED_HELD.0.store(self.held.len(), Ordering::Relaxed);
         ENCODED_HELD.1.store(self.bytes, Ordering::Relaxed);
+    }
+
+    fn clear(&mut self) {
+        self.held = HashMap::new();
+        self.bytes = 0;
+        ENCODED_HELD.0.store(0, Ordering::Relaxed);
+        ENCODED_HELD.1.store(0, Ordering::Relaxed);
     }
 
     fn insert(&mut self, hash: &str, bytes: Arc<Vec<u8>>) {

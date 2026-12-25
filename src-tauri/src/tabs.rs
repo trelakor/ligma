@@ -1837,6 +1837,7 @@ fn close_tabs(app: &AppHandle, ids: &[u32]) -> tauri::Result<()> {
         if let Some(webview) = app.get_webview(&label(id)) {
             webview.close()?;
         }
+        crate::native_renderer::tab_closed(&label(id));
     }
     for window in emptied.iter().filter(|window| *window != MAIN) {
         if let Some(window) = app.get_window(window) {

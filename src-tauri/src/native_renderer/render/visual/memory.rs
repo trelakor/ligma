@@ -1043,6 +1043,94 @@ fn heap_given_back_asleep() {
     });
 }
 
+/// Closed, the last tab's scene, images and what shaders drew are let go of
+/// as its last render's memory is, down to what's held with nothing opened,
+/// and opened again it's drawn as it was. Kept till another was, they stayed
+/// for as long as only Home was open
+#[test]
+fn closed_tab_let_go() {
+    let test = "memory::closed_tab_let_go";
+    for (scene, size) in [("images", (820, 720)), ("shaders", (1100, 900)), ("dense", (1600, 1000))] {
+        if super::software() && scene == "shaders" {
+            continue;
+        }
+        let look = Look { size, ..super::scenes::first(scene) };
+        super::close();
+        open(&format!("scenes/{scene}"), true, |open| {
+            let empty = open.stage.sizes();
+            let textures = || super::super::super::present::HELD.load(Ordering::Relaxed) >> 20;
+            let mut shown = None;
+            for turn in 1..=2 {
+                let stage = open.start(look);
+                let drawn = stage.still();
+                match &shown {
+                    None => shown = Some(drawn),
+                    Some(first) => check(test, &drawn, "before it was closed", first, &near(scene)),
+                }
+                let (opened, gpu_opened) = (textures(), super::opening::used().0);
+                let (tab, _) = stage.here();
+                stage.closed(&tab);
+                // One left hidden long ago, closed right after it
+                stage.closed("another");
+                let left = |stage: &super::Stage| {
+                    let had = |what: &str| empty.iter().find(|(other, _)| *other == what).map_or(0, |(_, had)| *had);
+                    stage.sizes().into_iter().filter(|(what, left)| *left > had(what)).map(|(what, left)| format!("{what}: {}, then {left}", had(what))).collect::<Vec<_>>()
+                };
+                // Past `IDLE`, and till the present thread's looked
+                let since = Instant::now();
+                while since.elapsed() < Duration::from_secs(10) && (textures() > 0 || !left(stage).is_empty()) {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                println!("{test}: {scene}: {opened} MB of textures, then {}, {gpu_opened} MB on the GPU, then {}, {:.1} s after it's closed", textures(), super::opening::used().0, since.elapsed().as_secs_f64());
+                let left = left(stage);
+                assert!(left.is_empty(), "{test}: {scene}: closed {turn} times, these are left:\n  {}", left.join("\n  "));
+                assert!(opened > 0 && textures() == 0, "{test}: {scene}: closed {turn} times, {} MB of textures are left", textures());
+                // What the GPU driver compiles goes on for a while at first
+                let rests = (0..20).any(|_| {
+                    let busy = super::steady::cpu_time();
+                    std::thread::sleep(Duration::from_millis(500));
+                    super::steady::cpu_time() - busy < 0.1
+                });
+                assert!(rests, "{test}: {scene}: it's still busy with no tab left");
+            }
+        });
+        super::close();
+    }
+}
+
+/// A tab closed takes nothing from one left hidden, which comes back with
+/// its scene and its images, none of them asked for again
+#[test]
+fn closed_tab_leaves_hidden() {
+    let test = "memory::closed_tab_leaves_hidden";
+    open("scenes/images", true, |open| {
+        let look = Look { size: (820, 720), ..super::scenes::first("images") };
+        let shown = open.start(look).still();
+        for late in [false, true] {
+            let stage = &mut open.stage;
+            let (tab, at) = stage.here();
+            open.start(look.moved(200.0, 100.0)).still();
+            let stage = &mut open.stage;
+            let asked = stage.images.asked.load(Ordering::SeqCst);
+            let (other, _) = stage.here();
+            stage.closed(&other);
+            if late {
+                // Home's shown in between, for longer than `IDLE`
+                std::thread::sleep(Duration::from_millis(4600));
+            }
+            let sizes = stage.sizes();
+            let parked = sizes.iter().find(|(what, _)| *what == "trees parked").unwrap().1;
+            assert!(parked > 0, "{test}: the hidden tab's scene is gone");
+            stage.back(tab, at);
+            stage.nudge(|_| {});
+            check(test, &stage.still(), "before it was hidden", &shown, &near("images"));
+            let asked = stage.images.asked.load(Ordering::SeqCst) - asked;
+            println!("{test}: {asked} images asked for again");
+            assert!(asked == 0, "{test}: {asked} images asked for again");
+        }
+    });
+}
+
 /// What the last frames read is let go of once the view's still, though no
 /// frame's drawn after them: the tiles of all it had moved over stayed, tens
 /// of megabytes, till it moved again

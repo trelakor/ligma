@@ -150,6 +150,8 @@ pub enum Msg {
     Frame(Box<Frame>),
     /// Tab `0` is no longer parked, so its render tree isn't kept
     Unpark(Arc<str>),
+    /// Tab `0` is closed for good, so nothing of it's kept
+    Closed(Arc<str>),
     /// Figma's noise octaves, see `scene::Begin`
     Octaves(Vec<f32>),
     /// Those of other seeds, as the page worked them out, see `Tree::seeded`
@@ -1606,6 +1608,8 @@ const IDLE: Duration = Duration::from_secs(3);
 /// And all else Skia keeps on the GPU after this long, its atlases, masks
 /// and images, which the next draw makes again, a hitch of 100 ms or so
 const FREE_AFTER: Duration = Duration::from_secs(30);
+/// Tabs closed kept in mind, for frames of them still on their way
+const CLOSED: usize = 32;
 /// The zoom counts as settled when it hasn't changed for this long
 const SETTLE: Duration = Duration::from_millis(120);
 /// How long the view may come after the canvas's new size
@@ -2321,6 +2325,8 @@ pub struct Painter {
     /// The render trees of tabs drawn before, kept while they're parked,
     /// the latest last
     parked: Vec<Parked>,
+    /// The tabs closed last. No tab's named as one before it was
+    closed: Vec<Arc<str>>,
     /// Whether the tab's tree is kept as another's drawn, till it's unparked
     park: bool,
     /// Units drawn small at powers of two, on pages of their own, for the
@@ -2627,6 +2633,7 @@ impl Painter {
             tab: None,
             whole_sum: None,
             parked: Vec::new(),
+            closed: Vec::new(),
             park: true,
             thumbs: Default::default(),
             thumb_pages: Vec::new(),
@@ -2946,7 +2953,11 @@ impl Painter {
                 // Layers and scratch from drawing tiles stay with the GPU
                 // driver for reuse until given back
                 self.released = true;
-                self.trim();
+                if self.tab.as_ref().is_some_and(|tab| self.closed.contains(tab)) {
+                    self.close_tab();
+                } else {
+                    self.trim();
+                }
             } else if !self.refitted && self.drawn.elapsed() > NEEDED_FOR {
                 // Images kept bigger for where the view was moving are made
                 // as small as the view needs once that's past
@@ -6757,6 +6768,43 @@ impl Painter {
         self.effect_last.clear();
     }
 
+    /// Lets go of all that's kept of the tab drawn last, closed since with
+    /// no other drawn after it. With no tab left hidden to come back to, the
+    /// images go too, and it sleeps
+    fn close_tab(&mut self) {
+        trace(|| "the tab drawn last is closed".into());
+        self.leave_tab();
+        if let Some(tab) = self.tab.take() {
+            self.hub.close(tab);
+        }
+        self.published = None;
+        self.view = None;
+        self.rebuild_units();
+        self.looks.clear();
+        self.aliases.clear();
+        self.pyramid.clear();
+        self.pictures.clear();
+        // Which otherwise waits for the next render
+        self.vello_paths.prune();
+        if !self.parked.is_empty() {
+            return self.trim();
+        }
+        let keys: Vec<String> = self.images.keys().cloned().collect();
+        self.forget_images(&keys);
+        self.images.clear();
+        self.asked.clear();
+        self.needed.clear();
+        self.grown.clear();
+        self.shrunk.clear();
+        self.effect_images.clear();
+        self.kept.lock().unwrap().outdate(|_| false);
+        self.sleep();
+        // What the window shows still is let go of as it shows nothing
+        self.spare.clear();
+        self.blank = None;
+        self.freed = true;
+    }
+
     fn clear_tiles(&mut self) {
         let _span = super::span::span("clear tiles");
         #[cfg(test)]
@@ -6922,6 +6970,11 @@ impl Painter {
     /// as of the latest frame of Figma's render tree, when that's changed
     fn publish(&mut self) {
         let _span = super::span::span("publish");
+        // The last tab was closed, and there's nothing to show till another's
+        // drawn
+        if self.view.is_none() && !self.closed.is_empty() {
+            return;
+        }
         self.check();
         let (layers, listed) = self.listed();
         let background = self.background();
@@ -7035,6 +7088,19 @@ impl Painter {
                 if self.tab.as_ref() == Some(&tab) {
                     self.park = false;
                 }
+            }
+            Msg::Closed(tab) => {
+                self.parked.retain(|parked| parked.tab != tab);
+                if self.tab.as_ref() == Some(&tab) {
+                    // Let go of once nothing's been drawn for a moment, as
+                    // the tab shown now may be about to be
+                    self.park = false;
+                    (self.drawn, self.released) = (Instant::now(), false);
+                }
+                if self.closed.len() == CLOSED {
+                    self.closed.remove(0);
+                }
+                self.closed.push(tab);
             }
             Msg::Seeded(seeded) => {
                 let seeded: HashMap<i32, Vec<f32>> = seeded.into_iter().filter(|(seed, octaves)| octaves.len() >= 36 && self.seeded.get(seed) != Some(octaves)).collect();
@@ -7524,7 +7590,7 @@ impl Painter {
             self.effects_due.clear();
             return false;
         }
-        matches!(message, Msg::Frame(..) | Msg::View(..) | Msg::Resize(..) | Msg::Unpark(..) | Msg::Begin(..) | Msg::Changes(..))
+        matches!(message, Msg::Frame(..) | Msg::View(..) | Msg::Resize(..) | Msg::Unpark(..) | Msg::Closed(..) | Msg::Begin(..) | Msg::Changes(..))
     }
 
     /// How long what's drawn waits at most for the effects an edit needs run
@@ -7643,6 +7709,10 @@ impl Painter {
     /// comes with it, as Figma drew it
     fn frame(&mut self, frame: Frame) {
         let _span = super::span::span("apply frame");
+        // On its way as its tab was closed
+        if self.closed.iter().any(|tab| **tab == *frame.tab) {
+            return;
+        }
         if self.tab.as_deref() != Some(frame.tab.as_str()) {
             self.settle_units();
         }

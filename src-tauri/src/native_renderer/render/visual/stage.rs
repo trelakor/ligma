@@ -528,9 +528,9 @@ impl Stage {
         take(&sizes)
     }
 
-    /// Tab `name`, left hidden, is closed
+    /// Tab `name`, left hidden or the one shown last, is closed
     pub fn closed(&self, name: &str) {
-        self.tell(Msg::Unpark(name.into()));
+        self.tell(Msg::Closed(name.into()));
     }
 
     /// The number of the last frame sent

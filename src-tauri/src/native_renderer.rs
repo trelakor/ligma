@@ -145,6 +145,15 @@ pub fn tab_shown() {
     run::tab_shown();
 }
 
+/// Call once a tab's closed for good, not asleep, hidden or loading again,
+/// for nothing to be kept of what was drawn of it
+pub fn tab_closed(label: &str) {
+    #[cfg(windows)]
+    run::tab_closed(label);
+    #[cfg(not(windows))]
+    let _ = label;
+}
+
 /// Call once tabs' webviews were moved in their windows, for the canvas drawn
 /// under them to go with them
 pub fn tabs_placed() {

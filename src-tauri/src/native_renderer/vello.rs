@@ -1062,6 +1062,7 @@ impl Vello {
         self.drop_kept();
         self.pages.clear();
         self.blurred.clear();
+        self.blurred_keys.clear();
         if let Some(blurrer) = &mut self.blurrer {
             blurrer.work = None;
             blurrer.filtered = None;

@@ -414,6 +414,9 @@ pub struct Hub {
     pub shown_seq: AtomicU64,
     /// The tab the last frame shown whole was drawn from
     pub whole_tab: Mutex<Option<Arc<str>>>,
+    /// A tab closed since, for the present thread to let go of all it has
+    /// of it
+    closed: Mutex<Option<Arc<str>>>,
     changes: Mutex<u64>,
     changed: Condvar,
     /// The latest frame the page has drawn its own part of, and whether
@@ -438,11 +441,20 @@ impl Hub {
             came: AtomicU64::new(0),
             shown_seq: AtomicU64::new(0),
             whole_tab: Mutex::new(None),
+            closed: Mutex::new(None),
             changes: Mutex::new(0),
             changed: Condvar::new(),
             page_drawn: AtomicU64::new(0),
             page_says: AtomicBool::new(false),
         }
+    }
+
+    /// Nothing's shown again of `tab`, the last drawn
+    pub fn close(&self, tab: Arc<str>) {
+        *self.snapshot.lock().unwrap() = None;
+        *self.clean.lock().unwrap() = None;
+        *self.closed.lock().unwrap() = Some(tab);
+        self.poke();
     }
 
     /// Wakes the present thread for something new to show
@@ -2248,6 +2260,18 @@ impl Screen {
                     super::render::trace(|| format!("present waited {:.1}ms for room in the swap chain", waited.as_secs_f64() * 1000.0));
                 }
                 room = true;
+            }
+            if let Some(tab) = hub.closed.lock().unwrap().take() {
+                let of = |snapshot: &Arc<Snapshot>| snapshot.tab.as_ref() == Some(&tab);
+                for kept in [&mut current, &mut current_clean, &mut complete] {
+                    kept.take_if(|snapshot| of(snapshot));
+                }
+                handed.retain(|snapshot| !of(snapshot));
+                left.retain(|(snapshot, ..)| !of(snapshot));
+                self.let_go_of_read();
+                // Those of another drawn since are had again
+                self.images.clear();
+                (shown, look) = (None, None);
             }
             let taking = super::span::span("take what's drawn");
             let latest = hub.snapshot.lock().unwrap().clone();
