@@ -338,6 +338,13 @@ pub struct Stage {
 
 /// With no answer from the renderer for this long it's stopped
 const LONGEST: Duration = Duration::from_secs(60);
+
+/// How many times as long to wait: with D3D12 checking what the GPU does too,
+/// compiling Vello's shaders takes minutes
+fn slower() -> u32 {
+    if std::env::var("LIGMA_NATIVE_D3D_DEBUG").is_ok_and(|level| level == "2") { 20 } else { 1 }
+}
+
 /// Still drawing the same after this long, it'll never be done. Not waited
 /// for as long again, as all the tests would be then
 static STUCK: AtomicU64 = AtomicU64::new(15);
@@ -601,7 +608,7 @@ impl Stage {
         // The processor takes its time where it draws, and a recording of a
         // big file as long as LIGMA_VISUAL_STUCK says
         let stuck = std::env::var("LIGMA_VISUAL_STUCK").ok().and_then(|seconds| seconds.parse().ok()).unwrap_or_else(|| STUCK.load(Ordering::Relaxed));
-        let longest = Duration::from_secs(stuck * if super::software() { 8 } else { 1 });
+        let longest = Duration::from_secs(stuck * if super::software() { 8 } else { 1 }) * slower();
         loop {
             match done.recv_timeout(Duration::from_millis(4)) {
                 // Looks much the same, so it'd pass unnoticed in most
@@ -666,7 +673,7 @@ fn window() -> isize {
 }
 
 fn take<T>(reply: &Receiver<T>) -> T {
-    reply.recv_timeout(LONGEST).expect("the renderer answers")
+    reply.recv_timeout(LONGEST * slower()).expect("the renderer answers")
 }
 
 impl Drop for Stage {
