@@ -647,18 +647,27 @@ fn own_hash(node: &Node) -> (u64, u64) {
         Some(Box::new(ext))
     });
     let ext = spatial.as_ref().unwrap_or(ext);
-    let _ = write!(
-        HashWrite(&mut hasher),
-        "{op:?}{paint_size:?}{stroke_mode:?}{bg_blur_expansion_for_frame_fill:?}{is_created_from_brush:?}{blend_mode:?}{opacity:?}{mask_op:?}{color:?}{radius:?}{ext:?}{extra:?}"
-    );
-    // Paths by their bits, as written out as text they took over a second
-    // of a big file's whole scene. How many of each kind first, so a fill
+    // All but what's rare by its bits, as written out as text paths took
+    // over a second of a big file's whole scene, and the rest was most of
+    // taking in a change to thousands of nodes
+    (op, stroke_mode, is_created_from_brush, blend_mode, mask_op).hash(&mut hasher);
+    (rt::bits(*paint_size), [bg_blur_expansion_for_frame_fill, opacity, radius].map(|number| number.map(f32::to_bits))).hash(&mut hasher);
+    rt::bits(color.map(|color| [color.r, color.g, color.b, color.a])).hash(&mut hasher);
+    (ext.is_some(), extra.len()).hash(&mut hasher);
+    if let Some(ext) = ext {
+        let _ = write!(HashWrite(&mut hasher), "{ext:?}");
+    }
+    rt::hash_extra(&mut hasher, extra);
+    // How many of each kind first, so a fill
     // moved to the strokes changes the hash
     (geometry.is_some(), fill_geometries.len(), stroke_geometries.len()).hash(&mut hasher);
     for geometry in geometry.iter().chain(fill_geometries).chain(stroke_geometries) {
         let rt::Geometry { path, paints, glyphs, extra } = geometry;
-        (path.as_deref().map(rt::Path::content), glyphs).hash(&mut hasher);
-        let _ = write!(HashWrite(&mut hasher), "{paints:?}{extra:?}");
+        (path.as_deref().map(rt::Path::content), glyphs, paints.len(), extra.len()).hash(&mut hasher);
+        for paint in paints {
+            paint.hash_all(&mut hasher);
+        }
+        rt::hash_extra(&mut hasher, extra);
         0xfeu8.hash(&mut hasher);
     }
     (children.len(), child.is_some(), alpha_node.is_some(), color_node.is_some()).hash(&mut hasher);
@@ -666,7 +675,7 @@ fn own_hash(node: &Node) -> (u64, u64) {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     free.hash(&mut hasher);
     across.hash(&mut hasher);
-    let _ = write!(HashWrite(&mut hasher), "{transform:?}");
+    rt::bits(*transform).hash(&mut hasher);
     (hasher.finish(), free)
 }
 
@@ -1102,7 +1111,9 @@ impl Tree {
             _ => own_hash(node),
         };
         let threads = super::cores().min(8);
-        let owns: Vec<(u64, u64)> = if todo.len() < 2048 || threads < 2 {
+        // Not a change to a few thousand, as hashing them takes less than
+        // starting threads does, now and then for seconds
+        let owns: Vec<(u64, u64)> = if todo.len() < 16_384 || threads < 2 {
             todo.iter().map(own).collect()
         } else {
             std::thread::scope(|scope| {
@@ -3523,6 +3534,71 @@ pub(super) fn single_draw(tree: &Tree, id: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Written out as text, what thousands of nodes draw took longer to hash
+    /// than all else of a change to them
+    #[test]
+    fn hashes_what_nodes_draw_by_its_bits() {
+        use rt::{Color, Geometry, NodeExt, Paint, Rect, WRITTEN};
+        let color = Color { r: 0.1, g: 0.2, b: 0.3, a: 1.0 };
+        let paint = Paint { kind: Some(PaintType::Solid), opacity: Some(0.5), color: Some(color), ..Paint::default() };
+        let path = |values: &[f32], x: f32| {
+            let metadata = rt::PathMetadata { values: values.to_vec(), bounds: Some(Rect { x, y: 0.0, w: 10.0, h: 10.0 }), ..Default::default() };
+            Some(Arc::new(rt::Path { metadata: Some(metadata), ..Default::default() }))
+        };
+        let shape = |paints: &[Paint]| Some(Geometry { path: path(&[1.0], 0.0), paints: paints.iter().cloned().map(Arc::new).collect(), ..Geometry::default() });
+        let node = Node { op: Op::Fill, transform: Some(rt::IDENTITY), paint_size: Some([10.0, 10.0]), geometry: shape(&[paint.clone()]), ..Node::default() };
+        WRITTEN.set(0);
+        let (all, free) = own_hash(&node);
+        assert_eq!(WRITTEN.get(), 0, "bytes written out as text");
+        assert_eq!(own_hash(&Node { id: 7, ..node.clone() }), (all, free));
+
+        // Whatever of it changes, it's another
+        let with = |change: &dyn Fn(&mut Node)| {
+            let mut node = node.clone();
+            change(&mut node);
+            own_hash(&node)
+        };
+        let painted = |change: &dyn Fn(&mut Paint)| {
+            let mut paint = paint.clone();
+            change(&mut paint);
+            with(&|node| node.geometry = shape(&[paint.clone()]))
+        };
+        let moved = with(&|node| node.transform = Some([1.0, 0.0, 0.5, 0.0, 1.0, 0.0]));
+        assert_eq!(moved.1, free);
+        let mut hashes = vec![(all, free), moved, with(&|node| node.transform = None)];
+        hashes.extend([
+            with(&|node| node.op = Op::Blend),
+            with(&|node| node.paint_size = Some([10.0, 10.5])),
+            with(&|node| node.paint_size = None),
+            with(&|node| node.opacity = Some(0.5)),
+            with(&|node| node.radius = Some(0.5)),
+            with(&|node| node.bg_blur_expansion_for_frame_fill = Some(0.5)),
+            with(&|node| node.is_created_from_brush = true),
+            with(&|node| node.blend_mode = Some(rt::BlendMode::Multiply)),
+            with(&|node| node.color = Some(color)),
+            with(&|node| node.ext = Some(Box::default())),
+            with(&|node| node.ext = Some(Box::new(NodeExt { offset: Some([1.0, 0.0]), ..NodeExt::default() }))),
+            with(&|node| node.child = Some(1)),
+            with(&|node| node.geometry = None),
+            with(&|node| node.geometry = shape(&[])),
+            with(&|node| node.geometry = shape(&[paint.clone(), paint.clone()])),
+            with(&|node| node.geometry.as_mut().unwrap().glyphs = 1),
+            with(&|node| node.geometry.as_mut().unwrap().path = path(&[2.0], 0.0)),
+            with(&|node| node.geometry.as_mut().unwrap().path = path(&[1.0], 1.0)),
+            with(&|node| node.fill_geometries = node.geometry.take().into_iter().collect()),
+            with(&|node| node.stroke_geometries = node.geometry.take().into_iter().collect()),
+            painted(&|paint| paint.kind = None),
+            painted(&|paint| paint.blend_mode = Some(rt::BlendMode::Multiply)),
+            painted(&|paint| paint.opacity = Some(0.25)),
+            painted(&|paint| paint.color = Some(Color { a: 0.5, ..color })),
+            painted(&|paint| paint.transform = Some(rt::IDENTITY)),
+            painted(&|paint| paint.image_scaling_factor = Some(0.5)),
+            painted(&|paint| paint.pattern_source_node_id = Some(1)),
+        ]);
+        let all: std::collections::HashSet<_> = hashes.iter().map(|(all, _)| all).collect();
+        assert_eq!(all.len(), hashes.len(), "some hash the same");
+    }
 
     #[test]
     fn draws_parts_over_the_scene() {

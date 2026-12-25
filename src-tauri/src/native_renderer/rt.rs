@@ -464,11 +464,23 @@ impl std::fmt::Debug for Extra {
     }
 }
 
+// Bytes of text written out to be hashed
+#[cfg(test)]
+thread_local!(pub(super) static WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+/// Numbers to be hashed by their bits, as writing them out as text takes
+/// many times as long
+pub(super) fn bits<const N: usize>(values: Option<[f32; N]>) -> Option<[u32; N]> {
+    values.map(|values| values.map(f32::to_bits))
+}
+
 /// Feeds what's written to a hasher
 pub(super) struct HashWrite<'a>(pub &'a mut DefaultHasher);
 
 impl std::fmt::Write for HashWrite<'_> {
     fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        #[cfg(test)]
+        WRITTEN.set(WRITTEN.get() + s.len());
         self.0.write(s.as_bytes());
         Ok(())
     }
@@ -479,7 +491,7 @@ fn hash_floats(hasher: &mut DefaultHasher, values: &[f32]) {
     hasher.write(unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values)) });
 }
 
-fn hash_extra(hasher: &mut DefaultHasher, extra: &Extra) {
+pub(super) fn hash_extra(hasher: &mut DefaultHasher, extra: &Extra) {
     if !extra.is_empty() {
         let _ = write!(HashWrite(hasher), "{extra:?}");
     }
@@ -1310,7 +1322,13 @@ impl Path {
         }
         let Path { fill_rule, outline, metadata, content_hash: _, extra } = self;
         let mut hasher = DefaultHasher::new();
-        let _ = write!(HashWrite(&mut hasher), "{fill_rule:?}{metadata:?}{extra:?}");
+        (fill_rule, metadata.is_some(), extra.len()).hash(&mut hasher);
+        if let Some(PathMetadata { kind, values, bounds, extra }) = metadata {
+            (kind, values.len(), bits(bounds.map(|at| [at.x, at.y, at.w, at.h])), extra.len()).hash(&mut hasher);
+            hash_floats(&mut hasher, values);
+            hash_extra(&mut hasher, extra);
+        }
+        hash_extra(&mut hasher, extra);
         for verb in outline.verbs() {
             hasher.write_u8(*verb as u8);
         }
@@ -1460,6 +1478,20 @@ impl Glyph {
             let _ = write!(HashWrite(hasher), "{emoji_paints:?}");
         }
         hash_extra(hasher, extra);
+    }
+}
+
+impl Paint {
+    /// Hashes all of it, a color alone, as most are, by its bits
+    pub(super) fn hash_all(&self, hasher: &mut DefaultHasher) {
+        let Paint { kind, blend_mode, opacity, color, .. } = self;
+        let plain = *self == Paint { kind: *kind, blend_mode: *blend_mode, opacity: *opacity, color: *color, ..Paint::default() };
+        plain.hash(hasher);
+        if plain {
+            (kind, blend_mode, opacity.map(f32::to_bits), bits(color.map(|color| [color.r, color.g, color.b, color.a]))).hash(hasher);
+        } else {
+            let _ = write!(HashWrite(hasher), "{self:?}");
+        }
     }
 }
 
