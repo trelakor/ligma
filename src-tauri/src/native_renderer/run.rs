@@ -912,17 +912,37 @@ pub fn stop(app: &AppHandle) {
 }
 
 /// Starts the renderer over on a GPU that's been removed or reset, as by a
-/// driver update, a few times at most, so a GPU that keeps failing leaves
-/// Figma drawing its own canvas
+/// driver update, `RESTARTS` times in `RESTARTS_IN` at most, so a GPU that
+/// keeps failing leaves Figma drawing its own canvas
 fn restart_lost(app: &AppHandle) {
-    static RESTARTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static RESTARTED: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
     stop(app);
-    if RESTARTS.fetch_add(1, Ordering::Relaxed) < 3 {
-        start(app);
-    } else {
+    let mut restarted = RESTARTED.lock().unwrap();
+    restarted.retain(|at| at.elapsed() < RESTARTS_IN);
+    if restarted.len() >= RESTARTS {
         set_status("Stopped, the GPU kept failing");
+        return;
     }
+    restarted.push(Instant::now());
+    drop(restarted);
+    let app = app.clone();
+    std::thread::spawn(move || {
+        // While its driver's updated there may be no GPU for a while
+        for wait in [1000, 2000, 4000, 8000, 16000, 0] {
+            match open(&app) {
+                Ok(()) => return,
+                Err(error) => {
+                    log::warn!("native renderer: {error}");
+                    set_status(format!("Couldn't start: {error}"));
+                }
+            }
+            sleep(wait);
+        }
+    });
 }
+
+const RESTARTS: usize = 3;
+const RESTARTS_IN: Duration = Duration::from_secs(300);
 
 fn open(app: &AppHandle) -> Result<(), String> {
     if CTX.lock().unwrap().is_some() || !super::on() {
@@ -1080,6 +1100,9 @@ fn open(app: &AppHandle) -> Result<(), String> {
         let requests = requests.clone();
         spawn("native-fetch", ctx.clone(), move |ctx| fetch(ctx, requests));
     }
+    // Not held on to while it runs, as a GPU that's removed is there till
+    // all have let go of it
+    drop(device);
     sync(ctx);
     Ok(())
 }

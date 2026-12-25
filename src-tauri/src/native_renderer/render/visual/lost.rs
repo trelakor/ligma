@@ -1,11 +1,79 @@
-//! Vello stopping after an error while the renderer draws
+//! The GPU removed or reset while the renderer draws, as by a driver update or
+//! crash, or Vello stopping after an error
 
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
+use windows::core::Interface;
+use windows::Win32::Graphics::Direct3D12::{ID3D12Device, ID3D12Device5};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory4};
+
+use super::super::super::present::Device;
+use super::super::super::validation::EXPECTED;
 use super::super::super::vello::FAIL_START;
 use super::super::{FAIL_VELLO, LOSE_VELLO, STOP_VELLO};
-use super::stage::Stage;
-use super::{near, Look};
+use super::stage::{Fixture, Stage};
+use super::{data, near, Look};
+
+/// The GPU this process draws with, which there's one of however often it's
+/// opened
+fn gpu() -> windows::core::Result<ID3D12Device> {
+    let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory1() }?;
+    super::super::hardware_adapter(&factory).map(|(_, device)| device)
+}
+
+/// Taken from a renderer again and again, at rest, as it moves and as it
+/// starts, the GPU's missed at once, nothing crashes, and the next renderer
+/// draws the same, with nothing left of those before
+#[test]
+fn removed() {
+    super::close();
+    let mut held = Vec::new();
+    for scene in ["shaders", "glass_layers"] {
+        let fixture = Fixture::open(&data().join(format!("scenes/{scene}.zip")));
+        let look = Look { size: (900, 700), ..super::scenes::first(scene) }.on_pixels();
+        let open = || {
+            let mut stage = Stage::open(&fixture, true, None);
+            stage.tab("lost");
+            stage.send(&fixture.frames[0], |header| look.put(header));
+            stage
+        };
+        let truth = open().still();
+        for after in [None, Some(0), Some(7), Some(20), Some(45), Some(90), Some(160), Some(300), None] {
+            let test = format!("lost::removed::{scene} after {after:?}");
+            let mut stage = open();
+            match after {
+                Some(after) => std::thread::sleep(Duration::from_millis(after)),
+                None => {
+                    super::check(&test, &stage.still(), "drawn before", &truth, &near(scene));
+                    held.push(super::soak::handles());
+                    stage.look(look.moved(300.0, 0.0));
+                }
+            }
+            *EXPECTED.lock().unwrap() = Some(Vec::new());
+            let at = Instant::now();
+            unsafe { gpu().unwrap().cast::<ID3D12Device5>().unwrap().RemoveDevice() }
+            while !stage.lost() {
+                assert!(at.elapsed() < Duration::from_secs(2), "{test}: not noticed");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let noticed = at.elapsed();
+            // Another's opened while the last still has it, as in the app
+            let ending = std::thread::spawn(move || drop(stage));
+            Device::open().unwrap_or_else(|error| panic!("{test}: not opened again: {error}"));
+            println!("{test}: noticed in {noticed:.0?}, opened again in {:.0?}", at.elapsed() - noticed);
+            ending.join().unwrap();
+            // Lists can't be opened again on a GPU that's gone, so what's
+            // still recorded goes into closed ones, the spare for one more
+            let found = EXPECTED.lock().unwrap().take().unwrap();
+            let wrong: Vec<_> = found.iter().filter(|found| !["ERROR #547:", "ERROR #527:"].iter().any(|closed| found.starts_with(closed))).collect();
+            assert!(wrong.is_empty(), "{test}: {wrong:#?}");
+        }
+    }
+    println!("lost::removed: handles and threads at rest: {held:?}");
+    let grew = held[held.len() - 1].0.saturating_sub(held[1].0);
+    assert!(grew < 60, "lost::removed: {grew} handles left behind: {held:?}");
+}
 
 /// How many of its tiles Skia drew
 fn by_skia(stage: &Stage) -> usize {

@@ -99,6 +99,13 @@ impl Painter {
     }
 }
 
+/// The process's handles and threads
+pub fn handles() -> (usize, usize) {
+    let held = process();
+    let of = |what: &str| held.iter().find(|(name, _)| *name == what).map_or(0, |(_, count)| *count);
+    (of("handles"), of("threads"))
+}
+
 /// What the process holds
 fn process() -> Held {
     use windows::Win32::Foundation::HANDLE;

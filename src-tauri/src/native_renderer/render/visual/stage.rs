@@ -416,6 +416,7 @@ impl Stage {
         let hub = shared;
         let _ = started.recv();
         let (tap, presented) = channel();
+        let (opened, open) = channel();
         let watched = Arc::new(AtomicBool::new(false));
         let showing = Arc::new(AtomicU64::new(0));
         let screen = {
@@ -429,9 +430,11 @@ impl Stage {
                         let _ = tap.send(frame);
                     }
                 }));
+                let _ = opened.send(());
                 screen.run(hub);
             })
         };
+        let _ = open.recv();
         let threads = (0..FETCHES.load(Ordering::Relaxed))
             .map(|_| {
                 let (images, send) = (images.clone(), send.clone());
@@ -479,6 +482,11 @@ impl Stage {
         let (reply, done) = channel();
         self.tell(Msg::Sleep(reply));
         take(&done)
+    }
+
+    /// Whether it's found the GPU removed, for the app to start another
+    pub fn lost(&self) -> bool {
+        self.hub.lost.load(Ordering::SeqCst)
     }
 
     /// How many each of the renderer's long-lived maps and lists has

@@ -34,7 +34,7 @@ use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
 use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12CommandQueue, ID3D12Device, ID3D12Fence, D3D12_FENCE_FLAG_NONE};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter1, IDXGIAdapter3, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIFactory4, IDXGIFactory6, DXGI_ADAPTER_FLAG, DXGI_ADAPTER_FLAG_SOFTWARE,
+    CreateDXGIFactory1, DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, IDXGIAdapter1, IDXGIAdapter3, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIFactory4, IDXGIFactory6, DXGI_ADAPTER_FLAG, DXGI_ADAPTER_FLAG_SOFTWARE,
     DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
 };
 
@@ -1615,6 +1615,8 @@ pub struct Gpu {
     adapters: super::vello::Adapters,
     /// Vello's device, till Vello's started on it
     vello: Option<super::vello::Opened>,
+    /// The last let go of
+    _spares: super::spares::Kept,
 }
 
 /// How many tiles past tile `from` the one `at` units along is, at `px`
@@ -1645,25 +1647,44 @@ fn hardware_adapter(factory: &IDXGIFactory4) -> windows::core::Result<(IDXGIAdap
             continue;
         }
         let mut device: Option<ID3D12Device> = None;
-        if unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device) }.is_ok() {
-            if let Some(device) = device {
-                return Ok((adapter, device));
-            }
+        match unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device) } {
+            // Not a slower one because the fastest was removed or reset
+            Err(error) if is_removed(&error) => return Err(error),
+            _ => {}
+        }
+        if let Some(device) = device {
+            return Ok((adapter, device));
         }
     }
     unreachable!()
 }
 
+/// Whether the GPU was removed or reset. There's one device for it in the
+/// process, so it's said of any opened till all have let go of that one
+fn is_removed(error: &windows::core::Error) -> bool {
+    [DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_DEVICE_HUNG].contains(&error.code())
+}
+
+/// How long the renderer before may take to let go of a GPU that's removed
+const LETS_GO: Duration = Duration::from_secs(20);
+
 impl Device {
     pub fn open() -> Result<Self, String> {
         super::shader_cache::install();
         let validate = super::validation::enable();
-        let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory1() }.map_err(|error| format!("DXGI: {error}"))?;
-        let (adapter, device) = hardware_adapter(&factory).map_err(|error| format!("adapter: {error}"))?;
+        let started = Instant::now();
+        let (factory, (adapter, device)) = loop {
+            let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory1() }.map_err(|error| format!("DXGI: {error}"))?;
+            match hardware_adapter(&factory) {
+                Err(error) if is_removed(&error) && started.elapsed() < LETS_GO => std::thread::sleep(Duration::from_millis(20)),
+                found => break (factory, found.map_err(|error| format!("adapter: {error}"))?),
+            }
+        };
         if validate {
             super::validation::listen(&device);
         }
         super::gpu_census::install(&device);
+        super::spares::install(&device);
         let desc = unsafe { adapter.GetDesc1() }.map_err(|error| error.to_string())?;
         let name = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_string();
         let adapters = super::vello::Adapters::find(&device);
@@ -1683,6 +1704,7 @@ impl Gpu {
         let fence: ID3D12Fence = unsafe { device.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.map_err(|error| format!("fence: {error}"))?;
         let memory = device.adapter.cast::<IDXGIAdapter3>().ok();
         let backend = BackendContext { adapter: device.adapter.clone(), device: device.device.clone(), queue: queue.clone(), memory_allocator: Some(super::committed::allocator(&device.device, &queue)), protected_context: Protected::No };
+        let spares = super::spares::keep();
         // Room for every program a file needs, as past Skia's 256 they were
         // made again while panning
         let mut options = gpu::ContextOptions::new();
@@ -1705,6 +1727,7 @@ impl Gpu {
             adapters: device.adapters.clone(),
             vello,
             handed: Default::default(),
+            _spares: spares,
         };
         log::info!("native renderer: started on {}, {:?}, {:.0} MB of GPU memory", gpu.adapter, config(), gpu.used() as f64 / 1e6);
         trace(|| format!("started on {}, {:?}, {:.0} MB of GPU memory", gpu.adapter, config(), gpu.used() as f64 / 1e6));
@@ -1757,6 +1780,11 @@ impl Gpu {
             let _ = unsafe { self.fence.SetEventOnCompletion(self.signalled, *event) };
         }
         self.signalled
+    }
+
+    /// Whether it was removed or reset
+    fn removed(&self) -> bool {
+        unsafe { self.device.GetDeviceRemovedReason() }.is_err()
     }
 
     /// The fence value the GPU has passed
@@ -1814,6 +1842,9 @@ impl Gpu {
 
     /// What's drawn on `surface`, sent to the GPU, for another thread to read
     fn hand_over(&mut self, mut surface: Surface) -> Option<super::uploads::Drawn> {
+        // One there was no memory for, or whose GPU's been removed, has none
+        // to leave ready, which Skia crashes on
+        gpu::surfaces::get_backend_texture(&mut surface, skia_safe::surface::BackendHandleAccess::FlushRead)?;
         let _ = self.context.flush_surface_with_access(&mut surface, skia_safe::surface::BackendSurfaceAccess::Present, &gpu::FlushInfo::default());
         let _ = self.context.submit(SyncCpu::No);
         let done = (self.fence.clone(), self.signal());
@@ -2519,6 +2550,10 @@ impl Painter {
         super::present::drawing(true);
         self.serve(messages);
         let _ = self.gpu.context.flush_submit_and_sync_cpu();
+        // The threads that share these may be waiting on a page for long
+        self.requests.uploads.stop();
+        *self.hub.snapshot.lock().unwrap() = None;
+        *self.hub.clean.lock().unwrap() = None;
         drop(self);
         super::present::done(true);
     }
@@ -2637,6 +2672,12 @@ impl Painter {
                     message = held.pop_front().or_else(|| messages.try_recv().ok());
                 }
                 self.settle_units();
+            }
+            // Nothing drawn now would be shown. The present thread has it
+            // started over
+            if self.gpu.removed() {
+                (self.dirty, next) = (false, None);
+                continue;
             }
             // Tiles are put once the GPU's done with them, which wakes this
             // thread, rather than waited for
@@ -9603,6 +9644,8 @@ impl Painter {
         let _span = super::span::span("submit effect input");
         let Some(drawn) = self.gpu.hand_over(surface) else {
             log::warn!("native renderer: couldn't read the input of {}'s effects", run.key);
+            // Asked for again later, as one that couldn't be run
+            self.handle(Msg::Failed(run.key));
             return;
         };
         let input = super::effects::Input::new((run.width * run.height * 4) as usize, &self.inputs);

@@ -1160,6 +1160,8 @@ pub struct Screen {
     /// Handed each frame the window shows, for tests
     #[cfg(test)]
     pub tap: Option<Tap>,
+    /// The last let go of
+    _spares: super::spares::Kept,
 }
 
 #[cfg(test)]
@@ -1964,6 +1966,7 @@ impl Screen {
             queue: queue.clone(),
             protected_context: Protected::No,
         };
+        let spares = super::spares::keep();
         // Room for every program the overlay needs, as past Skia's 256 they're
         // made again here, on the thread that shows every frame
         let mut options = gpu::ContextOptions::new();
@@ -2042,6 +2045,7 @@ impl Screen {
             cleaned: Instant::now(),
             #[cfg(test)]
             tap: None,
+            _spares: spares,
         };
         screen.wrap_buffers()?;
         screen.warm();
@@ -2134,14 +2138,6 @@ impl Screen {
         self.wrap_buffers()
     }
 
-    /// Whether the GPU was removed or reset, after which nothing it's asked
-    /// to do is done
-    fn removed(&self) -> bool {
-        let mut device: Option<ID3D12Device> = None;
-        let _ = unsafe { self.queue.GetDevice(&mut device) };
-        device.is_some_and(|device| unsafe { device.GetDeviceRemovedReason() }.is_err())
-    }
-
     /// Lets go of what Skia made for frames and hasn't used for a moment,
     /// till a while after the last. It keeps a mask of each big outline
     /// Figma draws over the scene, for the next time the same one's drawn,
@@ -2195,7 +2191,9 @@ impl Screen {
         // as of it, see `Look`
         let mut look: Option<(Look, (u64, View, Option<u32>, (u32, u32)))> = None;
         while !hub.stop.load(Ordering::Relaxed) {
-            if self.lost {
+            // Asked each time, as with nothing new to show no frame would fail,
+            // and what's shown may be gone from the screen
+            if self.lost || removed(&self.queue) {
                 log::warn!("native renderer: the GPU was removed or reset");
                 hub.lost.store(true, Ordering::Relaxed);
                 super::run::gpu_lost();
@@ -2256,7 +2254,7 @@ impl Screen {
             if size != self.size && size.0 > 0 && size.1 > 0 {
                 if let Err(error) = self.resize(size) {
                     log::warn!("native renderer: {error}");
-                    self.lost |= self.removed();
+                    self.lost |= removed(&self.queue);
                     // Tried again next frame, rather than none presented
                     // till the size changes again
                     self.size = (0, 0);
@@ -2569,8 +2567,11 @@ impl Screen {
         if let Some(tap) = self.tap.as_mut().filter(|_| !super::span::watched() && !super::render::bare() && self.layer.as_ref().is_none_or(|layer| layer.at.is_some())) {
             let mut rgba = vec![0; (size.0 * size.1 * 4) as usize];
             let info = skia_safe::ImageInfo::new((size.0 as i32, size.1 as i32), ColorType::RGBA8888, AlphaType::Premul, None);
-            assert!(canvas.read_pixels(&info, &mut rgba, size.0 as usize * 4, (0, 0)), "the frame can't be read");
-            tap(Presented::Frame { seq, view: view.clone(), rgba, size });
+            let read = canvas.read_pixels(&info, &mut rgba, size.0 as usize * 4, (0, 0));
+            assert!(read || removed(&self.queue), "the frame can't be read");
+            if read {
+                tap(Presented::Frame { seq, view: view.clone(), rgba, size });
+            }
         }
         let encoded = start.elapsed();
         // Left ready to present, and what it reads held till the GPU's done
@@ -2634,7 +2635,7 @@ impl Screen {
             let _span = super::span::span("present");
             unsafe { self.swap_chain.Present(1, DXGI_PRESENT(0)) }
         };
-        if result.is_err() && self.removed() {
+        if result.is_err() && removed(&self.queue) {
             self.lost = true;
         }
         super::monitor::presented(called.elapsed());
@@ -2772,6 +2773,14 @@ fn placed(hub: &Hub, view: &View) -> Option<(i32, i32)> {
 /// How the frame being shown was put together, for `record`: the latest
 /// snapshot, it merged with the last whole one, or the last whole one
 static PATH: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether the GPU `queue` is of was removed or reset, after which nothing
+/// it's asked to do is done
+fn removed(queue: &ID3D12CommandQueue) -> bool {
+    let mut device: Option<ID3D12Device> = None;
+    let _ = unsafe { queue.GetDevice(&mut device) };
+    device.is_some_and(|device| unsafe { device.GetDeviceRemovedReason() }.is_err())
+}
 
 /// Dev tools: with LIGMA_NATIVE_RECORD set to a folder, each frame shown is
 /// saved there a quarter the size, as raw RGBA named by its order, snapshot

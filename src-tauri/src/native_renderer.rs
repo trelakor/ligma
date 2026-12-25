@@ -81,6 +81,8 @@ mod shrink;
 #[cfg(windows)]
 mod span;
 #[cfg(windows)]
+mod spares;
+#[cfg(windows)]
 mod spatial;
 #[cfg(windows)]
 mod render;

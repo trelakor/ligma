@@ -80,7 +80,7 @@ impl Handed {
 /// One image is copied at a time, a part at a time where it's big, all
 /// through one buffer
 #[derive(Default)]
-pub struct Uploads(OnceLock<Mutex<Copier>>);
+pub struct Uploads(OnceLock<Mutex<Option<Copier>>>);
 
 struct Copier {
     device: ID3D12Device,
@@ -146,7 +146,7 @@ impl Uploads {
     /// From now on copies to `device`, the render thread's
     pub fn start(&self, device: &ID3D12Device) {
         match Copier::new(device) {
-            Ok(copier) => drop(self.0.set(Mutex::new(copier))),
+            Ok(copier) => drop(self.0.set(Mutex::new(Some(copier)))),
             Err(error) => log::warn!("native renderer: images are copied to the GPU as they're drawn: {error}"),
         }
     }
@@ -154,24 +154,29 @@ impl Uploads {
     /// Lets go of what copies images till another comes, unless it's copying
     /// one now
     pub fn rest(&self) {
-        if let Some(Ok(mut copier)) = self.0.get().map(Mutex::try_lock) {
+        if let Some(Some(copier)) = self.0.get().and_then(|copier| copier.try_lock().ok()).as_deref_mut() {
             copier.engine = None;
             copier.through = Default::default();
         }
     }
 
+    /// Lets go of the GPU, as those asking for images may be waiting on a
+    /// page long after, and one removed is there till all have let go of it
+    pub fn stop(&self) {
+        if let Some(copier) = self.0.get() {
+            *copier.lock().unwrap() = None;
+        }
+    }
+
     #[cfg(test)]
     pub fn at_rest(&self) -> bool {
-        self.0.get().is_some_and(|copier| {
-            let copier = copier.lock().unwrap();
-            copier.engine.is_none() && copier.through.iter().all(Option::is_none)
-        })
+        self.0.get().is_some_and(|copier| copier.lock().unwrap().as_ref().is_none_or(|copier| copier.engine.is_none() && copier.through.iter().all(Option::is_none)))
     }
 
     /// Buffers made to copy through so far
     #[cfg(test)]
     pub fn buffers_made(&self) -> usize {
-        self.0.get().map_or(0, |copier| copier.lock().unwrap().made)
+        self.0.get().map_or(0, |copier| copier.lock().unwrap().as_ref().map_or(0, |copier| copier.made))
     }
 
     /// `img` copied to the GPU, where it can be. The render thread does it
@@ -204,7 +209,7 @@ impl Uploads {
         let mut copier = copier.lock().unwrap();
         #[cfg(test)]
         let _timed = super::span::alone("copy an image");
-        let made = copier.copy((width, height), &levels);
+        let made = copier.as_mut()?.copy((width, height), &levels);
         match made {
             Ok(texture) => Some(Uploaded { texture, levels: levels.len() as u32 }),
             Err(error) => {
@@ -225,7 +230,8 @@ impl Uploads {
             unsafe { fence.SetEventOnCompletion(*value, HANDLE::default()) }.map_err(|error| error.to_string())?;
         }
         let copier = self.0.get().ok_or("nothing to read it with")?;
-        copier.lock().unwrap().read(&drawn.texture.resource).map_err(|error| error.to_string())
+        let mut copier = copier.lock().unwrap();
+        copier.as_mut().ok_or("nothing to read it with")?.read(&drawn.texture.resource).map_err(|error| error.to_string())
     }
 }
 
