@@ -7028,7 +7028,14 @@ impl Painter {
         // Had bigger for an effect to run on, not by the view, which needs it
         // no bigger once that's run
         let for_effect = self.effects_waiting.iter().any(|(.., on)| on.contains(&key));
-        if self.lessened.remove(&key) && upload && !for_effect && !key.starts_with(EFFECT) && self.images_back < IMAGES_BACK_MOST {
+        // Nor is it back for effects that ran on it bigger than it's been
+        // asked for since, which would run again on what's come
+        let asked = self.asked.get(&key).copied().unwrap_or(0.0);
+        let side = img.image.width().max(img.image.height()) as u32;
+        let smaller_than = |width: f64| asked * 1.05 < width && side < super::run::fitted(img.original, width);
+        let ran_on_bigger = || self.effect_images.values().any(|on| on.images.iter().any(|(image, width)| *image == key && smaller_than(*width)));
+        let back = self.lessened.contains(&key) && !ran_on_bigger() && self.lessened.remove(&key);
+        if back && upload && !for_effect && !key.starts_with(EFFECT) && self.images_back < IMAGES_BACK_MOST {
             let (used, budget) = self.gpu.used_and_budget();
             let free = budget.saturating_sub(used) as usize;
             self.images_back = (self.images_back + img.bytes() * 4).min(IMAGES_BACK_MOST).min(free / 4);

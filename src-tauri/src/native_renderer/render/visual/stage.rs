@@ -479,6 +479,15 @@ impl Stage {
         self.tell(Msg::Rerun);
     }
 
+    /// Has every image come as big as `width` pixels takes, whatever it was
+    /// asked for at
+    pub fn come(&self, width: f64) {
+        let keys: Vec<String> = self.images.fixture.lock().unwrap().images.keys().cloned().collect();
+        for key in keys {
+            self.tell(self.images.fetch(&key, width));
+        }
+    }
+
     /// Left alone for long, and the bytes its images take then
     pub fn sleep(&self) -> usize {
         let (reply, done) = channel();

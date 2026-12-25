@@ -133,6 +133,40 @@ fn images_shaders_ran_on() {
     });
 }
 
+/// Nor do they run on smaller copies than before, for one of those having
+/// come since they were let go of: what they drew is shown till the images
+/// are back
+#[test]
+fn shaders_run_on_images_as_big_as_before() {
+    if super::software() {
+        return;
+    }
+    let test = "memory::shaders_run_on_images_as_big_as_before";
+    // As `edits::REDRAWN`
+    let same = Allow { most: 16, some: 1000, line: 2 };
+    open("scenes/shaders", true, |open| {
+        open.stage.forget();
+        let stage = open.start(Look::new(-10.0, -10.0, 1.0, (1100, 900)));
+        let shown = stage.still();
+        stage.sleep();
+        stage.come(10.0);
+        stage.images.hold(true);
+        let mut frames = Vec::new();
+        let until = Instant::now() + Duration::from_millis(1000);
+        stage.watch(|stage| stage.rerun(), |frame| {
+            frames.extend(frame.map(|(_, _, frame)| frame));
+            Instant::now() > until
+        });
+        stage.images.hold(false);
+        let back = stage.still();
+        assert!(!frames.is_empty(), "{test}: nothing was drawn again");
+        for frame in &frames {
+            check(test, frame, "before they ran again", &shown, &same);
+        }
+        check(test, &back, "once they've run again", &shown, &same);
+    });
+}
+
 /// What runs shaders goes once they've all run, and is back to run them
 /// again just the same
 #[test]
