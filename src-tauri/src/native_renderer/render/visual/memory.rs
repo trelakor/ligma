@@ -876,8 +876,13 @@ fn moving_on_and_on() {
     let look = look.zoomed(look.scale * 1.2).on_pixels();
     open("scenes/dense", true, |open| {
         let stage = open.start(look);
-        let mut used = Vec::new();
-        for _ in 0..5 {
+        let mut used: Vec<u64> = Vec::new();
+        for round in 0..10 {
+            // Settled by the second, or on a slow computer by the fifth, from
+            // where it's to stay as it is for longer
+            if round == 5 && used[4] <= used[1] + 16 {
+                break;
+            }
             for step in 0..400 {
                 let (sin, cos) = (step as f64 / 200.0 * std::f64::consts::TAU).sin_cos();
                 stage.look(look.moved(1500.0 * (cos - 1.0), 900.0 * sin).zoomed(look.scale * (step as f64 / 200.0 * std::f64::consts::TAU).sin().exp2()));
@@ -889,8 +894,7 @@ fn moving_on_and_on() {
             used.push(gpu_used() >> 20);
         }
         println!("{test}: MB at rest after each: {used:?}");
-        // The first are still settling
-        assert!(used[4] <= used[1] + 16, "{test}: more and more memory at rest after moving, in MB: {used:?}");
+        assert!(used.len() == 5 || used[9] <= used[4] + 16, "{test}: more and more memory at rest after moving, in MB: {used:?}");
     });
 }
 

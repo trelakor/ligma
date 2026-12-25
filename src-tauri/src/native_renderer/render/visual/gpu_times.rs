@@ -249,7 +249,9 @@ impl Drop for Compared {
 #[test]
 fn images_far_out() {
     const AGAIN: usize = 24;
-    const MOST_LONGER: f64 = 1.65;
+    // Without a GPU loading a texel is no wait to be shared, so there's less to
+    // gain: 2.3 times, where it was 2.5
+    let most_longer = if super::software() { 2.42 } else { 1.65 };
     let _compared = Compared::new(AGAIN, &[0, 1]);
     open("scenes/images", true, |open| {
         // All of it in a tile or two
@@ -262,7 +264,7 @@ fn images_far_out() {
         let draws: Vec<Draw> = lines.iter().filter_map(|line| Draw::of(0, line, AGAIN, 2)).collect();
         let [with, without] = [0, 1].map(|way| draws.iter().map(|draw| draw.ways[way]).sum::<f64>());
         println!("images_far_out {} draws, {with:.3} ms, {without:.3} ms without images, {:.2} times", draws.len(), with / without);
-        assert!(!draws.is_empty() && with < without * MOST_LONGER, "{} draws took {with:.3} ms, and {without:.3} ms without images", draws.len());
+        assert!(!draws.is_empty() && with < without * most_longer, "{} draws took {with:.3} ms, and {without:.3} ms without images", draws.len());
     });
 }
 
