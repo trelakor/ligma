@@ -579,6 +579,15 @@ pub fn halvings((width, height): (u32, u32), shown: f64) -> u32 {
     super::run::halvings(longest, longest as f64 * shown * 1.25 / width.max(1) as f64)
 }
 
+/// Times it's halved further for that, kept `kept` pixels on its longer side.
+/// An odd size is halved rounded up here and down on the GPU, so it's been
+/// halved as many times as leave no more than that rounded down
+pub fn halvings_left((width, height): (u32, u32), kept: u32, shown: f64) -> u32 {
+    let longest = width.max(height);
+    let made = (0..32).find(|&times| longest >> times <= kept).unwrap_or(0);
+    halvings((width, height), shown).saturating_sub(made)
+}
+
 /// `pixels`, `width` by `height` at `scale` pixels a unit, smaller where
 /// they show at `shown` pixels wide, filtered on premultiplied colors
 pub(super) fn shrunk(pixels: &[u8], width: u32, height: u32, scale: f32, shown: f64) -> Result<Img, String> {
@@ -656,7 +665,24 @@ fn dump(job: &Run, output: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use super::halve;
+    use super::{halve, halvings, halvings_left};
+
+    /// Made smaller on the GPU from what came at any size, it's as big as it
+    /// would come: from an odd size it was halved once more, and stayed blurry
+    #[test]
+    fn made_smaller_as_far_as_it_comes() {
+        for longest in 1..4000 {
+            for shown in [10.0, 60.0, 140.0, 330.0, 900.0, 2100.0] {
+                let size = (longest, longest / 2 + 1);
+                for closer in [1.0, 2.0, 5.0, 40.0] {
+                    let came = (0..halvings(size, shown * closer)).fold(longest, |side, _| side.div_ceil(2));
+                    let made = came >> halvings_left(size, came, shown);
+                    let least = longest >> halvings(size, shown);
+                    assert!((least..=least + 1).contains(&made), "{longest} at {shown} from {came} is {made}, not {least}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn halves_odd_sizes_by_what_is_there() {

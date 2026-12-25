@@ -732,6 +732,9 @@ const EFFECT_PATIENCE: Duration = Duration::from_secs(5);
 /// Has effects asked for run later, as if others' inputs took all they may
 #[cfg(test)]
 pub static INPUTS_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whether effects put off stay so
+#[cfg(test)]
+pub static LATER_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether effects' inputs not run yet take as much as they may with one of
 /// `bytes` more, or this pass has `spent` as long as it may drawing them, and
@@ -2670,8 +2673,10 @@ impl Painter {
                 self.watch_images(gone);
             }
             self.inputs_took = Duration::ZERO;
-            if !self.effects_later.is_empty() && self.inputs.load(std::sync::atomic::Ordering::Relaxed) <= EFFECT_INPUTS / 2 {
+            if self.later_due() {
                 for (key, width) in std::mem::take(&mut self.effects_later) {
+                    // Another of these may have asked for it bigger since
+                    let width = self.asked.get(&key).copied().unwrap_or(width);
                     self.request(&key, width, None);
                 }
             }
@@ -2684,8 +2689,7 @@ impl Painter {
                 self.rested = resting;
                 super::rest::TICKS.lock().unwrap().draws(!resting);
             }
-            let later = !self.effects_later.is_empty() && self.inputs.load(std::sync::atomic::Ordering::Relaxed) <= EFFECT_INPUTS / 2;
-            let wait = if later { wait.min(Duration::from_millis(1)) } else { wait };
+            let wait = if self.later_due() { wait.min(Duration::from_millis(1)) } else { wait };
             let first = if wait.is_zero() {
                 match messages.try_recv() {
                     Ok(message) => Some(message),
@@ -6845,10 +6849,8 @@ impl Painter {
                 self.effects_done(&key);
                 let wait = self.failed.get(&key).map_or(Duration::from_secs(1), |(_, wait)| (*wait * 2).min(FAILED_MOST));
                 self.failed.insert(key.clone(), (Instant::now(), wait));
-                // Effects that waited for it run on what's kept of it
-                if self.lessened.remove(&key) {
-                    self.wake_effects(&key);
-                }
+                self.lessened.remove(&key);
+                self.effects_without(&key);
             }
             Msg::Skipped(key) => {
                 #[cfg(test)]
@@ -7083,7 +7085,7 @@ impl Painter {
                 self.floors.insert(key.clone(), self.zoom.0.to_bits());
             }
         }
-        self.failed.remove(&key);
+        let couldnt = self.failed.remove(&key).is_some();
 
         // Asked for twice, by pictures wanting it at sizes that came
         // to the same: what's drawn with it is right as it is
@@ -7177,6 +7179,9 @@ impl Painter {
             let _span = super::span::span("drop tiles");
             self.drop_tiles(&areas);
         }
+        if couldnt {
+            self.effects_again_on(&key);
+        }
         self.wake_effects(&key);
         self.fresh = true;
         self.update_memory();
@@ -7231,6 +7236,15 @@ impl Painter {
         (!asked.is_empty()).then(|| soon.filter(|_| !bare).unwrap_or(left))
     }
 
+    /// Whether effects put off for others' inputs can go on
+    fn later_due(&self) -> bool {
+        #[cfg(test)]
+        if LATER_HELD.load(std::sync::atomic::Ordering::SeqCst) {
+            return false;
+        }
+        !self.effects_later.is_empty() && self.inputs.load(std::sync::atomic::Ordering::Relaxed) <= EFFECT_INPUTS / 2
+    }
+
     /// The run of effects `key` done, and the node's run since asked for
     /// asked for again
     fn effects_done(&mut self, key: &str) {
@@ -7256,6 +7270,31 @@ impl Painter {
         self.lessened.contains(key) && !(right && asked * 1.05 >= width)
     }
 
+    /// Runs the effects that waited on image `key`, which couldn't be had, on
+    /// what's kept of it or without it, but for those that have
+    fn effects_without(&mut self, key: &str) {
+        {
+            let kept = self.kept.lock().unwrap();
+            self.effects_waiting.retain_mut(|(effect, _, on)| {
+                if kept.has(effect) {
+                    on.retain(|image| image != key);
+                }
+                !on.is_empty()
+            });
+        }
+        self.wake_effects(key);
+    }
+
+    /// Has the effects that ran without image `key`, as it couldn't be had,
+    /// run again on it
+    fn effects_again_on(&mut self, key: &str) {
+        let ran = |effect: &str| self.effect_images.get(effect).is_some_and(|on| on.images.iter().any(|(image, _)| image == key));
+        self.kept.lock().unwrap().outdate(|effect| !ran(effect));
+        let waits = |effect: &str| self.effects_waiting.iter().any(|(waiting, ..)| waiting == effect);
+        let again: Vec<_> = self.asked.iter().filter(|(effect, _)| ran(effect) && !waits(effect)).map(|(effect, &width)| (effect.clone(), width, vec![key.to_string()])).collect();
+        self.effects_waiting.extend(again);
+    }
+
     /// Runs again the effects that waited on image `key`, which may itself
     /// be another node's effects
     fn wake_effects(&mut self, key: &str) {
@@ -7268,7 +7307,8 @@ impl Painter {
         for (effect, width, _) in ready {
             // Run again on what came, not only resized as it was
             self.kept.lock().unwrap().outdate(|kept| kept != effect);
-            self.asked.remove(&effect);
+            // As big as it's been asked for since
+            let width = self.asked.remove(&effect).unwrap_or(width);
             self.ask(&[(effect, width)], None);
         }
     }
@@ -8361,8 +8401,7 @@ impl Painter {
                 break;
             }
             let Some(img) = self.images.get(&keys[0]) else { continue };
-            let longest = img.original.0.max(img.original.1);
-            let halvings = super::effects::halvings(img.original, width).saturating_sub((longest / img.image.width().max(img.image.height()).max(1) as u32).max(1).ilog2());
+            let halvings = super::effects::halvings_left(img.original, img.image.width().max(img.image.height()) as u32, width);
             if halvings == 0 {
                 continue;
             }
@@ -9748,6 +9787,9 @@ impl Painter {
         let Some(name) = key.strip_prefix(EFFECT) else {
             return;
         };
+        // Put off before, it'd be made as small as it was asked for then once
+        // it's come as big as it is now
+        self.effects_later.retain(|(later, _)| later != key);
         if let Some((id, _, fill)) = tree_effect_of(key) {
             return self.tree_effect(key, id, fill, width);
         }
@@ -9893,7 +9935,7 @@ impl Painter {
                 drawer.draw(child);
                 let images: Vec<(String, f64)> = drawer.missing_images.drain(..).filter(|(missing, _)| missing != key).collect();
                 sharper = drawer.sharper_images.drain(..).filter(|(sharper, _)| sharper != key).collect();
-                let used: Vec<(String, f64)> = drawer.used_images.drain(..).filter(|(used, _)| used != key).collect();
+                let mut used: Vec<(String, f64)> = drawer.used_images.drain(..).filter(|(used, _)| used != key).collect();
                 drop(drawer);
                 drop(drawing);
                 // Images let go of since it last ran are had again first, and
@@ -9901,6 +9943,11 @@ impl Painter {
                 // what it draws on small copies of them
                 let gone: Vec<(String, f64)> = used.iter().filter(|(image, width)| self.is_lessened(image, *width)).cloned().collect();
                 let again = self.images.contains_key(key);
+                // Those that couldn't be had aren't waited for, or it would
+                // never run. It runs again if they do come
+                let (lost, images): (Vec<_>, Vec<_>) = images.into_iter().partition(|(image, _)| self.failed.contains_key(image));
+                sharper.retain(|(image, _)| !self.failed.contains_key(image));
+                used.extend(lost);
                 self.effect_images.insert(key.to_string(), EffectImages { at: Instant::now(), again, images: used });
                 let images = if images.is_empty() && self.images.contains_key(key) { gone } else { images };
                 if !images.is_empty() {

@@ -21,8 +21,8 @@ use super::super::super::run;
 use super::super::super::stats;
 use super::super::super::tree::{Frame, Tree};
 use super::super::super::vello::{gpus, luid, queue_of, Encoder, Paths, HELD};
-use super::super::{Gpu, HOLDS, IMAGES_BUDGET, IMAGES_BUDGET_IN_TEST, INPUTS_HELD, PLACEHOLDERS, PLACEHOLDERS_IN_TEST, UNUSED_MOST, UPLOADED_HERE};
-use super::stage::Till;
+use super::super::{Gpu, HOLDS, IMAGES_BUDGET, IMAGES_BUDGET_IN_TEST, INPUTS_HELD, LATER_HELD, PLACEHOLDERS, PLACEHOLDERS_IN_TEST, UNUSED_MOST, UPLOADED_HERE};
+use super::stage::{Till, BUSY};
 use super::{check, data, fail, near, open, Allow, Fixture, Look};
 
 /// Bytes it may keep once nothing's drawn, as its atlases and what it
@@ -586,6 +586,88 @@ fn still_once_shaders_are_sharp() {
         assert!(early.is_err(), "{test}: still, with what shaders drew yet to come back");
         // As `edits::REDRAWN`
         check(test, &stage.still(), "close up before", &shown, &Allow { most: 16, some: 1000, line: 2 });
+    });
+}
+
+/// Shaders put off as others ran, and asked for bigger before their turn came,
+/// stay as big as asked for last
+#[test]
+fn shaders_put_off_zooming_in() {
+    if super::software() {
+        return;
+    }
+    let test = "memory::shaders_put_off_zooming_in";
+    let (out, close) = (Look::new(-10.0, -10.0, 0.05, (1100, 900)), Look::new(-10.0, -10.0, 2.0, (1100, 900)));
+    let _budget = Budget::of(256 << 10);
+    open("scenes/shaders", true, |open| {
+        open.stage.forget();
+        let stage = open.start(close);
+        stage.rest(Till::Still);
+        // Made small, for them to be asked for bigger close up again
+        stage.look(out);
+        held_soon(stage);
+        INPUTS_HELD.store(true, Ordering::SeqCst);
+        stage.rerun();
+        LATER_HELD.store(true, Ordering::SeqCst);
+        // Answered once the pass that may be running them is over
+        let later = left(stage, "effects to run later");
+        INPUTS_HELD.store(false, Ordering::SeqCst);
+        stage.look(close);
+        stage.rest(Till::Drawn);
+        down_to(stage, "effects' runs", 0);
+        LATER_HELD.store(false, Ordering::SeqCst);
+        assert!(later > 0, "{test}: no shader was put off");
+        // What was put off is sent at once, and comes a little after
+        down_to(stage, "effects to run later", 0);
+        std::thread::sleep(Duration::from_millis(500));
+        let still = stage.ask(Till::Still).recv_timeout(Duration::from_secs(20));
+        assert!(still.is_ok(), "{test}: never still, with {} left", BUSY.lock().unwrap());
+        let shown = stage.still();
+        stage.rerun();
+        check(test, &shown, "run again close up", &stage.still(), &Allow { most: 1, some: 0, line: 0 });
+    });
+}
+
+/// Shaders whose images can't be had, or no sharper than they're here, run
+/// without them once, ask for no more of them at rest, and run again on them
+/// once they do come
+#[test]
+fn shaders_on_images_that_never_come() {
+    if super::software() {
+        return;
+    }
+    let test = "memory::shaders_on_images_that_never_come";
+    let look = Look::new(-10.0, -10.0, 1.0, (1100, 900));
+    open("scenes/shaders", true, |open| {
+        open.stage.forget();
+        let shown = open.start(look).still();
+        for small in [false, true] {
+            open.stage.forget();
+            if small {
+                open.stage.come(10.0);
+            }
+            *open.stage.images.lost.lock().unwrap() = true;
+            let stage = open.start(look);
+            let still = stage.ask(Till::Still).recv_timeout(Duration::from_secs(20));
+            let asked = stage.images.asked.load(Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(1500));
+            let more = stage.images.asked.load(Ordering::SeqCst) - asked;
+            *stage.images.lost.lock().unwrap() = false;
+            assert!(still.is_ok(), "{test}: never still, small copies here: {small}, with {} left", BUSY.lock().unwrap());
+            assert!(more == 0, "{test}: {more} images asked for again at rest, small copies here: {small}");
+            assert!(left(stage, "images failed") > 0, "{test}: no image was missing");
+            // Asked for again as more is drawn, once a while has gone by
+            let until = Instant::now() + Duration::from_secs(20);
+            while left(stage, "images failed") > 0 {
+                assert!(Instant::now() < until, "{test}: the images weren't asked for again, small copies here: {small}");
+                stage.look(Look::new(40.0, 40.0, 1.0, (1100, 900)));
+                stage.rest(Till::Drawn);
+                stage.look(look);
+                stage.rest(Till::Drawn);
+            }
+            // As `edits::REDRAWN`
+            check(test, &stage.still(), "once the images came", &shown, &Allow { most: 16, some: 1000, line: 2 });
+        }
     });
 }
 

@@ -261,7 +261,7 @@ pub struct Rest {
 }
 
 /// What the renderer had left to do as it last looked
-static BUSY: Mutex<String> = Mutex::new(String::new());
+pub static BUSY: Mutex<String> = Mutex::new(String::new());
 /// Whether Vello had gone by then, for Skia to draw all of it
 static GONE: AtomicBool = AtomicBool::new(false);
 /// How long each takes to come, in ms, as ones the page is asked for do
