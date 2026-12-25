@@ -1576,7 +1576,7 @@ pub struct Fragment {
     pub level: i32,
     /// The unit's corner, in units, which the scene's origin is
     pub origin: (f32, f32),
-    pub asked: Asked,
+    pub asked: Arc<Asked>,
     pub counts: Counts,
     /// Image fills' textures it draws, by key, mipmap level and Vello's id
     /// for them
@@ -3307,7 +3307,7 @@ impl<'a> Encoder<'a> {
             scene: made.fitted(),
             level,
             origin,
-            asked: std::mem::replace(&mut self.asked, asked),
+            asked: Arc::new(std::mem::replace(&mut self.asked, asked)),
             counts: std::mem::replace(&mut self.counts, counts),
             pictures: std::mem::replace(&mut self.pictures, pictures),
             effects: std::mem::replace(&mut self.effects, effects),

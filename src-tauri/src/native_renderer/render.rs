@@ -354,6 +354,15 @@ fn sizing() -> bool {
     *ON.get_or_init(|| std::env::var_os("LIGMA_NATIVE_VELLO_SIZES").is_some())
 }
 
+/// What `of` has for `key`, or what's `new` where it has none, copying the
+/// key only then
+fn noted<'a, T>(of: &'a mut HashMap<String, T>, key: &str, new: impl FnOnce() -> T) -> &'a mut T {
+    if !of.contains_key(key) {
+        of.insert(key.to_string(), new());
+    }
+    of.get_mut(key).unwrap()
+}
+
 /// Dev tools: Vello draws all of the view at once, with no tiles
 fn vello_wholes() -> bool {
     #[cfg(test)]
@@ -4958,7 +4967,7 @@ impl Painter {
                         encoder.pictures.clear();
                         pictures.extend(encoder.drawn.drain(..));
                         widths.extend(encoder.shown.drain(..));
-                        asked.push(((unit.slot, unit.section), unit.bounds, std::mem::take(&mut encoder.asked)));
+                        asked.push(((unit.slot, unit.section), unit.bounds, None, std::mem::take(&mut encoder.asked)));
                         units += 1;
                         continue;
                     };
@@ -4985,14 +4994,7 @@ impl Painter {
                             pictures.extend(encoder.drawn.drain(..));
                             widths.extend(encoder.shown.drain(..));
                             encoder.counts += fragment.counts;
-                            let mut unit_asked = fragment.asked.clone();
-                            let mut drawn = std::mem::take(&mut encoder.asked);
-                            unit_asked.missing.append(&mut drawn.missing);
-                            unit_asked.sharper.append(&mut drawn.sharper);
-                            unit_asked.used.append(&mut drawn.used);
-                            unit_asked.finer.append(&mut drawn.finer);
-                            unit_asked.places.append(&mut drawn.places);
-                            asked.push(((unit.slot, unit.section), unit.bounds, unit_asked));
+                            asked.push(((unit.slot, unit.section), unit.bounds, Some(fragment.asked.clone()), std::mem::take(&mut encoder.asked)));
                         }
                         Err(why) => encoder.failed = Some(why.clone()),
                     }
@@ -5118,17 +5120,24 @@ impl Painter {
         // kind the present thread shows
         let tex = if !copy { out } else { self.vello_copy(&out, tw, th)? };
         let asked_span = super::span::span("units asked");
-        for (unit, bounds, asked) in asked {
-            let super::vello::Asked { missing, sharper, used, finer, places } = asked;
-            let drawn: Vec<String> = used.iter().map(|(key, _)| key.clone()).collect();
-            let too_small: Vec<String> = sharper.iter().map(|(key, _)| key.clone()).chain(finer).collect();
-            let not_here: Vec<String> = missing.iter().map(|(key, _)| key.clone()).collect();
-            let images: Vec<(String, f64)> = missing.iter().chain(&sharper).cloned().collect();
+        for (unit, bounds, kept, drawn) in &asked {
+            let (unit, bounds) = (*unit, *bounds);
+            // As it was encoded, then what's drawn in it for the view. Their
+            // names are copied only where they're noted for the first time,
+            // as thousands were for each of a zoom's batches of tiles
+            let parts = || kept.as_deref().into_iter().chain([drawn]);
+            let missing = || parts().flat_map(|asked| &asked.missing);
+            let sharper = || parts().flat_map(|asked| &asked.sharper);
+            let used = || parts().flat_map(|asked| &asked.used);
+            let images = || missing().chain(sharper());
+            fn name(of: &(String, f64)) -> &str {
+                &of.0
+            }
             // Where each image's drawn in the unit, each place apart, as an
             // image used across a frame would span it: the whole unit for
             // those drawn without a place, as effects
             let mut placed: HashMap<&str, Vec<Rect>> = HashMap::new();
-            for (key, at) in &places {
+            for (key, at) in parts().flat_map(|asked| &asked.places) {
                 let all = placed.entry(key.as_str()).or_default();
                 if !all.contains(at) {
                     all.push(*at);
@@ -5146,30 +5155,25 @@ impl Painter {
             // for nothing, hundreds of MB over many images
             let zooming = !SETTLE.saturating_sub(self.zoom.1.elapsed()).is_zero();
             let in_view = self.view.as_ref().map(|view| Rect::from_xywh(view.x as f32, view.y as f32, view.w as f32, view.h as f32));
-            for (index, image) in images.iter().enumerate() {
+            let missing_count = missing().count();
+            for (index, image) in images().enumerate() {
                 let at = nearest(&image.0);
-                if zooming && index >= missing.len() && in_view.is_some_and(|view| !Rect::intersects2(&at, &view)) {
+                if zooming && index >= missing_count && in_view.is_some_and(|view| !Rect::intersects2(&at, &view)) {
                     continue;
                 }
                 self.ask(std::slice::from_ref(image), Some(at));
             }
-            let waiting: Vec<String> = missing.into_iter().map(|(key, _)| key).collect();
-            self.wait_for(&waiting, bounds);
-            self.drew_with(drawn, unit, f32::INFINITY);
-            self.drew_with(too_small, unit, px);
-            self.drew_with(not_here, unit, 0.0);
-            let mut widest: HashMap<String, f64> = HashMap::new();
-            for (key, width) in used.into_iter().chain(images) {
+            self.wait_for(missing().map(name), bounds);
+            self.drew_with(used().map(name), unit, f32::INFINITY);
+            self.drew_with(sharper().map(name).chain(parts().flat_map(|asked| &asked.finer).map(String::as_str)), unit, px);
+            self.drew_with(missing().map(name), unit, 0.0);
+            let mut widest: HashMap<&str, f64> = HashMap::new();
+            for (key, width) in used().chain(images()) {
                 let entry = widest.entry(key).or_insert(0.0);
-                *entry = entry.max(width);
+                *entry = entry.max(*width);
             }
-            let uses: Vec<(String, f64, Rect)> = widest
-                .into_iter()
-                .flat_map(|(key, width)| {
-                    let all = placed.get(key.as_str()).cloned().unwrap_or_else(|| vec![bounds]);
-                    all.into_iter().map(move |at| (key.clone(), width, at))
-                })
-                .collect();
+            let whole = [bounds];
+            let uses: Vec<(&str, f64, Rect)> = widest.into_iter().flat_map(|(key, width)| placed.get(key).map_or(&whole[..], |all| all).iter().map(move |at| (key, width, *at))).collect();
             // Figma sends a node again as another while a file loads, and
             // till the new one's drawn nothing alive uses what the old drew
             // with, a stand-in for its custom effects among them
@@ -5183,7 +5187,7 @@ impl Painter {
                     // drawn: kept from when it was last drawn at any width,
                     // it never lessened while in view, so far out after
                     // zooming in images were all kept as big as close up
-                    let (widest, when) = self.vello_in_view.entry(key.clone()).or_insert((0.0, now));
+                    let (widest, when) = noted(&mut self.vello_in_view, key, || (0.0, now));
                     if *width as f32 >= *widest || when.elapsed() >= IN_VIEW {
                         *widest = *width as f32;
                         *when = now;
@@ -5195,7 +5199,7 @@ impl Painter {
             // in view let go and had again over and over
             let off = |at: f32| (at.max(1e-6) / self.zoom.0.max(1e-6)).log2().abs();
             if self.vello_uses.get(&unit).is_none_or(|(was, _)| off(px) <= off(*was) + 0.01) {
-                self.vello_uses.insert(unit, (px, uses));
+                self.vello_uses.insert(unit, (px, uses.iter().map(|(key, width, at)| (key.to_string(), *width, *at)).collect()));
             }
         }
         drop(asked_span);
@@ -8402,7 +8406,7 @@ impl Painter {
                 let Some(mut encoded) = self.fragments.remove(&(from, false, level)) else { continue };
                 if let Ok(fragment) = &mut *encoded.made {
                     fragment.origin = (fragment.origin.0 + x, fragment.origin.1 + y);
-                    for (_, place) in &mut fragment.asked.places {
+                    for (_, place) in &mut Arc::make_mut(&mut fragment.asked).places {
                         place.offset((x, y));
                     }
                     // Moved in them, those that didn't cut it may now
@@ -9148,8 +9152,8 @@ impl Painter {
                 let picture = recorder.finish_recording_as_picture(None)?;
                 self.ask(&images, Some(bounds));
                 let missing: Vec<String> = images.into_iter().map(|(key, _)| key).collect();
-                self.wait_for(&missing, bounds);
-                self.drew_with(drew, (slot, section), 0.0);
+                self.wait_for(missing.iter().map(String::as_str), bounds);
+                self.drew_with(drew.iter().map(String::as_str), (slot, section), 0.0);
                 self.pictures.insert(key, Recorded { picture, counts, reason, missing, waiting, sources: Vec::new(), uses });
                 slow(&self.pictures);
                 return self.pictures.get(&key);
@@ -9187,8 +9191,8 @@ impl Painter {
             self.ask(&images, Some(bounds));
             self.ask_exact(&exact, Some(bounds));
             let missing: Vec<String> = images.into_iter().chain(exact).map(|(key, _)| key).collect();
-            self.wait_for(&missing, bounds);
-            self.drew_with(drew, (slot, section), 0.0);
+            self.wait_for(missing.iter().map(String::as_str), bounds);
+            self.drew_with(drew.iter().map(String::as_str), (slot, section), 0.0);
             self.pictures.insert(key, Recorded { picture, counts, reason, missing, waiting, sources, uses });
             slow(&self.pictures);
         }
@@ -9197,18 +9201,18 @@ impl Painter {
 
     /// Notes that unit `unit` drew with images `keys`, which bigger would be
     /// drawn otherwise from zoom `from` on, see `image_units`
-    fn drew_with(&mut self, keys: Vec<String>, unit: (usize, bool), from: f32) {
+    fn drew_with<'a>(&mut self, keys: impl IntoIterator<Item = &'a str>, unit: (usize, bool), from: f32) {
         for key in keys {
-            let least = self.image_units.entry(key).or_default().entry(unit).or_insert(f32::INFINITY);
+            let least = noted(&mut self.image_units, key, HashMap::new).entry(unit).or_insert(f32::INFINITY);
             *least = least.min(from);
         }
     }
 
     /// Notes that what's drawn over `bounds` waits on `missing`
-    fn wait_for(&mut self, missing: &[String], bounds: Rect) {
+    fn wait_for<'a>(&mut self, missing: impl IntoIterator<Item = &'a str>, bounds: Rect) {
         let _span = super::span::span("wait for");
         for key in missing {
-            let areas = self.waiting_areas.entry(key.clone()).or_default();
+            let areas = noted(&mut self.waiting_areas, key, Vec::new);
             if !areas.contains(&bounds) {
                 areas.push(bounds);
             }
