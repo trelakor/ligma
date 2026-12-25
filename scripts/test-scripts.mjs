@@ -359,9 +359,24 @@ const CHECKS = async () => {
   await check("the MCP section comes and goes with Figma's", async () => {
     window.__ligmaMcpLog.status({ on: true, connected: true, version: "1" });
     const panel = document.querySelector('[class*="properties_panel--propertiesPanel--"]');
-    const figmas = '<div data-onboarding-key="design-mode-mcp-agents-panel-callout-target"><div><span>MCP</span><button></button></div></div>';
-    panel.insertAdjacentHTML("beforeend", figmas);
     const ours = () => document.querySelector("[data-ligma-mcp]");
+    const figmas = (inside) => {
+      panel.querySelector("[data-onboarding-key]")?.remove();
+      panel.insertAdjacentHTML("beforeend", `<div data-onboarding-key="design-mode-mcp-agents-panel-callout-target"><div>${inside}</div></div>`);
+    };
+    // One that turns for good would have the page drawn again all the while
+    const turning = () => ours().getAnimations({ subtree: true }).length;
+    figmas("<span>Set up agents</span><button></button>");
+    await frame();
+    await frame();
+    is(!!ours(), false, "made after the card about agents");
+    document.head.insertAdjacentHTML("beforeend", "<style>@keyframes turn { to { transform: rotate(1turn) } } .turns { animation: turn 1s linear infinite }</style>");
+    figmas('<span>MCP</span><div role="status" class="turns">Loading</div>');
+    await until(ours, "it isn't there while Figma's is loading");
+    is(turning(), 0, "it says it's loading for good");
+    figmas("<span>MCP</span><button></button>");
+    await until(() => ours()?.querySelector("button"), "it has no button once Figma's has loaded");
+    is(document.querySelectorAll("[data-ligma-mcp]").length, 1, "how many there are");
     await until(() => ours()?.previousElementSibling === panel.lastElementChild.previousElementSibling && ours(), "it isn't after Figma's");
     panel.querySelector("[data-onboarding-key]").remove();
     await until(() => ours()?.previousElementSibling === panel.firstElementChild, "it isn't under the heading");

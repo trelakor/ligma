@@ -2,3 +2,4 @@ numpy
 opencv-python
 websocket-client
 windows-capture
+psutil

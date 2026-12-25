@@ -933,6 +933,7 @@ pub const PANEL_JS: &str = r##"(() => {
     } catch {}
     render();
   };
+  const named = (section) => [...section.querySelectorAll("i18n-text, span")].find((node) => node.childElementCount === 0 && node.textContent.trim() === "MCP");
   const build = () => {
     if (root || !template) return;
     root = template.cloneNode(true);
@@ -952,7 +953,7 @@ pub const PANEL_JS: &str = r##"(() => {
       heading?.after(chipHolder);
     }
     // Named apart from Figma's own MCP, which it takes the place of
-    const name = [...root.querySelectorAll("i18n-text, span")].find((node) => node.childElementCount === 0 && node.textContent.trim() === "MCP");
+    const name = named(root);
     if (name) name.textContent = "Ligma MCP";
     const button = root.querySelector("button");
     if (button) {
@@ -1146,8 +1147,16 @@ pub const PANEL_JS: &str = r##"(() => {
     }
     if (!style.isConnected) (document.head ?? document.documentElement).append(style);
     const anchor = window.__ligmaDom.find(`${ANCHOR}:not([data-ligma-mcp])`);
-    if (anchor && !template) {
+    // Figma's may show a card about agents instead, which isn't one to take
+    // after, and has no button yet while it's loading, so ours is made again
+    // once it does
+    if (anchor && !template?.querySelector("button") && named(anchor) && (!template || anchor.querySelector("button"))) {
       template = anchor.cloneNode(true);
+      // What says it's loading would turn for good, and the whole page be
+      // drawn again for every frame of that
+      for (const loading of template.querySelectorAll('[role="status"]')) loading.remove();
+      root?.remove();
+      root = null;
       build();
     }
     if (!root) return;
