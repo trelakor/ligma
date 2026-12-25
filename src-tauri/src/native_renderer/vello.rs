@@ -792,6 +792,10 @@ impl Vello {
     /// of the first `renders` not yet checked, waiting for those alone
     pub fn check(&mut self, renders: usize) -> Result<Option<String>, String> {
         let _span = super::span::span("vello wait for GPU");
+        #[cfg(test)]
+        if renders == usize::MAX && self.unchecked() > 0 {
+            WAITS_FOR_GPU.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         let at = std::time::Instant::now();
         let fits = self.renderer.check(&self.device, renders).map_err(|error| format!("check: {error}"));
         // Blurs drawn past their buffers' room are drawn again. They're
@@ -2500,6 +2504,10 @@ enum Kind {
 
 /// What Skia draws for a view
 type SkiaDraw = Box<dyn for<'d> Fn(&mut Drawer<'d>) + Send>;
+
+/// Times all that's drawn was waited for
+#[cfg(test)]
+pub static WAITS_FOR_GPU: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// What each render's stages took the GPU, for `visual::speed`
 #[cfg(test)]
