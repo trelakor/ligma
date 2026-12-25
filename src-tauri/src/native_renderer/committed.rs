@@ -88,6 +88,10 @@ struct Vtable {
     alias: unsafe extern "system" fn(*mut Allocator, *mut *mut c_void, *mut c_void, u64, *const D3D12_RESOURCE_DESC, D3D12_RESOURCE_STATES, *const D3D12_CLEAR_VALUE) -> *mut *mut c_void,
 }
 
+/// The GPU's lost as a buffer this big is asked for, for a test
+#[cfg(test)]
+pub static LOSE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[repr(C)]
 struct Allocator {
     vtable: &'static Vtable,
@@ -764,6 +768,11 @@ unsafe extern "system" fn create(
     let started = std::time::Instant::now();
     let _made = Made(started);
     let clear = (!clear.is_null()).then_some(clear);
+    let upload = heap == D3D12_HEAP_TYPE_UPLOAD && (*desc).Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+    #[cfg(test)]
+    if upload && LOSE.compare_exchange((*desc).Width, 0, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst).is_ok() {
+        this.device.cast::<windows::Win32::Graphics::Direct3D12::ID3D12Device5>().unwrap().RemoveDevice();
+    }
     if let Some(resource) = placed(this, heap, &*desc, state, allocation, clear) {
         *out = resource.into_raw();
         tally(heap, &*desc, true, started);
@@ -785,7 +794,12 @@ unsafe extern "system" fn create(
                 *out = resource.into_raw();
             }
         }
-        Err(error) => log::warn!("native renderer: GPU memory: {error}"),
+        Err(error) => {
+            log::warn!("native renderer: GPU memory: {error}");
+            if let Some(spare) = upload.then(|| super::spares::buffer(&this.device, (*desc).Width)).flatten() {
+                *out = spare.into_raw();
+            }
+        }
     }
     out
 }

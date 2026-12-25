@@ -6,8 +6,10 @@ use std::time::{Duration, Instant};
 
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory4};
 
+use super::super::super::committed::LOSE;
 use super::super::super::present::Device;
 use super::super::super::validation::EXPECTED;
 use super::super::super::vello::FAIL_START;
@@ -28,6 +30,9 @@ fn gpu() -> windows::core::Result<ID3D12Device> {
 #[test]
 fn removed() {
     super::close();
+    // Windows' own renderer goes on with what it draws once it's removed,
+    // and crashes as that's let go of, so there it's only while at rest
+    let software = std::env::var_os("LIGMA_VISUAL_SOFTWARE").is_some();
     let mut held = Vec::new();
     for scene in ["shaders", "glass_layers"] {
         let fixture = Fixture::open(&data().join(format!("scenes/{scene}.zip")));
@@ -43,16 +48,22 @@ fn removed() {
             let test = format!("lost::removed::{scene} after {after:?}");
             let mut stage = open();
             match after {
+                Some(_) if software => drop(stage.still()),
                 Some(after) => std::thread::sleep(Duration::from_millis(after)),
                 None => {
                     super::check(&test, &stage.still(), "drawn before", &truth, &near(scene));
                     held.push(super::soak::handles());
-                    stage.look(look.moved(300.0, 0.0));
+                    if !software {
+                        stage.look(look.moved(300.0, 0.0));
+                    }
                 }
             }
             *EXPECTED.lock().unwrap() = Some(Vec::new());
             let at = Instant::now();
             unsafe { gpu().unwrap().cast::<ID3D12Device5>().unwrap().RemoveDevice() }
+            if software {
+                stage.look(look.moved(300.0, 0.0));
+            }
             while !stage.lost() {
                 assert!(at.elapsed() < Duration::from_secs(2), "{test}: not noticed");
                 std::thread::sleep(Duration::from_millis(1));
@@ -83,6 +94,25 @@ fn spared() {
     let device = Device::open().unwrap();
     let gpu = Gpu::new(&device, 64, 64).unwrap();
     let on = &device.device;
+    // One with memory of its own, and one in a heap
+    let upload = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: 100_000,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let heap = D3D12_HEAP_DESC { SizeInBytes: 1 << 20, Properties: upload, Alignment: 0, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS };
+    let (mut own, mut placed, mut held) = (None::<ID3D12Resource>, None::<ID3D12Resource>, None::<ID3D12Heap>);
+    unsafe {
+        on.CreateCommittedResource(&upload, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut own).unwrap();
+        on.CreateHeap(&heap, &mut held).unwrap();
+        on.CreatePlacedResource(held.as_ref().unwrap(), 0, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut placed).unwrap();
+    }
     *EXPECTED.lock().unwrap() = Some(Vec::new());
     unsafe { on.cast::<ID3D12Device5>().unwrap().RemoveDevice() }
     let direct = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -99,9 +129,46 @@ fn spared() {
             }
         }
     }
+    for (buffer, kind) in [(own.unwrap(), "of its own"), (placed.unwrap(), "in a heap")] {
+        let mut at = std::ptr::null_mut();
+        unsafe { buffer.Map(0, Some(&D3D12_RANGE::default()), Some(&mut at)) }.unwrap_or_else(|error| panic!("nowhere to write in place of memory {kind}: {error}"));
+        unsafe { at.cast::<u8>().write_bytes(1, 100_000) }
+    }
     // Neither does one that starts on it crash
     assert!(Gpu::new(&device, 64, 64).is_err(), "started on a GPU that's gone");
     drop(gpu);
+    EXPECTED.lock().unwrap().take();
+}
+
+/// The GPU's lost as what's being drawn takes more memory for its shaders'
+/// constants than anything before, which Skia writes to all the same
+#[test]
+fn needs_more_constants() {
+    use skia_safe::gradient::{shaders, Colors, Gradient, Interpolation};
+    use skia_safe::{gpu, AlphaType, Color4f, ColorType, ImageInfo, Paint, Point, Rect, TileMode};
+    super::close();
+    let mut on = Gpu::new(&Device::open().unwrap(), 256, 256).unwrap();
+    let info = ImageInfo::new((256, 256), ColorType::RGBA8888, AlphaType::Premul, None);
+    let mut surface = gpu::surfaces::render_target(&mut on.context, gpu::Budgeted::No, &info, 1, None, None, false, None).unwrap();
+    let mut draw = |context: &mut gpu::DirectContext, times: u32| {
+        for at in 0..times {
+            // Each with constants of its own, and none drawn with another
+            let ends = (Point::new(0.0, 0.0), Point::new(1.0 + at as f32, 200.0));
+            let mut paint = Paint::default();
+            let colors = [Color4f::new(1.0, at as f32 / 4096.0, 0.0, 0.5), Color4f::new(0.0, 0.0, 1.0, 1.0)];
+            paint.set_shader(shaders::linear_gradient(ends, &Gradient::new(Colors::new(&colors, None, TileMode::Clamp, None), Interpolation::default()), None));
+            surface.canvas().draw_rect(Rect::from_wh(100.0, 100.0), &paint);
+        }
+        let _ = context.flush_and_submit();
+    };
+    draw(&mut on.context, 8);
+    *EXPECTED.lock().unwrap() = Some(Vec::new());
+    LOSE.store(256 << 10, Ordering::SeqCst);
+    // Each takes 256 bytes or more, and there are 128 KiB to begin with
+    draw(&mut on.context, 700);
+    assert_eq!(LOSE.swap(0, Ordering::SeqCst), 0, "no more room was asked for");
+    drop(surface);
+    drop(on);
     EXPECTED.lock().unwrap().take();
 }
 

@@ -2,15 +2,18 @@
 //! uses the command lists, fences and descriptor heaps it makes without asking
 //! whether they were made, and crashes where they weren't, which is each time
 //! once the GPU's gone. So there's one of each from before Skia starts, which
-//! it gets then. Nothing it draws is by then
+//! it gets then. Nor can what it writes to be mapped by then, which it doesn't
+//! ask of where it writes shaders' constants, so it gets other memory to write
+//! to. Nothing it draws is by then
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
 use windows::core::{Interface, IUnknown, GUID, HRESULT};
-use windows::Win32::Foundation::E_FAIL;
+use windows::Win32::Foundation::{E_FAIL, S_OK};
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
 /// The heaps Skia makes: what it draws with in the first two, of up to 2048,
 /// and what it has made views of in the others, each twice as big as the one
@@ -30,6 +33,13 @@ struct Spares {
     list: ID3D12GraphicsCommandList,
     fence: ID3D12Fence,
     heaps: Vec<(D3D12_DESCRIPTOR_HEAP_DESC, ID3D12DescriptorHeap)>,
+    /// As small as any, as it's never written to itself
+    buffer: ID3D12Resource,
+    /// The most it was given for
+    asked: Cell<u64>,
+    /// What's written to in place of buffers. Kept, as Skia keeps on
+    /// writing to where it began to
+    written: RefCell<Vec<Box<[u8]>>>,
 }
 
 thread_local! {
@@ -50,7 +60,26 @@ pub fn keep(device: &ID3D12Device) -> Result<Kept, String> {
             let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: kind, NumDescriptors: most, Flags: flags, NodeMask: 0 };
             device.CreateDescriptorHeap(&desc).map(|heap| (desc, heap))
         });
-        Ok(Spares { allocator, list, fence, heaps: heaps.into_iter().collect::<windows::core::Result<_>>()? })
+        let upload = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: 256,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        device.CreateCommittedResource(&upload, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut buffer)?;
+        let buffer = buffer.ok_or(E_FAIL)?;
+        let _ = buffer.SetName(windows::core::w!("Ligma spare buffer"));
+        MAPPED_BY.get_or_init(|| {
+            let slot = std::ptr::addr_of!(buffer.vtable().Map).cast::<*const c_void>();
+            super::shader_cache::replace(slot as *mut *const c_void, map as *const c_void).map(|real| std::mem::transmute::<*const c_void, Map>(real))
+        });
+        Ok(Spares { allocator, list, fence, buffer, asked: Cell::new(0), written: Default::default(), heaps: heaps.into_iter().collect::<windows::core::Result<_>>()? })
     } };
     let spares = made().map_err(|error| format!("spares: {error}"))?;
     SPARES.set(Some(spares));
@@ -61,6 +90,53 @@ impl Drop for Kept {
     fn drop(&mut self) {
         drop(SPARES.take());
     }
+}
+
+/// A buffer in place of one of `size` that couldn't be made as the GPU's gone
+pub fn buffer(device: &ID3D12Device, size: u64) -> Option<ID3D12Resource> {
+    unsafe { device.GetDeviceRemovedReason() }.err()?;
+    SPARES.with_borrow(|spares| {
+        let spares = spares.as_ref()?;
+        spares.asked.set(spares.asked.get().max(size));
+        Some(spares.buffer.clone())
+    })
+}
+
+type Map = unsafe extern "system" fn(*mut c_void, u32, *const D3D12_RANGE, *mut *mut c_void) -> HRESULT;
+
+/// Of all resources
+static MAPPED_BY: OnceLock<Option<Map>> = OnceLock::new();
+
+unsafe extern "system" fn map(this: *mut c_void, part: u32, range: *const D3D12_RANGE, out: *mut *mut c_void) -> HRESULT {
+    let Some(real) = MAPPED_BY.wait() else { return E_FAIL };
+    let result = real(this, part, range, out);
+    if result.is_ok() || out.is_null() {
+        return result;
+    }
+    let written = || {
+        let resource = ID3D12Resource::from_raw_borrowed(&this)?;
+        let (mut device, mut heap) = (None::<ID3D12Device>, D3D12_HEAP_PROPERTIES::default());
+        resource.GetDevice(&mut device).ok()?;
+        device?.GetDeviceRemovedReason().err()?;
+        resource.GetHeapProperties(Some(&mut heap), None).ok()?;
+        let desc = resource.GetDesc();
+        if heap.Type != D3D12_HEAP_TYPE_UPLOAD || desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+            return None;
+        }
+        SPARES.try_with(|spares| {
+            let spares = spares.borrow();
+            let spares = spares.as_ref()?;
+            let size = desc.Width.max(spares.asked.get()) as usize;
+            let mut written = spares.written.borrow_mut();
+            if written.last().is_none_or(|last| last.len() < size) {
+                written.push(vec![0; size].into_boxed_slice());
+            }
+            written.last_mut().map(|last| last.as_mut_ptr())
+        }).ok()?
+    };
+    let Some(at) = written() else { return result };
+    *out = at.cast();
+    S_OK
 }
 
 type Allocator = unsafe extern "system" fn(*mut c_void, D3D12_COMMAND_LIST_TYPE, *const GUID, *mut *mut c_void) -> HRESULT;
