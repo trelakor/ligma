@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use super::super::super::present::SHOWN;
 use super::super::super::shader_cache::ASKED;
 use super::super::super::span::{Timed, PASSES};
+use super::super::super::vello::WAITS_FOR_GPU;
 use super::memory::gpu_used;
 use super::super::{Device, Gpu, Img, TILES_DRAWN, UPLOADED_HERE, WAITED_FOR_TILES};
 use super::stage::{Stage, Till, FETCHES};
