@@ -248,11 +248,18 @@ pub(super) fn standing(name: &str, stop: &AtomicBool) -> Vec<(Instant, Vec<u64>)
 }
 
 /// Which functions the time went in between those of `stood` that are
-/// `within`
+/// `within`, only past the outermost one named like `LIGMA_VISUAL_UNDER`
+/// where that's set
 pub(super) fn stood_in(what: &str, stood: &[(Instant, Vec<u64>)], within: impl Fn(Instant) -> bool) {
-    let mut stacks = Stacks::new();
+    let (mut stacks, mut names) = (Stacks::new(), HashMap::new());
+    let under = std::env::var("LIGMA_VISUAL_UNDER").ok();
     for two in stood.windows(2).filter(|two| within(two[0].0)) {
-        *stacks.entry((what.to_string(), two[0].1.clone())).or_default() += (two[1].0 - two[0].0).as_nanos() as u64;
+        let mut frames = two[0].1.clone();
+        if let Some(under) = &under {
+            let Some(at) = frames.iter().rposition(|&frame| name_of(&mut names, frame - 1).contains(under)) else { continue };
+            frames.truncate(at + 1);
+        }
+        *stacks.entry((what.to_string(), frames)).or_default() += (two[1].0 - two[0].0).as_nanos() as u64;
     }
     functions(&stacks, |ns| ns as f64 / 1e6);
 }

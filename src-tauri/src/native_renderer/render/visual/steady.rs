@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::super::super::present::SHOWN;
+use super::super::super::shader_cache::ASKED;
 use super::super::super::span::{Timed, PASSES};
 use super::memory::gpu_used;
 use super::super::{Device, Gpu, Img, TILES_DRAWN, UPLOADED_HERE, WAITED_FOR_TILES};
@@ -65,6 +66,14 @@ pub(super) fn toured(start: Look, at: f64) -> Option<Look> {
     Some(Look { x: x - wide.0 / 2.0 / scale, y: y - wide.1 / 2.0 / scale, scale, ..start })
 }
 
+/// `toured` a little at a time, at rest for `rests` seconds between: a little
+/// past one, it sets off while what changed is drawn again
+fn rested(start: Look, at: f64, rests: f64) -> Option<Look> {
+    const MOVES: f64 = 0.35;
+    let (round, t) = ((at / (MOVES + rests)).floor(), at % (MOVES + rests));
+    (t < MOVES).then(|| toured(start, round * MOVES + t)).flatten()
+}
+
 /// Half, most of 20, of 100, and the longest
 fn spread(mut all: Vec<f64>) -> String {
     all.sort_by(f64::total_cmp);
@@ -105,7 +114,7 @@ fn moving(what: &str, stage: &mut Stage, path: impl Fn(f64) -> Option<Look>, las
 
 /// `moving`, its seconds counted from `began`
 fn moving_from(what: &str, stage: &mut Stage, began: Instant, path: impl Fn(f64) -> Option<Look>, lasts: f64) {
-    let since = |stage: &Stage| (stage.images.asked.load(Ordering::Relaxed), RAN_OUT.load(Ordering::Relaxed));
+    let since = |stage: &Stage| (stage.images.asked.load(Ordering::Relaxed), RAN_OUT.load(Ordering::Relaxed), WAITS_FOR_GPU.load(Ordering::Relaxed));
     let before = since(stage);
     PASSES.lock().unwrap().replace(Vec::new());
     SHOWN.lock().unwrap().replace(Vec::new());
@@ -119,7 +128,7 @@ fn moving_from(what: &str, stage: &mut Stage, began: Instant, path: impl Fn(f64)
                 let now = (gpu_used(), private_bytes());
                 most.fetch_max(now.0, Ordering::Relaxed);
                 held.fetch_max(now.1, Ordering::Relaxed);
-                used.lock().unwrap().push((Instant::now(), now, images.asked.load(Ordering::Relaxed)));
+                used.lock().unwrap().push((Instant::now(), now, [images.asked.load(Ordering::Relaxed), ASKED.load(Ordering::Relaxed) as usize]));
                 std::thread::sleep(Duration::from_millis(20));
             }
         });
@@ -144,7 +153,7 @@ fn moving_from(what: &str, stage: &mut Stage, began: Instant, path: impl Fn(f64)
     let shown = SHOWN.lock().unwrap().take().unwrap_or_default();
     let after = since(stage);
     let ms = |took: Duration| took.as_secs_f64() * 1000.0;
-    println!("{what}: {} steps, {} images had, {} MB of the GPU and {} of the process at most, {:.2} processors, {} drawn twice for room", sent.len(), after.0 - before.0, most.load(Ordering::Relaxed) >> 20, held.load(Ordering::Relaxed) >> 20, cpu, after.1 - before.1);
+    println!("{what}: {} steps, {} images had, {} MB of the GPU and {} of the process at most, {:.2} processors, {} drawn twice for room, the GPU waited for {} times", sent.len(), after.0 - before.0, most.load(Ordering::Relaxed) >> 20, held.load(Ordering::Relaxed) >> 20, cpu, after.1 - before.1, after.2 - before.2);
     println!("  busiest: {busiest}");
     // Between frames while the view moves, and how long each step took to
     // be on screen, or one after it
@@ -178,6 +187,16 @@ fn moving_from(what: &str, stage: &mut Stage, began: Instant, path: impl Fn(f64)
             println!("      {:6.1} to {:6.1} {}: {}", since(pass.began), since(pass.began + pass.took), pass.thread, pass.tree.chars().take(330).collect::<String>());
         }
     }
+    // How long the thread that draws was still at it as the view set off
+    // from a rest, before it took that in
+    let set_off = sent.windows(2).filter(|two| two[1].1 - two[0].1 > STEP * 10).map(|two| two[1].1);
+    let held: Vec<(f64, &Timed)> = set_off.map(|at| passes.iter().find(|pass| pass.began <= at && at < pass.began + pass.took).map_or((0.0, &passes[0]), |pass| (ms(pass.began + pass.took - at), pass))).collect();
+    if !held.is_empty() {
+        println!("  held up  {}", spread(held.iter().map(|(took, _)| *took).collect()));
+        for (took, pass) in held.iter().filter(|(took, _)| *took > 8.0) {
+            println!("    {took:.0} ms by {}", pass.tree.chars().take(260).collect::<String>());
+        }
+    }
     println!("  what the slowest one in 20 passes did");
     slowest(began, &passes);
     println!("  what came before the frames that took the longest to come");
@@ -195,7 +214,7 @@ fn moving_from(what: &str, stage: &mut Stage, began: Instant, path: impl Fn(f64)
 
 /// Frames as the first seconds go by, and what the thread that draws and
 /// those beside it did meanwhile
-fn by_seconds(began: Instant, gaps: &[Timed], sent: &[(u64, Instant)], shown: &[(Instant, u64, Duration)], passes: &[Timed], others: &[Timed], used: &[(Instant, (u64, u64), usize)]) {
+fn by_seconds(began: Instant, gaps: &[Timed], sent: &[(u64, Instant)], shown: &[(Instant, u64, Duration)], passes: &[Timed], others: &[Timed], used: &[(Instant, (u64, u64), [usize; 2])]) {
     const PARTS: [(f64, f64); 4] = [(0.0, 3.0), (3.0, 10.0), (10.0, 20.0), (20.0, f64::MAX)];
     let ms = |took: Duration| took.as_secs_f64() * 1000.0;
     for (from, to) in PARTS {
@@ -213,9 +232,9 @@ fn by_seconds(began: Instant, gaps: &[Timed], sent: &[(u64, Instant)], shown: &[
         }
         let now: Vec<_> = used.iter().filter(|(at, ..)| within(*at)).collect();
         let most = now.iter().fold((0, 0), |most, (_, now, _)| (most.0.max(now.0), most.1.max(now.1)));
-        let had = now.last().map_or(0, |last| last.2) - now.first().map_or(0, |first| first.2);
+        let [had, programs] = [0, 1].map(|what| now.last().map_or(0, |last| last.2[what]) - now.first().map_or(0, |first| first.2[what]));
         let to = if to == f64::MAX { "the end".into() } else { to.to_string() };
-        println!("  seconds {from} to {to}: {} MB of the GPU and {} of the process at most, {had} images had", most.0 >> 20, most.1 >> 20);
+        println!("  seconds {from} to {to}: {} MB of the GPU and {} of the process at most, {had} images had, {programs} programs made", most.0 >> 20, most.1 >> 20);
         println!("    frames {}", spread(gaps.iter().map(|gap| ms(gap.took)).collect()));
         println!("    late   {}", spread(late));
         let passes = some(passes);
@@ -388,7 +407,8 @@ fn cold() {
             }
             let stage = &mut open.stage;
             println!("\n{what}: sent after {:.0} ms", began.elapsed().as_secs_f64() * 1000.0);
-            moving_from(what, stage, began, |at| toured(look, at), lasts);
+            let rests = std::env::var("LIGMA_VISUAL_RESTS").ok().and_then(|seconds| seconds.parse().ok());
+            moving_from(what, stage, began, |at| rests.map_or_else(|| toured(look, at), |rests| rested(look, at, rests)), lasts);
             let stopped = Instant::now();
             stage.look(look);
             stage.rest(Till::Drawn);
