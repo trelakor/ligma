@@ -2806,7 +2806,11 @@ onmessage = async (event) => {
       }
       return found;
     };
+    // What Figma asks for images for without drawing any: a copy of the file,
+    // saved with every image in it as it came, and a branch being merged
+    const UNDRAWN = /^save-|^merge\./;
     hook.imagesNeeded = async (hashesUnder, reason, roots, load) => {
+      if (UNDRAWN.test(String(reason))) return;
       // Thumbnails and previews are drawn with Figma's smaller decodes
       const small = /thumb|preview/i.test(String(reason));
       const by = exporting.size && /loadImagesAndExport/.test(String(reason)) ? [...exporting] : [unending];

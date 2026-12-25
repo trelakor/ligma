@@ -489,6 +489,23 @@ const CHECKS = async () => {
       }
     }),
   );
+  await check("a copy of the file is saved, and a branch merged, without bringing any image back whole", () =>
+    slowly(async () => {
+      const image = await imaged(1000, 700);
+      await later();
+      const { restored } = hook.images;
+      const layer = new Layer([image.hash]);
+      for (const reason of ["save-as", "save-partial-copy", "merge.waitForImagesToLoad"]) await layer.images.loadAllImagesUnder([layer.id], 0, reason);
+      is(hook.images.restored - restored, 0, "brought back");
+      await later();
+      await small(image);
+      // One that's still whole isn't kept so either
+      const late = await imaged(1000, 700);
+      await layer.images.loadAllImagesUnder([new Layer([late.hash]).id], 0, "save-as");
+      await later();
+      await small(late);
+    }),
+  );
   await check("an export waits for its images, however slowly they come back", () =>
     slowly(async () => {
       const image = await imaged();
