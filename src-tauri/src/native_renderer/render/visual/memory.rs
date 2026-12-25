@@ -1393,6 +1393,30 @@ fn let_go_uncleared() {
     assert!(after, "{test}: memory was kept once the GPU had cleared it");
 }
 
+/// Heaps are about as big as what's drawn to in them, rather than as the
+/// largest there could be, 16 and 32 MB before for a texture of 3 and 13
+#[test]
+fn heaps_fit_targets() {
+    let test = "memory::heaps_fit_targets";
+    let device = super::super::super::present::Device::open().unwrap().device;
+    let queue: ID3D12CommandQueue = unsafe { device.CreateCommandQueue(&Default::default()) }.unwrap();
+    for (width, height, most) in [(1000, 700, 8), (2560, 1300, 16), (2048, 4096, 32)] {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: width,
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            ..Default::default()
+        };
+        let held = committed::heap_in_test(&device, &queue, &desc);
+        assert!(held <= most, "{test}: a heap of {held} MB for {width}x{height}");
+    }
+}
+
 /// Clearing many textures at once, as opening a file does, leaves none of
 /// what that took of ours once the next are cleared. The driver keeps some of
 /// its own for good, more the further behind the GPU was

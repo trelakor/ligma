@@ -49,8 +49,9 @@ const NOT_ZEROED: D3D12_HEAP_FLAGS = D3D12_HEAP_FLAGS(0x1000);
 /// Most bytes of zeros kept to clear textures from, a band of rows at a time
 const ZEROS_MAX: u64 = 4 << 20;
 
-/// A kind of resource placed in shared heaps: the heaps', their size, the
-/// steps resources are placed in, and the largest placed
+/// A kind of resource placed in shared heaps: the heaps', their size, or as
+/// many times it as what's bigger takes, the steps resources are placed in,
+/// and the largest placed
 struct Kind {
     heap: D3D12_HEAP_TYPE,
     flags: D3D12_HEAP_FLAGS,
@@ -70,13 +71,14 @@ const UPLOADS: usize = 5;
 const EMPTY_KEPT: std::time::Duration = std::time::Duration::from_secs(1);
 
 // What's small gets small heaps, as one that lasts keeps its whole heap: a
-// tour of a big file left 6 MB spread over 32 MB of them
+// tour of a big file left 6 MB spread over 32 MB of them. Big targets are few
+// at a time, and heaps for the largest there could be stood mostly empty
 static KINDS_PLACED: [Kind; 6] = [
     Kind { heap: D3D12_HEAP_TYPE_DEFAULT, flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, slab: 1 << 20, slot: 4 << 10, largest: 64 << 10 },
     Kind { heap: D3D12_HEAP_TYPE_DEFAULT, flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, slab: 1 << 20, slot: 64 << 10, largest: 1 << 20 },
     Kind { heap: D3D12_HEAP_TYPE_DEFAULT, flags: D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, slab: 2 << 20, slot: 64 << 10, largest: 1 << 20 },
-    Kind { heap: D3D12_HEAP_TYPE_DEFAULT, flags: D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, slab: 16 << 20, slot: 64 << 10, largest: 4 << 20 },
-    Kind { heap: D3D12_HEAP_TYPE_DEFAULT, flags: D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, slab: 32 << 20, slot: 1 << 20, largest: 32 << 20 },
+    Kind { heap: D3D12_HEAP_TYPE_DEFAULT, flags: D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, slab: 8 << 20, slot: 64 << 10, largest: 4 << 20 },
+    Kind { heap: D3D12_HEAP_TYPE_DEFAULT, flags: D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, slab: 8 << 20, slot: 1 << 20, largest: 32 << 20 },
     Kind { heap: D3D12_HEAP_TYPE_UPLOAD, flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, slab: 4 << 20, slot: 64 << 10, largest: 1 << 20 },
 ];
 
@@ -360,6 +362,21 @@ pub fn leave_in_test(device: &ID3D12Device, queue: &ID3D12CommandQueue, desc: &D
     }
 }
 
+/// MB of the heap a texture as `desc` says is placed in, the only one there
+#[cfg(test)]
+pub fn heap_in_test(device: &ID3D12Device, queue: &ID3D12CommandQueue, desc: &D3D12_RESOURCE_DESC) -> u64 {
+    unsafe {
+        let skias = allocator(device, queue);
+        let this = &**(&skias as *const MemoryAllocator as *const *mut Allocator);
+        let mut allocation = std::ptr::null_mut();
+        let resource = placed(this, D3D12_HEAP_TYPE_DEFAULT, desc, D3D12_RESOURCE_STATE_RENDER_TARGET, &mut allocation, None).unwrap();
+        let size = (*allocation).pool.lock().unwrap().slabs[(*allocation).slab].as_ref().unwrap().heap.GetDesc().SizeInBytes;
+        drop(resource);
+        unref(allocation);
+        size >> 20
+    }
+}
+
 /// Clears `resource`, a render target, as many times as `bursts` says, the
 /// GPU done with each burst before the next, and sends back how many command
 /// allocators were in use at most, and are at the end
@@ -480,7 +497,7 @@ impl Pool {
         }
         // Skia keeps a little to upload through for good, placed first, so its
         // first heap is only big enough for the largest there is
-        let size = if self.kind.heap == D3D12_HEAP_TYPE_UPLOAD && self.slabs.iter().all(Option::is_none) { self.kind.largest } else { self.kind.slab };
+        let size = if self.kind.heap == D3D12_HEAP_TYPE_UPLOAD && self.slabs.iter().all(Option::is_none) { self.kind.largest } else { (count as u64 * self.kind.slot).next_multiple_of(self.kind.slab) };
         let not_zeroed = if self.not_zeroed && self.kind.heap == D3D12_HEAP_TYPE_DEFAULT { NOT_ZEROED.0 } else { 0 };
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: size,
