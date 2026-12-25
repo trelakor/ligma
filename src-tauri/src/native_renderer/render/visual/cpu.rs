@@ -255,6 +255,9 @@ pub(super) fn stood_in(what: &str, stood: &[(Instant, Vec<u64>)], within: impl F
     functions(&stacks, |ns| ns as f64 / 1e6);
 }
 
+/// Cycles a thread takes between looks at what it does, at least
+const LOOKED_AT: u64 = 100_000;
+
 /// Where each of the threads in `only` is while it runs, each with the
 /// cycles it took since it was last looked at, till `stop`. Looked at with no
 /// pause, as after one most would have finished what took them, and wait
@@ -279,7 +282,9 @@ fn sample(only: &str, stop: &AtomicBool) -> Stacks {
         for (_, thread, name, before) in &mut threads {
             let now = cycles_of(*thread);
             let took = now - *before;
-            if took == 0 {
+            // Looking at one takes it some too, which would be most of what
+            // one that waits is seen to do
+            if took < LOOKED_AT {
                 continue;
             }
             *before = now;
