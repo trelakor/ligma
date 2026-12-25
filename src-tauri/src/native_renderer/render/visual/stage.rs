@@ -675,7 +675,10 @@ extern "system" {
 
 /// Says where, as the process otherwise only ends. Not by `eprintln!`, which goes in what the test printed, lost with the process
 unsafe extern "system" fn crashed(exception: *const std::ffi::c_void) -> i32 {
-    let said = format!("crashed with {:#x} in {}\n{}\n", unsafe { **exception.cast::<*const u32>() }, std::thread::current().name().unwrap_or("a thread of something else's"), std::backtrace::Backtrace::force_capture());
+    // Asked for as the process ends, the thread's name panics
+    let thread = std::panic::catch_unwind(|| std::thread::current().name().map(str::to_string)).ok().flatten();
+    let code = unsafe { **exception.cast::<*const u32>() };
+    let said = format!("crashed with {code:#x} in {}\n{}\n", thread.as_deref().unwrap_or("a thread of something else's"), std::backtrace::Backtrace::force_capture());
     let _ = std::io::Write::write_all(&mut std::io::stderr(), said.as_bytes());
     0
 }
