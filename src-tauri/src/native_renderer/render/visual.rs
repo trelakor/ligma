@@ -8,6 +8,7 @@
 
 mod editing;
 mod edits;
+mod calls;
 mod checks;
 mod close;
 mod cpu;

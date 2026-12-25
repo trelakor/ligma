@@ -114,15 +114,21 @@ fn a_ms() -> f64 {
 
 /// What runs a thread with no name: the library it began in
 fn library_of(thread: *mut c_void) -> Option<String> {
-    use windows::Win32::System::LibraryLoader::*;
     const BEGAN_AT: u32 = 9;
-    let (mut at, mut module, mut path) = (0u64, Default::default(), [0u16; 260]);
+    let mut at = 0u64;
     if unsafe { NtQueryInformationThread(thread, BEGAN_AT, (&raw mut at).cast(), 8, std::ptr::null_mut()) } < 0 {
         return None;
     }
+    Some(format!("a thread of {}", module_of(at)?))
+}
+
+/// The library or program with the code `at`
+pub(super) fn module_of(at: u64) -> Option<String> {
+    use windows::Win32::System::LibraryLoader::*;
+    let (mut module, mut path) = (Default::default(), [0u16; 260]);
     unsafe { GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, windows::core::PCWSTR(at as *const u16), &mut module) }.ok()?;
     let length = unsafe { GetModuleFileNameW(Some(module), &mut path) } as usize;
-    String::from_utf16_lossy(&path[..length]).rsplit('\\').next().map(|name| format!("a thread of {name}"))
+    String::from_utf16_lossy(&path[..length]).rsplit('\\').next().map(str::to_string)
 }
 
 /// This process's threads, opened, by id, with their names
@@ -308,7 +314,7 @@ fn sample(only: &str, stop: &AtomicBool) -> Stacks {
     stacks
 }
 
-fn name_of(names: &mut HashMap<u64, String>, address: u64) -> String {
+pub(super) fn name_of(names: &mut HashMap<u64, String>, address: u64) -> String {
     static READY: std::sync::Once = std::sync::Once::new();
     READY.call_once(|| unsafe {
         // Undecorated, as they're needed
@@ -331,7 +337,7 @@ fn name_of(names: &mut HashMap<u64, String>, address: u64) -> String {
 }
 
 /// `name` without what it's generic over
-fn short(name: &str) -> String {
+pub(super) fn short(name: &str) -> String {
     let mut deep = 0;
     let kept: String = name
         .chars()
