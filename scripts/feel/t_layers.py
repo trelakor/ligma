@@ -1,8 +1,10 @@
 # python t_layers.py: what each frame of a pan costs Figma's page in Chrome,
 # at a few zooms round the view, which is put back after. Nothing's drawn or
 # changed in the file. The numbers go up to twice as high while other programs
-# keep the processor busy, so compare runs made one after the other
-import collections, ctypes, json, math, time
+# keep the processor busy, so compare runs made one after the other. Fails
+# where telling the page's layers apart takes long, as when each row of an
+# expanded group had several, 6 ms and more (see rows.js)
+import collections, ctypes, json, math, sys, time
 import cdp
 
 # Moves sent every 4 ms, which Windows would otherwise let go of in bursts
@@ -11,6 +13,7 @@ ctypes.windll.winmm.timeBeginPeriod(1)
 
 SECONDS = 0.8
 STAGES = ("Layerize", "UpdateLayoutTree", "HitTest", "PrePaint", "Paint")
+MOST = 3
 
 p = cdp.Page("figma.com/design")
 
@@ -52,10 +55,16 @@ def pan(x, y):
 was = json.loads(value("JSON.stringify([figma.viewport.center, figma.viewport.zoom])"))
 x, y = json.loads(value("JSON.stringify([innerWidth / 2, innerHeight / 2])"))
 try:
+    layerize = []
     for zoom in sorted({0.02, 0.05, 0.2, 1, was[1]}):
         value(f"figma.viewport.zoom = {zoom}; figma.viewport.center = {json.dumps(was[0])}; 0")
         time.sleep(1.2)
         rate, stages = pan(x, y)
+        layerize.append(stages["Layerize"])
         print(f"zoom {zoom:<7.4g} {rate:4.0f} frames/s, ms a frame: " + ", ".join(f"{stage} {ms:.2f}" for stage, ms in stages.items()), flush=True)
 finally:
     value(f"figma.viewport.center = {json.dumps(was[0])}; figma.viewport.zoom = {was[1]}; 0")
+
+# The least, as whatever else runs only makes it longer
+if min(layerize) > MOST:
+    sys.exit(f"FAILED: {min(layerize):.1f} ms a frame at best to tell the page's layers apart")

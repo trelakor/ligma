@@ -1,4 +1,4 @@
-// What Ligma's canvas renderer runs in Figma's page, page_hook.js and page.js,
+// What Ligma's canvas renderer runs in Figma's page, page_hook.js, rows.js and page.js,
 // against stand-ins for the page, in node alone:
 //
 //   npm run test:page
@@ -20,6 +20,8 @@ if (!globalThis.gc) {
 const from = path.join(import.meta.dirname, "../src-tauri/src/native_renderer");
 const read = (file) => fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n");
 const hookCode = read(process.argv[2] ?? path.join(from, "page_hook.js"));
+// Part of page_hook.js before
+const rowsCode = hookCode.includes("ligma-native-rows") ? "" : read(path.join(from, "rows.js"));
 const pageCode = read(process.argv[3] ?? path.join(from, "page.js"));
 
 const page = globalThis;
@@ -169,7 +171,7 @@ Object.assign(page, {
 Object.defineProperty(page, "sessionStorage", { value: { getItem: () => null } });
 Object.defineProperty(page, "navigator", { value: {} });
 
-(0, eval)(`(() => {\nconst findSchema = null;\n${hookCode}\n})();`);
+(0, eval)(`(() => {\nconst findSchema = null;\n${hookCode}\n})();\n${rowsCode}`);
 (0, eval)(pageCode);
 const hook = page.__ligmaHook;
 

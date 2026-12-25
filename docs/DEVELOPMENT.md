@@ -46,7 +46,7 @@ The stand-ins only call Ligma as Figma did when they were written, so check in a
 
 ## Testing what runs in Figma's page
 
-`npm run test:page` runs `page_hook.js` and `page.js` in node alone, against stand-ins for the page. It checks that frames reach Ligma as Figma made them, and that nothing there holds Figma's page up or keeps memory longer than it's needed. Run it after any change to either, it takes a few seconds
+`npm run test:page` runs `page_hook.js`, `rows.js` and `page.js` in node alone, against stand-ins for the page. It checks that frames reach Ligma as Figma made them, and that nothing there holds Figma's page up or keeps memory longer than it's needed. Run it after any change to either, it takes a few seconds
 
 `npm run test:scripts` runs all the other scripts Ligma adds to Figma's page in a hidden Edge or Chrome that reaches no network, against a stand-in for the page. It checks that what they add still comes and goes with Figma's own, and that they search, measure, look up and write next to nothing while the page is edited, left alone, panned or hidden, then lists the time each took. Run it after any change to one of them, it takes under a minute. `npm run test:scripts -- main` runs those of a git ref instead, to compare with, and `ALL=1` turns on the settings that are off at first
 
@@ -149,6 +149,7 @@ python scripts/feel/t_overlays.py native # everything Figma draws over the canva
 python scripts/feel/t_worker.py native  # Figma keeps its canvas worker, and never shows "An error occurred"
 python scripts/feel/t_layers.py         # what Figma's page costs Chrome each frame of a pan, on the page as it is
 python scripts/feel/t_restyle.py        # whether the browser restyles the whole page for one element added
+python scripts/feel/t_names.py          # which of Figma's class names that Ligma looks for its page has no style for any more
 scripts/feel/restart.ps1 -NoBuild -Figma
 python scripts/feel/ready.py
 python scripts/feel/t_suite.py figma    # the same with Figma's renderer, to compare

@@ -1,4 +1,4 @@
-// The scripts Ligma adds to Figma's page, but for the renderer's, against a
+// The scripts Ligma adds to Figma's page, but for most of the renderer's, against a
 // stand-in for the page in a hidden browser of the computer's that reaches no
 // network:
 //
@@ -88,6 +88,9 @@ const scripts = [
   }
   return `${source};\n//# sourceURL=ligma/${name && name !== "PANEL_JS" && name !== "PAGE_JS" ? `${module}.${name}` : module}.js`;
 });
+if (!ref || execFileSync("git", ["ls-tree", ref, "src-tauri/src/native_renderer/rows.js"], { cwd: root, encoding: "utf8" })) {
+  scripts.push(`${read("src-tauri/src/native_renderer/rows.js")};\n//# sourceURL=ligma/rows.js`);
+}
 
 const browser = [
   process.env.BROWSER,
@@ -404,6 +407,45 @@ const CHECKS = async () => {
     window.__ligmaMcpLog.status({ on: true, connected: true, version: "1" });
     spot.replaceChildren(document.createElement("i"));
     await until(ours, "it isn't back once it's on");
+  });
+  await check("the layers panel's rows are where Figma sticks them, but don't stick", async () => {
+    // Figma's older layers panel, rows nested deeper and deeper, 200 wide,
+    // wider with the deepest. Each row's icon and actions stick to its right
+    // edge
+    const stick = (right, width) => `position:sticky;right:${right}px;flex:none;width:${width}px;height:20px`;
+    const nested = (depth) => `<div class="object_row--row--a" style="position:relative;height:20px;display:flex"><span style="flex:none;width:${depth * 12}px"></span>
+      <span class="object_row--layerIcon--a" style="${stick(16, 16)}"></span><span style="flex:1"></span><div class="object_row--rowActionsSticky--a" style="${stick(0, 0)}"><i style="position:absolute;right:0">x</i></div></div>`;
+    const put = (depths, width) => {
+      spot.innerHTML = `<div style="position:fixed;left:0;top:0;width:200px;height:100px;overflow:scroll;scrollbar-width:none"><div class="objects_panel--rowContainer--a" style="width:${width}px">${depths.map(nested).join("")}</div></div>`;
+      return spot.firstChild;
+    };
+    try {
+      const parts = (scroller) => [...scroller.querySelectorAll('[class*="layerIcon"], i')];
+      const at = (scroller) => parts(scroller).map((part) => Math.round(part.getBoundingClientRect().x));
+      const sticky = (scroller) => [...scroller.querySelectorAll("*")].filter((part) => getComputedStyle(part).position === "sticky").length;
+      const both = async (depths, width, left, most, what) => {
+        const scroller = put(depths, width);
+        scroller.scrollLeft = left;
+        const { ligmaRows } = scroller.dataset;
+        const expected = at(scroller);
+        is([ligmaRows, sticky(scroller)], [undefined, depths.length * 2], `${what}, at first`);
+        await until(() => scroller.dataset.ligmaRows, `${what}: not found`);
+        await frame();
+        is(at(scroller), expected, `where they are, ${what}`);
+        is(sticky(scroller), most, `how many stick, ${what}`);
+        return scroller;
+      };
+      await both([1, 2, 3], 200, 0, 0, "none past the edge");
+      const scroller = await both([1, 2, 20], 300, 0, 3, "one past the edge");
+      scroller.scrollLeft = 100;
+      await frame();
+      await frame();
+      const ours = at(scroller);
+      delete scroller.dataset.ligmaRows;
+      is(ours, at(scroller), "where they are once it's scrolled aside");
+    } finally {
+      spot.replaceChildren();
+    }
   });
   await check("what Figma has taken out of the page is let go of", async () => {
     const gone = {};
