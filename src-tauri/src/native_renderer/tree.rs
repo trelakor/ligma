@@ -336,8 +336,6 @@ pub(super) struct Info {
     pub(super) on_page: bool,
     /// Has a custom effect, drawn as Figma's canvas draws it at its zoom
     custom: bool,
-    /// Has something only drawn close to Figma's look
-    approximate: Option<&'static str>,
     /// Has an image or video fill, or may
     pub images: bool,
     /// Has a plane drawn with a perspective
@@ -1233,7 +1231,7 @@ impl Tree {
         if let Some(info) = self.info.read().unwrap().get(&id).filter(|info| info.cut.is_none_or(|at| depth >= at)) {
             return *info;
         }
-        let none = Info { bounds: None, reach: None, count: 1, points: 0, blends: false, on_page: false, custom: false, approximate: None, images: false, perspective: false, seeps: false, alone: false, cut: None };
+        let none = Info { bounds: None, reach: None, count: 1, points: 0, blends: false, on_page: false, custom: false, images: false, perspective: false, seeps: false, alone: false, cut: None };
         let Some(node) = self.forest.get(id).cloned() else {
             return none;
         };
@@ -1265,7 +1263,6 @@ impl Tree {
         info.perspective = below.iter().any(|info| info.perspective);
         let image = |paint: &std::sync::Arc<rt::Paint>| matches!(paint.kind, Some(PaintType::Image | PaintType::Video | PaintType::CustomEffect));
         info.images = below.iter().any(|info| info.images) || node.geometry.iter().chain(&node.fill_geometries).chain(&node.stroke_geometries).any(|g| g.paints.iter().any(image));
-        info.approximate = below.iter().find_map(|info| info.approximate);
         let children_bounds = || below.iter().map(|info| info.bounds).fold(None, union);
         let children_reach = || below.iter().map(|info| info.reach).fold(None, union);
         let transform = node.transform.map(|t| rt::to_matrix(&t)).unwrap_or_default();
@@ -1370,13 +1367,9 @@ impl Tree {
                 };
                 info.blends = color.is_some_and(|color| color.blends);
                 info.on_page |= matches!(node.mask_op, Some(MaskOpType::Glass | MaskOpType::BackgroundBlur));
-                if matches!(node.mask_op, Some(MaskOpType::Unknown(_))) {
-                    info.approximate = Some("mask");
-                }
             }
             Op::CustomEffect | Op::CustomEffectFill => {
                 info.custom = true;
-                info.approximate = Some("custom effect");
                 info.bounds = children_bounds();
                 if let (Some(target), Some(to)) = (ext.custom_effect_render_target_local_bounds, ext.node_to_canvas_space_transform.filter(|t| t.iter().all(|v| v.is_finite()))) {
                     info.bounds = union(info.bounds, Some(rt::to_matrix(&to).map_rect(target.to_skia()).0));
@@ -3598,6 +3591,12 @@ mod tests {
         ]);
         let all: std::collections::HashSet<_> = hashes.iter().map(|(all, _)| all).collect();
         assert_eq!(all.len(), hashes.len(), "some hash the same");
+    }
+
+    /// A page of 100,000 layers has room for 65,536 or more of them
+    #[test]
+    fn whats_worked_out_for_a_node_is_small() {
+        assert!(size_of::<(u32, Info)>() <= 64, "{} bytes", size_of::<(u32, Info)>());
     }
 
     #[test]
