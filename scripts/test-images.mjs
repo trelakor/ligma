@@ -585,9 +585,17 @@ const CHECKS = async () => {
         const [own, over, behind, inside] = [await imaged(), await imaged(), await imaged(), await imaged()];
         const rest = [await imaged(1000, 700), await imaged(1000, 700), await imaged(1000, 700)];
         for (let i = 0; i < 3; i++) await later();
+        // Two that came with the export, one of them drawn, and whole as it came
+        const [fresh, came] = [await imaged(1000, 700), await imaged()];
         const holder = put([behind], [0, 0, 4000, 3000], { type: "FRAME" });
         const drawn = [own, over, behind, inside];
-        const exported = put([own], [100, 100, 400, 300], { type: "RECTANGLE", parent: holder, draw: async () => Promise.all(drawn.map(drawnAs)) });
+        const exported = put([own], [100, 100, 400, 300], { type: "RECTANGLE", parent: holder, draw: async () => {
+          const pictures = await Promise.all([...drawn, fresh].map(drawnAs));
+          await small(came);
+          return pictures;
+        } });
+        put([fresh], [450, 100, 100, 100], { type: "RECTANGLE" });
+        put([came], [6000, 0, 400, 300], { type: "RECTANGLE" });
         // One over it, in a frame much larger, along with one that's not
         const large = put([], [300, 0, 3600, 2900], { type: "FRAME" });
         put([over], [300, 200, 400, 300], { type: "RECTANGLE", parent: large });
@@ -599,11 +607,26 @@ const CHECKS = async () => {
         put([inside], [200, 100, 200, 200], { type: "RECTANGLE", parent: spilling });
         const { restored } = hook.images;
         const pictures = await start(exported.layer, page);
-        for (const [i, image] of drawn.entries()) await sharp(image, pictures[i]);
+        for (const [i, image] of [...drawn, fresh].entries()) await sharp(image, pictures[i]);
         is(hook.images.restored - restored, drawn.length, "brought back whole");
         for (const image of rest) await small(image);
       }),
     );
+  await check("images of a page that come while it's loaded for an export are kept at 128 px at once, but for those drawn, which aren't decoded again", () =>
+    paged(async (put, page) => {
+      const own = await imaged(1000, 700);
+      const exported = put([own], [0, 0, 400, 300], { type: "RECTANGLE", draw: () => drawnAs(own) });
+      Layer.all.get(page.id).load = async () => {
+        await wait(100);
+        const came = await imaged();
+        await wait(50);
+        await small(came);
+      };
+      const { restored } = hook.images;
+      await sharp(own, await exported.layer.loadImagesAndExport({ exportSettings: [{ contentsOnly: false }] }));
+      is(hook.images.restored - restored, 0, "brought back whole");
+    }),
+  );
   await check("a slice's export has the images of the layers under it whole", () =>
     paged(async (put) => {
       const [under, away] = [await imaged(), await imaged(1000, 700)];

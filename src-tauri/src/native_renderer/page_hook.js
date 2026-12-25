@@ -2443,7 +2443,7 @@ onmessage = async (event) => {
               // Named so as not to hide the module's own names, which the
               // two found above are
               `__ligmaImagesUnder(__ligmaRoot,__ligmaKinds,__ligmaDoc){const __ligmaAt=__ligmaDoc??${documents}?.getMutableActiveDocument();return __ligmaAt&&${bindings}?.findImagesUnder(__ligmaAt,__ligmaRoot,__ligmaKinds)||[]}` +
-              `loadAllImagesUnder(...a){const p=this.__ligmaLoadAllImagesUnder(...a),h=window.__ligmaHook;return h?.imagesNeeded?p.then(r=>h.imagesNeeded((roots=a[0])=>this.__ligmaImagesUnder(roots,a[1],a[4]),a[2],a[0],o=>this.__ligmaLoadAllImagesUnder(o,a[1],a[2],null,a[4])).then(()=>r)):p}` +
+              `loadAllImagesUnder(...a){const h=window.__ligmaHook,u=(roots=a[0])=>this.__ligmaImagesUnder(roots,a[1],a[4]),e=h?.imagesComing?.(u,a[2],a[0]),p=this.__ligmaLoadAllImagesUnder(...a);e&&p.then(e,e);return h?.imagesNeeded?p.then(r=>h.imagesNeeded(u,a[2],a[0],o=>this.__ligmaLoadAllImagesUnder(o,a[1],a[2],null,a[4])).then(()=>r)):p}` +
               `__ligmaLoadAllImagesUnder(${params}){`,
           );
         },
@@ -2716,6 +2716,15 @@ onmessage = async (event) => {
     };
     // Those whose hash isn't known yet
     const naming = new Set();
+    // Whole pages Figma's loading the images of (`imagesComing`)
+    const coming = new Set();
+    const smallUnless = (needed, hash, refs) => {
+      if (needed.has(hash)) return;
+      for (const ref of refs) {
+        const image = ref.deref();
+        if (image?.pending) keepSmaller(image, SAFETY);
+      }
+    };
     // An image Figma decoded, found by its hash before an export
     const remember = (image, decode) => {
       if (!decode || image.decode) return;
@@ -2726,6 +2735,7 @@ onmessage = async (event) => {
           const list = (byHash.get(hash) ?? []).filter((r) => r.deref());
           list.push(ref);
           byHash.set(hash, list);
+          for (const needed of coming) smallUnless(needed, hash, [ref]);
         },
         () => {},
       );
@@ -2896,6 +2906,36 @@ onmessage = async (event) => {
       }
       return found;
     };
+    // Figma loads the whole page for layers drawn with what's around them
+    const isPage = async (roots) => (await window.figma?.getNodeByIdAsync?.(roots?.[0]))?.type === "PAGE";
+    // The layers it's then for, or null if that can't be told
+    const exportedOf = (reason, under) => (under.length ? under.flatMap((one) => (one.outside ? one.layers : [])) : reason === "export-selected-exportables-direct" ? window.figma.currentPage.selection.map((layer) => layer.id) : null);
+    const imagesOf = (hashesUnder, layers, others) => new Set([...(hashesUnder([...layers, ...others.layers]) ?? []), ...others.images]);
+    const exportsOf = (reason) => (/loadImagesAndExport/.test(reason) ? [...exporting] : []);
+    const SMALL = /thumb|preview/i;
+    // As Figma starts loading images. Of a whole page's, those the export
+    // won't draw are kept smallest as they come, not `KEEP_FULL` ms later:
+    // they may be hundreds, and Figma then draws for up to a minute with no
+    // timer run meanwhile. Returns what to call once they're loaded
+    hook.imagesComing = (hashesUnder, reason, roots) => {
+      reason = String(reason);
+      if (UNDRAWN.test(reason) || SMALL.test(reason)) return;
+      let needed = null;
+      let over = false;
+      (async () => {
+        if (!(await isPage(roots))) return;
+        const layers = exportedOf(reason, exportsOf(reason));
+        if (!layers?.length) return;
+        needed = imagesOf(hashesUnder, layers, await besides(layers, true));
+        if (over) return;
+        coming.add(needed);
+        for (const [hash, refs] of byHash) smallUnless(needed, hash, refs);
+      })().catch(() => {});
+      return () => {
+        over = true;
+        coming.delete(needed);
+      };
+    };
     // What Figma asks for images for without drawing any: a copy of the file,
     // saved with every image in it as it came, and a branch being merged
     const UNDRAWN = /^save-|^merge\./;
@@ -2903,21 +2943,21 @@ onmessage = async (event) => {
       reason = String(reason);
       if (UNDRAWN.test(reason)) return;
       // Thumbnails and previews are drawn with Figma's smaller decodes
-      const small = /thumb|preview/i.test(reason);
-      const under = /loadImagesAndExport/.test(reason) ? [...exporting] : [];
+      const small = SMALL.test(reason);
+      const under = exportsOf(reason);
       const by = under.length ? under : [{ images: new Set(), over: false, reason }];
       if (!small && !under.length) asked.push(...by);
       let hashes = null;
       if (!small) {
         try {
-          // The whole page, for layers drawn with what's around them
-          const page = (await window.figma?.getNodeByIdAsync?.(roots?.[0]))?.type === "PAGE";
-          const layers = !page ? null : under.length ? under.flatMap((one) => (one.outside ? one.layers : [])) : reason === "export-selected-exportables-direct" ? window.figma.currentPage.selection.map((layer) => layer.id) : null;
-          if (!page || layers?.length) {
-            const others = await besides(layers ?? roots, page);
+          const page = await isPage(roots);
+          const layers = page ? exportedOf(reason, under) : roots;
+          if (layers?.length) {
+            const others = await besides(layers, page);
             if (!page && others.layers.length) await Promise.resolve(load?.(others.layers)).catch(() => {});
             await Promise.all(naming);
-            hashes = new Set([...(hashesUnder([...(layers ?? roots), ...others.layers]) ?? []), ...others.images]);
+            hashes = imagesOf(hashesUnder, layers, others);
+            if (page) for (const [hash, refs] of byHash) smallUnless(hashes, hash, refs);
           }
         } catch {}
         await Promise.all(naming);
