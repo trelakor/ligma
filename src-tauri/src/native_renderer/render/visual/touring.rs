@@ -75,7 +75,7 @@ const EACH: Duration = Duration::from_millis(100);
 
 /// Bytes this process has on the GPU, and of the computer's that it uses,
 /// of the GPU it has the most on, as one's listed again
-fn both() -> [u64; 2] {
+pub(super) fn both() -> [u64; 2] {
     use windows::core::Interface;
     use windows::Win32::Graphics::Dxgi::*;
     let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory1() }.unwrap();

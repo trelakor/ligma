@@ -581,9 +581,30 @@ impl Stage {
     pub fn send(&mut self, body: &[u8], change: impl FnOnce(&mut Value)) {
         let mut header = header(body);
         change(&mut header);
+        let frame = Frame::parse(headed(body, &header)).unwrap();
+        self.hand_over(frame, header);
+    }
+
+    /// A recorded frame made ready beforehand, seen from `look`: a big one
+    /// takes a while to copy, which nothing waits for in the app
+    pub fn send_ready(&mut self, (mut frame, mut header): (Frame, Value), look: Look) {
+        look.put(&mut header);
+        let to = &mut frame.header;
+        (to.ox, to.oy, to.scale, to.dpr) = (-look.x * look.scale, -look.y * look.scale, look.scale, look.dpr);
+        (to.cw, to.ch) = (look.size.0 as f64 / look.dpr, look.size.1 as f64 / look.dpr);
+        self.hand_over(frame, header);
+    }
+
+    /// A recorded frame, for `send_ready`
+    pub fn ready(body: &[u8]) -> (Frame, Value) {
+        let header = header(body);
+        (Frame::parse(body.to_vec()).unwrap(), header)
+    }
+
+    fn hand_over(&mut self, mut frame: Frame, mut header: Value) {
         self.seq += 1;
+        frame.header.seq = self.seq;
         header["seq"] = self.seq.into();
-        let mut frame = Frame::parse(headed(body, &header)).unwrap();
         frame.tab = self.tab.clone();
         self.last = header;
         // The canvas's size first, as the app sends it

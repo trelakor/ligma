@@ -76,7 +76,7 @@ fn rested(start: Look, at: f64, rests: f64) -> Option<Look> {
 }
 
 /// Half, most of 20, of 100, and the longest
-fn spread(mut all: Vec<f64>) -> String {
+pub(super) fn spread(mut all: Vec<f64>) -> String {
     all.sort_by(f64::total_cmp);
     let at = |part: f64| all.get(((all.len().max(1) - 1) as f64 * part).ceil() as usize).copied().unwrap_or(0.0);
     format!("p50 {:5.2}  p95 {:6.2}  p99 {:6.2}  worst {:6.2} ms of {}", at(0.5), at(0.95), at(0.99), at(1.0), all.len())
@@ -101,7 +101,7 @@ fn moves(sent: &[(u64, Instant)], at: Instant) -> bool {
 }
 
 /// Memory this process has of its own
-fn private_bytes() -> u64 {
+pub(super) fn private_bytes() -> u64 {
     use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
     let mut memory = PROCESS_MEMORY_COUNTERS_EX::default();
     let size = std::mem::size_of_val(&memory) as u32;

@@ -16,6 +16,7 @@ mod driver;
 mod figma;
 mod gpu_times;
 mod heap;
+mod loading;
 mod lost;
 mod memory;
 mod moving;

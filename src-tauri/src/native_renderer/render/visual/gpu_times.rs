@@ -4,21 +4,24 @@
 //! `LIGMA_VISUAL_OWN` as in `speed::waits`: run it from the tests' exe with
 //! `--ignored --nocapture`
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
 use super::super::super::vello::REPEATS;
 use super::stage::Till;
 use super::{open, Look, LINES};
 
-/// Submissions of a queue timed between reads
-const MOST: usize = 2048;
+/// Submissions of a queue timed between reads. Each takes lists of its own,
+/// made while the first of the queue waits, so as few as will do
+static MOST: AtomicUsize = AtomicUsize::new(2048);
 
 /// A queue's lists that stamp the time before and after each submission
 struct Stamps {
@@ -26,9 +29,13 @@ struct Stamps {
     _heap: ID3D12QueryHeap,
     read: ID3D12Resource,
     lists: Vec<Option<ID3D12CommandList>>,
+    most: usize,
     period: f64,
-    /// What each submission since read was for
-    for_what: Vec<String>,
+    /// What each submission not read yet was for, the first at `first`
+    for_what: VecDeque<String>,
+    first: usize,
+    /// When the queue's clock was at none, by the processor's
+    zero: Instant,
 }
 
 unsafe impl Send for Stamps {}
@@ -38,6 +45,7 @@ static STAMPS: Mutex<Option<HashMap<usize, Option<Stamps>>>> = Mutex::new(None);
 
 impl Stamps {
     fn new(queue: &ID3D12CommandQueue) -> Option<Self> {
+        let most = MOST.load(Ordering::SeqCst);
         unsafe {
             if queue.GetDesc().Type != D3D12_COMMAND_LIST_TYPE_DIRECT {
                 return None;
@@ -46,11 +54,11 @@ impl Stamps {
             queue.GetDevice(&mut device).ok()?;
             let device = device?;
             let mut heap: Option<ID3D12QueryHeap> = None;
-            device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: MOST as u32 * 2, NodeMask: 0 }, &mut heap).ok()?;
+            device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: most as u32 * 2, NodeMask: 0 }, &mut heap).ok()?;
             let heap = heap?;
             let desc = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-                Width: MOST as u64 * 16,
+                Width: most as u64 * 16,
                 Height: 1,
                 DepthOrArraySize: 1,
                 MipLevels: 1,
@@ -63,7 +71,7 @@ impl Stamps {
             device.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut read).ok()?;
             let read = read?;
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
-            let lists = (0..MOST as u32 * 2)
+            let lists = (0..most as u32 * 2)
                 .map(|at| {
                     let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
                     list.EndQuery(&heap, D3D12_QUERY_TYPE_TIMESTAMP, at);
@@ -73,7 +81,12 @@ impl Stamps {
                 })
                 .collect();
             let period = 1e3 / queue.GetTimestampFrequency().ok()? as f64;
-            Some(Stamps { _allocator: allocator, _heap: heap, read, lists, period, for_what: Vec::new() })
+            let (mut gpu, mut then, mut now, mut second) = (0, 0, 0, 0);
+            queue.GetClockCalibration(&mut gpu, &mut then).ok()?;
+            QueryPerformanceCounter(&mut now).ok()?;
+            QueryPerformanceFrequency(&mut second).ok()?;
+            let zero = Instant::now() - Duration::from_secs_f64((now as u64 - then) as f64 / second as f64 + gpu as f64 * period / 1e3);
+            Some(Stamps { _allocator: allocator, _heap: heap, read, lists, most, period, for_what: VecDeque::new(), first: 0, zero })
         }
     }
 }
@@ -85,12 +98,12 @@ unsafe extern "system" fn execute(this: *mut c_void, count: u32, lists: *const *
     let mut stamps = STAMPS.lock().unwrap();
     let queue = ID3D12CommandQueue::from_raw_borrowed(&this).unwrap();
     let stamps = stamps.get_or_insert_with(HashMap::new);
-    let Some(stamps) = stamps.entry(this as usize).or_insert_with(|| Stamps::new(queue)).as_mut().filter(|stamps| stamps.for_what.len() < MOST) else {
+    let Some(stamps) = stamps.entry(this as usize).or_insert_with(|| Stamps::new(queue)).as_mut().filter(|stamps| stamps.for_what.len() < stamps.most) else {
         return real(this, count, lists);
     };
-    let at = stamps.for_what.len() * 2;
+    let at = (stamps.first + stamps.for_what.len()) % stamps.most * 2;
     let thread = std::thread::current();
-    stamps.for_what.push(format!("{} {}", thread.name().unwrap_or("unnamed"), super::super::super::gpu_census::current()));
+    stamps.for_what.push_back(format!("{} {}", thread.name().unwrap_or("unnamed"), super::super::super::gpu_census::current()));
     // As one with what's submitted, each on its own a list of one
     let stamp = |at: usize| {
         let list = [stamps.lists[at].as_ref().unwrap().as_raw()];
@@ -101,7 +114,9 @@ unsafe extern "system" fn execute(this: *mut c_void, count: u32, lists: *const *
     stamp(at + 1);
 }
 
-fn hook(device: &ID3D12Device) {
+/// Has the queues of `device` stamp up to `most` submissions between reads
+pub(super) fn hook(device: &ID3D12Device, most: usize) {
+    MOST.store(most, Ordering::SeqCst);
     extern "system" {
         fn VirtualProtect(address: *mut c_void, size: usize, protect: u32, old: *mut u32) -> i32;
     }
@@ -122,6 +137,15 @@ fn hook(device: &ID3D12Device) {
 /// From and to when each submission since last asked took the GPU, in ms,
 /// and what it was for, once the GPU's done with them all
 fn submissions() -> Vec<(f64, f64, String)> {
+    let ms = |at: Instant, zero: Instant| at.duration_since(zero).as_secs_f64() * 1e3;
+    let done = timed(true);
+    let Some(zero) = done.iter().map(|(from, ..)| *from).min() else { return Vec::new() };
+    done.into_iter().map(|(from, to, what)| (ms(from, zero), ms(to, zero), what)).collect()
+}
+
+/// The same by the processor's clock, of those the GPU's done with up to the
+/// first it isn't, or `all`, past those left out
+pub(super) fn timed(all: bool) -> Vec<(Instant, Instant, String)> {
     let mut out = Vec::new();
     for stamps in STAMPS.lock().unwrap().iter_mut().flat_map(|stamps| stamps.values_mut()).flatten() {
         if stamps.for_what.is_empty() {
@@ -129,13 +153,15 @@ fn submissions() -> Vec<(f64, f64, String)> {
         }
         let mut at = std::ptr::null_mut();
         unsafe { stamps.read.Map(0, None, Some(&mut at)) }.unwrap();
-        let times = unsafe { std::slice::from_raw_parts_mut(at as *mut u64, MOST * 2) };
-        for (index, what) in stamps.for_what.drain(..).enumerate() {
+        let times = unsafe { std::slice::from_raw_parts_mut(at as *mut u64, stamps.most * 2) };
+        while !stamps.for_what.is_empty() && (all || times[stamps.first * 2 + 1] != 0) {
             // Cleared, so what the GPU isn't done with is left out rather
             // than counted with an older one's
-            let [from, to] = [0, 1].map(|end| std::mem::take(&mut times[index * 2 + end]) as f64 * stamps.period);
+            let [from, to] = [0, 1].map(|end| std::mem::take(&mut times[stamps.first * 2 + end]) as f64 * stamps.period);
+            let what = stamps.for_what.pop_front().unwrap();
+            stamps.first = (stamps.first + 1) % stamps.most;
             if from > 0.0 && to >= from {
-                out.push((from, to, what));
+                out.push((stamps.zero + Duration::from_secs_f64(from / 1e3), stamps.zero + Duration::from_secs_f64(to / 1e3), what));
             }
         }
         unsafe { stamps.read.Unmap(0, None) };
@@ -284,7 +310,7 @@ fn gpu_times() {
     // Bits of `LIGMA_NATIVE_VELLO_ABLATE` to compare, such as `0,128`
     let ways: Vec<u32> = std::env::var("LIGMA_VISUAL_WAYS").unwrap_or("0".into()).split(',').filter_map(|way| way.parse().ok()).collect();
     *super::super::super::vello::WAYS.lock().unwrap() = ways.clone();
-    hook(&super::super::super::present::Device::open().expect("a GPU").device);
+    hook(&super::super::super::present::Device::open().expect("a GPU").device, 2048);
     let only = std::env::var("LIGMA_VISUAL_SPEED").unwrap_or_default();
     let mut tours: BTreeMap<String, Vec<Look>> = BTreeMap::new();
     for &(scene, x, y, scale) in super::speed::VIEWS.iter().filter(|(scene, ..)| only.is_empty() || only.split_whitespace().any(|what| scene.contains(what))) {
