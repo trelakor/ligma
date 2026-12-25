@@ -2915,13 +2915,16 @@ half4 main(float2 p) {
 }
 ";
 
-/// Marks the device pixels on the pixel grid: the first after each unit
+/// Marks the device pixels on the pixel grid: the first after each unit, told
+/// by the one before it being in another, as by how far in it is, rounding
+/// draws a line that's between two pixels on both or neither
 pub(super) const GRID_LINES: &str = "
 uniform float2 origin;
 uniform float px;
 half4 main(float2 p) {
-    float2 f = fract((p + origin) / px);
-    return (f.x < 1.0 / px || f.y < 1.0 / px) ? half4(1) : half4(0);
+    float2 unit = floor((p + origin) / px);
+    float2 before = floor(((p - 1.0) + origin) / px);
+    return (unit.x != before.x || unit.y != before.y) ? half4(1) : half4(0);
 }
 ";
 
@@ -2954,6 +2957,28 @@ half4 main(half4 src, half4 dst) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each line of the pixel grid is a pixel wide from wherever the view is,
+    /// also where it's halfway between two pixels
+    #[test]
+    fn draws_each_line_of_the_pixel_grid_once() {
+        let lines = skia_safe::RuntimeEffect::make_for_shader(GRID_LINES, None).unwrap();
+        let mut surface = skia_safe::surfaces::raster_n32_premul((2000, 1)).unwrap();
+        for px in [8.0f32, 9.3, 10.0, 11.0, 12.0, 14.0, 16.0, 25.6, 100.0] {
+            for from in [0.0f32, 0.25, 0.5, 0.75, 3.5] {
+                let mut paint = Paint::default();
+                // No line across is on this row
+                paint.set_shader(lines.make_shader(uniforms(&[from, 2.0, px]), &[], None).unwrap());
+                surface.canvas().clear(skia_safe::Color::TRANSPARENT).draw_paint(&paint);
+                let pixels = surface.peek_pixels().unwrap();
+                let on: Vec<i32> = (0..2000).filter(|&x| pixels.get_color((x, 0)).a() > 0).collect();
+                for two in on.windows(2) {
+                    assert!((two[1] - two[0]) as f32 > px - 1.01 && ((two[1] - two[0]) as f32) < px + 1.01, "at {px} from {from}, lines at {} and {}", two[0], two[1]);
+                }
+                assert!(on.len() as f32 >= 1999.0 / px - 1.0, "at {px} from {from}, only {} lines", on.len());
+            }
+        }
+    }
 
     /// Added to all before it one at a time, thousands changed at once took
     /// tens of milliseconds a frame
