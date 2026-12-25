@@ -905,6 +905,20 @@ const SPARE: usize = 12;
 /// Free tiles' textures kept to use again past the GPU budget
 const SPARE_PRESSED: usize = 4;
 
+/// Has Windows take back what the heap keeps of the memory let go of, which
+/// it otherwise holds on to for good: blocks of up to a megabyte, and pools
+/// of small ones for the next of their size. It takes a few milliseconds
+fn give_back() {
+    use windows::Win32::System::Memory::{GetProcessHeap, HeapOptimizeResources, HeapSetInformation};
+    // HEAP_OPTIMIZE_RESOURCES_INFORMATION: its version, then flags
+    let how = [1u32, 0];
+    unsafe {
+        if let Ok(heap) = GetProcessHeap() {
+            let _ = HeapSetInformation(Some(heap), HeapOptimizeResources, Some(how.as_ptr().cast()), std::mem::size_of_val(&how));
+        }
+    }
+}
+
 /// Textures kept to use again once asleep
 #[cfg(test)]
 static SPARES_IN_TEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -7672,8 +7686,12 @@ impl Painter {
         // Units encoded for the last views: the next view after a rest this
         // long would encode again most of them anyway
         let fragments = std::mem::take(&mut self.fragments);
-        super::pool::later(move || drop(fragments));
         self.release();
+        super::pool::later(move || {
+            drop(fragments);
+            super::vello::pack_simple();
+            give_back();
+        });
         self.spare.retain(|tex| Arc::strong_count(tex) > 1);
         self.asleep = true;
     }

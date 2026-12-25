@@ -911,6 +911,48 @@ fn no_spares_asleep() {
     });
 }
 
+/// Asleep, the lines paths are simplified to are in a few blocks rather than
+/// thousands between what was let go of, what's free of the heap is given
+/// back, and what's drawn next is as it was
+#[test]
+fn heap_given_back_asleep() {
+    let test = "memory::heap_given_back_asleep";
+    let look = Look { size: (1600, 1000), ..super::scenes::first("dense") };
+    let away = look.moved(300.0, 200.0);
+    open("scenes/dense", true, |open| {
+        let stage = open.start(look);
+        stage.still();
+        stage.look(away);
+        let shown = stage.still();
+        // As a file being opened lets go of, made on many threads and of
+        // every size, which Windows keeps some of
+        std::thread::scope(|scope| {
+            let made: Vec<_> = (0..8).map(|thread| scope.spawn(move || (0..4000).map(|at| vec![1u8; 200 + (at * 7919 + thread) % 9000]).collect::<Vec<_>>())).collect();
+            let made: Vec<_> = made.into_iter().map(|made| made.join().unwrap()).collect();
+            drop(made);
+        });
+        let free = || {
+            let [_, used, committed] = super::heap::heaps();
+            committed.saturating_sub(used) >> 10
+        };
+        let (kept, blocks) = super::super::super::vello::simple_blocks();
+        let before = free();
+        stage.sleep();
+        // It's done once asleep, on another thread
+        let since = std::time::Instant::now();
+        while since.elapsed() < Duration::from_secs(5) && (free() > before / 2 || super::super::super::vello::simple_blocks().1 > 16) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (after, (left, packed)) = (free(), super::super::super::vello::simple_blocks());
+        println!("{test}: {kept} paths' lines in {blocks} blocks, then {left} in {packed}, {before} KB of the heap free, then {after}");
+        assert!(left > 100 && packed <= 16, "{test}: {left} paths' lines in {packed} blocks asleep");
+        assert!(after <= before / 2, "{test}: {after} KB of the heap free asleep, of {before}");
+        stage.look(look);
+        stage.look(away);
+        check(test, &stage.still(), "after sleeping", &shown, &near("dense"));
+    });
+}
+
 /// What the last frames read is let go of once the view's still, though no
 /// frame's drawn after them: the tiles of all it had moved over stayed, tens
 /// of megabytes, till it moved again

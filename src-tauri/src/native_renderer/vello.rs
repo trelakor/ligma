@@ -1278,7 +1278,7 @@ impl Paths {
         for shard in SIMPLE.iter() {
             for (_, made, _) in shard.lock().unwrap().values() {
                 simple.0 += 1;
-                simple.1 += made.as_ref().map_or(0, |made| std::mem::size_of_val(&*made.0.points) + std::mem::size_of_val(&*made.0.ends));
+                simple.1 += made.as_ref().map_or(0, |made| std::mem::size_of_val(made.0.own()));
             }
         }
         (copies, simple)
@@ -1865,40 +1865,52 @@ type SimpleKey = (usize, [u32; 4], u32, bool);
 
 /// Its lines, and how many parts the path had, unless it's too big to be
 /// made fewer
-type Simple = Option<Arc<(Lines, usize)>>;
+type Simple = Option<(Lines, usize)>;
 
 /// Closed contours of lines alone, in a sixth or less of the memory kurbo's
 /// path of them takes, as thousands are kept. They're a few pixels big and
 /// Vello takes f32s, so nothing's lost of where they're drawn
+#[derive(Clone)]
 struct Lines {
-    points: Box<[[f32; 2]]>,
-    /// Where in `points` each contour ends
-    ends: Box<[u32]>,
+    /// Its points, as bits, then where in them each contour ends, from
+    /// `from` on, with others' around them once packed (see `pack_simple`)
+    all: Arc<[u32]>,
+    from: usize,
+    points: u32,
+    ends: u32,
     bounds: kurbo::Rect,
 }
 
 impl Lines {
     /// Those of `path`, of closed contours of lines alone
     fn of(path: &BezPath) -> Self {
-        let (mut points, mut ends) = (Vec::with_capacity(path.elements().len()), Vec::new());
+        let (mut all, mut ends) = (Vec::with_capacity(path.elements().len() * 2), Vec::new());
         for element in path.elements() {
             match *element {
-                kurbo::PathEl::MoveTo(p) | kurbo::PathEl::LineTo(p) => points.push([p.x as f32, p.y as f32]),
-                kurbo::PathEl::ClosePath => ends.push(points.len() as u32),
+                kurbo::PathEl::MoveTo(p) | kurbo::PathEl::LineTo(p) => all.extend([p.x as f32, p.y as f32].map(f32::to_bits)),
+                kurbo::PathEl::ClosePath => ends.push(all.len() as u32 / 2),
                 kurbo::PathEl::QuadTo(..) | kurbo::PathEl::CurveTo(..) => unreachable!("lines alone"),
             }
         }
-        Self { points: points.into(), ends: ends.into(), bounds: kurbo::Shape::bounding_box(path) }
+        let points = all.len() as u32 / 2;
+        all.extend(&ends);
+        Self { all: all.into(), from: 0, points, ends: ends.len() as u32, bounds: kurbo::Shape::bounding_box(path) }
     }
 
     /// How many parts the path of them has
     fn len(&self) -> usize {
-        self.points.len() + self.ends.len()
+        self.points as usize + self.ends as usize
+    }
+
+    /// Its own of `all`
+    fn own(&self) -> &[u32] {
+        &self.all[self.from..][..self.points as usize * 2 + self.ends as usize]
     }
 
     /// The path of them, moved by `by`
     fn elements(&self, by: kurbo::Vec2) -> LineElements<'_> {
-        LineElements { points: &self.points, ends: self.ends.iter(), at: 0, end: None, by }
+        let (points, ends) = self.own().split_at(self.points as usize * 2);
+        LineElements { points: bytemuck::cast_slice(points), ends: ends.iter(), at: 0, end: None, by }
     }
 
     fn path(&self, by: kurbo::Vec2) -> BezPath {
@@ -1991,7 +2003,7 @@ fn simple(path: &Arc<rt::Path>, bez: &impl kurbo::Shape, linear: Affine, toleran
             return simple.clone();
         }
     }
-    let made = simplified(bez, linear, tolerance, style, 0.0, false, SIMPLIFY_KEPT_MOST, glyph).map(|(path, had)| Arc::new((Lines::of(&path), had)));
+    let made = simplified(bez, linear, tolerance, style, 0.0, false, SIMPLIFY_KEPT_MOST, glyph).map(|(path, had)| (Lines::of(&path), had));
     let mut shard = shard.lock().unwrap();
     if shard.len() >= SIMPLE_MOST {
         shard.clear();
@@ -2011,6 +2023,45 @@ fn prune_simple() {
             shard.shrink_to_fit();
         }
     }
+}
+
+/// Puts the simplified paths there are in one block a shard. Each was made
+/// amid what was encoded with it, thousands of small blocks let go of at
+/// rest, and one left between them is enough for Windows to keep the memory
+/// all around it
+pub(super) fn pack_simple() {
+    for shard in SIMPLE.iter() {
+        let mut shard = shard.lock().unwrap();
+        shard.retain(|_, (path, ..)| path.strong_count() > 0);
+        let lines = || shard.values().filter_map(|(_, simple, _)| simple.as_ref()).map(|(lines, _)| lines);
+        let length = lines().map(|lines| lines.own().len()).sum();
+        // Packed already, with nothing let go of since
+        if lines().next().is_none_or(|first| first.all.len() == length && lines().all(|lines| Arc::ptr_eq(&lines.all, &first.all))) {
+            continue;
+        }
+        let mut all = Vec::with_capacity(length);
+        lines().for_each(|lines| all.extend(lines.own()));
+        let all: Arc<[u32]> = all.into();
+        let mut from = 0;
+        for (lines, _) in shard.values_mut().filter_map(|(_, simple, _)| simple.as_mut()) {
+            let long = lines.own().len();
+            (lines.all, lines.from) = (all.clone(), from);
+            from += long;
+        }
+    }
+}
+
+/// How many simplified paths there are, and in how many blocks
+#[cfg(test)]
+pub fn simple_blocks() -> (usize, usize) {
+    let (mut kept, mut blocks) = (0, std::collections::HashSet::new());
+    for shard in SIMPLE.iter() {
+        for (lines, _) in shard.lock().unwrap().values().filter_map(|(_, simple, _)| simple.as_ref()) {
+            kept += 1;
+            blocks.insert(lines.all.as_ptr());
+        }
+    }
+    (kept, blocks.len())
 }
 
 /// Lines past which a small shape's drawn as the cells it covers
