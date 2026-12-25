@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use super::super::super::rt::IdMap;
 use super::super::{PASSES, UPLOADED_HERE};
-use super::stage::{Till, FETCHES};
+use super::stage::{Till, FETCHES, PACE};
 use super::{open, Look};
 
 type Handle = *mut c_void;
@@ -29,9 +29,11 @@ extern "system" {
     fn HeapSummary(heap: Handle, flags: u32, summary: *mut Summary) -> i32;
     fn RtlCaptureStackBackTrace(skip: u32, count: u32, frames: *mut usize, hash: *mut u32) -> u16;
     fn GetCurrentProcess() -> Handle;
+    fn ReadProcessMemory(process: Handle, at: *const c_void, to: *mut u8, bytes: usize, read: *mut usize) -> i32;
     fn VirtualProtect(at: *mut c_void, size: usize, protect: u32, before: *mut u32) -> i32;
     fn K32EnumProcessModules(process: Handle, modules: *mut *mut u8, bytes: u32, needed: *mut u32) -> i32;
     fn K32GetModuleBaseNameW(process: Handle, module: *mut u8, name: *mut u16, count: u32) -> u32;
+    fn K32GetPerformanceInfo(info: *mut usize, bytes: u32) -> i32;
     fn K32GetProcessMemoryInfo(process: Handle, info: *mut usize, bytes: u32) -> i32;
 }
 
@@ -84,8 +86,9 @@ struct Line {
     address: u64,
 }
 
-/// Of every this many bytes a thread allocates, one place is found
-const EVERY: usize = 4096;
+/// Of every this many bytes a thread allocates, one place is found, or as
+/// many as LIGMA_VISUAL_EVERY says
+static EVERY: LazyLock<usize> = LazyLock::new(|| std::env::var("LIGMA_VISUAL_EVERY").ok().and_then(|every| every.parse().ok()).unwrap_or(4096));
 const DEEP: usize = 48;
 /// Past when images are made smaller at rest
 const RESTS: Duration = Duration::from_secs(11);
@@ -108,6 +111,8 @@ struct Held {
 
 /// What's held of what had its place found, by where it is
 static HELD: LazyLock<[Mutex<IdMap<usize, Held>>; 256]> = LazyLock::new(|| std::array::from_fn(|_| Mutex::default()));
+/// What was let go of last where nothing's been since: the place and bytes
+static GONE: LazyLock<Mutex<IdMap<usize, (u32, u64)>>> = LazyLock::new(Mutex::default);
 static ON: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
@@ -132,6 +137,7 @@ fn gone(at: usize) {
     }
     if let Some(held) = shard(at).lock().unwrap().remove(&at) {
         count(held.place, -(held.count as i64), -(held.bytes as i64));
+        GONE.lock().unwrap().insert(at, (held.place, held.bytes));
     }
     WITHIN.set(false);
 }
@@ -142,8 +148,11 @@ fn took(at: usize, size: usize) {
     }
     // Let go of by what isn't counted
     gone(at);
+    WITHIN.set(true);
+    GONE.lock().unwrap().remove(&at);
+    WITHIN.set(false);
     let since = SINCE.get() + size;
-    if since < EVERY {
+    if since < *EVERY {
         SINCE.set(since);
         return;
     }
@@ -202,6 +211,231 @@ unsafe extern "system" fn free(heap: Handle, flags: u32, at: *mut c_void) -> i32
     unsafe { (REAL.free)(heap, flags, at) }
 }
 
+type NtAlloc = unsafe extern "system" fn(Handle, *mut usize, usize, *mut usize, u32, u32) -> i32;
+type NtFree = unsafe extern "system" fn(Handle, *mut usize, *mut usize, u32) -> i32;
+
+static NT_ALLOC: AtomicUsize = AtomicUsize::new(0);
+static NT_FREE: AtomicUsize = AtomicUsize::new(0);
+
+/// Memory taken from Windows itself rather than a heap, as the GPU's driver
+/// does: where, how much and the place it's from
+static PAGES: Mutex<std::collections::BTreeMap<usize, (usize, u32)>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// The threads that took it, by place
+static BY_THREAD: Mutex<std::collections::BTreeMap<u32, String>> = Mutex::new(std::collections::BTreeMap::new());
+
+fn thread_name() -> String {
+    use windows::Win32::Foundation::{LocalFree, HLOCAL};
+    use windows::Win32::System::Threading::{GetCurrentThread, GetThreadDescription};
+    let Ok(name) = (unsafe { GetThreadDescription(GetCurrentThread()) }) else { return String::new() };
+    let named = unsafe { name.to_string() }.unwrap_or_default();
+    unsafe { LocalFree(Some(HLOCAL(name.0.cast()))) };
+    named
+}
+
+/// Where this is, as one of `ALL`
+fn place_of(skip: u32) -> u32 {
+    let mut frames = [0usize; DEEP];
+    let deep = unsafe { RtlCaptureStackBackTrace(skip, DEEP as u32, frames.as_mut_ptr(), std::ptr::null_mut()) } as usize;
+    let hash = frames[..deep].iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, &frame| (hash ^ frame as u64).wrapping_mul(0x100_0000_01b3).rotate_left(17)) | 1;
+    let mut place = hash as usize % PLACES;
+    loop {
+        match ALL[place].hash.compare_exchange(0, hash, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => {
+                for (kept, frame) in ALL[place].frames.iter().zip(frames) {
+                    kept.store(frame, Ordering::Relaxed);
+                }
+                return place as u32;
+            }
+            Err(other) if other == hash => return place as u32,
+            Err(_) => place = (place + 1) % PLACES,
+        }
+    }
+}
+
+/// Takes what's in `from..to` out of `PAGES`, but for what's outside it
+fn pages_gone(pages: &mut std::collections::BTreeMap<usize, (usize, u32)>, from: usize, to: usize) {
+    let inside: Vec<_> = pages.range(..to).rev().take_while(|(at, (size, _))| **at + size > from).map(|(at, held)| (*at, *held)).collect();
+    for (at, (size, place)) in inside {
+        pages.remove(&at);
+        if at < from {
+            pages.insert(at, (from - at, place));
+        }
+        if at + size > to {
+            pages.insert(to, (at + size - to, place));
+        }
+    }
+}
+
+unsafe extern "system" fn nt_alloc(process: Handle, at: *mut usize, zero: usize, size: *mut usize, kind: u32, protect: u32) -> i32 {
+    let real: NtAlloc = unsafe { std::mem::transmute(NT_ALLOC.load(Ordering::Relaxed)) };
+    let result = unsafe { real(process, at, zero, size, kind, protect) };
+    // MEM_COMMIT of its own process's
+    if result >= 0 && kind & 0x1000 != 0 && process as isize == -1 && ON.load(Ordering::Relaxed) && !WITHIN.replace(true) {
+        let (from, size) = unsafe { (*at, *size) };
+        let place = place_of(2);
+        BY_THREAD.lock().unwrap().entry(place).or_insert_with(thread_name);
+        let mut pages = PAGES.lock().unwrap();
+        pages_gone(&mut pages, from, from + size);
+        pages.insert(from, (size, place));
+        drop(pages);
+        WITHIN.set(false);
+    }
+    result
+}
+
+unsafe extern "system" fn nt_free(process: Handle, at: *mut usize, size: *mut usize, kind: u32) -> i32 {
+    let real: NtFree = unsafe { std::mem::transmute(NT_FREE.load(Ordering::Relaxed)) };
+    let counted = process as isize == -1 && ON.load(Ordering::Relaxed) && !WITHIN.replace(true);
+    let result = if counted {
+        // Before another's given the same
+        let mut pages = PAGES.lock().unwrap();
+        let result = unsafe { real(process, at, size, kind) };
+        if result >= 0 {
+            let (from, size) = unsafe { (*at, *size) };
+            pages_gone(&mut pages, from, from + size);
+        }
+        drop(pages);
+        WITHIN.set(false);
+        result
+    } else {
+        unsafe { real(process, at, size, kind) }
+    };
+    result
+}
+
+/// What asks the kernel's side of the graphics driver for memory, which maps
+/// it into the process itself
+const KERNEL: [&std::ffi::CStr; 12] = [
+    c"NtGdiDdDDICreateAllocation",
+    c"NtGdiDdDDILock2",
+    c"NtGdiDdDDIDestroyAllocation2",
+    c"NtGdiDdDDICreateDevice",
+    c"NtGdiDdDDICreateContextVirtual",
+    c"NtGdiDdDDICreatePagingQueue",
+    c"NtGdiDdDDICreateHwQueue",
+    c"NtGdiDdDDIMakeResident",
+    c"NtGdiDdDDIMapGpuVirtualAddress",
+    c"NtGdiDdDDICreateHwContext",
+    c"NtGdiDdDDIEscape",
+    c"NtGdiDdDDICreateSynchronizationObject",
+];
+
+static KERNEL_REAL: [AtomicUsize; 12] = [const { AtomicUsize::new(0) }; 12];
+
+/// What's for the GPU to read, all of it, as of the last of those calls
+static COMBINED: Mutex<std::collections::BTreeMap<usize, (usize, u32)>> = Mutex::new(std::collections::BTreeMap::new());
+
+unsafe extern "system" fn kernel<const N: usize>(what: *mut c_void) -> i32 {
+    let real: unsafe extern "system" fn(*mut c_void) -> i32 = unsafe { std::mem::transmute(KERNEL_REAL[N].load(Ordering::Relaxed)) };
+    let result = unsafe { real(what) };
+    if ON.load(Ordering::Relaxed) && !WITHIN.replace(true) {
+        combined(place_of(2));
+        WITHIN.set(false);
+    }
+    result
+}
+
+/// Has what's come to be there for the GPU to read since it was last looked
+/// at down as from `place`
+fn combined(place: u32) {
+    use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_WRITECOMBINE};
+    let mut held = COMBINED.lock().unwrap();
+    let mut now = std::collections::BTreeMap::new();
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    let mut at = 0usize;
+    while unsafe { VirtualQuery(Some(at as *const c_void), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0 {
+        let next = info.BaseAddress as usize + info.RegionSize;
+        if info.State == MEM_COMMIT && info.Protect.0 & PAGE_WRITECOMBINE.0 != 0 {
+            now.insert(info.BaseAddress as usize, info.RegionSize);
+        }
+        if next <= at {
+            break;
+        }
+        at = next;
+    }
+    // Those gone, then those come
+    let mut from = 0;
+    for (&at, &size) in now.iter().chain([(&usize::MAX, &0)]) {
+        pages_gone(&mut held, from, at);
+        from = at.saturating_add(size);
+    }
+    let mut named = false;
+    for (&at, &size) in &now {
+        let mut from = at;
+        let had: Vec<(usize, usize)> = held.range(..at + size).rev().take_while(|(had, (size, _))| **had + size > at).map(|(at, (size, _))| (*at, *size)).collect();
+        for (start, length) in had.into_iter().rev().chain([(at + size, 0)]) {
+            if start > from {
+                held.insert(from, (start - from, place));
+                named = true;
+            }
+            from = from.max(start + length);
+        }
+    }
+    drop(held);
+    if named {
+        BY_THREAD.lock().unwrap().entry(place).or_insert_with(thread_name);
+    }
+}
+
+/// `PAGES` and `COMBINED` at once: where, how much, from which place and
+/// whether it's for the GPU to read
+type Pages = Vec<(usize, u32, bool)>;
+
+fn pages() -> Pages {
+    let within = WITHIN.replace(true);
+    combined(place_of(1));
+    let of = |held: &Mutex<std::collections::BTreeMap<usize, (usize, u32)>>, combined| held.lock().unwrap().values().map(|(size, place)| (*size, *place, combined)).collect::<Vec<_>>();
+    let mut all = of(&PAGES, false);
+    all.extend(of(&COMBINED, true));
+    WITHIN.set(within);
+    all
+}
+
+/// Who holds what isn't of a heap, by the places it's from, with what of it
+/// is for the GPU to read
+fn say_pages(when: &str, held: &Pages, known: &mut IdMap<usize, Vec<(String, String)>>) {
+    let mut by: std::collections::HashMap<String, (usize, usize)> = Default::default();
+    let mut all = [0; 2];
+    for &(size, place, combined) in held {
+        all[combined as usize] += size;
+        let (mut through, mut ours): (Vec<String>, Vec<String>) = Default::default();
+        for frame in ALL[place as usize].frames.iter().map(|frame| frame.load(Ordering::Relaxed)).take_while(|frame| *frame != 0) {
+            for (name, file) in known.entry(frame).or_insert_with(|| names(frame)).iter() {
+                if let Some((_, file)) = file.split_once("native_renderer/") {
+                    if !file.starts_with("spares.rs") && !file.starts_with("render/visual/heap.rs") {
+                        ours.push(format!("{} {file}", name.rsplit("::").next().unwrap_or(name)));
+                    }
+                } else if ["/vendor/", "wgpu", "gpu-allocator"].iter().any(|own| file.contains(own)) {
+                    through.push(format!("{} {}", name.rsplit("::").next().unwrap_or(name), file.rsplit('/').next().unwrap()));
+                } else if file.is_empty() {
+                    through.push(module_of(frame));
+                }
+            }
+        }
+        through.retain(|name| !["KERNELBASE.dll", "ntdll.dll", "KERNEL32.DLL", "D3D12Core.dll", "win32u.dll", "dxcore.dll"].contains(&name.as_str()));
+        through.dedup();
+        through.truncate(5);
+        ours.truncate(3);
+        let thread = BY_THREAD.lock().unwrap().get(&place).cloned().unwrap_or_default();
+        let entry = by.entry(format!("{}{thread}: {} | {}", if combined { "for the GPU, " } else { "" }, through.join(" < "), ours.join(" < "))).or_default();
+        *entry = (entry.0 + size, entry.1 + 1);
+    }
+    let mut by: Vec<_> = by.into_iter().collect();
+    by.sort_by_key(|(_, (bytes, _))| std::cmp::Reverse(*bytes));
+    println!("\npages: {when}: {:.1} MB, and {:.1} for the GPU to read", all[0] as f64 / 1048576.0, all[1] as f64 / 1048576.0);
+    for (what, (bytes, count)) in by.iter().take_while(|(_, (bytes, _))| *bytes > 700 << 10).take(45) {
+        println!("  {:7.1} MB {count:>5}  {what}", *bytes as f64 / 1048576.0);
+    }
+}
+
+fn module_of(at: usize) -> String {
+    let module = modules().into_iter().filter(|&module| module as usize <= at).max();
+    let mut name = [0u16; 128];
+    let length = module.map_or(0, |module| unsafe { K32GetModuleBaseNameW(GetCurrentProcess(), module, name.as_mut_ptr(), 128) });
+    String::from_utf16_lossy(&name[..length as usize])
+}
+
 fn modules() -> Vec<*mut u8> {
     let mut modules = vec![std::ptr::null_mut(); 1024];
     let mut bytes = 0;
@@ -210,9 +444,37 @@ fn modules() -> Vec<*mut u8> {
     modules
 }
 
+/// Has the way into the kernel at `at` go to `to` instead, whoever calls it
+/// and however they found it, with one like it kept in `real`. False if it
+/// isn't one
+unsafe fn reroute(at: *mut u8, real: &AtomicUsize, to: usize) -> bool {
+    use windows::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_EXECUTE_READWRITE};
+    unsafe {
+        // mov r10, rcx and mov eax, which one it is
+        if at.cast::<u32>().read_unaligned() != 0xb8d1_8b4c {
+            return false;
+        }
+        let own = VirtualAlloc(None, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE).cast::<u8>();
+        let mut before = 0;
+        if own.is_null() || VirtualProtect(at.cast(), 16, 0x40, &mut before) == 0 {
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(at, own, 8);
+        // syscall and ret
+        own.add(8).cast::<[u8; 3]>().write([0x0f, 0x05, 0xc3]);
+        real.store(own as usize, Ordering::SeqCst);
+        // jmp to what follows it
+        let mut jump = [0xff, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        jump[6..].copy_from_slice(&to.to_le_bytes());
+        std::ptr::copy_nonoverlapping(jump.as_ptr(), at, 14);
+        VirtualProtect(at.cast(), 16, before, &mut before) != 0
+    }
+}
+
 /// Has every module there is by now call the ones above, but for those
 /// Windows' own are in
 fn hook() {
+    LazyLock::force(&EVERY);
     let names = [
         ([c"HeapAlloc", c"RtlAllocateHeap"], alloc as *const () as usize),
         ([c"HeapReAlloc", c"RtlReAllocateHeap"], realloc as *const () as usize),
@@ -224,7 +486,28 @@ fn hook() {
         .flat_map(|(names, ours)| names.iter().flat_map(|name| own.map(|module| (unsafe { GetProcAddress(module, name.as_ptr().cast()) }, *ours))))
         .filter(|(real, _)| *real != 0)
         .collect();
-    for module in modules().into_iter().filter(|module| !own.contains(module)) {
+    // What's asked of Windows itself all goes by way of kernelbase, but for
+    // what the heaps ask
+    unsafe {
+        let of = |name: &std::ffi::CStr| GetProcAddress(own[2], name.as_ptr().cast());
+        NT_ALLOC.store(of(c"NtAllocateVirtualMemory"), Ordering::Relaxed);
+        NT_FREE.store(of(c"NtFreeVirtualMemory"), Ordering::Relaxed);
+    }
+    let kernel: [usize; 12] = [
+        kernel::<0> as *const () as usize, kernel::<1> as *const () as usize, kernel::<2> as *const () as usize, kernel::<3> as *const () as usize,
+        kernel::<4> as *const () as usize, kernel::<5> as *const () as usize, kernel::<6> as *const () as usize, kernel::<7> as *const () as usize,
+        kernel::<8> as *const () as usize, kernel::<9> as *const () as usize, kernel::<10> as *const () as usize, kernel::<11> as *const () as usize,
+    ];
+    let win32u = unsafe { GetModuleHandleA(c"win32u.dll".as_ptr().cast()) };
+    for ((name, real), hooked) in KERNEL.iter().zip(&KERNEL_REAL).zip(kernel) {
+        let at = if win32u.is_null() { 0 } else { unsafe { GetProcAddress(win32u, name.as_ptr().cast()) } };
+        if at != 0 && real.load(Ordering::Relaxed) == 0 && !unsafe { reroute(at as *mut u8, real, hooked) } {
+            println!("heap: {name:?} isn't as expected, so what it takes is put down to others");
+        }
+    }
+    let pages = [(NT_ALLOC.load(Ordering::Relaxed), nt_alloc as *const () as usize), (NT_FREE.load(Ordering::Relaxed), nt_free as *const () as usize)];
+    for module in modules().into_iter().filter(|module| *module != own[2]) {
+        let ours = if own.contains(&module) { &pages[..] } else { &ours[..] };
         unsafe {
             let u32_at = |at: usize| module.add(at).cast::<u32>().read_unaligned() as usize;
             let optional = u32_at(0x3c) + 24;
@@ -249,6 +532,22 @@ pub(super) fn private() -> usize {
     info[0] = 80;
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), info.as_mut_ptr(), 80) };
     info[9]
+}
+
+/// Bytes every program has committed, whether counted to one of them or not
+fn committed_by_all() -> usize {
+    let mut info = [0usize; 13];
+    info[0] = 104;
+    unsafe { K32GetPerformanceInfo(info.as_mut_ptr(), 104) };
+    info[1] * info[10]
+}
+
+/// Bytes of memory it has now, its own or shared
+fn working() -> usize {
+    let mut info = [0usize; 10];
+    info[0] = 80;
+    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), info.as_mut_ptr(), 80) };
+    info[2]
 }
 
 /// Those, and of its heaps in use and committed. Goes over all of them,
@@ -332,6 +631,55 @@ fn say_free() {
         let free = free_of(heap).map(|(bytes, committed, count)| (bytes >> 10, committed >> 10, count));
         println!("  heap {heap:?}: {:.1} MB in use of {:.1}, free under 1, 4, 16, 64, 512 KB and over, KB, KB of it committed and how many: {free:?}", summary.allocated as f64 / 1048576.0, summary.committed as f64 / 1048576.0);
     }
+}
+
+/// What the process has to itself right now by kind, in MB, told apart by how
+/// each allocation starts rather than by walking the heaps, which holds up all
+/// that allocates. Blocks too big for a heap's segments are among `apart`,
+/// `recording` bytes of which aren't the app's
+fn kinds(recording: usize) -> String {
+    use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, PAGE_GUARD, PAGE_WRITECOMBINE};
+    let mut found: IdMap<usize, (u32, usize, bool, bool)> = Default::default();
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    let mut at = 0usize;
+    while unsafe { VirtualQuery(Some(at as *const c_void), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0 {
+        let next = info.BaseAddress as usize + info.RegionSize;
+        if info.State == MEM_COMMIT && info.Type != MEM_MAPPED && (info.Type == MEM_PRIVATE || info.Protect.0 & 0xcc != 0) {
+            let found = found.entry(info.AllocationBase as usize).or_insert((info.Type.0, 0, false, false));
+            *found = (found.0, found.1 + info.RegionSize, found.2 | (info.Protect.0 & PAGE_GUARD.0 != 0), found.3 | (info.Protect.0 & PAGE_WRITECOMBINE.0 != 0));
+        }
+        if next <= at {
+            break;
+        }
+        at = next;
+    }
+    let mut sums: std::collections::BTreeMap<&str, usize> = Default::default();
+    let mut largest = Vec::new();
+    for (&base, &(kind, bytes, guarded, combined)) in &found {
+        let starts = || {
+            let (mut signature, mut read) = ([0u8; 24], 0);
+            // Freed since, it can't be read, and says so
+            unsafe { ReadProcessMemory(GetCurrentProcess(), base as *const c_void, signature.as_mut_ptr(), 24, &mut read) };
+            u32::from_le_bytes(signature[16..20].try_into().unwrap())
+        };
+        let what = match () {
+            _ if kind == MEM_IMAGE.0 => "programs' data",
+            _ if guarded => "stacks",
+            _ if combined => "for the GPU to read",
+            _ if matches!(starts(), 0xffee_ffee | 0xddee_ddee) => "heaps",
+            _ => {
+                largest.push(bytes >> 20);
+                "apart"
+            }
+        };
+        *sums.entry(what).or_default() += bytes;
+    }
+    if let Some(apart) = sums.get_mut("apart") {
+        *apart = apart.saturating_sub(recording);
+    }
+    largest.sort_by_key(|bytes| std::cmp::Reverse(*bytes));
+    largest.truncate(12);
+    format!("private {}, {sums}, apart the largest, the recording's too: {largest:?}", (private() - recording) >> 20, sums = sums.iter().map(|(what, bytes)| format!("{what} {}", bytes >> 20)).collect::<Vec<_>>().join(", "))
 }
 
 /// What the process has to itself, by what it's in, in MB: heaps, stacks,
@@ -482,6 +830,60 @@ fn held() -> i64 {
     ALL.iter().map(|place| place.bytes.load(Ordering::Relaxed)).sum()
 }
 
+/// Who had what's free amid the small blocks of the process's heap last, and
+/// who has what's left between, which keeps Windows from taking it back
+fn holes() -> [Vec<(usize, i64, i64)>; 2] {
+    /// What Windows gives back at once, or about it
+    const PART: usize = 16 << 10;
+    WITHIN.set(true);
+    let mut free: Vec<(usize, usize)> = Vec::with_capacity(4 << 20);
+    let mut heaps = [std::ptr::null_mut(); 256];
+    unsafe { GetProcessHeaps(256, heaps.as_mut_ptr()) };
+    let mut entry: Entry = unsafe { std::mem::zeroed() };
+    unsafe {
+        HeapLock(heaps[0]);
+        while HeapWalk(heaps[0], &mut entry) != 0 && free.len() < free.capacity() {
+            if entry.flags & 0b111 == 0 && (entry.size as usize) < PART {
+                free.push((entry.at as usize, entry.size as usize));
+            }
+        }
+        HeapUnlock(heaps[0]);
+    }
+    println!("heap: {:.1} MB free in {} blocks under 16 KB", free.iter().map(|(_, size)| size).sum::<usize>() as f64 / 1048576.0, free.len());
+    let mut by = [IdMap::<usize, (i64, i64)>::default(), IdMap::default()];
+    let mut parts = IdMap::<usize, i64>::default();
+    let gone = GONE.lock().unwrap();
+    for &(at, size) in &free {
+        *parts.entry(at / PART).or_default() += size as i64;
+        if let Some(&(place, bytes)) = gone.get(&at) {
+            let had = by[0].entry(place as usize).or_default();
+            *had = (had.0 + bytes as i64, had.1 + 1);
+        }
+    }
+    drop(gone);
+    // What's free of each part, shared by what's left in it
+    let mut left = IdMap::<usize, Vec<u32>>::default();
+    for shard in HELD.iter() {
+        for (at, held) in shard.lock().unwrap().iter().filter(|(_, held)| held.bytes < 2 * PART as u64) {
+            left.entry(at / PART).or_default().push(held.place);
+        }
+    }
+    let mut unknown = 0;
+    for (part, bytes) in parts {
+        match left.get(&part) {
+            Some(places) => for &place in places {
+                let has = by[1].entry(place as usize).or_default();
+                *has = (has.0 + bytes / places.len() as i64, has.1 + 1);
+            },
+            None => unknown += bytes,
+        }
+    }
+    println!("heap: {:.1} MB of it with no one known beside", unknown as f64 / 1048576.0);
+    let all = by.map(|by| by.into_iter().map(|(place, (bytes, count))| (place, bytes, count)).collect());
+    WITHIN.set(false);
+    all
+}
+
 /// The places `held` are from, by the steps of ours that led there, or by
 /// what else asked for it
 fn who(held: &[(usize, i64, i64)], known: &mut IdMap<usize, Vec<(String, String)>>) -> Vec<(i64, i64, String)> {
@@ -530,14 +932,33 @@ fn heap() {
     let counting = std::env::var_os("LIGMA_VISUAL_WHO").is_some();
     // As many as the app decodes at once
     FETCHES.store(8, Ordering::Relaxed);
+    PACE.store(std::env::var("LIGMA_VISUAL_PACE").ok().and_then(|pace| pace.parse().ok()).unwrap_or(0), Ordering::Relaxed);
     let asleep = std::env::var("LIGMA_VISUAL_ASLEEP").ok().and_then(|seconds| seconds.parse().ok()).unwrap_or(6);
     let mut seen = Vec::new();
+    let held_pages = Mutex::new(Vec::new());
     if counting {
         LazyLock::force(&REAL);
         LazyLock::force(&HELD);
         hook();
         ON.store(true, Ordering::SeqCst);
     }
+    // Frames the app recorded with LIGMA_NATIVE_RECORD, of the same page
+    let recorded = recorded().map(|mut frames| {
+        // Only so many of its whole scenes, the last ones
+        match std::env::var("LIGMA_VISUAL_WHOLE").ok().and_then(|whole| whole.parse::<usize>().ok()) {
+            Some(most) => {
+                let mut whole = 0;
+                let from = frames.iter().filter(|body| super::stage::header(body)["mode"] == 0).count().saturating_sub(most);
+                frames.retain(|body| {
+                    let is = super::stage::header(body)["mode"] == 0;
+                    whole += is as usize;
+                    !is || whole > from
+                });
+                frames
+            }
+            None => frames,
+        }
+    });
     let empty = heaps();
     open(parts[0], true, |open| {
         let fixture = open.fixture.clone();
@@ -554,6 +975,14 @@ fn heap() {
         let say = |what: &str, most: usize| {
             let now = heaps();
             say_regions(what);
+            // A script that looks at the process from outside, given its id
+            if let Some(script) = std::env::var_os("LIGMA_VISUAL_WALK") {
+                let said = std::process::Command::new("python").arg(script).arg(std::process::id().to_string()).output();
+                println!("{}", said.map(|said| String::from_utf8_lossy(&said.stdout).into_owned()).unwrap_or_default());
+            }
+            if counting {
+                held_pages.lock().unwrap().push((what.to_string(), pages()));
+            }
             println!("heap: {what}: private {:.1}, heaps {:.1} in use, {:.1} committed, most private {:.1} MB", mb(now[0], first[0]), mb(now[1], first[1]), mb(now[2], first[2]), mb(most, first[0]));
         };
         say("nothing open", 0);
@@ -567,15 +996,22 @@ fn heap() {
             std::thread::scope(|scope| {
                 scope.spawn(|| {
                     let mut peak = (0, Vec::new());
+                    let mut highest = (0, String::new(), Vec::new());
                     while !stop.load(Ordering::Relaxed) {
-                        most.fetch_max(private(), Ordering::Relaxed);
+                        let private = private();
+                        most.fetch_max(private, Ordering::Relaxed);
+                        if private > highest.0 + (16 << 20) {
+                            highest = (private, kinds(recording), if counting { pages() } else { Vec::new() });
+                        }
                         if counting && held() > peak.0 + (2 << 20) {
                             peak = (held(), now());
                         }
                         std::thread::sleep(Duration::from_millis(10));
                     }
+                    println!("heap: most while {what}, MB: {}", highest.1);
                     if counting {
                         seen.push((format!("most while {what}"), peak.1));
+                        held_pages.lock().unwrap().push((format!("most while {what}"), highest.2));
                     }
                 });
                 act();
@@ -591,7 +1027,30 @@ fn heap() {
         let threads = super::steady::threads();
         let mut shown = Duration::ZERO;
         let most = watch("opening", &mut seen, &mut || {
-            stage.send(&fixture.frames[0], |header| look.put(header));
+            // What the app was sent as it opened the page, as far apart,
+            // but for waits of over a second
+            if let Some(recorded) = &recorded {
+                let at = |body: &[u8]| super::stage::header(body)["at"].as_f64().unwrap_or(0.0);
+                let mut last = at(&recorded[0]);
+                for body in recorded {
+                    std::thread::sleep(Duration::from_secs_f64(((at(body) - last) / 1000.0).clamp(0.0, 1.0)));
+                    last = at(body);
+                    stage.send(body, |_| {});
+                }
+                // An image that wasn't recorded may be waited for for good
+                for till in [Till::Drawn, Till::Still] {
+                    if stage.ask(till).recv_timeout(Duration::from_secs(40)).is_err() {
+                        println!("heap: not at rest after 40 s");
+                        break;
+                    }
+                    if shown.is_zero() {
+                        shown = began.elapsed();
+                    }
+                }
+                return;
+            } else {
+                stage.send(&fixture.frames[0], |header| look.put(header));
+            }
             stage.rest(Till::Drawn);
             shown = began.elapsed();
             stage.rest(Till::Still);
@@ -609,11 +1068,17 @@ fn heap() {
         say("open, at rest", most);
         if counting {
             seen.push(("open, at rest".into(), now()));
+            let [had, beside] = holes();
+            seen.push(("at rest, who had what's free last".into(), had));
+            seen.push(("at rest, who's beside what's free".into(), beside));
         }
         if std::env::var_os("LIGMA_VISUAL_OPENED").is_some() {
             return;
         }
         let most = watch("on tour", &mut seen, &mut || {
+            if recorded.is_some() {
+                return;
+            }
             let began = Instant::now();
             let mut next = began;
             while next - began < Duration::from_secs(8) {
@@ -635,6 +1100,33 @@ fn heap() {
         say("asleep", 0);
         if counting {
             seen.push(("asleep".into(), now()));
+            let [had, beside] = holes();
+            seen.push(("asleep, who had what's free last".into(), had));
+            seen.push(("asleep, who's beside what's free".into(), beside));
+        }
+        // The same page in another tab, gone over, then closed, as many times
+        // as LIGMA_VISUAL_TABS says
+        let tabs = std::env::var("LIGMA_VISUAL_TABS").ok().and_then(|tabs| tabs.parse().ok()).unwrap_or(0);
+        let (first, last) = stage.here();
+        for number in 1..=tabs {
+            let other = format!("other {number}");
+            stage.tab(&other).send(&fixture.frames[0], |header| look.put(header));
+            stage.rest(Till::Still);
+            for step in 0..400 {
+                if let Some(look) = super::steady::moved(look, step as f64 / 100.0) {
+                    stage.look(look);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            stage.rest(Till::Still);
+            stage.back(first.clone(), last.clone());
+            stage.look(look);
+            stage.closed(&other);
+            stage.rest(Till::Still);
+            std::thread::sleep(RESTS);
+            stage.sleep();
+            std::thread::sleep(Duration::from_secs(asleep));
+            say(&format!("asleep, {number} more tabs closed"), 0);
         }
         ON.store(false, Ordering::SeqCst);
         if std::env::var_os("LIGMA_VISUAL_FREE").is_some() {
@@ -643,6 +1135,10 @@ fn heap() {
     });
     if counting {
         say_who(seen);
+        let mut known = IdMap::default();
+        for (when, held) in held_pages.into_inner().unwrap() {
+            say_pages(&when, &held, &mut known);
+        }
     }
 }
 
@@ -844,4 +1340,179 @@ fn starting() {
         say_regions("no effects");
     }
     drop((made, img));
+}
+
+/// What the process itself takes for 64 MB of the GPU's memory made in each
+/// of the ways there are
+#[test]
+#[ignore = "only says what it takes"]
+fn backing() {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    let device: ID3D12Device = super::super::Device::open().unwrap().device;
+    println!("backing: open, {}", kinds(0));
+    let texture = |flags: i32, side: u64| D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: side,
+        Height: side as u32,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAGS(flags),
+        ..Default::default()
+    };
+    let buffer = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: 64 << 20,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    let (target, writable, at_once) = (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS.0);
+    let default = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let custom = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_CUSTOM, CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE, MemoryPoolPreference: D3D12_MEMORY_POOL_L1, ..Default::default() };
+    let committed = |what: D3D12_RESOURCE_DESC, heap: D3D12_HEAP_PROPERTIES, flags: i32| {
+        let mut made: Option<ID3D12Resource> = None;
+        unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAGS(flags), &what, D3D12_RESOURCE_STATE_COMMON, None, &mut made) }.ok()?;
+        made?.cast::<ID3D12Pageable>().ok()
+    };
+    let heap = |properties: D3D12_HEAP_PROPERTIES, flags: i32, size: u64| {
+        let mut made: Option<ID3D12Heap> = None;
+        unsafe { device.CreateHeap(&D3D12_HEAP_DESC { SizeInBytes: size, Properties: properties, Alignment: 0, Flags: D3D12_HEAP_FLAGS(flags) }, &mut made) }.ok()?;
+        made?.cast::<ID3D12Pageable>().ok()
+    };
+    type Make<'a> = Box<dyn Fn() -> Vec<Option<ID3D12Pageable>> + 'a>;
+    let ways: Vec<(&str, Make)> = vec![
+        ("a texture", Box::new(|| vec![committed(texture(0, 4096), default, 0)])),
+        ("a target", Box::new(|| vec![committed(texture(target, 4096), default, 0)])),
+        ("a target used at once", Box::new(|| vec![committed(texture(target | at_once, 4096), default, 0)])),
+        ("one shared", Box::new(|| vec![committed(texture(target | at_once | writable, 4096), default, D3D12_HEAP_FLAG_SHARED.0)])),
+        ("one written", Box::new(|| vec![committed(texture(writable, 4096), default, 0)])),
+        ("16 targets", Box::new(|| (0..16).map(|_| committed(texture(target, 1024), default, 0)).collect())),
+        ("a texture not zeroed", Box::new(|| vec![committed(texture(0, 4096), default, 0x1000)])),
+        ("a target not zeroed", Box::new(|| vec![committed(texture(target, 4096), default, 0x1000)])),
+        ("a target made custom", Box::new(|| vec![committed(texture(target, 4096), custom, 0)])),
+        ("a target not resident", Box::new(|| vec![committed(texture(target, 4096), default, 0x800)])),
+        ("a buffer", Box::new(|| vec![committed(buffer, default, 0)])),
+        ("a buffer written", Box::new(|| vec![committed(D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..buffer }, default, 0)])),
+        ("a heap of buffers", Box::new(|| vec![heap(default, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS.0, 64 << 20)])),
+        ("a heap of textures", Box::new(|| vec![heap(default, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES.0, 64 << 20)])),
+        ("a heap of targets", Box::new(|| vec![heap(default, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0, 64 << 20)])),
+        ("a heap of anything", Box::new(|| vec![heap(default, 0, 64 << 20)])),
+        ("a heap of targets, custom", Box::new(|| vec![heap(custom, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0, 64 << 20)])),
+        ("a heap of targets, not zeroed", Box::new(|| vec![heap(default, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0 | 0x1000, 64 << 20)])),
+        ("a heap of targets, shared", Box::new(|| vec![heap(default, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0 | D3D12_HEAP_FLAG_SHARED.0, 64 << 20)])),
+        ("a heap of targets, not resident", Box::new(|| vec![heap(default, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0 | 0x800, 64 << 20)])),
+        ("a heap the processor may write, on the GPU", Box::new(|| vec![heap(D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE(5), ..Default::default() }, 0, 64 << 20)])),
+        ("a heap for tiles", Box::new(|| vec![heap(default, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0 | D3D12_HEAP_FLAG_DENY_BUFFERS.0, 64 << 20)])),
+        ("64 heaps of targets", Box::new(|| (0..64).map(|_| heap(default, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES.0, 1 << 20)).collect())),
+        ("16 heaps of textures", Box::new(|| (0..16).map(|_| heap(default, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES.0, 4 << 20)).collect())),
+    ];
+    let mb = |now: usize, before: usize| (now as f64 - before as f64) / 1048576.0;
+    let first = private();
+    let settle = || std::thread::sleep(Duration::from_millis(100));
+    for (what, make) in &ways {
+        // The driver lets go of what was made before a while after
+        let since = Instant::now();
+        while private() > first + (2 << 20) && since.elapsed() < Duration::from_secs(4) {
+            settle();
+        }
+        let (before, gpu, worked) = (private(), super::opening::used(), working());
+        let made: Vec<ID3D12Pageable> = make().into_iter().flatten().collect();
+        settle();
+        let (now, on, works) = (private(), super::opening::used(), working());
+        let evicted = unsafe { device.Evict(&made.iter().cloned().map(Some).collect::<Vec<_>>()) }.is_ok();
+        settle();
+        let (away, off) = (private(), super::opening::used());
+        println!("backing: {what}, {}: from {:+.1}, {:+.1} MB of the process's, {:+.1} of them in memory, {:+} on the GPU; evicted {evicted}, {:+.1} and {:+}", made.len(), mb(before, first), mb(now, before), mb(works, worked), on.0 as i64 - gpu.0 as i64, mb(away, before), off.0 as i64 - gpu.0 as i64);
+    }
+}
+
+/// Whether textures shared between processes, which aren't counted to this
+/// one, are committed all the same
+#[test]
+#[ignore = "measures"]
+fn backing_shared() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    let device: ID3D12Device = super::super::Device::open().unwrap().device;
+    let what = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 4096,
+        Height: 8192,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
+        ..Default::default()
+    };
+    let default = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let first = private();
+    let mut all: [Vec<[f64; 3]>; 3] = Default::default();
+    for round in 0..36 {
+        let since = Instant::now();
+        while private() > first + (2 << 20) && since.elapsed() < Duration::from_secs(4) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let now = || [private(), committed_by_all(), (super::opening::used().0 as usize) << 20];
+        let before = now();
+        let mut made: Option<ID3D12Resource> = None;
+        let way = [0, 1, 2, 2, 1, 0][round % 6];
+        if way > 0 {
+            let flags = if way == 2 { D3D12_HEAP_FLAG_SHARED } else { D3D12_HEAP_FLAG_NONE };
+            unsafe { device.CreateCommittedResource(&default, flags, &what, D3D12_RESOURCE_STATE_COMMON, None, &mut made) }.unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        let after = now();
+        all[way].push([0, 1, 2].map(|at| (after[at] as f64 - before[at] as f64) / 1048576.0));
+    }
+    for (way, name) in ["nothing", "its own", "shared"].iter().enumerate() {
+        let median = |at: usize| {
+            let mut of: Vec<f64> = all[way].iter().map(|one| one[at]).collect();
+            of.sort_by(f64::total_cmp);
+            (of[of.len() / 4], of[of.len() / 2], of[of.len() * 3 / 4])
+        };
+        println!("backing_shared: 128 MB, {name}: quartiles of the process's {:.0?}, of all committed {:.0?}, on the GPU {:.0?}", median(0), median(1), median(2));
+    }
+}
+
+/// The frames of LIGMA_VISUAL_RECORDED, each after its length
+fn recorded() -> Option<Vec<Vec<u8>>> {
+    let all = std::fs::read(std::env::var_os("LIGMA_VISUAL_RECORDED")?).unwrap();
+    let mut left = &all[..];
+    let mut frames = Vec::new();
+    while let Some((length, rest)) = left.split_first_chunk::<4>() {
+        let (body, rest) = rest.split_at(u32::from_le_bytes(*length) as usize);
+        frames.push(body.to_vec());
+        left = rest;
+    }
+    Some(frames)
+}
+
+/// How long the whole scenes of a recorded opening take to take in, each
+/// after the one before
+#[test]
+#[ignore = "measures"]
+fn taken_in() {
+    use super::super::super::{rt::Schema, tree::{Frame, Tree}};
+    let frames: Vec<_> = recorded().unwrap().into_iter().filter(|body| super::stage::header(body)["mode"] == 0).map(|body| Frame::parse(body.into()).unwrap()).collect();
+    let mut took = vec![Vec::new(); frames.len()];
+    for _ in 0..15 {
+        let mut tree = Tree::new(Schema::current());
+        for (frame, took) in frames.iter().zip(&mut took) {
+            let began = Instant::now();
+            tree.apply(frame).unwrap();
+            took.push(began.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    for (at, took) in took.iter_mut().enumerate() {
+        took.sort_by(f64::total_cmp);
+        println!("taken_in: whole scene {at}: median {:.1} ms, least {:.1}, p90 {:.1}", took[7], took[0], took[13]);
+    }
 }

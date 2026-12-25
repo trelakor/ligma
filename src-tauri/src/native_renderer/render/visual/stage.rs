@@ -107,7 +107,7 @@ impl Fixture {
     }
 }
 
-fn header(body: &[u8]) -> Value {
+pub fn header(body: &[u8]) -> Value {
     let length = u32::from_le_bytes(body[..4].try_into().unwrap()) as usize;
     serde_json::from_slice(&body[4..4 + length]).unwrap()
 }
@@ -226,6 +226,7 @@ impl Images {
         if *self.lost.lock().unwrap() {
             return Msg::Failed(key.to_string());
         }
+        std::thread::sleep(Duration::from_millis(PACE.load(Ordering::Relaxed)));
         let fixture = self.fixture.lock().unwrap().clone();
         match fixture.images.get(hash).map(|bytes| run::ready(bytes, width, adjust)) {
             Some(Ok((img, _))) => Msg::Image(key.to_string(), img, Some(width)),
@@ -263,6 +264,8 @@ pub struct Rest {
 static BUSY: Mutex<String> = Mutex::new(String::new());
 /// Whether Vello had gone by then, for Skia to draw all of it
 static GONE: AtomicBool = AtomicBool::new(false);
+/// How long each takes to come, in ms, as ones the page is asked for do
+pub static PACE: AtomicU64 = AtomicU64::new(0);
 /// Images had at once
 pub static FETCHES: AtomicUsize = AtomicUsize::new(2);
 
