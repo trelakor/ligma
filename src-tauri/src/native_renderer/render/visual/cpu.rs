@@ -25,6 +25,8 @@ const STEP: Duration = Duration::from_millis(5);
 
 /// Times what the renderer holds was added up, the driver asked too
 pub static MEMORY_LOOKED: AtomicU64 = AtomicU64::new(0);
+/// Times what's drawn was listed to hand over
+pub static LAYERS_LISTED: AtomicU64 = AtomicU64::new(0);
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -499,8 +501,8 @@ fn rests() {
     });
 }
 
-/// Over what's drawn already, frames of a moving view look at what's held
-/// far less than once each
+/// Over what's drawn already, frames of a moving view look at what's held,
+/// and list what's drawn, far less than once each
 #[test]
 fn moves() {
     let test = "cpu::moves";
@@ -509,12 +511,14 @@ fn moves() {
         let stage = open.start(look);
         stage.rest(Till::Still);
         SHOWN.lock().unwrap().replace(Vec::new());
-        let looked = MEMORY_LOOKED.load(Ordering::Relaxed);
+        let counted = || [&MEMORY_LOOKED, &LAYERS_LISTED].map(|count| count.load(Ordering::Relaxed));
+        let before = counted();
         moving(stage, Instant::now(), Duration::from_secs(2), |at| look.moved(20.0 * (at * 6.0).sin(), 0.0));
-        let looked = MEMORY_LOOKED.load(Ordering::Relaxed) - looked;
+        let [looked, listed] = std::array::from_fn(|at| counted()[at] - before[at]);
         let shown = SHOWN.lock().unwrap().take().unwrap_or_default().len() as u64;
-        println!("{test}: looked at what's held {looked} times in {shown} frames");
+        println!("{test}: looked at what's held {looked} times, and listed what's drawn {listed}, in {shown} frames");
         assert!(shown > 50 && looked * 4 < shown, "what's held is looked at {looked} times in {shown} frames");
+        assert!(listed * 4 < shown, "what's drawn is listed {listed} times in {shown} frames");
     });
 }
 

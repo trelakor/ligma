@@ -33,7 +33,7 @@ mod stage;
 mod steady;
 mod zooming;
 
-pub use cpu::MEMORY_LOOKED;
+pub use cpu::{LAYERS_LISTED, MEMORY_LOOKED};
 pub use memory::allocated;
 pub(super) use stage::Rest;
 

@@ -2039,6 +2039,9 @@ pub struct Painter {
     /// What the last snapshot handed over had, its frame, and the fence the
     /// GPU passes once it's drawn it
     published: Option<(u64, u64, u64)>,
+    /// What the layers last listed to hand over were made of, them and what
+    /// tells them from others, see `listed`
+    listed: (u64, std::sync::Weak<Vec<Layer>>, u64),
     /// The latest frame whose changes are drawn all over the view, as of
     /// the last snapshot handed over
     changes_drawn: u64,
@@ -2383,6 +2386,7 @@ impl Painter {
             rasters_off: super::dev() && std::env::var("LIGMA_NATIVE_RASTERS").is_ok_and(|value| value == "0"),
             spare: Vec::new(),
             published: None,
+            listed: Default::default(),
             changes_drawn: 0,
             images_later: std::collections::VecDeque::new(),
             edited_seq: 0,
@@ -6449,12 +6453,52 @@ impl Painter {
         layers
     }
 
+    /// `layers`, out of date too, and what tells them from others. The same
+    /// list as before where nothing they're made of changed, as while the
+    /// view only moves, twice each frame of it
+    fn listed(&mut self) -> (Arc<Vec<Layer>>, u64) {
+        let rect = |rect: &Rect| [rect.left, rect.top, rect.right, rect.bottom].map(f32::to_bits);
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        // In the order the map has them, which is the layers' too
+        for (key, tile) in &self.tiles {
+            (Arc::as_ptr(&tile.tex) as usize, key.x, key.y, key.px, tile.drawn, tile.stale, tile.seen, tile.draft).hash(&mut hasher);
+            if tile.stale {
+                tile.dirt.len().hash(&mut hasher);
+                tile.dirt.iter().for_each(|dirt| rect(dirt).hash(&mut hasher));
+            }
+        }
+        for layer in self.whole.iter().map(|whole| &whole.layer).chain(&self.last_whole) {
+            (Arc::as_ptr(&layer.tex) as usize, layer.x, layer.y, layer.px.to_bits(), layer.kind, layer.drawn).hash(&mut hasher);
+            [layer.phase.0, layer.phase.1].map(f32::to_bits).hash(&mut hasher);
+            layer.dirt.len().hash(&mut hasher);
+            layer.dirt.iter().for_each(|dirt| [dirt.left, dirt.top, dirt.right, dirt.bottom].hash(&mut hasher));
+        }
+        if let Some(whole) = &self.whole {
+            (whole.serial, whole.stale, whole.rough).hash(&mut hasher);
+            whole.patch.iter().for_each(|area| rect(area).hash(&mut hasher));
+        }
+        let made_of = hasher.finish();
+        if let Some(layers) = self.listed.1.upgrade().filter(|_| self.listed.0 == made_of) {
+            return (layers, self.listed.2);
+        }
+        #[cfg(test)]
+        visual::LAYERS_LISTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let layers = Arc::new(self.layers(true));
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        for layer in &*layers {
+            (Arc::as_ptr(&layer.tex) as usize, layer.x, layer.y, layer.px.to_bits(), layer.kind, layer.drawn).hash(&mut hasher);
+        }
+        // Held by what's handed over only, so it's let go of with that
+        self.listed = (made_of, Arc::downgrade(&layers), hasher.finish());
+        (layers, self.listed.2)
+    }
+
     /// Hands the present thread a snapshot of what's drawn and up to date,
     /// as of the latest frame of Figma's render tree, when that's changed
     fn publish(&mut self) {
         let _span = super::span::span("publish");
         self.check();
-        let layers = self.layers(true);
+        let (layers, listed) = self.listed();
         let background = self.background();
         let (transparent, dark) = match self.tree.as_ref().and_then(Tree::background) {
             Some((_, transparent, dark)) => (transparent, dark),
@@ -6462,9 +6506,7 @@ impl Painter {
         };
         let whole_at = self.whole.as_ref().filter(|whole| !whole.stale && whole.patch.is_empty()).map(|whole| whole.at);
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        for layer in &layers {
-            (Arc::as_ptr(&layer.tex) as usize, layer.x, layer.y, layer.px.to_bits(), layer.kind, layer.drawn).hash(&mut hasher);
-        }
+        listed.hash(&mut hasher);
         self.whole.as_ref().map(|whole| whole.serial).hash(&mut hasher);
         (whole_at, background.as_array().map(f32::to_bits), transparent, dark).hash(&mut hasher);
         let signature = hasher.finish();

@@ -291,7 +291,8 @@ pub struct Snapshot {
     pub value: u64,
     /// Tells it from the one before
     pub serial: u64,
-    pub layers: Vec<Layer>,
+    /// The same list as in the one before where they're the same
+    pub layers: Arc<Vec<Layer>>,
     /// Where there's anything drawn, in units: past it the view shows only
     /// the canvas, so needs no layer
     pub content: Option<Rect>,
@@ -892,13 +893,13 @@ fn compose(latest: &Arc<Snapshot>, before: Option<&Arc<Snapshot>>, view: &View, 
     let Some(before) = before.filter(|before| hole.is_some() && before.serial != latest.serial && before.tab == latest.tab) else {
         return (latest.clone(), pieces, hole, undrawn);
     };
-    let mut layers = latest.layers.clone();
+    let mut layers = latest.layers.to_vec();
     layers.extend(behind_of(before, latest));
     if layers.len() == latest.layers.len() {
         return (latest.clone(), pieces, hole, undrawn);
     }
     let (pieces, hole, undrawn) = cover_over(&layers, latest.layers.len(), latest.content, view, size);
-    (Arc::new(Snapshot { layers, ..Snapshot::clone(latest) }), pieces, hole, undrawn)
+    (Arc::new(Snapshot { layers: Arc::new(layers), ..Snapshot::clone(latest) }), pieces, hole, undrawn)
 }
 
 /// Set in the serial of a snapshot `extended` made, so it's never taken for
@@ -916,11 +917,11 @@ fn extended(before: &Arc<Snapshot>, latest: &Arc<Snapshot>, view: &View, size: (
         return (before.clone(), pieces, hole, undrawn);
     }
     let has: std::collections::HashSet<_> = before.layers.iter().map(key_of).collect();
-    let mut layers = before.layers.clone();
+    let mut layers = before.layers.to_vec();
     layers.extend(latest.layers.iter().filter(|layer| !has.contains(&key_of(layer))).cloned());
     let (pieces, hole, undrawn) = cover_over(&layers, before.layers.len(), latest.content, view, size);
     // Drawn once the GPU passes what the latest is, as it's the later
-    let snapshot = Snapshot { layers, fence: latest.fence.clone(), value: latest.value, serial: latest.serial | EXTENDED, content: latest.content, ..Snapshot::clone(before) };
+    let snapshot = Snapshot { layers: Arc::new(layers), fence: latest.fence.clone(), value: latest.value, serial: latest.serial | EXTENDED, content: latest.content, ..Snapshot::clone(before) };
     (Arc::new(snapshot), pieces, hole, undrawn)
 }
 
@@ -937,7 +938,7 @@ fn kept_of(snapshot: &Snapshot, pieces: &[Piece]) -> Arc<Snapshot> {
         fence: snapshot.fence.clone(),
         value: snapshot.value,
         serial: snapshot.serial,
-        layers,
+        layers: Arc::new(layers),
         content: snapshot.content,
         whole_at: snapshot.whole_at,
         background: snapshot.background,
@@ -2414,7 +2415,7 @@ impl Screen {
                             let drawn_seq = snapshot.seq;
                             super::render::trace(|| {
                                 let mut counted: Vec<(f32, LayerKind, usize)> = Vec::new();
-                                for layer in &source.layers {
+                                for layer in source.layers.iter() {
                                     match counted.iter_mut().find(|(px, kind, _)| *px == layer.px && *kind == layer.kind) {
                                         Some(entry) => entry.2 += 1,
                                         None => counted.push((layer.px, layer.kind, 1)),
@@ -2965,7 +2966,7 @@ mod tests {
                 fence: fence.clone(),
                 value: serial,
                 serial,
-                layers,
+                layers: Arc::new(layers),
                 content: Some(Rect::from_ltrb(-1e4, -1e4, 1e4, 1e4)),
                 whole_at: None,
                 background: Color4f::new(1.0, 1.0, 1.0, 1.0),
