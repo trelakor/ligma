@@ -374,8 +374,9 @@ fn write_buffer(device: &Device, recording: &Recording, overrides: &HashMap<u64,
         usage: BufferUsages::COPY_SRC,
         mapped_at_creation: true,
     });
-    {
-        let mut mapped = buffer.slice(..).get_mapped_range_mut().expect("mapped as it was made");
+    // Not mapped where there's no memory for it or the GPU was removed, which
+    // what handles the device's errors is told
+    if let Ok(mut mapped) = buffer.slice(..).get_mapped_range_mut() {
         let mut at = 0;
         for (image, block) in images() {
             let (row, width) = (image_row(image, block), (image.width * block) as usize);
