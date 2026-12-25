@@ -165,6 +165,41 @@ fn what_runs_shaders() {
     });
 }
 
+/// What shaders drew goes to files once none have run for a while, and is
+/// had from there as the view zooms in on them, with none run again
+#[test]
+fn what_shaders_drew() {
+    if super::software() {
+        return;
+    }
+    let test = "memory::what_shaders_drew";
+    let size = (1100, 900);
+    let (out, close) = (Look::new(-10.0, -10.0, 0.05, size), Look::new(-10.0, -10.0, 1.0, size));
+    open("scenes/shaders", true, |open| {
+        open.stage.forget();
+        let stage = open.start(close);
+        let shown = stage.still();
+        let kept = |stage: &super::Stage| ["KB of effects kept", "KB of effects in files"].map(|name| stage.sizes().iter().find(|(other, _)| *other == name).unwrap().1);
+        let until = Instant::now() + Duration::from_secs(5);
+        let [memory, files] = loop {
+            let kept = kept(stage);
+            if kept[0] == 0 || Instant::now() > until {
+                break kept;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        println!("{test}: {memory} KB of what shaders drew in memory, {files} KB in files");
+        assert!(memory == 0 && files > 0, "{test}: {memory} KB of what shaders drew is still in memory 5 s after they ran, {files} KB in files");
+        stage.look(out);
+        stage.still();
+        stage.sleep();
+        let ran = HOSTS[0].load(Ordering::SeqCst);
+        stage.look(close);
+        check(test, &stage.still(), "close up again", &shown, &Allow { most: 1, some: 0, line: 0 });
+        assert!(HOSTS[0].load(Ordering::SeqCst) == ran, "{test}: they ran again");
+    });
+}
+
 /// Effects one after the other on a node draw what they do one at a time,
 /// in the memory of the biggest, not of all of them
 #[test]

@@ -46,14 +46,55 @@ pub struct Results {
 pub type Kept = Arc<Mutex<Results>>;
 
 struct Full {
-    /// Compressed, or left as it is till the thread's idle, as one run
-    /// after another while an effect's edited replaces it each time
-    data: std::sync::Arc<Vec<u8>>,
-    raw: bool,
+    data: Pixels,
     width: u32,
     height: u32,
     scale: f32,
     used: u64,
+}
+
+#[derive(Clone)]
+enum Pixels {
+    /// As they are till the thread's idle, as one run after another while an
+    /// effect's edited replaces them each time
+    Raw(Arc<Vec<u8>>),
+    Compressed(Arc<Vec<u8>>),
+    /// Compressed, in a file once nothing's run for a while, as they're only
+    /// needed to show the node bigger or smaller
+    Put(Arc<Put>),
+}
+
+/// Bytes in a file of their own, which Windows removes as it's closed, also
+/// where Ligma's stopped before it could
+struct Put {
+    file: std::fs::File,
+    bytes: usize,
+}
+
+impl Put {
+    fn new(bytes: &[u8]) -> std::io::Result<Self> {
+        use std::io::Write;
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_FLAG_DELETE_ON_CLOSE;
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let name = format!("ligma-effect-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        let mut file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).share_mode(0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0).open(std::env::temp_dir().join(name))?;
+        file.write_all(bytes)?;
+        Ok(Self { file, bytes: bytes.len() })
+    }
+
+    fn read(&self) -> std::io::Result<Vec<u8>> {
+        use std::os::windows::fs::FileExt;
+        let mut bytes = vec![0; self.bytes];
+        let mut at = 0;
+        while at < bytes.len() {
+            match self.file.seek_read(&mut bytes[at..], at as u64)? {
+                0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+                read => at += read,
+            }
+        }
+        Ok(bytes)
+    }
 }
 
 /// Compressed results kept, past which the longest unused go, to be run
@@ -65,10 +106,10 @@ impl Full {
     /// about a quarter its size, so one left as it is for now doesn't put
     /// out others kept
     fn counted(&self) -> usize {
-        if self.raw {
-            self.data.len() / 4
-        } else {
-            self.data.len()
+        match &self.data {
+            Pixels::Raw(pixels) => pixels.len() / 4,
+            Pixels::Compressed(bytes) => bytes.len(),
+            Pixels::Put(put) => put.bytes,
         }
     }
 }
@@ -76,6 +117,15 @@ impl Full {
 impl Results {
     pub fn has(&self, key: &str) -> bool {
         self.kept.contains_key(key)
+    }
+
+    /// Bytes of them in memory, and in files
+    #[cfg(test)]
+    pub fn bytes(&self) -> [usize; 2] {
+        self.kept.values().fold([0; 2], |[memory, files], full| match &full.data {
+            Pixels::Raw(bytes) | Pixels::Compressed(bytes) => [memory + bytes.len(), files],
+            Pixels::Put(put) => [memory, files + put.bytes],
+        })
     }
 
     #[cfg(test)]
@@ -249,6 +299,7 @@ fn run(mut hosted: Hosted, jobs: Receiver<Job>, messages: Sender<Msg>, fetch: Fe
                     Ok(job) => job,
                     Err(RecvTimeoutError::Timeout) => {
                         hosted.rest();
+                        put_away(&kept);
                         continue;
                     }
                     Err(RecvTimeoutError::Disconnected) => break,
@@ -344,7 +395,7 @@ fn one(hosted: &mut Hosted, fetch: &Fetch, missing: &mut HashMap<String, (String
     let mut results = kept.lock().unwrap();
     results.clock += 1;
     let used = results.clock;
-    results.put(&job.key, Full { data: pixels.into(), raw: true, width: job.width, height: job.height, scale: job.scale, used });
+    results.put(&job.key, Full { data: Pixels::Raw(pixels.into()), width: job.width, height: job.height, scale: job.scale, used });
     img
 }
 
@@ -355,35 +406,67 @@ fn compress_one(kept: &Kept, older: bool) -> bool {
     let (key, pixels, used) = {
         let results = kept.lock().unwrap();
         let latest = results.clock;
-        let Some((key, full)) = results.kept.iter().find(|(_, full)| full.raw && !(older && full.used == latest)) else {
-            return false;
-        };
-        (key.clone(), full.data.clone(), full.used)
+        let raw = results.kept.iter().filter(|(_, full)| !(older && full.used == latest)).find_map(|(key, full)| match &full.data {
+            Pixels::Raw(pixels) => Some((key.clone(), pixels.clone(), full.used)),
+            _ => None,
+        });
+        let Some(raw) = raw else { return false };
+        raw
     };
     let compressed = lz4_flex::compress_prepend_size(&pixels);
     let mut results = kept.lock().unwrap();
     let Results { kept: all, bytes, .. } = &mut *results;
     // Unless it's been run again or used since
-    if let Some(full) = all.get_mut(&key).filter(|full| full.raw && full.used == used) {
+    if let Some(full) = all.get_mut(&key).filter(|full| matches!(full.data, Pixels::Raw(_)) && full.used == used) {
         *bytes = *bytes - full.counted() + compressed.len();
-        full.data = compressed.into();
-        full.raw = false;
+        full.data = Pixels::Compressed(compressed.into());
     }
     true
 }
 
+/// Puts what's kept compressed in files, one at a time so what draws isn't
+/// held up. What can't be stays in memory
+fn put_away(kept: &Kept) {
+    let compressed: Vec<(String, Arc<Vec<u8>>)> = {
+        let results = kept.lock().unwrap();
+        let of = |(key, full): (&String, &Full)| match &full.data {
+            Pixels::Compressed(bytes) => Some((key.clone(), bytes.clone())),
+            _ => None,
+        };
+        results.kept.iter().filter_map(of).collect()
+    };
+    for (key, bytes) in compressed {
+        let put = match Put::new(&bytes) {
+            Ok(put) => Arc::new(put),
+            Err(error) => {
+                log::warn!("native renderer: what effects drew stays in memory: {error}");
+                return;
+            }
+        };
+        // Unless it's gone or been run again since
+        if let Some(full) = kept.lock().unwrap().kept.get_mut(&key).filter(|full| matches!(&full.data, Pixels::Compressed(now) if Arc::ptr_eq(now, &bytes))) {
+            full.data = Pixels::Put(put);
+        }
+    }
+}
+
 /// What node `key`'s effects drew, as kept, for `width` pixels
 fn resize(kept: &Kept, key: &str, width: f64) -> Result<Img, String> {
-    let (data, raw, w, h, scale) = {
+    let (data, w, h, scale) = {
         let mut results = kept.lock().unwrap();
         results.clock += 1;
         let used = results.clock;
         let full = results.kept.get_mut(key).ok_or("not kept")?;
         full.used = used;
-        (full.data.clone(), full.raw, full.width, full.height, full.scale)
+        (full.data.clone(), full.width, full.height, full.scale)
     };
-    let unpacked = if raw { None } else { Some(lz4_flex::decompress_size_prepended(&data).map_err(|error| error.to_string())?) };
-    shrunk(unpacked.as_ref().unwrap_or(&data), w, h, scale, width)
+    let unpacked = |bytes: &[u8]| lz4_flex::decompress_size_prepended(bytes).map(Arc::new).map_err(|error| error.to_string());
+    let pixels = match data {
+        Pixels::Raw(pixels) => pixels,
+        Pixels::Compressed(bytes) => unpacked(&bytes)?,
+        Pixels::Put(put) => unpacked(&put.read().map_err(|error| error.to_string())?)?,
+    };
+    shrunk(&pixels, w, h, scale, width)
 }
 
 /// Times what effects drew, `width` by `height`, is halved to show `shown`

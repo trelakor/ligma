@@ -80,6 +80,8 @@ impl Painter {
             ("page images", self.page_images.len()),
             ("trees parked", self.parked.len()),
             ("effects kept", kept.count()),
+            ("KB of effects kept", kept.bytes()[0] >> 10),
+            ("KB of effects in files", kept.bytes()[1] >> 10),
             ("effects stale", kept.stale.len()),
             ("effects waiting", self.effects_waiting.len() + self.effects_later.len() + self.effects_due.len() + self.effects_new.len()),
             ("effects running", self.effects_running.len() + self.effects_again.len()),
