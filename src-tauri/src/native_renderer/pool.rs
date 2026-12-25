@@ -6,7 +6,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use windows::Win32::Foundation::HANDLE;
-use windows::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, GetThreadPriority, OpenThread, SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_LOWEST, THREAD_SET_LIMITED_INFORMATION};
+use windows::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, GetThreadPriority, OpenThread, SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_NORMAL, THREAD_SET_LIMITED_INFORMATION};
 
 type Task = Box<dyn FnOnce() + Send + 'static>;
 
@@ -55,6 +55,18 @@ enum Status {
 struct Shared {
     status: Mutex<Vec<Status>>,
     done: Condvar,
+}
+
+/// Runs `task` on one of the pool's threads and doesn't wait for it, as
+/// starting one of its own can take long on a busy computer
+pub fn later(task: impl FnOnce() + Send + 'static) {
+    let send = pool().lock().unwrap().clone();
+    let _ = send.send(Box::new(move || {
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+        }
+        let _ = std::panic::catch_unwind(AssertUnwindSafe(task));
+    }));
 }
 
 /// What `work` returns run on `threads` threads at once: the caller's and

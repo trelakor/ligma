@@ -6,17 +6,22 @@
 //! recording of your own
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use skia_safe::Rect;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HANDLE, HMODULE};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleExW, GetModuleHandleW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT};
+use windows::Win32::System::Threading::GetCurrentThread;
 
 use super::super::super::present::{CHANGES_SHOWN, HANDED_OVER, SHOWN};
 use super::super::super::rt::Value;
 use super::super::super::span::{Timed, PASSES};
-use super::super::super::tree::TOLD_APART;
-use super::super::{Counted, Painter, COUNTED, EDITS_LAST, FRAMES_FOR_DRAWING, TILES_DRAWN, WORK};
+use super::super::super::tree::{HASHED_ALONE, TOLD_APART};
+use super::super::{Counted, Painter, COUNTED, EDITS_LAST, FRAGMENTS_KEPT, FRAMES_FOR_DRAWING, TILES_DRAWN, WORK};
 use super::memory::gpu_used;
 use super::page::{Fields, Page};
 use super::picture::Picture;
@@ -535,6 +540,35 @@ fn times() {
     }
 }
 
+/// Threads of this program's own begun so far, not those of drivers and of
+/// Windows
+static BEGUN: AtomicUsize = AtomicUsize::new(0);
+
+#[link(name = "ntdll")]
+extern "system" {
+    fn NtQueryInformationThread(thread: HANDLE, class: u32, into: *mut usize, length: u32, needed: *mut u32) -> i32;
+}
+
+/// Called by Windows on each thread as it begins and ends
+#[used]
+#[link_section = ".CRT$XLD"]
+static BEGINS: unsafe extern "system" fn(*mut c_void, u32, *mut c_void) = begins;
+
+unsafe extern "system" fn begins(_: *mut c_void, reason: u32, _: *mut c_void) {
+    const DLL_THREAD_ATTACH: u32 = 2;
+    const WIN32_START_ADDRESS: u32 = 9;
+    if reason != DLL_THREAD_ATTACH {
+        return;
+    }
+    let (mut start, mut within) = (0usize, HMODULE::default());
+    NtQueryInformationThread(GetCurrentThread(), WIN32_START_ADDRESS, &mut start, size_of::<usize>() as u32, std::ptr::null_mut());
+    let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+    let _ = GetModuleHandleExW(flags, PCWSTR(start as *const u16), &mut within);
+    if GetModuleHandleW(None).is_ok_and(|own| own == within) {
+        BEGUN.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 /// A few copies, for tests to take a moment
 fn small() -> (Arc<Fixture>, Scene) {
     let fixture: Arc<Fixture> = Fixture::open(&data().join("scenes/dense.zip"));
@@ -640,6 +674,41 @@ fn thousands_of_areas_are_merged_by_where_they_are() {
 fn whats_brought_forward_is_shown_as_an_edit() {
     let [.., tiles] = work_of("reorder", 20);
     assert_eq!(tiles, 0, "tiles drawn for each step before it's shown");
+}
+
+/// Threads were started to hash many nodes and waited for, and one was to
+/// let go of units not drawn lately, which holds a change up for as long as
+/// other programs keep the computer busy
+#[test]
+fn an_edit_starts_no_threads() {
+    let began = BEGUN.load(Ordering::SeqCst);
+    std::thread::spawn(|| {}).join().unwrap();
+    assert!(BEGUN.load(Ordering::SeqCst) > began, "a thread begun isn't counted");
+    super::close();
+    let (fixture, scene) = small();
+    // Of more nodes than one thread hashes alone
+    let many = Scene::big(&fixture, 1, HASHED_ALONE + 1000);
+    let mut stage = Stage::open(&fixture, true, None);
+    let mut started = Vec::new();
+    for (index, (mut page, edit)) in edits(&scene, "", 3).into_iter().chain(edits(&many, "resize", 3)).enumerate() {
+        let look = if index == 0 { scene.look } else { edit.near };
+        stage.tab(&index.to_string()).send(&page.whole(), |header| look.put(header));
+        stage.rest(Till::Shown);
+        if index == 0 {
+            // For units only drawn that far away to be let go of
+            std::thread::sleep(FRAGMENTS_KEPT + Duration::from_millis(200));
+        }
+        let before = BEGUN.load(Ordering::SeqCst);
+        EDITS_LAST.lock().unwrap().replace(Instant::now());
+        for frame in edit.first.iter().chain(&edit.steps).chain(edit.turns.iter().take(2)) {
+            stage.send(frame, |header| edit.near.put(header));
+            stage.rest(Till::Shown);
+        }
+        EDITS_LAST.lock().unwrap().take();
+        started.push((edit.name, BEGUN.load(Ordering::SeqCst) - before));
+    }
+    println!("{started:?}");
+    assert!(started.iter().all(|(_, threads)| *threads == 0), "threads started during each: {started:?}");
 }
 
 /// Changes that took longer to take in than to come were all taken in

@@ -677,6 +677,9 @@ fn own_hash(node: &Node) -> (u64, u64) {
     (hasher.finish(), free)
 }
 
+/// Nodes hashed by the thread that takes them in alone
+pub(super) const HASHED_ALONE: usize = 16_384;
+
 /// Nested nodes drawn at most, against a tree that refers to itself
 pub(super) const DEPTH: u8 = 96;
 
@@ -1108,16 +1111,26 @@ impl Tree {
             Some((old, own)) if Arc::ptr_eq(old, node) || ***old == ***node => *own,
             _ => own_hash(node),
         };
-        let threads = super::cores().min(8);
-        // Not a change to a few thousand, as hashing them takes less than
-        // starting threads does, now and then for seconds
-        let owns: Vec<(u64, u64)> = if todo.len() < 16_384 || threads < 2 {
+        // Ten thousand nodes take a few milliseconds. Threads started for them
+        // took tens to begin with other programs keeping the computer busy
+        let owns: Vec<(u64, u64)> = if todo.len() < HASHED_ALONE {
             todo.iter().map(own).collect()
         } else {
-            std::thread::scope(|scope| {
-                let parts: Vec<_> = todo.chunks(todo.len().div_ceil(threads)).map(|part| scope.spawn(move || part.iter().map(own).collect::<Vec<(u64, u64)>>())).collect();
-                parts.into_iter().flat_map(|part| part.join().unwrap_or_default()).collect()
-            })
+            const PART: usize = 1024;
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let parts = super::pool::run(super::cores().min(super::pool::MOST), &|| {
+                let mut done = Vec::new();
+                loop {
+                    let at = next.fetch_add(PART, std::sync::atomic::Ordering::Relaxed);
+                    let Some(part) = todo.get(at..) else { return done };
+                    done.push((at, part.iter().take(PART).map(own).collect::<Vec<_>>()));
+                }
+            });
+            let mut owns = vec![(0, 0); todo.len()];
+            for (at, part) in parts.into_iter().flatten() {
+                owns[at..at + part.len()].copy_from_slice(&part);
+            }
+            owns
         };
         // A change that sends a node again under its id leaves what those
         // it's in draw as it was, which what units made of them goes by
@@ -3597,6 +3610,18 @@ mod tests {
     #[test]
     fn whats_worked_out_for_a_node_is_small() {
         assert!(size_of::<(u32, Info)>() <= 64, "{} bytes", size_of::<(u32, Info)>());
+    }
+
+    /// Several threads each hash some of many nodes
+    #[test]
+    fn hashes_go_to_the_nodes_they_are_of() {
+        let mut tree = Tree::new(Schema::bundled());
+        let ids = 0..HASHED_ALONE as u32 * 2 + 100;
+        for id in ids.clone() {
+            tree.forest.nodes.insert(id, Arc::new(Node { id, op: Op::Group, opacity: Some(id as f32), ..Node::default() }));
+        }
+        tree.renew(&rt::Applied { new_nodes: ids.clone().collect(), ..Default::default() }, None, &[]);
+        assert!(ids.into_iter().all(|id| tree.owns[&id] == own_hash(&tree.forest.nodes[&id])));
     }
 
     #[test]

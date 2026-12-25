@@ -5079,7 +5079,7 @@ impl Painter {
                 (std::mem::take(&mut encoder.scene), encoder.failed.take(), encoder.fell_back, encoder.take_pages())
             }
         };
-        // Let go of on a thread of their own, as a zoom leaves thousands
+        // Let go of on another thread, as a zoom leaves thousands
         // unused at once, which took hundreds of milliseconds to free
         let let_go = super::span::span("let go of fragments");
         // A few times a second, as looking over tens of thousands took a
@@ -5089,7 +5089,7 @@ impl Painter {
             let since = self.swept.checked_sub(FRAGMENTS_KEPT);
             let gone: Vec<Encoded> = fragments.extract_if(|_, encoded| since.is_some_and(|since| encoded.used <= since)).map(|(_, encoded)| encoded).collect();
             if gone.len() > 64 {
-                std::thread::spawn(move || drop(gone));
+                super::pool::later(move || drop(gone));
             }
         }
         drop(let_go);
@@ -7637,7 +7637,7 @@ impl Painter {
         // Units encoded for the last views: the next view after a rest this
         // long would encode again most of them anyway
         let fragments = std::mem::take(&mut self.fragments);
-        std::thread::spawn(move || drop(fragments));
+        super::pool::later(move || drop(fragments));
         self.release();
         self.spare.retain(|tex| Arc::strong_count(tex) > 1);
         self.asleep = true;
