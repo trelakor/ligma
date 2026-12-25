@@ -116,6 +116,21 @@ const CHUNK = `(self.rspackChunk_figma_web_bundler = self.rspackChunk_figma_web_
     (0,tell)(()=>all.viewer?.maxImageDecodeSizeForViewer());
     const copies = { viewer, publishDecodedImage(e,r,t){ return r?structuredClone(t):t } };
   },
+  17(e, t, n) {
+    n.d(t, { Images: () => Images, Layer: () => Layer });
+    const all = { Bindings: { findImagesUnder: (at, root) => root.flatMap((layer) => layer.hashes) }, Documents: { getMutableActiveDocument: () => ({}) } };
+    // Figma's own loading: done as all its downloads are
+    class Images {
+      unresolvedImagesUnder(e,t,n){ const r=n??all.Documents?.getMutableActiveDocument(); return all.Bindings?.findImagesUnder(r,e,t) }
+      loadAllImagesUnder(e,t,n,r=null,i,a={}){return Promise.all(e.map((layer)=>layer.downloads)).then(()=>({ totalImages: 0 }))}
+    }
+    // A layer, its images' hashes, and what draws it once they're loaded
+    class Layer {
+      constructor(hashes, draw) { this.hashes = hashes; this.draw = draw; this.images = new Images(); }
+      async loadImagesAndExport(e){await this.images.loadAllImagesUnder([this],0,"plugins.loadImagesAndExport");return this.draw(e)}
+      async loadImagesAndExportWithMetadata(e){await this.images.loadAllImagesUnder([this],0,"plugins.loadImagesAndExport");return{data:await this.draw(e)}}
+    }
+  },
 }]);`;
 
 // What runs in the page, each check by name
@@ -324,6 +339,152 @@ const CHECKS = async () => {
     await hook.imagesNeeded(() => [files[1].hash], "export");
     is(apart(await readTexture(textures[1], 1700, 1100), await texturedWhole(await wholeOf(files[1]))), 0, "apart from the whole");
   });
+  // Exports as Figma runs them, each drawn once the check says so. The hook's
+  // waits are run by the check too, so none takes as long as it's for
+  const { Images, Layer } = n(17);
+  const setTimer = window.setTimeout;
+  const stopTimer = window.clearTimeout;
+  let timers = new Map();
+  const later = async () => {
+    const due = [...timers.values()];
+    timers.clear();
+    for (const run of due) run();
+    // Whatever's made smaller, made
+    await wait(150);
+  };
+  const slowly = async (run) => {
+    timers = new Map();
+    window.setTimeout = (run, ms, ...rest) => {
+      if (!(ms >= 1000)) return setTimer(run, ms, ...rest);
+      const id = setTimer(() => {}, 0);
+      timers.set(id, () => run(...rest));
+      return id;
+    };
+    window.clearTimeout = (id) => (timers.delete(id), stopTimer(id));
+    try {
+      return await run();
+    } finally {
+      window.setTimeout = setTimer;
+      window.clearTimeout = stopTimer;
+    }
+  };
+  const signal = () => {
+    let done;
+    const told = new Promise((resolve, reject) => (done = { resolve, reject }));
+    return Object.assign(told, done);
+  };
+  const imaged = async (width = 1500, height = 900) => {
+    const file = await picture(width, height, { clear: true });
+    const { bitmap } = await decode(file);
+    const texture = textured(bitmap);
+    bitmap.close();
+    return { ...file, width, height, texture };
+  };
+  // Every pixel of the image as it's drawn, against what Figma alone draws
+  const sharp = async (image, drawn) => is(apart(drawn, await texturedWhole(await wholeOf(image))), 0, "apart from what Figma alone draws");
+  const drawnAs = (image) => readTexture(image.texture, image.width, image.height);
+  // For one under 1024 px, as larger ones get there in two steps
+  const small = async (image) => {
+    const least = await shrunk(image, 128);
+    is(apart(await readTexture(image.texture, ...real(least)), await texturedWhole(least)), 0, "apart from the 128 px copy");
+  };
+  for (const [name, start] of [
+    ["exportAsync", (layer) => layer.loadImagesAndExport({})],
+    ["an export with its size", async (layer) => (await layer.loadImagesAndExportWithMetadata({})).data],
+    ["Figma's Export button and copying as PNG", async (layer) => (await layer.images.loadAllImagesUnder([layer], 0, "menu"), layer.draw())],
+  ])
+    await check(`${name} draws whole images, however long after they're loaded`, () =>
+      slowly(async () => {
+        // One brought back, and one that's still whole as it's asked for
+        const image = await imaged();
+        const little = await imaged(700, 500);
+        await later();
+        const late = await imaged(700, 500);
+        const ready = signal();
+        const layer = new Layer([image.hash, little.hash, late.hash], async () => (await ready, [await drawnAs(image), await drawnAs(little), await drawnAs(late)]));
+        const exported = start(layer);
+        await wait(300);
+        for (let i = 0; i < 4; i++) await later();
+        ready.resolve();
+        const drawn = await exported;
+        for (const [i, one] of [image, little, late].entries()) await sharp(one, drawn[i]);
+      }),
+    );
+  await check("an export waits for its images, however slowly they come back", () =>
+    slowly(async () => {
+      const image = await imaged();
+      await later();
+      const coming = signal();
+      const { getImageByHash } = window.figma;
+      window.figma.getImageByHash = (hash) => ({ getBytesAsync: async () => (await coming, files.get(hash).slice()) });
+      try {
+        let done = false;
+        const exported = new Layer([image.hash], () => drawnAs(image)).loadImagesAndExport({}).finally(() => (done = true));
+        exported.catch(() => {});
+        await wait(100);
+        for (let i = 0; i < 4; i++) await later();
+        ok(!done, "it went on without them");
+        coming.resolve();
+        await sharp(image, await exported);
+      } finally {
+        window.figma.getImageByHash = getImageByHash;
+      }
+    }),
+  );
+  await check("an export fails if an image can't be had, rather than draw it small", () =>
+    slowly(async () => {
+      const image = await imaged();
+      await later();
+      const { getImageByHash } = window.figma;
+      window.figma.getImageByHash = () => ({ getBytesAsync: async () => { throw new Error("offline"); } });
+      let drew = false;
+      try {
+        await new Layer([image.hash], () => (drew = true)).loadImagesAndExport({}).then(() => { throw new Error("it didn't fail"); }, () => {});
+        ok(!drew, "it drew it");
+      } finally {
+        window.figma.getImageByHash = getImageByHash;
+      }
+      await sharp(image, await new Layer([image.hash], () => drawnAs(image)).loadImagesAndExport({}));
+    }),
+  );
+  await check("of two exports at once, the one still going keeps its images whole", () =>
+    slowly(async () => {
+      const [first, both, second] = [await imaged(1000, 700), await imaged(), await imaged()];
+      await later();
+      const ready = [signal(), signal()];
+      const one = new Layer([first.hash, both.hash], () => ready[0]).loadImagesAndExport({});
+      await wait(200);
+      const two = new Layer([both.hash, second.hash], async () => (await ready[1], [await drawnAs(both), await drawnAs(second)])).loadImagesAndExport({});
+      await wait(200);
+      ready[0].resolve();
+      await one;
+      for (let i = 0; i < 3; i++) await later();
+      await small(first);
+      ready[1].resolve();
+      const drawn = await two;
+      await sharp(both, drawn[0]);
+      await sharp(second, drawn[1]);
+    }),
+  );
+  await check("an export that fails, is cancelled or never draws an image leaves none whole", () =>
+    slowly(async () => {
+      for (const end of [(ready) => ready.reject(new Error("cancelled")), (ready) => ready.resolve()]) {
+        const image = await imaged(1000, 700);
+        await later();
+        const { restored } = hook.images;
+        const ready = signal();
+        const exported = new Layer([image.hash], () => ready).loadImagesAndExport({});
+        exported.catch(() => {});
+        await wait(300);
+        await later();
+        is(hook.images.restored - restored, 1, "brought back");
+        end(ready);
+        await exported.catch(() => {});
+        await later();
+        await small(image);
+      }
+    }),
+  );
   await check("a texture Ligma doesn't stand in for gets the whole", async () => {
     const file = await picture(1600, 1000);
     const { bitmap } = await decode(file);

@@ -2366,6 +2366,17 @@ onmessage = async (event) => {
         source: (source) => source.replace(/ImageIo:\(\)=>([\w$]+\.[\w$]+),/, "ImageIo:()=>window.__ligmaHook?.imageIo?.($1)??$1,"),
       },
       {
+        // Figma's exports of a layer, for plugins and its own tools, from
+        // before its images are loaded till it's done or has failed
+        many: true,
+        match: (source) => /\basync loadImagesAndExport\([\w$]+\)\{/.test(source),
+        source: (source) =>
+          source.replace(
+            /\basync (loadImagesAndExport(?:WithMetadata)?)\(([\w$]+)\)\{/g,
+            "$1(...a){const run=()=>this.__ligma_$1(...a),h=window.__ligmaHook;return h?.exporting?h.exporting(run):run()}async __ligma_$1($2){",
+          ),
+      },
+      {
         // Before Figma draws layers for an export or a thumbnail
         match: (source) => source.includes("loadAllImagesUnder(") && source.includes("unresolvedImagesUnder(") && source.includes("findImagesUnder("),
         source: (source) => {
@@ -2378,7 +2389,7 @@ onmessage = async (event) => {
               // Named so as not to hide the module's own names, which the
               // two found above are
               `__ligmaImagesUnder(__ligmaRoot,__ligmaKinds,__ligmaDoc){const __ligmaAt=__ligmaDoc??${documents}?.getMutableActiveDocument();return __ligmaAt&&${bindings}?.findImagesUnder(__ligmaAt,__ligmaRoot,__ligmaKinds)||[]}` +
-              `loadAllImagesUnder(...a){const p=this.__ligmaLoadAllImagesUnder(...a),h=window.__ligmaHook;return h?.imagesNeeded?p.then(r=>h.imagesNeeded(()=>this.__ligmaImagesUnder(a[0],a[1],a[4]),a[2]).then(()=>r,()=>r)):p}` +
+              `loadAllImagesUnder(...a){const p=this.__ligmaLoadAllImagesUnder(...a),h=window.__ligmaHook;return h?.imagesNeeded?p.then(r=>h.imagesNeeded(()=>this.__ligmaImagesUnder(a[0],a[1],a[4]),a[2]).then(()=>r)):p}` +
               `__ligmaLoadAllImagesUnder(${params}){`,
           );
         },
@@ -2432,7 +2443,7 @@ onmessage = async (event) => {
         height: { value: size.height },
         usage: { value: descriptor.usage },
       });
-      const image = { device: this, descriptor, size, texture: null, version: 0, pending: null, copied: null, decode: null, timer: 0 };
+      const image = { device: this, descriptor, size, texture: null, version: 0, pending: null, copied: null, decode: null, timer: 0, wantedBy: new Set() };
       images.set(standIn, image);
       collected.register(standIn, image);
       return standIn;
@@ -2442,6 +2453,7 @@ onmessage = async (event) => {
       clearTimeout(image.timer);
       release(image.pending);
       image.pending = null;
+      unwanted(image);
     });
     const full = (image, bitmap) => bitmap.width === image.size.width && bitmap.height === image.size.height;
     // Whether what's kept of an image is smaller than it
@@ -2476,6 +2488,7 @@ onmessage = async (event) => {
       if (image.texture) return image.texture;
       const pending = image.pending;
       image.pending = null;
+      unwanted(image);
       clearTimeout(image.timer);
       if (pending) hook.images.drawn++;
       if (smallerKept(image, pending)) hook.images.fromSafety++;
@@ -2513,6 +2526,7 @@ onmessage = async (event) => {
         clearTimeout(image.timer);
         release(image.pending);
         image.pending = null;
+        unwanted(image);
         image.texture?.destroy();
       }
       freeSoon(image?.device ?? madeBy.get(this));
@@ -2534,8 +2548,10 @@ onmessage = async (event) => {
         (destination.mipLevel ?? 0) === 0
       );
     };
-    // What's kept of the image made no more than `most` pixels across
+    // What's kept of the image made no more than `most` pixels across, unless
+    // an export is yet to draw it
     const keepSmaller = (image, most) => {
+      if (image.wantedBy.size) return;
       const pending = image.pending;
       const { width, height } = pending?.bitmap ? pixels(pending.bitmap) : image.size;
       const scale = pending && most / Math.max(width, height);
@@ -2563,7 +2579,7 @@ onmessage = async (event) => {
         colorSpaceConversion: "none",
       }).then(
         (small) => {
-          if (image.pending !== pending) return close.call(small);
+          if (image.pending !== pending || image.wantedBy.size) return close.call(small);
           keep(small);
           // Bytes become a bitmap, copied in as Figma's bitmaps are
           image.pending = { source: pending.source ?? {}, destination: pending.destination, copySize: pending.copySize, bitmap: small };
@@ -2598,12 +2614,37 @@ onmessage = async (event) => {
       image.copied = { source: {}, destination };
       shrinkLater(image);
     };
+    // Exports under way, each with the images it's yet to draw, which stay
+    // whole till it has or it's over, however long that takes
+    const exporting = new Set();
+    // Those Figma's own code draws, which doesn't say when it's done
+    const unending = { images: new Set() };
+    const unwanted = (image) => {
+      for (const one of image.wantedBy) one.images.delete(image);
+      image.wantedBy.clear();
+    };
+    hook.exporting = async (run) => {
+      const one = { images: new Set() };
+      exporting.add(one);
+      try {
+        return await run();
+      } finally {
+        exporting.delete(one);
+        for (const image of one.images) {
+          image.wantedBy.delete(one);
+          if (image.pending && !image.wantedBy.size) shrinkLater(image);
+        }
+        one.images.clear();
+      }
+    };
+    // Those whose hash isn't known yet
+    const naming = new Set();
     // An image Figma decoded, found by its hash before an export
     const remember = (image, decode) => {
       if (!decode || image.decode) return;
       image.decode = decode;
       const ref = new WeakRef(image);
-      decode.hash.then(
+      const named = decode.hash.then(
         (hash) => {
           const list = (byHash.get(hash) ?? []).filter((r) => r.deref());
           list.push(ref);
@@ -2611,6 +2652,8 @@ onmessage = async (event) => {
         },
         () => {},
       );
+      naming.add(named);
+      named.then(() => naming.delete(named));
     };
     // One made smaller, copied to a texture that isn't kept as a stand-in,
     // as big as it says it is, and again once it's been decoded whole
@@ -2656,8 +2699,9 @@ onmessage = async (event) => {
 
     // Images under the layers Figma is about to draw, at full size again
     // where kept or made smaller. Figma's own decoder decodes them, as it
-    // did at first, from the file's bytes. Given up on after `RESTORE_WAIT`
-    // ms, for Figma to go ahead as it would have
+    // did at first, from the file's bytes. An export waits for them as it
+    // does for Figma's downloads, and fails if one can't be had, rather than
+    // draw it smaller. Previews don't wait for more than `RESTORE_WAIT` ms
     const RESTORE_WAIT = 15000;
     // An image decoded again, whole, as a bitmap of `size`
     const again = async (decode, size) => {
@@ -2685,7 +2729,7 @@ onmessage = async (event) => {
       const smaller = image.texture ? !full(image, image.texture) : smallerKept(image, image.pending);
       if (!smaller || !image.decode || !io?.__ligmaDecode) return;
       const bitmap = await again(image.decode, image.size);
-      if (!bitmap) return;
+      if (!bitmap) throw new Error("Ligma: an image couldn't be brought back whole");
       if (image.texture && image.copied) {
         // Bind groups made with the smaller one keep it till they're gone
         keep(bitmap);
@@ -2701,6 +2745,8 @@ onmessage = async (event) => {
     hook.imagesNeeded = async (hashesUnder, reason) => {
       // Thumbnails and previews are drawn with Figma's smaller decodes
       const small = /thumb|preview/i.test(String(reason));
+      const by = exporting.size && /loadImagesAndExport/.test(String(reason)) ? [...exporting] : [unending];
+      if (!small) await Promise.all(naming);
       let hashes = [];
       try {
         hashes = hashesUnder() ?? [];
@@ -2708,10 +2754,17 @@ onmessage = async (event) => {
       const work = [];
       for (const hash of hashes) for (const ref of byHash.get(hash) ?? []) {
         const image = ref.deref();
-        if (image && (!small || Math.max(image.size.width, image.size.height) <= THUMBNAIL)) work.push(restore(image).catch(() => {}));
+        if (!image || (small && Math.max(image.size.width, image.size.height) > THUMBNAIL)) continue;
+        if (!small && !image.texture)
+          for (const one of by) {
+            if (one !== unending && !exporting.has(one)) continue;
+            one.images.add(image);
+            image.wantedBy.add(one);
+          }
+        work.push(restore(image));
       }
-      if (!work.length) return;
-      await Promise.race([Promise.all(work), new Promise((resolve) => setTimeout(resolve, RESTORE_WAIT))]);
+      if (!small) return void (await Promise.all(work));
+      if (work.length) await Promise.race([Promise.allSettled(work), new Promise((resolve) => setTimeout(resolve, RESTORE_WAIT))]);
     };
 
     // The whole of an image written as bytes, rows packed, kept like a
