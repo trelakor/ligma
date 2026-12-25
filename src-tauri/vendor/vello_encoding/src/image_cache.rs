@@ -2,59 +2,39 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 use crate::Lately;
-use guillotiere::{AllocId, AtlasAllocator, size2};
 use peniko::ImageData;
+use std::cmp::Reverse;
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
 
-const DEFAULT_ATLAS_SIZE: i32 = 1024;
-const MAX_ATLAS_SIZE: i32 = 8192;
-const EVICT_AFTER_GENERATIONS: u64 = 2;
+const DEFAULT_ATLAS_SIZE: u32 = 1024;
+const MAX_ATLAS_SIZE: u32 = 8192;
+
+/// Ligma: what the atlas's sides are multiples of
+const STEP: u32 = 256;
+
+/// Ligma: pixels of an atlas that's kept however little of it's needed, as
+/// making one takes longer than its memory's worth
+const SMALL: u32 = 1 << 20;
 
 #[derive(Default)]
 pub struct Images<'a> {
-    /// Width of the square image atlas texture.
+    /// Width of the image atlas texture.
     pub width: u32,
-    /// Height of the square image atlas texture.
+    /// Height of the image atlas texture.
     pub height: u32,
-    /// Number of resident images evicted during the current resolve pass.
-    ///
-    /// This is only used for renderer-side debug logging.
-    pub evicted: usize,
     /// Images that must be uploaded in the current resolve pass, with atlas locations.
     pub images: &'a [(ImageData, u32, u32)],
 }
 
-#[derive(Clone)]
-struct ResidentImage {
-    image: ImageData,
-    alloc_id: AllocId,
-    x: u32,
-    y: u32,
-    dirty: bool,
-    last_used_generation: u64,
-}
-
-/// Ligma: pixels of an atlas that's kept however little of it's needed, as
-/// making one takes longer than its memory's worth
-const SMALL: i64 = 1 << 20;
-
+/// Ligma: packed afresh each render with only the images it draws, so what
+/// earlier ones drew doesn't crowd them out
 pub(crate) struct ImageCache {
-    atlas: AtlasAllocator,
-    /// Maximum side length for the square image atlas texture.
-    max_size: i32,
-    /// Monotonic counter for resolve passes, used to track when resident images were last used.
-    generation: u64,
-    /// Number of resident images evicted during the current resolve pass.
-    ///
-    /// This is exposed through [`Images::evicted`] for renderer-side debug logging, and also
-    /// prevents repeated stale-eviction scans during the same resolve pass.
-    evicted_in_resolve: usize,
-    /// Ligma: the widest and highest image and the pixels of all of them
+    width: u32,
+    height: u32,
+    /// The widest and highest image and the pixels of the smallest atlas
     lately: Lately<3>,
-    /// Map from image blob id to atlas residency.
-    map: HashMap<u64, ResidentImage>,
-    /// Images that must be uploaded in the current resolve pass, with atlas locations.
+    /// Where each image is, by its blob's id
+    places: HashMap<u64, (u32, u32)>,
     images: Vec<(ImageData, u32, u32)>,
 }
 
@@ -66,327 +46,94 @@ impl Default for ImageCache {
 
 impl ImageCache {
     pub(crate) fn new() -> Self {
-        Self::new_with_sizes(DEFAULT_ATLAS_SIZE, MAX_ATLAS_SIZE)
-    }
-
-    fn new_with_sizes(initial_size: i32, max_size: i32) -> Self {
         Self {
-            atlas: AtlasAllocator::new(size2(initial_size, initial_size)),
-            max_size,
-            generation: 0,
-            evicted_in_resolve: 0,
+            width: DEFAULT_ATLAS_SIZE,
+            height: DEFAULT_ATLAS_SIZE,
             lately: Lately::default(),
-            map: HashMap::default(),
+            places: HashMap::default(),
             images: Vec::default(),
         }
     }
 
-    pub(crate) fn begin_resolve(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
-        self.evicted_in_resolve = 0;
+    /// Packs `images`, the highest first, in the atlas there is where they
+    /// fit it and it's little bigger than renders needed lately, else in one
+    /// as small as holds them, and what renders needed lately
+    pub(crate) fn pack<'a>(&mut self, images: impl Iterator<Item = &'a ImageData>) {
+        self.places.clear();
         self.images.clear();
-        // Ligma: packed afresh each frame with only the images it draws, so
-        // what earlier frames drew doesn't crowd it out, at the size the last
-        // frame needed, or no more than twice what's been needed lately
-        let used = self.map.values().map(|resident| &resident.image).fold([0; 3], |[width, height, pixels]: [u32; 3], image| {
-            [width.max(image.width), height.max(image.height), pixels.saturating_add(image.width * image.height)]
-        });
-        let [width, height, pixels] = self.lately.most(used);
-        let size = self.atlas.size();
-        let mut size = (size.width, size.height);
-        loop {
-            let smaller = shrunk(size);
-            let fits = smaller.0 >= width as i32 && smaller.1 >= height as i32 && smaller.0 as i64 * smaller.1 as i64 >= 2 * pixels as i64;
-            if smaller == size || !fits || size.0 as i64 * size.1 as i64 <= SMALL {
-                break;
-            }
-            size = smaller;
+        let mut images: Vec<_> = images.collect();
+        images.sort_unstable_by_key(|image| (Reverse((image.height, image.width)), image.data.id()));
+        images.dedup_by_key(|image| image.data.id());
+        let side = |most: u32| (most.div_ceil(STEP) * STEP).clamp(DEFAULT_ATLAS_SIZE, MAX_ATLAS_SIZE);
+        let root = |pixels: u64| (pixels as f64).sqrt().ceil() as u32;
+        let widest = images.iter().map(|image| image.width).max().unwrap_or(0);
+        let highest = images.first().map_or(0, |image| image.height);
+        let pixels = images.iter().map(|image| u64::from(image.width) * u64::from(image.height)).sum();
+        let width = side(widest.max(root(pixels)));
+        let (mut places, mut height) = laid(&images, width);
+        let [wide, high, needed] = self.lately.most([widest, highest, width * side(height)]);
+        if self.width != width {
+            (places, height) = laid(&images, self.width);
         }
-        self.map.clear();
-        self.atlas = AtlasAllocator::new(size2(size.0, size.1));
+        let fits = widest <= self.width && height <= self.height;
+        if !fits || self.width * self.height > (needed / 4 * 5).max(SMALL) {
+            self.width = side(wide.max(root(needed.into())));
+            (places, height) = laid(&images, self.width);
+            self.height = side(height.max(high).max(needed / self.width));
+        }
+        for (image, (x, y)) in images.into_iter().zip(places) {
+            if image.width <= self.width && y + image.height <= self.height {
+                self.places.insert(image.data.id(), (x, y));
+                self.images.push((image.clone(), x, y));
+            }
+        }
     }
 
-    pub(crate) fn restart_resolve_pass(&mut self) {
-        self.images.clear();
-        let previous_generation = self.generation.wrapping_sub(1);
-        for resident in self.map.values_mut() {
-            if resident.last_used_generation == self.generation {
-                resident.last_used_generation = previous_generation;
-            }
-        }
+    /// Where `image` is of those packed, None if there was no room for it
+    pub(crate) fn place(&self, image: &ImageData) -> Option<(u32, u32)> {
+        self.places.get(&image.data.id()).copied()
     }
 
     pub(crate) fn images(&self) -> Images<'_> {
         Images {
-            width: self.atlas.size().width as u32,
-            height: self.atlas.size().height as u32,
-            evicted: self.evicted_in_resolve,
+            width: self.width,
+            height: self.height,
             images: &self.images,
         }
     }
+}
 
-    pub(crate) fn bump_size(&mut self) -> bool {
-        let size = self.atlas.size();
-        let mut size = (size.width, size.height);
-        loop {
-            let next = grown(size, self.max_size);
-            if next == size {
-                return false;
-            }
-            size = next;
-            if self.repack_to_size(size.0, size.1) {
-                self.images.clear();
-                return true;
-            }
-        }
-    }
-
-    pub(crate) fn get_or_insert(&mut self, image: &ImageData) -> Option<(u32, u32)> {
-        match self.map.entry(image.data.id()) {
-            Entry::Occupied(mut occupied) => {
-                let resident = occupied.get_mut();
-                let xy = (resident.x, resident.y);
-                if resident.last_used_generation != self.generation {
-                    resident.last_used_generation = self.generation;
-                    if resident.dirty {
-                        self.images
-                            .push((resident.image.clone(), resident.x, resident.y));
-                    }
+/// Ligma: where each of `images` goes in an atlas `width` wide, each as low
+/// as it fits over those before, and how high that makes it
+fn laid(images: &[&ImageData], width: u32) -> (Vec<(u32, u32)>, u32) {
+    // Where each step along the top of what's laid starts, and how high it is
+    let mut steps = vec![(0, 0)];
+    let mut highest = 0;
+    let places = images
+        .iter()
+        .map(|image| {
+            let wide = image.width.clamp(1, width);
+            let mut best = (u32::MAX, 0);
+            for (index, &(x, top)) in steps.iter().enumerate() {
+                if x + wide > width {
+                    break;
                 }
-                Some(xy)
+                if top >= best.0 {
+                    continue;
+                }
+                let y = steps[index..].iter().take_while(|step| step.0 < x + wide).map(|step| step.1).max().unwrap_or(0);
+                best = best.min((y, x));
             }
-            Entry::Vacant(vacant) => {
-                let alloc = self
-                    .atlas
-                    .allocate(size2(image.width as _, image.height as _))?;
-                let x = alloc.rectangle.min.x as u32;
-                let y = alloc.rectangle.min.y as u32;
-                let resident = ResidentImage {
-                    image: image.clone(),
-                    alloc_id: alloc.id,
-                    x,
-                    y,
-                    dirty: true,
-                    last_used_generation: self.generation,
-                };
-                self.images.push((image.clone(), x, y));
-                vacant.insert(resident);
-                Some((x, y))
-            }
-        }
-    }
-
-    pub(crate) fn finish_resolve(&mut self) {
-        for resident in self.map.values_mut() {
-            if resident.last_used_generation == self.generation {
-                resident.dirty = false;
-            }
-        }
-    }
-
-    pub(crate) fn mark_dirty(&mut self, image: &ImageData) {
-        if let Some(resident) = self.map.get_mut(&image.data.id()) {
-            resident.dirty = true;
-        }
-    }
-
-    pub(crate) fn can_fit_image(&self, image: &ImageData) -> bool {
-        image.width <= self.atlas.size().width as u32
-            && image.height <= self.atlas.size().height as u32
-    }
-
-    pub(crate) fn evict_stale_entries(&mut self) -> bool {
-        if self.evicted_in_resolve != 0 {
-            return false;
-        }
-        let Some(stale_before) = self.generation.checked_sub(EVICT_AFTER_GENERATIONS) else {
-            return false;
-        };
-        for (_id, resident) in self
-            .map
-            .extract_if(|_, resident| resident.last_used_generation < stale_before)
-        {
-            self.atlas.deallocate(resident.alloc_id);
-            self.evicted_in_resolve += 1;
-        }
-        self.evicted_in_resolve != 0
-    }
-
-    fn repack_to_size(&mut self, width: i32, height: i32) -> bool {
-        let mut atlas = AtlasAllocator::new(size2(width, height));
-        let mut entries: Vec<_> = self.map.iter().collect();
-        entries.sort_by_key(|(id, _)| *id);
-        let mut map = HashMap::with_capacity(self.map.len());
-        for (id, resident) in entries {
-            let Some(alloc) =
-                atlas.allocate(size2(resident.image.width as _, resident.image.height as _))
-            else {
-                return false;
-            };
-            let mut resident = resident.clone();
-            resident.alloc_id = alloc.id;
-            resident.x = alloc.rectangle.min.x as u32;
-            resident.y = alloc.rectangle.min.y as u32;
-            resident.dirty = true;
-            map.insert(*id, resident);
-        }
-        self.atlas = atlas;
-        self.map = map;
-        true
-    }
-}
-
-/// Ligma: the atlas half as big again, its shorter side grown, rather than
-/// twice as wide and high, so it's no more than half as big again as it
-/// needs to be
-fn grown((width, height): (i32, i32), max: i32) -> (i32, i32) {
-    let step = |side: i32| ((side + side / 2 + 255) / 256 * 256).min(max);
-    if width <= height && width < max { (step(width), height) } else if height < max { (width, step(height)) } else { (width, height) }
-}
-
-/// Ligma: the size `grown` came from, no less than the atlas starts at
-fn shrunk((width, height): (i32, i32)) -> (i32, i32) {
-    let step = |side: i32| ((side * 2 / 3) / 256 * 256).max(DEFAULT_ATLAS_SIZE);
-    if height > width || (height == width && height > DEFAULT_ATLAS_SIZE) { (width, step(height)) } else { (step(width), height) }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use peniko::{Blob, ImageAlphaType, ImageFormat};
-    use std::sync::Arc;
-
-    fn image(id_byte: u8, width: u32, height: u32) -> ImageData {
-        let len = (width * height * 4) as usize;
-        ImageData {
-            data: Blob::new(Arc::new(vec![id_byte; len])),
-            format: ImageFormat::Rgba8,
-            width,
-            height,
-            alpha_type: ImageAlphaType::Alpha,
-        }
-    }
-
-    #[test]
-    fn atlas_size_persists_after_growth() {
-        let mut cache = ImageCache::new_with_sizes(16, 64);
-        assert_eq!(cache.atlas.size().width, 16);
-        assert!(cache.bump_size());
-        assert_eq!(cache.atlas.size().width, 32);
-        cache.begin_resolve();
-        assert_eq!(cache.atlas.size().width, 32);
-    }
-
-    #[test]
-    fn resident_entries_are_reused_across_resolves() {
-        let mut cache = ImageCache::new_with_sizes(32, 64);
-        let image = image(7, 8, 8);
-
-        cache.begin_resolve();
-        let first = cache.get_or_insert(&image).unwrap();
-        assert_eq!(cache.images.len(), 1);
-        cache.finish_resolve();
-
-        cache.begin_resolve();
-        let second = cache.get_or_insert(&image).unwrap();
-        assert_eq!(first, second);
-        assert_eq!(cache.images.len(), 0);
-        assert_eq!(cache.map.len(), 1);
-    }
-
-    #[test]
-    fn marked_dirty_resident_entries_are_uploaded_again() {
-        let mut cache = ImageCache::new_with_sizes(32, 64);
-        let image = image(7, 8, 8);
-
-        cache.begin_resolve();
-        let first = cache.get_or_insert(&image).unwrap();
-        cache.finish_resolve();
-
-        cache.mark_dirty(&image);
-        cache.begin_resolve();
-        let second = cache.get_or_insert(&image).unwrap();
-        assert_eq!(first, second);
-        assert_eq!(cache.images.len(), 1);
-        assert_eq!(cache.images[0].0.data.id(), image.data.id());
-        assert_eq!((cache.images[0].1, cache.images[0].2), first);
-        cache.finish_resolve();
-
-        cache.begin_resolve();
-        assert_eq!(cache.get_or_insert(&image), Some(first));
-        assert_eq!(cache.images.len(), 0);
-    }
-
-    #[test]
-    fn marked_dirty_unused_entries_stay_dirty() {
-        let mut cache = ImageCache::new_with_sizes(32, 64);
-        let image = image(7, 8, 8);
-
-        cache.begin_resolve();
-        let xy = cache.get_or_insert(&image).unwrap();
-        cache.finish_resolve();
-
-        cache.mark_dirty(&image);
-        cache.begin_resolve();
-        cache.finish_resolve();
-
-        cache.begin_resolve();
-        assert_eq!(cache.get_or_insert(&image), Some(xy));
-        assert_eq!(cache.images.len(), 1);
-    }
-
-    #[test]
-    fn stale_entries_can_be_evicted_under_pressure() {
-        let mut cache = ImageCache::new_with_sizes(16, 16);
-        let image_a = image(1, 10, 10);
-        let image_b = image(2, 10, 10);
-
-        cache.begin_resolve();
-        assert!(cache.get_or_insert(&image_a).is_some());
-
-        cache.begin_resolve();
-
-        cache.begin_resolve();
-        cache.begin_resolve();
-        assert!(cache.get_or_insert(&image_b).is_none());
-        assert!(cache.evict_stale_entries());
-        assert!(cache.get_or_insert(&image_b).is_some());
-        assert!(!cache.map.contains_key(&image_a.data.id()));
-    }
-
-    #[test]
-    fn stale_entries_are_evicted_at_most_once_per_resolve() {
-        let mut cache = ImageCache::new_with_sizes(32, 32);
-        let image_a = image(1, 8, 8);
-        let image_b = image(2, 8, 8);
-
-        cache.begin_resolve();
-        assert!(cache.get_or_insert(&image_a).is_some());
-        cache.finish_resolve();
-
-        cache.begin_resolve();
-        assert!(cache.get_or_insert(&image_b).is_some());
-        cache.finish_resolve();
-
-        cache.begin_resolve();
-        cache.begin_resolve();
-        cache.begin_resolve();
-
-        assert!(cache.evict_stale_entries());
-        assert!(!cache.evict_stale_entries());
-    }
-
-    #[test]
-    fn failed_repack_leaves_existing_residency_unchanged() {
-        let mut cache = ImageCache::new_with_sizes(16, 16);
-        let image = image(1, 12, 12);
-
-        cache.begin_resolve();
-        let xy = cache.get_or_insert(&image).unwrap();
-
-        assert!(!cache.repack_to_size(8, 8));
-        assert_eq!(cache.atlas.size().width, 16);
-        assert_eq!(cache.get_or_insert(&image), Some(xy));
-        assert_eq!(cache.map.len(), 1);
-    }
+            let (y, x) = best;
+            let end = x + wide;
+            let from = steps.partition_point(|step| step.0 < x);
+            let to = steps.partition_point(|step| step.0 < end);
+            // The last it covers shows past its end
+            let past = (end < width && steps.get(to).is_none_or(|step| step.0 > end)).then(|| (end, steps[to - 1].1));
+            steps.splice(from..to, [Some((x, y + image.height)), past].into_iter().flatten());
+            highest = highest.max(y + image.height);
+            (x, y)
+        })
+        .collect();
+    (places, highest)
 }

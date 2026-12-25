@@ -709,20 +709,10 @@ impl Renderer {
         image: &ImageData,
         texture: Option<wgpu::TexelCopyTextureInfoBase<wgpu::Texture>>,
     ) -> Option<wgpu::TexelCopyTextureInfoBase<wgpu::Texture>> {
-        self.resolver.mark_image_dirty(image);
         match texture {
             Some(texture) => self.engine.image_overrides.insert(image.data.id(), texture),
             None => self.engine.image_overrides.remove(&image.data.id()),
         }
-    }
-
-    /// Marks `image` as dirty in the atlas cache, so its override texture will be recopied on
-    /// the next render that uses it.
-    ///
-    /// Call this for any `image` whose existing override texture has changed since the last render.
-    /// Otherwise, stale image data from the atlas may be used.
-    pub fn mark_override_image_dirty(&mut self, image: &ImageData) {
-        self.resolver.mark_image_dirty(image);
     }
 
     /// Register a [`wgpu::Texture`] with Vello, to allow drawing GPU-resident data.

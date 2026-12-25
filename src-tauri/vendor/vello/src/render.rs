@@ -241,26 +241,14 @@ impl Render {
         };
         if !matches!(atlas_proxy_action, AtlasProxyAction::Reused)
             || !images.images.is_empty()
-            || images.evicted != 0
         {
-            if images.evicted == 0 {
-                log::debug!(
-                    "image atlas {}x{}: {:?}, {} upload(s)",
-                    atlas_width,
-                    atlas_height,
-                    atlas_proxy_action,
-                    images.images.len()
-                );
-            } else {
-                log::debug!(
-                    "image atlas {}x{}: {:?}, {} upload(s), {} eviction(s)",
-                    atlas_width,
-                    atlas_height,
-                    atlas_proxy_action,
-                    images.images.len(),
-                    images.evicted
-                );
-            }
+            log::debug!(
+                "image atlas {}x{}: {:?}, {} upload(s)",
+                atlas_width,
+                atlas_height,
+                atlas_proxy_action,
+                images.images.len()
+            );
         }
         for image in images.images {
             recording.write_image(image_atlas, image.1, image.2, image.0.clone());

@@ -50,11 +50,6 @@ path = "src/lib.rs"
 version = "1.25.0"
 features = ["derive"]
 
-[dependencies.guillotiere]
-version = "0.7.0"
-features = ["std"]
-default-features = false
-
 [dependencies.peniko]
 version = "0.6.1"
 default-features = true

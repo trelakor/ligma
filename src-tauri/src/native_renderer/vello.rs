@@ -5902,6 +5902,45 @@ mod tests {
     use super::*;
     use kurbo::Shape as _;
 
+    /// The atlas a render's images go in is little bigger than they are, in
+    /// whichever order they come and whatever renders before it drew. It's
+    /// not made again for each render as they take turns
+    #[test]
+    fn atlas_fits_its_images() {
+        let mut resolver = vello::low_level::vello_encoding::Resolver::new();
+        let mut seed = 7u64;
+        let mut random = |most: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % most
+        };
+        let mut scene = |count: usize, most: u64| {
+            let mut scene = vello::Scene::new();
+            let mut pixels = 0;
+            for _ in 0..count {
+                let (width, height) = ((40 + random(most)) as u32, (40 + random(most)) as u32);
+                pixels += u64::from(width * height);
+                let data = ImageData { data: peniko::Blob::new(Arc::new([0u8; 0])), format: peniko::ImageFormat::Rgba8, alpha_type: peniko::ImageAlphaType::AlphaPremultiplied, width, height };
+                scene.draw_image(&data, Affine::IDENTITY);
+            }
+            (scene, pixels)
+        };
+        let scenes = [scene(60, 900), scene(12, 1500), scene(200, 300), scene(5, 2000)];
+        let (mut packed, mut sizes) = (Vec::new(), Vec::new());
+        for round in 0..3 {
+            for (index, (scene, pixels)) in scenes.iter().enumerate() {
+                let (_, _, images) = resolver.resolve(scene.encoding(), &mut packed);
+                let area = u64::from(images.width * images.height);
+                println!("atlas {}x{} for {} Kpx of images", images.width, images.height, pixels >> 10);
+                assert!(area >= *pixels, "images are left out");
+                if round == 0 && index == 0 {
+                    assert!(area * 10 <= pixels * 13, "an atlas of {area} pixels for {pixels} of images");
+                }
+                sizes.push((images.width, images.height));
+            }
+        }
+        assert!(sizes[4..].windows(2).all(|two| two[0] == two[1]), "the atlas is made again as renders take turns: {sizes:?}");
+    }
+
     /// What covers some of a grid's cells, whichever they are, is outlined
     /// once around, corners that touch and holes too
     #[test]
