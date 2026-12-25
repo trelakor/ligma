@@ -1517,9 +1517,51 @@ pub struct Fragment {
     /// Whether its unit blends, so the clips it's in that cut it are drawn
     /// in it, softly, not by the view
     pub soft: bool,
+    /// Where it's all in one layer, or blurred, what it draws but for by how
+    /// much (see `Tree::worn`), and for a layer, where its opacity is in the
+    /// scene's draw data
+    pub worn: Option<(u64, Option<usize>)>,
 }
 
+/// An opacity from which what's in a layer is drawn without one
+const OPAQUE: f32 = 0.999;
+
 impl Fragment {
+    /// Makes it as opaque, or blurred as far, as `worn` says, over `bounds`
+    /// of that node's, which its unit's encoded again for otherwise. False
+    /// where that would draw it in another way
+    pub fn wear(&mut self, worn: &tree::Worn, bounds: Option<Rect>) -> bool {
+        match (&worn.by, self.worn) {
+            (tree::Wear::Opacity(opacity), Some((_, Some(at)))) if *opacity > 0.0 && *opacity < OPAQUE => {
+                self.scene.encoding_mut().draw_data[at] = opacity.to_bits();
+                true
+            }
+            (tree::Wear::Blur(radius), Some((_, None))) => {
+                let scale = 2f32.powi(self.level);
+                let mut m = Matrix::scale((scale, scale));
+                m.pre_translate((-self.origin.0, -self.origin.1));
+                m.pre_concat(&worn.at);
+                let blur = draw::tent_sigma(radius.max(0.0) as f64);
+                let ([Effect { kind: Kind::Blur { sigma, clamp: None, turn, area, filter: Filter::Blur, .. }, bounds: shown, square, .. }], Some(bounds)) = (&mut self.effects[..], bounds) else { return false };
+                let transforms = &mut self.scene.encoding_mut().transforms;
+                if !(blur > 0.0 && blur.is_finite()) || *square >= transforms.len() {
+                    return false;
+                }
+                // As `Encoder::blur_of` has them
+                let (turned, sx, sy, _) = blur_frame(&m);
+                let mapped = |by: &Matrix| {
+                    let rect = by.map_rect(bounds).0;
+                    kurbo::Rect::new(rect.left as f64, rect.top as f64, rect.right as f64, rect.bottom as f64)
+                };
+                (*turn, *sigma) = (turned, ((blur * sx) as f64, (blur * sy) as f64));
+                (*area, *shown) = (mapped(&Matrix::concat(&to_matrix(turned.inverse()), &m)), mapped(&m));
+                transforms[*square] = Transform::from_kurbo(&Affine::new([shown.width(), 0.0, 0.0, shown.height(), shown.x0, shown.y0]));
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// What places it in a view at `px` whose corner is at (`left`, `top`)
     /// in device pixels
     pub fn at(&self, px: f32, left: f64, top: f64) -> Affine {
@@ -2696,6 +2738,9 @@ pub struct Encoder<'a> {
     layered: bool,
     /// Whether it draws in a see-through layer, see `Tree::idle`
     faint: bool,
+    /// The node of the layer all of the unit encoded is in, and where its
+    /// opacity's encoded, see `Fragment::worn`
+    layer: Option<(u32, Option<usize>)>,
     /// While a fragment's encoded, the clips its unit's in that cut it,
     /// left to the view, see `Fragment::cuts`
     cuts: Option<Vec<usize>>,
@@ -2805,6 +2850,7 @@ impl<'a> Encoder<'a> {
             fresh: false,
             layered: false,
             faint: false,
+            layer: None,
             cuts: None,
             inexact: 0,
             skia_took: std::time::Duration::ZERO,
@@ -3166,7 +3212,11 @@ impl<'a> Encoder<'a> {
         let effects = std::mem::take(&mut self.effects);
         self.retained = true;
         self.cuts = Some(Vec::new());
+        let worn = self.tree.worn(place);
+        self.layer = worn.as_ref().map(|worn| (worn.node, None));
         self.place(place, &post);
+        let at = self.layer.take().and_then(|(_, at)| at);
+        let worn = worn.filter(|worn| at.is_some() || matches!(worn.by, tree::Wear::Blur(_))).map(|worn| (worn.what, at));
         let cuts = self.cuts.take().unwrap_or_default();
         let soft = self.tree.info(place.id).blends;
         self.retained = false;
@@ -3185,6 +3235,7 @@ impl<'a> Encoder<'a> {
             effects: std::mem::replace(&mut self.effects, effects),
             cuts,
             soft,
+            worn,
         };
         made.reset();
         self.scratch = made;
@@ -3360,7 +3411,7 @@ impl<'a> Encoder<'a> {
                 // it's drawn without one, and one draw in it is as see-through
                 // with the layer's opacity taken by its paint
                 let alone = !tree::blends(node.blend_mode) && !within.blends;
-                if (alone || through) && opacity >= 0.999 {
+                if (alone || through) && opacity >= OPAQUE {
                     self.draw(child);
                     return;
                 }
@@ -3389,7 +3440,13 @@ impl<'a> Encoder<'a> {
                 };
                 let was = (std::mem::replace(&mut self.layered, true), self.faint);
                 self.faint |= through;
+                let before = self.scene.encoding().draw_data.len();
                 if self.push(mode, opacity, bounds) {
+                    let after = self.scene.encoding().draw_data.len();
+                    // A layer is its blend mode, then its opacity
+                    if let Some((_, at)) = self.layer.as_mut().filter(|(layer, _)| *layer == id && after == before + 2 && opacity < OPAQUE) {
+                        *at = Some(after - 1);
+                    }
                     self.draw(child);
                     self.pop();
                 }

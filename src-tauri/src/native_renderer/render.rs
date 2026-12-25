@@ -8176,6 +8176,47 @@ impl Painter {
         trace(|| format!("  {} units moved, {count} of their fragments kept", moved.len()));
     }
 
+    /// Hands units at `new` what was encoded of one of `gone` that draws the
+    /// same but for how opaque the layer it's in is or how far it's blurred,
+    /// as a frame does while either's dragged, all of which was encoded again
+    /// for each step
+    fn take_worn(&mut self, gone: &[Unit], new: &[usize]) {
+        let Some(tree) = &self.tree else { return };
+        let worn: Vec<_> = new.iter().filter_map(|&index| Some((index, tree.worn(self.units[index].place.as_ref()?)?))).collect();
+        if worn.is_empty() {
+            return;
+        }
+        let levels = self.levels_for(gone.len());
+        let mut olds: IdMap<(u64, i32), usize> = IdMap::default();
+        for (index, old) in gone.iter().enumerate() {
+            for &level in &levels {
+                let was = self.fragments.get(&(old.slot, false, level)).and_then(|encoded| encoded.made.as_ref().as_ref().ok()?.worn);
+                olds.extend(was.map(|(what, _)| ((what, level), index)));
+            }
+        }
+        for (index, worn) in worn {
+            let unit = &self.units[index];
+            let clips = unit.place.as_ref().map_or(0, |place| place.clips.len());
+            let bounds = tree.info(worn.node).bounds;
+            for &level in &levels {
+                let Some(old) = olds.get(&(worn.what, level)).map(|&old| &gone[old]) else { continue };
+                let was = self.stamp(old, Some(old.content));
+                let now = self.stamp(unit, Some(unit.content));
+                let Some(mut encoded) = self.fragments.remove(&(old.slot, false, level)).filter(|encoded| encoded.stamp == was) else { continue };
+                let Ok(fragment) = &mut *encoded.made else { continue };
+                if !fragment.wear(&worn, bounds) {
+                    continue;
+                }
+                // Blurred further, those that didn't cut it may now
+                if !fragment.soft && matches!(worn.by, super::tree::Wear::Blur(_)) {
+                    fragment.cuts = (0..clips).collect();
+                }
+                encoded.stamp = now;
+                self.fragments.insert((unit.slot, false, level), encoded);
+            }
+        }
+    }
+
     /// What units `keys` draw changed, though they're the same units
     fn bump(&mut self, keys: impl IntoIterator<Item = (usize, bool)>) {
         for key in keys {
@@ -8593,6 +8634,8 @@ impl Painter {
             let mut kept_parts: Vec<bool> = Vec::with_capacity(middle.len());
             // Units that draw what one gone drew, moved, see `take_moved`
             let mut moved: Vec<(usize, usize, ((f32, f32), bool))> = Vec::new();
+            // And those that draw what none before did, see `take_worn`
+            let mut new: Vec<usize> = Vec::new();
             let looks_span = super::span::span("unit looks");
             for unit in &tree_units[middle.clone()] {
                 owners.push(unit.regroups.map(|key| self.aliases.get(&key).copied().unwrap_or(key)));
@@ -8646,6 +8689,7 @@ impl Painter {
                         }
                         None => {
                             self.looks.insert(slot, look);
+                            new.push(units.len());
                         }
                     }
                 }
@@ -8699,6 +8743,7 @@ impl Painter {
             self.content = content(&units);
             self.units = units;
             self.take_moved(gone, &moved);
+            self.take_worn(gone, &new);
             if kept_parts.contains(&true) {
                 let was: IdSet<usize> = gone.iter().map(|old| old.slot).collect();
                 self.unchanged = self.units[middle.clone()].iter().zip(&kept_parts).filter(|(unit, &kept)| kept && !was.contains(&unit.slot)).map(|(unit, _)| unit.slot).collect();

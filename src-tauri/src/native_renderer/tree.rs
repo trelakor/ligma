@@ -433,6 +433,20 @@ impl Look {
     }
 }
 
+/// See `Tree::worn`
+pub struct Worn {
+    pub node: u32,
+    pub what: u64,
+    pub by: Wear,
+    /// What draws it, but for how it's placed in a view
+    pub at: Matrix,
+}
+
+pub enum Wear {
+    Opacity(f32),
+    Blur(f32),
+}
+
 #[derive(Clone)]
 pub struct TreeUnit {
     /// Stays the same while the unit does, as its node never changes
@@ -1836,6 +1850,46 @@ impl Tree {
         let blur = self.forest.get(color).filter(|node| node.op == Op::Blur && node.radius.is_some_and(|radius| radius > 0.0));
         blur.and_then(|node| self.clip_of(node.child?, false)).is_some_and(|(cast, at)| self.boxed(cast, &Matrix::concat(m, &at)))
             && self.boxed(alpha, &Matrix::concat(m, &rt::to_matrix(&node.transform.unwrap_or(rt::IDENTITY))))
+    }
+
+    /// Where unit `place` is no more than something in a layer or blurred,
+    /// how opaque that is or how far it's blurred, and what else of it there
+    /// is. By the id of what's in it too, as some of it's drawn by its nodes
+    pub fn worn(&self, place: &Place) -> Option<Worn> {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        bits(&place.at).hash(&mut hasher);
+        for (fill, m, alone) in place.clips.iter() {
+            (self.content(*fill), bits(m), alone).hash(&mut hasher);
+        }
+        let (mut id, mut at) = (place.id, place.at);
+        for _ in 0..16 {
+            let node = self.forest.get(id)?;
+            let mut refs = node.refs();
+            let (Some(inner), None) = (refs.next(), refs.next()) else { return None };
+            let by = match node.op {
+                Op::Blend => Some(Wear::Opacity(node.opacity.unwrap_or(1.0))),
+                Op::Blur if node.ext().blur_op_type != Some(rt::BlurOpType::Progressive) && node.ext().clamp.is_none() => Some(Wear::Blur(node.radius.unwrap_or(0.0))),
+                Op::StaticTransformBinding | Op::OcclusionScope | Op::Metadata | Op::CompositeTileGrid | Op::Group => None,
+                _ => return None,
+            };
+            let Some(by) = by else {
+                own_hash(node).hash(&mut hasher);
+                if let Some(t) = node.transform.as_ref().filter(|_| node.op == Op::StaticTransformBinding) {
+                    at = Matrix::concat(&at, &rt::to_matrix(t));
+                }
+                id = inner;
+                continue;
+            };
+            let mut worn = Node { opacity: None, radius: None, ..Node::clone(node) };
+            // Only a progressive blur starts at another
+            if let (Wear::Blur(_), Some(ext)) = (&by, &mut worn.ext) {
+                ext.start_radius = None;
+            }
+            own_hash(&worn).hash(&mut hasher);
+            (inner, self.content(inner)).hash(&mut hasher);
+            return Some(Worn { node: id, what: hasher.finish(), by, at });
+        }
+        None
     }
 
     /// When node `id` is no more than an opaque shape, or a shape at all when
