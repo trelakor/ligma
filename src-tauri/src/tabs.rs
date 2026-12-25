@@ -1432,6 +1432,7 @@ fn split_pair(app: &AppHandle, window: &str, first: u32, second: u32, focus: u32
     }
     end_split(app, window);
     app.state::<Tabs>().inner().0.lock().unwrap().splits.insert(window.to_owned(), [first, second]);
+    crate::split::begun();
     fit_tab_bar(app, window);
     // Each selected in turn, so both are awake and shown
     select(app, if focus == first { second } else { first })?;
@@ -1525,7 +1526,7 @@ fn layout_split(app: &AppHandle, window: &str) {
 }
 
 /// Lays out every split view again, for Figma's toolbar, menus and panels
-/// changing. Call every `split::LAYOUT_EVERY`
+/// changing (see `split::follow`)
 pub fn refresh_splits(app: &AppHandle) {
     let windows: Vec<String> = app.state::<Tabs>().inner().0.lock().unwrap().splits.keys().cloned().collect();
     for window in windows {

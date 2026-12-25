@@ -256,6 +256,12 @@ fn engine() -> tauri_runtime_wry::Wry {
     tauri_runtime_wry::Wry::default()
 }
 
+/// Runs `work`, for as long as Ligma does, on a thread named `name`, to tell
+/// which takes what of the processor
+pub fn thread(name: &str, work: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new().name(name.into()).spawn(work).expect("a thread can't be started");
+}
+
 fn main() {
     let builder = tauri::Builder::default().runtime(engine());
     #[cfg(target_os = "macos")]
@@ -453,15 +459,12 @@ fn main() {
             }
 
             let handle = app.handle().clone();
-            std::thread::spawn(move || loop {
-                std::thread::sleep(split::LAYOUT_EVERY);
-                tabs::refresh_splits(&handle);
-            });
+            thread("split-layout", move || split::follow(handle));
             let handle = app.handle().clone();
-            std::thread::spawn(move || split::watch(handle));
+            thread("split-watch", move || split::watch(handle));
 
             let handle = app.handle().clone();
-            std::thread::spawn(move || {
+            thread("each-second", move || {
                 for second in 1u64.. {
                     std::thread::sleep(std::time::Duration::from_secs(1));
                     tabs::sync_theme(&handle);
