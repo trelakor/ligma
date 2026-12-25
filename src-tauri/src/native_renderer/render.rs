@@ -220,6 +220,9 @@ pub enum Msg {
     /// Draws what's in these again, in units, as if images there came sharper
     #[cfg(test)]
     Sharpen(Vec<Rect>),
+    /// The same as if what's drawn there had changed
+    #[cfg(test)]
+    Soil(Vec<Rect>),
     /// How many each of its long-lived maps and lists has
     #[cfg(test)]
     Sizes(Sender<Vec<(&'static str, usize)>>),
@@ -4390,7 +4393,7 @@ impl Painter {
                 tiles.push(DrawnTile {
                     coarse: self.coarse_in(&key, (left, top), kept),
                     #[cfg(test)]
-                    drew: self.drew_in(&key, (left, top), had.is_some().then_some(&parts)),
+                    drew: self.drew_in(&key, (left, top), had.is_some().then_some(&parts), kept.map_or(&[], |coarse| &coarse.at)),
                     ..DrawnTile::new(key, tex)
                 });
             }
@@ -4462,10 +4465,10 @@ impl Painter {
             let _ = self.gpu.context.flush_and_submit();
             let stats = format!("patched {}x{} at {},{} {stats}", part.width(), part.height(), part.left, part.top);
             let tile = DrawnTile {
-                resized,
                 coarse: self.coarse_in(&key, (left, top), None),
                 #[cfg(test)]
-                drew: self.drew_in(&key, (left, top), Some(&vec![skia_safe::IRect::from_wh(part.width(), part.height())])),
+                drew: self.drew_in(&key, (left, top), Some(&vec![skia_safe::IRect::from_wh(part.width(), part.height())]), &resized),
+                resized,
                 ..DrawnTile::new(key, tex)
             };
             Ok(DrawnTiles { tiles: vec![tile], first: key, renders: 0, fence: self.gpu.signal(), exact: true, counts, stats, started, submitted: started.elapsed(), span: (key.x, key.y, 1, 1) })
@@ -4522,22 +4525,14 @@ impl Painter {
 
     /// The images in tile `key` as it's just been drawn, from `corner`: all
     /// of it, or only `parts` of that view, where one that's in the rest of
-    /// it has to be the very one the rest was drawn with
+    /// it has to be the very one the rest was drawn with, or in what's still
+    /// `noted` of it, to be drawn again with it
     #[cfg(test)]
-    fn drew_in(&self, key: &TileKey, corner: (i32, i32), parts: Option<&Vec<skia_safe::IRect>>) -> Vec<(Rect, String, u32)> {
+    fn drew_in(&self, key: &TileKey, corner: (i32, i32), parts: Option<&Vec<skia_safe::IRect>>, noted: &[Rect]) -> Vec<(Rect, String, u32)> {
         let (px, area) = (key.px(), key.area());
         let mut drew = Vec::new();
         if let (Some(parts), Some(tile)) = (parts, self.tiles.get(key)) {
             for (at, image, id) in &tile.drew {
-                // As far as it shows: what it's drawn over is cut to its layer
-                let within = self.units.iter().map(|unit| unit.bounds).filter(|bounds| Rect::intersects2(bounds, at)).reduce(|mut all, bounds| {
-                    all.join(bounds);
-                    all
-                });
-                let mut at = *at;
-                if !within.is_some_and(|within| at.intersect(within)) {
-                    continue;
-                }
                 // Less than a 100th of a pixel is how it's been rounded
                 let (down, up) = (|v: f32| (v * px + 0.01).floor() as i32, |v: f32| (v * px - 0.01).ceil() as i32);
                 let on = skia_safe::IRect::from_ltrb(down(at.left) - corner.0, down(at.top) - corner.1, up(at.right) - corner.0, up(at.bottom) - corner.1);
@@ -4546,12 +4541,13 @@ impl Painter {
                     continue;
                 }
                 let now = self.images.get(image).map(|img| (img.image.unique_id(), img.image.width(), img.stale));
-                if now.is_none_or(|(now, ..)| now != *id) {
+                let slack = 0.01 / px;
+                if now.is_none_or(|(now, ..)| now != *id) && !noted.iter().any(|area| area.left <= at.left + slack && area.top <= at.top + slack && area.right >= at.right - slack && area.bottom >= at.bottom - slack) {
                     let why = format!("tile {},{} at {px} was drawn in parts {parts:?} from {corner:?}, and still has image {id} of {image} at {on:?}, now {now:?}", key.x, key.y);
                     println!("OUTDATED {why}");
                     OUTDATED.lock().unwrap().push(why);
                 }
-                drew.push((at, image.clone(), *id));
+                drew.push((*at, image.clone(), *id));
             }
         }
         for (at, image, id) in &self.images_drew {
@@ -5357,6 +5353,13 @@ impl Painter {
                     }
                     let unit = &units_all[index];
                     let Some(place) = &unit.place else { break };
+                    // As far as it shows: what it's drawn over is cut to its layer
+                    #[cfg(test)]
+                    let shows = {
+                        let from = encoder.drew.len();
+                        let [l, t, r, b] = [unit.bounds.left * px - left as f32, unit.bounds.top * px - top as f32, unit.bounds.right * px - left as f32, unit.bounds.bottom * px - top as f32].map(f64::from);
+                        move |drew: &mut Vec<(vello::kurbo::Rect, String, u32)>| drew[from..].iter_mut().for_each(|(at, ..)| *at = at.intersect(vello::kurbo::Rect::new(l, t, r, b)))
+                    };
                     let Some(key) = key else {
                         if !fresh {
                             continue;
@@ -5367,6 +5370,8 @@ impl Painter {
                         if let Err(why) = encoder.put(&mut plan, &mut effects, scene.encoding_mut(), vello::kurbo::Affine::IDENTITY, whole, 0) {
                             encoder.failed = Some(why);
                         }
+                        #[cfg(test)]
+                        shows(&mut encoder.drew);
                         encoder.scene = scene;
                         encoder.pictures.clear();
                         pictures.extend(encoder.drawn.drain(..));
@@ -5389,6 +5394,8 @@ impl Painter {
                             if let Err(why) = encoder.put(&mut plan, &mut fragment.effects, fragment.scene.encoding_mut(), at, whole, 0) {
                                 encoder.failed = Some(why);
                             }
+                            #[cfg(test)]
+                            shows(&mut encoder.drew);
                             put_took += timer.elapsed();
                             let timer = Instant::now();
                             encoder.scene.append(&fragment.scene, Some(at));
@@ -7360,6 +7367,8 @@ impl Painter {
             #[cfg(test)]
             Msg::Sharpen(areas) => self.sharpen(&areas.into_iter().map(|area| (area, 0.0)).collect::<Vec<_>>()),
             #[cfg(test)]
+            Msg::Soil(areas) => self.drop_tiles(&areas),
+            #[cfg(test)]
             Msg::Rerun => {
                 // As wide as this zoom shows them, which may not be the one
                 // they were last drawn at
@@ -8679,6 +8688,7 @@ impl Painter {
                 self.images.change(&other, |img| *img = Img { stale: img.stale, ..small.clone() });
                 self.asked.remove(&other);
                 self.lessened.insert(other.clone());
+                self.note_resized(&other);
                 gone.push(other);
             }
         }
@@ -8809,6 +8819,7 @@ impl Painter {
                 if self.asked.contains_key(&key) {
                     self.asked.insert(key.clone(), width);
                 }
+                self.note_resized(&key);
                 self.shrunk.insert(key, Instant::now());
             }
         }
@@ -8829,6 +8840,7 @@ impl Painter {
         // Kept till the GPU has read them, as in `make_smaller`
         let mut from: Vec<Image> = Vec::new();
         let mut sheet = None;
+        let mut resized = Vec::new();
         let was = self.images.bytes();
         let above = (level_up(self.zoom.0) / self.zoom.0.max(1e-6)) as f64;
         // What custom effects drew is kept under more than one key
@@ -8859,8 +8871,10 @@ impl Painter {
                 self.images.change(key, |img| img.image = small.image.clone());
                 self.asked.remove(key);
                 self.lessened.insert(key.clone());
+                resized.push(key.clone());
             }
         }
+        resized.iter().for_each(|key| self.note_resized(key));
         if !from.is_empty() {
             let _ = self.gpu.context.flush_and_submit();
             trace(|| format!("made {} images smaller at rest, {} MB rather than {}", from.len(), self.images.bytes() >> 20, was >> 20));

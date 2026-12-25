@@ -152,6 +152,12 @@ impl Look {
         Look { x: self.x + x / self.scale, y: self.y + y / self.scale, ..self }
     }
 
+    /// Where in the scene `place` of its picture is, left, top, width and
+    /// height
+    fn area(self, [x, y, w, h]: &[f64; 4]) -> skia_safe::Rect {
+        skia_safe::Rect::from_xywh((self.x + x / self.scale) as f32, (self.y + y / self.scale) as f32, (w / self.scale) as f32, (h / self.scale) as f32)
+    }
+
     /// At another zoom, the middle where it was
     pub fn zoomed(self, scale: f64) -> Look {
         let half = |size: u32| size as f64 / 2.0;
@@ -505,8 +511,12 @@ impl Stage {
     /// As if images came sharper where these are in the picture at `look`,
     /// left, top, width and height
     pub fn sharpen(&self, look: Look, places: &[[f64; 4]]) {
-        let at = |[x, y, w, h]: [f64; 4]| skia_safe::Rect::from_xywh((look.x + x / look.scale) as f32, (look.y + y / look.scale) as f32, (w / look.scale) as f32, (h / look.scale) as f32);
-        self.tell(Msg::Sharpen(places.iter().copied().map(at).collect()));
+        self.tell(Msg::Sharpen(places.iter().map(|place| look.area(place)).collect()));
+    }
+
+    /// As if what these show in the picture at `look` had changed
+    pub fn soil(&self, look: Look, places: &[[f64; 4]]) {
+        self.tell(Msg::Soil(places.iter().map(|place| look.area(place)).collect()));
     }
 
     /// Left alone for long, and the bytes its images take then

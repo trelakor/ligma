@@ -675,6 +675,31 @@ fn shaders_on_images_that_never_come() {
     });
 }
 
+/// Images made smaller at rest are noted in the tiles that drew them, to be
+/// drawn again with what changes over them. A small part of a tile that's
+/// drawn again leaves the rest as noted
+#[test]
+fn images_made_smaller_under_tiles() {
+    let test = "memory::images_made_smaller_under_tiles";
+    open("scenes/images", true, |open| {
+        let look = super::scenes::first("images");
+        open.stage.forget();
+        // As big as they're shown close up
+        let stage = open.start(look.zoomed(look.scale * 4.0));
+        stage.still();
+        stage.look(look);
+        let shown = stage.still();
+        let had = stats().lock().unwrap().image_bytes >> 10;
+        let left = stage.sleep() >> 10;
+        println!("{test}: {left} KB of images at rest, of {had}");
+        assert!(left < had, "{test}: no image was made smaller");
+        for place in [[2.0, 2.0, 16.0, 16.0], [60.0, 60.0, 80.0, 80.0]] {
+            stage.soil(look, &[place]);
+            check(test, &stage.still(), "before", &shown, &near("images"));
+        }
+    });
+}
+
 /// Zooming in elsewhere, images seen lately are made small once they're far
 /// past what images may take, not kept till the zoom's over, and are sharp
 /// again back where they are
