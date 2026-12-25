@@ -334,6 +334,83 @@ fn say_free() {
     }
 }
 
+/// What the process has to itself, by what it's in, in MB: heaps, stacks,
+/// what the processor writes for the GPU, programs' own data, the rest, and
+/// what Windows holds for it out of sight, as for what's on the GPU
+pub(super) fn say_regions(when: &str) {
+    use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, PAGE_GUARD, PAGE_WRITECOMBINE};
+    let mut heaps = std::collections::HashSet::new();
+    let mut all = [std::ptr::null_mut(); 256];
+    let count = unsafe { GetProcessHeaps(256, all.as_mut_ptr()) } as usize;
+    let info_of = |at: usize| {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        (unsafe { VirtualQuery(Some(at as *const c_void), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0).then_some(info)
+    };
+    let mut places = Vec::with_capacity(1 << 16);
+    for &heap in &all[..count.min(256)] {
+        places.push(heap as usize);
+        let mut entry: Entry = unsafe { std::mem::zeroed() };
+        unsafe {
+            HeapLock(heap);
+            while HeapWalk(heap, &mut entry) != 0 {
+                if entry.flags & 1 != 0 || entry.size >= 256 << 10 {
+                    if places.len() == places.capacity() {
+                        break;
+                    }
+                    places.push(entry.at as usize);
+                }
+            }
+            HeapUnlock(heap);
+        }
+    }
+    heaps.extend(places.iter().filter_map(|&at| info_of(at)).map(|info| info.AllocationBase as usize));
+    // Of each allocation: its kind, bytes committed and whether it's a stack
+    let mut found: std::collections::BTreeMap<usize, (u32, usize, bool, bool)> = Default::default();
+    let mut at = 0usize;
+    while let Some(info) = info_of(at) {
+        let next = info.BaseAddress as usize + info.RegionSize;
+        if info.State == MEM_COMMIT && info.Type != MEM_MAPPED {
+            let own = info.Type == MEM_PRIVATE || info.Protect.0 & 0xcc != 0;
+            let found = found.entry(info.AllocationBase as usize).or_insert((info.Type.0, 0, false, false));
+            found.1 += if own { info.RegionSize } else { 0 };
+            found.2 |= info.Protect.0 & PAGE_GUARD.0 != 0;
+            found.3 |= info.Protect.0 & PAGE_WRITECOMBINE.0 != 0;
+        }
+        if next <= at {
+            break;
+        }
+        at = next;
+    }
+    let mut sums: std::collections::BTreeMap<&str, (usize, usize)> = Default::default();
+    let mut apart: Vec<usize> = Vec::new();
+    for (&base, &(kind, bytes, guarded, combined)) in &found {
+        let what = match () {
+            _ if kind == MEM_IMAGE.0 => "programs' data",
+            _ if heaps.contains(&base) => "heaps",
+            _ if guarded => "stacks",
+            _ if combined => "for the GPU to read",
+            _ => "apart",
+        };
+        let sum = sums.entry(what).or_default();
+        *sum = (sum.0 + bytes, sum.1 + 1);
+        if matches!(what, "apart" | "for the GPU to read") {
+            apart.push(bytes);
+        }
+    }
+    let mb = |bytes: usize| (bytes as f64 / 104857.6).round() / 10.0;
+    let seen: usize = sums.values().map(|(bytes, _)| bytes).sum();
+    let gpu = super::opening::used();
+    println!("regions: {when}: private {}, out of sight {:.1}, the GPU's {gpu:?}, {}", mb(private()), private() as f64 / 1048576.0 - seen as f64 / 1048576.0, sums.iter().map(|(what, (bytes, count))| format!("{what} {} in {count}", mb(*bytes))).collect::<Vec<_>>().join(", "));
+    if super::super::super::gpu_census::on() {
+        println!("{}", super::super::super::gpu_census::report().lines().filter(|line| !line.starts_with("                ")).take(24).collect::<Vec<_>>().join("\n"));
+    }
+    let mut sizes: std::collections::BTreeMap<usize, usize> = Default::default();
+    for bytes in &apart {
+        *sizes.entry(*bytes >> 10).or_default() += 1;
+    }
+    println!("  apart, how many of which KB: {:?}", sizes.iter().rev().take(24).map(|(size, count)| format!("{count}x{size}")).collect::<Vec<_>>().join(" "));
+}
+
 /// What's free of the heaps, and what asking Windows for it back gives
 fn say_compacted() {
     let mb = |[private, used, committed]: [usize; 3]| [private, used, committed].map(|bytes| (bytes as f64 / 104857.6).round() / 10.0);
@@ -476,6 +553,7 @@ fn heap() {
         let mb = |bytes: usize, before: usize| (bytes as f64 - before as f64) / 1048576.0;
         let say = |what: &str, most: usize| {
             let now = heaps();
+            say_regions(what);
             println!("heap: {what}: private {:.1}, heaps {:.1} in use, {:.1} committed, most private {:.1} MB", mb(now[0], first[0]), mb(now[1], first[1]), mb(now[2], first[2]), mb(most, first[0]));
         };
         say("nothing open", 0);
@@ -724,4 +802,46 @@ fn decoding() {
     println!("heap: {} images decoded in {:.2} s, {:.2} s of the processor, private {:.0} MB more at most, then {:.0}, heaps {:.0} in use of {:.0}", images.len(), began.elapsed().as_secs_f64(), took.as_secs_f64(), (most.load(Ordering::Relaxed) as f64 - first[0] as f64) / 1048576.0, mb(0), mb(1), mb(2));
     say_compacted();
     drop((drawn, tree));
+}
+
+/// What each part of the renderer takes before anything's drawn
+#[test]
+#[ignore = "only says what it takes"]
+fn starting() {
+    use super::super::super::{effect_host::Host, present::Device, uploads::Uploads, vello};
+    use super::super::Gpu;
+    std::thread::sleep(Duration::from_millis(300));
+    say_regions("nothing");
+    let device = Device::open().unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    say_regions("the GPU's opened");
+    let mut gpu = Gpu::new(&device, 64, 64).unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    say_regions("Skia's and Vello's devices");
+    let opened = gpu.vello.take();
+    let at = Instant::now();
+    let made = vello::start(&gpu.device, gpu.adapters.vello.clone(), opened).recv().unwrap().unwrap();
+    println!("Vello started in {:.0} ms", at.elapsed().as_secs_f64() * 1e3);
+    std::thread::sleep(Duration::from_millis(1500));
+    say_regions("Vello");
+    let uploads = Uploads::default();
+    uploads.start(&gpu.device);
+    let info = skia_safe::ImageInfo::new((256, 256), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
+    let image = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&vec![9; 256 * 1024]), 1024).unwrap();
+    let mut img = super::super::Img { image, original: (256, 256), area: None, stale: false, uploaded: None };
+    uploads.upload(&mut img);
+    std::thread::sleep(Duration::from_millis(300));
+    say_regions("copying images");
+    uploads.rest();
+    std::thread::sleep(Duration::from_millis(600));
+    say_regions("not copying them");
+    for _ in 0..2 {
+        let host = Host::new(device.adapters.effects.as_ref().unwrap()).unwrap();
+        std::thread::sleep(Duration::from_millis(600));
+        say_regions("effects");
+        drop(host);
+        std::thread::sleep(Duration::from_millis(600));
+        say_regions("no effects");
+    }
+    drop((made, img));
 }

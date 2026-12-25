@@ -16,7 +16,7 @@ use super::{open, Look};
 const LASTS: Duration = Duration::from_secs(20);
 
 /// MB on the card and in ordinary memory for it
-fn used() -> (u64, u64) {
+pub(super) fn used() -> (u64, u64) {
     use windows::core::Interface;
     use windows::Win32::Graphics::Dxgi::*;
     thread_local! {
