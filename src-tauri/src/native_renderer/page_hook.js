@@ -2408,7 +2408,7 @@ onmessage = async (event) => {
               // Named so as not to hide the module's own names, which the
               // two found above are
               `__ligmaImagesUnder(__ligmaRoot,__ligmaKinds,__ligmaDoc){const __ligmaAt=__ligmaDoc??${documents}?.getMutableActiveDocument();return __ligmaAt&&${bindings}?.findImagesUnder(__ligmaAt,__ligmaRoot,__ligmaKinds)||[]}` +
-              `loadAllImagesUnder(...a){const p=this.__ligmaLoadAllImagesUnder(...a),h=window.__ligmaHook;return h?.imagesNeeded?p.then(r=>h.imagesNeeded((roots=a[0])=>this.__ligmaImagesUnder(roots,a[1],a[4]),a[2],a[0]).then(()=>r)):p}` +
+              `loadAllImagesUnder(...a){const p=this.__ligmaLoadAllImagesUnder(...a),h=window.__ligmaHook;return h?.imagesNeeded?p.then(r=>h.imagesNeeded((roots=a[0])=>this.__ligmaImagesUnder(roots,a[1],a[4]),a[2],a[0],o=>this.__ligmaLoadAllImagesUnder(o,a[1],a[2],null,a[4])).then(()=>r)):p}` +
               `__ligmaLoadAllImagesUnder(${params}){`,
           );
         },
@@ -2775,7 +2775,8 @@ onmessage = async (event) => {
       hook.images.restored++;
     };
     // A section's drawn with the layers over and under it, and what's just
-    // around it, whose images Figma doesn't look for, as it has them whole
+    // around it, whose images Figma doesn't look for, as it has them from
+    // drawing the canvas itself. As Ligma draws it, they may not be loaded
     const AROUND = 128;
     // How far a layer's shadows and blurs are taken to reach at most, as
     // Figma's slower to say how far they do
@@ -2805,20 +2806,23 @@ onmessage = async (event) => {
       }
       return found;
     };
-    hook.imagesNeeded = async (hashesUnder, reason, roots) => {
+    hook.imagesNeeded = async (hashesUnder, reason, roots, load) => {
       // Thumbnails and previews are drawn with Figma's smaller decodes
       const small = /thumb|preview/i.test(String(reason));
       const by = exporting.size && /loadImagesAndExport/.test(String(reason)) ? [...exporting] : [unending];
-      if (!small) await Promise.all(naming);
+      let others = [];
+      if (!small) {
+        try {
+          others = await besides(roots);
+          if (others.length) await load?.(others);
+        } catch {}
+        await Promise.all(naming);
+      }
       let hashes = [];
       try {
         hashes = hashesUnder() ?? [];
+        if (others.length) hashes = [...new Set([...hashes, ...(hashesUnder(others) ?? [])])];
       } catch {}
-      if (!small)
-        try {
-          const others = await besides(roots);
-          if (others.length) hashes = [...new Set([...hashes, ...(hashesUnder(others) ?? [])])];
-        } catch {}
       const work = [];
       for (const hash of hashes) for (const ref of byHash.get(hash) ?? []) {
         const image = ref.deref();

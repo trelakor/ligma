@@ -122,7 +122,7 @@ const CHUNK = `(self.rspackChunk_figma_web_bundler = self.rspackChunk_figma_web_
     // Figma's own loading: done as all its downloads are
     class Images {
       unresolvedImagesUnder(e,t,n){ const r=n??all.Documents?.getMutableActiveDocument(); return all.Bindings?.findImagesUnder(r,e,t) }
-      loadAllImagesUnder(e,t,n,r=null,i,a={}){return Promise.resolve({ totalImages: 0 })}
+      loadAllImagesUnder(e,t,n,r=null,i,a={}){return Promise.all(e.map((id)=>Layer.all.get(id).load?.())).then(()=>({ totalImages: 0 }))}
     }
     // A layer, its images' hashes, and what draws it once they're loaded
     class Layer {
@@ -443,6 +443,8 @@ const CHECKS = async () => {
   await check("a section's export has the images of the layers it's drawn with whole", () =>
     slowly(async () => {
       const [own, over, near, far, hidden] = [await imaged(), await imaged(), await imaged(), await imaged(1000, 700), await imaged(1000, 700)];
+      // One that Figma's not loaded yet
+      const unloaded = await picture(1500, 900);
       await later();
       await later();
       const box = (x, y) => ({ x, y, width: 400, height: 300 });
@@ -455,10 +457,15 @@ const CHECKS = async () => {
       put([over], box(300, 200), "GROUP");
       put([near], box(440, 0), "SECTION");
       put([far], box(2000, 0), "SECTION");
+      put([unloaded], box(0, 340), "SECTION").load = async () => {
+        const { bitmap } = await decode(unloaded);
+        Object.assign(unloaded, { width: 1500, height: 900, texture: textured(bitmap) });
+        bitmap.close();
+      };
       put([hidden], box(0, 0), "GROUP", null, false);
       // A page of many, on a page that's never idle
       for (let i = 0; i < 1200; i++) put([], box(5000, i), "GROUP");
-      const section = put([own], box(0, 0), "SECTION", async () => [await drawnAs(own), await drawnAs(over), await drawnAs(near)]);
+      const section = put([own], box(0, 0), "SECTION", async () => [await drawnAs(own), await drawnAs(over), await drawnAs(near), unloaded.texture && (await drawnAs(unloaded))]);
       for (const layer of page.children) {
         const { absoluteBoundingBox: at } = layer;
         for (const bounds of ["absoluteBoundingBox", "absoluteRenderBounds"])
@@ -472,7 +479,8 @@ const CHECKS = async () => {
         const drawn = await section.loadImagesAndExport({});
         const took = performance.now() - began;
         ok(took < 3000, `it took ${Math.round(took)} ms`);
-        for (const [i, one] of [own, over, near].entries()) await sharp(one, drawn[i]);
+        ok(unloaded.texture, "one near it wasn't loaded");
+        for (const [i, one] of [own, over, near, unloaded].entries()) await sharp(one, drawn[i]);
         await small(far);
         await small(hidden);
       } finally {
