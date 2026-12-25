@@ -97,7 +97,10 @@ fn watched(test: &str, stage: &mut Stage, looks: &[Look], truth: &[Picture], pag
     });
     println!("{test}: {} of {} steps shown", shown.len(), looks.len());
     let end = truth.last().unwrap();
-    if !right {
+    // Steps passed over while the GPU was held up may end on what was shown
+    // already, which isn't presented again
+    let ends_right = |last: &Picture| last.apart(end, super::picture::LINE.min(allow.most)).within(allow);
+    if !right && !last.as_ref().is_some_and(ends_right) {
         let last = last.as_ref().unwrap_or(&truth[0]);
         fail(test, &[("shown", last), ("drawn there from nothing", end), ("differences", &last.differences(end))], "the window never showed where the view ended");
     }
