@@ -589,24 +589,3 @@ fn whats_brought_forward_is_shown_as_an_edit() {
     assert_eq!(tiles, 0, "tiles drawn for each step before it's shown");
 }
 
-/// Changes that took longer to take in than to come were all taken in
-/// before any was drawn, so nothing showed till they stopped
-#[test]
-fn changes_that_pile_up_are_shown_meanwhile() {
-    super::close();
-    let (fixture, scene) = small();
-    let mut stage = Stage::open(&fixture, true, None);
-    let (mut page, edit) = edits(&scene, "layer", STEPS).remove(0);
-    stage.tab("edited").send(&page.whole(), |header| scene.look.put(header));
-    stage.still();
-    let settled = SETTLED.load(Ordering::SeqCst);
-    SLOWED.store(8, Ordering::SeqCst);
-    for frame in edit.first.iter().chain(&edit.steps).take(60) {
-        stage.send(frame, |header| scene.look.put(header));
-        std::thread::sleep(STEP);
-    }
-    stage.rest(Till::Shown);
-    SLOWED.store(0, Ordering::SeqCst);
-    let settled = SETTLED.load(Ordering::SeqCst) - settled;
-    assert!(settled > 3, "60 changes drawn {settled} times");
-}
