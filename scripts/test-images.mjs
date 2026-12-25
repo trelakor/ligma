@@ -118,17 +118,18 @@ const CHUNK = `(self.rspackChunk_figma_web_bundler = self.rspackChunk_figma_web_
   },
   17(e, t, n) {
     n.d(t, { Images: () => Images, Layer: () => Layer });
-    const all = { Bindings: { findImagesUnder: (at, root) => root.flatMap((layer) => layer.hashes) }, Documents: { getMutableActiveDocument: () => ({}) } };
+    const all = { Bindings: { findImagesUnder: (at, root) => root.flatMap((layer) => (layer.hashes ? layer : Layer.all.get(layer)).hashes) }, Documents: { getMutableActiveDocument: () => ({}) } };
     // Figma's own loading: done as all its downloads are
     class Images {
       unresolvedImagesUnder(e,t,n){ const r=n??all.Documents?.getMutableActiveDocument(); return all.Bindings?.findImagesUnder(r,e,t) }
-      loadAllImagesUnder(e,t,n,r=null,i,a={}){return Promise.all(e.map((layer)=>layer.downloads)).then(()=>({ totalImages: 0 }))}
+      loadAllImagesUnder(e,t,n,r=null,i,a={}){return Promise.resolve({ totalImages: 0 })}
     }
     // A layer, its images' hashes, and what draws it once they're loaded
     class Layer {
-      constructor(hashes, draw) { this.hashes = hashes; this.draw = draw; this.images = new Images(); }
-      async loadImagesAndExport(e){await this.images.loadAllImagesUnder([this],0,"plugins.loadImagesAndExport");return this.draw(e)}
-      async loadImagesAndExportWithMetadata(e){await this.images.loadAllImagesUnder([this],0,"plugins.loadImagesAndExport");return{data:await this.draw(e)}}
+      static all = new Map();
+      constructor(hashes, draw, id = String(Layer.all.size)) { Object.assign(this, { hashes, draw, id }); Layer.all.set(id, this); this.images = new Images(); }
+      async loadImagesAndExport(e){await this.images.loadAllImagesUnder([this.id],0,"plugins.loadImagesAndExport");return this.draw(e)}
+      async loadImagesAndExportWithMetadata(e){await this.images.loadAllImagesUnder([this.id],0,"plugins.loadImagesAndExport");return{data:await this.draw(e)}}
     }
   },
 }]);`;
@@ -391,7 +392,7 @@ const CHECKS = async () => {
   for (const [name, start] of [
     ["exportAsync", (layer) => layer.loadImagesAndExport({})],
     ["an export with its size", async (layer) => (await layer.loadImagesAndExportWithMetadata({})).data],
-    ["Figma's Export button and copying as PNG", async (layer) => (await layer.images.loadAllImagesUnder([layer], 0, "menu"), layer.draw())],
+    ["Figma's Export button and copying as PNG", async (layer) => (await layer.images.loadAllImagesUnder([layer.id], 0, "menu"), layer.draw())],
   ])
     await check(`${name} draws whole images, however long after they're loaded`, () =>
       slowly(async () => {
@@ -410,6 +411,63 @@ const CHECKS = async () => {
         for (const [i, one] of [image, little, late].entries()) await sharp(one, drawn[i]);
       }),
     );
+  await check("an image a preview drew small is whole in an export after, with the bind group Figma's kept", () =>
+    slowly(async () => {
+      // A small copy large enough to be parked, and one that isn't
+      for (const [width, height] of [[900, 900], [1400, 500]]) {
+        const image = await imaged(width, height);
+        await later();
+        await later();
+        const layout = device.createBindGroupLayout({ entries: [{ binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: {} }] });
+        const bound = device.createBindGroup({ layout, entries: [{ binding: 0, resource: image.texture.createView() }] });
+        const module = device.createShaderModule({ code: `@group(0) @binding(0) var image: texture_2d<f32>;
+          @vertex fn corner(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(f32(i & 1) * 4 - 1, f32(i >> 1) * 4 - 1, 0, 1); }
+          @fragment fn color(@builtin(position) at: vec4f) -> @location(0) vec4f { return textureLoad(image, vec2u(at.xy / vec2f(${width}, ${height}) * vec2f(textureDimensions(image))), 0); }` });
+        const pipeline = device.createRenderPipeline({ layout: device.createPipelineLayout({ bindGroupLayouts: [layout] }), vertex: { module }, fragment: { module, targets: [{ format: "rgba8unorm" }] } });
+        const draw = async () => {
+          const target = device.createTexture({ label: "Drawn", size: [width, height], format: "rgba8unorm", usage });
+          const encoder = device.createCommandEncoder();
+          const pass = encoder.beginRenderPass({ colorAttachments: [{ view: target.createView(), loadOp: "clear", storeOp: "store" }] });
+          pass.setPipeline(pipeline);
+          pass.setBindGroup(0, bound);
+          pass.draw(3);
+          pass.end();
+          device.queue.submit([encoder.finish()]);
+          return readTexture(target, width, height);
+        };
+        ok(apart(await draw(), await texturedWhole(await wholeOf(image))) > 0, "the preview drew it whole");
+        await sharp(image, await new Layer([image.hash], draw).loadImagesAndExport({}));
+      }
+    }),
+  );
+  await check("a section's export has the images of the layers it's drawn with whole", () =>
+    slowly(async () => {
+      const [own, over, near, far, hidden] = [await imaged(), await imaged(), await imaged(), await imaged(1000, 700), await imaged(1000, 700)];
+      await later();
+      await later();
+      const box = (x, y) => ({ x, y, width: 400, height: 300 });
+      const page = { id: "page", type: "PAGE", children: [] };
+      const put = (images, at, type, draw, visible = true) => {
+        const layer = new Layer(images.map((image) => image.hash), draw);
+        page.children.push({ id: layer.id, type, visible, parent: page, absoluteBoundingBox: at, absoluteRenderBounds: at });
+        return layer;
+      };
+      put([over], box(300, 200), "GROUP");
+      put([near], box(440, 0), "SECTION");
+      put([far], box(2000, 0), "SECTION");
+      put([hidden], box(0, 0), "GROUP", null, false);
+      const section = put([own], box(0, 0), "SECTION", async () => [await drawnAs(own), await drawnAs(over), await drawnAs(near)]);
+      window.figma.getNodeByIdAsync = async (id) => page.children.find((layer) => layer.id === id) ?? null;
+      try {
+        const drawn = await section.loadImagesAndExport({});
+        for (const [i, one] of [own, over, near].entries()) await sharp(one, drawn[i]);
+        await small(far);
+        await small(hidden);
+      } finally {
+        delete window.figma.getNodeByIdAsync;
+      }
+    }),
+  );
   await check("an export waits for its images, however slowly they come back", () =>
     slowly(async () => {
       const image = await imaged();

@@ -1574,6 +1574,11 @@ onmessage = async (event) => {
   // take off it, those left as they're dense, the same by label (`kinds`),
   // what was read off the GPU in all, and how many were ever parked and
   // brought back
+  // Set while an image's smaller copy is made, for it to be followed even if
+  // it's too small to park, as it may be made larger: `enlarge` does that in
+  // place, so the views and bind groups Figma has of it draw the larger one
+  let following = false;
+  let enlarge = null;
   hook.parked = { now: 0, freedMB: 0, keptMB: 0, dense: 0, denseMB: 0, kinds: {}, readMB: 0, parked: 0, back: 0, backMs: 0, longestMs: 0, failed: 0 };
   try {
     const { createTexture, createBindGroup, createCommandEncoder } = GPUDevice.prototype;
@@ -1619,7 +1624,7 @@ onmessage = async (event) => {
       if (!bytes || (descriptor.sampleCount ?? 1) !== 1 || (descriptor.dimension ?? "2d") !== "2d" || descriptor.usage & (GPUTextureUsage.TRANSIENT_ATTACHMENT ?? 0)) return null;
       const { size } = descriptor;
       const [width, height = 1, layers = 1] = Array.isArray(size) ? size : [size?.width, size?.height, size?.depthOrArrayLayers];
-      return layers === 1 && width * height * bytes >= PARK_FROM ? { width, height, bytes } : null;
+      return layers === 1 && (following || width * height * bytes >= PARK_FROM) ? { width, height, bytes } : null;
     };
     GPUDevice.prototype.createTexture = function (descriptor) {
       const of = parkable(descriptor);
@@ -1633,11 +1638,25 @@ onmessage = async (event) => {
       let size = 0;
       for (let level = 0; level < levels; level++) size += Math.max(1, of.width >> level) * Math.max(1, of.height >> level) * of.bytes;
       const now = ++clock;
-      const state = { ...of, device: this, on: deviceOf(this), descriptor: own, levels, size, real: texture, version: 0, pieces: null, last: now, by: null, others: new Set(), seen: 0, since: 0, wait: PARK_AFTER, pinned: false, dense: false, dead: false };
+      const state = { ...of, device: this, on: deviceOf(this), descriptor: own, levels, size, real: texture, version: 0, pieces: null, last: now, by: null, others: new Set(), seen: 0, since: 0, wait: PARK_AFTER, pinned: size < PARK_FROM, dense: false, dead: false };
       states.set(texture, state);
       if (!tracked.size) setTimeout(sweep, PARK_AFTER / 5);
       tracked.add(new WeakRef(state));
       return texture;
+    };
+
+    // Its pixels are for the caller to write
+    enlarge = (texture, width, height) => {
+      const state = states.get(texture);
+      if (!state || state.dead || state.on.lost || state.levels > 1) return false;
+      const old = state.real;
+      const descriptor = { ...state.descriptor, size: [width, height] };
+      state.real = createTexture.call(state.device, descriptor);
+      Object.assign(state, { descriptor, width, height, size: width * height * state.bytes, pieces: null, pinned: false, dense: false, last: ++clock });
+      state.version++;
+      Object.defineProperties(texture, { width: { value: width, configurable: true }, height: { value: height, configurable: true } });
+      if (old && !unsubmitted(state)) destroy.call(old);
+      return true;
     };
 
     const waitLonger = (state) => (state.wait = Math.min(state.wait * 2, PARK_AT_MOST));
@@ -2389,7 +2408,7 @@ onmessage = async (event) => {
               // Named so as not to hide the module's own names, which the
               // two found above are
               `__ligmaImagesUnder(__ligmaRoot,__ligmaKinds,__ligmaDoc){const __ligmaAt=__ligmaDoc??${documents}?.getMutableActiveDocument();return __ligmaAt&&${bindings}?.findImagesUnder(__ligmaAt,__ligmaRoot,__ligmaKinds)||[]}` +
-              `loadAllImagesUnder(...a){const p=this.__ligmaLoadAllImagesUnder(...a),h=window.__ligmaHook;return h?.imagesNeeded?p.then(r=>h.imagesNeeded(()=>this.__ligmaImagesUnder(a[0],a[1],a[4]),a[2]).then(()=>r)):p}` +
+              `loadAllImagesUnder(...a){const p=this.__ligmaLoadAllImagesUnder(...a),h=window.__ligmaHook;return h?.imagesNeeded?p.then(r=>h.imagesNeeded((roots=a[0])=>this.__ligmaImagesUnder(roots,a[1],a[4]),a[2],a[0]).then(()=>r)):p}` +
               `__ligmaLoadAllImagesUnder(${params}){`,
           );
         },
@@ -2474,7 +2493,13 @@ onmessage = async (event) => {
       const bitmap = pending.bitmap;
       const { width, height } = pixels(bitmap);
       const small = !full(image, { width, height });
-      const texture = createTexture.call(image.device, small ? { ...image.descriptor, size: [width, height] } : image.descriptor);
+      following = small;
+      let texture;
+      try {
+        texture = createTexture.call(image.device, small ? { ...image.descriptor, size: [width, height] } : image.descriptor);
+      } finally {
+        following = false;
+      }
       try {
         copyExternal.call(image.device.queue, { ...pending.source, source: bitmap }, { ...pending.destination, texture }, small ? [width, height] : pending.copySize);
       } catch {
@@ -2731,10 +2756,17 @@ onmessage = async (event) => {
       const bitmap = await again(image.decode, image.size);
       if (!bitmap) throw new Error("Ligma: an image couldn't be brought back whole");
       if (image.texture && image.copied) {
-        // Bind groups made with the smaller one keep it till they're gone
+        const { source, destination } = image.copied;
+        const size = [bitmap.width, bitmap.height];
         keep(bitmap);
-        image.texture = upload(image, { ...image.copied, copySize: [bitmap.width, bitmap.height], bitmap });
-        image.version++;
+        if (enlarge?.(image.texture, ...size)) {
+          copyExternal.call(image.device.queue, { ...source, source: bitmap }, { ...destination, texture: image.texture }, size);
+          letGo(bitmap);
+        } else {
+          // Bind groups made with the smaller one keep it till they're gone
+          image.texture = upload(image, { ...image.copied, copySize: size, bitmap });
+          image.version++;
+        }
       } else if (image.pending) {
         const { source, destination, copySize } = image.pending;
         release(image.pending);
@@ -2742,7 +2774,28 @@ onmessage = async (event) => {
       } else return close.call(bitmap);
       hook.images.restored++;
     };
-    hook.imagesNeeded = async (hashesUnder, reason) => {
+    // A section's drawn with the layers over and under it, and what's just
+    // around it, whose images Figma doesn't look for, as it has them whole
+    const AROUND = 128;
+    const besides = async (roots) => {
+      const found = [];
+      const slices = window.__ligmaModules?.slices?.();
+      for (const root of roots ?? []) {
+        const section = await window.figma?.getNodeByIdAsync?.(root);
+        if (section?.type !== "SECTION") continue;
+        const area = section.absoluteBoundingBox;
+        if (!area) continue;
+        for (let inside = section; inside.parent && inside.type !== "PAGE"; inside = inside.parent)
+          for (const layer of inside.parent.children) {
+            if (slices && !slices.room()) await slices.next();
+            if (layer.id === inside.id || layer.removed || !layer.visible) continue;
+            const box = layer.absoluteRenderBounds ?? layer.absoluteBoundingBox;
+            if (box && box.x < area.x + area.width + AROUND && box.x + box.width > area.x - AROUND && box.y < area.y + area.height + AROUND && box.y + box.height > area.y - AROUND) found.push(layer.id);
+          }
+      }
+      return found;
+    };
+    hook.imagesNeeded = async (hashesUnder, reason, roots) => {
       // Thumbnails and previews are drawn with Figma's smaller decodes
       const small = /thumb|preview/i.test(String(reason));
       const by = exporting.size && /loadImagesAndExport/.test(String(reason)) ? [...exporting] : [unending];
@@ -2751,6 +2804,11 @@ onmessage = async (event) => {
       try {
         hashes = hashesUnder() ?? [];
       } catch {}
+      if (!small)
+        try {
+          const others = await besides(roots);
+          if (others.length) hashes = [...new Set([...hashes, ...(hashesUnder(others) ?? [])])];
+        } catch {}
       const work = [];
       for (const hash of hashes) for (const ref of byHash.get(hash) ?? []) {
         const image = ref.deref();
