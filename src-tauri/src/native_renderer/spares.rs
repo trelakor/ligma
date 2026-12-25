@@ -28,18 +28,24 @@ const HEAPS: [(D3D12_DESCRIPTOR_HEAP_TYPE, D3D12_DESCRIPTOR_HEAP_FLAGS, u32); 6]
     (D3D12_DESCRIPTOR_HEAP_TYPE_DSV, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 4096),
 ];
 
+/// Bytes of the spare buffer, few as it's never written to itself, and as no
+/// other's of, for what D3D12's checks say of it to be told apart
+pub const BUFFER: u64 = 1012;
+
 struct Spares {
     allocator: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
     fence: ID3D12Fence,
     heaps: Vec<(D3D12_DESCRIPTOR_HEAP_DESC, ID3D12DescriptorHeap)>,
-    /// As small as any, as it's never written to itself
     buffer: ID3D12Resource,
     /// The most it was given for
     asked: Cell<u64>,
     /// What's written to in place of buffers. Kept, as Skia keeps on
     /// writing to where it began to
     written: RefCell<Vec<Box<[u8]>>>,
+    /// What's written to elsewhere but the spare, by its address, once for each
+    /// time it was to be mapped, as D3D12 never mapped it
+    unmapped: RefCell<Vec<*mut c_void>>,
 }
 
 thread_local! {
@@ -63,7 +69,7 @@ pub fn keep(device: &ID3D12Device) -> Result<Kept, String> {
         let upload = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: 256,
+            Width: BUFFER,
             Height: 1,
             DepthOrArraySize: 1,
             MipLevels: 1,
@@ -76,10 +82,13 @@ pub fn keep(device: &ID3D12Device) -> Result<Kept, String> {
         let buffer = buffer.ok_or(E_FAIL)?;
         let _ = buffer.SetName(windows::core::w!("Ligma spare buffer"));
         MAPPED_BY.get_or_init(|| {
-            let slot = std::ptr::addr_of!(buffer.vtable().Map).cast::<*const c_void>();
-            super::shader_cache::replace(slot as *mut *const c_void, map as *const c_void).map(|real| std::mem::transmute::<*const c_void, Map>(real))
+            let table = buffer.vtable();
+            let replace = |slot: *const c_void, with| super::shader_cache::replace(slot as *mut *const c_void, with);
+            let unmap = replace(std::ptr::addr_of!(table.Unmap).cast(), unmap as *const c_void)?;
+            let map = replace(std::ptr::addr_of!(table.Map).cast(), map as *const c_void)?;
+            Some((std::mem::transmute::<*const c_void, Map>(map), std::mem::transmute::<*const c_void, Unmap>(unmap)))
         });
-        Ok(Spares { allocator, list, fence, buffer, asked: Cell::new(0), written: Default::default(), heaps: heaps.into_iter().collect::<windows::core::Result<_>>()? })
+        Ok(Spares { allocator, list, fence, buffer, asked: Cell::new(0), written: Default::default(), unmapped: Default::default(), heaps: heaps.into_iter().collect::<windows::core::Result<_>>()? })
     } };
     let spares = made().map_err(|error| format!("spares: {error}"))?;
     SPARES.set(Some(spares));
@@ -102,26 +111,49 @@ pub fn buffer(device: &ID3D12Device, size: u64) -> Option<ID3D12Resource> {
     })
 }
 
+/// Whether it's the thread's spare buffer. D3D12's never asked to map that, as
+/// it may still do so just as the GPU goes, and then what's written goes past
+/// its end
+fn is_spare(resource: *mut c_void) -> bool {
+    SPARES.try_with(|spares| spares.borrow().as_ref().is_some_and(|spares| spares.buffer.as_raw() == resource)).unwrap_or(false)
+}
+
+/// The thread's spare buffer, while the GPU's still there too
+#[cfg(test)]
+pub fn spare() -> Option<ID3D12Resource> {
+    SPARES.with_borrow(|spares| Some(spares.as_ref()?.buffer.clone()))
+}
+
+/// Whether `at` is where the thread last wrote in place of a buffer
+#[cfg(test)]
+pub fn is_elsewhere(at: *const c_void) -> bool {
+    SPARES.with_borrow(|spares| spares.as_ref().is_some_and(|spares| spares.written.borrow().last().is_some_and(|last| last.as_ptr().cast() == at)))
+}
+
 type Map = unsafe extern "system" fn(*mut c_void, u32, *const D3D12_RANGE, *mut *mut c_void) -> HRESULT;
+type Unmap = unsafe extern "system" fn(*mut c_void, u32, *const D3D12_RANGE);
 
 /// Of all resources
-static MAPPED_BY: OnceLock<Option<Map>> = OnceLock::new();
+static MAPPED_BY: OnceLock<Option<(Map, Unmap)>> = OnceLock::new();
 
 unsafe extern "system" fn map(this: *mut c_void, part: u32, range: *const D3D12_RANGE, out: *mut *mut c_void) -> HRESULT {
-    let Some(real) = MAPPED_BY.wait() else { return E_FAIL };
-    let result = real(this, part, range, out);
-    if result.is_ok() || out.is_null() {
+    let Some((real, _)) = MAPPED_BY.wait() else { return E_FAIL };
+    let spare = is_spare(this);
+    let result = if spare { S_OK } else { real(this, part, range, out) };
+    if out.is_null() || !spare && result.is_ok() {
         return result;
     }
     let written = || {
         let resource = ID3D12Resource::from_raw_borrowed(&this)?;
-        let (mut device, mut heap) = (None::<ID3D12Device>, D3D12_HEAP_PROPERTIES::default());
-        resource.GetDevice(&mut device).ok()?;
-        device?.GetDeviceRemovedReason().err()?;
-        resource.GetHeapProperties(Some(&mut heap), None).ok()?;
         let desc = resource.GetDesc();
-        if heap.Type != D3D12_HEAP_TYPE_UPLOAD || desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
-            return None;
+        if !spare {
+            let (mut device, mut heap) = (None::<ID3D12Device>, D3D12_HEAP_PROPERTIES::default());
+            resource.GetDevice(&mut device).ok()?;
+            device?.GetDeviceRemovedReason().err()?;
+            resource.GetHeapProperties(Some(&mut heap), None).ok()?;
+            if heap.Type != D3D12_HEAP_TYPE_UPLOAD || desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER {
+                return None;
+            }
         }
         SPARES.try_with(|spares| {
             let spares = spares.borrow();
@@ -131,12 +163,33 @@ unsafe extern "system" fn map(this: *mut c_void, part: u32, range: *const D3D12_
             if written.last().is_none_or(|last| last.len() < size) {
                 written.push(vec![0; size].into_boxed_slice());
             }
+            if !spare {
+                spares.unmapped.borrow_mut().push(this);
+            }
             written.last_mut().map(|last| last.as_mut_ptr())
         }).ok()?
     };
-    let Some(at) = written() else { return result };
+    let Some(at) = written() else { return if spare { E_FAIL } else { result } };
     *out = at.cast();
     S_OK
+}
+
+unsafe extern "system" fn unmap(this: *mut c_void, part: u32, range: *const D3D12_RANGE) {
+    if is_spare(this) {
+        return;
+    }
+    let elsewhere = SPARES.try_with(|spares| {
+        let spares = spares.borrow();
+        let mut unmapped = spares.as_ref()?.unmapped.borrow_mut();
+        let at = unmapped.iter().position(|&resource| resource == this)?;
+        Some(unmapped.swap_remove(at))
+    });
+    if elsewhere.ok().flatten().is_some() {
+        return;
+    }
+    if let Some((_, real)) = MAPPED_BY.wait() {
+        real(this, part, range);
+    }
 }
 
 type Allocator = unsafe extern "system" fn(*mut c_void, D3D12_COMMAND_LIST_TYPE, *const GUID, *mut *mut c_void) -> HRESULT;

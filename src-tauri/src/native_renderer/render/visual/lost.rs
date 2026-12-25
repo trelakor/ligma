@@ -14,6 +14,7 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory4};
 use super::super::super::clocks::{driver, Clocks, SleepMode};
 use super::super::super::committed::LOSE;
 use super::super::super::present::Device;
+use super::super::super::spares::{is_elsewhere, spare, BUFFER};
 use super::super::super::validation::EXPECTED;
 use super::super::super::vello::FAIL_START;
 use super::super::{Gpu, FAIL_VELLO, LOSE_VELLO, STOP_VELLO};
@@ -102,9 +103,14 @@ fn removed() {
             println!("{test}: noticed in {noticed:.0?}, opened again in {:.0?}", at.elapsed() - noticed);
             ending.join().unwrap();
             // Lists can't be opened again on a GPU that's gone, so what's
-            // still recorded goes into closed ones, the spare for one more
+            // still recorded goes into closed ones, the spare for one more,
+            // whose one allocator is every list's by then. So any of these
+            // of a list or allocator that's open or closed as it shouldn't
+            // be is said. And what's recorded takes the spare buffer to be
+            // as big as was asked for
             let found = EXPECTED.lock().unwrap().take().unwrap();
-            let wrong: Vec<_> = found.iter().filter(|found| !["ERROR #547:", "ERROR #527:"].iter().any(|closed| found.starts_with(closed))).collect();
+            let expected = |found: &String| ["#527:", "#540:", "#543:", "#547:", "#837:"].iter().any(|open| found.starts_with(&format!("ERROR {open}"))) || found.contains("'Ligma spare buffer'") || found.contains(&format!("only has {BUFFER} bytes"));
+            let wrong: Vec<_> = found.iter().filter(|found| !expected(found)).collect();
             assert!(wrong.is_empty(), "{test}: {wrong:#?}");
         }
     }
@@ -141,6 +147,12 @@ fn spared() {
         on.CreatePlacedResource(held.as_ref().unwrap(), 0, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut placed).unwrap();
     }
     *EXPECTED.lock().unwrap() = Some(Vec::new());
+    // The spare buffer's too small for what's written, so it's written
+    // elsewhere even where D3D12 could map it, as just as the GPU goes
+    let (spare, mut at) = (spare().unwrap(), std::ptr::null_mut());
+    unsafe { spare.Map(0, Some(&D3D12_RANGE::default()), Some(&mut at)) }.unwrap();
+    assert!(is_elsewhere(at), "D3D12 mapped the spare buffer itself");
+    unsafe { spare.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 100_000 })) }
     unsafe { on.cast::<ID3D12Device5>().unwrap().RemoveDevice() }
     let direct = D3D12_COMMAND_LIST_TYPE_DIRECT;
     let allocator: ID3D12CommandAllocator = unsafe { on.CreateCommandAllocator(direct) }.expect("an allocator");
@@ -160,11 +172,14 @@ fn spared() {
         let mut at = std::ptr::null_mut();
         unsafe { buffer.Map(0, Some(&D3D12_RANGE::default()), Some(&mut at)) }.unwrap_or_else(|error| panic!("nowhere to write in place of memory {kind}: {error}"));
         unsafe { at.cast::<u8>().write_bytes(1, 100_000) }
+        // Never mapped by D3D12, so its checks would say
+        unsafe { buffer.Unmap(0, None) }
     }
     // Neither does one that starts on it crash
     assert!(Gpu::new(&device, 64, 64).is_err(), "started on a GPU that's gone");
     drop(gpu);
-    EXPECTED.lock().unwrap().take();
+    let unmapped: Vec<String> = EXPECTED.lock().unwrap().take().unwrap().into_iter().filter(|found| found.contains("::Unmap:")).collect();
+    assert!(unmapped.is_empty(), "{unmapped:#?}");
 }
 
 /// The GPU's lost as what's being drawn takes more memory for its shaders'
