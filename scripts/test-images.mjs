@@ -135,6 +135,20 @@ const CHUNK = `(self.rspackChunk_figma_web_bundler = self.rspackChunk_figma_web_
       async loadImagesAndExportWithMetadata(e){await this.images.loadAllImagesUnder(this.under(e),0,"plugins.loadImagesAndExport");return{data:await this.draw(e)}}
     }
   },
+  // What Figma's own menus and panels export with: \`begin\` loads the images,
+  // unless it's cancelled meanwhile, and what draws them says when it has
+  18(e, t, n) {
+    n.d(t, { app: () => app, Picker: () => Picker, begin: () => begin });
+    const app = {
+      onDirectExportCompleted(){(0,Object.is)({id:"export_completed"})},
+      async writeDataToClipboard(e,t,n=!1){ return !0 }
+    };
+    class Picker {
+      constructor(){this.closed=!1,this.exportItemsWithFullscreen=async(e,t)=>{if(this.closed)return;await t()},this.ready=!0}
+    }
+    const log = { sx() {} };
+    const begin = async(e,t)=>{let {completeSaveAction:a,nodesToLoad:s,reason:o,savePartialCopy:d=!1}=e;await new (n(17).Images)().loadAllImagesUnder(s,0,o);t()?await a():(0,log.sx)("File Export V1 Canceled",{attemptId:1})};
+  },
 }]);`;
 
 // What runs in the page, each check by name
@@ -412,6 +426,46 @@ const CHECKS = async () => {
         ready.resolve();
         const drawn = await exported;
         for (const [i, one] of [image, little, late].entries()) await sharp(one, drawn[i]);
+      }),
+    );
+  const { app, Picker, begin } = n(18);
+  const picker = new Picker();
+  for (const [name, reason, run] of [
+    ["Figma's Export button", "export-selected-exportables-direct", async (draw) => (await draw(), app.onDirectExportCompleted())],
+    ["copying as PNG", "copy for export", async (draw) => (await draw(), app.writeDataToClipboard("image/png", new Uint8Array(4)))],
+    ["Figma's export window", "export-picker", (draw) => picker.exportItemsWithFullscreen([], draw)],
+  ])
+    await check(`images ${name} never draws are whole till it's over, and no longer`, () =>
+      slowly(async () => {
+        const [first, second, third] = [await imaged(1000, 700), await imaged(1000, 700), await imaged(1000, 700)];
+        await later();
+        const ready = [signal(), signal()];
+        const start = (image, draw, going = () => true) => begin({ completeSaveAction: () => run(draw), nodesToLoad: [new Layer([image.hash]).id], reason }, going);
+        const { restored } = hook.images;
+        const one = start(first, () => ready[0]);
+        await wait(200);
+        // Another begun before that's over, which draws its image later
+        const two = start(second, async () => (await ready[1], sharp(second, await drawnAs(second))));
+        await wait(200);
+        is(hook.images.restored - restored, 2, "brought back");
+        ready[0].resolve();
+        await one;
+        for (let i = 0; i < 3; i++) await later();
+        await small(first);
+        ready[1].resolve();
+        await two;
+        const [cancelled, last] = [await imaged(1000, 700), await imaged(1000, 700)];
+        await later();
+        await start(cancelled, null, () => false);
+        await start(last, () => {});
+        await later();
+        await small(cancelled);
+        await small(last);
+        // One that fails as it draws is over once another is
+        await start(third, async () => { throw new Error("failed"); }).catch(() => {});
+        await start(await imaged(1000, 700), () => {});
+        await later();
+        await small(third);
       }),
     );
   await check("an image a preview drew small is whole in an export after, with the bind group Figma's kept", () =>

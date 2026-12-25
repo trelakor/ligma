@@ -2405,6 +2405,32 @@ onmessage = async (event) => {
           ),
       },
       {
+        // What Figma calls once its Export button's files are handed over,
+        // and once a copy as PNG is made
+        match: (source) => source.includes("onDirectExportCompleted(){"),
+        source: (source) =>
+          source
+            .replace("onDirectExportCompleted(){", '$&window.__ligmaHook?.exported?.("export-selected-exportables-direct");')
+            .replace(/\basync writeDataToClipboard\([^)]*\)\{/, '$&window.__ligmaHook?.exported?.("copy for export");'),
+      },
+      {
+        // One its export window runs, till it's done or has failed
+        match: (source) => /\bthis\.exportItemsWithFullscreen=async\(/.test(source),
+        source: (source) =>
+          source.replace(
+            /\bthis\.exportItemsWithFullscreen=async\(/,
+            'this.exportItemsWithFullscreen=(...a)=>this.__ligmaExportItems(...a).finally(()=>window.__ligmaHook?.exported?.("export-picker")),this.__ligmaExportItems=async(',
+          ),
+      },
+      {
+        // One cancelled as its images came
+        match: (source) => source.includes('"File Export V1 Canceled",{attemptId:'),
+        source: (source) => {
+          const reason = source.match(/\bnodesToLoad:[\w$]+,reason:([\w$]+),savePartialCopy:/)?.[1];
+          return reason ? source.replace(/\(0,[\w$]+\.[\w$]+\)\("File Export V1 Canceled",/, `window.__ligmaHook?.exported?.(${reason},true),$&`) : source;
+        },
+      },
+      {
         // Before Figma draws layers for an export or a thumbnail
         match: (source) => source.includes("loadAllImagesUnder(") && source.includes("unresolvedImagesUnder(") && source.includes("findImagesUnder("),
         source: (source) => {
@@ -2651,8 +2677,27 @@ onmessage = async (event) => {
     // Exports under way, each with the images it's yet to draw, which stay
     // whole till it has or it's over, however long that takes
     const exporting = new Set();
-    // Those Figma's own code draws, which doesn't say when it's done
-    const unending = { images: new Set() };
+    // Those Figma's menus and panels run, by what for, the latest last
+    const asked = [];
+    const over = (one) => {
+      one.over = true;
+      for (const image of one.images) {
+        image.wantedBy.delete(one);
+        if (image.pending && !image.wantedBy.size) shrinkLater(image);
+      }
+      one.images.clear();
+    };
+    // One for `reason` is over, or the latest was cancelled before it began.
+    // Figma runs them in turn, so where a later one waits it's one before
+    // that, and any that never said it ended goes with it
+    hook.exported = (reason, cancelled = false) => {
+      const same = asked.filter((one) => one.reason === reason);
+      const ended = cancelled ? same.slice(-1) : same.length > 1 ? same.slice(0, -1) : same;
+      for (const one of ended) {
+        asked.splice(asked.indexOf(one), 1);
+        over(one);
+      }
+    };
     const unwanted = (image) => {
       for (const one of image.wantedBy) one.images.delete(image);
       image.wantedBy.clear();
@@ -2660,17 +2705,13 @@ onmessage = async (event) => {
     // `layers` are the ids of those exported, and `settings` Figma's for it
     hook.exporting = async (run, layers = [], settings = []) => {
       const outside = !!settings?.some?.((one) => one?.contentsOnly === false);
-      const one = { images: new Set(), layers, outside };
+      const one = { images: new Set(), over: false, layers, outside };
       exporting.add(one);
       try {
         return await run();
       } finally {
         exporting.delete(one);
-        for (const image of one.images) {
-          image.wantedBy.delete(one);
-          if (image.pending && !image.wantedBy.size) shrinkLater(image);
-        }
-        one.images.clear();
+        over(one);
       }
     };
     // Those whose hash isn't known yet
@@ -2864,7 +2905,8 @@ onmessage = async (event) => {
       // Thumbnails and previews are drawn with Figma's smaller decodes
       const small = /thumb|preview/i.test(reason);
       const under = /loadImagesAndExport/.test(reason) ? [...exporting] : [];
-      const by = under.length ? under : [unending];
+      const by = under.length ? under : [{ images: new Set(), over: false, reason }];
+      if (!small && !under.length) asked.push(...by);
       let hashes = null;
       if (!small) {
         try {
@@ -2889,7 +2931,7 @@ onmessage = async (event) => {
         if (!image || (small && Math.max(image.size.width, image.size.height) > THUMBNAIL)) continue;
         if (!small && !image.texture)
           for (const one of by) {
-            if (one !== unending && !exporting.has(one)) continue;
+            if (one.over) continue;
             one.images.add(image);
             image.wantedBy.add(one);
           }
