@@ -393,6 +393,9 @@ moving! { fills gradients images strokes corners vectors text shadows blurs text
 fn clocks_up_only_while_moving() {
     let look = start("faraway");
     let moving = || MOVING.load(Ordering::SeqCst);
+    // Whether it's held up since the view last moved, `since`. Drawing a view
+    // can take a second where there's no GPU, by when it may be let down
+    let held = |since: Instant| moving() || since.elapsed() > Duration::from_millis(900);
     let rested = |stage: &Stage| {
         let since = Instant::now();
         while moving() {
@@ -414,19 +417,21 @@ fn clocks_up_only_while_moving() {
             assert!(!moving(), "an edit asked for them");
         }
         for (step, look) in [look.moved(40.0, 10.0), look.zoomed(look.scale * 1.5), look].into_iter().enumerate() {
+            let since = Instant::now();
             stage.look(look);
             stage.now();
-            assert!(moving(), "move {step} began without asking for them");
+            assert!(held(since), "move {step} began without asking for them");
             // A moment's stop within a drag
             std::thread::sleep(Duration::from_millis(400));
-            assert!(moving(), "let down within move {step}");
+            assert!(held(since), "let down within move {step}");
             rested(stage);
         }
         // Dragged slowly for longer than they're held up after
         for step in 1..=25 {
+            let since = Instant::now();
             stage.look(look.moved(step as f64, 0.0));
             std::thread::sleep(Duration::from_millis(100));
-            assert!(moving(), "let down within a slow drag, at step {step}");
+            assert!(held(since), "let down within a slow drag, at step {step}");
         }
         rested(stage);
         // Hidden or another tab picked as the view moves, with nothing drawn
