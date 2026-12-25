@@ -595,7 +595,7 @@ impl Node {
 
 /// Parses nodes' paths on all cores: text outlines make up most of a page
 fn parse_all(raw: Vec<RawNode>) -> Vec<Node> {
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 16);
+    let threads = super::cores().clamp(1, 16);
     let chunk = raw.len().div_ceil(threads).max(1);
     let mut raw = raw;
     let mut chunks = Vec::new();

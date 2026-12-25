@@ -354,6 +354,15 @@ fn sizing() -> bool {
     *ON.get_or_init(|| std::env::var_os("LIGMA_NATIVE_VELLO_SIZES").is_some())
 }
 
+/// Dev tools: Vello draws all of the view at once, with no tiles
+fn vello_wholes() -> bool {
+    #[cfg(test)]
+    if WHOLES_IN_TEST.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    super::switched!("LIGMA_NATIVE_VELLO_WHOLES")
+}
+
 fn tracing_units() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| tracing() && std::env::var("LIGMA_NATIVE_TRACE_UNITS").is_ok_and(|value| value == "1"))
@@ -782,6 +791,9 @@ static LOSE_VELLO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// Why the next so many tiles Vello's asked for can't be drawn
 #[cfg(test)]
 static FAIL_VELLO: std::sync::Mutex<(&str, usize)> = std::sync::Mutex::new(("", 0));
+/// As LIGMA_NATIVE_VELLO_WHOLES
+#[cfg(test)]
+static WHOLES_IN_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Tiles Vello's drawn, and of those at the level the view's drawn at the ones
 /// let go of and drawn again
 #[cfg(test)]
@@ -3076,7 +3088,7 @@ impl Painter {
         // Dev tools: Vello draws the view from the scene it keeps, edits and
         // all, so one way of drawing shows what's there. Each frame draws it
         // all again, which takes the GPU longer than tiles do for now
-        if self.vello_ready() && self.tree.is_some() && settle.is_zero() && std::env::var_os("LIGMA_NATIVE_VELLO_KEPT").is_some() {
+        if self.vello_ready() && self.tree.is_some() && settle.is_zero() && super::switched!("LIGMA_NATIVE_VELLO_KEPT") {
             if let Some(next) = self.fill_kept(px, (ox, oy, width, height)) {
                 return next;
             }
@@ -3119,7 +3131,7 @@ impl Painter {
         // Vello draws all of it at once, which a dense view took the GPU a
         // second for, only once the view's been still a while, as a pan
         // that goes on would wait for it. Till then tiles draw what changed
-        let vello_whole = settle.is_zero() && self.vello_ready() && std::env::var_os("LIGMA_NATIVE_VELLO_WHOLES").is_none();
+        let vello_whole = settle.is_zero() && self.vello_ready() && !vello_wholes();
         let whole_later = (patched && vello_whole && self.moved.elapsed() < VELLO_STILL).then(|| VELLO_STILL.saturating_sub(self.moved.elapsed()).max(Duration::from_millis(1)));
         if self.moved.elapsed() >= PAN_STILL && patched && whole_later.is_none() {
             if self.whole_busy() {
@@ -3174,7 +3186,7 @@ impl Painter {
             Some((of, cant)) if *of == ((ox, oy, pxb), phase, self.edits) => (cant.again.is_none_or(|at| Instant::now() < at), cant.again),
             _ => (false, None),
         };
-        let chunk = self.vello_ready() && self.tree.is_some() && settle.is_zero() && (sharp || zoomed) && between && !whole_at && !unchecked_at && !cant && std::env::var_os("LIGMA_NATIVE_VELLO_WHOLES").is_none();
+        let chunk = self.vello_ready() && self.tree.is_some() && settle.is_zero() && (sharp || zoomed) && between && !whole_at && !unchecked_at && !cant && !vello_wholes();
         if chunk && still {
             if let Some(next) = self.fill_chunked(px, (ox, oy, width, height), phase) {
                 return next;
@@ -3191,7 +3203,7 @@ impl Painter {
         // Vello draws tiles, of a level at or past the zoom while it changes,
         // which frames scale till the zoom leaves them, and exactly at the
         // zoom once it's settled
-        if self.vello_ready() && self.tree.is_some() && std::env::var_os("LIGMA_NATIVE_VELLO_WHOLES").is_none() {
+        if self.vello_ready() && self.tree.is_some() && !vello_wholes() {
             let furthest = levels.first().map(|(_, pk)| pk.to_bits());
             // A zoom changing once, as a jump to somewhere does, is drawn
             // at once at the zoom it's at, not first a level up, which took
@@ -4072,7 +4084,8 @@ impl Painter {
             }
         }
         let started = Instant::now();
-        let block = std::env::var("LIGMA_NATIVE_VELLO_BLOCK").ok().and_then(|n| n.parse().ok()).unwrap_or(VELLO_BLOCK).max(1);
+        static BLOCK: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+        let block = *BLOCK.get_or_init(|| std::env::var("LIGMA_NATIVE_VELLO_BLOCK").ok().and_then(|n| n.parse().ok()).unwrap_or(VELLO_BLOCK).max(1));
         let corner = |key: &TileKey| (key.x.div_euclid(block), key.y.div_euclid(block));
         let batch_span = super::span::span("batch");
         let mine: Vec<TileKey> = if block > 1 { keys.iter().copied().filter(|key| key.px == first.px && corner(key) == corner(&first)).collect() } else { self.batch(first, keys) };
@@ -4180,7 +4193,7 @@ impl Painter {
     /// Dev tools, with LIGMA_NATIVE_VERIFY set: a patched tile against all
     /// of it drawn again by Vello, traced and saved where they differ
     fn verify_patch(&mut self, key: TileKey) {
-        if std::env::var_os("LIGMA_NATIVE_VERIFY").is_none() {
+        if !super::switched!("LIGMA_NATIVE_VERIFY") {
             return;
         }
         self.settle_tiles();
@@ -4745,7 +4758,7 @@ impl Painter {
             Some(tree) => {
                 let now = Instant::now();
                 // Dev tools: every unit encoded for the view
-                let fresh = std::env::var_os("LIGMA_NATIVE_VELLO_FRESH").is_some();
+                let fresh = super::switched!("LIGMA_NATIVE_VELLO_FRESH");
                 let (images, units_all) = (&self.images, &self.units);
                 // The units in view, by index, with the fragment each draws,
                 // where there's one of use yet
@@ -4815,7 +4828,7 @@ impl Painter {
                 // Encoded by threads at once, each taking the next unit until
                 // there are none
                 let (paths, begun, next, slice) = (&self.vello_paths, Instant::now(), std::sync::atomic::AtomicUsize::new(0), self.slice);
-                let threads = std::env::var("LIGMA_NATIVE_VELLO_THREADS").ok().and_then(|n| n.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()).saturating_sub(1).clamp(1, super::pool::MOST)).min(jobs.len());
+                let threads = std::env::var("LIGMA_NATIVE_VELLO_THREADS").ok().and_then(|n| n.parse().ok()).unwrap_or_else(|| super::cores().saturating_sub(1).clamp(1, super::pool::MOST)).min(jobs.len());
                 let mut worked: Vec<(Done, i64, usize)> = {
                     let (jobs, shown, next) = (&jobs, &shown, &next);
                     let work = move || {
@@ -5051,7 +5064,7 @@ impl Painter {
         }
         lap(&mut steps);
         // Dev tools: Skia's GPU work for the view done first, to time apart
-        let skia_gpu = std::env::var_os("LIGMA_NATIVE_VELLO_SYNC").map(|_| {
+        let skia_gpu = super::switched!("LIGMA_NATIVE_VELLO_SYNC").then(|| {
             let at = Instant::now();
             let _ = self.gpu.context.flush_submit_and_sync_cpu();
             at.elapsed().as_secs_f64() * 1000.0
@@ -6197,7 +6210,7 @@ impl Painter {
     /// from one whose texture changed after
     fn verify_tile(&mut self, key: TileKey) {
         let _span = super::span::span("verify tile");
-        if std::env::var_os("LIGMA_NATIVE_VERIFY").is_none() || self.verifying {
+        if !super::switched!("LIGMA_NATIVE_VERIFY") || self.verifying {
             return;
         }
         let Some(tile) = self.tiles.get(&key).filter(|tile| tile.exact && !tile.stale) else { return };

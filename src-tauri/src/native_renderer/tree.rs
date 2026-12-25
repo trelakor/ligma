@@ -1101,7 +1101,7 @@ impl Tree {
             Some((old, own)) if Arc::ptr_eq(old, node) || ***old == ***node => *own,
             _ => own_hash(node),
         };
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+        let threads = super::cores().min(8);
         let owns: Vec<(u64, u64)> = if todo.len() < 2048 || threads < 2 {
             todo.iter().map(own).collect()
         } else {

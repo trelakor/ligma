@@ -172,6 +172,25 @@ pub fn dev() -> bool {
     std::env::var("LIGMA_NATIVE_DEV").is_ok_and(|value| value == "1") || autorun()
 }
 
+/// Whether dev switch `$name` is set, looked up once, as some ask each frame
+#[cfg(windows)]
+macro_rules! switched {
+    ($name:literal) => {{
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os($name).is_some())
+    }};
+}
+#[cfg(windows)]
+use switched;
+
+/// How many threads run at once, asked once, as Windows clears and fills in
+/// tens of KB about each core
+#[cfg(windows)]
+fn cores() -> usize {
+    static CORES: OnceLock<usize> = OnceLock::new();
+    *CORES.get_or_init(|| std::thread::available_parallelism().map_or(4, |cores| cores.get()))
+}
+
 /// In a dev build, logs `what` with the milliseconds since the renderer
 /// started, a timeline of loading
 pub fn mark(what: impl FnOnce() -> String) {

@@ -625,9 +625,9 @@ impl Vello {
             base_color: plan.under.map_or(AlphaColor::TRANSPARENT, color),
             width: width as u32,
             height: height as u32,
-            antialiasing_method: if std::env::var_os("LIGMA_NATIVE_VELLO_AREA").is_some() {
+            antialiasing_method: if super::switched!("LIGMA_NATIVE_VELLO_AREA") {
                 vello::AaConfig::Area
-            } else if std::env::var_os("LIGMA_NATIVE_VELLO_MSAA4").is_some() {
+            } else if super::switched!("LIGMA_NATIVE_VELLO_MSAA4") {
                 vello::AaConfig::Msaa4
             } else {
                 // 16 samples a pixel, as Figma draws
@@ -810,7 +810,7 @@ impl Vello {
             RENDER_TIMES.lock().unwrap().push(self.stages.clone());
         }
         // Dev tools: what Vello's memory holds
-        if let Some(report) = std::env::var_os("LIGMA_NATIVE_VELLO_MEMORY").and_then(|_| self.device.generate_allocator_report()) {
+        if let Some(report) = super::switched!("LIGMA_NATIVE_VELLO_MEMORY").then(|| self.device.generate_allocator_report()).flatten() {
             let mut named: HashMap<String, (u64, u32)> = HashMap::new();
             for allocation in &report.allocations {
                 let entry = named.entry(allocation.name.clone()).or_default();
@@ -829,7 +829,7 @@ impl Vello {
 
     /// Dev tools: waits for the GPU, noting how long it took
     fn sync(&mut self, stage: &str) {
-        if std::env::var_os("LIGMA_NATIVE_VELLO_SYNC").is_none() {
+        if !super::switched!("LIGMA_NATIVE_VELLO_SYNC") {
             return;
         }
         let at = std::time::Instant::now();
@@ -931,8 +931,7 @@ impl Vello {
     /// such level
     pub fn picture(&mut self, key: &str, img: &Img, level: u32) -> Option<ImageData> {
         let _span = super::span::span("vello picture");
-        // Dev tools: images as Skia draws them
-        if std::env::var_os("LIGMA_NATIVE_VELLO_SKIA_IMAGES").is_some() {
+        if skia_images() {
             return None;
         }
         let id = img.image.unique_id();
@@ -1065,7 +1064,7 @@ impl Vello {
         let _waiting = super::span::span("vello trim wait");
         let _ = self.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
         // Dev tools: what's left
-        if let Some(report) = std::env::var_os("LIGMA_NATIVE_VELLO_MEMORY").and_then(|_| self.device.generate_allocator_report()) {
+        if let Some(report) = super::switched!("LIGMA_NATIVE_VELLO_MEMORY").then(|| self.device.generate_allocator_report()).flatten() {
             let names: Vec<String> = report.allocations.iter().map(|allocation| format!("{} {}MB", allocation.name, allocation.size >> 20)).collect();
             super::render::trace(|| format!("vello trimmed to {}/{}MB in {} blocks: {names:?}", report.total_allocated_bytes >> 20, report.total_reserved_bytes >> 20, report.blocks.len()));
         }
@@ -1234,8 +1233,7 @@ impl Vello {
     /// What Vello takes of `img`'s texture, where it can draw it: its
     /// mipmap levels and size
     pub fn drawable(img: &Img) -> Option<Drawable> {
-        static SKIA_IMAGES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *SKIA_IMAGES.get_or_init(|| std::env::var_os("LIGMA_NATIVE_VELLO_SKIA_IMAGES").is_some()) {
+        if skia_images() {
             return None;
         }
         let (backend, origin) = skia_safe::gpu::images::get_backend_texture_from_image(&img.image, false)?;
@@ -2318,6 +2316,11 @@ impl Kept {
     pub fn at(id: u64, again: bool, x: f32, y: f32) -> Kept {
         Kept { id, again, view: [1.0, 0.0, 0.0, 1.0, x, y], one_off: false }
     }
+}
+
+/// Dev tools: images as Skia draws them
+fn skia_images() -> bool {
+    super::switched!("LIGMA_NATIVE_VELLO_SKIA_IMAGES")
 }
 
 /// Dev switches read while encoding, read once as there are many encoded

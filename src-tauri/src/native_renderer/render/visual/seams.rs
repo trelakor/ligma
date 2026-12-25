@@ -1,7 +1,9 @@
 //! Lines where there should be none: where tiles meet, and where things of
 //! one color that touch do
 
-use super::super::{tiles_from, TILE};
+use std::sync::atomic::Ordering;
+
+use super::super::{tiles_from, TILE, WHOLES_IN_TEST};
 use super::picture::Picture;
 use super::{check, fail, near, open, Look};
 
@@ -10,14 +12,14 @@ struct Whole;
 
 impl Whole {
     fn new() -> Whole {
-        std::env::set_var("LIGMA_NATIVE_VELLO_WHOLES", "1");
+        WHOLES_IN_TEST.store(true, Ordering::Relaxed);
         Whole
     }
 }
 
 impl Drop for Whole {
     fn drop(&mut self) {
-        std::env::remove_var("LIGMA_NATIVE_VELLO_WHOLES");
+        WHOLES_IN_TEST.store(false, Ordering::Relaxed);
     }
 }
 
