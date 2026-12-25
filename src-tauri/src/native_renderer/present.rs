@@ -1165,6 +1165,7 @@ pub struct Screen {
     /// The GPU was removed or reset, see `Hub::lost`
     lost: bool,
     _adapters: super::vello::Adapters,
+    clocks: super::clocks::Clocks,
     /// When a frame was last drawn, and what Skia keeps last let go of
     drew: Instant,
     cleaned: Instant,
@@ -2061,6 +2062,7 @@ impl Screen {
             ahead_px: (0.0, 0.0),
             on_screen: std::collections::VecDeque::new(),
             _adapters: device.adapters.clone(),
+            clocks: super::clocks::Clocks::new(&device.device, unsafe { device.adapter.GetDesc1() }.map_or(0, |desc| desc.VendorId)),
             drew: Instant::now(),
             cleaned: Instant::now(),
             #[cfg(test)]
@@ -2234,6 +2236,7 @@ impl Screen {
                 break;
             }
             self.clean();
+            self.clocks.rest();
             #[cfg(test)]
             super::render::allocated(1);
             if !room {
@@ -2281,6 +2284,7 @@ impl Screen {
                 self.owed = Some(oldest);
             }
             self.timed = nth;
+            self.clocks.view(view.x, view.y, view.w, view.h);
             let size = match &self.layer {
                 Some(_) => view.canvas(),
                 None => *hub.size.lock().unwrap(),

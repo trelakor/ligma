@@ -1,14 +1,17 @@
 //! The GPU removed or reset while the renderer draws, as by a driver update or
 //! crash, or Vello stopping after an error
 
+use std::ffi::c_void;
 use std::sync::atomic::Ordering;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use windows::core::Interface;
+use windows::core::{w, Interface};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory4};
 
+use super::super::super::clocks::{driver, Clocks, SleepMode};
 use super::super::super::committed::LOSE;
 use super::super::super::present::Device;
 use super::super::super::validation::EXPECTED;
@@ -252,4 +255,70 @@ fn vello_didnt_start() {
     FAIL_START.store(1, Ordering::SeqCst);
     troubled("lost::vello_didnt_start", "interface", 0, || {});
     assert_eq!(FAIL_START.load(Ordering::SeqCst), 0, "lost::vello_didnt_start: it started");
+}
+
+/// The GPU's clocks are asked for anew of one opened after it was lost, and
+/// nothing more of the one that's gone. A driver that says no isn't asked
+/// again, and none is with battery saver on
+#[test]
+fn clocks() {
+    let moves = |clocks: &mut Clocks| (0..5).for_each(|x| clocks.view(x as f64, 0.0, 9.0, 9.0));
+    static CALLS: Mutex<Vec<(usize, u8)>> = Mutex::new(Vec::new());
+    unsafe extern "C" fn yes(device: *mut c_void, mode: *const SleepMode) -> i32 {
+        CALLS.lock().unwrap().push((device as usize, (*mode).boost));
+        0
+    }
+    unsafe extern "C" fn no(device: *mut c_void, mode: *const SleepMode) -> i32 {
+        yes(device, mode);
+        -1
+    }
+    // One there isn't, and one without the call
+    assert!([w!("ligma-none.dll"), w!("version.dll")].iter().all(|library| unsafe { driver(*library) }.is_none()));
+    let calls = || std::mem::take(&mut *CALLS.lock().unwrap());
+    super::close();
+    let device = Device::open().unwrap();
+    let at = device.device.as_raw() as usize;
+    let mut clocks = Clocks::with(&device.device, no, || false);
+    moves(&mut clocks);
+    std::thread::sleep(Duration::from_millis(1100));
+    clocks.rest();
+    moves(&mut clocks);
+    drop(clocks);
+    assert_eq!(calls(), [(at, 1)], "asked again of a driver that said no");
+    let mut clocks = Clocks::with(&device.device, yes, || true);
+    moves(&mut clocks);
+    drop(clocks);
+    assert_eq!(calls(), [], "asked with battery saver on");
+    let mut clocks = Clocks::with(&device.device, yes, || false);
+    moves(&mut clocks);
+    while CALLS.lock().unwrap().is_empty() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(calls(), [(at, 1)]);
+    // Looked at on and on where it stopped, as while nothing's shown of it
+    let stopped = Instant::now();
+    while CALLS.lock().unwrap().is_empty() {
+        assert!(stopped.elapsed() < Duration::from_secs(3), "still asked for with the view still");
+        clocks.view(4.0, 0.0, 9.0, 9.0);
+        clocks.rest();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(calls(), [(at, 0)]);
+    moves(&mut clocks);
+    while CALLS.lock().unwrap().is_empty() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(calls(), [(at, 1)]);
+    *EXPECTED.lock().unwrap() = Some(Vec::new());
+    unsafe { device.device.cast::<ID3D12Device5>().unwrap().RemoveDevice() }
+    drop(clocks);
+    assert_eq!(calls(), [], "asked of a GPU that's gone");
+    drop(device);
+    let device = Device::open().unwrap();
+    let at = device.device.as_raw() as usize;
+    let mut clocks = Clocks::with(&device.device, yes, || false);
+    moves(&mut clocks);
+    drop(clocks);
+    assert_eq!(calls(), [(at, 1), (at, 0)], "not asked of the one opened after");
+    EXPECTED.lock().unwrap().take();
 }

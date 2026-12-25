@@ -1,12 +1,13 @@
 //! What's shown while the view moves
 
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::super::{PRESSED_IN_TEST, TILES_DRAWN};
+use super::super::super::clocks::{ASKED, MOVING};
 use super::super::super::vello::{SHARED_MADE, SKIA_DREW};
 use super::picture::Picture;
-use super::stage::Stage;
+use super::stage::{Stage, Till};
 use super::{check, fail, near, open, Allow, Look, Open};
 
 fn start(scene: &str) -> Look {
@@ -384,3 +385,61 @@ macro_rules! moving {
 }
 
 moving! { fills gradients images strokes corners vectors text shadows blurs textures seeded glass glass_settings glass_groups glass_dark glass_checker fading photos masks blends clips transforms patterns seams wide interface dense faraway sections dark clear turned3d shaders }
+
+/// The driver's asked to bring the GPU's clocks up from the first frame of a
+/// move, and to let them down again once the view's been still a while: not
+/// while it's at rest or edited, which would take power all day
+#[test]
+fn clocks_up_only_while_moving() {
+    let look = start("faraway");
+    let moving = || MOVING.load(Ordering::SeqCst);
+    let rested = |stage: &Stage| {
+        let since = Instant::now();
+        while moving() {
+            assert!(since.elapsed() < Duration::from_secs(4), "still held up {:?} after the view stopped", since.elapsed());
+            stage.rest(Till::Drawn);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ASKED.lock().unwrap().last().is_none_or(|last| *last != (true, 0)), "the driver's still asked for them at rest");
+    };
+    open("scenes/faraway", true, |open| {
+        let edited = open.fixture.frames[0].clone();
+        let stage = open.start(look);
+        stage.still();
+        rested(stage);
+        ASKED.lock().unwrap().clear();
+        for _ in 0..3 {
+            stage.send(&edited, |header| look.put(header));
+            stage.now();
+            assert!(!moving(), "an edit asked for them");
+        }
+        for (step, look) in [look.moved(40.0, 10.0), look.zoomed(look.scale * 1.5), look].into_iter().enumerate() {
+            stage.look(look);
+            stage.now();
+            assert!(moving(), "move {step} began without asking for them");
+            // A moment's stop within a drag
+            std::thread::sleep(Duration::from_millis(400));
+            assert!(moving(), "let down within move {step}");
+            rested(stage);
+        }
+        // Dragged slowly for longer than they're held up after
+        for step in 1..=25 {
+            stage.look(look.moved(step as f64, 0.0));
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(moving(), "let down within a slow drag, at step {step}");
+        }
+        rested(stage);
+        // Hidden or another tab picked as the view moves, with nothing drawn
+        stage.look(look.moved(60.0, 0.0));
+        stage.nudge(|header| header["visible"] = false.into());
+        rested(stage);
+        stage.look(look);
+        stage.now();
+        stage.tab("another");
+        rested(stage);
+        // Nothing where there's no such driver, or with battery saver on
+        let asked = ASKED.lock().unwrap().clone();
+        assert!(asked.is_empty() || asked == [(true, 0), (false, 0)].repeat(6) || asked.len() == 1 && asked[0].1 != 0, "asked {asked:?}");
+        println!("moving::clocks_up_only_while_moving: asked {asked:?}");
+    });
+}

@@ -41,6 +41,8 @@ use crate::settings::Settings;
 #[cfg(windows)]
 mod adjust;
 #[cfg(windows)]
+mod clocks;
+#[cfg(windows)]
 mod committed;
 #[cfg(windows)]
 mod draw;
