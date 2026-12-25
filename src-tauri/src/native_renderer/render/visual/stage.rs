@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::super::super::adjust::Adjust;
+use super::super::super::draw::Img;
 use super::super::super::effects;
 use super::super::super::overlay::Overlay;
 use super::super::super::present::{cover, Device, Hub, Output, Presented, Screen};
@@ -270,7 +271,9 @@ impl Painter {
         if self.rests.is_empty() {
             return;
         }
-        let there = |key: &str, width: f64| self.images.get(key).is_some_and(|img| !img.stale) && !self.is_lessened(key, width);
+        // As big as was asked for, not what stands in for it meanwhile
+        let big = |img: &Img, width: f64| img.image.width().max(img.image.height()) as u32 >= img.original.0.max(img.original.1) >> effects::halvings(img.original, width);
+        let there = |key: &str, width: f64| self.images.get(key).is_some_and(|img| !img.stale && big(img, width)) && !self.is_lessened(key, width);
         let owed = self.asked.iter().find(|(key, &width)| key.starts_with(EFFECT) && !there(key, width) && !self.failed.contains_key(*key)).map(|(key, _)| key.clone());
         let runs = {
             let kept = self.kept.lock().unwrap();
@@ -603,7 +606,7 @@ impl Stage {
         *fixture = Arc::new(Fixture { meta: Value::Null, frames: Vec::new(), images, code });
     }
 
-    fn ask(&self, till: Till) -> Receiver<()> {
+    pub fn ask(&self, till: Till) -> Receiver<()> {
         let (reply, done) = channel();
         self.tell(Msg::Rest(Rest { images: self.images.clone(), till, seen: false, reply }));
         done

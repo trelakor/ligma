@@ -563,6 +563,32 @@ fn shaders_zoomed_in_on() {
     });
 }
 
+/// Nor is the view said to be still while what shaders drew, made small as
+/// it was zoomed out of, is on its way back
+#[test]
+fn still_once_shaders_are_sharp() {
+    if super::software() {
+        return;
+    }
+    let test = "memory::still_once_shaders_are_sharp";
+    let (out, close) = (Look::new(-10.0, -10.0, 0.05, (1100, 900)), Look::new(-10.0, -10.0, 2.0, (1100, 900)));
+    let _budget = Budget::of(256 << 10);
+    open("scenes/shaders", true, |open| {
+        open.stage.forget();
+        let stage = open.start(close);
+        let shown = stage.still();
+        stage.look(out);
+        held_soon(stage);
+        effects::HELD.store(true, Ordering::SeqCst);
+        stage.look(close);
+        let early = stage.ask(Till::Still).recv_timeout(Duration::from_millis(1500));
+        effects::HELD.store(false, Ordering::SeqCst);
+        assert!(early.is_err(), "{test}: still, with what shaders drew yet to come back");
+        // As `edits::REDRAWN`
+        check(test, &stage.still(), "close up before", &shown, &Allow { most: 16, some: 1000, line: 2 });
+    });
+}
+
 /// Zooming in elsewhere, images seen lately are made small once they're far
 /// past what images may take, not kept till the zoom's over, and are sharp
 /// again back where they are
