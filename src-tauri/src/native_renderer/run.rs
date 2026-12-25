@@ -146,6 +146,7 @@ struct Bodies {
 
 impl Pushed {
     fn put(&self, key: &str, body: Vec<u8>) {
+        self.tidy(Instant::now());
         let mut bodies = self.bodies.lock().unwrap();
         if key == "encoding" {
             bodies.encoding = (bodies.encoding.0 + 1, Some(Instant::now()));
@@ -154,15 +155,19 @@ impl Pushed {
         if bodies.taken.iter().any(|taken| taken == key) {
             return;
         }
-        // What no one came for: a page that went away, or images in view
-        // handed over before they were asked for that weren't after all
-        bodies.waiting.retain(|key, (at, _)| at.elapsed() < Duration::from_secs(if key.starts_with('i') { 20 } else { 120 }));
         if let Some(hash) = key.strip_prefix('i') {
             super::mark(|| format!("image {} handed over, {} KB", hash.get(..8).unwrap_or(hash), body.len() / 1000));
             bodies.encoding.0 = bodies.encoding.0.saturating_sub(1);
         }
         bodies.waiting.insert(key.to_string(), (Instant::now(), body));
         self.arrived.notify_all();
+    }
+
+    /// Lets go of what no one came for as of `now`: a page that went away, or
+    /// images in view handed over before they were asked for that weren't
+    /// after all, the last of which stayed for good while nothing followed
+    fn tidy(&self, now: Instant) {
+        self.bodies.lock().unwrap().waiting.retain(|key, (at, _)| now.saturating_duration_since(*at) < Duration::from_secs(if key.starts_with('i') { 20 } else { 120 }));
     }
 
     /// Whether Figma's encoding an image brought into the page, so one new
@@ -1261,6 +1266,7 @@ fn sync(ctx: Arc<Ctx>) {
             release_tab(&ctx, &tab, false);
         }
         let_go_of_closed(&crate::tabs::open_files(&ctx.app), Instant::now(), CLOSED_MOST);
+        pushed().tidy(Instant::now());
         let Some(file) = crate::tabs::active_file_in(&ctx.app, crate::tabs::MAIN).filter(|file| file.editor == "design") else {
             set_status("Open a Figma Design file");
             *ctx.webview.lock().unwrap() = None;
@@ -3506,6 +3512,25 @@ mod ring {
             assert!(matches!(&came[..], [Part::Frame(body), Part::Drew(seq, at, true)] if *body == frame && body.capacity() < frame.len() + 16 && (*seq, *at) == (i as u64, 2.5)));
             assert!(!take_parts(base, capacity, &mut partial, |_| panic!("nothing was sent")));
         }
+    }
+}
+
+#[cfg(test)]
+mod handed_over {
+    use super::*;
+
+    /// What the page handed over that no one asks for goes with nothing more
+    /// coming, and not before
+    #[test]
+    fn unasked_for() {
+        let pushed = Pushed { secret: String::new(), bodies: Mutex::default(), arrived: Condvar::new(), tabs: Mutex::default() };
+        pushed.put("iimage", vec![0; 1000]);
+        pushed.put("job", vec![0; 1000]);
+        let held = |after: u64| {
+            pushed.tidy(Instant::now() + Duration::from_secs(after));
+            pushed.bodies.lock().unwrap().waiting.values().map(|(_, body)| body.len()).sum::<usize>()
+        };
+        assert_eq!([held(15), held(25), held(125)], [2000, 1000, 0]);
     }
 }
 
