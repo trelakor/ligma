@@ -822,18 +822,42 @@ fn dirt_at(layer: &Layer, dest: &Rect) -> Option<skia_safe::Region> {
         return None;
     }
     let (sx, sy) = (dest.width() / layer.tex.width as f32, dest.height() / layer.tex.height as f32);
-    let mut dirt = skia_safe::Region::new();
-    for rect in &layer.dirt {
-        let at = skia_safe::IRect::from_ltrb(
+    let at = |rect: &skia_safe::IRect| {
+        skia_safe::IRect::from_ltrb(
             (dest.left + rect.left as f32 * sx).floor() as i32,
             (dest.top + rect.top as f32 * sy).floor() as i32,
             (dest.left + rect.right as f32 * sx).ceil() as i32,
             (dest.top + rect.bottom as f32 * sy).ceil() as i32,
-        );
-        dirt.op_rect(at, skia_safe::region::RegionOp::Union);
-    }
-    Some(dirt)
+        )
+    };
+    Some(union_of(layer.dirt.iter().map(at).collect()))
 }
+
+/// All of `rects`, put together two by two, as each added to all before it
+/// took tens of milliseconds for the thousands an edit of as many leaves
+fn union_of(mut rects: Vec<skia_safe::IRect>) -> skia_safe::Region {
+    rects.sort_unstable_by_key(|rect| (rect.top, rect.left, rect.bottom, rect.right));
+    rects.dedup();
+    let mut parts: Vec<skia_safe::Region> = rects.into_iter().map(skia_safe::Region::from_rect).collect();
+    while parts.len() > 1 {
+        #[cfg(test)]
+        PUT_TOGETHER.fetch_add(parts.iter().map(|part| part.compute_region_complexity()).sum(), std::sync::atomic::Ordering::Relaxed);
+        let mut next = Vec::with_capacity(parts.len().div_ceil(2));
+        let mut left = parts.into_iter();
+        while let Some(mut part) = left.next() {
+            if let Some(other) = left.next() {
+                part.op_region(&other, skia_safe::region::RegionOp::Union);
+            }
+            next.push(part);
+        }
+        parts = next;
+    }
+    parts.pop().unwrap_or_else(skia_safe::Region::new)
+}
+
+/// Rects gone through as `union_of` puts them together
+#[cfg(test)]
+static PUT_TOGETHER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// `before`'s layers, out of date where they are as of `snapshot`: as in
 /// `snapshot` where it has them, as they were if nothing's changed since,
@@ -2878,6 +2902,21 @@ half4 main(half4 src, half4 dst) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Added to all before it one at a time, thousands changed at once took
+    /// tens of milliseconds a frame
+    #[test]
+    fn puts_together_thousands_of_rects() {
+        let rects: Vec<skia_safe::IRect> = (0..2500).map(|index| skia_safe::IRect::from_xywh(index % 60 * 25 + index % 7, index / 60 * 20 + index % 3, 24 + index % 9, 16)).collect();
+        let mut one_by_one = skia_safe::Region::new();
+        for rect in &rects {
+            one_by_one.op_rect(rect, skia_safe::region::RegionOp::Union);
+        }
+        PUT_TOGETHER.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert!(union_of(rects) == one_by_one);
+        let gone_through = PUT_TOGETHER.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(gone_through < 2500 * 40, "{gone_through} rects gone through for 2500");
+    }
 
     fn view(x: f64, zoom: f64) -> View {
         let (cw, ch) = (400.0, 300.0);

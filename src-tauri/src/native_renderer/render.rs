@@ -1109,6 +1109,10 @@ const CHANGED_LATELY: Duration = Duration::from_millis(250);
 
 /// Changed areas past which the whole view is drawn again, rather than each
 const PATCHES: usize = 24;
+
+/// Changed areas past which those mostly over each other aren't looked for
+/// one by one
+const MERGED_MOST: usize = 128;
 /// Most units drawn again exactly in a patch of the whole view
 const PATCH_UNITS: usize = 160;
 /// Vello patches of the whole view are on a grid of this many pixels from
@@ -5477,7 +5481,14 @@ impl Painter {
     /// (see `reach_of`), snapped to `PATCH_GRID` and those mostly over each
     /// other made one
     fn patch_rects(areas: &[Rect], at: (i32, i32, (f32, f32), f32), width: i32, height: i32) -> Vec<skia_safe::IRect> {
-        let mut rects = Self::patch_snapped(areas, at, width, height);
+        // Many, by the tiles' squares they're in first, as looking at each
+        // two of thousands took a tenth of a second a frame
+        let mut rects = match areas.len() > MERGED_MOST {
+            true => Self::patch_cells(areas, at, width, height),
+            false => Self::patch_snapped(areas, at, width, height),
+        };
+        #[cfg(test)]
+        WORK[5].fetch_add(rects.len(), std::sync::atomic::Ordering::Relaxed);
         let size = |rect: &skia_safe::IRect| rect.width() as i64 * rect.height() as i64;
         'merge: loop {
             for i in 0..rects.len() {
