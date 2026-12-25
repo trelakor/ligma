@@ -458,12 +458,12 @@ struct Slab {
 impl Pool {
     /// `count` slots in a row, in a heap made if none has room
     fn take(&mut self, device: &ID3D12Device, count: usize) -> Option<(usize, usize, ID3D12Heap)> {
-        let slots = self.slots();
         // The fullest first, so those with little in them empty and go
         let mut order: Vec<usize> = (0..self.slabs.len()).filter(|index| self.slabs[*index].is_some()).collect();
         order.sort_by_key(|index| std::cmp::Reverse(self.slabs[*index].as_ref().map_or(0, |slab| slab.in_use)));
         for index in order {
             let Some(slab) = &mut self.slabs[index] else { continue };
+            let slots = slab.used.len();
             if slots - slab.in_use < count {
                 continue;
             }
@@ -478,9 +478,12 @@ impl Pool {
                 }
             }
         }
+        // Skia keeps a little to upload through for good, placed first, so its
+        // first heap is only big enough for the largest there is
+        let size = if self.kind.heap == D3D12_HEAP_TYPE_UPLOAD && self.slabs.iter().all(Option::is_none) { self.kind.largest } else { self.kind.slab };
         let not_zeroed = if self.not_zeroed && self.kind.heap == D3D12_HEAP_TYPE_DEFAULT { NOT_ZEROED.0 } else { 0 };
         let desc = D3D12_HEAP_DESC {
-            SizeInBytes: self.kind.slab,
+            SizeInBytes: size,
             Properties: D3D12_HEAP_PROPERTIES { Type: self.kind.heap, ..Default::default() },
             Alignment: 0,
             Flags: D3D12_HEAP_FLAGS(self.kind.flags.0 | not_zeroed),
@@ -489,7 +492,7 @@ impl Pool {
         let mut heap: Option<ID3D12Heap> = None;
         unsafe { device.CreateHeap(&desc, &mut heap) }.map_err(|error| log::warn!("native renderer: GPU memory: {error}")).ok()?;
         let heap = heap?;
-        let mut used = vec![false; slots];
+        let mut used = vec![false; (size / self.kind.slot) as usize];
         used[..count].fill(true);
         let slab = Slab { heap: heap.clone(), used, in_use: count, emptied: std::time::Instant::now() };
         let index = match self.slabs.iter().position(Option::is_none) {
@@ -509,8 +512,7 @@ impl Pool {
     /// with room
     fn give(&mut self, index: usize, first: usize, count: usize) {
         if self.free(index, first, count) {
-            let slots = self.slots();
-            let others_have_room = self.slabs.iter().enumerate().any(|(other, slab)| other != index && slab.as_ref().is_some_and(|slab| slab.in_use < slots));
+            let others_have_room = self.slabs.iter().enumerate().any(|(other, slab)| other != index && slab.as_ref().is_some_and(|slab| slab.in_use < slab.used.len()));
             if others_have_room {
                 self.slabs[index] = None;
             }
@@ -531,10 +533,6 @@ impl Pool {
             slab.emptied = std::time::Instant::now();
         }
         slab.in_use == 0
-    }
-
-    fn slots(&self) -> usize {
-        (self.kind.slab / self.kind.slot) as usize
     }
 
     /// Frees the heaps left empty, or left empty for `kept`
@@ -580,7 +578,8 @@ pub fn holds() -> (Vec<(u64, u64)>, Vec<(String, u64, usize)>) {
         .map(|pool| {
             let pool = pool.lock().unwrap();
             let used: usize = pool.slabs.iter().flatten().map(|slab| slab.in_use).sum();
-            ((pool.slabs.iter().flatten().count() as u64 * pool.kind.slab) >> 20, (used as u64 * pool.kind.slot) >> 20)
+            let slots: usize = pool.slabs.iter().flatten().map(|slab| slab.used.len()).sum();
+            ((slots as u64 * pool.kind.slot) >> 20, (used as u64 * pool.kind.slot) >> 20)
         })
         .collect();
     let mut by: std::collections::HashMap<String, (u64, usize)> = std::collections::HashMap::new();
@@ -595,6 +594,18 @@ pub fn holds() -> (Vec<(u64, u64)>, Vec<(String, u64, usize)>) {
     (heaps, by)
 }
 
+/// Dev tools: MB of heaps Skia uploads through
+#[cfg(test)]
+pub fn uploads() -> u64 {
+    let pools: Vec<_> = POOLS.lock().unwrap().iter().filter_map(std::sync::Weak::upgrade).collect();
+    let bytes = pools.iter().map(|pool| {
+        let pool = pool.lock().unwrap();
+        let slots: usize = pool.slabs.iter().flatten().map(|slab| slab.used.len()).sum();
+        if pool.kind.heap == D3D12_HEAP_TYPE_UPLOAD { slots as u64 * pool.kind.slot } else { 0 }
+    });
+    bytes.sum::<u64>() >> 20
+}
+
 /// Frees heaps nothing is placed in, kept meanwhile for what's made next
 pub fn trim() {
     tidy_clears();
@@ -605,8 +616,7 @@ pub fn trim() {
         let mut pool = pool.lock().unwrap();
         pool.trim(std::time::Duration::ZERO);
         // Dev tools: each kind's heaps, and how full each is
-        let slots = pool.slots();
-        let full: Vec<String> = pool.slabs.iter().flatten().map(|slab| format!("{}/{slots}", slab.in_use)).collect();
+        let full: Vec<String> = pool.slabs.iter().flatten().map(|slab| format!("{}/{}", slab.in_use, slab.used.len())).collect();
         if !full.is_empty() {
             kept.push(format!("{}MB slabs {full:?}", pool.kind.slab >> 20));
         }

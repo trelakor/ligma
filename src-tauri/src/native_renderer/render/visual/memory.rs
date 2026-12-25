@@ -705,6 +705,29 @@ fn tiles_moved_off() {
     });
 }
 
+/// What Skia uploads through is little once it's asleep, 8 MB before for the
+/// 128 KB it keeps there
+#[test]
+fn uploads_small_asleep() {
+    let test = "memory::uploads_small_asleep";
+    let look = Look { size: (1600, 1000), ..super::scenes::first("dense") };
+    open("scenes/dense", true, |open| {
+        let stage = open.start(look);
+        for step in 0..30 {
+            stage.look(look.zoomed(look.scale * (1.0 + step as f64 / 10.0)).on_pixels());
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        stage.look(look);
+        stage.still();
+        // Past `IDLE`
+        std::thread::sleep(Duration::from_millis(3600));
+        stage.sleep();
+        let held = committed::uploads();
+        println!("{test}: {held} MB to upload through asleep");
+        assert!((1..=3).contains(&held), "{test}: {held} MB to upload through asleep");
+    });
+}
+
 /// Textures kept to use again go once it's asleep, and what's drawn next is
 /// as it was
 #[test]
