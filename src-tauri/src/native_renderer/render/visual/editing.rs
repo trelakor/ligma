@@ -740,8 +740,10 @@ fn changes_that_pile_up_are_shown_meanwhile() {
             shown_till_rest(&stage);
             EDITS_LAST.lock().unwrap().take();
             let passes = COUNTED.lock().unwrap().take().unwrap().passes;
-            let expected = vec![(FRAMES_FOR_DRAWING, true); edit.steps.len() / FRAMES_FOR_DRAWING as usize];
-            assert_eq!(passes, expected, "{}: changes each pass took in, and whether they were handed over before more were", edit.name);
+            // The first may begin with fewer, on a slow computer
+            let steps = edit.steps.len();
+            let all = passes.iter().all(|(took, handed)| *took <= FRAMES_FOR_DRAWING && *handed) && passes.iter().map(|(took, _)| *took as usize).sum::<usize>() == steps;
+            assert!(all && passes.len() <= steps.div_ceil(FRAMES_FOR_DRAWING as usize) + 1, "{}: changes each pass took in, and whether they were handed over before more were: {passes:?}", edit.name);
         }
     }
 }

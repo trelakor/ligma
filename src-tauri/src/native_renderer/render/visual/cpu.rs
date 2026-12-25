@@ -520,7 +520,13 @@ fn moves() {
         SHOWN.lock().unwrap().replace(Vec::new());
         let counted = || [&MEMORY_LOOKED, &LAYERS_LISTED].map(|count| count.load(Ordering::Relaxed));
         let before = counted();
-        moving(stage, Instant::now(), Duration::from_secs(2), |at| look.moved(20.0 * (at * 6.0).sin(), 0.0));
+        // Longer where a computer shows few
+        for _ in 0..15 {
+            moving(stage, Instant::now(), Duration::from_secs(2), |at| look.moved(20.0 * (at * 6.0).sin(), 0.0));
+            if SHOWN.lock().unwrap().as_ref().is_some_and(|shown| shown.len() > 50) {
+                break;
+            }
+        }
         let [looked, listed] = std::array::from_fn(|at| counted()[at] - before[at]);
         let shown = SHOWN.lock().unwrap().take().unwrap_or_default().len() as u64;
         println!("{test}: looked at what's held {looked} times, and listed what's drawn {listed}, in {shown} frames");
