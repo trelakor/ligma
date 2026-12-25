@@ -6,6 +6,7 @@
 //! come out the same. `npm run test:renderer` runs them, see
 //! docs/DEVELOPMENT.md. What's off is left in target/visual
 
+mod editing;
 mod edits;
 mod checks;
 mod close;
@@ -17,6 +18,7 @@ mod memory;
 mod moving;
 mod opening;
 mod overlays;
+mod page;
 mod picture;
 mod pieces;
 mod rounds;
