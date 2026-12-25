@@ -21,7 +21,7 @@ use super::super::super::run;
 use super::super::super::stats;
 use super::super::super::tree::{Frame, Tree};
 use super::super::super::vello::{gpus, luid, queue_of, Encoder, Paths, HELD};
-use super::super::{Gpu, HOLDS, IMAGES_BUDGET, IMAGES_BUDGET_IN_TEST, INPUTS_HELD, LATER_HELD, PLACEHOLDERS, PLACEHOLDERS_IN_TEST, UNUSED_MOST, UPLOADED_HERE};
+use super::super::{Gpu, EFFECTS_RUN, HOLDS, IMAGES_BUDGET, IMAGES_BUDGET_IN_TEST, INPUTS_HELD, LATER_HELD, PLACEHOLDERS, PLACEHOLDERS_IN_TEST, UNUSED_MOST, UPLOADED_HERE};
 use super::stage::{Till, BUSY};
 use super::{check, data, fail, near, open, Allow, Fixture, Look};
 
@@ -696,6 +696,34 @@ fn images_made_smaller_under_tiles() {
         for place in [[2.0, 2.0, 16.0, 16.0], [60.0, 60.0, 80.0, 80.0]] {
             stage.soil(look, &[place]);
             check(test, &stage.still(), "before", &shown, &near("images"));
+        }
+    });
+}
+
+/// Shaders draw the same whichever copy of their images is here first: none,
+/// the smallest, or as big as they come, for something close up. Each runs
+/// once, not on a small copy and again on the one it takes
+#[test]
+fn shaders_on_any_copy_of_images() {
+    if super::software() {
+        return;
+    }
+    let test = "memory::shaders_on_any_copy_of_images";
+    let look = Look::new(-10.0, -10.0, 1.0, (1100, 900));
+    open("scenes/shaders", true, |open| {
+        open.stage.forget();
+        let runs = || EFFECTS_RUN.swap(0, Ordering::Relaxed);
+        runs();
+        let shown = open.start(look).still();
+        let once = runs();
+        for (copy, width) in [("the smallest", 10.0), ("the biggest", 1e6)] {
+            open.stage.forget();
+            open.stage.come(width);
+            // A JPEG's smaller copies are decoded at their size, close to what
+            // halving a bigger one makes but not the same
+            check(test, &open.start(look).still(), &format!("on {copy} copy"), &shown, &Allow { most: 8, some: 24, line: 0 });
+            let ran = runs();
+            assert_eq!(ran, once, "{test}: with {copy} copy here shaders ran {ran} times, and {once} with none");
         }
     });
 }

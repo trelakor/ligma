@@ -2169,7 +2169,21 @@ pub struct Drawer<'a> {
     /// In a plane drawn with a perspective, what takes the canvas's matrix
     /// to one without that's nearest it, see `ctm`
     lens: Option<Matrix>,
+    /// For what a custom effect runs on: images made smaller than they're
+    /// here, by how big they are, to draw each at `EFFECT_TEXELS` whichever
+    /// copy of it came first
+    pub fitted: Option<&'a Fitted>,
+    /// Those `fitted` is still to have, by how big it's to have them
+    pub bigger_images: Vec<(String, u32)>,
 }
+
+/// Images as big as something draws them, by key and their longer side
+pub type Fitted = HashMap<(String, u32), Img>;
+
+/// Texels a pixel the images a custom effect runs on have at least, and no
+/// more than twice as many. From Figma's own pictures, half as big they're
+/// further from how it draws them, and twice as big they're no closer
+const EFFECT_TEXELS: f32 = 2.0;
 
 impl<'a> Drawer<'a> {
     pub fn new(tree: &'a Tree, images: &'a HashMap<String, Img>, kit: &'a Kit, canvas: &'a Canvas, px: f32) -> Self {
@@ -2201,6 +2215,8 @@ impl<'a> Drawer<'a> {
             within: None,
             facing: spatial::IDENTITY,
             lens: None,
+            fitted: None,
+            bigger_images: Vec::new(),
         }
     }
 
@@ -3020,9 +3036,13 @@ impl<'a> Drawer<'a> {
         let key = image_key(paint)?;
         let ctm = self.ctm();
         let node_scale = ctm.scale_x().hypot(ctm.skew_y());
-        let Some(img) = self.images.get(&key) else {
+        // How big it's asked for: `run::fitted` has it 1.25 times that at
+        // least, and one asked for within 5% before isn't asked for again
+        let fitted = self.fitted.filter(|_| self.lens.is_none());
+        let asks = if fitted.is_some() { EFFECT_TEXELS / 1.25 * 1.06 } else { 1.42 };
+        let Some(mut img) = self.images.get(&key) else {
             if !self.missing_images.iter().any(|(missing, _)| *missing == key) {
-                self.missing_images.push((key, (w.max(h) * node_scale * self.px * 1.42) as f64));
+                self.missing_images.push((key, (w.max(h) * node_scale * self.px * asks) as f64));
             }
             return None;
         };
@@ -3030,8 +3050,21 @@ impl<'a> Drawer<'a> {
         let iw = img.original.0 as f32;
         let shown = to_node.scale_x().hypot(to_node.skew_y()) * node_scale * iw * self.px;
         let kept = img.image.width() as f32;
-        self.used_images.push((key.clone(), (shown * 1.42) as f64));
-        if kept < shown * 1.42 && iw > kept && kept < 4096.0 {
+        self.used_images.push((key.clone(), (shown * asks) as f64));
+        if let Some(fitted) = fitted {
+            let longest = img.image.width().max(img.image.height()) as u32;
+            // Over it, as what's just under twice that is as close
+            let fits = super::run::fitted(img.original, (shown * EFFECT_TEXELS / 1.25) as f64 * 1.0001);
+            if longest < fits {
+                self.sharper_images.push((key, (shown * asks) as f64));
+            } else if longest >= fits * 2 {
+                let size = (key, fits);
+                match fitted.get(&size) {
+                    Some(small) => img = small,
+                    None => self.bigger_images.push(size),
+                }
+            }
+        } else if kept < shown * 1.42 && iw > kept && kept < 4096.0 {
             self.sharper_images.push((key, (shown * 1.42) as f64));
         }
         // Under a perspective a pixel covers more texels the further off

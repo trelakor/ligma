@@ -44,7 +44,7 @@ use super::images::Images;
 use super::present::{checker_paint, cover, grid_paint, view_at, Device, Fence, Hub, Layer, LayerKind, Patterns, Snapshot, Tex, CHECKER, GRID_COLOR, GRID_LINES};
 use super::rt::{IdMap, IdSet};
 use super::scene::{Kind, Prepared, Scene};
-use super::tree::{Drawer, Frame, Place, Tree};
+use super::tree::{Drawer, Fitted, Frame, Place, Tree};
 use super::stats;
 
 mod matching;
@@ -686,6 +686,10 @@ struct Encoded {
 /// Pixels of Vello's image atlas, 8192 square at most, images and pages
 /// may take, leaving room for how they're packed
 const ATLAS_MOST: u64 = 8192 * 8192 * 3 / 4;
+
+/// Times custom effects have been run, in tests
+#[cfg(test)]
+static EFFECTS_RUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Tiles drawn in part whose other parts show an image that's since been
 /// replaced, in tests
@@ -10362,7 +10366,6 @@ impl Painter {
             return;
         }
         // A shader fill runs on nothing
-        let mut sharper = Vec::new();
         let surface = match effect.child {
             None => None,
             Some(child) => {
@@ -10372,18 +10375,38 @@ impl Painter {
                 };
                 drop(making);
                 let canvas = surface.canvas();
-                canvas.clear(Color4f::new(0.0, 0.0, 0.0, 0.0));
                 canvas.scale((scale, scale));
                 canvas.translate((-area.left, -area.top));
                 canvas.concat(&inverse);
                 // The surface's own pixels, which its matrix already maps to
                 let drawing = super::span::span("record effect input");
-                let mut drawer = Drawer::new(tree, &self.images, &self.kit, canvas, 1.0);
-                drawer.draw(child);
-                let images: Vec<(String, f64)> = drawer.missing_images.drain(..).filter(|(missing, _)| missing != key).collect();
-                sharper = drawer.sharper_images.drain(..).filter(|(sharper, _)| sharper != key).collect();
-                let mut used: Vec<(String, f64)> = drawer.used_images.drain(..).filter(|(used, _)| used != key).collect();
-                drop(drawer);
+                let input = |fitted: &Fitted| {
+                    canvas.clear(Color4f::new(0.0, 0.0, 0.0, 0.0));
+                    let mut drawer = Drawer::new(tree, &self.images, &self.kit, canvas, 1.0);
+                    drawer.fitted = Some(fitted);
+                    drawer.draw(child);
+                    (drawer.missing_images, drawer.sharper_images, drawer.used_images, drawer.bigger_images)
+                };
+                let mut fitted = Fitted::new();
+                let (mut missing, mut sharp, mut used, bigger) = input(&fitted);
+                // Drawn again with those bigger than it takes, as something
+                // close up had them, made as small as they'd have come for it
+                if missing.is_empty() && !bigger.is_empty() {
+                    let mut sheet = None;
+                    for (image, fits) in bigger {
+                        let Some(img) = self.images.get(&image) else { continue };
+                        let halvings = (img.image.width().max(img.image.height()) as u32 / fits.max(1)).ilog2();
+                        if let Some(small) = halved(&mut self.gpu, &mut sheet, img, halvings) {
+                            fitted.insert((image, fits), small);
+                        }
+                    }
+                    (missing, sharp, used, _) = input(&fitted);
+                }
+                let others = |mut images: Vec<(String, f64)>| {
+                    images.retain(|(image, _)| image != key);
+                    images
+                };
+                let (images, mut used) = (others(missing), others(used));
                 drop(drawing);
                 // Images let go of since it last ran are had again first, and
                 // what it drew then is shown till they're back, rather than
@@ -10392,9 +10415,11 @@ impl Painter {
                 let again = self.images.contains_key(key);
                 // Those that couldn't be had aren't waited for, or it would
                 // never run. It runs again if they do come
-                let (lost, images): (Vec<_>, Vec<_>) = images.into_iter().partition(|(image, _)| self.failed.contains_key(image));
-                sharper.retain(|(image, _)| !self.failed.contains_key(image));
+                let (lost, mut images): (Vec<_>, Vec<_>) = images.into_iter().partition(|(image, _)| self.failed.contains_key(image));
                 used.extend(lost);
+                // Nor does it run on copies smaller than it takes, as an
+                // image's thumbnail drew, to run again once those come
+                images.extend(others(sharp).into_iter().filter(|(image, _)| !self.failed.contains_key(image)));
                 self.effect_images.insert(key.to_string(), EffectImages { at: Instant::now(), again, images: used });
                 let images = if images.is_empty() && self.images.contains_key(key) { gone } else { images };
                 if !images.is_empty() {
@@ -10409,14 +10434,8 @@ impl Painter {
                 Some(surface)
             }
         };
-        // Run now on the smaller copies here, and again once sharper ones
-        // come, rather than keeping what an image's thumbnail drew
-        if !sharper.is_empty() {
-            let on: Vec<String> = sharper.iter().map(|(image, _)| image.clone()).collect();
-            self.effects_waiting.retain(|(waiting, _, _)| waiting != key);
-            self.effects_waiting.push((key.to_string(), width, on));
-            self.ask(&sharper, None);
-        }
+        #[cfg(test)]
+        EFFECTS_RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         trace(|| format!("effect input {key} {pw}x{ph} took={:.1}", began.elapsed().as_secs_f64() * 1000.0));
         self.effects_running.insert(effect.node.clone(), (key.to_string(), Instant::now()));
         self.effects_again.remove(&effect.node);
