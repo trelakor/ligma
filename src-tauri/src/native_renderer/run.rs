@@ -1160,7 +1160,7 @@ fn sync(ctx: Arc<Ctx>) {
         for tab in closed {
             release_tab(&ctx, &tab, false);
         }
-        let_go_of_closed(&crate::tabs::open_files(&ctx.app), Instant::now());
+        let_go_of_closed(&crate::tabs::open_files(&ctx.app), Instant::now(), CLOSED_MOST);
         let Some(file) = crate::tabs::active_file_in(&ctx.app, crate::tabs::MAIN).filter(|file| file.editor == "design") else {
             set_status("Open a Figma Design file");
             *ctx.webview.lock().unwrap() = None;
@@ -1945,8 +1945,8 @@ const ENCODED_MOST: usize = 16 << 20;
 /// Where image fills' original bytes go once read, so one needed again, as
 /// when zoomed into, is read from disk. Asked of the page again, each read
 /// held Figma's frames up some 300 ms, and a file's 546 images were read
-/// 13,843 times. Those of a file go a while after it's closed (see
-/// `let_go_of_closed`), all of them as Ligma quits, and those of Ligmas
+/// 13,843 times. Those of closed files stay up to a point (see
+/// `let_go_of_closed`), all of them go as Ligma quits, and those of Ligmas
 /// that never got to with the next
 static ORIGINALS: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
 
@@ -2008,9 +2008,9 @@ pub(super) fn remove_originals() {
 type Users = HashMap<String, (HashSet<String>, Option<Instant>)>;
 static USERS: Mutex<Option<Users>> = Mutex::new(None);
 
-/// How long a file's images stay once it's closed, as it may be opened again
-/// at once, or its tab be on its way from one of its pages to another
-const CLOSED_KEPT: Duration = Duration::from_secs(60);
+/// Bytes of images kept on disk that only files that are closed have, as
+/// one of them opened again would ask its page for them all again
+const CLOSED_MOST: u64 = 1 << 30;
 
 /// Notes that `file` has image fill `hash`
 fn used_by(hash: &str, file: String) {
@@ -2021,34 +2021,60 @@ fn used_by(hash: &str, file: String) {
     }
 }
 
-/// Removes images on disk that only files closed `CLOSED_KEPT` before `now`
-/// have, `open` those that aren't. Opened again, a file hands them over
-/// again
-fn let_go_of_closed(open: &HashSet<String>, now: Instant) {
+/// Once a file's closed, removes the images on disk that only files that
+/// aren't `open` have past `most` bytes of them, those of the file closed
+/// longest ago first
+fn let_go_of_closed(open: &HashSet<String>, now: Instant, most: u64) {
     let mut users = USERS.lock().unwrap();
     let Some(users) = users.as_mut() else { return };
-    let mut gone = HashSet::new();
-    users.retain(|file, (hashes, closed)| {
+    let mut closing = false;
+    for (file, (_, closed)) in users.iter_mut() {
         if open.contains(file) {
             *closed = None;
-            return true;
+        } else if closed.is_none() {
+            *closed = Some(now);
+            closing = true;
         }
-        let kept = now.duration_since(*closed.get_or_insert(now)) < CLOSED_KEPT;
-        if !kept {
-            gone.extend(std::mem::take(hashes));
+    }
+    if !closing {
+        return;
+    }
+    let mut files: Vec<_> = users.values().collect();
+    files.sort_by_key(|(_, closed)| std::cmp::Reverse(closed.map_or((true, now), |at| (false, at))));
+    let (mut bytes, mut kept, mut gone) = (0, HashSet::new(), HashSet::new());
+    for (hashes, closed) in files {
+        for hash in hashes {
+            if gone.contains(hash) || !kept.insert(hash.clone()) || closed.is_none() {
+                continue;
+            }
+            bytes += original_bytes(hash);
+            if bytes > most {
+                kept.remove(hash);
+                gone.insert(hash.clone());
+            }
         }
-        kept
-    });
-    for hash in gone.iter().filter(|hash| !users.values().any(|(hashes, _)| hashes.contains(*hash))) {
+    }
+    for hash in &gone {
         remove_original(hash);
     }
+    users.retain(|_, (hashes, closed)| {
+        hashes.retain(|hash| !gone.contains(hash));
+        closed.is_none() || !hashes.is_empty()
+    });
+}
+
+/// About how many bytes image fill `hash` takes on disk, with its small copy
+fn original_bytes(hash: &str) -> u64 {
+    let original = SPILLED.lock().unwrap().as_ref().and_then(|spilled| *spilled.get(hash)?).unwrap_or(0);
+    let small = small_path(hash).and_then(|path| small_at(&path)).map_or(0, |(_, (w, h), level)| (w >> level) as u64 * (h >> level) as u64 * 4);
+    original + small
 }
 
 /// Removes image fill `hash`'s files, unless they're just being written
 fn remove_original(hash: &str) {
     let Some(path) = original_path(hash) else { return };
     let mut spilled = SPILLED.lock().unwrap();
-    if let Some(spilled) = spilled.as_mut().filter(|spilled| spilled.get(hash) == Some(&true)) {
+    if let Some(spilled) = spilled.as_mut().filter(|spilled| spilled.get(hash).is_some_and(Option::is_some)) {
         spilled.remove(hash);
         let _ = std::fs::remove_file(&path);
     }
@@ -2063,31 +2089,29 @@ fn original_path(hash: &str) -> Option<std::path::PathBuf> {
     (!hash.is_empty() && hash.chars().all(|c| c.is_ascii_alphanumeric())).then(|| originals_dir().map(|dir| dir.join(hash))).flatten()
 }
 
-/// Originals on disk, and whether each is all there yet. Known here, as
-/// looking on disk for each image, and naming its file only once it's whole,
-/// took about as much of the processor as decoding it
-static SPILLED: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
+/// Originals on disk, and how many bytes each is once it's all there. Known
+/// here, as looking on disk for each image, and naming its file only once
+/// it's whole, took about as much of the processor as decoding it
+static SPILLED: Mutex<Option<HashMap<String, Option<u64>>>> = Mutex::new(None);
 
 /// Image fill `hash`'s original bytes put on disk, if they aren't yet
 fn spill(hash: &str, bytes: &[u8]) {
     let Some(path) = original_path(hash) else { return };
     match SPILLED.lock().unwrap().get_or_insert_default().entry(hash.to_string()) {
         std::collections::hash_map::Entry::Occupied(_) => return,
-        std::collections::hash_map::Entry::Vacant(entry) => entry.insert(false),
+        std::collections::hash_map::Entry::Vacant(entry) => entry.insert(None),
     };
     let written = std::fs::write(&path, bytes).is_ok();
     let mut spilled = SPILLED.lock().unwrap();
     let spilled = spilled.get_or_insert_default();
     match written {
-        true => spilled.insert(hash.to_string(), true),
+        true => spilled.insert(hash.to_string(), Some(bytes.len() as u64)),
         false => spilled.remove(hash),
     };
 }
 
 fn unspill(hash: &str) -> Option<Vec<u8>> {
-    if SPILLED.lock().unwrap().as_ref()?.get(hash) != Some(&true) {
-        return None;
-    }
+    (*SPILLED.lock().unwrap().as_ref()?.get(hash)?)?;
     std::fs::read(original_path(hash)?).ok()
 }
 
@@ -2179,7 +2203,7 @@ impl Encoded {
     fn insert(&mut self, hash: &str, bytes: Arc<Vec<u8>>) {
         // Read again from disk in a millisecond or so, where Windows holds it
         // too while there's room
-        if SPILLED.lock().unwrap().as_ref().is_some_and(|spilled| spilled.get(hash) == Some(&true)) {
+        if SPILLED.lock().unwrap().as_ref().is_some_and(|spilled| spilled.get(hash).is_some_and(Option::is_some)) {
             return;
         }
         self.uses += 1;
@@ -3344,8 +3368,9 @@ mod originals {
         assert!(made.status.success(), "{made:?}");
     }
 
-    /// Images on disk go once the files that have them have been closed a
-    /// while, and the whole folder as Ligma quits, and nothing links lead to
+    /// Images on disk that only closed files have go past a limit, those of
+    /// the one closed longest ago first, and the whole folder as Ligma quits,
+    /// and nothing links lead to
     #[test]
     fn go_with_their_files() {
         let root = root("originals");
@@ -3367,22 +3392,28 @@ mod originals {
         ORIGINALS.set(Some(dir.clone())).unwrap();
         let open = |files: &[&str]| files.iter().map(|file| file.to_string()).collect::<HashSet<_>>();
         let image = image::RgbaImage::new(4, 4);
-        for (file, hash) in [("first", "a1"), ("first", "b2"), ("second", "b2"), ("second", "c3")] {
+        for (file, hash) in [("first", "a1"), ("first", "b2"), ("second", "b2"), ("second", "c3"), ("third", "d4")] {
             used_by(hash, file.into());
             spill(hash, hash.as_bytes());
             keep_small(&small_path(hash).unwrap(), &image, (4, 4), 0);
         }
-        assert_eq!(files(&dir).len(), 6);
+        let each = original_bytes("a1");
+        assert_eq!((each, files(&dir).len()), (2 + 4 * 4 * 4, 8));
+        // What's had of each without asking the page
+        let had = || ["a1", "b2", "c3", "d4"].into_iter().filter(|hash| unspill(hash).as_deref() == Some(hash.as_bytes()) && small_path(hash).is_some_and(|path| from_small(&path, 4.0, None).is_some())).collect::<Vec<_>>();
         let start = Instant::now();
-        let_go_of_closed(&open(&["first", "second"]), start);
-        let_go_of_closed(&open(&["second"]), start + CLOSED_KEPT);
-        // Opened again before long
-        let_go_of_closed(&open(&["first", "second"]), start + CLOSED_KEPT * 2);
-        let_go_of_closed(&open(&["second"]), start + CLOSED_KEPT * 3);
-        assert_eq!(files(&dir).len(), 6, "gone at once");
-        let_go_of_closed(&open(&["second"]), start + CLOSED_KEPT * 4);
-        assert_eq!((unspill("a1"), unspill("b2"), unspill("c3")), (None, Some(b"b2".to_vec()), Some(b"c3".to_vec())), "only those of files that are open stay");
-        assert_eq!(files(&dir).len(), 4, "small copies stay with the originals");
+        let at = |minutes: u64| start + Duration::from_secs(minutes * 60);
+        let_go_of_closed(&open(&["first", "second", "third"]), at(0), each * 2);
+        let_go_of_closed(&open(&["second", "third"]), at(1), each * 2);
+        let_go_of_closed(&open(&["second"]), at(2), each * 2);
+        let_go_of_closed(&open(&["second"]), at(600), each * 2);
+        assert_eq!(had(), ["a1", "b2", "c3", "d4"], "a file opened again within the limit would ask for these again");
+        let_go_of_closed(&open(&["first", "second"]), at(601), each * 2);
+        let_go_of_closed(&open(&["second"]), at(602), each * 2 - 1);
+        assert_eq!((had(), files(&dir).len()), (vec!["a1", "b2", "c3"], 6), "those of the file closed longest ago go first");
+        let_go_of_closed(&open(&["first", "second"]), at(603), 0);
+        let_go_of_closed(&open(&["second"]), at(604), 0);
+        assert_eq!((had(), files(&dir).len()), (vec!["b2", "c3"], 4), "those of open files stay");
         // Opened again later, it's kept again
         used_by("a1", "first".into());
         spill("a1", b"a1");
@@ -3392,8 +3423,8 @@ mod originals {
         remove_originals();
         assert!(!dir.exists(), "left as Ligma quit");
         assert_eq!(files(&outside), ["kept"], "what a link leads to was removed");
-        spill("d4", b"d4");
-        assert!(!dir.exists() && unspill("d4").is_none(), "made again as Ligma quit");
+        spill("e5", b"e5");
+        assert!(!dir.exists() && unspill("e5").is_none(), "made again as Ligma quit");
         std::fs::remove_dir(root.join("ligma-originals-3")).unwrap();
         std::fs::remove_dir_all(&root).unwrap();
     }
