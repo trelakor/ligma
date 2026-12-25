@@ -186,6 +186,75 @@ pub fn switches() -> HashMap<u32, u32> {
 /// By thread, cycles with these frames, the innermost first
 type Stacks = HashMap<(String, Vec<u64>), u64>;
 
+/// Where `thread` is, into `frames`, and how many there are
+fn stack_of(thread: *mut c_void, frames: &mut [u64; 64]) -> Option<usize> {
+    let mut depth = 0;
+    // Nothing's allocated meanwhile, as it may hold the heap's lock
+    unsafe {
+        if SuspendThread(thread) == u32::MAX {
+            return None;
+        }
+        let mut context = Context([0; 1232]);
+        context.0[48..52].copy_from_slice(&0x10000Bu32.to_le_bytes());
+        if GetThreadContext(thread, &mut context) != 0 {
+            while depth < frames.len() {
+                let pc = context.get(RIP);
+                if pc == 0 {
+                    break;
+                }
+                let mut base = 0u64;
+                let entry = RtlLookupFunctionEntry(pc, &mut base, std::ptr::null_mut());
+                frames[depth] = pc;
+                depth += 1;
+                if entry.is_null() {
+                    let rsp = context.get(RSP);
+                    if rsp == 0 {
+                        break;
+                    }
+                    context.set(RIP, *(rsp as *const u64));
+                    context.set(RSP, rsp + 8);
+                } else {
+                    let (mut data, mut frame) = (std::ptr::null_mut(), 0u64);
+                    RtlVirtualUnwind(0, base, pc, entry, &mut context, &mut data, &mut frame, std::ptr::null_mut());
+                }
+            }
+        }
+        ResumeThread(thread);
+    }
+    Some(depth)
+}
+
+/// Where the thread `name` stands a few times a millisecond till `stop`,
+/// waiting or not, and when
+pub(super) fn standing(name: &str, stop: &AtomicBool) -> Vec<(Instant, Vec<u64>)> {
+    let mut found = opened(0x0002 | 0x0008 | 0x0040);
+    let at = found.iter().position(|(_, _, named)| named == name).map(|at| found.swap_remove(at).1);
+    let (mut out, mut frames) = (Vec::new(), [0u64; 64]);
+    while let Some(thread) = at.filter(|_| !stop.load(Ordering::Relaxed)) {
+        if let Some(depth) = stack_of(thread, &mut frames) {
+            out.push((Instant::now(), frames[..depth].to_vec()));
+        }
+        let next = Instant::now() + Duration::from_micros(300);
+        while Instant::now() < next {
+            std::thread::yield_now();
+        }
+    }
+    for thread in found.into_iter().map(|(_, thread, _)| thread).chain(at) {
+        unsafe { CloseHandle(thread) };
+    }
+    out
+}
+
+/// Which functions the time went in between those of `stood` that are
+/// `within`
+pub(super) fn stood_in(what: &str, stood: &[(Instant, Vec<u64>)], within: impl Fn(Instant) -> bool) {
+    let mut stacks = Stacks::new();
+    for two in stood.windows(2).filter(|two| within(two[0].0)) {
+        *stacks.entry((what.to_string(), two[0].1.clone())).or_default() += (two[1].0 - two[0].0).as_nanos() as u64;
+    }
+    functions(&stacks, |ns| ns as f64 / 1e6);
+}
+
 /// Where each of the threads in `only` is while it runs, each with the
 /// cycles it took since it was last looked at, till `stop`. Looked at with no
 /// pause, as after one most would have finished what took them, and wait
@@ -214,39 +283,7 @@ fn sample(only: &str, stop: &AtomicBool) -> Stacks {
                 continue;
             }
             *before = now;
-            let mut depth = 0;
-            // Nothing's allocated meanwhile, as it may hold the heap's lock
-            unsafe {
-                if SuspendThread(*thread) == u32::MAX {
-                    continue;
-                }
-                let mut context = Context([0; 1232]);
-                context.0[48..52].copy_from_slice(&0x10000Bu32.to_le_bytes());
-                if GetThreadContext(*thread, &mut context) != 0 {
-                    while depth < frames.len() {
-                        let pc = context.get(RIP);
-                        if pc == 0 {
-                            break;
-                        }
-                        let mut base = 0u64;
-                        let entry = RtlLookupFunctionEntry(pc, &mut base, std::ptr::null_mut());
-                        frames[depth] = pc;
-                        depth += 1;
-                        if entry.is_null() {
-                            let rsp = context.get(RSP);
-                            if rsp == 0 {
-                                break;
-                            }
-                            context.set(RIP, *(rsp as *const u64));
-                            context.set(RSP, rsp + 8);
-                        } else {
-                            let (mut data, mut frame) = (std::ptr::null_mut(), 0u64);
-                            RtlVirtualUnwind(0, base, pc, entry, &mut context, &mut data, &mut frame, std::ptr::null_mut());
-                        }
-                    }
-                }
-                ResumeThread(*thread);
-            }
+            let Some(depth) = stack_of(*thread, &mut frames) else { continue };
             *stacks.entry((name.clone(), frames[..depth].to_vec())).or_default() += took;
         }
         std::thread::yield_now();

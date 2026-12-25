@@ -5,13 +5,14 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use super::super::super::present::SHOWN;
 use super::super::super::span::{Timed, PASSES};
 use super::memory::gpu_used;
 use super::super::{Device, Gpu, Img, TILES_DRAWN, UPLOADED_HERE, WAITED_FOR_TILES};
-use super::stage::{Stage, Till};
+use super::stage::{Stage, Till, FETCHES};
 use super::{open, Look, RAN_OUT};
 
 const STEP: Duration = Duration::from_millis(5);
@@ -99,21 +100,30 @@ fn private_bytes() -> u64 {
 }
 
 fn moving(what: &str, stage: &mut Stage, path: impl Fn(f64) -> Option<Look>, lasts: f64) {
+    moving_from(what, stage, Instant::now(), path, lasts);
+}
+
+/// `moving`, its seconds counted from `began`
+fn moving_from(what: &str, stage: &mut Stage, began: Instant, path: impl Fn(f64) -> Option<Look>, lasts: f64) {
     let since = |stage: &Stage| (stage.images.asked.load(Ordering::Relaxed), RAN_OUT.load(Ordering::Relaxed));
     let before = since(stage);
     PASSES.lock().unwrap().replace(Vec::new());
     SHOWN.lock().unwrap().replace(Vec::new());
     let (stop, most, held) = (AtomicBool::new(false), AtomicU64::new(0), AtomicU64::new(0));
-    let (mut sent, by_thread, cpu, began) = (Vec::new(), threads(), cpu_time(), Instant::now());
-    std::thread::scope(|scope| {
+    let (mut sent, by_thread, cpu) = (Vec::new(), threads(), cpu_time());
+    let (used, images) = (Mutex::new(Vec::new()), stage.images.clone());
+    let standing = std::thread::scope(|scope| {
+        let standing = std::env::var_os("LIGMA_VISUAL_STANDING").map(|_| scope.spawn(|| super::cpu::standing("native-render", &stop)));
         scope.spawn(|| {
             while !stop.load(Ordering::Relaxed) {
-                most.fetch_max(gpu_used(), Ordering::Relaxed);
-                held.fetch_max(private_bytes(), Ordering::Relaxed);
+                let now = (gpu_used(), private_bytes());
+                most.fetch_max(now.0, Ordering::Relaxed);
+                held.fetch_max(now.1, Ordering::Relaxed);
+                used.lock().unwrap().push((Instant::now(), now, images.asked.load(Ordering::Relaxed)));
                 std::thread::sleep(Duration::from_millis(20));
             }
         });
-        let mut next = began;
+        let mut next = Instant::now();
         while began.elapsed().as_secs_f64() < lasts {
             if let Some(look) = path((next - began).as_secs_f64()) {
                 stage.look(look);
@@ -123,6 +133,7 @@ fn moving(what: &str, stage: &mut Stage, path: impl Fn(f64) -> Option<Look>, las
             std::thread::sleep(next.saturating_duration_since(Instant::now()));
         }
         stop.store(true, Ordering::Relaxed);
+        standing.map(|standing| standing.join().unwrap())
     });
     let cpu = (cpu_time() - cpu) / began.elapsed().as_secs_f64();
     let busiest = busiest(&by_thread, began.elapsed());
@@ -145,18 +156,74 @@ fn moving(what: &str, stage: &mut Stage, path: impl Fn(f64) -> Option<Look>, las
     let mut late = Vec::new();
     for (seq, at) in &sent {
         while frames.next_if(|(_, shown, _)| shown < seq).is_some() {}
-        late.extend(frames.peek().map(|(on, ..)| ms(on.saturating_duration_since(*at))));
+        late.extend(frames.peek().map(|(on, ..)| (*at, on.saturating_duration_since(*at))));
     }
-    println!("  late     {}", spread(late));
+    println!("  late     {}", spread(late.iter().map(|(_, took)| ms(*took)).collect()));
+    println!("  first frame after {:.0} ms", shown.first().map_or(f64::NAN, |(on, ..)| ms(on.saturating_duration_since(began))));
+    // Where the view's far behind the hand
+    for behind in late.chunk_by(|one, next| (one.1.as_millis() > 20) == (next.1.as_millis() > 20)).filter(|steps| steps[0].1.as_millis() > 20) {
+        let (first, last) = (behind[0], behind[behind.len() - 1]);
+        println!("  behind from {:.0} to {:.0} ms, {} steps, by {:.0} ms at first and {:.0} at last", ms(first.0 - began), ms(last.0 - began), behind.len(), ms(first.1), ms(last.1));
+    }
     println!("  drawing  {}", spread(shown.iter().map(|(.., took)| ms(*took)).collect()));
     println!("  passes   {}", spread(passes.iter().map(|pass| ms(pass.took)).collect()));
+    // What each of the longest frames had meanwhile, on every thread
+    let mut longest: Vec<&Timed> = gaps.iter().collect();
+    longest.sort_by_key(|gap| std::cmp::Reverse(gap.took));
+    let all = [&passes[..], &others[..]].concat();
+    for gap in longest.into_iter().take(6) {
+        let since = |at: Instant| if at >= gap.began { ms(at - gap.began) } else { -ms(gap.began - at) };
+        println!("  long frame at {:.2} s of {:.0} ms: {}", (gap.began - began).as_secs_f64(), ms(gap.took), gap.tree);
+        for pass in all.iter().filter(|pass| pass.began < gap.began + gap.took && pass.began + pass.took > gap.began && pass.took.as_millis() >= 2) {
+            println!("      {:6.1} to {:6.1} {}: {}", since(pass.began), since(pass.began + pass.took), pass.thread, pass.tree.chars().take(330).collect::<String>());
+        }
+    }
     println!("  what the slowest one in 20 passes did");
     slowest(began, &passes);
     println!("  what came before the frames that took the longest to come");
     slowest(began, &gaps);
+    by_seconds(began, &gaps, &sent, &shown, &passes, &others, &used.into_inner().unwrap());
+    if let Some(stood) = standing {
+        let slow = Duration::from_millis(8);
+        let slow: Vec<&Timed> = passes.iter().filter(|pass| pass.took > slow).collect();
+        super::cpu::stood_in("passes over 8 ms", &stood, |at| slow.iter().any(|pass| pass.began <= at && at <= pass.began + pass.took));
+    }
     println!("  what the threads beside it did");
     spent(&others);
     beside(&gaps, &[passes, others].concat());
+}
+
+/// Frames as the first seconds go by, and what the thread that draws and
+/// those beside it did meanwhile
+fn by_seconds(began: Instant, gaps: &[Timed], sent: &[(u64, Instant)], shown: &[(Instant, u64, Duration)], passes: &[Timed], others: &[Timed], used: &[(Instant, (u64, u64), usize)]) {
+    const PARTS: [(f64, f64); 4] = [(0.0, 3.0), (3.0, 10.0), (10.0, 20.0), (20.0, f64::MAX)];
+    let ms = |took: Duration| took.as_secs_f64() * 1000.0;
+    for (from, to) in PARTS {
+        let within = |at: Instant| (from..to).contains(&at.saturating_duration_since(began).as_secs_f64());
+        let some = |all: &[Timed]| all.iter().filter(|pass| within(pass.began)).cloned().collect::<Vec<_>>();
+        let gaps = some(gaps);
+        if gaps.is_empty() {
+            continue;
+        }
+        let mut frames = shown.iter().peekable();
+        let mut late = Vec::new();
+        for (seq, at) in sent {
+            while frames.next_if(|(_, shown, _)| shown < seq).is_some() {}
+            late.extend(frames.peek().filter(|_| within(*at)).map(|(on, ..)| ms(on.saturating_duration_since(*at))));
+        }
+        let now: Vec<_> = used.iter().filter(|(at, ..)| within(*at)).collect();
+        let most = now.iter().fold((0, 0), |most, (_, now, _)| (most.0.max(now.0), most.1.max(now.1)));
+        let had = now.last().map_or(0, |last| last.2) - now.first().map_or(0, |first| first.2);
+        let to = if to == f64::MAX { "the end".into() } else { to.to_string() };
+        println!("  seconds {from} to {to}: {} MB of the GPU and {} of the process at most, {had} images had", most.0 >> 20, most.1 >> 20);
+        println!("    frames {}", spread(gaps.iter().map(|gap| ms(gap.took)).collect()));
+        println!("    late   {}", spread(late));
+        let passes = some(passes);
+        println!("    passes {}", spread(passes.iter().map(|pass| ms(pass.took)).collect()));
+        spent(&passes);
+        println!("    beside it");
+        spent(&some(others));
+    }
 }
 
 /// What else was done for a millisecond or more as frames took over
@@ -286,6 +353,88 @@ fn steady() {
             slowest(began, &passes);
         });
     }
+}
+
+/// What `cold` and `sharp` open and from where, `LIGMA_VISUAL_OWN` as in
+/// `speed::waits`, the renderer started already with `LIGMA_VISUAL_WARM`
+fn opened_cold(test: impl FnOnce(&mut super::Open, Look)) {
+    let own = std::env::var("LIGMA_VISUAL_OWN").unwrap_or("scenes/photos|0|0|0.1".into());
+    let parts: Vec<&str> = own.split('|').collect();
+    let at = |index: usize| parts[index].parse::<f64>().unwrap();
+    let look = Look::new(at(1), at(2), at(3), (1600, 1000));
+    // As many as the app decodes at once
+    FETCHES.store(8, Ordering::Relaxed);
+    open(parts[0], true, |open| {
+        if std::env::var_os("LIGMA_VISUAL_WARM").is_some() {
+            std::thread::sleep(Duration::from_secs(4));
+        }
+        test(open, look);
+    });
+}
+
+/// A big page opened with the view on the move from its first frame, as by a
+/// hand that doesn't wait: all of it, into a place, about it, out and on to
+/// the next. Then the same once all of it's there, to hold the first seconds
+/// against
+#[test]
+#[ignore = "only says how long things take"]
+fn cold() {
+    let lasts = std::env::var("LIGMA_VISUAL_OPENING").ok().and_then(|seconds| seconds.parse().ok()).unwrap_or(24.0);
+    opened_cold(|open, look| {
+        for what in ["cold", "loaded"] {
+            let began = Instant::now();
+            if what == "cold" {
+                open.start(look);
+            }
+            let stage = &mut open.stage;
+            println!("\n{what}: sent after {:.0} ms", began.elapsed().as_secs_f64() * 1000.0);
+            moving_from(what, stage, began, |at| toured(look, at), lasts);
+            let stopped = Instant::now();
+            stage.look(look);
+            stage.rest(Till::Drawn);
+            let drawn = stopped.elapsed();
+            stage.rest(Till::Shown);
+            println!("{what}: all drawn {:.0} ms after it stopped, and shown {:.0}", drawn.as_secs_f64() * 1000.0, stopped.elapsed().as_secs_f64() * 1000.0);
+        }
+    });
+}
+
+/// How long all in view takes to be sharp in a page just opened, the view
+/// still, from far out and then up close: how many pixels of each frame are
+/// off from those of the last
+#[test]
+#[ignore = "only says how long things take"]
+fn sharp() {
+    opened_cold(|open, look| {
+        for look in [look, toured(look, 0.65).unwrap()] {
+            open.stage.forget();
+            let fixture = open.fixture.clone();
+            let stage = open.tab();
+            let mut frames = Vec::new();
+            let mut began = Instant::now();
+            stage.watch(
+                |stage| {
+                    began = Instant::now();
+                    stage.send(&fixture.frames[0], |header| look.put(header));
+                },
+                |frame| {
+                    frames.extend(frame.map(|(.., picture)| (Instant::now(), picture)));
+                    false
+                },
+            );
+            let last = frames.last().unwrap().1.clone();
+            let off: Vec<(u128, f64)> = frames
+                .iter()
+                .map(|(at, picture)| {
+                    let off = picture.rgba.chunks_exact(4).zip(last.rgba.chunks_exact(4)).filter(|(one, other)| one.iter().zip(*other).any(|(a, b)| a.abs_diff(*b) > super::picture::LINE)).count();
+                    ((*at - began).as_millis(), off as f64 * 1000.0 / (last.width * last.height) as f64)
+                })
+                .collect();
+            let from = |most: f64| off.iter().rposition(|(_, off)| *off > most).map_or(off[0].0, |at| off[at + 1].0);
+            println!("\nsharp at {:.3}: something after {} ms, all but one in 100 pixels {}, in 1000 {}, all {}", look.scale, off[0].0, from(10.0), from(1.0), from(0.0));
+            println!("  off of 1000 {}", off.iter().map(|(at, off)| format!("{at}:{off:.1}")).collect::<Vec<_>>().join(" "));
+        }
+    });
 }
 
 /// Every level of `image`'s pixels, as they are on the GPU
