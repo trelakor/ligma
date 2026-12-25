@@ -368,17 +368,19 @@ type PatternKey = (usize, u64, i32);
 
 /// What drawing shares across nodes and frames: compiled SkSL and pattern
 /// tiles
-/// An image as 4 by 4 nearest samples a pixel average, which is how Figma's
-/// canvas shows images and how exact tiles draw them: `footprint` takes a
-/// pixel's offsets to the image's texels
-pub(super) const BOX: &str = r#"
+/// An image as 16 nearest samples a pixel average, which is how Figma's
+/// canvas shows images and how exact tiles draw them: a turned square of 4 in
+/// each quarter of the pixel. `footprint` takes a pixel's offsets to the
+/// image's texels
+const BOX: &str = r#"
 uniform shader image;
 uniform float2x2 footprint;
 half4 main(float2 p) {
     half4 sum = half4(0);
     for (int i = 0; i < 4; i++) {
         for (int j = 0; j < 4; j++) {
-            float2 o = float2((float(i) + 0.5) / 4.0 - 0.5, (float(j) + 0.5) / 4.0 - 0.5);
+            float2 o = float2(mod(float(i), 2.0), floor(float(i) / 2.0)) * 0.5 - 0.25;
+            o += float2(mod(float(j) * 2.0 + 1.0, 5.0), float(j)) * 0.125 - 0.1875;
             sum += image.eval(p + footprint * o);
         }
     }
@@ -386,54 +388,81 @@ half4 main(float2 p) {
 }
 "#;
 
-/// `BOX` of a repeating image of up to `TEXELS_MOST` texels, given as they are
-/// rather than in a texture, which each took longer to make than to draw. Two
-/// of a texel's channels, 0 to 255, are one number, and a column holds four
-/// texels. An effect can't index them but by a loop's count, and one loop
-/// more took the driver 0.2 s to compile, for each kind of shape filled
-pub(super) const TEXELS: &str = r#"
+/// `BOX` of texels smoothed into each other, which is how Figma's canvas shows
+/// a pattern's tile. `image` is sampled nearest, as Skia takes a child's
+/// linear sampling for nearest
+pub(super) const SMOOTHED: &str = r#"
+uniform shader image;
 uniform float2x2 footprint;
-uniform float4x4 red_green;
-uniform float4x4 blue_alpha;
-uniform float2 size;
 half4 main(float2 p) {
     half4 sum = half4(0);
     for (int i = 0; i < 4; i++) {
         for (int j = 0; j < 4; j++) {
-            float2 o = float2((float(i) + 0.5) / 4.0 - 0.5, (float(j) + 0.5) / 4.0 - 0.5);
-            float2 t = floor(mod(p + footprint * o, size));
-            float at = t.y * size.x + t.x;
-            float four = floor(at / 4.0);
-            float4 fours = float4(equal(float4(four), float4(0, 1, 2, 3)));
-            float4 of = float4(equal(float4(at - four * 4.0), float4(0, 1, 2, 3)));
-            float2 both = float2(dot(red_green * fours, of), dot(blue_alpha * fours, of));
-            float2 first = floor(both / 256.0);
-            float2 second = both - first * 256.0;
-            sum += half4(half2(first.x, second.x), half2(first.y, second.y)) * (1.0 / 255.0);
+            float2 o = float2(mod(float(i), 2.0), floor(float(i) / 2.0)) * 0.5 - 0.25;
+            o += float2(mod(float(j) * 2.0 + 1.0, 5.0), float(j)) * 0.125 - 0.1875;
+            float2 t = p + footprint * o - 0.5;
+            float2 f = fract(t);
+            t = floor(t) + 0.5;
+            half4 top = mix(image.eval(t), image.eval(t + float2(1, 0)), half(f.x));
+            half4 bottom = mix(image.eval(t + float2(0, 1)), image.eval(t + float2(1, 1)), half(f.x));
+            sum += mix(top, bottom, half(f.y));
         }
     }
     return sum / 16.0;
 }
 "#;
-const TEXELS_MOST: usize = 16;
 
-/// A magnified image: nearest texels whose edges are blended over one
-/// pixel, as Figma's canvas shows them. `image` is sampled nearest, as Skia
-/// takes a child's linear sampling for nearest
-const SHARP: &str = r#"
-uniform shader image;
+/// `SMOOTHED` of a repeating image of up to `TEXELS_MOST` texels, given as they
+/// are rather than in a texture, which each took longer to make than to draw.
+/// Two of a texel's channels, 0 to 255, are one number, and a column holds four
+/// texels. An effect can't index them but by a loop's count, and one loop more
+/// took the driver 0.2 s to compile, for each kind of shape filled, so it's
+/// worked out how much of the pixel each of them is
+pub(super) const TEXELS: &str = r#"
 uniform float2x2 footprint;
+uniform float4x4 red_green;
+uniform float4x4 blue_alpha;
+uniform float2 size;
+// How much of a place each of four texels is, as it is and again past the end
+float4 near(float2 t, float4 at) {
+    float4 y = floor((at + 0.5) / size.x);
+    float4 x = at - y * size.x;
+    float4 across = abs(t.x - x);
+    float4 down = abs(t.y - y);
+    across = max(float4(0), 1.0 - across) + max(float4(0), 1.0 - (size.x - across));
+    down = max(float4(0), 1.0 - down) + max(float4(0), 1.0 - (size.y - down));
+    return across * down;
+}
 half4 main(float2 p) {
-    // A pixel's width in texels across each axis's texel edges
-    float2 w = max(float2(length(float2(footprint[0][0], footprint[1][0])), length(float2(footprint[0][1], footprint[1][1]))), 1e-4);
-    float2 t = p - 0.5;
-    float2 i = floor(t) + 0.5;
-    float2 f = clamp((t - floor(t) - 0.5) / w + 0.5, 0.0, 1.0);
-    half4 top = mix(image.eval(i), image.eval(i + float2(1, 0)), f.x);
-    half4 bottom = mix(image.eval(i + float2(0, 1)), image.eval(i + float2(1, 1)), f.x);
-    return mix(top, bottom, f.y);
+    float4 a = float4(0);
+    float4 b = float4(0);
+    float4 c = float4(0);
+    float4 d = float4(0);
+    for (int i = 0; i < 4; i++) {
+        for (int j = 0; j < 4; j++) {
+            float2 o = float2(mod(float(i), 2.0), floor(float(i) / 2.0)) * 0.5 - 0.25;
+            o += float2(mod(float(j) * 2.0 + 1.0, 5.0), float(j)) * 0.125 - 0.1875;
+            float2 t = mod(p + footprint * o - 0.5, size);
+            a += near(t, float4(0, 1, 2, 3));
+            b += near(t, float4(4, 5, 6, 7));
+            c += near(t, float4(8, 9, 10, 11));
+            d += near(t, float4(12, 13, 14, 15));
+        }
+    }
+    float4x4 red = float4x4(floor(red_green[0] / 256.0), floor(red_green[1] / 256.0), floor(red_green[2] / 256.0), floor(red_green[3] / 256.0));
+    float4x4 blue = float4x4(floor(blue_alpha[0] / 256.0), floor(blue_alpha[1] / 256.0), floor(blue_alpha[2] / 256.0), floor(blue_alpha[3] / 256.0));
+    float4x4 green = red_green - red * 256.0;
+    float4x4 alpha = blue_alpha - blue * 256.0;
+    float4 sum = float4(
+        dot(red[0], a) + dot(red[1], b) + dot(red[2], c) + dot(red[3], d),
+        dot(green[0], a) + dot(green[1], b) + dot(green[2], c) + dot(green[3], d),
+        dot(blue[0], a) + dot(blue[1], b) + dot(blue[2], c) + dot(blue[3], d),
+        dot(alpha[0], a) + dot(alpha[1], b) + dot(alpha[2], c) + dot(alpha[3], d)
+    ) * (1.0 / 255.0);
+    return half4(sum / 16.0);
 }
 "#;
+const TEXELS_MOST: usize = 16;
 
 pub struct Kit {
     pub(super) blenders: HashMap<&'static str, Blender>,
@@ -444,9 +473,9 @@ pub struct Kit {
     pub(super) noise: Option<RuntimeEffect>,
     pub(super) noise_over: Option<Blender>,
     pub(super) texture: Option<RuntimeEffect>,
-    pub(super) boxed: Option<RuntimeEffect>,
+    boxed: Option<RuntimeEffect>,
+    pub(super) smoothed: Option<RuntimeEffect>,
     pub(super) texels: Option<RuntimeEffect>,
-    sharp: Option<RuntimeEffect>,
     /// Recorded pattern tiles, and the images they were waiting for
     patterns: RefCell<HashMap<PatternKey, (skia_safe::Picture, Vec<String>, Vec<(String, bool)>)>>,
 }
@@ -476,9 +505,9 @@ impl Kit {
             .ok()
             .and_then(|effect| effect.make_blender(Data::new_copy(&[]), None));
         let boxed = RuntimeEffect::make_for_shader(BOX, None).map_err(|error| log::warn!("native renderer: box: {error}")).ok();
+        let smoothed = RuntimeEffect::make_for_shader(SMOOTHED, None).map_err(|error| log::warn!("native renderer: smoothed: {error}")).ok();
         let texels = RuntimeEffect::make_for_shader(TEXELS, None).map_err(|error| log::warn!("native renderer: texels: {error}")).ok();
-        let sharp = RuntimeEffect::make_for_shader(SHARP, None).map_err(|error| log::warn!("native renderer: sharp: {error}")).ok();
-        Self { blenders, diamond, luminance, divide, noise, noise_over, texture, boxed, texels, sharp, patterns: RefCell::new(HashMap::new()) }
+        Self { blenders, diamond, luminance, divide, noise, noise_over, texture, boxed, smoothed, texels, patterns: RefCell::new(HashMap::new()) }
     }
 
     /// Forgets pattern tiles drawn without image `key`, or all of them
@@ -1594,18 +1623,16 @@ pub(super) fn image_shader(kit: &Kit, img: &Img, to_node: Matrix, tile: TileMode
     let mut local = to_node;
     local.pre_scale((iw / kept, ih / img.image.height() as f32), None);
     // Figma's canvas shows each pixel as the average of the image's texels
-    // under it. Exact tiles take 4 by 4 samples a pixel, so nearest ones
+    // under it. Exact tiles take 16 samples a pixel, so nearest ones
     // average the same way, unless there are more texels under a pixel
     // than samples, where mipmaps keep it from shimmering. Quick tiles
     // take one sample and smooth it
     let texels = kept / shown.max(1e-3);
     let sampling = if aa {
         // One sample a pixel: the 16 nearest ones exact tiles take are
-        // averaged here instead, over where the pixel falls on the image.
-        // Magnified, that's a texel's edge blended over a pixel
-        let effect = if texels < 1.0 { &kit.sharp } else { &kit.boxed };
+        // averaged here instead, over where the pixel falls on the image
         if texels <= 4.0 {
-            if let Some(effect) = effect {
+            if let Some(effect) = &kit.boxed {
                 let mut to_device = *transform;
                 to_device.post_scale((px, px), None);
                 to_device.pre_concat(&local);
@@ -1660,7 +1687,7 @@ pub(super) fn tile_image(picture: &skia_safe::Picture, tile: Rect, scale: f32) -
 
 /// A pattern's tile drawn into `image`, which `local` repeats over a node
 /// drawn by `ctm` at `px` pixels a unit: each pixel the average of the
-/// texels under it, sampled 4 by 4
+/// texels under it, smoothed into each other
 pub(super) fn pattern_shader(kit: &Kit, image: &Image, local: &Matrix, ctm: &Matrix, px: f32) -> Option<Shader> {
     let mut to_device = *ctm;
     to_device.post_scale((px, px), None);
@@ -1681,7 +1708,7 @@ pub(super) fn pattern_shader(kit: &Kit, image: &Image, local: &Matrix, ctm: &Mat
             return effect.make_shader(Data::new_copy(&uniforms), &[], Some(local));
         }
     }
-    let effect = kit.boxed.as_ref()?;
+    let effect = kit.smoothed.as_ref()?;
     let nearest = SamplingOptions::new(FilterMode::Nearest, MipmapMode::None);
     let child = image.to_shader((TileMode::Repeat, TileMode::Repeat), nearest, None)?;
     let uniforms: Vec<u8> = footprint.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -1689,7 +1716,7 @@ pub(super) fn pattern_shader(kit: &Kit, image: &Image, local: &Matrix, ctm: &Mat
 }
 
 /// What a node's custom effects drew, `image` covering `at`, drawn by `ctm`
-/// at `px` pixels a unit. Figma's canvas averages 4 by 4 smoothed samples
+/// at `px` pixels a unit. Figma's canvas averages 16 smoothed samples
 /// over each pixel of it, with no mipmaps, so the pixel-wide patterns
 /// effects draw blend rather than beat into coarser ones. Exact tiles
 /// already take that many samples a pixel

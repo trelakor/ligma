@@ -30,6 +30,8 @@ const IMAGE_QUALITY_MEDIUM = 1u;
 const IMAGE_QUALITY_HIGH = 2u;
 // Ligma: high, each texel that isn't clear solid white, for silhouettes
 const IMAGE_QUALITY_SILHOUETTE = 3u;
+// Ligma: high, of texels smoothed into each other, for patterns
+const IMAGE_QUALITY_SMOOTHED = 6u;
 
 const LUMINANCE_MASK_LAYER = 0x10000u;
 
@@ -977,7 +979,8 @@ fn read_image(cmd_ix: u32) -> CmdImage {
     let alpha = f32(sample_alpha & 0xFFu) / 255.0;
     let format = (sample_alpha >> 15u) & 0x1u;
     let alpha_type = (sample_alpha >> 14u) & 0x1u;
-    let quality = (sample_alpha >> 12u) & 0x3u;
+    // Ligma: a bit past them tells what's smoothed
+    let quality = ((sample_alpha >> 12u) & 0x3u) | ((sample_alpha >> 15u) & 0x4u);
     let x_extend = (sample_alpha >> 10u) & 0x3u;
     let y_extend = (sample_alpha >> 8u) & 0x3u;
     // The following are not intended to be bitcasts
@@ -1293,10 +1296,10 @@ fn figma_texel(image: CmdImage, uv: vec2<f32>) -> vec4<f32> {
     return select(texel, vec4(0.0), outside);
 }
 
-// Ligma: where 4 samples a row are, along one axis. As `fma`s, which a compiler
+// Ligma: where 4 samples are, along one axis. As `fma`s, which a compiler
 // may not add up in another order, as it'd round one onto the next texel
-fn figma_at(at: f32, dx: f32, dy: f32, x: vec4<f32>, y: f32) -> vec4<f32> {
-    return fma(vec4(dy), vec4(y), fma(vec4(dx), x, vec4(at)));
+fn figma_at(at: f32, dx: f32, dy: f32, x: vec4<f32>, y: vec4<f32>) -> vec4<f32> {
+    return fma(vec4(dy), y, fma(vec4(dx), x, vec4(at)));
 }
 
 // Ligma: `figma_texel` for 4 at once. Where they are along one axis of it
@@ -1352,83 +1355,164 @@ fn figma_colors(image: CmdImage, loaded: array<vec4<f32>, 4>, at_x: vec4<f32>, a
     return array(a, b, c, d);
 }
 
-// Ligma: an image as Figma's canvas shows it. Shrunk, each pixel's the
-// average of nearest samples over where it falls on the image, 4 by 4 or
-// enough to take every texel there. Magnified, nearest texels whose edges
-// are blended over a pixel
+// Ligma: how far the furthest of Figma's 16 samples is from a pixel's
+// middle, either way
+const FIGMA_REACH = 0.4375;
+
+// Ligma: where they are on an image, from a pixel's middle at `at` on it
+struct FigmaPlaces {
+    x: array<vec4<f32>, 4>,
+    y: array<vec4<f32>, 4>,
+}
+
+fn figma_places(dx: vec2<f32>, dy: vec2<f32>, at: vec2<f32>) -> FigmaPlaces {
+    let across = vec4(-0.25, 0.25, -0.25, 0.25);
+    let down = vec4(-0.25, -0.25, 0.25, 0.25);
+    return FigmaPlaces(
+        array(
+            figma_at(at.x, dx.x, dy.x, across - 0.0625, down - 0.1875),
+            figma_at(at.x, dx.x, dy.x, across + 0.1875, down - 0.0625),
+            figma_at(at.x, dx.x, dy.x, across - 0.1875, down + 0.0625),
+            figma_at(at.x, dx.x, dy.x, across + 0.0625, down + 0.1875),
+        ),
+        array(
+            figma_at(at.y, dx.y, dy.y, across - 0.0625, down - 0.1875),
+            figma_at(at.y, dx.y, dy.y, across + 0.1875, down - 0.0625),
+            figma_at(at.y, dx.y, dy.y, across - 0.1875, down + 0.0625),
+            figma_at(at.y, dx.y, dy.y, across + 0.0625, down + 0.1875),
+        ),
+    );
+}
+
+// Ligma: how much of the 4 samples at `x` and `y`, each smoothed between the
+// texels around it, is texel `at`
+fn figma_near(x: vec4<f32>, y: vec4<f32>, at: vec2<f32>) -> f32 {
+    let none = vec4(0.0);
+    return dot(max(none, 1.0 - abs(x - at.x)), max(none, 1.0 - abs(y - at.y)));
+}
+
+// Ligma: `figma_sample` of texels smoothed into each other, as Figma's canvas
+// shows a pattern's tile. Each texel's taken once
+fn figma_smoothed(image: CmdImage, at: vec2<f32>) -> vec4<f32> {
+    let dx = image.matrx.xy;
+    let dy = image.matrx.zw;
+    // From the middle of the first texel
+    let t = at - 0.5;
+    let places = figma_places(dx, dy, t);
+    let reach = FIGMA_REACH * (abs(dx) + abs(dy)) + 1.0 / 512.0;
+    let first = floor(t - reach);
+    // At 4 texels a pixel at most, turned
+    let size = vec2<u32>(clamp(floor(t + reach) - first + 2.0, vec2(0.0), vec2(8.0)));
+    var sum = vec4(0.0);
+    for (var j = 0u; j < size.y; j += 1u) {
+        for (var i = 0u; i < size.x; i += 1u) {
+            let texel = first + vec2(f32(i), f32(j));
+            let near = figma_near(places.x[0], places.y[0], texel) + figma_near(places.x[1], places.y[1], texel) + figma_near(places.x[2], places.y[2], texel) + figma_near(places.x[3], places.y[3], texel);
+            sum += figma_texel(image, texel) * near;
+        }
+    }
+    return sum / 16.0;
+}
+
+// Ligma: 1 for each of 16 samples that's at `edge` or past it along one axis
+fn figma_past(at: array<vec4<f32>, 4>, edge: f32) -> array<vec4<f32>, 4> {
+    let edges = vec4(edge);
+    return array(step(edges, at[0]), step(edges, at[1]), step(edges, at[2]), step(edges, at[3]));
+}
+
+fn figma_count(a: array<vec4<f32>, 4>) -> f32 {
+    return dot(a[0] + a[1] + a[2] + a[3], vec4(1.0));
+}
+
+fn figma_both(a: array<vec4<f32>, 4>, b: array<vec4<f32>, 4>) -> f32 {
+    return dot(a[0], b[0]) + dot(a[1], b[1]) + dot(a[2], b[2]) + dot(a[3], b[3]);
+}
+
+// Ligma: an image as Figma's canvas shows it: each pixel's the average of
+// nearest texels at 16 places in it, a turned square of 4 in each quarter,
+// or where that'd miss texels, of enough in a grid to take each
 fn figma_sample(image: CmdImage, at: vec2<f32>) -> vec4<f32> {
     let dx = image.matrx.xy;
     let dy = image.matrx.zw;
     // A pixel's width in texels across each axis's texel edges
-    let w = max(vec2(length(vec2(dx.x, dy.x)), length(vec2(dx.y, dy.y))), vec2(1e-4));
-    if max(w.x, w.y) < 1.0 {
-        let t = at - 0.5;
-        let i = floor(t) + 0.5;
-        let f = clamp((t - floor(t) - 0.5) / w + 0.5, vec2(0.0), vec2(1.0));
-        let top = mix(figma_texel(image, i), figma_texel(image, i + vec2(1.0, 0.0)), f.x);
-        let bottom = mix(figma_texel(image, i + vec2(0.0, 1.0)), figma_texel(image, i + vec2(1.0, 1.0)), f.x);
-        return mix(top, bottom, f.y);
-    }
+    let w = vec2(length(vec2(dx.x, dy.x)), length(vec2(dx.y, dy.y)));
     // Samples often fall right between two texels, where rounding, not the
     // same in every draw, picked one. Always the earlier one, as Figma's
     // canvas mostly does, by less than a GPU's sampler tells apart
     let uv = at - 1.0 / 256.0;
-    let n = vec2<u32>(clamp(ceil(w), vec2(4.0), vec2(16.0)));
-    // Ligma: unturned, the samples across fall on the same columns down
-    // each row, and where they fall on two at most each way, each of those
-    // up to four texels is taken once for as many samples as fall on it
-    if dx.y == 0.0 && dy.x == 0.0 {
-        let o0 = 0.5 / vec2<f32>(n) - 0.5;
-        let o1 = (vec2<f32>(n) - 0.5) / vec2<f32>(n) - 0.5;
-        let first = floor(vec2(uv.x + dx.x * o0.x, uv.y + dy.y * o0.y));
-        let last = floor(vec2(uv.x + dx.x * o1.x, uv.y + dy.y * o1.y));
-        if all(abs(last - first) <= vec2(1.0)) {
-            var c = vec2(0u);
-            for (var k = 0u; k < n.x; k += 1u) {
-                c.x += select(0u, 1u, floor(uv.x + dx.x * ((f32(k) + 0.5) / f32(n.x) - 0.5)) == first.x);
-            }
-            for (var j = 0u; j < n.y; j += 1u) {
-                c.y += select(0u, 1u, floor(uv.y + dy.y * ((f32(j) + 0.5) / f32(n.y) - 0.5)) == first.y);
-            }
-            let near = vec2<f32>(c);
-            let far = vec2<f32>(n - c);
-            var sum = figma_texel(image, first) * (near.x * near.y);
-            if far.x > 0.0 {
-                sum += figma_texel(image, vec2(last.x, first.y)) * (far.x * near.y);
-            }
-            if far.y > 0.0 {
-                sum += figma_texel(image, vec2(first.x, last.y)) * (near.x * far.y);
-                if far.x > 0.0 {
-                    sum += figma_texel(image, last) * (far.x * far.y);
-                }
-            }
-            return sum / f32(n.x * n.y);
-        }
-    }
-    // Ligma: 4 a row loaded together, and all of a 4 by 4's, as one after
-    // another each waits for the last. Added up in the order of their rows
-    // either way, as another would round otherwise
     var sum = vec4(0.0);
-    if all(n == vec2(4u)) {
-        let o = vec4(-0.375, -0.125, 0.125, 0.375);
-        var x = array(figma_at(uv.x, dx.x, dy.x, o, o.x), figma_at(uv.x, dx.x, dy.x, o, o.y), figma_at(uv.x, dx.x, dy.x, o, o.z), figma_at(uv.x, dx.x, dy.x, o, o.w));
-        var y = array(figma_at(uv.y, dx.y, dy.y, o, o.x), figma_at(uv.y, dx.y, dy.y, o, o.y), figma_at(uv.y, dx.y, dy.y, o, o.z), figma_at(uv.y, dx.y, dy.y, o, o.w));
+    if max(w.x, w.y) <= 4.0 {
+        if image.quality == IMAGE_QUALITY_SMOOTHED {
+            return figma_smoothed(image, at);
+        }
+        let places = figma_places(dx, dy, uv);
+        let x = places.x;
+        let y = places.y;
+        // Where they fall on three texels each way at most, each of those is
+        // taken once for as many as fall on it. A little further than they
+        // go, as none may be rounded past them
+        let reach = FIGMA_REACH * (abs(dx) + abs(dy)) + 1.0 / 512.0;
+        let first = floor(uv - reach);
+        let size = floor(uv + reach) - first;
+        if all(size == vec2(0.0)) {
+            return figma_texel(image, first);
+        }
+        if all(size <= vec2(2.0)) {
+            // How many fall on each comes from how many are past each edge
+            // between them, and past both of a corner, in far fewer steps
+            // than looking for each
+            let x1 = figma_past(x, first.x + 1.0);
+            let y1 = figma_past(y, first.y + 1.0);
+            let column = figma_count(x1);
+            let row = figma_count(y1);
+            let corner = figma_both(x1, y1);
+            // Those of a third column and row, and past both edges with each
+            var column2 = 0.0;
+            var row2 = 0.0;
+            var right = 0.0;
+            var below = 0.0;
+            var last = 0.0;
+            let more = any(size > vec2(1.0));
+            if more {
+                let x2 = figma_past(x, first.x + 2.0);
+                let y2 = figma_past(y, first.y + 2.0);
+                column2 = figma_count(x2);
+                row2 = figma_count(y2);
+                right = figma_both(x2, y1);
+                below = figma_both(x1, y2);
+                last = figma_both(x2, y2);
+            }
+            sum = figma_texel(image, first) * (16.0 - column - row + corner);
+            sum += figma_texel(image, first + vec2(1.0, 0.0)) * (column - column2 - corner + right);
+            sum += figma_texel(image, first + vec2(0.0, 1.0)) * (row - row2 - corner + below);
+            sum += figma_texel(image, first + vec2(1.0, 1.0)) * (corner - right - below + last);
+            if more {
+                sum += figma_texel(image, first + vec2(2.0, 0.0)) * (column2 - right);
+                sum += figma_texel(image, first + vec2(2.0, 1.0)) * (right - last);
+                sum += figma_texel(image, first + vec2(0.0, 2.0)) * (row2 - below);
+                sum += figma_texel(image, first + vec2(1.0, 2.0)) * (below - last);
+                sum += figma_texel(image, first + vec2(2.0, 2.0)) * last;
+            }
+            return sum / 16.0;
+        }
+        // All loaded together, as one after another each waits for the last
         let raw0 = figma_load(image, x[0], y[0]);
         let raw1 = figma_load(image, x[1], y[1]);
         let raw2 = figma_load(image, x[2], y[2]);
         let raw3 = figma_load(image, x[3], y[3]);
-        let row0 = figma_colors(image, raw0, x[0], y[0]);
-        let row1 = figma_colors(image, raw1, x[1], y[1]);
-        let row2 = figma_colors(image, raw2, x[2], y[2]);
-        let row3 = figma_colors(image, raw3, x[3], y[3]);
-        sum = row0[0] + row0[1] + row0[2] + row0[3];
-        sum = sum + row1[0] + row1[1] + row1[2] + row1[3];
-        sum = sum + row2[0] + row2[1] + row2[2] + row2[3];
-        sum = sum + row3[0] + row3[1] + row3[2] + row3[3];
+        let four0 = figma_colors(image, raw0, x[0], y[0]);
+        let four1 = figma_colors(image, raw1, x[1], y[1]);
+        let four2 = figma_colors(image, raw2, x[2], y[2]);
+        let four3 = figma_colors(image, raw3, x[3], y[3]);
+        sum = four0[0] + four0[1] + four0[2] + four0[3];
+        sum = sum + four1[0] + four1[1] + four1[2] + four1[3];
+        sum = sum + four2[0] + four2[1] + four2[2] + four2[3];
+        sum = sum + four3[0] + four3[1] + four3[2] + four3[3];
         return sum / 16.0;
     }
+    let n = vec2<u32>(clamp(ceil(w), vec2(4.0), vec2(16.0)));
     for (var j = 0u; j < n.y; j += 1u) {
-        let oy = (f32(j) + 0.5) / f32(n.y) - 0.5;
+        let oy = vec4((f32(j) + 0.5) / f32(n.y) - 0.5);
         for (var k = 0u; k < n.x; k += 4u) {
             let ox = (vec4(f32(k), f32(k + 1u), f32(k + 2u), f32(k + 3u)) + 0.5) / f32(n.x) - 0.5;
             let x = figma_at(uv.x, dx.x, dy.x, ox, oy);
@@ -2302,7 +2386,7 @@ fn main(
                             }
                         }
                     }
-                    case IMAGE_QUALITY_HIGH, IMAGE_QUALITY_SILHOUETTE: {
+                    case IMAGE_QUALITY_HIGH, IMAGE_QUALITY_SILHOUETTE, IMAGE_QUALITY_SMOOTHED: {
                         // Ligma: each pixel's sampled before any is drawn, so
                         // their loads are in flight together
                         var sampled: array<vec4<f32>, PIXELS_PER_THREAD>;

@@ -4119,7 +4119,10 @@ impl<'a> Encoder<'a> {
             self.image_drawn(patches, transforms, placed, Kind::Image { key, width, brush: None }, skia);
         }
         if let Some((laid, px)) = pattern {
-            self.image_drawn(patches, transforms, None, Kind::Pattern { laid, px }, skia);
+            if let Some(at) = self.image_drawn(patches, transforms, None, Kind::Pattern { laid, px }, skia) {
+                // Ligma's shaders smooth its texels into each other for it
+                self.scene.encoding_mut().draw_data[at] |= 1 << 17;
+            }
         }
         if blended {
             self.pop();

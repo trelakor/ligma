@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Direct3D::ID3DDestructionNotifier;
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::super::super::committed;
-use super::super::super::draw::{pattern_shader, Img, Kit, BOX, TEXELS};
+use super::super::super::draw::{pattern_shader, Img, Kit, SMOOTHED, TEXELS};
 use super::super::super::present::Device;
 use super::super::super::shader_cache::{ASKED_NS, KEEPS};
 use super::super::super::validation;
@@ -99,7 +99,7 @@ fn few_texels_made_quickly() {
                 skia_safe::RuntimeEffect::make_for_shader(own, None).ok()
             };
             let mut kit = Kit::new();
-            (kit.boxed, kit.texels) = if few == 1 { (None, own(TEXELS)) } else { (own(BOX), None) };
+            (kit.smoothed, kit.texels) = if few == 1 { (None, own(TEXELS)) } else { (own(SMOOTHED), None) };
             let shader = pattern_shader(&kit, &tile, &skia_safe::Matrix::new_identity(), &skia_safe::Matrix::scale((0.7, 0.7)), 1.0).unwrap();
             let mut paint = skia_safe::Paint::default();
             paint.set_shader(shader).set_anti_alias(true);

@@ -2654,7 +2654,9 @@ pub(super) fn fitted((w, h): (u32, u32), width: f64) -> u32 {
 
 /// Smallest an image is kept at. Drawn with mipmaps, a copy halved down to
 /// it samples as the GPU's own smaller copies of a bigger one would, and
-/// far out hundreds of images show at a few pixels each
+/// far out hundreds of images show at a few pixels each. Figma stops halving
+/// earlier, between 201 and 375 pixels, and its images are a little crisper
+/// below that. Kept as big, those of a file of hundreds take 15 times this
 const IMAGE_FLOOR: f64 = 64.0;
 
 /// Times an image `longest` pixels on its longer side is halved to still
