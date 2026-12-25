@@ -682,6 +682,11 @@ struct Encoded {
 /// may take, leaving room for how they're packed
 const ATLAS_MOST: u64 = 8192 * 8192 * 3 / 4;
 
+/// Tiles drawn in part whose other parts show an image that's since been
+/// replaced, in tests
+#[cfg(test)]
+static OUTDATED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 #[cfg(not(test))]
 fn atlas_most() -> u64 {
     ATLAS_MOST
@@ -1689,6 +1694,9 @@ struct DrawnTile {
     soft: Vec<Rect>,
     resized: Vec<Rect>,
     coarse: Coarse,
+    /// The images it was drawn with and where, in units, by id
+    #[cfg(test)]
+    drew: Vec<(Rect, String, u32)>,
 }
 
 impl Coarse {
@@ -1700,7 +1708,7 @@ impl Coarse {
 
 impl DrawnTile {
     fn new(key: TileKey, tex: Arc<Tex>) -> DrawnTile {
-        DrawnTile { key, tex, stale: false, seen: false, dirt: Vec::new(), draft: false, soft: Vec::new(), resized: Vec::new(), coarse: Coarse::default() }
+        DrawnTile { key, tex, stale: false, seen: false, dirt: Vec::new(), draft: false, soft: Vec::new(), resized: Vec::new(), coarse: Coarse::default(), #[cfg(test)] drew: Vec::new() }
     }
 }
 
@@ -1733,6 +1741,9 @@ struct Tile {
     /// those once it's drawn again for something else
     resized: Vec<Rect>,
     coarse: Coarse,
+    /// The images it was drawn with and where, in units, by id
+    #[cfg(test)]
+    drew: Vec<(Rect, String, u32)>,
     /// Drawn by Vello, not Skia
     vello: bool,
     /// When it was drawn, see `Layer::drawn`
@@ -2131,6 +2142,8 @@ pub struct Painter {
     /// Where the last view drawn came out coarser, in its pixels, by how
     /// much, and the room it took
     coarse: (Vec<vello::kurbo::Rect>, (u32, u32), (u64, i32)),
+    #[cfg(test)]
+    images_drew: Vec<(vello::kurbo::Rect, String, u32)>,
     /// When Vello was started again after errors, to give up on it after
     /// a few close together
     vello_restarts: Vec<Instant>,
@@ -2494,6 +2507,8 @@ impl Painter {
             page_drawn: Default::default(),
             part_of: (0, 0),
             coarse: Default::default(),
+            #[cfg(test)]
+            images_drew: Vec::new(),
             blur_rows: 0,
             coarser_at: Default::default(),
             vello_restarts: Vec::new(),
@@ -4226,7 +4241,7 @@ impl Painter {
         }
         // Wrapped once, as Skia keeps track of a texture's state by the wrap
         let Some((tex, image)) = self.blank.clone() else { return false };
-        self.put_tile(key, Tile { image, tex, used: self.frame, counts: Counts::default(), stale: false, dirt: Vec::new(), seen: false, exact: true, draft: false, soft: Vec::new(), resized: Vec::new(), coarse: Coarse::default(), vello: true, drawn: 0 });
+        self.put_tile(key, Tile { image, tex, used: self.frame, counts: Counts::default(), stale: false, dirt: Vec::new(), seen: false, exact: true, draft: false, soft: Vec::new(), resized: Vec::new(), coarse: Coarse::default(), #[cfg(test)] drew: Vec::new(), vello: true, drawn: 0 });
         self.drew = true;
         self.dirty = true;
         true
@@ -4361,7 +4376,12 @@ impl Painter {
                 }
                 drop(surface);
                 let kept = had.as_ref().map(|(_, coarse)| coarse).filter(|coarse| !coarse.finer(now));
-                tiles.push(DrawnTile { coarse: self.coarse_in(&key, (left, top), kept), ..DrawnTile::new(key, tex) });
+                tiles.push(DrawnTile {
+                    coarse: self.coarse_in(&key, (left, top), kept),
+                    #[cfg(test)]
+                    drew: self.drew_in(&key, (left, top), had.is_some().then_some(&parts)),
+                    ..DrawnTile::new(key, tex)
+                });
             }
             let _ = self.gpu.context.flush_and_submit();
             let stats = match had.iter().flatten().count() {
@@ -4430,8 +4450,14 @@ impl Painter {
             drop(surface);
             let _ = self.gpu.context.flush_and_submit();
             let stats = format!("patched {}x{} at {},{} {stats}", part.width(), part.height(), part.left, part.top);
-            let coarse = self.coarse_in(&key, (left, top), None);
-            Ok(DrawnTiles { tiles: vec![DrawnTile { resized, coarse, ..DrawnTile::new(key, tex) }], first: key, renders: 0, fence: self.gpu.signal(), exact: true, counts, stats, started, submitted: started.elapsed(), span: (key.x, key.y, 1, 1) })
+            let tile = DrawnTile {
+                resized,
+                coarse: self.coarse_in(&key, (left, top), None),
+                #[cfg(test)]
+                drew: self.drew_in(&key, (left, top), Some(&vec![skia_safe::IRect::from_wh(part.width(), part.height())])),
+                ..DrawnTile::new(key, tex)
+            };
+            Ok(DrawnTiles { tiles: vec![tile], first: key, renders: 0, fence: self.gpu.signal(), exact: true, counts, stats, started, submitted: started.elapsed(), span: (key.x, key.y, 1, 1) })
         });
         match drawn {
             Ok(drawn) => self.await_check(drawn),
@@ -4481,6 +4507,49 @@ impl Painter {
             }
         }
         coarse
+    }
+
+    /// The images in tile `key` as it's just been drawn, from `corner`: all
+    /// of it, or only `parts` of that view, where one that's in the rest of
+    /// it has to be the very one the rest was drawn with
+    #[cfg(test)]
+    fn drew_in(&self, key: &TileKey, corner: (i32, i32), parts: Option<&Vec<skia_safe::IRect>>) -> Vec<(Rect, String, u32)> {
+        let (px, area) = (key.px(), key.area());
+        let mut drew = Vec::new();
+        if let (Some(parts), Some(tile)) = (parts, self.tiles.get(key)) {
+            for (at, image, id) in &tile.drew {
+                // As far as it shows: what it's drawn over is cut to its layer
+                let within = self.units.iter().map(|unit| unit.bounds).filter(|bounds| Rect::intersects2(bounds, at)).reduce(|mut all, bounds| {
+                    all.join(bounds);
+                    all
+                });
+                let mut at = *at;
+                if !within.is_some_and(|within| at.intersect(within)) {
+                    continue;
+                }
+                // Less than a 100th of a pixel is how it's been rounded
+                let (down, up) = (|v: f32| (v * px + 0.01).floor() as i32, |v: f32| (v * px - 0.01).ceil() as i32);
+                let on = skia_safe::IRect::from_ltrb(down(at.left) - corner.0, down(at.top) - corner.1, up(at.right) - corner.0, up(at.bottom) - corner.1);
+                let again: i32 = parts.iter().filter_map(|part| skia_safe::IRect::intersect(part, &on)).map(|part| part.width() * part.height()).sum();
+                if again >= on.width() * on.height() {
+                    continue;
+                }
+                let now = self.images.get(image).map(|img| (img.image.unique_id(), img.image.width(), img.stale));
+                if now.is_none_or(|(now, ..)| now != *id) {
+                    let why = format!("tile {},{} at {px} was drawn in parts {parts:?} from {corner:?}, and still has image {id} of {image} at {on:?}, now {now:?}", key.x, key.y);
+                    println!("OUTDATED {why}");
+                    OUTDATED.lock().unwrap().push(why);
+                }
+                drew.push((at, image.clone(), *id));
+            }
+        }
+        for (at, image, id) in &self.images_drew {
+            let mut at = Rect::from_ltrb((at.x0 as f32 + corner.0 as f32) / px, (at.y0 as f32 + corner.1 as f32) / px, (at.x1 as f32 + corner.0 as f32) / px, (at.y1 as f32 + corner.1 as f32) / px);
+            if at.intersect(area) && !drew.iter().any(|(had, other, was)| (had, other, was) == (&at, image, id)) {
+                drew.push((at, image.clone(), *id));
+            }
+        }
+        drew
     }
 
     /// Where what's drawn over `areas` is drawn from: there, and all that's
@@ -4601,13 +4670,16 @@ impl Painter {
             TILES_DRAWN[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             TILES_DRAWN[1].fetch_add(again as usize, std::sync::atomic::Ordering::Relaxed);
         }
-        for DrawnTile { key, tex, stale, seen, dirt, draft, soft, resized, coarse } in drawn.tiles {
+        for drawn_tile in drawn.tiles {
+            #[cfg(test)]
+            let drew = drawn_tile.drew;
+            let DrawnTile { key, tex, stale, seen, dirt, draft, soft, resized, coarse, .. } = drawn_tile;
             let Some(image) = gpu::images::borrow_texture_from(&mut self.gpu.context, &tex.backend(), SurfaceOrigin::TopLeft, ColorType::RGBA8888, AlphaType::Premul, None) else {
                 self.retire(tex);
                 continue;
             };
             self.vello_cant.remove(&key);
-            self.put_tile(key, Tile { image, tex, used: self.frame, counts: drawn.counts, stale, dirt, seen, exact, draft, soft, resized, coarse, vello: true, drawn: 0 });
+            self.put_tile(key, Tile { image, tex, used: self.frame, counts: drawn.counts, stale, dirt, seen, exact, draft, soft, resized, coarse, #[cfg(test)] drew, vello: true, drawn: 0 });
         }
         self.drew = true;
         self.dirty = true;
@@ -5338,6 +5410,10 @@ impl Painter {
                 }
                 counts += encoder.counts;
                 self.coarse.0 = std::mem::take(&mut encoder.coarse);
+                #[cfg(test)]
+                {
+                    self.images_drew = std::mem::take(&mut encoder.drew);
+                }
                 inexact = encoder.inexact;
                 skia_took = encoder.skia_took;
                 kinds = format!("{:?}", encoder.kinds);
@@ -10501,7 +10577,7 @@ impl Painter {
         if margin == 0 {
             self.scratch.push((margin, if msaa { 0 } else { ss }, scratch));
         }
-        Some(Tile { image, tex, used: self.frame, counts, stale: false, dirt: Vec::new(), seen: false, exact, draft: draft || blurry, soft: Vec::new(), resized: Vec::new(), coarse: Coarse::default(), vello: false, drawn: 0 })
+        Some(Tile { image, tex, used: self.frame, counts, stale: false, dirt: Vec::new(), seen: false, exact, draft: draft || blurry, soft: Vec::new(), resized: Vec::new(), coarse: Coarse::default(), #[cfg(test)] drew: Vec::new(), vello: false, drawn: 0 })
     }
 
     /// The color of the page, which what's right on it and blends blends

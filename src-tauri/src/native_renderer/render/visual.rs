@@ -166,6 +166,8 @@ fn check(test: &str, shown: &Picture, what: &str, expected: &Picture, allow: &Al
     if (shown.width, shown.height) != (expected.width, expected.height) {
         fail(test, &[("shown", shown), (what, expected)], &format!("{}x{}, and {what} is {}x{}", shown.width, shown.height, expected.width, expected.height));
     }
+    let outdated = std::mem::take(&mut *super::OUTDATED.lock().unwrap()).join("\n  ");
+    assert!(outdated.is_empty(), "{test}: {outdated}");
     let apart = shown.apart(expected, picture::LINE.min(allow.most));
     println!("{test} against {what}: {apart}");
     if !apart.within(allow) {

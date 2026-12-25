@@ -2854,6 +2854,9 @@ pub struct Encoder<'a> {
     pub asked: Asked,
     /// Where what it drew came out coarser for that, in the view's pixels
     pub coarse: Vec<kurbo::Rect>,
+    /// The images it drew and where, in the view's pixels, by id
+    #[cfg(test)]
+    pub drew: Vec<(kurbo::Rect, String, u32)>,
     /// Within a blur not drawn, which takes its place among the others all
     /// the same: what's sampled from another place comes out rounded
     /// otherwise
@@ -3019,6 +3022,8 @@ impl<'a> Encoder<'a> {
             shows: 2.0,
             pictures: Vec::new(),
             coarse: Vec::new(),
+            #[cfg(test)]
+            drew: Vec::new(),
             leaving: false,
             drawn: Vec::new(),
             shown: Vec::new(),
@@ -5491,12 +5496,19 @@ impl<'a> Encoder<'a> {
                     };
                     let drawn_before = self.drawn.len();
                     let coarse_before = self.coarse.len();
+                    #[cfg(test)]
+                    let drew_before = self.drew.len();
                     let was = std::mem::replace(&mut self.leaving, hidden);
                     self.put(plan, effects, source.encoding_mut(), to_slot, slot, depth + 1)?;
                     self.leaving = was;
                     if hidden {
                         Plan::patch(encoding, effect, nothing(), Affine::IDENTITY);
                         continue;
+                    }
+                    #[cfg(test)]
+                    if depth == 0 {
+                        let over = t.transform_rect_bbox(effect.bounds).intersect(view);
+                        self.drew[drew_before..].iter_mut().for_each(|(at, ..)| *at = over);
                     }
                     // What's in it shows all over it
                     if depth == 0 && (plan.coarser > 0 || self.coarse.len() > coarse_before) {
@@ -5590,6 +5602,8 @@ impl<'a> Encoder<'a> {
                     if self.coarser > 0 {
                         self.coarse.push(shown);
                     }
+                    #[cfg(test)]
+                    self.drew.push((shown, key.clone(), img.image.unique_id()));
                     let level = (level + self.coarser).min(12);
                     // Blurs' sources note each image they draw, to be drawn
                     // again once one changes
