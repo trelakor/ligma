@@ -258,13 +258,20 @@ fn images_far_out() {
         let look = Look::new(-50000.0, -30000.0, 0.0156, (1600, 1000));
         // Once its images are there
         open.start(look).rest(Till::Still);
-        *LINES.lock().unwrap() = Some(Vec::new());
-        open.start(look).rest(Till::Still);
-        let lines = LINES.lock().unwrap().take().unwrap_or_default();
-        let draws: Vec<Draw> = lines.iter().filter_map(|line| Draw::of(0, line, AGAIN, 2)).collect();
-        let [with, without] = [0, 1].map(|way| draws.iter().map(|draw| draw.ways[way]).sum::<f64>());
-        println!("images_far_out {} draws, {with:.3} ms, {without:.3} ms without images, {:.2} times", draws.len(), with / without);
-        assert!(!draws.is_empty() && with < without * most_longer, "{} draws took {with:.3} ms, and {without:.3} ms without images", draws.len());
+        // The middle one of a few, as others drawing on the GPU meanwhile can
+        // make any one of them slower
+        let mut times = [0; 5].map(|_| {
+            *LINES.lock().unwrap() = Some(Vec::new());
+            open.start(look).rest(Till::Still);
+            let lines = LINES.lock().unwrap().take().unwrap_or_default();
+            let draws: Vec<Draw> = lines.iter().filter_map(|line| Draw::of(0, line, AGAIN, 2)).collect();
+            assert!(!draws.is_empty(), "nothing drawn");
+            let [with, without] = [0, 1].map(|way| draws.iter().map(|draw| draw.ways[way]).sum::<f64>());
+            println!("images_far_out {} draws, {with:.3} ms, {without:.3} ms without images, {:.2} times", draws.len(), with / without);
+            with / without
+        });
+        times.sort_by(f64::total_cmp);
+        assert!(times[2] < most_longer, "took {times:.2?} times what it does without images, most {most_longer}");
     });
 }
 
