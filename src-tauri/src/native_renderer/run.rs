@@ -1710,7 +1710,7 @@ fn read_ring(tab: String, ring: crate::webview2::Shared) {
         }
         reading.push((tab.clone(), nudge.clone()));
     }
-    std::thread::spawn(move || {
+    crate::thread("native-ring", move || {
         // Figma's main thread waits on this one too when the ring's full
         ahead();
         let ring = ring;

@@ -150,7 +150,7 @@ fn state() -> &'static Mutex<State> {
 /// thread of its own
 pub fn start(app: &AppHandle) {
     let app = app.clone();
-    std::thread::spawn(move || loop {
+    crate::thread("mcp-files", move || loop {
         sync(&app);
         std::thread::sleep(CHECK_EVERY);
     });
@@ -183,7 +183,7 @@ fn sync(app: &AppHandle) {
         };
         let (app, file_info) = (app.clone(), connection.file.clone());
         let (connected, stop) = (connection.connected.clone(), connection.stop.clone());
-        std::thread::spawn(move || keep_connected(&app, &file_info, &connected, &stop));
+        crate::thread("mcp-file", move || keep_connected(&app, &file_info, &connected, &stop));
         state.connections.insert(file.key.clone(), connection);
     }
     let connected = state.connections.values().filter(|c| c.connected.load(Ordering::Relaxed)).count();

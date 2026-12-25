@@ -65,7 +65,7 @@ pub fn start(app: &AppHandle) {
     }
     let app = app.clone();
     let launched = Instant::now();
-    std::thread::spawn(move || loop {
+    crate::thread("updates", move || loop {
         // Once one is downloaded, wait for it to be installed
         if !std::mem::take(&mut skip_check) && app.state::<Pending>().0.lock().unwrap().is_none() {
             // Offline or no release reachable: try again next time

@@ -344,7 +344,7 @@ fn worker(app: &AppHandle, settings: &crate::settings::Settings) -> Option<Sende
     register_launch(app);
     let (tx, rx) = channel();
     let app = app.clone();
-    std::thread::spawn(move || run(&app, rx));
+    crate::thread("discord", move || run(&app, rx));
     Some(tx)
 }
 
