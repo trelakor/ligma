@@ -324,12 +324,23 @@ const CHECKS = async () => {
     await until(() => spot.querySelector("[data-ligma-3d-bar]"), "no Edit 3D in one drawn again");
     const { length } = document.querySelectorAll("[data-ligma-3d-bar]");
     is(length, 1, "buttons");
-    spot.innerHTML =
-      '<div data-testid="paint-picker-v2-modal"><fieldset value="IMAGE"></fieldset><div class="image_settings_modal--settingsButtons--a"><span><button aria-label="Rotate"><svg></svg></button></span></div></div>';
-    await until(() => spot.querySelector("[data-ligma-adjustments]"), "no Adjustments in the picker");
-    spot.querySelector("fieldset").setAttribute("value", "SOLID");
-    spot.append(document.createElement("i"));
-    await until(() => !spot.querySelector("[data-ligma-adjustments]"), "it's still there for a color");
+    // As Figma named the buttons before, and as it doesn't now
+    const pickers = {
+      older: '<div class="image_settings_modal--settingsButtons--a"><span><button aria-label="Rotate"><svg></svg></button></span></div>',
+      newer:
+        '<div class="image_settings_modal--modalNoPadding"><div><div><span><button>Fill</button></span></div><div><span><button aria-label="Rotate" data-tooltip="Rotate"><span></span></button></span></div></div><div class="image_settings_modal--imageContainer--a"><div><button data-tooltip="Upload">Upload</button></div></div></div>',
+    };
+    for (const [name, buttons] of Object.entries(pickers)) {
+      spot.innerHTML = `<div data-testid="paint-picker-v2-modal"><fieldset value="IMAGE"></fieldset>${buttons}</div>`;
+      await until(() => spot.querySelector("[data-ligma-adjustments]"), `no Adjustments in the ${name} picker`);
+      is(spot.querySelector("[data-ligma-adjustments]").parentElement.nextElementSibling?.firstElementChild.getAttribute("aria-label"), "Rotate", `what's right of it in the ${name} picker`);
+      spot.append(document.createElement("i"));
+      await wait(50);
+      is(spot.querySelectorAll("[data-ligma-adjustments]").length, 1, `how many in the ${name} picker`);
+      spot.querySelector("fieldset").setAttribute("value", "SOLID");
+      spot.append(document.createElement("i"));
+      await until(() => !spot.querySelector("[data-ligma-adjustments]"), `it's still there for a color in the ${name} picker`);
+    }
     spot.replaceChildren();
     window.figma.currentPage.selection = [];
     await wait(50);
