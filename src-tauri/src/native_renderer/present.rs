@@ -1172,6 +1172,15 @@ pub type Tap = Box<dyn FnMut(Presented) + Send>;
 /// took to draw, while a bench watches
 #[cfg(test)]
 pub static SHOWN: Mutex<Option<Vec<(Instant, u64, Duration)>>> = Mutex::new(None);
+/// When each was, and the latest frame whose changes were in it, as one
+/// whose change isn't drawn in `EDIT_HOLD` is presented without. Then what
+/// was drawn, by its serial, as what a change leaves the same isn't
+/// presented again
+#[cfg(test)]
+pub static CHANGES_SHOWN: Mutex<Option<Vec<(Instant, u64, u64)>>> = Mutex::new(None);
+/// The serial of the last drawn to be presented
+#[cfg(test)]
+pub static HANDED_OVER: AtomicU64 = AtomicU64::new(0);
 
 /// What the window shows from now on
 #[cfg(test)]
@@ -2643,6 +2652,9 @@ impl Screen {
         #[cfg(test)]
         if let Some(shown) = SHOWN.lock().unwrap().as_mut() {
             shown.push((Instant::now(), seq, rendered));
+            if let Some(changes) = CHANGES_SHOWN.lock().unwrap().as_mut() {
+                changes.push((Instant::now(), snapshot.changes, snapshot.serial));
+            }
             super::span::end(Duration::from_millis(1), Duration::ZERO);
             super::span::begin();
         }

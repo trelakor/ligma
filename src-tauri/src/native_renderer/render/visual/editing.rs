@@ -12,11 +12,11 @@ use std::time::{Duration, Instant};
 
 use skia_safe::Rect;
 
-use super::super::super::present::SHOWN;
+use super::super::super::present::{CHANGES_SHOWN, HANDED_OVER, SHOWN};
 use super::super::super::rt::Value;
 use super::super::super::span::{Timed, PASSES};
 use super::super::super::tree::TOLD_APART;
-use super::super::{Painter, EDITS_LAST, TILES_DRAWN, WORK};
+use super::super::{Counted, Painter, COUNTED, EDITS_LAST, FRAMES_FOR_DRAWING, TILES_DRAWN, WORK};
 use super::memory::gpu_used;
 use super::page::{Fields, Page};
 use super::picture::Picture;
@@ -362,13 +362,34 @@ fn differ(a: &Picture, b: &Picture) -> usize {
     tiles.len()
 }
 
+/// Keeps when each change is shown from now on
+fn watch() {
+    SHOWN.lock().unwrap().replace(Vec::new());
+    CHANGES_SHOWN.lock().unwrap().replace(Vec::new());
+}
+
+/// Waits till all that's drawn is on screen, and takes when each change was:
+/// with all of it drawn, the thread that shows it may be about to
+fn shown_till_rest(stage: &Stage) -> Vec<(Instant, u64)> {
+    stage.rest(Till::Shown);
+    let start = Instant::now();
+    let last = || CHANGES_SHOWN.lock().unwrap().as_ref().and_then(|shown| shown.last().map(|(.., serial)| *serial));
+    while last() != Some(HANDED_OVER.load(Ordering::SeqCst)) {
+        assert!(start.elapsed() < Duration::from_secs(5), "the last drawn is never shown");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    SHOWN.lock().unwrap().take();
+    CHANGES_SHOWN.lock().unwrap().take().unwrap_or_default().into_iter().map(|(at, seq, _)| (at, seq)).collect()
+}
+
 fn played(what: &str, stage: &mut Stage, frames: &[Vec<u8>], every: Duration, look: Look) {
     let counts = || [&TILES_DRAWN[0], &WORK[0], &WORK[1], &WORK[2]].map(|count| count.load(Ordering::Relaxed));
     let (before, ran_out) = (counts(), RAN_OUT.load(Ordering::Relaxed));
     PASSES.lock().unwrap().replace(Vec::new());
-    SHOWN.lock().unwrap().replace(Vec::new());
+    watch();
     let (stop, most) = (AtomicBool::new(false), AtomicU64::new(0));
     let mut sent = Vec::new();
+    let mut shown = Vec::new();
     let began = Instant::now();
     std::thread::scope(|scope| {
         scope.spawn(|| {
@@ -384,21 +405,20 @@ fn played(what: &str, stage: &mut Stage, frames: &[Vec<u8>], every: Duration, lo
             next += every;
             std::thread::sleep(next.saturating_duration_since(Instant::now()));
         }
-        stage.rest(Till::Shown);
+        shown = shown_till_rest(stage);
         stop.store(true, Ordering::Relaxed);
     });
     let took = began.elapsed();
     let edited = counts();
     let passes: Vec<Timed> = PASSES.lock().unwrap().take().unwrap_or_default().into_iter().filter(|pass| pass.thread == "native-render").collect();
-    let shown = SHOWN.lock().unwrap().take().unwrap_or_default();
     let ms = |took: Duration| took.as_secs_f64() * 1000.0;
     let mut late = Vec::new();
     let mut on = shown.iter().peekable();
     for (seq, at) in &sent {
-        while on.next_if(|(_, shown, _)| shown < seq).is_some() {}
+        while on.next_if(|(_, shown)| shown < seq).is_some() {}
         late.extend(on.peek().map(|(on, ..)| ms(on.saturating_duration_since(*at))));
     }
-    let seen: std::collections::HashSet<u64> = shown.iter().map(|(_, seq, _)| *seq).filter(|seq| *seq >= sent[0].0).collect();
+    let seen: std::collections::HashSet<u64> = shown.iter().map(|(_, seq)| *seq).filter(|seq| *seq >= sent[0].0).collect();
     let mut steps: BTreeMap<&str, f64> = BTreeMap::new();
     let mut applied = Vec::new();
     for pass in &passes {
@@ -411,7 +431,7 @@ fn played(what: &str, stage: &mut Stage, frames: &[Vec<u8>], every: Duration, lo
     }
     if std::env::var_os("LIGMA_VISUAL_TIMELINE").is_some() {
         let since = |at: Instant| ms(at.saturating_duration_since(began));
-        let mut lines: Vec<(f64, String)> = shown.iter().map(|(at, seq, _)| (since(*at), format!("SHOWN {}", *seq as i64 - sent[0].0 as i64))).collect();
+        let mut lines: Vec<(f64, String)> = shown.iter().map(|(at, seq)| (since(*at), format!("SHOWN {}", *seq as i64 - sent[0].0 as i64))).collect();
         for pass in passes.iter().filter(|pass| ms(pass.took) > 0.2) {
             let mut steps: Vec<_> = pass.steps.iter().collect();
             if ms(pass.took) > 40.0 {
@@ -437,6 +457,31 @@ fn played(what: &str, stage: &mut Stage, frames: &[Vec<u8>], every: Duration, lo
     println!("  {}", steps.iter().take(14).map(|(name, took)| format!("{name} {:.2}", took / settles)).collect::<Vec<_>>().join(", "));
 }
 
+/// Waits till it's this one's turn of two builds timed side by side, each
+/// edit by one then the other, then the other way around, and returns what
+/// gives it to the next once dropped. `LIGMA_VISUAL_TURN` is a file they
+/// share, `|`, and 0 or 1
+fn turn() -> Option<impl Drop> {
+    struct Turn(String, usize);
+    impl Drop for Turn {
+        fn drop(&mut self) {
+            std::fs::write(&self.0, format!("{}.", self.1 + 1)).unwrap();
+        }
+    }
+    let turn = std::env::var("LIGMA_VISUAL_TURN").ok()?;
+    let (file, me) = turn.split_once('|').unwrap();
+    let start = Instant::now();
+    loop {
+        // Whole once it ends in a period
+        let now = std::fs::read_to_string(file).ok().and_then(|now| now.strip_suffix('.')?.parse::<usize>().ok());
+        if let Some(now) = now.filter(|now| ((now + 1) / 2 % 2).to_string() == me) {
+            return Some(Turn(file.into(), now));
+        }
+        assert!(start.elapsed() < Duration::from_secs(120), "the other build stopped");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 #[ignore = "only says how long things take"]
 fn times() {
@@ -459,11 +504,15 @@ fn times() {
     println!("{} nodes", scene.page.len());
     let mut stage = Stage::open(&fixture, true, None);
     let views = std::env::var("LIGMA_VISUAL_VIEWS").unwrap_or("far near".into());
-    for (number, (mut page, edit)) in edits(&scene, &only, STEPS).into_iter().enumerate() {
+    let rounds = std::env::var("LIGMA_VISUAL_ROUNDS").ok().and_then(|rounds| rounds.parse().ok()).unwrap_or(1);
+    let edits = edits(&scene, &only, STEPS);
+    for (number, (page, edit)) in (0..rounds).flat_map(|_| &edits).enumerate() {
+        let mut page = page.clone();
         for (view, look) in [("far", scene.look), ("near", edit.near)] {
             if !views.contains(view) {
                 continue;
             }
+            let _turn = turn();
             // A fraction of a pixel in, as it is at most displays' scales
             let look = if std::env::var_os("LIGMA_VISUAL_ON_PIXELS").is_some() { look } else { look.moved(0.2, 0.4) };
             stage.tab(&format!("{view} {number}")).send(&page.whole(), |header| look.put(header));
@@ -593,3 +642,37 @@ fn whats_brought_forward_is_shown_as_an_edit() {
     assert_eq!(tiles, 0, "tiles drawn for each step before it's shown");
 }
 
+/// Changes that took longer to take in than to come were all taken in
+/// before any was drawn, so nothing showed till they stopped, and what was
+/// drawn between them wasn't shown before more were taken in. As many are
+/// as drawing them is worth, so the last isn't held up by it for long
+#[test]
+fn changes_that_pile_up_are_shown_meanwhile() {
+    super::close();
+    let (fixture, scene) = small();
+    let mut stage = Stage::open(&fixture, true, None);
+    // Drawn into part of the view, and as all of it
+    for only in ["layer", "background", "thousands"] {
+        for (mut page, edit) in edits(&scene, only, STEPS) {
+            stage.tab(edit.name).send(&page.whole(), |header| edit.near.put(header));
+            stage.still();
+            for frame in &edit.first {
+                stage.send(frame, |header| edit.near.put(header));
+            }
+            stage.still();
+            EDITS_LAST.lock().unwrap().replace(Instant::now());
+            watch();
+            let millis = Duration::from_millis;
+            COUNTED.lock().unwrap().replace(Counted { change: millis(3), draw: millis(3), hold: true, passes: Vec::new() });
+            for frame in &edit.steps {
+                stage.send(frame, |header| edit.near.put(header));
+            }
+            COUNTED.lock().unwrap().as_mut().unwrap().hold = false;
+            shown_till_rest(&stage);
+            EDITS_LAST.lock().unwrap().take();
+            let passes = COUNTED.lock().unwrap().take().unwrap().passes;
+            let expected = vec![(FRAMES_FOR_DRAWING, true); edit.steps.len() / FRAMES_FOR_DRAWING as usize];
+            assert_eq!(passes, expected, "{}: changes each pass took in, and whether they were handed over before more were", edit.name);
+        }
+    }
+}

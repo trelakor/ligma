@@ -815,6 +815,21 @@ static WORK: [std::sync::atomic::AtomicUsize; 6] = [const { std::sync::atomic::A
 /// to draw, as where the processor draws it takes longer than one lasts
 #[cfg(test)]
 static EDITS_LAST: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+/// Times said for those measured, so what a pass takes in goes by neither
+/// the computer nor what else runs on it
+#[cfg(test)]
+static COUNTED: std::sync::Mutex<Option<Counted>> = std::sync::Mutex::new(None);
+#[cfg(test)]
+struct Counted {
+    /// Time taking in a change is said to take, and drawing it
+    change: Duration,
+    draw: Duration,
+    /// None is taken in yet, so those sent meanwhile pile up
+    hold: bool,
+    /// Changes each pass that had any took in, and whether all of them were
+    /// drawn and handed over to be shown by its end
+    passes: Vec<(u32, bool)>,
+}
 /// Why a tile isn't drawn yet: its units are encoded over several passes
 const UNFINISHED: &str = "units encoded in part";
 /// How long a pass encodes units for tiles at most, past which those made
@@ -1249,6 +1264,13 @@ const MAKE_SMALLER_A_PASS: Duration = Duration::from_millis(4);
 /// Time a pass of the render thread spends at most taking in images that
 /// came, past the first, the rest left for the passes after
 const IMAGES_A_PASS: Duration = Duration::from_millis(6);
+
+/// Time a pass of the render thread spends taking in changes that come
+/// while it does at least, past which those still to come wait for the next
+const FRAMES_A_PASS: Duration = Duration::from_millis(8);
+/// Or this many times as long as the pass before took to draw, if that's
+/// longer, so showing them on the way holds up the last by little
+const FRAMES_FOR_DRAWING: u32 = 8;
 
 /// Images are kept as big as they were ever needed, which drawn with
 /// mipmaps shows the same as a smaller copy, till together they pass this
@@ -2596,6 +2618,8 @@ impl Painter {
         let mut next: Option<Duration> = Some(Duration::ZERO);
         // Time busy, passes and the slowest this second, while tracing
         let mut second = (Duration::ZERO, 0u32, Duration::ZERO, Instant::now());
+        // Time the pass before took but for taking in changes
+        let mut drawing = Duration::ZERO;
         loop {
             if tracing() || super::span::watched() {
                 super::span::begin();
@@ -2647,8 +2671,15 @@ impl Painter {
                 }
             };
             let idle = waiting.elapsed();
-            #[cfg(test)]
             let busy = Instant::now();
+            // Changes that take longer to take in than to come had it take
+            // them in till they stopped, and none shown till then. So past
+            // a while of them, those yet to come wait till those here are
+            // drawn and shown
+            let most = FRAMES_A_PASS.max(drawing * FRAMES_FOR_DRAWING);
+            #[cfg(test)]
+            let most = COUNTED.lock().unwrap().as_ref().map_or(most, |counted| FRAMES_A_PASS.max(counted.draw * FRAMES_FOR_DRAWING));
+            let (mut on_frames, mut enough) = (Duration::ZERO, false);
             let mut message = held.pop_front();
             held.extend(first);
             if message.is_none() {
@@ -2668,7 +2699,7 @@ impl Painter {
                 while let Some(one) = message {
                     if self.holds_up(&one) {
                         self.held.push_back(one);
-                        message = held.pop_front().or_else(|| messages.try_recv().ok());
+                        message = held.pop_front().or_else(|| if enough { None } else { messages.try_recv().ok() });
                         continue;
                     }
                     // What waited till now came before it, such as the last
@@ -2695,10 +2726,24 @@ impl Painter {
                             self.handle(one);
                             on_images += started.elapsed();
                         }
-                    } else if !self.handle(one) {
-                        return;
+                    } else {
+                        let frame = matches!(one, Msg::Frame(..)).then(Instant::now);
+                        // Nor while the GPU's at the last, which nothing's
+                        // drawn after till it's done
+                        #[cfg(test)]
+                        while frame.is_some() && COUNTED.lock().unwrap().as_ref().is_some_and(|counted| counted.hold || self.whole_busy()) {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        if !self.handle(one) {
+                            return;
+                        }
+                        let took = frame.map_or(Duration::ZERO, |started| started.elapsed());
+                        #[cfg(test)]
+                        let took = COUNTED.lock().unwrap().as_ref().filter(|_| frame.is_some()).map_or(took, |counted| counted.change);
+                        on_frames += took;
                     }
-                    message = held.pop_front().or_else(|| messages.try_recv().ok());
+                    enough = on_frames >= most;
+                    message = held.pop_front().or_else(|| if enough { None } else { messages.try_recv().ok() });
                 }
                 self.settle_units();
             }
@@ -2723,9 +2768,9 @@ impl Painter {
                 next = Some(next.map_or(UNCHECKED_LOOK, |next| next.min(UNCHECKED_LOOK)));
             }
             self.unfinished = next.is_some();
-            // With nothing more to draw at once, the whole view Vello drew
-            // last is shown once it's drawn
-            if next != Some(Duration::ZERO) && self.unchecked.is_some() && !self.unchecked_busy() {
+            // With nothing more to draw at once, or more changes to take in
+            // first, the whole view Vello drew last is shown once it's drawn
+            if (next != Some(Duration::ZERO) || enough) && self.unchecked.is_some() && !self.unchecked_busy() {
                 self.settle_unchecked();
             }
             self.publish();
@@ -2801,6 +2846,12 @@ impl Painter {
                 }
             }
             self.dirty = next == Some(Duration::ZERO);
+            drawing = busy.elapsed().saturating_sub(on_frames);
+            #[cfg(test)]
+            if let Some(counted) = COUNTED.lock().unwrap().as_mut().filter(|_| !on_frames.is_zero()) {
+                let count = on_frames.as_micros() / counted.change.as_micros();
+                counted.passes.push((count as u32, self.changes_drawn >= self.seq));
+            }
             #[cfg(test)]
             PASSES.lock().unwrap().push(busy.elapsed().as_secs_f64() * 1000.0);
             #[cfg(test)]
@@ -6581,6 +6632,8 @@ impl Painter {
             tab: self.tab.clone(),
             edits: self.edits,
         };
+        #[cfg(test)]
+        super::present::HANDED_OVER.store(self.serial, std::sync::atomic::Ordering::SeqCst);
         let snapshot = Arc::new(snapshot);
         // All of the view up to date in it, kept for the present thread apart
         // from the latest, which may be the next moment one that isn't,
