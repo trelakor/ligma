@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use skia_safe::Rect;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HANDLE, HMODULE};
+use windows::Win32::Foundation::HMODULE;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleExW, GetModuleHandleW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT};
 use windows::Win32::System::Threading::GetCurrentThread;
 
@@ -546,7 +546,7 @@ static BEGUN: AtomicUsize = AtomicUsize::new(0);
 
 #[link(name = "ntdll")]
 extern "system" {
-    fn NtQueryInformationThread(thread: HANDLE, class: u32, into: *mut usize, length: u32, needed: *mut u32) -> i32;
+    fn NtQueryInformationThread(thread: *mut c_void, class: u32, into: *mut c_void, length: u32, needed: *mut u32) -> i32;
 }
 
 /// Called by Windows on each thread as it begins and ends
@@ -561,7 +561,7 @@ unsafe extern "system" fn begins(_: *mut c_void, reason: u32, _: *mut c_void) {
         return;
     }
     let (mut start, mut within) = (0usize, HMODULE::default());
-    NtQueryInformationThread(GetCurrentThread(), WIN32_START_ADDRESS, &mut start, size_of::<usize>() as u32, std::ptr::null_mut());
+    NtQueryInformationThread(GetCurrentThread().0, WIN32_START_ADDRESS, (&raw mut start).cast(), size_of::<usize>() as u32, std::ptr::null_mut());
     let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
     let _ = GetModuleHandleExW(flags, PCWSTR(start as *const u16), &mut within);
     if GetModuleHandleW(None).is_ok_and(|own| own == within) {
