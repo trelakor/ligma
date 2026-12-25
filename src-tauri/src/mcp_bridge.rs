@@ -860,6 +860,13 @@ pub const PANEL_JS: &str = r##"(() => {
   const style = document.createElement("style");
   style.textContent = `
     ${ANCHOR}:not([data-ligma-mcp]) { display: none !important; }
+    .ligma-mcp-own { border-bottom: 1px solid var(--color-border); color: var(--color-text); }
+    .ligma-mcp-own-row { display: flex; align-items: center; height: 40px; padding-right: 8px; }
+    .ligma-mcp-own-title { display: flex; flex: 1; align-items: center; min-width: 0; height: 100%; font-weight: 550; }
+    .ligma-mcp-own .ligma-mcp-chevron { width: 16px; height: 16px; }
+    .ligma-mcp-own-row button { all: unset; width: 24px; height: 24px; border-radius: 5px; color: var(--color-icon); }
+    .ligma-mcp-own-row button:hover { background: var(--color-bg-hover); }
+    .ligma-mcp-own-row button:focus-visible { outline: 1px solid var(--color-border-selected); }
     [data-ligma-mcp] .ligma-mcp-list { display: flex; flex-direction: column; padding: 0 8px 8px; }
     [data-ligma-mcp] .ligma-mcp-list[hidden], [data-ligma-mcp][data-collapsed] .ligma-mcp-list { display: none; }
     [data-ligma-mcp] .ligma-mcp-rows { display: flex; flex-direction: column; }
@@ -920,6 +927,7 @@ pub const PANEL_JS: &str = r##"(() => {
   // Figma's own section, copied as it's first seen so ours looks the same,
   // with its heading, chip and button
   let template = null;
+  let made = 0;
   let root = null;
   let chip = null;
   let chipHolder = null;
@@ -934,6 +942,14 @@ pub const PANEL_JS: &str = r##"(() => {
     render();
   };
   const named = (section) => [...section.querySelectorAll("i18n-text, span")].find((node) => node.childElementCount === 0 && node.textContent.trim() === "MCP");
+  // A heading like those of Figma's sections, for when it has none to copy
+  const own = () => {
+    const section = element("div", "ligma-mcp-own");
+    section.innerHTML = `<div class="ligma-mcp-own-row"><div class="ligma-mcp-own-title">
+      <span class="ligma-mcp-chevron" aria-hidden="true"><svg width="16" height="16" fill="none" viewBox="0 0 16 16"><path d="m7 5.75 2.25 2.25L7 10.25" stroke="currentColor"/></svg></span><span>MCP</span>
+    </div><button type="button"><svg width="24" height="24" fill="none" viewBox="0 0 24 24"><path d="M12 6.5v11M6.5 12h11" stroke="currentColor"/></svg></button></div>`;
+    return section;
+  };
   const build = () => {
     if (root || !template) return;
     root = template.cloneNode(true);
@@ -963,7 +979,7 @@ pub const PANEL_JS: &str = r##"(() => {
     }
     // The heading opens and closes the section, with the chevron Figma's
     // collapsible sections show beside it on hover
-    heading = root.querySelector('[class*="panel_title--panelTitle"]');
+    heading = root.querySelector('.ligma-mcp-own-title, [class*="panel_title--panelTitle"]');
     const chevron = root.querySelector('[class*="collapsible_panel--icon"]');
     if (chevron) {
       chevron.classList.remove(...[...chevron.classList].filter((name) => name.includes("hiddenIcon")));
@@ -1147,11 +1163,12 @@ pub const PANEL_JS: &str = r##"(() => {
     }
     if (!style.isConnected) (document.head ?? document.documentElement).append(style);
     const anchor = window.__ligmaDom.find(`${ANCHOR}:not([data-ligma-mcp])`);
-    // Figma's may show a card about agents instead, which isn't one to take
-    // after, and has no button yet while it's loading, so ours is made again
-    // once it does
-    if (anchor && !template?.querySelector("button") && named(anchor) && (!template || anchor.querySelector("button"))) {
-      template = anchor.cloneNode(true);
+    // Figma's has no button yet while it's loading, and may show a card about
+    // agents instead, so ours is made again once there's a better one
+    const better = !anchor ? 0 : !named(anchor) ? 2 : anchor.querySelector("button") ? 3 : 1;
+    if (better > made) {
+      made = better;
+      template = better === 2 ? own() : anchor.cloneNode(true);
       // What says it's loading would turn for good, and the whole page be
       // drawn again for every frame of that
       for (const loading of template.querySelectorAll('[role="status"]')) loading.remove();

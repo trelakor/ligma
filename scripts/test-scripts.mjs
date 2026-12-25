@@ -366,16 +366,18 @@ const CHECKS = async () => {
     };
     // One that turns for good would have the page drawn again all the while
     const turning = () => ours().getAnimations({ subtree: true }).length;
-    figmas("<span>Set up agents</span><button></button>");
-    await frame();
-    await frame();
-    is(!!ours(), false, "made after the card about agents");
     document.head.insertAdjacentHTML("beforeend", "<style>@keyframes turn { to { transform: rotate(1turn) } } .turns { animation: turn 1s linear infinite }</style>");
     figmas('<span>MCP</span><div role="status" class="turns">Loading</div>');
     await until(ours, "it isn't there while Figma's is loading");
     is(turning(), 0, "it says it's loading for good");
+    figmas("<span>Set up agents</span><button></button>");
+    await until(() => ours()?.querySelector("button"), "it isn't there while Figma shows a card about agents");
+    is(ours().textContent.includes("Set up agents"), false, "made after the card");
+    is(!!ours().querySelector('[role="button"]') && ours().textContent.includes("Ligma MCP"), true, "it has a heading of its own");
     figmas("<span>MCP</span><button></button>");
+    await until(() => !ours()?.querySelector(".ligma-mcp-own-row"), "it isn't made after Figma's once that's there");
     await until(() => ours()?.querySelector("button"), "it has no button once Figma's has loaded");
+    is(ours().textContent.includes("Ligma MCP"), true, "it's named");
     is(document.querySelectorAll("[data-ligma-mcp]").length, 1, "how many there are");
     await until(() => ours()?.previousElementSibling === panel.lastElementChild.previousElementSibling && ours(), "it isn't after Figma's");
     panel.querySelector("[data-onboarding-key]").remove();
