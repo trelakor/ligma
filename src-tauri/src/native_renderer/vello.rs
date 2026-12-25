@@ -149,6 +149,31 @@ struct Held {
 struct Barriers {
     allocators: Vec<(windows::Win32::Graphics::Direct3D12::ID3D12CommandAllocator, u64)>,
     list: Option<windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList>,
+    /// The textures each value's were of. Neither they nor the queue hold
+    /// them, and where the render after fails, nothing copies them that does
+    held: Vec<(u64, Vec<ID3D12Resource>)>,
+    /// Passes the last value sent once they're done
+    fence: ID3D12Fence,
+    sent: u64,
+}
+
+impl Barriers {
+    /// Lets go of the textures of those the GPU's past
+    fn tidy(&mut self) {
+        if !self.held.is_empty() {
+            let done = unsafe { self.fence.GetCompletedValue() };
+            self.held.retain(|(value, _)| *value > done);
+        }
+    }
+}
+
+impl Drop for Barriers {
+    /// Waits for them, as when Vello stops after an error
+    fn drop(&mut self) {
+        if unsafe { self.fence.GetCompletedValue() } < self.sent {
+            let _ = unsafe { self.fence.SetEventOnCompletion(self.sent, Default::default()) };
+        }
+    }
 }
 
 unsafe impl Send for Held {}
@@ -411,8 +436,10 @@ impl Vello {
             let handle = shared_handle(skia, &skia_fence.cast().map_err(|error| error.to_string())?)?;
             Ok(Shared { skia: skia_fence, vello: open(&raw, handle)? })
         };
+        let atlas_drawn = fence("atlas fence")?;
         Ok(Self {
-            atlas_drawn: fence("atlas fence")?,
+            barriers: Barriers { allocators: Vec::new(), list: None, held: Vec::new(), fence: atlas_drawn.skia.clone(), sent: 0 },
+            atlas_drawn,
             view_drawn: fence("view fence")?,
             device,
             queue,
@@ -437,7 +464,6 @@ impl Vello {
             parts: HashMap::new(),
             patterns: HashMap::new(),
             kept_pictures: std::time::Instant::now(),
-            barriers: Barriers { allocators: Vec::new(), list: None },
             skia: SendDevice(skia.clone()),
             blurrer: Some(blurrer),
             blurred: Vec::new(),
@@ -577,6 +603,7 @@ impl Vello {
         let value = self.signalled;
         self.ready(skia_queue, pictures, value)?;
         unsafe { skia_queue.Signal(&self.atlas_drawn.skia, value) }.map_err(|error| format!("signal: {error}"))?;
+        self.barriers.sent = value;
         let out_texture = self.wrap(self.out.as_ref().ok_or("no target")?, wgpu::TextureUsages::STORAGE_BINDING);
         let textures: Vec<wgpu::Texture> = (0..pages.min(self.pages.len())).map(|index| self.wrap(&self.pages[index].target, wgpu::TextureUsages::COPY_SRC)).collect();
         for (image, page, x, y) in &plan.skia {
@@ -1006,6 +1033,7 @@ impl Vello {
     /// drawn for long
     pub fn release(&mut self, images: &HashMap<String, Img>) {
         self.drop_pictures(images);
+        self.barriers.tidy();
         self.trim();
         self.renderer.free_spare();
     }
@@ -1104,8 +1132,9 @@ impl Vello {
     }
 
     /// Frees what's been let go of that the GPU's done with
-    pub fn collect(&self) {
+    pub fn collect(&mut self) {
         let _ = self.device.poll(wgpu::PollType::Poll);
+        self.barriers.tidy();
     }
 
     /// How many each of its long-lived maps and lists has
@@ -1151,13 +1180,14 @@ impl Vello {
     fn ready(&mut self, skia_queue: &ID3D12CommandQueue, keys: &[(String, u32)], value: u64) -> Result<(), String> {
         let _span = super::span::span("vello ready");
         use windows::Win32::Graphics::Direct3D12::*;
-        let mut barriers = Vec::new();
+        let (mut barriers, mut held) = (Vec::new(), Vec::new());
         for key in keys {
             let Some(picture) = self.pictures.get_mut(key) else { continue };
             let Some(info) = picture.backend.d3d_texture_resource_info() else { continue };
             if info.resource_state != D3D12_RESOURCE_STATE_COPY_SOURCE {
                 barriers.push(unsafe { super::committed::transition(&picture.resource, info.resource_state, D3D12_RESOURCE_STATE_COPY_SOURCE) });
                 picture.backend.set_d3d_resource_state(D3D12_RESOURCE_STATE_COPY_SOURCE.0);
+                held.push(picture.resource.clone());
             }
         }
         if barriers.is_empty() {
@@ -1197,6 +1227,7 @@ impl Vello {
             let transition = std::mem::ManuallyDrop::into_inner(unsafe { barrier.Anonymous.Transition });
             std::mem::forget(transition.pResource);
         }
+        self.barriers.held.push((value, held));
         Ok(())
     }
 

@@ -75,7 +75,8 @@ impl Behind {
 
 /// An image Skia lets go of while the GPU's yet to copy it for Vello keeps
 /// its memory till it has, its heap too where it shares one. So does one
-/// Vello has already, only made ready to be copied
+/// Vello has already, only made ready to be copied, and one it never copies
+/// as its device is lost
 #[test]
 fn images_let_go_of_under_way() {
     let mut gpu = Gpu::new(&Device::open().unwrap(), 64, 64).unwrap();
@@ -89,7 +90,7 @@ fn images_let_go_of_under_way() {
     };
     // Each in heaps of another size, enough of them for a heap left empty to
     // be let go of
-    for (side, had) in [(32, false), (256, false), (32, true), (256, true)] {
+    for (side, had, lost) in [(32, false, false), (256, false, false), (32, true, false), (256, true, false), (32, true, true)] {
         let mut images: HashMap<String, Img> = (0..40).map(|at| (at.to_string(), smaller(&mut gpu, side))).collect();
         let mut scene = vello::Scene::new();
         let mut pictures = Vec::new();
@@ -114,7 +115,11 @@ fn images_let_go_of_under_way() {
             unsafe { notifier.RegisterDestructionCallback(Some(gone), std::ptr::null()) }.unwrap();
         }
         let behind = Behind::hold(&gpu);
-        vello.render(&gpu.device, &gpu.queue, &scene, 256, 256, 0, &pictures, &Plan::new(), Kept::NOT).unwrap();
+        if lost {
+            vello.lose();
+        }
+        let rendered = vello.render(&gpu.device, &gpu.queue, &scene, 256, 256, 0, &pictures, &Plan::new(), Kept::NOT);
+        assert!(lost || rendered.is_ok());
         images.clear();
         vello.keep_pictures(&images, usize::MAX);
         vello.collect();
@@ -127,12 +132,12 @@ fn images_let_go_of_under_way() {
         let early = GONE.load(Ordering::Relaxed);
         assert!(behind.holds(), "checks::images_let_go_of_under_way: the GPU was waited for");
         let found = behind.found(&mut gpu);
-        assert_eq!(early, 0, "checks::images_let_go_of_under_way: {side} pixels wide, had {had}: gone before the GPU was done with them");
-        assert!(found.is_empty(), "checks::images_let_go_of_under_way: {side} pixels wide, had {had}: {found:#?}");
+        assert_eq!(early, 0, "checks::images_let_go_of_under_way: {side} pixels wide, had {had}, lost {lost}: gone before the GPU was done with them");
+        assert!(found.is_empty(), "checks::images_let_go_of_under_way: {side} pixels wide, had {had}, lost {lost}: {found:#?}");
         // Gone since, or nothing would have been checked
         vello.release(&images);
         gpu.context.purge_unlocked_resources(skia_safe::gpu::PurgeResourceOptions::AllResources);
-        assert!(GONE.load(Ordering::Relaxed) > 30, "checks::images_let_go_of_under_way: {side} pixels wide, had {had}: still held");
+        assert!(GONE.load(Ordering::Relaxed) > 30, "checks::images_let_go_of_under_way: {side} pixels wide, had {had}, lost {lost}: still held");
     }
 }
 
@@ -149,27 +154,39 @@ fn vello_of(gpu: &mut Gpu) -> Vello {
     start(&gpu.device, gpu.adapters.vello.clone(), opened).recv().unwrap().unwrap()
 }
 
-/// Vello let go of after an error waits for what the GPU's yet to draw of it
+/// Vello let go of after an error waits for what the GPU's yet to draw of it,
+/// and for what Skia's queue's yet to do for it where its device is lost
 #[test]
 fn vello_let_go_of_under_way() {
     if !validation::enable() {
         return println!("checks::vello_let_go_of_under_way: only with --checks");
     }
     let mut gpu = Gpu::new(&Device::open().unwrap(), 64, 64).unwrap();
-    let mut vello = vello_of(&mut gpu);
-    let info = skia_safe::ImageInfo::new((64, 64), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
-    let image = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&[255; 64 * 64 * 4]), 64 * 4).unwrap();
-    let img = Img { image: super::super::upload(&mut gpu.context, image), original: (64, 64), area: None, stale: false, uploaded: None };
-    let _ = gpu.context.flush_submit_and_sync_cpu();
-    let mut scene = vello::Scene::new();
-    scene.draw_image(&vello::peniko::ImageBrush::new(vello.picture("one", &img, 0).unwrap()), vello::kurbo::Affine::IDENTITY);
-    let behind = Behind::hold(&gpu);
-    vello.render(&gpu.device, &gpu.queue, &scene, 256, 256, 0, &[("one".into(), 0)], &Plan::new(), Kept::NOT).unwrap();
-    drop(img);
-    // Which it waits for, so till `Behind` lets it go on
-    drop(vello);
-    let found = behind.found(&mut gpu);
-    assert!(found.is_empty(), "checks::vello_let_go_of_under_way: {found:#?}");
+    for lost in [false, true] {
+        let mut vello = vello_of(&mut gpu);
+        let info = skia_safe::ImageInfo::new((64, 64), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
+        let image = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&[255; 64 * 64 * 4]), 64 * 4).unwrap();
+        let img = Img { image: super::super::upload(&mut gpu.context, image), original: (64, 64), area: None, stale: false, uploaded: None };
+        let _ = gpu.context.flush_submit_and_sync_cpu();
+        let mut scene = vello::Scene::new();
+        if lost {
+            // What it draws into is made as it first does
+            vello.render(&gpu.device, &gpu.queue, &scene, 256, 256, 0, &[], &Plan::new(), Kept::NOT).unwrap();
+            let _ = gpu.context.flush_submit_and_sync_cpu();
+        }
+        scene.draw_image(&vello::peniko::ImageBrush::new(vello.picture("one", &img, 0).unwrap()), vello::kurbo::Affine::IDENTITY);
+        let behind = Behind::hold(&gpu);
+        if lost {
+            vello.lose();
+        }
+        let rendered = vello.render(&gpu.device, &gpu.queue, &scene, 256, 256, 0, &[("one".into(), 0)], &Plan::new(), Kept::NOT);
+        assert!(lost || rendered.is_ok());
+        drop(img);
+        // Which it waits for, so till `Behind` lets it go on
+        drop(vello);
+        let found = behind.found(&mut gpu);
+        assert!(found.is_empty(), "checks::vello_let_go_of_under_way: lost {lost}: {found:#?}");
+    }
 }
 
 struct SendFence(ID3D12Fence);
