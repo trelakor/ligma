@@ -56,8 +56,9 @@ impl ImageCache {
     }
 
     /// Packs `images`, the highest first, in the atlas there is where they
-    /// fit it and it's little bigger than renders needed lately, else in one
-    /// as small as holds them, and what renders needed lately
+    /// fit it and it's not much bigger than renders needed lately, else in one
+    /// that holds them and what renders needed lately. With room to grow
+    /// where it was too small, as a view that fills in needs ever more
     pub(crate) fn pack<'a>(&mut self, images: impl Iterator<Item = &'a ImageData>) {
         self.places.clear();
         self.images.clear();
@@ -76,7 +77,8 @@ impl ImageCache {
             (places, height) = laid(&images, self.width);
         }
         let fits = widest <= self.width && height <= self.height;
-        if !fits || self.width * self.height > (needed / 4 * 5).max(SMALL) {
+        if !fits || self.width * self.height > (needed / 2 * 3).max(SMALL) {
+            let needed = if fits { needed } else { needed / 4 * 5 };
             self.width = side(wide.max(root(needed.into())));
             (places, height) = laid(&images, self.width);
             self.height = side(height.max(high).max(needed / self.width));

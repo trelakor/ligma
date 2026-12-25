@@ -5933,12 +5933,32 @@ mod tests {
                 println!("atlas {}x{} for {} Kpx of images", images.width, images.height, pixels >> 10);
                 assert!(area >= *pixels, "images are left out");
                 if round == 0 && index == 0 {
-                    assert!(area * 10 <= pixels * 13, "an atlas of {area} pixels for {pixels} of images");
+                    assert!(area * 10 <= pixels * 16, "an atlas of {area} pixels for {pixels} of images");
                 }
                 sizes.push((images.width, images.height));
             }
         }
         assert!(sizes[4..].windows(2).all(|two| two[0] == two[1]), "the atlas is made again as renders take turns: {sizes:?}");
+    }
+
+    /// The atlas isn't made again for each few images a view gets as it fills in
+    #[test]
+    fn atlas_has_room_to_grow() {
+        let mut resolver = vello::low_level::vello_encoding::Resolver::new();
+        let mut scene = vello::Scene::new();
+        let mut packed = Vec::new();
+        let sizes: Vec<(u32, u32)> = (0..96)
+            .map(|index| {
+                let (width, height) = (200 + index * 37 % 300, 200 + index * 53 % 300);
+                let data = ImageData { data: peniko::Blob::new(Arc::new([0u8; 0])), format: peniko::ImageFormat::Rgba8, alpha_type: peniko::ImageAlphaType::AlphaPremultiplied, width, height };
+                scene.draw_image(&data, Affine::IDENTITY);
+                let (_, _, images) = resolver.resolve(scene.encoding(), &mut packed);
+                (images.width, images.height)
+            })
+            .collect();
+        let made = sizes.windows(2).filter(|two| two[0] != two[1]).count();
+        println!("atlas made {made} times");
+        assert!(made <= 10, "the atlas is made {made} times as 96 images come: {sizes:?}");
     }
 
     /// What covers some of a grid's cells, whichever they are, is outlined
