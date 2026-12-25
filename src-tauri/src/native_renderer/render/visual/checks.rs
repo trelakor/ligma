@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use vello::wgpu;
 use windows::core::Interface;
@@ -10,8 +11,9 @@ use windows::Win32::Graphics::Direct3D::ID3DDestructionNotifier;
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::super::super::committed;
-use super::super::super::draw::Img;
+use super::super::super::draw::{pattern_shader, Img, Kit, BOX, TEXELS};
 use super::super::super::present::Device;
+use super::super::super::shader_cache::{ASKED_NS, KEEPS};
 use super::super::super::validation;
 use super::super::super::vello::{start, Kept, Plan, Vello};
 use super::super::Gpu;
@@ -71,6 +73,48 @@ impl Behind {
         let _ = gpu.context.flush_submit_and_sync_cpu();
         validation::EXPECTED.lock().unwrap().take().unwrap()
     }
+}
+
+/// What draws a pattern's tile of few texels takes the driver about as long
+/// to make as what draws one from a texture, which 0.2 s for each kind of
+/// shape held up all else a file opened with
+#[test]
+fn few_texels_made_quickly() {
+    if super::software() {
+        return;
+    }
+    let mut gpu = Gpu::new(&Device::open().unwrap(), 64, 64).unwrap();
+    let info = skia_safe::ImageInfo::new((4, 4), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
+    let tile = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&[200; 64]), 16).unwrap();
+    KEEPS.store(false, Ordering::Relaxed);
+    let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros() as u64;
+    // The least of a few, as the computer's at other things too
+    let mut least = [f64::MAX; 2];
+    for round in 0..4 {
+        for (few, least) in least.iter_mut().enumerate() {
+            // With a number of its own, as the driver keeps what it's made
+            let own = |source: &str| {
+                let own = source.replace("sum / 16.0", &format!("sum / 16.0 + half4({:e})", 1e-6 + (since % 1_000_000 * 4 + round) as f64 * 1e-11));
+                assert_ne!(own, source);
+                skia_safe::RuntimeEffect::make_for_shader(own, None).ok()
+            };
+            let mut kit = Kit::new();
+            (kit.boxed, kit.texels) = if few == 1 { (None, own(TEXELS)) } else { (own(BOX), None) };
+            let shader = pattern_shader(&kit, &tile, &skia_safe::Matrix::new_identity(), &skia_safe::Matrix::scale((0.7, 0.7)), 1.0).unwrap();
+            let mut paint = skia_safe::Paint::default();
+            paint.set_shader(shader).set_anti_alias(true);
+            let mut surface = gpu.surface(64, 64, 1).unwrap();
+            let compiled = ASKED_NS.load(Ordering::Relaxed);
+            let began = Instant::now();
+            surface.canvas().draw_oval(skia_safe::Rect::from_wh(60.0, 50.0), &paint);
+            let _ = gpu.context.flush_submit_and_sync_cpu();
+            *least = least.min(began.elapsed().as_secs_f64() * 1e3 - (ASKED_NS.load(Ordering::Relaxed) - compiled) as f64 / 1e6);
+        }
+    }
+    KEEPS.store(true, Ordering::Relaxed);
+    let [texture, few] = least;
+    println!("checks::few_texels_made_quickly: from a texture {texture:.1} ms, of few texels {few:.1}");
+    assert!(few < texture * 4.0, "checks::few_texels_made_quickly: {few:.1} ms, against {texture:.1} from a texture");
 }
 
 /// An image Skia lets go of while the GPU's yet to copy it for Vello keeps

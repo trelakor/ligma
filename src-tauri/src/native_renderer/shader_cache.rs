@@ -266,6 +266,10 @@ unsafe extern "system" fn cached(
     result
 }
 
+/// Whether what's compiled is kept, which one made for a test alone isn't
+#[cfg(test)]
+pub static KEEPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn cached_inner(
     source: *const c_void,
@@ -313,6 +317,8 @@ unsafe fn cached_inner(
     if result.is_ok() && !(*code).is_null() {
         let made = ID3DBlob::from_raw_borrowed(&*code).unwrap();
         let bytes = std::slice::from_raw_parts(made.GetBufferPointer() as *const u8, made.GetBufferSize());
+        #[cfg(test)]
+        let file = file.filter(|_| KEEPS.load(std::sync::atomic::Ordering::Relaxed));
         if let Some(file) = &file {
             keep(file, bytes);
         }

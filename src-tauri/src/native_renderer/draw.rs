@@ -371,7 +371,7 @@ type PatternKey = (usize, u64, i32);
 /// An image as 4 by 4 nearest samples a pixel average, which is how Figma's
 /// canvas shows images and how exact tiles draw them: `footprint` takes a
 /// pixel's offsets to the image's texels
-const BOX: &str = r#"
+pub(super) const BOX: &str = r#"
 uniform shader image;
 uniform float2x2 footprint;
 half4 main(float2 p) {
@@ -387,11 +387,14 @@ half4 main(float2 p) {
 "#;
 
 /// `BOX` of a repeating image of up to `TEXELS_MOST` texels, given as they are
-/// rather than in a texture, which each took longer to make than to draw. An
-/// effect can't index them but by a loop's count
-const TEXELS: &str = r#"
+/// rather than in a texture, which each took longer to make than to draw. Two
+/// of a texel's channels, 0 to 255, are one number, and a column holds four
+/// texels. An effect can't index them but by a loop's count, and one loop
+/// more took the driver 0.2 s to compile, for each kind of shape filled
+pub(super) const TEXELS: &str = r#"
 uniform float2x2 footprint;
-uniform half4 texels[16];
+uniform float4x4 red_green;
+uniform float4x4 blue_alpha;
 uniform float2 size;
 half4 main(float2 p) {
     half4 sum = half4(0);
@@ -400,11 +403,13 @@ half4 main(float2 p) {
             float2 o = float2((float(i) + 0.5) / 4.0 - 0.5, (float(j) + 0.5) / 4.0 - 0.5);
             float2 t = floor(mod(p + footprint * o, size));
             float at = t.y * size.x + t.x;
-            for (int k = 0; k < 16; k++) {
-                if (float(k) == at) {
-                    sum += texels[k];
-                }
-            }
+            float four = floor(at / 4.0);
+            float4 fours = float4(equal(float4(four), float4(0, 1, 2, 3)));
+            float4 of = float4(equal(float4(at - four * 4.0), float4(0, 1, 2, 3)));
+            float2 both = float2(dot(red_green * fours, of), dot(blue_alpha * fours, of));
+            float2 first = floor(both / 256.0);
+            float2 second = both - first * 256.0;
+            sum += half4(half2(first.x, second.x), half2(first.y, second.y)) * (1.0 / 255.0);
         }
     }
     return sum / 16.0;
@@ -439,8 +444,8 @@ pub struct Kit {
     pub(super) noise: Option<RuntimeEffect>,
     pub(super) noise_over: Option<Blender>,
     pub(super) texture: Option<RuntimeEffect>,
-    boxed: Option<RuntimeEffect>,
-    texels: Option<RuntimeEffect>,
+    pub(super) boxed: Option<RuntimeEffect>,
+    pub(super) texels: Option<RuntimeEffect>,
     sharp: Option<RuntimeEffect>,
     /// Recorded pattern tiles, and the images they were waiting for
     patterns: RefCell<HashMap<PatternKey, (skia_safe::Picture, Vec<String>, Vec<(String, bool)>)>>,
@@ -1665,11 +1670,14 @@ pub(super) fn pattern_shader(kit: &Kit, image: &Image, local: &Matrix, ctm: &Mat
     let footprint = [back.scale_x(), back.skew_y(), back.skew_x(), back.scale_y()];
     let (w, h) = (image.width() as usize, image.height() as usize);
     let few = kit.texels.as_ref().filter(|_| w * h <= TEXELS_MOST).zip(image.peek_pixels());
+    // Of 8 bits a channel and premultiplied, so none's rounded
+    let few = few.filter(|_| matches!(image.color_type(), skia_safe::ColorType::RGBA8888 | skia_safe::ColorType::BGRA8888) && image.alpha_type() != skia_safe::AlphaType::Unpremul);
     if let Some((effect, pixels)) = few {
-        let mut texels = [0f32; TEXELS_MOST * 4];
-        let info = skia_safe::ImageInfo::new((w as i32, h as i32), skia_safe::ColorType::RGBAF32, skia_safe::AlphaType::Premul, None);
-        if pixels.read_pixels(&info, &mut texels, w * 16, (0, 0)) {
-            let uniforms: Vec<u8> = footprint.iter().chain(&texels).chain(&[w as f32, h as f32]).flat_map(|v| v.to_le_bytes()).collect();
+        let mut texels = [[0u8; 4]; TEXELS_MOST];
+        let info = skia_safe::ImageInfo::new((w as i32, h as i32), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
+        if pixels.read_pixels(&info, texels.as_flattened_mut(), w * 4, (0, 0)) {
+            let two = |at: usize| texels.map(|texel| texel[at] as f32 * 256.0 + texel[at + 1] as f32);
+            let uniforms: Vec<u8> = footprint.iter().chain(&two(0)).chain(&two(2)).chain(&[w as f32, h as f32]).flat_map(|v| v.to_le_bytes()).collect();
             return effect.make_shader(Data::new_copy(&uniforms), &[], Some(local));
         }
     }
