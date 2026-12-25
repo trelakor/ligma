@@ -1453,8 +1453,13 @@ impl Blurrer {
         let lists: Vec<_> = batches.iter().map(|Batch { small, big, glass, direct }| [small, big, glass, direct].map(|tiles| list(tiles))).collect();
         let filters = list(&filters);
         let read = {
-            use wgpu::util::DeviceExt as _;
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("ligma blurs"), contents: &read, usage: wgpu::BufferUsages::STORAGE })
+            // `create_buffer_init` panics where there's no memory for it or the
+            // GPU was removed
+            let size = (read.len() as u64).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
+            let buffer = device.create_buffer(&wgpu::BufferDescriptor { label: Some("ligma blurs"), size, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: true });
+            buffer.get_mapped_range_mut(..).map_err(|error| format!("blurs: {error}"))?.slice(..read.len()).copy_from_slice(&read);
+            buffer.unmap();
+            buffer
         };
         let part = |(offset, size): (u64, u64)| wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &read, offset, size: std::num::NonZeroU64::new(size) });
         let texture_view = texture.create_view(&Default::default());
