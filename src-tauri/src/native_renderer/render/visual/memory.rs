@@ -106,6 +106,10 @@ fn images_shaders_ran_on() {
         return;
     }
     let test = "memory::images_shaders_ran_on";
+    // One of an edge pixel's 16 samples tips by which tiles are drawn
+    // together. With every tile drawn alone rather than in lots, 21 pixels
+    // of this view are off by more than 4 levels, the worst by 14
+    let same = Allow { most: 16, some: 24, line: 2 };
     let size = (1100, 900);
     let (out, near) = (Look::new(-10.0, -10.0, 0.05, size), Look::new(-10.0, -10.0, 1.0, size));
     open("scenes/shaders", true, |open| {
@@ -125,12 +129,12 @@ fn images_shaders_ran_on() {
         stage.watch(|stage| stage.rerun(), |frame| {
             if let Some((_, _, frame)) = frame {
                 frames += 1;
-                check(test, &frame, "while they run again", &shown, &Allow { most: 1, some: 0, line: 0 });
+                check(test, &frame, "while they run again", &shown, &same);
             }
             Instant::now() > until
         });
         println!("{test}: {frames} frames shown while they ran again");
-        check(test, &stage.still(), "once they've run again", &shown, &Allow { most: 1, some: 0, line: 0 });
+        check(test, &stage.still(), "once they've run again", &shown, &same);
     });
 }
 
