@@ -31,6 +31,9 @@ const BLEND_OVER_COPY_TAG = 9u;
 const BLEND_REPLACE_COPY_TAG = 2u;
 // Ligma: `BLEND_KEEP`, a mask over the layer it's in
 const BLEND_KEEP_TAG = 6u;
+// `BLEND_LINEAR_BURN` and `BLEND_LINEAR_DODGE`
+const LINEAR_BURN_TAG = 11u;
+const LINEAR_DODGE_TAG = 10u;
 
 // The individual PTCL structs are written here, but read/write is by
 // hand in the relevant shaders

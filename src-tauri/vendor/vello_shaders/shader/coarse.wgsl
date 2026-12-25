@@ -71,6 +71,8 @@ var<private> cmd_limit: u32;
 // a blend mode or opacity puts over a shape far from the tile does
 const EMPTY_DEPTHS = 16u;
 var<private> layer_begins: array<u32, EMPTY_DEPTHS>;
+// Ligma: how many edges were in the tile as each began
+var<private> layer_edges: array<u32, EMPTY_DEPTHS>;
 
 // Whether a layer with nothing drawn in it, ended with `blend`, leaves what's
 // under it as it is
@@ -106,10 +108,17 @@ fn alloc_cmd(size: u32) {
 
 // Ligma: how many shapes have edges in the tile
 var<private> edges: u32;
-// Ligma: whether a luminance mask ends in it, which keeps each sample by its
-// own luminance, so even one edge in it is each sample's
-var<private> lit: bool;
+// Ligma: whether even one edge in it is each sample's, as a luminance mask
+// ends in it, which keeps each sample by its own luminance, or a layer that
+// mixes its colors with what's under it, which has an edge
+var<private> by_samples: bool;
 const LUMINANCE_MASK_TAG = 0x10000u;
+
+// Whether a layer ended with `blend` makes other colors of what's under it
+// than one over it does, which on average aren't what the average's are
+fn mixes(blend: u32) -> bool {
+    return blend < 0x10000u && (blend & 0x7f00u) != 0u || blend == LINEAR_BURN_TAG || blend == LINEAR_DODGE_TAG;
+}
 
 fn write_path(tile: Tile, tile_ix: u32, draw_flags: u32) {
     // We overload the "segments" field to store both count (written by
@@ -476,6 +485,7 @@ fn main(
                             let blend = scene[dd];
                             write_begin_clip(blend);
                             if clip_depth < EMPTY_DEPTHS {
+                                layer_edges[clip_depth] = edges;
                                 layer_begins[clip_depth] = select(0xffffffffu, cmd_offset - 1u, blend != BLEND_OVER_COPY_TAG && blend != BLEND_REPLACE_COPY_TAG);
                             }
                             render_blend_depth += 1u;
@@ -497,7 +507,7 @@ fn main(
                                 ptcl[cmd_offset] = CMD_SOLID;
                                 cmd_offset += 1u;
                             } else {
-                                lit = lit || blend == LUMINANCE_MASK_TAG;
+                                by_samples = by_samples || blend == LUMINANCE_MASK_TAG || mixes(blend) && (clip_depth >= EMPTY_DEPTHS || layer_edges[clip_depth] > 0u);
                                 write_path(tile, tile_ix, draw_flags);
                                 // A soft clip's edge is spread over its pixels
                                 if alpha < 0.0 && tile.segment_count_or_ix != 0u {
@@ -543,6 +553,6 @@ fn main(
                 atomicOr(&bump.failed, STAGE_COARSE);
             }
         }
-        ptcl[blend_offset] = blend_ix | select(0u, 0x80000000u, edges > 1u || lit && edges > 0u);
+        ptcl[blend_offset] = blend_ix | select(0u, 0x80000000u, edges > 1u || by_samples && edges > 0u);
     }
 }
