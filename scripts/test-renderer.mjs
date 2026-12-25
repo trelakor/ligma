@@ -182,9 +182,8 @@ const listed = (...more) =>
     .map((line) => line.slice(0, -6));
 // Not those that only run when asked, as the speed and compare.py's
 const ignored = new Set(listed("--ignored"));
-let names = listed()
-  .filter((name) => !ignored.has(name))
-  .filter((name) => !args.length || args.some((what) => name.slice(PREFIX.length).includes(what)));
+const known = listed().filter((name) => !ignored.has(name));
+let names = known.filter((name) => !args.length || args.some((what) => name.slice(PREFIX.length).includes(what)));
 if (!names.length) fail(`no test has ${args.join(" or ")} in its name`);
 
 // Those of a recording together, in a process of their own, as they share
@@ -199,13 +198,19 @@ const shares = Array.from({ length: parts }, () => []);
 // Without a GPU, one with glass seen up close takes as long as dozens do
 const weight = (group) => group.length * (/::close::seen/.test(group[0]) ? 60 : /::close::/.test(group[0]) ? 25 : /::pieces::.*glass/.test(group[0]) ? 5 : 1);
 const size = (share) => share.reduce((sum, group) => sum + weight(group), 0);
-for (const group of [...groups.values()].sort((a, b) => weight(b) - weight(a))) shares.reduce((least, share) => (size(share) < size(least) ? share : least)).push(group);
+// While accepting, Skia's in the part that accepts what they're compared with
+const packs = Object.values(Object.groupBy(groups, ([key]) => (accept ? key.replace(/^skia /, "") : key))).map((pack) => pack.map(([, group]) => group));
+for (const pack of packs.sort((a, b) => size(b) - size(a))) shares.reduce((least, share) => (size(share) < size(least) ? share : least)).push(...pack);
 const all = shares[part - 1];
 names = all.flat();
 if (!names.length) fail(`they don't make ${parts} parts`);
-// Skia's are compared with what's approved, so that's first
+// Skia's are compared with what's approved, so while accepting that's first,
+// or where it isn't accepted along with them, checked to be what's drawn now
 const bySkia = (group) => group[0].startsWith(`${PREFIX}skia::`);
-const rounds = accept ? [all.filter((group) => !bySkia(group)), all.filter(bySkia)] : [all];
+const approvedOf = (group) => known.filter((name) => name.startsWith(`${PREFIX}scenes::${folder(group[0])[1]}::`) && name.endsWith("::looks_right"));
+const checked = accept ? all.filter(bySkia).map((group) => approvedOf(group).filter((name) => !names.includes(name))).filter((group) => group.length) : [];
+names.push(...checked.flat());
+const rounds = accept ? [all.filter((group) => !bySkia(group)), [...checked], all.filter(bySkia)] : [all];
 
 // What was left of them before
 for (const name of names) fs.rmSync(path.join(out, ...folder(name)), { recursive: true, force: true });
@@ -214,6 +219,7 @@ function folder(name) {
 }
 
 const started = Date.now();
+const passed = new Set();
 const failed = [];
 // What D3D12 found wrong, of those with no pictures to show it with
 const wrongs = [];
@@ -243,8 +249,14 @@ function listing(messages) {
 }
 
 function run(group) {
+  const off = accept && bySkia(group) ? approvedOf(group).filter((name) => !passed.has(name)) : [];
+  if (off.length) {
+    report(group[0], `not accepted, as it's compared with pictures that aren't what's drawn now: ${off.map((name) => name.slice(PREFIX.length)).join(", ")}. Look at them and accept them first`);
+    done += group.length;
+    return;
+  }
   return new Promise((resolve) => {
-    const child = spawn(exe, [...group, "--exact", "--test-threads=1"], { env, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(exe, [...group, "--exact", "--test-threads=1"], { env: checked.includes(group) ? { ...env, LIGMA_VISUAL_ACCEPT: undefined } : env, stdio: ["ignore", "pipe", "pipe"] });
     const left = new Set(group);
     const broken = new Set();
     // What D3D12 found wrong in each, or after it, before the next
@@ -269,6 +281,7 @@ function run(group) {
         if (!how || !left.delete(current)) continue;
         done++;
         if (how === "FAILED") broken.add(current);
+        if (how === "ok") passed.add(current);
         progress();
       }
     });
