@@ -2243,7 +2243,11 @@ fn main(
             }
             case CMD_IMAGE: {
                 let image = read_image(cmd_ix);
-                let atlas_max = image.atlas_offset + image.extents - vec2(1.0);
+                // Ligma: rounded to a texel of the image, and only then to
+                // where that is in the atlas, as which it is changed with
+                // where the image was packed
+                let last = image.extents - vec2(1.0);
+                let atlas_offset = vec2<i32>(image.atlas_offset);
                 switch image.quality {
                     case IMAGE_QUALITY_LOW: {
                         for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
@@ -2259,11 +2263,10 @@ fn main(
                                 }
                                 atlas_uv.x = extend_mode(atlas_uv.x, image.x_extend_mode, image.extents.x);
                                 atlas_uv.y = extend_mode(atlas_uv.y, image.y_extend_mode, image.extents.y);
-                                atlas_uv = atlas_uv + image.atlas_offset;
                                 // TODO: If the image couldn't be added to the atlas (i.e. was too big), this isn't robust
-                                let atlas_uv_clamped = clamp(atlas_uv, image.atlas_offset, atlas_max);
+                                let atlas_uv_clamped = clamp(atlas_uv, vec2(0.0), last);
                                 // Nearest neighbor sampling
-                                let fg_rgba = maybe_premul_alpha(textureLoad(image_atlas, vec2<i32>(atlas_uv_clamped), 0), image.alpha_type);
+                                let fg_rgba = maybe_premul_alpha(textureLoad(image_atlas, vec2<i32>(atlas_uv_clamped) + atlas_offset, 0), image.alpha_type);
                                 fg[i] = pixel_format(fg_rgba * image.alpha, image.format);
                             }
                         }
@@ -2282,17 +2285,17 @@ fn main(
                                 }
                                 atlas_uv.x = extend_mode(atlas_uv.x, image.x_extend_mode, image.extents.x);
                                 atlas_uv.y = extend_mode(atlas_uv.y, image.y_extend_mode, image.extents.y);
-                                atlas_uv = atlas_uv + image.atlas_offset - vec2(0.5);
+                                atlas_uv = atlas_uv - vec2(0.5);
                                 // TODO: If the image couldn't be added to the atlas (i.e. was too big), this isn't robust
-                                let atlas_uv_clamped = clamp(atlas_uv, image.atlas_offset, atlas_max);
-                                // We know that the floor and ceil are within the atlas area because atlas_max and
-                                // atlas_offset are integers
+                                let atlas_uv_clamped = clamp(atlas_uv, vec2(0.0), last);
+                                // We know that the floor and ceil are within the image because its extents
+                                // are integers
                                 let uv_quad = vec4(floor(atlas_uv_clamped), ceil(atlas_uv_clamped));
                                 let uv_frac = fract(atlas_uv);
-                                let a = maybe_premul_alpha(textureLoad(image_atlas, vec2<i32>(uv_quad.xy), 0), image.alpha_type);
-                                let b = maybe_premul_alpha(textureLoad(image_atlas, vec2<i32>(uv_quad.xw), 0), image.alpha_type);
-                                let c = maybe_premul_alpha(textureLoad(image_atlas, vec2<i32>(uv_quad.zy), 0), image.alpha_type);
-                                let d = maybe_premul_alpha(textureLoad(image_atlas, vec2<i32>(uv_quad.zw), 0), image.alpha_type);
+                                let a = maybe_premul_alpha(textureLoad(image_atlas, vec2<i32>(uv_quad.xy) + atlas_offset, 0), image.alpha_type);
+                                let b = maybe_premul_alpha(textureLoad(image_atlas, vec2<i32>(uv_quad.xw) + atlas_offset, 0), image.alpha_type);
+                                let c = maybe_premul_alpha(textureLoad(image_atlas, vec2<i32>(uv_quad.zy) + atlas_offset, 0), image.alpha_type);
+                                let d = maybe_premul_alpha(textureLoad(image_atlas, vec2<i32>(uv_quad.zw) + atlas_offset, 0), image.alpha_type);
                                 // Bilinear sampling
                                 let fg_rgba = mix(mix(a, b, uv_frac.y), mix(c, d, uv_frac.y), uv_frac.x);
                                 fg[i] = pixel_format(fg_rgba * image.alpha, image.format);
