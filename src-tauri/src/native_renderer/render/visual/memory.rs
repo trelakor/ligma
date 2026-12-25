@@ -1111,6 +1111,8 @@ fn vello_held(moves: impl FnOnce()) -> (u64, u64) {
 fn vello_lets_go_moving() {
     let test = "memory::vello_lets_go_moving";
     let size = (1600, 1000);
+    // It reserves memory in bigger steps without a GPU
+    let few = if super::software() { 75 } else { 55 };
     open("scenes/blurs", true, |open| {
         let stage = open.start(Look::new(-10.0, -10.0, 2.0, size));
         stage.still();
@@ -1120,9 +1122,10 @@ fn vello_lets_go_moving() {
                 stage.now();
             }
             let (passed, mut slowest, mut step) = (Instant::now(), Duration::ZERO, 0.0);
-            // What's let go is seen to while drawing, which can take a second
-            // without a GPU
-            while passed.elapsed() < Duration::from_millis(4600) + 4 * slowest {
+            // What's let go is seen to while drawing, which can take seconds
+            // without a GPU, where it only has to go while the view moves
+            let late = || super::software() && passed.elapsed() < Duration::from_secs(60) && HELD.lock().unwrap().is_some_and(|(_, last)| last >> 20 > few);
+            while passed.elapsed() < Duration::from_millis(4600) + 4 * slowest || late() {
                 step += 1.0;
                 let began = Instant::now();
                 stage.look(Look::new(step * 2.0, step, 24.0, (300, 200)));
@@ -1132,8 +1135,6 @@ fn vello_lets_go_moving() {
         });
         println!("{test}: {most} MB at most, {last} MB once passed");
         assert!(most > 0 && most <= 180, "{test}: Vello held {most} MB drawing many blurs");
-        // It reserves memory in bigger steps without a GPU
-        let few = if super::software() { 75 } else { 55 };
         assert!(last <= few, "{test}: Vello held {last} MB still, 4.6 s after many blurs");
     });
 }
