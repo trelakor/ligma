@@ -5,7 +5,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Mutex};
+use std::sync::{mpsc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -65,6 +65,8 @@ impl Record {
 
 /// Ligma's renderer, then Figma's
 static RECORDS: Mutex<[Option<Record>; 2]> = Mutex::new([None, None]);
+/// A frame was added to them, or Show stats changed
+static CHANGED: Condvar = Condvar::new();
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// A frame of Figma's Ligma's renderer presented, and how long Figma and
@@ -80,6 +82,15 @@ pub fn presented(figma: f32, ligma: f32, waiting: bool) {
     let now = Instant::now();
     let since = record.last.replace(now).map(|last| (now - last).as_secs_f32() * 1000.0).filter(|ms| waiting || *ms < IDLE_MS);
     record.frame((figma, ligma, since));
+    CHANGED.notify_all();
+}
+
+/// Waits till there are frames past the `sent` the panel has, or Show stats
+/// is off, `most` at most, but never less than `FRAME_TICK`
+fn wait_frame(records: &Mutex<[Option<Record>; 2]>, sent: u64, most: Duration) {
+    std::thread::sleep(FRAME_TICK);
+    let none = |records: &mut [Option<Record>; 2]| super::show_stats() && records[0].as_ref().map_or(0, |record| record.total) <= sent;
+    drop(CHANGED.wait_timeout_while(records.lock().unwrap(), most.saturating_sub(FRAME_TICK), none));
 }
 
 /// Another tab's drawn: its frames are timed from now, not with the last
@@ -91,8 +102,16 @@ pub fn tab_drawn() {
     }
 }
 
+/// Show stats was turned on or off. Locked, so it's not missed between a look
+/// at that and a wait for it
+fn changed() {
+    let _records = RECORDS.lock().unwrap();
+    CHANGED.notify_all();
+}
+
 /// Shows the panel while Show stats is on, from when it's turned on
 pub fn follow(app: &AppHandle) {
+    changed();
     if super::show_stats() && !RUNNING.swap(true, Ordering::Relaxed) {
         let app = app.clone();
         let _ = std::thread::Builder::new().name("native-stats".into()).spawn(move || run(app));
@@ -125,7 +144,7 @@ fn run(app: AppHandle) {
             if let (false, Some(tab)) = (frames.is_empty(), &tab) {
                 let _ = tab.eval(format!("window.__ligmaStats?.tick({})", json!({ "active": "ligma", "frames": frames })));
             }
-            std::thread::sleep(FRAME_TICK);
+            wait_frame(&RECORDS, sent, TICK.saturating_sub(ticked.map_or(TICK, |at| at.elapsed())));
             continue;
         }
         ticked = Some(Instant::now());
@@ -210,4 +229,40 @@ fn eval(webview: &Webview, script: &str) -> Option<Value> {
         })
         .ok()?;
     serde_json::from_str(&receive.recv_timeout(Duration::from_secs(1)).ok()?).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// With no frame shown the panel's thread sleeps till all it has is due,
+    /// and a frame, or Show stats turned off, wakes it at once
+    #[test]
+    fn frames_are_waited_for() {
+        let on = |on: bool| super::super::SHOW_STATS.store(on, Ordering::SeqCst);
+        let waits = |records: &Mutex<[Option<Record>; 2]>, act: fn()| {
+            let sent = records.lock().unwrap()[0].as_ref().map_or(0, |record| record.total);
+            let began = Instant::now();
+            let acting = std::thread::spawn(move || {
+                std::thread::sleep(FRAME_TICK * 3);
+                act();
+            });
+            wait_frame(records, sent, Duration::from_secs(2));
+            let took = began.elapsed();
+            acting.join().unwrap();
+            took
+        };
+        on(true);
+        // Its own, as other tests may show frames meanwhile
+        let idle = waits(&Mutex::new([None, None]), || {});
+        let frame = waits(&RECORDS, || presented(1.0, 1.0, true));
+        let off = waits(&RECORDS, || {
+            super::super::SHOW_STATS.store(false, Ordering::SeqCst);
+            changed();
+        });
+        on(false);
+        assert!(idle >= Duration::from_millis(1900), "woken after {idle:?} with nothing to show");
+        assert!(frame < Duration::from_secs(1), "a frame was seen {frame:?} on");
+        assert!(off < Duration::from_secs(1), "Show stats turned off was seen {off:?} on");
+    }
 }
