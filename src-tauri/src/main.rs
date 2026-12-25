@@ -235,7 +235,10 @@ fn shut_down(app: &tauri::AppHandle) {
         let _ = agent.kill();
     }
     #[cfg(windows)]
-    figma_scheme::restore();
+    {
+        figma_scheme::restore();
+        native_renderer::quit();
+    }
     #[cfg(target_os = "linux")]
     desktop_entry::restore();
 }

@@ -2669,6 +2669,20 @@ pub struct ActiveFile {
     pub webview: Webview,
 }
 
+/// The files open in tabs, asleep ones too, by key
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn open_files(app: &AppHandle) -> std::collections::HashSet<String> {
+    let state = app.state::<Tabs>().inner().0.lock().unwrap();
+    state.tabs.iter().filter_map(|tab| tab.file_key.clone()).collect()
+}
+
+/// The file open in the tab with webview `label`, by key
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn file_in(app: &AppHandle, webview: &str) -> Option<String> {
+    let state = app.state::<Tabs>().inner().0.lock().unwrap();
+    state.tabs.iter().find(|tab| label(tab.id) == webview)?.file_key.clone()
+}
+
 /// The focused window's active tab's file, if it shows a Figma file and
 /// can run JavaScript (not still resuming)
 pub fn active_file(app: &AppHandle) -> Option<ActiveFile> {

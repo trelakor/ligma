@@ -203,6 +203,12 @@ pub fn init(app: &AppHandle, settings: &Settings) {
     }
 }
 
+/// Call as Ligma quits
+#[cfg(windows)]
+pub fn quit() {
+    run::remove_originals();
+}
+
 pub fn apply_settings(app: &AppHandle, settings: &Settings) {
     show_stats_if(app, settings);
     #[cfg(windows)]

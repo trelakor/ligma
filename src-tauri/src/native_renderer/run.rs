@@ -2,7 +2,7 @@
 //! viewport in step with the Figma tab, and the dev-only parity harness and
 //! benchmark
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -1160,6 +1160,7 @@ fn sync(ctx: Arc<Ctx>) {
         for tab in closed {
             release_tab(&ctx, &tab, false);
         }
+        let_go_of_closed(&crate::tabs::open_files(&ctx.app), Instant::now());
         let Some(file) = crate::tabs::active_file_in(&ctx.app, crate::tabs::MAIN).filter(|file| file.editor == "design") else {
             set_status("Open a Figma Design file");
             *ctx.webview.lock().unwrap() = None;
@@ -1944,21 +1945,118 @@ const ENCODED_MOST: usize = 16 << 20;
 /// Where image fills' original bytes go once read, so one needed again, as
 /// when zoomed into, is read from disk. Asked of the page again, each read
 /// held Figma's frames up some 300 ms, and a file's 546 images were read
-/// 13,843 times. Those of Ligmas that have quit are removed
+/// 13,843 times. Those of a file go a while after it's closed (see
+/// `let_go_of_closed`), all of them as Ligma quits, and those of Ligmas
+/// that never got to with the next
+static ORIGINALS: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+
+/// What the folder's named, before the id of the process whose it is
+const ORIGINALS_NAME: &str = "ligma-originals-";
+
 fn originals_dir() -> Option<&'static std::path::Path> {
-    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| {
-        let root = std::env::temp_dir();
-        let dir = root.join(format!("ligma-originals-{}", std::process::id()));
-        for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
-            if entry.file_name().to_string_lossy().starts_with("ligma-originals-") && entry.path() != dir {
-                let _ = std::fs::remove_dir_all(entry.path());
-            }
+    ORIGINALS
+        .get_or_init(|| {
+            // Tests aren't to touch those of the Ligma that's running
+            #[cfg(test)]
+            return None;
+            #[cfg(not(test))]
+            make_originals(&std::env::temp_dir(), &super::monitor::system_processes(&mut Vec::new(), 0).iter().map(|process| process.pid).collect::<Vec<_>>())
+        })
+        .as_deref()
+}
+
+/// Makes this process's in `root`, without those left by processes other
+/// than `running`
+fn make_originals(root: &std::path::Path, running: &[u32]) -> Option<PathBuf> {
+    let mine = std::process::id();
+    for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        let process = entry.file_name().to_str().and_then(|name| name.strip_prefix(ORIGINALS_NAME)?.parse::<u32>().ok());
+        if process.is_some_and(|process| process == mine || !running.contains(&process)) {
+            remove_folder(&entry.path());
         }
-        std::fs::create_dir_all(&dir).ok()?;
-        Some(dir)
-    })
-    .as_deref()
+    }
+    let dir = root.join(format!("{ORIGINALS_NAME}{mine}"));
+    // Not one that's there already, which something else made
+    std::fs::create_dir(&dir).ok()?;
+    Some(dir)
+}
+
+/// Removes the folder at `path` with what's in it, though not what links in
+/// it lead to, nor what it leads to where it's one itself
+fn remove_folder(path: &std::path::Path) {
+    if std::fs::symlink_metadata(path).is_ok_and(|found| found.is_dir()) {
+        let _ = std::fs::remove_dir_all(path);
+    }
+}
+
+/// Removes this process's as it quits, and has none made after
+pub(super) fn remove_originals() {
+    if let Some(dir) = ORIGINALS.get_or_init(|| None) {
+        // Tried again where one was being written
+        for _ in 0..5 {
+            remove_folder(dir);
+            if !dir.exists() {
+                break;
+            }
+            sleep(20);
+        }
+    }
+}
+
+/// The files whose images are on disk by key, with the hashes of those, and
+/// since when it's been closed
+type Users = HashMap<String, (HashSet<String>, Option<Instant>)>;
+static USERS: Mutex<Option<Users>> = Mutex::new(None);
+
+/// How long a file's images stay once it's closed, as it may be opened again
+/// at once, or its tab be on its way from one of its pages to another
+const CLOSED_KEPT: Duration = Duration::from_secs(60);
+
+/// Notes that `file` has image fill `hash`
+fn used_by(hash: &str, file: String) {
+    let mut users = USERS.lock().unwrap();
+    let (hashes, _) = users.get_or_insert_default().entry(file).or_default();
+    if !hashes.contains(hash) {
+        hashes.insert(hash.to_string());
+    }
+}
+
+/// Removes images on disk that only files closed `CLOSED_KEPT` before `now`
+/// have, `open` those that aren't. Opened again, a file hands them over
+/// again
+fn let_go_of_closed(open: &HashSet<String>, now: Instant) {
+    let mut users = USERS.lock().unwrap();
+    let Some(users) = users.as_mut() else { return };
+    let mut gone = HashSet::new();
+    users.retain(|file, (hashes, closed)| {
+        if open.contains(file) {
+            *closed = None;
+            return true;
+        }
+        let kept = now.duration_since(*closed.get_or_insert(now)) < CLOSED_KEPT;
+        if !kept {
+            gone.extend(std::mem::take(hashes));
+        }
+        kept
+    });
+    for hash in gone.iter().filter(|hash| !users.values().any(|(hashes, _)| hashes.contains(*hash))) {
+        remove_original(hash);
+    }
+}
+
+/// Removes image fill `hash`'s files, unless they're just being written
+fn remove_original(hash: &str) {
+    let Some(path) = original_path(hash) else { return };
+    let mut spilled = SPILLED.lock().unwrap();
+    if let Some(spilled) = spilled.as_mut().filter(|spilled| spilled.get(hash) == Some(&true)) {
+        spilled.remove(hash);
+        let _ = std::fs::remove_file(&path);
+    }
+    drop(spilled);
+    let mut smalls = SMALLS.lock().unwrap();
+    if let Some((file, ..)) = smalls.as_mut().and_then(|smalls| smalls.remove(&path.with_extension("small"))) {
+        let _ = std::fs::remove_file(file);
+    }
 }
 
 fn original_path(hash: &str) -> Option<std::path::PathBuf> {
@@ -2108,6 +2206,9 @@ fn fetch_image(ctx: &Ctx, webview: &Webview, key: &str, width: f64) -> Result<Im
         None => (key, None),
     };
     let started = Instant::now();
+    if let Some(file) = crate::tabs::file_in(&ctx.app, webview.label()) {
+        used_by(hash, file);
+    }
     let short = hash.get(..8).unwrap_or(hash);
     let small = small_path(hash);
     if let Some((img, _)) = small.as_deref().and_then(|path| from_small(path, width, adjust)) {
@@ -3216,6 +3317,85 @@ mod ring {
             assert!(matches!(&came[..], [Part::Frame(body), Part::Drew(seq, at, true)] if *body == frame && body.capacity() < frame.len() + 16 && (*seq, *at) == (i as u64, 2.5)));
             assert!(!take_parts(base, capacity, &mut partial, |_| panic!("nothing was sent")));
         }
+    }
+}
+
+#[cfg(test)]
+mod originals {
+    use super::*;
+
+    /// A folder of the test's own to stand for the one of all temporary
+    /// files
+    fn root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("ligma-test-{}-{name}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        root
+    }
+
+    fn files(dir: &std::path::Path) -> Vec<String> {
+        let mut files: Vec<String> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+        files.sort();
+        files
+    }
+
+    /// Has `link` lead to folder `to`, as anyone can without being asked
+    fn link(link: &std::path::Path, to: &std::path::Path) {
+        let made = std::process::Command::new("cmd").arg("/c").arg("mklink").arg("/j").arg(link).arg(to).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+
+    /// Images on disk go once the files that have them have been closed a
+    /// while, and the whole folder as Ligma quits, and nothing links lead to
+    #[test]
+    fn go_with_their_files() {
+        let root = root("originals");
+        let outside = root.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::write(outside.join("kept"), "kept").unwrap();
+        // A running Ligma's, those of ones that crashed, and what's named
+        // much the same
+        for name in ["ligma-originals-1", "ligma-originals-2", "ligma-originals-mine"] {
+            std::fs::create_dir(root.join(name)).unwrap();
+            std::fs::write(root.join(name).join("image"), name).unwrap();
+        }
+        link(&root.join("ligma-originals-2").join("link"), &outside);
+        link(&root.join("ligma-originals-3"), &outside);
+        let dir = make_originals(&root, &[1]).unwrap();
+        assert_eq!(files(&root), ["ligma-originals-1", "ligma-originals-3", &dir.file_name().unwrap().to_string_lossy(), "ligma-originals-mine", "outside"].map(String::from).into_iter().collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>());
+        assert_eq!(files(&outside), ["kept"], "what a link leads to was removed");
+
+        ORIGINALS.set(Some(dir.clone())).unwrap();
+        let open = |files: &[&str]| files.iter().map(|file| file.to_string()).collect::<HashSet<_>>();
+        let image = image::RgbaImage::new(4, 4);
+        for (file, hash) in [("first", "a1"), ("first", "b2"), ("second", "b2"), ("second", "c3")] {
+            used_by(hash, file.into());
+            spill(hash, hash.as_bytes());
+            keep_small(&small_path(hash).unwrap(), &image, (4, 4), 0);
+        }
+        assert_eq!(files(&dir).len(), 6);
+        let start = Instant::now();
+        let_go_of_closed(&open(&["first", "second"]), start);
+        let_go_of_closed(&open(&["second"]), start + CLOSED_KEPT);
+        // Opened again before long
+        let_go_of_closed(&open(&["first", "second"]), start + CLOSED_KEPT * 2);
+        let_go_of_closed(&open(&["second"]), start + CLOSED_KEPT * 3);
+        assert_eq!(files(&dir).len(), 6, "gone at once");
+        let_go_of_closed(&open(&["second"]), start + CLOSED_KEPT * 4);
+        assert_eq!((unspill("a1"), unspill("b2"), unspill("c3")), (None, Some(b"b2".to_vec()), Some(b"c3".to_vec())), "only those of files that are open stay");
+        assert_eq!(files(&dir).len(), 4, "small copies stay with the originals");
+        // Opened again later, it's kept again
+        used_by("a1", "first".into());
+        spill("a1", b"a1");
+        assert_eq!(unspill("a1"), Some(b"a1".to_vec()));
+
+        link(&dir.join("link"), &outside);
+        remove_originals();
+        assert!(!dir.exists(), "left as Ligma quit");
+        assert_eq!(files(&outside), ["kept"], "what a link leads to was removed");
+        spill("d4", b"d4");
+        assert!(!dir.exists() && unspill("d4").is_none(), "made again as Ligma quit");
+        std::fs::remove_dir(root.join("ligma-originals-3")).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
 
