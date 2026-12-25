@@ -13,7 +13,7 @@ use skia_safe::{Color4f, Paint, PaintStyle, Path, PathBuilder, PictureRecorder, 
 
 use super::super::super::committed;
 use super::super::super::effect_host::{Host, MOST};
-use super::super::super::effects::{self, HOSTS};
+use super::super::super::effects::{self, HELD_RUNNING, HELD_TIMES, HOSTS};
 use super::super::super::overlay::{self, Decoder, Drawn};
 use super::super::super::present::{Device, CACHED};
 use super::super::super::rt::Schema;
@@ -21,7 +21,8 @@ use super::super::super::run;
 use super::super::super::stats;
 use super::super::super::tree::{Frame, Tree};
 use super::super::super::vello::{gpus, luid, queue_of, Encoder, Paths, HELD};
-use super::super::{Gpu, HOLDS, IMAGES_BUDGET, IMAGES_BUDGET_IN_TEST, PLACEHOLDERS, PLACEHOLDERS_IN_TEST, UNUSED_MOST, UPLOADED_HERE};
+use super::super::{Gpu, HOLDS, IMAGES_BUDGET, IMAGES_BUDGET_IN_TEST, INPUTS_HELD, PLACEHOLDERS, PLACEHOLDERS_IN_TEST, UNUSED_MOST, UPLOADED_HERE};
+use super::stage::Till;
 use super::{check, data, fail, near, open, Allow, Fixture, Look};
 
 /// Bytes it may keep once nothing's drawn, as its atlases and what it
@@ -164,6 +165,98 @@ fn shaders_run_on_images_as_big_as_before() {
             check(test, frame, "before they ran again", &shown, &same);
         }
         check(test, &back, "once they've run again", &shown, &same);
+    });
+}
+
+/// How many of `what` the renderer has
+fn left(stage: &super::Stage, what: &str) -> usize {
+    stage.sizes().iter().find(|(name, _)| *name == what).unwrap().1
+}
+
+/// Waits for the renderer to have no more than `most` of `what`
+fn down_to(stage: &super::Stage, what: &str, most: usize) {
+    let until = Instant::now() + Duration::from_secs(30);
+    while left(stage, what) > most {
+        assert!(Instant::now() < until, "{} {what} are left", left(stage, what));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Zoomed in on as a run of theirs that's kept is followed by another,
+/// shaders end as sharp as they show: the size it takes was asked for of what
+/// the first drew, and dropped as the next, asked for far out, was to run
+#[test]
+fn shaders_zoomed_in_on_as_they_run() {
+    if super::software() {
+        return;
+    }
+    let test = "memory::shaders_zoomed_in_on_as_they_run";
+    let [out, close] = [0.1, 2.0].map(|scale| Look::new(-10.0, -10.0, scale, (1100, 900)));
+    let held = |times: usize| {
+        let until = Instant::now() + Duration::from_secs(30);
+        while HELD_TIMES.load(Ordering::SeqCst) < times {
+            assert!(Instant::now() < until, "{test}: nothing's run");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    open("scenes/shaders", true, |open| {
+        open.stage.forget();
+        let stage = open.start(out);
+        stage.still();
+        stage.look(close);
+        let shown = stage.still();
+        stage.look(out);
+        stage.still();
+        let times = HELD_TIMES.load(Ordering::SeqCst);
+        // One big enough to come halved far out
+        HELD_RUNNING.store(128, Ordering::SeqCst);
+        stage.rerun();
+        held(times + 1);
+        stage.rerun();
+        // Taken in once this answers
+        stage.sizes();
+        effects::HELD.store(true, Ordering::SeqCst);
+        HELD_RUNNING.store(0, Ordering::SeqCst);
+        held(times + 2);
+        stage.look(close);
+        stage.rest(Till::Drawn);
+        effects::HELD.store(false, Ordering::SeqCst);
+        // As `edits::REDRAWN`
+        check(test, &stage.still(), "before they ran again", &shown, &Allow { most: 16, some: 1000, line: 2 });
+    });
+}
+
+/// Shaders run again on images that come sharper as they run, also where
+/// that has to wait for others: what the first run drew was kept by then,
+/// and taken for what the next would
+#[test]
+fn shaders_run_again_on_images_come_as_they_ran() {
+    if super::software() {
+        return;
+    }
+    let test = "memory::shaders_run_again_on_images_come_as_they_ran";
+    let look = Look::new(-10.0, -10.0, 1.0, (1100, 900));
+    open("scenes/shaders", true, |open| {
+        open.stage.forget();
+        let shown = open.start(look).still();
+        open.stage.forget();
+        open.stage.come(10.0);
+        open.stage.images.hold(true);
+        effects::HELD.store(true, Ordering::SeqCst);
+        let stage = open.start(look);
+        stage.rest(Till::Drawn);
+        down_to(stage, "effects to run later", 0);
+        // One on the image, one on what another shader draws
+        let waiting = left(stage, "effects waiting");
+        assert!(waiting == 2, "{test}: {waiting} shaders wait for what they run on");
+        INPUTS_HELD.store(true, Ordering::SeqCst);
+        stage.images.hold(false);
+        down_to(stage, "effects waiting", 1);
+        effects::HELD.store(false, Ordering::SeqCst);
+        down_to(stage, "effects' runs", 0);
+        INPUTS_HELD.store(false, Ordering::SeqCst);
+        // As `edits::REDRAWN`
+        check(test, &stage.still(), "run on them at once", &shown, &Allow { most: 16, some: 1000, line: 2 });
     });
 }
 

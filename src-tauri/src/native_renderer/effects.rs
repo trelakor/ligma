@@ -40,6 +40,15 @@ pub struct Results {
     clock: u64,
     /// Runs asked for of what's since changed or gone, not to be run
     pub stale: std::collections::HashSet<String>,
+    /// The last run asked for of each key that's yet to end, by number
+    coming: HashMap<String, u64>,
+    /// And the last asked for before what it draws changed, as an image came
+    /// sharper. Up to it, what comes is shown till the next has run, not kept
+    outdated: HashMap<String, u64>,
+    asked: u64,
+    /// Jobs answered, for tests to wait for what's still in the channel
+    #[cfg(test)]
+    pub answered: u64,
     pub uploads: Arc<super::uploads::Uploads>,
 }
 
@@ -115,8 +124,42 @@ impl Full {
 }
 
 impl Results {
+    /// Whether what `key`'s effects drew can be had at any size without
+    /// running them again: it's kept, or will be once the run on its way ends
     pub fn has(&self, key: &str) -> bool {
-        self.kept.contains_key(key)
+        self.kept.contains_key(key) || !self.stale.contains(key) && self.coming.get(key).is_some_and(|run| !self.is_outdated(key, *run))
+    }
+
+    fn is_outdated(&self, key: &str, run: u64) -> bool {
+        self.outdated.get(key).is_some_and(|last| run <= *last)
+    }
+
+    /// Numbers a run of `key`, about to be asked for
+    pub fn ask(&mut self, key: &str) -> u64 {
+        self.asked += 1;
+        self.coming.insert(key.to_string(), self.asked);
+        self.asked
+    }
+
+    /// Run `run` of `key` ended, however it did. Whether what it drew is to
+    /// be kept
+    pub fn end(&mut self, key: &str, run: u64) -> bool {
+        #[cfg(test)]
+        {
+            self.answered += 1;
+        }
+        let current = !self.is_outdated(key, run);
+        if self.coming.get(key) == Some(&run) {
+            self.coming.remove(key);
+            self.outdated.remove(key);
+        }
+        current
+    }
+
+    /// Runs yet to end
+    #[cfg(test)]
+    pub fn runs(&self) -> usize {
+        self.coming.len()
     }
 
     /// Bytes of them in memory, and in files
@@ -133,6 +176,17 @@ impl Results {
         self.kept.len()
     }
 
+    /// `retain`, where what those draw has changed: nor is what runs on
+    /// their way draw kept
+    pub fn outdate(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        for (key, run) in &self.coming {
+            if !keep(key) {
+                self.outdated.insert(key.clone(), *run);
+            }
+        }
+        self.retain(keep);
+    }
+
     /// Drops what's kept for keys `keep` says no to
     pub fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
         let mut bytes = self.bytes;
@@ -146,7 +200,9 @@ impl Results {
         self.bytes = bytes;
     }
 
-    fn put(&mut self, key: &str, full: Full) {
+    fn put(&mut self, key: &str, mut full: Full) {
+        self.clock += 1;
+        full.used = self.clock;
         self.bytes += full.counted();
         if let Some(old) = self.kept.insert(key.to_string(), full) {
             self.bytes -= old.counted();
@@ -165,6 +221,8 @@ impl Results {
 /// A node's effects to run
 pub struct Run {
     pub key: String,
+    /// See `Results::ask`
+    pub number: u64,
     pub node: String,
     /// Each effect's code by name, and its settings
     pub chain: Vec<(String, serde_json::Value)>,
@@ -277,6 +335,23 @@ impl Hosted {
 #[cfg(test)]
 pub static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Holds back the end of runs at least this big on their longer side, if any,
+/// for a test to have more asked for meanwhile
+#[cfg(test)]
+pub static HELD_RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+/// How many times it's come to be held by either
+#[cfg(test)]
+pub static HELD_TIMES: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+fn wait_while(held: impl Fn() -> bool) {
+    HELD_TIMES.fetch_add(held() as usize, Ordering::SeqCst);
+    while held() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 fn run(mut hosted: Hosted, jobs: Receiver<Job>, messages: Sender<Msg>, fetch: Fetch, kept: Kept) {
     // Code that couldn't be had, and when: not asked for again for a while,
     // as a tab that didn't answer may have crashed and loaded again since
@@ -307,15 +382,20 @@ fn run(mut hosted: Hosted, jobs: Receiver<Job>, messages: Sender<Msg>, fetch: Fe
             }
         };
         #[cfg(test)]
-        while HELD.load(std::sync::atomic::Ordering::SeqCst) {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
+        wait_while(|| HELD.load(Ordering::SeqCst));
         // Only the latest for each node, when several came meanwhile
         let mut latest: Vec<Job> = vec![first];
         while let Ok(job) = jobs.try_recv() {
-            // A run isn't put off for a resize, which needs it first
-            if matches!(job, Job::Resize { .. }) && latest.iter().any(|other| matches!(other, Job::Run(_)) && other.key() == job.key()) {
-                continue;
+            // A run isn't put off for a resize, which needs it first, and
+            // draws what's come of it at that size
+            if let Job::Resize { key, width } = &job {
+                if let Some(run) = latest.iter_mut().find_map(|other| match other {
+                    Job::Run(run) if run.key == *key => Some(run),
+                    _ => None,
+                }) {
+                    run.shown = *width;
+                    continue;
+                }
             }
             latest.retain(|other| other.key() != job.key());
             latest.push(job);
@@ -324,15 +404,42 @@ fn run(mut hosted: Hosted, jobs: Receiver<Job>, messages: Sender<Msg>, fetch: Fe
             let key = job.key().to_string();
             // Moving a node asks again each frame, and what it was a frame
             // ago would show it going back there once it's stopped
-            if matches!(job, Job::Run(_)) && kept.lock().unwrap().stale.remove(&key) {
-                drop(job);
-                let _ = messages.send(Msg::Skipped(key));
-                continue;
+            if let Job::Run(run) = &job {
+                let mut results = kept.lock().unwrap();
+                if results.stale.remove(&key) {
+                    results.end(&key, run.number);
+                    drop(results);
+                    drop(job);
+                    let _ = messages.send(Msg::Skipped(key));
+                    continue;
+                }
             }
             let ran = matches!(job, Job::Run(_));
             let done = match job {
-                Job::Run(run) => one(&mut hosted, &fetch, &mut missing, &kept, run),
-                Job::Resize { key, width } => resize(&kept, &key, width),
+                Job::Run(run) => {
+                    let number = run.number;
+                    #[cfg(test)]
+                    let longest = run.width.max(run.height) as usize;
+                    let done = one(&mut hosted, &fetch, &mut missing, &kept, run);
+                    #[cfg(test)]
+                    wait_while(|| (1..=longest).contains(&HELD_RUNNING.load(Ordering::SeqCst)));
+                    let mut results = kept.lock().unwrap();
+                    let current = results.end(&key, number);
+                    done.map(|(img, full)| {
+                        if current {
+                            results.put(&key, full);
+                        }
+                        img
+                    })
+                }
+                Job::Resize { key, width } => {
+                    let done = resize(&kept, &key, width);
+                    #[cfg(test)]
+                    {
+                        kept.lock().unwrap().answered += 1;
+                    }
+                    done
+                }
             };
             match done {
                 Ok(mut img) => {
@@ -354,7 +461,7 @@ fn run(mut hosted: Hosted, jobs: Receiver<Job>, messages: Sender<Msg>, fetch: Fe
     hosted.rest();
 }
 
-fn one(hosted: &mut Hosted, fetch: &Fetch, missing: &mut HashMap<String, (String, Instant)>, kept: &Kept, mut job: Run) -> Result<Img, String> {
+fn one(hosted: &mut Hosted, fetch: &Fetch, missing: &mut HashMap<String, (String, Instant)>, kept: &Kept, mut job: Run) -> Result<(Img, Full), String> {
     hosted.get()?;
     let Hosted { host: Some(Ok(host)), code, .. } = hosted else { return Err("not set up".into()) };
     for (id, _) in &job.chain {
@@ -390,13 +497,9 @@ fn one(hosted: &mut Hosted, fetch: &Fetch, missing: &mut HashMap<String, (String
     let pixels = host.run(&job.node, &chain, &job.pixels, job.width, job.height, job.scale, 0.0)?;
     let ran = start.elapsed();
     dump(&job, &pixels);
-    let img = shrunk(&pixels, job.width, job.height, job.scale, job.shown);
+    let img = shrunk(&pixels, job.width, job.height, job.scale, job.shown)?;
     trace(|| format!("effects {} {}x{} {:.1}ms run={:.1} shown={:.0}", job.key, job.width, job.height, start.elapsed().as_secs_f64() * 1000.0, ran.as_secs_f64() * 1000.0, job.shown));
-    let mut results = kept.lock().unwrap();
-    results.clock += 1;
-    let used = results.clock;
-    results.put(&job.key, Full { data: Pixels::Raw(pixels.into()), width: job.width, height: job.height, scale: job.scale, used });
-    img
+    Ok((img, Full { data: Pixels::Raw(pixels.into()), width: job.width, height: job.height, scale: job.scale, used: 0 }))
 }
 
 /// Compresses one result left as it is, but the latest where `older`, if

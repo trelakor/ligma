@@ -729,11 +729,17 @@ const IN_VIEW: Duration = Duration::from_secs(2);
 /// How long a node's effects running holds up its next run
 const EFFECT_PATIENCE: Duration = Duration::from_secs(5);
 
+/// Has effects asked for run later, as if others' inputs took all they may
+#[cfg(test)]
+pub static INPUTS_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Whether effects' inputs not run yet take as much as they may with one of
 /// `bytes` more, or this pass has `spent` as long as it may drawing them, and
 /// if so has effect `key` run later, see `Painter::effects_later`
 fn inputs_full(inputs: &std::sync::atomic::AtomicUsize, bytes: usize, spent: Duration, later: &mut Vec<(String, f64)>, key: &str, width: f64) -> bool {
     let taken = inputs.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(test)]
+    let spent = if INPUTS_HELD.load(std::sync::atomic::Ordering::SeqCst) { INPUTS_A_PASS } else { spent };
     if spent < INPUTS_A_PASS && (taken == 0 || taken + bytes <= EFFECT_INPUTS) {
         return false;
     }
@@ -2229,6 +2235,9 @@ pub struct Painter {
     effects: Sender<Job>,
     /// What effects drew, whole, kept on their thread
     kept: Kept,
+    /// What's come of `Results::answered`
+    #[cfg(test)]
+    effects_answered: u64,
     /// Who's waiting for there to be nothing left to draw
     #[cfg(test)]
     rests: Vec<visual::Rest>,
@@ -2548,6 +2557,8 @@ impl Painter {
             graves: Vec::new(),
             maker: None,
             kept,
+            #[cfg(test)]
+            effects_answered: 0,
             #[cfg(test)]
             rests: Vec::new(),
         }
@@ -6740,7 +6751,7 @@ impl Painter {
                 // ids would show for these
                 self.images.retain(|key, _| !by_node_id(key));
                 self.asked.retain(|key, _| !by_node_id(key));
-                self.kept.lock().unwrap().retain(|key| !by_node_id(key));
+                self.kept.lock().unwrap().outdate(|key| !by_node_id(key));
                 self.waiting_areas.clear();
                 self.effects_waiting.clear();
                 for (key, _) in self.effects_later.drain(..) {
@@ -6798,7 +6809,7 @@ impl Painter {
                     }
                     true
                 });
-                self.kept.lock().unwrap().retain(|key| {
+                self.kept.lock().unwrap().outdate(|key| {
                     let id = key.strip_prefix(EFFECT).map_or(key, |id| id.split('>').next().unwrap_or(id));
                     !scene.changed(id, &changed)
                 });
@@ -6811,6 +6822,10 @@ impl Painter {
             }
             Msg::View(view) => self.set_view(view),
             Msg::Failed(key) => {
+                #[cfg(test)]
+                {
+                    self.effects_answered += key.starts_with(EFFECT) as u64;
+                }
                 self.asked.remove(&key);
                 self.kept.lock().unwrap().stale.remove(&key);
                 self.effects_done(&key);
@@ -6822,6 +6837,10 @@ impl Painter {
                 }
             }
             Msg::Skipped(key) => {
+                #[cfg(test)]
+                {
+                    self.effects_answered += 1;
+                }
                 self.asked.remove(&key);
                 self.effects_done(&key);
             }
@@ -6829,6 +6848,10 @@ impl Painter {
                 #[cfg(test)]
                 if width.is_some() {
                     self.watch_came(&key, &img);
+                }
+                #[cfg(test)]
+                {
+                    self.effects_answered += key.starts_with(EFFECT) as u64;
                 }
                 self.effects_done(&key);
                 // Fetches run side by side, so one asked for before can come
@@ -6930,7 +6953,7 @@ impl Painter {
                 self.images.clear();
                 self.asked.clear();
                 // Which a test may have had drawn from other images
-                self.kept.lock().unwrap().retain(|_| false);
+                self.kept.lock().unwrap().outdate(|_| false);
             }
             #[cfg(test)]
             Msg::Rerun => {
@@ -6944,7 +6967,7 @@ impl Painter {
                     .filter(|(key, _)| key.starts_with(EFFECT))
                     .collect();
                 for (key, width) in effects {
-                    self.kept.lock().unwrap().retain(|kept| kept != key);
+                    self.kept.lock().unwrap().outdate(|kept| kept != key);
                     self.asked.remove(&key);
                     self.ask(&[(key, width)], None);
                 }
@@ -7230,7 +7253,7 @@ impl Painter {
         self.effects_waiting = waiting;
         for (effect, width, _) in ready {
             // Run again on what came, not only resized as it was
-            self.kept.lock().unwrap().retain(|kept| kept != effect);
+            self.kept.lock().unwrap().outdate(|kept| kept != effect);
             self.asked.remove(&effect);
             self.ask(&[(effect, width)], None);
         }
@@ -9772,7 +9795,8 @@ impl Painter {
         }
         let vram = if tracing() { self.gpu.used() >> 20 } else { 0 };
         trace(|| format!("effect input {key} {pw}x{ph} vram={vram}"));
-        self.read_for_effects(surface, Run { key: key.to_string(), node: id, chain, drawn: None, pixels: Vec::new(), width: pw as u32, height: ph as u32, scale, shown: width, _input: None });
+        let number = self.kept.lock().unwrap().ask(key);
+        self.read_for_effects(surface, Run { key: key.to_string(), number, node: id, chain, drawn: None, pixels: Vec::new(), width: pw as u32, height: ph as u32, scale, shown: width, _input: None });
     }
 
     /// Hands what's drawn on `surface` to the effects' thread, which reads it
@@ -9784,6 +9808,7 @@ impl Painter {
         let _span = super::span::span("submit effect input");
         let Some(drawn) = self.gpu.hand_over(surface) else {
             log::warn!("native renderer: couldn't read the input of {}'s effects", run.key);
+            self.kept.lock().unwrap().end(&run.key, run.number);
             // Asked for again later, as one that couldn't be run
             self.handle(Msg::Failed(run.key));
             return;
@@ -9885,8 +9910,11 @@ impl Painter {
         self.effects_again.remove(&effect.node);
         // Wanted again if it's been let go of since it last ran, as by an
         // undo or another tab, which would have it skipped
-        self.kept.lock().unwrap().stale.remove(key);
-        let run = Run { key: key.to_string(), node: effect.node, chain: effect.chain, drawn: None, pixels: Vec::new(), width: pw as u32, height: ph as u32, scale, shown: width, _input: None };
+        let mut kept = self.kept.lock().unwrap();
+        kept.stale.remove(key);
+        let number = kept.ask(key);
+        drop(kept);
+        let run = Run { key: key.to_string(), number, node: effect.node, chain: effect.chain, drawn: None, pixels: Vec::new(), width: pw as u32, height: ph as u32, scale, shown: width, _input: None };
         match surface {
             Some(surface) => self.read_for_effects(surface, run),
             None => {

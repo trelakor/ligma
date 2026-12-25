@@ -272,6 +272,10 @@ impl Painter {
         }
         let there = |key: &str, width: f64| self.images.get(key).is_some_and(|img| !img.stale) && !self.is_lessened(key, width);
         let owed = self.asked.iter().find(|(key, &width)| key.starts_with(EFFECT) && !there(key, width) && !self.failed.contains_key(*key)).map(|(key, _)| key.clone());
+        let runs = {
+            let kept = self.kept.lock().unwrap();
+            kept.runs() > 0 || kept.answered != self.effects_answered
+        };
         let busy = [
             ("something to draw", self.dirty || self.whole_busy() || !self.drawn_tiles.is_empty()),
             ("effects due", !self.effects_due.is_empty()),
@@ -285,6 +289,7 @@ impl Painter {
             (owed.as_deref().unwrap_or_default(), owed.is_some()),
             ("effects' inputs yet to run", self.inputs.load(Ordering::Relaxed) > 0),
             ("effects to run as inputs are read", !self.effects_later.is_empty()),
+            ("effects' runs", runs),
         ];
         *BUSY.lock().unwrap() = busy.iter().filter(|(_, is)| *is).map(|(what, _)| *what).chain(next.map(|_| "more to draw later")).collect::<Vec<_>>().join(", ");
         // All but what the effects owe
@@ -360,7 +365,10 @@ impl Stage {
         unsafe { SetUnhandledExceptionFilter(Some(crashed)) };
         super::BY_VELLO.store(vello, Ordering::SeqCst);
         // Not held by a test that failed
-        crate::native_renderer::effects::HELD.store(false, Ordering::SeqCst);
+        for held in [&effects::HELD, &super::super::INPUTS_HELD] {
+            held.store(false, Ordering::SeqCst);
+        }
+        effects::HELD_RUNNING.store(0, Ordering::SeqCst);
         let (send, receive) = channel();
         let requests = Arc::new(Requests::default());
         let (jobs, job_queue) = channel();
