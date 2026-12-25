@@ -119,10 +119,10 @@ const CHUNK = `(self.rspackChunk_figma_web_bundler = self.rspackChunk_figma_web_
   17(e, t, n) {
     n.d(t, { Images: () => Images, Layer: () => Layer });
     const all = { Bindings: { findImagesUnder: (at, root) => root.flatMap((layer) => (layer.hashes ? layer : Layer.all.get(layer)).hashes) }, Documents: { getMutableActiveDocument: () => ({}) } };
-    // Figma's own loading: done as all its downloads are
+    // Figma's own loading: done as all its downloads are, each made once
     class Images {
       unresolvedImagesUnder(e,t,n){ const r=n??all.Documents?.getMutableActiveDocument(); return all.Bindings?.findImagesUnder(r,e,t) }
-      loadAllImagesUnder(e,t,n,r=null,i,a={}){return Promise.all(e.map((id)=>Layer.all.get(id).load?.())).then(()=>({ totalImages: 0 }))}
+      loadAllImagesUnder(e,t,n,r=null,i,a={}){return Promise.all(e.map((id)=>{const l=Layer.all.get(id);return l.loading??=l.load?.()})).then(()=>({ totalImages: 0 }))}
     }
     // A layer, its images' hashes, and what draws it once they're loaded. One
     // exported with what's around it has its page's loaded
@@ -514,7 +514,10 @@ const CHECKS = async () => {
       put([over], box(300, 200), "GROUP");
       put([near], box(440, 0), "SECTION");
       put([far], box(2000, 0), "SECTION");
+      let loaded = false;
+      let after = null;
       put([unloaded], box(0, 340), "SECTION").load = async () => {
+        after = loaded;
         const { bitmap } = await decode(unloaded);
         Object.assign(unloaded, { width: 1500, height: 900, texture: textured(bitmap) });
         bitmap.close();
@@ -523,6 +526,10 @@ const CHECKS = async () => {
       // A page of many, on a page that's never idle
       for (let i = 0; i < 1200; i++) put([], box(5000, i), "GROUP");
       const section = put([own], box(0, 0), "SECTION", async () => [await drawnAs(own), await drawnAs(over), await drawnAs(near), unloaded.texture && (await drawnAs(unloaded))]);
+      section.load = async () => {
+        await wait(500);
+        loaded = true;
+      };
       for (const layer of page.children) {
         const { absoluteBoundingBox: at } = layer;
         for (const bounds of ["absoluteBoundingBox", "absoluteRenderBounds"])
@@ -537,6 +544,7 @@ const CHECKS = async () => {
         const took = performance.now() - began;
         ok(took < 3000, `it took ${Math.round(took)} ms`);
         ok(unloaded.texture, "one near it wasn't loaded");
+        ok(!after, "one near it was only loaded after the section's own");
         for (const [i, one] of [own, over, near, unloaded].entries()) await sharp(one, drawn[i]);
         await small(far);
         await small(hidden);

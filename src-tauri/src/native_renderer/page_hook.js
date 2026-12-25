@@ -2443,7 +2443,7 @@ onmessage = async (event) => {
               // Named so as not to hide the module's own names, which the
               // two found above are
               `__ligmaImagesUnder(__ligmaRoot,__ligmaKinds,__ligmaDoc){const __ligmaAt=__ligmaDoc??${documents}?.getMutableActiveDocument();return __ligmaAt&&${bindings}?.findImagesUnder(__ligmaAt,__ligmaRoot,__ligmaKinds)||[]}` +
-              `loadAllImagesUnder(...a){const h=window.__ligmaHook,u=(roots=a[0])=>this.__ligmaImagesUnder(roots,a[1],a[4]),e=h?.imagesComing?.(u,a[2],a[0]),p=this.__ligmaLoadAllImagesUnder(...a);e&&p.then(e,e);return h?.imagesNeeded?p.then(r=>h.imagesNeeded(u,a[2],a[0],o=>this.__ligmaLoadAllImagesUnder(o,a[1],a[2],null,a[4])).then(()=>r)):p}` +
+              `loadAllImagesUnder(...a){const h=window.__ligmaHook,u=(roots=a[0])=>this.__ligmaImagesUnder(roots,a[1],a[4]),l=o=>this.__ligmaLoadAllImagesUnder(o,a[1],a[2],null,a[4]),e=h?.imagesComing?.(u,a[2],a[0],l),p=this.__ligmaLoadAllImagesUnder(...a);e&&p.then(e,e);return h?.imagesNeeded?p.then(r=>h.imagesNeeded(u,a[2],a[0],l).then(()=>r)):p}` +
               `__ligmaLoadAllImagesUnder(${params}){`,
           );
         },
@@ -2916,14 +2916,19 @@ onmessage = async (event) => {
     // As Figma starts loading images. Of a whole page's, those the export
     // won't draw are kept smallest as they come, not `KEEP_FULL` ms later:
     // they may be hundreds, and Figma then draws for up to a minute with no
-    // timer run meanwhile. Returns what to call once they're loaded
-    hook.imagesComing = (hashesUnder, reason, roots) => {
+    // timer run meanwhile. Those of layers over a section are loaded along
+    // with its own, rather than after. Returns what to call once Figma's are
+    hook.imagesComing = (hashesUnder, reason, roots, load) => {
       reason = String(reason);
       if (UNDRAWN.test(reason) || SMALL.test(reason)) return;
       let needed = null;
       let over = false;
       (async () => {
-        if (!(await isPage(roots))) return;
+        if (!(await isPage(roots))) {
+          const others = await besides(roots);
+          if (others.layers.length) await load?.(others.layers);
+          return;
+        }
         const layers = exportedOf(reason, exportsOf(reason));
         if (!layers?.length) return;
         needed = imagesOf(hashesUnder, layers, await besides(layers, true));
