@@ -223,6 +223,10 @@ pub enum Msg {
     /// The same as if what's drawn there had changed
     #[cfg(test)]
     Soil(Vec<Rect>),
+    /// Has every image made as small as it's kept, as if it showed that far
+    /// out
+    #[cfg(test)]
+    Lessen,
     /// How many each of its long-lived maps and lists has
     #[cfg(test)]
     Sizes(Sender<Vec<(&'static str, usize)>>),
@@ -7373,6 +7377,12 @@ impl Painter {
             #[cfg(test)]
             Msg::Soil(areas) => self.drop_tiles(&areas),
             #[cfg(test)]
+            Msg::Lessen => {
+                let fills = self.images.iter().map(|(key, _)| key).filter(|key| !key.starts_with(RENDER) && !key.starts_with(EFFECT));
+                let smaller = fills.map(|key| (key.clone(), 1.0, true)).collect();
+                self.make_smaller(smaller);
+            }
+            #[cfg(test)]
             Msg::Rerun => {
                 // As wide as this zoom shows them, which may not be the one
                 // they were last drawn at
@@ -8761,6 +8771,11 @@ impl Painter {
                 break;
             }
             if self.asked.get(&key) == Some(&width) || self.floors.contains_key(&key) || (!forced && self.grown.get(&key).is_some_and(|at| at.elapsed() < NEEDED_FOR)) {
+                continue;
+            }
+            // Nor one effects wait to have bigger, which on its way would be
+            // taken for one of a view gone by, and they'd never run
+            if self.effects_waiting.iter().any(|(.., on)| on.contains(&key)) {
                 continue;
             }
             let Some(img) = self.images.get(&key) else { continue };

@@ -519,6 +519,12 @@ impl Stage {
         self.tell(Msg::Soil(places.iter().map(|place| look.area(place)).collect()));
     }
 
+    /// Has every image made as small as it's kept, as if it showed that far
+    /// out
+    pub fn lessen(&self) {
+        self.tell(Msg::Lessen);
+    }
+
     /// Left alone for long, and the bytes its images take then
     pub fn sleep(&self) -> usize {
         let (reply, done) = channel();

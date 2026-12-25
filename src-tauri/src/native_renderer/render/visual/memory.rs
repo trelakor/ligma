@@ -700,6 +700,37 @@ fn images_made_smaller_under_tiles() {
     });
 }
 
+/// Shaders run once the images they wait for come, though the view was found
+/// to show those smaller meanwhile, as where something else draws them too
+#[test]
+fn shaders_on_images_shown_small() {
+    if super::software() {
+        return;
+    }
+    let test = "memory::shaders_on_images_shown_small";
+    let look = Look::new(-10.0, -10.0, 1.0, (1100, 900));
+    open("scenes/shaders", true, |open| {
+        open.stage.forget();
+        let shown = open.start(look).still();
+        open.stage.forget();
+        open.stage.come(150.0);
+        open.stage.images.hold(true);
+        let stage = open.start(look);
+        let until = Instant::now() + Duration::from_secs(20);
+        while left(stage, "effects waiting") == 0 {
+            assert!(Instant::now() < until, "{test}: no shader waited");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // All of them
+        std::thread::sleep(Duration::from_millis(500));
+        stage.lessen();
+        stage.images.hold(false);
+        let still = stage.ask(Till::Still).recv_timeout(Duration::from_secs(20));
+        assert!(still.is_ok(), "{test}: never still, with {} left", BUSY.lock().unwrap());
+        check(test, &stage.still(), "with none here before", &shown, &Allow { most: 1, some: 0, line: 0 });
+    });
+}
+
 /// Shaders draw the same whichever copy of their images is here first: none,
 /// the smallest, or as big as they come, for something close up. Each runs
 /// once, not on a small copy and again on the one it takes
