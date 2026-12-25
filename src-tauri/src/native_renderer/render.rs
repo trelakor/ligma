@@ -1271,6 +1271,8 @@ const FRAMES_A_PASS: Duration = Duration::from_millis(8);
 /// Or this many times as long as the pass before took to draw, if that's
 /// longer, so showing them on the way holds up the last by little
 const FRAMES_FOR_DRAWING: u32 = 8;
+/// And no longer than this, as nothing new is on screen meanwhile
+const FRAMES_A_PASS_MOST: Duration = Duration::from_millis(250);
 
 /// Images are kept as big as they were ever needed, which drawn with
 /// mipmaps shows the same as a smaller copy, till together they pass this
@@ -2676,9 +2678,10 @@ impl Painter {
             // them in till they stopped, and none shown till then. So past
             // a while of them, those yet to come wait till those here are
             // drawn and shown
-            let most = FRAMES_A_PASS.max(drawing * FRAMES_FOR_DRAWING);
+            let drew = drawing;
             #[cfg(test)]
-            let most = COUNTED.lock().unwrap().as_ref().map_or(most, |counted| FRAMES_A_PASS.max(counted.draw * FRAMES_FOR_DRAWING));
+            let drew = COUNTED.lock().unwrap().as_ref().map_or(drew, |counted| counted.draw);
+            let most = (drew * FRAMES_FOR_DRAWING).clamp(FRAMES_A_PASS, FRAMES_A_PASS_MOST);
             let (mut on_frames, mut enough) = (Duration::ZERO, false);
             let mut message = held.pop_front();
             held.extend(first);

@@ -720,8 +720,11 @@ fn changes_that_pile_up_are_shown_meanwhile() {
     super::close();
     let (fixture, scene) = small();
     let mut stage = Stage::open(&fixture, true, None);
-    // Drawn into part of the view, and as all of it
-    for only in ["layer", "background", "thousands"] {
+    let millis = Duration::from_millis;
+    // Drawn into part of the view, and as all of it, and where drawing takes
+    // so long that as many as it's worth would leave nothing new on screen
+    // for half a second
+    for (only, change, draw, each) in [("layer", 3, 3, FRAMES_FOR_DRAWING), ("background", 3, 3, FRAMES_FOR_DRAWING), ("thousands", 3, 3, FRAMES_FOR_DRAWING), ("background", 10, 60, 25)] {
         for (mut page, edit) in edits(&scene, only, STEPS) {
             stage.tab(edit.name).send(&page.whole(), |header| edit.near.put(header));
             stage.still();
@@ -731,8 +734,7 @@ fn changes_that_pile_up_are_shown_meanwhile() {
             stage.still();
             EDITS_LAST.lock().unwrap().replace(Instant::now());
             watch();
-            let millis = Duration::from_millis;
-            COUNTED.lock().unwrap().replace(Counted { change: millis(3), draw: millis(3), hold: true, passes: Vec::new() });
+            COUNTED.lock().unwrap().replace(Counted { change: millis(change), draw: millis(draw), hold: true, passes: Vec::new() });
             for frame in &edit.steps {
                 stage.send(frame, |header| edit.near.put(header));
             }
@@ -742,8 +744,8 @@ fn changes_that_pile_up_are_shown_meanwhile() {
             let passes = COUNTED.lock().unwrap().take().unwrap().passes;
             // The first may begin with fewer, on a slow computer
             let steps = edit.steps.len();
-            let all = passes.iter().all(|(took, handed)| *took <= FRAMES_FOR_DRAWING && *handed) && passes.iter().map(|(took, _)| *took as usize).sum::<usize>() == steps;
-            assert!(all && passes.len() <= steps.div_ceil(FRAMES_FOR_DRAWING as usize) + 1, "{}: changes each pass took in, and whether they were handed over before more were: {passes:?}", edit.name);
+            let all = passes.iter().all(|(took, handed)| *took <= each && *handed) && passes.iter().map(|(took, _)| *took as usize).sum::<usize>() == steps;
+            assert!(all && passes.len() <= steps.div_ceil(each as usize) + 1, "{}: changes each pass took in, and whether they were handed over before more were: {passes:?}", edit.name);
         }
     }
 }
