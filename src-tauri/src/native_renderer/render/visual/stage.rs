@@ -507,6 +507,13 @@ impl Stage {
         (self.tab.clone(), self.last.clone())
     }
 
+    /// The canvas's size alone, as comes just before the view as it is then
+    pub fn resize(&mut self, size: (u32, u32)) {
+        self.size = size;
+        *self.hub.size.lock().unwrap() = size;
+        self.tell(Msg::Resize(size.0, size.1));
+    }
+
     /// A tab shown before is again
     pub fn back(&mut self, tab: String, last: Value) {
         self.tab(&tab);
@@ -525,9 +532,7 @@ impl Stage {
         // The canvas's size first, as the app sends it
         let size = frame.view().canvas();
         if size != self.size {
-            self.size = size;
-            *self.hub.size.lock().unwrap() = size;
-            self.tell(Msg::Resize(size.0, size.1));
+            self.resize(size);
         }
         self.hub.frame_view(self.seq, frame.view(), self.over.take(), frame.edits(), None, 0.0);
         self.tell(Msg::Frame(Box::new(frame)));

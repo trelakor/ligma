@@ -335,6 +335,24 @@ fn laps(test: &str, size: (u32, u32), far: i32) {
     });
 }
 
+/// The canvas's new size comes a while before the view it's for, as when the
+/// computer's busy. Nothing's drawn at the zoom the view before would be at
+/// in it, which looks like zooming, so is softer
+#[test]
+fn resized() {
+    let look = start("faraway");
+    open("scenes/faraway", true, |open| {
+        let truth = open.fresh(look);
+        open.start(Look { size: (1110, 833), ..look }).still();
+        let fixture = open.fixture.clone();
+        let stage = open.tab();
+        stage.resize(look.size);
+        std::thread::sleep(Duration::from_millis(60));
+        stage.send(&fixture.frames[0], |header| look.put(header));
+        check("moving::resized", &stage.now(), "drawn at that size", &truth, &near("faraway"));
+    });
+}
+
 macro_rules! moving {
     ($($scene:ident)+) => {
         $(mod $scene {

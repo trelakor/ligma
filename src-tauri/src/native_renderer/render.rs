@@ -1449,6 +1449,8 @@ const IDLE: Duration = Duration::from_secs(3);
 const FREE_AFTER: Duration = Duration::from_secs(30);
 /// The zoom counts as settled when it hasn't changed for this long
 const SETTLE: Duration = Duration::from_millis(120);
+/// How long the view may come after the canvas's new size
+const RESIZED: Duration = Duration::from_millis(200);
 
 /// Tiles of the coarse level kept, 1 MB each. Drawn at a half to a quarter
 /// of the view's pixels, they stand in wherever a pan reaches before its
@@ -2035,6 +2037,8 @@ pub struct Painter {
     checker: Option<skia_safe::RuntimeEffect>,
     grid: Option<(skia_safe::RuntimeEffect, skia_safe::RuntimeEffect)>,
     view: Option<View>,
+    /// When the canvas's size last changed, till the view for it comes
+    resized: Option<Instant>,
     /// The last zoom (pixels per unit) and when it changed
     zoom: (f32, Instant),
     /// When the zoom changed before its last change
@@ -2346,6 +2350,7 @@ impl Painter {
                 .map_err(|error| log::warn!("native renderer: grid: {error}"))
                 .ok(),
             view: None,
+            resized: None,
             zoom: (0.0, Instant::now()),
             zoom_was: Instant::now(),
             moved: Instant::now(),
@@ -2897,6 +2902,12 @@ impl Painter {
         // drawing the view meanwhile can take seconds on a big file
         if !self.vello_ready() && self.vello_starting.is_some() {
             return Some(Duration::from_millis(16));
+        }
+        // The canvas's size comes just before the view as it shows at that
+        // size. The one before would come out at another zoom in it, and
+        // what's drawn for that be scaled for a moment
+        if self.resized.is_some_and(|at| at.elapsed() < RESIZED) {
+            return Some(Duration::from_millis(4));
         }
         let view = self.view.clone()?;
         let (px, preview, width, height) = view.drawn(self.gpu.size);
@@ -6529,6 +6540,8 @@ impl Painter {
             }
             Msg::Resize(width, height) => {
                 if (width, height) != self.gpu.size && width > 0 && height > 0 {
+                    let followed = self.view.as_ref().is_some_and(|view| view.canvas() == self.gpu.size && view.canvas() != (width, height));
+                    self.resized = followed.then(Instant::now);
                     self.scratch.clear();
                     self.gpu.resize(width, height);
                     self.dirty = true;
@@ -6646,6 +6659,7 @@ impl Painter {
 
     fn set_view(&mut self, view: View) {
         let _span = super::span::span("set view");
+        self.resized = None;
         if self.view.as_ref() == Some(&view) {
             return;
         }
