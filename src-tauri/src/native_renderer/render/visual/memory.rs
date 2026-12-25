@@ -1010,6 +1010,12 @@ fn heap_given_back_asleep() {
         stage.still();
         stage.look(away);
         let shown = stage.still();
+        let free = || {
+            let [_, used, committed] = super::heap::heaps();
+            committed.saturating_sub(used) >> 10
+        };
+        // Some of it for good, between what tests before this one left
+        let had = free();
         // As a file being opened lets go of, made on many threads and of
         // every size, which Windows keeps some of
         std::thread::scope(|scope| {
@@ -1017,10 +1023,6 @@ fn heap_given_back_asleep() {
             let made: Vec<_> = made.into_iter().map(|made| made.join().unwrap()).collect();
             drop(made);
         });
-        let free = || {
-            let [_, used, committed] = super::heap::heaps();
-            committed.saturating_sub(used) >> 10
-        };
         let (kept, blocks) = super::super::super::vello::simple_blocks();
         let before = free();
         stage.sleep();
@@ -1028,15 +1030,15 @@ fn heap_given_back_asleep() {
         // else a busy computer runs. Windows' software renderer keeps
         // megabytes of the heap free of its own
         let software = super::software();
-        let (most, patience) = if software { (before.saturating_sub(1), 60) } else { (before / 2, 5) };
+        let (most, patience) = if software { (before.saturating_sub(1), 60) } else { (had + before.saturating_sub(had) / 2, 5) };
         let since = std::time::Instant::now();
         while since.elapsed() < Duration::from_secs(patience) && (free() > most || super::super::super::vello::simple_blocks().1 > 16) {
             std::thread::sleep(Duration::from_millis(20));
         }
         let (after, (left, packed)) = (free(), super::super::super::vello::simple_blocks());
-        println!("{test}: {kept} paths' lines in {blocks} blocks, then {left} in {packed}, {before} KB of the heap free, then {after}");
+        println!("{test}: {kept} paths' lines in {blocks} blocks, then {left} in {packed}, {had} KB of the heap free, {before} once more was let go of, then {after}");
         assert!(left > 100 && packed <= 16, "{test}: {left} paths' lines in {packed} blocks asleep");
-        assert!(after <= most, "{test}: {after} KB of the heap free asleep, of {before}");
+        assert!(after <= most, "{test}: {after} KB of the heap free asleep, of {before}, and {had} before");
         stage.look(look);
         stage.look(away);
         check(test, &stage.still(), "after sleeping", &shown, &near("dense"));
