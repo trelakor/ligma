@@ -189,6 +189,9 @@ fn needs_more_constants() {
         let _ = context.flush_and_submit();
     };
     draw(&mut on.context, 8);
+    if super::software() {
+        idle();
+    }
     *EXPECTED.lock().unwrap() = Some(Vec::new());
     LOSE.store(256 << 10, Ordering::SeqCst);
     // Each takes 256 bytes or more, and there are 128 KiB to begin with
@@ -309,6 +312,9 @@ fn clocks() {
         std::thread::sleep(Duration::from_millis(1));
     }
     assert_eq!(calls(), [(at, 1)]);
+    if super::software() {
+        idle();
+    }
     *EXPECTED.lock().unwrap() = Some(Vec::new());
     unsafe { device.device.cast::<ID3D12Device5>().unwrap().RemoveDevice() }
     drop(clocks);
