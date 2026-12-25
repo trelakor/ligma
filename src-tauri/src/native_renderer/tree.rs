@@ -3070,7 +3070,7 @@ impl<'a> Drawer<'a> {
         // Under a perspective a pixel covers more texels the further off
         // it is, which mipmaps follow and a footprint worked out once can't
         let shown = if self.lens.is_some() { 0.0 } else { shown };
-        draw::image_shader(self.kit, img, to_node, tile, &ctm, self.px, shown, self.aa, self.cast)
+        draw::image_shader(self.kit, img, to_node, tile, &ctm, self.px, shown, self.aa, self.cast.then_some(paint.opacity.unwrap_or(1.0)))
     }
 
     /// A pattern fill: its source drawn into a tile, which repeats

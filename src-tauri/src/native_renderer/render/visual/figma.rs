@@ -69,6 +69,7 @@ figma! {
     fading [x1 x2 far small]
     photos [x1 x2 small]
     silhouettes [x1 x2 far]
+    leftovers [x1 x2]
     burns [x1 x2 far]
     grain [x1 x2 far]
     invented_light [x1 x2 far]

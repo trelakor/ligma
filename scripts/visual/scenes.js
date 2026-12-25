@@ -664,6 +664,40 @@ const SCENES = {
     });
   },
 
+  // Pictures cut out as they often are, with a little left around them that's
+  // hardly there, which casts or not by how see-through the fill is too
+  async leftovers() {
+    figma.currentPage.backgrounds = solid(0.95, 0.75, 0.55);
+    const left = await leftover(140, 100);
+    const cast = shadow({ color: { r: 0.8, g: 0, b: 0.5, a: 1 }, offset: { x: 10, y: 10 }, radius: 0, showShadowBehindNode: false });
+    const light = inner({ color: { r: 1, g: 0, b: 0, a: 1 }, offset: { x: 8, y: 8 }, radius: 0 });
+    const glass = { type: "GLASS", visible: true, lightIntensity: 0.8, lightAngle: 217, refraction: 0.6, depth: 10, dispersion: 0, radius: 4, splay: 0 };
+    const bars = (p, x, y) => { for (let i = 0; i < 14; i++) rect(p, x, y + i * 8, 140, 4, i % 2 ? solid(0.1, 0.5, 0.2) : solid(0.6, 0.1, 0.5)); };
+    const cases = {};
+    for (const [name, effect] of Object.entries({ shadow: cast, inside: light, blurred: behind(8), glass })) {
+      for (const opacity of [1, 0.6, 0.5, 0.3, 0.1]) {
+        cases[`${name}, ${opacity}`] = (x, y, p) => {
+          if (name === "blurred" || name === "glass") bars(p, x, y);
+          rect(p, x, y, 140, 100, image(left, "FILL", { opacity }), { effects: [effect] });
+        };
+      }
+    }
+    // So does how see-through the layer is, while a colour casts however
+    // little there is of it
+    cases["shadow, layer 0.5"] = (x, y, p) => rect(p, x, y, 140, 100, image(left), { opacity: 0.5, effects: [cast] });
+    cases["inside, layer 0.3"] = (x, y, p) => rect(p, x, y, 140, 100, image(left), { opacity: 0.3, effects: [light] });
+    cases["glass, layer 0.7"] = (x, y, p) => {
+      bars(p, x, y);
+      rect(p, x, y, 140, 100, image(left, "FILL", { opacity: 0.4 }), { opacity: 0.7, effects: [glass] });
+    };
+    cases["shadow, colour"] = (x, y, p) => oval(p, x, y, 130, 90, solid(0, 0, 0, 0.001), { effects: [cast] });
+    cases["blurred, colour"] = (x, y, p) => {
+      bars(p, x, y);
+      oval(p, x, y, 140, 100, solid(0, 0, 0, 0.001), { effects: [behind(8)] });
+    };
+    await cells(cases);
+  },
+
   // What blends in a layer that's see-through, or blends itself, or is over a
   // blur, up to their edges
   async burns() {

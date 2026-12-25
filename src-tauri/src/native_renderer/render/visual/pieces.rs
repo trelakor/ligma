@@ -30,4 +30,4 @@ macro_rules! scenes {
     };
 }
 
-scenes! { fills gradients images strokes corners vectors text shadows blurs textures seeded glass glass_settings glass_clear glass_groups glass_alone glass_dark glass_checker glass_layers fading photos silhouettes burns grain invented_light invented_clear invented_dark invented_color masks blends clips transforms patterns seams wide interface dense faraway sections dark clear turned3d shaders }
+scenes! { fills gradients images strokes corners vectors text shadows blurs textures seeded glass glass_settings glass_clear glass_groups glass_alone glass_dark glass_checker glass_layers fading photos silhouettes leftovers burns grain invented_light invented_clear invented_dark invented_color masks blends clips transforms patterns seams wide interface dense faraway sections dark clear turned3d shaders }

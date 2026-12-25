@@ -164,17 +164,30 @@ half4 main(half4 src, half4 dst) {
 }
 "#;
 
-/// Every pixel with any coverage made opaque, as Figma's silhouettes are.
-/// Made once: its table is a texture, and each new one uploads its own
-pub(super) fn silhouette() -> skia_safe::ColorFilter {
-    static FILTER: std::sync::OnceLock<skia_safe::ColorFilter> = std::sync::OnceLock::new();
-    FILTER
+/// The least alpha, of 255, an image fill's texels cast a silhouette from,
+/// seen through its `opacity`. Figma's do where over 9/16 of a step is left
+/// of it, its canvas between 0.56 and 0.565. Past 255 none do
+pub(super) fn casts_from(opacity: f32) -> u32 {
+    (0.5625 / opacity.max(1e-6)).floor() as u32 + 1
+}
+
+/// Every pixel of `least` alpha, of 255, and up made opaque and the rest
+/// clear. Made once each: its table is a texture, and each new one uploads its
+/// own
+fn cut_out(least: u32) -> skia_safe::ColorFilter {
+    static FILTERS: [std::sync::OnceLock<skia_safe::ColorFilter>; 256] = [const { std::sync::OnceLock::new() }; 256];
+    let least = least.clamp(1, 256) as usize;
+    FILTERS[least - 1]
         .get_or_init(|| {
-            let mut alpha = [255u8; 256];
-            alpha[0] = 0;
+            let alpha: [u8; 256] = std::array::from_fn(|a| if a >= least { 255 } else { 0 });
             color_filters::table_argb(Some(&alpha), None, None, None).expect("table color filter")
         })
         .clone()
+}
+
+/// Every pixel with any coverage made opaque, as Figma's silhouettes are
+pub(super) fn silhouette() -> skia_safe::ColorFilter {
+    cut_out(1)
 }
 
 /// The standard deviation of Figma's blur of `radius`. It blurs with a
@@ -1357,7 +1370,7 @@ impl<'a> Encoder<'a> {
         if kept < shown && img.original.0 as f32 > kept && kept < 4096.0 {
             self.sharper_images.push((key, shown as f64));
         }
-        image_shader(self.kit, img, to_node, tile, &node.transform, self.px, shown / 1.42, self.aa, self.cast)
+        image_shader(self.kit, img, to_node, tile, &node.transform, self.px, shown / 1.42, self.aa, self.cast.then_some(paint.opacity))
     }
 
     fn note_source(&mut self, id: &str, there: bool) {
@@ -1616,8 +1629,10 @@ pub fn sampled(image: &Image, filter: FilterMode, mipmap: MipmapMode) -> Samplin
 /// An image fill's shader: `img` placed by `to_node`, which maps the
 /// original's pixels to the node's own coordinates, in a node `transform`
 /// maps to the canvas, drawn at `px` pixels a unit where the whole image
-/// shows `shown` pixels wide. `cast` draws it solid where its texels are
-pub(super) fn image_shader(kit: &Kit, img: &Img, to_node: Matrix, tile: TileMode, transform: &Matrix, px: f32, shown: f32, aa: bool, cast: bool) -> Option<Shader> {
+/// shows `shown` pixels wide. `cast`, a fill's opacity, draws the silhouette
+/// it casts
+pub(super) fn image_shader(kit: &Kit, img: &Img, to_node: Matrix, tile: TileMode, transform: &Matrix, px: f32, shown: f32, aa: bool, cast: Option<f32>) -> Option<Shader> {
+    let cast = cast.map(|opacity| cut_out(casts_from(opacity)));
     let (iw, ih) = (img.original.0 as f32, img.original.1 as f32);
     let kept = img.image.width() as f32;
     let mut local = to_node;
@@ -1639,8 +1654,8 @@ pub(super) fn image_shader(kit: &Kit, img: &Img, to_node: Matrix, tile: TileMode
                 if let Some(back) = to_device.invert() {
                     let nearest = SamplingOptions::new(FilterMode::Nearest, MipmapMode::None);
                     let mut child = img.image.to_shader((tile, tile), nearest, None)?;
-                    if cast {
-                        child = child.with_color_filter(silhouette());
+                    if let Some(cast) = cast {
+                        child = child.with_color_filter(cast);
                     }
                     // Column major
                     let footprint = [back.scale_x(), back.skew_y(), back.skew_x(), back.scale_y()];
@@ -1656,7 +1671,10 @@ pub(super) fn image_shader(kit: &Kit, img: &Img, to_node: Matrix, tile: TileMode
         SamplingOptions::new(FilterMode::Nearest, MipmapMode::None)
     };
     let shader = img.image.to_shader((tile, tile), sampling, &local)?;
-    Some(if cast { shader.with_color_filter(silhouette()) } else { shader })
+    Some(match cast {
+        Some(cast) => shader.with_color_filter(cast),
+        None => shader,
+    })
 }
 
 /// Texels a unit a pattern's `tile` is drawn into an image at, see `tile_image`

@@ -4040,7 +4040,7 @@ impl<'a> Encoder<'a> {
             return match self.silhouette(node, paint, kind, opacity) {
                 Some(true) => self.fill(fill_of(skia), affine(&self.m), color(cast), None, path),
                 Some(false) => {}
-                None if kind == PaintType::Image && self.image_silhouette(node, paint, skia, path, cast) => {}
+                None if kind == PaintType::Image && self.image_silhouette(node, paint, skia, path, cast, opacity) => {}
                 None if kind == PaintType::GradientDiamond && self.diamond(node, paint, skia, path) => {}
                 None if matches!(kind, PaintType::GradientLinear | PaintType::GradientRadial | PaintType::GradientAngular) => {
                     if let Some((brush, at)) = cast_gradient(paint, kind, node.paint_size.unwrap_or([1.0, 1.0]), cast, self.lit) {
@@ -4216,10 +4216,12 @@ impl<'a> Encoder<'a> {
     }
 
     /// Image fill `paint`'s silhouette in `cast`, as Skia casts it: each of
-    /// its texels that isn't clear solid, then sampled as the image is. False
-    /// where Vello can't draw the image
-    fn image_silhouette(&mut self, node: &Node, paint: &rt::Paint, skia: &Path, path: &impl kurbo::Shape, cast: Color4f) -> bool {
-        let (brush, key, width) = match self.image(paint, node.paint_size.unwrap_or([1.0, 1.0]), 1.0, Some(self.shown(skia))) {
+    /// its texels that shows through `opacity` solid, then sampled as the
+    /// image is. False where Vello can't draw the image
+    fn image_silhouette(&mut self, node: &Node, paint: &rt::Paint, skia: &Path, path: &impl kurbo::Shape, cast: Color4f, opacity: f32) -> bool {
+        // Ligma's shaders take a silhouette's alpha for the least that casts
+        let least = draw::casts_from(opacity) as f32 / 255.0;
+        let (brush, key, width) = match self.image(paint, node.paint_size.unwrap_or([1.0, 1.0]), least, Some(self.shown(skia))) {
             Picture::Drawn(brush, at, key, width) => ((peniko::Brush::Image(brush), at), key, width),
             Picture::Nothing => return true,
             Picture::Skia => return false,
@@ -4415,6 +4417,9 @@ impl<'a> Encoder<'a> {
             }
             PaintType::Image => {
                 let Some(key) = tree::image_key(paint) else { return Some(false) };
+                if draw::casts_from(opacity) > 255 {
+                    return Some(false);
+                }
                 let size = node.paint_size.unwrap_or([1.0, 1.0]);
                 // Asked for as `image` asks, so a unit casting it before
                 // it's here is drawn again once it is

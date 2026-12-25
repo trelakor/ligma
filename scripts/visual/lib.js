@@ -118,6 +118,18 @@ const picture = async (w, h, kind = "png", see = 1) => {
   const blob = await canvas.convertToBlob({ type: `image/${kind}`, quality: 0.9 });
   return figma.createImage(new Uint8Array(await blob.arrayBuffer())).hash;
 };
+// An oval there whole, in rings of what's hardly there: 5 to 1 of 255 as they
+// go out
+const leftover = async (w, h) => {
+  const canvas = new OffscreenCanvas(w, h), g = canvas.getContext("2d"), data = g.createImageData(w, h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const out = Math.hypot((x + 0.5) / w - 0.5, (y + 0.5) / h - 0.5) * 2;
+    const ring = Math.ceil((out - 0.5) * 12);
+    data.data.set(ring <= 0 ? [30, 90, 200, 255] : ring < 6 ? [255, 255, 255, 6 - ring] : [0, 0, 0, 0], (y * w + x) * 4);
+  }
+  g.putImageData(data, 0, 0);
+  return figma.createImage(new Uint8Array(await (await canvas.convertToBlob({ type: "image/png" })).arrayBuffer())).hash;
+};
 const image = (imageHash, scaleMode = "FILL", more = {}) => [{ type: "IMAGE", imageHash, scaleMode, ...more }];
 const LOREM = "A long time ago a designer drew a button. Then another, and soon the whole page was full of buttons, none of them quite lined up";
 

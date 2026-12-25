@@ -28,7 +28,8 @@ const GRADIENT_WIDTH = 512;
 const IMAGE_QUALITY_LOW = 0u;
 const IMAGE_QUALITY_MEDIUM = 1u;
 const IMAGE_QUALITY_HIGH = 2u;
-// Ligma: high, each texel that isn't clear solid white, for silhouettes
+// Ligma: high, each texel at least as solid as the image's alpha solid
+// white, the rest clear, for silhouettes
 const IMAGE_QUALITY_SILHOUETTE = 3u;
 // Ligma: high, of texels smoothed into each other, for patterns
 const IMAGE_QUALITY_SMOOTHED = 6u;
@@ -1281,6 +1282,11 @@ fn bicubic_sample(
     return vec4<f32>(clamp(result.rgb, vec3(0.0), vec3(a)), a);
 }
 
+// Ligma: whether a texel of `alpha` is in the silhouette
+fn figma_casts(image: CmdImage, alpha: f32) -> bool {
+    return alpha > image.alpha - 0.5 / 255.0;
+}
+
 // Ligma: the image's texel at `uv`, in its own pixels, nearest, where
 // reflect stands for transparent outside it
 // Without branches, so the GPU has the loads of several in flight at once
@@ -1292,7 +1298,7 @@ fn figma_texel(image: CmdImage, uv: vec2<f32>) -> vec4<f32> {
     p = clamp(p, vec2(0.0), image.extents - vec2(1.0)) + image.atlas_offset;
     let loaded = textureLoad(image_atlas, vec2<i32>(p), 0);
     var texel = select(premul_alpha(loaded), loaded, image.alpha_type == PREMULTIPLIED_ALPHA);
-    texel = select(texel, select(vec4(0.0), vec4(1.0), texel.a > 0.0), image.quality == IMAGE_QUALITY_SILHOUETTE);
+    texel = select(texel, select(vec4(0.0), vec4(1.0), figma_casts(image, texel.a)), image.quality == IMAGE_QUALITY_SILHOUETTE);
     return select(texel, vec4(0.0), outside);
 }
 
@@ -1336,10 +1342,10 @@ fn figma_colors(image: CmdImage, loaded: array<vec4<f32>, 4>, at_x: vec4<f32>, a
         d = premul_alpha(d);
     }
     if image.quality == IMAGE_QUALITY_SILHOUETTE {
-        a = vec4(select(0.0, 1.0, a.a > 0.0));
-        b = vec4(select(0.0, 1.0, b.a > 0.0));
-        c = vec4(select(0.0, 1.0, c.a > 0.0));
-        d = vec4(select(0.0, 1.0, d.a > 0.0));
+        a = vec4(select(0.0, 1.0, figma_casts(image, a.a)));
+        b = vec4(select(0.0, 1.0, figma_casts(image, b.a)));
+        c = vec4(select(0.0, 1.0, figma_casts(image, c.a)));
+        d = vec4(select(0.0, 1.0, figma_casts(image, d.a)));
     }
     if image.x_extend_mode == EXTEND_REFLECT || image.y_extend_mode == EXTEND_REFLECT {
         let x = floor(at_x);
@@ -2397,8 +2403,9 @@ fn main(
                             let my_xy = vec2(xy.x + f32(i) + 0.5, xy.y + 0.5);
                             sampled[i] = figma_sample(image, image.matrx.xy * my_xy.x + image.matrx.zw * my_xy.y + image.xlat);
                         }
+                        let alpha = select(image.alpha, 1.0, image.quality == IMAGE_QUALITY_SILHOUETTE);
                         for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
-                            fg[i] = pixel_format(sampled[i] * image.alpha, image.format);
+                            fg[i] = pixel_format(sampled[i] * alpha, image.format);
                         }
                     }
                 }
