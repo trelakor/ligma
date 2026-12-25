@@ -2852,6 +2852,8 @@ pub struct Encoder<'a> {
     from_post: Matrix,
     pub counts: Counts,
     pub asked: Asked,
+    /// Where what it drew came out coarser for that, in the view's pixels
+    pub coarse: Vec<kurbo::Rect>,
     /// Within a blur not drawn, which takes its place among the others all
     /// the same: what's sampled from another place comes out rounded
     /// otherwise
@@ -3016,6 +3018,7 @@ impl<'a> Encoder<'a> {
             px: None,
             shows: 2.0,
             pictures: Vec::new(),
+            coarse: Vec::new(),
             leaving: false,
             drawn: Vec::new(),
             shown: Vec::new(),
@@ -5487,12 +5490,18 @@ impl<'a> Encoder<'a> {
                         }
                     };
                     let drawn_before = self.drawn.len();
+                    let coarse_before = self.coarse.len();
                     let was = std::mem::replace(&mut self.leaving, hidden);
                     self.put(plan, effects, source.encoding_mut(), to_slot, slot, depth + 1)?;
                     self.leaving = was;
                     if hidden {
                         Plan::patch(encoding, effect, nothing(), Affine::IDENTITY);
                         continue;
+                    }
+                    // What's in it shows all over it
+                    if depth == 0 && (plan.coarser > 0 || self.coarse.len() > coarse_before) {
+                        self.coarse.truncate(coarse_before);
+                        self.coarse.push(t.transform_rect_bbox(effect.bounds).intersect(view));
                     }
                     let depth_key = &mut plan.depths[depth].key;
                     match (plain, *hash, depth_key.as_mut()) {
@@ -5578,6 +5587,9 @@ impl<'a> Encoder<'a> {
                         continue;
                     }
                     let level = if texels <= 4.0 { 0 } else { (texels / 2.0).log2().floor().clamp(0.0, 12.0) as u32 };
+                    if self.coarser > 0 {
+                        self.coarse.push(shown);
+                    }
                     let level = (level + self.coarser).min(12);
                     // Blurs' sources note each image they draw, to be drawn
                     // again once one changes

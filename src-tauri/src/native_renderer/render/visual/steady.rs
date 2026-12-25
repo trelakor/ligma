@@ -13,9 +13,9 @@ use super::super::super::shader_cache::ASKED;
 use super::super::super::span::{Timed, PASSES};
 use super::super::super::vello::WAITS_FOR_GPU;
 use super::memory::gpu_used;
-use super::super::{Device, Gpu, Img, DRAWN_AGAIN, TILE, TILES_DRAWN, UPLOADED_HERE, WAITED_FOR_TILES};
+use super::super::{Device, Gpu, Img, ATLAS_IN_TEST, ATLAS_MOST, DRAWN_AGAIN, TILE, TILES_DRAWN, UPLOADED_HERE, WAITED_FOR_TILES};
 use super::stage::{Stage, Till, FETCHES};
-use super::{check, near, open, Look, RAN_OUT};
+use super::{check, near, open, Allow, Look, RAN_OUT};
 
 const STEP: Duration = Duration::from_millis(5);
 /// A pan, a zoom in, a pan, a zoom back out and a rest take this long
@@ -833,4 +833,50 @@ fn only_what_changed_is_drawn_again() {
             check(test, &again, "before", &shown, &near(scene));
         });
     }
+}
+
+/// Images drawn coarser as there was no room for them are drawn as they're
+/// to be once there is, though little of their tiles changed since: only
+/// that was drawn again, and the rest stayed as it was
+#[test]
+fn sharp_again_with_room() {
+    if super::software() {
+        return;
+    }
+    struct Room;
+    impl Drop for Room {
+        fn drop(&mut self) {
+            ATLAS_IN_TEST[0].store(ATLAS_MOST, Ordering::Relaxed);
+        }
+    }
+    let test = "steady::sharp_again_with_room";
+    let look = super::scenes::first("photos").on_pixels();
+    open("scenes/photos", true, |open| {
+        ATLAS_IN_TEST[1].store(0, Ordering::Relaxed);
+        let whole = open.start(look).still();
+        let took = ATLAS_IN_TEST[1].load(Ordering::Relaxed);
+        let _room = Room;
+        ATLAS_IN_TEST[0].store(took / 2, Ordering::Relaxed);
+        let stage = open.start(look);
+        let (w, h) = (look.size.0 as f64, look.size.1 as f64);
+        // One in each tile
+        let corner = |at: f64| [(at, at), (w - at - 20.0, at), (at, h - at - 20.0), (w - at - 20.0, h - at - 20.0)].map(|(x, y)| [x, y, 20.0, 20.0]);
+        let same = Allow { most: 16, some: 1000, line: 8 };
+        let apart = |shown: &super::picture::Picture| shown.apart(&whole, super::picture::LINE);
+        let coarse = stage.still();
+        println!("{test}: without room {}", apart(&coarse));
+        assert!(!apart(&coarse).within(&same), "{test}: as sharp without room, so nothing's tested");
+        let before = DRAWN_AGAIN.each_ref().map(|count| count.load(Ordering::Relaxed));
+        stage.sharpen(look, &corner(40.0));
+        println!("{test}: a part drawn again {}", apart(&stage.still()));
+        let [tiles, pixels] = [0, 1].map(|at| DRAWN_AGAIN[at].load(Ordering::Relaxed) - before[at]);
+        assert!(tiles > 0 && pixels * 4 < tiles * (TILE * TILE) as usize, "{test}: {pixels} pixels of {tiles} tiles drawn again without room, where more is no better");
+        ATLAS_IN_TEST[0].store(ATLAS_MOST, Ordering::Relaxed);
+        // Each finds there's room for a level finer, for the one after it
+        for at in [70.0, 100.0, 130.0] {
+            stage.sharpen(look, &corner(at));
+            println!("{test}: with room {}", apart(&stage.still()));
+        }
+        check(test, &stage.still(), "all of it drawn with room", &whole, &same);
+    });
 }
