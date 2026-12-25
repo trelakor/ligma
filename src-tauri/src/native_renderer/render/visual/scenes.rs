@@ -95,6 +95,7 @@ scenes! {
     clips [x1 x2 small]
     transforms [x1 x2 small]
     patterns [x1 x2 small]
+    tiles [x1 x2 small]
     seams [x1 between small]
     wide [corner small]
     interface [x1 x2 small]

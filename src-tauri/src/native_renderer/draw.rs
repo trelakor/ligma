@@ -385,7 +385,7 @@ type PatternKey = (usize, u64, i32);
 /// canvas shows images and how exact tiles draw them: a turned square of 4 in
 /// each quarter of the pixel. `footprint` takes a pixel's offsets to the
 /// image's texels
-const BOX: &str = r#"
+pub(super) const BOX: &str = r#"
 uniform shader image;
 uniform float2x2 footprint;
 half4 main(float2 p) {
@@ -407,13 +407,18 @@ half4 main(float2 p) {
 pub(super) const SMOOTHED: &str = r#"
 uniform shader image;
 uniform float2x2 footprint;
+uniform float2 size;
+uniform float2 gap;
+uniform float2 moved;
 half4 main(float2 p) {
     half4 sum = half4(0);
     for (int i = 0; i < 4; i++) {
         for (int j = 0; j < 4; j++) {
             float2 o = float2(mod(float(i), 2.0), floor(float(i) / 2.0)) * 0.5 - 0.25;
             o += float2(mod(float(j) * 2.0 + 1.0, 5.0), float(j)) * 0.125 - 0.1875;
-            float2 t = p + footprint * o - 0.5;
+            float2 t = p + footprint * o;
+            t += fract(floor(t / size).yx * 0.5) * size * moved;
+            t -= fract(t / size) * gap + 0.5;
             float2 f = fract(t);
             t = floor(t) + 0.5;
             half4 top = mix(image.eval(t), image.eval(t + float2(1, 0)), half(f.x));
@@ -424,58 +429,6 @@ half4 main(float2 p) {
     return sum / 16.0;
 }
 "#;
-
-/// `SMOOTHED` of a repeating image of up to `TEXELS_MOST` texels, given as they
-/// are rather than in a texture, which each took longer to make than to draw.
-/// Two of a texel's channels, 0 to 255, are one number, and a column holds four
-/// texels. An effect can't index them but by a loop's count, and one loop more
-/// took the driver 0.2 s to compile, for each kind of shape filled, so it's
-/// worked out how much of the pixel each of them is
-pub(super) const TEXELS: &str = r#"
-uniform float2x2 footprint;
-uniform float4x4 red_green;
-uniform float4x4 blue_alpha;
-uniform float2 size;
-// How much of a place each of four texels is, as it is and again past the end
-float4 near(float2 t, float4 at) {
-    float4 y = floor((at + 0.5) / size.x);
-    float4 x = at - y * size.x;
-    float4 across = abs(t.x - x);
-    float4 down = abs(t.y - y);
-    across = max(float4(0), 1.0 - across) + max(float4(0), 1.0 - (size.x - across));
-    down = max(float4(0), 1.0 - down) + max(float4(0), 1.0 - (size.y - down));
-    return across * down;
-}
-half4 main(float2 p) {
-    float4 a = float4(0);
-    float4 b = float4(0);
-    float4 c = float4(0);
-    float4 d = float4(0);
-    for (int i = 0; i < 4; i++) {
-        for (int j = 0; j < 4; j++) {
-            float2 o = float2(mod(float(i), 2.0), floor(float(i) / 2.0)) * 0.5 - 0.25;
-            o += float2(mod(float(j) * 2.0 + 1.0, 5.0), float(j)) * 0.125 - 0.1875;
-            float2 t = mod(p + footprint * o - 0.5, size);
-            a += near(t, float4(0, 1, 2, 3));
-            b += near(t, float4(4, 5, 6, 7));
-            c += near(t, float4(8, 9, 10, 11));
-            d += near(t, float4(12, 13, 14, 15));
-        }
-    }
-    float4x4 red = float4x4(floor(red_green[0] / 256.0), floor(red_green[1] / 256.0), floor(red_green[2] / 256.0), floor(red_green[3] / 256.0));
-    float4x4 blue = float4x4(floor(blue_alpha[0] / 256.0), floor(blue_alpha[1] / 256.0), floor(blue_alpha[2] / 256.0), floor(blue_alpha[3] / 256.0));
-    float4x4 green = red_green - red * 256.0;
-    float4x4 alpha = blue_alpha - blue * 256.0;
-    float4 sum = float4(
-        dot(red[0], a) + dot(red[1], b) + dot(red[2], c) + dot(red[3], d),
-        dot(green[0], a) + dot(green[1], b) + dot(green[2], c) + dot(green[3], d),
-        dot(blue[0], a) + dot(blue[1], b) + dot(blue[2], c) + dot(blue[3], d),
-        dot(alpha[0], a) + dot(alpha[1], b) + dot(alpha[2], c) + dot(alpha[3], d)
-    ) * (1.0 / 255.0);
-    return half4(sum / 16.0);
-}
-"#;
-const TEXELS_MOST: usize = 16;
 
 pub struct Kit {
     pub(super) blenders: HashMap<&'static str, Blender>,
@@ -488,7 +441,6 @@ pub struct Kit {
     pub(super) texture: Option<RuntimeEffect>,
     boxed: Option<RuntimeEffect>,
     pub(super) smoothed: Option<RuntimeEffect>,
-    pub(super) texels: Option<RuntimeEffect>,
     /// Recorded pattern tiles, and the images they were waiting for
     patterns: RefCell<HashMap<PatternKey, (skia_safe::Picture, Vec<String>, Vec<(String, bool)>)>>,
 }
@@ -519,8 +471,7 @@ impl Kit {
             .and_then(|effect| effect.make_blender(Data::new_copy(&[]), None));
         let boxed = RuntimeEffect::make_for_shader(BOX, None).map_err(|error| log::warn!("native renderer: box: {error}")).ok();
         let smoothed = RuntimeEffect::make_for_shader(SMOOTHED, None).map_err(|error| log::warn!("native renderer: smoothed: {error}")).ok();
-        let texels = RuntimeEffect::make_for_shader(TEXELS, None).map_err(|error| log::warn!("native renderer: texels: {error}")).ok();
-        Self { blenders, diamond, luminance, divide, noise, noise_over, texture, boxed, smoothed, texels, patterns: RefCell::new(HashMap::new()) }
+        Self { blenders, diamond, luminance, divide, noise, noise_over, texture, boxed, smoothed, patterns: RefCell::new(HashMap::new()) }
     }
 
     /// Forgets pattern tiles drawn without image `key`, or all of them
@@ -1677,59 +1628,45 @@ pub(super) fn image_shader(kit: &Kit, img: &Img, to_node: Matrix, tile: TileMode
     })
 }
 
-/// Texels a unit a pattern's `tile` is drawn into an image at, see `tile_image`
-fn tile_scale(tile: Rect, scale: f32) -> Option<f32> {
+/// Texels a unit a pattern's `tile` is drawn into an image at, `scale` or
+/// half of it, or None where that's too big
+pub(super) fn tile_scale(tile: Rect, scale: f32) -> Option<f32> {
     const MOST: f32 = (1 << 20) as f32;
     [scale, scale / 2.0].into_iter().find(|s| (tile.width() * s).ceil() * (tile.height() * s).ceil() <= MOST)
 }
 
-/// Whether `tile_image` has an image of it at `scale`, no side of which is
-/// longer than Vello's atlas takes
-pub(super) fn tile_fits(tile: Rect, scale: f32) -> bool {
-    tile_scale(tile, scale).is_some_and(|scale| tile.width().max(tile.height()) * scale <= 4096.0)
-}
-
-/// A pattern's tile drawn into an image at `scale` texels a unit, or fewer
-/// where that's too big, or none where that's still too big
-pub(super) fn tile_image(picture: &skia_safe::Picture, tile: Rect, scale: f32) -> Option<Image> {
-    let scale = tile_scale(tile, scale)?;
-    let (w, h) = ((tile.width() * scale).ceil().max(1.0), (tile.height() * scale).ceil().max(1.0));
+/// A pattern's tile drawn into an image at `scale` texels a unit, and how
+/// much wider and higher in texels it is than what repeats, which needn't be
+/// whole texels
+pub(super) fn tile_image(picture: &skia_safe::Picture, tile: Rect, scale: f32) -> Option<(Image, [f32; 2])> {
+    let (across, down) = (tile.width() * scale, tile.height() * scale);
+    // To the nearest, so there's none whose middle's past the tile, clear
+    let (w, h) = (across.round().max(1.0), down.round().max(1.0));
     // As Vello's atlas takes them
     let info = skia_safe::ImageInfo::new((w as i32, h as i32), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
     let mut surface = skia_safe::surfaces::raster(&info, None, None)?;
     let canvas = surface.canvas();
-    canvas.scale((w / tile.width(), h / tile.height()));
+    canvas.scale((scale, scale));
     canvas.draw_picture(picture, None, None);
-    Some(surface.image_snapshot())
+    Some((surface.image_snapshot(), [w - across, h - down]))
 }
 
 /// A pattern's tile drawn into `image`, which `local` repeats over a node
-/// drawn by `ctm` at `px` pixels a unit: each pixel the average of the
-/// texels under it, smoothed into each other
-pub(super) fn pattern_shader(kit: &Kit, image: &Image, local: &Matrix, ctm: &Matrix, px: f32) -> Option<Shader> {
+/// drawn by `ctm` at `px` pixels a unit, `gap` as `tile_image` has it: each
+/// pixel the average of the texels under it, smoothed into each other. Every
+/// other row or column is `moved` by half of it
+pub(super) fn pattern_shader(kit: &Kit, image: &Image, gap: [f32; 2], moved: [bool; 2], local: &Matrix, ctm: &Matrix, px: f32) -> Option<Shader> {
     let mut to_device = *ctm;
     to_device.post_scale((px, px), None);
     to_device.pre_concat(local);
     let back = to_device.invert()?;
     // Column major
     let footprint = [back.scale_x(), back.skew_y(), back.skew_x(), back.scale_y()];
-    let (w, h) = (image.width() as usize, image.height() as usize);
-    let few = kit.texels.as_ref().filter(|_| w * h <= TEXELS_MOST).zip(image.peek_pixels());
-    // Of 8 bits a channel and premultiplied, so none's rounded
-    let few = few.filter(|_| matches!(image.color_type(), skia_safe::ColorType::RGBA8888 | skia_safe::ColorType::BGRA8888) && image.alpha_type() != skia_safe::AlphaType::Unpremul);
-    if let Some((effect, pixels)) = few {
-        let mut texels = [[0u8; 4]; TEXELS_MOST];
-        let info = skia_safe::ImageInfo::new((w as i32, h as i32), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
-        if pixels.read_pixels(&info, texels.as_flattened_mut(), w * 4, (0, 0)) {
-            let two = |at: usize| texels.map(|texel| texel[at] as f32 * 256.0 + texel[at + 1] as f32);
-            let uniforms: Vec<u8> = footprint.iter().chain(&two(0)).chain(&two(2)).chain(&[w as f32, h as f32]).flat_map(|v| v.to_le_bytes()).collect();
-            return effect.make_shader(Data::new_copy(&uniforms), &[], Some(local));
-        }
-    }
+    let moved = moved.map(|moved| moved as u32 as f32);
     let effect = kit.smoothed.as_ref()?;
     let nearest = SamplingOptions::new(FilterMode::Nearest, MipmapMode::None);
     let child = image.to_shader((TileMode::Repeat, TileMode::Repeat), nearest, None)?;
-    let uniforms: Vec<u8> = footprint.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let uniforms: Vec<u8> = footprint.iter().chain(&[image.width() as f32, image.height() as f32]).chain(&gap).chain(&moved).flat_map(|v| v.to_le_bytes()).collect();
     effect.make_shader(Data::new_copy(&uniforms), &[child.into()], Some(local))
 }
 
@@ -1787,40 +1724,5 @@ fn gradient(kit: &Kit, paint: &FigmaPaint, w: f32, h: f32) -> Option<Shader> {
             kit.diamond.as_ref()?.make_shader(Data::new_copy(&[]), &[ramp.into()], Some(&local))
         }
         _ => gradients::sweep_gradient(center, (0.0, 360.0), &spec, &local),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A pattern's tile of few texels draws as it does from a texture
-    #[test]
-    fn few_texels_as_a_texture() {
-        let mut without = Kit::new();
-        without.texels = None;
-        let with = Kit::new();
-        assert!(with.texels.is_some());
-        for (w, h) in [(1, 1), (2, 1), (1, 3), (3, 2), (5, 3), (4, 4), (16, 1)] {
-            let mut tile = skia_safe::surfaces::raster_n32_premul((w, h)).unwrap();
-            for at in 0..w * h {
-                let color = Color4f::new((at * 37 % 11) as f32 / 10.0, (at * 53 % 7) as f32 / 6.0, (at * 29 % 5) as f32 / 4.0, 1.0 - (at % 3) as f32 * 0.3);
-                tile.canvas().draw_rect(Rect::from_xywh((at % w) as f32, (at / w) as f32, 1.0, 1.0), Paint::new(color, None).set_blend_mode(skia_safe::BlendMode::Src));
-            }
-            let tile = tile.image_snapshot();
-            for (scale, turn, px) in [(0.37, 0.0, 1.0), (1.3, 20.0, 0.31), (0.93, -75.0, 1.0)] {
-                let mut ctm = Matrix::translate((3.3, 5.7));
-                ctm.pre_rotate(turn, None).pre_scale((scale, scale * 0.8), None);
-                let drawn = |kit: &Kit| {
-                    let mut surface = skia_safe::surfaces::raster_n32_premul((60, 50)).unwrap();
-                    let shader = pattern_shader(kit, &tile, &Matrix::translate((-20.3, -11.1)), &ctm, px).unwrap();
-                    surface.canvas().scale((px, px)).concat(&ctm);
-                    surface.canvas().draw_paint(Paint::default().set_shader(shader));
-                    surface.peek_pixels().unwrap().bytes().unwrap().to_vec()
-                };
-                let apart = drawn(&without).iter().zip(&drawn(&with)).map(|(a, b)| a.abs_diff(*b)).max();
-                assert!(apart <= Some(1), "{w}x{h} at {scale} turned {turn}: {apart:?} apart");
-            }
-        }
     }
 }

@@ -4119,9 +4119,15 @@ impl<'a> Encoder<'a> {
             self.image_drawn(patches, transforms, placed, Kind::Image { key, width, brush: None }, skia);
         }
         if let Some((laid, px)) = pattern {
+            let moved = laid.moved();
             if let Some(at) = self.image_drawn(patches, transforms, None, Kind::Pattern { laid, px }, skia) {
                 // Ligma's shaders smooth its texels into each other for it
-                self.scene.encoding_mut().draw_data[at] |= 1 << 17;
+                let kept = &mut self.scene.encoding_mut().draw_data[at];
+                *kept |= 1 << 17;
+                // And move every other row or column of it
+                if moved[0] || moved[1] {
+                    *kept = *kept & !(3 << 12) | (moved[1] as u32) << 12;
+                }
             }
         }
         if blended {
@@ -4521,7 +4527,9 @@ impl<'a> Encoder<'a> {
         let px = self.m.scale_x().hypot(self.m.skew_y()) * laid.factor;
         // A fragment's shown up to twice as big as it's encoded
         let most = if self.retained { px * 2.0 } else { px };
-        if !px.is_finite() || px <= 0.0 || self.tree.info(laid.source).images || !super::draw::tile_fits(laid.tile, 2f32.powi(tree::Pattern::level(most))) {
+        // No side longer than Vello's atlas takes
+        let fits = tree::Pattern::texels(laid.tile, most).is_some_and(|scale| laid.tile.width().max(laid.tile.height()) * scale <= 4096.0);
+        if !px.is_finite() || px <= 0.0 || self.tree.info(laid.source).images || !fits {
             return None;
         }
         let mut local = laid.local(paint, size[0].max(1e-3), size[1].max(1e-3));
@@ -5692,16 +5700,21 @@ impl<'a> Encoder<'a> {
                         Plan::patch_image(encoding, effect, nothing());
                         continue;
                     }
-                    let level = tree::Pattern::level(*px * scale as f32);
                     let canvas = skia_safe::Canvas::new_null();
                     let mut drawer = Drawer::new(self.tree, self.images, self.kit.ok_or("no Kit")?, &canvas, 1.0);
                     let (_, image) = drawer.pattern_tile(laid, *px * scale as f32, true).ok_or("pattern")?;
-                    let image = image.ok_or_else(|| format!("a pattern's tile at 2^{level}"))?;
+                    let (image, gap) = image.ok_or_else(|| format!("a pattern's tile at {px} by {scale}"))?;
                     let data = self.vello.as_deref_mut().ok_or("no Vello")?.pattern(image);
                     if plan.patterns.insert(data.data.id()) {
                         plan.patterns_area += (data.width as u64 + 2) * (data.height as u64 + 2);
                     }
                     Plan::patch_image(encoding, effect, data);
+                    if let Some(Patch::Image { draw_data_offset, .. }) = encoding.resources.patches.get(effect.patch) {
+                        // As Ligma's shaders read it, in 128ths of a texel
+                        let gap = gap.map(|gap| (gap * 128.0).round().clamp(-64.0, 63.0) as i32 as u32 & 0x7F);
+                        let kept = &mut encoding.draw_data[*draw_data_offset + 2];
+                        *kept = *kept & 0x3FFFF | gap[0] << 18 | gap[1] << 25;
+                    }
                 }
                 Kind::Page { at } => encoding.draw_data[*at] = plan.page.map_or(0, packed),
                 Kind::Skia { name, id, m, cast, draw } => {

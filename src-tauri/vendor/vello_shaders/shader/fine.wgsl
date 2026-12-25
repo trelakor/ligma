@@ -33,6 +33,9 @@ const IMAGE_QUALITY_HIGH = 2u;
 const IMAGE_QUALITY_SILHOUETTE = 3u;
 // Ligma: high, of texels smoothed into each other, for patterns
 const IMAGE_QUALITY_SMOOTHED = 6u;
+// Ligma: and with every other row or column of it moved by half of it
+const IMAGE_QUALITY_SMOOTHED_ROWS = 4u;
+const IMAGE_QUALITY_SMOOTHED_COLUMNS = 5u;
 
 const LUMINANCE_MASK_LAYER = 0x10000u;
 
@@ -996,7 +999,9 @@ fn read_image(cmd_ix: u32) -> CmdImage {
         matrx = matrx * vec4(size, size);
         xlat = xlat * size;
     }
-    return CmdImage(matrx, xlat, vec2(x, y), vec2(width, height), format, x_extend, y_extend, quality, alpha, alpha_type);
+    // Ligma: two of 7 bits past those, in 128ths of a texel
+    let gap = vec2<f32>(vec2<i32>(vec2(sample_alpha << 7u, sample_alpha)) >> vec2(25u)) / 128.0;
+    return CmdImage(matrx, xlat, vec2(x, y), vec2(width, height), gap, format, x_extend, y_extend, quality, alpha, alpha_type);
 }
 
 fn read_end_clip(cmd_ix: u32) -> CmdEndClip {
@@ -1397,23 +1402,56 @@ fn figma_near(x: vec4<f32>, y: vec4<f32>, at: vec2<f32>) -> f32 {
     return dot(max(none, 1.0 - abs(x - at.x)), max(none, 1.0 - abs(y - at.y)));
 }
 
+// Ligma: `at`, along one axis of an image that repeats, from the middle of its
+// first texel, where only `extent - gap` of its texels repeat. A place past
+// those is that far into the next
+fn figma_into(at: vec4<f32>, extent: f32, gap: f32) -> vec4<f32> {
+    return at - fract(at / extent) * gap - 0.5;
+}
+
+fn figma_least(at: array<vec4<f32>, 4>) -> f32 {
+    let least = min(min(at[0], at[1]), min(at[2], at[3]));
+    return min(min(least.x, least.y), min(least.z, least.w));
+}
+
 // Ligma: `figma_sample` of texels smoothed into each other, as Figma's canvas
 // shows a pattern's tile. Each texel's taken once
 fn figma_smoothed(image: CmdImage, at: vec2<f32>) -> vec4<f32> {
-    let dx = image.matrx.xy;
-    let dy = image.matrx.zw;
-    // From the middle of the first texel
-    let t = at - 0.5;
-    let places = figma_places(dx, dy, t);
-    let reach = FIGMA_REACH * (abs(dx) + abs(dy)) + 1.0 / 512.0;
-    let first = floor(t - reach);
-    // At 4 texels a pixel at most, turned
-    let size = vec2<u32>(clamp(floor(t + reach) - first + 2.0, vec2(0.0), vec2(8.0)));
+    var places = figma_places(image.matrx.xy, image.matrx.zw, at);
+    let e = image.extents;
+    let g = image.gap;
+    if image.quality == IMAGE_QUALITY_SMOOTHED_ROWS {
+        for (var i = 0u; i < 4u; i += 1u) {
+            places.x[i] += fract(floor(places.y[i] / e.y) * 0.5) * e.x;
+        }
+    } else if image.quality == IMAGE_QUALITY_SMOOTHED_COLUMNS {
+        for (var i = 0u; i < 4u; i += 1u) {
+            places.y[i] += fract(floor(places.x[i] / e.x) * 0.5) * e.y;
+        }
+    }
+    let x = array(figma_into(places.x[0], e.x, g.x), figma_into(places.x[1], e.x, g.x), figma_into(places.x[2], e.x, g.x), figma_into(places.x[3], e.x, g.x));
+    let y = array(figma_into(places.y[0], e.y, g.y), figma_into(places.y[1], e.y, g.y), figma_into(places.y[2], e.y, g.y), figma_into(places.y[3], e.y, g.y));
+    let first = floor(vec2(figma_least(x), figma_least(y)));
+    let last = -vec2(figma_least(array(-x[0], -x[1], -x[2], -x[3])), figma_least(array(-y[0], -y[1], -y[2], -y[3])));
+    let size = vec2<u32>(clamp(floor(last) - first + 2.0, vec2(0.0), vec2(9.0)));
     var sum = vec4(0.0);
+    // Far apart, as zoomed far out, or those in one row are from those in
+    // the next, which is moved, each is smoothed by itself
+    if any(size > vec2(8u)) {
+        for (var i = 0u; i < 16u; i += 1u) {
+            let t = vec2(x[i / 4u][i % 4u], y[i / 4u][i % 4u]);
+            let texel = floor(t);
+            let f = t - texel;
+            let top = mix(figma_texel(image, texel), figma_texel(image, texel + vec2(1.0, 0.0)), f.x);
+            let bottom = mix(figma_texel(image, texel + vec2(0.0, 1.0)), figma_texel(image, texel + vec2(1.0, 1.0)), f.x);
+            sum += mix(top, bottom, f.y);
+        }
+        return sum / 16.0;
+    }
     for (var j = 0u; j < size.y; j += 1u) {
         for (var i = 0u; i < size.x; i += 1u) {
             let texel = first + vec2(f32(i), f32(j));
-            let near = figma_near(places.x[0], places.y[0], texel) + figma_near(places.x[1], places.y[1], texel) + figma_near(places.x[2], places.y[2], texel) + figma_near(places.x[3], places.y[3], texel);
+            let near = figma_near(x[0], y[0], texel) + figma_near(x[1], y[1], texel) + figma_near(x[2], y[2], texel) + figma_near(x[3], y[3], texel);
             sum += figma_texel(image, texel) * near;
         }
     }
@@ -1447,10 +1485,13 @@ fn figma_sample(image: CmdImage, at: vec2<f32>) -> vec4<f32> {
     // canvas mostly does, by less than a GPU's sampler tells apart
     let uv = at - 1.0 / 256.0;
     var sum = vec4(0.0);
-    if max(w.x, w.y) <= 4.0 {
-        if image.quality == IMAGE_QUALITY_SMOOTHED {
-            return figma_smoothed(image, at);
-        }
+    // A pattern's tile has at least 16 texels however small it shows, which
+    // Figma takes at as few places
+    let few = max(w.x, w.y) <= 4.0;
+    if image.quality >= IMAGE_QUALITY_SMOOTHED_ROWS && (few || image.x_extend_mode == EXTEND_REPEAT) {
+        return figma_smoothed(image, at);
+    }
+    if few {
         let places = figma_places(dx, dy, uv);
         let x = places.x;
         let y = places.y;
@@ -2414,7 +2455,7 @@ fn main(
                             }
                         }
                     }
-                    case IMAGE_QUALITY_HIGH, IMAGE_QUALITY_SILHOUETTE, IMAGE_QUALITY_SMOOTHED: {
+                    case IMAGE_QUALITY_HIGH, IMAGE_QUALITY_SILHOUETTE, IMAGE_QUALITY_SMOOTHED, IMAGE_QUALITY_SMOOTHED_ROWS, IMAGE_QUALITY_SMOOTHED_COLUMNS: {
                         // Ligma: each pixel's sampled before any is drawn, so
                         // their loads are in flight together
                         var sampled: array<vec4<f32>, PIXELS_PER_THREAD>;

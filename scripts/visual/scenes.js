@@ -896,6 +896,33 @@ const SCENES = {
     });
   },
 
+  // What patterns are of besides plain shapes, and tiles that aren't square
+  async tiles() {
+    const p = figma.currentPage, ink = solid(0.1, 0.2, 0.6);
+    let made = 0;
+    const tile = (make, more = {}) => {
+      const source = frame(p, 2000 + made++ * 60, 0, 24, 24, solid(1, 0.95, 0.85), { clipsContent: true });
+      make(source);
+      group([source]);
+      return (x, y, p) => rect(p, x, y, 140, 120).setFillsAsync([{ type: "PATTERN", sourceNodeId: source.id, tileType: "RECTANGULAR", scalingFactor: 1, spacing: { x: 0, y: 0 }, horizontalAlignment: "START", ...more }]);
+    };
+    const dot = (f) => oval(f, 4, 4, 16, 16, solid(0.1, 0.2, 0.6, 0.5));
+    await cells({
+      text: tile((f) => text(f, 2, 3, "Ag", 14, { style: "Medium", fills: ink })),
+      lines: tile((f) => [[5.3, 0.7], [12, 1], [18.5, 1.5]].forEach(([y, weight]) => line(f, 0, y, 24, weight, { strokes: ink }))),
+      stroke: tile((f) => oval(f, 4, 4, 16, 16, [], { strokes: ink, strokeWeight: 1.5 })),
+      turned: tile((f) => { rect(f, 6, 9, 14, 8, ink, { cornerRadius: 2 }).rotation = 20; }),
+      gradient: tile((f) => rect(f, 4, 4, 16, 16, gradient("LINEAR", RAINBOW), { cornerRadius: 5 }), { scalingFactor: 1.3 }),
+      "with a shadow": tile((f) => rect(f, 6, 6, 12, 10, solid(1), { cornerRadius: 3, effects: [shadow({ radius: 4, offset: { x: 0, y: 2 } })] })),
+      "with a clip": tile((f) => rect(frame(f, 4, 4, 15, 15, solid(0.9, 0.4, 0.2), { cornerRadius: 7.5, clipsContent: true }), 7, 0, 9, 15, ink)),
+      "see-through": tile(dot),
+      wide: tile(dot, { spacing: { x: 2, y: 0 } }),
+      "small and wide": tile(dot, { spacing: { x: 2, y: 0 }, scalingFactor: 0.25 }),
+      "small and tall": tile(dot, { spacing: { x: 0, y: 2 }, scalingFactor: 0.25 }),
+      small: tile(dot, { scalingFactor: 0.25 }),
+    });
+  },
+
   // What shares an edge meets without a line of what's under it, which
   // `seams.rs` looks for at many zooms
   async seams() {

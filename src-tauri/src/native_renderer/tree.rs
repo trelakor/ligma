@@ -37,6 +37,45 @@ pub static SKIP: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::ne
 /// layers, silhouette layers, paths drawn and their points
 pub static COUNTED: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
 
+/// `path` in lines, a fiftieth of a pixel off it at most at `scale` pixels a
+/// unit. Skia cuts a small curve whose edges it doesn't smooth into so few
+/// that pixels by it are on the wrong side
+fn flat(path: &Path, scale: f32) -> Path {
+    use skia_safe::PathVerb;
+    let mut out = skia_safe::PathBuilder::new();
+    out.set_fill_type(path.fill_type());
+    for rec in path.iter() {
+        let points = rec.points();
+        match rec.verb() {
+            PathVerb::Move => {
+                out.move_to(points[0]);
+            }
+            PathVerb::Line => {
+                out.line_to(points[1]);
+            }
+            PathVerb::Close => {
+                out.close();
+            }
+            verb => {
+                let length: f32 = points.windows(2).map(|ends| (ends[1] - ends[0]).length()).sum();
+                let parts = ((length * scale).sqrt() * 3.0).ceil().clamp(1.0, 256.0) as usize;
+                for part in 1..=parts {
+                    let t = part as f32 / parts as f32;
+                    let s = 1.0 - t;
+                    let shares = match verb {
+                        PathVerb::Cubic => [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t],
+                        PathVerb::Conic => [s * s, 2.0 * s * t * rec.conic_weight(), t * t, 0.0],
+                        _ => [s * s, 2.0 * s * t, t * t, 0.0],
+                    };
+                    let at = points.iter().zip(shares).fold(Point::default(), |at, (point, share)| at + *point * share);
+                    out.line_to(at * (1.0 / shares.iter().sum::<f32>()));
+                }
+            }
+        }
+    }
+    out.detach()
+}
+
 /// `path` with no more detail than `tolerance` shows: segments shorter
 /// than it, and curves within it of a line, as lines, or left out
 fn coarse(path: &Path, tolerance: f32) -> Path {
@@ -708,9 +747,8 @@ pub struct Tree {
     /// What each node draws of itself, see `own_hash`
     /// and that but for its matrix, see `look`
     owns: IdMap<u32, (u64, u64)>,
-    /// Pattern tiles: by source, tiling and zoom level, with the images
-    /// they were waiting for, and, for exact tiles, drawn into an image
-    patterns: Mutex<HashMap<(u32, u64, i32), (Picture, Vec<String>, Option<skia_safe::Image>)>>,
+    /// Pattern tiles, by source, tiling and scale
+    patterns: Mutex<HashMap<(u32, u64, u32), PatternTile>>,
     /// Figma's noise octaves, see `scene::Begin`
     pub octaves: Vec<f32>,
     /// Those of each other seed noise and grain have, as the page worked
@@ -1208,7 +1246,7 @@ impl Tree {
     /// Pattern tiles drawn without image `key`, or all of them
     pub fn forget_patterns(&self, key: Option<&str>) {
         match key {
-            Some(key) => self.patterns.lock().unwrap().retain(|_, (_, missing, _)| !missing.iter().any(|missing| missing == key)),
+            Some(key) => self.patterns.lock().unwrap().retain(|_, tile| !tile.missing.iter().any(|missing| missing == key)),
             None => self.patterns.lock().unwrap().clear(),
         }
     }
@@ -2133,6 +2171,8 @@ pub struct Drawer<'a> {
     pub used_images: Vec<(String, f64)>,
     pub approximate_reason: Option<String>,
     pub aa: bool,
+    /// Edges aren't smoothed, though all else is as it would be
+    hard: bool,
     pub draft: bool,
     pub tint: bool,
     /// Draws what casts a silhouette: every paint solid wherever it's at
@@ -2199,6 +2239,7 @@ impl<'a> Drawer<'a> {
             used_images: Vec::new(),
             approximate_reason: None,
             aa: true,
+            hard: false,
             draft: false,
             tint: false,
             cast: false,
@@ -2243,7 +2284,7 @@ impl<'a> Drawer<'a> {
         self.fresh |= place.clips.iter().any(|(.., alone)| *alone);
         for (fill, at, _) in place.clips.iter() {
             if let Some(outline) = self.tree.outline(*fill) {
-                self.canvas.clip_path(&self.volatile(outline.with_transform(at)), ClipOp::Intersect, self.aa);
+                self.canvas.clip_path(&self.volatile(outline.with_transform(at)), ClipOp::Intersect, self.smooth());
                 super::emit::clip(self.canvas);
             }
         }
@@ -2265,6 +2306,9 @@ impl<'a> Drawer<'a> {
     fn volatile(&self, mut path: Path) -> Path {
         if !self.aa {
             path.set_is_volatile(true);
+        }
+        if self.hard {
+            return flat(&path, self.device_scale());
         }
         path
     }
@@ -2584,7 +2628,7 @@ impl<'a> Drawer<'a> {
                     continue;
                 };
                 let points: Vec<skia_safe::Point> = points.into_iter().map(skia_safe::Point::from).collect();
-                self.canvas.clip_path(&self.volatile(Path::polygon(&points, true, None, None)), ClipOp::Intersect, self.aa);
+                self.canvas.clip_path(&self.volatile(Path::polygon(&points, true, None, None)), ClipOp::Intersect, self.smooth());
                 super::emit::clip(self.canvas);
             }
             self.canvas.concat(&layer.to);
@@ -2672,6 +2716,11 @@ impl<'a> Drawer<'a> {
         self.effect_drawn(&effect).map(|(shader, _)| shader)
     }
 
+    /// Whether edges are smoothed
+    fn smooth(&self) -> bool {
+        self.aa && !self.hard
+    }
+
     /// Draws `id` as what casts a silhouette
     /// Node `id` is one shape with one paint, drawn in one go
     fn single_draw(&self, id: u32) -> bool {
@@ -2710,11 +2759,11 @@ impl<'a> Drawer<'a> {
         self.canvas.save();
         match (node.stroke_mode, outline) {
             (Some(rt::StrokeMask::Inside), Some(outline)) => {
-                self.canvas.clip_path(&self.volatile(outline), ClipOp::Intersect, self.aa);
+                self.canvas.clip_path(&self.volatile(outline), ClipOp::Intersect, self.smooth());
                 super::emit::clip(self.canvas);
             }
             (Some(rt::StrokeMask::Outside), Some(outline)) => {
-                self.canvas.clip_path(&self.volatile(outline), ClipOp::Difference, self.aa);
+                self.canvas.clip_path(&self.volatile(outline), ClipOp::Difference, self.smooth());
                 super::emit::clip(self.canvas);
             }
             _ => {}
@@ -2861,7 +2910,7 @@ impl<'a> Drawer<'a> {
                             }
                             count(1, 1);
                             self.canvas.save();
-                            self.canvas.clip_path(&self.volatile(outline.with_transform(&at)), ClipOp::Intersect, self.aa);
+                            self.canvas.clip_path(&self.volatile(outline.with_transform(&at)), ClipOp::Intersect, self.smooth());
                             super::emit::clip(self.canvas);
                             if replaces {
                                 let mut place = Paint::default();
@@ -2957,7 +3006,7 @@ impl<'a> Drawer<'a> {
         let (w, h) = (size[0].max(1e-3), size[1].max(1e-3));
         let opacity = paint.opacity.unwrap_or(1.0).clamp(0.0, 1.0);
         let mut out = Paint::default();
-        out.set_anti_alias(self.aa);
+        out.set_anti_alias(self.smooth());
         if self.whole {
             out.set_color4f(Color4f::new(0.0, 0.0, 0.0, 1.0), None);
             out.set_color_filter(draw::silhouette());
@@ -3080,39 +3129,42 @@ impl<'a> Drawer<'a> {
         let px = self.px * ctm.scale_x().hypot(ctm.skew_y()) * laid.factor;
         let texels = self.aa && self.lens.is_none();
         let (picture, image) = self.pattern_tile(&laid, px, texels)?;
-        let (local, tile) = (laid.local(paint, w, h), laid.tile);
-        if let Some(image) = image {
-            let mut texel = local;
+        let whole = image.is_none();
+        let local = laid.local(paint, w, h);
+        if let Some((image, gap)) = image {
+            let (mut texel, tile) = (local, laid.tile);
             texel.pre_scale((tile.width() / image.width() as f32, tile.height() / image.height() as f32), None);
-            if let Some(shader) = draw::pattern_shader(self.kit, &image, &texel, &ctm, self.px) {
+            if let Some(shader) = draw::pattern_shader(self.kit, &image, gap, laid.moved(), &texel, &ctm, self.px) {
                 return Some(shader);
             }
         }
-        Some(picture.to_shader((TileMode::Repeat, TileMode::Repeat), FilterMode::Linear, &local, &tile))
+        Some(picture.to_shader((TileMode::Repeat, TileMode::Repeat), FilterMode::Linear, &local, &if whole { laid.whole } else { laid.tile }))
     }
 
     /// Pattern `laid`'s tile, for where it's drawn at `px` pixels a unit of
-    /// its source: as a picture, and with `texels` as an image, unless it
-    /// has images in it or that's too big
-    pub(super) fn pattern_tile(&mut self, laid: &Pattern, px: f32, texels: bool) -> Option<(Picture, Option<skia_safe::Image>)> {
+    /// its source: as a picture, and with `texels` as an image, see
+    /// `draw::tile_image`, unless it has images in it or that's too big
+    pub(super) fn pattern_tile(&mut self, laid: &Pattern, px: f32, texels: bool) -> Option<(Picture, Option<(skia_safe::Image, [f32; 2])>)> {
         if self.patterns >= 3 {
             return None;
         }
         let &Pattern { source, frame, tile, .. } = laid;
-        // Exact tiles draw a tile into an image at 2 to 4 texels a pixel,
-        // which each pixel averages the texels under, so its edges are as
-        // sharp as Figma's wherever a tile falls on the pixels. Skia draws a
-        // tile at a pixel a pixel, smoothed out where its size isn't whole
-        let level = match texels {
-            true => Pattern::level(px),
-            false => px.log2().round().clamp(-12.0, 8.0) as i32,
-        };
+        // Exact tiles draw a tile into an image as Figma does: at 2 texels a
+        // pixel, each of what's at its middle, with no edge smoothed, which
+        // each pixel averages the texels under. Skia draws a tile at a pixel
+        // a pixel, smoothed out where its size isn't whole
+        let hard = if texels && !self.tree.info(source).images { Pattern::texels(tile, px) } else { None };
+        let scale = hard.unwrap_or_else(|| px.log2().round().clamp(-12.0, 8.0).exp2());
+        let (tile, placements) = if hard.is_some() { (tile, &[(0.0, 0.0)][..]) } else { (laid.whole, &laid.placements[..]) };
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (format!("{:?}", laid.kind), laid.spacing[0].to_bits(), laid.spacing[1].to_bits(), frame.left.to_bits(), frame.top.to_bits(), texels).hash(&mut hasher);
-        let key = (source, hasher.finish(), level);
-        let cached = self.tree.patterns.lock().unwrap().get(&key).cloned();
+        (format!("{:?}", laid.kind), laid.spacing[0].to_bits(), laid.spacing[1].to_bits(), frame.left.to_bits(), frame.top.to_bits(), hard.is_some()).hash(&mut hasher);
+        let key = (source, hasher.finish(), scale.to_bits());
+        let cached = self.tree.patterns.lock().unwrap().get_mut(&key).map(|tile| {
+            tile.used = std::time::Instant::now();
+            tile.clone()
+        });
         match cached {
-            Some((picture, missing, image)) => {
+            Some(PatternTile { picture, missing, image, .. }) => {
                 for hash in missing {
                     if !self.missing_images.iter().any(|(m, _)| *m == hash) {
                         self.missing_images.push((hash, 0.0));
@@ -3123,34 +3175,37 @@ impl<'a> Drawer<'a> {
             None => {
                 let mut recorder = PictureRecorder::new();
                 let canvas = recorder.begin_recording(tile, false);
-                let mut inner = Drawer::new(self.tree, self.images, self.kit, canvas, 2f32.powi(level));
+                let mut inner = Drawer::new(self.tree, self.images, self.kit, canvas, scale);
                 inner.patterns = self.patterns + 1;
                 inner.aa = self.aa;
-                for &(x, y) in &laid.placements {
+                inner.hard = hard.is_some();
+                for &(x, y) in placements {
                     canvas.save();
                     canvas.translate((x - frame.left, y - frame.top));
                     inner.draw(source);
                     canvas.restore();
                 }
                 let missing: Vec<String> = inner.missing_images.iter().map(|(hash, _)| hash.clone()).collect();
-                // Images it has are on the GPU, which an image drawn here can't take
-                let imaged = !inner.used_images.is_empty() || !missing.is_empty();
                 self.missing_images.append(&mut inner.missing_images);
                 self.sharper_images.append(&mut inner.sharper_images);
                 self.used_images.append(&mut inner.used_images);
                 self.counts += inner.counts;
                 drop(inner);
                 let picture = recorder.finish_recording_as_picture(Some(&tile))?;
-                let image = if texels && !imaged { draw::tile_image(&picture, tile, 2f32.powi(level)) } else { None };
+                let image = hard.and_then(|scale| draw::tile_image(&picture, tile, scale));
                 let mut patterns = self.tree.patterns.lock().unwrap();
-                // Images of it at other zooms but those either side go, and
-                // small ones only further off, as a zoom's soon back to them
-                patterns.retain(|&(s, h, l), (_, _, kept)| {
-                    let Some(kept) = kept else { return true };
-                    let reach = if kept.width() * kept.height() <= 64 * 64 { 4 } else { 1 };
-                    (s, h) != (key.0, key.1) || (l - level).abs() <= reach
-                });
-                patterns.insert(key, (picture.clone(), missing, image.clone()));
+                // Images of it at other scales go, but the last few used, as a
+                // zoom's soon back to them, or other nodes have it at those
+                let mut others: Vec<_> = patterns.iter().filter(|(other, _)| (other.0, other.1) == (key.0, key.1)).filter_map(|(other, tile)| Some((tile.used, tile.image.as_ref().map(|(image, _)| image.width() * image.height())?, *other))).collect();
+                others.sort_unstable_by_key(|&(used, ..)| std::cmp::Reverse(used));
+                let mut kept = 0;
+                for (nth, (_, texels, other)) in others.into_iter().enumerate() {
+                    kept += texels;
+                    if nth >= 16 || kept > 1 << 20 {
+                        patterns.remove(&other);
+                    }
+                }
+                patterns.insert(key, PatternTile { picture: picture.clone(), missing, image: image.clone(), used: std::time::Instant::now() });
                 Some((picture, image))
             }
         }
@@ -3171,7 +3226,7 @@ impl<'a> Drawer<'a> {
             self.canvas.save();
             if let Some((area, back)) = &clamp {
                 self.canvas.concat(&space);
-                self.canvas.clip_rect(*area, ClipOp::Intersect, self.aa);
+                self.canvas.clip_rect(*area, ClipOp::Intersect, self.smooth());
                 self.canvas.concat(back);
             }
             super::emit::clip(self.canvas);
@@ -3393,13 +3448,27 @@ pub(super) fn progressive_ramp(levels: &[(f32, f32)], level: usize, at: f32) -> 
     ramp
 }
 
+/// A pattern's tile as it's drawn, with the images it was waiting for
+#[derive(Clone)]
+struct PatternTile {
+    picture: Picture,
+    missing: Vec<String>,
+    /// See `draw::tile_image`
+    image: Option<(skia_safe::Image, [f32; 2])>,
+    used: std::time::Instant,
+}
+
 /// A pattern fill's tile, and where in it its source is drawn
 pub(super) struct Pattern {
     pub source: u32,
     frame: Rect,
     kind: rt::PatternTileType,
     spacing: [f32; 2],
+    /// What repeats, as Figma draws it: its source once
     pub tile: Rect,
+    /// What does where every other row or column is moved, but by nothing
+    /// else: two of them, and where in it its source is drawn
+    whole: Rect,
     placements: Vec<(f32, f32)>,
     pub factor: f32,
 }
@@ -3413,18 +3482,26 @@ impl Pattern {
         let spacing = paint.pattern_spacing.unwrap_or([0.0, 0.0]);
         let (cw, ch) = (sw * (1.0 + spacing[0]).max(0.01), sh * (1.0 + spacing[1]).max(0.01));
         let kind = paint.pattern_tile_type.unwrap_or(rt::PatternTileType::Rectangular);
-        let (tile, placements) = match kind {
+        let (whole, placements) = match kind {
             rt::PatternTileType::HorizontalHexagonal => (Rect::from_wh(cw, ch * 2.0), vec![(0.0, 0.0), (cw / 2.0, ch), (-cw / 2.0, ch)]),
             rt::PatternTileType::VerticalHexagonal => (Rect::from_wh(cw * 2.0, ch), vec![(0.0, 0.0), (cw, ch / 2.0), (cw, -ch / 2.0)]),
             _ => (Rect::from_wh(cw, ch), vec![(0.0, 0.0)]),
         };
-        Some(Pattern { source, frame, kind, spacing, tile, placements, factor })
+        Some(Pattern { source, frame, kind, spacing, tile: Rect::from_wh(cw, ch), whole, placements, factor })
     }
 
-    /// The power of two of texels a unit its image has where it's drawn at
-    /// `px` pixels a unit
-    pub fn level(px: f32) -> i32 {
-        (px.log2() + 1.0).ceil().clamp(-12.0, 8.0) as i32
+    /// Whether every other row is moved by half a tile, and column
+    pub fn moved(&self) -> [bool; 2] {
+        [self.kind == rt::PatternTileType::HorizontalHexagonal, self.kind == rt::PatternTileType::VerticalHexagonal]
+    }
+
+    /// Texels a unit of the image `tile` is drawn into where it's shown at
+    /// `px` pixels a unit: 2 a pixel but 16 across it at least, as Figma's,
+    /// or fewer where that's too big, or None where that's still too big
+    pub fn texels(tile: Rect, px: f32) -> Option<f32> {
+        // Zooms a hair apart have the same
+        let scale = (((px * 2.0).log2() * 4096.0).round() / 4096.0).exp2();
+        draw::tile_scale(tile, scale.max(16.0 / tile.width().min(tile.height())))
     }
 
     /// Places the tile, from its corner, over a node `w` by `h`

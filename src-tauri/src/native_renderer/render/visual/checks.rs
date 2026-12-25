@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Direct3D::ID3DDestructionNotifier;
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::super::super::committed;
-use super::super::super::draw::{pattern_shader, Img, Kit, SMOOTHED, TEXELS};
+use super::super::super::draw::{pattern_shader, Img, Kit, BOX, SMOOTHED};
 use super::super::super::present::Device;
 use super::super::super::shader_cache::{ASKED_NS, KEEPS};
 use super::super::super::validation;
@@ -75,11 +75,11 @@ impl Behind {
     }
 }
 
-/// What draws a pattern's tile of few texels takes the driver about as long
-/// to make as what draws one from a texture, which 0.2 s for each kind of
-/// shape held up all else a file opened with
+/// What draws a pattern's tile takes the driver about as long to make as what
+/// draws an image, which 0.2 s for each kind of shape held up all else a file
+/// opened with
 #[test]
-fn few_texels_made_quickly() {
+fn pattern_made_quickly() {
     if super::software() {
         return;
     }
@@ -91,16 +91,23 @@ fn few_texels_made_quickly() {
     // The least of a few, as the computer's at other things too
     let mut least = [f64::MAX; 2];
     for round in 0..4 {
-        for (few, least) in least.iter_mut().enumerate() {
+        for (pattern, least) in least.iter_mut().enumerate() {
             // With a number of its own, as the driver keeps what it's made
             let own = |source: &str| {
                 let own = source.replace("sum / 16.0", &format!("sum / 16.0 + half4({:e})", 1e-6 + (since % 1_000_000 * 4 + round) as f64 * 1e-11));
                 assert_ne!(own, source);
                 skia_safe::RuntimeEffect::make_for_shader(own, None).ok()
             };
-            let mut kit = Kit::new();
-            (kit.smoothed, kit.texels) = if few == 1 { (None, own(TEXELS)) } else { (own(SMOOTHED), None) };
-            let shader = pattern_shader(&kit, &tile, &skia_safe::Matrix::new_identity(), &skia_safe::Matrix::scale((0.7, 0.7)), 1.0).unwrap();
+            let shader = if pattern == 1 {
+                let mut kit = Kit::new();
+                kit.smoothed = own(SMOOTHED);
+                pattern_shader(&kit, &tile, [0.0; 2], [false; 2], &skia_safe::Matrix::new_identity(), &skia_safe::Matrix::scale((0.7, 0.7)), 1.0).unwrap()
+            } else {
+                let repeat = (skia_safe::TileMode::Repeat, skia_safe::TileMode::Repeat);
+                let image = tile.to_shader(repeat, skia_safe::SamplingOptions::default(), None).unwrap();
+                let footprint: Vec<u8> = [1.0 / 0.7, 0.0, 0.0, 1.0 / 0.7f32].iter().flat_map(|v| v.to_le_bytes()).collect();
+                own(BOX).unwrap().make_shader(skia_safe::Data::new_copy(&footprint), &[image.into()], None).unwrap()
+            };
             let mut paint = skia_safe::Paint::default();
             paint.set_shader(shader).set_anti_alias(true);
             let mut surface = gpu.surface(64, 64, 1).unwrap();
@@ -112,9 +119,9 @@ fn few_texels_made_quickly() {
         }
     }
     KEEPS.store(true, Ordering::Relaxed);
-    let [texture, few] = least;
-    println!("checks::few_texels_made_quickly: from a texture {texture:.1} ms, of few texels {few:.1}");
-    assert!(few < texture * 4.0, "checks::few_texels_made_quickly: {few:.1} ms, against {texture:.1} from a texture");
+    let [image, pattern] = least;
+    println!("checks::pattern_made_quickly: an image's {image:.1} ms, a pattern's {pattern:.1}");
+    assert!(pattern < image * 4.0, "checks::pattern_made_quickly: {pattern:.1} ms, against {image:.1} for an image's");
 }
 
 /// An image Skia lets go of while the GPU's yet to copy it for Vello keeps
