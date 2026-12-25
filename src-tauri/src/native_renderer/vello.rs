@@ -814,6 +814,9 @@ impl Vello {
     /// other blurs first, each standing in as an image where it's drawn
     fn blur(&mut self, plan: &Plan, antialiasing_method: vello::AaConfig) -> Result<(), String> {
         let _span = super::span::span("vello blurs");
+        // Those of a render not yet checked may have run out of room, and one
+        // drawn with them again pass its own check
+        let checked = self.renderer.unchecked() == 0;
         for (index, depth) in plan.depths.iter().enumerate().rev() {
             if depth.blurs.is_empty() {
                 continue;
@@ -829,7 +832,7 @@ impl Vello {
             let has = self.blurred[index].as_ref().map(|(texture, ..)| (texture.width(), texture.height()));
             let mut lately = self.blurred[index].as_ref().map_or_else(Lately::default, |(_, _, lately)| *lately);
             // The same as the last view drew there, which it still holds
-            let same = key.is_some() && self.blurred_keys[index] == key && has.is_some_and(|(w, h)| w >= width && h >= height);
+            let same = checked && key.is_some() && self.blurred_keys[index] == key && has.is_some_and(|(w, h)| w >= width && h >= height);
             if let Some((width, height)) = vello_blur::remade(has, (width, height), &mut lately).filter(|_| !same) {
                 self.blurred_keys[index] = None;
                 vello_blur::drop_from_card(&self.device, self.blurred[index].take().map(|(texture, ..)| [texture]), (width, height));
