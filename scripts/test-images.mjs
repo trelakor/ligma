@@ -124,12 +124,15 @@ const CHUNK = `(self.rspackChunk_figma_web_bundler = self.rspackChunk_figma_web_
       unresolvedImagesUnder(e,t,n){ const r=n??all.Documents?.getMutableActiveDocument(); return all.Bindings?.findImagesUnder(r,e,t) }
       loadAllImagesUnder(e,t,n,r=null,i,a={}){return Promise.all(e.map((id)=>Layer.all.get(id).load?.())).then(()=>({ totalImages: 0 }))}
     }
-    // A layer, its images' hashes, and what draws it once they're loaded
+    // A layer, its images' hashes, and what draws it once they're loaded. One
+    // exported with what's around it has its page's loaded
     class Layer {
       static all = new Map();
       constructor(hashes, draw, id = String(Layer.all.size)) { Object.assign(this, { hashes, draw, id }); Layer.all.set(id, this); this.images = new Images(); }
-      async loadImagesAndExport(e){await this.images.loadAllImagesUnder([this.id],0,"plugins.loadImagesAndExport");return this.draw(e)}
-      async loadImagesAndExportWithMetadata(e){await this.images.loadAllImagesUnder([this.id],0,"plugins.loadImagesAndExport");return{data:await this.draw(e)}}
+      get guid() { return this.id; }
+      under(e) { return [e?.exportSettings?.some((one) => one.contentsOnly === !1) ? this.page : this.id]; }
+      async loadImagesAndExport(e){await this.images.loadAllImagesUnder(this.under(e),0,"plugins.loadImagesAndExport");return this.draw(e)}
+      async loadImagesAndExportWithMetadata(e){await this.images.loadAllImagesUnder(this.under(e),0,"plugins.loadImagesAndExport");return{data:await this.draw(e)}}
     }
   },
 }]);`;
@@ -487,6 +490,76 @@ const CHECKS = async () => {
         delete window.figma.getNodeByIdAsync;
         window.requestIdleCallback = requestIdleCallback;
       }
+    }),
+  );
+  // A page of layers, each of images at a place, in whatever holds them
+  const paged = async (run) => {
+    const all = [];
+    const page = { type: "PAGE", children: [], ...new Layer([], null) };
+    const put = (images, [x, y, width, height], { type = "GROUP", parent = page, draw = null, ...rest } = {}) => {
+      const layer = new Layer(images.map((image) => image.hash), draw);
+      layer.page = page.id;
+      const at = { x, y, width, height };
+      const fills = images.map((image) => ({ type: "IMAGE", imageHash: image.hash }));
+      const one = { id: layer.id, type, visible: true, parent, fills, strokes: [], effects: [], absoluteBoundingBox: at, absoluteRenderBounds: at, ...rest, layer };
+      if (type !== "RECTANGLE") one.children = [];
+      parent.children.push(one);
+      all.push(one);
+      // Images are found under all that holds them
+      for (let up = parent; up; up = up.parent) Layer.all.get(up.id).hashes.push(...layer.hashes);
+      return one;
+    };
+    window.figma.getNodeByIdAsync = async (id) => (id === page.id ? page : (all.find((one) => one.id === id) ?? null));
+    window.figma.currentPage = Object.assign(page, { selection: [] });
+    try {
+      return await slowly(() => run(put, page));
+    } finally {
+      delete window.figma.getNodeByIdAsync;
+      delete window.figma.currentPage;
+    }
+  };
+  for (const [name, start] of [
+    ["exported", (layer) => layer.loadImagesAndExport({ exportSettings: [{ contentsOnly: false }] })],
+    ["exported by Figma's Export button", async (layer, page) => {
+      page.selection = [{ id: layer.id }];
+      await layer.images.loadAllImagesUnder([page.id], 0, "export-selected-exportables-direct");
+      return layer.draw();
+    }],
+  ])
+    await check(`a layer ${name} with what's around it has the images drawn there whole, and none of the rest of its page`, () =>
+      paged(async (put, page) => {
+        const [own, over, behind, inside] = [await imaged(), await imaged(), await imaged(), await imaged()];
+        const rest = [await imaged(1000, 700), await imaged(1000, 700), await imaged(1000, 700)];
+        for (let i = 0; i < 3; i++) await later();
+        const holder = put([behind], [0, 0, 4000, 3000], { type: "FRAME" });
+        const drawn = [own, over, behind, inside];
+        const exported = put([own], [100, 100, 400, 300], { type: "RECTANGLE", parent: holder, draw: async () => Promise.all(drawn.map(drawnAs)) });
+        // One over it, in a frame much larger, along with one that's not
+        const large = put([], [300, 0, 3600, 2900], { type: "FRAME" });
+        put([over], [300, 200, 400, 300], { type: "RECTANGLE", parent: large });
+        put([rest[0]], [3000, 2000, 400, 300], { type: "RECTANGLE", parent: large });
+        put([rest[1]], [2000, 2000, 400, 300], { type: "RECTANGLE", parent: holder });
+        put([rest[2]], [9000, 0, 400, 300], { type: "RECTANGLE" });
+        // One drawn far outside the frame it's in
+        const spilling = put([], [8000, 0, 100, 100], { type: "FRAME", clipsContent: false, absoluteRenderBounds: { x: 0, y: 0, width: 8100, height: 400 } });
+        put([inside], [200, 100, 200, 200], { type: "RECTANGLE", parent: spilling });
+        const { restored } = hook.images;
+        const pictures = await start(exported.layer, page);
+        for (const [i, image] of drawn.entries()) await sharp(image, pictures[i]);
+        is(hook.images.restored - restored, drawn.length, "brought back whole");
+        for (const image of rest) await small(image);
+      }),
+    );
+  await check("a slice's export has the images of the layers under it whole", () =>
+    paged(async (put) => {
+      const [under, away] = [await imaged(), await imaged(1000, 700)];
+      await later();
+      await later();
+      put([under], [0, 0, 800, 600], { type: "RECTANGLE" });
+      put([away], [3000, 0, 800, 600], { type: "RECTANGLE" });
+      const slice = put([], [100, 100, 200, 200], { type: "SLICE", draw: () => drawnAs(under) });
+      await sharp(under, await slice.layer.loadImagesAndExport({ exportSettings: [{ contentsOnly: true }] }));
+      await small(away);
     }),
   );
   await check("a copy of the file is saved, and a branch merged, without bringing any image back whole", () =>

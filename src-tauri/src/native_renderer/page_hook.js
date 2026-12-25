@@ -2392,7 +2392,16 @@ onmessage = async (event) => {
         source: (source) =>
           source.replace(
             /\basync (loadImagesAndExport(?:WithMetadata)?)\(([\w$]+)\)\{/g,
-            "$1(...a){const run=()=>this.__ligma_$1(...a),h=window.__ligmaHook;return h?.exporting?h.exporting(run):run()}async __ligma_$1($2){",
+            "$1(...a){const run=()=>this.__ligma_$1(...a),h=window.__ligmaHook;return h?.exporting?h.exporting(run,[this.guid],a[0]?.exportSettings):run()}async __ligma_$1($2){",
+          ),
+      },
+      {
+        // The same for layers exported by what Figma's image tools call
+        match: (source) => source.includes('Error("exportNodesWithBrowserCompression: no export settings provided")'),
+        source: (source) =>
+          source.replace(
+            /\basync function ([\w$]+)\(([\w$]+),([\w$]+)\)\{(?=let [\w$]+=\3\.exportSettings\[0\];if\(![\w$]+\)throw Error\("exportNodesWithBrowserCompression:)/,
+            "function $1(...a){const run=()=>__ligma_$1(...a),h=window.__ligmaHook;return h?.exporting?h.exporting(run,a[0].map(l=>l.guid),a[1]?.exportSettings):run()}async function __ligma_$1($2,$3){",
           ),
       },
       {
@@ -2648,8 +2657,10 @@ onmessage = async (event) => {
       for (const one of image.wantedBy) one.images.delete(image);
       image.wantedBy.clear();
     };
-    hook.exporting = async (run) => {
-      const one = { images: new Set() };
+    // `layers` are the ids of those exported, and `settings` Figma's for it
+    hook.exporting = async (run, layers = [], settings = []) => {
+      const outside = !!settings?.some?.((one) => one?.contentsOnly === false);
+      const one = { images: new Set(), layers, outside };
       exporting.add(one);
       try {
         return await run();
@@ -2774,9 +2785,11 @@ onmessage = async (event) => {
       } else return close.call(bitmap);
       hook.images.restored++;
     };
-    // A section's drawn with the layers over and under it, and what's just
-    // around it, whose images Figma doesn't look for, as it has them from
-    // drawing the canvas itself. As Ligma draws it, they may not be loaded
+    // A section or a slice is drawn with the layers over and under it, and
+    // what's just around it, whose images Figma doesn't look for, as it has
+    // them from drawing the canvas itself. As Ligma draws it, they may not be
+    // loaded. A layer exported with what's around it is drawn the same way,
+    // and for that one Figma loads all of its page's images
     const AROUND = 128;
     // How far a layer's shadows and blurs are taken to reach at most, as
     // Figma's slower to say how far they do
@@ -2784,25 +2797,61 @@ onmessage = async (event) => {
     // How long it goes over a page's layers at a time. It doesn't wait for
     // the page to be idle, as whoever exports is waiting for it
     const BESIDES_FOR = 4;
-    const besides = async (roots) => {
+    // The images a layer's painted with itself, or null if it's painted with
+    // anything they can't be told from
+    const painted = (layer) => {
       const found = [];
+      for (const paints of [layer.fills ?? [], layer.strokes ?? []]) {
+        if (!Array.isArray(paints)) return null;
+        for (const paint of paints) {
+          if (paint.visible === false) continue;
+          if (paint.type === "IMAGE") found.push(paint.imageHash);
+          else if (!/^(SOLID|GRADIENT_\w+)$/.test(paint.type)) return null;
+        }
+      }
+      if (layer.effects?.some((effect) => !/_(SHADOW|BLUR)$/.test(effect.type))) return null;
+      return found.filter(Boolean);
+    };
+    const HOLDERS = new Set(["FRAME", "GROUP", "SECTION", "COMPONENT", "COMPONENT_SET", "INSTANCE"]);
+    // The ids of the layers drawn with those of `ids`, and the images of what
+    // holds them, which has others that aren't. `loaded` says their images
+    // are, and that each of `ids` is drawn with what's around it
+    const besides = async (ids, loaded = false) => {
+      const found = { layers: [], images: [] };
       let began = performance.now();
-      for (const root of roots ?? []) {
-        const section = await window.figma?.getNodeByIdAsync?.(root);
-        if (section?.type !== "SECTION") continue;
-        const area = section.absoluteBoundingBox;
-        if (!area) continue;
-        for (let inside = section; inside.parent && inside.type !== "PAGE"; inside = inside.parent)
-          for (const layer of inside.parent.children) {
-            if (performance.now() - began > BESIDES_FOR) {
-              await new Promise((resolve) => setTimeout(resolve));
-              began = performance.now();
-            }
-            if (layer.id === inside.id || layer.removed || !layer.visible) continue;
-            const near = (box, by) => box && box.x < area.x + area.width + by && box.x + box.width > area.x - by && box.y < area.y + area.height + by && box.y + box.height > area.y - by;
-            const box = layer.absoluteBoundingBox;
-            if (near(box, REACH) && near(layer.absoluteRenderBounds ?? box, AROUND)) found.push(layer.id);
+      const near = (box, area, by) => box && box.x < area.x + area.width + by && box.x + box.width > area.x - by && box.y < area.y + area.height + by && box.y + box.height > area.y - by;
+      const within = (box, area) => box.x >= area.x && box.y >= area.y && box.x + box.width <= area.x + area.width && box.y + box.height <= area.y + area.height;
+      const look = async (layers, area, but) => {
+        for (const layer of layers) {
+          if (performance.now() - began > BESIDES_FOR) {
+            await new Promise((resolve) => setTimeout(resolve));
+            began = performance.now();
           }
+          if (layer.id === but || layer.removed || !layer.visible) continue;
+          const box = layer.absoluteBoundingBox;
+          if (!box || !(near(box, area, REACH) || layer.clipsContent === false) || !near(layer.absoluteRenderBounds ?? box, area, AROUND)) continue;
+          const own = HOLDERS.has(layer.type) && layer.children?.length && !within(box, area) ? painted(layer) : null;
+          if (!own || (own.length && !loaded)) {
+            found.layers.push(layer.id);
+            continue;
+          }
+          found.images.push(...own);
+          await look(layer.children, area);
+        }
+      };
+      for (const id of ids ?? []) {
+        const layer = await window.figma?.getNodeByIdAsync?.(id);
+        if (!layer || !(loaded || layer.type === "SECTION" || layer.type === "SLICE")) continue;
+        for (const area of new Set([layer.absoluteBoundingBox, loaded && layer.absoluteRenderBounds])) {
+          if (!area) continue;
+          for (let inside = layer; inside.parent && inside.type !== "PAGE"; inside = inside.parent) {
+            await look(inside.parent.children, area, inside.id);
+            if (inside.parent.type === "PAGE") continue;
+            const own = painted(inside.parent);
+            if (own) found.images.push(...own);
+            else found.layers.push(inside.parent.id);
+          }
+        }
       }
       return found;
     };
@@ -2810,25 +2859,32 @@ onmessage = async (event) => {
     // saved with every image in it as it came, and a branch being merged
     const UNDRAWN = /^save-|^merge\./;
     hook.imagesNeeded = async (hashesUnder, reason, roots, load) => {
-      if (UNDRAWN.test(String(reason))) return;
+      reason = String(reason);
+      if (UNDRAWN.test(reason)) return;
       // Thumbnails and previews are drawn with Figma's smaller decodes
-      const small = /thumb|preview/i.test(String(reason));
-      const by = exporting.size && /loadImagesAndExport/.test(String(reason)) ? [...exporting] : [unending];
-      let others = [];
+      const small = /thumb|preview/i.test(reason);
+      const under = /loadImagesAndExport/.test(reason) ? [...exporting] : [];
+      const by = under.length ? under : [unending];
+      let hashes = null;
       if (!small) {
         try {
-          others = await besides(roots);
-          if (others.length) await load?.(others);
+          // The whole page, for layers drawn with what's around them
+          const page = (await window.figma?.getNodeByIdAsync?.(roots?.[0]))?.type === "PAGE";
+          const layers = !page ? null : under.length ? under.flatMap((one) => (one.outside ? one.layers : [])) : reason === "export-selected-exportables-direct" ? window.figma.currentPage.selection.map((layer) => layer.id) : null;
+          if (!page || layers?.length) {
+            const others = await besides(layers ?? roots, page);
+            if (!page && others.layers.length) await Promise.resolve(load?.(others.layers)).catch(() => {});
+            await Promise.all(naming);
+            hashes = new Set([...(hashesUnder([...(layers ?? roots), ...others.layers]) ?? []), ...others.images]);
+          }
         } catch {}
         await Promise.all(naming);
       }
-      let hashes = [];
       try {
-        hashes = hashesUnder() ?? [];
-        if (others.length) hashes = [...new Set([...hashes, ...(hashesUnder(others) ?? [])])];
+        hashes ??= new Set(hashesUnder() ?? []);
       } catch {}
       const work = [];
-      for (const hash of hashes) for (const ref of byHash.get(hash) ?? []) {
+      for (const hash of hashes ?? []) for (const ref of byHash.get(hash) ?? []) {
         const image = ref.deref();
         if (!image || (small && Math.max(image.size.width, image.size.height) > THUMBNAIL)) continue;
         if (!small && !image.texture)
