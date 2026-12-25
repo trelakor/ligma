@@ -776,6 +776,9 @@ static PRESSED_IN_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// checked
 #[cfg(test)]
 static STOP_VELLO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Has Vello lose its device as it's about to draw tiles
+#[cfg(test)]
+static LOSE_VELLO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Why the next so many tiles Vello's asked for can't be drawn
 #[cfg(test)]
 static FAIL_VELLO: std::sync::Mutex<(&str, usize)> = std::sync::Mutex::new(("", 0));
@@ -4023,6 +4026,10 @@ impl Painter {
         if let (why, left @ 1..) = &mut *FAIL_VELLO.lock().unwrap() {
             *left -= 1;
             return Err((first, why.to_string()));
+        }
+        #[cfg(test)]
+        if LOSE_VELLO.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.vello.iter().for_each(|vello| vello.lose());
         }
         if exact {
             if let Some(patched) = self.patch_tile(first) {

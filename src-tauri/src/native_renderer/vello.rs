@@ -384,6 +384,15 @@ impl Vello {
             super::render::trace(|| format!("Vello error: {error}"));
             flag.store(true, std::sync::atomic::Ordering::Relaxed);
         }));
+        // wgpu gives up a device that's run out of memory too, and says so
+        // here alone, as nothing's drawn on it anymore
+        let flag = broken.clone();
+        device.set_device_lost_callback(move |reason, message| {
+            if !matches!(reason, wgpu::DeviceLostReason::Destroyed) {
+                log::warn!("native renderer: Vello's device is lost: {message}");
+            }
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
         // Blurs' shaders are made here too, off the render thread, as they take
         // a while, which the first view with a blur would wait on
         let (renderer, blurrer) = std::thread::scope(|scope| {
@@ -462,6 +471,13 @@ impl Vello {
     #[cfg(test)]
     pub fn stop(&self) {
         self.broken.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// As the GPU removed or out of memory does: nothing more can be made on
+    /// it, though what's drawn next only finds out as it's drawn
+    #[cfg(test)]
+    pub fn lose(&self) {
+        self.device.destroy();
     }
 
     pub fn broken(&self) -> bool {
@@ -664,6 +680,12 @@ impl Vello {
         };
         if unsent {
             self.queue.submit([self.device.create_command_encoder(&Default::default()).finish()]);
+            // Nor does a device that's lost submit that, which Skia's queue
+            // would wait for forever
+            let hal = unsafe { self.queue.as_hal::<Dx12>() }.ok_or("not D3D12")?;
+            if hal.remove_signal_fence(&self.view_drawn.vello) {
+                unsafe { self.view_drawn.vello.Signal(value) }.map_err(|error| format!("signal: {error}"))?;
+            }
         }
         let _ = self.device.poll(wgpu::PollType::Poll);
         unsafe { skia_queue.Wait(&self.view_drawn.skia, value) }.map_err(|error| format!("wait: {error}"))?;
