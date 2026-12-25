@@ -24,6 +24,24 @@ fn gpu() -> windows::core::Result<ID3D12Device> {
     super::super::hardware_adapter(&factory).map(|(_, device)| device)
 }
 
+/// Waits till this process has next to nothing running for a while, returning
+/// how long till then
+fn idle() -> Duration {
+    let started = Instant::now();
+    let (mut since, mut last) = (started, super::steady::cpu_time());
+    while since.elapsed() < Duration::from_millis(500) {
+        assert!(started.elapsed() < Duration::from_secs(60), "never at rest");
+        std::thread::sleep(Duration::from_millis(50));
+        let now = super::steady::cpu_time();
+        // It's counted in steps of 16 ms, one of which may be any thread's
+        // waking up
+        if now - last > 0.02 {
+            (since, last) = (Instant::now(), now);
+        }
+    }
+    since - started
+}
+
 /// Taken from a renderer again and again, at rest, as it moves and as it
 /// starts, the GPU's missed at once, nothing crashes, and the next renderer
 /// draws the same, with nothing left of those before
@@ -31,7 +49,8 @@ fn gpu() -> windows::core::Result<ID3D12Device> {
 fn removed() {
     super::close();
     // Windows' own renderer goes on with what it draws once it's removed,
-    // and crashes as that's let go of, so there it's only while at rest
+    // and crashes as that's let go of, so there it's only while at rest, with
+    // nothing being drawn behind what's shown either
     let software = std::env::var_os("LIGMA_VISUAL_SOFTWARE").is_some();
     let mut held = Vec::new();
     for scene in ["shaders", "glass_layers"] {
@@ -48,7 +67,9 @@ fn removed() {
             let test = format!("lost::removed::{scene} after {after:?}");
             let mut stage = open();
             match after {
-                Some(_) if software => drop(stage.still()),
+                Some(_) if software => {
+                    stage.still();
+                }
                 Some(after) => std::thread::sleep(Duration::from_millis(after)),
                 None => {
                     super::check(&test, &stage.still(), "drawn before", &truth, &near(scene));
@@ -57,6 +78,9 @@ fn removed() {
                         stage.look(look.moved(300.0, 0.0));
                     }
                 }
+            }
+            if software {
+                println!("{test}: nothing running after {:.0?}", idle());
             }
             *EXPECTED.lock().unwrap() = Some(Vec::new());
             let at = Instant::now();
