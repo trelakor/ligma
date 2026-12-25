@@ -2924,9 +2924,11 @@ impl Painter {
     /// pixels at (`ox`, `oy`), and `ring` tiles around, nearest the middle
     /// first
     fn tiles_over(ox: i32, oy: i32, width: i32, height: i32, px: u32, ring: i32) -> Vec<TileKey> {
-        let mut keys = Vec::new();
-        for y in oy.div_euclid(TILE) - ring..=oy.saturating_add(height).div_euclid(TILE) + ring {
-            for x in ox.div_euclid(TILE) - ring..=ox.saturating_add(width).div_euclid(TILE) + ring {
+        let rows = oy.div_euclid(TILE) - ring..=oy.saturating_add(height).div_euclid(TILE) + ring;
+        let columns = ox.div_euclid(TILE) - ring..=ox.saturating_add(width).div_euclid(TILE) + ring;
+        let mut keys = Vec::with_capacity(rows.clone().count() * columns.clone().count());
+        for y in rows {
+            for x in columns.clone() {
                 keys.push(TileKey { px, x, y });
             }
         }
@@ -4503,12 +4505,13 @@ impl Painter {
             let _heaps = super::span::span("tidy heaps");
             super::committed::tidy();
         }
-        let (blank, drawn): (Vec<TileKey>, Vec<TileKey>) = self.tiles.keys().copied().partition(|key| self.is_blank(key));
-        let extra = drawn.len().saturating_sub(self.most_tiles);
-        let blank_extra = blank.len().saturating_sub(BLANK_TILES);
+        let count = self.drawn_count();
+        let extra = count.saturating_sub(self.most_tiles);
+        let blank_extra = (self.tiles.len() - count).saturating_sub(BLANK_TILES);
         if extra == 0 && blank_extra == 0 {
             return;
         }
+        let (blank, drawn): (Vec<TileKey>, Vec<TileKey>) = self.tiles.keys().copied().partition(|key| self.is_blank(key));
         // Past the budget, what's not shown goes. What frames show now
         // stays, however far from the zoom, till what's drawn for the view
         // covers it, as what's under it is a level far blurrier and the
