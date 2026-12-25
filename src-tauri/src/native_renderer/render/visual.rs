@@ -14,6 +14,7 @@ mod cpu;
 mod figma;
 mod gpu_times;
 mod heap;
+mod lost;
 mod memory;
 mod moving;
 mod opening;
@@ -174,11 +175,26 @@ fn check(test: &str, shown: &Picture, what: &str, expected: &Picture, allow: &Al
 fn fail(test: &str, pictures: &[(&str, &Picture)], why: &str) -> ! {
     let trouble = TROUBLE.lock().unwrap().join("\n  ");
     let why = if trouble.is_empty() { why.to_string() } else { format!("{why}\n  The renderer said:\n  {trouble}") };
+    let why = format!("{why}\n  Shown last was:\n  {}", MADE_OF.lock().unwrap().join("\n  "));
     panic!("{test}: {why}\n  see {}", left(test, pictures, &why).display());
 }
 
 /// What the renderer said went wrong in this test's process, the last of it
 static TROUBLE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// What the picture had last was made of
+static MADE_OF: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub(super) fn made_of(pieces: impl Iterator<Item = String>) {
+    let mut lines: Vec<String> = pieces.collect();
+    lines.sort();
+    lines.dedup();
+    *MADE_OF.lock().unwrap() = lines;
+}
+
+/// Whether Vello's to draw the recording open, for it to be said each time
+/// Skia does
+static BY_VELLO: AtomicBool = AtomicBool::new(true);
 
 /// How many renders ran out of room, each drawn again
 static RAN_OUT: AtomicU64 = AtomicU64::new(0);
@@ -201,7 +217,7 @@ pub(super) fn heard(line: String) -> impl FnOnce() -> String {
     if let Some(lines) = LINES.lock().unwrap().as_mut().filter(|_| line.contains("each=[")) {
         lines.push(line.clone());
     }
-    if ["can't", "didn't start", "error", "stopped", "ran out", "lost"].iter().any(|trouble| line.contains(trouble)) {
+    if ["can't", "didn't start", "error", "stopped", "ran out", "lost"].iter().any(|trouble| line.contains(trouble)) || line.contains("Skia drew") && BY_VELLO.load(Ordering::Relaxed) {
         let mut heard = TROUBLE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if heard.len() >= 12 {
             heard.remove(0);

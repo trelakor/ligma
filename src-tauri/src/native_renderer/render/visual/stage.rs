@@ -275,7 +275,7 @@ impl Painter {
             ("something to draw", self.dirty || self.whole_busy() || !self.drawn_tiles.is_empty()),
             ("effects due", !self.effects_due.is_empty()),
             ("messages held", !self.held.is_empty()),
-            ("Vello starting", self.vello_starting.is_some()),
+            ("Vello starting", self.vello_starting.is_some() || self.vello_again.is_some()),
             ("units due", self.units_due.is_some()),
             ("images for later", !self.images_later.is_empty()),
             ("a render unchecked", self.unchecked.is_some()),
@@ -356,6 +356,7 @@ impl Stage {
     /// more nodes than `split`, if any, are split as big files' are
     pub fn open(fixture: &Arc<Fixture>, vello: bool, split: Option<u32>) -> Stage {
         unsafe { SetUnhandledExceptionFilter(Some(crashed)) };
+        super::BY_VELLO.store(vello, Ordering::SeqCst);
         // Not held by a test that failed
         crate::native_renderer::effects::HELD.store(false, Ordering::SeqCst);
         let (send, receive) = channel();

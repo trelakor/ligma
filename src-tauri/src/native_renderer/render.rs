@@ -772,6 +772,13 @@ const BLANK_TILES: usize = 512;
 /// Whether it's always past its budget of GPU memory
 #[cfg(test)]
 static PRESSED_IN_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Has Vello stop, as after an error, with the next tiles it draws not yet
+/// checked
+#[cfg(test)]
+static STOP_VELLO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Why the next so many tiles Vello's asked for can't be drawn
+#[cfg(test)]
+static FAIL_VELLO: std::sync::Mutex<(&str, usize)> = std::sync::Mutex::new(("", 0));
 /// Tiles Vello's drawn, and of those at the level the view's drawn at the ones
 /// let go of and drawn again
 #[cfg(test)]
@@ -989,6 +996,30 @@ const KEPT_CHANGES: Duration = Duration::from_millis(100);
 /// How far past the view a kept scene reaches on each side, of the view's
 /// size, so a pan stays in it a while
 const KEPT_MARGIN: f32 = 0.25;
+
+/// A view drawn a part at a time: its corner and zoom, its phase and as of
+/// which edit
+type Chunks = ((i32, i32, u32), (f32, f32), u64);
+
+/// Why Vello couldn't draw a tile, which Skia draws meanwhile
+struct Cant {
+    why: String,
+    /// When it's to try again, unless it never could
+    again: Option<Instant>,
+    /// How long it waits to, twice as long each time
+    wait: Duration,
+    /// Whether it had stopped, as after an error, maybe over another tile
+    stopped: bool,
+    /// It's trying again
+    trying: bool,
+}
+
+/// Whether what Vello says it couldn't draw a tile for comes from what's in
+/// the tile, so it never could till that changes. Anything else, such as no
+/// memory just then, may pass
+fn lasts(why: &str) -> bool {
+    ["too big", "images past Vello's atlas", "atlas full", "image Vello can't draw", "blur bigger than its texture", "blurs past their texture"].iter().any(|lasting| why.starts_with(lasting))
+}
 
 struct Whole {
     layer: Layer,
@@ -1914,7 +1945,7 @@ pub struct Painter {
     /// tiles are drawn rather than it drawn again
     vello_too_big: Option<Instant>,
     /// Tiles Vello couldn't draw, which Skia draws
-    vello_cant: IdSet<TileKey>,
+    vello_cant: IdMap<TileKey, Cant>,
     /// The scene Vello keeps on the GPU, drawn again for each view inside
     /// it at its zoom
     scene_kept: Option<KeptScene>,
@@ -1930,6 +1961,8 @@ pub struct Painter {
     /// changed
     far_redrawn: Instant,
     vello_starting: Option<std::sync::mpsc::Receiver<Result<super::vello::Vello, String>>>,
+    /// When it's to be started again, as it didn't
+    vello_again: Option<Instant>,
     /// Images units drew with when Vello last drew them, and where, and at
     /// what pixels a unit, by unit, as pictures keep them
     vello_uses: IdMap<(usize, bool), (f32, Vec<(String, f64, Rect)>)>,
@@ -2065,8 +2098,8 @@ pub struct Painter {
     chunked: Option<Chunked>,
     /// Where Vello couldn't draw the view a part at a time, its phase and
     /// `edits` then: it's the same till one of them changes, so it isn't
-    /// tried again, which was every pass, a tenth of the render thread
-    chunked_cant: Option<((i32, i32, u32), (f32, f32), u64)>,
+    /// tried again each pass, a tenth of the render thread
+    chunked_cant: Option<(Chunks, Cant)>,
     /// The last frame of Figma's render tree applied
     seq: u64,
     /// The tab the render tree is of
@@ -2267,6 +2300,7 @@ impl Painter {
             image_came_at: Instant::now(),
             far_redrawn: Instant::now(),
             vello_starting,
+            vello_again: None,
             vello_uses: Default::default(),
             vello_shown: HashMap::new(),
             vello_shown_before: HashMap::new(),
@@ -3098,13 +3132,20 @@ impl Painter {
         // Once a zoom settles it's drawn from there at once, rather than
         // first as tiles on whole pixels, then again
         let zoomed = self.zoom.1.elapsed() < SETTLE * 4;
-        let cant = self.chunked_cant == Some(((ox, oy, pxb), phase, self.edits));
+        let (cant, again) = match &self.chunked_cant {
+            Some((of, cant)) if *of == ((ox, oy, pxb), phase, self.edits) => (cant.again.is_none_or(|at| Instant::now() < at), cant.again),
+            _ => (false, None),
+        };
         let chunk = self.vello_ready() && self.tree.is_some() && settle.is_zero() && (sharp || zoomed) && between && !whole_at && !unchecked_at && !cant && std::env::var_os("LIGMA_NATIVE_VELLO_WHOLES").is_none();
         if chunk && still {
             if let Some(next) = self.fill_chunked(px, (ox, oy, width, height), phase) {
                 return next;
             }
         }
+        let whole_later = match again.filter(|_| cant && between && still && !whole_at) {
+            Some(at) => Some(whole_later.unwrap_or(Duration::MAX).min(at.saturating_duration_since(Instant::now()).max(Duration::from_millis(1)))),
+            None => whole_later,
+        };
         let whole_later = match (chunk && !still && !super::present::pointer_held()).then(|| PHASE_STILL.saturating_sub(self.moved.elapsed()).max(Duration::from_millis(1))) {
             Some(phase_later) => Some(whole_later.map_or(phase_later, |later| later.min(phase_later))),
             None => whole_later,
@@ -3300,6 +3341,9 @@ impl Painter {
                 Ok(started) => {
                     self.vello = started.ok();
                     self.vello_starting = None;
+                    if self.vello.is_none() && self.gpu.adapters.vello.is_ok() && self.may_restart_vello() {
+                        self.vello_again = Some(Instant::now() + VELLO_STILL * (1 << self.vello_restarts.len()));
+                    }
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.vello_starting = None,
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -3309,8 +3353,7 @@ impl Painter {
             // What it holds goes with it, so the GPU has room for it again
             self.vello = None;
             self.release();
-            self.vello_restarts.retain(|at| at.elapsed() < VELLO_RESTARTS_IN);
-            if self.vello_restarts.len() < VELLO_RESTARTS {
+            if self.may_restart_vello() {
                 self.vello_restarts.push(Instant::now());
                 log::warn!("native renderer: Vello stopped after an error, starting it again");
                 trace(|| "Vello stopped after an error, starting it again".into());
@@ -3320,7 +3363,20 @@ impl Painter {
                 trace(|| "Vello stopped after an error, Skia draws the view".into());
             }
         }
+        // Nothing's drawn while it starts, so not while the view moves
+        if self.vello_again.is_some_and(|at| Instant::now() >= at) && self.moved.elapsed().min(self.edited.elapsed()) >= VELLO_STILL {
+            self.vello_again = None;
+            self.vello_restarts.push(Instant::now());
+            log::warn!("native renderer: starting Vello again");
+            self.vello_starting = Some(super::vello::start(&self.gpu.device, self.gpu.adapters.vello.clone(), None));
+        }
         self.vello.is_some()
+    }
+
+    /// Whether it's not been started again too often of late
+    fn may_restart_vello(&mut self) -> bool {
+        self.vello_restarts.retain(|at| at.elapsed() < VELLO_RESTARTS_IN);
+        self.vello_restarts.len() < VELLO_RESTARTS
     }
 
     /// The whole view drawn by Vello at the zoom it's at, every path of it
@@ -3435,6 +3491,7 @@ impl Painter {
         let reach = Rect::from_xywh((ox + x) as f32 / px, (oy + y) as f32 / px, w as f32 / px, h as f32 / px);
         let started = Instant::now();
         self.slice = Some(ENCODE_SLICE);
+        let mut cant = String::new();
         let mut drawn = None;
         for _ in 0..8 {
             let rendered = self.vello_render(ox + x, oy + y, phase, w, h, px, reach, None, false, None);
@@ -3450,7 +3507,7 @@ impl Painter {
                     if let Some(chunked) = self.chunked.take() {
                         self.retire(chunked.tex);
                     }
-                    self.chunked_cant = Some((at, phase, self.edits));
+                    self.chunks_cannot((at, phase, self.edits), &why);
                     return None;
                 }
             };
@@ -3462,7 +3519,14 @@ impl Painter {
                     break;
                 }
                 Ok(Some(why)) if !why.starts_with("too big") => trace(|| format!("  vello ran out of room, drawing again: {why}")),
-                _ => break,
+                Ok(Some(why)) => {
+                    cant = why.to_string();
+                    break;
+                }
+                Err(why) => {
+                    cant = why;
+                    break;
+                }
             }
         }
         self.slice = None;
@@ -3470,7 +3534,7 @@ impl Painter {
             if let Some(chunked) = self.chunked.take() {
                 self.retire(chunked.tex);
             }
-            self.chunked_cant = Some((at, phase, self.edits));
+            self.chunks_cannot((at, phase, self.edits), &cant);
             return None;
         };
         let target = self.chunked.as_ref()?.tex.clone();
@@ -3830,6 +3894,9 @@ impl Painter {
         if between_waits {
             return Some(PAN_STILL.saturating_sub(self.moved.elapsed()).max(Duration::from_millis(1)));
         }
+        if let Some(next) = self.fill_again(here.iter().chain(&far).chain(&levels)) {
+            return Some(next);
+        }
         // Back once images stop coming in, for those waiting on that
         let rough = far.iter().any(|key| self.tiles.get(key).is_some_and(|tile| !tile.exact));
         if far.iter().any(|key| !ready(&self.tiles, key)) || rough {
@@ -3839,6 +3906,38 @@ impl Painter {
         let view = self.view.clone()?;
         self.update_reason(&view, px, width, height);
         None
+    }
+
+    /// Has Vello draw the first of `keys` Skia drew though Vello may be able
+    /// to, once the view's been still a while, as it may fail again, or stop.
+    /// Returns when to go on, if any's left
+    fn fill_again<'a>(&mut self, keys: impl Iterator<Item = &'a TileKey>) -> Option<Duration> {
+        let now = Instant::now();
+        let mut first: Option<(Instant, TileKey)> = None;
+        for &key in keys.filter(|key| self.tiles.get(key).is_some_and(|tile| !tile.vello)) {
+            let at = match self.vello_cant.get(&key) {
+                Some(Cant { again: None, .. }) => continue,
+                Some(Cant { again: Some(at), .. }) => *at,
+                None => now,
+            };
+            if first.is_none_or(|(first, _)| at < first) {
+                first = Some((at, key));
+            }
+        }
+        let (at, key) = first?;
+        let wait = at.saturating_duration_since(now).max(VELLO_STILL.saturating_sub(self.moved.elapsed().min(self.edited.elapsed())));
+        if !wait.is_zero() {
+            return Some(wait);
+        }
+        if !self.drawn_tiles.is_empty() {
+            return Some(UNCHECKED_LOOK);
+        }
+        if let Some(cant) = self.vello_cant.get_mut(&key) {
+            cant.trying = true;
+        }
+        self.vello_or_skia(&[key], true);
+        self.dirty = true;
+        Some(Duration::ZERO)
     }
 
     /// Whether there's a tile at `key` with nothing in it
@@ -3891,7 +3990,7 @@ impl Painter {
             self.settle_tiles();
             return;
         }
-        let vello: Vec<TileKey> = keys.iter().copied().filter(|key| !self.vello_cant.contains(key)).collect();
+        let vello: Vec<TileKey> = keys.iter().copied().filter(|key| self.vello_cant.get(key).is_none_or(|cant| cant.trying)).collect();
         if !vello.is_empty() {
             self.slice = Some(ENCODE_SLICE);
             let drawn = self.vello_tiles(&vello, exact);
@@ -3907,6 +4006,7 @@ impl Painter {
         }
         self.settle_tiles();
         let key = keys[0];
+        trace(|| format!("  Skia drew tile {},{} px={:.4}: {}", key.x, key.y, key.px(), self.vello_cant.get(&key).map_or("not said", |cant| &cant.why)));
         if let Some(tile) = self.draw_tile(key, exact, false) {
             self.put_tile(key, tile);
             self.drew = true;
@@ -3919,6 +4019,11 @@ impl Painter {
         let _span = super::span::span("vello tiles");
         let first = keys[0];
         let _purpose = super::gpu_census::purpose("drawing tiles");
+        #[cfg(test)]
+        if let (why, left @ 1..) = &mut *FAIL_VELLO.lock().unwrap() {
+            *left -= 1;
+            return Err((first, why.to_string()));
+        }
         if exact {
             if let Some(patched) = self.patch_tile(first) {
                 return patched;
@@ -3967,6 +4072,11 @@ impl Painter {
             Ok(DrawnTiles { tiles, first, renders: 0, fence: self.gpu.signal(), exact, counts, stats, started, submitted: started.elapsed(), span: (x0, y0, x1 - x0 + 1, y1 - y0 + 1) })
         });
         self.await_check(drawn.map_err(fail)?);
+        #[cfg(test)]
+        if STOP_VELLO.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.vello.iter().for_each(|vello| vello.stop());
+            self.vello_ready();
+        }
         Ok(())
     }
 
@@ -4124,6 +4234,7 @@ impl Painter {
                 self.retire(tex);
                 continue;
             };
+            self.vello_cant.remove(&key);
             self.put_tile(key, Tile { image, tex, used: self.frame, counts: drawn.counts, stale, dirt, seen, exact, draft, vello: true, drawn: 0 });
         }
         self.drew = true;
@@ -4144,13 +4255,26 @@ impl Painter {
         });
     }
 
-    /// Notes Vello can't draw the tile at `key`, which Skia then draws
+    /// Notes Vello can't draw the tile at `key`, which Skia then draws, and
+    /// when it's to try again
     fn vello_cannot(&mut self, key: TileKey, why: &str) {
         trace(|| format!("  vello tile {},{} px={:.4} can't: {why}", key.x, key.y, key.px()));
         if self.vello_cant.len() > 4096 {
             self.vello_cant.clear();
         }
-        self.vello_cant.insert(key);
+        let before = self.vello_cant.get(&key);
+        // One that's stopped it twice may be why, and would again
+        let stopped = self.vello.as_ref().is_none_or(|vello| vello.broken());
+        let lasts = lasts(why) || stopped && before.is_some_and(|before| before.stopped);
+        let wait = before.map_or(VELLO_STILL, |before| before.wait * 2);
+        self.vello_cant.insert(key, Cant { why: why.to_string(), again: (!lasts).then(|| Instant::now() + wait), wait, stopped, trying: false });
+    }
+
+    /// The same for the view a part at a time, tiles showing it meanwhile
+    fn chunks_cannot(&mut self, of: Chunks, why: &str) {
+        trace(|| format!("  the view in parts can't: {why}"));
+        let wait = self.chunked_cant.as_ref().filter(|(had, _)| *had == of).map_or(VELLO_STILL, |(_, before)| before.wait * 2);
+        self.chunked_cant = Some((of, Cant { why: why.to_string(), again: (!lasts(why)).then(|| Instant::now() + wait), wait, stopped: false, trying: false }));
     }
 
     /// `first`, and the tiles of `keys` around it, all of a block, while
@@ -5047,6 +5171,7 @@ impl Painter {
         if quick && self.tree.is_some() && self.vello_ready() && self.draw_whole_vello(ox, oy, width, height, px) {
             return;
         }
+        trace(|| format!("  Skia drew the whole view px={px:.4}: quick {quick}, Vello there {}, too big before {}", self.vello.is_some(), self.too_big()));
         // What Vello drew before is shown before what Skia draws now
         self.settle_unchecked();
         let _purpose = super::gpu_census::purpose("whole");
@@ -5352,6 +5477,8 @@ impl Painter {
             return;
         };
         let areas = std::mem::take(&mut whole.patch);
+        let by_vello = whole.vello;
+        trace(|| format!("  Skia drew over parts of the whole view, Vello's {by_vello}"));
         let (tex, x, y, px, phase) = (whole.layer.tex.clone(), whole.layer.x, whole.layer.y, whole.layer.px, whole.layer.phase);
         let (width, height) = (tex.width, tex.height);
         if areas.len() > PATCHES {
@@ -8455,7 +8582,7 @@ impl Painter {
         let areas = &areas[..];
         self.edits += 1;
         // What Vello couldn't draw there may have changed, so it tries again
-        self.vello_cant.retain(|key| !areas.iter().any(|area| Rect::intersects2(&key.area(), area)));
+        self.vello_cant.retain(|key, _| !areas.iter().any(|area| Rect::intersects2(&key.area(), area)));
         // Where in each tile, as far as background blurs over it reach
         let hits = |key: TileKey| {
             let reach = self.margin(key) as f32 / key.px();
@@ -10449,6 +10576,17 @@ impl Painter {
             };
         }
         let mut target = self.gpu.surface(size.0 as i32, size.1 as i32, 1)?;
+        #[cfg(test)]
+        visual::made_of(pieces.iter().map(|piece| {
+            let layer = &snapshot.layers[piece.layer];
+            let of = |tex: &Arc<Tex>| Arc::ptr_eq(tex, &layer.tex);
+            let by = match self.tiles.values().find(|tile| of(&tile.tex)) {
+                Some(tile) => format!("a tile, by Vello {}, exact {}", tile.vello, tile.exact),
+                None if self.whole.as_ref().is_some_and(|whole| of(&whole.layer.tex)) => self.whole.as_ref().map_or(String::new(), |whole| format!("the whole view, by Vello {}, rough {}", whole.vello, whole.rough)),
+                None => "something let go of since".into(),
+            };
+            format!("{by}, {:?} px={} phase {:?} for {} at {},{}", layer.kind, layer.px, layer.phase, view.drawn(size).0, view.x, view.y)
+        }));
         self.patterns.paint(target.canvas(), &snapshot, &images, &pieces, view, size);
         let info = ImageInfo::new((size.0 as i32, size.1 as i32), ColorType::RGBA8888, AlphaType::Unpremul, None);
         let mut pixels = vec![0u8; (size.0 * size.1 * 4) as usize];

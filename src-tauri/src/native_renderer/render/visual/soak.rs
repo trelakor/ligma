@@ -69,6 +69,7 @@ impl Painter {
             ("regroups", self.regroups.len()),
             ("unchanged", self.unchanged.len()),
             ("vello can't", self.vello_cant.len()),
+            ("tiles of Skia's", self.tiles.values().filter(|tile| !tile.vello).count()),
             ("vello uses", self.vello_uses.len()),
             ("vello shown", self.vello_shown.len() + self.vello_shown_before.len()),
             ("vello in view", self.vello_in_view.len()),

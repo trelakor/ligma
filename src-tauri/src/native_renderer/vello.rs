@@ -283,6 +283,10 @@ pub fn queue_of(opened: &Opened) -> Option<ID3D12CommandQueue> {
     Some(unsafe { opened.1.as_hal::<Dx12>() }?.as_raw().clone())
 }
 
+/// How many times it's yet to fail to start
+#[cfg(test)]
+pub static FAIL_START: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Starts Vello on its own thread, as making its shaders takes a moment, on
 /// its device `opened` ahead if it was
 pub fn start(device: &ID3D12Device, adapter: Result<wgpu::Adapter, String>, opened: Option<Opened>) -> std::sync::mpsc::Receiver<Result<Vello, String>> {
@@ -292,6 +296,15 @@ pub fn start(device: &ID3D12Device, adapter: Result<wgpu::Adapter, String>, open
         let device = device;
         let _starting = STARTING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let started = std::time::Instant::now();
+        #[cfg(test)]
+        let opened = match FAIL_START.load(std::sync::atomic::Ordering::SeqCst) {
+            0 => opened,
+            left => {
+                FAIL_START.store(left - 1, std::sync::atomic::Ordering::SeqCst);
+                let _ = send.send(Err("a test has it fail".into()));
+                return;
+            }
+        };
         let made = opened.map_or_else(|| open_device(&adapter?), Ok).and_then(|opened| Vello::new(&device.0, opened));
         match &made {
             Ok(_) => {
@@ -443,6 +456,12 @@ impl Vello {
     fn raw_device(device: &wgpu::Device) -> Result<ID3D12Device, String> {
         let hal = unsafe { device.as_hal::<Dx12>() }.ok_or("not D3D12")?;
         Ok(hal.raw_device().clone())
+    }
+
+    /// As an error does
+    #[cfg(test)]
+    pub fn stop(&self) {
+        self.broken.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn broken(&self) -> bool {
