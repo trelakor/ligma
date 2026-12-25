@@ -345,9 +345,10 @@ fn slower() -> u32 {
     if std::env::var("LIGMA_NATIVE_D3D_DEBUG").is_ok_and(|level| level == "2") { 20 } else { 1 }
 }
 
-/// Still drawing the same after this long, it'll never be done. Not waited
-/// for as long again, as all the tests would be then
-static STUCK: AtomicU64 = AtomicU64::new(15);
+/// Still drawing the same after this long, it'll never be done, as others
+/// using the GPU hold up a render for seconds. Not waited for as long again,
+/// as all the tests would be then
+static STUCK: AtomicU64 = AtomicU64::new(60);
 /// With no frame for this long there's none to come
 const STOPPED: Duration = Duration::from_secs(5);
 
@@ -622,7 +623,7 @@ impl Stage {
         // The processor takes its time where it draws, and a recording of a
         // big file as long as LIGMA_VISUAL_STUCK says
         let stuck = std::env::var("LIGMA_VISUAL_STUCK").ok().and_then(|seconds| seconds.parse().ok()).unwrap_or_else(|| STUCK.load(Ordering::Relaxed));
-        let longest = Duration::from_secs(stuck * if super::software() { 8 } else { 1 }) * slower();
+        let longest = Duration::from_secs(stuck * if super::software() { 2 } else { 1 }) * slower();
         loop {
             match done.recv_timeout(Duration::from_millis(4)) {
                 // Looks much the same, so it'd pass unnoticed in most
@@ -630,7 +631,7 @@ impl Stage {
                 Ok(()) => return,
                 Err(RecvTimeoutError::Disconnected) => panic!("the renderer stopped"),
                 Err(RecvTimeoutError::Timeout) if start.elapsed() > longest => {
-                    STUCK.store(3, Ordering::Relaxed);
+                    STUCK.store(10, Ordering::Relaxed);
                     let why = format!("still drawing after {longest:?}, with {} left and without {:?}", BUSY.lock().unwrap(), self.images.missing.lock().unwrap());
                     self.fail(&why);
                 }
