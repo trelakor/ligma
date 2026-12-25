@@ -563,7 +563,11 @@ fn shaders_zoomed_in_on() {
         println!("{test}: {near} KB of images close up, {soon} KB soon after back out, {rested} KB rested long");
         assert!(soon <= rested * 6 / 5, "{test}: {soon} KB of images are kept back out, where {rested} KB are needed");
         stage.look(close);
-        check(test, &stage.still(), "close up again", &shown, &Allow { most: 1, some: 0, line: 0 });
+        let again = stage.still();
+        // One of a pixel's 16 samples on a clip's edge can tip either way by
+        // which tiles are drawn together, which comes to 2 levels in a pixel
+        println!("{test}: {} pixels are off by more than 1", again.apart(&shown, 1).pixels);
+        check(test, &again, "close up again", &shown, &Allow { most: 2, some: 0, line: 0 });
     });
 }
 
