@@ -126,6 +126,8 @@ impl Clocks {
         }
         let Some(device) = &self.device else { return };
         let mut asked = Asked(device.clone(), self.set);
+        #[cfg(test)]
+        THREADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.asking = std::thread::Builder::new()
             .name("ligma gpu clocks".into())
             .spawn(move || {
@@ -167,6 +169,10 @@ impl Drop for Clocks {
 /// Whether the view's moving as far as this goes, on any make of GPU
 #[cfg(test)]
 pub static MOVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How many threads were started to ask, which nothing drawn waits for
+#[cfg(test)]
+pub static THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// What the driver was asked for, and said
 #[cfg(test)]

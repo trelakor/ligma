@@ -17,6 +17,7 @@ use windows::Win32::Foundation::HMODULE;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleExW, GetModuleHandleW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT};
 use windows::Win32::System::Threading::GetCurrentThread;
 
+use super::super::super::clocks::THREADS;
 use super::super::super::present::{CHANGES_SHOWN, HANDED_OVER, SHOWN};
 use super::super::super::rt::Value;
 use super::super::super::span::{Timed, PASSES};
@@ -678,7 +679,8 @@ fn whats_brought_forward_is_shown_as_an_edit() {
 
 /// Threads were started to hash many nodes and waited for, and one was to
 /// let go of units not drawn lately, which holds a change up for as long as
-/// other programs keep the computer busy
+/// other programs keep the computer busy. The first moves the view too, which
+/// starts one nothing waits for, see `Clocks`
 #[test]
 fn an_edit_starts_no_threads() {
     let began = BEGUN.load(Ordering::SeqCst);
@@ -698,14 +700,15 @@ fn an_edit_starts_no_threads() {
             // For units only drawn that far away to be let go of
             std::thread::sleep(FRAGMENTS_KEPT + Duration::from_millis(200));
         }
-        let before = BEGUN.load(Ordering::SeqCst);
+        let others = || BEGUN.load(Ordering::SeqCst) - THREADS.load(Ordering::SeqCst);
+        let before = others();
         EDITS_LAST.lock().unwrap().replace(Instant::now());
         for frame in edit.first.iter().chain(&edit.steps).chain(edit.turns.iter().take(2)) {
             stage.send(frame, |header| edit.near.put(header));
             stage.rest(Till::Shown);
         }
         EDITS_LAST.lock().unwrap().take();
-        started.push((edit.name, BEGUN.load(Ordering::SeqCst) - before));
+        started.push((edit.name, others() - before));
     }
     println!("{started:?}");
     assert!(started.iter().all(|(_, threads)| *threads == 0), "threads started during each: {started:?}");
