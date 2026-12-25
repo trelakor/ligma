@@ -790,12 +790,6 @@ static TILES_DRAWN: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::at
 /// before them, units looked at for changes and areas merged to patch
 #[cfg(test)]
 static WORK: [std::sync::atomic::AtomicUsize; 6] = [const { std::sync::atomic::AtomicUsize::new(0) }; 6];
-/// How often changes taken in were made units of, and how many milliseconds
-/// longer each takes to take in
-#[cfg(test)]
-static SETTLED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-#[cfg(test)]
-static SLOWED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Why a tile isn't drawn yet: its units are encoded over several passes
 const UNFINISHED: &str = "units encoded in part";
 /// How long a pass encodes units for tiles at most, past which those made
@@ -7299,8 +7293,6 @@ impl Painter {
     fn settle_units(&mut self) {
         let Some((count, seq, at)) = self.units_due.take() else { return };
         let _span = super::span::span("settle units");
-        #[cfg(test)]
-        SETTLED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let strays = self.slot_strays;
         self.rebuild_units();
         {

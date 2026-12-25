@@ -16,7 +16,7 @@ use super::super::super::present::SHOWN;
 use super::super::super::rt::Value;
 use super::super::super::span::{Timed, PASSES};
 use super::super::super::tree::TOLD_APART;
-use super::super::{Painter, SETTLED, SLOWED, TILES_DRAWN, WORK};
+use super::super::{Painter, TILES_DRAWN, WORK};
 use super::memory::gpu_used;
 use super::page::{Fields, Page};
 use super::picture::Picture;
