@@ -2460,8 +2460,9 @@ enum Filter {
     /// Figma's noise over it, `space` the effect's own (see `Encoder::filter`)
     Noise { space: Affine, frequency: [f32; 2], center: [f32; 2], kind: u32, density: f32, color: [f32; 4], secondary: [f32; 4], octaves: [f32; 36] },
     /// Moved by grain's fields, by `push` in the effect's own `space` for
-    /// each 1 they are, kept to its outline if it's `clipped`
-    Grain { space: Affine, frequency: [f32; 2], center: [f32; 2], push: f64, clipped: bool, octaves: [f32; 36] },
+    /// each 1 they are, kept to its outline if it's `clipped`, which is soft
+    /// where it's `blurred`
+    Grain { space: Affine, frequency: [f32; 2], center: [f32; 2], push: f64, clipped: bool, blurred: bool, octaves: [f32; 36] },
     /// Seen through glass, with light from `angle` as the canvas is turned.
     /// `space` is the glass's layer's, and `shape` what it's the shape of,
     /// where that's no rectangle, with all of where that is as `Kind::Blur`
@@ -4954,6 +4955,19 @@ impl<'a> Encoder<'a> {
         (area.left <= area.right && area.top <= area.bottom && area.width().is_finite() && area.height().is_finite()).then(|| (area, tree::Drawer::effect_space(node)))
     }
 
+    /// Whether all `id` draws is out of a blur
+    fn blurred(&self, id: u32) -> bool {
+        let Some(node) = self.tree.node(id) else { return false };
+        match node.op {
+            Op::Blur => node.radius.is_some_and(|radius| radius > 0.0),
+            Op::Group | Op::StaticTransformBinding => match (node.child, &node.children[..]) {
+                (Some(child), []) | (None, &[child]) => self.blurred(child),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// Noise or grain over what's in `node`, as tree.rs draws them, in a
     /// slot as a blur is (see `Kind::Blur`), so what blends in it stays in
     /// it
@@ -4999,7 +5013,7 @@ impl<'a> Encoder<'a> {
             }
         } else {
             let push = node.radius.filter(|radius| radius.is_finite()).unwrap_or(0.0);
-            Filter::Grain { space: in_space, frequency, center, push: push as f64, clipped: ext.clip_to_shape, octaves }
+            Filter::Grain { space: in_space, frequency, center, push: push as f64, clipped: ext.clip_to_shape, blurred: self.blurred(child), octaves }
         };
         let Some(reach) = self.tree.info(child).bounds else { return };
         let krect = |rect: Rect| {
@@ -5473,10 +5487,10 @@ impl<'a> Encoder<'a> {
                         Filter::Noise { space, frequency, center, kind, density, color, secondary, octaves } => {
                             SlotEffect::Noise { to_effect: from_slot(space), frequency: *frequency, center: *center, kind: *kind, density: *density, color: *color, secondary: *secondary, octaves: *octaves }
                         }
-                        Filter::Grain { space, frequency, center, push, clipped, octaves } => {
+                        Filter::Grain { space, frequency, center, push, clipped, blurred, octaves } => {
                             let l = (to_slot * *space).as_coeffs();
                             let push = [l[0] * *push, l[1] * *push, l[2] * *push, l[3] * *push].map(|v| v as f32);
-                            SlotEffect::Grain { to_effect: from_slot(space), frequency: *frequency, center: *center, push, clipped: *clipped, octaves: *octaves }
+                            SlotEffect::Grain { to_effect: from_slot(space), frequency: *frequency, center: *center, push, clipped: *clipped, blurred: *blurred, octaves: *octaves }
                         }
                         Filter::Glass { space, look, angle, .. } => {
                             let Some((out, to_out, under, _)) = lens else { return Err("glass with no slot".into()) };

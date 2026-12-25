@@ -34,7 +34,8 @@ struct Blur {
     // Noise's kind: multitone, monotone or duotone
     noise: u32,
     density: f32,
-    // Grain alone: whether it's kept to what's drawn's outline
+    // Grain alone: 1 where it's kept to what's drawn's outline, 2 where
+    // that's blurred
     clipped: u32,
     // From a pixel of the slot to the effect's own space
     to_effect: vec4<f32>,
@@ -419,9 +420,13 @@ struct Part {
 }
 
 // What it drew at `p`. An edge's pixel is as seen through as it's covered,
-// between one that's covered whole and one that's hardly so
-fn part(rect: vec4<i32>, p: vec2<i32>) -> Part {
+// between one that's covered whole and one that's hardly so, but for what's
+// `blurred`, which is seen through all over each pixel
+fn part(rect: vec4<i32>, p: vec2<i32>, blurred: bool) -> Part {
     let c = load(rect, p);
+    if blurred {
+        return Part(vec4(c.rgb * c.a, c.a), 1.0);
+    }
     if c.a <= 0.0 || c.a >= 1.0 {
         return Part(vec4(c.rgb * c.a, c.a), c.a);
     }
@@ -438,11 +443,12 @@ fn part(rect: vec4<i32>, p: vec2<i32>) -> Part {
 // the outline. Figma does it to samples, which are in the shape or out of
 // it, so this takes each by how much of its pixel is in
 fn moved(b: Blur, here: Part, center: vec2<f32>, by: vec2<f32>) -> vec4<f32> {
-    let there = part(b.slot, vec2<i32>(floor(center + by)));
+    let blurred = b.clipped == 2u;
+    let there = part(b.slot, vec2<i32>(floor(center + by)), blurred);
     if there.covers <= 0.0 {
         return here.color;
     }
-    let c = part(b.slot, vec2<i32>(floor(center + by * pow(here.color.a * there.color.a, 0.2))));
+    let c = part(b.slot, vec2<i32>(floor(center + by * pow(here.color.a * there.color.a, 0.2))), blurred);
     return mix(here.color, c.color, there.covers * c.covers);
 }
 
@@ -472,7 +478,7 @@ fn effect(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) groups
     if here.a > 0.0 || (b.kind == 2u && b.clipped == 0u) {
         let center = vec2<f32>(a.p) + 0.5;
         let q = turn * center + shift;
-        let own = part(b.slot, a.p);
+        let own = part(b.slot, a.p, b.clipped == 2u);
         let push = mat2x2(b.push.xy, b.push.zw);
         for (var i = 0u; i < SAMPLES; i += 1u) {
             let by = sample_at(i);
@@ -941,8 +947,8 @@ pub enum Effect {
     /// `octaves` are those of its seed
     Noise { to_effect: [f32; 6], frequency: [f32; 2], center: [f32; 2], kind: u32, density: f32, color: [f32; 4], secondary: [f32; 4], octaves: [f32; 36] },
     /// It moved by grain's fields, by `push` for each 1 they are, kept to
-    /// its outline if it's `clipped`
-    Grain { to_effect: [f32; 6], frequency: [f32; 2], center: [f32; 2], push: [f32; 4], clipped: bool, octaves: [f32; 36] },
+    /// its outline if it's `clipped`, which is soft where it's `blurred`
+    Grain { to_effect: [f32; 6], frequency: [f32; 2], center: [f32; 2], push: [f32; 4], clipped: bool, blurred: bool, octaves: [f32; 36] },
     /// Blurred, then seen through glass
     Glass(Glass),
 }
@@ -1043,7 +1049,7 @@ impl Effect {
         let (kind, numbers): (u8, Vec<&[f32]>) = match self {
             Self::Blur { page } => (0, vec![page]),
             Self::Noise { to_effect, frequency, center, kind, density, color, secondary, octaves } => (1 + *kind as u8, vec![to_effect, frequency, center, std::slice::from_ref(density), color, secondary, octaves]),
-            Self::Grain { to_effect, frequency, center, push, clipped, octaves } => (8 + *clipped as u8, vec![to_effect, frequency, center, push, octaves]),
+            Self::Grain { to_effect, frequency, center, push, clipped, blurred, octaves } => (8 + *clipped as u8 + 2 * *blurred as u8, vec![to_effect, frequency, center, push, octaves]),
             Self::Glass(Glass { to_layer, to_slot, page, look, nested, .. }) => {
                 let look = [&look.half_size[..], &look.radii, &look.smoothings, &look.light].into_iter().chain([&look.strength, &look.splay, &look.distance, &look.intensity, &look.bevel, &look.dispersion].map(std::slice::from_ref));
                 (16 + *nested as u8, [&to_layer[..], to_slot, page].into_iter().chain(look).collect())
@@ -1353,15 +1359,15 @@ impl Blurrer {
                 infos.extend(clamped.to_le_bytes());
                 let none = ([0.0; 6], [0.0; 2], [0.0; 2]);
                 let (kind, noise, density, clipped, (to_effect, frequency, center), color, secondary, push) = match &job.effect {
-                    Effect::Blur { page } => (0u32, 0u32, 0.0f32, false, none, *page, [0.0; 4], [0.0; 4]),
-                    Effect::Glass(_) => (0, 0, 0.0, false, none, [0.0; 4], [0.0; 4], [0.0; 4]),
-                    Effect::Noise { to_effect, frequency, center, kind, density, color, secondary, .. } => (1, *kind, *density, false, (*to_effect, *frequency, *center), *color, *secondary, [0.0; 4]),
-                    Effect::Grain { to_effect, frequency, center, push, clipped, .. } => (2, 0, 0.0, *clipped, (*to_effect, *frequency, *center), [0.0; 4], [0.0; 4], *push),
+                    Effect::Blur { page } => (0u32, 0u32, 0.0f32, 0u32, none, *page, [0.0; 4], [0.0; 4]),
+                    Effect::Glass(_) => (0, 0, 0.0, 0, none, [0.0; 4], [0.0; 4], [0.0; 4]),
+                    Effect::Noise { to_effect, frequency, center, kind, density, color, secondary, .. } => (1, *kind, *density, 0, (*to_effect, *frequency, *center), *color, *secondary, [0.0; 4]),
+                    Effect::Grain { to_effect, frequency, center, push, clipped, blurred, .. } => (2, 0, 0.0, if *clipped { 1 + *blurred as u32 } else { 0 }, (*to_effect, *frequency, *center), [0.0; 4], [0.0; 4], *push),
                 };
                 infos.extend(kind.to_le_bytes());
                 infos.extend(noise.to_le_bytes());
                 infos.extend(density.to_le_bytes());
-                infos.extend((clipped as u32).to_le_bytes());
+                infos.extend(clipped.to_le_bytes());
                 for v in to_effect.into_iter().chain(frequency).chain(center) {
                     infos.extend(v.to_le_bytes());
                 }
