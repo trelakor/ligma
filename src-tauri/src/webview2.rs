@@ -211,10 +211,11 @@ pub fn allow_downloads(webview: &Webview) {
     });
 }
 
-/// Asks a hidden tab to give back memory: WebView2 drops caches and trims
-/// what it can without stopping the page. Runtimes older than 1.0.1774
-/// don't have the API and are left alone
-pub fn on_hidden(webview: &Webview) {
+/// Has hidden tab `webview` moved out of RAM, without stopping the page. It
+/// keeps nearly all its memory, and reads it back in when it's shown, which
+/// takes some 0.1 s, so only for when the system is short of RAM. Runtimes
+/// older than 1.0.1774 don't have the API and are left alone
+pub fn trim(webview: &Webview) {
     set_memory_target(webview, true);
 }
 
@@ -279,7 +280,7 @@ pub fn left_button_down() -> bool {
     unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 }
 }
 
-/// Undoes `on_hidden` and `try_suspend` for a tab that's shown again
+/// Undoes `trim` and `try_suspend` for a tab that's shown again
 pub fn on_shown(webview: &Webview) {
     set_memory_target(webview, false);
     let _ = webview.with_webview(|platform| unsafe {

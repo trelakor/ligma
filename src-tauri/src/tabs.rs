@@ -3,14 +3,14 @@
 //! active one is visible
 //!
 //! Hidden tabs are wound down to save memory, since every loaded Figma file
-//! keeps its whole editor in RAM. On hide (Windows) WebView2 is asked to trim
-//! memory. After `SUSPEND_AFTER` the page is frozen (on macOS that saves
-//! CPU, not memory). After the
-//! user's `sleepTabsAfterMinutes` the webview is closed ("asleep") and
-//! reloads from its last URL when selected. Only the user's
-//! `maxHiddenTabsLoaded` most recently hidden tabs stay loaded, Home counting
-//! as the oldest; the rest go to sleep right away. On macOS and Linux, which have no trimming, tabs go to
-//! sleep sooner while the system is short of memory.
+//! keeps its whole editor in RAM. While Windows is short of RAM they're moved
+//! out of it (`trim_hidden`). After `SUSPEND_AFTER` the page is frozen (on
+//! macOS that saves CPU, not memory). After the user's
+//! `sleepTabsAfterMinutes` the webview is closed ("asleep") and reloads from
+//! its last URL when selected. Only the user's `maxHiddenTabsLoaded` most
+//! recently hidden tabs stay loaded, Home counting as the oldest; the rest go
+//! to sleep right away. On macOS and Linux, which have no trimming, tabs go
+//! to sleep sooner while the system is short of memory.
 //! Freezing and closing only happen when `CAN_REST_JS` says no work would be
 //! lost. With `reloadSnapshots` on macOS, a tab's last image is kept when
 //! it's hidden and shown in its place while it reloads after sleep, until
@@ -362,6 +362,10 @@ struct Tab {
     /// in the page meanwhile: on macOS WebKit would throw and abort Ligma
     #[serde(skip)]
     suspended: bool,
+    /// Moved out of RAM since it was hidden (see `trim_hidden`)
+    #[cfg(windows)]
+    #[serde(skip)]
+    trimmed: bool,
     /// Label of the window it's in
     #[serde(skip)]
     window: String,
@@ -605,6 +609,8 @@ pub fn restore(app: &AppHandle, settings: &crate::settings::Settings) -> tauri::
                 url,
                 hidden_since: None,
                 suspended: false,
+                #[cfg(windows)]
+                trimmed: false,
                 snapshot: None,
                 crop: None,
                 revealing: false,
@@ -820,6 +826,8 @@ pub fn open(app: &AppHandle, url: Url) -> tauri::Result<()> {
             url: url.clone(),
             hidden_since: None,
             suspended: false,
+            #[cfg(windows)]
+            trimmed: false,
             snapshot: None,
             crop: None,
             revealing: false,
@@ -1286,6 +1294,10 @@ pub fn select(app: &AppHandle, id: u32) -> tauri::Result<()> {
             return Ok(());
         };
         tab.hidden_since = None;
+        #[cfg(windows)]
+        {
+            tab.trimmed = false;
+        }
         // On macOS resuming takes a round trip; `suspended` stays set until
         // the page runs again
         let resume = if cfg!(target_os = "macos") {
@@ -1403,8 +1415,6 @@ pub fn select(app: &AppHandle, id: u32) -> tauri::Result<()> {
             #[cfg(target_os = "macos")]
             capture(app, previous, &webview);
             webview.hide()?;
-            #[cfg(windows)]
-            crate::webview2::on_hidden(&webview);
         }
     }
     crate::native_renderer::tab_shown();
@@ -1460,8 +1470,6 @@ fn end_split(app: &AppHandle, window: &str) {
             crate::split::unclip(tab, &webview);
             if Some(tab) == other {
                 let _ = webview.hide();
-                #[cfg(windows)]
-                crate::webview2::on_hidden(&webview);
             }
         }
     }
@@ -2772,6 +2780,8 @@ fn sleep_after(setting: Option<Duration>) -> Option<Duration> {
 /// Freezes or closes tabs that have been hidden long enough. Call
 /// periodically, and more often while `under_pressure`
 pub fn rest_idle(app: &AppHandle) {
+    #[cfg(windows)]
+    trim_hidden(app);
     let now = Instant::now();
     let due: Vec<(u32, Instant, Rest, bool)> = {
         let state = app.state::<Tabs>().inner().0.lock().unwrap();
@@ -2828,13 +2838,39 @@ pub fn rest_idle(app: &AppHandle) {
     }
 }
 
-/// True while macOS reports memory pressure, when `rest_idle` should run
+/// True while the system is short of memory, when `rest_idle` should run
 /// more often than usual
 pub fn under_pressure() -> bool {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    return crate::pressure::current() != crate::pressure::Pressure::Normal;
-    #[cfg(windows)]
-    false
+    crate::pressure::current() != crate::pressure::Pressure::Normal
+}
+
+/// Moves hidden tabs out of RAM while the system is short of it. Not
+/// otherwise: it frees next to nothing for good, and a tab trimmed is slower
+/// to come back
+#[cfg(windows)]
+fn trim_hidden(app: &AppHandle) {
+    if !under_pressure() {
+        return;
+    }
+    let due: Vec<(u32, Instant)> = {
+        let state = app.state::<Tabs>().inner().0.lock().unwrap();
+        let due = state.tabs.iter().filter(|tab| !tab.asleep && !tab.suspended && !tab.trimmed);
+        due.filter_map(|tab| Some((tab.id, tab.hidden_since?))).collect()
+    };
+    for (id, since) in due {
+        let handle = app.clone();
+        // Where tabs are shown too, so one just selected isn't trimmed after
+        let _ = app.run_on_main_thread(move || {
+            let hidden = with_tab(&handle, id, |tab| {
+                let hidden = tab.hidden_since == Some(since) && !tab.asleep;
+                tab.trimmed |= hidden;
+                hidden
+            });
+            if let Some(webview) = handle.get_webview(&label(id)).filter(|_| hidden == Some(true)) {
+                crate::webview2::trim(&webview);
+            }
+        });
+    }
 }
 
 /// Applies `rest` to tab `id`, unless it was shown again after `since`
