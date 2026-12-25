@@ -456,15 +456,28 @@ const CHECKS = async () => {
       put([near], box(440, 0), "SECTION");
       put([far], box(2000, 0), "SECTION");
       put([hidden], box(0, 0), "GROUP", null, false);
+      // A page of many, on a page that's never idle
+      for (let i = 0; i < 1200; i++) put([], box(5000, i), "GROUP");
       const section = put([own], box(0, 0), "SECTION", async () => [await drawnAs(own), await drawnAs(over), await drawnAs(near)]);
+      for (const layer of page.children) {
+        const { absoluteBoundingBox: at } = layer;
+        for (const bounds of ["absoluteBoundingBox", "absoluteRenderBounds"])
+          Object.defineProperty(layer, bounds, { get: () => { for (const from = performance.now(); performance.now() - from < 0.03; ); return at; } });
+      }
       window.figma.getNodeByIdAsync = async (id) => page.children.find((layer) => layer.id === id) ?? null;
+      const { requestIdleCallback } = window;
+      window.requestIdleCallback = (run) => setTimer(run, 1000, { didTimeout: true, timeRemaining: () => 0 });
+      const began = performance.now();
       try {
         const drawn = await section.loadImagesAndExport({});
+        const took = performance.now() - began;
+        ok(took < 3000, `it took ${Math.round(took)} ms`);
         for (const [i, one] of [own, over, near].entries()) await sharp(one, drawn[i]);
         await small(far);
         await small(hidden);
       } finally {
         delete window.figma.getNodeByIdAsync;
+        window.requestIdleCallback = requestIdleCallback;
       }
     }),
   );

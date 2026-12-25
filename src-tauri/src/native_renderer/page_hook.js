@@ -2777,9 +2777,15 @@ onmessage = async (event) => {
     // A section's drawn with the layers over and under it, and what's just
     // around it, whose images Figma doesn't look for, as it has them whole
     const AROUND = 128;
+    // How far a layer's shadows and blurs are taken to reach at most, as
+    // Figma's slower to say how far they do
+    const REACH = 1024;
+    // How long it goes over a page's layers at a time. It doesn't wait for
+    // the page to be idle, as whoever exports is waiting for it
+    const BESIDES_FOR = 4;
     const besides = async (roots) => {
       const found = [];
-      const slices = window.__ligmaModules?.slices?.();
+      let began = performance.now();
       for (const root of roots ?? []) {
         const section = await window.figma?.getNodeByIdAsync?.(root);
         if (section?.type !== "SECTION") continue;
@@ -2787,10 +2793,14 @@ onmessage = async (event) => {
         if (!area) continue;
         for (let inside = section; inside.parent && inside.type !== "PAGE"; inside = inside.parent)
           for (const layer of inside.parent.children) {
-            if (slices && !slices.room()) await slices.next();
+            if (performance.now() - began > BESIDES_FOR) {
+              await new Promise((resolve) => setTimeout(resolve));
+              began = performance.now();
+            }
             if (layer.id === inside.id || layer.removed || !layer.visible) continue;
-            const box = layer.absoluteRenderBounds ?? layer.absoluteBoundingBox;
-            if (box && box.x < area.x + area.width + AROUND && box.x + box.width > area.x - AROUND && box.y < area.y + area.height + AROUND && box.y + box.height > area.y - AROUND) found.push(layer.id);
+            const near = (box, by) => box && box.x < area.x + area.width + by && box.x + box.width > area.x - by && box.y < area.y + area.height + by && box.y + box.height > area.y - by;
+            const box = layer.absoluteBoundingBox;
+            if (near(box, REACH) && near(layer.absoluteRenderBounds ?? box, AROUND)) found.push(layer.id);
           }
       }
       return found;
