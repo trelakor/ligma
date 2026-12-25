@@ -605,6 +605,39 @@ fn ends_as_opened() {
     }
 }
 
+/// Nothing keeps the page's color as it was, though what blended with it, and
+/// had it drawn under all of the tiles it's in, no longer does
+#[test]
+fn page_recolored_once_nothing_blends() {
+    super::close();
+    let (fixture, scene) = small();
+    let mut blending = scene.page.clone();
+    let [multiply, normal] = ["MULTIPLY", "NORMAL"].map(|mode| blending.named("BlendMode", mode));
+    let was = blending.id(scene.frame);
+    let around = blending.add("BLEND", vec![("childIndex", Value::Uint(was)), ("opacity", Value::Float(1.0)), ("blendMode", multiply)]);
+    blending.edit(&[scene.group], |_, _, node| {
+        let children: Vec<u32> = node.children().into_iter().map(|id| if id == was { around } else { id }).collect();
+        node.set_children(&children);
+    });
+    let mut stage = Stage::open(&fixture, true, None);
+    for (view, look) in [("near", close_to(&scene.page, scene.frame, 0.35)), ("far", scene.look)] {
+        let mut page = blending.clone();
+        stage.tab(view).send(&page.whole(), |header| look.put(header));
+        stage.still();
+        let edit = page.edit(&[around], |_, _, node| node.set("blendMode", normal.clone()));
+        stage.send(&edit, |header| look.put(header));
+        stage.still();
+        let color = || serde_json::json!([0.9, 0.5, 0.1, 1.0]);
+        stage.nudge(|header| header["bg"] = color());
+        let shown = stage.still();
+        stage.tab(&format!("{view} again")).send(&page.whole(), |header| {
+            look.put(header);
+            header["bg"] = color();
+        });
+        check(&format!("editing::page_recolored_once_nothing_blends {view}"), &shown, "opened like that", &stage.still(), &Allow { most: 16, some: 1000, line: 2 });
+    }
+}
+
 /// What each change of an edit has done, past the first few, which split
 /// what's edited: units told apart, matched and looked at for changes, units
 /// encoded and tiles drawn

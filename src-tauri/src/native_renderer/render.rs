@@ -2178,6 +2178,9 @@ pub struct Painter {
     rasters_made: u32,
     /// How long the tile being drawn encodes units at most this pass
     slice: Option<Duration>,
+    /// Whether anything was drawn with the page's color under it since that
+    /// last changed
+    page_drawn: std::cell::Cell<bool>,
     /// Set while what's drawn is wanted without the page's color under it
     off_page: bool,
     /// Tiles Vello drew last, not yet checked, oldest first
@@ -2488,6 +2491,7 @@ impl Painter {
             over_at: None,
             mid_at: None,
             part: None,
+            page_drawn: Default::default(),
             part_of: (0, 0),
             coarse: Default::default(),
             blur_rows: 0,
@@ -7742,8 +7746,9 @@ impl Painter {
         if repainted {
             let blending: Vec<(usize, bool)> = self.units.iter().filter(|unit| unit.place.is_some() && (unit.blends || unit.on_page)).map(|unit| (unit.slot, unit.section)).collect();
             // What's drawn with something that blends has the color under
-            // all of it, not only where that is
-            if !blending.is_empty() {
+            // all of it, not only where that is, and keeps it around what's
+            // drawn again once that blends no more
+            if self.page_drawn.take() || !blending.is_empty() {
                 let layers = self.whole.iter().map(|whole| &whole.layer).chain(self.unchecked.iter().map(|unchecked| &unchecked.layer));
                 let drawn = layers
                     .map(|layer| Rect::from_xywh(layer.x as f32 / layer.px, layer.y as f32 / layer.px, layer.tex.width as f32 / layer.px, layer.tex.height as f32 / layer.px))
@@ -10511,7 +10516,9 @@ impl Painter {
     /// what's drawn as it's shown
     fn page_under<'a>(&self, shown: impl IntoIterator<Item = &'a Unit>) -> Option<Color4f> {
         let page = self.page_color().filter(|_| !self.off_page)?;
-        shown.into_iter().any(|unit| unit.place.is_some() && unit.blends).then_some(page)
+        let blends = shown.into_iter().any(|unit| unit.place.is_some() && unit.blends);
+        self.page_drawn.set(self.page_drawn.get() || blends);
+        blends.then_some(page)
     }
 
     fn background(&self) -> Color4f {

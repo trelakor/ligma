@@ -252,6 +252,11 @@ impl Page {
     }
 
     /// The id now of what had `id` once
+    /// Enum `what`'s value `name`
+    pub fn named(&self, what: &str, name: &str) -> Value {
+        Value::Enum { value: self.def(what).field_named(name).unwrap().value, name: None }
+    }
+
     pub fn id(&self, id: u32) -> u32 {
         self.now.get(&id).copied().unwrap_or(id)
     }
