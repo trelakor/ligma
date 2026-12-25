@@ -864,13 +864,16 @@ fn what_copies_images() {
         let look = Look::new(0.0, 0.0, 0.5, (1100, 900));
         open.start(look).still();
         let uploads = open.stage.images.requests.uploads.clone();
-        // Past `NEEDED_FOR`
-        std::thread::sleep(Duration::from_millis(10500));
+        // With the view still on the move
+        for step in 0..300 {
+            open.stage.look(look.moved((step % 20) as f64, 0.0));
+            std::thread::sleep(Duration::from_millis(5));
+        }
         assert!(uploads.at_rest(), "what copied images is still held with none to copy");
-        let before = UPLOADED_HERE.load(Ordering::Relaxed);
+        let (before, made) = (UPLOADED_HERE.load(Ordering::Relaxed), uploads.buffers_made());
         open.stage.forget();
         open.start(look).still();
-        assert!(!uploads.at_rest(), "no image was copied");
+        assert!(uploads.buffers_made() > made, "no image was copied");
         assert_eq!(UPLOADED_HERE.load(Ordering::Relaxed), before, "images the render thread copied to the GPU itself");
     });
 }

@@ -4,6 +4,7 @@
 //! on the queue it draws with, which frames wait on
 
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use skia_safe::gpu::d3d::TextureResourceInfo;
 use skia_safe::gpu::{self, Protected, SurfaceOrigin};
@@ -90,6 +91,8 @@ struct Copier {
     through: [Option<Through>; 2],
     fence: ID3D12Fence,
     sent: u64,
+    /// When the last was sent
+    sent_at: Instant,
     done: HANDLE,
     /// Buffers made to copy through
     #[cfg(test)]
@@ -109,6 +112,9 @@ struct Engine {
 /// as big as it is, took as long to make and let go of as to copy through,
 /// and hundreds come as a file opens
 const THROUGH: usize = 4 << 20;
+
+/// How long what copies images is kept after the last
+const KEPT_IDLE: Duration = Duration::from_secs(1);
 
 /// A buffer of `THROUGH` bytes, `at` being where it's mapped
 #[derive(Clone)]
@@ -166,6 +172,21 @@ impl Uploads {
         if let Some(copier) = self.0.get() {
             *copier.lock().unwrap() = None;
         }
+    }
+
+    /// As `rest`, once nothing's been copied for a while, for the threads
+    /// that copy to call before they wait for more, as the view can go on
+    /// moving for minutes after the last image came. How long till it's to
+    /// be called again, if at all
+    pub fn idle(&self) -> Option<Duration> {
+        let Ok(mut copier) = self.0.get()?.try_lock() else { return Some(KEPT_IDLE) };
+        let copier = copier.as_mut().filter(|copier| copier.engine.is_some())?;
+        let left = KEPT_IDLE.checked_sub(copier.sent_at.elapsed()).filter(|left| !left.is_zero());
+        if left.is_none() {
+            copier.engine = None;
+            copier.through = Default::default();
+        }
+        left
     }
 
     #[cfg(test)]
@@ -256,7 +277,7 @@ impl Engine {
 impl Copier {
     fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
         let fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }?;
-        Ok(Self { device: device.clone(), small: SmallImages::new(device), engine: None, through: Default::default(), fence, sent: 0, done: unsafe { CreateEventW(None, false, false, None) }?, #[cfg(test)] made: 0 })
+        Ok(Self { device: device.clone(), small: SmallImages::new(device), engine: None, through: Default::default(), fence, sent: 0, sent_at: Instant::now(), done: unsafe { CreateEventW(None, false, false, None) }?, #[cfg(test)] made: 0 })
     }
 
     /// What the next copy's recorded and sent with, ready to record it
@@ -385,6 +406,7 @@ impl Copier {
         engine.list.Close()?;
         engine.queue.ExecuteCommandLists(&[Some(engine.list.cast::<ID3D12CommandList>()?)]);
         self.sent += 1;
+        self.sent_at = Instant::now();
         engine.queue.Signal(&self.fence, self.sent)?;
         if self.fence.GetCompletedValue() < self.sent {
             self.fence.SetEventOnCompletion(self.sent, self.done)?;

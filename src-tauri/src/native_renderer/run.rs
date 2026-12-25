@@ -2017,7 +2017,8 @@ fn sample_memory(ctx: Arc<Ctx>) {
 /// Fetches the images the render thread asks for
 fn fetch(ctx: Arc<Ctx>, requests: Arc<super::render::Requests>) {
     while !ctx.stop.load(Ordering::Relaxed) {
-        let Some(Request { key, width, .. }) = requests.take(NEVER) else {
+        // For good once what copies them has been let go of
+        let Some(Request { key, width, .. }) = requests.take(requests.uploads.idle().unwrap_or(NEVER)) else {
             continue;
         };
         let Some(webview) = current(&ctx) else {

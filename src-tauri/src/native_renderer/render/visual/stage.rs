@@ -194,6 +194,7 @@ impl Images {
                 }
             }
             if self.requests.queue.lock().unwrap().is_empty() {
+                self.requests.uploads.idle();
                 // Woken as seldom as the app's while what that takes is
                 // measured
                 std::thread::sleep(Duration::from_millis(if super::bare() { 15 } else { 1 }));
