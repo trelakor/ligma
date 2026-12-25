@@ -127,6 +127,36 @@ impl Drop for Alone {
     }
 }
 
+/// Times work just handed to the GPU, till `value` on `fence`, as a pass of
+/// a thread called `name`, while a bench watches
+#[cfg(test)]
+pub fn on_gpu(name: &'static str, fence: &windows::Win32::Graphics::Direct3D12::ID3D12Fence, value: u64) {
+    use std::sync::mpsc::{channel, Sender};
+    struct Waited(windows::Win32::Graphics::Direct3D12::ID3D12Fence, u64, Instant);
+    // Fences are free-threaded
+    unsafe impl Send for Waited {}
+    static WAITERS: std::sync::Mutex<Vec<(&'static str, Sender<Waited>)>> = std::sync::Mutex::new(Vec::new());
+    if !watched() {
+        return;
+    }
+    let mut waiters = WAITERS.lock().unwrap();
+    if !waiters.iter().any(|(waiter, _)| *waiter == name) {
+        let (send, works) = channel::<Waited>();
+        std::thread::spawn(move || {
+            while let Ok(work) = works.recv() {
+                let Waited(fence, value, began) = work;
+                let _ = unsafe { fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default()) };
+                let took = began.elapsed();
+                if let Some(passes) = PASSES.lock().unwrap().as_mut() {
+                    passes.push(Timed { thread: name.into(), began, took, steps: vec![(name, took)], tree: format!("{:.1}", took.as_secs_f64() * 1000.0) });
+                }
+            }
+        });
+        waiters.push((name, send));
+    }
+    let _ = waiters.iter().find(|(waiter, _)| *waiter == name).unwrap().1.send(Waited(fence.clone(), value, Instant::now()));
+}
+
 /// Ends the pass, and how long it was busy, all but `idle`, with where
 /// that went: steps of at least `least` and what their children don't
 /// account for

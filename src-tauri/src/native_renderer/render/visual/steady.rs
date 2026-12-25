@@ -376,7 +376,8 @@ fn steady() {
 }
 
 /// What `cold` and `sharp` open and from where, `LIGMA_VISUAL_OWN` as in
-/// `speed::waits`, the renderer started already with `LIGMA_VISUAL_WARM`
+/// `speed::waits`, the renderer started already with `LIGMA_VISUAL_WARM`,
+/// and beside something else that keeps the GPU busy with `LIGMA_VISUAL_LOADED`
 fn opened_cold(test: impl FnOnce(&mut super::Open, Look)) {
     let own = std::env::var("LIGMA_VISUAL_OWN").unwrap_or("scenes/photos|0|0|0.1".into());
     let parts: Vec<&str> = own.split('|').collect();
@@ -388,7 +389,17 @@ fn opened_cold(test: impl FnOnce(&mut super::Open, Look)) {
         if std::env::var_os("LIGMA_VISUAL_WARM").is_some() {
             std::thread::sleep(Duration::from_secs(4));
         }
-        test(open, look);
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            if std::env::var_os("LIGMA_VISUAL_LOADED").is_some() {
+                scope.spawn(|| keep_gpu_busy(&stop, 2048, 0));
+            }
+            if let Some(every) = std::env::var("LIGMA_VISUAL_AWAKE").ok().and_then(|ms| ms.parse().ok()) {
+                scope.spawn({ let stop = &stop; move || keep_gpu_busy(stop, 256, every) });
+            }
+            test(open, look);
+            stop.store(true, Ordering::Relaxed);
+        });
     });
 }
 
@@ -418,6 +429,127 @@ fn cold() {
             println!("{what}: all drawn {:.0} ms after it stopped, and shown {:.0}", drawn.as_secs_f64() * 1000.0, stopped.elapsed().as_secs_f64() * 1000.0);
         }
     });
+}
+
+/// Stretches of `moved` as a hand makes them, from rest to rest: a pan, a
+/// zoom in, a pan up close and a zoom out
+const STRETCHES: [(&str, f64, f64); 4] = [("pan", 0.0, 1.0), ("zoom in", 1.0, 2.0), ("pan close", 2.0, 3.0), ("zoom out", 3.0, 3.499)];
+
+/// The first second of each of `STRETCHES` begun after rests as long as
+/// `LIGMA_VISUAL_RESTS` says, one after another, those of 0 without any, all
+/// over the same places: what's let go of at rest is made again then
+#[test]
+#[ignore = "only says how long things take"]
+fn setting_off() {
+    let rests = std::env::var("LIGMA_VISUAL_RESTS").unwrap_or("0 1 5".into());
+    let ms = |took: Duration| took.as_secs_f64() * 1000.0;
+    opened_cold(|open, look| {
+        let start = toured(look, 0.65).unwrap().zoomed(0.25);
+        open.start(start);
+        let stage = &mut open.stage;
+        // Once about it first, for its images
+        for (count, rest) in std::iter::once("0").chain(rests.split_whitespace()).enumerate() {
+            let rest: f64 = rest.parse().unwrap();
+            stage.rest(Till::Shown);
+            if count == 0 {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            PASSES.lock().unwrap().replace(Vec::new());
+            SHOWN.lock().unwrap().replace(Vec::new());
+            // On the way there already, where it never rests
+            for step in (1..80).rev().filter(|_| rest == 0.0) {
+                let far = -1500.0 * STEP.as_secs_f64() * step as f64;
+                stage.look(start.moved(0.4f64.cos() * far, 0.4f64.sin() * far));
+                std::thread::sleep(STEP);
+            }
+            let mut stretches = Vec::new();
+            for (kind, from, to) in STRETCHES {
+                let stopped = Instant::now();
+                // How long it takes till sharp, where it's not to set
+                // off before
+                let mut sharp = None;
+                if rest >= 3.0 {
+                    stage.rest(Till::Drawn);
+                    sharp = Some(ms(stopped.elapsed()));
+                }
+                std::thread::sleep(Duration::from_secs_f64(rest).saturating_sub(stopped.elapsed()));
+                let (gpu, asked) = (if rest > 0.0 { gpu_used() } else { 0 }, ASKED.load(Ordering::Relaxed));
+                let began = Instant::now();
+                println!("at|{rest}|{kind}|{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis());
+                let (mut sent, mut next) = (Vec::new(), began);
+                while (next - began).as_secs_f64() < to - from {
+                    stage.look(moved(start, from + (next - began).as_secs_f64()).unwrap());
+                    sent.push((stage.sent(), Instant::now()));
+                    next += STEP;
+                    std::thread::sleep(next.saturating_duration_since(Instant::now()));
+                }
+                stretches.push((kind, sent, sharp, gpu, gpu_used(), ASKED.load(Ordering::Relaxed) - asked));
+            }
+            stage.rest(Till::Shown);
+            let passes = PASSES.lock().unwrap().take().unwrap_or_default();
+            let shown = SHOWN.lock().unwrap().take().unwrap_or_default();
+            if count == 0 {
+                continue;
+            }
+            println!("\nafter rests of {rest} s");
+            for (kind, sent, sharp, before, after, asked) in stretches {
+                let (began, ended) = (sent[0].1, sent[sent.len() - 1].1);
+                let mut frames = shown.iter().peekable();
+                let late: Vec<f64> = sent.iter().filter_map(|(seq, at)| {
+                    while frames.next_if(|(_, shown, _)| shown < seq).is_some() {}
+                    frames.peek().map(|(on, ..)| ms(on.saturating_duration_since(*at)))
+                }).collect();
+                // From one frame on screen to the next, the first from
+                // when it set off
+                let on: Vec<Instant> = std::iter::once(began).chain(shown.iter().map(|(on, ..)| *on).filter(|on| *on > began && *on <= ended)).collect();
+                let gaps: Vec<f64> = on.windows(2).map(|two| ms(two[1] - two[0])).collect();
+                let within: Vec<&Timed> = passes.iter().filter(|pass| pass.began < ended && pass.began + pass.took > began).collect();
+                let held = within.iter().find(|pass| pass.thread == "native-render" && pass.began <= began).map_or(0.0, |pass| ms(pass.began + pass.took - began));
+                println!("off|{rest}|{kind}|first {:.1}|held {held:.1}|sharp {:.0}|gpu {} to {} MB|programs {asked}|over 7.5 ms {}", late[0], sharp.unwrap_or(f64::NAN), before >> 20, after >> 20, gaps.iter().filter(|gap| **gap > 7.5).count());
+                println!("  frames {}", spread(gaps.clone()));
+                println!("  late   {}", spread(late));
+                for on in ["GPU, frames", "GPU, tiles"] {
+                    println!("gpu|{rest}|{kind}|{on}|{}", within.iter().filter(|pass| pass.thread == on).map(|pass| format!("{:.1}:{:.1}", ms(pass.began.saturating_duration_since(began)), ms(pass.took))).collect::<Vec<_>>().join(" "));
+                }
+                println!("raw|{rest}|{kind}|{}", gaps.iter().map(|gap| format!("{gap:.1}")).collect::<Vec<_>>().join(" "));
+                let mut steps: BTreeMap<(&str, &str), (Duration, usize, Duration)> = BTreeMap::new();
+                for pass in &within {
+                    for (name, took) in &pass.steps {
+                        let step = steps.entry((&pass.thread, name)).or_default();
+                        *step = (step.0 + *took, step.1 + 1, step.2.max(*took));
+                    }
+                }
+                for ((thread, name), (all, count, longest)) in steps.into_iter().filter(|(_, (all, ..))| all.as_micros() > 200) {
+                    println!("step|{rest}|{kind}|{thread}|{name}|{:.2}|{count}|{:.2}", ms(all), ms(longest));
+                }
+                // What was at it as the longest frames took to come
+                let mut longest: Vec<usize> = (0..gaps.len()).filter(|at| gaps[*at] > 7.5).collect();
+                longest.sort_by(|one, other| gaps[*other].total_cmp(&gaps[*one]));
+                for at in longest.into_iter().take(4) {
+                    println!("  long frame at {:.0} ms of {:.1}", ms(on[at] - began), gaps[at]);
+                    for pass in within.iter().filter(|pass| pass.began < on[at + 1] && pass.began + pass.took > on[at] && pass.took.as_micros() >= 1500) {
+                        println!("      {:6.1} to {:6.1} {}: {}", ms(pass.began.saturating_duration_since(began)), ms((pass.began + pass.took).saturating_duration_since(began)), pass.thread, pass.tree.chars().take(300).collect::<String>());
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Draws on a device of its own, `size` pixels wide with `every` milliseconds
+/// between, as another app does
+fn keep_gpu_busy(stop: &AtomicBool, size: i32, every: u64) {
+    let mut gpu = Gpu::new(&Device::open().unwrap(), 64, 64).unwrap();
+    let mut surface = gpu.own_surface(size, size, 1).unwrap();
+    let mut paint = skia_safe::Paint::new(skia_safe::Color4f::new(1.0, 0.5, 0.0, 0.5), None);
+    paint.set_image_filter(skia_safe::image_filters::blur((40.0, 40.0), None, None, None));
+    while !stop.load(Ordering::Relaxed) {
+        for _ in 0..4 {
+            surface.canvas().draw_circle((size as f32 / 2.0, size as f32 / 2.0), size as f32 * 0.44, &paint);
+        }
+        let _ = gpu.context.flush_submit_and_sync_cpu();
+        std::thread::sleep(Duration::from_millis(every));
+    }
 }
 
 /// How long all in view takes to be sharp in a page just opened, the view

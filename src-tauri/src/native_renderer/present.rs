@@ -2634,6 +2634,8 @@ impl Screen {
             // Without the fence, waited for instead
             self.context.submit(SyncCpu::Yes);
         } else {
+            #[cfg(test)]
+            super::span::on_gpu("GPU, frames", &self.fence, self.frames);
             self.reading.push_back((self.frames, read));
         }
         self.let_go_of_read();

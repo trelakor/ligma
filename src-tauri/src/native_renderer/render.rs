@@ -1825,6 +1825,8 @@ impl Gpu {
             let _ = self.context.flush_submit_and_sync_cpu();
             return 0;
         }
+        #[cfg(test)]
+        super::span::on_gpu("GPU, tiles", &self.fence, self.signalled);
         if let Some((event, _)) = &self.done {
             let _ = unsafe { self.fence.SetEventOnCompletion(self.signalled, *event) };
         }
