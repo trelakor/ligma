@@ -1533,6 +1533,28 @@ fn figma_sample(image: CmdImage, at: vec2<f32>) -> vec4<f32> {
     return sum / f32(n.x * n.y);
 }
 
+#ifdef apart
+// Ligma: which of a pixel's samples, laid out as `ms_mask` is, have some of
+// the image, with the pixel's middle at `at` on it. The places
+// `figma_sample` takes texels at are those shapes' edges are cut at
+fn figma_shown(image: CmdImage, at: vec2<f32>) -> u32 {
+    let places = figma_places(image.matrx.xy, image.matrx.zw, at - 1.0 / 256.0);
+    var ordered = 0u;
+    for (var i = 0u; i < 4u; i += 1u) {
+        let x = places.x[i];
+        let y = places.y[i];
+        let shown = vec4<u32>(vec4(
+            figma_texel(image, vec2(x.x, y.x)).a,
+            figma_texel(image, vec2(x.y, y.y)).a,
+            figma_texel(image, vec2(x.z, y.z)).a,
+            figma_texel(image, vec2(x.w, y.w)).a,
+        ) > vec4(0.0));
+        ordered |= (shown.x | (shown.y << 1u) | (shown.z << 8u) | (shown.w << 9u)) << (2u * i);
+    }
+    return ms_from_ordered(ordered);
+}
+#endif
+
 const PIXELS_PER_THREAD = 4u;
 
 #ifndef msaa
@@ -2404,6 +2426,27 @@ fn main(
                             sampled[i] = figma_sample(image, image.matrx.xy * my_xy.x + image.matrx.zw * my_xy.y + image.xlat);
                         }
                         let alpha = select(image.alpha, 1.0, image.quality == IMAGE_QUALITY_SILHOUETTE);
+#ifdef apart
+                        // Ligma: along its own edge it's only in some of a
+                        // pixel's samples, as shapes are along theirs, so
+                        // what's drawn over it along the same edge, as its
+                        // inner shadow is, shows none of it
+                        let texels = max(length(vec2(image.matrx.x, image.matrx.z)), length(vec2(image.matrx.y, image.matrx.w)));
+                        if clip_depth == track_depth && texels <= 4.0 && image.quality <= IMAGE_QUALITY_SILHOUETTE {
+                            for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
+                                if sampled[i].a <= 0.0 || sampled[i].a >= OPAQUE {
+                                    continue;
+                                }
+                                let my_xy = vec2(xy.x + f32(i) + 0.5, xy.y + 0.5);
+                                let shown = figma_shown(image, image.matrx.xy * my_xy.x + image.matrx.zw * my_xy.y + image.xlat);
+                                if shown != MS_ALL && shown != 0u {
+                                    sampled[i] *= 16.0 / f32(countOneBits(shown));
+                                    ms_mask[i] &= shown;
+                                    partly = true;
+                                }
+                            }
+                        }
+#endif
                         for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
                             fg[i] = pixel_format(sampled[i] * alpha, image.format);
                         }
