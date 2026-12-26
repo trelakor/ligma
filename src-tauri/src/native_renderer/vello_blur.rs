@@ -551,12 +551,15 @@ fn beneath(b: Blur, p: vec2<f32>) -> vec4<f32> {
     }
     let u = p - 0.5;
     let i = vec2<i32>(floor(u));
+    // Returned from in here rather than after it, it crashes Windows' software
+    // renderer too
+    var c = vec4(0.0, 0.0, 0.0, 0.5);
     if all(i >= vec2(0)) && all(i + 1 < b.slot.zw) {
-        let c = textureSampleLevel(drawn_in, between, (vec2<f32>(b.slot.xy) + p) / vec2<f32>(textureDimensions(drawn_in)), 0.0);
-        // All there, it's the same premultiplied
-        if c.a >= 1.0 || c.a <= 0.0 {
-            return c * c.a;
-        }
+        c = textureSampleLevel(drawn_in, between, (vec2<f32>(b.slot.xy) + p) / vec2<f32>(textureDimensions(drawn_in)), 0.0);
+    }
+    // All there, it's the same premultiplied
+    if c.a >= 1.0 || c.a <= 0.0 {
+        return c * c.a;
     }
     let f = u - floor(u);
     let top = mix(solid(b, i), solid(b, i + vec2(1, 0)), f.x);
