@@ -2270,7 +2270,7 @@ impl Screen {
             // Asked each time, as with nothing new to show no frame would fail,
             // and what's shown may be gone from the screen
             if self.lost || removed(&self.queue) {
-                log::warn!("native renderer: the GPU was removed or reset");
+                log::warn!("native renderer: the GPU was removed or reset: {}", why(&self.queue));
                 hub.lost.store(true, Ordering::Relaxed);
                 super::run::gpu_lost();
                 break;
@@ -2905,6 +2905,13 @@ fn removed(queue: &ID3D12CommandQueue) -> bool {
     let mut device: Option<ID3D12Device> = None;
     let _ = unsafe { queue.GetDevice(&mut device) };
     device.is_some_and(|device| unsafe { device.GetDeviceRemovedReason() }.is_err())
+}
+
+/// Why it was
+fn why(queue: &ID3D12CommandQueue) -> String {
+    let mut device: Option<ID3D12Device> = None;
+    let _ = unsafe { queue.GetDevice(&mut device) };
+    device.map(|device| super::hung::why(&device)).unwrap_or_default()
 }
 
 /// Dev tools: with LIGMA_NATIVE_RECORD set to a folder, each frame shown is

@@ -88,7 +88,8 @@ fn removed() {
             }
             *EXPECTED.lock().unwrap() = Some(Vec::new());
             let at = Instant::now();
-            unsafe { gpu().unwrap().cast::<ID3D12Device5>().unwrap().RemoveDevice() }
+            let gone = gpu().unwrap();
+            unsafe { gone.cast::<ID3D12Device5>().unwrap().RemoveDevice() }
             if software {
                 stage.look(look.moved(300.0, 0.0));
             }
@@ -97,6 +98,11 @@ fn removed() {
                 std::thread::sleep(Duration::from_millis(1));
             }
             let noticed = at.elapsed();
+            let why = super::super::super::hung::why(&gone);
+            drop(gone);
+            // Empty, as D3D12 only fills it in where the GPU got stuck, but
+            // there
+            assert!(why.contains("lists recorded"), "{test}: {why}");
             // Another's opened while the last still has it, as in the app
             let ending = std::thread::spawn(move || drop(stage));
             Device::open().unwrap_or_else(|error| panic!("{test}: not opened again: {error}"));

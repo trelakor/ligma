@@ -140,7 +140,7 @@ pub static EXPECTED: Mutex<Option<Vec<String>>> = Mutex::new(None);
 /// To test-renderer.mjs, past what the test harness keeps to itself, on a
 /// line of its own
 #[cfg(test)]
-fn tell(severity: &str, id: i32, text: &str, from: &str) {
+pub fn tell(severity: &str, id: i32, text: &str, from: &str) {
     use std::io::Write;
     if let Some(expected) = EXPECTED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).as_mut() {
         return expected.push(format!("{severity} #{id}: {text}"));

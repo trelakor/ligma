@@ -1882,6 +1882,7 @@ impl Device {
     pub fn open() -> Result<Self, String> {
         super::shader_cache::install();
         let validate = super::validation::enable();
+        super::hung::record();
         let started = Instant::now();
         let (factory, (adapter, device)) = loop {
             let factory: IDXGIFactory4 = unsafe { CreateDXGIFactory1() }.map_err(|error| format!("DXGI: {error}"))?;

@@ -390,4 +390,5 @@ fn gpu_times() {
         // They keep the closed renderer's device, and all its memory with it
         *STAMPS.lock().unwrap() = None;
     }
+    assert!(!super::super::super::hung::HUNG.load(Ordering::SeqCst), "Windows stopped the GPU meanwhile, see D3D12 above");
 }

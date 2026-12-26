@@ -61,6 +61,8 @@ mod hud;
 #[cfg(windows)]
 mod gpu_census;
 #[cfg(windows)]
+mod hung;
+#[cfg(windows)]
 mod images;
 #[cfg(windows)]
 mod monitor;
