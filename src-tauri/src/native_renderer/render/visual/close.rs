@@ -99,14 +99,14 @@ const MOST_AT_ONCE: f64 = 20.0;
 
 /// All over the scenes with glass at any zoom, it's drawn the same whether
 /// all that it could be bent from is drawn under it or only what it is, and
-/// what it is is few times the view's pixels
-fn seen_through(scene: &str) {
+/// what it is is few times the view's pixels. A `quarter` of the places
+fn seen_through(scene: &str, quarter: usize) {
     let size = (640, 480);
     let mut most = (0.0, String::new());
     let mut all = [0.0; 2];
     open(&format!("scenes/{scene}"), true, |open| {
         let whole = view(scene, "x1");
-        for i in 0..36 {
+        for i in (quarter..36).step_by(4) {
             // Spread evenly however many there are
             let at = |step: f64| (i as f64 * step + 0.5).fract();
             let scale = [6.0, 17.3, 40.0, 97.0, 256.0][i % 5];
@@ -146,13 +146,28 @@ fn seen_through(scene: &str) {
     println!("at most {:.1} times the view's pixels, {}. {:.0} in all rather than {:.0}", most.0, most.1, all[0], all[1]);
 }
 
-/// Each scene in a test of its own, as without a GPU they take many minutes
+/// Each scene in four tests of its own, as without a GPU they take many
+/// minutes, for more than one computer to share
 macro_rules! seen_through {
     ($($scene:ident)*) => {
         mod seen_through_glass {
-            $(#[test]
-            fn $scene() {
-                super::seen_through(stringify!($scene));
+            $(mod $scene {
+                #[test]
+                fn first() {
+                    super::super::seen_through(stringify!($scene), 0);
+                }
+                #[test]
+                fn second() {
+                    super::super::seen_through(stringify!($scene), 1);
+                }
+                #[test]
+                fn third() {
+                    super::super::seen_through(stringify!($scene), 2);
+                }
+                #[test]
+                fn fourth() {
+                    super::super::seen_through(stringify!($scene), 3);
+                }
             })*
         }
     };

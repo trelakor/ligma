@@ -201,8 +201,8 @@ const shares = Array.from({ length: parts }, () => []);
 // How long each takes next to one of Figma's pictures, 1.5 s with a GPU and 4 s
 // without, from what "Longest" said
 const WEIGHTS = software
-  ? [[/^close::seen/, 300], [/^close::/, 25], [/^editing::/, 30], [/^rounds::/, 8], [/^lost::/, 5], [/^pieces::.*glass/, 5], [/^figma::glass/, 4], [/^settings::/, 3], [/^memory::/, 2.5]]
-  : [[/^close::deep/, 45], [/^close::/, 25], [/^editing::/, 6], [/^rounds::/, 5], [/^memory::/, 5]];
+  ? [[/^close::seen.*layers/, 120], [/^close::seen.*glass::(glass|glass_settings)::/, 60], [/^close::seen/, 25], [/^shuffled::/, 100], [/^close::/, 25], [/^editing::/, 30], [/^rounds::/, 8], [/^lost::/, 5], [/^pieces::.*glass/, 5], [/^figma::glass/, 4], [/^settings::/, 3], [/^memory::/, 2.5]]
+  : [[/^close::deep/, 45], [/^close::seen/, 7], [/^close::/, 25], [/^editing::/, 6], [/^rounds::/, 5], [/^memory::/, 5]];
 const weight = (group) => group.length * (WEIGHTS.find(([which]) => which.test(group[0].slice(PREFIX.length)))?.[1] ?? 1);
 const size = (share) => share.reduce((sum, group) => sum + weight(group), 0);
 // While accepting, Skia's in the part that accepts what they're compared with

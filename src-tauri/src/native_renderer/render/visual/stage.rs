@@ -389,7 +389,8 @@ pub struct Stage {
     pub over: Overlay,
 }
 
-/// With no answer from the renderer for this long it's stopped
+/// With no answer from the renderer for this long it's stopped, or for five
+/// times that where the processor draws, which others may be busy with too
 const LONGEST: Duration = Duration::from_secs(60);
 
 /// How many times as long to wait: with D3D12 checking what the GPU does too,
@@ -824,7 +825,7 @@ fn window() -> isize {
 }
 
 fn take<T>(reply: &Receiver<T>) -> T {
-    reply.recv_timeout(LONGEST * slower()).expect("the renderer answers")
+    reply.recv_timeout(LONGEST * slower() * if super::software() { 5 } else { 1 }).expect("the renderer answers")
 }
 
 impl Drop for Stage {
