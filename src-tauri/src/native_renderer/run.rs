@@ -4029,6 +4029,9 @@ mod small_copies {
         requests.fetched("image", 300.0, Some((1600, 900)));
         assert_eq!(take(), None, "fetched again for the same size");
         ask(300.0);
+        assert_eq!(take(), None, "fetched again before the first was taken in");
+        requests.taken_in("image");
+        ask(300.0);
         assert_eq!(take(), Some(300.0), "asked for since");
         ask(900.0);
         requests.fetched("image", 300.0, Some((1600, 900)));

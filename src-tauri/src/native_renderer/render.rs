@@ -265,6 +265,9 @@ pub struct Requests {
     queue: std::sync::Mutex<Vec<Request>>,
     /// Image fills being fetched
     fetching: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Those fetched that the render thread's yet to take in, each one's
+    /// size, and what it's as big as
+    came: std::sync::Mutex<HashMap<String, ((u32, u32), u32)>>,
     added: std::sync::Condvar,
     /// The view, in units, as of the last frame
     view: std::sync::Mutex<Option<Rect>>,
@@ -278,6 +281,11 @@ impl Requests {
     pub fn send(&self, request: Request) {
         let view = *self.view.lock().unwrap();
         let mut queue = self.queue.lock().unwrap();
+        // One as big is only yet to be taken in, which can be some passes
+        // later while many come
+        if self.came.lock().unwrap().get(&request.key).is_some_and(|&(original, fits)| super::run::fitted(original, request.width) == fits) {
+            return;
+        }
         match queue.iter_mut().find(|queued| queued.key == request.key) {
             Some(queued) => {
                 queued.width = queued.width.max(request.width);
@@ -341,8 +349,15 @@ impl Requests {
         if let Some(original) = original {
             let fits = super::run::fitted(original, width);
             queue.retain(|queued| queued.key != key || super::run::fitted(original, queued.width) != fits);
+            self.came.lock().unwrap().insert(key.to_string(), (original, fits));
         }
         self.added.notify_all();
+    }
+
+    /// The render thread's taken image fill `key` in as it came, so asked
+    /// for again, it's needed again
+    pub fn taken_in(&self, key: &str) {
+        self.came.lock().unwrap().remove(key);
     }
 }
 
@@ -7308,6 +7323,9 @@ impl Painter {
                     self.effects_answered += key.starts_with(EFFECT) as u64;
                 }
                 self.effects_done(&key);
+                if width.is_some() {
+                    self.requests.taken_in(&key);
+                }
                 // Fetches run side by side, so one asked for before can come
                 // after: it's of a view gone by, and what's asked for since
                 // is on its way. It's still shown till then, unless what's
