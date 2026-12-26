@@ -1,12 +1,17 @@
 //! Busy tiles, which are put down partway and taken up again so frames to show
 //! needn't wait for them (see `PAUSE_NEVER` in Vello's fine.wgsl), drawn as
-//! those drawn to their end at once
+//! those drawn to their end at once, and so scenes whose shapes are dealt out
+//! to their tiles in rounds (see `Kept` in its coarse.wgsl)
 
 use std::sync::atomic::Ordering;
 
-use ::vello::{PAUSE_AFTER, PAUSE_DRAWS};
+use ::vello::{COARSE_EACH, COARSE_ROUNDS, PAUSE_AFTER, PAUSE_DRAWS};
 
-use super::{fail, open, Look};
+use ::vello::kurbo::{Affine, Circle, Rect, RoundedRect};
+use ::vello::peniko::{Color, Fill, Mix};
+
+use super::super::super::{present, vello as ours};
+use super::{fail, open, Look, Picture};
 
 /// Tiles put down in scenes of any size, `after` as much work, or never,
 /// while it's there
@@ -50,6 +55,178 @@ fn as_at_once(scene: &str) {
             }
         }
     });
+}
+
+/// Shapes dealt out to tiles so many of binning's partitions at once
+struct Each(u32);
+
+impl Each {
+    fn new(each: u32) -> Each {
+        Each(COARSE_EACH.swap(each, Ordering::Relaxed))
+    }
+}
+
+impl Drop for Each {
+    fn drop(&mut self) {
+        COARSE_EACH.store(self.0, Ordering::Relaxed);
+    }
+}
+
+/// The most shapes dealt out at once, and in how many rounds, while `draw`
+fn dealt<T>(draw: impl FnOnce() -> T) -> (T, u32, u32) {
+    COARSE_ROUNDS.iter().for_each(|count| count.store(0, Ordering::Relaxed));
+    let drawn = draw();
+    let [rounds, most] = [0, 1].map(|at| COARSE_ROUNDS[at].load(Ordering::Relaxed));
+    (drawn, most, rounds)
+}
+
+fn dealt_as_at_once(scene: &str) {
+    open(&format!("scenes/{scene}"), true, |open| {
+        for scale in [0.02, 0.13, 0.6] {
+            let look = Look { size: (900, 700), ..super::scenes::first(scene).zoomed(scale) }.on_pixels();
+            let mut drawn = |each| {
+                let _each = Each::new(each);
+                open.stage.forget();
+                dealt(|| open.start(look).still())
+            };
+            let (whole, all, _) = drawn(u32::MAX);
+            let (rounds, most, many) = drawn(1);
+            assert!(all <= 256 || most <= 256 && many > 1, "{most} of {all} dealt out at once, in {many} rounds");
+            let steps = || rounds.rgba.iter().zip(&whole.rgba).map(|(a, b)| a.abs_diff(*b));
+            if rounds.rgba.len() != whole.rgba.len() || steps().any(|step| step > 0) {
+                fail(&format!("rounds::dealt::{scene}"), &[("rounds", &rounds), ("at once", &whole)], &format!("at {scale}, dealt out in rounds, it isn't what's drawn at once"));
+            }
+        }
+    });
+}
+
+/// As a frame to show waits for all that's dealt out at once, which takes a
+/// GPU half a millisecond a thousand shapes
+#[test]
+fn deals_out_few_at_once() {
+    open("scenes/dense", true, |open| {
+        let look = Look { size: (900, 700), ..super::scenes::first("dense").zoomed(0.13) }.on_pixels();
+        let (_, most, _) = dealt(|| open.start(look).still());
+        assert!(most > 0 && most <= 2048, "{most} dealt out at once");
+    });
+}
+
+/// A page's worth of shapes with layers, blends and clips open past each 256th,
+/// and so between one round and the next, and more of them open at once than
+/// are kept in registers
+fn layers_across_rounds() -> ::vello::Scene {
+    let mut scene = ::vello::Scene::new();
+    let mut seed = 7u64;
+    let mut random = |most: f64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as f64 / (1u64 << 31) as f64 * most
+    };
+    let mut shapes = |scene: &mut ::vello::Scene, within: Rect| {
+        for _ in 0..150 {
+            let at = (within.x0 + random(within.width()), within.y0 + random(within.height()));
+            let color = Color::from_rgba8(random(255.0) as u8, random(255.0) as u8, random(255.0) as u8, 60 + random(190.0) as u8);
+            scene.fill(Fill::NonZero, Affine::IDENTITY, color, None, &Circle::new(at, 2.0 + random(9.0)));
+        }
+    };
+    let all = Rect::new(0.0, 0.0, 512.0, 320.0);
+    shapes(&mut scene, all);
+    for (mode, inset) in [(Mix::Normal, 11.0), (Mix::Multiply, 27.0), (Mix::Screen, 43.0), (Mix::Normal, 59.0), (Mix::Overlay, 75.0), (Mix::Darken, 91.0)] {
+        // Nothing's in it at most tiles, where it's left out once it ends
+        scene.push_layer(Fill::NonZero, mode, 0.8, Affine::IDENTITY, &RoundedRect::from_rect(all.inset(-inset), 20.0));
+        shapes(&mut scene, Rect::new(200.0, 100.0, 330.0, 200.0));
+        scene.push_clip_layer(Fill::EvenOdd, Affine::IDENTITY, &Circle::new((256.0, 160.0), 260.0 - inset));
+        shapes(&mut scene, all);
+    }
+    for _ in 0..6 {
+        scene.pop_layer();
+        shapes(&mut scene, all);
+        scene.pop_layer();
+        shapes(&mut scene, Rect::new(20.0, 20.0, 140.0, 300.0));
+    }
+    scene
+}
+
+fn drawn_by_vello(scene: &::vello::Scene, (width, height): (u32, u32), each: &[u32]) -> Vec<(Picture, u32)> {
+    let gpu = present::Device::open().expect("a GPU");
+    let (device, queue) = ours::open_ahead(gpu.adapters.vello.as_ref().expect("a GPU for Vello")).expect("Vello's device");
+    let antialiasing_support = ::vello::AaSupport { area: false, msaa4: false, msaa8: false, msaa16: true };
+    let mut renderer = ::vello::Renderer::new(&device, ::vello::RendererOptions { antialiasing_support, ..Default::default() }).expect("Vello");
+    let extent = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    let params = ::vello::RenderParams {
+        base_color: Color::WHITE,
+        width,
+        height,
+        antialiasing_method: ::vello::AaConfig::Msaa16,
+        view: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        retain: 0,
+        one_off: false,
+        reuse: false,
+        premultiplied: true,
+        parts: Default::default(),
+    };
+    let read = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (width * height * 4) as u64, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+    let mut draw = |each| {
+        let _each = Each::new(each);
+        let (_, _, rounds) = dealt(|| loop {
+            renderer.render_to_texture(&device, &queue, scene, &view, &params).expect("a render");
+            // Again with more room where it ran out
+            if renderer.check(&device, usize::MAX).expect("a check").is_none() {
+                break;
+            }
+            COARSE_ROUNDS[0].store(0, Ordering::Relaxed);
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: None };
+        encoder.copy_texture_to_buffer(target.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &read, layout }, extent);
+        queue.submit([encoder.finish()]);
+        read.slice(..).map_async(wgpu::MapMode::Read, |mapped| mapped.expect("mapped"));
+        device.poll(wgpu::PollType::wait_indefinitely()).expect("the GPU's done");
+        let rgba = read.slice(..).get_mapped_range().expect("mapped").to_vec();
+        read.unmap();
+        (Picture { width, height, rgba }, rounds)
+    };
+    each.iter().map(|each| draw(*each)).collect()
+}
+
+/// What's open in a tile as a round ends is there still in the next
+#[test]
+fn deals_out_layers_open_between_rounds() {
+    // Its shaders are made here, which goes deep
+    let drawing = std::thread::Builder::new().stack_size(64 << 20).spawn(|| drawn_by_vello(&layers_across_rounds(), (512, 320), &[u32::MAX, 1, 3])).unwrap();
+    let drawn = drawing.join().unwrap();
+    let (whole, once) = &drawn[0];
+    assert_eq!(*once, 1);
+    assert!(whole.rgba.chunks_exact(4).filter(|pixel| *pixel != [255; 4]).count() > 100_000, "nothing much is drawn");
+    for (rounds, many) in &drawn[1..] {
+        assert!(*many > 3, "in {many} rounds");
+        if rounds.rgba != whole.rgba {
+            fail("rounds::deals_out_layers_open_between_rounds", &[("rounds", rounds), ("at once", whole)], &format!("in {many} rounds it isn't what's drawn at once"));
+        }
+    }
+}
+
+mod dealt {
+    macro_rules! scenes {
+        ($($scene:ident)+) => {
+            $(#[test]
+            fn $scene() {
+                super::dealt_as_at_once(stringify!($scene));
+            })+
+        };
+    }
+
+    scenes! { dense faraway clips masks blends glass glass_groups shadows gradients images interface text }
 }
 
 macro_rules! scenes {

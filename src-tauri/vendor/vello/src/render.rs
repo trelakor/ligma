@@ -80,6 +80,28 @@ fn pause(config: &vello_encoding::RenderConfig) -> u32 {
     if config.gpu.layout.n_draw_objects < PAUSE_DRAWS.load(Ordering::Relaxed) { 0 } else { 1 | PAUSE_AFTER.load(Ordering::Relaxed) << 2 }
 }
 
+/// Ligma: how many of binning's partitions, of 256 draw objects each, coarse
+/// goes over at once, which takes a GPU up to a millisecond. Set by tests
+pub static COARSE_EACH: AtomicU32 = AtomicU32::new(8);
+/// The most rounds, each going over more past them
+const COARSE_MOST: u32 = 64;
+/// Counted for tests: rounds, and draw objects gone over in the biggest since
+/// it was last taken
+pub static COARSE_ROUNDS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+/// `KEPT_SIZE` in coarse.wgsl
+const COARSE_KEPT: u64 = 40 * 4;
+
+/// Ligma: `ConfigUniform::coarse` for a scene of `draws`, and how many rounds
+/// that takes
+fn coarse_rounds(draws: u32) -> (u32, u32) {
+    let partitions = draws.div_ceil(256);
+    let each = COARSE_EACH.load(Ordering::Relaxed).max(partitions.div_ceil(COARSE_MOST)).max(1);
+    let rounds = partitions.div_ceil(each).max(1);
+    COARSE_ROUNDS[0].fetch_add(rounds, Ordering::Relaxed);
+    COARSE_ROUNDS[1].fetch_max(draws.min(each.saturating_mul(256)), Ordering::Relaxed);
+    if rounds > 1 { (each, rounds) } else { (0, 1) }
+}
+
 /// Resources produced by pipeline, needed for fine rasterization.
 struct FineResources {
     aa_config: AaConfig,
@@ -310,8 +332,18 @@ impl Render {
             "vello.bump_buf",
         );
         recording.clear_all(bump_buf);
+        let (each, rounds) = coarse_rounds(cpu_config.gpu.layout.n_draw_objects);
+        let gpu = vello_encoding::ConfigUniform { coarse: each, ..cpu_config.gpu };
+        let bins = wg_counts.coarse.0 as u64 * wg_counts.coarse.1 as u64 * 4;
+        let coarse_kept = if rounds > 1 {
+            let kept = BufferProxy::new(bins + gpu.width_in_tiles as u64 * gpu.height_in_tiles as u64 * COARSE_KEPT, "vello.coarse_kept");
+            recording.clear_first(kept, bins);
+            kept
+        } else {
+            BufferProxy::new(16, "vello.coarse_none")
+        };
         let config_buf = ResourceProxy::Buffer(
-            recording.upload_uniform("vello.config", bytemuck::bytes_of(&cpu_config.gpu)),
+            recording.upload_uniform("vello.config", bytemuck::bytes_of(&gpu)),
         );
         let info_bin_data_buf = ResourceProxy::new_buf(
             buffer_sizes.bin_data.size_in_bytes() as u64,
@@ -545,21 +577,25 @@ impl Render {
             wg_counts.backdrop,
             [config_buf, bump_buf, path_buf, tile_buf],
         );
-        recording.dispatch(
-            shaders.coarse,
-            wg_counts.coarse,
-            [
-                config_buf,
-                scene_buf,
-                draw_monoid_buf,
-                bin_header_buf,
-                info_bin_data_buf,
-                path_buf,
-                tile_buf,
-                bump_buf,
-                ptcl_buf,
-            ],
-        );
+        for _ in 0..rounds {
+            recording.dispatch(
+                shaders.coarse,
+                wg_counts.coarse,
+                [
+                    config_buf,
+                    scene_buf,
+                    draw_monoid_buf,
+                    bin_header_buf,
+                    info_bin_data_buf,
+                    path_buf,
+                    tile_buf,
+                    bump_buf,
+                    ptcl_buf,
+                    coarse_kept.into(),
+                ],
+            );
+        }
+        recording.free_buffer(coarse_kept);
         recording.dispatch(
             shaders.path_tiling_setup,
             wg_counts.path_tiling_setup,

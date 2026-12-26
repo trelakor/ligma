@@ -193,6 +193,7 @@ pub(crate) fn full_shaders(
             Buffer,
             Buffer,
             Buffer,
+            Buffer,
         ]
     );
     let path_tiling_setup = add_shader!(path_tiling_setup, [Buffer, Buffer, Buffer]);

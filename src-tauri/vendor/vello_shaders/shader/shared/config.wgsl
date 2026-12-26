@@ -53,6 +53,9 @@ struct Config {
     premultiplied: u32,
     // Ligma: how fine's dealt out in rounds, see `PAUSE_NEVER` in fine.wgsl
     pause: u32,
+    // Ligma: how many of binning's partitions coarse goes over at once, all
+    // of them if 0, see `Kept` in coarse.wgsl
+    coarse: u32,
     // Ligma: rectangles of the tiles drawn, the first across and down and
     // past the last, a byte each. All of them if the first's 0
     parts: array<vec4<u32>, 2>,

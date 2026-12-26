@@ -42,7 +42,18 @@ var<storage, read_write> bump: BumpAllocators;
 @group(0) @binding(8)
 var<storage, read_write> ptcl: array<u32>;
 
+// Ligma: a big scene's draw objects are gone over a round at a time, each a
+// dispatch of its own, as a GPU doesn't stop partway through one for a frame
+// to show. In between it's kept here how far each bin is, in partitions, and
+// then what each tile's command list is up to
+@group(0) @binding(9)
+var<storage, read_write> kept: array<u32>;
 
+// How much a tile keeps. Must be kept in sync with vello's render.rs
+const KEPT_SIZE = 40u;
+const KEPT_BEGINS = 8u;
+const KEPT_EDGES = 24u;
+var<workgroup> sh_from: u32;
 
 // Much of this code assumes WG_SIZE == N_TILE. If these diverge, then
 // a fair amount of fixup is needed.
@@ -254,7 +265,22 @@ fn main(
     let bin_ix = width_in_bins * wg_id.y + wg_id.x;
     let height_in_bins = (config.height_in_tiles + N_TILE_Y - 1u) / N_TILE_Y;
     let aligned_n_bins = (width_in_bins * height_in_bins + N_BIN_BLOCK - 1u) & ~(N_BIN_BLOCK - 1u);
-    let n_partitions = (config.n_drawobj + PART_SIZE - 1u) / PART_SIZE;
+    var n_partitions = (config.n_drawobj + PART_SIZE - 1u) / PART_SIZE;
+    // Ligma: from where to where this round goes
+    var from_partition = 0u;
+    var is_last = true;
+    if config.coarse != 0u {
+        if local_id.x == 0u {
+            sh_from = kept[bin_ix];
+        }
+        from_partition = workgroupUniformLoad(&sh_from);
+        if from_partition >= n_partitions {
+            return;
+        }
+        let till = from_partition + config.coarse;
+        is_last = till >= n_partitions;
+        n_partitions = min(till, n_partitions);
+    }
 
     // Coordinates of the top left of this bin, in tiles.
     let bin_tile_x = N_TILE_X * wg_id.x;
@@ -292,7 +318,7 @@ fn main(
     var clip_zero_depth = 0u;
     var clip_depth = 0u;
 
-    var partition_ix = 0u;
+    var partition_ix = from_partition;
     var rd_ix = 0u;
     var wr_ix = 0u;
     var part_start_ix = 0u;
@@ -304,6 +330,22 @@ fn main(
 
     let blend_offset = cmd_offset;
     cmd_offset += 1u;
+    let in_target = bin_tile_x + tile_x < config.width_in_tiles && bin_tile_y + tile_y < config.height_in_tiles;
+    let kept_at = width_in_bins * height_in_bins + this_tile_ix * KEPT_SIZE;
+    if from_partition != 0u && in_target {
+        cmd_offset = kept[kept_at];
+        cmd_limit = kept[kept_at + 1u];
+        clip_zero_depth = kept[kept_at + 2u];
+        clip_depth = kept[kept_at + 3u];
+        render_blend_depth = kept[kept_at + 4u];
+        max_blend_depth = kept[kept_at + 5u];
+        edges = kept[kept_at + 6u];
+        by_samples = kept[kept_at + 7u] != 0u;
+        for (var i = 0u; i < min(clip_depth, EMPTY_DEPTHS); i += 1u) {
+            layer_begins[i] = kept[kept_at + KEPT_BEGINS + i];
+            layer_edges[i] = kept[kept_at + KEPT_EDGES + i];
+        }
+    }
 
     while true {
         for (var i = 0u; i < N_SLICE; i += 1u) {
@@ -583,7 +625,25 @@ fn main(
         }
         workgroupBarrier();
     }
-    if bin_tile_x + tile_x < config.width_in_tiles && bin_tile_y + tile_y < config.height_in_tiles {
+    if !is_last {
+        if local_id.x == 0u {
+            kept[bin_ix] = n_partitions;
+        }
+        if in_target {
+            kept[kept_at] = cmd_offset;
+            kept[kept_at + 1u] = cmd_limit;
+            kept[kept_at + 2u] = clip_zero_depth;
+            kept[kept_at + 3u] = clip_depth;
+            kept[kept_at + 4u] = render_blend_depth;
+            kept[kept_at + 5u] = max_blend_depth;
+            kept[kept_at + 6u] = edges;
+            kept[kept_at + 7u] = u32(by_samples);
+            for (var i = 0u; i < min(clip_depth, EMPTY_DEPTHS); i += 1u) {
+                kept[kept_at + KEPT_BEGINS + i] = layer_begins[i];
+                kept[kept_at + KEPT_EDGES + i] = layer_edges[i];
+            }
+        }
+    } else if in_target {
         ptcl[cmd_offset] = CMD_END;
         var blend_ix = 0u;
         if max_blend_depth > BLEND_STACK_SPLIT {
