@@ -605,7 +605,7 @@ fn drags() {
             }
             let mut within: Vec<_> = within.into_iter().collect();
             within.sort_by(|a, b| b.1.total_cmp(&a.1));
-            println!("  {scale} layer {at} of {} nodes: {half:.1} ms, {:.1} at most, {} passes, each {} encoded, {} drawn, {}k px: {}", page.count(page.id(id)), took.last().copied().unwrap_or(0.0), passes.len(), work[0], work[1], work[2] / 1000, within.iter().take(6).map(|(name, took)| format!("{name} {took:.1}")).collect::<Vec<_>>().join(", "));
+            println!("  {scale} layer {at} of {} nodes: {half:.1} ms, {:.1} at most, {} passes, each {} encoded, {} drawn, {}k px: {}", page.count(page.id(id)), took.last().copied().unwrap_or(0.0), passes.len(), work[0], work[1], work[2] / 1000, within.iter().take(16).map(|(name, took)| format!("{name} {took:.1}")).collect::<Vec<_>>().join(", "));
         }
         let over = |most: f64| all.iter().filter(|took| **took > most).count();
         println!("drags|at {scale}|half, 95 % and all of layers {} ms|first edits {} ms|of {} after {} ms, {} over 5 and {} over 10 ms", spread(halves), spread(firsts), all.len(), spread(all.clone()), over(5.0), over(10.0));
@@ -712,14 +712,14 @@ fn page_recolored_once_nothing_blends() {
 /// What each change of an edit has done, past the first few, which split
 /// what's edited: units told apart, matched and looked at for changes, units
 /// encoded and tiles drawn
-fn work_of(name: &str, steps: usize) -> [usize; 5] {
+fn work_of(name: &str, steps: usize) -> [usize; 6] {
     super::close();
     let (fixture, scene) = small();
     let mut stage = Stage::open(&fixture, true, None);
     let (mut page, edit) = edits(&scene, name, steps).remove(0);
     stage.tab("edited").send(&page.whole(), |header| scene.look.put(header));
     stage.still();
-    let counts = || [&TOLD_APART, &WORK[3], &WORK[4], &WORK[0], &TILES_DRAWN[0]].map(|count| count.load(Ordering::SeqCst));
+    let counts = || [&TOLD_APART, &WORK[3], &WORK[4], &WORK[6], &WORK[0], &TILES_DRAWN[0]].map(|count| count.load(Ordering::SeqCst));
     // What's drawn once an edit's over isn't counted, which a slow computer
     // gets to between two
     EDITS_LAST.lock().unwrap().replace(Instant::now());
@@ -774,6 +774,16 @@ fn an_edit_goes_through_what_it_changed() {
     for name in ["layer", "type", "background", "opacity", "blur"] {
         let [told_apart, matched, looked_at, ..] = work_of(name, 20);
         assert!(told_apart <= 8 && matched <= 16 && looked_at <= 8, "{name}: {told_apart} units told apart, {matched} matched, {looked_at} looked at");
+    }
+}
+
+/// What's known of every unit was gone through for each step of a drag, for
+/// what's known of the one that moved
+#[test]
+fn an_edit_lets_go_of_only_what_went() {
+    for name in ["layer", "resize", "type"] {
+        let [_, _, _, gone_through, ..] = work_of(name, 20);
+        assert!(gone_through <= 32, "{name}: {gone_through} gone through");
     }
 }
 

@@ -889,9 +889,10 @@ static TILES_DRAWN: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::at
 #[cfg(test)]
 static DRAWN_AGAIN: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
 /// Units encoded, units drawn, pixels Vello drew, units matched with those
-/// before them, units looked at for changes and areas merged to patch
+/// before them, units looked at for changes, areas merged to patch, and what's
+/// kept of units gone through to let go of what's of none
 #[cfg(test)]
-static WORK: [std::sync::atomic::AtomicUsize; 6] = [const { std::sync::atomic::AtomicUsize::new(0) }; 6];
+static WORK: [std::sync::atomic::AtomicUsize; 7] = [const { std::sync::atomic::AtomicUsize::new(0) }; 7];
 /// Has an edit made after this last till the next, however long that takes
 /// to draw, as where the processor draws it takes longer than one lasts
 #[cfg(test)]
@@ -2558,6 +2559,23 @@ pub struct Painter {
 /// hash of its version and where it's placed (see `Painter::mark`), and
 /// when an image it drew last came sharper
 type Mark = ((usize, bool), [u32; 4], u64, u64);
+
+/// Lets go of what `map` has of the units `gone`, each looked for where
+/// they're few, as going through it all for one took longer than the rest of
+/// an edit to it
+fn let_go<V, S: std::hash::BuildHasher>(map: &mut HashMap<(usize, bool), V, S>, gone: &IdSet<usize>) {
+    let few = gone.len() * 4 < map.len();
+    #[cfg(test)]
+    WORK[6].fetch_add(if few { gone.len() } else { map.len() }, std::sync::atomic::Ordering::Relaxed);
+    if few {
+        for &slot in gone {
+            map.remove(&(slot, false));
+            map.remove(&(slot, true));
+        }
+    } else {
+        map.retain(|(slot, _), _| !gone.contains(slot));
+    }
+}
 
 /// Where there's anything drawn, in units
 fn content(units: &[Unit]) -> Option<Rect> {
@@ -8233,11 +8251,20 @@ impl Painter {
                 let kept = |slot: &usize| all.as_ref().map_or_else(|| !gone.contains(slot), |all| all.contains(slot));
                 self.pictures.retain(|(slot, _, _, _), _| kept(slot));
                 self.thumbs.retain(|(slot, _, _), _| kept(slot));
-                self.versions.retain(|(slot, _), _| kept(slot));
-                self.sharpened.retain(|(slot, _), _| kept(slot));
-                self.vello_uses.retain(|(slot, _), _| kept(slot));
+                if strays {
+                    self.versions.retain(|(slot, _), _| kept(slot));
+                    self.sharpened.retain(|(slot, _), _| kept(slot));
+                    self.vello_uses.retain(|(slot, _), _| kept(slot));
+                } else {
+                    let_go(&mut self.versions, &gone);
+                    let_go(&mut self.sharpened, &gone);
+                    let_go(&mut self.vello_uses, &gone);
+                }
                 self.image_units.retain(|_, units| {
-                    units.retain(|(slot, _), _| kept(slot));
+                    match strays {
+                        true => units.retain(|(slot, _), _| kept(slot)),
+                        false => let_go(units, &gone),
+                    }
                     !units.is_empty()
                 });
                 let gone: Vec<_> = self.rasters.keys().filter(|(slot, ..)| !kept(slot)).copied().collect();
@@ -9843,8 +9870,13 @@ impl Painter {
                     for key in aliases.keys() {
                         self.looks.remove(key);
                     }
+                    for (_, from, _) in &moved {
+                        self.looks.remove(from);
+                    }
                 }
                 if repeats || self.looks.len() != units.len() {
+                    #[cfg(test)]
+                    WORK[6].fetch_add(self.looks.len(), std::sync::atomic::Ordering::Relaxed);
                     let slots: IdSet<usize> = units.iter().map(|unit| unit.slot).collect();
                     self.looks.retain(|slot, _| slots.contains(slot));
                 }
