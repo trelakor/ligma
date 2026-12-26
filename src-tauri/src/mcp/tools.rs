@@ -25,6 +25,8 @@ Prefer auto layout to x and y."##;
 pub fn list() -> Vec<Value> {
     let file = json!({ "type": "string", "description": "Key from list_files, or the file's Figma link" });
     let task = json!({ "type": "string", "description": "From propose_task" });
+    // Explained in the answers that have more to read, to stay small
+    let from = json!({ "type": "integer" });
     let tool = |name: &str, title: &str, description: &str, properties: Value, required: Value| {
         // Not destructive: a task is the user's to allow and undo, and what
         // it deletes stays until they keep the changes
@@ -62,7 +64,7 @@ pub fn list() -> Vec<Value> {
             "get_file",
             "Get file",
             "A file's pages, what the user has selected, and the top layers of the page they're on, or its slides.",
-            json!({ "file": file }),
+            json!({ "file": file, "from": from }),
             json!(["file"]),
         ),
         tool(
@@ -79,6 +81,7 @@ pub fn list() -> Vec<Value> {
                     "description": "Ids of layers or pages. Leave out for the user's selection",
                 },
                 "depth": { "type": "integer", "minimum": 0, "maximum": 10, "description": "Levels of children. 3 if left out" },
+                "from": from,
             }),
             json!(["file"]),
         ),

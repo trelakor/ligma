@@ -16,6 +16,9 @@ use crate::tabs::FileTab;
 const LOADING_TIMEOUT: Duration = Duration::from_secs(35);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Drawing a large page takes long. It gets what's left of the minute
+const DRAWN_TIMEOUT: Duration = Duration::from_secs(55);
+
 /// Longer for what changes the file, as giving up on it wouldn't undo it.
 /// edit.js takes back what isn't done in time well before this
 const CHANGE_TIMEOUT: Duration = Duration::from_secs(50);
@@ -51,7 +54,8 @@ pub fn run(app: &AppHandle, file: &FileTab, tool: &str, args: &Value) -> Result<
     crate::tabs::wake_hidden(app, file.tab)?;
     let call = json!({ "id": id, "key": file.key, "tool": tool, "args": args });
     let start = format!("window.__ligmaAgent?.start({call}) ?? \"missing\"");
-    let loading_until = Instant::now() + LOADING_TIMEOUT;
+    let began = Instant::now();
+    let loading_until = began + LOADING_TIMEOUT;
     let mut unavailable_since = None;
     loop {
         let mut started = eval(app, file.tab, &start);
@@ -78,7 +82,11 @@ pub fn run(app: &AppHandle, file: &FileTab, tool: &str, args: &Value) -> Result<
     }
     let take = format!("window.__ligmaAgent ? window.__ligmaAgent.take({}) : \"missing\"", json!(id));
     let changes = matches!(tool, "edit" | "undo" | "keep");
-    let deadline = Instant::now() + if changes { CHANGE_TIMEOUT } else { ANSWER_TIMEOUT };
+    let deadline = match tool {
+        _ if changes => Instant::now() + CHANGE_TIMEOUT,
+        "get_screenshot" | "export_nodes" => began + DRAWN_TIMEOUT,
+        _ => Instant::now() + ANSWER_TIMEOUT,
+    };
     let mut wait = Duration::from_millis(5);
     while Instant::now() < deadline {
         std::thread::sleep(wait);

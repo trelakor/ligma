@@ -302,8 +302,10 @@
     return out;
   };
 
-  // A level at a time, so a large layer's siblings all show before its depths
-  const tree = async (nodes, depth, names) => {
+  // A level at a time, so a large layer's siblings all show before its depths.
+  // One layer read on its own shows as many of its children as fit, those after
+  // the first `from`, so all of any number can be read
+  const tree = async (nodes, depth, names, from = 0) => {
     const roots = [];
     let level = nodes.map((node) => ({ node, into: roots }));
     let count = 0;
@@ -316,9 +318,13 @@
         // A table's are its cells
         const children = node.type === "TABLE" ? [] : (node.children ?? []);
         if (!children.length) continue;
-        if (at < depth && count + next.length + children.length <= MAX_NODES) {
+        const alone = at === 0 && nodes.length === 1;
+        const shown = alone ? children.slice(from, from + MAX_NODES - count) : children;
+        if (at < depth && count + next.length + shown.length <= MAX_NODES) {
           out.children = [];
-          next.push(...children.map((child) => ({ node: child, into: out.children })));
+          next.push(...shown.map((child) => ({ node: child, into: out.children })));
+          if (shown.length < children.length) out.childCount = children.length;
+          if (alone && from + shown.length < children.length) out.more = `Call get_nodes with only this layer and from: ${from + shown.length} for its next children.`;
         } else {
           out.childCount = children.length;
         }
@@ -350,6 +356,18 @@
     const out = { id: node.id, type: node.type, name: node.name };
     if ("width" in node) Object.assign(out, { width: round(node.width), height: round(node.height) });
     return out;
+  };
+
+  // The size of all a page shows, as pages have none of their own
+  const extent = (page) => {
+    const boxes = page.children.map((node) => node.absoluteRenderBounds).filter(Boolean);
+    if (!boxes.length) return {};
+    const reach = (start, size) => {
+      let [least, most] = [Infinity, -Infinity];
+      for (const box of boxes) [least, most] = [Math.min(least, box[start]), Math.max(most, box[start] + box[size])];
+      return most - least;
+    };
+    return { width: reach("x", "width"), height: reach("y", "height") };
   };
 
   // What `edit` takes beyond what its description has, for the editor at
@@ -386,15 +404,17 @@
   };
 
   const TOOLS = {
-    async get_file(figma) {
+    async get_file(figma, { from = 0 }) {
       const page = figma.currentPage;
-      const LISTED = 100;
+      from = Math.max(from, 0);
+      // More at once for an agent that reads on
+      const limit = from ? 300 : 100;
       const out = {
         name: figma.root.name,
         editor: figma.editorType,
         pages: figma.root.children.map(({ id, name }) => ({ id, name })),
         currentPage: { id: page.id, name: page.name },
-        selection: page.selection.slice(0, LISTED).map(brief),
+        selection: page.selection.slice(0, 100).map(brief),
       };
       const grid = page.children.find((node) => node.type === "SLIDE_GRID");
       if (grid) {
@@ -406,17 +426,22 @@
         // Those the user deleted through a task stay until they keep that
         out.rows = grid.children.filter((row) => row.visible).map(({ id, name, children }) => ({ id, name, [figma.editorType === "slides" ? "slides" : "assets"]: children.filter((node) => node.visible).map(item) }));
       } else {
-        out.layers = page.children.slice(0, LISTED).map(brief);
-        if (page.children.length > LISTED) out.layerCount = page.children.length;
+        const layers = page.children;
+        out.layers = layers.slice(from, from + limit).map((node) => ({ ...brief(node), ...("x" in node ? { x: round(node.x), y: round(node.y) } : {}) }));
+        if (layers.length > out.layers.length) out.layerCount = layers.length;
+        if (from + limit < layers.length) out.more = `Call get_file with from: ${from + limit} for the next layers.`;
       }
-      out.editing = EDITS[figma.editorType];
+      // Agents have it from the first part
+      if (!from) out.editing = EDITS[figma.editorType];
       return out;
     },
 
-    async get_nodes(figma, { nodes: ids, depth = 3 }) {
+    async get_nodes(figma, { nodes: ids, depth = 3, from = 0 }) {
+      from = Math.max(from, 0);
       const nodes = ids?.length ? await nodesById(figma, ids) : [...figma.currentPage.selection];
       if (!nodes.length) throw new Refused("Nothing is selected in this file. Pass the ids of the layers to read.");
-      return { nodes: await tree(nodes, depth, lookups(figma)) };
+      if (from && nodes.length > 1) throw new Refused("from goes with one layer at a time.");
+      return { nodes: await tree(nodes, depth, lookups(figma), from) };
     },
 
     async find_nodes(figma, { query, types, page, limit = 50 }) {
@@ -451,8 +476,8 @@
       const [node] = id ? await nodesById(figma, [id]) : figma.currentPage.selection;
       if (!node) throw new Refused("Nothing is selected in this file. Pass the id of the layer to show.");
       if (!node.exportAsync) throw new Refused(`${node.type} can't be drawn as an image. Pass a layer in it.`);
-      const { width = 0, height = 0 } = node.absoluteRenderBounds ?? node;
-      if (node.type !== "PAGE" && !(width && height)) throw new Refused("That layer shows nothing, as it's hidden, empty or has no size.");
+      const { width = 0, height = 0 } = node.type === "PAGE" ? extent(node) : (node.absoluteRenderBounds ?? node);
+      if (!(width && height)) throw new Refused("There's nothing to show, as it's hidden, empty or has no size.");
       const longest = Math.max(width, height);
       const value = longest ? Math.min(scale, MAX_SIDE / longest) : scale;
       const drawing = node.exportAsync({ format: "PNG", constraint: { type: "SCALE", value } });
