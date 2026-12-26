@@ -14,6 +14,31 @@ pub fn mean(upper: &[u8], lower: &[u8], out: &mut [u8], down: bool) {
     }
 }
 
+/// Three rows made one half as wide, rounded down, for where a side's odd:
+/// the mean of 3 by 3, the middle ones twice. An even side is the mean of
+/// two, had by giving the first row again as the third, and across, the first
+/// of the two pixels is
+pub fn mean_of_three(rows: [&[u8]; 3], out: &mut [u8]) {
+    let width = rows[0].len() / 4;
+    let done = fast::mean_of_three(rows, out);
+    #[cfg(test)]
+    ALONE.set(ALONE.get() + (out.len() - done) / 4);
+    for (x, out) in out.chunks_exact_mut(4).enumerate().skip(done / 4) {
+        let (first, second) = (x * 2, (x * 2 + 1).min(width - 1));
+        let third = if width % 2 == 0 { first } else { (x * 2 + 2).min(width - 1) };
+        for c in 0..4 {
+            let down = |x: usize| rows[0][x * 4 + c] as u16 + rows[1][x * 4 + c] as u16 * 2 + rows[2][x * 4 + c] as u16;
+            out[c] = ((down(first) + down(second) * 2 + down(third)) >> 4) as u8;
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Pixels `mean_of_three` made one at a time
+    pub static ALONE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// As `mean`, to the nearest, with the colors weighted by alpha
 pub fn weighted_mean(upper: &[u8], lower: &[u8], out: &mut [u8]) {
     let done = fast::weighted_mean(upper, lower, out);
@@ -101,6 +126,39 @@ mod fast {
             }
         }
         fours * 16
+    }
+
+    /// Two pixels at a time
+    pub fn mean_of_three(rows: [&[u8]; 3], out: &mut [u8]) -> usize {
+        let width = rows[0].len() / 4;
+        let odd = width % 2;
+        // Each two take four, and one past them where it's odd
+        let twos = (width - odd) / 4;
+        for k in 0..twos {
+            unsafe {
+                let zero = _mm_setzero_si128();
+                // Four pixels from `x`, down the rows, as shorts
+                let four = |x: usize| {
+                    let [a, b, c] = rows.map(|row| _mm_loadu_si128(row[x * 4..x * 4 + 16].as_ptr() as *const __m128i));
+                    let down = |a, b, c| _mm_add_epi16(_mm_add_epi16(a, c), _mm_slli_epi16(b, 1));
+                    let low = down(_mm_unpacklo_epi8(a, zero), _mm_unpacklo_epi8(b, zero), _mm_unpacklo_epi8(c, zero));
+                    let high = down(_mm_unpackhi_epi8(a, zero), _mm_unpackhi_epi8(b, zero), _mm_unpackhi_epi8(c, zero));
+                    (low, high)
+                };
+                let (low, high) = four(k * 4);
+                let first = _mm_unpacklo_epi64(low, high);
+                let second = _mm_unpackhi_epi64(low, high);
+                let third = if odd == 1 {
+                    let (low, high) = four(k * 4 + 1);
+                    _mm_unpackhi_epi64(low, high)
+                } else {
+                    first
+                };
+                let mean = _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(first, third), _mm_slli_epi16(second, 1)), 4);
+                _mm_storel_epi64(out[k * 8..k * 8 + 8].as_mut_ptr() as *mut __m128i, _mm_packus_epi16(mean, zero));
+            }
+        }
+        twos * 8
     }
 
     /// The colors of two pixels next to each other times their alphas, added,
@@ -199,6 +257,10 @@ mod fast {
     pub fn from_rgb(_: &mut [u8], _: usize) {}
 
     pub fn mean(_: &[u8], _: &[u8], _: &mut [u8], _: i16) -> usize {
+        0
+    }
+
+    pub fn mean_of_three(_: [&[u8]; 3], _: &mut [u8]) -> usize {
         0
     }
 

@@ -455,42 +455,15 @@ fn smaller(pixels: &[u8], row: usize, width: usize, height: usize) -> Vec<(Vec<u
     while w > 1 || h > 1 {
         let (from, row) = levels.last().map_or((pixels, row), |(level, w, _)| (&level[..], w * 4));
         let (to_w, to_h) = ((w / 2).max(1), (h / 2).max(1));
-        // Where each pixel's weighed from, across and down
-        let (across, down) = (weights(w), weights(h));
-        let shift = across.iter().sum::<u32>().ilog2() + down.iter().sum::<u32>().ilog2();
         let mut to = vec![0u8; to_w * to_h * 4];
-        // Both sides even, as nearly all of the big ones are
-        if w % 2 == 0 && h % 2 == 0 {
-            for (y, to) in to.chunks_exact_mut(to_w * 4).enumerate() {
-                super::texels::mean(&from[y * 2 * row..][..w * 4], &from[(y * 2 + 1) * row..][..w * 4], to, true);
-            }
-            levels.push((to, to_w, to_h));
-            (w, h) = (to_w, to_h);
-            continue;
-        }
-        let mut sums = vec![0u32; w * 4];
+        let line = |y: usize| &from[y.min(h - 1) * row..][..w * 4];
         for (y, to) in to.chunks_exact_mut(to_w * 4).enumerate() {
-            sums.fill(0);
-            for (weight, line) in down.iter().zip(y * 2..) {
-                for (sum, &value) in sums.iter_mut().zip(&from[line * row..][..w * 4]) {
-                    *sum += value as u32 * weight;
-                }
-            }
-            match across {
-                [1, 1] => {
-                    for (to, two) in to.chunks_exact_mut(4).zip(sums.chunks_exact(8)) {
-                        for c in 0..4 {
-                            to[c] = ((two[c] + two[c + 4]) >> shift) as u8;
-                        }
-                    }
-                }
-                _ => {
-                    for (x, to) in to.chunks_exact_mut(4).enumerate() {
-                        for c in 0..4 {
-                            to[c] = (across.iter().enumerate().map(|(index, weight)| sums[(x * 2 + index) * 4 + c] * weight).sum::<u32>() >> shift) as u8;
-                        }
-                    }
-                }
+            let (upper, lower) = (line(y * 2), line(y * 2 + 1));
+            // Both sides even, as nearly all of the big ones are
+            if w % 2 == 0 && h % 2 == 0 {
+                super::texels::mean(upper, lower, to, true);
+            } else {
+                super::texels::mean_of_three([upper, lower, if h % 2 == 0 { upper } else { line(y * 2 + 2) }], to);
             }
         }
         levels.push((to, to_w, to_h));
@@ -499,10 +472,57 @@ fn smaller(pixels: &[u8], row: usize, width: usize, height: usize) -> Vec<(Vec<u
     levels
 }
 
-fn weights(side: usize) -> &'static [u32] {
-    match side {
-        1 => &[1],
-        _ if side % 2 == 0 => &[1, 1],
-        _ => &[1, 2, 1],
+#[cfg(test)]
+mod tests {
+    use super::super::texels::ALONE;
+    use super::*;
+
+    /// One level down, a pixel at a time
+    fn plain(from: &[u8], row: usize, w: usize, h: usize) -> Vec<u8> {
+        let weights = |side: usize| -> &[u32] {
+            match side {
+                1 => &[1],
+                _ if side % 2 == 0 => &[1, 1],
+                _ => &[1, 2, 1],
+            }
+        };
+        let (across, down) = (weights(w), weights(h));
+        let whole = across.iter().sum::<u32>() * down.iter().sum::<u32>();
+        let mut to = Vec::new();
+        for (y, x, c) in (0..(h / 2).max(1)).flat_map(|y| (0..(w / 2).max(1)).flat_map(move |x| (0..4).map(move |c| (y, x, c)))) {
+            let sum: u32 = down.iter().enumerate().flat_map(|(dy, dw)| across.iter().enumerate().map(move |(dx, aw)| from[(y * 2 + dy) * row + (x * 2 + dx) * 4 + c] as u32 * dw * aw)).sum();
+            to.push((sum / whole) as u8);
+        }
+        to
+    }
+
+    /// Smaller copies of an image with an odd side are as a pixel at a time
+    /// makes them, and hardly any are made so, which kept the last image of
+    /// a zoom from the screen for tens of milliseconds
+    #[test]
+    fn odd_sides() {
+        let mut seed = 7u32;
+        let mut noise = |bytes: usize| -> Vec<u8> {
+            let next = || {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                (seed >> 16) as u8
+            };
+            std::iter::repeat_with(next).take(bytes).collect()
+        };
+        for (w, h) in (1..24).flat_map(|w| (1..24).map(move |h| (w, h))).chain([(547, 301), (546, 301), (547, 300)]) {
+            // Rows further apart than they're wide
+            let row = w * 4 + 12;
+            let pixels = noise(row * h);
+            let (mut above, mut above_row, mut size) = (pixels.clone(), row, (w, h));
+            for (level, to_w, to_h) in smaller(&pixels, row, w, h) {
+                assert!(level == plain(&above, above_row, size.0, size.1), "{w} by {h}, {to_w} by {to_h}");
+                (above, above_row, size) = (level, to_w * 4, (to_w, to_h));
+            }
+        }
+        ALONE.set(0);
+        let made: usize = smaller(&noise(1095 * 1095 * 4), 1095 * 4, 1095, 1095).iter().map(|(level, ..)| level.len() / 4).sum();
+        if cfg!(target_arch = "x86_64") {
+            assert!(ALONE.get() * 100 < made, "{} of {made} made one at a time", ALONE.get());
+        }
     }
 }
