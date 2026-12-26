@@ -9,7 +9,7 @@
 //! picture shader. Noise and LINEAR_BURN, which Skia has no built-in for,
 //! are small SkSL programs
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
@@ -348,6 +348,219 @@ half4 main(float2 p) {
 }
 "#;
 
+/// Figma's glass, over what's under it blurred, in the space of the plane
+/// it's in: vello_blur.rs's for what Skia draws, see there for what's what.
+/// `alone` is whether there's no page under it to be lit. How far a pixel's
+/// bent and how it's lit, `seen`, is `GLASS_BOX`'s or `GLASS_SHAPE`'s
+const GLASS: &str = r#"
+uniform shader under;
+uniform float4 to_layer;
+uniform float2 to_layer_at;
+uniform float2 light;
+uniform float strength;
+uniform float splay;
+uniform float far;
+uniform float intensity;
+uniform float dispersion;
+uniform float alone;
+
+float2 unit(float2 v) {
+    float square = dot(v, v);
+    return square > 1e-10 ? v / sqrt(square) : float2(0.0);
+}
+
+float2x2 linear() {
+    return float2x2(to_layer.xy, to_layer.zw);
+}
+
+float3 seen(float2 here);
+
+half4 main(float2 here) {
+    float3 bent = seen(here);
+    float2 by = inverse(linear()) * bent.xy;
+    float4 c = float4(0.0);
+    float weights = 0.0;
+    for (int i = 0; i < 6; i++) {
+        float t = (float(i) + 1.0) / 7.0 - 0.5;
+        float w = 1.0 - abs(2.0 * t);
+        float4 red = under.eval(here + by * (1.0 + (t + 0.5) * dispersion));
+        float4 green = under.eval(here + by * (1.0 + t * dispersion));
+        float4 blue = under.eval(here + by * (1.0 + (t - 0.5) * dispersion));
+        c += float4(red.r, green.g, blue.b, max(max(red.a, green.a), blue.a)) * w;
+        weights += w;
+    }
+    c = clamp(float4(c.rgb / weights + strength * bent.z, c.a / weights), 0.0, 1.0);
+    return half4(float4(c.rgb, alone > 0.0 ? max(c.a, max(c.r, max(c.g, c.b))) : c.a));
+}
+"#;
+
+/// Of a box. A pixel along its edge is taken in 16 places, and what's under
+/// it in one, as a loop of those takes seconds to compile. `to_screen` takes
+/// the plane's space to the screen's pixels, and `PLAIN` is whether its
+/// corners are alike and aren't smoothed
+const GLASS_BOX: &str = r#"
+uniform float2 half_size;
+uniform float4 radii;
+uniform float4 smoothings;
+uniform float bevel;
+uniform float even;
+uniform float3x3 to_screen;
+uniform float3x3 from_screen;
+
+float to_box(float2 p, float2 h) {
+    float2 d = abs(p) - h;
+    return length(max(d, float2(0.0))) + min(max(d.x, d.y), 0.0);
+}
+
+float to_smoothed(float2 p, float2 h, float radius, float smoothing) {
+    float least = min(h.x, h.y);
+    if (radius <= 0.0) {
+        return to_box(p, h);
+    }
+    float s = max(smoothing - max(radius * (1.0 + smoothing) - least, 0.0) / radius, 0.0);
+    float r = min(radius, least);
+    if (PLAIN || s <= 0.00001) {
+        return to_box(p, h - r) - r;
+    }
+    float2 inward = h - abs(p);
+    float2 c = float2(max(inward.x, inward.y), min(inward.x, inward.y));
+    float reach = (1.0 + s) * r;
+    if (c.x >= reach) {
+        return -c.y;
+    }
+    float quarter = 1.5707963;
+    float turn = 0.5 * quarter * s;
+    float2 away = c - r;
+    if (dot(-away, float2(0.70710678)) >= length(away) * cos(0.5 * quarter * (1.0 - s))) {
+        return length(away) - r;
+    }
+    float x = r * tan(0.5 * turn) * cos(turn);
+    float y = x * tan(turn);
+    float third = (reach - sin(0.5 * quarter * (1.0 - s)) * r * 1.41421356 - x - y) / 3.0;
+    float2 p0 = float2(reach, 0.0);
+    float2 p1 = float2(reach - 2.0 * third, 0.0);
+    float2 p2 = float2(reach - 3.0 * third, 0.0);
+    float2 p3 = float2(reach - 3.0 * third - x, y);
+    float2 k3 = p3 - 3.0 * p2 + 3.0 * p1 - p0;
+    float2 k2 = 3.0 * (p2 - 2.0 * p1 + p0);
+    float2 k1 = 3.0 * (p1 - p0);
+    float nearest = 1e9;
+    for (int start = 0; start < 3; start++) {
+        float t = 0.5 * float(start);
+        for (int i = 0; i < 3; i++) {
+            float2 to = ((k3 * t + k2) * t + k1) * t + p0 - c;
+            float2 way = (3.0 * k3 * t + 2.0 * k2) * t + k1;
+            t = clamp(t - dot(to, way) / max(dot(way, way), 1e-9), 0.0, 1.0);
+        }
+        nearest = min(nearest, length(((k3 * t + k2) * t + k1) * t + p0 - c));
+    }
+    return -nearest;
+}
+
+float to_uneven(float2 p, float4 r, float4 s) {
+    float2 all = 2.0 * half_size;
+    float d = to_box(p, half_size);
+    d = max(d, to_smoothed(half_size + p, all, r.x, s.x));
+    d = max(d, to_smoothed(float2(half_size.x - p.x, half_size.y + p.y), all, r.y, s.y));
+    d = max(d, to_smoothed(half_size - p, all, r.z, s.z));
+    return max(d, to_smoothed(float2(half_size.x + p.x, half_size.y - p.y), all, r.w, s.w));
+}
+
+float to_edge(float2 p) {
+    if (PLAIN || even > 0.0) {
+        return to_smoothed(p, half_size, radii.x, smoothings.x);
+    }
+    return to_uneven(p, radii, smoothings);
+}
+
+float2 outward(float2 p, float4 r) {
+    if (PLAIN || even > 0.0) {
+        float least = min(min(half_size.x, half_size.y), r.x);
+        float2 d = abs(p) - (half_size - least);
+        if (max(d.x, d.y) <= (bevel >= r.x ? -bevel : 0.0)) {
+            return float2(0.0);
+        }
+        return unit(d - min(min(d.x, d.y), 0.0)) * sign(p);
+    }
+    float at = to_uneven(p, r, float4(0.0));
+    return (float2(to_uneven(p + float2(0.1, 0.0), r, float4(0.0)), to_uneven(p + float2(0.0, 0.1), r, float4(0.0))) - at) / 0.1;
+}
+
+float along(float low, float high, float x) {
+    return clamp((x - low) / max(high - low, 0.00001), 0.0, 1.0);
+}
+
+// How far it bends what's under it at `p`, in the layer's space, and how
+// much light's on it there
+float3 bend(float2 p, float d) {
+    if (d <= -far - bevel) {
+        return float3(0.0);
+    }
+    float most = 0.999 * far;
+    float deep = pow(along(-far - bevel, -bevel, d), 3.5) * far * intensity;
+    float rim = along(-bevel - 0.0001, -0.3 * bevel, d);
+    float2 way = mix(outward(p, max(radii, float4(max(bevel, far)))), unit(p), splay);
+    float2 push = -way * mix(clamp(deep, -most, most), 0.2 * intensity * most, rim);
+    float facing = dot(outward(p, radii), light);
+    float lit = smoothstep(-bevel - 0.001, -0.2 * bevel, d) * (smoothstep(0.35, 1.0, -facing) + 0.6 * smoothstep(0.35, 1.0, facing));
+    return float3(push, lit + 0.05 * pow(along(-far, -bevel + 0.0001, d), 2.0) * dot(way, light));
+}
+
+// A pixel of the screen across and one down at `here`, in the layer's space
+float2x2 pixel(float2 here) {
+    float3 on = to_screen * float3(here, 1.0);
+    float3 at = from_screen * (on / on.z);
+    float3 x = from_screen[0];
+    float3 y = from_screen[1];
+    return linear() * float2x2((x.xy * at.z - at.xy * x.z) / (at.z * at.z), (y.xy * at.z - at.xy * y.z) / (at.z * at.z));
+}
+
+float3 seen(float2 here) {
+    float2 p = linear() * here + to_layer_at;
+    float2x2 one_pixel = pixel(here);
+    float d = to_edge(p);
+    if (d <= -bevel - 0.71 * max(length(one_pixel[0]), length(one_pixel[1]))) {
+        return bend(p, d);
+    }
+    // Bent and lit as the middle of what's inside the edge
+    float4 all = float4(0.0);
+    float4 inside = float4(0.0);
+    for (int i = 0; i < 16; i++) {
+        float row = floor(float(i) / 4.0);
+        float2 q = p + one_pixel * (float2(float(i) - 4.0 * row, row) / 4.0 - 0.375);
+        float e = to_edge(q);
+        float4 one = float4(bend(q, e), 1.0);
+        all += one;
+        inside += one * step(e, 0.0);
+    }
+    return inside.w > 0.0 ? inside.xyz / inside.w : all.xyz / 16.0;
+}
+"#;
+
+/// Of any other shape, bent up its slope where `high` is it blurred, as if
+/// that's how high it is, and lit where `edge`, it blurred less, ends
+const GLASS_SHAPE: &str = r#"
+uniform shader high;
+uniform shader edge;
+
+float3 seen(float2 here) {
+    float2 p = linear() * here + to_layer_at;
+    float most = 0.999 * far;
+    float off = clamp(far, 1.0, 6.0);
+    float2x2 back = inverse(linear());
+    float2 x = back * float2(off, 0.0);
+    float2 y = back * float2(0.0, off);
+    float2 slope = float2(high.eval(here + x).a - high.eval(here - x).a, high.eval(here + y).a - high.eval(here - y).a) / (2.0 * off);
+    float2 way = mix(unit(slope), -unit(p), splay);
+    float2 lean = way * length(slope) * (far - 1.0) * 0.5;
+    float2 curved = sign(lean) * pow(abs(lean), float2(1.4)) * intensity;
+    float lit = smoothstep(0.0, 0.5, 2.0 - 2.0 * edge.eval(here).a);
+    float facing = dot(unit(way), light);
+    float2 push = mix(clamp(curved * far, float2(-most), float2(most)), curved * 0.2 * most, lit);
+    return float3(push, lit * (smoothstep(0.35, 1.0, -facing) + 0.6 * smoothstep(0.35, 1.0, facing)));
+}
+"#;
+
 /// Puts the noise over what the node drew, only where it drew, by how much
 const NOISE_OVER: &str = r#"
 half4 main(half4 src, half4 dst) {
@@ -448,6 +661,7 @@ pub struct Kit {
     pub(super) noise: Option<RuntimeEffect>,
     pub(super) noise_over: Option<Blender>,
     pub(super) texture: Option<RuntimeEffect>,
+    glass: [OnceCell<Option<RuntimeEffect>>; 3],
     /// An image's texels as they are, in a pixel and in a sample of one, and
     /// smoothed into each other
     pub(super) nearest: [Option<RuntimeEffect>; 2],
@@ -482,7 +696,17 @@ impl Kit {
             .and_then(|effect| effect.make_blender(Data::new_copy(&[]), None));
         let sampled = |at: &str| [IN_A_PIXEL, IN_A_SAMPLE].map(|main| RuntimeEffect::make_for_shader(format!("{at}{main}"), None).map_err(|error| log::warn!("native renderer: sampling: {error}")).ok());
         let (nearest, smoothed) = (sampled(NEAREST), sampled(SMOOTHED));
-        Self { blenders, diamond, luminance, divide, noise, noise_over, texture, nearest, smoothed, patterns: RefCell::new(HashMap::new()) }
+        Self { blenders, diamond, luminance, divide, noise, noise_over, texture, glass: Default::default(), nearest, smoothed, patterns: RefCell::new(HashMap::new()) }
+    }
+
+    /// `GLASS`, made once something's drawn with it, as few pages have any.
+    /// Of a box, `plain` or not, or of a shape
+    pub(super) fn glass(&self, plain: Option<bool>) -> Option<&RuntimeEffect> {
+        let make = || {
+            let seen = plain.map_or(GLASS_SHAPE.to_string(), |plain| format!("const bool PLAIN = {plain};{GLASS_BOX}"));
+            RuntimeEffect::make_for_shader(format!("{GLASS}{seen}"), None).map_err(|error| log::warn!("native renderer: glass: {error}")).ok()
+        };
+        self.glass[plain.map_or(2, |plain| plain as usize)].get_or_init(make).as_ref()
     }
 
     /// Forgets pattern tiles drawn without image `key`, or all of them

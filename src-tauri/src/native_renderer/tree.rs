@@ -27,6 +27,7 @@ use super::draw::{self, Counts, Img, Kit, MAX_SIGMA};
 use super::rt::{self, Forest, HashWrite, IdMap, MaskOpType, Node, Op, PaintType, Schema};
 use super::scene::Rgba;
 use super::spatial;
+use super::vello_blur::GlassLook;
 
 /// Dev tools (see `Painter::probe`): what the drawer leaves out, to time
 /// what each kind of thing costs. 1 masks drawn as their content alone, 2
@@ -2277,6 +2278,8 @@ pub struct Drawer<'a> {
     pub(super) lens: Option<Matrix>,
     /// In a plane of a composition, the planes drawn before it
     pub(super) behind: Option<spatial::Behind>,
+    /// The next glass is of this node's silhouette, where it isn't a box
+    glass_of: Option<u32>,
     /// For what a custom effect runs on: images made smaller than they're
     /// here, by how big they are, to draw each at `EFFECT_TEXELS` whichever
     /// copy of it came first
@@ -2284,6 +2287,9 @@ pub struct Drawer<'a> {
     /// Those `fitted` is still to have, by how big it's to have them
     pub bigger_images: Vec<(String, u32)>,
 }
+
+/// Pixels each way the image glass bends is made at most
+const MOST_UNDER_GLASS: f32 = 4096.0;
 
 /// Images as big as something draws them, by key and their longer side
 pub type Fitted = HashMap<(String, u32), Img>;
@@ -2325,6 +2331,7 @@ impl<'a> Drawer<'a> {
             facing: spatial::IDENTITY,
             lens: None,
             behind: None,
+            glass_of: None,
             fitted: None,
             bigger_images: Vec::new(),
         }
@@ -2604,14 +2611,8 @@ impl<'a> Drawer<'a> {
                 self.canvas.restore();
             }
             Op::CustomEffect if !self.cast && self.custom_effect(node.id) => {}
-            // Blurred, but neither bent nor lit, as Vello has it
             Op::Glass if !self.cast && (node.child.is_some() || self.composited(node).is_some()) => {
-                self.approximate("glass");
-                let sigma = draw::tent_sigma(finite(ext.blur_radius) as f64);
-                match sigma > 0.0 {
-                    true => self.blur(node, sigma, bounds.with_outset((3.0 * sigma, 3.0 * sigma))),
-                    false => self.blurred(node),
-                }
+                self.glass(node, bounds);
             }
             Op::CustomEffect | Op::CustomEffectFill | Op::Glass => {
                 // Drawn without the effect until it's run, or where it can't
@@ -3003,6 +3004,7 @@ impl<'a> Drawer<'a> {
                 if idle && !self.fresh && !self.tree.info(color).bounds.is_some_and(|under| bounds.intersect(under)) {
                     return;
                 }
+                self.glass_of = Some(alpha).filter(|_| op == MaskOpType::Glass);
                 // One with nothing under it but other planes has no bounds
                 let draw = |this: &mut Self| match &blurred {
                     Some(node) => this.op(node, bounds),
@@ -3409,6 +3411,143 @@ impl<'a> Drawer<'a> {
         self.canvas.restore();
         self.canvas.restore();
         self.fresh = fresh;
+    }
+
+    /// What's under glass `node`, blurred, bent and lit along its edge
+    fn glass(&mut self, node: &Node, bounds: Rect) {
+        if self.bent(node, bounds).is_none() {
+            self.approximate("glass");
+            let sigma = draw::tent_sigma(finite(node.ext().blur_radius) as f64);
+            match sigma > 0.0 {
+                true => self.blur(node, sigma, bounds.with_outset((3.0 * sigma, 3.0 * sigma))),
+                false => self.blurred(node),
+            }
+        }
+    }
+
+    /// What `draw` draws over `area` of the plane, blurred by `sigma`, on
+    /// `base`, in an image as `like` is, as a shader in the plane's space
+    fn apart(&mut self, like: (Rect, f32), sigma: f32, base: Color4f, draw: impl FnOnce(&mut Drawer)) -> Option<skia_safe::Shader> {
+        let (area, scale) = like;
+        let size = ((area.width() * scale).ceil() as i32 + 1, (area.height() * scale).ceil() as i32 + 1);
+        let mut surface = self.canvas.new_surface(&self.canvas.image_info().with_dimensions(size), None)?;
+        let mut to_image = Matrix::scale((scale, scale));
+        to_image.pre_translate((-area.left, -area.top));
+        let canvas = surface.canvas();
+        canvas.clear(base);
+        canvas.concat(&to_image);
+        let mut paint = Paint::default();
+        if sigma > 0.0 {
+            paint.set_image_filter(draw::wide_blur(sigma, scale, None, None));
+        }
+        canvas.save_layer(&SaveLayerRec::default().bounds(&area).paint(&paint));
+        let from_screen = self.canvas.local_to_device_as_3x3().invert()?;
+        let mut inner = Drawer::new(self.tree, self.images, self.kit, canvas, self.px);
+        (inner.aa, inner.hard, inner.draft, inner.page) = (self.aa, self.hard, self.draft, self.page);
+        (inner.depth, inner.patterns, inner.facing, inner.fitted) = (self.depth, self.patterns, self.facing, self.fitted);
+        inner.behind = self.behind.clone().map(|behind| spatial::Behind { m: Matrix::concat(&Matrix::concat(&to_image, &from_screen), &behind.m), ..behind });
+        draw(&mut inner);
+        self.missing_images.append(&mut inner.missing_images);
+        self.sharper_images.append(&mut inner.sharper_images);
+        self.used_images.append(&mut inner.used_images);
+        self.bigger_images.append(&mut inner.bigger_images);
+        self.approximate_reason = self.approximate_reason.take().or(inner.approximate_reason.take());
+        self.counts += inner.counts;
+        drop(inner);
+        canvas.restore();
+        let linear = SamplingOptions::new(FilterMode::Linear, MipmapMode::None);
+        surface.image_snapshot().to_shader((TileMode::Decal, TileMode::Decal), linear, &to_image.invert()?)
+    }
+
+    /// Glass `node`: what's under it's drawn into an image as sharp as it
+    /// shows, blurred, and each of the screen's pixels takes from that what's
+    /// seen there. Drawn in a layer of the plane it's in, which Skia then
+    /// stretches over the screen, its edge would be jagged
+    fn bent(&mut self, node: &Node, bounds: Rect) -> Option<()> {
+        let look = GlassLook::of(node);
+        let masked = self.glass_of.take();
+        let shape = match glass_shaped(node) {
+            true => Some(node.ext().fill_index.or(masked)?),
+            false => None,
+        };
+        let effect = self.kit.glass(shape.is_none().then(|| look.even() && look.smoothings[0] <= 0.0))?;
+        let sigma = draw::tent_sigma(finite(node.ext().blur_radius) as f64);
+        let space = Self::effect_space(node);
+        let back = space.invert()?;
+        let m = self.canvas.local_to_device_as_3x3();
+        let from_screen = m.invert()?;
+        let stretch = space.scale_x().hypot(space.skew_y()).max(space.skew_x().hypot(space.scale_y()));
+        let aside = shape.map_or(0.0, |_| look.slope_step());
+        let reach = (look.distance * look.intensity.abs().max(1.0) * (1.0 + look.dispersion) + aside) * stretch + 3.0 * sigma;
+        let Some(clip) = self.canvas.device_clip_bounds() else { return Some(()) };
+        let mut area = from_screen.map_rect(Rect::from(clip).with_outset((2.0, 2.0))).0;
+        if !area.is_finite() {
+            area = bounds;
+        } else if !area.intersect(bounds) {
+            return Some(());
+        }
+        let area = area.with_outset((reach, reach));
+        let scale = self.device_scale().min(MOST_UNDER_GLASS / area.width().max(area.height()));
+        // Under what a composition's drawn so far Figma has the page already,
+        // so its colors are split there too
+        let clear = Color4f::new(0.0, 0.0, 0.0, 0.0);
+        let base = self.page.filter(|_| self.composited(node).is_some()).unwrap_or(clear);
+        let mut from = vec![self.apart((area, scale), sigma, base, |inner| inner.blurred(node))?.into()];
+        if let Some(shape) = shape {
+            // How high it is, and its bevel
+            for reach in [look.distance * 0.5, look.bevel] {
+                let sigma = draw::tent_sigma((reach * stretch) as f64);
+                from.push(self.apart((area, scale), sigma, clear, |inner| inner.cast_with(shape))?.into());
+            }
+        }
+
+        let shown = Matrix::concat(&self.ctm(), &space);
+        let light = node.ext().light_angle.filter(|angle| angle.is_finite()).unwrap_or(0.0).to_radians() - shown.skew_y().atan2(shown.scale_x()) + std::f32::consts::FRAC_PI_2;
+        let values = |m: &Matrix| {
+            let mut values = [0.0f32; 9];
+            m.get_9(&mut values);
+            values
+        };
+        // Column by column, as shaders have them
+        let columns = |m: &Matrix| {
+            let v = values(m);
+            [v[0], v[3], v[6], v[1], v[4], v[7], v[2], v[5], v[8]]
+        };
+        let to_layer = values(&back);
+        let mut data = vec![0u8; effect.uniform_size()];
+        let uniforms: [(&str, &[f32]); 16] = [
+            ("to_layer", &[to_layer[0], to_layer[3], to_layer[1], to_layer[4]]),
+            ("to_layer_at", &[to_layer[2] - look.half_size[0], to_layer[5] - look.half_size[1]]),
+            ("half_size", &look.half_size),
+            ("radii", &look.radii),
+            ("smoothings", &look.smoothings),
+            ("light", &[light.cos(), light.sin()]),
+            ("strength", &[look.strength]),
+            ("splay", &[look.splay]),
+            ("far", &[look.distance]),
+            ("intensity", &[look.intensity]),
+            ("bevel", &[look.bevel]),
+            ("dispersion", &[look.dispersion]),
+            ("even", &[look.even() as u8 as f32]),
+            ("alone", &[self.page.is_none() as u8 as f32]),
+            ("to_screen", &columns(&m)),
+            ("from_screen", &columns(&from_screen)),
+        ];
+        for (name, values) in uniforms {
+            // One the shader has no use for isn't there
+            let Some(uniform) = effect.uniforms().iter().find(|uniform| uniform.name() == name) else { continue };
+            for (i, value) in values.iter().enumerate() {
+                data.get_mut(uniform.offset() + 4 * i..uniform.offset() + 4 * i + 4)?.copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        let shader = effect.make_shader(Data::new_copy(&data), &from, None)?;
+        let mut paint = Paint::default();
+        paint.set_anti_alias(false);
+        paint.set_shader(shader);
+        let pixel = 1.0 / self.device_scale().max(1e-6);
+        self.canvas.draw_rect(bounds.with_outset((pixel, pixel)), &paint);
+        super::emit::fill_rect(self.canvas, &bounds, Color4f::new(0.5, 0.5, 0.5, 1.0));
+        Some(())
     }
 
     /// The node's effect space: where its source node is in the node's own

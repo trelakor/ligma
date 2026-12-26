@@ -5022,20 +5022,7 @@ impl<'a> Encoder<'a> {
         let ext = node.ext();
         let space = tree::Drawer::effect_space(node);
         let number = |value: Option<f32>| value.filter(|value| value.is_finite()).unwrap_or(0.0);
-        let corners = ext.glass_rect_corner_info.as_ref();
-        let each = |values: Option<&Vec<f32>>| std::array::from_fn(|i| values.and_then(|values| values.get(i).or(values.first())).copied().filter(|v| v.is_finite()).unwrap_or(0.0));
-        let look = GlassLook {
-            half_size: ext.rect_center_point.unwrap_or([0.0, 0.0]),
-            radii: each(corners.map(|corners| &corners.corner_radii)),
-            smoothings: each(corners.map(|corners| &corners.corner_smoothings)),
-            light: [0.0, 0.0],
-            strength: number(ext.light_intensity),
-            splay: number(ext.splay),
-            distance: number(ext.refraction_distance).max(0.0),
-            intensity: number(ext.refraction_intensity),
-            bevel: number(ext.bevel_size),
-            dispersion: number(ext.chromatic_aberration).max(0.0),
-        };
+        let look = GlassLook::of(node);
         #[cfg(test)]
         let look = match DEEP.load(std::sync::atomic::Ordering::Relaxed) {
             0 => look,
@@ -5272,7 +5259,19 @@ impl<'a> Encoder<'a> {
         let layers = behind.as_ref().map(|behind| (Matrix::concat(&to_matrix(turn.inverse()), &behind.m), behind.layers().iter().map(|layer| layer.bounds).reduce(Rect::join2)));
         let layers = layers.and_then(|(to_frame, bounds)| Some(mapped(&to_frame, bounds?)));
         let reach = reach.map(frect).into_iter().chain(layers).reduce(|all, rect| all.union(rect)).unwrap_or_default();
+        // Under what a composition's drawn so far Figma has the page already,
+        // so glass splits its colors there too. Nothing in it blends with it
+        let room = spread / self.scale().max(1e-6);
+        let under = Some(bounds.with_outset((room, room))).filter(|_| glass && behind.is_some());
+        if let Some(under) = under {
+            self.page(under);
+        }
+        let reach = under.map(frect).into_iter().fold(reach, |all, rect| all.union(rect));
+        let layer = under.is_some_and(|under| self.push(BlendMode::default(), 1.0, under));
         self.blurs(child, behind);
+        if layer {
+            self.pop();
+        }
         (self.fresh, self.layered) = was;
         self.soft = soft;
         self.view = view;

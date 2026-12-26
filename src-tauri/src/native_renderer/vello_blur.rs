@@ -1031,6 +1031,26 @@ pub struct GlassLook {
 }
 
 impl GlassLook {
+    /// That of glass `node`, but for where its light's from
+    pub fn of(node: &super::rt::Node) -> Self {
+        let ext = node.ext();
+        let number = |value: Option<f32>| value.filter(|value| value.is_finite()).unwrap_or(0.0);
+        let corners = ext.glass_rect_corner_info.as_ref();
+        let each = |values: Option<&Vec<f32>>| std::array::from_fn(|i| values.and_then(|values| values.get(i).or(values.first())).copied().filter(|v| v.is_finite()).unwrap_or(0.0));
+        GlassLook {
+            half_size: ext.rect_center_point.unwrap_or([0.0, 0.0]),
+            radii: each(corners.map(|corners| &corners.corner_radii)),
+            smoothings: each(corners.map(|corners| &corners.corner_smoothings)),
+            light: [0.0, 0.0],
+            strength: number(ext.light_intensity),
+            splay: number(ext.splay),
+            distance: number(ext.refraction_distance).max(0.0),
+            intensity: number(ext.refraction_intensity),
+            bevel: number(ext.bevel_size),
+            dispersion: number(ext.chromatic_aberration).max(0.0),
+        }
+    }
+
     /// Whether its corners are all the same
     pub fn even(&self) -> bool {
         self.radii.iter().all(|r| *r == self.radii[0]) && self.smoothings.iter().all(|s| *s == self.smoothings[0])
