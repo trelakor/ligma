@@ -279,26 +279,37 @@
   // type, stops and handles are kept as a gradient paint (`def.paint`), so
   // switching grain off gives Figma's own gradient back as it was
 
-  // Its handles, `from` and `to` in the layer's box, 0 to 1: a linear
-  // one's start and end, the others' center and edge
+  // Its handles in the layer's box, 0 to 1, as Figma's: `from` and `to` a
+  // linear one's start and end, the others' center and edge, and `w` the
+  // width of the others, so a radial one can be an ellipse
   const LINEAR = "GRADIENT_LINEAR";
   const handlesOf = (paint) => {
     const [[a, c, e], [b, d, f]] = paint.gradientTransform;
     const det = a * d - b * c || 1;
     const back = (gx, gy) => ({ x: (d * (gx - e) - c * (gy - f)) / det, y: (a * (gy - f) - b * (gx - e)) / det });
-    return paint.type === LINEAR ? { from: back(0, 0.5), to: back(1, 0.5) } : { from: back(0.5, 0.5), to: back(1, 0.5) };
+    return paint.type === LINEAR ? { from: back(0, 0.5), to: back(1, 0.5), w: back(0, 1) } : { from: back(0.5, 0.5), to: back(1, 0.5), w: back(0.5, 1) };
   };
-  // And back: the transform that puts `from` and `to` there, square to the
-  // line between them in the layer's box, as Figma's own handles leave it
-  const transformOf = (type, from, to) => {
-    const [dx, dy] = [to.x - from.x || 1e-6, to.y - from.y];
-    const det = dx * dx + dy * dy;
-    const rows = [
-      [dx / det, dy / det, -(dx * from.x + dy * from.y) / det],
-      [-dy / det, dx / det, (dy * from.x - dx * from.y) / det],
-    ];
-    if (type === LINEAR) return [rows[0], [rows[1][0], rows[1][1], rows[1][2] + 0.5]];
-    return rows.map((row) => [row[0] / 2, row[1] / 2, row[2] / 2 + 0.5]);
+  // And back: the transform that puts the handles there
+  const transformOf = (type, { from, to, w }) => {
+    const [ux, uy] = [to.x - from.x, to.y - from.y];
+    let [vx, vy] = [w.x - from.x, w.y - from.y];
+    if (Math.abs(ux * vy - vx * uy) < 1e-9) [vx, vy] = [-uy || 1e-6, ux];
+    const det = ux * vy - vx * uy;
+    const s = [vy / det, -vx / det, -(vy * from.x - vx * from.y) / det];
+    const t = [-uy / det, ux / det, -(-uy * from.x + ux * from.y) / det];
+    const half = (row) => [row[0] / 2, row[1] / 2, row[2] / 2 + 0.5];
+    return type === LINEAR ? [s, half(t)] : [half(s), half(t)];
+  };
+  // The width handle square to the line from `from` to `to` in the layer's
+  // own units, `ratio` times as long as that line
+  const square = (from, to, ratio, W, H) => {
+    const [ux, uy] = [(to.x - from.x) * W, (to.y - from.y) * H];
+    return { x: from.x + (-uy * ratio) / W, y: from.y + (ux * ratio) / H };
+  };
+  const ratioOf = ({ from, to, w }, W, H) => {
+    const [ux, uy] = [(to.x - from.x) * W, (to.y - from.y) * H];
+    const [vx, vy] = [(w.x - from.x) * W, (w.y - from.y) * H];
+    return (ux * vy - uy * vx) / (ux * ux + uy * uy || 1) || 1;
   };
 
   // Left by an earlier Ligma, which put a grainy gradient's own gradient
@@ -354,13 +365,33 @@
     ];
   };
 
+  // And back: a gradient of `type` through the two points furthest apart,
+  // each point a stop where it falls along the line between them
+  const paintFromPoints = (def, type) => {
+    const { points, w: W, h: H } = def;
+    let pair = [0, 1];
+    let far = -1;
+    for (let i = 0; i < points.length; i++) {
+      for (let j = i + 1; j < points.length; j++) {
+        const d = Math.hypot((points[i].x - points[j].x) * W, (points[i].y - points[j].y) * H);
+        if (d > far) [far, pair] = [d, [i, j]];
+      }
+    }
+    const [from, to] = pair.map((i) => ({ x: points[i].x, y: points[i].y }));
+    const [ux, uy] = [(to.x - from.x) * W, (to.y - from.y) * H];
+    const length = ux * ux + uy * uy || 1;
+    const gradientStops = points
+      .map(({ x, y, color }) => ({ position: clamp((((x - from.x) * W * ux + (y - from.y) * H * uy) / length), 0, 1), color: { ...color } }))
+      .sort((p, q) => p.position - q.position);
+    return { type, gradientTransform: transformOf(type, { from, to, w: square(from, to, 1, W, H) }), gradientStops };
+  };
+
   // ---------- The picker ----------
 
   const PICKER = '[data-testid="paint-picker-v2-modal"]';
   const ROW = '[data-testid="paint-panel-color-value-container"]';
   const KEY_PATTERN = /-(\d+)-(\d+)$/;
   const OURS = "[data-ligma-gradient]";
-  const visible = (node) => node.getClientRects().length > 0;
   // The paint whose picker is open, `{ list, index, section }`, as Ligma
   // adjustments find it: its row is marked selected, and names its section
   // and paint in `data-onboarding-key`
@@ -383,67 +414,120 @@
     return paintsOf(node, list)[index] ? { list, index, section: match[1] } : null;
   };
 
+  // Sized and colored as Figma's own gradient editor, measured from it, in
+  // Figma's own color variables so both themes follow
   const S = OURS;
+  const CHECKER = "repeating-conic-gradient(#d9d9d9 0 25%, #fff 0 50%) 0 0 / 8px 8px";
   const style = document.createElement("style");
   style.textContent = `
-    ${S} { font-family: var(--font-family-default, Inter, sans-serif); font-size: 11px; line-height: 16px; letter-spacing: 0.005em; color: var(--color-text); -webkit-font-smoothing: antialiased; cursor: default; user-select: none; }
-    ${S}[data-ligma-gradient="section"] { position: relative; padding: 0 16px 8px; border-top: 1px solid var(--color-border); }
-    ${S}[data-ligma-gradient="section"].busy::before { content: ""; position: absolute; top: -1px; left: 0; right: 0; height: 1px; background: linear-gradient(90deg, transparent, var(--color-bg-brand, #0d99ff), transparent) no-repeat; background-size: 40% 100%; animation: ligma-gradient-busy 900ms linear infinite; }
+    ${S} { font-family: var(--font-family-default, Inter, sans-serif); font-size: 11px; line-height: 16px; letter-spacing: 0.005em; font-weight: 450; color: var(--color-text); -webkit-font-smoothing: antialiased; cursor: default; user-select: none; }
+    ${S}[data-ligma-gradient="section"] { position: relative; padding: 0 0 8px; border-top: 1px solid var(--color-border); }
+    ${S}[data-ligma-gradient="section"].editor { border-top: 0; padding-bottom: 0; }
+    ${S}[data-ligma-gradient="section"].busy::before { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 1px; background: linear-gradient(90deg, transparent, var(--color-bg-brand, #0d99ff), transparent) no-repeat; background-size: 40% 100%; animation: ligma-gradient-busy 900ms linear infinite; }
     @keyframes ligma-gradient-busy { from { background-position: -70% 0; } to { background-position: 170% 0; } }
     @media (prefers-reduced-motion: reduce) { ${S}[data-ligma-gradient="section"].busy::before { animation: none; background: var(--color-bg-brand, #0d99ff); } }
     [data-ligma-gradient-hidden] { display: none !important; }
     ${S} button { font: inherit; color: inherit; cursor: default; }
+    ${S} input { font: inherit; color: inherit; }
+    ${S} input::selection { background: var(--color-bg-selected-strong, #0d99ff66); }
     ${S} [hidden] { display: none !important; }
     ${S} :focus-visible { outline: 1px solid var(--color-border-selected, #0d99ff); outline-offset: -1px; }
-    ${S} .head { display: flex; align-items: center; gap: 4px; height: 40px; }
-    ${S} .head .title { font-weight: 550; white-space: nowrap; }
-    ${S} .tag { margin-left: 4px; padding: 0 4px; border-radius: 4px; box-shadow: inset 0 0 0 1px var(--color-border); color: var(--color-text-secondary); font-weight: 450; white-space: nowrap; }
-    ${S} .head .end { margin-left: auto; display: flex; align-items: center; gap: 4px; }
-    ${S} .text { height: 24px; padding: 0 6px; border: 0; border-radius: 5px; background: none; color: var(--color-text-secondary); white-space: nowrap; }
-    ${S} .text:hover { background: var(--color-bg-hover); color: var(--color-text); }
-    ${S} .switch { position: relative; flex: none; width: 24px; height: 14px; padding: 0; border: 0; border-radius: 7px; background: var(--color-bg-tertiary, #ffffff33); box-shadow: inset 0 0 0 1px var(--color-border); }
-    ${S} .switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 10px; height: 10px; border-radius: 5px; background: var(--color-icon, #fff); transition: transform 120ms; }
-    ${S} .switch[aria-checked="true"] { background: var(--color-bg-brand, #0d99ff); box-shadow: none; }
-    ${S} .switch[aria-checked="true"]::after { transform: translateX(10px); background: #fff; }
-    ${S} .row { display: grid; grid-template-columns: 64px 1fr 52px; column-gap: 4px; align-items: center; height: 32px; }
-    ${S} .label { color: var(--color-text-secondary); white-space: nowrap; overflow: hidden; }
-    ${S} .label.scrub { align-self: stretch; display: flex; align-items: center; cursor: ew-resize; }
-    ${S} .value { width: 100%; height: 24px; box-sizing: border-box; padding: 0 4px; border: 0; border-radius: 5px; outline: 0; background: none; box-shadow: inset 0 0 0 1px transparent; color: var(--color-text); font: inherit; font-variant-numeric: tabular-nums; text-align: right; }
-    ${S} .value:hover { box-shadow: inset 0 0 0 1px var(--color-border); }
-    ${S} .value:focus { box-shadow: inset 0 0 0 1px var(--color-border-selected, #0d99ff); }
+    ${S} .icon { display: grid; place-items: center; flex: none; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 5px; background: none; color: var(--color-icon); }
+    ${S} .icon svg path { fill: currentColor; }
+    ${S} .icon:hover { background: var(--color-bg-hover); }
+    ${S} .icon[disabled] { opacity: 0.3; background: none; }
+    ${S} .typerow { display: flex; align-items: center; height: 48px; padding: 0 8px 0 16px; }
+    ${S} .select { display: flex; align-items: center; width: 96px; height: 24px; box-sizing: border-box; padding: 0 0 0 7px; border: 1px solid var(--color-border, #444); border-radius: 5px; background: var(--color-bg, #2c2c2c); text-align: left; }
+    ${S} .select span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    ${S} .select svg { flex: none; }
+    ${S} .select svg path { fill: var(--color-icon); }
+    ${S} .select:hover, ${S} .select[aria-expanded="true"] { border-color: var(--color-border-strong, #555); }
+    ${S} .actions { display: flex; gap: 4px; margin-left: auto; }
+    ${S} .gctl { position: relative; height: 56px; touch-action: none; outline: 0; }
+    ${S} .ramp { position: absolute; left: 16px; top: 16px; width: 208px; height: 32px; border-radius: 5px; overflow: hidden; background: ${CHECKER}; }
+    ${S} .ramp div { position: absolute; inset: 0; box-shadow: inset 0 0 0 1px rgb(0 0 0 / 0.1); border-radius: 5px; }
+    ${S} .holder { position: absolute; top: 0; width: 24px; height: 30px; margin-left: -12px; }
+    ${S} .holder .box { position: relative; width: 24px; height: 24px; border-radius: 5px; background: var(--color-bg-secondary, #383838); }
+    ${S} .holder .box i { position: absolute; left: 5px; top: 5px; width: 14px; height: 14px; box-sizing: border-box; border: 1px solid rgb(255 255 255 / 0.1); border-radius: 2px; background: ${CHECKER}; overflow: hidden; }
+    ${S} .holder .box i b { position: absolute; inset: 0; }
+    ${S} .holder .arrow { position: absolute; left: 6px; top: 24px; width: 0; height: 0; border: 6px solid transparent; border-top-color: var(--color-bg-secondary, #383838); border-bottom: 0; }
+    ${S} .holder.on { z-index: 1; }
+    ${S} .holder.on .box { background: var(--color-bg-brand, #0c8ce9); }
+    ${S} .holder.on .arrow { border-top-color: var(--color-bg-brand, #0c8ce9); }
+    ${S} .gctl:focus-visible .holder.on .box { box-shadow: 0 0 0 1px var(--color-bg), 0 0 0 2px var(--color-border-selected, #0d99ff); }
+    ${S} .head { display: flex; align-items: center; height: 32px; padding: 0 8px 0 16px; margin-bottom: 4px; }
+    ${S} .head .title { flex: 1; font-weight: 550; white-space: nowrap; display: flex; align-items: center; gap: 8px; }
+    ${S} .head .end { display: flex; align-items: center; gap: 4px; }
+    ${S} .tag { padding: 0 4px; border-radius: 4px; box-shadow: inset 0 0 0 1px var(--color-border); color: var(--color-text-secondary); font-weight: 450; }
+    ${S} .grain { border-top: 1px solid var(--color-border); margin-top: 8px; padding: 4px 0 8px; }
+    ${S} .grain .head { height: 40px; margin: 0; }
+    ${S} .srow { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 8px 0 16px; outline: 0; }
+    ${S} .srow.on { background: var(--color-bg-selected, #394360); }
+    ${S} .field { width: 48px; height: 24px; box-sizing: border-box; padding: 0 0 0 8px; border: 1px solid var(--color-bg-secondary, #383838); border-radius: 5px; outline: 0; background: var(--color-bg-secondary, #383838); font-variant-numeric: tabular-nums; text-align: left; }
+    ${S} .field:hover { border-color: var(--color-border-strong, #555); }
+    ${S} .field:focus { border-color: var(--color-border-selected, #0d99ff); }
+    ${S} .combo { display: flex; align-items: center; width: 128px; height: 24px; box-sizing: border-box; border: 1px solid var(--color-bg-secondary, #383838); border-radius: 5px; background: var(--color-bg-secondary, #383838); }
+    ${S} .combo.wide { width: 184px; }
+    ${S} .combo:hover { border-color: var(--color-border-strong, #555); }
+    ${S} .combo:focus-within { border-color: var(--color-border-selected, #0d99ff); }
+    ${S} .combo input { min-width: 0; height: 22px; padding: 0; border: 0; outline: 0; background: none; font-variant-numeric: tabular-nums; }
+    ${S} .combo .hex { flex: 1; padding-left: 4px; text-transform: uppercase; }
+    ${S} .combo .alpha { flex: none; width: 25px; padding-left: 7px; box-sizing: content-box; border-left: 1px solid transparent; }
+    ${S} .combo:focus-within .alpha { border-left-color: var(--color-border); }
+    ${S} .combo .pct { flex: none; width: 16px; color: var(--color-text-secondary); }
+    ${S} .chit { position: relative; flex: none; width: 16px; height: 16px; margin-left: 3px; padding: 0; border: 0; border-radius: 20%; background: ${CHECKER}; overflow: hidden; }
+    ${S} .chit b { position: absolute; inset: 0; box-shadow: inset 0 0 0 1px rgb(0 0 0 / 0.1); border-radius: inherit; }
+    ${S} .row { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 8px 0 16px; }
+    ${S} .row .label { flex: none; width: 56px; color: var(--color-text-secondary); white-space: nowrap; }
+    ${S} .row .label.scrub { align-self: stretch; display: flex; align-items: center; cursor: ew-resize; }
     html[data-ligma-gradient-scrub], html[data-ligma-gradient-scrub] * { cursor: ew-resize !important; }
-    ${S} .track { position: relative; height: 16px; border-radius: 8px; background: var(--color-bg-secondary); box-shadow: inset 0 0 0 1px var(--color-border); touch-action: none; outline: 0; }
-    ${S} .track .fill { position: absolute; top: 0; bottom: 0; left: 0; border-radius: 8px; background: var(--color-bg-brand, #0d99ff); }
-    ${S} .track .knob { position: absolute; top: 0; width: 16px; height: 16px; margin-left: -8px; border-radius: 8px; background: #fff; box-shadow: 0 0 0 1px rgb(0 0 0 / 0.2), 0 1px 3px rgb(0 0 0 / 0.3); }
-    ${S} .track:focus-visible .knob { outline: 1px solid var(--color-border-selected, #0d99ff); outline-offset: 1px; }
-    ${S} .pad { position: relative; margin: 0 0 4px; border-radius: 5px; box-shadow: 0 0 0 1px var(--color-border); touch-action: none; outline: 0; background: repeating-conic-gradient(#808080 0 25%, #a0a0a0 0 50%) 0 0 / 10px 10px; }
+    ${S} .track { position: relative; flex: 1; height: 24px; touch-action: none; outline: 0; }
+    ${S} .track::before { content: ""; position: absolute; left: 0; right: 0; top: 10px; height: 4px; border-radius: 2px; background: var(--color-bg-secondary, #383838); }
+    ${S} .track .fill { position: absolute; left: 0; top: 10px; height: 4px; border-radius: 2px; background: var(--color-icon-tertiary, #ffffff66); }
+    ${S} .track .knob { position: absolute; top: 6px; width: 12px; height: 12px; margin-left: -6px; box-sizing: border-box; border-radius: 50%; background: #fff; box-shadow: 0 0 0 0.5px rgb(0 0 0 / 0.2), 0 1px 3px rgb(0 0 0 / 0.35); }
+    ${S} .track:focus-visible .knob { box-shadow: 0 0 0 2px var(--color-border-selected, #0d99ff); }
+    ${S} .switch { position: relative; flex: none; width: 24px; height: 14px; padding: 0; border: 0; border-radius: 7px; background: var(--color-bg-tertiary, #ffffff33); }
+    ${S} .switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 10px; height: 10px; border-radius: 5px; background: #fff; transition: transform 120ms; }
+    ${S} .switch[aria-checked="true"] { background: var(--color-bg-brand, #0d99ff); }
+    ${S} .switch[aria-checked="true"]::after { transform: translateX(10px); }
+    ${S} .pad { position: relative; margin: 0 16px 4px; border-radius: 5px; box-shadow: inset 0 0 0 1px var(--color-border); touch-action: none; outline: 0; background: ${CHECKER}; }
     ${S} .pad:focus-visible { box-shadow: 0 0 0 1px var(--color-border-selected, #0d99ff); }
     ${S} .pad canvas { display: block; width: 100%; height: 100%; border-radius: 5px; }
-    ${S} .dot, [data-ligma-gradient="handles"] .dot { position: absolute; width: 14px; height: 14px; margin: -7px 0 0 -7px; box-sizing: border-box; border: 2px solid #fff; border-radius: 50%; box-shadow: 0 0 0 1px rgb(0 0 0 / 0.35), 0 1px 4px rgb(0 0 0 / 0.4); touch-action: none; }
-    ${S} .dot.on, [data-ligma-gradient="handles"] .dot.on { width: 18px; height: 18px; margin: -9px 0 0 -9px; box-shadow: 0 0 0 2px var(--color-border-selected, #0d99ff), 0 1px 4px rgb(0 0 0 / 0.4); }
+    ${S} .note { margin: 0 16px 4px; color: var(--color-text-secondary); }
+    ${S} .pt, [data-ligma-gradient="handles"] .pt { position: absolute; width: 14px; height: 14px; margin: -7px 0 0 -7px; box-sizing: border-box; border: 2px solid #fff; border-radius: 50%; box-shadow: 0 0 0 1px rgb(0 0 0 / 0.3), 0 1px 3px rgb(0 0 0 / 0.35); touch-action: none; }
+    ${S} .pt.on, [data-ligma-gradient="handles"] .pt.on { box-shadow: 0 0 0 2px var(--color-border-selected, #0d99ff), 0 1px 3px rgb(0 0 0 / 0.35); }
     [data-ligma-gradient="handles"] { position: fixed; overflow: hidden; pointer-events: none; }
-    [data-ligma-gradient="handles"] .dot { pointer-events: auto; }
-    [data-ligma-gradient="handles"] canvas { position: absolute; left: 0; top: 0; transform-origin: 0 0; pointer-events: none; }
-    ${S} .color { display: grid; grid-template-columns: 24px 1fr 48px 24px; gap: 4px; align-items: center; height: 32px; }
-    ${S} .swatch { position: relative; width: 16px; height: 16px; margin: 4px; padding: 0; border: 0; border-radius: 3px; box-shadow: inset 0 0 0 1px rgb(0 0 0 / 0.2); overflow: hidden; }
-    ${S} .swatch input { position: absolute; inset: 0; width: 100%; height: 100%; padding: 0; border: 0; opacity: 0; }
-    ${S} .hex { text-align: left; text-transform: uppercase; }
-    ${S} .icon { display: grid; place-items: center; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 5px; background: none; color: var(--color-icon-secondary); }
-    ${S} .icon:hover { background: var(--color-bg-hover); color: var(--color-icon); }
-    ${S} .icon[disabled] { opacity: 0.4; background: none; }
-    ${S} .note { margin: 2px 0 4px; color: var(--color-text-secondary); }
-    ${S} .color.lead { grid-template-columns: 44px 24px 1fr 48px 24px; }
-    ${S} .seg { display: flex; gap: 2px; height: 24px; margin: 0 0 8px; padding: 2px; box-sizing: border-box; border-radius: 6px; background: var(--color-bg-secondary); }
-    ${S} .seg button { flex: 1; min-width: 0; padding: 0 2px; border: 0; border-radius: 4px; background: none; color: var(--color-text-secondary); white-space: nowrap; }
-    ${S} .seg button:hover { color: var(--color-text); }
-    ${S} .seg button[aria-checked="true"] { background: var(--color-bg); color: var(--color-text); box-shadow: 0 0 0 1px var(--color-border); }
-    ${S} .gbar { position: relative; height: 24px; margin: 0 0 4px; border-radius: 5px; touch-action: none; outline: 0; background: repeating-conic-gradient(#808080 0 25%, #a0a0a0 0 50%) 0 0 / 8px 8px; }
-    ${S} .gbar .ramp { position: absolute; inset: 0; border-radius: 5px; box-shadow: inset 0 0 0 1px var(--color-border); }
-    ${S} .gbar:focus-visible { box-shadow: 0 0 0 1px var(--color-border-selected, #0d99ff); }
-    ${S} .gstop { position: absolute; top: 50%; width: 14px; height: 14px; margin: -7px 0 0 -7px; box-sizing: border-box; border: 2px solid #fff; border-radius: 4px; box-shadow: 0 0 0 1px rgb(0 0 0 / 0.35), 0 1px 3px rgb(0 0 0 / 0.35); }
-    ${S} .gstop.on { box-shadow: 0 0 0 2px var(--color-border-selected, #0d99ff), 0 1px 3px rgb(0 0 0 / 0.35); }
+    [data-ligma-gradient="handles"] > * { pointer-events: auto; }
+    [data-ligma-gradient="handles"] canvas.preview { position: absolute; left: 0; top: 0; transform-origin: 0 0; pointer-events: none; }
     [data-ligma-gradient="handles"] svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
-    [data-ligma-gradient="handles"] line { stroke: #fff; stroke-width: 1.5; filter: drop-shadow(0 0 1px rgb(0 0 0 / 0.6)); }
+    [data-ligma-gradient="handles"] svg .line { stroke: #fff; stroke-width: 1; filter: drop-shadow(0 0 1px rgb(0 0 0 / 0.5)); }
+    [data-ligma-gradient="handles"] svg .hit { stroke: transparent; stroke-width: 10; pointer-events: stroke; }
+    [data-ligma-gradient="handles"] .end { position: absolute; width: 8px; height: 8px; margin: -4px 0 0 -4px; border-radius: 50%; background: #fff; box-shadow: 0 0 0 1px rgb(0 0 0 / 0.25), 0 1px 2px rgb(0 0 0 / 0.3); touch-action: none; }
+    [data-ligma-gradient="handles"] .end::before { content: ""; position: absolute; inset: -6px; border-radius: 50%; }
+    [data-ligma-gradient="handles"] .end.on { box-shadow: 0 0 0 1.5px var(--color-border-selected, #0d99ff); }
+    [data-ligma-gradient="handles"] .stop { position: absolute; width: 15px; height: 15px; margin: -7.5px 0 0 -7.5px; box-sizing: border-box; border: 2px solid #fff; border-radius: 2px; transform: rotate(45deg); box-shadow: 0 0 0 1px rgb(0 0 0 / 0.2), 0 1px 3px rgb(0 0 0 / 0.3); touch-action: none; }
+    [data-ligma-gradient="handles"] .stop.on { box-shadow: 0 0 0 1.5px var(--color-border-selected, #0d99ff), 0 1px 3px rgb(0 0 0 / 0.3); }
+    ${S}[data-ligma-gradient="menu"], ${S}[data-ligma-gradient="popover"] { position: fixed; z-index: 2147483000; }
+    ${S}[data-ligma-gradient="menu"] { min-width: 112px; padding: 8px; border-radius: 13px; background: var(--color-bg-menu, #1e1e1e); color: var(--color-text-menu, #fff); box-shadow: var(--elevation-400-menu-panel, 0 2px 5px rgb(0 0 0 / 0.15), 0 10px 16px rgb(0 0 0 / 0.12)); }
+    ${S}[data-ligma-gradient="menu"] .item { display: flex; align-items: center; gap: 4px; height: 24px; padding: 0 16px 0 4px; border-radius: 5px; white-space: nowrap; }
+    ${S}[data-ligma-gradient="menu"] .item:hover { background: var(--color-bg-menu-selected, #0d99ff); }
+    ${S}[data-ligma-gradient="menu"] .item .check { width: 16px; height: 16px; display: grid; place-items: center; }
+    ${S}[data-ligma-gradient="menu"] .item .check path { fill: currentColor; }
+    ${S}[data-ligma-gradient="menu"] .sep { height: 1px; margin: 8px -8px; background: var(--color-border-menu, #ffffff1a); }
+    ${S}[data-ligma-gradient="popover"] { width: 240px; overflow: hidden; border-radius: 13px; background: var(--color-bg); }
+    ${S} .sb { position: relative; height: 240px; touch-action: none; outline: 0; }
+    ${S} .sb::before, ${S} .sb::after { content: ""; position: absolute; inset: 0; }
+    ${S} .sb::before { background: linear-gradient(90deg, #fff, transparent); }
+    ${S} .sb::after { background: linear-gradient(0deg, #000, transparent); }
+    ${S} .sb .knob, ${S} .bar .knob { position: absolute; z-index: 1; width: 12px; height: 12px; margin: -6px 0 0 -6px; box-sizing: border-box; border: 2px solid #fff; border-radius: 50%; box-shadow: 0 0 0 1px rgb(0 0 0 / 0.2), inset 0 0 0 1px rgb(0 0 0 / 0.2); }
+    ${S} .popbody { display: flex; align-items: center; gap: 8px; padding: 12px 16px 16px 8px; }
+    ${S} .bars { flex: 1; display: flex; flex-direction: column; gap: 12px; }
+    ${S} .bar { position: relative; height: 12px; border-radius: 6px; touch-action: none; outline: 0; }
+    ${S} .bar .knob { top: 6px; }
+    ${S} .bar.hue { background: linear-gradient(90deg, #f00, #ff0 16.67%, #0f0 33.33%, #0ff 50%, #00f 66.67%, #f0f 83.33%, #f00); }
+    ${S} .bar.alpha { background: ${CHECKER.replace("8px 8px", "6px 6px")}; }
+    ${S} .bar.alpha i { position: absolute; inset: 0; border-radius: 6px; }
+    ${S} .bar:focus-visible .knob, ${S} .sb:focus-visible .knob { box-shadow: 0 0 0 2px var(--color-border-selected, #0d99ff); }
     ${S}[data-ligma-gradient="option"] { color: inherit; }
     ${S}[data-ligma-gradient="option"]:hover { background: var(--color-bg-menu-selected, #0d99ff); color: var(--color-text-menu, #fff); }
     ${S}[data-ligma-gradient="separator"] { position: absolute; left: 0; right: 0; height: 1px; margin: 0; background: var(--color-border-menu, #ffffff1a); }
@@ -461,30 +545,113 @@
     holder.innerHTML = html;
     return holder.firstChild;
   };
-  const MINUS = '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M7.5 12H16.5" stroke="currentColor" stroke-linecap="round"/></svg>';
+  // Figma's own icons
+  const icon = (d) => `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="${d}"/></svg>`;
+  const MINUS = icon("M18 11.5a.5.5 0 0 1-.5.5h-11a.5.5 0 0 1 0-1h11a.5.5 0 0 1 .5.5");
+  const PLUS = icon("M11.5 6a.5.5 0 0 1 .5.5V11h4.5a.5.5 0 0 1 0 1H12v4.5a.5.5 0 0 1-1 0V12H6.5a.5.5 0 0 1 0-1H11V6.5a.5.5 0 0 1 .5-.5");
+  const CHEVRON = icon("M13.647 10.647a.5.5 0 0 1 .707.707l-2.5 2.5a.5.5 0 0 1-.707 0l-2.5-2.5a.5.5 0 0 1 .707-.707l2.146 2.146z");
+  const FLIP = icon("M14.647 12.647a.5.5 0 0 1 .707 0l2.5 2.5a.5.5 0 0 1 0 .707l-2.5 2.5a.5.5 0 1 1-.707-.707L16.293 16H6.5a.5.5 0 0 1 0-1h9.793l-1.646-1.646a.5.5 0 0 1 0-.707m-6-7a.5.5 0 1 1 .707.707L7.707 8H17.5a.5.5 0 0 1 0 1H7.707l1.647 1.646a.5.5 0 1 1-.708.707l-2.5-2.5a.5.5 0 0 1 0-.707z");
+  const ROTATE = icon("M10.94 9.44a1.5 1.5 0 0 1 2.121 0l3.501 3.5a1.5 1.5 0 0 1 0 2.122l-3.501 3.5a1.5 1.5 0 0 1-2.121 0l-3.5-3.5a1.5 1.5 0 0 1 0-2.122zm1.414.708a.5.5 0 0 0-.707 0l-3.5 3.5a.5.5 0 0 0 0 .707l3.5 3.5a.5.5 0 0 0 .707 0l3.5-3.5a.5.5 0 0 0 0-.707zm-2.828-4.38a3.5 3.5 0 0 1 4.95 0L16 7.293V6a.5.5 0 1 1 1 0v2.5a.5.5 0 0 1-.5.5H14a.5.5 0 0 1 0-1h1.293l-1.525-1.525a2.5 2.5 0 0 0-3.535 0L7.854 8.854a.5.5 0 0 1-.707-.708z");
+  const CHECK = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M12.854 4.646a.5.5 0 0 1 0 .708l-6 6a.5.5 0 0 1-.708 0l-3-3a.5.5 0 1 1 .708-.708L6.5 10.293l5.646-5.647a.5.5 0 0 1 .708 0"/></svg>';
+  const SHUFFLE = icon("M15.646 6.646a.5.5 0 0 1 .708 0l2 2a.5.5 0 0 1 0 .708l-2 2a.5.5 0 0 1-.708-.708L16.793 9.5H15.5a3 3 0 0 0-2.4 1.2l-3.4 4.533A4 4 0 0 1 6.5 16.5h-1a.5.5 0 0 1 0-1h1a3 3 0 0 0 2.4-1.2l3.4-4.533A4 4 0 0 1 15.5 8.5h1.293l-1.147-1.146a.5.5 0 0 1 0-.708M5 8a.5.5 0 0 1 .5-.5h1a4 4 0 0 1 3.2 1.6l.25.333a.5.5 0 0 1-.8.6l-.25-.333A3 3 0 0 0 6.5 8.5h-1A.5.5 0 0 1 5 8m7.85 6.067a.5.5 0 0 1 .7.1l.25.333a3 3 0 0 0 2.4 1.2h1.293l-1.147-1.146a.5.5 0 0 1 .708-.708l2 2a.5.5 0 0 1 0 .708l-2 2a.5.5 0 0 1-.708-.708l1.147-1.146H15.5a4 4 0 0 1-3.2-1.6l-.25-.333a.5.5 0 0 1 .1-.7");
+  const DROPPER = icon("M16.44 6.56a1.5 1.5 0 0 0-2.12 0l-1.97 1.97-.65-.65a.5.5 0 1 0-.7.7l.64.65-4.35 4.35a1.5 1.5 0 0 0-.41.77l-.36 1.79a.5.5 0 0 0 .59.59l1.79-.36a1.5 1.5 0 0 0 .77-.41l4.35-4.35.65.64a.5.5 0 0 0 .7-.7l-.65-.65 1.97-1.97a1.5 1.5 0 0 0 0-2.12zm-4.79 3.08 1.71 1.71-4.35 4.35a.5.5 0 0 1-.26.14l-1.05.21.21-1.05a.5.5 0 0 1 .14-.26z");
+  const iconButton = (html, label, click) => {
+    const button = element("button", { type: "button", className: "icon" }, svg(html));
+    button.setAttribute("aria-label", label);
+    button.title = label;
+    if (click) button.addEventListener("click", click);
+    return button;
+  };
 
   // Presses go through the router below, ahead of Figma: an element with
-  // `press(event)` starts a drag of its own
+  // `press(event)` starts a drag of its own, `end(moved)` once it's let go.
+  // Shift pressed or let go mid-drag moves it again, so snapping follows
+  // the key
   let dragging = null;
+  let lastMove = null;
   const drag = (event, move, end) => {
     event.preventDefault();
     try {
       event.target.setPointerCapture(event.pointerId);
     } catch {}
+    lastMove = event;
     const held = {
-      move,
+      moved: false,
+      move: (event) => {
+        held.moved = true;
+        move(event);
+      },
       end: () => {
         if (dragging !== held) return;
         dragging = null;
-        end?.();
+        end?.(held.moved);
       },
     };
     dragging = held;
     event.target.addEventListener("lostpointercapture", held.end, { once: true });
   };
 
-  // A slider as Figma's, its value in a field beside it, dragged across or
-  // typed in. `set(value, done)`, `done` once it's let go
+  // One menu or popover open at a time, closed by a press anywhere else or
+  // Escape
+  let float = null;
+  let closedBy = null;
+  const openFloat = (next) => {
+    closeFloat();
+    float = next;
+    document.body.append(next.element);
+  };
+  const closeFloat = () => {
+    if (!float) return;
+    const current = float;
+    float = null;
+    current.element.remove();
+    current.closed?.();
+  };
+  // Below `anchor`, or beside the picker, inside the window
+  const place = (box, x, y) => {
+    const { width, height } = box.getBoundingClientRect();
+    box.style.left = `${clamp(x, 8, innerWidth - width - 8)}px`;
+    box.style.top = `${clamp(y, 8, innerHeight - height - 8)}px`;
+  };
+
+  // Figma's fields: Enter takes what's typed, Escape puts back what was
+  // there, up and down arrows step a number
+  const field = (className, label, read, write, step = 0) => {
+    const input = element("input", { type: "text", className, spellcheck: false, autocomplete: "off" });
+    input.setAttribute("aria-label", label);
+    const take = () => {
+      if (!write(input.value)) input.value = read();
+    };
+    input.addEventListener("change", take);
+    input.key = (event) => {
+      if (event.key === "Enter") {
+        take();
+        input.blur();
+        return true;
+      }
+      if (event.key === "Escape") {
+        input.value = read();
+        input.blur();
+        return true;
+      }
+      if (step && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
+        const value = Number.parseFloat(input.value);
+        if (!Number.isFinite(value)) return true;
+        input.value = String(Math.round((value + (event.key === "ArrowUp" ? 1 : -1) * step * (event.shiftKey ? 10 : 1)) * 100) / 100);
+        take();
+        input.select();
+        return true;
+      }
+      return false;
+    };
+    input.show = () => {
+      if (document.activeElement !== input) input.value = read();
+    };
+    return input;
+  };
+
+  // A slider, its value in a field beside it, dragged across or typed in,
+  // or scrubbed by its label. `set(value, done)`, `done` once it's let go
   const slider = (label, { min, max, step = 1, unit = "", def }, get, set) => {
     const track = element("div", { className: "track", tabIndex: 0 });
     track.setAttribute("role", "slider");
@@ -494,7 +661,7 @@
     const round = (value) => clamp(Math.round(value / step) * step, min, max);
     const valueAt = (event) => {
       const box = track.getBoundingClientRect();
-      return round(min + ((event.clientX - box.left - 8) / (box.width - 16)) * (max - min));
+      return round(min + ((event.clientX - box.left - 6) / (box.width - 12)) * (max - min));
     };
     track.press = (event) => {
       track.focus({ preventScroll: true });
@@ -509,22 +676,18 @@
       return true;
     };
     const digits = step < 0.1 ? 2 : step < 1 ? 1 : 0;
-    const field = element("input", { type: "text", className: "value", spellcheck: false, autocomplete: "off" });
-    field.setAttribute("aria-label", label);
-    const typed = () => {
-      const value = Number.parseFloat(field.value);
-      if (Number.isFinite(value)) set(round(value), true);
-      else field.value = `${get().toFixed(digits)}${unit}`;
-    };
-    field.addEventListener("change", typed);
-    field.key = (event) => {
-      if (event.key === "Enter") {
-        typed();
-        field.blur();
+    const value = field(
+      "field",
+      label,
+      () => `${get().toFixed(digits)}${unit}`,
+      (text) => {
+        const number = Number.parseFloat(text);
+        if (!Number.isFinite(number)) return false;
+        set(round(number), true);
         return true;
-      }
-      return false;
-    };
+      },
+      step,
+    );
     const name = element("span", { className: "label scrub" }, label);
     name.press = (event) => {
       const [x, from] = [event.clientX, get()];
@@ -540,13 +703,13 @@
         },
       );
     };
-    const row = element("div", { className: "row" }, name, track, field);
+    const row = element("div", { className: "row" }, name, track, value);
     row.show = () => {
       const at = (get() - min) / (max - min);
-      knob.style.left = `calc(8px + (100% - 16px) * ${at})`;
-      fill.style.width = `calc((100% - 16px) * ${at} + 16px)`;
+      knob.style.left = `calc(6px + (100% - 12px) * ${at})`;
+      fill.style.width = `calc(6px + (100% - 12px) * ${at})`;
       track.setAttribute("aria-valuenow", String(get()));
-      if (document.activeElement !== field) field.value = `${get().toFixed(digits)}${unit}`;
+      value.show();
     };
     return row;
   };
@@ -558,33 +721,201 @@
     button.show = () => button.setAttribute("aria-checked", String(!!get()));
     return button;
   };
-  const head = (title, ...end) => element("div", { className: "head" }, element("span", { className: "title", textContent: title }), element("span", { className: "tag", textContent: "Ligma" }), element("div", { className: "end" }, ...end));
-
-  // Grain's own controls, for both kinds of section
-  const grainControls = (get, set) => {
-    const amount = slider("Amount", { min: 0, max: 100, unit: "%", def: 100 }, () => get().amount, (value, done) => set({ ...get(), amount: value }, done));
-    const size = slider("Size", { min: 0.1, max: 4, step: 0.05, unit: "px", def: 0.25 }, () => get().size, (value, done) => set({ ...get(), size: value }, done));
-    const shuffle = element("button", { type: "button", className: "text", textContent: "Shuffle" });
-    shuffle.title = "Scatter the grain another way";
-    shuffle.addEventListener("click", () => set({ ...get(), seed: (Math.random() * 2 ** 31) | 0 }, true));
-    const box = element("div", {}, amount, size);
-    box.show = () => {
-      box.hidden = !get().on;
-      shuffle.hidden = !get().on;
-      amount.show();
-      size.show();
-    };
-    return { box, shuffle };
-  };
+  const head = (title, ...end) => element("div", { className: "head" }, element("span", { className: "title" }, ...[title].flat()), element("div", { className: "end" }, ...end));
 
   const hex = ({ r, g, b }) => [r, g, b].map((v) => Math.round(clamp(v, 0, 1) * 255).toString(16).padStart(2, "0")).join("").toUpperCase();
   const fromHex = (text) => {
     let digits = text.trim().replace(/^#/, "");
     if (digits.length === 3) digits = [...digits].map((d) => d + d).join("");
+    if (digits.length === 1 || digits.length === 2) digits = digits.padStart(2, digits).repeat(3);
     if (!/^[0-9a-f]{6}$/i.test(digits)) return null;
     return { r: parseInt(digits.slice(0, 2), 16) / 255, g: parseInt(digits.slice(2, 4), 16) / 255, b: parseInt(digits.slice(4, 6), 16) / 255 };
   };
   const css = ({ r, g, b, a = 1 }) => `rgb(${Math.round(r * 255)} ${Math.round(g * 255)} ${Math.round(b * 255)} / ${a})`;
+  // A chit's color as Figma's: solid on the left, at its opacity on the
+  // right, over the checkerboard
+  const alphaSplit = (color) => ((color.a ?? 1) >= 1 ? css(color) : `linear-gradient(90deg, ${css({ ...color, a: 1 })} 50%, ${css(color)} 50%)`);
+  const toHsv = ({ r, g, b }) => {
+    const max = Math.max(r, g, b);
+    const d = max - Math.min(r, g, b);
+    let h = 0;
+    if (d) h = (max === r ? (g - b) / d + 6 : max === g ? (b - r) / d + 2 : (r - g) / d + 4) / 6 % 1;
+    return { h, s: max ? d / max : 0, v: max };
+  };
+  const fromHsv = (h, s, v) => {
+    const f = (n) => {
+      const k = (n + h * 6) % 6;
+      return v - v * s * clamp(Math.min(k, 4 - k), 0, 1);
+    };
+    return { r: f(5), g: f(3), b: f(1) };
+  };
+
+  // ---------- The color picker ----------
+
+  // Figma's color picker, for a stop or point: saturation and brightness,
+  // hue, opacity and the eyedropper. Each move shows at once, over the
+  // canvas too, and goes into the file once it's let go
+  const colorPicker = (anchor, get, set) => {
+    const box = element("div");
+    box.dataset.ligmaGradient = "popover";
+    let hue = toHsv(get()).h;
+    const sb = element("div", { className: "sb", tabIndex: 0 });
+    sb.setAttribute("aria-label", "Saturation and brightness");
+    const sbKnob = sb.appendChild(element("div", { className: "knob" }));
+    const hueBar = element("div", { className: "bar hue", tabIndex: 0 });
+    hueBar.setAttribute("aria-label", "Hue");
+    const hueKnob = hueBar.appendChild(element("div", { className: "knob" }));
+    const alphaBar = element("div", { className: "bar alpha", tabIndex: 0 });
+    alphaBar.setAttribute("aria-label", "Opacity");
+    const alphaFill = alphaBar.appendChild(element("i"));
+    const alphaKnob = alphaBar.appendChild(element("div", { className: "knob" }));
+    const dropper = iconButton(DROPPER, "Pick color", async () => {
+      if (!window.EyeDropper) return;
+      try {
+        const { sRGBHex } = await new window.EyeDropper().open();
+        const color = fromHex(sRGBHex);
+        if (color) {
+          hue = toHsv(color).h;
+          set({ ...get(), ...color }, true);
+        }
+      } catch {}
+    });
+    dropper.hidden = !window.EyeDropper;
+    box.append(sb, element("div", { className: "popbody" }, dropper, element("div", { className: "bars" }, hueBar, alphaBar)));
+
+    const within = (event, node) => {
+      const r = node.getBoundingClientRect();
+      return [clamp((event.clientX - r.left) / r.width, 0, 1), clamp((event.clientY - r.top) / r.height, 0, 1)];
+    };
+    const color = () => get();
+    const hsvNow = () => {
+      const now = toHsv(color());
+      return { ...now, h: now.s > 0 && now.v > 0 ? now.h : hue };
+    };
+    const put = (h, s, v, done) => {
+      hue = h;
+      set({ ...color(), ...fromHsv(h, s, v) }, done);
+    };
+    const bind = (node, apply) => {
+      node.press = (event) => {
+        node.focus({ preventScroll: true });
+        apply(within(event, node), false);
+        drag(event, (event) => apply(within(event, node), false), () => apply(null, true));
+      };
+    };
+    bind(sb, (at, done) => {
+      const { h, s, v } = hsvNow();
+      at ? put(h, at[0], 1 - at[1], done) : put(h, s, v, done);
+    });
+    bind(hueBar, (at, done) => {
+      const { h, s, v } = hsvNow();
+      put(at ? Math.min(at[0], 0.9999) : h, s, v, done);
+    });
+    bind(alphaBar, (at, done) => set({ ...color(), a: at ? Math.round(at[0] * 100) / 100 : color().a ?? 1 }, done));
+    const nudge = (node) => (event) => {
+      const by = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] }[event.key];
+      if (!by) return false;
+      const k = event.shiftKey ? 0.1 : 0.01;
+      const { h, s, v } = hsvNow();
+      if (node === sb) put(h, clamp(s + by[0] * k, 0, 1), clamp(v + by[1] * k, 0, 1), true);
+      else if (node === hueBar) put(clamp(h + by[0] * k, 0, 0.9999), s, v, true);
+      else set({ ...color(), a: clamp(Math.round(((color().a ?? 1) + by[0] * k) * 100) / 100, 0, 1) }, true);
+      return true;
+    };
+    for (const node of [sb, hueBar, alphaBar]) node.key = nudge(node);
+
+    box.show = () => {
+      const { h, s, v } = hsvNow();
+      const c = color();
+      sb.style.background = css({ ...fromHsv(h, 1, 1), a: 1 });
+      sbKnob.style.left = `${s * 100}%`;
+      sbKnob.style.top = `${(1 - v) * 100}%`;
+      sbKnob.style.background = css({ ...c, a: 1 });
+      hueKnob.style.left = `calc(6px + (100% - 12px) * ${h})`;
+      hueKnob.style.background = css({ ...fromHsv(h, 1, 1), a: 1 });
+      alphaFill.style.background = `linear-gradient(90deg, ${css({ ...c, a: 0 })}, ${css({ ...c, a: 1 })})`;
+      alphaKnob.style.left = `calc(6px + (100% - 12px) * ${c.a ?? 1})`;
+      alphaKnob.style.background = css(c);
+    };
+    const pop = {
+      element: box,
+      anchor,
+      show: box.show,
+      closed: () => {
+        if (colorOpen === pop) colorOpen = null;
+      },
+    };
+    openFloat(pop);
+    colorOpen = pop;
+    // Beside the picker, level with what opened it, as Figma's
+    const picker = anchor.closest(PICKER)?.getBoundingClientRect();
+    const at = anchor.getBoundingClientRect();
+    const shell = anchor.closest(PICKER);
+    if (shell) box.style.boxShadow = getComputedStyle(shell).boxShadow;
+    box.show();
+    const width = 240;
+    const left = picker ? (picker.left - width - 8 >= 8 ? picker.left - width - 8 : picker.right + 8) : at.left;
+    place(box, left, at.top - 120);
+    return pop;
+  };
+  let colorOpen = null;
+  // A chit that opens it, or closes it again
+  const chitFor = (what, get, set) => {
+    const chit = element("button", { type: "button", className: "chit" }, element("b"));
+    chit.setAttribute("aria-label", `${what} color`);
+    chit.press = (event) => {
+      event.preventDefault();
+      chit.picks?.();
+      if (closedBy === chit) return;
+      colorPicker(chit, get, set);
+    };
+    chit.show = () => {
+      chit.firstChild.style.background = alphaSplit(get());
+    };
+    return chit;
+  };
+
+  // ---------- The type menu, as Figma's ----------
+
+  const typeMenu = (anchor, options, current, choose) => {
+    const box = element("div");
+    box.dataset.ligmaGradient = "menu";
+    box.setAttribute("role", "menu");
+    for (const option of options) {
+      if (!option) {
+        box.append(element("div", { className: "sep" }));
+        continue;
+      }
+      const [id, text] = option;
+      const item = box.appendChild(element("div", { className: "item" }, element("span", { className: "check" }, id === current ? svg(CHECK) : null), element("span", { textContent: text })));
+      item.setAttribute("role", "menuitemradio");
+      item.setAttribute("aria-checked", String(id === current));
+      item.press = (event) => {
+        event.preventDefault();
+        closeFloat();
+        if (id !== current) choose(id);
+      };
+    }
+    anchor.setAttribute("aria-expanded", "true");
+    openFloat({ element: box, anchor, closed: () => anchor.setAttribute("aria-expanded", "false") });
+    const at = anchor.getBoundingClientRect();
+    place(box, at.left - 8, at.bottom + 4);
+  };
+  const typeSelect = (options, get, choose) => {
+    const label = element("span");
+    const button = element("button", { type: "button", className: "select" }, label, svg(CHEVRON));
+    button.setAttribute("aria-label", "Paint type");
+    button.setAttribute("aria-haspopup", "menu");
+    button.press = (event) => {
+      event.preventDefault();
+      if (closedBy === button) return;
+      typeMenu(button, options, get(), choose);
+    };
+    button.show = () => {
+      label.textContent = options.find((option) => option?.[0] === get())?.[1] ?? "";
+    };
+    return button;
+  };
 
   // ---------- Editing ----------
 
@@ -593,10 +924,10 @@
   // editor's `def` is ahead of the file while something's dragged
   let edit = null;
 
-  // Each change puts a new image in: quick small ones while a control
-  // moves, the full one once it stops. One at a time, the latest wins
-  const request = (current, def, quick = performance.now() - (current.changedAt ?? -1e9) < 350) => {
-    current.changedAt = performance.now();
+  // Each change puts a new image in, one at a time, the latest winning.
+  // Where the canvas can show it drawn over the layer, that's all a change
+  // does until it's let go. Elsewhere quick small images go in meanwhile
+  const request = (current, def, quick = false) => {
     current.quick = quick;
     current.want = def;
     current.sig = signature(def);
@@ -629,7 +960,7 @@
         }
       }
     } catch (error) {
-      api()?.notify(String(error?.message ?? error).includes("too") ? "Couldn't keep the gradient on the layer" : "Couldn't make the gradient", { error: true, timeout: 2500 });
+      api()?.notify(String(error?.message ?? error).includes("too") ? "Couldn't keep the gradient on the layer" : "Couldn't make the gradient, try a smaller grain or layer", { error: true, timeout: 3000 });
     } finally {
       current.busy = false;
       current.ui?.classList.remove("busy");
@@ -652,12 +983,17 @@
     node[list] = paints;
     keepMade(node, made);
     current.hash = hash;
+    if (!maxSide) {
+      current.fileSig = signature(def);
+      current.fileAt = performance.now();
+    }
     return true;
   };
   const finish = async (current) => {
     if (!current || current.ended) return;
     current.ended = true;
     clearTimeout(current.fullTimer);
+    if (colorOpen || float?.anchor?.closest?.(OURS)) closeFloat();
     current.ui?.cleanup?.();
     current.ui?.remove();
     // A quick image still showing gets its full one
@@ -692,7 +1028,7 @@
       figma.commitUndo();
       return true;
     } catch {
-      figma.notify("Couldn't make the gradient", { error: true, timeout: 2500 });
+      figma.notify("Couldn't make the gradient, try a smaller grain or layer", { error: true, timeout: 3000 });
       return false;
     } finally {
       dropLoader(loader);
@@ -705,23 +1041,33 @@
     if (!gradient(source)) return;
     replace(node, list, index, { kind: "grain", paint: strip(source), grain: { ...GRAIN(), on: true }, w: node.width, h: node.height }, source);
   };
-  // And off: Figma's own gradient back, as the editor left it
-  const grainOff = async (current) => {
+  // An open grainy or multi-point gradient made into something else: one
+  // of Figma's gradients, given as its paint, or another of Ligma's, given
+  // as its `def`. The picker then shows that one's editor
+  const become = async (current, next) => {
     const { node, list, index } = current;
     // The last change goes in first, so undo steps stay in order
     while (current.busy) await new Promise((resolve) => setTimeout(resolve, 30));
-    const paints = [...paintsOf(node, list)];
-    const image = paints[index];
-    if (paints[index]?.imageHash !== current.hash) return;
-    paints[index] = { ...current.def.paint, opacity: image.opacity ?? 1, blendMode: image.blendMode ?? "NORMAL", visible: image.visible !== false };
     current.want = null;
     current.quick = false;
-    node[list] = paints;
-    keepMade(node, madeOn(node));
+    if (current.ended) return;
+    if (next.kind) {
+      await putDef(current, { ...next, w: node.width, h: node.height }, 0);
+    } else {
+      const paints = [...paintsOf(node, list)];
+      const image = paints[index];
+      if (image?.imageHash !== current.hash) return;
+      paints[index] = { ...next, opacity: image.opacity ?? 1, blendMode: image.blendMode ?? "NORMAL", visible: image.visible !== false };
+      node[list] = paints;
+      keepMade(node, madeOn(node));
+    }
     try {
       api()?.commitUndo();
     } catch {}
   };
+  // Grain off for a grainy gradient: Figma's own gradient back, as the
+  // editor left it
+  const grainOff = (current) => become(current, { ...current.def.paint });
 
   // ---------- The grain switch, under Figma's gradient stops ----------
 
@@ -730,14 +1076,17 @@
     section.dataset.ligmaGradient = "section";
     const on = toggle("Grain", () => false, () => grainOn(current.node, current.list, current.index));
     on.title = "Make the gradient of grains";
-    section.append(head("Grain", on));
+    const top = head(["Grain", element("span", { className: "tag", textContent: "Ligma" })], on);
+    top.style.height = "40px";
+    top.style.margin = "0";
+    section.append(top);
     section.show = () => on.show();
     return section;
   };
 
-  // ---------- Shared by Ligma's editors ----------
+  // ---------- Over the canvas ----------
 
-  // The canvas's view, for the handles over it
+  // The canvas's view, for what's drawn over it
   const figmaCanvas = () => {
     let best = null;
     let area = 0;
@@ -748,150 +1097,156 @@
     }
     return best;
   };
-  // Handles over the canvas, where the layer is, right after Figma's
-  // canvas in the page, so its panels and the picker stay over them.
-  // `spots()` gives `{ x, y, color, on }` in the layer's box, `press(i,
-  // event)` starts a drag of one, `line` joins the first two
-  const canvasHandles = (current, spots, press, line = false) => {
-    const handles = element("div");
-    handles.dataset.ligmaGradient = "handles";
+
+  // Where the layer's shape is plain enough to draw it over: its own fill,
+  // the top one, on a rectangle, ellipse or empty frame. There, a change
+  // draws at once on a canvas over the layer while its image is made
+  const SHAPES = new Set(["RECTANGLE", "ELLIPSE", "FRAME", "COMPONENT", "INSTANCE"]);
+  const drawable = (current) => {
+    const { node, list, index } = current;
+    try {
+      if (list !== "fills" || !SHAPES.has(node.type)) return false;
+      if ("children" in node && node.children.length) return false;
+      if (node.type === "ELLIPSE" && node.arcData && (node.arcData.innerRadius > 0 || Math.abs(node.arcData.endingAngle - node.arcData.startingAngle - 2 * Math.PI) > 1e-3)) return false;
+      const paints = paintsOf(node, "fills");
+      if (paints.slice(index + 1).some((paint) => paint.visible !== false && (paint.opacity ?? 1) > 0)) return false;
+      return !paints[index]?.blendMode || ["NORMAL", "PASS_THROUGH"].includes(paints[index].blendMode);
+    } catch {
+      return false;
+    }
+  };
+  const PREVIEW_PIXELS = 320_000;
+
+  // Over the canvas, where the layer is, right after Figma's canvas in the
+  // page, so its panels and the picker stay over it: the live drawing of
+  // the gradient, and handles. `paint(view)` places the handles each frame
+  const overlay = (current, paint) => {
+    const root = element("div");
+    root.dataset.ligmaGradient = "handles";
+    const live = root.appendChild(element("canvas", { className: "preview" }));
+    live.hidden = true;
     const NS = "http://www.w3.org/2000/svg";
-    const path = document.createElementNS(NS, "svg");
-    const stroke = document.createElementNS(NS, "line");
-    path.append(stroke);
-    if (line) handles.append(path);
-    const dots = [];
-    // A pointer's place in the layer's box
-    const layerPoint = (event) => {
+    const lines = root.appendChild(document.createElementNS(NS, "svg"));
+    let view = null;
+    const look = () => {
       const figma = api();
       const canvas = figmaCanvas();
-      if (!figma || !canvas) return [0, 0];
+      if (!figma || !canvas || current.node.removed) return null;
       const rect = canvas.getBoundingClientRect();
-      const view = figma.viewport.bounds;
-      const zoom = figma.viewport.zoom;
-      const ax = view.x + (event.clientX - rect.left) / zoom;
-      const ay = view.y + (event.clientY - rect.top) / zoom;
-      const [[a, c, e], [b, d, f]] = current.node.absoluteTransform;
+      return { canvas, rect, bounds: figma.viewport.bounds, zoom: figma.viewport.zoom, t: current.node.absoluteTransform, W: current.node.width, H: current.node.height };
+    };
+    // A point of the layer's box, 0 to 1, on the screen, from the canvas's
+    // corner, and back
+    const toScreen = ({ x, y }) => {
+      const { bounds, zoom, t, W, H } = view;
+      const [[a, c, e], [b, d, f]] = t;
+      return [(a * x * W + c * y * H + e - bounds.x) * zoom, (b * x * W + d * y * H + f - bounds.y) * zoom];
+    };
+    const fromScreen = (sx, sy) => {
+      const { bounds, zoom, t, W, H } = view;
+      const [[a, c, e], [b, d, f]] = t;
+      const [ax, ay] = [bounds.x + sx / zoom, bounds.y + sy / zoom];
       const det = a * d - b * c || 1;
-      return [((d * (ax - e) - c * (ay - f)) / det) / current.node.width, ((a * (ay - f) - b * (ax - e)) / det) / current.node.height];
+      return { x: (d * (ax - e) - c * (ay - f)) / det / W, y: (a * (ay - f) - b * (ax - e)) / det / H };
     };
-    let frame = 0;
-    const place = () => {
-      frame = requestAnimationFrame(place);
-      const figma = api();
-      const canvas = figmaCanvas();
-      if (!figma || !canvas || current.node.removed) return;
-      if (handles.previousElementSibling !== canvas) canvas.after(handles);
-      const rect = canvas.getBoundingClientRect();
-      Object.assign(handles.style, { left: `${rect.left}px`, top: `${rect.top}px`, width: `${rect.width}px`, height: `${rect.height}px` });
-      const view = figma.viewport.bounds;
-      const zoom = figma.viewport.zoom;
-      const [[a, c, e], [b, d, f]] = current.node.absoluteTransform;
-      const { width, height } = current.node;
-      const all = spots();
-      while (dots.length < all.length) {
-        const dot = handles.appendChild(element("div", { className: "dot", tabIndex: -1 }));
-        dot.dataset.ligmaGradient = "dot";
-        dot.press = (event) => {
-          dot.focus({ preventScroll: true });
-          press(dots.indexOf(dot), event);
-        };
-        dot.key = (event) => handles.key?.(event);
-        dots.push(dot);
+    const pointer = (event) => [event.clientX - view.rect.left, event.clientY - view.rect.top];
+
+    // The live drawing, kept until the file shows the same
+    let drawn = "";
+    const drawLive = () => {
+      const now = signature(current.def);
+      const settled = current.fileSig === now && !current.busy && !current.want && !dragging && performance.now() - (current.fileAt ?? 0) > 150;
+      if (!current.drawing || settled || !drawable(current)) {
+        current.drawing = false;
+        live.hidden = true;
+        return;
       }
-      while (dots.length > all.length) dots.pop().remove();
-      const screen = all.map((spot) => [(a * spot.x * width + c * spot.y * height + e - view.x) * zoom, (b * spot.x * width + d * spot.y * height + f - view.y) * zoom]);
-      all.forEach((spot, i) => {
-        const dot = dots[i];
-        dot.style.left = `${screen[i][0]}px`;
-        dot.style.top = `${screen[i][1]}px`;
-        dot.style.background = css(spot.color);
-        dot.classList.toggle("on", !!spot.on);
+      const { zoom, t, W, H, bounds } = view;
+      const [[a, c, e], [b, d, f]] = t;
+      const node = current.node;
+      const screenW = Math.hypot(a, b) * W * zoom * devicePixelRatio;
+      const screenH = Math.hypot(c, d) * H * zoom * devicePixelRatio;
+      const fine = grainOf(current.def.grain).on ? 2 : 1;
+      const scale = Math.min(fine, Math.sqrt(PREVIEW_PIXELS / Math.max(1, screenW * screenH)));
+      const pw = clamp(Math.round(screenW * scale), 2, 4096);
+      const ph = clamp(Math.round(screenH * scale), 2, 4096);
+      const key = `${now}:${pw}:${ph}`;
+      if (key !== drawn) {
+        drawn = key;
+        if (live.width !== pw || live.height !== ph) Object.assign(live, { width: pw, height: ph });
+        live.getContext("2d").putImageData(new ImageData(draw({ ...current.def, w: W, h: H }, pw, ph), pw, ph), 0, 0);
+      }
+      const fill = paintsOf(node, current.list)[current.index];
+      let radius = "0";
+      try {
+        radius = node.type === "ELLIPSE" ? "50%" : ["topLeftRadius", "topRightRadius", "bottomRightRadius", "bottomLeftRadius"].map((key) => `${node[key] ?? 0}px`).join(" ");
+      } catch {}
+      Object.assign(live.style, {
+        width: `${W}px`,
+        height: `${H}px`,
+        borderRadius: radius,
+        opacity: String((fill?.opacity ?? 1) * (node.opacity ?? 1)),
+        transform: `matrix(${a * zoom}, ${b * zoom}, ${c * zoom}, ${d * zoom}, ${(e - bounds.x) * zoom}, ${(f - bounds.y) * zoom})`,
       });
-      if (line && screen.length >= 2) {
-        for (const [name, value] of [["x1", screen[0][0]], ["y1", screen[0][1]], ["x2", screen[1][0]], ["y2", screen[1][1]]]) stroke.setAttribute(name, String(value));
-      }
+      live.hidden = false;
     };
-    frame = requestAnimationFrame(place);
+
+    let frame = 0;
+    const tick = () => {
+      frame = requestAnimationFrame(tick);
+      view = look();
+      if (!view) return;
+      if (root.previousElementSibling !== view.canvas) view.canvas.after(root);
+      Object.assign(root.style, { left: `${view.rect.left}px`, top: `${view.rect.top}px`, width: `${view.rect.width}px`, height: `${view.rect.height}px` });
+      drawLive();
+      paint();
+    };
+    frame = requestAnimationFrame(tick);
     return {
-      element: handles,
-      layerPoint,
+      root,
+      lines,
+      NS,
+      toScreen,
+      fromScreen,
+      pointer,
+      ready: () => !!view,
       cleanup: () => {
         cancelAnimationFrame(frame);
-        handles.remove();
+        root.remove();
       },
     };
   };
-
-  // A color's row: its swatch for the system's picker, hex and opacity,
-  // and a button to remove what it's the color of. `set(color, done)`
-  const colorRow = (what, get, set, remove, lead = null) => {
-    const native = element("input", { type: "color" });
-    const swatch = element("button", { type: "button", className: "swatch" }, native);
-    swatch.setAttribute("aria-label", `${what} color`);
-    native.addEventListener("input", () => {
-      const color = fromHex(native.value);
-      if (color) set({ ...get(), ...color }, false);
-    });
-    native.addEventListener("change", () => set(get(), true));
-    const hexField = element("input", { type: "text", className: "value hex", spellcheck: false, autocomplete: "off" });
-    hexField.setAttribute("aria-label", `${what} color hex`);
-    hexField.addEventListener("change", () => {
-      const color = fromHex(hexField.value);
-      if (color) set({ ...get(), ...color }, true);
-      else row.show();
-    });
-    const alpha = element("input", { type: "text", className: "value", spellcheck: false, autocomplete: "off" });
-    alpha.setAttribute("aria-label", `${what} opacity`);
-    alpha.addEventListener("change", () => {
-      const value = Number.parseFloat(alpha.value);
-      if (Number.isFinite(value)) set({ ...get(), a: clamp(value, 0, 100) / 100 }, true);
-      else row.show();
-    });
-    for (const field of [hexField, alpha]) {
-      field.key = (event) => {
-        if (event.key !== "Enter") return false;
-        field.dispatchEvent(new Event("change"));
-        field.blur();
-        return true;
-      };
-    }
-    const drop = element("button", { type: "button", className: "icon" }, svg(MINUS));
-    drop.setAttribute("aria-label", `Remove ${what.toLowerCase()}`);
-    drop.title = `Remove ${what.toLowerCase()}`;
-    drop.addEventListener("click", () => remove());
-    const row = element("div", { className: lead ? "color lead" : "color" }, lead, swatch, hexField, alpha, drop);
-    row.show = (removable) => {
-      const color = get();
-      swatch.style.background = css(color);
-      if (document.activeElement !== native) native.value = `#${hex(color).toLowerCase()}`;
-      if (document.activeElement !== hexField) hexField.value = hex(color);
-      if (document.activeElement !== alpha) alpha.value = `${Math.round((color.a ?? 1) * 100)}%`;
-      drop.disabled = !removable;
-    };
-    return row;
+  const svgEl = (over, name, className) => {
+    const node = document.createElementNS(over.NS, name);
+    node.setAttribute("class", className);
+    over.lines.append(node);
+    return node;
   };
-
-  const segmented = (label, options, get, set) => {
-    const seg = element("div", { className: "seg" });
-    seg.setAttribute("role", "radiogroup");
-    seg.setAttribute("aria-label", label);
-    const buttons = options.map(([id, text]) => {
-      const button = seg.appendChild(element("button", { type: "button", textContent: text }));
-      button.setAttribute("role", "radio");
-      button.addEventListener("click", () => set(id));
-      return button;
-    });
-    seg.show = () => buttons.forEach((button, i) => button.setAttribute("aria-checked", String(options[i][0] === get())));
-    return seg;
+  const setLine = (line, [x1, y1], [x2, y2]) => {
+    line.setAttribute("x1", String(x1));
+    line.setAttribute("y1", String(y1));
+    line.setAttribute("x2", String(x2));
+    line.setAttribute("y2", String(y2));
+  };
+  // The nearest of the 45° turns from `anchor` to `[x, y]`, on screen, as
+  // Shift snaps Figma's handles
+  const snap = (anchor, [x, y]) => {
+    const [dx, dy] = [x - anchor[0], y - anchor[1]];
+    const angle = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4);
+    const length = Math.hypot(dx, dy);
+    return [anchor[0] + Math.cos(angle) * length, anchor[1] + Math.sin(angle) * length];
   };
 
   // Changes show at once in the editor and over the canvas, and go into
-  // the file as images, quick ones while something's dragged
+  // the file as an image once they're let go
   const changer = (current, section) => (next, done) => {
     current.def = next;
     section.show();
-    if (done) request(current, next, false);
+    colorOpen?.show();
+    if (drawable(current)) {
+      current.drawing = true;
+      if (done) request(current, next, false);
+    } else if (done) request(current, next, false);
     else if (performance.now() - (current.liveAt ?? 0) > 250) {
       current.liveAt = performance.now();
       request(current, next, true);
@@ -901,22 +1256,59 @@
   // The grain's switch, its controls and Shuffle, for both editors.
   // `off()` for a grainy gradient, which grain off turns back into Figma's
   const grainPart = (current, change, off = null) => {
-    const grainSwitch = toggle(
-      "Grain",
-      () => grainOf(current.def.grain).on,
-      (value) => (off && !value ? off() : change({ ...current.def, grain: { ...grainOf(current.def.grain), on: value } }, true)),
-    );
-    const { box, shuffle } = grainControls(
-      () => grainOf(current.def.grain),
-      (grain, done) => change({ ...current.def, grain }, done),
-    );
-    const top = element("div", { className: "head" }, element("span", { className: "title", textContent: "Grain" }), element("div", { className: "end" }, shuffle, grainSwitch));
-    const part = element("div", {}, top, box);
+    const get = () => grainOf(current.def.grain);
+    const put = (grain, done) => change({ ...current.def, grain }, done);
+    const grainSwitch = toggle("Grain", () => get().on, (value) => (off && !value ? off() : put({ ...get(), on: value }, true)));
+    const amount = slider("Amount", { min: 0, max: 100, unit: "%", def: 100 }, () => get().amount, (value, done) => put({ ...get(), amount: value }, done));
+    const size = slider("Size", { min: 0.1, max: 4, step: 0.05, unit: "px", def: 0.25 }, () => get().size, (value, done) => put({ ...get(), size: value }, done));
+    const shuffle = iconButton(SHUFFLE, "Shuffle grain", () => put({ ...get(), seed: (Math.random() * 2 ** 31) | 0 }, true));
+    const top = head(["Grain", element("span", { className: "tag", textContent: "Ligma" })], shuffle, grainSwitch);
+    const part = element("div", { className: "grain" }, top, amount, size);
     part.show = () => {
+      const on = get().on;
       grainSwitch.show();
-      box.show();
+      shuffle.hidden = amount.hidden = size.hidden = !on;
+      amount.show();
+      size.show();
     };
     return part;
+  };
+
+  // A row of a stop or point, as Figma's: its chit, hex and opacity, and a
+  // button to remove it, with `lead` before them
+  const colorFields = (what, get, set, wide) => {
+    const chit = chitFor(what, get, set);
+    const hexField = field(
+      "hex",
+      `${what} color`,
+      () => hex(get()),
+      (text) => {
+        const color = fromHex(text);
+        if (!color) return false;
+        set({ ...get(), ...color }, true);
+        return true;
+      },
+    );
+    const alpha = field(
+      "alpha",
+      `${what} opacity`,
+      () => String(Math.round((get().a ?? 1) * 100)),
+      (text) => {
+        const value = Number.parseFloat(text);
+        if (!Number.isFinite(value)) return false;
+        set({ ...get(), a: clamp(value, 0, 100) / 100 }, true);
+        return true;
+      },
+      1,
+    );
+    const combo = element("div", { className: wide ? "combo wide" : "combo" }, chit, hexField, alpha, element("span", { className: "pct", textContent: "%" }));
+    combo.chit = chit;
+    combo.show = () => {
+      chit.show();
+      hexField.show();
+      alpha.show();
+    };
+    return combo;
   };
 
   // ---------- The gradient editor, for a grainy gradient ----------
@@ -927,6 +1319,7 @@
     ["GRADIENT_ANGULAR", "Angular"],
     ["GRADIENT_DIAMOND", "Diamond"],
   ];
+  const ALL_TYPES = [...TYPE_OPTIONS, null, ["POINTS", "Multi-point"]];
   // The color a gradient has at `at`, 0 to 1, between its stops
   const stopColorAt = (stops, at) => {
     const sorted = [...stops].sort((p, q) => p.position - q.position);
@@ -937,68 +1330,39 @@
     return Object.fromEntries(["r", "g", "b", "a"].map((key) => [key, (s0.color[key] ?? 1) + ((s1.color[key] ?? 1) - (s0.color[key] ?? 1)) * w]));
   };
   const rampCss = (stops) => `linear-gradient(90deg, ${[...stops].sort((p, q) => p.position - q.position).map((stop) => `${css(stop.color)} ${stop.position * 100}%`).join(", ")})`;
+  const RAMP = 208;
 
   const gradientSection = (current) => {
-    const section = element("div");
+    const section = element("div", { className: "editor" });
     section.dataset.ligmaGradient = "section";
     let picked = 0;
     const def = () => current.def;
     const change = changer(current, section);
     const stops = () => def().paint.gradientStops;
+    const W = () => def().w;
+    const H = () => def().h;
     const withPaint = (paint) => ({ ...def(), paint });
     const withStops = (list) => withPaint({ ...def().paint, gradientStops: list });
     const withStop = (i, stop) => withStops(stops().map((each, j) => (j === i ? stop : each)));
-    const reshape = (from, to) => {
-      current.handles = { from, to };
-      return withPaint({ ...def().paint, gradientTransform: transformOf(def().paint.type, from, to) });
+    const setHandles = (handles, done) => {
+      current.handles = handles;
+      change(withPaint({ ...def().paint, gradientTransform: transformOf(def().paint.type, handles) }), done);
     };
-    const remove = () => {
-      if (stops().length <= 2) return;
-      change(withStops(stops().filter((_, j) => j !== picked)), true);
-    };
-
-    const type = segmented(
-      "Type",
-      TYPE_OPTIONS,
-      () => def().paint.type,
-      (next) => {
-        const { from, to } = current.handles;
-        change(withPaint({ ...def().paint, type: next, gradientTransform: transformOf(next, from, to) }), true);
-      },
-    );
-    // Flip, as Figma's: the stops run the other way
-    const flip = element("button", { type: "button", className: "text", textContent: "Flip" });
-    flip.title = "Flip gradient";
-    flip.addEventListener("click", () => change(withStops(stops().map((stop) => ({ ...stop, position: 1 - stop.position }))), true));
-
-    // The stops, on a bar of the gradient: press it to add one, drag one
-    // along it to move it
-    const bar = element("div", { className: "gbar", tabIndex: 0 });
-    bar.setAttribute("aria-label", "Gradient stops");
-    const ramp = bar.appendChild(element("div", { className: "ramp" }));
-    const markers = [];
-    const positionAt = (event) => {
-      const box = bar.getBoundingClientRect();
-      return Math.round(clamp((event.clientX - box.left - 7) / Math.max(1, box.width - 14), 0, 1) * 1000) / 1000;
-    };
-    bar.press = (event) => {
-      bar.focus({ preventScroll: true });
-      const hit = event.target.closest?.(".gstop");
-      if (hit) picked = markers.indexOf(hit);
-      else {
-        const position = positionAt(event);
-        picked = stops().length;
-        change(withStops([...stops(), { position, color: stopColorAt(stops(), position) }]), true);
-      }
+    const pick = (i) => {
+      picked = i;
+      if (colorOpen) closeFloat();
       section.show();
-      const i = picked;
-      drag(
-        event,
-        (event) => change(withStop(i, { ...stops()[i], position: positionAt(event) }), false),
-        () => change(def(), true),
-      );
     };
-    bar.key = (event) => {
+    const addAt = (position) => {
+      picked = stops().length;
+      change(withStops([...stops(), { position, color: stopColorAt(stops(), position) }]), true);
+    };
+    const remove = (i = picked) => {
+      if (stops().length <= 2) return;
+      if (colorOpen) closeFloat();
+      change(withStops(stops().filter((_, j) => j !== i)), true);
+    };
+    const keys = (event) => {
       if (event.key === "Delete" || event.key === "Backspace") {
         remove();
         return true;
@@ -1010,95 +1374,293 @@
       return true;
     };
 
-    const position = element("input", { type: "text", className: "value", spellcheck: false, autocomplete: "off" });
-    position.setAttribute("aria-label", "Stop position");
-    position.addEventListener("change", () => {
-      const value = Number.parseFloat(position.value);
-      if (Number.isFinite(value)) change(withStop(picked, { ...stops()[picked], position: clamp(value, 0, 100) / 100 }), true);
-      else section.show();
-    });
-    position.key = (event) => {
-      if (event.key !== "Enter") return false;
-      position.dispatchEvent(new Event("change"));
-      position.blur();
-      return true;
-    };
-    const color = colorRow(
-      "Stop",
-      () => stops()[picked].color,
-      (next, done) => change(withStop(picked, { ...stops()[picked], color: next }), done),
-      remove,
-      position,
-    );
-    const grain = grainPart(current, change, () => grainOff(current));
-    section.append(head("Gradient", flip), type, bar, color, grain);
-
-    // Its handles on the canvas: the start and end of a linear one, the
-    // center and edge of the rest, each the color of its end of the stops
-    const ends = () => {
-      const sorted = [...stops()].sort((p, q) => p.position - q.position);
-      return [sorted[0].color, sorted[sorted.length - 1].color];
-    };
-    const canvas = canvasHandles(
-      current,
-      () => {
-        const [first, last] = ends();
-        return [
-          { ...current.handles.from, color: first, on: true },
-          { ...current.handles.to, color: last },
-        ];
+    // Its type, and Flip and Rotate, as Figma's
+    const type = typeSelect(
+      ALL_TYPES,
+      () => def().paint.type,
+      (next) => {
+        if (next === "POINTS") {
+          become(current, { kind: "points", points: pointsFrom(def().paint), blend: 50, grain: def().grain });
+          return;
+        }
+        const was = current.handles;
+        // A linear one's start becomes the others' center, as in Figma
+        const handles = { ...was, w: square(was.from, was.to, next === LINEAR ? 1 : Math.abs(ratioOf(was, W(), H())) || 1, W(), H()) };
+        current.handles = handles;
+        change(withPaint({ ...def().paint, type: next, gradientTransform: transformOf(next, handles) }), true);
       },
-      (i, event) => {
+    );
+    const flip = iconButton(FLIP, "Flip gradient", () => change(withStops(stops().map((stop) => ({ ...stop, position: 1 - stop.position }))), true));
+    const rotate = iconButton(ROTATE, "Rotate gradient", () => {
+      const { from, to, w } = current.handles;
+      const center = def().paint.type === LINEAR ? { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 } : from;
+      const turn = (p) => {
+        const [dx, dy] = [(p.x - center.x) * W(), (p.y - center.y) * H()];
+        return { x: center.x - dy / W(), y: center.y + dx / H() };
+      };
+      setHandles({ from: turn(from), to: turn(to), w: turn(w) }, true);
+    });
+    const typeRow = element("div", { className: "typerow" }, type, element("div", { className: "actions" }, flip, rotate));
+
+    // The stops above a ramp of the gradient: press the ramp to add one,
+    // drag one along it to move it
+    const control = element("div", { className: "gctl", tabIndex: 0 });
+    control.setAttribute("aria-label", "Gradient stops");
+    const ramp = control.appendChild(element("div", { className: "ramp" }, element("div")));
+    const holders = [];
+    const positionAt = (event) => {
+      const box = ramp.getBoundingClientRect();
+      return Math.round(clamp((event.clientX - box.left) / box.width, 0, 1) * 1000) / 1000;
+    };
+    control.press = (event) => {
+      control.focus({ preventScroll: true });
+      const hit = event.target.closest?.(".holder");
+      if (hit) pick(holders.indexOf(hit));
+      else addAt(positionAt(event));
+      const [i, x] = [picked, event.clientX];
+      let away = !hit;
+      let dragged = false;
+      drag(
+        event,
+        (event) => {
+          if (!away && Math.abs(event.clientX - x) < 3) return;
+          away = dragged = true;
+          let position = positionAt(event);
+          if (event.shiftKey) position = Math.round(position * 10) / 10;
+          change(withStop(i, { ...stops()[i], position }), false);
+        },
+        () => dragged && change(def(), true),
+      );
+    };
+    control.key = keys;
+
+    // Then a row for each, in order, as Figma lists them
+    const add = iconButton(PLUS, "Add gradient stop", () => {
+      const sorted = [...stops()].sort((p, q) => p.position - q.position);
+      const at = sorted.indexOf(stops()[picked]);
+      const [p, q] = at < sorted.length - 1 ? [sorted[at], sorted[at + 1]] : [sorted[at - 1], sorted[at]];
+      addAt(Math.round(((p.position + q.position) / 2) * 1000) / 1000);
+    });
+    const list = element("div");
+    const rows = [];
+    const stopRow = () => {
+      const row = element("div", { className: "srow", tabIndex: -1 });
+      const index = () => row.index;
+      const position = field(
+        "field",
+        "Gradient stop position",
+        () => `${Math.round(stops()[index()].position * 100)}%`,
+        (text) => {
+          const value = Number.parseFloat(text);
+          if (!Number.isFinite(value)) return false;
+          change(withStop(index(), { ...stops()[index()], position: clamp(value, 0, 100) / 100 }), true);
+          return true;
+        },
+        1,
+      );
+      const color = colorFields(
+        "Gradient stop",
+        () => stops()[index()].color,
+        (next, done) => change(withStop(index(), { ...stops()[index()], color: next }), done),
+      );
+      const drop = iconButton(MINUS, "Delete gradient stop", () => remove(index()));
+      row.append(position, color, drop);
+      color.chit.picks = () => picked !== index() && pick(index());
+      row.press = (event) => {
+        if (event.target === row) {
+          row.focus({ preventScroll: true });
+          event.preventDefault();
+        }
+        if (picked !== index()) pick(index());
+      };
+      row.addEventListener("focusin", () => picked !== index() && pick(index()));
+      row.key = keys;
+      row.show = () => {
+        row.classList.toggle("on", index() === picked);
+        position.show();
+        color.show();
+        drop.disabled = stops().length <= 2;
+      };
+      return row;
+    };
+
+    const grain = grainPart(current, change, () => grainOff(current));
+    section.append(typeRow, control, head("Stops", add), list, grain);
+
+    // On the canvas, as Figma's: a line from start to end, the stops along
+    // it as diamonds, and the width handle of the types that have one
+    const over = overlay(current, () => {
+      const handles = current.handles;
+      const [from, to, w] = [handles.from, handles.to, handles.w].map(over.toScreen);
+      setLine(line, from, to);
+      setLine(hit, from, to);
+      const linear = def().paint.type === LINEAR;
+      widthLine.style.display = linear ? "none" : "";
+      ends[2].hidden = linear;
+      if (!linear) setLine(widthLine, from, w);
+      [from, to, w].forEach(([x, y], i) => Object.assign(ends[i].style, { left: `${x}px`, top: `${y}px` }));
+      ends.forEach((end, i) => end.classList.toggle("on", held === i));
+      // Each stop beside the line, on its left, as Figma draws them
+      const length = Math.hypot(to[0] - from[0], to[1] - from[1]) || 1;
+      const [nx, ny] = [(to[1] - from[1]) / length, -(to[0] - from[0]) / length];
+      while (diamonds.length < stops().length) {
+        const diamond = over.root.appendChild(element("div", { className: "stop", tabIndex: -1 }));
+        diamond.press = (event) => {
+          diamond.focus({ preventScroll: true });
+          pick(diamonds.indexOf(diamond));
+          slide(event, picked);
+        };
+        diamond.key = keys;
+        diamonds.push(diamond);
+      }
+      while (diamonds.length > stops().length) diamonds.pop().remove();
+      stops().forEach((stop, i) => {
+        const [x, y] = [from[0] + (to[0] - from[0]) * stop.position + nx * 16, from[1] + (to[1] - from[1]) * stop.position + ny * 16];
+        Object.assign(diamonds[i].style, { left: `${x}px`, top: `${y}px`, background: css({ ...stop.color, a: 1 }) });
+        diamonds[i].classList.toggle("on", i === picked);
+      });
+    });
+    const line = svgEl(over, "line", "line");
+    const widthLine = svgEl(over, "line", "line");
+    const hit = svgEl(over, "line", "hit");
+    const diamonds = [];
+    let held = -1;
+    // A stop slid along the line
+    const onLine = (event) => {
+      const [from, to] = [over.toScreen(current.handles.from), over.toScreen(current.handles.to)];
+      const [x, y] = over.pointer(event);
+      const [dx, dy] = [to[0] - from[0], to[1] - from[1]];
+      return Math.round(clamp(((x - from[0]) * dx + (y - from[1]) * dy) / (dx * dx + dy * dy || 1), 0, 1) * 1000) / 1000;
+    };
+    const slide = (event, i) => {
+      drag(
+        event,
+        (event) => change(withStop(i, { ...stops()[i], position: event.shiftKey ? Math.round(onLine(event) * 10) / 10 : onLine(event) }), false),
+        (moved) => moved && change(def(), true),
+      );
+    };
+    hit.press = (event) => {
+      addAt(onLine(event));
+      slide(event, picked);
+    };
+    // Its handles: a linear one's ends each move alone, the others' center
+    // moves all of it, and their width stays square to the line
+    const ends = [0, 1, 2].map((i) => {
+      const end = over.root.appendChild(element("div", { className: "end", tabIndex: -1 }));
+      end.press = (event) => {
+        end.focus({ preventScroll: true });
+        held = i;
+        const start = { ...current.handles };
+        const startAt = over.pointer(event);
+        const ratio = ratioOf(start, W(), H());
         drag(
           event,
           (event) => {
-            const [x, y] = canvas.layerPoint(event);
-            const { from, to } = current.handles;
-            change(i === 0 ? reshape({ x, y }, to) : reshape(from, { x, y }), false);
+            const now = current.handles;
+            const linear = def().paint.type === LINEAR;
+            let at = over.pointer(event);
+            if (i === 0 && !linear) {
+              const [dx, dy] = [at[0] - startAt[0], at[1] - startAt[1]];
+              const move = (p) => {
+                const [x, y] = over.toScreen(p);
+                return over.fromScreen(x + dx, y + dy);
+              };
+              setHandles({ from: move(start.from), to: move(start.to), w: move(start.w) }, false);
+              return;
+            }
+            if (i === 2) {
+              const [from, to] = [now.from, now.to];
+              const p = over.fromScreen(...at);
+              const [ux, uy] = [(to.x - from.x) * W(), (to.y - from.y) * H()];
+              const [px, py] = [(p.x - from.x) * W(), (p.y - from.y) * H()];
+              const r = (-uy * px + ux * py) / (ux * ux + uy * uy || 1);
+              setHandles({ from, to, w: square(from, to, Math.abs(r) < 0.01 ? Math.sign(r || 1) * 0.01 : r, W(), H()) }, false);
+              return;
+            }
+            const anchor = i === 0 ? now.to : now.from;
+            if (event.shiftKey) at = snap(over.toScreen(anchor), at);
+            const p = over.fromScreen(...at);
+            const [from, to] = i === 0 ? [p, now.to] : [now.from, p];
+            setHandles({ from, to, w: square(from, to, linear ? 1 : ratio, W(), H()) }, false);
           },
-          () => change(def(), true),
+          (moved) => {
+            held = -1;
+            if (moved) change(def(), true);
+          },
         );
-      },
-      true,
-    );
+      };
+      end.key = (event) => {
+        const by = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[event.key];
+        if (!by) return keys(event);
+        const k = event.shiftKey ? 10 : 1;
+        const shift = (p) => {
+          const [x, y] = over.toScreen(p);
+          return over.fromScreen(x + by[0] * k, y + by[1] * k);
+        };
+        const now = current.handles;
+        const linear = def().paint.type === LINEAR;
+        const next = i === 0 && !linear ? { from: shift(now.from), to: shift(now.to), w: shift(now.w) } : i === 0 ? { ...now, from: shift(now.from) } : i === 1 ? { ...now, to: shift(now.to) } : { ...now, w: shift(now.w) };
+        if (i < 2) next.w = square(next.from, next.to, linear ? 1 : ratioOf(now, W(), H()), W(), H());
+        setHandles(next, true);
+        return true;
+      };
+      return end;
+    });
 
     section.show = () => {
       picked = clamp(picked, 0, stops().length - 1);
       type.show();
-      ramp.style.background = rampCss(stops());
-      while (markers.length < stops().length) markers.push(bar.appendChild(element("div", { className: "gstop" })));
-      while (markers.length > stops().length) markers.pop().remove();
+      ramp.firstChild.style.background = rampCss(stops());
+      while (holders.length < stops().length) {
+        const holder = control.appendChild(element("div", { className: "holder" }, element("div", { className: "box" }, element("i", {}, element("b"))), element("div", { className: "arrow" })));
+        holders.push(holder);
+      }
+      while (holders.length > stops().length) holders.pop().remove();
       stops().forEach((stop, i) => {
-        markers[i].style.left = `calc(7px + (100% - 14px) * ${stop.position})`;
-        markers[i].style.background = css(stop.color);
-        markers[i].classList.toggle("on", i === picked);
+        holders[i].style.left = `${16 + stop.position * RAMP}px`;
+        holders[i].querySelector("b").style.background = alphaSplit(stop.color);
+        holders[i].classList.toggle("on", i === picked);
       });
-      if (document.activeElement !== position) position.value = `${Math.round(stops()[picked].position * 100)}%`;
-      color.show(stops().length > 2);
+      const order = stops()
+        .map((stop, i) => [stop.position, i])
+        .sort((p, q) => p[0] - q[0])
+        .map(([, i]) => i);
+      while (rows.length < order.length) rows.push(list.appendChild(stopRow()));
+      while (rows.length > order.length) rows.pop().remove();
+      order.forEach((i, k) => {
+        rows[k].index = i;
+        rows[k].show();
+      });
       grain.show();
     };
-    section.cleanup = canvas.cleanup;
+    section.cleanup = over.cleanup;
     return section;
   };
 
   // ---------- The multi-point editor ----------
 
   const pointsSection = (current) => {
-    const section = element("div");
+    const section = element("div", { className: "editor" });
     section.dataset.ligmaGradient = "section";
     let picked = 0;
     const def = () => current.def;
     const change = changer(current, section);
     const withPoint = (i, point) => ({ ...def(), points: def().points.map((each, j) => (j === i ? point : each)) });
+    const pick = (i) => {
+      picked = i;
+      if (colorOpen) closeFloat();
+      section.show();
+    };
     const addAt = (x, y) => {
       const out = [0, 0, 0, 0];
       samplerOf({ ...def(), grain: null }).smooth(x, y, out);
       picked = def().points.length;
       change({ ...def(), points: [...def().points, { x, y, color: { r: out[0], g: out[1], b: out[2], a: out[3] } }] }, true);
     };
-    const remove = () => {
+    const remove = (i = picked) => {
       if (def().points.length <= 2) return;
-      change({ ...def(), points: def().points.filter((_, j) => j !== picked) }, true);
+      if (colorOpen) closeFloat();
+      change({ ...def(), points: def().points.filter((_, j) => j !== i) }, true);
     };
     const movePoint = (i, toPoint) => (event) => {
       const [x, y] = toPoint(event);
@@ -1112,10 +1674,22 @@
       const by = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[event.key];
       if (!by) return false;
       const point = def().points[picked];
-      const step = (event.shiftKey ? 10 : 1) / Math.max(def().w, def().h);
-      change(withPoint(picked, { ...point, x: clamp(point.x + by[0] * step, 0, 1), y: clamp(point.y + by[1] * step, 0, 1) }), true);
+      const k = event.shiftKey ? 10 : 1;
+      change(withPoint(picked, { ...point, x: clamp(point.x + (by[0] * k) / def().w, 0, 1), y: clamp(point.y + (by[1] * k) / def().h, 0, 1) }), true);
       return true;
     };
+
+    // Its type: one of Figma's, from its points, or grainy if it's grainy
+    const type = typeSelect(
+      ALL_TYPES,
+      () => "POINTS",
+      (next) => {
+        const paint = paintFromPoints(def(), next);
+        const grain = grainOf(def().grain);
+        become(current, grain.on ? { kind: "grain", paint, grain } : paint);
+      },
+    );
+    const typeRow = element("div", { className: "typerow" }, type);
 
     // The pad: the layer's box, the gradient in it and its points
     const pad = element("div", { className: "pad", tabIndex: 0 });
@@ -1128,67 +1702,117 @@
     };
     pad.press = (event) => {
       pad.focus({ preventScroll: true });
-      const hit = event.target.closest?.(".dot");
-      if (hit) {
-        picked = dots.indexOf(hit);
-        section.show();
-      } else {
+      const hit = event.target.closest?.(".pt");
+      if (hit) pick(dots.indexOf(hit));
+      else {
         const [x, y] = at(event);
         addAt(clamp(x, 0, 1), clamp(y, 0, 1));
       }
-      drag(event, movePoint(picked, at), () => change(def(), true));
+      drag(event, movePoint(picked, at), (moved) => moved && change(def(), true));
     };
     pad.key = keys;
 
-    const color = colorRow(
-      "Point",
-      () => def().points[picked].color,
-      (next, done) => change(withPoint(picked, { ...def().points[picked], color: next }), done),
-      remove,
-    );
+    const add = iconButton(PLUS, "Add point", () => addAt(0.5, 0.5));
+    const list = element("div");
+    const rows = [];
+    const pointRow = () => {
+      const row = element("div", { className: "srow", tabIndex: -1 });
+      const color = colorFields(
+        "Point",
+        () => def().points[row.index].color,
+        (next, done) => change(withPoint(row.index, { ...def().points[row.index], color: next }), done),
+        true,
+      );
+      const drop = iconButton(MINUS, "Delete point", () => remove(row.index));
+      row.append(color, drop);
+      color.chit.picks = () => picked !== row.index && pick(row.index);
+      row.press = (event) => {
+        if (event.target === row) {
+          row.focus({ preventScroll: true });
+          event.preventDefault();
+        }
+        if (picked !== row.index) pick(row.index);
+      };
+      row.addEventListener("focusin", () => picked !== row.index && pick(row.index));
+      row.key = keys;
+      row.show = () => {
+        row.classList.toggle("on", row.index === picked);
+        color.show();
+        drop.disabled = def().points.length <= 2;
+      };
+      return row;
+    };
     const blend = slider("Blend", { min: 0, max: 100, def: 50 }, () => def().blend ?? 50, (value, done) => change({ ...def(), blend: value }, done));
     const grain = grainPart(current, change);
     const note = element("div", { className: "note", textContent: "Click to add a point, drag to move one" });
-    section.append(head("Multi-point"), pad, note, color, blend, grain);
+    section.append(typeRow, pad, note, head("Points", add), list, blend, grain);
 
     // Its points on the canvas too, as After Effects' 4-Color Gradient
     // shows them
-    const canvas = canvasHandles(
-      current,
-      () => def().points.map((point, i) => ({ ...point, on: i === picked })),
-      (i, event) => {
-        picked = i;
-        section.show();
-        drag(event, movePoint(i, (event) => canvas.layerPoint(event)), () => change(def(), true));
-      },
-    );
-    canvas.element.key = keys;
+    const over = overlay(current, () => {
+      while (marks.length < def().points.length) {
+        const mark = over.root.appendChild(element("div", { className: "pt", tabIndex: -1 }));
+        mark.press = (event) => {
+          mark.focus({ preventScroll: true });
+          const i = marks.indexOf(mark);
+          pick(i);
+          drag(
+            event,
+            movePoint(i, (event) => {
+              const p = over.fromScreen(...over.pointer(event));
+              return [p.x, p.y];
+            }),
+            (moved) => moved && change(def(), true),
+          );
+        };
+        mark.key = keys;
+        marks.push(mark);
+      }
+      while (marks.length > def().points.length) marks.pop().remove();
+      def().points.forEach((point, i) => {
+        const [x, y] = over.toScreen(point);
+        Object.assign(marks[i].style, { left: `${x}px`, top: `${y}px`, background: css({ ...point.color, a: 1 }) });
+        marks[i].classList.toggle("on", i === picked);
+      });
+    });
+    const marks = [];
 
+    let drawnPad = "";
     section.show = () => {
       const d = def();
       const points = d.points;
       picked = clamp(picked, 0, points.length - 1);
+      type.show();
       // The pad keeps the layer's shape, within the picker's width
       const width = Math.max(120, section.clientWidth - 32 || 208);
       const height = clamp(Math.round((width * d.h) / Math.max(1, d.w)), 64, 200);
       pad.style.height = `${height}px`;
       const [pw, ph] = [Math.round(width * Math.min(2, devicePixelRatio)), Math.round(height * Math.min(2, devicePixelRatio))];
-      if (preview.width !== pw || preview.height !== ph) Object.assign(preview, { width: pw, height: ph });
-      // Grain drawn in the pad as it is on the layer, zoomed to fit
-      preview.getContext("2d").putImageData(new ImageData(draw(d, pw, ph), pw, ph), 0, 0);
-      while (dots.length < points.length) dots.push(pad.appendChild(element("div", { className: "dot" })));
+      const key = `${signature(d)}:${pw}:${ph}`;
+      if (key !== drawnPad) {
+        drawnPad = key;
+        if (preview.width !== pw || preview.height !== ph) Object.assign(preview, { width: pw, height: ph });
+        // Grain drawn in the pad as it is on the layer, zoomed to fit
+        preview.getContext("2d").putImageData(new ImageData(draw(d, pw, ph), pw, ph), 0, 0);
+      }
+      while (dots.length < points.length) dots.push(pad.appendChild(element("div", { className: "pt" })));
       while (dots.length > points.length) dots.pop().remove();
       points.forEach((point, i) => {
-        dots[i].style.background = css(point.color);
+        dots[i].style.background = css({ ...point.color, a: 1 });
         dots[i].classList.toggle("on", i === picked);
         dots[i].style.left = `${point.x * 100}%`;
         dots[i].style.top = `${point.y * 100}%`;
       });
-      color.show(points.length > 2);
+      while (rows.length < points.length) rows.push(list.appendChild(pointRow()));
+      while (rows.length > points.length) rows.pop().remove();
+      rows.forEach((row, i) => {
+        row.index = i;
+        row.show();
+      });
       blend.show();
       grain.show();
     };
-    section.cleanup = canvas.cleanup;
+    section.cleanup = over.cleanup;
     return section;
   };
 
@@ -1245,7 +1869,7 @@
     }
   };
 
-  // ---------- The fill rows ----------
+  // ---------- The fill rows and the picker's type tabs ----------
 
   // Rows of Ligma's gradients name them, not Image
   const NAMES = { GRADIENT_LINEAR: "Linear", GRADIENT_RADIAL: "Radial", GRADIENT_ANGULAR: "Angular", GRADIENT_DIAMOND: "Diamond" };
@@ -1269,10 +1893,40 @@
     }
   };
 
+  // The picker's tabs show Gradient picked for Ligma's gradients, not
+  // Image, and pressing it gives back Figma's own gradient
+  let tabClass = "";
+  const isTabClass = (name) => name.startsWith("paint_type_group_tabs--selected");
+  const markTabs = (picker) => {
+    const tabs = [...(picker.querySelector("fieldset")?.children ?? [])];
+    const on = tabs.find((tab) => [...tab.classList].some(isTabClass));
+    const mine = tabs.find((tab) => tab.querySelector('input[value^="GRADIENT_"]'));
+    if (!mine) return;
+    tabClass = (on && [...on.classList].find(isTabClass)) || tabClass;
+    if (!tabClass) return;
+    if (on && on !== mine) {
+      on.classList.remove(tabClass);
+      on.dataset.ligmaGradientUntab = "";
+    }
+    if (!mine.classList.contains(tabClass)) mine.classList.add(tabClass);
+    mine.dataset.ligmaGradientTab = "";
+  };
+  const unmarkTabs = () => {
+    for (const tab of document.querySelectorAll("[data-ligma-gradient-tab]")) {
+      tab.classList.remove(tabClass);
+      delete tab.dataset.ligmaGradientTab;
+    }
+    for (const tab of document.querySelectorAll("[data-ligma-gradient-untab]")) {
+      tab.classList.add(tabClass);
+      delete tab.dataset.ligmaGradientUntab;
+    }
+  };
+
   // ---------- Keeping up with the picker ----------
 
   const end = () => {
     for (const hidden of document.querySelectorAll("[data-ligma-gradient-hidden]")) delete hidden.dataset.ligmaGradientHidden;
+    unmarkTabs();
     if (!edit) return null;
     const current = edit;
     edit = null;
@@ -1280,7 +1934,7 @@
   };
   const EDITORS = { switch: switchSection, grain: gradientSection, points: pointsSection };
   const begin = (kind, node, at, def, hash) => {
-    edit = { kind, node, list: at.list, index: at.index, key: `${node.id}:${at.list}:${at.index}:${kind}`, def, hash, sig: def ? signature(def) : null };
+    edit = { kind, node, list: at.list, index: at.index, key: `${node.id}:${at.list}:${at.index}:${kind}`, def, hash, sig: def ? signature(def) : null, fileSig: def ? signature(def) : null };
     if (kind === "grain") edit.handles = handlesOf(def.paint);
     edit.ui = EDITORS[kind](edit);
     return edit;
@@ -1295,6 +1949,7 @@
     const at = node && openPaint(node);
     if (!at) {
       end();
+      closeFloat();
       if (!picker && single) tidy(single);
       return;
     }
@@ -1331,6 +1986,11 @@
     } else {
       const top = picker.querySelector('[class*="color_picker_v2--typeAndBlendMode"]');
       if (!top) return;
+      markTabs(picker);
+      // Figma's image crop bar, as the fill is an image to it
+      for (const bar of document.querySelectorAll("[data-secondary-toolbelt]")) {
+        if (bar.dataset.ligmaGradientHidden === undefined && bar.textContent.includes("Crop")) bar.dataset.ligmaGradientHidden = "";
+      }
       if (top.nextElementSibling !== edit.ui) top.after(edit.ui);
       for (let sibling = edit.ui.nextElementSibling; sibling; sibling = sibling.nextElementSibling) {
         if (!sibling.matches(OURS) && sibling.dataset.ligmaGradientHidden === undefined) sibling.dataset.ligmaGradientHidden = "";
@@ -1339,8 +1999,9 @@
         // Changed by undo or someone else: the editor shows what's there
         edit.hash = paint.imageHash;
         edit.def = def;
-        edit.sig = signature(def);
+        edit.sig = edit.fileSig = signature(def);
         if (kind === "grain") edit.handles = handlesOf(def.paint);
+        colorOpen?.show();
       }
     }
     edit.ui.show();
@@ -1352,9 +2013,25 @@
   // Figma's page code, so first
   const inside = (event) => event.target instanceof Element && !!event.target.closest(OURS);
   const only = (event) => event.stopImmediatePropagation();
+  const BOUNDS = '[data-ligma-gradient="section"], [data-ligma-gradient="handles"], [data-ligma-gradient="menu"], [data-ligma-gradient="popover"]';
+  // The Gradient tab, while it's shown picked for one of Ligma's
+  const gradientTab = (event) => event.target instanceof Element && event.target.closest("[data-ligma-gradient-tab]") && (edit?.kind === "grain" || edit?.kind === "points");
   addEventListener(
     "pointerdown",
     (event) => {
+      // A press outside an open menu or color picker closes it, and one on
+      // what opened it doesn't open it again
+      closedBy = null;
+      if (float && !(event.target instanceof Element && float.element.contains(event.target))) {
+        closedBy = float.anchor ?? null;
+        closeFloat();
+      }
+      if (gradientTab(event)) {
+        only(event);
+        event.preventDefault();
+        if (event.button === 0) edit.kind === "grain" ? grainOff(edit) : become(edit, paintFromPoints(edit.def, LINEAR));
+        return;
+      }
       if (!inside(event)) return;
       if (event.button === 0) {
         for (let node = event.target; node instanceof Element; node = node.parentElement) {
@@ -1362,7 +2039,7 @@
             node.press(event);
             break;
           }
-          if (node.matches('[data-ligma-gradient="section"], [data-ligma-gradient="handles"]')) break;
+          if (node.matches(BOUNDS)) break;
         }
       }
       only(event);
@@ -1373,6 +2050,11 @@
     addEventListener(
       type,
       (event) => {
+        if (gradientTab(event)) {
+          only(event);
+          event.preventDefault();
+          return;
+        }
         if (!dragging && !inside(event)) return;
         if (type === "pointerup" || type === "pointercancel") dragging?.end();
         only(event);
@@ -1381,22 +2063,46 @@
     );
   }
   // Clicks reach Ligma's buttons, but Figma never sees one on the menu
-  // entry Ligma added to its own menu
-  addEventListener("click", (event) => event.target instanceof Element && event.target.closest('[data-ligma-gradient="option"]') && only(event), true);
+  // entry Ligma added to its own menu, or on the Gradient tab it's taken
+  addEventListener(
+    "click",
+    (event) => {
+      if (gradientTab(event) || (event.target instanceof Element && event.target.closest('[data-ligma-gradient="option"]'))) {
+        only(event);
+        event.preventDefault();
+      }
+    },
+    true,
+  );
   for (const type of ["pointermove", "mousemove"]) {
     addEventListener(
       type,
       (event) => {
         if (!dragging) return;
-        if (type === "pointermove") dragging.move(event);
+        if (type === "pointermove") {
+          lastMove = event;
+          dragging.move(event);
+        }
         only(event);
       },
       true,
     );
   }
+  const again = (event) => {
+    if (!dragging || event.key !== "Shift" || !lastMove) return;
+    const { clientX, clientY, target, pointerId } = lastMove;
+    dragging.move({ clientX, clientY, target, pointerId, shiftKey: event.type === "keydown" });
+  };
   addEventListener(
     "keydown",
     (event) => {
+      again(event);
+      if (float && event.key === "Escape") {
+        closeFloat();
+        event.preventDefault();
+        only(event);
+        return;
+      }
       if (!inside(event)) return;
       const handled = event.target.key?.(event);
       if (handled) event.preventDefault();
@@ -1404,6 +2110,7 @@
     },
     true,
   );
+  addEventListener("keyup", again, true);
 
   // Figma's page changes all the time, so it's looked at a few times a
   // second at most

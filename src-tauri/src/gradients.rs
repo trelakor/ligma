@@ -21,9 +21,12 @@
 //! is kept on the layer (shared plugin data `ligma`/`gradient`), keyed by
 //! the image's hash. A grainy gradient is then one image fill, which Figma's
 //! picker can't change, so its picker shows Ligma's own gradient editor in
-//! place of the image's settings: its type, stops, Flip, handles over the
-//! canvas and grain. Grain off gives Figma's gradient back as it was. See
-//! gradients.js
+//! place of the image's settings, built as Figma's own: its type, Flip and
+//! Rotate, stops above a ramp and a row for each, a color picker, grain,
+//! and over the canvas a line with the stops along it as diamonds, its
+//! handles snapping to 45° with Shift. Each change draws at once over the
+//! layer where its shape allows, and its image is made once it's let go.
+//! Grain off gives Figma's gradient back as it was. See gradients.js
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
