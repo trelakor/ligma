@@ -972,12 +972,20 @@ pub fn start(app: &AppHandle) {
     #[cfg(windows)]
     probe_input(app);
     let app = app.clone();
-    std::thread::spawn(move || {
-        if let Err(error) = open(&app) {
-            log::warn!("native renderer: {error}");
-            set_status(format!("Couldn't start: {error}"));
+    std::thread::spawn(move || open_at_last(|| open(&app), sleep));
+}
+
+/// Opened again for half a minute if it couldn't be: while the GPU's driver is
+/// updated there may be none, and Windows may be out of memory for a moment
+fn open_at_last(mut open: impl FnMut() -> Result<(), String>, mut wait: impl FnMut(u64)) {
+    for ms in [1000, 2000, 4000, 8000, 16000, 0] {
+        let Err(error) = open() else { return };
+        log::warn!("native renderer: {error}");
+        set_status(format!("Couldn't start: {error}"));
+        if ms > 0 {
+            wait(ms);
         }
-    });
+    }
 }
 
 pub fn stop(app: &AppHandle) {
@@ -1028,19 +1036,7 @@ fn restart_lost(app: &AppHandle) {
     restarted.push(Instant::now());
     drop(restarted);
     let app = app.clone();
-    std::thread::spawn(move || {
-        // While its driver's updated there may be no GPU for a while
-        for wait in [1000, 2000, 4000, 8000, 16000, 0] {
-            match open(&app) {
-                Ok(()) => return,
-                Err(error) => {
-                    log::warn!("native renderer: {error}");
-                    set_status(format!("Couldn't start: {error}"));
-                }
-            }
-            sleep(wait);
-        }
-    });
+    std::thread::spawn(move || open_at_last(|| open(&app), sleep));
 }
 
 const RESTARTS: usize = 3;
@@ -1134,7 +1130,7 @@ fn open(app: &AppHandle) -> Result<(), String> {
     super::effects::spawn(job_queue, ctx.messages.clone(), device.as_ref().map_err(String::clone).and_then(|device| device.adapters.effects.clone()), code, kept.clone());
     let (started, start) = mpsc::channel();
     let (hub, render_device, wake, asks) = (ctx.hub.clone(), device.clone(), ctx.messages.clone(), requests.clone());
-    std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("native-render".into())
         .spawn(move || match render_device.and_then(|device| Gpu::new(&device, size.width, size.height)) {
             Ok(mut gpu) => {
@@ -1152,8 +1148,8 @@ fn open(app: &AppHandle) -> Result<(), String> {
                 let _ = started.send(Err(error));
             }
         })
-        .map_err(|error| error.to_string())?;
-    let adapter = start.recv().map_err(|error| error.to_string()).and_then(|started| started);
+        .map_err(|error| error.to_string());
+    let adapter = spawned.and_then(|_| start.recv().map_err(|error| error.to_string())).and_then(|started| started);
     let adapter = adapter.and_then(|adapter| {
         let (shown, show) = mpsc::channel();
         let (hub, device) = (ctx.hub.clone(), device.clone());
@@ -3764,6 +3760,19 @@ mod ring {
         assert!(whole.len() == 1 && whole[0] == scene, "the scene isn't as it was sent");
         rooms.dedup();
         assert_eq!(rooms, [scene.len().div_ceil(1024) * 1024], "room made as its parts came");
+    }
+
+    #[test]
+    fn opened_again_till_it_is() {
+        for (fails, waits) in [(0, vec![]), (2, vec![1000, 2000]), (9, vec![1000, 2000, 4000, 8000, 16000])] {
+            let (mut asked, mut waited) = (0, Vec::new());
+            let open = || {
+                asked += 1;
+                if asked > fails { Ok(()) } else { Err("out of memory".into()) }
+            };
+            open_at_last(open, |ms| waited.push(ms));
+            assert_eq!((asked, waited), (waits.len() + 1, waits));
+        }
     }
 
     /// A tab with no canvas, as a prototype's, isn't asked about for good as
