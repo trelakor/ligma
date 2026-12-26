@@ -36,7 +36,7 @@ The Windows installer is one click: it installs over any earlier version and ope
 
 ## Ligma MCP
 
-The MCP server is in `src-tauri/src/mcp/`. `mod.rs` says how the parts fit together. An AI tool starts `ligma mcp` (`launcher.rs`), which passes tool calls to the running Ligma over a socket (`socket.rs`). Ligma answers them in the file's tab (`page.js`, and `edit.js` with `library.js` and `motion.js` for changes), and `window.js` is the window over the canvas. Debug and release builds each have their own socket. On Linux the running Ligma also notes where its socket is in `~/.cache/ligma-mcp`, for AI tools started without the session's `XDG_RUNTIME_DIR`. To try a debug build, sign in to Figma in `npm run dev`, open a file you can edit, and add it to an AI tool:
+The MCP server is in `src-tauri/src/mcp/`. `mod.rs` says how the parts fit together. An AI tool starts `ligma mcp` (`launcher.rs`), which passes tool calls to the running Ligma over a socket (`socket.rs`). Ligma answers them in the file's tab (`page.js`, and `edit.js` with `library.js` and `motion.js` for changes), `window.js` is the window over the canvas, and `canvas.js` shows on the canvas where they work. Debug and release builds each have their own socket. On Linux the running Ligma also notes where its socket is in `~/.cache/ligma-mcp`, for AI tools started without the session's `XDG_RUNTIME_DIR`. To try a debug build, sign in to Figma in `npm run dev`, open a file you can edit, and add it to an AI tool:
 
 ```sh
 claude mcp add ligma-debug -- "$PWD/src-tauri/target/debug/ligma" mcp

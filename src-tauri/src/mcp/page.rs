@@ -107,7 +107,7 @@ fn start(app: &AppHandle, file: &FileTab, tool: &str, args: &Value, changes: boo
     let loading_until = began + LOADING_TIMEOUT;
     // By the clock the page reads too
     let until = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default() + LOADING_TIMEOUT;
-    let call = json!({ "id": id, "key": file.key, "tool": tool, "args": args, "until": until.as_millis() as u64 });
+    let call = json!({ "id": id, "key": file.key, "tool": tool, "args": args, "canvas": super::on_canvas(), "until": until.as_millis() as u64 });
     let start = format!("window.__ligmaAgent?.start({call}) ?? \"missing\"");
     let mut unavailable_since = None;
     // It may have started, though the page didn't say so

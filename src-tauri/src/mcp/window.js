@@ -82,6 +82,7 @@
     [data-asks] > .ligma-ai-bar .ligma-ai-icon { color: var(--color-icon-brand, #007be5); }
     [data-ligma-tasks] .ligma-ai-tool { flex: none; display: grid; place-items: center; width: 24px; height: 24px; border-radius: 5px; color: var(--color-icon, rgba(0,0,0,.9)); }
     [data-ligma-tasks] .ligma-ai-tool:hover { background: var(--color-bg-hover, #f5f5f5); }
+    [data-ligma-tasks] .ligma-ai-tool[aria-pressed="true"] { background: var(--color-bg-selected, #e5f4ff); color: var(--color-icon-brand, #007be5); }
     .ligma-ai-spin svg { animation: ligma-ai-spin .8s linear infinite; }
     .ligma-ai-body {
       display: flex; flex-direction: column; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
@@ -484,12 +485,15 @@
       removed: tally(removed),
     }),
   };
+  // Shows them on the canvas (canvas.js)
+  const canvas = () => window.__ligmaMcpCanvas;
   window.__ligmaMcpLog = {
-    start(id, tool, args) {
+    start(id, tool, args, shown = true) {
       load();
       const query = args.query ?? (args.types ?? []).map((type) => type.toLowerCase().replaceAll("_", " ")).join(", ");
       calls.unshift({ id, tool, client: args.client, query: clipped(query), started: Date.now() });
       calls.length = Math.min(calls.length, KEPT);
+      if (shown) canvas()?.start(id, args.client ?? "An AI tool", tool, args);
       render();
     },
     // `answer` is `{ result }` or `{ error }`
@@ -500,6 +504,7 @@
       if (result?.needs) calls.splice(calls.indexOf(call), 1);
       Object.assign(call, { ended: Date.now(), error }, result && !result.needs ? DID[call.tool]?.(result) : {});
       save();
+      canvas()?.end(id, call.client ?? "An AI tool", call.tool, error || result?.needs ? null : result);
       render();
       setTimeout(render, PAUSE + 100);
     },
@@ -567,6 +572,7 @@
     activity: '<path d="M9.5 8h8M9.5 12h8M9.5 16h8M6.5 8h.01M6.5 12h.01M6.5 16h.01"/>',
     settings: '<path d="M6 9h6.500M16.5 9H18M6 15h1.500M11.5 15H18"/><circle cx="14.5" cy="9" r="2"/><circle cx="9.5" cy="15" r="2"/>',
     collapse: '<path d="M7.5 12h9"/>',
+    follow: '<circle cx="12" cy="12" r="4"/><path d="M12 5.500V8M12 16v2.500M5.500 12H8M16 12h2.500"/>',
     expand: '<path d="m8.5 10.5 3.5 3.5 3.5-3.5"/>',
   };
   const icon = (name) => {
@@ -731,6 +737,19 @@
     return made;
   };
 
+  // Moves the canvas to what they work on, until the user moves it
+  const followTool = () => {
+    const { following, shows } = canvas() ?? {};
+    if (!shows && !following) return [];
+    const made = tool("follow", "follow", following ? "Stop following on the canvas" : "Follow on the canvas", () => {
+      canvas().follow(!following);
+      render();
+    });
+    made.setAttribute("aria-pressed", following);
+    return [made];
+  };
+  if (canvas()) canvas().onfollow = () => render();
+
   const drawBar = (open) => {
     const { icon: glyph, title, detail, buttons = [] } = summary();
     root.toggleAttribute("data-asks", glyph === "asks");
@@ -740,14 +759,14 @@
       const main = element("div", "ligma-ai-main");
       main.append(element("span", "ligma-task-title", "AI tools"));
       if (isBrief()) return [main, tool("more", "activity", "Show what AI tools did", openUp), tool("collapse", "collapse", "Collapse", collapse)];
-    return [main, tool("settings", "settings", "AI tool settings", () => signal({}, "settings")), tool("collapse", "collapse", "Collapse", collapse)];
+      return [main, ...followTool(), tool("settings", "settings", "AI tool settings", () => signal({}, "settings")), tool("collapse", "collapse", "Collapse", collapse)];
     }
     const main = button("main", "ligma-ai-main", undefined, openUp);
     main.setAttribute("aria-expanded", false);
     main.title = title;
     main.append(icon(glyph), element("span", "ligma-task-title", title));
     if (detail) main.append(element("span", "ligma-task-quiet", detail));
-    return [main, ...buttons, tool("expand", "expand", "Show what AI tools did", openUp)];
+    return [main, ...buttons, ...followTool(), tool("expand", "expand", "Show what AI tools did", openUp)];
   };
 
   // Undoes typing on macOS, as `TEXT_UNDO_JS` in tabs.rs would if the keys
@@ -1047,6 +1066,7 @@
       shownFor = next.open;
       called = true;
     }
+    canvas()?.tasks({ cards: next.cards, canvas: Boolean(next.on && next.canvas) });
     render();
     place();
     outline();

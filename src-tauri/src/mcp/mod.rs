@@ -18,7 +18,8 @@
 //! Changing a file needs the user's approval, once per task, and can be
 //! undone after (`tasks.rs`, with `edit.js` in the page). A file can have a
 //! guide too, rules of the user's that agents get with it (`guides.rs`).
-//! `window.js` shows all of it over the file's canvas
+//! `window.js` shows all of it over the file's canvas, and `canvas.js` on it,
+//! where the layers are
 
 mod caller;
 pub mod clients;
@@ -43,6 +44,10 @@ pub use tasks::open;
 /// Shows what AI tools ask, do and did in Figma tabs
 pub const WINDOW_JS: &str = include_str!("window.js");
 
+/// Shows on the canvas where AI tools read and edit. Before `WINDOW_JS`,
+/// which tells it
+pub const CANVAS_JS: &str = include_str!("canvas.js");
+
 /// Puts "Ligma MCP" in place of Figma's MCP section in the right panel
 pub const SIDEBAR_JS: &str = include_str!("sidebar.js");
 
@@ -53,14 +58,21 @@ pub const FRAMES_JS: &str = include_str!("frames.js");
 pub const SIGNAL_HOST: &str = "mcp.ligma.invalid";
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+static ON_CANVAS: AtomicBool = AtomicBool::new(true);
 
 pub fn init(settings: &crate::settings::Settings) {
     ENABLED.store(settings.ligma_mcp, Ordering::Relaxed);
+    ON_CANVAS.store(settings.ligma_mcp_canvas, Ordering::Relaxed);
 }
 
 /// Whether AI tools may use files
 pub fn enabled() -> bool {
     ENABLED.load(Ordering::Relaxed)
+}
+
+/// Whether the canvas shows what they do (see canvas.js)
+fn on_canvas() -> bool {
+    enabled() && ON_CANVAS.load(Ordering::Relaxed)
 }
 
 pub fn apply_settings(app: &AppHandle, settings: &crate::settings::Settings) {

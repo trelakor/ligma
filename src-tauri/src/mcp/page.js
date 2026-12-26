@@ -650,7 +650,7 @@
   };
 
   window.__ligmaAgent = {
-    start({ id, key, tool, args, until }) {
+    start({ id, key, tool, args, canvas, until }) {
       if (started.has(id)) return "ok";
       if (Date.now() > until) return "late";
       // As READY_JS in tabs.rs, and still this file
@@ -670,7 +670,7 @@
       started.add(id);
       running++;
       lastUsed = Date.now();
-      if (listed) logged("start", id, tool, args);
+      if (listed) logged("start", id, tool, args, canvas);
       (async () => {
         try {
           if (!run) throw new Refused(`There's no tool ${tool}`);

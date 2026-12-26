@@ -918,7 +918,7 @@ pub(super) fn push(app: &AppHandle) {
                 (
                     open.tab,
                     json!({
-                        "on": on, "key": open.key, "trusted": state.trusted.contains(&open.key), "cards": own, "others": others.collect::<Vec<_>>(),
+                        "on": on, "canvas": super::on_canvas(), "key": open.key, "trusted": state.trusted.contains(&open.key), "cards": own, "others": others.collect::<Vec<_>>(),
                         "guide": super::guides::card(&open.key), "open": opening,
                     }),
                 )

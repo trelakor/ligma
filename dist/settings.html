@@ -1517,6 +1517,12 @@
           <div class="hint" id="mcp-status-hint"></div>
         </span>
       </div>
+      <label class="row nested" id="mcp-canvas-row" data-keywords="glow cursor follow animation agent">
+        <span class="label">Show them on the canvas
+          <div class="hint">Each has a cursor that goes to the layers it reads and edits, and the canvas glows while it works</div>
+        </span>
+        <input type="checkbox" class="switch" id="ligma-mcp-canvas">
+      </label>
     </section>
     <section>
       <h2 id="mcp-clients-head">Quick connect</h2>
@@ -2575,6 +2581,7 @@
     $("new-home-start").value = settings.ligmaHomeStart;
     $("new-home-tab-search").checked = settings.ligmaHomeNewTabSearch;
     $("ligma-mcp").checked = settings.ligmaMcp;
+    $("ligma-mcp-canvas").checked = settings.ligmaMcpCanvas;
     // Without sleep nothing is unloaded, so the other memory options do nothing
     for (const [id, enabled] of [
       ["sleep-after-row", sleeping],
@@ -2590,6 +2597,7 @@
       ["local-heal-row", settings.hideFreeAiActions],
       ["local-upscale-row", settings.hideFreeAiActions],
       ["mcp-status-row", settings.ligmaMcp],
+      ["mcp-canvas-row", settings.ligmaMcp],
       ["new-home-start-row", settings.ligmaHome],
       ["new-home-tab-search-row", settings.ligmaHome],
       ["frame-palette-row", settings.frameColors],
@@ -2685,6 +2693,7 @@
       ligmaHomeStart: $("new-home-start").value,
       ligmaHomeNewTabSearch: $("new-home-tab-search").checked,
       ligmaMcp: $("ligma-mcp").checked,
+      ligmaMcpCanvas: $("ligma-mcp-canvas").checked,
       ...changes,
     };
     show();

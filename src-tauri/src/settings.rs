@@ -192,6 +192,8 @@ pub struct Settings {
     /// Ligma MCP: let AI tools read open files, and edit them once the user
     /// allows it (see mcp/)
     pub ligma_mcp: bool,
+    /// Show on the canvas where AI tools read and edit (see mcp/canvas.js)
+    pub ligma_mcp_canvas: bool,
     /// Shortcuts changed in Settings > Keyboard (see keyboard.rs): for each
     /// of Figma's actions, by its name, or Ligma's, as "ligma:new-tab", the
     /// shortcuts that run it in place of its own. An empty list for none
@@ -271,6 +273,7 @@ impl Default for Settings {
             ligma_home_start: "home".into(),
             ligma_home_new_tab_search: true,
             ligma_mcp: true,
+            ligma_mcp_canvas: true,
             keyboard_shortcuts: BTreeMap::new(),
             figma_flags: BTreeMap::new(),
             figma_variants: BTreeMap::new(),
