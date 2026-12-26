@@ -46,8 +46,8 @@ pub fn list() -> Vec<Value> {
         tool(
             "list_files",
             "List files",
-            "The files open in the user's Ligma tabs: key, name, editor, which are on screen, and the current one. One asleep \
-             wakes as you use it.",
+            "The files open in the user's Ligma tabs: key, name, editor, if on screen, and the current one. One asleep wakes \
+             as you use it.",
             json!({}),
             json!([]),
         ),
@@ -65,7 +65,7 @@ pub fn list() -> Vec<Value> {
         tool(
             "get_file",
             "Get file",
-            "A file's pages, the one the user is on with its top layers or slides, and what they have selected.",
+            "A file's pages, the one the user is on with its top layers or slides, and their selection.",
             json!({ "file": read, "from": from }),
             json!(["file"]),
         ),
