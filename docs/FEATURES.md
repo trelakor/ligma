@@ -152,7 +152,7 @@ Ligma has an MCP server, so AI tools such as Claude Code, Cursor and Codex can r
 
 - Settings > AI Tools > Connect AI tools to your files (`"ligmaMcp"`, on by default) turns it on or off.
 - Quick connect lists the AI tools found on your computer (Claude Code, Claude Desktop, Codex, Cursor, Visual Studio Code, Windsurf, Gemini CLI and Antigravity), each with a switch that adds Ligma to its MCP settings or removes it. Ligma changes only its own entry and leaves alone a file it can't read. Claude Code's is changed through its own `claude mcp` command, and it's listed once for each folder it keeps settings in (`CLAUDE_CONFIG_DIR`), as T3 Code gives each account its own, such as `~/.claude-main`. Restart the tool afterwards. Set up by hand shows the entry for any other tool.
-- Earlier versions of Ligma set up the servers of Figwright and Figma MCP Bridge. Those entries become Ligma's on the first launch. One you set up or changed stays as it is. If an AI tool only has such a one, turn it on in Quick connect to add Ligma's.
+- Earlier versions of Ligma set up the servers of Figwright and Figma MCP Bridge. Those entries become Ligma's on the first launch. One you set up or changed stays as it is, and so do they next to a `ligma` server of your own. If an AI tool only has such a one, turn it on in Quick connect to add Ligma's.
 - With nothing selected, Figma's right panel shows Ligma MCP in place of Figma's own MCP section, and which AI tools are connected.
 - The AI tool starts `ligma mcp`, which opens Ligma if it isn't running. Nothing else needs installing, and no port is opened.
 

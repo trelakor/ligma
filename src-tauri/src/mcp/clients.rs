@@ -435,11 +435,12 @@ fn run(claude: &Path, args: &[&str], profile: Option<&Path>) -> Result<(), Strin
 /// entries as Ligma wrote them, pinned to a version
 pub fn migrate() {
     // Not to a debug build's
-    if cfg!(debug_assertions) || executable().is_err() {
+    if cfg!(debug_assertions) {
         return;
     }
+    let Ok(command) = executable() else { return };
     for client in found() {
-        if !old(client.format, &client.path).is_ok_and(|old| !old.is_empty()) {
+        if !migrates(client.format, &client.path, &command).unwrap_or(false) {
             continue;
         }
         match set(&client, true) {
@@ -447,6 +448,13 @@ pub fn migrate() {
             Err(error) => log::warn!("Couldn't give {} Ligma's own MCP server: {error}", client.name),
         }
     }
+}
+
+/// Whether the file has what Ligma wrote before, and no other server under
+/// `NAME`, which only the user's own click in Settings may replace
+fn migrates(format: Format, path: &Path, command: &str) -> Result<bool, String> {
+    let free = current(format, path, NAME)?.is_none_or(|there| is_latest(format, &there, command));
+    Ok(free && !old(format, path)?.is_empty())
 }
 
 /// Whether `entry` is exactly what Ligma wrote for `package`: started with
@@ -718,6 +726,18 @@ mod tests {
             let text = set_json(path, Format::McpServers, Some(&exe()), &old(Format::McpServers, path).unwrap()).unwrap();
             assert!(text.contains("@latest"));
         });
+    }
+
+    #[test]
+    fn migrates_nothing_over_a_server_of_the_same_name() {
+        let migrates = |ligma: &str| {
+            let config = format!(r#"{{"mcpServers":{{"figwright":{FIGWRIGHT}{ligma}}}}}"#);
+            with_file("h.json", &config, |path| migrates(Format::McpServers, path, EXE)).unwrap()
+        };
+        assert!(migrates(""));
+        assert!(migrates(&format!(r#","{NAME}":{}"#, entry(Format::McpServers, EXE))));
+        assert!(!migrates(&format!(r#","{NAME}":{{"url":"http://localhost"}}"#)));
+        assert!(!with_file("i.json", "{}", |path| super::migrates(Format::McpServers, path, EXE)).unwrap());
     }
 
     #[test]
