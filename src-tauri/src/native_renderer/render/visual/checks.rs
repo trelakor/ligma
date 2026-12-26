@@ -99,7 +99,7 @@ fn both_ways(tree: &Tree, paint: &rt::Paint, scale: f32) -> [Picture; 2] {
         drawn(tree, scale, |drawer| {
             drawer.aa = texels;
             drawer.lens = (!texels).then(skia_safe::Matrix::new_identity);
-            let shader = drawer.pattern(paint, skia_safe::Rect::from_wh(360.0 / scale, 360.0 / scale)).unwrap();
+            let shader = drawer.pattern(paint, skia_safe::Rect::from_wh(360.0 / scale, 360.0 / scale), None).unwrap().0;
             drawer.canvas.draw_paint(skia_safe::Paint::default().set_shader(shader));
         })
     })
@@ -195,7 +195,7 @@ fn pattern_made_quickly() {
             let shader = if pattern == 1 {
                 let mut kit = Kit::new();
                 kit.smoothed[0] = own(SMOOTHED);
-                pattern_shader(&kit, &tile, [0.0; 2], [false; 2], true, &skia_safe::Matrix::new_identity(), &skia_safe::Matrix::scale((0.7, 0.7)), 1.0, true).unwrap()
+                pattern_shader(&kit, &tile, [0.0; 2], [false; 2], true, &skia_safe::Matrix::new_identity(), &skia_safe::Matrix::scale((0.7, 0.7)), 1.0, true, None).unwrap()
             } else {
                 let repeat = (skia_safe::TileMode::Repeat, skia_safe::TileMode::Repeat);
                 let image = tile.to_shader(repeat, skia_safe::SamplingOptions::default(), None).unwrap();

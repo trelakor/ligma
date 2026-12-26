@@ -1934,28 +1934,34 @@ pub(super) fn tile_image(picture: &skia_safe::Picture, tile: Rect, scale: f32, i
 /// drawn by `ctm` at `px` pixels a unit, `gap` as `tile_image` has it: each
 /// pixel the average of the texels under it, smoothed into each other if
 /// `smooth`. Every other row or column is `moved` by half of it, only then.
-/// Without `aa` each pixel's drawn 4 times 4 times over
+/// Without `aa` each pixel's drawn 4 times 4 times over. Seen through the
+/// opacity in `cast`, it's its silhouette, each place in or not as Figma's are
 #[allow(clippy::too_many_arguments)]
-pub(super) fn pattern_shader(kit: &Kit, image: &Image, gap: [f32; 2], moved: [bool; 2], smooth: bool, local: &Matrix, ctm: &Matrix, px: f32, aa: bool) -> Option<Shader> {
+pub(super) fn pattern_shader(kit: &Kit, image: &Image, gap: [f32; 2], moved: [bool; 2], smooth: bool, local: &Matrix, ctm: &Matrix, px: f32, aa: bool, cast: Option<f32>) -> Option<Shader> {
     let mut to_device = *ctm;
     to_device.post_scale((px, px), None);
     to_device.pre_concat(local);
     let back = to_device.invert()?;
     let within = !aa as usize;
+    let cast = cast.map(|opacity| cut_out(casts_from(opacity)));
     if !smooth {
-        return averaged(kit.nearest[within].as_ref()?, image, TileMode::Repeat, None, local, &back);
+        return averaged(kit.nearest[within].as_ref()?, image, TileMode::Repeat, cast, local, &back);
     }
-    smoothed(kit.smoothed[within].as_ref()?, image, TileMode::Repeat, gap, moved, local, &back)
+    smoothed(kit.smoothed[within].as_ref()?, image, TileMode::Repeat, cast, gap, moved, local, &back)
 }
 
 /// `averaged` with each smoothed between its texels
-fn smoothed(effect: &RuntimeEffect, image: &Image, tile: TileMode, gap: [f32; 2], moved: [bool; 2], local: &Matrix, back: &Matrix) -> Option<Shader> {
+#[allow(clippy::too_many_arguments)]
+fn smoothed(effect: &RuntimeEffect, image: &Image, tile: TileMode, cast: Option<skia_safe::ColorFilter>, gap: [f32; 2], moved: [bool; 2], local: &Matrix, back: &Matrix) -> Option<Shader> {
     // Column major
     let footprint = [back.scale_x(), back.skew_y(), back.skew_x(), back.scale_y()];
     let moved = moved.map(|moved| moved as u32 as f32);
     let tiled = [(tile == TileMode::Repeat) as u32 as f32];
     let linear = SamplingOptions::new(FilterMode::Linear, MipmapMode::None);
-    let child = image.to_shader((tile, tile), linear, &Matrix::scale((2.0, 2.0)))?;
+    let mut child = image.to_shader((tile, tile), linear, &Matrix::scale((2.0, 2.0)))?;
+    if let Some(cast) = cast {
+        child = child.with_color_filter(cast);
+    }
     let uniforms: Vec<u8> = footprint.iter().chain(&[image.width() as f32, image.height() as f32]).chain(&gap).chain(&moved).chain(&tiled).flat_map(|v| v.to_le_bytes()).collect();
     effect.make_shader(Data::new_copy(&uniforms), &[child.into()], Some(local))
 }
@@ -1980,7 +1986,7 @@ pub(super) fn effect_shader(kit: &Kit, image: &Image, at: Rect, ctm: &Matrix, px
     }
     if aa {
         if let (Some(effect), Some(back)) = (&kit.smoothed[0], to_device.invert()) {
-            return smoothed(effect, image, TileMode::Clamp, [0.0; 2], [false; 2], &local, &back);
+            return smoothed(effect, image, TileMode::Clamp, None, [0.0; 2], [false; 2], &local, &back);
         }
     }
     image.to_shader((TileMode::Clamp, TileMode::Clamp), linear, &local)

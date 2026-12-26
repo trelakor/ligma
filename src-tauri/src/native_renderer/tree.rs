@@ -3167,9 +3167,14 @@ impl<'a> Drawer<'a> {
                 out.set_alpha_f(if self.cast { 1.0 } else { opacity });
             }
             PaintType::Pattern => {
-                let Some(shader) = self.pattern(paint, painted_box(path)) else { return };
+                let cast = (self.cast && !self.lit).then_some(opacity);
+                let Some((shader, cut)) = self.pattern(paint, painted_box(path), cast) else { return };
                 out.set_shader(shader);
                 out.set_alpha_f(opacity);
+                if cut {
+                    out.set_alpha_f(1.0);
+                    out.set_color_filter(self.shade.clone());
+                }
             }
             PaintType::CustomEffect => {
                 let Some(shader) = self.custom_fill(node, paint) else { return };
@@ -3243,8 +3248,9 @@ impl<'a> Drawer<'a> {
     }
 
     /// A pattern fill of what's in `area`: its source drawn into a tile, which
-    /// repeats
-    pub(super) fn pattern(&mut self, paint: &rt::Paint, area: Rect) -> Option<skia_safe::Shader> {
+    /// repeats. Seen through the opacity in `cast`, its silhouette where it
+    /// can be, and whether it is
+    pub(super) fn pattern(&mut self, paint: &rt::Paint, area: Rect, cast: Option<f32>) -> Option<(skia_safe::Shader, bool)> {
         let laid = Pattern::laid(paint, self.tree)?;
         let ctm = self.ctm();
         let px = self.px * ctm.scale_x().hypot(ctm.skew_y()) * laid.factor;
@@ -3254,11 +3260,11 @@ impl<'a> Drawer<'a> {
         if let Some((image, gap)) = image {
             let (mut texel, tile) = (local, laid.tile);
             texel.pre_scale((tile.width() / image.width() as f32, tile.height() / image.height() as f32), None);
-            if let Some(shader) = draw::pattern_shader(self.kit, &image, gap, laid.moved(), !laid.past, &texel, &ctm, self.px, self.aa) {
-                return Some(shader);
+            if let Some(shader) = draw::pattern_shader(self.kit, &image, gap, laid.moved(), !laid.past, &texel, &ctm, self.px, self.aa, cast) {
+                return Some((shader, cast.is_some()));
             }
         }
-        Some(picture.to_shader((TileMode::Repeat, TileMode::Repeat), FilterMode::Linear, &local, &if whole { laid.whole } else { laid.tile }))
+        Some((picture.to_shader((TileMode::Repeat, TileMode::Repeat), FilterMode::Linear, &local, &if whole { laid.whole } else { laid.tile }), false))
     }
 
     /// Pattern `laid`'s tile, for where it's drawn at `px` pixels a unit of
