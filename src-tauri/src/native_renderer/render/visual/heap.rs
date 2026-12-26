@@ -2,7 +2,9 @@
 //! counted, Rust's, Skia's and the GPU driver's alike, with where one each
 //! KB or so came from. Not a test that fails, as it's for a recording of a
 //! big file of your own, as `opening` is: `LIGMA_VISUAL_OWN="path|x|y|scale"`,
-//! and `LIGMA_VISUAL_WHO=1` for who holds what, which slows it down
+//! and `LIGMA_VISUAL_WHO=1` for who holds what, which slows it down, less so
+//! with `LIGMA_VISUAL_OVER=8192`, of blocks at least that big alone.
+//! `LIGMA_VISUAL_AT=4,9` says it that many seconds in too
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -86,6 +88,9 @@ struct Line {
     address: u64,
 }
 
+/// Only blocks at least this big are noted, as LIGMA_VISUAL_OVER says
+static OVER: LazyLock<usize> = LazyLock::new(|| std::env::var("LIGMA_VISUAL_OVER").ok().and_then(|over| over.parse().ok()).unwrap_or(0));
+
 /// Of every this many bytes a thread allocates, one place is found, or as
 /// many as LIGMA_VISUAL_EVERY says
 static EVERY: LazyLock<usize> = LazyLock::new(|| std::env::var("LIGMA_VISUAL_EVERY").ok().and_then(|every| every.parse().ok()).unwrap_or(4096));
@@ -143,7 +148,7 @@ fn gone(at: usize) {
 }
 
 fn took(at: usize, size: usize) {
-    if at == 0 || !ON.load(Ordering::Relaxed) || WITHIN.get() {
+    if at == 0 || !ON.load(Ordering::Relaxed) || WITHIN.get() || size < *OVER {
         return;
     }
     // Let go of by what isn't counted
@@ -565,6 +570,7 @@ unsafe fn reroute(at: *mut u8, real: &AtomicUsize, to: usize) -> bool {
 /// Windows' own are in
 fn hook() {
     LazyLock::force(&EVERY);
+    LazyLock::force(&OVER);
     let names = [
         ([c"HeapAlloc", c"RtlAllocateHeap"], alloc as *const () as usize),
         ([c"HeapReAlloc", c"RtlReAllocateHeap"], realloc as *const () as usize),
@@ -1124,6 +1130,7 @@ fn heap() {
             std::thread::scope(|scope| {
                 scope.spawn(|| {
                     let mut peak = (0, Vec::new());
+                    let mut ats: std::collections::VecDeque<f64> = std::env::var("LIGMA_VISUAL_AT").unwrap_or_default().split(',').filter_map(|at| at.parse().ok()).collect();
                     let mut highest = (0, String::new(), Vec::new());
                     let (mut card, mut on_card) = (0, String::new());
                     let (began, mut said) = (Instant::now(), Instant::now());
@@ -1145,6 +1152,9 @@ fn heap() {
                             let images = [&HOLDS[0], &super::zooming::COMING].map(|held| held.load(Ordering::Relaxed) >> 20);
                             println!("  {:.2} s: on the GPU {:?}, images there and not taken in yet {images:?}, {}", began.elapsed().as_secs_f64(), super::opening::used(), kinds(recording).split(", apart the").next().unwrap());
                             println!("      {}", super::opening::by_purpose());
+                        }
+                        if let Some(at) = ats.pop_front_if(|at| counting && began.elapsed().as_secs_f64() >= *at) {
+                            seen.push((format!("{what}, after {at} s"), now()));
                         }
                         if counting && held() > peak.0 + (2 << 20) {
                             peak = (held(), now());
