@@ -505,9 +505,10 @@ fn one(hosted: &mut Hosted, fetch: &Fetch, missing: &mut HashMap<String, (String
         None => vec![0; (job.width * job.height * 4) as usize],
     };
     let start = Instant::now();
-    let pixels = host.run(&job.node, &chain, &job.pixels, job.width, job.height, job.scale, 0.0)?;
+    dump(&job, "in", &job.pixels);
+    let pixels = host.run(&job.node, &chain, std::mem::take(&mut job.pixels), job.width, job.height, job.scale, 0.0)?;
     let ran = start.elapsed();
-    dump(&job, &pixels);
+    dump(&job, "out", &pixels);
     let img = shrunk(&pixels, job.width, job.height, job.scale, job.shown)?;
     trace(|| format!("effects {} {}x{} {:.1}ms run={:.1} shown={:.0}", job.key, job.width, job.height, start.elapsed().as_secs_f64() * 1000.0, ran.as_secs_f64() * 1000.0, job.shown));
     Ok((img, Full { data: Pixels::Raw(pixels.into()), width: job.width, height: job.height, scale: job.scale, used: 0 }))
@@ -661,15 +662,14 @@ fn halve(pixels: &[u8], width: u32, height: u32) -> (Vec<u8>, u32, u32) {
 
 /// Dev tools: with LIGMA_NATIVE_EFFECT_DUMP set to a folder, each run's
 /// input and output go there as raw premultiplied RGBA, and its chain as JSON
-fn dump(job: &Run, output: &[u8]) {
+fn dump(job: &Run, what: &str, pixels: &[u8]) {
     let Some(dir) = std::env::var_os("LIGMA_NATIVE_EFFECT_DUMP").filter(|_| super::dev()) else {
         return;
     };
     let dir = std::path::PathBuf::from(dir);
     let name = job.key.replace([':', '>', ';'], "_");
     let _ = std::fs::create_dir_all(&dir);
-    let _ = std::fs::write(dir.join(format!("{name}.in.rgba")), &job.pixels);
-    let _ = std::fs::write(dir.join(format!("{name}.out.rgba")), output);
+    let _ = std::fs::write(dir.join(format!("{name}.{what}.rgba")), pixels);
     let chain: Vec<_> = job.chain.iter().map(|(id, params)| serde_json::json!([id, params])).collect();
     let _ = std::fs::write(dir.join(format!("{name}.json")), serde_json::json!({ "width": job.width, "height": job.height, "scale": job.scale, "chain": chain }).to_string());
 }

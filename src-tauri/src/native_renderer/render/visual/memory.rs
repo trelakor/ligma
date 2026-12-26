@@ -489,7 +489,13 @@ exports.render = (device, frame) => {
     let chain = |names: &[&str]| names.iter().map(|name| (name.to_string(), "{}".to_string())).collect::<Vec<_>>();
     let mut run = |names: &[&str], input: &[u8]| {
         MOST.store(0, Ordering::SeqCst);
-        let drawn = host.run("1:2", &chain(names), input, side, side, 1.0, 0.0).unwrap();
+        let (input, chain) = (input.to_vec(), chain(names));
+        let before = HEAP.get();
+        HIGHEST.set(before);
+        let drawn = host.run("1:2", &chain, input, side, side, 1.0, 0.0).unwrap();
+        // What they ran on makes room for what they drew
+        let more = HIGHEST.get() - before;
+        assert!(more < drawn.len() as isize / 2, "{test}: {more} bytes more were held than what they ran on, of {}", drawn.len());
         (drawn, MOST.load(Ordering::SeqCst))
     };
     let (mut one_by_one, mut biggest) = (input.clone(), 0);

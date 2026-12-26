@@ -1191,8 +1191,9 @@ impl Host {
     /// Runs node `node`'s `chain` of effects, `(id, params as JSON)`, over
     /// `input`, `width` by `height` premultiplied RGBA pixels drawn at
     /// `scale` pixels a unit, and returns the pixels they draw, the same
-    /// size and premultiplied too
-    pub fn run(&mut self, node: &str, chain: &[(String, String)], input: &[u8], width: u32, height: u32, scale: f32, time: f64) -> Result<Vec<u8>, String> {
+    /// size and premultiplied too. `input` is let go of once the GPU has it,
+    /// before what they draw is read, as each takes up to 16 MB and more
+    pub fn run(&mut self, node: &str, chain: &[(String, String)], input: Vec<u8>, width: u32, height: u32, scale: f32, time: f64) -> Result<Vec<u8>, String> {
         let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
         let began = std::time::Instant::now();
         let (input_id, output_id, output) = {
@@ -1212,10 +1213,11 @@ impl Host {
             });
             gpu.queue.write_texture(
                 wgpu::TexelCopyTextureInfo { texture: &source, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                input,
+                &input,
                 wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: Some(height) },
                 size,
             );
+            drop(input);
             let target = gpu.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("effect output"),
                 size,
