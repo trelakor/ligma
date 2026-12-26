@@ -592,14 +592,25 @@ impl Churn {
 }
 
 /// What's held after each of at least `rounds` of `steps` things done at
-/// random, for `lasts`, and what of it goes on growing
+/// random, for `lasts`, and what of it goes on growing: over as many again,
+/// as what's started late beside other tests, a thread of the system's or its
+/// heap, stays once and no more than that
 fn churn(rounds: usize, steps: usize, lasts: Duration, rests: Duration) -> Vec<String> {
     super::close();
     let seed = std::env::var("LIGMA_VISUAL_SPEED").ok().and_then(|seed| seed.parse().ok()).unwrap_or(1);
     let mut churn = Churn::open(seed);
     let began = Instant::now();
     let (mut noted, mut settled, mut counting) = (Vec::new(), None, false);
-    while noted.len() < rounds || began.elapsed() < lasts {
+    let mut least = rounds;
+    let grown = loop {
+        if noted.len() >= least && began.elapsed() >= lasts {
+            let grown = growing(&noted, 1);
+            if grown.is_empty() || least > rounds {
+                break grown;
+            }
+            println!("gone on for as many again: {}", grown.join(", "));
+            least = noted.len() * 2;
+        }
         if noted.len() % 3 == 2 {
             churn = churn.restarted();
         }
@@ -614,14 +625,14 @@ fn churn(rounds: usize, steps: usize, lasts: Duration, rests: Duration) -> Vec<S
         if gpu_census::on() && noted.len() % 3 == 0 {
             println!("after {}:\n{}", noted.len(), gpu_census::report());
         }
-    }
+    };
     println!("{} rounds in {:.0} s, done {:?}", noted.len(), began.elapsed().as_secs_f64(), churn.done);
     say(&noted);
     if let Some((number, settled)) = settled {
         println!("since round {number}:");
         heap::say_grown(&settled);
     }
-    growing(&noted, 1)
+    grown
 }
 
 /// The same page seen the same takes no more after all sorts done at random
