@@ -7,7 +7,9 @@
 //! MCP Bridge, and keeps everything else as it was, including the order of
 //! keys. A file it can't read is left alone, with an error. Claude Code's
 //! file is written by Claude Code all the time, so its own command changes
-//! that one, and Settings shows the command if Ligma can't find it
+//! that one, and Settings shows the command if Ligma can't find it. Claude
+//! Code can have more than one folder of settings (`CLAUDE_CONFIG_DIR`), as
+//! T3 Code gives each account its own, and each one is listed
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -23,9 +25,13 @@ use tauri_plugin_clipboard_manager::ClipboardExt;
 /// one doesn't take an installed Ligma's place
 pub const NAME: &str = if cfg!(debug_assertions) { "ligma-debug" } else { "ligma" };
 
-/// What Ligma added before it had a server of its own. The switch replaces
-/// or removes them
-const OLD_NAMES: [&str; 2] = ["figwright", "figma-bridge"];
+/// What Ligma added before it had a server of its own, and the npm package
+/// of each. The switch replaces or removes them, if they're still as Ligma
+/// wrote them (see `by_ligma`)
+const OLD: [(&str, &str); 2] = [("figwright", "@figwright/mcp"), ("figma-bridge", "@gethopp/figma-mcp-bridge")];
+
+/// Has Claude Code keep its settings in another folder
+const CLAUDE_DIR: &str = "CLAUDE_CONFIG_DIR";
 
 /// Longest wait for Claude Code's command
 const CLAUDE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -43,6 +49,16 @@ enum Format {
     ClaudeCode,
 }
 
+/// An AI tool with settings of its own on this computer
+struct Found {
+    id: String,
+    name: String,
+    format: Format,
+    path: PathBuf,
+    /// Claude Code's `CLAUDE_CONFIG_DIR` for these, if not its usual place
+    profile: Option<PathBuf>,
+}
+
 struct Client {
     id: &'static str,
     name: &'static str,
@@ -53,7 +69,6 @@ struct Client {
 
 const CLIENTS: &[Client] = &[
     Client { id: "claude-desktop", name: "Claude Desktop", format: Format::McpServers, find: claude_desktop },
-    Client { id: "claude-code", name: "Claude Code", format: Format::ClaudeCode, find: claude_code },
     Client { id: "codex", name: "Codex", format: Format::Toml, find: codex },
     Client { id: "cursor", name: "Cursor", format: Format::McpServers, find: cursor },
     Client { id: "vscode", name: "Visual Studio Code", format: Format::VsCode, find: vscode },
@@ -61,6 +76,19 @@ const CLIENTS: &[Client] = &[
     Client { id: "gemini", name: "Gemini CLI", format: Format::McpServers, find: gemini },
     Client { id: "antigravity", name: "Antigravity", format: Format::McpServers, find: antigravity },
 ];
+
+/// The AI tools on this computer, in the order Settings lists them
+fn found() -> Vec<Found> {
+    let mut all: Vec<Found> = CLIENTS
+        .iter()
+        .filter_map(|client| Some(Found { id: client.id.into(), name: client.name.into(), format: client.format, path: (client.find)()?, profile: None }))
+        .collect();
+    let place = usize::from(all.first().is_some_and(|first| first.id == "claude-desktop"));
+    let dir = std::env::var_os(CLAUDE_DIR).map(PathBuf::from).filter(|dir| dir.is_absolute());
+    let code = home().map(|home| claude_code(&home, dir)).unwrap_or_default();
+    all.splice(place..place, code);
+    all
+}
 
 fn home() -> Option<PathBuf> {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from)
@@ -111,10 +139,27 @@ fn subdirs(dir: &Path, prefix: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-fn claude_code() -> Option<PathBuf> {
-    let home = home()?;
-    let file = home.join(".claude.json");
-    (file.is_file() || home.join(".claude").is_dir()).then_some(file)
+/// Claude Code's settings in `home`: the usual ones, those of `dir`, which
+/// `CLAUDE_CONFIG_DIR` names, and those of folders beside ~/.claude, where
+/// apps that keep more than one account put them. ~/.claude itself has the
+/// file only if `CLAUDE_CONFIG_DIR` was once set to it
+fn claude_code(home: &Path, dir: Option<PathBuf>) -> Vec<Found> {
+    const FILE: &str = ".claude.json";
+    let usual = home.join(".claude");
+    let mut out = Vec::new();
+    if home.join(FILE).is_file() || usual.is_dir() {
+        out.push(Found { id: "claude-code".into(), name: "Claude Code".into(), format: Format::ClaudeCode, path: home.join(FILE), profile: None });
+    }
+    let mut dirs = subdirs(home, ".claude");
+    dirs.retain(|dir| *dir != usual && dir.join(FILE).is_file());
+    dirs.extend(dir.filter(|dir| dir.is_dir()));
+    dirs.sort();
+    dirs.dedup();
+    out.extend(dirs.into_iter().map(|dir| {
+        let name = dir.strip_prefix(home).unwrap_or(&dir).display().to_string();
+        Found { id: format!("claude-code:{name}"), name: format!("Claude Code ({name})"), format: Format::ClaudeCode, path: dir.join(FILE), profile: Some(dir) }
+    }));
+    out
 }
 
 fn codex() -> Option<PathBuf> {
@@ -173,8 +218,8 @@ fn entry(format: Format, command: &str) -> Value {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientState {
-    id: &'static str,
-    name: &'static str,
+    id: String,
+    name: String,
     /// "off", "on", or "outdated": an entry for a Ligma that was elsewhere, or
     /// for a server Ligma used before
     state: &'static str,
@@ -219,26 +264,41 @@ fn current(format: Format, path: &Path, name: &str) -> Result<Option<String>, St
     Ok(config.get(servers_key(format)).and_then(|servers| servers.get(name)).map(Value::to_string))
 }
 
-/// "off", "on" or "outdated", for a server started with `command`
-fn connected(format: Format, path: &Path, command: &str) -> Result<&'static str, String> {
-    let old = OLD_NAMES.iter().try_fold(false, |old, name| Ok::<_, String>(old || current(format, path, name)?.is_some()))?;
-    let Some(found) = current(format, path, NAME)? else { return Ok(if old { "outdated" } else { "off" }) };
-    let latest = match format {
-        Format::Toml => found.contains(&toml_entry(command)),
-        // Claude Code adds fields of its own
-        _ => serde_json::from_str::<Value>(&found).is_ok_and(|found| found["command"] == command && found["args"] == json!(["mcp"])),
-    };
-    Ok(if latest && !old { "on" } else { "outdated" })
+/// The servers Ligma added before that are still there as it wrote them
+fn old(format: Format, path: &Path) -> Result<Vec<&'static str>, String> {
+    let mut names = Vec::new();
+    for (name, package) in OLD {
+        if current(format, path, name)?.is_some_and(|entry| by_ligma(format, &entry, package)) {
+            names.push(name);
+        }
+    }
+    Ok(names)
 }
 
-fn state(client: &Client, path: &Path) -> ClientState {
-    let found = executable().and_then(|command| connected(client.format, path, &command));
+/// Whether `found`, the entry named `NAME`, starts `command`
+fn is_latest(format: Format, found: &str, command: &str) -> bool {
+    match format {
+        Format::Toml => found.contains(toml_entry(command).trim_end()),
+        // Claude Code adds fields of its own
+        _ => serde_json::from_str::<Value>(found).is_ok_and(|found| found["command"] == command && found["args"] == json!(["mcp"])),
+    }
+}
+
+/// "off", "on" or "outdated", for a server started with `command`
+fn connected(format: Format, path: &Path, command: &str) -> Result<&'static str, String> {
+    let old = !old(format, path)?.is_empty();
+    let Some(found) = current(format, path, NAME)? else { return Ok(if old { "outdated" } else { "off" }) };
+    Ok(if is_latest(format, &found, command) && !old { "on" } else { "outdated" })
+}
+
+fn state(client: Found) -> ClientState {
+    let found = executable().and_then(|command| connected(client.format, &client.path, &command));
     let (state, error) = match found {
         Ok(state) => (state, None),
         Err(error) => ("off", Some(error)),
     };
     let manual = matches!(client.format, Format::ClaudeCode) && claude().is_none();
-    ClientState { id: client.id, name: client.name, state, manual, path: path.display().to_string(), error }
+    ClientState { id: client.id, name: client.name, state, manual, path: client.path.display().to_string(), error }
 }
 
 /// The AI tools found on this computer
@@ -247,7 +307,7 @@ pub async fn get_mcp_clients(webview: Webview) -> Vec<ClientState> {
     if !crate::settings::from_settings_window(&webview) {
         return Vec::new();
     }
-    CLIENTS.iter().filter_map(|client| Some(state(client, &(client.find)()?))).collect()
+    found().into_iter().map(state).collect()
 }
 
 /// Adds the server to a tool's MCP settings (`on`), or updates it, or
@@ -257,41 +317,56 @@ pub async fn set_mcp_client(webview: Webview, id: String, on: bool) -> Result<Cl
     if !crate::settings::from_settings_window(&webview) {
         return Err("not allowed".into());
     }
-    let client = CLIENTS.iter().find(|client| client.id == id).ok_or("No such AI tool")?;
-    let path = (client.find)().ok_or_else(|| format!("{} isn't installed", client.name))?;
-    set(client.format, &path, on)?;
+    let client = found().into_iter().find(|client| client.id == id).ok_or("That AI tool isn't on this computer anymore")?;
+    set(&client, on)?;
     log::info!("{} {NAME} for {}", if on { "added" } else { "removed" }, client.name);
-    Ok(state(client, &path))
+    Ok(state(client))
 }
 
-fn set(format: Format, path: &Path, on: bool) -> Result<(), String> {
+fn set(client: &Found, on: bool) -> Result<(), String> {
+    let (format, path) = (client.format, client.path.as_path());
     // Removing works from anywhere
     let command = if on { executable()? } else { String::new() };
-    let mut names = OLD_NAMES.to_vec();
-    names.push(NAME);
-    let mut there = Vec::new();
-    for name in names {
-        if current(format, path, name)?.is_some() {
-            there.push(name);
-        }
-    }
+    let old = old(format, path)?;
+    let there = current(format, path, NAME)?;
     // Nothing to remove, and no file made for it
-    if !on && there.is_empty() {
+    if !on && old.is_empty() && there.is_none() {
         return Ok(());
     }
     let text = match format {
         Format::ClaudeCode => {
             let claude = claude().ok_or("Ligma couldn't find the claude command. Copy the command below and run it in a terminal.")?;
-            // It has no way to replace one
-            for name in there {
-                run(&claude, &["mcp", "remove", "--scope", "user", name])?;
-            }
-            return if on { run(&claude, &["mcp", "add", "--scope", "user", NAME, "--", &command, "mcp"]) } else { Ok(()) };
+            return set_claude(&command, there, &old, |args| run(&claude, args, client.profile.as_deref()));
         }
-        Format::Toml => set_toml(&std::fs::read_to_string(path).unwrap_or_default(), on.then_some(&command)),
-        format => set_json(path, format, on.then_some(&command))?,
+        Format::Toml => set_toml(&std::fs::read_to_string(path).unwrap_or_default(), on.then_some(&command), &old),
+        format => set_json(path, format, on.then_some(&command), &old)?,
     };
-    write(path, &text)
+    super::write(path, &text).map_err(|error| format!("Couldn't save {}: {error}", path.display()))
+}
+
+/// Has Claude Code start `command`, or nothing if it's empty. `there` is the
+/// entry it has now, and `run` its command. It has no way to replace one, so
+/// if adding fails the last one is put back, and the `old` ones only go once
+/// the new one is there
+fn set_claude(command: &str, there: Option<String>, old: &[&str], run: impl Fn(&[&str]) -> Result<(), String>) -> Result<(), String> {
+    let remove = |name: &str| run(&["mcp", "remove", "--scope", "user", name]);
+    let latest = there.as_ref().is_some_and(|there| !command.is_empty() && is_latest(Format::ClaudeCode, there, command));
+    if !latest {
+        if there.is_some() {
+            remove(NAME)?;
+        }
+        if !command.is_empty() {
+            if let Err(error) = run(&["mcp", "add", "--scope", "user", NAME, "--", command, "mcp"]) {
+                if let Some(there) = there {
+                    if let Err(error) = run(&["mcp", "add-json", "--scope", "user", NAME, &there]) {
+                        log::warn!("Couldn't put back Claude Code's entry for {NAME}: {error}");
+                    }
+                }
+                return Err(error);
+            }
+        }
+    }
+    old.iter().try_for_each(|name| remove(name))
 }
 
 /// Claude Code's command, where its installers put it. An app has less in
@@ -312,9 +387,14 @@ fn claude() -> Option<PathBuf> {
     dirs.iter().filter(|dir| dir.is_absolute()).flat_map(|dir| names.iter().map(|name| dir.join(name))).find(|path| path.is_file())
 }
 
-/// Runs Claude Code's command, which changes its settings and ends
-fn run(claude: &Path, args: &[&str]) -> Result<(), String> {
+/// Runs Claude Code's command, which changes its settings, in `profile` or
+/// the usual place, and ends
+fn run(claude: &Path, args: &[&str], profile: Option<&Path>) -> Result<(), String> {
     let mut command = std::process::Command::new(claude);
+    match profile {
+        Some(dir) => command.env(CLAUDE_DIR, dir),
+        None => command.env_remove(CLAUDE_DIR),
+    };
     command.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     // One from npm needs the Node.js beside it
     let path = std::env::var_os("PATH").unwrap_or_default();
@@ -358,33 +438,66 @@ pub fn migrate() {
     if cfg!(debug_assertions) || executable().is_err() {
         return;
     }
-    for client in CLIENTS {
-        let Some(path) = (client.find)() else { continue };
-        let ours = matches!(current(client.format, &path, OLD_NAMES[0]), Ok(Some(found)) if by_ligma(&found));
-        if !ours {
+    for client in found() {
+        if !old(client.format, &client.path).is_ok_and(|old| !old.is_empty()) {
             continue;
         }
-        match set(client.format, &path, true) {
+        match set(&client, true) {
             Ok(()) => log::info!("{} now has Ligma's own MCP server", client.name),
             Err(error) => log::warn!("Couldn't give {} Ligma's own MCP server: {error}", client.name),
         }
     }
 }
 
-fn by_ligma(entry: &str) -> bool {
-    let version = entry.split_once("@figwright/mcp@").map(|(_, rest)| rest.split('"').next().unwrap_or_default());
-    entry.contains("npx") && version.is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()))
+/// Whether `entry` is exactly what Ligma wrote for `package`: started with
+/// npx, pinned to a version, and nothing else. One the user changed or set
+/// up is theirs
+fn by_ligma(format: Format, entry: &str, package: &str) -> bool {
+    let parts = match format {
+        Format::Toml => {
+            let mut lines = entry.lines().map(str::trim).filter(|line| !line.is_empty()).skip(1);
+            let mut value = |key: &str| serde_json::from_str::<Value>(lines.next()?.strip_prefix(key)?.trim_start().strip_prefix('=')?).ok();
+            let parts = value("command").zip(value("args"));
+            parts.filter(|_| lines.next().is_none())
+        }
+        _ => serde_json::from_str::<Map<String, Value>>(entry).ok().and_then(|mut entry| {
+            let (command, args) = (entry.remove("command")?, entry.remove("args")?);
+            // What VS Code's have, and what Claude Code adds
+            let plain = entry.iter().all(|(key, value)| (key == "type" && value == "stdio") || (key == "env" && *value == json!({})));
+            plain.then_some((command, args))
+        }),
+    };
+    let Some((command, args)) = parts else { return false };
+    let args = super::tasks::words(&args);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let pinned = match (command.as_str(), args.as_slice()) {
+        (Some("npx"), ["-y", pinned]) | (Some("cmd"), ["/c", "npx", "-y", pinned]) => pinned,
+        _ => return false,
+    };
+    let version = pinned.strip_prefix(package).and_then(|rest| rest.strip_prefix('@'));
+    version.is_some_and(|version| version.starts_with(|c: char| c.is_ascii_digit()) && version.contains('.'))
 }
 
 /// What to add by hand: the JSON most AI tools take (`"json"`), or Claude
-/// Code's command (`"claude"`)
+/// Code's command, by its id in `found`
 fn by_hand(kind: &str) -> Result<String, String> {
     let command = executable()?;
-    if kind == "claude" {
-        return Ok(format!("claude mcp add --scope user {NAME} -- \"{command}\" mcp"));
+    if kind.starts_with("claude-code") {
+        let profile = found().into_iter().find(|client| client.id == kind).and_then(|client| client.profile);
+        return Ok(claude_by_hand(&command, profile.as_deref()));
     }
     let servers = json!({ "mcpServers": { NAME: entry(Format::McpServers, &command) } });
     serde_json::to_string_pretty(&servers).map_err(|error| error.to_string())
+}
+
+fn claude_by_hand(command: &str, profile: Option<&Path>) -> String {
+    let add = format!("claude mcp add --scope user {NAME} -- \"{command}\" mcp");
+    match profile {
+        // For PowerShell, which Windows opens
+        Some(dir) if cfg!(windows) => format!("$env:{CLAUDE_DIR}=\"{}\"; {add}", dir.display()),
+        Some(dir) => format!("{CLAUDE_DIR}=\"{}\" {add}", dir.display()),
+        None => add,
+    }
 }
 
 #[tauri::command]
@@ -400,8 +513,9 @@ pub async fn copy_mcp_config(app: AppHandle, webview: Webview, kind: String) -> 
     app.clipboard().write_text(by_hand(&kind)?).map_err(|error| error.to_string())
 }
 
-/// The file with the server, started with `command`, or without it
-fn set_json(path: &Path, format: Format, command: Option<&String>) -> Result<String, String> {
+/// The file with the server, started with `command`, or without it, and
+/// without the `old` ones
+fn set_json(path: &Path, format: Format, command: Option<&String>, old: &[&str]) -> Result<String, String> {
     let original = std::fs::read_to_string(path).unwrap_or_default();
     let mut config = read_json(path)?;
     let root = config.as_object_mut().unwrap();
@@ -413,16 +527,16 @@ fn set_json(path: &Path, format: Format, command: Option<&String>) -> Result<Str
         }
         let servers = servers.as_object_mut().unwrap();
         // In the old entry's place, if there is one
-        let place = servers.keys().position(|name| OLD_NAMES.contains(&name.as_str()));
+        let place = servers.keys().position(|name| old.contains(&name.as_str()));
         match place.filter(|_| !servers.contains_key(NAME)) {
             Some(index) => servers.shift_insert(index, NAME.into(), entry(format, command)),
             None => servers.insert(NAME.into(), entry(format, command)),
         };
-        for old in OLD_NAMES {
-            servers.shift_remove(old);
+        for name in old {
+            servers.shift_remove(*name);
         }
     } else if let Some(servers) = root.get_mut(key).and_then(Value::as_object_mut) {
-        for name in OLD_NAMES.iter().chain([&NAME]) {
+        for name in old.iter().chain([&NAME]) {
             servers.shift_remove(*name);
         }
     }
@@ -446,7 +560,8 @@ fn set_json(path: &Path, format: Format, command: Option<&String>) -> Result<Str
 }
 
 /// The byte range of `[mcp_servers.<name>]` in config.toml, with its own
-/// subtables like `[mcp_servers.<name>.env]`, up to the next other table
+/// subtables like `[mcp_servers.<name>.env]`, up to the next other table or
+/// the comments before that
 fn toml_section(text: &str, name: &str) -> Option<(usize, usize)> {
     let is_ours = |header: &str| {
         let header = header.trim().trim_start_matches('[').trim_end_matches(']').trim();
@@ -454,19 +569,26 @@ fn toml_section(text: &str, name: &str) -> Option<(usize, usize)> {
         header == format!("mcp_servers.{name}") || header.starts_with(&format!("mcp_servers.{name}."))
     };
     let mut start = None;
+    // After its last line, and the blank ones following it
+    let mut end = 0;
+    let mut commented = false;
     let mut offset = 0;
     for line in text.split_inclusive('\n') {
-        let trimmed = line.trim_start();
+        let trimmed = line.trim();
         if trimmed.starts_with('[') {
             match (start, is_ours(trimmed.split('#').next().unwrap_or(""))) {
                 (None, true) => start = Some(offset),
-                (Some(start), false) => return Some((start, offset)),
+                (Some(_), false) => break,
                 _ => {}
             }
         }
         offset += line.len();
+        commented = trimmed.starts_with('#') || (commented && trimmed.is_empty());
+        if !commented {
+            end = offset;
+        }
     }
-    start.map(|start| (start, text.len()))
+    start.map(|start| (start, end))
 }
 
 /// `command` quoted as JSON does, which TOML reads the same
@@ -474,9 +596,9 @@ fn toml_entry(command: &str) -> String {
     format!("[mcp_servers.{NAME}]\ncommand = {}\nargs = [\"mcp\"]\n", json!(command))
 }
 
-fn set_toml(text: &str, command: Option<&String>) -> String {
+fn set_toml(text: &str, command: Option<&String>, old: &[&str]) -> String {
     let mut text = text.to_string();
-    for name in OLD_NAMES.iter().chain([&NAME]) {
+    for name in old.iter().chain([&NAME]) {
         if let Some((start, end)) = toml_section(&text, name) {
             text.replace_range(start..end, "");
         }
@@ -490,20 +612,6 @@ fn set_toml(text: &str, command: Option<&String>) -> String {
         text.push_str(&toml_entry(command));
     }
     text
-}
-
-/// Writes the file whole or not at all
-fn write(path: &Path, text: &str) -> Result<(), String> {
-    let fail = |error: std::io::Error| format!("Couldn't save {}: {error}", path.display());
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(fail)?;
-    }
-    let temp = path.with_extension("ligma-tmp");
-    std::fs::write(&temp, text).map_err(fail)?;
-    std::fs::rename(&temp, path).map_err(|error| {
-        let _ = std::fs::remove_file(&temp);
-        fail(error)
-    })
 }
 
 #[cfg(test)]
@@ -528,63 +636,136 @@ mod tests {
     #[test]
     fn toml_adds_and_removes_only_its_section() {
         let before = "model = \"o3\"\n\n[mcp_servers.other]\ncommand = \"x\"\n";
-        let added = set_toml(before, Some(&exe()));
+        let added = set_toml(before, Some(&exe()), &[]);
         assert!(added.starts_with(before.trim_end()) && added.contains(r#"command = "C:\\Users\\a \"b\"\\ligma.exe""#));
-        let again = set_toml(&added, Some(&exe()));
+        let again = set_toml(&added, Some(&exe()), &[]);
         assert_eq!(again, added);
         with_file("a.toml", &added, |path| {
             assert_eq!(connected(Format::Toml, path, EXE), Ok("on"));
             assert_eq!(connected(Format::Toml, path, "/elsewhere"), Ok("outdated"));
         });
-        let removed = set_toml(&format!("{added}[mcp_servers.{NAME}.env]\nA = \"1\"\n\n[profiles.x]\nmodel = \"y\"\n"), None);
-        assert!(removed.contains("[mcp_servers.other]") && removed.contains("[profiles.x]") && !removed.contains(NAME));
+        let removed = set_toml(&format!("{added}[mcp_servers.{NAME}.env]\nA = \"1\"\n\n# Mine\n[profiles.x]\nmodel = \"y\"\n"), None, &[]);
+        assert!(removed.contains("[mcp_servers.other]") && removed.contains("# Mine\n[profiles.x]") && removed.contains("[profiles.x]") && !removed.contains(NAME));
     }
+
+    const FIGWRIGHT: &str = r#"{"command":"npx","args":["-y","@figwright/mcp@0.8.1"]}"#;
 
     #[test]
     fn toml_replaces_what_ligma_used_before() {
         let before = "[mcp_servers.figwright]\ncommand = \"npx\"\nargs = [\"-y\", \"@figwright/mcp@0.8.1\"]\n\n[mcp_servers.other]\ncommand = \"x\"\n";
-        assert!(with_file("b.toml", before, |path| current(Format::Toml, path, "figwright").unwrap().is_some_and(|entry| by_ligma(&entry))));
+        let names = with_file("b.toml", before, |path| old(Format::Toml, path)).unwrap();
+        assert_eq!(names, ["figwright"]);
         assert_eq!(with_file("c.toml", before, |path| connected(Format::Toml, path, EXE)), Ok("outdated"));
-        let added = set_toml(before, Some(&exe()));
+        let added = set_toml(before, Some(&exe()), &names);
         assert!(!added.contains("figwright") && added.contains("[mcp_servers.other]"));
-        assert!(!set_toml(before, None).contains("figwright"));
+        assert!(!set_toml(before, None, &names).contains("figwright"));
+        // One the user added to
+        let theirs = before.replace("\n\n", "\nenv = { A = \"1\" }\n\n");
+        assert!(with_file("e.toml", &theirs, |path| old(Format::Toml, path)).unwrap().is_empty());
+        let subtable = before.replace("\n\n", "\n\n[mcp_servers.figwright.env]\nA = \"1\"\n\n");
+        assert!(with_file("f.toml", &subtable, |path| old(Format::Toml, path)).unwrap().is_empty());
     }
 
     #[test]
     fn json_replaces_what_ligma_used_before_in_place() {
-        let before = r#"{"mcpServers":{"a":{},"figwright":{"command":"npx"},"figma-bridge":{"command":"npx"},"b":{}}}"#;
-        with_file("d.json", before, |path| {
-            let text = set_json(path, Format::McpServers, Some(&exe())).unwrap();
+        let before = format!(
+            r#"{{"mcpServers":{{"a":{{}},"figwright":{FIGWRIGHT},"figma-bridge":{{"command":"cmd","args":["/c","npx","-y","@gethopp/figma-mcp-bridge@0.4.0"]}},"b":{{}}}}}}"#
+        );
+        with_file("d.json", &before, |path| {
+            let names = old(Format::McpServers, path).unwrap();
+            assert_eq!(names, ["figwright", "figma-bridge"]);
+            let text = set_json(path, Format::McpServers, Some(&exe()), &names).unwrap();
             let config: Value = serde_json::from_str(&text).unwrap();
             let names: Vec<&String> = config["mcpServers"].as_object().unwrap().keys().collect();
             assert_eq!(names, ["a", NAME, "b"]);
             std::fs::write(path, text).unwrap();
             assert_eq!(connected(Format::McpServers, path, EXE), Ok("on"));
-            let without: Value = serde_json::from_str(&set_json(path, Format::McpServers, None).unwrap()).unwrap();
+            let without: Value = serde_json::from_str(&set_json(path, Format::McpServers, None, &[]).unwrap()).unwrap();
             assert_eq!(without, json!({ "mcpServers": { "a": {}, "b": {} } }));
         });
     }
 
     #[test]
     fn leaves_figwright_set_up_by_hand() {
-        assert!(by_ligma(r#"{"command":"npx","args":["-y","@figwright/mcp@0.8.1"]}"#));
-        assert!(!by_ligma(r#"{"command":"npx","args":["-y","@figwright/mcp@latest"]}"#));
-        assert!(!by_ligma(r#"{"command":"npx","args":["-y","@figwright/mcp"]}"#));
+        let ours = |entry: &str| by_ligma(Format::McpServers, entry, "@figwright/mcp");
+        assert!(ours(FIGWRIGHT));
+        assert!(ours(r#"{"type":"stdio","command":"npx","args":["-y","@figwright/mcp@0.7.0"],"env":{}}"#));
+        for theirs in [
+            r#"{"command":"npx","args":["-y","@figwright/mcp@latest"]}"#,
+            r#"{"command":"npx","args":["-y","@figwright/mcp"]}"#,
+            r#"{"command":"npx","args":["-y","@figwright/mcp@0.8.1","--port","1"]}"#,
+            r#"{"command":"npx","args":["-y","@figwright/mcp@0.8.1"],"env":{"A":"1"}}"#,
+            r#"{"command":"npx","args":["-y","@figwright/mcp@0.8.1"],"disabled":true}"#,
+            r#"{"command":"bunx","args":["-y","@figwright/mcp@0.8.1"]}"#,
+            r#"{"url":"http://localhost"}"#,
+        ] {
+            assert!(!ours(theirs), "{theirs}");
+        }
+        // It stays, and doesn't make the tool look set up
+        let config = r#"{"mcpServers":{"figwright":{"command":"npx","args":["-y","@figwright/mcp@latest"]}}}"#;
+        with_file("g.json", config, |path| {
+            assert_eq!(connected(Format::McpServers, path, EXE), Ok("off"));
+            let text = set_json(path, Format::McpServers, Some(&exe()), &old(Format::McpServers, path).unwrap()).unwrap();
+            assert!(text.contains("@latest"));
+        });
+    }
+
+    #[test]
+    fn finds_each_of_claude_codes_folders() {
+        let home = std::env::temp_dir().join(format!("ligma-home-{}", std::process::id()));
+        for dir in [".claude", ".claude-main", ".claude-pool", ".claude-empty", "elsewhere"] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        for file in [".claude.json", ".claude/.claude.json", ".claude-main/.claude.json", ".claude-pool/.claude.json"] {
+            std::fs::write(home.join(file), "{}").unwrap();
+        }
+        let ids = |dir: Option<&str>| claude_code(&home, dir.map(|dir| home.join(dir))).into_iter().map(|one| one.id).collect::<Vec<_>>();
+        assert_eq!(ids(None), ["claude-code", "claude-code:.claude-main", "claude-code:.claude-pool"]);
+        assert_eq!(ids(Some(".claude-main")), ids(None));
+        assert_eq!(ids(Some(".claude"))[1], "claude-code:.claude");
+        assert_eq!(ids(Some("elsewhere")).last().unwrap(), "claude-code:elsewhere");
+        let main = &claude_code(&home, None)[1];
+        assert_eq!((main.name.as_str(), main.path.clone()), ("Claude Code (.claude-main)", home.join(".claude-main/.claude.json")));
+        assert!(claude_by_hand("/ligma", main.profile.as_deref()).contains(".claude-main"));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn claude_code_keeps_what_it_had_if_adding_fails() {
+        let ran = |command: &str, there: Option<&str>, fails: &str| {
+            let calls = std::cell::RefCell::new(Vec::new());
+            let result = set_claude(command, there.map(str::to_owned), &["figwright"], |args| {
+                calls.borrow_mut().push(args[1].to_owned() + " " + args[4]);
+                if args[1] == fails { Err("no".into()) } else { Ok(()) }
+            });
+            (result.is_ok(), calls.into_inner())
+        };
+        let entry = r#"{"command":"/old","args":["mcp"]}"#;
+        let (add, remove, back) = (format!("add {NAME}"), format!("remove {NAME}"), format!("add-json {NAME}"));
+        let figwright = "remove figwright".to_owned();
+        assert_eq!(ran("/new", None, ""), (true, vec![add.clone(), figwright.clone()]));
+        assert_eq!(ran("/new", Some(entry), ""), (true, vec![remove.clone(), add.clone(), figwright.clone()]));
+        assert_eq!(ran("/old", Some(entry), ""), (true, vec![figwright.clone()]));
+        assert_eq!(ran("/new", None, "add"), (false, vec![add.clone()]));
+        assert_eq!(ran("/new", Some(entry), "add"), (false, vec![remove.clone(), add, back]));
+        assert_eq!(ran("", Some(entry), ""), (true, vec![remove, figwright]));
     }
 
     /// Runs the installed Claude Code on settings in a folder of its own:
-    /// `CLAUDE_CONFIG_DIR=<empty folder> cargo test claude_code -- --ignored`
+    /// `LIGMA_CLAUDE_TEST=<empty folder> cargo test claude_code_adds -- --ignored`
     #[test]
     #[ignore = "needs Claude Code"]
     fn claude_code_adds_and_removes_it() {
-        let path = PathBuf::from(std::env::var_os("CLAUDE_CONFIG_DIR").expect("a folder to try it in")).join(".claude.json");
-        let old = json!({ "mcpServers": { "figwright": { "type": "stdio", "command": "npx", "args": ["-y", "@figwright/mcp@0.8.1"] } } });
-        std::fs::write(&path, old.to_string()).unwrap();
+        let dir = PathBuf::from(std::env::var_os("LIGMA_CLAUDE_TEST").expect("a folder to try it in"));
+        let path = dir.join(".claude.json");
+        let servers = json!({ "mcpServers": { "figwright": serde_json::from_str::<Value>(FIGWRIGHT).unwrap(), NAME: { "command": "/old", "args": ["mcp"] } } });
+        std::fs::write(&path, servers.to_string()).unwrap();
+        let client = Found { id: "test".into(), name: "Test".into(), format: Format::ClaudeCode, path: path.clone(), profile: Some(dir) };
         let exe = executable().unwrap();
         assert_eq!(connected(Format::ClaudeCode, &path, &exe), Ok("outdated"));
-        set(Format::ClaudeCode, &path, true).unwrap();
+        set(&client, true).unwrap();
         assert_eq!(connected(Format::ClaudeCode, &path, &exe), Ok("on"));
-        set(Format::ClaudeCode, &path, false).unwrap();
+        set(&client, false).unwrap();
         assert_eq!(connected(Format::ClaudeCode, &path, &exe), Ok("off"));
     }
 }

@@ -2952,7 +2952,7 @@
     else hint(client.path, "path").title = client.path;
     if (client.manual) {
       const copy = node("button", { className: "button", textContent: "Copy Command" });
-      copyButton(copy, "claude", "Copy Command");
+      copyButton(copy, client.id, "Copy Command");
       row.append(label, copy);
       return row;
     }
@@ -2978,7 +2978,9 @@
       changed = await invoke("set_mcp_client", { id: client.id, on });
       clientNotes[client.id] = note;
     } catch (error) {
-      changed = { ...client, error: String(error) };
+      // Some of it may have been done
+      const now = await invoke("get_mcp_clients").catch(() => []);
+      changed = { ...client, ...now.find((one) => one.id === client.id), error: String(error) };
     }
     $("mcp-clients").querySelector(`[data-id="${client.id}"]`)?.replaceWith(clientRow(changed));
     lockMcpClients();
@@ -3018,7 +3020,7 @@
       reset = setTimeout(() => showLabel(null), 1500);
     });
   }
-  for (const [kind, id] of [["json", "mcp-json"], ["claude", "mcp-claude"]]) {
+  for (const [kind, id] of [["json", "mcp-json"], ["claude-code", "mcp-claude"]]) {
     copyButton($(`copy-${id}`), kind);
     invoke("get_mcp_config", { kind }).then((text) => { $(id).textContent = text ?? ""; });
   }
