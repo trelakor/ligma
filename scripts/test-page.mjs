@@ -469,9 +469,10 @@ await check("images are handed over whole in memory shared with Ligma, or as req
   for (const how of ["shared", "shared, and not there to Ligma", "not shared"]) {
     const came = new Map();
     let bodies = 0;
+    const read = [];
     const answer = async (url, { body } = {}) => {
       const hash = /\/img\/(.*)$/.exec(url)?.[1].replaceAll("/", "");
-      if (hash) return { ok: true, arrayBuffer: async () => images.get(hash).slice().buffer };
+      if (hash) return { ok: true, arrayBuffer: async () => read[read.push(images.get(hash).slice().buffer) - 1] };
       const key = url.split("/").pop();
       if (!key.startsWith("part-")) {
         bodies++;
@@ -500,6 +501,7 @@ await check("images are handed over whole in memory shared with Ligma, or as req
         ok(came.has(key) && Buffer.compare(Buffer.from(came.get(key)), Buffer.from(images.get(hash))) === 0, `${how}: ${images.get(hash).length} bytes came changed`);
       }
       is(bodies, how === "shared" ? 0 : images.size, `${how}: sent as bodies`);
+      if (how === "shared") is(read.reduce((held, { byteLength }) => held + byteLength, 0), 0, "bytes left to the garbage collector");
     });
   }
 });

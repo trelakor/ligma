@@ -538,7 +538,12 @@
         if (!response.ok) throw new Error(String(response.status));
         const buffer = await response.arrayBuffer();
         if (hex(await crypto.subtle.digest("SHA-1", buffer)) !== hash) throw new Error("not the image");
-        if (to && slots && buffer.byteLength && (await share(to, new Uint8Array(buffer)))) return postMessage({ id, pushed: true });
+        if (to && slots && buffer.byteLength && (await share(to, new Uint8Array(buffer)))) {
+          // Let go of now, not whenever the worker next collects garbage,
+          // hundreds of MB of images later
+          buffer.transfer?.(0);
+          return postMessage({ id, pushed: true });
+        }
         if (to) {
           const sent = await fetch(to, { method: "POST", body: buffer, cache: "no-store", credentials: "omit" });
           if (sent.status === 204) return postMessage({ id, pushed: true });
