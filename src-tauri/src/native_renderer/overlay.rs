@@ -674,17 +674,17 @@ impl Decoder {
                 true
             }
             "RENDER_SHADED_RECTANGLE" => {
-                shade(canvas, &Path::rect(rect(v.get("rectangle")), None), v);
+                shade(canvas, &Path::rect(rect(v.get("rectangle")), None), v, self.place.size);
                 true
             }
             "RENDER_SHADED_REGIONS" => {
                 // Only the network's regions it lists
                 let only: Option<Vec<usize>> = v.get("regions").map(|r| r.items().iter().filter_map(|i| i.num()).map(|i| i as usize).collect());
-                shade(canvas, &network_of(v.get("network"), true, only.as_deref()), v);
+                shade(canvas, &network_of(v.get("network"), true, only.as_deref()), v, self.place.size);
                 true
             }
             "RENDER_SHADING_NETWORK" => {
-                shade(canvas, &network(v.get("vectorNetwork").or(v.get("network")), true), v);
+                shade(canvas, &network(v.get("vectorNetwork").or(v.get("network")), true), v, self.place.size);
                 true
             }
             "RENDER_TLF_CANVAS_HIGHLIGHT_BOX" | "RENDER_CANVAS_GRID_CHILD_HOVER_BOX" => {
@@ -1060,10 +1060,17 @@ const SHADING: f32 = 1.5;
 /// Diagonal lines over `path`, once the command's transform has taken it
 /// where it's shown. However much that scales it, the lines are as they are,
 /// half `spacing` apart from where its origin goes
-fn shade(canvas: &Canvas, path: &Path, v: &Value) {
+fn shade(canvas: &Canvas, path: &Path, v: &Value, shown: (f64, f64)) {
     let transform = affine(v.get("transform"));
     let path = path.with_transform(&transform);
-    let (origin, bounds) = (transform.map_origin(), path.bounds());
+    let (origin, mut bounds) = (transform.map_origin(), *path.bounds());
+    // Zoomed far into, most of it's out of view, and lines enough for all of
+    // it would be further apart than Figma's. The view and one more each way,
+    // as it may move before the next frame's read
+    let (w, h) = (shown.0 as f32, shown.1 as f32);
+    if w > 0.0 && h > 0.0 && !bounds.intersect(Rect::from_xywh(-w, -h, w * 3.0, h * 3.0)) {
+        return;
+    }
     let size = bounds.width() + bounds.height();
     if !(size > 0.0 && size.is_finite()) {
         return;
@@ -1683,6 +1690,27 @@ mod tests {
         // None of it left once a frame comes without it
         decoder.decode(&frame(7, &[], &[], &[strokes(7, false, 0.0)]), Place::default(), None);
         assert!(decoder.grids.is_empty());
+    }
+
+    /// How far apart a region's lines are is what Figma says, however far it's
+    /// zoomed into
+    #[test]
+    fn hatches_alike_at_any_zoom() {
+        let mut decoder = Decoder::new().unwrap();
+        decoder.place.size = (200.0, 100.0);
+        let across = |decoder: &mut Decoder, side: f32| {
+            let square = |x: f32, y: f32| record(vec![("x", Value::Float(x)), ("y", Value::Float(y)), ("w", Value::Float(side)), ("h", Value::Float(side))]);
+            let shaded = record(vec![("rectangle", square(-side / 2.0, -side / 2.0)), ("spacing", Value::Float(10.0)), ("color", Value::Uint(u32::MAX))]);
+            let mut surface = skia_safe::surfaces::raster_n32_premul((200, 100)).unwrap();
+            assert!(decoder.command("RENDER_SHADED_RECTANGLE", &shaded, &mut State { zoom: 1.0, offset: (0.0, 0.0) }, surface.canvas()));
+            let mut row = vec![0u8; 200 * 4];
+            let info = skia_safe::ImageInfo::new((200, 1), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
+            assert!(surface.read_pixels(&info, &mut row, 200 * 4, (0, 50)));
+            row.chunks(4).map(|pixel| pixel[3] > 100).collect::<Vec<_>>().windows(2).filter(|pair| !pair[0] && pair[1]).count()
+        };
+        let near = across(&mut decoder, 1000.0);
+        assert!((25..=30).contains(&near), "{near} lines");
+        assert!(across(&mut decoder, 90_000.0).abs_diff(near) <= 1);
     }
 
     #[test]
