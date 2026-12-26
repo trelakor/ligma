@@ -42,6 +42,9 @@ pub use tasks::open;
 /// Shows what AI tools ask, do and did in Figma tabs
 pub const WINDOW_JS: &str = include_str!("window.js");
 
+/// Puts "Ligma MCP" in place of Figma's MCP section in the right panel
+pub const SIDEBAR_JS: &str = include_str!("sidebar.js");
+
 /// Lets agents take screenshots of tabs that aren't shown
 pub const FRAMES_JS: &str = include_str!("frames.js");
 
@@ -63,6 +66,18 @@ pub fn apply_settings(app: &AppHandle, settings: &crate::settings::Settings) {
     init(settings);
     tasks::push(app);
     tell_settings(app);
+    push_sidebar(app);
+}
+
+/// Sends each Figma tab's right panel whether Ligma MCP is on and which AI
+/// tools are connected (see sidebar.js)
+fn push_sidebar(app: &AppHandle) {
+    let script = format!("window.__ligmaMcpSidebar?.({})", json!(status()));
+    for file in crate::tabs::editor_files(app) {
+        if let Some(webview) = crate::tabs::scriptable(app, file.tab) {
+            let _ = webview.eval(&script);
+        }
+    }
 }
 
 /// Call once tabs are restored, so the first call finds them
