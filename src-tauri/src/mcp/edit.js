@@ -776,6 +776,8 @@
     const find = finders(figma);
     const allowed = new Map(scope.map(({ id, kinds }) => [id, new Set(kinds)]));
     const own = new Set(created);
+    // Where layers go without a parent, if the user allowed one place
+    if (scope.length === 1) changes = changes.map((op) => (op.op === "create" && op.parent === undefined ? { ...op, parent: scope[0].id } : op));
     const refs = new Map();
 
     const lookUp = async (id, what) => {
