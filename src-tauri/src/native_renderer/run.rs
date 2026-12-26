@@ -182,7 +182,10 @@ impl Pushed {
         }
         let whole = {
             let mut bodies = self.bodies.lock().unwrap();
-            let (_, body, come) = bodies.partly.entry(key.to_string()).or_insert_with(|| (Instant::now(), vec![0; total], Vec::new()));
+            let (at, body, come) = bodies.partly.entry(key.to_string()).or_insert_with(|| (Instant::now(), vec![0; total], Vec::new()));
+            // Let go of only once no more come for a while, as big ones can
+            // take long beside others while the main thread's busy
+            *at = Instant::now();
             let Some(to) = body.get_mut(start..start + len) else { return false };
             to.copy_from_slice(from);
             if !come.contains(&start) {
@@ -276,8 +279,10 @@ fn start_pushing(webview: &Webview) -> bool {
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| super::render::trace(|| "frames come over HTTP, not shared memory".into()));
                     frames().put(&tab, body);
-                } else if let Some(part) = key.strip_prefix("part-") {
-                    let Some(shared) = crate::webview2::shared_with(&tab, IMAGE_BYTES) else { return false };
+                } else if let Some((number, part)) = key.strip_prefix("part-").and_then(|part| part.split_once('-')) {
+                    // Only what's written to the memory as it was last shared
+                    let shared = number.parse().ok().and_then(|number| crate::webview2::shared_with(&tab, IMAGE_BYTES, number));
+                    let Some(shared) = shared else { return false };
                     // The page writes nothing more to the slot till this is
                     // answered, and this is the main thread, the only one
                     // that lets go of the memory
@@ -1497,15 +1502,15 @@ fn sync(ctx: Arc<Ctx>) {
             let to = ctx.clone();
             *ctx.hub.shared.lock().unwrap() = None;
             let (app, tab) = (ctx.app.clone(), label.clone());
-            crate::webview2::share(&file.webview, RING_BYTES, "{\"ligmaFrames\":1}", move |ring| match ring {
+            crate::webview2::share(&file.webview, RING_BYTES, "ligmaFrames", move |ring| match ring {
                 Some(ring) => read_ring(app, tab, ring),
                 None => log::info!("native renderer: the tab can't share memory, so frames come as requests"),
             });
-            // The page keeps the first it's given, so it's a tab's for as long as
-            // there's the tab, the renderer off or not
+            // A tab's for as long as there's the tab, the renderer off or not, as
+            // images may still be on their way in it
             crate::webview2::unshare_closed(&ctx.app, IMAGE_BYTES);
-            crate::webview2::share(&file.webview, IMAGE_BYTES, "{\"ligmaImages\":1}", |_| {});
-            crate::webview2::share(&file.webview, SHARED_SLOTS * 8, "{\"ligmaNative\":1}", move |shared| match shared {
+            crate::webview2::share(&file.webview, IMAGE_BYTES, "ligmaImages", |_| {});
+            crate::webview2::share(&file.webview, SHARED_SLOTS * 8, "ligmaNative", move |shared| match shared {
                 Some(shared) => {
                     *to.hub.shared.lock().unwrap() = Some(shared);
                     *to.shared.lock().unwrap() = Some((label, shared));
@@ -3867,7 +3872,10 @@ mod handed_over {
         part(3, SLOT_BYTES * 2, "iimage");
         part(1, SLOT_BYTES, "kjob-1");
         part(1, 0, "iimage");
+        // Kept while they still come, however long ago the first did
+        pushed.bodies.lock().unwrap().partly.get_mut("iimage").unwrap().0 -= Duration::from_secs(15);
         part(2, 0, "iimage");
+        pushed.tidy(Instant::now() + Duration::from_secs(10));
         assert!(pushed.wait("iimage", Instant::now()).is_none(), "handed over with a part missing");
         part(0, SLOT_BYTES, "iimage");
         assert!(pushed.wait("iimage", Instant::now()).is_some_and(|body| body == image));

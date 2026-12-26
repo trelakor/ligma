@@ -496,6 +496,9 @@
   // Of the memory shared with Ligma, how much each part of an image has, as
   // `SLOT_BYTES` in run.rs
   const SLOT_BYTES = 512 * 1024;
+  // How long Ligma has to answer a part, before the image is handed over as
+  // a request's body
+  const ANSWERED_IN_MS = 5000;
   // Images are read from the cache off the page's main thread, which Figma
   // keeps busy while a file opens: fetched, checked and, given where,
   // handed to Ligma from there, in memory shared with it where there is any.
@@ -503,34 +506,57 @@
   // 50 MB a second, 40ms of processor time each, slower than images download
   const WORKER = `
     const hex = ${hex.toString()};
-    // The shared memory, and which of its slots nothing's in
-    let slots = null;
-    const free = [];
-    const waiting = [];
-    const slot = () => free.pop() ?? new Promise((resolve) => waiting.push(resolve));
-    const freed = (index) => (waiting.length ? waiting.shift()(index) : free.push(index));
+    // The shared memory, the number Ligma gave it, which of its slots
+    // nothing's in and what waits for one
+    let memory = null;
+    // A slot of \`from\`, or null where there's none to be had: Ligma's
+    // answered none of what's in them for a while, or has shared other memory
+    const slot = (from) =>
+      from.free.pop() ??
+      new Promise((resolve) => {
+        const waits = (index) => (clearTimeout(timer), resolve(index));
+        const timer = setTimeout(() => {
+          from.stuck = true;
+          from.waiting.splice(from.waiting.indexOf(waits), 1);
+          resolve(null);
+        }, from.stuck ? 0 : ${ANSWERED_IN_MS});
+        from.waiting.push(waits);
+      });
+    // Only once it's answered, however late, as Ligma may read it till then
+    const freed = (from, index) => {
+      from.stuck = false;
+      if (from.waiting.length) from.waiting.shift()(index);
+      else from.free.push(index);
+    };
     // Told of each part once it's in its slot, Ligma answers once it's
     // copied it out. Whether it has all of them
     const share = async (to, bytes) => {
+      const from = memory;
       const at = to.lastIndexOf("/") + 1;
       const parts = [];
+      let refused = false;
       for (let start = 0; start < bytes.length; start += ${SLOT_BYTES}) {
-        const index = await slot();
+        const index = refused ? null : await slot(from);
+        // Shared again meanwhile, another image's part may be in it
+        if (index === null || from !== memory) return false;
         const part = bytes.subarray(start, start + ${SLOT_BYTES});
-        slots.set(part, index * ${SLOT_BYTES});
-        const told = to.slice(0, at) + ["part", index, start, part.length, bytes.length, to.slice(at)].join("-");
+        from.bytes.set(part, index * ${SLOT_BYTES});
+        const told = to.slice(0, at) + ["part", from.number, index, start, part.length, bytes.length, to.slice(at)].join("-");
         parts.push(
           fetch(told, { method: "POST", cache: "no-store", credentials: "omit" })
-            .then(({ status }) => status === 204, () => false)
-            .finally(() => freed(index)),
+            .then(({ status }) => (refused ||= status !== 204), () => (refused = true))
+            .finally(() => freed(from, index)),
         );
       }
-      return (await Promise.all(parts)).every(Boolean);
+      const late = new Promise((resolve) => setTimeout(resolve, ${ANSWERED_IN_MS}, false));
+      return (await Promise.race([Promise.all(parts), late])) && !refused;
     };
-    onmessage = async ({ data: { id, url, hash, to, shared } }) => {
+    onmessage = async ({ data: { id, url, hash, to, shared, number } }) => {
       if (shared) {
-        slots = new Uint8Array(shared);
-        for (let index = 0; index < slots.length / ${SLOT_BYTES}; index++) free.push(index);
+        const waiting = memory?.waiting.splice(0) ?? [];
+        const bytes = new Uint8Array(shared);
+        memory = { number, bytes, free: Array.from({ length: bytes.length / ${SLOT_BYTES} }, (_, index) => index), waiting: [], stuck: false };
+        for (const waits of waiting) waits(null);
         return;
       }
       try {
@@ -538,7 +564,7 @@
         if (!response.ok) throw new Error(String(response.status));
         const buffer = await response.arrayBuffer();
         if (hex(await crypto.subtle.digest("SHA-1", buffer)) !== hash) throw new Error("not the image");
-        if (to && slots && buffer.byteLength && (await share(to, new Uint8Array(buffer)))) {
+        if (to && memory && buffer.byteLength && (await share(to, new Uint8Array(buffer)))) {
           // Let go of now, not whenever the worker next collects garbage,
           // hundreds of MB of images later
           buffer.transfer?.(0);
@@ -562,17 +588,15 @@
   let workerNext = 0;
   const shareWithWorker = () => {
     if (!worker || !workerShared) return;
-    const shared = workerShared;
+    const { shared, number } = workerShared;
     workerShared = null;
-    worker.postMessage({ shared }, [shared]);
+    worker.postMessage({ shared, number }, [shared]);
   };
-  // The same memory each time the tab's drawn again, so only the first is
-  // taken
-  let sharedOnce = false;
+  // Each time the tab's drawn again, the same memory or other, which Ligma
+  // reads only what's written to since from, by its number
   window.chrome?.webview?.addEventListener("sharedbufferreceived", (event) => {
-    if (!event.additionalData?.ligmaImages || sharedOnce) return;
-    sharedOnce = true;
-    workerShared = event.getBuffer();
+    if (!event.additionalData?.ligmaImages) return;
+    workerShared = { shared: event.getBuffer(), number: event.additionalData.ligmaImages };
     shareWithWorker();
   });
   const inWorker = (message) => {

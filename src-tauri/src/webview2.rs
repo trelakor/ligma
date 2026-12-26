@@ -331,9 +331,9 @@ pub fn try_suspend(webview: &Webview, done: impl FnOnce(bool) + Send + 'static) 
 /// Answers the requests tab `webview` makes to addresses starting with
 /// `prefix` itself, with an empty response, so they never reach the
 /// network: `on` gets the rest of the address and the request's body, on
-/// the main thread, and says whether it could be taken. How the native renderer's page script hands Ligma what
-/// it reads, as Figma tabs get no IPC. `added` is told whether that's set
-/// up
+/// the main thread, and says whether it could be taken. How the native
+/// renderer's page script hands Ligma what it reads, as Figma tabs get no
+/// IPC. `added` is told whether that's set up
 pub fn intercept(
     webview: &Webview,
     prefix: String,
@@ -407,16 +407,19 @@ pub struct Shared {
 unsafe impl Send for Shared {}
 unsafe impl Sync for Shared {}
 
-struct Kept(ICoreWebView2SharedBuffer);
+/// A number of its own each time it's shared, which the page has too
+struct Kept(ICoreWebView2SharedBuffer, u32);
 unsafe impl Send for Kept {}
 
 /// The memory shared with each tab, by its label
 static KEPT: std::sync::Mutex<Vec<(String, Shared, Kept)>> = std::sync::Mutex::new(Vec::new());
 
-/// The `len` bytes shared with tab `label`, if they are, there for as long as
-/// the main thread, which this is for, doesn't go on to let go of them
-pub fn shared_with(label: &str, len: usize) -> Option<Shared> {
-    KEPT.lock().unwrap().iter().find(|(kept, shared, _)| kept == label && shared.len == len).map(|(_, shared, _)| *shared)
+/// The `len` bytes shared with tab `label`, if they are and `number`'s the
+/// last time they were, there for as long as the main thread, which this is
+/// for, doesn't go on to let go of them. Not while they're being shared,
+/// which could have a page's request answered in the middle
+pub fn shared_with(label: &str, len: usize, number: u32) -> Option<Shared> {
+    KEPT.try_lock().ok()?.iter().find(|(kept, shared, Kept(_, last))| kept == label && shared.len == len && *last == number).map(|(_, shared, _)| *shared)
 }
 
 /// Lets go of the `len` bytes shared with each tab that's closed since. On the
@@ -441,7 +444,7 @@ pub fn unshare(app: &tauri::AppHandle, gone: Shared, read: impl Fn() -> bool + S
 }
 
 fn close(gone: Shared) {
-    KEPT.lock().unwrap().retain(|(_, shared, Kept(buffer))| {
+    KEPT.lock().unwrap().retain(|(_, shared, Kept(buffer, _))| {
         let gone = shared.ptr == gone.ptr;
         if gone {
             let _ = unsafe { buffer.Close() };
@@ -452,16 +455,16 @@ fn close(gone: Shared) {
 
 /// Hands tab `webview`'s page `len` bytes of memory shared with Ligma, the
 /// same each time it's asked for the tab, as an ArrayBuffer through the
-/// `sharedbufferreceived` event of `chrome.webview`, with `data`, JSON, as
-/// its `additionalData`. `done` gets it, on the main thread, or None where
-/// WebView2 is too old to share memory
-pub fn share(webview: &Webview, len: usize, data: &'static str, done: impl FnOnce(Option<Shared>) + Send + 'static) {
+/// `sharedbufferreceived` event of `chrome.webview`, whose `additionalData`
+/// has another number each time as `name`. `done` gets it, on the main
+/// thread, or None where WebView2 is too old to share memory
+pub fn share(webview: &Webview, len: usize, name: &'static str, done: impl FnOnce(Option<Shared>) + Send + 'static) {
     let label = webview.label().to_string();
     let result = webview.with_webview(move |platform| unsafe {
         let Some(platform) = platform.downcast_ref::<tauri_runtime_wry::Webview>() else {
             return done(None);
         };
-        done(platform.controller().CoreWebView2().and_then(|core| post(&core, &platform.environment(), &label, len, data)).ok());
+        done(platform.controller().CoreWebView2().and_then(|core| post(&core, &platform.environment(), &label, len, name)).ok());
     });
     if result.is_err() {
         log::warn!("native renderer: couldn't reach the tab's webview");
@@ -469,7 +472,7 @@ pub fn share(webview: &Webview, len: usize, data: &'static str, done: impl FnOnc
 }
 
 /// `share`, in WebView2's own terms
-unsafe fn post(core: &ICoreWebView2, environment: &ICoreWebView2Environment, label: &str, len: usize, data: &str) -> windows_core::Result<Shared> {
+unsafe fn post(core: &ICoreWebView2, environment: &ICoreWebView2Environment, label: &str, len: usize, name: &str) -> windows_core::Result<Shared> {
     let core = core.cast::<ICoreWebView2_17>()?;
     let mut kept = KEPT.lock().unwrap();
     let found = kept.iter().position(|(kept, shared, _)| *kept == label && shared.len == len);
@@ -479,12 +482,15 @@ unsafe fn post(core: &ICoreWebView2, environment: &ICoreWebView2Environment, lab
             let buffer = environment.cast::<ICoreWebView2Environment12>()?.CreateSharedBuffer(len as u64)?;
             let mut ptr = std::ptr::null_mut();
             buffer.Buffer(&mut ptr)?;
-            kept.push((label.to_string(), Shared { ptr, len }, Kept(buffer)));
+            kept.push((label.to_string(), Shared { ptr, len }, Kept(buffer, 0)));
             kept.len() - 1
         }
     };
-    let (_, shared, Kept(buffer)) = &kept[index];
-    core.PostSharedBufferToScript(buffer, COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_WRITE, &windows_core::HSTRING::from(data))?;
+    static NUMBER: AtomicU32 = AtomicU32::new(1);
+    let (_, shared, Kept(buffer, number)) = &mut kept[index];
+    *number = NUMBER.fetch_add(1, Ordering::Relaxed);
+    let data = format!("{{\"{name}\":{number}}}");
+    core.PostSharedBufferToScript(&*buffer, COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_WRITE, &windows_core::HSTRING::from(&data))?;
     Ok(*shared)
 }
 
@@ -597,7 +603,7 @@ mod tests {
         /// Whether the page and Ligma each see what the other writes to
         /// memory shared as tab `label`'s
         fn shares(&self, label: &str) -> Result<Shared, String> {
-            let shared = unsafe { post(&self.core, &self.environment, label, 4096, "{}") }.map_err(|error| error.to_string())?;
+            let shared = unsafe { post(&self.core, &self.environment, label, 4096, "test") }.map_err(|error| error.to_string())?;
             let slots = shared.ptr as *mut f64;
             static NTH: AtomicU32 = AtomicU32::new(1);
             let number = NTH.fetch_add(1, Ordering::Relaxed) as f64 + 0.5;
@@ -617,7 +623,8 @@ mod tests {
 
     /// Tabs made again keep the memory shared with them before, though each
     /// has an environment of its own and WebView2 may have ended under them,
-    /// and get other memory once that's let go of
+    /// and get other memory once that's let go of. A page's worker has it too
+    /// once it's handed to it, as images are written to
     #[test]
     #[ignore = "starts WebView2, out of sight"]
     fn memory_shared_with_a_tab_made_again() {
@@ -629,6 +636,13 @@ mod tests {
         unsafe { first.controller.Close() }.unwrap();
         let again = Page::open(&folder);
         said.push(format!("made again: {:?}", again.shares("tab").map(|shared| shared.ptr == before.ptr)));
+        again.run("new Worker(URL.createObjectURL(new Blob(['onmessage = ({ data }) => { new Float64Array(data)[2] = 7.5; }']))).postMessage(shared.buffer, [shared.buffer])");
+        let until = Instant::now() + Duration::from_secs(5);
+        let by_worker = || unsafe { (before.ptr as *const f64).add(2).read_volatile() } == 7.5;
+        while !by_worker() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        said.push(format!("written by a worker: {}", by_worker()));
         let mut browser = 0;
         unsafe { again.core.BrowserProcessId(&mut browser) }.unwrap();
         unsafe {
@@ -650,6 +664,6 @@ mod tests {
             WaitForSingleObject(process, 10_000);
         }
         let _ = std::fs::remove_dir_all(&folder);
-        assert_eq!(said, ["beside another: Ok(true)", "made again: Ok(true)", "after WebView2 ended: Ok(true)", "let go of: Ok(true), 0 kept"]);
+        assert_eq!(said, ["beside another: Ok(true)", "made again: Ok(true)", "written by a worker: true", "after WebView2 ended: Ok(true)", "let go of: Ok(true), 0 kept"]);
     }
 }

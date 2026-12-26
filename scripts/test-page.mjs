@@ -445,7 +445,7 @@ await check("Figma's modules are looked through only where it ran them before Li
 });
 // The worker page.js reads images in, run here, `answer` standing in for
 // fetch both there and in the page
-const withWorker = async (answer, run) => {
+const withWorker = async (answer, run, code = pageCode) => {
   const had = { native: page.__ligmaNative, Worker: page.Worker, fetch: page.fetch, XMLHttpRequest: page.XMLHttpRequest, made: URL.createObjectURL };
   let source;
   URL.createObjectURL = (blob) => ((source = blob.text()), "blob:worker");
@@ -462,12 +462,30 @@ const withWorker = async (answer, run) => {
   };
   delete page.__ligmaNative;
   try {
-    (0, eval)(pageCode);
+    (0, eval)(code);
     await run(page.__ligmaNative);
   } finally {
     URL.createObjectURL = had.made;
     Object.assign(page, { Worker: had.Worker, fetch: had.fetch, XMLHttpRequest: had.XMLHttpRequest, __ligmaNative: had.native });
   }
+};
+// What the worker says of a part of an image, by where it's told of it
+const part = (key) => {
+  const [number, slot, start, length, total] = key.split("-").slice(1, 6).map(Number);
+  return { number, slot, start, length, total, whose: key.split("-").slice(6).join("-") };
+};
+// `count` images of `size` bytes by their hashes, and one asked for as Ligma does
+const madeUp = (count, size) => {
+  const images = new Map();
+  for (let nth = 0; nth < count; nth++) {
+    const bytes = new Uint8Array(size).map((_, i) => (i * 31 + (i >> 8) + size + nth * 7) % 256);
+    images.set(createHash("sha1").update(bytes).digest("hex"), bytes);
+  }
+  return images;
+};
+const askFor = (native, hash) => {
+  new XMLHttpRequest().open("GET", `https://files.test/img/${hash.slice(0, 4)}/${hash.slice(4, 8)}/${hash.slice(8)}`);
+  return native.image(hash);
 };
 await check("images are handed over whole in memory shared with Ligma, or as requests' bodies without it", async () => {
   const images = new Map();
@@ -490,7 +508,7 @@ await check("images are handed over whole in memory shared with Ligma, or as req
         return { status: 204 };
       }
       if (how !== "shared") return { status: 409 };
-      const [, slot, start, length, total, whose] = /^part-(\d+)-(\d+)-(\d+)-(\d+)-(.*)$/.exec(key);
+      const { slot, start, length, total, whose } = part(key);
       // Read a while after, in any order
       await wait(Math.random() * 15);
       if (!came.has(whose)) came.set(whose, new Uint8Array(+total));
@@ -501,8 +519,7 @@ await check("images are handed over whole in memory shared with Ligma, or as req
       native.pushTo("/secret/");
       if (how !== "not shared") tell("sharedbufferreceived", { additionalData: { ligmaImages: 1 }, getBuffer: () => memory });
       const keys = [...images.keys()].map((hash) => {
-        new XMLHttpRequest().open("GET", `https://files.test/img/${hash.slice(0, 4)}/${hash.slice(4, 8)}/${hash.slice(8)}`);
-        return [native.image(hash), hash];
+        return [askFor(native, hash), hash];
       });
       const since = performance.now();
       while (keys.some(([key]) => native.status(key).state === "pending") && performance.now() - since < 3000) await wait(5);
@@ -513,6 +530,58 @@ await check("images are handed over whole in memory shared with Ligma, or as req
       is(bodies, how === "shared" ? 0 : images.size, `${how}: sent as bodies`);
       if (how === "shared") is(read.reduce((held, { byteLength }) => held + byteLength, 0), 0, "bytes left to the garbage collector");
     });
+  }
+});
+await check("images still come whole where Ligma answers parts late, never, or shares memory again", async () => {
+  const images = madeUp(12, 700_000);
+  const SLOT = 512 * 1024;
+  for (const how of ["one never answered", "none ever answered", "all answered late", "the same memory shared again", "other memory shared"]) {
+    const memories = [new ArrayBuffer(4 * SLOT), new ArrayBuffer(4 * SLOT)];
+    // As Ligma: only what's told of with the number last given is taken
+    let now = { number: 1, memory: memories[0] };
+    const parts = new Map();
+    const came = new Map();
+    let told = 0;
+    const answer = async (url, { body } = {}) => {
+      const hash = /\/img\/(.*)$/.exec(url)?.[1].replaceAll("/", "");
+      if (hash) return { ok: true, arrayBuffer: async () => images.get(hash).slice().buffer };
+      const key = url.split("/").pop();
+      if (!key.startsWith("part-")) {
+        came.set(key, new Uint8Array(body).slice());
+        return { status: 204 };
+      }
+      told++;
+      if (how === "none ever answered" || (how === "one never answered" && told === 3)) await new Promise(() => {});
+      await wait(how === "all answered late" ? 350 : 5 + Math.random() * 10);
+      const { number, slot, start, length, total, whose } = part(key);
+      if (number !== now.number) return { status: 409 };
+      const whole = parts.get(whose) ?? { bytes: new Uint8Array(total), left: Math.ceil(total / SLOT) };
+      parts.set(whose, whole);
+      whole.bytes.set(new Uint8Array(now.memory, slot * SLOT, length), start);
+      if (!--whole.left && !came.has(whose)) came.set(whose, whole.bytes);
+      return { status: 204 };
+    };
+    const share = () => tell("sharedbufferreceived", { additionalData: { ligmaImages: now.number }, getBuffer: () => now.memory });
+    const since = performance.now();
+    await withWorker(
+      answer,
+      async (native) => {
+        native.pushTo("/secret/");
+        share();
+        const keys = [...images.keys()].map((hash) => [askFor(native, hash), hash]);
+        if (how.endsWith("shared again") || how.startsWith("other")) {
+          while (told < 6) await wait(1);
+          now = { number: 2, memory: how.startsWith("other") ? memories[1] : now.memory };
+          share();
+        }
+        while (keys.some(([key]) => native.status(key).state === "pending") && performance.now() - since < 3000) await wait(5);
+        for (const [key, hash] of keys) {
+          is(native.status(key).state, "done", how);
+          ok(came.has(key) && Buffer.compare(Buffer.from(came.get(key)), Buffer.from(images.get(hash))) === 0, `${how}: changed on its way`);
+        }
+      },
+      pageCode.replace("ANSWERED_IN_MS = 5000", "ANSWERED_IN_MS = 200"),
+    );
   }
 });
 await check("nothing went wrong", async () => is(hook.error, null, "the hook's error"));
