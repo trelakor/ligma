@@ -168,6 +168,7 @@ Ligma has an MCP server, so AI tools such as Claude Code, Cursor and Codex can r
 - AI tools read without asking. Before the first change they say what they want to do, where, and whether they'll add, change or delete. You allow or decline that once, for every file it covers, with a note if you like. While it asks, the layers it's about are outlined on the canvas.
 - Anything beyond what you allowed asks again, and so does deleting more than 20 layers in one task, counting those inside them and any moved into them. Don't ask again in this file allows adding and changing there from then on, but never deleting. The window's Ask again takes it back.
 - Afterwards you keep or undo the lot. Undo leaves alone what you or someone else changed since, and says so. That goes for layers it made too: one you changed or put something in stays, but moving or resizing it doesn't count. If Figma won't undo all of it, the rest can be tried again. It works after a restart too. What a task deletes is only gone once you keep the changes.
+- Images come from a link or from a PNG, JPG or GIF on your computer.
 - Each edit is made in full or not at all, and is one step for Cmd+Z.
 
 ### The window

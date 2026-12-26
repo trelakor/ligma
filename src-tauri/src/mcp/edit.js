@@ -552,6 +552,14 @@
   };
 
   const fetchImage = async (figma, link) => {
+    // From a file, which launcher.rs read
+    if (link.startsWith("data:")) {
+      try {
+        return figma.createImage(figma.base64Decode(link.slice(link.indexOf(",") + 1))).hash;
+      } catch (error) {
+        throw new Refused(`Figma couldn't take an image from a file: ${error?.message ?? error}. It takes up to 4096 px a side.`);
+      }
+    }
     try {
       return (await soon(figma.createImageAsync(link), `${link} took too long to load`)).hash;
     } catch (error) {
@@ -588,10 +596,10 @@
         const gradientTransform = [[cos, sin, 0.5 - cos / 2 - sin / 2], [-sin, cos, 0.5 + sin / 2 - cos / 2]];
         paints.push({ type, gradientStops: stops, gradientTransform: type === "GRADIENT_LINEAR" ? gradientTransform : [[1, 0, 0], [0, 1, 0]] });
       } else if (item?.image) {
-        const imageHash = /^https?:/.test(item.image) ? await fetchImage(figma, item.image) : item.image;
+        const imageHash = /^(https?|data):/.test(item.image) ? await fetchImage(figma, item.image) : item.image;
         paints.push({ type: "IMAGE", imageHash, scaleMode: oneOf("fit", item.fit ?? "fill", { fill: "FILL", fit: "FIT", crop: "CROP", tile: "TILE" }) });
       } else {
-        throw new Refused(`A fill is a color like "#0D99FF", { variable }, { gradient, stops } or { image }, its link, not ${JSON.stringify(item)}`);
+        throw new Refused(`A fill is a color like "#0D99FF", { variable }, { gradient, stops } or { image }, its link or path, not ${JSON.stringify(item)}`);
       }
     }
     return paints;

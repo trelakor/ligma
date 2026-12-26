@@ -97,11 +97,12 @@ pub fn run() {
                     number
                 };
                 let client = started_by.or(client.as_deref());
-                let message = json!({ "id": number, "tool": tool, "args": args, "client": client });
+                let mut message = json!({ "id": number, "tool": tool, "args": args, "client": client });
                 let launcher = launcher.clone();
                 // Opening Ligma takes a while, and other messages may come
                 std::thread::spawn(move || {
-                    if let Err(error) = launcher.send(number, &message) {
+                    let ready = attach_images(&mut message["args"]["changes"], &mut MAX_IMAGES.clone());
+                    if let Err(error) = ready.and_then(|()| launcher.send(number, &message)) {
                         launcher.finish(number, Err(error));
                     }
                 });
@@ -191,6 +192,54 @@ impl Launcher {
         if link.as_ref().is_some_and(|(number, _)| *number == connection) {
             *link = None;
         }
+    }
+}
+
+/// Of all the images from files in one edit, in bytes
+const MAX_IMAGES: usize = 40_000_000;
+
+/// Puts images in place of their paths wherever `changes` has `"image"`, as
+/// `data:` links. They're read here for the same reason files are saved here
+fn attach_images(changes: &mut Value, left: &mut usize) -> Result<(), String> {
+    use base64::Engine;
+    match changes {
+        Value::Array(items) => items.iter_mut().try_for_each(|item| attach_images(item, left)),
+        Value::Object(fields) => fields.iter_mut().try_for_each(|(name, value)| match value.as_str() {
+            Some(image) if name == "image" && is_path(image) => {
+                let path = file_path(image);
+                let shown = path.display();
+                let size = std::fs::metadata(&path).map_err(|error| format!("Couldn't read the image {shown}: {error}"))?.len();
+                *left = usize::try_from(size).ok().and_then(|size| left.checked_sub(size)).ok_or("The images are over 40 MB together. Use fewer in one edit, or smaller ones.")?;
+                let data = std::fs::read(&path).map_err(|error| format!("Couldn't read the image {shown}: {error}"))?;
+                // By what's in it, so no other file ends up in Figma
+                let kind = match data.as_slice() {
+                    [0x89, b'P', b'N', b'G', ..] => "png",
+                    [0xff, 0xd8, 0xff, ..] => "jpeg",
+                    [b'G', b'I', b'F', b'8', ..] => "gif",
+                    _ => return Err(format!("{shown} isn't a PNG, JPG or GIF, the images Figma takes.")),
+                };
+                *value = json!(format!("data:image/{kind};base64,{}", base64::engine::general_purpose::STANDARD.encode(data)));
+                Ok(())
+            }
+            _ => attach_images(value, left),
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// Rather than a link, or the hash of an image in the file
+fn is_path(image: &str) -> bool {
+    let link = ["http://", "https://", "data:"].iter().any(|scheme| image.starts_with(scheme));
+    !link && !(image.len() == 40 && image.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+fn file_path(image: &str) -> std::path::PathBuf {
+    if let Some(path) = image.starts_with("file:").then(|| tauri::Url::parse(image).ok()?.to_file_path().ok()).flatten() {
+        return path;
+    }
+    match image.strip_prefix("~/").zip(std::env::home_dir()) {
+        Some((rest, home)) => home.join(rest),
+        None => image.into(),
     }
 }
 
@@ -346,6 +395,31 @@ mod tests {
         assert_eq!(state.cancel(&json!("call-3")), Some(3));
         assert_eq!(state.cancel(&json!("call-3")), None);
         assert!(state.pending.contains_key(&2) && state.pending.contains_key(&4) && state.pending.len() == 2);
+    }
+
+    #[test]
+    fn attaches_only_images() {
+        let folder = std::env::temp_dir().join(format!("ligma-images-{}", super::super::tasks::random_id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (photo, notes) = (folder.join("a photo.png"), folder.join("notes.png"));
+        std::fs::write(&photo, b"\x89PNG\r\n").unwrap();
+        std::fs::write(&notes, b"secret").unwrap();
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        let mut changes = json!([
+            { "op": "create", "children": [{ "fills": [{ "image": photo }, "#fff"] }] },
+            { "op": "set", "fills": [{ "image": "https://example.com/a.png" }, { "image": hash }], "name": "image" },
+        ]);
+        let other = changes[1].clone();
+        attach_images(&mut changes, &mut 100).unwrap();
+        assert_eq!(changes[0]["children"][0]["fills"], json!([{ "image": "data:image/png;base64,iVBORw0K" }, "#fff"]));
+        assert_eq!(changes[1], other);
+        let link = tauri::Url::from_file_path(&photo).unwrap();
+        assert_eq!(file_path(link.as_str()), photo);
+        let attach = |path: &std::path::Path, mut left: usize| attach_images(&mut json!([{ "image": path }]), &mut left).unwrap_err();
+        assert!(attach(&notes, 100).contains("isn't a PNG"));
+        assert!(attach(&photo, 5).contains("40 MB"));
+        assert!(attach(&folder.join("none.png"), 100).contains("Couldn't read"));
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

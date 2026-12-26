@@ -18,7 +18,7 @@ const EDIT: &str = r##"Makes changes in a file, in order: all of them, or none i
 {"op":"move","node":id,"parent":id if another,"index":0}
 {"op":"delete","nodes":[id]}
 "$card" stands for a layer an earlier change in the call made with "as":"card".
-Props are as get_nodes shows them: name, x, y, width, height, rotation, opacity, hidden, absolute, sizing ["fill","hug"], layout {direction, gap, padding, align, wrap} or null, fills ["#RRGGBB", {"variable": name}, {"gradient":"linear","angle":180,"stops":["#RRGGBB 0%", ...]}, {"image": link}], fillStyle name, stroke {paint, weight, align}, radius, effects [{"kind":"drop_shadow", x, y, blur, spread, color}], clip, text "..." or {text, font "Inter Bold", size, lineHeight, letterSpacing, color, align, style}, properties {name: value} of an INSTANCE.
+Props are as get_nodes shows them: name, x, y, width, height, rotation, opacity, hidden, absolute, sizing ["fill","hug"], layout {direction, gap, padding, align, wrap} or null, fills ["#RRGGBB", {"variable": name}, {"gradient":"linear","angle":180,"stops":["#RRGGBB 0%", ...]}, {"image": link or path}], fillStyle name, stroke {paint, weight, align}, radius, effects [{"kind":"drop_shadow", x, y, blur, spread, color}], clip, text "..." or {text, font "Inter Bold", size, lineHeight, letterSpacing, color, align, style}, properties {name: value} of an INSTANCE.
 Prefer auto layout to x and y."##;
 
 /// What `tools/list` answers
@@ -107,7 +107,7 @@ pub fn list() -> Vec<Value> {
         tool(
             "get_screenshot",
             "Get screenshot",
-            "An image of a layer, to see how it looks. Take measurements and colors from get_nodes instead.",
+            "An image of a layer, to see how it looks. Measure and take colors with get_nodes.",
             json!({
                 "file": read,
                 "node": { "type": "string", "description": "A layer's id, or \"page\". Their selection if left out" },
