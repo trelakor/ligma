@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use super::super::super::rt::IdMap;
+use super::super::super::{effects::RAN, rt::IdMap, stats};
 use super::super::{HOLDS, PASSES, UPLOADED_HERE};
 use super::stage::{Till, FETCHES, PACE};
 use super::{open, Look};
@@ -1124,6 +1124,8 @@ fn heap() {
             seen.push(("nothing open".into(), now()));
         }
         // Runs `act` as the most there is meanwhile is looked for
+        let images = || stats().lock().unwrap().image_bytes;
+        let most_images = AtomicUsize::new(0);
         let watch = |what: &str, seen: &mut Vec<(String, Vec<(usize, i64, i64)>)>, act: &mut dyn FnMut()| {
             let (stop, most) = (AtomicBool::new(false), AtomicUsize::new(0));
             PASSES.lock().unwrap().clear();
@@ -1138,6 +1140,7 @@ fn heap() {
                     while !stop.load(Ordering::Relaxed) {
                         let private = private();
                         most.fetch_max(private, Ordering::Relaxed);
+                        most_images.fetch_max(images(), Ordering::Relaxed);
                         if private > highest.0 + (16 << 20) {
                             let at = began.elapsed().as_secs_f64();
                             highest = (private, format!("at {at:.2} s, on the GPU {:?}, {}", super::opening::used(), kinds(recording)), if counting { pages() } else { Vec::new() });
@@ -1181,6 +1184,7 @@ fn heap() {
         let threads = super::steady::threads();
         let mut shown = Duration::ZERO;
         super::super::super::gpu_census::GONE.lock().unwrap().replace(Vec::new());
+        RAN.store(0, Ordering::Relaxed);
         let most = watch("opening", &mut seen, &mut || {
             // What the app was sent as it opened the page, as far apart,
             // but for waits of over a second
@@ -1222,6 +1226,7 @@ fn heap() {
         println!("heap: opening took of each thread: {}", super::steady::busiest(&threads, Duration::from_secs(1)));
         std::thread::sleep(RESTS);
         say("open, at rest", most);
+        println!("heap: effects ran {} times, images take {:.1} MB at rest, {:.1} at most", RAN.load(Ordering::Relaxed), images() as f64 / 1048576.0, most_images.load(Ordering::Relaxed) as f64 / 1048576.0);
         if counting {
             seen.push(("open, at rest".into(), now()));
             let [had, beside] = holes();
