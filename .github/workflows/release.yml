@@ -131,6 +131,10 @@ jobs:
           # Tauri skips the Finder step that lays out the DMG (background and
           # icon positions) when CI is set, this runs it anyway
           TAURI_BUNDLER_DMG_IGNORE_CI: "true"
+          # Keeps NSS and NSPR out of the AppImage. linuxdeploy bundles these but
+          # not libsoftokn3.so, which NSS loads at runtime, so the system's was
+          # loaded into Ubuntu's older NSS and Chromium crashed on newer distros
+          LINUXDEPLOY_EXCLUDED_LIBRARIES: libnss3.so;libnssutil3.so;libsmime3.so;libnspr4.so;libplc4.so;libplds4.so
         # The tag and notes go in latest.json, as the draft's links only work
         # once it's published under its tag
         with:
