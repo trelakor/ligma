@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use tauri::{Manager, Webview};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    ICoreWebView2Environment12, ICoreWebView2SharedBuffer, ICoreWebView2_17, ICoreWebView2_19, ICoreWebView2_22,
+    ICoreWebView2, ICoreWebView2Environment, ICoreWebView2Environment12, ICoreWebView2SharedBuffer, ICoreWebView2_17, ICoreWebView2_19, ICoreWebView2_22,
     ICoreWebView2_3, COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG, COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_WRITE,
     COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
@@ -419,22 +419,34 @@ pub fn shared_with(label: &str, len: usize) -> Option<Shared> {
     KEPT.lock().unwrap().iter().find(|(kept, shared, _)| kept == label && shared.len == len).map(|(_, shared, _)| *shared)
 }
 
-/// Lets go of the `len` bytes shared with tab `label`, closed since and read
-/// no more. On the main thread, where tabs are made and memory's shared with
-/// them, so one made again since keeps what it was given
-pub fn unshare(app: &tauri::AppHandle, label: String, len: usize) {
+/// Lets go of the `len` bytes shared with each tab that's closed since. On the
+/// main thread, where tabs are made and memory's shared with them, so one made
+/// again since keeps what it was given
+pub fn unshare_closed(app: &tauri::AppHandle, len: usize) {
     let at = app.clone();
     let _ = app.run_on_main_thread(move || {
-        if at.get_webview(&label).is_some() {
-            return;
+        let closed: Vec<Shared> = KEPT.lock().unwrap().iter().filter(|(label, shared, _)| shared.len == len && at.get_webview(label).is_none()).map(|(_, shared, _)| *shared).collect();
+        closed.into_iter().for_each(close);
+    });
+}
+
+/// Lets go of memory shared with a tab, unless it's `read` again since. On
+/// the main thread, where memory's shared with tabs
+pub fn unshare(app: &tauri::AppHandle, gone: Shared, read: impl Fn() -> bool + Send + 'static) {
+    let _ = app.run_on_main_thread(move || {
+        if !read() {
+            close(gone);
         }
-        KEPT.lock().unwrap().retain(|(kept, shared, Kept(buffer))| {
-            let gone = *kept == label && shared.len == len;
-            if gone {
-                let _ = unsafe { buffer.Close() };
-            }
-            !gone
-        });
+    });
+}
+
+fn close(gone: Shared) {
+    KEPT.lock().unwrap().retain(|(_, shared, Kept(buffer))| {
+        let gone = shared.ptr == gone.ptr;
+        if gone {
+            let _ = unsafe { buffer.Close() };
+        }
+        !gone
     });
 }
 
@@ -449,29 +461,31 @@ pub fn share(webview: &Webview, len: usize, data: &'static str, done: impl FnOnc
         let Some(platform) = platform.downcast_ref::<tauri_runtime_wry::Webview>() else {
             return done(None);
         };
-        let run = || -> windows_core::Result<Shared> {
-            let core = platform.controller().CoreWebView2()?.cast::<ICoreWebView2_17>()?;
-            let mut kept = KEPT.lock().unwrap();
-            let found = kept.iter().position(|(kept, shared, _)| *kept == label && shared.len == len);
-            let index = match found {
-                Some(index) => index,
-                None => {
-                    let buffer = platform.environment().cast::<ICoreWebView2Environment12>()?.CreateSharedBuffer(len as u64)?;
-                    let mut ptr = std::ptr::null_mut();
-                    buffer.Buffer(&mut ptr)?;
-                    kept.push((label.clone(), Shared { ptr, len }, Kept(buffer)));
-                    kept.len() - 1
-                }
-            };
-            let (_, shared, Kept(buffer)) = &kept[index];
-            core.PostSharedBufferToScript(buffer, COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_WRITE, &windows_core::HSTRING::from(data))?;
-            Ok(*shared)
-        };
-        done(run().ok());
+        done(platform.controller().CoreWebView2().and_then(|core| post(&core, &platform.environment(), &label, len, data)).ok());
     });
     if result.is_err() {
         log::warn!("native renderer: couldn't reach the tab's webview");
     }
+}
+
+/// `share`, in WebView2's own terms
+unsafe fn post(core: &ICoreWebView2, environment: &ICoreWebView2Environment, label: &str, len: usize, data: &str) -> windows_core::Result<Shared> {
+    let core = core.cast::<ICoreWebView2_17>()?;
+    let mut kept = KEPT.lock().unwrap();
+    let found = kept.iter().position(|(kept, shared, _)| *kept == label && shared.len == len);
+    let index = match found {
+        Some(index) => index,
+        None => {
+            let buffer = environment.cast::<ICoreWebView2Environment12>()?.CreateSharedBuffer(len as u64)?;
+            let mut ptr = std::ptr::null_mut();
+            buffer.Buffer(&mut ptr)?;
+            kept.push((label.to_string(), Shared { ptr, len }, Kept(buffer)));
+            kept.len() - 1
+        }
+    };
+    let (_, shared, Kept(buffer)) = &kept[index];
+    core.PostSharedBufferToScript(buffer, COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_WRITE, &windows_core::HSTRING::from(data))?;
+    Ok(*shared)
 }
 
 /// Takes an image of what `webview` shows now, for its tab's preview.

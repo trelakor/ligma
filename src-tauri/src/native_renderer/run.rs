@@ -1472,11 +1472,14 @@ fn sync(ctx: Arc<Ctx>) {
             *ctx.shared.lock().unwrap() = None;
             let to = ctx.clone();
             *ctx.hub.shared.lock().unwrap() = None;
-            let tab = label.clone();
+            let (app, tab) = (ctx.app.clone(), label.clone());
             crate::webview2::share(&file.webview, RING_BYTES, "{\"ligmaFrames\":1}", move |ring| match ring {
-                Some(ring) => read_ring(tab, ring),
+                Some(ring) => read_ring(app, tab, ring),
                 None => log::info!("native renderer: the tab can't share memory, so frames come as requests"),
             });
+            // The page keeps the first it's given, so it's a tab's for as long as
+            // there's the tab, the renderer off or not
+            crate::webview2::unshare_closed(&ctx.app, IMAGE_BYTES);
             crate::webview2::share(&file.webview, IMAGE_BYTES, "{\"ligmaImages\":1}", |_| {});
             crate::webview2::share(&file.webview, SHARED_SLOTS * 8, "{\"ligmaNative\":1}", move |shared| match shared {
                 Some(shared) => {
@@ -1884,8 +1887,9 @@ fn wake_reader(tab: &str) {
 }
 
 /// Takes the frames tab `tab` writes to `ring`, as they're written, till the
-/// renderer stops. One reader a tab
-fn read_ring(tab: String, ring: crate::webview2::Shared) {
+/// tab's closed or the renderer stops, and lets go of it then. One reader a
+/// tab
+fn read_ring(app: AppHandle, tab: String, ring: crate::webview2::Shared) {
     let nudge = Arc::new(Nudge::new());
     {
         let mut reading = READING.lock().unwrap();
@@ -1907,22 +1911,26 @@ fn read_ring(tab: String, ring: crate::webview2::Shared) {
         let mut drawn = true;
         let mut resting = Resting::new(base);
         loop {
-            let Some(ctx) = CTX.lock().unwrap().clone() else { break };
-            if checked.elapsed() > Duration::from_millis(500) {
+            let ctx = CTX.lock().unwrap().clone();
+            if ctx.is_none() || checked.elapsed() > Duration::from_millis(500) {
                 checked = Instant::now();
-                // A closed tab's ring is read again by a thread of its own
-                // when it's made again, looked for with `READING` held so
-                // one made since isn't left with none
+                // It's read again by a thread of its own once the tab's made
+                // again or the renderer's started, looked for with `READING`
+                // held so one made or started since isn't left with none
                 let mut reading = READING.lock().unwrap();
-                if ctx.app.get_webview(&tab).is_none() {
+                if CTX.lock().unwrap().is_none() || app.get_webview(&tab).is_none() {
                     reading.retain(|(reading, _)| *reading != tab);
                     drop(reading);
-                    crate::webview2::unshare(&ctx.app, tab.clone(), IMAGE_BYTES);
-                    crate::webview2::unshare(&ctx.app, tab, ring.len);
+                    crate::webview2::unshare_closed(&app, IMAGE_BYTES);
+                    crate::webview2::unshare(&app, ring, move || READING.lock().unwrap().iter().any(|(reading, _)| *reading == tab));
                     return;
                 }
                 drop(reading);
-                drawn = ctx.framing.lock().unwrap().as_ref().is_none_or(|(framing, _)| *framing == tab);
+                let framing = ctx.as_ref().and_then(|ctx| ctx.framing.lock().unwrap().clone());
+                drawn = framing.is_none_or(|(framing, _)| framing == tab);
+            }
+            if ctx.is_none() {
+                continue;
             }
             drop(ctx);
             let came = take_parts(base, capacity, &mut partial, |part| match part {
@@ -1938,7 +1946,6 @@ fn read_ring(tab: String, ring: crate::webview2::Shared) {
                 false => std::thread::sleep(Duration::from_millis(4)),
             });
         }
-        READING.lock().unwrap().retain(|(reading, _)| *reading != tab);
     });
 }
 
