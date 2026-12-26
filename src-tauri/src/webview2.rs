@@ -3,11 +3,12 @@
 //! Figma tabs hand Ligma their images with (Windows only)
 
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::Receiver;
 
 use tauri::{Manager, Webview};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2Environment, ICoreWebView2Environment12, ICoreWebView2SharedBuffer, ICoreWebView2_17, ICoreWebView2_19, ICoreWebView2_22,
-    ICoreWebView2_3, COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG, COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_WRITE,
+    ICoreWebView2_3, COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG, COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_WRITE,
     COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
     COREWEBVIEW2_PERMISSION_KIND, COREWEBVIEW2_PERMISSION_KIND_MULTIPLE_AUTOMATIC_DOWNLOADS,
@@ -27,6 +28,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MENU, VK_RMENU, VK_RWIN, VK_SHIFT,
 };
 use windows_core::{w, Interface};
+
+use crate::native_renderer::Canvas;
 
 /// Ligma's own shortcuts (see keyboard.rs), which macOS has in its menu
 /// bar and Windows doesn't: `Ctrl+T` new tab, `Ctrl+W` close tab (or the
@@ -498,30 +501,71 @@ unsafe fn post(core: &ICoreWebView2, environment: &ICoreWebView2Environment, lab
 /// `done` gets it as a JPEG `data:` URL, on the main thread; it isn't
 /// called if the image can't be had
 pub fn capture(webview: &Webview, done: impl FnOnce(String) + Send + 'static) {
+    let canvas = crate::native_renderer::canvas_shown(webview.label());
     let _ = webview.with_webview(move |platform| unsafe {
         let Some(platform) = platform.downcast_ref::<tauri_runtime_wry::Webview>() else {
             return;
         };
-        let Ok(core) = platform.controller().CoreWebView2() else {
-            return;
-        };
-        let Ok(stream) = CreateStreamOnHGlobal(HGLOBAL::default(), true) else {
-            return;
-        };
-        let written = stream.clone();
-        let handler = CapturePreviewCompletedHandler::create(Box::new(move |result| {
-            if let Some(url) = result.ok().and_then(|_| jpeg_data_url(&written)) {
-                done(url);
-            }
-            Ok(())
-        }));
-        let _ = core.CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG, &stream, &handler);
+        if let Ok(core) = platform.controller().CoreWebView2() {
+            capture_over(&core, canvas, done);
+        }
     });
 }
 
-/// What a capture wrote to `stream`, as a `data:` URL
-unsafe fn jpeg_data_url(stream: &IStream) -> Option<String> {
+/// The page over `canvas`, if some of it's see-through, which only a PNG
+/// keeps, or as it is
+unsafe fn capture_over(core: &ICoreWebView2, canvas: Option<Receiver<Canvas>>, done: impl FnOnce(String) + Send + 'static) {
+    let Ok(stream) = CreateStreamOnHGlobal(HGLOBAL::default(), true) else {
+        return;
+    };
+    let format = if canvas.is_some() { COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG } else { COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_JPEG };
+    let written = stream.clone();
+    let handler = CapturePreviewCompletedHandler::create(Box::new(move |result| {
+        let Some(bytes) = result.ok().and_then(|_| written_to(&written)) else {
+            return Ok(());
+        };
+        let Some(canvas) = canvas else {
+            done(jpeg_data_url(&bytes));
+            return Ok(());
+        };
+        std::thread::spawn(move || {
+            // Better the picture it had than one with nothing on the canvas
+            let canvas = canvas.recv_timeout(std::time::Duration::from_secs(2)).ok();
+            if let Some(jpeg) = canvas.and_then(|canvas| over(&bytes, &canvas)) {
+                done(jpeg_data_url(&jpeg));
+            }
+        });
+        Ok(())
+    }));
+    let _ = core.CapturePreview(format, &stream, &handler);
+}
+
+/// A page's PNG over the canvas under it, as a JPEG
+fn over(png: &[u8], canvas: &Canvas) -> Option<Vec<u8>> {
+    let page = image::load_from_memory_with_format(png, image::ImageFormat::Png).ok()?.into_rgba8();
+    let mut rgb = Vec::with_capacity(page.len() / 4 * 3);
+    for (x, y, pixel) in page.enumerate_pixels() {
+        let [r, g, b, a] = pixel.0.map(u32::from);
+        let (x, y) = (x as i32 - canvas.at.0, y as i32 - canvas.at.1);
+        let on = x >= 0 && y >= 0 && x < canvas.size.0 as i32 && y < canvas.size.1 as i32;
+        let at = if on { (y as usize * canvas.size.0 as usize + x as usize) * 4 } else { 0 };
+        for (nth, part) in [r, g, b].into_iter().enumerate() {
+            let under = if on { canvas.rgba[at + nth] as u32 } else { 0 };
+            rgb.push(((part * a + under * (255 - a) + 127) / 255) as u8);
+        }
+    }
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85).encode(&rgb, page.width(), page.height(), image::ExtendedColorType::Rgb8).ok()?;
+    Some(jpeg)
+}
+
+fn jpeg_data_url(jpeg: &[u8]) -> String {
     use base64::Engine;
+    format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(jpeg))
+}
+
+/// What a capture wrote to `stream`
+unsafe fn written_to(stream: &IStream) -> Option<Vec<u8>> {
     let mut len = 0u64;
     stream.Seek(0, STREAM_SEEK_CUR, Some(&mut len)).ok()?;
     stream.Seek(0, STREAM_SEEK_SET, None).ok()?;
@@ -529,19 +573,16 @@ unsafe fn jpeg_data_url(stream: &IStream) -> Option<String> {
     let mut read = 0u32;
     stream.Read(bytes.as_mut_ptr().cast(), bytes.len() as u32, Some(&mut read)).ok().ok()?;
     bytes.truncate(read as usize);
-    if bytes.is_empty() {
-        return None;
-    }
-    let base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-    Some(format!("data:image/jpeg;base64,{base64}"))
+    (!bytes.is_empty()).then_some(bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
-    use webview2_com::Microsoft::Web::WebView2::Win32::{CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2Controller, ICoreWebView2EnvironmentOptions};
+    use webview2_com::Microsoft::Web::WebView2::Win32::{CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2Controller, ICoreWebView2Controller2, COREWEBVIEW2_COLOR, ICoreWebView2EnvironmentOptions};
     use webview2_com::{CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler, ExecuteScriptCompletedHandler};
+    use windows::Win32::Foundation::RECT;
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
     use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
     use windows::Win32::UI::WindowsAndMessaging::HWND_MESSAGE;
@@ -618,6 +659,43 @@ mod tests {
                 true => Ok(shared),
                 false => Err("Ligma doesn't see it".into()),
             }
+        }
+    }
+
+    /// A picture of a page whose canvas is see-through has what's under it
+    #[test]
+    #[ignore = "starts WebView2, out of sight"]
+    fn pictures_whats_under_a_page() {
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.unwrap();
+        let folder = std::env::temp_dir().join(format!("ligma-test-webview2-picture-{}", std::process::id()));
+        let page = Page::open(&folder);
+        unsafe {
+            let controller: ICoreWebView2Controller2 = page.controller.cast().unwrap();
+            controller.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR { A: 0, R: 0, G: 0, B: 0 }).unwrap();
+            page.controller.SetBounds(RECT { left: 0, top: 0, right: 300, bottom: 100 }).unwrap();
+        }
+        // Red, half red and nothing
+        page.run("document.body.innerHTML = '<div style=\"position:fixed;inset:0;background:linear-gradient(90deg,red 33%,rgb(255 0 0/.5) 33% 66%,transparent 66%)\"></div>'");
+        let (to, canvas) = std::sync::mpsc::channel();
+        assert!(to.send(Canvas { rgba: [0, 0, 255, 255].repeat(300 * 90), size: (300, 90), at: (0, 10) }).is_ok());
+        let (done, picture) = std::sync::mpsc::channel();
+        unsafe { capture_over(&page.core, Some(canvas), move |url| done.send(url).unwrap()) };
+        let until = Instant::now() + Duration::from_secs(20);
+        let url = loop {
+            assert!(Instant::now() < until, "no picture");
+            // What pumps messages, which it's told by
+            page.run("0");
+            if let Ok(url) = picture.recv_timeout(Duration::from_millis(5)) {
+                break url;
+            }
+        };
+        unsafe { page.controller.Close() }.unwrap();
+        use base64::Engine;
+        let jpeg = base64::engine::general_purpose::STANDARD.decode(url.strip_prefix("data:image/jpeg;base64,").unwrap()).unwrap();
+        let picture = image::load_from_memory(&jpeg).unwrap().into_rgb8();
+        let at = |x: f32| picture.get_pixel((picture.width() as f32 * x) as u32, picture.height() / 2).0;
+        for (x, is) in [(0.15, [255, 0, 0]), (0.5, [128, 0, 128]), (0.85, [0, 0, 255])] {
+            assert!(at(x).iter().zip(is).all(|(&a, b): (&u8, u8)| a.abs_diff(b) < 12), "{:?} at {x}, not {is:?}", at(x));
         }
     }
 

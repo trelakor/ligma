@@ -417,6 +417,8 @@ pub struct Hub {
     /// A tab closed since, for the present thread to let go of all it has
     /// of it
     closed: Mutex<Option<Arc<str>>>,
+    /// Who's asked for what's shown of a tab, see `ask`
+    asked: Mutex<Vec<(String, std::sync::mpsc::Sender<Canvas>)>>,
     changes: Mutex<u64>,
     changed: Condvar,
     /// The latest frame the page has drawn its own part of, and whether
@@ -442,6 +444,7 @@ impl Hub {
             shown_seq: AtomicU64::new(0),
             whole_tab: Mutex::new(None),
             closed: Mutex::new(None),
+            asked: Mutex::new(Vec::new()),
             changes: Mutex::new(0),
             changed: Condvar::new(),
             page_drawn: AtomicU64::new(0),
@@ -455,6 +458,19 @@ impl Hub {
         *self.clean.lock().unwrap() = None;
         *self.closed.lock().unwrap() = Some(tab);
         self.poke();
+    }
+
+    /// What's shown of tab `tab`, for a picture of its page, where the canvas
+    /// is see-through. None where Ligma isn't showing it, and nothing's sent
+    /// where that's so by the time the present thread's asked
+    pub fn ask(&self, tab: &str) -> Option<std::sync::mpsc::Receiver<Canvas>> {
+        let shown = self.origin.lock().unwrap().as_ref().is_some_and(|(shown, _)| shown == tab) && self.whole_tab.lock().unwrap().as_deref() == Some(tab);
+        shown.then(|| {
+            let (to, canvas) = std::sync::mpsc::channel();
+            self.asked.lock().unwrap().push((tab.to_string(), to));
+            self.poke();
+            canvas
+        })
     }
 
     /// Wakes the present thread for something new to show
@@ -591,6 +607,14 @@ impl Hub {
         let (changes, _) = self.changed.wait_timeout_while(changes, timeout, |changes| *changes == seen).unwrap();
         *changes
     }
+}
+
+/// The canvas as it's shown, opaque, and where it is in the tab's webview, in
+/// pixels
+pub struct Canvas {
+    pub rgba: Vec<u8>,
+    pub size: (u32, u32),
+    pub at: (i32, i32),
 }
 
 struct FrameView {
@@ -2277,6 +2301,13 @@ impl Screen {
                 self.images.clear();
                 (shown, look) = (None, None);
             }
+            let asked = std::mem::take(&mut *hub.asked.lock().unwrap());
+            for (tab, to) in asked {
+                let shown = complete.clone().zip(complete_view.clone()).filter(|(complete, _)| complete.tab.as_deref() == Some(&*tab));
+                if let Some(canvas) = shown.and_then(|(complete, view)| self.canvas(&complete, &view)) {
+                    let _ = to.send(canvas);
+                }
+            }
             let taking = super::span::span("take what's drawn");
             let latest = hub.snapshot.lock().unwrap().clone();
             let same = |a: &Snapshot, b: &Snapshot| (a.serial, a.seq) == (b.serial, b.seq);
@@ -2608,6 +2639,23 @@ impl Screen {
         let image = gpu::images::borrow_texture_from(&mut self.context, &tex.backend(), SurfaceOrigin::TopLeft, ColorType::RGBA8888, AlphaType::Premul, None)?;
         self.images.insert(key, (tex.clone(), image.clone()));
         Some(image)
+    }
+
+    /// `snapshot` at `view`, as it's shown but for what Figma draws over it
+    fn canvas(&mut self, snapshot: &Snapshot, view: &View) -> Option<Canvas> {
+        let _span = super::span::span("the canvas asked for");
+        let size = self.size;
+        let (pieces, ..) = cover_over(&snapshot.layers, snapshot.layers.len(), snapshot.content, view, size);
+        let mut images: Vec<Option<Image>> = vec![None; snapshot.layers.len()];
+        for piece in &pieces {
+            images[piece.layer] = self.image(&snapshot.layers[piece.layer].tex);
+        }
+        let info = skia_safe::ImageInfo::new((size.0 as i32, size.1 as i32), ColorType::RGBA8888, AlphaType::Premul, None);
+        let mut surface = gpu::surfaces::render_target(&mut self.context, gpu::Budgeted::No, &info, 1, SurfaceOrigin::TopLeft, None, false, None)?;
+        self.patterns.paint(surface.canvas(), snapshot, &images, &pieces, view, size);
+        let mut rgba = vec![0; size.0 as usize * size.1 as usize * 4];
+        let read = surface.canvas().read_pixels(&info, &mut rgba, size.0 as usize * 4, (0, 0));
+        read.then(|| Canvas { rgba, size, at: ((view.cx * view.dpr).round() as i32, (view.cy * view.dpr).round() as i32) })
     }
 
     /// Shows `pieces` of `snapshot` at `view`, and what Figma draws over it

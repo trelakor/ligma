@@ -14,7 +14,7 @@ use super::super::super::adjust::Adjust;
 use super::super::super::draw::Img;
 use super::super::super::effects;
 use super::super::super::overlay::Overlay;
-use super::super::super::present::{cover, Device, Hub, Output, Presented, Screen};
+use super::super::super::present::{cover, Canvas, Device, Hub, Output, Presented, Screen};
 use super::super::super::rt::Schema;
 use super::super::super::run;
 use super::super::super::tree::{self, Frame};
@@ -755,6 +755,12 @@ impl Stage {
         self.tell(Msg::Shown(reply));
         let (rgba, width, height) = take(&shown).expect("something shown");
         Picture { width, height, rgba }
+    }
+
+    /// What a picture of tab `name` has of its canvas, if it's shown
+    pub fn canvas(&self, name: &str) -> Option<Picture> {
+        let Canvas { rgba, size: (width, height), .. } = take(&self.hub.ask(name)?);
+        Some(Picture { width, height, rgba })
     }
 
     /// What it shows once there's nothing left to draw

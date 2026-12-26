@@ -161,6 +161,9 @@ pub fn tabs_placed() {
     run::tabs_placed();
 }
 
+#[cfg(windows)]
+pub use {present::Canvas, run::canvas_shown};
+
 /// Call as a tab's page loads and once it has, for the renderer to find it
 pub fn page_loads() {
     #[cfg(windows)]

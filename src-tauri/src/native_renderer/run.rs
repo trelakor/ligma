@@ -2156,6 +2156,12 @@ pub fn tabs_placed() {
     }
 }
 
+/// What's shown where tab `label`'s canvas is, which is see-through, if
+/// that's Ligma's to show
+pub fn canvas_shown(label: &str) -> Option<std::sync::mpsc::Receiver<super::present::Canvas>> {
+    CTX.lock().unwrap().as_ref()?.hub.ask(label)
+}
+
 /// A tab's page loads, or has
 pub fn page_loads() {
     if let Some(ctx) = &*CTX.lock().unwrap() {

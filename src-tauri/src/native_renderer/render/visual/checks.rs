@@ -240,6 +240,27 @@ fn vello_let_go_of_under_way() {
     }
 }
 
+/// A tab's picture has the canvas as it's shown, as its page is see-through
+/// there, and only while it's Ligma's to show
+#[test]
+fn pictures_of_tabs() {
+    use super::stage::{Fixture, Look, Stage};
+    let fixture = Fixture::open(&super::data().join("scenes/patterns.zip"));
+    let mut stage = Stage::open(&fixture, true, None);
+    let look = Look::new(-10.0, -10.0, 1.0, (640, 400));
+    stage.tab("pictured").send(&fixture.frames[0], |header| look.put(header));
+    let shown = stage.still();
+    let canvas = stage.canvas("pictured").expect("a canvas");
+    let apart = shown.apart(&canvas, 0);
+    if apart.pixels > 0 {
+        super::fail("checks::pictures_of_tabs", &[("shown", &shown), ("canvas", &canvas)], &format!("{} pixels apart", apart.pixels));
+    }
+    assert!(stage.canvas("another").is_none());
+    // Its own frame hasn't come yet
+    stage.tab("another");
+    assert!(stage.canvas("another").is_none() && stage.canvas("pictured").is_none());
+}
+
 struct SendFence(ID3D12Fence);
 
 unsafe impl Send for SendFence {}
