@@ -226,7 +226,7 @@ fn images_let_go_of_under_way() {
     let smaller = |gpu: &mut Gpu, side: i32| {
         let info = skia_safe::ImageInfo::new((side * 4, side * 4), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
         let image = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&vec![255; (side * side * 64) as usize]), side as usize * 16).unwrap();
-        let big = Img { image: super::super::upload(&mut gpu.context, image), original: (side as u32 * 4, side as u32 * 4), area: None, stale: false, uploaded: None };
+        let big = Img { image: super::super::upload(&mut gpu.context, image), original: (side as u32 * 4, side as u32 * 4), area: None, opaque: false, stale: false, uploaded: None };
         let mut sheet = None;
         super::super::halved(gpu, &mut sheet, &big, 2).unwrap()
     };
@@ -308,7 +308,7 @@ fn vello_let_go_of_under_way() {
         let mut vello = vello_of(&mut gpu);
         let info = skia_safe::ImageInfo::new((64, 64), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
         let image = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&[255; 64 * 64 * 4]), 64 * 4).unwrap();
-        let img = Img { image: super::super::upload(&mut gpu.context, image), original: (64, 64), area: None, stale: false, uploaded: None };
+        let img = Img { image: super::super::upload(&mut gpu.context, image), original: (64, 64), area: None, opaque: false, stale: false, uploaded: None };
         let _ = gpu.context.flush_submit_and_sync_cpu();
         let mut scene = vello::Scene::new();
         if lost {

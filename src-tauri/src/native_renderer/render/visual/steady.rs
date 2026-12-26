@@ -657,7 +657,7 @@ fn images_are_copied_as_skia_does() {
             .collect();
         let info = skia_safe::ImageInfo::new((width, height), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
         let image = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&pixels), width as usize * 4).unwrap();
-        let mut img = Img { image: image.with_default_mipmaps().unwrap_or(image), original: (width as u32, height as u32), area: None, stale: false, uploaded: None };
+        let mut img = Img { image: image.with_default_mipmaps().unwrap_or(image), original: (width as u32, height as u32), area: None, opaque: false, stale: false, uploaded: None };
         let image = img.image.clone();
         uploads.upload(&mut img);
         let ours = img.uploaded.take().expect("copied").wrap(&mut gpu.context).unwrap();
@@ -688,7 +688,7 @@ fn pixels_go_once_copied() {
     let held = std::sync::Arc::new(());
     let pixels = skia_safe::Data::new_with_owner(Pixels(vec![200; 640 * 480 * 4], held.clone()));
     let image = skia_safe::images::raster_from_data(&info, pixels, 640 * 4).unwrap();
-    let mut img = Img { image, original: (640, 480), area: None, stale: false, uploaded: None };
+    let mut img = Img { image, original: (640, 480), area: None, opaque: false, stale: false, uploaded: None };
     uploads.upload(&mut img);
     assert_eq!(std::sync::Arc::strong_count(&held), 1, "the pixels are still held");
     assert_eq!((img.image.width(), img.image.height()), (640, 480));
@@ -716,7 +716,7 @@ fn small_images_share_memory() {
         }
         let pixels = count.to_le_bytes().repeat(64 * 64);
         let image = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&pixels), 64 * 4).unwrap();
-        let mut img = Img { image: image.with_default_mipmaps().unwrap_or(image), original: (64, 64), area: None, stale: false, uploaded: None };
+        let mut img = Img { image: image.with_default_mipmaps().unwrap_or(image), original: (64, 64), area: None, opaque: false, stale: false, uploaded: None };
         uploads.upload(&mut img);
         kept.push(img.uploaded.take().expect("copied").wrap(&mut gpu.context).unwrap());
     }
@@ -743,7 +743,7 @@ fn images_share_a_buffer() {
     for (width, height) in [(64, 64), (2600, 1900), (300, 200), (1024, 1024), (8, 3000)] {
         let info = skia_safe::ImageInfo::new((width, height), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
         let image = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&vec![7; (width * height * 4) as usize]), width as usize * 4).unwrap();
-        let mut img = Img { image, original: (width as u32, height as u32), area: None, stale: false, uploaded: None };
+        let mut img = Img { image, original: (width as u32, height as u32), area: None, opaque: false, stale: false, uploaded: None };
         uploads.upload(&mut img);
         assert!(img.uploaded.is_some(), "{width}x{height} wasn't copied");
     }

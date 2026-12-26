@@ -1722,7 +1722,7 @@ fn halved_share_memory() {
     let info = skia_safe::ImageInfo::new((256, 256), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
     let pixels: Vec<u8> = (0..256 * 256u32).flat_map(|at| [(at % 256) as u8, (at / 256) as u8, 128, 255]).collect();
     let image = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&pixels), 256 * 4).unwrap();
-    let big = super::super::super::draw::Img { image: super::super::upload(&mut gpu.context, image), original: (256, 256), area: None, stale: false, uploaded: None };
+    let big = super::super::super::draw::Img { image: super::super::upload(&mut gpu.context, image), original: (256, 256), area: None, opaque: false, stale: false, uploaded: None };
     let (mut kept, mut before) = (Vec::new(), 0);
     // The first few have what's made once made
     for pass in 0..41 {

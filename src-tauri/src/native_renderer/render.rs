@@ -1362,7 +1362,7 @@ fn halved(gpu: &mut Gpu, sheet: &mut Option<Surface>, img: &Img, halvings: u32) 
         }
         image
     };
-    Some(Img { image, original: img.original, area: img.area, stale: img.stale, uploaded: None })
+    Some(Img { image, original: img.original, area: img.area, opaque: img.opaque, stale: img.stale, uploaded: None })
 }
 
 /// How wide and high what `halved` draws small images on is, bigger than
@@ -8862,7 +8862,7 @@ impl Painter {
         let Some(image) = drawn_smaller(&mut self.gpu, sheet, &img.image, (sw, sh), sampling, &paint) else {
             return total - bytes;
         };
-        let small = Img { image, original: img.original, area: img.area, stale: img.stale, uploaded: None };
+        let small = Img { image, original: img.original, area: img.area, opaque: img.opaque, stale: img.stale, uploaded: None };
         let total = total - bytes + small.bytes();
         self.images.insert(key.to_string(), small);
         self.lessened.insert(key.to_string());

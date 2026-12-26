@@ -23,7 +23,7 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFac
 
 use super::draw::{self, Counts, Img, Kit};
 use super::present::Tex;
-use super::run::always_whole;
+use super::run::{always_whole, casting, smallest, CASTING_TEXELS};
 use super::rt::{self, MaskOpType, Node, Op, PaintType};
 use super::spatial;
 use super::tree::{self, Drawer, Place, Tree};
@@ -2578,6 +2578,8 @@ enum Kind {
         /// `Effect::transform`, for views to draw only the part they show
         /// from the atlas. None where it repeats, drawn whole
         brush: Option<Affine>,
+        /// Whether it's the silhouette of one that's see-through
+        casts: bool,
     },
     /// A pattern fill, whose tile each view has drawn into an image for the
     /// zoom it's at. Drawn `px` pixels a unit of its source in the scene's
@@ -3926,7 +3928,7 @@ impl<'a> Encoder<'a> {
         let transforms = self.scene.encoding().transforms.len();
         self.fill(Fill::NonZero, affine(&self.m), &peniko::Brush::Image(brush), Some(local), &at);
         let skia = Path::rect(Rect::new(at.x0 as f32, at.y0 as f32, at.x1 as f32, at.y1 as f32), None);
-        if let Some(at) = self.image_drawn(patches, transforms, Some(affine(&self.m) * local), Kind::Image { key, width, brush: None }, &skia) {
+        if let Some(at) = self.image_drawn(patches, transforms, Some(affine(&self.m) * local), Kind::Image { key, width, brush: None, casts: false }, &skia) {
             self.scene.encoding_mut().draw_data[at] |= SMOOTHED;
         }
         self.m = was;
@@ -4165,7 +4167,7 @@ impl<'a> Encoder<'a> {
         self.fill(fill_of(skia), affine(&self.m), &brush, brush_transform, path);
         if let Some((key, width)) = image {
             let placed = brush_transform.filter(|_| !repeats).map(|at| affine(&self.m) * at);
-            if let Some(at) = self.image_drawn(patches, transforms, placed, Kind::Image { key, width, brush: None }, skia) {
+            if let Some(at) = self.image_drawn(patches, transforms, placed, Kind::Image { key, width, brush: None, casts: false }, skia) {
                 if kind == PaintType::CustomEffect {
                     self.scene.encoding_mut().draw_data[at] |= SMOOTHED;
                 }
@@ -4288,6 +4290,7 @@ impl<'a> Encoder<'a> {
             Picture::Nothing => return true,
             Picture::Skia => return false,
         };
+        let casts = self.images.get(&key).is_some_and(|img| !img.opaque);
         let bounds = skia.bounds().with_outset((1.0, 1.0));
         SIZES[9].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Where only its alpha's taken, it's drawn white without a layer
@@ -4300,7 +4303,7 @@ impl<'a> Encoder<'a> {
         let repeats = matches!(&brush.0, peniko::Brush::Image(image) if image.sampler.x_extend == Extend::Repeat || image.sampler.y_extend == Extend::Repeat);
         self.fill(fill_of(skia), affine(&self.m), &brush.0, Some(brush.1), path);
         let placed = (!repeats).then(|| affine(&self.m) * brush.1);
-        if let Some(at) = self.image_drawn(patches, transforms, placed, Kind::Image { key, width, brush: None }, skia) {
+        if let Some(at) = self.image_drawn(patches, transforms, placed, Kind::Image { key, width, brush: None, casts }, skia) {
             // Ligma's shaders take the quality otherwise unused for it
             self.scene.encoding_mut().draw_data[at] |= 3 << 12;
         }
@@ -4493,7 +4496,7 @@ impl<'a> Encoder<'a> {
                 let (to_node, tile) = tree::image_layout(paint, w, h, img)?;
                 let covered = to_node.map_rect(Rect::from_wh(img.original.0 as f32, img.original.1 as f32)).0;
                 let covers = tile == skia_safe::TileMode::Repeat || skia_safe::Contains::contains(&covered, Rect::from_wh(w, h));
-                (img.image.is_opaque() && covers).then_some(true)
+                (img.opaque && covers).then_some(true)
             }
             _ => None,
         }
@@ -4529,16 +4532,18 @@ impl<'a> Encoder<'a> {
         let shown = draw::image_scale(&to_node) * node_scale * iw;
         let kept = img.image.width() as f32;
         self.place_asked(&key, place);
-        self.asked.used.push((key.clone(), (shown * ASKED as f32) as f64));
-        if kept < shown * ASKED as f32 && iw > kept && kept < 4096.0 {
-            self.asked.sharper.push((key.clone(), (shown * ASKED as f32) as f64));
+        let casts = self.cast.is_some() && !img.opaque;
+        let asks = (shown * ASKED as f32).max(if casts { casting(img.original, shown as f64) as f32 } else { 0.0 });
+        self.asked.used.push((key.clone(), asks as f64));
+        if kept < asks && iw > kept && kept < 4096.0 {
+            self.asked.sharper.push((key.clone(), asks as f64));
         }
         // Up to 4 texels a pixel where it's shown biggest, which Figma's
         // sampling takes as they are. More, and a mipmap level with 2 to 4
         // of its texels a pixel there, as each of its texels is the average
         // of those under it, so Vello's atlas holds no more than that
         let texels = kept / shown.max(1e-6);
-        let level = if texels <= 4.0 || always_whole(img.original) { 0 } else { (texels / 2.0).log2().floor().clamp(0.0, 12.0) as u32 };
+        let level = level_of(img, texels, casts);
         let drawable = self.drawable.then(|| Vello::drawable(img)).flatten();
         let fits = |level: u32| drawable.is_some_and(|d| level < d.levels && (d.width >> level).max(d.height >> level).max(1) <= 8192);
         let Some(level) = (0..=level).rev().find(|&level| fits(level)) else {
@@ -5668,7 +5673,7 @@ impl<'a> Encoder<'a> {
                     }
                     plan.depths[depth].blurs.push(Placed { job, image });
                 }
-                Kind::Image { key, width, brush } => {
+                Kind::Image { key, width, brush, casts } => {
                     let shown = t.transform_rect_bbox(effect.bounds).intersect(view);
                     if let Some(brush) = brush.as_ref().filter(|_| effect.transform < encoding.transforms.len()) {
                         encoding.transforms[effect.transform] = Transform::from_kurbo(brush);
@@ -5683,7 +5688,7 @@ impl<'a> Encoder<'a> {
                     // As `image` picks it, for how wide it's shown here
                     let texels = img.image.width() as f32 / (*width * scale as f32).max(1e-6);
                     // A fragment drawn bigger than when it was encoded
-                    let wants = *width * scale as f32 * ASKED as f32;
+                    let wants = (*width * scale as f32 * ASKED as f32).max(if *casts { casting(img.original, *width as f64 * scale) as f32 } else { 0.0 });
                     if (img.image.width() as f32) < wants && (img.original.0 as f32) > img.image.width() as f32 && img.image.width() < 4096 && !self.asked.sharper.iter().any(|(sharper, _)| sharper == key) {
                         self.asked.sharper.push((key.clone(), wants as f64));
                     }
@@ -5695,8 +5700,11 @@ impl<'a> Encoder<'a> {
                         Plan::patch_image(encoding, effect, nothing());
                         continue;
                     }
-                    let whole = always_whole(img.original);
-                    let level = if texels <= 4.0 || whole { 0 } else { (texels / 2.0).log2().floor().clamp(0.0, 12.0) as u32 };
+                    let level = level_of(img, texels, *casts);
+                    // Of the copies Figma takes at 16 places too
+                    let kept = img.image.width().max(img.image.height()) as u32;
+                    let casts = *casts;
+                    let places = |level: u32| if casts { kept >> level <= smallest(img.original) } else { always_whole(img.original) && level == 0 };
                     if self.coarser > 0 {
                         self.coarse.push(shown);
                     }
@@ -5765,7 +5773,7 @@ impl<'a> Encoder<'a> {
                     if let Some(Patch::Image { draw_data_offset, .. }) = encoding.resources.patches.get(effect.patch) {
                         let kept = &mut encoding.draw_data[*draw_data_offset + 2];
                         if *kept & SMOOTHED == 0 {
-                            *kept = *kept & 0x3FFFF | ((whole && level == 0) as u32) << 18;
+                            *kept = *kept & 0x3FFFF | (places(level) as u32) << 18;
                         }
                     }
                 }
@@ -5996,6 +6004,22 @@ fn gradient(paint: &rt::Paint, kind: PaintType, size: [f32; 2]) -> Option<(penik
     gradient.interpolation_alpha_space = peniko::InterpolationAlphaSpace::Unpremultiplied;
     (gradient.interpolation_cs, gradient.hue_direction) = interpolation(paint);
     Some((peniko::Brush::Gradient(gradient), Some(affine(&local))))
+}
+
+/// Which mipmap level of `img`, kept `texels` to a pixel, is drawn: with 2 to
+/// 4 a pixel, or where it `casts` a silhouette, none smaller than `casting` has
+/// it asked for
+fn level_of(img: &Img, texels: f32, casts: bool) -> u32 {
+    if texels <= 4.0 || always_whole(img.original) {
+        return 0;
+    }
+    let level = (texels / 2.0).log2().floor().clamp(0.0, 12.0) as u32;
+    if !casts {
+        return level;
+    }
+    let kept = img.image.width().max(img.image.height()) as u32;
+    let figmas = (kept / smallest(img.original).max(1)).max(1).ilog2();
+    level.min(figmas.max((texels / CASTING_TEXELS as f32).max(1.0).log2() as u32))
 }
 
 /// A gradient fill's silhouette in `cast`: solid where any of it shows, clear

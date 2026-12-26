@@ -364,6 +364,8 @@ pub struct Img {
     pub original: (u32, u32),
     /// For a node as Figma renders it, the absolute area it covers
     pub area: Option<Rect>,
+    /// Whether none of it's see-through
+    pub opaque: bool,
     /// Out of date, shown until the new one comes
     pub stale: bool,
     /// On the GPU already, for `image` to be drawn from there

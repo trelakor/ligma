@@ -742,7 +742,7 @@ pub(super) fn shrunk(pixels: &[u8], width: u32, height: u32, scale: f32, shown: 
     // A pixel to a pixel at its scale, so the last column and row, which the
     // box only partly covers, reach a little past it
     let area = Rect::from_wh(width as f32 / scale, height as f32 / scale);
-    Ok(Img { image, original: (width, height), area: Some(area), stale: false, uploaded: None })
+    Ok(Img { image, original: (width, height), area: Some(area), opaque: false, stale: false, uploaded: None })
 }
 
 /// Premultiplied `pixels`, `width` by `height`, half the size, each pixel

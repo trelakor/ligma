@@ -135,7 +135,7 @@ mod tests {
         let img = |side: i32| {
             let info = skia_safe::ImageInfo::new((side, side), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
             let image = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&vec![0; (side * side * 4) as usize]), side as usize * 4).unwrap();
-            Img { image, original: (side as u32, side as u32), area: None, stale: false, uploaded: None }
+            Img { image, original: (side as u32, side as u32), area: None, opaque: false, stale: false, uploaded: None }
         };
         let kinds: Vec<Img> = (1..6).map(|k| img(k * 16)).collect();
         let mut images = Images::default();

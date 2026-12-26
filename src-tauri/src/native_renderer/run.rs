@@ -2809,8 +2809,9 @@ fn finish(mut image: image::RgbaImage, original: (u32, u32), kept: u32, adjust: 
     if let Some(adjust) = adjust {
         adjust.apply(&mut image);
     }
+    let opaque = image.as_raw().chunks_exact(4).all(|texel| texel[3] == 255);
     let image = premultiplied(image).ok_or("couldn't make the image")?;
-    Ok((Img { image, original, area: None, stale: false, uploaded: None }, kept == halvings(longest, f64::INFINITY)))
+    Ok((Img { image, original, area: None, opaque, stale: false, uploaded: None }, kept == halvings(longest, f64::INFINITY)))
 }
 
 /// The longest side an image `original` big needs to show `width` pixels
@@ -2878,6 +2879,27 @@ pub(super) fn always_whole(original: (u32, u32)) -> bool {
     halvings(original.0.max(original.1), 0.0) == 0
 }
 
+/// The longest side of the copy Figma draws an image `original` big from far
+/// out, see `IMAGE_FLOOR`
+pub(super) fn smallest((w, h): (u32, u32)) -> u32 {
+    let longest = w.max(h);
+    (0..16).map(|k| longest >> k).find(|side| *side <= SMALL_COPY).unwrap_or(longest)
+}
+
+/// How wide an image `original` big, shown `width` pixels wide, is asked for
+/// as to cast a silhouette. It does wherever any of a texel shows, which in a
+/// smaller copy than Figma's reaches further than in Figma's, unless that's a
+/// small part of a pixel
+pub(super) fn casting(original: (u32, u32), width: f64) -> f64 {
+    let (w, h) = original;
+    // Within what `side` rounds up to it
+    let whole = (smallest(original) as f64 - 0.5) * w as f64 / (w.max(h).max(1) as f64 * 1.25);
+    whole.min(width * CASTING_TEXELS / 1.25)
+}
+
+/// Texels a pixel past which what an image casts reaches no further for them
+pub(super) const CASTING_TEXELS: f64 = 8.0;
+
 /// Times an image `longest` pixels on its longer side is halved to still
 /// be `side` pixels, no less than `IMAGE_FLOOR`, and no more than
 /// `IMAGE_LIMIT`
@@ -2915,7 +2937,7 @@ fn fetch_node(webview: &Webview, id: &str, width: f64) -> Result<Img, String> {
     let image = premultiplied(image).ok_or("couldn't make the image")?;
     // Figma's export starts at the render bounds and rounds its size up
     let area = Rect::from_xywh(rb[0], rb[1], iw as f32 / scale, ih as f32 / scale);
-    Ok(Img { image, original: (iw, ih), area: Some(area), stale: false, uploaded: None })
+    Ok(Img { image, original: (iw, ih), area: Some(area), opaque: false, stale: false, uploaded: None })
 }
 
 /// Figma's render of node `id` at `scale`, and the bounds it covers

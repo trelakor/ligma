@@ -1470,7 +1470,7 @@ fn starting() {
     uploads.start(&gpu.device);
     let info = skia_safe::ImageInfo::new((256, 256), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
     let image = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&vec![9; 256 * 1024]), 1024).unwrap();
-    let mut img = super::super::Img { image, original: (256, 256), area: None, stale: false, uploaded: None };
+    let mut img = super::super::Img { image, original: (256, 256), area: None, opaque: false, stale: false, uploaded: None };
     uploads.upload(&mut img);
     std::thread::sleep(Duration::from_millis(300));
     say_regions("copying images");
