@@ -149,7 +149,9 @@
   // Sends it to `places`, in reading order, lighting each up as `kind`
   const visit = (agent, places, kind, word) => {
     const current = window.figma.currentPage;
-    if (following && places.length) {
+    // Another takes over once the one followed is gone
+    if (following && !agents.has(following)) following = agent.name;
+    if (following === agent.name && places.length) {
       const { page } = places[0];
       if (page && page !== current) {
         window.figma.setCurrentPageAsync(page).then(() => visit(agent, places, kind, word), () => {});
@@ -177,6 +179,9 @@
     if (rows.length === 0) say(agent, word ?? "");
     wake();
   };
+
+  // Stays where it is, as what it still had to show is over
+  const halt = (agent) => Object.assign(agent, { stops: [], way: null });
 
   const next = (agent, now) => {
     const stop = agent.stops.shift();
@@ -325,7 +330,7 @@
     return Object.assign(made, { gl, uniform });
   };
 
-  const drawGlow = (now, passed, at) => {
+  const drawGlow = (now, passed, at, still) => {
     const busiest = [...agents.values()].map((agent) => [levelOf(agent, now), agent]).sort((a, b) => b[0] - a[0] || b[1].ended - a[1].ended)[0];
     const wanted = busiest?.[0] ?? 0;
     if (glow?.lost) {
@@ -337,6 +342,8 @@
     if (!glow && wanted) layer.prepend((glow = makeGlow()).canvas);
     if (!glow) return 0;
     if (wanted) glow.of = busiest[1];
+    glow.steady = Math.abs(wanted - glow.level) < 0.005;
+    if (still && glow.steady && !glow.lost) return glow.level;
     // Comes sooner than it goes
     glow.level += (wanted - glow.level) * (1 - Math.exp(-passed / (wanted > glow.level ? 260 : 700)));
     glow.pulse *= Math.exp(-passed / 500);
@@ -438,24 +445,27 @@
         Object.assign(made.style, { transform: `translate(${left.toFixed(1)}px, ${top.toFixed(1)}px)`, width: `${(right - left).toFixed(1)}px`, height: `${(bottom - top).toFixed(1)}px` });
       }
     }
-    const level = drawGlow(clock, passed, at);
+    // Left as it is once nothing has moved for long, such as while it asks
+    const still = now - busy > QUIET;
+    const level = drawGlow(clock, passed, at, still);
     moveView(now);
     if (!agents.size && !marks.size && level < 0.004) return clear();
     // With only the glow moving, slowly at that, a few frames a second do
     const place = at && [at.x, at.y, at.zoom].join();
-    if (place !== lastView || marks.size || moving || [...agents.values()].some((agent) => agent.way || agent.stops.length || agent.calls.size)) busy = now;
+    if (place !== lastView || (glow && !glow.steady) || marks.size || moving || [...agents.values()].some((agent) => agent.way || agent.stops.length || agent.calls.size)) busy = now;
     lastView = place;
-    wake(now - busy > 1500);
+    wake(now - busy > QUIET ? 500 : now - busy > 1500 ? 80 : 0);
   };
   let lastView = null;
   let busy = 0;
   let resting = 0;
-  const wake = (slowly = false) => {
-    if (!on || (looping && (slowly || !resting))) return;
+  // In `pause` ms, or at the next frame
+  const wake = (pause = 0) => {
+    if (!on || (looping && (pause || !resting))) return;
     clearTimeout(resting);
     resting = 0;
     looping = true;
-    if (slowly) resting = setTimeout(() => ((resting = 0), requestAnimationFrame(loop)), 80);
+    if (pause) resting = setTimeout(() => ((resting = 0), requestAnimationFrame(loop)), pause);
     else requestAnimationFrame(loop);
   };
   const clear = () => {
@@ -470,16 +480,14 @@
 
   // --- Following ---
 
-  let following = false;
+  // The name of the one followed
+  let following = null;
   let moving = null;
   const follow = (to) => {
-    following = to;
-    if (!to) {
-      moving = null;
-      return;
-    }
-    const agent = [...agents.values()].filter((one) => one.boxes?.length).sort((a, b) => b.ended - a.ended)[0];
-    if (agent) glide(agent.boxes);
+    const agent = to && [...agents.values()].sort((a, b) => b.calls.size - a.calls.size || b.ended - a.ended)[0];
+    following = agent?.name ?? null;
+    if (!agent) moving = null;
+    else if (agent.boxes) glide(agent.boxes);
   };
   // Moves the canvas to `boxes`, unless they're in good view already
   const glide = (boxes, anyway = false) => {
@@ -526,7 +534,7 @@
         if (!(following || moving) || event.target?.tagName !== "CANVAS") return;
         moving = null;
         if (!following) return;
-        following = false;
+        following = null;
         api.onfollow?.();
       },
       { capture: true, passive: true },
@@ -551,6 +559,8 @@
     }
   };
 
+  // Until Figma has drawn the file
+  let loading = 0;
   const api = {
     start(id, client, tool, args) {
       if (!on || !figmaCanvas()) return;
@@ -576,9 +586,11 @@
         if (!agent.at && at) agent.at = { x: at.x + at.width / 2, y: at.y + at.height / 2 };
       });
     },
-    end(id, client, tool, result) {
-      const agent = agents.get(client);
-      if (!agent?.calls.delete(id)) return;
+    end(id, result) {
+      const agent = [...agents.values()].find((one) => one.calls.has(id));
+      if (!agent) return;
+      const tool = agent.calls.get(id);
+      agent.calls.delete(id);
       agent.ended = Date.now();
       quietly(async () => {
         const ids = tool === "edit" && result ? [...(result.added ?? []), ...(result.changed ?? [])].map((one) => one.id) : [];
@@ -598,7 +610,12 @@
     // The file's cards, and whether to show anything at all
     tasks({ cards = [], canvas = true }) {
       on = canvas;
+      clearTimeout(loading);
       if (!on) return clear();
+      if (cards.length && !figmaCanvas()) {
+        loading = setTimeout(() => api.tasks({ cards, canvas }), 1000);
+        return;
+      }
       quietly(async () => {
         const phases = new Map();
         for (const card of cards) if (card.phase !== "review" && phases.get(card.client)?.phase !== "asking") phases.set(card.client, card);
@@ -610,6 +627,7 @@
           agent.leaving = 0;
           if (asked) {
             const turn = ++agent.turn;
+            halt(agent);
             const places = await find([...card.ask.areas, ...card.ask.deletes].map(({ id }) => id));
             if (turn !== agent.turn) continue;
             if (places.length) visit(agent, places.slice(0, 1), "read");
@@ -626,6 +644,7 @@
           agent.phase = null;
           // Its task is over
           agent.turn++;
+          halt(agent);
           const done = cards.some((card) => card.client === client && card.phase === "review" && !card.stopped);
           say(agent, done ? "Done" : "");
           if (done && glow) glow.pulse = 1;
@@ -635,7 +654,7 @@
       });
     },
     get following() {
-      return following;
+      return following !== null;
     },
     // Whether there's anything to follow
     get shows() {

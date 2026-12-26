@@ -498,13 +498,13 @@
     },
     // `answer` is `{ result }` or `{ error }`
     end(id, { result, error }) {
+      canvas()?.end(id, error || result?.needs ? null : result);
       const call = calls.find((call) => call.id === id);
       if (!call || call.ended) return;
       // It goes beyond what's allowed, so a card asks and it comes again
       if (result?.needs) calls.splice(calls.indexOf(call), 1);
       Object.assign(call, { ended: Date.now(), error }, result && !result.needs ? DID[call.tool]?.(result) : {});
       save();
-      canvas()?.end(id, call.client ?? "An AI tool", call.tool, error || result?.needs ? null : result);
       render();
       setTimeout(render, PAUSE + 100);
     },

@@ -122,6 +122,15 @@
 
   const isAsset = (node) => window.figma.editorType === "buzz" && node.parent?.type === "SLIDE_ROW";
 
+  // Figma throws on the properties of variants that are named alike
+  const unlessBroken = (read) => {
+    try {
+      return read() ?? {};
+    } catch {
+      return {};
+    }
+  };
+
   // What an edit may change in a layer. Leaves out what follows from
   // something else, like where auto layout puts it, which comes back on its
   // own
@@ -141,7 +150,7 @@
     }
     // Where it is in a grid
     if (node.parent?.layoutMode === "GRID" && flows(node)) out.cell = [node.gridRowAnchorIndex, node.gridColumnAnchorIndex];
-    if (node.type === "COMPONENT_SET" || (node.type === "COMPONENT" && node.parent?.type !== "COMPONENT_SET")) out.definitions = Object.keys(node.componentPropertyDefinitions);
+    if (node.type === "COMPONENT_SET" || (node.type === "COMPONENT" && node.parent?.type !== "COMPONENT_SET")) out.definitions = Object.keys(unlessBroken(() => node.componentPropertyDefinitions));
     const animated = motion.snapshot(node);
     if (animated) out.motion = animated;
     if (node.componentPropertyReferences) out.references = plain(node.componentPropertyReferences);
@@ -171,7 +180,7 @@
       if (asset && asset !== "CUSTOM") out.asset = asset;
     }
     if (node.type === "INSTANCE") {
-      out.properties = Object.fromEntries(Object.entries(node.componentProperties ?? {}).map(([key, { value }]) => [key, value]));
+      out.properties = Object.fromEntries(Object.entries(unlessBroken(() => node.componentProperties)).map(([key, { value }]) => [key, value]));
     }
     if ("rotation" in node) out.rotation = node.rotation;
     if ("x" in node && !flows(node) && !placed(node)) Object.assign(out, { x: node.x, y: node.y });
@@ -1149,6 +1158,8 @@
         if (one.remote) throw new Refused(`${one.name} is from a library, so it can only be changed there`);
         return one;
       }
+      // The user may select something else or change pages meanwhile
+      if (id === "selection" || id === "page") throw new Refused(`${what} must be a layer's id, as "${id}" can change while you work. get_file has the ids.`);
       if (!id.startsWith("$")) return (await nodesById(figma, [id]))[0];
       if (!refs.has(id)) throw new Refused(`${id} isn't the \`as\` of an earlier change in this call`);
       return refs.get(id);
@@ -1634,7 +1645,10 @@
   // The layers an agent wants to work in, for the card to name
   const areas = async (figma, { ids }) => {
     const out = [];
-    for (const id of ids) out.push([PAGES, library.AREA].find((place) => place.id === id) ?? named((await nodesById(figma, [id]))[0]));
+    for (const id of ids) {
+      const place = [PAGES, library.AREA].find((place) => place.id === id);
+      out.push(...(place ? [place] : (await nodesById(figma, [id])).map(named)));
+    }
     return { areas: out };
   };
 

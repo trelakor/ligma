@@ -889,6 +889,8 @@ pub fn open(app: &AppHandle, key: &str) {
 pub(super) fn push(app: &AppHandle) {
     let on = super::enabled();
     let files = crate::tabs::editor_files(app);
+    // Those that rest too
+    let known = crate::tabs::file_tabs(app);
     let (sent, agents) = {
         let mut state = lock();
         if state.opening.as_ref().is_some_and(|(_, _, at)| at.elapsed() > OPENING) {
@@ -906,8 +908,8 @@ pub(super) fn push(app: &AppHandle) {
             .collect();
         let mut agents: HashMap<String, Agent> = HashMap::new();
         // What needs the user first
-        for wanted in ["asking", "review", "working"] {
-            for (task, file, phase) in cards.iter().filter(|(.., phase)| *phase == wanted) {
+        for wanted in ["asking", "review", "working"].iter().filter(|_| on) {
+            for (task, file, phase) in cards.iter().filter(|(.., phase)| phase == wanted) {
                 agents.entry(file.key.clone()).or_insert_with(|| Agent { client: task.client.clone(), phase });
             }
         }
@@ -915,7 +917,7 @@ pub(super) fn push(app: &AppHandle) {
             .iter()
             .map(|open| {
                 let own: Vec<Value> = cards.iter().filter(|(_, file, _)| file.key == open.key).filter_map(|(task, file, _)| task.card(file)).collect();
-                let others = files.iter().filter(|other| other.key != open.key).filter_map(|other| {
+                let others = known.iter().filter(|other| other.key != open.key).filter_map(|other| {
                     let agent = agents.get(&other.key)?;
                     Some(json!({ "key": other.key, "name": other.name, "phase": agent.phase, "client": agent.client }))
                 });

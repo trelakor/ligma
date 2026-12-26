@@ -2559,7 +2559,6 @@ pub fn scriptable_tabs_with_ids(app: &AppHandle) -> Vec<(u32, Webview)> {
 pub struct EditorFile {
     pub tab: u32,
     pub key: String,
-    pub name: String,
     /// Whether its tab is on screen
     pub shown: bool,
 }
@@ -2578,7 +2577,7 @@ pub fn editor_files(app: &AppHandle) -> Vec<EditorFile> {
             continue;
         }
         let shown = tab.hidden_since.is_none();
-        let file = EditorFile { tab: tab.id, key, name: tab.title.clone(), shown };
+        let file = EditorFile { tab: tab.id, key, shown };
         match files.iter_mut().find(|other| other.key == file.key) {
             Some(other) if shown && !other.shown => *other = file,
             Some(_) => {}

@@ -202,15 +202,16 @@ const MAX_IMAGES: usize = 40_000_000;
 /// `data:` links. They're read here for the same reason files are saved here
 fn attach_images(changes: &mut Value, left: &mut usize) -> Result<(), String> {
     use base64::Engine;
+    // Their fields have the file's own names, which may be "image" too
+    const NAMED: [&str; 3] = ["properties", "modes", "value"];
     match changes {
         Value::Array(items) => items.iter_mut().try_for_each(|item| attach_images(item, left)),
-        Value::Object(fields) => fields.iter_mut().try_for_each(|(name, value)| match value.as_str() {
+        Value::Object(fields) => fields.iter_mut().filter(|(name, _)| !NAMED.contains(&name.as_str())).try_for_each(|(name, value)| match value.as_str() {
             Some(image) if name == "image" && is_path(image) => {
                 let path = file_path(image);
                 let shown = path.display();
-                let size = std::fs::metadata(&path).map_err(|error| format!("Couldn't read the image {shown}: {error}"))?.len();
-                *left = usize::try_from(size).ok().and_then(|size| left.checked_sub(size)).ok_or("The images are over 40 MB together. Use fewer in one edit, or smaller ones.")?;
-                let data = std::fs::read(&path).map_err(|error| format!("Couldn't read the image {shown}: {error}"))?;
+                let data = read_file(&path, *left).map_err(|error| format!("Couldn't read the image {shown}: {error}"))?;
+                *left = left.checked_sub(data.len()).ok_or("The images are over 40 MB together. Use fewer in one edit, or smaller ones.")?;
                 // By what's in it, so no other file ends up in Figma
                 let kind = match data.as_slice() {
                     [0x89, b'P', b'N', b'G', ..] => "png",
@@ -225,6 +226,23 @@ fn attach_images(changes: &mut Value, left: &mut usize) -> Result<(), String> {
         }),
         _ => Ok(()),
     }
+}
+
+/// The file at `path`, up to just past `most` bytes. Only one on this
+/// computer, as Windows signs in to the one a network path names, and not a
+/// device or pipe, which may never end
+fn read_file(path: &std::path::Path, most: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    use std::path::{Component, Prefix};
+    if matches!(path.components().next(), Some(Component::Prefix(prefix)) if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))) {
+        return Err(std::io::Error::other("it isn't on this computer"));
+    }
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(std::io::Error::other("it isn't a file"));
+    }
+    let mut data = Vec::new();
+    std::fs::File::open(path)?.take(most as u64 + 1).read_to_end(&mut data)?;
+    Ok(data)
 }
 
 /// Rather than a link, or the hash of an image in the file
@@ -407,7 +425,7 @@ mod tests {
         let hash = "0123456789abcdef0123456789abcdef01234567";
         let mut changes = json!([
             { "op": "create", "children": [{ "fills": [{ "image": photo }, "#fff"] }] },
-            { "op": "set", "fills": [{ "image": "https://example.com/a.png" }, { "image": hash }], "name": "image" },
+            { "op": "set", "fills": [{ "image": "https://example.com/a.png" }, { "image": hash }], "name": "image", "properties": { "image": "Large" }, "modes": { "image": "Dark" } },
         ]);
         let other = changes[1].clone();
         attach_images(&mut changes, &mut 100).unwrap();
@@ -419,6 +437,11 @@ mod tests {
         assert!(attach(&notes, 100).contains("isn't a PNG"));
         assert!(attach(&photo, 5).contains("40 MB"));
         assert!(attach(&folder.join("none.png"), 100).contains("Couldn't read"));
+        assert!(attach(&folder, 100).contains("isn't a file"));
+        #[cfg(unix)]
+        assert!(attach("/dev/zero".as_ref(), 100).contains("isn't a file"));
+        #[cfg(windows)]
+        assert!(attach(r"\\\\host\share\a.png".as_ref(), 100).contains("isn't on this computer"));
         std::fs::remove_dir_all(folder).unwrap();
     }
 
