@@ -6018,13 +6018,6 @@ fn cast_gradient(paint: &rt::Paint, kind: PaintType, size: [f32; 2], cast: Color
     if let Some((_, before)) = stops.split_last_mut() {
         before.iter_mut().for_each(|stop| stop.offset = stop.offset.min(0.998));
     }
-    // Where it steps it's from pixel to pixel, as Figma thresholds each, so no
-    // two stops share a place, which would be a hard stop smoothed across one
-    for at in 1..stops.len() {
-        if stops[at].offset <= stops[at - 1].offset {
-            stops[at].offset = f32::from_bits(stops[at - 1].offset.to_bits() + 1);
-        }
-    }
     ramp.stops = stops.as_slice().into();
     ramp.interpolation_cs = peniko::color::ColorSpaceTag::Srgb;
     Some((peniko::Brush::Gradient(ramp), at))

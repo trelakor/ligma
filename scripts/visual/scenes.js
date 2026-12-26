@@ -72,6 +72,25 @@ const SCENES = {
     });
   },
 
+
+  // Colors that change within a pixel or a few of a wide gradient, between
+  // stops that share a place or almost do
+  async steps() {
+    const p = figma.currentPage, slant = [[1, 0.02, 0], [-0.02, 1, 0]];
+    const dark = [0.1, 0.2, 0.6], light = [1, 0.9, 0.4];
+    const there = (at, gap) => [stop(at, ...dark), stop(at + gap, ...light)], back = (at, gap) => [stop(at, ...light), stop(at + gap, ...dark)];
+    const row = (type, stops) => (y) => rect(p, 10, y, 800, 44, gradient(type, stops, slant));
+    const rows = [
+      ...[0, 0.0001, 0.0005, 0.0015, 0.003, 0.006, 0.02].map((gap) => row("LINEAR", [...there(0.3, gap), ...back(0.7, gap)])),
+      row("LINEAR", [...there(0.3, 0.0001), ...back(0.303, 0.0001), ...there(0.7, 0.0001), ...back(0.7006, 0.0001)]),
+      (y) => { rect(p, 10, y, 800, 44, solid(0.1)); row("LINEAR", [stop(0.3, 1, 1, 1), stop(0.3003, 0, 0.8, 1, 0), stop(0.7, 0, 0.8, 1, 0), stop(0.72, 1, 1, 1)])(y); },
+      row("RADIAL", [...there(0.4, 0.0001), ...back(0.8, 0.006)]),
+      row("ANGULAR", [...there(0.3, 0.0001), ...back(0.8, 0.006)]),
+      row("DIAMOND", [...there(0.4, 0.0001), ...back(0.8, 0.006)]),
+    ];
+    rows.forEach((make, i) => make(14 + i * 58));
+  },
+
   async images() {
     const photo = await picture(800, 600, "jpeg"), wide = await picture(1200, 300), small = await picture(24, 18), clear = await picture(400, 400, "png", 0.7), big = await picture(3000, 2000, "jpeg");
     const full = (fills, more) => (x, y, p) => rect(p, x, y, 140, 120, fills, more);

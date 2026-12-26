@@ -15,7 +15,7 @@ use wgpu::{
 use crate::{
     Error, Result,
     low_level::{BufferProxy, Command, ImageProxy, Recording, ResourceId, ResourceProxy, ShaderId},
-    recording::BindType,
+    recording::{BindType, ImageFormat},
 };
 use vello_shaders::cpu::CpuBinding;
 
@@ -854,7 +854,8 @@ impl WgpuEngine {
                 Command::WriteRows(proxy, rows, stamps) => {
                     let had = self.rows.take().filter(|(id, _)| *id == proxy.id && self.bind_map.image_map.contains_key(id)).map(|(_, had)| had).unwrap_or_default();
                     let (texture, _) = self.bind_map.get_or_create_image(*proxy, device);
-                    let width = proxy.width as usize;
+                    let pixel = proxy.format.to_wgpu().block_copy_size(None).expect("ImageFormat must have a valid block size");
+                    let width = (proxy.width * pixel / 4) as usize;
                     let changed = |row: &usize| had.get(*row) != stamps.get(*row);
                     let count = rows.len() / width;
                     if let Some(first) = (0..count).find(changed) {
@@ -869,7 +870,7 @@ impl WgpuEngine {
                             bytemuck::cast_slice(&rows[first * width..(last + 1) * width]),
                             wgpu::TexelCopyBufferLayout {
                                 offset: 0,
-                                bytes_per_row: Some(proxy.width * 4),
+                                bytes_per_row: Some(proxy.width * pixel),
                                 rows_per_image: None,
                             },
                             wgpu::Extent3d {
@@ -1257,7 +1258,7 @@ impl WgpuEngine {
                         visibility,
                         ty: if bind_type == BindType::ImageRead(format) {
                             wgpu::BindingType::Texture {
-                                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                                sample_type: if format == ImageFormat::Rgba16Uint { wgpu::TextureSampleType::Uint } else { wgpu::TextureSampleType::Float { filterable: true } },
                                 view_dimension: TextureViewDimension::D2,
                                 multisampled: false,
                             }

@@ -23,7 +23,7 @@ var<storage> segments: array<Segment>;
 #import blend
 #import ptcl
 
-const GRADIENT_WIDTH = 512;
+const GRADIENT_WIDTH = 1024;
 
 const IMAGE_QUALITY_LOW = 0u;
 const IMAGE_QUALITY_MEDIUM = 1u;
@@ -61,7 +61,7 @@ var<storage, read_write> blend_spill: array<u32>;
 var output: texture_storage_2d<rgba8unorm, write>;
 
 @group(0) @binding(6)
-var gradients: texture_2d<f32>;
+var gradients: texture_2d<u32>;
 
 @group(0) @binding(7)
 var image_atlas: texture_2d<f32>;
@@ -1093,40 +1093,83 @@ fn dithered(c: vec4<f32>, p: vec2<f32>, anchor: vec2<f32>) -> vec4<f32> {
     return vec4(clamp(rgb, vec3(0.0), vec3(c.a)), c.a);
 }
 
-// Ligma: how many of where a ramp's colors change at once its row holds past
-// its samples, as their bits, -1 after the last, and where past those how far
-// each sample's 8 bits are off is
-const HARD_STOPS = 8u;
-const RAMP_LOW = GRADIENT_WIDTH + i32(HARD_STOPS);
-
-fn hard_stop(row: i32, k: u32) -> f32 {
-    return bitcast<f32>(pack4x8unorm(textureLoad(gradients, vec2(GRADIENT_WIDTH + i32(k), row), 0)));
+// Ligma: a ramp's color where it's at `t`, as Figma reads it: smoothed between
+// samples, each in the middle of its part of the ramp. Each channel's the high
+// 14 bits of its 16
+fn ramp_at(row: i32, t: f32) -> vec4<f32> {
+    let at = clamp(t * f32(GRADIENT_WIDTH) - 0.5, 0.0, f32(GRADIENT_WIDTH - 1));
+    let i = i32(at);
+    let before = vec4<f32>(textureLoad(gradients, vec2(i, row), 0) >> vec4(2u));
+    let after = vec4<f32>(textureLoad(gradients, vec2(min(i + 1, GRADIENT_WIDTH - 1), row), 0) >> vec4(2u));
+    return (before + (after - before) * (at - f32(i))) / 16383.0;
 }
 
-// Ligma: a ramp's sample, finer than its 8 bits
-fn ramp_sample(row: i32, i: i32) -> vec4<f32> {
-    return textureLoad(gradients, vec2(i, row), 0) + (textureLoad(gradients, vec2(RAMP_LOW + i, row), 0) - 0.5) * (1.0 / 255.0);
+// Ligma: the sum of `ramp_at` at 4 places, whose loads are in flight together
+fn ramp_sum(row: i32, t: vec4<f32>) -> vec4<f32> {
+    let last = GRADIENT_WIDTH - 1;
+    let at = clamp(t * f32(GRADIENT_WIDTH) - 0.5, vec4(0.0), vec4(f32(last)));
+    let i = vec4<i32>(at);
+    let j = min(i + 1, vec4(last));
+    let f = at - vec4<f32>(i);
+    let a = textureLoad(gradients, vec2(i.x, row), 0) >> vec4(2u);
+    let b = textureLoad(gradients, vec2(i.y, row), 0) >> vec4(2u);
+    let c = textureLoad(gradients, vec2(i.z, row), 0) >> vec4(2u);
+    let d = textureLoad(gradients, vec2(i.w, row), 0) >> vec4(2u);
+    let a1 = textureLoad(gradients, vec2(j.x, row), 0) >> vec4(2u);
+    let b1 = textureLoad(gradients, vec2(j.y, row), 0) >> vec4(2u);
+    let c1 = textureLoad(gradients, vec2(j.z, row), 0) >> vec4(2u);
+    let d1 = textureLoad(gradients, vec2(j.w, row), 0) >> vec4(2u);
+    return (vec4<f32>(a) * (1.0 - f.x) + vec4<f32>(a1) * f.x + vec4<f32>(b) * (1.0 - f.y) + vec4<f32>(b1) * f.y
+        + vec4<f32>(c) * (1.0 - f.z) + vec4<f32>(c1) * f.z + vec4<f32>(d) * (1.0 - f.w) + vec4<f32>(d1) * f.w) / 16383.0;
 }
 
-// Ligma: a ramp's color where it's at `t`, with a pixel `w` across in it, as
-// Figma has it: a pixel a hard stop falls in is each side's color as much as
-// it's on that side, where samples alone would show it a sample out at most
-fn ramp_across(row: i32, t: f32, w: f32) -> vec4<f32> {
-    let near = 0.5 * w + 1.0 / f32(GRADIENT_WIDTH - 1);
-    for (var k = 0u; k < HARD_STOPS; k += 1u) {
-        let s = hard_stop(row, k);
-        if s < 0.0 {
-            break;
-        }
-        let e = t - s;
-        if abs(e) < near {
-            let i = i32(floor(s * f32(GRADIENT_WIDTH - 1)));
-            let before = ramp_sample(row, i);
-            let after = ramp_sample(row, i + 1);
-            return mix(before, after, clamp(e / max(w, 1e-9) + 0.5, 0.0, 1.0));
-        }
+// Ligma: `extend_mode_normalized` of 4
+fn extended(t: vec4<f32>, mode: u32) -> vec4<f32> {
+    switch mode {
+        case EXTEND_PAD: { return clamp(t, vec4(0.0), vec4(1.0)); }
+        case EXTEND_REPEAT: { return fract(t); }
+        default: { return abs(t - 2.0 * round(0.5 * t)); }
     }
-    return ramp_sample(row, i32(round(t * f32(GRADIENT_WIDTH - 1))));
+}
+
+// Ligma: a ramp's color where it's at `t`, and whether its colors change evenly
+// enough across a pixel for that to be its average. How many widths of one
+// that's so for there is in the low 2 bits of each channel
+struct RampRead {
+    color: vec4<f32>,
+    even: bool,
+}
+
+// Ligma: how many of the widths 1, 2, 3, 4, 6, 8, 12 and so on, in samples, it
+// takes to be as wide as a pixel that's `w` of a ramp
+fn ramp_widths(w: f32) -> u32 {
+    let wide = w * f32(GRADIENT_WIDTH);
+    if wide <= 2.0 {
+        return select(2u, 1u, wide <= 1.0);
+    }
+    let k = min(floor(log2(wide)), 30.0);
+    return 2u * u32(k) + select(2u, 1u, wide <= 1.5 * exp2(k));
+}
+
+// Ligma: `widths` are the pixel's, see `ramp_widths`
+fn ramp_read(row: i32, t: f32, widths: u32) -> RampRead {
+    let at = clamp(t * f32(GRADIENT_WIDTH), 0.0, f32(GRADIENT_WIDTH) - 0.01);
+    let i = i32(at);
+    let past = at - f32(i) - 0.5;
+    let here = textureLoad(gradients, vec2(i, row), 0);
+    let next = textureLoad(gradients, vec2(clamp(i + select(-1, 1, past > 0.0), 0, GRADIENT_WIDTH - 1), row), 0);
+    let color = vec4<f32>(here >> vec4(2u));
+    let even = dot(here & vec4(3u), vec4(1u, 4u, 16u, 64u));
+    return RampRead((color + (vec4<f32>(next >> vec4(2u)) - color) * abs(past)) / 16383.0, even >= widths);
+}
+
+// Ligma: the 16 places in a pixel, from its middle, Figma averages a gradient's
+// colors at: a turned square of 4 in each quarter
+const FIGMA_PLACES = 16u;
+fn figma_place(k: u32) -> vec2<f32> {
+    let quarter = vec2(f32(k & 1u), f32((k >> 1u) & 1u)) * 0.5 - 0.25;
+    let corner = vec2(f32((k >> 2u) & 1u), f32((k >> 3u) & 1u)) * 2.0 - 1.0;
+    return quarter + 0.125 * corner + 0.0625 * vec2(-corner.y, corner.x);
 }
 
 // Ligma: where on the target a gradient's own space has its origin, from
@@ -2331,18 +2374,33 @@ fn main(
                 // Ligma: from the pixels' middles, as Figma's are, here and below
                 let d = lin.line_x * (xy.x + 0.5) + lin.line_y * (xy.y + 0.5) + lin.line_c;
                 let row = i32(lin.index);
-                let hard = hard_stop(row, 0u) >= 0.0;
                 let w = abs(lin.line_x) + abs(lin.line_y);
+                let level = lin.line_x == 0.0 || lin.line_y == 0.0;
+                let widths = ramp_widths(w);
+                // Where it starts again within a pixel isn't in its ramp
+                let around = select(0.5 * w, 0.0, lin.extend_mode != EXTEND_REPEAT);
                 for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
                     if area[i] == 0.0 {
                         continue;
                     }
                     let my_d = d + lin.line_x * f32(i);
                     let t = extend_mode_normalized(my_d, lin.extend_mode);
-                    if hard {
-                        fg[i] = ramp_across(row, t, w);
+                    let read = ramp_read(row, t, widths);
+                    if read.even && abs(t - 0.5) <= 0.5 - around {
+                        fg[i] = read.color;
+                    } else if level {
+                        // Two of the 16 are as far along it as each other
+                        let places = vec4(0.0625, 0.1875, 0.3125, 0.4375) * w;
+                        let sum = ramp_sum(row, extended(my_d - places, lin.extend_mode)) + ramp_sum(row, extended(my_d + places, lin.extend_mode));
+                        fg[i] = sum / 8.0;
                     } else {
-                        fg[i] = ramp_sample(row, i32(round(t * f32(GRADIENT_WIDTH - 1))));
+                        // How far along it the 4 of each corner's squares are
+                        let quarters = my_d + 0.25 * vec4(-lin.line_x - lin.line_y, lin.line_x - lin.line_y, lin.line_y - lin.line_x, lin.line_x + lin.line_y);
+                        let near = 0.0625 * lin.line_x + 0.1875 * lin.line_y;
+                        let far = 0.1875 * lin.line_x - 0.0625 * lin.line_y;
+                        let sum = ramp_sum(row, extended(quarters - near, lin.extend_mode)) + ramp_sum(row, extended(quarters + near, lin.extend_mode))
+                            + ramp_sum(row, extended(quarters - far, lin.extend_mode)) + ramp_sum(row, extended(quarters + far, lin.extend_mode));
+                        fg[i] = sum / f32(FIGMA_PLACES);
                     }
                     fg[i] = dithered(fg[i], vec2(xy.x + f32(i) + 0.5, xy.y + 0.5), lin.start);
                 }
@@ -2353,7 +2411,6 @@ fn main(
                 let rad = read_rad_grad(cmd_ix);
                 let is_swapped = (rad.flags & RAD_GRAD_SWAPPED) != 0u;
                 let row = i32(rad.index);
-                let hard = hard_stop(row, 0u) >= 0.0;
                 let anchor = origin_of(rad.matrx, rad.xlat);
                 for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
                     if area[i] == 0.0 {
@@ -2364,14 +2421,26 @@ fn main(
                     if at.y > 0.0 {
                         var t = extend_mode_normalized(at.x, rad.extend_mode);
                         t = select(t, 1.0 - t, is_swapped);
-                        if hard {
-                            // How far along it a pixel's across, from its neighbors' where they're in it
-                            let right = rad_grad_at(rad, my_xy + vec2(1.0, 0.0));
-                            let below = rad_grad_at(rad, my_xy + vec2(0.0, 1.0));
-                            let w = abs(right.x - at.x) * right.y + abs(below.x - at.x) * below.y;
-                            fg[i] = ramp_across(row, t, w);
+                        // How far along it a pixel's across, from its neighbors' where they're in it, on both
+                        // sides as it turns between two where it's flat
+                        let left = rad_grad_at(rad, my_xy - vec2(1.0, 0.0));
+                        let right = rad_grad_at(rad, my_xy + vec2(1.0, 0.0));
+                        let above = rad_grad_at(rad, my_xy - vec2(0.0, 1.0));
+                        let below = rad_grad_at(rad, my_xy + vec2(0.0, 1.0));
+                        let w = max(abs(left.x - at.x) * left.y, abs(right.x - at.x) * right.y) + max(abs(above.x - at.x) * above.y, abs(below.x - at.x) * below.y);
+                        // Around its middle it bends within a pixel too
+                        let read = ramp_read(row, t, ramp_widths(w));
+                        let around = select(0.5 * w, 0.0, rad.extend_mode != EXTEND_REPEAT);
+                        if at.x > 8.0 * w && read.even && abs(t - 0.5) <= 0.5 - around {
+                            fg[i] = read.color;
                         } else {
-                            fg[i] = ramp_sample(row, i32(round(t * f32(GRADIENT_WIDTH - 1))));
+                            var sum = vec4(0.0);
+                            for (var k = 0u; k < FIGMA_PLACES; k += 1u) {
+                                let place = rad_grad_at(rad, my_xy + figma_place(k));
+                                let there = extend_mode_normalized(place.x, rad.extend_mode);
+                                sum += ramp_at(row, select(there, 1.0 - there, is_swapped)) * place.y;
+                            }
+                            fg[i] = sum / f32(FIGMA_PLACES);
                         }
                         fg[i] = dithered(fg[i], my_xy, anchor);
                     } else {
@@ -2385,15 +2454,7 @@ fn main(
                 let sweep = read_sweep_grad(cmd_ix);
                 let scale = 1.0 / (sweep.t1 - sweep.t0);
                 let row = i32(sweep.index);
-                let hard = hard_stop(row, 0u) >= 0.0;
                 let anchor = origin_of(sweep.matrx, sweep.xlat);
-                let last = f32(GRADIENT_WIDTH - 1);
-                // Ligma: where it starts again is an edge, and a pixel it falls
-                // in is each side's color as much as it's on that side, as
-                // Figma has it. Each side's taken just off it, as repeating
-                // makes the end of a turn its start
-                let after = ramp_sample(row, i32(round(extend_mode_normalized((1e-5 - sweep.t0) * scale, sweep.extend_mode) * last)));
-                let before = ramp_sample(row, i32(round(extend_mode_normalized((1.0 - 1e-5 - sweep.t0) * scale, sweep.extend_mode) * last)));
                 for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
                     if area[i] == 0.0 {
                         continue;
@@ -2408,14 +2469,18 @@ fn main(
                     let w = abs(across) + abs(down);
                     let t = extend_mode_normalized((phi - sweep.t0) * scale, sweep.extend_mode);
                     var c: vec4<f32>;
-                    if hard {
-                        c = ramp_across(row, t, w * abs(scale));
+                    // Where it starts again is an edge, and around its middle it
+                    // turns within a pixel
+                    let read = ramp_read(row, t, ramp_widths(w * abs(scale)));
+                    if abs(phi - round(phi)) > w && w < 0.03 && read.even {
+                        c = read.color;
                     } else {
-                        c = ramp_sample(row, i32(round(t * last)));
-                    }
-                    let e = phi - round(phi);
-                    if abs(e) < 0.5 * w {
-                        c = mix(before, after, clamp(e / w + 0.5, 0.0, 1.0));
+                        c = vec4(0.0);
+                        for (var k = 0u; k < FIGMA_PLACES; k += 1u) {
+                            let place = figma_place(k);
+                            c += ramp_at(row, extend_mode_normalized((turned(local + sweep.matrx.xy * place.x + sweep.matrx.zw * place.y) - sweep.t0) * scale, sweep.extend_mode));
+                        }
+                        c /= f32(FIGMA_PLACES);
                     }
                     fg[i] = dithered(c, my_xy, anchor);
                 }

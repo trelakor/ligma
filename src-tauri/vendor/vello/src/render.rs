@@ -198,7 +198,7 @@ impl Render {
                     if let Some(old) = old {
                         recording.free_image(old);
                     }
-                    let proxy = ImageProxy::new(width, height.next_power_of_two().max(16), ImageFormat::Rgba8);
+                    let proxy = ImageProxy::new(width, height.next_power_of_two().max(16), ImageFormat::Rgba16Uint);
                     *kept = Some(proxy);
                     proxy
                 }
@@ -208,13 +208,13 @@ impl Render {
             }
             ResourceProxy::Image(proxy)
         } else if ramps.height == 0 {
-            ResourceProxy::new_image(1, 1, ImageFormat::Rgba8)
+            ResourceProxy::new_image(1, 1, ImageFormat::Rgba16Uint)
         } else {
             let data: &[u8] = bytemuck::cast_slice(ramps.data);
             ResourceProxy::Image(recording.upload_image(
                 ramps.width,
                 ramps.height,
-                ImageFormat::Rgba8,
+                ImageFormat::Rgba16Uint,
                 data,
             ))
         };

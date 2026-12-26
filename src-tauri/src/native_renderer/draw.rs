@@ -379,8 +379,6 @@ impl Img {
 
 type PatternKey = (usize, u64, i32);
 
-/// What drawing shares across nodes and frames: compiled SkSL and pattern
-/// tiles
 /// An image as 16 nearest samples a pixel average, which is how Figma's
 /// canvas shows images and how exact tiles draw them: a turned square of 4 in
 /// each quarter of the pixel. `footprint` takes a pixel's offsets to the
@@ -427,6 +425,8 @@ half4 main(float2 p) {
 }
 "#;
 
+/// What drawing shares across nodes and frames: compiled SkSL and pattern
+/// tiles
 pub struct Kit {
     pub(super) blenders: HashMap<&'static str, Blender>,
     pub(super) diamond: Option<RuntimeEffect>,

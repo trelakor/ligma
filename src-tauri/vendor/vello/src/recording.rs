@@ -38,6 +38,8 @@ pub struct BufferProxy {
 pub enum ImageFormat {
     Rgba8,
     Bgra8,
+    /// Ligma: for gradients' ramps
+    Rgba16Uint,
 }
 
 /// Proxy used as a handle to an image.
@@ -69,7 +71,7 @@ pub enum Command {
     /// Commands the data to be uploaded to the given image.
     UploadImage(ImageProxy, Vec<u8>),
     WriteImage(ImageProxy, [u32; 2], ImageData),
-    /// Ligma: rows of RGBA pixels as wide as the image, from its top. Those
+    /// Ligma: rows of pixels as wide as the image, from its top. Those
     /// with the same numbers as the last written this way aren't written again
     WriteRows(ImageProxy, std::sync::Arc<Vec<u32>>, std::sync::Arc<Vec<u64>>),
     Download(BufferProxy),
@@ -259,6 +261,7 @@ impl ImageFormat {
         match self {
             Self::Rgba8 => wgpu::TextureFormat::Rgba8Unorm,
             Self::Bgra8 => wgpu::TextureFormat::Bgra8Unorm,
+            Self::Rgba16Uint => wgpu::TextureFormat::Rgba16Uint,
         }
     }
 

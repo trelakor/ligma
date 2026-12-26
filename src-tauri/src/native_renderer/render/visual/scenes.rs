@@ -63,6 +63,7 @@ macro_rules! scenes {
 scenes! {
     fills [x1 x2 small]
     gradients [x1 x2 small]
+    steps [x1 x2 small]
     images [x1 x2 small]
     strokes [x1 x2 small]
     corners [x1 x2 small]
