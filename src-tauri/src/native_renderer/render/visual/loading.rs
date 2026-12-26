@@ -5,14 +5,15 @@
 //! `LIGMA_VISUAL_OWN="path"` for a recording of a page of your own, and
 //! `LIGMA_VISUAL_RECORDED="path"` for the frames the app was sent as it
 //! opened it, saved with `LIGMA_NATIVE_RECORD`. `LIGMA_VISUAL_BUSY` threads,
-//! or 4, are kept busy meanwhile, as Figma's page does with its own loading
+//! or 4, are kept busy meanwhile, as Figma's page does with its own loading.
+//! With `LIGMA_VISUAL_PAN` it's one long pan, that much of the page a second
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use super::super::super::present::{CHANGES_SHOWN, SHOWN};
+use super::super::super::present::{CHANGES_SHOWN, COARSE_SHOWN, SHOWN};
 use super::super::super::shader_cache::ASKED;
 use super::super::super::span::{Timed, PASSES};
 use super::stage::{header, Stage, Till, FETCHES, PACE};
@@ -72,6 +73,12 @@ impl Coming {
 /// Out by a pan, a zoom in and another pan, and back the same way, so all
 /// it comes past is asked for in the first round
 fn here(start: Look, at: f64) -> Look {
+    static PAN: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    if let Some(fast) = PAN.get_or_init(|| std::env::var("LIGMA_VISUAL_PAN").ok().map(|fast| fast.parse().unwrap())) {
+        const ROUND: f64 = 6000.0;
+        let turned = at * fast / ROUND;
+        return start.moved(ROUND * turned.sin(), ROUND * (1.0 - turned.cos()));
+    }
     const OUT: f64 = 3.49;
     let at = at % (OUT * 2.0);
     moved(start, at.min(OUT * 2.0 - at)).unwrap()
@@ -145,6 +152,7 @@ fn load(stage: &mut Stage, bodies: &[(Duration, Vec<u8>)], look: Look, still: bo
     PASSES.lock().unwrap().replace(Vec::new());
     SHOWN.lock().unwrap().replace(Vec::new());
     CHANGES_SHOWN.lock().unwrap().replace(Vec::new());
+    COARSE_SHOWN.lock().unwrap().replace(Vec::new());
     gpu_times::timed(true);
     let (images, stop) = (stage.images.clone(), AtomicBool::new(false));
     let coming = Mutex::new(Coming { images: Vec::new(), programs: Vec::new(), holds: Vec::new() });
@@ -221,6 +229,7 @@ fn load(stage: &mut Stage, bodies: &[(Duration, Vec<u8>)], look: Look, still: bo
     let passes = PASSES.lock().unwrap().take().unwrap_or_default();
     let shown = SHOWN.lock().unwrap().take().unwrap_or_default();
     let changes = CHANGES_SHOWN.lock().unwrap().take().unwrap_or_default();
+    let looked = COARSE_SHOWN.lock().unwrap().take().unwrap_or_default();
     let coming = coming.into_inner().unwrap();
     let s = |at: Instant| at.saturating_duration_since(began).as_secs_f64();
     let first = shown.first().map(|(on, ..)| *on).expect("something shown");
@@ -265,6 +274,14 @@ fn load(stage: &mut Stage, bodies: &[(Duration, Vec<u8>)], look: Look, still: bo
         let long: Vec<_> = these.iter().filter(|(from, to)| *to - *from > LATE).collect();
         let holds = |of: fn(&(Instant, u64, u64)) -> u64| coming.holds.iter().filter(|(at, ..)| within(*at)).map(of).max().unwrap_or(0) >> 20;
         println!("phase|{what}|{:.2}|{:.2}|frames {}|over 7.5 ms {}|longest {:.1}|behind {}|{} MB of the GPU and {} of the process at most", s(from), s(to), these.len(), long.len(), these.iter().map(|(from, to)| ms(*to - *from)).fold(0.0, f64::max), spread(late.iter().filter(|(at, _)| within(*at)).map(|(_, took)| ms(*took)).collect()), holds(|(_, gpu, _)| *gpu), holds(|(.., process)| *process));
+        // Of the view as shown, each frame till the next: how much had
+        // nothing, and how much coarser than it the rest was
+        let seen: Vec<_> = looked.windows(2).filter(|two| within(two[0].0)).map(|two| (two[0], ms(two[1].0 - two[0].0))).collect();
+        let time = seen.iter().map(|(_, took)| took).sum::<f64>().max(1.0);
+        let mean = |of: fn(&(Instant, f64, f64)) -> f64| seen.iter().map(|(look, took)| of(look) * took).sum::<f64>() / time * 100.0;
+        let bare = |look: &(Instant, f64, f64)| look.2 > 0.005;
+        let runs: Vec<f64> = seen.chunk_by(|a, b| bare(&a.0) == bare(&b.0)).filter(|run| bare(&run[0].0)).map(|run| run.iter().map(|(_, took)| took).sum()).collect();
+        println!("seen|{what}|{:.0} ms|with nothing somewhere {:.0} ms in {} spells, the longest {:.0}|nothing {:.2} %|coarser {:.2} %", time, runs.iter().sum::<f64>(), runs.len(), runs.iter().copied().fold(0.0, f64::max), mean(|look| look.2), mean(|look| look.1));
         let mut worst: Vec<_> = long.iter().map(|gap| (gap.1 - gap.0, gap.0)).collect();
         worst.sort_by_key(|(took, _)| std::cmp::Reverse(*took));
         for (at, gap) in long.iter().enumerate() {

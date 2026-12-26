@@ -665,7 +665,9 @@ impl Vello {
             // Each way it's compared drawn in turn
             let ways = WAYS.lock().unwrap().clone();
             if let Some(way) = ways.get(index % ways.len().max(1)) {
-                std::env::set_var("LIGMA_NATIVE_VELLO_ABLATE", way.to_string());
+                std::env::set_var("LIGMA_NATIVE_VELLO_ABLATE", (way & 0xffff).to_string());
+                // Past those, all shapes dealt out at once
+                vello::COARSE_EACH.store(if way & 1 << 16 != 0 { u32::MAX } else { 8 }, std::sync::atomic::Ordering::Relaxed);
             }
             self.renderer.render_to_texture(&self.device, &self.queue, scene, &view, &params).map_err(|error| format!("render again: {error}"))?;
         }

@@ -1219,10 +1219,10 @@ pub type Tap = Box<dyn FnMut(Presented) + Send>;
 /// took to draw, while a bench watches
 #[cfg(test)]
 pub static SHOWN: Mutex<Option<Vec<(Instant, u64, Duration)>>> = Mutex::new(None);
-/// When each was, and how much coarser than the view what it showed was, in
-/// halvings over all of the view
+/// When each was, how much coarser than the view what it showed was, in
+/// halvings over all of the view, and how much of the view had nothing
 #[cfg(test)]
-pub static COARSE_SHOWN: Mutex<Option<Vec<(Instant, f64)>>> = Mutex::new(None);
+pub static COARSE_SHOWN: Mutex<Option<Vec<(Instant, f64, f64)>>> = Mutex::new(None);
 /// When each was, and the latest frame whose changes were in it, as one
 /// whose change isn't drawn in `EDIT_HOLD` is presented without. Then what
 /// was drawn, by its serial, as what a change leaves the same isn't
@@ -2764,10 +2764,11 @@ impl Screen {
         if let Some(shown) = SHOWN.lock().unwrap().as_mut() {
             shown.push((Instant::now(), seq, rendered));
             if let Some(coarse) = COARSE_SHOWN.lock().unwrap().as_mut() {
-                let area = |piece: &&Piece| skia_safe::region::Iterator::new(&piece.clip).map(|rect| rect.width() as f64 * rect.height() as f64).sum::<f64>();
+                let of = |region: &skia_safe::Region| skia_safe::region::Iterator::new(region).map(|rect| rect.width() as f64 * rect.height() as f64).sum::<f64>();
                 let (all, px) = (size.0 as f64 * size.1 as f64, view.px(size.0));
-                let blurry = pieces.iter().filter(|piece| snapshot.layers[piece.layer].px < px * 0.99).map(|piece| area(&piece) * (px / snapshot.layers[piece.layer].px).log2() as f64).sum::<f64>();
-                coarse.push((Instant::now(), blurry / all.max(1.0)));
+                let blurry = pieces.iter().filter(|piece| snapshot.layers[piece.layer].px < px * 0.99).map(|piece| of(&piece.clip) * (px / snapshot.layers[piece.layer].px).log2() as f64).sum::<f64>();
+                let nothing = self.covered.as_ref().map_or(0.0, |covered| of(&covered.hole));
+                coarse.push((Instant::now(), blurry / all.max(1.0), nothing / all.max(1.0)));
             }
             if let Some(changes) = CHANGES_SHOWN.lock().unwrap().as_mut() {
                 changes.push((Instant::now(), snapshot.changes, snapshot.serial));

@@ -999,7 +999,7 @@ fn woken() {
                 // long: each frame's is on screen till the next
                 let coarse = COARSE_SHOWN.lock().unwrap().take().unwrap_or_default();
                 let blurry: f64 = coarse.windows(2).map(|two| two[0].1 * ms(two[1].0 - two[0].0)).sum();
-                let clear = coarse.iter().rev().find(|(_, part)| *part > 0.01).map_or(0.0, |(at, _)| ms(at.saturating_duration_since(ended)));
+                let clear = coarse.iter().rev().find(|(_, part, ..)| *part > 0.01).map_or(0.0, |(at, ..)| ms(at.saturating_duration_since(ended)));
                 let after = [stage.images.asked.load(Ordering::Relaxed), WAITS_FOR_GPU.load(Ordering::Relaxed), ASKED.load(Ordering::Relaxed) as usize, TILES_DRAWN[0].load(Ordering::Relaxed) + TILES_DRAWN[1].load(Ordering::Relaxed), UPLOADED_HERE.load(Ordering::Relaxed)];
                 let mut frames = shown.iter().peekable();
                 let late: Vec<f64> = sent

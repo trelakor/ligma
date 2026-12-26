@@ -321,7 +321,8 @@ fn gpu_times() {
     std::env::set_var("LIGMA_NATIVE_VELLO_TIMES", "1");
     let again = std::env::var("LIGMA_VISUAL_AGAIN").ok().and_then(|n| n.parse().ok()).unwrap_or(4);
     REPEATS.store(again, Ordering::Relaxed);
-    // Bits of `LIGMA_NATIVE_VELLO_ABLATE` to compare, such as `0,128`
+    // Bits of `LIGMA_NATIVE_VELLO_ABLATE` to compare, such as `0,128`, and
+    // 65536 for all shapes dealt out to tiles at once
     let ways: Vec<u32> = std::env::var("LIGMA_VISUAL_WAYS").unwrap_or("0".into()).split(',').filter_map(|way| way.parse().ok()).collect();
     *super::super::super::vello::WAYS.lock().unwrap() = ways.clone();
     hook(&super::super::super::present::Device::open().expect("a GPU").device, 2048);
