@@ -508,6 +508,9 @@ impl Page {
         while let Some(id) = stack.pop() {
             if way.insert(id) {
                 stack.extend(self.parents.get(&id).into_iter().flatten());
+                if self.pinned.contains(&id) {
+                    stack.extend(self.filled_with(id));
+                }
             }
         }
         let order = self.after(self.root, &mut |id| way.contains(&id));
@@ -559,6 +562,18 @@ impl Page {
         new.retain(|id| seen.insert(*id));
         self.resident.extend(&new);
         self.frame(1, new, released, layers)
+    }
+
+    /// Those with a pattern of `source`, which changes with it
+    fn filled_with(&self, source: u32) -> Vec<u32> {
+        let of = |paint: &Arc<[u8]>| self.value("paint", paint).get("patternSourceNodeId").and_then(Value::num) == Some(source as f64);
+        let paints: Vec<u32> = (0..).zip(&self.paints).filter(|(_, paint)| of(paint)).map(|(at, _)| at).collect();
+        let filled = |id: &u32| {
+            let mut any = false;
+            self.value("node", &self.nodes[id]).uses(|paint, index| any |= paint && paints.contains(index));
+            any
+        };
+        self.ids().into_iter().filter(|id| !paints.is_empty() && filled(id)).collect()
     }
 
     fn drop(&mut self, id: u32, released: &mut Vec<u32>) {

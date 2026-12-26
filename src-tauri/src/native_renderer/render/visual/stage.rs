@@ -621,6 +621,11 @@ impl Stage {
         self.hand_over(frame, header);
     }
 
+    /// How many frames in a row, the last included, weren't taken in
+    pub fn refused(&self) -> u32 {
+        self.hub.tree_failures.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// A recorded frame made ready beforehand, seen from `look`: a big one
     /// takes a while to copy, which nothing waits for in the app
     pub fn send_ready(&mut self, (mut frame, mut header): (Frame, Value), look: Look) {

@@ -42,18 +42,21 @@ impl Random {
 /// One change of `page`, what it is and what's sent of it. What's dragged
 /// stays apart through others till it's let go of
 fn change(page: &mut Page, random: &mut Random) -> Option<(String, Vec<u8>)> {
-    // A pattern's paint says which node its source is, which changes with it
     let mut nodes: Vec<(u32, Fields)> = page.within(page.root).into_iter().map(|id| (id, page.node(id))).collect();
+    // Not dragged, being drawn nowhere themselves
     let sources: HashSet<u32> = nodes.iter().filter_map(|(_, node)| node.get("patternSourceNodeId")?.num()).flat_map(|id| page.within(id as u32)).collect();
     // What's dragged is let be, as others in the scene can be of it too
     let dragged: HashSet<u32> = page.parts.iter().flat_map(|&(id, ..)| page.within(id)).collect();
     // Nor does one ever go without what it's of
     let holds: HashSet<u32> = nodes.iter().filter(|(_, node)| node.get("patternSourceNodeId").is_some()).map(|(id, _)| *id).collect();
-    nodes.retain(|(id, _)| !sources.contains(id) && !dragged.contains(id));
+    nodes.retain(|(id, _)| !dragged.contains(id));
     let which = |able: &dyn Fn(&Fields) -> bool| -> Vec<u32> { nodes.iter().filter(|(_, node)| able(node)).map(|(id, _)| *id).collect() };
     let solid = page.solid();
     let painted = |node: &Fields| node.get("geometry").and_then(|geometry| geometry.get("paintIndices")).map_or(&[][..], Value::items).first().and_then(Value::num).map(|paint| paint as u32);
-    let kind = random.below(11);
+    let kind = random.below(12);
+    if kind == 11 && page.parts.is_empty() {
+        return Some(("sent again".into(), page.again()));
+    }
     let groups = which(&|node| node.op() == "GROUP" && !node.children().is_empty());
     if kind == 7 {
         let by = ((random.unit() * 300.0).round() - 150.0, (random.unit() * 300.0).round() - 150.0);
@@ -164,9 +167,13 @@ fn shuffle(name: &str, seed: u64, steps: usize) -> Vec<String> {
     stage.still();
     let (mut off, mut done) = (Vec::new(), Vec::new());
     for step in 0..steps {
+        let changes: Vec<_> = (0..1 + random.below(3)).filter_map(|_| change(&mut page, &mut random)).collect();
+        // None of what was picked is there to change
+        if changes.is_empty() {
+            continue;
+        }
         stage.tab("edited");
-        for _ in 0..1 + random.below(3) {
-            let Some((what, sent)) = change(&mut page, &mut random) else { continue };
+        for (what, sent) in changes {
             done.push(what);
             stage.send(&sent, |header| look.put(header));
         }
@@ -179,6 +186,7 @@ fn shuffle(name: &str, seed: u64, steps: usize) -> Vec<String> {
         }
         let now = (!zoomed).then(|| stage.now());
         let still = stage.still();
+        assert_eq!(stage.refused(), 0, "{name} {seed}: step {step}'s frames weren't taken in, after {done:?}");
         let mut opened = page.clone();
         stage.tab(&format!("opened {step}")).send(&opened.whole(), |header| look.put(header));
         let expected = stage.still();
@@ -199,27 +207,30 @@ fn shuffle(name: &str, seed: u64, steps: usize) -> Vec<String> {
     off
 }
 
-/// Scene `name` with all of it sent again as it is, then zoomed in on, for
-/// which what was encoded before is drawn again
+/// Scene `name` with all of it sent again as it is, which has to show nothing
+/// of it, then zoomed in on, for which what was encoded before is drawn again
 fn sent_again(name: &str) -> Option<String> {
     let fixture = Fixture::open(&data().join(format!("scenes/{name}.zip")));
     let mut page = Page::read(&fixture.frames[0]);
     let mut look = Look::new(0.0, 0.0, 1.05, (820, 720)).on_pixels();
     let mut stage = Stage::open(&fixture, true, None);
     stage.tab("edited").send(&page.whole(), |header| look.put(header));
-    stage.still();
+    let before = stage.still();
     stage.send(&page.again(), |header| look.put(header));
+    let now = stage.now();
     stage.still();
     look = look.zoomed(1.3).on_pixels();
     stage.look(look);
     let shown = stage.still();
     stage.tab("opened").send(&page.whole(), |header| look.put(header));
     let expected = stage.still();
-    let apart = shown.coarse().apart(&expected.coarse(), LINE);
-    (!apart.within(&ALLOW)).then(|| {
-        let why = format!("{name} sent again: {apart}");
-        let seen = left(&format!("shuffled::{name} again"), &[("shown", &shown), ("opened like that", &expected)], &why);
-        format!("{why}\n  see {}", seen.display())
+    [("at once", now, before), ("zoomed", shown, expected)].into_iter().find_map(|(when, shown, expected)| {
+        let apart = shown.coarse().apart(&expected.coarse(), LINE);
+        (!apart.within(&ALLOW)).then(|| {
+            let why = format!("{name} sent again, {when}: {apart}");
+            let seen = left(&format!("shuffled::{name} again"), &[("shown", &shown), ("opened like that", &expected)], &why);
+            format!("{why}\n  see {}", seen.display())
+        })
     })
 }
 
