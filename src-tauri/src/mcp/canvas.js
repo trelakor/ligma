@@ -487,7 +487,11 @@
     const agent = to && [...agents.values()].sort((a, b) => b.calls.size - a.calls.size || b.ended - a.ended)[0];
     following = agent?.name ?? null;
     if (!agent) moving = null;
-    else if (agent.boxes) glide(agent.boxes);
+    else if (agent.boxes) {
+      const { name, page, boxes } = agent;
+      if (!page || page === window.figma.currentPage) glide(boxes);
+      else window.figma.setCurrentPageAsync(page).then(() => following === name && glide(boxes), () => {});
+    }
   };
   // Moves the canvas to `boxes`, unless they're in good view already
   const glide = (boxes, anyway = false) => {
@@ -617,7 +621,7 @@
         loading = setTimeout(() => api.tasks({ cards, canvas }), 1000);
         return;
       }
-      quietly(async () => {
+      quietly(() => {
         const phases = new Map();
         for (const card of cards) if (card.phase !== "review" && phases.get(card.client)?.phase !== "asking") phases.set(card.client, card);
         for (const [client, card] of phases) {
@@ -626,16 +630,10 @@
           if (!agent.phase && !agent.ended) agent.ended = Date.now();
           agent.phase = card.phase;
           agent.leaving = 0;
-          if (asked) {
-            const turn = ++agent.turn;
-            halt(agent);
-            const places = await find([...card.ask.areas, ...card.ask.deletes].map(({ id }) => id));
-            if (turn !== agent.turn) continue;
-            if (places.length) visit(agent, places.slice(0, 1), "read");
-            else if (!agent.at) agent.at = middle();
-            agent.page ??= window.figma.currentPage;
-            say(agent, "Waiting for you");
-          } else if (card.phase === "working" && agent.status.textContent === "Waiting for you") {
+          // On its own, so the other agents are as in these cards by the time
+          // newer ones come
+          if (asked) quietly(() => ask(agent, card));
+          else if (card.phase === "working" && agent.status.textContent === "Waiting for you") {
             say(agent, "");
           }
           wake();
@@ -663,6 +661,17 @@
     },
     follow,
     onfollow: null,
+  };
+  const ask = async (agent, card) => {
+    const turn = ++agent.turn;
+    halt(agent);
+    const places = await find([...card.ask.areas, ...card.ask.deletes].map(({ id }) => id));
+    if (turn !== agent.turn) return;
+    if (places.length) visit(agent, places.slice(0, 1), "read");
+    else if (!agent.at) agent.at = middle();
+    agent.page ??= window.figma.currentPage;
+    say(agent, "Waiting for you");
+    wake();
   };
   const middle = () => {
     const at = view();

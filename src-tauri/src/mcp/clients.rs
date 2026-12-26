@@ -483,20 +483,30 @@ fn by_ligma(format: Format, entry: &str, package: &str) -> bool {
 fn by_hand(kind: &str) -> Result<String, String> {
     let command = executable()?;
     if kind.starts_with("claude-code") {
-        let profile = found().into_iter().find(|client| client.id == kind).and_then(|client| client.profile);
-        return Ok(claude_by_hand(&command, profile.as_deref()));
+        let clients = found();
+        let several = clients.iter().any(|client| client.profile.is_some());
+        let profile = clients.into_iter().find(|client| client.id == kind).and_then(|client| client.profile);
+        return Ok(claude_by_hand(&command, profile.as_deref(), several));
     }
     let servers = json!({ "mcpServers": { NAME: entry(Format::McpServers, &command) } });
     serde_json::to_string_pretty(&servers).map_err(|error| error.to_string())
 }
 
-fn claude_by_hand(command: &str, profile: Option<&Path>) -> String {
+/// For the settings in `profile`, or the usual ones, which it says too if
+/// there are `several`, as the terminal may be set to others
+fn claude_by_hand(command: &str, profile: Option<&Path>, several: bool) -> String {
     let add = format!("claude mcp add --scope user {NAME} -- \"{command}\" mcp");
+    if profile.is_none() && !several {
+        return add;
+    }
+    // For PowerShell, which Windows opens, where it'd stay set
+    if cfg!(windows) {
+        let dir = profile.map_or("$null".into(), |dir| format!("'{}'", dir.display().to_string().replace('\'', "''")));
+        return format!("& {{ $was = $env:{CLAUDE_DIR}; $env:{CLAUDE_DIR} = {dir}; try {{ {add} }} finally {{ $env:{CLAUDE_DIR} = $was }} }}");
+    }
     match profile {
-        // For PowerShell, which Windows opens
-        Some(dir) if cfg!(windows) => format!("$env:{CLAUDE_DIR}=\"{}\"; {add}", dir.display()),
         Some(dir) => format!("{CLAUDE_DIR}=\"{}\" {add}", dir.display()),
-        None => add,
+        None => format!("env -u {CLAUDE_DIR} {add}"),
     }
 }
 
@@ -726,7 +736,9 @@ mod tests {
         assert_eq!(ids(Some("elsewhere")).last().unwrap(), "claude-code:elsewhere");
         let main = &claude_code(&home, None)[1];
         assert_eq!((main.name.as_str(), main.path.clone()), ("Claude Code (.claude-main)", home.join(".claude-main/.claude.json")));
-        assert!(claude_by_hand("/ligma", main.profile.as_deref()).contains(".claude-main"));
+        assert!(claude_by_hand("/ligma", main.profile.as_deref(), true).contains(".claude-main"));
+        assert!(claude_by_hand("/ligma", None, true).contains(CLAUDE_DIR));
+        assert!(!claude_by_hand("/ligma", None, false).contains(CLAUDE_DIR));
         std::fs::remove_dir_all(home).unwrap();
     }
 

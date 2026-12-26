@@ -165,8 +165,9 @@
     return out;
   };
 
-  // An edit's journal entry of what it changed here (`things`) and made
-  const entry = async (figma, things, madeThings) => {
+  // An edit's journal entry of what it changed here (`things`) and made, with
+  // how it left those that are the task's `own`
+  const entry = async (figma, things, madeThings, own) => {
     const out = { madeThings, things: [], thingMarks: {} };
     for (const [id, { before }] of things) {
       const one = await get(figma, id);
@@ -174,23 +175,38 @@
       const news = (after.modes ?? []).map(({ modeId }) => modeId).filter((mode) => !before.modes.some((was) => was.modeId === mode));
       out.things.push({ id, before, after, ...(news.length ? { values: await valuesIn(figma, one, news) } : {}) });
     }
-    for (const id of madeThings) {
+    for (const id of [...madeThings, ...[...things.keys()].filter((id) => own.has(id))]) {
       const one = await get(figma, id);
       if (one) out.thingMarks[id] = snapshot(one);
     }
     return out;
   };
 
+  // What of an entry is left to undo once Figma didn't undo all, as `rest`
+  // in edit.js, which has `seen`
+  const rest = async (figma, { things = [] }, kept, seen) => {
+    const out = [];
+    for (const thing of things) {
+      const { id, before } = thing;
+      if (kept.has(id)) out.push(thing);
+      if (kept.has(id) || seen.has(id)) continue;
+      seen.add(id);
+      const one = await get(figma, id);
+      if (!one) continue;
+      const after = snapshot(one);
+      const news = (after.modes ?? []).map(({ modeId }) => modeId).filter((mode) => !before.modes.some((was) => was.modeId === mode));
+      out.push({ id, before, after, ...(news.length ? { values: await valuesIn(figma, one, news) } : {}) });
+    }
+    return { things: out };
+  };
+
   // Puts back what an entry changed and removes what it made, once no layer
   // needs it. Returns what it left alone as someone changed it since, which
-  // earlier entries leave too (`kept`), and what Figma wouldn't put back
-  const revert = async (figma, { things = [], madeThings = [], thingMarks = {} }, careful, kept) => {
+  // earlier entries leave too (`kept`), and what Figma wouldn't put back,
+  // which they try again (`failing`)
+  const revert = async (figma, { things = [], madeThings = [], thingMarks = {} }, careful, kept, failing) => {
     const left = [];
     const stuck = [];
-    const leave = (one) => {
-      kept.add(one.id);
-      left.push(named(one));
-    };
     // Before any of it is put back, as variables hold the values of modes
     const changed = new Set();
     for (const id of careful ? madeThings : []) {
@@ -209,18 +225,25 @@
       const one = await get(figma, id);
       if (!one || kept.has(id)) continue;
       const now = snapshot(one);
-      if (careful && (changed.has(id) || (!same(now, after) && !exact(before, after)))) leave(one);
-      else if (!exact(now, before)) await restore(figma, one, before, now).catch(() => stuck.push(named(one)));
+      if (careful && !failing.has(id) && (changed.has(id) || (!same(now, after) && !exact(before, after)))) {
+        kept.add(id);
+        left.push(named(one));
+      } else if (!exact(now, before)) {
+        await restore(figma, one, before, now).catch(() => {
+          stuck.push(named(one));
+          failing.add(id);
+        });
+      }
     }
     // The last made first, as a collection comes before what's in it
     for (const id of [...madeThings].reverse()) {
       const one = await get(figma, id);
       if (!one) continue;
-      if (careful && (changed.has(id) || one.variableIds?.length)) leave(one);
+      if (careful && (changed.has(id) || kept.has(id) || one.variableIds?.length)) left.push(named(one));
       else one.remove();
     }
     return { left, stuck };
   };
 
-  return { AREA, isOne, get, named, snapshot, create, set, entry, revert };
+  return { AREA, isOne, get, named, snapshot, create, set, entry, rest, revert };
 }

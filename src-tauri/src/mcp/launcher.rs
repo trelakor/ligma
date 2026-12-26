@@ -101,7 +101,9 @@ pub fn run() {
                 let launcher = launcher.clone();
                 // Opening Ligma takes a while, and other messages may come
                 std::thread::spawn(move || {
-                    let ready = attach_images(&mut message["args"]["changes"], &mut MAX_IMAGES.clone());
+                    // Ligma says so if the arguments aren't an object
+                    let changes = message["args"].get_mut("changes");
+                    let ready = changes.map_or(Ok(()), |changes| attach_images(changes, &mut MAX_IMAGES.clone()));
                     if let Err(error) = ready.and_then(|()| launcher.send(number, &message)) {
                         launcher.finish(number, Err(error));
                     }

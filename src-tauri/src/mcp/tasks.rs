@@ -22,7 +22,7 @@ use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tauri::{AppHandle, Manager};
 
 use crate::tabs::{Agent, FileTab};
@@ -248,6 +248,11 @@ impl TaskFile {
         self.has_changes() && self.settled.is_none()
     }
 
+    /// What each edit's journal entry has in `field`, by id, the oldest first
+    fn each<'a>(&'a self, field: &'a str) -> impl Iterator<Item = (&'a String, &'a Value)> {
+        self.journal.iter().filter_map(move |entry| entry[field].as_object()).flatten()
+    }
+
     /// Adds what the user allowed to what the task may do
     fn allow(&mut self, ask: Ask) {
         for area in ask.outside {
@@ -389,9 +394,11 @@ impl State {
 
     /// Forgets the oldest settled tasks past `REMEMBERED`
     fn prune(&mut self) {
-        let mut over = self.tasks.iter().filter(|task| !task.matters()).count().saturating_sub(REMEMBERED);
+        // One just stopped may still have an edit under way to take down
+        let old = |task: &Task| !task.matters() && task.used.is_none_or(|used| used.elapsed() > CHANGE_TIME);
+        let mut over = self.tasks.iter().filter(|task| old(task)).count().saturating_sub(REMEMBERED);
         self.tasks.retain(|task| {
-            let forget = over > 0 && !task.matters();
+            let forget = over > 0 && old(task);
             over -= usize::from(forget);
             !forget
         });
@@ -468,7 +475,8 @@ impl State {
         Some(if job.undo {
             json!({ "journal": file.journal, "client": client })
         } else {
-            json!({ "ids": file.removed.iter().map(|item| &item["id"]).collect::<Vec<_>>() })
+            let inside: Map<String, Value> = file.each("inside").map(|(id, layers)| (id.clone(), layers.clone())).collect();
+            json!({ "ids": file.removed.iter().map(|item| &item["id"]).collect::<Vec<_>>(), "inside": inside })
         })
     }
 
@@ -477,8 +485,11 @@ impl State {
         file.settling = false;
         match outcome {
             // What's left of it can still be undone
-            Ok(result) if result["stuck"].as_array().is_some_and(|stuck| !stuck.is_empty()) => {
+            Ok(mut result) if result["stuck"].as_array().is_some_and(|stuck| !stuck.is_empty()) => {
                 log::warn!("Ligma MCP: couldn't undo all of a task");
+                if let Value::Array(journal) = result["journal"].take() {
+                    file.journal = journal;
+                }
                 file.error = Some("Couldn't undo all of it. Try again, or keep what's left.".into());
             }
             Ok(_) => {
@@ -719,9 +730,14 @@ pub fn edit(app: &AppHandle, caller: &Caller, id: &str, file: &FileTab, changes:
             let found = task.files.iter().find(|one| one.key == file.key);
             let file = found.ok_or("This file isn't in the task. Propose another task for it.")?;
             let removed: Vec<&Value> = file.removed.iter().map(|item| &item["id"]).collect();
+            // How the task last left what it made, to tell what someone
+            // changed before deleting it
+            let deletes = changes.as_array().is_some_and(|changes| changes.iter().any(|change| change["op"] == "delete"));
+            let marks: Map<String, Value> =
+                if deletes { file.each("marks").chain(file.each("thingMarks")).map(|(id, mark)| (id.clone(), mark.clone())).collect() } else { Map::new() };
             json!({
                 "scope": file.areas, "created": file.created, "removed": removed, "deletes": file.deletes, "deleted": file.deleted,
-                "client": task.client, "time": EDIT_TIME.as_millis() as u64,
+                "client": task.client, "time": EDIT_TIME.as_millis() as u64, "marks": marks,
             })
         };
         args["changes"] = changes.clone();
@@ -1177,7 +1193,10 @@ mod tests {
         // What Figma wouldn't undo stays to try again
         state.settled(&job, Ok(json!({ "left": [], "stuck": [{ "id": "1:2" }] })));
         assert!(state.tasks[0].card(&state.tasks[0].files[0]).unwrap()["error"].as_str().unwrap().contains("all of it"));
+        // From where it got to
+        state.settled(&job, Ok(json!({ "left": [], "stuck": [{ "id": "1:2" }], "journal": [{ "rest": 1 }, { "rest": 2 }] })));
         let job = click(&mut state, "a", "undo", "").unwrap();
+        assert_eq!(state.args(&job).unwrap()["journal"], json!([{ "rest": 1 }, { "rest": 2 }]));
         state.settled(&job, Ok(json!({ "left": [], "stuck": [] })));
         assert_eq!(state.tasks[0].report()["files"][0]["review"], "undone");
     }
