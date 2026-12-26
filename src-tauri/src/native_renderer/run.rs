@@ -279,6 +279,7 @@ fn start_pushing(webview: &Webview) -> bool {
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| super::render::trace(|| "frames come over HTTP, not shared memory".into()));
                     frames().put(&tab, body);
+                    let_go_if_off();
                 } else if let Some((number, part)) = key.strip_prefix("part-").and_then(|part| part.split_once('-')) {
                     // Only what's written to the memory as it was last shared
                     let shared = number.parse().ok().and_then(|number| crate::webview2::shared_with(&tab, IMAGE_BYTES, number));
@@ -286,9 +287,12 @@ fn start_pushing(webview: &Webview) -> bool {
                     // The page writes nothing more to the slot till this is
                     // answered, and this is the main thread, the only one
                     // that lets go of the memory
-                    return pushed().put_part(part, unsafe { std::slice::from_raw_parts(shared.ptr, shared.len) });
+                    let put = pushed().put_part(part, unsafe { std::slice::from_raw_parts(shared.ptr, shared.len) });
+                    let_go_if_off();
+                    return put;
                 } else {
                     pushed().put(key, body);
+                    let_go_if_off();
                 }
                 true
             },
@@ -958,6 +962,19 @@ fn start_framing(ctx: &Ctx, webview: &Webview) -> bool {
 
 static CTX: Mutex<Option<Arc<Ctx>>> = Mutex::new(None);
 
+/// Lets go of what tabs handed over that's not taken yet if the renderer's
+/// off, images of megabytes and whole scenes, which nothing would till it's on
+/// again. Called once it's off and after each that comes, so none slips by
+fn let_go_if_off() {
+    if CTX.lock().unwrap().is_some() {
+        return;
+    }
+    frames().waiting.lock().unwrap().clear();
+    let mut bodies = pushed().bodies.lock().unwrap();
+    bodies.waiting.clear();
+    bodies.partly.clear();
+}
+
 fn set_status(status: impl Into<String>) {
     stats().lock().unwrap().status = status.into();
 }
@@ -1012,6 +1029,7 @@ pub fn stop(app: &AppHandle) {
         }
         ctx.stopped();
     }
+    let_go_if_off();
     if let Some(window) = app.get_window(WINDOW) {
         let _ = window.destroy();
     }
@@ -1977,7 +1995,10 @@ fn read_ring(app: AppHandle, tab: String, ring: crate::webview2::Shared) {
             }
             drop(ctx);
             let came = take_parts(base, capacity, &mut partial, |part| match part {
-                Part::Frame(body) => frames().put(&tab, body),
+                Part::Frame(body) => {
+                    frames().put(&tab, body);
+                    let_go_if_off();
+                }
                 Part::Drew(seq, at, taken) => page_drew(&tab, seq, at, taken),
             });
             if came {
@@ -3913,6 +3934,15 @@ mod handed_over {
             pushed.bodies.lock().unwrap().waiting.values().map(|(_, body)| body.len()).sum::<usize>()
         };
         assert_eq!([held(15), held(25), held(125)], [2000, 1000, 0]);
+    }
+
+    /// Nor is what comes once the renderer's off
+    #[test]
+    fn come_once_off() {
+        pushed().put("ilate", vec![0; 1000]);
+        frames().put("late", vec![0; 1000]);
+        let_go_if_off();
+        assert!(pushed().bodies.lock().unwrap().waiting.is_empty() && frames().waiting.lock().unwrap().is_empty());
     }
 
     /// An image comes in parts through shared memory whole, whichever part
