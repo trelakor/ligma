@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -716,11 +716,20 @@ impl Stage {
         while self.presented.try_recv().is_ok() {}
         self.watched.store(true, Ordering::SeqCst);
         act(self);
+        // Where the processor draws, a frame may take longer than that, so
+        // there's none to come once all that's sent is drawn
+        let drawn = super::software().then(|| self.ask(Till::Shown));
+        let since = Instant::now();
         let mut enough = false;
         while !enough {
             enough = match self.presented.recv_timeout(STOPPED) {
                 Ok(Presented::Nothing) => each(None),
                 Ok(Presented::Frame { seq, view, rgba, size: (width, height) }) => each(Some((seq, view, Picture { width, height, rgba }))),
+                // Once more after the answer, as what's drawn is shown after
+                Err(RecvTimeoutError::Timeout) if drawn.as_ref().is_some_and(|drawn| drawn.try_recv() != Err(TryRecvError::Disconnected)) && since.elapsed() < LONGEST * 2 => {
+                    self.tell(Msg::Gpu);
+                    false
+                }
                 Err(RecvTimeoutError::Timeout) => break,
                 Err(RecvTimeoutError::Disconnected) => panic!("the window stopped showing frames"),
             };
