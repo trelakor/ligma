@@ -74,6 +74,7 @@
       variable: (alias) => (alias?.id && figma.variables ? once(alias.id, () => figma.variables.getVariableByIdAsync(alias.id)) : null),
       // The kind of post or ad it is, in Buzz
       asset: (node) => (figma.editorType === "buzz" && node.parent?.type === "SLIDE_ROW" ? figma.buzz.getBuzzAssetTypeForNode(node)?.toLowerCase() : undefined),
+      collection: (id) => figma.variables?.getVariableCollectionByIdAsync(id).catch(() => null) ?? null,
       style: (id) => (id && !isMixed(id) && figma.getStyleByIdAsync ? once(id, () => figma.getStyleByIdAsync(id)) : null),
     };
   };
@@ -115,20 +116,38 @@
     return out.length ? out : undefined;
   };
 
-  const layout = (node) => {
+  // A number, with the variable it comes from if there's one
+  const size = async (node, field, names) => {
+    const variable = await names.variable(node.boundVariables?.[field]);
+    return variable ? { value: round(node[field]), variable } : node[field];
+  };
+  const alike = (list) => list.every((one) => JSON.stringify(one) === JSON.stringify(list[0]));
+
+  const layout = async (node, names) => {
     if (!node.layoutMode || node.layoutMode === "NONE") return undefined;
-    const pad = [node.paddingTop, node.paddingRight, node.paddingBottom, node.paddingLeft];
-    const out = { direction: node.layoutMode.toLowerCase(), padding: pad.every((side) => side === pad[0]) ? pad[0] : pad };
+    const of = (field) => size(node, field, names);
+    const pad = await Promise.all(["paddingTop", "paddingRight", "paddingBottom", "paddingLeft"].map(of));
+    const out = { direction: node.layoutMode.toLowerCase(), padding: alike(pad) ? pad[0] : pad };
     if (node.layoutMode === "GRID") {
-      return { ...out, rows: node.gridRowCount, columns: node.gridColumnCount, rowGap: node.gridRowGap, columnGap: node.gridColumnGap };
+      return { ...out, rows: node.gridRowCount, columns: node.gridColumnCount, rowGap: await of("gridRowGap"), columnGap: await of("gridColumnGap") };
     }
-    out.gap = node.primaryAxisAlignItems === "SPACE_BETWEEN" ? "space-between" : node.itemSpacing;
+    out.gap = node.primaryAxisAlignItems === "SPACE_BETWEEN" ? "space-between" : await of("itemSpacing");
     out.align = [node.primaryAxisAlignItems, node.counterAxisAlignItems].map((side) => side.toLowerCase());
-    if (node.layoutWrap === "WRAP") Object.assign(out, { wrap: true, crossGap: node.counterAxisSpacing ?? node.itemSpacing });
+    if (node.layoutWrap === "WRAP") Object.assign(out, { wrap: true, crossGap: node.counterAxisSpacing === null ? node.itemSpacing : await of("counterAxisSpacing") });
     return out;
   };
 
-  const FONT_FIELDS = ["fontName", "fontSize", "lineHeight", "letterSpacing", "fills", "textStyleId"];
+  // What a click does in a prototype, as edit takes it
+  const click = (node) => {
+    const action = node.reactions?.find(({ trigger }) => trigger?.type === "ON_CLICK")?.actions?.[0];
+    if (action?.type === "BACK") return { back: true };
+    if (action?.type === "URL") return { link: action.url };
+    if (action?.type !== "NODE" || !action.destinationId) return undefined;
+    const { transition, navigation, destinationId } = action;
+    return { [navigation === "OVERLAY" ? "overlay" : "to"]: destinationId, ...(transition ? { animation: transition.type.toLowerCase(), duration: round(transition.duration) } : {}) };
+  };
+
+  const FONT_FIELDS = ["fontName", "fontSize", "lineHeight", "letterSpacing", "fills", "textStyleId", "textCase", "textDecoration", "hyperlink"];
   const measure = (value) => (value.unit === "AUTO" ? "auto" : value.unit === "PERCENT" ? `${round(value.value)}%` : round(value.value));
   // The whole text, and each run of it that looks alike
   const text = async (node, names) => {
@@ -141,6 +160,9 @@
         color: await paints(run.fills, names),
       };
       if (run.letterSpacing.value) look.letterSpacing = measure(run.letterSpacing);
+      if (run.textCase !== "ORIGINAL") look.case = run.textCase.toLowerCase();
+      if (run.textDecoration !== "NONE") look.decoration = run.textDecoration.toLowerCase();
+      if (run.hyperlink?.type === "URL") look.link = run.hyperlink.value;
       const style = await names.style(run.textStyleId);
       if (style) look.style = style;
       runs.push({ text: clip(run.characters), ...look });
@@ -162,11 +184,38 @@
     if (node.visible === false) out.hidden = true;
     if ("width" in node) Object.assign(out, { x: round(node.x), y: round(node.y), width: round(node.width), height: round(node.height) });
     if (node.rotation) out.rotation = round(node.rotation);
-    if ("opacity" in node && node.opacity < 1) out.opacity = round(node.opacity);
+    if ("opacity" in node && node.opacity < 1) {
+      const opacity = await size(node, "opacity", names);
+      out.opacity = opacity.variable ? opacity : round(opacity);
+    }
     if (node.layoutPositioning === "ABSOLUTE") out.absolute = true;
     const sizing = [node.layoutSizingHorizontal, node.layoutSizingVertical];
     if (sizing.some((side) => side && side !== "FIXED")) out.sizing = sizing.map((side) => side.toLowerCase());
-    out.layout = layout(node);
+    out.layout = await layout(node, names);
+    if (node.parent?.layoutMode === "GRID" && node.layoutPositioning !== "ABSOLUTE") {
+      out.cell = [node.gridRowAnchorIndex, node.gridColumnAnchorIndex];
+      if (node.gridRowSpan > 1 || node.gridColumnSpan > 1) out.span = [node.gridRowSpan, node.gridColumnSpan];
+    }
+    for (const side of ["minWidth", "maxWidth", "minHeight", "maxHeight"]) if (node[side] != null) out[side] = await size(node, side, names);
+    // Only where they do something, in a frame without auto layout
+    if (node.constraints && ["FRAME", "COMPONENT", "INSTANCE"].includes(node.parent?.type) && (node.parent.layoutMode === "NONE" || out.absolute)) {
+      const { horizontal, vertical } = node.constraints;
+      const pin = (side, least, most) => ({ MIN: least, MAX: most })[side] ?? side.toLowerCase();
+      if (horizontal !== "MIN" || vertical !== "MIN") out.constraints = [pin(horizontal, "left", "right"), pin(vertical, "top", "bottom")];
+    }
+    if (node.blendMode && !["PASS_THROUGH", "NORMAL"].includes(node.blendMode)) out.blend = node.blendMode.toLowerCase();
+    if (node.isMask) out.mask = true;
+    if (node.locked) out.locked = true;
+    out.click = click(node);
+    const modes = Object.entries(node.explicitVariableModes ?? {});
+    if (modes.length) {
+      out.modes = {};
+      for (const [id, mode] of modes) {
+        const collection = await names.collection(id);
+        const found = collection?.modes.find(({ modeId }) => modeId === mode);
+        if (found) out.modes[collection.name] = found.name;
+      }
+    }
     if (node.type === "TEXT") {
       out.text = await text(node, names);
     } else {
@@ -202,7 +251,10 @@
     const strokes = await paints(node.strokes, names);
     if (strokes) out.stroke = { paint: strokes, weight: isMixed(node.strokeWeight) ? "mixed" : node.strokeWeight, align: node.strokeAlign?.toLowerCase() };
     if (isMixed(node.cornerRadius)) out.radius = [node.topLeftRadius, node.topRightRadius, node.bottomRightRadius, node.bottomLeftRadius];
-    else if (node.cornerRadius) out.radius = node.cornerRadius;
+    else if (node.cornerRadius) {
+      const variable = await names.variable(node.boundVariables?.topLeftRadius);
+      out.radius = variable ? { value: node.cornerRadius, variable } : node.cornerRadius;
+    }
     out.effects = effects(node.effects);
     if (node.type === "INSTANCE") {
       const main = await node.getMainComponentAsync();
@@ -211,6 +263,11 @@
         out.component = { id: main.id, name: set?.name ?? main.name, ...(main.remote ? { library: true } : {}) };
       }
       out.properties = properties(node);
+    }
+    if (node.type === "COMPONENT_SET" || (node.type === "COMPONENT" && node.parent?.type !== "COMPONENT_SET")) {
+      if (node.description) out.description = clip(node.description);
+      const defined = Object.entries(node.componentPropertyDefinitions).map(([name, { type, defaultValue, variantOptions }]) => [name.replace(/#[\d:]+$/, ""), { type: type.toLowerCase(), default: defaultValue, ...(variantOptions ? { options: variantOptions } : {}) }]);
+      if (defined.length) out.properties = Object.fromEntries(defined);
     }
     return out;
   };
@@ -268,6 +325,15 @@
   // What `edit` takes beyond what its description has, for the editor at
   // hand only
   const EDITS = {
+    figma:
+      'To make variables, styles or pages, propose "design_system" or "pages" as an area. edit then also makes {"type":"VARIABLE","collection":"Colors","name":"brand/500",' +
+      '"value":{"Light":"#0D99FF","Dark":{"variable":"blue/300"}}} (a color, number, text or true, one for each mode or one for all; a new collection is made by its name), ' +
+      '{"type":"STYLE","name":"Heading/L", then fills, effects, or font, size, lineHeight, letterSpacing} and {"type":"PAGE","name","children"}. set and delete take their ids from ' +
+      "get_design_system. create also takes COMPONENT_SET, GROUP, UNION, SUBTRACT, INTERSECT and EXCLUDE with of: [ids], which join layers there already. Name a set's components " +
+      '"Size=Small, State=Hover". define on a component adds properties: {"Label":{"text":"Button","layer":id}, "Icon":{"shown":true,"layer":id}}. More props: numbers as {"variable": name} ' +
+      'in gap, padding, radius and opacity; layout {direction "grid", rows, columns, rowGap, columnGap} with cell [row, column] and span on its children; modes {"Colors":"Dark"}; ' +
+      'constraints ["center","bottom"]; minWidth, maxWidth, minHeight, maxHeight; blend; mask; locked; click {to: frame id, animation "smart_animate", duration} for prototypes; and in ' +
+      "text, runs [{text, font, color, ...}] for parts that look different, case, decoration and link.",
     figjam:
       'Besides, edit makes in FigJam: STICKY (text, fills, wide true; 240 px square, or 416 by 240), SHAPE (shape "square", "ellipse", "diamond", ' +
       '"rounded_rectangle", "database", ...; text, fills, width, height), CONNECTOR (from and to: layer ids or "$ref"; line "elbowed", "straight" or ' +
@@ -389,6 +455,7 @@
             items.push({ id: variable.id, name: variable.name, type: variable.resolvedType.toLowerCase(), collection: collection?.name, values });
           }
           list("variables", items);
+          if (!needle) out.collections = [...collections.values()].map(({ id, name, modes }) => ({ id, name, modes: modes.map((mode) => mode.name) }));
         }
       }
       if (wants("styles")) {
@@ -436,8 +503,8 @@
   // Not tools of their own: Ligma calls them for a task (see tasks.rs)
   const EDITING = (__EDITING__)({ Refused, breathe, nodesById, pageOf, isMixed });
 
-  // The MCP section's list of calls (see `PANEL_JS` in mcp_bridge.rs),
-  // which mustn't get in the way of the call itself
+  // The window's list of calls (window.js), which mustn't get in the way of
+  // the call itself
   const logged = (what, ...args) => {
     try {
       window.__ligmaMcpLog?.[what](...args);
@@ -470,17 +537,17 @@
       const listed = tool === "edit" || run === TOOLS[tool];
       running++;
       lastUsed = Date.now();
-      if (listed) logged("start", id, tool, args.changes ? { changes: args.changes } : args);
+      if (listed) logged("start", id, tool, args);
       (async () => {
         try {
           if (!run) throw new Refused(`There's no tool ${tool}`);
           const result = await run(figma, args);
           answers.set(id, { result });
-          if (listed) logged("end", id, { kind: "tool-result", result: { nodeIds: result.nodeIds } });
+          if (listed) logged("end", id, { result });
         } catch (error) {
           const message = error?.message ?? String(error);
           answers.set(id, { error: error instanceof Refused ? message : `Figma refused this: ${message}` });
-          if (listed) logged("end", id, { kind: "tool-error", message });
+          if (listed) logged("end", id, { error: message });
         } finally {
           running--;
           lastUsed = Date.now();

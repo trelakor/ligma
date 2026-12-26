@@ -6,6 +6,7 @@
 //! client }` and gets `{ id, content }` or `{ id, error }` back, in the
 //! order they're done
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 #[cfg(not(windows))]
 use std::path::PathBuf;
@@ -89,6 +90,17 @@ fn listen(app: &AppHandle) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The AI tool on each connection that made a call
+static CLIENTS: Mutex<BTreeMap<u64, String>> = Mutex::new(BTreeMap::new());
+
+/// The AI tools connected, each once
+pub fn clients() -> Vec<String> {
+    let mut names: Vec<String> = CLIENTS.lock().unwrap().values().cloned().collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 /// Answers one launcher, each call on a thread of its own, so a slow file
 /// doesn't hold up the others
 fn serve(app: &AppHandle, stream: Stream) {
@@ -100,10 +112,14 @@ fn serve(app: &AppHandle, stream: Stream) {
     for line in BufReader::new(&*stream).lines() {
         let Ok(line) = line else { break };
         let Ok(call) = serde_json::from_str::<Value>(&line) else { continue };
+        let name = super::tasks::client_title(call["client"].as_str());
+        if CLIENTS.lock().unwrap().insert(connection, name.clone()).as_ref() != Some(&name) {
+            super::tell_settings(app);
+        }
         let (app, stream, sending) = (app.clone(), stream.clone(), sending.clone());
         std::thread::spawn(move || {
             let tool = call["tool"].as_str().unwrap_or_default();
-            let outcome = if crate::mcp_bridge::enabled() {
+            let outcome = if super::enabled() {
                 let caller = super::tasks::Caller { client: call["client"].as_str().map(str::to_owned), connection };
                 super::guides::offer(&app);
                 super::tools::call(&app, &caller, tool, &call["args"])
@@ -119,6 +135,8 @@ fn serve(app: &AppHandle, stream: Stream) {
             let _ = send_line(&mut &*stream, &answer);
         });
     }
+    CLIENTS.lock().unwrap().remove(&connection);
+    super::tell_settings(app);
     super::tasks::disconnected(app, connection);
     super::guides::disconnected(connection);
 }

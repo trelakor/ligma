@@ -5,7 +5,7 @@
 //! keeps or undoes the changes, file by file
 //!
 //! It's all decided here rather than in the page. The page shows the cards
-//! (`card.js`) and reports clicks through `on_signal`
+//! (`window.js`) and reports clicks through `on_signal`
 //! with the file's `nonce`, which only Figma's own page is sent, so a
 //! plugin's iframe can't allow anything
 //!
@@ -28,7 +28,7 @@ use tauri::{AppHandle, Manager};
 use crate::tabs::FileTab;
 
 /// Longest a call waits for the user, from its start
-const PATIENCE: Duration = Duration::from_secs(25);
+pub(super) const PATIENCE: Duration = Duration::from_secs(25);
 
 /// An allowed task nothing was done in for this long ends, so what the user
 /// allowed doesn't stay open for hours
@@ -40,8 +40,8 @@ const PUSH_EVERY: Duration = Duration::from_secs(2);
 /// Longest an edit may take in the page before it's taken back
 const EDIT_TIME: Duration = Duration::from_secs(15);
 
-/// Shows the cards in Figma tabs
-pub const CARD_JS: &str = include_str!("card.js");
+/// How long a page that's loading has to open the window it was asked to
+const OPENING: Duration = Duration::from_secs(30);
 
 /// Settled tasks remembered, for agents that ask about them
 const REMEMBERED: usize = 50;
@@ -152,6 +152,10 @@ struct State {
     /// Whether anything was ever to show, so tabs get nothing until then
     #[serde(skip)]
     used: bool,
+    /// The file whose window was opened from its tab's menu, with an id for
+    /// each time
+    #[serde(skip)]
+    opening: Option<(String, String, Instant)>,
 }
 
 /// Who makes a call
@@ -182,7 +186,7 @@ pub(super) fn random_id() -> String {
 }
 
 /// `text` on one line, without control characters, cut to `most`
-fn tidy(text: &str, most: usize) -> String {
+pub(super) fn tidy(text: &str, most: usize) -> String {
     let words: Vec<&str> = text.split(|c: char| c.is_whitespace() || c.is_control()).filter(|word| !word.is_empty()).collect();
     let text = words.join(" ");
     if text.chars().count() <= most {
@@ -320,22 +324,26 @@ impl Task {
         self.phase == Phase::Asking || (self.live() && self.files.iter().any(|file| file.ask.is_some()))
     }
 
-    /// The task's card in `file`, if it has one there
+    /// What the task's card in `file` is for, if it has one there
+    fn phase_in(&self, file: &TaskFile) -> Option<&'static str> {
+        match self.phase {
+            Phase::Asking => Some("asking"),
+            Phase::Working if file.ask.is_some() => Some("asking"),
+            Phase::Working => Some("working"),
+            _ if file.open() => Some("review"),
+            _ => None,
+        }
+    }
+
     fn card(&self, file: &TaskFile) -> Option<Value> {
-        let asks = self.phase == Phase::Asking || (self.phase == Phase::Working && file.ask.is_some());
-        let phase = match self.phase {
-            _ if asks => "asking",
-            Phase::Working => "working",
-            _ if file.open() => "review",
-            _ => return None,
-        };
+        let phase = self.phase_in(file)?;
         let others: Vec<&str> = self.files.iter().filter(|other| other.key != file.key).map(|other| other.name.as_str()).collect();
         let mut card = json!({
             "task": self.id, "nonce": file.nonce, "client": self.client, "goal": self.goal, "phase": phase,
             "added": file.added, "changed": file.changed, "removed": file.removed,
             "summary": self.summary, "stopped": self.stopped, "settling": file.settling, "error": file.error,
         });
-        if asks {
+        if phase == "asking" {
             card["ask"] = match &file.ask {
                 Some(ask) => json!({ "more": true, "areas": ask.outside, "deletes": ask.deletes, "count": ask.count }),
                 None => json!({ "more": false, "areas": file.areas, "deletes": [], "count": 0, "kinds": self.kinds, "others": others }),
@@ -551,7 +559,7 @@ pub fn edit(app: &AppHandle, id: &str, file: &FileTab, changes: &Value) -> Resul
                 task.used = Some(Instant::now());
                 let found = task.files.iter().find(|one| one.key == file.key);
                 let file = found.ok_or("This file isn't in the task. Propose another task for it.")?;
-                json!({ "scope": file.areas, "created": file.created, "deletes": file.deletes, "deleted": file.deleted })
+                json!({ "scope": file.areas, "created": file.created, "deletes": file.deletes, "deleted": file.deleted, "client": task.client })
             };
             args["changes"] = changes.clone();
             // By the clock the page reads too
@@ -651,7 +659,8 @@ pub fn disconnected(app: &AppHandle, connection: u64) {
 
 // --- The cards ---
 
-/// A click on a task's card, or on Ask again. `url` is what `card.js` loads
+/// A click on a task's card, on Ask again, or on another file. `url` is
+/// what `window.js` loads
 pub fn on_signal(app: &AppHandle, url: &tauri::Url) {
     let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
     let field = |name: &str| query.get(name).cloned().unwrap_or_default();
@@ -662,6 +671,14 @@ pub fn on_signal(app: &AppHandle, url: &tauri::Url) {
         // Only takes a permission back, so it needs no nonce
         if answer.action == "ask-again" {
             lock().trusted.remove(&answer.task);
+        }
+        // Only files the window lists, and it changes nothing, so no nonce
+        // either
+        if answer.action == "show" && lock().tasks.iter().any(|task| task.files.iter().any(|file| file.key == answer.task && task.phase_in(file).is_some())) {
+            if let Some(file) = crate::tabs::file_tabs(&app).iter().find(|file| file.key == answer.task) {
+                let _ = crate::tabs::select(&app, file.tab);
+            }
+            return;
         }
         let job = lock().answer(&answer);
         save(&app);
@@ -706,32 +723,64 @@ fn changed(app: &AppHandle) {
     push(app);
 }
 
-/// Sends each open file its cards and its guide, and the tab bar which files ask
+/// Lets AI tools add to and change file `key` without asking
+pub(super) fn trust(app: &AppHandle, key: &str) {
+    lock().trusted.insert(key.to_owned());
+    save(app);
+}
+
+/// Opens the window in file `key`, once its page can
+pub fn open(app: &AppHandle, key: &str) {
+    lock().opening = Some((key.to_owned(), random_id(), Instant::now()));
+    push(app);
+}
+
+/// Sends each open file what its window shows, and the tab bar which files
+/// ask
 pub(super) fn push(app: &AppHandle) {
+    let on = super::enabled();
     let files = crate::tabs::editor_files(app);
     let (sent, asking) = {
-        let state = lock();
-        if !state.used && !super::guides::offered() {
+        let mut state = lock();
+        if state.opening.as_ref().is_some_and(|(_, _, at)| at.elapsed() > OPENING) {
+            state.opening = None;
+        }
+        state.used |= state.opening.is_some() || super::guides::offered();
+        if !state.used {
             return;
         }
+        // Each file's cards, the oldest first
+        let cards: Vec<(&Task, &TaskFile, &str)> = state
+            .tasks
+            .iter()
+            .flat_map(|task| task.files.iter().filter_map(move |file| Some((task, file, task.phase_in(file)?))))
+            .collect();
         let sent: Vec<(u32, Value)> = files
             .iter()
             .map(|open| {
-                let cards = state.tasks.iter().flat_map(|task| task.files.iter().map(move |file| (task, file)));
-                let cards: Vec<Value> = cards.filter(|(_, file)| file.key == open.key).filter_map(|(task, file)| task.card(file)).collect();
-                (open.tab, json!({ "key": open.key, "trusted": state.trusted.contains(&open.key), "cards": cards, "guide": super::guides::card(&open.key) }))
+                let own: Vec<Value> = cards.iter().filter(|(_, file, _)| file.key == open.key).filter_map(|(task, file, _)| task.card(file)).collect();
+                let others = files.iter().filter(|other| other.key != open.key).filter_map(|other| {
+                    let phases = cards.iter().filter(|(_, file, _)| file.key == other.key).map(|&(_, _, phase)| phase);
+                    // What needs the user first
+                    let phase = phases.min_by_key(|phase| ["asking", "review", "working"].iter().position(|one| one == phase))?;
+                    Some(json!({ "key": other.key, "name": other.name, "phase": phase }))
+                });
+                let opening = state.opening.as_ref().filter(|(key, ..)| *key == open.key).map(|(_, id, _)| id);
+                (
+                    open.tab,
+                    json!({
+                        "on": on, "key": open.key, "trusted": state.trusted.contains(&open.key), "cards": own, "others": others.collect::<Vec<_>>(),
+                        "guide": super::guides::card(&open.key), "open": opening,
+                    }),
+                )
             })
             .collect();
-        let live = state.tasks.iter().filter(|task| task.live());
-        let asking: HashSet<String> = live
-            .flat_map(|task| task.files.iter().filter(|file| task.phase == Phase::Asking || file.ask.is_some()))
-            .map(|file| file.key.clone())
-            .collect();
+        let asking: HashSet<String> = cards.iter().filter(|(.., phase)| *phase == "asking").map(|(_, file, _)| file.key.clone()).collect();
         (sent, asking)
     };
-    for (tab, cards) in sent {
+    for (tab, shown) in sent {
         if let Some(webview) = crate::tabs::scriptable(app, tab) {
-            let _ = webview.eval(format!("window.__ligmaMcpTasks?.({cards})"));
+            let _ = webview.eval(format!("window.__ligmaMcpTasks?.({shown})"));
         }
     }
     crate::tabs::set_asking(app, &asking);

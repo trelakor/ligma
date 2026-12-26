@@ -13,7 +13,7 @@ const TYPES: [&str; 3] = ["variables", "styles", "components"];
 
 /// The changes `edit` takes, which edit.js reads
 const EDIT: &str = r##"Makes changes in a file, in order: all of them, or none if one fails. Each is one of:
-{"op":"create","type":"FRAME","parent":id,"index":0,"as":"card",...props,"children":[{"type":"TEXT",...}]}. Types: FRAME, RECTANGLE, ELLIPSE, LINE, TEXT, SECTION, COMPONENT, INSTANCE (with "component": id), SVG (with "svg": source), STAR, POLYGON, and COPY (with "of": id, and "layers": {"layer name": props} to change in it). Children need no op or parent. FigJam, Slides and Buzz have more: see editing in get_file
+{"op":"create","type":"FRAME","parent":id,"index":0,"as":"card",...props,"children":[{"type":"TEXT",...}]}. Types: FRAME, RECTANGLE, ELLIPSE, LINE, TEXT, SECTION, COMPONENT, INSTANCE (with "component": id), SVG (with "svg": source), STAR, POLYGON, and COPY (with "of": id, and "layers": {"layer name": props} to change in it). Children need no op or parent. See editing in get_file for more, such as variables, styles, pages, variants and what each editor has
 {"op":"set","node":id,...props}
 {"op":"move","node":id,"parent":id if another,"index":0}
 {"op":"delete","nodes":[id]}
@@ -28,7 +28,7 @@ pub fn list() -> Vec<Value> {
     let tool = |name: &str, title: &str, description: &str, properties: Value, required: Value| {
         // Not destructive: a task is the user's to allow and undo, and what
         // it deletes stays until they keep the changes
-        let reads = !matches!(name, "propose_task" | "check_task" | "edit" | "finish_task" | "suggest_guide");
+        let reads = !matches!(name, "propose_task" | "check_task" | "edit" | "finish_task" | "suggest_guide" | "open_file");
         let annotations =
             if reads { json!({ "readOnlyHint": true, "openWorldHint": false }) } else { json!({ "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false }) };
         json!({
@@ -43,9 +43,19 @@ pub fn list() -> Vec<Value> {
         tool(
             "list_files",
             "List files",
-            "The Figma files open in the user's Ligma tabs: key, name, editor, and which are on screen. A sleeping file wakes on its \
-             own when you use it, which can take a while.",
+            "The files open in the user's Ligma tabs: key, name, editor, and which are on screen. One asleep wakes as you use it.",
             json!({}),
+            json!([]),
+        ),
+        tool(
+            "open_file",
+            "Open a file",
+            "Opens a file that isn't in a tab, or makes one in the user's drafts. Asks the user first.",
+            json!({
+                "file": { "type": "string", "description": "Its Figma link, key, or name if they used it lately" },
+                "new": { "enum": ["design", "figjam", "slides", "buzz"], "description": "To make one instead, with name" },
+                "name": { "type": "string" },
+            }),
             json!([]),
         ),
         tool(
@@ -129,7 +139,7 @@ pub fn list() -> Vec<Value> {
                                 "type": "array",
                                 "items": { "type": "string" },
                                 "maxItems": 20,
-                                "description": "Ids of the layers to work in, with all they hold, or of a page",
+                                "description": "Ids of the layers to work in, with all they hold, or of a page. \"design_system\" for variables and styles, \"pages\" for whole pages",
                             },
                         },
                         "required": ["file", "areas"],
@@ -286,6 +296,13 @@ fn run(app: &AppHandle, caller: &Caller, name: &str, mut args: Map<String, Value
             }
             Some(tasks::propose(app, caller, &Value::Object(args.clone()), &wanted)?)
         }
+        "open_file" => {
+            let open = args.get("new").is_none().then(|| find(files, field("file")).ok()).flatten();
+            match open {
+                Some(file) => Some(json!({ "status": "open", "key": file.key, "name": file.name })),
+                None => Some(super::files::open(app, caller, field("file"), args.get("new").and_then(Value::as_str), field("name"))?),
+            }
+        }
         "check_task" => Some(tasks::check(field("task"))?),
         "edit" => Some(tasks::edit(app, field("task"), find(files, field("file"))?, &args["changes"])?),
         "suggest_guide" => Some(guides::suggest(app, caller, find(files, field("file"))?, &list("add"), &list("remove"))?),
@@ -299,12 +316,13 @@ fn run(app: &AppHandle, caller: &Caller, name: &str, mut args: Map<String, Value
         let files: Vec<Value> = files.iter().map(listed).collect();
         let mut result = json!({ "files": files });
         if files.is_empty() {
-            result["note"] = json!("No files are open. Ask the user to open one in Ligma.");
+            result["note"] = json!("No files are open. Open one, or make one, with open_file.");
         }
         return Ok(text(&result));
     }
     let wanted = args.shift_remove("file").and_then(|file| file.as_str().map(str::to_owned)).unwrap_or_default();
     let file = find(files, &wanted)?;
+    args.insert("client".into(), json!(tasks::client_title(caller.client.as_deref())));
     let mut result = super::page::run(app, file, name, &Value::Object(args))?;
     // An image goes beside the text rather than in it
     let image = result.as_object_mut().and_then(|result| result.shift_remove("image"));
@@ -352,7 +370,7 @@ fn find<'a>(files: &'a [FileTab], wanted: &str) -> Result<&'a FileTab, String> {
             match (named.next(), named.next()) {
                 (Some(file), None) => file,
                 (Some(_), Some(_)) => return Err(format!("More than one open file is named {wanted}. Pass its key from list_files.")),
-                _ => return Err("That file isn't open in Ligma. Use list_files, or ask the user to open it in a tab.".into()),
+                _ => return Err("That file isn't open in Ligma. Use list_files, or open_file with its link or name.".into()),
             }
         }
     };
@@ -405,7 +423,9 @@ mod tests {
 
     #[test]
     fn stays_small() {
-        // Some 2,000 tokens, against 65,000 for Figwright's 135 tools
-        assert!(serde_json::to_string(&list()).unwrap().len() < 8000);
+        // Some 2,200 tokens in every session. What only some files need goes in
+        // get_file's answer instead (`EDITS` in page.js)
+        let size = serde_json::to_string(&list()).unwrap().len();
+        assert!(size < 8800, "{size}");
     }
 }

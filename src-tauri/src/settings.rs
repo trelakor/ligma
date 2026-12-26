@@ -189,10 +189,8 @@ pub struct Settings {
     /// over it, to pick what the tab opens, as in Arc. Off, a new tab shows
     /// the whole page
     pub ligma_home_new_tab_search: bool,
-    /// Ligma MCP: let AI tools read and edit open files through Figwright's
-    /// MCP server, with Ligma in place of its plugin (see mcp_bridge.rs).
-    /// It was `mcpBridge`, off by default, with Figma MCP Bridge. That key
-    /// is no longer read, so it's on for everyone once
+    /// Ligma MCP: let AI tools read open files, and edit them once the user
+    /// allows it (see mcp/)
     pub ligma_mcp: bool,
     /// Shortcuts changed in Settings > Keyboard (see keyboard.rs): for each
     /// of Figma's actions, by its name, or Ligma's, as "ligma:new-tab", the
@@ -592,7 +590,7 @@ pub fn change(app: &AppHandle, settings: Settings) -> Result<(), String> {
     crate::copy_code::apply_settings(app, &settings);
     crate::lasso::apply_settings(app, &settings);
     crate::effects::apply_settings(app, &settings);
-    crate::mcp_bridge::apply_settings(app, &settings);
+    crate::mcp::apply_settings(app, &settings);
     crate::keyboard::apply_settings(app, &settings);
     crate::figma_flags::apply_settings(app, &settings);
     let plugins_changed = {

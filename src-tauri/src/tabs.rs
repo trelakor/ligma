@@ -312,8 +312,8 @@ const READY_JS: &str =
 const REVEAL_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// True if a hidden tab can be frozen or closed without losing work, and
-/// no AI tool has used its file lately (see mcp_bridge.rs and mcp/)
-const CAN_REST_JS: &str = "(window.__ligmaCanRest?.() ?? false) && !window.__ligmaMcp?.busy() && !window.__ligmaAgent?.busy()";
+/// no AI tool has used its file lately (see mcp/)
+const CAN_REST_JS: &str = "(window.__ligmaCanRest?.() ?? false) && !window.__ligmaAgent?.busy()";
 
 /// How long a tab stays hidden before it's frozen
 const SUSPEND_AFTER: Duration = Duration::from_secs(5 * 60);
@@ -833,6 +833,42 @@ pub fn open(app: &AppHandle, url: Url) -> tauri::Result<()> {
     select(app, id)
 }
 
+/// Opens `url`, a file's, in a tab at the end of the window last used,
+/// without selecting it. It's asleep until it's needed. For an AI tool the
+/// user allowed it
+pub fn open_behind(app: &AppHandle, url: Url, title: &str) -> tauri::Result<()> {
+    let id = {
+        let mut state = app.state::<Tabs>().inner().0.lock().unwrap();
+        let key = file_key(&url);
+        if state.tabs.iter().any(|tab| tab.file_key == key && view(&tab.url) == view(&url)) {
+            return Ok(());
+        }
+        let window = if app.get_window(&state.focused).is_some() { state.focused.clone() } else { MAIN.to_owned() };
+        let id = state.next_id;
+        state.next_id += 1;
+        state.tabs.push(Tab {
+            id,
+            title: title.to_owned(),
+            kind: kind(&url),
+            asleep: true,
+            loading: false,
+            pinned: false,
+            asking: false,
+            file_key: key,
+            url,
+            hidden_since: Some(Instant::now()),
+            suspended: false,
+            snapshot: None,
+            crop: None,
+            revealing: false,
+            window,
+        });
+        id
+    };
+    push_state(app);
+    wake_hidden(app, id).map_err(|error| tauri::Error::Io(std::io::Error::other(error)))
+}
+
 /// Loads tab `id`'s webview, for a new tab or one waking from sleep or
 /// reopened from the last session
 fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
@@ -892,9 +928,8 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
         .initialization_script(crate::lasso::page_js())
         .initialization_script(crate::effects::page_js(id))
         .initialization_script(crate::page_avatars::PAGE_JS)
-        .initialization_script(crate::mcp_bridge::PANEL_JS)
         .initialization_script(crate::mcp::FRAMES_JS)
-        .initialization_script(crate::mcp::CARD_JS)
+        .initialization_script(crate::mcp::WINDOW_JS)
         .initialization_script(crate::split::PAGE_JS)
         .initialization_script(crate::split::CARRY_JS)
         .initialization_script(crate::view_state::PAGE_JS);
@@ -1002,8 +1037,8 @@ fn on_navigation(app: &AppHandle, id: u32, url: &Url) -> bool {
         crate::three_d::on_signal(app, id, url);
         return false;
     }
-    if url.host_str() == Some(crate::mcp_bridge::SIGNAL_HOST) {
-        crate::mcp_bridge::on_signal(app, url);
+    if url.host_str() == Some(crate::mcp::SIGNAL_HOST) {
+        crate::mcp::on_signal(app, url);
         return false;
     }
     if url.host_str() == Some(crate::new_home::SIGNAL_HOST) {
@@ -1072,8 +1107,8 @@ fn on_new_window(app: &AppHandle, id: u32, url: Url) {
         crate::toolbar::on_signal(app, id, &url);
     } else if url.host_str() == Some(crate::adjustments::SIGNAL_HOST) {
         crate::adjustments::on_signal(app, id, &url);
-    } else if url.host_str() == Some(crate::mcp_bridge::SIGNAL_HOST) {
-        crate::mcp_bridge::on_signal(app, &url);
+    } else if url.host_str() == Some(crate::mcp::SIGNAL_HOST) {
+        crate::mcp::on_signal(app, &url);
     } else if url.host_str() == Some(crate::new_home::SIGNAL_HOST) {
         crate::new_home::on_signal(app, id, &url);
     } else if crate::auth::is_google_sign_in(&url) {
@@ -2252,10 +2287,9 @@ fn show_menu(app: &AppHandle, id: u32) -> tauri::Result<()> {
             ("emoji", "Add Emoji")
         }
     });
-    // The rules AI tools follow in it, where there's a plugin API for them
+    // What AI tools do in it, where there's a plugin API for them
     let editor = with_tab(app, id, |tab| matches!(view(&tab.url), "design" | "board" | "slides" | "buzz")).unwrap_or(false);
-    let guide = file_key_of(app, id).filter(|_| editor).and_then(|key| crate::mcp::shows_guide(&key));
-    let guide = guide.map(|has| ("guide", if has { "Edit AI Guide" } else { "Add AI Guide" }));
+    let ai = (editor && crate::mcp::enabled()).then_some(("ai", "AI Tools"));
     let items = if id == HOME_ID {
         vec![Some(("copy", "Copy Link")), Some(("reload", "Reload")), Some(("close-others", "Close Other Tabs"))]
     } else {
@@ -2268,8 +2302,8 @@ fn show_menu(app: &AppHandle, id: u32) -> tauri::Result<()> {
             Some(("browser", "Open in Browser")),
             Some(("reload", "Reload")),
         ]);
-        if guide.is_some() {
-            items.push(guide);
+        if ai.is_some() {
+            items.push(ai);
         }
         if !alone {
             items.push(Some(("new-window", "Move to New Window")));
@@ -2325,10 +2359,10 @@ pub fn on_menu(app: &AppHandle, item: &str) -> tauri::Result<()> {
             }
         }
         "reload" => reload(app, id),
-        "guide" => {
+        "ai" => {
             if let Some(key) = file_key_of(app, id) {
                 select(app, id)?;
-                crate::mcp::open_guide(app, &key);
+                crate::mcp::open(app, &key);
             }
         }
         // The tab bar knows where the tab is and opens it from there

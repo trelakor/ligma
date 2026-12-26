@@ -1,6 +1,6 @@
-//! Ligma's own MCP server, which will take the place of Figwright's (see
-//! mcp_bridge.rs). Being built: nothing sets it up in AI tools yet. By
-//! hand: `claude mcp add ligma -- <path to Ligma> mcp`
+//! Ligma MCP (`ligmaMcp`): AI tools read and edit the files open in tabs,
+//! through an MCP server of Ligma's own rather than Figma's, which counts
+//! calls against the plan. `clients.rs` sets it up in AI tools
 //!
 //! AI tools start Ligma's own executable as `ligma mcp` (`launcher.rs`), so
 //! there's no Node.js to install and no version to match. It speaks MCP over
@@ -12,13 +12,16 @@
 //! Every call names its file (`tools.rs`), so switching tabs never changes
 //! where it goes, and AI tools can work in several at once. A file whose
 //! tab is asleep or frozen is woken without being shown. `page.rs` runs the
-//! call in the tab with `page.js`
+//! call in the tab with `page.js`. `files.rs` opens others, which the user is
+//! asked for
 //!
 //! Changing a file needs the user's approval, once per task, and can be
-//! undone after (`tasks.rs`, with `edit.js` and `card.js` in the
-//! page). A file can have a guide too, rules of the user's that agents get
-//! with it (`guides.rs`)
+//! undone after (`tasks.rs`, with `edit.js` in the page). A file can have a
+//! guide too, rules of the user's that agents get with it (`guides.rs`).
+//! `window.js` shows all of it over the file's canvas
 
+pub mod clients;
+mod files;
 mod guides;
 pub mod launcher;
 mod page;
@@ -27,26 +30,97 @@ mod socket;
 mod tasks;
 mod tools;
 
-pub use guides::{open as open_guide, shows as shows_guide};
-pub use tasks::CARD_JS;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
+use serde::Serialize;
+use serde_json::json;
+use tauri::{AppHandle, Manager, Webview};
+
+pub use tasks::open;
+
+/// Shows what AI tools ask, do and did in Figma tabs
+pub const WINDOW_JS: &str = include_str!("window.js");
 
 /// Lets agents take screenshots of tabs that aren't shown
 pub const FRAMES_JS: &str = include_str!("frames.js");
 
+/// Origin of the links window.js opens, to tell Ligma of clicks
+pub const SIGNAL_HOST: &str = "mcp.ligma.invalid";
+
+static ENABLED: AtomicBool = AtomicBool::new(false);
+
+pub fn init(settings: &crate::settings::Settings) {
+    ENABLED.store(settings.ligma_mcp, Ordering::Relaxed);
+}
+
+/// Whether AI tools may use files
+pub fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
+pub fn apply_settings(app: &AppHandle, settings: &crate::settings::Settings) {
+    init(settings);
+    tasks::push(app);
+    tell_settings(app);
+}
+
 /// Call once tabs are restored, so the first call finds them
-pub fn start(app: &tauri::AppHandle) {
+pub fn start(app: &AppHandle) {
     guides::start(app);
     tasks::start(app);
     socket::start(app);
+    if enabled() {
+        std::thread::spawn(clients::migrate);
+    }
 }
 
-/// A click on a card of card.js
-pub fn on_signal(app: &tauri::AppHandle, url: &tauri::Url) {
+/// A click in the window of window.js. Not handled within the webview's own
+/// callback, which is still deciding on the page
+pub fn on_signal(app: &AppHandle, url: &tauri::Url) {
     match url.path() {
         "/task" => tasks::on_signal(app, url),
         "/guide" => guides::on_signal(app, url),
+        "/settings" => {
+            let app = app.clone();
+            std::thread::spawn(move || {
+                if let Err(error) = crate::settings::open_window_at(&app, Some("ai-tools")) {
+                    log::warn!("Couldn't open Settings: {error}");
+                }
+            });
+        }
         _ => {}
     }
+}
+
+/// What Settings shows under the switch
+#[derive(Clone, PartialEq, Serialize)]
+pub struct Status {
+    on: bool,
+    /// AI tools connected now
+    clients: Vec<String>,
+}
+
+fn status() -> Status {
+    let on = enabled();
+    Status { on, clients: if on { socket::clients() } else { Vec::new() } }
+}
+
+/// Sends Settings the status if it's another than before
+fn tell_settings(app: &AppHandle) {
+    static TOLD: Mutex<Option<Status>> = Mutex::new(None);
+    let status = status();
+    if TOLD.lock().unwrap().replace(status.clone()).as_ref() == Some(&status) {
+        return;
+    }
+    if let Some(window) = app.get_webview_window(crate::settings::WINDOW) {
+        let _ = window.eval(format!("window.showMcpStatus?.({})", json!(status)));
+    }
+}
+
+#[tauri::command]
+pub async fn get_mcp_status(webview: Webview) -> Option<Status> {
+    crate::settings::from_settings_window(&webview).then(status)
 }
 
 /// Replaces the file at `path` in one go

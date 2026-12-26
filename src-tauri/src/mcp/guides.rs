@@ -1,6 +1,6 @@
 //! A file's guide: rules the user wants AI tools to follow in it, kept from
 //! one session to the next. AI tools can suggest rules, and only the user
-//! saves them, on a card in the file (`card.js`), or writes the guide
+//! saves them, on a card in the file (`window.js`), or writes the guide
 //! there. As with tasks, clicks come with a `nonce` only Figma's own page
 //! is sent
 //!
@@ -13,7 +13,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, OnceLock};
-use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -22,16 +21,13 @@ use tauri::{AppHandle, Manager};
 use super::tasks::{client_title, random_id, Caller};
 use crate::tabs::FileTab;
 
-/// Longest guide, in characters. AI tools read all of it. card.js holds the
+/// Longest guide, in characters. AI tools read all of it. window.js holds the
 /// user to it too
 const LONGEST: usize = 4000;
 
 /// Longest rule an AI tool can suggest, and the most waiting for the user
 const LONGEST_RULE: usize = 300;
 const MOST_SUGGESTED: usize = 10;
-
-/// How long a page that's loading has to open the guide it was asked to
-const OPENING: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Suggestion {
@@ -61,18 +57,14 @@ struct Guide {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct State {
-    /// Whether an AI tool ever used Ligma's own server. Guides don't show
-    /// until then, as Figwright's doesn't have them
+    /// Whether an AI tool ever used Ligma's server, so tabs get nothing until
+    /// then
     offered: bool,
     /// By file key
     files: BTreeMap<String, Guide>,
     /// The rules each agent was last sent, by connection and file key
     #[serde(skip)]
     sent: HashMap<(u64, String), Vec<String>>,
-    /// The file whose guide was opened from its tab's menu, with an id for
-    /// each time
-    #[serde(skip)]
-    opening: Option<(String, String, Instant)>,
 }
 
 fn lock() -> MutexGuard<'static, State> {
@@ -225,21 +217,14 @@ impl State {
         Some(json!({ "guide": { "file": key, "rules": rules }, "note": note }))
     }
 
-    /// What card.js shows of file `key`'s guide
+    /// What window.js shows of file `key`'s guide
     fn card(&mut self, key: &str) -> Value {
-        if !self.offered {
-            return Value::Null;
-        }
-        if self.opening.as_ref().is_some_and(|(_, _, at)| at.elapsed() > OPENING) {
-            self.opening = None;
-        }
-        let open = self.opening.as_ref().filter(|(file, ..)| file == key).map(|(_, id, _)| id.clone());
         let guide = self.files.entry(key.to_owned()).or_default();
         if guide.nonce.is_empty() {
             guide.nonce = random_id();
         }
         json!({
-            "nonce": guide.nonce, "rules": guide.rules, "suggestion": guide.suggestion, "saves": guide.saves, "open": open, "longest": LONGEST,
+            "nonce": guide.nonce, "rules": guide.rules, "suggestion": guide.suggestion, "saves": guide.saves, "longest": LONGEST,
         })
     }
 }
@@ -276,32 +261,15 @@ pub fn disconnected(connection: u64) {
     lock().sent.retain(|(one, _), _| *one != connection);
 }
 
-/// Whether guides show, and in particular whether file `key` has one
-pub fn shows(key: &str) -> Option<bool> {
-    let state = lock();
-    (state.offered && crate::mcp_bridge::enabled()).then(|| state.files.get(key).is_some_and(|guide| !guide.rules.is_empty()))
-}
-
-/// Whether any page has something to show
 pub fn offered() -> bool {
     lock().offered
 }
 
 pub fn card(key: &str) -> Value {
-    if crate::mcp_bridge::enabled() {
-        lock().card(key)
-    } else {
-        Value::Null
-    }
+    lock().card(key)
 }
 
-/// Opens file `key`'s guide to edit it, once its page can
-pub fn open(app: &AppHandle, key: &str) {
-    lock().opening = Some((key.to_owned(), random_id(), Instant::now()));
-    super::tasks::push(app);
-}
-
-/// A click on the guide's card. `url` is what `card.js` loads
+/// A click on the guide's card. `url` is what `window.js` loads
 pub fn on_signal(app: &AppHandle, url: &tauri::Url) {
     let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
     let app = app.clone();
@@ -436,13 +404,5 @@ mod tests {
         state.files.insert("a".into(), guide(&[]));
         assert!(state.unsent(1, "a", false).unwrap()["note"].as_str().unwrap().contains("removed"));
         assert!(state.unsent(1, "a", true).is_none());
-    }
-
-    #[test]
-    fn stays_hidden_until_an_agent_came() {
-        let mut state = State::default();
-        assert!(state.card("a").is_null());
-        state.offered = true;
-        assert!(!state.card("a")["nonce"].as_str().unwrap().is_empty());
     }
 }

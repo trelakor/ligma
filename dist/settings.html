@@ -1506,9 +1506,9 @@
     <div class="page-title">AI Tools</div>
     <section id="ai-tools">
       <h2>MCP server</h2>
-      <label class="row" data-keywords="mcp figwright claude code cursor codex agent">
+      <label class="row" data-keywords="mcp server claude code cursor codex agent">
         <span class="label">Connect AI tools to your files<span class="tag">Editable files</span>
-          <div class="hint">Claude Code, Cursor, Codex and others read and edit open files, through Figwright's MCP server</div>
+          <div class="hint">Claude Code, Cursor, Codex and others read the files in your tabs, and ask in the file before they edit it</div>
         </span>
         <input type="checkbox" class="switch" id="ligma-mcp">
       </label>
@@ -1526,9 +1526,9 @@
           <div class="hint">Add the MCP server to yours by hand, below</div>
         </span>
       </div>
-      <details class="manual" data-unit data-keywords="json npx node config command manual">
+      <details class="manual" data-unit data-keywords="json config command manual">
         <summary><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 4.5 10 8l-3.5 3.5"/></svg>Set up by hand</summary>
-        <div class="hint">For an AI tool not listed above, add this to its MCP settings. It starts the server with npx, which needs Node.js 20.19 or later.</div>
+        <div class="hint">For an AI tool not listed above, add this to its MCP settings</div>
         <div class="snippet">
           <div class="snippet-head"><span>JSON</span><button class="icon-button" id="copy-mcp-json" title="Copy" aria-label="Copy JSON"></button></div>
           <pre id="mcp-json"></pre>
@@ -2062,7 +2062,7 @@
   showPage($(localStorage.getItem("settingsPage")) ?? tabs[0]);
 
   // Opens the page holding section `id` and scrolls to it, for links from
-  // elsewhere in Ligma, like the MCP section in Figma's panel
+  // elsewhere in Ligma, like the AI tools window in a file
   window.showSection = (id) => {
     const section = $(id);
     const page = section?.closest('[role="tabpanel"]');
@@ -2907,38 +2907,22 @@
   addEventListener("focus", showPlugins);
   showPlugins();
 
-  // AI tools (src-tauri/src/mcp_bridge.rs). Ligma sends the status again
-  // when it changes
+  // AI tools (src-tauri/src/mcp/mod.rs). Ligma sends the status again when
+  // it changes
   window.showMcpStatus = (status) => {
     if (!status) return;
-    const files = (n) => `${n} file${n === 1 ? "" : "s"}`;
-    let text = "Off";
-    let hint = "";
-    if (status.on && status.files === 0) {
-      text = "No files open";
-      hint = "Files connect once they're open in a tab";
-    } else if (status.on && status.refused) {
-      text = "The MCP server is another version";
-      hint = `Ligma needs Figwright ${status.version}. Update your AI tool below, then restart it`;
-    } else if (status.on && status.connected === 0) {
-      text = "Waiting for the MCP server";
-      hint = "Your AI tool starts it once it's added there";
-    } else if (status.on) {
-      text = status.connected === status.files
-        ? `Connected: ${files(status.connected)}`
-        : `Connected: ${status.connected} of ${files(status.files)}`;
-      hint = `Figwright ${status.version}`;
-    }
-    $("mcp-status").textContent = text;
-    $("mcp-status-hint").textContent = hint;
-    $("mcp-status-hint").hidden = !hint;
+    const { on, clients } = status;
+    const names = clients.length < 2 ? clients.join("") : `${clients.slice(0, -1).join(", ")} and ${clients.at(-1)}`;
+    $("mcp-status").textContent = !on ? "Off" : clients.length ? `${names} ${clients.length > 1 ? "are" : "is"} connected` : "Ready";
+    $("mcp-status-hint").textContent = on && !clients.length ? "An AI tool connects when it first uses a file" : "";
+    $("mcp-status-hint").hidden = !on || clients.length > 0;
   };
   invoke("get_mcp_status").then(window.showMcpStatus);
 
-  // Quick connect (src-tauri/src/mcp_clients.rs): a switch for each AI
-  // tool found, adding the MCP server to its settings. Claude Code adds it
-  // with its own command. What just changed stays said until Settings is
-  // focused again
+  // Quick connect (src-tauri/src/mcp/clients.rs): a switch for each AI tool
+  // found, adding the MCP server to its settings. If Ligma can't find
+  // Claude Code's command, which adds it there, it's shown to copy. What
+  // just changed stays said until Settings is focused again
   const COPY_ICON = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"><rect x="5.5" y="5.5" width="7" height="7" rx="1"/><path d="M10.5 5.5v-2a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2"/></svg>';
   const DONE_ICON = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><path d="m3.5 8.5 3 3 6-7"/></svg>';
   const clientNotes = {};
@@ -2963,12 +2947,10 @@
     const note = clientNotes[client.id];
     if (client.error) hint(client.error, "problem");
     else if (note) hint(note, "done");
-    else if (client.state === "manual" && client.old) hint("Set up for Figma MCP Bridge. Run claude mcp remove figma-bridge, then this command");
-    else if (client.state === "manual") hint(client.added ? "Added. Run the command again to update it" : "Run this command in a terminal to add it");
-    else if (client.state === "outdated" && client.old) hint("Set up for Figma MCP Bridge, which Figwright replaces");
-    else if (client.state === "outdated") hint("Set up for another version of the server");
+    else if (client.manual) hint(client.state === "on" ? "Added" : "Run this command in a terminal to add it");
+    else if (client.state === "outdated") hint("Set up for an earlier version of Ligma, or one that was elsewhere");
     else hint(client.path, "path").title = client.path;
-    if (client.state === "manual") {
+    if (client.manual) {
       const copy = node("button", { className: "button", textContent: "Copy Command" });
       copyButton(copy, "claude", "Copy Command");
       row.append(label, copy);
@@ -2983,6 +2965,8 @@
     const toggle = node("input", { type: "checkbox", className: "switch", checked: client.state !== "off" });
     toggle.setAttribute("aria-label", `Connect ${client.name}`);
     toggle.dataset.broken = String(Boolean(client.error));
+    // Claude Code's command takes a moment
+    toggle.addEventListener("change", () => { toggle.disabled = true; });
     toggle.addEventListener("change", () => setClient(client, toggle.checked,
       `${toggle.checked ? "Added" : "Removed"}. Restart ${client.name} if it's open`));
     row.append(toggle);
@@ -3014,7 +2998,7 @@
   });
   showMcpClients();
 
-  // Copies the server's settings (copy_mcp_config in mcp_bridge.rs). Icon
+  // Copies the server's settings (copy_mcp_config in mcp/clients.rs). Icon
   // buttons show a check, others say so
   function copyButton(button, kind, label) {
     const iconOnly = button.classList.contains("icon-button");

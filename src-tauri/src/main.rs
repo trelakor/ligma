@@ -35,8 +35,6 @@ mod launcher;
 mod layers;
 mod loading_logo;
 mod mcp;
-mod mcp_bridge;
-mod mcp_clients;
 mod models;
 mod modules;
 mod new_home;
@@ -348,11 +346,11 @@ fn main() {
             models::cancel_model,
             models::uninstall_model,
             plugins::get_plugins,
-            mcp_bridge::get_mcp_status,
-            mcp_bridge::copy_mcp_config,
-            mcp_bridge::get_mcp_config,
-            mcp_clients::get_mcp_clients,
-            mcp_clients::set_mcp_client,
+            mcp::get_mcp_status,
+            mcp::clients::copy_mcp_config,
+            mcp::clients::get_mcp_config,
+            mcp::clients::get_mcp_clients,
+            mcp::clients::set_mcp_client,
             plugins::import_plugin,
             plugins::set_plugin_enabled,
             plugins::remove_plugin,
@@ -412,14 +410,13 @@ fn main() {
             effects::init(&settings);
             game_mode::init(&settings);
             notifications::init(&settings);
-            mcp_bridge::init(&settings);
+            mcp::init(&settings);
             keyboard::init(app.handle(), &settings);
             app.manage(tabs::Tabs::new(&settings));
             app.manage(presence::start(app.handle(), &settings));
             updater::start(app.handle());
             game_mode::start(app.handle());
             notifications::start(app.handle());
-            mcp_bridge::start(app.handle());
 
             let window = tabs::build_window(app.handle(), tabs::MAIN, tauri::LogicalSize::new(1440.0, 900.0), true)?;
             let handle = app.handle().clone();
