@@ -2539,9 +2539,10 @@ fn main(
                         // Ligma: along its own edge it's only in some of a
                         // pixel's samples, as shapes are along theirs, so
                         // what's drawn over it along the same edge, as its
-                        // inner shadow is, shows none of it
+                        // inner shadow is, shows none of it. One that repeats has
+                        // edges all over what it fills, seldom along any other's
                         let texels = max(length(vec2(image.matrx.x, image.matrx.z)), length(vec2(image.matrx.y, image.matrx.w)));
-                        asked = clip_depth == track_depth && texels <= 4.0 && image.quality <= IMAGE_QUALITY_SILHOUETTE;
+                        asked = clip_depth == track_depth && texels <= 4.0 && image.quality <= IMAGE_QUALITY_SILHOUETTE && image.x_extend_mode != EXTEND_REPEAT;
 #endif
                         for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
                             if area[i] == 0.0 {
