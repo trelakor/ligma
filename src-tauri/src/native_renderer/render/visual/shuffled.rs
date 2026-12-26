@@ -199,6 +199,39 @@ fn shuffle(name: &str, seed: u64, steps: usize) -> Vec<String> {
     off
 }
 
+/// Scene `name` with all of it sent again as it is, then zoomed in on, for
+/// which what was encoded before is drawn again
+fn sent_again(name: &str) -> Option<String> {
+    let fixture = Fixture::open(&data().join(format!("scenes/{name}.zip")));
+    let mut page = Page::read(&fixture.frames[0]);
+    let mut look = Look::new(0.0, 0.0, 1.05, (820, 720)).on_pixels();
+    let mut stage = Stage::open(&fixture, true, None);
+    stage.tab("edited").send(&page.whole(), |header| look.put(header));
+    stage.still();
+    stage.send(&page.again(), |header| look.put(header));
+    stage.still();
+    look = look.zoomed(1.3).on_pixels();
+    stage.look(look);
+    let shown = stage.still();
+    stage.tab("opened").send(&page.whole(), |header| look.put(header));
+    let expected = stage.still();
+    let apart = shown.coarse().apart(&expected.coarse(), LINE);
+    (!apart.within(&ALLOW)).then(|| {
+        let why = format!("{name} sent again: {apart}");
+        let seen = left(&format!("shuffled::{name} again"), &[("shown", &shown), ("opened like that", &expected)], &why);
+        format!("{why}\n  see {}", seen.display())
+    })
+}
+
+#[test]
+fn drawn_once_sent_again() {
+    super::close();
+    let only = std::env::var("LIGMA_VISUAL_SPEED").unwrap_or_default();
+    let scenes: Vec<&str> = if only.is_empty() { SCENES.into_iter().chain(["turned3d", "shaders"]).collect() } else { only.split_whitespace().collect() };
+    let off: Vec<String> = scenes.into_iter().filter_map(sent_again).collect();
+    assert!(off.is_empty(), "{}", off.join("\n"));
+}
+
 /// Those that draw things from others, or from what's under them
 const SCENES: [&str; 12] = ["patterns", "past", "clips", "transforms", "layouts", "masks", "blends", "blurs", "glass", "shadows", "emoji", "writing"];
 

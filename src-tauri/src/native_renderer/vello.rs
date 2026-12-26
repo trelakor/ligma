@@ -1655,6 +1655,13 @@ impl Fragment {
         Affine::translate((self.origin.0 as f64 * px as f64 - left, self.origin.1 as f64 * px as f64 - top)) * Affine::scale(ratio)
     }
 
+    /// Whether views can still draw all of it from `tree`. What's sent again
+    /// as it was, under new ids, draws the same, but what's drawn for each
+    /// view would be of nodes that are gone
+    pub fn there(&self, tree: &Tree) -> bool {
+        self.effects.iter().all(|effect| effect.there(tree))
+    }
+
     /// Whether leaving it out moves nothing others in a view draw from, as a
     /// blur's place among theirs
     pub fn placed_apart(&self) -> bool {
@@ -2468,6 +2475,18 @@ pub struct Effect {
 }
 
 
+impl Effect {
+    /// Whether the nodes it has yet to draw from are still in `tree`
+    fn there(&self, tree: &Tree) -> bool {
+        match &self.kind {
+            Kind::Blur { effects, .. } => effects.iter().all(|effect| effect.there(tree)),
+            Kind::Pattern { laid, .. } => tree.node(laid.source).is_some(),
+            Kind::Skia { node, .. } => node.is_none_or(|id| tree.node(id).is_some()),
+            Kind::Image { .. } | Kind::Page { .. } => true,
+        }
+    }
+}
+
 /// What's done to a blur's source besides blurring it, in the scene's space
 enum Filter {
     Blur,
@@ -2572,6 +2591,8 @@ enum Kind {
         id: u64,
         m: Matrix,
         cast: Option<Color4f>,
+        /// The node it's drawn from, where it's not all in `draw`
+        node: Option<u32>,
         draw: SkiaDraw,
     },
     /// The page's color as a fill, where the scene's encoding has it
@@ -3500,6 +3521,7 @@ impl<'a> Encoder<'a> {
                 "3D",
                 info.blends,
                 bounds,
+                Some(id),
                 Box::new(move |drawer| {
                     drawer.facing = facing;
                     drawer.draw(id);
@@ -3733,7 +3755,7 @@ impl<'a> Encoder<'a> {
         let plan = self.tree.plan(id);
         if !plan.affine {
             let blends = self.cast.is_none() && self.tree.info(id).blends;
-            return self.fall_back("3D", blends, bounds, Box::new(move |drawer| drawer.draw(id)));
+            return self.fall_back("3D", blends, bounds, Some(id), Box::new(move |drawer| drawer.draw(id)));
         }
         let apart = plan.apart && self.cast.is_none();
         if apart && !self.push(BlendMode::default(), 1.0, bounds) {
@@ -4078,7 +4100,7 @@ impl<'a> Encoder<'a> {
                 None => {
                     let bounds = skia.bounds().with_outset((1.0, 1.0));
                     let (node, paint, skia) = (node.clone(), paint.clone(), skia.clone());
-                    self.fall_back(paint_name(kind), false, bounds, Box::new(move |drawer| drawer.paint(&node, &paint, &skia)))
+                    self.fall_back(paint_name(kind), false, bounds, paint.pattern_source_node_id, Box::new(move |drawer| drawer.paint(&node, &paint, &skia)))
                 }
             };
         }
@@ -4125,7 +4147,7 @@ impl<'a> Encoder<'a> {
             if blended {
                 paint.blend_mode = Some(rt::BlendMode::Normal);
             }
-            self.fall_back(paint_name(kind), blends, bounds, Box::new(move |drawer| drawer.paint(&node, &paint, &skia)));
+            self.fall_back(paint_name(kind), blends, bounds, paint.pattern_source_node_id, Box::new(move |drawer| drawer.paint(&node, &paint, &skia)));
             if blended {
                 self.pop();
             }
@@ -4924,7 +4946,7 @@ impl<'a> Encoder<'a> {
         // Clamped, it's to the node's box, which its frame has to be square
         // to
         if m.has_perspective() || clamp.is_some_and(|(_, space)| !square(&space)) {
-            return self.fall_back("blur", false, bounds, Box::new(move |drawer| drawer.draw(id)));
+            return self.fall_back("blur", false, bounds, Some(id), Box::new(move |drawer| drawer.draw(id)));
         }
         if ext.blur_op_type == Some(rt::BlurOpType::Progressive) {
             return self.progressive(node, child, bounds);
@@ -4947,7 +4969,7 @@ impl<'a> Encoder<'a> {
         }
         let m = self.m;
         if m.has_perspective() {
-            return self.fall_back("glass", false, area, Box::new(move |drawer| drawer.draw(id)));
+            return self.fall_back("glass", false, area, Some(id), Box::new(move |drawer| drawer.draw(id)));
         }
         let ext = node.ext();
         let space = tree::Drawer::effect_space(node);
@@ -5036,7 +5058,7 @@ impl<'a> Encoder<'a> {
         let Some(child) = node.child else { return };
         let m = self.m;
         if m.has_perspective() {
-            return self.fall_back(op_name(node.op), false, bounds, Box::new(move |drawer| drawer.draw(id)));
+            return self.fall_back(op_name(node.op), false, bounds, Some(id), Box::new(move |drawer| drawer.draw(id)));
         }
         let ext = node.ext();
         let space = tree::Drawer::effect_space(node);
@@ -5250,9 +5272,10 @@ impl<'a> Encoder<'a> {
         Some((n - 1, encoding.resources.patches.len() - 1, if own { n - 2 } else { usize::MAX }))
     }
 
-    /// What Skia draws with `draw`, over `bounds` in the current space,
-    /// which each view has it draw onto the atlas at the zoom it's at
-    fn fall_back(&mut self, kind: &'static str, blends: bool, bounds: Rect, draw: SkiaDraw) {
+    /// What Skia draws with `draw`, from `node` where that has it by its id,
+    /// over `bounds` in the current space, which each view has it draw onto
+    /// the atlas at the zoom it's at
+    fn fall_back(&mut self, kind: &'static str, blends: bool, bounds: Rect, node: Option<u32>, draw: SkiaDraw) {
         let _t = timer(8);
         // Drawn alone, it can't mix with what's under it
         if blends {
@@ -5266,7 +5289,7 @@ impl<'a> Encoder<'a> {
         let Some((transform, patch, square)) = self.stand_in(rect) else { return };
         static IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.effects.push(Effect { kind: Kind::Skia { name: kind, id, m: self.m, cast: self.cast, draw }, bounds: rect, transform, patch, square });
+        self.effects.push(Effect { kind: Kind::Skia { name: kind, id, m: self.m, cast: self.cast, node, draw }, bounds: rect, transform, patch, square });
     }
 
     /// Puts `effects`, of a scene with `encoding` that `t` places over
@@ -5776,7 +5799,7 @@ impl<'a> Encoder<'a> {
                     }
                 }
                 Kind::Page { at } => encoding.draw_data[*at] = plan.page.map_or(0, packed),
-                Kind::Skia { name, id, m, cast, draw } => {
+                Kind::Skia { name, id, m, cast, draw, .. } => {
                     let whole = t.transform_rect_bbox(effect.bounds);
                     let shown = whole.intersect(view);
                     if shown.width() <= 0.0 || shown.height() <= 0.0 {

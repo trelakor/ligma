@@ -939,12 +939,12 @@ const ENCODE_ZOOMING: Duration = Duration::from_millis(6);
 const ENCODE_SETTLED: Duration = Duration::from_millis(30);
 
 /// Whether `encoded` is of the unit as it is, `stamp`, with the textures of
-/// the images it draws those Vello has. One Vello can't draw is only of
-/// use at its own level, to fall back to Skia
-fn usable(encoded: &Encoded, stamp: u64, own: bool, images: &HashMap<String, Img>) -> bool {
+/// the images it draws those Vello has, and all it's drawn from in `tree`.
+/// One Vello can't draw is only of use at its own level, to fall back to Skia
+fn usable(encoded: &Encoded, stamp: u64, own: bool, images: &HashMap<String, Img>, tree: &Tree) -> bool {
     encoded.stamp == stamp
         && match &*encoded.made {
-            Ok(fragment) => fragment.pictures.iter().all(|(key, _, id)| images.get(key).is_some_and(|img| img.image.unique_id() as u64 == *id)),
+            Ok(fragment) => fragment.pictures.iter().all(|(key, _, id)| images.get(key).is_some_and(|img| img.image.unique_id() as u64 == *id)) && fragment.there(tree),
             Err(_) => own,
         }
 }
@@ -5257,7 +5257,7 @@ impl Painter {
                         break;
                     }
                     let key = (unit.slot, unit.section, level);
-                    if !fresh && fragments.get(&key).is_some_and(|encoded| usable(encoded, stamp, true, images)) {
+                    if !fresh && fragments.get(&key).is_some_and(|encoded| usable(encoded, stamp, true, images, tree)) {
                         shown.push((index, Some(key)));
                         continue;
                     }
@@ -5272,12 +5272,12 @@ impl Painter {
                                 .map(|(other, any)| ((unit.slot, unit.section, other), any))
                                 .find(|(other, any)| {
                                     fragments.get(other).is_some_and(|encoded| {
-                                        usable(encoded, stamp, false, images) && (*any || matches!(&*encoded.made, Ok(fragment) if fragment.scene.encoding().path_data.len() <= STAND_IN_MOST))
+                                        usable(encoded, stamp, false, images, tree) && (*any || matches!(&*encoded.made, Ok(fragment) if fragment.scene.encoding().path_data.len() <= STAND_IN_MOST))
                                     })
                                 })
                                 .map(|(other, _)| other)
                         });
-                        let short = fragments.get(&(unit.slot, unit.section, level - 1)).is_some_and(|encoded| usable(encoded, stamp, true, images));
+                        let short = fragments.get(&(unit.slot, unit.section, level - 1)).is_some_and(|encoded| usable(encoded, stamp, true, images, tree));
                         jobs.push((shown.len(), near, short));
                     }
                     shown.push((index, None));
