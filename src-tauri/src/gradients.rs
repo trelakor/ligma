@@ -12,8 +12,9 @@
 //! Grain, a switch under the gradient's stops, makes the gradient of
 //! pixels, each one of the colors around it, the nearer more often, so the
 //! colors thin out into each other rather than blur. Amount mixes it with
-//! the smooth gradient and Size sets how big a grain is, in points. Both
-//! kinds have it
+//! the smooth gradient and Size sets how big a grain is, in points, down to
+//! a pixel of the image, which is drawn at up to four times the layer's
+//! size for it. Both kinds have it
 //!
 //! Figma can't draw either, so each is drawn as an image and put in the
 //! paint, which anyone sees, with or without Ligma. What it was made from

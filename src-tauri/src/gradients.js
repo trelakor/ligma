@@ -56,7 +56,7 @@
   };
   const defOf = (node, paint) => (image(paint) ? madeOn(node)[paint.imageHash] ?? null : null);
 
-  const GRAIN = () => ({ on: false, amount: 100, size: 1, seed: (Math.random() * 2 ** 31) | 0 });
+  const GRAIN = () => ({ on: false, amount: 100, size: 0.25, seed: (Math.random() * 2 ** 31) | 0 });
   const grainOf = (grain) => ({ ...GRAIN(), ...(grain && typeof grain === "object" ? grain : {}) });
   // A gradient paint as kept: only what draws it
   const strip = (paint) => ({ type: paint.type, gradientTransform: paint.gradientTransform.map((row) => [...row]), gradientStops: paint.gradientStops.map(({ position, color }) => ({ position, color: { ...color } })) });
@@ -65,12 +65,17 @@
   // ---------- Drawing them ----------
 
   // The most pixels an image gets, and its longest side, as Figma's own
-  // limit. Sharp up to twice the layer's size, for high density screens
+  // limit. Sharp up to twice the layer's size, for high density screens,
+  // and grainy ones up to four times, so a fine grain is a pixel across
+  // rather than a block of them
   const PIXELS = 4_200_000;
   const SIDE = 4096;
   const PREVIEW = 480;
-  const sizeFor = (w, h, maxSide = 0) => {
-    let scale = Math.min(2, Math.sqrt(PIXELS / Math.max(1, w * h)), SIDE / Math.max(1, w, h));
+  const sizeFor = (def, maxSide = 0) => {
+    const { w, h } = def;
+    const grain = def.grain?.on ? grainOf(def.grain) : null;
+    const want = grain ? clamp(1 / Math.max(0.05, grain.size), 2, 4) : 2;
+    let scale = Math.min(want, Math.sqrt(PIXELS / Math.max(1, w * h)), SIDE / Math.max(1, w, h));
     if (maxSide) scale = Math.min(scale, maxSide / Math.max(1, w, h));
     return [Math.max(1, Math.round(w * scale)), Math.max(1, Math.round(h * scale))];
   };
@@ -169,7 +174,7 @@
     const sampler = samplerOf(def);
     const grain = def.grain?.on ? grainOf(def.grain) : null;
     const amount = grain ? clamp(grain.amount, 0, 100) / 100 : 0;
-    const cell = grain ? Math.max(0.25, grain.size) : 1;
+    const cell = grain ? Math.max(0.05, grain.size) : 1;
     const cellsX = def.w / cell;
     const cellsY = def.h / cell;
     const smooth = [0, 0, 0, 0];
@@ -192,7 +197,7 @@
     return data;
   };
   const encode = async (def, maxSide) => {
-    const [width, height] = sizeFor(def.w, def.h, maxSide);
+    const [width, height] = sizeFor(def, maxSide);
     const canvas = new OffscreenCanvas(width, height);
     canvas.getContext("2d").putImageData(new ImageData(draw(def, width, height), width, height), 0, 0);
     return new Uint8Array(await (await canvas.convertToBlob({ type: "image/png" })).arrayBuffer());
@@ -480,7 +485,7 @@
       set(round(get() + by * step * (event.shiftKey ? 10 : 1)), true);
       return true;
     };
-    const digits = step < 1 ? 1 : 0;
+    const digits = step < 0.1 ? 2 : step < 1 ? 1 : 0;
     const field = element("input", { type: "text", className: "value", spellcheck: false, autocomplete: "off" });
     field.setAttribute("aria-label", label);
     const typed = () => {
@@ -535,7 +540,7 @@
   // Grain's own controls, for both kinds of section
   const grainControls = (get, set) => {
     const amount = slider("Amount", { min: 0, max: 100, unit: "%", def: 100 }, () => get().amount, (value, done) => set({ ...get(), amount: value }, done));
-    const size = slider("Size", { min: 0.5, max: 8, step: 0.5, def: 1 }, () => get().size, (value, done) => set({ ...get(), size: value }, done));
+    const size = slider("Size", { min: 0.1, max: 4, step: 0.05, def: 0.25 }, () => get().size, (value, done) => set({ ...get(), size: value }, done));
     const shuffle = element("button", { type: "button", className: "text", textContent: "Shuffle" });
     shuffle.title = "Scatter the grain another way";
     shuffle.addEventListener("click", () => set({ ...get(), seed: (Math.random() * 2 ** 31) | 0 }, true));
