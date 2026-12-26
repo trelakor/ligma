@@ -38,7 +38,6 @@ impl Job {
 #[derive(Default)]
 pub struct Results {
     kept: HashMap<String, Full>,
-    bytes: usize,
     clock: u64,
     /// Runs asked for of what's since changed or gone, not to be run
     pub stale: std::collections::HashSet<String>,
@@ -139,6 +138,14 @@ impl Pixels {
         matches!(self, Pixels::Raw(bytes) | Pixels::Compressed(bytes) if Arc::ptr_eq(bytes, one))
     }
 
+    /// Where they are, which tells them from others
+    fn at(&self) -> usize {
+        match self {
+            Pixels::Raw(bytes) | Pixels::Compressed(bytes) => Arc::as_ptr(bytes) as usize,
+            Pixels::Put(put) => Arc::as_ptr(put) as usize,
+        }
+    }
+
     /// As they are
     fn whole(self) -> Result<Arc<Vec<u8>>, String> {
         let unpacked = |bytes: &[u8]| lz4_flex::decompress_size_prepended(bytes).map(Arc::new).map_err(|error| error.to_string());
@@ -236,15 +243,7 @@ impl Results {
 
     /// Drops what's kept for keys `keep` says no to
     pub fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
-        let mut bytes = self.bytes;
-        self.kept.retain(|key, full| {
-            let kept = keep(key);
-            if !kept {
-                bytes -= full.counted();
-            }
-            kept
-        });
-        self.bytes = bytes;
+        self.kept.retain(|key, _| keep(key));
     }
 
     /// What another node's effects drew from the same as `from`
@@ -279,17 +278,23 @@ impl Results {
     fn put(&mut self, key: &str, mut full: Full) {
         self.clock += 1;
         full.used = self.clock;
-        self.bytes += full.counted();
-        if let Some(old) = self.kept.insert(key.to_string(), full) {
-            self.bytes -= old.counted();
+        let own = full.data.at();
+        self.kept.insert(key.to_string(), full);
+        // Once each, however many nodes share it, as each counted for its own
+        // put out what the others would have shared, to be run again
+        let mut all: HashMap<usize, (u64, usize)> = HashMap::new();
+        for full in self.kept.values() {
+            let (used, _) = all.entry(full.data.at()).or_insert((0, full.counted()));
+            *used = full.used.max(*used);
         }
-        while self.bytes > KEPT_BUDGET && self.kept.len() > 1 {
-            let Some(oldest) = self.kept.iter().filter(|(other, _)| *other != key).min_by_key(|(_, full)| full.used).map(|(key, _)| key.clone()) else {
+        let mut bytes: usize = all.values().map(|(_, counted)| counted).sum();
+        while bytes > KEPT_BUDGET {
+            let Some((&oldest, &(_, counted))) = all.iter().filter(|(at, _)| **at != own).min_by_key(|(_, (used, _))| *used) else {
                 break;
             };
-            if let Some(gone) = self.kept.remove(&oldest) {
-                self.bytes -= gone.counted();
-            }
+            all.remove(&oldest);
+            self.kept.retain(|_, full| full.data.at() != oldest);
+            bytes -= counted;
         }
     }
 }
@@ -650,9 +655,7 @@ fn compress_one(kept: &Kept, older: bool) -> bool {
     let mut results = kept.lock().unwrap();
     // Unless it's been used since
     if results.last_used(&pixels) == used {
-        let Results { kept: all, bytes, .. } = &mut *results;
-        for full in all.values_mut().filter(|full| full.data.is(&pixels)) {
-            *bytes = *bytes - full.counted() + compressed.len();
+        for full in results.kept.values_mut().filter(|full| full.data.is(&pixels)) {
             full.data = Pixels::Compressed(compressed.clone());
         }
     }
@@ -797,7 +800,7 @@ fn dump(job: &Run, what: &str, pixels: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{halve, halvings, halvings_left, told_apart};
+    use super::*;
 
     /// Made smaller on the GPU from what came at any size, it's as big as it
     /// would come: from an odd size it was halved once more, and stayed blurry
@@ -814,6 +817,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// What many nodes share takes the memory of one, and goes for all of
+    /// them once it's the longest unused
+    #[test]
+    fn shared_counts_once() {
+        let mut results = Results::default();
+        let put = |results: &mut Results, key: &str, data: &Pixels| results.put(key, Full { data: data.clone(), from: None, sent: (0, 0), width: 1, height: 1, scale: 1.0, used: 0 });
+        let most = KEPT_BUDGET / 4;
+        let drawn = |by: u8| Pixels::Compressed(Arc::new(vec![by; most]));
+        put(&mut results, "first", &drawn(0));
+        let shared = drawn(1);
+        for node in 0..20 {
+            put(&mut results, &format!("copy {node}"), &shared);
+        }
+        assert_eq!(results.count(), 21, "one went for the copies of another");
+        put(&mut results, "copy 0", &shared);
+        for by in 2..5 {
+            put(&mut results, &format!("other {by}"), &drawn(by));
+        }
+        assert!(!results.has("first") && results.has("copy 0") && results.has("copy 19"), "the longest unused didn't go");
+        put(&mut results, "last", &drawn(5));
+        assert!((0..20).all(|node| !results.has(&format!("copy {node}"))), "some of the copies stayed");
+        assert_eq!((results.count(), results.bytes()[0]), (4, KEPT_BUDGET));
     }
 
     /// One bit off anywhere, or one byte longer, it's another
