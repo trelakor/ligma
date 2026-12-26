@@ -1,33 +1,38 @@
-//! GPU memory each process has on the card, from Windows' `GPU Process
-//! Memory` performance counters, for Ligma's own process, where the native
+//! GPU memory each process has on the card now, as Windows' `GPU Process
+//! Memory(*)\Local Usage` counts it, for Ligma's own process, where the native
 //! renderer draws, and for WebView2's processes under it, where Figma draws.
 //! Not the dedicated figure Task Manager shows, which counts memory meant
 //! for the card whether it's there or not, memory the driver keeps after
 //! it's freed too, and so climbs past what's used after a busy moment
 
-use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use windows::core::w;
-use windows::Win32::System::Performance::{
-    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
-    PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_LARGE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
+use windows::Wdk::Graphics::Direct3D::{
+    D3DKMTCloseAdapter, D3DKMTOpenAdapterFromLuid, D3DKMTQueryVideoMemoryInfo, D3DKMT_CLOSEADAPTER, D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL,
+    D3DKMT_OPENADAPTERFROMLUID, D3DKMT_QUERYVIDEOMEMORYINFO,
 };
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_TIMEOUT};
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, WaitForSingleObject, PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE};
 
-/// The process list is read again after this even if no process started or
-/// stopped using the card
+/// The process list is read again after this even if none of the processes
+/// found has ended, and sooner while none of them uses the card
 const WALK_AGAIN: Duration = Duration::from_secs(30);
+const LOOK_AGAIN: Duration = Duration::from_secs(2);
 
+/// Asked of the driver process by process, which takes microseconds.
+/// Windows' counters go through every process on the card, 20 ms of
+/// processor time each time they're read
 pub struct GpuMemory {
-    query: PDH_HQUERY,
-    local: PDH_HCOUNTER,
-    /// WebView2's processes under Ligma, the processes on the card when
-    /// they were found, and when, as reading the process list takes the
-    /// kernel 10 ms or more on a busy machine
-    under: Vec<u32>,
-    on_card: Vec<u32>,
+    adapters: Vec<u32>,
+    /// WebView2's processes under Ligma, and when they were found, as
+    /// reading the process list takes the kernel 10 ms or more on a busy
+    /// machine
+    under: Vec<Process>,
     walked: Option<Instant>,
 }
+
+struct Process(HANDLE);
 
 // The handles are only used from the thread that samples
 unsafe impl Send for GpuMemory {}
@@ -44,76 +49,116 @@ pub struct Sample {
 
 impl GpuMemory {
     pub fn new() -> Option<Self> {
+        let mut adapters = Vec::new();
         unsafe {
-            let mut query = PDH_HQUERY::default();
-            if PdhOpenQueryW(None, 0, &mut query) != 0 {
-                return None;
+            let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+            for index in 0.. {
+                let Ok(adapter) = factory.EnumAdapters1(index) else { break };
+                let Ok(is) = adapter.GetDesc1() else { continue };
+                if is.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+                    continue;
+                }
+                let mut open = D3DKMT_OPENADAPTERFROMLUID { AdapterLuid: is.AdapterLuid, ..Default::default() };
+                if D3DKMTOpenAdapterFromLuid(&mut open).is_ok() {
+                    adapters.push(open.hAdapter);
+                }
             }
-            let mut local = PDH_HCOUNTER::default();
-            if PdhAddEnglishCounterW(query, w!("\\GPU Process Memory(*)\\Local Usage"), 0, &mut local) != 0 {
-                PdhCloseQuery(query);
-                return None;
-            }
-            PdhCollectQueryData(query);
-            Some(Self { query, local, under: Vec::new(), on_card: Vec::new(), walked: None })
         }
+        (!adapters.is_empty()).then(|| Self { adapters, under: Vec::new(), walked: None })
     }
 
-    /// Bytes on the card by process id
-    fn by_process(&self) -> HashMap<u32, u64> {
-        let mut out = HashMap::new();
-        unsafe {
-            if PdhCollectQueryData(self.query) != 0 {
-                return out;
+    /// Bytes `process` has on the card it has the most on, as a virtual display
+    /// can list the card it's drawn on as another, with the same memory
+    fn of(&self, process: HANDLE) -> u64 {
+        let on = |&adapter: &u32| {
+            let mut info = D3DKMT_QUERYVIDEOMEMORYINFO { hProcess: process, hAdapter: adapter, MemorySegmentGroup: D3DKMT_MEMORY_SEGMENT_GROUP_LOCAL, ..Default::default() };
+            match unsafe { D3DKMTQueryVideoMemoryInfo(&mut info) }.is_ok() {
+                true => info.CurrentUsage,
+                false => 0,
             }
-            let (mut size, mut count) = (0u32, 0u32);
-            if PdhGetFormattedCounterArrayW(self.local, PDH_FMT_LARGE, &mut size, &mut count, None) != PDH_MORE_DATA {
-                return out;
-            }
-            // u64-aligned, as the items hold 64-bit values
-            let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
-            let items = buffer.as_mut_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>();
-            if PdhGetFormattedCounterArrayW(self.local, PDH_FMT_LARGE, &mut size, &mut count, Some(items)) != 0 {
-                return out;
-            }
-            for item in std::slice::from_raw_parts(items, count as usize) {
-                // "pid_1234_luid_0x00000000_0x0000D1B4_phys_0"
-                let name = item.szName.to_string().unwrap_or_default();
-                let Some(pid) = name.strip_prefix("pid_").and_then(|rest| rest.split('_').next()).and_then(|pid| pid.parse().ok()) else {
-                    continue;
-                };
-                *out.entry(pid).or_default() += item.FmtValue.Anonymous.largeValue.max(0) as u64;
-            }
-        }
-        out
+        };
+        self.adapters.iter().map(on).max().unwrap_or(0)
     }
 
     pub fn sample(&mut self) -> Sample {
-        let by_process = self.by_process();
-        let me = std::process::id();
-        let mut on_card: Vec<u32> = by_process.keys().copied().collect();
-        on_card.sort_unstable();
-        // Found again only when a process starts or stops using the card, as
-        // a new WebView2 process does
-        if on_card != self.on_card || self.walked.is_none_or(|at| at.elapsed() > WALK_AGAIN) {
+        let mut webview = self.pages();
+        let since = self.walked.map(|at| at.elapsed());
+        let ended = |Process(process): &Process| unsafe { WaitForSingleObject(*process, 0) } != WAIT_TIMEOUT;
+        if since.is_none_or(|since| since > WALK_AGAIN || (webview == 0 && since > LOOK_AGAIN)) || self.under.iter().any(ended) {
             // From one query of Windows', as Toolhelp's snapshot takes tens
             // of milliseconds
-            self.under = super::monitor::pages(&super::monitor::system_processes(&mut Vec::new(), 0));
-            self.on_card = on_card;
+            let pages = super::monitor::pages(&super::monitor::system_processes(&mut Vec::new(), 0));
+            self.under = pages.into_iter().filter_map(Process::open).collect();
             self.walked = Some(Instant::now());
+            webview = self.pages();
         }
-        Sample {
-            ligma: by_process.get(&me).copied().unwrap_or(0),
-            webview: self.under.iter().filter_map(|pid| by_process.get(pid)).sum(),
+        Sample { ligma: self.of(unsafe { GetCurrentProcess() }), webview }
+    }
+
+    fn pages(&self) -> u64 {
+        self.under.iter().map(|Process(process)| self.of(*process)).sum()
+    }
+}
+
+impl Process {
+    fn open(pid: u32) -> Option<Self> {
+        unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SYNCHRONIZE, false, pid) }.ok().map(Self)
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
         }
     }
 }
 
 impl Drop for GpuMemory {
     fn drop(&mut self) {
-        unsafe {
-            PdhCloseQuery(self.query);
+        for &adapter in &self.adapters {
+            unsafe {
+                let _ = D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER { hAdapter: adapter });
+            }
         }
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12CreateDevice, ID3D12Device, ID3D12Heap, D3D12_HEAP_DESC, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT,
+    };
+
+    /// Memory taken on the card counts as Ligma's own, and no longer once
+    /// it's given back
+    #[test]
+    fn counts_what_is_taken() {
+        let Some(mut memory) = GpuMemory::new() else { return };
+        let mut device: Option<ID3D12Device> = None;
+        if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device) }.is_err() {
+            return;
+        }
+        let device = device.unwrap();
+        let before = memory.sample().ligma;
+        let size = 96 << 20;
+        let properties = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut heap: Option<ID3D12Heap> = None;
+        unsafe { device.CreateHeap(&D3D12_HEAP_DESC { SizeInBytes: size, Properties: properties, ..Default::default() }, &mut heap) }.unwrap();
+        let taken = memory.sample().ligma;
+        // A card of the computer's own memory alone has none it counts here
+        if taken != before {
+            assert!((size * 9 / 10..size * 2).contains(&(taken - before)), "{before} then {taken}");
+            drop(heap);
+            let after = memory.sample().ligma;
+            assert!(after < taken - size / 2, "{taken} then {after} once it's given back");
+        }
+        let started = Instant::now();
+        for _ in 0..100 {
+            memory.sample();
+        }
+        eprintln!("{:.3} ms a sample", started.elapsed().as_secs_f64() * 10.0);
+    }
+}
