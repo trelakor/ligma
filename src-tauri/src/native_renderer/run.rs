@@ -627,6 +627,7 @@ fn pass_on(ctx: &Ctx, overlay: &mut Option<super::overlay::Decoder>, frame: supe
     if !ctx.tree.swap(true, Ordering::Relaxed) {
         super::mark(|| "drawing Figma's render tree".into());
         set_status("Drawing");
+        ctx.tabs.tell();
     }
     // Read even where it's shown already, as the next may refer back to it
     let drawn = overlay.as_mut().and_then(|overlay| overlay.decode(frame.ui(), frame.place(), frame.header.guides.as_deref()));
@@ -1384,15 +1385,38 @@ fn current(ctx: &Ctx) -> Option<Webview> {
     ctx.webview.lock().unwrap().clone()
 }
 
+/// What a tab's looked at again for
+#[derive(Clone, Copy)]
+enum Waits {
+    /// What Ligma's told of, as a tab's first frame is through its ring (see
+    /// `READY`), looked at now and then all the same
+    Told,
+    /// A page that isn't there yet
+    Loads,
+    /// The first frame of a tab that can't share memory, which can't tell
+    Untold,
+}
+
+/// How long till a tab's looked at again, `told` after Ligma was told of
+/// something last
+fn look_again(told: Duration, waits: Waits) -> Duration {
+    let (often, soon) = match waits {
+        Waits::Told => (LULL, 100),
+        Waits::Loads => (Duration::from_secs(10), 100),
+        Waits::Untold => (Duration::from_secs(60), 50),
+    };
+    Duration::from_millis(if told < often { soon } else { 500 })
+}
+
 /// Keeps the mirrored scene in step with the active tab's page
 fn sync(ctx: Arc<Ctx>) {
     let mut mirrored: Option<(String, String)> = None;
     let mut autoran = false;
     let mut told = Instant::now();
-    // Looked at often for a moment after it's told of a tab shown, closed or
-    // loaded again, and seldom else
-    let mut pause = |ctx: &Ctx| {
-        if ctx.tabs.wait(Duration::from_millis(if told.elapsed() < LULL { 100 } else { 500 })) {
+    // Looked at often for a moment after it's told of a tab shown, closed,
+    // loaded again or with frames to hand over, and seldom else
+    let mut pause = |ctx: &Ctx, waits: Waits| {
+        if ctx.tabs.wait(look_again(told.elapsed(), waits)) {
             told = Instant::now();
         }
     };
@@ -1426,7 +1450,7 @@ fn sync(ctx: Arc<Ctx>) {
             *ctx.webview.lock().unwrap() = None;
             mirrored = None;
             TICKS.lock().unwrap().opens(false);
-            pause(&ctx);
+            pause(&ctx, Waits::Told);
             continue;
         };
         // All of it only where it isn't there, as it's tens of kilobytes,
@@ -1441,8 +1465,8 @@ fn sync(ctx: Arc<Ctx>) {
             Some("installed") => mirrored = None,
             _ => {
                 set_status("Waiting for the file to load");
-                TICKS.lock().unwrap().opens(true);
-                sleep(100);
+                TICKS.lock().unwrap().opens(false);
+                pause(&ctx, Waits::Loads);
                 continue;
             }
         }
@@ -1502,13 +1526,14 @@ fn sync(ctx: Arc<Ctx>) {
                 let replaced = ctx.replaced.lock().unwrap().iter().any(|replaced| replaced.label() == file.webview.label());
                 TICKS.lock().unwrap().opens(!replaced);
                 match replaced {
-                    true => pause(&ctx),
+                    true => pause(&ctx, Waits::Told),
                     false => sleep(100),
                 }
                 continue;
             }
             if since < Duration::from_secs(5) {
                 set_status("Waiting for Figma's scene");
+                TICKS.lock().unwrap().opens(true);
                 sleep(50);
                 continue;
             }
@@ -1528,12 +1553,14 @@ fn sync(ctx: Arc<Ctx>) {
                 _ => {
                     set_status("Figma's renderer draws this tab, as Ligma couldn't take over from it");
                     TICKS.lock().unwrap().opens(false);
-                    pause(&ctx);
+                    pause(&ctx, Waits::Told);
                     continue;
                 }
             }
-            TICKS.lock().unwrap().opens(true);
-            sleep(50);
+            // For good in a prototype, or a file with no canvas to show
+            TICKS.lock().unwrap().opens(false);
+            let tells = ctx.unshared.lock().unwrap().as_deref() != Some(file.webview.label());
+            pause(&ctx, if tells { Waits::Told } else { Waits::Untold });
             continue;
         }
         let page = eval_value(&file.webview, "window.__ligmaNative.view()?.page ?? null")
@@ -1746,9 +1773,12 @@ fn changes(ctx: &Ctx, webview: &Webview) -> Result<bool, String> {
 /// doubles, then parts of frames one after another, round, each its length,
 /// its `RING_MORE` and `RING_REST` flags and its bytes, to 8 bytes. A frame
 /// bigger than what's free goes in parts as Ligma reads the ones before. The
-/// header's third number says Ligma's to be told of the next (see `Resting`)
+/// header's third number says Ligma's to be told of the next (see `Resting`),
+/// and its fourth is another once the page has frames to hand over
 const RING_BYTES: usize = 8 << 20;
 const RING_HEADER: usize = 64;
+/// Which of the header's numbers that is
+const READY: usize = 3;
 /// Where there wasn't room for a part before the end, so the next is at the
 /// start
 const RING_WRAP: u32 = u32::MAX;
@@ -1801,6 +1831,13 @@ fn ahead() {
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     }
+}
+
+/// Whether the page at the other end of the ring at `base` has said it has
+/// frames to hand over since `before`
+fn now_ready(base: *mut u8, before: &mut f64) -> bool {
+    let now = unsafe { std::ptr::read_volatile((base as *const f64).add(READY)) };
+    std::mem::replace(before, now) != now
 }
 
 /// What the page writes to a ring
@@ -1906,6 +1943,7 @@ fn read_ring(app: AppHandle, tab: String, ring: crate::webview2::Shared) {
         let capacity = (ring.len - RING_HEADER) as u64;
         let mut partial: Option<Vec<u8>> = None;
         let mut checked = Instant::now();
+        let mut ready = 0.0;
         // Whether the tab's the one drawn, which the others' rings are
         // looked at less often for, as only it sends frames
         let mut drawn = true;
@@ -1929,8 +1967,9 @@ fn read_ring(app: AppHandle, tab: String, ring: crate::webview2::Shared) {
                 let framing = ctx.as_ref().and_then(|ctx| ctx.framing.lock().unwrap().clone());
                 drawn = framing.is_none_or(|(framing, _)| framing == tab);
             }
-            if ctx.is_none() {
-                continue;
+            let Some(ctx) = ctx else { continue };
+            if now_ready(base, &mut ready) {
+                ctx.tabs.tell();
             }
             drop(ctx);
             let came = take_parts(base, capacity, &mut partial, |part| match part {
@@ -3714,6 +3753,28 @@ mod ring {
         assert!(whole.len() == 1 && whole[0] == scene, "the scene isn't as it was sent");
         rooms.dedup();
         assert_eq!(rooms, [scene.len().div_ceil(1024) * 1024], "room made as its parts came");
+    }
+
+    /// A tab with no canvas, as a prototype's, isn't asked about for good as
+    /// often as a file that's opening was
+    #[test]
+    fn a_tab_with_no_frames_is_seldom_asked_about() {
+        for waits in [Waits::Told, Waits::Loads, Waits::Untold] {
+            let (mut told, mut asked) = (Duration::ZERO, 0);
+            while told < Duration::from_secs(600) {
+                told += look_again(told, waits);
+                asked += 1;
+            }
+            assert!(asked < 2500, "asked {asked} times in 10 minutes");
+        }
+        // Ligma's told once it has some, and again as it's loaded again
+        let mut ring = Ring::new(4096);
+        let (base, mut before) = (ring.base(), 0.0);
+        let mut says = |number: f64| {
+            unsafe { *(base as *mut f64).add(READY) = number };
+            [now_ready(base, &mut before), now_ready(base, &mut before)]
+        };
+        assert_eq!([says(0.0), says(1700000000001.0), says(1700000005001.5)], [[false, false], [true, false], [true, false]]);
     }
 
     #[test]

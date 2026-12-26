@@ -518,7 +518,10 @@
       return false;
     }
     hook.frames++;
-    if (hook.frames === 1) handBackUnasked();
+    if (hook.frames === 1) {
+      nowReady();
+      handBackUnasked();
+    }
     const length = forestLength(f.renderTreeForest);
     const edited = changes(f, length);
     if (!hook.toWorker) loading(f, length);
@@ -1036,17 +1039,24 @@ onmessage = async (event) => {
   let shared = null;
   // Once Ligma's not read for RING_WAIT, frames go as requests a while,
   // twice as long each time in a row, from a second up to half a minute
+  // `ready` is another number each time Ligma's to look at the tab, which it
+  // sees where it reads frames, so it needn't ask the page now and then
   let ringRest = 0;
   let ringRested = 0;
+  let ready = performance.timeOrigin;
+  const nowReady = () => {
+    if (shared && hook.frames) shared.positions[3] = ++ready;
+  };
   window.chrome?.webview?.addEventListener("sharedbufferreceived", (event) => {
     if (!event.additionalData?.ligmaFrames) return;
     const buffer = event.getBuffer();
-    const positions = new Float64Array(buffer, 0, 3);
+    const positions = new Float64Array(buffer, 0, 4);
     // Starting from what Ligma has read
     positions[0] = positions[1];
     shared = { positions, bytes: new Uint8Array(buffer, RING_HEADER), view: new DataView(buffer, RING_HEADER), capacity: buffer.byteLength - RING_HEADER };
     ringRest = 0;
     ringRested = 0;
+    nowReady();
   });
   // With nothing written for a while, Ligma stops looking for what is, and
   // says so in the ring's third number. It's told here once something's about

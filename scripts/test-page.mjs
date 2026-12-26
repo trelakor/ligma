@@ -201,7 +201,8 @@ const ok = (value, what) => {
 const CAPACITY = 1 << 20;
 const memory = new ArrayBuffer(CAPACITY + 64);
 tell("sharedbufferreceived", { additionalData: { ligmaFrames: true }, getBuffer: () => memory });
-const positions = new Float64Array(memory, 0, 2);
+const positions = new Float64Array(memory, 0, 4);
+const [, , , unready] = positions;
 const bytes = new Uint8Array(memory, 64);
 const view = new DataView(memory, 64);
 let parts = [];
@@ -263,6 +264,15 @@ await check("a frame reaches Ligma as Figma made it, and is answered as taken", 
   await wait(5);
   const { id, result } = port.answers.at(-1);
   is([id, result.frameApplied, result.lastPresentedSceneGeneration, counts["passed on"]], [2, true, "2", undefined], "the answer");
+});
+await check("Ligma's told where it reads frames once there are some, and again as it shares other memory", async () => {
+  const ready = positions[3];
+  ok(unready === 0 && ready > 0, `${unready} before, ${ready} after`);
+  send(frame());
+  taken();
+  is(positions[3], ready, "with the next frame");
+  tell("sharedbufferreceived", { additionalData: { ligmaFrames: true }, getBuffer: () => memory });
+  ok(positions[3] > ready, "not told again");
 });
 await check("one with a longer header than any before is whole, and so is the next", async () => {
   const released = Array.from({ length: 5000 }, (_, i) => i);

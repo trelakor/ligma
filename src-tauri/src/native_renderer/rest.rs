@@ -104,8 +104,9 @@ impl Ticks {
 /// Which of a ring's header's numbers says that its reader rests, and is to
 /// be told of what's written (see `wake` in page_hook.js)
 const RESTS: usize = 2;
-/// How often a ring at rest is looked at all the same
-const LOOK: Duration = Duration::from_millis(50);
+/// How often a ring at rest is looked at all the same: three of Windows'
+/// ticks, which a wait's rounded up to
+const LOOK: Duration = Duration::from_millis(45);
 
 /// What the reader of a ring does while nothing comes: it looks at it again
 /// and again, as there's no hearing of a write to it, till nothing has for a
