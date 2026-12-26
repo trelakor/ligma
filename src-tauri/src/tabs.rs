@@ -362,6 +362,10 @@ struct Tab {
     /// in the page meanwhile: on macOS WebKit would throw and abort Ligma
     #[serde(skip)]
     suspended: bool,
+    /// How many calls of AI tools use it now, which keep it loaded (see
+    /// `hold`)
+    #[serde(skip)]
+    held: u32,
     /// Label of the window it's in
     #[serde(skip)]
     window: String,
@@ -606,6 +610,7 @@ pub fn restore(app: &AppHandle, settings: &crate::settings::Settings) -> tauri::
                 url,
                 hidden_since: None,
                 suspended: false,
+                held: 0,
                 snapshot: None,
                 crop: None,
                 revealing: false,
@@ -822,6 +827,7 @@ pub fn open(app: &AppHandle, url: Url) -> tauri::Result<()> {
             url: url.clone(),
             hidden_since: None,
             suspended: false,
+            held: 0,
             snapshot: None,
             crop: None,
             revealing: false,
@@ -858,6 +864,7 @@ pub fn open_behind(app: &AppHandle, url: Url, title: &str) -> tauri::Result<()> 
             url,
             hidden_since: Some(Instant::now()),
             suspended: false,
+            held: 0,
             snapshot: None,
             crop: None,
             revealing: false,
@@ -2166,7 +2173,7 @@ pub fn on_process_terminated(webview: &Webview) {
             state.tabs.iter().find(|tab| tab.id == id).map(|tab| (!state.is_active(tab) && !split(tab), tab.hidden_since))
         };
         match hidden {
-            Some((true, since)) => sleep_now(&app, id, since),
+            Some((true, since)) => sleep_now(&app, id, since, true),
             Some((false, _)) => reload(&app, id),
             None => {}
         }
@@ -2570,8 +2577,20 @@ pub fn editor_files(app: &AppHandle) -> Vec<EditorFile> {
     files
 }
 
+/// The tabs with an editor `editor_files` lists, each of them: a file open in
+/// more than one tab has them all
+pub fn editor_tabs(app: &AppHandle) -> Vec<Webview> {
+    let ids: Vec<u32> = {
+        let state = app.state::<Tabs>().inner().0.lock().unwrap();
+        let tabs = state.tabs.iter().filter(|tab| !tab.asleep && !tab.suspended && tab.file_key.is_some());
+        tabs.filter(|tab| matches!(view(&tab.url), "design" | "board" | "slides" | "buzz")).map(|tab| tab.id).collect()
+    };
+    ids.into_iter().filter_map(|id| app.get_webview(&label(id))).collect()
+}
+
 /// A file's tab, whether or not it's loaded, for Ligma's MCP server (see
 /// mcp/)
+#[derive(Clone)]
 pub struct FileTab {
     pub tab: u32,
     pub key: String,
@@ -2613,6 +2632,30 @@ pub fn file_tabs(app: &AppHandle) -> Vec<FileTab> {
     files
 }
 
+/// Keeps a tab loaded while an AI tool uses it
+pub struct Held {
+    app: AppHandle,
+    tab: u32,
+}
+
+/// Until the result is dropped, tab `id` isn't frozen or put to sleep for
+/// being hidden
+pub fn hold(app: &AppHandle, id: u32) -> Held {
+    with_tab(app, id, |tab| tab.held += 1);
+    Held { app: app.clone(), tab: id }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        with_tab(&self.app, self.tab, |tab| tab.held = tab.held.saturating_sub(1));
+    }
+}
+
+/// Whether tab `id` is asleep. None if it's closed
+pub fn is_asleep(app: &AppHandle, id: u32) -> Option<bool> {
+    with_tab(app, id, |tab| tab.asleep)
+}
+
 /// Tabs `wake_hidden` loaded, the longest ago first
 static WOKEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
@@ -2640,11 +2683,21 @@ pub fn wake_hidden(app: &AppHandle, id: u32) -> Result<(), String> {
             crate::webview2::on_shown(&webview);
             #[cfg(target_os = "linux")]
             crate::electron::resume(&webview);
+            #[cfg(not(target_os = "macos"))]
+            crate::keyboard::on_resumed(&webview);
             #[cfg(target_os = "macos")]
             {
                 let app = app.clone();
                 crate::wkwebview::resume(&webview, move || {
                     with_tab(&app, id, |tab| tab.suspended = false);
+                    // On the next turn of the event loop, as in `select`
+                    let main = app.clone();
+                    let _ = main.run_on_main_thread(move || {
+                        if let Some(webview) = scriptable(&app, id) {
+                            crate::three_d::sync(&webview);
+                            crate::keyboard::on_resumed(&webview);
+                        }
+                    });
                 });
             }
         }
@@ -2656,12 +2709,16 @@ pub fn wake_hidden(app: &AppHandle, id: u32) -> Result<(), String> {
         other != id && with_tab(app, other, |tab| !tab.asleep && tab.hidden_since.is_some()) == Some(true)
     });
     if woken.len() >= MAX_WOKEN {
-        let idle = woken.iter().position(|&other| can_rest(app, other));
+        // A frozen one can't answer, and could rest as it was frozen
+        let idle = woken.iter().position(|&other| {
+            let (held, frozen) = with_tab(app, other, |tab| (tab.held > 0, tab.suspended)).unwrap_or_default();
+            !held && (frozen || can_rest(app, other))
+        });
         let idle = idle.ok_or("AI tools are already using as many background files as Ligma keeps loaded. Try again in a minute, or ask the user to select this file's tab.")?;
         let other = woken.remove(idle);
         let since = with_tab(app, other, |tab| tab.hidden_since).flatten();
         if since.is_some() {
-            sleep_now(app, other, since);
+            sleep_now(app, other, since, false);
         }
     }
     let url = with_tab(app, id, |tab| {
@@ -2848,7 +2905,7 @@ pub fn rest_idle(app: &AppHandle) {
             .tabs
             .iter()
             .filter_map(|tab| {
-                let since = tab.hidden_since.filter(|_| !tab.asleep)?;
+                let since = tab.hidden_since.filter(|_| !tab.asleep && tab.held == 0)?;
                 let hidden = now - since;
                 if over_limit(tab.id, since) || sleep_after.is_some_and(|after| hidden >= after) {
                     return Some((tab.id, since, Rest::Sleep, tab.suspended));
@@ -2895,7 +2952,7 @@ fn rest_now(app: &AppHandle, id: u32, since: Instant, rest: Rest) {
     let Some(webview) = app.get_webview(&label(id)) else {
         return;
     };
-    let still_hidden = move |tab: &Tab| tab.hidden_since == Some(since) && !tab.asleep;
+    let still_hidden = move |tab: &Tab| tab.hidden_since == Some(since) && !tab.asleep && tab.held == 0;
     match rest {
         Rest::Suspend => {
             // Marked before freezing, so nothing evals in the page meanwhile
@@ -2915,27 +2972,29 @@ fn rest_now(app: &AppHandle, id: u32, since: Instant, rest: Rest) {
             #[cfg(target_os = "linux")]
             use crate::electron::try_suspend;
             try_suspend(&webview, move |ok| {
-                // Once shown again, `select` owns the flag
+                // Once shown again, `select` owns the flag. Not `still_hidden`,
+                // as an AI tool may hold it by now
                 with_tab(&app, id, |tab| {
-                    if still_hidden(tab) {
+                    if tab.hidden_since == Some(since) && !tab.asleep {
                         tab.suspended = ok;
                     }
                 });
             });
         }
-        Rest::Sleep => sleep_now(app, id, Some(since)),
+        Rest::Sleep => sleep_now(app, id, Some(since), false),
     }
 }
 
 /// Closes tab `id`'s webview, unless it was shown or hidden again since
-/// `since`, its `hidden_since` when it was found due
-fn sleep_now(app: &AppHandle, id: u32, since: Option<Instant>) {
+/// `since`, its `hidden_since` when it was found due, or an AI tool uses it.
+/// `gone`: its page is lost already, so also then
+fn sleep_now(app: &AppHandle, id: u32, since: Option<Instant>, gone: bool) {
     let Some(webview) = app.get_webview(&label(id)) else {
         return;
     };
     let url = webview.url().ok();
     let slept = with_tab(app, id, |tab| {
-        if tab.asleep || tab.hidden_since != since {
+        if tab.asleep || tab.hidden_since != since || (tab.held > 0 && !gone) {
             return false;
         }
         tab.asleep = true;
@@ -2966,14 +3025,14 @@ pub fn sleep_all(app: &AppHandle) {
             continue;
         };
         if suspended {
-            sleep_now(app, id, since);
+            sleep_now(app, id, since, false);
             continue;
         }
         let app = app.clone();
         let _ = webview.eval_with_callback(CAN_REST_JS, move |json| {
             if json == "true" {
                 let app = app.clone();
-                std::thread::spawn(move || sleep_now(&app, id, since));
+                std::thread::spawn(move || sleep_now(&app, id, since, false));
             }
         });
     }

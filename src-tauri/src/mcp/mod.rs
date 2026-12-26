@@ -74,10 +74,8 @@ pub fn apply_settings(app: &AppHandle, settings: &crate::settings::Settings) {
 /// tools are connected (see sidebar.js)
 fn push_sidebar(app: &AppHandle) {
     let script = format!("window.__ligmaMcpSidebar?.({})", json!(status()));
-    for file in crate::tabs::editor_files(app) {
-        if let Some(webview) = crate::tabs::scriptable(app, file.tab) {
-            let _ = webview.eval(&script);
-        }
+    for webview in crate::tabs::editor_tabs(app) {
+        let _ = webview.eval(&script);
     }
 }
 
@@ -125,8 +123,10 @@ fn status() -> Status {
 /// Sends Settings the status if it's another than before
 fn tell_settings(app: &AppHandle) {
     static TOLD: Mutex<Option<Status>> = Mutex::new(None);
+    // Until it's sent, so another call can't send an older one after it
+    let mut told = TOLD.lock().unwrap();
     let status = status();
-    if TOLD.lock().unwrap().replace(status.clone()).as_ref() == Some(&status) {
+    if told.replace(status.clone()).as_ref() == Some(&status) {
         return;
     }
     if let Some(window) = app.get_webview_window(crate::settings::WINDOW) {
@@ -139,12 +139,55 @@ pub async fn get_mcp_status(webview: Webview) -> Option<Status> {
     crate::settings::from_settings_window(&webview).then(status)
 }
 
-/// Replaces the file at `path` in one go
+/// Replaces the file at `path` in one go, or the one it links to. It keeps
+/// who may read it, and a new one is the user's alone
 fn write(path: &std::path::Path, text: &str) -> std::io::Result<()> {
-    let temp = path.with_extension("json.tmp");
+    use std::io::Write;
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder)?;
     }
-    std::fs::write(&temp, text)?;
-    std::fs::rename(&temp, path)
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(format!(".{}.tmp", tasks::random_id()));
+    let temp = path.with_file_name(name);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let written = options.open(&temp).and_then(|mut file| {
+        file.write_all(text.as_bytes())?;
+        #[cfg(unix)]
+        if let Ok(old) = std::fs::metadata(&path) {
+            file.set_permissions(old.permissions())?;
+        }
+        Ok(())
+    });
+    written.and_then(|()| std::fs::rename(&temp, &path)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&temp);
+    })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn writing_keeps_links_and_who_may_read() {
+        let folder = std::env::temp_dir().join(format!("ligma-write-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (file, link) = (folder.join("file.json"), folder.join("link.json"));
+        let mode = |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        super::write(&file, "1").unwrap();
+        assert_eq!(mode(&file), 0o600);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        super::write(&link, "2").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!((std::fs::read_to_string(&file).unwrap().as_str(), mode(&file)), ("2", 0o640));
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 }

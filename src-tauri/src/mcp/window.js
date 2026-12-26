@@ -54,7 +54,7 @@
     const key = keyOf(card);
     if (sent.has(key)) return;
     sent.add(key);
-    signal({ task: card.task, nonce: card.nonce, action, note: notes.get(card.task) ?? "" });
+    signal({ task: card.task, nonce: card.nonce, action, ask: card.ask?.id ?? "", note: notes.get(card.task) ?? "" });
     if (action !== "stop") notes.delete(card.task);
     ticked.delete(card.task);
     render();
@@ -403,6 +403,7 @@
     save.dataset.main = "";
     save.disabled = !picked.length;
     buttons.append(button("guide dismiss", "ligma-task-button", "Dismiss", () => choose([])), save);
+    if (state.guide.error) out.push(element("p", "ligma-task-error", state.guide.error));
     out.push(buttons);
     return out;
   };
@@ -708,7 +709,7 @@
       const [card] = reviews;
       return {
         icon: card.error ? "error" : "edit",
-        title: card.error ?? /changes$/.test(short(card)) ? `${card.client} made ${short(card)}` : `${card.client} edited ${short(card) || "this file"}`,
+        title: card.error ?? (/changes$/.test(short(card)) ? `${card.client} made ${short(card)}` : `${card.client} edited ${short(card) || "this file"}`),
         buttons: [act(card, "undo", "Undo"), act(card, "keep", "Keep", true)],
       };
     }
@@ -1032,10 +1033,11 @@
     // Another file in this tab, or the user's answer is in
     if (next.key !== state.key || !next.guide) editor = null;
     if (next.key !== state.key) called = false;
-    if (answering && next.guide?.saves !== state.guide?.saves) {
+    const saved = next.guide?.saves !== state.guide?.saves;
+    if (answering && (saved || (next.guide?.error ?? null) !== (state.guide?.error ?? null))) {
       clearTimeout(answering);
       answering = 0;
-      editor = null;
+      if (saved) editor = null;
     }
     state = next;
     const live = new Set(next.cards.map(keyOf));

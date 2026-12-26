@@ -18,6 +18,13 @@ const DECLINED_FOR: Duration = Duration::from_secs(60);
 /// Longest wait for Figma to say what a file is
 const FIGMA_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// And to make one, much longer, as giving up on it wouldn't stop it, and an
+/// agent that tries again would make another
+const MAKING_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long the outcome is there for a call that comes back for it
+const DONE_FOR: Duration = Duration::from_secs(120);
+
 /// Asks Figma about a file, or for a new one, with the user's session, in
 /// any page of Figma's that's loaded. As the home page does (dist/home.html)
 const FIGMA_JS: &str = r##"(async ({ key, name, make }) => {
@@ -63,6 +70,25 @@ struct Asked {
     /// Allowed, and opened or being made
     done: Option<Result<Value, String>>,
     at: Instant,
+    /// Calls waiting for it, which all get the outcome
+    waiting: usize,
+    /// One has had the outcome, so the next call starts over
+    told: bool,
+}
+
+impl Asked {
+    fn new() -> Self {
+        Self { allowed: None, done: None, at: Instant::now(), waiting: 0, told: false }
+    }
+
+    /// Whether another call for the same is one of its own
+    fn over(&self) -> bool {
+        match (self.allowed, &self.done) {
+            (Some(false), _) => self.at.elapsed() >= DECLINED_FOR,
+            (_, Some(_)) => self.waiting == 0 && (self.told || self.at.elapsed() >= DONE_FOR),
+            _ => false,
+        }
+    }
 }
 
 /// What the user was asked, by what the agent wants
@@ -79,7 +105,8 @@ fn figma(app: &AppHandle, args: &Value) -> Result<Value, String> {
     let start = format!("window.__ligmaFiles ??= {{}}; ({FIGMA_JS})({args}).then((said) => {{ window.__ligmaFiles[{id:?}] = said; }}); null");
     let take = format!("((said) => {{ if (said) delete window.__ligmaFiles[{id:?}]; return said ?? null; }})(window.__ligmaFiles?.[{id:?}])");
     eval(&page, &start);
-    let until = Instant::now() + FIGMA_TIMEOUT;
+    let makes = args["make"].is_string();
+    let until = Instant::now() + if makes { MAKING_TIMEOUT } else { FIGMA_TIMEOUT };
     while Instant::now() < until {
         std::thread::sleep(Duration::from_millis(100));
         let Some(said) = eval(&page, &take).filter(|said| !said.is_null()) else { continue };
@@ -88,7 +115,12 @@ fn figma(app: &AppHandle, args: &Value) -> Result<Value, String> {
             None => Ok(said),
         };
     }
-    Err("Figma took too long to answer. Try again.".into())
+    Err(if makes {
+        "Figma didn't say whether it made the file. Ask the user to look in their drafts before trying again."
+    } else {
+        "Figma took too long to answer. Try again."
+    }
+    .into())
 }
 
 fn eval(page: &Webview, script: &str) -> Option<Value> {
@@ -157,12 +189,12 @@ pub fn open(app: &AppHandle, caller: &Caller, wanted: &str, new: Option<&str>, n
     };
     let (state, answered) = asked();
     let mut waiting = state.lock().unwrap();
-    waiting.retain(|_, asked| asked.allowed != Some(false) || asked.at.elapsed() < DECLINED_FOR);
+    waiting.retain(|_, asked| !asked.over());
     if !waiting.contains_key(&id) {
         if waiting.values().any(|asked| asked.allowed.is_none()) {
             return Err("Ligma is asking the user about another file. Try again once they've answered.".into());
         }
-        waiting.insert(id.clone(), Asked { allowed: None, done: None, at: Instant::now() });
+        waiting.insert(id.clone(), Asked::new());
         let (app, id) = (app.clone(), id.clone());
         crate::tabs::ask_attention(&app);
         crate::prompt::show_unasked(&app.clone(), &title, message, &["Don't Allow", button], move |choice| {
@@ -170,34 +202,49 @@ pub fn open(app: &AppHandle, caller: &Caller, wanted: &str, new: Option<&str>, n
             std::thread::spawn(move || answer(&app, &id, &args, choice == Some(1)));
         });
     }
-    loop {
-        let Some(found) = waiting.get(&id) else { return Err("Ligma lost track of that. Try again.".into()) };
+    if let Some(asked) = waiting.get_mut(&id) {
+        asked.waiting += 1;
+    }
+    let outcome = loop {
+        let Some(found) = waiting.get_mut(&id) else { return Err("Ligma lost track of that. Try again.".into()) };
         if let Some(done) = found.done.clone() {
-            waiting.remove(&id);
-            return done;
+            found.told = true;
+            break done;
         }
         if found.allowed == Some(false) {
-            return Ok(json!({ "status": "declined", "next": "The user said no. Ask them what they'd like instead." }));
+            break Ok(json!({ "status": "declined", "next": "The user said no. Ask them what they'd like instead." }));
         }
         let left = PATIENCE.saturating_sub(started.elapsed());
         if left.is_zero() {
-            return Ok(json!({ "status": "waiting", "next": "The user hasn't answered yet. Tell them Ligma is asking, then call open_file again with the same arguments." }));
+            let next = if found.allowed.is_none() {
+                "The user hasn't answered yet. Tell them Ligma is asking, then call open_file again with the same arguments."
+            } else {
+                "The user allowed it, and Figma is still at it. Call open_file again with the same arguments, which doesn't start over."
+            };
+            break Ok(json!({ "status": "waiting", "next": next }));
         }
         waiting = answered.wait_timeout(waiting, left).unwrap().0;
+    };
+    if let Some(asked) = waiting.get_mut(&id) {
+        asked.waiting -= 1;
     }
+    outcome
 }
 
 fn answer(app: &AppHandle, id: &str, args: &Value, allowed: bool) {
     let (state, answered) = asked();
     let settle = |allowed: bool, done: Option<Result<Value, String>>| {
         if let Some(asked) = state.lock().unwrap().get_mut(id) {
-            *asked = Asked { allowed: Some(allowed), done, at: Instant::now() };
+            asked.allowed = Some(allowed);
+            asked.done = done;
+            asked.at = Instant::now();
         }
         answered.notify_all();
     };
     if !allowed {
         return settle(false, None);
     }
+    settle(true, None);
     let new = args["make"].is_string();
     let opened = if new { figma(app, args) } else { Ok(args.clone()) }.and_then(|file| {
         let (key, editor) = (file["key"].as_str().unwrap_or_default(), file["editor"].as_str().unwrap_or("design"));
@@ -205,11 +252,54 @@ fn answer(app: &AppHandle, id: &str, args: &Value, allowed: bool) {
         if new {
             super::tasks::trust(app, key);
         }
-        crate::tabs::open_behind(app, url, file["name"].as_str().unwrap_or_default()).map_err(|error| format!("Ligma couldn't open it: {error}"))?;
+        if let Err(error) = crate::tabs::open_behind(app, url, file["name"].as_str().unwrap_or_default()) {
+            // It's made all the same, and another try would make a second
+            if new {
+                return Ok(json!({
+                    "status": "made", "key": key, "name": file["name"],
+                    "next": format!("The file is in the user's drafts, but Ligma couldn't open it: {error}. Call open_file with file set to its key. Don't make another."),
+                }));
+            }
+            return Err(format!("Ligma couldn't open it: {error}"));
+        }
         Ok(json!({
             "status": "open", "key": key, "name": file["name"],
             "next": if new { "It's empty. Propose a task for it, which the user has allowed already unless it deletes." } else { "Read it with get_file." },
         }))
     });
     settle(true, Some(opened));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_stands_for_every_call_that_waited() {
+        let mut asked = Asked::new();
+        assert!(!asked.over());
+        asked.allowed = Some(true);
+        asked.waiting = 2;
+        // Still being made, however long that takes
+        assert!(!asked.over());
+        asked.done = Some(Ok(json!({ "status": "open" })));
+        asked.told = true;
+        asked.waiting = 1;
+        assert!(!asked.over());
+        asked.waiting = 0;
+        assert!(asked.over());
+        // Nobody was there to hear of it yet
+        asked.told = false;
+        assert!(!asked.over());
+    }
+
+    #[test]
+    fn a_no_stands_for_a_while() {
+        let mut asked = Asked { allowed: Some(false), ..Asked::new() };
+        assert!(!asked.over());
+        if let Some(before) = Instant::now().checked_sub(DECLINED_FOR) {
+            asked.at = before;
+            assert!(asked.over());
+        }
+    }
 }

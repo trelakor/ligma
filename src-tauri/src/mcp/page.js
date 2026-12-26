@@ -5,8 +5,11 @@
 // - `start({ id, key, tool, args })` begins a call and returns "ok",
 //   "loading" while file `key` isn't drawn, "unavailable" without a plugin
 //   API, or "closed" once that API is gone for good
+//   A call started twice, as Ligma tries again when it hears nothing, runs
+//   once, and not after `until`, when Ligma has given up on starting it
 // - `take(id)` returns the answer as JSON text once there is one, else null:
-//   `{ result }` or `{ error }`
+//   `{ result }` or `{ error }`. It stays until `done(id)`, as Ligma may not
+//   have got it
 // - `busy()` is true while calls run and shortly after, so the tab isn't
 //   frozen or put to sleep between them
 (() => {
@@ -22,6 +25,7 @@
   const MAX_EXPORT = 40 * 1024 * 1024;
 
   const answers = new Map();
+  const started = new Set();
   let running = 0;
   let lastUsed = 0;
 
@@ -92,8 +96,11 @@
         const variable = await names.variable(paint.boundVariables?.color);
         out.push(variable ? { color, variable } : color);
       } else if (paint.type.startsWith("GRADIENT_")) {
+        const [across, down] = paint.gradientTransform?.[0] ?? [];
+        const angle = paint.type === "GRADIENT_LINEAR" && across !== undefined ? (Math.round((Math.atan2(down, across) * 180) / Math.PI) + 450) % 360 : undefined;
         out.push({
           gradient: paint.type.slice(9).toLowerCase(),
+          ...(angle === undefined ? {} : { angle }),
           stops: paint.gradientStops.map((stop) => `${hex(stop.color, paint.opacity)} ${round(stop.position * 100)}%`),
         });
       } else if (paint.type === "IMAGE") {
@@ -309,6 +316,8 @@
     const roots = [];
     let level = nodes.map((node) => ({ node, into: roots }));
     let count = 0;
+    // Those described and those next in line
+    let listed = level.length;
     for (let at = 0; level.length; at++) {
       const next = [];
       for (const { node, into } of level) {
@@ -319,8 +328,9 @@
         const children = node.type === "TABLE" ? [] : (node.children ?? []);
         if (!children.length) continue;
         const alone = at === 0 && nodes.length === 1;
-        const shown = alone ? children.slice(from, from + MAX_NODES - count) : children;
-        if (at < depth && count + next.length + shown.length <= MAX_NODES) {
+        const shown = alone ? children.slice(from, from + MAX_NODES - listed) : children;
+        if (at < depth && listed + shown.length <= MAX_NODES) {
+          listed += shown.length;
           out.children = [];
           next.push(...shown.map((child) => ({ node: child, into: out.children })));
           if (shown.length < children.length) out.childCount = children.length;
@@ -441,7 +451,8 @@
       const nodes = ids?.length ? await nodesById(figma, ids) : [...figma.currentPage.selection];
       if (!nodes.length) throw new Refused("Nothing is selected in this file. Pass the ids of the layers to read.");
       if (from && nodes.length > 1) throw new Refused("from goes with one layer at a time.");
-      return { nodes: await tree(nodes, depth, lookups(figma), from) };
+      const rest = nodes.splice(MAX_NODES).length;
+      return { nodes: await tree(nodes, depth, lookups(figma), from), ...(rest ? { more: `${rest} more layers aren't shown. Pass fewer at once.` } : {}) };
     },
 
     async find_nodes(figma, { query, types, page, limit = 50 }) {
@@ -621,7 +632,9 @@
   };
 
   window.__ligmaAgent = {
-    start({ id, key, tool, args }) {
+    start({ id, key, tool, args, until }) {
+      if (started.has(id)) return "ok";
+      if (Date.now() > until) return "late";
       // As READY_JS in tabs.rs, and still this file
       const drawn = document.querySelector("canvas") && !document.querySelector('[class*="progress_bar--"]');
       if (location.pathname.split("/")[2] !== key || !drawn) {
@@ -636,6 +649,7 @@
       if (!alive(figma)) return "closed";
       const run = Object.hasOwn(TOOLS, tool) ? TOOLS[tool] : Object.hasOwn(EDITING, tool) ? EDITING[tool] : null;
       const listed = tool === "edit" || run === TOOLS[tool];
+      started.add(id);
       running++;
       lastUsed = Date.now();
       if (listed) logged("start", id, tool, args);
@@ -657,10 +671,10 @@
       return "ok";
     },
     take(id) {
-      if (!answers.has(id)) return null;
-      const answer = answers.get(id);
+      return answers.has(id) ? JSON.stringify(answers.get(id)) : null;
+    },
+    done(id) {
       answers.delete(id);
-      return JSON.stringify(answer);
     },
     busy: () => running > 0 || Date.now() - lastUsed < BUSY_FOR,
   };

@@ -18,7 +18,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -39,6 +39,10 @@ const PUSH_EVERY: Duration = Duration::from_secs(2);
 
 /// Longest an edit may take in the page before it's taken back
 const EDIT_TIME: Duration = Duration::from_secs(15);
+
+/// Longest a call that changes a file takes, below the minute some AI tools
+/// give one. What isn't done by then goes on without it
+const CHANGE_TIME: Duration = Duration::from_secs(50);
 
 /// How long a page that's loading has to open the window it was asked to
 const OPENING: Duration = Duration::from_secs(30);
@@ -68,11 +72,20 @@ struct Area {
 /// Something the user has to answer about a file, beyond the task itself
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 struct Ask {
+    /// The card sends it back, so an answer is never taken for a later ask
+    id: String,
     outside: Vec<Area>,
     /// Layers to delete at once, many counting those in them
     deletes: Vec<Area>,
     count: u64,
+    /// The ids of all of those, which is what the user allows
+    layers: Vec<String>,
+    /// The call that asks
+    call: Call,
 }
+
+/// A connection, and the number of a call on it
+type Call = (u64, u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -96,7 +109,7 @@ struct TaskFile {
     added: Vec<Value>,
     changed: Vec<Value>,
     removed: Vec<Value>,
-    /// Layers the user agreed to delete with many others, and how many went
+    /// Layers the user agreed to delete, each one of them, and how many went
     /// without asking since
     deletes: Vec<String>,
     deleted: u64,
@@ -138,6 +151,9 @@ struct Task {
     /// The launcher's connection, whose end ends the task
     #[serde(skip)]
     connection: u64,
+    /// The call that proposed it
+    #[serde(skip)]
+    call: Call,
     #[serde(skip)]
     used: Option<Instant>,
 }
@@ -156,12 +172,24 @@ struct State {
     /// each time
     #[serde(skip)]
     opening: Option<(String, String, Instant)>,
+    /// Calls being answered, without those their agent cancelled or went away
+    /// during
+    #[serde(skip)]
+    calls: HashSet<Call>,
 }
 
 /// Who makes a call
 pub struct Caller {
     pub client: Option<String>,
     pub connection: u64,
+    /// The launcher's number for the call
+    pub number: u64,
+}
+
+impl Caller {
+    fn call(&self) -> Call {
+        (self.connection, self.number)
+    }
 }
 
 fn shared() -> &'static (Mutex<State>, Condvar) {
@@ -229,7 +257,7 @@ impl TaskFile {
             }
         }
         if !ask.deletes.is_empty() {
-            self.deletes.extend(ask.deletes.into_iter().map(|area| area.id));
+            self.deletes.extend(ask.layers);
             self.deleted = 0;
         }
     }
@@ -345,8 +373,8 @@ impl Task {
         });
         if phase == "asking" {
             card["ask"] = match &file.ask {
-                Some(ask) => json!({ "more": true, "areas": ask.outside, "deletes": ask.deletes, "count": ask.count }),
-                None => json!({ "more": false, "areas": file.areas, "deletes": [], "count": 0, "kinds": self.kinds, "others": others }),
+                Some(ask) => json!({ "id": ask.id, "more": true, "areas": ask.outside, "deletes": ask.deletes, "count": ask.count }),
+                None => json!({ "id": self.id, "more": false, "areas": file.areas, "deletes": [], "count": 0, "kinds": self.kinds, "others": others }),
             };
         }
         Some(card)
@@ -378,6 +406,14 @@ impl State {
     fn answer(&mut self, answer: &Answer) -> Option<Job> {
         let task = self.tasks.iter_mut().find(|task| task.id == answer.task)?;
         let at = task.files.iter().position(|file| file.nonce == answer.nonce)?;
+        // What it asks now. A card drawn before may have asked something else
+        let asks = match &task.files[at].ask {
+            Some(ask) => Some(&ask.id),
+            None => (task.phase == Phase::Asking).then_some(&task.id),
+        };
+        if matches!(answer.action.as_str(), "allow" | "always" | "decline") && asks != Some(&answer.ask) {
+            return None;
+        }
         let note = Some(tidy(&answer.note, 500)).filter(|note| !note.is_empty());
         match answer.action.as_str() {
             "allow" | "always" if task.live() => {
@@ -395,10 +431,8 @@ impl State {
             "decline" if task.live() => {
                 if task.files[at].ask.take().is_some() {
                     task.refused = true;
-                } else if task.phase == Phase::Asking {
-                    task.phase = Phase::Declined;
                 } else {
-                    return None;
+                    task.phase = Phase::Declined;
                 }
                 task.note = note;
             }
@@ -415,16 +449,66 @@ impl State {
                     task: task.id.clone(),
                     key: file.key.clone(),
                     undo,
-                    args: if undo {
-                        json!({ "journal": file.journal, "client": task.client })
-                    } else {
-                        json!({ "ids": file.removed.iter().map(|item| &item["id"]).collect::<Vec<_>>() })
-                    },
                 });
             }
             _ => return None,
         }
         None
+    }
+
+    fn file(&mut self, task: &str, key: &str) -> Option<&mut TaskFile> {
+        self.task(task).ok()?.files.iter_mut().find(|file| file.key == key)
+    }
+
+    /// What `job` needs in the page. Once the file is its to change, as an
+    /// edit under way when the task was stopped still adds to it
+    fn args(&mut self, job: &Job) -> Option<Value> {
+        let client = self.task(&job.task).ok()?.client.clone();
+        let file = self.file(&job.task, &job.key)?;
+        Some(if job.undo {
+            json!({ "journal": file.journal, "client": client })
+        } else {
+            json!({ "ids": file.removed.iter().map(|item| &item["id"]).collect::<Vec<_>>() })
+        })
+    }
+
+    fn settled(&mut self, job: &Job, outcome: Result<Value, String>) {
+        let Some(file) = self.file(&job.task, &job.key) else { return };
+        file.settling = false;
+        match outcome {
+            // What's left of it can still be undone
+            Ok(result) if result["stuck"].as_array().is_some_and(|stuck| !stuck.is_empty()) => {
+                log::warn!("Ligma MCP: couldn't undo all of a task");
+                file.error = Some("Couldn't undo all of it. Try again, or keep what's left.".into());
+            }
+            Ok(_) => {
+                file.settled = Some(if job.undo { Settled::Undone } else { Settled::Kept });
+                // Nothing needs it anymore, and it's large. One entry stays to
+                // tell it had changes
+                file.journal = vec![Value::Null];
+            }
+            Err(error) => {
+                log::warn!("Ligma MCP: couldn't settle a task: {error}");
+                file.error = Some(if job.undo { "Couldn't undo. Try again." } else { "Couldn't finish. Try again." }.into());
+            }
+        }
+    }
+
+    /// The agent gave up on `call`, so what it still asks the user is moot.
+    /// Returns whether it asked anything
+    fn cancel(&mut self, call: Call) -> bool {
+        self.calls.remove(&call);
+        let mut moot = false;
+        for task in &mut self.tasks {
+            if task.phase == Phase::Asking && task.call == call {
+                task.end();
+                moot = true;
+            }
+            for file in &mut task.files {
+                moot |= file.ask.take_if(|ask| ask.call == call).is_some();
+            }
+        }
+        moot
     }
 }
 
@@ -434,14 +518,16 @@ struct Answer {
     nonce: String,
     action: String,
     note: String,
+    /// The id of what the card asked
+    ask: String,
 }
 
 /// Keeping or undoing a file's changes, which the page does
+#[derive(Clone)]
 struct Job {
     task: String,
     key: String,
     undo: bool,
-    args: Value,
 }
 
 // --- The tools ---
@@ -490,6 +576,10 @@ pub fn propose(app: &AppHandle, caller: &Caller, args: &Value, files: &[(&FileTa
     let id = random_id();
     {
         let mut state = lock();
+        // Its agent went away while the file loaded, so nothing would end it
+        if !state.calls.contains(&caller.call()) {
+            return Err(CANCELLED.into());
+        }
         let trusted = task_files.iter().all(|file| state.trusts(&file.key, &kinds, false));
         state.used = true;
         state.prune();
@@ -505,6 +595,7 @@ pub fn propose(app: &AppHandle, caller: &Caller, args: &Value, files: &[(&FileTa
             note: None,
             refused: false,
             connection: caller.connection,
+            call: caller.call(),
             used: Some(Instant::now()),
         });
     }
@@ -537,61 +628,125 @@ fn wait(id: &str, started: Instant) -> Result<Value, String> {
     }
 }
 
-/// Edits and undoing in file `key` take turns
-fn turns(key: &str) -> Arc<Mutex<()>> {
-    static TURNS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
-    TURNS.get_or_init(Mutex::default).lock().unwrap().entry(key.to_owned()).or_default().clone()
+const CANCELLED: &str = "The call was cancelled.";
+
+/// A call began, until `ended` or `cancelled`
+pub fn began(caller: &Caller) {
+    lock().calls.insert(caller.call());
+}
+
+pub fn ended(call: Call) {
+    lock().calls.remove(&call);
+}
+
+pub fn cancelled(app: &AppHandle, connection: u64, number: u64) {
+    if lock().cancel((connection, number)) {
+        changed(app);
+    }
+}
+
+/// Edits and undoing in a file take turns, for as long as this is there
+struct Turn(String);
+
+fn turns() -> &'static (Mutex<HashSet<String>>, Condvar) {
+    static TURNS: OnceLock<(Mutex<HashSet<String>>, Condvar)> = OnceLock::new();
+    TURNS.get_or_init(Default::default)
+}
+
+impl Turn {
+    /// The turn in file `key` once no other has it, or None at `until`
+    fn take(key: &str, until: Instant) -> Option<Self> {
+        let (taken, over) = turns();
+        let left = until.saturating_duration_since(Instant::now());
+        let (mut taken, _) = over.wait_timeout_while(taken.lock().unwrap(), left, |taken| taken.contains(key)).unwrap();
+        taken.insert(key.to_owned()).then(|| Self(key.to_owned()))
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        let (taken, over) = turns();
+        taken.lock().unwrap().remove(&self.0);
+        over.notify_all();
+    }
+}
+
+/// What came of an edit in the page
+enum Edited {
+    Made(Value),
+    /// It goes beyond the task, by what it needs
+    Needs(Value),
+}
+
+/// Takes down what an edit did, for the user to keep or undo
+fn edited(app: &AppHandle, id: &str, key: &str, mut result: Value) -> Result<Edited, String> {
+    match result["needs"].take() {
+        Value::Null => {}
+        needs => return Ok(Edited::Needs(needs)),
+    }
+    let failed = result["failed"].as_str().map(str::to_owned);
+    let answer = json!({ "created": result["created"], "changed": result["changed"], "deleted": result["removed"] });
+    {
+        let mut state = lock();
+        state.task(id)?.used = Some(Instant::now());
+        // Also if the user stopped it meanwhile, to undo it
+        if let Some(file) = state.file(id, key) {
+            file.record(result);
+        }
+    }
+    save(app);
+    changed(app);
+    failed.map_or(Ok(Edited::Made(answer)), Err)
 }
 
 /// `edit`
-pub fn edit(app: &AppHandle, id: &str, file: &FileTab, changes: &Value) -> Result<Value, String> {
+pub fn edit(app: &AppHandle, caller: &Caller, id: &str, file: &FileTab, changes: &Value) -> Result<Value, String> {
     let started = Instant::now();
+    let until = started + CHANGE_TIME;
     loop {
-        let turn = turns(&file.key);
-        let needs = {
-            let _turn = turn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let mut args = {
-                let mut state = lock();
-                let task = state.task(id)?;
-                if task.phase != Phase::Working || task.waiting() {
-                    return Ok(task.report());
-                }
-                task.used = Some(Instant::now());
-                let found = task.files.iter().find(|one| one.key == file.key);
-                let file = found.ok_or("This file isn't in the task. Propose another task for it.")?;
-                json!({ "scope": file.areas, "created": file.created, "deletes": file.deletes, "deleted": file.deleted, "client": task.client })
-            };
-            args["changes"] = changes.clone();
-            // By the clock the page reads too
-            let until = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default() + EDIT_TIME;
-            args["deadline"] = json!(until.as_millis() as u64);
-            let mut result = super::page::run(app, file, "edit", &args)?;
-            match result["needs"].take() {
-                Value::Null => {
-                    let answer = json!({ "created": result["created"], "changed": result["changed"], "deleted": result["removed"] });
-                    {
-                        let mut state = lock();
-                        let task = state.task(id)?;
-                        task.used = Some(Instant::now());
-                        // Also if the user stopped it meanwhile, to undo it
-                        if let Some(file) = task.files.iter_mut().find(|one| one.key == file.key) {
-                            file.record(result);
-                        }
-                    }
-                    save(app);
-                    changed(app);
-                    return Ok(answer);
-                }
-                needs => needs,
+        let turn = Turn::take(&file.key, until).ok_or("Figma is still busy with another change in this file. Try again in a moment.")?;
+        let mut args = {
+            let mut state = lock();
+            // It may have waited long
+            if !state.calls.contains(&caller.call()) {
+                return Err(CANCELLED.into());
             }
+            let task = state.task(id)?;
+            if task.phase != Phase::Working || task.waiting() {
+                return Ok(task.report());
+            }
+            task.used = Some(Instant::now());
+            let found = task.files.iter().find(|one| one.key == file.key);
+            let file = found.ok_or("This file isn't in the task. Propose another task for it.")?;
+            let removed: Vec<&Value> = file.removed.iter().map(|item| &item["id"]).collect();
+            json!({
+                "scope": file.areas, "created": file.created, "removed": removed, "deletes": file.deletes, "deleted": file.deleted,
+                "client": task.client, "time": EDIT_TIME.as_millis() as u64,
+            })
+        };
+        args["changes"] = changes.clone();
+        let (at, task, key) = (app.clone(), id.to_owned(), file.key.clone());
+        let outcome = super::page::change(app, file, "edit", args, until, move |outcome| {
+            let _turn = turn;
+            edited(&at, &task, &key, outcome?)
+        });
+        let needs = match outcome?? {
+            Edited::Made(answer) => return Ok(answer),
+            Edited::Needs(needs) => needs,
         };
         let ask = Ask {
+            id: random_id(),
             outside: serde_json::from_value(needs["outside"].clone()).unwrap_or_default(),
             deletes: serde_json::from_value(needs["deletes"].clone()).unwrap_or_default(),
             count: needs["count"].as_u64().unwrap_or(0),
+            layers: words(&needs["layers"]),
+            call: caller.call(),
         };
         let trusted = {
             let mut state = lock();
+            if !state.calls.contains(&caller.call()) {
+                return Err(CANCELLED.into());
+            }
             let kinds: Vec<Kind> = ask.outside.iter().flat_map(|area| area.kinds.clone()).collect();
             let trusted = state.trusts(&file.key, &kinds, !ask.deletes.is_empty());
             let task = state.task(id)?;
@@ -644,6 +799,7 @@ pub fn finish(app: &AppHandle, id: &str, summary: &str) -> Result<Value, String>
 pub fn disconnected(app: &AppHandle, connection: u64) {
     let ended = {
         let mut state = lock();
+        state.calls.retain(|call| call.0 != connection);
         let mut ended = false;
         for task in state.tasks.iter_mut().filter(|task| task.live() && task.connection == connection) {
             task.end();
@@ -664,7 +820,7 @@ pub fn disconnected(app: &AppHandle, connection: u64) {
 pub fn on_signal(app: &AppHandle, url: &tauri::Url) {
     let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
     let field = |name: &str| query.get(name).cloned().unwrap_or_default();
-    let answer = Answer { task: field("task"), nonce: field("nonce"), action: field("action"), note: field("note") };
+    let answer = Answer { task: field("task"), nonce: field("nonce"), action: field("action"), note: field("note"), ask: field("ask") };
     let app = app.clone();
     // Not from within the webview's own callback
     std::thread::spawn(move || {
@@ -685,36 +841,29 @@ pub fn on_signal(app: &AppHandle, url: &tauri::Url) {
         changed(&app);
         if let Some(job) = job {
             settle(&app, &job);
-            save(&app);
-            changed(&app);
         }
     });
 }
 
 fn settle(app: &AppHandle, job: &Job) {
-    let turn = turns(&job.key);
-    let _turn = turn.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let files = crate::tabs::file_tabs(app);
-    let outcome = match files.iter().find(|file| file.key == job.key) {
-        Some(file) => super::page::run(app, file, if job.undo { "undo" } else { "keep" }, &job.args),
-        None => Err("The file isn't open anymore".into()),
+    let settled = {
+        let (app, job) = (app.clone(), job.clone());
+        move |outcome| {
+            lock().settled(&job, outcome);
+            save(&app);
+            changed(&app);
+        }
     };
-    let mut state = lock();
-    let Ok(task) = state.task(&job.task) else { return };
-    let Some(file) = task.files.iter_mut().find(|file| file.key == job.key) else { return };
-    file.settling = false;
-    match outcome {
-        Ok(_) => {
-            file.settled = Some(if job.undo { Settled::Undone } else { Settled::Kept });
-            // Nothing needs it anymore, and it's large. One entry stays to
-            // tell it had changes
-            file.journal = vec![Value::Null];
-        }
-        Err(error) => {
-            log::warn!("Ligma MCP: couldn't settle a task: {error}");
-            file.error = Some(if job.undo { "Couldn't undo. Try again." } else { "Couldn't finish. Try again." }.into());
-        }
-    }
+    let until = Instant::now() + CHANGE_TIME;
+    let Some(turn) = Turn::take(&job.key, until) else { return settled(Err("another change is still being made".into())) };
+    let Some(args) = lock().args(job) else { return };
+    let files = crate::tabs::file_tabs(app);
+    let Some(file) = files.iter().find(|file| file.key == job.key) else { return settled(Err("the file isn't open anymore".into())) };
+    // The card stays as it is until Figma is done
+    let _ = super::page::change(app, file, if job.undo { "undo" } else { "keep" }, args, until, move |outcome| {
+        settled(outcome);
+        drop(turn);
+    });
 }
 
 /// Tells waiting calls and the tabs that something changed
@@ -867,13 +1016,24 @@ mod tests {
             note: None,
             refused: false,
             connection: 1,
+            call: (1, 1),
             used: None,
         };
         State { tasks: vec![task], ..State::default() }
     }
 
+    /// On the card as it is now
     fn click(state: &mut State, key: &str, action: &str, note: &str) -> Option<Job> {
-        state.answer(&Answer { task: "t".into(), nonce: format!("nonce-{key}"), action: action.into(), note: note.into() })
+        let ask = state.file("t", key).and_then(|file| file.ask.as_ref()).map_or("t".into(), |ask| ask.id.clone());
+        click_old(state, key, action, note, &ask)
+    }
+
+    fn click_old(state: &mut State, key: &str, action: &str, note: &str, ask: &str) -> Option<Job> {
+        state.answer(&Answer { task: "t".into(), nonce: format!("nonce-{key}"), action: action.into(), note: note.into(), ask: ask.into() })
+    }
+
+    fn ask(id: &str) -> Ask {
+        Ask { id: id.into(), outside: vec![area("1:2", &[Kind::Change])], call: (1, 2), ..Ask::default() }
     }
 
     fn edited(ids: [&str; 3]) -> Value {
@@ -912,7 +1072,7 @@ mod tests {
         assert_eq!(declined.tasks[0].phase, Phase::Declined);
 
         let mut further = state(Phase::Working, &["a"]);
-        further.tasks[0].files[0].ask = Some(Ask { outside: vec![area("1:2", &[Kind::Change])], ..Ask::default() });
+        further.tasks[0].files[0].ask = Some(ask("more"));
         assert!(further.tasks[0].waiting());
         click(&mut further, "a", "decline", "");
         assert_eq!(further.tasks[0].report()["status"], "declined_change");
@@ -925,12 +1085,63 @@ mod tests {
         let mut state = state(Phase::Working, &["a"]);
         state.tasks[0].files[0].areas = vec![area("1:1", &[Kind::Change])];
         state.tasks[0].files[0].deleted = 19;
-        state.tasks[0].files[0].ask =
-            Some(Ask { outside: vec![area("1:1", &[Kind::Delete]), area("1:2", &[Kind::Add])], deletes: vec![area("1:3", &[])], count: 40 });
+        state.tasks[0].files[0].ask = Some(Ask {
+            outside: vec![area("1:1", &[Kind::Delete]), area("1:2", &[Kind::Add])],
+            deletes: vec![area("1:3", &[])],
+            count: 40,
+            layers: vec!["1:3".into(), "1:4".into()],
+            ..ask("more")
+        });
         click(&mut state, "a", "allow", "");
         let file = &state.tasks[0].files[0];
         assert_eq!(file.areas, [area("1:1", &[Kind::Change, Kind::Delete]), area("1:2", &[Kind::Add])]);
-        assert_eq!((file.deletes.as_slice(), file.deleted), (["1:3".to_owned()].as_slice(), 0));
+        assert_eq!((file.deletes.as_slice(), file.deleted), (["1:3".to_owned(), "1:4".to_owned()].as_slice(), 0));
+    }
+
+    #[test]
+    fn answers_only_what_the_card_asked() {
+        let mut state = state(Phase::Asking, &["a", "b"]);
+        click(&mut state, "a", "allow", "");
+        state.tasks[0].files[1].ask = Some(ask("later"));
+        // On the first card, still in b's tab
+        for action in ["allow", "always", "decline"] {
+            click_old(&mut state, "b", action, "", "t");
+            assert!(state.tasks[0].waiting() && state.trusted.is_empty(), "{action}");
+        }
+        click_old(&mut state, "b", "allow", "", "later");
+        assert!(!state.tasks[0].waiting());
+        // And not again
+        state.tasks[0].files[1].ask = Some(ask("last"));
+        click_old(&mut state, "b", "allow", "", "later");
+        assert!(state.tasks[0].waiting());
+    }
+
+    #[test]
+    fn a_cancelled_call_asks_nothing() {
+        let mut proposed = state(Phase::Asking, &["a"]);
+        assert!(!proposed.cancel((1, 2)));
+        assert!(!proposed.cancel((2, 1)));
+        assert!(proposed.tasks[0].waiting());
+        assert!(proposed.cancel((1, 1)));
+        assert_eq!(proposed.tasks[0].phase, Phase::Ended);
+
+        let mut working = state(Phase::Working, &["a"]);
+        working.tasks[0].files[0].ask = Some(ask("more"));
+        // The proposal was answered long ago
+        assert!(!working.cancel((1, 1)));
+        assert!(working.cancel((1, 2)));
+        assert!(!working.tasks[0].waiting() && working.tasks[0].live());
+    }
+
+    #[test]
+    fn changes_in_a_file_take_turns() {
+        let soon = || Instant::now() + Duration::from_millis(20);
+        let turn = Turn::take("turns", soon()).unwrap();
+        assert!(Turn::take("turns", soon()).is_none());
+        assert!(Turn::take("another", soon()).is_some());
+        let waiting = std::thread::spawn(|| Turn::take("turns", Instant::now() + Duration::from_secs(10)).is_some());
+        drop(turn);
+        assert!(waiting.join().unwrap());
     }
 
     #[test]
@@ -952,9 +1163,17 @@ mod tests {
         assert_eq!(state.tasks[0].report()["status"], "stopped");
         assert!(state.tasks[0].card(&state.tasks[0].files[1]).is_none());
         let job = click(&mut state, "a", "undo", "").unwrap();
-        assert!(job.undo && job.args["journal"].as_array().unwrap().len() == 1);
         // Not twice
         assert!(click(&mut state, "a", "keep", "").is_none());
+        // With an edit that was still being made as the user stopped it
+        state.tasks[0].files[0].record(edited(["1:4", "1:5", "1:6"]));
+        assert!(job.undo && state.args(&job).unwrap()["journal"].as_array().unwrap().len() == 2);
+        // What Figma wouldn't undo stays to try again
+        state.settled(&job, Ok(json!({ "left": [], "stuck": [{ "id": "1:2" }] })));
+        assert!(state.tasks[0].card(&state.tasks[0].files[0]).unwrap()["error"].as_str().unwrap().contains("all of it"));
+        let job = click(&mut state, "a", "undo", "").unwrap();
+        state.settled(&job, Ok(json!({ "left": [], "stuck": [] })));
+        assert_eq!(state.tasks[0].report()["files"][0]["review"], "undone");
     }
 
     #[test]

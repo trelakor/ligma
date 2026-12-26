@@ -1,20 +1,23 @@
 // The part of page.js that changes files. Ligma only calls it for a task
 // the user allowed (see tasks.rs), with the `scope` they allowed:
 //
-// - `edit({ changes, scope, created, deletes, deleted, deadline })` makes all
-//   the changes or none. Changes beyond the scope aren't made: it returns
+// - `edit({ changes, scope, created, removed, deletes, deleted, time })` makes
+//   all the changes or none. Changes beyond the scope aren't made: it returns
 //   `{ needs }`, for Ligma to ask the user. Otherwise it returns what it did
 //   and a journal entry to undo it with, as plain JSON, so undoing works
-//   after the tab reloads or sleeps
-// - `undo({ journal })` puts back what still is as the edits left it, and
-//   says what it left alone because someone changed it since
+//   after the tab reloads or sleeps. If something can't be put back after a
+//   change that failed, that comes with `failed`, the reason
+// - `undo({ journal })` puts back what still is as the edits left it. It says
+//   what it left alone because someone changed it since, and what Figma
+//   wouldn't put back
 // - `keep({ ids })` removes the layers the task deleted. Until then they're
 //   only hidden, as the plugin API can't bring a removed layer back
 //
 // Properties are written the way `get_nodes` shows them
 ({ Refused, breathe, nodesById, pageOf, isMixed }) => {
   // Layers, those inside them included, a task may delete before it has to
-  // ask about that alone. `deleted` counts those of its earlier edits
+  // ask about that alone. `deleted` counts those of its earlier edits, and
+  // `deletes` has all those the user agreed to
   const MANY = 20;
 
   const exact = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -82,9 +85,31 @@
   // ends are
   const placed = (node) => ["SLIDE_ROW", "SLIDE_GRID"].includes(node.parent?.type) || node.type === "CONNECTOR";
 
+  // How a text without characters looks, as it has no runs to say so
+  const EMPTY = ["fontName", "fontSize", "lineHeight", "letterSpacing", "textCase", "textDecoration", "fills"];
+  const lookOf = (text) => {
+    if (text.characters) return {};
+    const look = {};
+    for (const key of [...EMPTY, "textStyleId", "fillStyleId"]) {
+      const value = read(text, key);
+      if (value !== undefined && value !== "") look[key] = value;
+    }
+    // FigJam's texts have no font until they're written in
+    if (!look.fontName?.family) delete look.fontName;
+    return { look };
+  };
+  // After the characters are gone, as the text takes on what it had
+  const restoreLook = async (figma, text, look) => {
+    if (look.fontName) await loadFonts(figma, [look.fontName]);
+    for (const key of EMPTY) if (look[key] !== undefined && !same(read(text, key), look[key])) text[key] = look[key];
+    if (look.fillStyleId) await text.setFillStyleIdAsync(look.fillStyleId);
+    if (look.textStyleId) await text.setTextStyleIdAsync(look.textStyleId);
+  };
+
   const labelOf = (text) => ({
     characters: text.characters,
     runs: text.characters ? plain(text.getStyledTextSegments(LABEL_RUN.map(([key]) => key))) : [],
+    ...lookOf(text),
   });
 
   const cellsOf = (table) =>
@@ -129,6 +154,7 @@
         autoResize: node.textAutoResize,
         align: node.textAlignHorizontal,
         runs: node.characters ? plain(node.getStyledTextSegments([...RUN.map(([key]) => key), "textStyleId", "fillStyleId"])) : [],
+        ...lookOf(node),
       };
     } else if (node.text?.characters !== undefined) {
       out.label = labelOf(node.text);
@@ -157,9 +183,35 @@
     return out;
   };
 
+  // `promise`, or `why` as an error once it takes too long. Nothing may wait
+  // on Figma for good, as no other edit starts until this one is over
+  const soon = async (promise, why, time = 10000) => {
+    let timer;
+    const late = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Refused(why)), time);
+    });
+    try {
+      return await Promise.race([promise, late]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  // Fonts that didn't load in time, which aren't waited for that long again
+  const slow = new Set();
+  const loadFont = async (figma, font) => {
+    const name = `${font.family} ${font.style}`;
+    try {
+      await soon(figma.loadFontAsync(font), `The font ${name} took too long to load`, slow.has(name) ? 1000 : undefined);
+      slow.delete(name);
+    } catch (error) {
+      if (error instanceof Refused) slow.add(name);
+      throw error;
+    }
+  };
   const loadFonts = async (figma, fonts) => {
     const wanted = new Map(fonts.map((font) => [JSON.stringify(font), font]));
-    await Promise.all([...wanted.values()].map((font) => figma.loadFontAsync(font)));
+    await Promise.all([...wanted.values()].map((font) => loadFont(figma, font)));
   };
 
   const loadOwnFonts = async (figma, node) => {
@@ -172,6 +224,7 @@
     await loadFonts(figma, before.runs.map((run) => run.fontName));
     text.characters = before.characters;
     for (const run of before.runs) for (const [name, set] of LABEL_RUN) if (run[name] !== undefined) text[set](run.start, run.end, run[name]);
+    if (before.look) await restoreLook(figma, text, before.look);
   };
 
   const GEOMETRY = ["rotation", "width", "height", "x", "y"];
@@ -205,6 +258,7 @@
             if (run.fillStyleId) await node.setRangeFillStyleIdAsync(run.start, run.end, run.fillStyleId);
             if (run.textStyleId) await node.setRangeTextStyleIdAsync(run.start, run.end, run.textStyleId);
           }
+          if (value.look) await restoreLook(figma, node, value.look);
         } else if (key === "label") {
           await restoreLabel(figma, node.text, value);
         } else if (key === "cells") {
@@ -284,20 +338,95 @@
     node.remove();
   };
 
-  // Undoes one entry. `careful` leaves alone what changed since, and
-  // `made` has every layer the task made
-  const revert = async (figma, entry, careful, made = new Set(entry.made)) => {
+  // What someone may have changed in a layer a task made, in short. Leaves
+  // out moving and resizing it, and what follows from a style, a variable or
+  // a component, which change without it
+  const MOVES = [...GEOMETRY, "cell", "layoutSizingHorizontal", "layoutSizingVertical"];
+  const TYPE = ["fontName", "fontSize", "lineHeight", "letterSpacing", "textCase", "textDecoration", "listOptions", "indentation", "hyperlink"];
+  const markOf = (node) => {
+    const look = snapshot(node);
+    // Figma may report no references for a moment after a component changes
+    for (const key of [...MOVES, "references", ...Object.keys(look.bound)]) delete look[key];
+    if (look.bound.topLeftRadius) for (const key of Object.keys(look)) if (/radius$/i.test(key)) delete look[key];
+    for (const [key] of STYLED) if (look[key]?.style) look[key] = look[key].style;
+    for (const key of ENDS) if (look[key]?.position) delete look[key].position;
+    if (look.text) {
+      delete look.text.autoResize;
+      for (const run of [...look.text.runs, look.text.look ?? {}]) {
+        if (run.textStyleId) for (const key of TYPE) delete run[key];
+        if (run.fillStyleId) delete run.fills;
+      }
+    }
+    if (node.type === "INSTANCE") {
+      const { name, visible, properties } = look;
+      const own = plain(node.overrides ?? []).map(({ id, overriddenFields }) => [id, [...overriddenFields].sort()]);
+      return digest({ name, visible, properties, own: own.sort() });
+    }
+    return digest(look);
+  };
+  const digest = (value) => {
+    const text = JSON.stringify(value, (_, one) => {
+      if (typeof one === "number") return Math.round(one * 100) / 100;
+      if (!one?.boundVariables?.color) return one;
+      const { color: _color, ...rest } = one;
+      return rest;
+    });
+    let [a, b] = [0xdeadbeef, 0x41c6ce57];
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      a = Math.imul(a ^ code, 2654435761);
+      b = Math.imul(b ^ code, 1597334677);
+    }
+    return `${(a >>> 0).toString(36)}${(b >>> 0).toString(36)}`;
+  };
+
+  // Whether `id` comes after the same layers as in `order`, of those still
+  // there
+  const inPlace = (id, order, children) => {
+    const known = new Set(order);
+    const now = children.map((one) => one.id).filter((one) => known.has(one));
+    const there = new Set(now);
+    const was = order.filter((one) => there.has(one));
+    return exact(was.slice(0, was.indexOf(id)).sort(), now.slice(0, now.indexOf(id)).sort());
+  };
+
+  // Undoes one entry. `careful` leaves alone what changed since. `made` has
+  // every layer the task made, and `kept` what a later entry found changed,
+  // as `id key`. Returns what it left alone, and what Figma wouldn't put back
+  const revert = async (figma, entry, careful, made = new Set(entry.made), kept = new Set()) => {
     const left = new Map();
+    const stuck = new Map();
     const nodes = new Map();
     // As undoing starts, before putting one layer back moves those in it
     const found = new Map();
-    for (const { id } of entry.nodes) {
+    const strayed = new Set();
+    for (const { id, before, after, place } of entry.nodes) {
       const node = await figma.getNodeByIdAsync(id);
       // Someone removed it since, which stands
       if (!node || node.removed) continue;
       await pageOf(node)?.loadAsync?.();
       nodes.set(id, node);
-      found.set(id, snapshot(node));
+      const was = snapshot(node);
+      found.set(id, was);
+      if (!careful) continue;
+      for (const key of Object.keys(before)) {
+        // Back as it was before this edit though the edit changed it, so
+        // someone put it there. Earlier edits aren't to change it either
+        if (exact(before[key], after[key]) || same(was[key], after[key])) continue;
+        if (key === "references" && was[key] === undefined) continue;
+        kept.add(`${id} ${key}`);
+        left.set(id, named(node));
+      }
+      const order = entry.placed?.[place?.now];
+      if (order && !place.follows && node.parent?.id === place.now && !inPlace(id, order, node.parent.children)) strayed.add(id);
+    }
+    // Before anything is put back too, as that may change these
+    const changed = new Set();
+    for (const [id, mark] of careful ? Object.entries(entry.marks ?? {}) : []) {
+      const node = await figma.getNodeByIdAsync(id);
+      if (!node || node.removed) continue;
+      await pageOf(node)?.loadAsync?.();
+      if (markOf(node) !== mark) changed.add(id);
     }
     const failed = [];
     // Puts back those of the changed properties `picked` takes
@@ -307,17 +436,10 @@
         if (!node || node.removed) continue;
         const now = snapshot(node);
         const keys = Object.keys(before).filter((key) => {
-          if (!picked(key) || exact(before[key], now[key])) return false;
-          // A size or place that followed from the edit has no value after it
-          const was = found.get(id)[key];
+          if (!picked(key) || exact(before[key], now[key]) || kept.has(`${id} ${key}`)) return false;
           // Not the edit's, unless undoing it changed it, as moving a slide
           // back takes its transition
-          if (exact(before[key], after[key]) && exact(was, now[key])) return false;
-          if (careful && after[key] !== undefined && was !== undefined && !same(was, after[key])) {
-            left.set(id, named(node));
-            return false;
-          }
-          return true;
+          return !(exact(before[key], after[key]) && exact(found.get(id)[key], now[key]));
         });
         for (const key of await restore(figma, node, before, keys)) failed.push({ id, node, key, value: before[key] });
       }
@@ -329,9 +451,9 @@
     const moved = [];
     for (const { id, place } of entry.nodes) {
       const node = nodes.get(id);
-      if (!node || !place) continue;
+      if (!node || node.removed || !place) continue;
       const parent = await figma.getNodeByIdAsync(place.parent);
-      if (!parent || parent.removed || (careful && node.parent?.id !== place.now && node.parent !== parent)) {
+      if (!parent || parent.removed || strayed.has(id) || (careful && node.parent?.id !== place.now && node.parent !== parent)) {
         left.set(id, named(node));
         continue;
       }
@@ -343,7 +465,7 @@
       const node = await figma.getNodeByIdAsync(id);
       // Goes with the layer it's in
       if (!node || node.removed || made.has(node.parent?.id)) continue;
-      if (careful && within(node).some((one) => !made.has(one.id))) left.set(id, named(node));
+      if (careful && within(node).some((one) => !made.has(one.id) || changed.has(one.id))) left.set(id, named(node));
       else await removeNode(figma, node);
     }
     // Each after the layer it came after, so in the order they were in.
@@ -354,13 +476,18 @@
       const others = parent.children.filter((one) => one !== node);
       parent.insertChild(others.findLastIndex((one) => earlier.has(one.id)) + 1, node);
     }
-    // Sizes and places last, as layouts decide them
-    await putBack((key) => !ENDS.includes(key) && !GEOMETRY.includes(key));
-    await putBack((key) => GEOMETRY.includes(key));
+    // Sizes and places last, as layouts decide them. Twice, as resizing a Buzz
+    // asset scales the strokes and effects in it
+    for (let i = 0; i < 2; i++) {
+      await putBack((key) => !ENDS.includes(key) && !GEOMETRY.includes(key));
+      await putBack((key) => GEOMETRY.includes(key));
+    }
     // What Figma wouldn't take may have followed from the rest
-    for (const { id, node, key, value } of failed) if (!node.removed && !same(snapshot(node)[key], value)) left.set(id, named(node));
-    for (const one of await library.revert(figma, entry, careful)) left.set(one.id, one);
-    return [...left.values()];
+    for (const { id, node, key, value } of failed) if (!node.removed && !same(snapshot(node)[key], value)) stuck.set(id, named(node));
+    const things = await library.revert(figma, entry, careful, kept);
+    for (const one of things.left) left.set(one.id, one);
+    for (const one of things.stuck) stuck.set(one.id, one);
+    return { left: [...left.values()], stuck: [...stuck.values()] };
   };
 
   // --- Reading what the agent wrote ---
@@ -389,7 +516,10 @@
     const styles = new Map();
     return {
       // One was made or renamed since
-      forget: () => (variables = null),
+      forget() {
+        variables = null;
+        styles.clear();
+      },
       async variable(name) {
         if (!figma.variables) throw new Refused("This editor has no variables");
         if (/^VariableID:/.test(name)) {
@@ -422,16 +552,10 @@
   };
 
   const fetchImage = async (figma, link) => {
-    let timer;
-    const late = new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new Refused(`${link} took too long to load`)), 10000);
-    });
     try {
-      return (await Promise.race([figma.createImageAsync(link), late])).hash;
+      return (await soon(figma.createImageAsync(link), `${link} took too long to load`)).hash;
     } catch (error) {
       throw error instanceof Refused ? error : new Refused(`Figma couldn't load the image ${link}: ${error?.message ?? error}`);
-    } finally {
-      clearTimeout(timer);
     }
   };
 
@@ -439,6 +563,7 @@
     if (value === null) return [];
     const paints = [];
     for (const item of Array.isArray(value) ? value : [value]) {
+      find.inTime();
       if (typeof item === "string") {
         const { a, ...rgb } = color(item);
         paints.push({ type: "SOLID", color: rgb, opacity: a });
@@ -562,7 +687,7 @@
     if (!label.characters) return;
     if (text.font !== undefined) {
       const font = await find.font(text.font);
-      await figma.loadFontAsync(font);
+      await loadFont(figma, font);
       label.fontName = font;
     }
     if (text.size !== undefined) label.fontSize = number("size", text.size);
@@ -572,18 +697,19 @@
   const RUN_LOOKS = ["text", "font", "size", "lineHeight", "letterSpacing", "color", "style", "case", "decoration", "link"];
   const CASES = { none: "ORIGINAL", upper: "UPPER", lower: "LOWER", title: "TITLE", small_caps: "SMALL_CAPS" };
   const setLook = async (figma, node, look, start, end, find) => {
+    find.inTime();
     // An empty text only has the look of all of it
     const all = start === 0 && end === node.characters.length;
     if (!all && start === end) return;
     const put = (field, value) => (all ? (node[field] = value) : node[`setRange${field[0].toUpperCase()}${field.slice(1)}`](start, end, value));
     if (look.font !== undefined) {
       const font = await find.font(look.font);
-      await figma.loadFontAsync(font);
+      await loadFont(figma, font);
       put("fontName", font);
     }
     if (look.style !== undefined) {
       const style = await find.style(look.style, "Text");
-      await figma.loadFontAsync(style.fontName);
+      await loadFont(figma, style.fontName);
       if (all) await node.setTextStyleIdAsync(style.id);
       else await node.setRangeTextStyleIdAsync(start, end, style.id);
     }
@@ -679,6 +805,7 @@
     for (const [row, values] of cells.entries()) {
       for (const [column, value] of values.entries()) {
         if (value === null) continue;
+        find.inTime();
         const cell = node.cellAt(row, column);
         const { fills, ...text } = typeof value === "object" ? value : { text: value };
         if (Object.keys(text).length) await setLabel(figma, cell.text, text, find);
@@ -932,6 +1059,9 @@
     COMPONENT_SET: (figma, layers, parent) => figma.combineAsVariants(layers, parent),
   };
 
+  // What Figma removes once nothing is left in it
+  const HOLDERS = ["GROUP", "BOOLEAN_OPERATION", "COMPONENT_SET", "SLIDE_ROW"];
+
   const make = async (figma, op, parent, find) => {
     const type = String(op.type ?? (op.children ? "FRAME" : "")).toUpperCase();
     if (type === "INSTANCE") {
@@ -956,7 +1086,12 @@
       for (const id of Array.isArray(op.of) ? op.of : []) layers.push(await find.layer(id, "of"));
       if (!layers.length) throw new Refused(`A ${type} needs of, the ids of the layers to join`);
       if (type === "COMPONENT_SET" && !layers.every((layer) => layer.type === "COMPONENT")) throw new Refused("A COMPONENT_SET is made of COMPONENTs, each named by its variant, such as \"Size=Small, State=Hover\"");
-      for (const layer of layers) find.touch(layer, true);
+      if (op.layers !== undefined) throw new Refused("layers is for a COPY. Change the layers themselves with set.");
+      // Figma removes a group with its last layer
+      const joined = new Set(layers);
+      const emptied = layers.map((layer) => layer.parent).find((one) => one !== parent && HOLDERS.includes(one.type) && one.children.every((child) => joined.has(child)));
+      if (emptied) throw new Refused(`Those are all the layers in ${emptied.name}, which would go with them. Join ${emptied.name} itself, or leave out parent.`);
+      find.join(layers);
       return JOINS[type](figma, layers, layers[0].parent);
     }
     if (type === "ROW") {
@@ -984,8 +1119,13 @@
   // What a task makes that isn't a layer, and where the user allows it
   const placeOf = (op) => ({ PAGE: PAGES, VARIABLE: library.AREA, STYLE: library.AREA })[String(op.type).toUpperCase()];
 
-  const edit = async (figma, { changes, scope, created, deletes, deleted, deadline }) => {
+  const edit = async (figma, { changes, scope, created, removed: earlier = [], deletes, deleted, time }) => {
     const find = finders(figma);
+    const deadline = Date.now() + time;
+    const inTime = () => {
+      if (Date.now() > deadline) throw new Refused("That took too long. Send fewer changes at once.");
+    };
+    find.inTime = inTime;
     const allowed = new Map(scope.map(({ id, kinds }) => [id, new Set(kinds)]));
     const own = new Set(created);
     // Where layers go without a parent, if the user allowed one place
@@ -1029,15 +1169,30 @@
     };
     const doomed = [];
     const doomedThings = [];
+    // Layers that `op`, or anything made in it, joins. Joining those of
+    // different parents moves them to the first one's
+    const checkJoins = async (op, top) => {
+      if (Array.isArray(op.of)) {
+        const layers = [];
+        for (const id of op.of) if (!isRef(id)) layers.push(await lookUp(id, "of"));
+        for (const layer of layers) check(layer, "change");
+        if (top) {
+          const parent = op.parent === undefined ? (isRef(op.of[0]) ? null : layers[0]?.parent) : isRef(op.parent) ? null : await lookUp(op.parent, "parent");
+          if (parent && layers.some((layer) => layer.parent !== parent)) check(parent, "add");
+        }
+      }
+      for (const child of Array.isArray(op.children) ? op.children : []) await checkJoins(child, false);
+    };
     // What a task's own layer would take with it that isn't its own
     const others = (node) => within(node).filter((one) => !own.has(one.id));
     const isRef = (id) => typeof id === "string" && id.startsWith("$");
     for (const [i, op] of changes.entries()) {
       try {
+        if (op.op === "create") await checkJoins(op, !placeOf(op));
         if (op.op === "create" && placeOf(op)) {
           checkPlace(placeOf(op), "add");
         } else if (op.op === "create" && Array.isArray(op.of)) {
-          for (const id of op.of) if (!isRef(id)) check(await lookUp(id, "of"), "change");
+          // Checked with those in it
         } else if (op.op === "set" && library.isOne(op.node)) {
           if (!own.has((await lookUp(op.node, "node")).id)) checkPlace(library.AREA, "change");
         } else if (op.op === "create") {
@@ -1069,13 +1224,20 @@
         throw error instanceof Refused ? new Refused(`Nothing was changed. Change ${i + 1}: ${error.message}`) : error;
       }
     }
-    const count = doomed.reduce((sum, node) => sum + within(node).length, 0) + doomedThings.length;
     const agreed = new Set(deletes);
-    const asks = [...doomed.map(named), ...doomedThings.map(library.named)];
-    const many = count + deleted > MANY && asks.some((one) => !agreed.has(one.id));
-    if (outside.size || many) {
-      return { needs: { outside: [...outside.values()], deletes: many ? asks : [], count: many ? count : 0 } };
-    }
+    // What deleting `gone` takes with it that isn't the task's own, and what
+    // to ask the user about it, if that's many they haven't agreed to
+    const toll = (gone) => {
+      const ids = new Set();
+      for (const one of gone) for (const { id } of library.isOne(one.id) ? [one] : within(one)) if (!own.has(id)) ids.add(id);
+      const fresh = [...ids].filter((id) => !agreed.has(id)).length;
+      return { ids, fresh, many: fresh > 0 && fresh + deleted > MANY };
+    };
+    const needs = (gone, { ids, many }) => ({
+      needs: { outside: [...outside.values()], deletes: many ? gone.map((one) => (library.isOne(one.id) ? library.named(one) : named(one))) : [], layers: many ? [...ids] : [], count: many ? ids.size : 0 },
+    });
+    const planned = toll([...doomed, ...doomedThings]);
+    if (outside.size || planned.many) return needs([...doomed, ...doomedThings], planned);
 
     const before = new Set(own);
     const going = new Set(doomed.map((node) => node.id));
@@ -1088,10 +1250,21 @@
       if (moves) ordered(node.parent);
       if (made.has(node.id)) return;
       const entry = touched.get(node.id) ?? { node, before: snapshot(node) };
-      if (moves && !entry.place) entry.place = { parent: node.parent.id, ...(follows ? { follows } : {}) };
+      if (moves && !entry.place) {
+        entry.place = { parent: node.parent.id, ...(follows ? { follows } : {}) };
+        entry.from = node.parent;
+      }
       touched.set(node.id, entry);
     };
     find.touch = touch;
+    // Layers that were there before and went into one the task makes
+    const foreign = new Set();
+    find.join = (layers) => {
+      for (const layer of layers) {
+        touch(layer, true);
+        for (const one of within(layer)) if (!made.has(one.id)) foreign.add(one.id);
+      }
+    };
     // The same for variables, collections and styles
     const things = new Map();
     const madeThings = [];
@@ -1109,8 +1282,18 @@
     const gone = [];
     const answer = [];
 
+    // What the task deleted is only hidden until the user keeps that, and
+    // takes all that's in it along
+    const deletedBefore = new Set(earlier);
+    const checkThere = (parent) => {
+      for (let at = parent; at; at = at.parent) {
+        if (hidden.has(at.id) || (deletedBefore.has(at.id) && at.visible !== true)) throw new Refused(`${at.name} was deleted by this task, so nothing can go in it`);
+      }
+    };
+
     // Rows go in the grid of Slides and Buzz, and slides and assets in rows
     const put = (node, parent, index) => {
+      checkThere(parent);
       const laidOut = node.type === "SLIDE" || (window.figma.editorType === "buzz" && isAsset(node));
       if (node.type === "SLIDE_ROW") {
         if (parent.type === "PAGE") parent = gridOf(parent);
@@ -1135,6 +1318,7 @@
     };
 
     const create = async (op, parent, top) => {
+      inTime();
       if (Array.isArray(op.of) && !parent) parent = (await lookUp(op.of[0], "of")).parent;
       const node = await make(figma, op, parent, find);
       const joins = Array.isArray(op.of);
@@ -1152,8 +1336,8 @@
       // Before anything can fail, so it's taken back with the rest
       if (top) roots.push(node.id);
       const claim = () => {
-        // What it joins was there before, unless the task made that too
-        for (const one of joins ? [node] : within(node)) {
+        for (const one of within(node)) {
+          if (foreign.has(one.id)) continue;
           made.add(one.id);
           own.add(one.id);
         }
@@ -1208,22 +1392,54 @@
       return page;
     };
 
-    const inTime = () => {
-      if (Date.now() > deadline) throw new Refused("That took too long. Send fewer changes at once.");
-    };
-
-    const entry = () => ({
-      orders,
-      made: [...made],
-      madeThings,
-      things: [...things.values()].map(({ one, before }) => ({ id: one.id, before, after: library.snapshot(one) })),
-      nodes: [...touched.values()].map(({ node, before, place }) => ({
-        id: node.id,
+    const entry = async () => {
+      const nodes = [...touched].map(([id, { node, before, place }]) => ({
+        id,
         before,
         after: node.removed ? {} : snapshot(node),
-        ...(place ? { place: { ...place, now: node.parent?.id } } : {}),
-      })),
-    });
+        ...(place ? { place: { ...place, now: node.removed ? undefined : node.parent?.id } } : {}),
+      }));
+      // The order in the parents they went to, and what's made as it is now,
+      // to tell what someone changes later
+      const placed = {};
+      for (const [, { node, place }] of touched) if (place && !node.removed && node.parent) placed[node.parent.id] ??= node.parent.children.map((one) => one.id);
+      const marks = {};
+      for (const id of made) {
+        const node = await figma.getNodeByIdAsync(id);
+        if (node && !node.removed) marks[id] = markOf(node);
+      }
+      return { orders, placed, made: [...made], marks, nodes, ...(await library.entry(figma, things, madeThings)) };
+    };
+
+    // Whether the user allowed deleting `node`, from where it was before this
+    // edit moved it
+    const mayDelete = (node) => {
+      for (let at = node; at && !at.removed; at = touched.get(at.id)?.from ?? at.parent) if (own.has(at.id) ? at === node : allowed.get(at.id)?.has("delete")) return true;
+      return false;
+    };
+
+    // Takes the whole edit back. If Figma won't let it, what's left of it is
+    // the task's to undo, as any other change
+    const takeBack = async (why, quietly) => {
+      const { left, stuck } = await revert(figma, await entry(), false);
+      const stayed = [...left, ...stuck];
+      if (!stayed.length) {
+        if (quietly) return null;
+        throw new Refused(`Nothing was changed. ${why}`);
+      }
+      const journal = await entry();
+      journal.made = journal.made.filter((id) => journal.marks[id]);
+      return {
+        journal,
+        added: [],
+        changed: stayed,
+        removed: [],
+        removedCount: 0,
+        gone: [],
+        made: [...journal.made, ...madeThings],
+        failed: `${why}. Taking the changes back didn't work for ${stayed.map((one) => `${one.name} (${one.id})`).slice(0, 10).join(", ")}, so look at the file with get_nodes before going on.`,
+      };
+    };
 
     let at = 0;
     try {
@@ -1247,6 +1463,7 @@
         } else if (op.op === "set") {
           const node = await lookUp(op.node, "node");
           const { op: _, node: __, ...props } = op;
+          if (props.hidden !== undefined && (hidden.has(node.id) || (deletedBefore.has(node.id) && node.visible !== true))) throw new Refused(`${node.name} was deleted by this task. The user can undo that.`);
           // Figma puts a connector above what it joins
           const joins = props.from !== undefined || props.to !== undefined;
           touch(node, joins, joins);
@@ -1261,7 +1478,7 @@
           const parent = op.parent === undefined ? node.parent : await lookUp(op.parent, "parent");
           if (node.type === "PAGE") throw new Refused("Pages can't be moved here");
           // Figma removes a group with its last layer
-          if (["GROUP", "BOOLEAN_OPERATION", "COMPONENT_SET", "SLIDE_ROW"].includes(node.parent.type) && node.parent.children.length === 1 && node.parent !== parent) {
+          if (HOLDERS.includes(node.parent.type) && node.parent.children.length === 1 && node.parent !== parent) {
             throw new Refused(`${node.name} is the last layer in ${node.parent.name}, which would go with it. Move ${node.parent.name} instead.`);
           }
           touch(node, true);
@@ -1294,11 +1511,23 @@
       }
       inTime();
     } catch (error) {
-      await revert(figma, entry(), false);
-      throw new Refused(`Nothing was changed. Change ${at}: ${error?.message ?? error}`);
+      return takeBack(`Change ${at}: ${error?.message ?? error}`);
     }
 
-    const journal = entry();
+    // Moves in this edit may have put more in what it deletes
+    const deletedNow = [...hidden.values()].filter((node) => !node.removed);
+    const taken = toll(deletedNow);
+    const added = [...taken.ids].filter((id) => !planned.ids.has(id));
+    if (added.length) {
+      for (const node of deletedNow.filter((one) => !library.isOne(one.id)).flatMap(within)) if (added.includes(node.id) && !mayDelete(node)) outside.set(node.id, { ...named(node), kinds: ["delete"] });
+      if (outside.size || taken.many) {
+        const asks = needs(deletedNow, taken);
+        const stayed = await takeBack("More would be deleted than the user allowed", true);
+        return stayed ?? asks;
+      }
+    }
+
+    const journal = await entry();
     const removed = [];
     for (const node of hidden.values()) {
       if (node.removed) continue;
@@ -1325,7 +1554,7 @@
       added: [...roots, ...madeThings].filter((id) => !gone.includes(id)).map((id) => answer.find((one) => one.id === id)).filter(Boolean).map(({ id, name, type }) => ({ id, name, type })),
       changed,
       removed,
-      removedCount: many ? 0 : count,
+      removedCount: taken.fresh,
       gone,
       made: [...made, ...madeThings],
       created: answer.filter(({ id }) => !gone.includes(id)),
@@ -1334,27 +1563,36 @@
 
   const undo = async (figma, { journal, client }) => {
     const left = new Map();
+    const stuck = new Map();
     const made = new Set(journal.flatMap((entry) => entry.made));
+    const kept = new Set();
     for (const entry of [...journal].reverse()) {
-      for (const node of await revert(figma, entry, true, made)) left.set(node.id, node);
+      const result = await revert(figma, entry, true, made, kept);
+      for (const node of result.left) left.set(node.id, node);
+      for (const node of result.stuck) stuck.set(node.id, node);
     }
     // One edit may not find what the next one left, and the rest still put
     // the layer back as it was
     const first = new Map();
-    for (const one of journal.flatMap((entry) => entry.nodes)) if (!first.has(one.id)) first.set(one.id, one);
-    for (const id of left.keys()) {
-      if (library.isOne(id)) continue;
-      const node = await figma.getNodeByIdAsync(id);
-      const was = first.get(id);
-      const back = node && was && same(snapshot(node), was.before) && (!was.place || was.place.parent === node.parent?.id);
-      if (!node || (back && !made.has(id))) left.delete(id);
+    for (const { nodes, orders } of journal) for (const one of nodes) if (!first.has(one.id)) first.set(one.id, { ...one, order: one.place && !one.place.follows ? orders[one.place.parent] : null });
+    for (const list of [left, stuck]) {
+      for (const id of list.keys()) {
+        if (library.isOne(id)) continue;
+        const node = await figma.getNodeByIdAsync(id);
+        const was = first.get(id);
+        const back = node && was && same(snapshot(node), was.before) && (!was.place || was.place.parent === node.parent?.id) && (!was.order || inPlace(id, was.order, node.parent.children));
+        if (!node || (back && !made.has(id))) list.delete(id);
+      }
     }
+    for (const id of stuck.keys()) left.delete(id);
     try {
       figma.commitUndo();
     } catch {}
+    // Those are tried again, so it isn't over
+    if (stuck.size) return { left: [...left.values()], stuck: [...stuck.values()] };
     const count = left.size;
     figma.notify(count ? `Undid ${client}'s changes, except ${count} edited since` : `Undid ${client}'s changes`);
-    return { left: [...left.values()] };
+    return { left: [...left.values()], stuck: [] };
   };
 
   const keep = async (figma, { ids }) => {

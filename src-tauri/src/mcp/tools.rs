@@ -227,7 +227,7 @@ fn check(name: &str, args: &Value) -> Result<Map<String, Value>, String> {
     let schema = &tool["inputSchema"];
     let args = args.as_object().ok_or("Arguments must be an object")?;
     for required in schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-        if !args.contains_key(required) {
+        if args.get(required).is_none_or(Value::is_null) {
             return Err(format!("{name} needs {required}: {}", schema["properties"][required]["description"].as_str().unwrap_or_default()));
         }
     }
@@ -273,7 +273,7 @@ fn check_value(key: &str, value: &Value, schema: &Value) -> Result<(), String> {
         return items.iter().try_for_each(|item| check_value(key, item, &schema["items"]));
     }
     if let Some(fields) = value.as_object() {
-        if let Some(missing) = schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str).find(|name| !fields.contains_key(*name)) {
+        if let Some(missing) = schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str).find(|name| fields.get(*name).is_none_or(Value::is_null)) {
             return Err(format!("Each of {key} needs {missing}"));
         }
         return fields.iter().try_for_each(|(name, value)| check_value(name, value, &schema["properties"][name]));
@@ -321,7 +321,7 @@ fn run(app: &AppHandle, caller: &Caller, name: &str, mut args: Map<String, Value
             }
         }
         "check_task" => Some(tasks::check(field("task"))?),
-        "edit" => Some(tasks::edit(app, field("task"), find(files, field("file"))?, &args["changes"])?),
+        "edit" => Some(tasks::edit(app, caller, field("task"), find(files, field("file"))?, &args["changes"])?),
         "suggest_guide" => Some(guides::suggest(app, caller, find(files, field("file"))?, &list("add"), &list("remove"))?),
         "finish_task" => Some(tasks::finish(app, field("task"), field("summary"))?),
         _ => None,
@@ -429,6 +429,7 @@ mod tests {
         assert!(!check("get_nodes", &json!({ "file": "a", "depth": null })).unwrap().contains_key("depth"));
         for (args, why) in [
             (json!({}), "needs file"),
+            (json!({ "file": null }), "needs file"),
             (json!({ "file": "a", "depth": 11 }), "from 0 to 10"),
             (json!({ "file": "a", "nodes": "1:2" }), "type array"),
             (json!({ "file": "a", "nodes": [1] }), "type string"),
@@ -439,6 +440,7 @@ mod tests {
         let files = |file: Value| json!({ "goal": "a", "kinds": ["add"], "files": [file] });
         assert!(check("propose_task", &files(json!({ "file": "a", "areas": ["1:2"] }))).is_ok());
         assert!(check("propose_task", &files(json!({ "file": "a" }))).unwrap_err().contains("needs areas"));
+        assert!(check("propose_task", &files(json!({ "file": "a", "areas": null }))).unwrap_err().contains("needs areas"));
         assert!(check("propose_task", &files(json!({ "file": "a", "areas": [1] }))).unwrap_err().contains("type string"));
         assert!(check("propose_task", &files(json!("a"))).unwrap_err().contains("type object"));
         assert!(check("get_design_system", &json!({ "file": "a", "kinds": ["colors"] })).unwrap_err().contains("can be"));

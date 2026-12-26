@@ -16,6 +16,8 @@
       const [x1, y1, x2, y2] = value.map((one) => number("easing", one));
       return { type: "CUSTOM_CUBIC_BEZIER", easingFunctionCubicBezier: { x1, y1, x2, y2 } };
     }
+    // As get_nodes shows a spring
+    if (value?.bounce !== undefined) return { type: "CUSTOM_SPRING", easingFunctionSpring: { bounce: number("bounce", value.bounce) } };
     return { type: oneOf("easing", value, EASINGS) };
   };
 
@@ -92,7 +94,11 @@
   };
 
   const setKeyframes = (node, wanted) => {
-    if (wanted === null) wanted = Object.fromEntries(Object.keys(snapshot(node).tracks).map((name) => [name.toLowerCase(), null]));
+    // Including those Figma has beyond `FIELDS`
+    if (wanted === null) {
+      for (const name of Object.keys(snapshot(node).tracks)) node.removeManualKeyframeTrack(field(name));
+      return;
+    }
     for (const [key, list] of Object.entries(wanted)) {
       const name = key.toLowerCase() === "fill" ? "FILL" : oneOf("keyframes", key, FIELDS);
       if (list === null) {

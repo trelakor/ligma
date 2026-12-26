@@ -48,6 +48,20 @@ struct Launcher {
     link: Mutex<Option<(u64, Arc<Stream>)>>,
 }
 
+impl State {
+    /// Forgets the client's call `id`, and returns its number
+    fn cancel(&mut self, id: &Value) -> Option<u64> {
+        let number = self.pending.iter().find(|(_, call)| call.id == *id).map(|(&number, _)| number)?;
+        self.pending.remove(&number);
+        Some(number)
+    }
+
+    /// Takes the calls that went over `connection`, which ended
+    fn lost(&mut self, connection: u64) -> Vec<Pending> {
+        self.pending.extract_if(|_, call| call.connection == connection).map(|(_, call)| call).collect()
+    }
+}
+
 fn write(message: &Value) {
     // The AI tool is gone if this fails, and its input ends too
     let _ = send_line(&mut std::io::stdout().lock(), message);
@@ -65,7 +79,14 @@ pub fn run() {
         }
         match session.handle(&line) {
             Action::Reply(reply) => write(&reply),
-            Action::Cancel(id) => launcher.state.lock().unwrap().pending.retain(|_, call| call.id != id),
+            Action::Cancel(id) => {
+                let launcher = launcher.clone();
+                let number = launcher.state.lock().unwrap().cancel(&id);
+                if let Some(number) = number {
+                    // Another call may be opening Ligma, which holds the link
+                    std::thread::spawn(move || launcher.tell_cancelled(number));
+                }
+            }
             Action::Nothing => {}
             Action::Call { id, tool, args, client, modern } => {
                 let number = {
@@ -96,6 +117,15 @@ impl Launcher {
         if let Some(call) = call {
             let outcome = outcome.and_then(|content| save(content, call.folder.as_deref()));
             write(&answer(&call.id, outcome, call.modern));
+        }
+    }
+
+    /// Tells Ligma, so it stops asking the user what the call wanted. After
+    /// the call itself, as both hold the link
+    fn tell_cancelled(&self, number: u64) {
+        let link = self.link.lock().unwrap();
+        if let Some((_, to)) = link.as_ref() {
+            let _ = send_line(&mut &**to, &json!({ "cancel": number }));
         }
     }
 
@@ -152,12 +182,10 @@ impl Launcher {
             };
             self.finish(number, outcome);
         }
-        let lost: Vec<u64> = {
-            let state = self.state.lock().unwrap();
-            state.pending.iter().filter(|(_, call)| call.connection == connection).map(|(&number, _)| number).collect()
-        };
-        for number in lost {
-            self.finish(number, Err(CLOSED.into()));
+        // In one go, as a call may be going over another connection by now
+        let lost = self.state.lock().unwrap().lost(connection);
+        for call in lost {
+            write(&answer(&call.id, Err(CLOSED.into()), call.modern));
         }
         let mut link = self.link.lock().unwrap();
         if link.as_ref().is_some_and(|(number, _)| *number == connection) {
@@ -195,11 +223,22 @@ fn save(mut content: Value, folder: Option<&str>) -> Result<Value, String> {
         }
         let data = base64::engine::general_purpose::STANDARD.decode(file["data"].as_str().unwrap_or_default()).map_err(|error| error.to_string())?;
         let path = folder.join(name);
-        std::fs::write(&path, data).map_err(failed)?;
+        replace(&path, &data).map_err(failed)?;
         paths.push(json!({ "node": file["node"], "path": path }));
     }
     content.as_array_mut().unwrap().push(json!({ "type": "text", "text": json!({ "saved": paths }).to_string() }));
     Ok(content)
+}
+
+/// Writes `data` to a new file and puts that at `path`. Over a link there it
+/// replaces the link, rather than writing to where that goes
+fn replace(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let temp = path.with_file_name(format!(".ligma-{}.tmp", super::tasks::random_id()));
+    let made = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp).and_then(|mut file| file.write_all(data));
+    made.and_then(|()| std::fs::rename(&temp, path)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&temp);
+    })
 }
 
 fn wait_for_ligma() -> Result<Stream, String> {
@@ -295,6 +334,21 @@ mod tests {
     }
 
     #[test]
+    fn loses_only_the_calls_of_a_connection() {
+        let mut state = State::default();
+        for (number, connection) in [(1, 1), (2, 2), (3, 1), (4, 0)] {
+            state.pending.insert(number, Pending { id: json!(format!("call-{number}")), modern: true, folder: None, connection });
+        }
+        // Sent again over the next connection before the last one's end was
+        // noticed
+        state.pending.get_mut(&3).unwrap().connection = 2;
+        assert_eq!(state.lost(1).len(), 1);
+        assert_eq!(state.cancel(&json!("call-3")), Some(3));
+        assert_eq!(state.cancel(&json!("call-3")), None);
+        assert!(state.pending.contains_key(&2) && state.pending.contains_key(&4) && state.pending.len() == 2);
+    }
+
+    #[test]
     fn saves_files_only_in_the_folder() {
         let folder = std::env::temp_dir().join(format!("ligma-export-{}", std::process::id()));
         let content = |name: &str| json!([{ "type": "text", "text": "{}" }, { "type": FILES, "files": [{ "node": "1:2", "name": name, "data": "aGk=" }] }]);
@@ -305,6 +359,19 @@ mod tests {
         for name in ["../icon.svg", ".svg", "a/b.svg", "a\\b.svg", "run.sh", "svg"] {
             assert!(save(content(name), folder.to_str()).is_err(), "{name}");
         }
+        // Again, and over a link to another file
+        #[cfg(unix)]
+        {
+            let other = folder.join("other.txt");
+            std::fs::write(&other, "keep").unwrap();
+            std::fs::remove_file(folder.join("icon.svg")).unwrap();
+            std::os::unix::fs::symlink(&other, folder.join("icon.svg")).unwrap();
+            save(content("icon.svg"), folder.to_str()).unwrap();
+            assert_eq!(std::fs::read(&other).unwrap(), b"keep");
+        }
+        save(content("icon.svg"), folder.to_str()).unwrap();
+        assert_eq!(std::fs::read(folder.join("icon.svg")).unwrap(), b"hi");
+        assert!(std::fs::read_dir(&folder).unwrap().flatten().all(|file| !file.file_name().to_string_lossy().ends_with(".tmp")));
         std::fs::remove_dir_all(folder).unwrap();
         let text = json!([{ "type": "text", "text": "{}" }]);
         assert_eq!(save(text.clone(), None).unwrap(), text);

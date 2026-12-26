@@ -4,7 +4,7 @@
 //!
 //! Each line is a JSON message. The launcher sends `{ id, tool, args,
 //! client }` and gets `{ id, content }` or `{ id, error }` back, in the
-//! order they're done
+//! order they're done. `{ cancel }` with a call's id takes it back
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -59,7 +59,77 @@ fn path() -> std::io::Result<PathBuf> {
 }
 
 pub fn connect() -> std::io::Result<Stream> {
-    Stream::connect(name()?)
+    let stream = Stream::connect(name()?);
+    #[cfg(target_os = "linux")]
+    let stream = stream.or_else(|error| {
+        // Ligma may have been started with another `XDG_RUNTIME_DIR`
+        let noted = noted().and_then(|note| std::fs::read_to_string(note).ok()).map(PathBuf::from).filter(|path| path.is_absolute());
+        Stream::connect(noted.ok_or(error)?.to_fs_name::<interprocess::local_socket::GenericFilePath>()?)
+    });
+    #[cfg(windows)]
+    if let Ok(stream) = &stream {
+        check_owner(stream)?;
+    }
+    stream
+}
+
+/// Where Ligma writes the path of its socket, which every process of the
+/// user's finds the same way
+#[cfg(target_os = "linux")]
+fn noted() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from).filter(|home| home.is_absolute())?;
+    Some(home.join(".cache/ligma-mcp").join(format!("{NAME}.path")))
+}
+
+/// Writes it, in a folder only the user can open
+#[cfg(target_os = "linux")]
+fn note(socket: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let Some(note) = noted() else { return Ok(()) };
+    let folder = note.parent().expect("the note is in a folder");
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(folder)?;
+    std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))?;
+    super::write(&note, &socket.display().to_string())
+}
+
+/// Any user can make a pipe with Ligma's name before Ligma does, and would
+/// get what AI tools send. So its owner has to be the user, or the
+/// administrators, who own what a Ligma run as administrator makes
+#[cfg(windows)]
+fn check_owner(stream: &Stream) -> std::io::Result<()> {
+    use std::os::windows::io::{AsHandle, AsRawHandle};
+    use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
+    use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_KERNEL_OBJECT};
+    use windows::Win32::Security::{
+        EqualSid, GetTokenInformation, IsWellKnownSid, TokenUser, WinBuiltinAdministratorsSid, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY,
+        TOKEN_USER,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let Stream::NamedPipe(pipe) = stream;
+    let pipe = HANDLE(pipe.inner().as_handle().as_raw_handle());
+    unsafe {
+        let mut owner = PSID::default();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        GetSecurityInfo(pipe, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION, Some(&mut owner), None, None, None, Some(&mut descriptor)).ok()?;
+        let ours = (|| {
+            let mut token = HANDLE::default();
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
+            // Of `u64`s, as it starts with a pointer
+            let mut user = [0u64; 32];
+            let mut size = 0;
+            let read = GetTokenInformation(token, TokenUser, Some(user.as_mut_ptr().cast()), size_of_val(&user) as u32, &mut size);
+            let _ = CloseHandle(token);
+            read?;
+            let user = (*user.as_ptr().cast::<TOKEN_USER>()).User.Sid;
+            Ok::<_, windows::core::Error>(EqualSid(owner, user).is_ok() || IsWellKnownSid(owner, WinBuiltinAdministratorsSid).as_bool())
+        })();
+        LocalFree(Some(HLOCAL(descriptor.0)));
+        if ours? {
+            return Ok(());
+        }
+    }
+    Err(std::io::Error::other("another user's program has taken Ligma's place"))
 }
 
 /// Answers launchers until Ligma quits
@@ -87,6 +157,10 @@ fn listen(app: &AppHandle) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&path);
     }
     let listener = ListenerOptions::new().name(name()?).create_sync()?;
+    #[cfg(target_os = "linux")]
+    if let Err(error) = note(&path()?) {
+        log::warn!("Ligma MCP: couldn't note where its socket is: {error}");
+    }
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
@@ -124,20 +198,28 @@ fn serve(app: &AppHandle, stream: Stream) {
     for line in BufReader::new(&*stream).lines() {
         let Ok(line) = line else { break };
         let Ok(call) = serde_json::from_str::<Value>(&line) else { continue };
+        if let Some(number) = call["cancel"].as_u64() {
+            super::tasks::cancelled(app, connection, number);
+            continue;
+        }
         let name = super::tasks::client_title(call["client"].as_str());
         if CLIENTS.lock().unwrap().insert(connection, name.clone()).as_ref() != Some(&name) {
             super::tell_settings(app);
         }
         let (app, stream, sending) = (app.clone(), stream.clone(), sending.clone());
+        let number = call["id"].as_u64().unwrap_or_default();
+        let caller = super::tasks::Caller { client: call["client"].as_str().map(str::to_owned), connection, number };
+        // Before the next line, which may cancel it
+        super::tasks::began(&caller);
         std::thread::spawn(move || {
             let tool = call["tool"].as_str().unwrap_or_default();
             let outcome = if super::enabled() {
-                let caller = super::tasks::Caller { client: call["client"].as_str().map(str::to_owned), connection };
                 super::guides::offer(&app);
                 super::tools::call(&app, &caller, tool, &call["args"])
             } else {
                 Err("Ligma MCP is off. The user can turn it on in Ligma's Settings > AI Tools.".into())
             };
+            super::tasks::ended((connection, number));
             let answer = match outcome {
                 Ok(content) => json!({ "id": call["id"], "content": content }),
                 Err(error) => json!({ "id": call["id"], "error": error }),

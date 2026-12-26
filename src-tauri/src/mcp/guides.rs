@@ -52,6 +52,9 @@ struct Guide {
     /// Goes up as the user saves, for the page to close its editor
     #[serde(skip)]
     saves: u64,
+    /// Why what the user picked wasn't saved
+    #[serde(skip)]
+    error: Option<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -165,6 +168,7 @@ impl Guide {
         }
         next.id = random_id();
         next.client = client;
+        self.error = None;
         self.suggestion = Some(next);
         out["status"] = json!("suggested");
         out["next"] = json!("The user can save it in the file's tab in Ligma. Go on without waiting, and mention it to them.");
@@ -179,25 +183,29 @@ impl Guide {
         match field("action").as_str() {
             "write" => self.rules = rules(&field("text")),
             "choose" => {
-                let Some(suggestion) = self.suggestion.take_if(|one| one.id == field("suggestion")) else { return false };
+                let Some(suggestion) = self.suggestion.as_ref().filter(|one| one.id == field("suggestion")) else { return false };
                 let picked = field("picked");
                 let picked: Vec<&str> = picked.split(',').collect();
                 let is_picked = |kind: &str, at: usize| picked.contains(&format!("{kind}{at}").as_str());
-                for (at, rule) in suggestion.remove.iter().enumerate() {
-                    if is_picked("remove", at) {
-                        self.rules.retain(|known| known != rule);
-                    }
+                let removed: Vec<&String> = suggestion.remove.iter().enumerate().filter(|&(at, _)| is_picked("remove", at)).map(|(_, rule)| rule).collect();
+                let mut rules: Vec<String> = self.rules.iter().filter(|rule| !removed.contains(rule)).cloned().collect();
+                let mut dismissed = Vec::new();
+                for (at, rule) in suggestion.add.iter().enumerate() {
+                    if is_picked("add", at) { &mut rules } else { &mut dismissed }.push(rule.clone());
                 }
-                for (at, rule) in suggestion.add.into_iter().enumerate() {
-                    if is_picked("add", at) {
-                        self.rules.push(rule);
-                    } else {
-                        self.dismissed.push(rule);
-                    }
+                // It fit with all of it, but not without what it removes, or
+                // the user wrote more since
+                if length(&rules) > LONGEST && length(&rules) > length(&self.rules) {
+                    self.error = Some(format!("That's {} characters over what a guide can have. Pick fewer to add, or remove some.", length(&rules) - LONGEST));
+                    return true;
                 }
+                self.rules = rules;
+                self.dismissed.extend(dismissed);
+                self.suggestion = None;
             }
             _ => return false,
         }
+        self.error = None;
         self.settle();
         self.saves += 1;
         true
@@ -224,7 +232,7 @@ impl State {
             guide.nonce = random_id();
         }
         json!({
-            "nonce": guide.nonce, "rules": guide.rules, "suggestion": guide.suggestion, "saves": guide.saves, "longest": LONGEST,
+            "nonce": guide.nonce, "rules": guide.rules, "suggestion": guide.suggestion, "saves": guide.saves, "longest": LONGEST, "error": guide.error,
         })
     }
 }
@@ -390,6 +398,21 @@ mod tests {
         let many: Vec<String> = (0..11).map(|n| format!("Rule {n}")).collect();
         assert!(full.suggest("a".into(), &many, &[]).unwrap_err().contains("At most 10"));
         assert!(full.suggestion.is_none());
+    }
+
+    #[test]
+    fn stays_within_the_limit_with_what_the_user_picked() {
+        let long = "x".repeat(LONGEST - 100);
+        let mut guide = guide(&[&long]);
+        // It only fits without the rule it removes
+        suggest(&mut guide, &["y".repeat(200).as_str(), "Short"], &[&long]).unwrap();
+        let id = guide.suggestion.clone().unwrap().id;
+        assert!(click(&mut guide, &[("action", "choose"), ("suggestion", &id), ("picked", "add0,add1")]));
+        assert_eq!((guide.rules.len(), guide.saves), (1, 0));
+        assert!(guide.error.as_ref().unwrap().contains("over") && guide.suggestion.is_some() && guide.dismissed.is_empty());
+        assert!(click(&mut guide, &[("action", "choose"), ("suggestion", &id), ("picked", "add1")]));
+        assert_eq!(guide.rules, [long.as_str(), "Short"]);
+        assert!(guide.error.is_none() && guide.suggestion.is_none() && length(&guide.rules) <= LONGEST);
     }
 
     #[test]

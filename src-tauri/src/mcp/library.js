@@ -76,7 +76,10 @@
     const takes = { PAINT_STYLE: ["fills"], EFFECT_STYLE: ["effects"], TEXT_STYLE: TEXT_FIELDS }[type] ?? [];
     const odd = Object.keys(props).find((key) => !["name", "description", ...takes].includes(key));
     if (odd) throw new Refused(`This style has no ${odd}. It takes ${["name", "description", ...takes].join(", ")}`);
-    if (props.name !== undefined) style.name = String(props.name);
+    if (props.name !== undefined) {
+      style.name = String(props.name);
+      find.forget();
+    }
     if (props.description !== undefined) style.description = String(props.description);
     if (props.fills !== undefined) style.paints = await toPaints(figma, props.fills, find);
     if (props.effects !== undefined) style.effects = toEffects(props.effects);
@@ -154,27 +157,70 @@
     }
   };
 
-  // Puts back what `entries` changed and removes what they made, once no
-  // layer needs it. Returns what it left alone
-  const revert = async (figma, { things = [], madeThings = [] }, careful) => {
+  // What each variable of `collection` has in `modes`, by mode and variable
+  const valuesIn = async (figma, collection, modes) => {
+    const out = {};
+    const variables = modes.length ? await Promise.all(collection.variableIds.map((id) => figma.variables.getVariableByIdAsync(id))) : [];
+    for (const mode of modes) out[mode] = Object.fromEntries(variables.filter(Boolean).map((one) => [one.id, plain(one.valuesByMode[mode])]));
+    return out;
+  };
+
+  // An edit's journal entry of what it changed here (`things`) and made
+  const entry = async (figma, things, madeThings) => {
+    const out = { madeThings, things: [], thingMarks: {} };
+    for (const [id, { before }] of things) {
+      const one = await get(figma, id);
+      const after = one ? snapshot(one) : {};
+      const news = (after.modes ?? []).map(({ modeId }) => modeId).filter((mode) => !before.modes.some((was) => was.modeId === mode));
+      out.things.push({ id, before, after, ...(news.length ? { values: await valuesIn(figma, one, news) } : {}) });
+    }
+    for (const id of madeThings) {
+      const one = await get(figma, id);
+      if (one) out.thingMarks[id] = snapshot(one);
+    }
+    return out;
+  };
+
+  // Puts back what an entry changed and removes what it made, once no layer
+  // needs it. Returns what it left alone as someone changed it since, which
+  // earlier entries leave too (`kept`), and what Figma wouldn't put back
+  const revert = async (figma, { things = [], madeThings = [], thingMarks = {} }, careful, kept) => {
     const left = [];
+    const stuck = [];
+    const leave = (one) => {
+      kept.add(one.id);
+      left.push(named(one));
+    };
+    // Before any of it is put back, as variables hold the values of modes
+    const changed = new Set();
+    for (const id of careful ? madeThings : []) {
+      const one = await get(figma, id);
+      if (one && thingMarks[id] && !same(snapshot(one), thingMarks[id])) changed.add(id);
+    }
+    for (const { id, values } of careful ? things : []) {
+      const one = values && (await get(figma, id));
+      if (!one) continue;
+      const now = await valuesIn(figma, one, Object.keys(values));
+      // Variables made since have values of their own there
+      const edited = Object.entries(now).some(([mode, variables]) => Object.entries(variables).some(([variable, value]) => !same(value, values[mode][variable])));
+      if (edited) changed.add(id);
+    }
     for (const { id, before, after } of things) {
       const one = await get(figma, id);
-      if (!one) continue;
+      if (!one || kept.has(id)) continue;
       const now = snapshot(one);
-      if (exact(now, before)) continue;
-      if (careful && !same(now, after)) left.push(named(one));
-      else await restore(figma, one, before, now).catch(() => left.push(named(one)));
+      if (careful && (changed.has(id) || (!same(now, after) && !exact(before, after)))) leave(one);
+      else if (!exact(now, before)) await restore(figma, one, before, now).catch(() => stuck.push(named(one)));
     }
     // The last made first, as a collection comes before what's in it
     for (const id of [...madeThings].reverse()) {
       const one = await get(figma, id);
       if (!one) continue;
-      if (careful && one.variableIds?.length) left.push(named(one));
+      if (careful && (changed.has(id) || one.variableIds?.length)) leave(one);
       else one.remove();
     }
-    return left;
+    return { left, stuck };
   };
 
-  return { AREA, isOne, get, named, snapshot, create, set, revert };
+  return { AREA, isOne, get, named, snapshot, create, set, entry, revert };
 }

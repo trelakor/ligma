@@ -151,8 +151,9 @@ Figma turns its features on and off for each account with feature flags, many of
 Ligma has an MCP server, so AI tools such as Claude Code, Cursor and Codex can read and edit the files open in your tabs. Figma's own server goes through Figma's API, which is limited by plan. Ligma's works in the open file itself, with nothing to import or run in Figma.
 
 - Settings > AI Tools > Connect AI tools to your files (`"ligmaMcp"`, on by default) turns it on or off.
-- Quick connect lists the AI tools found on your computer (Claude Code, Claude Desktop, Codex, Cursor, Visual Studio Code, Windsurf, Gemini CLI and Antigravity), each with a switch that adds Ligma to its MCP settings or removes it. Ligma changes only its own entry and leaves alone a file it can't read. Claude Code's is changed through its own `claude mcp` command. Restart the tool afterwards. Set up by hand shows the entry for any other tool.
-- Earlier versions of Ligma set up Figwright's server. Those entries become Ligma's on the first launch, unless you changed them.
+- Quick connect lists the AI tools found on your computer (Claude Code, Claude Desktop, Codex, Cursor, Visual Studio Code, Windsurf, Gemini CLI and Antigravity), each with a switch that adds Ligma to its MCP settings or removes it. Ligma changes only its own entry and leaves alone a file it can't read. Claude Code's is changed through its own `claude mcp` command, and it's listed once for each folder it keeps settings in (`CLAUDE_CONFIG_DIR`), as T3 Code gives each account its own, such as `~/.claude-main`. Restart the tool afterwards. Set up by hand shows the entry for any other tool.
+- Earlier versions of Ligma set up the servers of Figwright and Figma MCP Bridge. Those entries become Ligma's on the first launch. One you set up or changed stays, and Ligma's goes beside it.
+- With nothing selected, Figma's right panel shows Ligma MCP in place of Figma's own MCP section, and which AI tools are connected.
 - The AI tool starts `ligma mcp`, which opens Ligma if it isn't running. Nothing else needs installing, and no port is opened.
 
 ### Files
@@ -164,8 +165,8 @@ Ligma has an MCP server, so AI tools such as Claude Code, Cursor and Codex can r
 ### Allowing changes
 
 - AI tools read without asking. Before the first change they say what they want to do, where, and whether they'll add, change or delete. You allow or decline that once, for every file it covers, with a note if you like. While it asks, the layers it's about are outlined on the canvas.
-- Anything beyond what you allowed asks again, and so does deleting more than 20 layers in one task. Don't ask again in this file allows adding and changing there from then on, but never deleting. The window's Ask again takes it back.
-- Afterwards you keep or undo the lot. Undo leaves alone what you or someone else changed since, and says so. It works after a restart too. What a task deletes is only gone once you keep the changes.
+- Anything beyond what you allowed asks again, and so does deleting more than 20 layers in one task, counting those inside them and any moved into them. Don't ask again in this file allows adding and changing there from then on, but never deleting. The window's Ask again takes it back.
+- Afterwards you keep or undo the lot. Undo leaves alone what you or someone else changed since, and says so. That goes for layers it made too: one you changed or put something in stays, but moving or resizing it doesn't count. If Figma won't undo all of it, the rest can be tried again. It works after a restart too. What a task deletes is only gone once you keep the changes.
 - Each edit is made in full or not at all, and is one step for Cmd+Z.
 
 ### The window
