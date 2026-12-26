@@ -261,9 +261,9 @@ function reason(said, name) {
   return why;
 }
 
-// Everything else there's a test for, which draws no pictures. The one that
-// starts WebView2 has a process of its own, as it needs its main thread
-const ALONE = "webview2::tests::memory_shared_with_a_tab_made_again";
+// Everything else there's a test for, which draws no pictures. Those that
+// start WebView2 have a process each, as they need its main thread
+const ALONE = ["memory_shared_with_a_tab_made_again", "pictures_whats_under_a_page"].map((name) => `webview2::tests::${name}`);
 let others = 0;
 function rest(...which) {
   return new Promise((resolve) => {
@@ -338,7 +338,7 @@ function run(group) {
 progress();
 const lasted = [];
 const whole = part === 1 && !args.length && !accept && !checks;
-const beside = whole ? [rest("--skip", PREFIX, "--test-threads=4"), rest(ALONE, "--exact", "--ignored")] : [];
+const beside = whole ? [rest("--skip", PREFIX, "--test-threads=4"), ...ALONE.map((name) => rest(name, "--exact", "--ignored"))] : [];
 for (const queue of rounds) {
   const worker = async () => {
     for (let group; stuck < STUCK && (group = queue.shift()); ) {
