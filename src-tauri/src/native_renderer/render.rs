@@ -160,6 +160,10 @@ pub enum Msg {
     View(View),
     /// Image `key`, and the width it was asked for at, if it was
     Image(String, Img, Option<f64>),
+    /// What effects `key` drew is what `others`' did, whose image it shares
+    /// if one's still there `size` big. Made for `shown` pixels wide if not,
+    /// as those made up to `at` are gone
+    Shared { key: String, others: Vec<String>, size: (u32, u32), shown: f64, at: u64 },
     /// Image `key` couldn't be had, so it's asked for again later
     Failed(String),
     /// Effects `key` weren't run, as a later run for the same node came
@@ -1323,6 +1327,10 @@ fn upload(context: &mut skia_safe::gpu::DirectContext, image: Image) -> Image {
 /// Times the render thread waited for the GPU to draw tiles
 #[cfg(test)]
 static WAITED_FOR_TILES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Images of what effects drew that were others' already
+#[cfg(test)]
+static SHARED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Images the render thread copied to the GPU itself
 #[cfg(test)]
@@ -2914,10 +2922,10 @@ impl Painter {
                     // What else comes is handled with the units as of the
                     // frames before it, but for the GPU waking it, the view,
                     // and images, which only mark where they're drawn
-                    if !matches!(one, Msg::Frame(..) | Msg::Gpu | Msg::View(..) | Msg::Image(..)) {
+                    if !matches!(one, Msg::Frame(..) | Msg::Gpu | Msg::View(..) | Msg::Image(..) | Msg::Shared { .. }) {
                         self.settle_units();
                     }
-                    if matches!(one, Msg::Image(..)) {
+                    if matches!(one, Msg::Image(..) | Msg::Shared { .. }) {
                         if on_images >= IMAGES_A_PASS || !self.images_later.is_empty() {
                             self.images_later.push_back(one);
                         } else {
@@ -7347,6 +7355,20 @@ impl Painter {
                 }
                 self.image_came(key, img);
             }
+            Msg::Shared { key, others, size, shown, at } => {
+                let there = |img: &&Img| !img.stale && img.image.is_texture_backed() && (img.image.width() as u32, img.image.height() as u32) == size;
+                if let Some(img) = others.iter().filter_map(|other| self.images.get(other)).find(there).cloned() {
+                    #[cfg(test)]
+                    SHARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return self.handle(Msg::Image(key, img, None));
+                }
+                #[cfg(test)]
+                {
+                    self.effects_answered += 1;
+                }
+                trace(|| format!("image {key} shared with none left"));
+                let _ = self.effects.send(Job::Resize { key, width: shown, gone: at });
+            }
             Msg::Resize(width, height) => {
                 if (width, height) != self.gpu.size && width > 0 && height > 0 {
                     let followed = self.view.as_ref().is_some_and(|view| view.canvas() == self.gpu.size && view.canvas() != (width, height));
@@ -7570,7 +7592,8 @@ impl Painter {
         }
         let mut img = img;
         let uploaded = img.uploaded.take().filter(|_| upload);
-        let copied = uploaded.is_some();
+        // As one others have already is
+        let copied = uploaded.is_some() || img.image.is_texture_backed();
         if let Some(uploaded) = uploaded {
             let _span = super::span::span("upload image");
             // Its pixels are nowhere else by now, so where Skia can't draw
@@ -10393,7 +10416,7 @@ impl Painter {
         };
         // Drawn before, and not changed since: another size of it
         if self.kept.lock().unwrap().has(key) {
-            let _ = self.effects.send(Job::Resize { key: key.to_string(), width });
+            let _ = self.effects.send(Job::Resize { key: key.to_string(), width, gone: 0 });
             return;
         }
         let chain = owner_node.shaders();
@@ -10483,7 +10506,7 @@ impl Painter {
         self.effect_nodes.insert(key.to_string(), effect.stand_in.clone());
         self.effect_last.insert(key.to_string(), effect.last_drawn.clone());
         if self.kept.lock().unwrap().has(key) {
-            let _ = self.effects.send(Job::Resize { key: key.to_string(), width });
+            let _ = self.effects.send(Job::Resize { key: key.to_string(), width, gone: 0 });
             return;
         }
         let Some(inverse) = effect.to.invert() else {

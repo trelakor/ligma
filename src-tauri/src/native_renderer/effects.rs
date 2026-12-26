@@ -19,8 +19,10 @@ use super::uploads::Drawn;
 
 pub enum Job {
     Run(Run),
-    /// What node `key`'s effects drew, kept, at a size for `width` pixels
-    Resize { key: String, width: f64 },
+    /// What node `key`'s effects drew, kept, at a size for `width` pixels.
+    /// Images made of it up to `gone`, if any, aren't there anymore for it
+    /// to share, see `Msg::Shared`
+    Resize { key: String, width: f64, gone: u64 },
 }
 
 impl Job {
@@ -54,12 +56,33 @@ pub struct Results {
 
 pub type Kept = Arc<Mutex<Results>>;
 
+#[derive(Clone)]
 struct Full {
     data: Pixels,
+    /// What it was drawn from, unless it could be drawn otherwise again
+    from: Option<Arc<Source>>,
+    /// Times it's halved for the image last sent of it, and when that was
+    /// made, 0 if it's one others share
+    sent: (u32, u64),
     width: u32,
     height: u32,
     scale: f32,
     used: u64,
+}
+
+/// All that says what a run draws, as effects are given nothing else that
+/// differs, and start afresh each time. Copies of a node, as of one
+/// component, each run theirs on the same, which were most of what a file ran
+/// as it opened, so what one drew is every one's
+#[derive(PartialEq)]
+struct Source {
+    /// See `told_apart`
+    input: [u64; 2],
+    /// Each effect's code by name, and its settings
+    chain: Vec<(String, String)>,
+    width: u32,
+    height: u32,
+    scale: f32,
 }
 
 #[derive(Clone)]
@@ -110,6 +133,23 @@ impl Put {
 /// again if needed
 const KEPT_BUDGET: usize = 48 << 20;
 
+impl Pixels {
+    /// Whether these are the very bytes of `one`, not others alike
+    fn is(&self, one: &Arc<Vec<u8>>) -> bool {
+        matches!(self, Pixels::Raw(bytes) | Pixels::Compressed(bytes) if Arc::ptr_eq(bytes, one))
+    }
+
+    /// As they are
+    fn whole(self) -> Result<Arc<Vec<u8>>, String> {
+        let unpacked = |bytes: &[u8]| lz4_flex::decompress_size_prepended(bytes).map(Arc::new).map_err(|error| error.to_string());
+        match self {
+            Pixels::Raw(pixels) => Ok(pixels),
+            Pixels::Compressed(bytes) => unpacked(&bytes),
+            Pixels::Put(put) => unpacked(&put.read().map_err(|error| error.to_string())?),
+        }
+    }
+}
+
 impl Full {
     /// What it counts for against the budget: as it'll be once compressed,
     /// about a quarter its size, so one left as it is for now doesn't put
@@ -120,6 +160,11 @@ impl Full {
             Pixels::Compressed(bytes) => bytes.len(),
             Pixels::Put(put) => put.bytes,
         }
+    }
+
+    /// For `shown` pixels wide
+    fn image(self, shown: f64) -> Result<Img, String> {
+        shrunk(&self.data.whole()?, self.width, self.height, self.scale, shown)
     }
 }
 
@@ -165,9 +210,11 @@ impl Results {
     /// Bytes of them in memory, and in files
     #[cfg(test)]
     pub fn bytes(&self) -> [usize; 2] {
+        // Once each, however many share them
+        let mut all = std::collections::HashSet::new();
         self.kept.values().fold([0; 2], |[memory, files], full| match &full.data {
-            Pixels::Raw(bytes) | Pixels::Compressed(bytes) => [memory + bytes.len(), files],
-            Pixels::Put(put) => [memory, files + put.bytes],
+            Pixels::Raw(bytes) | Pixels::Compressed(bytes) => [memory + bytes.len() * all.insert(Arc::as_ptr(bytes) as usize) as usize, files],
+            Pixels::Put(put) => [memory, files + put.bytes * all.insert(Arc::as_ptr(put) as usize) as usize],
         })
     }
 
@@ -198,6 +245,35 @@ impl Results {
             kept
         });
         self.bytes = bytes;
+    }
+
+    /// What another node's effects drew from the same as `from`
+    fn drawn_from(&self, from: &Source) -> Option<(Pixels, Arc<Source>)> {
+        self.kept.values().find_map(|full| full.from.as_ref().filter(|drawn| ***drawn == *from).map(|drawn| (full.data.clone(), drawn.clone())))
+    }
+
+    /// Has an image of what `key`'s effects drew sent, for `shown` pixels
+    /// wide: that of others who share it, if one was made as big, and after
+    /// `gone`. Or else one made of what's returned
+    fn send(&mut self, key: &str, shown: f64, gone: u64) -> Result<Full, Msg> {
+        let mut full = self.kept[key].clone();
+        full.sent = (halvings((full.width, full.height), shown), self.clock);
+        let has = |other: &Full| other.sent.0 == full.sent.0 && (gone == 0 || other.sent.1 > gone) && full.from.as_ref().zip(other.from.as_ref()).is_some_and(|(from, other)| Arc::ptr_eq(from, other));
+        let others: Vec<String> = self.kept.iter().filter(|(other, full)| *other != key && has(full)).map(|(other, _)| other.clone()).collect();
+        if !others.is_empty() {
+            full.sent.1 = 0;
+        }
+        self.kept.insert(key.to_string(), full.clone());
+        if others.is_empty() {
+            return Ok(full);
+        }
+        let size = (0..full.sent.0).fold((full.width, full.height), |(w, h), _| (w.div_ceil(2), h.div_ceil(2)));
+        Err(Msg::Shared { key: key.to_string(), others, size, shown, at: self.clock })
+    }
+
+    /// When any of what shares `pixels` was last used
+    fn last_used(&self, pixels: &Arc<Vec<u8>>) -> u64 {
+        self.kept.values().filter(|full| full.data.is(pixels)).map(|full| full.used).max().unwrap_or(0)
     }
 
     fn put(&mut self, key: &str, mut full: Full) {
@@ -393,7 +469,7 @@ fn run(mut hosted: Hosted, jobs: Receiver<Job>, messages: Sender<Msg>, fetch: Fe
         while let Ok(job) = jobs.try_recv() {
             // A run isn't put off for a resize, which needs it first, and
             // draws what's come of it at that size
-            if let Job::Resize { key, width } = &job {
+            if let Job::Resize { key, width, .. } = &job {
                 if let Some(run) = latest.iter_mut().find_map(|other| match other {
                     Job::Run(run) if run.key == *key => Some(run),
                     _ => None,
@@ -425,7 +501,7 @@ fn run(mut hosted: Hosted, jobs: Receiver<Job>, messages: Sender<Msg>, fetch: Fe
             let ran = matches!(job, Job::Run(_));
             let done = match job {
                 Job::Run(run) => {
-                    let number = run.number;
+                    let (number, shown) = (run.number, run.shown);
                     #[cfg(test)]
                     let longest = run.width.max(run.height) as usize;
                     let done = one(&mut hosted, &fetch, &mut missing, &kept, run);
@@ -433,15 +509,18 @@ fn run(mut hosted: Hosted, jobs: Receiver<Job>, messages: Sender<Msg>, fetch: Fe
                     wait_while(|| (1..=longest).contains(&HELD_RUNNING.load(Ordering::SeqCst)));
                     let mut results = kept.lock().unwrap();
                     let current = results.end(&key, number);
-                    done.map(|(img, full)| {
-                        if current {
-                            results.put(&key, full);
+                    let sent = done.map(|full| {
+                        if !current {
+                            return Ok(full);
                         }
-                        img
-                    })
+                        results.put(&key, full);
+                        results.send(&key, shown, 0)
+                    });
+                    drop(results);
+                    image(sent, shown)
                 }
-                Job::Resize { key, width } => {
-                    let done = resize(&kept, &key, width);
+                Job::Resize { key, width, gone } => {
+                    let done = resize(&kept, &key, width, gone);
                     #[cfg(test)]
                     {
                         kept.lock().unwrap().answered += 1;
@@ -450,10 +529,12 @@ fn run(mut hosted: Hosted, jobs: Receiver<Job>, messages: Sender<Msg>, fetch: Fe
                 }
             };
             match done {
-                Ok(mut img) => {
-                    let uploads = kept.lock().unwrap().uploads.clone();
-                    uploads.upload(&mut img);
-                    let _ = messages.send(Msg::Image(key, img, None));
+                Ok(sent) => {
+                    let _ = messages.send(sent.unwrap_or_else(|mut img| {
+                        let uploads = kept.lock().unwrap().uploads.clone();
+                        uploads.upload(&mut img);
+                        Msg::Image(key, img, None)
+                    }));
                     // Once it's sent, those before it, so no more than the
                     // latest is left as it is while runs keep coming
                     while ran && compress_one(&kept, true) {}
@@ -469,7 +550,7 @@ fn run(mut hosted: Hosted, jobs: Receiver<Job>, messages: Sender<Msg>, fetch: Fe
     hosted.rest();
 }
 
-fn one(hosted: &mut Hosted, fetch: &Fetch, missing: &mut HashMap<String, (String, Instant)>, kept: &Kept, mut job: Run) -> Result<(Img, Full), String> {
+fn one(hosted: &mut Hosted, fetch: &Fetch, missing: &mut HashMap<String, (String, Instant)>, kept: &Kept, mut job: Run) -> Result<Full, String> {
     hosted.get()?;
     let Hosted { host: Some(Ok(host)), code, .. } = hosted else { return Err("not set up".into()) };
     for (id, _) in &job.chain {
@@ -506,35 +587,74 @@ fn one(hosted: &mut Hosted, fetch: &Fetch, missing: &mut HashMap<String, (String
     };
     let start = Instant::now();
     dump(&job, "in", &job.pixels);
-    let pixels = host.run(&job.node, &chain, std::mem::take(&mut job.pixels), job.width, job.height, job.scale, 0.0)?;
+    let from = Source { input: told_apart(&job.pixels), chain, width: job.width, height: job.height, scale: job.scale };
+    let drawn = kept.lock().unwrap().drawn_from(&from);
+    if let Some((data, from)) = drawn {
+        trace(|| format!("effects {} {}x{} {:.1}ms as another's", job.key, job.width, job.height, start.elapsed().as_secs_f64() * 1000.0));
+        return Ok(Full { data, from: Some(from), sent: (0, 0), width: job.width, height: job.height, scale: job.scale, used: 0 });
+    }
+    let chain = &from.chain;
+    #[cfg(test)]
+    RAN.fetch_add(1, Ordering::SeqCst);
+    let pixels = host.run(&job.node, chain, std::mem::take(&mut job.pixels), job.width, job.height, job.scale, 0.0)?;
     let ran = start.elapsed();
     dump(&job, "out", &pixels);
-    let img = shrunk(&pixels, job.width, job.height, job.scale, job.shown)?;
     trace(|| format!("effects {} {}x{} {:.1}ms run={:.1} shown={:.0}", job.key, job.width, job.height, start.elapsed().as_secs_f64() * 1000.0, ran.as_secs_f64() * 1000.0, job.shown));
-    Ok((img, Full { data: Pixels::Raw(pixels.into()), width: job.width, height: job.height, scale: job.scale, used: 0 }))
+    let from = (!host.varies).then(|| Arc::new(from));
+    Ok(Full { data: Pixels::Raw(pixels.into()), from, sent: (0, 0), width: job.width, height: job.height, scale: job.scale, used: 0 })
+}
+
+/// Runs there have been on the GPU
+#[cfg(test)]
+pub static RAN: AtomicUsize = AtomicUsize::new(0);
+
+/// 128 bits for `pixels` that no others have, but by a chance too small to
+/// ever come. Two hashes of 64, each of them all, 16 bytes at a time as
+/// wyhash has it, as the standard one takes a few milliseconds for each of
+/// these, and they're run by the dozen
+fn told_apart(pixels: &[u8]) -> [u64; 2] {
+    const BY: [[u64; 2]; 2] = [[0xa076_1d64_78bd_642f, 0xe703_7ed1_a0b4_28db], [0x8ebc_6af0_9c88_c6e3, 0x5899_65cc_7537_4cc3]];
+    let mixed = |a: u64, b: u64| {
+        let product = a as u128 * b as u128;
+        product as u64 ^ (product >> 64) as u64
+    };
+    let mut hashes = [pixels.len() as u64; 2];
+    let mut add = |part: [u8; 16]| {
+        let [a, b] = [0, 8].map(|at| u64::from_le_bytes(part[at..at + 8].try_into().unwrap()));
+        for (hash, by) in hashes.iter_mut().zip(BY) {
+            *hash = mixed(a ^ by[0], b ^ by[1] ^ *hash);
+        }
+    };
+    let (parts, rest) = pixels.as_chunks::<16>();
+    parts.iter().for_each(|part| add(*part));
+    let mut last = [0; 16];
+    last[..rest.len()].copy_from_slice(rest);
+    add(last);
+    hashes
 }
 
 /// Compresses one result left as it is, but the latest where `older`, if
-/// there's one, and whether there was
+/// there's one, and whether there was. Those that share it share what comes
 fn compress_one(kept: &Kept, older: bool) -> bool {
     // Copied out, so what draws isn't held up while it's compressed
-    let (key, pixels, used) = {
+    let (pixels, used) = {
         let results = kept.lock().unwrap();
-        let latest = results.clock;
-        let raw = results.kept.iter().filter(|(_, full)| !(older && full.used == latest)).find_map(|(key, full)| match &full.data {
-            Pixels::Raw(pixels) => Some((key.clone(), pixels.clone(), full.used)),
+        let raw = results.kept.values().find_map(|full| match &full.data {
+            Pixels::Raw(pixels) => Some((pixels.clone(), results.last_used(pixels))).filter(|(_, used)| !(older && *used == results.clock)),
             _ => None,
         });
         let Some(raw) = raw else { return false };
         raw
     };
-    let compressed = lz4_flex::compress_prepend_size(&pixels);
+    let compressed = Arc::new(lz4_flex::compress_prepend_size(&pixels));
     let mut results = kept.lock().unwrap();
-    let Results { kept: all, bytes, .. } = &mut *results;
-    // Unless it's been run again or used since
-    if let Some(full) = all.get_mut(&key).filter(|full| matches!(full.data, Pixels::Raw(_)) && full.used == used) {
-        *bytes = *bytes - full.counted() + compressed.len();
-        full.data = Pixels::Compressed(compressed.into());
+    // Unless it's been used since
+    if results.last_used(&pixels) == used {
+        let Results { kept: all, bytes, .. } = &mut *results;
+        for full in all.values_mut().filter(|full| full.data.is(&pixels)) {
+            *bytes = *bytes - full.counted() + compressed.len();
+            full.data = Pixels::Compressed(compressed.clone());
+        }
     }
     true
 }
@@ -542,15 +662,14 @@ fn compress_one(kept: &Kept, older: bool) -> bool {
 /// Puts what's kept compressed in files, one at a time so what draws isn't
 /// held up. What can't be stays in memory
 fn put_away(kept: &Kept) {
-    let compressed: Vec<(String, Arc<Vec<u8>>)> = {
-        let results = kept.lock().unwrap();
-        let of = |(key, full): (&String, &Full)| match &full.data {
-            Pixels::Compressed(bytes) => Some((key.clone(), bytes.clone())),
-            _ => None,
-        };
-        results.kept.iter().filter_map(of).collect()
-    };
-    for (key, bytes) in compressed {
+    let mut compressed: Vec<Arc<Vec<u8>>> = Vec::new();
+    for full in kept.lock().unwrap().kept.values() {
+        match &full.data {
+            Pixels::Compressed(bytes) if !compressed.iter().any(|other| Arc::ptr_eq(other, bytes)) => compressed.push(bytes.clone()),
+            _ => {}
+        }
+    }
+    for bytes in compressed {
         let put = match Put::new(&bytes) {
             Ok(put) => Arc::new(put),
             Err(error) => {
@@ -559,29 +678,31 @@ fn put_away(kept: &Kept) {
             }
         };
         // Unless it's gone or been run again since
-        if let Some(full) = kept.lock().unwrap().kept.get_mut(&key).filter(|full| matches!(&full.data, Pixels::Compressed(now) if Arc::ptr_eq(now, &bytes))) {
-            full.data = Pixels::Put(put);
+        for full in kept.lock().unwrap().kept.values_mut().filter(|full| full.data.is(&bytes)) {
+            full.data = Pixels::Put(put.clone());
         }
     }
 }
 
 /// What node `key`'s effects drew, as kept, for `width` pixels
-fn resize(kept: &Kept, key: &str, width: f64) -> Result<Img, String> {
-    let (data, w, h, scale) = {
+fn resize(kept: &Kept, key: &str, width: f64, gone: u64) -> Result<Result<Msg, Img>, String> {
+    let sent = {
         let mut results = kept.lock().unwrap();
         results.clock += 1;
         let used = results.clock;
-        let full = results.kept.get_mut(key).ok_or("not kept")?;
-        full.used = used;
-        (full.data.clone(), full.width, full.height, full.scale)
+        results.kept.get_mut(key).ok_or("not kept")?.used = used;
+        results.send(key, width, gone)
     };
-    let unpacked = |bytes: &[u8]| lz4_flex::decompress_size_prepended(bytes).map(Arc::new).map_err(|error| error.to_string());
-    let pixels = match data {
-        Pixels::Raw(pixels) => pixels,
-        Pixels::Compressed(bytes) => unpacked(&bytes)?,
-        Pixels::Put(put) => unpacked(&put.read().map_err(|error| error.to_string())?)?,
-    };
-    shrunk(&pixels, w, h, scale, width)
+    image(Ok(sent), width)
+}
+
+/// What says others' image is to be had, or one made of what was drawn, for
+/// `shown` pixels wide
+fn image(sent: Result<Result<Full, Msg>, String>, shown: f64) -> Result<Result<Msg, Img>, String> {
+    Ok(match sent? {
+        Ok(full) => Err(full.image(shown)?),
+        Err(shared) => Ok(shared),
+    })
 }
 
 /// Times what effects drew, `width` by `height`, is halved to show `shown`
@@ -676,7 +797,7 @@ fn dump(job: &Run, what: &str, pixels: &[u8]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{halve, halvings, halvings_left};
+    use super::{halve, halvings, halvings_left, told_apart};
 
     /// Made smaller on the GPU from what came at any size, it's as big as it
     /// would come: from an odd size it was halved once more, and stayed blurry
@@ -693,6 +814,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// One bit off anywhere, or one byte longer, it's another
+    #[test]
+    fn pixels_told_apart() {
+        let pixels: Vec<u8> = (0..1003u32).map(|at| (at * 7 % 251) as u8).collect();
+        let mut seen = std::collections::HashSet::from([told_apart(&pixels), told_apart(&pixels[1..]), told_apart(&[&pixels[..], &[0]].concat())]);
+        for bit in 0..pixels.len() * 8 {
+            let mut other = pixels.clone();
+            other[bit / 8] ^= 1 << (bit % 8);
+            seen.insert(told_apart(&other));
+        }
+        let [first, second] = [0, 1].map(|part| seen.iter().map(|hash| hash[part]).collect::<std::collections::HashSet<_>>().len());
+        assert_eq!([seen.len(), first, second], [pixels.len() * 8 + 3; 3]);
     }
 
     #[test]

@@ -512,6 +512,173 @@ exports.render = (device, frame) => {
     assert!(biggest > 0 && most <= biggest + more, "{test}: {} KB for four in a row, where one takes {} KB", most >> 10, biggest >> 10);
 }
 
+/// What one of a node's copies drew with its shaders is the others' too, which
+/// run on the same, as copies of a component do: run once, and one image for
+/// all of them. They were 83 of the 135 a big file ran as it opened. One
+/// that's changed has its own, and the rest are as they were once any goes
+#[test]
+fn shaders_of_copies_run_once() {
+    if super::software() {
+        return;
+    }
+    let test = "memory::shaders_of_copies_run_once";
+    let size = (1100, 900);
+    let (first, second) = (Look::new(-10.0, -10.0, 1.0, size), Look::new(1190.0, -10.0, 1.0, size));
+    let both = Look::new(-10.0, -10.0, 0.45, size);
+    let counts = || (EFFECTS_RUN.swap(0, Ordering::Relaxed), effects::RAN.swap(0, Ordering::SeqCst), super::super::SHARED.swap(0, Ordering::Relaxed));
+    let held = || stats().lock().unwrap().image_bytes >> 10;
+    // As `edits::REDRAWN`: tiles are drawn in parts again after an edit
+    let near = Allow { most: 16, some: 1000, line: 2 };
+    open("scenes/shaders", true, |open| {
+        let mut page = Page::read(&open.fixture.frames[0]);
+        let alone = page.whole();
+        let shaders = |page: &Page, within: u32| -> Vec<u32> { page.within(within).into_iter().filter(|&id| page.node(id).get("customEffectTextures").is_some()).collect() };
+        // The page again beside itself, its shaders on nodes of their own
+        let one = page.root;
+        let put = |page: &mut Page, of: u32, x: f32| {
+            let mut at = Fields::default();
+            at.put((x, 0.0));
+            let transform = at.get("transform").unwrap().clone();
+            page.add("STATIC_TRANSFORM_BINDING", vec![("childIndex", Value::Uint(of)), ("transform", transform)])
+        };
+        let two = page.copied(one);
+        let sides = [put(&mut page, one, 0.0), put(&mut page, two, 1200.0)];
+        let group = page.add("GROUP", vec![("childIndices", Value::Array(sides.map(Value::Uint).to_vec()))]);
+        page.root = group;
+        let copies = shaders(&page, sides[1]);
+        change_effects(&mut page, &copies, |name, value| {
+            if name == "nodeGuid" {
+                let Value::Record(guid) = value else { panic!("{value:?}") };
+                let Some((_, Value::Uint(id))) = guid.iter_mut().find(|(name, _)| &**name == "localID") else { panic!("{guid:?}") };
+                *id += 1 << 20;
+            }
+        });
+
+        let stage = open.tab();
+        stage.forget();
+        stage.send(&alone, |header| both.put(header));
+        stage.still();
+        let ((asked, once, _), least) = (counts(), held());
+        let stage = open.tab();
+        stage.forget();
+        stage.send(&page.whole(), |header| both.put(header));
+        stage.still();
+        let ((nodes, ran, shared), most) = (counts(), held());
+        println!("{test}: {once} runs for {asked} nodes, {least} KB of images, and with a copy of each {ran} for {nodes}, {shared} images shared, {most} KB");
+        assert!(asked >= 19 && nodes == asked * 2, "{test}: {nodes} nodes had their shaders run, {asked} without the copies");
+        assert!(ran == once && once + 3 <= asked, "{test}: {ran} runs for {nodes} nodes, {once} without the copies");
+        assert!(shared >= nodes - ran && most <= least + 64, "{test}: {shared} images were shared, {most} KB in all, {least} without the copies");
+
+        // As sharp closer up, from the same runs, and shared again once
+        // they've been let go of
+        for look in [first, second, both] {
+            stage.look(look);
+            stage.still();
+        }
+        stage.lessen();
+        stage.still();
+        let now = held();
+        assert_eq!(counts().1, 0, "{test}: they ran again closer up");
+        assert!(now <= least + 64, "{test}: {now} KB of images once they were made small and back, {least} without the copies");
+
+        // One of them set otherwise leaves the first as it was
+        stage.look(first);
+        let was = stage.still();
+        stage.look(second);
+        let before = stage.still();
+        counts();
+        let changed = change_effects(&mut page, &copies[..1], |name, value| {
+            let (true, Value::Array(chain)) = (name == "intraLayerChain", value) else { return };
+            let Value::Record(entry) = &mut chain[0] else { panic!() };
+            let Some((_, Value::String(params))) = entry.iter_mut().find(|(name, _)| &**name == "paramsJson") else { panic!("{entry:?}") };
+            let mut settings: serde_json::Value = serde_json::from_str(params).unwrap();
+            assert!(turned(&mut settings) > 0, "{test}: nothing to set in {settings}");
+            *params = settings.to_string();
+        });
+        stage.send(&changed, |header| second.put(header));
+        let after = stage.still();
+        let (_, ran, _) = counts();
+        println!("{test}: {ran} runs for one of them set otherwise");
+        assert!((1..=2).contains(&ran), "{test}: {ran} runs for one of them set otherwise");
+        assert!(after.rgba != before.rgba, "{test}: what was set shows nowhere");
+        stage.look(first);
+        check(test, &stage.still(), "the first, with its copy set otherwise", &was, &near);
+
+        // And the first deleted leaves the copies, as the page opens then
+        let gone = page.edit(&[group], |_, _, node| node.set_children(&node.children()[1..]));
+        stage.send(&gone, |header| second.put(header));
+        let left = stage.still();
+        stage.lessen();
+        let back = stage.still();
+        assert_eq!(counts().1, 0, "{test}: they ran again as others were deleted");
+        let stage = open.tab();
+        stage.forget();
+        stage.send(&page.whole(), |header| second.put(header));
+        let opened = stage.still();
+        let same = Allow { most: 1, some: 0, line: 0 };
+        check(test, &left, "the copies, with the first deleted", &opened, &same);
+        check(test, &back, "the copies made small and back, with the first deleted", &opened, &same);
+    });
+}
+
+/// `change` made to each field of what says which effects are on `ids`
+fn change_effects(page: &mut Page, ids: &[u32], change: impl Fn(&str, &mut Value)) -> Vec<u8> {
+    page.edit(ids, |_, _, node| {
+        let Some(Value::Array(textures)) = node.get_mut("customEffectTextures") else { return };
+        let Value::Record(fields) = &mut textures[0] else { return };
+        fields.iter_mut().for_each(|(name, value)| change(name, value));
+    })
+}
+
+/// Every number and switch in `settings` a bit different, and how many
+fn turned(settings: &mut serde_json::Value) -> usize {
+    match settings {
+        serde_json::Value::Number(number) => {
+            *settings = (number.as_f64().unwrap() * 0.8).into();
+            1
+        }
+        serde_json::Value::Array(all) => all.iter_mut().map(turned).sum(),
+        serde_json::Value::Object(all) => all.values_mut().map(turned).sum(),
+        _ => 0,
+    }
+}
+
+/// Unless it draws otherwise each time, which code that asks for a random
+/// number or the time may. What it counts outside its functions doesn't go
+/// on from one run to the next, which are of any node
+#[test]
+fn shaders_by_chance_run_each_time() {
+    let test = "memory::shaders_by_chance_run_each_time";
+    let device = super::super::super::present::Device::open().unwrap();
+    let mut host = Host::new(device.adapters.effects.as_ref().unwrap()).unwrap();
+    // As gray as `at` says
+    let code = |outside: &str, at: &str| format!("{outside}; exports.render = (device, {{ output }}) => {{ const at = {at}; const encoder = device.createCommandEncoder(); encoder.beginRenderPass({{ colorAttachments: [{{ view: output.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [at, at, at, 1] }}] }}).end(); device.queue.submit([encoder.finish()]); }};");
+    let asks = [
+        ("", "Math.random()", true),
+        ("const seed = Math.random()", "seed", true),
+        ("", "Date.now() % 256 / 255", true),
+        ("", "new Date() % 256 / 255", true),
+        ("", "Date().length / 255", true),
+        ("", "new (new Date(5).constructor)().getTime() % 256 / 255", true),
+        ("", "globalThis.performance ? performance.now() % 1 : Math.random()", true),
+        ("", "new Date(5).getTime() / 255", false),
+        ("", "new Date(5) instanceof Date ? Math.sin(1) : 0", false),
+        ("let count = 0", "(count += 1) / 255", false),
+        ("const kept = {}", "(kept.count = (kept.count ?? 0) + 1) / 255", false),
+        ("", "(globalThis.count = (globalThis.count ?? 0) + 1) / 255", true),
+    ];
+    for (outside, at, varies) in asks {
+        let what = format!("{outside} {at}");
+        host.load(&what, &code(outside, at)).unwrap();
+        let mut run = || (host.run("1:2", &[(what.clone(), "{}".to_string())], vec![0; 64], 4, 4, 1.0, 0.0).unwrap(), host.varies);
+        let runs = [run(), run(), run()];
+        assert!(runs.iter().all(|run| run.1 == varies), "{test}: {what}: {:?}", runs.map(|run| run.1));
+        assert!(varies || runs[0].0 == runs[1].0 && runs[1].0 == runs[2].0, "{test}: {what} draws otherwise each time");
+        // What's picked at random once is the same as its settings change
+        assert!(outside != "const seed = Math.random()" || runs[0].0 == runs[2].0, "{test}: {what} is picked again for each run");
+    }
+}
+
 /// Once edits of what shaders run on are undone and it's rested, what's kept
 /// of their images and noted of them is as it was, rather than one more of
 /// each step there's been

@@ -1103,6 +1103,9 @@ pub struct Host {
     /// When the code running now is stopped, as a loop in it would otherwise
     /// hold the effects' thread forever
     deadline: Rc<Cell<Option<std::time::Instant>>>,
+    /// Whether what ran last could draw otherwise run again on the same, as
+    /// it asked for a random number or the time
+    pub varies: bool,
 }
 
 /// The most bytes of GPU memory a chain of effects has taken
@@ -1160,7 +1163,7 @@ impl Host {
             shim.map_err(|_| describe(&ctx))?;
             Ok(())
         })?;
-        Ok(Self { runtime, context, gpu, deadline })
+        Ok(Self { runtime, context, gpu, deadline, varies: false })
     }
 
     /// Whether effect `id`'s code is loaded
@@ -1254,7 +1257,7 @@ impl Host {
             self.context.with(|ctx| {
                 let promise: rquickjs::Promise = ctx.globals().get("__ran").map_err(|error| error.to_string())?;
                 match promise.state() {
-                    rquickjs::promise::PromiseState::Resolved => Ok(()),
+                    rquickjs::promise::PromiseState::Resolved => Ok(promise.result::<bool>().is_none_or(|varies| varies.unwrap_or(true))),
                     rquickjs::promise::PromiseState::Rejected => {
                         let _ = promise.result::<Value>();
                         Err(describe(&ctx))
@@ -1263,7 +1266,7 @@ impl Host {
                 }
             })
         });
-        let finished = self.timed_out(finished);
+        let finished = self.timed_out(finished).map(|varies| self.varies = varies);
         let js = began.elapsed();
         // What it ran with is kept no longer than the run: its output is
         // kept instead, and it runs again from setup if it has to

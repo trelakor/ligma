@@ -250,34 +250,71 @@
   const effects = new Map();
   const runtimes = new Map();
 
-  globalThis.__load = (id, code) => {
+  // Whether what runs now asked for a random number or the time, so it draws
+  // otherwise each time
+  let varies = false;
+  const varying = (read) => (...args) => {
+    varies = true;
+    return read(...args);
+  };
+  Math.random = varying(Math.random);
+  const RealDate = Date;
+  RealDate.now = varying(RealDate.now);
+  globalThis.Date = new Proxy(RealDate, {
+    apply: varying(() => RealDate()),
+    construct: (_, args, target) => (args.length ? Reflect.construct(RealDate, args, target) : new RealDate(RealDate.now())),
+  });
+  RealDate.prototype.constructor = globalThis.Date;
+  if (globalThis.performance) globalThis.performance = { now: varying(performance.now.bind(performance)), timeOrigin: 0 };
+
+  // Effect `effect`'s module, run anew
+  const start = ({ make }) => {
     const module = { exports: {} };
-    new Function("module", "exports", "require", code)(module, module.exports, (name) => {
+    make(module, module.exports, (name) => {
       throw new Error(`can't require ${name}`);
     });
-    const loaded = module.exports;
-    if (typeof loaded.render !== "function") throw new Error("the effect has no render function");
-    effects.set(id, loaded);
+    if (typeof module.exports.render !== "function") throw new Error("the effect has no render function");
+    return module.exports;
+  };
+
+  globalThis.__load = (id, code) => {
+    const effect = { make: new Function("module", "exports", "require", code) };
+    varies = false;
+    effect.module = start(effect);
+    effect.varies = varies;
+    effects.set(id, effect);
     for (const [key, runtime] of runtimes) if (runtime.id === id) runtimes.delete(key);
   };
   globalThis.__has = (id) => effects.has(id);
 
   const placeholder = (usage) => new GPUTexture(call("createTexture", { size: [1, 1], format: "rgba8unorm", usage }), { size: [1, 1], format: "rgba8unorm", usage });
 
+  let names;
+
   // Runs node `node`'s chain of effects, `[[id, params], ...]`, from
   // texture `input` to texture `output`, both `width` by `height`. Each
-  // effect's state is kept between runs, as Figma keeps it for each node
+  // effect's state is kept between runs, as Figma keeps it for each node.
+  // Its module is run anew for each, so what it counts or keeps outside its
+  // functions says nothing of what the next draws, on this node or another.
+  // Those that vary keep theirs, or they'd look different at each step as a
+  // setting's dragged. Returns whether any did
   globalThis.__run = async (node, chain, input, output, [width, height, renderScale, time]) => {
     const size = [width, height];
     const source = new GPUTexture(input, { size, format: "rgba8unorm", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT });
     const target = new GPUTexture(output, { size, format: "rgba8unorm", usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.TEXTURE_BINDING });
     const between = [];
     let from = source;
+    let varied = false;
+    const modules = new Map();
     made = [];
     try {
       for (const [index, [id, params]] of chain.entries()) {
-        const effect = effects.get(id);
-        if (!effect) throw new Error(`effect ${id} isn't loaded`);
+        const loaded = effects.get(id);
+        if (!loaded) throw new Error(`effect ${id} isn't loaded`);
+        varies = loaded.varies;
+        const effect = modules.get(id) ?? loaded.module ?? start(loaded);
+        modules.set(id, effect);
+        loaded.module = null;
         const key = `${node}|${index}`;
         let runtime = runtimes.get(key);
         if (!runtime || runtime.id !== id) {
@@ -313,6 +350,9 @@
         frameState.frame += 1;
         frameState.params = params;
         await effect.render(device, frame());
+        loaded.varies = varies;
+        if (varies) loaded.module = effect;
+        varied ||= varies;
         // What it drew with goes before the next makes its own, so a chain
         // takes the memory of its biggest effect, not of all of them
         if (!last) {
@@ -326,9 +366,12 @@
     } finally {
       for (const texture of between) texture.destroy();
     }
+    // What one leaves with everything's own is there for all that run after
+    return varied || Object.getOwnPropertyNames(globalThis).some((name) => name !== "__ran" && !names.has(name));
   };
 
   globalThis.__forget = (node) => {
     for (const key of [...runtimes.keys()]) if (key.startsWith(`${node}|`)) runtimes.delete(key);
   };
+  names = new Set(Object.getOwnPropertyNames(globalThis));
 })();
