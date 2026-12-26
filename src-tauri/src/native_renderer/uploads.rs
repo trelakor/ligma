@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 
 use skia_safe::gpu::d3d::TextureResourceInfo;
 use skia_safe::gpu::{self, Protected, SurfaceOrigin};
+use skia_safe::images::BitDepth;
 use skia_safe::surface::BackendHandleAccess;
-use skia_safe::{ColorType, Image, Surface};
+use skia_safe::{ColorSpace, ColorType, ISize, Image, ImageInfo, PictureRecorder, Rect, Surface};
 use windows::core::Interface;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -24,6 +25,7 @@ use super::draw::Img;
 pub struct Uploaded {
     texture: ID3D12Resource,
     levels: u32,
+    info: ImageInfo,
 }
 
 // D3D12's are free-threaded
@@ -31,8 +33,8 @@ unsafe impl Send for Uploaded {}
 unsafe impl Sync for Uploaded {}
 
 impl Uploaded {
-    /// `image`, which it was made from, on the GPU
-    pub fn wrap(self, context: &mut gpu::DirectContext, image: &Image) -> Option<Image> {
+    /// The image it was made from, on the GPU
+    pub fn wrap(self, context: &mut gpu::DirectContext) -> Option<Image> {
         let info = TextureResourceInfo {
             resource: self.texture,
             alloc: None,
@@ -43,8 +45,8 @@ impl Uploaded {
             sample_quality_pattern: 0,
             protected: Protected::No,
         };
-        let texture = gpu::backend_textures::make_d3d((image.width(), image.height()), &info, "ligma image");
-        gpu::images::borrow_texture_from(context, &texture, SurfaceOrigin::TopLeft, image.color_type(), image.alpha_type(), image.color_space())
+        let texture = gpu::backend_textures::make_d3d((self.info.width(), self.info.height()), &info, "ligma image");
+        gpu::images::borrow_texture_from(context, &texture, SurfaceOrigin::TopLeft, self.info.color_type(), self.info.alpha_type(), self.info.color_space())
     }
 }
 
@@ -203,10 +205,16 @@ impl Uploads {
     /// `img` copied to the GPU, where it can be. The render thread does it
     /// otherwise, with its smaller copies made here, which take a hundred
     /// milliseconds or more for a big one, holding up all it draws. Only
-    /// then, as Skia copies all of it to make them
+    /// then, as Skia copies all of it to make them. Its pixels go once the
+    /// GPU has them, as hundreds can wait for the render thread while it's
+    /// at a big scene
     pub fn upload(&self, img: &mut Img) {
         img.uploaded = self.uploaded(&img.image);
-        if img.uploaded.is_none() && !img.image.is_texture_backed() {
+        if img.uploaded.is_some() {
+            if let Some(image) = without_pixels(img.image.dimensions()) {
+                img.image = image;
+            }
+        } else if !img.image.is_texture_backed() {
             if let Some(image) = img.image.with_default_mipmaps() {
                 img.image = image;
             }
@@ -232,7 +240,7 @@ impl Uploads {
         let _timed = super::span::alone("copy an image");
         let made = copier.as_mut()?.copy((width, height), &levels);
         match made {
-            Ok(texture) => Some(Uploaded { texture, levels: levels.len() as u32 }),
+            Ok(texture) => Some(Uploaded { texture, levels: levels.len() as u32, info: info.clone() }),
             Err(error) => {
                 log::warn!("native renderer: an image couldn't be copied to the GPU: {error}");
                 None
@@ -254,6 +262,14 @@ impl Uploads {
         let mut copier = copier.lock().unwrap();
         copier.as_mut().ok_or("nothing to read it with")?.read(&drawn.texture.resource).map_err(|error| error.to_string())
     }
+}
+
+/// An image `size` big with nothing in it, which takes no memory
+fn without_pixels(size: ISize) -> Option<Image> {
+    let mut recorder = PictureRecorder::new();
+    recorder.begin_recording(Rect::from_isize(size), false);
+    let nothing = recorder.finish_recording_as_picture(None)?;
+    skia_safe::images::deferred_from_picture(nothing, size, None, None, BitDepth::U8, ColorSpace::new_srgb(), None)
 }
 
 struct Level<'a> {

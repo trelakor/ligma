@@ -7541,6 +7541,20 @@ impl Painter {
             self.wake_effects(&key);
             return;
         }
+        let mut img = img;
+        let uploaded = img.uploaded.take().filter(|_| upload);
+        let copied = uploaded.is_some();
+        if let Some(uploaded) = uploaded {
+            let _span = super::span::span("upload image");
+            // Its pixels are nowhere else by now, so where Skia can't draw
+            // it, it's asked for again
+            let Some(image) = uploaded.wrap(&mut self.gpu.context) else {
+                log::warn!("native renderer: image {key} couldn't be drawn from the GPU");
+                self.handle(Msg::Failed(key));
+                return;
+            };
+            img.image = image;
+        }
         // All that drew without it, or with it at another size, is drawn
         // again. The same image only sharper leaves thumbs of what drew it
         // as they are
@@ -7588,21 +7602,15 @@ impl Painter {
             tree.forget_patterns(Some(&key));
         }
         drop(pictures_span);
-        let mut img = img;
-        if upload {
+        if upload && !copied {
             let _span = super::span::span("upload image");
-            match img.uploaded.take().and_then(|uploaded| uploaded.wrap(&mut self.gpu.context, &img.image)) {
-                Some(image) => img.image = image,
-                None => {
-                    #[cfg(test)]
-                    UPLOADED_HERE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    img.image = self::upload(&mut self.gpu.context, img.image);
-                    // Its copy on the way up is let go once the GPU has it, not
-                    // with those of every other image that came in meanwhile
-                    if img.bytes() > 1 << 20 {
-                        let _ = self.gpu.context.flush_and_submit();
-                    }
-                }
+            #[cfg(test)]
+            UPLOADED_HERE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            img.image = self::upload(&mut self.gpu.context, img.image);
+            // Its copy on the way up is let go once the GPU has it, not
+            // with those of every other image that came in meanwhile
+            if img.bytes() > 1 << 20 {
+                let _ = self.gpu.context.flush_and_submit();
             }
         }
         let vram = if tracing() { self.gpu.used() >> 20 } else { 0 };

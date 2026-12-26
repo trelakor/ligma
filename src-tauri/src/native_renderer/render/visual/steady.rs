@@ -658,9 +658,10 @@ fn images_are_copied_as_skia_does() {
         let info = skia_safe::ImageInfo::new((width, height), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
         let image = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&pixels), width as usize * 4).unwrap();
         let mut img = Img { image: image.with_default_mipmaps().unwrap_or(image), original: (width as u32, height as u32), area: None, stale: false, uploaded: None };
+        let image = img.image.clone();
         uploads.upload(&mut img);
-        let ours = img.uploaded.take().expect("copied").wrap(&mut gpu.context, &img.image).unwrap();
-        let skias = super::super::upload(&mut gpu.context, img.image.clone());
+        let ours = img.uploaded.take().expect("copied").wrap(&mut gpu.context).unwrap();
+        let skias = super::super::upload(&mut gpu.context, image);
         assert_eq!(ours.has_mipmaps(), skias.has_mipmaps());
         let (ours, skias) = (levels(&mut gpu, &ours), levels(&mut gpu, &skias));
         assert_eq!(ours.len(), skias.len(), "{width}x{height}");
@@ -668,6 +669,33 @@ fn images_are_copied_as_skia_does() {
             assert!(ours == skias, "{width}x{height}'s level {level} isn't as Skia makes it");
         }
     }
+}
+
+/// An image's pixels are in ordinary memory no longer than till the GPU has
+/// them, though the render thread's still to take it in
+#[test]
+fn pixels_go_once_copied() {
+    struct Pixels(Vec<u8>, #[allow(dead_code)] std::sync::Arc<()>);
+    impl AsRef<[u8]> for Pixels {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+    let mut gpu = Gpu::new(&Device::open().unwrap(), 64, 64).unwrap();
+    let uploads = super::super::super::uploads::Uploads::default();
+    uploads.start(&gpu.device);
+    let info = skia_safe::ImageInfo::new((640, 480), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
+    let held = std::sync::Arc::new(());
+    let pixels = skia_safe::Data::new_with_owner(Pixels(vec![200; 640 * 480 * 4], held.clone()));
+    let image = skia_safe::images::raster_from_data(&info, pixels, 640 * 4).unwrap();
+    let mut img = Img { image, original: (640, 480), area: None, stale: false, uploaded: None };
+    uploads.upload(&mut img);
+    assert_eq!(std::sync::Arc::strong_count(&held), 1, "the pixels are still held");
+    assert_eq!((img.image.width(), img.image.height()), (640, 480));
+    let image = img.uploaded.take().expect("copied").wrap(&mut gpu.context).unwrap();
+    assert_eq!(image.image_info(), &info);
+    let levels = levels(&mut gpu, &image);
+    assert!(levels.iter().flatten().all(|&channel| channel == 200), "drawn otherwise than its pixels");
 }
 
 /// Images kept small, of which a page has hundreds, don't each take a page of
@@ -690,7 +718,7 @@ fn small_images_share_memory() {
         let image = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&pixels), 64 * 4).unwrap();
         let mut img = Img { image: image.with_default_mipmaps().unwrap_or(image), original: (64, 64), area: None, stale: false, uploaded: None };
         uploads.upload(&mut img);
-        kept.push(img.uploaded.take().expect("copied").wrap(&mut gpu.context, &img.image).unwrap());
+        kept.push(img.uploaded.take().expect("copied").wrap(&mut gpu.context).unwrap());
     }
     let _ = gpu.context.flush_submit_and_sync_cpu();
     // What tests before let go of can still be going back
