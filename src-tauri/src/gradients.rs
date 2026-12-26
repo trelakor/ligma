@@ -20,8 +20,10 @@
 //! one of Figma's own gradients, and its editor, color picker and canvas
 //! handles work on it as on any other. A multi-point one's colors are the
 //! stops of a linear gradient. Ligma draws the real look over the layer
-//! with WebGL, leaving holes for Figma's handles, and the same shader makes
-//! the image once the picker closes, so the two match grain for grain. The
+//! with WebGL, and the same shader makes the image once the picker closes,
+//! so the two match grain for grain. Its drawing is left open wherever
+//! Figma's canvas shows more than the plain gradient, so Figma's handles,
+//! guides and selection stay in view. The
 //! edit is kept on the layer too (`ligma`/`gradient-open`), so one cut
 //! short is finished later. See gradients.js
 

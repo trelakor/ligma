@@ -162,14 +162,44 @@
       }
       result = sum / float(samples * samples) * opacity;
     }`;
-  let gpu = null;
-  const painter = () => {
-    if (gpu && !gpu.gl.isContextLost()) return gpu;
-    const canvas = document.createElement("canvas");
-    const gl = canvas.getContext("webgl2", { antialias: false, depth: false, premultipliedAlpha: true, preserveDrawingBuffer: true });
-    if (!gl) throw new Error("no WebGL");
+  // Where Figma's canvas shows more than the layer's plain gradient: its
+  // handles, guides, measurements and selection. `seen` is Figma's canvas,
+  // `plain` what the gradient alone would be there and `mask` the layer's
+  // shape. At the shape's edge, or where Ligma can't tell what's under it
+  // (`sure`), only the colors Figma draws those in count. In `hush`, where
+  // a multi-point one's carrier has its handles, only the guides' red does
+  const CUT = `#version 300 es
+    precision highp float;
+    uniform sampler2D seen, plain, mask;
+    uniform vec2 origin, whole;
+    uniform vec4 hush;
+    uniform float height;
+    uniform bool sure;
+    out vec4 result;
+    float near(vec3 c, vec3 to) { return 1.0 - smoothstep(0.12, 0.3, distance(c, to)); }
+    void main() {
+      vec2 pixel = vec2(gl_FragCoord.x, height - gl_FragCoord.y);
+      vec4 c = texture(seen, (origin + pixel) / whole);
+      result = vec4(0.0);
+      if (c.a < 0.99) return;
+      ivec2 spot = ivec2(gl_FragCoord.xy);
+      ivec2 last = textureSize(plain, 0) - 1;
+      float off = 9.0;
+      float inside = 1.0;
+      for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+        ivec2 to = clamp(spot + ivec2(x, y), ivec2(0), last);
+        off = min(off, distance(c.rgb, texelFetch(plain, to, 0).rgb));
+        inside = min(inside, texelFetch(mask, ivec2(to.x, last.y - to.y), 0).a);
+      }
+      float red = near(c.rgb, vec3(0.949, 0.282, 0.133));
+      float known = max(red, max(near(c.rgb, vec3(1.0)), max(near(c.rgb, vec3(0.051, 0.6, 1.0)), near(c.rgb, vec3(0.592, 0.278, 1.0)))));
+      bool quiet = pixel.x > hush.x && pixel.y > hush.y && pixel.x < hush.z && pixel.y < hush.w;
+      float cut = quiet ? red : sure && inside > 0.99 ? 1.0 : known;
+      result = vec4(cut * smoothstep(0.05, 0.12, off));
+    }`;
+  const programOf = (gl, fragment) => {
     const program = gl.createProgram();
-    for (const [type, source] of [[gl.VERTEX_SHADER, VERTEX], [gl.FRAGMENT_SHADER, FRAGMENT]]) {
+    for (const [type, source] of [[gl.VERTEX_SHADER, VERTEX], [gl.FRAGMENT_SHADER, fragment]]) {
       const shader = gl.createShader(type);
       gl.shaderSource(shader, source);
       gl.compileShader(shader);
@@ -177,20 +207,28 @@
     }
     gl.linkProgram(program);
     if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program) || "shader");
-    gl.useProgram(program);
+    const places = {};
+    return { program, at: (name) => (places[name] ??= gl.getUniformLocation(program, name)) };
+  };
+  let gpu = null;
+  const painter = () => {
+    if (gpu && !gpu.gl.isContextLost()) return gpu;
+    const canvas = document.createElement("canvas");
+    const gl = canvas.getContext("webgl2", { antialias: false, depth: false, premultipliedAlpha: true, preserveDrawingBuffer: true });
+    if (!gl) throw new Error("no WebGL");
+    const { program, at } = programOf(gl, FRAGMENT);
     gl.bindVertexArray(gl.createVertexArray());
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-    const places = {};
-    const at = (name) => (places[name] ??= gl.getUniformLocation(program, name));
-    gpu = { canvas, gl, at };
+    gpu = { canvas, gl, at, program, cutter: null };
     return gpu;
   };
   const rgba = ({ r, g, b, a = 1 }) => [r, g, b, a];
   // `defs` drawn one over the other, each with an `opacity`, `width` by
   // `height` pixels. `{ color }` is a solid
   const paintAll = (defs, width, height, u, v, scale = null) => {
-    const { canvas, gl, at } = painter();
+    const { canvas, gl, at, program } = painter();
+    gl.useProgram(program);
     if (canvas.width !== width || canvas.height !== height) Object.assign(canvas, { width, height });
     gl.viewport(0, 0, width, height);
     gl.clearColor(0, 0, 0, 0);
@@ -232,6 +270,37 @@
       gl.uniform1i(at("samples"), grain && scale ? clamp(Math.ceil(scale * texels[0]), 1, 6) : 1);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     }
+    return canvas;
+  };
+  // What Ligma's drawing leaves uncovered, as a canvas to cut out of it
+  const cutAll = (defs, width, height, u, v, { seen, mask, origin, whole, hush, sure }) => {
+    const { canvas, gl } = painter();
+    gpu.cutter ??= { ...programOf(gl, CUT), frame: gl.createFramebuffer(), textures: [0, 1, 2].map(() => gl.createTexture()) };
+    const { program, at, frame, textures } = gpu.cutter;
+    const load = (i, source) => {
+      gl.activeTexture(gl.TEXTURE0 + i);
+      gl.bindTexture(gl.TEXTURE_2D, textures[i]);
+      for (const name of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, name, gl.NEAREST);
+      for (const name of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.texParameteri(gl.TEXTURE_2D, name, gl.CLAMP_TO_EDGE);
+      if (source) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+      else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    };
+    load(0, seen);
+    load(1, null);
+    load(2, mask);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, frame);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, textures[1], 0);
+    paintAll(defs, width, height, u, v);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.useProgram(program);
+    ["seen", "plain", "mask"].forEach((name, i) => gl.uniform1i(at(name), i));
+    gl.uniform2fv(at("origin"), origin);
+    gl.uniform2fv(at("whole"), whole);
+    gl.uniform4fv(at("hush"), hush);
+    gl.uniform1f(at("height"), height);
+    gl.uniform1i(at("sure"), sure ? 1 : 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
     return canvas;
   };
   const encode = async (def) => {
@@ -881,10 +950,28 @@
     run();
   };
 
-  // Every frame an edit's open: what the file says now, drawn if it's new
+  // Every frame an edit's open: what the file says now, drawn if it's new.
+  // Figma's canvas can only be read in the frame it's drawn in, after it's
+  // drawn, so this waits for a resize observer's turn, which comes after
+  // every animation frame callback
+  const beat = element("div");
+  beat.style.cssText = "position: fixed; left: 0; top: 0; width: 1px; height: 1px; visibility: hidden; pointer-events: none; contain: strict";
+  const beats = new ResizeObserver(() => beat.isConnected && frame());
   const tick = () => {
-    if (!edits.size) return;
+    if (!edits.size) {
+      beats.disconnect();
+      beat.remove();
+      return;
+    }
     requestAnimationFrame(tick);
+    if (!beat.isConnected) {
+      document.body.append(beat);
+      beats.observe(beat);
+    }
+    beat.style.width = beat.style.width === "1px" ? "2px" : "1px";
+  };
+  const frame = () => {
+    look();
     for (const current of [...edits.values()]) {
       try {
         const { node, state } = current;
@@ -936,6 +1023,20 @@
     }
     return canvasNow;
   };
+  // The last frame Figma drew. One it didn't draw in reads as clear, which
+  // leaves this as it was
+  const seen = document.createElement("canvas");
+  const seenContext = seen.getContext("2d");
+  const look = () => {
+    const canvas = figmaCanvas();
+    if (!canvas?.width) return;
+    if (seen.width !== canvas.width || seen.height !== canvas.height) Object.assign(seen, { width: canvas.width, height: canvas.height });
+    seenContext.drawImage(canvas, 0, 0);
+  };
+  // Figma's canvas can change with nothing of the layer's new, as when a
+  // guide shows, mostly while there's input
+  let inputAt = -1e9;
+  for (const type of ["pointermove", "pointerdown", "pointerup", "keydown", "keyup", "wheel"]) addEventListener(type, () => (inputAt = performance.now()), { capture: true, passive: true });
   const solid = (paint) => paint?.type === "SOLID" && paint.visible !== false;
   const topOf = (node) => paintsOf(node, "fills").filter((paint) => paint.visible !== false).at(-1);
   const bounds = (node) => {
@@ -949,13 +1050,15 @@
   const meets = (a, b) => a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
   // What's round the layer: `cuts`, the boxes of layers over it, which show
   // through Ligma's drawing, `clips`, the frames it's clipped by, and
-  // `under`, the color behind it, for a gradient that's partly clear
+  // `under`, the color behind it, for a gradient that's partly clear, with
+  // `flat` when there's nothing else there
   const surroundings = (node) => {
     const box = node.absoluteBoundingBox;
     const [cuts, clips] = [[], []];
     let under = null;
+    let flat = true;
     let page = null;
-    if (!box) return { cuts, clips, under, page };
+    if (!box) return { cuts, clips, under, flat: false, page };
     const over = (layer) => {
       if (cuts.length >= 200 || layer.visible === false || layer.name === "Ligma loading") return;
       const b = bounds(layer);
@@ -965,22 +1068,28 @@
     for (let child = node, parent = node.parent; parent && "children" in parent; child = parent, parent = parent.parent) {
       const at = parent.children.indexOf(child);
       parent.children.slice(at + 1).forEach(over);
+      if (!under && at > 200) flat = false;
       for (let i = at - 1; !under && i >= Math.max(0, at - 200); i--) {
         const below = parent.children[i];
+        const reach = below.visible !== false && bounds(below);
+        if (reach && meets(reach, box)) flat &&= covers(reach, box) && !below.children?.length;
         const top = below.visible !== false && ["RECTANGLE", "FRAME"].includes(below.type) && topOf(below);
         const b = top && solid(top) && (top.opacity ?? 1) === 1 && bounds(below);
         if (b && covers(b, box)) under = top.color;
       }
       if (parent.type === "PAGE") {
         page = parent;
-        under ??= parent.backgrounds?.find(solid)?.color;
+        const back = parent.backgrounds?.find(solid);
+        if (!under && (back?.opacity ?? 1) < 1) flat = false;
+        under ??= back?.color;
         break;
       }
       const top = topOf(parent);
+      if (!under && top) flat &&= solid(top) && (top.opacity ?? 1) === 1;
       if (!under && solid(top)) under = top.color;
       if (parent.clipsContent && parent.absoluteBoundingBox) clips.push(parent.absoluteBoundingBox);
     }
-    return { cuts, clips, under, page };
+    return { cuts, clips, under, flat: flat && !!under, page };
   };
 
   // Ligma's drawing over the layer, right after Figma's canvas in the page,
@@ -1029,7 +1138,9 @@
         path.closePath();
       };
       const length = Math.hypot(to[0] - from[0], to[1] - from[1]) || 1;
-      const normal = [(to[1] - from[1]) / length, -(to[0] - from[0]) / length];
+      // The other side in a flipped layer
+      const side = (view.m[0] * view.m[3] - view.m[1] * view.m[2] < 0 ? -1 : 1) / length;
+      const normal = [(to[1] - from[1]) * side, -(to[0] - from[0]) * side];
       [[from, 1.5], [to, 1.5], [to, -1.5], [from, -1.5]].forEach(([[x, y], k], i) => path[i ? "lineTo" : "moveTo"](x + normal[0] * k, y + normal[1] * k));
       path.closePath();
       dot(from, 5);
@@ -1075,6 +1186,23 @@
       return all[own].opacity === 1 && colors.every(({ color }) => (color.a ?? 1) === 1) ? all.slice(own) : [{ color: round.under ?? { r: 1, g: 1, b: 1 } }, ...all];
     };
 
+    // The same as Figma draws it now, and whether that's all there is there
+    const plainly = (paints) => {
+      const { list, index, def } = current;
+      const all = paintsOf(node, list);
+      // Already an image, or removed
+      if (!gradient(all[index])) return { plain: paints, sure: false };
+      const own = strip(all[index]);
+      const plain = paints.map((each) => (each.own ? { ...each, def: { kind: "grain", paint: own, w: def.w, h: def.h } } : each));
+      const shown = paints[0].color ? all : all.slice(index);
+      let sure = (!paints[0].color || round.flat) && !shown.some((paint) => paint.visible !== false && !(paint.type === "SOLID" || gradient(paint) || defOf(node, paint)));
+      sure &&= !shown.some((paint) => paint.visible !== false && (paint.blendMode ?? "NORMAL") !== "NORMAL");
+      sure &&= !node.effects?.some((effect) => effect.visible !== false && effect.type !== "DROP_SHADOW") && api()?.root.documentColorProfile !== "DISPLAY_P3";
+      for (let each = node; sure && each && each.type !== "PAGE"; each = each.parent) sure = (each.opacity ?? 1) === 1 && ["NORMAL", "PASS_THROUGH", undefined].includes(each.blendMode);
+      return { plain, sure };
+    };
+
+    let cutAt = 0;
     const draw = () => {
       const figma = api();
       const canvas = figmaCanvas();
@@ -1102,8 +1230,9 @@
       const paints = stack();
       live.hidden = width < 1 || height < 1 || !paints.length || round.page?.id !== figma.currentPage.id;
       const key = JSON.stringify([rect.left, rect.top, rect.width, rect.height, view.m, W, H, paints, round.cuts, round.clips, current.state === "open", current.list]);
-      if (key !== drawn) {
+      if (key !== drawn || now - inputAt < 600 || now - cutAt > 200) {
         drawn = key;
+        cutAt = now;
         Object.assign(root.style, { left: `${rect.left}px`, top: `${rect.top}px`, width: `${rect.width}px`, height: `${rect.height}px` });
         placeMarks();
         if (!live.hidden) {
@@ -1163,6 +1292,11 @@
           context.setTransform(1, 0, 0, 1, 0, 0);
           context.globalCompositeOperation = "source-in";
           context.drawImage(painted, 0, 0);
+          const hush = def.kind === "points" && current.state === "open" ? [block.offsetLeft * ratio - x0, block.offsetTop * ratio - y0, (block.offsetLeft + block.offsetWidth) * ratio - x0, (block.offsetTop + block.offsetHeight) * ratio - y0] : [0, 0, 0, 0];
+          const { plain, sure } = plainly(paints);
+          const cut = cutAll(plain, width, height, u, v, { seen, mask: live, origin: [x0, y0], whole: [rect.width * ratio, rect.height * ratio], hush, sure });
+          context.globalCompositeOperation = "destination-out";
+          context.drawImage(cut, 0, 0);
           screen();
           context.globalCompositeOperation = "destination-out";
           context.fill(boxPath(round.cuts));
