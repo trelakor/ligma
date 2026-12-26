@@ -381,28 +381,43 @@ impl Img {
 
 type PatternKey = (usize, u64, i32);
 
-/// An image as 16 nearest samples a pixel average, which is how Figma's
-/// canvas shows images and how exact tiles draw them: a turned square of 4 in
-/// each quarter of the pixel. `footprint` takes a pixel's offsets to the
-/// image's texels
-pub(super) const BOX: &str = r#"
-uniform shader image;
-uniform float2x2 footprint;
+/// What `NEAREST` or `SMOOTHED`, which comes before it, has at 16 places in a
+/// pixel on average, which is how Figma's canvas shows images and patterns: at
+/// a turned square of 4 in each quarter of the pixel. `footprint` takes a
+/// pixel's offsets to the image's texels
+pub(super) const IN_A_PIXEL: &str = r#"
 half4 main(float2 p) {
     half4 sum = half4(0);
     for (int i = 0; i < 4; i++) {
         for (int j = 0; j < 4; j++) {
             float2 o = float2(mod(float(i), 2.0), floor(float(i) / 2.0)) * 0.5 - 0.25;
             o += float2(mod(float(j) * 2.0 + 1.0, 5.0), float(j)) * 0.125 - 0.1875;
-            sum += image.eval(p + footprint * o);
+            sum += at(p + footprint * o);
         }
     }
     return sum / 16.0;
 }
 "#;
 
-/// `BOX` of texels smoothed into each other, which is how Figma's canvas shows
-/// a pattern's tile, none of it into the next one's. `image` is twice its size,
+/// As `IN_A_PIXEL` where each pixel's drawn 4 times 4 times over: at 2 places
+/// each, which have it in as many columns and rows, 8, as Figma's 16 are in
+const IN_A_SAMPLE: &str = r#"
+half4 main(float2 p) {
+    return (at(p + footprint * float2(0.0625)) + at(p - footprint * float2(0.0625))) / 2.0;
+}
+"#;
+
+/// An image's texels as they are
+pub(super) const NEAREST: &str = r#"
+uniform shader image;
+uniform float2x2 footprint;
+half4 at(float2 t) {
+    return image.eval(t);
+}
+"#;
+
+/// Texels smoothed into each other, which is how Figma's canvas shows a
+/// pattern's tile, none of it into the next one's. `image` is twice its size,
 /// as Skia takes a child's linear sampling for nearest at its own. Smoothing it
 /// here takes 64 of its texels, which took the driver 0.2 s to compile for each
 /// kind of shape filled
@@ -413,21 +428,12 @@ uniform float2 size;
 uniform float2 gap;
 uniform float2 moved;
 uniform float tiled;
-half4 main(float2 p) {
-    half4 sum = half4(0);
-    for (int i = 0; i < 4; i++) {
-        for (int j = 0; j < 4; j++) {
-            float2 o = float2(mod(float(i), 2.0), floor(float(i) / 2.0)) * 0.5 - 0.25;
-            o += float2(mod(float(j) * 2.0 + 1.0, 5.0), float(j)) * 0.125 - 0.1875;
-            float2 t = p + footprint * o;
-            t += fract(floor(t / size).yx * 0.5) * size * moved;
-            if (tiled > 0.0) {
-                t = clamp(fract(t / size) * (size - gap), float2(0.5), size - gap - 1.0);
-            }
-            sum += image.eval(t * 2.0);
-        }
+half4 at(float2 t) {
+    t += fract(floor(t / size).yx * 0.5) * size * moved;
+    if (tiled > 0.0) {
+        t = clamp(fract(t / size) * (size - gap), float2(0.5), size - gap - 1.0);
     }
-    return sum / 16.0;
+    return image.eval(t * 2.0);
 }
 "#;
 
@@ -442,8 +448,10 @@ pub struct Kit {
     pub(super) noise: Option<RuntimeEffect>,
     pub(super) noise_over: Option<Blender>,
     pub(super) texture: Option<RuntimeEffect>,
-    boxed: Option<RuntimeEffect>,
-    pub(super) smoothed: Option<RuntimeEffect>,
+    /// An image's texels as they are, in a pixel and in a sample of one, and
+    /// smoothed into each other
+    pub(super) nearest: [Option<RuntimeEffect>; 2],
+    pub(super) smoothed: [Option<RuntimeEffect>; 2],
     /// Recorded pattern tiles, and the images they were waiting for
     patterns: RefCell<HashMap<PatternKey, (skia_safe::Picture, Vec<String>, Vec<(String, bool)>)>>,
 }
@@ -472,9 +480,9 @@ impl Kit {
             .map_err(|error| log::warn!("native renderer: noise over: {error}"))
             .ok()
             .and_then(|effect| effect.make_blender(Data::new_copy(&[]), None));
-        let boxed = RuntimeEffect::make_for_shader(BOX, None).map_err(|error| log::warn!("native renderer: box: {error}")).ok();
-        let smoothed = RuntimeEffect::make_for_shader(SMOOTHED, None).map_err(|error| log::warn!("native renderer: smoothed: {error}")).ok();
-        Self { blenders, diamond, luminance, divide, noise, noise_over, texture, boxed, smoothed, patterns: RefCell::new(HashMap::new()) }
+        let sampled = |at: &str| [IN_A_PIXEL, IN_A_SAMPLE].map(|main| RuntimeEffect::make_for_shader(format!("{at}{main}"), None).map_err(|error| log::warn!("native renderer: sampling: {error}")).ok());
+        let (nearest, smoothed) = (sampled(NEAREST), sampled(SMOOTHED));
+        Self { blenders, diamond, luminance, divide, noise, noise_over, texture, nearest, smoothed, patterns: RefCell::new(HashMap::new()) }
     }
 
     /// Forgets pattern tiles drawn without image `key`, or all of them
@@ -1612,8 +1620,8 @@ pub(super) fn image_shader(kit: &Kit, img: &Img, to_node: Matrix, tile: TileMode
             let mut to_device = *transform;
             to_device.post_scale((px, px), None);
             to_device.pre_concat(&local);
-            if let (Some(_), Some(back)) = (&kit.boxed, to_device.invert()) {
-                return averaged(kit, &img.image, tile, cast, &local, &back);
+            if let (Some(effect), Some(back)) = (&kit.nearest[0], to_device.invert()) {
+                return averaged(effect, &img.image, tile, cast, &local, &back);
             }
         }
         sampled(&img.image, FilterMode::Linear, MipmapMode::Linear)
@@ -1629,10 +1637,9 @@ pub(super) fn image_shader(kit: &Kit, img: &Img, to_node: Matrix, tile: TileMode
     })
 }
 
-/// `image`, placed by `local`, taken at 16 places in each pixel. `back` is from
-/// pixels to its texels
-fn averaged(kit: &Kit, image: &Image, tile: TileMode, cast: Option<skia_safe::ColorFilter>, local: &Matrix, back: &Matrix) -> Option<Shader> {
-    let effect = kit.boxed.as_ref()?;
+/// `image`, placed by `local`, its texels as they are, taken by `effect` at 16
+/// places in each pixel or 2 in each sample. `back` is from pixels to its texels
+fn averaged(effect: &RuntimeEffect, image: &Image, tile: TileMode, cast: Option<skia_safe::ColorFilter>, local: &Matrix, back: &Matrix) -> Option<Shader> {
     let mut child = image.to_shader((tile, tile), SamplingOptions::new(FilterMode::Nearest, MipmapMode::None), None)?;
     if let Some(cast) = cast {
         child = child.with_color_filter(cast);
@@ -1675,27 +1682,27 @@ pub(super) fn tile_image(picture: &skia_safe::Picture, tile: Rect, scale: f32, i
 /// A pattern's tile drawn into `image`, which `local` repeats over a node
 /// drawn by `ctm` at `px` pixels a unit, `gap` as `tile_image` has it: each
 /// pixel the average of the texels under it, smoothed into each other if
-/// `smooth`. Every other row or column is `moved` by half of it, only then
+/// `smooth`. Every other row or column is `moved` by half of it, only then.
+/// Without `aa` each pixel's drawn 4 times 4 times over
 #[allow(clippy::too_many_arguments)]
-pub(super) fn pattern_shader(kit: &Kit, image: &Image, gap: [f32; 2], moved: [bool; 2], smooth: bool, local: &Matrix, ctm: &Matrix, px: f32) -> Option<Shader> {
+pub(super) fn pattern_shader(kit: &Kit, image: &Image, gap: [f32; 2], moved: [bool; 2], smooth: bool, local: &Matrix, ctm: &Matrix, px: f32, aa: bool) -> Option<Shader> {
     let mut to_device = *ctm;
     to_device.post_scale((px, px), None);
     to_device.pre_concat(local);
     let back = to_device.invert()?;
+    let within = !aa as usize;
     if !smooth {
-        return averaged(kit, image, TileMode::Repeat, None, local, &back);
+        return averaged(kit.nearest[within].as_ref()?, image, TileMode::Repeat, None, local, &back);
     }
-    smoothed(kit, image, TileMode::Repeat, gap, moved, local, &back)
+    smoothed(kit.smoothed[within].as_ref()?, image, TileMode::Repeat, gap, moved, local, &back)
 }
 
-/// `image`, placed by `local`, taken at 16 places in each pixel, each
-/// smoothed between its texels. `back` is from pixels to those
-fn smoothed(kit: &Kit, image: &Image, tile: TileMode, gap: [f32; 2], moved: [bool; 2], local: &Matrix, back: &Matrix) -> Option<Shader> {
+/// `averaged` with each smoothed between its texels
+fn smoothed(effect: &RuntimeEffect, image: &Image, tile: TileMode, gap: [f32; 2], moved: [bool; 2], local: &Matrix, back: &Matrix) -> Option<Shader> {
     // Column major
     let footprint = [back.scale_x(), back.skew_y(), back.skew_x(), back.scale_y()];
     let moved = moved.map(|moved| moved as u32 as f32);
     let tiled = [(tile == TileMode::Repeat) as u32 as f32];
-    let effect = kit.smoothed.as_ref()?;
     let linear = SamplingOptions::new(FilterMode::Linear, MipmapMode::None);
     let child = image.to_shader((tile, tile), linear, &Matrix::scale((2.0, 2.0)))?;
     let uniforms: Vec<u8> = footprint.iter().chain(&[image.width() as f32, image.height() as f32]).chain(&gap).chain(&moved).chain(&tiled).flat_map(|v| v.to_le_bytes()).collect();
@@ -1721,8 +1728,8 @@ pub(super) fn effect_shader(kit: &Kit, image: &Image, at: Rect, ctm: &Matrix, px
         return image.to_shader((TileMode::Clamp, TileMode::Clamp), sampled(image, FilterMode::Linear, MipmapMode::Linear), &local);
     }
     if aa {
-        if let (Some(_), Some(back)) = (&kit.smoothed, to_device.invert()) {
-            return smoothed(kit, image, TileMode::Clamp, [0.0; 2], [false; 2], &local, &back);
+        if let (Some(effect), Some(back)) = (&kit.smoothed[0], to_device.invert()) {
+            return smoothed(effect, image, TileMode::Clamp, [0.0; 2], [false; 2], &local, &back);
         }
     }
     image.to_shader((TileMode::Clamp, TileMode::Clamp), linear, &local)

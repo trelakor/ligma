@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Direct3D::ID3DDestructionNotifier;
 use windows::Win32::Graphics::Direct3D12::*;
 
 use super::super::super::committed;
-use super::super::super::draw::{pattern_shader, Img, Kit, BOX, SMOOTHED};
+use super::super::super::draw::{pattern_shader, Img, Kit, IN_A_PIXEL, NEAREST, SMOOTHED};
 use super::super::super::present::Device;
 use super::super::super::rt;
 use super::super::super::shader_cache::{ASKED_NS, KEEPS};
@@ -92,11 +92,13 @@ fn a_pattern() -> (Tree, rt::Paint) {
 }
 
 /// 360 pixels each way of `paint`, at `scale` pixels a unit, as Skia draws it
-/// from the picture its tile's kept as, and from an image of its tile
+/// from the picture its tile's kept as, which it does where that's seen in a
+/// perspective, and from an image of its tile
 fn both_ways(tree: &Tree, paint: &rt::Paint, scale: f32) -> [Picture; 2] {
     [false, true].map(|texels| {
         drawn(tree, scale, |drawer| {
             drawer.aa = texels;
+            drawer.lens = (!texels).then(skia_safe::Matrix::new_identity);
             let shader = drawer.pattern(paint, skia_safe::Rect::from_wh(360.0 / scale, 360.0 / scale)).unwrap();
             drawer.canvas.draw_paint(skia_safe::Paint::default().set_shader(shader));
         })
@@ -184,20 +186,21 @@ fn pattern_made_quickly() {
     for round in 0..4 {
         for (pattern, least) in least.iter_mut().enumerate() {
             // With a number of its own, as the driver keeps what it's made
-            let own = |source: &str| {
+            let own = |at: &str| {
+                let source = format!("{at}{IN_A_PIXEL}");
                 let own = source.replace("sum / 16.0", &format!("sum / 16.0 + half4({:e})", 1e-6 + (since % 1_000_000 * 4 + round) as f64 * 1e-11));
                 assert_ne!(own, source);
                 skia_safe::RuntimeEffect::make_for_shader(own, None).ok()
             };
             let shader = if pattern == 1 {
                 let mut kit = Kit::new();
-                kit.smoothed = own(SMOOTHED);
-                pattern_shader(&kit, &tile, [0.0; 2], [false; 2], true, &skia_safe::Matrix::new_identity(), &skia_safe::Matrix::scale((0.7, 0.7)), 1.0).unwrap()
+                kit.smoothed[0] = own(SMOOTHED);
+                pattern_shader(&kit, &tile, [0.0; 2], [false; 2], true, &skia_safe::Matrix::new_identity(), &skia_safe::Matrix::scale((0.7, 0.7)), 1.0, true).unwrap()
             } else {
                 let repeat = (skia_safe::TileMode::Repeat, skia_safe::TileMode::Repeat);
                 let image = tile.to_shader(repeat, skia_safe::SamplingOptions::default(), None).unwrap();
                 let footprint: Vec<u8> = [1.0 / 0.7, 0.0, 0.0, 1.0 / 0.7f32].iter().flat_map(|v| v.to_le_bytes()).collect();
-                own(BOX).unwrap().make_shader(skia_safe::Data::new_copy(&footprint), &[image.into()], None).unwrap()
+                own(NEAREST).unwrap().make_shader(skia_safe::Data::new_copy(&footprint), &[image.into()], None).unwrap()
             };
             let mut paint = skia_safe::Paint::default();
             paint.set_shader(shader).set_anti_alias(true);

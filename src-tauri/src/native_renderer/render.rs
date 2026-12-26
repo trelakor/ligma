@@ -9851,11 +9851,12 @@ impl Painter {
 
     /// The zoom level unit `unit` is recorded at for tiles of `px` pixels a
     /// unit: the nearest power of two, or for exact tiles `px` itself where
-    /// it matters: custom effects work in whole pixels, and without 16
-    /// samples a pixel images average their texels under each pixel, which
-    /// needs to know just where it falls
+    /// it matters: custom effects work in whole pixels, a pattern's tile has 2
+    /// texels for each, and without 16 samples a pixel images average their
+    /// texels under each pixel, which needs to know just where it falls
     fn level(&self, unit: &Unit, px: f32, exact: bool) -> i32 {
-        if exact && (unit.custom || px > SUPERSAMPLE_UNTIL) {
+        let patterns = || unit.place.as_ref().is_some_and(|place| self.tree.as_ref().is_some_and(|tree| tree.draws_patterns(place.id)));
+        if exact && (unit.custom || px > SUPERSAMPLE_UNTIL || patterns()) {
             EXACT_LEVEL + (px * EXACT_STEPS).round().min((i32::MAX - EXACT_LEVEL) as f32) as i32
         } else {
             picture_level(px)

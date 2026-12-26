@@ -419,6 +419,8 @@ pub(super) struct Info {
     pub(super) spreads: bool,
     /// Has an image or video fill, or may
     pub images: bool,
+    /// Has a pattern fill
+    patterns: bool,
     /// Has a plane drawn with a perspective
     perspective: bool,
     /// A plane under it drawn with a perspective blends with what's drawn
@@ -1300,6 +1302,11 @@ impl Tree {
         }
     }
 
+    /// Whether node `id` draws a pattern, or may
+    pub(super) fn draws_patterns(&self, id: u32) -> bool {
+        self.info(id).patterns
+    }
+
     /// Whether node `id` draws an image, video or shader fill, or may
     pub(super) fn draws_images(&self, id: u32) -> bool {
         let info = self.info(id);
@@ -1331,7 +1338,7 @@ impl Tree {
         if let Some(info) = self.info.read().unwrap().get(&id).filter(|info| info.cut.is_none_or(|at| depth >= at)) {
             return *info;
         }
-        let none = Info { bounds: None, reach: None, count: 1, points: 0, blends: false, on_page: false, custom: false, spreads: false, images: false, perspective: false, seeps: false, alone: false, cut: None };
+        let none = Info { bounds: None, reach: None, count: 1, points: 0, blends: false, on_page: false, custom: false, spreads: false, images: false, patterns: false, perspective: false, seeps: false, alone: false, cut: None };
         let Some(node) = self.forest.get(id).cloned() else {
             return none;
         };
@@ -1363,7 +1370,9 @@ impl Tree {
         info.on_page = below.iter().any(|info| info.on_page);
         info.perspective = below.iter().any(|info| info.perspective);
         let image = |paint: &std::sync::Arc<rt::Paint>| matches!(paint.kind, Some(PaintType::Image | PaintType::Video | PaintType::CustomEffect));
-        info.images = below.iter().any(|info| info.images) || node.geometry.iter().chain(&node.fill_geometries).chain(&node.stroke_geometries).any(|g| g.paints.iter().any(image));
+        let painted = |by: &dyn Fn(&std::sync::Arc<rt::Paint>) -> bool| node.geometry.iter().chain(&node.fill_geometries).chain(&node.stroke_geometries).any(|g| g.paints.iter().any(by));
+        info.images = below.iter().any(|info| info.images) || painted(&image);
+        info.patterns = below.iter().any(|info| info.patterns) || painted(&|paint| paint.kind == Some(PaintType::Pattern));
         let children_bounds = || below.iter().map(|info| info.bounds).fold(None, union);
         let children_reach = || below.iter().map(|info| info.reach).fold(None, union);
         let transform = node.transform.map(|t| rt::to_matrix(&t)).unwrap_or_default();
@@ -2265,7 +2274,7 @@ pub struct Drawer<'a> {
     pub(super) facing: spatial::M4,
     /// In a plane drawn with a perspective, what takes the canvas's matrix
     /// to one without that's nearest it, see `ctm`
-    lens: Option<Matrix>,
+    pub(super) lens: Option<Matrix>,
     /// For what a custom effect runs on: images made smaller than they're
     /// here, by how big they are, to draw each at `EFFECT_TEXELS` whichever
     /// copy of it came first
@@ -3190,14 +3199,13 @@ impl<'a> Drawer<'a> {
         let laid = Pattern::laid(paint, self.tree)?;
         let ctm = self.ctm();
         let px = self.px * ctm.scale_x().hypot(ctm.skew_y()) * laid.factor;
-        let texels = self.aa && self.lens.is_none();
-        let (picture, image) = self.pattern_tile(&laid, px, texels)?;
+        let (picture, image) = self.pattern_tile(&laid, px, self.lens.is_none())?;
         let whole = image.is_none();
         let local = laid.local(paint, area);
         if let Some((image, gap)) = image {
             let (mut texel, tile) = (local, laid.tile);
             texel.pre_scale((tile.width() / image.width() as f32, tile.height() / image.height() as f32), None);
-            if let Some(shader) = draw::pattern_shader(self.kit, &image, gap, laid.moved(), !laid.past, &texel, &ctm, self.px) {
+            if let Some(shader) = draw::pattern_shader(self.kit, &image, gap, laid.moved(), !laid.past, &texel, &ctm, self.px, self.aa) {
                 return Some(shader);
             }
         }
@@ -3213,10 +3221,10 @@ impl<'a> Drawer<'a> {
         }
         let &Pattern { source, frame, .. } = laid;
         let images = self.tree.info(source).images;
-        // Exact tiles draw a tile into an image as Figma does: at 2 texels a
-        // pixel, each of what's at its middle, with no edge smoothed, which
-        // each pixel averages the texels under. Skia draws a tile at a pixel
-        // a pixel, smoothed out where its size isn't whole
+        // A tile's drawn into an image as Figma does: at 2 texels a pixel,
+        // each of what's at its middle, with no edge smoothed, which each
+        // pixel averages the texels under. As a picture Skia draws it at a
+        // pixel a pixel, smoothed out where its size isn't whole
         let hard = if texels { laid.texels(px) } else { None };
         let fine = hard.and_then(|scale| if laid.past { laid.fine(px).map(|(fine, _)| fine) } else { Some(scale) });
         let scale = hard.unwrap_or_else(|| px.log2().round().clamp(-12.0, 8.0).exp2());
@@ -3252,7 +3260,7 @@ impl<'a> Drawer<'a> {
                 let canvas = recorder.begin_recording(Rect::from_size(drawn.size()), false);
                 let mut inner = Drawer::new(self.tree, self.images, self.kit, canvas, scale);
                 inner.patterns = self.patterns + 1;
-                inner.aa = self.aa || tiny;
+                inner.aa = self.aa || tiny || hard.is_some();
                 inner.hard = hard.is_some();
                 for (x, y) in if own { vec![(-drawn.left, -drawn.top)] } else { laid.copies(tile) } {
                     canvas.save();
