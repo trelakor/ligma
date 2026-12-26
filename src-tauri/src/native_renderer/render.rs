@@ -1842,11 +1842,15 @@ fn hardware_adapter(factory: &IDXGIFactory4) -> windows::core::Result<(IDXGIAdap
     }
     // The fastest GPU first, as on laptops with two
     let preferred = factory.cast::<IDXGIFactory6>().ok();
+    // Why the first couldn't be opened, as with Windows out of memory, which
+    // says more than that there are no others
+    let mut failed = None;
     for i in 0.. {
-        let adapter: IDXGIAdapter1 = match &preferred {
-            Some(factory) => unsafe { factory.EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) }?,
-            None => unsafe { factory.EnumAdapters1(i) }?,
+        let next = match &preferred {
+            Some(factory) => unsafe { factory.EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE) },
+            None => unsafe { factory.EnumAdapters1(i) },
         };
+        let adapter: IDXGIAdapter1 = next.map_err(|none| failed.take().unwrap_or(none))?;
         let desc = unsafe { adapter.GetDesc1() }?;
         if DXGI_ADAPTER_FLAG(desc.Flags as i32) & DXGI_ADAPTER_FLAG_SOFTWARE != DXGI_ADAPTER_FLAG(0) {
             continue;
@@ -1855,7 +1859,8 @@ fn hardware_adapter(factory: &IDXGIFactory4) -> windows::core::Result<(IDXGIAdap
         match unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device) } {
             // Not a slower one because the fastest was removed or reset
             Err(error) if is_removed(&error) => return Err(error),
-            _ => {}
+            Err(error) => failed = failed.or(Some(error)),
+            Ok(()) => {}
         }
         if let Some(device) = device {
             return Ok((adapter, device));
