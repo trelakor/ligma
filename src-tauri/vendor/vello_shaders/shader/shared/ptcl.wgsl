@@ -26,6 +26,8 @@ const CMD_BLUR_RECT = 13u;
 // Ligma: a layer that starts as a copy of what's under it, as Skia's
 // INIT_WITH_PREVIOUS layers do
 const CMD_BEGIN_CLIP_COPY = 14u;
+// Ligma: an image, how it blends with what's under it, and how much of it does
+const CMD_IMAGE_BLENDED = 15u;
 // The blends that ask for it, see BLEND_OVER_COPY and BLEND_REPLACE_COPY
 const BLEND_OVER_COPY_TAG = 9u;
 const BLEND_REPLACE_COPY_TAG = 2u;

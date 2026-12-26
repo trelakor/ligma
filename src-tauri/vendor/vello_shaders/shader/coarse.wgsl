@@ -85,6 +85,42 @@ fn leaves_under(blend: u32) -> bool {
     return compose == 2u || compose == 3u || compose == 4u || compose == 9u || compose == 11u || compose == 12u || compose == 13u || blend == 10u;
 }
 
+// Ligma: in a layer's blend mode, that it covers all that's drawn in it
+const BLEND_COVERS = 0x20000u;
+
+// Ligma: whether what's blended by `blend` isn't on average as its average
+// blended, unlike by those that are straight lines from what's over
+fn uneven(blend: u32) -> bool {
+    let mixed = blend >> 8u;
+    return (blend & 0xffu) == 3u && mixed >= 4u && mixed <= 15u && mixed != 11u;
+}
+
+// Ligma: has the image that's all there is in the layer that began at `begin`
+// blend by itself, and tells whether it could
+fn blend_image(begin: u32, blend: u32, alpha: f32) -> bool {
+    if begin == 0xffffffffu || cmd_offset < begin + 4u {
+        return false;
+    }
+    let cover = cmd_offset - begin - 3u;
+    if ptcl[cmd_offset - 2u] != CMD_IMAGE || !(cover == 1u && ptcl[begin + 1u] == CMD_SOLID || cover == 4u && ptcl[begin + 1u] == CMD_FILL) {
+        return false;
+    }
+    let image = ptcl[cmd_offset - 1u];
+    // Only as Figma samples images, by `IMAGE_QUALITY_HIGH`
+    if ((info_bin_data[image + 8u] >> 12u) & 0x23u) != 2u {
+        return false;
+    }
+    for (var i = begin; i < begin + cover; i += 1u) {
+        ptcl[i] = ptcl[i + 1u];
+    }
+    ptcl[begin + cover] = CMD_IMAGE_BLENDED;
+    ptcl[begin + cover + 1u] = image;
+    ptcl[begin + cover + 2u] = blend;
+    ptcl[begin + cover + 3u] = bitcast<u32>(alpha);
+    cmd_offset = begin + cover + 4u;
+    return true;
+}
+
 // Make sure there is space for a command of given size, plus a jump if needed
 fn alloc_cmd(size: u32) {
     if cmd_offset + size >= cmd_limit {
@@ -482,7 +518,12 @@ fn main(
                         if tile.segment_count_or_ix == 0u && backdrop_clear {
                             clip_zero_depth = clip_depth + 1u;
                         } else {
-                            let blend = scene[dd];
+                            let blend = scene[dd] & ~BLEND_COVERS;
+                            // Ligma: room for all `blend_image` looks at, so
+                            // there's no jump in it
+                            if (scene[dd] & BLEND_COVERS) != 0u {
+                                alloc_cmd(12u);
+                            }
                             write_begin_clip(blend);
                             if clip_depth < EMPTY_DEPTHS {
                                 layer_edges[clip_depth] = edges;
@@ -495,9 +536,12 @@ fn main(
                     }
                     case DRAWTAG_END_CLIP: {
                         clip_depth -= 1u;
-                        let blend = scene[dd];
+                        let blend = scene[dd] & ~BLEND_COVERS;
+                        let alone = (scene[dd] & BLEND_COVERS) != 0u && clip_depth < EMPTY_DEPTHS && uneven(blend);
                         if clip_depth < EMPTY_DEPTHS && layer_begins[clip_depth] != 0xffffffffu && layer_begins[clip_depth] + 1u == cmd_offset && leaves_under(blend) {
                             cmd_offset = layer_begins[clip_depth];
+                        } else if alone && blend_image(layer_begins[clip_depth], blend, bitcast<f32>(scene[dd + 1u])) {
+                            by_samples = by_samples || layer_edges[clip_depth] > 0u;
                         } else {
                             let alpha = bitcast<f32>(scene[dd + 1u]);
                             if blend == BLEND_KEEP_TAG {

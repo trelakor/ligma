@@ -1668,6 +1668,26 @@ fn figma_sample(image: CmdImage, at: vec2<f32>, within: u32, asked: bool) -> Fig
     return FigmaSample(sum / f32(n.x * n.y), 0xffffu);
 }
 
+// Ligma: `under` with an image over it, blended by `mode` at each of the 16
+// places in a pixel it's taken at, and only then their average, as Figma's
+// canvas does it. The average blended is off wherever a pixel has several
+// colors, as along thin lines
+fn figma_blended(image: CmdImage, at: vec2<f32>, within: u32, alpha: f32, under: vec4<f32>, mode: u32) -> vec4<f32> {
+    let uv = at - 1.0 / 256.0;
+    var sum = vec4(0.0);
+    for (var i = 0u; i < 16u; i += 1u) {
+        if (within & (1u << i)) == 0u {
+            continue;
+        }
+        // As `figma_places` has them
+        let turned = select(vec2(0.0625, 0.1875), vec2(0.1875, -0.0625), (((i >> 2u) ^ (i >> 3u)) & 1u) != 0u);
+        let place = select(vec2(-0.25), vec2(0.25), vec2((i & 1u) != 0u, (i & 2u) != 0u)) + select(-turned, turned, (i & 4u) != 0u);
+        let texel = figma_texel(image, uv + image.matrx.xy * place.x + image.matrx.zw * place.y);
+        sum += blend_mix_compose(under, pixel_format(texel, image.format) * alpha, mode);
+    }
+    return sum / figma_count(within);
+}
+
 #ifdef msaa16
 // Ligma: a bit for each of the 16 places a pixel's samples are at, in the
 // order `figma_places` has them, from the mask of those a shape covers, or
@@ -2516,6 +2536,47 @@ fn main(
                 }
                 paints = true;
                 cmd_ix += 3u;
+            }
+            case CMD_IMAGE_BLENDED: {
+                let image = read_image(cmd_ix);
+                let blend = ptcl[cmd_ix + 2u];
+                let alpha = image.alpha * bitcast<f32>(ptcl[cmd_ix + 3u]);
+#ifdef apart
+                // Along an edge, or over one, its average blends with each of
+                // the pixel's samples by itself, as a layer's does
+                mode = blend;
+                paints = clip_depth == track_depth && (partly || apart != 0u);
+#endif
+                for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
+                    if area[i] == 0.0 {
+                        continue;
+                    }
+                    var under = rgba[i];
+#ifdef apart
+                    let parted = paints && (area[i] < 1.0 || (apart & (1u << i)) != 0u);
+                    if parted {
+                        // Over nothing it stays as it is
+                        under = vec4(0.0);
+                    }
+#endif
+#ifdef msaa16
+                    let within = figma_within(ms_mask[i]);
+#else
+                    let within = 0xffffu;
+#endif
+                    let my_xy = vec2(xy.x + f32(i) + 0.5, xy.y + 0.5);
+                    let at = image.matrx.xy * my_xy.x + image.matrx.zw * my_xy.y + image.xlat;
+                    let blended = figma_blended(image, at, within, alpha, under, blend);
+#ifdef apart
+                    if parted {
+                        fg[i] = blended;
+                        continue;
+                    }
+                    ms_mask[i] = 0u;
+#endif
+                    rgba[i] = mix(under, blended, area[i]);
+                }
+                cmd_ix += 4u;
             }
             case CMD_IMAGE: {
                 let image = read_image(cmd_ix);

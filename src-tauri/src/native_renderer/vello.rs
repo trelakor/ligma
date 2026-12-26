@@ -1733,6 +1733,9 @@ const SIMPLIFY_KEPT_MOST: usize = 1 << 17;
 /// Of how an image is sampled, as encoded: Ligma's shaders smooth its texels
 /// into each other, as Figma does those of patterns and what effects drew
 const SMOOTHED: u32 = 1 << 17;
+/// Of how a layer blends, as encoded: it covers all that's drawn in it, so
+/// Ligma's shaders may blend an image that's all there is by itself
+const COVERS: u32 = 1 << 17;
 /// Points of one of its lines, flattened, past which it's left as it is
 const SIMPLIFY_POINTS: usize = 16384;
 /// Parts of a shape past which `simplified` thins it however thin it is
@@ -2908,6 +2911,8 @@ pub struct Encoder<'a> {
     fresh: bool,
     /// Whether it draws in a layer of Figma's, see `Tree::solid_mask`
     layered: bool,
+    /// How the layer that's drawn blends, where that has the only paint in it
+    blended: Option<BlendMode>,
     /// Whether it draws in a see-through layer, see `Tree::idle`
     faint: bool,
     /// The node of the layer all of the unit encoded is in, and where its
@@ -3021,6 +3026,7 @@ impl<'a> Encoder<'a> {
             saved: Vec::new(),
             fresh: false,
             layered: false,
+            blended: None,
             faint: false,
             layer: None,
             cuts: None,
@@ -3134,6 +3140,11 @@ impl<'a> Encoder<'a> {
             None => {
                 let rect = kurbo::Rect::new(device.left as f64, device.top as f64, device.right as f64, device.bottom as f64);
                 self.scene.push_layer(Fill::NonZero, mode, alpha, Affine::IDENTITY, &rect);
+                if mode.mix != Mix::Normal {
+                    if let [.., blend, _] = self.scene.encoding_mut().draw_data.as_mut_slice() {
+                        *blend |= COVERS;
+                    }
+                }
                 self.saved.push((None, true, self.fresh));
             }
         }
@@ -3623,7 +3634,11 @@ impl<'a> Encoder<'a> {
                     if let Some((_, at)) = self.layer.as_mut().filter(|(layer, _)| *layer == id && after == before + 2 && opacity < OPAQUE) {
                         *at = Some(after - 1);
                     }
+                    // Figma has a fill's only paint blend by its layer and by
+                    // itself, where nothing's under it to blend with
+                    self.blended = mix(node.blend_mode).filter(|_| tree::single_draw(self.tree, child));
                     self.draw(child);
+                    self.blended = None;
                     self.pop();
                 }
                 (self.layered, self.faint) = was;
@@ -4119,7 +4134,7 @@ impl<'a> Encoder<'a> {
         if mix(paint.blend_mode).is_some() {
             SIZES[11].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let blended = match mix(paint.blend_mode) {
+        let blended = match mix(paint.blend_mode).filter(|mode| self.blended.take().as_ref() != Some(mode)) {
             Some(mode) => self.push(mode, 1.0, skia.bounds().with_outset((1.0, 1.0))),
             None => false,
         };
