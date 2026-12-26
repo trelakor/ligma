@@ -64,6 +64,12 @@ fn releases() -> &'static Mutex<HashMap<usize, [usize; 2]>> {
     RELEASES.get_or_init(Default::default)
 }
 
+/// What had memory of its own and was let go of, while a bench watches: when,
+/// its bytes, what it was for and its size
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+pub static GONE: Mutex<Option<Vec<(std::time::Instant, u64, String, (u64, u32))>>> = Mutex::new(None);
+
 static COMMITTED: AtomicUsize = AtomicUsize::new(0);
 static COMMITTED1: AtomicUsize = AtomicUsize::new(0);
 static COMMITTED2: AtomicUsize = AtomicUsize::new(0);
@@ -238,7 +244,14 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
     let real: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(real);
     let count = real(this);
     if count == 0 {
-        live().lock().unwrap().remove(&(this as usize));
+        let gone = live().lock().unwrap().remove(&(this as usize));
+        #[cfg(test)]
+        if let (Some(all), Some(entry)) = (GONE.lock().unwrap().as_mut(), gone.filter(|entry| entry.heap == 0 && entry.bytes > 0)) {
+            let (width, height, _) = entry.shape;
+            all.push((std::time::Instant::now(), entry.bytes, format!("{} {} on {}", entry.kind, entry.purpose, entry.thread), (width, height)));
+        }
+        #[cfg(not(test))]
+        drop(gone);
     }
     count
 }

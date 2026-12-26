@@ -1013,6 +1013,44 @@ fn who(held: &[(usize, i64, i64)], known: &mut IdMap<usize, Vec<(String, String)
     by
 }
 
+/// What was let go of on the GPU since `began`, with `LIGMA_NATIVE_CENSUS=1`.
+/// NVIDIA's driver holds on to it for 3 s, up to some 250 MB, for what's made
+/// next that's as big
+fn say_gone(began: Instant) {
+    const HELD: Duration = Duration::from_secs(3);
+    let gone = super::super::super::gpu_census::GONE.lock().unwrap().take().unwrap_or_default();
+    let by = |some: &[(Instant, u64, String, (u64, u32))]| {
+        let mut by: std::collections::HashMap<&str, (u64, usize, u64)> = Default::default();
+        for (_, bytes, what, _) in some {
+            let sum = by.entry(what).or_default();
+            *sum = (sum.0 + bytes, sum.1 + 1, sum.2.max(*bytes));
+        }
+        let mut by: Vec<_> = by.into_iter().filter(|(_, (bytes, ..))| *bytes >= 4 << 20).collect();
+        by.sort_by_key(|(_, (bytes, ..))| std::cmp::Reverse(*bytes));
+        by.iter().map(|(what, (bytes, count, most))| format!("{what} {} in {count}, up to {}", bytes >> 20, most >> 20)).collect::<Vec<_>>().join("; ")
+    };
+    println!("gone: {} MB in all: {}", gone.iter().map(|one| one.1).sum::<u64>() >> 20, by(&gone));
+    let mut from = 0;
+    let most = (0..gone.len()).map(|to| {
+        while gone[to].0 - gone[from].0 > HELD {
+            from += 1;
+        }
+        (gone[from..=to].iter().map(|one| one.1).sum::<u64>(), from, to)
+    }).max();
+    if let Some((bytes, from, to)) = most {
+        println!("gone: most within 3 s, {} MB by {:.1} s: {}", bytes >> 20, (gone[to].0 - began).as_secs_f64(), by(&gone[from..=to]));
+    }
+    for second in 0..(gone.last().map_or(0, |one| (one.0 - began).as_secs() + 1)) {
+        let part: Vec<_> = gone.iter().filter(|one| (one.0 - began).as_secs() == second).cloned().collect();
+        println!("gone: in second {second}, {} MB: {}", part.iter().map(|one| one.1).sum::<u64>() >> 20, by(&part));
+    }
+    let mut big: Vec<_> = gone.iter().filter(|one| one.1 >= 12 << 20).collect();
+    big.sort_by_key(|one| one.0);
+    for (at, bytes, what, size) in big {
+        println!("gone: {:.2} s, {} MB, {size:?}, {what}", (*at - began).as_secs_f64(), bytes >> 20);
+    }
+}
+
 #[test]
 #[ignore = "only says what it takes"]
 fn heap() {
@@ -1132,6 +1170,7 @@ fn heap() {
         let (began, busy, here) = (Instant::now(), super::steady::cpu_time(), UPLOADED_HERE.load(Ordering::Relaxed));
         let threads = super::steady::threads();
         let mut shown = Duration::ZERO;
+        super::super::super::gpu_census::GONE.lock().unwrap().replace(Vec::new());
         let most = watch("opening", &mut seen, &mut || {
             // What the app was sent as it opened the page, as far apart,
             // but for waits of over a second
@@ -1168,6 +1207,7 @@ fn heap() {
             super::steady::cpu_time() - busy,
             UPLOADED_HERE.load(Ordering::Relaxed) - here
         );
+        say_gone(began);
         // In seconds rather than processors
         println!("heap: opening took of each thread: {}", super::steady::busiest(&threads, Duration::from_secs(1)));
         std::thread::sleep(RESTS);
