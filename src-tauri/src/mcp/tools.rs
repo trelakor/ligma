@@ -5,20 +5,37 @@
 use serde_json::{json, Map, Value};
 use tauri::AppHandle;
 
+use super::tasks::{self, Caller};
 use crate::tabs::FileTab;
 
 const TYPES: [&str; 3] = ["variables", "styles", "components"];
 
+/// The changes `edit` takes, which edit.js reads
+const EDIT: &str = r##"Makes changes in a file, in order: all of them, or none if one fails. Each is one of:
+{"op":"create","type":"FRAME","parent":id,"index":0,"as":"card",...props,"children":[{"type":"TEXT",...}]}. Types: FRAME, RECTANGLE, ELLIPSE, LINE, TEXT, SECTION, COMPONENT, INSTANCE (with "component": id), SVG (with "svg": source), STICKY. Children need no op or parent
+{"op":"set","node":id,...props}
+{"op":"move","node":id,"parent":id,"index":0}
+{"op":"delete","nodes":[id]}
+"$card" stands for a layer an earlier change in the call made with "as":"card".
+Props are as get_nodes shows them: name, x, y, width, height, rotation, opacity, hidden, absolute, sizing ["fill","hug"], layout {direction, gap, padding, align, wrap} or null, fills ["#RRGGBB", {"variable": name}, {"gradient":"linear","angle":180,"stops":["#RRGGBB 0%", ...]}], fillStyle name, stroke {paint, weight, align}, radius, effects [{"kind":"drop_shadow", x, y, blur, spread, color}], clip, text "..." or {text, font "Inter Bold", size, lineHeight, letterSpacing, color, align, style}, properties {name: value} of an INSTANCE.
+Prefer auto layout to x and y."##;
+
 /// What `tools/list` answers
 pub fn list() -> Vec<Value> {
     let file = json!({ "type": "string", "description": "Key from list_files, or the file's Figma link" });
+    let task = json!({ "type": "string", "description": "From propose_task" });
     let tool = |name: &str, title: &str, description: &str, properties: Value, required: Value| {
+        // Not destructive: a task is the user's to allow and undo, and what
+        // it deletes stays until they keep the changes
+        let reads = !matches!(name, "propose_task" | "check_task" | "edit" | "finish_task");
+        let annotations =
+            if reads { json!({ "readOnlyHint": true, "openWorldHint": false }) } else { json!({ "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false }) };
         json!({
             "name": name,
             "title": title,
             "description": description,
             "inputSchema": { "type": "object", "properties": properties, "required": required, "additionalProperties": false },
-            "annotations": { "readOnlyHint": true, "openWorldHint": false },
+            "annotations": annotations,
         })
     };
     vec![
@@ -93,6 +110,63 @@ pub fn list() -> Vec<Value> {
             }),
             json!(["file"]),
         ),
+        tool(
+            "propose_task",
+            "Propose a task",
+            "Asks the user to allow a set of changes, before any edit. Cover the whole job at once, in every file it needs, and no \
+             more than it needs: anything beyond asks them again. If it returns waiting, call check_task until they answer.",
+            json!({
+                "goal": { "type": "string", "description": "What you'll do, in one short sentence the user reads" },
+                "files": {
+                    "type": "array",
+                    "maxItems": 10,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "file": file,
+                            "areas": {
+                                "type": "array",
+                                "items": { "type": "string" },
+                                "maxItems": 20,
+                                "description": "Ids of the layers to work in, with all they hold, or of a page",
+                            },
+                        },
+                        "required": ["file", "areas"],
+                    },
+                },
+                "kinds": { "type": "array", "items": { "enum": ["add", "change", "delete"] } },
+            }),
+            json!(["goal", "files", "kinds"]),
+        ),
+        tool(
+            "check_task",
+            "Check a task",
+            "Whether the user allowed a task, or something more in it, and whether they kept or undid the changes. Waits a while for \
+             their answer.",
+            json!({ "task": task }),
+            json!(["task"]),
+        ),
+        tool(
+            "edit",
+            "Edit a file",
+            EDIT,
+            json!({
+                "task": task,
+                "file": file,
+                "changes": { "type": "array", "items": { "type": "object" }, "maxItems": 100 },
+            }),
+            json!(["task", "file", "changes"]),
+        ),
+        tool(
+            "finish_task",
+            "Finish a task",
+            "Ends a task once its changes are made, for the user to keep or undo them.",
+            json!({
+                "task": task,
+                "summary": { "type": "string", "description": "What you did, in a sentence or two the user reads" },
+            }),
+            json!(["task", "summary"]),
+        ),
     ]
 }
 
@@ -135,6 +209,7 @@ fn check_value(key: &str, value: &Value, schema: &Value) -> Result<(), String> {
         "integer" => value.is_i64() || value.is_u64(),
         "number" => value.is_number(),
         "array" => value.is_array(),
+        "object" => value.is_object(),
         _ => true,
     };
     if !fits {
@@ -152,13 +227,40 @@ fn check_value(key: &str, value: &Value, schema: &Value) -> Result<(), String> {
         }
         return items.iter().try_for_each(|item| check_value(key, item, &schema["items"]));
     }
+    if let Some(fields) = value.as_object() {
+        if let Some(missing) = schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str).find(|name| !fields.contains_key(*name)) {
+            return Err(format!("Each of {key} needs {missing}"));
+        }
+        return fields.iter().try_for_each(|(name, value)| check_value(name, value, &schema["properties"][name]));
+    }
     Ok(())
 }
 
 /// Runs a tool and returns its MCP content, or why it couldn't
-pub fn call(app: &AppHandle, name: &str, args: &Value) -> Result<Value, String> {
+pub fn call(app: &AppHandle, caller: &Caller, name: &str, args: &Value) -> Result<Value, String> {
     let mut args = check(name, args)?;
     let files = crate::tabs::file_tabs(app);
+    let field = |name: &str| args.get(name).and_then(Value::as_str).unwrap_or_default();
+    let done = match name {
+        "propose_task" => {
+            let mut wanted = Vec::new();
+            for entry in args["files"].as_array().into_iter().flatten() {
+                let areas = tasks::area_ids(entry);
+                if areas.is_empty() {
+                    return Err("Each file needs areas, the ids of the layers or the page to work in.".into());
+                }
+                wanted.push((find(&files, entry["file"].as_str().unwrap_or_default())?, areas));
+            }
+            Some(tasks::propose(app, caller, &Value::Object(args.clone()), &wanted)?)
+        }
+        "check_task" => Some(tasks::check(field("task"))?),
+        "edit" => Some(tasks::edit(app, field("task"), find(&files, field("file"))?, &args["changes"])?),
+        "finish_task" => Some(tasks::finish(app, field("task"), field("summary"))?),
+        _ => None,
+    };
+    if let Some(done) = done {
+        return Ok(text(&done));
+    }
     if name == "list_files" {
         let files: Vec<Value> = files.iter().map(listed).collect();
         let mut result = json!({ "files": files });
@@ -259,12 +361,17 @@ mod tests {
         ] {
             assert!(check("get_nodes", &args).unwrap_err().contains(why), "{args}");
         }
+        let files = |file: Value| json!({ "goal": "a", "kinds": ["add"], "files": [file] });
+        assert!(check("propose_task", &files(json!({ "file": "a", "areas": ["1:2"] }))).is_ok());
+        assert!(check("propose_task", &files(json!({ "file": "a" }))).unwrap_err().contains("needs areas"));
+        assert!(check("propose_task", &files(json!({ "file": "a", "areas": [1] }))).unwrap_err().contains("type string"));
+        assert!(check("propose_task", &files(json!("a"))).unwrap_err().contains("type object"));
         assert!(check("get_design_system", &json!({ "file": "a", "kinds": ["colors"] })).unwrap_err().contains("can be"));
     }
 
     #[test]
     fn stays_small() {
-        // Under 1,000 tokens, against some 65,000 for Figwright's 135 tools
-        assert!(serde_json::to_string(&list()).unwrap().len() < 4000);
+        // Some 2,000 tokens, against 65,000 for Figwright's 135 tools
+        assert!(serde_json::to_string(&list()).unwrap().len() < 8000);
     }
 }

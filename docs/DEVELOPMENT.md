@@ -36,13 +36,13 @@ The Windows installer is one click: it installs over any earlier version and ope
 
 ## Ligma MCP
 
-Ligma's own MCP server, in `src-tauri/src/mcp/`, will take the place of Figwright's (`mcp_bridge.rs`). It's being built, only reads files for now, and isn't set up in AI tools yet. To try it with a debug build, sign in to Figma in `npm run dev`, open a file you can edit, and add the server to an AI tool by hand:
+Ligma's own MCP server, in `src-tauri/src/mcp/`, will take the place of Figwright's (`mcp_bridge.rs`). It's being built and isn't set up in AI tools yet. It reads any file you can edit, and changes one after you allow the task on a card in the file. To try it with a debug build, sign in to Figma in `npm run dev`, open a file you can edit, and add the server to an AI tool by hand:
 
 ```sh
 claude mcp add ligma -- "$PWD/src-tauri/target/debug/ligma" mcp
 ```
 
-The AI tool starts `ligma mcp`, which passes tool calls to the running Ligma over a socket. Debug and release builds each have their own. See `src-tauri/src/mcp/mod.rs` for how the parts fit together.
+The AI tool starts `ligma mcp`, which passes tool calls to the running Ligma over a socket. Debug and release builds each have their own. See `src-tauri/src/mcp/mod.rs` for how the parts fit together. Allowed files, and changes not kept or undone yet, are saved in `mcp-tasks.json` beside `settings.json`.
 
 ## Cleaning up branches and worktrees
 

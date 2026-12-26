@@ -100,6 +100,19 @@
   /* The active file tab's icon opens its emoji picker */
   .tab.active > .icon.picks { border-radius: 3px; }
   .tab.active > .icon.picks:hover { background: rgba(255, 255, 255, 0.1); box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.1); }
+  /* A dot on the icon's corner, ringed in the bar's color */
+  .tab.asking::before {
+    content: "";
+    position: absolute;
+    z-index: 1;
+    top: 9px;
+    left: 22px;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--brand);
+    box-shadow: 0 0 0 2px var(--bar);
+  }
   /* Unloaded to save memory; reloads when selected */
   .asleep:not(.active) > .icon, .asleep:not(.active) > .title { opacity: 0.5; }
   /* Waking or reloading, until its page is drawn */
@@ -639,6 +652,9 @@
       if (index === splitIndex) classes.push("split");
       if (index === splitIndex - 1) classes.push("before-split");
       if (tab.asleep) classes.push("asleep");
+      // An AI tool waits for an answer in it
+      const asking = tab.asking && tab.id !== active;
+      if (asking) classes.push("asking");
 
       if (tab.kind === "home") {
         const home = el("div", { id: "home", className: classes.join(" "), title: "Home" }, ICONS.home);
@@ -652,7 +668,7 @@
       if (tab.pinned) classes.push("pinned");
       // A tab with a preview card has no tooltip too
       const carded = previews && tab.id !== active && !split?.includes(tab.id);
-      const tip = carded ? "" : tab.asleep ? `${tab.title} (asleep)` : tab.title;
+      const tip = asking ? `${tab.title} (an AI tool is asking you something)` : carded ? "" : tab.asleep ? `${tab.title} (asleep)` : tab.title;
       const node = el("div", { className: ["tab", ...classes].join(" "), title: tip });
       node.dataset.id = tab.id;
       node.style.setProperty("--accent", ACCENTS[tab.kind] ?? "currentColor");

@@ -9,6 +9,7 @@
 use std::io::{BufRead, BufReader, Write};
 #[cfg(not(windows))]
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -48,8 +49,7 @@ pub fn connect() -> std::io::Result<Stream> {
     Stream::connect(name()?)
 }
 
-/// Answers launchers until Ligma quits. Call once tabs are restored, so
-/// the first call finds them
+/// Answers launchers until Ligma quits
 pub fn start(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
@@ -92,17 +92,20 @@ fn listen(app: &AppHandle) -> std::io::Result<()> {
 /// Answers one launcher, each call on a thread of its own, so a slow file
 /// doesn't hold up the others
 fn serve(app: &AppHandle, stream: Stream) {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let connection = NEXT.fetch_add(1, Ordering::Relaxed);
     let stream = Arc::new(stream);
     // One answer at a time
     let sending = Arc::new(Mutex::new(()));
     for line in BufReader::new(&*stream).lines() {
-        let Ok(line) = line else { return };
+        let Ok(line) = line else { break };
         let Ok(call) = serde_json::from_str::<Value>(&line) else { continue };
         let (app, stream, sending) = (app.clone(), stream.clone(), sending.clone());
         std::thread::spawn(move || {
             let tool = call["tool"].as_str().unwrap_or_default();
             let outcome = if crate::mcp_bridge::enabled() {
-                super::tools::call(&app, tool, &call["args"])
+                let caller = super::tasks::Caller { client: call["client"].as_str().map(str::to_owned), connection };
+                super::tools::call(&app, &caller, tool, &call["args"])
             } else {
                 Err("Ligma MCP is off. The user can turn it on in Ligma's Settings > AI Tools.".into())
             };
@@ -115,6 +118,7 @@ fn serve(app: &AppHandle, stream: Stream) {
             let _ = send_line(&mut &*stream, &answer);
         });
     }
+    super::tasks::disconnected(app, connection);
 }
 
 /// Sends `message` in one write, as lines from other threads may follow

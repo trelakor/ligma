@@ -1079,6 +1079,7 @@ pub const PANEL_JS: &str = r##"(() => {
 
   const CHIP = {
     connected: ["Connected", (version) => `Figwright ${version}. AI tools can read and edit this file through Ligma.`],
+    ours: ["Connected", () => "AI tools can read this file through Ligma, and edit it once you allow it"],
     working: ["Working", () => "An AI tool is using this file"],
     waiting: ["Not connected", () => "Ligma connects this file once an AI tool set up with Figwright starts. Set one up with the button on the right."],
     refused: ["Other version", (version) => `Your AI tool runs another version of Figwright's MCP server. Ligma needs ${version}.`],
@@ -1087,9 +1088,10 @@ pub const PANEL_JS: &str = r##"(() => {
   const render = () => {
     if (!root) return;
     load();
-    const state = !status?.connected
-      ? status?.refused ? "refused" : "waiting"
-      : calls.some((call) => call.status === "pending") ? "working" : "connected";
+    // Ligma's own server (see mcp/) reaches the file without Figwright's
+    const state = calls.some((call) => call.status === "pending")
+      ? "working"
+      : status?.connected ? "connected" : window.__ligmaAgent ? "ours" : status?.refused ? "refused" : "waiting";
     const [text, tip] = CHIP[state];
     chip.textContent = text;
     chipHolder?.setAttribute("data-tooltip", tip(status?.version ?? ""));
@@ -1200,6 +1202,9 @@ pub const SIGNAL_HOST: &str = "mcp.ligma.invalid";
 /// from within the webview's own callback, which is still deciding on the
 /// page
 pub fn on_signal(app: &AppHandle, url: &tauri::Url) {
+    if url.path() == "/task" {
+        return crate::mcp::on_signal(app, url);
+    }
     if url.path() != "/settings" {
         return;
     }

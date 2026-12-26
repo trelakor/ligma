@@ -1,6 +1,6 @@
 // Runs in a Figma tab, put there by page.rs on an agent's first call.
 // Answers Ligma MCP's calls against Figma's console plugin API,
-// `window.figma`. It only reads:
+// `window.figma`. Reading is here, and changing files in edit.js:
 //
 // - `start({ id, key, tool, args })` begins a call and returns "ok",
 //   "loading" while file `key` isn't drawn, "unavailable" without a plugin
@@ -385,6 +385,9 @@
     },
   };
 
+  // Not tools of their own: Ligma calls them for a task (see tasks.rs)
+  const EDITING = (__EDITING__)({ Refused, breathe, nodesById, pageOf, isMixed });
+
   // The MCP section's list of calls (see `PANEL_JS` in mcp_bridge.rs),
   // which mustn't get in the way of the call itself
   const logged = (what, ...args) => {
@@ -403,20 +406,21 @@
       const figma = current();
       if (figma == null) return "unavailable";
       if (!alive(figma)) return "closed";
-      const run = Object.hasOwn(TOOLS, tool) ? TOOLS[tool] : null;
+      const run = Object.hasOwn(TOOLS, tool) ? TOOLS[tool] : Object.hasOwn(EDITING, tool) ? EDITING[tool] : null;
+      const listed = tool === "edit" || run === TOOLS[tool];
       running++;
       lastUsed = Date.now();
-      logged("start", id, tool, args);
+      if (listed) logged("start", id, tool, args.changes ? { changes: args.changes } : args);
       (async () => {
         try {
           if (!run) throw new Refused(`There's no tool ${tool}`);
           const result = await run(figma, args);
           answers.set(id, { result });
-          logged("end", id, { kind: "tool-result" });
+          if (listed) logged("end", id, { kind: "tool-result", result: { nodeIds: result.nodeIds } });
         } catch (error) {
           const message = error?.message ?? String(error);
           answers.set(id, { error: error instanceof Refused ? message : `Figma refused this: ${message}` });
-          logged("end", id, { kind: "tool-error", message });
+          if (listed) logged("end", id, { kind: "tool-error", message });
         } finally {
           running--;
           lastUsed = Date.now();

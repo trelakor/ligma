@@ -16,12 +16,18 @@ use crate::tabs::FileTab;
 const LOADING_TIMEOUT: Duration = Duration::from_secs(35);
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Longer for what changes the file, as giving up on it wouldn't undo it.
+/// edit.js takes back what isn't done in time well before this
+const CHANGE_TIMEOUT: Duration = Duration::from_secs(50);
+
 /// Figma makes its plugin API a moment after it draws the file
 const API_TIMEOUT: Duration = Duration::from_secs(8);
 
 fn script() -> &'static str {
     static SCRIPT: OnceLock<String> = OnceLock::new();
-    SCRIPT.get_or_init(|| include_str!("page.js").replace("__FIND_HOST__", crate::plugins::FIND_HOST_JS))
+    SCRIPT.get_or_init(|| {
+        include_str!("page.js").replace("__FIND_HOST__", crate::plugins::FIND_HOST_JS).replace("__EDITING__", include_str!("edit.js"))
+    })
 }
 
 /// What `script` returns in tab `tab`, a string, or None if it returned
@@ -55,7 +61,7 @@ pub fn run(app: &AppHandle, file: &FileTab, tool: &str, args: &Value) -> Result<
             Some("ok") => break,
             Some("unavailable") => {
                 if unavailable_since.get_or_insert_with(Instant::now).elapsed() > API_TIMEOUT {
-                    return Err("Ligma can only read files the user can edit, and they can't edit this one, or another plugin is running in it.".into());
+                    return Err("AI tools can only use files the user can edit, and they can't edit this one, or another plugin is running in it.".into());
                 }
             }
             Some("closed") => {
@@ -70,20 +76,29 @@ pub fn run(app: &AppHandle, file: &FileTab, tool: &str, args: &Value) -> Result<
         std::thread::sleep(Duration::from_millis(300));
     }
     let take = format!("window.__ligmaAgent ? window.__ligmaAgent.take({}) : \"missing\"", json!(id));
-    let deadline = Instant::now() + ANSWER_TIMEOUT;
+    let changes = matches!(tool, "edit" | "undo" | "keep");
+    let deadline = Instant::now() + if changes { CHANGE_TIMEOUT } else { ANSWER_TIMEOUT };
     let mut wait = Duration::from_millis(5);
     while Instant::now() < deadline {
         std::thread::sleep(wait);
         wait = (wait * 2).min(Duration::from_millis(50));
         let Some(answer) = eval(app, file.tab, &take) else { continue };
         if answer == "missing" {
-            return Err("The file's tab reloaded before it answered. Try again.".into());
+            return Err(if changes {
+                "The file's tab reloaded before it answered, so some of this may have been done. Look at the file with get_nodes before going on."
+            } else {
+                "The file's tab reloaded before it answered. Try again."
+            }
+            .into());
         }
         let mut answer: Value = serde_json::from_str(&answer).map_err(|error| format!("The answer couldn't be read: {error}"))?;
         return match answer["error"].as_str() {
             Some(error) => Err(error.to_owned()),
             None => Ok(answer["result"].take()),
         };
+    }
+    if changes {
+        return Err("Figma didn't answer in time, so some of this may have been done. Look at the file with get_nodes before going on.".into());
     }
     Err("That took too long. Ask for less at once: fewer layers, a lower depth or one page.".into())
 }

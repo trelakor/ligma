@@ -336,6 +336,8 @@ struct Tab {
     loading: bool,
     /// Kept left of the other tabs, after Home, and shown as its icon only
     pinned: bool,
+    /// An AI tool waits for the user's answer in its file (see mcp/)
+    asking: bool,
     #[serde(skip)]
     file_key: Option<String>,
     /// Last known address, to reload an asleep tab
@@ -599,6 +601,7 @@ pub fn restore(app: &AppHandle, settings: &crate::settings::Settings) -> tauri::
                 asleep: true,
                 loading: false,
                 pinned: saved.pinned && !home,
+                asking: false,
                 file_key: if home { None } else { file_key(&url) },
                 url,
                 hidden_since: None,
@@ -814,6 +817,7 @@ pub fn open(app: &AppHandle, url: Url) -> tauri::Result<()> {
             asleep: false,
             loading: false,
             pinned: false,
+            asking: false,
             file_key: key,
             url: url.clone(),
             hidden_since: None,
@@ -889,6 +893,7 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
         .initialization_script(crate::effects::page_js(id))
         .initialization_script(crate::page_avatars::PAGE_JS)
         .initialization_script(crate::mcp_bridge::PANEL_JS)
+        .initialization_script(crate::mcp::CARD_JS)
         .initialization_script(crate::split::PAGE_JS)
         .initialization_script(crate::split::CARRY_JS)
         .initialization_script(crate::view_state::PAGE_JS);
@@ -2643,6 +2648,33 @@ pub fn wake_hidden(app: &AppHandle, id: u32) -> Result<(), String> {
     woken.push(id);
     push_state(app);
     Ok(())
+}
+
+/// Marks the tabs of the files with these keys as asking the user something
+pub fn set_asking(app: &AppHandle, keys: &std::collections::HashSet<String>) {
+    let changed = {
+        let mut state = app.state::<Tabs>().inner().0.lock().unwrap();
+        let mut changed = false;
+        for tab in &mut state.tabs {
+            let asking = tab.file_key.as_ref().is_some_and(|key| keys.contains(key));
+            changed |= std::mem::replace(&mut tab.asking, asking) != asking;
+        }
+        changed
+    };
+    if changed {
+        push_state(app);
+    }
+}
+
+/// Bounces Ligma's Dock icon once, or flashes it in the taskbar, unless
+/// it's in front already. Never takes the focus
+pub fn ask_attention(app: &AppHandle) {
+    if any_focused(app) {
+        return;
+    }
+    if let Some(window) = app.get_window(MAIN) {
+        let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
+    }
 }
 
 /// Whether tab `id` says it can rest now (see `CAN_REST_JS`)

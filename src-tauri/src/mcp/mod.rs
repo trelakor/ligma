@@ -1,6 +1,5 @@
 //! Ligma's own MCP server, which will take the place of Figwright's (see
-//! mcp_bridge.rs). Being built: it only reads for now, and edits wait for
-//! the user's approval to exist. Nothing sets it up in AI tools yet. By
+//! mcp_bridge.rs). Being built: nothing sets it up in AI tools yet. By
 //! hand: `claude mcp add ligma -- <path to Ligma> mcp`
 //!
 //! AI tools start Ligma's own executable as `ligma mcp` (`launcher.rs`), so
@@ -14,11 +13,22 @@
 //! where it goes, and AI tools can work in several at once. A file whose
 //! tab is asleep or frozen is woken without being shown. `page.rs` runs the
 //! call in the tab with `page.js`
+//!
+//! Changing a file needs the user's approval, once per task, and can be
+//! undone after (`tasks.rs`, with `edit.js` and `card.js` in the
+//! page)
 
 pub mod launcher;
 mod page;
 mod protocol;
 mod socket;
+mod tasks;
 mod tools;
 
-pub use socket::start;
+pub use tasks::{on_signal, CARD_JS};
+
+/// Call once tabs are restored, so the first call finds them
+pub fn start(app: &tauri::AppHandle) {
+    tasks::start(app);
+    socket::start(app);
+}
