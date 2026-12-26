@@ -8136,6 +8136,9 @@ impl Painter {
             drop(fragments);
             super::vello::pack_simple();
             give_back();
+            // NVIDIA's driver gives Windows back what its own heap has had
+            // free for a second as a thread ends, and else not at rest
+            let _ = std::thread::Builder::new().name("ligma driver heap".into()).spawn(|| std::thread::sleep(Duration::from_millis(1200)));
         });
         self.spare.retain(|tex| Arc::strong_count(tex) > 1);
         self.asleep = true;
