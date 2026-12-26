@@ -62,7 +62,7 @@ figma! {
     clear [x1 x2]
     turned3d [x1 x2 small]
     glass [x1 x2 small]
-    glass_settings [x1 x2 close small tiny lit text]
+    glass_settings [x1 x2 close small tiny lit text rim]
     glass_clear [x1 x2 close small]
     glass_groups [x1 x2 far small]
     glass_alone [x1 x2 far small]

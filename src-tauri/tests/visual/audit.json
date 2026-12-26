@@ -62,6 +62,7 @@
 "glass_layers-x2":0,
 "glass_settings-close":0,
 "glass_settings-lit":0,
+"glass_settings-rim":1,
 "glass_settings-small":23,
 "glass_settings-text":8,
 "glass_settings-tiny":26,
