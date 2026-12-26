@@ -5,12 +5,16 @@
 //! only those scenes, from that seed on, and with another number after it
 //! up to that one
 
-use std::collections::HashSet;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
 
-use super::super::super::rt::Value;
+use super::super::{super::rt::Value, SLICE_IN_TEST};
 use super::page::{Fields, Page};
 use super::picture::LINE;
-use super::stage::{Fixture, Stage};
+use super::stage::{Fixture, Stage, PACE};
 use super::{data, left, Allow, Look, MADE_OF};
 
 /// How far off a square of 10 pixels may be. Edges just where pixels meet, as
@@ -275,6 +279,117 @@ fn longer() {
             found.iter().for_each(|found| println!("{found}"));
             off.extend(found);
         }
+    }
+    assert!(off.is_empty(), "{} were off", off.len());
+}
+
+/// `times` scene `name` opened with its images coming at any moment as it's
+/// looked around in, and which weren't then as they are with all of them here.
+/// Units are encoded a few a pass at times, as in big files, in pieces too
+/// where it's `split`
+fn arriving(name: &str, seed: u64, times: usize, split: Option<u32>) -> Vec<String> {
+    let fixture = Fixture::open(&data().join(format!("scenes/{name}.zip")));
+    let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let looks = LOOKS.map(|(x, y, scale)| Look::new(x, y, scale, (820, 720)).on_pixels());
+    let mut stage = Stage::open(&fixture, true, split);
+    let mut truths = HashMap::new();
+    let mut off = Vec::new();
+    // Passes stop for as long as a tile's drawn where the processor does
+    let pause = Duration::from_millis(if super::software() { 1500 } else { 40 });
+    for time in 0..times {
+        stage.forget();
+        let units = [1, 1, 3, usize::MAX][random.below(4)];
+        SLICE_IN_TEST[0].store(units, Ordering::Relaxed);
+        PACE.store([0, 0, 4, 15][random.below(4)], Ordering::Relaxed);
+        let mut held = random.below(4) > 0;
+        stage.images.hold(held);
+        let mut at = random.below(looks.len());
+        let mut done = vec![format!("{units} units a pass, look {at}, images {}", if held { "held" } else { "coming" })];
+        stage.tab(&format!("arriving {time}")).send(&fixture.frames[0], |header| looks[at].put(header));
+        // From once an image is asked for at times, as what draws it first is
+        // drawn, which is seconds in where the processor draws
+        if held && random.below(4) > 0 {
+            let since = Instant::now();
+            while stage.images.requests.queue.lock().unwrap().is_empty() && since.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            done.push("one asked for".into());
+        }
+        for _ in 0..1 + random.below(4) {
+            // By what's been done meanwhile rather than how long it's been,
+            // which differs from one computer to another
+            let (wait, from, mut last) = (random.below(8), SLICE_IN_TEST[1].load(Ordering::Relaxed), (0, Instant::now()));
+            while last.0 < wait && last.1.elapsed() < pause {
+                let passes = SLICE_IN_TEST[1].load(Ordering::Relaxed) - from;
+                if passes > last.0 {
+                    last = (passes, Instant::now());
+                }
+                std::thread::yield_now();
+            }
+            // Less often, as what's drawn wrong isn't seen from elsewhere
+            if random.below(4) > 0 {
+                held = !held;
+                stage.images.hold(held);
+                done.push(format!("{} passes, {}", last.0, if held { "held" } else { "coming" }));
+            } else {
+                at = random.below(looks.len());
+                stage.look(looks[at]);
+                done.push(format!("{} passes, look {at}", last.0));
+            }
+        }
+        stage.images.hold(false);
+        let shown = stage.still();
+        SLICE_IN_TEST[0].store(usize::MAX, Ordering::Relaxed);
+        PACE.store(0, Ordering::Relaxed);
+        // All of them are here by now, and nothing drawn before is
+        let expected = truths.entry(at).or_insert_with(|| {
+            stage.tab(&format!("opened {time}")).send(&fixture.frames[0], |header| looks[at].put(header));
+            stage.still()
+        });
+        let apart = shown.coarse().apart(&expected.coarse(), LINE);
+        println!("shuffled::{name} {seed} {time} arriving: {apart}, after {done:?}");
+        if !apart.within(&ALLOW) {
+            let why = format!("{apart}, after {done:?}\n  Shown last was:\n  {}", MADE_OF.lock().unwrap().join("\n  "));
+            let seen = left(&format!("shuffled::{name} {seed} {time} arriving"), &[("shown", &shown), ("with all here", expected)], &why);
+            off.push(format!("{name} {seed} {time} split {split:?}: {}\n  see {}", why.lines().next().unwrap(), seen.display()));
+        }
+    }
+    off
+}
+
+/// Each scene with images it's filled with, drawn from or cut by, a test for
+/// each, as they take a while where the processor draws
+mod images_any_time {
+    macro_rules! arriving {
+        ($($scene:ident)+) => {
+            pub const ALL: &[&str] = &[$(stringify!($scene)),+];
+            $(#[test]
+            fn $scene() {
+                super::super::close();
+                let index = ALL.iter().position(|name| *name == stringify!($scene)).unwrap();
+                let off = super::arriving(ALL[index], 1 + index as u64, 4, [None, Some(0)][index % 2]);
+                assert!(off.is_empty(), "{}", off.join("\n"));
+            })+
+        };
+    }
+    arriving! { images photos pictures invented_clear outlines silhouettes masks past fading emoji glass_layers skewed seams mixed }
+}
+
+#[test]
+#[ignore]
+fn images_longer() {
+    super::close();
+    let first = std::env::var("LIGMA_VISUAL_SPEED").ok().and_then(|seed| seed.parse().ok()).unwrap_or(100);
+    let (start, mut off, mut opened) = (std::time::Instant::now(), Vec::new(), 0);
+    for seed in first.. {
+        if start.elapsed().as_secs() > 100 {
+            println!("{opened} openings, up to seed {seed}, {} off", off.len());
+            break;
+        }
+        let found = arriving(images_any_time::ALL[seed as usize % images_any_time::ALL.len()], seed, 8, [None, Some(0)][(seed / images_any_time::ALL.len() as u64) as usize % 2]);
+        opened += 8;
+        found.iter().for_each(|found| println!("{found}"));
+        off.extend(found);
     }
     assert!(off.is_empty(), "{} were off", off.len());
 }
