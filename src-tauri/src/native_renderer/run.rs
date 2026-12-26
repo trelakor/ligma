@@ -4090,5 +4090,10 @@ mod small_copies {
         ask(910.0);
         requests.fetched("image", 900.0, None);
         assert_eq!(take(), Some(910.0), "couldn't be had");
+        requests.fetched("image", 910.0, None);
+        requests.taken_in("image");
+        ask(900.0);
+        ask(300.0);
+        assert_eq!(take(), Some(300.0), "made smaller before it was taken");
     }
 }

@@ -267,9 +267,10 @@ pub struct Request {
 /// middle of the view go first, out to its edges and then past them, as
 /// that's where the eye is, and of those as near the widest, as what's
 /// biggest on screen is what the view is waiting on most. An image asked
-/// for again before it's taken is fetched once, at the larger width, as
-/// near as it's drawn, and one asked for while it's being fetched waits for
-/// that, which may well be as big as it needs
+/// for again before it's taken is fetched once, at the width asked for last,
+/// as at any other it's turned down (see `Painter::take_image`), as near as
+/// it's drawn, and one asked for while it's being fetched waits for that,
+/// which may well be as big as it needs
 #[derive(Default)]
 pub struct Requests {
     queue: std::sync::Mutex<Vec<Request>>,
@@ -298,7 +299,7 @@ impl Requests {
         }
         match queue.iter_mut().find(|queued| queued.key == request.key) {
             Some(queued) => {
-                queued.width = queued.width.max(request.width);
+                queued.width = request.width;
                 if rank(request.at, view) < rank(queued.at, view) {
                     queued.at = request.at;
                 }

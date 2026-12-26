@@ -1295,6 +1295,58 @@ fn images_come_bigger() {
     });
 }
 
+/// Images fetched for a view gone by are turned down once what's here of them
+/// is made smaller far out, and come as sharp as they're needed after. One
+/// that was still to be fetched came as big as before, was turned down too,
+/// and stayed blurry zoomed in on less than that
+#[test]
+fn images_made_smaller_as_they_come() {
+    let test = "memory::images_made_smaller_as_they_come";
+    let at = |scale: f64| Look::new(0.0, 0.0, scale, (1100, 900));
+    let (out, near, nearer, close) = (at(0.1), at(0.4), at(0.8), at(3.4));
+    let bytes = || stats().lock().unwrap().image_bytes;
+    // Near, they take four times as much
+    const SMALL: usize = 3 << 20;
+    open("scenes/images", true, |open| {
+        let fixture = open.fixture.clone();
+        open.stage.add_images(&fixture.enlarged(3));
+        let mut fresh = |look: Look| {
+            open.stage.forget();
+            open.start(look).still()
+        };
+        let (small, sharp) = (fresh(out), fresh(nearer));
+        // Each time as if fetched before the view was zoomed out, then when
+        // it's yet to be
+        for width in [Some(1.0), Some(100_000.0), None] {
+            open.stage.forget();
+            let stage = open.start(near);
+            stage.still();
+            stage.images.hold(true);
+            stage.look(close);
+            stage.rest(Till::Shown);
+            stage.look(out);
+            {
+                let _budget = Budget::of(64 << 10);
+                let since = Instant::now();
+                while bytes() > SMALL && since.elapsed() < Duration::from_secs(10) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            let left = bytes();
+            println!("{test}: {} KB of images once made smaller far out", left >> 10);
+            assert!(left <= SMALL, "{test}: {left} bytes of images, not made smaller");
+            if let Some(width) = width {
+                stage.come(width);
+                check(test, &stage.still(), "far out, with those from before come", &small, &super::near("images"));
+            }
+            stage.look(nearer);
+            stage.rest(Till::Shown);
+            stage.images.hold(false);
+            check(test, &stage.still(), "zoomed in on again", &sharp, &super::near("images"));
+        }
+    });
+}
+
 /// Far out, images custom effects ran on go soon after those have, though
 /// there's room for them, not once the view's been left alone for long
 #[test]
