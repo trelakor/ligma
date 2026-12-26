@@ -532,9 +532,11 @@ pub(super) fn stand_in(node: &str, content: u64) -> String {
 
 /// Where the last of what custom effects drew for node `node` over `area`
 /// is kept, shown where Figma sends it again with what they run on changed
-/// too, as it does over and over as a file loads, till they've run on that
-pub(super) fn last_drawn(node: &str, area: Rect) -> String {
-    format!("{EFFECT}n{node}.{:.0}x{:.0}", area.width(), area.height())
+/// too, as it does over and over as a file loads, till they've run on that.
+/// `to` has the place of what they ran on, which tells those as big in a
+/// group from each other
+pub(super) fn last_drawn(node: &str, area: Rect, to: &skia_safe::Matrix) -> String {
+    format!("{EFFECT}n{node}.{:.0}x{:.0}.{:.0},{:.0}", area.width(), area.height(), to.translate_x(), to.translate_y())
 }
 
 /// The node and content the custom effects image `key` is of, for one of

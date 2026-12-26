@@ -1998,15 +1998,16 @@ impl Tree {
         }
         let guid = texture.node_guid.unwrap_or_default();
         let child = node.child?;
+        let to = Drawer::effect_space(node);
         let node_id = format!("{}:{}", guid.session_id, guid.local_id);
         Some(CustomEffect {
             key: format!("{}t{id}.{}", draw::EFFECT, self.content(id)),
             stand_in: super::render::stand_in(&node_id, self.content(child)),
-            last_drawn: super::render::last_drawn(&node_id, area),
+            last_drawn: super::render::last_drawn(&node_id, area, &to),
             node: node_id,
             chain,
             area,
-            to: Drawer::effect_space(node),
+            to,
             child: Some(child),
         })
     }
@@ -2032,7 +2033,7 @@ impl Tree {
         Some(CustomEffect {
             key: format!("{}t{id}.{content}.{index}", draw::EFFECT),
             stand_in: super::render::stand_in(&node_id, content),
-            last_drawn: super::render::last_drawn(&node_id, area),
+            last_drawn: super::render::last_drawn(&node_id, area, &Matrix::default()),
             node: node_id,
             chain,
             area,

@@ -22,7 +22,7 @@ use super::super::super::stats;
 use super::super::super::tree::{Frame, Tree};
 use super::super::super::vello::{gpus, luid, queue_of, Encoder, Paths, HELD};
 use super::super::{Gpu, EFFECTS_RUN, HOLDS, IMAGES_BUDGET, IMAGES_BUDGET_IN_TEST, INPUTS_HELD, LATER_HELD, PLACEHOLDERS, PLACEHOLDERS_IN_TEST, UNUSED_MOST, UPLOADED_HERE};
-use super::page::Page;
+use super::page::{Fields, Page};
 use super::stage::{Till, BUSY};
 use super::{check, data, fail, near, open, Allow, Fixture, Look};
 
@@ -326,6 +326,50 @@ fn shaders_of_a_group_run_together() {
         assert!(all[0] == each[0] && all[1] >= each[1], "{test}: {all:?} of a group's shaders ran at once as it opened and was edited, not {each:?}");
         // As `edits::REDRAWN`: tiles are drawn in parts again after an edit
         check(test, &now, "each alone", &shown, &Allow { most: 16, some: 1000, line: 2 });
+    });
+}
+
+/// Till a group's shader has run again on what's changed in it, each shows
+/// what was drawn for it before, not for another of the group as big
+#[test]
+fn shaders_of_a_group_stand_in_for_themselves() {
+    if super::software() {
+        return;
+    }
+    let test = "memory::shaders_of_a_group_stand_in_for_themselves";
+    let look = Look::new(-10.0, -10.0, 1.0, (1100, 900));
+    open("scenes/shaders", true, |open| {
+        let mut page = Page::read(&open.fixture.frames[0]);
+        let on = grouped(&mut page);
+        let stage = open.tab();
+        stage.forget();
+        stage.send(&page.whole(), |header| look.put(header));
+        let shown = stage.still();
+        // Something in each moved too little to see
+        let turned = |node: &Fields| node.get("transform").is_some_and(|transform| transform.get("m01").and_then(Value::num) != Some(0.0) || transform.get("m00").and_then(Value::num) != Some(1.0));
+        let moved: Vec<u32> = on.iter().filter_map(|&id| {
+            let id = page.id(id);
+            page.within(id).into_iter().find(|&within| within != id && page.node(within).get("customEffectTextures").is_none() && page.node(within).place().is_some() && !turned(&page.node(within)))
+        }).collect();
+        assert!(moved.len() > 2, "{test}: only {} changed, too few to tell", moved.len());
+        let edit = page.edit(&moved, |_, _, node| {
+            let (x, y) = node.place().unwrap();
+            node.put((x + 0.001, y));
+        });
+        effects::HELD.store(true, Ordering::SeqCst);
+        stage.send(&edit, |header| look.put(header));
+        // Past what an edit waits for them
+        std::thread::sleep(Duration::from_millis(600));
+        stage.rest(Till::Drawn);
+        let running = left(stage, "effects running");
+        let meanwhile = stage.shown();
+        effects::HELD.store(false, Ordering::SeqCst);
+        let now = stage.still();
+        assert!(running > 2, "{test}: only {running} ran again, too few to tell");
+        // As `edits::REDRAWN`, and by another sample for what's moved
+        let moved = Allow { most: 32, some: 1000, line: 2 };
+        check(test, &meanwhile, "before they ran again", &shown, &moved);
+        check(test, &now, "once they had", &shown, &moved);
     });
 }
 
