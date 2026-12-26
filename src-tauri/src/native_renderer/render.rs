@@ -8605,10 +8605,11 @@ impl Painter {
             // What custom effects drew is had back as big as the view shows
             // it, as it's kept here. Tiles from before it was made smaller
             // still show it sharp, but would be blurred once drawn again,
-            // for as long as setting up to run effects takes
+            // for as long as setting up to run effects takes. Not those on their
+            // way already, which tiles that show them small wait for
             let back: Vec<(String, f64)> = need_now
                 .iter()
-                .filter(|(key, &width)| key.starts_with(EFFECT) && in_view_now.contains(key.as_str()) && self.is_lessened(key, width) && self.kept.lock().unwrap().has(key))
+                .filter(|(key, &width)| key.starts_with(EFFECT) && in_view_now.contains(key.as_str()) && self.is_lessened(key, width) && self.asked.get(key.as_str()).is_none_or(|asked| width > asked * 1.05) && self.kept.lock().unwrap().has(key))
                 .map(|(key, &width)| (key.clone(), width))
                 .collect();
             self.make_smaller_at_rest(need_now);

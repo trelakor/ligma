@@ -593,6 +593,36 @@ fn still_once_shaders_are_sharp() {
     });
 }
 
+/// What shaders drew that's still on its way back once the view's rested is
+/// drawn as it comes: taken for no more than another size of it, tiles showed
+/// it as small as it was far out till they were next drawn
+#[test]
+fn shaders_back_after_a_rest() {
+    if super::software() {
+        return;
+    }
+    let test = "memory::shaders_back_after_a_rest";
+    let (out, close) = (Look::new(-10.0, -10.0, 0.05, (1100, 900)), Look::new(-10.0, -10.0, 2.0, (1100, 900)));
+    open("scenes/shaders", true, |open| {
+        let mut close_up = |rested: bool| {
+            open.stage.forget();
+            let stage = open.start(out);
+            stage.still();
+            stage.sleep();
+            effects::HELD.store(rested, Ordering::SeqCst);
+            stage.look(close);
+            if rested {
+                stage.rest(Till::Drawn);
+                stage.sleep();
+            }
+            effects::HELD.store(false, Ordering::SeqCst);
+            stage.still()
+        };
+        let shown = close_up(false);
+        check(test, &close_up(true), "with them back at once", &shown, &near("shaders"));
+    });
+}
+
 /// Shaders put off as others ran, and asked for bigger before their turn came,
 /// stay as big as asked for last
 #[test]
