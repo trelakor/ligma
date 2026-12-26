@@ -1395,26 +1395,11 @@ fn figma_places(dx: vec2<f32>, dy: vec2<f32>, at: vec2<f32>) -> FigmaPlaces {
     );
 }
 
-// Ligma: how much of the 4 samples at `x` and `y`, each smoothed between the
-// texels around it, is texel `at`
-fn figma_near(x: vec4<f32>, y: vec4<f32>, at: vec2<f32>) -> f32 {
-    return dot(figma_tent(x - at.x), figma_tent(y - at.y));
-}
-
-fn figma_tent(away: vec4<f32>) -> vec4<f32> {
-    return max(vec4(0.0), 1.0 - abs(away));
-}
-
 // Ligma: `at`, along one axis of an image that repeats, from the middle of its
 // first texel, where only `extent - gap` of its texels repeat. A place past
 // those is that far into the next
 fn figma_into(at: vec4<f32>, extent: f32, gap: f32) -> vec4<f32> {
     return at - fract(at / extent) * gap - 0.5;
-}
-
-fn figma_least(at: array<vec4<f32>, 4>) -> f32 {
-    let least = min(min(at[0], at[1]), min(at[2], at[3]));
-    return min(min(least.x, least.y), min(least.z, least.w));
 }
 
 // Ligma: how far the places in every other row or column, where they're `along`
@@ -1442,7 +1427,8 @@ fn figma_mixed(image: CmdImage, x: vec4<f32>, y: vec4<f32>) -> vec4<f32> {
 }
 
 // Ligma: `figma_sample` of texels smoothed into each other, as Figma's canvas
-// shows a pattern's tile. Each texel's taken once
+// shows a pattern's tile. The texels around each place are taken by themselves,
+// as working out which of them are the same took longer than taking them again
 fn figma_smoothed(image: CmdImage, at: vec2<f32>) -> vec4<f32> {
     var places = figma_places(image.matrx.xy, image.matrx.zw, at);
     let e = image.extents;
@@ -1460,39 +1446,7 @@ fn figma_smoothed(image: CmdImage, at: vec2<f32>) -> vec4<f32> {
     }
     let x = array(figma_into(places.x[0], e.x, g.x), figma_into(places.x[1], e.x, g.x), figma_into(places.x[2], e.x, g.x), figma_into(places.x[3], e.x, g.x));
     let y = array(figma_into(places.y[0], e.y, g.y), figma_into(places.y[1], e.y, g.y), figma_into(places.y[2], e.y, g.y), figma_into(places.y[3], e.y, g.y));
-    let first = floor(vec2(figma_least(x), figma_least(y)));
-    let last = -vec2(figma_least(array(-x[0], -x[1], -x[2], -x[3])), figma_least(array(-y[0], -y[1], -y[2], -y[3])));
-    let size = vec2<u32>(clamp(floor(last) - first + 2.0, vec2(0.0), vec2(9.0)));
-    var sum = vec4(0.0);
-    // Far apart, as zoomed far out, or those in one row are from those in
-    // the next, which is moved, each is smoothed by itself
-    if any(size > vec2(8u)) {
-        sum = figma_mixed(image, x[0], y[0]) + figma_mixed(image, x[1], y[1]) + figma_mixed(image, x[2], y[2]) + figma_mixed(image, x[3], y[3]);
-        return sum / 16.0;
-    }
-    // Each 4 places are two across by two down where it isn't turned, so how
-    // much of them is a texel is that of its column by that of its row
-    if image.quality == IMAGE_QUALITY_SMOOTHED && image.matrx.y == 0.0 && image.matrx.z == 0.0 {
-        let left = vec4(x[0].x, x[1].x, x[2].x, x[3].x) - first.x;
-        let right = vec4(x[0].y, x[1].y, x[2].y, x[3].y) - first.x;
-        let top = vec4(y[0].x, y[1].x, y[2].x, y[3].x) - first.y;
-        let bottom = vec4(y[0].z, y[1].z, y[2].z, y[3].z) - first.y;
-        for (var j = 0u; j < size.y; j += 1u) {
-            let down = figma_tent(top - f32(j)) + figma_tent(bottom - f32(j));
-            for (var i = 0u; i < size.x; i += 1u) {
-                let across = figma_tent(left - f32(i)) + figma_tent(right - f32(i));
-                sum += figma_texel(image, first + vec2(f32(i), f32(j))) * dot(across, down);
-            }
-        }
-        return sum / 16.0;
-    }
-    for (var j = 0u; j < size.y; j += 1u) {
-        for (var i = 0u; i < size.x; i += 1u) {
-            let texel = first + vec2(f32(i), f32(j));
-            let near = figma_near(x[0], y[0], texel) + figma_near(x[1], y[1], texel) + figma_near(x[2], y[2], texel) + figma_near(x[3], y[3], texel);
-            sum += figma_texel(image, texel) * near;
-        }
-    }
+    let sum = figma_mixed(image, x[0], y[0]) + figma_mixed(image, x[1], y[1]) + figma_mixed(image, x[2], y[2]) + figma_mixed(image, x[3], y[3]);
     return sum / 16.0;
 }
 
