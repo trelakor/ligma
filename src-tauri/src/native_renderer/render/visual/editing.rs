@@ -177,6 +177,8 @@ pub fn edits(scene: &Scene, only: &str, steps: usize) -> Vec<(Page, Edit)> {
             return;
         }
         let mut page = scene.page.clone();
+        // Sent before the edit, so nothing in it is again
+        page.whole();
         let mut first = make(&mut page, None);
         if first.is_empty() {
             return;
