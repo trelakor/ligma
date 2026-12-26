@@ -554,6 +554,7 @@ fn shaders_of_copies_run_once() {
             }
         });
 
+        counts();
         let stage = open.tab();
         stage.forget();
         stage.send(&alone, |header| both.put(header));
@@ -1647,6 +1648,35 @@ fn closed_tab_leaves_hidden() {
     });
 }
 
+/// What images a tab closed had are let go of with another still open, once
+/// it's rested, and none of the other's: small copies of all there had been
+/// in any file since stayed, for as long as one was open
+#[test]
+fn closed_tab_images_let_go() {
+    let test = "memory::closed_tab_images_let_go";
+    super::close();
+    let open = |name: &str| Fixture::open(&data().join(format!("scenes/{name}.zip")));
+    let (kept, closed) = (open("photos"), open("images"));
+    let mut stage = super::Stage::open(&kept.with(&[closed.clone()]), true, None);
+    let look = Look { size: (820, 720), ..super::scenes::first("photos") };
+    stage.tab("kept").send(&kept.frames[0], |header| look.put(header));
+    let shown = stage.still();
+    stage.sleep();
+    let (held, at) = (left(&stage, "images"), stage.here());
+    stage.tab("closed").send(&closed.frames[0], |header| Look { size: look.size, ..super::scenes::first("images") }.put(header));
+    stage.still();
+    let both = left(&stage, "images");
+    stage.closed("closed");
+    stage.back(at.0, at.1);
+    stage.look(look);
+    stage.still();
+    stage.sleep();
+    let after = left(&stage, "images");
+    println!("{test}: {held} images, {both} with another file open, {after} once it's closed");
+    assert!(held > 0 && both > held && after == held, "{test}: {held} images, {both} with another file open, {after} once it's closed");
+    check(test, &stage.still(), "before the other", &shown, &near("photos"));
+}
+
 /// What the last frames read is let go of once the view's still, though no
 /// frame's drawn after them: the tiles of all it had moved over stayed, tens
 /// of megabytes, till it moved again
@@ -2131,4 +2161,58 @@ fn gpu_done_event_stays() {
     }
     std::thread::sleep(Duration::from_millis(100));
     assert!(unsafe { GetHandleInformation(event, &mut 0) } != 0, "memory::gpu_done_event_stays: it's closed with the renderer still to set it");
+}
+
+/// The outlines of pages looked at before in the same tab, and of what's
+/// been drawn otherwise since, step after step, go with what had them
+#[test]
+fn outlines_of_whats_gone() {
+    let page = |name: &str| Page::read(&Fixture::open(&data().join(format!("scenes/{name}.zip"))).frames[0]);
+    let taken = |tree: &mut Tree, body: Vec<u8>| tree.apply(&Frame::parse(body).unwrap()).map(|_| tree.forest.paths.len()).unwrap();
+    let (mut dense, mut text) = (page("dense"), page("text"));
+    let alone = taken(&mut Tree::new(Schema::current()), text.whole());
+    let mut tree = Tree::new(Schema::current());
+    taken(&mut tree, dense.whole());
+    assert_eq!(taken(&mut tree, text.whole()), alone, "with the page before's");
+    let shape = text.ids().into_iter().find(|id| text.node(*id).path().is_some()).expect("a shape");
+    let mut most = 0;
+    for _ in 0..alone + 2000 {
+        let sent = text.edit(&[shape], |page, _, node| {
+            let path = node.path().unwrap();
+            *path = page.path(*path, |_| {});
+        });
+        most = most.max(taken(&mut tree, sent));
+    }
+    assert!(most <= alone * 5 / 4 + 1100, "{most} outlines, of a page of {alone}");
+}
+
+/// Should Figma ever send only the hash of an outline let go of, it's turned
+/// down once, for the whole scene to come, and none are let go of from then on
+#[test]
+fn outlines_relied_on_stay() {
+    let mut page = Page::read(&Fixture::open(&data().join("scenes/text.zip")).frames[0]);
+    let mut tree = Tree::new(Schema::current());
+    let mut apply = |body: Vec<u8>, sweep: bool| {
+        let applied = tree.apply(&Frame::parse(body).unwrap()).map(|_| ());
+        if sweep {
+            tree.forest.sweep();
+        }
+        applied
+    };
+    let whole = page.whole();
+    let shape = page.ids().into_iter().find(|id| page.node(*id).path().is_some()).expect("a shape");
+    // The same page twice: what one has let go of, the other still has
+    let mut other = page.clone();
+    // Whose new nodes aren't named as the other's
+    (0..100).for_each(|_| _ = page.add("GROUP", Vec::new()));
+    let gone = other.edit(&[shape], |page, _, node| {
+        let path = node.path().unwrap();
+        *path = page.path(*path, |_| {});
+    });
+    let bare = page.edit(&[shape], |_, _, node| node.put((3.0, 0.0)));
+    assert!(apply(whole.clone(), false).is_ok() && apply(gone.clone(), true).is_ok());
+    let refused = apply(bare.clone(), false).expect_err("its outline was kept");
+    assert!(refused.contains("isn't cached"), "{refused}");
+    assert!(apply(whole, true).is_ok() && apply(gone, true).is_ok());
+    apply(bare, false).expect("its outline there from then on");
 }

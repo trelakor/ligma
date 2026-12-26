@@ -1549,6 +1549,12 @@ impl Tree {
         info
     }
 
+    /// The keys of all images its nodes draw
+    pub fn images(&self) -> std::collections::HashSet<String> {
+        let geometries = self.forest.nodes.values().flat_map(|node| node.geometry.iter().chain(&node.fill_geometries).chain(&node.stroke_geometries));
+        geometries.flat_map(|geometry| &geometry.paints).filter_map(|paint| image_key(paint)).collect()
+    }
+
     /// Dev tools: the paths there are, and what they take
     pub fn path_bytes(&self) -> (usize, usize) {
         (self.forest.paths.len(), self.forest.paths.values().map(|path| path.outline.approximate_bytes_used()).sum())

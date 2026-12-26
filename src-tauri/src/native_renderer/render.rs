@@ -2402,6 +2402,8 @@ pub struct Painter {
     parked: Vec<Parked>,
     /// The tabs closed last. No tab's named as one before it was
     closed: Vec<Arc<str>>,
+    /// One closed since what only those had was let go of
+    closed_since: bool,
     /// Whether the tab's tree is kept as another's drawn, till it's unparked
     park: bool,
     /// Units drawn small at powers of two, on pages of their own, for the
@@ -2712,6 +2714,7 @@ impl Painter {
             whole_sum: None,
             parked: Vec::new(),
             closed: Vec::new(),
+            closed_since: false,
             park: true,
             thumbs: Default::default(),
             thumb_pages: Vec::new(),
@@ -7214,6 +7217,7 @@ impl Painter {
                     self.closed.remove(0);
                 }
                 self.closed.push(tab);
+                self.closed_since = true;
             }
             Msg::Seeded(seeded) => {
                 let seeded: HashMap<i32, Vec<f32>> = seeded.into_iter().filter(|(seed, octaves)| octaves.len() >= 36 && self.seeded.get(seed) != Some(octaves)).collect();
@@ -8310,6 +8314,12 @@ impl Painter {
     fn sleep(&mut self) {
         self.fit_images_to(0, false);
         self.forget_effects_gone();
+        if std::mem::take(&mut self.closed_since) {
+            self.forget_images_closed();
+        }
+        if let Some(tree) = self.tree.as_mut() {
+            tree.forest.sweep();
+        }
         // Units encoded for the last views: the next view after a rest this
         // long would encode again most of them anyway
         let fragments = std::mem::take(&mut self.fragments);
@@ -9086,6 +9096,23 @@ impl Painter {
                 tree.forget_patterns(Some(key));
             }
         }
+    }
+
+    /// Lets go of images no tab that's left has, whose small copies stayed
+    /// for as long as any was open
+    fn forget_images_closed(&mut self) {
+        let trees = self.parked.iter().map(|parked| &parked.tree).chain(&self.tree);
+        let mut drawn: std::collections::HashSet<String> = trees.flat_map(Tree::images).collect();
+        drawn.extend(self.effect_images.values().flat_map(|on| on.images.iter().map(|(key, _)| key.clone())));
+        let gone = |key: &String| !key.starts_with(RENDER) && !key.starts_with(EFFECT) && !drawn.contains(key);
+        let images: Vec<String> = self.images.keys().filter(|key| gone(key)).cloned().collect();
+        for key in &images {
+            self.images.remove(key);
+        }
+        self.asked.retain(|key, _| !gone(key));
+        self.failed.retain(|key, _| !gone(key));
+        self.lessened.retain(|key| !gone(key));
+        self.forget_images(&images);
     }
 
     fn update_memory(&mut self) {

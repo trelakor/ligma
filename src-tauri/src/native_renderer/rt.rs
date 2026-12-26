@@ -1785,12 +1785,26 @@ impl Hasher for IdHasher {
 }
 
 /// The scene a render worker holds: every node it has been sent and not
-/// told to release, and every path it has been sent, by content hash
+/// told to release, and the paths of those, by content hash
 #[derive(Default)]
 pub struct Forest {
     pub nodes: IdMap<u32, Arc<Node>>,
     pub paths: IdMap<u64, Arc<Path>>,
+    /// Those that text has, whose nodes here hold only the outline laid out
+    /// of them. Kept as long as the page, as there are few
+    glyphs: IdSet<u64>,
+    /// How many paths there were once those no node has were last let go of
+    swept: usize,
+    /// Figma sent only the hash of one let go of, so none are anymore, with
+    /// another whole scene neither
+    relied: bool,
 }
+
+const NOT_THERE: &str = "sent as its hash only and isn't cached";
+
+/// Paths there may be more of, and a quarter of all, before those no node
+/// has anymore are looked for
+const PATHS_MORE: usize = 1 << 10;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Applied {
@@ -1817,6 +1831,14 @@ impl Forest {
         self.nodes.get(&id)
     }
 
+    /// Lets go of paths no node has anymore
+    pub fn sweep(&mut self) {
+        if !self.relied {
+            self.paths.retain(|hash, path| Arc::strong_count(path) > 1 || self.glyphs.contains(hash));
+        }
+        self.swept = self.paths.len();
+    }
+
     /// Drops everything, the path cache too, as for a new render worker
     pub fn clear(&mut self) {
         self.nodes.clear();
@@ -1824,8 +1846,11 @@ impl Forest {
     }
 
     /// Applies one frame's forest. `update_mode` 0 is a full scene and
-    /// replaces the resident nodes. The path cache is kept, since keeping
-    /// every path is what Figma's worker can rely on. `released` is the
+    /// replaces the resident nodes, and the paths, as in every recording
+    /// Figma sent all of those again with it. In other frames none of the
+    /// 2,367 it sent only the hash of was one no node had anymore, and all 55
+    /// that came back after, up to 70 s later, came whole. Should one ever
+    /// not, see `Forest::relied`. `released` is the
     /// frame's `releasedNodeIds`, applied after the frame. On an error
     /// nothing changes but the path cache
     pub fn apply(&mut self, bytes: &[u8], update_mode: u32, released: &[u32], schema: &Schema) -> Result<Applied, String> {
@@ -1833,12 +1858,15 @@ impl Forest {
         if let Some(previous) = &previous {
             self.nodes.reserve(previous.len());
         }
+        let mut paths = (update_mode == 0 && !self.relied).then(|| std::mem::take(&mut self.paths));
         let mut frame = Frame {
             rd: Reader::new(bytes),
             s: schema,
             nodes: &mut self.nodes,
             cache: &mut self.paths,
+            before: paths.as_ref(),
             paths: Vec::new(),
+            glyphs: Vec::new(),
             paints: Vec::new(),
             new_nodes: Vec::new(),
             pattern_refs: Vec::new(),
@@ -1848,6 +1876,12 @@ impl Forest {
             external: 0,
         };
         let result = frame.run();
+        let glyphs = std::mem::take(&mut frame.glyphs);
+        let glyphs = frame.paths.iter().zip(glyphs).filter(|(_, of)| *of).filter_map(|(path, _)| path.content_hash);
+        if paths.is_some() && result.is_ok() {
+            self.glyphs.clear();
+        }
+        self.glyphs.extend(glyphs);
         let mut applied = Applied {
             consumed: frame.rd.p,
             root: frame.root,
@@ -1860,9 +1894,13 @@ impl Forest {
         };
         drop(frame);
         if let Err(e) = result {
+            if let Some(paths) = paths.take() {
+                paths.into_iter().for_each(|(hash, path)| _ = self.paths.entry(hash).or_insert(path));
+            }
             match previous {
                 Some(previous) => self.nodes = previous,
                 None => {
+                    self.relied |= e.contains(NOT_THERE);
                     for id in &applied.new_nodes {
                         self.nodes.remove(id);
                     }
@@ -1875,6 +1913,13 @@ impl Forest {
                 applied.released += 1;
             }
         }
+        // Every page looked at and every step of a shape resized left its
+        // paths behind for as long as the file was open
+        if update_mode == 0 {
+            self.swept = self.paths.len();
+        } else if self.paths.len() > self.swept + self.swept / 4 + PATHS_MORE {
+            self.sweep();
+        }
         Ok(applied)
     }
 }
@@ -1884,7 +1929,12 @@ struct Frame<'a> {
     s: &'a Schema,
     nodes: &'a mut IdMap<u32, Arc<Node>>,
     cache: &'a mut IdMap<u64, Arc<Path>>,
+    /// Those there were before a full scene, should it have only the hash
+    /// of one
+    before: Option<&'a IdMap<u64, Arc<Path>>>,
     paths: Vec<Arc<Path>>,
+    /// Which of those are glyphs' of text
+    glyphs: Vec<bool>,
     paints: Vec<Arc<Paint>>,
     new_nodes: Vec<u32>,
     pattern_refs: Vec<u32>,
@@ -2177,6 +2227,14 @@ impl<'a> Frame<'a> {
         self.paths.get(i as usize).cloned().ok_or_else(|| format!("path index {i} is out of range, the frame has {} paths", self.paths.len()))
     }
 
+    /// A path of text, see `Forest::glyphs`
+    fn glyph_ref(&mut self, i: u32) -> R<Arc<Path>> {
+        let path = self.path_ref(i)?;
+        self.glyphs.resize(self.paths.len(), false);
+        self.glyphs[i as usize] = true;
+        Ok(path)
+    }
+
     fn paint_ref(&self, i: u32) -> R<Arc<Paint>> {
         self.paints.get(i as usize).cloned().ok_or_else(|| format!("paint index {i} isn't decoded yet, {} paints so far", self.paints.len()))
     }
@@ -2234,21 +2292,30 @@ impl<'a> Frame<'a> {
             // has its hash, whatever else a newer build sends with it, so an
             // empty path never takes a cached one's place
             let bare = !has_commands && path.metadata.is_none();
-            let cached = path.content_hash.filter(|_| bare).and_then(|hash| self.cache.get(&hash).cloned());
+            let cached = path.content_hash.filter(|_| bare).and_then(|hash| {
+                if let Some(path) = self.before.and_then(|before| before.get(&hash)) {
+                    self.cache.entry(hash).or_insert_with(|| path.clone());
+                }
+                self.cache.get(&hash).cloned()
+            });
             let stub = bare && path.fill_rule.is_none() && path.extra.is_empty();
             let path = match (cached, stub, path.content_hash) {
                 (Some(cached), _, _) => {
                     self.stubs += 1;
                     cached
                 }
-                (None, true, Some(hash)) => return Err(format!("path {hash:016x} at byte {at} was sent as its hash only and isn't cached")),
-                (None, _, hash) => {
-                    let path = Arc::new(path);
-                    if let Some(hash) = hash {
+                (None, true, Some(hash)) => return Err(format!("path {hash:016x} at byte {at} was {NOT_THERE}")),
+                // One that's there already stays the one, or a node could have
+                // a path that's let go of here, being another's as well
+                (None, _, Some(hash)) => match self.cache.get(&hash) {
+                    Some(same) if **same == path => same.clone(),
+                    _ => {
+                        let path = Arc::new(path);
                         self.cache.insert(hash, path.clone());
+                        path
                     }
-                    path
-                }
+                },
+                (None, _, None) => Arc::new(path),
             };
             self.paths.push(path);
         }
@@ -2478,7 +2545,7 @@ impl<'a> Frame<'a> {
             match GlyphS::of(m) {
                 Some(GlyphS::PathIndex) => {
                     let i = fr.u32_of(m.ty)?;
-                    g.path = Some(fr.path_ref(i)?);
+                    g.path = Some(fr.glyph_ref(i)?);
                 }
                 Some(GlyphS::Position) => g.position = Some(fr.vector(m)?),
                 Some(GlyphS::FontSize) => g.font_size = Some(fr.f32_of(m.ty)?),
@@ -2532,7 +2599,7 @@ impl<'a> Frame<'a> {
                 Some(GlyphBatchS::DecorationGeometryPathIndices) => {
                     decorations = fr.hashed(|fr, hasher| {
                         let index = fr.u32_of(m.ty)?;
-                        fr.path_ref(index)?.content().hash(hasher);
+                        fr.glyph_ref(index)?.content().hash(hasher);
                         Ok(())
                     })?
                 }
