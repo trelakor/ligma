@@ -76,6 +76,12 @@ pub fn init(settings: &crate::settings::Settings) {
     ENABLED.store(settings.ligma_mcp, Ordering::Relaxed);
 }
 
+/// Whether AI tools may use files, which goes for Ligma's own server too
+/// (see mcp/)
+pub fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
 pub fn apply_settings(app: &AppHandle, settings: &crate::settings::Settings) {
     init(settings);
     // Settings shows the change right away rather than at the next check

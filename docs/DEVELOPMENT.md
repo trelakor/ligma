@@ -34,6 +34,16 @@ The installers have their own art, drawn in `assets/installer/installer.html` an
 
 The Windows installer is one click: it installs over any earlier version and opens Ligma. It's built from `src-tauri/installer/installer.nsi`, Tauri's NSIS template with Ligma's changes marked `Ligma:`. When it's opened by hand, it shows Ligma's own window in place of the NSIS wizard: a small WebView2 program in `src-tauri/installer/ui` that reads the wizard's progress and hands the wizard back if the install stops on an error. A first install, with no earlier Ligma in the registry, walks through a welcome (with a desktop shortcut checkbox), the install, a theme, saved to `settings.json` along with `last-version` so What's New stays quiet, and an Open Ligma button. Reinstalls show only the install and open Ligma by themselves. To see the first-install steps on a PC with Ligma, uninstall it first. `scripts/installer-ui.mjs` builds it before Tauri bundles (`beforeBundleCommand`), and without WebView2 the installer falls back to the wizard's progress page. The updater's `/P /UPDATE` installs never show either. The template is tied to the Tauri CLI version in `package-lock.json`, so when the CLI is upgraded, start from Tauri's new template and carry the marked changes over.
 
+## Ligma MCP
+
+Ligma's own MCP server, in `src-tauri/src/mcp/`, will take the place of Figwright's (`mcp_bridge.rs`). It's being built, only reads files for now, and isn't set up in AI tools yet. To try it with a debug build, sign in to Figma in `npm run dev`, open a file you can edit, and add the server to an AI tool by hand:
+
+```sh
+claude mcp add ligma -- "$PWD/src-tauri/target/debug/ligma" mcp
+```
+
+The AI tool starts `ligma mcp`, which passes tool calls to the running Ligma over a socket. Debug and release builds each have their own. See `src-tauri/src/mcp/mod.rs` for how the parts fit together.
+
 ## Cleaning up branches and worktrees
 
 Each feature gets its own branch, and often its own worktree. Once a branch's PR is merged, clear out everything that has landed on `main`:

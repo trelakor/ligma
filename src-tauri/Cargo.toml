@@ -48,6 +48,9 @@ base64 = "0.22"
 # src/mcp_bridge.rs
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 rmp-serde = "1.3"
+# The Unix socket, or named pipe on Windows, between `ligma mcp` and the
+# running Ligma, in src/mcp/socket.rs
+interprocess = "2.4"
 
 # On Linux: Chromium through Electron (src/electron.rs, runtime-electron/);
 # the notifications Figma's show as (src/notifications.rs); the X server,

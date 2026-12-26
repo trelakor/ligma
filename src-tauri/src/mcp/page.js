@@ -1,0 +1,435 @@
+// Runs in a Figma tab, put there by page.rs on an agent's first call.
+// Answers Ligma MCP's calls against Figma's console plugin API,
+// `window.figma`. It only reads:
+//
+// - `start({ id, key, tool, args })` begins a call and returns "ok",
+//   "loading" while file `key` isn't drawn, "unavailable" without a plugin
+//   API, or "closed" once that API is gone for good
+// - `take(id)` returns the answer as JSON text once there is one, else null:
+//   `{ result }` or `{ error }`
+// - `busy()` is true while calls run and shortly after, so the tab isn't
+//   frozen or put to sleep between them
+(() => {
+  if (window.__ligmaAgent) return;
+  const BUSY_FOR = 60 * 1000;
+  // Layers one answer describes. Past it, layers say how many children they
+  // have, to be read next
+  const MAX_NODES = 250;
+  const MAX_TEXT = 2000;
+  // Longest side of a screenshot in pixels, as AI models scale larger ones down
+  const MAX_SIDE = 1568;
+
+  const answers = new Map();
+  let running = 0;
+  let lastUsed = 0;
+
+  // A hidden tab holds back timers, but not messages
+  const turns = new MessageChannel();
+  const waiting = [];
+  turns.port1.onmessage = () => waiting.shift()?.();
+  const breathe = () =>
+    new Promise((resolve) => {
+      waiting.push(resolve);
+      turns.port2.postMessage(0);
+    });
+
+  const alive = (api) => {
+    try {
+      return api != null && api.currentPage != null;
+    } catch {
+      return false;
+    }
+  };
+  const host = (window.__ligmaPluginHost ??= (__FIND_HOST__)());
+  // A plugin's end closes the API. Figma's own code makes a new one, as in
+  // plugins.rs
+  const current = () => {
+    if (window.figma != null && !alive(window.figma) && host?.isConsole()) {
+      host.close();
+      host.reset();
+    }
+    return window.figma;
+  };
+
+  class Refused extends Error {}
+
+  const round = (value) => Math.round(value * 100) / 100;
+  const isMixed = (value) => typeof value === "symbol";
+  const clip = (text) => (text.length > MAX_TEXT ? `${text.slice(0, MAX_TEXT)}… (${text.length} characters)` : text);
+
+  const hex = ({ r, g, b, a = 1 }, opacity = 1) => {
+    const byte = (value) => Math.round(value * 255).toString(16).padStart(2, "0");
+    const alpha = a * opacity;
+    return `#${byte(r)}${byte(g)}${byte(b)}${alpha < 0.999 ? byte(alpha) : ""}`;
+  };
+
+  // Names of the variables and styles layers use, looked up once per call
+  const lookups = (figma) => {
+    const names = new Map();
+    const once = (id, find) => {
+      if (!names.has(id)) names.set(id, find().then((found) => found?.name ?? null, () => null));
+      return names.get(id);
+    };
+    return {
+      variable: (alias) => (alias?.id && figma.variables ? once(alias.id, () => figma.variables.getVariableByIdAsync(alias.id)) : null),
+      style: (id) => (id && !isMixed(id) && figma.getStyleByIdAsync ? once(id, () => figma.getStyleByIdAsync(id)) : null),
+    };
+  };
+
+  const paints = async (list, names) => {
+    if (isMixed(list)) return "mixed";
+    if (!Array.isArray(list)) return undefined;
+    const out = [];
+    for (const paint of list) {
+      if (paint.visible === false) continue;
+      if (paint.type === "SOLID") {
+        const color = hex(paint.color, paint.opacity);
+        const variable = await names.variable(paint.boundVariables?.color);
+        out.push(variable ? { color, variable } : color);
+      } else if (paint.type.startsWith("GRADIENT_")) {
+        out.push({
+          gradient: paint.type.slice(9).toLowerCase(),
+          stops: paint.gradientStops.map((stop) => `${hex(stop.color, paint.opacity)} ${round(stop.position * 100)}%`),
+        });
+      } else if (paint.type === "IMAGE") {
+        out.push({ image: paint.imageHash, fit: paint.scaleMode.toLowerCase() });
+      } else {
+        out.push({ paint: paint.type.toLowerCase() });
+      }
+    }
+    return out.length ? out : undefined;
+  };
+
+  const effects = (list) => {
+    if (!Array.isArray(list)) return undefined;
+    const out = list
+      .filter((effect) => effect.visible !== false)
+      .map((effect) => {
+        const kind = effect.type.toLowerCase();
+        if (!kind.endsWith("shadow")) return { kind, radius: effect.radius };
+        const { offset, radius, spread, color } = effect;
+        return { kind, x: offset.x, y: offset.y, blur: radius, ...(spread ? { spread } : {}), color: hex(color) };
+      });
+    return out.length ? out : undefined;
+  };
+
+  const layout = (node) => {
+    if (!node.layoutMode || node.layoutMode === "NONE") return undefined;
+    const pad = [node.paddingTop, node.paddingRight, node.paddingBottom, node.paddingLeft];
+    const out = { direction: node.layoutMode.toLowerCase(), padding: pad.every((side) => side === pad[0]) ? pad[0] : pad };
+    if (node.layoutMode === "GRID") {
+      return { ...out, rows: node.gridRowCount, columns: node.gridColumnCount, rowGap: node.gridRowGap, columnGap: node.gridColumnGap };
+    }
+    out.gap = node.primaryAxisAlignItems === "SPACE_BETWEEN" ? "space-between" : node.itemSpacing;
+    out.align = [node.primaryAxisAlignItems, node.counterAxisAlignItems].map((side) => side.toLowerCase());
+    if (node.layoutWrap === "WRAP") Object.assign(out, { wrap: true, crossGap: node.counterAxisSpacing ?? node.itemSpacing });
+    return out;
+  };
+
+  const FONT_FIELDS = ["fontName", "fontSize", "lineHeight", "letterSpacing", "fills", "textStyleId"];
+  const measure = (value) => (value.unit === "AUTO" ? "auto" : value.unit === "PERCENT" ? `${round(value.value)}%` : round(value.value));
+  // The whole text, and each run of it that looks alike
+  const text = async (node, names) => {
+    const runs = [];
+    for (const run of node.getStyledTextSegments(FONT_FIELDS)) {
+      const look = {
+        font: `${run.fontName.family} ${run.fontName.style}`,
+        size: run.fontSize,
+        lineHeight: measure(run.lineHeight),
+        color: await paints(run.fills, names),
+      };
+      if (run.letterSpacing.value) look.letterSpacing = measure(run.letterSpacing);
+      const style = await names.style(run.textStyleId);
+      if (style) look.style = style;
+      runs.push({ text: clip(run.characters), ...look });
+    }
+    if (runs.length === 1) return { ...runs[0], align: node.textAlignHorizontal.toLowerCase() };
+    return { text: clip(node.characters), align: node.textAlignHorizontal.toLowerCase(), runs };
+  };
+
+  const properties = (node) => {
+    const own = Object.entries(node.componentProperties ?? {});
+    // "Label#12:3" as Figma's panel shows it, "Label"
+    return own.length ? Object.fromEntries(own.map(([name, { value }]) => [name.replace(/#[\d:]+$/, ""), value])) : undefined;
+  };
+
+  // Leaves out what's unset, as Figma's panel would
+  const describe = async (node, names) => {
+    const out = { id: node.id, type: node.type, name: node.name };
+    if (node.type === "PAGE") return out;
+    if (node.visible === false) out.hidden = true;
+    if ("width" in node) Object.assign(out, { x: round(node.x), y: round(node.y), width: round(node.width), height: round(node.height) });
+    if (node.rotation) out.rotation = round(node.rotation);
+    if ("opacity" in node && node.opacity < 1) out.opacity = round(node.opacity);
+    if (node.layoutPositioning === "ABSOLUTE") out.absolute = true;
+    const sizing = [node.layoutSizingHorizontal, node.layoutSizingVertical];
+    if (sizing.some((side) => side && side !== "FIXED")) out.sizing = sizing.map((side) => side.toLowerCase());
+    out.layout = layout(node);
+    if (node.type === "TEXT") {
+      out.text = await text(node, names);
+    } else {
+      out.fills = await paints(node.fills, names);
+      // Sticky notes, FigJam's shapes and connectors hold their text apart
+      if (node.text?.characters) out.text = clip(node.text.characters);
+      if (node.type === "CODE_BLOCK") Object.assign(out, { language: node.codeLanguage.toLowerCase(), code: clip(node.code) });
+      if (node.type === "TABLE") {
+        out.cells = Array.from({ length: node.numRows }, (_, row) =>
+          Array.from({ length: node.numColumns }, (_, column) => node.cellAt(row, column).text.characters),
+        );
+      }
+      if (node.type === "CONNECTOR") {
+        Object.assign(out, { from: node.connectorStart.endpointNodeId, to: node.connectorEnd.endpointNodeId });
+      }
+    }
+    out.fillStyle = (await names.style(node.fillStyleId)) ?? undefined;
+    const strokes = await paints(node.strokes, names);
+    if (strokes) out.stroke = { paint: strokes, weight: isMixed(node.strokeWeight) ? "mixed" : node.strokeWeight, align: node.strokeAlign?.toLowerCase() };
+    if (isMixed(node.cornerRadius)) out.radius = [node.topLeftRadius, node.topRightRadius, node.bottomRightRadius, node.bottomLeftRadius];
+    else if (node.cornerRadius) out.radius = node.cornerRadius;
+    out.effects = effects(node.effects);
+    if (node.type === "INSTANCE") {
+      const main = await node.getMainComponentAsync();
+      if (main) {
+        const set = main.parent?.type === "COMPONENT_SET" ? main.parent : null;
+        out.component = { id: main.id, name: set?.name ?? main.name, ...(main.remote ? { library: true } : {}) };
+      }
+      out.properties = properties(node);
+    }
+    return out;
+  };
+
+  // A level at a time, so a large layer's siblings all show before its depths
+  const tree = async (nodes, depth, names) => {
+    const roots = [];
+    let level = nodes.map((node) => ({ node, into: roots }));
+    let count = 0;
+    for (let at = 0; level.length; at++) {
+      const next = [];
+      for (const { node, into } of level) {
+        if (++count % 50 === 0) await breathe();
+        const out = await describe(node, names);
+        into.push(out);
+        const children = node.children ?? [];
+        if (!children.length) continue;
+        if (at < depth && count + next.length + children.length <= MAX_NODES) {
+          out.children = [];
+          next.push(...children.map((child) => ({ node: child, into: out.children })));
+        } else {
+          out.childCount = children.length;
+        }
+      }
+      level = next;
+    }
+    return roots;
+  };
+
+  const pageOf = (node) => {
+    while (node && node.type !== "PAGE") node = node.parent;
+    return node;
+  };
+
+  // Layers by id, also as links have them ("12-34"), with their pages loaded
+  const nodesById = async (figma, ids) => {
+    const nodes = [];
+    for (const id of ids) {
+      const node = await figma.getNodeByIdAsync(/^\d+-\d+$/.test(id) ? id.replace("-", ":") : id);
+      if (!node || node.removed) throw new Refused(`There's no layer ${id} in this file. Use find_nodes or get_file for current ids.`);
+      if (node.type === "DOCUMENT") throw new Refused(`${id} is the file itself. Use get_file to list its pages.`);
+      await pageOf(node)?.loadAsync?.();
+      nodes.push(node);
+    }
+    return nodes;
+  };
+
+  const brief = (node) => {
+    const out = { id: node.id, type: node.type, name: node.name };
+    if ("width" in node) Object.assign(out, { width: round(node.width), height: round(node.height) });
+    return out;
+  };
+
+  const TOOLS = {
+    async get_file(figma) {
+      const page = figma.currentPage;
+      const LISTED = 100;
+      const out = {
+        name: figma.root.name,
+        editor: figma.editorType,
+        pages: figma.root.children.map(({ id, name }) => ({ id, name })),
+        currentPage: { id: page.id, name: page.name },
+        selection: page.selection.slice(0, LISTED).map(brief),
+      };
+      if (figma.editorType === "slides" && figma.getSlideGrid) {
+        out.slides = figma.getSlideGrid().map((row) => row.map(({ id, name, isSkippedSlide }) => ({ id, name, ...(isSkippedSlide ? { skipped: true } : {}) })));
+      } else {
+        out.layers = page.children.slice(0, LISTED).map(brief);
+        if (page.children.length > LISTED) out.layerCount = page.children.length;
+      }
+      return out;
+    },
+
+    async get_nodes(figma, { nodes: ids, depth = 3 }) {
+      const nodes = ids?.length ? await nodesById(figma, ids) : [...figma.currentPage.selection];
+      if (!nodes.length) throw new Refused("Nothing is selected in this file. Pass the ids of the layers to read.");
+      return { nodes: await tree(nodes, depth, lookups(figma)) };
+    },
+
+    async find_nodes(figma, { query, types, page, limit = 50 }) {
+      if (!query && !types?.length) throw new Refused("Pass a query, types or both.");
+      const pages =
+        page === "all" ? figma.root.children : page ? await nodesById(figma, [page]) : [figma.currentPage];
+      if (pages.some((found) => found.type !== "PAGE")) throw new Refused(`${page} isn't a page. Use get_file for page ids.`);
+      const wanted = types?.length ? new Set(types.map((type) => type.toUpperCase())) : null;
+      const needle = query?.toLowerCase();
+      const found = [];
+      let total = 0;
+      let seen = 0;
+      for (const place of pages) {
+        await place.loadAsync?.();
+        const stack = [...place.children].reverse();
+        while (stack.length) {
+          const node = stack.pop();
+          if (++seen % 1000 === 0) await breathe();
+          if (node.removed) continue;
+          if (node.children) stack.push(...[...node.children].reverse());
+          if (wanted && !wanted.has(node.type)) continue;
+          const content = needle && (node.type === "TEXT" ? node.characters : node.text?.characters);
+          if (needle && !node.name.toLowerCase().includes(needle) && !content?.toLowerCase().includes(needle)) continue;
+          total++;
+          if (found.length < limit) found.push({ ...brief(node), ...(content ? { text: clip(content).slice(0, 200) } : {}), page: place.name });
+        }
+      }
+      return { total, nodes: found };
+    },
+
+    async get_screenshot(figma, { node: id, scale = 1 }) {
+      const [node] = id ? await nodesById(figma, [id]) : figma.currentPage.selection;
+      if (!node) throw new Refused("Nothing is selected in this file. Pass the id of the layer to show.");
+      if (!node.exportAsync) throw new Refused(`${node.type} can't be drawn as an image. Pass a layer in it.`);
+      const { width = 0, height = 0 } = node.absoluteRenderBounds ?? node;
+      if (node.type !== "PAGE" && !(width && height)) throw new Refused("That layer shows nothing, as it's hidden, empty or has no size.");
+      const longest = Math.max(width, height);
+      const value = longest ? Math.min(scale, MAX_SIDE / longest) : scale;
+      const bytes = await node.exportAsync({ format: "PNG", constraint: { type: "SCALE", value } });
+      return { image: figma.base64Encode(bytes), node: brief(node), scale: round(value) };
+    },
+
+    async get_design_system(figma, { query, kinds }) {
+      const wants = (kind) => !kinds?.length || kinds.includes(kind);
+      const needle = query?.toLowerCase();
+      const matches = ({ name }) => !needle || name.toLowerCase().includes(needle);
+      const LISTED = 200;
+      const out = {};
+      const list = (kind, items) => {
+        out[kind] = items.slice(0, LISTED);
+        if (items.length > LISTED) out[`${kind}Total`] = items.length;
+      };
+      const names = lookups(figma);
+      if (wants("variables")) {
+        if (!figma.variables) out.variables = "This editor has no variables";
+        else {
+          const collections = new Map((await figma.variables.getLocalVariableCollectionsAsync()).map((one) => [one.id, one]));
+          const items = [];
+          for (const variable of (await figma.variables.getLocalVariablesAsync()).filter(matches)) {
+            const collection = collections.get(variable.variableCollectionId);
+            const values = {};
+            // Only for those listed, as a large library has thousands
+            for (const mode of items.length < LISTED ? (collection?.modes ?? []) : []) {
+              const value = variable.valuesByMode[mode.modeId];
+              values[mode.name] =
+                value?.type === "VARIABLE_ALIAS" ? { variable: await names.variable(value) } : value?.r !== undefined ? hex(value) : value;
+            }
+            items.push({ id: variable.id, name: variable.name, type: variable.resolvedType.toLowerCase(), collection: collection?.name, values });
+          }
+          list("variables", items);
+        }
+      }
+      if (wants("styles")) {
+        if (!figma.getLocalPaintStylesAsync) out.styles = "This editor has no styles";
+        else {
+          const styles = [
+            ...(await figma.getLocalPaintStylesAsync()),
+            ...(await figma.getLocalTextStylesAsync()),
+            ...(await figma.getLocalEffectStylesAsync()),
+          ].filter(matches);
+          const items = [];
+          for (const style of styles.slice(0, LISTED)) {
+            const item = { id: style.id, name: style.name, type: style.type.toLowerCase() };
+            if (style.type === "PAINT") item.paint = await paints(style.paints, names);
+            if (style.type === "TEXT") Object.assign(item, { font: `${style.fontName.family} ${style.fontName.style}`, size: style.fontSize, lineHeight: measure(style.lineHeight) });
+            if (style.type === "EFFECT") item.effects = effects(style.effects);
+            items.push(item);
+          }
+          list("styles", items);
+          if (styles.length > LISTED) out.stylesTotal = styles.length;
+        }
+      }
+      if (wants("components")) {
+        const items = [];
+        for (const page of figma.root.children) {
+          await page.loadAsync?.();
+          if (figma.editorType === "figma") {
+            for (const node of page.findAllWithCriteria({ types: ["COMPONENT", "COMPONENT_SET"] })) {
+              // A set stands for its variants
+              if (node.parent?.type === "COMPONENT_SET" || !matches(node)) continue;
+              const item = { id: node.id, name: node.name, page: page.name };
+              if (node.description) item.description = clip(node.description);
+              if (node.type === "COMPONENT_SET") item.variants = node.children.length;
+              items.push(item);
+            }
+          }
+          await breathe();
+        }
+        list("components", items);
+      }
+      return out;
+    },
+  };
+
+  // The MCP section's list of calls (see `PANEL_JS` in mcp_bridge.rs),
+  // which mustn't get in the way of the call itself
+  const logged = (what, ...args) => {
+    try {
+      window.__ligmaMcpLog?.[what](...args);
+    } catch (error) {
+      console.warn(error);
+    }
+  };
+
+  window.__ligmaAgent = {
+    start({ id, key, tool, args }) {
+      // As READY_JS in tabs.rs, and still this file
+      const drawn = document.querySelector("canvas") && !document.querySelector('[class*="progress_bar--"]');
+      if (location.pathname.split("/")[2] !== key || !drawn) return "loading";
+      const figma = current();
+      if (figma == null) return "unavailable";
+      if (!alive(figma)) return "closed";
+      const run = Object.hasOwn(TOOLS, tool) ? TOOLS[tool] : null;
+      running++;
+      lastUsed = Date.now();
+      logged("start", id, tool, args);
+      (async () => {
+        try {
+          if (!run) throw new Refused(`There's no tool ${tool}`);
+          const result = await run(figma, args);
+          answers.set(id, { result });
+          logged("end", id, { kind: "tool-result" });
+        } catch (error) {
+          const message = error?.message ?? String(error);
+          answers.set(id, { error: error instanceof Refused ? message : `Figma refused this: ${message}` });
+          logged("end", id, { kind: "tool-error", message });
+        } finally {
+          running--;
+          lastUsed = Date.now();
+        }
+      })();
+      return "ok";
+    },
+    take(id) {
+      if (!answers.has(id)) return null;
+      const answer = answers.get(id);
+      answers.delete(id);
+      return JSON.stringify(answer);
+    },
+    busy: () => running > 0 || Date.now() - lastUsed < BUSY_FOR,
+  };
+})();

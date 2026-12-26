@@ -34,6 +34,7 @@ mod lasso;
 mod launcher;
 mod layers;
 mod loading_logo;
+mod mcp;
 mod mcp_bridge;
 mod mcp_clients;
 mod models;
@@ -252,6 +253,11 @@ fn engine() -> tauri_runtime_wry::Wry {
 }
 
 fn main() {
+    // Started by an AI tool as its MCP server: no window, and none of the
+    // app's start
+    if std::env::args().nth(1).as_deref() == Some("mcp") {
+        return mcp::launcher::run();
+    }
     let builder = tauri::Builder::default().runtime(engine());
     #[cfg(target_os = "macos")]
     let builder = builder.menu(build_menu);
@@ -435,6 +441,7 @@ fn main() {
 
             tabs::apply_scale(app.handle());
             tabs::restore(app.handle(), &settings)?;
+            mcp::start(app.handle());
             // Once there's a window to show it over
             report::offer_last_crash(app.handle());
             updater::offer_last_failure(app.handle());

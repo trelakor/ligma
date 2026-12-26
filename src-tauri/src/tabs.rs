@@ -312,8 +312,8 @@ const READY_JS: &str =
 const REVEAL_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// True if a hidden tab can be frozen or closed without losing work, and
-/// no AI tool has used its file lately (see mcp_bridge.rs)
-const CAN_REST_JS: &str = "(window.__ligmaCanRest?.() ?? false) && !window.__ligmaMcp?.busy()";
+/// no AI tool has used its file lately (see mcp_bridge.rs and mcp/)
+const CAN_REST_JS: &str = "(window.__ligmaCanRest?.() ?? false) && !window.__ligmaMcp?.busy() && !window.__ligmaAgent?.busy()";
 
 /// How long a tab stays hidden before it's frozen
 const SUSPEND_AFTER: Duration = Duration::from_secs(5 * 60);
@@ -2514,6 +2514,147 @@ pub fn editor_files(app: &AppHandle) -> Vec<EditorFile> {
         }
     }
     files
+}
+
+/// A file's tab, whether or not it's loaded, for Ligma's MCP server (see
+/// mcp/)
+pub struct FileTab {
+    pub tab: u32,
+    pub key: String,
+    pub name: String,
+    /// See `kind`
+    pub editor: &'static str,
+    /// Whether its tab is on screen
+    pub shown: bool,
+    /// Asleep or frozen
+    pub resting: bool,
+}
+
+/// Files open in their editor, presentations aside. A file in more than
+/// one tab comes once: the tab on screen, else one that's loaded
+pub fn file_tabs(app: &AppHandle) -> Vec<FileTab> {
+    let state = app.state::<Tabs>().inner().0.lock().unwrap();
+    let mut files: Vec<FileTab> = Vec::new();
+    for tab in &state.tabs {
+        let Some(key) = tab.file_key.clone() else {
+            continue;
+        };
+        if matches!(view(&tab.url), "proto" | "deck" | "presenter") {
+            continue;
+        }
+        let file = FileTab {
+            tab: tab.id,
+            key,
+            name: tab.title.clone(),
+            editor: kind(&tab.url),
+            shown: tab.hidden_since.is_none() && !tab.asleep,
+            resting: tab.asleep || tab.suspended,
+        };
+        match files.iter_mut().find(|other| other.key == file.key) {
+            Some(other) if (file.shown, !file.resting) > (other.shown, !other.resting) => *other = file,
+            Some(_) => {}
+            None => files.push(file),
+        }
+    }
+    files
+}
+
+/// Tabs `wake_hidden` loaded, the longest ago first
+static WOKEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Hidden tabs `wake_hidden` keeps loaded at once, as each holds a whole
+/// editor in memory
+const MAX_WOKEN: usize = 3;
+
+/// Wakes tab `id` without showing it, for an AI tool. Counts as just
+/// hidden, so the tab goes back to sleep as any other does. Past
+/// `MAX_WOKEN`, the one woken longest ago goes to sleep first, if no AI
+/// tool is using it
+pub fn wake_hidden(app: &AppHandle, id: u32) -> Result<(), String> {
+    // Calls for the same sleeping tab at once wake it once
+    let mut woken = WOKEN.lock().unwrap();
+    let (asleep, suspended) =
+        with_tab(app, id, |tab| (tab.asleep, tab.suspended)).ok_or("That file's tab was closed")?;
+    if suspended {
+        with_tab(app, id, |tab| {
+            tab.hidden_since = tab.hidden_since.map(|_| Instant::now());
+            // On macOS it stays set until the page runs again, as in `select`
+            tab.suspended = cfg!(target_os = "macos");
+        });
+        if let Some(webview) = app.get_webview(&label(id)) {
+            #[cfg(windows)]
+            crate::webview2::on_shown(&webview);
+            #[cfg(target_os = "linux")]
+            crate::electron::resume(&webview);
+            #[cfg(target_os = "macos")]
+            {
+                let app = app.clone();
+                crate::wkwebview::resume(&webview, move || {
+                    with_tab(&app, id, |tab| tab.suspended = false);
+                });
+            }
+        }
+    }
+    if !asleep {
+        return Ok(());
+    }
+    woken.retain(|&other| {
+        other != id && with_tab(app, other, |tab| !tab.asleep && tab.hidden_since.is_some()) == Some(true)
+    });
+    if woken.len() >= MAX_WOKEN {
+        let idle = woken.iter().position(|&other| can_rest(app, other));
+        let idle = idle.ok_or("AI tools are already using as many background files as Ligma keeps loaded. Try again in a minute, or ask the user to select this file's tab.")?;
+        let other = woken.remove(idle);
+        let since = with_tab(app, other, |tab| tab.hidden_since).flatten();
+        if since.is_some() {
+            sleep_now(app, other, since);
+        }
+    }
+    let url = with_tab(app, id, |tab| {
+        // Selected meanwhile, which wakes it too
+        std::mem::take(&mut tab.asleep).then(|| {
+            tab.loading = true;
+            tab.hidden_since = Some(Instant::now());
+            tab.url.clone()
+        })
+    });
+    let Some(url) = url.flatten() else {
+        return Ok(());
+    };
+    if let Err(error) = create_webview(app, id, url) {
+        with_tab(app, id, |tab| {
+            tab.asleep = true;
+            tab.loading = false;
+        });
+        log::warn!("Couldn't wake a tab for an AI tool: {error}");
+        return Err("The file's tab couldn't be woken. Try again.".into());
+    }
+    // Unless it was selected while it was made
+    let still_hidden = with_tab(app, id, |tab| tab.hidden_since.is_some()) == Some(true);
+    if let Some(webview) = app.get_webview(&label(id)).filter(|_| still_hidden) {
+        let _ = webview.hide();
+        #[cfg(windows)]
+        crate::webview2::on_hidden(&webview);
+        // A new webview may take the keyboard from the one on screen
+        if any_focused(app) {
+            refocus(app);
+        }
+    }
+    woken.push(id);
+    push_state(app);
+    Ok(())
+}
+
+/// Whether tab `id` says it can rest now (see `CAN_REST_JS`)
+fn can_rest(app: &AppHandle, id: u32) -> bool {
+    let Some(webview) = scriptable(app, id) else {
+        return false;
+    };
+    let (send, receive) = std::sync::mpsc::channel();
+    let asked = webview.eval_with_callback(CAN_REST_JS, move |json| {
+        let _ = send.send(json == "true");
+    });
+    asked.is_ok() && receive.recv_timeout(Duration::from_secs(2)).unwrap_or(false)
 }
 
 /// The file in the active tab
