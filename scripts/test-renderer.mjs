@@ -236,11 +236,12 @@ const tty = process.stdout.isTTY;
 const STUCK = 25;
 let stuck = 0;
 const progress = () => tty && process.stdout.write(`\r\x1b[K${done} of ${names.length}${failed.length ? `, ${failed.length} failed` : ""}`);
-function report(name, why) {
-  failed.push({ name: name.slice(PREFIX.length), why });
+function report(test, why) {
+  const name = test.replace(PREFIX, "");
+  failed.push({ name, why });
   if (why.includes("still drawing after")) stuck++;
   if (tty) process.stdout.write("\r\x1b[K");
-  console.log(`FAILED ${name.slice(PREFIX.length)}\n  ${why.trim().split("\n").join("\n  ")}`);
+  console.log(`FAILED ${name}\n  ${why.trim().split("\n").join("\n  ")}`);
 }
 
 // The same said of one resource after another once, with how often
@@ -253,6 +254,31 @@ function listing(messages) {
     kinds.set(key, kind);
   }
   return [...kinds.values()].map(({ why, times }) => `${why}${times > 1 ? `\n  and ${times - 1} more of it` : ""}`).join("\n");
+}
+
+function reason(said, name) {
+  const [, why = "for a reason it didn't give"] = said.match(new RegExp(`thread '${name}'[^\\n]*panicked at [^\\n]*\\n([\\s\\S]*?)\\n(?:note: |stack backtrace|\\r?\\n)`)) ?? [];
+  return why;
+}
+
+// Everything else there's a test for, which draws no pictures. The one that
+// starts WebView2 has a process of its own, as it needs its main thread
+const ALONE = "webview2::tests::memory_shared_with_a_tab_made_again";
+let others = 0;
+function rest(...which) {
+  return new Promise((resolve) => {
+    const child = spawn(exe, which, { env, stdio: ["ignore", "pipe", "pipe"] });
+    let said = "";
+    for (const from of [child.stdout, child.stderr]) from.on("data", (data) => (said += data));
+    child.on("close", (code) => {
+      const broken = [...said.matchAll(/^test (\S+) \.\.\. FAILED/gm)].map(([, name]) => name);
+      for (const name of broken) report(name, reason(said, name));
+      const [, passed] = said.match(/^test result: .*?(\d+) passed/m) ?? [];
+      if (!Number(passed) || (code && !broken.length)) report("the rest of Ligma", `stopped with exit code ${code >>> 0}\n${said.trim().split("\n").slice(-6).join("\n")}`);
+      others += Number(passed ?? 0);
+      resolve();
+    });
+  });
 }
 
 function run(group) {
@@ -293,10 +319,7 @@ function run(group) {
       }
     });
     child.on("close", (code) => {
-      for (const name of broken) {
-        const [, why = "for a reason it didn't give"] = said.match(new RegExp(`thread '${name}'[^\\n]*panicked at [^\\n]*\\n([\\s\\S]*?)\\n(?:note: |stack backtrace|\\r?\\n)`)) ?? [];
-        report(name, why);
-      }
+      for (const name of broken) report(name, reason(said, name));
       for (const [name, messages] of found) {
         const why = listing(messages);
         report(name, why);
@@ -314,6 +337,8 @@ function run(group) {
 
 progress();
 const lasted = [];
+const whole = part === 1 && !args.length && !accept && !checks;
+const beside = whole ? [rest("--skip", PREFIX, "--test-threads=4"), rest(ALONE, "--exact", "--ignored")] : [];
 for (const queue of rounds) {
   const worker = async () => {
     for (let group; stuck < STUCK && (group = queue.shift()); ) {
@@ -324,7 +349,9 @@ for (const queue of rounds) {
   };
   await Promise.all(Array.from({ length: jobs }, worker));
 }
+await Promise.all(beside);
 if (tty) process.stdout.write("\r\x1b[K");
+if (whole) console.log(`${others} tests of the rest of Ligma passed`);
 // For parts that take as long as each other
 if (parts > 1) console.log(`Longest: ${lasted.sort((a, b) => b[0] - a[0]).slice(0, 8).map(([took, first, count]) => `${took} s for the ${count} from ${first}`).join(", ")}`);
 
