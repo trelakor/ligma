@@ -8,13 +8,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use super::super::super::present::SHOWN;
+use super::super::super::present::{COARSE_SHOWN, SHOWN};
 use super::super::super::shader_cache::ASKED;
 use super::super::super::span::{Timed, PASSES};
 use super::super::super::vello::WAITS_FOR_GPU;
 use super::memory::gpu_used;
 use super::super::{Device, Gpu, Img, ATLAS_IN_TEST, ATLAS_MOST, DRAWN_AGAIN, TILE, TILES_DRAWN, UPLOADED_HERE, WAITED_FOR_TILES};
-use super::stage::{Stage, Till, FETCHES};
+use super::stage::{Stage, Till, DECODED, FETCHES, SMALLS};
 use super::{check, near, open, Allow, Look, RAN_OUT};
 
 const STEP: Duration = Duration::from_millis(5);
@@ -906,5 +906,144 @@ fn sharp_again_with_room() {
             println!("{test}: with room {}", apart(&stage.still()));
         }
         check(test, &stage.still(), "all of it drawn with room", &whole, &same);
+    });
+}
+
+/// Moves right after others, after a rest that Vello's memory is let go of
+/// in, and after one all that's only kept in case is: how late each step is
+/// on screen, how long till all of it's sharp, and what's done meanwhile.
+/// `LIGMA_VISUAL_WOKEN` is which of `small`, `far`, `zoom` and `into`, with
+/// `LIGMA_VISUAL_OWN` as in `speed::waits`
+#[test]
+#[ignore = "only says how long things take"]
+fn woken() {
+    const STEPS: usize = 20;
+    let which = std::env::var("LIGMA_VISUAL_WOKEN").unwrap_or("small".into());
+    // Pixels, how much closer, and in how many steps
+    let (by, closer, steps) = match which.as_str() {
+        "small" => (80.0, 1.0, 30),
+        "far" => (1400.0, 1.0, 80),
+        "zoom" => (0.0, 2.5f64, 60),
+        "into" => (0.0, 20.0, 80),
+        _ => panic!("no such move: {which}"),
+    };
+    let rounds = std::env::var("LIGMA_VISUAL_ROUNDS").ok().and_then(|rounds| rounds.parse().ok()).unwrap_or(6);
+    const RESTS: [(&str, f64); 3] = [("no rest", 0.0), ("3.7 s", 3.7), ("long", 11.0)];
+    let ms = |took: Duration| took.as_secs_f64() * 1000.0;
+    let median = |mut all: Vec<f64>| {
+        all.sort_by(f64::total_cmp);
+        all.get(all.len() / 2).copied().unwrap_or(f64::NAN)
+    };
+    // Without them most of what's decoded again here isn't in the app
+    SMALLS.lock().unwrap().replace(Default::default());
+    opened_cold(|open, look| {
+        let stage = open.start(look);
+        stage.rest(Till::Still);
+        let mut found: Vec<Vec<(Vec<f64>, [f64; 11])>> = vec![Vec::new(); RESTS.len()];
+        let mut did: Vec<Vec<Timed>> = vec![Vec::new(); RESTS.len()];
+        // There and back in turn, so what's beside is as often the same
+        for round in 0..rounds {
+            let order = if round % 2 == 0 { [0, 1, 2] } else { [2, 1, 0] };
+            for rest in order {
+                // On from where the lead up to it ends
+                let at = |step: f64| {
+                    let part = step / steps as f64;
+                    look.moved(by * part, by * part * 0.4).zoomed(look.scale * closer.powf(part))
+                };
+                const LEAD: usize = 40;
+                stage.look(at(-(LEAD as f64)));
+                stage.rest(Till::Still);
+                let mut next = Instant::now();
+                let mut go = |stage: &mut Stage, step: f64| {
+                    next = (next + STEP).max(Instant::now());
+                    std::thread::sleep(next.saturating_duration_since(Instant::now()));
+                    stage.look(at(step));
+                    (stage.sent(), Instant::now())
+                };
+                for step in 0..LEAD {
+                    go(stage, step as f64 - LEAD as f64);
+                }
+                if RESTS[rest].1 > 0.0 {
+                    stage.rest(Till::Still);
+                    std::thread::sleep(Duration::from_secs_f64(RESTS[rest].1));
+                    if rest == 2 {
+                        // What's done 30 s after the last frame
+                        stage.sleep();
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                }
+                let (held, card) = (private_bytes(), gpu_used());
+                let before = [stage.images.asked.load(Ordering::Relaxed), WAITS_FOR_GPU.load(Ordering::Relaxed), ASKED.load(Ordering::Relaxed) as usize, TILES_DRAWN[0].load(Ordering::Relaxed) + TILES_DRAWN[1].load(Ordering::Relaxed), UPLOADED_HERE.load(Ordering::Relaxed)];
+                PASSES.lock().unwrap().replace(Vec::new());
+                SHOWN.lock().unwrap().replace(Vec::new());
+                COARSE_SHOWN.lock().unwrap().replace(Vec::new());
+                DECODED.lock().unwrap().replace(Vec::new());
+                let (began, cpu) = (Instant::now(), cpu_time());
+                let sent: Vec<(u64, Instant)> = (1..=steps).map(|step| go(stage, step as f64)).collect();
+                let ended = Instant::now();
+                stage.rest(Till::Drawn);
+                let drawn = ended.elapsed();
+                stage.rest(Till::Shown);
+                let sharp = ended.elapsed();
+                let cpu = cpu_time() - cpu;
+                let shown = SHOWN.lock().unwrap().take().unwrap_or_default();
+                let passes = PASSES.lock().unwrap().take().unwrap_or_default();
+                let decoded = DECODED.lock().unwrap().take().unwrap_or_default();
+                let took = |only: &dyn Fn(usize) -> bool| {
+                    let of: Vec<f64> = (0..decoded.len()).filter(|&at| only(at)).map(|at| ms(decoded[at].3)).collect();
+                    format!("{} in {:.0} ms", of.len(), of.iter().sum::<f64>())
+                };
+                let again = |at: usize| decoded[at + 1..].iter().any(|later| later.0 == decoded[at].0);
+                println!("  images decoded {}, bigger again within the move {}, 512 or less {}, past it {}, whole {}", took(&|_| true), took(&again), took(&|at| decoded[at].1 <= 512), took(&|at| decoded[at].1 > 512), took(&|at| decoded[at].1 == decoded[at].2));
+                // How much coarser than the view what's shown was, for how
+                // long: each frame's is on screen till the next
+                let coarse = COARSE_SHOWN.lock().unwrap().take().unwrap_or_default();
+                let blurry: f64 = coarse.windows(2).map(|two| two[0].1 * ms(two[1].0 - two[0].0)).sum();
+                let clear = coarse.iter().rev().find(|(_, part)| *part > 0.01).map_or(0.0, |(at, _)| ms(at.saturating_duration_since(ended)));
+                let after = [stage.images.asked.load(Ordering::Relaxed), WAITS_FOR_GPU.load(Ordering::Relaxed), ASKED.load(Ordering::Relaxed) as usize, TILES_DRAWN[0].load(Ordering::Relaxed) + TILES_DRAWN[1].load(Ordering::Relaxed), UPLOADED_HERE.load(Ordering::Relaxed)];
+                let mut frames = shown.iter().peekable();
+                let late: Vec<f64> = sent
+                    .iter()
+                    .map(|(seq, at)| {
+                        while frames.next_if(|(_, shown, _)| shown < seq).is_some() {}
+                        frames.peek().map_or(f64::NAN, |(on, ..)| ms(on.saturating_duration_since(*at)))
+                    })
+                    .collect();
+                let counts: Vec<f64> = after.iter().zip(before).map(|(after, before)| (after - before) as f64).collect();
+                let one = [ms(drawn), ms(sharp), cpu * 1000.0, counts[0], counts[1], counts[2], counts[3], counts[4], late.iter().copied().fold(0.0, f64::max), blurry, clear];
+                println!("woken {which} {}: first {:.1} most {:.1}, {} frames, drawn {:.0} sharp {:.0} ms after the move's {:.0}, {:.0} ms cpu, coarse {:.0}, last {:.0}, at rest {} MB, GPU {}", RESTS[rest].0, late[0], one[8], shown.len(), one[0], one[1], ms(ended - began), one[2], one[9], one[10], held >> 20, card >> 20);
+                // What ended last, from when the move did
+                let since = |at: Instant| if at > ended { ms(at - ended) } else { -ms(ended - at) };
+                let mut last: Vec<&Timed> = passes.iter().filter(|pass| pass.thread != "native-present" && ms(pass.took) > 1.0 && since(pass.began + pass.took) > 0.0).collect();
+                last.sort_by_key(|pass| std::cmp::Reverse(pass.began + pass.took));
+                for pass in last.iter().take(14) {
+                    println!("    till {:.0} from {:.0} {}: {}", since(pass.began + pass.took), since(pass.began), pass.thread, pass.tree.chars().take(150).collect::<String>());
+                }
+                println!("    decoded {}", decoded.iter().map(|one| format!("{}/{} {:.0}", one.1, one.2, ms(one.3))).collect::<Vec<_>>().join(", "));
+                found[rest].push((late, one));
+                did[rest].extend(passes);
+                stage.rest(Till::Still);
+            }
+        }
+        for (rest, (name, _)) in RESTS.iter().enumerate() {
+            let of = &found[rest];
+            let steps: Vec<String> = (0..STEPS.min(steps)).map(|step| format!("{:.1}", median(of.iter().map(|(late, _)| late[step]).collect()))).collect();
+            println!("{which}, {name}: each step late by {} ms", steps.join(" "));
+            let whats = ["drawn after ms", "sharp after ms", "ms of the processor", "images asked for", "waits for the GPU", "programs", "tiles drawn", "uploaded here", "most late", "ms a halving too coarse", "last coarse after ms"];
+            println!("  {}", whats.iter().enumerate().map(|(at, what)| format!("{what} {:.0}", median(of.iter().map(|(_, one)| one[at]).collect()))).collect::<Vec<_>>().join(", "));
+            let mut by: BTreeMap<String, Vec<Timed>> = BTreeMap::new();
+            for pass in std::mem::take(&mut did[rest]) {
+                by.entry(pass.thread.clone()).or_default().push(pass);
+            }
+            for (thread, passes) in by {
+                println!("  {thread}, {} passes a move, {:.1} ms:", passes.len() / rounds, passes.iter().map(|pass| ms(pass.took)).sum::<f64>() / rounds as f64);
+                spent(&passes);
+                let mut worst: Vec<&Timed> = passes.iter().collect();
+                worst.sort_by_key(|pass| std::cmp::Reverse(pass.took));
+                for pass in worst.into_iter().take(3) {
+                    println!("    worst {}", pass.tree.chars().take(420).collect::<String>());
+                }
+            }
+        }
     });
 }

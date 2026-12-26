@@ -2668,6 +2668,40 @@ pub(super) fn ready(bytes: &[u8], width: f64, adjust: Option<Adjust>) -> Result<
     ready_keeping(bytes, width, adjust, None)
 }
 
+/// The small copy the app keeps of an image had `width` wide, what's of it
+/// in memory rather than on disk, its original's size and its halvings
+#[cfg(test)]
+pub(super) type Small = (image::RgbaImage, (u32, u32), u32);
+
+#[cfg(test)]
+pub(super) fn small_of(bytes: &[u8], width: f64) -> Option<Small> {
+    let (mut image, original, halved) = decode(bytes, width).ok()?;
+    if halved != 3 && bytes.starts_with(&[0xff, 0xd8]) {
+        return None;
+    }
+    for level in halved..=halvings(original.0.max(original.1), side(original, width)) {
+        if image.width().max(image.height()) <= SMALL_COPY {
+            return Some((image, original, level));
+        }
+        image = super::shrink::halve(&image);
+    }
+    None
+}
+
+/// As `from_small`, from a copy in memory
+#[cfg(test)]
+pub(super) fn ready_from((image, original, level): &Small, width: f64, adjust: Option<Adjust>) -> Option<(Img, bool)> {
+    let kept = halvings(original.0.max(original.1), side(*original, width));
+    if kept < *level {
+        return None;
+    }
+    let mut image = image.clone();
+    for _ in *level..kept {
+        image = super::shrink::halve(&image);
+    }
+    finish(image, *original, kept, adjust).ok()
+}
+
 /// As `ready`, keeping at `small` the copy of it `from_small` has it again
 /// from
 fn ready_keeping(bytes: &[u8], width: f64, adjust: Option<Adjust>, small: Option<&std::path::Path>) -> Result<(Img, bool), String> {

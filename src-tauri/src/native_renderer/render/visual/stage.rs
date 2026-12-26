@@ -234,7 +234,32 @@ impl Images {
         }
         std::thread::sleep(Duration::from_millis(PACE.load(Ordering::Relaxed)));
         let fixture = self.fixture.lock().unwrap().clone();
-        match fixture.images.get(hash).map(|bytes| run::ready(bytes, width, adjust)) {
+        let small = SMALLS.lock().unwrap().as_ref().and_then(|smalls| smalls.get(hash).cloned());
+        if let Some((img, _)) = small.as_deref().and_then(|small| {
+            let _timed = super::super::super::span::alone("from its small copy");
+            run::ready_from(small, width, adjust)
+        }) {
+            return Msg::Image(key.to_string(), img, Some(width));
+        }
+        let ready = fixture.images.get(hash).map(|bytes| {
+            let _timed = super::super::super::span::alone("decode an image");
+            let began = Instant::now();
+            let ready = run::ready(bytes, width, adjust);
+            if let (Some(decoded), Ok((img, _))) = (DECODED.lock().unwrap().as_mut(), &ready) {
+                decoded.push((key.to_string(), img.image.width().max(img.image.height()) as u32, img.original.0.max(img.original.1), began.elapsed()));
+            }
+            ready
+        });
+        if SMALLS.lock().unwrap().is_some() {
+            if let Some(kept) = fixture.images.get(hash).and_then(|bytes| run::small_of(bytes, width)) {
+                let mut smalls = SMALLS.lock().unwrap();
+                let smalls = smalls.get_or_insert_default();
+                if smalls.get(hash).is_none_or(|had| had.2 > kept.2) {
+                    smalls.insert(hash.to_string(), Arc::new(kept));
+                }
+            }
+        }
+        match ready {
             Some(Ok((img, _))) => Msg::Image(key.to_string(), img, Some(width)),
             other => {
                 self.missing.lock().unwrap().push(format!("{key}: {}", other.and_then(|got| got.err()).unwrap_or("not recorded".into())));
@@ -274,6 +299,12 @@ static GONE: AtomicBool = AtomicBool::new(false);
 pub static PACE: AtomicU64 = AtomicU64::new(0);
 /// The shaders whose code was asked for, and the tab it was for
 pub static CODE_ASKED: Mutex<Vec<(String, Option<String>)>> = Mutex::new(Vec::new());
+/// Each image decoded, the longest side it was kept at and has whole, and how
+/// long it took, while a bench watches
+pub static DECODED: Mutex<Option<Vec<(String, u32, u32, Duration)>>> = Mutex::new(None);
+/// The small copies the app keeps on disk of what it's decoded, by hash,
+/// where a bench has the stage keep them too
+pub static SMALLS: Mutex<Option<HashMap<String, Arc<run::Small>>>> = Mutex::new(None);
 /// Images had at once
 pub static FETCHES: AtomicUsize = AtomicUsize::new(2);
 

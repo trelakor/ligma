@@ -231,7 +231,11 @@ impl Uploads {
         let (width, height, row) = (info.width() as usize, info.height() as usize, pixels.row_bytes());
         let bytes = pixels.bytes()?;
         // Made before the others are waited for
-        let smaller = smaller(bytes, row, width, height);
+        let smaller = {
+            #[cfg(test)]
+            let _timed = super::span::alone("make an image's smaller copies");
+            smaller(bytes, row, width, height)
+        };
         let mut levels = vec![Level { bytes, row, height }];
         levels.extend(smaller.iter().map(|(bytes, width, height)| Level { bytes, row: width * 4, height: *height }));
         let _purpose = super::gpu_census::purpose("image");
