@@ -540,7 +540,7 @@ pub(super) fn last_drawn(node: &str, area: Rect) -> String {
 /// The node and content the custom effects image `key` is of, for one of
 /// the tree's, and which of its shader fills if it's one (see
 /// `Tree::custom_effect` and `Tree::custom_fill`)
-fn tree_effect_of(key: &str) -> Option<(u32, u64, Option<usize>)> {
+pub(super) fn tree_effect_of(key: &str) -> Option<(u32, u64, Option<usize>)> {
     let (id, rest) = key.strip_prefix(EFFECT)?.strip_prefix('t')?.split_once('.')?;
     let (content, fill) = match rest.split_once('.') {
         Some((content, fill)) => (content, Some(fill.parse().ok()?)),
@@ -2392,10 +2392,11 @@ pub struct Painter {
     /// Effects waiting on images the node draws, and those images, each
     /// run again once one of its own comes
     effects_waiting: Vec<(String, f64, Vec<String>)>,
-    /// Nodes whose effects are running, by Figma's id, with the key of the
-    /// run and since when, and the key and width each is asked for again at
-    /// once it's done. Each edit to an effect is another key, and drawing
-    /// its input for each would mostly be for runs the next edit passes over
+    /// Effects running, with Figma's id of the node they're on and since
+    /// when, and those to be asked for again once what's running of their
+    /// node as it was before is done, with that id and their width. Each
+    /// edit to an effect is another key, and drawing its input for each
+    /// would mostly be for runs the next edit passes over
     effects_running: HashMap<String, (String, Instant)>,
     effects_again: HashMap<String, (String, f64)>,
     /// Bytes of effects' inputs drawn that haven't run yet
@@ -7708,14 +7709,25 @@ impl Painter {
         if !key.starts_with(EFFECT) || self.effects_running.is_empty() {
             return;
         }
-        let Some(node) = self.effects_running.iter().find(|(_, (running, _))| running == key).map(|(node, _)| node.clone()) else {
+        let Some((node, _)) = self.effects_running.remove(key) else {
             return;
         };
-        self.effects_running.remove(&node);
-        if let Some((again, width)) = self.effects_again.remove(&node) {
-            self.asked.remove(&again);
-            self.ask(&[(again, width)], None);
+        if self.runs_as_before(&node) {
+            return;
         }
+        let again: Vec<(String, f64)> = self.effects_again.extract_if(|_, (of, _)| *of == node).map(|(key, (_, width))| (key, width)).collect();
+        for (key, _) in &again {
+            self.asked.remove(key);
+        }
+        self.ask(&again, None);
+    }
+
+    /// Whether effects of `node` are running on what it was before an edit.
+    /// Those of a group run on each of what's in it, all under its id, so
+    /// others running are as good as not of the same node. A run that never
+    /// answers holds up no more than a while
+    fn runs_as_before(&self, node: &str) -> bool {
+        self.effects_running.iter().any(|(key, (of, at))| of == node && at.elapsed() < EFFECT_PATIENCE && !self.tree.as_ref().is_some_and(|tree| tree.runs(key)))
     }
 
     /// Whether image `key` was made smaller than `width` takes, or not as it
@@ -10416,11 +10428,10 @@ impl Painter {
             self.asked.remove(key);
             return;
         };
-        // A run that never answers holds up no more than a while
-        let running = self.effects_running.get(&effect.node).is_some_and(|(running, at)| running != key && at.elapsed() < EFFECT_PATIENCE);
-        if running && !self.kept.lock().unwrap().has(key) {
+        if self.runs_as_before(&effect.node) && !self.kept.lock().unwrap().has(key) {
             // Asked for again once it's done, so not asked for meanwhile
-            self.effects_again.insert(effect.node.clone(), (key.to_string(), width));
+            self.effects_again.retain(|key, (node, _)| *node != effect.node || tree.runs(key));
+            self.effects_again.insert(key.to_string(), (effect.node.clone(), width));
             self.asked.remove(key);
             return;
         }
@@ -10511,8 +10522,9 @@ impl Painter {
         #[cfg(test)]
         EFFECTS_RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         trace(|| format!("effect input {key} {pw}x{ph} took={:.1}", began.elapsed().as_secs_f64() * 1000.0));
-        self.effects_running.insert(effect.node.clone(), (key.to_string(), Instant::now()));
-        self.effects_again.remove(&effect.node);
+        self.effects_running.retain(|_, (node, at)| *node != effect.node || at.elapsed() < EFFECT_PATIENCE);
+        self.effects_running.insert(key.to_string(), (effect.node.clone(), Instant::now()));
+        self.effects_again.remove(key);
         // Wanted again if it's been let go of since it last ran, as by an
         // undo or another tab, which would have it skipped
         let mut kept = self.kept.lock().unwrap();

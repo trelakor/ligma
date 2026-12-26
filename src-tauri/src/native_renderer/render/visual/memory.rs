@@ -16,12 +16,13 @@ use super::super::super::effect_host::{Host, MOST};
 use super::super::super::effects::{self, HELD_RUNNING, HELD_TIMES, HOSTS};
 use super::super::super::overlay::{self, Decoder, Drawn};
 use super::super::super::present::{Device, CACHED};
-use super::super::super::rt::Schema;
+use super::super::super::rt::{Schema, Value};
 use super::super::super::run;
 use super::super::super::stats;
 use super::super::super::tree::{Frame, Tree};
 use super::super::super::vello::{gpus, luid, queue_of, Encoder, Paths, HELD};
 use super::super::{Gpu, EFFECTS_RUN, HOLDS, IMAGES_BUDGET, IMAGES_BUDGET_IN_TEST, INPUTS_HELD, LATER_HELD, PLACEHOLDERS, PLACEHOLDERS_IN_TEST, UNUSED_MOST, UPLOADED_HERE};
+use super::page::Page;
 use super::stage::{Till, BUSY};
 use super::{check, data, fail, near, open, Allow, Fixture, Look};
 
@@ -261,6 +262,70 @@ fn shaders_run_again_on_images_come_as_they_ran() {
         INPUTS_HELD.store(false, Ordering::SeqCst);
         // As `edits::REDRAWN`
         check(test, &stage.still(), "run on them at once", &shown, &Allow { most: 16, some: 1000, line: 2 });
+    });
+}
+
+/// The page's nodes with shaders, and it with all of them a group's: under
+/// the first's id
+fn grouped(page: &mut Page) -> Vec<u32> {
+    let on: Vec<u32> = page.ids().into_iter().filter(|&id| page.node(id).get("customEffectTextures").is_some()).collect();
+    let mut id = None;
+    page.edit(&on, |_, _, node| {
+        let Some(Value::Array(textures)) = node.get_mut("customEffectTextures") else { return };
+        let Value::Record(fields) = &mut textures[0] else { return };
+        let of = &mut fields.iter_mut().find(|(name, _)| &**name == "nodeGuid").unwrap().1;
+        *of = id.get_or_insert_with(|| of.clone()).clone();
+    });
+    on
+}
+
+/// A group's shader runs on each of what's in it, all under the group's id,
+/// and none of them waits for another, or is forgotten for the next till the
+/// tiles they show in are drawn again, up to seconds later. They only wait
+/// for those of the group as it was before an edit
+#[test]
+fn shaders_of_a_group_run_together() {
+    if super::software() {
+        return;
+    }
+    let test = "memory::shaders_of_a_group_run_together";
+    let look = Look::new(-10.0, -10.0, 1.0, (1100, 900));
+    open("scenes/shaders", true, |open| {
+        let mut apart = Page::read(&open.fixture.frames[0]);
+        let mut together = Page::read(&open.fixture.frames[0]);
+        let on = grouped(&mut together);
+        let stage = open.tab();
+        // How many run or wait to with none let go on, once there are more
+        // than `past` and no more have come for a while
+        let come = |stage: &super::Stage, past: usize| {
+            let until = Instant::now() + Duration::from_secs(10);
+            let mut last = (0, Instant::now());
+            while (last.0 <= past || last.1.elapsed() < Duration::from_secs(1)) && Instant::now() < until {
+                let now = left(stage, "effects running");
+                if now != last.0 {
+                    last = (now, Instant::now());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            last.0
+        };
+        let mut run = |page: &mut Page| {
+            stage.forget();
+            effects::HELD.store(true, Ordering::SeqCst);
+            stage.send(&page.whole(), |header| look.put(header));
+            let first = come(stage, 0);
+            stage.send(&page.edit(&on, |_, _, _| {}), |header| look.put(header));
+            let edited = come(stage, first);
+            effects::HELD.store(false, Ordering::SeqCst);
+            ([first, edited], stage.still())
+        };
+        let (each, shown) = run(&mut apart);
+        assert!(each[0] > 2 && each[1] > each[0] + 2, "{test}: only {each:?} shaders run at once, too few to tell");
+        let (all, now) = run(&mut together);
+        // One that's to run on what another draws waits for the group's too
+        assert!(all[0] == each[0] && all[1] >= each[1], "{test}: {all:?} of a group's shaders ran at once as it opened and was edited, not {each:?}");
+        // As `edits::REDRAWN`: tiles are drawn in parts again after an edit
+        check(test, &now, "each alone", &shown, &Allow { most: 16, some: 1000, line: 2 });
     });
 }
 

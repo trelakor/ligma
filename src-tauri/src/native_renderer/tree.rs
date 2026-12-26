@@ -2049,6 +2049,12 @@ impl Tree {
         }
     }
 
+    /// Whether the node whose effects image `key` is of is still here, as it
+    /// was then
+    pub fn runs(&self, key: &str) -> bool {
+        super::render::tree_effect_of(key).is_some_and(|(id, content, _)| self.forest.get(id).is_some() && self.content(id) == content)
+    }
+
     /// The outline of fill node `id`, in its own space
     pub(super) fn outline(&self, id: u32) -> Option<Path> {
         let node = self.forest.get(id)?;
