@@ -300,7 +300,13 @@ mod tests {
             reader.write(nth, false);
         }
         let looks = reader.looks_at_rest();
-        assert!(looks > 100, "looked at {looks} times in half a second, though the page tells nothing");
+        // As often as that can be here, which with a coarse tick isn't often
+        let (began, mut could) = (Instant::now(), 0);
+        while began.elapsed() < Duration::from_millis(500) {
+            std::thread::sleep(Duration::from_millis(1));
+            could += 1;
+        }
+        assert!(looks > could.min(400) / 4, "looked at {looks} times in half a second, of {could} it could have, though the page tells nothing");
     }
 
     /// Told before it waits, it doesn't
