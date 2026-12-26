@@ -789,11 +789,26 @@ fn bend(g: Glass, here: vec2<f32>) -> Bent {
     return Bent(by, lit, out, sheen);
 }
 
+// As `beneath`, the mean of the places `apart` either side of `p`. Where they
+// are all between the same pixels, that's what's in their middle
+fn around(b: Blur, p: vec2<f32>, apart: f32) -> vec4<f32> {
+    let u = p / f32(1u << b.level) - 0.5;
+    let far = apart / f32(1u << b.level);
+    let by = select(vec2(0.0), vec2(apart), floor(u - far) != floor(u + far));
+    if by.x == 0.0 && by.y == 0.0 {
+        return beneath(b, p);
+    }
+    if by.x == 0.0 || by.y == 0.0 {
+        return 0.5 * (beneath(b, p - by) + beneath(b, p + by));
+    }
+    return 0.25 * (beneath(b, p - by) + beneath(b, p + by) + beneath(b, p + vec2(by.x, -by.y)) + beneath(b, p + vec2(-by.x, by.y)));
+}
+
 // What's seen through glass at `here`, in the pixels of `out`, over what's
 // under it blurred in the work texture: bent in from its edge, its colors
 // apart, and lit along its edge, as Figma's is. Where nothing of that
 // reaches, it's what's under it
-fn through(b: Blur, g: Glass, here: vec2<f32>, bent: Bent) -> vec4<f32> {
+fn through(b: Blur, g: Glass, here: vec2<f32>, bent: Bent, apart: f32) -> vec4<f32> {
     let by = bent.by;
     let lit = bent.lit;
     let out = bent.out;
@@ -804,7 +819,7 @@ fn through(b: Blur, g: Glass, here: vec2<f32>, bent: Bent) -> vec4<f32> {
     // blurred anyway
     let spread = length(by) * g.dispersion;
     if g.dispersion < 0.001 || spread < 0.1 {
-        c = beneath(b, under(g, here + by));
+        c = around(b, under(g, here + by), apart);
     } else {
         var steps = 6;
         if 0.4 * spread <= 1.0 + 0.6 * b.full_reach.x / g.under.x {
@@ -817,9 +832,9 @@ fn through(b: Blur, g: Glass, here: vec2<f32>, bent: Bent) -> vec4<f32> {
                 t = select(0.396 * f32(i) - 0.198, 0.0, steps == 1);
             }
             let w = 1.0 - abs(2.0 * t);
-            let red = beneath(b, under(g, here + by * (1.0 + (t + 0.5) * g.dispersion)));
-            let green = beneath(b, under(g, here + by * (1.0 + t * g.dispersion)));
-            let blue = beneath(b, under(g, here + by * (1.0 + (t - 0.5) * g.dispersion)));
+            let red = around(b, under(g, here + by * (1.0 + (t + 0.5) * g.dispersion)), apart);
+            let green = around(b, under(g, here + by * (1.0 + t * g.dispersion)), apart);
+            let blue = around(b, under(g, here + by * (1.0 + (t - 0.5) * g.dispersion)), apart);
             // As much there as the most of them, so where the page shows
             // through one and not another it's darker, as it is in Figma
             c += vec4(red.r, green.g, blue.b, max(max(red.a, green.a), blue.a)) * w;
@@ -915,12 +930,8 @@ fn glass(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) groups:
         if edge {
             at_fine = atomicAdd(&fine_count, 1u);
             fine[at_fine] = index;
-        } else if as_figma(g) {
-            for (var i = 0u; i < 4u; i += 1u) {
-                c += 0.25 * through(a.blur, g, here + quarter(i), middle);
-            }
         } else {
-            c = through(a.blur, g, here, middle);
+            c = through(a.blur, g, here, middle, select(0.0, 0.25 * g.under.x, as_figma(g)));
         }
     }
     workgroupBarrier();
@@ -941,7 +952,7 @@ fn glass(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) groups:
         let first = (index % lanes) * each;
         for (var i = first; i < first + each; i += 1u) {
             let p = there + sample_at(i);
-            let one = through(a.blur, g, select(p, there + quarter(i), as_figma(g)), bend(g, p));
+            let one = through(a.blur, g, select(p, there + quarter(i), as_figma(g)), bend(g, p), 0.0);
             all += one;
             if !past {
                 within += one;
