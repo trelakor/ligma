@@ -138,6 +138,8 @@ fn pushed() -> &'static Pushed {
 #[derive(Default)]
 struct Bodies {
     waiting: HashMap<String, (Instant, Vec<u8>)>,
+    /// Those of which parts have come, with where each that has starts
+    partly: HashMap<String, (Instant, Vec<u8>, Vec<usize>)>,
     /// Images Figma's encoding again as they're brought into the page, to
     /// be handed over once they are, and when it last started one
     encoding: (usize, Option<Instant>),
@@ -165,11 +167,45 @@ impl Pushed {
         self.arrived.notify_all();
     }
 
+    /// Part of a body, which `part` says where it is in `shared`, memory the
+    /// page wrote it to: its slot there, where it starts in the body, how
+    /// long it and the body are, and the body's key, see `share` in page.js.
+    /// Put once all of it's come. False if it isn't there
+    fn put_part(&self, part: &str, shared: &[u8]) -> bool {
+        let mut fields = part.splitn(5, '-');
+        let mut number = || fields.next()?.parse::<usize>().ok();
+        let (Some(slot), Some(start), Some(len), Some(total)) = (number(), number(), number(), number()) else { return false };
+        let Some(key) = fields.next() else { return false };
+        let Some(from) = slot.checked_mul(SLOT_BYTES).and_then(|at| shared.get(at..at.checked_add(len)?)) else { return false };
+        if len > SLOT_BYTES || !start.is_multiple_of(SLOT_BYTES) || start.checked_add(len) != Some(total.min(start.saturating_add(SLOT_BYTES))) || len == 0 || total > BODY_MOST {
+            return false;
+        }
+        let whole = {
+            let mut bodies = self.bodies.lock().unwrap();
+            let (_, body, come) = bodies.partly.entry(key.to_string()).or_insert_with(|| (Instant::now(), vec![0; total], Vec::new()));
+            let Some(to) = body.get_mut(start..start + len) else { return false };
+            to.copy_from_slice(from);
+            if !come.contains(&start) {
+                come.push(start);
+            }
+            match come.len() == body.len().div_ceil(SLOT_BYTES) {
+                true => bodies.partly.remove(key).map(|(_, body, _)| body),
+                false => None,
+            }
+        };
+        if let Some(body) = whole {
+            self.put(key, body);
+        }
+        true
+    }
+
     /// Lets go of what no one came for as of `now`: a page that went away, or
     /// images in view handed over before they were asked for that weren't
     /// after all, the last of which stayed for good while nothing followed
     fn tidy(&self, now: Instant) {
-        self.bodies.lock().unwrap().waiting.retain(|key, (at, _)| now.saturating_duration_since(*at) < Duration::from_secs(if key.starts_with('i') { 20 } else { 120 }));
+        let mut bodies = self.bodies.lock().unwrap();
+        bodies.partly.retain(|_, (at, ..)| now.saturating_duration_since(*at) < Duration::from_secs(20));
+        bodies.waiting.retain(|key, (at, _)| now.saturating_duration_since(*at) < Duration::from_secs(if key.starts_with('i') { 20 } else { 120 }));
     }
 
     /// Whether Figma's encoding an image brought into the page, so one new
@@ -195,6 +231,14 @@ impl Pushed {
         }
     }
 }
+
+/// Memory a tab's page hands images over in, in slots of `SLOT_BYTES`, the
+/// same as in page.js. Several, as Ligma's told of each through the browser,
+/// which takes a few milliseconds
+const IMAGE_BYTES: usize = 4 * SLOT_BYTES;
+const SLOT_BYTES: usize = 512 << 10;
+/// Longer than any image Figma takes
+const BODY_MOST: usize = 1 << 30;
 
 /// Has tab `webview` hand over what page.js reads as it's done, from now
 /// on and after it loads again. False if it can't
@@ -232,9 +276,16 @@ fn start_pushing(webview: &Webview) -> bool {
                     static ONCE: std::sync::Once = std::sync::Once::new();
                     ONCE.call_once(|| super::render::trace(|| "frames come over HTTP, not shared memory".into()));
                     frames().put(&tab, body);
+                } else if let Some(part) = key.strip_prefix("part-") {
+                    let Some(shared) = crate::webview2::shared_with(&tab, IMAGE_BYTES) else { return false };
+                    // The page writes nothing more to the slot till this is
+                    // answered, and this is the main thread, the only one
+                    // that lets go of the memory
+                    return pushed().put_part(part, unsafe { std::slice::from_raw_parts(shared.ptr, shared.len) });
                 } else {
                     pushed().put(key, body);
                 }
+                true
             },
             move |added| {
                 // Kept as it's set up, not as it's waited for, so one set up
@@ -1422,6 +1473,7 @@ fn sync(ctx: Arc<Ctx>) {
                 Some(ring) => read_ring(tab, ring),
                 None => log::info!("native renderer: the tab can't share memory, so frames come as requests"),
             });
+            crate::webview2::share(&file.webview, IMAGE_BYTES, "{\"ligmaImages\":1}", |_| {});
             crate::webview2::share(&file.webview, SHARED_SLOTS * 8, "{\"ligmaNative\":1}", move |shared| match shared {
                 Some(shared) => {
                     *to.hub.shared.lock().unwrap() = Some(shared);
@@ -1861,6 +1913,7 @@ fn read_ring(tab: String, ring: crate::webview2::Shared) {
                 if ctx.app.get_webview(&tab).is_none() {
                     reading.retain(|(reading, _)| *reading != tab);
                     drop(reading);
+                    crate::webview2::unshare(&ctx.app, tab.clone(), IMAGE_BYTES);
                     crate::webview2::unshare(&ctx.app, tab, ring.len);
                     return;
                 }
@@ -2176,8 +2229,9 @@ fn fetch(ctx: Arc<Ctx>, requests: Arc<super::render::Requests>) {
 /// Longer than anything's waited for that's told of
 const NEVER: Duration = Duration::from_secs(3600);
 
-/// Images read from the page at once
-const FETCHES: usize = 12;
+/// Images read from the page at once. Each waits 0.2 s for the first of it to
+/// come, so with 12 half the time went by with nothing coming
+const FETCHES: usize = 24;
 /// Of those, decoded at once, as more would take the cores Figma's page
 /// and the renderer need
 const DECODES: usize = 8;
@@ -3686,6 +3740,35 @@ mod handed_over {
             pushed.bodies.lock().unwrap().waiting.values().map(|(_, body)| body.len()).sum::<usize>()
         };
         assert_eq!([held(15), held(25), held(125)], [2000, 1000, 0]);
+    }
+
+    /// An image comes in parts through shared memory whole, whichever part
+    /// comes first and beside others, and one whose rest never comes goes
+    #[test]
+    fn in_parts() {
+        let pushed = Pushed { secret: String::new(), bodies: Mutex::default(), arrived: Condvar::new(), tabs: Mutex::default() };
+        let image: Vec<u8> = (0..SLOT_BYTES * 2 + 7).map(|at| (at % 251) as u8).collect();
+        let mut shared = vec![0; IMAGE_BYTES];
+        let mut part = |slot: usize, start: usize, key: &str| {
+            let of = &image[start..image.len().min(start + SLOT_BYTES)];
+            shared[slot * SLOT_BYTES..][..of.len()].copy_from_slice(of);
+            assert!(pushed.put_part(&format!("{slot}-{start}-{}-{}-{key}", of.len(), image.len()), &shared));
+        };
+        part(3, SLOT_BYTES * 2, "iimage");
+        part(1, SLOT_BYTES, "kjob-1");
+        part(1, 0, "iimage");
+        part(2, 0, "iimage");
+        assert!(pushed.wait("iimage", Instant::now()).is_none(), "handed over with a part missing");
+        part(0, SLOT_BYTES, "iimage");
+        assert!(pushed.wait("iimage", Instant::now()).is_some_and(|body| body == image));
+        assert_eq!(pushed.bodies.lock().unwrap().partly.len(), 1);
+        pushed.tidy(Instant::now() + Duration::from_secs(25));
+        assert!(pushed.bodies.lock().unwrap().partly.is_empty(), "the one that's never whole is kept");
+        // What isn't there isn't read
+        for wrong in ["4-0-10-10-iimage", "0-0-600000-600000-iimage", "0-5-10-10-iimage", "0-0-10", "-1-0-10-10-iimage"] {
+            assert!(!pushed.put_part(wrong, &shared), "{wrong}");
+        }
+        assert!(pushed.wait("iimage", Instant::now()).is_none());
     }
 }
 

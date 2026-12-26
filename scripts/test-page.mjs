@@ -8,6 +8,7 @@
 // all of a wide frame's layers at once, or work while nothing's traced or the
 // tab's hidden. Takes another page_hook.js and page.js to run instead, to
 // compare with
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -430,6 +431,76 @@ await check("Figma's modules are looked through only where it ran them before Li
   } finally {
     delete performance.now;
     page.__ligmaNative = native;
+  }
+});
+// The worker page.js reads images in, run here, `answer` standing in for
+// fetch both there and in the page
+const withWorker = async (answer, run) => {
+  const had = { native: page.__ligmaNative, Worker: page.Worker, fetch: page.fetch, XMLHttpRequest: page.XMLHttpRequest, made: URL.createObjectURL };
+  let source;
+  URL.createObjectURL = (blob) => ((source = blob.text()), "blob:worker");
+  page.fetch = answer;
+  page.XMLHttpRequest = class {
+    open() {}
+    addEventListener() {}
+  };
+  page.Worker = class {
+    started = source.then((code) => new Function("postMessage", "fetch", `let onmessage; ${code}; return (event) => onmessage(event)`)((data) => this.onmessage({ data }), answer));
+    postMessage(data) {
+      this.started.then((take) => take({ data }));
+    }
+  };
+  delete page.__ligmaNative;
+  try {
+    (0, eval)(pageCode);
+    await run(page.__ligmaNative);
+  } finally {
+    URL.createObjectURL = had.made;
+    Object.assign(page, { Worker: had.Worker, fetch: had.fetch, XMLHttpRequest: had.XMLHttpRequest, __ligmaNative: had.native });
+  }
+};
+await check("images are handed over whole in memory shared with Ligma, or as requests' bodies without it", async () => {
+  const images = new Map();
+  for (const size of [1, 70_000, 524_288, 524_289, 3_000_000, 1_400_000, 900_000, 2_097_152]) {
+    const bytes = new Uint8Array(size).map((_, i) => (i * 31 + (i >> 8) + size) % 256);
+    images.set(createHash("sha1").update(bytes).digest("hex"), bytes);
+  }
+  const memory = new ArrayBuffer(4 * 512 * 1024);
+  for (const how of ["shared", "shared, and not there to Ligma", "not shared"]) {
+    const came = new Map();
+    let bodies = 0;
+    const answer = async (url, { body } = {}) => {
+      const hash = /\/img\/(.*)$/.exec(url)?.[1].replaceAll("/", "");
+      if (hash) return { ok: true, arrayBuffer: async () => images.get(hash).slice().buffer };
+      const key = url.split("/").pop();
+      if (!key.startsWith("part-")) {
+        bodies++;
+        came.set(key, new Uint8Array(body));
+        return { status: 204 };
+      }
+      if (how !== "shared") return { status: 409 };
+      const [, slot, start, length, total, whose] = /^part-(\d+)-(\d+)-(\d+)-(\d+)-(.*)$/.exec(key);
+      // Read a while after, in any order
+      await wait(Math.random() * 15);
+      if (!came.has(whose)) came.set(whose, new Uint8Array(+total));
+      came.get(whose).set(new Uint8Array(memory, slot * 512 * 1024, +length), +start);
+      return { status: 204 };
+    };
+    await withWorker(answer, async (native) => {
+      native.pushTo("/secret/");
+      if (how !== "not shared") tell("sharedbufferreceived", { additionalData: { ligmaImages: 1 }, getBuffer: () => memory });
+      const keys = [...images.keys()].map((hash) => {
+        new XMLHttpRequest().open("GET", `https://files.test/img/${hash.slice(0, 4)}/${hash.slice(4, 8)}/${hash.slice(8)}`);
+        return [native.image(hash), hash];
+      });
+      const since = performance.now();
+      while (keys.some(([key]) => native.status(key).state === "pending") && performance.now() - since < 3000) await wait(5);
+      for (const [key, hash] of keys) {
+        is(native.status(key).state, "done", `${how}: ${images.get(hash).length} bytes`);
+        ok(came.has(key) && Buffer.compare(Buffer.from(came.get(key)), Buffer.from(images.get(hash))) === 0, `${how}: ${images.get(hash).length} bytes came changed`);
+      }
+      is(bodies, how === "shared" ? 0 : images.size, `${how}: sent as bodies`);
+    });
   }
 });
 await check("nothing went wrong", async () => is(hook.error, null, "the hook's error"));

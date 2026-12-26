@@ -493,17 +493,52 @@
     };
   } catch {}
   const hex = (buffer) => Array.from(new Uint8Array(buffer), (b) => b.toString(16).padStart(2, "0")).join("");
+  // Of the memory shared with Ligma, how much each part of an image has, as
+  // `SLOT_BYTES` in run.rs
+  const SLOT_BYTES = 512 * 1024;
   // Images are read from the cache off the page's main thread, which Figma
   // keeps busy while a file opens: fetched, checked and, given where,
-  // handed to Ligma from there
+  // handed to Ligma from there, in memory shared with it where there is any.
+  // A request's body goes through the browser and Ligma's main thread at
+  // 50 MB a second, 40ms of processor time each, slower than images download
   const WORKER = `
     const hex = ${hex.toString()};
-    onmessage = async ({ data: { id, url, hash, to } }) => {
+    // The shared memory, and which of its slots nothing's in
+    let slots = null;
+    const free = [];
+    const waiting = [];
+    const slot = () => free.pop() ?? new Promise((resolve) => waiting.push(resolve));
+    const freed = (index) => (waiting.length ? waiting.shift()(index) : free.push(index));
+    // Told of each part once it's in its slot, Ligma answers once it's
+    // copied it out. Whether it has all of them
+    const share = async (to, bytes) => {
+      const at = to.lastIndexOf("/") + 1;
+      const parts = [];
+      for (let start = 0; start < bytes.length; start += ${SLOT_BYTES}) {
+        const index = await slot();
+        const part = bytes.subarray(start, start + ${SLOT_BYTES});
+        slots.set(part, index * ${SLOT_BYTES});
+        const told = to.slice(0, at) + ["part", index, start, part.length, bytes.length, to.slice(at)].join("-");
+        parts.push(
+          fetch(told, { method: "POST", cache: "no-store", credentials: "omit" })
+            .then(({ status }) => status === 204, () => false)
+            .finally(() => freed(index)),
+        );
+      }
+      return (await Promise.all(parts)).every(Boolean);
+    };
+    onmessage = async ({ data: { id, url, hash, to, shared } }) => {
+      if (shared) {
+        slots = new Uint8Array(shared);
+        for (let index = 0; index < slots.length / ${SLOT_BYTES}; index++) free.push(index);
+        return;
+      }
       try {
         const response = await fetch(url, { cache: "force-cache" });
         if (!response.ok) throw new Error(String(response.status));
         const buffer = await response.arrayBuffer();
         if (hex(await crypto.subtle.digest("SHA-1", buffer)) !== hash) throw new Error("not the image");
+        if (to && slots && buffer.byteLength && (await share(to, new Uint8Array(buffer)))) return postMessage({ id, pushed: true });
         if (to) {
           const sent = await fetch(to, { method: "POST", body: buffer, cache: "no-store", credentials: "omit" });
           if (sent.status === 204) return postMessage({ id, pushed: true });
@@ -516,8 +551,25 @@
   // What a job gives when it's handed its result to Ligma itself
   const PUSHED = Symbol("pushed");
   let worker;
+  // Till there's a worker to have it
+  let workerShared = null;
   const workerJobs = new Map();
   let workerNext = 0;
+  const shareWithWorker = () => {
+    if (!worker || !workerShared) return;
+    const shared = workerShared;
+    workerShared = null;
+    worker.postMessage({ shared }, [shared]);
+  };
+  // The same memory each time the tab's drawn again, so only the first is
+  // taken
+  let sharedOnce = false;
+  window.chrome?.webview?.addEventListener("sharedbufferreceived", (event) => {
+    if (!event.additionalData?.ligmaImages || sharedOnce) return;
+    sharedOnce = true;
+    workerShared = event.getBuffer();
+    shareWithWorker();
+  });
   const inWorker = (message) => {
     if (worker === undefined) {
       try {
@@ -529,6 +581,7 @@
           if (data.error) job.reject(new Error(data.error));
           else job.resolve(data.pushed ? PUSHED : new Uint8Array(data.buffer));
         };
+        shareWithWorker();
       } catch {
         worker = null;
       }

@@ -331,13 +331,13 @@ pub fn try_suspend(webview: &Webview, done: impl FnOnce(bool) + Send + 'static) 
 /// Answers the requests tab `webview` makes to addresses starting with
 /// `prefix` itself, with an empty response, so they never reach the
 /// network: `on` gets the rest of the address and the request's body, on
-/// the main thread. How the native renderer's page script hands Ligma what
+/// the main thread, and says whether it could be taken. How the native renderer's page script hands Ligma what
 /// it reads, as Figma tabs get no IPC. `added` is told whether that's set
 /// up
 pub fn intercept(
     webview: &Webview,
     prefix: String,
-    on: impl Fn(&str, Vec<u8>) + Send + 'static,
+    on: impl Fn(&str, Vec<u8>) -> bool + Send + 'static,
     added: impl FnOnce(bool) + Send + 'static,
 ) {
     let result = webview.with_webview(move |platform| unsafe {
@@ -380,8 +380,10 @@ pub fn intercept(
                     body.extend_from_slice(&buffer[..read as usize]);
                 }
             }
-            on(rest, body);
-            let response = environment.CreateWebResourceResponse(None, 204, w!("No Content"), w!(""))?;
+            let response = match on(rest, body) {
+                true => environment.CreateWebResourceResponse(None, 204, w!("No Content"), w!(""))?,
+                false => environment.CreateWebResourceResponse(None, 409, w!("Conflict"), w!(""))?,
+            };
             args.SetResponse(&response)?;
             Ok(())
         }));
@@ -410,6 +412,12 @@ unsafe impl Send for Kept {}
 
 /// The memory shared with each tab, by its label
 static KEPT: std::sync::Mutex<Vec<(String, Shared, Kept)>> = std::sync::Mutex::new(Vec::new());
+
+/// The `len` bytes shared with tab `label`, if they are, there for as long as
+/// the main thread, which this is for, doesn't go on to let go of them
+pub fn shared_with(label: &str, len: usize) -> Option<Shared> {
+    KEPT.lock().unwrap().iter().find(|(kept, shared, _)| kept == label && shared.len == len).map(|(_, shared, _)| *shared)
+}
 
 /// Lets go of the `len` bytes shared with tab `label`, closed since and read
 /// no more. On the main thread, where tabs are made and memory's shared with
