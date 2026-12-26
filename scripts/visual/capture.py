@@ -372,6 +372,7 @@ def drawn(tab, x, y, scale, w, h):
     # Figma draws by itself here, so there's no frame to tell where from: the
     # middle of where it shows its canvas, to a part of a pixel
     cx, cy, zoom, cw, ch = tab.p.eval("const c = document.querySelector('.gpu-view-content canvas'), v = figma.viewport; const r = c.getBoundingClientRect(); return [v.center.x, v.center.y, v.zoom, r.width * devicePixelRatio, r.height * devicePixelRatio]")
+    if cw < w or ch < h: raise SystemExit(f"Figma's canvas is {cw:.0f} by {ch:.0f}, too small for a picture of {w} by {h}: make Ligma's window larger")
     to = {"scale": zoom * tab.dpr, "x": cw / 2 - cx * zoom * tab.dpr, "y": ch / 2 - cy * zoom * tab.dpr}
     x0, y0 = round(to["x"] + x * to["scale"]), round(to["y"] + y * to["scale"])
     # As far out as it goes from there
@@ -387,6 +388,9 @@ def figma(tab, names):
     # Ligma turns on to be sent the scene, and that draws some things unlike
     # the one Figma draws with otherwise, as glass where nothing's under it
     if tab.p.eval("return !!window.__ligmaHook"): raise SystemExit("Ligma's renderer is on: restart.ps1 -NoBuild -Figma first, Figma's pictures are of how it draws without Ligma")
+    # However small Ligma's window is, till this is done
+    tab.p.send("Emulation.setDeviceMetricsOverride", {"width": 1600, "height": 1000, "deviceScaleFactor": 0, "mobile": False})
+    time.sleep(1)
     looks = os.path.join(DATA, "figma", "looks.json")
     at = json.load(open(looks)) if os.path.exists(looks) else {}
     os.makedirs(os.path.dirname(looks), exist_ok=True)
