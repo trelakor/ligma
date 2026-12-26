@@ -9,21 +9,21 @@
 //! or remove, each with its own color, and a Blend slider for how far each
 //! one reaches
 //!
-//! Grain, a switch under the gradient's stops, makes the gradient of
-//! pixels, each one of the colors around it, the nearer more often, so the
-//! colors thin out into each other rather than blur. Amount mixes it with
-//! the smooth gradient and Size sets how big a grain is, in points, down to
-//! a pixel of the image, which is drawn at up to four times the layer's
-//! size for it. Both kinds have it
+//! Grain, a switch under a gradient's stops, makes the gradient of pixels,
+//! each one of the colors around it, the nearer more often, so the colors
+//! thin out into each other rather than blur. Amount mixes it with the
+//! smooth gradient and Size sets how big a grain is, down to a pixel of
+//! the image, which is drawn at up to four times the layer's size for it.
+//! Multi-point has it too
 //!
 //! Figma can't draw either, so each is drawn as an image and put in the
 //! paint, which anyone sees, with or without Ligma. What it was made from
 //! is kept on the layer (shared plugin data `ligma`/`gradient`), keyed by
-//! the image's hash. While a grainy gradient's picker is open, its
-//! gradient is put back right below the image, at 0% opacity, for Figma's
-//! own editor and handles to change, and the image follows it; once the
-//! picker closes it goes again. Not hidden, as Figma shows a hidden paint
-//! again once it's edited. See gradients.js
+//! the image's hash. A grainy gradient is then one image fill, which Figma's
+//! picker can't change, so its picker shows Ligma's own gradient editor in
+//! place of the image's settings: its type, stops, Flip, handles over the
+//! canvas and grain. Grain off gives Figma's gradient back as it was. See
+//! gradients.js
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
