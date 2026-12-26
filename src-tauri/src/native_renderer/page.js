@@ -45,9 +45,7 @@
   // Figma's packager of custom effects' code, found among its modules by
   // what it does. Figma loads it some time after the file opens, so till
   // it's found it's looked for again, now and then
-  const SOUGHT_AGAIN = 500;
   let packager = null;
-  let packagerSought = -Infinity;
   // The export of a module with `marker` that's a class with method `name`
   const classWith = (marker, name) => {
     for (const id of modulesWith(marker)) {
@@ -71,17 +69,21 @@
       return null;
     }
   };
-  const effectPackager = () => {
-    if (!packager && performance.now() - packagerSought > SOUGHT_AGAIN) {
-      packagerSought = performance.now();
-      packager = exportWith(PACKAGER, "ensurePackaged") ?? madePackager();
-    }
+  // Waited for, as Ligma, told it isn't there, only asks for an effect again
+  // seconds later, and draws nothing of it till then. Not again where it
+  // hasn't come by `PACKAGER_COMES` after it was first asked for
+  const PACKAGER_COMES = 30000;
+  let packagerDue = null;
+  const effectPackager = async () => {
+    packagerDue ??= performance.now() + PACKAGER_COMES;
+    while (!(packager ??= exportWith(PACKAGER, "ensurePackaged") ?? madePackager()) && performance.now() < packagerDue) await new Promise((resolve) => setTimeout(resolve, 100));
     return packager;
   };
 
   // Figma's pixel preview, as pixels a unit it previews at: 1, 2 for its 2x,
   // or 0 when it's off. Read from Figma's own state, its editor preferences
   // and canvas view, found among its modules by the getters they define
+  const SOUGHT_AGAIN = 500;
   let previewState = null;
   let previewSought = -Infinity;
   const figmaState = () => {
@@ -1132,7 +1134,7 @@
     // as Figma bundles it to run it: `{ code, features }`
     effectCode(id) {
       return run(async () => {
-        const packager = effectPackager();
+        const packager = await effectPackager();
         if (!packager) throw new Error("no effect packager");
         const component = `CodeComponentId:${id}`;
         // Its files may still be downloading, so it's asked for a few times

@@ -394,6 +394,19 @@ await check("Ligma's told of a frame, and of input before it, only while it rest
   is(wakes(() => send(frame())), 1, "told of a frame");
   is(taken().frames.length, 3, "frames");
 });
+await check("a shader's code asked for before Figma can make it comes as soon as it can", async () => {
+  const key = page.__ligmaNative.effectCode("5:1");
+  await wait(250);
+  is(page.__ligmaNative.status(key).state, "pending", "while Figma can't");
+  modules[4] = { packager: { ensurePackaged: async (id) => ({ code: `code of ${id}` }) } };
+  sources[4] = "_tryS3ArtifactFallback";
+  const since = performance.now();
+  while (page.__ligmaNative.status(key).state === "pending" && performance.now() - since < 2000) await wait(5);
+  const took = Math.round(performance.now() - since);
+  is(page.__ligmaNative.status(key).state, "done", "once it can");
+  ok(took < 400, `${took} ms`);
+  return `${took} ms after`;
+});
 await check("nothing went wrong", async () => is(hook.error, null, "the hook's error"));
 
 const failed = checks.filter(([, error]) => error).length;

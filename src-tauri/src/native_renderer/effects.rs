@@ -400,6 +400,9 @@ fn run(mut hosted: Hosted, jobs: Receiver<Job>, messages: Sender<Msg>, fetch: Fe
             latest.retain(|other| other.key() != job.key());
             latest.push(job);
         }
+        // Those whose code is here first, as others' may be a while coming
+        // while a file opens
+        latest.sort_by_key(|job| matches!(job, Job::Run(run) if run.chain.iter().any(|(id, _)| !hosted.code.contains_key(id))));
         for job in latest {
             let key = job.key().to_string();
             // Moving a node asks again each frame, and what it was a frame
