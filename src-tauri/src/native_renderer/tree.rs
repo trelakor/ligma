@@ -857,7 +857,7 @@ impl Tree {
             }
             if node.op == Op::Blur {
                 let ext = node.ext();
-                *out += &format!(" clamp {:?} from {:?} {:?} to {:?}", ext.clamp, ext.start_radius, ext.start_offset, ext.end_offset);
+                *out += &format!(" space {:?} clamp {:?} from {:?} {:?} to {:?}", ext.node_to_canvas_space_transform, ext.clamp, ext.start_radius, ext.start_offset, ext.end_offset);
             }
             if matches!(node.op, Op::Grain | Op::Noise) {
                 let ext = node.ext();
@@ -3291,13 +3291,14 @@ impl<'a> Drawer<'a> {
         }
         self.canvas.save();
         let mut within = bounds;
-        if let Some((_, back)) = &clamp {
+        let back = clamp.map(|(_, back)| back).or_else(|| leaning(node)?.invert());
+        if let Some(back) = &back {
             self.canvas.concat(&space);
             within = back.map_rect(bounds).0;
         }
         self.canvas.save_layer(&SaveLayerRec::default().bounds(&within).paint(&paint));
         super::emit::layer(self.canvas, Some(&within));
-        if let Some((_, back)) = &clamp {
+        if let Some(back) = &back {
             self.canvas.concat(back);
         }
         self.draw(child);
@@ -3401,7 +3402,7 @@ impl<'a> Drawer<'a> {
                 None => space.map_point((default[0], default[1])),
             }
         };
-        let (p0, p1) = (point(ext.start_offset, [0.0, 0.0]), point(ext.end_offset, [0.0, 1.0]));
+        let (p0, p1) = faded_along(node, point(ext.start_offset, [0.0, 0.0]), point(ext.end_offset, [0.0, 1.0]));
         let (start, end) = (finite(ext.start_radius), finite(node.radius));
         let levels = progressive_levels(start, end, self.device_scale());
         let mut plus = Paint::default();
@@ -3434,6 +3435,33 @@ impl<'a> Drawer<'a> {
         self.canvas.restore();
         let _ = MAX_SIGMA;
     }
+}
+
+/// The space of blur `node`'s layer where that leans. Its blur's as round as
+/// any in there, so it leans with it, which a shadow's doesn't: Figma gives
+/// those no space
+pub(super) fn leaning(node: &Node) -> Option<Matrix> {
+    let space = Drawer::effect_space(node);
+    let (a, b, c, d) = (space.scale_x(), space.skew_y(), space.skew_x(), space.scale_y());
+    let size = a * a + b * b + c * c + d * d;
+    let even = (a * c + b * d).abs() < 1e-3 * size && (a * a + b * b - c * c - d * d).abs() < 1e-3 * size;
+    (!even).then_some(space).filter(|space| space.invert().is_some())
+}
+
+/// The start and end of a progressive blur such that it's the same all along
+/// what's at right angles to that in its layer, which isn't square to it
+/// where the layer leans
+pub(super) fn faded_along(node: &Node, start: Point, end: Point) -> (Point, Point) {
+    let along = || {
+        let space = leaning(node)?;
+        let back = space.invert()?;
+        let way = back.map_vector((end.x - start.x, end.y - start.y));
+        let same = space.map_vector((-way.y, way.x));
+        let across = (end.x - start.x) * same.y - (end.y - start.y) * same.x;
+        let part = across / (same.x * same.x + same.y * same.y);
+        Some(Point::new(start.x + same.y * part, start.y - same.x * part)).filter(|end| end.x.is_finite() && end.y.is_finite())
+    };
+    (start, along().unwrap_or(end))
 }
 
 /// Where along a progressive blur its blurs are shown, from 0 to 1, with

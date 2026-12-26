@@ -4914,7 +4914,7 @@ impl<'a> Encoder<'a> {
             return self.progressive(node, child, bounds);
         }
         let sigma = draw::tent_sigma(node.radius.filter(|radius| radius.is_finite()).unwrap_or(0.0).max(0.0) as f64);
-        self.blur_of(Some(child), sigma, clamp, bounds, Filter::Blur);
+        self.blur_of(Some(child), sigma, clamp, tree::leaning(node), bounds, Filter::Blur);
     }
 
     /// What's under glass `node`, in its child, blurred and seen through it
@@ -4989,7 +4989,7 @@ impl<'a> Encoder<'a> {
         let radius = number(ext.blur_radius).max(0.0);
         #[cfg(test)]
         let radius = if DEEP.load(std::sync::atomic::Ordering::Relaxed) > 0 { 0.0 } else { radius };
-        self.blur_of(child, draw::tent_sigma(radius as f64), None, area, filter);
+        self.blur_of(child, draw::tent_sigma(radius as f64), None, None, area, filter);
     }
 
     /// The box `node`'s blur is clamped to, as background blurs are to their
@@ -5105,9 +5105,10 @@ impl<'a> Encoder<'a> {
                 Some([x, y]) => skia_safe::Point::new(x, y),
                 None => space.map_point((default[0], default[1])),
             };
-            (p.x as f64, p.y as f64)
+            p
         };
-        let (p0, p1) = (point(ext.start_offset, [0.0, 0.0]), point(ext.end_offset, [0.0, 1.0]));
+        let (p0, p1) = tree::faded_along(node, point(ext.start_offset, [0.0, 0.0]), point(ext.end_offset, [0.0, 1.0]));
+        let (p0, p1) = ((p0.x as f64, p0.y as f64), (p1.x as f64, p1.y as f64));
         let finite = |value: Option<f32>| value.filter(|value| value.is_finite()).unwrap_or(0.0).max(0.0);
         let (start, end) = (finite(ext.start_radius), finite(node.radius));
         let levels = tree::progressive_levels(start, end, self.scale());
@@ -5125,7 +5126,7 @@ impl<'a> Encoder<'a> {
                 continue;
             }
             self.on_page = on_page;
-            self.blur_of(Some(child), draw::tent_sigma(radius as f64), Self::clamp_of(node), bounds, Filter::Blur);
+            self.blur_of(Some(child), draw::tent_sigma(radius as f64), Self::clamp_of(node), tree::leaning(node), bounds, Filter::Blur);
             if self.push(BlendMode::new(Mix::Normal, Compose::DestIn), 1.0, bounds) {
                 let ramp = peniko::Gradient::new_linear(p0, p1).with_extend(Extend::Pad).with_stops(stops.as_slice());
                 self.fill(Fill::NonZero, affine(&self.m), &peniko::Brush::Gradient(ramp), None, &rect);
@@ -5136,10 +5137,10 @@ impl<'a> Encoder<'a> {
         self.pop();
     }
 
-    /// `child` blurred by `sigma`, in the current space, clamped to `clamp`
-    /// if it is, a box in a space of its own, then seen through glass if
-    /// that's the `filter`
-    fn blur_of(&mut self, child: Option<u32>, sigma: f32, clamp: Option<(Rect, Matrix)>, bounds: Rect, filter: Filter) {
+    /// `child` blurred by `sigma`, in the current space or the `leaning` one
+    /// of its layer, clamped to `clamp` if it is, a box in a space of its
+    /// own, then seen through glass if that's the `filter`
+    fn blur_of(&mut self, child: Option<u32>, sigma: f32, clamp: Option<(Rect, Matrix)>, leaning: Option<Matrix>, bounds: Rect, filter: Filter) {
         let glass = matches!(filter, Filter::Glass { .. });
         // A background blur shows none of what it's over as it is, so where
         // what it blurs is see-through, it's the page. That's put under it
@@ -5153,7 +5154,7 @@ impl<'a> Encoder<'a> {
         // Glass lights its edge over nothing too
         let Some(reach) = child.and_then(|child| self.tree.info(child).bounds).or(glass.then(Rect::new_empty)) else { return };
         // Square to what it's clamped to
-        let (turn, sx, sy, _) = blur_frame(&clamp.map_or(m, |(_, space)| Matrix::concat(&m, &space)));
+        let (turn, sx, sy, _) = blur_frame(&clamp.map(|(_, space)| space).or(leaning).map_or(m, |space| Matrix::concat(&m, &space)));
         let in_frame = Matrix::concat(&to_matrix(turn.inverse()), &m);
         let mapped = |by: &Matrix, rect: Rect| {
             let rect = by.map_rect(rect).0;
