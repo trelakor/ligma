@@ -27,7 +27,7 @@ use super::run::{always_whole, casting, smallest, CASTING_TEXELS};
 use super::rt::{self, MaskOpType, Node, Op, PaintType};
 use super::spatial;
 use super::tree::{self, Drawer, Place, Tree};
-use super::vello_blur::{glass_level, level as blur_level, past_reach, Blurrer, Glass, GlassLook, Job};
+use super::vello_blur::{FIGMA_TILE, glass_level, level as blur_level, past_reach, Blurrer, Glass, GlassLook, Job};
 use super::vello_blur::Effect as SlotEffect;
 use super::{vello_blur, vello_glass};
 
@@ -2742,6 +2742,9 @@ pub struct Plan {
     /// Where blurs are drawn from, of the view this draws part of, so a
     /// blur drawn for it is the same for each part, to draw once
     pub blur_view: Option<kurbo::Rect>,
+    /// From the view's pixels counted from the page's origin, as Figma's tiles
+    /// are, to those of what's drawn into
+    pub from_page: Affine,
     /// The only parts of the view shown of it, the rest of which is drawn as
     /// it takes least. All of it if there are none
     pub parts: Vec<kurbo::Rect>,
@@ -5496,7 +5499,18 @@ impl<'a> Encoder<'a> {
                     // though it's blurred at a finer level than other blurs
                     // are, see `glass_level`
                     let shrink = if blurs { shrink(sigma.0.max(sigma.1)) } else { 1 } << plan.coarser;
-                    let s = shrink as f64;
+                    let off_grid = frame.as_coeffs()[..4].iter().any(|v| (v - v.round()).abs() > 1e-6);
+                    // What's under glass is in pixels as big as Figma has it
+                    // in, which it's seen from between
+                    let pixel = match filter {
+                        Filter::Glass { space, look, .. } if shrink == 1 => {
+                            // Of what's drawn into, for each of the view's
+                            let own = stretch(plan.from_page);
+                            look.pixel(stretch(t * *space) / own, blurred / own).map(|pixel| own * pixel)
+                        }
+                        _ => None,
+                    };
+                    let s = pixel.unwrap_or(shrink as f64);
                     // Blurred at a level, averaged in blocks of the slot's
                     // pixels from its corner, so its corner's put on a grid of
                     // them from the effect's, the same for every tile and
@@ -5509,17 +5523,27 @@ impl<'a> Encoder<'a> {
                         _ => blur_level((blurred / s) as f32),
                     };
                     let g = s * (1u32 << level) as f64;
-                    let off_grid = frame.as_coeffs()[..4].iter().any(|v| (v - v.round()).abs() > 1e-6);
                     let corner = tf * kurbo::Point::new(area.x0, area.y0);
                     let corner = if off_grid { corner } else { kurbo::Point::new(corner.x.floor(), corner.y.floor()) };
                     // `rect` from a corner on a grid of `g` from the effect's,
                     // in pixels `s` of the view's each
-                    let on_grid = |rect: kurbo::Rect, g: f64, s: f64| {
+                    let from = |corner: kurbo::Point, rect: kurbo::Rect, g: f64, s: f64| {
                         let (gx, gy) = (corner.x.rem_euclid(g), corner.y.rem_euclid(g));
                         let (left, top) = (((rect.x0 - gx) / g).floor() * g + gx, ((rect.y0 - gy) / g).floor() * g + gy);
                         (left, top, ((rect.x1 - left) / s).ceil() as i32, ((rect.y1 - top) / s).ceil() as i32)
                     };
-                    let (left, top, width, height) = on_grid(region, g, s);
+                    let on_grid = |rect: kurbo::Rect, g: f64, s: f64| from(corner, rect, g, s);
+                    // As big as Figma's, they're from the middle of the tile
+                    // of its the effect's middle is in, and its next ones are
+                    // on the same grid or half of one off it
+                    let (left, top, width, height) = match pixel.filter(|_| !off_grid) {
+                        Some(_) => {
+                            let middle = (plan.from_page.inverse() * frame * tf * area.center()).to_vec2() / FIGMA_TILE;
+                            let middle = (middle.floor() + kurbo::Vec2::new(0.5, 0.5)) * FIGMA_TILE;
+                            from(frame.inverse() * plan.from_page * middle.to_point(), region, g, s)
+                        }
+                        None => on_grid(region, g, s),
+                    };
                     // Glass, at the view's pixels where it shows and a little
                     // around, for its image to be taken from between them,
                     // and its shape for how high it is and for its bevel, each
@@ -5557,8 +5581,10 @@ impl<'a> Encoder<'a> {
                         }
                         _ => None,
                     };
-                    let f = 1.0 / shrink as f64;
+                    let f = 1.0 / s;
                     let sigma = (sigma.0 * f, sigma.1 * f);
+                    // Figma's blur takes nothing from pixels as far as it reaches
+                    let sigma = if pixel.is_some() && REACH * sigma.0.max(sigma.1) <= 1.0 { (0.0, 0.0) } else { sigma };
                     if depth >= BLUR_DEPTH {
                         Plan::patch(encoding, effect, nothing(), Affine::IDENTITY);
                         continue;
@@ -5665,7 +5691,7 @@ impl<'a> Encoder<'a> {
                             // Glass shows none of what it's over as it is, so where
                             // what's bent into it is see-through, it's the page
                             let page = plan.page.map_or([0.0; 4], |page| *page.as_array());
-                            SlotEffect::Glass(Glass { to_layer, to_slot: [c[0], c[1], c[2], c[3]].map(|v| v as f32), page, shape, look: GlassLook { light: [cos as f32, sin as f32], ..look.clone() }, nested: depth > 0, past: *past, out, under })
+                            SlotEffect::Glass(Glass { to_layer, to_slot: [c[0], c[1], c[2], c[3]].map(|v| v as f32), page, shape, look: GlassLook { light: [cos as f32, sin as f32], ..look.clone() }, nested: depth > 0, past: *past, out, under, exact: pixel.is_some() })
                         }
                     };
                     let drawn_before = self.drawn.len();
@@ -5673,7 +5699,10 @@ impl<'a> Encoder<'a> {
                     #[cfg(test)]
                     let drew_before = self.drew.len();
                     let was = std::mem::replace(&mut self.leaving, hidden);
+                    let from_page = plan.from_page;
+                    plan.from_page = Affine::translate((x as f64, y as f64)) * Affine::scale(f) * Affine::translate((-left, -top)) * frame.inverse() * from_page;
                     self.put(plan, effects, source.encoding_mut(), to_slot, slot, depth + 1)?;
+                    plan.from_page = from_page;
                     self.leaving = was;
                     if hidden {
                         Plan::patch(encoding, effect, nothing(), Affine::IDENTITY);
@@ -5696,7 +5725,7 @@ impl<'a> Encoder<'a> {
                             // To a 1024th of a pixel, as where it's placed
                             // comes out a little otherwise from each part
                             let round = |v: f64| (v * 1024.0).round() as i64;
-                            (hash, to_slot.as_coeffs().map(round), [x, y, width, height], clamp.map(|clamp| [clamp.x0, clamp.y0, clamp.x1, clamp.y1].map(round)), round(sigma.0), round(sigma.1), shrink).hash(key);
+                            (hash, to_slot.as_coeffs().map(round), [x, y, width, height], clamp.map(|clamp| [clamp.x0, clamp.y0, clamp.x1, clamp.y1].map(round)), round(sigma.0), round(sigma.1), round(s)).hash(key);
                             lens.map(|(out, to_out, ..)| (out, to_out.as_coeffs().map(round))).hash(key);
                             shape.map(|shapes| shapes.map(|(slot, from, _)| (slot, from.map(|v| round(v as f64))))).hash(key);
                             plan.page.map(packed).filter(|_| effects.iter().any(|effect| matches!(effect.kind, Kind::Page { .. }))).hash(key);
@@ -5726,7 +5755,7 @@ impl<'a> Encoder<'a> {
                     // Glass is drawn from its own slot
                     let (image, back) = match lens {
                         Some((out, _, _, (ol, ot, o))) => (slot_image(out[2], out[3]), *turn * tf.inverse() * Affine::translate((ol, ot)) * Affine::scale(o)),
-                        None => (slot_image(width, height), *turn * tf.inverse() * Affine::translate((left, top)) * Affine::scale(shrink as f64)),
+                        None => (slot_image(width, height), *turn * tf.inverse() * Affine::translate((left, top)) * Affine::scale(s)),
                     };
                     let clamp = clamp.map(|clamp| {
                         let clamp = in_slot.transform_rect_bbox(clamp);

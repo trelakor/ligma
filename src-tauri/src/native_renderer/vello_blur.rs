@@ -31,7 +31,8 @@ struct Blur {
     clamped: u32,
     // Blurred, noise over it, or grain
     kind: u32,
-    // Noise's kind: multitone, monotone or duotone
+    // Noise's kind: multitone, monotone or duotone. Of a blur, 1 where it's of
+    // its pixels alone, as they're as big as Figma's
     noise: u32,
     density: f32,
     // Grain alone: 1 where it's kept to what's drawn's outline, 2 where
@@ -168,11 +169,11 @@ fn down(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) groups: 
 }
 
 // Weighted as Figma's blurs are, less evenly from the middle to `reach`
-fn tent(p: vec2<i32>, rect: vec4<i32>, step: vec2<i32>, reach: f32) -> vec4<f32> {
+fn tent(p: vec2<i32>, rect: vec4<i32>, step: vec2<i32>, reach: f32, exact: u32) -> vec4<f32> {
     var sum = load(rect, p);
     // Narrower than its neighbors are apart, as much of them as spreads it as
     // far as the whole of it would, rather than none at all
-    if reach < 1.2 {
+    if reach < 1.2 && exact == 0u {
         let w = reach * reach / (12.0 - 2.0 * reach * reach);
         return (sum + (load(rect, p + step) + load(rect, p - step)) * w) / (1.0 + 2.0 * w);
     }
@@ -207,7 +208,7 @@ fn horizontal(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) gr
     if !a.ok || any(a.p >= a.blur.work.zw) {
         return;
     }
-    textureStore(work_out, a.blur.work.xy + a.p, tent(a.p, a.blur.work, vec2(1, 0), a.blur.reach.x));
+    textureStore(work_out, a.blur.work.xy + a.p, tent(a.p, a.blur.work, vec2(1, 0), a.blur.reach.x, a.blur.noise));
 }
 
 @compute @workgroup_size(16, 16)
@@ -216,7 +217,7 @@ fn vertical(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) grou
     if !a.ok || any(a.p >= a.blur.work.zw) {
         return;
     }
-    textureStore(work_out, a.blur.work.xy + a.p, tent(a.p, a.blur.work, vec2(0, 1), a.blur.reach.y));
+    textureStore(work_out, a.blur.work.xy + a.p, tent(a.p, a.blur.work, vec2(0, 1), a.blur.reach.y, a.blur.noise));
 }
 
 // Figma's fractal noise, as draw.rs's FBM: gradient noise on a grid hashed
@@ -373,13 +374,18 @@ fn fbm(what: u32, q: vec2<f32>) -> vec4<f32> {
 // Where Figma takes noise and grain in a pixel, from its middle
 const SAMPLES: u32 = 16u;
 fn sample_at(i: u32) -> vec2<f32> {
-    let quarter = vec2(f32(i & 1u), f32((i >> 1u) & 1u)) * 0.5 - 0.25;
+    let at = quarter(i);
     switch i >> 2u {
-        case 0u: { return quarter + vec2(-0.0625, -0.1875); }
-        case 1u: { return quarter + vec2(0.1875, -0.0625); }
-        case 2u: { return quarter + vec2(-0.1875, 0.0625); }
-        default: { return quarter + vec2(0.0625, 0.1875); }
+        case 0u: { return at + vec2(-0.0625, -0.1875); }
+        case 1u: { return at + vec2(0.1875, -0.0625); }
+        case 2u: { return at + vec2(-0.1875, 0.0625); }
+        default: { return at + vec2(0.0625, 0.1875); }
     }
+}
+
+// The middle of the quarter of a pixel that place is in, from the pixel's
+fn quarter(i: u32) -> vec2<f32> {
+    return vec2(f32(i & 1u), f32((i >> 1u) & 1u)) * 0.5 - 0.25;
 }
 
 fn band(v: f32, upper: bool, density: f32) -> f32 {
@@ -715,6 +721,18 @@ struct Bent {
     sheen: f32,
 }
 
+// Whether glass bends what's under it so far that Figma draws that at twice the
+// view's pixels, as `GlassLook::deep`
+fn deep(g: Glass) -> bool {
+    return g.intensity * g.distance >= 10.0;
+}
+
+// Whether what's under it is in pixels as big as Figma has them, which it's
+// taken from between at each quarter of a pixel of the view
+fn as_figma(g: Glass) -> bool {
+    return (g.ways & 4u) != 0u;
+}
+
 // How much of a shape of glass is there at `here`, blurred as its bevel.
 // Where glass bends far, Figma's light is as if it had this at twice the view's
 // pixels, as it has what's under it, where that of a bevel only a pixel or two
@@ -722,7 +740,7 @@ struct Bent {
 // more, so it's made steeper instead, by what comes nearest Figma's pictures
 fn there(g: Glass, here: vec2<f32>) -> f32 {
     let a = blurred(g.edge, g.edge_level, beveled(g, here)).a;
-    if g.intensity * g.distance < 10.0 {
+    if !deep(g) {
         return a;
     }
     let wide = max(g.bevel * length(g.to_slot.xy), 0.6);
@@ -897,6 +915,10 @@ fn glass(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) groups:
         if edge {
             at_fine = atomicAdd(&fine_count, 1u);
             fine[at_fine] = index;
+        } else if as_figma(g) {
+            for (var i = 0u; i < 4u; i += 1u) {
+                c += 0.25 * through(a.blur, g, here + quarter(i), middle);
+            }
         } else {
             c = through(a.blur, g, here, middle);
         }
@@ -919,7 +941,7 @@ fn glass(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) groups:
         let first = (index % lanes) * each;
         for (var i = first; i < first + each; i += 1u) {
             let p = there + sample_at(i);
-            let one = through(a.blur, g, p, bend(g, p));
+            let one = through(a.blur, g, select(p, there + quarter(i), as_figma(g)), bend(g, p));
             all += one;
             if !past {
                 within += one;
@@ -1002,6 +1024,8 @@ pub struct Glass {
     /// their corners: how many of those to one of `out`, and where `out`'s
     /// corner is
     pub under: [f32; 3],
+    /// Whether those are as big as Figma has them, see `GlassLook::pixel`
+    pub exact: bool,
 }
 
 /// How far glass's shape is blurred for its bevel at least, in the view's
@@ -1011,6 +1035,10 @@ pub struct Glass {
 /// zoomed out, the lit edge is thinner than a pixel and shows dotted, only
 /// where the pixels along it are part covered, where Figma's is whole
 const LEAST_BEVEL: f32 = 0.6;
+
+/// How many of the view's pixels wide the tiles Figma draws its canvas in are,
+/// from the page's origin
+pub const FIGMA_TILE: f64 = 256.0;
 
 /// What glass looks like, wherever it's drawn
 #[derive(Clone)]
@@ -1049,6 +1077,24 @@ impl GlassLook {
             bevel: number(ext.bevel_size),
             dispersion: number(ext.chromatic_aberration).max(0.0),
         }
+    }
+
+    /// Whether it bends what's under it so far that Figma draws that finer.
+    /// Told from its canvas with only that changed: at 9 it doesn't yet, at 10
+    /// it does, whatever the zoom
+    pub fn deep(&self) -> bool {
+        self.intensity * self.distance >= 10.0
+    }
+
+    /// How many of the view's pixels one of what's under it is in Figma, where
+    /// it's `stretch` pixels to a unit and blurred `reach` of them: a little
+    /// over one. It draws each tile of its canvas smaller, for what this is
+    /// blurred and bent from past the tile's edge to be in it too, and rounds
+    /// that to half a pixel. None where it's drawn finer, which ours isn't
+    pub fn pixel(&self, stretch: f64, reach: f64) -> Option<f64> {
+        let past = reach + (self.intensity * self.distance) as f64 * stretch;
+        let across = FIGMA_TILE * FIGMA_TILE / (FIGMA_TILE + 2.0 * past);
+        (!self.deep()).then(|| FIGMA_TILE / ((2.0 * across).round() / 2.0).max(1.0))
     }
 
     /// Whether its corners are all the same
@@ -1096,9 +1142,9 @@ impl Effect {
             Self::Blur { page } => (0, vec![page]),
             Self::Noise { to_effect, frequency, center, kind, density, color, secondary, octaves } => (1 + *kind as u8, vec![to_effect, frequency, center, std::slice::from_ref(density), color, secondary, octaves]),
             Self::Grain { to_effect, frequency, center, push, clipped, blurred, octaves } => (8 + *clipped as u8 + 2 * *blurred as u8, vec![to_effect, frequency, center, push, octaves]),
-            Self::Glass(Glass { to_layer, to_slot, page, look, nested, past, .. }) => {
+            Self::Glass(Glass { to_layer, to_slot, page, look, nested, past, exact, .. }) => {
                 let look = [&look.half_size[..], &look.radii, &look.smoothings, &look.light].into_iter().chain([&look.strength, &look.splay, &look.distance, &look.intensity, &look.bevel, &look.dispersion].map(std::slice::from_ref));
-                (16 + *nested as u8 + 2 * *past as u8, [&to_layer[..], to_slot, page].into_iter().chain(look).collect())
+                (16 + *nested as u8 + 2 * *past as u8 + 4 * *exact as u8, [&to_layer[..], to_slot, page].into_iter().chain(look).collect())
             }
         };
         std::iter::once(kind as f32).chain(numbers.concat())
@@ -1406,7 +1452,7 @@ impl Blurrer {
                 let none = ([0.0; 6], [0.0; 2], [0.0; 2]);
                 let (kind, noise, density, clipped, (to_effect, frequency, center), color, secondary, push) = match &job.effect {
                     Effect::Blur { page } => (0u32, 0u32, 0.0f32, 0u32, none, *page, [0.0; 4], [0.0; 4]),
-                    Effect::Glass(_) => (0, 0, 0.0, 0, none, [0.0; 4], [0.0; 4], [0.0; 4]),
+                    Effect::Glass(glass) => (0, (own && glass.exact) as u32, 0.0, 0, none, [0.0; 4], [0.0; 4], [0.0; 4]),
                     Effect::Noise { to_effect, frequency, center, kind, density, color, secondary, .. } => (1, *kind, *density, 0, (*to_effect, *frequency, *center), *color, *secondary, [0.0; 4]),
                     Effect::Grain { to_effect, frequency, center, push, clipped, blurred, .. } => (2, 0, 0.0, if *clipped { 1 + *blurred as u32 } else { 0 }, (*to_effect, *frequency, *center), [0.0; 4], [0.0; 4], *push),
                 };
@@ -1423,7 +1469,7 @@ impl Blurrer {
                     infos.extend(v.to_le_bytes());
                 }
             }
-            if let Effect::Glass(Glass { to_layer, to_slot, page, look, shape, nested, past, out, under }) = &job.effect {
+            if let Effect::Glass(Glass { to_layer, to_slot, page, look, shape, nested, past, out, under, exact }) = &job.effect {
                 let numbers = to_layer.iter().chain(&look.half_size).chain(to_slot).chain(&look.radii).chain(&look.smoothings).chain(&look.light);
                 for v in numbers.chain(&[look.strength, look.splay, look.distance, look.intensity, look.bevel, look.dispersion]) {
                     glasses.extend(v.to_le_bytes());
@@ -1431,7 +1477,7 @@ impl Blurrer {
                 let kind = if shape.is_some() { 2 } else { !look.even() as u32 };
                 let part = |i: usize| parts.get(i).zip(works.get(i)).map_or((0, [0; 4]), |((_, _, level), work)| (*level, *work));
                 let ((height_level, height), (edge_level, edge)) = (part(1), part(2));
-                for v in [kind, height_level, edge_level, *nested as u32 + 2 * *past as u32].into_iter().chain(height).chain(edge) {
+                for v in [kind, height_level, edge_level, *nested as u32 + 2 * *past as u32 + 4 * *exact as u32].into_iter().chain(height).chain(edge) {
                     glasses.extend(v.to_le_bytes());
                 }
                 for v in page {

@@ -1231,6 +1231,21 @@ const SCENES = {
     });
   },
 
+  // Stripes under glass, for how Figma sees between the pixels of what's under
+  // it: a row not bent, one a little blurred, one bent a little, one bent far
+  // and one both, each at five heights
+  async striped_glass() {
+    let seed = 7; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+    const S = []; let at = 0; while (at < 120) { const h = Math.round((2 + rnd() * 7) * 4) / 4; S.push([at, Math.min(h, 120 - at), Math.round(rnd() * 255) / 255]); at += h; }
+    const stripes = (p, x, y) => { for (const [t, h, g] of S) rect(p, x, y + t, 140, h, solid(g, g, g)); };
+    const glass = (more) => ({ type: "GLASS", visible: true, lightIntensity: 0, lightAngle: 45, refraction: 0, depth: 1, dispersion: 0, radius: 0, splay: 0, ...more });
+    const c = (top, h, more) => (x, y, p) => { stripes(p, x, y); rect(p, x + 20, y + top, 100, h, [], { effects: [glass(more)] }); };
+    const deep = { refraction: 1, depth: 18 }, soft = { radius: 3 };
+    const T = [[20, 80], [20.5, 80], [21, 78], [22, 71.3], [23.7, 63]], out = {};
+    [{}, soft, { refraction: 1, depth: 5 }, deep, { ...deep, ...soft }].forEach((more, r) => T.forEach(([t, h], i) => { out[`r${r}c${i}`] = c(t, h, more); }));
+    await cells(out);
+  },
+
   // Patterns where other paints go, and with what else a layer can have
   async patterned() {
     const p = figma.currentPage;

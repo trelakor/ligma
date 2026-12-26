@@ -5451,6 +5451,8 @@ impl Painter {
                 // where they meet along its edge
                 let mut open: Vec<super::tree::Clip> = Vec::new();
                 let view = vello::kurbo::Affine::translate((-from_x, -from_y)) * vello::kurbo::Affine::scale(px as f64);
+                // On whole pixels, as Figma's tiles are
+                plan.from_page = vello::kurbo::Affine::translate((-from_x.round(), -from_y.round()));
                 let clip_to = |scene: &mut vello::Scene, open: &mut Vec<super::tree::Clip>, wanted: &[&super::tree::Clip]| {
                     let same = open.iter().zip(wanted).take_while(|(open, wanted)| *open == **wanted).count();
                     while open.len() > same {

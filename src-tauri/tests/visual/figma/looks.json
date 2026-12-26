@@ -212,5 +212,10 @@
  "patterned-x1": [0, 0, 1.0, 820, 720],
  "patterned-x2": [0, 0, 2.0, 1640, 1440],
  "patterned-half": [0, 0, 0.5, 410, 360],
- "patterned-small": [0, 0, 0.37, 370, 370]
+ "patterned-small": [0, 0, 0.37, 370, 370],
+ "striped_glass-x1": [0, 0, 1.0, 820, 720],
+ "striped_glass-x2": [0, 0, 2.0, 1640, 1440],
+ "striped_glass-half": [0, 0, 0.5, 410, 360],
+ "striped_glass-small": [0, 0, 0.37, 370, 370],
+ "striped_glass-tiny": [0, 0, 0.2, 180, 180]
 }
