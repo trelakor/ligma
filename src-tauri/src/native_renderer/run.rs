@@ -806,6 +806,14 @@ fn shown(ctx: &Ctx, label: &str) -> bool {
     crate::tabs::is_active_tab(&ctx.app, label) || crate::tabs::in_split(&ctx.app, label)
 }
 
+/// Of the tab handing over frames and those `parked`, whose canvases Figma's
+/// renderer leaves to Ligma, those that are `shown` though it's `active` that
+/// Ligma draws, or none, for Figma to draw again: moved to another window, or
+/// in a split whose other half is focused. They'd show no canvas
+fn left_showing(framing: Option<&str>, parked: &[String], active: Option<&str>, shown: impl Fn(&str) -> bool) -> Vec<String> {
+    framing.into_iter().chain(parked.iter().map(String::as_str)).filter(|tab| Some(*tab) != active && shown(tab)).map(str::to_string).collect()
+}
+
 /// Has tab `webview`, left hidden, draw nothing till it's shown and drawn
 /// again: Figma's renderer isn't handed it, which would load its whole
 /// scene and images again, but let go of what it holds
@@ -1302,7 +1310,17 @@ fn sync(ctx: Arc<Ctx>) {
         }
         let_go_of_closed(&crate::tabs::open_files(&ctx.app), Instant::now(), CLOSED_MOST);
         pushed().tidy(Instant::now());
-        let Some(file) = crate::tabs::active_file_in(&ctx.app, crate::tabs::MAIN).filter(|file| file.editor == "design") else {
+        let file = crate::tabs::active_file_in(&ctx.app, crate::tabs::MAIN).filter(|file| file.editor == "design");
+        let framing = ctx.framing.lock().unwrap().as_ref().map(|(tab, _)| tab.clone());
+        let parked = ctx.parked.lock().unwrap().clone();
+        for tab in left_showing(framing.as_deref(), &parked, file.as_ref().map(|file| file.webview.label()), |tab| shown(&ctx, tab)) {
+            if framing.as_ref() == Some(&tab) {
+                stop_framing(&ctx, Stop::Left);
+            } else {
+                release_tab(&ctx, &tab, false);
+            }
+        }
+        let Some(file) = file else {
             set_status("Open a Figma Design file");
             *ctx.webview.lock().unwrap() = None;
             mirrored = None;
@@ -3564,6 +3582,31 @@ mod ring {
             assert!(matches!(&came[..], [Part::Frame(body), Part::Drew(seq, at, true)] if *body == frame && body.capacity() < frame.len() + 16 && (*seq, *at) == (i as u64, 2.5)));
             assert!(!take_parts(base, capacity, &mut partial, |_| panic!("nothing was sent")));
         }
+    }
+}
+
+#[cfg(test)]
+mod other_tabs {
+    use super::*;
+
+    /// A canvas Figma's renderer leaves to Ligma is Figma's again wherever
+    /// it's shown and Ligma doesn't draw it
+    #[test]
+    fn shown_elsewhere_are_let_go_of() {
+        let parked = ["parked".to_string(), "other".to_string()];
+        let left = |framing, active, shown: &[&str]| left_showing(framing, &parked, active, |tab| shown.contains(&tab));
+        let none: [&str; 0] = [];
+        // Drawn, with the others hidden
+        assert_eq!(left(Some("drawn"), Some("drawn"), &["drawn"]), none);
+        // In a split whose other half, a FigJam file, is focused, or moved to
+        // another window with Home left
+        assert_eq!(left(Some("drawn"), None, &["drawn", "board"]), ["drawn"]);
+        // One hidden before, moved to a window of its own beside it
+        assert_eq!(left(Some("drawn"), Some("drawn"), &["drawn", "parked"]), ["parked"]);
+        // Hidden behind Home, it carries on from where it was
+        assert_eq!(left(Some("drawn"), None, &["home"]), none);
+        // Parked and about to be drawn again
+        assert_eq!(left(Some("drawn"), Some("parked"), &["parked"]), none);
     }
 }
 
