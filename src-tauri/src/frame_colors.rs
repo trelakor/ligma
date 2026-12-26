@@ -372,7 +372,7 @@ const PAGE_JS: &str = r##"(() => {
   };
   const observer = new MutationObserver(queue);
   const watch = () => {
-    const found = state.on ? document.querySelector('[data-testid="objects-panel"]') : null;
+    const found = state.on ? window.__ligmaDom.find('[data-testid="objects-panel"]') : null;
     if (found === panel) return;
     observer.disconnect();
     panel = found;

@@ -51,6 +51,7 @@ const PAGE_JS: &str = r##"(() => {
     if (stored?.rev > state.rev) state = stored;
   } catch {}
   const MAC = navigator.userAgent.includes("Mac");
+  const dom = window.__ligmaDom;
   // Figma's names for the sliders, in the picker's order
   const FILTERS = ["exposure", "contrast", "saturation", "temperature", "tint", "highlights", "shadows"];
   const LABELS = ["Exposure", "Contrast", "Saturation", "Temperature", "Tint", "Highlights", "Shadows"];
@@ -300,7 +301,8 @@ const PAGE_JS: &str = r##"(() => {
     (event) => {
       const figma = state.on && api();
       if (!figma) return;
-      if (adjustments()?.contains(event.target)) {
+      // Never on Figma's canvas, where most are, and the look goes over the page
+      if (!event.target.closest?.(".gpu-view-content") && adjustments()?.contains(event.target)) {
         stop(event);
         openMenu(openPaint());
         return;
@@ -318,12 +320,21 @@ const PAGE_JS: &str = r##"(() => {
   // the menu. Not for videos, which share the picker but have no sliders
   const PICKER = '[data-testid="paint-picker-v2-modal"]';
   const BUTTONS = '[class*="image_settings_modal--settingsButtons"]';
+  // Figma's newer picker doesn't name them: they end the row above the image
+  const PREVIEW = '[class*="image_settings_modal--imageContainer--"]';
+  const buttonsOf = (picker) => {
+    const named = picker.querySelector(BUTTONS);
+    if (named) return named;
+    const row = picker.querySelector(PREVIEW)?.previousElementSibling;
+    const last = [...(row?.querySelectorAll("button[data-tooltip]:not([data-ligma-adjustments])") ?? [])].at(-1);
+    return last?.closest("span")?.parentElement ?? null;
+  };
   const STROKE = 'stroke="var(--fpl-icon-color, var(--color-icon))"';
   const ICON = `<svg width="24" height="24" fill="none" viewBox="0 0 24 24"><path ${STROKE} d="M6 9h6.5m3 0H18M6 15h2.5m3 0H18"/><circle ${STROKE} cx="14" cy="9" r="1.5"/><circle ${STROKE} cx="10" cy="15" r="1.5"/></svg>`;
   const addButton = () => {
-    const picker = document.querySelector(PICKER);
-    const buttons = picker?.querySelector('fieldset[value="IMAGE"]') && picker.querySelector(BUTTONS);
-    const ours = document.querySelector("[data-ligma-adjustments]");
+    const picker = dom.find(PICKER);
+    const buttons = picker?.querySelector('fieldset[value="IMAGE"]') && buttonsOf(picker);
+    const ours = dom.find("[data-ligma-adjustments]");
     if (ours && (!state.on || !buttons?.contains(ours))) ours.parentElement.remove();
     if (!state.on || !buttons || buttons.querySelector("[data-ligma-adjustments]")) return;
     const rotate = buttons.querySelector("button");
@@ -363,9 +374,9 @@ const PAGE_JS: &str = r##"(() => {
   };
   const BAR_LABELS = { copy: "Copy adjustments", paste: "Paste adjustments" };
   const addBarButtons = () => {
-    const bar = document.querySelector(BAR);
-    for (const ours of document.querySelectorAll("[data-ligma-adjustments-bar]")) {
-      if (ours.parentElement !== bar) ours.remove();
+    const bar = dom.find(BAR);
+    if (dom.find("[data-ligma-adjustments-bar]")) {
+      for (const ours of document.querySelectorAll("[data-ligma-adjustments-bar]")) if (ours.parentElement !== bar) ours.remove();
     }
     if (!bar) return;
     const figma = state.on && state.bar !== false && api();
@@ -409,16 +420,7 @@ const PAGE_JS: &str = r##"(() => {
     addBarButtons();
   };
 
-  // `document`, not its <html>: WebView2 runs this before there is one
-  let queued = false;
-  new MutationObserver(() => {
-    if (queued) return;
-    queued = true;
-    requestAnimationFrame(() => {
-      queued = false;
-      decorate();
-    });
-  }).observe(document, { childList: true, subtree: true });
+  dom.changed(decorate);
 
   // From Ligma: a pick from the menu, and the setting when it changes
   window.__ligmaImageAdjustments = {

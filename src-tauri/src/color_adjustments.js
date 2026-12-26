@@ -3504,9 +3504,9 @@
   };
 
   const decorate = () => {
-    const picker = document.querySelector(PICKER);
-    const figma = state.on && api();
-    const onImage = !!figma && !!picker?.querySelector('fieldset[value="IMAGE"]');
+    const picker = window.__ligmaDom.find(PICKER);
+    const figma = state.on && picker && api();
+    const onImage = !!figma && !!picker.querySelector('fieldset[value="IMAGE"]');
     const box = !onImage ? null : ui?.box?.isConnected && picker.contains(ui.box) ? ui.box : figmaSliders(picker);
     const at = box ? openPaint() : null;
     const nowKey = at ? key(figma, at) : null;
@@ -3720,7 +3720,7 @@
 
   // Figma's page changes all the time, so with the section open it's
   // looked at a few times a second at most; Ligma's own changes show it
-  // themselves
+  // themselves. With no picker and nothing left of one, there's nothing to do
   let queued = false;
   let lastRun = 0;
   const run = () => {
@@ -3731,7 +3731,7 @@
     } catch {}
   };
   new MutationObserver((records) => {
-    if (queued || records.every((record) => record.target.closest?.("[data-ligma-color]"))) return;
+    if (queued || (!ui && !pending.size && !window.__ligmaDom.find(PICKER)) || records.every((record) => record.target.closest?.("[data-ligma-color]"))) return;
     queued = true;
     const wait = ui ? lastRun + 150 - performance.now() : 0;
     if (wait > 0) setTimeout(() => requestAnimationFrame(run), wait);

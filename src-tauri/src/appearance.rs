@@ -142,6 +142,7 @@ const PAGE_JS: &str = r##"(() => {
     }
   };
   const menuObserver = new MutationObserver((records) => {
+    if (window.__ligmaDom && !window.__ligmaDom.find(MENU)) return;
     for (const record of records) {
       for (const node of record.addedNodes) if (node.nodeType === Node.ELEMENT_NODE) markMenus(node);
     }
@@ -481,7 +482,7 @@ const PAGE_JS: &str = r##"(() => {
   // Home's Design, FigJam and Slides buttons draw their icons, white on the
   // product's color, in the menus' icon color, which light menus above
   // turn dark. They stay white, as in Figma
-  const PRODUCT_ICONS = '[data-preferred-theme="light"] :is([data-testid="file-icon"], [data-testid="plus-icon"]) { --color-icon: #ffffff !important; }';
+  const PRODUCT_ICONS = '[data-preferred-theme="light"] [data-testid="file-icon"], [data-preferred-theme="light"] [data-testid="plus-icon"] { --color-icon: #ffffff !important; }';
   const render = () => {
     if (current) style.textContent = [css("light", current.light), css("dark", current.dark), ...menuRules, SEAM, PRODUCT_ICONS].join("\n");
   };

@@ -64,8 +64,9 @@ pub const PAGE_JS: &str = r##"(() => {
       return null;
     }
   };
+  const dom = window.__ligmaDom;
   // Drawn, and no longer loading
-  const ready = () => !!document.querySelector("canvas") && !document.querySelector('[class*="progress_bar--"]') && !!api();
+  const ready = () => !!dom.find("canvas") && !dom.find('[class*="progress_bar--"]') && !!api();
 
   // Draw mode drops `viewport` from the address and fits the page in the
   // window instead. So the canvas goes where it asked as soon as Figma's
@@ -100,6 +101,8 @@ pub const PAGE_JS: &str = r##"(() => {
   let key = null;
   let readySince = 0;
   let last = null;
+  // The canvas and address when they were last seen to agree
+  let kept = [];
   const keep = () => {
     const current = fileKey();
     if (current !== key) {
@@ -113,12 +116,14 @@ pub const PAGE_JS: &str = r##"(() => {
     readySince ||= Date.now();
     if (Date.now() - readySince < 1000) return;
     const figma = api();
-    let page, viewport;
+    let now, page, viewport;
     try {
       const { x, y } = figma.viewport.bounds;
       const zoom = figma.viewport.zoom;
+      now = [x, y, zoom, figma.currentPage.id, location.href];
+      if (now.every((value, i) => value === kept[i])) return;
       if (![x, y, zoom].every(Number.isFinite) || zoom <= 0) return;
-      page = figma.currentPage.id.replaceAll(":", "-");
+      page = now[3].replaceAll(":", "-");
       viewport = `${Math.round(-x * zoom)},${Math.round(-y * zoom)},${Number(zoom.toFixed(4))}`;
     } catch {
       return;
@@ -130,6 +135,7 @@ pub const PAGE_JS: &str = r##"(() => {
       url.searchParams.set("viewport", viewport);
       history.replaceState(history.state, "", url);
     }
+    kept = [...now.slice(0, 4), location.href];
     const state = JSON.stringify([current, page, viewport, mode]);
     if (state === last) return;
     last = state;
@@ -144,7 +150,7 @@ pub const PAGE_JS: &str = r##"(() => {
     } catch {}
   };
 
-  setInterval(() => document.visibilityState === "visible" && keep(), EVERY);
+  setInterval(() => document.visibilityState === "visible" && !dom.moving() && keep(), EVERY);
   document.addEventListener("visibilitychange", () => document.visibilityState === "hidden" && keep());
   addEventListener("pagehide", keep);
 })()"##;

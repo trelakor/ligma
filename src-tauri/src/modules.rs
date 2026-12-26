@@ -17,9 +17,22 @@
 ///   are; `patch.loaded(exports, React)` sees them once it has run. `React`
 ///   is what the module imports, or null. `patch.source(source)` instead
 ///   rewrites the module's code before it runs, for what isn't exported;
-///   if it throws or the code doesn't parse, the module runs as it was
+///   if it throws or the code doesn't parse, the module runs as it was.
+///   Patches that take the same module all apply, rewrites first. One
+///   with `many` takes every module it matches, not only the first
 /// - `arrived(match)` says whether a module `match` accepts has already
 ///   loaded, so it's too late to patch it
+/// - `take(markers)` keeps, in the map `taken`, the exports of the first
+///   module with each of these texts in it, as Figma runs it. For what's
+///   only read of modules Figma runs as it starts, where `look` came to
+///   them seconds later, or not for as long as the page was busy
+/// - `look(visit)` is for what's only read, found in the modules loaded so
+///   far: `visit(source, id, require)` has each once, or again if it gives
+///   `false`. `soon()` goes through those not visited yet a few
+///   milliseconds at a time while the page is idle, as going through all of
+///   them at once, 52 MB of source, froze it for 10 ms a text looked for,
+///   just as a file opened. `now()` does go through them at once, for what
+///   can't wait, as a click
 pub const PAGE_JS: &str = r##"(() => {
   if (location.hostname !== "www.figma.com" || window.top !== window || window.__ligmaModules) return;
   const GLOBAL = "rspackChunk_figma_web_bundler";
@@ -99,10 +112,20 @@ pub const PAGE_JS: &str = r##"(() => {
       const factory = modules[id];
       if (typeof factory !== "function") continue;
       const source = Function.prototype.toString.call(factory);
-      const patch = patches.find((patch) => !patch.done && patch.match(source));
-      if (!patch) continue;
-      patch.done = true;
-      modules[id] = patch.source ? rewrite(factory, patch, source) : wrapFactory(factory, patch, source);
+      const matched = patches.filter((patch) => !patch.done && patch.match(source));
+      if (!matched.length) continue;
+      // Rewrites first, as they need the factory's own source
+      matched.sort((a, b) => !!b.source - !!a.source);
+      let next = factory;
+      let nextSource = source;
+      for (const patch of matched) {
+        patch.done = !patch.many;
+        if (patch.source) {
+          next = rewrite(next, patch, nextSource);
+          nextSource = Function.prototype.toString.call(next);
+        } else next = wrapFactory(next, patch, nextSource);
+      }
+      modules[id] = next;
       if (!patches.some((patch) => !patch.done)) return;
     }
   };
@@ -129,11 +152,131 @@ pub const PAGE_JS: &str = r##"(() => {
     });
   };
 
-  window.__ligmaModules = {
-    patch: (more) => {
-      patches.push(...more);
-      if (!hooked) hook();
+  // As WebView2 starts, its network service changes how it verifies
+  // certificates, failing the requests then in flight. Figma's scripts and
+  // styles failed so stay on the page, and the bundler, finding one there,
+  // waits on it, two minutes, its loading screen up and unstyled all that
+  // while. One failing as the page starts loads the page again, once
+  // Only in WebView2, and only for those the page waits on, not those it
+  // fetches ahead
+  const RELOADED = "ligmaReloadedForFailedLoad";
+  let reloaded = true;
+  try {
+    reloaded = !window.chrome?.webview || sessionStorage.getItem(RELOADED);
+    if (reloaded) setTimeout(() => sessionStorage.removeItem(RELOADED), 60000);
+  } catch {}
+  document.addEventListener(
+    "error",
+    (event) => {
+      const element = event.target;
+      const url = element?.tagName === "SCRIPT" ? element.src : element?.tagName === "LINK" && element.rel === "stylesheet" ? element.href : "";
+      if (reloaded || performance.now() > 20000 || !/^https:\/\/(www|static)\.figma\.com\//.test(url ?? "")) return;
+      try {
+        sessionStorage.setItem(RELOADED, "1");
+      } catch {
+        return;
+      }
+      location.reload();
     },
+    true,
+  );
+
+  let loaded = null;
+  const require = () => {
+    if (!loaded) {
+      try {
+        window[GLOBAL]?.push([[Symbol("ligma")], {}, (given) => (loaded = given)]);
+      } catch {}
+    }
+    return loaded?.m ? loaded : null;
+  };
+  // How long a look goes on for at a time, whether the page is idle or has
+  // been busy for `LOOK_WAIT`, and how often it looks for modules come since
+  const LOOK_FOR = 4;
+  const LOOK_BUSY = 2;
+  const LOOK_WAIT = 200;
+  const LOOK_AGAIN = 2000;
+  const SLICE = 3;
+  const look = (visit) => {
+    const seen = new Set();
+    let ids = [];
+    let at = 0;
+    let going = false;
+    let listed = -Infinity;
+    const list = () => {
+      listed = performance.now();
+      ids = Object.keys(require()?.m ?? {}).filter((id) => !seen.has(id));
+      at = 0;
+    };
+    const next = () => {
+      const id = ids[at++];
+      if (seen.has(id)) return;
+      seen.add(id);
+      let again = false;
+      try {
+        again = visit(Function.prototype.toString.call(loaded.m[id]), id, loaded) === false;
+      } catch {}
+      if (again) seen.delete(id);
+    };
+    const later = () => (window.requestIdleCallback ? requestIdleCallback(slice, { timeout: LOOK_WAIT }) : setTimeout(slice, 30));
+    const slice = (deadline) => {
+      const till = performance.now() + (deadline && !deadline.didTimeout ? Math.min(LOOK_FOR, deadline.timeRemaining()) : LOOK_BUSY);
+      while (at < ids.length && performance.now() < till) next();
+      going = at < ids.length;
+      if (going) later();
+    };
+    return {
+      soon: () => {
+        if (going || performance.now() - listed < LOOK_AGAIN) return;
+        list();
+        going = ids.length > 0;
+        if (going) later();
+      },
+      now: () => {
+        list();
+        while (at < ids.length) next();
+      },
+    };
+  };
+
+  // For work that can wait and takes long, as going over a file's layers
+  // does: `room` says whether there's time for more now, and `next` waits for
+  // there to be. A slice is no longer than a frame of a fast screen can
+  // spare even where the page is idle for far longer, as a pan that starts
+  // meanwhile would wait for it
+  const slices = () => {
+    let deadline = null;
+    let began = 0;
+    const left = () => (deadline?.didTimeout === false ? deadline.timeRemaining() : 0);
+    const idle = () => new Promise((resolve) => (window.requestIdleCallback ? requestIdleCallback(resolve, { timeout: 1000 }) : setTimeout(resolve, 50)));
+    // What's come meanwhile goes first
+    const turn = () => new Promise((resolve) => (window.scheduler?.postTask ? scheduler.postTask(resolve, { priority: "background" }) : setTimeout(resolve)));
+    return {
+      room: () => {
+        const took = performance.now() - began;
+        return deadline?.didTimeout === false ? took < SLICE && deadline.timeRemaining() > 1 : took < LOOK_BUSY;
+      },
+      next: async () => {
+        if (left() > 2 * SLICE) await turn();
+        else deadline = await idle();
+        began = performance.now();
+      },
+      took: () => performance.now() - began,
+    };
+  };
+
+  const patch = (more) => {
+    patches.push(...more);
+    if (!hooked) hook();
+  };
+  const taken = new Map();
+
+  window.__ligmaModules = {
+    look,
+    slices,
+    patch,
+    taken,
+    take: (markers) => patch(markers.map((marker) => ({ match: (source) => source.includes(marker), loaded: (exports) => taken.set(marker, exports) }))),
     arrived: (match) =>
       (window[GLOBAL] ?? []).some((chunk) => {
         const modules = Array.isArray(chunk) ? chunk[1] : null;

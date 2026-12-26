@@ -65,7 +65,7 @@ pub fn start(app: &AppHandle) {
     }
     let app = app.clone();
     let launched = Instant::now();
-    std::thread::spawn(move || loop {
+    crate::thread("updates", move || loop {
         // Once one is downloaded, wait for it to be installed
         if !std::mem::take(&mut skip_check) && app.state::<Pending>().0.lock().unwrap().is_none() {
             // Offline or no release reachable: try again next time
@@ -81,15 +81,24 @@ pub fn start(app: &AppHandle) {
     });
 }
 
+/// Whether this is a build run from cargo's `target` folder rather than
+/// an installed Ligma
+fn built_here() -> bool {
+    std::env::current_exe().is_ok_and(|exe| exe.components().any(|part| part.as_os_str() == "target"))
+}
+
 /// Why this build doesn't update itself, if it doesn't. A debug build would
 /// replace itself with the release build, and on Linux a build that isn't a
 /// package (`tauri build --no-bundle`, say) is taken for an AppImage, which
-/// the update would overwrite it with
+/// the update would overwrite it with. A release build run from where cargo
+/// built it would be replaced too
 fn updates_off() -> Option<&'static str> {
     if cfg!(debug_assertions) {
         Some("Updates are off in debug builds")
     } else if cfg!(target_os = "linux") && tauri::utils::platform::bundle_type().is_none() {
         Some("Updates are off in builds that aren't installed from a package")
+    } else if built_here() {
+        Some("Updates are off in builds run from where they were built")
     } else {
         None
     }

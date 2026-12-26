@@ -61,12 +61,15 @@ const PAGE_JS: &str = r##"(() => {
     if (stored?.rev > state.rev) state = stored;
   } catch {}
 
+  const dom = window.__ligmaDom;
+  // All there are, without going over the page when there's none
+  const every = (selector) => (dom.find(selector) ? document.querySelectorAll(selector) : []);
   const BADGE = '[data-onboarding-key="file_paid_status_badge_onboarding_key"]';
   const fileKey = () => /^\/(?:design|file|board|slides|proto)\/([^/]+)/.exec(location.pathname)?.[1];
   const free = () => {
     const file = window.INITIAL_OPTIONS?.editing_file;
     if (file?.key && file.key === fileKey()) return window.INITIAL_OPTIONS.plan_tier === "starter";
-    return /^free$/i.test(document.querySelector(BADGE)?.textContent.trim() ?? "");
+    return /^free$/i.test(dom.find(BADGE)?.textContent.trim() ?? "");
   };
 
   // The plugin API, if the file can be edited
@@ -2579,13 +2582,13 @@ const PAGE_JS: &str = r##"(() => {
     const on = !!state.icons;
     document.documentElement.toggleAttribute(ICONS, on);
     if (!on) {
-      for (const button of document.querySelectorAll(`[${ICON_TIP}]`)) {
+      for (const button of every(`[${ICON_TIP}]`)) {
         button.removeAttribute(ICON_TIP);
         for (const key of ["tooltip", "tooltipType", "tooltipShowAbove"]) delete button.dataset[key];
       }
       return;
     }
-    for (const button of document.querySelectorAll(`${BAR} > button`)) {
+    for (const button of every(`${BAR} > button`)) {
       if (button.dataset.tooltip || !button.querySelector(":scope > svg")) continue;
       const name = button.querySelector(":scope > span")?.textContent.trim();
       if (!name) continue;
@@ -2606,11 +2609,11 @@ const PAGE_JS: &str = r##"(() => {
       if (!picking?.working) closePicking();
       closeHealing();
       closeUpscaling();
-      for (const node of document.querySelectorAll(`[${HIDDEN}]`)) node.removeAttribute(HIDDEN);
-      for (const { attribute } of BUTTONS) for (const node of document.querySelectorAll(`[${attribute}]`)) node.remove();
+      for (const node of every(`[${HIDDEN}]`)) node.removeAttribute(HIDDEN);
+      for (const { attribute } of BUTTONS) for (const node of every(`[${attribute}]`)) node.remove();
       return;
     }
-    for (const bar of document.querySelectorAll(BAR)) {
+    for (const bar of every(BAR)) {
       const crop = bar.querySelector(CROP)?.closest("button");
       if (!crop || crop.parentElement !== bar) continue;
       for (const child of bar.children) {
@@ -2628,20 +2631,20 @@ const PAGE_JS: &str = r##"(() => {
     [${SHIMMER}] { position: absolute; overflow: hidden; pointer-events: none; transition: opacity 200ms ease-out; }
     [${SHIMMER}].done { opacity: 0; }
     [${SHIMMER}] > div { position: absolute; left: 0; top: 0; overflow: hidden; transform-origin: 0 0; background: rgb(255 255 255 / 0.12); }
-    :is([${SHIMMER}="vectorize"], [${SHIMMER}="objects"]) > div { background: rgb(24 160 251 / 0.16); }
+    [${SHIMMER}="vectorize"] > div, [${SHIMMER}="objects"] > div { background: rgb(24 160 251 / 0.16); }
     [${SHIMMER}] > div::after {
       content: ""; position: absolute; inset: 0;
       background: linear-gradient(100deg, transparent 20%, rgb(255 255 255 / 0.45) 50%, transparent 80%);
       animation: ligma-shimmer 1.6s ease-in-out infinite;
     }
-    :is([${SHIMMER}="vectorize"], [${SHIMMER}="objects"]) > div::after { background: linear-gradient(100deg, transparent 20%, rgb(190 226 255 / 0.4) 50%, transparent 80%); }
+    [${SHIMMER}="vectorize"] > div::after, [${SHIMMER}="objects"] > div::after { background: linear-gradient(100deg, transparent 20%, rgb(190 226 255 / 0.4) 50%, transparent 80%); }
     @keyframes ligma-shimmer { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
     @media (prefers-reduced-motion: reduce) { [${SHIMMER}] > div::after { animation: none; opacity: 0; } }
     html[${ICONS}] ${BAR} > button:has(> svg) > span { display: none; }
     html[${ICONS}] ${BAR} > button:has(> svg) { padding-left: 4px; padding-right: 4px; }
     :is(html[${RECOLORING}], html[${PICKING}], html[${HEALING}], html[${UPSCALING}]) [data-secondary-toolbelt] { display: none !important; }
     :is([${RECOLOR}], ${BARS}).floating { position: fixed; left: 50%; bottom: 72px; transform: translateX(-50%); z-index: 10; }
-    :is([${RECOLOR}], ${BARS}) > div {
+    [${RECOLOR}] > div, [${OBJECTS}=""] > div, [${HEAL}=""] > div, [${UPSCALE}=""] > div {
       display: flex; align-items: center; gap: 4px; height: 40px; box-sizing: border-box; padding: 8px; border-radius: 13px;
       background: var(--color-bg-toolbar, var(--color-bg, #2c2c2c)); color: var(--color-text, #fff);
       box-shadow: var(--elevation-200-canvas, 0 3px 8px rgb(0 0 0 / 0.35)); font: 500 11px/16px var(--ligma-font, Inter), system-ui, sans-serif;
@@ -2664,7 +2667,7 @@ const PAGE_JS: &str = r##"(() => {
     ${BARS} .field input:focus { border-color: var(--color-border-selected, #0d99ff); }
     [${OBJECTS}="overlay"] { position: absolute; overflow: hidden; pointer-events: none; }
     [${OBJECTS}="overlay"] svg { position: absolute; left: 0; top: 0; overflow: visible; transform-origin: 0 0; }
-    [${OBJECTS}="overlay"] :is(path, rect) { vector-effect: non-scaling-stroke; fill-rule: evenodd; stroke-linejoin: round; }
+    [${OBJECTS}="overlay"] path, [${OBJECTS}="overlay"] rect { vector-effect: non-scaling-stroke; fill-rule: evenodd; stroke-linejoin: round; }
     [${OBJECTS}="overlay"] .hover { fill: color-mix(in srgb, var(--color-border-selected, #0d99ff) 18%, transparent); stroke: var(--color-border-selected, #0d99ff); stroke-width: 1.5px; }
     [${OBJECTS}="overlay"] .picked { fill: color-mix(in srgb, var(--color-border-selected, #0d99ff) 30%, transparent); stroke: #fff; stroke-width: 1.5px; }
     [${OBJECTS}="overlay"] .ants { fill: none; stroke: var(--color-border-selected, #0d99ff); stroke-width: 1.5px; stroke-dasharray: 4 4; animation: ligma-ants 400ms linear infinite; }
@@ -2756,16 +2759,7 @@ const PAGE_JS: &str = r##"(() => {
   };
   if (!mount()) new MutationObserver((_, observer) => mount() && observer.disconnect()).observe(document, { childList: true });
 
-  // `document`, not its <html>: WebView2 runs this before there is one
-  let queued = false;
-  new MutationObserver(() => {
-    if (queued) return;
-    queued = true;
-    requestAnimationFrame(() => {
-      queued = false;
-      tidy();
-    });
-  }).observe(document, { childList: true, subtree: true });
+  dom.changed(tidy);
 
   // From Ligma, when the setting changes
   window.__ligmaFreeAiActions = (next) => {

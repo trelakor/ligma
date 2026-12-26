@@ -658,6 +658,8 @@ const PAGE_JS: &str = r##"(() => {
     root?.querySelector('[data-testid$="-extensions-section"]')?.parentElement ?? root?.querySelector('[class*="list--list"]') ?? null;
   // The list of results of a search on All, its rows Figma's menu items
   const allResults = (root) => root?.querySelector('[data-testid^="fullscreen-menu-item-"]')?.parentElement?.parentElement ?? null;
+  // Plugins & widgets, there while the panel's open
+  const TAB = '[data-testid="tab-extensions"]';
   // Figma's rows in either list
   const FIGMA_ROW = '[data-testid="extension-list-item"], button:has(> [data-testid^="fullscreen-menu-item-"])';
   const harvest = (list) => {
@@ -682,9 +684,13 @@ const PAGE_JS: &str = r##"(() => {
     check: '<svg width="24" height="24" fill="none" viewBox="0 0 24 24"><path fill="var(--fpl-icon-color, var(--color-icon))" d="M15.584 7.722a.5.5 0 0 1 .832.555l-5 7.5a.502.502 0 0 1-.77.076l-3-3a.5.5 0 0 1 .708-.707l2.568 2.569z"/></svg>',
   };
 
+  // No rule here can have :has() on any element: the browser would work out
+  // the whole page's styles again for each element added or removed, as a
+  // comment pin coming into view is (see scripts/feel/t_restyle.py)
   const STYLE = `
     #ligma-dev-plugins { display: flex; flex-direction: column; }
-    :has(> #ligma-dev-plugins.ligma-only) > :not(#ligma-dev-plugins) { display: none !important; }
+    /* It's the first in the list */
+    html.ligma-dev-filter #ligma-dev-plugins.ligma-only ~ * { display: none !important; }
     html.ligma-dev-filter #extensions-filter-dropdown-button div > span:first-child { display: none; }
     html.ligma-dev-filter #extensions-filter-dropdown-button div::before { content: "Development"; white-space: nowrap; }
     html.ligma-dev-filter #extensions-filter-dropdown-menu [role="menuitem"][aria-checked="true"]:not([data-ligma-dev]) > svg { visibility: hidden; }
@@ -853,7 +859,7 @@ const PAGE_JS: &str = r##"(() => {
       return;
     }
     if (!["ArrowDown", "ArrowUp", "Enter"].includes(e.key)) return;
-    if (!onAll && !document.querySelector('[data-testid="tab-extensions"][aria-selected="true"]')) return;
+    if (!onAll && window.__ligmaDom.find(TAB)?.getAttribute("aria-selected") !== "true") return;
     const mine = rows();
     if (!mine.length) return;
     if (selected >= 0) {
@@ -981,9 +987,8 @@ const PAGE_JS: &str = r##"(() => {
 
   // Figma's own code for saved plugins, found by text in its modules like
   // `RUNNER_JS` finds its plugin host. Each piece is looked up when first
-  // needed, as some load with the panels that use them. One pass over the
-  // modules (some 60 ms) looks for all that are missing, at most every 5
-  // seconds unless `now`, for a click
+  // needed, as some load with the panels that use them, in the page's idle
+  // time unless `now`, for a click
   const SIGNS = {
     store: "This API is intended only for debugging",
     runner: "runExtensionMenuAction: Expected PluginsMenuArgs",
@@ -997,45 +1002,36 @@ const PAGE_JS: &str = r##"(() => {
     livegraph: "[livegraph] userId changed after",
     views: '"SavedResources",["orgId"]',
   };
-  let figmaRequire = null;
   const modules = {};
-  let scanned = -Infinity;
+  let looking = null;
+  const visit = (source, id, require) => {
+    for (const name of Object.keys(SIGNS)) {
+      if (modules[name] || !source.includes(SIGNS[name])) continue;
+      // What the module calls `alias.name`, imported from another
+      const load = source.match(/^[^(]*\([\w$]+,[\w$]+,([\w$]+)\)/)?.[1];
+      const quote = (name) => name.replace(/\$/g, "\\$");
+      const resolve = (alias, name) => {
+        const module = load && source.match(new RegExp(`[,;\\s]${quote(alias)}=${quote(load)}\\((\\d+)\\)`))?.[1];
+        return module && require(module)[name];
+      };
+      // What the module calls `(0,alias.name)(…)` in the part matching
+      // `pattern`, with the alias and name captured in pairs
+      const imported = (pattern) => {
+        const match = source.match(pattern);
+        if (!match) return [];
+        const values = [];
+        for (let i = 1; i < match.length; i += 2) values.push(resolve(match[i], match[i + 1]));
+        return values;
+      };
+      modules[name] = { exports: require(id), source, resolve, imported };
+      schedule();
+    }
+  };
   const figmaModule = (key, now = false) => {
     if (modules[key]) return modules[key];
-    if (!now && performance.now() - scanned < 5000) return null;
-    scanned = performance.now();
-    if (!figmaRequire) {
-      const chunks = globalThis.rspackChunk_figma_web_bundler ?? globalThis.webpackChunk_figma_web_bundler;
-      try {
-        chunks?.push([[Symbol("ligma")], {}, (r) => { figmaRequire = r; }]);
-      } catch {}
-    }
-    const require = figmaRequire;
-    if (!require?.m) return null;
-    const missing = Object.keys(SIGNS).filter((name) => !modules[name]);
-    for (const id of Object.keys(require.m)) {
-      const source = String(require.m[id]);
-      for (const name of missing) {
-        if (modules[name] || !source.includes(SIGNS[name])) continue;
-        // What the module calls `alias.name`, imported from another
-        const load = source.match(/^[^(]*\([\w$]+,[\w$]+,([\w$]+)\)/)?.[1];
-        const quote = (name) => name.replace(/\$/g, "\\$");
-        const resolve = (alias, name) => {
-          const module = load && source.match(new RegExp(`[,;\\s]${quote(alias)}=${quote(load)}\\((\\d+)\\)`))?.[1];
-          return module && require(module)[name];
-        };
-        // What the module calls `(0,alias.name)(…)` in the part matching
-        // `pattern`, with the alias and name captured in pairs
-        const imported = (pattern) => {
-          const match = source.match(pattern);
-          if (!match) return [];
-          const values = [];
-          for (let i = 1; i < match.length; i += 2) values.push(resolve(match[i], match[i + 1]));
-          return values;
-        };
-        modules[name] = { exports: require(id), source, resolve, imported };
-      }
-    }
+    looking ??= window.__ligmaModules?.look(visit);
+    if (now) looking?.now();
+    else looking?.soon();
     return modules[key] ?? null;
   };
   const functionText = (fn) => Function.prototype.toString.call(fn);
@@ -1091,11 +1087,14 @@ const PAGE_JS: &str = r##"(() => {
   // `installedPluginVersions` is older and misses newer saves, so it only
   // stands in until the view loads
   let saves = {};
+  // Found once, as each takes reading all of a module
+  let holder = null;
+  let view = null;
+  let convert = null;
   const watchSaves = (core) => {
-    const [holder] = figmaModule("livegraph")?.imported(/let [\w$]+=([\w$]+)\.([\w$]+)\.get\(\);if\([\w$]+\)\{[^]{0,400}?===[\w$]+\.userId/) ?? [];
-    const views = figmaModule("views")?.exports;
+    holder ??= figmaModule("livegraph")?.imported(/let [\w$]+=([\w$]+)\.([\w$]+)\.get\(\);if\([\w$]+\)\{[^]{0,400}?===[\w$]+\.userId/)[0];
+    view ??= Object.values(figmaModule("views")?.exports ?? {}).find((value) => value?._name === "SavedResources");
     const client = holder?.get?.();
-    const view = views && Object.values(views).find((value) => value?._name === "SavedResources");
     if (!client || !view) return;
     const orgId = core.store().getState().currentUserOrgId ?? null;
     if (saves.client === client && saves.orgId === orgId) return;
@@ -1112,11 +1111,18 @@ const PAGE_JS: &str = r##"(() => {
       console.error("Ligma: couldn't watch saved plugins", error);
     }
   };
+  const same = (a, b) => a.length === b.length && a.every((value, i) => value === b[i]);
+  // What was last given, and what it was made from
+  const NONE = [];
+  let savedList = NONE;
+  let savedFrom = [];
   const savedPlugins = (core, types) => {
     const state = core.store()?.getState();
-    const convert = Object.values(figmaModule("saves")?.exports ?? {}).find(
+    convert ??= Object.values(figmaModule("saves")?.exports ?? {}).find(
       (value) => typeof value === "function" && functionText(value).includes("/community/icon"),
     );
+    const from = [convert, saves.data, state?.installedPluginVersions, state?.currentUserOrgId, state?.user?.id, types.join()];
+    if (same(from, savedFrom)) return savedList;
     let saved;
     if (saves.data && convert) {
       // Figma's own conversion, into what the store has for each
@@ -1134,12 +1140,13 @@ const PAGE_JS: &str = r##"(() => {
     } else if (state?.installedPluginVersions?.loaded) {
       saved = Object.values(state.installedPluginVersions.plugins);
     } else {
-      return [];
+      return NONE;
     }
     const seen = new Set();
-    return saved.filter(
+    savedFrom = from;
+    return (savedList = saved.filter(
       (plugin) => plugin && !seen.has(plugin.plugin_id) && seen.add(plugin.plugin_id) && (plugin.manifest?.editorType ?? ["figma"]).some((type) => types.includes(type)),
-    );
+    ));
   };
   const isWidget = (plugin) => !!plugin.manifest?.containsWidget;
   // Runs a menu action of a saved plugin, which Figma looks for in the saved
@@ -1356,9 +1363,11 @@ const PAGE_JS: &str = r##"(() => {
     ]);
   };
   let railDrawn = "";
+  // What the rail was last seen to be right for
+  let railFrom = [];
   let watchedStore = null;
   const renderRail = () => {
-    const top = document.querySelector('[data-testid="navigation-bar"] > [data-testid="navigation-bar-top-section"]');
+    const top = window.__ligmaDom.find('[data-testid="navigation-bar"] > [data-testid="navigation-bar-top-section"]');
     let rail = document.getElementById("ligma-rail");
     if (!top) {
       rail?.remove();
@@ -1385,8 +1394,11 @@ const PAGE_JS: &str = r##"(() => {
     // Not while a button is being dragged
     if (dragging) return;
     const types = railTypes();
+    const all = core ? savedPlugins(core, types) : NONE;
+    const from = [top, all, plugins, railShows, types.join(), storedOrder(), rail?.childElementCount];
+    if (rail?.previousElementSibling === top && same(from, railFrom)) return;
     const dev = railShows.plugins ? plugins.filter((plugin) => plugin.editorTypes.some((type) => types.includes(type))) : [];
-    const saved = (core ? savedPlugins(core, types) : []).filter((plugin) => railShows[isWidget(plugin) ? "widgets" : "plugins"]);
+    const saved = all.filter((plugin) => railShows[isWidget(plugin) ? "widgets" : "plugins"]);
     const state = JSON.stringify([dev, saved.map((plugin) => [plugin.plugin_id, plugin.name, plugin.redirect_icon_url, plugin.installed_by, plugin.current_plugin_version_id])]);
     const entries = [
       ...dev.map((plugin) => [`dev:${plugin.manifest}`, () => devRailButton(plugin)]),
@@ -1405,7 +1417,10 @@ const PAGE_JS: &str = r##"(() => {
     }
     const keys = entries.map(([key]) => key);
     const shown = rail ? railButtons(rail).map((button) => button.dataset.ligmaKey) : [];
-    if (rail?.previousElementSibling === top && state === railDrawn && JSON.stringify(shown) === JSON.stringify(keys)) return;
+    if (rail?.previousElementSibling === top && state === railDrawn && JSON.stringify(shown) === JSON.stringify(keys)) {
+      railFrom = from;
+      return;
+    }
     railDrawn = state;
     harvestRail(top);
     if (!rail) {
@@ -1425,9 +1440,16 @@ const PAGE_JS: &str = r##"(() => {
   // storage, for every file and tab; plugins not in this editor keep their
   // places after the ones in it
   const ORDER_KEY = "ligma-rail-order";
+  const storedOrder = () => {
+    try {
+      return localStorage.getItem(ORDER_KEY);
+    } catch {
+      return null;
+    }
+  };
   const railOrder = () => {
     try {
-      const order = JSON.parse(localStorage.getItem(ORDER_KEY));
+      const order = JSON.parse(storedOrder());
       return Array.isArray(order) ? order : [];
     } catch {
       return [];
@@ -1518,7 +1540,7 @@ const PAGE_JS: &str = r##"(() => {
       document.head.append(Object.assign(el("style"), { id: "ligma-dev-style", textContent: STYLE }));
     }
     renderRail();
-    const tab = document.querySelector('[data-testid="tab-extensions"]');
+    const tab = window.__ligmaDom.find(TAB);
     // Just opened on All: over to Plugins & widgets, if so set. Opened on
     // another tab (Assets), it stays there
     const opened = !!tab && !actionsOpen;
@@ -1734,5 +1756,36 @@ pub async fn reveal_plugin(app: AppHandle, webview: Webview, manifest: String) {
     let known = load(&app).iter().any(|entry| entry.manifest == Path::new(&manifest));
     if from_settings_window(&webview) && known {
         let _ = app.opener().reveal_item_in_dir(&manifest);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// A rule with `:has()` on any element, not on a kind of element, has
+    /// the browser work out every element's styles again whenever one's added
+    /// to Figma's page or removed, 15 ms and more each time
+    #[test]
+    fn no_rule_has_any_element_with() {
+        let mut folders = vec![std::path::PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))];
+        let mut found = Vec::new();
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else if path.extension().is_some_and(|kind| kind == "rs" || kind == "js" || kind == "css") {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    for (number, line) in text.lines().enumerate().filter(|(_, line)| line.contains(" {")) {
+                        // On its own, what's before is a space, a combinator,
+                        // a comma or a quote
+                        let alone = |at: usize| line[..at].chars().next_back().is_none_or(|before| " \t>+~,*'\"`".contains(before));
+                        if line.match_indices(concat!(":", "has(")).any(|(at, _)| alone(at)) {
+                            found.push(format!("{}:{}: {}", path.display(), number + 1, line.trim()));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(found.is_empty(), "{}", found.join("\n"));
     }
 }

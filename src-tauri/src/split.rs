@@ -44,7 +44,7 @@
 //! is carried between them. With `splitView` off, no window is split
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 
 use tauri::{
     AppHandle, LogicalPosition, LogicalSize, Manager, PhysicalPosition, PhysicalSize, Webview, WebviewUrl, WebviewWindowBuilder,
@@ -151,10 +151,10 @@ pub const CARRY_JS: &str = r#"(() => {
   let out = null;
   let held = false;
   addEventListener("pointerdown", (e) => {
-    const figma = api();
     press = null;
     held = e.button === 0;
-    if (e.button !== 0 || !figma || !inside(window.__ligmaSplitHalves?.mine, e.clientX, e.clientY)) return;
+    const figma = held && inside(window.__ligmaSplitHalves?.mine, e.clientX, e.clientY) && api();
+    if (!figma) return;
     const pointer = world(figma, e.clientX, e.clientY);
     if (pointer) press = { pointer, nodes: null };
   }, true);
@@ -168,9 +168,10 @@ pub const CARRY_JS: &str = r#"(() => {
     });
   };
   addEventListener("pointermove", (e) => {
+    if (!press || !(e.buttons & 1)) return;
     const figma = api();
     const halves = window.__ligmaSplitHalves;
-    if (!press || !figma || !halves || !(e.buttons & 1)) return;
+    if (!figma || !halves) return;
     if (!press.nodes) {
       const selection = figma.currentPage.selection;
       if (!selection.length) return (press = null);
@@ -526,6 +527,7 @@ fn place(id: u32, webview: &Webview, half: Option<Rect>) {
         },
     };
     let _ = webview.set_bounds(bounds);
+    crate::native_renderer::tabs_placed();
 }
 
 /// Forgets where tab webviews were placed, once they've all been fit to
@@ -737,6 +739,49 @@ pub fn close(app: &AppHandle) {
     }
 }
 
+/// Splits begun so far, which what follows them waits on while no window is
+/// split, rather than ask over and over
+struct Begun {
+    count: Mutex<u64>,
+    changed: Condvar,
+}
+
+static BEGUN: Begun = Begun::new();
+
+impl Begun {
+    const fn new() -> Self {
+        Begun { count: Mutex::new(0), changed: Condvar::new() }
+    }
+
+    fn tell(&self) {
+        *self.count.lock().unwrap() += 1;
+        self.changed.notify_all();
+    }
+
+    /// Waits till `split`, asked again each time one's begun. Counted before
+    /// it's asked, so one begun meanwhile isn't missed
+    fn wait(&self, mut split: impl FnMut() -> bool) {
+        let mut seen = *self.count.lock().unwrap();
+        while !split() {
+            seen = *self.changed.wait_while(self.count.lock().unwrap(), |count| *count == seen).unwrap();
+        }
+    }
+}
+
+/// A window was split
+pub fn begun() {
+    BEGUN.tell();
+}
+
+/// Lays out every split view again each `LAYOUT_EVERY`. Runs for good
+pub fn follow(app: AppHandle) {
+    loop {
+        BEGUN.wait(|| !crate::tabs::split_tabs(&app).is_empty());
+        std::thread::sleep(LAYOUT_EVERY);
+        crate::tabs::refresh_splits(&app);
+    }
+}
+
 /// Takes what split tabs' pages ask (see `PAGE_JS`): focusing a half, or
 /// carrying what was dragged out of it. Every 16ms while a mouse button is
 /// held and once more as it's let go, and every 96ms otherwise, in case
@@ -744,6 +789,7 @@ pub fn close(app: &AppHandle) {
 pub fn watch(app: AppHandle) {
     let mut was_down = false;
     for tick in 0u64.. {
+        BEGUN.wait(|| !crate::tabs::split_tabs(&app).is_empty());
         std::thread::sleep(std::time::Duration::from_millis(16));
         let down = crate::tabs::mouse_down(&app);
         if !down && !was_down && tick % 6 != 0 {
@@ -858,3 +904,62 @@ fn half_of(id: u32) -> Option<Rect> {
 
 /// Each split tab's half, as `layout` last placed it
 static HALVES: Mutex<Option<HashMap<u32, Rect>>> = Mutex::new(None);
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    use super::Begun;
+
+    /// With no window split, whether one is isn't asked again till one's
+    /// begun, and then at once
+    #[test]
+    fn nothing_split_is_waited_out() {
+        let shared = Arc::new((Begun::new(), AtomicBool::new(false), AtomicUsize::new(0)));
+        let (done, split) = mpsc::channel();
+        let theirs = shared.clone();
+        std::thread::spawn(move || {
+            let (begun, split, asked) = &*theirs;
+            begun.wait(|| {
+                asked.fetch_add(1, Ordering::SeqCst);
+                split.load(Ordering::SeqCst)
+            });
+            done.send(()).unwrap();
+        });
+        let since = std::time::Instant::now();
+        while shared.2.load(Ordering::SeqCst) == 0 && since.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let asked = shared.2.load(Ordering::SeqCst);
+        assert_eq!(asked, 1, "asked {asked} times in 300 ms with nothing split");
+        // One that's ended again by the time it's looked at
+        shared.0.tell();
+        assert!(split.recv_timeout(Duration::from_millis(100)).is_err());
+        shared.1.store(true, Ordering::SeqCst);
+        shared.0.tell();
+        split.recv_timeout(Duration::from_secs(5)).expect("a split begun is seen");
+        assert_eq!(shared.2.load(Ordering::SeqCst), 3);
+    }
+
+    /// One begun as it's asked whether any window is split isn't missed
+    #[test]
+    fn a_split_begun_meanwhile_is_seen() {
+        let begun = Arc::new(Begun::new());
+        let (done, seen) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut asked = 0;
+            begun.wait(|| {
+                asked += 1;
+                if asked == 1 {
+                    begun.tell();
+                }
+                asked > 1
+            });
+            done.send(()).unwrap();
+        });
+        seen.recv_timeout(Duration::from_secs(5)).expect("the split begun is seen");
+    }
+}

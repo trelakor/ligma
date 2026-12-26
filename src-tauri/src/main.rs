@@ -12,6 +12,7 @@ mod copy_code;
 #[cfg(target_os = "linux")]
 mod desktop_entry;
 mod discord_ipc;
+mod dom;
 mod downloads;
 mod effects;
 mod figma_flags;
@@ -38,14 +39,16 @@ mod mcp_bridge;
 mod mcp_clients;
 mod models;
 mod modules;
+mod native_renderer;
 mod new_home;
 mod notifications;
 mod objects;
 mod page_avatars;
+#[cfg(windows)]
+mod patient;
 mod plugins;
 mod presence;
 mod preview;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod pressure;
 mod prompt;
 mod report;
@@ -75,6 +78,11 @@ use std::process::Child;
 use std::sync::Mutex;
 
 use tauri::{Manager, RunEvent, WindowEvent};
+
+// The tests count what's asked for with one of their own
+#[cfg(all(windows, not(test)))]
+#[global_allocator]
+static MEMORY: patient::Patient = patient::Patient(std::alloc::System);
 
 /// Font agent process started by Ligma, killed again on exit
 struct FontAgent(Mutex<Option<Child>>);
@@ -233,7 +241,10 @@ fn shut_down(app: &tauri::AppHandle) {
         let _ = agent.kill();
     }
     #[cfg(windows)]
-    figma_scheme::restore();
+    {
+        figma_scheme::restore();
+        native_renderer::quit();
+    }
     #[cfg(target_os = "linux")]
     desktop_entry::restore();
 }
@@ -249,6 +260,12 @@ fn engine() -> tauri_runtime_electron::Electron {
 #[cfg(not(target_os = "linux"))]
 fn engine() -> tauri_runtime_wry::Wry {
     tauri_runtime_wry::Wry::default()
+}
+
+/// Runs `work`, for as long as Ligma does, on a thread named `name`, to tell
+/// which takes what of the processor
+pub fn thread(name: &str, work: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new().name(name.into()).spawn(work).expect("a thread can't be started");
 }
 
 fn main() {
@@ -347,6 +364,8 @@ fn main() {
             mcp_bridge::get_mcp_config,
             mcp_clients::get_mcp_clients,
             mcp_clients::set_mcp_client,
+            native_renderer::get_native_stats,
+            native_renderer::native_action,
             plugins::import_plugin,
             plugins::set_plugin_enabled,
             plugins::remove_plugin,
@@ -435,6 +454,7 @@ fn main() {
 
             tabs::apply_scale(app.handle());
             tabs::restore(app.handle(), &settings)?;
+            native_renderer::init(app.handle(), &settings);
             // Once there's a window to show it over
             report::offer_last_crash(app.handle());
             updater::offer_last_failure(app.handle());
@@ -447,15 +467,12 @@ fn main() {
             }
 
             let handle = app.handle().clone();
-            std::thread::spawn(move || loop {
-                std::thread::sleep(split::LAYOUT_EVERY);
-                tabs::refresh_splits(&handle);
-            });
+            thread("split-layout", move || split::follow(handle));
             let handle = app.handle().clone();
-            std::thread::spawn(move || split::watch(handle));
+            thread("split-watch", move || split::watch(handle));
 
             let handle = app.handle().clone();
-            std::thread::spawn(move || {
+            thread("each-second", move || {
                 for second in 1u64.. {
                     std::thread::sleep(std::time::Duration::from_secs(1));
                     tabs::sync_theme(&handle);

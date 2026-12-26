@@ -1,0 +1,26 @@
+//! Where Skia draws all of it, as it does where Vello can't start, no
+//! further from how Vello does than it's been
+
+use super::{data, no_further, open, picture::Picture, scenes, view};
+
+fn like_vello(scene: &str) {
+    let views = scenes::TESTED.iter().find(|(name, _)| *name == scene).unwrap().1;
+    open(&format!("scenes/{scene}"), false, |open| {
+        for at in views {
+            let name = format!("{scene}-{at}");
+            let vello = Picture::read(&data().join(format!("approved/{name}.png"))).unwrap_or_else(|| panic!("no picture of {name} is approved yet"));
+            no_further(&format!("skia::{scene}::{at}"), "skia", &name, &open.fresh(view(scene, at)), "Vello", &vello);
+        }
+    });
+}
+
+macro_rules! scenes {
+    ($($scene:ident)+) => {
+        $(#[test]
+        fn $scene() {
+            like_vello(stringify!($scene));
+        })+
+    };
+}
+
+scenes! { fills gradients steps images strokes corners vectors text shadows cut blurs textures seeded glass glass_settings glass_clear glass_groups glass_alone glass_dark glass_checker glass_layers fading photos silhouettes leftovers burns grain invented_light invented_clear invented_dark invented_color mixed skewed masked pictures masks blends clips transforms patterns borders outlines dashes shapes writing emoji layouts tiles seams wide interface dense faraway sections dark clear turned3d frosted turned_blends aligned paints noises letters turned_things patterned shaders }

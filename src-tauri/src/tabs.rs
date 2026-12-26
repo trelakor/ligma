@@ -3,14 +3,14 @@
 //! active one is visible
 //!
 //! Hidden tabs are wound down to save memory, since every loaded Figma file
-//! keeps its whole editor in RAM. On hide (Windows) WebView2 is asked to trim
-//! memory. After `SUSPEND_AFTER` the page is frozen (on macOS that saves
-//! CPU, not memory). After the
-//! user's `sleepTabsAfterMinutes` the webview is closed ("asleep") and
-//! reloads from its last URL when selected. Only the user's
-//! `maxHiddenTabsLoaded` most recently hidden tabs stay loaded, Home counting
-//! as the oldest; the rest go to sleep right away. On macOS and Linux, which have no trimming, tabs go to
-//! sleep sooner while the system is short of memory.
+//! keeps its whole editor in RAM. While Windows is short of RAM they're moved
+//! out of it (`trim_hidden`). After `SUSPEND_AFTER` the page is frozen (on
+//! macOS that saves CPU, not memory). After the user's
+//! `sleepTabsAfterMinutes` the webview is closed ("asleep") and reloads from
+//! its last URL when selected. Only the user's `maxHiddenTabsLoaded` most
+//! recently hidden tabs stay loaded, Home counting as the oldest; the rest go
+//! to sleep right away. On macOS and Linux, which have no trimming, tabs go
+//! to sleep sooner while the system is short of memory.
 //! Freezing and closing only happen when `CAN_REST_JS` says no work would be
 //! lost. With `reloadSnapshots` on macOS, a tab's last image is kept when
 //! it's hidden and shown in its place while it reloads after sleep, until
@@ -208,12 +208,13 @@ const MAIN_MENU_JS: &str = r#"(() => {
       if (parseFloat(value)) next.style.setProperty(`${box}-${side}`, value);
     }
   };
+  const MENU = '[role="menu"]';
   const hide = (root) => {
     // An item, its label as it comes in, or a menu
     const items = [root.closest(ITEM), ...root.querySelectorAll(ITEM)];
     for (const item of items) {
       if (!item || item.hasAttribute("data-ligma-hidden")) continue;
-      if (!item.closest('[role="menu"]') || !HIDE.has(item.textContent.trim())) continue;
+      if (!item.closest(MENU) || !HIDE.has(item.textContent.trim())) continue;
       // Before it's hidden, while its spacing still shows
       const computed = getComputedStyle(item);
       if (!visible(item, "previousElementSibling")) handOver(item, computed, "nextElementSibling", "top");
@@ -222,6 +223,7 @@ const MAIN_MENU_JS: &str = r#"(() => {
     }
   };
   new MutationObserver((records) => {
+    if (!window.__ligmaDom.find(MENU)) return;
     for (const record of records) {
       for (const node of record.addedNodes) if (node.nodeType === Node.ELEMENT_NODE) hide(node);
     }
@@ -360,6 +362,10 @@ struct Tab {
     /// in the page meanwhile: on macOS WebKit would throw and abort Ligma
     #[serde(skip)]
     suspended: bool,
+    /// Moved out of RAM since it was hidden (see `trim_hidden`)
+    #[cfg(windows)]
+    #[serde(skip)]
+    trimmed: bool,
     /// Label of the window it's in
     #[serde(skip)]
     window: String,
@@ -603,6 +609,8 @@ pub fn restore(app: &AppHandle, settings: &crate::settings::Settings) -> tauri::
                 url,
                 hidden_since: None,
                 suspended: false,
+                #[cfg(windows)]
+                trimmed: false,
                 snapshot: None,
                 crop: None,
                 revealing: false,
@@ -818,6 +826,8 @@ pub fn open(app: &AppHandle, url: Url) -> tauri::Result<()> {
             url: url.clone(),
             hidden_since: None,
             suspended: false,
+            #[cfg(windows)]
+            trimmed: false,
             snapshot: None,
             crop: None,
             revealing: false,
@@ -829,6 +839,106 @@ pub fn open(app: &AppHandle, url: Url) -> tauri::Result<()> {
     select(app, id)
 }
 
+/// A tab's webview that hasn't started loading this long after it's made
+/// never does: WebView2 leaves one now and then as Ligma starts, and the
+/// tab stays blank
+const START_TIMEOUT: Duration = Duration::from_secs(15);
+/// Times in a row a tab's webview is made again for not starting, or for
+/// WebView2 ending under it
+const REMAKES: u32 = 3;
+
+/// Each tab's last webview: how many have been made for it, whether the
+/// last has started loading, and how many times in a row it's been made
+/// again
+#[derive(Default)]
+struct Start {
+    made: u64,
+    started: bool,
+    remade: u32,
+}
+
+static STARTS: std::sync::LazyLock<Mutex<HashMap<u32, Start>>> = std::sync::LazyLock::new(Default::default);
+
+/// Tab `id`'s webview is being made: which one it is
+fn starting(id: u32) -> u64 {
+    let mut starts = STARTS.lock().unwrap();
+    let start = starts.entry(id).or_default();
+    start.made += 1;
+    start.started = false;
+    start.made
+}
+
+/// Tab `id`'s webview has started loading
+fn started(id: u32) {
+    if let Some(start) = STARTS.lock().unwrap().get_mut(&id).filter(|start| !start.started) {
+        start.started = true;
+        start.remade = 0;
+    }
+}
+
+/// Makes tab `id`'s webview again if the one made as `made` hasn't
+/// started loading in `START_TIMEOUT`
+fn watch_start(app: &AppHandle, id: u32, made: u64) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(START_TIMEOUT);
+        let stuck = STARTS.lock().unwrap().get(&id).is_some_and(|start| start.made == made && !start.started);
+        if stuck && with_tab(&app, id, |tab| !tab.asleep).unwrap_or(false) {
+            remake(&app, id, "didn't start loading");
+        }
+    });
+}
+
+/// Closes tab `id`'s webview, which can't show anything, and makes it
+/// again as waking the tab from sleep does, now if it's shown, else once
+/// it's selected
+fn remake(app: &AppHandle, id: u32, why: &str) {
+    let app = app.clone();
+    let why = why.to_string();
+    // Off the main thread, where WebView2's events come, as making a
+    // webview there would block on itself
+    std::thread::spawn(move || {
+        let remade = STARTS.lock().unwrap().get_mut(&id).map(|start| {
+            start.remade += 1;
+            start.remade
+        });
+        if remade.is_some_and(|remade| remade > REMAKES) {
+            log::warn!("tab {id} {why} again, so it's left as it is");
+            return;
+        }
+        log::warn!("tab {id} {why}, so its webview is made again");
+        let url = app.get_webview(&label(id)).and_then(|webview| {
+            let url = webview.url().ok().filter(is_figma);
+            let _ = webview.close();
+            url
+        });
+        // Its label's taken till it's gone
+        for _ in 0..50 {
+            if app.get_webview(&label(id)).is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let window = with_tab(&app, id, |tab| {
+            tab.asleep = true;
+            tab.loading = false;
+            tab.suspended = false;
+            tab.revealing = false;
+            if let Some(url) = url {
+                tab.url = url;
+            }
+            tab.window.clone()
+        });
+        let Some(window) = window else { return };
+        let shown = app.state::<Tabs>().inner().0.lock().unwrap().actives.get(&window) == Some(&id);
+        if shown {
+            let _ = select(&app, id);
+        } else {
+            push_state(&app);
+        }
+    });
+}
+
 /// Loads tab `id`'s webview, for a new tab or one waking from sleep or
 /// reopened from the last session
 fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
@@ -836,6 +946,7 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
         .and_then(|label| app.get_window(&label))
         .or_else(|| app.get_window(MAIN))
         .expect("main window exists");
+    let made = starting(id);
     let (nav_app, popup_app, title_app) = (app.clone(), app.clone(), app.clone());
     // Ligma's home page, which Home may load whatever the setting was when
     // it was made, as may a new tab
@@ -844,7 +955,10 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
     let mut builder = WebviewBuilder::new(label(id), WebviewUrl::External(url))
         // Let Figma receive HTML5 drag-and-drop (image/file imports)
         .disable_drag_drop_handler()
-        .on_navigation(move |url| on_navigation(&nav_app, id, url))
+        .on_navigation(move |url| {
+            started(id);
+            on_navigation(&nav_app, id, url)
+        })
         .on_new_window(move |url, _| {
             on_new_window(&popup_app, id, url);
             NewWindowResponse::Deny
@@ -855,6 +969,8 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
         })
         // In case a new page starts at the default zoom
         .on_page_load(move |webview, payload| {
+            started(id);
+            crate::native_renderer::page_loads();
             if let PageLoadEvent::Finished = payload.event() {
                 let _ = webview.set_zoom(scale(webview.app_handle()));
                 crate::plugins::push_to(&webview);
@@ -864,6 +980,7 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
             }
         })
         .initialization_script(BEFOREUNLOAD_JS)
+        .initialization_script(crate::dom::PAGE_JS)
         .initialization_script(crate::file_load::PAGE_JS)
         .initialization_script(crate::figma_flags::page_js())
         .initialization_script(crate::auth::PAGE_JS)
@@ -895,6 +1012,17 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
     if home_page {
         builder = builder.initialization_script(crate::new_home::page_js());
     }
+    // Figma's canvas drawn by Ligma, under a transparent page
+    #[cfg(windows)]
+    if crate::settings::current(app).experimental {
+        builder = builder.initialization_script(crate::native_renderer::GPU_COUNT_JS);
+    }
+    #[cfg(windows)]
+    let hooked = crate::native_renderer::hooks_tabs(app);
+    #[cfg(windows)]
+    if hooked {
+        builder = builder.initialization_script(crate::native_renderer::PAGE_HOOK_JS).transparent(true);
+    }
     #[cfg(target_os = "macos")]
     {
         builder = builder
@@ -915,7 +1043,11 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
         crate::electron::add_tab_drops(builder.runtime_specific_attributes_mut(), app, &label(id));
     }
     let background = page_background(app, with_tab(app, id, |tab| tab.kind).unwrap_or("page"));
-    let webview = window.add_child(builder.background_color(background).bounds(tab_bounds(app, &window)?))?;
+    // Ligma's renderer draws behind the page, so it stays transparent
+    if !crate::native_renderer::hooks_tabs(app) {
+        builder = builder.background_color(background);
+    }
+    let webview = window.add_child(builder.bounds(tab_bounds(app, &window)?))?;
     #[cfg(target_os = "macos")]
     crate::wkwebview::set_background(&webview, background);
     webview.set_zoom(scale(app))?;
@@ -926,11 +1058,15 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
     }
     #[cfg(windows)]
     {
+        crate::native_renderer::webview_made(webview.label(), hooked);
         crate::webview2::drop_request_filters(&webview);
         crate::three_d::listen(&webview);
         crate::webview2::add_tab_shortcuts(&webview);
         crate::webview2::allow_downloads(&webview);
+        let gone_app = app.clone();
+        crate::webview2::on_process_failed(&webview, move || remake(&gone_app, id, "lost WebView2"));
     }
+    watch_start(app, id, made);
     Ok(())
 }
 
@@ -1158,6 +1294,10 @@ pub fn select(app: &AppHandle, id: u32) -> tauri::Result<()> {
             return Ok(());
         };
         tab.hidden_since = None;
+        #[cfg(windows)]
+        {
+            tab.trimmed = false;
+        }
         // On macOS resuming takes a round trip; `suspended` stays set until
         // the page runs again
         let resume = if cfg!(target_os = "macos") {
@@ -1275,10 +1415,9 @@ pub fn select(app: &AppHandle, id: u32) -> tauri::Result<()> {
             #[cfg(target_os = "macos")]
             capture(app, previous, &webview);
             webview.hide()?;
-            #[cfg(windows)]
-            crate::webview2::on_hidden(&webview);
         }
     }
+    crate::native_renderer::tab_shown();
     // A tab past `max_hidden` sleeps now, not at the next timer tick
     if !previous.is_empty() {
         rest_idle(app);
@@ -1303,6 +1442,7 @@ fn split_pair(app: &AppHandle, window: &str, first: u32, second: u32, focus: u32
     }
     end_split(app, window);
     app.state::<Tabs>().inner().0.lock().unwrap().splits.insert(window.to_owned(), [first, second]);
+    crate::split::begun();
     fit_tab_bar(app, window);
     // Each selected in turn, so both are awake and shown
     select(app, if focus == first { second } else { first })?;
@@ -1330,8 +1470,6 @@ fn end_split(app: &AppHandle, window: &str) {
             crate::split::unclip(tab, &webview);
             if Some(tab) == other {
                 let _ = webview.hide();
-                #[cfg(windows)]
-                crate::webview2::on_hidden(&webview);
             }
         }
     }
@@ -1344,6 +1482,20 @@ fn end_split(app: &AppHandle, window: &str) {
 pub fn split_tabs(app: &AppHandle) -> Vec<u32> {
     let state = app.state::<Tabs>().inner().0.lock().unwrap();
     state.splits.values().flatten().copied().collect()
+}
+
+/// Whether the tab whose webview is `webview_label` is in a split view
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn in_split(app: &AppHandle, webview_label: &str) -> bool {
+    split_tabs(app).into_iter().any(|id| label(id) == webview_label)
+}
+
+/// Whether the tab whose webview is `webview_label` is its window's active
+/// tab, in whichever window
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn is_active_tab(app: &AppHandle, webview_label: &str) -> bool {
+    let state = app.state::<Tabs>().inner().0.lock().unwrap();
+    state.tabs.iter().any(|tab| label(tab.id) == webview_label && state.is_active(tab))
 }
 
 /// The other tab of the split view tab `id` is in, if any
@@ -1382,7 +1534,7 @@ fn layout_split(app: &AppHandle, window: &str) {
 }
 
 /// Lays out every split view again, for Figma's toolbar, menus and panels
-/// changing. Call every `split::LAYOUT_EVERY`
+/// changing (see `split::follow`)
 pub fn refresh_splits(app: &AppHandle) {
     let windows: Vec<String> = app.state::<Tabs>().inner().0.lock().unwrap().splits.keys().cloned().collect();
     for window in windows {
@@ -1685,6 +1837,7 @@ fn close_tabs(app: &AppHandle, ids: &[u32]) -> tauri::Result<()> {
         if let Some(webview) = app.get_webview(&label(id)) {
             webview.close()?;
         }
+        crate::native_renderer::tab_closed(&label(id));
     }
     for window in emptied.iter().filter(|window| *window != MAIN) {
         if let Some(window) = app.get_window(window) {
@@ -2527,12 +2680,37 @@ pub struct ActiveFile {
     pub webview: Webview,
 }
 
+/// The files open in tabs, asleep ones too, by key
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn open_files(app: &AppHandle) -> std::collections::HashSet<String> {
+    let state = app.state::<Tabs>().inner().0.lock().unwrap();
+    state.tabs.iter().filter_map(|tab| tab.file_key.clone()).collect()
+}
+
+/// The file open in the tab with webview `label`, by key
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn file_in(app: &AppHandle, webview: &str) -> Option<String> {
+    let state = app.state::<Tabs>().inner().0.lock().unwrap();
+    state.tabs.iter().find(|tab| label(tab.id) == webview)?.file_key.clone()
+}
+
 /// The focused window's active tab's file, if it shows a Figma file and
 /// can run JavaScript (not still resuming)
 pub fn active_file(app: &AppHandle) -> Option<ActiveFile> {
+    active_file_where(app, None)
+}
+
+/// As `active_file`, for window `window`'s active tab
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn active_file_in(app: &AppHandle, window: &str) -> Option<ActiveFile> {
+    active_file_where(app, Some(window))
+}
+
+fn active_file_where(app: &AppHandle, window: Option<&str>) -> Option<ActiveFile> {
     let (id, name, view, key, editor) = {
         let state = app.state::<Tabs>().inner().0.lock().unwrap();
-        let tab = state.tabs.iter().find(|tab| tab.id == state.active() && !tab.suspended)?;
+        let active = window.map_or_else(|| state.active(), |window| state.active_in(window));
+        let tab = state.tabs.iter().find(|tab| tab.id == active && !tab.suspended)?;
         let key = tab.file_key.clone()?;
         let mut name = tab.title.as_str();
         // "Presenter · <name>" and "Audience · <name>" in Slides
@@ -2603,6 +2781,8 @@ fn sleep_after(setting: Option<Duration>) -> Option<Duration> {
 /// Freezes or closes tabs that have been hidden long enough. Call
 /// periodically, and more often while `under_pressure`
 pub fn rest_idle(app: &AppHandle) {
+    #[cfg(windows)]
+    trim_hidden(app);
     let now = Instant::now();
     let due: Vec<(u32, Instant, Rest, bool)> = {
         let state = app.state::<Tabs>().inner().0.lock().unwrap();
@@ -2659,13 +2839,39 @@ pub fn rest_idle(app: &AppHandle) {
     }
 }
 
-/// True while macOS reports memory pressure, when `rest_idle` should run
+/// True while the system is short of memory, when `rest_idle` should run
 /// more often than usual
 pub fn under_pressure() -> bool {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    return crate::pressure::current() != crate::pressure::Pressure::Normal;
-    #[cfg(windows)]
-    false
+    crate::pressure::current() != crate::pressure::Pressure::Normal
+}
+
+/// Moves hidden tabs out of RAM while the system is short of it. Not
+/// otherwise: it frees next to nothing for good, and a tab trimmed is slower
+/// to come back
+#[cfg(windows)]
+fn trim_hidden(app: &AppHandle) {
+    if !under_pressure() {
+        return;
+    }
+    let due: Vec<(u32, Instant)> = {
+        let state = app.state::<Tabs>().inner().0.lock().unwrap();
+        let due = state.tabs.iter().filter(|tab| !tab.asleep && !tab.suspended && !tab.trimmed);
+        due.filter_map(|tab| Some((tab.id, tab.hidden_since?))).collect()
+    };
+    for (id, since) in due {
+        let handle = app.clone();
+        // Where tabs are shown too, so one just selected isn't trimmed after
+        let _ = app.run_on_main_thread(move || {
+            let hidden = with_tab(&handle, id, |tab| {
+                let hidden = tab.hidden_since == Some(since) && !tab.asleep;
+                tab.trimmed |= hidden;
+                hidden
+            });
+            if let Some(webview) = handle.get_webview(&label(id)).filter(|_| hidden == Some(true)) {
+                crate::webview2::trim(&webview);
+            }
+        });
+    }
 }
 
 /// Applies `rest` to tab `id`, unless it was shown again after `since`
@@ -2874,6 +3080,15 @@ fn page_background(app: &AppHandle, kind: &str) -> Color {
 
 /// `page_background` for every tab, after the theme changed
 fn repaint_page_backgrounds(app: &AppHandle) {
+    if crate::native_renderer::hooks_tabs(app) {
+        return;
+    }
+    paint_page_backgrounds(app);
+}
+
+/// `page_background` for every tab, as the theme changes or Ligma's
+/// renderer, which they're see-through for, is turned off
+pub fn paint_page_backgrounds(app: &AppHandle) {
     let tabs: Vec<(u32, &'static str)> =
         app.state::<Tabs>().inner().0.lock().unwrap().tabs.iter().map(|tab| (tab.id, tab.kind)).collect();
     for (id, kind) in tabs {
@@ -2946,6 +3161,7 @@ pub fn layout(app: &AppHandle) {
         fit_tab_bar(app, window.label());
     }
     crate::split::forget_placed();
+    crate::native_renderer::tabs_placed();
     refresh_splits(app);
     push_state(app);
 }

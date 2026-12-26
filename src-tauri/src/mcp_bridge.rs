@@ -150,7 +150,7 @@ fn state() -> &'static Mutex<State> {
 /// thread of its own
 pub fn start(app: &AppHandle) {
     let app = app.clone();
-    std::thread::spawn(move || loop {
+    crate::thread("mcp-files", move || loop {
         sync(&app);
         std::thread::sleep(CHECK_EVERY);
     });
@@ -183,7 +183,7 @@ fn sync(app: &AppHandle) {
         };
         let (app, file_info) = (app.clone(), connection.file.clone());
         let (connected, stop) = (connection.connected.clone(), connection.stop.clone());
-        std::thread::spawn(move || keep_connected(&app, &file_info, &connected, &stop));
+        crate::thread("mcp-file", move || keep_connected(&app, &file_info, &connected, &stop));
         state.connections.insert(file.key.clone(), connection);
     }
     let connected = state.connections.values().filter(|c| c.connected.load(Ordering::Relaxed)).count();
@@ -860,6 +860,13 @@ pub const PANEL_JS: &str = r##"(() => {
   const style = document.createElement("style");
   style.textContent = `
     ${ANCHOR}:not([data-ligma-mcp]) { display: none !important; }
+    .ligma-mcp-own { border-bottom: 1px solid var(--color-border); color: var(--color-text); }
+    .ligma-mcp-own-row { display: flex; align-items: center; height: 40px; padding-right: 8px; }
+    .ligma-mcp-own-title { display: flex; flex: 1; align-items: center; min-width: 0; height: 100%; font-weight: 550; }
+    .ligma-mcp-own .ligma-mcp-chevron { width: 16px; height: 16px; }
+    .ligma-mcp-own-row button { all: unset; width: 24px; height: 24px; border-radius: 5px; color: var(--color-icon); }
+    .ligma-mcp-own-row button:hover { background: var(--color-bg-hover); }
+    .ligma-mcp-own-row button:focus-visible { outline: 1px solid var(--color-border-selected); }
     [data-ligma-mcp] .ligma-mcp-list { display: flex; flex-direction: column; padding: 0 8px 8px; }
     [data-ligma-mcp] .ligma-mcp-list[hidden], [data-ligma-mcp][data-collapsed] .ligma-mcp-list { display: none; }
     [data-ligma-mcp] .ligma-mcp-rows { display: flex; flex-direction: column; }
@@ -920,6 +927,7 @@ pub const PANEL_JS: &str = r##"(() => {
   // Figma's own section, copied as it's first seen so ours looks the same,
   // with its heading, chip and button
   let template = null;
+  let made = 0;
   let root = null;
   let chip = null;
   let chipHolder = null;
@@ -932,6 +940,15 @@ pub const PANEL_JS: &str = r##"(() => {
       localStorage.setItem(COLLAPSED, collapsed ? "1" : "0");
     } catch {}
     render();
+  };
+  const named = (section) => [...section.querySelectorAll("i18n-text, span")].find((node) => node.childElementCount === 0 && node.textContent.trim() === "MCP");
+  // A heading like those of Figma's sections, for when it has none to copy
+  const own = () => {
+    const section = element("div", "ligma-mcp-own");
+    section.innerHTML = `<div class="ligma-mcp-own-row"><div class="ligma-mcp-own-title">
+      <span class="ligma-mcp-chevron" aria-hidden="true"><svg width="16" height="16" fill="none" viewBox="0 0 16 16"><path d="m7 5.75 2.25 2.25L7 10.25" stroke="currentColor"/></svg></span><span>MCP</span>
+    </div><button type="button"><svg width="24" height="24" fill="none" viewBox="0 0 24 24"><path d="M12 6.5v11M6.5 12h11" stroke="currentColor"/></svg></button></div>`;
+    return section;
   };
   const build = () => {
     if (root || !template) return;
@@ -952,7 +969,7 @@ pub const PANEL_JS: &str = r##"(() => {
       heading?.after(chipHolder);
     }
     // Named apart from Figma's own MCP, which it takes the place of
-    const name = [...root.querySelectorAll("i18n-text, span")].find((node) => node.childElementCount === 0 && node.textContent.trim() === "MCP");
+    const name = named(root);
     if (name) name.textContent = "Ligma MCP";
     const button = root.querySelector("button");
     if (button) {
@@ -962,7 +979,7 @@ pub const PANEL_JS: &str = r##"(() => {
     }
     // The heading opens and closes the section, with the chevron Figma's
     // collapsible sections show beside it on hover
-    heading = root.querySelector('[class*="panel_title--panelTitle"]');
+    heading = root.querySelector('.ligma-mcp-own-title, [class*="panel_title--panelTitle"]');
     const chevron = root.querySelector('[class*="collapsible_panel--icon"]');
     if (chevron) {
       chevron.classList.remove(...[...chevron.classList].filter((name) => name.includes("hiddenIcon")));
@@ -1145,9 +1162,18 @@ pub const PANEL_JS: &str = r##"(() => {
       return;
     }
     if (!style.isConnected) (document.head ?? document.documentElement).append(style);
-    const anchor = document.querySelector(`${ANCHOR}:not([data-ligma-mcp])`);
-    if (anchor && !template) {
-      template = anchor.cloneNode(true);
+    const anchor = window.__ligmaDom.find(`${ANCHOR}:not([data-ligma-mcp])`);
+    // Figma's has no button yet while it's loading, and may show a card about
+    // agents instead, so ours is made again once there's a better one
+    const better = !anchor ? 0 : !named(anchor) ? 2 : anchor.querySelector("button") ? 3 : 1;
+    if (better > made) {
+      made = better;
+      template = better === 2 ? own() : anchor.cloneNode(true);
+      // What says it's loading would turn for good, and the whole page be
+      // drawn again for every frame of that
+      for (const loading of template.querySelectorAll('[role="status"]')) loading.remove();
+      root?.remove();
+      root = null;
       build();
     }
     if (!root) return;
@@ -1155,32 +1181,22 @@ pub const PANEL_JS: &str = r##"(() => {
       if (anchor.nextElementSibling !== root) anchor.after(root);
       return;
     }
-    const panel = document.querySelector(PANEL);
+    const panel = window.__ligmaDom.find(PANEL);
     const head = panel && listsProperties(panel) && [...panel.children].find((child) => child !== root);
     if (!head) root.remove();
     else if (head.nextElementSibling !== root) head.after(root);
   };
 
-  let observer = null;
-  let queued = false;
+  let stop = null;
   let ticking = 0;
   const watch = () => {
-    if (status?.on && !observer) {
-      observer = new MutationObserver(() => {
-        if (queued) return;
-        queued = true;
-        requestAnimationFrame(() => {
-          queued = false;
-          place();
-        });
-      });
-      // The document itself: Figma's page replaces what's in it as it loads
-      observer.observe(document, { childList: true, subtree: true });
+    if (status?.on && !stop) {
+      stop = window.__ligmaDom.changed(place);
       // Times like "2m" move on
       ticking = setInterval(() => root?.isConnected && !document.hidden && render(), 15000);
-    } else if (!status?.on && observer) {
-      observer.disconnect();
-      observer = null;
+    } else if (!status?.on && stop) {
+      stop();
+      stop = null;
       clearInterval(ticking);
     }
     place();

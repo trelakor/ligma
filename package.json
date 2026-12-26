@@ -14,6 +14,11 @@
     "emoji-data": "node scripts/emoji-data.mjs",
     "google-fonts": "node scripts/google-fonts.mjs",
     "prune": "node scripts/prune-worktrees.mjs",
+    "test:renderer": "node scripts/test-renderer.mjs",
+    "test:effects": "node scripts/test-effects.mjs",
+    "test:images": "node scripts/test-images.mjs",
+    "test:page": "node scripts/test-page.mjs",
+    "test:scripts": "node scripts/test-scripts.mjs",
     "graphics": "node scripts/graphics.mjs",
     "postinstall": "node scripts/install-electron.mjs"
   },
