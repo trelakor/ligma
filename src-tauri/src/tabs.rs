@@ -882,6 +882,7 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
         .initialization_script(crate::keyboard::page_js())
         .initialization_script(crate::adjustments::page_js())
         .initialization_script(crate::color_adjustments::page_js())
+        .initialization_script(crate::gradients::page_js())
         .initialization_script(crate::ai_actions::page_js())
         .initialization_script(crate::three_d::page_js())
         .initialization_script(crate::copy_code::page_js())

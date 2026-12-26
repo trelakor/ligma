@@ -1695,7 +1695,8 @@
     const at = { list: first && first[1] !== match[1] ? "strokes" : "fills", index: Number(match[2]) };
     const nodes = (api()?.currentPage.selection ?? []).filter((node) => !is3d(node));
     const other = at.list === "fills" ? "strokes" : "fills";
-    const has = (list) => nodes.some((node) => image(paintsOf(node, list)[at.index]));
+    // Not one Ligma made as a gradient (gradients.js)
+    const has = (list) => nodes.some((node) => image(paintsOf(node, list)[at.index]) && !window.__ligmaGradients?.owns(node, paintsOf(node, list)[at.index]));
     if (!has(at.list) && has(other)) at.list = other;
     return has(at.list) ? at : null;
   };

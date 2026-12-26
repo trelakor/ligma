@@ -1315,6 +1315,15 @@
   <div role="tabpanel" id="images" aria-labelledby="tab-images" hidden>
     <div class="page-title">Images</div>
     <section>
+      <h2>Fills</h2>
+      <label class="row" data-keywords="gradient multi point mesh freeform 4-color after effects grain noise grainy dither texture fill picker">
+        <span class="label">Ligma gradients
+          <div class="hint">Multi-point gradients in the gradient type menu, and grain for any gradient under its stops</div>
+        </span>
+        <input type="checkbox" class="switch" id="ligma-gradients">
+      </label>
+    </section>
+    <section>
       <h2>Image bar</h2>
       <label class="row" data-keywords="toolbar buttons labels compact">
         <span class="label">Icons only
@@ -1801,7 +1810,7 @@
     });
   }
   for (const el of document.querySelectorAll(".picker[data-options]")) picker(el);
-  const fields = ["restore", "system-title-bar", "previews", "split-view", "uniform-split", "sleep", "sleep-after", "limit", "max-hidden", "snapshots", "game-mode", "figma-notifications", "whats-new-after-updates", "discord", "discord-file", "discord-hide-files", "discord-tool", "discord-invites", "discord-join-requests", "rail-plugins", "rail-widgets", "actions-plugins-tab", "layer-previews", "frame-colors", "frame-palette", "frame-tint", "adjustments-clipboard", "adjustments-bar", "color-adjustments", "three-d", "hide-free-ai-actions", "local-remove-background", "use-background-model", "local-vectorize", "local-select-object", "local-heal", "local-upscale", "image-bar-icons", "copy-as-code", "lasso-fill", "effects-library", "classic-home", "new-home", "new-home-start", "new-home-tab-search", "ligma-mcp"];
+  const fields = ["restore", "system-title-bar", "previews", "split-view", "uniform-split", "sleep", "sleep-after", "limit", "max-hidden", "snapshots", "game-mode", "figma-notifications", "whats-new-after-updates", "discord", "discord-file", "discord-hide-files", "discord-tool", "discord-invites", "discord-join-requests", "rail-plugins", "rail-widgets", "actions-plugins-tab", "layer-previews", "frame-colors", "frame-palette", "frame-tint", "adjustments-clipboard", "adjustments-bar", "color-adjustments", "ligma-gradients", "three-d", "hide-free-ai-actions", "local-remove-background", "use-background-model", "local-vectorize", "local-select-object", "local-heal", "local-upscale", "image-bar-icons", "copy-as-code", "lasso-fill", "effects-library", "classic-home", "new-home", "new-home-start", "new-home-tab-search", "ligma-mcp"];
   // Where you are in the file, per product: switch and setting
   const whereFields = {
     "discord-page": "discordShowPage",
@@ -2558,6 +2567,7 @@
     $("adjustments-clipboard").checked = settings.adjustmentsClipboard;
     $("adjustments-bar").checked = settings.adjustmentsBar;
     $("color-adjustments").checked = settings.colorAdjustments;
+    $("ligma-gradients").checked = settings.ligmaGradients;
     $("three-d").checked = settings.threeD;
     $("hide-free-ai-actions").checked = settings.hideFreeAiActions;
     $("local-remove-background").checked = settings.localRemoveBackground;
@@ -2668,6 +2678,7 @@
       adjustmentsClipboard: $("adjustments-clipboard").checked,
       adjustmentsBar: $("adjustments-bar").checked,
       colorAdjustments: $("color-adjustments").checked,
+      ligmaGradients: $("ligma-gradients").checked,
       threeD: $("three-d").checked,
       hideFreeAiActions: $("hide-free-ai-actions").checked,
       localRemoveBackground: $("local-remove-background").checked,

@@ -142,6 +142,9 @@ pub struct Settings {
     pub three_d: bool,
     /// Photoshop's adjustments under the image picker's sliders
     pub color_adjustments: bool,
+    /// Multi-point gradients and grainy gradients in the fill picker (see
+    /// gradients.rs)
+    pub ligma_gradients: bool,
     /// In free (Starter) projects, hide the AI actions from that bar:
     /// Select area, Remove background, Edit with prompt and More
     pub hide_free_ai_actions: bool,
@@ -257,6 +260,7 @@ impl Default for Settings {
             adjustments_bar: true,
             three_d: true,
             color_adjustments: true,
+            ligma_gradients: true,
             hide_free_ai_actions: true,
             local_remove_background: true,
             use_background_model: false,
@@ -587,6 +591,7 @@ pub fn change(app: &AppHandle, settings: Settings) -> Result<(), String> {
     crate::toolbar::apply_settings(app, &settings);
     crate::adjustments::apply_settings(app, &settings);
     crate::color_adjustments::apply_settings(app, &settings);
+    crate::gradients::apply_settings(app, &settings);
     crate::ai_actions::apply_settings(app, &settings);
     crate::three_d::apply_settings(app, &settings);
     crate::copy_code::apply_settings(app, &settings);
