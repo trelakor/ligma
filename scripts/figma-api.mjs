@@ -43,8 +43,8 @@ const read = (source) => {
     const extended = /^(?:<[^{]*>)?\s*extends\b([^{]*)\{/.exec(body)?.[1];
     if (extended) found[`${start[2]} extends`] = tidy(extended);
     // Members are indented by two, and what's in them by more. One that takes
-    // several lines ends with a bracket indented by two
-    for (const member of body.split(/\n(?=  [^\s)\]}|&])/).slice(1)) {
+    // several lines ends with a bracket indented by two, or has one between
+    for (const member of body.split(/\n(?=  [^\s)\]}>|&])/).slice(1)) {
       const name = /^\s*(?:readonly )?(\w+)/.exec(member)?.[1];
       if (!name) continue;
       const text = tidy(member.replace(/\n}[\s\S]*$/, ""));
