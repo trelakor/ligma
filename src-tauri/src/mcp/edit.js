@@ -17,7 +17,15 @@
   // ask about that alone. `deleted` counts those of its earlier edits
   const MANY = 20;
 
-  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  const exact = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  // Figma keeps numbers in less detail than JavaScript, so scaling a layer
+  // there and back is a hair off
+  const same = (a, b) => {
+    if (typeof a === "number" && typeof b === "number") return Math.abs(a - b) < 0.001;
+    if (typeof a !== "object" || typeof b !== "object" || !a || !b) return a === b;
+    const keys = Object.keys(a);
+    return Array.isArray(a) === Array.isArray(b) && keys.length === Object.keys(b).length && keys.every((key) => Object.hasOwn(b, key) && same(a[key], b[key]));
+  };
   // Undefined too for what a layer doesn't have, or won't say
   const read = (node, key) => {
     try {
@@ -36,7 +44,12 @@
     "layoutPositioning", "layoutSizingHorizontal", "layoutSizingVertical", "strokeWeight", "strokeTopWeight",
     "strokeRightWeight", "strokeBottomWeight", "strokeLeftWeight", "strokeAlign", "cornerRadius", "topLeftRadius", "topRightRadius",
     "bottomRightRadius", "bottomLeftRadius",
+    // FigJam's, a connector's ends after its line, which decides what they take
+    "isWideWidth", "shapeType", "connectorLineType", "connectorStart", "connectorEnd", "connectorStartStrokeCap",
+    "connectorEndStrokeCap", "code", "codeLanguage",
+    "isSkippedSlide",
   ];
+  const ENDS = ["connectorLineType", "connectorStart", "connectorEnd"];
   const STYLED = [
     ["fills", "fillStyleId", "setFillStyleIdAsync"],
     ["strokes", "strokeStyleId", "setStrokeStyleIdAsync"],
@@ -48,8 +61,32 @@
     ["hyperlink", "setRangeHyperlink"], ["listOptions", "setRangeListOptions"], ["indentation", "setRangeIndentation"],
     ["fills", "setRangeFills"],
   ];
+  // Of the text in sticky notes, shapes, connectors and table cells
+  const LABEL_RUN = RUN.filter(([key]) => ["fontName", "fontSize", "letterSpacing", "textCase", "textDecoration", "hyperlink", "fills"].includes(key));
+  // What FigJam writes in, for a text that has no font yet
+  const FIGJAM_FONT = { family: "Inter", style: "Medium" };
+  const CODE_FONT = { family: "Source Code Pro", style: "Medium" };
 
   const flows = (node) => node.parent?.layoutMode && node.parent.layoutMode !== "NONE" && node.layoutPositioning !== "ABSOLUTE";
+
+  // Slides and Buzz lay these out themselves, and a connector goes where its
+  // ends are
+  const placed = (node) => ["SLIDE_ROW", "SLIDE_GRID"].includes(node.parent?.type) || node.type === "CONNECTOR";
+
+  const labelOf = (text) => ({
+    characters: text.characters,
+    runs: text.characters ? plain(text.getStyledTextSegments(LABEL_RUN.map(([key]) => key))) : [],
+  });
+
+  const cellsOf = (table) =>
+    Array.from({ length: table.numRows }, (_, row) =>
+      Array.from({ length: table.numColumns }, (_, column) => {
+        const cell = table.cellAt(row, column);
+        return { ...labelOf(cell.text), fills: plain(cell.fills) };
+      }),
+    );
+
+  const isAsset = (node) => window.figma.editorType === "buzz" && node.parent?.type === "SLIDE_ROW";
 
   // What an edit may change in a layer. Leaves out what follows from
   // something else, like where auto layout puts it, which comes back on its
@@ -57,6 +94,8 @@
   const snapshot = (node) => {
     const out = {};
     for (const key of LOOKS) {
+      // Figma's, the slide's number
+      if (key === "name" && node.type === "SLIDE") continue;
       const value = read(node, key);
       if (value !== undefined) out[key] = value;
     }
@@ -77,13 +116,24 @@
         runs: node.characters ? plain(node.getStyledTextSegments([...RUN.map(([key]) => key), "textStyleId", "fillStyleId"])) : [],
       };
     } else if (node.text?.characters !== undefined) {
-      out.label = node.text.characters;
+      out.label = labelOf(node.text);
+    }
+    if (node.type === "TABLE") out.cells = cellsOf(node);
+    if (node.getSlideTransition) {
+      const { style, timing, ...rest } = plain(node.getSlideTransition());
+      // Without a style, Figma won't take the others back
+      out.transition = style === "NONE" ? { style, timing } : { style, timing, ...rest };
+    }
+    if (isAsset(node)) {
+      const asset = window.figma.buzz.getBuzzAssetTypeForNode(node);
+      // Figma won't make it custom again
+      if (asset && asset !== "CUSTOM") out.asset = asset;
     }
     if (node.type === "INSTANCE") {
       out.properties = Object.fromEntries(Object.entries(node.componentProperties ?? {}).map(([key, { value }]) => [key, value]));
     }
     if ("rotation" in node) out.rotation = node.rotation;
-    if ("x" in node && !flows(node)) Object.assign(out, { x: node.x, y: node.y });
+    if ("x" in node && !flows(node) && !placed(node)) Object.assign(out, { x: node.x, y: node.y });
     const auto = node.type === "TEXT" ? node.textAutoResize : "NONE";
     if (node.resize && node.type !== "GROUP") {
       if ((node.layoutSizingHorizontal ?? "FIXED") === "FIXED" && auto !== "WIDTH_AND_HEIGHT") out.width = node.width;
@@ -99,7 +149,14 @@
 
   const loadOwnFonts = async (figma, node) => {
     if (node.characters?.length) await loadFonts(figma, node.getRangeAllFontNames(0, node.characters.length));
-    else if (!isMixed(node.fontName)) await loadFonts(figma, [node.fontName]);
+    else if (!isMixed(node.fontName)) await loadFonts(figma, [node.fontName.family ? node.fontName : FIGJAM_FONT]);
+  };
+
+  const restoreLabel = async (figma, text, before) => {
+    await loadOwnFonts(figma, text);
+    await loadFonts(figma, before.runs.map((run) => run.fontName));
+    text.characters = before.characters;
+    for (const run of before.runs) for (const [name, set] of LABEL_RUN) if (run[name] !== undefined) text[set](run.start, run.end, run[name]);
   };
 
   const GEOMETRY = ["rotation", "width", "height", "x", "y"];
@@ -134,8 +191,25 @@
             if (run.textStyleId) await node.setRangeTextStyleIdAsync(run.start, run.end, run.textStyleId);
           }
         } else if (key === "label") {
-          await loadOwnFonts(figma, node.text);
-          node.text.characters = value;
+          await restoreLabel(figma, node.text, value);
+        } else if (key === "cells") {
+          // Edits only add rows and columns, at the end
+          while (node.numRows > value.length) node.removeRow(node.numRows - 1);
+          while (node.numColumns > value[0].length) node.removeColumn(node.numColumns - 1);
+          for (const [row, cells] of value.entries()) {
+            for (const [column, { fills, ...label }] of cells.entries()) {
+              const cell = node.cellAt(row, column);
+              if (!same(labelOf(cell.text), label)) await restoreLabel(figma, cell.text, label);
+              if (!same(plain(cell.fills), fills)) cell.fills = fills;
+            }
+          }
+        } else if (key === "code") {
+          await loadFonts(figma, [CODE_FONT]);
+          node.code = value;
+        } else if (key === "transition") {
+          node.setSlideTransition({ duration: 0.3, curve: "EASE_OUT", ...value });
+        } else if (key === "asset") {
+          figma.buzz.setBuzzAssetTypeForNode(node, value);
         } else if (key === "properties") {
           node.setProperties(value);
         } else if (key === "width") {
@@ -166,6 +240,8 @@
     return out;
   };
 
+  const slidesOf = (node) => (node.type === "SLIDE_ROW" ? node.children : [node]).filter((one) => one.type === "SLIDE");
+
   const named = (node) => ({ id: node.id, name: node.name, type: node.type });
 
   // Undoes one entry. `careful` leaves alone what changed since, and
@@ -173,13 +249,42 @@
   const revert = async (figma, entry, careful, made = new Set(entry.made)) => {
     const left = new Map();
     const nodes = new Map();
+    // As undoing starts, before putting one layer back moves those in it
+    const found = new Map();
     for (const { id } of entry.nodes) {
       const node = await figma.getNodeByIdAsync(id);
       // Someone removed it since, which stands
       if (!node || node.removed) continue;
       await pageOf(node)?.loadAsync?.();
       nodes.set(id, node);
+      found.set(id, snapshot(node));
     }
+    const failed = [];
+    // Puts back those of the changed properties `picked` takes
+    const putBack = async (picked) => {
+      for (const { id, before, after } of entry.nodes) {
+        const node = nodes.get(id);
+        if (!node || node.removed) continue;
+        const now = snapshot(node);
+        const keys = Object.keys(before).filter((key) => {
+          if (!picked(key) || exact(before[key], now[key])) return false;
+          // A size or place that followed from the edit has no value after it
+          const was = found.get(id)[key];
+          // Not the edit's, unless undoing it changed it, as moving a slide
+          // back takes its transition
+          if (exact(before[key], after[key]) && exact(was, now[key])) return false;
+          if (careful && after[key] !== undefined && was !== undefined && !same(was, after[key])) {
+            left.set(id, named(node));
+            return false;
+          }
+          return true;
+        });
+        for (const key of await restore(figma, node, before, keys)) failed.push({ id, node, key, value: before[key] });
+      }
+      await breathe();
+    };
+    // While what the edit joined them to is still there
+    await putBack((key) => ENDS.includes(key));
     // First out of what the edit made, which goes next
     const moved = [];
     for (const { id, place } of entry.nodes) {
@@ -210,25 +315,8 @@
       parent.insertChild(others.findLastIndex((one) => earlier.has(one.id)) + 1, node);
     }
     // Sizes and places last, as layouts decide them
-    const failed = [];
-    for (const geometry of [false, true]) {
-      for (const { id, before, after } of entry.nodes) {
-        const node = nodes.get(id);
-        if (!node || node.removed) continue;
-        const now = snapshot(node);
-        const keys = Object.keys(before).filter((key) => {
-          if (GEOMETRY.includes(key) !== geometry || same(before[key], after[key]) || same(before[key], now[key])) return false;
-          // A size or place that followed from the edit has no value after it
-          if (careful && after[key] !== undefined && now[key] !== undefined && !same(now[key], after[key])) {
-            left.set(id, named(node));
-            return false;
-          }
-          return true;
-        });
-        for (const key of await restore(figma, node, before, keys)) failed.push({ id, node, key, value: before[key] });
-      }
-      await breathe();
-    }
+    await putBack((key) => !ENDS.includes(key) && !GEOMETRY.includes(key));
+    await putBack((key) => GEOMETRY.includes(key));
     // What Figma wouldn't take may have followed from the rest
     for (const { id, node, key, value } of failed) if (!node.removed && !same(snapshot(node)[key], value)) left.set(id, named(node));
     return [...left.values()];
@@ -290,6 +378,20 @@
     };
   };
 
+  const fetchImage = async (figma, link) => {
+    let timer;
+    const late = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Refused(`${link} took too long to load`)), 10000);
+    });
+    try {
+      return (await Promise.race([figma.createImageAsync(link), late])).hash;
+    } catch (error) {
+      throw error instanceof Refused ? error : new Refused(`Figma couldn't load the image ${link}: ${error?.message ?? error}`);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
   const toPaints = async (figma, value, find) => {
     if (value === null) return [];
     const paints = [];
@@ -318,9 +420,10 @@
         const gradientTransform = [[cos, sin, 0.5 - cos / 2 - sin / 2], [-sin, cos, 0.5 + sin / 2 - cos / 2]];
         paints.push({ type, gradientStops: stops, gradientTransform: type === "GRADIENT_LINEAR" ? gradientTransform : [[1, 0, 0], [0, 1, 0]] });
       } else if (item?.image) {
-        paints.push({ type: "IMAGE", imageHash: item.image, scaleMode: oneOf("fit", item.fit ?? "fill", { fill: "FILL", fit: "FIT", crop: "CROP", tile: "TILE" }) });
+        const imageHash = /^https?:/.test(item.image) ? await fetchImage(figma, item.image) : item.image;
+        paints.push({ type: "IMAGE", imageHash, scaleMode: oneOf("fit", item.fit ?? "fill", { fill: "FILL", fit: "FIT", crop: "CROP", tile: "TILE" }) });
       } else {
-        throw new Refused(`A fill is a color like "#0D99FF", { variable }, { gradient, stops } or { image }, not ${JSON.stringify(item)}`);
+        throw new Refused(`A fill is a color like "#0D99FF", { variable }, { gradient, stops } or { image }, its link, not ${JSON.stringify(item)}`);
       }
     }
     return paints;
@@ -376,11 +479,28 @@
     return percent ? { unit: "PERCENT", value: Number(percent) } : { unit: "PIXELS", value: number(name, value) };
   };
 
+  // The text in a sticky note, a shape, a connector or a table's cell
+  const setLabel = async (figma, label, value, find) => {
+    const text = typeof value === "object" ? value : { text: value };
+    const known = ["text", "font", "size", "color"];
+    const odd = Object.keys(text).find((key) => !known.includes(key));
+    if (odd) throw new Refused(`This text has no ${odd}. It takes ${known.join(", ")}`);
+    await loadOwnFonts(figma, label);
+    if (text.text !== undefined) label.characters = String(text.text);
+    if (!label.characters) return;
+    if (text.font !== undefined) {
+      const font = await find.font(text.font);
+      await figma.loadFontAsync(font);
+      label.fontName = font;
+    }
+    if (text.size !== undefined) label.fontSize = number("size", text.size);
+    if (text.color !== undefined) label.fills = await toPaints(figma, text.color, find);
+  };
+
   const setText = async (figma, node, value, find) => {
     if (node.type !== "TEXT") {
       if (!node.text) throw new Refused(`${node.type} has no text. Change the text layer in it.`);
-      await loadOwnFonts(figma, node.text);
-      node.text.characters = String(value?.text ?? value);
+      await setLabel(figma, node.text, value, find);
       return;
     }
     const text = typeof value === "string" ? { text: value } : value;
@@ -418,9 +538,78 @@
     node.setProperties(next);
   };
 
+  // --- FigJam, Slides and Buzz ---
+
+  const names = (list) => Object.fromEntries(list.map((name) => [name.toLowerCase(), name]));
+  const SHAPES = {
+    ...names([
+      "SQUARE", "ELLIPSE", "DIAMOND", "TRIANGLE_UP", "TRIANGLE_DOWN", "ROUNDED_RECTANGLE", "PARALLELOGRAM_RIGHT", "PARALLELOGRAM_LEFT",
+      "TRAPEZOID", "PREDEFINED_PROCESS", "SHIELD", "DOCUMENT_SINGLE", "DOCUMENT_MULTIPLE", "MANUAL_INPUT", "HEXAGON", "CHEVRON",
+      "PENTAGON", "OCTAGON", "STAR", "PLUS", "ARROW_LEFT", "ARROW_RIGHT", "SUMMING_JUNCTION", "OR", "SPEECH_BUBBLE", "INTERNAL_STORAGE",
+    ]),
+    database: "ENG_DATABASE", queue: "ENG_QUEUE", file: "ENG_FILE", folder: "ENG_FOLDER",
+  };
+  const LINES = names(["ELBOWED", "STRAIGHT", "CURVED"]);
+  const CAPS = {
+    none: "NONE", arrow: "ARROW_LINES", filled_arrow: "ARROW_EQUILATERAL", triangle: "TRIANGLE_FILLED", diamond: "DIAMOND_FILLED",
+    circle: "CIRCLE_FILLED", ...names(["ERD_ZERO_OR_ONE", "ERD_EXACTLY_ONE", "ERD_ZERO_OR_MORE", "ERD_ONE_OR_MORE", "ERD_ONE", "ERD_MANY"]),
+  };
+  const LANGUAGES = names([
+    "TYPESCRIPT", "CPP", "RUBY", "CSS", "JAVASCRIPT", "HTML", "JSON", "GRAPHQL", "PYTHON", "GO", "SQL", "SWIFT", "KOTLIN", "RUST", "BASH",
+    "PLAINTEXT", "DART",
+  ]);
+  const CURVES = names(["EASE_IN", "EASE_OUT", "EASE_IN_AND_OUT", "LINEAR", "GENTLE", "QUICK", "BOUNCY", "SLOW"]);
+
+  const setConnector = async (node, { line, from, to, ends }, find) => {
+    if (line !== undefined) node.connectorLineType = oneOf("line", line, LINES);
+    // A straight line only goes to the middle, and others to the best side
+    const magnet = node.connectorLineType === "STRAIGHT" ? "CENTER" : "AUTO";
+    for (const [name, end, key] of [["from", from, "connectorStart"], ["to", to, "connectorEnd"]]) {
+      if (typeof end === "string") node[key] = { endpointNodeId: (await find.layer(end, name)).id, magnet };
+      else if (end !== undefined) node[key] = { position: { x: number(`${name}'s x`, end?.x), y: number(`${name}'s y`, end?.y) } };
+      else if (line !== undefined && node[key].magnet) node[key] = { endpointNodeId: node[key].endpointNodeId, magnet };
+    }
+    if (ends !== undefined) {
+      if (!Array.isArray(ends) || ends.length !== 2) throw new Refused('ends is [start, end], such as ["none", "arrow"]');
+      [node.connectorStartStrokeCap, node.connectorEndStrokeCap] = ends.map((cap) => oneOf("ends", cap, CAPS));
+    }
+  };
+
+  // From the top left, adding the rows and columns it needs. null leaves a
+  // cell as it is
+  const setCells = async (figma, node, cells, find) => {
+    if (!Array.isArray(cells) || !cells.length || !cells.every(Array.isArray)) throw new Refused("cells is a list of rows, each a list of texts");
+    while (node.numRows < cells.length) node.insertRow(node.numRows);
+    while (node.numColumns < Math.max(...cells.map((row) => row.length))) node.insertColumn(node.numColumns);
+    for (const [row, values] of cells.entries()) {
+      for (const [column, value] of values.entries()) {
+        if (value === null) continue;
+        const cell = node.cellAt(row, column);
+        const { fills, ...text } = typeof value === "object" ? value : { text: value };
+        if (Object.keys(text).length) await setLabel(figma, cell.text, text, find);
+        if (fills !== undefined) cell.fills = await toPaints(figma, fills, find);
+      }
+    }
+  };
+
+  const setTransition = (node, value) => {
+    const { style = "none", duration = 0.3, curve = "ease_out", delay } = typeof value === "string" ? { style: value } : (value ?? {});
+    try {
+      node.setSlideTransition({
+        style: String(style).toUpperCase(),
+        duration: number("duration", duration),
+        curve: oneOf("curve", curve, CURVES),
+        timing: delay === undefined ? { type: "ON_CLICK" } : { type: "AFTER_DELAY", delay: number("delay", delay) },
+      });
+    } catch (error) {
+      throw error instanceof Refused ? error : new Refused(`transition is { style, duration, curve, delay }: ${error?.message ?? error}`);
+    }
+  };
+
   const PROPS = [
     "name", "x", "y", "width", "height", "rotation", "opacity", "hidden", "absolute", "sizing", "layout", "fills", "fillStyle",
-    "stroke", "radius", "effects", "clip", "text", "properties",
+    "stroke", "radius", "effects", "clip", "text", "properties", "shape", "wide", "line", "from", "to", "ends", "cells", "code", "language",
+    "skipped", "transition", "asset", "fit",
   ];
 
   const setProps = async (figma, node, props, find) => {
@@ -429,7 +618,49 @@
     const need = (field, what) => {
       if (!(field in node)) throw new Refused(`${node.type} can't have ${what}`);
     };
-    if (props.name !== undefined) node.name = String(props.name);
+    if (props.shape !== undefined) {
+      need("shapeType", "a shape");
+      node.shapeType = oneOf("shape", props.shape, SHAPES);
+    }
+    if (["line", "from", "to", "ends"].some((key) => props[key] !== undefined)) {
+      need("connectorLineType", "line, from, to or ends");
+      await setConnector(node, props, find);
+    }
+    if (props.wide !== undefined) {
+      need("isWideWidth", "wide");
+      node.isWideWidth = Boolean(props.wide);
+    }
+    if (props.cells !== undefined) {
+      need("numRows", "cells");
+      await setCells(figma, node, props.cells, find);
+    }
+    if (props.code !== undefined) {
+      need("code", "code");
+      await loadFonts(figma, [CODE_FONT]);
+      node.code = String(props.code);
+    }
+    if (props.language !== undefined) {
+      need("codeLanguage", "a language");
+      node.codeLanguage = oneOf("language", props.language, LANGUAGES);
+    }
+    if (props.skipped !== undefined) {
+      need("isSkippedSlide", "skipped");
+      node.isSkippedSlide = Boolean(props.skipped);
+    }
+    if (props.transition !== undefined) {
+      need("setSlideTransition", "a transition");
+      setTransition(node, props.transition);
+    }
+    if (props.asset !== undefined || props.fit !== undefined) {
+      if (!isAsset(node)) throw new Refused("asset and fit are for Buzz's assets, the frames in its rows");
+      if (props.asset !== undefined) figma.buzz.setBuzzAssetTypeForNode(node, String(props.asset).toUpperCase());
+      if (props.fit !== undefined) {
+        if (!Array.isArray(props.fit) || props.fit.length !== 2) throw new Refused("fit is [width, height]");
+        figma.buzz.smartResize(node, number("width", props.fit[0]), number("height", props.fit[1]));
+      }
+    }
+    // Figma names a slide by its number
+    if (props.name !== undefined && node.type !== "SLIDE") node.name = String(props.name);
     if (props.text !== undefined) await setText(figma, node, props.text, find);
     if (props.properties !== undefined) setProperties(node, props.properties);
     if (props.layout !== undefined) setLayout(node, props.layout);
@@ -497,10 +728,11 @@
 
   const MAKE = {
     FRAME: "createFrame", RECTANGLE: "createRectangle", ELLIPSE: "createEllipse", LINE: "createLine", TEXT: "createText",
-    COMPONENT: "createComponent", SECTION: "createSection", STICKY: "createSticky",
+    COMPONENT: "createComponent", SECTION: "createSection", STAR: "createStar", POLYGON: "createPolygon", STICKY: "createSticky",
+    SHAPE: "createShapeWithText", CONNECTOR: "createConnector", TABLE: "createTable", CODE: "createCodeBlock", SLIDE: "createSlide",
   };
 
-  const make = async (figma, op) => {
+  const make = async (figma, op, parent, find) => {
     const type = String(op.type ?? (op.children ? "FRAME" : "")).toUpperCase();
     if (type === "INSTANCE") {
       if (!op.component) throw new Refused("An INSTANCE needs component, the id of a component from get_design_system");
@@ -513,13 +745,28 @@
       if (typeof op.svg !== "string") throw new Refused("An SVG needs svg, its source");
       return figma.createNodeFromSvg(op.svg);
     }
+    if (type === "COPY") {
+      if (op.of === undefined) throw new Refused("A COPY needs of, the id of the layer to copy");
+      const node = await find.layer(op.of, "of");
+      if (["PAGE", "SLIDE_ROW", "SLIDE_GRID"].includes(node.type)) throw new Refused(`${node.type} can't be copied. Copy what's in it.`);
+      return node.clone();
+    }
+    if (type === "ROW") {
+      if (figma.editorType === "slides") return figma.createSlideRow();
+      if (figma.editorType === "buzz") return figma.createCanvasRow();
+    }
+    if (figma.editorType === "buzz" && (type === "ASSET" || (type === "FRAME" && LAID_OUT.includes(parent.type)))) return figma.buzz.createFrame();
+    // As many as it needs, rather than Figma's two by two and empty
+    if (type === "TABLE" && figma.createTable && Array.isArray(op.cells)) return figma.createTable(op.cells.length || 1, Math.max(1, ...op.cells.map((row) => row?.length || 1)));
     const method = MAKE[type];
-    if (!method) throw new Refused(`type can be ${[...Object.keys(MAKE), "INSTANCE", "SVG"].join(", ")}, not ${JSON.stringify(op.type)}`);
+    if (!method) throw new Refused(`type can be ${[...Object.keys(MAKE), "ROW", "ASSET", "INSTANCE", "SVG", "COPY"].join(", ")}, not ${JSON.stringify(op.type)}`);
     if (typeof figma[method] !== "function") throw new Refused(`${type} can't be made in this editor`);
     return figma[method]();
   };
 
-  const OP_KEYS = ["op", "as", "type", "parent", "index", "component", "svg", "children"];
+  const OP_KEYS = ["op", "as", "type", "parent", "index", "component", "svg", "children", "of", "layers"];
+  const LAID_OUT = ["SLIDE_ROW", "SLIDE_GRID"];
+  const gridOf = (page) => page.children.find((one) => one.type === "SLIDE_GRID");
 
   const TAKES_CHILDREN = "children, such as a frame, a section or a page";
 
@@ -537,6 +784,7 @@
       if (!refs.has(id)) throw new Refused(`${id} isn't the \`as\` of an earlier change in this call`);
       return refs.get(id);
     };
+    find.layer = lookUp;
 
     // First, whether the user allowed all of it, with nothing changed yet
     const outside = new Map();
@@ -562,7 +810,7 @@
           if (!isRef(op.node)) check(await lookUp(op.node, "node"), "change");
         } else if (op.op === "move") {
           if (!isRef(op.node)) check(await lookUp(op.node, "node"), "change");
-          if (!isRef(op.parent)) check(await lookUp(op.parent, "parent"), "add");
+          if (op.parent !== undefined && !isRef(op.parent)) check(await lookUp(op.parent, "parent"), "add");
         } else if (op.op === "delete") {
           for (const id of op.nodes ?? [op.node]) {
             if (isRef(id)) continue;
@@ -593,20 +841,36 @@
     // Layers in the parents that moves take from or put into, as they were
     const orders = {};
     const ordered = (parent) => (orders[parent.id] ??= (parent.children ?? []).filter((one) => !made.has(one.id)).map((one) => one.id));
-    const touch = (node, moves = false) => {
+    // `follows` is for a layer Figma may move along with another
+    const touch = (node, moves = false, follows = false) => {
       if (moves) ordered(node.parent);
       if (made.has(node.id)) return;
       const entry = touched.get(node.id) ?? { node, before: snapshot(node) };
-      if (moves && !entry.place) entry.place = { parent: node.parent.id };
+      if (moves && !entry.place) entry.place = { parent: node.parent.id, ...(follows ? { follows } : {}) };
       touched.set(node.id, entry);
     };
     const roots = [];
     const made = new Set();
+    const copies = new Map();
     const hidden = new Map();
     const gone = [];
     const answer = [];
 
+    // Rows go in the grid of Slides and Buzz, and slides and assets in rows
     const put = (node, parent, index) => {
+      const laidOut = node.type === "SLIDE" || (window.figma.editorType === "buzz" && isAsset(node));
+      if (node.type === "SLIDE_ROW") {
+        if (parent.type === "PAGE") parent = gridOf(parent);
+        if (parent?.type !== "SLIDE_GRID") throw new Refused("A row's parent is the page");
+        if (index === undefined && node.parent === parent) return;
+      } else if (laidOut && parent.type === "PAGE") {
+        // At the end, where Figma made it
+        if (index === undefined) return;
+        parent = node.parent;
+      } else if (LAID_OUT.includes(parent.type) && (parent.type === "SLIDE_GRID" || (node.type !== "SLIDE" && window.figma.editorType === "slides"))) {
+        throw new Refused(parent.type === "SLIDE_GRID" ? "Put it in a row, or in the page for the end" : `Put ${node.type} in a slide rather than in a row`);
+      } else if (node.type === "SLIDE" && parent.type !== "SLIDE_ROW") throw new Refused("A slide's parent is a row, or the page for the end");
+      if (parent.type === "SLIDE_ROW" && !["SLIDE", "FRAME", "COMPONENT", "INSTANCE"].includes(node.type)) throw new Refused(`Put ${node.type} in an asset rather than in a row`);
       if (!parent.appendChild) throw new Refused(`${parent.name} can't hold ${TAKES_CHILDREN}`);
       if (index === undefined) parent.appendChild(node);
       else {
@@ -618,7 +882,18 @@
     };
 
     const create = async (op, parent, top) => {
-      const node = await make(figma, op);
+      const node = await make(figma, op, parent, find);
+      if (op.of !== undefined && parent.type === "PAGE") {
+        // A slide's or an asset's copy comes after it and its earlier copies
+        const source = await find.layer(op.of, "of");
+        if (source.parent.type === "SLIDE_ROW") {
+          parent = source.parent;
+          const rest = parent.children.filter((one) => one !== node);
+          const last = Math.max(rest.indexOf(source), rest.indexOf(copies.get(source.id)));
+          copies.set(source.id, node);
+          op = { ...op, index: op.index ?? last + 1 };
+        }
+      }
       // Before anything can fail, so it's taken back with the rest
       if (top) roots.push(node.id);
       const claim = () => {
@@ -626,13 +901,14 @@
           made.add(one.id);
           own.add(one.id);
         }
+        // Figma makes a row for the first slide, which goes with it
+        if (node.parent?.type === "SLIDE_ROW" && node.parent.children.length === 1) own.add(node.parent.id);
       };
       claim();
-      if (node.type === "FRAME" || node.type === "COMPONENT") {
-        if (op.svg === undefined) node.fills = [];
-      }
+      const copy = op.of !== undefined;
+      if ((node.type === "FRAME" || node.type === "COMPONENT") && op.svg === undefined && !copy && !isAsset(node)) node.fills = [];
       // Beside what's on the page rather than on top of it
-      const beside = parent.type === "PAGE" && op.x === undefined && op.y === undefined ? parent.children.filter((one) => one !== node && "width" in one) : [];
+      const beside = parent.type === "PAGE" && node.type !== "CONNECTOR" && !LAID_OUT.includes(node.parent?.type) && node.type !== "SLIDE_ROW" && op.x === undefined && op.y === undefined ? parent.children.filter((one) => one !== node && "width" in one && one.type !== "SLIDE_GRID") : [];
       put(node, parent, op.index);
       if (beside.length) {
         node.x = Math.round(Math.max(...beside.map((one) => one.x + one.width)) + 100);
@@ -641,12 +917,17 @@
       const props = Object.fromEntries(Object.entries(op).filter(([key]) => !OP_KEYS.includes(key)));
       const { sizing, ...rest } = props;
       await setProps(figma, node, rest, find);
+      for (const [name, own] of Object.entries(copy ? (op.layers ?? {}) : {})) {
+        const [layer] = within(node).filter((one) => one !== node && one.name === name);
+        if (!layer) throw new Refused(`The copy has no layer named ${name}. It has ${within(node).slice(1, 30).map((one) => one.name).join(", ")}`);
+        await setProps(figma, layer, own, find);
+      }
       if (op.children?.length) {
         if (!node.appendChild || node.type === "INSTANCE") throw new Refused(`${node.type} can't hold ${TAKES_CHILDREN}`);
         for (const child of op.children) await create({ ...child }, node, false);
       }
       // Once its children are in, as sizes given or left out decide it
-      const lays = node.layoutMode && node.layoutMode !== "NONE" && node.type !== "INSTANCE";
+      const lays = !copy && !isAsset(node) && node.type !== "SLIDE" && node.layoutMode && node.layoutMode !== "NONE" && node.type !== "INSTANCE";
       if (sizing !== undefined) await setProps(figma, node, { sizing }, find);
       else if (lays) {
         node.layoutSizingHorizontal = op.width === undefined ? "HUG" : "FIXED";
@@ -684,22 +965,26 @@
         } else if (op.op === "set") {
           const node = await lookUp(op.node, "node");
           const { op: _, node: __, ...props } = op;
-          touch(node);
+          // Figma puts a connector above what it joins
+          const joins = props.from !== undefined || props.to !== undefined;
+          touch(node, joins, joins);
           // A new layout or size moves what's in it
+          if (props.asset !== undefined || props.fit !== undefined) for (const one of within(node)) touch(one);
           if ((props.layout !== undefined || props.width !== undefined || props.height !== undefined) && node.type !== "INSTANCE") {
             for (const child of node.children ?? []) touch(child);
           }
           await setProps(figma, node, props, find);
         } else if (op.op === "move") {
           const node = await lookUp(op.node, "node");
-          const parent = await lookUp(op.parent, "parent");
+          const parent = op.parent === undefined ? node.parent : await lookUp(op.parent, "parent");
           if (node.type === "PAGE") throw new Refused("Pages can't be moved here");
           // Figma removes a group with its last layer
-          if (["GROUP", "BOOLEAN_OPERATION", "COMPONENT_SET"].includes(node.parent.type) && node.parent.children.length === 1 && node.parent !== parent) {
+          if (["GROUP", "BOOLEAN_OPERATION", "COMPONENT_SET", "SLIDE_ROW"].includes(node.parent.type) && node.parent.children.length === 1 && node.parent !== parent) {
             throw new Refused(`${node.name} is the last layer in ${node.parent.name}, which would go with it. Move ${node.parent.name} instead.`);
           }
           touch(node, true);
-          ordered(parent);
+          for (const connector of node.attachedConnectors ?? []) touch(connector, true, true);
+          ordered(node.type === "SLIDE_ROW" ? node.parent : parent);
           put(node, parent, op.index);
           const { op: _, node: __, parent: ___, index: ____, ...props } = op;
           await setProps(figma, node, props, find);
@@ -711,6 +996,11 @@
             }
             touch(node);
             node.visible = false;
+            // Figma still shows a hidden slide, but not a skipped one
+            for (const slide of slidesOf(node)) {
+              touch(slide);
+              slide.isSkippedSlide = true;
+            }
             hidden.set(node.id, node);
           }
         }
@@ -734,7 +1024,7 @@
     try {
       figma.commitUndo();
     } catch {}
-    const changed = journal.nodes.filter((one) => !before.has(one.id) && !hidden.has(one.id) && (one.place || !same(one.before, one.after))).map(({ id }) => named(touched.get(id).node));
+    const changed = journal.nodes.filter((one) => !before.has(one.id) && !hidden.has(one.id) && ((one.place && !one.place.follows) || !same(one.before, one.after))).map(({ id }) => named(touched.get(id).node));
     return {
       journal,
       added: roots.filter((id) => !gone.includes(id)).map((id) => answer.find((one) => one.id === id)).map(({ id, name, type }) => ({ id, name, type })),
@@ -778,7 +1068,10 @@
       const node = await figma.getNodeByIdAsync(id);
       if (!node || node.removed) continue;
       // Someone showed it again since, so they want it
-      if (node.visible) kept++;
+      if (node.visible || slidesOf(node).some((slide) => !slide.isSkippedSlide)) {
+        node.visible = true;
+        kept++;
+      }
       else node.remove();
     }
     if (ids.length) {

@@ -72,6 +72,8 @@
     };
     return {
       variable: (alias) => (alias?.id && figma.variables ? once(alias.id, () => figma.variables.getVariableByIdAsync(alias.id)) : null),
+      // The kind of post or ad it is, in Buzz
+      asset: (node) => (figma.editorType === "buzz" && node.parent?.type === "SLIDE_ROW" ? figma.buzz.getBuzzAssetTypeForNode(node)?.toLowerCase() : undefined),
       style: (id) => (id && !isMixed(id) && figma.getStyleByIdAsync ? once(id, () => figma.getStyleByIdAsync(id)) : null),
     };
   };
@@ -178,8 +180,23 @@
         );
       }
       if (node.type === "CONNECTOR") {
-        Object.assign(out, { from: node.connectorStart.endpointNodeId, to: node.connectorEnd.endpointNodeId });
+        const end = ({ endpointNodeId, magnet, position }) => (magnet || !position ? endpointNodeId : position);
+        const cap = (name) => name.toLowerCase().replace("arrow_lines", "arrow").replace("arrow_equilateral", "filled_arrow").replace("_filled", "");
+        Object.assign(out, {
+          from: end(node.connectorStart), to: end(node.connectorEnd), line: node.connectorLineType.toLowerCase(),
+          ends: [node.connectorStartStrokeCap, node.connectorEndStrokeCap].map(cap),
+        });
       }
+      if (node.type === "SHAPE_WITH_TEXT") out.shape = node.shapeType.toLowerCase().replace(/^eng_/, "");
+      if (node.type === "STICKY" && node.isWideWidth) out.wide = true;
+      if (node.type === "SLIDE") {
+        if (node.isSkippedSlide) out.skipped = true;
+        const { style, duration, curve, timing } = node.getSlideTransition();
+        if (style !== "NONE") {
+          out.transition = { style: style.toLowerCase(), duration: round(duration), curve: curve.toLowerCase(), ...(timing.type === "AFTER_DELAY" ? { delay: round(timing.delay) } : {}) };
+        }
+      }
+      out.asset = names.asset(node);
     }
     out.fillStyle = (await names.style(node.fillStyleId)) ?? undefined;
     const strokes = await paints(node.strokes, names);
@@ -209,7 +226,8 @@
         if (++count % 50 === 0) await breathe();
         const out = await describe(node, names);
         into.push(out);
-        const children = node.children ?? [];
+        // A table's are its cells
+        const children = node.type === "TABLE" ? [] : (node.children ?? []);
         if (!children.length) continue;
         if (at < depth && count + next.length + children.length <= MAX_NODES) {
           out.children = [];
@@ -247,6 +265,27 @@
     return out;
   };
 
+  // What `edit` takes beyond what its description has, for the editor at
+  // hand only
+  const EDITS = {
+    figjam:
+      'Besides, edit makes in FigJam: STICKY (text, fills, wide true; 240 px square, or 416 by 240), SHAPE (shape "square", "ellipse", "diamond", ' +
+      '"rounded_rectangle", "database", ...; text, fills, width, height), CONNECTOR (from and to: layer ids or "$ref"; line "elbowed", "straight" or ' +
+      '"curved"; ends ["none","arrow"]; text), TABLE (cells [["Name", {text, fills}], ...], which set also takes), CODE (code, language) and SECTION ' +
+      "(name, width, height, children placed from its top left). text there is a string or {text, font, size, color}. Give x and y, and leave 80 px or " +
+      "more between what connectors join. Join things with connectors rather than lines.",
+    slides:
+      'Slides are 1920 by 1080 and lie in rows, the sections of the deck. Figma names each by its number. edit makes a SLIDE (parent: a row\'s id, or the page\'s for the end; index, ' +
+      'fills, children) and a ROW (name), copies one with COPY, reorders with move, and sets skipped and transition {style "dissolve", ' +
+      '"push_from_right", "smart_animate", ..., duration, curve, delay} or null. Place what\'s on a slide with x and y from its top left, or in a FRAME ' +
+      "with auto layout. Text needs 24 px or more to be read.",
+    buzz:
+      'Assets are the frames in Buzz\'s rows. edit makes an ASSET (parent: a row\'s id, or the page\'s for the end; asset "insta_post_square", ' +
+      '"insta_story", "twitter_post", "linkedin_post", "youtube_thumbnail", ..., which sizes it, or width and height; fills, children) and a ROW (name). ' +
+      'For a variant, create type COPY of an asset with layers {"Headline": {text}, "Photo": {fills: [{"image": link}]}}. set takes fit [width, height] ' +
+      "to resize an asset with what's in it.",
+  };
+
   const TOOLS = {
     async get_file(figma) {
       const page = figma.currentPage;
@@ -258,12 +297,20 @@
         currentPage: { id: page.id, name: page.name },
         selection: page.selection.slice(0, LISTED).map(brief),
       };
-      if (figma.editorType === "slides" && figma.getSlideGrid) {
-        out.slides = figma.getSlideGrid().map((row) => row.map(({ id, name, isSkippedSlide }) => ({ id, name, ...(isSkippedSlide ? { skipped: true } : {}) })));
+      const grid = page.children.find((node) => node.type === "SLIDE_GRID");
+      if (grid) {
+        const { asset } = lookups(figma);
+        const item = (node) =>
+          node.type === "SLIDE"
+            ? { id: node.id, name: node.name, ...(node.isSkippedSlide ? { skipped: true } : {}) }
+            : { ...brief(node), asset: asset(node) };
+        // Those the user deleted through a task stay until they keep that
+        out.rows = grid.children.filter((row) => row.visible).map(({ id, name, children }) => ({ id, name, [figma.editorType === "slides" ? "slides" : "assets"]: children.filter((node) => node.visible).map(item) }));
       } else {
         out.layers = page.children.slice(0, LISTED).map(brief);
         if (page.children.length > LISTED) out.layerCount = page.children.length;
       }
+      out.editing = EDITS[figma.editorType];
       return out;
     },
 
@@ -309,7 +356,8 @@
       if (node.type !== "PAGE" && !(width && height)) throw new Refused("That layer shows nothing, as it's hidden, empty or has no size.");
       const longest = Math.max(width, height);
       const value = longest ? Math.min(scale, MAX_SIDE / longest) : scale;
-      const bytes = await node.exportAsync({ format: "PNG", constraint: { type: "SCALE", value } });
+      const drawing = node.exportAsync({ format: "PNG", constraint: { type: "SCALE", value } });
+      const bytes = await (window.__ligmaFrames?.(drawing) ?? drawing);
       return { image: figma.base64Encode(bytes), node: brief(node), scale: round(value) };
     },
 
@@ -398,13 +446,25 @@
     }
   };
 
+  // Figma only finishes loading a file in frames, so it can't in a tab that
+  // was hidden first
+  const load = () => {
+    window.__ligmaFrames?.(new Promise((resolve) => setTimeout(resolve, 200)));
+  };
+
   window.__ligmaAgent = {
     start({ id, key, tool, args }) {
       // As READY_JS in tabs.rs, and still this file
       const drawn = document.querySelector("canvas") && !document.querySelector('[class*="progress_bar--"]');
-      if (location.pathname.split("/")[2] !== key || !drawn) return "loading";
+      if (location.pathname.split("/")[2] !== key || !drawn) {
+        load();
+        return "loading";
+      }
       const figma = current();
-      if (figma == null) return "unavailable";
+      if (figma == null) {
+        load();
+        return "unavailable";
+      }
       if (!alive(figma)) return "closed";
       const run = Object.hasOwn(TOOLS, tool) ? TOOLS[tool] : Object.hasOwn(EDITING, tool) ? EDITING[tool] : null;
       const listed = tool === "edit" || run === TOOLS[tool];

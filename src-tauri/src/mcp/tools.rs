@@ -13,12 +13,12 @@ const TYPES: [&str; 3] = ["variables", "styles", "components"];
 
 /// The changes `edit` takes, which edit.js reads
 const EDIT: &str = r##"Makes changes in a file, in order: all of them, or none if one fails. Each is one of:
-{"op":"create","type":"FRAME","parent":id,"index":0,"as":"card",...props,"children":[{"type":"TEXT",...}]}. Types: FRAME, RECTANGLE, ELLIPSE, LINE, TEXT, SECTION, COMPONENT, INSTANCE (with "component": id), SVG (with "svg": source), STICKY. Children need no op or parent
+{"op":"create","type":"FRAME","parent":id,"index":0,"as":"card",...props,"children":[{"type":"TEXT",...}]}. Types: FRAME, RECTANGLE, ELLIPSE, LINE, TEXT, SECTION, COMPONENT, INSTANCE (with "component": id), SVG (with "svg": source), STAR, POLYGON, and COPY (with "of": id, and "layers": {"layer name": props} to change in it). Children need no op or parent. FigJam, Slides and Buzz have more: see editing in get_file
 {"op":"set","node":id,...props}
-{"op":"move","node":id,"parent":id,"index":0}
+{"op":"move","node":id,"parent":id if another,"index":0}
 {"op":"delete","nodes":[id]}
 "$card" stands for a layer an earlier change in the call made with "as":"card".
-Props are as get_nodes shows them: name, x, y, width, height, rotation, opacity, hidden, absolute, sizing ["fill","hug"], layout {direction, gap, padding, align, wrap} or null, fills ["#RRGGBB", {"variable": name}, {"gradient":"linear","angle":180,"stops":["#RRGGBB 0%", ...]}], fillStyle name, stroke {paint, weight, align}, radius, effects [{"kind":"drop_shadow", x, y, blur, spread, color}], clip, text "..." or {text, font "Inter Bold", size, lineHeight, letterSpacing, color, align, style}, properties {name: value} of an INSTANCE.
+Props are as get_nodes shows them: name, x, y, width, height, rotation, opacity, hidden, absolute, sizing ["fill","hug"], layout {direction, gap, padding, align, wrap} or null, fills ["#RRGGBB", {"variable": name}, {"gradient":"linear","angle":180,"stops":["#RRGGBB 0%", ...]}, {"image": link}], fillStyle name, stroke {paint, weight, align}, radius, effects [{"kind":"drop_shadow", x, y, blur, spread, color}], clip, text "..." or {text, font "Inter Bold", size, lineHeight, letterSpacing, color, align, style}, properties {name: value} of an INSTANCE.
 Prefer auto layout to x and y."##;
 
 /// What `tools/list` answers

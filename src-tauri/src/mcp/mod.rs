@@ -30,6 +30,9 @@ mod tools;
 pub use guides::{open as open_guide, shows as shows_guide};
 pub use tasks::CARD_JS;
 
+/// Lets agents take screenshots of tabs that aren't shown
+pub const FRAMES_JS: &str = include_str!("frames.js");
+
 /// Call once tabs are restored, so the first call finds them
 pub fn start(app: &tauri::AppHandle) {
     guides::start(app);

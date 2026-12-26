@@ -893,6 +893,7 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
         .initialization_script(crate::effects::page_js(id))
         .initialization_script(crate::page_avatars::PAGE_JS)
         .initialization_script(crate::mcp_bridge::PANEL_JS)
+        .initialization_script(crate::mcp::FRAMES_JS)
         .initialization_script(crate::mcp::CARD_JS)
         .initialization_script(crate::split::PAGE_JS)
         .initialization_script(crate::split::CARRY_JS)
