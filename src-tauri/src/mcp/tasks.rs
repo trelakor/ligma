@@ -201,6 +201,11 @@ pub(super) fn client_title(client: Option<&str>) -> String {
     if name.is_empty() {
         return "An AI tool".into();
     }
+    // Claude Code names itself after how it was started, as "cli" from a
+    // terminal or an app that runs it, or "sdk-ts" and the like
+    if matches!(name.to_lowercase().as_str(), "cli" | "sdk-cli" | "sdk-ts" | "sdk-py" | "claude-vscode") {
+        return "Claude Code".into();
+    }
     if name.contains(char::is_uppercase) || name.contains(' ') {
         return name;
     }
@@ -809,6 +814,7 @@ pub fn start(app: &AppHandle) {
             shared().1.notify_all();
         }
         push(&app);
+        super::push_sidebar(&app);
     });
 }
 
@@ -981,6 +987,7 @@ mod tests {
     fn names_ai_tools_as_people_know_them() {
         assert_eq!(client_title(Some("claude-code")), "Claude Code");
         assert_eq!(client_title(Some("Codex CLI")), "Codex CLI");
+        assert_eq!(client_title(Some("cli")), "Claude Code");
         assert_eq!(client_title(None), "An AI tool");
         assert_eq!(tidy("a\u{0}b\n\n c", 10), "a b c");
         assert_eq!(tidy("abcdef", 3), "abc…");
