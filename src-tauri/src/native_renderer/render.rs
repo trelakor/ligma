@@ -4594,7 +4594,12 @@ impl Painter {
     }
 
     /// Dev tools, with LIGMA_NATIVE_VERIFY set: tiles drawn in part against
-    /// all of them drawn again by Vello, traced and saved where they differ
+    /// all of them drawn again by Vello, traced and saved where they differ.
+    /// Outside `parts` that's as they're shown, over the page's color, and
+    /// leaves out where images came sharper, changed size or were drawn
+    /// coarser since: that's drawn otherwise now, and noted (`soft`,
+    /// `resized`, `coarse`) to be drawn again on its own, so it says nothing
+    /// of whether the parts were too small
     fn verify_patched(&mut self, keys: &[TileKey], (left, top, w, h): (i32, i32, i32, i32), parts: &[skia_safe::IRect]) {
         if !super::switched!("LIGMA_NATIVE_VERIFY") {
             return;
@@ -4607,17 +4612,33 @@ impl Painter {
         let fresh = self.read_tex(&again);
         self.retire(again);
         let Some(all) = fresh else { return };
+        let page = self.page_color().map_or([0.0; 3], |page| [page.r, page.g, page.b]);
         for &key in keys {
-            let Some(tex) = self.tiles.get(&key).filter(|tile| !tile.stale).map(|tile| tile.tex.clone()) else { continue };
+            let Some(tile) = self.tiles.get(&key).filter(|tile| !tile.stale) else { continue };
+            let (tex, all_noted) = (tile.tex.clone(), tile.draft && tile.soft.is_empty());
+            let noted: Vec<skia_safe::IRect> = [&tile.soft, &tile.resized, &tile.coarse.at].into_iter().flatten().map(|at| Rect::from_ltrb(at.left * px - left as f32, at.top * px - top as f32, at.right * px - left as f32, at.bottom * px - top as f32).with_outset((1.0, 1.0)).round_out()).collect();
             let Some(had) = self.read_tex(&tex) else { continue };
             let (x, y) = (key.x * TILE - left, key.y * TILE - top);
             let fresh: Vec<u8> = (y..y + TILE).flat_map(|y| &all[((y * w + x) * 4) as usize..][..TILE as usize * 4]).copied().collect();
-            let inside = |at: usize| parts.iter().any(|part| (part.left..part.right).contains(&(at as i32 % TILE + x)) && (part.top..part.bottom).contains(&(at as i32 / TILE + y)));
+            let within = |areas: &[skia_safe::IRect], at: usize| areas.iter().any(|area| (area.left..area.right).contains(&(at as i32 % TILE + x)) && (area.top..area.bottom).contains(&(at as i32 / TILE + y)));
+            let inside = |at: usize| within(parts, at);
             let differ = had.chunks(4).zip(fresh.chunks(4)).enumerate().filter(|(at, (a, b))| a != b && inside(*at)).count();
+            let to_redraw = |at: usize| all_noted || within(&noted, at);
+            let shown = |pixel: &[u8], c: usize| pixel[c] as f32 + page[c] * (255 - pixel[3]) as f32;
+            // One of 255 is how putting it over the page's color rounds
+            let apart = |a: &[u8], b: &[u8]| (0..3).map(|c| (shown(a, c) - shown(b, c)).abs()).fold(0.0, f32::max);
+            let (mut outside, mut worst) = (0, 0.0f32);
+            for (at, (a, b)) in had.chunks(4).zip(fresh.chunks(4)).enumerate().filter(|(_, (a, b))| a != b) {
+                let (by, within) = (apart(a, b), inside(at));
+                if within || !to_redraw(at) {
+                    outside += (!within && by > 1.01) as usize;
+                    worst = worst.max(by);
+                }
+            }
             self.verified += 1;
             let n = self.verified;
-            trace(|| format!("verify patch {n} tile {},{} px={:.4} differ={differ}", key.x, key.y, key.px()));
-            if differ == 0 {
+            trace(|| format!("verify patch {n} tile {},{} px={:.4} differ={differ} outside={outside} worst={worst:.0}", key.x, key.y, key.px()));
+            if differ + outside == 0 {
                 continue;
             }
             let dir = std::env::temp_dir().join("ligma-verify");
