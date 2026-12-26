@@ -7881,6 +7881,9 @@ impl Painter {
             Ok(applied) => applied,
             Err(error) => {
                 log::warn!("native renderer: frame {} not applied: {error}", frame.header.seq);
+                // What a test compares with is likely drawn without it too
+                #[cfg(test)]
+                super::validation::tell("FRAME", 0, &format!("frame {} not applied: {error}", frame.header.seq), "");
                 // It may have taken in part of it, so the whole scene is to
                 // be taken in again though it's the same as the last
                 self.whole_sum = None;

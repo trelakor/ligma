@@ -1896,6 +1896,10 @@ struct Frame<'a> {
 
 impl<'a> Frame<'a> {
     fn run(&mut self) -> R<()> {
+        // Nothing on the page, or nothing new
+        if self.rd.b.is_empty() {
+            return Ok(());
+        }
         self.resources(self.s.bind.root)?;
         if self.rd.p != self.rd.b.len() {
             return Err(format!("{} bytes left over after the forest", self.rd.b.len() - self.rd.p));

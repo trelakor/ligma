@@ -249,7 +249,7 @@ function listing(messages) {
   const kinds = new Map();
   for (const { severity, id, text, thread, from } of messages) {
     const key = `${id} ${thread}`;
-    const kind = kinds.get(key) ?? { why: `D3D12 ${severity} #${id} on ${thread}: ${text}${from}`, times: 0 };
+    const kind = kinds.get(key) ?? { why: id ? `D3D12 ${severity} #${id} on ${thread}: ${text}${from}` : text, times: 0 };
     kind.times++;
     kinds.set(key, kind);
   }

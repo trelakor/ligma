@@ -6,6 +6,7 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::time::Duration;
 
 use crate::native_renderer::effects::HELD;
+use crate::native_renderer::validation::EXPECTED;
 
 use super::picture::Picture;
 use super::stage::{Stage, Till, CODE_ASKED};
@@ -337,11 +338,42 @@ fn whole_again_after_a_bad_frame() {
         let expected = open.fresh(there);
         let stage = open.start(LOOK);
         stage.still();
+        *EXPECTED.lock().unwrap() = Some(Vec::new());
         stage.nudge(|header| header["root"] = u32::MAX.into());
         stage.send(&fixture.frames[0], |header| LOOK.put(header));
         stage.still();
+        let said = EXPECTED.lock().unwrap().take().unwrap();
+        assert!(said.len() == 1 && said[0].contains("not applied"), "{test}: {said:?}");
         stage.look(there);
         check(test, &stage.still(), "opened there", &expected, &super::NEAR);
+    });
+}
+
+/// A page with nothing on it is only its background, whether it's opened or
+/// all on it was deleted, and what's put on it then is drawn
+#[test]
+fn an_empty_page() {
+    let test = "edits::an_empty_page";
+    open("edits/delete-all-of-it", true, |open| {
+        let fixture = open.fixture.clone();
+        let (whole, emptied) = (&fixture.frames[0], &fixture.frames[3]);
+        let there = open.fresh(LOOK);
+        let stage = open.tab();
+        stage.send(whole, |header| LOOK.put(header));
+        for opened in [true, false, true] {
+            stage.send(emptied, |header| {
+                LOOK.put(header);
+                if opened {
+                    (header["mode"], header["released"]) = (0.into(), serde_json::json!([]));
+                }
+            });
+            let empty = stage.still();
+            let (w, h) = LOOK.size;
+            let other = (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).find(|&(x, y)| empty.at(x, y) != empty.at(0, 0));
+            assert!(other.is_none(), "{test}: something's drawn at {other:?} with nothing there, opened {opened}");
+            stage.send(whole, |header| LOOK.put(header));
+            check(test, &stage.still(), "opened with it there", &there, &super::NEAR);
+        }
     });
 }
 

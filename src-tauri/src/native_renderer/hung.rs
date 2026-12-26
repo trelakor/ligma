@@ -36,7 +36,7 @@ pub fn why(device: &ID3D12Device) -> String {
     // Removed is what tests ask for themselves
     #[cfg(test)]
     if error.code() != windows::Win32::Graphics::Dxgi::DXGI_ERROR_DEVICE_REMOVED {
-        super::validation::tell("HUNG", 0, &why, "");
+        super::validation::tell("HUNG", 0, &format!("Windows stopped the GPU: {why}"), "");
         HUNG.store(true, std::sync::atomic::Ordering::SeqCst);
     }
     why

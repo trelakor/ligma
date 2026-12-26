@@ -733,6 +733,9 @@ pub struct Tree {
     schema: &'static Schema,
     /// What's drawn, the scene and any parts over it, bottom first
     pub roots: Vec<u32>,
+    /// Whether that's nothing, as of a page with nothing on it, which Figma
+    /// sends as root 0 with no nodes at all
+    empty: bool,
     /// The nodes made here for the parts over the scene, see `layer`
     layers: Vec<(Layer, Vec<u32>)>,
     /// The id last given to one
@@ -797,6 +800,7 @@ impl Tree {
             forest: Forest::new(),
             schema,
             roots: Vec::new(),
+            empty: false,
             layers: Vec::new(),
             made_id: 0,
             header: None,
@@ -916,7 +920,7 @@ impl Tree {
 
     pub fn apply(&mut self, frame: &Frame) -> Result<rt::Applied, String> {
         let header = &frame.header;
-        if header.mode != 0 && self.roots.is_empty() {
+        if header.mode != 0 && self.roots.is_empty() && !self.empty {
             return Err("a change before the whole scene".into());
         }
         if header.mode == 0 {
@@ -946,10 +950,13 @@ impl Tree {
             self.layers.clear();
         }
         self.roots.clear();
-        if let Some(missing) = std::iter::once(&header.root).chain(header.layers.iter().flat_map(|layer| std::iter::once(&layer.root).chain(&layer.masks))).find(|id| !self.forest.nodes.contains_key(id)) {
+        self.empty = false;
+        let root = Some(&header.root).filter(|root| **root != 0);
+        if let Some(missing) = root.into_iter().chain(header.layers.iter().flat_map(|layer| std::iter::once(&layer.root).chain(&layer.masks))).find(|id| !self.forest.nodes.contains_key(id)) {
             return Err(format!("root {missing} isn't there"));
         }
-        self.roots.push(header.root);
+        self.empty = root.is_none();
+        self.roots.extend(root);
         self.layer(&header.layers, &mut applied.new_nodes);
         let before = {
             let _span = super::span::span("hash nodes");
