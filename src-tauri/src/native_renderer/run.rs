@@ -558,7 +558,7 @@ fn take_frames(ctx: Arc<Ctx>) {
         if let Some((key, width)) = state.overlay.as_mut().and_then(super::overlay::Decoder::wanted) {
             if let Some((tab, webview)) = drawn.clone().zip(current(&ctx)) {
                 let ctx = ctx.clone();
-                std::thread::spawn(move || match fetch_image(&ctx, &webview, &key, width as f64) {
+                std::thread::spawn(move || match fetch_image(&ctx, &webview, &key, width as f64, || true) {
                     Ok((fetched, _)) => {
                         *ctx.cropped.lock().unwrap() = Some((tab, key, fetched.image));
                         // Taken now, frames or not
@@ -1309,6 +1309,8 @@ fn read_key_while(webview: &Webview, key: &str, timeout: Duration, wanted: impl 
 fn read_kept(webview: &Webview, key: &str, timeout: Duration, wanted: impl Fn() -> bool) -> Result<Vec<u8>, String> {
     let key_json = serde_json::to_string(key).unwrap();
     let start = Instant::now();
+    // Closed or resting, a page may not answer at all
+    let ask = |script: String, timeout: u64| eval_while(webview, &script, Duration::from_secs(timeout), &wanted).ok_or_else(|| if wanted() { "the tab didn't answer" } else { super::effects::LEFT });
     let mut pushing = pushed().tabs.lock().unwrap().contains(webview.label());
     let (len, binary) = loop {
         if !wanted() {
@@ -1321,7 +1323,7 @@ fn read_kept(webview: &Webview, key: &str, timeout: Duration, wanted: impl Fn() 
                 return Ok(body);
             }
         }
-        let status = eval_value(webview, &format!("window.__ligmaNative.status({key_json})")).ok_or("the tab didn't answer")?;
+        let status: Value = serde_json::from_str(&ask(format!("window.__ligmaNative.status({key_json})"), 30)?).map_err(|error| error.to_string())?;
         pushing = status["push"].as_bool() == Some(true);
         match status["state"].as_str() {
             Some("done") if status["pushed"].as_bool() == Some(true) => {
@@ -1343,8 +1345,7 @@ fn read_kept(webview: &Webview, key: &str, timeout: Duration, wanted: impl Fn() 
     let mut at = 0;
     while at < len {
         let end = (at + CHUNK).min(len);
-        let piece = eval(webview, &format!("window.__ligmaNative.slice({key_json}, {at}, {end})"), Duration::from_secs(60))
-            .ok_or("the tab didn't answer")?;
+        let piece = ask(format!("window.__ligmaNative.slice({key_json}, {at}, {end})"), 60)?;
         let piece: String = serde_json::from_str(&piece).map_err(|error| error.to_string())?;
         out.push_str(&piece);
         at = end;
@@ -1449,6 +1450,7 @@ fn sync(ctx: Arc<Ctx>) {
         let Some(file) = file else {
             set_status("Open a Figma Design file");
             *ctx.webview.lock().unwrap() = None;
+            ctx.requests.ask_of(None);
             mirrored = None;
             TICKS.lock().unwrap().opens(false);
             pause(&ctx, Waits::Told);
@@ -1472,6 +1474,7 @@ fn sync(ctx: Arc<Ctx>) {
             }
         }
         *ctx.webview.lock().unwrap() = Some(file.webview.clone());
+        ctx.requests.ask_of(Some(file.webview.label()));
         let label = file.webview.label().to_string();
         // Another tab, or this one loaded again, whose page has to be told
         // where frames go and to leave the canvas to Ligma again
@@ -2241,16 +2244,17 @@ fn sample_memory(ctx: Arc<Ctx>) {
 fn fetch(ctx: Arc<Ctx>, requests: Arc<super::render::Requests>) {
     while !ctx.stop.load(Ordering::Relaxed) {
         // For good once what copies them has been let go of
-        let Some(Request { key, width, .. }) = requests.take(requests.uploads.idle().unwrap_or(NEVER)) else {
+        let Some(Request { key, width, tab, .. }) = requests.take(requests.uploads.idle().unwrap_or(NEVER)) else {
             continue;
         };
-        let Some(webview) = current(&ctx) else {
-            // Asked for again once there's a tab to ask, not at once
+        let Some(webview) = current(&ctx).filter(|webview| tab.as_deref().is_none_or(|tab| tab == webview.label())) else {
+            // Asked for again once its tab's there to ask, not at once
             sleep(100);
             requests.fetched(&key, width, None);
             let _ = ctx.messages.send(Msg::Skipped(key));
             continue;
         };
+        let here = || !ctx.stop.load(Ordering::Relaxed) && current(&ctx).is_some_and(|shown| shown.label() == webview.label());
         // Figma can take a while to render a node, the first time a custom
         // effect runs most of all, so image fills don't wait behind it
         if let Some(id) = key.strip_prefix(RENDER) {
@@ -2268,7 +2272,7 @@ fn fetch(ctx: Arc<Ctx>, requests: Arc<super::render::Requests>) {
             continue;
         }
         super::mark(|| format!("image {} asked", key.get(..8).unwrap_or(&key)));
-        let fetched = fetch_image(&ctx, &webview, &key, width);
+        let fetched = fetch_image(&ctx, &webview, &key, width, here);
         requests.fetched(&key, width, fetched.as_ref().ok().map(|(img, _)| img.original));
         match fetched {
             // The next image is decoded only once this one's on the GPU, which
@@ -2277,6 +2281,10 @@ fn fetch(ctx: Arc<Ctx>, requests: Arc<super::render::Requests>) {
             Ok((mut img, _decoding)) => {
                 requests.uploads.upload(&mut img);
                 let _ = ctx.messages.send(Msg::Image(key, img, Some(width)));
+            }
+            // Asked for again once its tab's there again
+            Err(error) if error == super::effects::LEFT => {
+                let _ = ctx.messages.send(Msg::Skipped(key));
             }
             Err(error) => {
                 log::warn!("native renderer image {key}: {error}");
@@ -2622,8 +2630,10 @@ impl Encoded {
 
 /// Image fill `key` (its hash, then `#` and its adjustments if it has
 /// any), decoded at about `width` pixels wide, and its turn at that, held
-/// till its pixels are let go of
-fn fetch_image(ctx: &Ctx, webview: &Webview, key: &str, width: f64) -> Result<(Img, Option<Decoding>), String> {
+/// till its pixels are let go of. The page isn't waited on once its tab isn't
+/// `here`: closed or resting it may not answer for minutes, with the images of
+/// the tab shown waiting behind it
+fn fetch_image(ctx: &Ctx, webview: &Webview, key: &str, width: f64, here: impl Fn() -> bool) -> Result<(Img, Option<Decoding>), String> {
     let (hash, adjust) = match key.split_once('#') {
         Some((hash, adjust)) => (hash, Adjust::parse(adjust)),
         None => (key, None),
@@ -2669,10 +2679,15 @@ fn fetch_image(ctx: &Ctx, webview: &Webview, key: &str, width: f64) -> Result<(I
             let mut tries = 0;
             let bytes = loop {
                 tries += 1;
-                let key = eval_value(webview, &format!("window.__ligmaNative.image({})", serde_json::to_string(hash).unwrap())).ok_or("the tab didn't answer")?;
+                let key = eval_while(webview, &format!("window.__ligmaNative.image({})", serde_json::to_string(hash).unwrap()), Duration::from_secs(30), &here);
+                let key: Value = match key.and_then(|key| serde_json::from_str(&key).ok()) {
+                    Some(key) => key,
+                    None if !here() => return Err(super::effects::LEFT.into()),
+                    None => return Err("the tab didn't answer".into()),
+                };
                 started_in_page = started_in_page.max(asked.elapsed());
                 let key = key.as_str().ok_or("no job")?.to_string();
-                let bytes = read_key(webview, &key, Duration::from_secs(120))?;
+                let bytes = read_key_while(webview, &key, Duration::from_secs(120), &here)?;
                 // Handed over under another key while it was asked for
                 if !bytes.starts_with(b"{\"under\":") {
                     break bytes;
@@ -4071,7 +4086,7 @@ mod small_copies {
     #[test]
     fn fetched_once_at_a_time() {
         let requests = super::super::render::Requests::default();
-        let ask = |width: f64| requests.send(Request { key: "image".into(), width, at: None });
+        let ask = |width: f64| requests.send(Request { key: "image".into(), width, at: None, tab: Some("tab".into()) });
         let take = || requests.take(Duration::ZERO).map(|request| request.width);
         ask(300.0);
         assert_eq!(take(), Some(300.0));
@@ -4095,5 +4110,13 @@ mod small_copies {
         ask(900.0);
         ask(300.0);
         assert_eq!(take(), Some(300.0), "made smaller before it was taken");
+        requests.fetched("image", 300.0, None);
+        requests.ask_of(Some("another"));
+        ask(300.0);
+        assert_eq!(take(), None, "asked of another tab's page");
+        requests.ask_of(None);
+        assert_eq!(take(), None, "asked of no page");
+        requests.ask_of(Some("tab"));
+        assert_eq!(take(), Some(300.0), "not asked of its tab's page once that's there");
     }
 }

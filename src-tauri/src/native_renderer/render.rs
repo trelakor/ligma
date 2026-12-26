@@ -261,6 +261,8 @@ pub struct Request {
     pub key: String,
     pub width: f64,
     pub at: Option<Rect>,
+    /// The tab it's for
+    pub tab: Option<Arc<str>>,
 }
 
 /// Images asked for and not yet taken to be fetched. Those nearest the
@@ -270,7 +272,8 @@ pub struct Request {
 /// for again before it's taken is fetched once, at the width asked for last,
 /// as at any other it's turned down (see `Painter::take_image`), as near as
 /// it's drawn, and one asked for while it's being fetched waits for that,
-/// which may well be as big as it needs
+/// which may well be as big as it needs. One for a tab whose page isn't there
+/// to ask waits till it is, as another tab's may not have it
 #[derive(Default)]
 pub struct Requests {
     queue: std::sync::Mutex<Vec<Request>>,
@@ -282,6 +285,9 @@ pub struct Requests {
     added: std::sync::Condvar,
     /// The view, in units, as of the last frame
     view: std::sync::Mutex<Option<Rect>>,
+    /// The tab whose page there is to ask, empty with none. Till it's told,
+    /// those for any are taken
+    here: std::sync::Mutex<Option<Arc<str>>>,
     /// None are waited for any more
     stopped: std::sync::atomic::AtomicBool,
     /// What copies what's had to the GPU
@@ -313,6 +319,23 @@ impl Requests {
         *self.view.lock().unwrap() = Some(view);
     }
 
+    /// The page there is to ask is `tab`'s from now on
+    pub fn ask_of(&self, tab: Option<&str>) {
+        // Locked so it's not missed between a look and a wait for it
+        let _queue = self.queue.lock().unwrap();
+        let tab = tab.unwrap_or_default();
+        let mut here = self.here.lock().unwrap();
+        if here.as_deref() != Some(tab) {
+            *here = Some(tab.into());
+            self.added.notify_all();
+        }
+    }
+
+    /// Whether `tab`'s page is there to ask
+    pub fn is_here(&self, tab: Option<&str>) -> bool {
+        self.here.lock().unwrap().as_deref().is_none_or(|here| tab.is_none_or(|tab| tab == here))
+    }
+
     /// Has what waits to take one stop waiting, for good
     pub fn stop(&self) {
         // Locked so it's not missed between a look and a wait for it
@@ -328,7 +351,7 @@ impl Requests {
         let mut queue = self.queue.lock().unwrap();
         let free = |queue: &Vec<Request>| {
             let fetching = self.fetching.lock().unwrap();
-            (0..queue.len()).filter(|&i| !fetching.contains(&queue[i].key)).collect::<Vec<usize>>()
+            (0..queue.len()).filter(|&i| !fetching.contains(&queue[i].key) && self.is_here(queue[i].tab.as_deref())).collect::<Vec<usize>>()
         };
         if free(&queue).is_empty() && !self.stopped.load(std::sync::atomic::Ordering::Relaxed) {
             queue = self.added.wait_timeout(queue, timeout).unwrap().0;
@@ -342,6 +365,13 @@ impl Requests {
             self.fetching.lock().unwrap().insert(request.key.clone());
         }
         Some(request)
+    }
+
+    /// Has those none's begun to fetch not fetched, and says which they were
+    /// and which are being fetched
+    fn forget(&self) -> Vec<String> {
+        let queued = std::mem::take(&mut *self.queue.lock().unwrap());
+        queued.into_iter().map(|request| request.key).chain(self.fetching.lock().unwrap().iter().cloned()).collect()
     }
 
     /// How far from the middle of the view each waiting is, see `rank`
@@ -6957,6 +6987,11 @@ impl Painter {
         for (key, ..) in self.effects_waiting.drain(..).chain(self.effects_later.drain(..).map(|(key, width)| (key, width, Vec::new()))) {
             self.asked.remove(&key);
         }
+        // As are images, those on their way too, as they're given up on once
+        // its page isn't there to ask
+        for key in self.requests.forget() {
+            self.asked.remove(&key);
+        }
         self.effect_nodes.clear();
         self.effect_last.clear();
         self.effect_at.clear();
@@ -7438,7 +7473,15 @@ impl Painter {
             Msg::Skipped(key) => {
                 #[cfg(test)]
                 {
-                    self.effects_answered += 1;
+                    self.effects_answered += key.starts_with(EFFECT) as u64;
+                }
+                // An image not there to ask for as its tab was left, still
+                // needed: nothing else asks for it till more is drawn
+                if !key.starts_with(EFFECT) && !key.starts_with(RENDER) {
+                    if let Some(&width) = self.asked.get(&key) {
+                        self.request(&key, width, None);
+                    }
+                    return true;
                 }
                 self.asked.remove(&key);
                 self.effects_done(&key);
@@ -7468,6 +7511,11 @@ impl Painter {
                 if superseded && !sharper {
                     trace(|| format!("image {key} for {width:?} came after one asked since"));
                     return true;
+                }
+                // Of a tab left as it was on its way, so it isn't had again
+                // as that's come back to
+                if let Some(width) = width.filter(|_| fill) {
+                    self.asked.entry(key.clone()).or_insert(width);
                 }
                 self.image_came(key, img);
             }
@@ -7675,6 +7723,11 @@ impl Painter {
     /// came from the CPU
     fn take_image(&mut self, key: String, img: Img, upload: bool) {
         let _span = super::span::span("image came");
+        // The last tab was closed as it came, so nothing would draw it
+        if self.tab.is_none() && self.parked.is_empty() && !self.closed.is_empty() {
+            self.asked.remove(&key);
+            return;
+        }
         // Sizes asked for one after another come in any order: only the
         // last asked for is kept, or one asked for before could follow it
         if !key.starts_with(RENDER) && !key.starts_with(EFFECT) {
@@ -10548,7 +10601,7 @@ impl Painter {
             self.effect(key, width);
             self.inputs_took += began.elapsed();
         } else {
-            self.requests.send(Request { key: key.to_string(), width, at });
+            self.requests.send(Request { key: key.to_string(), width, at, tab: self.tab.clone() });
         }
     }
 

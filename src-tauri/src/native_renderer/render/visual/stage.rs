@@ -88,7 +88,7 @@ impl Fixture {
 
     /// Image `hash`, or the one it's another file's copy of, see
     /// `Page::another`
-    fn image(&self, hash: &str) -> Option<&Vec<u8>> {
+    pub fn image(&self, hash: &str) -> Option<&Vec<u8>> {
         let copied = || hash.get(..COPY_OF).and_then(|of| self.images.iter().find(|(key, _)| key.starts_with(of)));
         self.images.get(hash).or_else(|| copied().map(|(_, bytes)| bytes))
     }
@@ -229,7 +229,11 @@ impl Images {
                 std::thread::sleep(Duration::from_millis(PACE.load(Ordering::Relaxed)));
                 // Its turn held till it's on the GPU, as in the app
                 let _decoding = run::Decoding::start();
-                let mut fetched = self.fetch(&request.key, request.width);
+                // Given up on as in the app where its tab's left meanwhile
+                let mut fetched = match self.requests.is_here(request.tab.as_deref()) {
+                    true => self.fetch(&request.key, request.width),
+                    false => Msg::Skipped(request.key.clone()),
+                };
                 if let Msg::Image(_, img, _) = &mut fetched {
                     self.requests.uploads.upload(img);
                     COMING.fetch_add(img.bytes(), Ordering::Relaxed);
@@ -565,6 +569,17 @@ impl Stage {
         for key in keys {
             self.tell(self.images.fetch(&key, width));
         }
+    }
+
+    /// As if the tab was left with all images asked for on their way, and how
+    /// many were
+    pub fn images_given_up(&self) -> usize {
+        let away: Vec<_> = std::iter::from_fn(|| self.images.requests.take(Duration::ZERO)).collect();
+        for request in &away {
+            self.images.requests.fetched(&request.key, request.width, None);
+            self.tell(Msg::Skipped(request.key.clone()));
+        }
+        away.len()
     }
 
     /// As if images came sharper where these are in the picture at `look`,

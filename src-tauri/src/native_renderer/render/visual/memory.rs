@@ -1777,6 +1777,101 @@ fn closed_tab_images_let_go() {
     check(test, &stage.still(), "before the other", &shown, &near("photos"));
 }
 
+/// Images still to be fetched for a tab aren't once another's shown, whose page
+/// may not have them and whose own would wait behind them, and are again as it's
+/// come back to
+#[test]
+fn images_of_a_tab_left() {
+    let test = "memory::images_of_a_tab_left";
+    super::close();
+    let open = |name: &str| Fixture::open(&data().join(format!("scenes/{name}.zip")));
+    let (first, other) = (open("images"), open("photos"));
+    let look = |name: &str| Look { size: (820, 720), ..super::scenes::first(name) };
+    let mut stage = super::Stage::open(&first.with(&[other.clone()]), true, None);
+    let queued = |stage: &super::Stage| {
+        let queue = stage.images.requests.queue.lock().unwrap();
+        [&first, &other].map(|of| queue.iter().filter(|request| of.image(request.key.split('#').next().unwrap()).is_some()).count())
+    };
+    stage.images.hold(true);
+    stage.tab("left").send(&first.frames[0], |header| look("images").put(header));
+    stage.rest(Till::Shown);
+    let (before, at) = (queued(&stage), stage.here());
+    stage.tab("shown").send(&other.frames[0], |header| look("photos").put(header));
+    stage.rest(Till::Shown);
+    let after = queued(&stage);
+    println!("{test}: {before:?} images to be fetched, {after:?} once another tab's shown");
+    assert!(before[0] > 0 && after[1] > 0, "{test}: {before:?} images were to be fetched, then {after:?}");
+    assert_eq!(after[0], 0, "{test}: images of the tab left are still to be fetched");
+    stage.back(at.0, at.1);
+    stage.look(look("images"));
+    stage.rest(Till::Shown);
+    stage.images.hold(false);
+    let shown = stage.still();
+    stage.forget();
+    stage.tab("again").send(&first.frames[0], |header| look("images").put(header));
+    let fresh = stage.still();
+    check(test, &shown, "drawn from nothing", &fresh, &near("images"));
+    // Left with all of them on their way, given up on, and come back to with
+    // nothing drawn since that would ask for them
+    stage.forget();
+    stage.images.requests.ask_of(Some("briefly"));
+    stage.images.hold(true);
+    stage.tab("briefly").send(&first.frames[0], |header| look("images").put(header));
+    stage.still();
+    let away = stage.images_given_up();
+    stage.images.requests.ask_of(None);
+    stage.images.hold(false);
+    std::thread::sleep(Duration::from_millis(300));
+    let (waiting, asked) = (queued(&stage)[0], stage.images.asked.load(Ordering::SeqCst));
+    std::thread::sleep(Duration::from_millis(100));
+    println!("{test}: {away} images given up on, {waiting} waiting for their tab's page");
+    assert_eq!(stage.images.asked.load(Ordering::SeqCst), asked, "{test}: images asked for with no page to ask");
+    stage.images.requests.ask_of(Some("briefly"));
+    check(test, &stage.still(), "come back to with some on their way", &fresh, &near("images"));
+    assert!(away > 0 && waiting == away, "{test}: {away} images given up on, {waiting} waited for their tab's page");
+}
+
+/// Nor is what's still on its way as the last tab's closed kept as it comes,
+/// images or what shaders draw, with nothing to draw them till another's opened
+#[test]
+fn closed_as_images_come() {
+    let test = "memory::closed_as_images_come";
+    super::close();
+    for name in ["images", "shaders"] {
+        if name == "shaders" && super::software() {
+            continue;
+        }
+        let fixture = Fixture::open(&data().join(format!("scenes/{name}.zip")));
+        let look = Look { size: (820, 720), ..super::scenes::first(name) };
+        let mut stage = super::Stage::open(&fixture, true, None);
+        stage.images.hold(name == "images");
+        effects::HELD.store(name == "shaders", Ordering::SeqCst);
+        stage.tab("closed").send(&fixture.frames[0], |header| look.put(header));
+        stage.rest(Till::Drawn);
+        let units = left(&stage, "units");
+        stage.closed("closed");
+        down_to(&stage, "units", 0);
+        let queued = stage.images.requests.queue.lock().unwrap().len();
+        // As those being fetched as it was closed, and the shaders running
+        if name == "images" {
+            stage.come(400.0);
+        }
+        effects::HELD.store(false, Ordering::SeqCst);
+        stage.images.hold(false);
+        std::thread::sleep(Duration::from_millis(1500));
+        let kept = left(&stage, "images");
+        println!("{test}: {name}, {units} units, {queued} images to be fetched and {kept} kept once it's closed");
+        assert!(units > 0 && queued == 0 && kept == 0, "{test}: {name}, {units} units, {queued} images to be fetched and {kept} kept once it's closed");
+        // And all of it's there again as it's opened again
+        stage.tab("again").send(&fixture.frames[0], |header| look.put(header));
+        let shown = stage.still();
+        assert!(left(&stage, "images") > 0, "{test}: {name}, none came as it's opened again");
+        stage.forget();
+        stage.tab("fresh").send(&fixture.frames[0], |header| look.put(header));
+        check(test, &shown, name, &stage.still(), &near(name));
+    }
+}
+
 /// What the last frames read is let go of once the view's still, though no
 /// frame's drawn after them: the tiles of all it had moved over stayed, tens
 /// of megabytes, till it moved again
