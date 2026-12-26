@@ -79,8 +79,8 @@ const ANOTHER: Allow = Allow { most: 255, some: 30_000, line: 8 };
 fn near(scene: &str) -> Allow {
     match scene {
         // Slower, more is drawn coarser first
-        "images" | "interface" | "masks" | "transforms" | "photos" | "fading" if software() => Allow { most: 128, ..SAMPLED },
-        "images" | "interface" | "masks" | "transforms" => SAMPLED,
+        "images" | "interface" | "masks" | "transforms" | "photos" | "fading" | "pictures" if software() => Allow { most: 128, ..SAMPLED },
+        "images" | "interface" | "masks" | "transforms" | "pictures" => SAMPLED,
         // Whose photos' fine lines are as fine as those of the images, over
         // what's not sampled
         "photos" | "fading" => Allow { most: NEAR.most, ..SAMPLED },

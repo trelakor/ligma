@@ -84,6 +84,10 @@ figma! {
     invented_clear [x1 x2 far]
     invented_dark [x1 x2 far]
     invented_color [x1 x2 far]
+    mixed [x1 x2 small]
+    skewed [x1 x2 small]
+    masked [x1 x2 small]
+    pictures [x1 x2 small]
 }
 
 #[test]

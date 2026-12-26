@@ -1278,11 +1278,8 @@ pub struct PathMetadata {
 pub enum Shape<'a> {
     Bezier,
     Rect(Rect),
-    /// Radii already clamped to half the shorter side, top left and top
-    /// right first. The captures never had the two bottom radii differ, so
-    /// whether they come as [bottom right, bottom left] (Skia's clockwise
-    /// order, which `to_skia` assumes) or the other way round is unverified.
-    /// `more` holds any values after the four radii
+    /// Radii already clamped to half the shorter side, clockwise from the top
+    /// left, as Skia has them. `more` holds any values after the four radii
     RoundedRect { bounds: Rect, radii: [f32; 4], more: &'a [f32] },
     Ellipse { bounds: Rect, rx: f32, ry: f32 },
     /// Never seen in captures, its values are unknown
