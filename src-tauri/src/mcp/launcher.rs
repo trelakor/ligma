@@ -56,6 +56,8 @@ fn write(message: &Value) {
 pub fn run() {
     let launcher = Arc::new(Launcher::default());
     let mut session = Session::default();
+    // The program that started this, over the name it gives itself
+    let started_by = super::caller::ai_tool();
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { return };
         if line.trim().is_empty() {
@@ -73,6 +75,7 @@ pub fn run() {
                     state.pending.insert(number, Pending { id, modern, folder: args["folder"].as_str().map(str::to_owned), connection: 0 });
                     number
                 };
+                let client = started_by.or(client.as_deref());
                 let message = json!({ "id": number, "tool": tool, "args": args, "client": client });
                 let launcher = launcher.clone();
                 // Opening Ligma takes a while, and other messages may come

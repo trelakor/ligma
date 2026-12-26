@@ -20,6 +20,7 @@
 //! guide too, rules of the user's that agents get with it (`guides.rs`).
 //! `window.js` shows all of it over the file's canvas
 
+mod caller;
 pub mod clients;
 mod files;
 mod guides;
