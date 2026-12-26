@@ -70,7 +70,7 @@
   // rather than a block of them
   const PIXELS = 4_200_000;
   const SIDE = 4096;
-  const PREVIEW = 480;
+  const PREVIEW = 1024;
   const sizeFor = (def, maxSide = 0) => {
     const { w, h } = def;
     const grain = def.grain?.on ? grainOf(def.grain) : null;
@@ -276,13 +276,17 @@
 
   // A grainy gradient is one image paint, made from the gradient kept with
   // it. While its picker is open the gradient is put back right below it,
-  // hidden, for Figma's own editor and handles to change, and the image is
-  // made again from it as it changes. Once the picker closes the gradient
-  // goes again, so the layer has one plain image fill anyone can see
+  // at 0% opacity, for Figma's own editor and handles to change, and the
+  // image is made again from it as it changes. Not hidden: Figma shows a
+  // hidden paint again as soon as it's edited. Once the picker closes the
+  // gradient goes again, so the layer has one plain image fill anyone can
+  // see. One hidden rather than clear is from before
+  const putBack = (paint, from) => ({ ...paint, visible: true, opacity: 0, blendMode: from?.blendMode ?? paint.blendMode ?? "NORMAL" });
+  const isSource = (paint) => gradient(paint) && (paint.visible === false || (paint.opacity ?? 1) === 0);
   const expanded = (node, list, index) => {
     const paints = paintsOf(node, list);
     const def = defOf(node, paints[index + 1]);
-    return gradient(paints[index]) && paints[index].visible === false && def?.kind === "grain" ? def : null;
+    return isSource(paints[index]) && def?.kind === "grain" ? def : null;
   };
   const collapse = (node) => {
     if (node.removed) return;
@@ -292,7 +296,7 @@
       let changed = false;
       for (let i = paints.length - 2; i >= 0; i--) {
         const def = defOf(node, paints[i + 1]);
-        if (!gradient(paints[i]) || paints[i].visible !== false || def?.kind !== "grain") continue;
+        if (!isSource(paints[i]) || def?.kind !== "grain") continue;
         made[paints[i + 1].imageHash] = { ...def, paint: strip(paints[i]) };
         paints.splice(i, 1);
         changed = true;
@@ -540,7 +544,7 @@
   // Grain's own controls, for both kinds of section
   const grainControls = (get, set) => {
     const amount = slider("Amount", { min: 0, max: 100, unit: "%", def: 100 }, () => get().amount, (value, done) => set({ ...get(), amount: value }, done));
-    const size = slider("Size", { min: 0.1, max: 4, step: 0.05, def: 0.25 }, () => get().size, (value, done) => set({ ...get(), size: value }, done));
+    const size = slider("Size", { min: 0.1, max: 4, step: 0.05, unit: "px", def: 0.25 }, () => get().size, (value, done) => set({ ...get(), size: value }, done));
     const shuffle = element("button", { type: "button", className: "text", textContent: "Shuffle" });
     shuffle.title = "Scatter the grain another way";
     shuffle.addEventListener("click", () => set({ ...get(), seed: (Math.random() * 2 ** 31) | 0 }, true));
@@ -566,7 +570,7 @@
   // ---------- Editing ----------
 
   // The open edit, `{ kind, node, list, index, section, def, hash, ui }`.
-  // For grain, `index` is the hidden gradient's and the image is above it;
+  // For grain, `index` is the gradient put back and the image is above it;
   // for points, it's the image's
   let edit = null;
 
@@ -612,7 +616,7 @@
       current.ui?.classList.remove("busy");
     }
   };
-  // The image above the hidden gradient for grain, or the open one for points
+  // The image above the gradient put back for grain, or the open one for points
   const imageIndex = (current) => current.index + (current.kind === "grain" ? 1 : 0);
   const putDef = async (current, def, maxSide) => {
     const figma = api();
@@ -656,7 +660,7 @@
     } catch {}
   };
 
-  // What a grainy gradient would be made from now: the hidden gradient as
+  // What a grainy gradient would be made from now: the gradient put back as
   // Figma's editor left it, the grain as the section has it
   const grainDef = (current) => {
     const paints = paintsOf(current.node, current.list);
@@ -680,7 +684,7 @@
       const made = madeOn(node);
       made[hash] = def;
       node.setSharedPluginData(PLUGIN, DATA, JSON.stringify(made));
-      paints.splice(index, 1, { ...source, visible: false }, imagePaint(hash, source));
+      paints.splice(index, 1, putBack(source), imagePaint(hash, source));
       node[list] = paints;
       current.hash = hash;
       current.def = def;
@@ -710,8 +714,9 @@
     } catch {}
   };
 
-  // While grain's on, the image follows the hidden gradient, and its
-  // opacity, blend and visibility follow the gradient's row
+  // While grain's on, the image follows the gradient put back, and takes
+  // its blend, and any opacity given it in the picker, which leaves the
+  // gradient itself clear again
   const follow = (current) => {
     if (current.kind !== "grain" || current.ended || !current.hash) return;
     const { node, list, index } = current;
@@ -727,9 +732,11 @@
       current.ui?.show();
       return;
     }
-    if ((source.opacity ?? 1) !== (above.opacity ?? 1) || (source.blendMode ?? "NORMAL") !== (above.blendMode ?? "NORMAL")) {
+    const opacity = source.visible !== false && (source.opacity ?? 1) > 0 ? source.opacity ?? 1 : null;
+    if (opacity !== null || (source.blendMode ?? "NORMAL") !== (above.blendMode ?? "NORMAL")) {
       const next = [...paints];
-      next[index + 1] = { ...above, opacity: source.opacity ?? 1, blendMode: source.blendMode ?? "NORMAL" };
+      if (opacity !== null) next[index] = putBack(source);
+      next[index + 1] = { ...above, opacity: opacity ?? above.opacity ?? 1, blendMode: source.blendMode ?? "NORMAL" };
       try {
         node[list] = next;
       } catch {}
@@ -1142,13 +1149,13 @@
     if (def?.kind === "grain" && type === "IMAGE") {
       end();
       const below = paints[at.index - 1];
-      if (gradient(below) && below.visible === false) {
+      if (isSource(below)) {
         // Already there, as undo can leave it: open that one
         press(rowButton(at.section, at.index - 1));
         return;
       }
       const next = [...paints];
-      next.splice(at.index, 0, { ...def.paint, visible: false, opacity: paint.opacity ?? 1, blendMode: paint.blendMode ?? "NORMAL" });
+      next.splice(at.index, 0, putBack(def.paint, paint));
       try {
         node[at.list] = next;
         pending.add(node);

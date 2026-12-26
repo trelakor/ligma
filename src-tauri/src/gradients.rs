@@ -20,9 +20,10 @@
 //! paint, which anyone sees, with or without Ligma. What it was made from
 //! is kept on the layer (shared plugin data `ligma`/`gradient`), keyed by
 //! the image's hash. While a grainy gradient's picker is open, its
-//! gradient is put back right below the image, hidden, for Figma's own
-//! editor and handles to change, and the image follows it; once the picker
-//! closes it goes again. See gradients.js
+//! gradient is put back right below the image, at 0% opacity, for Figma's
+//! own editor and handles to change, and the image follows it; once the
+//! picker closes it goes again. Not hidden, as Figma shows a hidden paint
+//! again once it's edited. See gradients.js
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
