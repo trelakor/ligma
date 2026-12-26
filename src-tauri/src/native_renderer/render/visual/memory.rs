@@ -637,6 +637,54 @@ fn shaders_shared_late_stay_sharp() {
     });
 }
 
+/// What shaders drew close up is made smaller as they run again far out. What
+/// comes of that is smaller still, and was taken to be as big as it was made,
+/// so it stayed blurry and the view never came to rest
+#[test]
+fn shaders_made_smaller_as_they_run() {
+    if super::software() {
+        return;
+    }
+    let test = "memory::shaders_made_smaller_as_they_run";
+    // Tiles for zooming in are drawn at almost twice this
+    let (out, close) = (Look::new(-10.0, -10.0, 0.13, (1100, 900)), Look::new(-10.0, -10.0, 2.0, (1100, 900)));
+    open("scenes/shaders", true, |open| {
+        let mut page = Page::read(&open.fixture.frames[0]);
+        let shaders: Vec<u32> = page.ids().into_iter().filter(|&id| page.node(id).get("customEffectTextures").is_some()).collect();
+        // Over more around them, as what's 64 pixels is made no smaller
+        page.edit(&shaders, |_, _, node| {
+            let Some(Value::Record(bounds)) = node.get_mut("customEffectRenderTargetLocalBounds") else { return };
+            for (name, value) in bounds {
+                if ["w", "h"].contains(&&**name) {
+                    *value = Value::Float(value.num().unwrap() as f32 * 8.0);
+                }
+            }
+        });
+        // And something far away, or all of the page is drawn close up too,
+        // which asks for them bigger again
+        let shape = page.ids().into_iter().find(|&id| page.node(id).path().is_some() && page.node(id).place().is_some()).unwrap();
+        let mut away = page.node(shape);
+        away.put((60000.0, 60000.0));
+        let both = vec![Value::Uint(page.root), Value::Uint(page.put(away))];
+        page.root = page.add("GROUP", vec![("childIndices", Value::Array(both))]);
+        let stage = open.tab();
+        stage.forget();
+        stage.send(&page.whole(), |header| close.put(header));
+        stage.still();
+        stage.look(out);
+        stage.still();
+        effects::HELD.store(true, Ordering::SeqCst);
+        stage.rerun();
+        stage.rest(Till::Drawn);
+        let _budget = Budget::of(256 << 10);
+        // Past `IDLE`
+        std::thread::sleep(Duration::from_millis(3800));
+        effects::HELD.store(false, Ordering::SeqCst);
+        let still = stage.ask(Till::Still).recv_timeout(Duration::from_secs(20));
+        assert!(still.is_ok(), "{test}: never still, with {} left", BUSY.lock().unwrap());
+    });
+}
+
 /// `change` made to each field of what says which effects are on `ids`
 fn change_effects(page: &mut Page, ids: &[u32], change: impl Fn(&str, &mut Value)) -> Vec<u8> {
     page.edit(ids, |_, _, node| {

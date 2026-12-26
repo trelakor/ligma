@@ -9106,8 +9106,10 @@ impl Painter {
             from.push(img.image.clone());
             for key in keys {
                 self.images.change(&key, |img| img.image = small.image.clone());
-                if self.asked.contains_key(&key) {
-                    self.asked.insert(key.clone(), width);
+                // Never as more than was: what's on its way may be smaller
+                // than this, and would never be had bigger
+                if let Some(asked) = self.asked.get_mut(&key) {
+                    *asked = asked.min(width);
                 }
                 self.note_resized(&key);
                 self.shrunk.insert(key, Instant::now());
