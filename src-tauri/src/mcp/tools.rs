@@ -5,6 +5,7 @@
 use serde_json::{json, Map, Value};
 use tauri::AppHandle;
 
+use super::guides;
 use super::tasks::{self, Caller};
 use crate::tabs::FileTab;
 
@@ -27,7 +28,7 @@ pub fn list() -> Vec<Value> {
     let tool = |name: &str, title: &str, description: &str, properties: Value, required: Value| {
         // Not destructive: a task is the user's to allow and undo, and what
         // it deletes stays until they keep the changes
-        let reads = !matches!(name, "propose_task" | "check_task" | "edit" | "finish_task");
+        let reads = !matches!(name, "propose_task" | "check_task" | "edit" | "finish_task" | "suggest_guide");
         let annotations =
             if reads { json!({ "readOnlyHint": true, "openWorldHint": false }) } else { json!({ "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false }) };
         json!({
@@ -167,6 +168,23 @@ pub fn list() -> Vec<Value> {
             }),
             json!(["task", "summary"]),
         ),
+        tool(
+            "suggest_guide",
+            "Suggest a guide",
+            "Suggests rules for a file's guide, which the user keeps for every later session in it. They choose which to save. For \
+             what they asked you to always do there, or corrected you on, not for this job alone.",
+            json!({
+                "file": file,
+                "add": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "maxItems": 10,
+                    "description": "Rules, each one short sentence that makes sense on its own",
+                },
+                "remove": { "type": "array", "items": { "type": "string" }, "maxItems": 10, "description": "Rules of the guide, word for word" },
+            }),
+            json!(["file"]),
+        ),
     ]
 }
 
@@ -236,11 +254,26 @@ fn check_value(key: &str, value: &Value, schema: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// Runs a tool and returns its MCP content, or why it couldn't
+/// Runs a tool and returns its MCP content, or why it couldn't. The guides
+/// of the files it used come along, unless the caller has them
 pub fn call(app: &AppHandle, caller: &Caller, name: &str, args: &Value) -> Result<Value, String> {
-    let mut args = check(name, args)?;
+    let args = check(name, args)?;
     let files = crate::tabs::file_tabs(app);
+    let used = match args.get("files").and_then(Value::as_array) {
+        Some(entries) => entries.iter().map(|entry| &entry["file"]).collect(),
+        None => args.get("file").into_iter().collect::<Vec<_>>(),
+    };
+    let keys: Vec<String> = used.into_iter().filter_map(|file| Some(find(&files, file.as_str()?).ok()?.key.clone())).collect();
+    let mut content = run(app, caller, name, args, &files)?;
+    // Where work begins, agents get it again: one may have lost it since, or
+    // share its connection with others
+    guides::attach(caller, &keys, matches!(name, "get_file" | "propose_task"), &mut content);
+    Ok(content)
+}
+
+fn run(app: &AppHandle, caller: &Caller, name: &str, mut args: Map<String, Value>, files: &[FileTab]) -> Result<Value, String> {
     let field = |name: &str| args.get(name).and_then(Value::as_str).unwrap_or_default();
+    let list = |name: &str| args.get(name).map(tasks::words).unwrap_or_default();
     let done = match name {
         "propose_task" => {
             let mut wanted = Vec::new();
@@ -249,12 +282,13 @@ pub fn call(app: &AppHandle, caller: &Caller, name: &str, args: &Value) -> Resul
                 if areas.is_empty() {
                     return Err("Each file needs areas, the ids of the layers or the page to work in.".into());
                 }
-                wanted.push((find(&files, entry["file"].as_str().unwrap_or_default())?, areas));
+                wanted.push((find(files, entry["file"].as_str().unwrap_or_default())?, areas));
             }
             Some(tasks::propose(app, caller, &Value::Object(args.clone()), &wanted)?)
         }
         "check_task" => Some(tasks::check(field("task"))?),
-        "edit" => Some(tasks::edit(app, field("task"), find(&files, field("file"))?, &args["changes"])?),
+        "edit" => Some(tasks::edit(app, field("task"), find(files, field("file"))?, &args["changes"])?),
+        "suggest_guide" => Some(guides::suggest(app, caller, find(files, field("file"))?, &list("add"), &list("remove"))?),
         "finish_task" => Some(tasks::finish(app, field("task"), field("summary"))?),
         _ => None,
     };
@@ -270,7 +304,7 @@ pub fn call(app: &AppHandle, caller: &Caller, name: &str, args: &Value) -> Resul
         return Ok(text(&result));
     }
     let wanted = args.shift_remove("file").and_then(|file| file.as_str().map(str::to_owned)).unwrap_or_default();
-    let file = find(&files, &wanted)?;
+    let file = find(files, &wanted)?;
     let mut result = super::page::run(app, file, name, &Value::Object(args))?;
     // An image goes beside the text rather than in it
     let image = result.as_object_mut().and_then(|result| result.shift_remove("image"));

@@ -105,6 +105,7 @@ fn serve(app: &AppHandle, stream: Stream) {
             let tool = call["tool"].as_str().unwrap_or_default();
             let outcome = if crate::mcp_bridge::enabled() {
                 let caller = super::tasks::Caller { client: call["client"].as_str().map(str::to_owned), connection };
+                super::guides::offer(&app);
                 super::tools::call(&app, &caller, tool, &call["args"])
             } else {
                 Err("Ligma MCP is off. The user can turn it on in Ligma's Settings > AI Tools.".into())
@@ -119,6 +120,7 @@ fn serve(app: &AppHandle, stream: Stream) {
         });
     }
     super::tasks::disconnected(app, connection);
+    super::guides::disconnected(connection);
 }
 
 /// Sends `message` in one write, as lines from other threads may follow

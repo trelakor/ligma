@@ -44,6 +44,8 @@ claude mcp add ligma -- "$PWD/src-tauri/target/debug/ligma" mcp
 
 The AI tool starts `ligma mcp`, which passes tool calls to the running Ligma over a socket. Debug and release builds each have their own. See `src-tauri/src/mcp/mod.rs` for how the parts fit together. Allowed files, and changes not kept or undone yet, are saved in `mcp-tasks.json` beside `settings.json`.
 
+A file can have a guide: rules AI tools get with their first call for it and follow from then on. Write one from Ligma MCP in Figma's right panel or the tab's right-click menu (Add AI Guide), or save what an AI tool suggests. Only you can save rules. Both show once an AI tool has used Ligma's server, and guides are kept in `mcp-guides.json`.
+
 ## Cleaning up branches and worktrees
 
 Each feature gets its own branch, and often its own worktree. Once a branch's PR is merged, clear out everything that has landed on `main`:

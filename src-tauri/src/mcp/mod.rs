@@ -16,8 +16,10 @@
 //!
 //! Changing a file needs the user's approval, once per task, and can be
 //! undone after (`tasks.rs`, with `edit.js` and `card.js` in the
-//! page)
+//! page). A file can have a guide too, rules of the user's that agents get
+//! with it (`guides.rs`)
 
+mod guides;
 pub mod launcher;
 mod page;
 mod protocol;
@@ -25,10 +27,31 @@ mod socket;
 mod tasks;
 mod tools;
 
-pub use tasks::{on_signal, CARD_JS};
+pub use guides::{open as open_guide, shows as shows_guide};
+pub use tasks::CARD_JS;
 
 /// Call once tabs are restored, so the first call finds them
 pub fn start(app: &tauri::AppHandle) {
+    guides::start(app);
     tasks::start(app);
     socket::start(app);
+}
+
+/// A click on a card of card.js
+pub fn on_signal(app: &tauri::AppHandle, url: &tauri::Url) {
+    match url.path() {
+        "/task" => tasks::on_signal(app, url),
+        "/guide" => guides::on_signal(app, url),
+        _ => {}
+    }
+}
+
+/// Replaces the file at `path` in one go
+fn write(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    let temp = path.with_extension("json.tmp");
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    std::fs::write(&temp, text)?;
+    std::fs::rename(&temp, path)
 }

@@ -1202,7 +1202,7 @@ pub const SIGNAL_HOST: &str = "mcp.ligma.invalid";
 /// from within the webview's own callback, which is still deciding on the
 /// page
 pub fn on_signal(app: &AppHandle, url: &tauri::Url) {
-    if url.path() == "/task" {
+    if matches!(url.path(), "/task" | "/guide") {
         return crate::mcp::on_signal(app, url);
     }
     if url.path() != "/settings" {

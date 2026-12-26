@@ -2251,6 +2251,10 @@ fn show_menu(app: &AppHandle, id: u32) -> tauri::Result<()> {
             ("emoji", "Add Emoji")
         }
     });
+    // The rules AI tools follow in it, where there's a plugin API for them
+    let editor = with_tab(app, id, |tab| matches!(view(&tab.url), "design" | "board" | "slides" | "buzz")).unwrap_or(false);
+    let guide = file_key_of(app, id).filter(|_| editor).and_then(|key| crate::mcp::shows_guide(&key));
+    let guide = guide.map(|has| ("guide", if has { "Edit AI Guide" } else { "Add AI Guide" }));
     let items = if id == HOME_ID {
         vec![Some(("copy", "Copy Link")), Some(("reload", "Reload")), Some(("close-others", "Close Other Tabs"))]
     } else {
@@ -2263,6 +2267,9 @@ fn show_menu(app: &AppHandle, id: u32) -> tauri::Result<()> {
             Some(("browser", "Open in Browser")),
             Some(("reload", "Reload")),
         ]);
+        if guide.is_some() {
+            items.push(guide);
+        }
         if !alone {
             items.push(Some(("new-window", "Move to New Window")));
         }
@@ -2317,6 +2324,12 @@ pub fn on_menu(app: &AppHandle, item: &str) -> tauri::Result<()> {
             }
         }
         "reload" => reload(app, id),
+        "guide" => {
+            if let Some(key) = file_key_of(app, id) {
+                select(app, id)?;
+                crate::mcp::open_guide(app, &key);
+            }
+        }
         // The tab bar knows where the tab is and opens it from there
         "emoji" => {
             if let Some(bar) = window_of(app, id).and_then(|window| app.get_webview(window.label())) {

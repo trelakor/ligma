@@ -170,7 +170,7 @@ fn lock() -> MutexGuard<'static, State> {
 }
 
 /// 128 random bits, from the hasher keys the system seeds
-fn random_id() -> String {
+pub(super) fn random_id() -> String {
     use std::hash::{BuildHasher, Hasher};
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos() as u64;
     let part = || {
@@ -192,7 +192,7 @@ fn tidy(text: &str, most: usize) -> String {
 }
 
 /// "claude-code" as "Claude Code". Names already written for people stay
-fn client_title(client: Option<&str>) -> String {
+pub(super) fn client_title(client: Option<&str>) -> String {
     let name = tidy(client.unwrap_or_default(), 40);
     if name.is_empty() {
         return "An AI tool".into();
@@ -438,7 +438,7 @@ struct Job {
 
 // --- The tools ---
 
-fn words(value: &Value) -> Vec<String> {
+pub(super) fn words(value: &Value) -> Vec<String> {
     value.as_array().into_iter().flatten().filter_map(|item| item.as_str().map(str::to_owned)).collect()
 }
 
@@ -651,7 +651,7 @@ pub fn disconnected(app: &AppHandle, connection: u64) {
 
 // --- The cards ---
 
-/// A click on a card, or on Ask again. `url` is what `card.js` loads
+/// A click on a task's card, or on Ask again. `url` is what `card.js` loads
 pub fn on_signal(app: &AppHandle, url: &tauri::Url) {
     let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
     let field = |name: &str| query.get(name).cloned().unwrap_or_default();
@@ -706,12 +706,12 @@ fn changed(app: &AppHandle) {
     push(app);
 }
 
-/// Sends each open file its cards, and the tab bar which files ask
-fn push(app: &AppHandle) {
+/// Sends each open file its cards and its guide, and the tab bar which files ask
+pub(super) fn push(app: &AppHandle) {
     let files = crate::tabs::editor_files(app);
     let (sent, asking) = {
         let state = lock();
-        if !state.used {
+        if !state.used && !super::guides::offered() {
             return;
         }
         let sent: Vec<(u32, Value)> = files
@@ -719,7 +719,7 @@ fn push(app: &AppHandle) {
             .map(|open| {
                 let cards = state.tasks.iter().flat_map(|task| task.files.iter().map(move |file| (task, file)));
                 let cards: Vec<Value> = cards.filter(|(_, file)| file.key == open.key).filter_map(|(task, file)| task.card(file)).collect();
-                (open.tab, json!({ "key": open.key, "trusted": state.trusted.contains(&open.key), "cards": cards }))
+                (open.tab, json!({ "key": open.key, "trusted": state.trusted.contains(&open.key), "cards": cards, "guide": super::guides::card(&open.key) }))
             })
             .collect();
         let live = state.tasks.iter().filter(|task| task.live());
@@ -778,9 +778,7 @@ fn save(app: &AppHandle) {
         let open: Vec<&Task> = state.tasks.iter().filter(|task| task.files.iter().any(TaskFile::open)).collect();
         json!({ "tasks": open, "trusted": state.trusted }).to_string()
     };
-    let temp = path.with_extension("json.tmp");
-    let written = std::fs::create_dir_all(path.parent().unwrap()).and_then(|()| std::fs::write(&temp, json)).and_then(|()| std::fs::rename(&temp, &path));
-    if let Err(error) = written {
+    if let Err(error) = super::write(&path, &json) {
         log::warn!("Ligma MCP: couldn't save the tasks: {error}");
     }
 }
