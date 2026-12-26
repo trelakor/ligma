@@ -174,7 +174,7 @@ Ligma has an MCP server, so AI tools such as Claude Code, Cursor and Codex can r
 ### On the canvas
 
 - Each AI tool has a cursor with its name, in its own color, as other people have in Figma. It goes to the layers the AI tool reads and edits, and says what it's doing. Layers light up as it reads them and get an outline as they change.
-- The canvas's edge glows in that color while it works, strongest towards the cursor. The design itself keeps its colors.
+- The canvas's edge glows in that color while it works, strongest towards the cursor. The middle of the canvas stays clear.
 - Follow, in the window, moves the canvas along with it, also to other pages, until you move the canvas yourself. A cursor out of view leaves its name at the edge. Click that to go there.
 - It only shows in the file being worked on and is gone when the AI tool is done. With Reduce motion on in your system, nothing travels or scans. Settings > AI Tools > Show them on the canvas (`"ligmaMcpCanvas"`, on by default) turns it off.
 
