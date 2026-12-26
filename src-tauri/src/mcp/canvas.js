@@ -544,6 +544,7 @@
   // --- What happens ---
 
   const WORDS = { get_file: "Reading the page", find_nodes: "Searching", get_design_system: "Reading the design system", get_nodes: "Reading", get_screenshot: "Looking at", export_nodes: "Exporting", edit: "Editing" };
+  const PAGE_WORDS = { get_nodes: "Reading the page", get_screenshot: "Looking at the page", export_nodes: "Exporting the page" };
   // Layers a call names before it runs
   const named = (tool, { nodes, node, changes }) => {
     if (tool === "edit") return (changes ?? []).flatMap((change) => [change?.node, change?.parent, ...(Array.isArray(change?.nodes) ? change.nodes : [])]).filter((id) => /^[\dI]/.test(id ?? ""));
@@ -579,7 +580,7 @@
           else visit(agent, places, "read", word);
           return;
         }
-        say(agent, word);
+        say(agent, PAGE_WORDS[tool] ?? word);
         agent.page = window.figma.currentPage;
         const at = view();
         // Without a place of its own, it comes in where the user looks
