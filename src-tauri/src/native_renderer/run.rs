@@ -554,7 +554,7 @@ fn take_frames(ctx: Arc<Ctx>) {
             if let Some((tab, webview)) = drawn.clone().zip(current(&ctx)) {
                 let ctx = ctx.clone();
                 std::thread::spawn(move || match fetch_image(&ctx, &webview, &key, width as f64) {
-                    Ok(fetched) => {
+                    Ok((fetched, _)) => {
                         *ctx.cropped.lock().unwrap() = Some((tab, key, fetched.image));
                         // Taken now, frames or not
                         frames().tell();
@@ -2212,9 +2212,12 @@ fn fetch(ctx: Arc<Ctx>, requests: Arc<super::render::Requests>) {
         }
         super::mark(|| format!("image {} asked", key.get(..8).unwrap_or(&key)));
         let fetched = fetch_image(&ctx, &webview, &key, width);
-        requests.fetched(&key, width, fetched.as_ref().ok().map(|img| img.original));
+        requests.fetched(&key, width, fetched.as_ref().ok().map(|(img, _)| img.original));
         match fetched {
-            Ok(mut img) => {
+            // The next image is decoded only once this one's on the GPU, which
+            // they're copied to one at a time, or as many as are fetched
+            // would wait for that decoded, at up to 16 MB each
+            Ok((mut img, _decoding)) => {
                 requests.uploads.upload(&mut img);
                 let _ = ctx.messages.send(Msg::Image(key, img, Some(width)));
             }
@@ -2561,8 +2564,9 @@ impl Encoded {
 }
 
 /// Image fill `key` (its hash, then `#` and its adjustments if it has
-/// any), decoded at about `width` pixels wide
-fn fetch_image(ctx: &Ctx, webview: &Webview, key: &str, width: f64) -> Result<Img, String> {
+/// any), decoded at about `width` pixels wide, and its turn at that, held
+/// till its pixels are let go of
+fn fetch_image(ctx: &Ctx, webview: &Webview, key: &str, width: f64) -> Result<(Img, Option<Decoding>), String> {
     let (hash, adjust) = match key.split_once('#') {
         Some((hash, adjust)) => (hash, Adjust::parse(adjust)),
         None => (key, None),
@@ -2577,7 +2581,7 @@ fn fetch_image(ctx: &Ctx, webview: &Webview, key: &str, width: f64) -> Result<Im
         if super::dev() {
             log::info!("native renderer image {hash}: from its small copy for {width:.0} kept {}x{} in {} ms", img.image.width(), img.image.height(), started.elapsed().as_millis());
         }
-        return Ok(img);
+        return Ok((img, None));
     }
     // In view, so handed over before it was asked for
     let kept = ctx.encoded.lock().unwrap().get(hash);
@@ -2636,7 +2640,7 @@ fn fetch_image(ctx: &Ctx, webview: &Webview, key: &str, width: f64) -> Result<Im
         }
     };
     let fetched = started.elapsed();
-    let _decoding = Decoding::start();
+    let decoding = Decoding::start();
     let (img, whole) = ready_keeping(&bytes, width, adjust, small.as_deref())?;
     // As big as it's ever kept, it's never decoded again bigger
     if whole {
@@ -2654,7 +2658,7 @@ fn fetch_image(ctx: &Ctx, webview: &Webview, key: &str, width: f64) -> Result<Im
             started.elapsed().as_millis()
         );
     }
-    Ok(img)
+    Ok((img, Some(decoding)))
 }
 
 /// Image `bytes` as it's drawn at about `width` pixels wide, changed by
