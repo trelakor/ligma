@@ -92,8 +92,10 @@ fn dealt_as_at_once(scene: &str) {
             let (whole, all, _) = drawn(u32::MAX);
             let (rounds, most, many) = drawn(1);
             assert!(all <= 256 || most <= 256 && many > 1, "{most} of {all} dealt out at once, in {many} rounds");
+            // An image may come out a step of 255 off from one time it's drawn
+            // to the next, dealt out at once or not
             let steps = || rounds.rgba.iter().zip(&whole.rgba).map(|(a, b)| a.abs_diff(*b));
-            if rounds.rgba.len() != whole.rgba.len() || steps().any(|step| step > 0) {
+            if rounds.rgba.len() != whole.rgba.len() || steps().any(|step| step > (scene == "images") as u8) {
                 fail(&format!("rounds::dealt::{scene}"), &[("rounds", &rounds), ("at once", &whole)], &format!("at {scale}, dealt out in rounds, it isn't what's drawn at once"));
             }
         }
