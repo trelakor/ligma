@@ -306,6 +306,9 @@ fn no_further(test: &str, kind: &str, name: &str, shown: &Picture, what: &str, o
     // A little room, and more for another GPU than the one it's been on
     let room = match Picture::drawn_by(&data().join(format!("approved/{name}.png"))) == Some(GPU.load(Ordering::Relaxed)) {
         true => (0.1, 12, 0.02),
+        // Noise is hashed, and cut off where it passes a level, so of its many
+        // specks the odd one is there or not by how a GPU rounds
+        false if name.starts_with("noises-") => (0.25, 3000, 0.1),
         false => (0.25, 1500, 0.1),
     };
     let within = limit.is_some_and(|(pixels, mean)| apart.pixels <= pixels + (pixels as f64 * room.0) as usize + room.1 && apart.mean <= mean * (1.0 + room.0) + room.2);
