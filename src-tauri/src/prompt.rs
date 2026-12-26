@@ -26,6 +26,7 @@ struct Content {
     /// place of the message
     #[serde(skip_serializing_if = "Vec::is_empty")]
     releases: Vec<crate::whats_new::Release>,
+    unasked: bool,
 }
 
 struct Open {
@@ -53,6 +54,26 @@ pub fn show(
         message: message.into(),
         buttons: buttons.iter().map(|&button| button.to_owned()).collect(),
         releases: Vec::new(),
+        unasked: false,
+    };
+    open(app, content, Box::new(done));
+}
+
+/// `show` for what the user didn't just ask for, so may come up as they
+/// type: Enter does nothing until they pick a button
+pub fn show_unasked(
+    app: &AppHandle,
+    title: &str,
+    message: impl Into<String>,
+    buttons: &[&str],
+    done: impl FnOnce(Option<usize>) + Send + 'static,
+) {
+    let content = Content {
+        title: title.to_owned(),
+        message: message.into(),
+        buttons: buttons.iter().map(|&button| button.to_owned()).collect(),
+        releases: Vec::new(),
+        unasked: true,
     };
     open(app, content, Box::new(done));
 }
@@ -71,6 +92,7 @@ pub fn show_releases(
         message: String::new(),
         buttons: buttons.iter().map(|&button| button.to_owned()).collect(),
         releases,
+        unasked: false,
     };
     open(app, content, Box::new(done));
 }

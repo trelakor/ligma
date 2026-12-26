@@ -34,6 +34,24 @@ The installers have their own art, drawn in `assets/installer/installer.html` an
 
 The Windows installer is one click: it installs over any earlier version and opens Ligma. It's built from `src-tauri/installer/installer.nsi`, Tauri's NSIS template with Ligma's changes marked `Ligma:`. When it's opened by hand, it shows Ligma's own window in place of the NSIS wizard: a small WebView2 program in `src-tauri/installer/ui` that reads the wizard's progress and hands the wizard back if the install stops on an error. A first install, with no earlier Ligma in the registry, walks through a welcome (with a desktop shortcut checkbox), the install, a theme, saved to `settings.json` along with `last-version` so What's New stays quiet, and an Open Ligma button. Reinstalls show only the install and open Ligma by themselves. To see the first-install steps on a PC with Ligma, uninstall it first. `scripts/installer-ui.mjs` builds it before Tauri bundles (`beforeBundleCommand`), and without WebView2 the installer falls back to the wizard's progress page. The updater's `/P /UPDATE` installs never show either. The template is tied to the Tauri CLI version in `package-lock.json`, so when the CLI is upgraded, start from Tauri's new template and carry the marked changes over.
 
+## Ligma MCP
+
+The MCP server is in `src-tauri/src/mcp/`. `mod.rs` says how the parts fit together. An AI tool starts `ligma mcp` (`launcher.rs`), which passes tool calls to the running Ligma over a socket (`socket.rs`). Ligma answers them in the file's tab (`page.js`, and `edit.js` with `library.js` and `motion.js` for changes), `window.js` is the window over the canvas, and `canvas.js` shows on the canvas where they work. Debug and release builds each have their own socket. On Linux the running Ligma also notes where its socket is in `~/.cache/ligma-mcp`, for AI tools started without the session's `XDG_RUNTIME_DIR`. To try a debug build, sign in to Figma in `npm run dev`, open a file you can edit, and add it to an AI tool:
+
+```sh
+claude mcp add ligma-debug -- "$PWD/src-tauri/target/debug/ligma" mcp
+```
+
+Beside `settings.json`, `mcp-tasks.json` has the files allowed for good and changes not kept or undone yet, and `mcp-guides.json` the guides.
+
+The list of tools goes to the AI model in every session, so it's kept short (`stays_small` in `tools.rs`). What only some files need is in `get_file`'s answer instead (`EDITS` in `page.js`).
+
+Figma's plugin API changes every week or two. `npm run figma-api` shows what's new, changed or gone since Ligma was last brought up to date with it, and which of that Ligma uses. The Figma API workflow runs it every Monday and fails if there's anything. Once it's handled, record it:
+
+```sh
+npm run figma-api -- --update
+```
+
 ## Cleaning up branches and worktrees
 
 Each feature gets its own branch, and often its own worktree. Once a branch's PR is merged, clear out everything that has landed on `main`:

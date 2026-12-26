@@ -148,17 +148,52 @@ Figma turns its features on and off for each account with feature flags, many of
 
 ## AI tools (MCP)
 
-Figma's own MCP server goes through Figma's API, which a free plan can call 6 times a month (20 on Professional). [Figwright](https://github.com/awdr74100/figwright) gets around that with an MCP server on your computer and a plugin in each Figma file, which reads and edits the open file directly. Ligma takes the plugin's place, so there's nothing to import or run in Figma.
+Ligma has an MCP server, so AI tools such as Claude Code, Cursor and Codex can read and edit the files open in your tabs. Figma's own server goes through Figma's API, which is limited by plan. Ligma's works in the open file itself, with nothing to import or run in Figma.
 
-- Settings > AI Tools > Connect AI tools to your files (`"ligmaMcp"`, on by default) turns it on or off. It's called Ligma MCP in Figma's right panel. Before Figwright it was `"mcpBridge"`, off by default, which is no longer read, so it's on once for everyone after updating.
-- Add Figwright's MCP server to your AI tool once. Quick connect lists the AI tools found on your computer (Claude Desktop, Codex, Cursor, Visual Studio Code, Windsurf, Gemini CLI and Antigravity), each with a switch that adds the server to its MCP settings or removes it. Ligma changes only its `figwright` entry and leaves the rest of the file as it was, and leaves alone a file it can't read. Claude Code gets a Copy Command button instead, as Claude Code writes its own settings all the time. A tool set up for another version of the server, or for Figma MCP Bridge, which earlier versions of Ligma used, shows Update, which puts `figwright` in place of the `figma-bridge` entry. Restart the tool afterwards.
-- Set up by hand shows the JSON entry for any other tool's MCP settings, and the command that adds it to Claude Code for every project. The tool starts the server itself with `npx`, so it needs Node.js 20.19 or later. The server is pinned to the version of the plugin code Ligma includes, as their tools have to match. One that speaks another version of Figwright's protocol turns Ligma away, and Settings says so. See `src-tauri/src/mcp_clients.rs` for where each tool keeps its settings.
-- Every file open in Figma Design, FigJam, Slides or Buzz connects on its own, by its name. An AI tool uses the file on screen unless it picks one (`list_files`, `use_file`), so two tools can work in two files. Settings shows how many are connected. A file in more than one tab is used from the one on screen.
-- Figwright's tools read the document, selection, styles, variables, components, prototypes, motion and screenshots, and create and edit layers, components and variants, variables and styles, and export PDFs and videos (see its README). None of them run arbitrary code, which matters here: Figma's web editor has no plugin sandbox, so the plugin's code runs with figma.com's access to your account.
-- Ligma runs Figwright's plugin code (`src-tauri/vendor/figwright/code.js`) in the tab, without its window, against the plugin API Figma's web editor offers on the page, like development plugins. So it only works in files you can edit, once they've loaded. Exported images come back as base64 rather than bytes.
-- What AI tools do in a file shows in the MCP section of Figma's right panel, which Ligma takes over as Ligma MCP while this is on, so it's where people find it. Figma's own MCP status and setup are hidden meanwhile. Its chip says whether the file is connected (Connected, Working, Not connected, or Other version when the AI tool runs another version of the server), and its button opens Settings at AI tools. Under it are the file's latest three calls, newest first, with reads in grey and calls in a row to the same tool counted (×3). Show more lists them all in a box that scrolls past eight rows, and Show less goes back. Clicking the heading collapses the section, with the chevron Figma's sections show on hover, and Ligma remembers it. Clicking a call shows when it ran, how long it took, its arguments, and why it failed. The target button beside it selects and zooms to the layers it named or made. Figma only shows that section while nothing is selected, so otherwise Ligma's sits under the selected layers' heading. The last 50 calls are kept until the tab closes (see `PANEL_JS` in `src-tauri/src/mcp_bridge.rs`).
-- A tab an AI tool used in the last 5 minutes isn't frozen or put to sleep. Asleep and frozen tabs aren't connected. Selecting one connects it again.
-- The server listens on `127.0.0.1:3055`, and Ligma connects to it there, speaking Figwright's protocol (see `src-tauri/src/mcp_bridge.rs`).
+- Settings > AI Tools > Connect AI tools to your files (`"ligmaMcp"`, on by default) turns it on or off.
+- Quick connect lists the AI tools found on your computer (Claude Code, Claude Desktop, Codex, Cursor, Visual Studio Code, Windsurf, Gemini CLI and Antigravity), each with a switch that adds Ligma to its MCP settings or removes it. Ligma changes only its own entry and leaves alone a file it can't read. Claude Code's is changed through its own `claude mcp` command, and it's listed once for each folder it keeps settings in (`CLAUDE_CONFIG_DIR`), as T3 Code gives each account its own, such as `~/.claude-main`. Restart the tool afterwards. Set up by hand shows the entry for any other tool.
+- Earlier versions of Ligma set up the servers of Figwright and Figma MCP Bridge. Those entries become Ligma's on the first launch. One you set up or changed stays as it is, and so do they next to a `ligma` server of your own. If an AI tool only has such a one, turn it on in Quick connect to add Ligma's.
+- With nothing selected, Figma's right panel shows Ligma MCP in place of Figma's own MCP section, and which AI tools are connected.
+- The AI tool starts `ligma mcp`, which opens Ligma if it isn't running. Nothing else needs installing, and no port is opened.
+
+### Files
+
+- It works in Figma Design, FigJam, Slides and Buzz, in files you can edit, in several at once. A file needn't be on screen, and one asleep wakes when it's used. A tab an AI tool used in the last minute isn't frozen or put to sleep.
+- Say "this file", "this page" or "what I have selected" and the AI tool knows which: the tab you're in, in the window or split view half you used last, its page and your selection, down to words marked in a text. It asks for the file by its key from then on, so you can switch tabs while it works.
+- For a file that isn't in a tab, or a new one, Ligma asks you first, by the name Figma has for it. It opens behind the tab you're on. A new file goes in your drafts, and the AI tool can edit it without asking.
+- Right-click a tab > AI Tools shows what they did there.
+
+### Allowing changes
+
+- AI tools read without asking. Before the first change they say what they want to do, where, and whether they'll add, change or delete. You allow or decline that once, for every file it covers, with a note if you like. While it asks, the layers it's about are outlined on the canvas.
+- Anything beyond what you allowed asks again, and so does deleting more than 20 layers in one task, counting those inside them and any moved into them, but not those the task made. Don't ask again in this file allows adding and changing there from then on, but never deleting. The window's Ask again takes it back.
+- Afterwards you keep or undo the lot. Undo leaves alone what you or someone else changed since, and says so. That goes for layers it made too: one you changed or put something in stays, but moving or resizing it doesn't count. If Figma won't undo all of it, the rest can be tried again. It works after a restart too. What a task deletes is only gone once you keep the changes, and stays if something was put in it meanwhile. Only layers the task made itself go right away, unless you changed them.
+- Images come from a link or from a PNG, JPG or GIF on your computer.
+- Each edit is made in full or not at all, and is one step for Cmd+Z.
+
+### On the canvas
+
+- Each AI tool has a cursor with its name, in its own color, as other people have in Figma. It goes to the layers the AI tool reads and edits, and says what it's doing. Layers light up as it reads them and get an outline as they change.
+- The canvas's edge glows in that color while it works, strongest towards the cursor. The middle of the canvas stays clear.
+- Follow, in the window, moves the canvas along with it, also to other pages, until you move the canvas yourself. A cursor out of view leaves its name at the edge. Click that to go there.
+- It only shows in the file being worked on and is gone when the AI tool is done. With Reduce motion on in your system, nothing travels or scans. Settings > AI Tools > Show them on the canvas (`"ligmaMcpCanvas"`, on by default) turns it off.
+
+### The window
+
+- A bar floats over the canvas while AI tools work, the same in every editor, in the file's theme. It says who's doing what, with Stop, Undo and Keep. It opens by itself when an AI tool asks for something, and a click opens it for the rest: what each call did, other files with something to answer, and the file's guide. Clicking a call selects its layers.
+- Drag it to any corner, or move it with the arrow keys. It keeps clear of Figma's panels and toolbar. It goes away 10 minutes after the last call.
+- While you're elsewhere, a file's tab has a dot that pulses as an AI tool edits it, and a ring once there are changes to look at. When it asks you something, its tab lights up and the bar comes to the file you're in, with Go to take you there. Ligma's icon bounces or flashes if another app is in front.
+
+### Guides
+
+A file can have a guide, rules AI tools get with their first call for it: which spacing to use, what not to touch. Write it in the window, or save what an AI tool suggests after you correct it. Only you can save rules.
+
+### What they can do
+
+- Read layers, text, styles, variables, components, prototypes and animation, take screenshots, and export layers as SVG, PNG, JPG, PDF or the original images.
+- Make and change layers, auto layout and grids, text, components and variants, variables and styles, pages, prototype clicks and animation.
+- In FigJam: sticky notes, shapes, connectors, tables, code blocks and sections. In Slides: slides, rows, transitions and skipping. In Buzz: assets in each platform's size, and variants of them.
+- None of it runs code an AI tool wrote, as Figma's web editor would give that your whole account. Shaders, plugins' own data, publishing libraries and comments aren't covered.
 
 ## Updates
 

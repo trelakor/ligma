@@ -10403,34 +10403,6 @@ the following restrictions:
 ```
 
 
-## Figwright
-
-Its plugin's code, version 0.7.0, is built into Ligma to answer AI tools' requests in Figma files (`src-tauri/vendor/figwright`). It includes Zod, under the MIT License, Copyright (c) 2025 Colin McDonnell.
-
-```
-MIT License
-
-Copyright (c) 2026-present Roya
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-```
-
 ## ONNX Runtime
 
 Built into Ligma on Windows by ort-sys, and on Macs with Apple silicon downloaded from Microsoft's releases when BiRefNet, SAM 2.1 or 4xNomosWebPhoto_RealPLKSR is used, to remove backgrounds, select objects and upscale images. 4xNomosWebPhoto_RealPLKSR, downloaded for Upscale, is by Philip Hofmann (https://github.com/Phhofm/models), under CC BY 4.0. realesr-general-x4v3 and RealESRGAN x4plus anime 6B, downloaded for Upscale's Fast and Illustration, are Real-ESRGAN's models by Xintao Wang et al. (https://github.com/xinntao/Real-ESRGAN), under the BSD 3-Clause License.

@@ -49,7 +49,7 @@
     user-select: none;
     -webkit-font-smoothing: antialiased;
   }
-  #prompt { width: 360px; }
+  #prompt { width: 360px; outline: none; }
   /* Drags the window */
   header {
     display: flex;
@@ -137,7 +137,7 @@
 <script src="font.js"></script>
 </head>
 <body>
-<div id="prompt" role="alertdialog" aria-labelledby="title" aria-describedby="message">
+<div id="prompt" role="alertdialog" tabindex="-1" aria-labelledby="title" aria-describedby="message">
   <header data-tauri-drag-region><h1 id="title"></h1></header>
   <p id="message"></p>
   <div id="releases" tabindex="-1"></div>
@@ -221,14 +221,15 @@
     document.querySelector("footer").replaceChildren(...buttons);
     await document.fonts?.ready;
     await window.measure();
-    buttons.at(-1)?.focus();
+    if (prompt.unasked) $("prompt").focus();
+    else buttons.at(-1)?.focus();
   });
 
   addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       e.preventDefault();
       answer(null);
-    } else if (e.key === "Enter" && !(document.activeElement instanceof HTMLButtonElement)) {
+    } else if (e.key === "Enter" && document.activeElement !== $("prompt") && !(document.activeElement instanceof HTMLButtonElement)) {
       e.preventDefault();
       buttons.at(-1)?.click();
     } else if (["ArrowUp", "ArrowDown", "PageUp", "PageDown"].includes(e.key) && $("prompt").classList.contains("notes")) {

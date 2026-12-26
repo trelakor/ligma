@@ -312,8 +312,8 @@ const READY_JS: &str =
 const REVEAL_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// True if a hidden tab can be frozen or closed without losing work, and
-/// no AI tool has used its file lately (see mcp_bridge.rs)
-const CAN_REST_JS: &str = "(window.__ligmaCanRest?.() ?? false) && !window.__ligmaMcp?.busy()";
+/// no AI tool has used its file lately (see mcp/)
+const CAN_REST_JS: &str = "(window.__ligmaCanRest?.() ?? false) && !window.__ligmaAgent?.busy()";
 
 /// How long a tab stays hidden before it's frozen
 const SUSPEND_AFTER: Duration = Duration::from_secs(5 * 60);
@@ -323,6 +323,14 @@ const SUSPEND_AFTER: Duration = Duration::from_secs(5 * 60);
 /// at once
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const PRESSURE_SLEEP_AFTER: Duration = Duration::from_secs(10 * 60);
+
+/// An AI tool with a task in a file
+#[derive(Clone, PartialEq, Serialize)]
+pub struct Agent {
+    pub client: String,
+    /// "asking", "working" or "review", as in the file's window
+    pub phase: &'static str,
+}
 
 #[derive(Serialize)]
 struct Tab {
@@ -336,6 +344,8 @@ struct Tab {
     loading: bool,
     /// Kept left of the other tabs, after Home, and shown as its icon only
     pinned: bool,
+    /// The AI tool at work in its file, if any (see mcp/)
+    agent: Option<Agent>,
     #[serde(skip)]
     file_key: Option<String>,
     /// Last known address, to reload an asleep tab
@@ -360,6 +370,10 @@ struct Tab {
     /// in the page meanwhile: on macOS WebKit would throw and abort Ligma
     #[serde(skip)]
     suspended: bool,
+    /// How many calls of AI tools use it now, which keep it loaded (see
+    /// `hold`)
+    #[serde(skip)]
+    held: u32,
     /// Label of the window it's in
     #[serde(skip)]
     window: String,
@@ -599,10 +613,12 @@ pub fn restore(app: &AppHandle, settings: &crate::settings::Settings) -> tauri::
                 asleep: true,
                 loading: false,
                 pinned: saved.pinned && !home,
+                agent: None,
                 file_key: if home { None } else { file_key(&url) },
                 url,
                 hidden_since: None,
                 suspended: false,
+                held: 0,
                 snapshot: None,
                 crop: None,
                 revealing: false,
@@ -814,10 +830,12 @@ pub fn open(app: &AppHandle, url: Url) -> tauri::Result<()> {
             asleep: false,
             loading: false,
             pinned: false,
+            agent: None,
             file_key: key,
             url: url.clone(),
             hidden_since: None,
             suspended: false,
+            held: 0,
             snapshot: None,
             crop: None,
             revealing: false,
@@ -827,6 +845,43 @@ pub fn open(app: &AppHandle, url: Url) -> tauri::Result<()> {
     };
     create_webview(app, id, url)?;
     select(app, id)
+}
+
+/// Opens `url`, a file's, in a tab at the end of the window last used,
+/// without selecting it. It's asleep until it's needed. For an AI tool the
+/// user allowed it
+pub fn open_behind(app: &AppHandle, url: Url, title: &str) -> tauri::Result<()> {
+    let id = {
+        let mut state = app.state::<Tabs>().inner().0.lock().unwrap();
+        let key = file_key(&url);
+        if state.tabs.iter().any(|tab| tab.file_key == key && view(&tab.url) == view(&url)) {
+            return Ok(());
+        }
+        let window = if app.get_window(&state.focused).is_some() { state.focused.clone() } else { MAIN.to_owned() };
+        let id = state.next_id;
+        state.next_id += 1;
+        state.tabs.push(Tab {
+            id,
+            title: title.to_owned(),
+            kind: kind(&url),
+            asleep: true,
+            loading: false,
+            pinned: false,
+            agent: None,
+            file_key: key,
+            url,
+            hidden_since: Some(Instant::now()),
+            suspended: false,
+            held: 0,
+            snapshot: None,
+            crop: None,
+            revealing: false,
+            window,
+        });
+        id
+    };
+    push_state(app);
+    wake_hidden(app, id).map_err(|error| tauri::Error::Io(std::io::Error::other(error)))
 }
 
 /// Loads tab `id`'s webview, for a new tab or one waking from sleep or
@@ -888,7 +943,10 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
         .initialization_script(crate::lasso::page_js())
         .initialization_script(crate::effects::page_js(id))
         .initialization_script(crate::page_avatars::PAGE_JS)
-        .initialization_script(crate::mcp_bridge::PANEL_JS)
+        .initialization_script(crate::mcp::FRAMES_JS)
+        .initialization_script(crate::mcp::CANVAS_JS)
+        .initialization_script(crate::mcp::WINDOW_JS)
+        .initialization_script(crate::mcp::SIDEBAR_JS)
         .initialization_script(crate::split::PAGE_JS)
         .initialization_script(crate::split::CARRY_JS)
         .initialization_script(crate::view_state::PAGE_JS);
@@ -996,8 +1054,8 @@ fn on_navigation(app: &AppHandle, id: u32, url: &Url) -> bool {
         crate::three_d::on_signal(app, id, url);
         return false;
     }
-    if url.host_str() == Some(crate::mcp_bridge::SIGNAL_HOST) {
-        crate::mcp_bridge::on_signal(app, url);
+    if url.host_str() == Some(crate::mcp::SIGNAL_HOST) {
+        crate::mcp::on_signal(app, url);
         return false;
     }
     if url.host_str() == Some(crate::new_home::SIGNAL_HOST) {
@@ -1066,8 +1124,8 @@ fn on_new_window(app: &AppHandle, id: u32, url: Url) {
         crate::toolbar::on_signal(app, id, &url);
     } else if url.host_str() == Some(crate::adjustments::SIGNAL_HOST) {
         crate::adjustments::on_signal(app, id, &url);
-    } else if url.host_str() == Some(crate::mcp_bridge::SIGNAL_HOST) {
-        crate::mcp_bridge::on_signal(app, &url);
+    } else if url.host_str() == Some(crate::mcp::SIGNAL_HOST) {
+        crate::mcp::on_signal(app, &url);
     } else if url.host_str() == Some(crate::new_home::SIGNAL_HOST) {
         crate::new_home::on_signal(app, id, &url);
     } else if crate::auth::is_google_sign_in(&url) {
@@ -1538,6 +1596,7 @@ pub struct Preview {
     title: String,
     kind: &'static str,
     asleep: bool,
+    agent: Option<Agent>,
     /// Its last image (see `capture`), as a `data:` URL,
     image: Option<String>,
     /// and the part of it to show (see `CROP_JS`)
@@ -1553,6 +1612,7 @@ pub fn preview(app: &AppHandle, id: u32) -> Option<Preview> {
         title: tab.title.clone(),
         kind: tab.kind,
         asleep: tab.asleep,
+        agent: tab.agent.clone(),
         image: tab.snapshot.clone(),
         crop: tab.crop,
     })
@@ -2124,7 +2184,9 @@ pub fn on_process_terminated(webview: &Webview) {
             state.tabs.iter().find(|tab| tab.id == id).map(|tab| (!state.is_active(tab) && !split(tab), tab.hidden_since))
         };
         match hidden {
-            Some((true, since)) => sleep_now(&app, id, since),
+            Some((true, since)) => {
+                sleep_now(&app, id, since, true);
+            }
             Some((false, _)) => reload(&app, id),
             None => {}
         }
@@ -2246,6 +2308,9 @@ fn show_menu(app: &AppHandle, id: u32) -> tauri::Result<()> {
             ("emoji", "Add Emoji")
         }
     });
+    // What AI tools do in it, where there's a plugin API for them
+    let editor = with_tab(app, id, |tab| matches!(view(&tab.url), "design" | "board" | "slides" | "buzz")).unwrap_or(false);
+    let ai = (editor && crate::mcp::enabled()).then_some(("ai", "AI Tools"));
     let items = if id == HOME_ID {
         vec![Some(("copy", "Copy Link")), Some(("reload", "Reload")), Some(("close-others", "Close Other Tabs"))]
     } else {
@@ -2258,6 +2323,9 @@ fn show_menu(app: &AppHandle, id: u32) -> tauri::Result<()> {
             Some(("browser", "Open in Browser")),
             Some(("reload", "Reload")),
         ]);
+        if ai.is_some() {
+            items.push(ai);
+        }
         if !alone {
             items.push(Some(("new-window", "Move to New Window")));
         }
@@ -2312,6 +2380,12 @@ pub fn on_menu(app: &AppHandle, item: &str) -> tauri::Result<()> {
             }
         }
         "reload" => reload(app, id),
+        "ai" => {
+            if let Some(key) = file_key_of(app, id) {
+                select(app, id)?;
+                crate::mcp::open(app, &key);
+            }
+        }
         // The tab bar knows where the tab is and opens it from there
         "emoji" => {
             if let Some(bar) = window_of(app, id).and_then(|window| app.get_webview(window.label())) {
@@ -2487,7 +2561,6 @@ pub fn scriptable_tabs_with_ids(app: &AppHandle) -> Vec<(u32, Webview)> {
 pub struct EditorFile {
     pub tab: u32,
     pub key: String,
-    pub name: String,
     /// Whether its tab is on screen
     pub shown: bool,
 }
@@ -2506,7 +2579,7 @@ pub fn editor_files(app: &AppHandle) -> Vec<EditorFile> {
             continue;
         }
         let shown = tab.hidden_since.is_none();
-        let file = EditorFile { tab: tab.id, key, name: tab.title.clone(), shown };
+        let file = EditorFile { tab: tab.id, key, shown };
         match files.iter_mut().find(|other| other.key == file.key) {
             Some(other) if shown && !other.shown => *other = file,
             Some(_) => {}
@@ -2514,6 +2587,232 @@ pub fn editor_files(app: &AppHandle) -> Vec<EditorFile> {
         }
     }
     files
+}
+
+/// The tabs with an editor `editor_files` lists, each of them: a file open in
+/// more than one tab has them all
+pub fn editor_tabs(app: &AppHandle) -> Vec<Webview> {
+    let ids: Vec<u32> = {
+        let state = app.state::<Tabs>().inner().0.lock().unwrap();
+        let tabs = state.tabs.iter().filter(|tab| !tab.asleep && !tab.suspended && tab.file_key.is_some());
+        tabs.filter(|tab| matches!(view(&tab.url), "design" | "board" | "slides" | "buzz")).map(|tab| tab.id).collect()
+    };
+    ids.into_iter().filter_map(|id| app.get_webview(&label(id))).collect()
+}
+
+/// A file's tab, whether or not it's loaded, for Ligma's MCP server (see
+/// mcp/)
+#[derive(Clone)]
+pub struct FileTab {
+    pub tab: u32,
+    pub key: String,
+    pub name: String,
+    /// See `kind`
+    pub editor: &'static str,
+    /// Whether its tab is on screen
+    pub shown: bool,
+    /// Whether it's the one the user is in, of those on screen
+    pub current: bool,
+    /// Asleep or frozen
+    pub resting: bool,
+}
+
+/// Files open in their editor, presentations aside. A file in more than
+/// one tab comes once: the tab the user is in, else one on screen, else one
+/// that's loaded
+pub fn file_tabs(app: &AppHandle) -> Vec<FileTab> {
+    let state = app.state::<Tabs>().inner().0.lock().unwrap();
+    let mut files: Vec<FileTab> = Vec::new();
+    for tab in &state.tabs {
+        let Some(key) = tab.file_key.clone() else {
+            continue;
+        };
+        if matches!(view(&tab.url), "proto" | "deck" | "presenter") {
+            continue;
+        }
+        let file = FileTab {
+            tab: tab.id,
+            key,
+            name: tab.title.clone(),
+            editor: kind(&tab.url),
+            shown: tab.hidden_since.is_none() && !tab.asleep,
+            current: tab.id == state.active(),
+            resting: tab.asleep || tab.suspended,
+        };
+        match files.iter_mut().find(|other| other.key == file.key) {
+            Some(other) if (file.current, file.shown, !file.resting) > (other.current, other.shown, !other.resting) => *other = file,
+            Some(_) => {}
+            None => files.push(file),
+        }
+    }
+    files
+}
+
+/// Keeps a tab loaded while an AI tool uses it
+pub struct Held {
+    app: AppHandle,
+    tab: u32,
+}
+
+/// Until the result is dropped, tab `id` isn't frozen or put to sleep for
+/// being hidden
+pub fn hold(app: &AppHandle, id: u32) -> Held {
+    with_tab(app, id, |tab| tab.held += 1);
+    Held { app: app.clone(), tab: id }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        with_tab(&self.app, self.tab, |tab| tab.held = tab.held.saturating_sub(1));
+    }
+}
+
+/// Whether tab `id` is asleep. None if it's closed
+pub fn is_asleep(app: &AppHandle, id: u32) -> Option<bool> {
+    with_tab(app, id, |tab| tab.asleep)
+}
+
+/// Tabs `wake_hidden` loaded, the longest ago first
+static WOKEN: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Hidden tabs `wake_hidden` keeps loaded at once, as each holds a whole
+/// editor in memory
+const MAX_WOKEN: usize = 3;
+
+/// Wakes tab `id` without showing it, for an AI tool. Counts as just
+/// hidden, so the tab goes back to sleep as any other does. Past
+/// `MAX_WOKEN`, the one woken longest ago goes to sleep first, if no AI
+/// tool is using it
+pub fn wake_hidden(app: &AppHandle, id: u32) -> Result<(), String> {
+    // Calls for the same sleeping tab at once wake it once
+    let mut woken = WOKEN.lock().unwrap();
+    let (asleep, suspended) =
+        with_tab(app, id, |tab| (tab.asleep, tab.suspended)).ok_or("That file's tab was closed")?;
+    if suspended {
+        with_tab(app, id, |tab| {
+            tab.hidden_since = tab.hidden_since.map(|_| Instant::now());
+            // On macOS it stays set until the page runs again, as in `select`
+            tab.suspended = cfg!(target_os = "macos");
+        });
+        if let Some(webview) = app.get_webview(&label(id)) {
+            #[cfg(windows)]
+            crate::webview2::on_shown(&webview);
+            #[cfg(target_os = "linux")]
+            crate::electron::resume(&webview);
+            #[cfg(not(target_os = "macos"))]
+            crate::keyboard::on_resumed(&webview);
+            #[cfg(target_os = "macos")]
+            {
+                let app = app.clone();
+                crate::wkwebview::resume(&webview, move || {
+                    with_tab(&app, id, |tab| tab.suspended = false);
+                    // On the next turn of the event loop, as in `select`
+                    let main = app.clone();
+                    let _ = main.run_on_main_thread(move || {
+                        if let Some(webview) = scriptable(&app, id) {
+                            crate::three_d::sync(&webview);
+                            crate::keyboard::on_resumed(&webview);
+                        }
+                    });
+                });
+            }
+        }
+    }
+    if !asleep {
+        return Ok(());
+    }
+    woken.retain(|&other| {
+        other != id && with_tab(app, other, |tab| !tab.asleep && tab.hidden_since.is_some()) == Some(true)
+    });
+    if woken.len() >= MAX_WOKEN {
+        // A frozen one can't answer, and could rest as it was frozen
+        let idle = woken.iter().position(|&other| {
+            let (held, frozen) = with_tab(app, other, |tab| (tab.held > 0, tab.suspended)).unwrap_or_default();
+            if held || !(frozen || can_rest(app, other)) {
+                return false;
+            }
+            // An AI tool may use it by now, or someone look at it
+            let since = with_tab(app, other, |tab| tab.hidden_since).flatten();
+            since.is_none() || sleep_now(app, other, since, false)
+        });
+        let idle = idle.ok_or("AI tools are already using as many background files as Ligma keeps loaded. Try again in a minute, or ask the user to select this file's tab.")?;
+        woken.remove(idle);
+    }
+    let url = with_tab(app, id, |tab| {
+        // Selected meanwhile, which wakes it too
+        std::mem::take(&mut tab.asleep).then(|| {
+            tab.loading = true;
+            tab.hidden_since = Some(Instant::now());
+            tab.url.clone()
+        })
+    });
+    let Some(url) = url.flatten() else {
+        return Ok(());
+    };
+    if let Err(error) = create_webview(app, id, url) {
+        with_tab(app, id, |tab| {
+            tab.asleep = true;
+            tab.loading = false;
+        });
+        log::warn!("Couldn't wake a tab for an AI tool: {error}");
+        return Err("The file's tab couldn't be woken. Try again.".into());
+    }
+    // Unless it was selected while it was made
+    let still_hidden = with_tab(app, id, |tab| tab.hidden_since.is_some()) == Some(true);
+    if let Some(webview) = app.get_webview(&label(id)).filter(|_| still_hidden) {
+        let _ = webview.hide();
+        #[cfg(windows)]
+        crate::webview2::on_hidden(&webview);
+        // A new webview may take the keyboard from the one on screen
+        if any_focused(app) {
+            refocus(app);
+        }
+    }
+    woken.push(id);
+    push_state(app);
+    Ok(())
+}
+
+/// Marks the tabs of the files with these keys with the AI tool in them
+pub fn set_agents(app: &AppHandle, agents: &HashMap<String, Agent>) {
+    let changed = {
+        let mut state = app.state::<Tabs>().inner().0.lock().unwrap();
+        let mut changed = false;
+        for tab in &mut state.tabs {
+            let agent = tab.file_key.as_ref().and_then(|key| agents.get(key));
+            if tab.agent.as_ref() != agent {
+                tab.agent = agent.cloned();
+                changed = true;
+            }
+        }
+        changed
+    };
+    if changed {
+        push_state(app);
+    }
+}
+
+/// Bounces Ligma's Dock icon once, or flashes it in the taskbar, unless
+/// it's in front already. Never takes the focus
+pub fn ask_attention(app: &AppHandle) {
+    if any_focused(app) {
+        return;
+    }
+    if let Some(window) = app.get_window(MAIN) {
+        let _ = window.request_user_attention(Some(tauri::UserAttentionType::Informational));
+    }
+}
+
+/// Whether tab `id` says it can rest now (see `CAN_REST_JS`)
+fn can_rest(app: &AppHandle, id: u32) -> bool {
+    let Some(webview) = scriptable(app, id) else {
+        return false;
+    };
+    let (send, receive) = std::sync::mpsc::channel();
+    let asked = webview.eval_with_callback(CAN_REST_JS, move |json| {
+        let _ = send.send(json == "true");
+    });
+    asked.is_ok() && receive.recv_timeout(Duration::from_secs(2)).unwrap_or(false)
 }
 
 /// The file in the active tab
@@ -2626,7 +2925,7 @@ pub fn rest_idle(app: &AppHandle) {
             .tabs
             .iter()
             .filter_map(|tab| {
-                let since = tab.hidden_since.filter(|_| !tab.asleep)?;
+                let since = tab.hidden_since.filter(|_| !tab.asleep && tab.held == 0)?;
                 let hidden = now - since;
                 if over_limit(tab.id, since) || sleep_after.is_some_and(|after| hidden >= after) {
                     return Some((tab.id, since, Rest::Sleep, tab.suspended));
@@ -2673,7 +2972,7 @@ fn rest_now(app: &AppHandle, id: u32, since: Instant, rest: Rest) {
     let Some(webview) = app.get_webview(&label(id)) else {
         return;
     };
-    let still_hidden = move |tab: &Tab| tab.hidden_since == Some(since) && !tab.asleep;
+    let still_hidden = move |tab: &Tab| tab.hidden_since == Some(since) && !tab.asleep && tab.held == 0;
     match rest {
         Rest::Suspend => {
             // Marked before freezing, so nothing evals in the page meanwhile
@@ -2693,27 +2992,31 @@ fn rest_now(app: &AppHandle, id: u32, since: Instant, rest: Rest) {
             #[cfg(target_os = "linux")]
             use crate::electron::try_suspend;
             try_suspend(&webview, move |ok| {
-                // Once shown again, `select` owns the flag
+                // Once shown again, `select` owns the flag. Not `still_hidden`,
+                // as an AI tool may hold it by now
                 with_tab(&app, id, |tab| {
-                    if still_hidden(tab) {
+                    if tab.hidden_since == Some(since) && !tab.asleep {
                         tab.suspended = ok;
                     }
                 });
             });
         }
-        Rest::Sleep => sleep_now(app, id, Some(since)),
+        Rest::Sleep => {
+            sleep_now(app, id, Some(since), false);
+        }
     }
 }
 
 /// Closes tab `id`'s webview, unless it was shown or hidden again since
-/// `since`, its `hidden_since` when it was found due
-fn sleep_now(app: &AppHandle, id: u32, since: Option<Instant>) {
+/// `since`, its `hidden_since` when it was found due, or an AI tool uses it.
+/// `gone`: its page is lost already, so also then. Returns whether it did
+fn sleep_now(app: &AppHandle, id: u32, since: Option<Instant>, gone: bool) -> bool {
     let Some(webview) = app.get_webview(&label(id)) else {
-        return;
+        return false;
     };
     let url = webview.url().ok();
     let slept = with_tab(app, id, |tab| {
-        if tab.asleep || tab.hidden_since != since {
+        if tab.asleep || tab.hidden_since != since || (tab.held > 0 && !gone) {
             return false;
         }
         tab.asleep = true;
@@ -2729,6 +3032,7 @@ fn sleep_now(app: &AppHandle, id: u32, since: Option<Instant>) {
         let _ = webview.close();
         push_state(app);
     }
+    slept == Some(true)
 }
 
 /// Puts every loaded tab to sleep, the ones on screen too, for game mode
@@ -2744,14 +3048,14 @@ pub fn sleep_all(app: &AppHandle) {
             continue;
         };
         if suspended {
-            sleep_now(app, id, since);
+            sleep_now(app, id, since, false);
             continue;
         }
         let app = app.clone();
         let _ = webview.eval_with_callback(CAN_REST_JS, move |json| {
             if json == "true" {
                 let app = app.clone();
-                std::thread::spawn(move || sleep_now(&app, id, since));
+                std::thread::spawn(move || sleep_now(&app, id, since, false));
             }
         });
     }

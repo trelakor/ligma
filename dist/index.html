@@ -100,6 +100,26 @@
   /* The active file tab's icon opens its emoji picker */
   .tab.active > .icon.picks { border-radius: 3px; }
   .tab.active > .icon.picks:hover { background: rgba(255, 255, 255, 0.1); box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.1); }
+  /* A dot on the icon's corner, ringed in the bar's color, for the AI tool
+     in the file: it pulses while the tool works, and is a ring once there
+     are changes to look at. A question lights up the tab too */
+  .tab.agent::before {
+    content: "";
+    position: absolute;
+    z-index: 1;
+    top: 9px;
+    left: 22px;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--brand);
+    box-shadow: 0 0 0 2px var(--bar);
+  }
+  .tab.agent-working::before { animation: pulse 1.6s ease-in-out infinite alternate; }
+  .tab.agent-review::before { background: var(--bar); border: 2px solid var(--brand); }
+  .tab.agent-asking { background: color-mix(in srgb, var(--brand) 28%, transparent); }
+  .tab.agent-asking > .title { opacity: 1; }
+  @keyframes pulse { to { opacity: 0.35; transform: scale(0.8); } }
   /* Unloaded to save memory; reloads when selected */
   .asleep:not(.active) > .icon, .asleep:not(.active) > .title { opacity: 0.5; }
   /* Waking or reloading, until its page is drawn */
@@ -218,6 +238,7 @@
   @media (prefers-reduced-motion: reduce) {
     #snapshot::after { animation: none; }
     .icon.spinner { animation-duration: 2.4s; }
+    .tab.agent-working::before { animation: none; }
   }
 </style>
 <script src="font.js"></script>
@@ -612,6 +633,8 @@
     else renderBar(state);
   };
 
+  // As in preview.html
+  const agentSays = ({ client, phase }) => ({ asking: `${client} is asking you something`, working: `${client} is editing`, review: `${client}'s changes to review` })[phase];
   const renderBar = (state) => {
     shown = state;
     const { tabs, active, fullscreen, theme, platform, split, update, system_title_bar, desktop, previews } = state;
@@ -639,6 +662,9 @@
       if (index === splitIndex) classes.push("split");
       if (index === splitIndex - 1) classes.push("before-split");
       if (tab.asleep) classes.push("asleep");
+      // The active tab's file shows it itself
+      const agent = tab.id !== active && tab.agent;
+      if (agent) classes.push("agent", `agent-${agent.phase}`);
 
       if (tab.kind === "home") {
         const home = el("div", { id: "home", className: classes.join(" "), title: "Home" }, ICONS.home);
@@ -652,7 +678,7 @@
       if (tab.pinned) classes.push("pinned");
       // A tab with a preview card has no tooltip too
       const carded = previews && tab.id !== active && !split?.includes(tab.id);
-      const tip = carded ? "" : tab.asleep ? `${tab.title} (asleep)` : tab.title;
+      const tip = carded ? "" : agent ? `${tab.title} (${agentSays(agent)})` : tab.asleep ? `${tab.title} (asleep)` : tab.title;
       const node = el("div", { className: ["tab", ...classes].join(" "), title: tip });
       node.dataset.id = tab.id;
       node.style.setProperty("--accent", ACCENTS[tab.kind] ?? "currentColor");
