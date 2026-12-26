@@ -1288,7 +1288,10 @@ fn sync(ctx: Arc<Ctx>) {
         }
     };
     while !ctx.stop.load(Ordering::Relaxed) {
-        for tab in std::mem::take(&mut *ctx.closed.lock().unwrap()) {
+        // Taken before the loop, which would keep it locked throughout, and a
+        // tab closed meanwhile waiting
+        let gone = std::mem::take(&mut *ctx.closed.lock().unwrap());
+        for tab in gone {
             let_go_of_tab(&ctx, &tab);
         }
         // A tab closed is parked as the one beside it's shown, a moment
