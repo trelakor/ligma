@@ -715,6 +715,20 @@ struct Bent {
     sheen: f32,
 }
 
+// How much of a shape of glass is there at `here`, blurred as its bevel.
+// Where glass bends far, Figma's light is as if it had this at twice the view's
+// pixels, as it has what's under it, where that of a bevel only a pixel or two
+// wide goes from all to none sooner. Drawn that fine it'd take the GPU a tenth
+// more, so it's made steeper instead, by what comes nearest Figma's pictures
+fn there(g: Glass, here: vec2<f32>) -> f32 {
+    let a = blurred(g.edge, g.edge_level, beveled(g, here)).a;
+    if g.intensity * g.distance < 10.0 {
+        return a;
+    }
+    let wide = max(g.bevel * length(g.to_slot.xy), 0.6);
+    return clamp(0.5 + (a - 0.5) * (1.0 + 0.12 * clamp((2.0 - wide) / 1.4, 0.0, 1.0)), 0.0, 1.0);
+}
+
 fn bend(g: Glass, here: vec2<f32>) -> Bent {
     let p = mat2x2(g.to_layer.xy, g.to_layer.zw) * here + g.to_layer_at;
     // How far it's bent, and how much of its edge is here to be lit
@@ -749,7 +763,7 @@ fn bend(g: Glass, here: vec2<f32>) -> Bent {
         let way = mix(unit(slope), -unit(p), g.splay);
         let lean = way * length(slope) * (g.distance - 1.0) * 0.5;
         let curved = sign(lean) * pow(abs(lean), vec2(1.4)) * g.intensity;
-        lit = smoothstep(0.0, 0.5, 2.0 - 2.0 * blurred(g.edge, g.edge_level, beveled(g, here)).a);
+        lit = smoothstep(0.0, 0.5, 2.0 - 2.0 * there(g, here));
         push = mix(clamp(curved * g.distance, vec2(-most), vec2(most)), curved * 0.2 * most, lit);
         out = unit(way);
     }
@@ -841,9 +855,9 @@ fn glass(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) groups:
             // Two pixels, as what's turned is taken from between them
             inside = d <= 3.0 * corner;
         } else {
-            let there = blurred(g.edge, g.edge_level, beveled(g, here)).a;
-            edge = there < 0.99;
-            inside = there > 0.0;
+            let some = blurred(g.edge, g.edge_level, beveled(g, here)).a;
+            edge = some < 0.99;
+            inside = some > 0.0;
         }
     }
     inside = inside || ours && (g.ways & 2u) != 0u;
