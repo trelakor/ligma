@@ -10405,7 +10405,7 @@ the following restrictions:
 
 ## Figwright
 
-Its plugin's code, version 0.7.0, is built into Ligma to answer AI tools' requests in Figma files (`src-tauri/vendor/figwright`). It includes Zod, under the MIT License, Copyright (c) 2025 Colin McDonnell.
+Its plugin's code, version 0.8.1, is built into Ligma to answer AI tools' requests in Figma files (`src-tauri/vendor/figwright`). It includes Zod, under the MIT License, Copyright (c) 2025 Colin McDonnell.
 
 ```
 MIT License

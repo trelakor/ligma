@@ -1,6 +1,6 @@
 # Figwright plugin code
 
-`code.js` is the built plugin code (`dist/code.js`) of [Figwright](https://github.com/awdr74100/figwright), from the `figwright-plugin-v0.7.0.zip` asset of its v0.7.0 release, unchanged. `VERSION` holds that version. MIT licensed, see `LICENSE.md`.
+`code.js` is the built plugin code (`dist/code.js`) of [Figwright](https://github.com/awdr74100/figwright), from the `figwright-plugin-v0.8.1.zip` asset of its v0.8.1 release, unchanged. `VERSION` holds that version. MIT licensed, see `LICENSE.md`.
 
 Ligma's `src/mcp_bridge.rs` runs it in Figma tabs without its window, and talks to Figwright's MCP server (`@figwright/mcp` on npm) in place of the plugin's window. Settings shows the MCP server at the same version, since the server's tools have to match this code.
 
