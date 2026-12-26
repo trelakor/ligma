@@ -156,8 +156,14 @@ Object.assign(page, {
   figma: { currentPage: { id: "0:1", selection: [] }, viewport: { zoom: 1 } },
   __ligmaModules: {
     patch() {},
+    // Figma's run all of them already
+    taken: new Map(),
+    take(markers) {
+      for (const marker of markers) for (const id in sources) if (sources[id].includes(marker)) this.taken.set(marker, modules[id]);
+    },
     look: (visit) => ({
       soon() {
+        count("looks");
         for (const id in sources) visit(sources[id], id, (id) => modules[id]);
       },
     }),
@@ -398,14 +404,33 @@ await check("a shader's code asked for before Figma can make it comes as soon as
   const key = page.__ligmaNative.effectCode("5:1");
   await wait(250);
   is(page.__ligmaNative.status(key).state, "pending", "while Figma can't");
-  modules[4] = { packager: { ensurePackaged: async (id) => ({ code: `code of ${id}` }) } };
-  sources[4] = "_tryS3ArtifactFallback";
+  page.__ligmaModules.taken.set("_tryS3ArtifactFallback", { packager: { ensurePackaged: async (id) => ({ code: `code of ${id}` }) } });
   const since = performance.now();
   while (page.__ligmaNative.status(key).state === "pending" && performance.now() - since < 2000) await wait(5);
   const took = Math.round(performance.now() - since);
   is(page.__ligmaNative.status(key).state, "done", "once it can");
   ok(took < 400, `${took} ms`);
   return `${took} ms after`;
+});
+await check("Figma's modules are looked through only where it ran them before Ligma was there", async () => {
+  const [native, now] = [page.__ligmaNative, performance.now];
+  page.__ligmaModules.taken.clear();
+  sources[4] = "_tryS3ArtifactFallback";
+  modules[4] = { packager: { ensurePackaged: async () => ({ code: "found" }) } };
+  delete page.__ligmaNative;
+  try {
+    (0, eval)(pageCode);
+    const key = page.__ligmaNative.effectCode("5:1");
+    await wait(250);
+    is([page.__ligmaNative.status(key).state, counts.looks ?? 0], ["pending", 0], "as the page starts");
+    performance.now = () => now.call(performance) + 15000;
+    await wait(150);
+    is(page.__ligmaNative.status(key).state, "done", "later");
+    ok(counts.looks > 0, "not looked through");
+  } finally {
+    delete performance.now;
+    page.__ligmaNative = native;
+  }
 });
 await check("nothing went wrong", async () => is(hook.error, null, "the hook's error"));
 

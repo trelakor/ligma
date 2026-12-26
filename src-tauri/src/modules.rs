@@ -22,6 +22,10 @@
 ///   with `many` takes every module it matches, not only the first
 /// - `arrived(match)` says whether a module `match` accepts has already
 ///   loaded, so it's too late to patch it
+/// - `take(markers)` keeps, in the map `taken`, the exports of the first
+///   module with each of these texts in it, as Figma runs it. For what's
+///   only read of modules Figma runs as it starts, where `look` came to
+///   them seconds later, or not for as long as the page was busy
 /// - `look(visit)` is for what's only read, found in the modules loaded so
 ///   far: `visit(source, id, require)` has each once, or again if it gives
 ///   `false`. `soon()` goes through those not visited yet a few
@@ -261,13 +265,18 @@ pub const PAGE_JS: &str = r##"(() => {
     };
   };
 
+  const patch = (more) => {
+    patches.push(...more);
+    if (!hooked) hook();
+  };
+  const taken = new Map();
+
   window.__ligmaModules = {
     look,
     slices,
-    patch: (more) => {
-      patches.push(...more);
-      if (!hooked) hook();
-    },
+    patch,
+    taken,
+    take: (markers) => patch(markers.map((marker) => ({ match: (source) => source.includes(marker), loaded: (exports) => taken.set(marker, exports) }))),
     arrived: (match) =>
       (window[GLOBAL] ?? []).some((chunk) => {
         const modules = Array.isArray(chunk) ? chunk[1] : null;

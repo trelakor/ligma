@@ -11,8 +11,8 @@
   if (window.__ligmaNative) return "ready";
   if (location.hostname !== "www.figma.com" || window.top !== window) return "unavailable";
 
-  // Figma's modules by what their source has, found in the page's idle time
-  // (see `look` in modules.rs), so none may be there at first
+  // Figma's modules by what their source has. page_hook.js takes them as
+  // Figma runs them, where it was there to
   const PACKAGER = "_tryS3ArtifactFallback";
   const STATUSES = "knownCodeComponentIds(){";
   const PREFERENCES = "get activeCanvasPixelPreview(){";
@@ -20,7 +20,11 @@
   const marked = new Map([PACKAGER, STATUSES, PREFERENCES, CANVAS_VIEW].map((marker) => [marker, []]));
   let figmaRequire;
   let looking = null;
+  // Else found in the page's idle time (see `look` in modules.rs), from this
+  // long after the page began, in ms
+  const LOOKED_FOR = 15000;
   const modulesWith = (marker) => {
+    if (performance.now() < LOOKED_FOR) return [];
     looking ??= window.__ligmaModules?.look((source, id, require) => {
       figmaRequire = require;
       for (const [marker, ids] of marked) if (source.includes(marker)) ids.push(id);
@@ -28,11 +32,16 @@
     looking?.soon();
     return marked.get(marker);
   };
+  // Only modules Figma has loaded already are asked for
+  const exportsWith = function* (marker) {
+    const taken = window.__ligmaModules?.taken.get(marker);
+    if (taken) yield taken;
+    for (const id of modulesWith(marker)) yield figmaRequire(id);
+  };
   // The first of the exports of modules with `marker` that has a function
-  // `name`. Only modules Figma has loaded already are asked for
+  // `name`
   const exportWith = (marker, name) => {
-    for (const id of modulesWith(marker)) {
-      const exports = figmaRequire(id);
+    for (const exports of exportsWith(marker)) {
       for (const key of Object.keys(exports ?? {})) {
         try {
           if (typeof exports[key]?.[name] === "function") return exports[key];
@@ -43,13 +52,11 @@
   };
 
   // Figma's packager of custom effects' code, found among its modules by
-  // what it does. Figma loads it some time after the file opens, so till
-  // it's found it's looked for again, now and then
+  // what it does
   let packager = null;
   // The export of a module with `marker` that's a class with method `name`
   const classWith = (marker, name) => {
-    for (const id of modulesWith(marker)) {
-      const exports = figmaRequire(id);
+    for (const exports of exportsWith(marker)) {
       for (const key of Object.keys(exports ?? {})) {
         try {
           if (typeof exports[key]?.prototype?.[name] === "function") return exports[key];

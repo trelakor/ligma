@@ -429,15 +429,23 @@
     settling = setTimeout(askBounds, SETTLED);
     sceneGraph();
   }
-  // Figma's scene, whose nodes have their children's ids, found among its
-  // modules. A node's `children` in the plugin API makes a node of every one
-  // of them at once, which froze the page 260 ms for 1,137
+  // What's read of Figma's own modules, here and in page.js, which comes too
+  // late to have them as Figma runs them
+  const SCENE_GRAPH = "getActiveTSSceneGraph:()=>";
+  window.__ligmaModules?.take([SCENE_GRAPH, "_tryS3ArtifactFallback", "knownCodeComponentIds(){", "get activeCanvasPixelPreview(){", "get shouldStayZoomedToFit(){"]);
+  // Figma's scene, whose nodes have their children's ids. A node's
+  // `children` in the plugin API makes a node of every one of them at once,
+  // which froze the page 260 ms for 1,137
   let graph = null;
   let graphLook = null;
+  // Where Figma hasn't run it by this long after the page began, in ms,
+  // it's looked for among the modules
+  const LOOKED_FOR = 15000;
   const sceneGraph = () => {
-    if (graph) return graph;
+    graph ??= window.__ligmaModules?.taken.get(SCENE_GRAPH)?.getActiveTSSceneGraph ?? null;
+    if (graph || performance.now() < LOOKED_FOR) return graph;
     graphLook ??= window.__ligmaModules?.look((source, id, require) => {
-      if (!graph && source.includes("getActiveTSSceneGraph:()=>")) graph = require(id).getActiveTSSceneGraph;
+      if (!graph && source.includes(SCENE_GRAPH)) graph = require(id).getActiveTSSceneGraph;
     });
     graphLook?.soon();
     return graph;
