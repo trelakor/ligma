@@ -2755,11 +2755,13 @@ struct PieceKey {
     placed: [i64; 6],
     width: i32,
     height: i32,
+    /// The page's color, which is under what blurs what's behind it
+    page: u32,
 }
 
 impl PieceKey {
-    fn new(id: u64, placed: Affine, width: i32, height: i32) -> Self {
-        Self { id, placed: placed.as_coeffs().map(|c| (c * 1024.0).round() as i64), width, height }
+    fn new(id: u64, placed: Affine, width: i32, height: i32, page: Option<Color4f>) -> Self {
+        Self { id, placed: placed.as_coeffs().map(|c| (c * 1024.0).round() as i64), width, height, page: page.map_or(0, packed) }
     }
 }
 
@@ -2995,6 +2997,8 @@ pub struct Encoder<'a> {
     kind: usize,
     /// What tells which way a plane faces, see `spatial::faces_away`
     facing: spatial::M4,
+    /// In a plane of a composition, the planes drawn before it
+    behind: Option<spatial::Behind>,
 }
 
 impl<'a> Encoder<'a> {
@@ -3085,6 +3089,7 @@ impl<'a> Encoder<'a> {
             within: None,
             kind: 9,
             facing: spatial::IDENTITY,
+            behind: None,
         }
     }
 
@@ -3764,28 +3769,45 @@ impl<'a> Encoder<'a> {
         if apart && !self.push(BlendMode::default(), 1.0, bounds) {
             return;
         }
-        let (was, facing) = (self.m, self.facing);
-        let m = Matrix::concat(&was, &Matrix::translate(plan.origin));
-        for layer in &plan.layers {
-            let mut cut = false;
-            if !layer.cuts.is_empty() {
-                let pixel = 1.0 / self.scale().max(1e-6);
-                let Some(points) = spatial::cut(layer.bounds.with_outset((2.0 * pixel, 2.0 * pixel)), &layer.cuts, pixel as f64) else { continue };
-                let points: Vec<skia_safe::Point> = points.into_iter().map(skia_safe::Point::from).collect();
-                self.clip(Path::polygon(&points, true, None, None).with_transform(&m));
-                cut = true;
-            }
-            self.m = Matrix::concat(&m, &layer.to);
-            self.facing = layer.facing;
-            self.plane(layer.content, layer.blend);
-            (self.m, self.facing) = (was, facing);
-            if cut {
-                self.pop();
-            }
+        let m = Matrix::concat(&self.m, &Matrix::translate(plan.origin));
+        let was = self.behind.take();
+        for (drawn, layer) in plan.layers.iter().enumerate() {
+            self.behind = spatial::Behind::under(&plan, drawn, m, was.as_ref());
+            self.plan_layer(layer, &m);
         }
+        self.behind = was;
         if apart {
             self.pop();
         }
+    }
+
+    /// `layer` of a plan that `m` places
+    fn plan_layer(&mut self, layer: &spatial::Layer, m: &Matrix) {
+        let (was, facing) = (self.m, self.facing);
+        self.m = *m;
+        let mut cut = false;
+        if !layer.cuts.is_empty() {
+            let pixel = 1.0 / self.scale().max(1e-6);
+            let Some(points) = spatial::cut(layer.bounds.with_outset((2.0 * pixel, 2.0 * pixel)), &layer.cuts, pixel as f64) else {
+                self.m = was;
+                return;
+            };
+            let points: Vec<skia_safe::Point> = points.into_iter().map(skia_safe::Point::from).collect();
+            self.clip(Path::polygon(&points, true, None, None).with_transform(m));
+            cut = true;
+        }
+        self.m = Matrix::concat(m, &layer.to);
+        self.facing = layer.facing;
+        self.plane(layer.content, layer.blend);
+        (self.m, self.facing) = (was, facing);
+        if cut {
+            self.pop();
+        }
+    }
+
+    /// The planes under `node`, as `Drawer::composited` in tree.rs
+    fn composited(&self, node: &Node) -> Option<spatial::Behind> {
+        self.behind.as_ref().filter(|behind| self.cast.is_none() && behind.is_under(node)).cloned()
     }
 
     fn fill_stroke(&mut self, node: &Node) {
@@ -4820,9 +4842,10 @@ impl<'a> Encoder<'a> {
         let idle = !self.fresh && self.tree.idle(alpha, color, self.faint, &self.m);
         // A lit box of glass is drawn where nothing's under it too, which it
         // has no bounds of its own for, as its edge is lit there
-        let past = self.past_clamp(color, bounds) || self.tree.node(color).is_some_and(|node| tree::lit_over_nothing(node));
+        let composited = self.tree.node(color).is_some_and(|node| self.composited(node).is_some());
+        let past = composited || self.past_clamp(color, bounds) || self.tree.node(color).is_some_and(|node| tree::lit_over_nothing(node));
         let under = self.tree.info(color).bounds;
-        if idle && !under.is_some_and(|under| past || bounds.intersect(under)) {
+        if idle && !composited && !under.is_some_and(|under| past || bounds.intersect(under)) {
             return;
         }
         let Some(device) = self.device(bounds) else { return };
@@ -4943,7 +4966,10 @@ impl<'a> Encoder<'a> {
     /// and an image in its place, which each view draws, blurs and puts in
     /// place
     fn blur(&mut self, node: &Node, id: u32, bounds: Rect) {
-        let Some(child) = node.child else { return };
+        let behind = self.composited(node);
+        if node.child.is_none() && behind.is_none() {
+            return;
+        }
         let ext = node.ext();
         let m = self.m;
         let square = |space: &Matrix| blur_frame(&Matrix::concat(&m, space)).3;
@@ -4951,13 +4977,29 @@ impl<'a> Encoder<'a> {
         // Clamped, it's to the node's box, which its frame has to be square
         // to
         if m.has_perspective() || clamp.is_some_and(|(_, space)| !square(&space)) {
-            return self.fall_back("blur", false, bounds, Some(id), Box::new(move |drawer| drawer.draw(id)));
+            let Some((behind, back)) = behind.zip(m.invert()) else {
+                return self.fall_back("blur", false, bounds, Some(id), Box::new(move |drawer| drawer.draw(id)));
+            };
+            let to_plan = Matrix::concat(&back, &behind.m);
+            return self.fall_back(
+                "blur",
+                false,
+                bounds,
+                Some(id),
+                Box::new(move |drawer| {
+                    let m = Matrix::concat(&drawer.canvas.local_to_device_as_3x3(), &to_plan);
+                    drawer.behind = Some(spatial::Behind { m, ..behind.clone() });
+                    if let Some(node) = drawer.tree.node(id).cloned() {
+                        drawer.op(&node, bounds);
+                    }
+                }),
+            );
         }
         if ext.blur_op_type == Some(rt::BlurOpType::Progressive) {
-            return self.progressive(node, child, bounds);
+            return self.progressive(node, bounds);
         }
         let sigma = draw::tent_sigma(node.radius.filter(|radius| radius.is_finite()).unwrap_or(0.0).max(0.0) as f64);
-        self.blur_of(Some(child), sigma, clamp, tree::leaning(node), bounds, Filter::Blur);
+        self.blur_of(node.child, behind, sigma, clamp, tree::leaning(node), bounds, Filter::Blur);
     }
 
     /// What's under glass `node`, in its child, blurred and seen through it
@@ -4969,7 +5011,8 @@ impl<'a> Encoder<'a> {
         // Figma draws a shape of it only where something's under some of it,
         // and then all of it, lit and bending what's under it into where
         // nothing is, and a lit box wherever it is
-        if !tree::lit_over_nothing(node) && !child.and_then(|child| self.tree.info(child).reach).is_some_and(|under| Rect::intersects2(&area, &under)) {
+        let behind = self.composited(node);
+        if !tree::lit_over_nothing(node) && behind.is_none() && !child.and_then(|child| self.tree.info(child).reach).is_some_and(|under| Rect::intersects2(&area, &under)) {
             return;
         }
         let m = self.m;
@@ -5032,7 +5075,7 @@ impl<'a> Encoder<'a> {
         let radius = number(ext.blur_radius).max(0.0);
         #[cfg(test)]
         let radius = if DEEP.load(std::sync::atomic::Ordering::Relaxed) > 0 { 0.0 } else { radius };
-        self.blur_of(child, draw::tent_sigma(radius as f64), None, None, area, filter);
+        self.blur_of(child, behind, draw::tent_sigma(radius as f64), None, None, area, filter);
     }
 
     /// The box `node`'s blur is clamped to, as background blurs are to their
@@ -5139,7 +5182,7 @@ impl<'a> Encoder<'a> {
     /// A progressive blur, more from its start to its end, as Skia draws it
     /// (see tree.rs): blurs of radii evenly apart, each shown about where
     /// the radius is its own, added up
-    fn progressive(&mut self, node: &Node, child: u32, bounds: Rect) {
+    fn progressive(&mut self, node: &Node, bounds: Rect) {
         let ext = node.ext();
         let space = tree::Drawer::effect_space(node);
         let point = |offset: Option<rt::Vector>, default: [f32; 2]| {
@@ -5169,7 +5212,7 @@ impl<'a> Encoder<'a> {
                 continue;
             }
             self.on_page = on_page;
-            self.blur_of(Some(child), draw::tent_sigma(radius as f64), Self::clamp_of(node), tree::leaning(node), bounds, Filter::Blur);
+            self.blur_of(node.child, self.composited(node), draw::tent_sigma(radius as f64), Self::clamp_of(node), tree::leaning(node), bounds, Filter::Blur);
             if self.push(BlendMode::new(Mix::Normal, Compose::DestIn), 1.0, bounds) {
                 let ramp = peniko::Gradient::new_linear(p0, p1).with_extend(Extend::Pad).with_stops(stops.as_slice());
                 self.fill(Fill::NonZero, affine(&self.m), &peniko::Brush::Gradient(ramp), None, &rect);
@@ -5180,10 +5223,11 @@ impl<'a> Encoder<'a> {
         self.pop();
     }
 
-    /// `child` blurred by `sigma`, in the current space or the `leaning` one
-    /// of its layer, clamped to `clamp` if it is, a box in a space of its
+    /// `child` blurred by `sigma`, with the planes `behind` that are over it,
+    /// in the current space or the `leaning` one of its layer, clamped to `clamp` if it is, a box in a space of its
     /// own, then seen through glass if that's the `filter`
-    fn blur_of(&mut self, child: Option<u32>, sigma: f32, clamp: Option<(Rect, Matrix)>, leaning: Option<Matrix>, bounds: Rect, filter: Filter) {
+    #[allow(clippy::too_many_arguments)]
+    fn blur_of(&mut self, child: Option<u32>, behind: Option<spatial::Behind>, sigma: f32, clamp: Option<(Rect, Matrix)>, leaning: Option<Matrix>, bounds: Rect, filter: Filter) {
         let glass = matches!(filter, Filter::Glass { .. });
         // A background blur shows none of what it's over as it is, so where
         // what it blurs is see-through, it's the page. That's put under it
@@ -5192,10 +5236,13 @@ impl<'a> Encoder<'a> {
         let on_page = std::mem::take(&mut self.on_page) && !glass;
         let m = self.m;
         if sigma <= 0.0 && !glass && !on_page {
-            return child.into_iter().for_each(|child| self.draw(child));
+            return self.blurs(child, behind);
         }
         // Glass lights its edge over nothing too
-        let Some(reach) = child.and_then(|child| self.tree.info(child).bounds).or(glass.then(Rect::new_empty)) else { return };
+        let reach = child.and_then(|child| self.tree.info(child).bounds).or(glass.then(Rect::new_empty));
+        if reach.is_none() && behind.is_none() {
+            return;
+        }
         // Square to what it's clamped to
         let (turn, sx, sy, _) = blur_frame(&clamp.map(|(_, space)| space).or(leaning).map_or(m, |space| Matrix::concat(&m, &space)));
         let in_frame = Matrix::concat(&to_matrix(turn.inverse()), &m);
@@ -5222,9 +5269,10 @@ impl<'a> Encoder<'a> {
         // once it's blurred, and what's in a layer's blur is alone
         let alone = !glass && !on_page;
         let was = (std::mem::replace(&mut self.fresh, alone), std::mem::replace(&mut self.layered, alone));
-        if let Some(child) = child {
-            self.draw(child);
-        }
+        let layers = behind.as_ref().map(|behind| (Matrix::concat(&to_matrix(turn.inverse()), &behind.m), behind.layers().iter().map(|layer| layer.bounds).reduce(Rect::join2)));
+        let layers = layers.and_then(|(to_frame, bounds)| Some(mapped(&to_frame, bounds?)));
+        let reach = reach.map(frect).into_iter().chain(layers).reduce(|all, rect| all.union(rect)).unwrap_or_default();
+        self.blurs(child, behind);
         (self.fresh, self.layered) = was;
         self.soft = soft;
         self.view = view;
@@ -5237,7 +5285,7 @@ impl<'a> Encoder<'a> {
             kind: Kind::Blur {
                 source,
                 effects: nested,
-                reach: frect(reach),
+                reach,
                 sigma: ((sigma * sx) as f64, (sigma * sy) as f64),
                 clamp: clamp.map(|(area, space)| mapped(&Matrix::concat(&in_frame, &space), area)),
                 turn,
@@ -5251,6 +5299,29 @@ impl<'a> Encoder<'a> {
             patch,
             square,
         });
+    }
+
+    /// What's blurred: `child`, then the planes `behind` over it
+    fn blurs(&mut self, child: Option<u32>, behind: Option<spatial::Behind>) {
+        if let Some(child) = child {
+            self.draw(child);
+        }
+        let Some(behind) = behind else { return };
+        let reach = behind.layers().iter().map(|layer| layer.bounds).reduce(Rect::join2).unwrap_or_default();
+        let m = std::mem::replace(&mut self.m, behind.m);
+        let apart = behind.plan.apart;
+        if !apart || self.push(BlendMode::default(), 1.0, reach) {
+            let was = self.behind.take();
+            for (drawn, layer) in behind.layers().iter().enumerate() {
+                self.behind = behind.further(drawn);
+                self.plan_layer(layer, &behind.m);
+            }
+            self.behind = was;
+            if apart {
+                self.pop();
+            }
+        }
+        self.m = m;
     }
 
     /// An image that stands in for an effect over `rect`, in the scene's
@@ -5821,7 +5892,7 @@ impl<'a> Encoder<'a> {
                     // what an earlier view had Skia draw, unless an image it
                     // drew with has come since
                     let placed = Affine::translate((-(left as f64), -(top as f64))) * t;
-                    let key = (shown == whole).then(|| PieceKey::new(*id, placed, width, height));
+                    let key = (shown == whole).then(|| PieceKey::new(*id, placed, width, height, plan.page));
                     let images = self.images;
                     let views = self.vello.as_deref().map_or(0, |vello| vello.views);
                     let reused = key.as_ref().and_then(|key| {
@@ -5861,6 +5932,7 @@ impl<'a> Encoder<'a> {
                     canvas.concat(m);
                     let at = std::time::Instant::now();
                     let mut drawer = Drawer::new(tree, images, kit, canvas, 1.0);
+                    drawer.page = plan.page;
                     if let Some(cast) = cast {
                         drawer.casting(Some(*cast));
                     }

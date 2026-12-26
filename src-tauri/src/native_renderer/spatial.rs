@@ -85,6 +85,45 @@ pub struct Plan {
     pub apart: bool,
 }
 
+/// Under a plane of a composition being drawn, the planes drawn before it:
+/// what a background blur or glass in it has under it, besides what's under
+/// the composition, which is all Figma sends it (see `composited`)
+#[derive(Clone)]
+pub struct Behind {
+    pub plan: std::sync::Arc<Plan>,
+    /// How many of its layers are drawn
+    pub drawn: usize,
+    /// What places the plan's space where it's drawn
+    pub m: Matrix,
+    /// How many others are looked through to it
+    pub deep: u8,
+}
+
+/// How many planes that blur what's behind them are looked through, one
+/// behind another, as each draws all those behind it again
+const LOOKED_THROUGH: u8 = 3;
+
+impl Behind {
+    /// Under layer `drawn` of `plan`, drawn by `m` while under `was`
+    pub fn under(plan: &std::sync::Arc<Plan>, drawn: usize, m: Matrix, was: Option<&Behind>) -> Option<Behind> {
+        Some(Behind { plan: plan.clone(), drawn, m, deep: was.map_or(0, |was| was.deep) })
+    }
+
+    /// Under layer `drawn` of these, as they're drawn again under another
+    pub fn further(&self, drawn: usize) -> Option<Behind> {
+        (self.deep + 1 < LOOKED_THROUGH).then(|| Behind { drawn, deep: self.deep + 1, ..self.clone() })
+    }
+
+    pub fn layers(&self) -> &[Layer] {
+        &self.plan.layers[..self.drawn]
+    }
+
+    /// Whether `node`, a background blur or glass, has these under it
+    pub fn is_under(&self, node: &Node) -> bool {
+        self.drawn > 0 && node.ext().uses_composited_backdrop
+    }
+}
+
 pub fn mul(a: &M4, b: &M4) -> M4 {
     let mut out = [0.0; 16];
     for row in 0..4 {

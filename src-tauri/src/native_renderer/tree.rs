@@ -2275,6 +2275,8 @@ pub struct Drawer<'a> {
     /// In a plane drawn with a perspective, what takes the canvas's matrix
     /// to one without that's nearest it, see `ctm`
     pub(super) lens: Option<Matrix>,
+    /// In a plane of a composition, the planes drawn before it
+    pub(super) behind: Option<spatial::Behind>,
     /// For what a custom effect runs on: images made smaller than they're
     /// here, by how big they are, to draw each at `EFFECT_TEXELS` whichever
     /// copy of it came first
@@ -2322,6 +2324,7 @@ impl<'a> Drawer<'a> {
             within: None,
             facing: spatial::IDENTITY,
             lens: None,
+            behind: None,
             fitted: None,
             bigger_images: Vec::new(),
         }
@@ -2428,7 +2431,7 @@ impl<'a> Drawer<'a> {
         self.within = within;
     }
 
-    fn op(&mut self, node: &Node, bounds: Rect) {
+    pub(super) fn op(&mut self, node: &Node, bounds: Rect) {
         let ext = node.ext();
         match node.op {
             Op::Group => {
@@ -2531,17 +2534,19 @@ impl<'a> Drawer<'a> {
                 self.canvas.restore();
             }
             Op::Blur => {
-                let Some(child) = node.child else { return };
+                if node.child.is_none() && self.composited(node).is_none() {
+                    return;
+                }
                 if ext.blur_op_type == Some(rt::BlurOpType::Progressive) {
-                    return self.progressive(node, child, bounds);
+                    return self.progressive(node, bounds);
                 }
                 let sigma = draw::tent_sigma(finite(node.radius) as f64);
                 if (sigma <= 0.0 && !(self.on_page && self.page.is_some())) || skip(4) || self.flat(bounds) {
                     self.on_page = false;
-                    return self.draw(child);
+                    return self.blurred(node);
                 }
                 count(3, 1);
-                self.blur(node, child, sigma, bounds);
+                self.blur(node, sigma, bounds);
             }
             Op::HardMaskWithColor => {
                 let Some(alpha) = node.alpha_node else { return };
@@ -2600,13 +2605,12 @@ impl<'a> Drawer<'a> {
             }
             Op::CustomEffect if !self.cast && self.custom_effect(node.id) => {}
             // Blurred, but neither bent nor lit, as Vello has it
-            Op::Glass if !self.cast && node.child.is_some() => {
+            Op::Glass if !self.cast && (node.child.is_some() || self.composited(node).is_some()) => {
                 self.approximate("glass");
                 let sigma = draw::tent_sigma(finite(ext.blur_radius) as f64);
-                match node.child {
-                    Some(child) if sigma > 0.0 => self.blur(node, child, sigma, bounds),
-                    Some(child) => self.draw(child),
-                    None => {}
+                match sigma > 0.0 {
+                    true => self.blur(node, sigma, bounds.with_outset((3.0 * sigma, 3.0 * sigma))),
+                    false => self.blurred(node),
                 }
             }
             Op::CustomEffect | Op::CustomEffectFill | Op::Glass => {
@@ -2660,7 +2664,6 @@ impl<'a> Drawer<'a> {
     /// other planes cut it along
     fn spatial(&mut self, id: u32) {
         let plan = self.tree.plan(id);
-        let (facing, lens, within) = (self.facing, self.lens, self.within);
         let apart = plan.reach.filter(|_| plan.apart && !self.cast && !skip(2));
         if let Some(reach) = apart {
             count(2, 1);
@@ -2669,50 +2672,88 @@ impl<'a> Drawer<'a> {
         }
         self.canvas.save();
         self.canvas.translate(plan.origin);
-        for layer in &plan.layers {
+        let m = self.canvas.local_to_device_as_3x3();
+        let was = self.behind.take();
+        for (drawn, layer) in plan.layers.iter().enumerate() {
+            self.behind = spatial::Behind::under(&plan, drawn, m, was.as_ref());
             self.canvas.save();
-            let mut seen = None;
-            if !layer.affine {
-                // How big it's drawn goes by what of it could show here, and
-                // it isn't drawn where none could. That's with room, as
-                // where a plane nears the eye a matrix places it coarsely
-                let m = Matrix::concat(&self.canvas.local_to_device_as_3x3(), &layer.to);
-                let near = self.canvas.device_clip_bounds().and_then(|clip| {
-                    let room = 2.0 + 0.5 * clip.width().max(clip.height()) as f32;
-                    spatial::lens(&m, &layer.outline, Rect::from(clip).with_outset((room, room)), SHARPEST / self.px)
-                });
-                let Some(near) = near else {
-                    self.canvas.restore();
-                    continue;
-                };
-                seen = m.invert().map(|back| Matrix::concat(&near, &back));
-            }
-            if !layer.cuts.is_empty() {
-                // A pixel in units, and what could show of it with room
-                // for its smoothed edges
-                let pixel = 1.0 / self.device_scale().max(1e-6);
-                let Some(points) = spatial::cut(layer.bounds.with_outset((2.0 * pixel, 2.0 * pixel)), &layer.cuts, pixel as f64) else {
-                    self.canvas.restore();
-                    continue;
-                };
-                let points: Vec<skia_safe::Point> = points.into_iter().map(skia_safe::Point::from).collect();
-                self.canvas.clip_path(&self.volatile(Path::polygon(&points, true, None, None)), ClipOp::Intersect, self.smooth());
-                super::emit::clip(self.canvas);
-            }
-            self.canvas.concat(&layer.to);
-            if !layer.affine {
-                self.lens = seen;
-                self.within = None;
-            }
-            self.facing = layer.facing;
-            self.plane(layer.content, layer.blend);
-            (self.facing, self.lens, self.within) = (facing, lens, within);
+            self.layer(layer);
             self.canvas.restore();
         }
+        self.behind = was;
         self.canvas.restore();
         if apart.is_some() {
             self.canvas.restore();
         }
+    }
+
+    /// `layer` of a plan, in the plan's space, which leaves the canvas in
+    /// the layer's own
+    fn layer(&mut self, layer: &spatial::Layer) {
+        let (facing, lens, within) = (self.facing, self.lens, self.within);
+        let mut seen = None;
+        if !layer.affine {
+            // How big it's drawn goes by what of it could show here, and
+            // it isn't drawn where none could. That's with room, as
+            // where a plane nears the eye a matrix places it coarsely
+            let m = Matrix::concat(&self.canvas.local_to_device_as_3x3(), &layer.to);
+            let near = self.canvas.device_clip_bounds().and_then(|clip| {
+                let room = 2.0 + 0.5 * clip.width().max(clip.height()) as f32;
+                spatial::lens(&m, &layer.outline, Rect::from(clip).with_outset((room, room)), SHARPEST / self.px)
+            });
+            let Some(near) = near else { return };
+            seen = m.invert().map(|back| Matrix::concat(&near, &back));
+        }
+        if !layer.cuts.is_empty() {
+            // A pixel in units, and what could show of it with room
+            // for its smoothed edges
+            let pixel = 1.0 / self.device_scale().max(1e-6);
+            let Some(points) = spatial::cut(layer.bounds.with_outset((2.0 * pixel, 2.0 * pixel)), &layer.cuts, pixel as f64) else { return };
+            let points: Vec<skia_safe::Point> = points.into_iter().map(skia_safe::Point::from).collect();
+            self.canvas.clip_path(&self.volatile(Path::polygon(&points, true, None, None)), ClipOp::Intersect, self.smooth());
+            super::emit::clip(self.canvas);
+        }
+        self.canvas.concat(&layer.to);
+        if !layer.affine {
+            self.lens = seen;
+            self.within = None;
+        }
+        self.facing = layer.facing;
+        self.plane(layer.content, layer.blend);
+        (self.facing, self.lens, self.within) = (facing, lens, within);
+    }
+
+    /// The planes under `node`, a background blur or glass, that Figma
+    /// leaves out of what it sends as under it
+    fn composited(&self, node: &Node) -> Option<spatial::Behind> {
+        self.behind.as_ref().filter(|behind| !self.cast && behind.is_under(node)).cloned()
+    }
+
+    /// What blur or glass `node` blurs: its child, and over it the planes
+    /// drawn before the one it's in
+    fn blurred(&mut self, node: &Node) {
+        if let Some(child) = node.child {
+            self.draw(child);
+        }
+        let Some(behind) = self.composited(node) else { return };
+        let was = (self.behind.take(), self.lens.take(), self.within.take());
+        self.canvas.save();
+        self.canvas.set_matrix(&skia_safe::M44::from(&behind.m));
+        if behind.plan.apart {
+            self.canvas.save_layer(&SaveLayerRec::default());
+            super::emit::layer(self.canvas, None);
+        }
+        for (drawn, layer) in behind.layers().iter().enumerate() {
+            self.behind = behind.further(drawn);
+            self.canvas.save();
+            self.layer(layer);
+            self.canvas.restore();
+        }
+        if behind.plan.apart {
+            self.canvas.restore();
+        }
+        self.canvas.restore();
+        (self.behind, self.lens, self.within) = was;
     }
 
     /// Draws custom effect node `id` as its effects drew it, run by the
@@ -2957,10 +2998,16 @@ impl<'a> Drawer<'a> {
                 let replaces = matches!(op, MaskOpType::BackgroundBlur | MaskOpType::Glass) && !self.cast;
                 // With nothing under it, it's the page
                 let page = self.page.filter(|_| replaces);
-                let idle = replaces && self.tree.idle(alpha, color, self.faint, &self.canvas.local_to_device_as_3x3());
+                let blurred = self.tree.node(color).filter(|node| replaces && self.composited(node).is_some()).cloned();
+                let idle = replaces && blurred.is_none() && self.tree.idle(alpha, color, self.faint, &self.canvas.local_to_device_as_3x3());
                 if idle && !self.fresh && !self.tree.info(color).bounds.is_some_and(|under| bounds.intersect(under)) {
                     return;
                 }
+                // One with nothing under it but other planes has no bounds
+                let draw = |this: &mut Self| match &blurred {
+                    Some(node) => this.op(node, bounds),
+                    None => this.draw(color),
+                };
                 let alone = op == MaskOpType::Normal && !self.cast && !self.tree.clips_as_box(alpha);
                 let one = !self.aa || replaces || (self.single_draw(color) && !self.tree.info(color).blends);
                 if one && matches!(op, MaskOpType::Normal | MaskOpType::Pattern | MaskOpType::BackgroundBlur | MaskOpType::Glass) {
@@ -2988,7 +3035,7 @@ impl<'a> Drawer<'a> {
                                 if let Some(page) = page {
                                     self.canvas.draw_rect(bounds, &Paint::new(page, None));
                                 }
-                                self.draw(color);
+                                draw(self);
                                 self.canvas.restore();
                             } else {
                                 let fresh = self.fresh;
@@ -3034,7 +3081,7 @@ impl<'a> Drawer<'a> {
                 }
                 let fresh = self.fresh;
                 self.fresh |= alone || !copied;
-                self.draw(color);
+                draw(self);
                 self.fresh = fresh;
                 let mut keep = Paint::default();
                 keep.set_blend_mode(BlendMode::DstIn);
@@ -3297,10 +3344,10 @@ impl<'a> Drawer<'a> {
         }
     }
 
-    /// `child` blurred by `sigma`, within the box of `node`'s layer where
+    /// What's in `node` blurred by `sigma`, within the box of its layer where
     /// it's clamped to that, as background blurs are. Figma gives it in the
     /// layer's own space, which may be turned
-    fn blur(&mut self, node: &Node, child: u32, sigma: f32, bounds: Rect) {
+    fn blur(&mut self, node: &Node, sigma: f32, bounds: Rect) {
         let device = self.device_scale();
         let on_page = std::mem::take(&mut self.on_page);
         let page = if on_page { self.page } else { None };
@@ -3321,7 +3368,7 @@ impl<'a> Drawer<'a> {
                 // So nothing in it blends with the page
                 self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds));
             }
-            self.draw(child);
+            self.blurred(node);
             if page.is_some() {
                 self.canvas.restore();
             }
@@ -3358,7 +3405,7 @@ impl<'a> Drawer<'a> {
         if let Some(back) = &back {
             self.canvas.concat(back);
         }
-        self.draw(child);
+        self.blurred(node);
         self.canvas.restore();
         self.canvas.restore();
         self.fresh = fresh;
@@ -3449,7 +3496,7 @@ impl<'a> Drawer<'a> {
 
     /// A progressive blur, more from its start to its end: blurs of radii
     /// `progressive_levels` gives, each shown about where the radius is its own
-    fn progressive(&mut self, node: &Node, child: u32, bounds: Rect) {
+    fn progressive(&mut self, node: &Node, bounds: Rect) {
         let ext = node.ext();
         let space = Self::effect_space(node);
         let point = |offset: Option<rt::Vector>, default: [f32; 2]| {
@@ -3481,9 +3528,9 @@ impl<'a> Drawer<'a> {
             let sigma = draw::tent_sigma(radius as f64);
             if sigma > 0.0 || on_page {
                 self.on_page = on_page;
-                self.blur(node, child, sigma, bounds);
+                self.blur(node, sigma, bounds);
             } else {
-                self.draw(child);
+                self.blurred(node);
             }
             self.canvas.draw_rect(bounds, &dest_in);
             super::emit::fill_rect(self.canvas, &bounds, Color4f::new(0.5, 0.5, 0.5, 1.0));
