@@ -24,23 +24,30 @@ const get = async (url) => {
 const { version } = await (await get(`https://registry.npmjs.org/${PACKAGE}/latest`)).json();
 const typings = await (await get(`https://unpkg.com/${PACKAGE}@${version}/plugin-api.d.ts`)).text();
 
-// Each interface's members and each type's options, by name, with what they
-// take as the typings write it
+const tidy = (text) => text.replace(/\s+/g, " ").trim();
+
+// Each interface's members and each type, with its options, by name, with
+// what they take as the typings write it
 const read = (source) => {
   const code = source.replace(/\/\*[\s\S]*?\*\//g, "").replace(/\/\/.*$/gm, "");
   const found = {};
   const starts = [...code.matchAll(/^(?:declare )?(interface|type) (\w+)/gm)];
   for (const [i, start] of starts.entries()) {
-    const body = code.slice(start.index + start[0].length, starts[i + 1]?.index);
+    // Up to anything else at the start of a line that isn't the end of it
+    const body = code.slice(start.index + start[0].length, starts[i + 1]?.index).split(/\n(?=[a-z])/)[0];
     if (start[1] === "type") {
+      found[start[2]] = tidy(body);
       for (const [, option] of body.matchAll(/'([^']+)'/g)) found[`${start[2]} '${option}'`] = "";
       continue;
     }
-    // Members are indented by two, and what's in them by more
-    for (const member of body.split(/\n(?=  \S)/).slice(1)) {
+    const extended = /^(?:<[^{]*>)?\s*extends\b([^{]*)\{/.exec(body)?.[1];
+    if (extended) found[`${start[2]} extends`] = tidy(extended);
+    // Members are indented by two, and what's in them by more. One that takes
+    // several lines ends with a bracket indented by two
+    for (const member of body.split(/\n(?=  [^\s)\]}|&])/).slice(1)) {
       const name = /^\s*(?:readonly )?(\w+)/.exec(member)?.[1];
       if (!name) continue;
-      const text = member.replace(/\n}[\s\S]*$/, "").replace(/\s+/g, " ").trim();
+      const text = tidy(member.replace(/\n}[\s\S]*$/, ""));
       const key = `${start[2]}.${name}`;
       found[key] = found[key] ? `${found[key]} | ${text}` : text;
     }
@@ -59,7 +66,10 @@ if (process.argv.includes("--update")) {
 
 const { version: then, names: before } = JSON.parse(readFileSync(RECORD, "utf8"));
 const code = readdirSync(MCP).filter((file) => file.endsWith(".js")).map((file) => readFileSync(join(MCP, file), "utf8")).join("\n");
-const uses = (key) => new RegExp(`\\b${key.split(/[. ]/)[1].replaceAll("'", "")}\\b`).test(code);
+const uses = (key) => {
+  const [name, member = name] = key.replaceAll("'", "").split(/[. ]/);
+  return new RegExp(`\\b${member === "extends" ? name : member}\\b`).test(code);
+};
 const list = (title, keys, about = () => "") => {
   if (!keys.length) return;
   console.log(`\n${title}`);
