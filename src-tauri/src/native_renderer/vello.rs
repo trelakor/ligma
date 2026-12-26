@@ -4489,7 +4489,7 @@ impl<'a> Encoder<'a> {
         };
         let Some((to_node, tile)) = tree::image_layout(paint, w, h, img) else { return Picture::Nothing };
         let (iw, ih) = (img.original.0 as f32, img.original.1 as f32);
-        let shown = to_node.scale_x().hypot(to_node.skew_y()) * node_scale * iw;
+        let shown = draw::image_scale(&to_node) * node_scale * iw;
         let kept = img.image.width() as f32;
         self.place_asked(&key, place);
         self.asked.used.push((key.clone(), (shown * ASKED as f32) as f64));

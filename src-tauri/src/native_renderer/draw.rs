@@ -1309,7 +1309,7 @@ impl<'a> Encoder<'a> {
         };
         // How wide the whole image shows on screen, against how wide it was
         // decoded
-        let shown = to_node.scale_x().hypot(to_node.skew_y()) * node_scale * iw * self.px;
+        let shown = image_scale(&to_node) * node_scale * iw * self.px;
         let kept = img.image.width() as f32;
         // Tiles of this zoom level show up to 1.42 times bigger than it, and
         // an image is never shown bigger than kept while there's more of it
@@ -1572,6 +1572,13 @@ impl<'a> Encoder<'a> {
 pub fn sampled(image: &Image, filter: FilterMode, mipmap: MipmapMode) -> SamplingOptions {
     let mipmap = if image.is_texture_backed() && !image.has_mipmaps() { MipmapMode::None } else { mipmap };
     SamplingOptions::new(filter, mipmap)
+}
+
+/// How many of a node's units a pixel of an image placed by `to_node` takes
+/// along the axis it's squeezed the least on, which Figma has it sharp enough
+/// for, however few pixels it shows across the other
+pub(super) fn image_scale(to_node: &Matrix) -> f32 {
+    to_node.scale_x().hypot(to_node.skew_y()).max(to_node.skew_x().hypot(to_node.scale_y()))
 }
 
 /// An image fill's shader: `img` placed by `to_node`, which maps the

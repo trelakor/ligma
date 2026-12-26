@@ -53,6 +53,7 @@ figma! {
     patterns [x1 x2 small]
     past [x1 x2 small]
     outlines [x1 x2 small]
+    dashes [x1 x2 small]
     writing [x1 x2 small]
     tiles [x1 x2 small]
     seams [x1 between small]

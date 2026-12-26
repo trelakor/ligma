@@ -3108,7 +3108,7 @@ impl<'a> Drawer<'a> {
         };
         let (to_node, tile) = image_layout(paint, w, h, img)?;
         let iw = img.original.0 as f32;
-        let shown = to_node.scale_x().hypot(to_node.skew_y()) * node_scale * iw * self.px;
+        let shown = draw::image_scale(&to_node) * node_scale * iw * self.px;
         let kept = img.image.width() as f32;
         self.used_images.push((key.clone(), (shown * asks) as f64));
         if let Some(fitted) = fitted {
