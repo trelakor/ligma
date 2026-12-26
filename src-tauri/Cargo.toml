@@ -104,8 +104,9 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 flate2 = "1"
 tar = "0.4"
 
-# libc for the memory pressure level in src/pressure.rs and the processes
-# game mode looks into in src/game_mode.rs; objc2 and block2,
+# libc for the memory pressure level in src/pressure.rs, the processes game
+# mode looks into in src/game_mode.rs and WebKit's GPU process in
+# src/gpu_process.rs; objc2 and block2,
 # the same versions wry uses, for the AppKit and WebKit calls in
 # src/titlebar.rs and src/wkwebview.rs
 [target.'cfg(target_os = "macos")'.dependencies]

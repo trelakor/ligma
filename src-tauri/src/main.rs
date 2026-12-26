@@ -25,6 +25,8 @@ mod frame_colors;
 #[cfg(windows)]
 mod frame;
 mod game_mode;
+#[cfg(target_os = "macos")]
+mod gpu_process;
 mod handoff;
 mod heal;
 mod home;
@@ -467,6 +469,10 @@ fn main() {
                     }
                     if second % 30 == 0 || (second % 5 == 0 && tabs::under_pressure()) {
                         tabs::rest_idle(&handle);
+                    }
+                    #[cfg(target_os = "macos")]
+                    if second % 30 == 0 {
+                        gpu_process::check(&handle);
                     }
                 }
             });

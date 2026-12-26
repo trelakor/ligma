@@ -158,6 +158,25 @@ fn bool_block(done: impl FnOnce(bool) + Send + 'static) -> RcBlock<dyn Fn(Bool)>
     })
 }
 
+/// Gives `done` the id of the process that draws every page, on the main
+/// thread. Not called if there's none, or WebKit doesn't say
+pub fn gpu_process(webview: &Webview, done: impl FnOnce(i32) + Send + 'static) {
+    let _ = webview.with_webview(move |platform| unsafe {
+        let Some(platform) = platform.downcast_ref::<tauri_runtime_wry::Webview>() else {
+            return;
+        };
+        let view = platform.inner() as *mut AnyObject;
+        if !responds(view, sel!(_gpuProcessIdentifier)) {
+            return;
+        }
+        let mut pid = 0;
+        catching("_gpuProcessIdentifier", || pid = msg_send![view, _gpuProcessIdentifier]);
+        if pid > 0 {
+            done(pid);
+        }
+    });
+}
+
 /// Freezes a hidden tab. `done` gets whether it worked, on the main thread,
 /// false if WebKit threw. Not called if the SPI is missing
 pub fn try_suspend(webview: &Webview, done: impl FnOnce(bool) + Send + 'static) {
