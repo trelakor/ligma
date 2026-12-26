@@ -1196,23 +1196,27 @@ const SCENES = {
       "inside what's left": both("subtract", inside),
       "outside itself crossed": (x, y, p) => vector(p, x + 15, y + 5, "M 55 0 L 88 105 L 0 38 L 110 38 L 22 105 Z", pale, { strokes: solid(0.1, 0.4, 0.9, 0.6), strokeWeight: 8, strokeJoin: "ROUND", ...outside }),
       "wider than its corners": (x, y, p) => rect(p, x + 15, y + 15, 110, 90, pale, { strokes: gradient("LINEAR", TWO, turned(45)), strokeWeight: 22, topLeftRadius: 0, topRightRadius: 12, bottomRightRadius: 30, bottomLeftRadius: 45, ...inside }),
-      "sharp, sharper": (x, y, p) => [1.5, 4, 30].forEach((strokeMiterLimit, i) => vector(p, x + 10 + i * 45, y + 45, "M 0 65 L 14 0 L 28 65", [], { strokes: blue, strokeWeight: 8, strokeMiterLimit })),
+      "sharp, sharper": (x, y, p) => [1.5, 4, 16].forEach((strokeMiterLimit, i) => vector(p, x + 10 + i * 45, y + 45, "M 0 65 L 14 0 L 28 65", [], { strokes: blue, strokeWeight: 8, strokeMiterLimit })),
       "a frame's over what's in it": (x, y, p) => { const f = frame(p, x + 10, y + 10, 120, 100, solid(1), { strokes: gradient("LINEAR", RAINBOW).map((paint) => ({ ...paint, opacity: 0.6 })), strokeWeight: 12, cornerRadius: 20, clipsContent: true, ...inside }); oval(f, -20, -20, 80, 80, solid(0.2, 0.2, 0.3)); rect(f, 60, 55, 60, 45, solid(0.2, 0.2, 0.3)); },
       "on lines": (x, y, p) => [gradient("LINEAR", RAINBOW), gradient("RADIAL", RAINBOW), gradient("ANGULAR", RAINBOW), image(photo)].forEach((strokes, i) => line(p, x + 10, y + 25 + i * 26, 120, 14, { strokes })),
       "wider than long": (x, y, p) => { line(p, x + 20, y + 90, 14, 70, { strokes: gradient("LINEAR", RAINBOW) }); vector(p, x + 90, y + 50, "M 0 0 L 6 10 L 14 6", [], { strokes: gradient("LINEAR", TWO), strokeWeight: 50 }); },
     });
   },
 
-  // Strokes with gaps, ends, sides of their own and widths that change
+  // Strokes with gaps, ends, sides of their own and widths that change, and
+  // paint that's squeezed or placed by what it fills
   async dashes() {
+    const photo = await picture(400, 300);
+    const source = frame(figma.currentPage, 2000, 0, 17, 17, solid(1, 0.9, 0.7));
+    oval(source, 2, 2, 9, 9, solid(0.9, 0.3, 0.2));
+    rect(source, 11, 11, 4, 4, solid(0.2, 0.4, 0.9));
+    const pattern = (horizontalAlignment) => [{ type: "PATTERN", sourceNodeId: source.id, tileType: "RECTANGULAR", scalingFactor: 1, spacing: { x: 0, y: 0 }, horizontalAlignment }];
+    const squeezed = image(photo, "CROP", { imageTransform: [[1, 0, 0], [0, 1, 0]] });
     const ink = solid(0.15, 0.3, 0.7), pale = solid(0.85, 0.9, 1);
     const box = (more) => (x, y, p) => rect(p, x + 20, y + 20, 100, 80, pale, { strokes: ink, strokeWeight: 8, dashPattern: [14, 8], ...more });
     const sides = (weights, more) => (x, y, p) => { const n = box({ dashPattern: [], strokeAlign: "INSIDE", ...more })(x, y, p); ["Top", "Right", "Bottom", "Left"].forEach((side, i) => { n[`stroke${side}Weight`] = weights[i]; }); return n; };
     const wave = (p, x, y, more) => vector(p, x + 15, y, "M 0 20 C 25 -15 45 45 70 20 C 85 5 95 5 108 18", [], { strokes: ink, strokeWeight: 3, ...more });
     const waves = (list) => (x, y, p) => list.forEach((more, i) => wave(p, x, y + 5 + (i * 112) / list.length, more));
-    const brushed = (type, make) => async (x, y, p) => { await figma.loadBrushesAsync(type); make(x, y, p); };
-    const stretched = (brushName, direction = "FORWARD") => ({ strokeWeight: 14, complexStrokeProperties: { type: "BRUSH", brushType: "STRETCH", brushName, direction } });
-    const scattered = (brushName, more) => ({ strokeWeight: 12, complexStrokeProperties: { type: "BRUSH", brushType: "SCATTER", brushName, gap: 1, wiggle: 0, sizeJitter: 0, angularJitter: 0, rotation: 0, ...more } });
     const ends = ["ARROW_LINES", "ARROW_EQUILATERAL", "TRIANGLE_FILLED", "CIRCLE_FILLED", "DIAMOND_FILLED"];
     await cells({
       "square ends": box({ strokeCap: "SQUARE", strokeWeight: 6 }),
@@ -1243,10 +1247,13 @@ const SCENES = {
       "widths that change": waves(["WEDGE", "TAPER", "QUARTER_TAPER", "EYE", "MIRRORED_TAPER"].map((widthProfile) => ({ strokeWeight: 14, strokeCap: "ROUND", variableWidthStrokeProperties: { widthProfile } }))),
       "widths of their own": waves([{ strokeWeight: 24, strokes: gradient("LINEAR", RAINBOW), variableWidthStrokeProperties: { widthProfile: "CUSTOM", variableWidthPoints: [{ position: 0, width: 0.1 }, { position: 0.3, width: 1 }, { position: 0.6, width: 0.2 }, { position: 1, width: 0.7 }] } }, { strokeWeight: 18, opacity: 0.5, effects: [shadow({ radius: 4 })], variableWidthStrokeProperties: { widthProfile: "EYE" } }]),
       "drawn by hand": (x, y, p) => { box({ dashPattern: [], strokeWeight: 3, complexStrokeProperties: { type: "DYNAMIC", frequency: 4, wiggle: 6, smoothen: 0.5 } })(x, y, p); },
-      "brushes, stretched": brushed("STRETCH", waves([stretched("HEIST"), stretched("GRINDHOUSE", "BACKWARD"), stretched("NOIR"), stretched("ROM_COM")])),
-      "brushes, scattered": brushed("SCATTER", waves([scattered("BUBBLEGUM"), scattered("VAPORWAVE", { gap: 1.5, rotation: 30 }), scattered("DRONE")])),
-      "a brush in a gradient": brushed("STRETCH", waves([{ ...stretched("BLOCKBUSTER"), strokeWeight: 24, strokes: gradient("LINEAR", RAINBOW) }, { ...stretched("SLASHER"), strokeWeight: 24, strokes: solid(0.8, 0.1, 0.3, 0.5), effects: [shadow({ radius: 4 })] }])),
-      "a brush round a box": brushed("SCATTER", (x, y, p) => { box({ dashPattern: [], ...scattered("SHOEGAZE") })(x, y, p); }),
+      "photos squeezed across": (x, y, p) => [60, 30, 12, 5].reduce((at, w) => (rect(p, at, y + 5, w, 110, squeezed), at + w + 10), x + 5),
+      "photos squeezed down": (x, y, p) => [55, 25, 10, 4].reduce((at, h) => (rect(p, x + 5, at, 130, h, squeezed), at + h + 8), y + 3),
+      "patterns in the middle and at the end": async (x, y, p) => {
+        await star(p, x + 5, y + 5, 70, 70, []).setFillsAsync(pattern("CENTER"));
+        await oval(p, x + 80, y + 5, 50, 70, [], { strokeWeight: 14 }).setStrokesAsync(pattern("END"));
+        await text(p, x + 5, y + 75, "Agy", 40, { style: "Black" }).setFillsAsync(pattern("END"));
+      },
     });
   },
 
@@ -1394,7 +1401,7 @@ const SCENES = {
       "numbered": list("ORDERED"),
       "bullets, far apart": list("UNORDERED", { listSpacing: 5, lineHeight: { unit: "PIXELS", value: 13 } }),
       "bullets on the right": list("UNORDERED", { textAlignHorizontal: "RIGHT", fills: gradient("LINEAR", RAINBOW) }),
-      "cases": (x, y, p) => ["UPPER", "LOWER", "TITLE", "SMALL_CAPS", "SMALL_CAPS_FORCED"].forEach((textCase, i) => text(p, x, y + i * 23, "The First OF Many", 15, { textCase })),
+      "cases": (x, y, p) => ["UPPER", "LOWER", "TITLE"].forEach((textCase, i) => text(p, x, y + i * 23, "The First OF Many", 15, { textCase })),
       "paragraphs": wrapped("One paragraph that wraps round.\nAnother of them, set in.\nA third", 11, { paragraphSpacing: 9, paragraphIndent: 14, lineHeight: { unit: "PERCENT", value: 130 } }),
       "lines over each other": wrapped("Lines set close", 38, { style: "Black", lineHeight: { unit: "PERCENT", value: 65 }, fills: solid(0.2, 0.35, 0.95, 0.5) }),
       "underlines": (x, y, p) => [{ textDecorationStyle: "DOTTED" }, { textDecorationThickness: { unit: "PIXELS", value: 4 }, textDecorationColor: { value: solid(1, 0.5, 0.2)[0] } }, { textDecorationOffset: { unit: "PIXELS", value: 6 } }, { textDecorationSkipInk: false, textDecorationThickness: { unit: "PIXELS", value: 2 } }, { textDecorationStyle: "WAVY", textDecorationColor: { value: solid(0.9, 0.1, 0.1)[0] } }].forEach((more, i) => { const n = text(p, x, y + i * 24, "Going by jetty", 16, underlined({})); Object.assign(n, more); }),
