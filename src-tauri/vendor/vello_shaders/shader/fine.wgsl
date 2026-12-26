@@ -481,7 +481,9 @@ fn ms_evenodd_pixel(segment: Segment, sub_ix: u32, last_pixel: bool) {
     let zp = line_z(a, b, f32(max(sub_ix, 1u) - 1u), rows, cols);
     if sub_ix == 0u {
         is_delta = y0i == xy0.y;
-        is_bump = xy0.x == 0.0;
+        // Ligma: not at the pixel's corner either, as in the nonzero case, where
+        // the row's told of it already and the pixel came out the other way round
+        is_bump = xy0.x == 0.0 && y0i != xy0.y;
     } else {
         is_delta = z == zp;
         is_bump = is_positive_slope && !is_delta;
