@@ -1207,6 +1207,38 @@ fn closed_tab_let_go() {
     }
 }
 
+/// Nor is anything kept once a tab left hidden is closed after the one shown
+/// last: its images and what shaders drew stayed till another was opened
+#[test]
+fn hidden_tab_closed_last() {
+    let test = "memory::hidden_tab_closed_last";
+    let look = Look { size: (820, 720), ..super::scenes::first("images") };
+    super::close();
+    open("scenes/images", true, |open| {
+        let empty = open.stage.sizes();
+        open.start(look).still();
+        let (hidden, _) = open.stage.here();
+        open.start(look.moved(200.0, 100.0)).still();
+        let stage = &mut open.stage;
+        let (shown, _) = stage.here();
+        stage.closed(&shown);
+        // Past `IDLE`, so the one shown is let go of before the other
+        std::thread::sleep(Duration::from_millis(4600));
+        stage.closed(&hidden);
+        let left = |stage: &super::Stage| {
+            let had = |what: &str| empty.iter().find(|(other, _)| *other == what).map_or(0, |(_, had)| *had);
+            stage.sizes().into_iter().filter(|(what, left)| *left > had(what)).map(|(what, left)| format!("{what}: {}, then {left}", had(what))).collect::<Vec<_>>()
+        };
+        let since = Instant::now();
+        while since.elapsed() < Duration::from_secs(10) && !left(stage).is_empty() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let left = left(stage);
+        assert!(left.is_empty(), "{test}: these are left:\n  {}", left.join("\n  "));
+    });
+    super::close();
+}
+
 /// A tab closed takes nothing from one left hidden, which comes back with
 /// its scene and its images, none of them asked for again
 #[test]

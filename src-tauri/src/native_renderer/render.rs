@@ -2974,7 +2974,7 @@ impl Painter {
                 // Layers and scratch from drawing tiles stay with the GPU
                 // driver for reuse until given back
                 self.released = true;
-                if self.tab.as_ref().is_some_and(|tab| self.closed.contains(tab)) {
+                if self.tab.as_ref().map_or(self.parked.is_empty() && !self.closed.is_empty(), |tab| self.closed.contains(tab)) {
                     self.close_tab();
                 } else {
                     self.trim();
@@ -7117,9 +7117,11 @@ impl Painter {
             }
             Msg::Closed(tab) => {
                 self.parked.retain(|parked| parked.tab != tab);
-                if self.tab.as_ref() == Some(&tab) {
-                    // Let go of once nothing's been drawn for a moment, as
-                    // the tab shown now may be about to be
+                // Let go of once nothing's been drawn for a moment, as the
+                // tab shown now may be about to be. So is what's left once the
+                // last one hidden goes too, with the last drawn gone before it
+                let last = self.tab.is_none() && self.parked.is_empty();
+                if last || self.tab.as_ref() == Some(&tab) {
                     self.park = false;
                     (self.drawn, self.released) = (Instant::now(), false);
                 }
