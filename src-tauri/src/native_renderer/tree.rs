@@ -3311,9 +3311,10 @@ impl<'a> Drawer<'a> {
                 inner.patterns = self.patterns + 1;
                 inner.aa = self.aa || tiny || hard.is_some();
                 inner.hard = hard.is_some();
-                for (x, y) in if own { vec![(-drawn.left, -drawn.top)] } else { laid.copies(tile) } {
+                let start = laid.start;
+                for (x, y) in if own { vec![(-drawn.left, -drawn.top)] } else { laid.copies(tile.with_offset(start)) } {
                     canvas.save();
-                    canvas.translate((x - frame.left, y - frame.top));
+                    canvas.translate((x - frame.left - start.0, y - frame.top - start.1));
                     inner.draw(source);
                     canvas.restore();
                 }
@@ -3785,6 +3786,9 @@ pub(super) struct Pattern {
     reach: Rect,
     /// Whether it reaches past its cell, over others
     pub past: bool,
+    /// Where its tile starts, from the corner of its frame: where what's
+    /// drawn in it does, as Figma has only that in its image
+    start: (f32, f32),
     /// What repeats: a cell, with every other row or column moved, or two of
     /// them where it's `past`, as what's moved isn't then the same
     pub tile: Rect,
@@ -3810,7 +3814,8 @@ impl Pattern {
         };
         let reach = tree.info(source).bounds.map_or(Rect::from_wh(sw, sh), |bounds| bounds.with_offset((-frame.left, -frame.top)));
         let past = !skia_safe::Contains::contains(&tile.with_outset((0.01, 0.01)), reach);
-        Some(Pattern { source, frame, kind, spacing, cell: (cw, ch), reach, past, tile: if past { whole } else { tile }, whole, factor })
+        let start = if past { (0.0, 0.0) } else { (reach.left, reach.top) };
+        Some(Pattern { source, frame, kind, spacing, cell: (cw, ch), reach, past, start, tile: if past { whole } else { tile }, whole, factor })
     }
 
     /// Where the source is drawn to fill `area`, in the order Figma does: row
@@ -3848,15 +3853,16 @@ impl Pattern {
 
     /// Texels a unit of the image `tile` is drawn into where it's shown at
     /// `px` pixels a unit: 2 a pixel but 16 along the longer side
-    /// of all of its source at least, as Figma's, or fewer where that's too
-    /// big, or None where that's still too big
+    /// of all that's drawn of its source at least, as Figma's, or fewer where
+    /// that's too big, or None where that's still too big
     pub fn texels(&self, px: f32) -> Option<f32> {
         // Zooms a hair apart have the same
         let scale = (((px * 2.0).log2() * 4096.0).round() / 4096.0).exp2();
         let all = self.all();
         let area = |rect: &Rect| rect.width() * rect.height();
         let biggest = if self.past && area(&all) > area(&self.tile) { all } else { self.tile };
-        draw::tile_scale(biggest, scale.max(16.0 / all.width().max(all.height())))
+        let least = 16.0 / all.width().max(all.height()).max(1e-3);
+        draw::tile_scale(biggest, scale.max(least)).or_else(|| draw::tile_scale(biggest, scale))
     }
 
     /// Texels a unit of its tile's image where it's `past`, shown at `px`
@@ -3882,9 +3888,9 @@ impl Pattern {
         Some((scale * times, times > 2.0))
     }
 
-    /// All of its source, from the corner of its frame
+    /// All that's drawn of its source, from the corner of its frame
     fn all(&self) -> Rect {
-        Rect::join2(self.reach, Rect::from_size(self.frame.size()))
+        self.reach
     }
 
     /// Its source, `picture`, drawn into an image at `scale` texels a unit and
@@ -3916,6 +3922,7 @@ impl Pattern {
         let y = area.top + along(paint.pattern_vertical_alignment, area.height(), sh * self.factor);
         let mut local = Matrix::translate((x, y));
         local.pre_scale((self.factor, self.factor), None);
+        local.pre_translate(self.start);
         local
     }
 }
