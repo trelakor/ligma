@@ -400,15 +400,17 @@ half4 main(float2 p) {
 "#;
 
 /// `BOX` of texels smoothed into each other, which is how Figma's canvas shows
-/// a pattern's tile. `image` is twice its size, as Skia takes a child's linear
-/// sampling for nearest at its own. Smoothing it here takes 64 of its texels,
-/// which took the driver 0.2 s to compile for each kind of shape filled
+/// a pattern's tile, none of it into the next one's. `image` is twice its size,
+/// as Skia takes a child's linear sampling for nearest at its own. Smoothing it
+/// here takes 64 of its texels, which took the driver 0.2 s to compile for each
+/// kind of shape filled
 pub(super) const SMOOTHED: &str = r#"
 uniform shader image;
 uniform float2x2 footprint;
 uniform float2 size;
 uniform float2 gap;
 uniform float2 moved;
+uniform float tiled;
 half4 main(float2 p) {
     half4 sum = half4(0);
     for (int i = 0; i < 4; i++) {
@@ -417,7 +419,9 @@ half4 main(float2 p) {
             o += float2(mod(float(j) * 2.0 + 1.0, 5.0), float(j)) * 0.125 - 0.1875;
             float2 t = p + footprint * o;
             t += fract(floor(t / size).yx * 0.5) * size * moved;
-            t -= fract(t / size) * gap;
+            if (tiled > 0.0) {
+                t = clamp(fract(t / size) * (size - gap), float2(0.5), size - gap - 1.0);
+            }
             sum += image.eval(t * 2.0);
         }
     }
@@ -1648,7 +1652,7 @@ pub(super) fn tile_scale(tile: Rect, scale: f32) -> Option<f32> {
 /// much wider and higher in texels it is than what repeats, which needn't be
 /// whole texels. One with `images` in it is drawn where it's used, as they're
 /// on the GPU
-pub(super) fn tile_image(picture: &skia_safe::Picture, tile: Rect, scale: f32, images: bool, past: bool) -> Option<(Image, [f32; 2])> {
+pub(super) fn tile_image(picture: &skia_safe::Picture, tile: Rect, scale: f32, images: bool) -> Option<(Image, [f32; 2])> {
     let (across, down) = (tile.width() * scale, tile.height() * scale);
     // To the nearest, so there's none whose middle's past the tile, clear
     let (w, h) = (across.round().max(1.0), down.round().max(1.0));
@@ -1661,12 +1665,6 @@ pub(super) fn tile_image(picture: &skia_safe::Picture, tile: Rect, scale: f32, i
     let info = skia_safe::ImageInfo::new((w as i32, h as i32), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
     let mut surface = skia_safe::surfaces::raster(&info, None, None)?;
     let canvas = surface.canvas();
-    // A texel whose middle is right on a shape's edge is in it at its left and
-    // top, as a GPU has it, which on the CPU Skia has the other way around.
-    // The least it tells apart. Smoothed ones are nearer Figma's without
-    if past {
-        canvas.translate((-1.0 / 64.0, -1.0 / 64.0));
-    }
     canvas.scale((scale, scale));
     canvas.draw_picture(picture, None, None);
     Some((surface.image_snapshot(), gap))
@@ -1694,10 +1692,11 @@ fn smoothed(kit: &Kit, image: &Image, tile: TileMode, gap: [f32; 2], moved: [boo
     // Column major
     let footprint = [back.scale_x(), back.skew_y(), back.skew_x(), back.scale_y()];
     let moved = moved.map(|moved| moved as u32 as f32);
+    let tiled = [(tile == TileMode::Repeat) as u32 as f32];
     let effect = kit.smoothed.as_ref()?;
     let linear = SamplingOptions::new(FilterMode::Linear, MipmapMode::None);
     let child = image.to_shader((tile, tile), linear, &Matrix::scale((2.0, 2.0)))?;
-    let uniforms: Vec<u8> = footprint.iter().chain(&[image.width() as f32, image.height() as f32]).chain(&gap).chain(&moved).flat_map(|v| v.to_le_bytes()).collect();
+    let uniforms: Vec<u8> = footprint.iter().chain(&[image.width() as f32, image.height() as f32]).chain(&gap).chain(&moved).chain(&tiled).flat_map(|v| v.to_le_bytes()).collect();
     effect.make_shader(Data::new_copy(&uniforms), &[child.into()], Some(local))
 }
 

@@ -1438,11 +1438,13 @@ fn figma_places(dx: vec2<f32>, dy: vec2<f32>, at: vec2<f32>) -> FigmaPlaces {
     );
 }
 
-// Ligma: `at`, along one axis of an image that repeats, from the middle of its
-// first texel, where only `extent - gap` of its texels repeat. A place past
-// those is that far into the next
-fn figma_into(at: vec4<f32>, extent: f32, gap: f32) -> vec4<f32> {
-    return at - fract(at / extent) * gap - 0.5;
+// Ligma: `at`, along one axis of an image, from the middle of its first texel.
+// Where the image `repeats` only `extent - gap` of its texels do, and it's
+// from that of the one it's on, which Figma smooths into none of the next: no
+// place is before that middle, or within a texel of where the next one starts
+fn figma_into(at: vec4<f32>, extent: f32, gap: f32, repeats: bool) -> vec4<f32> {
+    let all = extent - gap;
+    return select(at - 0.5, clamp(fract(at / extent) * all - 0.5, vec4(0.0), vec4(all - 1.5)), repeats);
 }
 
 // Ligma: how far the places in every other row or column, where they're `along`
@@ -1488,8 +1490,9 @@ fn figma_smoothed(image: CmdImage, at: vec2<f32>, within: u32) -> vec4<f32> {
         places.y[2] += figma_moved(places.x[2], e.x, e.y);
         places.y[3] += figma_moved(places.x[3], e.x, e.y);
     }
-    let x = array(figma_into(places.x[0], e.x, g.x), figma_into(places.x[1], e.x, g.x), figma_into(places.x[2], e.x, g.x), figma_into(places.x[3], e.x, g.x));
-    let y = array(figma_into(places.y[0], e.y, g.y), figma_into(places.y[1], e.y, g.y), figma_into(places.y[2], e.y, g.y), figma_into(places.y[3], e.y, g.y));
+    let r = image.x_extend_mode == EXTEND_REPEAT;
+    let x = array(figma_into(places.x[0], e.x, g.x, r), figma_into(places.x[1], e.x, g.x, r), figma_into(places.x[2], e.x, g.x, r), figma_into(places.x[3], e.x, g.x, r));
+    let y = array(figma_into(places.y[0], e.y, g.y, r), figma_into(places.y[1], e.y, g.y, r), figma_into(places.y[2], e.y, g.y, r), figma_into(places.y[3], e.y, g.y, r));
     let sum = figma_mixed(image, x[0], y[0], within) + figma_mixed(image, x[1], y[1], within >> 4u) + figma_mixed(image, x[2], y[2], within >> 8u) + figma_mixed(image, x[3], y[3], within >> 12u);
     return sum / figma_count(within);
 }

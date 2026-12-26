@@ -103,6 +103,7 @@ scenes! {
     clips [x1 x2 small]
     transforms [x1 x2 small]
     patterns [x1 x2 small]
+    borders [x1 x2 half small]
     past [x1 x2 small]
     outlines [x1 x2 small]
     dashes [x1 x2 small]

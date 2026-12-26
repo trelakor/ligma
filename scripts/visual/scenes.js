@@ -45,6 +45,50 @@ const SCENES = {
     });
   },
 
+  // Patterns whose tiles have another color at each edge, as Figma smooths
+  // their texels but none into the next tile's
+  async borders() {
+    const p = figma.currentPage;
+    let made = 0;
+    const tile = (more, { w = 24, h = 24, edge = 5, over = 0, of } = {}) => {
+      const source = frame(p, 2000 + made++ * 60, 0, w, h, of ?? solid(1, 0.95, 0.85), { clipsContent: false });
+      if (!of) {
+        rect(source, 0, 6, edge, h - 12, solid(0.9, 0.2, 0.1));
+        rect(source, w - edge, 6, edge + over, h - 12, solid(0.1, 0.2, 0.9));
+        rect(source, 6, 0, w - 12, edge, solid(0.1, 0.6, 0.3));
+        rect(source, 6, h - edge, w - 12, edge + over, solid(0.5, 0.1, 0.6));
+      }
+      group([source]);
+      return [{ type: "PATTERN", sourceNodeId: source.id, tileType: "RECTANGULAR", scalingFactor: 1, spacing: { x: 0, y: 0 }, horizontalAlignment: "START", ...more }];
+    };
+    const filled = (...of) => { const paint = tile(...of); return (x, y, p) => rect(p, x, y, 140, 120).setFillsAsync(paint); };
+    const small = { scalingFactor: 0.4 }, close = { x: -0.25, y: -0.25 }, rows = { tileType: "HORIZONTAL_HEXAGONAL" }, columns = { tileType: "VERTICAL_HEXAGONAL" };
+    const shades = [{ position: 0, color: { r: 0, g: 0.2, b: 1, a: 1 } }, { position: 1, color: { r: 1, g: 0.8, b: 0, a: 1 } }];
+    const across = gradient("LINEAR", shades), down = gradient("LINEAR", shades, [[0, 1, 0], [-1, 0, 1]]), turned = tile(small);
+    await cells({
+      whole: filled({}),
+      small: filled(small),
+      "three quarters": filled({ scalingFactor: 0.75 }),
+      "small rows": filled({ ...small, ...rows }),
+      "small columns": filled({ ...small, ...columns }),
+      "small and apart": filled({ ...small, spacing: { x: 0.25, y: 0.25 } }),
+      closer: filled({ spacing: close }),
+      "small and closer": filled({ ...small, spacing: close }),
+      wide: filled({ scalingFactor: 0.5 }, { w: 36, h: 20 }),
+      turned: async (x, y, p) => { const n = rect(p, x + 5, y + 5, 90, 80); await n.setFillsAsync(turned); n.rotation = -15; n.x = x + 35; },
+      thin: filled({}, { edge: 1 }),
+      "thin and small": filled(small, { edge: 1.5 }),
+      "past its frame": filled(small, { over: 8 }),
+      shaded: filled({ scalingFactor: 0.9 }, { of: across }),
+      "shaded and small": filled(small, { of: across }),
+      "shaded down": filled(small, { of: down }),
+      "shaded, rows": filled({ ...small, ...rows }, { of: across }),
+      "shaded, columns": filled({ scalingFactor: 0.9, ...columns }, { of: down }),
+      "shaded and apart": filled({ ...small, spacing: { x: 0.3, y: 0.3 } }, { of: across }),
+      "shaded and closer": filled({ ...small, spacing: close }, { of: across }),
+    });
+  },
+
   async gradients() {
     const squashed = [[0.7, 0.3, 0], [-0.3, 0.7, 0.3]];
     const full = (fills) => (x, y, p) => rect(p, x, y, 140, 120, fills);

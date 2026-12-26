@@ -76,6 +76,46 @@ fn flat(path: &Path, scale: f32) -> Path {
     out.detach()
 }
 
+/// `path`, of lines, with those straight across or down that `to` puts right
+/// on the middles of a row or column of texels moved up or left by the least
+/// Skia tells apart. A GPU has those texels in a shape at its left and top and
+/// not at its right and bottom, and Skia on the CPU the other way around
+fn off_middles(path: &Path, to: &Matrix) -> Path {
+    use skia_safe::PathVerb;
+    if !to.is_scale_translate() {
+        return path.clone();
+    }
+    let middle = |at: f32, next: f32| (at - next).abs() < 1.0 / 256.0 && (at - at.floor() - 0.5).abs() < 1.0 / 256.0;
+    let least = Point::new(1.0 / 64.0 / to.scale_x(), 1.0 / 64.0 / to.scale_y());
+    let mut contours: Vec<Vec<Point>> = Vec::new();
+    for rec in path.iter() {
+        match rec.verb() {
+            PathVerb::Move => contours.push(vec![rec.points()[0]]),
+            PathVerb::Line => contours.last_mut().into_iter().for_each(|contour| contour.push(rec.points()[1])),
+            _ => {}
+        }
+    }
+    let mut out = skia_safe::PathBuilder::new();
+    out.set_fill_type(path.fill_type());
+    for contour in contours {
+        let mut moved = contour.clone();
+        for i in 0..contour.len() {
+            let next = (i + 1) % contour.len();
+            let (at, to) = (to.map_point(contour[i]), to.map_point(contour[next]));
+            if middle(at.x, to.x) {
+                moved[i].x = contour[i].x - least.x;
+                moved[next].x = contour[next].x - least.x;
+            }
+            if middle(at.y, to.y) {
+                moved[i].y = contour[i].y - least.y;
+                moved[next].y = contour[next].y - least.y;
+            }
+        }
+        out.add_polygon(&moved, true);
+    }
+    out.detach()
+}
+
 /// `path` with no more detail than `tolerance` shows: segments shorter
 /// than it, and curves within it of a line, as lines, or left out
 fn coarse(path: &Path, tolerance: f32) -> Path {
@@ -2325,7 +2365,9 @@ impl<'a> Drawer<'a> {
             path.set_is_volatile(true);
         }
         if self.hard {
-            return flat(&path, self.device_scale());
+            let mut to = self.ctm();
+            to.post_scale((self.px, self.px), None);
+            return off_middles(&flat(&path, self.device_scale()), &to);
         }
         path
     }
@@ -3228,7 +3270,7 @@ impl<'a> Drawer<'a> {
                 if own {
                     picture = laid.spread(&picture, scale, images)?;
                 }
-                let image = fine.and_then(|scale| draw::tile_image(&picture, tile, scale, images, false));
+                let image = fine.and_then(|scale| draw::tile_image(&picture, tile, scale, images));
                 let mut patterns = self.tree.patterns.lock().unwrap();
                 // Images of it at other scales go, but the last few used, as a
                 // zoom's soon back to them, or other nodes have it at those
@@ -3607,16 +3649,16 @@ impl Pattern {
     }
 
     /// Texels a unit of the image `tile` is drawn into where it's shown at
-    /// `px` pixels a unit: 2 a pixel but 16 across all of its source at
-    /// least, as Figma's, or fewer where that's too big, or None where that's
-    /// still too big
+    /// `px` pixels a unit: 2 a pixel but 16 along the longer side
+    /// of all of its source at least, as Figma's, or fewer where that's too
+    /// big, or None where that's still too big
     pub fn texels(&self, px: f32) -> Option<f32> {
         // Zooms a hair apart have the same
         let scale = (((px * 2.0).log2() * 4096.0).round() / 4096.0).exp2();
         let all = self.all();
         let area = |rect: &Rect| rect.width() * rect.height();
         let biggest = if self.past && area(&all) > area(&self.tile) { all } else { self.tile };
-        draw::tile_scale(biggest, scale.max(16.0 / all.width().min(all.height())))
+        draw::tile_scale(biggest, scale.max(16.0 / all.width().max(all.height())))
     }
 
     /// Texels a unit of its tile's image where it's `past`, shown at `px`
@@ -3651,7 +3693,7 @@ impl Pattern {
     /// that into its tile
     fn spread(&self, picture: &Picture, scale: f32, images: bool) -> Option<Picture> {
         let all = self.all();
-        let (image, _) = draw::tile_image(picture, Rect::from_size(all.size()), scale, images, true)?;
+        let (image, _) = draw::tile_image(picture, Rect::from_size(all.size()), scale, images)?;
         let mut recorder = PictureRecorder::new();
         let canvas = recorder.begin_recording(self.tile, false);
         for (x, y) in self.copies(self.tile) {
