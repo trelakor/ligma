@@ -10,7 +10,7 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use super::super::super::rt::IdMap;
-use super::super::{PASSES, UPLOADED_HERE};
+use super::super::{HOLDS, PASSES, UPLOADED_HERE};
 use super::stage::{Till, FETCHES, PACE};
 use super::{open, Look};
 
@@ -1088,11 +1088,19 @@ fn heap() {
                 scope.spawn(|| {
                     let mut peak = (0, Vec::new());
                     let mut highest = (0, String::new(), Vec::new());
+                    let (began, mut said) = (Instant::now(), Instant::now());
+                    let each = std::env::var_os("LIGMA_VISUAL_EACH").is_some();
                     while !stop.load(Ordering::Relaxed) {
                         let private = private();
                         most.fetch_max(private, Ordering::Relaxed);
                         if private > highest.0 + (16 << 20) {
-                            highest = (private, kinds(recording), if counting { pages() } else { Vec::new() });
+                            let at = began.elapsed().as_secs_f64();
+                            highest = (private, format!("at {at:.2} s, on the GPU {:?}, {}", super::opening::used(), kinds(recording)), if counting { pages() } else { Vec::new() });
+                        }
+                        if each && said.elapsed() > Duration::from_millis(200) {
+                            said = Instant::now();
+                            let images = [&HOLDS[0], &super::zooming::COMING].map(|held| held.load(Ordering::Relaxed) >> 20);
+                            println!("  {:.2} s: on the GPU {:?}, images there and not taken in yet {images:?}, {}", began.elapsed().as_secs_f64(), super::opening::used(), kinds(recording).split(", apart the").next().unwrap());
                         }
                         if counting && held() > peak.0 + (2 << 20) {
                             peak = (held(), now());
