@@ -236,7 +236,14 @@ fn attach_images(changes: &mut Value, left: &mut usize) -> Result<(), String> {
 fn read_file(path: &std::path::Path, most: usize) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     use std::path::{Component, Prefix};
-    if matches!(path.components().next(), Some(Component::Prefix(prefix)) if !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))) {
+    let elsewhere = match path.components().next() {
+        Some(Component::Prefix(prefix)) => !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)),
+        // Windows takes \\\\host and \??\UNC\host for network paths too, which
+        // Rust sees no prefix in
+        Some(Component::RootDir) => cfg!(windows) && path.to_string_lossy()[1..].starts_with(['\\', '/', '?']),
+        _ => false,
+    };
+    if elsewhere {
         return Err(std::io::Error::other("it isn't on this computer"));
     }
     if !std::fs::metadata(path)?.is_file() {
@@ -443,7 +450,9 @@ mod tests {
         #[cfg(unix)]
         assert!(attach("/dev/zero".as_ref(), 100).contains("isn't a file"));
         #[cfg(windows)]
-        assert!(attach(r"\\\\host\share\a.png".as_ref(), 100).contains("isn't on this computer"));
+        for path in [r"\\host\share\a.png", "//host/share/a.png", r"\\\host\share\a.png", r"\\\\host\share\a.png", r"\\?\UNC\host\share\a.png", r"\??\UNC\host\share\a.png", r"\\.\pipe\a.png"] {
+            assert!(attach(path.as_ref(), 100).contains("isn't on this computer"), "{path}");
+        }
         std::fs::remove_dir_all(folder).unwrap();
     }
 
