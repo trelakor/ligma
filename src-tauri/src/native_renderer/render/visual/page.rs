@@ -374,7 +374,12 @@ impl Page {
 
     /// The paints there were at first of one color each
     pub fn solid(&self) -> HashSet<u32> {
-        (0..self.paints.len()).filter(|&at| self.value("paint", &self.paints[at]).get("type").map(Value::str) == Some("SOLID")).map(|at| at as u32).collect()
+        self.painted("SOLID").into_iter().collect()
+    }
+
+    /// The paints there are of `kind`
+    pub fn painted(&self, kind: &str) -> Vec<u32> {
+        (0..self.paints.len()).filter(|&at| self.value("paint", &self.paints[at]).get("type").map(Value::str) == Some(kind)).map(|at| at as u32).collect()
     }
 
     /// Another path, `like` one but for what `change` does to it

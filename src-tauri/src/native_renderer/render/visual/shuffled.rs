@@ -501,6 +501,79 @@ mod images_any_time {
     arriving! { images photos pictures invented_clear outlines silhouettes masks past fading emoji glass_layers skewed seams mixed shaders grain }
 }
 
+/// Something filled with an image filled with another of the page's: what it
+/// is, and what's sent of it
+fn swapped(page: &mut Page, random: &mut Random) -> Option<(String, Vec<u8>)> {
+    let images = page.painted("IMAGE");
+    let first = |node: &Fields| Some(node.get("geometry")?.get("paintIndices")?.items().first()?.num()? as u32);
+    let filled: Vec<u32> = page.within(page.root).into_iter().filter(|id| first(&page.node(*id)).is_some_and(|paint| images.contains(&paint))).collect();
+    let (id, paint) = (random.of(&filled)?, random.of(&images)?);
+    Some((format!("node {id} filled with image {paint}"), page.edit(&[id], |_, _, node| node.set_paint(paint))))
+}
+
+/// Images come at any moment as what they fill is deleted, changed, undone
+/// and filled with others, and what's shown then is as if opened like that
+#[test]
+fn images_come_as_edited() {
+    super::close();
+    let mut off = Vec::new();
+    for (name, seed) in [("images", 1), ("photos", 2), ("masks", 3), ("pictures", 4)] {
+        let fixture = Fixture::open(&data().join(format!("scenes/{name}.zip")));
+        let mut random = Random::seeded(seed);
+        let look = Look::new(0.0, 0.0, 1.0, (820, 720));
+        let mut stage = Stage::open(&fixture, true, None);
+        for time in 0..4 {
+            stage.forget();
+            stage.images.hold(true);
+            PACE.store([0, 4, 15][random.below(3)], Ordering::Relaxed);
+            let mut edited = Edited::new(Page::read(&fixture.frames[0]));
+            stage.tab(&format!("edited {time}")).send(&edited.page.whole(), |header| look.put(header));
+            let since = Instant::now();
+            while stage.images.requests.queue.lock().unwrap().is_empty() && since.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            let (mut done, mut held) = (Vec::new(), true);
+            for _ in 0..6 {
+                match random.below(5) {
+                    0 | 1 => {
+                        held = !held;
+                        stage.images.hold(held);
+                        done.push(if held { "held" } else { "coming" }.to_string());
+                    }
+                    2 => {
+                        stage.lessen();
+                        done.push("made smaller".into());
+                    }
+                    _ => {}
+                }
+                let before = edited.page.clone();
+                let sent = match random.below(2) {
+                    0 => swapped(&mut edited.page, &mut random).inspect(|_| edited.past.push(before)),
+                    _ => edited.change(&before, &mut random),
+                };
+                if let Some((what, sent)) = sent {
+                    done.push(what);
+                    stage.send(&sent, |header| look.put(header));
+                }
+                std::thread::sleep(Duration::from_millis(random.below(3) as u64 * 15));
+            }
+            stage.images.hold(false);
+            let shown = stage.still();
+            PACE.store(0, Ordering::Relaxed);
+            assert_eq!(stage.refused(), 0, "{name} {time}: frames weren't taken in, after {done:?}");
+            stage.tab(&format!("opened {time}")).send(&edited.page.whole(), |header| look.put(header));
+            let expected = stage.still();
+            let apart = shown.coarse().apart(&expected.coarse(), LINE);
+            println!("shuffled::{name} {time} edited as images come: {apart}, after {done:?}");
+            if !apart.within(&ALLOW) {
+                let seen = left(&format!("shuffled::{name} {time} edited as images come"), &[("shown", &shown), ("opened like that", &expected)], &format!("{apart}, after {done:?}"));
+                off.push(format!("{name} {time}: {apart}, after {done:?}\n  see {}", seen.display()));
+            }
+        }
+    }
+    assert!(off.is_empty(), "{}", off.join("\n"));
+}
+
 #[test]
 #[ignore]
 fn images_longer() {
