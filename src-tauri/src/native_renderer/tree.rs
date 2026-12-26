@@ -3133,7 +3133,7 @@ impl<'a> Drawer<'a> {
     }
 
     /// A pattern fill: its source drawn into a tile, which repeats
-    fn pattern(&mut self, paint: &rt::Paint, w: f32, h: f32) -> Option<skia_safe::Shader> {
+    pub(super) fn pattern(&mut self, paint: &rt::Paint, w: f32, h: f32) -> Option<skia_safe::Shader> {
         let laid = Pattern::laid(paint)?;
         let ctm = self.ctm();
         let px = self.px * ctm.scale_x().hypot(ctm.skew_y()) * laid.factor;
@@ -3189,8 +3189,15 @@ impl<'a> Drawer<'a> {
                 inner.patterns = self.patterns + 1;
                 inner.aa = self.aa;
                 inner.hard = hard.is_some();
+                // Figma draws it into a texture of the tile, so none of it's in
+                // the rows or columns moved beside it. Only where some would
+                // be, as a cut at a part of a pixel shows as a line
+                let past = self.tree.info(source).bounds.is_none_or(|bounds| !skia_safe::Contains::contains(&Rect::from_xywh(frame.left, frame.top, laid.tile.width(), laid.tile.height()).with_outset((0.01, 0.01)), bounds));
                 for &(x, y) in placements {
                     canvas.save();
+                    if past && placements.len() > 1 {
+                        canvas.clip_rect(Rect::from_xywh(x, y, laid.tile.width(), laid.tile.height()), None, false);
+                    }
                     canvas.translate((x - frame.left, y - frame.top));
                     inner.draw(source);
                     canvas.restore();

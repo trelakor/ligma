@@ -923,6 +923,37 @@ const SCENES = {
     });
   },
 
+  // Patterns of what reaches past its frame, which is cut at the tile's edges
+  // rather than drawn over the rows or columns beside it, and small ones, of
+  // plain shapes and of images, which are drawn another way
+  async past() {
+    const p = figma.currentPage, ink = solid(0.1, 0.2, 0.6);
+    const photo = await picture(80, 80);
+    let made = 0;
+    const tile = (more, of = ink) => {
+      const source = frame(p, 2000 + made++ * 80, 0, 24, 24, solid(1, 0.95, 0.85), { clipsContent: false });
+      oval(source, 2, 4, 16, 16, of);
+      rect(source, 18, 9, 14, 6, solid(0.9, 0.4, 0.2));
+      rect(source, 9, 18, 6, 14, solid(0.1, 0.6, 0.3));
+      group([source]);
+      return (x, y, p) => rect(p, x, y, 140, 120).setFillsAsync([{ type: "PATTERN", sourceNodeId: source.id, tileType: "RECTANGULAR", scalingFactor: 1, spacing: { x: 0, y: 0 }, horizontalAlignment: "START", ...more }]);
+    };
+    const rows = { tileType: "HORIZONTAL_HEXAGONAL" }, columns = { tileType: "VERTICAL_HEXAGONAL" }, close = { spacing: { x: -0.25, y: -0.25 } };
+    const cases = {};
+    for (const [name, of] of Object.entries({ shapes: ink, image: image(photo) })) {
+      Object.assign(cases, {
+        [`${name}, rows`]: tile(rows, of),
+        [`${name}, columns`]: tile(columns, of),
+        [`${name}, rows apart`]: tile({ ...rows, spacing: { x: 0.3, y: 0.3 } }, of),
+        [`${name}, rows closer`]: tile({ ...rows, ...close }, of),
+        [`${name}, columns closer`]: tile({ ...columns, ...close }, of),
+        [`${name}, small`]: tile({ scalingFactor: 0.06 }, of),
+        [`${name}, small rows`]: tile({ ...rows, scalingFactor: 0.03 }, of),
+      });
+    }
+    await cells(cases);
+  },
+
   // What shares an edge meets without a line of what's under it, which
   // `seams.rs` looks for at many zooms
   async seams() {

@@ -13,10 +13,14 @@ use windows::Win32::Graphics::Direct3D12::*;
 use super::super::super::committed;
 use super::super::super::draw::{pattern_shader, Img, Kit, BOX, SMOOTHED};
 use super::super::super::present::Device;
+use super::super::super::rt;
 use super::super::super::shader_cache::{ASKED_NS, KEEPS};
+use super::super::super::tree::{Drawer, Frame, Tree};
 use super::super::super::validation;
 use super::super::super::vello::{start, Kept, Plan, Vello};
 use super::super::Gpu;
+use super::picture::Picture;
+use super::stage::Fixture;
 
 /// Something asked wrong of the device of any thread is heard of: Skia's,
 /// which the present thread and what copies images have too, Vello's and
@@ -72,6 +76,43 @@ impl Behind {
         unsafe { self.0.Signal(1) }.unwrap();
         let _ = gpu.context.flush_submit_and_sync_cpu();
         validation::EXPECTED.lock().unwrap().take().unwrap()
+    }
+}
+
+/// None of a tile's in the rows or columns moved beside it, as Figma draws it
+/// into a texture that repeats, whether Skia has it as an image or as the
+/// picture it's kept as where there are images in it
+#[test]
+fn pattern_kept_to_its_tile() {
+    let fixture = Fixture::open(&super::data().join("scenes/patterns.zip"));
+    let mut tree = Tree::new(rt::Schema::bundled());
+    for frame in &fixture.frames {
+        tree.apply(&Frame::parse(frame.clone()).unwrap()).unwrap();
+    }
+    let paints = tree.forest.nodes.values().filter_map(|node| node.geometry.as_ref()).flat_map(|geometry| &geometry.paints);
+    let plain = paints.into_iter().find(|paint| paint.kind == Some(rt::PaintType::Pattern)).unwrap();
+    let (images, kit) = (HashMap::new(), Kit::new());
+    for kind in [rt::PatternTileType::HorizontalHexagonal, rt::PatternTileType::VerticalHexagonal] {
+        // Its source is a third wider and higher than its tile
+        let paint = rt::Paint { pattern_spacing: Some([-0.25, -0.25]), pattern_scale: Some(1.0), pattern_tile_type: Some(kind), ..(**plain).clone() };
+        let [picture, image] = [false, true].map(|texels| {
+            let mut surface = skia_safe::surfaces::raster_n32_premul((360, 360)).unwrap();
+            let canvas = surface.canvas();
+            canvas.scale((5.0, 5.0));
+            let mut drawer = Drawer::new(&tree, &images, &kit, canvas, 1.0);
+            drawer.aa = texels;
+            let shader = drawer.pattern(&paint, 72.0, 72.0).unwrap();
+            canvas.draw_paint(skia_safe::Paint::default().set_shader(shader));
+            let (row, mut rgba) = (360 * 4, vec![0; 360 * 360 * 4]);
+            let info = skia_safe::ImageInfo::new((360, 360), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
+            assert!(surface.read_pixels(&info, &mut rgba, row, (0, 0)));
+            Picture { width: 360, height: 360, rgba }
+        });
+        // More than an edge that's smoothed in one alone is
+        let apart = picture.apart(&image, 128);
+        if apart.pixels > 100 {
+            super::fail(&format!("checks::pattern_kept_to_its_tile {kind:?}"), &[("picture", &picture), ("image", &image)], &format!("{} pixels apart", apart.pixels));
+        }
     }
 }
 
