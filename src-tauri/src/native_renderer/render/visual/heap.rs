@@ -88,12 +88,15 @@ struct Line {
     address: u64,
 }
 
-/// Only blocks at least this big are noted, as LIGMA_VISUAL_OVER says
+/// Only the heaps' blocks at least this big are noted, as LIGMA_VISUAL_OVER
+/// says, and nothing of what the GPU's driver takes, as finding that goes
+/// over all of the process's memory each time, which made an opening take
+/// over three times as long and hold less at once
 static OVER: LazyLock<usize> = LazyLock::new(|| std::env::var("LIGMA_VISUAL_OVER").ok().and_then(|over| over.parse().ok()).unwrap_or(0));
 
 /// Of every this many bytes a thread allocates, one place is found, or as
 /// many as LIGMA_VISUAL_EVERY says
-static EVERY: LazyLock<usize> = LazyLock::new(|| std::env::var("LIGMA_VISUAL_EVERY").ok().and_then(|every| every.parse().ok()).unwrap_or(4096));
+static EVERY: LazyLock<usize> = LazyLock::new(|| std::env::var("LIGMA_VISUAL_EVERY").ok().and_then(|every| every.parse().ok()).unwrap_or(if *OVER > 0 { 1 << 19 } else { 4096 }));
 const DEEP: usize = 48;
 /// Past when images are made smaller at rest
 const RESTS: Duration = Duration::from_secs(11);
@@ -130,14 +133,27 @@ fn shard(at: usize) -> &'static Mutex<IdMap<usize, Held>> {
     &HELD[(at >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56]
 }
 
+/// Bytes of all that's held, as adding up `ALL` goes over 27 MB, which takes
+/// what everything else works on out of the processor's caches
+static TOTAL: AtomicI64 = AtomicI64::new(0);
+
+/// Whether anything noted has been where these are, by a part of their hash:
+/// most of what's let go of wasn't, and needn't be looked for
+static NOTED: [AtomicBool; 1 << 18] = [const { AtomicBool::new(false) }; 1 << 18];
+
+fn noted(at: usize) -> &'static AtomicBool {
+    &NOTED[(at >> 4).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 46]
+}
+
 fn count(place: u32, count: i64, bytes: i64) {
+    TOTAL.fetch_add(bytes, Ordering::Relaxed);
     let place = &ALL[place as usize];
     place.count.fetch_add(count, Ordering::Relaxed);
     place.bytes.fetch_add(bytes, Ordering::Relaxed);
 }
 
 fn gone(at: usize) {
-    if at == 0 || !ON.load(Ordering::Relaxed) || WITHIN.replace(true) {
+    if at == 0 || !ON.load(Ordering::Relaxed) || !noted(at).load(Ordering::Relaxed) || WITHIN.replace(true) {
         return;
     }
     if let Some(held) = shard(at).lock().unwrap().remove(&at) {
@@ -153,9 +169,11 @@ fn took(at: usize, size: usize) {
     }
     // Let go of by what isn't counted
     gone(at);
-    WITHIN.set(true);
-    GONE.lock().unwrap().remove(&at);
-    WITHIN.set(false);
+    if noted(at).load(Ordering::Relaxed) {
+        WITHIN.set(true);
+        GONE.lock().unwrap().remove(&at);
+        WITHIN.set(false);
+    }
     let since = SINCE.get() + size;
     if since < *EVERY {
         SINCE.set(since);
@@ -181,6 +199,7 @@ fn took(at: usize, size: usize) {
     }
     let held = Held { place: place as u32, count: (since / size.max(1)).max(1) as u32, bytes: since as u64 };
     count(held.place, held.count as i64, held.bytes as i64);
+    noted(at).store(true, Ordering::Relaxed);
     shard(at).lock().unwrap().insert(at, held);
     WITHIN.set(false);
 }
@@ -596,7 +615,7 @@ fn hook() {
         kernel::<8> as *const () as usize, kernel::<9> as *const () as usize, kernel::<10> as *const () as usize, kernel::<11> as *const () as usize,
     ];
     let win32u = unsafe { GetModuleHandleA(c"win32u.dll".as_ptr().cast()) };
-    for ((name, real), hooked) in KERNEL.iter().zip(&KERNEL_REAL).zip(kernel) {
+    for ((name, real), hooked) in KERNEL.iter().zip(&KERNEL_REAL).zip(kernel).filter(|_| *OVER == 0) {
         let at = if win32u.is_null() { 0 } else { unsafe { GetProcAddress(win32u, name.as_ptr().cast()) } };
         if at != 0 && real.load(Ordering::Relaxed) == 0 && !unsafe { reroute(at as *mut u8, real, hooked) } {
             println!("heap: {name:?} isn't as expected, so what it takes is put down to others");
@@ -604,7 +623,11 @@ fn hook() {
     }
     let pages = [(NT_ALLOC.load(Ordering::Relaxed), nt_alloc as *const () as usize), (NT_FREE.load(Ordering::Relaxed), nt_free as *const () as usize), (NT_ALLOC_EX.load(Ordering::Relaxed), nt_alloc_ex as *const () as usize)];
     for module in modules().into_iter().filter(|module| *module != own[2]) {
-        let ours = if own.contains(&module) { &pages[..] } else { &ours[..] };
+        let ours = match own.contains(&module) {
+            true if *OVER > 0 => continue,
+            true => &pages[..],
+            false => &ours[..],
+        };
         unsafe {
             let u32_at = |at: usize| module.add(at).cast::<u32>().read_unaligned() as usize;
             let optional = u32_at(0x3c) + 24;
@@ -924,7 +947,7 @@ pub(super) fn now() -> Vec<(usize, i64, i64)> {
 }
 
 fn held() -> i64 {
-    ALL.iter().map(|place| place.bytes.load(Ordering::Relaxed)).sum()
+    TOTAL.load(Ordering::Relaxed)
 }
 
 /// Who had what's free amid the small blocks of the process's heap last, and
