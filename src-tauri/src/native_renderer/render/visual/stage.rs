@@ -183,7 +183,7 @@ pub struct Images {
 }
 
 impl Images {
-    fn idle(&self) -> bool {
+    pub fn idle(&self) -> bool {
         *self.held.lock().unwrap() || (self.busy.load(Ordering::SeqCst) == 0 && self.requests.queue.lock().unwrap().is_empty())
     }
 

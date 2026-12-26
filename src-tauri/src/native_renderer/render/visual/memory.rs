@@ -903,6 +903,50 @@ fn images_of_shaders_come_first() {
     });
 }
 
+/// Shaders put off as others run keep the images they're to run on, though
+/// there's no room for them. Let go of as they waited their turn, those were
+/// fetched, decoded and copied to the GPU again for each few that ran, most of
+/// what a file fetched as it opened
+#[test]
+fn shaders_put_off_keep_their_images() {
+    if super::software() {
+        return;
+    }
+    let test = "memory::shaders_put_off_keep_their_images";
+    let look = Look::new(-10.0, -10.0, 0.05, (1100, 900));
+    let _budget = Budget::of(256 << 10);
+    open("scenes/shaders", true, |open| {
+        open.stage.forget();
+        open.stage.images.hold(true);
+        let stage = open.start(look);
+        let until = Instant::now() + Duration::from_secs(20);
+        while left(stage, "effects waiting") == 0 {
+            assert!(Instant::now() < until, "{test}: no shader waited");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        INPUTS_HELD.store(true, Ordering::SeqCst);
+        LATER_HELD.store(true, Ordering::SeqCst);
+        stage.images.hold(false);
+        // Those that run on what others draw wait on
+        let until = Instant::now() + Duration::from_secs(20);
+        while left(stage, "effects to run later") == 0 || !stage.images.idle() {
+            assert!(Instant::now() < until, "{test}: no shader was put off");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(1000));
+        let (later, asked) = (left(stage, "effects to run later"), stage.images.asked.load(Ordering::SeqCst));
+        INPUTS_HELD.store(false, Ordering::SeqCst);
+        LATER_HELD.store(false, Ordering::SeqCst);
+        down_to(stage, "effects to run later", 0);
+        down_to(stage, "effects waiting", 0);
+        down_to(stage, "effects' runs", 0);
+        let again = stage.images.asked.load(Ordering::SeqCst) - asked;
+        println!("{test}: {later} shaders put off, {again} images asked for once their turn came");
+        assert_eq!(again, 0, "{test}: images were let go of as {later} shaders waited their turn on them");
+    });
+}
+
 /// Shaders draw the same whichever copy of their images is here first: none,
 /// the smallest, or as big as they come, for something close up. Each runs
 /// once, not on a small copy and again on the one it takes

@@ -7789,6 +7789,21 @@ impl Painter {
         self.effects_waiting.extend(again);
     }
 
+    /// The effects that wait to run, for images or for others to run first
+    fn yet_to_run(&self) -> std::collections::HashSet<&str> {
+        self.effects_waiting.iter().map(|(waiting, ..)| waiting.as_str()).chain(self.effects_later.iter().map(|(later, _)| later.as_str())).collect()
+    }
+
+    /// The images effects yet to run take, those they wait for and those they
+    /// have. Were one's to go as the others it waits on come, it'd never run,
+    /// and as it waits for its turn, they'd be fetched, decoded and copied to
+    /// the GPU all over again
+    fn yet_to_run_on(&self) -> std::collections::HashSet<String> {
+        let yet_to_run = self.yet_to_run();
+        let had = yet_to_run.into_iter().filter_map(|effect| self.effect_images.get(effect)).flat_map(|on| on.images.iter().map(|(key, _)| key));
+        self.effects_waiting.iter().flat_map(|(.., on)| on).chain(had).cloned().collect()
+    }
+
     /// Runs again the effects that waited on image `key`, which may itself
     /// be another node's effects
     fn wake_effects(&mut self, key: &str) {
@@ -8398,10 +8413,10 @@ impl Painter {
         // Past the budget not once they've run, as they take them at their
         // full size however far out the view is, a file's worth of them each
         // time it's opened. They're had again first if they do run again
-        let ran = |effect: &str, on: &EffectImages| (budget == 0 || on.at.elapsed() >= if on.again { NEEDED_FOR } else { RAN_ONCE_FOR }) && !self.effects_waiting.iter().any(|(waiting, ..)| waiting == effect);
-        // What effects yet to run take, or one's images would go as the
-        // others it waits on come, and it'd never run
-        let mut waited: std::collections::HashSet<String> = self.effects_waiting.iter().flat_map(|(.., on)| on).cloned().collect();
+        let yet_to_run = self.yet_to_run();
+        let ran = |effect: &str, on: &EffectImages| (budget == 0 || on.at.elapsed() >= if on.again { NEEDED_FOR } else { RAN_ONCE_FOR }) && !yet_to_run.contains(effect);
+        let yet_to_run_on = self.yet_to_run_on();
+        let mut waited = yet_to_run_on.clone();
         // And what those that have ran on, with how wide the view shows it,
         // as it is or through them, which ran at a pixel a unit
         let mut ran_on: HashMap<String, f64> = HashMap::new();
@@ -8472,7 +8487,7 @@ impl Painter {
         if total > budget {
             // Those not in view, needed longest ago (or never) first, and of
             // those the biggest
-            let can_go = |key: &String, img: &Img| !key.starts_with(RENDER) && !in_view.contains(key.as_str()) && !((soon || budget == 0 || key.starts_with(EFFECT)) && need.contains_key(key.as_str())) && (budget == 0 || needed(key) == 0.0) && img.image.width().max(img.image.height()) > PLACEHOLDER;
+            let can_go = |key: &String, img: &Img| !key.starts_with(RENDER) && !yet_to_run_on.contains(key) && !in_view.contains(key.as_str()) && !((soon || budget == 0 || key.starts_with(EFFECT)) && need.contains_key(key.as_str())) && (budget == 0 || needed(key) == 0.0) && img.image.width().max(img.image.height()) > PLACEHOLDER;
             // What custom effects drew is kept under more than one key: a
             // texture kept under keys still in use stays as it is, and one
             // let go is let go under each, or making it smaller under one
@@ -8846,6 +8861,7 @@ impl Painter {
         // `Gpu::flush`)
         let mut from: Vec<Image> = Vec::new();
         let mut sheet = None;
+        let yet_to_run_on = self.yet_to_run_on();
         let mut smaller = smaller.into_iter();
         while let Some((key, width, forced)) = smaller.next() {
             // A few milliseconds' worth a pass, the rest at the next
@@ -8860,7 +8876,7 @@ impl Painter {
             }
             // Nor one effects wait to have bigger, which on its way would be
             // taken for one of a view gone by, and they'd never run
-            if self.effects_waiting.iter().any(|(.., on)| on.contains(&key)) {
+            if yet_to_run_on.contains(&key) {
                 continue;
             }
             let Some(img) = self.images.get(&key) else { continue };
@@ -10534,6 +10550,9 @@ impl Painter {
                 // Nor does it run on copies smaller than it takes, as an
                 // image's thumbnail drew, to run again once those come
                 images.extend(others(sharp).into_iter().filter(|(image, _)| !self.failed.contains_key(image)));
+                // Those it waits for are its too, kept from when they come till
+                // it runs, which others may put off
+                used.extend(images.iter().cloned());
                 self.effect_images.insert(key.to_string(), EffectImages { at: Instant::now(), again, images: used });
                 let images = if images.is_empty() && self.images.contains_key(key) { gone } else { images };
                 if !images.is_empty() {
