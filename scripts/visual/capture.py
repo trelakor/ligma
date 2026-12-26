@@ -137,7 +137,7 @@ class Tab:
 
     def done(self):
         self.p.eval(UNTAP)
-        self.p.eval("""const [id, c, z] = %s; const page = figma.root.children.find((c) => c.name === '__visual');
+        self.p.eval(js("lib.js") + """await tidy(); const [id, c, z] = %s; const page = figma.root.children.find((c) => c.name === '__visual');
 await figma.setCurrentPageAsync(await figma.getNodeByIdAsync(id)); page?.remove(); figma.viewport.center = c; figma.viewport.zoom = z; figma.currentPage.selection = []; return 1""" % json.dumps(self.was))
 
     def take(self):

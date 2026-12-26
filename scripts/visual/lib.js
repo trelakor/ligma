@@ -148,6 +148,12 @@ const card = (parent, x, y, w = 200, h = 120, hue = 0) => {
   return f;
 };
 
+// What an edit makes that's the whole file's and not a page's
+const tidy = async () => {
+  const made = [...figma.root.children.filter((p) => p.name === "__visual too"), ...(await figma.getLocalPaintStylesAsync()), ...(await figma.getLocalTextStylesAsync()), ...(await figma.getLocalEffectStylesAsync()), ...(await figma.variables.getLocalVariableCollectionsAsync())];
+  for (const n of made) if (n.name.startsWith("__visual")) n.remove();
+};
+
 // A page of their own, emptied
 const start = async () => {
   await figma.loadAllPagesAsync?.();
@@ -158,6 +164,7 @@ const start = async () => {
   }
   await figma.setCurrentPageAsync(page);
   for (const n of [...page.children]) n.remove();
+  await tidy();
   page.backgrounds = solid(0.93, 0.93, 0.95);
   figma.currentPage.selection = [];
   for (const style of ["Regular", "Medium", "Semi Bold", "Bold", "Italic", "Thin", "Black"]) await figma.loadFontAsync({ family: "Inter", style });
