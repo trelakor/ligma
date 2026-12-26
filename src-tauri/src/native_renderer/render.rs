@@ -1306,10 +1306,22 @@ const PATCHES: usize = 24;
 const MERGED_MOST: usize = 128;
 /// Most units drawn again exactly in a patch of the whole view
 const PATCH_UNITS: usize = 160;
-/// Vello patches of the whole view are on a grid of this many pixels from
-/// its corner, as blurs drawn smaller and back come out a little otherwise
-/// from elsewhere
+/// Vello patches of the whole view, and its corner, are on a grid of this
+/// many pixels, which tiles are on too: Vello cuts edges where its squares of
+/// 16 pixels meet, which puts the odd one off by a sample from elsewhere, and
+/// blurs drawn smaller and back come out a little otherwise
 const PATCH_GRID: i32 = 64;
+
+/// Where on the grid the whole view starts, and how long it is, for one `from`
+/// one pixel `to` another with the `view` in it, as near as it can and still
+/// have all of that. As long wherever it is, in steps, so the texture of one
+/// is used again for the next
+fn whole_along(from: i32, to: i32, view: (i32, i32)) -> (i32, i32) {
+    let step = |size: i32| (size + 127) / 128 * 128;
+    let near = (from + PATCH_GRID / 2).div_euclid(PATCH_GRID) * PATCH_GRID;
+    let start = if near <= view.0 { near } else { from.div_euclid(PATCH_GRID) * PATCH_GRID };
+    (start, step(to - from).max(step(view.1 - start)))
+}
 
 /// An image on the GPU once, with its mipmaps, and outside Skia's cache:
 /// left to the cache, layers drawn in a frame push images out, and each is
@@ -3729,9 +3741,9 @@ impl Painter {
         let area = self.ahead(Rect::from_xywh(ox as f32 / px, oy as f32 / px, width as f32 / px, height as f32 / px), lag);
         let area = area.with_outset((area.width() / 16.0, area.height() / 16.0));
         let (ox, oy, width, height) = {
-            let (left, top) = ((area.left * px).floor() as i32, (area.top * px).floor() as i32);
-            let step = |size: i32| (size + 127) / 128 * 128;
-            (left, top, step((area.right * px).ceil() as i32 - left), step((area.bottom * px).ceil() as i32 - top))
+            let (left, width) = whole_along((area.left * px).floor() as i32, (area.right * px).ceil() as i32, (ox, ox + width));
+            let (top, height) = whole_along((area.top * px).floor() as i32, (area.bottom * px).ceil() as i32, (oy, oy + height));
+            (left, top, width, height)
         };
         let view_area = Rect::from_xywh(ox as f32 / px, oy as f32 / px, width as f32 / px, height as f32 / px);
         // Blurs draw what's behind them in scenes of their own, so none is

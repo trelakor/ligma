@@ -8,6 +8,7 @@ use std::time::Duration;
 use crate::native_renderer::effects::HELD;
 use crate::native_renderer::validation::EXPECTED;
 
+use super::super::{whole_along, PATCH_GRID};
 use super::picture::Picture;
 use super::stage::{Stage, Till, CODE_ASKED};
 use super::{approved, check, fail, open, Allow, Look, Open};
@@ -272,6 +273,23 @@ macro_rules! edits {
             assert_eq!(super::recorded("edits"), tested, "tests/visual/edits has others than the tests do");
         }
     };
+}
+
+/// The whole view starts where tiles and patches can, has all of the view,
+/// and is as long wherever that is
+#[test]
+fn whole_view_on_the_grid() {
+    for shown in [40, 300, 512, 720, 1000, 1080, 1600, 2560, 3840] {
+        let spare = shown / 16;
+        let sizes: std::collections::HashSet<i32> = (-300..300)
+            .map(|at| {
+                let (start, size) = whole_along(at - spare, at + shown + spare, (at, at + shown));
+                assert!(start.rem_euclid(PATCH_GRID) == 0 && start <= at && start + size >= at + shown, "{start} and {size} for {shown} at {at}");
+                size
+            })
+            .collect();
+        assert!(sizes.len() == 1 || shown < 512, "{sizes:?} for {shown}");
+    }
 }
 
 edits! {
