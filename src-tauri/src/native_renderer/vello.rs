@@ -2472,8 +2472,9 @@ enum Filter {
     /// `space` is the glass's layer's, and `shape` what it's the shape of,
     /// where that's no rectangle, with all of where that is as `Kind::Blur`
     /// has its `area`. Where that's paths alone, `plain` is its node and the
-    /// matrix it's drawn by
-    Glass { space: Affine, look: GlassLook, angle: f64, shape: Option<(vello::Scene, Vec<Effect>)>, whole: kurbo::Rect, plain: Option<(Matrix, u32)> },
+    /// matrix it's drawn by. It's `past` its edge too where its mask may show
+    /// that
+    Glass { space: Affine, look: GlassLook, angle: f64, shape: Option<(vello::Scene, Vec<Effect>)>, whole: kurbo::Rect, plain: Option<(Matrix, u32)>, past: bool },
 }
 
 /// The most `t` makes of a distance of 1, along either axis
@@ -4910,7 +4911,8 @@ impl<'a> Encoder<'a> {
     fn glass(&mut self, node: &Node, id: u32, bounds: Rect) {
         let child = node.child;
         let (area, shape) = self.glass.take().map_or((bounds, None), |(area, shape)| (area, Some(shape)));
-        let whole = shape.and_then(|shape| self.tree.info(shape).bounds).unwrap_or(area);
+        let mask = shape.map(|shape| self.tree.info(shape));
+        let whole = mask.and_then(|mask| mask.bounds).unwrap_or(area);
         // Figma draws a shape of it only where something's under some of it,
         // and then all of it, lit and bending what's under it into where
         // nothing is, and a lit box wherever it is
@@ -4943,6 +4945,13 @@ impl<'a> Encoder<'a> {
             0 => look,
             deep => GlassLook { distance: deep as f32, intensity: 1.0, dispersion: 1.0, ..look },
         };
+        // A mask that's rough, soft or has a stroke outside shows glass past
+        // its edge
+        let edge = match ext.fill_index.or(shape).filter(|_| tree::glass_shaped(node)) {
+            Some(shape) => self.tree.info(shape).bounds,
+            None => Some(space.map_rect(Rect::from_wh(2.0 * look.half_size[0], 2.0 * look.half_size[1])).0),
+        };
+        let past = mask.is_none_or(|mask| mask.spreads) || !edge.is_some_and(|edge| skia_safe::Contains::contains(&edge.with_outset((0.01, 0.01)), whole));
         // All of the shape near what's shown, however little of it that is,
         // where it isn't a box with those corners
         let plain = shape.filter(|_| tree::glass_shaped(node)).map(|alpha| ext.fill_index.unwrap_or(alpha));
@@ -4965,7 +4974,7 @@ impl<'a> Encoder<'a> {
             kurbo::Rect::new(rect.left as f64, rect.top as f64, rect.right as f64, rect.bottom as f64)
         };
         let plain = plain.filter(|_| shape.as_ref().is_some_and(|(_, effects): &(_, Vec<Effect>)| effects.is_empty())).map(|shape| (m, shape));
-        let filter = Filter::Glass { space: affine(&Matrix::concat(&m, &space)), look, angle: number(ext.light_angle) as f64, shape, whole: in_frame(&whole), plain };
+        let filter = Filter::Glass { space: affine(&Matrix::concat(&m, &space)), look, angle: number(ext.light_angle) as f64, shape, whole: in_frame(&whole), plain, past };
         self.on_page = true;
         let radius = number(ext.blur_radius).max(0.0);
         #[cfg(test)]
@@ -5518,7 +5527,7 @@ impl<'a> Encoder<'a> {
                             let push = [l[0] * *push, l[1] * *push, l[2] * *push, l[3] * *push].map(|v| v as f32);
                             SlotEffect::Grain { to_effect: from_slot(space), frequency: *frequency, center: *center, push, clipped: *clipped, blurred: *blurred, octaves: *octaves }
                         }
-                        Filter::Glass { space, look, angle, .. } => {
+                        Filter::Glass { space, look, angle, past, .. } => {
                             let Some((out, to_out, under, _)) = lens else { return Err("glass with no slot".into()) };
                             let mut to_layer = (Affine::translate((-(out[0] as f64), -(out[1] as f64))) * to_out * *space).inverse().as_coeffs().map(|c| c as f32);
                             to_layer[4] -= look.half_size[0];
@@ -5531,7 +5540,7 @@ impl<'a> Encoder<'a> {
                             // Glass shows none of what it's over as it is, so where
                             // what's bent into it is see-through, it's the page
                             let page = plan.page.map_or([0.0; 4], |page| *page.as_array());
-                            SlotEffect::Glass(Glass { to_layer, to_slot: [c[0], c[1], c[2], c[3]].map(|v| v as f32), page, shape, look: GlassLook { light: [cos as f32, sin as f32], ..look.clone() }, nested: depth > 0, out, under })
+                            SlotEffect::Glass(Glass { to_layer, to_slot: [c[0], c[1], c[2], c[3]].map(|v| v as f32), page, shape, look: GlassLook { light: [cos as f32, sin as f32], ..look.clone() }, nested: depth > 0, past: *past, out, under })
                         }
                     };
                     let drawn_before = self.drawn.len();

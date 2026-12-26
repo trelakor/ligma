@@ -375,6 +375,8 @@ pub(super) struct Info {
     pub(super) on_page: bool,
     /// Has a custom effect, drawn as Figma's canvas draws it at its zoom
     custom: bool,
+    /// Has a blur or grain, which draw past what they're of
+    pub(super) spreads: bool,
     /// Has an image or video fill, or may
     pub images: bool,
     /// Has a plane drawn with a perspective
@@ -1282,7 +1284,7 @@ impl Tree {
         if let Some(info) = self.info.read().unwrap().get(&id).filter(|info| info.cut.is_none_or(|at| depth >= at)) {
             return *info;
         }
-        let none = Info { bounds: None, reach: None, count: 1, points: 0, blends: false, on_page: false, custom: false, images: false, perspective: false, seeps: false, alone: false, cut: None };
+        let none = Info { bounds: None, reach: None, count: 1, points: 0, blends: false, on_page: false, custom: false, spreads: false, images: false, perspective: false, seeps: false, alone: false, cut: None };
         let Some(node) = self.forest.get(id).cloned() else {
             return none;
         };
@@ -1310,6 +1312,7 @@ impl Tree {
         let own = node.geometry.iter().chain(&node.fill_geometries).chain(&node.stroke_geometries).filter_map(|g| g.path.as_ref()).map(|path| path.outline.count_points() as u32).sum::<u32>();
         info.points = below.iter().fold(own, |points, info| points.saturating_add(info.points));
         info.custom = below.iter().any(|info| info.custom);
+        info.spreads = matches!(node.op, Op::Blur | Op::Grain | Op::CustomEffect | Op::CustomEffectFill) || below.iter().any(|info| info.spreads);
         info.on_page = below.iter().any(|info| info.on_page);
         info.perspective = below.iter().any(|info| info.perspective);
         let image = |paint: &std::sync::Arc<rt::Paint>| matches!(paint.kind, Some(PaintType::Image | PaintType::Video | PaintType::CustomEffect));

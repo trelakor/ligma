@@ -78,9 +78,10 @@ struct Glass {
     kind: u32,
     height_level: u32,
     edge_level: u32,
-    // Whether it's drawn into what another effect's made from, which keeps
-    // a pixel's colors only as far as it's there
-    nested: u32,
+    // 1 where it's drawn into what another effect's made from, which keeps
+    // a pixel's colors only as far as it's there, and 2 where it may show
+    // past its edge
+    ways: u32,
     // Where a shape blurred by how far in it bends, and by its bevel, are
     // in the work texture
     height: vec4<i32>,
@@ -800,7 +801,7 @@ fn through(b: Blur, g: Glass, here: vec2<f32>, bent: Bent) -> vec4<f32> {
     // Light's added to whatever it's drawn over, as Figma adds it, even
     // where nothing's under it. Where what it's drawn into keeps no more of
     // a pixel's colors than of the pixel, the light has to be there itself
-    if g.nested != 0u {
+    if (g.ways & 1u) != 0u {
         return vec4(c.rgb, max(c.a, max(c.r, max(c.g, c.b))));
     }
     return c;
@@ -821,23 +822,32 @@ fn to_edge(g: Glass, p: vec2<f32>) -> f32 {
 // Where it's bent and lit about the same at the pixel's corners, all inside
 // it, the pixel's middle is as all of it. The tile's pixels taken in 16
 // places are shared out between all of it, so it's no slower than as many
-// of its own are
+// of its own are. Past its edge, where none of it shows, nothing's worked out,
+// but for what's under a mask that shows it
 @compute @workgroup_size(16, 16)
 fn glass(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) groups: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>, @builtin(local_invocation_index) index: u32) {
     let a = at(wid, groups, lid);
     let g = glasses[a.blur.glass];
     let here = vec2<f32>(a.p) + 0.5;
-    let inside = a.ok && all(a.p < g.out.zw);
+    let ours = a.ok && all(a.p < g.out.zw);
+    var inside = ours;
     var edge = false;
     if inside {
         if g.kind < 2u {
             // A pixel's corners are no further than this from its middle
             let corner = 0.71 * length(g.to_layer.xy);
-            edge = to_edge(g, mat2x2(g.to_layer.xy, g.to_layer.zw) * here + g.to_layer_at) > -g.bevel - corner;
+            let d = to_edge(g, mat2x2(g.to_layer.xy, g.to_layer.zw) * here + g.to_layer_at);
+            edge = d > -g.bevel - corner;
+            // Two pixels, as what's turned is taken from between them
+            inside = d <= 3.0 * corner;
         } else {
-            edge = blurred(g.edge, g.edge_level, beveled(g, here)).a < 0.99;
+            let there = blurred(g.edge, g.edge_level, beveled(g, here)).a;
+            edge = there < 0.99;
+            inside = there > 0.0;
         }
     }
+    inside = inside || ours && (g.ways & 2u) != 0u;
+    edge = edge && inside;
     edges[index] = u32(edge);
     if index == 0u {
         atomicStore(&fine_count, 0u);
@@ -907,7 +917,7 @@ fn glass(@builtin(workgroup_id) wid: vec3<u32>, @builtin(num_workgroups) groups:
     took[index] = all;
     edges[index] = counted;
     workgroupBarrier();
-    if !inside {
+    if !ours {
         return;
     }
     if at_fine < 256u {
@@ -970,6 +980,8 @@ pub struct Glass {
     pub look: GlassLook,
     /// Whether it's drawn into what another effect's made from
     pub nested: bool,
+    /// Whether it may show past its edge
+    pub past: bool,
     /// The slot glass is worked out in, at the view's pixels, where it shows
     pub out: [i32; 4],
     /// From a pixel of `out` to one of the slot of what's under it, from
@@ -1050,9 +1062,9 @@ impl Effect {
             Self::Blur { page } => (0, vec![page]),
             Self::Noise { to_effect, frequency, center, kind, density, color, secondary, octaves } => (1 + *kind as u8, vec![to_effect, frequency, center, std::slice::from_ref(density), color, secondary, octaves]),
             Self::Grain { to_effect, frequency, center, push, clipped, blurred, octaves } => (8 + *clipped as u8 + 2 * *blurred as u8, vec![to_effect, frequency, center, push, octaves]),
-            Self::Glass(Glass { to_layer, to_slot, page, look, nested, .. }) => {
+            Self::Glass(Glass { to_layer, to_slot, page, look, nested, past, .. }) => {
                 let look = [&look.half_size[..], &look.radii, &look.smoothings, &look.light].into_iter().chain([&look.strength, &look.splay, &look.distance, &look.intensity, &look.bevel, &look.dispersion].map(std::slice::from_ref));
-                (16 + *nested as u8, [&to_layer[..], to_slot, page].into_iter().chain(look).collect())
+                (16 + *nested as u8 + 2 * *past as u8, [&to_layer[..], to_slot, page].into_iter().chain(look).collect())
             }
         };
         std::iter::once(kind as f32).chain(numbers.concat())
@@ -1377,7 +1389,7 @@ impl Blurrer {
                     infos.extend(v.to_le_bytes());
                 }
             }
-            if let Effect::Glass(Glass { to_layer, to_slot, page, look, shape, nested, out, under }) = &job.effect {
+            if let Effect::Glass(Glass { to_layer, to_slot, page, look, shape, nested, past, out, under }) = &job.effect {
                 let numbers = to_layer.iter().chain(&look.half_size).chain(to_slot).chain(&look.radii).chain(&look.smoothings).chain(&look.light);
                 for v in numbers.chain(&[look.strength, look.splay, look.distance, look.intensity, look.bevel, look.dispersion]) {
                     glasses.extend(v.to_le_bytes());
@@ -1385,7 +1397,7 @@ impl Blurrer {
                 let kind = if shape.is_some() { 2 } else { !look.even() as u32 };
                 let part = |i: usize| parts.get(i).zip(works.get(i)).map_or((0, [0; 4]), |((_, _, level), work)| (*level, *work));
                 let ((height_level, height), (edge_level, edge)) = (part(1), part(2));
-                for v in [kind, height_level, edge_level, *nested as u32].into_iter().chain(height).chain(edge) {
+                for v in [kind, height_level, edge_level, *nested as u32 + 2 * *past as u32].into_iter().chain(height).chain(edge) {
                     glasses.extend(v.to_le_bytes());
                 }
                 for v in page {
