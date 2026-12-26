@@ -270,6 +270,9 @@ fn pages_gone(pages: &mut std::collections::BTreeMap<usize, (usize, u32)>, from:
 unsafe extern "system" fn nt_alloc(process: Handle, at: *mut usize, zero: usize, size: *mut usize, kind: u32, protect: u32) -> i32 {
     let real: NtAlloc = unsafe { std::mem::transmute(NT_ALLOC.load(Ordering::Relaxed)) };
     let result = unsafe { real(process, at, zero, size, kind, protect) };
+    if result >= 0 {
+        unsafe { reserved(process, *at, *size, kind) };
+    }
     // MEM_COMMIT of its own process's
     if result >= 0 && kind & 0x1000 != 0 && process as isize == -1 && ON.load(Ordering::Relaxed) && !WITHIN.replace(true) {
         let (from, size) = unsafe { (*at, *size) };
@@ -282,6 +285,93 @@ unsafe extern "system" fn nt_alloc(process: Handle, at: *mut usize, zero: usize,
         WITHIN.set(false);
     }
     result
+}
+
+type NtAllocEx = unsafe extern "system" fn(Handle, *mut usize, *mut usize, u32, u32, *mut c_void, u32) -> i32;
+
+static NT_ALLOC_EX: AtomicUsize = AtomicUsize::new(0);
+
+/// What's reserved at once of 16 MB or more: where, how much and who by
+static RESERVED: Mutex<Vec<(usize, usize, u32)>> = Mutex::new(Vec::new());
+static RESERVES: AtomicBool = AtomicBool::new(false);
+
+unsafe fn reserved(process: Handle, at: usize, size: usize, kind: u32) {
+    // MEM_RESERVE of its own process's
+    if kind & 0x2000 != 0 && size >= 16 << 20 && process as isize == -1 && RESERVES.load(Ordering::Relaxed) && !WITHIN.replace(true) {
+        RESERVED.lock().unwrap().push((at, size, place_of(3)));
+        WITHIN.set(false);
+    }
+}
+
+unsafe extern "system" fn nt_alloc_ex(process: Handle, at: *mut usize, size: *mut usize, kind: u32, protect: u32, more: *mut c_void, count: u32) -> i32 {
+    let real: NtAllocEx = unsafe { std::mem::transmute(NT_ALLOC_EX.load(Ordering::Relaxed)) };
+    let result = unsafe { real(process, at, size, kind, protect, more, count) };
+    if result >= 0 {
+        unsafe { reserved(process, *at, *size, kind) };
+    }
+    result
+}
+
+/// Has who reserves big blocks from here on kept for `say_blocks`
+pub(super) fn watch_blocks() {
+    hook();
+    RESERVES.store(true, Ordering::SeqCst);
+}
+
+/// The big blocks of the process's own that are neither heaps nor for the
+/// GPU to read: where, bytes reserved, committed and in memory
+pub(super) fn blocks() -> Vec<(usize, [usize; 3])> {
+    use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_FREE, MEM_PRIVATE, PAGE_WRITECOMBINE};
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn K32QueryWorkingSetEx(process: Handle, pages: *mut [usize; 2], bytes: u32) -> i32;
+    }
+    let mut found: std::collections::BTreeMap<usize, ([usize; 3], bool)> = Default::default();
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    let mut at = 0usize;
+    while unsafe { VirtualQuery(Some(at as *const c_void), &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0 {
+        let (from, next) = (info.BaseAddress as usize, info.BaseAddress as usize + info.RegionSize);
+        if info.State != MEM_FREE && info.Type == MEM_PRIVATE {
+            let block = found.entry(info.AllocationBase as usize).or_default();
+            block.0[0] += info.RegionSize;
+            if info.State == MEM_COMMIT {
+                block.0[1] += info.RegionSize;
+                block.1 |= info.Protect.0 & PAGE_WRITECOMBINE.0 != 0;
+                if info.RegionSize < 1 << 30 {
+                    let mut pages: Vec<[usize; 2]> = (from..next).step_by(4096).map(|page| [page, 0]).collect();
+                    unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), pages.as_mut_ptr(), (pages.len() * 16) as u32) };
+                    block.0[2] += pages.iter().filter(|page| page[1] & 1 != 0).count() * 4096;
+                }
+            }
+        }
+        if next <= at {
+            break;
+        }
+        at = next;
+    }
+    let of_a_heap = |base: usize| {
+        let (mut signature, mut read) = ([0u8; 24], 0);
+        unsafe { ReadProcessMemory(GetCurrentProcess(), base as *const c_void, signature.as_mut_ptr(), 24, &mut read) };
+        matches!(u32::from_le_bytes(signature[16..20].try_into().unwrap()), 0xffee_ffee | 0xddee_ddee)
+    };
+    found.into_iter().filter(|(base, (sizes, combined))| !combined && sizes[0] >= 16 << 20 && !of_a_heap(*base)).map(|(base, (sizes, _))| (base, sizes)).collect()
+}
+
+/// Who reserved the block at `base`, the modules it went through, the last
+/// first
+pub(super) fn reserved_by(base: usize) -> Vec<String> {
+    let by = RESERVED.lock().unwrap().iter().rev().find(|(at, size, _)| (*at..at + size).contains(&base)).map(|(.., place)| *place);
+    let mut through: Vec<String> = by.map_or(Vec::new(), |place| ALL[place as usize].frames.iter().map(|frame| frame.load(Ordering::Relaxed)).take_while(|frame| *frame != 0).map(module_of).collect());
+    through.dedup();
+    through.truncate(8);
+    through
+}
+
+/// Says who reserved each of those
+pub(super) fn say_blocks() {
+    for (base, sizes) in blocks() {
+        println!("  block of {} MB, {:.1} committed, {:.1} in memory, reserved by {}", sizes[0] >> 20, sizes[1] as f64 / 1048576.0, sizes[2] as f64 / 1048576.0, reserved_by(base).join(" < "));
+    }
 }
 
 unsafe extern "system" fn nt_free(process: Handle, at: *mut usize, size: *mut usize, kind: u32) -> i32 {
@@ -492,6 +582,7 @@ fn hook() {
         let of = |name: &std::ffi::CStr| GetProcAddress(own[2], name.as_ptr().cast());
         NT_ALLOC.store(of(c"NtAllocateVirtualMemory"), Ordering::Relaxed);
         NT_FREE.store(of(c"NtFreeVirtualMemory"), Ordering::Relaxed);
+        NT_ALLOC_EX.store(of(c"NtAllocateVirtualMemoryEx"), Ordering::Relaxed);
     }
     let kernel: [usize; 12] = [
         kernel::<0> as *const () as usize, kernel::<1> as *const () as usize, kernel::<2> as *const () as usize, kernel::<3> as *const () as usize,
@@ -505,7 +596,7 @@ fn hook() {
             println!("heap: {name:?} isn't as expected, so what it takes is put down to others");
         }
     }
-    let pages = [(NT_ALLOC.load(Ordering::Relaxed), nt_alloc as *const () as usize), (NT_FREE.load(Ordering::Relaxed), nt_free as *const () as usize)];
+    let pages = [(NT_ALLOC.load(Ordering::Relaxed), nt_alloc as *const () as usize), (NT_FREE.load(Ordering::Relaxed), nt_free as *const () as usize), (NT_ALLOC_EX.load(Ordering::Relaxed), nt_alloc_ex as *const () as usize)];
     for module in modules().into_iter().filter(|module| *module != own[2]) {
         let ours = if own.contains(&module) { &pages[..] } else { &ours[..] };
         unsafe {
@@ -637,7 +728,7 @@ fn say_free() {
 /// each allocation starts rather than by walking the heaps, which holds up all
 /// that allocates. Blocks too big for a heap's segments are among `apart`,
 /// `recording` bytes of which aren't the app's
-fn kinds(recording: usize) -> String {
+pub(super) fn kinds(recording: usize) -> String {
     use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, PAGE_GUARD, PAGE_WRITECOMBINE};
     let mut found: IdMap<usize, (u32, usize, bool, bool)> = Default::default();
     let mut info = MEMORY_BASIC_INFORMATION::default();
@@ -1166,7 +1257,7 @@ pub(super) fn say_grown(before: &[(usize, i64, i64)]) {
     }
 }
 
-fn symbols() {
+pub(super) fn symbols() {
     unsafe {
         // Only what's asked about, with lines and names as they were written
         SymSetOptions(0x2 | 0x4 | 0x10);

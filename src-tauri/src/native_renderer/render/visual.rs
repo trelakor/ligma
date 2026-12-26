@@ -12,6 +12,7 @@ mod calls;
 mod checks;
 mod close;
 mod cpu;
+mod driver;
 mod figma;
 mod gpu_times;
 mod heap;
