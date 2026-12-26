@@ -34,13 +34,25 @@ fn name() -> std::io::Result<Name<'static>> {
     path()?.to_fs_name::<interprocess::local_socket::GenericFilePath>()
 }
 
+/// The user's folder for sockets. Many AI tools start their servers with
+/// little more than HOME and PATH, so without its variable it's where
+/// systemd makes it
+#[cfg(not(windows))]
+pub fn runtime_dir() -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|dir| dir.is_absolute()).or_else(|| {
+        let user = std::fs::metadata("/proc/self").ok()?.uid();
+        Some(PathBuf::from(format!("/run/user/{user}"))).filter(|dir| std::fs::metadata(dir).is_ok_and(|dir| dir.uid() == user))
+    })
+}
+
 #[cfg(not(windows))]
 fn path() -> std::io::Result<PathBuf> {
     let dir = |name: &str| std::env::var_os(name).map(PathBuf::from).filter(|dir| dir.is_absolute());
     let folder = if cfg!(target_os = "macos") {
         dir("HOME").map(|home| home.join("Library/Application Support/dev.ligma.client/mcp"))
     } else {
-        dir("XDG_RUNTIME_DIR").or_else(|| Some(dir("HOME")?.join(".cache"))).map(|dir| dir.join("ligma-mcp"))
+        runtime_dir().or_else(|| Some(dir("HOME")?.join(".cache"))).map(|dir| dir.join("ligma-mcp"))
     };
     let folder = folder.ok_or_else(|| std::io::Error::other("there's no home folder"))?;
     Ok(folder.join(format!("{NAME}.sock")))

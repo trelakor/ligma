@@ -226,6 +226,8 @@ fn open_ligma() -> std::io::Result<()> {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    #[cfg(target_os = "linux")]
+    command.envs(session());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -241,6 +243,35 @@ fn open_ligma() -> std::io::Result<()> {
     command.spawn().map(|_| ())
 }
 
+/// What Ligma's windows need from the desktop session, from systemd, where
+/// desktops keep it. Many AI tools don't pass it on to their servers
+#[cfg(target_os = "linux")]
+fn session() -> Vec<(String, String)> {
+    let missing = |name: &str| std::env::var_os(name).is_none_or(|value| value.is_empty());
+    if !missing("XDG_RUNTIME_DIR") && !(missing("DISPLAY") && missing("WAYLAND_DISPLAY")) {
+        return Vec::new();
+    }
+    let Some(runtime) = super::socket::runtime_dir() else { return Vec::new() };
+    let output = Command::new("systemctl").args(["--user", "show-environment"]).env("XDG_RUNTIME_DIR", &runtime).stdin(Stdio::null()).output();
+    let mut session = output.map(|output| variables(&String::from_utf8_lossy(&output.stdout))).unwrap_or_default();
+    session.push(("XDG_RUNTIME_DIR".into(), runtime.display().to_string()));
+    session.retain(|(name, _)| missing(name));
+    session
+}
+
+/// The `NAME=value` lines about the session. Values systemd quoted, for
+/// characters these don't have, are left out
+#[cfg(any(target_os = "linux", test))]
+fn variables(listed: &str) -> Vec<(String, String)> {
+    const PASSED: [&str; 6] = ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "GTK_IM_MODULE", "XMODIFIERS"];
+    listed
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .filter(|(name, value)| (PASSED.contains(name) || name.starts_with("XDG_")) && !value.starts_with("$'"))
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect()
+}
+
 fn executable() -> std::io::Result<std::path::PathBuf> {
     #[cfg(target_os = "linux")]
     if let Some(exe) = crate::desktop_entry::executable() {
@@ -252,6 +283,13 @@ fn executable() -> std::io::Result<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn takes_the_session_from_systemd() {
+        let listed = "HOME=/home/a\nDISPLAY=:0\nXDG_CURRENT_DESKTOP=ubuntu:GNOME\nXDG_DATA_DIRS=$'/a b'\nDBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus\n";
+        let expected = [("DISPLAY", ":0"), ("XDG_CURRENT_DESKTOP", "ubuntu:GNOME"), ("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus")];
+        assert_eq!(variables(listed), expected.map(|(name, value)| (name.to_owned(), value.to_owned())));
+    }
 
     #[test]
     fn saves_files_only_in_the_folder() {
