@@ -3165,9 +3165,15 @@ impl<'a> Drawer<'a> {
         // a pixel, smoothed out where its size isn't whole
         let hard = if texels && !self.tree.info(source).images { Pattern::texels(tile, px) } else { None };
         let scale = hard.unwrap_or_else(|| px.log2().round().clamp(-12.0, 8.0).exp2());
+        // Skia has a tiny one as a pixel or few. What's in it's smoothed over
+        // those, and drawn though it's too small to see alone, or all of the
+        // pattern would be what's in the middle of each
+        let least = 16.0 / tile.width().min(tile.height());
+        let tiny = hard.is_none() && scale < least;
+        let scale = if tiny { least } else { scale };
         let (tile, placements) = if hard.is_some() { (tile, &[(0.0, 0.0)][..]) } else { (laid.whole, &laid.placements[..]) };
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (format!("{:?}", laid.kind), laid.spacing[0].to_bits(), laid.spacing[1].to_bits(), frame.left.to_bits(), frame.top.to_bits(), hard.is_some()).hash(&mut hasher);
+        (format!("{:?}", laid.kind), laid.spacing[0].to_bits(), laid.spacing[1].to_bits(), frame.left.to_bits(), frame.top.to_bits(), hard.is_some(), tiny).hash(&mut hasher);
         let key = (source, hasher.finish(), scale.to_bits());
         let cached = self.tree.patterns.lock().unwrap().get_mut(&key).map(|tile| {
             tile.used = std::time::Instant::now();
@@ -3187,7 +3193,7 @@ impl<'a> Drawer<'a> {
                 let canvas = recorder.begin_recording(tile, false);
                 let mut inner = Drawer::new(self.tree, self.images, self.kit, canvas, scale);
                 inner.patterns = self.patterns + 1;
-                inner.aa = self.aa;
+                inner.aa = self.aa || tiny;
                 inner.hard = hard.is_some();
                 // Figma draws it into a texture of the tile, so none of it's in
                 // the rows or columns moved beside it. Only where some would
@@ -3196,7 +3202,7 @@ impl<'a> Drawer<'a> {
                 for &(x, y) in placements {
                     canvas.save();
                     if past && placements.len() > 1 {
-                        canvas.clip_rect(Rect::from_xywh(x, y, laid.tile.width(), laid.tile.height()), None, false);
+                        canvas.clip_rect(Rect::from_xywh(x, y, laid.tile.width(), laid.tile.height()), None, tiny);
                     }
                     canvas.translate((x - frame.left, y - frame.top));
                     inner.draw(source);

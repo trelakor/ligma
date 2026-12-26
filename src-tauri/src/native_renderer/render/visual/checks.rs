@@ -79,40 +79,69 @@ impl Behind {
     }
 }
 
-/// None of a tile's in the rows or columns moved beside it, as Figma draws it
-/// into a texture that repeats, whether Skia has it as an image or as the
-/// picture it's kept as where there are images in it
-#[test]
-fn pattern_kept_to_its_tile() {
+/// The patterns test scene, and a pattern in it
+fn a_pattern() -> (Tree, rt::Paint) {
     let fixture = Fixture::open(&super::data().join("scenes/patterns.zip"));
     let mut tree = Tree::new(rt::Schema::bundled());
     for frame in &fixture.frames {
         tree.apply(&Frame::parse(frame.clone()).unwrap()).unwrap();
     }
     let paints = tree.forest.nodes.values().filter_map(|node| node.geometry.as_ref()).flat_map(|geometry| &geometry.paints);
-    let plain = paints.into_iter().find(|paint| paint.kind == Some(rt::PaintType::Pattern)).unwrap();
+    let paint = paints.into_iter().find(|paint| paint.kind == Some(rt::PaintType::Pattern)).unwrap().clone();
+    (tree, (*paint).clone())
+}
+
+/// 360 pixels each way of `paint`, at `scale` pixels a unit, as Skia draws it
+/// from the picture its tile's kept as where there are images in it, and from
+/// an image of its tile
+fn both_ways(tree: &Tree, paint: &rt::Paint, scale: f32) -> [Picture; 2] {
     let (images, kit) = (HashMap::new(), Kit::new());
+    [false, true].map(|texels| {
+        let mut surface = skia_safe::surfaces::raster_n32_premul((360, 360)).unwrap();
+        let canvas = surface.canvas();
+        canvas.scale((scale, scale));
+        let mut drawer = Drawer::new(tree, &images, &kit, canvas, 1.0);
+        drawer.aa = texels;
+        let shader = drawer.pattern(paint, 360.0 / scale, 360.0 / scale).unwrap();
+        canvas.draw_paint(skia_safe::Paint::default().set_shader(shader));
+        let (row, mut rgba) = (360 * 4, vec![0; 360 * 360 * 4]);
+        let info = skia_safe::ImageInfo::new((360, 360), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
+        assert!(surface.read_pixels(&info, &mut rgba, row, (0, 0)));
+        Picture { width: 360, height: 360, rgba }
+    })
+}
+
+/// None of a tile's in the rows or columns moved beside it, as Figma draws it
+/// into a texture that repeats
+#[test]
+fn pattern_kept_to_its_tile() {
+    let (tree, plain) = a_pattern();
     for kind in [rt::PatternTileType::HorizontalHexagonal, rt::PatternTileType::VerticalHexagonal] {
         // Its source is a third wider and higher than its tile
-        let paint = rt::Paint { pattern_spacing: Some([-0.25, -0.25]), pattern_scale: Some(1.0), pattern_tile_type: Some(kind), ..(**plain).clone() };
-        let [picture, image] = [false, true].map(|texels| {
-            let mut surface = skia_safe::surfaces::raster_n32_premul((360, 360)).unwrap();
-            let canvas = surface.canvas();
-            canvas.scale((5.0, 5.0));
-            let mut drawer = Drawer::new(&tree, &images, &kit, canvas, 1.0);
-            drawer.aa = texels;
-            let shader = drawer.pattern(&paint, 72.0, 72.0).unwrap();
-            canvas.draw_paint(skia_safe::Paint::default().set_shader(shader));
-            let (row, mut rgba) = (360 * 4, vec![0; 360 * 360 * 4]);
-            let info = skia_safe::ImageInfo::new((360, 360), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
-            assert!(surface.read_pixels(&info, &mut rgba, row, (0, 0)));
-            Picture { width: 360, height: 360, rgba }
-        });
+        let paint = rt::Paint { pattern_spacing: Some([-0.25, -0.25]), pattern_scale: Some(1.0), pattern_tile_type: Some(kind), ..plain.clone() };
+        let [picture, image] = both_ways(&tree, &paint, 5.0);
         // More than an edge that's smoothed in one alone is
         let apart = picture.apart(&image, 128);
         if apart.pixels > 100 {
             super::fail(&format!("checks::pattern_kept_to_its_tile {kind:?}"), &[("picture", &picture), ("image", &image)], &format!("{} pixels apart", apart.pixels));
         }
+    }
+}
+
+/// Tiles of a pixel or less look from afar as big ones do on average, though
+/// what's in each is too small to see alone
+#[test]
+fn pattern_of_tiny_tiles() {
+    let (tree, plain) = a_pattern();
+    let looks = |size: f32| {
+        let paint = rt::Paint { pattern_spacing: Some([0.0, 0.0]), pattern_scale: Some(size), pattern_tile_type: Some(rt::PatternTileType::Rectangular), ..plain.clone() };
+        let [picture, _] = both_ways(&tree, &paint, 1.0);
+        [0, 1, 2, 3].map(|part| picture.rgba.iter().skip(part).step_by(4).map(|&v| v as f32).sum::<f32>() / (360.0 * 360.0))
+    };
+    let big = looks(1.0);
+    for size in [0.1, 0.05, 0.03, 0.02, 0.005] {
+        let tiny = looks(size);
+        assert!(tiny.iter().zip(&big).all(|(a, b)| (a - b).abs() < 20.0), "{tiny:.0?} on average at {size}, {big:.0?} at 1");
     }
 }
 
