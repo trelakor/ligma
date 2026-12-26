@@ -122,6 +122,14 @@ scenes! {
     dark [x1 x2]
     clear [x1 x2]
     turned3d [x1 x2 small]
+    frosted [x1 x2 half small]
+    turned_blends [x1 x2 half small]
+    aligned [x1 x2 half small]
+    paints [x1 x2 half small]
+    noises [x1 x2 half small]
+    letters [x1 x2 half small]
+    turned_things [x1 x2 half small]
+    patterned [x1 x2 half small]
     shaders [x1 x2 small]
 }
 

@@ -60,6 +60,11 @@ fn data() -> PathBuf {
 /// atlas, which rounds the odd pixel otherwise
 const SAME: Allow = Allow { most: 24, some: 200, line: 2 };
 
+/// The same with layers turned in three dimensions, which Skia draws: where a
+/// rounded corner of one starts, a pixel is smoothed or not by how what's
+/// before it in the atlas rounds it
+const TURNED: Allow = Allow { most: 90, ..SAME };
+
 /// The same with images or shaders, which are made as big as they were first
 /// asked for or a little bigger, whichever comes first
 const RESAMPLED: Allow = Allow { most: 48, some: 4000, line: 12 };
@@ -85,7 +90,7 @@ fn near(scene: &str) -> Allow {
         "images" | "interface" | "masks" | "transforms" | "pictures" => SAMPLED,
         // Whose photos' fine lines are as fine as those of the images, over
         // what's not sampled
-        "photos" | "fading" => Allow { most: NEAR.most, ..SAMPLED },
+        "photos" | "fading" | "patterned" => Allow { most: NEAR.most, ..SAMPLED },
         _ => NEAR,
     }
 }
@@ -273,6 +278,7 @@ fn approved(test: &str, name: &str, shown: &Picture) {
     let allow = match () {
         _ if Picture::drawn_by(&path) != Some(by) => ANOTHER,
         _ if ["images-", "interface-", "shaders-", "settings/screen"].iter().any(|scene| name.starts_with(scene)) => RESAMPLED,
+        _ if ["frosted-", "turned_things-"].iter().any(|scene| name.starts_with(scene)) => TURNED,
         _ => SAME,
     };
     let same = (shown.width, shown.height) == (before.width, before.height) && shown.apart(&before, picture::LINE.min(allow.most)).within(&allow);

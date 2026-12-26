@@ -34,7 +34,7 @@ macro_rules! scenes {
     };
 }
 
-scenes! { fills gradients steps images strokes corners vectors text shadows cut blurs textures seeded glass glass_settings glass_clear glass_groups glass_alone glass_dark glass_checker glass_layers fading photos silhouettes leftovers burns grain invented_light invented_clear invented_dark invented_color mixed skewed masked pictures masks blends clips transforms patterns borders tiles seams wide interface dense faraway sections dark clear turned3d shaders }
+scenes! { fills gradients steps images strokes corners vectors text shadows cut blurs textures seeded glass glass_settings glass_clear glass_groups glass_alone glass_dark glass_checker glass_layers fading photos silhouettes leftovers burns grain invented_light invented_clear invented_dark invented_color mixed skewed masked pictures masks blends clips transforms patterns borders tiles seams wide interface dense faraway sections dark clear turned3d frosted turned_blends aligned paints noises letters turned_things patterned shaders }
 
 /// Images coming while a view's pieces are encoded a few a pass, as they are
 /// where there are many, show in all of them: in those encoded without them
