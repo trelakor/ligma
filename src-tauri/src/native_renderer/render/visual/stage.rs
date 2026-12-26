@@ -272,6 +272,8 @@ pub static BUSY: Mutex<String> = Mutex::new(String::new());
 static GONE: AtomicBool = AtomicBool::new(false);
 /// How long each takes to come, in ms, as ones the page is asked for do
 pub static PACE: AtomicU64 = AtomicU64::new(0);
+/// The shaders whose code was asked for, and the tab it was for
+pub static CODE_ASKED: Mutex<Vec<(String, Option<String>)>> = Mutex::new(Vec::new());
 /// Images had at once
 pub static FETCHES: AtomicUsize = AtomicUsize::new(2);
 
@@ -403,7 +405,8 @@ impl Stage {
         });
         if !fixture.code.is_empty() {
             let code = images.clone();
-            let fetch: effects::Fetch = Box::new(move |id| {
+            let fetch: effects::Fetch = Box::new(move |id, tab| {
+                CODE_ASKED.lock().unwrap().push((id.to_string(), tab.map(str::to_string)));
                 let found = code.fixture.lock().unwrap().code.get(id).cloned();
                 found.ok_or_else(|| {
                     code.missing.lock().unwrap().push(format!("the code of shader {id}"));

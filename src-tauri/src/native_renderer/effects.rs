@@ -224,6 +224,8 @@ pub struct Run {
     /// See `Results::ask`
     pub number: u64,
     pub node: String,
+    /// The tab it's in, whose page has their code
+    pub tab: Option<Arc<str>>,
     /// Each effect's code by name, and its settings
     pub chain: Vec<(String, serde_json::Value)>,
     /// The node as drawn without its effects, all transparent if there's
@@ -261,8 +263,11 @@ impl Drop for Input {
     }
 }
 
-/// Effect code by name, from the page
-pub type Fetch = Box<dyn Fn(&str) -> Result<String, String> + Send>;
+/// Effect code by name, from the page of the tab it's used in
+pub type Fetch = Box<dyn Fn(&str, Option<&str>) -> Result<String, String> + Send>;
+
+/// Why code wasn't had where another tab's been drawn since
+pub const LEFT: &str = "another tab's drawn";
 
 /// Runs jobs from `jobs` as they come, on the GPU `adapter`, and sends each
 /// result, or that it failed, to `messages`
@@ -479,8 +484,11 @@ fn one(hosted: &mut Hosted, fetch: &Fetch, missing: &mut HashMap<String, (String
             return Err(error.clone());
         }
         let start = Instant::now();
-        let fetched = fetch(id).inspect_err(|error| {
-            missing.insert(id.clone(), (error.clone(), Instant::now()));
+        let fetched = fetch(id, job.tab.as_deref()).inspect_err(|error| {
+            // Asked for again as soon as its tab's back
+            if error != LEFT {
+                missing.insert(id.clone(), (error.clone(), Instant::now()));
+            }
         })?;
         host.load(id, &fetched)?;
         code.insert(id.clone(), fetched);

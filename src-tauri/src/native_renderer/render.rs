@@ -10381,7 +10381,7 @@ impl Painter {
         let vram = if tracing() { self.gpu.used() >> 20 } else { 0 };
         trace(|| format!("effect input {key} {pw}x{ph} vram={vram}"));
         let number = self.kept.lock().unwrap().ask(key);
-        self.read_for_effects(surface, Run { key: key.to_string(), number, node: id, chain, drawn: None, pixels: Vec::new(), width: pw as u32, height: ph as u32, scale, shown: width, _input: None });
+        self.read_for_effects(surface, Run { key: key.to_string(), number, tab: self.tab.clone(), node: id, chain, drawn: None, pixels: Vec::new(), width: pw as u32, height: ph as u32, scale, shown: width, _input: None });
     }
 
     /// Hands what's drawn on `surface` to the effects' thread, which reads it
@@ -10519,7 +10519,7 @@ impl Painter {
         kept.stale.remove(key);
         let number = kept.ask(key);
         drop(kept);
-        let run = Run { key: key.to_string(), number, node: effect.node, chain: effect.chain, drawn: None, pixels: Vec::new(), width: pw as u32, height: ph as u32, scale, shown: width, _input: None };
+        let run = Run { key: key.to_string(), number, tab: self.tab.clone(), node: effect.node, chain: effect.chain, drawn: None, pixels: Vec::new(), width: pw as u32, height: ph as u32, scale, shown: width, _input: None };
         match surface {
             Some(surface) => self.read_for_effects(surface, run),
             None => {

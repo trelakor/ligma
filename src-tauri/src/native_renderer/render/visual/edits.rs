@@ -8,7 +8,7 @@ use std::time::Duration;
 use crate::native_renderer::effects::HELD;
 
 use super::picture::Picture;
-use super::stage::{Stage, Till};
+use super::stage::{Stage, Till, CODE_ASKED};
 use super::{approved, check, fail, open, Allow, Look, Open};
 
 /// What's drawn again of a tile has its edges cut otherwise than all of it
@@ -342,5 +342,27 @@ fn whole_again_after_a_bad_frame() {
         stage.still();
         stage.look(there);
         check(test, &stage.still(), "opened there", &expected, &super::NEAR);
+    });
+}
+
+/// A shader's code is asked of the page of the tab it's in, though another's
+/// drawn by the time it runs, whose page hasn't got it and looks for it for
+/// long
+#[test]
+fn shaders_ask_their_own_tab() {
+    super::close();
+    CODE_ASKED.lock().unwrap().clear();
+    open("scenes/shaders", true, |open| {
+        HELD.store(true, SeqCst);
+        let stage = open.start(LOOK);
+        stage.rest(Till::Drawn);
+        let (first, _) = stage.here();
+        let stage = open.start(LOOK);
+        let (second, _) = stage.here();
+        HELD.store(false, SeqCst);
+        stage.still();
+        let asked = std::mem::take(&mut *CODE_ASKED.lock().unwrap());
+        assert!(!asked.is_empty() && first != second);
+        assert!(asked.iter().all(|(_, tab)| tab.as_ref() == Some(&first)), "{first} was left for {second}, and asked were {asked:?}");
     });
 }

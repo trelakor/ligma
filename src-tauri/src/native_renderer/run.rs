@@ -1067,7 +1067,7 @@ fn open(app: &AppHandle) -> Result<(), String> {
     let device = Device::open();
     let code: super::effects::Fetch = {
         let ctx = ctx.clone();
-        Box::new(move |id| effect_code(&ctx, id))
+        Box::new(move |id, tab| effect_code(&ctx, id, tab))
     };
     let kept = super::effects::Kept::default();
     super::effects::spawn(job_queue, ctx.messages.clone(), device.as_ref().map_err(String::clone).and_then(|device| device.adapters.effects.clone()), code, kept.clone());
@@ -1238,17 +1238,25 @@ fn eval_shown(ctx: &Ctx, webview: &Webview, script: &str) -> Option<Value> {
 /// handed over by the page as it's done where it can be (see `Pushed`),
 /// otherwise read from it in pieces
 fn read_key(webview: &Webview, key: &str, timeout: Duration) -> Result<Vec<u8>, String> {
-    let read = read_kept(webview, key, timeout);
+    read_key_while(webview, key, timeout, || true)
+}
+
+/// `read_key`, given up on once it isn't `wanted`
+fn read_key_while(webview: &Webview, key: &str, timeout: Duration, wanted: impl Fn() -> bool) -> Result<Vec<u8>, String> {
+    let read = read_kept(webview, key, timeout, wanted);
     // Read or failed, the page needn't keep it
     let _ = webview.eval(format!("window.__ligmaNative.drop({})", serde_json::to_string(key).unwrap()));
     read
 }
 
-fn read_kept(webview: &Webview, key: &str, timeout: Duration) -> Result<Vec<u8>, String> {
+fn read_kept(webview: &Webview, key: &str, timeout: Duration, wanted: impl Fn() -> bool) -> Result<Vec<u8>, String> {
     let key_json = serde_json::to_string(key).unwrap();
     let start = Instant::now();
     let mut pushing = pushed().tabs.lock().unwrap().contains(webview.label());
     let (len, binary) = loop {
+        if !wanted() {
+            return Err(super::effects::LEFT.into());
+        }
         if pushing {
             // Asked about now and then all the same, in case it can't be
             // handed over
@@ -1292,15 +1300,27 @@ fn read_kept(webview: &Webview, key: &str, timeout: Duration) -> Result<Vec<u8>,
 
 /// Starts job `call` (a `__ligmaNative` method call) and reads its result
 fn job(webview: &Webview, call: &str, timeout: Duration) -> Result<String, String> {
-    let key = eval_value(webview, &format!("window.__ligmaNative.{call}")).ok_or("the tab didn't answer")?;
-    let key = key.as_str().ok_or("no job")?;
-    String::from_utf8(read_key(webview, key, timeout)?).map_err(|error| error.to_string())
+    job_while(webview, call, timeout, || true)
 }
 
-/// Custom effect `id`'s code, as Figma bundles it to run it
-fn effect_code(ctx: &Ctx, id: &str) -> Result<String, String> {
+/// `job`, given up on once it isn't `wanted`
+fn job_while(webview: &Webview, call: &str, timeout: Duration, wanted: impl Fn() -> bool) -> Result<String, String> {
+    let key = eval_value(webview, &format!("window.__ligmaNative.{call}")).ok_or("the tab didn't answer")?;
+    let key = key.as_str().ok_or("no job")?;
+    String::from_utf8(read_key_while(webview, key, timeout, wanted)?).map_err(|error| error.to_string())
+}
+
+/// The code of custom effect `id`, used in `tab`, as Figma bundles it to run
+/// it. Only while that's the tab drawn: another file's page looks for it for
+/// 10 s before it says it hasn't got it, with that file's own waiting
+fn effect_code(ctx: &Ctx, id: &str, tab: Option<&str>) -> Result<String, String> {
     let webview = current(ctx).ok_or("no file open")?;
-    let data = job(&webview, &format!("effectCode({})", serde_json::to_string(id).unwrap()), Duration::from_secs(60))?;
+    let label = tab.unwrap_or(webview.label());
+    let drawn = || !ctx.stop.load(Ordering::Relaxed) && current(ctx).is_some_and(|webview| webview.label() == label);
+    if !drawn() {
+        return Err(super::effects::LEFT.into());
+    }
+    let data = job_while(&webview, &format!("effectCode({})", serde_json::to_string(id).unwrap()), Duration::from_secs(60), drawn)?;
     let value: Value = serde_json::from_str(&data).map_err(|error| error.to_string())?;
     value["code"].as_str().map(str::to_string).ok_or_else(|| "no code".into())
 }
