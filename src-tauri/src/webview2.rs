@@ -529,3 +529,127 @@ unsafe fn jpeg_data_url(stream: &IStream) -> Option<String> {
     let base64 = base64::engine::general_purpose::STANDARD.encode(bytes);
     Some(format!("data:image/jpeg;base64,{base64}"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use webview2_com::Microsoft::Web::WebView2::Win32::{CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2Controller, ICoreWebView2EnvironmentOptions};
+    use webview2_com::{CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler, ExecuteScriptCompletedHandler};
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
+    use windows::Win32::UI::WindowsAndMessaging::HWND_MESSAGE;
+
+    /// A page in a WebView2 with an environment of its own, as each tab's
+    /// is, and no window
+    struct Page {
+        environment: ICoreWebView2Environment,
+        controller: ICoreWebView2Controller,
+        core: ICoreWebView2,
+    }
+
+    impl Page {
+        fn open(folder: &std::path::Path) -> Page {
+            let folder = windows_core::HSTRING::from(folder.as_os_str());
+            let (send, receive) = std::sync::mpsc::channel();
+            CreateCoreWebView2EnvironmentCompletedHandler::wait_for_async_operation(
+                Box::new(move |handler| unsafe {
+                    CreateCoreWebView2EnvironmentWithOptions(windows_core::PCWSTR::null(), &folder, None::<&ICoreWebView2EnvironmentOptions>, &handler).map_err(webview2_com::Error::WindowsError)
+                }),
+                Box::new(move |_, environment| {
+                    let _ = send.send(environment);
+                    Ok(())
+                }),
+            )
+            .unwrap();
+            let environment = receive.recv().unwrap().unwrap();
+            let (send, receive) = std::sync::mpsc::channel();
+            let made = environment.clone();
+            CreateCoreWebView2ControllerCompletedHandler::wait_for_async_operation(
+                Box::new(move |handler| unsafe { made.CreateCoreWebView2Controller(HWND_MESSAGE, &handler).map_err(webview2_com::Error::WindowsError) }),
+                Box::new(move |_, controller| {
+                    let _ = send.send(controller);
+                    Ok(())
+                }),
+            )
+            .unwrap();
+            let controller = receive.recv().unwrap().unwrap();
+            let core = unsafe { controller.CoreWebView2() }.unwrap();
+            let page = Page { environment, controller, core };
+            page.run("chrome.webview.addEventListener('sharedbufferreceived', (event) => { window.shared = new Float64Array(event.getBuffer()); })");
+            page
+        }
+
+        fn run(&self, script: &str) -> String {
+            let (send, receive) = std::sync::mpsc::channel();
+            let (core, script) = (self.core.clone(), windows_core::HSTRING::from(script));
+            ExecuteScriptCompletedHandler::wait_for_async_operation(
+                Box::new(move |handler| unsafe { core.ExecuteScript(&script, &handler).map_err(webview2_com::Error::WindowsError) }),
+                Box::new(move |_, result| {
+                    let _ = send.send(result);
+                    Ok(())
+                }),
+            )
+            .unwrap();
+            receive.recv().unwrap()
+        }
+
+        /// Whether the page and Ligma each see what the other writes to
+        /// memory shared as tab `label`'s
+        fn shares(&self, label: &str) -> Result<Shared, String> {
+            let shared = unsafe { post(&self.core, &self.environment, label, 4096, "{}") }.map_err(|error| error.to_string())?;
+            let slots = shared.ptr as *mut f64;
+            static NTH: AtomicU32 = AtomicU32::new(1);
+            let number = NTH.fetch_add(1, Ordering::Relaxed) as f64 + 0.5;
+            unsafe { slots.write_volatile(number) };
+            let until = Instant::now() + Duration::from_secs(5);
+            while self.run("window.shared ? (shared[1] = shared[0]) : null") != number.to_string() {
+                if Instant::now() > until {
+                    return Err("the page doesn't see it".into());
+                }
+            }
+            match unsafe { slots.add(1).read_volatile() } == number {
+                true => Ok(shared),
+                false => Err("Ligma doesn't see it".into()),
+            }
+        }
+    }
+
+    /// Tabs made again keep the memory shared with them before, though each
+    /// has an environment of its own and WebView2 may have ended under them,
+    /// and get other memory once that's let go of
+    #[test]
+    #[ignore = "starts WebView2, out of sight"]
+    fn memory_shared_with_a_tab_made_again() {
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.unwrap();
+        let folder = std::env::temp_dir().join(format!("ligma-test-webview2-{}", std::process::id()));
+        let (first, beside) = (Page::open(&folder), Page::open(&folder));
+        let before = first.shares("tab").unwrap();
+        let mut said = vec![format!("beside another: {:?}", beside.shares("tab").map(|shared| shared.ptr == before.ptr))];
+        unsafe { first.controller.Close() }.unwrap();
+        let again = Page::open(&folder);
+        said.push(format!("made again: {:?}", again.shares("tab").map(|shared| shared.ptr == before.ptr)));
+        let mut browser = 0;
+        unsafe { again.core.BrowserProcessId(&mut browser) }.unwrap();
+        unsafe {
+            let process = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, false, browser).unwrap();
+            TerminateProcess(process, 1).unwrap();
+            WaitForSingleObject(process, 10_000);
+        }
+        let after = Page::open(&folder);
+        said.push(format!("after WebView2 ended: {:?}", after.shares("tab").map(|shared| shared.ptr == before.ptr)));
+        close(before);
+        let kept = KEPT.lock().unwrap().len();
+        said.push(format!("let go of: {:?}, {kept} kept", after.shares("tab").map(|_| true)));
+        unsafe { after.core.BrowserProcessId(&mut browser) }.unwrap();
+        unsafe {
+            let process = OpenProcess(PROCESS_SYNCHRONIZE, false, browser).unwrap();
+            for page in [&beside, &again, &after] {
+                let _ = page.controller.Close();
+            }
+            WaitForSingleObject(process, 10_000);
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(said, ["beside another: Ok(true)", "made again: Ok(true)", "after WebView2 ended: Ok(true)", "let go of: Ok(true), 0 kept"]);
+    }
+}
