@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 
-use crate::tabs::FileTab;
+use crate::tabs::{Agent, FileTab};
 
 /// Longest a call waits for the user, from its start
 pub(super) const PATIENCE: Duration = Duration::from_secs(25);
@@ -319,7 +319,7 @@ impl Task {
                 "That change goes beyond what the user allowed, so it wasn't made and Ligma is asking them. Call check_task, then send the edit again once it's allowed.",
             ),
             Phase::Working if self.refused => ("declined_change", "The user didn't allow that change. The rest of the task is still allowed."),
-            Phase::Working => ("allowed", "Make the changes with edit, then call finish_task."),
+            Phase::Working => ("allowed", "Make the changes with edit, look at them with get_screenshot, then call finish_task."),
             Phase::Ended if self.stopped => ("stopped", "The user stopped this task. Don't carry on with it unless they ask."),
             Phase::Ended => ("ended", "This task is over. Propose another for more changes."),
         };
@@ -884,12 +884,12 @@ pub fn open(app: &AppHandle, key: &str) {
     push(app);
 }
 
-/// Sends each open file what its window shows, and the tab bar which files
-/// ask
+/// Sends each open file what its window shows, and the tab bar the AI tools
+/// in each
 pub(super) fn push(app: &AppHandle) {
     let on = super::enabled();
     let files = crate::tabs::editor_files(app);
-    let (sent, asking) = {
+    let (sent, agents) = {
         let mut state = lock();
         if state.opening.as_ref().is_some_and(|(_, _, at)| at.elapsed() > OPENING) {
             state.opening = None;
@@ -899,20 +899,25 @@ pub(super) fn push(app: &AppHandle) {
             return;
         }
         // Each file's cards, the oldest first
-        let cards: Vec<(&Task, &TaskFile, &str)> = state
+        let cards: Vec<(&Task, &TaskFile, &'static str)> = state
             .tasks
             .iter()
             .flat_map(|task| task.files.iter().filter_map(move |file| Some((task, file, task.phase_in(file)?))))
             .collect();
+        let mut agents: HashMap<String, Agent> = HashMap::new();
+        // What needs the user first
+        for wanted in ["asking", "review", "working"] {
+            for (task, file, phase) in cards.iter().filter(|(.., phase)| *phase == wanted) {
+                agents.entry(file.key.clone()).or_insert_with(|| Agent { client: task.client.clone(), phase });
+            }
+        }
         let sent: Vec<(u32, Value)> = files
             .iter()
             .map(|open| {
                 let own: Vec<Value> = cards.iter().filter(|(_, file, _)| file.key == open.key).filter_map(|(task, file, _)| task.card(file)).collect();
                 let others = files.iter().filter(|other| other.key != open.key).filter_map(|other| {
-                    let phases = cards.iter().filter(|(_, file, _)| file.key == other.key).map(|&(_, _, phase)| phase);
-                    // What needs the user first
-                    let phase = phases.min_by_key(|phase| ["asking", "review", "working"].iter().position(|one| one == phase))?;
-                    Some(json!({ "key": other.key, "name": other.name, "phase": phase }))
+                    let agent = agents.get(&other.key)?;
+                    Some(json!({ "key": other.key, "name": other.name, "phase": agent.phase, "client": agent.client }))
                 });
                 let opening = state.opening.as_ref().filter(|(key, ..)| *key == open.key).map(|(_, id, _)| id);
                 (
@@ -924,15 +929,14 @@ pub(super) fn push(app: &AppHandle) {
                 )
             })
             .collect();
-        let asking: HashSet<String> = cards.iter().filter(|(.., phase)| *phase == "asking").map(|(_, file, _)| file.key.clone()).collect();
-        (sent, asking)
+        (sent, agents)
     };
     for (tab, shown) in sent {
         if let Some(webview) = crate::tabs::scriptable(app, tab) {
             let _ = webview.eval(format!("window.__ligmaMcpTasks?.({shown})"));
         }
     }
-    crate::tabs::set_asking(app, &asking);
+    crate::tabs::set_agents(app, &agents);
 }
 
 /// Loads what wasn't kept or undone, and keeps the tabs up to date

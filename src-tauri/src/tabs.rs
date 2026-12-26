@@ -324,6 +324,14 @@ const SUSPEND_AFTER: Duration = Duration::from_secs(5 * 60);
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const PRESSURE_SLEEP_AFTER: Duration = Duration::from_secs(10 * 60);
 
+/// An AI tool with a task in a file
+#[derive(Clone, PartialEq, Serialize)]
+pub struct Agent {
+    pub client: String,
+    /// "asking", "working" or "review", as in the file's window
+    pub phase: &'static str,
+}
+
 #[derive(Serialize)]
 struct Tab {
     id: u32,
@@ -336,8 +344,8 @@ struct Tab {
     loading: bool,
     /// Kept left of the other tabs, after Home, and shown as its icon only
     pinned: bool,
-    /// An AI tool waits for the user's answer in its file (see mcp/)
-    asking: bool,
+    /// The AI tool at work in its file, if any (see mcp/)
+    agent: Option<Agent>,
     #[serde(skip)]
     file_key: Option<String>,
     /// Last known address, to reload an asleep tab
@@ -605,7 +613,7 @@ pub fn restore(app: &AppHandle, settings: &crate::settings::Settings) -> tauri::
                 asleep: true,
                 loading: false,
                 pinned: saved.pinned && !home,
-                asking: false,
+                agent: None,
                 file_key: if home { None } else { file_key(&url) },
                 url,
                 hidden_since: None,
@@ -822,7 +830,7 @@ pub fn open(app: &AppHandle, url: Url) -> tauri::Result<()> {
             asleep: false,
             loading: false,
             pinned: false,
-            asking: false,
+            agent: None,
             file_key: key,
             url: url.clone(),
             hidden_since: None,
@@ -859,7 +867,7 @@ pub fn open_behind(app: &AppHandle, url: Url, title: &str) -> tauri::Result<()> 
             asleep: true,
             loading: false,
             pinned: false,
-            asking: false,
+            agent: None,
             file_key: key,
             url,
             hidden_since: Some(Instant::now()),
@@ -1588,6 +1596,7 @@ pub struct Preview {
     title: String,
     kind: &'static str,
     asleep: bool,
+    agent: Option<Agent>,
     /// Its last image (see `capture`), as a `data:` URL,
     image: Option<String>,
     /// and the part of it to show (see `CROP_JS`)
@@ -1603,6 +1612,7 @@ pub fn preview(app: &AppHandle, id: u32) -> Option<Preview> {
         title: tab.title.clone(),
         kind: tab.kind,
         asleep: tab.asleep,
+        agent: tab.agent.clone(),
         image: tab.snapshot.clone(),
         crop: tab.crop,
     })
@@ -2761,14 +2771,17 @@ pub fn wake_hidden(app: &AppHandle, id: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// Marks the tabs of the files with these keys as asking the user something
-pub fn set_asking(app: &AppHandle, keys: &std::collections::HashSet<String>) {
+/// Marks the tabs of the files with these keys with the AI tool in them
+pub fn set_agents(app: &AppHandle, agents: &HashMap<String, Agent>) {
     let changed = {
         let mut state = app.state::<Tabs>().inner().0.lock().unwrap();
         let mut changed = false;
         for tab in &mut state.tabs {
-            let asking = tab.file_key.as_ref().is_some_and(|key| keys.contains(key));
-            changed |= std::mem::replace(&mut tab.asking, asking) != asking;
+            let agent = tab.file_key.as_ref().and_then(|key| agents.get(key));
+            if tab.agent.as_ref() != agent {
+                tab.agent = agent.cloned();
+                changed = true;
+            }
         }
         changed
     };

@@ -182,6 +182,7 @@ Ligma has an MCP server, so AI tools such as Claude Code, Cursor and Codex can r
 
 - A bar floats over the canvas while AI tools work, the same in every editor, in the file's theme. It says who's doing what, with Stop, Undo and Keep. It opens by itself when an AI tool asks for something, and a click opens it for the rest: what each call did, other files with something to answer, and the file's guide. Clicking a call selects its layers.
 - Drag it to any corner, or move it with the arrow keys. It keeps clear of Figma's panels and toolbar. It goes away 10 minutes after the last call.
+- While you're elsewhere, a file's tab has a dot that pulses as an AI tool edits it, and a ring once there are changes to look at. When it asks you something, its tab lights up and the bar comes to the file you're in, with Go to take you there. Ligma's icon bounces or flashes if another app is in front.
 
 ### Guides
 

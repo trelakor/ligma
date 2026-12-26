@@ -690,7 +690,9 @@
 
   const pending = () => calls.some((call) => !call.ended);
   const recent = (within) => pending() || (calls[0]?.ended ?? 0) > Date.now() - within;
-  const shows = () => state.key === fileKey() && Boolean(state.on) && (state.cards.length > 0 || question() !== null || called || recent(STAYS));
+  const shows = () => state.key === fileKey() && Boolean(state.on) && (state.cards.length > 0 || question() !== null || elsewhereAsks() || called || recent(STAYS));
+  // Another file's question comes to where the user is
+  const elsewhereAsks = () => state.others?.find(({ phase }) => phase === "asking");
 
   // What the bar says: `{ icon, title, detail, buttons }`
   const summary = () => {
@@ -704,6 +706,12 @@
     const asking = state.cards.find((card) => card.phase === "asking");
     if (asking) return { icon: "asks", title: `${asking.client} asks to ${asking.ask.more ? "do more" : "edit"}` };
     if (state.guide?.suggestion) return { icon: "asks", title: `${state.guide.suggestion.client} suggests ${state.guide.suggestion.add.length ? "rules" : "removing rules"}` };
+    const away = elsewhereAsks();
+    if (away) {
+      const go = button("go", "ligma-task-button", "Go", () => signal({ action: "show", task: away.key }));
+      go.dataset.main = "";
+      return { icon: "asks", title: `${away.client} asks in ${away.name}`, buttons: [go] };
+    }
     const working = state.cards.find((card) => card.phase === "working");
     if (working) {
       const count = short(working);

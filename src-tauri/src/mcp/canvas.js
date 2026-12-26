@@ -97,7 +97,7 @@
     const inside = (node) => node.parent && (has.has(node.parent.id) || inside(node.parent));
     return found
       .filter((node) => !inside(node) && node.absoluteBoundingBox)
-      .map((node) => ({ name: node.type === "SLIDE" ? `Slide ${node.name}` : node.name, page: pageOf(node), box: { ...node.absoluteBoundingBox } }))
+      .map((node) => ({ name: node.type === "SLIDE" && /^\d+$/.test(node.name) ? `Slide ${node.name}` : node.name, page: pageOf(node), box: { ...node.absoluteBoundingBox } }))
       .slice(0, MARKS);
   };
 
