@@ -5969,16 +5969,28 @@ fn cast_gradient(paint: &rt::Paint, kind: PaintType, size: [f32; 2], cast: Color
             a => low.1 + (high.1 - low.1) * (a - low.0) / (high.0 - low.0),
         }
     };
-    let alpha: Vec<(f32, f32)> = ramp
-        .stops
-        .iter()
-        .map(|stop| {
-            let [r, g, b, a] = stop.color.to_alpha_color::<Srgb>().components;
-            (stop.offset, if lit { a * (0.299 * r * r + 0.587 * g * g + 0.114 * b * b).powf(0.25) } else { a })
-        })
-        .collect();
-    let mut stops: Vec<ColorStop> = Vec::with_capacity(alpha.len() * 4);
-    let mut put = |offset: f32, shows: f32| stops.push(ColorStop { offset, color: DynamicColor::from_alpha_color(color(Color4f::new(cast.r, cast.g, cast.b, cast.a * shows))) });
+    let shows = |color: DynamicColor| {
+        let [r, g, b, a] = color.to_alpha_color::<Srgb>().components;
+        if lit { a * (0.299 * r * r + 0.587 * g * g + 0.114 * b * b).powf(0.25) } else { a }
+    };
+    let mut alpha: Vec<(f32, f32)> = Vec::with_capacity(ramp.stops.len());
+    for (i, stop) in ramp.stops.iter().enumerate() {
+        // How light it is isn't straight between two stops, as its alpha is
+        if let Some(before) = ramp.stops[..i].last().filter(|before| lit && stop.offset > before.offset) {
+            let mixed = before.color.interpolate_unpremultiplied(stop.color, ramp.interpolation_cs, ramp.hue_direction);
+            alpha.extend((1..16).map(|part| part as f32 / 16.0).map(|t| (before.offset + (stop.offset - before.offset) * t, shows(mixed.eval(t)))));
+        }
+        alpha.push((stop.offset, shows(stop.color)));
+    }
+    let mut stops: Vec<ColorStop> = Vec::with_capacity(ramp.stops.len() * 4);
+    let mut put = |offset: f32, shows: f32| {
+        let stop = ColorStop { offset, color: DynamicColor::from_alpha_color(color(Color4f::new(cast.r, cast.g, cast.b, cast.a * shows))) };
+        match stops.as_mut_slice() {
+            // As long as it stays the same, its ends are enough
+            [.., before, last] if before.color.components == stop.color.components && last.color.components == stop.color.components => *last = stop,
+            _ => stops.push(stop),
+        }
+    };
     // Past its ends it's as it is there, where what's clear has no noise
     let end = |a: f32| if a <= 0.0 { 0.0 } else { showing(a) };
     let (first, last) = (*alpha.first()?, *alpha.last()?);
