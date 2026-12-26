@@ -1493,6 +1493,11 @@ fn color(c: Color4f) -> AlphaColor<Srgb> {
 /// unused, for that
 const OVER_COPY: BlendMode = BlendMode { mix: Mix::Normal, compose: Compose::SrcAtop };
 
+/// How many pixels past what a mask keeps of it a color under it goes. Ending
+/// in the 4 pixels a thread of fine.wgsl draws, or in the next few, it'd have
+/// those kept in parts, for which there's room in only so many layers
+const PAST_MASK: f64 = 6.0;
+
 /// In place of what's under it, where the layer's shape is. Ligma's Vello
 /// shaders take the shape alone for this, where Vello's leave what's just
 /// outside it clear too
@@ -4611,7 +4616,8 @@ impl<'a> Encoder<'a> {
                     None => draw::color(tree::rgba(ext.inner_shadow_fill.unwrap_or_default()), 1.0),
                 };
                 let pixel = 1.0 / self.scale().max(1e-6);
-                let outset = bounds.with_outset((pixel, pixel));
+                let pixels = pixel * PAST_MASK as f32;
+                let outset = bounds.with_outset((pixels, pixels));
                 let rect = kurbo::Rect::new(outset.left as f64, outset.top as f64, outset.right as f64, outset.bottom as f64);
                 self.fill(Fill::NonZero, affine(&self.m), self::color(fill), None, &rect);
                 if self.push(BlendMode::new(Mix::Normal, Compose::DestOut), 1.0, bounds) {
@@ -4833,7 +4839,7 @@ impl<'a> Encoder<'a> {
     /// nothing where it has none
     fn page(&mut self, bounds: Rect) {
         let Some(device) = self.device(bounds) else { return };
-        let rect = kurbo::Rect::new(device.left as f64, device.top as f64, device.right as f64, device.bottom as f64);
+        let rect = kurbo::Rect::new(device.left as f64, device.top as f64, device.right as f64, device.bottom as f64).inflate(PAST_MASK, PAST_MASK);
         self.scene.fill(Fill::NonZero, Affine::IDENTITY, color(BLACK), None, &rect);
         let at = self.scene.encoding().draw_data.len() - 1;
         self.effects.push(Effect { kind: Kind::Page { at }, bounds: rect, transform: usize::MAX, patch: usize::MAX, square: usize::MAX });
