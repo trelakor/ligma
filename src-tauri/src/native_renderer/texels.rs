@@ -42,6 +42,24 @@ pub fn premultiply(pixels: &mut [u8]) {
     }
 }
 
+/// `pixels` made RGBA where they are, of which the start has them all with
+/// `channels` each: gray, gray and alpha, or RGB
+pub fn to_rgba(pixels: &mut [u8], channels: usize) {
+    let count = pixels.len() / 4;
+    let left = if channels == 3 { fast::rgb_done(count) } else { 0 };
+    // The last first, so none's written over before it's read
+    for k in (left..count).rev() {
+        let from = &pixels[k * channels..][..channels];
+        let texel = match *from {
+            [l] => [l, l, l, 255],
+            [l, a] => [l, l, l, a],
+            _ => [from[0], from[1], from[2], 255],
+        };
+        pixels[k * 4..][..4].copy_from_slice(&texel);
+    }
+    fast::from_rgb(pixels, left);
+}
+
 /// Each does as many as it can, and has how many bytes it made
 #[cfg(target_arch = "x86_64")]
 mod fast {
@@ -153,10 +171,33 @@ mod fast {
         }
         fours * 16
     }
+
+    /// How many of `count` pixels `from_rgb` does, the first of them
+    pub fn rgb_done(count: usize) -> usize {
+        count / 4 * 4
+    }
+
+    /// The first `count` of `pixels`, RGB at its start, made RGBA
+    pub fn from_rgb(pixels: &mut [u8], count: usize) {
+        for k in (0..count / 4).rev() {
+            unsafe {
+                let from = _mm_loadu_si128(pixels[k * 12..k * 12 + 16].as_ptr() as *const __m128i);
+                let first = _mm_unpacklo_epi32(from, _mm_srli_si128(from, 3));
+                let last = _mm_unpacklo_epi32(_mm_srli_si128(from, 6), _mm_srli_si128(from, 9));
+                put(pixels, k * 16, _mm_or_si128(_mm_unpacklo_epi64(first, last), _mm_set1_epi32(0xff << 24)));
+            }
+        }
+    }
 }
 
 #[cfg(not(target_arch = "x86_64"))]
 mod fast {
+    pub fn rgb_done(_: usize) -> usize {
+        0
+    }
+
+    pub fn from_rgb(_: &mut [u8], _: usize) {}
+
     pub fn mean(_: &[u8], _: &[u8], _: &mut [u8], _: i16) -> usize {
         0
     }
@@ -173,6 +214,26 @@ mod fast {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// However many there are, each gets its own colors
+    #[test]
+    fn made_rgba_in_place() {
+        for (count, channels) in (0..40).chain([1000]).flat_map(|count| [1, 2, 3].map(|channels| (count, channels))) {
+            let from: Vec<u8> = (0..count * channels).map(|at| (at * 37 + at / 251) as u8).collect();
+            let expected: Vec<u8> = from
+                .chunks_exact(channels)
+                .flat_map(|from| match channels {
+                    1 => [from[0], from[0], from[0], 255],
+                    2 => [from[0], from[0], from[0], from[1]],
+                    _ => [from[0], from[1], from[2], 255],
+                })
+                .collect();
+            let mut pixels = from;
+            pixels.resize(count * 4, 0);
+            to_rgba(&mut pixels, channels);
+            assert!(pixels == expected, "{count} of {channels} channels");
+        }
+    }
 
     /// Every color at every alpha, and rows of noise with whole stretches
     /// opaque and clear, come out as one pixel at a time makes them

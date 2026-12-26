@@ -1546,6 +1546,7 @@ static COUNTED: Counted = Counted;
 
 thread_local! {
     static HEAP: Cell<isize> = const { Cell::new(0) };
+    static HIGHEST: Cell<isize> = const { Cell::new(0) };
     static MADE: Cell<u64> = const { Cell::new(0) };
 }
 
@@ -1566,6 +1567,7 @@ pub fn allocated(thread: usize) {
 impl Counted {
     fn count(bytes: isize) {
         let _ = HEAP.try_with(|held| held.set(held.get() + bytes));
+        let _ = HIGHEST.try_with(|highest| highest.set(highest.get().max(HEAP.get())));
         if bytes > 0 {
             let _ = MADE.try_with(|made| made.set(made.get() + 1));
         }
@@ -1635,6 +1637,23 @@ fn decoded_once() {
     assert!(!img.image.has_mipmaps(), "Skia made smaller copies of it");
     let drew = effects::shrunk(&vec![255; 640 * 400 * 4], 640, 400, 1.0, 640.0).unwrap();
     assert!(!drew.image.has_mipmaps(), "Skia made smaller copies of what effects drew");
+}
+
+/// Nor is one without alpha, most photos, in memory a second time as it gets
+/// it: 8 at once are decoded as a file opens, tens of MB each
+#[test]
+fn photos_decoded_in_place() {
+    let photo = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(1600, 1200, |x, y| image::Rgb([(x / 9) as u8, (y / 7) as u8, ((x + y) / 11) as u8])));
+    for format in [image::ImageFormat::Png, image::ImageFormat::Jpeg] {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        photo.write_to(&mut bytes, format).unwrap();
+        let before = HEAP.get();
+        HIGHEST.set(before);
+        let (img, _) = run::ready(bytes.get_ref(), 1600.0, None).unwrap();
+        let (most, whole) = (HIGHEST.get() - before, 1600 * 1200 * 4);
+        assert_eq!((img.image.width(), img.image.height()), (1600, 1200));
+        assert!(most < whole * 3 / 2, "{format:?}: {most} bytes to decode one of {whole}");
+    }
 }
 
 /// A texture let go of before the GPU cleared it keeps its memory till it

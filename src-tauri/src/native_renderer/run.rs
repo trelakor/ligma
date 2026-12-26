@@ -2641,7 +2641,7 @@ fn decode(bytes: &[u8], width: f64) -> Result<(image::RgbaImage, (u32, u32), u32
             return Ok(halved);
         }
     }
-    let image = image::load_from_memory(bytes).map_err(|error| error.to_string())?.into_rgba8();
+    let image = super::shrink::whole(bytes).map_err(|error| error.to_string())?;
     let original = image.dimensions();
     Ok((image, original, 0))
 }

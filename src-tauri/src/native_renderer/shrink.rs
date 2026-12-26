@@ -3,7 +3,7 @@
 //! wide one took 64 MB, and most of its time went to memory out of reach of
 //! the processor's caches
 
-use image::RgbaImage;
+use image::{ColorType as Colors, DynamicImage, ImageDecoder, ImageReader, ImageResult, Limits, RgbaImage};
 use png::{BitDepth, ColorType, Transformations};
 
 /// `image` half the size, each pixel the mean of 2 by 2, weighted by alpha
@@ -16,6 +16,26 @@ pub fn halve(image: &RgbaImage) -> RgbaImage {
         halve_rows(row(y * 2), row(y * 2 + 1), out);
     }
     RgbaImage::from_raw(half_w as u32, half_h as u32, half).unwrap()
+}
+
+/// Image `bytes` decoded whole. One without alpha gets it where it was
+/// decoded, as made anew a big photo was in memory almost twice over
+pub fn whole(bytes: &[u8]) -> ImageResult<RgbaImage> {
+    let decoder = ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?.into_decoder()?;
+    // As it's held to where it's decoded with nothing said of them
+    Limits::default().reserve(decoder.total_bytes())?;
+    let (w, h) = decoder.dimensions();
+    let channels = match decoder.color_type() {
+        Colors::L8 => 1,
+        Colors::La8 => 2,
+        Colors::Rgb8 => 3,
+        _ => return Ok(DynamicImage::from_decoder(decoder)?.into_rgba8()),
+    };
+    let texels = w as usize * h as usize;
+    let mut pixels = vec![0; texels * 4];
+    decoder.read_image(&mut pixels[..texels * channels])?;
+    super::texels::to_rgba(&mut pixels, channels);
+    Ok(RgbaImage::from_raw(w, h, pixels).unwrap())
 }
 
 /// Two rows made one half as wide
@@ -107,7 +127,7 @@ pub fn png(bytes: &[u8], halved: impl Fn((u32, u32)) -> u32) -> Option<(RgbaImag
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::{DynamicImage, ImageFormat, Rgba};
+    use image::{ImageFormat, Rgba};
 
     /// Halved plainly
     fn plain(image: &RgbaImage) -> RgbaImage {
@@ -144,6 +164,7 @@ mod tests {
                 kind.write_to(&mut std::io::Cursor::new(&mut bytes), ImageFormat::Png).unwrap();
                 let mut expected = image::load_from_memory(&bytes).unwrap().to_rgba8();
                 assert!(png(&bytes, |_| 0).is_none());
+                assert!(super::whole(&bytes).unwrap() == expected, "{w}x{h} {:?} decoded whole", kind.color());
                 for count in 1..5 {
                     let before = expected;
                     expected = plain(&before);
@@ -163,5 +184,17 @@ mod tests {
         assert!(png(&bytes, |_| 1).is_some());
         assert!(png(&bytes[..bytes.len() / 2], |_| 1).is_none());
         assert!(png(b"not one", |_| 1).is_none());
+        assert!(whole(&bytes).is_ok() && whole(&bytes[..bytes.len() / 2]).is_err() && whole(b"not one").is_err());
+    }
+
+    /// Photos too, whose colors are decoded otherwise
+    #[test]
+    fn decodes_photos_whole() {
+        let photo = DynamicImage::ImageRgb8(image::RgbImage::from_fn(333, 217, |x, y| image::Rgb([(x * 7 + y) as u8, (x ^ y) as u8, (x * y / 9) as u8])));
+        for (kind, format) in [(photo.clone(), ImageFormat::Jpeg), (photo.to_luma8().into(), ImageFormat::Jpeg), (photo.clone(), ImageFormat::WebP), (photo.to_rgba8().into(), ImageFormat::Gif)] {
+            let mut bytes = Vec::new();
+            kind.write_to(&mut std::io::Cursor::new(&mut bytes), format).unwrap();
+            assert!(whole(&bytes).unwrap() == image::load_from_memory(&bytes).unwrap().to_rgba8(), "a {format:?} of {:?}", kind.color());
+        }
     }
 }
