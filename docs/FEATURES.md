@@ -159,6 +159,7 @@ Ligma has an MCP server, so AI tools such as Claude Code, Cursor and Codex can r
 ### Files
 
 - It works in Figma Design, FigJam, Slides and Buzz, in files you can edit, in several at once. A file needn't be on screen, and one asleep wakes when it's used. A tab an AI tool used in the last minute isn't frozen or put to sleep.
+- Say "this file", "this page" or "what I have selected" and the AI tool knows which: the tab you're in, in the window or split view half you used last, its page and your selection, down to words marked in a text. It asks for the file by its key from then on, so you can switch tabs while it works.
 - For a file that isn't in a tab, or a new one, Ligma asks you first, by the name Figma has for it. It opens behind the tab you're on. A new file goes in your drafts, and the AI tool can edit it without asking.
 - Right-click a tab > AI Tools shows what they did there.
 

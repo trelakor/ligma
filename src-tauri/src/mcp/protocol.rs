@@ -26,8 +26,9 @@ const TTL_MS: u64 = 60 * 60 * 1000;
 
 /// For the AI model, in every session, so only what the tools can't say
 /// themselves: where to begin, and what to trust
-const INSTRUCTIONS: &str = "Ligma reads and edits the Figma files open in the user's Ligma app. Start with list_files, or open_file for a file that \
-isn't open, then pass a file's key as `file` in every other call. You can work in several files at once. Read exact sizes, colors and text with get_nodes, and use \
+const INSTRUCTIONS: &str = "Ligma reads and edits the Figma files open in the user's Ligma app. For this file, the page they're on or what they have \
+selected, start with get_file and file \"current\", which gives all three. Else start with list_files, or open_file for a file that isn't open. Then pass the \
+file's key as `file` in every other call, as the user may switch tabs. You can work in several files at once. Read exact sizes, colors and text with get_nodes, and use \
 get_screenshot only to see how something looks. Building it in code, save its icons and images with export_nodes. To change files, describe the whole job in one propose_task, which the user allows \
 or declines in Ligma, then use edit, then finish_task. Reuse the file's own variables, styles and components from \
 get_design_system. A file can have a guide, the user's own rules for it, which comes with your first call: follow it, and use \

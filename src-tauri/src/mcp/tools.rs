@@ -24,6 +24,7 @@ Prefer auto layout to x and y."##;
 /// What `tools/list` answers
 pub fn list() -> Vec<Value> {
     let file = json!({ "type": "string", "description": "Key from list_files, or the file's Figma link" });
+    let read = json!({ "type": "string", "description": "Key, link, or \"current\" for the user's" });
     let task = json!({ "type": "string", "description": "From propose_task" });
     // Explained in the answers that have more to read, to stay small
     let from = json!({ "type": "integer" });
@@ -45,7 +46,8 @@ pub fn list() -> Vec<Value> {
         tool(
             "list_files",
             "List files",
-            "The files open in the user's Ligma tabs: key, name, editor, and which are on screen. One asleep wakes as you use it.",
+            "The files open in the user's Ligma tabs: key, name, editor, which are on screen, and the current one. One asleep \
+             wakes as you use it.",
             json!({}),
             json!([]),
         ),
@@ -63,8 +65,8 @@ pub fn list() -> Vec<Value> {
         tool(
             "get_file",
             "Get file",
-            "A file's pages, what the user has selected, and the top layers of the page they're on, or its slides.",
-            json!({ "file": file, "from": from }),
+            "A file's pages, the one the user is on with its top layers or slides, and what they have selected.",
+            json!({ "file": read, "from": from }),
             json!(["file"]),
         ),
         tool(
@@ -73,12 +75,12 @@ pub fn list() -> Vec<Value> {
             "Layers in detail as a tree: size, auto layout, fills, strokes, text, effects, components, and the variables and styles \
              they use. A layer with childCount in place of children has more to read: pass its id.",
             json!({
-                "file": file,
+                "file": read,
                 "nodes": {
                     "type": "array",
                     "items": { "type": "string" },
                     "maxItems": 20,
-                    "description": "Ids of layers or pages. Leave out for the user's selection",
+                    "description": "Ids of layers or pages, or \"page\" for the user's. Their selection if left out",
                 },
                 "depth": { "type": "integer", "minimum": 0, "maximum": 10, "description": "Levels of children. 3 if left out" },
                 "from": from,
@@ -90,14 +92,14 @@ pub fn list() -> Vec<Value> {
             "Find layers",
             "Finds layers by name or text, by type, or both.",
             json!({
-                "file": file,
+                "file": read,
                 "query": { "type": "string", "description": "Part of the layer's name or text, in any case" },
                 "types": {
                     "type": "array",
                     "items": { "type": "string" },
                     "description": "Figma's layer types, such as FRAME, TEXT, INSTANCE, COMPONENT, STICKY or SLIDE",
                 },
-                "page": { "type": "string", "description": "A page's id, or \"all\". The page the user is on if left out" },
+                "page": { "type": "string", "description": "A page's id, or \"all\". The user's if left out" },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "50 if left out" },
             }),
             json!(["file"]),
@@ -107,8 +109,8 @@ pub fn list() -> Vec<Value> {
             "Get screenshot",
             "An image of a layer, to see how it looks. Take measurements and colors from get_nodes instead.",
             json!({
-                "file": file,
-                "node": { "type": "string", "description": "A layer's id. The user's selection if left out" },
+                "file": read,
+                "node": { "type": "string", "description": "A layer's id, or \"page\". Their selection if left out" },
                 "scale": { "type": "number", "minimum": 0.1, "maximum": 4, "description": "1 if left out. Large layers are scaled down" },
             }),
             json!(["file"]),
@@ -119,8 +121,8 @@ pub fn list() -> Vec<Value> {
             "Saves layers as files in a folder on the user's computer, such as icons and photos a page you build needs. Replaces files \
              there with the same names, and returns the paths.",
             json!({
-                "file": file,
-                "nodes": { "type": "array", "items": { "type": "string" }, "maxItems": 50 },
+                "file": read,
+                "nodes": { "type": "array", "items": { "type": "string" }, "maxItems": 50, "description": "Ids, or \"selection\"" },
                 "folder": { "type": "string", "description": "Absolute, or from the folder you work in. Made if it isn't there" },
                 "format": { "enum": ["svg", "png", "jpg", "pdf", "original"], "description": "original saves the images in the layers, as they were uploaded" },
                 "scale": { "type": "number", "minimum": 0.1, "maximum": 4, "description": "Of png and jpg. 1 if left out" },
@@ -132,7 +134,7 @@ pub fn list() -> Vec<Value> {
             "Get design system",
             "The variables, styles and components defined in a file.",
             json!({
-                "file": file,
+                "file": read,
                 "query": { "type": "string", "description": "Part of the name, in any case" },
                 "kinds": { "type": "array", "items": { "enum": TYPES }, "description": "All of them if left out" },
             }),
@@ -215,6 +217,14 @@ pub fn list() -> Vec<Value> {
     ]
 }
 
+/// The file the user is in, for tools that only read. What changes a file
+/// takes its key, as the user may have switched tabs by then
+const CURRENT: &str = "current";
+
+fn is_current(wanted: &str) -> bool {
+    wanted.trim().eq_ignore_ascii_case(CURRENT)
+}
+
 pub fn exists(name: &str) -> bool {
     list().iter().any(|tool| tool["name"] == name)
 }
@@ -290,7 +300,7 @@ pub fn call(app: &AppHandle, caller: &Caller, name: &str, args: &Value) -> Resul
         Some(entries) => entries.iter().map(|entry| &entry["file"]).collect(),
         None => args.get("file").into_iter().collect::<Vec<_>>(),
     };
-    let keys: Vec<String> = used.into_iter().filter_map(|file| Some(find(&files, file.as_str()?).ok()?.key.clone())).collect();
+    let keys: Vec<String> = used.into_iter().filter_map(|file| Some(find_to_read(&files, file.as_str()?).ok()?.key.clone())).collect();
     let mut content = run(app, caller, name, args, &files)?;
     // Where work begins, agents get it again: one may have lost it since, or
     // share its connection with others
@@ -338,9 +348,15 @@ fn run(app: &AppHandle, caller: &Caller, name: &str, mut args: Map<String, Value
         return Ok(text(&result));
     }
     let wanted = args.shift_remove("file").and_then(|file| file.as_str().map(str::to_owned)).unwrap_or_default();
-    let file = find(files, &wanted)?;
+    let file = find_to_read(files, &wanted)?;
     args.insert("client".into(), json!(tasks::client_title(caller.client.as_deref())));
     let mut result = super::page::run(app, file, name, &Value::Object(args))?;
+    // To go on with, as "current" may be another file by the next call
+    if name == "get_file" || is_current(&wanted) {
+        if let Some(result) = result.as_object_mut() {
+            result.shift_insert(0, "file".into(), json!({ "key": file.key, "name": file.name }));
+        }
+    }
     // An image goes beside the text rather than in it
     let image = result.as_object_mut().and_then(|result| result.shift_remove("image"));
     // Files are the launcher's to save, which runs where the agent works and
@@ -371,6 +387,9 @@ fn listed(file: &FileTab) -> Value {
     if file.shown {
         out["onScreen"] = json!(true);
     }
+    if file.current {
+        out["current"] = json!(true);
+    }
     if file.resting {
         out["asleep"] = json!(true);
     }
@@ -380,10 +399,24 @@ fn listed(file: &FileTab) -> Value {
     out
 }
 
+/// As `find`, or the file the user is in
+fn find_to_read<'a>(files: &'a [FileTab], wanted: &str) -> Result<&'a FileTab, String> {
+    if !is_current(wanted) {
+        return find(files, wanted);
+    }
+    match files.iter().find(|file| file.current) {
+        Some(file) => find(files, &file.key),
+        None => Err("The user isn't in a file right now. Ask which one they mean, or see list_files for those open.".into()),
+    }
+}
+
 /// The open file `wanted` means: its key, its link, or its name if no other
 /// has it
 fn find<'a>(files: &'a [FileTab], wanted: &str) -> Result<&'a FileTab, String> {
     let wanted = wanted.trim();
+    if is_current(wanted) {
+        return Err("Pass the file's key here, which get_file gives for \"current\", so this stays with that file if the user switches tabs.".into());
+    }
     let linked = wanted.parse().ok().and_then(|url| crate::tabs::file_key(&url));
     let key = linked.as_deref().unwrap_or(wanted);
     let file = match files.iter().find(|file| file.key == key) {
@@ -408,7 +441,23 @@ mod tests {
     use super::*;
 
     fn file(key: &str, name: &str, editor: &'static str) -> FileTab {
-        FileTab { tab: 1, key: key.into(), name: name.into(), editor, shown: false, resting: false }
+        FileTab { tab: 1, key: key.into(), name: name.into(), editor, shown: false, current: false, resting: false }
+    }
+
+    #[test]
+    fn finds_the_file_the_user_is_in() {
+        let mut files = [file("abc", "Shop", "design"), file("def", "Plan", "board"), file("jkl", "Site", "site")];
+        files[0].shown = true;
+        let read = |files: &[FileTab], wanted: &str| find_to_read(files, wanted).map(|file| file.key.clone());
+        assert!(read(&files, "current").unwrap_err().contains("isn't in a file"));
+        files[1].current = true;
+        assert_eq!(read(&files, " Current "), Ok("def".into()));
+        assert_eq!(read(&files, "shop"), Ok("abc".into()));
+        assert!(find(&files, "current").is_err_and(|why| why.contains("key")));
+        assert_eq!(listed(&files[1])["current"], true);
+        files[1].current = false;
+        files[2].current = true;
+        assert!(read(&files, "current").unwrap_err().contains("plugin API"));
     }
 
     #[test]

@@ -2599,12 +2599,15 @@ pub struct FileTab {
     pub editor: &'static str,
     /// Whether its tab is on screen
     pub shown: bool,
+    /// Whether it's the one the user is in, of those on screen
+    pub current: bool,
     /// Asleep or frozen
     pub resting: bool,
 }
 
 /// Files open in their editor, presentations aside. A file in more than
-/// one tab comes once: the tab on screen, else one that's loaded
+/// one tab comes once: the tab the user is in, else one on screen, else one
+/// that's loaded
 pub fn file_tabs(app: &AppHandle) -> Vec<FileTab> {
     let state = app.state::<Tabs>().inner().0.lock().unwrap();
     let mut files: Vec<FileTab> = Vec::new();
@@ -2621,10 +2624,11 @@ pub fn file_tabs(app: &AppHandle) -> Vec<FileTab> {
             name: tab.title.clone(),
             editor: kind(&tab.url),
             shown: tab.hidden_since.is_none() && !tab.asleep,
+            current: tab.id == state.active(),
             resting: tab.asleep || tab.suspended,
         };
         match files.iter_mut().find(|other| other.key == file.key) {
-            Some(other) if (file.shown, !file.resting) > (other.shown, !other.resting) => *other = file,
+            Some(other) if (file.current, file.shown, !file.resting) > (other.current, other.shown, !other.resting) => *other = file,
             Some(_) => {}
             None => files.push(file),
         }

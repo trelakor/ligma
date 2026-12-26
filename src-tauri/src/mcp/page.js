@@ -350,9 +350,23 @@
   };
 
   // Layers by id, also as links have them ("12-34"), with their pages loaded
+  const selected = ({ currentPage: page }) => {
+    if (!page.selection.length) throw new Refused(`The user has nothing selected. They're on the page ${page.name} (${page.id}). Pass an id, "page" for all of it, or ask them to select something.`);
+    return [...page.selection];
+  };
+
+  // Layers by id, or "selection" and "page" for the user's own
   const nodesById = async (figma, ids) => {
     const nodes = [];
     for (const id of ids) {
+      if (id === "selection") {
+        nodes.push(...selected(figma));
+        continue;
+      }
+      if (id === "page") {
+        nodes.push(figma.currentPage);
+        continue;
+      }
       const node = await figma.getNodeByIdAsync(/^\d+-\d+$/.test(id) ? id.replace("-", ":") : id);
       if (!node || node.removed) throw new Refused(`There's no layer ${id} in this file. Use find_nodes or get_file for current ids.`);
       if (node.type === "DOCUMENT") throw new Refused(`${id} is the file itself. Use get_file to list its pages.`);
@@ -426,6 +440,10 @@
         currentPage: { id: page.id, name: page.name },
         selection: page.selection.slice(0, 100).map(brief),
       };
+      if (page.selection.length > 100) out.selectionCount = page.selection.length;
+      // Words they marked in a text they're editing
+      const marked = page.selectedTextRange;
+      if (marked?.end > marked?.start) out.selectedText = { id: marked.node.id, text: clip(marked.node.characters.slice(marked.start, marked.end)) };
       const grid = page.children.find((node) => node.type === "SLIDE_GRID");
       if (grid) {
         const { asset } = lookups(figma);
@@ -448,11 +466,12 @@
 
     async get_nodes(figma, { nodes: ids, depth = 3, from = 0 }) {
       from = Math.max(from, 0);
-      const nodes = ids?.length ? await nodesById(figma, ids) : [...figma.currentPage.selection];
-      if (!nodes.length) throw new Refused("Nothing is selected in this file. Pass the ids of the layers to read.");
+      const own = !ids?.length;
+      const { id, name } = figma.currentPage;
+      const nodes = own ? selected(figma) : await nodesById(figma, ids);
       if (from && nodes.length > 1) throw new Refused("from goes with one layer at a time.");
       const rest = nodes.splice(MAX_NODES).length;
-      return { nodes: await tree(nodes, depth, lookups(figma), from), ...(rest ? { more: `${rest} more layers aren't shown. Pass fewer at once.` } : {}) };
+      return { ...(own ? { page: { id, name } } : {}), nodes: await tree(nodes, depth, lookups(figma), from), ...(rest ? { more: `${rest} more layers aren't shown. Pass fewer at once.` } : {}) };
     },
 
     async find_nodes(figma, { query, types, page, limit = 50 }) {
@@ -484,8 +503,7 @@
     },
 
     async get_screenshot(figma, { node: id, scale = 1 }) {
-      const [node] = id ? await nodesById(figma, [id]) : figma.currentPage.selection;
-      if (!node) throw new Refused("Nothing is selected in this file. Pass the id of the layer to show.");
+      const [node, ...others] = await nodesById(figma, [id ?? "selection"]);
       if (!node.exportAsync) throw new Refused(`${node.type} can't be drawn as an image. Pass a layer in it.`);
       const { width = 0, height = 0 } = node.type === "PAGE" ? extent(node) : (node.absoluteRenderBounds ?? node);
       if (!(width && height)) throw new Refused("There's nothing to show, as it's hidden, empty or has no size.");
@@ -493,7 +511,7 @@
       const value = longest ? Math.min(scale, MAX_SIDE / longest) : scale;
       const drawing = node.exportAsync({ format: "PNG", constraint: { type: "SCALE", value } });
       const bytes = await (window.__ligmaFrames?.(drawing) ?? drawing);
-      return { image: figma.base64Encode(bytes), node: brief(node), scale: round(value) };
+      return { image: figma.base64Encode(bytes), node: brief(node), scale: round(value), ...(others.length ? { alsoSelected: others.slice(0, 20).map(brief) } : {}) };
     },
 
     // `files` are saved by launcher.rs
