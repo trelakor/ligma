@@ -4130,10 +4130,14 @@ impl<'a> Encoder<'a> {
             }
         }
         if let Some((laid, px)) = pattern {
-            let moved = laid.moved();
+            let (moved, past) = (laid.moved(), laid.past);
             if let Some(at) = self.image_drawn(patches, transforms, None, Kind::Pattern { laid, px }, skia) {
                 let kept = &mut self.scene.encoding_mut().draw_data[at];
-                *kept |= SMOOTHED;
+                // Figma takes those that reach past their cells as it does
+                // images, whose texels aren't
+                if !past {
+                    *kept |= SMOOTHED;
+                }
                 // And move every other row or column of it
                 if moved[0] || moved[1] {
                     *kept = *kept & !(3 << 12) | (moved[1] as u32) << 12;
@@ -4532,13 +4536,13 @@ impl<'a> Encoder<'a> {
     /// to draw it: it has images, which are on the GPU, or up close its
     /// tile's too big for an image
     fn pattern(&mut self, node: &Node, paint: &rt::Paint, opacity: f32) -> Option<(ImageBrush, Affine, tree::Pattern, f32)> {
-        let laid = tree::Pattern::laid(paint)?;
+        let laid = tree::Pattern::laid(paint, self.tree)?;
         let size = node.paint_size.unwrap_or([1.0, 1.0]);
         let px = self.m.scale_x().hypot(self.m.skew_y()) * laid.factor;
         // A fragment's shown up to twice as big as it's encoded
         let most = if self.retained { px * 2.0 } else { px };
         // No side longer than Vello's atlas takes
-        let fits = tree::Pattern::texels(laid.tile, most).is_some_and(|scale| laid.tile.width().max(laid.tile.height()) * scale <= 4096.0);
+        let fits = laid.texels(most).is_some_and(|scale| laid.tile.width().max(laid.tile.height()) * scale <= 4096.0);
         if !px.is_finite() || px <= 0.0 || self.tree.info(laid.source).images || !fits {
             return None;
         }
@@ -5722,6 +5726,8 @@ impl<'a> Encoder<'a> {
                     let mut drawer = Drawer::new(self.tree, self.images, self.kit.ok_or("no Kit")?, &canvas, 1.0);
                     let (_, image) = drawer.pattern_tile(laid, *px * scale as f32, true).ok_or("pattern")?;
                     let (image, gap) = image.ok_or_else(|| format!("a pattern's tile at {px} by {scale}"))?;
+                    // Taken at 16 places, however many texels there are
+                    let smooth = laid.past.then(|| laid.fine(*px * scale as f32).is_some_and(|(_, smooth)| smooth));
                     let data = self.vello.as_deref_mut().ok_or("no Vello")?.pattern(image);
                     if plan.patterns.insert(data.data.id()) {
                         plan.patterns_area += (data.width as u64 + 2) * (data.height as u64 + 2);
@@ -5732,6 +5738,9 @@ impl<'a> Encoder<'a> {
                         let gap = gap.map(|gap| (gap * 128.0).round().clamp(-64.0, 63.0) as i32 as u32 & 0x7F);
                         let kept = &mut encoding.draw_data[*draw_data_offset + 2];
                         *kept = *kept & 0x3FFFF | gap[0] << 18 | gap[1] << 25;
+                        if let Some(smooth) = smooth {
+                            *kept = *kept & !SMOOTHED | if smooth { SMOOTHED } else { 0 };
+                        }
                     }
                 }
                 Kind::Page { at } => encoding.draw_data[*at] = plan.page.map_or(0, packed),

@@ -923,9 +923,8 @@ const SCENES = {
     });
   },
 
-  // Patterns of what reaches past its frame, which is cut at the tile's edges
-  // rather than drawn over the rows or columns beside it, and small ones, of
-  // plain shapes and of images, which are drawn another way
+  // Patterns of what reaches past its frame, each drawn over those before it,
+  // row by row, and small ones, of plain shapes and of images
   async past() {
     const p = figma.currentPage, ink = solid(0.1, 0.2, 0.6);
     const photo = await picture(80, 80);

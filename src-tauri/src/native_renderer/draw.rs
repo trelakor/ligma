@@ -1318,7 +1318,7 @@ impl<'a> Encoder<'a> {
         if kept < shown && img.original.0 as f32 > kept && kept < 4096.0 {
             self.sharper_images.push((key, shown as f64));
         }
-        image_shader(self.kit, img, to_node, tile, &node.transform, self.px, shown / 1.42, self.aa, self.cast.then_some(paint.opacity))
+        image_shader(self.kit, img, to_node, tile, &node.transform, self.px, Some(shown / 1.42), self.aa, self.cast.then_some(paint.opacity))
     }
 
     fn note_source(&mut self, id: &str, there: bool) {
@@ -1348,9 +1348,9 @@ impl<'a> Encoder<'a> {
         let (cw, ch) = (sw * (1.0 + spacing.x as f32).max(0.01), sh * (1.0 + spacing.y as f32).max(0.01));
         let tile_type = paint.tile_type.as_deref().unwrap_or("RECTANGULAR");
         let (tile, placements): (Rect, Vec<(f32, f32)>) = match tile_type {
-            // Every other row half a cell along
-            "HORIZONTAL_HEXAGONAL" => (Rect::from_wh(cw, ch * 2.0), vec![(0.0, 0.0), (cw / 2.0, ch), (-cw / 2.0, ch)]),
-            "VERTICAL_HEXAGONAL" => (Rect::from_wh(cw * 2.0, ch), vec![(0.0, 0.0), (cw, ch / 2.0), (cw, -ch / 2.0)]),
+            // Every other row half a cell along, drawn in the order Figma does
+            "HORIZONTAL_HEXAGONAL" => (Rect::from_wh(cw, ch * 2.0), vec![(0.0, 0.0), (-cw / 2.0, ch), (cw / 2.0, ch)]),
+            "VERTICAL_HEXAGONAL" => (Rect::from_wh(cw * 2.0, ch), vec![(cw, -ch / 2.0), (0.0, 0.0), (cw, ch / 2.0)]),
             _ => (Rect::from_wh(cw, ch), vec![(0.0, 0.0)]),
         };
         // Recorded for the zoom it shows at, for its level of detail
@@ -1577,9 +1577,10 @@ pub fn sampled(image: &Image, filter: FilterMode, mipmap: MipmapMode) -> Samplin
 /// An image fill's shader: `img` placed by `to_node`, which maps the
 /// original's pixels to the node's own coordinates, in a node `transform`
 /// maps to the canvas, drawn at `px` pixels a unit where the whole image
-/// shows `shown` pixels wide. `cast`, a fill's opacity, draws the silhouette
-/// it casts
-pub(super) fn image_shader(kit: &Kit, img: &Img, to_node: Matrix, tile: TileMode, transform: &Matrix, px: f32, shown: f32, aa: bool, cast: Option<f32>) -> Option<Shader> {
+/// shows `shown` pixels wide, or isn't to be smoothed where that's None.
+/// `cast`, a fill's opacity, draws the silhouette it casts
+#[allow(clippy::too_many_arguments)]
+pub(super) fn image_shader(kit: &Kit, img: &Img, to_node: Matrix, tile: TileMode, transform: &Matrix, px: f32, shown: Option<f32>, aa: bool, cast: Option<f32>) -> Option<Shader> {
     let cast = cast.map(|opacity| cut_out(casts_from(opacity)));
     let (iw, ih) = (img.original.0 as f32, img.original.1 as f32);
     let kept = img.image.width() as f32;
@@ -1590,26 +1591,16 @@ pub(super) fn image_shader(kit: &Kit, img: &Img, to_node: Matrix, tile: TileMode
     // average the same way, unless there are more texels under a pixel
     // than samples, where mipmaps keep it from shimmering. Quick tiles
     // take one sample and smooth it
-    let texels = kept / shown.max(1e-3);
-    let sampling = if aa {
+    let texels = shown.map_or(0.0, |shown| kept / shown.max(1e-3));
+    let sampling = if aa && shown.is_some() {
         // One sample a pixel: the 16 nearest ones exact tiles take are
         // averaged here instead, over where the pixel falls on the image
         if texels <= 4.0 {
-            if let Some(effect) = &kit.boxed {
-                let mut to_device = *transform;
-                to_device.post_scale((px, px), None);
-                to_device.pre_concat(&local);
-                if let Some(back) = to_device.invert() {
-                    let nearest = SamplingOptions::new(FilterMode::Nearest, MipmapMode::None);
-                    let mut child = img.image.to_shader((tile, tile), nearest, None)?;
-                    if let Some(cast) = cast {
-                        child = child.with_color_filter(cast);
-                    }
-                    // Column major
-                    let footprint = [back.scale_x(), back.skew_y(), back.skew_x(), back.scale_y()];
-                    let uniforms: Vec<u8> = footprint.iter().flat_map(|v| v.to_le_bytes()).collect();
-                    return effect.make_shader(Data::new_copy(&uniforms), &[child.into()], Some(&local));
-                }
+            let mut to_device = *transform;
+            to_device.post_scale((px, px), None);
+            to_device.pre_concat(&local);
+            if let (Some(_), Some(back)) = (&kit.boxed, to_device.invert()) {
+                return averaged(kit, &img.image, tile, cast, &local, &back);
             }
         }
         sampled(&img.image, FilterMode::Linear, MipmapMode::Linear)
@@ -1625,6 +1616,20 @@ pub(super) fn image_shader(kit: &Kit, img: &Img, to_node: Matrix, tile: TileMode
     })
 }
 
+/// `image`, placed by `local`, taken at 16 places in each pixel. `back` is from
+/// pixels to its texels
+fn averaged(kit: &Kit, image: &Image, tile: TileMode, cast: Option<skia_safe::ColorFilter>, local: &Matrix, back: &Matrix) -> Option<Shader> {
+    let effect = kit.boxed.as_ref()?;
+    let mut child = image.to_shader((tile, tile), SamplingOptions::new(FilterMode::Nearest, MipmapMode::None), None)?;
+    if let Some(cast) = cast {
+        child = child.with_color_filter(cast);
+    }
+    // Column major
+    let footprint = [back.scale_x(), back.skew_y(), back.skew_x(), back.scale_y()];
+    let uniforms: Vec<u8> = footprint.iter().flat_map(|v| v.to_le_bytes()).collect();
+    effect.make_shader(Data::new_copy(&uniforms), &[child.into()], Some(local))
+}
+
 /// Texels a unit a pattern's `tile` is drawn into an image at, `scale` or
 /// half of it, or None where that's too big
 pub(super) fn tile_scale(tile: Rect, scale: f32) -> Option<f32> {
@@ -1634,29 +1639,46 @@ pub(super) fn tile_scale(tile: Rect, scale: f32) -> Option<f32> {
 
 /// A pattern's tile drawn into an image at `scale` texels a unit, and how
 /// much wider and higher in texels it is than what repeats, which needn't be
-/// whole texels
-pub(super) fn tile_image(picture: &skia_safe::Picture, tile: Rect, scale: f32) -> Option<(Image, [f32; 2])> {
+/// whole texels. One with `images` in it is drawn where it's used, as they're
+/// on the GPU
+pub(super) fn tile_image(picture: &skia_safe::Picture, tile: Rect, scale: f32, images: bool, past: bool) -> Option<(Image, [f32; 2])> {
     let (across, down) = (tile.width() * scale, tile.height() * scale);
     // To the nearest, so there's none whose middle's past the tile, clear
     let (w, h) = (across.round().max(1.0), down.round().max(1.0));
+    let gap = [w - across, h - down];
+    if images {
+        let image = skia_safe::images::deferred_from_picture(picture.clone(), (w as i32, h as i32), Some(&Matrix::scale((scale, scale))), None, skia_safe::images::BitDepth::U8, skia_safe::ColorSpace::new_srgb(), None)?;
+        return Some((image, gap));
+    }
     // As Vello's atlas takes them
     let info = skia_safe::ImageInfo::new((w as i32, h as i32), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
     let mut surface = skia_safe::surfaces::raster(&info, None, None)?;
     let canvas = surface.canvas();
+    // A texel whose middle is right on a shape's edge is in it at its left and
+    // top, as a GPU has it, which on the CPU Skia has the other way around.
+    // The least it tells apart. Smoothed ones are nearer Figma's without
+    if past {
+        canvas.translate((-1.0 / 64.0, -1.0 / 64.0));
+    }
     canvas.scale((scale, scale));
     canvas.draw_picture(picture, None, None);
-    Some((surface.image_snapshot(), [w - across, h - down]))
+    Some((surface.image_snapshot(), gap))
 }
 
 /// A pattern's tile drawn into `image`, which `local` repeats over a node
 /// drawn by `ctm` at `px` pixels a unit, `gap` as `tile_image` has it: each
-/// pixel the average of the texels under it, smoothed into each other. Every
-/// other row or column is `moved` by half of it
-pub(super) fn pattern_shader(kit: &Kit, image: &Image, gap: [f32; 2], moved: [bool; 2], local: &Matrix, ctm: &Matrix, px: f32) -> Option<Shader> {
+/// pixel the average of the texels under it, smoothed into each other if
+/// `smooth`. Every other row or column is `moved` by half of it, only then
+#[allow(clippy::too_many_arguments)]
+pub(super) fn pattern_shader(kit: &Kit, image: &Image, gap: [f32; 2], moved: [bool; 2], smooth: bool, local: &Matrix, ctm: &Matrix, px: f32) -> Option<Shader> {
     let mut to_device = *ctm;
     to_device.post_scale((px, px), None);
     to_device.pre_concat(local);
-    smoothed(kit, image, TileMode::Repeat, gap, moved, local, &to_device.invert()?)
+    let back = to_device.invert()?;
+    if !smooth {
+        return averaged(kit, image, TileMode::Repeat, None, local, &back);
+    }
+    smoothed(kit, image, TileMode::Repeat, gap, moved, local, &back)
 }
 
 /// `image`, placed by `local`, taken at 16 places in each pixel, each

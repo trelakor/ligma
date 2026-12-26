@@ -92,38 +92,59 @@ fn a_pattern() -> (Tree, rt::Paint) {
 }
 
 /// 360 pixels each way of `paint`, at `scale` pixels a unit, as Skia draws it
-/// from the picture its tile's kept as where there are images in it, and from
-/// an image of its tile
+/// from the picture its tile's kept as, and from an image of its tile
 fn both_ways(tree: &Tree, paint: &rt::Paint, scale: f32) -> [Picture; 2] {
-    let (images, kit) = (HashMap::new(), Kit::new());
     [false, true].map(|texels| {
-        let mut surface = skia_safe::surfaces::raster_n32_premul((360, 360)).unwrap();
-        let canvas = surface.canvas();
-        canvas.scale((scale, scale));
-        let mut drawer = Drawer::new(tree, &images, &kit, canvas, 1.0);
-        drawer.aa = texels;
-        let shader = drawer.pattern(paint, 360.0 / scale, 360.0 / scale).unwrap();
-        canvas.draw_paint(skia_safe::Paint::default().set_shader(shader));
-        let (row, mut rgba) = (360 * 4, vec![0; 360 * 360 * 4]);
-        let info = skia_safe::ImageInfo::new((360, 360), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
-        assert!(surface.read_pixels(&info, &mut rgba, row, (0, 0)));
-        Picture { width: 360, height: 360, rgba }
+        drawn(tree, scale, |drawer| {
+            drawer.aa = texels;
+            let shader = drawer.pattern(paint, 360.0 / scale, 360.0 / scale).unwrap();
+            drawer.canvas.draw_paint(skia_safe::Paint::default().set_shader(shader));
+        })
     })
 }
 
-/// None of a tile's in the rows or columns moved beside it, as Figma draws it
-/// into a texture that repeats
+/// 360 pixels each way of what `draw` does, at `scale` pixels a unit
+fn drawn(tree: &Tree, scale: f32, draw: impl FnOnce(&mut Drawer)) -> Picture {
+    let (images, kit) = (HashMap::new(), Kit::new());
+    let mut surface = skia_safe::surfaces::raster_n32_premul((360, 360)).unwrap();
+    let canvas = surface.canvas();
+    canvas.scale((scale, scale));
+    draw(&mut Drawer::new(tree, &images, &kit, canvas, 1.0));
+    let (row, mut rgba) = (360 * 4, vec![0; 360 * 360 * 4]);
+    let info = skia_safe::ImageInfo::new((360, 360), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
+    assert!(surface.read_pixels(&info, &mut rgba, row, (0, 0)));
+    Picture { width: 360, height: 360, rgba }
+}
+
+/// What reaches past its cell is drawn over the cells before it and under
+/// those after, row by row and each from left to right, as Figma does
 #[test]
-fn pattern_kept_to_its_tile() {
+fn pattern_past_its_cell() {
     let (tree, plain) = a_pattern();
-    for kind in [rt::PatternTileType::HorizontalHexagonal, rt::PatternTileType::VerticalHexagonal] {
-        // Its source is a third wider and higher than its tile
+    let (source, frame) = (plain.pattern_source_node_id.unwrap(), plain.pattern_source_absolute_bounds.unwrap().to_skia());
+    for kind in [rt::PatternTileType::Rectangular, rt::PatternTileType::HorizontalHexagonal, rt::PatternTileType::VerticalHexagonal] {
+        // Its source is a third wider and higher than its cell
         let paint = rt::Paint { pattern_spacing: Some([-0.25, -0.25]), pattern_scale: Some(1.0), pattern_tile_type: Some(kind), ..plain.clone() };
-        let [picture, image] = both_ways(&tree, &paint, 5.0);
-        // More than an edge that's smoothed in one alone is
-        let apart = picture.apart(&image, 128);
-        if apart.pixels > 100 {
-            super::fail(&format!("checks::pattern_kept_to_its_tile {kind:?}"), &[("picture", &picture), ("image", &image)], &format!("{} pixels apart", apart.pixels));
+        let one_by_one = drawn(&tree, 5.0, |drawer| {
+            let (cw, ch) = (frame.width() * 0.75, frame.height() * 0.75);
+            for (row, column) in (-2..8).flat_map(|row| (-2..8).map(move |column| (row, column))) {
+                let (x, y) = match kind {
+                    rt::PatternTileType::HorizontalHexagonal if row % 2 != 0 => (cw / 2.0, 0.0),
+                    rt::PatternTileType::VerticalHexagonal if column % 2 != 0 => (0.0, ch / 2.0),
+                    _ => (0.0, 0.0),
+                };
+                drawer.canvas.save();
+                drawer.canvas.translate((x + column as f32 * cw - frame.left, y + row as f32 * ch - frame.top));
+                drawer.draw(source);
+                drawer.canvas.restore();
+            }
+        });
+        for (way, picture) in ["picture", "image"].into_iter().zip(both_ways(&tree, &paint, 5.0)) {
+            // More than an edge that's smoothed in one alone is
+            let apart = one_by_one.apart(&picture, 128);
+            if apart.pixels > 100 {
+                super::fail(&format!("checks::pattern_past_its_cell {kind:?}"), &[("one by one", &one_by_one), (way, &picture)], &format!("{way}: {} pixels apart", apart.pixels));
+            }
         }
     }
 }
@@ -171,7 +192,7 @@ fn pattern_made_quickly() {
             let shader = if pattern == 1 {
                 let mut kit = Kit::new();
                 kit.smoothed = own(SMOOTHED);
-                pattern_shader(&kit, &tile, [0.0; 2], [false; 2], &skia_safe::Matrix::new_identity(), &skia_safe::Matrix::scale((0.7, 0.7)), 1.0).unwrap()
+                pattern_shader(&kit, &tile, [0.0; 2], [false; 2], true, &skia_safe::Matrix::new_identity(), &skia_safe::Matrix::scale((0.7, 0.7)), 1.0).unwrap()
             } else {
                 let repeat = (skia_safe::TileMode::Repeat, skia_safe::TileMode::Repeat);
                 let image = tile.to_shader(repeat, skia_safe::SamplingOptions::default(), None).unwrap();

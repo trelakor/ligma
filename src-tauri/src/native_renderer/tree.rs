@@ -18,8 +18,8 @@ use serde::Deserialize;
 use skia_safe::canvas::{SaveLayerFlags, SaveLayerRec};
 use skia_safe::gradient::{shaders as gradients, Colors, Gradient, Interpolation};
 use skia_safe::{
-    color_filters, image_filters, BlendMode, Blender, Canvas, ClipOp, Color4f, ColorChannel, Data, FilterMode, Matrix, Paint, Path, Picture,
-    PictureRecorder, Point, Rect, TileMode,
+    color_filters, image_filters, BlendMode, Blender, Canvas, ClipOp, Color4f, ColorChannel, Data, FilterMode, Matrix, MipmapMode, Paint, Path, Picture,
+    PictureRecorder, Point, Rect, SamplingOptions, TileMode,
 };
 
 use super::adjust::Adjust;
@@ -3129,12 +3129,14 @@ impl<'a> Drawer<'a> {
         // Under a perspective a pixel covers more texels the further off
         // it is, which mipmaps follow and a footprint worked out once can't
         let shown = if self.lens.is_some() { 0.0 } else { shown };
+        // Figma takes one texel of it for each of a pattern's
+        let shown = (!self.hard).then_some(shown);
         draw::image_shader(self.kit, img, to_node, tile, &ctm, self.px, shown, self.aa, self.cast.then_some(paint.opacity.unwrap_or(1.0)))
     }
 
     /// A pattern fill: its source drawn into a tile, which repeats
     pub(super) fn pattern(&mut self, paint: &rt::Paint, w: f32, h: f32) -> Option<skia_safe::Shader> {
-        let laid = Pattern::laid(paint)?;
+        let laid = Pattern::laid(paint, self.tree)?;
         let ctm = self.ctm();
         let px = self.px * ctm.scale_x().hypot(ctm.skew_y()) * laid.factor;
         let texels = self.aa && self.lens.is_none();
@@ -3144,7 +3146,7 @@ impl<'a> Drawer<'a> {
         if let Some((image, gap)) = image {
             let (mut texel, tile) = (local, laid.tile);
             texel.pre_scale((tile.width() / image.width() as f32, tile.height() / image.height() as f32), None);
-            if let Some(shader) = draw::pattern_shader(self.kit, &image, gap, laid.moved(), &texel, &ctm, self.px) {
+            if let Some(shader) = draw::pattern_shader(self.kit, &image, gap, laid.moved(), !laid.past, &texel, &ctm, self.px) {
                 return Some(shader);
             }
         }
@@ -3153,27 +3155,29 @@ impl<'a> Drawer<'a> {
 
     /// Pattern `laid`'s tile, for where it's drawn at `px` pixels a unit of
     /// its source: as a picture, and with `texels` as an image, see
-    /// `draw::tile_image`, unless it has images in it or that's too big
+    /// `draw::tile_image`, unless that's too big
     pub(super) fn pattern_tile(&mut self, laid: &Pattern, px: f32, texels: bool) -> Option<(Picture, Option<(skia_safe::Image, [f32; 2])>)> {
         if self.patterns >= 3 {
             return None;
         }
-        let &Pattern { source, frame, tile, .. } = laid;
+        let &Pattern { source, frame, .. } = laid;
+        let images = self.tree.info(source).images;
         // Exact tiles draw a tile into an image as Figma does: at 2 texels a
         // pixel, each of what's at its middle, with no edge smoothed, which
         // each pixel averages the texels under. Skia draws a tile at a pixel
         // a pixel, smoothed out where its size isn't whole
-        let hard = if texels && !self.tree.info(source).images { Pattern::texels(tile, px) } else { None };
+        let hard = if texels { laid.texels(px) } else { None };
+        let fine = hard.and_then(|scale| if laid.past { laid.fine(px).map(|(fine, _)| fine) } else { Some(scale) });
         let scale = hard.unwrap_or_else(|| px.log2().round().clamp(-12.0, 8.0).exp2());
         // Skia has a tiny one as a pixel or few. What's in it's smoothed over
         // those, and drawn though it's too small to see alone, or all of the
         // pattern would be what's in the middle of each
-        let least = 16.0 / tile.width().min(tile.height());
+        let least = 16.0 / laid.cell.0.min(laid.cell.1);
         let tiny = hard.is_none() && scale < least;
         let scale = if tiny { least } else { scale };
-        let (tile, placements) = if hard.is_some() { (tile, &[(0.0, 0.0)][..]) } else { (laid.whole, &laid.placements[..]) };
+        let tile = if hard.is_some() { laid.tile } else { laid.whole };
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (format!("{:?}", laid.kind), laid.spacing[0].to_bits(), laid.spacing[1].to_bits(), frame.left.to_bits(), frame.top.to_bits(), hard.is_some(), tiny).hash(&mut hasher);
+        (format!("{:?}", laid.kind), laid.spacing[0].to_bits(), laid.spacing[1].to_bits(), frame.left.to_bits(), frame.top.to_bits(), fine.map(f32::to_bits), tiny).hash(&mut hasher);
         let key = (source, hasher.finish(), scale.to_bits());
         let cached = self.tree.patterns.lock().unwrap().get_mut(&key).map(|tile| {
             tile.used = std::time::Instant::now();
@@ -3189,21 +3193,18 @@ impl<'a> Drawer<'a> {
                 Some((picture, image))
             }
             None => {
+                // Figma has one that reaches past its cell in an image of its
+                // own, which it draws everywhere it is
+                let own = laid.past && hard.is_some();
+                let drawn = if own { laid.all() } else { tile };
                 let mut recorder = PictureRecorder::new();
-                let canvas = recorder.begin_recording(tile, false);
+                let canvas = recorder.begin_recording(Rect::from_size(drawn.size()), false);
                 let mut inner = Drawer::new(self.tree, self.images, self.kit, canvas, scale);
                 inner.patterns = self.patterns + 1;
                 inner.aa = self.aa || tiny;
                 inner.hard = hard.is_some();
-                // Figma draws it into a texture of the tile, so none of it's in
-                // the rows or columns moved beside it. Only where some would
-                // be, as a cut at a part of a pixel shows as a line
-                let past = self.tree.info(source).bounds.is_none_or(|bounds| !skia_safe::Contains::contains(&Rect::from_xywh(frame.left, frame.top, laid.tile.width(), laid.tile.height()).with_outset((0.01, 0.01)), bounds));
-                for &(x, y) in placements {
+                for (x, y) in if own { vec![(-drawn.left, -drawn.top)] } else { laid.copies(tile) } {
                     canvas.save();
-                    if past && placements.len() > 1 {
-                        canvas.clip_rect(Rect::from_xywh(x, y, laid.tile.width(), laid.tile.height()), None, tiny);
-                    }
                     canvas.translate((x - frame.left, y - frame.top));
                     inner.draw(source);
                     canvas.restore();
@@ -3214,8 +3215,11 @@ impl<'a> Drawer<'a> {
                 self.used_images.append(&mut inner.used_images);
                 self.counts += inner.counts;
                 drop(inner);
-                let picture = recorder.finish_recording_as_picture(Some(&tile))?;
-                let image = hard.and_then(|scale| draw::tile_image(&picture, tile, scale));
+                let mut picture = recorder.finish_recording_as_picture(Some(&Rect::from_size(drawn.size())))?;
+                if own {
+                    picture = laid.spread(&picture, scale, images)?;
+                }
+                let image = fine.and_then(|scale| draw::tile_image(&picture, tile, scale, images, false));
                 let mut patterns = self.tree.patterns.lock().unwrap();
                 // Images of it at other scales go, but the last few used, as a
                 // zoom's soon back to them, or other nodes have it at those
@@ -3487,17 +3491,22 @@ pub(super) struct Pattern {
     frame: Rect,
     kind: rt::PatternTileType,
     spacing: [f32; 2],
-    /// What repeats, as Figma draws it: its source once
+    /// How far apart its source is drawn across and down, and how far it
+    /// reaches from the corner of its frame
+    cell: (f32, f32),
+    reach: Rect,
+    /// Whether it reaches past its cell, over others
+    pub past: bool,
+    /// What repeats: a cell, with every other row or column moved, or two of
+    /// them where it's `past`, as what's moved isn't then the same
     pub tile: Rect,
-    /// What does where every other row or column is moved, but by nothing
-    /// else: two of them, and where in it its source is drawn
+    /// What repeats with none of it moved
     whole: Rect,
-    placements: Vec<(f32, f32)>,
     pub factor: f32,
 }
 
 impl Pattern {
-    pub fn laid(paint: &rt::Paint) -> Option<Pattern> {
+    pub fn laid(paint: &rt::Paint, tree: &Tree) -> Option<Pattern> {
         let source = paint.pattern_source_node_id?;
         let frame = paint.pattern_source_absolute_bounds?.to_skia();
         let (sw, sh) = (frame.width().max(1e-3), frame.height().max(1e-3));
@@ -3505,26 +3514,106 @@ impl Pattern {
         let spacing = paint.pattern_spacing.unwrap_or([0.0, 0.0]);
         let (cw, ch) = (sw * (1.0 + spacing[0]).max(0.01), sh * (1.0 + spacing[1]).max(0.01));
         let kind = paint.pattern_tile_type.unwrap_or(rt::PatternTileType::Rectangular);
-        let (whole, placements) = match kind {
-            rt::PatternTileType::HorizontalHexagonal => (Rect::from_wh(cw, ch * 2.0), vec![(0.0, 0.0), (cw / 2.0, ch), (-cw / 2.0, ch)]),
-            rt::PatternTileType::VerticalHexagonal => (Rect::from_wh(cw * 2.0, ch), vec![(0.0, 0.0), (cw, ch / 2.0), (cw, -ch / 2.0)]),
-            _ => (Rect::from_wh(cw, ch), vec![(0.0, 0.0)]),
+        let tile = Rect::from_wh(cw, ch);
+        let whole = match kind {
+            rt::PatternTileType::HorizontalHexagonal => Rect::from_wh(cw, ch * 2.0),
+            rt::PatternTileType::VerticalHexagonal => Rect::from_wh(cw * 2.0, ch),
+            _ => tile,
         };
-        Some(Pattern { source, frame, kind, spacing, tile: Rect::from_wh(cw, ch), whole, placements, factor })
+        let reach = tree.info(source).bounds.map_or(Rect::from_wh(sw, sh), |bounds| bounds.with_offset((-frame.left, -frame.top)));
+        let past = !skia_safe::Contains::contains(&tile.with_outset((0.01, 0.01)), reach);
+        Some(Pattern { source, frame, kind, spacing, cell: (cw, ch), reach, past, tile: if past { whole } else { tile }, whole, factor })
+    }
+
+    /// Where the source is drawn to fill `area`, in the order Figma does: row
+    /// by row, each from left to right, over what's reached there from before
+    fn copies(&self, area: Rect) -> Vec<(f32, f32)> {
+        // Closer than this, what's under the last few isn't drawn
+        const MOST: f32 = 8.0;
+        let (cw, ch) = self.cell;
+        // Half a cell more, as some are moved by that
+        let first = |from: f32, cell: f32| (-from / cell - 1.5).ceil().max(-MOST) as i32;
+        let last = |to: f32, cell: f32| (to / cell + 0.5).floor().min(MOST) as i32;
+        let [across, down] = self.staggered();
+        let mut out = Vec::new();
+        for row in first(self.reach.bottom, ch)..=last(area.bottom - self.reach.top, ch) {
+            for column in first(self.reach.right, cw)..=last(area.right - self.reach.left, cw) {
+                let half = |moved: bool, nth: i32, cell: f32| if moved && nth & 1 != 0 { cell / 2.0 } else { 0.0 };
+                let at = (column as f32 * cw + half(across, row, cw), row as f32 * ch + half(down, column, ch));
+                // One that only touches the edge isn't in it
+                if Rect::intersects2(&self.reach.with_offset(at), &area.with_inset((0.01, 0.01))) {
+                    out.push(at);
+                }
+            }
+        }
+        out
     }
 
     /// Whether every other row is moved by half a tile, and column
     pub fn moved(&self) -> [bool; 2] {
+        self.staggered().map(|moved| moved && !self.past)
+    }
+
+    fn staggered(&self) -> [bool; 2] {
         [self.kind == rt::PatternTileType::HorizontalHexagonal, self.kind == rt::PatternTileType::VerticalHexagonal]
     }
 
     /// Texels a unit of the image `tile` is drawn into where it's shown at
-    /// `px` pixels a unit: 2 a pixel but 16 across it at least, as Figma's,
-    /// or fewer where that's too big, or None where that's still too big
-    pub fn texels(tile: Rect, px: f32) -> Option<f32> {
+    /// `px` pixels a unit: 2 a pixel but 16 across all of its source at
+    /// least, as Figma's, or fewer where that's too big, or None where that's
+    /// still too big
+    pub fn texels(&self, px: f32) -> Option<f32> {
         // Zooms a hair apart have the same
         let scale = (((px * 2.0).log2() * 4096.0).round() / 4096.0).exp2();
-        draw::tile_scale(tile, scale.max(16.0 / tile.width().min(tile.height())))
+        let all = self.all();
+        let area = |rect: &Rect| rect.width() * rect.height();
+        let biggest = if self.past && area(&all) > area(&self.tile) { all } else { self.tile };
+        draw::tile_scale(biggest, scale.max(16.0 / all.width().min(all.height())))
+    }
+
+    /// Texels a unit of its tile's image where it's `past`, shown at `px`
+    /// pixels a unit, and whether they're smoothed when taken. Figma draws
+    /// each of its source from the source's own first texel, which in the
+    /// tile is within one where they aren't whole texels apart, so there it
+    /// has more. And exact tiles average all the texels under a pixel, not
+    /// the ones at the 16 places Figma has where those are fewer, unless
+    /// they're smoothed, which ones this many times as big don't look
+    pub fn fine(&self, px: f32) -> Option<(f32, bool)> {
+        let scale = self.texels(px)?;
+        let [across, down] = self.staggered().map(|moved| if moved { 0.5 } else { 1.0 });
+        let whole = |scale: f32| [self.cell.0 * across, self.cell.1 * down].iter().all(|apart| (apart * scale - (apart * scale).round()).abs() < 0.01);
+        let most: f32 = match () {
+            _ if scale > px * 3.5 => 8.0,
+            _ if whole(scale) => 1.0,
+            _ if whole(scale * 2.0) => 2.0,
+            _ => 4.0,
+        };
+        let (w, h) = (self.tile.width() * scale, self.tile.height() * scale);
+        let fits = |times: &f32| w * h * times * times <= (1 << 18) as f32 && w.max(h) * times <= 4096.0;
+        let times = [8.0, 4.0, 2.0].into_iter().filter(|&times| times <= most).find(fits).unwrap_or(1.0);
+        Some((scale * times, times > 2.0))
+    }
+
+    /// All of its source, from the corner of its frame
+    fn all(&self) -> Rect {
+        Rect::join2(self.reach, Rect::from_size(self.frame.size()))
+    }
+
+    /// Its source, `picture`, drawn into an image at `scale` texels a unit and
+    /// that into its tile
+    fn spread(&self, picture: &Picture, scale: f32, images: bool) -> Option<Picture> {
+        let all = self.all();
+        let (image, _) = draw::tile_image(picture, Rect::from_size(all.size()), scale, images, true)?;
+        let mut recorder = PictureRecorder::new();
+        let canvas = recorder.begin_recording(self.tile, false);
+        for (x, y) in self.copies(self.tile) {
+            canvas.save();
+            canvas.translate((x + all.left, y + all.top));
+            canvas.scale((1.0 / scale, 1.0 / scale));
+            canvas.draw_image_with_sampling_options(&image, (0, 0), SamplingOptions::new(FilterMode::Nearest, MipmapMode::None), None);
+            canvas.restore();
+        }
+        recorder.finish_recording_as_picture(Some(&self.tile))
     }
 
     /// Places the tile, from its corner, over a node `w` by `h`
