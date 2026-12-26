@@ -928,6 +928,10 @@ mod tests {
             });
             done.send(()).unwrap();
         });
+        let since = std::time::Instant::now();
+        while shared.2.load(Ordering::SeqCst) == 0 && since.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         std::thread::sleep(Duration::from_millis(300));
         let asked = shared.2.load(Ordering::SeqCst);
         assert_eq!(asked, 1, "asked {asked} times in 300 ms with nothing split");

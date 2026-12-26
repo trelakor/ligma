@@ -444,7 +444,10 @@ fn clocks_up_only_while_moving() {
         rested(stage);
         // Nothing where there's no such driver, or with battery saver on
         let asked = ASKED.lock().unwrap().clone();
-        assert!(asked.is_empty() || asked == [(true, 0), (false, 0)].repeat(6) || asked.len() == 1 && asked[0].1 != 0, "asked {asked:?}");
+        // The move just before it's hidden can come along with that, which
+        // leaves nothing moving
+        let each_move = |moves| asked == [(true, 0), (false, 0)].repeat(moves);
+        assert!(asked.is_empty() || each_move(6) || each_move(5) || asked.len() == 1 && asked[0].1 != 0, "asked {asked:?}");
         println!("moving::clocks_up_only_while_moving: asked {asked:?}");
     });
 }
