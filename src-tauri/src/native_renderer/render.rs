@@ -234,6 +234,9 @@ pub enum Msg {
     /// How many each of its long-lived maps and lists has
     #[cfg(test)]
     Sizes(Sender<Vec<(&'static str, usize)>>),
+    /// See `Stage::unshare`
+    #[cfg(test)]
+    Unshare(f64),
     Quit,
 }
 
@@ -7393,7 +7396,10 @@ impl Painter {
                     self.effects_answered += 1;
                 }
                 trace(|| format!("image {key} shared with none left"));
-                let _ = self.effects.send(Job::Resize { key, width: shown, gone: at });
+                // Asked for bigger since, that's on its way, and this would
+                // come after it and stay
+                let width = self.asked.get(&key).copied().unwrap_or(shown);
+                let _ = self.effects.send(Job::Resize { key, width, gone: at });
             }
             Msg::Resize(width, height) => {
                 if (width, height) != self.gpu.size && width > 0 && height > 0 {
@@ -7506,6 +7512,15 @@ impl Painter {
                     self.kept.lock().unwrap().outdate(|kept| kept != key);
                     self.asked.remove(&key);
                     self.ask(&[(key, width)], None);
+                }
+            }
+            #[cfg(test)]
+            Msg::Unshare(shown) => {
+                let effects: Vec<String> = self.asked.keys().filter(|key| key.starts_with(EFFECT)).cloned().collect();
+                for key in effects {
+                    // Answered here, as it would have been where it's sent
+                    self.kept.lock().unwrap().answered += 1;
+                    self.handle(Msg::Shared { key, others: Vec::new(), size: (0, 0), shown, at: 0 });
                 }
             }
             #[cfg(test)]

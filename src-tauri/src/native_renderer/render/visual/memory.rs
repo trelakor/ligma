@@ -621,6 +621,21 @@ fn shaders_of_copies_run_once() {
     });
 }
 
+/// Asked for bigger while others' that does for it smaller was let go of, what
+/// a shader drew came small last, and stayed blurry till it was zoomed
+#[test]
+fn shaders_shared_late_stay_sharp() {
+    if super::software() {
+        return;
+    }
+    open("scenes/shaders", true, |open| {
+        let stage = open.start(Look::new(-10.0, -10.0, 1.0, (1100, 900)));
+        let was = stage.still();
+        stage.unshare(4.0);
+        check("memory::shaders_shared_late_stay_sharp", &stage.still(), "once those others had are gone", &was, &Allow { most: 1, some: 0, line: 0 });
+    });
+}
+
 /// `change` made to each field of what says which effects are on `ids`
 fn change_effects(page: &mut Page, ids: &[u32], change: impl Fn(&str, &mut Value)) -> Vec<u8> {
     page.edit(ids, |_, _, node| {

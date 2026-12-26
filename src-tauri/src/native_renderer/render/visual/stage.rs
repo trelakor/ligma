@@ -536,6 +536,13 @@ impl Stage {
         self.tell(Msg::Rerun);
     }
 
+    /// As if what others' effects drew had been said to do for each one's
+    /// `width` wide, then let go of, and they'd been asked for as wide as
+    /// they are since
+    pub fn unshare(&self, width: f64) {
+        self.tell(Msg::Unshare(width));
+    }
+
     /// Has every image come as big as `width` pixels takes, whatever it was
     /// asked for at
     pub fn come(&self, width: f64) {
