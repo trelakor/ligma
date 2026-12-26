@@ -24,6 +24,10 @@ const REDRAWN: Allow = Allow { most: 16, some: 1000, line: 2 };
 fn redrawn(edit: &str) -> Allow {
     match edit {
         "shadow-radius" => Allow { most: 32, ..REDRAWN },
+        // An edge right where two of Vello's squares of 16 pixels meet can
+        // have two samples tipped by how floats round, a hundred thousandth
+        // of a pixel off as it's drawn from elsewhere
+        _ if super::software() => Allow { most: 32, ..REDRAWN },
         _ => REDRAWN,
     }
 }
