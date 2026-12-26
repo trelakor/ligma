@@ -113,9 +113,10 @@ fn removed() {
             // whose one allocator is every list's by then. So any of these
             // of a list or allocator that's open or closed as it shouldn't
             // be is said. And what's recorded takes the spare buffer to be
-            // as big as was asked for
+            // as big as was asked for. Nor can the spare fence be shared, which
+            // Vello starting meanwhile asks for
             let found = EXPECTED.lock().unwrap().take().unwrap();
-            let expected = |found: &String| ["#527:", "#540:", "#543:", "#547:", "#837:"].iter().any(|open| found.starts_with(&format!("ERROR {open}"))) || found.contains("'Ligma spare buffer'") || found.contains(&format!("only has {BUFFER} bytes"));
+            let expected = |found: &String| ["#527:", "#540:", "#543:", "#547:", "#837:", "#1041:"].iter().any(|open| found.starts_with(&format!("ERROR {open}"))) || found.contains("'Ligma spare buffer'") || found.contains(&format!("only has {BUFFER} bytes"));
             let wrong: Vec<_> = found.iter().filter(|found| !expected(found)).collect();
             assert!(wrong.is_empty(), "{test}: {wrong:#?}");
         }
