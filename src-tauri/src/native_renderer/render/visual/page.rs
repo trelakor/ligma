@@ -9,6 +9,7 @@ use std::sync::Arc;
 use serde_json::json;
 
 use super::super::super::rt::{Def, DefKind, Raw, Schema, Type, Value};
+use super::stage::COPY_OF;
 
 /// Fields of a node that say which nodes it's of
 const ONE: [&str; 8] = ["childIndex", "alphaNodeIndex", "colorNodeIndex", "patternSourceNodeId", "spatialPlaneContentId", "spatialTransformChildId", "localBackdropIndex", "fillIndex"];
@@ -127,6 +128,20 @@ impl Fields {
         self.set("transform", record(["m00", "m01", "m02", "m10", "m11", "m12"].into_iter().zip([1.0, 0.0, x, 0.0, 1.0, y])));
     }
 
+    /// The first paint it's filled with is `paint`
+    pub fn set_paint(&mut self, paint: u32) {
+        let Some(Value::Record(geometry)) = self.get_mut("geometry") else { return };
+        if let Some((_, Value::Array(paints))) = geometry.iter_mut().find(|(name, _)| &**name == "paintIndices") {
+            paints[0] = Value::Uint(paint);
+        }
+    }
+
+    /// The path it draws, if it's one that does
+    pub fn path(&mut self) -> Option<&mut u32> {
+        let Some(Value::Record(geometry)) = self.get_mut("geometry") else { return None };
+        geometry.iter_mut().find_map(|(name, value)| if let ("pathIndex", Value::Uint(path)) = (&**name, value) { Some(path) } else { None })
+    }
+
     /// The paths and paints it draws with, by their places in the lists
     fn uses(&mut self, mut each: impl FnMut(bool, &mut u32)) {
         fn within(name: &str, value: &mut Value, each: &mut dyn FnMut(bool, &mut u32)) {
@@ -151,8 +166,13 @@ pub struct Page {
     schema: &'static Schema,
     header: serde_json::Value,
     paths: Vec<Arc<[u8]>>,
-    /// Those paths, and more, sent so far
-    sent: HashSet<usize>,
+    /// The first of those with the same hash as each, where one's sent twice
+    first: Vec<u32>,
+    /// How many of the nodes sent and not let go of have each path: one
+    /// none has anymore, Figma sends all again
+    had: HashMap<u32, usize>,
+    /// The paths of nodes the next frame lets go of
+    leaves: Vec<u32>,
     paints: Vec<Arc<[u8]>>,
     /// Each node as it's sent, by its id
     nodes: HashMap<u32, Arc<[u8]>>,
@@ -183,7 +203,9 @@ impl Page {
             root: header["root"].as_u64().unwrap() as u32,
             header,
             paths: Vec::new(),
-            sent: HashSet::new(),
+            first: Vec::new(),
+            had: HashMap::new(),
+            leaves: Vec::new(),
             paints: Vec::new(),
             nodes: HashMap::new(),
             parents: HashMap::new(),
@@ -195,6 +217,7 @@ impl Page {
             was: HashMap::new(),
         };
         let mut raw = Raw::new(schema, forest);
+        let mut hashes: HashMap<String, u32> = HashMap::new();
         let (all, one) = (page.def("Resources"), page.def("Resource"));
         let of = |def: &Def, name: &str| if let Some(Type::Def(def)) = def.field_named(name).map(|field| field.ty) { def } else { panic!("{name} is something else") };
         loop {
@@ -205,8 +228,9 @@ impl Page {
             for _ in 0..raw.uint().unwrap() {
                 if &*field == "paths" {
                     let from = raw.at();
-                    raw.value(of(all, "paths")).unwrap();
-                    page.sent.insert(page.paths.len());
+                    let hash = raw.value(of(all, "paths")).unwrap().get("contentHash").map(|hash| format!("{hash:?}"));
+                    let at = page.paths.len() as u32;
+                    page.first.push(hash.map_or(at, |hash| *hashes.entry(hash).or_insert(at)));
                     page.paths.push(forest[from..raw.at()].into());
                     continue;
                 }
@@ -229,6 +253,9 @@ impl Page {
         }
         page.last = page.nodes.keys().max().unwrap() + 1;
         page.resident = page.nodes.keys().copied().collect();
+        for node in page.nodes.values() {
+            page.value("node", node).uses(|paint, path| if !paint { *page.had.entry(page.first[*path as usize]).or_default() += 1 });
+        }
         for id in page.ids() {
             for of in page.refs(id) {
                 page.parents.entry(of).or_default().push(id);
@@ -362,7 +389,23 @@ impl Page {
         let mut out = Vec::new();
         write(self.schema, ty, false, &Value::Record(path.0), &mut out);
         self.paths.push(out.into());
+        self.first.push(self.paths.len() as u32 - 1);
         self.paths.len() as u32 - 1
+    }
+
+    /// Has all its images be others that look the same, as if it were file
+    /// `number` of many
+    pub fn another(&mut self, images: &[Vec<u8>], number: u32) {
+        for bytes in self.paints.iter_mut().chain(self.nodes.values_mut()) {
+            for hash in images {
+                let places: Vec<usize> = bytes.windows(hash.len()).enumerate().filter(|(_, at)| *at == hash).map(|(at, _)| at).collect();
+                for at in places {
+                    let mut now = bytes.to_vec();
+                    now[at + COPY_OF / 2..at + hash.len()].copy_from_slice(&number.to_le_bytes());
+                    *bytes = now.into();
+                }
+            }
+        }
     }
 
     /// The whole scene, as a frame of it
@@ -372,7 +415,7 @@ impl Page {
             let there: HashSet<u32> = nodes.iter().copied().collect();
             nodes.extend(self.after(part, &mut |id| !there.contains(&id)));
         }
-        self.sent.clear();
+        self.had.clear();
         self.resident = nodes.iter().copied().collect();
         self.frame(0, nodes, Vec::new(), self.parts.clone())
     }
@@ -402,11 +445,20 @@ impl Page {
         header["layers"] = layers.into_iter().map(|(root, x, y)| json!({ "root": root, "x": x, "y": y, "opacity": 1.0 })).collect();
         let (mut paths, mut paints): (Vec<u32>, Vec<u32>) = Default::default();
         let mut at: HashMap<(bool, u32), u32> = HashMap::new();
+        let mut had = std::mem::take(&mut self.had);
+        let mut full = HashSet::new();
         let nodes: Vec<Vec<u8>> = nodes
             .into_iter()
             .map(|id| {
                 let mut node = self.value("node", &self.nodes[&id]);
                 node.uses(|paint, index| {
+                    if !paint {
+                        *index = self.first[*index as usize];
+                        if !had.contains_key(index) {
+                            full.insert(*index);
+                        }
+                        *had.entry(*index).or_default() += 1;
+                    }
                     let list = if paint { &mut paints } else { &mut paths };
                     *index = *at.entry((paint, *index)).or_insert_with(|| {
                         list.push(*index);
@@ -418,6 +470,12 @@ impl Page {
                 out
             })
             .collect();
+        for path in self.leaves.drain(..) {
+            let left = had.entry(path).or_default();
+            *left = left.saturating_sub(1);
+        }
+        had.retain(|_, nodes| *nodes > 0);
+        self.had = had;
         if nodes.is_empty() {
             // Its root, as it was
             let mut out = Vec::new();
@@ -430,7 +488,7 @@ impl Page {
             .map(|index| {
                 let all = self.paths[index as usize].clone();
                 let Type::Def(def) = path else { panic!() };
-                if self.sent.insert(index as usize) {
+                if full.contains(&index) {
                     return all;
                 }
                 let value = Raw::new(self.schema, &all).value(def).unwrap();
@@ -502,6 +560,84 @@ impl Page {
         self.edit(&[group], |_, _, node| node.set_children(&node.children().into_iter().chain(parts.iter().map(|(id, ..)| *id)).collect::<Vec<_>>()))
     }
 
+    /// As it `was` before some changes, or after them again, as an undo or a
+    /// redo has it: what's changed since sent again as others. Not where
+    /// anything's drawn apart, or with patterns, whose sources are by id
+    pub fn back_to(&mut self, was: &Page) -> Option<Vec<u8>> {
+        let source = |page: &Page| page.paints.iter().any(|paint| page.value("paint", paint).get("patternSourceNodeId").is_some());
+        if !self.parts.is_empty() || !was.parts.is_empty() || source(self) || source(was) {
+            return None;
+        }
+        // Where each of its is in the lists here, clones of each other
+        let [paths, paints] = [(&mut self.paths, &was.paths), (&mut self.paints, &was.paints)].map(|(here, there)| {
+            let mut at: HashMap<*const u8, u32> = here.iter().zip(0..).map(|(bytes, at)| (bytes.as_ptr(), at)).collect();
+            let places = there.iter().map(|bytes| {
+                *at.entry(bytes.as_ptr()).or_insert_with(|| {
+                    here.push(bytes.clone());
+                    here.len() as u32 - 1
+                })
+            });
+            places.collect::<Vec<u32>>()
+        });
+        self.first.extend(self.first.len() as u32..self.paths.len() as u32);
+        let (mut now, mut new) = (HashMap::new(), Vec::new());
+        for id in was.after(was.root, &mut |_| true) {
+            if self.nodes.get(&id) == was.nodes.get(&id) {
+                now.insert(id, id);
+                continue;
+            }
+            let mut node = was.value("node", &was.nodes[&id]);
+            node.refs().for_each(|of| *of = now[of]);
+            node.uses(|paint, at| *at = if paint { paints[*at as usize] } else { paths[*at as usize] });
+            now.insert(id, self.put(node));
+            new.push(now[&id]);
+        }
+        self.root = now[&was.root];
+        let kept: HashSet<u32> = self.after(self.root, &mut |_| true).into_iter().collect();
+        let mut released = Vec::new();
+        for id in self.ids().into_iter().filter(|id| !kept.contains(id)) {
+            self.drop(id, &mut released);
+        }
+        self.now = was.now.iter().map(|(first, id)| (*first, now.get(id).copied().unwrap_or(*id))).collect();
+        self.was = self.now.iter().map(|(first, id)| (*id, *first)).collect();
+        for (&id, &again) in &now {
+            if id != again && !was.was.contains_key(&id) {
+                self.now.insert(id, again);
+                self.was.insert(again, id);
+            }
+        }
+        self.resident.extend(&new);
+        Some(self.frame(1, new, released, Vec::new()))
+    }
+
+    /// A copy of node `id` of page `from`, with all that's in it, to be put
+    /// in one of these. None of one with patterns
+    pub fn pasted(&mut self, from: &Page, id: u32) -> Option<u32> {
+        let mut nodes: Vec<(u32, Fields)> = from.after(id, &mut |_| true).into_iter().map(|id| (id, from.value("node", &from.nodes[&id]))).collect();
+        let mut patterned = false;
+        for (_, node) in &mut nodes {
+            patterned |= node.get("patternSourceNodeId").is_some();
+            node.uses(|paint, at| patterned |= paint && from.value("paint", &from.paints[*at as usize]).get("patternSourceNodeId").is_some());
+        }
+        if patterned {
+            return None;
+        }
+        let (mut now, mut had) = (HashMap::new(), HashMap::new());
+        for (id, mut node) in nodes {
+            node.refs().for_each(|of| *of = now[of]);
+            node.uses(|paint, at| {
+                *at = *had.entry((paint, *at)).or_insert_with(|| {
+                    let (to, bytes) = if paint { (&mut self.paints, &from.paints[*at as usize]) } else { (&mut self.paths, &from.paths[*at as usize]) };
+                    to.push(bytes.clone());
+                    to.len() as u32 - 1
+                })
+            });
+            self.first.extend(self.first.len() as u32..self.paths.len() as u32);
+            now.insert(id, self.put(node));
+        }
+        now.get(&id).copied()
+    }
+
     fn edited(&mut self, ids: &[u32], layers: Vec<(u32, f32, f32)>, mut change: impl FnMut(&mut Page, u32, &mut Fields)) -> Vec<u8> {
         // With all they're in
         let (mut way, mut stack) = (HashSet::new(), ids.to_vec());
@@ -513,7 +649,11 @@ impl Page {
                 }
             }
         }
-        let order = self.after(self.root, &mut |id| way.contains(&id));
+        let mut order = self.after(self.root, &mut |id| way.contains(&id));
+        for (part, ..) in &layers {
+            let there: HashSet<u32> = order.iter().copied().collect();
+            order.extend(self.after(*part, &mut |id| way.contains(&id) && !there.contains(&id)));
+        }
         let (mut again, mut new, mut dropped) = (HashMap::new(), Vec::new(), Vec::new());
         for id in order {
             let mut node = self.value("node", &self.nodes[&id].clone());
@@ -530,7 +670,12 @@ impl Page {
             again.insert(id, now);
             new.push(now);
         }
-        self.root = again[&self.root];
+        self.root = again.get(&self.root).copied().unwrap_or(self.root);
+        let layers: Vec<(u32, f32, f32)> = layers.into_iter().map(|(id, x, y)| (again.get(&id).copied().unwrap_or(id), x, y)).collect();
+        if !self.parts.is_empty() {
+            self.parts.clone_from(&layers);
+            self.pinned.extend(layers.iter().map(|(id, ..)| *id));
+        }
         // Which a pattern's paint says its source is
         if again.keys().any(|id| self.pinned.contains(id)) {
             for at in 0..self.paints.len() {
@@ -582,9 +727,13 @@ impl Page {
                 parents.retain(|parent| *parent != id);
             }
         }
-        self.nodes.remove(&id);
+        let node = self.nodes.remove(&id);
         self.parents.remove(&id);
-        self.resident.remove(&id);
+        if self.resident.remove(&id) {
+            let mut leaves = std::mem::take(&mut self.leaves);
+            self.value("node", &node.unwrap()).uses(|paint, path| if !paint { leaves.push(self.first[*path as usize]) });
+            self.leaves = leaves;
+        }
         released.push(id);
     }
 }

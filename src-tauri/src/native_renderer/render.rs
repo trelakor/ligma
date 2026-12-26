@@ -231,6 +231,9 @@ pub enum Msg {
     /// out
     #[cfg(test)]
     Lessen,
+    /// See `Stage::later`
+    #[cfg(test)]
+    Later(Duration),
     /// How many each of its long-lived maps and lists has
     #[cfg(test)]
     Sizes(Sender<Vec<(&'static str, usize)>>),
@@ -7530,6 +7533,8 @@ impl Painter {
                 SPARES_IN_TEST.store(self.spare.len() + self.maker.as_ref().map_or(0, |maker| maker.ready.lock().unwrap().len()), std::sync::atomic::Ordering::Relaxed);
                 let _ = reply.send(self.images.bytes() + gone);
             }
+            #[cfg(test)]
+            Msg::Later(by) => self.later(by),
             #[cfg(test)]
             Msg::Sizes(reply) => {
                 let _ = reply.send(self.sizes());

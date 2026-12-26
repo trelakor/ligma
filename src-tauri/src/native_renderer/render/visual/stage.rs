@@ -32,6 +32,9 @@ pub struct Fixture {
     code: HashMap<String, String>,
 }
 
+/// How much of an image's hash its copies in other files have too
+pub const COPY_OF: usize = 32;
+
 impl Fixture {
     /// Device pixels a CSS pixel where it was recorded, which Figma's own
     /// pictures of it are drawn at, as its checkerboard's squares are sized
@@ -81,6 +84,18 @@ impl Fixture {
             code.extend(other.code.clone());
         }
         Arc::new(Fixture { meta: self.meta.clone(), frames: self.frames.clone(), images, code })
+    }
+
+    /// Image `hash`, or the one it's another file's copy of, see
+    /// `Page::another`
+    fn image(&self, hash: &str) -> Option<&Vec<u8>> {
+        let copied = || hash.get(..COPY_OF).and_then(|of| self.images.iter().find(|(key, _)| key.starts_with(of)));
+        self.images.get(hash).or_else(|| copied().map(|(_, bytes)| bytes))
+    }
+
+    /// Its images' hashes
+    pub fn hashes(&self) -> impl Iterator<Item = &String> {
+        self.images.keys()
     }
 
     /// Its images' bytes, biggest first
@@ -243,7 +258,7 @@ impl Images {
         }) {
             return Msg::Image(key.to_string(), img, Some(width));
         }
-        let ready = fixture.images.get(hash).map(|bytes| {
+        let ready = fixture.image(hash).map(|bytes| {
             let _timed = super::super::super::span::alone("decode an image");
             let began = Instant::now();
             let ready = run::ready(bytes, width, adjust);
@@ -253,7 +268,7 @@ impl Images {
             ready
         });
         if SMALLS.lock().unwrap().is_some() {
-            if let Some(kept) = fixture.images.get(hash).and_then(|bytes| run::small_of(bytes, width)) {
+            if let Some(kept) = fixture.image(hash).and_then(|bytes| run::small_of(bytes, width)) {
                 let mut smalls = SMALLS.lock().unwrap();
                 let smalls = smalls.get_or_insert_default();
                 if smalls.get(hash).is_none_or(|had| had.2 > kept.2) {
@@ -579,6 +594,11 @@ impl Stage {
     /// Whether it's found the GPU removed, for the app to start another
     pub fn lost(&self) -> bool {
         self.hub.lost.load(Ordering::SeqCst)
+    }
+
+    /// As if nothing had come for `by` longer, for what waits for that
+    pub fn later(&self, by: Duration) {
+        self.tell(Msg::Later(by));
     }
 
     /// How many each of the renderer's long-lived maps and lists has

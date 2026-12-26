@@ -17,6 +17,8 @@ use super::picture::LINE;
 use super::stage::{Fixture, Stage, PACE};
 use super::{data, left, Allow, Look, MADE_OF};
 
+/// The scenes things are pasted from
+const PASTED: [&str; 5] = ["text", "blurs", "photos", "masks", "layouts"];
 /// How far off a square of 10 pixels may be. Edges just where pixels meet, as
 /// many are close to, go either way as what's beside them is drawn again,
 /// which rounding noise in what blends there makes the most of
@@ -24,17 +26,22 @@ const ALLOW: Allow = Allow { most: 10, some: 1_000_000, line: usize::MAX };
 /// All of a scene, closer to it, and from afar
 const LOOKS: [(f64, f64, f64); 3] = [(0.0, 0.0, 1.0), (160.0, 120.0, 2.3), (-60.0, -40.0, 0.45)];
 
-struct Random(u64);
+pub(super) struct Random(u64);
 
 impl Random {
-    fn below(&mut self, most: usize) -> usize {
+    /// As few numbers near each other start alike
+    pub(super) fn seeded(seed: u64) -> Random {
+        Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+
+    pub(super) fn below(&mut self, most: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         (self.0 % most.max(1) as u64) as usize
     }
 
-    fn unit(&mut self) -> f32 {
+    pub(super) fn unit(&mut self) -> f32 {
         self.below(1 << 16) as f32 / (1 << 16) as f32
     }
 
@@ -43,21 +50,96 @@ impl Random {
     }
 }
 
+/// A page as it's changed, with what undoing goes back to, and redoing on to
+#[derive(Clone)]
+pub(super) struct Edited {
+    pub page: Page,
+    past: Vec<Page>,
+    ahead: Vec<Page>,
+}
+
+/// Changes that can be undone
+const PAST: usize = 6;
+
+impl Edited {
+    pub fn new(page: Page) -> Edited {
+        Edited { page, past: Vec::new(), ahead: Vec::new() }
+    }
+
+    /// One change, undone or redone at times, or something of page `other`
+    /// pasted: what it is, and what's sent of it
+    pub fn change(&mut self, other: &Page, random: &mut Random) -> Option<(String, Vec<u8>)> {
+        let kind = random.below(16);
+        if kind < 3 {
+            let (from, to) = if kind == 2 { (&mut self.ahead, &mut self.past) } else { (&mut self.past, &mut self.ahead) };
+            let steps = 1 + random.below(3).min(from.len().saturating_sub(1));
+            let mut now = self.page.clone();
+            let sent = now.back_to(from.get(from.len().checked_sub(steps)?)?)?;
+            to.push(std::mem::replace(&mut self.page, now));
+            for _ in 0..steps {
+                to.extend(from.pop());
+            }
+            // Itself, which it's at now
+            to.pop();
+            return Some((format!("{steps} {}", ["undone", "undone", "redone"][kind]), sent));
+        }
+        let before = self.page.clone();
+        let sent = if kind == 3 { pasted(&mut self.page, other, random) } else { change(&mut self.page, random) }?;
+        self.ahead.clear();
+        self.past.push(before);
+        if self.past.len() > PAST {
+            self.past.remove(0);
+        }
+        Some(sent)
+    }
+}
+
+/// Something of page `other` put in a group of `page`
+fn pasted(page: &mut Page, other: &Page, random: &mut Random) -> Option<(String, Vec<u8>)> {
+    let groups = |page: &Page| page.within(page.root).into_iter().filter(|id| page.node(*id).op() == "GROUP" && !page.node(*id).children().is_empty()).collect::<Vec<u32>>();
+    let (from, to) = (random.of(&groups(other))?, random.of(&groups(page))?);
+    let id = random.of(&other.node(from).children())?;
+    let copy = page.pasted(other, id)?;
+    let place = random.below(8);
+    let sent = page.edit(&[to], |_, _, node| {
+        let mut children = node.children();
+        children.insert(place.min(children.len()), copy);
+        node.set_children(&children);
+    });
+    Some((format!("node {id} of another page pasted in {to}"), sent))
+}
+
 /// One change of `page`, what it is and what's sent of it. What's dragged
 /// stays apart through others till it's let go of
 fn change(page: &mut Page, random: &mut Random) -> Option<(String, Vec<u8>)> {
-    let mut nodes: Vec<(u32, Fields)> = page.within(page.root).into_iter().map(|id| (id, page.node(id))).collect();
+    let mut ids = page.within(page.root);
+    for &(part, ..) in &page.parts {
+        ids.extend(page.within(part).into_iter().filter(|id| !ids.contains(id)).collect::<Vec<u32>>());
+    }
+    let mut nodes: Vec<(u32, Fields)> = ids.into_iter().map(|id| (id, page.node(id))).collect();
     // Not dragged, being drawn nowhere themselves
     let sources: HashSet<u32> = nodes.iter().filter_map(|(_, node)| node.get("patternSourceNodeId")?.num()).flat_map(|id| page.within(id as u32)).collect();
-    // What's dragged is let be, as others in the scene can be of it too
+    // What's dragged is let be, as others in the scene can be of it too, but
+    // for its colors and the like, which someone else can change meanwhile
     let dragged: HashSet<u32> = page.parts.iter().flat_map(|&(id, ..)| page.within(id)).collect();
     // Nor does one ever go without what it's of
     let holds: HashSet<u32> = nodes.iter().filter(|(_, node)| node.get("patternSourceNodeId").is_some()).map(|(id, _)| *id).collect();
-    nodes.retain(|(id, _)| !dragged.contains(id));
+    let kind = random.below(13);
+    nodes.retain(|(id, _)| matches!(kind, 2..=5 | 12) || !dragged.contains(id));
     let which = |able: &dyn Fn(&Fields) -> bool| -> Vec<u32> { nodes.iter().filter(|(_, node)| able(node)).map(|(id, _)| *id).collect() };
     let solid = page.solid();
     let painted = |node: &Fields| node.get("geometry").and_then(|geometry| geometry.get("paintIndices")).map_or(&[][..], Value::items).first().and_then(Value::num).map(|paint| paint as u32);
-    let kind = random.below(12);
+    if kind == 12 {
+        // Another mode of variables: every color another, all at once
+        let filled = which(&|node| node.op() == "FILL" && painted(node).is_some_and(|paint| solid.contains(&paint)));
+        let mut now: HashMap<u32, u32> = HashMap::new();
+        let sent = page.edit(&filled, |page, _, node| {
+            let paint = painted(node).unwrap();
+            let paint = *now.entry(paint).or_insert_with(|| page.paint(paint, [random.unit(), random.unit(), random.unit()]));
+            node.set_paint(paint);
+        });
+        return (!filled.is_empty()).then(|| (format!("{} nodes in another mode", filled.len()), sent));
+    }
     if kind == 11 && page.parts.is_empty() {
         return Some(("sent again".into(), page.again()));
     }
@@ -119,16 +201,7 @@ fn change(page: &mut Page, random: &mut Random) -> Option<(String, Vec<u8>)> {
         5 => {
             let paint = page.paint(painted(node).unwrap(), [a, b, c]);
             what = "recolored".into();
-            node.set("geometry", {
-                let mut geometry = node.get("geometry").unwrap().clone();
-                if let Value::Record(fields) = &mut geometry {
-                    let paints = fields.iter_mut().find(|(name, _)| &**name == "paintIndices");
-                    if let Some((_, Value::Array(paints))) = paints {
-                        paints[0] = Value::Uint(paint);
-                    }
-                }
-                geometry
-            });
+            node.set_paint(paint);
         }
         8 | 9 => {
             // Put in a layer, or out of what it's in, as a mask turned off
@@ -162,17 +235,20 @@ fn change(page: &mut Page, random: &mut Random) -> Option<(String, Vec<u8>)> {
 /// units encoded a few a pass at times
 fn shuffle(name: &str, seed: u64, steps: usize, split: Option<u32>) -> Vec<String> {
     let fixture = Fixture::open(&data().join(format!("scenes/{name}.zip")));
-    let mut page = Page::read(&fixture.frames[0]);
-    // As few numbers near each other start alike
-    let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    // What's pasted is of a scene like it, or one that's not at all
+    let other = PASTED[seed as usize % PASTED.len()];
+    let other = Fixture::open(&data().join(format!("scenes/{other}.zip")));
+    let mut edited = Edited::new(Page::read(&fixture.frames[0]));
+    let pasted = Page::read(&other.frames[0]);
+    let mut random = Random::seeded(seed);
     let (x, y, scale) = LOOKS[seed as usize % LOOKS.len()];
     let mut look = Look::new(x, y, scale, (820, 720)).on_pixels();
-    let mut stage = Stage::open(&fixture, true, split);
-    stage.tab("edited").send(&page.whole(), |header| look.put(header));
+    let mut stage = Stage::open(&fixture.with(&[other]), true, split);
+    stage.tab("edited").send(&edited.page.whole(), |header| look.put(header));
     stage.still();
     let (mut off, mut done) = (Vec::new(), Vec::new());
     for step in 0..steps {
-        let changes: Vec<_> = (0..1 + random.below(3)).filter_map(|_| change(&mut page, &mut random)).collect();
+        let changes: Vec<_> = (0..1 + random.below(3)).filter_map(|_| edited.change(&pasted, &mut random)).collect();
         // None of what was picked is there to change
         if changes.is_empty() {
             continue;
@@ -195,7 +271,7 @@ fn shuffle(name: &str, seed: u64, steps: usize, split: Option<u32>) -> Vec<Strin
         let still = stage.still();
         SLICE_IN_TEST[0].store(usize::MAX, Ordering::Relaxed);
         assert_eq!(stage.refused(), 0, "{name} {seed}: step {step}'s frames weren't taken in, after {done:?}");
-        let mut opened = page.clone();
+        let mut opened = edited.page.clone();
         stage.tab(&format!("opened {step}")).send(&opened.whole(), |header| look.put(header));
         let expected = stage.still();
         for (when, shown) in now.map(|now| ("at once", now)).into_iter().chain([("still", still)]) {
@@ -314,7 +390,7 @@ fn longer() {
 /// where it's `split`
 fn arriving(name: &str, seed: u64, times: usize, split: Option<u32>) -> Vec<String> {
     let fixture = Fixture::open(&data().join(format!("scenes/{name}.zip")));
-    let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let mut random = Random::seeded(seed);
     let looks = LOOKS.map(|(x, y, scale)| Look::new(x, y, scale, (820, 720)).on_pixels());
     let mut stage = Stage::open(&fixture, true, split);
     let mut truths = HashMap::new();
