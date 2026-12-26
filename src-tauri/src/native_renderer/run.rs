@@ -2291,18 +2291,18 @@ const NEVER: Duration = Duration::from_secs(3600);
 
 /// Images read from the page at once. Each waits 0.2 s for the first of it to
 /// come, so with 12 half the time went by with nothing coming
-const FETCHES: usize = 24;
+pub(super) const FETCHES: usize = 24;
 /// Of those, decoded at once, as more would take the cores Figma's page
 /// and the renderer need
 const DECODES: usize = 8;
 
 /// One of the `DECODES` image decodes at a time, held till it's dropped
-struct Decoding;
+pub(super) struct Decoding;
 
 static DECODING: (Mutex<usize>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
 
 impl Decoding {
-    fn start() -> Decoding {
+    pub(super) fn start() -> Decoding {
         let mut running = DECODING.0.lock().unwrap();
         while *running >= DECODES {
             running = DECODING.1.wait(running).unwrap();

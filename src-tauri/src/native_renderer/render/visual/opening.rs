@@ -53,6 +53,13 @@ fn census() -> BTreeMap<String, f64> {
     out
 }
 
+/// `census` from the most of them, in a line, with `LIGMA_NATIVE_CENSUS=1`
+pub(super) fn by_purpose() -> String {
+    let mut by: Vec<_> = census().into_iter().filter(|(_, mb)| *mb >= 2.0).collect();
+    by.sort_by(|a, b| b.1.total_cmp(&a.1));
+    by.iter().map(|(what, mb)| format!("{what} {mb:.0}")).collect::<Vec<_>>().join(", ")
+}
+
 fn census_of(by: &BTreeMap<String, f64>, kind: &str, thread: &str) -> f64 {
     by.iter().filter(|(what, _)| what.starts_with(kind) && what.ends_with(thread)).map(|(_, mb)| mb).sum()
 }

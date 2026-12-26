@@ -211,6 +211,9 @@ impl Images {
             self.busy.fetch_add(1, Ordering::SeqCst);
             if let Some(request) = self.requests.take(Duration::from_millis(1)) {
                 self.asked.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(PACE.load(Ordering::Relaxed)));
+                // Its turn held till it's on the GPU, as in the app
+                let _decoding = run::Decoding::start();
                 let mut fetched = self.fetch(&request.key, request.width);
                 if let Msg::Image(_, img, _) = &mut fetched {
                     self.requests.uploads.upload(img);
@@ -232,7 +235,6 @@ impl Images {
         if *self.lost.lock().unwrap() {
             return Msg::Failed(key.to_string());
         }
-        std::thread::sleep(Duration::from_millis(PACE.load(Ordering::Relaxed)));
         let fixture = self.fixture.lock().unwrap().clone();
         let small = SMALLS.lock().unwrap().as_ref().and_then(|smalls| smalls.get(hash).cloned());
         if let Some((img, _)) = small.as_deref().and_then(|small| {

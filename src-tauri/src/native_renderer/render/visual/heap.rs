@@ -1021,8 +1021,7 @@ fn heap() {
     let at = |index: usize| parts[index].parse::<f64>().unwrap();
     let look = Look::new(at(1), at(2), at(3), (1920, 1080));
     let counting = std::env::var_os("LIGMA_VISUAL_WHO").is_some();
-    // As many as the app decodes at once
-    FETCHES.store(8, Ordering::Relaxed);
+    FETCHES.store(super::super::super::run::FETCHES, Ordering::Relaxed);
     PACE.store(std::env::var("LIGMA_VISUAL_PACE").ok().and_then(|pace| pace.parse().ok()).unwrap_or(0), Ordering::Relaxed);
     let asleep = std::env::var("LIGMA_VISUAL_ASLEEP").ok().and_then(|seconds| seconds.parse().ok()).unwrap_or(6);
     let mut seen = Vec::new();
@@ -1088,6 +1087,7 @@ fn heap() {
                 scope.spawn(|| {
                     let mut peak = (0, Vec::new());
                     let mut highest = (0, String::new(), Vec::new());
+                    let (mut card, mut on_card) = (0, String::new());
                     let (began, mut said) = (Instant::now(), Instant::now());
                     let each = std::env::var_os("LIGMA_VISUAL_EACH").is_some();
                     while !stop.load(Ordering::Relaxed) {
@@ -1097,10 +1097,16 @@ fn heap() {
                             let at = began.elapsed().as_secs_f64();
                             highest = (private, format!("at {at:.2} s, on the GPU {:?}, {}", super::opening::used(), kinds(recording)), if counting { pages() } else { Vec::new() });
                         }
+                        let used = super::opening::used().0;
+                        if used > card + 8 {
+                            let report = if each { super::super::super::gpu_census::report() } else { String::new() };
+                            (card, on_card) = (used, format!("at {:.2} s, {used} MB: {}\n{report}", began.elapsed().as_secs_f64(), super::opening::by_purpose()));
+                        }
                         if each && said.elapsed() > Duration::from_millis(200) {
                             said = Instant::now();
                             let images = [&HOLDS[0], &super::zooming::COMING].map(|held| held.load(Ordering::Relaxed) >> 20);
                             println!("  {:.2} s: on the GPU {:?}, images there and not taken in yet {images:?}, {}", began.elapsed().as_secs_f64(), super::opening::used(), kinds(recording).split(", apart the").next().unwrap());
+                            println!("      {}", super::opening::by_purpose());
                         }
                         if counting && held() > peak.0 + (2 << 20) {
                             peak = (held(), now());
@@ -1108,6 +1114,7 @@ fn heap() {
                         std::thread::sleep(Duration::from_millis(10));
                     }
                     println!("heap: most while {what}, MB: {}", highest.1);
+                    println!("heap: most on the GPU while {what}, {on_card}");
                     if counting {
                         seen.push((format!("most while {what}"), peak.1));
                         held_pages.lock().unwrap().push((format!("most while {what}"), highest.2));
