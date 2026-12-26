@@ -35,8 +35,10 @@ fn color_dodge(cb: f32, cs: f32) -> f32 {
     }
 }
 
+// Ligma: a step of 8 bits under full is full, as Figma has it, or the noise of
+// a gradient that's full would burn to black where it takes that step away
 fn color_burn(cb: f32, cs: f32) -> f32 {
-    if cb >= 1.0 {
+    if cb >= 253.5 / 255.0 {
         return 1.0;
     } else if cs <= 0.0 {
         return 0.0;
