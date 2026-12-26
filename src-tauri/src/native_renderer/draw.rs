@@ -402,8 +402,9 @@ half4 main(float2 p) {
 "#;
 
 /// `BOX` of texels smoothed into each other, which is how Figma's canvas shows
-/// a pattern's tile. `image` is sampled nearest, as Skia takes a child's
-/// linear sampling for nearest
+/// a pattern's tile. `image` is twice its size, as Skia takes a child's linear
+/// sampling for nearest at its own. Smoothing it here takes 64 of its texels,
+/// which took the driver 0.2 s to compile for each kind of shape filled
 pub(super) const SMOOTHED: &str = r#"
 uniform shader image;
 uniform float2x2 footprint;
@@ -418,12 +419,8 @@ half4 main(float2 p) {
             o += float2(mod(float(j) * 2.0 + 1.0, 5.0), float(j)) * 0.125 - 0.1875;
             float2 t = p + footprint * o;
             t += fract(floor(t / size).yx * 0.5) * size * moved;
-            t -= fract(t / size) * gap + 0.5;
-            float2 f = fract(t);
-            t = floor(t) + 0.5;
-            half4 top = mix(image.eval(t), image.eval(t + float2(1, 0)), half(f.x));
-            half4 bottom = mix(image.eval(t + float2(0, 1)), image.eval(t + float2(1, 1)), half(f.x));
-            sum += mix(top, bottom, half(f.y));
+            t -= fract(t / size) * gap;
+            sum += image.eval(t * 2.0);
         }
     }
     return sum / 16.0;
@@ -1669,8 +1666,8 @@ fn smoothed(kit: &Kit, image: &Image, tile: TileMode, gap: [f32; 2], moved: [boo
     let footprint = [back.scale_x(), back.skew_y(), back.skew_x(), back.scale_y()];
     let moved = moved.map(|moved| moved as u32 as f32);
     let effect = kit.smoothed.as_ref()?;
-    let nearest = SamplingOptions::new(FilterMode::Nearest, MipmapMode::None);
-    let child = image.to_shader((tile, tile), nearest, None)?;
+    let linear = SamplingOptions::new(FilterMode::Linear, MipmapMode::None);
+    let child = image.to_shader((tile, tile), linear, &Matrix::scale((2.0, 2.0)))?;
     let uniforms: Vec<u8> = footprint.iter().chain(&[image.width() as f32, image.height() as f32]).chain(&gap).chain(&moved).flat_map(|v| v.to_le_bytes()).collect();
     effect.make_shader(Data::new_copy(&uniforms), &[child.into()], Some(local))
 }
