@@ -18,6 +18,8 @@
   const MAX_TEXT = 2000;
   // Longest side of a screenshot in pixels, as AI models scale larger ones down
   const MAX_SIDE = 1568;
+  // Of the files one export saves, in bytes
+  const MAX_EXPORT = 40 * 1024 * 1024;
 
   const answers = new Map();
   let running = 0;
@@ -147,6 +149,33 @@
     return { [navigation === "OVERLAY" ? "overlay" : "to"]: destinationId, ...(transition ? { animation: transition.type.toLowerCase(), duration: round(transition.duration) } : {}) };
   };
 
+  // Animation, as edit takes it (motion.js)
+  const easing = (value) => {
+    const { type, easingFunctionCubicBezier: curve, easingFunctionSpring: spring } = value ?? {};
+    if (type === "CUSTOM_CUBIC_BEZIER" && curve) return [curve.x1, curve.y1, curve.x2, curve.y2].map(round);
+    return type === "CUSTOM_SPRING" && spring ? { bounce: round(spring.bounce) } : type?.toLowerCase();
+  };
+  const motion = (node, out) => {
+    const plain = (value) => (typeof value === "number" ? round(value) : value?.type ? easing(value) : value);
+    const styles = (node.animationStyles ?? []).map(({ name, type, duration, timelineOffset, props }) =>
+      type === "CUSTOM"
+        ? { style: name, ...(timelineOffset ? { delay: round(timelineOffset) } : {}) }
+        : { style: name.replace("motion.preset_name.", ""), ...Object.fromEntries(Object.entries({ duration, ...props }).map(([key, value]) => [key, plain(value)])) },
+    );
+    if (styles.length) out.animate = styles;
+    const { fills, strokes: _, effects: __, ...tracks } = node.manualKeyframeTracks ?? {};
+    if (fills?.[0]?.keyframes) tracks.FILL = fills[0];
+    const value = ({ type, value }) => (type === "COLOR" ? hex(value) : type === "VECTOR" ? [round(value.x), round(value.y)] : plain(value));
+    const keyframes = Object.entries(tracks).map(([name, track]) => [
+      name.toLowerCase(),
+      track.keyframes.map((one) => ({ at: round(one.timelinePosition), value: value(one.value), easing: easing(one.easing) })),
+    ]);
+    if (keyframes.length) out.keyframes = Object.fromEntries(keyframes);
+    // Figma gives every frame on the page one, of 2 s
+    const timeline = node.parent?.type === "PAGE" ? node.timelines?.[0]?.duration : undefined;
+    if (timeline !== undefined && timeline !== 2) out.timeline = round(timeline);
+  };
+
   const FONT_FIELDS = ["fontName", "fontSize", "lineHeight", "letterSpacing", "fills", "textStyleId", "textCase", "textDecoration", "hyperlink"];
   const measure = (value) => (value.unit === "AUTO" ? "auto" : value.unit === "PERCENT" ? `${round(value.value)}%` : round(value.value));
   // The whole text, and each run of it that looks alike
@@ -207,6 +236,7 @@
     if (node.isMask) out.mask = true;
     if (node.locked) out.locked = true;
     out.click = click(node);
+    motion(node, out);
     const modes = Object.entries(node.explicitVariableModes ?? {});
     if (modes.length) {
       out.modes = {};
@@ -333,7 +363,10 @@
       '"Size=Small, State=Hover". define on a component adds properties: {"Label":{"text":"Button","layer":id}, "Icon":{"shown":true,"layer":id}}. More props: numbers as {"variable": name} ' +
       'in gap, padding, radius and opacity; layout {direction "grid", rows, columns, rowGap, columnGap} with cell [row, column] and span on its children; modes {"Colors":"Dark"}; ' +
       'constraints ["center","bottom"]; minWidth, maxWidth, minHeight, maxHeight; blend; mask; locked; click {to: frame id, animation "smart_animate", duration} for prototypes; and in ' +
-      "text, runs [{text, font, color, ...}] for parts that look different, case, decoration and link.",
+      "text, runs [{text, font, color, ...}] for parts that look different, case, decoration and link. To animate: " +
+      'animate [{style "opacity", "position", "scale", "rotation", ' +
+      '"size", "path" or "text_stagger", type "fadeIn", duration, delay, easing}] for Figma\'s animation styles, keyframes {"translation_x": [{at: 0, value: 0}, {at: 0.5, value: 80, ' +
+      'easing "ease_out"}]} (also opacity, rotation, scale_xy, width, fill, ...), both null to clear, and timeline, the seconds a frame on the page runs.',
     figjam:
       'Besides, edit makes in FigJam: STICKY (text, fills, wide true; 240 px square, or 416 by 240), SHAPE (shape "square", "ellipse", "diamond", ' +
       '"rounded_rectangle", "database", ...; text, fills, width, height), CONNECTOR (from and to: layer ids or "$ref"; line "elbowed", "straight" or ' +
@@ -425,6 +458,49 @@
       const drawing = node.exportAsync({ format: "PNG", constraint: { type: "SCALE", value } });
       const bytes = await (window.__ligmaFrames?.(drawing) ?? drawing);
       return { image: figma.base64Encode(bytes), node: brief(node), scale: round(value) };
+    },
+
+    // `files` are saved by launcher.rs
+    async export_nodes(figma, { nodes: ids, format, scale = 1 }) {
+      const nodes = await nodesById(figma, ids);
+      const files = [];
+      const taken = new Set();
+      let size = 0;
+      const add = (node, name, extension, bytes) => {
+        size += bytes.length;
+        if (size > MAX_EXPORT) throw new Refused("That's more than 40 MB. Export fewer layers at once, or smaller.");
+        const plain = name.toLowerCase().replace(/[^\p{L}\p{N}._@-]+/gu, "-").replace(/^[-.]+|[-.]+$/g, "").slice(0, 80) || "layer";
+        let unique = plain;
+        for (let next = 2; taken.has(`${unique}.${extension}`); next++) unique = `${plain}-${next}`;
+        taken.add(`${unique}.${extension}`);
+        files.push({ node: node.id, name: `${unique}.${extension}`, data: figma.base64Encode(bytes) });
+      };
+      if (format === "original") {
+        const seen = new Set();
+        const stack = [...nodes].reverse();
+        while (stack.length) {
+          const node = stack.pop();
+          if (node.children) stack.push(...[...node.children].reverse());
+          for (const { type, imageHash } of Array.isArray(node.fills) ? node.fills : []) {
+            if (type !== "IMAGE" || !imageHash || seen.has(imageHash)) continue;
+            seen.add(imageHash);
+            const bytes = await figma.getImageByHash(imageHash).getBytesAsync();
+            const extension = bytes[0] === 0xff ? "jpg" : bytes[0] === 0x47 ? "gif" : bytes[0] === 0x52 ? "webp" : "png";
+            add(node, node.name, extension, bytes);
+          }
+        }
+        if (!files.length) throw new Refused("There are no images in those layers.");
+      } else {
+        for (const node of nodes) {
+          if (!node.exportAsync) throw new Refused(`${node.type} can't be exported. Pass a layer in it.`);
+          const drawing = node.exportAsync({ format: format.toUpperCase(), ...(format === "png" || format === "jpg" ? { constraint: { type: "SCALE", value: scale } } : {}) });
+          const bytes = await (window.__ligmaFrames?.(drawing) ?? drawing);
+          // A variant's own name is only its properties
+          const name = node.parent?.type === "COMPONENT_SET" ? `${node.parent.name}-${node.name}` : node.name;
+          add(node, `${name}${scale !== 1 && ["png", "jpg"].includes(format) ? `@${scale}x` : ""}`, format, bytes);
+        }
+      }
+      return { files, exported: files.length };
     },
 
     async get_design_system(figma, { query, kinds }) {

@@ -26,6 +26,8 @@ struct Pending {
     /// The client's id for it
     id: Value,
     modern: bool,
+    /// Where the files in its answer go
+    folder: Option<String>,
     /// Connection it went over, to fail it if that one ends
     connection: u64,
 }
@@ -68,7 +70,7 @@ pub fn run() {
                     let mut state = launcher.state.lock().unwrap();
                     state.next_call += 1;
                     let number = state.next_call;
-                    state.pending.insert(number, Pending { id, modern, connection: 0 });
+                    state.pending.insert(number, Pending { id, modern, folder: args["folder"].as_str().map(str::to_owned), connection: 0 });
                     number
                 };
                 let message = json!({ "id": number, "tool": tool, "args": args, "client": client });
@@ -89,6 +91,7 @@ impl Launcher {
     fn finish(&self, number: u64, outcome: Result<Value, String>) {
         let call = self.state.lock().unwrap().pending.remove(&number);
         if let Some(call) = call {
+            let outcome = outcome.and_then(|content| save(content, call.folder.as_deref()));
             write(&answer(&call.id, outcome, call.modern));
         }
     }
@@ -160,6 +163,42 @@ impl Launcher {
     }
 }
 
+/// The kind of content in Ligma's answers that holds files, by name and in
+/// base64. They're saved here, as this runs in the agent's folder and with
+/// its permissions, and the agent gets where they are
+pub const FILES: &str = "ligma/files";
+
+const EXPORTS: [&str; 6] = ["svg", "png", "jpg", "pdf", "gif", "webp"];
+
+fn save(mut content: Value, folder: Option<&str>) -> Result<Value, String> {
+    use base64::Engine;
+    let Some(at) = content.as_array().and_then(|parts| parts.iter().position(|part| part["type"] == FILES)) else { return Ok(content) };
+    let files = content.as_array_mut().unwrap().remove(at);
+    let folder = std::path::PathBuf::from(folder.unwrap_or_default());
+    let here = std::env::current_dir().map_err(|error| error.to_string())?;
+    // Where AI tools that have no folder of their own start it
+    if !folder.is_absolute() && here.parent().is_none() {
+        return Err("Pass folder as an absolute path.".into());
+    }
+    let folder = here.join(folder);
+    let failed = |error: std::io::Error| format!("Couldn't save to {}: {error}", folder.display());
+    std::fs::create_dir_all(&folder).map_err(failed)?;
+    let mut paths = Vec::new();
+    for file in files["files"].as_array().into_iter().flatten() {
+        let name = file["name"].as_str().unwrap_or_default();
+        let plain = !name.starts_with('.') && !name.contains(['/', '\\', ':', '\0']);
+        if !plain || !name.rsplit_once('.').is_some_and(|(_, extension)| EXPORTS.contains(&extension)) {
+            return Err(format!("Ligma can't save a file named {name}"));
+        }
+        let data = base64::engine::general_purpose::STANDARD.decode(file["data"].as_str().unwrap_or_default()).map_err(|error| error.to_string())?;
+        let path = folder.join(name);
+        std::fs::write(&path, data).map_err(failed)?;
+        paths.push(json!({ "node": file["node"], "path": path }));
+    }
+    content.as_array_mut().unwrap().push(json!({ "type": "text", "text": json!({ "saved": paths }).to_string() }));
+    Ok(content)
+}
+
 fn wait_for_ligma() -> Result<Stream, String> {
     let until = Instant::now() + OPEN_TIMEOUT;
     while Instant::now() < until {
@@ -208,4 +247,25 @@ fn executable() -> std::io::Result<std::path::PathBuf> {
         return Ok(exe);
     }
     std::env::current_exe()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saves_files_only_in_the_folder() {
+        let folder = std::env::temp_dir().join(format!("ligma-export-{}", std::process::id()));
+        let content = |name: &str| json!([{ "type": "text", "text": "{}" }, { "type": FILES, "files": [{ "node": "1:2", "name": name, "data": "aGk=" }] }]);
+        let saved = save(content("icon.svg"), folder.to_str()).unwrap();
+        assert!(saved[1]["text"].as_str().unwrap().contains("icon.svg"));
+        assert_eq!(saved.as_array().unwrap().len(), 2);
+        assert_eq!(std::fs::read(folder.join("icon.svg")).unwrap(), b"hi");
+        for name in ["../icon.svg", ".svg", "a/b.svg", "a\\b.svg", "run.sh", "svg"] {
+            assert!(save(content(name), folder.to_str()).is_err(), "{name}");
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+        let text = json!([{ "type": "text", "text": "{}" }]);
+        assert_eq!(save(text.clone(), None).unwrap(), text);
+    }
 }

@@ -26,7 +26,7 @@ const API_TIMEOUT: Duration = Duration::from_secs(8);
 fn script() -> &'static str {
     static SCRIPT: OnceLock<String> = OnceLock::new();
     SCRIPT.get_or_init(|| {
-        let editing = include_str!("edit.js").replace("__LIBRARY__", include_str!("library.js"));
+        let editing = include_str!("edit.js").replace("__LIBRARY__", include_str!("library.js")).replace("__MOTION__", include_str!("motion.js"));
         include_str!("page.js").replace("__FIND_HOST__", crate::plugins::FIND_HOST_JS).replace("__EDITING__", &editing)
     })
 }

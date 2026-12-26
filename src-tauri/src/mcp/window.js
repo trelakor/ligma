@@ -475,6 +475,7 @@
   const DID = {
     get_nodes: ({ nodes }) => ({ ids: nodes.map(({ id }) => id), name: nodes[0] && nameOf(nodes[0]) }),
     get_screenshot: ({ node }) => ({ ids: [node.id], name: nameOf(node) }),
+    export_nodes: ({ files }) => ({ ids: files.map(({ node }) => node) }),
     edit: ({ added = [], changed = [], removed = [] }) => ({
       ids: [...added, ...changed].filter((one) => sortOf(one) === "layer").map(({ id }) => id),
       added: tally(added),
@@ -515,8 +516,8 @@
     return out;
   };
 
-  const TRYING = { get_nodes: "read layers", find_nodes: "search", get_screenshot: "take a screenshot", get_design_system: "read the design system", edit: "edit" };
-  const DOING = { get_nodes: "Reading layers", find_nodes: "Searching", get_screenshot: "Taking a screenshot", get_design_system: "Reading the design system", edit: "Editing" };
+  const TRYING = { get_nodes: "read layers", find_nodes: "search", get_screenshot: "take a screenshot", export_nodes: "export layers", get_design_system: "read the design system", edit: "edit" };
+  const DOING = { get_nodes: "Reading layers", find_nodes: "Searching", get_screenshot: "Taking a screenshot", export_nodes: "Exporting layers", get_design_system: "Reading the design system", edit: "Editing" };
   const describe = (group) => {
     const [call] = group;
     if (!call.ended) return DOING[call.tool] ?? "Looking at the file";
@@ -526,6 +527,7 @@
     if (call.tool === "get_nodes") return `Read ${what}`;
     if (call.tool === "find_nodes") return `Searched for ${call.query}`;
     if (call.tool === "get_screenshot") return ids.size === 1 ? `Took a screenshot of ${what}` : `Took ${ids.size} screenshots`;
+    if (call.tool === "export_nodes") return `Exported ${what}`;
     if (call.tool === "get_design_system") return "Read the design system";
     if (call.tool !== "edit") return "Looked at the file";
     const total = (field) => {
@@ -556,6 +558,7 @@
     read: '<path d="M5.5 12s2.4-4.5 6.5-4.5 6.5 4.5 6.5 4.5-2.4 4.5-6.5 4.500S5.5 12 5.5 12z"/><circle cx="12" cy="12" r="2"/>',
     find_nodes: '<circle cx="11" cy="11" r="4.5"/><path d="m14.5 14.5 3.5 3.5"/>',
     get_screenshot: '<rect x="6.5" y="7.5" width="11" height="9" rx="1.5"/><path d="m7 15 3-3 2.5 2.5 1.5-1.5 3 3"/>',
+    export_nodes: '<path d="M12 6.500v7M9 10.500l3 3 3-3M6.500 14.500v2a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-2"/>',
     edit: '<path d="m14.5 7 2.5 2.5-8 8H6.500V15z"/>',
     error: '<circle cx="12" cy="12" r="5.5"/><path d="M12 9.200v3.3"/><circle cx="12" cy="14.8" r=".4" fill="currentColor"/>',
     asks: '<circle cx="12" cy="12" r="5.5"/><path d="M10.6 10.600a1.4 1.4 0 1 1 2 1.300c-.4.2-.6.5-.6.9"/><circle cx="12" cy="14.6" r=".4" fill="currentColor"/>',

@@ -28,7 +28,7 @@ pub fn list() -> Vec<Value> {
     let tool = |name: &str, title: &str, description: &str, properties: Value, required: Value| {
         // Not destructive: a task is the user's to allow and undo, and what
         // it deletes stays until they keep the changes
-        let reads = !matches!(name, "propose_task" | "check_task" | "edit" | "finish_task" | "suggest_guide" | "open_file");
+        let reads = !matches!(name, "propose_task" | "check_task" | "edit" | "finish_task" | "suggest_guide" | "open_file" | "export_nodes");
         let annotations =
             if reads { json!({ "readOnlyHint": true, "openWorldHint": false }) } else { json!({ "readOnlyHint": false, "destructiveHint": false, "openWorldHint": false }) };
         json!({
@@ -109,6 +109,20 @@ pub fn list() -> Vec<Value> {
                 "scale": { "type": "number", "minimum": 0.1, "maximum": 4, "description": "1 if left out. Large layers are scaled down" },
             }),
             json!(["file"]),
+        ),
+        tool(
+            "export_nodes",
+            "Export layers",
+            "Saves layers as files in a folder on the user's computer, such as icons and photos a page you build needs. Replaces files \
+             there with the same names, and returns the paths.",
+            json!({
+                "file": file,
+                "nodes": { "type": "array", "items": { "type": "string" }, "maxItems": 50 },
+                "folder": { "type": "string", "description": "Absolute, or from the folder you work in. Made if it isn't there" },
+                "format": { "enum": ["svg", "png", "jpg", "pdf", "original"], "description": "original saves the images in the layers, as they were uploaded" },
+                "scale": { "type": "number", "minimum": 0.1, "maximum": 4, "description": "Of png and jpg. 1 if left out" },
+            }),
+            json!(["file", "nodes", "folder", "format"]),
         ),
         tool(
             "get_design_system",
@@ -326,7 +340,13 @@ fn run(app: &AppHandle, caller: &Caller, name: &str, mut args: Map<String, Value
     let mut result = super::page::run(app, file, name, &Value::Object(args))?;
     // An image goes beside the text rather than in it
     let image = result.as_object_mut().and_then(|result| result.shift_remove("image"));
+    // Files are the launcher's to save, which runs where the agent works and
+    // with its permissions
+    let saves = result.as_object_mut().and_then(|result| result.shift_remove("files"));
     let mut content = text(&result);
+    if let (Some(files), Some(content)) = (saves, content.as_array_mut()) {
+        content.push(json!({ "type": super::launcher::FILES, "files": files }));
+    }
     if let (Some(image), Some(content)) = (image, content.as_array_mut()) {
         content.insert(0, json!({ "type": "image", "data": image, "mimeType": "image/png" }));
     }
@@ -338,7 +358,7 @@ fn text(value: &Value) -> Value {
 }
 
 /// Editors with a plugin API, which reading a file goes through
-fn readable(editor: &str) -> bool {
+pub(super) fn readable(editor: &str) -> bool {
     matches!(editor, "design" | "board" | "slides" | "buzz")
 }
 
@@ -423,9 +443,9 @@ mod tests {
 
     #[test]
     fn stays_small() {
-        // Some 2,200 tokens in every session. What only some files need goes in
+        // Some 2,400 tokens in every session. What only some files need goes in
         // get_file's answer instead (`EDITS` in page.js)
         let size = serde_json::to_string(&list()).unwrap().len();
-        assert!(size < 8800, "{size}");
+        assert!(size < 9600, "{size}");
     }
 }

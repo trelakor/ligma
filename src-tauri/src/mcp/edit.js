@@ -39,6 +39,8 @@
   // Variables and styles, in library.js. Its helpers are below, so once
   // they're there
   let library = null;
+  // And animation, in motion.js
+  let motion = null;
 
   // --- Before and after ---
 
@@ -115,6 +117,8 @@
     // Where it is in a grid
     if (node.parent?.layoutMode === "GRID" && flows(node)) out.cell = [node.gridRowAnchorIndex, node.gridColumnAnchorIndex];
     if (node.type === "COMPONENT_SET" || (node.type === "COMPONENT" && node.parent?.type !== "COMPONENT_SET")) out.definitions = Object.keys(node.componentPropertyDefinitions);
+    const animated = motion.snapshot(node);
+    if (animated) out.motion = animated;
     if (node.componentPropertyReferences) out.references = plain(node.componentPropertyReferences);
     const bound = {};
     for (const [key, alias] of Object.entries(node.boundVariables ?? {})) if (alias?.id) bound[key] = alias.id;
@@ -230,6 +234,8 @@
           for (const name of Object.keys(node.componentPropertyDefinitions)) if (!value.includes(name)) node.deleteComponentProperty(name);
         } else if (key === "references") {
           node.componentPropertyReferences = value;
+        } else if (key === "motion") {
+          motion.restore(figma, node, value);
         } else if (key === "reactions") {
           await node.setReactionsAsync(value);
         } else if (key === "explicitVariableModes") {
@@ -700,7 +706,10 @@
     "stroke", "radius", "effects", "clip", "text", "properties", "shape", "wide", "line", "from", "to", "ends", "cells", "code", "language",
     "skipped", "transition", "asset", "fit",
     "cell", "span", "blend", "constraints", "minWidth", "maxWidth", "minHeight", "maxHeight", "mask", "locked", "modes", "click", "define", "description",
+    "animate", "keyframes", "timeline",
   ];
+
+  motion = (__MOTION__)({ Refused, oneOf, number, color, names });
 
   const PINS = { left: "MIN", top: "MIN", min: "MIN", center: "CENTER", right: "MAX", bottom: "MAX", max: "MAX", stretch: "STRETCH", scale: "SCALE" };
   const BLENDS = names([
@@ -871,6 +880,7 @@
       need("reactions", "a click");
       await setClick(node, props.click, find);
     }
+    if (["animate", "keyframes", "timeline"].some((key) => props[key] !== undefined)) await motion.set(figma, node, props);
     if (props.define !== undefined) await define(node, props.define, find);
     if (props.cell !== undefined || props.span !== undefined) {
       if (node.parent?.layoutMode !== "GRID") throw new Refused("cell and span are for layers in a grid");

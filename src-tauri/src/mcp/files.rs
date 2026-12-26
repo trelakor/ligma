@@ -140,6 +140,9 @@ pub fn open(app: &AppHandle, caller: &Caller, wanted: &str, new: Option<&str>, n
         }
         let key = wanted.parse().ok().and_then(|url| crate::tabs::file_key(&url)).or_else(|| is_key(wanted).then(|| wanted.to_owned()));
         let file = figma(app, &if let Some(key) = &key { json!({ "key": key }) } else { json!({ "name": wanted }) })?;
+        if !super::tools::readable(file["editor"].as_str().unwrap_or_default()) {
+            return Err("Figma has no plugin API in that file's editor, so Ligma can't read it.".into());
+        }
         if crate::tabs::file_tabs(app).iter().any(|open| file["key"] == open.key.as_str()) {
             return Ok(json!({ "status": "open", "key": file["key"], "name": file["name"] }));
         }
