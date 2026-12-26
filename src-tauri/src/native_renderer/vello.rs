@@ -23,6 +23,7 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFac
 
 use super::draw::{self, Counts, Img, Kit};
 use super::present::Tex;
+use super::run::always_whole;
 use super::rt::{self, MaskOpType, Node, Op, PaintType};
 use super::spatial;
 use super::tree::{self, Drawer, Place, Tree};
@@ -4501,7 +4502,7 @@ impl<'a> Encoder<'a> {
         // of its texels a pixel there, as each of its texels is the average
         // of those under it, so Vello's atlas holds no more than that
         let texels = kept / shown.max(1e-6);
-        let level = if texels <= 4.0 { 0 } else { (texels / 2.0).log2().floor().clamp(0.0, 12.0) as u32 };
+        let level = if texels <= 4.0 || always_whole(img.original) { 0 } else { (texels / 2.0).log2().floor().clamp(0.0, 12.0) as u32 };
         let drawable = self.drawable.then(|| Vello::drawable(img)).flatten();
         let fits = |level: u32| drawable.is_some_and(|d| level < d.levels && (d.width >> level).max(d.height >> level).max(1) <= 8192);
         let Some(level) = (0..=level).rev().find(|&level| fits(level)) else {
@@ -5658,7 +5659,8 @@ impl<'a> Encoder<'a> {
                         Plan::patch_image(encoding, effect, nothing());
                         continue;
                     }
-                    let level = if texels <= 4.0 { 0 } else { (texels / 2.0).log2().floor().clamp(0.0, 12.0) as u32 };
+                    let whole = always_whole(img.original);
+                    let level = if texels <= 4.0 || whole { 0 } else { (texels / 2.0).log2().floor().clamp(0.0, 12.0) as u32 };
                     if self.coarser > 0 {
                         self.coarse.push(shown);
                     }
@@ -5722,6 +5724,14 @@ impl<'a> Encoder<'a> {
                         self.shown.push((key.clone(), shown));
                     }
                     Plan::patch_image(encoding, effect, data);
+                    // Taken at 16 places by Ligma's shaders, however many
+                    // texels there are, as `gap` tells them
+                    if let Some(Patch::Image { draw_data_offset, .. }) = encoding.resources.patches.get(effect.patch) {
+                        let kept = &mut encoding.draw_data[*draw_data_offset + 2];
+                        if *kept & SMOOTHED == 0 {
+                            *kept = *kept & 0x3FFFF | ((whole && level == 0) as u32) << 18;
+                        }
+                    }
                 }
                 Kind::Pattern { laid, px } => {
                     let shown = t.transform_rect_bbox(effect.bounds).intersect(view);

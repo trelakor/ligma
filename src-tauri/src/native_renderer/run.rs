@@ -2868,9 +2868,15 @@ pub(super) fn fitted((w, h): (u32, u32), width: f64) -> u32 {
 /// Smallest an image is kept at. Drawn with mipmaps, a copy halved down to
 /// it samples as the GPU's own smaller copies of a bigger one would, and
 /// far out hundreds of images show at a few pixels each. Figma stops halving
-/// earlier, between 201 and 375 pixels, and its images are a little crisper
-/// below that. Kept as big, those of a file of hundreds take 15 times this
+/// earlier, at the first copy of 512 pixels or less, and shown at about half
+/// that or more it reads the image whole, so photos shown small are a little
+/// crisper there. Kept as big, those of a file of hundreds take 15 times this
 const IMAGE_FLOOR: f64 = 64.0;
+
+/// Whether an image `original` big is only ever kept whole, as Figma keeps it
+pub(super) fn always_whole(original: (u32, u32)) -> bool {
+    halvings(original.0.max(original.1), 0.0) == 0
+}
 
 /// Times an image `longest` pixels on its longer side is halved to still
 /// be `side` pixels, no less than `IMAGE_FLOOR`, and no more than

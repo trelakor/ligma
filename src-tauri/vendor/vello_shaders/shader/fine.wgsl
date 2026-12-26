@@ -1559,8 +1559,8 @@ fn figma_sample(image: CmdImage, at: vec2<f32>, within: u32, asked: bool) -> Fig
     let uv = at - 1.0 / 256.0;
     var sum = vec4(0.0);
     // A pattern's tile has at least 16 texels however small it shows, which
-    // Figma takes at as few places
-    let few = max(w.x, w.y) <= 4.0;
+    // Figma takes at as few places, as it does an image that's never smaller
+    let few = max(w.x, w.y) <= 4.0 || (image.quality <= IMAGE_QUALITY_SILHOUETTE && image.gap.x > 0.0);
     if image.quality >= IMAGE_QUALITY_SMOOTHED_ROWS && (few || image.x_extend_mode == EXTEND_REPEAT) {
         return FigmaSample(figma_smoothed(image, at, within), 0xffffu);
     }

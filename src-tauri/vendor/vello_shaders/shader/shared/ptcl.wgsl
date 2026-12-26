@@ -110,7 +110,8 @@ struct CmdImage {
     xlat: vec2<f32>,
     atlas_offset: vec2<f32>,
     extents: vec2<f32>,
-    // Ligma: how much of `extents` is past what repeats, of what's smoothed
+    // Ligma: how much of `extents` is past what repeats, of what's smoothed. Of
+    // what isn't, over 0 where it's whole however small it shows
     gap: vec2<f32>,
     format: u32,
     x_extend_mode: u32,
