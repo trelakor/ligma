@@ -134,7 +134,7 @@ impl Scene {
     }
 
     /// A recording's, whatever it's of
-    fn own(fixture: &Fixture, look: Look) -> Scene {
+    pub fn own(fixture: &Fixture, look: Look) -> Scene {
         let page = Page::read(&fixture.frames[0]);
         let mut group = page.root;
         while page.node(group).children().len() < 2 {
@@ -156,9 +156,9 @@ impl Scene {
 pub struct Edit {
     pub name: &'static str,
     /// Closer up than all of the page
-    near: Look,
+    pub near: Look,
     first: Vec<Vec<u8>>,
-    steps: Vec<Vec<u8>>,
+    pub steps: Vec<Vec<u8>>,
     turns: Vec<Vec<u8>>,
     /// The page after all of them
     after: Page,

@@ -2662,7 +2662,7 @@ impl Screen {
     /// in frame `seq`, presented once the page has drawn the frame `gate` is
     /// for, as the GPU draws it meanwhile
     fn frame(&mut self, snapshot: &Snapshot, pieces: &[Piece], view: &View, overlay: Option<&super::overlay::Drawn>, seq: u64, gate: Option<(&Hub, (u64, Instant))>) {
-        let _span = super::span::span("frame");
+        let framing = super::span::span("frame");
         let start = Instant::now();
         self.drew = start;
         let index = unsafe { self.swap_chain.GetCurrentBackBufferIndex() } as usize;
@@ -2676,6 +2676,7 @@ impl Screen {
         let size = self.size;
         let (surface, _) = &mut self.buffers[index];
         let canvas = surface.canvas();
+        let painting = super::span::span("paint");
         let counts = self.patterns.paint(canvas, snapshot, &images, pieces, view, size);
         record(&mut self.context, &self.patterns, snapshot, &images, pieces, view, size, seq);
         if let Some(overlay) = overlay {
@@ -2692,6 +2693,7 @@ impl Screen {
                 tap(Presented::Frame { seq, view: view.clone(), rgba, size });
             }
         }
+        drop(painting);
         let encoded = start.elapsed();
         // Left ready to present, and what it reads held till the GPU's done
         let submitting = super::span::span("submit");
@@ -2757,6 +2759,7 @@ impl Screen {
             self.lost = true;
         }
         super::monitor::presented(called.elapsed());
+        drop(framing);
         #[cfg(test)]
         if let Some(shown) = SHOWN.lock().unwrap().as_mut() {
             shown.push((Instant::now(), seq, rendered));

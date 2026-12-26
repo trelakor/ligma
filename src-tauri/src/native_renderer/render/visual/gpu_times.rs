@@ -114,6 +114,20 @@ unsafe extern "system" fn execute(this: *mut c_void, count: u32, lists: *const *
     stamp(at + 1);
 }
 
+/// When the clock the GPU stamps with was at none, by the processor's, and how
+/// long each of its ticks takes, in seconds
+pub(super) fn clock(device: &ID3D12Device) -> (Instant, f64) {
+    unsafe {
+        let queue: ID3D12CommandQueue = device.CreateCommandQueue(&Default::default()).unwrap();
+        let tick = 1.0 / queue.GetTimestampFrequency().unwrap() as f64;
+        let (mut gpu, mut then, mut now, mut second) = (0, 0, 0, 0);
+        queue.GetClockCalibration(&mut gpu, &mut then).unwrap();
+        QueryPerformanceCounter(&mut now).unwrap();
+        QueryPerformanceFrequency(&mut second).unwrap();
+        (Instant::now() - Duration::from_secs_f64((now as u64 - then) as f64 / second as f64 + gpu as f64 * tick), tick)
+    }
+}
+
 /// Has the queues of `device` stamp up to `most` submissions between reads
 pub(super) fn hook(device: &ID3D12Device, most: usize) {
     MOST.store(most, Ordering::SeqCst);

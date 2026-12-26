@@ -11,6 +11,9 @@ struct Node {
     name: &'static str,
     took: Duration,
     count: u32,
+    /// Of the processor, those within it too
+    #[cfg(test)]
+    cycles: u64,
     children: Vec<usize>,
 }
 
@@ -27,23 +30,35 @@ thread_local! {
 }
 
 /// Times its step till dropped, when a pass is being timed on this thread
-pub struct Span(Option<(usize, u64, Instant)>);
+pub struct Span(Option<(usize, u64, Instant)>, #[cfg(test)] u64);
+
+/// Cycles of the processor this thread has had, which go on only while it runs
+#[cfg(test)]
+pub fn cycles() -> u64 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn QueryThreadCycleTime(thread: windows::Win32::Foundation::HANDLE, cycles: *mut u64) -> i32;
+    }
+    let mut cycles = 0;
+    unsafe { QueryThreadCycleTime(windows::Win32::System::Threading::GetCurrentThread(), &mut cycles) };
+    cycles
+}
 
 pub fn span(name: &'static str) -> Span {
     PASS.with(|pass| {
         let mut pass = pass.borrow_mut();
-        let Some(pass) = pass.as_mut() else { return Span(None) };
+        let Some(pass) = pass.as_mut() else { return Span(None, #[cfg(test)] 0) };
         let parent = pass.open.last().copied().unwrap_or(0);
         // Called again under the same parent, it adds to the same node
         let found = pass.nodes[parent].children.iter().copied().find(|&child| pass.nodes[child].name == name);
         let index = found.unwrap_or_else(|| {
-            pass.nodes.push(Node { name, took: Duration::ZERO, count: 0, children: Vec::new() });
+            pass.nodes.push(Node { name, took: Duration::ZERO, count: 0, #[cfg(test)] cycles: 0, children: Vec::new() });
             let index = pass.nodes.len() - 1;
             pass.nodes[parent].children.push(index);
             index
         });
         pass.open.push(index);
-        Span(Some((index, pass.generation, Instant::now())))
+        Span(Some((index, pass.generation, Instant::now())), #[cfg(test)] cycles())
     })
 }
 
@@ -51,11 +66,17 @@ impl Drop for Span {
     fn drop(&mut self) {
         let Some((index, generation, at)) = self.0 else { return };
         let took = at.elapsed();
+        #[cfg(test)]
+        let ran = cycles() - self.1;
         PASS.with(|pass| {
             let mut pass = pass.borrow_mut();
             let Some(pass) = pass.as_mut().filter(|pass| pass.generation == generation) else { return };
             let node = &mut pass.nodes[index];
             node.took += took;
+            #[cfg(test)]
+            {
+                node.cycles += ran;
+            }
             node.count += 1;
             if let Some(at) = pass.open.iter().rposition(|&open| open == index) {
                 pass.open.truncate(at);
@@ -73,7 +94,7 @@ pub fn begin() {
     PASS.with(|pass| {
         *pass.borrow_mut() = Some(Pass {
             began: Instant::now(),
-            nodes: vec![Node { name: "pass", took: Duration::ZERO, count: 1, children: Vec::new() }],
+            nodes: vec![Node { name: "pass", took: Duration::ZERO, count: 1, #[cfg(test)] cycles: cycles(), children: Vec::new() }],
             open: Vec::new(),
             generation,
         });
@@ -90,6 +111,8 @@ pub struct Timed {
     pub began: Instant,
     pub took: Duration,
     pub steps: Vec<(&'static str, Duration)>,
+    /// Of the processor in each of those
+    pub cycles: Vec<u64>,
     pub tree: String,
 }
 
@@ -148,7 +171,7 @@ pub fn on_gpu(name: &'static str, fence: &windows::Win32::Graphics::Direct3D12::
                 let _ = unsafe { fence.SetEventOnCompletion(value, windows::Win32::Foundation::HANDLE::default()) };
                 let took = began.elapsed();
                 if let Some(passes) = PASSES.lock().unwrap().as_mut() {
-                    passes.push(Timed { thread: name.into(), began, took, steps: vec![(name, took)], tree: format!("{:.1}", took.as_secs_f64() * 1000.0) });
+                    passes.push(Timed { thread: name.into(), began, took, steps: vec![(name, took)], cycles: vec![0], tree: format!("{:.1}", took.as_secs_f64() * 1000.0) });
                 }
             }
         });
@@ -169,8 +192,10 @@ pub fn end(least: Duration, idle: Duration) -> Option<(Duration, String)> {
     if let Some(passes) = PASSES.lock().unwrap().as_mut() {
         let within = |node: &Node| node.children.iter().map(|&child| pass.nodes[child].took).sum::<Duration>();
         let steps = pass.nodes.iter().map(|node| (node.name, node.took.saturating_sub(within(node)))).collect();
+        pass.nodes[0].cycles = cycles() - pass.nodes[0].cycles;
+        let ran = pass.nodes.iter().map(|node| node.cycles.saturating_sub(node.children.iter().map(|&child| pass.nodes[child].cycles).sum())).collect();
         let thread = std::thread::current().name().unwrap_or_default().to_string();
-        passes.push(Timed { thread, began: pass.began, took: pass.nodes[0].took, steps, tree: out.clone() });
+        passes.push(Timed { thread, began: pass.began, took: pass.nodes[0].took, steps, cycles: ran, tree: out.clone() });
     }
     Some((pass.nodes[0].took, out))
 }

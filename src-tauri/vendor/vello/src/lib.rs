@@ -120,7 +120,7 @@ pub mod util;
 #[cfg(feature = "wgpu")]
 mod wgpu_engine;
 #[cfg(feature = "wgpu")]
-pub use wgpu_engine::{MADE, RUN_PARTS, Timer};
+pub use wgpu_engine::{MADE, PASSES as GPU_PASSES, RUN_PARTS, Timer};
 
 pub mod low_level {
     //! Utilities which can be used to create an alternative Vello renderer to [`Renderer`][crate::Renderer].

@@ -91,6 +91,10 @@ impl Drop for Part<'_> {
     }
 }
 
+/// Ligma: when each pass timed began and ended, by the GPU's clock, while asked
+/// for
+pub static PASSES: std::sync::Mutex<Option<Vec<(&'static str, [u64; 2])>>> = std::sync::Mutex::new(None);
+
 /// Ligma: dev tools, how long the GPU takes over each compute pass
 pub struct Timer {
     set: wgpu::QuerySet,
@@ -164,6 +168,9 @@ impl Timer {
                 let fines = || labels.iter().enumerate().filter(|(_, l)| l.contains("fine")).map(|(index, _)| index * 2);
                 let (from, to) = (fines().map(|at| stamps[at]).min().unwrap_or(0), fines().map(|at| stamps[at + 1]).max().unwrap_or(0));
                 let fine = to.saturating_sub(from) as f64 * self.period / 1e6;
+                if let Some(passes) = PASSES.lock().unwrap().as_mut() {
+                    passes.extend(labels.iter().zip(stamps.chunks_exact(2)).map(|(label, at)| (*label, [at[0], at[1]])));
+                }
                 each += &format!("{:.3}(fine{fine:.3}),", last.saturating_sub(first) as f64 * self.period / 1e6);
                 for (index, label) in labels.iter().enumerate() {
                     let ms = stamps[index * 2 + 1].saturating_sub(stamps[index * 2]) as f64 * self.period / 1e6;
