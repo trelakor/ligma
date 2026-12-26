@@ -44,6 +44,8 @@ mod new_home;
 mod notifications;
 mod objects;
 mod page_avatars;
+#[cfg(windows)]
+mod patient;
 mod plugins;
 mod presence;
 mod preview;
@@ -76,6 +78,11 @@ use std::process::Child;
 use std::sync::Mutex;
 
 use tauri::{Manager, RunEvent, WindowEvent};
+
+// The tests count what's asked for with one of their own
+#[cfg(all(windows, not(test)))]
+#[global_allocator]
+static MEMORY: patient::Patient = patient::Patient(std::alloc::System);
 
 /// Font agent process started by Ligma, killed again on exit
 struct FontAgent(Mutex<Option<Child>>);
