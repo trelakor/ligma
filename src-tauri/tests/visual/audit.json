@@ -97,6 +97,9 @@
 "masks-small":0,
 "masks-x1":2,
 "masks-x2":9,
+"outlines-small":15,
+"outlines-x1":15,
+"outlines-x2":5,
 "past-small":24,
 "past-x1":73,
 "past-x2":81,
@@ -144,4 +147,7 @@
 "vectors-x1":1,
 "vectors-x2":4,
 "wide-corner":0,
-"wide-small":0}
+"wide-small":0,
+"writing-small":45,
+"writing-x1":28,
+"writing-x2":9}

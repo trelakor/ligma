@@ -102,6 +102,9 @@
 "masks-small":[601,0.816],
 "masks-x1":[8,0.108],
 "masks-x2":[614,0.303],
+"outlines-small":[3998,3.176],
+"outlines-x1":[343,0.408],
+"outlines-x2":[4538,0.946],
 "patterns-small":[3353,2.704],
 "patterns-x1":[3982,0.625],
 "patterns-x2":[2574,0.514],
@@ -151,4 +154,7 @@
 "vectors-x1":[359,0.204],
 "vectors-x2":[3559,0.582],
 "wide-corner":[0,0.61],
-"wide-small":[1821,1.125]}
+"wide-small":[1821,1.125],
+"writing-small":[5692,3.969],
+"writing-x1":[5988,0.668],
+"writing-x2":[12287,1.38]}

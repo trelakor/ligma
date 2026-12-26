@@ -4072,7 +4072,7 @@ impl<'a> Encoder<'a> {
         let opacity = opacity * self.fade;
         let (mut image, mut pattern) = (None, None);
         let brush: Option<(peniko::Brush, Option<Affine>)> = match kind {
-            PaintType::Pattern => self.pattern(node, paint, opacity).map(|(brush, at, laid, px)| {
+            PaintType::Pattern => self.pattern(paint, skia, opacity).map(|(brush, at, laid, px)| {
                 pattern = Some((laid, px));
                 (peniko::Brush::Image(brush), Some(at))
             }),
@@ -4537,13 +4537,12 @@ impl<'a> Encoder<'a> {
         Picture::Drawn(brush, affine(&local), key, width)
     }
 
-    /// Pattern fill `paint`'s brush, placed from 0 to 1 across its tile, its
+    /// Pattern fill `paint` of `path`'s brush, placed from 0 to 1 across its tile, its
     /// tile, and how many pixels a unit of its source is. None where Skia's
     /// to draw it: it has images, which are on the GPU, or up close its
     /// tile's too big for an image
-    fn pattern(&mut self, node: &Node, paint: &rt::Paint, opacity: f32) -> Option<(ImageBrush, Affine, tree::Pattern, f32)> {
+    fn pattern(&mut self, paint: &rt::Paint, path: &Path, opacity: f32) -> Option<(ImageBrush, Affine, tree::Pattern, f32)> {
         let laid = tree::Pattern::laid(paint, self.tree)?;
-        let size = node.paint_size.unwrap_or([1.0, 1.0]);
         let px = self.m.scale_x().hypot(self.m.skew_y()) * laid.factor;
         // A fragment's shown up to twice as big as it's encoded
         let most = if self.retained { px * 2.0 } else { px };
@@ -4552,7 +4551,7 @@ impl<'a> Encoder<'a> {
         if !px.is_finite() || px <= 0.0 || self.tree.info(laid.source).images || !fits {
             return None;
         }
-        let mut local = laid.local(paint, size[0].max(1e-3), size[1].max(1e-3));
+        let mut local = laid.local(paint, tree::painted_box(path));
         local.pre_scale((laid.tile.width(), laid.tile.height()), None);
         let sampler = ImageSampler { x_extend: Extend::Repeat, y_extend: Extend::Repeat, quality: ImageQuality::High, alpha: opacity };
         Some((ImageBrush { image: nothing(), sampler }, affine(&local), laid, px))

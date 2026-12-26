@@ -97,7 +97,7 @@ fn both_ways(tree: &Tree, paint: &rt::Paint, scale: f32) -> [Picture; 2] {
     [false, true].map(|texels| {
         drawn(tree, scale, |drawer| {
             drawer.aa = texels;
-            let shader = drawer.pattern(paint, 360.0 / scale, 360.0 / scale).unwrap();
+            let shader = drawer.pattern(paint, skia_safe::Rect::from_wh(360.0 / scale, 360.0 / scale)).unwrap();
             drawer.canvas.draw_paint(skia_safe::Paint::default().set_shader(shader));
         })
     })

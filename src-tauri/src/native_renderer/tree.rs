@@ -3060,7 +3060,7 @@ impl<'a> Drawer<'a> {
                 out.set_alpha_f(if self.cast { 1.0 } else { opacity });
             }
             PaintType::Pattern => {
-                let Some(shader) = self.pattern(paint, w, h) else { return };
+                let Some(shader) = self.pattern(paint, painted_box(path)) else { return };
                 out.set_shader(shader);
                 out.set_alpha_f(opacity);
             }
@@ -3135,15 +3135,16 @@ impl<'a> Drawer<'a> {
         draw::image_shader(self.kit, img, to_node, tile, &ctm, self.px, shown, self.aa, self.cast.then_some(paint.opacity.unwrap_or(1.0)))
     }
 
-    /// A pattern fill: its source drawn into a tile, which repeats
-    pub(super) fn pattern(&mut self, paint: &rt::Paint, w: f32, h: f32) -> Option<skia_safe::Shader> {
+    /// A pattern fill of what's in `area`: its source drawn into a tile, which
+    /// repeats
+    pub(super) fn pattern(&mut self, paint: &rt::Paint, area: Rect) -> Option<skia_safe::Shader> {
         let laid = Pattern::laid(paint, self.tree)?;
         let ctm = self.ctm();
         let px = self.px * ctm.scale_x().hypot(ctm.skew_y()) * laid.factor;
         let texels = self.aa && self.lens.is_none();
         let (picture, image) = self.pattern_tile(&laid, px, texels)?;
         let whole = image.is_none();
-        let local = laid.local(paint, w, h);
+        let local = laid.local(paint, area);
         if let Some((image, gap)) = image {
             let (mut texel, tile) = (local, laid.tile);
             texel.pre_scale((tile.width() / image.width() as f32, tile.height() / image.height() as f32), None);
@@ -3486,6 +3487,17 @@ struct PatternTile {
     used: std::time::Instant,
 }
 
+/// The box Figma places a pattern filling `path` in, its curves' handles and
+/// all. Not where contours of no segments are, as the one text starts with
+pub(super) fn painted_box(path: &Path) -> Rect {
+    use skia_safe::PathVerb;
+    let segments = path.iter().filter(|rec| !matches!(rec.verb(), PathVerb::Move | PathVerb::Close));
+    let points: Vec<Point> = segments.flat_map(|rec| rec.points().to_vec()).collect();
+    let mut area = Rect::default();
+    area.set_bounds(&points);
+    area
+}
+
 /// A pattern fill's tile, and where in it its source is drawn
 pub(super) struct Pattern {
     pub source: u32,
@@ -3617,15 +3629,17 @@ impl Pattern {
         recorder.finish_recording_as_picture(Some(&self.tile))
     }
 
-    /// Places the tile, from its corner, over a node `w` by `h`
-    pub fn local(&self, paint: &rt::Paint, w: f32, h: f32) -> Matrix {
+    /// Places the tile, from its corner, over `area`, see `painted_box`
+    pub fn local(&self, paint: &rt::Paint, area: Rect) -> Matrix {
         let along = |alignment: Option<rt::PatternAlignment>, size: f32, tile: f32| match alignment {
             Some(rt::PatternAlignment::Center) => (size - tile) / 2.0,
             Some(rt::PatternAlignment::End) => size - tile,
             _ => 0.0,
         };
         let (sw, sh) = (self.frame.width().max(1e-3), self.frame.height().max(1e-3));
-        let mut local = Matrix::translate((along(paint.pattern_horizontal_alignment, w, sw * self.factor), along(paint.pattern_vertical_alignment, h, sh * self.factor)));
+        let x = area.left + along(paint.pattern_horizontal_alignment, area.width(), sw * self.factor);
+        let y = area.top + along(paint.pattern_vertical_alignment, area.height(), sh * self.factor);
+        let mut local = Matrix::translate((x, y));
         local.pre_scale((self.factor, self.factor), None);
         local
     }
