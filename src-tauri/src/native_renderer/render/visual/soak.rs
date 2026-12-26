@@ -80,6 +80,7 @@ impl Painter {
             ("page images", self.page_images.len()),
             ("trees parked", self.parked.len()),
             ("effects kept", kept.count()),
+            ("effects' places", self.effect_at.len()),
             ("effects' runs", kept.runs()),
             ("KB of effects kept", kept.bytes()[0] >> 10),
             ("KB of effects in files", kept.bytes()[1] >> 10),

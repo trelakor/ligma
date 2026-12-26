@@ -731,6 +731,29 @@ fn shaders_on_images_shown_small() {
     });
 }
 
+/// Images shaders in view run on are had before the others in it, as those
+/// show nothing till they've run
+#[test]
+fn images_of_shaders_come_first() {
+    let test = "memory::images_of_shaders_come_first";
+    let look = Look::new(-10.0, -10.0, 1.0, (1100, 900));
+    open("scenes/shaders", true, |open| {
+        open.stage.forget();
+        open.stage.images.hold(true);
+        let stage = open.start(look);
+        let until = Instant::now() + Duration::from_secs(20);
+        while left(stage, "effects waiting") == 0 {
+            assert!(Instant::now() < until, "{test}: no shader waited");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        let ranks = stage.images.requests.ranks();
+        stage.images.hold(false);
+        stage.still();
+        assert!(!ranks.is_empty() && ranks.iter().all(|&rank| rank == 0.0), "{test}: they come as {ranks:?}, not first");
+    });
+}
+
 /// Shaders draw the same whichever copy of their images is here first: none,
 /// the smallest, or as big as they come, for something close up. Each runs
 /// once, not on a small copy and again on the one it takes

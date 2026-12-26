@@ -325,6 +325,13 @@ impl Requests {
         Some(request)
     }
 
+    /// How far from the middle of the view each waiting is, see `rank`
+    #[cfg(test)]
+    fn ranks(&self) -> Vec<f32> {
+        let view = *self.view.lock().unwrap();
+        self.queue.lock().unwrap().iter().map(|request| rank(request.at, view)).collect()
+    }
+
     /// Image fill `key` has been fetched for `width`, `original` its size
     /// if it could be. What's been asked of it since goes if that came to
     /// the same
@@ -341,7 +348,7 @@ impl Requests {
 
 /// How far `at` is from the middle of `view`, in halves of the view's
 /// diagonal, so within the view is about 1 or less. Where it's drawn isn't
-/// known, as for an image an effect runs on, just past the view's edge
+/// known, just past the view's edge
 fn rank(at: Option<Rect>, view: Option<Rect>) -> f32 {
     let (Some(at), Some(view)) = (at, view) else { return 1.0 };
     let center = view.center();
@@ -2404,6 +2411,8 @@ pub struct Painter {
     /// The same for the last each node's effects drew (see `last_drawn`),
     /// kept for runs whose node has gone since, which can still come
     effect_last: HashMap<String, String>,
+    /// Where each effect asked for is drawn, in units, see `ask_for_effect`
+    effect_at: HashMap<String, Rect>,
     /// Custom effects of nodes new since the units were last made, by node
     /// and shader fill. Of those, the ones an edit brought that have drawn
     /// nothing to show meanwhile, as of a node resized or a shader just
@@ -2679,6 +2688,7 @@ impl Painter {
             held: Default::default(),
             effect_nodes: HashMap::new(),
             effect_last: HashMap::new(),
+            effect_at: HashMap::new(),
             effect_images: HashMap::new(),
             effects_came: false,
             lessened: Default::default(),
@@ -6781,6 +6791,7 @@ impl Painter {
         }
         self.effect_nodes.clear();
         self.effect_last.clear();
+        self.effect_at.clear();
     }
 
     /// Lets go of all that's kept of the tab drawn last, closed since with
@@ -7905,6 +7916,7 @@ impl Painter {
                 kept.stale.insert(key);
             }
             self.effect_images.retain(|key, _| !gone(key));
+            self.effect_at.retain(|key, _| !gone(key));
         }
         // Those of runs whose node has gone are kept a while for what they
         // draw, if they come
@@ -10231,11 +10243,26 @@ impl Painter {
         }
     }
 
+    /// Asks for `images` effect `key` runs on. Where that's in view they're
+    /// had before what's only drawn there, as it shows nothing till it's run
+    fn ask_for_effect(&mut self, key: &str, images: &[(String, f64)]) {
+        let at = self.effect_at.get(key).copied();
+        let view = self.view.as_ref().map(|view| Rect::from_xywh(view.x as f32, view.y as f32, view.w as f32, view.h as f32));
+        let first = view.filter(|view| at.is_some_and(|at| Rect::intersects2(&at, view)));
+        for image in images {
+            let at = if image.0.starts_with(EFFECT) { at } else { first.or(at) };
+            self.ask(std::slice::from_ref(image), at);
+        }
+    }
+
     /// Asks the page for image `key` about `width` pixels wide, or runs a
     /// node's effects for it
     fn request(&mut self, key: &str, width: f64, at: Option<Rect>) {
         if key.starts_with(EFFECT) {
             let began = Instant::now();
+            if let Some(at) = at {
+                self.effect_at.insert(key.to_string(), at);
+            }
             self.effect(key, width);
             self.inputs_took += began.elapsed();
         } else {
@@ -10316,7 +10343,7 @@ impl Painter {
             let on: Vec<String> = images.iter().map(|(image, _)| image.clone()).collect();
             self.effects_waiting.retain(|(waiting, _, _)| waiting != key);
             self.effects_waiting.push((key.to_string(), width, on));
-            self.ask(&images, None);
+            self.ask_for_effect(key, &images);
             return;
         }
         let vram = if tracing() { self.gpu.used() >> 20 } else { 0 };
@@ -10443,7 +10470,7 @@ impl Painter {
                     let on: Vec<String> = images.iter().map(|(image, _)| image.clone()).collect();
                     self.effects_waiting.retain(|(waiting, _, _)| waiting != key);
                     self.effects_waiting.push((key.to_string(), width, on));
-                    self.ask(&images, None);
+                    self.ask_for_effect(key, &images);
                     return;
                 }
                 Some(surface)
