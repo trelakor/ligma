@@ -25,6 +25,10 @@ Turn it off with `"gameMode": false` (Settings > Tabs & Memory > Game mode).
 
 Freezing and sleeping are skipped while you're offline or while Figma's `beforeunload` handler says leaving would lose edits.
 
+## Blank canvas after days of use (macOS)
+
+WebKit draws every page in one GPU process, which stays as long as Ligma is open. macOS lets a process hold 16,384 IOSurfaces, and WebKit's keeps some it's done with. Once it runs out, files look empty, and reloading them doesn't help. So every 30 seconds Ligma counts them, usually a few hundred. From 8,000 it restarts that process once nobody has used the mouse or keyboard for a minute, and from 15,000 right away, at most once an hour. Figma draws its canvas again by itself, without reloading, and nothing is lost.
+
 ## Settings
 
 Change these in Settings > Tabs & Memory (applies right away) or in `settings.json` (restart after editing; see [Features](FEATURES.md#settings) for where it lives):
