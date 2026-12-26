@@ -306,7 +306,7 @@ float field(float3 a, float3 b, float3 c, float2 q) {
     return (fbm(a, b, c, q) + 1.0) / 2.0;
 }
 
-half4 main(float2 p) {
+half4 grain(float2 p) {
     float2 at = (p - center) * frequency;
     float r = field(octaves[0], octaves[1], octaves[2], at);
     float g = field(octaves[3], octaves[4], octaves[5], at);
@@ -326,6 +326,25 @@ half4 main(float2 p) {
     }
     float a = band(luma, true) * color.a;
     return half4(color.rgb * half(a), half(a));
+}
+"#;
+
+/// Its grain where a pixel's middle is
+const NOISE_AT: &str = "half4 main(float2 p) { return grain(p); }";
+
+/// Its grain smoothed between the middles of texels, `texels` to a unit, as
+/// Figma draws a layer turned in three dimensions flat first, then takes
+/// what shows from that
+const NOISE_BETWEEN: &str = r#"
+uniform float texels;
+
+half4 main(float2 p) {
+    float2 q = p * texels - 0.5;
+    float2 part = fract(q);
+    float2 at = (floor(q) + 0.5) / texels;
+    float2 next = at + 1.0 / texels;
+    half4 above = mix(grain(at), grain(float2(next.x, at.y)), half(part.x));
+    return mix(above, mix(grain(float2(at.x, next.y)), grain(next), half(part.x)), half(part.y));
 }
 "#;
 
@@ -662,6 +681,7 @@ pub struct Kit {
     pub(super) noise_over: Option<Blender>,
     pub(super) texture: Option<RuntimeEffect>,
     glass: [OnceCell<Option<RuntimeEffect>>; 3],
+    noise_between: OnceCell<Option<RuntimeEffect>>,
     /// An image's texels as they are, in a pixel and in a sample of one, and
     /// smoothed into each other
     pub(super) nearest: [Option<RuntimeEffect>; 2],
@@ -688,7 +708,7 @@ impl Kit {
             .map_err(|error| log::warn!("native renderer: divide: {error}"))
             .ok()
             .and_then(|effect| effect.make_blender(Data::new_copy(&[]), None));
-        let noise = RuntimeEffect::make_for_shader(format!("{FBM}{NOISE}"), None).map_err(|error| log::warn!("native renderer: noise: {error}")).ok();
+        let noise = RuntimeEffect::make_for_shader(format!("{FBM}{NOISE}{NOISE_AT}"), None).map_err(|error| log::warn!("native renderer: noise: {error}")).ok();
         let texture = RuntimeEffect::make_for_shader(format!("{FBM}{TEXTURE}"), None).map_err(|error| log::warn!("native renderer: texture: {error}")).ok();
         let noise_over = RuntimeEffect::make_for_blender(NOISE_OVER, None)
             .map_err(|error| log::warn!("native renderer: noise over: {error}"))
@@ -696,7 +716,7 @@ impl Kit {
             .and_then(|effect| effect.make_blender(Data::new_copy(&[]), None));
         let sampled = |at: &str| [IN_A_PIXEL, IN_A_SAMPLE].map(|main| RuntimeEffect::make_for_shader(format!("{at}{main}"), None).map_err(|error| log::warn!("native renderer: sampling: {error}")).ok());
         let (nearest, smoothed) = (sampled(NEAREST), sampled(SMOOTHED));
-        Self { blenders, diamond, luminance, divide, noise, noise_over, texture, glass: Default::default(), nearest, smoothed, patterns: RefCell::new(HashMap::new()) }
+        Self { blenders, diamond, luminance, divide, noise, noise_over, texture, glass: Default::default(), noise_between: OnceCell::new(), nearest, smoothed, patterns: RefCell::new(HashMap::new()) }
     }
 
     /// `GLASS`, made once something's drawn with it, as few pages have any.
@@ -707,6 +727,13 @@ impl Kit {
             RuntimeEffect::make_for_shader(format!("{GLASS}{seen}"), None).map_err(|error| log::warn!("native renderer: glass: {error}")).ok()
         };
         self.glass[plain.map_or(2, |plain| plain as usize)].get_or_init(make).as_ref()
+    }
+
+    /// `NOISE` as it is on a layer turned in three dimensions, made once
+    /// there's one
+    pub(super) fn noise_between(&self) -> Option<&RuntimeEffect> {
+        let make = || RuntimeEffect::make_for_shader(format!("{FBM}{NOISE}{NOISE_BETWEEN}"), None).map_err(|error| log::warn!("native renderer: noise: {error}")).ok();
+        self.noise_between.get_or_init(make).as_ref()
     }
 
     /// Forgets pattern tiles drawn without image `key`, or all of them

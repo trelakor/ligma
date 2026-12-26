@@ -3562,7 +3562,9 @@ impl<'a> Drawer<'a> {
     /// Noise over what the layer drew, only where it drew
     fn noise(&mut self, node: &Node, bounds: Rect) {
         let ext = node.ext();
-        let (Some(noise), Some(over)) = (&self.kit.noise, &self.kit.noise_over) else {
+        let turned = self.lens.is_some();
+        let noise = if turned { self.kit.noise_between() } else { self.kit.noise.as_ref() };
+        let (Some(noise), Some(over)) = (noise, &self.kit.noise_over) else {
             return;
         };
         let octaves = self.tree.octaves_of(ext.seed.unwrap_or(0) as i32);
@@ -3592,13 +3594,15 @@ impl<'a> Drawer<'a> {
             secondary.a,
         ];
         let mut uniforms = Vec::with_capacity((values.len() + 36) * 4);
-        for value in values.into_iter().chain(octaves) {
+        let space = Self::effect_space(node);
+        // Two texels a pixel, as Figma has it at every zoom
+        let texels = turned.then(|| (2.0 * self.device_scale() * space.scale_x().hypot(space.skew_y())).max(1e-6));
+        for value in values.into_iter().chain(octaves).chain(texels) {
             uniforms.extend_from_slice(&value.to_le_bytes());
         }
         let Some(shader) = noise.make_shader(Data::new_copy(&uniforms), &[], None) else {
             return;
         };
-        let space = Self::effect_space(node);
         let Some(inverse) = space.invert() else {
             return;
         };
