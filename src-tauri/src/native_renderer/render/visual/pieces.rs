@@ -3,7 +3,11 @@
 //! apart, which the scenes are too small to be, so they're split here as
 //! small as they can be
 
-use super::{check, near, open, open_split, picture::Allow, scenes, view};
+use super::{super::SLICE_IN_TEST, check, near, open, open_split, picture::Allow, scenes, view};
+use std::{
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
 
 fn same_in_pieces(scene: &str) {
     let views = scenes::TESTED.iter().find(|(name, _)| *name == scene).unwrap().1;
@@ -31,3 +35,44 @@ macro_rules! scenes {
 }
 
 scenes! { fills gradients steps images strokes corners vectors text shadows cut blurs textures seeded glass glass_settings glass_clear glass_groups glass_alone glass_dark glass_checker glass_layers fading photos silhouettes leftovers burns grain invented_light invented_clear invented_dark invented_color mixed skewed masked pictures masks blends clips transforms patterns borders tiles seams wide interface dense faraway sections dark clear turned3d shaders }
+
+/// Images coming while a view's pieces are encoded a few a pass, as they are
+/// where there are many, show in all of them: in those encoded without them
+/// and not drawn yet too, which nothing was noted to wait for
+#[test]
+fn images_between_passes() {
+    let scene = "invented_clear";
+    let look = view(scene, scenes::TESTED.iter().find(|(name, _)| *name == scene).unwrap().1[0]);
+    let name = format!("scenes/{scene}");
+    let whole = open(&name, true, |open| open.fresh(look));
+    let allow = Allow { some: near(scene).some.max(4000), ..near(scene) };
+    let [most, stopped] = &SLICE_IN_TEST;
+    open_split(&name, true, Some(0), |open| {
+        let mut between = 0;
+        for after in [1, 5, 10, 15, 20, 25, 30] {
+            open.stage.forget();
+            open.stage.images.hold(true);
+            // One each, by one thread or another
+            most.store(1, Ordering::Relaxed);
+            let stage = open.start(look);
+            let begun = Instant::now();
+            while stage.images.requests.queue.lock().unwrap().is_empty() && begun.elapsed() < Duration::from_secs(20) {
+                std::thread::yield_now();
+            }
+            let (from, mut last) = (stopped.load(Ordering::Relaxed), (0, Instant::now()));
+            while last.0 < after && last.1.elapsed() < Duration::from_millis(200) {
+                let passes = stopped.load(Ordering::Relaxed) - from;
+                if passes > last.0 {
+                    last = (passes, Instant::now());
+                }
+            }
+            between += (last.0 >= after) as usize;
+            stage.images.hold(false);
+            let shown = stage.still();
+            most.store(usize::MAX, Ordering::Relaxed);
+            check(&format!("pieces::images_between_passes::{after}"), &shown, "drawn whole", &whole, &allow);
+        }
+        println!("pieces::images_between_passes: {between} came between passes");
+        assert!(between > 2, "pieces::images_between_passes: images came between passes only {between} times");
+    });
+}

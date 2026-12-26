@@ -911,6 +911,9 @@ const UNFINISHED: &str = "units encoded in part";
 /// are kept and the tile's drawn in a later pass, so a level with thousands
 /// of units new to it, as one far out is, never holds frames back
 const ENCODE_SLICE: Duration = Duration::from_millis(4);
+/// In tests, the most units a pass encodes, and how many passes stopped there
+#[cfg(test)]
+static SLICE_IN_TEST: [std::sync::atomic::AtomicUsize; 2] = [std::sync::atomic::AtomicUsize::new(usize::MAX), std::sync::atomic::AtomicUsize::new(0)];
 /// Most bytes of path data a unit's encoded at two or more levels finer
 /// than a tile's has to stand in for it
 const STAND_IN_MOST: usize = 256 << 10;
@@ -943,12 +946,17 @@ const ENCODE_ZOOMING: Duration = Duration::from_millis(6);
 const ENCODE_SETTLED: Duration = Duration::from_millis(30);
 
 /// Whether `encoded` is of the unit as it is, `stamp`, with the textures of
-/// the images it draws those Vello has, and all it's drawn from in `tree`.
-/// One Vello can't draw is only of use at its own level, to fall back to Skia
+/// the images it draws those Vello has, none of those it's without here since,
+/// and all it's drawn from in `tree`. Only what's drawn is drawn again as an
+/// image comes, and this may be yet to be. One Vello can't draw is only of
+/// use at its own level, to fall back to Skia
 fn usable(encoded: &Encoded, stamp: u64, own: bool, images: &HashMap<String, Img>, tree: &Tree) -> bool {
     encoded.stamp == stamp
         && match &*encoded.made {
-            Ok(fragment) => fragment.pictures.iter().all(|(key, _, id)| images.get(key).is_some_and(|img| img.image.unique_id() as u64 == *id)) && fragment.there(tree),
+            Ok(fragment) =>
+                fragment.pictures.iter().all(|(key, _, id)| images.get(key).is_some_and(|img| img.image.unique_id() as u64 == *id))
+                && fragment.asked.missing.iter().all(|(key, _)| images.get(key).is_none_or(|img| img.stale))
+                && fragment.there(tree),
             Err(_) => own,
         }
 }
@@ -5332,6 +5340,10 @@ impl Painter {
                                 encoder.px = Some(px);
                                 let mut done = Vec::new();
                                 while let Some(&(at, near, short)) = jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                                    #[cfg(test)]
+                                    if slice.is_some() && next.load(std::sync::atomic::Ordering::Relaxed) > SLICE_IN_TEST[0].load(std::sync::atomic::Ordering::Relaxed) {
+                                        break;
+                                    }
                                     if slice.is_some_and(|slice| begun.elapsed() >= slice) {
                                         break;
                                     }
@@ -5384,6 +5396,8 @@ impl Painter {
                 let finished: usize = worked.iter().map(|(done, ..)| done.len()).sum();
                 // Those made are kept for the pass that draws it
                 if finished < jobs.len() {
+                    #[cfg(test)]
+                    SLICE_IN_TEST[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     encoder.failed = Some(UNFINISHED.into());
                 }
                 worked.push((quick, 0, 0));
