@@ -4462,9 +4462,9 @@ impl<'a> Encoder<'a> {
         }
     }
 
-    /// Where image `key`, filling a node `w` by `h`, is drawn, in units
-    fn place_asked(&mut self, key: &str, w: f32, h: f32) {
-        let drawn = self.m.map_rect(Rect::from_wh(w, h)).0;
+    /// Where image `key`, drawn at `place` of a node, is, in units
+    fn place_asked(&mut self, key: &str, place: Rect) {
+        let drawn = self.m.map_rect(place).0;
         self.asked.places.push((key.to_string(), self.from_post.map_rect(drawn).0));
     }
 
@@ -4479,10 +4479,11 @@ impl<'a> Encoder<'a> {
         // `Kind::Image`)
         let shows = if self.retained { self.shows } else { 1.0 };
         let node_scale = self.m.scale_x().hypot(self.m.skew_y()) * shows;
+        let place = tree::image_place(paint, w, h);
         let Some(img) = self.images.get(&key) else {
             if !self.asked.missing.iter().any(|(missing, _)| *missing == key) {
-                self.place_asked(&key, w, h);
-                self.asked.missing.push((key, (w.max(h) * node_scale * ASKED as f32) as f64));
+                self.place_asked(&key, place);
+                self.asked.missing.push((key, (place.width().max(place.height()) * node_scale * ASKED as f32) as f64));
             }
             return Picture::Nothing;
         };
@@ -4490,7 +4491,7 @@ impl<'a> Encoder<'a> {
         let (iw, ih) = (img.original.0 as f32, img.original.1 as f32);
         let shown = to_node.scale_x().hypot(to_node.skew_y()) * node_scale * iw;
         let kept = img.image.width() as f32;
-        self.place_asked(&key, w, h);
+        self.place_asked(&key, place);
         self.asked.used.push((key.clone(), (shown * ASKED as f32) as f64));
         if kept < shown * ASKED as f32 && iw > kept && kept < 4096.0 {
             self.asked.sharper.push((key.clone(), (shown * ASKED as f32) as f64));

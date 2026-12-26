@@ -532,6 +532,45 @@ await check("images are handed over whole in memory shared with Ligma, or as req
     });
   }
 });
+await check("emoji's pictures come from where Figma has them, of the version and size it last asked for", async () => {
+  const asked = [];
+  let offline = false;
+  const answer = async (url) => {
+    asked.push(url);
+    if (offline) throw new TypeError("Failed to fetch");
+    return url.includes("1f9ff") ? { ok: false, status: 404 } : { ok: true, arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer };
+  };
+  await withWorker(answer, async (native) => {
+    const come = async (name) => {
+      const key = native.image(name);
+      const since = performance.now();
+      while (native.status(key).state === "pending" && performance.now() - since < 3000) await wait(5);
+      return native.status(key).state;
+    };
+    is(await come("apple-1f3f3-fe0f-200d-1f308"), "done", "one of several code points");
+    is(await come("noto-1f680"), "done", "one of the other set");
+    is(await come("apple-1f9ff"), "error", "one there's none of");
+    is(await come("apple-1f9ff"), "error", "that one again");
+    offline = true;
+    is(await come("apple-1f600"), "error", "one while offline");
+    offline = false;
+    is(await come("apple-1f600"), "done", "that one once it's back");
+    new XMLHttpRequest().open("GET", "https://files.test/emoji/6/apple/small/1f600.png");
+    is(await come("apple-1f680"), "done", "one of the next version");
+  });
+  is(
+    asked.join(" "),
+    [
+      "https://static.figma.com/emoji/5/apple/medium/1f3f3-fe0f-200d-1f308.png",
+      "https://static.figma.com/emoji/5/noto/medium/1f680.png",
+      "https://static.figma.com/emoji/5/apple/medium/1f9ff.png",
+      "https://static.figma.com/emoji/5/apple/medium/1f600.png",
+      "https://static.figma.com/emoji/5/apple/medium/1f600.png",
+      "https://files.test/emoji/6/apple/small/1f680.png",
+    ].join(" "),
+    "where they were asked for",
+  );
+});
 await check("images still come whole where Ligma answers parts late, never, or shares memory again", async () => {
   const images = madeUp(12, 700_000);
   const SLOT = 512 * 1024;

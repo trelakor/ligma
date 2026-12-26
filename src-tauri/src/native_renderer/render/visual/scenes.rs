@@ -1,5 +1,8 @@
 //! Each scene at each of its views, drawn from nothing
 
+use std::time::{Duration, Instant};
+
+use super::stage::DECODED;
 use super::{approved, check, near, open, view, views, Look};
 
 /// As approved
@@ -97,6 +100,7 @@ scenes! {
     transforms [x1 x2 small]
     patterns [x1 x2 small]
     past [x1 x2 small]
+    emoji [x1 x2 small]
     tiles [x1 x2 small]
     seams [x1 between small]
     wide [corner small]
@@ -113,6 +117,43 @@ scenes! {
 /// The view `scene` is looked at from first
 pub fn first(scene: &str) -> Look {
     view(scene, TESTED.iter().find(|(name, _)| *name == scene).unwrap().1[0])
+}
+
+/// An emoji's picture is had once however many times it's drawn, and where it
+/// can't be had, it's a gap, now and then asked for again till it can
+#[test]
+fn emoji_had_once() {
+    const LOST: &str = "apple-1f680";
+    open("scenes/emoji", true, |open| {
+        let look = view("emoji", "x1");
+        open.fresh.clear();
+        DECODED.lock().unwrap().replace(Vec::new());
+        let whole = open.fresh(look);
+        let mut had: Vec<_> = DECODED.lock().unwrap().take().unwrap().into_iter().map(|(key, ..)| key).filter(|key| key.starts_with("apple-")).collect();
+        had.sort();
+        let all = had.len();
+        had.dedup();
+        assert_eq!((all, had.len()), (14, 14), "had more than once, or not at all: {had:?}");
+
+        let recorded = open.fixture.clone();
+        let stage = open.tab_shown();
+        stage.forget();
+        stage.lose_image(LOST);
+        let stage = open.start(look);
+        let without = stage.still();
+        assert!(!without.apart(&whole, 1).within(&near("emoji")), "nothing's gone without {LOST}");
+        // Asked for again after 1 s, and then after 2 more
+        std::thread::sleep(Duration::from_millis(2500));
+        let asked = std::mem::take(&mut *stage.images.missing.lock().unwrap());
+        assert!((1..=2).contains(&asked.len()) && asked.iter().all(|key| key.starts_with(LOST)), "asked for: {asked:?}");
+        stage.add_images(&recorded);
+        let since = Instant::now();
+        while !stage.still().apart(&whole, 1).within(&near("emoji")) {
+            assert!(since.elapsed() < Duration::from_secs(20), "{LOST} isn't drawn though it can be had again");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        stage.images.missing.lock().unwrap().clear();
+    });
 }
 
 #[test]

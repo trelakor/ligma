@@ -3101,7 +3101,8 @@ impl<'a> Drawer<'a> {
         let asks = if fitted.is_some() { EFFECT_TEXELS / 1.25 * 1.06 } else { 1.42 };
         let Some(mut img) = self.images.get(&key) else {
             if !self.missing_images.iter().any(|(missing, _)| *missing == key) {
-                self.missing_images.push((key, (w.max(h) * node_scale * self.px * asks) as f64));
+                let place = image_place(paint, w, h);
+                self.missing_images.push((key, (place.width().max(place.height()) * node_scale * self.px * asks) as f64));
             }
             return None;
         };
@@ -3681,6 +3682,9 @@ fn interpolation(paint: &rt::Paint) -> Interpolation {
 
 /// The key of the image `paint` fills with, adjusted ones kept apart
 pub(super) fn image_key(paint: &rt::Paint) -> Option<String> {
+    if let Some(emoji) = &paint.emoji_id {
+        return Some(emoji.key());
+    }
     let image = paint.image.as_ref().or(paint.thumbnail.as_ref())?;
     let hash = image.hex();
     Some(match paint.filter_color_adjust {
@@ -3698,6 +3702,15 @@ pub(super) fn image_key(paint: &rt::Paint) -> Option<String> {
         }
         None => hash,
     })
+}
+
+/// Where image fill `paint` of a `w` by `h` node goes: all over it, but an
+/// emoji's, which goes in its place in the text
+pub(super) fn image_place(paint: &rt::Paint, w: f32, h: f32) -> Rect {
+    let emoji = paint.emoji_id.as_ref().and(paint.transform).and_then(|t| rt::to_matrix(&t).invert());
+    let mut at = Matrix::scale((w, h));
+    at.pre_concat(&emoji.unwrap_or_default());
+    at.map_rect(Rect::from_wh(1.0, 1.0)).0
 }
 
 /// How image fill `paint` lays `img` in a `w` by `h` node: what maps the

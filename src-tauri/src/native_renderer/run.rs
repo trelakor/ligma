@@ -2477,7 +2477,7 @@ fn remove_original(hash: &str) {
 }
 
 fn original_path(hash: &str) -> Option<std::path::PathBuf> {
-    (!hash.is_empty() && hash.chars().all(|c| c.is_ascii_alphanumeric())).then(|| originals_dir().map(|dir| dir.join(hash))).flatten()
+    (!hash.is_empty() && hash.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')).then(|| originals_dir().map(|dir| dir.join(hash))).flatten()
 }
 
 /// Originals on disk, and how many bytes each is once it's all there. Known

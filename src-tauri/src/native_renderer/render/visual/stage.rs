@@ -678,6 +678,14 @@ impl Stage {
         self.nudge(|header| look.put(header));
     }
 
+    /// Without image `hash` from here on, as one that can't be fetched
+    pub fn lose_image(&self, hash: &str) {
+        let mut fixture = self.images.fixture.lock().unwrap();
+        let mut images = fixture.images.clone();
+        images.remove(hash).unwrap();
+        *fixture = Arc::new(Fixture { meta: Value::Null, frames: Vec::new(), images, code: fixture.code.clone() });
+    }
+
     /// Another file's images too, as with tabs of both open
     pub fn add_images(&self, other: &Fixture) {
         let mut fixture = self.images.fixture.lock().unwrap();

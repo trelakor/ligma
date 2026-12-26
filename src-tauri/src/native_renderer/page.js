@@ -436,7 +436,17 @@
   const imageUrls = new Map();
   const urlWaiters = new Map();
   const IMAGE_URL = /\/img\/([0-9a-f]{4})\/([0-9a-f]{4})\/([0-9a-f]{32})(?:[?#]|$)/;
+  // Emoji's pictures come from an address made of the set they're of, their
+  // size and their code points, which Ligma's keys for them have but for the
+  // size. The last Figma asked for tells its version and size of them
+  const EMOJI_URL = /^(https:\/\/[^/?#]+\/emoji\/\d+\/)(?:apple|noto)(\/\w+\/)[0-9a-f-]+\.png(?:[?#]|$)/;
+  const EMOJI_KEY = /^(apple|noto)-([0-9a-f]+(?:-[0-9a-f]+)*)$/;
+  let emojiFrom = ["https://static.figma.com/emoji/5/", "/medium/"];
+  // Those there's no picture of, which Ligma asks for again every so often
+  const noEmoji = new Set();
   const seen = (url) => {
+    const emoji = EMOJI_URL.exec(url);
+    if (emoji) emojiFrom = emoji.slice(1);
     const match = IMAGE_URL.exec(url);
     if (!match) return;
     const hash = match[1] + match[2] + match[3];
@@ -563,7 +573,7 @@
         const response = await fetch(url, { cache: "force-cache" });
         if (!response.ok) throw new Error(String(response.status));
         const buffer = await response.arrayBuffer();
-        if (hex(await crypto.subtle.digest("SHA-1", buffer)) !== hash) throw new Error("not the image");
+        if (hash && hex(await crypto.subtle.digest("SHA-1", buffer)) !== hash) throw new Error("not the image");
         if (to && memory && buffer.byteLength && (await share(to, new Uint8Array(buffer)))) {
           // Let go of now, not whenever the worker next collects garbage,
           // hundreds of MB of images later
@@ -622,7 +632,17 @@
       worker.postMessage({ ...message, id });
     });
   };
-  // Handed to Ligma under `key` when there's one and Ligma takes them
+  // Handed to Ligma under `key` when there's one and Ligma takes them, once
+  // they're known to be the image `hash` is of, if it is of one
+  const read = async (url, hash, key) => {
+    const viaWorker = inWorker({ url, hash, to: key && pushTo ? location.origin + pushTo + key : null });
+    if (viaWorker) return viaWorker;
+    const response = await fetch(url, { cache: "force-cache" });
+    if (!response.ok) throw new Error(`${response.status}`);
+    const buffer = await response.arrayBuffer();
+    if (hash && hex(await crypto.subtle.digest("SHA-1", buffer)) !== hash) throw new Error("not the image");
+    return new Uint8Array(buffer);
+  };
   const fromCache = async (hash, gaveUp, key) => {
     const url =
       imageUrls.get(hash) ??
@@ -637,13 +657,7 @@
           reject(new Error("no address"));
         });
       }));
-    const viaWorker = inWorker({ url, hash, to: key && pushTo ? location.origin + pushTo + key : null });
-    if (viaWorker) return viaWorker;
-    const response = await fetch(url, { cache: "force-cache" });
-    if (!response.ok) throw new Error(`${response.status}`);
-    const buffer = await response.arrayBuffer();
-    if (hex(await crypto.subtle.digest("SHA-1", buffer)) !== hash) throw new Error("not the image");
-    return new Uint8Array(buffer);
+    return read(url, hash, key);
   };
   // How long an image is waited on from the cache before Figma's asked too
   const CACHE_FIRST_MS = 250;
@@ -1188,9 +1202,18 @@
     },
 
     // An image fill's original bytes, or `{ under }`, the key they were
-    // handed over under before Ligma asked
+    // handed over under before Ligma asked. Or an emoji's picture
     image(hash) {
       return run(async (key) => {
+        const [, set, name] = EMOJI_KEY.exec(hash) ?? [];
+        if (set) {
+          const url = emojiFrom.join(set) + name + ".png";
+          if (noEmoji.has(url)) throw new Error("no such emoji");
+          return await read(url, null, key).catch((error) => {
+            if (/^40[34]$/.test(error.message)) noEmoji.add(url);
+            throw error;
+          });
+        }
         const imported = window.__ligmaHook?.imported?.get(hash);
         if (imported) return imported;
         const ready = prefetched.get(hash);

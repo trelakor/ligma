@@ -1158,6 +1158,18 @@ pub struct EmojiId {
     pub extra: Extra,
 }
 
+impl EmojiId {
+    /// What its picture is known by, as an image fill's is by its hash: the
+    /// set it's of and its file's name there
+    pub fn key(&self) -> String {
+        let set = match self.image_set {
+            Some(EmojiImageSet::Noto) => "noto",
+            _ => "apple",
+        };
+        self.code_points.iter().fold(set.to_string(), |key, point| format!("{key}-{point:x}"))
+    }
+}
+
 /// One custom effect in a layer's effect stack
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ChainEntry {
@@ -1504,6 +1516,24 @@ pub struct Geometry {
     /// it changed: its path already holds the laid out outline
     pub glyphs: u64,
     pub extra: Extra,
+}
+
+impl Geometry {
+    /// Makes emoji image fills of a node `size` big: each comes as the box of
+    /// its glyph, from the bottom left along the bottom, turned with the text
+    fn fill_with_emoji(&mut self, size: Vector) {
+        if !self.paints.iter().any(|paint| paint.kind == Some(PaintType::Emoji)) {
+            return;
+        }
+        let Some(&[from, right, _, top, ..]) = self.path.as_ref().map(|path| path.outline.points()) else { return };
+        let mut unit = skia_safe::Matrix::scale((1.0 / size[0].max(1e-3), 1.0 / size[1].max(1e-3)));
+        unit.pre_concat(&skia_safe::Matrix::new_all(right.x - from.x, from.x - top.x, top.x, right.y - from.y, from.y - top.y, top.y, 0.0, 0.0, 1.0));
+        let Some(unit) = unit.invert() else { return };
+        let transform = [unit.scale_x(), unit.skew_x(), unit.translate_x(), unit.skew_y(), unit.scale_y(), unit.translate_y()];
+        for paint in self.paints.iter_mut().filter(|paint| paint.kind == Some(PaintType::Emoji)) {
+            *paint = Arc::new(Paint { kind: Some(PaintType::Image), image_scale_mode: Some(ImageScaleMode::Stretch), transform: Some(transform), ..Paint::clone(paint) });
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -2683,6 +2713,9 @@ impl<'a> Frame<'a> {
             Ok(())
         })?;
         n.id = id.ok_or("a node has no nodeId")?;
+        if let Some(size) = n.paint_size {
+            n.geometry.iter_mut().for_each(|g| g.fill_with_emoji(size));
+        }
         n.op = match op {
             Some(op) => op,
             // Kiwi's default, wire value 0
@@ -3529,5 +3562,25 @@ mod tests {
         let six = forest.get(6).unwrap();
         assert_eq!(six.op, Op::Unknown(98));
         assert_eq!(six.child, Some(5));
+    }
+
+    #[test]
+    fn an_emojis_picture_fills_its_glyphs_box_turned_with_it() {
+        let corners = [(20.0, 60.0), (52.0, 84.0), (76.0, 52.0), (44.0, 28.0)];
+        let outline = skia_safe::PathBuilder::new().add_polygon(&corners.map(skia_safe::Point::from), true).detach();
+        let emoji = EmojiId { code_points: vec![0x1f3f3, 0xfe0f, 0x200d, 0x1f308], ..Default::default() };
+        let paints = [PaintType::Solid, PaintType::Emoji].map(|kind| Arc::new(Paint { kind: Some(kind), emoji_id: (kind == PaintType::Emoji).then(|| emoji.clone()), ..Default::default() }));
+        let mut geometry = Geometry { path: Some(Arc::new(Path { outline: Outline::new(outline), ..Default::default() })), paints: paints.into(), ..Default::default() };
+        geometry.fill_with_emoji([200.0, 100.0]);
+        assert_eq!(geometry.paints[0].kind, Some(PaintType::Solid));
+        let paint = &geometry.paints[1];
+        assert_eq!((paint.kind, paint.image_scale_mode), (Some(PaintType::Image), Some(ImageScaleMode::Stretch)));
+        assert_eq!(paint.emoji_id.as_ref().unwrap().key(), "apple-1f3f3-fe0f-200d-1f308");
+        let mut to_node = skia_safe::Matrix::scale((200.0, 100.0));
+        to_node.pre_concat(&to_matrix(&paint.transform.unwrap()).invert().unwrap());
+        for (from, to) in [((0.0, 1.0), corners[0]), ((1.0, 1.0), corners[1]), ((1.0, 0.0), corners[2]), ((0.0, 0.0), corners[3])] {
+            let at = to_node.map_point(from);
+            assert!((at.x - to.0).abs() < 0.01 && (at.y - to.1).abs() < 0.01, "{from:?} at {at:?}, not {to:?}");
+        }
     }
 }
