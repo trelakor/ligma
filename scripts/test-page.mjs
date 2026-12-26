@@ -584,6 +584,19 @@ await check("images still come whole where Ligma answers parts late, never, or s
     );
   }
 });
+await check("no frames are handed over once Ligma's given up, by what it has every tab run", async () => {
+  const [, script] = /eval\("(window\.__ligmaHook[^"]*push\(null\))"\)/.exec(read(path.join(from, "run.rs")));
+  send(frame());
+  ok(taken().header, "none before");
+  const passed = counts["passed on"] ?? 0;
+  (0, eval)(script);
+  send(frame());
+  is([taken().header, counts["passed on"] ?? 0, hook.pushTo], [null, passed + 1, null], "after");
+  // A tab it never had anything of
+  delete window.__ligmaHook;
+  (0, eval)(script);
+  window.__ligmaHook = hook;
+});
 await check("nothing went wrong", async () => is(hook.error, null, "the hook's error"));
 
 const failed = checks.filter(([, error]) => error).length;
