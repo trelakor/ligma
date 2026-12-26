@@ -36,15 +36,21 @@ The Windows installer is one click: it installs over any earlier version and ope
 
 ## Ligma MCP
 
-Ligma's own MCP server, in `src-tauri/src/mcp/`, will take the place of Figwright's (`mcp_bridge.rs`). It's being built and isn't set up in AI tools yet. It reads any file you can edit, and changes one after you allow the task on a card in the file. It can edit designs, FigJam boards, Slides decks and Buzz assets. To try it with a debug build, sign in to Figma in `npm run dev`, open a file you can edit, and add the server to an AI tool by hand:
+The MCP server is in `src-tauri/src/mcp/`. `mod.rs` says how the parts fit together. An AI tool starts `ligma mcp` (`launcher.rs`), which passes tool calls to the running Ligma over a socket (`socket.rs`). Ligma answers them in the file's tab (`page.js`, and `edit.js` with `library.js` and `motion.js` for changes), and `window.js` is the window over the canvas. Debug and release builds each have their own socket. To try a debug build, sign in to Figma in `npm run dev`, open a file you can edit, and add it to an AI tool:
 
 ```sh
-claude mcp add ligma -- "$PWD/src-tauri/target/debug/ligma" mcp
+claude mcp add ligma-debug -- "$PWD/src-tauri/target/debug/ligma" mcp
 ```
 
-The AI tool starts `ligma mcp`, which passes tool calls to the running Ligma over a socket. Debug and release builds each have their own. See `src-tauri/src/mcp/mod.rs` for how the parts fit together. Allowed files, and changes not kept or undone yet, are saved in `mcp-tasks.json` beside `settings.json`.
+Beside `settings.json`, `mcp-tasks.json` has the files allowed for good and changes not kept or undone yet, and `mcp-guides.json` the guides.
 
-A file can have a guide: rules AI tools get with their first call for it and follow from then on. Write one from Ligma MCP in Figma's right panel or the tab's right-click menu (Add AI Guide), or save what an AI tool suggests. Only you can save rules. Both show once an AI tool has used Ligma's server, and guides are kept in `mcp-guides.json`.
+The list of tools goes to the AI model in every session, so it's kept short (`stays_small` in `tools.rs`). What only some files need is in `get_file`'s answer instead (`EDITS` in `page.js`).
+
+Figma's plugin API changes every week or two. `npm run figma-api` shows what's new, changed or gone since Ligma was last brought up to date with it, and which of that Ligma uses. The Figma API workflow runs it every Monday and fails if there's anything. Once it's handled, record it:
+
+```sh
+npm run figma-api -- --update
+```
 
 ## Cleaning up branches and worktrees
 
