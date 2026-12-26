@@ -1,0 +1,236 @@
+//! Recorded scenes changed at random, a change after another as Figma's main
+//! thread sends them: after each, what's shown has to be what the page looks
+//! like opened like that. `renderer-tests shuffled::longer --ignored
+//! --nocapture` goes on for longer, `LIGMA_VISUAL_SPEED="patterns 7"` with
+//! only those scenes, from that seed on, and with another number after it
+//! up to that one
+
+use std::collections::HashSet;
+
+use super::super::super::rt::Value;
+use super::page::{Fields, Page};
+use super::picture::LINE;
+use super::stage::{Fixture, Stage};
+use super::{data, left, Allow, Look, MADE_OF};
+
+/// How far off a square of 10 pixels may be. Edges just where pixels meet, as
+/// many are close to, go either way as what's beside them is drawn again,
+/// which rounding noise in what blends there makes the most of
+const ALLOW: Allow = Allow { most: 10, some: 1_000_000, line: usize::MAX };
+/// All of a scene, closer to it, and from afar
+const LOOKS: [(f64, f64, f64); 3] = [(0.0, 0.0, 1.0), (160.0, 120.0, 2.3), (-60.0, -40.0, 0.45)];
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, most: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % most.max(1) as u64) as usize
+    }
+
+    fn unit(&mut self) -> f32 {
+        self.below(1 << 16) as f32 / (1 << 16) as f32
+    }
+
+    fn of<T: Copy>(&mut self, all: &[T]) -> Option<T> {
+        (!all.is_empty()).then(|| all[self.below(all.len())])
+    }
+}
+
+/// One change of `page`, what it is and what's sent of it. What's dragged
+/// stays apart through others till it's let go of
+fn change(page: &mut Page, random: &mut Random) -> Option<(String, Vec<u8>)> {
+    // A pattern's paint says which node its source is, which changes with it
+    let mut nodes: Vec<(u32, Fields)> = page.within(page.root).into_iter().map(|id| (id, page.node(id))).collect();
+    let sources: HashSet<u32> = nodes.iter().filter_map(|(_, node)| node.get("patternSourceNodeId")?.num()).flat_map(|id| page.within(id as u32)).collect();
+    // What's dragged is let be, as others in the scene can be of it too
+    let dragged: HashSet<u32> = page.parts.iter().flat_map(|&(id, ..)| page.within(id)).collect();
+    // Nor does one ever go without what it's of
+    let holds: HashSet<u32> = nodes.iter().filter(|(_, node)| node.get("patternSourceNodeId").is_some()).map(|(id, _)| *id).collect();
+    nodes.retain(|(id, _)| !sources.contains(id) && !dragged.contains(id));
+    let which = |able: &dyn Fn(&Fields) -> bool| -> Vec<u32> { nodes.iter().filter(|(_, node)| able(node)).map(|(id, _)| *id).collect() };
+    let solid = page.solid();
+    let painted = |node: &Fields| node.get("geometry").and_then(|geometry| geometry.get("paintIndices")).map_or(&[][..], Value::items).first().and_then(Value::num).map(|paint| paint as u32);
+    let kind = random.below(11);
+    let groups = which(&|node| node.op() == "GROUP" && !node.children().is_empty());
+    if kind == 7 {
+        let by = ((random.unit() * 300.0).round() - 150.0, (random.unit() * 300.0).round() - 150.0);
+        let Some(&(part, ..)) = page.parts.first() else {
+            let group = random.of(&groups)?;
+            let part = random.of(&page.node(group).children()).filter(|part| !sources.contains(part))?;
+            return Some((format!("node {part} of {group} dragged by {by:?}"), page.apart(part, group, by)));
+        };
+        return Some(match random.below(2) {
+            0 => (format!("node {part} dragged on by {by:?}"), page.apart(part, page.root, by)),
+            _ => {
+                let group = random.of(&groups)?;
+                (format!("node {part} let go of in {group}"), page.put_back(group))
+            }
+        });
+    }
+    let id = random.of(&match kind {
+        0 | 1 => which(&|node| node.place().is_some()),
+        2 => which(&|node| node.op() == "BLEND" && node.get("opacity").is_some()),
+        3 => which(&|node| node.op() == "BLEND" && node.get("blendMode").is_some()),
+        4 => which(&|node| node.op() == "BLUR" && node.get("radius").is_some()),
+        5 => which(&|node| node.op() == "FILL" && painted(node).is_some_and(|paint| solid.contains(&paint))),
+        _ => groups,
+    })?;
+    let [a, b, c] = [random.unit(), random.unit(), random.unit()];
+    let mode = page.named("BlendMode", ["NORMAL", "MULTIPLY", "SCREEN", "DIFFERENCE"][random.below(4)]);
+    let mut what = String::new();
+    let sent = page.edit(&[id], |page, _, node| match kind {
+        0 | 1 => {
+            let by = ((a * 160.0 - 80.0) * if kind == 0 { 1.0 } else { 0.05 }, (b * 160.0 - 80.0) * if kind == 0 { 1.0 } else { 0.05 });
+            let Some(Value::Record(transform)) = node.get_mut("transform") else { return };
+            for (name, value) in transform {
+                let by = match &**name {
+                    "m02" => by.0,
+                    "m12" => by.1,
+                    _ => continue,
+                };
+                if let Value::Float(at) = value {
+                    *at += by;
+                }
+            }
+            what = format!("{} moved by {by:?}", node.op());
+        }
+        2 => {
+            what = format!("opacity {a}");
+            node.set("opacity", Value::Float(a));
+        }
+        3 => {
+            what = format!("blended {}", mode.str());
+            node.set("blendMode", mode.clone());
+        }
+        4 => {
+            what = format!("radius {}", a * 30.0);
+            node.set("radius", Value::Float(a * 30.0));
+        }
+        5 => {
+            let paint = page.paint(painted(node).unwrap(), [a, b, c]);
+            what = "recolored".into();
+            node.set("geometry", {
+                let mut geometry = node.get("geometry").unwrap().clone();
+                if let Value::Record(fields) = &mut geometry {
+                    let paints = fields.iter_mut().find(|(name, _)| &**name == "paintIndices");
+                    if let Some((_, Value::Array(paints))) = paints {
+                        paints[0] = Value::Uint(paint);
+                    }
+                }
+                geometry
+            });
+        }
+        8 | 9 => {
+            // Put in a layer, or out of what it's in, as a mask turned off
+            let mut children = node.children();
+            let at = (a * children.len() as f32) as usize;
+            let child = page.node(children[at]);
+            let inside = ["childIndex", "colorNodeIndex"].into_iter().find_map(|name| child.get(name)?.num()).filter(|_| kind == 9 && !holds.contains(&children[at]));
+            what = format!("child {at} {}", inside.map_or("put in a layer".into(), |_| format!("out of its {}", child.op())));
+            children[at] = match inside {
+                Some(inside) => inside as u32,
+                None => page.add("BLEND", vec![("childIndex", Value::Uint(children[at])), ("opacity", Value::Float(b)), ("blendMode", mode.clone())]),
+            };
+            node.set_children(&children);
+        }
+        _ => {
+            let mut children = node.children();
+            let (from, to) = ((a * children.len() as f32) as usize, (b * children.len() as f32) as usize);
+            let child = children.remove(from);
+            if c < 0.7 {
+                children.insert(to.min(children.len()), child);
+            }
+            what = if c < 0.7 { format!("child {from} put at {to}") } else { format!("child {from} removed") };
+            node.set_children(&children);
+        }
+    });
+    Some((format!("{what}, node {id}"), sent))
+}
+
+/// `steps` times scene `name` is changed, up to three times in a row, and
+/// which of them were off
+fn shuffle(name: &str, seed: u64, steps: usize) -> Vec<String> {
+    let fixture = Fixture::open(&data().join(format!("scenes/{name}.zip")));
+    let mut page = Page::read(&fixture.frames[0]);
+    // As few numbers near each other start alike
+    let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let (x, y, scale) = LOOKS[seed as usize % LOOKS.len()];
+    let mut look = Look::new(x, y, scale, (820, 720)).on_pixels();
+    let mut stage = Stage::open(&fixture, true, None);
+    stage.tab("edited").send(&page.whole(), |header| look.put(header));
+    stage.still();
+    let (mut off, mut done) = (Vec::new(), Vec::new());
+    for step in 0..steps {
+        stage.tab("edited");
+        for _ in 0..1 + random.below(3) {
+            let Some((what, sent)) = change(&mut page, &mut random) else { continue };
+            done.push(what);
+            stage.send(&sent, |header| look.put(header));
+        }
+        // Zoomed in the middle of it at times, as which what's shown is drawn
+        // for the zoom before till it's still
+        let zoomed = random.below(4) == 0;
+        if zoomed {
+            look = look.zoomed(look.scale * [0.7, 1.6][(look.scale < 1.0) as usize]).on_pixels();
+            stage.look(look);
+        }
+        let now = (!zoomed).then(|| stage.now());
+        let still = stage.still();
+        let mut opened = page.clone();
+        stage.tab(&format!("opened {step}")).send(&opened.whole(), |header| look.put(header));
+        let expected = stage.still();
+        for (when, shown) in now.map(|now| ("at once", now)).into_iter().chain([("still", still)]) {
+            let apart = shown.coarse().apart(&expected.coarse(), LINE);
+            if !apart.within(&ALLOW) {
+                let why = format!("step {step} {when} after {:?}: {apart}", &done[done.len().saturating_sub(4)..]);
+                let why = format!("{why}\n  Of all: {done:?}\n  Shown last was:\n  {}", MADE_OF.lock().unwrap().join("\n  "));
+                let seen = left(&format!("shuffled::{name} {seed} {step} {when}"), &[("shown", &shown), ("opened like that", &expected)], &why);
+                off.push(format!("{name} {seed}: {}\n  see {}", why.lines().next().unwrap(), seen.display()));
+            }
+        }
+        // What's off stays so, and would be told of again after each
+        if !off.is_empty() {
+            break;
+        }
+    }
+    off
+}
+
+/// Those that draw things from others, or from what's under them
+const SCENES: [&str; 12] = ["patterns", "past", "clips", "transforms", "layouts", "masks", "blends", "blurs", "glass", "shadows", "emoji", "writing"];
+
+#[test]
+fn looks_as_opened() {
+    super::close();
+    let off: Vec<String> = SCENES.iter().flat_map(|name| shuffle(name, 1, 6)).collect();
+    assert!(off.is_empty(), "{}", off.join("\n"));
+}
+
+#[test]
+#[ignore]
+fn longer() {
+    super::close();
+    let only = std::env::var("LIGMA_VISUAL_SPEED").unwrap_or_default();
+    let words = only.split_whitespace();
+    let named: Vec<&str> = words.clone().filter(|word| word.parse::<u64>().is_err()).collect();
+    let mut seeds = words.filter_map(|word| word.parse().ok());
+    let (first, last) = (seeds.next().unwrap_or(2), seeds.next().unwrap_or(u64::MAX));
+    let scenes = if named.is_empty() { SCENES.to_vec() } else { named };
+    let start = std::time::Instant::now();
+    let mut off = Vec::new();
+    'all: for seed in first..=last {
+        for name in &scenes {
+            if start.elapsed().as_secs() > 100 {
+                println!("up to seed {seed}");
+                break 'all;
+            }
+            let found = shuffle(name, seed, 12);
+            found.iter().for_each(|found| println!("{found}"));
+            off.extend(found);
+        }
+    }
+    assert!(off.is_empty(), "{} were off", off.len());
+}

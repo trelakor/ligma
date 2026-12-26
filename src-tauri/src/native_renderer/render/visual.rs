@@ -29,6 +29,7 @@ mod rounds;
 mod scenes;
 mod seams;
 mod settings;
+mod shuffled;
 mod skia;
 mod soak;
 mod speed;

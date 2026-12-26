@@ -163,7 +163,7 @@ pub struct Page {
     /// Those sent and not let go of
     resident: HashSet<u32>,
     /// Those drawn apart from the rest now, and how far from where they're put
-    parts: Vec<(u32, f32, f32)>,
+    pub parts: Vec<(u32, f32, f32)>,
     pub root: u32,
     last: u32,
     /// The id now of what had another, and the other way around
@@ -251,12 +251,12 @@ impl Page {
         Fields(fields)
     }
 
-    /// The id now of what had `id` once
     /// Enum `what`'s value `name`
     pub fn named(&self, what: &str, name: &str) -> Value {
         Value::Enum { value: self.def(what).field_named(name).unwrap().value, name: None }
     }
 
+    /// The id now of what had `id` once
     pub fn id(&self, id: u32) -> u32 {
         self.now.get(&id).copied().unwrap_or(id)
     }
@@ -463,10 +463,17 @@ impl Page {
         out
     }
 
-    /// `change` made to each of `ids`, and what's sent of it
+    /// `change` made to each of `ids`, and what's sent of it, with what's
+    /// drawn apart left so
     pub fn edit(&mut self, ids: &[u32], mut change: impl FnMut(&mut Page, u32, &mut Fields)) -> Vec<u8> {
         let ids: Vec<u32> = ids.iter().map(|id| self.id(*id)).collect();
-        self.edited(&ids, Vec::new(), |page, id, node| if ids.contains(&id) { change(page, id, node) })
+        self.edited(&ids, self.parts.clone(), |page, id, node| if ids.contains(&id) { change(page, id, node) })
+    }
+
+    /// All of it as it is, sent again, as Figma's main thread does what's
+    /// drawn in another space
+    pub fn again(&mut self) -> Vec<u8> {
+        self.edit(&self.within(self.root), |_, _, _| {})
     }
 
     /// Part `id`, in `group` of the scene, drawn apart and `by` from where
@@ -486,6 +493,13 @@ impl Page {
             });
         }
         self.frame(1, Vec::new(), Vec::new(), layers)
+    }
+
+    /// What's drawn apart put in `group`, over the rest in it
+    pub fn put_back(&mut self, group: u32) -> Vec<u8> {
+        let parts = std::mem::take(&mut self.parts);
+        parts.iter().for_each(|(id, ..)| _ = self.pinned.remove(id));
+        self.edit(&[group], |_, _, node| node.set_children(&node.children().into_iter().chain(parts.iter().map(|(id, ..)| *id)).collect::<Vec<_>>()))
     }
 
     fn edited(&mut self, ids: &[u32], layers: Vec<(u32, f32, f32)>, mut change: impl FnMut(&mut Page, u32, &mut Fields)) -> Vec<u8> {
@@ -514,6 +528,19 @@ impl Page {
             new.push(now);
         }
         self.root = again[&self.root];
+        // Which a pattern's paint says its source is
+        if again.keys().any(|id| self.pinned.contains(id)) {
+            for at in 0..self.paints.len() {
+                let mut paint = self.value("paint", &self.paints[at].clone());
+                let Some(Value::Uint(source)) = paint.get_mut("patternSourceNodeId") else { continue };
+                let Some(&now) = again.get(source) else { continue };
+                *source = now;
+                let mut out = Vec::new();
+                write(self.schema, self.type_of("paint"), false, &Value::Record(paint.0), &mut out);
+                self.paints[at] = out.into();
+                self.pinned.insert(now);
+            }
+        }
         let mut released = Vec::new();
         for (&was, &now) in &again {
             self.drop(was, &mut released);
