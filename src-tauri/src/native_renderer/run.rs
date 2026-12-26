@@ -819,7 +819,7 @@ fn left_showing(framing: Option<&str>, parked: &[String], active: Option<&str>, 
 /// scene and images again, but let go of what it holds
 fn rest(webview: &Webview) {
     super::mark(|| format!("{} rests, drawn by neither renderer while hidden", webview.label()));
-    let _ = eval(webview, "window.__ligmaHook?.rest() ?? null", Duration::from_secs(2));
+    let _ = webview.eval("window.__ligmaHook?.rest()");
 }
 
 /// Figma's noise octaves, as the page has them, or null
@@ -855,7 +855,7 @@ fn start_framing(ctx: &Ctx, webview: &Webview) -> bool {
         let _ = webview.eval("dispatchEvent(new Event('resize'))");
         return true;
     }
-    let ready = eval_value(webview, "window.__ligmaHook ? window.__ligmaHook.ready() : null");
+    let ready = eval_shown(ctx, webview, "window.__ligmaHook ? window.__ligmaHook.ready() : null");
     if ready != Some(Value::Bool(true)) {
         return false;
     }
@@ -1195,17 +1195,43 @@ fn sleep(ms: u64) {
 
 /// Result of `script` in `webview`, as JSON
 fn eval(webview: &Webview, script: &str, timeout: Duration) -> Option<String> {
+    eval_while(webview, script, timeout, || true)
+}
+
+/// `eval`, given up on once its answer isn't `wanted`
+fn eval_while(webview: &Webview, script: &str, timeout: Duration, wanted: impl Fn() -> bool) -> Option<String> {
     let (send, receive) = mpsc::channel();
     webview
         .eval_with_callback(script, move |result| {
             let _ = send.send(result);
         })
         .ok()?;
-    receive.recv_timeout(timeout).ok()
+    answer(&receive, timeout, wanted)
+}
+
+/// What comes within `timeout`, looking now and then whether it's `wanted`
+/// still, as a page can be busy for seconds
+fn answer<T>(receive: &mpsc::Receiver<T>, timeout: Duration, wanted: impl Fn() -> bool) -> Option<T> {
+    let until = Instant::now() + timeout;
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        match receive.recv_timeout(left.min(Duration::from_millis(50))) {
+            Ok(came) => return Some(came),
+            Err(mpsc::RecvTimeoutError::Timeout) if !left.is_zero() && wanted() => {}
+            Err(_) => return None,
+        }
+    }
 }
 
 pub(super) fn eval_value(webview: &Webview, script: &str) -> Option<Value> {
     serde_json::from_str(&eval(webview, script, Duration::from_secs(30))?).ok()
+}
+
+/// `eval_value` of the tab Ligma draws or is to, given up on once another's
+/// shown, whose canvas would stand still till this one's page answers
+fn eval_shown(ctx: &Ctx, webview: &Webview, script: &str) -> Option<Value> {
+    let shown = || !ctx.stop.load(Ordering::Relaxed) && crate::tabs::active_file_in(&ctx.app, crate::tabs::MAIN).is_some_and(|file| file.webview.label() == webview.label());
+    serde_json::from_str(&eval_while(webview, script, Duration::from_secs(30), shown)?).ok()
 }
 
 /// Waits for the job kept under `key` in the page and reads its result,
@@ -1330,8 +1356,8 @@ fn sync(ctx: Arc<Ctx>) {
         };
         // All of it only where it isn't there, as it's tens of kilobytes,
         // sent through the browser to the page and read by it each time
-        let ready = match eval_value(&file.webview, "window.__ligmaNative ? 'ready' : null") {
-            Some(Value::Null) => eval_value(&file.webview, PAGE_JS),
+        let ready = match eval_shown(&ctx, &file.webview, "window.__ligmaNative ? 'ready' : null") {
+            Some(Value::Null) => eval_shown(&ctx, &file.webview, PAGE_JS),
             ready => ready,
         };
         match ready.as_ref().and_then(Value::as_str) {
@@ -1417,7 +1443,7 @@ fn sync(ctx: Arc<Ctx>) {
         // file for seconds at a time, and drew it no better
         if !separate_window() {
             let given_up = ctx.given_up.lock().unwrap().as_deref() == Some(file.webview.label());
-            match eval_value(&file.webview, "window.__ligmaHook ? !window.__ligmaHook.error : false") {
+            match eval_shown(&ctx, &file.webview, "window.__ligmaHook ? !window.__ligmaHook.error : false") {
                 Some(Value::Bool(true)) | None if !given_up => set_status("Waiting for Figma's scene"),
                 // Till it loads again
                 _ => {
@@ -3607,6 +3633,20 @@ mod other_tabs {
         assert_eq!(left(Some("drawn"), None, &["home"]), none);
         // Parked and about to be drawn again
         assert_eq!(left(Some("drawn"), Some("parked"), &["parked"]), none);
+    }
+
+    /// A page that's busy isn't waited for once another tab's shown
+    #[test]
+    fn busy_page_left() {
+        let (send, receive) = mpsc::channel();
+        let began = Instant::now();
+        assert_eq!(answer(&receive, Duration::from_secs(5), || began.elapsed() < Duration::from_millis(120)), None);
+        assert!(began.elapsed() < Duration::from_secs(1), "waited {:?}", began.elapsed());
+        assert_eq!(answer(&receive, Duration::from_millis(80), || true), None);
+        send.send(1).unwrap();
+        assert_eq!(answer(&receive, Duration::from_secs(5), || false), Some(1));
+        drop(send);
+        assert_eq!(answer(&receive, Duration::from_secs(5), || true), None);
     }
 }
 
