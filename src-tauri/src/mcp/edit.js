@@ -192,7 +192,7 @@
       }
       await pageOf(parent)?.loadAsync?.();
       parent.appendChild(node);
-      moved.push({ node, parent, index: place.index });
+      moved.push({ node, parent, order: entry.orders[place.parent] });
     }
     for (const id of entry.made) {
       const node = await figma.getNodeByIdAsync(id);
@@ -201,8 +201,13 @@
       if (careful && within(node).some((one) => !made.has(one.id))) left.set(id, named(node));
       else node.remove();
     }
-    for (const { node, parent, index } of moved.sort((a, b) => a.index - b.index)) {
-      parent.insertChild(Math.min(index, parent.children.length), node);
+    // Each after the layer it came after, so in the order they were in.
+    // Others may have come or gone since
+    const at = ({ node, order }) => order.indexOf(node.id);
+    for (const { node, parent, order } of moved.sort((a, b) => at(a) - at(b))) {
+      const earlier = new Set(order.slice(0, order.indexOf(node.id)));
+      const others = parent.children.filter((one) => one !== node);
+      parent.insertChild(others.findLastIndex((one) => earlier.has(one.id)) + 1, node);
     }
     // Sizes and places last, as layouts decide them
     const failed = [];
@@ -585,10 +590,14 @@
     const before = new Set(own);
     const going = new Set(doomed.map((node) => node.id));
     const touched = new Map();
+    // Layers in the parents that moves take from or put into, as they were
+    const orders = {};
+    const ordered = (parent) => (orders[parent.id] ??= (parent.children ?? []).filter((one) => !made.has(one.id)).map((one) => one.id));
     const touch = (node, moves = false) => {
+      if (moves) ordered(node.parent);
       if (made.has(node.id)) return;
       const entry = touched.get(node.id) ?? { node, before: snapshot(node) };
-      if (moves && !entry.place) entry.place = { parent: node.parent.id, index: node.parent.children.indexOf(node) };
+      if (moves && !entry.place) entry.place = { parent: node.parent.id };
       touched.set(node.id, entry);
     };
     const roots = [];
@@ -600,7 +609,12 @@
     const put = (node, parent, index) => {
       if (!parent.appendChild) throw new Refused(`${parent.name} can't hold ${TAKES_CHILDREN}`);
       if (index === undefined) parent.appendChild(node);
-      else parent.insertChild(Math.min(Math.max(0, number("index", index)), parent.children.length), node);
+      else {
+        // Figma counts the layer itself where it was
+        const from = node.parent === parent ? parent.children.indexOf(node) : Infinity;
+        const to = Math.max(0, number("index", index));
+        parent.insertChild(Math.min(from < to ? to + 1 : to, parent.children.length), node);
+      }
     };
 
     const create = async (op, parent, top) => {
@@ -650,6 +664,7 @@
     };
 
     const entry = () => ({
+      orders,
       made: [...made],
       nodes: [...touched.values()].map(({ node, before, place }) => ({
         id: node.id,
@@ -684,6 +699,7 @@
             throw new Refused(`${node.name} is the last layer in ${node.parent.name}, which would go with it. Move ${node.parent.name} instead.`);
           }
           touch(node, true);
+          ordered(parent);
           put(node, parent, op.index);
           const { op: _, node: __, parent: ___, index: ____, ...props } = op;
           await setProps(figma, node, props, find);
@@ -738,7 +754,16 @@
     for (const entry of [...journal].reverse()) {
       for (const node of await revert(figma, entry, true, made)) left.set(node.id, node);
     }
-    for (const id of left.keys()) if (!(await figma.getNodeByIdAsync(id))) left.delete(id);
+    // One edit may not find what the next one left, and the rest still put
+    // the layer back as it was
+    const first = new Map();
+    for (const one of journal.flatMap((entry) => entry.nodes)) if (!first.has(one.id)) first.set(one.id, one);
+    for (const id of left.keys()) {
+      const node = await figma.getNodeByIdAsync(id);
+      const was = first.get(id);
+      const back = node && was && same(snapshot(node), was.before) && (!was.place || was.place.parent === node.parent?.id);
+      if (!node || (back && !made.has(id))) left.delete(id);
+    }
     try {
       figma.commitUndo();
     } catch {}

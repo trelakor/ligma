@@ -32,7 +32,8 @@
     }
   };
 
-  const keyOf = (card) => `${card.task} ${card.phase}`;
+  // What a card asks too, as one ask may follow another
+  const keyOf = (card) => JSON.stringify([card.task, card.phase, card.ask]);
   const answer = (card, action) => {
     const key = keyOf(card);
     if (sent.has(key)) return;
@@ -144,8 +145,10 @@
     const rows = element("div", "ligma-task-rows");
     for (const area of areas.slice(0, LISTED)) {
       const row = button(`area ${area.id}`, "", undefined, () => reveal([area.id]));
-      row.title = area.name;
-      row.append(element("span", "", area.name), element("span", "", detail(area)));
+      // Figma names slides by number alone
+      const name = area.type === "SLIDE" && /^\d+$/.test(area.name) ? `Slide ${area.name}` : area.name;
+      row.title = name;
+      row.append(element("span", "", name), element("span", "", detail(area)));
       rows.append(row);
     }
     if (areas.length > LISTED) {
@@ -257,7 +260,23 @@
   // Figma takes keys as shortcuts otherwise
   for (const type of ["keydown", "keyup", "keypress", "paste", "copy", "cut"]) root.addEventListener(type, (event) => event.stopPropagation());
 
+  // A button drawn again between press and release would miss its click, and
+  // the counts change often while an AI tool edits
+  let pressed = false;
+  const released = () => {
+    if (!pressed) return;
+    pressed = false;
+    render();
+  };
+  root.addEventListener("pointerdown", () => {
+    pressed = true;
+    // In case it's let go of outside the page
+    setTimeout(released, 2000);
+  });
+  for (const type of ["pointerup", "pointercancel"]) window.addEventListener(type, () => setTimeout(released), true);
+
   const render = () => {
+    if (pressed) return;
     const focused = root.contains(document.activeElement) ? document.activeElement : null;
     const card = focused?.closest("[data-task]")?.dataset.task;
     const { selectionStart, selectionEnd } = focused?.type === "text" ? focused : {};
@@ -286,6 +305,8 @@
     place();
   };
 
+  let waited = false;
+  let waiting = 0;
   // In Ligma's section, under its heading. Over the canvas otherwise, but
   // not only to say the file is trusted
   const place = () => {
@@ -293,6 +314,13 @@
     const inPanel = panel?.isConnected && panel.offsetWidth > 0;
     if (!state.cards.length && !(state.trusted && inPanel)) {
       root.remove();
+      return;
+    }
+    // A design file's panel comes a moment after the file, and a card that
+    // moved there from the canvas would do so under the pointer
+    if (inPanel || !location.pathname.startsWith("/design/")) waited = true;
+    if (!waited) {
+      waiting ||= setTimeout(() => ((waited = true), place()), 3000);
       return;
     }
     if (!style.isConnected) (document.head ?? document.documentElement).append(style);
@@ -304,6 +332,10 @@
       document.body.append(root);
     }
   };
+
+  // Another panel tab may hide Ligma's section, which would otherwise take
+  // until the next call to notice
+  document.addEventListener("click", () => state.cards.length && setTimeout(place, 100), true);
 
   // --- The outlines ---
 
