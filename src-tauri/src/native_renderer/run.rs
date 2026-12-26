@@ -1013,6 +1013,10 @@ fn restart_lost(app: &AppHandle) {
     restarted.retain(|at| at.elapsed() < RESTARTS_IN);
     if restarted.len() >= RESTARTS {
         set_status("Stopped, the GPU kept failing");
+        // Hidden ones too, which would go on handing over frames no one takes
+        for webview in app.webviews().into_values().filter(|webview| webview.label().starts_with("tab-")) {
+            let _ = webview.eval("window.__ligmaHook?.pushTo && window.__ligmaHook.push(null)");
+        }
         return;
     }
     restarted.push(Instant::now());
