@@ -3432,6 +3432,7 @@ impl Painter {
                     self.patch_whole();
                 }
                 Some(_) => self.patch_whole(),
+                None if self.vello_ready() && self.whole_from_tiles((ox, oy, width, height), pxb) => return Some(Duration::ZERO),
                 None => self.draw_whole(ox, oy, width, height, px, true),
             }
             self.dirty = true;
@@ -6539,6 +6540,72 @@ impl Painter {
         done
     }
 
+    /// What to draw again of the whole view `width` by `height` for what
+    /// changed in `areas`. None where it's better drawn again whole
+    fn patches(areas: &[Rect], at: (i32, i32, (f32, f32), f32), width: i32, height: i32) -> Option<Vec<skia_safe::IRect>> {
+        // Many, as images coming in all over the view leave, drawn again by
+        // the tiles' squares they're in, as the view's drawn in parts at rest
+        let rects = if areas.len() <= PATCHES { Self::patch_rects(areas, at, width, height) } else { Self::patch_cells(areas, at, width, height) };
+        // Past half of it, drawing it all again takes about as long
+        let area = rects.iter().map(|rect| rect.width() as i64 * rect.height() as i64).sum::<i64>();
+        if rects.len() > PATCHES || area * 2 > width as i64 * height as i64 {
+            trace(|| format!("  patch whole vello not: {} areas in {} rects over {area} of {} pixels", areas.len(), rects.len(), width as i64 * height as i64));
+            return None;
+        }
+        Some(rects)
+    }
+
+    /// The whole view put together from the tiles that show it, and only
+    /// what's out of date of those drawn again, for the first edit after a
+    /// rest at which there's none: drawing all of a dense view for it took
+    /// tens of milliseconds, where those after it took a few. False where
+    /// they don't show all of it, or most of that is out of date
+    fn whole_from_tiles(&mut self, (ox, oy, width, height): (i32, i32, i32, i32), pxb: u32) -> bool {
+        let px = f32::from_bits(pxb);
+        // Tiles are on the grid patches are, so all of this is in them
+        let along = |from: i32, length: i32| {
+            let start = from.div_euclid(PATCH_GRID) * PATCH_GRID;
+            (start, (from + length - start + PATCH_GRID - 1) / PATCH_GRID * PATCH_GRID)
+        };
+        let ((x, w), (y, h)) = (along(ox, width), along(oy, height));
+        let mut areas = Vec::new();
+        let mut counts = Counts::default();
+        let mut images = Vec::new();
+        for key in Self::tiles_over(x, y, w - 1, h - 1, pxb, 0) {
+            let Some(tile) = self.tiles.get(&key).filter(|tile| tile.vello && tile.exact && !tile.draft && !(tile.stale && tile.dirt.is_empty())) else { return false };
+            if tile.stale {
+                areas.extend_from_slice(&tile.dirt);
+            }
+            counts += tile.counts;
+            images.push((key, tile.image.clone()));
+        }
+        if areas.is_empty() || Self::patches(&areas, (x, y, (0.0, 0.0), px), w, h).is_none() {
+            return false;
+        }
+        let _span = super::span::span("whole from tiles");
+        let _purpose = super::gpu_census::purpose("whole");
+        self.settle_shown();
+        let Some(tex) = self.tex(w, h) else { return false };
+        let Some(mut surface) = self.target(&tex) else { return false };
+        let mut copy = Paint::default();
+        copy.set_blend_mode(skia_safe::BlendMode::Src);
+        for (key, image) in &images {
+            surface.canvas().draw_image(image, (key.x * TILE - x, key.y * TILE - y), Some(&copy));
+        }
+        drop(surface);
+        if self.finish(&tex.backend(), false).is_none() {
+            return false;
+        }
+        let fence = self.gpu.signal();
+        self.hand_whole(Layer { tex, x, y, phase: (0.0, 0.0), px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new() }, fence, (ox, oy, pxb), false, true, self.seq);
+        if let Some(whole) = self.whole.as_mut() {
+            whole.patch = areas;
+        }
+        self.dirty = true;
+        trace(|| format!("  whole view of {} tiles px={px:.3} {w}x{h}", images.len()));
+        self.patch_whole_vello()
+    }
+
     /// What changed in the whole view Vello drew, drawn again by Vello alone
     /// over a copy of it, rather than all of it again, so an edit shows in
     /// a few milliseconds. False where it's better drawn again whole
@@ -6550,15 +6617,7 @@ impl Painter {
         };
         let (width, height, px) = (whole.layer.tex.width, whole.layer.tex.height, whole.layer.px);
         let at = (whole.layer.x, whole.layer.y, whole.layer.phase, px);
-        // Many, as images coming in all over the view leave, drawn again by
-        // the tiles' squares they're in, as the view's drawn in parts at rest
-        let rects = if whole.patch.len() <= PATCHES { Self::patch_rects(&whole.patch, at, width, height) } else { Self::patch_cells(&whole.patch, at, width, height) };
-        // Past half of it, drawing it all again takes about as long
-        let area = rects.iter().map(|rect| rect.width() as i64 * rect.height() as i64).sum::<i64>();
-        if rects.len() > PATCHES || area * 2 > width as i64 * height as i64 {
-            trace(|| format!("  patch whole vello not: {} areas in {} rects over {area} of {} pixels", whole.patch.len(), rects.len(), width as i64 * height as i64));
-            return false;
-        }
+        let Some(rects) = Self::patches(&whole.patch, at, width, height) else { return false };
         // As in `fill_strata`
         vello::room_for_whole(px < coarse(self.zoom.0));
         self.patch_whole_rects(&rects, None, started)

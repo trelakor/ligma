@@ -669,6 +669,35 @@ fn work_of(name: &str, steps: usize) -> [usize; 5] {
     work
 }
 
+/// The first edit once the view's rested on tiles drew all of the view
+/// again, on a dense page tens of milliseconds late, where each after it
+/// draws only what it changed
+#[test]
+fn the_first_edit_draws_only_what_it_changed() {
+    super::close();
+    let (fixture, scene) = small();
+    let mut stage = Stage::open(&fixture, true, None);
+    let look = scene.look.on_pixels();
+    let all = (look.size.0 * look.size.1) as usize;
+    for (mut page, edit) in ["layer", "type"].into_iter().flat_map(|name| edits(&scene, name, 1)) {
+        stage.tab(edit.name).send(&page.whole(), |header| look.put(header));
+        stage.still();
+        let before = WORK[2].load(Ordering::SeqCst);
+        // Still editing till it's looked at, however slow the computer, as
+        // once it's over all of the view is drawn again
+        EDITS_LAST.lock().unwrap().replace(Instant::now());
+        for frame in edit.first.iter().chain(&edit.steps).take(1) {
+            stage.send(frame, |header| look.put(header));
+        }
+        let shown = stage.now();
+        let drawn = WORK[2].load(Ordering::SeqCst) - before;
+        EDITS_LAST.lock().unwrap().take();
+        println!("{}: {drawn} of {all} pixels drawn", edit.name);
+        assert!(drawn > 0 && drawn * 4 < all, "{}: {drawn} of {all} pixels drawn for the first edit", edit.name);
+        check(&format!("editing::the_first_edit_draws_only_what_it_changed {}", edit.name), &shown, "at rest", &stage.still(), &Allow { most: 16, some: 1000, line: 2 });
+    }
+}
+
 /// Every unit of the page was told apart, matched and looked at again for
 /// each change, whatever changed
 #[test]
