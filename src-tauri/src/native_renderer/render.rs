@@ -917,6 +917,9 @@ static WHOLES_IN_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// let go of and drawn again
 #[cfg(test)]
 static TILES_DRAWN: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+/// When Vello began drawing tiles, and at which level, while a test watches
+#[cfg(test)]
+static LEVELS_DRAWN: std::sync::Mutex<Option<Vec<(Instant, f32)>>> = std::sync::Mutex::new(None);
 /// Tiles Vello's drawn over ones there already, and the pixels it drew of them
 #[cfg(test)]
 static DRAWN_AGAIN: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
@@ -1251,6 +1254,11 @@ const FAILED_MOST: Duration = Duration::from_secs(30);
 /// How long since an image last came in before the furthest level's tiles
 /// are drawn again for what changed
 const IMAGES_QUIET: Duration = Duration::from_secs(1);
+/// Levels between the view and the furthest drawn ahead till then. Each is
+/// drawn again as images come, over and over as a file opens, and all of
+/// them took more than half of what that kept the processor busy with, and a
+/// hundred MB of encoded shapes where it takes the most memory
+const LEVELS_COMING: usize = 1;
 /// How often, while images keep coming in, the furthest level's tiles are
 /// drawn again for what changed anyway, as zooming out shows them, and as
 /// they were before images came they'd show the file as it was opening
@@ -2372,6 +2380,10 @@ pub struct Painter {
     kept_drawn: Option<(u64, (i32, i32, u32))>,
     /// When an image last came in
     image_came_at: Instant,
+    /// Whether it's been a while since any did, when the levels ahead began
+    /// to be drawn, as none the view shows has come since. Those they ask for
+    /// don't hold them up again
+    levels_begun: bool,
     /// When the furthest level's tiles were last drawn again for what
     /// changed
     far_redrawn: Instant,
@@ -2756,6 +2768,7 @@ impl Painter {
             kept_serial: 0,
             kept_drawn: None,
             image_came_at: Instant::now(),
+            levels_begun: false,
             far_redrawn: Instant::now(),
             vello_starting,
             vello_again: None,
@@ -4256,8 +4269,12 @@ impl Painter {
         // a level at most an octave off wherever it goes, not the furthest,
         // many further. They take the room tiles around the view and of
         // places left took, the nearest first, as many as `VELLO_TILES` has
+        self.levels_begun |= self.image_came_at.elapsed() >= IMAGES_QUIET;
+        let coming = !zooming && !self.levels_begun;
+        let mut left_out = false;
         if !zooming {
             let mut found = Vec::new();
+            let mut further = 0;
             let content = self.content;
             let mut inner = area;
             let mut next = level_below(px);
@@ -4288,6 +4305,11 @@ impl Painter {
                 }
             }
             while furthest.is_none_or(|furthest| next > f32::from_bits(furthest)) {
+                if coming && further == LEVELS_COMING {
+                    left_out = true;
+                    break;
+                }
+                further += 1;
                 let (w, h) = (area.width() * px / next, area.height() * px / next);
                 let center = area.center();
                 let outer = Rect::from_xywh(center.x - w / 2.0, center.y - h / 2.0, w, h);
@@ -4423,6 +4445,9 @@ impl Painter {
         }
         if let Some(next) = self.fill_again(here.iter().chain(&far).chain(&levels)) {
             return Some(next);
+        }
+        if left_out {
+            return Some(IMAGES_QUIET.saturating_sub(self.image_came_at.elapsed()).max(Duration::from_millis(1)));
         }
         // Back once images stop coming in, for those waiting on that
         let rough = far.iter().any(|key| self.tiles.get(key).is_some_and(|tile| !tile.exact));
@@ -4567,6 +4592,10 @@ impl Painter {
         let batch_span = super::span::span("batch");
         let mine: Vec<TileKey> = if block > 1 { keys.iter().copied().filter(|key| key.px == first.px && corner(key) == corner(&first)).collect() } else { self.batch(first, keys) };
         drop(batch_span);
+        #[cfg(test)]
+        if let Some(levels) = LEVELS_DRAWN.lock().unwrap().as_mut() {
+            levels.push((started, first.px()));
+        }
         let (x0, y0) = (mine.iter().map(|key| key.x).min().unwrap_or(first.x), mine.iter().map(|key| key.y).min().unwrap_or(first.y));
         let (x1, y1) = (mine.iter().map(|key| key.x).max().unwrap_or(first.x), mine.iter().map(|key| key.y).max().unwrap_or(first.y));
         let (left, top, w, h) = (x0 * TILE, y0 * TILE, (x1 - x0 + 1) * TILE, (y1 - y0 + 1) * TILE);
@@ -7876,6 +7905,7 @@ impl Painter {
             }
         }
         self.image_came_at = Instant::now();
+        self.levels_begun &= !self.vello_in_view.contains_key(&key);
         self.effects_came |= key.starts_with(EFFECT);
         // Had bigger for an effect to run on, not by the view, which needs it
         // no bigger once that's run
@@ -8202,6 +8232,10 @@ impl Painter {
                 self.tree = Some(back.tree);
                 self.whole_sum = back.whole_sum;
                 restored = true;
+            } else {
+                // Its images are yet to come
+                self.levels_begun = false;
+                self.image_came_at = Instant::now();
             }
         }
         // A whole scene sent again as it was, as Figma does for a new worker

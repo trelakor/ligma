@@ -1230,6 +1230,10 @@ pub static SHOWN: Mutex<Option<Vec<(Instant, u64, Duration)>>> = Mutex::new(None
 /// halvings over all of the view, and how much of the view had nothing
 #[cfg(test)]
 pub static COARSE_SHOWN: Mutex<Option<Vec<(Instant, f64, f64)>>> = Mutex::new(None);
+/// When each was, and the parts of what's drawn in view that had nothing
+/// yet and that were out of date
+#[cfg(test)]
+pub static MISSING_SHOWN: Mutex<Option<Vec<(Instant, f64, f64)>>> = Mutex::new(None);
 /// When each was, and the latest frame whose changes were in it, as one
 /// whose change isn't drawn in `EDIT_HOLD` is presented without. Then what
 /// was drawn, by its serial, as what a change leaves the same isn't
@@ -2776,6 +2780,13 @@ impl Screen {
                 let blurry = pieces.iter().filter(|piece| snapshot.layers[piece.layer].px < px * 0.99).map(|piece| of(&piece.clip) * (px / snapshot.layers[piece.layer].px).log2() as f64).sum::<f64>();
                 let nothing = self.covered.as_ref().map_or(0.0, |covered| of(&covered.hole));
                 coarse.push((Instant::now(), blurry / all.max(1.0), nothing / all.max(1.0)));
+            }
+            if let Some(missing) = MISSING_SHOWN.lock().unwrap().as_mut() {
+                let area = |piece: &Piece| skia_safe::region::Iterator::new(&piece.clip).map(|rect| rect.width() as f64 * rect.height() as f64).sum::<f64>();
+                let there = content_at(snapshot.content, view, size);
+                let all = (there.width() as f64 * there.height() as f64).max(1.0);
+                let old = pieces.iter().filter(|piece| matches!(snapshot.layers[piece.layer].kind, LayerKind::Stale | LayerKind::Old)).map(&area).sum::<f64>();
+                missing.push((Instant::now(), 1.0 - (pieces.iter().map(&area).sum::<f64>() / all).min(1.0), old / all));
             }
             if let Some(changes) = CHANGES_SHOWN.lock().unwrap().as_mut() {
                 changes.push((Instant::now(), snapshot.changes, snapshot.serial));

@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use super::super::super::present::{CHANGES_SHOWN, COARSE_SHOWN, SHOWN};
+use super::super::super::present::{CHANGES_SHOWN, COARSE_SHOWN, MISSING_SHOWN, SHOWN};
 use super::super::super::shader_cache::ASKED;
 use super::super::super::span::{Timed, PASSES};
 use super::stage::{header, Stage, Till, FETCHES, PACE};
@@ -324,4 +324,85 @@ fn held_by(from: Instant, to: Instant, passes: &[Timed], stamps: &[(Instant, Ins
     all.sort_by_key(|(at, _)| *at);
     all.truncate(40);
     (cause, all.into_iter().map(|(_, line)| line).collect())
+}
+
+/// How long what's shown is coarser than the view, out of date or missing as
+/// it zooms out, stays, and zooms back in, each `LIGMA_VISUAL_AT` seconds into
+/// the opening in one of its own
+#[test]
+#[ignore = "only says how long things take"]
+fn zoomed() {
+    FETCHES.store(super::super::super::run::FETCHES, Ordering::Relaxed);
+    PACE.store(std::env::var("LIGMA_VISUAL_PACE").ok().and_then(|pace| pace.parse().ok()).unwrap_or(0), Ordering::Relaxed);
+    let bodies = recorded();
+    let first = header(&bodies[0].1);
+    let ox = |name: &str| first[name].as_f64().unwrap();
+    let look = Look::new(-ox("ox") / ox("scale"), -ox("oy") / ox("scale"), ox("scale"), (1920, 1080));
+    let own = std::env::var("LIGMA_VISUAL_OWN").expect("LIGMA_VISUAL_OWN");
+    let ats: Vec<f64> = std::env::var("LIGMA_VISUAL_AT").unwrap_or("2 4 6".into()).split(' ').map(|at| at.parse().unwrap()).collect();
+    let out: f64 = std::env::var("LIGMA_VISUAL_OUT").ok().and_then(|out| out.parse().ok()).unwrap_or(16.0);
+    for at in ats {
+        open(own.split('|').next().unwrap(), true, |open| {
+            let stage = open.tab();
+            std::thread::sleep(Duration::from_millis(1500));
+            let mut ready: std::collections::VecDeque<_> = bodies.iter().map(|(at, body)| (*at, Stage::ready(body))).collect();
+            // Out in 0.4 s, there for 0.6, back in 0.4, in 4 times in 0.3 and
+            // there for 0.6
+            let phases = [("out", 0.4, 1.0 / out), ("there", 0.6, 1.0 / out), ("back", 0.4, 1.0), ("in", 0.3, 4.0), ("there", 0.6, 4.0)];
+            let zoom = |since: f64| {
+                let (mut from, mut was) = (0.0, 1.0f64);
+                for (_, takes, to) in phases {
+                    if since < from + takes {
+                        return Some(was * (to / was).powf((since - from) / takes));
+                    }
+                    (from, was) = (from + takes, to);
+                }
+                None
+            };
+            let began = Instant::now();
+            let mut next = began;
+            let center = (look.x + 960.0 / look.scale, look.y + 540.0 / look.scale);
+            let mut watching = false;
+            loop {
+                let since = (next - began).as_secs_f64() - at;
+                let here = match since >= 0.0 {
+                    true => match zoom(since) {
+                        Some(by) => Look { x: center.0 - 960.0 / look.scale / by, y: center.1 - 540.0 / look.scale / by, scale: look.scale * by, ..look }.on_pixels(),
+                        None => break,
+                    },
+                    false => look,
+                };
+                if since >= 0.0 && !watching {
+                    watching = true;
+                    SHOWN.lock().unwrap().replace(Vec::new());
+                    COARSE_SHOWN.lock().unwrap().replace(Vec::new());
+                    MISSING_SHOWN.lock().unwrap().replace(Vec::new());
+                }
+                if ready.front().is_some_and(|(at, _)| next - began >= *at) {
+                    stage.send_ready(ready.pop_front().unwrap().1, here);
+                } else if since >= 0.0 {
+                    stage.look(here);
+                }
+                next += STEP;
+                std::thread::sleep(next.saturating_duration_since(Instant::now()));
+            }
+            SHOWN.lock().unwrap().take();
+            let coarse: Vec<_> = COARSE_SHOWN.lock().unwrap().take().unwrap_or_default().into_iter().map(|(at, coarse, _)| (at, coarse)).collect();
+            let missing = MISSING_SHOWN.lock().unwrap().take().unwrap_or_default();
+            let mut from = began + Duration::from_secs_f64(at);
+            for (what, takes, _) in phases {
+                let to = from + Duration::from_secs_f64(takes);
+                // Each frame's on screen till the next
+                let sum = |values: Vec<(Instant, f64)>| {
+                    let of: Vec<_> = values.windows(2).filter(|two| two[0].0 >= from && two[0].0 < to).map(|two| (two[0].1, (two[1].0 - two[0].0).as_secs_f64() * 1e3)).collect();
+                    let last = values.iter().rev().find(|(at, value)| *at >= from && *at < to && *value > 0.01).map_or(0.0, |(at, _)| (*at - from).as_secs_f64() * 1e3);
+                    format!("{:.0} ms, most {:.2}, last {last:.0}", of.iter().map(|(value, took)| value * took).sum::<f64>(), of.iter().map(|one| one.0).fold(0.0, f64::max))
+                };
+                let frames: Vec<_> = coarse.iter().filter(|one| one.0 >= from && one.0 < to).collect();
+                let longest = frames.windows(2).map(|two| (two[1].0 - two[0].0).as_secs_f64() * 1e3).fold(0.0, f64::max);
+                println!("zoomed|{at}|{what}|coarse {}|missing {}|old {}|{} frames, longest {longest:.1}", sum(coarse.clone()), sum(missing.iter().map(|one| (one.0, one.1)).collect()), sum(missing.iter().map(|one| (one.0, one.2)).collect()), frames.len());
+                from = to;
+            }
+        });
+    }
 }

@@ -581,6 +581,11 @@ impl Stage {
         away.len()
     }
 
+    /// As if an image nothing on the page shows had come, one of `add_images`
+    pub fn come_unshown(&self, hash: &str) {
+        self.tell(self.images.fetch(hash, 16.0));
+    }
+
     /// As if images came sharper where these are in the picture at `look`,
     /// left, top, width and height
     pub fn sharpen(&self, look: Look, places: &[[f64; 4]]) {

@@ -15,13 +15,13 @@ use super::super::super::committed;
 use super::super::super::effect_host::{Host, MOST};
 use super::super::super::effects::{self, HELD_RUNNING, HELD_TIMES, HOSTS};
 use super::super::super::overlay::{self, Decoder, Drawn};
-use super::super::super::present::{Device, CACHED};
+use super::super::super::present::{Device, CACHED, COARSE_SHOWN, SHOWN};
 use super::super::super::rt::{Schema, Value};
 use super::super::super::run;
 use super::super::super::stats;
 use super::super::super::tree::{Frame, Tree};
 use super::super::super::vello::{gpus, luid, queue_of, Encoder, Paths, HELD};
-use super::super::{Gpu, EFFECTS_RUN, HOLDS, IMAGES_BUDGET, IMAGES_BUDGET_IN_TEST, INPUTS_HELD, LATER_HELD, PLACEHOLDERS, PLACEHOLDERS_IN_TEST, UNUSED_MOST, UPLOADED_HERE};
+use super::super::{Gpu, EFFECTS_RUN, HOLDS, IMAGES_BUDGET, IMAGES_BUDGET_IN_TEST, INPUTS_HELD, LATER_HELD, LEVELS_DRAWN, PLACEHOLDERS, PLACEHOLDERS_IN_TEST, UNUSED_MOST, UPLOADED_HERE};
 use super::page::{Fields, Page};
 use super::stage::{Till, BUSY};
 use super::{check, data, fail, near, open, Allow, Fixture, Look};
@@ -1525,6 +1525,123 @@ fn tiles_moved_off() {
         println!("{test}: {before} MB of tiles at rest, and {after} MB after a pan away and back");
         // A row of them stays drawn ahead of where it was last headed
         assert!(before > 0 && after <= before + 10, "{test}: {before} MB of tiles at rest, but {after} MB after a pan away and back");
+    });
+}
+
+/// A page close up, with images still coming till what's drawn meanwhile is,
+/// given to `each` with when Vello drew at which levels. The levels between
+/// the view and the furthest are as many as it's close up
+fn images_coming(each: impl FnOnce(&mut super::Stage, Look, Vec<(Instant, f32)>)) {
+    let look = Look { size: (1600, 1000), ..super::scenes::first("emoji") };
+    let look = look.zoomed(look.scale * 24.0).on_pixels();
+    open("scenes/emoji", true, |open| {
+        // One this page doesn't show, so what it's drawn from stays the same
+        let other = Fixture::open(&data().join("scenes/images.zip"));
+        open.stage.add_images(&other);
+        let other = other.hashes().next().unwrap();
+        let drawn = || {
+            let levels = LEVELS_DRAWN.lock().unwrap();
+            let levels = levels.as_ref().unwrap();
+            (levels.len(), levels.iter().map(|(_, px)| px.to_bits()).filter(|px| f32::from_bits(*px) < look.scale as f32).collect::<std::collections::HashSet<_>>().len())
+        };
+        // After another file, all of whose levels are drawn
+        open.start(look).still();
+        open.stage.come_unshown(other);
+        LEVELS_DRAWN.lock().unwrap().replace(Vec::new());
+        let stage = open.start(look);
+        // Till a level is there besides the furthest, however long that takes
+        let (began, mut last, mut since) = (Instant::now(), 0, Instant::now());
+        while (drawn().1 < 2 || since.elapsed() < Duration::from_secs(2)) && began.elapsed() < Duration::from_secs(20) {
+            stage.come_unshown(other);
+            std::thread::sleep(Duration::from_millis(50));
+            if drawn().0 > last {
+                (last, since) = (drawn().0, Instant::now());
+            }
+        }
+        let levels = LEVELS_DRAWN.lock().unwrap().take().unwrap();
+        each(stage, look, levels);
+    });
+}
+
+/// While images come, as a file opens, only the nearest of the levels between
+/// the view and the furthest is drawn ahead, as each is drawn again as they
+/// come, over and over, and what's encoded for all took a hundred MB where
+/// opening takes the most. The others are there once no more do
+#[test]
+fn levels_as_images_come() {
+    let test = "memory::levels_as_images_come";
+    images_coming(|stage, look, coming| {
+        LEVELS_DRAWN.lock().unwrap().replace(Vec::new());
+        stage.still();
+        let after = LEVELS_DRAWN.lock().unwrap().take().unwrap();
+        // Those further out than the view, nearest first
+        let further = |drawn: &[(Instant, f32)]| {
+            let mut levels: Vec<f32> = drawn.iter().map(|(_, px)| *px).filter(|px| *px < look.scale as f32).collect();
+            levels.sort_by(|a, b| b.total_cmp(a));
+            levels.dedup();
+            levels
+        };
+        let (first, rest) = (further(&coming), further(&after));
+        println!("{test}: at {}, levels {first:?} were drawn ahead as images came, and {rest:?} after", look.scale);
+        // The nearest and the furthest, then those between them
+        assert!(first.len() == 2, "{test}: levels {first:?} were drawn ahead as images came, and {rest:?} after");
+        assert!(rest.len() > 1 && rest.iter().all(|px| *px < first[0] && *px > first[1]), "{test}: only levels {rest:?} are drawn ahead once no more images come, after {first:?}");
+    });
+}
+
+/// Once they've begun to be drawn, images the view doesn't show, as those
+/// each asks for, don't hold the others up. The view's own do
+#[test]
+fn levels_not_held_by_theirs() {
+    let test = "memory::levels_not_held_by_theirs";
+    let other = Fixture::open(&data().join("scenes/images.zip"));
+    let other = other.hashes().next().unwrap();
+    images_coming(|stage, look, _| {
+        let further = || {
+            let levels = LEVELS_DRAWN.lock().unwrap();
+            let further: std::collections::BTreeSet<u32> = levels.as_ref().unwrap().iter().map(|(_, px)| *px).filter(|px| *px < look.scale as f32).map(f32::to_bits).collect();
+            further
+        };
+        LEVELS_DRAWN.lock().unwrap().replace(Vec::new());
+        // Quiet for as long as it takes for the first to be drawn
+        let began = Instant::now();
+        while further().is_empty() && began.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let first = further().len();
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_secs(2) {
+            stage.come_unshown(other);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let meanwhile = further();
+        stage.still();
+        let all = further();
+        LEVELS_DRAWN.lock().unwrap().take();
+        println!("{test}: {first} levels drawn as more images began to come, {} as they did and {} in all", meanwhile.len(), all.len());
+        assert!(all.len() > 1 && meanwhile == all, "{test}: {} of {} levels were drawn while images the view doesn't show came", meanwhile.len(), all.len());
+    });
+}
+
+/// Zooming out as they come still finds a level as sharp as it needs
+#[test]
+fn zoomed_as_images_come() {
+    let test = "memory::zoomed_as_images_come";
+    images_coming(|stage, look, _| {
+        SHOWN.lock().unwrap().replace(Vec::new());
+        COARSE_SHOWN.lock().unwrap().replace(Vec::new());
+        stage.look(look.zoomed(look.scale / 1.9).on_pixels());
+        let since = Instant::now();
+        while SHOWN.lock().unwrap().as_ref().unwrap().is_empty() && since.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        SHOWN.lock().unwrap().take();
+        let shown = COARSE_SHOWN.lock().unwrap().take().unwrap();
+        let most = |of: fn(&(Instant, f64, f64)) -> f64| shown.iter().map(of).fold(0.0, f64::max);
+        let (coarse, nothing) = (most(|shown| shown.1), most(|shown| shown.2));
+        println!("{test}: {} frames, at most {coarse:.2} halvings too coarse, and {nothing:.3} of the view with nothing", shown.len());
+        assert!(!shown.is_empty() && coarse < 0.2 && nothing < 0.01, "{test}: of {} frames, {coarse:.2} halvings too coarse at most, and {nothing:.3} of the view with nothing", shown.len());
     });
 }
 
