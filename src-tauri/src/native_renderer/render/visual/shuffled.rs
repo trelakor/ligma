@@ -158,15 +158,16 @@ fn change(page: &mut Page, random: &mut Random) -> Option<(String, Vec<u8>)> {
 }
 
 /// `steps` times scene `name` is changed, up to three times in a row, and
-/// which of them were off
-fn shuffle(name: &str, seed: u64, steps: usize) -> Vec<String> {
+/// which of them were off. In pieces where it's `split`, as in big files, with
+/// units encoded a few a pass at times
+fn shuffle(name: &str, seed: u64, steps: usize, split: Option<u32>) -> Vec<String> {
     let fixture = Fixture::open(&data().join(format!("scenes/{name}.zip")));
     let mut page = Page::read(&fixture.frames[0]);
     // As few numbers near each other start alike
     let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let (x, y, scale) = LOOKS[seed as usize % LOOKS.len()];
     let mut look = Look::new(x, y, scale, (820, 720)).on_pixels();
-    let mut stage = Stage::open(&fixture, true, None);
+    let mut stage = Stage::open(&fixture, true, split);
     stage.tab("edited").send(&page.whole(), |header| look.put(header));
     stage.still();
     let (mut off, mut done) = (Vec::new(), Vec::new());
@@ -177,6 +178,8 @@ fn shuffle(name: &str, seed: u64, steps: usize) -> Vec<String> {
             continue;
         }
         stage.tab("edited");
+        let units = if split.is_some() { [1, 3, usize::MAX][random.below(3)] } else { usize::MAX };
+        SLICE_IN_TEST[0].store(units, Ordering::Relaxed);
         for (what, sent) in changes {
             done.push(what);
             stage.send(&sent, |header| look.put(header));
@@ -190,6 +193,7 @@ fn shuffle(name: &str, seed: u64, steps: usize) -> Vec<String> {
         }
         let now = (!zoomed).then(|| stage.now());
         let still = stage.still();
+        SLICE_IN_TEST[0].store(usize::MAX, Ordering::Relaxed);
         assert_eq!(stage.refused(), 0, "{name} {seed}: step {step}'s frames weren't taken in, after {done:?}");
         let mut opened = page.clone();
         stage.tab(&format!("opened {step}")).send(&opened.whole(), |header| look.put(header));
@@ -253,8 +257,29 @@ const SCENES: [&str; 12] = ["patterns", "past", "clips", "transforms", "layouts"
 #[test]
 fn looks_as_opened() {
     super::close();
-    let off: Vec<String> = SCENES.iter().flat_map(|name| shuffle(name, 1, 6)).collect();
+    let off: Vec<String> = SCENES.iter().flat_map(|name| shuffle(name, 1, 6, None)).collect();
     assert!(off.is_empty(), "{}", off.join("\n"));
+}
+
+fn in_pieces(scenes: &[&str]) {
+    super::close();
+    let off: Vec<String> = scenes.iter().flat_map(|name| shuffle(name, 3, 4, Some(0))).collect();
+    assert!(off.is_empty(), "{}", off.join("\n"));
+}
+
+#[test]
+fn looks_as_opened_in_pieces_first() {
+    in_pieces(&SCENES[..4]);
+}
+
+#[test]
+fn looks_as_opened_in_pieces_second() {
+    in_pieces(&SCENES[4..8]);
+}
+
+#[test]
+fn looks_as_opened_in_pieces_third() {
+    in_pieces(&SCENES[8..]);
 }
 
 #[test]
@@ -275,7 +300,7 @@ fn longer() {
                 println!("up to seed {seed}");
                 break 'all;
             }
-            let found = shuffle(name, seed, 12);
+            let found = shuffle(name, seed, 12, [None, Some(0)][seed as usize % 2]);
             found.iter().for_each(|found| println!("{found}"));
             off.extend(found);
         }
