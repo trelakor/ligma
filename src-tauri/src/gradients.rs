@@ -3,30 +3,27 @@
 //! fill picker. On by default
 //!
 //! Multi-point is an entry in the gradient type menu, after Diamond. It
-//! starts from the gradient's stops, each a point where it fell, and the
-//! picker shows its points in place of the image's settings: in a pad the
-//! layer's shape and as handles over the canvas, to drag, add by clicking
-//! or remove, each with its own color, and a Blend slider for how far each
-//! one reaches
+//! starts from the gradient's stops, each a point where it fell, shown in a
+//! pad the layer's shape and as handles over the canvas, with a Blend
+//! slider for how far each one reaches
 //!
 //! Grain, a switch under a gradient's stops, makes the gradient of pixels,
 //! each one of the colors around it, the nearer more often, so the colors
 //! thin out into each other rather than blur. Amount mixes it with the
-//! smooth gradient and Size sets how big a grain is, down to a pixel of
-//! the image, which is drawn at up to four times the layer's size for it.
-//! Multi-point has it too
+//! smooth gradient and Size sets how big a grain is. Multi-point has it too
 //!
-//! Figma can't draw either, so each is drawn as an image and put in the
-//! paint, which anyone sees, with or without Ligma. What it was made from
-//! is kept on the layer (shared plugin data `ligma`/`gradient`), keyed by
-//! the image's hash. A grainy gradient is then one image fill, which Figma's
-//! picker can't change, so its picker shows Ligma's own gradient editor in
-//! place of the image's settings, built as Figma's own: its type, Flip and
-//! Rotate, stops above a ramp and a row for each, a color picker, grain,
-//! and over the canvas a line with the stops along it as diamonds, its
-//! handles snapping to 45° with Shift. Each change draws at once over the
-//! layer where its shape allows, and its image is made once it's let go.
-//! Grain off gives Figma's gradient back as it was. See gradients.js
+//! Figma can't draw either, so each ends up as an image in the paint, which
+//! anyone sees, with or without Ligma. What it was made from is kept on the
+//! layer (shared plugin data `ligma`/`gradient`), keyed by the image's hash
+//!
+//! Figma's picker can't change an image, so while it's open the paint is
+//! one of Figma's own gradients, and its editor, color picker and canvas
+//! handles work on it as on any other. A multi-point one's colors are the
+//! stops of a linear gradient. Ligma draws the real look over the layer
+//! with WebGL, leaving holes for Figma's handles, and the same shader makes
+//! the image once the picker closes, so the two match grain for grain. The
+//! edit is kept on the layer too (`ligma`/`gradient-open`), so one cut
+//! short is finished later. See gradients.js
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};

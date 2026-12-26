@@ -37,9 +37,15 @@
   //   { kind: "points", points, blend, grain, w, h }: a multi-point
   //     gradient, each point `{ x, y, color }` in the layer's box, 0 to 1
   // `grain` is `{ on, amount, size, seed }`, `w` and `h` the layer's size
-  // when it was made
+  // when it was made, and `pad`, for a stroke, how far past the layer's box
+  // the image goes
+  //
+  // While its picker's open the paint is one of Figma's gradients instead,
+  // so Figma's own editor changes it, and what Ligma adds is in `OPEN`:
+  // `{ list, index, def, hash, session, at }`, `hash` the image it was
   const PLUGIN = "ligma";
   const DATA = "gradient";
+  const OPEN = "gradient-open";
   const madeOn = (node) => {
     try {
       const made = JSON.parse(node.getSharedPluginData(PLUGIN, DATA) || "{}");
@@ -70,137 +76,171 @@
   // rather than a block of them
   const PIXELS = 4_200_000;
   const SIDE = 4096;
-  const PREVIEW = 1024;
-  const sizeFor = (def, maxSide = 0) => {
-    const { w, h } = def;
+  const sizeFor = (def) => {
+    const pad = def.pad ?? 0;
+    const [w, h] = [def.w + 2 * pad, def.h + 2 * pad];
     const grain = def.grain?.on ? grainOf(def.grain) : null;
     const want = grain ? clamp(1 / Math.max(0.05, grain.size), 2, 4) : 2;
-    let scale = Math.min(want, Math.sqrt(PIXELS / Math.max(1, w * h)), SIDE / Math.max(1, w, h));
-    if (maxSide) scale = Math.min(scale, maxSide / Math.max(1, w, h));
+    const scale = Math.min(want, Math.sqrt(PIXELS / Math.max(1, w * h)), SIDE / Math.max(1, w, h));
     return [Math.max(1, Math.round(w * scale)), Math.max(1, Math.round(h * scale))];
   };
 
-  // The same number for the same cell and seed, every time, 0 to 1
-  const noise = (x, y, seed) => {
-    let h = Math.imul(x | 0, 0x27d4eb2d) ^ Math.imul(y | 0, 0x165667b1) ^ seed;
-    h = Math.imul(h ^ (h >>> 15), 0x85ebca6b);
-    h = Math.imul(h ^ (h >>> 13), 0xc2b2ae35);
-    return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
-  };
-
-  // Where a point of the layer's box, 0 to 1, falls along a gradient, 0 to
-  // 1, as Figma draws each type
-  const along = (paint) => {
-    const [[a, c, e], [b, d, f]] = paint.gradientTransform;
-    const type = paint.type;
-    return (u, v) => {
-      const gx = a * u + c * v + e;
-      const gy = b * u + d * v + f;
-      const t =
-        type === "GRADIENT_LINEAR"
-          ? gx
-          : type === "GRADIENT_ANGULAR"
-            ? (Math.atan2(gy - 0.5, gx - 0.5) / (2 * Math.PI) + 1) % 1
-            : type === "GRADIENT_DIAMOND"
-              ? 2 * (Math.abs(gx - 0.5) + Math.abs(gy - 0.5))
-              : 2 * Math.hypot(gx - 0.5, gy - 0.5);
-      return clamp(t, 0, 1);
-    };
-  };
-
-  // Each kind as `(u, v, out)`, the smooth color at a point into `out`, and
-  // `(u, v, roll, out)`, the color a grain there takes: one of the colors
-  // around it, the nearer ones more often, so they thin out into each
-  // other rather than blur
-  const samplerOf = (def) => {
-    if (def.kind === "points") {
-      const points = def.points.map(({ x, y, color }) => ({ x: x * def.w, y: y * def.h, c: [color.r, color.g, color.b, color.a ?? 1] }));
-      const power = 1 + ((100 - clamp(def.blend ?? 50, 0, 100)) / 100) * 5;
-      const weights = new Float64Array(points.length);
-      const weigh = (u, v) => {
-        const px = u * def.w;
-        const py = v * def.h;
-        let sum = 0;
-        for (let i = 0; i < points.length; i++) {
-          const d2 = (points[i].x - px) ** 2 + (points[i].y - py) ** 2;
-          weights[i] = 1 / Math.pow(d2 + 1e-6, power / 2);
+  // One shader draws both the image that goes in the file and what's shown
+  // over the canvas while it's edited, so they're the same to the grain.
+  // Over the canvas each screen pixel is the average of the image's pixels
+  // under it, as Figma scales the image. `u` and `v` take a pixel to the
+  // layer's box, 0 to 1. A grain takes one of the colors around it, the
+  // nearer ones more often, so they thin out into each other rather than
+  // blur
+  const MOST = 64;
+  const KINDS = { GRADIENT_LINEAR: 0, GRADIENT_RADIAL: 1, GRADIENT_ANGULAR: 2, GRADIENT_DIAMOND: 3, POINTS: 4, SOLID: 5 };
+  const VERTEX = `#version 300 es
+    void main() { gl_Position = vec4(gl_VertexID == 1 ? 3.0 : -1.0, gl_VertexID == 2 ? 3.0 : -1.0, 0.0, 1.0); }`;
+  const FRAGMENT = `#version 300 es
+    precision highp float;
+    precision highp int;
+    uniform vec3 u, v, ta, tb;
+    uniform vec2 box, texels;
+    uniform float height, pad, power, amount, cell, opacity;
+    uniform int kind, count, samples;
+    uniform uint seed;
+    uniform vec4 colors[${MOST}];
+    uniform vec2 places[${MOST}];
+    out vec4 result;
+    float noise(ivec2 at) {
+      uint h = uint(at.x) * 0x27d4eb2du ^ uint(at.y) * 0x165667b1u ^ seed;
+      h = (h ^ (h >> 15)) * 0x85ebca6bu;
+      h = (h ^ (h >> 13)) * 0xc2b2ae35u;
+      return float((h ^ (h >> 16)) >> 8) / 16777216.0;
+    }
+    // The color at a point, smooth, or with a roll of 0 to 1, a grain's
+    vec4 at(vec2 p, float roll) {
+      if (kind == 5) return colors[0];
+      if (kind == 4) {
+        float weights[${MOST}];
+        float sum = 0.0;
+        for (int i = 0; i < count; i++) {
+          vec2 d = (places[i] - p) * box;
+          weights[i] = pow(dot(d, d) + 1e-4, -power / 2.0);
           sum += weights[i];
         }
-        return sum;
-      };
-      return {
-        smooth: (u, v, out) => {
-          const sum = weigh(u, v);
-          out[0] = out[1] = out[2] = out[3] = 0;
-          for (let i = 0; i < points.length; i++) {
-            const k = weights[i] / sum;
-            for (let j = 0; j < 4; j++) out[j] += points[i].c[j] * k;
-          }
-        },
-        grain: (u, v, roll, out) => {
-          let left = roll * weigh(u, v);
-          let i = 0;
-          while (i < points.length - 1 && left >= weights[i]) left -= weights[i++];
-          for (let j = 0; j < 4; j++) out[j] = points[i].c[j];
-        },
-      };
-    }
-    const stops = def.paint.gradientStops.map(({ position, color }) => ({ at: position, c: [color.r, color.g, color.b, color.a ?? 1] })).sort((p, q) => p.at - q.at);
-    const at = along(def.paint);
-    const span = (t) => {
-      let k = 0;
-      while (k < stops.length - 1 && stops[k + 1].at < t) k++;
-      const [s0, s1] = [stops[k], stops[Math.min(stops.length - 1, k + 1)]];
-      return [s0, s1, s1.at > s0.at ? clamp((t - s0.at) / (s1.at - s0.at), 0, 1) : 0];
-    };
-    return {
-      smooth: (u, v, out) => {
-        const [s0, s1, w] = span(at(u, v));
-        for (let j = 0; j < 4; j++) out[j] = s0.c[j] + (s1.c[j] - s0.c[j]) * w;
-      },
-      grain: (u, v, roll, out) => {
-        const [s0, s1, w] = span(at(u, v));
-        const c = roll < w ? s1.c : s0.c;
-        for (let j = 0; j < 4; j++) out[j] = c[j];
-      },
-    };
-  };
-
-  // `def` drawn `width` by `height` pixels, RGBA. Grains are square cells
-  // `grain.size` points across in the layer's own units, so they stay the
-  // same at any image size, each one color throughout
-  const draw = (def, width, height) => {
-    const data = new Uint8ClampedArray(width * height * 4);
-    const sampler = samplerOf(def);
-    const grain = def.grain?.on ? grainOf(def.grain) : null;
-    const amount = grain ? clamp(grain.amount, 0, 100) / 100 : 0;
-    const cell = grain ? Math.max(0.05, grain.size) : 1;
-    const cellsX = def.w / cell;
-    const cellsY = def.h / cell;
-    const smooth = [0, 0, 0, 0];
-    const picked = [0, 0, 0, 0];
-    let o = 0;
-    for (let y = 0; y < height; y++) {
-      const v = (y + 0.5) / height;
-      const cy = Math.floor(v * cellsY);
-      for (let x = 0; x < width; x++) {
-        const u = (x + 0.5) / width;
-        if (amount < 1) sampler.smooth(u, v, smooth);
-        if (amount > 0) {
-          const cx = Math.floor(u * cellsX);
-          sampler.grain(Math.min(1, (cx + 0.5) / cellsX), Math.min(1, (cy + 0.5) / cellsY), noise(cx, cy, grain.seed), picked);
+        vec4 color = vec4(0.0);
+        float left = roll * sum;
+        for (int i = 0; i < count; i++) {
+          if (roll < 0.0) color += colors[i] * weights[i] / sum;
+          else if (left < weights[i] || i == count - 1) return colors[i];
+          left -= weights[i];
         }
-        for (let j = 0; j < 4; j++) data[o + j] = 255 * (amount <= 0 ? smooth[j] : amount >= 1 ? picked[j] : smooth[j] + (picked[j] - smooth[j]) * amount);
-        o += 4;
+        return color;
       }
+      vec2 g = vec2(dot(ta, vec3(p, 1.0)), dot(tb, vec3(p, 1.0)));
+      vec2 c = g - 0.5;
+      float t = kind == 0 ? g.x : kind == 1 ? 2.0 * length(c) : kind == 2 ? fract(atan(c.y, c.x) / 6.283185307 + 1.0) : 2.0 * (abs(c.x) + abs(c.y));
+      t = clamp(t, 0.0, 1.0);
+      int k = 0;
+      while (k < count - 1 && places[k + 1].x < t) k++;
+      int n = min(count - 1, k + 1);
+      float gap = places[n].x - places[k].x;
+      float w = gap > 0.0 ? clamp((t - places[k].x) / gap, 0.0, 1.0) : 0.0;
+      return roll < 0.0 ? mix(colors[k], colors[n], w) : roll < w ? colors[n] : colors[k];
     }
-    return data;
+    void main() {
+      vec4 sum = vec4(0.0);
+      vec2 cells = box / cell;
+      vec2 low = -pad / box;
+      vec2 all = 1.0 - 2.0 * low;
+      for (int y = 0; y < samples; y++) for (int x = 0; x < samples; x++) {
+        vec2 pixel = vec2(gl_FragCoord.x, height - gl_FragCoord.y) - 0.5 + (vec2(x, y) + 0.5) / float(samples);
+        vec2 p = clamp(vec2(dot(u, vec3(pixel, 1.0)), dot(v, vec3(pixel, 1.0))), low, low + all);
+        vec4 color = vec4(0.0);
+        if (amount < 1.0) color = at(p, -1.0);
+        if (amount > 0.0) {
+          vec2 c = floor(((min(floor((p - low) / all * texels), texels - 1.0) + 0.5) / texels * all + low) * cells);
+          color = mix(color, at(min(low + all, (c + 0.5) / cells), noise(ivec2(c))), amount);
+        }
+        sum += vec4(color.rgb * color.a, color.a);
+      }
+      result = sum / float(samples * samples) * opacity;
+    }`;
+  let gpu = null;
+  const painter = () => {
+    if (gpu && !gpu.gl.isContextLost()) return gpu;
+    const canvas = document.createElement("canvas");
+    const gl = canvas.getContext("webgl2", { antialias: false, depth: false, premultipliedAlpha: true, preserveDrawingBuffer: true });
+    if (!gl) throw new Error("no WebGL");
+    const program = gl.createProgram();
+    for (const [type, source] of [[gl.VERTEX_SHADER, VERTEX], [gl.FRAGMENT_SHADER, FRAGMENT]]) {
+      const shader = gl.createShader(type);
+      gl.shaderSource(shader, source);
+      gl.compileShader(shader);
+      gl.attachShader(program, shader);
+    }
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program) || "shader");
+    gl.useProgram(program);
+    gl.bindVertexArray(gl.createVertexArray());
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    const places = {};
+    const at = (name) => (places[name] ??= gl.getUniformLocation(program, name));
+    gpu = { canvas, gl, at };
+    return gpu;
   };
-  const encode = async (def, maxSide) => {
-    const [width, height] = sizeFor(def, maxSide);
-    const canvas = new OffscreenCanvas(width, height);
-    canvas.getContext("2d").putImageData(new ImageData(draw(def, width, height), width, height), 0, 0);
-    return new Uint8Array(await (await canvas.convertToBlob({ type: "image/png" })).arrayBuffer());
+  const rgba = ({ r, g, b, a = 1 }) => [r, g, b, a];
+  // `defs` drawn one over the other, each with an `opacity`, `width` by
+  // `height` pixels. `{ color }` is a solid
+  const paintAll = (defs, width, height, u, v, scale = null) => {
+    const { canvas, gl, at } = painter();
+    if (canvas.width !== width || canvas.height !== height) Object.assign(canvas, { width, height });
+    gl.viewport(0, 0, width, height);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.uniform3fv(at("u"), u);
+    gl.uniform3fv(at("v"), v);
+    gl.uniform1f(at("height"), height);
+    for (const { def, color, opacity = 1 } of defs) {
+      const grain = def?.grain?.on ? grainOf(def.grain) : null;
+      let places = [0, 0];
+      let colors = color && rgba(color);
+      let kind = KINDS.SOLID;
+      if (def?.kind === "points") {
+        kind = KINDS.POINTS;
+        const points = def.points.slice(0, MOST);
+        places = points.flatMap(({ x, y }) => [x, y]);
+        colors = points.flatMap((point) => rgba(point.color));
+        gl.uniform1f(at("power"), 1 + ((100 - clamp(def.blend ?? 50, 0, 100)) / 100) * 5);
+      } else if (def) {
+        kind = KINDS[def.paint.type];
+        const stops = [...def.paint.gradientStops].sort((p, q) => p.position - q.position).slice(0, MOST);
+        places = stops.flatMap((stop) => [stop.position, 0]);
+        colors = stops.flatMap((stop) => rgba(stop.color));
+        gl.uniform3fv(at("ta"), def.paint.gradientTransform[0]);
+        gl.uniform3fv(at("tb"), def.paint.gradientTransform[1]);
+      }
+      const texels = def ? sizeFor(def) : [1, 1];
+      gl.uniform1i(at("kind"), kind);
+      gl.uniform1i(at("count"), places.length / 2);
+      gl.uniform2fv(at("places"), places);
+      gl.uniform4fv(at("colors"), colors);
+      gl.uniform2f(at("box"), def?.w ?? 1, def?.h ?? 1);
+      gl.uniform2fv(at("texels"), texels);
+      gl.uniform1f(at("pad"), def?.pad ?? 0);
+      gl.uniform1f(at("amount"), grain ? clamp(grain.amount, 0, 100) / 100 : 0);
+      gl.uniform1f(at("cell"), grain ? Math.max(0.05, grain.size) : 1);
+      gl.uniform1ui(at("seed"), (grain?.seed ?? 0) >>> 0);
+      gl.uniform1f(at("opacity"), opacity);
+      gl.uniform1i(at("samples"), grain && scale ? clamp(Math.ceil(scale * texels[0]), 1, 6) : 1);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+    return canvas;
+  };
+  const encode = async (def) => {
+    const [width, height] = sizeFor(def);
+    const [x, y] = [(def.pad ?? 0) / def.w, (def.pad ?? 0) / def.h];
+    const canvas = paintAll([{ def }], width, height, [(1 + 2 * x) / width, 0, -x], [0, (1 + 2 * y) / height, -y]);
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+    if (!blob) throw new Error("no image");
+    return new Uint8Array(await blob.arrayBuffer());
   };
 
   // ---------- Putting them in the file ----------
@@ -263,21 +303,21 @@
       }
     } catch {}
   };
-  const imagePaint = (hash, from) => ({ type: "IMAGE", imageHash: hash, scaleMode: "FILL", opacity: from?.opacity ?? 1, blendMode: from?.blendMode ?? "NORMAL", visible: from?.visible !== false });
+  // A stroke's image goes past the layer's box, as the stroke does
+  const imagePaint = (hash, from, { w, h, pad = 0 }) => ({ type: "IMAGE", imageHash: hash, ...(pad ? { scaleMode: "CROP", imageTransform: [[w / (w + 2 * pad), 0, pad / (w + 2 * pad)], [0, h / (h + 2 * pad), pad / (h + 2 * pad)]] } : { scaleMode: "FILL" }), opacity: from?.opacity ?? 1, blendMode: from?.blendMode ?? "NORMAL", visible: from?.visible !== false });
 
   // A new image for `def`, loaded, its hash
-  const make = async (figma, node, def, maxSide, loader) => {
-    const hash = figma.createImage(await encode(def, maxSide)).hash;
+  const make = async (figma, node, def, loader) => {
+    const hash = figma.createImage(await encode(def)).hash;
     await loaded(loader, hash);
     return hash;
   };
 
   // ---------- Grainy gradients ----------
 
-  // A grainy gradient is one image paint, changed only in Ligma's own
-  // gradient editor in the picker, as Figma's can't change an image. Its
-  // type, stops and handles are kept as a gradient paint (`def.paint`), so
-  // switching grain off gives Figma's own gradient back as it was
+  // A grainy gradient is one image paint. Its type, stops and handles are
+  // kept as a gradient paint (`def.paint`), which takes the image's place
+  // while its picker's open and once grain's off
 
   // Its handles in the layer's box, 0 to 1, as Figma's: `from` and `to` a
   // linear one's start and end, the others' center and edge, and `w` the
@@ -306,12 +346,6 @@
     const [ux, uy] = [(to.x - from.x) * W, (to.y - from.y) * H];
     return { x: from.x + (-uy * ratio) / W, y: from.y + (ux * ratio) / H };
   };
-  const ratioOf = ({ from, to, w }, W, H) => {
-    const [ux, uy] = [(to.x - from.x) * W, (to.y - from.y) * H];
-    const [vx, vy] = [(w.x - from.x) * W, (w.y - from.y) * H];
-    return (ux * vy - uy * vx) / (ux * ux + uy * uy || 1) || 1;
-  };
-
   // Left by an earlier Ligma, which put a grainy gradient's own gradient
   // back right below its image, clear or hidden, while its picker was
   // open. Taken away once a layer's picked with no picker open
@@ -414,120 +448,83 @@
     return paintsOf(node, list)[index] ? { list, index, section: match[1] } : null;
   };
 
-  // Sized and colored as Figma's own gradient editor, measured from it, in
-  // Figma's own color variables so both themes follow
+  // Figma's own controls act on presses Ligma makes for them
+  const press = (target) => {
+    if (!target) return;
+    const { x, y, width, height } = target.getBoundingClientRect();
+    const at = { bubbles: true, cancelable: true, button: 0, detail: 1, view: window, clientX: x + width / 2, clientY: y + height / 2 };
+    for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) target.dispatchEvent(new (type.startsWith("pointer") ? PointerEvent : MouseEvent)(type, at));
+  };
+  // The rows of the open gradient's stops, in order, and the picked one
+  const stopRows = () => [...document.querySelectorAll(`${PICKER} [class*="gradient_stop_list--color"]`)].map((color) => color.closest('[class*="raw_components--singleRow--"]') ?? color.parentElement);
+  const pickedRow = () => Math.max(0, stopRows().findIndex((row) => row.matches('[class*="raw_components--rowSelected"]')));
+  // Figma's color picker, a second window like the paint's
+  const colorShown = () => {
+    const picker = document.querySelector(PICKER);
+    return !!picker && [...document.getElementsByClassName(picker.className)].some((box) => box !== picker && box.getClientRects().length > 0);
+  };
+  // Opens it for a stop. Figma drops a press made while it's still taking
+  // the last one, and one on an open picker's own chit closes it, so it's
+  // pressed until it shows
+  const openColor = (i, tries = 4) => {
+    const chit = stopRows()[i]?.querySelector('[class*="color_controls--chitWrapper"] button');
+    if (!chit) return;
+    press(chit);
+    setTimeout(() => !dragging && tries > 1 && !colorShown() && openColor(i, tries - 1), 90);
+  };
+
   const S = OURS;
+  const EDITOR = '[class*="gradient_editor--root"]';
+  const POINTS = "[data-ligma-gradient-points]";
   const CHECKER = "repeating-conic-gradient(#d9d9d9 0 25%, #fff 0 50%) 0 0 / 8px 8px";
   const style = document.createElement("style");
   style.textContent = `
     ${S} { font-family: var(--font-family-default, Inter, sans-serif); font-size: 11px; line-height: 16px; letter-spacing: 0.005em; font-weight: 450; color: var(--color-text); -webkit-font-smoothing: antialiased; cursor: default; user-select: none; }
-    ${S}[data-ligma-gradient="section"] { position: relative; padding: 0 0 8px; border-top: 1px solid var(--color-border); }
-    ${S}[data-ligma-gradient="section"].editor { border-top: 0; padding-bottom: 0; }
-    ${S}[data-ligma-gradient="section"].busy::before { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 1px; background: linear-gradient(90deg, transparent, var(--color-bg-brand, #0d99ff), transparent) no-repeat; background-size: 40% 100%; animation: ligma-gradient-busy 900ms linear infinite; }
-    @keyframes ligma-gradient-busy { from { background-position: -70% 0; } to { background-position: 170% 0; } }
-    @media (prefers-reduced-motion: reduce) { ${S}[data-ligma-gradient="section"].busy::before { animation: none; background: var(--color-bg-brand, #0d99ff); } }
-    [data-ligma-gradient-hidden] { display: none !important; }
     ${S} button { font: inherit; color: inherit; cursor: default; }
     ${S} input { font: inherit; color: inherit; }
-    ${S} input::selection { background: var(--color-bg-selected-strong, #0d99ff66); }
-    ${S} [hidden] { display: none !important; }
+    ${S} [hidden], ${S}[hidden] { display: none !important; }
     ${S} :focus-visible { outline: 1px solid var(--color-border-selected, #0d99ff); outline-offset: -1px; }
-    ${S} .icon { display: grid; place-items: center; flex: none; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 5px; background: none; color: var(--color-icon); }
-    ${S} .icon svg path { fill: currentColor; }
-    ${S} .icon:hover { background: var(--color-bg-hover); }
-    ${S} .icon[disabled] { opacity: 0.3; background: none; }
-    ${S} .typerow { display: flex; align-items: center; height: 48px; padding: 0 8px 0 16px; }
-    ${S} .select { display: flex; align-items: center; width: 96px; height: 24px; box-sizing: border-box; padding: 0 0 0 7px; border: 1px solid var(--color-border, #444); border-radius: 5px; background: var(--color-bg, #2c2c2c); text-align: left; }
-    ${S} .select span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    ${S} .select svg { flex: none; }
-    ${S} .select svg path { fill: var(--color-icon); }
-    ${S} .select:hover, ${S} .select[aria-expanded="true"] { border-color: var(--color-border-strong, #555); }
-    ${S} .actions { display: flex; gap: 4px; margin-left: auto; }
-    ${S} .gctl { position: relative; height: 56px; touch-action: none; outline: 0; }
-    ${S} .ramp { position: absolute; left: 16px; top: 16px; width: 208px; height: 32px; border-radius: 5px; overflow: hidden; background: ${CHECKER}; }
-    ${S} .ramp div { position: absolute; inset: 0; box-shadow: inset 0 0 0 1px rgb(0 0 0 / 0.1); border-radius: 5px; }
-    ${S} .holder { position: absolute; top: 0; width: 24px; height: 30px; margin-left: -12px; }
-    ${S} .holder .box { position: relative; width: 24px; height: 24px; border-radius: 5px; background: var(--color-bg-secondary, #383838); }
-    ${S} .holder .box i { position: absolute; left: 5px; top: 5px; width: 14px; height: 14px; box-sizing: border-box; border: 1px solid rgb(255 255 255 / 0.1); border-radius: 2px; background: ${CHECKER}; overflow: hidden; }
-    ${S} .holder .box i b { position: absolute; inset: 0; }
-    ${S} .holder .arrow { position: absolute; left: 6px; top: 24px; width: 0; height: 0; border: 6px solid transparent; border-top-color: var(--color-bg-secondary, #383838); border-bottom: 0; }
-    ${S} .holder.on { z-index: 1; }
-    ${S} .holder.on .box { background: var(--color-bg-brand, #0c8ce9); }
-    ${S} .holder.on .arrow { border-top-color: var(--color-bg-brand, #0c8ce9); }
-    ${S} .gctl:focus-visible .holder.on .box { box-shadow: 0 0 0 1px var(--color-bg), 0 0 0 2px var(--color-border-selected, #0d99ff); }
-    ${S} .head { display: flex; align-items: center; height: 32px; padding: 0 8px 0 16px; margin-bottom: 4px; }
+    ${S}[data-ligma-gradient="section"] { border-top: 1px solid var(--color-border); padding: 4px 0; margin-top: 8px; }
+    ${S} .head { display: flex; align-items: center; height: 32px; padding: 0 8px 0 16px; }
     ${S} .head .title { flex: 1; font-weight: 550; white-space: nowrap; display: flex; align-items: center; gap: 8px; }
     ${S} .head .end { display: flex; align-items: center; gap: 4px; }
     ${S} .tag { padding: 0 4px; border-radius: 4px; box-shadow: inset 0 0 0 1px var(--color-border); color: var(--color-text-secondary); font-weight: 450; }
-    ${S} .grain { border-top: 1px solid var(--color-border); margin-top: 8px; padding: 4px 0 8px; }
-    ${S} .grain .head { height: 40px; margin: 0; }
-    ${S} .srow { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 8px 0 16px; outline: 0; }
-    ${S} .srow.on { background: var(--color-bg-selected, #394360); }
-    ${S} .field { width: 48px; height: 24px; box-sizing: border-box; padding: 0 0 0 8px; border: 1px solid var(--color-bg-secondary, #383838); border-radius: 5px; outline: 0; background: var(--color-bg-secondary, #383838); font-variant-numeric: tabular-nums; text-align: left; }
+    ${S} .icon { display: grid; place-items: center; flex: none; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 5px; background: none; color: var(--color-icon); }
+    ${S} .icon svg path { fill: currentColor; }
+    ${S} .icon:hover { background: var(--color-bg-hover); }
+    ${S} .switch { position: relative; flex: none; width: 24px; height: 14px; padding: 0; border: 0; border-radius: 7px; background: var(--color-bg-tertiary, #ffffff33); }
+    ${S} .switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 10px; height: 10px; border-radius: 5px; background: #fff; }
+    ${S} .switch[aria-checked="true"] { background: var(--color-bg-brand, #0d99ff); }
+    ${S} .switch[aria-checked="true"]::after { transform: translateX(10px); }
+    ${S} .row { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 8px 0 16px; }
+    ${S} .row .label { flex: none; width: 48px; align-self: stretch; display: flex; align-items: center; color: var(--color-text-secondary); white-space: nowrap; cursor: ew-resize; }
+    html[data-ligma-gradient-scrub], html[data-ligma-gradient-scrub] * { cursor: ew-resize !important; }
+    ${S} .field { flex: none; width: 56px; height: 24px; box-sizing: border-box; padding: 0 0 0 8px; border: 1px solid var(--color-bg-secondary, #383838); border-radius: 5px; outline: 0; background: var(--color-bg-secondary, #383838); font-variant-numeric: tabular-nums; }
     ${S} .field:hover { border-color: var(--color-border-strong, #555); }
     ${S} .field:focus { border-color: var(--color-border-selected, #0d99ff); }
-    ${S} .combo { display: flex; align-items: center; width: 128px; height: 24px; box-sizing: border-box; border: 1px solid var(--color-bg-secondary, #383838); border-radius: 5px; background: var(--color-bg-secondary, #383838); }
-    ${S} .combo.wide { width: 184px; }
-    ${S} .combo:hover { border-color: var(--color-border-strong, #555); }
-    ${S} .combo:focus-within { border-color: var(--color-border-selected, #0d99ff); }
-    ${S} .combo input { min-width: 0; height: 22px; padding: 0; border: 0; outline: 0; background: none; font-variant-numeric: tabular-nums; }
-    ${S} .combo .hex { flex: 1; padding-left: 4px; text-transform: uppercase; }
-    ${S} .combo .alpha { flex: none; width: 25px; padding-left: 7px; box-sizing: content-box; border-left: 1px solid transparent; }
-    ${S} .combo:focus-within .alpha { border-left-color: var(--color-border); }
-    ${S} .combo .pct { flex: none; width: 16px; color: var(--color-text-secondary); }
-    ${S} .chit { position: relative; flex: none; width: 16px; height: 16px; margin-left: 3px; padding: 0; border: 0; border-radius: 20%; background: ${CHECKER}; overflow: hidden; }
-    ${S} .chit b { position: absolute; inset: 0; box-shadow: inset 0 0 0 1px rgb(0 0 0 / 0.1); border-radius: inherit; }
-    ${S} .row { display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 8px 0 16px; }
-    ${S} .row .label { flex: none; width: 56px; color: var(--color-text-secondary); white-space: nowrap; }
-    ${S} .row .label.scrub { align-self: stretch; display: flex; align-items: center; cursor: ew-resize; }
-    html[data-ligma-gradient-scrub], html[data-ligma-gradient-scrub] * { cursor: ew-resize !important; }
     ${S} .track { position: relative; flex: 1; height: 24px; touch-action: none; outline: 0; }
     ${S} .track::before { content: ""; position: absolute; left: 0; right: 0; top: 10px; height: 4px; border-radius: 2px; background: var(--color-bg-secondary, #383838); }
     ${S} .track .fill { position: absolute; left: 0; top: 10px; height: 4px; border-radius: 2px; background: var(--color-icon-tertiary, #ffffff66); }
-    ${S} .track .knob { position: absolute; top: 6px; width: 12px; height: 12px; margin-left: -6px; box-sizing: border-box; border-radius: 50%; background: #fff; box-shadow: 0 0 0 0.5px rgb(0 0 0 / 0.2), 0 1px 3px rgb(0 0 0 / 0.35); }
+    ${S} .track .knob { position: absolute; top: 6px; width: 12px; height: 12px; margin-left: -6px; border-radius: 50%; background: #fff; box-shadow: 0 0 0 0.5px rgb(0 0 0 / 0.2), 0 1px 3px rgb(0 0 0 / 0.35); }
     ${S} .track:focus-visible .knob { box-shadow: 0 0 0 2px var(--color-border-selected, #0d99ff); }
-    ${S} .switch { position: relative; flex: none; width: 24px; height: 14px; padding: 0; border: 0; border-radius: 7px; background: var(--color-bg-tertiary, #ffffff33); }
-    ${S} .switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 10px; height: 10px; border-radius: 5px; background: #fff; transition: transform 120ms; }
-    ${S} .switch[aria-checked="true"] { background: var(--color-bg-brand, #0d99ff); }
-    ${S} .switch[aria-checked="true"]::after { transform: translateX(10px); }
-    ${S} .pad { position: relative; margin: 0 16px 4px; border-radius: 5px; box-shadow: inset 0 0 0 1px var(--color-border); touch-action: none; outline: 0; background: ${CHECKER}; }
+    ${S}[data-ligma-gradient="pad"] { padding: 0 16px 4px; }
+    ${S} .pad { position: relative; border-radius: 5px; touch-action: none; outline: 0; background: ${CHECKER}; }
     ${S} .pad:focus-visible { box-shadow: 0 0 0 1px var(--color-border-selected, #0d99ff); }
     ${S} .pad canvas { display: block; width: 100%; height: 100%; border-radius: 5px; }
-    ${S} .note { margin: 0 16px 4px; color: var(--color-text-secondary); }
-    ${S} .pt, [data-ligma-gradient="handles"] .pt { position: absolute; width: 14px; height: 14px; margin: -7px 0 0 -7px; box-sizing: border-box; border: 2px solid #fff; border-radius: 50%; box-shadow: 0 0 0 1px rgb(0 0 0 / 0.3), 0 1px 3px rgb(0 0 0 / 0.35); touch-action: none; }
-    ${S} .pt.on, [data-ligma-gradient="handles"] .pt.on { box-shadow: 0 0 0 2px var(--color-border-selected, #0d99ff), 0 1px 3px rgb(0 0 0 / 0.35); }
-    [data-ligma-gradient="handles"] { position: fixed; overflow: hidden; pointer-events: none; }
-    [data-ligma-gradient="handles"] > * { pointer-events: auto; }
-    [data-ligma-gradient="handles"] canvas.preview { position: absolute; left: 0; top: 0; transform-origin: 0 0; pointer-events: none; }
-    [data-ligma-gradient="handles"] svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none; }
-    [data-ligma-gradient="handles"] svg .line { stroke: #fff; stroke-width: 1; filter: drop-shadow(0 0 1px rgb(0 0 0 / 0.5)); }
-    [data-ligma-gradient="handles"] svg .hit { stroke: transparent; stroke-width: 10; pointer-events: stroke; }
-    [data-ligma-gradient="handles"] .end { position: absolute; width: 8px; height: 8px; margin: -4px 0 0 -4px; border-radius: 50%; background: #fff; box-shadow: 0 0 0 1px rgb(0 0 0 / 0.25), 0 1px 2px rgb(0 0 0 / 0.3); touch-action: none; }
-    [data-ligma-gradient="handles"] .end::before { content: ""; position: absolute; inset: -6px; border-radius: 50%; }
-    [data-ligma-gradient="handles"] .end.on { box-shadow: 0 0 0 1.5px var(--color-border-selected, #0d99ff); }
-    [data-ligma-gradient="handles"] .stop { position: absolute; width: 15px; height: 15px; margin: -7.5px 0 0 -7.5px; box-sizing: border-box; border: 2px solid #fff; border-radius: 2px; transform: rotate(45deg); box-shadow: 0 0 0 1px rgb(0 0 0 / 0.2), 0 1px 3px rgb(0 0 0 / 0.3); touch-action: none; }
-    [data-ligma-gradient="handles"] .stop.on { box-shadow: 0 0 0 1.5px var(--color-border-selected, #0d99ff), 0 1px 3px rgb(0 0 0 / 0.3); }
-    ${S}[data-ligma-gradient="menu"], ${S}[data-ligma-gradient="popover"] { position: fixed; z-index: 2147483000; }
-    ${S}[data-ligma-gradient="menu"] { min-width: 112px; padding: 8px; border-radius: 13px; background: var(--color-bg-menu, #1e1e1e); color: var(--color-text-menu, #fff); box-shadow: var(--elevation-400-menu-panel, 0 2px 5px rgb(0 0 0 / 0.15), 0 10px 16px rgb(0 0 0 / 0.12)); }
-    ${S}[data-ligma-gradient="menu"] .item { display: flex; align-items: center; gap: 4px; height: 24px; padding: 0 16px 0 4px; border-radius: 5px; white-space: nowrap; }
-    ${S}[data-ligma-gradient="menu"] .item:hover { background: var(--color-bg-menu-selected, #0d99ff); }
-    ${S}[data-ligma-gradient="menu"] .item .check { width: 16px; height: 16px; display: grid; place-items: center; }
-    ${S}[data-ligma-gradient="menu"] .item .check path { fill: currentColor; }
-    ${S}[data-ligma-gradient="menu"] .sep { height: 1px; margin: 8px -8px; background: var(--color-border-menu, #ffffff1a); }
-    ${S}[data-ligma-gradient="popover"] { width: 240px; overflow: hidden; border-radius: 13px; background: var(--color-bg); }
-    ${S} .sb { position: relative; height: 240px; touch-action: none; outline: 0; }
-    ${S} .sb::before, ${S} .sb::after { content: ""; position: absolute; inset: 0; }
-    ${S} .sb::before { background: linear-gradient(90deg, #fff, transparent); }
-    ${S} .sb::after { background: linear-gradient(0deg, #000, transparent); }
-    ${S} .sb .knob, ${S} .bar .knob { position: absolute; z-index: 1; width: 12px; height: 12px; margin: -6px 0 0 -6px; box-sizing: border-box; border: 2px solid #fff; border-radius: 50%; box-shadow: 0 0 0 1px rgb(0 0 0 / 0.2), inset 0 0 0 1px rgb(0 0 0 / 0.2); }
-    ${S} .popbody { display: flex; align-items: center; gap: 8px; padding: 12px 16px 16px 8px; }
-    ${S} .bars { flex: 1; display: flex; flex-direction: column; gap: 12px; }
-    ${S} .bar { position: relative; height: 12px; border-radius: 6px; touch-action: none; outline: 0; }
-    ${S} .bar .knob { top: 6px; }
-    ${S} .bar.hue { background: linear-gradient(90deg, #f00, #ff0 16.67%, #0f0 33.33%, #0ff 50%, #00f 66.67%, #f0f 83.33%, #f00); }
-    ${S} .bar.alpha { background: ${CHECKER.replace("8px 8px", "6px 6px")}; }
-    ${S} .bar.alpha i { position: absolute; inset: 0; border-radius: 6px; }
-    ${S} .bar:focus-visible .knob, ${S} .sb:focus-visible .knob { box-shadow: 0 0 0 2px var(--color-border-selected, #0d99ff); }
+    ${S} .note { margin-top: 4px; color: var(--color-text-secondary); }
+    ${S} .pt { position: absolute; width: 14px; height: 14px; margin: -7px 0 0 -7px; box-sizing: border-box; border: 2px solid #fff; border-radius: 50%; box-shadow: 0 0 0 1px rgb(0 0 0 / 0.3), 0 1px 3px rgb(0 0 0 / 0.35); touch-action: none; outline: 0; pointer-events: auto; }
+    ${S} .pt.on { box-shadow: 0 0 0 2px var(--color-border-selected, #0d99ff), 0 1px 3px rgb(0 0 0 / 0.35); }
+    ${S}[data-ligma-gradient="handles"] { position: fixed; overflow: hidden; pointer-events: none; }
+    ${S}[data-ligma-gradient="handles"] canvas { position: absolute; pointer-events: none; background: none !important; }
+    ${S}[data-ligma-gradient="handles"] .block { position: absolute; pointer-events: auto; }
+    ${POINTS} [class*="gradient_editor--gradientActions"], ${POINTS} [class*="gradient_control--panel"] { display: none !important; }
+    ${POINTS} [class*="gradient_editor--control"] { margin-top: 0 !important; padding-top: 0 !important; }
+    ${POINTS} div:has(> label[aria-label="Gradient stop position"]) { display: none !important; }
+    ${POINTS} [class*="gradient_stop_list--color"] { grid-column: 2 / -5 !important; width: auto !important; }
+    ${POINTS} [class*="gradient_stop_list--color"] > *, ${POINTS} [class*="color_controls--colorInputs"] { flex: 1; width: 100% !important; }
+    ${POINTS} [class*="gradient_editor--stopsHeaderLabel"], ${POINTS} [class*="gradient_editor--paintTypeSelect"] [class*="select--inputText"] { font-size: 0 !important; }
+    ${POINTS} [class*="gradient_editor--stopsHeaderLabel"]::after { content: "Points"; font-size: 11px; }
+    ${POINTS} [class*="gradient_editor--paintTypeSelect"] [class*="select--inputText"]::after { content: "Multi-point"; font-size: 11px; }
     ${S}[data-ligma-gradient="option"] { color: inherit; }
     ${S}[data-ligma-gradient="option"]:hover { background: var(--color-bg-menu-selected, #0d99ff); color: var(--color-text-menu, #fff); }
     ${S}[data-ligma-gradient="separator"] { position: absolute; left: 0; right: 0; height: 1px; margin: 0; background: var(--color-border-menu, #ffffff1a); }
@@ -540,41 +537,16 @@
     node.append(...children.filter((child) => child != null));
     return node;
   };
-  const svg = (html) => {
-    const holder = document.createElement("span");
-    holder.innerHTML = html;
-    return holder.firstChild;
-  };
-  // Figma's own icons
-  const icon = (d) => `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="${d}"/></svg>`;
-  const MINUS = icon("M18 11.5a.5.5 0 0 1-.5.5h-11a.5.5 0 0 1 0-1h11a.5.5 0 0 1 .5.5");
-  const PLUS = icon("M11.5 6a.5.5 0 0 1 .5.5V11h4.5a.5.5 0 0 1 0 1H12v4.5a.5.5 0 0 1-1 0V12H6.5a.5.5 0 0 1 0-1H11V6.5a.5.5 0 0 1 .5-.5");
-  const CHEVRON = icon("M13.647 10.647a.5.5 0 0 1 .707.707l-2.5 2.5a.5.5 0 0 1-.707 0l-2.5-2.5a.5.5 0 0 1 .707-.707l2.146 2.146z");
-  const FLIP = icon("M14.647 12.647a.5.5 0 0 1 .707 0l2.5 2.5a.5.5 0 0 1 0 .707l-2.5 2.5a.5.5 0 1 1-.707-.707L16.293 16H6.5a.5.5 0 0 1 0-1h9.793l-1.646-1.646a.5.5 0 0 1 0-.707m-6-7a.5.5 0 1 1 .707.707L7.707 8H17.5a.5.5 0 0 1 0 1H7.707l1.647 1.646a.5.5 0 1 1-.708.707l-2.5-2.5a.5.5 0 0 1 0-.707z");
-  const ROTATE = icon("M10.94 9.44a1.5 1.5 0 0 1 2.121 0l3.501 3.5a1.5 1.5 0 0 1 0 2.122l-3.501 3.5a1.5 1.5 0 0 1-2.121 0l-3.5-3.5a1.5 1.5 0 0 1 0-2.122zm1.414.708a.5.5 0 0 0-.707 0l-3.5 3.5a.5.5 0 0 0 0 .707l3.5 3.5a.5.5 0 0 0 .707 0l3.5-3.5a.5.5 0 0 0 0-.707zm-2.828-4.38a3.5 3.5 0 0 1 4.95 0L16 7.293V6a.5.5 0 1 1 1 0v2.5a.5.5 0 0 1-.5.5H14a.5.5 0 0 1 0-1h1.293l-1.525-1.525a2.5 2.5 0 0 0-3.535 0L7.854 8.854a.5.5 0 0 1-.707-.708z");
-  const CHECK = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M12.854 4.646a.5.5 0 0 1 0 .708l-6 6a.5.5 0 0 1-.708 0l-3-3a.5.5 0 1 1 .708-.708L6.5 10.293l5.646-5.647a.5.5 0 0 1 .708 0"/></svg>';
-  const SHUFFLE = icon("M15.646 6.646a.5.5 0 0 1 .708 0l2 2a.5.5 0 0 1 0 .708l-2 2a.5.5 0 0 1-.708-.708L16.793 9.5H15.5a3 3 0 0 0-2.4 1.2l-3.4 4.533A4 4 0 0 1 6.5 16.5h-1a.5.5 0 0 1 0-1h1a3 3 0 0 0 2.4-1.2l3.4-4.533A4 4 0 0 1 15.5 8.5h1.293l-1.147-1.146a.5.5 0 0 1 0-.708M5 8a.5.5 0 0 1 .5-.5h1a4 4 0 0 1 3.2 1.6l.25.333a.5.5 0 0 1-.8.6l-.25-.333A3 3 0 0 0 6.5 8.5h-1A.5.5 0 0 1 5 8m7.85 6.067a.5.5 0 0 1 .7.1l.25.333a3 3 0 0 0 2.4 1.2h1.293l-1.147-1.146a.5.5 0 0 1 .708-.708l2 2a.5.5 0 0 1 0 .708l-2 2a.5.5 0 0 1-.708-.708l1.147-1.146H15.5a4 4 0 0 1-3.2-1.6l-.25-.333a.5.5 0 0 1 .1-.7");
-  const DROPPER = icon("M16.44 6.56a1.5 1.5 0 0 0-2.12 0l-1.97 1.97-.65-.65a.5.5 0 1 0-.7.7l.64.65-4.35 4.35a1.5 1.5 0 0 0-.41.77l-.36 1.79a.5.5 0 0 0 .59.59l1.79-.36a1.5 1.5 0 0 0 .77-.41l4.35-4.35.65.64a.5.5 0 0 0 .7-.7l-.65-.65 1.97-1.97a1.5 1.5 0 0 0 0-2.12zm-4.79 3.08 1.71 1.71-4.35 4.35a.5.5 0 0 1-.26.14l-1.05.21.21-1.05a.5.5 0 0 1 .14-.26z");
-  const iconButton = (html, label, click) => {
-    const button = element("button", { type: "button", className: "icon" }, svg(html));
-    button.setAttribute("aria-label", label);
-    button.title = label;
-    if (click) button.addEventListener("click", click);
-    return button;
-  };
+  const SHUFFLE = '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M15.646 6.646a.5.5 0 0 1 .708 0l2 2a.5.5 0 0 1 0 .708l-2 2a.5.5 0 0 1-.708-.708L16.793 9.5H15.5a3 3 0 0 0-2.4 1.2l-3.4 4.533A4 4 0 0 1 6.5 16.5h-1a.5.5 0 0 1 0-1h1a3 3 0 0 0 2.4-1.2l3.4-4.533A4 4 0 0 1 15.5 8.5h1.293l-1.147-1.146a.5.5 0 0 1 0-.708M5 8a.5.5 0 0 1 .5-.5h1a4 4 0 0 1 3.2 1.6l.25.333a.5.5 0 0 1-.8.6l-.25-.333A3 3 0 0 0 6.5 8.5h-1A.5.5 0 0 1 5 8m7.85 6.067a.5.5 0 0 1 .7.1l.25.333a3 3 0 0 0 2.4 1.2h1.293l-1.147-1.146a.5.5 0 0 1 .708-.708l2 2a.5.5 0 0 1 0 .708l-2 2a.5.5 0 0 1-.708-.708l1.147-1.146H15.5a4 4 0 0 1-3.2-1.6l-.25-.333a.5.5 0 0 1 .1-.7"/></svg>';
 
   // Presses go through the router below, ahead of Figma: an element with
-  // `press(event)` starts a drag of its own, `end(moved)` once it's let go.
-  // Shift pressed or let go mid-drag moves it again, so snapping follows
-  // the key
+  // `press(event)` starts a drag of its own, `end(moved)` once it's let go
   let dragging = null;
-  let lastMove = null;
   const drag = (event, move, end) => {
     event.preventDefault();
     try {
       event.target.setPointerCapture(event.pointerId);
     } catch {}
-    lastMove = event;
     const held = {
       moved: false,
       move: (event) => {
@@ -589,65 +561,6 @@
     };
     dragging = held;
     event.target.addEventListener("lostpointercapture", held.end, { once: true });
-  };
-
-  // One menu or popover open at a time, closed by a press anywhere else or
-  // Escape
-  let float = null;
-  let closedBy = null;
-  const openFloat = (next) => {
-    closeFloat();
-    float = next;
-    document.body.append(next.element);
-  };
-  const closeFloat = () => {
-    if (!float) return;
-    const current = float;
-    float = null;
-    current.element.remove();
-    current.closed?.();
-  };
-  // Below `anchor`, or beside the picker, inside the window
-  const place = (box, x, y) => {
-    const { width, height } = box.getBoundingClientRect();
-    box.style.left = `${clamp(x, 8, innerWidth - width - 8)}px`;
-    box.style.top = `${clamp(y, 8, innerHeight - height - 8)}px`;
-  };
-
-  // Figma's fields: Enter takes what's typed, Escape puts back what was
-  // there, up and down arrows step a number
-  const field = (className, label, read, write, step = 0) => {
-    const input = element("input", { type: "text", className, spellcheck: false, autocomplete: "off" });
-    input.setAttribute("aria-label", label);
-    const take = () => {
-      if (!write(input.value)) input.value = read();
-    };
-    input.addEventListener("change", take);
-    input.key = (event) => {
-      if (event.key === "Enter") {
-        take();
-        input.blur();
-        return true;
-      }
-      if (event.key === "Escape") {
-        input.value = read();
-        input.blur();
-        return true;
-      }
-      if (step && (event.key === "ArrowUp" || event.key === "ArrowDown")) {
-        const value = Number.parseFloat(input.value);
-        if (!Number.isFinite(value)) return true;
-        input.value = String(Math.round((value + (event.key === "ArrowUp" ? 1 : -1) * step * (event.shiftKey ? 10 : 1)) * 100) / 100);
-        take();
-        input.select();
-        return true;
-      }
-      return false;
-    };
-    input.show = () => {
-      if (document.activeElement !== input) input.value = read();
-    };
-    return input;
   };
 
   // A slider, its value in a field beside it, dragged across or typed in,
@@ -675,1153 +588,805 @@
       set(round(get() + by * step * (event.shiftKey ? 10 : 1)), true);
       return true;
     };
-    const digits = step < 0.1 ? 2 : step < 1 ? 1 : 0;
-    const value = field(
-      "field",
-      label,
-      () => `${get().toFixed(digits)}${unit}`,
-      (text) => {
-        const number = Number.parseFloat(text);
-        if (!Number.isFinite(number)) return false;
-        set(round(number), true);
+    const digits = step < 0.1 ? 2 : 0;
+    const read = () => `${get().toFixed(digits)}${unit}`;
+    const input = element("input", { type: "text", className: "field", spellcheck: false, autocomplete: "off" });
+    input.setAttribute("aria-label", label);
+    const take = () => {
+      const number = Number.parseFloat(input.value);
+      if (Number.isFinite(number)) set(round(number), true);
+      input.value = read();
+    };
+    input.addEventListener("change", take);
+    input.key = (event) => {
+      if (event.key === "Enter" || event.key === "Escape") {
+        if (event.key === "Enter") take();
+        else input.value = read();
+        input.blur();
         return true;
-      },
-      step,
-    );
-    const name = element("span", { className: "label scrub" }, label);
+      }
+      if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return false;
+      set(round(get() + (event.key === "ArrowUp" ? 1 : -1) * step * (event.shiftKey ? 10 : 1)), true);
+      input.value = read();
+      input.select();
+      return true;
+    };
+    const name = element("span", { className: "label" }, label);
     name.press = (event) => {
       const [x, from] = [event.clientX, get()];
+      document.documentElement.dataset.ligmaGradientScrub = "";
       drag(
         event,
-        (event) => {
-          document.documentElement.dataset.ligmaGradientScrub = "";
-          set(round(from + (event.clientX - x) * step * (event.shiftKey ? 10 : 1)), false);
-        },
+        (event) => set(round(from + (event.clientX - x) * step * (event.shiftKey ? 10 : 1)), false),
         () => {
           delete document.documentElement.dataset.ligmaGradientScrub;
           set(get(), true);
         },
       );
     };
-    const row = element("div", { className: "row" }, name, track, value);
+    const row = element("div", { className: "row" }, name, track, input);
     row.show = () => {
-      const at = (get() - min) / (max - min);
-      knob.style.left = `calc(6px + (100% - 12px) * ${at})`;
-      fill.style.width = `calc(6px + (100% - 12px) * ${at})`;
+      const at = `calc(6px + (100% - 12px) * ${(get() - min) / (max - min)})`;
+      knob.style.left = at;
+      fill.style.width = at;
       track.setAttribute("aria-valuenow", String(get()));
-      value.show();
+      if (document.activeElement !== input) input.value = read();
     };
     return row;
   };
-  const toggle = (label, get, set) => {
-    const button = element("button", { type: "button", className: "switch" });
-    button.setAttribute("role", "switch");
-    button.setAttribute("aria-label", label);
-    button.addEventListener("click", () => set(!get()));
-    button.show = () => button.setAttribute("aria-checked", String(!!get()));
-    return button;
-  };
-  const head = (title, ...end) => element("div", { className: "head" }, element("span", { className: "title" }, ...[title].flat()), element("div", { className: "end" }, ...end));
 
-  const hex = ({ r, g, b }) => [r, g, b].map((v) => Math.round(clamp(v, 0, 1) * 255).toString(16).padStart(2, "0")).join("").toUpperCase();
-  const fromHex = (text) => {
-    let digits = text.trim().replace(/^#/, "");
-    if (digits.length === 3) digits = [...digits].map((d) => d + d).join("");
-    if (digits.length === 1 || digits.length === 2) digits = digits.padStart(2, digits).repeat(3);
-    if (!/^[0-9a-f]{6}$/i.test(digits)) return null;
-    return { r: parseInt(digits.slice(0, 2), 16) / 255, g: parseInt(digits.slice(2, 4), 16) / 255, b: parseInt(digits.slice(4, 6), 16) / 255 };
-  };
-  const css = ({ r, g, b, a = 1 }) => `rgb(${Math.round(r * 255)} ${Math.round(g * 255)} ${Math.round(b * 255)} / ${a})`;
-  // A chit's color as Figma's: solid on the left, at its opacity on the
-  // right, over the checkerboard
-  const alphaSplit = (color) => ((color.a ?? 1) >= 1 ? css(color) : `linear-gradient(90deg, ${css({ ...color, a: 1 })} 50%, ${css(color)} 50%)`);
-  const toHsv = ({ r, g, b }) => {
-    const max = Math.max(r, g, b);
-    const d = max - Math.min(r, g, b);
-    let h = 0;
-    if (d) h = (max === r ? (g - b) / d + 6 : max === g ? (b - r) / d + 2 : (r - g) / d + 4) / 6 % 1;
-    return { h, s: max ? d / max : 0, v: max };
-  };
-  const fromHsv = (h, s, v) => {
-    const f = (n) => {
-      const k = (n + h * 6) % 6;
-      return v - v * s * clamp(Math.min(k, 4 - k), 0, 1);
-    };
-    return { r: f(5), g: f(3), b: f(1) };
-  };
-
-  // ---------- The color picker ----------
-
-  // Figma's color picker, for a stop or point: saturation and brightness,
-  // hue, opacity and the eyedropper. Each move shows at once, over the
-  // canvas too, and goes into the file once it's let go
-  const colorPicker = (anchor, get, set) => {
-    const box = element("div");
-    box.dataset.ligmaGradient = "popover";
-    let hue = toHsv(get()).h;
-    const sb = element("div", { className: "sb", tabIndex: 0 });
-    sb.setAttribute("aria-label", "Saturation and brightness");
-    const sbKnob = sb.appendChild(element("div", { className: "knob" }));
-    const hueBar = element("div", { className: "bar hue", tabIndex: 0 });
-    hueBar.setAttribute("aria-label", "Hue");
-    const hueKnob = hueBar.appendChild(element("div", { className: "knob" }));
-    const alphaBar = element("div", { className: "bar alpha", tabIndex: 0 });
-    alphaBar.setAttribute("aria-label", "Opacity");
-    const alphaFill = alphaBar.appendChild(element("i"));
-    const alphaKnob = alphaBar.appendChild(element("div", { className: "knob" }));
-    const dropper = iconButton(DROPPER, "Pick color", async () => {
-      if (!window.EyeDropper) return;
-      try {
-        const { sRGBHex } = await new window.EyeDropper().open();
-        const color = fromHex(sRGBHex);
-        if (color) {
-          hue = toHsv(color).h;
-          set({ ...get(), ...color }, true);
-        }
-      } catch {}
-    });
-    dropper.hidden = !window.EyeDropper;
-    box.append(sb, element("div", { className: "popbody" }, dropper, element("div", { className: "bars" }, hueBar, alphaBar)));
-
-    const within = (event, node) => {
-      const r = node.getBoundingClientRect();
-      return [clamp((event.clientX - r.left) / r.width, 0, 1), clamp((event.clientY - r.top) / r.height, 0, 1)];
-    };
-    const color = () => get();
-    const hsvNow = () => {
-      const now = toHsv(color());
-      return { ...now, h: now.s > 0 && now.v > 0 ? now.h : hue };
-    };
-    const put = (h, s, v, done) => {
-      hue = h;
-      set({ ...color(), ...fromHsv(h, s, v) }, done);
-    };
-    const bind = (node, apply) => {
-      node.press = (event) => {
-        node.focus({ preventScroll: true });
-        apply(within(event, node), false);
-        drag(event, (event) => apply(within(event, node), false), () => apply(null, true));
-      };
-    };
-    bind(sb, (at, done) => {
-      const { h, s, v } = hsvNow();
-      at ? put(h, at[0], 1 - at[1], done) : put(h, s, v, done);
-    });
-    bind(hueBar, (at, done) => {
-      const { h, s, v } = hsvNow();
-      put(at ? Math.min(at[0], 0.9999) : h, s, v, done);
-    });
-    bind(alphaBar, (at, done) => set({ ...color(), a: at ? Math.round(at[0] * 100) / 100 : color().a ?? 1 }, done));
-    const nudge = (node) => (event) => {
-      const by = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] }[event.key];
-      if (!by) return false;
-      const k = event.shiftKey ? 0.1 : 0.01;
-      const { h, s, v } = hsvNow();
-      if (node === sb) put(h, clamp(s + by[0] * k, 0, 1), clamp(v + by[1] * k, 0, 1), true);
-      else if (node === hueBar) put(clamp(h + by[0] * k, 0, 0.9999), s, v, true);
-      else set({ ...color(), a: clamp(Math.round(((color().a ?? 1) + by[0] * k) * 100) / 100, 0, 1) }, true);
-      return true;
-    };
-    for (const node of [sb, hueBar, alphaBar]) node.key = nudge(node);
-
-    box.show = () => {
-      const { h, s, v } = hsvNow();
-      const c = color();
-      sb.style.background = css({ ...fromHsv(h, 1, 1), a: 1 });
-      sbKnob.style.left = `${s * 100}%`;
-      sbKnob.style.top = `${(1 - v) * 100}%`;
-      sbKnob.style.background = css({ ...c, a: 1 });
-      hueKnob.style.left = `calc(6px + (100% - 12px) * ${h})`;
-      hueKnob.style.background = css({ ...fromHsv(h, 1, 1), a: 1 });
-      alphaFill.style.background = `linear-gradient(90deg, ${css({ ...c, a: 0 })}, ${css({ ...c, a: 1 })})`;
-      alphaKnob.style.left = `calc(6px + (100% - 12px) * ${c.a ?? 1})`;
-      alphaKnob.style.background = css(c);
-    };
-    const pop = {
-      element: box,
-      anchor,
-      show: box.show,
-      closed: () => {
-        if (colorOpen === pop) colorOpen = null;
-      },
-    };
-    openFloat(pop);
-    colorOpen = pop;
-    // Beside the picker, level with what opened it, as Figma's
-    const picker = anchor.closest(PICKER)?.getBoundingClientRect();
-    const at = anchor.getBoundingClientRect();
-    const shell = anchor.closest(PICKER);
-    if (shell) box.style.boxShadow = getComputedStyle(shell).boxShadow;
-    box.show();
-    const width = 240;
-    const left = picker ? (picker.left - width - 8 >= 8 ? picker.left - width - 8 : picker.right + 8) : at.left;
-    place(box, left, at.top - 120);
-    return pop;
-  };
-  let colorOpen = null;
-  // A chit that opens it, or closes it again
-  const chitFor = (what, get, set) => {
-    const chit = element("button", { type: "button", className: "chit" }, element("b"));
-    chit.setAttribute("aria-label", `${what} color`);
-    chit.press = (event) => {
-      event.preventDefault();
-      chit.picks?.();
-      if (closedBy === chit) return;
-      colorPicker(chit, get, set);
-    };
-    chit.show = () => {
-      chit.firstChild.style.background = alphaSplit(get());
-    };
-    return chit;
-  };
-
-  // ---------- The type menu, as Figma's ----------
-
-  const typeMenu = (anchor, options, current, choose) => {
-    const box = element("div");
-    box.dataset.ligmaGradient = "menu";
-    box.setAttribute("role", "menu");
-    for (const option of options) {
-      if (!option) {
-        box.append(element("div", { className: "sep" }));
-        continue;
-      }
-      const [id, text] = option;
-      const item = box.appendChild(element("div", { className: "item" }, element("span", { className: "check" }, id === current ? svg(CHECK) : null), element("span", { textContent: text })));
-      item.setAttribute("role", "menuitemradio");
-      item.setAttribute("aria-checked", String(id === current));
-      item.press = (event) => {
-        event.preventDefault();
-        closeFloat();
-        if (id !== current) choose(id);
-      };
-    }
-    anchor.setAttribute("aria-expanded", "true");
-    openFloat({ element: box, anchor, closed: () => anchor.setAttribute("aria-expanded", "false") });
-    const at = anchor.getBoundingClientRect();
-    place(box, at.left - 8, at.bottom + 4);
-  };
-  const typeSelect = (options, get, choose) => {
-    const label = element("span");
-    const button = element("button", { type: "button", className: "select" }, label, svg(CHEVRON));
-    button.setAttribute("aria-label", "Paint type");
-    button.setAttribute("aria-haspopup", "menu");
-    button.press = (event) => {
-      event.preventDefault();
-      if (closedBy === button) return;
-      typeMenu(button, options, get(), choose);
-    };
-    button.show = () => {
-      label.textContent = options.find((option) => option?.[0] === get())?.[1] ?? "";
-    };
-    return button;
-  };
+  const css = ({ r, g, b }) => `rgb(${Math.round(r * 255)} ${Math.round(g * 255)} ${Math.round(b * 255)})`;
 
   // ---------- Editing ----------
 
-  // The open edit, `{ kind, node, list, index, def, hash, ui }`: `switch`
-  // for one of Figma's gradients, `grain` or `points` for Ligma's. Each
-  // editor's `def` is ahead of the file while something's dragged
+  // While a grainy or multi-point gradient's picker is open, its paint is
+  // one of Figma's gradients, so Figma's own editor, color picker and
+  // canvas handles change it, and Ligma draws what it looks like over the
+  // layer. The image is made once, when the picker closes. A multi-point
+  // one's colors are the stops of that gradient, each point's `pos` its
+  // stop's position
+  //
+  // Each edit is `{ node, list, index, base, def, hash, was, raw, state }`:
+  // `base` what's kept in `OPEN`, `def` that with the paint as it is now,
+  // `hash` and `was` the image it had and what that was made from, and
+  // `state` one of
+  //   open: its picker is
+  //   passive: undone back into, shown until another layer's picked
+  //   baking: its image is being made
+  const edits = new Map();
   let edit = null;
-
-  // Each change puts a new image in, one at a time, the latest winning.
-  // Where the canvas can show it drawn over the layer, that's all a change
-  // does until it's let go. Elsewhere quick small images go in meanwhile
-  const request = (current, def, quick = false) => {
-    current.quick = quick;
-    current.want = def;
-    current.sig = signature(def);
-    pump(current);
-  };
-  const pump = async (current) => {
-    if (current.busy) return;
-    current.busy = true;
-    current.ui?.classList.add("busy");
+  const keyOf = (node, list, index) => `${node.id}:${list}:${index}`;
+  const openOn = (node) => {
     try {
-      while (current.want && !current.ended) {
-        const def = current.want;
-        const sig = signature(def);
-        const quick = current.quick;
-        current.want = null;
-        await putDef(current, def, quick ? PREVIEW : 0);
-        clearTimeout(current.fullTimer);
-        if (quick) {
-          current.fullTimer = setTimeout(() => {
-            if (!current.want && current.sig === sig && !current.ended) {
-              current.quick = false;
-              current.want = def;
-              pump(current);
-            }
-          }, 400);
-        } else {
-          try {
-            api()?.commitUndo();
-          } catch {}
-        }
-      }
-    } catch (error) {
-      api()?.notify(String(error?.message ?? error).includes("too") ? "Couldn't keep the gradient on the layer" : "Couldn't make the gradient, try a smaller grain or layer", { error: true, timeout: 3000 });
-    } finally {
-      current.busy = false;
-      current.ui?.classList.remove("busy");
-    }
-  };
-  const putDef = async (current, def, maxSide) => {
-    const figma = api();
-    const { node, list } = current;
-    if (!figma || node.removed) return false;
-    current.loader ??= makeLoader(figma, node);
-    const hash = await make(figma, node, def, maxSide, current.loader);
-    if (current.ended && !current.flushing) return false;
-    const paints = [...paintsOf(node, list)];
-    const at = current.index;
-    if (paints[at]?.imageHash !== current.hash) return false;
-    const made = madeOn(node);
-    made[hash] = def;
-    paints[at] = { ...paints[at], imageHash: hash };
-    node.setSharedPluginData(PLUGIN, DATA, JSON.stringify(made));
-    node[list] = paints;
-    keepMade(node, made);
-    current.hash = hash;
-    if (!maxSide) {
-      current.fileSig = signature(def);
-      current.fileAt = performance.now();
-    }
-    return true;
-  };
-  const finish = async (current) => {
-    if (!current || current.ended) return;
-    current.ended = true;
-    clearTimeout(current.fullTimer);
-    if (colorOpen || float?.anchor?.closest?.(OURS)) closeFloat();
-    current.ui?.cleanup?.();
-    current.ui?.remove();
-    // A quick image still showing gets its full one
-    if (current.def && current.sig && (current.quick || current.want)) {
-      current.flushing = true;
-      try {
-        while (current.busy) await new Promise((resolve) => setTimeout(resolve, 30));
-        if (current.want || current.quick) await putDef(current, current.want ?? current.def, 0);
-      } catch {}
-    }
-    dropLoader(current.loader);
-    try {
-      api()?.commitUndo();
-    } catch {}
-  };
-
-  // A paint in place of the one at `index`, made from `def`, in one undo
-  // step, keeping its opacity, blend and visibility
-  const replace = async (node, list, index, def, from) => {
-    const figma = api();
-    const loader = makeLoader(figma, node);
-    try {
-      const hash = await make(figma, node, def, 0, loader);
-      const next = [...paintsOf(node, list)];
-      if (signature(next[index]) !== signature(from)) return false;
-      next[index] = imagePaint(hash, from);
-      const made = madeOn(node);
-      made[hash] = def;
-      node.setSharedPluginData(PLUGIN, DATA, JSON.stringify(made));
-      node[list] = next;
-      keepMade(node, made);
-      figma.commitUndo();
-      return true;
+      const raw = node.getSharedPluginData(PLUGIN, OPEN);
+      const data = raw ? JSON.parse(raw) : null;
+      return data?.def ? { ...data, raw } : null;
     } catch {
-      figma.notify("Couldn't make the gradient, try a smaller grain or layer", { error: true, timeout: 3000 });
-      return false;
-    } finally {
-      dropLoader(loader);
+      return null;
     }
   };
-  // Grain switched on for a gradient of Figma's: it becomes a grainy one,
-  // and the picker, on the same paint, shows Ligma's editor
-  const grainOn = (node, list, index) => {
-    const source = paintsOf(node, list)[index];
-    if (!gradient(source)) return;
-    replace(node, list, index, { kind: "grain", paint: strip(source), grain: { ...GRAIN(), on: true }, w: node.width, h: node.height }, source);
+  const canon = (def) => {
+    const color = ({ r, g, b, a = 1 }) => ({ r, g, b, a });
+    const { on, amount, size, seed } = grainOf(def.grain);
+    const rest = { grain: { on, amount, size, seed }, w: def.w, h: def.h, ...(def.pad ? { pad: def.pad } : {}) };
+    if (def.kind === "points") return { kind: "points", points: def.points.map((point) => ({ x: point.x, y: point.y, color: color(point.color) })), blend: def.blend ?? 50, ...rest };
+    const paint = strip(def.paint);
+    return { kind: "grain", paint: { ...paint, gradientStops: paint.gradientStops.map((stop) => ({ position: stop.position, color: color(stop.color) })) }, ...rest };
   };
-  // An open grainy or multi-point gradient made into something else: one
-  // of Figma's gradients, given as its paint, or another of Ligma's, given
-  // as its `def`. The picker then shows that one's editor
-  const become = async (current, next) => {
-    const { node, list, index } = current;
-    // The last change goes in first, so undo steps stay in order
-    while (current.busy) await new Promise((resolve) => setTimeout(resolve, 30));
-    current.want = null;
-    current.quick = false;
-    if (current.ended) return;
-    if (next.kind) {
-      await putDef(current, { ...next, w: node.width, h: node.height }, 0);
-    } else {
-      const paints = [...paintsOf(node, list)];
-      const image = paints[index];
-      if (image?.imageHash !== current.hash) return;
-      paints[index] = { ...next, opacity: image.opacity ?? 1, blendMode: image.blendMode ?? "NORMAL", visible: image.visible !== false };
-      node[list] = paints;
-      keepMade(node, madeOn(node));
-    }
+  const same = (a, b) => signature(canon(a)) === signature(canon(b));
+  const commit = () => {
     try {
       api()?.commitUndo();
     } catch {}
   };
-  // Grain off for a grainy gradient: Figma's own gradient back, as the
-  // editor left it
-  const grainOff = (current) => become(current, { ...current.def.paint });
 
-  // ---------- The grain switch, under Figma's gradient stops ----------
-
-  const switchSection = (current) => {
-    const section = element("div");
-    section.dataset.ligmaGradient = "section";
-    const on = toggle("Grain", () => false, () => grainOn(current.node, current.list, current.index));
-    on.title = "Make the gradient of grains";
-    const top = head(["Grain", element("span", { className: "tag", textContent: "Ligma" })], on);
-    top.style.height = "40px";
-    top.style.margin = "0";
-    section.append(top);
-    section.show = () => on.show();
-    return section;
+  // The gradient a multi-point one's colors are kept in, its line short and
+  // in the middle of the layer, under Ligma's drawing
+  const CARRIER = [0.45, 0.55];
+  const posOf = (i, count) => i / Math.max(1, count - 1);
+  const carrier = (points) => ({
+    type: LINEAR,
+    gradientTransform: transformOf(LINEAR, { from: { x: CARRIER[0], y: 0.5 }, to: { x: CARRIER[1], y: 0.5 }, w: { x: CARRIER[0], y: 0.6 } }),
+    gradientStops: points.map(({ color }, i) => ({ position: posOf(i, points.length), color: { r: color.r, g: color.g, b: color.b, a: color.a ?? 1 } })),
+  });
+  const baseOf = (def) =>
+    def.kind === "points"
+      ? { kind: "points", points: def.points.map(({ x, y }, i) => ({ x, y, pos: posOf(i, def.points.length) })), blend: def.blend ?? 50, grain: grainOf(def.grain) }
+      : { kind: "grain", grain: grainOf(def.grain) };
+  const pointColorAt = (def, x, y) => {
+    const power = 1 + ((100 - (def.blend ?? 50)) / 100) * 5;
+    const weights = def.points.map((point) => Math.pow(((point.x - x) * def.w) ** 2 + ((point.y - y) * def.h) ** 2 + 1e-6, -power / 2));
+    const sum = weights.reduce((p, q) => p + q, 0);
+    return Object.fromEntries(["r", "g", "b", "a"].map((key) => [key, def.points.reduce((total, point, i) => total + (point.color[key] ?? 1) * weights[i], 0) / sum]));
   };
-
-  // ---------- Over the canvas ----------
-
-  // The canvas's view, for what's drawn over it
-  const figmaCanvas = () => {
-    let best = null;
-    let area = 0;
-    for (const canvas of document.querySelectorAll("canvas")) {
-      if (canvas.closest(OURS)) continue;
-      const { width, height } = canvas.getBoundingClientRect();
-      if (width * height > area) [best, area] = [canvas, width * height];
+  // The emptiest place for a point added from Figma's + button
+  const emptiest = (points) => {
+    let best = { x: 0.5, y: 0.5 };
+    let far = -1;
+    for (let i = 1; i < 10; i++) {
+      for (let j = 1; j < 10; j++) {
+        const [x, y] = [i / 10, j / 10];
+        const d = Math.min(...points.map((point) => Math.hypot(point.x - x, point.y - y)));
+        if (d > far + 1e-6) [far, best] = [d, { x, y }];
+      }
     }
     return best;
   };
 
-  // Where the layer's shape is plain enough to draw it over: its own fill,
-  // the top one, on a rectangle, ellipse or empty frame. There, a change
-  // draws at once on a canvas over the layer while its image is made
-  const SHAPES = new Set(["RECTANGLE", "ELLIPSE", "FRAME", "COMPONENT", "INSTANCE"]);
-  const drawable = (current) => {
+  const keep = (current) => {
+    const { node, list, index, base, hash } = current;
+    const raw = JSON.stringify({ list, index, def: base, hash, was: current.was, session: SESSION, at: Date.now() });
+    node.setSharedPluginData(PLUGIN, OPEN, raw);
+    current.raw = raw;
+  };
+  const put = (current, next) => {
     const { node, list, index } = current;
+    const paints = [...paintsOf(node, list)];
+    const was = paints[index];
+    paints[index] = { ...next, opacity: was?.opacity ?? 1, blendMode: was?.blendMode ?? "NORMAL", visible: was?.visible !== false };
+    node[list] = paints;
+  };
+  // How far past its box a layer's stroke goes, corners included
+  const reach = (node) => {
+    if (node.strokeAlign === "INSIDE") return 0;
+    const sides = [node.strokeWeight, node.strokeTopWeight, node.strokeRightWeight, node.strokeBottomWeight, node.strokeLeftWeight].filter((side) => typeof side === "number");
+    return Math.max(0, ...sides) * (node.strokeAlign === "OUTSIDE" ? 2 : 1);
+  };
+  // What it is now, from its paint, or null if that's no gradient
+  const read = (current) => {
+    const { node, list, index, base } = current;
+    const paint = paintsOf(node, list)[index];
+    if (!gradient(paint)) return null;
+    const pad = list === "strokes" ? reach(node) : 0;
+    const size = { w: node.width, h: node.height, ...(pad ? { pad } : {}) };
+    if (base.kind === "grain") return { kind: "grain", paint: strip(paint), grain: base.grain, ...size };
+    const stops = [...paint.gradientStops].sort((p, q) => p.position - q.position);
+    let grew = false;
+    const points = stops.map((stop) => {
+      let point = base.points.find(({ pos }) => Math.abs(pos - stop.position) < 5e-4);
+      if (!point) {
+        point = { ...emptiest(base.points), pos: stop.position };
+        base.points.push(point);
+        grew = true;
+      }
+      return { x: point.x, y: point.y, pos: point.pos, color: { ...stop.color } };
+    });
+    if (grew) keep(current);
+    return { kind: "points", points, blend: base.blend, grain: base.grain, ...size };
+  };
+
+  const track = (node, list, index, data) => {
+    const key = keyOf(node, list, index);
+    let current = edits.get(key);
+    if (!current) {
+      current = { key, node, list, index, state: "open" };
+      edits.set(key, current);
+      current.over = overlay(current);
+      if (edits.size === 1) requestAnimationFrame(tick);
+    }
+    Object.assign(current, data);
+    return current;
+  };
+  const dispose = (current) => {
+    if (edits.get(current.key) === current) edits.delete(current.key);
+    if (edit === current) edit = null;
+    current.state = "done";
+    current.over.root.remove();
+  };
+  // `def` in place of the paint at `index`: an image of Ligma's (`hash`)
+  // whose picker's opening, or one of Figma's gradients
+  const begin = (node, list, index, def, hash = null) => {
+    if (!style.isConnected) document.head.append(style);
+    const current = track(node, list, index, { base: baseOf(def), hash, was: hash ? canon(def) : null, state: "open", openedAt: -1e9 });
+    keep(current);
+    if (hash || def.kind === "points") put(current, def.kind === "points" ? carrier(def.points) : strip(def.paint));
+    current.def = read(current);
+    current.over.draw();
+    return current;
+  };
+  // One left open: undone back into, or by a tab that closed meanwhile
+  const adopt = (node, data, state) => {
+    if (!gradient(paintsOf(node, data.list)[data.index])) {
+      node.setSharedPluginData(PLUGIN, OPEN, "");
+      return null;
+    }
+    const current = track(node, data.list, data.index, { base: data.def, hash: data.hash, was: data.was, raw: data.raw, state });
+    current.def = read(current);
+    return current;
+  };
+  // Grain off: Figma's gradient stays as it is
+  const letGo = (current) => {
+    current.node.setSharedPluginData(PLUGIN, OPEN, "");
+    commit();
+    dispose(current);
+  };
+  // Its picker closed: the image is made and takes the gradient's place,
+  // Ligma's drawing over it until it has
+  const failed = new Set();
+  const close = async (current) => {
+    if (current.state === "baking" || current.state === "done") return;
+    current.state = "baking";
+    const { node, list, index } = current;
+    const figma = api();
+    let loader = null;
     try {
-      if (list !== "fills" || !SHAPES.has(node.type)) return false;
-      if ("children" in node && node.children.length) return false;
-      if (node.type === "ELLIPSE" && node.arcData && (node.arcData.innerRadius > 0 || Math.abs(node.arcData.endingAngle - node.arcData.startingAngle - 2 * Math.PI) > 1e-3)) return false;
-      const paints = paintsOf(node, "fills");
-      if (paints.slice(index + 1).some((paint) => paint.visible !== false && (paint.opacity ?? 1) > 0)) return false;
-      return !paints[index]?.blendMode || ["NORMAL", "PASS_THROUGH"].includes(paints[index].blendMode);
+      const def = figma && read(current);
+      if (!def) return dispose(current);
+      let hash = current.hash;
+      if (!hash || !current.was || !same(def, current.was)) {
+        loader = makeLoader(figma, node);
+        hash = await make(figma, node, def, loader);
+      }
+      if (current.state !== "baking" || node.removed) return;
+      const now = read(current);
+      if (!now) return dispose(current);
+      if (!same(now, def)) {
+        current.state = "passive";
+        dropLoader(loader);
+        loader = null;
+        return close(current);
+      }
+      const paints = [...paintsOf(node, list)];
+      paints[index] = imagePaint(hash, paints[index], def);
+      const made = madeOn(node);
+      made[hash] = canon(def);
+      node.setSharedPluginData(PLUGIN, DATA, JSON.stringify(made));
+      node.setSharedPluginData(PLUGIN, OPEN, "");
+      current.raw = "";
+      node[list] = paints;
+      keepMade(node, made);
+      dropLoader(loader);
+      loader = null;
+      commit();
+      current.state = "shown";
+      setTimeout(() => current.state === "shown" && dispose(current), 150);
     } catch {
-      return false;
+      failed.add(current.key);
+      dispose(current);
+      figma?.notify("Couldn't make the gradient's image, so it's smooth for now. Open its color to try again", { error: true, timeout: 4000 });
+    } finally {
+      dropLoader(loader);
     }
   };
-  const PREVIEW_PIXELS = 320_000;
 
-  // Over the canvas, where the layer is, right after Figma's canvas in the
-  // page, so its panels and the picker stay over it: the live drawing of
-  // the gradient, and handles. `paint(view)` places the handles each frame
-  const overlay = (current, paint) => {
+  // Changes to what Ligma keeps, shown at once and kept once they're done
+  const change = (current, base, done) => {
+    current.base = base;
+    current.def = read(current) ?? current.def;
+    panel.show();
+    if (!done) return;
+    keep(current);
+    commit();
+  };
+  // And to a multi-point one's points, with their colors
+  const setPoints = (current, points) => {
+    current.base = { ...current.base, points: baseOf({ kind: "points", points }).points };
+    put(current, carrier(points));
+    change(current, current.base, true);
+  };
+  const toGrain = (current, type) => {
+    const { def, base } = current;
+    put(current, paintFromPoints(def, type));
+    if (!base.grain.on) return letGo(current);
+    current.def = null;
+    change(current, { kind: "grain", grain: base.grain }, true);
+  };
+  const toPoints = (node, list, index) => {
+    const paint = paintsOf(node, list)[index];
+    if (!gradient(paint)) return;
+    const was = edits.get(keyOf(node, list, index));
+    const points = pointsFrom(paint);
+    begin(node, list, index, { kind: "points", points, blend: 50, grain: was?.base.grain ?? GRAIN(), w: node.width, h: node.height });
+    commit();
+    run();
+  };
+
+  // Every frame an edit's open: what the file says now, drawn if it's new
+  const tick = () => {
+    if (!edits.size) return;
+    requestAnimationFrame(tick);
+    for (const current of [...edits.values()]) {
+      try {
+        const { node, state } = current;
+        if (node.removed) {
+          dispose(current);
+          continue;
+        }
+        if (state !== "shown" && !dragging) {
+          const raw = node.getSharedPluginData(PLUGIN, OPEN);
+          if (raw !== current.raw) {
+            // Undone, redone or changed by someone else
+            const data = openOn(node);
+            if (!data || keyOf(node, data.list, data.index) !== current.key) {
+              dispose(current);
+              continue;
+            }
+            Object.assign(current, { base: data.def, hash: data.hash, was: data.was, raw });
+          }
+          const paint = paintsOf(node, current.list)[current.index];
+          if (!gradient(paint)) {
+            // Made something else in the picker, or removed
+            node.setSharedPluginData(PLUGIN, OPEN, "");
+            dispose(current);
+            continue;
+          }
+          if (current.base.kind === "points" && paint.type !== LINEAR) {
+            toGrain(current, paint.type);
+            continue;
+          }
+        }
+        if (state !== "shown") current.def = read(current) ?? current.def;
+        current.over.draw();
+        if (edit === current) panel.show();
+      } catch {}
+    }
+  };
+
+  // ---------- Over the canvas ----------
+
+  let canvasNow = null;
+  const figmaCanvas = () => {
+    if (canvasNow?.isConnected && canvasNow.clientWidth > 200) return canvasNow;
+    let area = 0;
+    canvasNow = null;
+    for (const canvas of document.querySelectorAll("canvas")) {
+      if (canvas.closest(OURS)) continue;
+      const { width, height } = canvas.getBoundingClientRect();
+      if (width * height > area) [canvasNow, area] = [canvas, width * height];
+    }
+    return canvasNow;
+  };
+  const solid = (paint) => paint?.type === "SOLID" && paint.visible !== false;
+  const topOf = (node) => paintsOf(node, "fills").filter((paint) => paint.visible !== false).at(-1);
+  const bounds = (node) => {
+    try {
+      return node.absoluteRenderBounds ?? null;
+    } catch {
+      return null;
+    }
+  };
+  const covers = (a, b) => a.x <= b.x + 0.5 && a.y <= b.y + 0.5 && a.x + a.width >= b.x + b.width - 0.5 && a.y + a.height >= b.y + b.height - 0.5;
+  const meets = (a, b) => a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+  // What's round the layer: `cuts`, the boxes of layers over it, which show
+  // through Ligma's drawing, `clips`, the frames it's clipped by, and
+  // `under`, the color behind it, for a gradient that's partly clear
+  const surroundings = (node) => {
+    const box = node.absoluteBoundingBox;
+    const [cuts, clips] = [[], []];
+    let under = null;
+    let page = null;
+    if (!box) return { cuts, clips, under, page };
+    const over = (layer) => {
+      if (cuts.length >= 200 || layer.visible === false || layer.name === "Ligma loading") return;
+      const b = bounds(layer);
+      if (b && meets(b, box) && !covers(b, box)) cuts.push(b);
+    };
+    if ("children" in node) node.children.forEach(over);
+    for (let child = node, parent = node.parent; parent && "children" in parent; child = parent, parent = parent.parent) {
+      const at = parent.children.indexOf(child);
+      parent.children.slice(at + 1).forEach(over);
+      for (let i = at - 1; !under && i >= Math.max(0, at - 200); i--) {
+        const below = parent.children[i];
+        const top = below.visible !== false && ["RECTANGLE", "FRAME"].includes(below.type) && topOf(below);
+        const b = top && solid(top) && (top.opacity ?? 1) === 1 && bounds(below);
+        if (b && covers(b, box)) under = top.color;
+      }
+      if (parent.type === "PAGE") {
+        page = parent;
+        under ??= parent.backgrounds?.find(solid)?.color;
+        break;
+      }
+      const top = topOf(parent);
+      if (!under && solid(top)) under = top.color;
+      if (parent.clipsContent && parent.absoluteBoundingBox) clips.push(parent.absoluteBoundingBox);
+    }
+    return { cuts, clips, under, page };
+  };
+
+  // Ligma's drawing over the layer, right after Figma's canvas in the page,
+  // so its panels stay over it, with holes where Figma draws its handles.
+  // Figma's canvas still gets every press but those on a multi-point's
+  const overlay = (current) => {
+    const { node } = current;
     const root = element("div");
     root.dataset.ligmaGradient = "handles";
-    const live = root.appendChild(element("canvas", { className: "preview" }));
-    live.hidden = true;
-    const NS = "http://www.w3.org/2000/svg";
-    const lines = root.appendChild(document.createElementNS(NS, "svg"));
+    const live = root.appendChild(element("canvas"));
+    const context = live.getContext("2d");
+    const block = root.appendChild(element("div", { className: "block" }));
+    const marks = [];
     let view = null;
-    const look = () => {
-      const figma = api();
-      const canvas = figmaCanvas();
-      if (!figma || !canvas || current.node.removed) return null;
-      const rect = canvas.getBoundingClientRect();
-      return { canvas, rect, bounds: figma.viewport.bounds, zoom: figma.viewport.zoom, t: current.node.absoluteTransform, W: current.node.width, H: current.node.height };
-    };
-    // A point of the layer's box, 0 to 1, on the screen, from the canvas's
+    let drawn = "";
+    let round = null;
+    let shape = null;
+
+    // From the layer's box, 0 to 1, to the screen, from the canvas's
     // corner, and back
     const toScreen = ({ x, y }) => {
-      const { bounds, zoom, t, W, H } = view;
-      const [[a, c, e], [b, d, f]] = t;
-      return [(a * x * W + c * y * H + e - bounds.x) * zoom, (b * x * W + d * y * H + f - bounds.y) * zoom];
+      const { m, W, H } = view;
+      return [m[0] * x * W + m[2] * y * H + m[4], m[1] * x * W + m[3] * y * H + m[5]];
     };
     const fromScreen = (sx, sy) => {
-      const { bounds, zoom, t, W, H } = view;
-      const [[a, c, e], [b, d, f]] = t;
-      const [ax, ay] = [bounds.x + sx / zoom, bounds.y + sy / zoom];
-      const det = a * d - b * c || 1;
-      return { x: (d * (ax - e) - c * (ay - f)) / det / W, y: (a * (ay - f) - b * (ax - e)) / det / H };
+      const { m, W, H } = view;
+      const [dx, dy] = [sx - m[4], sy - m[5]];
+      const det = m[0] * m[3] - m[1] * m[2] || 1;
+      return { x: (m[3] * dx - m[2] * dy) / det / W, y: (m[0] * dy - m[1] * dx) / det / H };
     };
-    const pointer = (event) => [event.clientX - view.rect.left, event.clientY - view.rect.top];
 
-    // The live drawing, kept until the file shows the same
-    let drawn = "";
-    const drawLive = () => {
-      const now = signature(current.def);
-      const settled = current.fileSig === now && !current.busy && !current.want && !dragging && performance.now() - (current.fileAt ?? 0) > 150;
-      if (!current.drawing || settled || !drawable(current)) {
-        current.drawing = false;
-        live.hidden = true;
-        return;
+    // Figma's handles, as it draws them: the line, a dot at each end, and
+    // each stop in a box beside the line, or outside an angular one's ring
+    const holes = (def) => {
+      const path = new Path2D();
+      const handles = handlesOf(def.paint);
+      const [from, to, w] = [handles.from, handles.to, handles.w].map(toScreen);
+      const linear = def.paint.type === LINEAR;
+      const dot = ([x, y], r) => {
+        path.moveTo(x + r, y);
+        path.arc(x, y, r, 0, 7);
+      };
+      const box = ([x, y], [nx, ny]) => {
+        const at = (n, t) => [x + nx * n - ny * t, y + ny * n + nx * t];
+        [at(2, -3), at(2, 3), at(6, 3), at(6, 13), at(30, 13), at(30, -13), at(6, -13), at(6, -3)].forEach(([px, py], i) => (i ? path.lineTo(px, py) : path.moveTo(px, py)));
+        path.closePath();
+      };
+      const length = Math.hypot(to[0] - from[0], to[1] - from[1]) || 1;
+      const normal = [(to[1] - from[1]) / length, -(to[0] - from[0]) / length];
+      [[from, 1.5], [to, 1.5], [to, -1.5], [from, -1.5]].forEach(([[x, y], k], i) => path[i ? "lineTo" : "moveTo"](x + normal[0] * k, y + normal[1] * k));
+      path.closePath();
+      dot(from, 5);
+      dot(to, 5);
+      if (!linear) dot(w, 5);
+      let ring = null;
+      if (def.paint.type === "GRADIENT_ANGULAR") {
+        const [ux, uy, vx, vy] = [to[0] - from[0], to[1] - from[1], w[0] - from[0], w[1] - from[1]];
+        const turn = Math.sign(ux * vy - uy * vx) || 1;
+        ring = new Path2D();
+        for (let i = 0; i <= 90; i++) {
+          const a = (i / 90) * 2 * Math.PI;
+          ring.lineTo(from[0] + ux * Math.cos(a) + vx * Math.sin(a), from[1] + uy * Math.cos(a) + vy * Math.sin(a));
+        }
+        for (const { position } of def.paint.gradientStops) {
+          const a = position * 2 * Math.PI;
+          const [tx, ty] = [(-ux * Math.sin(a) + vx * Math.cos(a)) * turn, (-uy * Math.sin(a) + vy * Math.cos(a)) * turn];
+          const size = Math.hypot(tx, ty) || 1;
+          box([from[0] + ux * Math.cos(a) + vx * Math.sin(a), from[1] + uy * Math.cos(a) + vy * Math.sin(a)], [ty / size, -tx / size]);
+        }
+      } else for (const { position } of def.paint.gradientStops) box([from[0] + (to[0] - from[0]) * position, from[1] + (to[1] - from[1]) * position], normal);
+      return { path, ring };
+    };
+
+    // The layer's paints from the bottom up, those Ligma can draw
+    const stack = () => {
+      const { list, index, def } = current;
+      const all = [];
+      paintsOf(node, list).forEach((paint, i) => {
+        const opacity = (paint.opacity ?? 1) * (node.opacity ?? 1);
+        if (paint.visible === false || opacity === 0) return;
+        if (i === index) all.push({ def, opacity, own: true });
+        else if (paint.type === "SOLID") all.push({ color: paint.color, opacity });
+        else if (gradient(paint)) all.push({ def: { kind: "grain", paint: strip(paint), w: def.w, h: def.h }, opacity });
+        else {
+          const made = defOf(node, paint);
+          if (made) all.push({ def: made, opacity });
+        }
+      });
+      const own = all.findIndex((each) => each.own);
+      if (own < 0) return [];
+      const colors = def.kind === "points" ? def.points : def.paint.gradientStops;
+      return all[own].opacity === 1 && colors.every(({ color }) => (color.a ?? 1) === 1) ? all.slice(own) : [{ color: round.under ?? { r: 1, g: 1, b: 1 } }, ...all];
+    };
+
+    const draw = () => {
+      const figma = api();
+      const canvas = figmaCanvas();
+      const { def } = current;
+      if (!figma || !canvas || !def) return;
+      if (root.previousElementSibling !== canvas) canvas.after(root);
+      const now = performance.now();
+      if (!round || now - round.at > 1000) {
+        round = { at: now, ...surroundings(node) };
+        shape = null;
       }
-      const { zoom, t, W, H, bounds } = view;
-      const [[a, c, e], [b, d, f]] = t;
-      const node = current.node;
-      const screenW = Math.hypot(a, b) * W * zoom * devicePixelRatio;
-      const screenH = Math.hypot(c, d) * H * zoom * devicePixelRatio;
-      const fine = grainOf(current.def.grain).on ? 2 : 1;
-      const scale = Math.min(fine, Math.sqrt(PREVIEW_PIXELS / Math.max(1, screenW * screenH)));
-      const pw = clamp(Math.round(screenW * scale), 2, 4096);
-      const ph = clamp(Math.round(screenH * scale), 2, 4096);
-      const key = `${now}:${pw}:${ph}`;
+      const rect = canvas.getBoundingClientRect();
+      const { x, y } = figma.viewport.bounds;
+      const { zoom } = figma.viewport;
+      const [[a, c, e], [b, d, f]] = node.absoluteTransform;
+      const { width: W, height: H } = node;
+      view = { rect, zoom, x, y, W, H, m: [a * zoom, b * zoom, c * zoom, d * zoom, (e - x) * zoom, (f - y) * zoom] };
+      const ratio = devicePixelRatio;
+      const grow = def.pad ?? 0;
+      const corners = [[-grow / W, -grow / H], [1 + grow / W, -grow / H], [-grow / W, 1 + grow / H], [1 + grow / W, 1 + grow / H]].map(([x, y]) => toScreen({ x, y }));
+      const x0 = Math.max(0, Math.floor(Math.min(...corners.map((p) => p[0])) * ratio));
+      const y0 = Math.max(0, Math.floor(Math.min(...corners.map((p) => p[1])) * ratio));
+      const width = Math.min(Math.ceil(rect.width * ratio), Math.ceil(Math.max(...corners.map((p) => p[0])) * ratio)) - x0;
+      const height = Math.min(Math.ceil(rect.height * ratio), Math.ceil(Math.max(...corners.map((p) => p[1])) * ratio)) - y0;
+      const paints = stack();
+      live.hidden = width < 1 || height < 1 || !paints.length || round.page?.id !== figma.currentPage.id;
+      const key = JSON.stringify([rect.left, rect.top, rect.width, rect.height, view.m, W, H, paints, round.cuts, round.clips, current.state === "open", current.list]);
       if (key !== drawn) {
         drawn = key;
-        if (live.width !== pw || live.height !== ph) Object.assign(live, { width: pw, height: ph });
-        live.getContext("2d").putImageData(new ImageData(draw({ ...current.def, w: W, h: H }, pw, ph), pw, ph), 0, 0);
+        Object.assign(root.style, { left: `${rect.left}px`, top: `${rect.top}px`, width: `${rect.width}px`, height: `${rect.height}px` });
+        placeMarks();
+        if (!live.hidden) {
+          // A pixel of the drawing to the layer's box
+          const [o, px, py] = [fromScreen(x0 / ratio, y0 / ratio), fromScreen((x0 + 1) / ratio, y0 / ratio), fromScreen(x0 / ratio, (y0 + 1) / ratio)];
+          const u = [px.x - o.x, py.x - o.x, o.x];
+          const v = [px.y - o.y, py.y - o.y, o.y];
+          const painted = paintAll(paints, width, height, u, v, Math.hypot(u[0], u[1]));
+          if (live.width !== width || live.height !== height) Object.assign(live, { width, height });
+          Object.assign(live.style, { left: `${x0 / ratio}px`, top: `${y0 / ratio}px`, width: `${width / ratio}px`, height: `${height / ratio}px` });
+          context.setTransform(1, 0, 0, 1, 0, 0);
+          context.globalCompositeOperation = "source-over";
+          context.clearRect(0, 0, width, height);
+          context.save();
+          const screen = () => context.setTransform(ratio, 0, 0, ratio, -x0, -y0);
+          const boxPath = (boxes) => {
+            const path = new Path2D();
+            for (const box of boxes) path.rect((box.x - x) * zoom, (box.y - y) * zoom, box.width * zoom, box.height * zoom);
+            return path;
+          };
+          screen();
+          for (const box of round.clips) context.clip(boxPath([box]));
+          if (!shape) {
+            shape = { path: new Path2D(), rule: "nonzero" };
+            const outline = (name) => {
+              let parts = [];
+              try {
+                parts = node[name] ?? [];
+              } catch {}
+              const path = new Path2D();
+              for (const { data } of parts) path.addPath(new Path2D(data));
+              return parts.length ? { path, rule: parts.some((part) => part.windingRule === "EVENODD") ? "evenodd" : "nonzero" } : null;
+            };
+            const inner = outline("fillGeometry");
+            if (current.list === "strokes") {
+              // Figma gives an inside or outside stroke at twice its width, on
+              // both sides of the edge
+              shape = { ...(outline("strokeGeometry") ?? shape), side: inner && node.strokeAlign !== "CENTER" ? node.strokeAlign : null, inner };
+            } else if (inner) shape = inner;
+            else shape.path.rect(0, 0, W, H);
+          }
+          context.transform(...view.m);
+          if (shape.side === "INSIDE") context.clip(shape.inner.path, shape.inner.rule);
+          if (shape.side === "OUTSIDE") {
+            const outside = new Path2D();
+            outside.rect(-1e5, -1e5, 2e5 + W, 2e5 + H);
+            outside.addPath(shape.inner.path);
+            context.clip(outside, "evenodd");
+          }
+          context.fill(shape.path, shape.rule);
+          // Half a pixel past the edge where it's partly clear, so Figma's
+          // smooth one doesn't show round it
+          if (paints[0].color) {
+            context.lineWidth = 1 / (Math.hypot(view.m[0], view.m[1]) * ratio);
+            context.stroke(shape.path);
+          }
+          context.setTransform(1, 0, 0, 1, 0, 0);
+          context.globalCompositeOperation = "source-in";
+          context.drawImage(painted, 0, 0);
+          screen();
+          context.globalCompositeOperation = "destination-out";
+          context.fill(boxPath(round.cuts));
+          if (def.kind === "grain" && current.state === "open") {
+            const { path, ring } = holes(def);
+            context.fill(path);
+            context.lineWidth = 3;
+            if (ring) context.stroke(ring);
+          }
+          context.restore();
+        }
       }
-      const fill = paintsOf(node, current.list)[current.index];
-      let radius = "0";
-      try {
-        radius = node.type === "ELLIPSE" ? "50%" : ["topLeftRadius", "topRightRadius", "bottomRightRadius", "bottomLeftRadius"].map((key) => `${node[key] ?? 0}px`).join(" ");
-      } catch {}
-      Object.assign(live.style, {
-        width: `${W}px`,
-        height: `${H}px`,
-        borderRadius: radius,
-        opacity: String((fill?.opacity ?? 1) * (node.opacity ?? 1)),
-        transform: `matrix(${a * zoom}, ${b * zoom}, ${c * zoom}, ${d * zoom}, ${(e - bounds.x) * zoom}, ${(f - bounds.y) * zoom})`,
-      });
-      live.hidden = false;
     };
 
-    let frame = 0;
-    const tick = () => {
-      frame = requestAnimationFrame(tick);
-      view = look();
-      if (!view) return;
-      if (root.previousElementSibling !== view.canvas) view.canvas.after(root);
-      Object.assign(root.style, { left: `${view.rect.left}px`, top: `${view.rect.top}px`, width: `${view.rect.width}px`, height: `${view.rect.height}px` });
-      drawLive();
-      paint();
+    // A multi-point one's points, dragged on the canvas as in the pad
+    const placeMarks = () => {
+      const { def } = current;
+      const points = def.kind === "points" && current.state === "open" ? def.points : [];
+      block.hidden = !points.length;
+      if (points.length) {
+        const [p, q] = [toScreen({ x: CARRIER[0], y: 0.5 }), toScreen({ x: CARRIER[1], y: 0.5 })];
+        Object.assign(block.style, { left: `${Math.min(p[0], q[0]) - 32}px`, top: `${Math.min(p[1], q[1]) - 32}px`, width: `${Math.abs(p[0] - q[0]) + 64}px`, height: `${Math.abs(p[1] - q[1]) + 64}px` });
+      }
+      fitMarks(marks, root, points.length, (event) => {
+        const p = fromScreen(event.clientX - view.rect.left, event.clientY - view.rect.top);
+        return [p.x, p.y];
+      });
+      points.forEach((point, i) => {
+        const [x, y] = toScreen(point);
+        Object.assign(marks[i].style, { left: `${x}px`, top: `${y}px`, background: css(point.color) });
+      });
     };
-    frame = requestAnimationFrame(tick);
     return {
       root,
-      lines,
-      NS,
-      toScreen,
-      fromScreen,
-      pointer,
-      ready: () => !!view,
-      cleanup: () => {
-        cancelAnimationFrame(frame);
-        root.remove();
+      marks,
+      draw: () => {
+        try {
+          draw();
+        } catch (error) {
+          if (!overlay.warned) console.warn("Ligma gradients:", error);
+          overlay.warned = true;
+          live.hidden = true;
+        }
       },
     };
   };
-  const svgEl = (over, name, className) => {
-    const node = document.createElementNS(over.NS, name);
-    node.setAttribute("class", className);
-    over.lines.append(node);
-    return node;
-  };
-  const setLine = (line, [x1, y1], [x2, y2]) => {
-    line.setAttribute("x1", String(x1));
-    line.setAttribute("y1", String(y1));
-    line.setAttribute("x2", String(x2));
-    line.setAttribute("y2", String(y2));
-  };
-  // The nearest of the 45° turns from `anchor` to `[x, y]`, on screen, as
-  // Shift snaps Figma's handles
-  const snap = (anchor, [x, y]) => {
-    const [dx, dy] = [x - anchor[0], y - anchor[1]];
-    const angle = Math.round(Math.atan2(dy, dx) / (Math.PI / 4)) * (Math.PI / 4);
-    const length = Math.hypot(dx, dy);
-    return [anchor[0] + Math.cos(angle) * length, anchor[1] + Math.sin(angle) * length];
-  };
 
-  // Changes show at once in the editor and over the canvas, and go into
-  // the file as an image once they're let go
-  const changer = (current, section) => (next, done) => {
-    current.def = next;
-    section.show();
-    colorOpen?.show();
-    if (drawable(current)) {
-      current.drawing = true;
-      if (done) request(current, next, false);
-    } else if (done) request(current, next, false);
-    else if (performance.now() - (current.liveAt ?? 0) > 250) {
-      current.liveAt = performance.now();
-      request(current, next, true);
+  // ---------- A multi-point's points ----------
+
+  let picked = 0;
+  // Figma's row for it is picked too, which its color picker follows
+  const pick = (i) => {
+    picked = i;
+    press(stopRows()[i]);
+    panel.show();
+  };
+  const movePoint = (i, [x, y], done = false) => {
+    const { base, def } = edit;
+    const pos = def.points[i]?.pos;
+    change(edit, { ...base, points: base.points.map((point) => (point.pos === pos ? { ...point, x: clamp(x, 0, 1), y: clamp(y, 0, 1) } : point)) }, done);
+  };
+  const removePoint = () => {
+    if (edit.def.points.length > 2) setPoints(edit, edit.def.points.filter((_, i) => i !== picked));
+  };
+  const pointKeys = (event) => {
+    if (!edit || edit.def.kind !== "points") return false;
+    if (event.key === "Delete" || event.key === "Backspace") {
+      removePoint();
+      return true;
     }
+    const by = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[event.key];
+    const point = edit.def.points[picked];
+    if (!by || !point) return false;
+    const k = event.shiftKey ? 10 : 1;
+    movePoint(picked, [point.x + (by[0] * k) / edit.def.w, point.y + (by[1] * k) / edit.def.h], true);
+    return true;
   };
-
-  // The grain's switch, its controls and Shuffle, for both editors.
-  // `off()` for a grainy gradient, which grain off turns back into Figma's
-  const grainPart = (current, change, off = null) => {
-    const get = () => grainOf(current.def.grain);
-    const put = (grain, done) => change({ ...current.def, grain }, done);
-    const grainSwitch = toggle("Grain", () => get().on, (value) => (off && !value ? off() : put({ ...get(), on: value }, true)));
-    const amount = slider("Amount", { min: 0, max: 100, unit: "%", def: 100 }, () => get().amount, (value, done) => put({ ...get(), amount: value }, done));
-    const size = slider("Size", { min: 0.1, max: 4, step: 0.05, unit: "px", def: 0.25 }, () => get().size, (value, done) => put({ ...get(), size: value }, done));
-    const shuffle = iconButton(SHUFFLE, "Shuffle grain", () => put({ ...get(), seed: (Math.random() * 2 ** 31) | 0 }, true));
-    const top = head(["Grain", element("span", { className: "tag", textContent: "Ligma" })], shuffle, grainSwitch);
-    const part = element("div", { className: "grain" }, top, amount, size);
-    part.show = () => {
-      const on = get().on;
-      grainSwitch.show();
-      shuffle.hidden = amount.hidden = size.hidden = !on;
-      amount.show();
-      size.show();
-    };
-    return part;
-  };
-
-  // A row of a stop or point, as Figma's: its chit, hex and opacity, and a
-  // button to remove it, with `lead` before them
-  const colorFields = (what, get, set, wide) => {
-    const chit = chitFor(what, get, set);
-    const hexField = field(
-      "hex",
-      `${what} color`,
-      () => hex(get()),
-      (text) => {
-        const color = fromHex(text);
-        if (!color) return false;
-        set({ ...get(), ...color }, true);
-        return true;
+  // A press on a point picks it and drags it, and a second one opens
+  // Figma's color picker for its color
+  let lastPress = { i: -1, at: 0 };
+  const grab = (event, i, toPoint) => {
+    const twice = lastPress.i === i && performance.now() - lastPress.at < 400;
+    lastPress = { i: twice ? -1 : i, at: performance.now() };
+    if (picked !== i || pickedRow() !== i) pick(i);
+    const [x, y] = [event.clientX, event.clientY];
+    let away = false;
+    drag(
+      event,
+      (event) => {
+        if (!away && Math.hypot(event.clientX - x, event.clientY - y) < 2) return;
+        away = true;
+        movePoint(i, toPoint(event));
+      },
+      () => {
+        if (away) movePoint(i, [edit.def.points[i].x, edit.def.points[i].y], true);
+        else if (twice) openColor(i);
       },
     );
-    const alpha = field(
-      "alpha",
-      `${what} opacity`,
-      () => String(Math.round((get().a ?? 1) * 100)),
-      (text) => {
-        const value = Number.parseFloat(text);
-        if (!Number.isFinite(value)) return false;
-        set({ ...get(), a: clamp(value, 0, 100) / 100 }, true);
-        return true;
-      },
-      1,
-    );
-    const combo = element("div", { className: wide ? "combo wide" : "combo" }, chit, hexField, alpha, element("span", { className: "pct", textContent: "%" }));
-    combo.chit = chit;
-    combo.show = () => {
-      chit.show();
-      hexField.show();
-      alpha.show();
-    };
-    return combo;
+  };
+  const fitMarks = (marks, parent, count, toPoint) => {
+    while (marks.length < count) {
+      const mark = parent.appendChild(element("div", { className: "pt", tabIndex: -1 }));
+      mark.press = (event) => {
+        mark.focus({ preventScroll: true });
+        grab(event, marks.indexOf(mark), toPoint);
+      };
+      mark.key = pointKeys;
+      marks.push(mark);
+    }
+    while (marks.length > count) marks.pop().remove();
+    marks.forEach((mark, i) => mark.classList.toggle("on", i === picked));
   };
 
-  // ---------- The gradient editor, for a grainy gradient ----------
+  // ---------- In Figma's gradient editor ----------
 
-  const TYPE_OPTIONS = [
-    ["GRADIENT_LINEAR", "Linear"],
-    ["GRADIENT_RADIAL", "Radial"],
-    ["GRADIENT_ANGULAR", "Angular"],
-    ["GRADIENT_DIAMOND", "Diamond"],
-  ];
-  const ALL_TYPES = [...TYPE_OPTIONS, null, ["POINTS", "Multi-point"]];
-  // The color a gradient has at `at`, 0 to 1, between its stops
-  const stopColorAt = (stops, at) => {
-    const sorted = [...stops].sort((p, q) => p.position - q.position);
-    let k = 0;
-    while (k < sorted.length - 1 && sorted[k + 1].position < at) k++;
-    const [s0, s1] = [sorted[k], sorted[Math.min(sorted.length - 1, k + 1)]];
-    const w = s1.position > s0.position ? clamp((at - s0.position) / (s1.position - s0.position), 0, 1) : 0;
-    return Object.fromEntries(["r", "g", "b", "a"].map((key) => [key, (s0.color[key] ?? 1) + ((s1.color[key] ?? 1) - (s0.color[key] ?? 1)) * w]));
-  };
-  const rampCss = (stops) => `linear-gradient(90deg, ${[...stops].sort((p, q) => p.position - q.position).map((stop) => `${css(stop.color)} ${stop.position * 100}%`).join(", ")})`;
-  const RAMP = 208;
-
-  const gradientSection = (current) => {
-    const section = element("div", { className: "editor" });
+  // What Ligma adds to it: grain under the stops, and for a multi-point
+  // gradient the pad of its points in place of the ramp. `at` is the paint
+  // its picker's open for
+  const panel = (() => {
+    let at = null;
+    let shown = "";
+    const get = () => edit?.base.grain ?? GRAIN();
+    const set = (grain, done) => edit && change(edit, { ...edit.base, grain }, done);
+    const toggle = element("button", { type: "button", className: "switch" });
+    toggle.setAttribute("role", "switch");
+    toggle.setAttribute("aria-label", "Grain");
+    toggle.addEventListener("click", () => {
+      if (!edit) {
+        const paint = at && paintsOf(at.node, at.list)[at.index];
+        if (!gradient(paint)) return;
+        edit = begin(at.node, at.list, at.index, { kind: "grain", paint: strip(paint), grain: { ...GRAIN(), on: true }, w: at.node.width, h: at.node.height });
+        commit();
+      } else if (edit.base.kind === "grain") letGo(edit);
+      else set({ ...get(), on: !get().on }, true);
+      show();
+    });
+    const amount = slider("Amount", { min: 0, max: 100, unit: "%", def: 100 }, () => get().amount, (value, done) => set({ ...get(), amount: value }, done));
+    const size = slider("Size", { min: 0.1, max: 4, step: 0.05, unit: "px", def: 0.25 }, () => get().size, (value, done) => set({ ...get(), size: value }, done));
+    const shuffle = element("button", { type: "button", className: "icon", title: "Shuffle grain", innerHTML: SHUFFLE });
+    shuffle.setAttribute("aria-label", "Shuffle grain");
+    shuffle.addEventListener("click", () => set({ ...get(), seed: (Math.random() * 2 ** 31) | 0 }, true));
+    const blend = slider("Blend", { min: 0, max: 100, def: 50 }, () => edit?.base.blend ?? 50, (value, done) => edit && change(edit, { ...edit.base, blend: value }, done));
+    const title = element("span", { className: "title" }, "Grain", element("span", { className: "tag", textContent: "Ligma" }));
+    const section = element("div", {}, blend, element("div", { className: "head" }, title, element("div", { className: "end" }, shuffle, toggle)), amount, size);
     section.dataset.ligmaGradient = "section";
-    let picked = 0;
-    const def = () => current.def;
-    const change = changer(current, section);
-    const stops = () => def().paint.gradientStops;
-    const W = () => def().w;
-    const H = () => def().h;
-    const withPaint = (paint) => ({ ...def(), paint });
-    const withStops = (list) => withPaint({ ...def().paint, gradientStops: list });
-    const withStop = (i, stop) => withStops(stops().map((each, j) => (j === i ? stop : each)));
-    const setHandles = (handles, done) => {
-      current.handles = handles;
-      change(withPaint({ ...def().paint, gradientTransform: transformOf(def().paint.type, handles) }), done);
-    };
-    const pick = (i) => {
-      picked = i;
-      if (colorOpen) closeFloat();
-      section.show();
-    };
-    const addAt = (position) => {
-      picked = stops().length;
-      change(withStops([...stops(), { position, color: stopColorAt(stops(), position) }]), true);
-    };
-    const remove = (i = picked) => {
-      if (stops().length <= 2) return;
-      if (colorOpen) closeFloat();
-      change(withStops(stops().filter((_, j) => j !== i)), true);
-    };
-    const keys = (event) => {
-      if (event.key === "Delete" || event.key === "Backspace") {
-        remove();
-        return true;
-      }
-      const by = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
-      if (!by) return false;
-      const stop = stops()[picked];
-      change(withStop(picked, { ...stop, position: clamp(Math.round((stop.position + by * (event.shiftKey ? 0.1 : 0.01)) * 1000) / 1000, 0, 1) }), true);
-      return true;
-    };
 
-    // Its type, and Flip and Rotate, as Figma's
-    const type = typeSelect(
-      ALL_TYPES,
-      () => def().paint.type,
-      (next) => {
-        if (next === "POINTS") {
-          become(current, { kind: "points", points: pointsFrom(def().paint), blend: 50, grain: def().grain });
-          return;
-        }
-        const was = current.handles;
-        // A linear one's start becomes the others' center, as in Figma
-        const handles = { ...was, w: square(was.from, was.to, next === LINEAR ? 1 : Math.abs(ratioOf(was, W(), H())) || 1, W(), H()) };
-        current.handles = handles;
-        change(withPaint({ ...def().paint, type: next, gradientTransform: transformOf(next, handles) }), true);
-      },
-    );
-    const flip = iconButton(FLIP, "Flip gradient", () => change(withStops(stops().map((stop) => ({ ...stop, position: 1 - stop.position }))), true));
-    const rotate = iconButton(ROTATE, "Rotate gradient", () => {
-      const { from, to, w } = current.handles;
-      const center = def().paint.type === LINEAR ? { x: (from.x + to.x) / 2, y: (from.y + to.y) / 2 } : from;
-      const turn = (p) => {
-        const [dx, dy] = [(p.x - center.x) * W(), (p.y - center.y) * H()];
-        return { x: center.x - dy / W(), y: center.y + dx / H() };
-      };
-      setHandles({ from: turn(from), to: turn(to), w: turn(w) }, true);
-    });
-    const typeRow = element("div", { className: "typerow" }, type, element("div", { className: "actions" }, flip, rotate));
-
-    // The stops above a ramp of the gradient: press the ramp to add one,
-    // drag one along it to move it
-    const control = element("div", { className: "gctl", tabIndex: 0 });
-    control.setAttribute("aria-label", "Gradient stops");
-    const ramp = control.appendChild(element("div", { className: "ramp" }, element("div")));
-    const holders = [];
-    const positionAt = (event) => {
-      const box = ramp.getBoundingClientRect();
-      return Math.round(clamp((event.clientX - box.left) / box.width, 0, 1) * 1000) / 1000;
-    };
-    control.press = (event) => {
-      control.focus({ preventScroll: true });
-      const hit = event.target.closest?.(".holder");
-      if (hit) pick(holders.indexOf(hit));
-      else addAt(positionAt(event));
-      const [i, x] = [picked, event.clientX];
-      let away = !hit;
-      let dragged = false;
-      drag(
-        event,
-        (event) => {
-          if (!away && Math.abs(event.clientX - x) < 3) return;
-          away = dragged = true;
-          let position = positionAt(event);
-          if (event.shiftKey) position = Math.round(position * 10) / 10;
-          change(withStop(i, { ...stops()[i], position }), false);
-        },
-        () => dragged && change(def(), true),
-      );
-    };
-    control.key = keys;
-
-    // Then a row for each, in order, as Figma lists them
-    const add = iconButton(PLUS, "Add gradient stop", () => {
-      const sorted = [...stops()].sort((p, q) => p.position - q.position);
-      const at = sorted.indexOf(stops()[picked]);
-      const [p, q] = at < sorted.length - 1 ? [sorted[at], sorted[at + 1]] : [sorted[at - 1], sorted[at]];
-      addAt(Math.round(((p.position + q.position) / 2) * 1000) / 1000);
-    });
-    const list = element("div");
-    const rows = [];
-    const stopRow = () => {
-      const row = element("div", { className: "srow", tabIndex: -1 });
-      const index = () => row.index;
-      const position = field(
-        "field",
-        "Gradient stop position",
-        () => `${Math.round(stops()[index()].position * 100)}%`,
-        (text) => {
-          const value = Number.parseFloat(text);
-          if (!Number.isFinite(value)) return false;
-          change(withStop(index(), { ...stops()[index()], position: clamp(value, 0, 100) / 100 }), true);
-          return true;
-        },
-        1,
-      );
-      const color = colorFields(
-        "Gradient stop",
-        () => stops()[index()].color,
-        (next, done) => change(withStop(index(), { ...stops()[index()], color: next }), done),
-      );
-      const drop = iconButton(MINUS, "Delete gradient stop", () => remove(index()));
-      row.append(position, color, drop);
-      color.chit.picks = () => picked !== index() && pick(index());
-      row.press = (event) => {
-        if (event.target === row) {
-          row.focus({ preventScroll: true });
-          event.preventDefault();
-        }
-        if (picked !== index()) pick(index());
-      };
-      row.addEventListener("focusin", () => picked !== index() && pick(index()));
-      row.key = keys;
-      row.show = () => {
-        row.classList.toggle("on", index() === picked);
-        position.show();
-        color.show();
-        drop.disabled = stops().length <= 2;
-      };
-      return row;
-    };
-
-    const grain = grainPart(current, change, () => grainOff(current));
-    section.append(typeRow, control, head("Stops", add), list, grain);
-
-    // On the canvas, as Figma's: a line from start to end, the stops along
-    // it as diamonds, and the width handle of the types that have one
-    const over = overlay(current, () => {
-      const handles = current.handles;
-      const [from, to, w] = [handles.from, handles.to, handles.w].map(over.toScreen);
-      setLine(line, from, to);
-      setLine(hit, from, to);
-      const linear = def().paint.type === LINEAR;
-      widthLine.style.display = linear ? "none" : "";
-      ends[2].hidden = linear;
-      if (!linear) setLine(widthLine, from, w);
-      [from, to, w].forEach(([x, y], i) => Object.assign(ends[i].style, { left: `${x}px`, top: `${y}px` }));
-      ends.forEach((end, i) => end.classList.toggle("on", held === i));
-      // Each stop beside the line, on its left, as Figma draws them
-      const length = Math.hypot(to[0] - from[0], to[1] - from[1]) || 1;
-      const [nx, ny] = [(to[1] - from[1]) / length, -(to[0] - from[0]) / length];
-      while (diamonds.length < stops().length) {
-        const diamond = over.root.appendChild(element("div", { className: "stop", tabIndex: -1 }));
-        diamond.press = (event) => {
-          diamond.focus({ preventScroll: true });
-          pick(diamonds.indexOf(diamond));
-          slide(event, picked);
-        };
-        diamond.key = keys;
-        diamonds.push(diamond);
-      }
-      while (diamonds.length > stops().length) diamonds.pop().remove();
-      stops().forEach((stop, i) => {
-        const [x, y] = [from[0] + (to[0] - from[0]) * stop.position + nx * 16, from[1] + (to[1] - from[1]) * stop.position + ny * 16];
-        Object.assign(diamonds[i].style, { left: `${x}px`, top: `${y}px`, background: css({ ...stop.color, a: 1 }) });
-        diamonds[i].classList.toggle("on", i === picked);
-      });
-    });
-    const line = svgEl(over, "line", "line");
-    const widthLine = svgEl(over, "line", "line");
-    const hit = svgEl(over, "line", "hit");
-    const diamonds = [];
-    let held = -1;
-    // A stop slid along the line
-    const onLine = (event) => {
-      const [from, to] = [over.toScreen(current.handles.from), over.toScreen(current.handles.to)];
-      const [x, y] = over.pointer(event);
-      const [dx, dy] = [to[0] - from[0], to[1] - from[1]];
-      return Math.round(clamp(((x - from[0]) * dx + (y - from[1]) * dy) / (dx * dx + dy * dy || 1), 0, 1) * 1000) / 1000;
-    };
-    const slide = (event, i) => {
-      drag(
-        event,
-        (event) => change(withStop(i, { ...stops()[i], position: event.shiftKey ? Math.round(onLine(event) * 10) / 10 : onLine(event) }), false),
-        (moved) => moved && change(def(), true),
-      );
-    };
-    hit.press = (event) => {
-      addAt(onLine(event));
-      slide(event, picked);
-    };
-    // Its handles: a linear one's ends each move alone, the others' center
-    // moves all of it, and their width stays square to the line
-    const ends = [0, 1, 2].map((i) => {
-      const end = over.root.appendChild(element("div", { className: "end", tabIndex: -1 }));
-      end.press = (event) => {
-        end.focus({ preventScroll: true });
-        held = i;
-        const start = { ...current.handles };
-        const startAt = over.pointer(event);
-        const ratio = ratioOf(start, W(), H());
-        drag(
-          event,
-          (event) => {
-            const now = current.handles;
-            const linear = def().paint.type === LINEAR;
-            let at = over.pointer(event);
-            if (i === 0 && !linear) {
-              const [dx, dy] = [at[0] - startAt[0], at[1] - startAt[1]];
-              const move = (p) => {
-                const [x, y] = over.toScreen(p);
-                return over.fromScreen(x + dx, y + dy);
-              };
-              setHandles({ from: move(start.from), to: move(start.to), w: move(start.w) }, false);
-              return;
-            }
-            if (i === 2) {
-              const [from, to] = [now.from, now.to];
-              const p = over.fromScreen(...at);
-              const [ux, uy] = [(to.x - from.x) * W(), (to.y - from.y) * H()];
-              const [px, py] = [(p.x - from.x) * W(), (p.y - from.y) * H()];
-              const r = (-uy * px + ux * py) / (ux * ux + uy * uy || 1);
-              setHandles({ from, to, w: square(from, to, Math.abs(r) < 0.01 ? Math.sign(r || 1) * 0.01 : r, W(), H()) }, false);
-              return;
-            }
-            const anchor = i === 0 ? now.to : now.from;
-            if (event.shiftKey) at = snap(over.toScreen(anchor), at);
-            const p = over.fromScreen(...at);
-            const [from, to] = i === 0 ? [p, now.to] : [now.from, p];
-            setHandles({ from, to, w: square(from, to, linear ? 1 : ratio, W(), H()) }, false);
-          },
-          (moved) => {
-            held = -1;
-            if (moved) change(def(), true);
-          },
-        );
-      };
-      end.key = (event) => {
-        const by = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[event.key];
-        if (!by) return keys(event);
-        const k = event.shiftKey ? 10 : 1;
-        const shift = (p) => {
-          const [x, y] = over.toScreen(p);
-          return over.fromScreen(x + by[0] * k, y + by[1] * k);
-        };
-        const now = current.handles;
-        const linear = def().paint.type === LINEAR;
-        const next = i === 0 && !linear ? { from: shift(now.from), to: shift(now.to), w: shift(now.w) } : i === 0 ? { ...now, from: shift(now.from) } : i === 1 ? { ...now, to: shift(now.to) } : { ...now, w: shift(now.w) };
-        if (i < 2) next.w = square(next.from, next.to, linear ? 1 : ratioOf(now, W(), H()), W(), H());
-        setHandles(next, true);
-        return true;
-      };
-      return end;
-    });
-
-    section.show = () => {
-      picked = clamp(picked, 0, stops().length - 1);
-      type.show();
-      ramp.firstChild.style.background = rampCss(stops());
-      while (holders.length < stops().length) {
-        const holder = control.appendChild(element("div", { className: "holder" }, element("div", { className: "box" }, element("i", {}, element("b"))), element("div", { className: "arrow" })));
-        holders.push(holder);
-      }
-      while (holders.length > stops().length) holders.pop().remove();
-      stops().forEach((stop, i) => {
-        holders[i].style.left = `${16 + stop.position * RAMP}px`;
-        holders[i].querySelector("b").style.background = alphaSplit(stop.color);
-        holders[i].classList.toggle("on", i === picked);
-      });
-      const order = stops()
-        .map((stop, i) => [stop.position, i])
-        .sort((p, q) => p[0] - q[0])
-        .map(([, i]) => i);
-      while (rows.length < order.length) rows.push(list.appendChild(stopRow()));
-      while (rows.length > order.length) rows.pop().remove();
-      order.forEach((i, k) => {
-        rows[k].index = i;
-        rows[k].show();
-      });
-      grain.show();
-    };
-    section.cleanup = over.cleanup;
-    return section;
-  };
-
-  // ---------- The multi-point editor ----------
-
-  const pointsSection = (current) => {
-    const section = element("div", { className: "editor" });
-    section.dataset.ligmaGradient = "section";
-    let picked = 0;
-    const def = () => current.def;
-    const change = changer(current, section);
-    const withPoint = (i, point) => ({ ...def(), points: def().points.map((each, j) => (j === i ? point : each)) });
-    const pick = (i) => {
-      picked = i;
-      if (colorOpen) closeFloat();
-      section.show();
-    };
-    const addAt = (x, y) => {
-      const out = [0, 0, 0, 0];
-      samplerOf({ ...def(), grain: null }).smooth(x, y, out);
-      picked = def().points.length;
-      change({ ...def(), points: [...def().points, { x, y, color: { r: out[0], g: out[1], b: out[2], a: out[3] } }] }, true);
-    };
-    const remove = (i = picked) => {
-      if (def().points.length <= 2) return;
-      if (colorOpen) closeFloat();
-      change({ ...def(), points: def().points.filter((_, j) => j !== i) }, true);
-    };
-    const movePoint = (i, toPoint) => (event) => {
-      const [x, y] = toPoint(event);
-      change(withPoint(i, { ...def().points[i], x: clamp(x, 0, 1), y: clamp(y, 0, 1) }), false);
-    };
-    const keys = (event) => {
-      if (event.key === "Delete" || event.key === "Backspace") {
-        remove();
-        return true;
-      }
-      const by = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[event.key];
-      if (!by) return false;
-      const point = def().points[picked];
-      const k = event.shiftKey ? 10 : 1;
-      change(withPoint(picked, { ...point, x: clamp(point.x + (by[0] * k) / def().w, 0, 1), y: clamp(point.y + (by[1] * k) / def().h, 0, 1) }), true);
-      return true;
-    };
-
-    // Its type: one of Figma's, from its points, or grainy if it's grainy
-    const type = typeSelect(
-      ALL_TYPES,
-      () => "POINTS",
-      (next) => {
-        const paint = paintFromPoints(def(), next);
-        const grain = grainOf(def().grain);
-        become(current, grain.on ? { kind: "grain", paint, grain } : paint);
-      },
-    );
-    const typeRow = element("div", { className: "typerow" }, type);
-
-    // The pad: the layer's box, the gradient in it and its points
     const pad = element("div", { className: "pad", tabIndex: 0 });
     pad.setAttribute("aria-label", "Gradient points");
     const preview = pad.appendChild(element("canvas"));
     const dots = [];
-    const at = (event) => {
+    const padAt = (event) => {
       const box = pad.getBoundingClientRect();
-      return [(event.clientX - box.left) / box.width, (event.clientY - box.top) / box.height];
+      return [clamp((event.clientX - box.left) / box.width, 0, 1), clamp((event.clientY - box.top) / box.height, 0, 1)];
     };
     pad.press = (event) => {
+      if (!edit) return;
       pad.focus({ preventScroll: true });
-      const hit = event.target.closest?.(".pt");
-      if (hit) pick(dots.indexOf(hit));
-      else {
-        const [x, y] = at(event);
-        addAt(clamp(x, 0, 1), clamp(y, 0, 1));
-      }
-      drag(event, movePoint(picked, at), (moved) => moved && change(def(), true));
+      const [x, y] = padAt(event);
+      const { def } = edit;
+      const i = def.points.length;
+      if (i >= MOST) return;
+      setPoints(edit, [...def.points, { x, y, color: pointColorAt(def, x, y) }]);
+      picked = i;
+      show();
+      // Its row's there once Figma's shown the new stop
+      setTimeout(() => stopRows().length > i && press(stopRows()[i]), 120);
+      drag(event, (event) => movePoint(i, padAt(event)), (moved) => moved && movePoint(i, [edit.def.points[i].x, edit.def.points[i].y], true));
     };
-    pad.key = keys;
+    pad.key = pointKeys;
+    const padBox = element("div", {}, pad, element("div", { className: "note", textContent: "Double-click a point for its color" }));
+    padBox.dataset.ligmaGradient = "pad";
 
-    const add = iconButton(PLUS, "Add point", () => addAt(0.5, 0.5));
-    const list = element("div");
-    const rows = [];
-    const pointRow = () => {
-      const row = element("div", { className: "srow", tabIndex: -1 });
-      const color = colorFields(
-        "Point",
-        () => def().points[row.index].color,
-        (next, done) => change(withPoint(row.index, { ...def().points[row.index], color: next }), done),
-        true,
-      );
-      const drop = iconButton(MINUS, "Delete point", () => remove(row.index));
-      row.append(color, drop);
-      color.chit.picks = () => picked !== row.index && pick(row.index);
-      row.press = (event) => {
-        if (event.target === row) {
-          row.focus({ preventScroll: true });
-          event.preventDefault();
-        }
-        if (picked !== row.index) pick(row.index);
-      };
-      row.addEventListener("focusin", () => picked !== row.index && pick(row.index));
-      row.key = keys;
-      row.show = () => {
-        row.classList.toggle("on", row.index === picked);
-        color.show();
-        drop.disabled = def().points.length <= 2;
-      };
-      return row;
-    };
-    const blend = slider("Blend", { min: 0, max: 100, def: 50 }, () => def().blend ?? 50, (value, done) => change({ ...def(), blend: value }, done));
-    const grain = grainPart(current, change);
-    const note = element("div", { className: "note", textContent: "Click to add a point, drag to move one" });
-    section.append(typeRow, pad, note, head("Points", add), list, blend, grain);
-
-    // Its points on the canvas too, as After Effects' 4-Color Gradient
-    // shows them
-    const over = overlay(current, () => {
-      while (marks.length < def().points.length) {
-        const mark = over.root.appendChild(element("div", { className: "pt", tabIndex: -1 }));
-        mark.press = (event) => {
-          mark.focus({ preventScroll: true });
-          const i = marks.indexOf(mark);
-          pick(i);
-          drag(
-            event,
-            movePoint(i, (event) => {
-              const p = over.fromScreen(...over.pointer(event));
-              return [p.x, p.y];
-            }),
-            (moved) => moved && change(def(), true),
-          );
-        };
-        mark.key = keys;
-        marks.push(mark);
+    const show = () => {
+      const on = !!edit && get().on;
+      const def = edit?.def;
+      const points = def?.kind === "points" ? def.points : null;
+      if (points && !dragging) {
+        const row = pickedRow();
+        if (stopRows().length === points.length) picked = row;
       }
-      while (marks.length > def().points.length) marks.pop().remove();
-      def().points.forEach((point, i) => {
-        const [x, y] = over.toScreen(point);
-        Object.assign(marks[i].style, { left: `${x}px`, top: `${y}px`, background: css({ ...point.color, a: 1 }) });
-        marks[i].classList.toggle("on", i === picked);
-      });
-    });
-    const marks = [];
-
-    let drawnPad = "";
-    section.show = () => {
-      const d = def();
-      const points = d.points;
-      picked = clamp(picked, 0, points.length - 1);
-      type.show();
-      // The pad keeps the layer's shape, within the picker's width
-      const width = Math.max(120, section.clientWidth - 32 || 208);
-      const height = clamp(Math.round((width * d.h) / Math.max(1, d.w)), 64, 200);
-      pad.style.height = `${height}px`;
-      const [pw, ph] = [Math.round(width * Math.min(2, devicePixelRatio)), Math.round(height * Math.min(2, devicePixelRatio))];
-      const key = `${signature(d)}:${pw}:${ph}`;
-      if (key !== drawnPad) {
-        drawnPad = key;
-        if (preview.width !== pw || preview.height !== ph) Object.assign(preview, { width: pw, height: ph });
-        // Grain drawn in the pad as it is on the layer, zoomed to fit
-        preview.getContext("2d").putImageData(new ImageData(draw(d, pw, ph), pw, ph), 0, 0);
-      }
-      while (dots.length < points.length) dots.push(pad.appendChild(element("div", { className: "pt" })));
-      while (dots.length > points.length) dots.pop().remove();
-      points.forEach((point, i) => {
-        dots[i].style.background = css({ ...point.color, a: 1 });
-        dots[i].classList.toggle("on", i === picked);
-        dots[i].style.left = `${point.x * 100}%`;
-        dots[i].style.top = `${point.y * 100}%`;
-      });
-      while (rows.length < points.length) rows.push(list.appendChild(pointRow()));
-      while (rows.length > points.length) rows.pop().remove();
-      rows.forEach((row, i) => {
-        row.index = i;
-        row.show();
-      });
+      const key = JSON.stringify([!!edit, edit?.base, def, picked, padBox.isConnected]);
+      if (key === shown) return;
+      shown = key;
+      toggle.setAttribute("aria-checked", String(on));
+      shuffle.hidden = amount.hidden = size.hidden = !on;
+      blend.hidden = !points;
+      if (on) [amount, size].forEach((row) => row.show());
+      edit?.over.marks.forEach((mark, i) => mark.classList.toggle("on", i === picked));
+      if (!points) return;
       blend.show();
-      grain.show();
+      const width = 208;
+      const height = clamp(Math.round((width * def.h) / Math.max(1, def.w)), 64, 200);
+      pad.style.height = `${height}px`;
+      const [pw, ph] = [Math.round(width * devicePixelRatio), Math.round(height * devicePixelRatio)];
+      if (preview.width !== pw || preview.height !== ph) Object.assign(preview, { width: pw, height: ph });
+      const context = preview.getContext("2d");
+      context.clearRect(0, 0, pw, ph);
+      try {
+        context.drawImage(paintAll([{ def }], pw, ph, [1 / pw, 0, 0], [0, 1 / ph, 0], 1 / pw), 0, 0);
+      } catch {}
+      fitMarks(dots, pad, points.length, padAt);
+      points.forEach((point, i) => Object.assign(dots[i].style, { left: `${point.x * 100}%`, top: `${point.y * 100}%`, background: css(point.color) }));
     };
-    section.cleanup = over.cleanup;
-    return section;
-  };
-
-  // A multi-point gradient in place of the open gradient, from its stops
-  const toPoints = (node, list, index) => {
-    const source = paintsOf(node, list)[index];
-    if (!gradient(source)) return;
-    replace(node, list, index, { kind: "points", points: pointsFrom(source), blend: 50, grain: { ...GRAIN(), on: false }, w: node.width, h: node.height }, source);
-  };
+    // Into the picker, `next` its paint, or out of it
+    const mount = (picker, next) => {
+      at = next;
+      const root = next && picker?.querySelector(EDITOR);
+      const points = !!root && edit?.base.kind === "points";
+      for (const old of document.querySelectorAll(POINTS)) if (old !== root || !points) delete old.dataset.ligmaGradientPoints;
+      if (!root) {
+        section.remove();
+        padBox.remove();
+        return;
+      }
+      if (root.nextElementSibling !== section) root.after(section);
+      if (points) {
+        root.dataset.ligmaGradientPoints = "";
+        const row = root.querySelector('[class*="gradient_editor--gradientSettingsRow"]');
+        if (row && row.nextElementSibling !== padBox) row.after(padBox);
+      } else padBox.remove();
+      show();
+    };
+    return { mount, show };
+  })();
 
   // ---------- Multi-point in Figma's gradient type menu ----------
 
@@ -1848,16 +1413,30 @@
     option.dataset.ligmaGradient = "option";
     option.classList.forEach((name) => name.startsWith("select--optionFocused") && option.classList.remove(name));
     option.style.top = `${top + height + 9}px`;
+    // Picked, for a multi-point one, which is linear to Figma. Linear then
+    // makes it one
+    const points = edit?.base.kind === "points";
     const check = option.querySelector('[class*="select--check"]');
-    if (check) check.textContent = "";
+    const linear = options[0].querySelector('[class*="select--check"]');
+    if (check) check.innerHTML = points && linear ? linear.innerHTML : "";
+    const leave = () => content.closest('[role="menu"]')?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, bubbles: true }));
+    if (points) {
+      if (linear) linear.style.visibility = "hidden";
+      options[0].dataset.ligmaGradient = "linear";
+      options[0].press = (event) => {
+        event.preventDefault();
+        leave();
+        toGrain(edit, LINEAR);
+        run();
+      };
+    }
     const text = option.querySelector('[class*="select--optionText"]') ?? option;
     text.textContent = "Multi-point";
     option.press = (event) => {
       event.preventDefault();
-      const { list, index } = at;
       // Escape closes Figma's menu, not the picker, while the menu has focus
-      content.closest('[role="menu"]')?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, bubbles: true }));
-      toPoints(node, list, index);
+      leave();
+      if (!points) toPoints(node, at.list, at.index);
     };
     content.append(separator, option);
     const grow = height + 9;
@@ -1869,13 +1448,14 @@
     }
   };
 
-  // ---------- The fill rows and the picker's type tabs ----------
+  // ---------- The fill rows ----------
 
   // Rows of Ligma's gradients name them, not Image
   const NAMES = { GRADIENT_LINEAR: "Linear", GRADIENT_RADIAL: "Radial", GRADIENT_ANGULAR: "Angular", GRADIENT_DIAMOND: "Diamond" };
   const labelRows = (figma) => {
     const node = figma && figma.currentPage.selection.length === 1 ? figma.currentPage.selection[0] : null;
     const ids = sectionsOf();
+    const open = node && openOn(node);
     for (const row of document.querySelectorAll(ROW)) {
       const label = row.querySelector('[class*="paint_panels--typeContainer"]');
       if (!label) continue;
@@ -1883,9 +1463,11 @@
       const match = node && KEY_PATTERN.exec(row.dataset.onboardingKey ?? "");
       if (match) {
         const list = ids.indexOf(match[1]) > 0 ? "strokes" : "fills";
-        const def = defOf(node, paintsOf(node, list)[Number(match[2])]);
+        const paint = paintsOf(node, list)[Number(match[2])];
+        const now = open && open.list === list && open.index === Number(match[2]) && gradient(paint) ? open.def : null;
+        const def = now ?? defOf(node, paint);
         if (def?.kind === "points") text = "Multi-point";
-        else if (def?.kind === "grain") text = `${NAMES[def.paint?.type] ?? "Gradient"} grain`;
+        else if (def?.kind === "grain") text = `${NAMES[now ? paint.type : def.paint?.type] ?? "Gradient"} grain`;
       }
       if (text) {
         if (label.dataset.ligmaGradientLabel !== text) label.dataset.ligmaGradientLabel = text;
@@ -1893,118 +1475,57 @@
     }
   };
 
-  // The picker's tabs show Gradient picked for Ligma's gradients, not
-  // Image, and pressing it gives back Figma's own gradient
-  let tabClass = "";
-  const isTabClass = (name) => name.startsWith("paint_type_group_tabs--selected");
-  const markTabs = (picker) => {
-    const tabs = [...(picker.querySelector("fieldset")?.children ?? [])];
-    const on = tabs.find((tab) => [...tab.classList].some(isTabClass));
-    const mine = tabs.find((tab) => tab.querySelector('input[value^="GRADIENT_"]'));
-    if (!mine) return;
-    tabClass = (on && [...on.classList].find(isTabClass)) || tabClass;
-    if (!tabClass) return;
-    if (on && on !== mine) {
-      on.classList.remove(tabClass);
-      on.dataset.ligmaGradientUntab = "";
-    }
-    if (!mine.classList.contains(tabClass)) mine.classList.add(tabClass);
-    mine.dataset.ligmaGradientTab = "";
-  };
-  const unmarkTabs = () => {
-    for (const tab of document.querySelectorAll("[data-ligma-gradient-tab]")) {
-      tab.classList.remove(tabClass);
-      delete tab.dataset.ligmaGradientTab;
-    }
-    for (const tab of document.querySelectorAll("[data-ligma-gradient-untab]")) {
-      tab.classList.add(tabClass);
-      delete tab.dataset.ligmaGradientUntab;
-    }
-  };
-
   // ---------- Keeping up with the picker ----------
 
-  const end = () => {
-    for (const hidden of document.querySelectorAll("[data-ligma-gradient-hidden]")) delete hidden.dataset.ligmaGradientHidden;
-    unmarkTabs();
-    if (!edit) return null;
-    const current = edit;
-    edit = null;
-    return finish(current);
-  };
-  const EDITORS = { switch: switchSection, grain: gradientSection, points: pointsSection };
-  const begin = (kind, node, at, def, hash) => {
-    edit = { kind, node, list: at.list, index: at.index, key: `${node.id}:${at.list}:${at.index}:${kind}`, def, hash, sig: def ? signature(def) : null, fileSig: def ? signature(def) : null };
-    if (kind === "grain") edit.handles = handlesOf(def.paint);
-    edit.ui = EDITORS[kind](edit);
-    return edit;
-  };
+  // Undo can land in the middle of an edit whose picker's closed. It's
+  // shown as it was there, not made an image again, which would be a new
+  // step and lose what can be redone
+  let undoAt = -1e9;
+  const undoing = () => performance.now() - undoAt < 1500;
+  const OPENING = 1200;
+  const single = (figma) => (figma?.currentPage.selection.length === 1 ? figma.currentPage.selection[0] : null);
 
   const decorate = () => {
     const figma = state.on ? api() : null;
-    labelRows(figma);
     const picker = document.querySelector(PICKER);
-    const single = figma && figma.currentPage.selection.length === 1 ? figma.currentPage.selection[0] : null;
-    const node = picker ? single : null;
-    const at = node && openPaint(node);
-    if (!at) {
-      end();
-      closeFloat();
-      if (!picker && single) tidy(single);
-      return;
-    }
-    if (!style.isConnected) document.head.append(style);
-    decorateMenu();
-    const paint = paintsOf(node, at.list)[at.index];
-    const def = defOf(node, paint);
-    const type = picker.querySelector("fieldset")?.getAttribute("value");
-
-    // Figma's own gradients get the grain switch under their stops, and
-    // Ligma's, which are images, its own editor in place of the image's
-    // settings
-    let kind = null;
-    if (gradient(paint) && type?.startsWith("GRADIENT_")) kind = "switch";
-    else if (def && type === "IMAGE" && (def.kind === "grain" || def.kind === "points")) kind = def.kind;
-    const key = kind && `${node.id}:${at.list}:${at.index}:${kind}`;
-    if (edit && edit.key !== key) end();
-    if (!kind) return;
-
-    if (!edit) {
-      const current = begin(kind, node, at, def, paint.imageHash ?? null);
-      // Sized since it was made: made again at its new size
-      if (def && (Math.abs(def.w - node.width) > 0.5 || Math.abs(def.h - node.height) > 0.5)) {
-        current.def = { ...def, w: node.width, h: node.height };
-        request(current, current.def, false);
-      }
+    const node = single(figma);
+    if (node && !style.isConnected) document.head.append(style);
+    labelRows(figma);
+    const at = picker && node ? openPaint(node) : null;
+    let current = null;
+    if (at) {
+      decorateMenu();
+      const paint = paintsOf(node, at.list)[at.index];
+      const def = defOf(node, paint);
+      const key = keyOf(node, at.list, at.index);
+      current = edits.get(key) ?? null;
+      if (current?.state === "shown") current = null;
+      if (!current && def && !undoing() && !failed.has(paint.imageHash)) current = begin(node, at.list, at.index, def, paint.imageHash);
+      const data = !current && gradient(paint) && openOn(node);
+      if (data && keyOf(node, data.list, data.index) === key) current = adopt(node, data, "open");
+      if (current) current.state = "open";
+      failed.delete(key);
       dropStrayLoaders(figma);
     }
-
-    if (kind === "switch") {
-      const root = picker.querySelector('[class*="gradient_editor--root"]');
-      if (!root) return;
-      if (root.nextElementSibling !== edit.ui) root.after(edit.ui);
-    } else {
-      const top = picker.querySelector('[class*="color_picker_v2--typeAndBlendMode"]');
-      if (!top) return;
-      markTabs(picker);
-      // Figma's image crop bar, as the fill is an image to it
-      for (const bar of document.querySelectorAll("[data-secondary-toolbelt]")) {
-        if (bar.dataset.ligmaGradientHidden === undefined && bar.textContent.includes("Crop")) bar.dataset.ligmaGradientHidden = "";
-      }
-      if (top.nextElementSibling !== edit.ui) top.after(edit.ui);
-      for (let sibling = edit.ui.nextElementSibling; sibling; sibling = sibling.nextElementSibling) {
-        if (!sibling.matches(OURS) && sibling.dataset.ligmaGradientHidden === undefined) sibling.dataset.ligmaGradientHidden = "";
-      }
-      if (edit.hash !== paint.imageHash && !edit.busy && !edit.want && !dragging) {
-        // Changed by undo or someone else: the editor shows what's there
-        edit.hash = paint.imageHash;
-        edit.def = def;
-        edit.sig = edit.fileSig = signature(def);
-        if (kind === "grain") edit.handles = handlesOf(def.paint);
-        colorOpen?.show();
+    edit = current;
+    panel.mount(picker, at && gradient(paintsOf(node, at.list)[at.index]) ? { node, ...at } : null);
+    for (const each of [...edits.values()]) {
+      if (each === current) continue;
+      if (each.state === "open" && !figma) close(each);
+      else if (each.state === "open" && performance.now() - each.openedAt > OPENING) undoing() && each.node === node ? (each.state = "passive") : close(each);
+      else if (each.state === "passive" && each.node !== node) close(each);
+    }
+    if (!at && node && !picker) {
+      tidy(node);
+      const data = openOn(node);
+      const key = data && keyOf(node, data.list, data.index);
+      // Someone else may still have its picker open
+      const theirs = data && data.session !== SESSION && Date.now() - data.at < 120_000;
+      if (data && !edits.has(key) && !failed.has(key) && !theirs) {
+        const left = adopt(node, data, "passive");
+        if (left && !undoing()) close(left);
       }
     }
-    edit.ui.show();
   };
 
   // Presses, keys and drags in Ligma's own controls go to them alone, ahead
@@ -2013,33 +1534,43 @@
   // Figma's page code, so first
   const inside = (event) => event.target instanceof Element && !!event.target.closest(OURS);
   const only = (event) => event.stopImmediatePropagation();
-  const BOUNDS = '[data-ligma-gradient="section"], [data-ligma-gradient="handles"], [data-ligma-gradient="menu"], [data-ligma-gradient="popover"]';
-  // The Gradient tab, while it's shown picked for one of Ligma's
-  const gradientTab = (event) => event.target instanceof Element && event.target.closest("[data-ligma-gradient-tab]") && (edit?.kind === "grain" || edit?.kind === "points");
+  // A stop above the ramp opens its color when it's clicked, not dragged
+  let stopPress = null;
+  const stopIndex = (stop) => {
+    const { x } = stop.getBoundingClientRect();
+    return [...document.querySelectorAll(`${PICKER} [class*="gradient_control--stopNewUI"]`)].filter((each) => each !== stop && each.getClientRects().length && each.getBoundingClientRect().x < x).length;
+  };
   addEventListener(
     "pointerdown",
     (event) => {
-      // A press outside an open menu or color picker closes it, and one on
-      // what opened it doesn't open it again
-      closedBy = null;
-      if (float && !(event.target instanceof Element && float.element.contains(event.target))) {
-        closedBy = float.anchor ?? null;
-        closeFloat();
-      }
-      if (gradientTab(event)) {
-        only(event);
-        event.preventDefault();
-        if (event.button === 0) edit.kind === "grain" ? grainOff(edit) : become(edit, paintFromPoints(edit.def, LINEAR));
+      if (!(event.target instanceof Element)) return;
+      if (!inside(event)) {
+        if (event.button !== 0 || !event.isTrusted) return;
+        const stop = edit?.base.kind === "grain" && event.target.closest(`${PICKER} [class*="gradient_control--stopNewUI"]`);
+        stopPress = stop ? { x: event.clientX, y: event.clientY, i: stopIndex(stop) } : null;
+        // The row of one of Ligma's: its gradient's put in before Figma
+        // opens the picker, so that opens on its gradient editor
+        const row = event.target.closest(`${ROW} button`)?.closest(ROW);
+        const match = row && state.on && KEY_PATTERN.exec(row.dataset.onboardingKey ?? "");
+        const node = match && single(api());
+        if (!node) return;
+        const [list, index] = [sectionsOf().indexOf(match[1]) > 0 ? "strokes" : "fills", Number(match[2])];
+        const paint = paintsOf(node, list)[index];
+        const def = defOf(node, paint);
+        if (!def || edits.has(keyOf(node, list, index))) return;
+        try {
+          begin(node, list, index, def, paint.imageHash).openedAt = performance.now();
+          setTimeout(run, OPENING + 50);
+        } catch {}
         return;
       }
-      if (!inside(event)) return;
       if (event.button === 0) {
         for (let node = event.target; node instanceof Element; node = node.parentElement) {
           if (node.press) {
             node.press(event);
             break;
           }
-          if (node.matches(BOUNDS)) break;
+          if (node.matches(OURS)) break;
         }
       }
       only(event);
@@ -2050,57 +1581,40 @@
     addEventListener(
       type,
       (event) => {
-        if (gradientTab(event)) {
-          only(event);
-          event.preventDefault();
-          return;
+        if (type === "pointerup" && stopPress && event.isTrusted) {
+          const { x, y, i } = stopPress;
+          stopPress = null;
+          // Once Figma's done with the click, which picks the stop
+          if (Math.hypot(event.clientX - x, event.clientY - y) < 3) setTimeout(() => openColor(i), 60);
         }
         if (!dragging && !inside(event)) return;
+        if (!event.isTrusted) return;
         if (type === "pointerup" || type === "pointercancel") dragging?.end();
         only(event);
       },
       true,
     );
   }
-  // Clicks reach Ligma's buttons, but Figma never sees one on the menu
-  // entry Ligma added to its own menu, or on the Gradient tab it's taken
-  addEventListener(
-    "click",
-    (event) => {
-      if (gradientTab(event) || (event.target instanceof Element && event.target.closest('[data-ligma-gradient="option"]'))) {
-        only(event);
-        event.preventDefault();
-      }
-    },
-    true,
-  );
+  // Clicks reach Ligma's buttons, but Figma never sees one on an entry of
+  // its menu that Ligma added or took
+  addEventListener("click", (event) => event.target instanceof Element && event.target.closest('[data-ligma-gradient="option"], [data-ligma-gradient="linear"]') && only(event), true);
   for (const type of ["pointermove", "mousemove"]) {
     addEventListener(
       type,
       (event) => {
         if (!dragging) return;
-        if (type === "pointermove") {
-          lastMove = event;
-          dragging.move(event);
-        }
+        if (type === "pointermove") dragging.move(event);
         only(event);
       },
       true,
     );
   }
-  const again = (event) => {
-    if (!dragging || event.key !== "Shift" || !lastMove) return;
-    const { clientX, clientY, target, pointerId } = lastMove;
-    dragging.move({ clientX, clientY, target, pointerId, shiftKey: event.type === "keydown" });
-  };
   addEventListener(
     "keydown",
     (event) => {
-      again(event);
-      if (float && event.key === "Escape") {
-        closeFloat();
-        event.preventDefault();
-        only(event);
+      if ((event.ctrlKey || event.metaKey) && ["z", "y"].includes(event.key.toLowerCase())) {
+        undoAt = performance.now();
+        setTimeout(run, 100);
         return;
       }
       if (!inside(event)) return;
@@ -2110,10 +1624,9 @@
     },
     true,
   );
-  addEventListener("keyup", again, true);
 
-  // Figma's page changes all the time, so it's looked at a few times a
-  // second at most
+  // Figma's page changes all the time, so it's looked at once a frame at
+  // most, and a few times a second with no picker open
   let queued = false;
   let lastRun = 0;
   const run = () => {
@@ -2126,7 +1639,7 @@
   new MutationObserver((records) => {
     if (queued || records.every((record) => record.target.closest?.(OURS))) return;
     queued = true;
-    const wait = lastRun + 100 - performance.now();
+    const wait = document.querySelector(PICKER) || edits.size ? 0 : lastRun + 100 - performance.now();
     if (wait > 0) setTimeout(() => requestAnimationFrame(run), wait);
     else requestAnimationFrame(run);
   }).observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ["class"] });
