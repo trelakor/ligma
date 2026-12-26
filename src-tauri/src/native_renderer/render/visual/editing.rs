@@ -543,6 +543,75 @@ fn times() {
     }
 }
 
+/// How long it takes from an edit being taken in till what it changed is
+/// drawn, for layers from all over a page, each dragged a little at some
+/// zooms, as one that's quick or slow says nothing of the others.
+/// `LIGMA_VISUAL_LAYERS` of them, or 20, `LIGMA_VISUAL_VIEWS="0.1 1"` the
+/// zooms, and the rest as in `times`
+#[test]
+#[ignore = "only says how long things take"]
+fn drags() {
+    const STEPS: usize = 24;
+    super::close();
+    let given = |name: &str, or: &str| std::env::var(name).unwrap_or(or.into());
+    let layers: usize = given("LIGMA_VISUAL_LAYERS", "20").parse().unwrap();
+    let views: Vec<f64> = given("LIGMA_VISUAL_VIEWS", "0.1 1").split_whitespace().map(|scale| scale.parse().unwrap()).collect();
+    let fixture = Fixture::open(&data().join(format!("{}.zip", given("LIGMA_VISUAL_OWN", "scenes/dense").split('|').next().unwrap())));
+    let mut page = if std::env::var_os("LIGMA_VISUAL_OWN").is_some() { Page::read(&fixture.frames[0]) } else { Scene::big(&fixture, 34, 2500).page };
+    // What a hand takes hold of: something put somewhere, of not much, in
+    // a frame
+    let every: Vec<u32> = page.ids().into_iter().filter(|&id| page.node(id).op() == "STATIC_TRANSFORM_BINDING" && page.node(id).place().is_some() && (2..=400).contains(&page.count(id))).collect();
+    let picked: Vec<u32> = (0..layers).map(|index| every[(index * 2 + 1) * every.len() / (layers * 2)]).collect();
+    println!("{} nodes, {} layers of {}", page.len(), picked.len(), every.len());
+    let mut stage = Stage::open(&fixture, true, None);
+    let ms = |took: Duration| took.as_secs_f64() * 1000.0;
+    for scale in views {
+        let (mut halves, mut all, mut firsts) = (Vec::new(), Vec::new(), Vec::new());
+        for (at, &id) in picked.iter().enumerate() {
+            let (x, y) = page.origin(page.id(id));
+            let look = Look::new(x as f64 - SIZE.0 as f64 / scale / 2.0, y as f64 - SIZE.1 as f64 / scale / 2.0, scale, SIZE).on_pixels();
+            if at == 0 {
+                stage.tab(&format!("drags at {scale}")).send(&page.whole(), |header| look.put(header));
+            } else {
+                stage.look(look);
+            }
+            stage.still();
+            let was = page.node(id).place().unwrap();
+            let far = (2.0 / scale) as f32;
+            let steps: Vec<Vec<u8>> = (1..=STEPS).map(|step| page.edit(&[id], |_, _, node| node.put((was.0 + (step as f32 * far).round(), was.1 + (step as f32 * far * 0.4).round())))).collect();
+            let before = WORK.each_ref().map(|count| count.load(Ordering::Relaxed));
+            PASSES.lock().unwrap().replace(Vec::new());
+            let mut next = Instant::now();
+            for step in &steps {
+                stage.send(step, |header| look.put(header));
+                next += STEP;
+                std::thread::sleep(next.saturating_duration_since(Instant::now()));
+            }
+            stage.rest(Till::Shown);
+            let passes: Vec<Timed> = PASSES.lock().unwrap().take().unwrap_or_default().into_iter().filter(|pass| pass.thread == "native-render" && pass.steps.iter().any(|(name, took)| *name == "settle units" && !took.is_zero())).collect();
+            let work: [usize; 3] = std::array::from_fn(|index| (WORK[index].load(Ordering::Relaxed) - before[index]) / passes.len().max(1));
+            let mut took: Vec<f64> = passes.iter().map(|pass| ms(pass.took)).collect();
+            firsts.extend(took.first().copied());
+            all.extend(took.iter().skip(1).copied());
+            for (step, pass) in passes.iter().enumerate().filter(|(_, pass)| ms(pass.took) > 8.0) {
+                println!("    slow {scale} layer {at} edit {step}: {:.1} ms: {}", ms(pass.took), pass.tree.split_whitespace().collect::<Vec<_>>().join(" "));
+            }
+            took.sort_by(f64::total_cmp);
+            let half = took.get(took.len() / 2).copied().unwrap_or(0.0);
+            halves.push(half);
+            let mut within: BTreeMap<&str, f64> = BTreeMap::new();
+            for (name, took) in passes.iter().flat_map(|pass| &pass.steps) {
+                *within.entry(name).or_default() += ms(*took) / passes.len() as f64;
+            }
+            let mut within: Vec<_> = within.into_iter().collect();
+            within.sort_by(|a, b| b.1.total_cmp(&a.1));
+            println!("  {scale} layer {at} of {} nodes: {half:.1} ms, {:.1} at most, {} passes, each {} encoded, {} drawn, {}k px: {}", page.count(page.id(id)), took.last().copied().unwrap_or(0.0), passes.len(), work[0], work[1], work[2] / 1000, within.iter().take(6).map(|(name, took)| format!("{name} {took:.1}")).collect::<Vec<_>>().join(", "));
+        }
+        let over = |most: f64| all.iter().filter(|took| **took > most).count();
+        println!("drags|at {scale}|half, 95 % and all of layers {} ms|first edits {} ms|of {} after {} ms, {} over 5 and {} over 10 ms", spread(halves), spread(firsts), all.len(), spread(all.clone()), over(5.0), over(10.0));
+    }
+}
+
 /// Threads of this program's own begun so far, not those of drivers and of
 /// Windows
 static BEGUN: AtomicUsize = AtomicUsize::new(0);
