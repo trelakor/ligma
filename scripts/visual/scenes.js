@@ -45,6 +45,38 @@ const SCENES = {
     });
   },
 
+  // Shadows cut out from behind what's see-through, along edges that cross
+  // pixels
+  async cut() {
+    const drop = { offset: { x: 5, y: 7 }, radius: 4, color: { r: 0, g: 0, b: 0, a: 0.7 } };
+    const both = (make) => async (x, y, p) => { for (const [i, showShadowBehindNode] of [true, false].entries()) await make(p, x + i * 72, y, { effects: [shadow({ ...drop, showShadowBehindNode })] }); };
+    const blue = (a) => solid(0.2, 0.4, 0.9, a);
+    const circle = (a, more) => both((p, x, y, e) => oval(p, x + 5.3, y + 10.7, 50, 90, blue(a), { ...e, ...more }));
+    const words = (a, size, more) => both((p, x, y, e) => text(p, x + 3.3, y + 15.7, size > 20 ? "Go" : "Going\nalong a\nline or\nthree", size, { style: "Black", fills: blue(a), ...e, ...more }));
+    await cells({
+      circle: circle(1),
+      "circle, mostly there": circle(0.6),
+      "circle, hardly there": circle(0.3),
+      "a layer hardly there": circle(1, { opacity: 0.3 }),
+      "a stroke hardly there": circle(0.3, { fills: [], strokes: blue(0.3), strokeWeight: 9 }),
+      text: words(1, 38),
+      "text, mostly there": words(0.6, 38),
+      "text, hardly there": words(0.3, 38),
+      "text in a layer hardly there": words(1, 38, { opacity: 0.3 }),
+      "small text, hardly there": words(0.3, 14),
+      "both fill and stroke": circle(0.3, { strokes: solid(0.9, 0.3, 0.1, 0.5), strokeWeight: 9 }),
+      "two fills": circle(0.3, { fills: [...blue(0.3), ...solid(0.9, 0.3, 0.1, 0.3)] }),
+      shaded: circle(0.3, { fills: gradient("LINEAR", [{ position: 0, color: { r: 0.2, g: 0.4, b: 0.9, a: 0.3 } }, { position: 1, color: { r: 0.9, g: 0.4, b: 0.2, a: 0.6 } }]) }),
+      "text, shaded": words(0.3, 38, { fills: gradient("LINEAR", [{ position: 0, color: { r: 0.2, g: 0.4, b: 0.9, a: 0.3 } }, { position: 1, color: { r: 0.9, g: 0.4, b: 0.2, a: 0.6 } }]) }),
+      "text with a stroke": words(0.3, 38, { strokes: solid(0.9, 0.3, 0.1, 0.5), strokeWeight: 3 }),
+      "a frame": both((p, x, y, e) => { const f = frame(p, x + 4.3, y + 10.7, 52, 85, blue(0.3), { cornerRadius: 18, clipsContent: true, ...e }); oval(f, 20, 40, 50, 50, solid(0.9, 0.3, 0.1, 0.5)); }),
+      "a group": both((p, x, y, e) => group([oval(p, x + 5.3, y + 10.7, 40, 50, blue(0.3)), oval(p, x + 15.3, y + 40.7, 40, 50, solid(0.9, 0.3, 0.1, 0.5))], p, e)),
+      "text in a group": both((p, x, y, e) => group([text(p, x + 3.3, y + 5.7, "Go", 38, { style: "Black", fills: blue(0.3) }), oval(p, x + 5.3, y + 50.7, 40, 50, blue(0.3))], p, e)),
+      star: both((p, x, y, e) => star(p, x + 2.3, y + 20.7, 60, 60, blue(0.3), e)),
+      "blended": words(0.3, 38, { blendMode: "MULTIPLY" }),
+    });
+  },
+
   // Patterns whose tiles have another color at each edge, as Figma smooths
   // their texels but none into the next tile's
   async borders() {

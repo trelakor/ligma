@@ -2244,11 +2244,7 @@ fn main(
                 cmd_ix += 1u;
             }
             case CMD_END_CLIP: {
-                var end_clip = read_end_clip(cmd_ix);
-                // Ligma: whether what it cuts is as faint over all of a pixel
-                // as it covers of it, see `Scene::push_clip_layer_outside`
-                let soft = end_clip.alpha < 0.0;
-                end_clip.alpha = abs(end_clip.alpha);
+                let end_clip = read_end_clip(cmd_ix);
                 clip_depth -= 1u;
                 // Ligma: loaded before the solids are put back, so the load is
                 // in flight meanwhile
@@ -2288,24 +2284,6 @@ fn main(
 #else
                 let tracked = true;
 #endif
-                if over && soft {
-                    for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
-#ifdef apart
-                        if (top_apart & (1u << i)) != 0u {
-                            fg[i] = resolve(top_base + i);
-                        }
-#endif
-                        fg[i] *= area[i];
-                        area[i] = 1.0;
-#ifdef msaa16
-                        ms_mask[i] = MS_ALL;
-#endif
-                    }
-#ifdef apart
-                    top_apart = 0u;
-                    partly = false;
-#endif
-                }
                 // Ligma: with nothing drawn there, these leave it as it is,
                 // and the second wherever the layer's clear
                 let adds = end_clip.blend == BLEND_LINEAR_BURN || end_clip.blend == BLEND_LINEAR_DODGE || (end_clip.blend & 0xffu) == COMPOSE_SRC_OVER || (end_clip.blend & 0xffu) == COMPOSE_DEST_OUT || (end_clip.blend & 0xffu) == COMPOSE_PLUS;

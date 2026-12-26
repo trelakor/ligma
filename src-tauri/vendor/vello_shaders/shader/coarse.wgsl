@@ -553,10 +553,6 @@ fn main(
                             } else {
                                 by_samples = by_samples || blend == LUMINANCE_MASK_TAG || mixes(blend) && (clip_depth >= EMPTY_DEPTHS || layer_edges[clip_depth] > 0u);
                                 write_path(tile, tile_ix, draw_flags);
-                                // A soft clip's edge is spread over its pixels
-                                if alpha < 0.0 && tile.segment_count_or_ix != 0u {
-                                    edges -= 1u;
-                                }
                             }
                             write_end_clip(CmdEndClip(blend, alpha));
                         }

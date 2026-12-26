@@ -3196,16 +3196,15 @@ impl<'a> Encoder<'a> {
     }
 
     /// Clipped to where `shape`, in device pixels, isn't inside `device`,
-    /// where there's no soft clip. False where there is. `soft` as
-    /// `Scene::push_clip_layer_outside`'s
+    /// where there's no soft clip. False where there is
     #[track_caller]
-    fn clip_outside(&mut self, shape: &Path, device: IRect, soft: bool) -> bool {
+    fn clip_outside(&mut self, shape: &Path, device: IRect) -> bool {
         count_layer();
         if self.soft.is_some() {
             return false;
         }
         let around = kurbo::Rect::new(device.left as f64, device.top as f64, device.right as f64, device.bottom as f64);
-        self.scene.push_clip_layer_outside(fill_of(shape), Affine::IDENTITY, &bez(shape), around, soft);
+        self.scene.push_clip_layer_outside(fill_of(shape), Affine::IDENTITY, &bez(shape), around);
         SIZES[15].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.saved.push((None, true, self.fresh));
         true
@@ -3859,7 +3858,7 @@ impl<'a> Encoder<'a> {
                             self.soft = was;
                             return;
                         }
-                    } else if let Some(n) = self.push_clips(vec![(shape, true)], device, false) {
+                    } else if let Some(n) = self.push_clips(vec![(shape, true)], device) {
                         SIZES[13].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         strokes(self);
                         for _ in 0..n {
@@ -4441,9 +4440,9 @@ impl<'a> Encoder<'a> {
     }
 
     /// Clips to all of `clips`, each a path or where it isn't inside
-    /// `device`, `soft` there or not, and how many there are to pop. None
-    /// where that's not to be had, with nothing pushed
-    fn push_clips(&mut self, clips: Vec<(Path, bool)>, device: IRect, soft: bool) -> Option<usize> {
+    /// `device`, and how many there are to pop. None where that's not to be
+    /// had, with nothing pushed
+    fn push_clips(&mut self, clips: Vec<(Path, bool)>, device: IRect) -> Option<usize> {
         if self.soft.is_some() && clips.iter().any(|(path, outside)| *outside && self::outside(path, device).is_none()) {
             return None;
         }
@@ -4451,7 +4450,7 @@ impl<'a> Encoder<'a> {
         for (path, outside) in clips {
             if !outside {
                 self.clip(path);
-            } else if !self.clip_outside(&path, device, soft) {
+            } else if !self.clip_outside(&path, device) {
                 self.clip(self::outside(&path, device)?);
             }
         }
@@ -4609,8 +4608,7 @@ impl<'a> Encoder<'a> {
                     super::render::trace(|| format!("  knockout alpha {}", shape_of(self.tree, alpha, 0)));
                 }
                 // Where the shape's paths, the shadow's kept where none of
-                // them is, softly, as it's an image of its own in Figma that
-                // the shape's taken out of
+                // them is
                 let blends = self.cast.is_none() && self.tree.info(color).blends;
                 // One that blends does with what's under it once the shape's
                 // taken out
@@ -4619,7 +4617,7 @@ impl<'a> Encoder<'a> {
                     _ => (BlendMode::default(), 1.0, color),
                 };
                 if let (false, Some(Cover::Any(paths)), Some(device)) = (blends, self.cover(alpha, true), self.device(bounds)) {
-                    if let Some(n) = self.push_clips(paths.into_iter().map(|path| (path, true)).collect(), device, true) {
+                    if let Some(n) = self.push_clips(paths.into_iter().map(|path| (path, true)).collect(), device) {
                         SIZES[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         self.draw(color);
                         for _ in 0..n {
@@ -4745,7 +4743,7 @@ impl<'a> Encoder<'a> {
                 _ => None,
             };
             if let (Some(clips), Some(device)) = (clips, self.device(bounds)) {
-                if let Some(n) = self.push_clips(clips, device, false) {
+                if let Some(n) = self.push_clips(clips, device) {
                     SIZES[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     // Where it covers nothing, nothing's drawn
                     if n == 0 {

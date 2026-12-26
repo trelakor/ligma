@@ -73,6 +73,7 @@ scenes! {
     vectors [x1 x2 small]
     text [x1 x2 small close]
     shadows [x1 x2 small]
+    cut [x1 x2 half small]
     blurs [x1 x2 small]
     textures [x1 x2 small]
     seeded [x1 x2 close]
