@@ -384,7 +384,8 @@
 
   // The size of all a page shows, as pages have none of their own
   const extent = (page) => {
-    const boxes = page.children.map((node) => node.absoluteRenderBounds).filter(Boolean);
+    // In a tab that isn't on screen, new layers have no render bounds yet
+    const boxes = page.children.map((node) => node.absoluteRenderBounds ?? (node.visible === false ? null : node.absoluteBoundingBox)).filter(Boolean);
     if (!boxes.length) return {};
     const reach = (start, size) => {
       let [least, most] = [Infinity, -Infinity];
@@ -674,7 +675,7 @@
       (async () => {
         try {
           if (!run) throw new Refused(`There's no tool ${tool}`);
-          const result = await run(figma, args);
+          const result = await (window.__ligmaOnTime ?? ((work) => work()))(() => run(figma, args));
           answers.set(id, { result });
           if (listed) logged("end", id, { result });
         } catch (error) {

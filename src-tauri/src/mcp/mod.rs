@@ -51,7 +51,8 @@ pub const CANVAS_JS: &str = include_str!("canvas.js");
 /// Puts "Ligma MCP" in place of Figma's MCP section in the right panel
 pub const SIDEBAR_JS: &str = include_str!("sidebar.js");
 
-/// Lets agents take screenshots of tabs that aren't shown
+/// Lets agents take screenshots of tabs that aren't shown, and work in them
+/// as fast as in others
 pub const FRAMES_JS: &str = include_str!("frames.js");
 
 /// Origin of the links window.js opens, to tell Ligma of clicks
