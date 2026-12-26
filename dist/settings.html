@@ -1523,6 +1523,12 @@
         </span>
         <input type="checkbox" class="switch" id="ligma-mcp-canvas">
       </label>
+      <label class="row nested deeper" id="mcp-follow-row" data-keywords="spotlight camera cursor track">
+        <span class="label">Follow them automatically
+          <div class="hint">Your canvas goes along with their cursor as they start. Move it yourself to stop</div>
+        </span>
+        <input type="checkbox" class="switch" id="ligma-mcp-follow">
+      </label>
     </section>
     <section>
       <h2 id="mcp-clients-head">Quick connect</h2>
@@ -1807,7 +1813,7 @@
     });
   }
   for (const el of document.querySelectorAll(".picker[data-options]")) picker(el);
-  const fields = ["restore", "system-title-bar", "previews", "split-view", "uniform-split", "sleep", "sleep-after", "limit", "max-hidden", "snapshots", "game-mode", "figma-notifications", "whats-new-after-updates", "discord", "discord-file", "discord-hide-files", "discord-tool", "discord-invites", "discord-join-requests", "rail-plugins", "rail-widgets", "actions-plugins-tab", "layer-previews", "frame-colors", "frame-palette", "frame-tint", "adjustments-clipboard", "adjustments-bar", "color-adjustments", "three-d", "hide-free-ai-actions", "local-remove-background", "use-background-model", "local-vectorize", "local-select-object", "local-heal", "local-upscale", "image-bar-icons", "copy-as-code", "lasso-fill", "effects-library", "classic-home", "new-home", "new-home-start", "new-home-tab-search", "ligma-mcp", "ligma-mcp-canvas"];
+  const fields = ["restore", "system-title-bar", "previews", "split-view", "uniform-split", "sleep", "sleep-after", "limit", "max-hidden", "snapshots", "game-mode", "figma-notifications", "whats-new-after-updates", "discord", "discord-file", "discord-hide-files", "discord-tool", "discord-invites", "discord-join-requests", "rail-plugins", "rail-widgets", "actions-plugins-tab", "layer-previews", "frame-colors", "frame-palette", "frame-tint", "adjustments-clipboard", "adjustments-bar", "color-adjustments", "three-d", "hide-free-ai-actions", "local-remove-background", "use-background-model", "local-vectorize", "local-select-object", "local-heal", "local-upscale", "image-bar-icons", "copy-as-code", "lasso-fill", "effects-library", "classic-home", "new-home", "new-home-start", "new-home-tab-search", "ligma-mcp", "ligma-mcp-canvas", "ligma-mcp-follow"];
   // Where you are in the file, per product: switch and setting
   const whereFields = {
     "discord-page": "discordShowPage",
@@ -2582,6 +2588,7 @@
     $("new-home-tab-search").checked = settings.ligmaHomeNewTabSearch;
     $("ligma-mcp").checked = settings.ligmaMcp;
     $("ligma-mcp-canvas").checked = settings.ligmaMcpCanvas;
+    $("ligma-mcp-follow").checked = settings.ligmaMcpFollow;
     // Without sleep nothing is unloaded, so the other memory options do nothing
     for (const [id, enabled] of [
       ["sleep-after-row", sleeping],
@@ -2694,6 +2701,7 @@
       ligmaHomeNewTabSearch: $("new-home-tab-search").checked,
       ligmaMcp: $("ligma-mcp").checked,
       ligmaMcpCanvas: $("ligma-mcp-canvas").checked,
+      ligmaMcpFollow: $("ligma-mcp-follow").checked,
       ...changes,
     };
     show();

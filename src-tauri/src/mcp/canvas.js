@@ -2,11 +2,14 @@
 // shows other people: each has a cursor with its name, which goes to the
 // layers it reads and edits. Those light up as it gets to them, and a glow
 // in its color runs along the canvas's edge while it works, strongest
-// towards where it is. Following one moves the canvas along with it
+// towards where it is. As long as it glows, the cursor shows as well: out of
+// view, under a panel or on another page, its name stays on the canvas and
+// says where it is. Following one keeps the canvas on its cursor
 //
 // window.js tells it of calls with `start` and `end`, and of tasks with
-// `tasks`. It's all in one element over the canvas that takes no clicks,
-// and is gone, with its drawing loop, once nothing has happened for a while
+// `tasks`, and edit.js of the layers a long edit gets to with `working`. It's
+// all in one element over the canvas that takes no clicks but on names, and
+// is gone, with its drawing loop, once nothing has happened for a while
 (() => {
   if (location.hostname !== "www.figma.com" || window.top !== window || window.__ligmaMcpCanvas) return;
 
@@ -63,8 +66,28 @@
     [data-side~="left"] > .ligma-ai-name { left: auto; right: -4px; border-radius: 12px 3px 12px 12px; }
     [data-side~="up"] > .ligma-ai-name { top: auto; bottom: 4px; border-radius: 12px 12px 12px 3px; }
     [data-side~="left"][data-side~="up"] > .ligma-ai-name { border-radius: 12px 12px 3px; }
+    .ligma-ai-name > i { display: none; flex: none; align-self: center; width: 8px; height: 8px; }
+    .ligma-ai-name > i > svg { filter: none; }
     [data-away] > svg { opacity: 0; }
     [data-away] > .ligma-ai-name { inset: 0 auto auto 0; border-radius: 12px; pointer-events: auto; cursor: pointer; }
+    [data-away="near"] > .ligma-ai-name > i { display: block; }
+    /* The page's name is what there's to know then */
+    [data-away="page"] > .ligma-ai-name { max-width: 420px; }
+    [data-away="page"] > .ligma-ai-name > span:last-child { flex: none; max-width: 200px; }
+    [data-ligma-ai-canvas] > .ligma-ai-cursor { z-index: 1; }
+    /* Around the canvas while it follows one, as Figma's own */
+    .ligma-ai-led { border: 2px solid var(--ai); box-sizing: border-box; transition: opacity .2s; }
+    [data-ligma-ai-canvas] > .ligma-ai-follow {
+      z-index: 2; display: flex; align-items: center; height: 28px; border-radius: 14px; background: var(--ai); color: #fff; pointer-events: auto; white-space: nowrap;
+      box-shadow: 0 2px 6px rgba(0,0,0,.18); font: 450 11px/28px var(--ligma-font, Inter), Inter, system-ui, sans-serif; letter-spacing: .055px;
+    }
+    .ligma-ai-follow > button { all: unset; box-sizing: border-box; height: 28px; cursor: pointer; }
+    .ligma-ai-follow > button:first-child { padding: 0 4px 0 12px; border-radius: 14px 0 0 14px; font-weight: 550; }
+    .ligma-ai-follow > button:first-child:disabled { cursor: default; }
+    .ligma-ai-follow > button:last-child { display: grid; place-items: center; width: 28px; border-radius: 0 14px 14px 0; }
+    .ligma-ai-follow > button:not(:disabled):hover { background: rgba(0,0,0,.16); }
+    .ligma-ai-follow > button:not(:disabled):active { background: rgba(0,0,0,.28); }
+    .ligma-ai-follow > button:focus-visible { box-shadow: inset 0 0 0 2px #fff; }
   `;
 
   const element = (tag, className) => {
@@ -78,7 +101,14 @@
 
   // --- Where things are ---
 
-  const figmaCanvas = () => [...document.querySelectorAll("canvas")].find((one) => !layer?.contains(one));
+  // The design's, not one of a thumbnail or a panel's preview
+  const figmaCanvas = () => {
+    const [largest] = [...document.querySelectorAll("canvas")]
+      .filter((one) => !layer?.contains(one))
+      .map((one) => ({ one, size: one.offsetWidth * one.offsetHeight }))
+      .sort((a, b) => b.size - a.size);
+    return largest?.size ? largest.one : null;
+  };
   const view = () => {
     try {
       const { bounds, zoom } = window.figma.viewport;
@@ -88,6 +118,45 @@
     }
   };
   const pageOf = (node) => (node && node.type !== "PAGE" ? pageOf(node.parent) : node);
+  const pageNow = () => {
+    try {
+      return window.figma.currentPage;
+    } catch {
+      return null;
+    }
+  };
+  const isHere = (agent) => !agent.page || agent.page.removed || agent.page.id === pageNow()?.id;
+
+  // What Figma's panels leave of the canvas, from its top left corner
+  let room = null;
+  let measured = 0;
+  const measure = (now) => {
+    if (room && now - measured < 700) return;
+    measured = now;
+    const edges = api.edges?.();
+    const from = layer.getBoundingClientRect();
+    const whole = { x: 0, y: 0, width: layer.clientWidth, height: layer.clientHeight };
+    const free = edges && { x: edges.left - from.left, y: edges.top - from.top, width: edges.right - edges.left, height: edges.bottom - edges.top };
+    room = free && free.width > 200 && free.height > 160 ? free : whole;
+  };
+  // Whether a panel or toolbar is over a place on the canvas. Comments and
+  // the like are too small to hide a cursor
+  const isCovered = (x, y) => {
+    const from = layer.getBoundingClientRect();
+    for (const found of document.elementsFromPoint(from.left + x, from.top + y)) {
+      if (layer.contains(found)) continue;
+      if (found.tagName === "CANVAS") return false;
+      const { width, height } = found.getBoundingClientRect();
+      if (Math.min(width, height) < 36) continue;
+      return width < innerWidth * 0.6 || height < innerHeight * 0.6;
+    }
+    return false;
+  };
+  const middle = (at = view()) => {
+    if (!at) return null;
+    const { x, y, width, height } = room ?? { x: 0, y: 0, width: at.width * at.zoom, height: at.height * at.zoom };
+    return { x: at.x + (x + width / 2) / at.zoom, y: at.y + (y + height / 2) / at.zoom };
+  };
 
   // The layers of `ids` to show, without those in another of them
   const find = async (ids) => {
@@ -99,6 +168,14 @@
       .filter((node) => !inside(node) && node.absoluteBoundingBox)
       .map((node) => ({ name: node.type === "SLIDE" && /^\d+$/.test(node.name) ? `Slide ${node.name}` : node.name, page: pageOf(node), box: { ...node.absoluteBoundingBox } }))
       .slice(0, MARKS);
+  };
+  // The page among `ids`, for a call about that rather than its layers
+  const findPage = async (ids) => {
+    for (const id of ids.slice(0, 20)) {
+      const node = /^\d+:\d+$/.test(id) ? await window.figma.getNodeByIdAsync(id).catch(() => null) : null;
+      if (node?.type === "PAGE") return node;
+    }
+    return null;
   };
 
   // The part of `box` in view, or all of it if none is
@@ -121,13 +198,17 @@
     const cursor = element("div", "ligma-ai-cursor");
     cursor.innerHTML = POINTER;
     const label = element("div", "ligma-ai-name");
-    const [title, status] = [document.createElement("b"), document.createElement("span")];
+    const [arrow, title, status, where] = ["i", "b", "span", "span"].map((tag) => document.createElement(tag));
+    arrow.innerHTML = '<svg width="8" height="8" viewBox="0 0 8 8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 4h6M4.500 1.500 7 4 4.500 6.500"/></svg>';
     title.textContent = name;
-    label.append(title, status);
-    label.addEventListener("click", () => agent.boxes?.length && glide(agent.boxes, true));
+    label.append(arrow, title, status, where);
+    label.addEventListener("click", () => follow(true, name));
     cursor.append(label);
+    cursor.setAttribute("aria-hidden", "true");
     cursor.style.opacity = 0;
-    agent = { name, hue, saturation, lightness, cursor, status, calls: new Map(), ended: 0, phase: null, at: null, way: null, stops: [], turn: 0, boxes: null, page: null };
+    agent = { name, hue, saturation, lightness, cursor, arrow, status, where, calls: new Map(), ended: 0, phase: null, at: null, way: null, stops: [], turn: 0, boxes: null, page: null };
+    // Another takes over once the one followed is gone
+    if (following ? !paused && !agents.has(following) : always && !declined) follow(true, agent);
     agents.set(name, agent);
     return agent;
   };
@@ -148,28 +229,21 @@
 
   // Sends it to `places`, in reading order, lighting each up as `kind`
   const visit = (agent, places, kind, word) => {
-    const current = window.figma.currentPage;
-    // Another takes over once the one followed is gone
-    if (following && !agents.has(following)) following = agent.name;
-    if (following === agent.name && places.length) {
-      const { page } = places[0];
-      if (page && page !== current) {
-        window.figma.setCurrentPageAsync(page).then(() => visit(agent, places, kind, word), () => {});
-        return;
-      }
-      glide(places.map(({ box }) => box));
-    }
-    agent.page = places[0]?.page ?? current;
     agent.boxes = places.map(({ box }) => box);
     const rows = [...places].sort((a, b) => a.box.y - b.box.y || a.box.x - b.box.x);
     // What it didn't get to yet lights up now
     for (const stop of agent.stops) stop.arrive?.();
     const each = Math.ceil(rows.length / STOPS);
+    // One look at them all, unless they're too far apart to make out
+    const together = rows.length > 0 && fits(agent.boxes) >= 0.12;
     agent.stops = [];
     for (let at = 0; at < rows.length; at += each) {
       const group = rows.slice(at, at + each);
+      const boxes = group.map(({ box }) => box);
       agent.stops.push({
         box: group[0].box,
+        page: group[0].page,
+        looks: together ? agent.boxes : fits(boxes) >= 0.12 ? boxes : boxes.slice(0, 1),
         arrive: () => {
           group.forEach(({ box, page }, order) => light(agent, box, page, kind, order * 40));
           if (word) say(agent, `${word} ${group[0].name}`);
@@ -181,22 +255,44 @@
   };
 
   // Stays where it is, as what it still had to show is over
-  const halt = (agent) => Object.assign(agent, { stops: [], way: null });
+  const halt = (agent) => Object.assign(agent, { stops: [], way: null, latest: null });
+
+  // Where a long edit has got to, no more often than the eye can follow
+  const hop = (agent, now) => {
+    const { latest } = agent;
+    if (!latest || agent.way || agent.stops.length || now - (agent.hopped ?? 0) < 320) return;
+    agent.latest = null;
+    let place = null;
+    try {
+      if (!latest.removed && latest.type !== "PAGE" && latest.absoluteBoundingBox) place = { name: latest.name, page: pageOf(latest), box: { ...latest.absoluteBoundingBox } };
+    } catch {}
+    if (!place) return;
+    agent.hopped = now;
+    visit(agent, [place], "edit", WORDS.edit);
+  };
 
   const next = (agent, now) => {
-    const stop = agent.stops.shift();
+    const [stop] = agent.stops;
     const at = view();
-    if (!stop || !at) return;
-    const { x, y, width, height } = seen(stop.box, at);
+    if (!at) return;
+    agent.stops.shift();
+    const wasHere = isHere(agent);
+    const onSame = !agent.page || !stop.page || agent.page.id === stop.page.id;
+    if (stop.page) agent.page = stop.page;
+    const { x, y, width, height } = isHere(agent) && !isFollowed(agent) ? seen(stop.box, at) : stop.box;
     const to = { x: x + width * 0.62, y: y + height * 0.6 };
-    if (!agent.at || calm.matches) {
+    agent.looks = stop.looks;
+    if (isFollowed(agent)) aimAt(stop.looks);
+    if (!agent.at || !onSame || !wasHere || calm.matches) {
       agent.at = to;
       stop.arrive();
       agent.rest = now + 160;
       return;
     }
     const far = Math.hypot(to.x - agent.at.x, to.y - agent.at.y) * at.zoom;
-    agent.way = { from: agent.at, to, began: now, takes: between(180 + far * 0.6, 220, agent.stops.length ? 420 : 640), stop };
+    // Slower with the canvas along, to see where it goes
+    const longest = isFollowed(agent) && far > 1200 ? 900 : agent.stops.length ? 420 : 640;
+    agent.way = { from: agent.at, to, began: now, takes: between(180 + far * 0.6, 220, longest), stop };
   };
 
   const step = (agent, now) => {
@@ -221,12 +317,12 @@
   // --- Layers lighting up ---
 
   const light = (agent, box, page, kind, delay) => {
-    if (!layer || page !== window.figma.currentPage || marks.size >= MARKS * 2) return;
+    if (!layer || (page && page.id !== pageNow()?.id) || marks.size >= MARKS * 2) return;
     const made = element("div", "ligma-ai-mark");
     made.style.setProperty("--ai", tint(agent));
     made.style.setProperty("--ai-soft", `hsl(${agent.hue} ${agent.saturation}% ${agent.lightness}% / .22)`);
     const frame = element("div", "ligma-ai-frame");
-    const mark = { box, element: made };
+    const mark = { box, element: made, page: pageNow()?.id };
     const done = (animation) => animation.finished.catch(() => {}).then(() => (made.remove(), marks.delete(mark)));
     made.append(frame);
     layer.append(made);
@@ -345,7 +441,7 @@
     glow.steady = Math.abs(wanted - glow.level) < 0.005;
     if (still && glow.steady && !glow.lost) return glow.level;
     // Comes sooner than it goes
-    glow.level += (wanted - glow.level) * (1 - Math.exp(-passed / (wanted > glow.level ? 260 : 700)));
+    glow.level += (wanted - glow.level) * (1 - Math.exp(-passed / (wanted > glow.level ? 260 : 380)));
     glow.pulse *= Math.exp(-passed / 500);
     const { gl, uniform, canvas, of } = glow;
     if (!gl) {
@@ -358,7 +454,7 @@
       Object.assign(canvas, { width, height });
       gl.viewport(0, 0, width, height);
     }
-    const place = of.at && at ? { x: between(((of.at.x - at.x) * at.zoom) / wide, 0, 1), y: between(((of.at.y - at.y) * at.zoom) / high, 0, 1) } : { x: 0.5, y: 0.5 };
+    const place = of.at && at && isHere(of) ? { x: between(((of.at.x - at.x) * at.zoom) / wide, 0, 1), y: between(((of.at.y - at.y) * at.zoom) / high, 0, 1) } : { x: 0.5, y: 0.5 };
     glow.at ??= place;
     const drift = 1 - Math.exp(-passed / 350);
     glow.at = { x: glow.at.x + (place.x - glow.at.x) * drift, y: glow.at.y + (place.y - glow.at.y) * drift };
@@ -381,40 +477,125 @@
 
   const EDGE = 12;
   const NAME = 24;
+  // Whether the glow is still its
+  const glows = (agent) => glow?.of === agent && glow.level >= 0.012;
   const drawCursor = (agent, now, at) => {
-    const { cursor } = agent;
-    const shown = Boolean(at && agent.at) && !agent.leaving && activeOf(agent, now) && agent.page === window.figma.currentPage;
-    cursor.style.opacity = shown ? (agent.phase && !agent.calls.size && now - agent.ended > QUIET ? 0.6 : 1) : 0;
-    if (!at || !agent.at) return;
+    const { cursor, arrow, where } = agent;
+    // Nothing it does goes without a place: where the user looks, until it
+    // has one of its own
+    if (agent.page?.removed) Object.assign(agent, { page: null, at: null, way: null });
+    if (!agent.at && at) {
+      const { x, y } = middle(at);
+      const nth = [...agents.keys()].indexOf(agent.name);
+      agent.page ??= pageNow();
+      agent.at = { x, y: y + (nth * 40) / at.zoom };
+    }
+    const shown = Boolean(at) && ((!agent.leaving && activeOf(agent, now)) || glows(agent));
+    cursor.style.opacity = shown ? (agent.phase && !agent.calls.size && now - agent.ended > QUIET ? 0.75 : 1) : 0;
+    if (!at) return;
     if (cursor.parentElement !== layer) {
       cursor.style.setProperty("--ai", tint(agent));
       layer.append(cursor);
     }
+    const here = isHere(agent);
     const [wide, high] = [layer.clientWidth, layer.clientHeight];
     const [x, y] = [(agent.at.x - at.x) * at.zoom, (agent.at.y - at.y) * at.zoom];
-    const away = x < 0 || y < 0 || x > wide || y > high;
-    cursor.toggleAttribute("data-away", away && shown);
-    cursor.title = away ? `Go to ${agent.name}` : "";
+    // Its name's place covers what a pointer half under a panel would
+    const away = !here ? "page" : x < 0 || y < 0 || x > wide - 6 || y > high - 6 || isCovered(x + 6, y + 8) ? "near" : null;
+    if (cursor.dataset.away !== (away ?? undefined)) {
+      if (away) cursor.dataset.away = away;
+      else delete cursor.dataset.away;
+      cursor.lastChild.title = away ? `Follow ${agent.name}` : "";
+    }
+    const on = here ? "" : `on ${agent.page.name}`;
+    if (where.textContent !== on) where.textContent = on;
     const label = cursor.lastChild.offsetWidth;
     const side = away ? "" : [x + label + 24 > wide && "left", y + 52 > high && "up"].filter(Boolean).join(" ");
     if (cursor.dataset.side !== side) cursor.dataset.side = side;
-    // At the edge, its name alone says which way it is, clear of the others'
-    const slot = away ? [...agents.values()].filter((one) => one.cursor.hasAttribute("data-away")).indexOf(agent) * (NAME + 4) : 0;
-    const [left, top] = away ? [between(x - label / 2, EDGE, wide - label - EDGE), between(y - NAME / 2, EDGE + slot, high - NAME - EDGE - slot)] : [x, y];
+    let [left, top] = [x, y];
+    if (away) {
+      // One under the other, below the button to follow
+      const slot = [...agents.values()].filter((one) => one.cursor.dataset.away === away).indexOf(agent) * (NAME + 4);
+      const [low, high] = [room.y + EDGE, room.y + room.height - NAME - EDGE];
+      const across = (x) => between(x, room.x + EDGE, Math.max(room.x + EDGE, room.x + room.width - label - EDGE));
+      if (here) [left, top] = [across(x - label / 2), between(y - NAME / 2, low + slot, high - slot)];
+      else [left, top] = [across(room.x + (room.width - label) / 2), low + (following ? 36 : 0) + slot];
+      // Clear of toolbars and Ligma's window
+      const covered = () => [0, 0.5, 1].some((part) => isCovered(left + label * part, top + NAME / 2));
+      const [towards, down] = [Math.sign(room.x + room.width / 2 - left - label / 2), top > room.y + room.height / 2 ? -1 : 1];
+      for (let tries = 0; tries < 14 && covered(); tries++) {
+        if (!here || Math.abs(left + label / 2 - room.x - room.width / 2) < room.width / 4 || tries % 2) top += 12 * down;
+        else left += 24 * towards;
+      }
+      if (here) arrow.style.transform = `rotate(${Math.atan2(y - top - NAME / 2, x - left - label / 2).toFixed(2)}rad)`;
+    }
     cursor.style.transform = `translate(${left.toFixed(1)}px, ${top.toFixed(1)}px)`;
   };
+
+  // The button at the top of the canvas while one is followed, or was until
+  // the user moved the canvas
+  const drawFollow = (now) => {
+    const agent = agents.get(following);
+    if (!agent) {
+      bar?.root.remove();
+      led?.remove();
+      bar = led = null;
+      return;
+    }
+    if (!bar) {
+      const root = element("div", "ligma-ai-follow");
+      const [main, stop] = [document.createElement("button"), document.createElement("button")];
+      stop.innerHTML = '<svg width="8" height="8" viewBox="0 0 8 8" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" aria-hidden="true"><path d="m1 1 6 6M7 1 1 7"/></svg>';
+      stop.title = "Stop following";
+      stop.setAttribute("aria-label", "Stop following");
+      main.addEventListener("click", () => follow(true, following));
+      stop.addEventListener("click", () => follow(false));
+      // Figma takes keys as shortcuts otherwise
+      for (const type of ["keydown", "keyup"]) root.addEventListener(type, (event) => event.key !== "Escape" && event.stopPropagation());
+      root.append(main, stop);
+      led = element("div", "ligma-ai-led");
+      led.setAttribute("aria-hidden", "true");
+      bar = { root, main };
+      layer.append(led, root);
+    }
+    const text = `${paused ? "Keep following" : "Following"} ${agent.name}`;
+    if (bar.main.textContent !== text) bar.main.textContent = text;
+    if (bar.main.disabled === paused) bar.main.disabled = !paused;
+    led.style.opacity = paused ? 0 : 1;
+    const color = tint(agent);
+    if (bar.color !== color) for (const one of [bar.root, led]) one.style.setProperty("--ai", (bar.color = color));
+    const width = bar.root.offsetWidth;
+    const [left, top] = [Math.round(room.x + (room.width - width) / 2), room.y + EDGE];
+    if (bar.place !== [left, top, room.width, room.height].join() || now - bar.checked > 700) {
+      Object.assign(bar, { place: [left, top, room.width, room.height].join(), checked: now });
+      let down = 0;
+      while (down < 200 && [0, 0.5, 1].some((part) => isCovered(left + width * part, top + down + 14))) down += 12;
+      bar.root.style.transform = `translate(${left}px, ${top + down}px)`;
+      Object.assign(led.style, { transform: `translate(${room.x}px, ${room.y}px)`, width: `${room.width}px`, height: `${room.height}px` });
+    }
+  };
+  let bar = null;
+  let led = null;
 
   const loop = (now) => {
     looping = false;
     const canvas = figmaCanvas();
-    if (!canvas || !on) return clear();
+    if (!on) return clear();
+    // Gone for a moment, as Figma puts up another
+    if (!canvas) {
+      if (!agents.size) return clear();
+      glow?.gl?.getExtension("WEBGL_lose_context")?.loseContext();
+      layer?.remove();
+      layer = glow = bar = led = room = null;
+      marks.clear();
+      return wake(500);
+    }
     const passed = Math.min(now - last, 100);
     last = now;
     if (!style.isConnected) (document.head ?? document.documentElement).append(style);
     if (!layer) {
       layer = element("div", "");
       layer.setAttribute("data-ligma-ai-canvas", "");
-      layer.setAttribute("aria-hidden", "true");
     }
     if (layer.parentElement !== canvas.parentElement) canvas.after(layer);
     const box = [canvas.offsetLeft, canvas.offsetTop, canvas.offsetWidth, canvas.offsetHeight].map((side) => `${side}px`);
@@ -422,12 +603,18 @@
       layer.dataset.box = box.join();
       [layer.style.left, layer.style.top, layer.style.width, layer.style.height] = box;
     }
-    const at = view();
+    measure(now);
     const clock = Date.now();
     for (const agent of agents.values()) {
+      hop(agent, now);
       step(agent, now);
+    }
+    track(now, passed);
+    const at = view();
+    for (const agent of agents.values()) {
       drawCursor(agent, clock, at);
-      if (!activeOf(agent, clock) || (agent.leaving && clock > agent.leaving)) {
+      if (glows(agent) && !agent.calls.size) agent.gone = 0;
+      else if (!activeOf(agent, clock) || (agent.leaving && clock > agent.leaving)) {
         if (!agent.gone) agent.gone = clock;
         if (clock - agent.gone > 600) {
           agent.cursor.remove();
@@ -437,8 +624,12 @@
         agent.gone = 0;
       }
     }
+    if (!agents.size) unfollow();
+    drawFollow(now);
     if (at) {
-      for (const { box, element: made } of marks) {
+      const page = pageNow()?.id;
+      for (const { box, element: made, page: its } of marks) {
+        made.style.visibility = its === page ? "" : "hidden";
         // No larger than the canvas, or so, as a layer zoomed in on is huge
         const [left, right] = [box.x - at.x, box.x + box.width - at.x].map((x) => between(x * at.zoom, -40, layer.clientWidth + 40));
         const [top, bottom] = [box.y - at.y, box.y + box.height - at.y].map((y) => between(y * at.zoom, -40, layer.clientHeight + 40));
@@ -448,11 +639,10 @@
     // Left as it is once nothing has moved for long, such as while it asks
     const still = now - busy > QUIET;
     const level = drawGlow(clock, passed, at, still);
-    moveView(now);
-    if (!agents.size && !marks.size && level < 0.004) return clear();
+    if (!agents.size && !marks.size && level < 0.012) return clear();
     // With only the glow moving, slowly at that, a few frames a second do
     const place = at && [at.x, at.y, at.zoom].join();
-    if (place !== lastView || (glow && !glow.steady) || marks.size || moving || [...agents.values()].some((agent) => agent.way || agent.stops.length || agent.calls.size)) busy = now;
+    if (place !== lastView || (glow && !glow.steady) || marks.size || camera.aim || [...agents.values()].some((agent) => agent.way || agent.latest || agent.stops.length || agent.calls.size)) busy = now;
     lastView = place;
     wake(now - busy > QUIET ? 500 : now - busy > 1500 ? 80 : 0);
   };
@@ -472,78 +662,182 @@
     // Figma's page has few contexts to spare
     glow?.gl?.getExtension("WEBGL_lose_context")?.loseContext();
     layer?.remove();
-    layer = glow = null;
+    layer = glow = bar = led = room = null;
     marks.clear();
     for (const agent of agents.values()) agent.cursor.remove();
     agents.clear();
+    unfollow();
   };
 
   // --- Following ---
 
-  // The name of the one followed
+  // The name of the one followed, and whether the user has moved the canvas
+  // since, which leaves it to them until they ask for it again
   let following = null;
-  let moving = null;
-  const follow = (to) => {
-    const agent = to && [...agents.values()].sort((a, b) => b.calls.size - a.calls.size || b.ended - a.ended)[0];
-    following = agent?.name ?? null;
-    if (!agent) moving = null;
-    else if (agent.boxes) {
-      const { name, page, boxes } = agent;
-      if (!page || page === window.figma.currentPage) glide(boxes);
-      else window.figma.setCurrentPageAsync(page).then(() => following === name && glide(boxes), () => {});
+  let paused = false;
+  // Follow each as it starts, by the setting, unless told not to this time
+  let always = false;
+  let declined = false;
+  const isFollowed = (agent) => !paused && following === agent.name;
+  // `aim` is where it's going, `speed` how fast, and `left` how Ligma last
+  // left the view, to tell when someone moved it
+  const camera = { aim: null, speed: { x: 0, y: 0, zoom: 0 }, left: null, moved: 0, page: null, going: false };
+
+  const told = () => api.onfollow?.();
+  const follow = (to, which) => {
+    const agent = to && ((typeof which === "string" ? agents.get(which) : which) ?? [...agents.values()].sort((a, b) => b.calls.size - a.calls.size || b.ended - a.ended)[0]);
+    Object.assign(camera, { aim: null, left: null, page: pageNow()?.id, speed: { x: 0, y: 0, zoom: 0 } });
+    paused = false;
+    if (agent) {
+      following = agent.name;
+      aimAt(agent.looks ?? agent.boxes, agent.at);
+    } else {
+      following = null;
+      declined = !to;
     }
-  };
-  // Moves the canvas to `boxes`, unless they're in good view already
-  const glide = (boxes, anyway = false) => {
-    const at = view();
-    if (!at || !boxes.length) return;
-    const left = Math.min(...boxes.map(({ x }) => x));
-    const top = Math.min(...boxes.map(({ y }) => y));
-    const width = Math.max(1, ...boxes.map((box) => box.x + box.width - left));
-    const height = Math.max(1, ...boxes.map((box) => box.y + box.height - top));
-    const inside = left >= at.x && top >= at.y && left + width <= at.x + at.width && top + height <= at.y + at.height;
-    if (inside && !anyway && Math.max(width / at.width, height / at.height) > 0.12) return;
-    const [wide, high] = [at.width * at.zoom, at.height * at.zoom];
-    const zoom = between(Math.min((wide * 0.6) / width, (high * 0.6) / height), 0.02, 1);
-    const from = { x: at.x + at.width / 2, y: at.y + at.height / 2, zoom: at.zoom };
-    const to = { x: left + width / 2, y: top + height / 2, zoom };
-    moving = { from, to, began: null, takes: calm.matches ? 0 : 700 };
+    told();
     wake();
   };
-  const moveView = (now) => {
-    if (!moving) return;
-    moving.began ??= now;
-    const { from, to, began, takes } = moving;
-    const part = takes ? between((now - began) / takes, 0, 1) : 1;
-    const along = smooth(part);
-    const zoom = from.zoom * (to.zoom / from.zoom) ** along;
-    // Zooming in or out, the place moves as much on screen all along
-    const way = from.zoom === to.zoom ? along : (1 / from.zoom - 1 / zoom) / (1 / from.zoom - 1 / to.zoom);
+  const pause = () => {
+    if (!following || paused) return;
+    paused = true;
+    camera.aim = null;
+    told();
+  };
+  // Once none is left. It goes on with the next, unless the user went
+  // elsewhere meanwhile
+  const unfollow = () => {
+    declined = false;
+    camera.aim = null;
+    if (!paused) return;
+    paused = false;
+    following = null;
+    told();
+  };
+
+  const around = (boxes) => {
+    const x = Math.min(...boxes.map((box) => box.x));
+    const y = Math.min(...boxes.map((box) => box.y));
+    return { x, y, width: Math.max(1, ...boxes.map((box) => box.x + box.width - x)), height: Math.max(1, ...boxes.map((box) => box.y + box.height - y)) };
+  };
+  const roomNow = () => room ?? { x: 0, y: 0, width: layer?.clientWidth || innerWidth, height: layer?.clientHeight || innerHeight };
+  // The zoom at which `boxes` fill much of the canvas
+  const fits = (boxes) => {
+    const { width, height } = around(boxes);
+    const space = roomNow();
+    return between(Math.min((space.width * 0.62) / width, (space.height * 0.62) / height), 0.02, 1);
+  };
+  // Has the canvas go to `boxes`, unless they're in good view already, or to
+  // the place `spot`
+  const aimAt = (boxes, spot) => {
+    const at = view();
+    if (!at) return;
+    if (!boxes?.length) {
+      if (spot) camera.aim = { ...spot, zoom: at.zoom };
+      return;
+    }
+    const box = around(boxes);
+    const space = roomNow();
+    const [left, top] = [(box.x - at.x) * at.zoom - space.x, (box.y - at.y) * at.zoom - space.y];
+    const [width, height] = [box.width * at.zoom, box.height * at.zoom];
+    const inside = left >= 0 && top >= 0 && left + width <= space.width && top + height <= space.height;
+    if (inside && Math.max(width / space.width, height / space.height) > 0.1) {
+      camera.aim = null;
+      return;
+    }
+    // Small layers near each other don't make it zoom in and out
+    const best = fits(boxes);
+    const zoom = at.zoom < best && at.zoom > best * 0.4 && Math.max(width / space.width, height / space.height) > 0.1 ? at.zoom : best;
+    camera.aim = { x: box.x + box.width / 2, y: box.y + box.height / 2, zoom };
+  };
+
+  // Eases `value` to `to`, as on a spring that doesn't bounce
+  const ease = (value, to, key, passed, takes) => {
+    const pull = 2 / takes;
+    const part = pull * passed;
+    const fade = 1 / (1 + part + 0.48 * part ** 2 + 0.235 * part ** 3);
+    const gap = value - to;
+    const drift = (camera.speed[key] + pull * gap) * passed;
+    camera.speed[key] = (camera.speed[key] - pull * drift) * fade;
+    return to + (gap + drift) * fade;
+  };
+
+  // Keeps the canvas on the cursor of the one followed, each frame
+  const track = (now, passed) => {
+    const agent = agents.get(following);
+    const at = view();
+    if (!agent || paused || !at || !layer) return;
+    const page = pageNow();
+    if (camera.going) return;
+    if (camera.page && page && page.id !== camera.page) return pause();
+    camera.page = page?.id;
+    if (!isHere(agent)) {
+      camera.going = true;
+      const done = (there) => {
+        camera.going = false;
+        if (!there) return pause();
+        Object.assign(camera, { page: pageNow()?.id, left: null, jump: true });
+        if (following === agent.name) aimAt(agent.looks ?? agent.boxes, agent.at);
+        wake();
+      };
+      window.figma.setCurrentPageAsync(agent.page).then(() => done(true), () => done(false));
+      return;
+    }
+    const { left } = camera;
+    const sized = left && (Math.abs(left.width * left.zoom - at.width * at.zoom) > 1 || Math.abs(left.height * left.zoom - at.height * at.zoom) > 1);
+    if (sized) camera.left = null;
+    // The keyboard moves the canvas as well
+    else if (left && !camera.aim && now - camera.moved > 400) {
+      const gone = Math.hypot(left.x + left.width / 2 - at.x - at.width / 2, left.y + left.height / 2 - at.y - at.height / 2) * at.zoom;
+      if (gone > 3 || Math.abs(Math.log(at.zoom / left.zoom)) > 0.01) return pause();
+    }
+    const space = roomNow();
+    // From the middle of the canvas to that of what panels leave of it
+    const [aside, below] = [space.x + space.width / 2 - (at.width * at.zoom) / 2, space.y + space.height / 2 - (at.height * at.zoom) / 2];
+    const from = { x: at.x + at.width / 2 + aside / at.zoom, y: at.y + at.height / 2 + below / at.zoom, zoom: at.zoom };
+    const to = { ...from };
+    const { aim } = camera;
+    if (aim) {
+      const views = (Math.hypot(aim.x - from.x, aim.y - from.y) * from.zoom) / Math.min(space.width, space.height);
+      if (calm.matches || camera.jump) Object.assign(to, aim);
+      else {
+        const time = passed / 1000;
+        // Further out on a long way, so it's seen where it goes
+        const height = Math.log(aim.zoom) - (views > 1 ? Math.min(Math.log(views), 2.2) * 0.8 : 0);
+        to.zoom = Math.exp(ease(Math.log(from.zoom), Math.max(height, Math.log(0.02)), "zoom", time, 0.3));
+        to.x = ease(from.x, aim.x, "x", time, 0.26);
+        to.y = ease(from.y, aim.y, "y", time, 0.26);
+      }
+      camera.jump = false;
+      if (Math.hypot(aim.x - to.x, aim.y - to.y) * to.zoom < 0.5 && Math.abs(Math.log(aim.zoom / to.zoom)) < 0.002) {
+        Object.assign(to, aim);
+        Object.assign(camera, { aim: null, speed: { x: 0, y: 0, zoom: 0 } });
+      }
+    }
+    // Whatever the way, the cursor stays in view with its name
+    if (agent.at) {
+      const [across, down] = [Math.max(40, space.width / 2 - 120), Math.max(40, space.height / 2 - 72)].map((most) => most / to.zoom);
+      to.x = between(to.x, agent.at.x - across, agent.at.x + across);
+      to.y = between(to.y, agent.at.y - down, agent.at.y + down);
+    }
+    if (Math.hypot(to.x - from.x, to.y - from.y) * to.zoom < 0.05 && Math.abs(to.zoom / from.zoom - 1) < 1e-4) {
+      camera.left ??= at;
+      return;
+    }
     try {
       const { viewport } = window.figma;
-      viewport.zoom = zoom;
-      viewport.center = { x: from.x + (to.x - from.x) * way, y: from.y + (to.y - from.y) * way };
+      viewport.zoom = to.zoom;
+      viewport.center = { x: to.x - aside / to.zoom, y: to.y - below / to.zoom };
+      camera.moved = now;
+      camera.left = view();
     } catch {
-      moving = null;
+      pause();
     }
-    if (part === 1) moving = null;
   };
   // The cursors keep up with the canvas as it's moved
   for (const type of ["wheel", "pointermove"]) window.addEventListener(type, () => resting && wake(), { capture: true, passive: true });
-  // Moving the canvas oneself ends it, as in Figma
-  for (const type of ["wheel", "pointerdown"]) {
-    window.addEventListener(
-      type,
-      (event) => {
-        if (!(following || moving) || event.target?.tagName !== "CANVAS") return;
-        moving = null;
-        if (!following) return;
-        following = null;
-        api.onfollow?.();
-      },
-      { capture: true, passive: true },
-    );
-  }
+  // Moving the canvas oneself leaves it to them
+  for (const type of ["wheel", "pointerdown"]) window.addEventListener(type, (event) => event.target?.tagName === "CANVAS" && pause(), { capture: true, passive: true });
 
   // --- What happens ---
 
@@ -576,7 +870,9 @@
         const turn = ++agent.turn;
         wake();
         const word = WORDS[tool] ?? "";
-        const places = await find(named(tool, args));
+        const ids = named(tool, args);
+        const places = await find(ids);
+        const page = places.length ? null : await findPage([...ids, ...(args.page ? [args.page] : [])]);
         if (turn !== agent.turn) return;
         if (places.length) {
           // An edit lights up what it did once it's done
@@ -585,10 +881,12 @@
           return;
         }
         say(agent, PAGE_WORDS[tool] ?? word);
-        agent.page = window.figma.currentPage;
-        const at = view();
-        // Without a place of its own, it comes in where the user looks
-        if (!agent.at && at) agent.at = { x: at.x + at.width / 2, y: at.y + at.height / 2 };
+        // On the page it's about, or where it was. Until it has a place, it
+        // comes in where the user looks
+        if (page && page.id !== agent.page?.id) {
+          const [first] = page.children ?? [];
+          Object.assign(agent, { page, way: null, at: first?.absoluteBoundingBox ? { x: first.absoluteBoundingBox.x, y: first.absoluteBoundingBox.y } : { x: 0, y: 0 }, looks: null, boxes: null });
+        }
       });
     },
     end(id, result) {
@@ -612,13 +910,20 @@
         setTimeout(() => turn === agent.turn && !agent.calls.size && !agent.stops.length && agent.phase !== "asking" && say(agent, ""), 2200);
       });
     },
-    // The file's cards, and whether to show anything at all
-    tasks({ cards = [], canvas = true }) {
+    // The layer an edit is at, which may take a while to get through them all
+    working(client, node) {
+      const agent = agents.get(client);
+      if (agent) agent.latest = node;
+    },
+    // The file's cards, whether to show anything at all, and whether to
+    // follow them without being asked
+    tasks({ cards = [], canvas = true, follow: follows = false }) {
       on = canvas;
+      always = follows;
       clearTimeout(loading);
       if (!on) return clear();
       if (cards.length && !figmaCanvas()) {
-        loading = setTimeout(() => api.tasks({ cards, canvas }), 1000);
+        loading = setTimeout(() => api.tasks({ cards, canvas, follow: follows }), 1000);
         return;
       }
       quietly(() => {
@@ -653,7 +958,7 @@
       });
     },
     get following() {
-      return following !== null;
+      return following !== null && !paused;
     },
     // Whether there's anything to follow
     get shows() {
@@ -661,6 +966,8 @@
     },
     follow,
     onfollow: null,
+    // What Figma's panels leave of the canvas, which window.js knows
+    edges: null,
   };
   const ask = async (agent, card) => {
     const turn = ++agent.turn;
@@ -668,14 +975,8 @@
     const places = await find([...card.ask.areas, ...card.ask.deletes].map(({ id }) => id));
     if (turn !== agent.turn) return;
     if (places.length) visit(agent, places.slice(0, 1), "read");
-    else if (!agent.at) agent.at = middle();
-    agent.page ??= window.figma.currentPage;
     say(agent, "Waiting for you");
     wake();
-  };
-  const middle = () => {
-    const at = view();
-    return at && { x: at.x + at.width / 2, y: at.y + at.height / 2 };
   };
   window.__ligmaMcpCanvas = api;
 })();

@@ -60,10 +60,12 @@ pub const SIGNAL_HOST: &str = "mcp.ligma.invalid";
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static ON_CANVAS: AtomicBool = AtomicBool::new(true);
+static FOLLOWS: AtomicBool = AtomicBool::new(false);
 
 pub fn init(settings: &crate::settings::Settings) {
     ENABLED.store(settings.ligma_mcp, Ordering::Relaxed);
     ON_CANVAS.store(settings.ligma_mcp_canvas, Ordering::Relaxed);
+    FOLLOWS.store(settings.ligma_mcp_follow, Ordering::Relaxed);
 }
 
 /// Whether AI tools may use files
@@ -74,6 +76,11 @@ pub fn enabled() -> bool {
 /// Whether the canvas shows what they do (see canvas.js)
 fn on_canvas() -> bool {
     enabled() && ON_CANVAS.load(Ordering::Relaxed)
+}
+
+/// Whether the canvas goes along with them without being asked
+fn follows() -> bool {
+    FOLLOWS.load(Ordering::Relaxed)
 }
 
 pub fn apply_settings(app: &AppHandle, settings: &crate::settings::Settings) {

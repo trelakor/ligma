@@ -1165,7 +1165,7 @@
   // What a task makes that isn't a layer, and where the user allows it
   const placeOf = (op) => ({ PAGE: PAGES, VARIABLE: library.AREA, STYLE: library.AREA })[String(op.type).toUpperCase()];
 
-  const edit = async (figma, { changes, scope, created, marks: marked = {}, removed: earlier = [], deletes, deleted, time }) => {
+  const edit = async (figma, { changes, scope, created, marks: marked = {}, removed: earlier = [], deletes, deleted, time, client }) => {
     const find = finders(figma);
     const deadline = Date.now() + time;
     const inTime = () => {
@@ -1494,6 +1494,15 @@
       };
     };
 
+    // Shows on the canvas where it's got to, and lets that be drawn
+    let breathed = performance.now();
+    const shows = async (node) => {
+      window.__ligmaMcpCanvas?.working(client, node);
+      if (performance.now() - breathed < 40) return;
+      await breathe();
+      breathed = performance.now();
+    };
+
     let at = 0;
     try {
       for (const op of changes) {
@@ -1507,7 +1516,7 @@
             if (op.as !== undefined) answer.push({ as: op.as, ...named(one) });
           } else answer.push({ ...(op.as !== undefined ? { as: op.as } : {}), ...library.named(one) });
         } else if (op.op === "create") {
-          await create(op, op.parent === undefined ? null : await lookUp(op.parent, "parent"), true);
+          await shows(await create(op, op.parent === undefined ? null : await lookUp(op.parent, "parent"), true));
         } else if (op.op === "set" && library.isOne((await lookUp(op.node, "node")).id)) {
           const one = await lookUp(op.node, "node");
           const { op: _, node: __, ...props } = op;
@@ -1526,6 +1535,7 @@
             for (const child of node.children ?? []) touch(child);
           }
           await setProps(figma, node, props, find);
+          await shows(node);
         } else if (op.op === "move") {
           const node = await lookUp(op.node, "node");
           const parent = op.parent === undefined ? node.parent : await lookUp(op.parent, "parent");
@@ -1540,6 +1550,7 @@
           put(node, parent, op.index);
           const { op: _, node: __, parent: ___, index: ____, ...props } = op;
           await setProps(figma, node, props, find);
+          await shows(node);
         } else {
           for (const id of op.nodes ?? [op.node]) {
             const node = await lookUp(id, "node");

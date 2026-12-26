@@ -82,7 +82,7 @@
     [data-asks] > .ligma-ai-bar .ligma-ai-icon { color: var(--color-icon-brand, #007be5); }
     [data-ligma-tasks] .ligma-ai-tool { flex: none; display: grid; place-items: center; width: 24px; height: 24px; border-radius: 5px; color: var(--color-icon, rgba(0,0,0,.9)); }
     [data-ligma-tasks] .ligma-ai-tool:hover { background: var(--color-bg-hover, #f5f5f5); }
-    [data-ligma-tasks] .ligma-ai-tool[aria-pressed="true"] { background: var(--color-bg-selected, #e5f4ff); color: var(--color-icon-brand, #007be5); }
+    [data-ligma-tasks] .ligma-task-button[aria-pressed="true"] { background: var(--color-bg-selected, #e5f4ff); color: var(--color-icon-brand, #007be5); }
     .ligma-ai-spin svg { animation: ligma-ai-spin .8s linear infinite; }
     .ligma-ai-body {
       display: flex; flex-direction: column; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
@@ -572,7 +572,6 @@
     activity: '<path d="M9.5 8h8M9.5 12h8M9.5 16h8M6.5 8h.01M6.5 12h.01M6.5 16h.01"/>',
     settings: '<path d="M6 9h6.500M16.5 9H18M6 15h1.500M11.5 15H18"/><circle cx="14.5" cy="9" r="2"/><circle cx="9.5" cy="15" r="2"/>',
     collapse: '<path d="M7.5 12h9"/>',
-    follow: '<circle cx="12" cy="12" r="4"/><path d="M12 5.500V8M12 16v2.500M5.500 12H8M16 12h2.500"/>',
     expand: '<path d="m8.5 10.5 3.5 3.5 3.5-3.5"/>',
   };
   const icon = (name) => {
@@ -745,18 +744,15 @@
     return made;
   };
 
-  // Moves the canvas to what they work on, until the user moves it
+  // Keeps the canvas on their cursor, until the user moves it
   const followTool = () => {
     const { following, shows } = canvas() ?? {};
     if (!shows && !following) return [];
-    const made = tool("follow", "follow", following ? "Stop following on the canvas" : "Follow on the canvas", () => {
-      canvas().follow(!following);
-      render();
-    });
+    const made = button("follow", "ligma-task-button", following ? "Following" : "Follow", () => canvas().follow(!following));
+    made.title = following ? "Stop following on the canvas" : "Keep the canvas on their cursor";
     made.setAttribute("aria-pressed", following);
     return [made];
   };
-  if (canvas()) canvas().onfollow = () => render();
 
   const drawBar = (open) => {
     const { icon: glyph, title, detail, buttons = [] } = summary();
@@ -870,7 +866,7 @@
   // over the canvas
   const free = (x, y) => {
     for (const found of document.elementsFromPoint(x, y)) {
-      if (root.contains(found)) continue;
+      if (root.contains(found) || found.closest("[data-ligma-ai-canvas]")) continue;
       if (found.tagName === "CANVAS") return true;
       const { width, height } = found.getBoundingClientRect();
       // The edges panels are resized by
@@ -935,6 +931,7 @@
     });
   };
   window.addEventListener("resize", () => place());
+  if (canvas()) Object.assign(canvas(), { onfollow: () => render(), edges: canvasEdges });
 
   const render = () => {
     if (pressed) return;
@@ -1074,7 +1071,7 @@
       shownFor = next.open;
       called = true;
     }
-    canvas()?.tasks({ cards: next.cards, canvas: Boolean(next.on && next.canvas) });
+    canvas()?.tasks({ cards: next.cards, canvas: Boolean(next.on && next.canvas), follow: next.follow === true });
     render();
     place();
     outline();
