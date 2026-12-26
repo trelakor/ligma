@@ -326,16 +326,41 @@ fn arriving(name: &str, seed: u64, times: usize, split: Option<u32>) -> Vec<Stri
                 }
                 std::thread::yield_now();
             }
-            // Less often, as what's drawn wrong isn't seen from elsewhere
-            if random.below(4) > 0 {
-                held = !held;
-                stage.images.hold(held);
-                done.push(format!("{} passes, {}", last.0, if held { "held" } else { "coming" }));
-            } else {
-                at = random.below(looks.len());
-                stage.look(looks[at]);
-                done.push(format!("{} passes, look {at}", last.0));
-            }
+            // Mostly those, as what's drawn wrong isn't seen from elsewhere
+            let what = match random.below(11) {
+                0..6 => {
+                    held = !held;
+                    stage.images.hold(held);
+                    if held { "held" } else { "coming" }.to_string()
+                }
+                6 => {
+                    at = random.below(looks.len());
+                    stage.look(looks[at]);
+                    format!("look {at}")
+                }
+                7 => {
+                    let (here, last) = stage.here();
+                    let (other, passes) = (random.below(looks.len()), random.below(3) as u64 * 30);
+                    stage.tab(&format!("beside {time}")).send(&fixture.frames[0], |header| looks[other].put(header));
+                    std::thread::sleep(Duration::from_millis(passes));
+                    stage.back(here, last);
+                    stage.look(looks[at]);
+                    format!("another tab for {passes} ms")
+                }
+                8 => {
+                    stage.lessen();
+                    "made smaller".into()
+                }
+                9 => {
+                    stage.sleep();
+                    "left alone".into()
+                }
+                _ => {
+                    stage.rerun();
+                    "effects run again".into()
+                }
+            };
+            done.push(format!("{} passes, {what}", last.0));
         }
         stage.images.hold(false);
         let shown = stage.still();
@@ -372,7 +397,7 @@ mod images_any_time {
             })+
         };
     }
-    arriving! { images photos pictures invented_clear outlines silhouettes masks past fading emoji glass_layers skewed seams mixed }
+    arriving! { images photos pictures invented_clear outlines silhouettes masks past fading emoji glass_layers skewed seams mixed shaders grain }
 }
 
 #[test]
