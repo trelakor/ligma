@@ -2184,7 +2184,9 @@ pub fn on_process_terminated(webview: &Webview) {
             state.tabs.iter().find(|tab| tab.id == id).map(|tab| (!state.is_active(tab) && !split(tab), tab.hidden_since))
         };
         match hidden {
-            Some((true, since)) => sleep_now(&app, id, since, true),
+            Some((true, since)) => {
+                sleep_now(&app, id, since, true);
+            }
             Some((false, _)) => reload(&app, id),
             None => {}
         }
@@ -2726,14 +2728,15 @@ pub fn wake_hidden(app: &AppHandle, id: u32) -> Result<(), String> {
         // A frozen one can't answer, and could rest as it was frozen
         let idle = woken.iter().position(|&other| {
             let (held, frozen) = with_tab(app, other, |tab| (tab.held > 0, tab.suspended)).unwrap_or_default();
-            !held && (frozen || can_rest(app, other))
+            if held || !(frozen || can_rest(app, other)) {
+                return false;
+            }
+            // An AI tool may use it by now, or someone look at it
+            let since = with_tab(app, other, |tab| tab.hidden_since).flatten();
+            since.is_none() || sleep_now(app, other, since, false)
         });
         let idle = idle.ok_or("AI tools are already using as many background files as Ligma keeps loaded. Try again in a minute, or ask the user to select this file's tab.")?;
-        let other = woken.remove(idle);
-        let since = with_tab(app, other, |tab| tab.hidden_since).flatten();
-        if since.is_some() {
-            sleep_now(app, other, since, false);
-        }
+        woken.remove(idle);
     }
     let url = with_tab(app, id, |tab| {
         // Selected meanwhile, which wakes it too
@@ -2998,16 +3001,18 @@ fn rest_now(app: &AppHandle, id: u32, since: Instant, rest: Rest) {
                 });
             });
         }
-        Rest::Sleep => sleep_now(app, id, Some(since), false),
+        Rest::Sleep => {
+            sleep_now(app, id, Some(since), false);
+        }
     }
 }
 
 /// Closes tab `id`'s webview, unless it was shown or hidden again since
 /// `since`, its `hidden_since` when it was found due, or an AI tool uses it.
-/// `gone`: its page is lost already, so also then
-fn sleep_now(app: &AppHandle, id: u32, since: Option<Instant>, gone: bool) {
+/// `gone`: its page is lost already, so also then. Returns whether it did
+fn sleep_now(app: &AppHandle, id: u32, since: Option<Instant>, gone: bool) -> bool {
     let Some(webview) = app.get_webview(&label(id)) else {
-        return;
+        return false;
     };
     let url = webview.url().ok();
     let slept = with_tab(app, id, |tab| {
@@ -3027,6 +3032,7 @@ fn sleep_now(app: &AppHandle, id: u32, since: Option<Instant>, gone: bool) {
         let _ = webview.close();
         push_state(app);
     }
+    slept == Some(true)
 }
 
 /// Puts every loaded tab to sleep, the ones on screen too, for game mode
