@@ -187,21 +187,28 @@ let names = known.filter((name) => !args.length || args.some((what) => name.slic
 if (!names.length) fail(`no test has ${args.join(" or ")} in its name`);
 
 // Those of a recording together, in a process of their own, as they share
-// what's drawn of it. The most first, so the last to finish is short
+// what's drawn of it. The longest first, so the last to finish is short
 const groups = new Map();
+// Those that draw their own, some for a minute and more, a few to a process
+const FEW = { editing: 2, lost: 3, memory: 6, rounds: 3, settings: 7 };
+const nth = {};
 for (const name of names) {
   const [kind, recording] = name.slice(PREFIX.length).split("::");
-  const key = { scenes: recording, figma: recording, seams: recording, moving: recording, edits: `edits ${recording}`, skia: `skia ${recording}`, close: name, pieces: name }[kind] ?? kind;
+  const key = { scenes: recording, figma: recording, seams: recording, moving: recording, edits: `edits ${recording}`, skia: `skia ${recording}`, close: name, pieces: name }[kind] ?? (FEW[kind] ? `${kind} ${Math.floor((nth[kind] = (nth[kind] ?? -1) + 1) / FEW[kind])}` : kind);
   groups.set(key, [...(groups.get(key) ?? []), name]);
 }
 const shares = Array.from({ length: parts }, () => []);
-// Without a GPU, one with glass seen up close takes as long as dozens do
-const weight = (group) => group.length * (/::close::seen/.test(group[0]) ? 60 : /::close::/.test(group[0]) ? 25 : /::pieces::.*glass/.test(group[0]) ? 5 : 1);
+// How long each takes next to one of Figma's pictures, 1.5 s with a GPU and 4 s
+// without, from what "Longest" said
+const WEIGHTS = software
+  ? [[/^close::seen/, 300], [/^close::/, 25], [/^editing::/, 30], [/^rounds::/, 8], [/^lost::/, 5], [/^pieces::.*glass/, 5], [/^figma::glass/, 4], [/^settings::/, 3], [/^memory::/, 2.5]]
+  : [[/^close::deep/, 45], [/^close::/, 25], [/^editing::/, 6], [/^rounds::/, 5], [/^memory::/, 5]];
+const weight = (group) => group.length * (WEIGHTS.find(([which]) => which.test(group[0].slice(PREFIX.length)))?.[1] ?? 1);
 const size = (share) => share.reduce((sum, group) => sum + weight(group), 0);
 // While accepting, Skia's in the part that accepts what they're compared with
 const packs = Object.values(Object.groupBy(groups, ([key]) => (accept ? key.replace(/^skia /, "") : key))).map((pack) => pack.map(([, group]) => group));
 for (const pack of packs.sort((a, b) => size(b) - size(a))) shares.reduce((least, share) => (size(share) < size(least) ? share : least)).push(...pack);
-const all = shares[part - 1];
+const all = shares[part - 1].sort((a, b) => weight(b) - weight(a));
 names = all.flat();
 if (!names.length) fail(`they don't make ${parts} parts`);
 // Skia's are compared with what's approved, so while accepting that's first,
@@ -312,7 +319,7 @@ for (const queue of rounds) {
     for (let group; stuck < STUCK && (group = queue.shift()); ) {
       const began = Date.now();
       await run(group);
-      lasted.push([Math.round((Date.now() - began) / 1000), folder(group[0]).slice(0, 2).join("::"), group.length]);
+      lasted.push([Math.round((Date.now() - began) / 1000), folder(group[0]).slice(0, group.length > 1 ? 2 : 3).join("::"), group.length]);
     }
   };
   await Promise.all(Array.from({ length: jobs }, worker));
