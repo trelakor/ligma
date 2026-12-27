@@ -38,6 +38,9 @@ const CYCLE: usize = 3;
 const SIZES: [(u32, u32); CYCLE] = [(1600, 1000), (1100, 900), (1920, 1080)];
 const STEP: Duration = Duration::from_millis(5);
 
+/// Cycles it takes to tell what grows, the first of them to settle
+const JUDGED: usize = 4;
+
 type Held = Vec<(&'static str, usize)>;
 
 impl Painter {
@@ -178,12 +181,12 @@ fn process() -> Held {
 
 /// What's grown over `rounds`, which come in cycles of `every` that differ:
 /// what's held over each of the last of those being more than over each
-/// before, once the first have settled. Nothing's said of too few of them
+/// before, once the first have settled. Too few to tell is as bad
 fn growing(rounds: &[Held], every: usize) -> Vec<String> {
-    let settled = &rounds[rounds.len() / 3..];
+    let settled = &rounds[(rounds.len() / 3 / every * every).max(every).min(rounds.len())..];
     let cycles: Vec<&[Held]> = settled[settled.len() % every..].chunks(every).collect();
     let (before, after) = cycles.split_at(cycles.len() / 2);
-    let Some(last) = rounds.last().filter(|_| before.len() > 1) else { return Vec::new() };
+    let Some(last) = rounds.last().filter(|_| cycles.len() >= 3) else { return vec![format!("{} rounds are too few to tell, it takes {}", rounds.len(), every * JUDGED)] };
     let of = |cycles: &[&[Held]], name: &str| cycles.iter().map(|cycle| cycle.iter().flatten().filter(|(other, _)| *other == name).map(|(_, count)| count).sum::<usize>() / every).collect::<Vec<usize>>();
     let grown = last.iter().filter_map(|(name, _)| {
         let (before, after) = (of(before, name), of(after, name));
@@ -191,6 +194,8 @@ fn growing(rounds: &[Held], every: usize) -> Vec<String> {
         let room = match *name {
             // Up and down by a third, as heaps give back what's free of them
             "KB private" => most / 3,
+            // Never much up or down once settled
+            "KB of the driver's own" => 6 << 10,
             name if name.starts_with("KB") => most / 100 + (1 << 10),
             _ => most / 100 + 2,
         };
@@ -355,6 +360,60 @@ fn opened(files: &[File], edits: &[File]) -> Stage {
 #[test]
 #[ignore = "takes minutes"]
 fn all_day() {
+    let growing = day(&mut || {});
+    assert!(growing.is_empty(), "soak::all_day: these go on growing:\n  {}", growing.join("\n  "));
+}
+
+/// A little more of each held on to each round is told as growing, in as
+/// many rounds as `all_day` takes at least
+#[test]
+#[ignore = "takes minutes"]
+fn leaks_are_told() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let device = super::super::Device::open().unwrap().device;
+    let mut lists = Vec::new();
+    let growing = day(&mut || unsafe {
+        std::mem::forget((0..4).map(|_| vec![1u8; 512 << 10]).collect::<Vec<_>>());
+        let properties = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut heap: Option<ID3D12Heap> = None;
+        device.CreateHeap(&D3D12_HEAP_DESC { SizeInBytes: 8 << 20, Properties: properties, Alignment: 0, Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS }, &mut heap).unwrap();
+        std::mem::forget(heap.unwrap());
+        for _ in 0..20 {
+            let _ = windows::Win32::System::Threading::CreateEventW(None, false, false, None);
+        }
+        for _ in 0..8 {
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+            list.Close().unwrap();
+            lists.push((allocator, list));
+        }
+    });
+    for what in ["KB in heaps", "KB of the GPU", "handles", "KB of the driver's own"] {
+        assert!(growing.iter().any(|grown| grown.starts_with(what)), "soak::leaks_are_told: {what} held on to isn't told, only:\n  {}", growing.join("\n  "));
+    }
+}
+
+/// What goes on growing, up to where it levels off or not, is told apart
+/// from what goes up and down or once, in no more rounds than `all_day` takes
+#[test]
+fn growing_is_told() {
+    let held = |each: &dyn Fn(usize) -> usize, name, rounds| -> Vec<Held> { (0..rounds).map(|round| vec![(name, each(round))]).collect() };
+    let told = |name, each: &dyn Fn(usize) -> usize| growing(&held(each, name, CYCLE * JUDGED), CYCLE).len();
+    let own = "KB of the driver's own";
+    // As measured with what copies images made on 24 threads by turns, and on one
+    let climbed = [271, 183, 188, 195, 195, 200, 203, 209, 209, 210, 211, 212].map(|mb| mb << 10);
+    let level = [406, 153, 153, 153, 153, 153, 153, 153, 153, 154, 154, 154].map(|mb| mb << 10);
+    assert_eq!((told(own, &|round| climbed[round]), told(own, &|round| level[round])), (1, 0));
+    assert_eq!(told("handles", &|round| 670 + round * 5), 1);
+    assert_eq!(told("handles", &|round| 670 + round % 4 * 5), 0);
+    assert_eq!(told("KB of the GPU", &|round| (330 + round * 2) << 10), 1);
+    assert_eq!(told("KB in heaps", &|round| (30 << 10) + round * 600), 1);
+    assert_eq!(told("KB in heaps", &|round| (30 << 10) + (round > 0) as usize * 4000), 0);
+    assert_eq!(growing(&held(&|_| 1, "handles", CYCLE * JUDGED - 1), CYCLE).len(), 1, "too few to tell weren't said to be");
+}
+
+/// What goes on growing over the rounds of a day, with `leak` after each
+fn day(leak: &mut dyn FnMut()) -> Vec<String> {
     super::close();
     let (files, edits) = files();
     let mut stage = opened(&files, &edits);
@@ -363,9 +422,10 @@ fn all_day() {
     // With LIGMA_VISUAL_WHO=1, who holds more of the heaps at the end than
     // once the first rounds have settled
     let (mut counting, mut settled) = (false, None);
-    while rounds.len() < CYCLE * 3 || began.elapsed() < lasts(240) {
+    while rounds.len() < CYCLE * JUDGED || began.elapsed() < lasts(240) {
         let number = rounds.len();
         rounds.push(round(&mut stage, &files, &edits, number));
+        leak();
         if number == 0 {
             counting = heap::counts();
         } else if counting && settled.is_none() && number % CYCLE == CYCLE - 1 && began.elapsed() > lasts(240) / 3 {
@@ -382,8 +442,7 @@ fn all_day() {
         println!("since round {number}:");
         heap::say_grown(&settled);
     }
-    let growing = growing(&rounds, CYCLE);
-    assert!(growing.is_empty(), "soak::all_day: these go on growing:\n  {}", growing.join("\n  "));
+    growing(&rounds, CYCLE)
 }
 
 /// The renderer turned off and on, as from the settings
@@ -394,7 +453,7 @@ fn off_and_on() {
     let (files, edits) = files();
     let began = Instant::now();
     let mut rounds = Vec::new();
-    while rounds.len() < files.len() * 3 || began.elapsed() < lasts(240) / 3 {
+    while rounds.len() < files.len() * JUDGED || began.elapsed() < lasts(240) / 3 {
         let mut stage = opened(&files, &edits);
         let file = &files[rounds.len() % files.len()];
         stage.tab("file").send(&file.fixture.frames[0], |header| file.look.put(header));
