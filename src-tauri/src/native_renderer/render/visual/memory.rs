@@ -767,6 +767,113 @@ fn shaders_made_smaller_as_they_run() {
     });
 }
 
+/// MB D3D12 is asked for at most as a page of `COUNT` big photos opens far
+/// out, with custom effects on each or none, as many of them others as
+/// `others` says, each `pace` ms to come and with effects on those before it
+/// run by then. What the renderer asks for itself is counted, not what the
+/// driver takes, as that varies with what else the computer does
+fn opened_at_most(test: &str, effects: bool, others: u32, pace: u64) -> i64 {
+    const COUNT: u32 = 16;
+    let (w, h) = (1800.0, 1200.0);
+    let [shaders, photos] = ["shaders", "images"].map(|name| Fixture::open(&super::data().join(format!("scenes/{name}.zip"))));
+    let bytes = |hash: &String| -> Vec<u8> { (0..hash.len() / 2).map(|at| u8::from_str_radix(&hash[at * 2..at * 2 + 2], 16).unwrap()).collect() };
+    let area = |hash: &&String| skia_safe::Image::from_encoded(skia_safe::Data::new_copy(photos.image(hash).unwrap())).map_or(0, |image| image.width() * image.height());
+    let big = bytes(photos.hashes().filter(|hash| hash.len() == 40).max_by_key(area).unwrap());
+    let theirs: Vec<Vec<u8>> = shaders.hashes().filter(|hash| hash.len() == 40).map(bytes).collect();
+    let mut page = Page::read(&shaders.frames[0]);
+    let pictures = page.painted("IMAGE");
+    let paint_of = |node: &Fields| node.get("geometry")?.get("paintIndices")?.items().first()?.num().map(|paint| paint as u32).filter(|paint| pictures.contains(paint));
+    let on_photo = |page: &Page, id: u32| page.node(id).get("customEffectTextures").is_some() && page.refs(id).iter().any(|&of| paint_of(&page.node(of)).is_some());
+    let effect = page.within(page.root).into_iter().find(|&id| on_photo(&page, id)).expect("effects on a photo");
+    let fill = page.refs(effect)[0];
+    let (like, paint) = (*page.node(fill).path().unwrap(), paint_of(&page.node(fill)).unwrap());
+    let outline = page.path(like, |path| {
+        path.keep(|name| name != "metadata");
+        path.set("commands", super::editing::boxed(w, h));
+    });
+    let record = |fields: &[(&str, f32)]| Value::Record(fields.iter().map(|(name, value)| ((*name).into(), Value::Float(*value))).collect());
+    let mut all = Vec::new();
+    for number in 0..COUNT {
+        let picture = page.pictured(paint, &theirs, &big, number % others + 1);
+        let mut node = page.node(fill);
+        super::editing::set_geometry(&mut node, "pathIndex", Value::Uint(outline));
+        node.set_paint(picture);
+        node.put(((number % 4) as f32 * 2000.0, (number / 4) as f32 * 1400.0));
+        node.set("paintSize", record(&[("x", w), ("y", h)]));
+        let at = node.get("transform").unwrap().clone();
+        let mut on_top = page.put(node);
+        if effects {
+            let mut node = page.node(effect);
+            node.set("childIndex", Value::Uint(on_top));
+            node.set("nodeToCanvasSpaceTransform", at);
+            node.set("customEffectRenderTargetLocalBounds", record(&[("x", 0.0), ("y", 0.0), ("w", w), ("h", h)]));
+            on_top = page.put(node);
+            change_effects(&mut page, &[on_top], |name, value| {
+                let ("nodeGuid", Value::Record(guid)) = (name, value) else { return };
+                let Some((_, Value::Uint(id))) = guid.iter_mut().find(|(name, _)| &**name == "localID") else { panic!("{guid:?}") };
+                *id += (number + 1) << 20;
+            });
+            on_top = page.id(on_top);
+        }
+        all.push(Value::Uint(on_top));
+    }
+    page.root = page.add("GROUP", vec![("childIndices", Value::Array(all))]);
+    super::close();
+    // Past which those that have been drawn, or run on, go
+    let _budget = Budget::of(32 << 20);
+    EFFECTS_RUN.store(0, Ordering::Relaxed);
+    let most = super::calls::memory_asked(|| {
+        let mut stage = super::Stage::open(&shaders.with(&[photos.clone()]), true, None);
+        super::stage::PACE.store(pace, Ordering::Relaxed);
+        super::stage::AFTER_EFFECTS.store(effects && others == COUNT, Ordering::Relaxed);
+        stage.images.hold(true);
+        stage.send(&page.whole(), |header| Look::new(-10.0, -10.0, 0.15, (1300, 900)).put(header));
+        std::thread::sleep(Duration::from_millis(500));
+        stage.images.hold(false);
+        stage.still();
+        super::stage::PACE.store(0, Ordering::Relaxed);
+        super::stage::AFTER_EFFECTS.store(false, Ordering::Relaxed);
+        let missing = stage.images.missing.lock().unwrap().clone();
+        assert!(missing.is_empty(), "{test}: images asked for that aren't there: {missing:?}");
+    });
+    let ran = EFFECTS_RUN.load(Ordering::Relaxed);
+    println!("{test}: {} KB asked for at most, effects run on {ran}", most >> 10);
+    assert_eq!(ran, if effects { COUNT as usize } else { 0 }, "{test}: photos had their effects run");
+    most >> 20
+}
+
+/// Photos of a page that opens far out take what the view shows of them, not
+/// all there is
+#[test]
+fn photos_opened_far_out() {
+    let test = "memory::photos_opened_far_out";
+    let most = opened_at_most(test, false, 16, 0);
+    assert!(most <= 500, "{test}: {most} MB were asked for at most");
+}
+
+/// Photos custom effects run on, at their full size however far out, go soon
+/// after those have, not all there at once
+#[test]
+fn photos_of_effects_opened() {
+    if super::software() {
+        return;
+    }
+    let test = "memory::photos_of_effects_opened";
+    let most = opened_at_most(test, true, 16, 300);
+    assert!(most <= 550, "{test}: {most} MB were asked for at most");
+}
+
+/// Nor is what's drawn for each to run on, however many can at once
+#[test]
+fn inputs_of_effects_opened() {
+    if super::software() {
+        return;
+    }
+    let test = "memory::inputs_of_effects_opened";
+    let most = opened_at_most(test, true, 1, 0);
+    assert!(most <= 320, "{test}: {most} MB were asked for at most");
+}
+
 /// Has shaders of `page` drawn smaller as it's zoomed out
 fn shown_small(page: &mut Page) {
     let shaders: Vec<u32> = page.ids().into_iter().filter(|&id| page.node(id).get("customEffectTextures").is_some()).collect();

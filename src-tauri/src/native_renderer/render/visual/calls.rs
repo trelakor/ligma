@@ -6,12 +6,12 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use windows::core::Interface;
-use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+use windows::core::{Interface, GUID, HRESULT};
+use windows::Win32::Graphics::Direct3D::{ID3DDestructionNotifier, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::*;
@@ -205,6 +205,65 @@ fn wrap() {
         }
         list.Close().unwrap();
     });
+}
+
+/// Bytes D3D12 was asked for that aren't let go of, and the most there were
+static HELD: AtomicI64 = AtomicI64::new(0);
+static MOST_HELD: AtomicI64 = AtomicI64::new(0);
+/// What makes heaps, and what makes anything with memory of its own
+static MAKES: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+
+unsafe extern "system" fn let_go(bytes: *mut c_void) {
+    HELD.fetch_sub(bytes as i64, Ordering::SeqCst);
+}
+
+unsafe fn hold(out: *mut *mut c_void, bytes: u64) {
+    let Some(made) = (!out.is_null()).then(|| windows::core::IUnknown::from_raw_borrowed(&*out)).flatten() else { return };
+    if made.cast::<ID3DDestructionNotifier>().and_then(|made| made.RegisterDestructionCallback(Some(let_go), bytes as *const c_void)).is_ok() {
+        MOST_HELD.fetch_max(HELD.fetch_add(bytes as i64, Ordering::SeqCst) + bytes as i64, Ordering::SeqCst);
+    }
+}
+
+unsafe extern "system" fn heap(device: *mut c_void, desc: *const D3D12_HEAP_DESC, kind: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    let real: unsafe extern "system" fn(*mut c_void, *const D3D12_HEAP_DESC, *const GUID, *mut *mut c_void) -> HRESULT = std::mem::transmute(MAKES[0].load(Ordering::Relaxed));
+    let made = real(device, desc, kind, out);
+    if made.is_ok() {
+        hold(out, (*desc).SizeInBytes);
+    }
+    made
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn committed(device: *mut c_void, heap: *const c_void, flags: i32, desc: *const D3D12_RESOURCE_DESC, state: i32, clear: *const c_void, kind: *const GUID, out: *mut *mut c_void) -> HRESULT {
+    let real: unsafe extern "system" fn(*mut c_void, *const c_void, i32, *const D3D12_RESOURCE_DESC, i32, *const c_void, *const GUID, *mut *mut c_void) -> HRESULT = std::mem::transmute(MAKES[1].load(Ordering::Relaxed));
+    let made = real(device, heap, flags, desc, state, clear, kind, out);
+    if let (true, Some(device)) = (made.is_ok(), ID3D12Device::from_raw_borrowed(&device)) {
+        hold(out, device.GetResourceAllocationInfo(0, &[*desc]).SizeInBytes);
+    }
+    made
+}
+
+/// Most bytes D3D12 was asked for at once while `goes`, past those from
+/// before. Of the renderer's own asking, so the same whatever else runs and
+/// whatever the driver keeps
+pub fn memory_asked(goes: impl FnOnce()) -> i64 {
+    static HOOKED: std::sync::Once = std::sync::Once::new();
+    HOOKED.call_once(|| unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory1().unwrap();
+        let mut device: Option<ID3D12Device> = None;
+        D3D12CreateDevice(&factory.EnumAdapters1(0).unwrap(), D3D_FEATURE_LEVEL_11_0, &mut device).unwrap();
+        let table = *(device.unwrap().as_raw() as *const *mut *const c_void);
+        let slots = [std::mem::offset_of!(ID3D12Device_Vtbl, CreateHeap), std::mem::offset_of!(ID3D12Device_Vtbl, CreateCommittedResource)];
+        for ((slot, with), real) in slots.into_iter().zip([heap as *const c_void, committed as *const c_void]).zip(&MAKES) {
+            let at = table.add(slot / 8);
+            real.store(at.read() as usize, Ordering::SeqCst);
+            replace(at, with).unwrap();
+        }
+    });
+    let before = HELD.load(Ordering::SeqCst);
+    MOST_HELD.store(before, Ordering::SeqCst);
+    goes();
+    MOST_HELD.load(Ordering::SeqCst) - before
 }
 
 /// How often each thread made each call from here on, till it's `ended`

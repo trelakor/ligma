@@ -19,7 +19,7 @@ use super::super::super::rt::Schema;
 use super::super::super::run;
 use super::super::super::tree::{self, Frame};
 use super::super::View;
-use super::super::{Gpu, Msg, Painter, Requests, EFFECT};
+use super::super::{Gpu, Msg, Painter, Requests, EFFECT, EFFECTS_RUN};
 use super::picture::Picture;
 use super::zooming::COMING;
 
@@ -224,8 +224,12 @@ impl Images {
             // Counted from before it's taken, so it's never idle between
             self.busy.fetch_add(1, Ordering::SeqCst);
             if let Some(request) = self.requests.take(Duration::from_millis(1)) {
-                self.asked.fetch_add(1, Ordering::SeqCst);
+                let before = self.asked.fetch_add(1, Ordering::SeqCst);
                 std::thread::sleep(Duration::from_millis(PACE.load(Ordering::Relaxed)));
+                let given_up = Instant::now() + Duration::from_secs(10);
+                while AFTER_EFFECTS.load(Ordering::Relaxed) && EFFECTS_RUN.load(Ordering::Relaxed) < before && Instant::now() < given_up {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 // Its turn held till it's on the GPU, as in the app
                 let _decoding = run::Decoding::start();
                 // Given up on as in the app where its tab's left meanwhile
@@ -317,6 +321,10 @@ pub static BUSY: Mutex<String> = Mutex::new(String::new());
 static GONE: AtomicBool = AtomicBool::new(false);
 /// How long each takes to come, in ms, as ones the page is asked for do
 pub static PACE: AtomicU64 = AtomicU64::new(0);
+
+/// Whether each comes once effects have run on those before it, however long
+/// that takes
+pub static AFTER_EFFECTS: AtomicBool = AtomicBool::new(false);
 /// The shaders whose code was asked for, and the tab it was for
 pub static CODE_ASKED: Mutex<Vec<(String, Option<String>)>> = Mutex::new(Vec::new());
 /// Each image decoded, the longest side it was kept at and has whole, and how

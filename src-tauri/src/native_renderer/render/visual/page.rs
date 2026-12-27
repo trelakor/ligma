@@ -428,6 +428,18 @@ impl Page {
         self.paints.len() as u32 - 1
     }
 
+    /// Another paint like `like`, with image `hash`, or the copy of it that's
+    /// `number`, in place of its own, one of `images`
+    pub fn pictured(&mut self, like: u32, images: &[Vec<u8>], hash: &[u8], number: u32) -> u32 {
+        let mut paint = self.paints[like as usize].to_vec();
+        for at in (0..paint.len().saturating_sub(hash.len())).filter(|&at| images.iter().any(|image| paint[at..].starts_with(image))).collect::<Vec<_>>() {
+            paint[at..at + hash.len()].copy_from_slice(hash);
+            paint[at + COPY_OF / 2..at + hash.len()].copy_from_slice(&number.to_le_bytes());
+        }
+        self.paints.push(paint.into());
+        self.paints.len() as u32 - 1
+    }
+
     /// The whole scene, as a frame of it
     pub fn whole(&mut self) -> Vec<u8> {
         let mut nodes = self.after(self.root, &mut |_| true);
