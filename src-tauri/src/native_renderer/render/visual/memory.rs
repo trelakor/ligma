@@ -959,10 +959,10 @@ fn images_among_edits() {
 }
 
 /// Images have less room while it's held, however the test ends
-struct Budget;
+pub(super) struct Budget;
 
 impl Budget {
-    fn of(bytes: usize) -> Self {
+    pub(super) fn of(bytes: usize) -> Self {
         IMAGES_BUDGET_IN_TEST.store(bytes, Ordering::Relaxed);
         Self
     }

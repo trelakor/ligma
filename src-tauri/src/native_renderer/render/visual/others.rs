@@ -177,6 +177,34 @@ fn levels_wait_for_photos() {
     check(test, &shown.coarse(), "opened zoomed out", &stage.still().coarse(), &SQUARES);
 }
 
+/// Photos the levels further out draw, more than there's room for, are had
+/// once at each size one of those takes: let go of as others came, each was
+/// had again as those did, and those as it did
+#[test]
+fn photos_past_the_room_come_once() {
+    let test = "others::photos_past_the_room_come_once";
+    super::close();
+    let mut cards = Cards::new();
+    let group = cards.group(400, 0, GRAY, 0);
+    cards.show(&[group]);
+    let mut stage = Stage::open(&cards.fixture, true, None);
+    let _budget = super::memory::Budget::of(24 << 20);
+    // All of the cards are below
+    let look = Others::look().moved(0.0, -700.0);
+    PACE.store(4, Ordering::Relaxed);
+    DECODED.lock().unwrap().replace(Vec::new());
+    stage.tab("others").send(&cards.page.whole(), |header| look.put(header));
+    let shown = stage.still();
+    PACE.store(0, Ordering::Relaxed);
+    let decoded = DECODED.lock().unwrap().take().unwrap();
+    let mut widest: HashMap<&str, u32> = HashMap::new();
+    let again = decoded.iter().filter(|(key, side, ..)| widest.insert(key, (*side).max(widest.get(key.as_str()).copied().unwrap_or(0))).is_some_and(|had| had >= *side)).count();
+    println!("{test}: {} photos had {} times, {again} of those no bigger than before", widest.len(), decoded.len());
+    if widest.len() < 400 || again > 40 {
+        fail(test, &[("shown", &shown)], &format!("{again} of {} photos were had again no bigger than before", widest.len()));
+    }
+}
+
 /// After hundreds of edits here and there, as the view rests, pans and zooms,
 /// it's as opened like that, and holds no more than after some
 #[test]
