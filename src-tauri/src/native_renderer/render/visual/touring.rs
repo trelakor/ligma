@@ -2,7 +2,8 @@
 //! places on it, and once the view's still again, as measured in the app. Not
 //! a test that fails, as it's for a recording of your own, as `zooming` is:
 //! `LIGMA_VISUAL_OWN="path|x|y|scale"`, with `LIGMA_NATIVE_DEV=1` and
-//! `LIGMA_NATIVE_CENSUS=1` for what it's for
+//! `LIGMA_NATIVE_CENSUS=1` for what it's for, in a window of 2560x1300 or
+//! `LIGMA_VISUAL_SIZE=3840x2160`
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -106,6 +107,12 @@ fn heaps() -> Vec<(u64, u64)> {
     committed::holds().0.into_iter().map(|(all, used)| (all << 20, used << 20)).collect()
 }
 
+/// How big the window is
+fn size() -> (u32, u32) {
+    let asked = std::env::var("LIGMA_VISUAL_SIZE").ok();
+    asked.and_then(|size| size.split_once('x').map(|(w, h)| (w.parse().unwrap(), h.parse().unwrap()))).unwrap_or((2560, 1300))
+}
+
 struct Sample {
     at: f64,
     used: u64,
@@ -118,7 +125,8 @@ fn touring() {
     let Ok(own) = std::env::var("LIGMA_VISUAL_OWN") else { return };
     let parts: Vec<&str> = own.split('|').collect();
     let number = |index: usize| parts[index].parse::<f64>().unwrap();
-    let out = Look::new(number(1), number(2), number(3), (2560, 1300));
+    let out = Look::new(number(1), number(2), number(3), size());
+    let (wide, high) = (out.size.0 as f64, out.size.1 as f64);
     let set = |name: &str, or: f64| std::env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(or);
     let rests: Vec<f64> = std::env::var("LIGMA_VISUAL_RESTS").unwrap_or("1 2 4 6 10 12 24 33".into()).split(' ').map(|at| at.parse().unwrap()).collect();
     let stops = set("LIGMA_VISUAL_PLACES", 7.0) as usize;
@@ -131,7 +139,11 @@ fn touring() {
         stage.look(out.moved(1.0, 0.0));
         stage.rest(Till::Shown);
         let first = WATCHED.lock().unwrap().take().unwrap();
-        let places = zooming::places(&first.places, stops);
+        let mut places = zooming::places(&first.places, stops);
+        // Of a page with no images, the middle of what it began with
+        if places.is_empty() {
+            places.push((out.x + wide / 2.0 / out.scale, out.y + high / 2.0 / out.scale));
+        }
         let all = first.all;
         stage.sleep();
         std::thread::sleep(Duration::from_millis(1500));
@@ -168,7 +180,7 @@ fn touring() {
                 }
             });
             let lasts = set("LIGMA_VISUAL_TOUR", 28.0) / stops as f64;
-            let whole = (2560.0 / all.width().max(1.0) as f64).min(1300.0 / all.height().max(1.0) as f64).max(0.0156);
+            let whole = (wide / all.width().max(1.0) as f64).min(high / all.height().max(1.0) as f64).max(0.0156);
             for (index, (x, y)) in places.iter().enumerate() {
                 let close = [1.0, 0.5, 2.0, 0.25][index % 4];
                 let started = Instant::now();
@@ -183,7 +195,7 @@ fn touring() {
                     let scale = whole * f64::powf(close / whole, deep);
                     let along = ((part - 1.0 / 3.0) * 3.0).clamp(0.0, 1.0) * 1800.0 / close;
                     let (x, y) = (x + along, y + along * 0.3);
-                    stage.look(Look { x: x - 1280.0 / scale, y: y - 650.0 / scale, scale, ..out }.on_pixels());
+                    stage.look(Look { x: x - wide / 2.0 / scale, y: y - high / 2.0 / scale, scale, ..out }.on_pixels());
                     next += STEP;
                     std::thread::sleep(next.saturating_duration_since(Instant::now()));
                 }
@@ -255,7 +267,7 @@ fn resting() {
     let Ok(own) = std::env::var("LIGMA_VISUAL_OWN") else { return };
     let parts: Vec<&str> = own.split('|').collect();
     let number = |index: usize| parts[index].parse::<f64>().unwrap();
-    let out = Look::new(number(1), number(2), number(3), (2560, 1300));
+    let out = Look::new(number(1), number(2), number(3), size());
     open(parts[0], true, |open| {
         let stage = open.start(out);
         for (name, look) in [("all of it", out), ("nothing", Look { scale: 1.0, ..out.moved(1e7, 1e7) })] {

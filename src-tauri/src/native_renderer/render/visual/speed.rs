@@ -40,6 +40,26 @@ pub(super) const VIEWS: &[(&str, f64, f64, f64)] = &[
     ("blends", 0.0, 0.0, 2.0),
 ];
 
+/// The views asked for: `VIEWS` of scenes with any of the words in
+/// `LIGMA_VISUAL_SPEED`, or of a recording of a file of your own, kept out
+/// of the repository, `LIGMA_VISUAL_OWN="path|x|y|scale"`, more of them
+/// after `;`
+fn views() -> Vec<(String, f64, f64, f64)> {
+    if let Ok(own) = std::env::var("LIGMA_VISUAL_OWN") {
+        return own
+            .split(';')
+            .map(|view| {
+                let parts: Vec<&str> = view.split('|').collect();
+                let at = |index: usize| parts[index].parse::<f64>().unwrap();
+                (parts[0].to_string(), at(1), at(2), at(3))
+            })
+            .collect();
+    }
+    let only = std::env::var("LIGMA_VISUAL_SPEED").unwrap_or_default();
+    let asked = |scene: &str| only.is_empty() || only.split_whitespace().any(|what| scene.contains(what));
+    VIEWS.iter().filter(|(scene, ..)| asked(scene)).map(|&(scene, x, y, scale)| (format!("scenes/{scene}"), x, y, scale)).collect()
+}
+
 /// What `line` says each render took, all of it and its last stage, such as
 /// `renders=0.412(fine0.301),0.409(fine0.298),`: Vello's, then the blurs'
 fn renders(line: &str) -> Vec<Vec<(f64, f64)>> {
@@ -62,10 +82,8 @@ fn speed() {
     // At once rather than in tiles
     std::env::set_var("LIGMA_NATIVE_VELLO_WHOLES", "1");
     REPEATS.store(AGAIN, Ordering::Relaxed);
-    let only = std::env::var("LIGMA_VISUAL_SPEED").unwrap_or_default();
-    let asked = |scene: &str| only.is_empty() || only.split_whitespace().any(|what| scene.contains(what));
-    for &(scene, x, y, scale) in VIEWS.iter().filter(|(scene, ..)| asked(scene)) {
-        let took = open(&format!("scenes/{scene}"), true, |open| {
+    for (scene, x, y, scale) in views() {
+        let took = open(&scene, true, |open| {
             let mut took: BTreeMap<&str, f64> = BTreeMap::new();
             let start = Instant::now();
             while start.elapsed() < LASTS {
@@ -93,6 +111,7 @@ fn speed() {
             took.insert("all", all);
             took
         });
+        let scene = scene.rsplit(['/', '\\']).next().unwrap_or_default();
         println!("speed {}", serde_json::json!({ "scene": format!("{scene} at {scale}"), "ms": took }));
     }
 }
@@ -108,7 +127,6 @@ fn waits() {
     use windows::core::Interface;
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
-    let only = std::env::var("LIGMA_VISUAL_SPEED").unwrap_or_default();
     let device = super::super::super::present::Device::open().expect("a GPU").device;
     let (queue, list, fence) = unsafe {
         let kind = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -140,15 +158,7 @@ fn waits() {
         (queue, list.cast::<ID3D12CommandList>().unwrap(), fence)
     };
     let mut value = 0;
-    let mut views: Vec<(String, f64, f64, f64)> = VIEWS.iter().filter(|(scene, ..)| only.is_empty() || only.split_whitespace().any(|what| scene.contains(what))).map(|&(scene, x, y, scale)| (format!("scenes/{scene}"), x, y, scale)).collect();
-    // A recording of a file of your own, kept out of the repository, and
-    // where it's looked at: `path|x|y|scale`
-    if let Ok(own) = std::env::var("LIGMA_VISUAL_OWN") {
-        let parts: Vec<&str> = own.split('|').collect();
-        let at = |index: usize| parts[index].parse::<f64>().unwrap();
-        views = vec![(parts[0].to_string(), at(1), at(2), at(3))];
-    }
-    for (scene, x, y, scale) in views {
+    for (scene, x, y, scale) in views() {
         for (name, draws) in [("", 200), ("whole", u32::MAX), ("in rounds", 200)] {
             ::vello::PAUSE_DRAWS.store(draws, Ordering::Relaxed);
             let (stop, warm) = (std::sync::atomic::AtomicBool::new(false), std::sync::atomic::AtomicBool::new(false));
