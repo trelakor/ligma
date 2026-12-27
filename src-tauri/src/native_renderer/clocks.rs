@@ -131,6 +131,8 @@ impl Clocks {
         self.asking = std::thread::Builder::new()
             .name("ligma gpu clocks".into())
             .spawn(move || {
+                #[cfg(test)]
+                THREADS_BEGUN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 static DRIVER: OnceLock<Option<SetSleepMode>> = OnceLock::new();
                 asked.1 = asked.1.or_else(|| *DRIVER.get_or_init(|| unsafe { driver(w!("nvapi64.dll")) }));
                 asked.ask(true).then_some(asked)
@@ -174,6 +176,10 @@ pub static MOVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// drawn waits for
 #[cfg(test)]
 pub static THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many of those have begun, which takes a while with every core busy
+#[cfg(test)]
+pub static THREADS_BEGUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// What the driver was asked for, and said
 #[cfg(test)]

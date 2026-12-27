@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,9 +15,9 @@ use skia_safe::Rect;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleExW, GetModuleHandleW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT};
-use windows::Win32::System::Threading::GetCurrentThread;
+use windows::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, GetThreadDescription, OpenThread, THREAD_QUERY_LIMITED_INFORMATION};
 
-use super::super::super::clocks::THREADS;
+use super::super::super::clocks::{THREADS, THREADS_BEGUN};
 use super::super::super::present::{CHANGES_SHOWN, HANDED_OVER, SHOWN};
 use super::super::super::rt::Value;
 use super::super::super::span::{Timed, PASSES};
@@ -615,6 +615,8 @@ fn drags() {
 /// Threads of this program's own begun so far, not those of drivers and of
 /// Windows
 static BEGUN: AtomicUsize = AtomicUsize::new(0);
+/// Each one's id, the latest of them
+static BEGUN_IDS: [AtomicU32; 256] = [const { AtomicU32::new(0) }; 256];
 
 #[link(name = "ntdll")]
 extern "system" {
@@ -637,8 +639,16 @@ unsafe extern "system" fn begins(_: *mut c_void, reason: u32, _: *mut c_void) {
     let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
     let _ = GetModuleHandleExW(flags, PCWSTR(start as *const u16), &mut within);
     if GetModuleHandleW(None).is_ok_and(|own| own == within) {
-        BEGUN.fetch_add(1, Ordering::SeqCst);
+        let nth = BEGUN.fetch_add(1, Ordering::SeqCst);
+        BEGUN_IDS[nth % BEGUN_IDS.len()].store(GetCurrentThreadId(), Ordering::SeqCst);
     }
+}
+
+/// The name of the `nth` of those, where it's still there
+fn begun_name(nth: usize) -> String {
+    let id = BEGUN_IDS[nth % BEGUN_IDS.len()].load(Ordering::SeqCst);
+    let name = unsafe { OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, id).and_then(|thread| GetThreadDescription(thread)) };
+    name.ok().and_then(|name| unsafe { name.to_string() }.ok()).unwrap_or_else(|| "one that's ended".into())
 }
 
 /// A few copies, for tests to take a moment
@@ -843,8 +853,18 @@ fn an_edit_starts_no_threads() {
             // For units only drawn that far away to be let go of
             std::thread::sleep(FRAGMENTS_KEPT + Duration::from_millis(200));
         }
-        let others = || BEGUN.load(Ordering::SeqCst) - THREADS.load(Ordering::SeqCst);
-        let before = others();
+        // Once all those asked for have begun, or one asked for before is
+        // counted as if it was during the edit
+        let others = || loop {
+            let asked = THREADS.load(Ordering::SeqCst);
+            let settled = THREADS_BEGUN.load(Ordering::SeqCst) == asked;
+            let begun = BEGUN.load(Ordering::SeqCst);
+            if settled && THREADS.load(Ordering::SeqCst) == asked {
+                break (begun - asked, begun);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let (before, first) = others();
         EDITS_LAST.lock().unwrap().replace(Instant::now());
         for frame in edit.first.iter().chain(&edit.steps).chain(edit.turns.iter().take(2)) {
             // Edited on for half a minute without the view moving, by when
@@ -854,7 +874,11 @@ fn an_edit_starts_no_threads() {
             stage.rest(Till::Shown);
         }
         EDITS_LAST.lock().unwrap().take();
-        started.push((edit.name, others() - before));
+        let (after, last) = others();
+        started.push((edit.name, after - before));
+        if after > before {
+            println!("{}: {:?}", edit.name, (first..last).map(begun_name).collect::<Vec<_>>());
+        }
     }
     println!("{started:?}");
     assert!(started.iter().all(|(_, threads)| *threads == 0), "threads started during each: {started:?}");

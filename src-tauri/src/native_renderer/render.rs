@@ -1101,6 +1101,8 @@ fn give_heaps_back() {
     let stirs = || STIRS.load(std::sync::atomic::Ordering::Relaxed);
     let since = stirs();
     let _ = std::thread::Builder::new().name("ligma heaps".into()).spawn(move || {
+        #[cfg(test)]
+        super::clocks::THREADS_BEGUN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         if !give_back(|| stirs() != since) {
             STOPPED.store(true, std::sync::atomic::Ordering::Relaxed);
         }
