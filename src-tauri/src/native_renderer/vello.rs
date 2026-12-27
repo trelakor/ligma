@@ -1733,6 +1733,10 @@ fn outside(shape: &Path, device: IRect) -> Option<Path> {
 /// the same
 const KEPT_TOLERANCE: f64 = 1.0 / 8.0;
 
+/// The same for a brush's stamps, made of hundreds of specks, most of which
+/// are far smaller than that
+const STAMP_TOLERANCE: f64 = 1.0 / 64.0;
+
 /// Parts of a shape past which `simplified` leaves it as it is
 const SIMPLIFY_MOST: usize = 4096;
 /// The same for a path simplified once for every place it's drawn, as a
@@ -2935,6 +2939,8 @@ pub struct Encoder<'a> {
     soft: Option<Path>,
     /// The outline a stroke kept inside it is cut to, in the node's space
     inside: Option<Rect>,
+    /// Where the stamp of a brush being painted is on its stroke
+    stamp: Option<Matrix>,
     /// The soft clip to put back as each layer's popped
     /// The clip before each layer or clip, and whether Vello has a layer
     /// for it
@@ -3060,6 +3066,7 @@ impl<'a> Encoder<'a> {
             fell_back: 0,
             soft: None,
             inside: None,
+            stamp: None,
             saved: Vec::new(),
             fresh: false,
             layered: false,
@@ -3272,7 +3279,7 @@ impl<'a> Encoder<'a> {
     fn fill<'b>(&mut self, style: Fill, transform: Affine, brush: impl Into<peniko::BrushRef<'b>>, brush_transform: Option<Affine>, shape: &impl kurbo::Shape) {
         // Small, it's drawn with fewer lines no further than this from it,
         // in device pixels for fragments' largest zoom
-        let tolerance = switches().tolerance.unwrap_or(KEPT_TOLERANCE);
+        let tolerance = switches().tolerance.unwrap_or(if self.stamp.is_some() { STAMP_TOLERANCE } else { KEPT_TOLERANCE });
         let env = timer(4);
         let whole = switches().whole;
         drop(env);
@@ -3592,7 +3599,9 @@ impl<'a> Encoder<'a> {
                 for instance in instances {
                     self.with(Some(&node.transform.unwrap_or(rt::IDENTITY)), |this| {
                         this.m = Matrix::concat(&this.m, &instance);
+                        let was = std::mem::replace(&mut this.stamp, (node.op != Op::FillStroke).then_some(instance));
                         this.fill_stroke(node);
+                        this.stamp = was;
                     });
                 }
             }
@@ -3818,23 +3827,36 @@ impl<'a> Encoder<'a> {
         self.behind.as_ref().filter(|behind| self.cast.is_none() && behind.is_under(node)).cloned()
     }
 
+    /// `geometry` of `node` with its paints
+    fn painted(&mut self, node: &Node, geometry: &rt::Geometry) {
+        let Some(path) = &geometry.path else { return };
+        let (skia, bez) = (self.tree.skia_path(path), self.paths.path(path));
+        let laid = self.stamp.filter(|_| tree::laid(&geometry.paints)).and_then(|stamp| Some((stamp, stamp.invert()?)));
+        if let Some((stamp, back)) = laid {
+            let mut moved = kurbo::Shape::to_path(&*bez, 0.1);
+            moved.apply_affine(affine(&stamp));
+            let inside = self.inside;
+            self.inside = inside.map(|inside| stamp.map_rect(inside).0);
+            let laid = Matrix::concat(&self.m, &back);
+            let (m, source) = (std::mem::replace(&mut self.m, laid), self.source.take());
+            self.paints(node, &geometry.paints, &skia.with_transform(&stamp), &moved);
+            (self.m, self.source, self.inside) = (m, source, inside);
+            return;
+        }
+        let was = self.source.replace((path.clone(), bez.clone()));
+        self.paints(node, &geometry.paints, &skia, &*bez);
+        self.source = was;
+    }
+
     fn fill_stroke(&mut self, node: &Node) {
         let fills = |this: &mut Self| {
             for geometry in &node.fill_geometries {
-                let Some(path) = &geometry.path else { continue };
-                let (skia, bez) = (this.tree.skia_path(path), this.paths.path(path));
-                let was = this.source.replace((path.clone(), bez.clone()));
-                this.paints(node, &geometry.paints, &skia, &*bez);
-                this.source = was;
+                this.painted(node, geometry);
             }
         };
         let strokes = |this: &mut Self| {
             for geometry in &node.stroke_geometries {
-                let Some(path) = &geometry.path else { continue };
-                let (skia, bez) = (this.tree.skia_path(path), this.paths.path(path));
-                let was = this.source.replace((path.clone(), bez.clone()));
-                this.paints(node, &geometry.paints, &skia, &*bez);
-                this.source = was;
+                this.painted(node, geometry);
             }
         };
         let stroked = node.stroke_geometries.iter().any(|g| !g.paints.is_empty());

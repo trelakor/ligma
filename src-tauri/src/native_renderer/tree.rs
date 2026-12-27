@@ -2195,6 +2195,12 @@ pub(super) fn glass_shaped(node: &Node) -> bool {
     ext.glass_rect_corner_info.is_none() || ext.fill_index.is_some()
 }
 
+/// Whether any of `paints` is laid over the size of what it paints, so a
+/// brush's stamps show parts of one that goes along the whole stroke
+pub(super) fn laid(paints: &[Arc<rt::Paint>]) -> bool {
+    paints.iter().any(|paint| paint.kind.unwrap_or(PaintType::Solid) != PaintType::Solid)
+}
+
 /// A blend mode that reaches what's drawn before
 pub(super) fn blends(mode: Option<rt::BlendMode>) -> bool {
     !matches!(mode, None | Some(rt::BlendMode::None) | Some(rt::BlendMode::PassThrough) | Some(rt::BlendMode::Normal))
@@ -2277,6 +2283,8 @@ pub struct Drawer<'a> {
     /// Where what's drawn can show, in device pixels: inside the masks
     /// it's in, so what's masked away isn't drawn at all
     within: Option<Rect>,
+    /// Where the stamp of a brush being painted is on its stroke
+    stamp: Option<Matrix>,
     /// What tells which way a plane faces, see `spatial::faces_away`
     pub(super) facing: spatial::M4,
     /// In a plane drawn with a perspective, what takes the canvas's matrix
@@ -2334,6 +2342,7 @@ impl<'a> Drawer<'a> {
             depth: 0,
             patterns: 0,
             within: None,
+            stamp: None,
             facing: spatial::IDENTITY,
             lens: None,
             behind: None,
@@ -2479,7 +2488,9 @@ impl<'a> Drawer<'a> {
                     self.canvas.save();
                     self.canvas.concat(&rt::to_matrix(&node.transform.unwrap_or(rt::IDENTITY)));
                     self.canvas.concat(&instance);
+                    let was = std::mem::replace(&mut self.stamp, (node.op != Op::FillStroke).then_some(instance));
                     self.fill_stroke(node);
+                    self.stamp = was;
                     self.canvas.restore();
                 }
             }
@@ -2855,13 +2866,24 @@ impl<'a> Drawer<'a> {
         self.cast = was;
     }
 
+    /// `geometry` of `node` with its paints
+    fn painted(&mut self, node: &Node, geometry: &rt::Geometry) {
+        let Some(path) = &geometry.path else { return };
+        let mut path = self.tree.skia_path(path);
+        self.canvas.save();
+        if let Some((stamp, back)) = self.stamp.filter(|_| laid(&geometry.paints)).and_then(|stamp| Some((stamp, stamp.invert()?))) {
+            self.canvas.concat(&back);
+            path = path.with_transform(&stamp);
+        }
+        for paint in &geometry.paints {
+            self.paint(node, paint, &path);
+        }
+        self.canvas.restore();
+    }
+
     fn fill_stroke(&mut self, node: &Node) {
         for geometry in &node.fill_geometries {
-            let Some(path) = &geometry.path else { continue };
-            let path = self.tree.skia_path(path);
-            for paint in &geometry.paints {
-                self.paint(node, paint, &path);
-            }
+            self.painted(node, geometry);
         }
         if node.stroke_geometries.iter().all(|g| g.paints.is_empty()) {
             return;
@@ -2885,11 +2907,7 @@ impl<'a> Drawer<'a> {
             _ => {}
         }
         for geometry in &node.stroke_geometries {
-            let Some(path) = &geometry.path else { continue };
-            let path = self.tree.skia_path(path);
-            for paint in &geometry.paints {
-                self.paint(node, paint, &path);
-            }
+            self.painted(node, geometry);
         }
         self.canvas.restore();
     }

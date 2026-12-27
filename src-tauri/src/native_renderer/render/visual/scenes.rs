@@ -108,6 +108,7 @@ scenes! {
     past [x1 x2 small]
     outlines [x1 x2 small]
     dashes [x1 x2 small]
+    brushes [x1 x2 small]
     shapes [x1 x2 small]
     writing [x1 x2 small]
     emoji [x1 x2 small]
@@ -186,4 +187,40 @@ fn every_scene_is_tested() {
     let mut scenes: Vec<&str> = TESTED.iter().map(|(scene, _)| *scene).collect();
     scenes.sort();
     assert_eq!(super::recorded("scenes"), scenes, "tests/visual/scenes has others than the tests do");
+}
+
+/// A brush scattered along a stroke looks as the stroke's one shape would,
+/// painted over the length of it, and as dark from afar, where each of its
+/// specks is far smaller than a pixel
+#[test]
+fn brushes_along_strokes() {
+    // How far to the right of each stroke it is as one shape, how far apart
+    // the rows of them are, and how many there are
+    const APART: (usize, usize, usize) = (200, 60, 8);
+    open("scenes/brushes", true, |open| {
+        let mut rows = |at: &str| -> Vec<(usize, f64)> {
+            let look = view("brushes", at);
+            let shown = open.fresh(look);
+            let to = |units: usize| (units as f64 * look.scale).round() as usize;
+            let pixel = |x: usize, y: usize| &shown.rgba[(y * shown.width as usize + x) * 4..][..3];
+            let row = |row: usize| {
+                let (mut off, mut dark) = (0, 0.0);
+                for (x, y) in (to(8 + row * APART.1)..to(66 + row * APART.1)).flat_map(|y| (0..to(195)).map(move |x| (x, y))) {
+                    let here = pixel(x, y);
+                    off += (here.iter().zip(pixel(x + to(APART.0), y)).any(|(a, b)| a.abs_diff(*b) > 40)) as usize;
+                    dark += here.iter().zip(pixel(0, 0)).map(|(a, b)| *b as f64 - *a as f64).sum::<f64>();
+                }
+                (off, dark / look.scale.powi(2))
+            };
+            (0..APART.2).map(row).collect()
+        };
+        let [close, whole, afar] = ["x2", "x1", "small"].map(&mut rows);
+        for row in 0..APART.2 {
+            println!("scenes::brushes_along_strokes: row {row}: {} and {} pixels off, {:.0} dark, {:.0} and {:.0} from afar", close[row].0, whole[row].0, close[row].1, whole[row].1, afar[row].1);
+        }
+        for row in 0..APART.2 {
+            assert!(close[row].0 < 60 && whole[row].0 < 60, "row {row} isn't what one shape is");
+            assert!([&whole, &afar].iter().all(|far| (far[row].1 / close[row].1 - 1.0).abs() < 0.15), "row {row} is lighter or darker from afar");
+        }
+    });
 }

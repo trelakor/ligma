@@ -96,6 +96,8 @@ scripts/feel/restart.ps1 -NoBuild -Figma
 python scripts/visual/capture.py figma shadows       # Figma's own picture of it
 ```
 
+The `brushes` scene isn't recorded, as the brushes there are to record are Figma's own pictures: `python scripts/visual/brushes.py` writes it, with brushes made up there.
+
 Figma's pictures have to be taken with Ligma's renderer off. With it on, Figma draws with its threaded renderer, which Ligma turns on to be sent the scene, and that draws some things unlike the renderer Figma uses otherwise, as glass's lit edge over nothing, so `capture.py figma` refuses to run then. Record the scenes first: the `seeded` scene's noise and texture are added in Figma's own effects panel, the only way to give them seeds of their own, onto a page, `__seeds`, which is kept till Figma's pictures of them are taken and then removed. The octaves Figma's GPU gives those seeds go to `src-tauri/tests/visual/seeded.json`, as the tests can't ask Figma's GPU.
 
 To find what's drawn otherwise than Figma beyond the scenes, `scripts/visual/compare.py` has both draw the same designs in such a file, and leaves the cells furthest apart in `src-tauri/target/visual/compare/`, the worst first in `worst.txt` and side by side in `worst-1.png` on:
