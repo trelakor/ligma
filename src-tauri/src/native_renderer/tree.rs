@@ -2567,7 +2567,7 @@ impl<'a> Drawer<'a> {
                     return;
                 }
                 let color = node.color.unwrap_or_default();
-                let shade = color_filters::blend(draw::color(rgba(color), 1.0).to_color(), BlendMode::SrcIn);
+                let shade = color_filters::blend(draw::solid_color(rgba(color), 1.0).to_color(), BlendMode::SrcIn);
                 // A silhouette drawn at once comes out the same colored as
                 // it's drawn, as a text's shadow is, without a layer each
                 if !self.cast && self.single_draw(alpha) {
@@ -2962,7 +2962,7 @@ impl<'a> Drawer<'a> {
                 super::emit::layer(self.canvas, Some(&bounds));
                 if !self.cast {
                     let fill = ext.inner_shadow_fill.unwrap_or_default();
-                    let mut paint = Paint::new(draw::color(rgba(fill), 1.0), None);
+                    let mut paint = Paint::new(draw::solid_color(rgba(fill), 1.0), None);
                     paint.set_anti_alias(false);
                     self.canvas.draw_rect(bounds, &paint);
                     super::emit::fill_rect(self.canvas, &bounds, Color4f::new(0.5, 0.5, 0.5, 1.0));
@@ -3158,7 +3158,7 @@ impl<'a> Drawer<'a> {
         match kind {
             PaintType::Solid => {
                 let color = paint.color.unwrap_or_default();
-                out.set_color4f(draw::color(rgba(color), opacity), None);
+                out.set_color4f(draw::solid_color(rgba(color), opacity), None);
             }
             PaintType::GradientLinear | PaintType::GradientRadial | PaintType::GradientAngular | PaintType::GradientDiamond => {
                 let Some(shader) = gradient(self.kit, paint, kind, w, h) else { return };

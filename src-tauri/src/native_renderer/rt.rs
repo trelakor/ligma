@@ -1064,6 +1064,13 @@ pub fn to_matrix(t: &Transform) -> skia_safe::Matrix {
 
 pub type Vector = [f32; 2];
 
+/// A color's `channel`, a little under it where it's halfway between two of
+/// the 256 levels, as 10%, 30%, 50%, 70% and 90% are: Figma shows the lower
+fn halves_down(channel: f32) -> f32 {
+    let level = channel * 255.0;
+    if (level.fract() - 0.5).abs() < 1e-3 { (level.floor() + 0.498) / 255.0 } else { channel }
+}
+
 /// Straight (not premultiplied) RGBA, 0 to 1, sRGB unless a color profile
 /// says otherwise. Figma's own decoder clamps paint colors to 0..1 and
 /// turns NaN into 0, these are as sent
@@ -2200,6 +2207,7 @@ impl<'a> Frame<'a> {
 
     fn color(&mut self, m: &Member) -> R<Color> {
         let [r, g, b, a] = self.nums(m.sub, [0.0; 4], Self::f32_of)?;
+        let [r, g, b] = [r, g, b].map(halves_down);
         Ok(Color { r, g, b, a })
     }
 
@@ -3229,6 +3237,17 @@ mod tests {
             }
         }
         (seen.len() - missing, missing)
+    }
+
+    #[test]
+    fn halves_of_a_level_go_down() {
+        let shown = |channel: f32| (halves_down(channel) * 255.0).round();
+        assert_eq!([0.1, 0.3, 0.5, 0.7, 0.9].map(shown), [25.0, 76.0, 127.0, 178.0, 229.0]);
+        for level in 0..=255 {
+            assert_eq!(halves_down(level as f32 / 255.0), level as f32 / 255.0);
+        }
+        assert_eq!([0.2, 0.55, 0.999, -0.5, f32::MAX].map(halves_down), [0.2, 0.55, 0.999, -0.5, f32::MAX]);
+        assert!(halves_down(f32::NAN).is_nan());
     }
 
     #[test]

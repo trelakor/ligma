@@ -101,6 +101,20 @@ pub(super) fn color(rgba: Rgba, alpha: f32) -> Color4f {
     Color4f::new(rgba.r, rgba.g, rgba.b, (rgba.a * alpha).clamp(0.0, 1.0))
 }
 
+/// `color` as Figma draws it all over a shape: premultiplied, to one of 256
+/// levels each. Halfway between two, as 10%, 30%, 50%, 70% and 90% are, it's
+/// the lower
+pub(super) fn solid_color(rgba: Rgba, alpha: f32) -> Color4f {
+    let Color4f { r, g, b, a } = color(rgba, alpha);
+    let level = |channel: f32| (channel * 255.0 + 0.499).floor().clamp(0.0, 255.0);
+    let shown = level(a);
+    if shown == 0.0 {
+        return Color4f::new(0.0, 0.0, 0.0, 0.0);
+    }
+    let [r, g, b] = [r, g, b].map(|channel| level(channel * a) / shown);
+    Color4f::new(r, g, b, shown / 255.0)
+}
+
 /// Whether node `slot` draws with a blend mode that reaches what's behind
 /// it: its own, its fills' or strokes', or a child's through groups that
 /// don't keep their children to themselves
@@ -1132,7 +1146,7 @@ impl<'a> Encoder<'a> {
                     // A spread shadow is cast by the node's outline grown by
                     // the spread, whatever its fills show
                     let input = if spread != 0.0 { self.spread_outline(node, spread).or_else(solid) } else { solid() };
-                    let tint = color_filters::blend(color(rgba, 1.0).to_color(), BlendMode::SrcIn);
+                    let tint = color_filters::blend(solid_color(rgba, 1.0).to_color(), BlendMode::SrcIn);
                     let shadow = image_filters::color_filter(tint?, input, None);
                     let mut shadow = image_filters::offset(offset, wide_blur(sigma, device, shadow, None), None);
                     if !effect.show_shadow_behind_node {
@@ -1503,7 +1517,7 @@ impl<'a> Encoder<'a> {
         match paint.kind.as_str() {
             "SOLID" => {
                 let Some(rgba) = paint.color else { return };
-                out.set_color4f(color(rgba, paint.opacity), None);
+                out.set_color4f(solid_color(rgba, paint.opacity), None);
             }
             "GRADIENT_LINEAR" | "GRADIENT_RADIAL" | "GRADIENT_ANGULAR" | "GRADIENT_DIAMOND" => {
                 let Some(shader) = gradient(self.kit, paint, w, h) else { return };
@@ -1693,7 +1707,7 @@ impl<'a> Encoder<'a> {
             let r = if r > 0.0 { (r as f32 + spread).max(0.0) } else { 0.0 };
             Vector::new(r, r)
         });
-        let mut paint = Paint::new(color(rgba, 1.0), None);
+        let mut paint = Paint::new(solid_color(rgba, 1.0), None);
         paint.set_anti_alias(self.aa);
         self.set_blend(&mut paint, effect.blend_mode.as_deref());
         if effect.radius > 0.0 {

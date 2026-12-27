@@ -3687,7 +3687,7 @@ impl<'a> Encoder<'a> {
                 if self.cast.is_some() {
                     return self.draw(alpha);
                 }
-                let shade = draw::color(tree::rgba(node.color.unwrap_or_default()), 1.0);
+                let shade = draw::solid_color(tree::rgba(node.color.unwrap_or_default()), 1.0);
                 // A silhouette drawn at once comes out the same colored as
                 // it's drawn, as a text's shadow is, without a layer each
                 if tree::single_draw(self.tree, alpha) {
@@ -4162,7 +4162,7 @@ impl<'a> Encoder<'a> {
                 Picture::Nothing => return,
                 Picture::Skia => None,
             },
-            PaintType::Solid => Some((peniko::Brush::Solid(color(draw::color(tree::rgba(paint.color.unwrap_or_default()), opacity))), None)),
+            PaintType::Solid => Some((peniko::Brush::Solid(color(draw::solid_color(tree::rgba(paint.color.unwrap_or_default()), opacity))), None)),
             PaintType::GradientLinear | PaintType::GradientRadial | PaintType::GradientAngular => gradient(paint, kind, node.paint_size.unwrap_or([1.0, 1.0])).map(|(brush, at)| (brush.multiply_alpha(self.fade), at)),
             _ => None,
         };
@@ -4685,7 +4685,7 @@ impl<'a> Encoder<'a> {
                 }
                 let fill = match self.cast {
                     Some(_) => BLACK,
-                    None => draw::color(tree::rgba(ext.inner_shadow_fill.unwrap_or_default()), 1.0),
+                    None => draw::solid_color(tree::rgba(ext.inner_shadow_fill.unwrap_or_default()), 1.0),
                 };
                 let pixel = 1.0 / self.scale().max(1e-6);
                 let pixels = pixel * PAST_MASK as f32;
@@ -6300,6 +6300,21 @@ fn paint_name(kind: PaintType) -> &'static str {
 mod tests {
     use super::*;
     use kurbo::Shape as _;
+
+    /// A color halfway between two levels is the lower, see-through too
+    #[test]
+    fn colors_between_levels_are_the_lower() {
+        let packed = |r, a| super::packed(draw::solid_color(super::super::scene::Rgba { r, g: 0.0, b: 0.0, a }, 1.0)).to_le_bytes();
+        let halves = [0.1, 0.3, 0.5, 0.7, 0.9];
+        assert_eq!(halves.map(|half| packed(half, 1.0)[0]), [25, 76, 127, 178, 229]);
+        assert_eq!(halves.map(|half| packed(0.0, half)[3]), [25, 76, 127, 178, 229]);
+        assert_eq!(packed(0.5, 0.2), [25, 0, 0, 51]);
+        for level in 0..=255u8 {
+            assert_eq!(packed(level as f32 / 255.0, 1.0)[0], level);
+            // As see-through as it is, white's as light
+            assert_eq!(packed(1.0, level as f32 / 255.0), [level, 0, 0, level]);
+        }
+    }
 
     /// The atlas a render's images go in is little bigger than they are, in
     /// whichever order they come and whatever renders before it drew. It's
