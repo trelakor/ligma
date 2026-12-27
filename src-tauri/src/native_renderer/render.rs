@@ -51,7 +51,7 @@ mod matching;
 #[cfg(test)]
 mod visual;
 #[cfg(test)]
-pub(super) use visual::{allocated, bare};
+pub(super) use visual::{allocated, bare, made};
 
 /// Figma's viewport, from `view()` in page.js
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize, PartialEq)]

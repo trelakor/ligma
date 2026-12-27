@@ -1328,6 +1328,11 @@ pub fn bez(path: &Path) -> BezPath {
     BezPath::from_vec(out)
 }
 
+/// Skia's `path` as Vello reads it where it is, for what it's only drawn once
+fn read(path: &Path) -> Outline {
+    Outline::of(rt::Outline::new(path.clone()))
+}
+
 /// The parts of Skia's `path` as Vello takes them, its conics as quads
 fn elements(path: &Path, mut f: impl FnMut(kurbo::PathEl)) {
     use kurbo::PathEl;
@@ -1473,7 +1478,7 @@ impl kurbo::Shape for Outline {
 /// `outline` placed by `transform` in the scene's space
 pub fn push_clip(scene: &mut vello::Scene, outline: &Path, transform: Affine) {
     count_layer();
-    scene.push_clip_layer(fill_of(outline), transform, &bez(outline));
+    scene.push_clip_layer(fill_of(outline), transform, &read(outline));
 }
 
 pub fn affine(m: &Matrix) -> Affine {
@@ -3193,7 +3198,7 @@ impl<'a> Encoder<'a> {
                 // what's outside them is cut here
                 let rect = Path::rect(Rect::from(device), None);
                 let shape = Path::op(&soft, &rect, skia_safe::PathOp::Intersect).unwrap_or(rect);
-                self.scene.push_layer(fill_of(&shape), mode, alpha, Affine::IDENTITY, &bez(&shape));
+                self.scene.push_layer(fill_of(&shape), mode, alpha, Affine::IDENTITY, &read(&shape));
                 self.saved.push((Some(soft), true, self.fresh));
             }
             None => {
@@ -3227,7 +3232,7 @@ impl<'a> Encoder<'a> {
             Some(soft) => Path::op(soft, &shape, skia_safe::PathOp::Intersect).unwrap_or(shape),
             None => shape,
         };
-        self.scene.push_layer(fill_of(&shape), mode, 1.0, Affine::IDENTITY, &bez(&shape));
+        self.scene.push_layer(fill_of(&shape), mode, 1.0, Affine::IDENTITY, &read(&shape));
         self.saved.push((soft, true, self.fresh));
         self.fresh |= !copies(mode);
         true
@@ -3242,7 +3247,7 @@ impl<'a> Encoder<'a> {
             return false;
         }
         let around = kurbo::Rect::new(device.left as f64, device.top as f64, device.right as f64, device.bottom as f64);
-        self.scene.push_clip_layer_outside(fill_of(shape), Affine::IDENTITY, &bez(shape), around);
+        self.scene.push_clip_layer_outside(fill_of(shape), Affine::IDENTITY, &read(shape), around);
         SIZES[15].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.saved.push((None, true, self.fresh));
         true
@@ -3262,7 +3267,7 @@ impl<'a> Encoder<'a> {
             self.saved.push((saved, false, self.fresh));
             return;
         }
-        self.scene.push_clip_layer(fill_of(&shape), Affine::IDENTITY, &bez(&shape));
+        self.scene.push_clip_layer(fill_of(&shape), Affine::IDENTITY, &read(&shape));
         SIZES[15].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.saved.push((saved, true, self.fresh));
     }
@@ -3440,7 +3445,7 @@ impl<'a> Encoder<'a> {
         match &self.soft {
             Some(soft) => {
                 SIZES[16].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.scene.push_clip_layer(fill_of(soft), Affine::IDENTITY, &bez(soft));
+                self.scene.push_clip_layer(fill_of(soft), Affine::IDENTITY, &read(soft));
                 self.scene.fill(style, transform, brush, brush_transform, shape);
                 self.scene.pop_layer();
             }
@@ -3946,7 +3951,7 @@ impl<'a> Encoder<'a> {
                 }
                 strokes(self);
                 if self.push(BlendMode::new(Mix::Normal, Compose::DestOut), 1.0, bounds) {
-                    let shape = bez(&outline);
+                    let shape = read(&outline);
                     self.fill(fill_of(&outline), affine(&self.m), AlphaColor::<Srgb>::new([0.0, 0.0, 0.0, 1.0]), None, &shape);
                     self.pop();
                 }
@@ -6477,6 +6482,34 @@ mod tests {
         let empty = Outline::of(rt::Outline::default());
         assert_eq!(empty.path_elements(0.1).count(), 0);
         assert_eq!(empty.bounding_box(), BezPath::new().bounding_box());
+    }
+
+    /// Clips and layers are encoded from Skia's paths where they are, as
+    /// copied first, twice over for what's clipped outside of, they were a
+    /// third of all that was allocated as the view moved
+    #[test]
+    fn clips_arent_copied() {
+        let mut builder = skia_safe::PathBuilder::new();
+        builder.move_to((0.0, 0.0));
+        for at in 0..5000 {
+            builder.line_to((at as f32, (at % 7) as f32)).cubic_to((1.0, 2.0), (3.0, at as f32), (at as f32, 9.0));
+        }
+        let path = builder.close().detach();
+        let (tree, images, paths) = (Tree::new(super::super::rt::Schema::current()), HashMap::new(), Paths::default());
+        let mut encoder = Encoder::worker(&tree, &images, &paths, true, 4000, 4000);
+        let device = IRect::from_wh(4000, 4000);
+        let made = [0, 1].map(|_| {
+            encoder.scene.reset();
+            let before = super::super::render::made();
+            encoder.clip(path.clone());
+            assert!(encoder.clip_outside(&path, device));
+            assert!(encoder.push_shaped(BlendMode::default(), path.clone()));
+            push_clip(&mut encoder.scene, &path, Affine::IDENTITY);
+            (0..3).for_each(|_| encoder.pop());
+            super::super::render::made() - before
+        });
+        assert!(made[0] > 0, "nothing was counted");
+        assert_eq!(made[1], 0, "allocations to clip to a path in a scene with room for it");
     }
 
     #[test]

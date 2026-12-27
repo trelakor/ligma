@@ -40,7 +40,7 @@ mod touring;
 mod zooming;
 
 pub use cpu::{LAYERS_LISTED, MEMORY_LOOKED};
-pub use memory::allocated;
+pub use memory::{allocated, made};
 pub(super) use stage::Rest;
 
 use std::collections::{BTreeMap, HashMap};

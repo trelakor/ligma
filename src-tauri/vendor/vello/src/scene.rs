@@ -8,7 +8,7 @@ use peniko::{
     BlendMode, Blob, Brush, BrushRef, Color, ColorStop, ColorStops, ColorStopsSource, Compose,
     Extend, Fill, FontData, Gradient, ImageBrush, ImageBrushRef, ImageData, StyleRef,
     color::{AlphaColor, DynamicColor, Srgb, palette},
-    kurbo::{Affine, BezPath, Point, Rect, Shape, Stroke, StrokeOpts, Vec2},
+    kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape, Stroke, StrokeOpts, Vec2},
 };
 use png::{BitDepth, ColorType, Transformations};
 use skrifa::bitmap::BitmapFormat;
@@ -205,26 +205,25 @@ impl Scene {
     /// it twice, both ways, which covers nothing, the path's as big as
     /// `around` for Vello to cover what's in it there
     pub fn push_clip_layer_outside(&mut self, fill: Fill, transform: Affine, clip: &impl Shape, around: Rect) {
-        let mut path = BezPath::new();
-        for element in clip.path_elements(0.1) {
-            path.push(element);
-        }
-        path.move_to((around.x0, around.y0));
-        path.line_to((around.x1, around.y0));
-        path.line_to((around.x1, around.y1));
-        path.line_to((around.x0, around.y1));
-        path.close_path();
-        path.move_to((around.x0, around.y0));
-        path.line_to((around.x0, around.y1));
-        path.line_to((around.x1, around.y1));
-        path.line_to((around.x1, around.y0));
-        path.close_path();
+        let [a, b, c, d] = [(around.x0, around.y0), (around.x1, around.y0), (around.x1, around.y1), (around.x0, around.y1)].map(Point::from);
+        let both_ways = [
+            PathEl::MoveTo(a),
+            PathEl::LineTo(b),
+            PathEl::LineTo(c),
+            PathEl::LineTo(d),
+            PathEl::ClosePath,
+            PathEl::MoveTo(a),
+            PathEl::LineTo(d),
+            PathEl::LineTo(c),
+            PathEl::LineTo(b),
+            PathEl::ClosePath,
+        ];
         let t = Transform::from_kurbo(&transform);
         self.encoding.encode_transform(t);
         let mut style = vello_encoding::Style::from_fill(fill);
         style.flags_and_miter_limit |= vello_encoding::Style::FLAGS_INVERSE_BIT;
         self.encoding.encode_style(style);
-        if !self.encoding.encode_shape(&path, true) {
+        if !self.encoding.encode_path_elements(clip.path_elements(0.1).chain(both_ways), true) {
             self.encoding.encode_empty_shape();
         }
         self.encoding.encode_begin_clip(DrawBeginClip::clip());
