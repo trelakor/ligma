@@ -80,8 +80,8 @@ struct Glass {
     height_level: u32,
     edge_level: u32,
     // 1 where it's drawn into what another effect's made from, which keeps
-    // a pixel's colors only as far as it's there, and 2 where it may show
-    // past its edge
+    // a pixel's colors only as far as it's there, 2 where it may show past
+    // its edge, and 8 where it's drawn in a layer
     ways: u32,
     // Where a shape blurred by how far in it bends, and by its bevel, are
     // in the work texture
@@ -847,7 +847,13 @@ fn through(b: Blur, g: Glass, here: vec2<f32>, bent: Bent, apart: f32) -> vec4<f
     }
     let facing = dot(out, g.light);
     let shine = lit * (smoothstep(0.35, 1.0, -facing) + 0.6 * smoothstep(0.35, 1.0, facing)) + sheen;
-    c = clamp(vec4(c.rgb + g.strength * shine, c.a) + g.page * (1.0 - c.a), vec4(0.0), vec4(1.0));
+    var over = c.rgb + g.strength * shine;
+    // In a layer Figma puts the page under it later, so its dark side takes
+    // no more than what's under it there has
+    if (g.ways & 8u) != 0u {
+        over = max(over, vec3(0.0));
+    }
+    c = clamp(vec4(over, c.a) + g.page * (1.0 - c.a), vec4(0.0), vec4(1.0));
     // Light's added to whatever it's drawn over, as Figma adds it, even
     // where nothing's under it. Where what it's drawn into keeps no more of
     // a pixel's colors than of the pixel, the light has to be there itself
@@ -1032,6 +1038,8 @@ pub struct Glass {
     pub nested: bool,
     /// Whether it may show past its edge
     pub past: bool,
+    /// Whether it's in a layer of Figma's, not straight on the page
+    pub layer: bool,
     /// The slot glass is worked out in, at the view's pixels, where it shows
     pub out: [i32; 4],
     /// From a pixel of `out` to one of the slot of what's under it, from
@@ -1169,9 +1177,9 @@ impl Effect {
             Self::Blur { page } => (0, vec![page]),
             Self::Noise { to_effect, frequency, center, kind, density, color, secondary, octaves } => (1 + *kind as u8, vec![to_effect, frequency, center, std::slice::from_ref(density), color, secondary, octaves]),
             Self::Grain { to_effect, frequency, center, push, clipped, blurred, octaves } => (8 + *clipped as u8 + 2 * *blurred as u8, vec![to_effect, frequency, center, push, octaves]),
-            Self::Glass(Glass { to_layer, to_slot, page, look, nested, past, exact, .. }) => {
+            Self::Glass(Glass { to_layer, to_slot, page, look, nested, past, layer, exact, .. }) => {
                 let look = [&look.half_size[..], &look.radii, &look.smoothings, &look.light].into_iter().chain([&look.strength, &look.splay, &look.distance, &look.intensity, &look.bevel, &look.dispersion].map(std::slice::from_ref));
-                (16 + *nested as u8 + 2 * *past as u8 + 4 * *exact as u8, [&to_layer[..], to_slot, page].into_iter().chain(look).collect())
+                (16 + *nested as u8 + 2 * *past as u8 + 4 * *exact as u8 + 8 * *layer as u8, [&to_layer[..], to_slot, page].into_iter().chain(look).collect())
             }
         };
         std::iter::once(kind as f32).chain(numbers.concat())
@@ -1496,7 +1504,7 @@ impl Blurrer {
                     infos.extend(v.to_le_bytes());
                 }
             }
-            if let Effect::Glass(Glass { to_layer, to_slot, page, look, shape, nested, past, out, under, exact }) = &job.effect {
+            if let Effect::Glass(Glass { to_layer, to_slot, page, look, shape, nested, past, layer, out, under, exact }) = &job.effect {
                 let numbers = to_layer.iter().chain(&look.half_size).chain(to_slot).chain(&look.radii).chain(&look.smoothings).chain(&look.light);
                 for v in numbers.chain(&[look.strength, look.splay, look.distance, look.intensity, look.bevel, look.dispersion]) {
                     glasses.extend(v.to_le_bytes());
@@ -1504,7 +1512,7 @@ impl Blurrer {
                 let kind = if shape.is_some() { 2 } else { !look.even() as u32 };
                 let part = |i: usize| parts.get(i).zip(works.get(i)).map_or((0, [0; 4]), |((_, _, level), work)| (*level, *work));
                 let ((height_level, height), (edge_level, edge)) = (part(1), part(2));
-                for v in [kind, height_level, edge_level, *nested as u32 + 2 * *past as u32 + 4 * *exact as u32].into_iter().chain(height).chain(edge) {
+                for v in [kind, height_level, edge_level, *nested as u32 + 2 * *past as u32 + 4 * *exact as u32 + 8 * *layer as u32].into_iter().chain(height).chain(edge) {
                     glasses.extend(v.to_le_bytes());
                 }
                 for v in page {
