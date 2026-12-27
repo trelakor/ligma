@@ -19,6 +19,7 @@
 # in src-tauri/tests/visual/known.json with why, and isn't counted. Wants the
 # tests built (npm run test:renderer)
 import json, os, subprocess, sys
+from multiprocessing import Pool
 import cv2, numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.normpath(os.path.join(HERE, "..", "..", "src-tauri", "tests", "visual"))
@@ -48,6 +49,15 @@ PIXELS, SHARP, SHIFT = 6, 24, 0.3
 SOME_EDGES = 40.0 * BLOCK
 # All of it moved this many pixels from Figma's
 MOVED = 0.05
+
+# What's off by too little for any of the above, but all over: half of a
+# block's pixels or more lighter or darker by this much, once what's off from
+# one pixel to the next is blurred away
+FLAT = 1.25
+# A faint pattern, as squares, dots or grain, strong enough to see but not as
+# strong as an edge, that's off by this much of itself, as one of another size
+# or in another place
+FAINT, STRONG, UNLIKE = 1.5, 10.0, 0.6
 
 def luma(p):
     return p[..., 0] * 0.0722 + p[..., 1] * 0.7152 + p[..., 2] * 0.2126
@@ -109,6 +119,31 @@ def blocks(figma, ligma):
             if why: found.append((worst, (left, top, BLOCK, BLOCK), why))
     return found
 
+def faint(figma, ligma):
+    f, l = figma.astype(np.float32), ligma.astype(np.float32)
+    off = cv2.GaussianBlur(l - f, (0, 0), 1)
+    pf, pl = (y - cv2.GaussianBlur(y, (0, 0), 4) for y in (luma(f), luma(l)))
+    found = []
+    h, w = pf.shape
+    step = BLOCK // 2
+    for top in range(0, max(h - BLOCK, 0) + 1, step):
+        for left in range(0, max(w - BLOCK, 0) + 1, step):
+            box = (slice(top, top + BLOCK), slice(left, left + BLOCK))
+            why, worst = [], 0.0
+            flat = np.median(off[box].reshape(-1, 3), axis=0)
+            if np.abs(flat).max() > FLAT:
+                b, g, r = flat
+                why.append(f"all over by {r:+.1f} {g:+.1f} {b:+.1f}")
+                worst = float(np.abs(flat).max()) / FLAT
+            some = max(float((pf[box] ** 2).mean()), float((pl[box] ** 2).mean())) ** 0.5
+            if FAINT < some < STRONG:
+                unlike = float(((pf[box] - pl[box]) ** 2).mean()) ** 0.5 / some
+                if unlike > UNLIKE:
+                    why.append(f"faint pattern {unlike * 100:.0f}% unlike")
+                    worst = max(worst, unlike / UNLIKE)
+            if why: found.append((worst, (left, top, BLOCK, BLOCK), why))
+    return found
+
 def known():
     path = os.path.join(DATA, "known.json")
     return json.load(open(path)) if os.path.exists(path) else {}
@@ -153,30 +188,35 @@ def sheet(name, figma, ligma, place):
     gap = np.full((up[0].shape[0], 6, 3), 255, np.uint8)
     return np.concatenate([up[0], gap, up[1], gap, up[2]], axis=1)
 
+# Where a picture's off
+def judge(pair):
+    name, figma, ligma = pair
+    allowed = known()
+    whole = (0, 0, figma.shape[1], figma.shape[0])
+    if figma.shape != ligma.shape:
+        return [{"name": name, "worst": 99, "box": whole, "why": [f"sized {ligma.shape[1]}x{ligma.shape[0]} not {figma.shape[1]}x{figma.shape[0]}"], "blocks": 0}]
+    off = []
+    dx, dy = moved(figma, ligma)
+    if max(abs(dx), abs(dy)) > MOVED and not excused(name, whole, allowed):
+        off.append({"name": name, "worst": max(abs(dx), abs(dy)) / MOVED, "box": whole, "why": [f"all of it moved {dx:+.2f},{dy:+.2f} pixels"], "blocks": 1})
+    for kind, look in (("", blocks), (" faint", faint)):
+        found = [one for one in look(figma, ligma) if not excused(name, one[1], allowed)]
+        off += [{"name": name + kind, **place, "sheet": sheet(name, figma, ligma, place)} for place in places(found)]
+    return off
+
 def report(pairs):
     os.makedirs(OUT, exist_ok=True)
     for old in os.listdir(OUT):
         if old.endswith(".png") or old == "report.txt": os.remove(os.path.join(OUT, old))
-    allowed = known()
-    every = []
-    for name, figma, ligma in pairs:
-        if figma.shape != ligma.shape:
-            every.append({"name": name, "worst": 99, "box": (0, 0, figma.shape[1], figma.shape[0]), "why": [f"sized {ligma.shape[1]}x{ligma.shape[0]} not {figma.shape[1]}x{figma.shape[0]}"], "blocks": 0, "pictures": None})
-            continue
-        dx, dy = moved(figma, ligma)
-        if max(abs(dx), abs(dy)) > MOVED and not excused(name, (0, 0, figma.shape[1], figma.shape[0]), allowed):
-            every.append({"name": name, "worst": max(abs(dx), abs(dy)) / MOVED, "box": (0, 0, figma.shape[1], figma.shape[0]), "why": [f"all of it moved {dx:+.2f},{dy:+.2f} pixels"], "blocks": 1, "pictures": None})
-        found = [one for one in blocks(figma, ligma) if not excused(name, one[1], allowed)]
-        for place in places(found): every.append({"name": name, **place, "pictures": (figma, ligma)})
+    with Pool(min(4, len(pairs) or 1)) as pool: every = sum(pool.map(judge, pairs, chunksize=1), [])
     every.sort(key=lambda place: -place["worst"] * place["blocks"] ** 0.5)
     with open(os.path.join(OUT, "report.txt"), "w", encoding="utf-8") as f:
         for n, place in enumerate(every):
             x, y, w, h = place["box"]
             f.write(f"{n + 1}. {place['name']} at {x},{y} {w}x{h}, {place['blocks']} blocks: {', '.join(place['why'])}\n")
     for n, place in enumerate(every[:200]):
-        if place["pictures"] is None: continue
-        cv2.imwrite(os.path.join(OUT, f"{n + 1:03d} {place['name']}.png"), sheet(place["name"], *place["pictures"], place))
-    names = sorted({place["name"] for place in every})
+        if "sheet" in place: cv2.imwrite(os.path.join(OUT, f"{n + 1:03d} {place['name']}.png"), place["sheet"])
+    names = {place["name"].split(" ")[0] for place in every}
     print(f"{len(every)} places off in {len(names)} of {len(pairs)} pictures: {OUT}" if every else f"all {len(pairs)} as Figma's")
     return every
 
@@ -198,6 +238,7 @@ def ours(asked):
 # `accept` keeps where fewer are, never more. Where more are meant, take its
 # line out of audit.json first
 def check(every, keys, accept):
+    keys = [key + kind for key in keys for kind in ("", " faint")]
     off = dict.fromkeys(keys, 0)
     for place in every: off[place["name"]] += max(place["blocks"], 1)
     record = json.load(open(RECORD)) if os.path.exists(RECORD) else {}

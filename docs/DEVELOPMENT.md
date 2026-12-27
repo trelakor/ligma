@@ -117,7 +117,7 @@ python scripts/visual/audit.py glass text       # only those scenes
 python scripts/visual/audit.py pair figma.png ligma.png
 ```
 
-It looks at how strong the edges are, whether they're lighter or darker, the brightest and darkest of each block, its color, and single pixels that are off by more than a quarter of a pixel's move could make them, as a highlight that's dotted or aliased where Figma's is whole. The worst are listed first in `src-tauri/target/visual/audit/report.txt`, with sheets of both and where Ligma's is lighter or darker. What's off because of a bug of Figma's, as the strips its grain is drawn in, goes in `src-tauri/tests/visual/known.json` with why, and only that.
+It looks at how strong the edges are, whether they're lighter or darker, the brightest and darkest of each block, its color, and single pixels that are off by more than a quarter of a pixel's move could make them, as a highlight that's dotted or aliased where Figma's is whole. What's off by only a level or two but all over a block, and faint patterns such as grain or checkerboards that aren't as Figma's, count on their own, as `<picture> faint` in `audit.json`. The worst are listed first in `src-tauri/target/visual/audit/report.txt`, with sheets of both and where Ligma's is lighter or darker. What's off because of a bug of Figma's, as the strips its grain is drawn in, goes in `src-tauri/tests/visual/known.json` with why, and only that.
 
 The recordings are public, so only record what those scripts draw, never your own designs. They also keep Figma as it was when they were made, so when Figma itself changes what it sends, `scripts/feel/t_overlays.py` below is what notices.
 
