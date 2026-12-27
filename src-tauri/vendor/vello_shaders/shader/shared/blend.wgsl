@@ -308,14 +308,15 @@ const BLEND_LINEAR_BURN = (MIX_NORMAL << 8u) | COMPOSE_XOR;
 const BLEND_LINEAR_DODGE = (MIX_NORMAL << 8u) | COMPOSE_DEST_ATOP;
 // What masks keep by
 const BLEND_KEEP = (MIX_NORMAL << 8u) | COMPOSE_DEST_IN;
+// The same over a layer that started as a copy of what's under it, which is as
+// it was where the mask isn't
+const BLEND_KEEP_COPY = (MIX_NORMAL << 8u) | COMPOSE_SRC_OUT;
 // In place of what's under it, by as much of each pixel as the layer's shape
 // covers, however see-through it is itself
 const BLEND_REPLACE = (MIX_NORMAL << 8u) | COMPOSE_COPY;
 // The same, for a layer that started as a copy of what's under it, which is
 // see-through where that is and has it already
 const BLEND_REPLACE_COPY = (MIX_NORMAL << 8u) | COMPOSE_DEST;
-// Source over, for a layer that started so and was masked since
-const BLEND_OVER_COPY = (MIX_NORMAL << 8u) | COMPOSE_SRC_ATOP;
 
 fn blend_mix_compose(backdrop: vec4<f32>, src: vec4<f32>, mode: u32) -> vec4<f32> {
     let BLEND_DEFAULT = ((MIX_NORMAL << 8u) | COMPOSE_SRC_OVER);
@@ -326,7 +327,7 @@ fn blend_mix_compose(backdrop: vec4<f32>, src: vec4<f32>, mode: u32) -> vec4<f32
     if mode == BLEND_LINEAR_DODGE {
         return vec4(min(vec3(1.0), src.rgb + backdrop.rgb), alpha);
     }
-    if (mode & 0x7fffu) == BLEND_DEFAULT || mode == BLEND_OVER_COPY {
+    if (mode & 0x7fffu) == BLEND_DEFAULT {
         // Both normal+src_over blend and clip case
         return backdrop * (1.0 - src.a) + src;
     }

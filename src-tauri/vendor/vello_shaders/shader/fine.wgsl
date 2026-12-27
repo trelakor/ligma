@@ -1813,6 +1813,24 @@ fn first(v: vec4<bool>) -> vec4<bool> {
     return vec4(v.x, v.y && !v.x, v.z && !(v.x || v.y), v.w && !(v.x || v.y || v.z));
 }
 
+// Ligma: a pixel of what's under a masked layer that started as a copy of it,
+// for `BLEND_KEEP_COPY`: its color, or its parts at `at` where it's apart
+struct Below {
+    color: u32,
+    apart: bool,
+    at: u32,
+}
+
+// Ligma: what's under a pixel in its `samples`
+fn below_in(below: Below, samples: u32) -> vec4<f32> {
+    if !below.apart {
+        return unpack4x8unorm(below.color);
+    }
+    let n = vec4<f32>(countOneBits(part_masks(below.at) & vec4(samples))) / f32(max(countOneBits(samples), 1u));
+    let c = sh_part_color[below.at];
+    return unpack4x8unorm(c.x) * n.x + unpack4x8unorm(c.y) * n.y + unpack4x8unorm(c.z) * n.z + unpack4x8unorm(c.w) * n.w;
+}
+
 struct Pixel {
     // Its color, while it's one
     one: vec4<f32>,
@@ -1825,7 +1843,7 @@ struct Pixel {
 // `top_alpha`, if it's `split`. It hides as much of what's there as it's
 // opaque, or `hides` where that isn't under 0, see `BLEND_REPLACE`, or
 // blends with each part of it by `mode` where that isn't 0
-fn draw_apart(pixel: Pixel, at: u32, covered: u32, top: vec4<f32>, split: bool, top_at: u32, top_alpha: f32, hides: f32, mode: u32) -> Pixel {
+fn draw_apart(pixel: Pixel, at: u32, covered: u32, top: vec4<f32>, split: bool, top_at: u32, top_alpha: f32, hides: f32, mode: u32, below: Below) -> Pixel {
     var one = pixel.one;
     var parted = pixel.parted;
     var fg = top;
@@ -1856,7 +1874,7 @@ fn draw_apart(pixel: Pixel, at: u32, covered: u32, top: vec4<f32>, split: bool, 
         let opaque = select(fg.a, hides, hides >= 0.0);
         // Ligma: what's clear but has color is light added to what's there,
         // as glass's is where nothing's under it
-        if m == 0u || opaque <= 0.0 && mode != BLEND_KEEP && mode != LUMINANCE_MASK_LAYER && all(fg.rgb <= vec3(0.0)) {
+        if m == 0u || opaque <= 0.0 && mode != BLEND_KEEP && mode != BLEND_KEEP_COPY && mode != LUMINANCE_MASK_LAYER && all(fg.rgb <= vec3(0.0)) {
             continue;
         }
         if !parted {
@@ -1912,8 +1930,17 @@ fn draw_apart(pixel: Pixel, at: u32, covered: u32, top: vec4<f32>, split: bool, 
         if mode != 0u {
             // Each in turn's the first, so it needn't index them
             over = color;
-            for (var part = 0u; part < 4u; part += 1u) {
-                over = vec4(over.yzw, pack4x8unorm(masked_by(unpack4x8unorm(over.x), fg, mode)));
+            if mode == BLEND_KEEP_COPY {
+                over = vec4(
+                    pack4x8unorm(mix(below_in(below, hit.x), unpack4x8unorm(color.x), fg.a)),
+                    pack4x8unorm(mix(below_in(below, hit.y), unpack4x8unorm(color.y), fg.a)),
+                    pack4x8unorm(mix(below_in(below, hit.z), unpack4x8unorm(color.z), fg.a)),
+                    pack4x8unorm(mix(below_in(below, hit.w), unpack4x8unorm(color.w), fg.a)),
+                );
+            } else {
+                for (var part = 0u; part < 4u; part += 1u) {
+                    over = vec4(over.yzw, pack4x8unorm(masked_by(unpack4x8unorm(over.x), fg, mode)));
+                }
             }
         }
         var some = (hit != vec4(0u)) & (hit != mask);
@@ -1952,6 +1979,15 @@ fn draw_apart(pixel: Pixel, at: u32, covered: u32, top: vec4<f32>, split: bool, 
 // pixels, so a push or pop is one access rather than four. The tile's rather
 // than each thread's, as a thread's is cleared before it starts
 var<workgroup> sh_blend_stack: array<vec4<u32>, 512>;
+
+// Ligma: 4 pixels' colors as they were when what's in layer `depth` was begun
+fn layer_colors(depth: u32, blend_at: u32, spill_at: u32) -> vec4<u32> {
+    if depth < BLEND_STACK_SPLIT {
+        return sh_blend_stack[blend_at + depth];
+    }
+    let at = spill_at + (depth - BLEND_STACK_SPLIT) * TILE_WIDTH * TILE_HEIGHT;
+    return vec4(blend_spill[at], blend_spill[at + 1u], blend_spill[at + 2u], blend_spill[at + 3u]);
+}
 
 @compute @workgroup_size(4, 16)
 fn main(
@@ -2261,11 +2297,13 @@ fn main(
                         bg_packed[i] = blend_spill[local_blend_start + i];
                     }
                 }
+                // Ligma: a masked layer that started as a copy of what's under it
+                let keeps_copy = end_clip.blend == BLEND_KEEP_COPY;
                 let replaces = end_clip.blend == BLEND_REPLACE || end_clip.blend == BLEND_REPLACE_COPY;
                 if replaces {
                     hides = end_clip.alpha;
                 }
-                let over = (end_clip.blend & 0x7fffu) == COMPOSE_SRC_OVER && end_clip.blend < 0x10000u || end_clip.blend == BLEND_OVER_COPY || replaces;
+                let over = (end_clip.blend & 0x7fffu) == COMPOSE_SRC_OVER && end_clip.blend < 0x10000u || replaces;
                 for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
                     fg[i] = rgba[i];
                     rgba[i] = unpack4x8unorm(bg_packed[i]);
@@ -2295,7 +2333,7 @@ fn main(
                 // A mask's layer clears what it doesn't cover too, and keeps
                 // each sample by the mask's there, so where its edge is
                 // what it masks' it cuts that once
-                let masks = end_clip.blend == BLEND_KEEP || end_clip.blend == LUMINANCE_MASK_LAYER;
+                let masks = end_clip.blend == BLEND_KEEP || keeps_copy || end_clip.blend == LUMINANCE_MASK_LAYER;
                 if !over && tracked && (adds && (partly || (apart | top_apart) != 0u) || masks && (apart | top_apart) != 0u) {
                     each = true;
                     mode = end_clip.blend;
@@ -2335,6 +2373,14 @@ fn main(
                         let top = fg[i] * area[i] * end_clip.alpha;
                         if end_clip.blend == LUMINANCE_MASK_LAYER {
                             rgba[i] = masked_by(bg, top, LUMINANCE_MASK_LAYER);
+                        } else if keeps_copy {
+                            var below = unpack4x8unorm(layer_colors(clip_depth - 1u, blend_at, blend_offset + local_id.x * PIXELS_PER_THREAD + local_id.y * TILE_WIDTH)[i]);
+#ifdef apart
+                            if clip_depth <= 32u && (under_at & (1u << (clip_depth - 1u))) != 0u && extractBits(under_apart, (levels - 1u) * 4u + i, 1u) != 0u {
+                                below = resolve(part_at + (levels - 1u) * 256u + i);
+                            }
+#endif
+                            rgba[i] = mix(below, bg, top.a);
                         } else if replaces {
                             rgba[i] = bg * (1.0 - area[i] * end_clip.alpha) + top;
                         } else {
@@ -2682,17 +2728,28 @@ fn main(
             // Each pixel in turn's the first, so the loop needn't index them,
             // which would keep them in memory, and they're back in order after
             let part_base = part_at + levels * 256u;
+            // Worked out here, so nothing's held for it while the rest's drawn
+            var below_colors: vec4<u32>;
+            var below_apart = 0u;
+            if mode == BLEND_KEEP_COPY {
+                below_colors = layer_colors(clip_depth - 1u, blend_at, blend_offset + local_id.x * PIXELS_PER_THREAD + local_id.y * TILE_WIDTH);
+                if clip_depth <= 32u && (under_at & (1u << (clip_depth - 1u))) != 0u {
+                    below_apart = extractBits(under_apart, (levels - 1u) * 4u, 4u);
+                }
+            }
             for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
                 var pixel = Pixel(rgba[0], (apart & 1u) != 0u);
                 let covered = ms_mask[0];
                 if covered != 0u {
-                    pixel = draw_apart(pixel, part_base + i, covered, fg[0], (top_apart & (1u << i)) != 0u, top_base + i, top_alpha, hides, mode);
+                    pixel = draw_apart(pixel, part_base + i, covered, fg[0], (top_apart & (1u << i)) != 0u, top_base + i, top_alpha, hides, mode, Below(below_colors.x, (below_apart & 1u) != 0u, part_base - 256u + i));
                 }
                 apart = (apart >> 1u) | select(0u, 8u, pixel.parted);
                 rgba[0] = rgba[1];
                 rgba[1] = rgba[2];
                 rgba[2] = rgba[3];
                 rgba[3] = pixel.one;
+                below_colors = below_colors.yzwx;
+                below_apart >>= 1u;
                 fg[0] = fg[1];
                 fg[1] = fg[2];
                 fg[2] = fg[3];

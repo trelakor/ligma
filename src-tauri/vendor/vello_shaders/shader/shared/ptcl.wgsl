@@ -28,11 +28,12 @@ const CMD_BLUR_RECT = 13u;
 const CMD_BEGIN_CLIP_COPY = 14u;
 // Ligma: an image, how it blends with what's under it, and how much of it does
 const CMD_IMAGE_BLENDED = 15u;
-// The blends that ask for it, see BLEND_OVER_COPY and BLEND_REPLACE_COPY
-const BLEND_OVER_COPY_TAG = 9u;
+// The blend that asks for it, see BLEND_REPLACE_COPY
 const BLEND_REPLACE_COPY_TAG = 2u;
 // Ligma: `BLEND_KEEP`, a mask over the layer it's in
 const BLEND_KEEP_TAG = 6u;
+// `BLEND_KEEP_COPY`, one over a layer that started as a copy
+const BLEND_KEEP_COPY_TAG = 7u;
 // `BLEND_LINEAR_BURN` and `BLEND_LINEAR_DODGE`
 const LINEAR_BURN_TAG = 11u;
 const LINEAR_DODGE_TAG = 10u;

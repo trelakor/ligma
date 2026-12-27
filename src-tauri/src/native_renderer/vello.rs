@@ -1491,11 +1491,6 @@ fn color(c: Color4f) -> AlphaColor<Srgb> {
     AlphaColor::new([c.r, c.g, c.b, c.a])
 }
 
-/// Source over, for a layer that starts as a copy of what's under it and is
-/// masked then. Ligma's Vello shaders take this compose mode, otherwise
-/// unused, for that
-const OVER_COPY: BlendMode = BlendMode { mix: Mix::Normal, compose: Compose::SrcAtop };
-
 /// How many pixels past what a mask keeps of it a color under it goes. Ending
 /// in the 4 pixels a thread of fine.wgsl draws, or in the next few, it'd have
 /// those kept in parts, for which there's room in only so many layers
@@ -1509,9 +1504,14 @@ const REPLACE: BlendMode = BlendMode { mix: Mix::Normal, compose: Compose::Copy 
 /// The same, for a layer that starts as a copy of what's under it
 const REPLACE_COPY: BlendMode = BlendMode { mix: Mix::Normal, compose: Compose::Dest };
 
+/// A mask over a layer that started as a copy of what's under it: the copy as
+/// it was where the mask isn't, for `REPLACE_COPY` to put in place. Ligma's
+/// Vello shaders take this compose mode, otherwise unused, for that
+const KEEP_COPY: BlendMode = BlendMode { mix: Mix::Normal, compose: Compose::SrcOut };
+
 /// Whether a layer put down by `mode` starts as a copy of what's under it
 fn copies(mode: BlendMode) -> bool {
-    mode == OVER_COPY || mode == REPLACE_COPY
+    mode == REPLACE_COPY
 }
 
 /// `mode` as Vello's, where Ligma's shaders take Figma's soft light for the
@@ -4818,12 +4818,23 @@ impl<'a> Encoder<'a> {
                 return;
             }
         }
-        if !self.push(if blends { OVER_COPY } else { BlendMode::default() }, 1.0, bounds) {
+        if !self.push(if blends { REPLACE_COPY } else { BlendMode::default() }, 1.0, bounds) {
             return;
         }
         self.fresh |= alone;
         self.draw(color);
-        let kept = if op == MaskOpType::Luminance { self.push_luminance(bounds) } else { self.push(BlendMode::new(Mix::Normal, Compose::DestIn), 1.0, bounds) };
+        // What's under it can be see-through, and would count twice where the
+        // copy of it was put over it
+        let luminance = op == MaskOpType::Luminance;
+        let copied = blends && luminance && self.push(KEEP_COPY, 1.0, bounds);
+        if copied {
+            self.fill_all(bounds);
+        }
+        let kept = match (luminance, blends) {
+            (true, _) => self.push_luminance(bounds),
+            (_, true) => self.push(KEEP_COPY, 1.0, bounds),
+            _ => self.push(BlendMode::new(Mix::Normal, Compose::DestIn), 1.0, bounds),
+        };
         if kept {
             let lit = std::mem::replace(&mut self.lit, op == MaskOpType::Luminance && self.cast.is_some());
             if matches!(op, MaskOpType::BackgroundBlur | MaskOpType::Pattern) {
@@ -4834,7 +4845,18 @@ impl<'a> Encoder<'a> {
             self.lit = lit;
             self.pop();
         }
+        if copied {
+            self.pop();
+        }
         self.pop();
+    }
+
+    /// `bounds` all in white
+    fn fill_all(&mut self, bounds: Rect) {
+        if let Some(device) = self.device(bounds) {
+            let rect = kurbo::Rect::new(device.left as f64, device.top as f64, device.right as f64, device.bottom as f64);
+            self.scene.fill(Fill::NonZero, Affine::IDENTITY, color(WHITE), None, &rect);
+        }
     }
 
     /// What a background blur or glass shows, `color`, in place of what's

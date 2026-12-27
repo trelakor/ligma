@@ -217,7 +217,7 @@ fn write_image(info_offset: u32) {
 
 fn write_begin_clip(blend: u32) {
     alloc_cmd(1u);
-    ptcl[cmd_offset] = select(CMD_BEGIN_CLIP, CMD_BEGIN_CLIP_COPY, blend == BLEND_OVER_COPY_TAG || blend == BLEND_REPLACE_COPY_TAG);
+    ptcl[cmd_offset] = select(CMD_BEGIN_CLIP, CMD_BEGIN_CLIP_COPY, blend == BLEND_REPLACE_COPY_TAG);
     cmd_offset += 1u;
 }
 
@@ -569,7 +569,7 @@ fn main(
                             write_begin_clip(blend);
                             if clip_depth < EMPTY_DEPTHS {
                                 layer_edges[clip_depth] = edges;
-                                layer_begins[clip_depth] = select(0xffffffffu, cmd_offset - 1u, blend != BLEND_OVER_COPY_TAG && blend != BLEND_REPLACE_COPY_TAG);
+                                layer_begins[clip_depth] = select(0xffffffffu, cmd_offset - 1u, blend != BLEND_REPLACE_COPY_TAG);
                             }
                             render_blend_depth += 1u;
                             max_blend_depth = max(max_blend_depth, render_blend_depth);
@@ -586,7 +586,7 @@ fn main(
                             by_samples = by_samples || layer_edges[clip_depth] > 0u;
                         } else {
                             let alpha = bitcast<f32>(scene[dd + 1u]);
-                            if blend == BLEND_KEEP_TAG {
+                            if blend == BLEND_KEEP_TAG || blend == BLEND_KEEP_COPY_TAG {
                                 // A mask's layer is in one that's cut where it
                                 // is, so its own edge would only be in the way
                                 alloc_cmd(1u);
