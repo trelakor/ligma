@@ -36,9 +36,6 @@ const THIN: f64 = 0.01;
 /// that cross are drawn whole, by where their middles are
 const MOST: usize = 1024;
 
-/// Compositions of no more planes than this pick what cuts the fewest
-const PICKED: usize = 24;
-
 type P3 = [f64; 3];
 
 /// A line a plane's cut along, in the space the plan's drawn in: what's
@@ -95,32 +92,47 @@ pub struct Behind {
     pub drawn: usize,
     /// What places the plan's space where it's drawn
     pub m: Matrix,
-    /// How many others are looked through to it
-    pub deep: u8,
+    /// What it's seen through, a background blur or glass, where they're
+    /// drawn again under one
+    pub through: Option<Through>,
+    /// What's drawn before the blur or glass in its own plane, in the space
+    /// that's drawn in. Figma leaves blurs and glass out of it
+    pub local: Option<u32>,
 }
 
-/// How many planes that blur what's behind them are looked through, one
-/// behind another, as each draws all those behind it again
-const LOOKED_THROUGH: u8 = 3;
+#[derive(Clone, Copy, PartialEq)]
+pub enum Through {
+    Blur,
+    Glass,
+}
 
 impl Behind {
     /// Under layer `drawn` of `plan`, drawn by `m` while under `was`
     pub fn under(plan: &std::sync::Arc<Plan>, drawn: usize, m: Matrix, was: Option<&Behind>) -> Option<Behind> {
-        Some(Behind { plan: plan.clone(), drawn, m, deep: was.map_or(0, |was| was.deep) })
+        Some(Behind { plan: plan.clone(), drawn, m, through: was.and_then(|was| was.through), local: None })
     }
 
     /// Under layer `drawn` of these, as they're drawn again under another
     pub fn further(&self, drawn: usize) -> Option<Behind> {
-        (self.deep + 1 < LOOKED_THROUGH).then(|| Behind { drawn, deep: self.deep + 1, ..self.clone() })
+        Some(Behind { drawn, local: None, ..self.clone() })
+    }
+
+    /// What `node`, a background blur or glass, has under it of these
+    pub fn of(&self, node: &Node) -> Option<Behind> {
+        let local = node.ext().local_backdrop;
+        let through = if node.op == rt::Op::Glass { Through::Glass } else { Through::Blur };
+        ((self.drawn > 0 || local.is_some()) && node.ext().uses_composited_backdrop && !self.clear(node)).then(|| Behind { through: Some(through), local, ..self.clone() })
+    }
+
+    /// Whether what's behind `node`, as in `of`, shows as it is, as Figma
+    /// neither blurs nor bends it there: under another that does it itself,
+    /// but for a blur seen through glass
+    pub fn clear(&self, node: &Node) -> bool {
+        node.ext().uses_composited_backdrop && self.through.is_some_and(|through| through == Through::Blur || node.op == rt::Op::Glass)
     }
 
     pub fn layers(&self) -> &[Layer] {
         &self.plan.layers[..self.drawn]
-    }
-
-    /// Whether `node`, a background blur or glass, has these under it
-    pub fn is_under(&self, node: &Node) -> bool {
-        self.drawn > 0 && node.ext().uses_composited_backdrop
     }
 }
 
@@ -362,25 +374,19 @@ fn line(of: &Flat, by: &Flat) -> Option<[f64; 3]> {
     (length.is_finite() && length > 1e-12).then(|| line.map(|value| value / length))
 }
 
-/// Pieces back to front: one's taken, those in its plane with it in the
-/// order they're painted, and the rest go either side of it, those across
-/// it cut in two
+/// Pieces back to front: the one painted first is taken, as Figma does, those
+/// in its plane with it in the order they're painted, and the rest go either
+/// side of it, those across it cut in two. Which one cuts the other shows
+/// where one blurs what's behind it: that's cut or whole
 fn order(pieces: Vec<Piece>, flats: &[Flat], made: &mut usize, out: &mut Vec<Piece>) {
     if pieces.len() <= 1 {
         out.extend(pieces);
         return;
     }
-    let taken = if pieces.len() <= PICKED {
-        (0..pieces.len())
-            .min_by_key(|&i| pieces.iter().filter(|other| across(&flats[pieces[i].leaf], &other.points) == 2).count())
-            .unwrap_or(0)
-    } else {
-        0
-    };
-    let by = &flats[pieces[taken].leaf];
+    let by = &flats[pieces[0].leaf];
     let (mut front, mut back, mut level) = (Vec::new(), Vec::new(), Vec::new());
     for (i, piece) in pieces.into_iter().enumerate() {
-        let which = if i == taken { 0 } else { across(by, &piece.points) };
+        let which = if i == 0 { 0 } else { across(by, &piece.points) };
         match which {
             0 => level.push(piece),
             1 => front.push(piece),

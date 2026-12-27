@@ -1412,6 +1412,75 @@ const SCENES = {
     });
   },
 
+  // Many layers turned in 3D that each blur or bend what's behind them
+  async panes() {
+    const turn = (n, rotateX, rotateY, translateZ = 0, more = {}) => Object.assign(n, { transform3d: { type: "FIXED_ORDER", translateZ, rotateX, rotateY, rotateZ: 0 }, ...more });
+    const bars = (p, x, y, w = 140, h = 120) => { for (let i = 0; i < w / 20; i++) rect(p, x + i * 20, y, 10, h, i % 2 ? solid(0.1, 0.5, 0.2) : solid(0.6, 0.1, 0.5)); };
+    const stage = (make, perspective = 400, more = {}, preserve3d = true) => (x, y, p) => { const f = frame(p, x, y, 140, 120, solid(1, 0.95, 0.8), { clipsContent: false, ...more }); if (perspective !== null) f.scene3d = { perspective, preserve3d }; make(f); };
+    const glass = (more) => [{ type: "GLASS", visible: true, lightIntensity: 0.9, lightAngle: 45, refraction: 0.8, depth: 14, dispersion: 0, radius: 3, splay: 0, ...more }];
+    const HUES = [[1, 0.6, 0.6], [0.6, 1, 0.6], [0.6, 0.6, 1], [1, 1, 0.5], [0.5, 1, 1], [1, 0.6, 1]];
+    const pane = (f, i, x, y, w, h, effects = [behind(5)], see = 0.35) => frame(f, x, y, w, h, solid(...HUES[i % 6], see), { cornerRadius: 10, effects });
+    // One behind another, each a little nearer and further right
+    const row = (count, effects = () => [behind(5)], tilt = 25) => stage((f) => { bars(f, 0, 0); for (let i = 0; i < count; i++) turn(pane(f, i, 4 + (i * 60) / count, 6 + (i * 40) / count, 70, 66, effects(i)), 0, tilt, i * 12); });
+    await cells({
+      "three": row(3),
+      "four": row(4),
+      "five": row(5),
+      "six": row(6),
+      "ten": row(10, () => [behind(3)]),
+      "four of glass": row(4, () => glass()),
+      "six of glass": row(6, () => glass({ dispersion: 0.4 })),
+      "glass and blurs": row(6, (i) => (i % 2 ? glass() : [behind(6)])),
+      "five, only raised": row(5, undefined, 0),
+      "five, blurring much": row(5, () => [behind(16)]),
+      "over the page": (x, y, p) => { bars(p, x, y); stage((f) => { for (let i = 0; i < 5; i++) turn(pane(f, i, 4 + i * 12, 6 + i * 8, 70, 66), 0, 25, i * 12); }, 400, { fills: [] })(x, y, p); },
+      "through one another": stage((f) => { bars(f, 0, 0); for (let i = 0; i < 5; i++) turn(pane(f, i, 25, 20, 90, 80), 0, -60 + i * 30, 0); }),
+      "in one another": stage((f) => { bars(f, 0, 0); let at = f; for (let i = 0; i < 5; i++) { at = turn(pane(at, i, 6, 6, 120 - i * 16, 104 - i * 16), 0, 6, 0); at.clipsContent = false; } }),
+      "in scenes in scenes": stage((f) => { bars(f, 0, 0); let at = f; for (let i = 0; i < 5; i++) { at = turn(pane(at, i, 6, 6, 120 - i * 16, 104 - i * 16), 0, 6, 8); at.clipsContent = false; at.scene3d = { perspective: 400, preserve3d: true }; } }),
+      "seen from afar": stage((f) => { bars(f, 0, 0); for (let i = 0; i < 5; i++) turn(pane(f, i, 4 + i * 12, 6 + i * 8, 70, 66), 20, 35, i * 12); }, null),
+      "with shapes between": stage((f) => { bars(f, 0, 0); for (let i = 0; i < 5; i++) { turn(pane(f, i, 4 + i * 12, 6 + i * 8, 70, 66), 0, 25, i * 14); turn(frame(f, 10 + i * 22, 30, 14, 60, solid(0.1), {}), 0, 25, i * 14 + 7); } }),
+      "half there": stage((f) => { bars(f, 0, 0); for (let i = 0; i < 5; i++) turn(pane(f, i, 4 + i * 12, 6 + i * 8, 70, 66), 0, 25, i * 12, { opacity: 0.6 }); }),
+      "all in one place": stage((f) => { bars(f, 0, 0); for (let i = 0; i < 6; i++) turn(pane(f, i, 25, 20, 90, 80, [behind(4)], 0.15), 0, 20, i * 6); }),
+      "in a flat scene": stage((f) => { bars(f, 0, 0); for (let i = 0; i < 5; i++) turn(pane(f, i, 4 + i * 12, 6 + i * 8, 70, 66), 0, 25, i * 12); }, 400, {}, false),
+      "none turned": stage((f) => { bars(f, 0, 0); for (let i = 0; i < 5; i++) pane(f, i, 4 + i * 12, 6 + i * 8, 70, 66); }),
+    });
+  },
+
+  // Layers that blur or bend, each kind behind each other one, turned in 3D
+  async seen_through() {
+    const turn = (n, rotateX, rotateY, translateZ = 0, more = {}) => Object.assign(n, { transform3d: { type: "FIXED_ORDER", translateZ, rotateX, rotateY, rotateZ: 0 }, ...more });
+    const bars = (p, x, y, w = 140, h = 120) => { for (let i = 0; i < w / 20; i++) rect(p, x + i * 20, y, 10, h, i % 2 ? solid(0.1, 0.5, 0.2) : solid(0.6, 0.1, 0.5)); };
+    const stage = (make, perspective = 400, more = {}, preserve3d = true) => (x, y, p) => { const f = frame(p, x, y, 140, 120, solid(1, 0.95, 0.8), { clipsContent: false, ...more }); if (perspective !== null) f.scene3d = { perspective, preserve3d }; make(f); };
+    const glass = (more) => [{ type: "GLASS", visible: true, lightIntensity: 0.9, lightAngle: 45, refraction: 0.8, depth: 14, dispersion: 0, radius: 3, splay: 0, ...more }];
+    const HUES = [[1, 0.6, 0.6], [0.6, 1, 0.6], [0.6, 0.6, 1], [1, 1, 0.5], [0.5, 1, 1], [1, 0.6, 1]];
+    const pane = (f, i, x, y, w, h, effects = [behind(5)], see = 0.35) => frame(f, x, y, w, h, solid(...HUES[i % 6], see), { cornerRadius: 10, effects });
+    // The first behind, over all of its left half, the second before it all
+    const two = (first, second, more = {}, third) => stage((f) => { bars(f, 0, 0); turn(pane(f, 0, 6, 12, 90, 84, first, 0.2), 0, 20, 0); turn(pane(f, 2, 30, 20, 100, 84, second, 0.2), 0, 20, 30, more); if (third) turn(pane(f, 1, 50, 40, 80, 60, third, 0.2), 0, 20, 60); });
+    const across = { blurType: "PROGRESSIVE", startRadius: 0, startOffset: { x: 0, y: 0.5 }, endOffset: { x: 1, y: 0.5 } };
+    await cells({
+      "little over much": two([behind(16)], [behind(3)]),
+      "much over little": two([behind(3)], [behind(16)]),
+      "glass over much": two([behind(16)], glass()),
+      "glass over little": two([behind(2)], glass({ radius: 10 })),
+      "clear glass over some": two([behind(5)], glass({ radius: 0 })),
+      "little over much glass": two(glass({ radius: 16 }), [behind(3)]),
+      "much over little glass": two(glass({ radius: 2 }), [behind(16)]),
+      "little over clear glass": two(glass({ radius: 0 }), [behind(2)]),
+      "clear glass over glass": two(glass({ radius: 8 }), glass({ radius: 0 })),
+      "glass over clear glass": two(glass({ radius: 0 }), glass({ radius: 8 })),
+      "little, little, much": two([behind(16)], [behind(3)], {}, [behind(2)]),
+      "blur, blur, glass": two([behind(10)], [behind(4)], {}, glass({ radius: 1 })),
+      "blur, glass, blur": two([behind(12)], glass({ radius: 2 }), {}, [behind(2)]),
+      "blur, glass, glass": two([behind(12)], glass({ radius: 2 }), {}, glass({ radius: 1 })),
+      "glass, blur, glass": two(glass({ radius: 10 }), [behind(3)], {}, glass({ radius: 1 })),
+      "over one that grows": two([behind(16, across)], [behind(2)]),
+      "one that grows over it": two([behind(8)], [behind(16, across)]),
+      "a layer blurred behind": two([{ type: "LAYER_BLUR", radius: 8, visible: true }], [behind(2)]),
+      "a shadow behind": two([shadow({ radius: 10 }), behind(12)], [behind(2)]),
+      "half there": two([behind(12)], [behind(2)], { opacity: 0.6 }),
+    });
+  },
+
   // Layers turned in three dimensions, blending with what's under them in
   // each way
   async turned_blends() {

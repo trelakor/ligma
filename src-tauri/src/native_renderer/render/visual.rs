@@ -67,6 +67,9 @@ const SAME: Allow = Allow { most: 24, some: 200, line: 2 };
 /// before it in the atlas rounds it
 const TURNED: Allow = Allow { most: 90, ..SAME };
 
+/// The same with little but such layers, many of them cut by one another
+const CUT: Allow = Allow { some: 2000, ..TURNED };
+
 /// The same with images or shaders, which are made as big as they were first
 /// asked for or a little bigger, whichever comes first
 const RESAMPLED: Allow = Allow { most: 48, some: 4000, line: 12 };
@@ -283,6 +286,7 @@ fn approved(test: &str, name: &str, shown: &Picture) {
     let allow = match () {
         _ if Picture::drawn_by(&path) != Some(by) => ANOTHER,
         _ if ["images-", "interface-", "shaders-", "settings/screen"].iter().any(|scene| name.starts_with(scene)) => RESAMPLED,
+        _ if ["panes-", "seen_through-"].iter().any(|scene| name.starts_with(scene)) => CUT,
         _ if ["frosted-", "turned_things-"].iter().any(|scene| name.starts_with(scene)) => TURNED,
         _ => SAME,
     };

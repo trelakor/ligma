@@ -2744,7 +2744,7 @@ impl<'a> Drawer<'a> {
     /// The planes under `node`, a background blur or glass, that Figma
     /// leaves out of what it sends as under it
     fn composited(&self, node: &Node) -> Option<spatial::Behind> {
-        self.behind.as_ref().filter(|behind| !self.cast && behind.is_under(node)).cloned()
+        self.behind.as_ref().filter(|_| !self.cast).and_then(|behind| behind.of(node))
     }
 
     /// What blur or glass `node` blurs: its child, and over it the planes
@@ -2755,6 +2755,7 @@ impl<'a> Drawer<'a> {
         }
         let Some(behind) = self.composited(node) else { return };
         let was = (self.behind.take(), self.lens.take(), self.within.take());
+        let own = self.canvas.local_to_device();
         self.canvas.save();
         self.canvas.set_matrix(&skia_safe::M44::from(&behind.m));
         if behind.plan.apart {
@@ -2767,11 +2768,15 @@ impl<'a> Drawer<'a> {
             self.layer(layer);
             self.canvas.restore();
         }
+        (self.behind, self.lens, self.within) = was;
+        if let Some(local) = behind.local {
+            self.canvas.set_matrix(&own);
+            self.draw(local);
+        }
         if behind.plan.apart {
             self.canvas.restore();
         }
         self.canvas.restore();
-        (self.behind, self.lens, self.within) = was;
     }
 
     /// Draws custom effect node `id` as its effects drew it, run by the
@@ -3021,6 +3026,9 @@ impl<'a> Drawer<'a> {
                 // A background blur or glass is put in place of what's under
                 // it, see `Drawer::replaced` in vello.rs
                 let replaces = matches!(op, MaskOpType::BackgroundBlur | MaskOpType::Glass) && !self.cast;
+                if replaces && self.tree.node(color).zip(self.behind.as_ref()).is_some_and(|(node, behind)| behind.clear(node)) {
+                    return;
+                }
                 // With nothing under it, it's the page
                 let page = self.page.filter(|_| replaces);
                 let blurred = self.tree.node(color).filter(|node| replaces && self.composited(node).is_some()).cloned();

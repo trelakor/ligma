@@ -4229,7 +4229,7 @@ impl<'a> Encoder<'a> {
 
     /// The planes under `node`, as `Drawer::composited` in tree.rs
     fn composited(&self, node: &Node) -> Option<spatial::Behind> {
-        self.behind.as_ref().filter(|behind| self.cast.is_none() && behind.is_under(node)).cloned()
+        self.behind.as_ref().filter(|_| self.cast.is_none()).and_then(|behind| behind.of(node))
     }
 
     /// `geometry` of `node` with its paints
@@ -5302,6 +5302,9 @@ impl<'a> Encoder<'a> {
     /// Where nothing's under it, it's the page, which a layer it's alone in
     /// doesn't have yet, and which the pixels its own edge is in need too
     fn replaced(&mut self, alpha: u32, color: u32, mut bounds: Rect, solid: bool) {
+        if self.tree.node(color).zip(self.behind.as_ref()).is_some_and(|(node, behind)| behind.clear(node)) {
+            return;
+        }
         let idle = !self.fresh && self.tree.idle(alpha, color, self.faint, &self.m);
         // A lit box of glass is drawn where nothing's under it too, which it
         // has no bounds of its own for, as its edge is lit there
@@ -5721,7 +5724,8 @@ impl<'a> Encoder<'a> {
         let was = (std::mem::replace(&mut self.fresh, alone), std::mem::replace(&mut self.layered, alone));
         let layers = behind.as_ref().map(|behind| (Matrix::concat(&to_matrix(turn.inverse()), &behind.m), behind.layers().iter().map(|layer| layer.bounds).reduce(Rect::join2)));
         let layers = layers.and_then(|(to_frame, bounds)| Some(mapped(&to_frame, bounds?)));
-        let reach = reach.map(frect).into_iter().chain(layers).reduce(|all, rect| all.union(rect)).unwrap_or_default();
+        let local = behind.as_ref().and_then(|behind| self.tree.info(behind.local?).bounds);
+        let reach = reach.or(local).map(|reach| local.map_or(reach, |local| Rect::join2(reach, local))).map(frect).into_iter().chain(layers).reduce(|all, rect| all.union(rect)).unwrap_or_default();
         // Under what a composition's drawn so far Figma has the page already,
         // so glass splits its colors there too. Nothing in it blends with it
         let room = spread / self.scale().max(1e-6);
@@ -5769,7 +5773,8 @@ impl<'a> Encoder<'a> {
             self.draw(child);
         }
         let Some(behind) = behind else { return };
-        let reach = behind.layers().iter().map(|layer| layer.bounds).reduce(Rect::join2).unwrap_or_default();
+        let local = behind.local.and_then(|local| Some(Matrix::concat(&behind.m.invert()?, &self.m).map_rect(self.tree.info(local).bounds?).0));
+        let reach = behind.layers().iter().map(|layer| layer.bounds).chain(local).reduce(Rect::join2).unwrap_or_default();
         let m = std::mem::replace(&mut self.m, behind.m);
         let apart = behind.plan.apart;
         if !apart || self.push(BlendMode::default(), 1.0, reach) {
@@ -5779,6 +5784,10 @@ impl<'a> Encoder<'a> {
                 self.plan_layer(layer, &behind.m);
             }
             self.behind = was;
+            self.m = m;
+            if let Some(local) = behind.local {
+                self.draw(local);
+            }
             if apart {
                 self.pop();
             }

@@ -70,6 +70,8 @@ figma! {
     clear [x1 x2]
     turned3d [x1 x2 small]
     frosted [x1 x2 half small]
+    panes [x1 x2 half]
+    seen_through [x1 x2 half]
     turned_blends [x1 x2 half small]
     aligned [x1 x2 half small]
     paints [x1 x2 half small]
