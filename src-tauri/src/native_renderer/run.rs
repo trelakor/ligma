@@ -2264,8 +2264,7 @@ fn sample_memory(ctx: Arc<Ctx>) {
 /// Fetches the images the render thread asks for
 fn fetch(ctx: Arc<Ctx>, requests: Arc<super::render::Requests>) {
     while !ctx.stop.load(Ordering::Relaxed) {
-        // For good once what copies them has been let go of
-        let Some(Request { key, width, tab, .. }) = requests.take(requests.uploads.idle().unwrap_or(NEVER)) else {
+        let Some(Request { key, width, tab, .. }) = requests.take(NEVER) else {
             continue;
         };
         let Some(webview) = current(&ctx).filter(|webview| tab.as_deref().is_none_or(|tab| tab == webview.label())) else {

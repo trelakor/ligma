@@ -1080,6 +1080,12 @@ fn say_gone(began: Instant) {
     }
 }
 
+/// Bytes the graphics driver has committed of the block it takes what it
+/// needs from, reserved whole as it starts
+pub(super) fn drivers() -> usize {
+    blocks().iter().filter(|(_, [reserved, ..])| *reserved >= 1 << 30 && *reserved < 2 << 30).map(|(_, [_, committed, _])| *committed).sum()
+}
+
 #[test]
 #[ignore = "only says what it takes"]
 fn heap() {

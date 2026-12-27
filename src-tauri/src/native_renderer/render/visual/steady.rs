@@ -750,6 +750,88 @@ fn images_share_a_buffer() {
     assert_eq!(uploads.buffers_made(), 1, "buffers made to copy 5 images");
 }
 
+/// The driver takes no more of the process's memory for images that come on
+/// many threads, with rests between, than for those of one: each that ever
+/// made what copies them kept 5 MB of its own
+#[test]
+fn threads_share_what_copies() {
+    let device = Device::open().unwrap().device;
+    let uploads = super::super::super::uploads::Uploads::default();
+    uploads.start(&device);
+    let (go, wait): (Vec<_>, Vec<_>) = (0..8).map(|_| std::sync::mpsc::channel::<()>()).unzip();
+    let (done, came) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        for wait in wait {
+            let (done, uploads) = (done.clone(), &uploads);
+            scope.spawn(move || {
+                for () in wait {
+                    let info = skia_safe::ImageInfo::new((300, 200), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
+                    let image = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&[7; 300 * 200 * 4]), 300 * 4).unwrap();
+                    let mut img = Img { image, original: (300, 200), area: None, opaque: false, stale: false, uploaded: None };
+                    uploads.upload(&mut img);
+                    done.send(img.uploaded.is_some()).unwrap();
+                }
+            });
+        }
+        let mut before = 0;
+        for turn in 0..16 {
+            go[turn % 8].send(()).unwrap();
+            assert!(came.recv().unwrap(), "an image wasn't copied");
+            uploads.rest();
+            assert!(uploads.at_rest());
+            if turn == 0 {
+                before = super::heap::drivers();
+            }
+        }
+        drop(go);
+        let grown = super::heap::drivers().saturating_sub(before) >> 10;
+        println!("threads_share_what_copies: the driver took {grown} KB more for 15 more on 8 threads");
+        assert!(grown < 6 << 10, "the driver took {grown} KB more for images on other threads");
+    });
+}
+
+/// What effects wait to read goes before the photos that wait to be copied,
+/// and as the renderer stops, those waiting learn it won't be done
+#[test]
+fn copies_wait_their_turn() {
+    let device = Device::open().unwrap().device;
+    let uploads = super::super::super::uploads::Uploads::default();
+    uploads.start(&device);
+    let order = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ask = |read, what| {
+        let order = order.clone();
+        uploads.in_turn(read, move || order.lock().unwrap().push(what))
+    };
+    let held = || {
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        let (begun, begins) = std::sync::mpsc::channel();
+        uploads.in_turn(false, move || {
+            let _ = begun.send(());
+            let _ = gate.recv();
+        });
+        begins.recv().unwrap();
+        open
+    };
+    let open = held();
+    let asked = [ask(false, "one"), ask(false, "another"), ask(true, "read")];
+    drop(open);
+    asked.iter().for_each(|asked| asked.recv().unwrap());
+    assert_eq!(*order.lock().unwrap(), ["read", "one", "another"]);
+    let open = held();
+    let asked = [ask(false, "late"), ask(true, "read late")];
+    std::thread::scope(|scope| {
+        let stopped = scope.spawn(|| uploads.stop());
+        while uploads.started() {
+            std::thread::yield_now();
+        }
+        drop(open);
+        stopped.join().unwrap();
+    });
+    assert!(asked.iter().all(|asked| asked.recv().is_err()), "done after it's stopped");
+    assert!(ask(false, "after").recv().is_err());
+    assert_eq!(order.lock().unwrap().len(), 3);
+}
+
 /// What effects run on is read by their thread as it was drawn, though the
 /// render thread's let go of it and drawn more since
 #[test]

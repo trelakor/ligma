@@ -20,13 +20,13 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use super::super::super::rt::IdMap;
-use super::super::super::{committed, gpu_census};
+use super::super::super::{committed, gpu_census, run};
 use super::super::{Painter, OUTDATED, PASSES};
 use super::heap::{self, heaps};
 use super::memory::gpu_used;
 use super::page::Page;
 use super::shuffled::{Edited, Random};
-use super::stage::{Fixture, Stage, Till};
+use super::stage::{Fixture, Stage, Till, FETCHES};
 use super::{data, Look, RAN_OUT};
 
 /// The scenes opened each round, and how far out each is seen whole
@@ -164,6 +164,7 @@ fn process() -> Held {
         ("KB of the GPU", gpu_used() as usize >> 10),
         ("KB private", private >> 10),
         ("KB in heaps", used >> 10),
+        ("KB of the driver's own", heap::drivers() >> 10),
         // Of those, what Skia keeps up to a limit
         ("KB of glyphs", skia_safe::graphics::font_cache_used() >> 10),
         ("KB of masks", skia_safe::graphics::resource_cache_total_bytes_used() >> 10),
@@ -343,8 +344,10 @@ fn lasts(or: u64) -> Duration {
     Duration::from_secs(std::env::var("LIGMA_VISUAL_SOAK").ok().and_then(|seconds| seconds.parse().ok()).unwrap_or(or))
 }
 
-/// All the files' images and effects at once, as one renderer has them all
+/// All the files' images and effects at once, as one renderer has them all,
+/// and as many threads as the app has images come on
 fn opened(files: &[File], edits: &[File]) -> Stage {
+    FETCHES.store(run::FETCHES, Ordering::Relaxed);
     let all: Vec<_> = files.iter().chain(edits).map(|file| file.fixture.clone()).collect();
     Stage::open(&all[0].with(&all[1..]), true, None)
 }

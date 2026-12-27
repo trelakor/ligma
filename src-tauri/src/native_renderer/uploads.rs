@@ -1,9 +1,12 @@
-//! Copies images that came to the GPU, on the threads that decode them and
-//! run effects, and what effects run on back from it. Skia does it on the
-//! render thread, up to 40 ms for a big one, in which nothing's drawn, and
-//! on the queue it draws with, which frames wait on
+//! Copies images that came to the GPU, on a thread of its own the threads
+//! that decode them wait for, and what effects run on back from it. Skia does
+//! it on the render thread, up to 40 ms for a big one, in which nothing's
+//! drawn, and on the queue it draws with, which frames wait on
 
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::collections::VecDeque;
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, Weak};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use skia_safe::gpu::d3d::TextureResourceInfo;
@@ -81,9 +84,21 @@ impl Handed {
 }
 
 /// One image is copied at a time, a part at a time where it's big, all
-/// through one buffer
+/// through one buffer and on one thread: NVIDIA's driver has a heap for each
+/// that makes things, so what copies them, made again after each rest by
+/// whichever came first, left 5 MB in that of every thread that ever did
 #[derive(Default)]
-pub struct Uploads(OnceLock<Mutex<Option<Copier>>>);
+pub struct Uploads(Mutex<Option<(Sender<Ask>, JoinHandle<()>)>>);
+
+type Job = Box<dyn FnOnce(&mut Copier) + Send>;
+
+enum Ask {
+    Copy(Job),
+    /// Done before any copies that wait
+    Read(Job),
+    Rest,
+    Stop,
+}
 
 struct Copier {
     device: ID3D12Device,
@@ -144,6 +159,43 @@ fn pitch(wide: usize) -> usize {
 
 unsafe impl Send for Copier {}
 
+/// Does what's asked till there's no one left to ask, or it's to stop. Those
+/// waiting for what it hasn't done by then learn it as their jobs are dropped
+fn work(mut copier: Copier, asked: Receiver<Ask>) {
+    let (mut reads, mut copies) = (VecDeque::<Job>::new(), VecDeque::<Job>::new());
+    loop {
+        let ask = if !reads.is_empty() || !copies.is_empty() {
+            asked.try_recv().ok()
+        } else {
+            let ask = match copier.left() {
+                Some(left) => asked.recv_timeout(left),
+                None => asked.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            };
+            match ask {
+                Ok(ask) => Some(ask),
+                // The view can go on moving for minutes after the last came
+                Err(RecvTimeoutError::Timeout) => {
+                    copier.rest();
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        };
+        match ask {
+            Some(Ask::Copy(job)) => copies.push_back(job),
+            Some(Ask::Read(job)) => reads.push_back(job),
+            Some(Ask::Rest) if reads.is_empty() && copies.is_empty() => copier.rest(),
+            Some(Ask::Rest) => {}
+            Some(Ask::Stop) => return,
+            None => {
+                if let Some(job) = reads.pop_front().or_else(|| copies.pop_front()) {
+                    job(&mut copier);
+                }
+            }
+        }
+    }
+}
+
 impl Drop for Copier {
     fn drop(&mut self) {
         let _ = unsafe { CloseHandle(self.done) };
@@ -153,53 +205,68 @@ impl Drop for Copier {
 impl Uploads {
     /// From now on copies to `device`, the render thread's
     pub fn start(&self, device: &ID3D12Device) {
-        match Copier::new(device) {
-            Ok(copier) => drop(self.0.set(Mutex::new(Some(copier)))),
+        let started = Copier::new(device).map_err(|error| error.to_string()).and_then(|copier| {
+            let (ask, asked) = channel();
+            let thread = std::thread::Builder::new().name("native-copy".into()).spawn(move || work(copier, asked));
+            thread.map(|thread| (ask, thread)).map_err(|error| error.to_string())
+        });
+        match started {
+            Ok(started) => *self.0.lock().unwrap() = Some(started),
             Err(error) => log::warn!("native renderer: images are copied to the GPU as they're drawn: {error}"),
         }
     }
 
-    /// Lets go of what copies images till another comes, unless it's copying
-    /// one now
-    pub fn rest(&self) {
-        if let Some(Some(copier)) = self.0.get().and_then(|copier| copier.try_lock().ok()).as_deref_mut() {
-            copier.engine = None;
-            copier.through = Default::default();
+    fn ask(&self, ask: Ask) {
+        if let Some((asks, _)) = &*self.0.lock().unwrap() {
+            let _ = asks.send(ask);
         }
+    }
+
+    /// What `act` comes to on the thread that copies, if there's one still
+    fn done<T: Send + 'static>(&self, ask: fn(Job) -> Ask, act: impl FnOnce(&mut Copier) -> T + Send + 'static) -> Option<T> {
+        let (done, wait) = channel();
+        self.ask(ask(Box::new(move |copier| drop(done.send(act(copier))))));
+        wait.recv().ok()
+    }
+
+    /// Lets go of what copies images till another comes, unless there are
+    /// some to copy now
+    pub fn rest(&self) {
+        self.ask(Ask::Rest);
     }
 
     /// Lets go of the GPU, as those asking for images may be waiting on a
     /// page long after, and one removed is there till all have let go of it
     pub fn stop(&self) {
-        if let Some(copier) = self.0.get() {
-            *copier.lock().unwrap() = None;
+        self.ask(Ask::Stop);
+        let started = self.0.lock().unwrap().take();
+        if let Some((_, thread)) = started {
+            let _ = thread.join();
         }
     }
 
-    /// As `rest`, once nothing's been copied for a while, for the threads
-    /// that copy to call before they wait for more, as the view can go on
-    /// moving for minutes after the last image came. How long till it's to
-    /// be called again, if at all
-    pub fn idle(&self) -> Option<Duration> {
-        let Ok(mut copier) = self.0.get()?.try_lock() else { return Some(KEPT_IDLE) };
-        let copier = copier.as_mut().filter(|copier| copier.engine.is_some())?;
-        let left = KEPT_IDLE.checked_sub(copier.sent_at.elapsed()).filter(|left| !left.is_zero());
-        if left.is_none() {
-            copier.engine = None;
-            copier.through = Default::default();
-        }
-        left
+    /// Has `act` wait its turn as a copy does, or as what's read back
+    #[cfg(test)]
+    pub fn in_turn<T: Send + 'static>(&self, read: bool, act: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
+        let (done, wait) = channel();
+        let job: Job = Box::new(move |_| drop(done.send(act())));
+        self.ask(if read { Ask::Read(job) } else { Ask::Copy(job) });
+        wait
+    }
+
+    pub fn started(&self) -> bool {
+        self.0.lock().unwrap().is_some()
     }
 
     #[cfg(test)]
     pub fn at_rest(&self) -> bool {
-        self.0.get().is_some_and(|copier| copier.lock().unwrap().as_ref().is_none_or(|copier| copier.engine.is_none() && copier.through.iter().all(Option::is_none)))
+        self.done(Ask::Copy, |copier| copier.engine.is_none() && copier.through.iter().all(Option::is_none)).unwrap_or(true)
     }
 
     /// Buffers made to copy through so far
     #[cfg(test)]
     pub fn buffers_made(&self) -> usize {
-        self.0.get().map_or(0, |copier| copier.lock().unwrap().as_ref().map_or(0, |copier| copier.made))
+        self.done(Ask::Copy, |copier| copier.made).unwrap_or(0)
     }
 
     /// `img` copied to the GPU, where it can be. The render thread does it
@@ -222,29 +289,31 @@ impl Uploads {
     }
 
     fn uploaded(&self, image: &Image) -> Option<Uploaded> {
-        let copier = self.0.get()?;
         let info = image.image_info();
-        if info.color_type() != ColorType::RGBA8888 || image.is_texture_backed() {
+        if !self.started() || info.color_type() != ColorType::RGBA8888 || image.is_texture_backed() {
             return None;
         }
         let pixels = image.peek_pixels()?;
         let (width, height, row) = (info.width() as usize, info.height() as usize, pixels.row_bytes());
         let bytes = pixels.bytes()?;
-        // Made before the others are waited for
+        // Made here, so others are copied meanwhile
         let smaller = {
             #[cfg(test)]
             let _timed = super::span::alone("make an image's smaller copies");
             smaller(bytes, row, width, height)
         };
-        let mut levels = vec![Level { bytes, row, height }];
-        levels.extend(smaller.iter().map(|(bytes, width, height)| Level { bytes, row: width * 4, height: *height }));
-        let _purpose = super::gpu_census::purpose("image");
-        let mut copier = copier.lock().unwrap();
-        #[cfg(test)]
-        let _timed = super::span::alone("copy an image");
-        let made = copier.as_mut()?.copy((width, height), &levels);
-        match made {
-            Ok(texture) => Some(Uploaded { texture, levels: levels.len() as u32, info: info.clone() }),
+        let (levels, image) = (smaller.len() as u32 + 1, image.clone());
+        let made = self.done(Ask::Copy, move |copier| {
+            let _purpose = super::gpu_census::purpose("image");
+            #[cfg(test)]
+            let _timed = super::span::alone("copy an image");
+            let pixels = image.peek_pixels()?;
+            let mut levels = vec![Level { bytes: pixels.bytes()?, row, height }];
+            levels.extend(smaller.iter().map(|(bytes, width, height)| Level { bytes, row: width * 4, height: *height }));
+            Some(copier.copy((width, height), &levels))
+        });
+        match made?? {
+            Ok(texture) => Some(Uploaded { texture, levels, info: info.clone() }),
             Err(error) => {
                 log::warn!("native renderer: an image couldn't be copied to the GPU: {error}");
                 None
@@ -257,14 +326,13 @@ impl Uploads {
     /// The pixels of `drawn`, row by row, waiting for the GPU to draw them
     pub fn read(&self, drawn: Drawn) -> Result<Vec<u8>, String> {
         let (fence, value) = &drawn.done;
-        // Waited for first, as images are copied meanwhile. With no event,
+        // Waited for here, as images are copied meanwhile. With no event,
         // it returns once it's passed
         if unsafe { fence.GetCompletedValue() } < *value {
             unsafe { fence.SetEventOnCompletion(*value, HANDLE::default()) }.map_err(|error| error.to_string())?;
         }
-        let copier = self.0.get().ok_or("nothing to read it with")?;
-        let mut copier = copier.lock().unwrap();
-        copier.as_mut().ok_or("nothing to read it with")?.read(&drawn.texture.resource).map_err(|error| error.to_string())
+        let read = self.done(Ask::Read, move |copier| copier.read(&drawn.texture.resource));
+        read.ok_or("nothing to read it with")?.map_err(|error| error.to_string())
     }
 }
 
@@ -298,6 +366,17 @@ impl Copier {
     fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
         let fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }?;
         Ok(Self { device: device.clone(), small: SmallImages::new(device), engine: None, through: Default::default(), fence, sent: 0, sent_at: Instant::now(), done: unsafe { CreateEventW(None, false, false, None) }?, #[cfg(test)] made: 0 })
+    }
+
+    /// How long till what copies is to be let go of, if there's any
+    fn left(&self) -> Option<Duration> {
+        let held = self.engine.is_some() || self.through.iter().any(Option::is_some);
+        held.then(|| KEPT_IDLE.saturating_sub(self.sent_at.elapsed()))
+    }
+
+    fn rest(&mut self) {
+        self.engine = None;
+        self.through = Default::default();
     }
 
     /// What the next copy's recorded and sent with, ready to record it
