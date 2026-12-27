@@ -2733,6 +2733,10 @@ pub struct Plan {
     /// Times blurs' sources are drawn at half again, where they wouldn't
     /// fit their textures otherwise
     pub coarser: u32,
+    /// Whether what's under deep glass is drawn as fine as Figma's far out,
+    /// and whether any was
+    pub fine: bool,
+    pub drew_fine: bool,
     depths: Vec<Depth>,
     /// Patterns' tiles it draws, and the pixels they take in Vello's atlas
     patterns: HashSet<u64>,
@@ -5502,13 +5506,17 @@ impl<'a> Encoder<'a> {
                     let off_grid = frame.as_coeffs()[..4].iter().any(|v| (v - v.round()).abs() > 1e-6);
                     // What's under glass is in pixels as big as Figma has it
                     // in, which it's seen from between
-                    let pixel = match filter {
+                    let (pixel, fine) = match filter {
                         Filter::Glass { space, look, .. } if shrink == 1 => {
                             // Of what's drawn into, for each of the view's
                             let own = stretch(plan.from_page);
-                            look.pixel(stretch(t * *space) / own, blurred / own).map(|pixel| own * pixel)
+                            let stretch = stretch(t * *space) / own;
+                            // Nor where the texture isn't as wide
+                            let fine = look.fine(stretch) && region.width().max(region.height()) < 4000.0;
+                            let pixel = (!look.deep() || fine && plan.fine).then(|| own * look.pixel(stretch, blurred / own));
+                            (pixel, fine)
                         }
-                        _ => None,
+                        _ => (None, false),
                     };
                     let s = pixel.unwrap_or(shrink as f64);
                     // Blurred at a level, averaged in blocks of the slot's
@@ -5589,6 +5597,7 @@ impl<'a> Encoder<'a> {
                         Plan::patch(encoding, effect, nothing(), Affine::IDENTITY);
                         continue;
                     }
+                    plan.drew_fine |= fine && plan.fine;
                     let sizes = [(width, height)].into_iter().chain(lens.iter().flat_map(|(out, _, shape)| [(out.2, out.3)].into_iter().chain(shape.iter().flatten().map(|(shape, ..)| (shape.2, shape.3)))));
                     if sizes.into_iter().any(|(width, height)| width > 8192 || height > 8192) {
                         return Err("blur bigger than its texture".into());
@@ -5597,6 +5606,10 @@ impl<'a> Encoder<'a> {
                         plan.depths.push(Depth { scene: vello::Scene::new(), shelf: Shelf { width: 8192, height: 8192, x: 0, y: 0, row: 0 }, blurs: Vec::new(), used: 0, key: Some(Default::default()) });
                     }
                     let (x, y) = plan.depths[depth].room(width, height).ok_or("blurs past their texture")?;
+                    // As fine as Figma's, it's not to take the room of the rest
+                    if fine && plan.fine && y + height > blur_room() / 2 {
+                        return Err("blurs past their texture".into());
+                    }
                     let in_slot = Affine::translate((x as f64, y as f64)) * Affine::scale(f) * Affine::translate((-left, -top)) * tf;
                     let to_slot = in_slot * turn.inverse();
                     let slot = kurbo::Rect::new(x as f64, y as f64, (x + width) as f64, (y + height) as f64);
@@ -5714,7 +5727,7 @@ impl<'a> Encoder<'a> {
                         self.drew[drew_before..].iter_mut().for_each(|(at, ..)| *at = over);
                     }
                     // What's in it shows all over it
-                    if depth == 0 && (plan.coarser > 0 || self.coarse.len() > coarse_before) {
+                    if depth == 0 && (plan.coarser > 0 || fine && !plan.fine || self.coarse.len() > coarse_before) {
                         self.coarse.truncate(coarse_before);
                         self.coarse.push(t.transform_rect_bbox(effect.bounds).intersect(view));
                     }

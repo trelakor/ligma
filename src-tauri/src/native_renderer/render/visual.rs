@@ -91,6 +91,9 @@ fn near(scene: &str) -> Allow {
         // Whose photos' fine lines are as fine as those of the images, over
         // what's not sampled
         "photos" | "fading" | "patterned" => Allow { most: NEAR.most, ..SAMPLED },
+        // Far out, what's under its deep glass is fine enough to show which
+        // copy of the photo it's of, and is the same where both are of one
+        "glass_groups" => Allow { some: 4000, ..NEAR },
         _ => NEAR,
     }
 }

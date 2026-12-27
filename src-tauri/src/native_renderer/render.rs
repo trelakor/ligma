@@ -796,8 +796,9 @@ const SLOW_STEP: Duration = Duration::from_millis(3);
 #[cfg(test)]
 static DRAWN_IN_TEST: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
 
-/// Most times blurs' sources are drawn at half again to fit their textures
-const COARSEST_BLURS: u32 = 3;
+/// Most levels blurs' sources are drawn coarser to fit their textures: what's
+/// under deep glass no finer than the view, then all at half again each time
+const COARSEST_BLURS: u32 = 4;
 
 /// Most times Vello's started again after errors in `VELLO_RESTARTS_IN`,
 /// past which Skia draws the view
@@ -2199,10 +2200,12 @@ pub struct Painter {
     /// atlas, and how much of it the last view took
     image_coarser: u32,
     atlas_used: u64,
-    /// Times blurs' sources are drawn at half again, where they wouldn't
-    /// fit their textures otherwise, and how tall those were last
+    /// Levels coarser blurs' sources are drawn at, where they wouldn't fit
+    /// their textures otherwise, how tall those were last, and whether any was
+    /// of deep glass drawn finer than the view
     blur_coarser: u32,
     blur_rows: i32,
+    fine_glass: bool,
     /// Both as views that didn't fit of about each size last took them at about each zoom, by
     /// the quarter of a power of two the zoom's nearest, whether only part of
     /// what's in them is drawn, and the power of two of their pixels.
@@ -2645,6 +2648,7 @@ impl Painter {
             #[cfg(test)]
             images_drew: Vec::new(),
             blur_rows: 0,
+            fine_glass: false,
             coarser_at: Default::default(),
             vello_restarts: Vec::new(),
             vello_too_big: None,
@@ -5240,7 +5244,8 @@ impl Painter {
                     trace(|| format!("  images a level coarser, {} in all, as {why}", self.image_coarser));
                 }
                 Err(why) if (why == "blurs past their texture" || why == "blur bigger than its texture" || why == "blurs past their textures") && self.blur_coarser < COARSEST_BLURS => {
-                    self.blur_coarser += 1;
+                    // First only what's under deep glass, if there's any
+                    self.blur_coarser += if self.blur_coarser == 0 && !self.fine_glass { 2 } else { 1 };
                     trace(|| format!("  blurs a level coarser, {} in all, as {why}", self.blur_coarser));
                 }
                 done => {
@@ -5252,8 +5257,10 @@ impl Painter {
                     if done.is_ok() && self.image_coarser > 0 && atlas * 4 < atlas_most() / 2 {
                         self.image_coarser -= 1;
                     }
-                    // Back a level once they'd fit at it with room to spare
-                    if done.is_ok() && self.blur_coarser > 0 && rows < super::vello::blur_room() / 8 {
+                    // Back a level once they'd fit at it with room to spare: deep
+                    // glass's take up to six times the rows, of half the room
+                    let spare = if self.blur_coarser == 1 { 16 } else { 8 };
+                    if done.is_ok() && self.blur_coarser > 0 && rows < super::vello::blur_room() / spare {
                         self.blur_coarser -= 1;
                     }
                     match (self.image_coarser, self.blur_coarser) {
@@ -5305,7 +5312,7 @@ impl Painter {
         let mut under_area = 0;
         // Blurs, drawn and put in place for the view
         let mut plan = super::vello::Plan::new();
-        plan.coarser = self.blur_coarser;
+        (plan.fine, plan.coarser) = (self.blur_coarser == 0, self.blur_coarser.saturating_sub(1));
         plan.blur_view = self.blur_view;
         let edge = PATCH_EDGE as f64;
         plan.parts = self.part.iter().flat_map(|(parts, _)| parts).map(|part| vello::kurbo::Rect::new(part.left as f64 - edge, part.top as f64 - edge, part.right as f64 + edge, part.bottom as f64 + edge)).collect();
@@ -5625,6 +5632,7 @@ impl Painter {
         }
         drop(pages);
         lap(&mut steps);
+        self.fine_glass = plan.drew_fine;
         if let Some(why) = failed {
             self.vello = Some(vello);
             return Err(why);

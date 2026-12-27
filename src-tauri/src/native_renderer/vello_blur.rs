@@ -1054,6 +1054,10 @@ const LEAST_BEVEL: f32 = 0.6;
 /// from the page's origin
 pub const FIGMA_TILE: f64 = 256.0;
 
+/// How many of the view's pixels a unit is at most where what's under deep glass
+/// is drawn as fine as Figma's
+const FINE_TO: f64 = 0.4;
+
 /// What glass looks like, wherever it's drawn
 #[derive(Clone)]
 pub struct GlassLook {
@@ -1104,11 +1108,20 @@ impl GlassLook {
     /// it's `stretch` pixels to a unit and blurred `reach` of them: a little
     /// over one. It draws each tile of its canvas smaller, for what this is
     /// blurred and bent from past the tile's edge to be in it too, and rounds
-    /// that to half a pixel. None where it's drawn finer, which ours isn't
-    pub fn pixel(&self, stretch: f64, reach: f64) -> Option<f64> {
+    /// that to half a pixel. Deep glass's tiles are twice as big, which ours
+    /// is only as far out as `fine`
+    pub fn pixel(&self, stretch: f64, reach: f64) -> f64 {
         let past = reach + (self.intensity * self.distance) as f64 * stretch;
-        let across = FIGMA_TILE * FIGMA_TILE / (FIGMA_TILE + 2.0 * past);
-        (!self.deep()).then(|| FIGMA_TILE / ((2.0 * across).round() / 2.0).max(1.0))
+        let tile = if self.deep() { 2.0 * FIGMA_TILE } else { FIGMA_TILE };
+        let across = tile * FIGMA_TILE / (FIGMA_TILE + 2.0 * past);
+        FIGMA_TILE / ((2.0 * across).round() / 2.0).max(1.0)
+    }
+
+    /// Whether it's deep, and so far out that what's under it is drawn as fine
+    /// as Figma's: further in little of that shows, and it'd take the GPU up to
+    /// a quarter longer
+    pub fn fine(&self, stretch: f64) -> bool {
+        self.deep() && stretch <= FINE_TO
     }
 
     /// Whether its corners are all the same

@@ -3,7 +3,7 @@
 
 use std::sync::atomic::Ordering;
 
-use super::super::super::vello::{BLURRED_MOST, BLURRED_PIXELS, BLURS_HELD, DEEP, LOOSE};
+use super::super::super::vello::{BLURRED_MOST, BLURRED_PIXELS, BLURS_HELD, BLUR_ROOM_IN_TEST, DEEP, LOOSE};
 use super::picture::Picture;
 use super::{fail, open, view, Look};
 
@@ -219,4 +219,60 @@ fn deep_glass_over_more() {
     DEEP.store(0, Ordering::Relaxed);
     println!("at most {:.0} bytes a pixel, {}", most.0, most.1);
     assert!(most.0 <= MOST_HELD, "{}: blurs held {:.0} bytes a pixel of the view, where {MOST_HELD} is the most", most.1, most.0);
+}
+
+/// Far out, what's under deep glass is drawn as fine as Figma's, which takes
+/// four times the pixels. Where that'd be over half the room there is, it's
+/// drawn no finer than the view, as it is from closer up
+#[test]
+fn deep_glass_far_out() {
+    let test = "close::deep_glass_far_out";
+    let look = view("glass_settings", "tiny");
+    let room = BLUR_ROOM_IN_TEST.load(Ordering::Relaxed);
+    open("scenes/glass_settings", true, |open| {
+        let mut draw = |room: i32| {
+            BLUR_ROOM_IN_TEST.store(room, Ordering::Relaxed);
+            BLURRED_MOST.store(0, Ordering::Relaxed);
+            (open.start(look).still(), BLURRED_MOST.load(Ordering::Relaxed))
+        };
+        let ((fine, most), (coarse, least)) = (draw(room), draw(64));
+        println!("{test}: {most} pixels for blurs at once, and {least} where there's little room, {}", fine.apart(&coarse, ROUNDED));
+        assert!(least > 0, "{test}: with little room it wasn't drawn as blurs");
+        assert!(most > 2 * least, "{test}: what's under it wasn't drawn finer, {most} pixels rather than {least}");
+    });
+    BLUR_ROOM_IN_TEST.store(room, Ordering::Relaxed);
+}
+
+/// Whichever way what's under deep glass is drawn for the room there is, the
+/// next views of about as much are drawn the same way at once, not finer and
+/// then again
+#[test]
+fn deep_glass_drawn_once() {
+    const STEPS: usize = 12;
+    let test = "close::deep_glass_drawn_once";
+    let look = view("glass_settings", "small");
+    let whole = BLUR_ROOM_IN_TEST.load(Ordering::Relaxed);
+    let drawn = || [0, 1].map(|at| super::super::DRAWN_IN_TEST[at].load(Ordering::Relaxed));
+    let mut most = (0, 0);
+    open("scenes/glass_settings", true, |open| {
+        for room in [256, 1024, 4096] {
+            BLUR_ROOM_IN_TEST.store(room, Ordering::Relaxed);
+            let stage = open.start(look);
+            stage.still();
+            let before = drawn();
+            for step in 0..STEPS {
+                // Slowly in and out past where it's no longer drawn finer
+                let turn = step as f64 / STEPS as f64 * std::f64::consts::TAU;
+                stage.look(look.zoomed(0.4 + 0.04 * turn.sin()).moved(step as f64 * 2.0, 0.0));
+                stage.still();
+            }
+            let after = drawn();
+            let (views, again) = (after[1] - before[1], (after[0] - before[0]) - (after[1] - before[1]));
+            println!("{test}: with {room} rows of room {views} views, {again} of them drawn again");
+            assert!(views >= STEPS, "{test}: only {views} drawn");
+            most = most.max((again, room));
+        }
+    });
+    BLUR_ROOM_IN_TEST.store(whole, Ordering::Relaxed);
+    assert!(most.0 <= 2, "{test}: {} views drawn again with {} rows of room", most.0, most.1);
 }
