@@ -1433,10 +1433,14 @@ fn images_zoomed_away_from() {
         let shown = stage.still();
         let before = held_soon(stage);
         let mut least = before;
-        for step in 0..150 {
+        for step in 0..250 {
+            // The processor may not have drawn any of them yet
+            if step >= 150 && !(super::software() && least * 3 > before * 2) {
+                break;
+            }
             let at = 20.0 + (step + 1) as f64 * 60.0;
             stage.look(Look::new(at, at, 3.0 * ((step + 1) as f64 / 75.0).exp2(), size));
-            std::thread::sleep(Duration::from_millis(8));
+            std::thread::sleep(Duration::from_millis(if step < 150 { 8 } else { 100 }));
             least = least.min(stats().lock().unwrap().image_bytes >> 10);
         }
         println!("{test}: {before} KB of images seen, {least} KB kept zooming in elsewhere");
