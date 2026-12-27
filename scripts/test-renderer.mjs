@@ -281,6 +281,22 @@ function rest(...which) {
   });
 }
 
+// One that never ends would hold up the rest for good. The longest takes a
+// minute or two with a GPU, and ten without
+const ENDS_IN = (software ? 25 : 10) * 60_000;
+const CDB = "C:\\Program Files (x86)\\Windows Kits\\10\\Debuggers\\x64\\cdb.exe";
+
+// Where each thread of `pid` that's in Ligma's code is, told without stopping it
+function whereabouts(pid) {
+  if (!fs.existsSync(CDB)) return "";
+  const symbols = path.join(root, "src-tauri/target/debug/deps");
+  const { stdout } = spawnSync(CDB, ["-pv", "-p", String(pid), "-y", symbols, "-c", `.reload /f ${path.basename(exe)}; ~*kc 60; q`], { encoding: "utf8", timeout: 120_000, maxBuffer: 1 << 26 });
+  const kept = /!(ligma|vello|wgpu|skia)|^(nv|d3d|dxgi)/;
+  const threads = (stdout ?? "").split(/\r?\n(?=[ .#]+\d+ +Id: )/).slice(1).map((stack) => stack.trim().split(/\r?\n/));
+  const told = threads.map(([thread, ...calls]) => [thread.replace(/^.*Unfrozen/, "thread"), ...calls.filter((call) => kept.test(call)).slice(0, 12)]);
+  return told.filter((stack) => stack.length > 1).map((stack) => stack.map((line) => line.replace(/^.*?!/, "    ").slice(0, 160)).join("\n")).join("\n");
+}
+
 function run(group) {
   const off = accept && bySkia(group) ? approvedOf(group).filter((name) => !passed.has(name)) : [];
   if (off.length) {
@@ -297,6 +313,12 @@ function run(group) {
     let current = group[0];
     let said = "";
     let line = "";
+    let endless;
+    const still = () => {
+      endless = `still going after ${ENDS_IN / 60_000} minutes. ${left.size - 1} more didn't run\n${whereabouts(child.pid)}`;
+      child.kill();
+    };
+    let watch = setTimeout(still, ENDS_IN);
     child.stderr.on("data", (data) => (said += data));
     child.stdout.on("data", (data) => {
       said += data;
@@ -313,12 +335,15 @@ function run(group) {
         if (name) current = name;
         if (!how || !left.delete(current)) continue;
         done++;
+        clearTimeout(watch);
+        watch = setTimeout(still, ENDS_IN);
         if (how === "FAILED") broken.add(current);
         if (how === "ok") passed.add(current);
         progress();
       }
     });
     child.on("close", (code) => {
+      clearTimeout(watch);
       for (const name of broken) report(name, reason(said, name));
       for (const [name, messages] of found) {
         const why = listing(messages);
@@ -328,7 +353,8 @@ function run(group) {
       const [first] = left;
       const crash = said.indexOf("crashed with ");
       const last = crash < 0 ? said.trim().split("\n").slice(-6).join("\n") : said.slice(crash).trim();
-      if (first) report(first, `the renderer stopped in it, or in the test after, with exit code ${code >>> 0}. ${left.size - 1} more didn't run\n${last}`);
+      if (first && endless) report(left.has(current) ? current : first, endless);
+      else if (first) report(first, `the renderer stopped in it, or in the test after, with exit code ${code >>> 0}. ${left.size - 1} more didn't run\n${last}`);
       done += left.size;
       resolve();
     });
