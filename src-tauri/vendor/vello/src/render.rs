@@ -102,6 +102,11 @@ fn coarse_rounds(draws: u32) -> (u32, u32) {
     if rounds > 1 { (each, rounds) } else { (0, 1) }
 }
 
+/// Ligma: `ConfigUniform::premultiplied`
+fn premultiplied(params: &RenderParams) -> u32 {
+    params.premultiplied as u32 | u32::from(params.antialiasing_method == AaConfig::Msaa16) << 1
+}
+
 /// Resources produced by pipeline, needed for fine rasterization.
 struct FineResources {
     aa_config: AaConfig,
@@ -192,7 +197,7 @@ impl Render {
             let (layout, scene, gradient) = (kept.layout, kept.scene, kept.gradient);
             let mut cpu_config = RenderConfig::new(&layout, params.width, params.height, &params.base_color);
             cpu_config.gpu.view = params.view;
-            cpu_config.gpu.premultiplied = params.premultiplied as u32;
+            cpu_config.gpu.premultiplied = premultiplied(params);
             cpu_config.gpu.parts = params.parts.map(u32::from_le_bytes);
             cpu_config.gpu.pause = pause(&cpu_config);
             self.record_coarse(&mut recording, shaders, &cpu_config, ResourceProxy::Buffer(scene), gradient, image_atlas, params, robust);
@@ -279,7 +284,7 @@ impl Render {
         let mut cpu_config =
             RenderConfig::new(&layout, params.width, params.height, &params.base_color);
         cpu_config.gpu.view = params.view;
-        cpu_config.gpu.premultiplied = params.premultiplied as u32;
+        cpu_config.gpu.premultiplied = premultiplied(params);
         cpu_config.gpu.parts = params.parts.map(u32::from_le_bytes);
         cpu_config.gpu.pause = pause(&cpu_config);
         // HACK: The coarse workgroup counts is the number of active bins.

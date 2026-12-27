@@ -49,7 +49,8 @@ struct Config {
     view_f: f32,
     ablate: u32,
     // Ligma: whether the target's written premultiplied, as it's drawn,
-    // so light added over nothing is kept
+    // so light added over nothing is kept, in the lowest bit. In the next,
+    // whether 16 samples of each pixel are drawn
     premultiplied: u32,
     // Ligma: how fine's dealt out in rounds, see `PAUSE_NEVER` in fine.wgsl
     pause: u32,

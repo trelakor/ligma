@@ -70,8 +70,6 @@ var image_atlas: texture_2d<f32>;
 #ifdef msaa
 
 const MASK_LUT_INDEX: u32 = 8;
-// Ligma: a thousandth of a step of the mask tables, see where they're read
-const MASK_NUDGE = 0.001;
 
 #ifdef msaa4
 // Ligma: 4 samples a pixel where GPUs' standard pattern has them
@@ -152,14 +150,6 @@ struct Paused {
 var<storage, read_write> paused: Paused;
 var<workgroup> sh_paused: vec4<u32>;
 #endif
-
-// Ligma: the samples above `y` down a pixel, which are two to each eighth
-// down it, see vello_encoding's mask.rs. One just on it isn't, nudged as the
-// tables are, as an edge on a sixteenth, as glyphs' often are, is just on a
-// row of them
-fn rows16(y: f32) -> u32 {
-    return 2u * u32(floor(8.0 * y + 0.5 - MASK_NUDGE));
-}
 
 // Ligma: the eighth across of each of the top 8 samples, 4 bits each, which
 // the bottom 8 have too, see vello_encoding's mask.rs
@@ -2783,7 +2773,7 @@ fn main(
         if coords.x < config.target_width && coords.y < config.target_height {
             let fg = rgba[i];
             // Ligma: as it's drawn, where that's asked for
-            if config.premultiplied != 0u {
+            if (config.premultiplied & 1u) != 0u {
                 textureStore(output, vec2<i32>(coords), fg);
                 continue;
             }

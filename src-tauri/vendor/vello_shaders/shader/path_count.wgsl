@@ -41,6 +41,15 @@ fn span(a: f32, b: f32) -> u32 {
 const ONE_MINUS_ULP: f32 = 0.99999994;
 const ROBUST_EPSILON: f32 = 2e-7;
 
+// Ligma: whether a line changes none of the 16 samples of the pixel it's in,
+// nor any other's, as it doesn't touch the pixel's sides and all samples are
+// above or below it. Far out, where shapes are a small part of a pixel, most
+// are such
+fn between_samples(p0: vec2<f32>, p1: vec2<f32>) -> bool {
+    let at = floor(p0);
+    return (config.premultiplied & 2u) != 0u && (config.ablate & 128u) == 0u && all(at == floor(p1)) && all(p0 > at) && all(p1 > at) && rows16(p0.y - at.y) == rows16(p1.y - at.y);
+}
+
 // Note regarding clipping to bounding box:
 //
 // We have to do the backdrop bumps for all tiles to the left of the bbox.
@@ -102,6 +111,11 @@ fn main(
         // If line is to left of bbox, we may still need to do backdrop
         let stride = bbox.z - bbox.x;
         if s0.y >= f32(bbox.w) || s1.y <= f32(bbox.y) || xmin >= f32(bbox.z) || stride == 0 {
+            return;
+        }
+        if between_samples(xy0, xy1) && all(s0 >= vec2<f32>(bbox.xy)) {
+            let at = vec2<i32>(s0) - bbox.xy;
+            atomicOr(&tile[i32(path.tiles) + at.y * stride + at.x].segment_count_or_ix, TILE_CROSSED);
             return;
         }
         // Clip line to bounding box. Clipping is done in "i" space.

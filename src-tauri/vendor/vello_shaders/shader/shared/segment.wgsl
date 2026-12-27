@@ -49,3 +49,15 @@ struct SegmentCount {
 fn line_z(a: f32, b: f32, i: f32, rows: f32, cols: f32) -> f32 {
     return clamp(floor(a * i + b), max(0.0, i - rows), min(i, cols));
 }
+
+// Ligma: a thousandth of a step of the mask tables, see where they're read in
+// fine.wgsl
+const MASK_NUDGE = 0.001;
+
+// Ligma: the samples above `y` down a pixel, which are two to each eighth
+// down it, see vello_encoding's mask.rs. One just on it isn't, nudged as the
+// tables are, as an edge on a sixteenth, as glyphs' often are, is just on a
+// row of them
+fn rows16(y: f32) -> u32 {
+    return 2u * u32(floor(8.0 * y + 0.5 - MASK_NUDGE));
+}

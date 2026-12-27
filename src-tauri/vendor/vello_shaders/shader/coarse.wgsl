@@ -82,8 +82,11 @@ var<private> cmd_limit: u32;
 // a blend mode or opacity puts over a shape far from the tile does
 const EMPTY_DEPTHS = 16u;
 var<private> layer_begins: array<u32, EMPTY_DEPTHS>;
-// Ligma: how many edges were in the tile as each began
+// Ligma: how many edges were in the tile as each began, and in the top bit
+// whether it starts as a copy of what's under it
 var<private> layer_edges: array<u32, EMPTY_DEPTHS>;
+const LAYER_COPIES = 0x80000000u;
+const LAYER_EDGES = 0x7fffffffu;
 
 // Whether a layer with nothing drawn in it, ended with `blend`, leaves what's
 // under it as it is
@@ -109,7 +112,7 @@ fn uneven(blend: u32) -> bool {
 // Ligma: has the image that's all there is in the layer that began at `begin`
 // blend by itself, and tells whether it could
 fn blend_image(begin: u32, blend: u32, alpha: f32) -> bool {
-    if begin == 0xffffffffu || cmd_offset < begin + 4u {
+    if cmd_offset < begin + 4u {
         return false;
     }
     let cover = cmd_offset - begin - 3u;
@@ -167,15 +170,46 @@ fn mixes(blend: u32) -> bool {
     return blend < 0x10000u && (blend & 0x7f00u) != 0u || blend == LINEAR_BURN_TAG || blend == LINEAR_DODGE_TAG;
 }
 
+// Ligma: whether a path's edges touch `tile_ix`, those between its samples too,
+// so which of fine's shaders draws the tile is the same with those left out
+fn touches(tile_ix: u32) -> bool {
+    return tiles[tile_ix].segment_count_or_ix != 0u;
+}
+
+// Ligma: `tile_ix`, with only what's counted in its count
+fn read_tile(tile_ix: u32) -> Tile {
+    let tile = tiles[tile_ix];
+    return Tile(tile.backdrop, tile.segment_count_or_ix & ~TILE_CROSSED);
+}
+
+// Ligma: whether a path that only has edges between the samples of `tile_ix`,
+// and covers none of them, is there. Drawn, it'd change nothing, but a layer
+// it's all there is in would, as what's under one is kept in 8 bits
+fn crossed_only(tile_ix: u32, draw_flags: u32) -> bool {
+    let tile = tiles[tile_ix];
+    return tile.segment_count_or_ix == TILE_CROSSED && covers_none(tile.backdrop, draw_flags);
+}
+
+// Whether a path with no edges in a tile covers none of it
+fn covers_none(backdrop: i32, draw_flags: u32) -> bool {
+    let even_odd = (draw_flags & DRAW_INFO_FLAGS_FILL_RULE_BIT) != 0u;
+    let inverse = (draw_flags & DRAW_INFO_FLAGS_INVERSE_BIT) != 0u;
+    return (select(backdrop, abs(backdrop) & 1, even_odd) == 0) != inverse;
+}
+
 fn write_path(tile: Tile, tile_ix: u32, draw_flags: u32) {
     // We overload the "segments" field to store both count (written by
     // path_count stage) and segment allocation (used by path_tiling and
     // fine).
     let n_segs = tile.segment_count_or_ix;
-    if n_segs != 0u {
-        edges += 1u;
-        var seg_ix = atomicAdd(&bump.segments, n_segs);
-        tiles[tile_ix].segment_count_or_ix = ~seg_ix;
+    let none = n_segs == 0u && crossed_only(tile_ix, draw_flags);
+    edges += u32(touches(tile_ix));
+    if n_segs != 0u || none {
+        var seg_ix = 0u;
+        if !none {
+            seg_ix = atomicAdd(&bump.segments, n_segs);
+            tiles[tile_ix].segment_count_or_ix = ~seg_ix;
+        }
         alloc_cmd(4u);
         ptcl[cmd_offset] = CMD_FILL;
         let even_odd = (draw_flags & DRAW_INFO_FLAGS_FILL_RULE_BIT) != 0u;
@@ -459,7 +493,7 @@ fn main(
                 continue;
             }
             let tile_ix = sh_tile_base[el_ix] + sh_tile_stride[el_ix] * y + x;
-            let tile = tiles[tile_ix];
+            let tile = read_tile(tile_ix);
             let is_clip = (tag & 1u) != 0u;
             var is_blend = false;
             if is_clip {
@@ -472,15 +506,13 @@ fn main(
 
             let di = draw_monoids[drawobj_ix].info_offset;
             let draw_flags = info_bin_data[di];
-            let even_odd = (draw_flags & DRAW_INFO_FLAGS_FILL_RULE_BIT) != 0u;
             let n_segs = tile.segment_count_or_ix;
 
             // If this draw object represents an even-odd fill and we know that no line segment
             // crosses this tile and then this draw object should not contribute to the tile if its
             // backdrop (i.e. the winding number of its top-left corner) is even.
-            let inverse = (draw_flags & DRAW_INFO_FLAGS_INVERSE_BIT) != 0u;
-            let backdrop_clear = (select(tile.backdrop, abs(tile.backdrop) & 1, even_odd) == 0) != inverse;
-            let include_tile = n_segs != 0u || (backdrop_clear == is_clip) || is_blend;
+            let backdrop_clear = covers_none(tile.backdrop, draw_flags);
+            let include_tile = n_segs != 0u || (backdrop_clear == is_clip) || is_blend || crossed_only(tile_ix, draw_flags);
             if include_tile {
                 let el_slice = el_ix / 32u;
                 let el_mask = 1u << (el_ix & 31u);
@@ -518,7 +550,11 @@ fn main(
             let draw_flags = info_bin_data[di];
             if clip_zero_depth == 0u {
                 let tile_ix = sh_tile_base[el_ix] + sh_tile_stride[el_ix] * tile_y + tile_x;
-                let tile = tiles[tile_ix];
+                let tile = read_tile(tile_ix);
+                if (drawtag & 1u) == 0u && crossed_only(tile_ix, draw_flags) && (clip_depth == 0u || clip_depth <= EMPTY_DEPTHS && cmd_offset != layer_begins[clip_depth - 1u] + 1u) {
+                    edges += 1u;
+                    continue;
+                }
                 switch drawtag {
                     case DRAWTAG_FILL_COLOR: {
                         write_path(tile, tile_ix, draw_flags);
@@ -554,22 +590,20 @@ fn main(
                         write_image(di + 1u);
                     }
                     case DRAWTAG_BEGIN_CLIP: {
-                        let even_odd = (draw_flags & DRAW_INFO_FLAGS_FILL_RULE_BIT) != 0u;
-                        let inverse = (draw_flags & DRAW_INFO_FLAGS_INVERSE_BIT) != 0u;
-                        let backdrop_clear = (select(tile.backdrop, abs(tile.backdrop) & 1, even_odd) == 0) != inverse;
-                        if tile.segment_count_or_ix == 0u && backdrop_clear {
+                        if tile.segment_count_or_ix == 0u && !crossed_only(tile_ix, draw_flags) && covers_none(tile.backdrop, draw_flags) {
                             clip_zero_depth = clip_depth + 1u;
                         } else {
                             let blend = scene[dd] & ~BLEND_COVERS;
                             // Ligma: room for all `blend_image` looks at, so
                             // there's no jump in it
-                            if (scene[dd] & BLEND_COVERS) != 0u {
+                            if (scene[dd] & BLEND_COVERS) != 0u && uneven(blend) {
                                 alloc_cmd(12u);
                             }
                             write_begin_clip(blend);
                             if clip_depth < EMPTY_DEPTHS {
-                                layer_edges[clip_depth] = edges;
-                                layer_begins[clip_depth] = select(0xffffffffu, cmd_offset - 1u, blend != BLEND_REPLACE_COPY_TAG);
+                                let copies = blend == BLEND_REPLACE_COPY_TAG;
+                                layer_edges[clip_depth] = edges | select(0u, LAYER_COPIES, copies);
+                                layer_begins[clip_depth] = cmd_offset - 1u;
                             }
                             render_blend_depth += 1u;
                             max_blend_depth = max(max_blend_depth, render_blend_depth);
@@ -580,10 +614,11 @@ fn main(
                         clip_depth -= 1u;
                         let blend = scene[dd] & ~BLEND_COVERS;
                         let alone = (scene[dd] & BLEND_COVERS) != 0u && clip_depth < EMPTY_DEPTHS && uneven(blend);
-                        if clip_depth < EMPTY_DEPTHS && layer_begins[clip_depth] != 0xffffffffu && layer_begins[clip_depth] + 1u == cmd_offset && leaves_under(blend) {
+                        let copies = clip_depth < EMPTY_DEPTHS && (layer_edges[clip_depth] & LAYER_COPIES) != 0u;
+                        if clip_depth < EMPTY_DEPTHS && !copies && layer_begins[clip_depth] + 1u == cmd_offset && leaves_under(blend) {
                             cmd_offset = layer_begins[clip_depth];
-                        } else if alone && blend_image(layer_begins[clip_depth], blend, bitcast<f32>(scene[dd + 1u])) {
-                            by_samples = by_samples || layer_edges[clip_depth] > 0u;
+                        } else if alone && !copies && blend_image(layer_begins[clip_depth], blend, bitcast<f32>(scene[dd + 1u])) {
+                            by_samples = by_samples || (layer_edges[clip_depth] & LAYER_EDGES) > 0u;
                         } else {
                             let alpha = bitcast<f32>(scene[dd + 1u]);
                             if blend == BLEND_KEEP_TAG || blend == BLEND_KEEP_COPY_TAG {
@@ -593,7 +628,7 @@ fn main(
                                 ptcl[cmd_offset] = CMD_SOLID;
                                 cmd_offset += 1u;
                             } else {
-                                by_samples = by_samples || blend == LUMINANCE_MASK_TAG || mixes(blend) && (clip_depth >= EMPTY_DEPTHS || layer_edges[clip_depth] > 0u);
+                                by_samples = by_samples || blend == LUMINANCE_MASK_TAG || mixes(blend) && (clip_depth >= EMPTY_DEPTHS || (layer_edges[clip_depth] & LAYER_EDGES) > 0u);
                                 write_path(tile, tile_ix, draw_flags);
                             }
                             write_end_clip(CmdEndClip(blend, alpha));

@@ -148,7 +148,10 @@ fn layers_across_rounds() -> ::vello::Scene {
     scene
 }
 
-fn drawn_by_vello(scene: &::vello::Scene, (width, height): (u32, u32), each: &[u32]) -> Vec<(Picture, u32)> {
+/// `scene` drawn a few times over, each with so many of binning's partitions
+/// dealt out at once and with those bits of `LIGMA_NATIVE_VELLO_ABLATE`, in how
+/// many rounds, and what it took of Vello's buffers, as in `LAST_TOOK`
+fn drawn_by_vello(scene: &::vello::Scene, (width, height): (u32, u32), ways: &[(u32, u32)]) -> Vec<(Picture, u32, [u32; 7])> {
     let gpu = present::Device::open().expect("a GPU");
     let (device, queue) = ours::open_ahead(gpu.adapters.vello.as_ref().expect("a GPU for Vello")).expect("Vello's device");
     let antialiasing_support = ::vello::AaSupport { area: false, msaa4: false, msaa8: false, msaa16: true };
@@ -178,8 +181,9 @@ fn drawn_by_vello(scene: &::vello::Scene, (width, height): (u32, u32), each: &[u
         parts: Default::default(),
     };
     let read = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (width * height * 4) as u64, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
-    let mut draw = |each| {
+    let mut draw = |each, without: u32| {
         let _each = Each::new(each);
+        std::env::set_var("LIGMA_NATIVE_VELLO_ABLATE", without.to_string());
         let (_, _, rounds) = dealt(|| loop {
             renderer.render_to_texture(&device, &queue, scene, &view, &params).expect("a render");
             // Again with more room where it ran out
@@ -188,6 +192,8 @@ fn drawn_by_vello(scene: &::vello::Scene, (width, height): (u32, u32), each: &[u
             }
             COARSE_ROUNDS[0].store(0, Ordering::Relaxed);
         });
+        std::env::remove_var("LIGMA_NATIVE_VELLO_ABLATE");
+        let took = *::vello::LAST_TOOK.lock().unwrap();
         let mut encoder = device.create_command_encoder(&Default::default());
         let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: None };
         encoder.copy_texture_to_buffer(target.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &read, layout }, extent);
@@ -196,21 +202,25 @@ fn drawn_by_vello(scene: &::vello::Scene, (width, height): (u32, u32), each: &[u
         device.poll(wgpu::PollType::wait_indefinitely()).expect("the GPU's done");
         let rgba = read.slice(..).get_mapped_range().expect("mapped").to_vec();
         read.unmap();
-        (Picture { width, height, rgba }, rounds)
+        (Picture { width, height, rgba }, rounds, took)
     };
-    each.iter().map(|each| draw(*each)).collect()
+    ways.iter().map(|(each, without)| draw(*each, *without)).collect()
+}
+
+/// `drawn_by_vello` on a thread with room for its shaders, made here, which
+/// goes deep
+fn drawn_deep(scene: fn() -> ::vello::Scene, size: (u32, u32), ways: &'static [(u32, u32)]) -> Vec<(Picture, u32, [u32; 7])> {
+    std::thread::Builder::new().stack_size(64 << 20).spawn(move || drawn_by_vello(&scene(), size, ways)).unwrap().join().unwrap()
 }
 
 /// What's open in a tile as a round ends is there still in the next
 #[test]
 fn deals_out_layers_open_between_rounds() {
-    // Its shaders are made here, which goes deep
-    let drawing = std::thread::Builder::new().stack_size(64 << 20).spawn(|| drawn_by_vello(&layers_across_rounds(), (512, 320), &[u32::MAX, 1, 3])).unwrap();
-    let drawn = drawing.join().unwrap();
-    let (whole, once) = &drawn[0];
+    let drawn = drawn_deep(layers_across_rounds, (512, 320), &[(u32::MAX, 0), (1, 0), (3, 0)]);
+    let (whole, once, _) = &drawn[0];
     assert_eq!(*once, 1);
     assert!(whole.rgba.chunks_exact(4).filter(|pixel| *pixel != [255; 4]).count() > 100_000, "nothing much is drawn");
-    for (rounds, many) in &drawn[1..] {
+    for (rounds, many, _) in &drawn[1..] {
         assert!(*many > 3, "in {many} rounds");
         if rounds.rgba != whole.rgba {
             fail("rounds::deals_out_layers_open_between_rounds", &[("rounds", rounds), ("at once", whole)], &format!("in {many} rounds it isn't what's drawn at once"));
@@ -242,8 +252,8 @@ fn masks_as_soft_however_deep() {
     }
     let size = ((LAYERS.len() * CELL) as u32, CELL as u32);
     // Its shaders are made here, which goes deep
-    let drawing = std::thread::Builder::new().stack_size(64 << 20).spawn(move || drawn_by_vello(&scene, size, &[u32::MAX])).unwrap();
-    let (shown, _) = drawing.join().unwrap().remove(0);
+    let drawing = std::thread::Builder::new().stack_size(64 << 20).spawn(move || drawn_by_vello(&scene, size, &[(u32::MAX, 0)])).unwrap();
+    let (shown, ..) = drawing.join().unwrap().remove(0);
     let pixel = |index: usize, x: usize, y: usize| <[u8; 4]>::try_from(&shown.rgba[(y * LAYERS.len() * CELL + index * CELL + x) * 4..][..4]).unwrap();
     // Under it alone, under and masked, masked alone, and neither
     let close = |a: [u8; 4], b: [u8; 4], by: u8| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= by);
@@ -259,6 +269,48 @@ fn masks_as_soft_however_deep() {
                 fail("rounds::masks_as_soft_however_deep", &[("shown", &shown)], &format!("in {layers} layers {:?} is at {x},{y}, not {:?}", pixel(index, x, y), pixel(0, x, y)));
             }
         }
+    }
+}
+
+/// A page far out: thousands of shapes a small part of a pixel each, some in
+/// clips and layers as small, and some with a hole
+fn far_out() -> ::vello::Scene {
+    let mut scene = ::vello::Scene::new();
+    let mut seed = 7u64;
+    let mut random = |most: f64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) as f64 / (1u64 << 31) as f64 * most
+    };
+    scene.fill(Fill::NonZero, Affine::IDENTITY, Color::from_rgba8(200, 210, 230, 255), None, &Rect::new(3.3, 3.3, 60.7, 60.7));
+    for count in 0..6000 {
+        let at = (4.0 + random(56.0), 4.0 + random(56.0));
+        let color = Color::from_rgba8(random(255.0) as u8, random(255.0) as u8, random(255.0) as u8, 60 + random(195.0) as u8);
+        let size = 0.01 + random(0.12);
+        match count % 8 {
+            0 => scene.push_clip_layer(Fill::NonZero, Affine::IDENTITY, &Circle::new(at, size * 0.8)),
+            1 => scene.push_layer(Fill::NonZero, Mix::Normal, 0.7, Affine::IDENTITY, &Circle::new(at, size * 1.2)),
+            2 => scene.push_layer(Fill::NonZero, Mix::Multiply, 1.0, Affine::IDENTITY, &Circle::new(at, size * 1.2)),
+            _ => (),
+        }
+        let rule = if count % 3 == 0 { Fill::EvenOdd } else { Fill::NonZero };
+        scene.fill(rule, Affine::IDENTITY, color, None, &(RoundedRect::from_rect(Rect::from_center_size(at, (size * 2.0, size)), size * 0.3)));
+        if count % 8 < 3 {
+            scene.pop_layer();
+        }
+    }
+    scene
+}
+
+/// Far out most of a shape's edges fall between the samples of a pixel, where
+/// they change nothing, and are left out before they're put in tiles
+#[test]
+fn edges_between_samples_are_left_out() {
+    let drawn = drawn_deep(far_out, (64, 64), &[(u32::MAX, 0), (u32::MAX, 128)]);
+    let [(without, _, few), (with, _, all)] = &drawn[..] else { unreachable!() };
+    // Of `LAST_TOOK`, the segments counted
+    assert!(few[3] * 2 < all[3], "{} edges in tiles of {}", few[3], all[3]);
+    if without.rgba != with.rgba {
+        fail("rounds::edges_between_samples_are_left_out", &[("without", without), ("with", with)], "without the edges between samples it isn't what's drawn with them");
     }
 }
 

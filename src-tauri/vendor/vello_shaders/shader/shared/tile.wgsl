@@ -17,5 +17,10 @@ struct Tile {
     // In the latter variant, the bits are inverted so that tiling
     // can detect whether the tile was allocated; it's best to
     // consider this an enum packed into a u32.
+    // Ligma: with `TILE_CROSSED` set
     segment_count_or_ix: u32,
 }
+
+// Ligma: in a tile's count of segments, that others cross it too, between its
+// samples, which aren't counted
+const TILE_CROSSED = 0x40000000u;
