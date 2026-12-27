@@ -193,6 +193,42 @@ fn tabs(scene: &str) {
     });
 }
 
+/// Nor has it holes where some of it is drawn again before the window looks,
+/// and the rest takes long, as with every core busy: how it was is there still
+#[test]
+fn back_once_partly_drawn() {
+    use super::super::super::present::LOOKS_PARTWAY;
+    let look = Look { size: (2400, 1500), ..start("dense") };
+    open("scenes/dense", true, |open| {
+        let other = look.moved(340.0, 210.0);
+        let one = open.fresh(look);
+        let stage = open.start(look);
+        stage.still();
+        let (tab, at) = stage.here();
+        open.start(other).still();
+        let stage = &mut open.stage;
+        stage.now();
+        std::thread::sleep(Duration::from_millis(60));
+        LOOKS_PARTWAY.lock().unwrap().tab = Some(tab.clone());
+        let before = stage.sent();
+        let shown = stage.watch(
+            |stage| {
+                stage.back(tab, at);
+                stage.nudge(|_| {});
+            },
+            |frame| {
+                let Some((_, _, frame)) = frame.filter(|(seq, ..)| *seq > before) else { return false };
+                if !frame.apart(&one, super::picture::LINE).within(&near("dense")) {
+                    fail("moving::back_once_partly_drawn", &[("shown", &frame), ("should be", &one), ("differences", &frame.differences(&one))], "back on a tab partly drawn, it isn't as it was");
+                }
+                true
+            },
+        );
+        assert!(LOOKS_PARTWAY.lock().unwrap().found.take().is_some(), "it was all drawn at once, so this tests nothing");
+        assert!(shown, "nothing was shown");
+    });
+}
+
 /// Panning back over what was just in view draws none of it again, however
 /// much is drawn ahead for a zoom: when that took all the room there was,
 /// each pass over a busy tile waited for the GPU to draw it again

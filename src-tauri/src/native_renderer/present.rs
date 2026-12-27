@@ -1240,6 +1240,18 @@ pub static MISSING_SHOWN: Mutex<Option<Vec<(Instant, f64, f64)>>> = Mutex::new(N
 /// presented again
 #[cfg(test)]
 pub static CHANGES_SHOWN: Mutex<Option<Vec<(Instant, u64, u64)>>> = Mutex::new(None);
+/// Has the window next look at what's drawn once some of what this tab shows
+/// is, not all of it, and find no more of it drawn for a while, as where that
+/// takes long
+#[cfg(test)]
+pub static LOOKS_PARTWAY: Mutex<Partway> = Mutex::new(Partway { tab: None, found: None });
+
+#[cfg(test)]
+pub struct Partway {
+    pub tab: Option<String>,
+    /// What it found, and when, none where it was all drawn at once
+    pub found: Option<(Arc<Snapshot>, Instant)>,
+}
 /// The serial of the last drawn to be presented
 #[cfg(test)]
 pub static HANDED_OVER: AtomicU64 = AtomicU64::new(0);
@@ -2321,6 +2333,8 @@ impl Screen {
             }
             let taking = super::span::span("take what's drawn");
             let latest = hub.snapshot.lock().unwrap().clone();
+            #[cfg(test)]
+            let latest = self.partway(&hub).or(latest);
             let same = |a: &Snapshot, b: &Snapshot| (a.serial, a.seq) == (b.serial, b.seq);
             if let Some(latest) = latest.filter(|latest| current.as_ref().is_none_or(|current| !same(current, latest)) && handed.back().is_none_or(|last| !same(last, latest))) {
                 handed.push_back(latest);
@@ -2383,8 +2397,15 @@ impl Screen {
                     }
                 }
                 left.retain(|(kept, _, at)| at.elapsed() <= LEFT_KEPT && (away || kept.tab != whole_tab));
-                let back = left.iter().position(|(kept, ..)| showing.is_some() && kept.tab.as_deref() == showing.as_deref() && snapshot.tab != kept.tab).map(|index| left.remove(index));
-                if let Some((kept, kept_view, _)) = back {
+                let back = left.iter().position(|(kept, ..)| showing.is_some() && kept.tab.as_deref() == showing.as_deref()).map(|index| left.remove(index));
+                // Some of it was drawn again before this looked, which shows
+                // over how it was, or it'd have holes
+                let begun = back.as_ref().is_some_and(|(kept, ..)| kept.tab == snapshot.tab);
+                if let (true, Some((kept, kept_view, _))) = (begun, &back) {
+                    complete = Some(kept.clone());
+                    complete_view = Some(kept_view.clone());
+                }
+                if let Some((kept, kept_view, _)) = back.filter(|_| !begun) {
                     hub.whole_tab.lock().unwrap().clone_from(&kept.tab);
                     // As it was last seen, out of date or not
                     let (pieces, ..) = cover_over(&kept.layers, kept.layers.len(), kept.content, &kept_view, self.size);
@@ -2608,6 +2629,27 @@ impl Screen {
         self.wait_done();
         drop(self);
         done(false);
+    }
+
+    /// What's drawn of the tab `LOOKS_PARTWAY` says, once some of it is
+    #[cfg(test)]
+    fn partway(&self, hub: &Hub) -> Option<Arc<Snapshot>> {
+        if let Some((found, _)) = LOOKS_PARTWAY.lock().unwrap().found.as_ref().filter(|(_, at)| at.elapsed() < HOLD_MOST * 4) {
+            return Some(found.clone());
+        }
+        let tab = LOOKS_PARTWAY.lock().unwrap().tab.take()?;
+        let since = Instant::now();
+        while since.elapsed() < Duration::from_secs(10) {
+            let latest = hub.snapshot.lock().unwrap().clone().filter(|latest| latest.tab.as_deref() == Some(&*tab));
+            if let (Some(latest), Some(view)) = (latest.filter(|latest| latest.drawn() && !latest.layers.is_empty()), hub.view.lock().unwrap().clone()) {
+                if cover_over(&latest.layers, latest.layers.len(), latest.content, &view, self.size).1.is_some() {
+                    LOOKS_PARTWAY.lock().unwrap().found = Some((latest.clone(), Instant::now()));
+                }
+                return Some(latest);
+            }
+            std::hint::spin_loop();
+        }
+        None
     }
 
     /// Moves the layer to `at` in the window, or hides it. True where it's
