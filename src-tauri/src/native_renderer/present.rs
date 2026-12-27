@@ -268,6 +268,9 @@ pub struct Layer {
     /// changed since it was drawn. Never shown there, so each frame shows
     /// the page all of one moment (see `Screen::run`)
     pub dirt: Vec<skia_safe::IRect>,
+    /// The edits it's as of, where that's more than its snapshot is (see
+    /// `extended`)
+    pub edits: Option<u64>,
 }
 
 /// Tells a layer from others: its texture, where it is and its zoom
@@ -924,7 +927,7 @@ fn as_of(before: &Snapshot, snapshot: &Snapshot) -> Vec<(Layer, bool)> {
         .map(|layer| {
             let mut layer = layer.clone();
             let has = now.get(&key_of(&layer)).map(|now| layer.dirt.clone_from(&now.dirt)).is_some();
-            if !has && before.edits != snapshot.edits {
+            if !has && layer.edits.unwrap_or(before.edits) < snapshot.edits {
                 layer.dirt = vec![skia_safe::IRect::from_wh(layer.tex.width, layer.tex.height)];
             }
             (layer, has)
@@ -971,11 +974,17 @@ fn extended(before: &Arc<Snapshot>, latest: &Arc<Snapshot>, view: &View, size: (
     }
     let has: std::collections::HashSet<_> = before.layers.iter().map(key_of).collect();
     let mut layers = before.layers.to_vec();
-    layers.extend(latest.layers.iter().filter(|layer| !has.contains(&key_of(layer))).cloned());
+    layers.extend(latest.layers.iter().filter(|layer| !has.contains(&key_of(layer))).map(|layer| Layer { edits: Some(latest.edits), ..layer.clone() }));
     let (pieces, hole, undrawn) = cover_over(&layers, before.layers.len(), latest.content, view, size);
     // Drawn once the GPU passes what the latest is, as it's the later
     let snapshot = Snapshot { layers: Arc::new(layers), fence: latest.fence.clone(), value: latest.value, serial: latest.serial | EXTENDED, content: latest.content, ..Snapshot::clone(before) };
     (Arc::new(snapshot), pieces, hole, undrawn)
+}
+
+/// Whether `next` could show the page as it was before what `shown` has of it,
+/// of its own or what it was extended by
+fn goes_back(shown: &Snapshot, next: &Snapshot) -> bool {
+    next.edits < shown.edits || shown.layers.iter().any(|layer| layer.edits.is_some_and(|edits| next.edits < edits) && !next.layers.iter().any(|other| key_of(other) == key_of(layer)))
 }
 
 /// `snapshot` with only the layers `pieces` show, for a frame of it to be
@@ -2275,8 +2284,6 @@ impl Screen {
         // view moves on over this, all of it as it was a moment before,
         // rather than standing still till the render thread fills them
         let mut complete: Option<Arc<Snapshot>> = None;
-        // The edits the newest layer of it is as of, see `extended`
-        let mut newest_edits = 0;
         let mut complete_view: Option<View> = None;
         // The last shown whole of the tabs shown before, and their views,
         // shown the moment one's back till it's drawn again, not nothing
@@ -2352,7 +2359,7 @@ impl Screen {
                 current_clean = Some(clean);
             }
             // Of no use once something later's shown
-            if current_clean.as_ref().is_some_and(|clean| complete.as_ref().is_some_and(|complete| newest_edits > clean.edits || complete.serial == clean.serial)) {
+            if current_clean.as_ref().is_some_and(|clean| complete.as_ref().is_some_and(|complete| complete.edits > clean.edits || complete.serial == clean.serial)) {
                 current_clean = None;
             }
             drop(taking);
@@ -2417,7 +2424,6 @@ impl Screen {
                     room = false;
                     shown = Some((kept.serial, kept_view.clone(), None, self.size));
                     look = None;
-                    newest_edits = kept.edits;
                     complete = Some(kept);
                     complete_view = Some(kept_view);
                     continue;
@@ -2481,7 +2487,7 @@ impl Screen {
                 // was, as the latest may have had something change since,
                 // before the GPU drew that one. Never one older than what
                 // was shown
-                let clean = current_clean.clone().filter(|clean| clean.serial != snapshot.serial && clean.tab == snapshot.tab && (before.is_none() || clean.edits >= newest_edits));
+                let clean = current_clean.clone().filter(|clean| clean.serial != snapshot.serial && clean.tab == snapshot.tab && before.as_ref().is_none_or(|before| !goes_back(before, clean)));
                 if let Some(clean) = clean {
                     let composed = compose(&clean, before.as_ref(), &view, self.size);
                     if !lacks(&composed.2) {
@@ -2599,7 +2605,6 @@ impl Screen {
                     look = Some((looks.clone(), then.clone()));
                     shown = Some(then);
                     complete_view = Some(view.clone());
-                    newest_edits = source.edits;
                     complete = Some(kept_of(&source, &pieces));
                     seen = hub.wait(seen, self.longest(wait.into_iter().chain(wake).min()));
                     continue;
@@ -2616,12 +2621,10 @@ impl Screen {
                 // With what it was extended by, which the next frame has to
                 // show too, or it'd go and come back
                 if before.as_ref().is_none_or(|before| !Arc::ptr_eq(before, &source)) {
-                    newest_edits = newest_edits.max(snapshot.edits);
                     complete = Some(kept_of(&source, &pieces));
                 }
                 continue;
             }
-            newest_edits = source.edits;
             let mut whole_tab = hub.whole_tab.lock().unwrap();
             if *whole_tab != source.tab {
                 whole_tab.clone_from(&source.tab);
@@ -3189,7 +3192,7 @@ mod tests {
     fn zooms_out_past_what_a_frame_showed() {
         let device = Device::open().unwrap();
         let fence = Arc::new(Fence(unsafe { device.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap()));
-        let layer = |at: i32, width: i32, height: i32, drawn: u64, dirt: Vec<skia_safe::IRect>| Layer { tex: Tex::new(&device.device, width, height).unwrap(), x: at, y: at, phase: (0.0, 0.0), px: 1.0, counts: Default::default(), kind: LayerKind::Whole, drawn, dirt };
+        let layer = |at: i32, width: i32, height: i32, drawn: u64, dirt: Vec<skia_safe::IRect>| Layer { tex: Tex::new(&device.device, width, height).unwrap(), x: at, y: at, phase: (0.0, 0.0), px: 1.0, counts: Default::default(), kind: LayerKind::Whole, drawn, dirt, edits: None };
         let snapshot = |serial: u64, layers: Vec<Layer>| {
             Arc::new(Snapshot {
                 seq: serial,
@@ -3220,6 +3223,16 @@ mod tests {
         // Drawn only once the GPU's done with both, and as of the older
         assert_eq!((shown.value, shown.edits), (2, 1));
         assert!(shown.serial != before.serial && shown.serial != latest.serial);
+        // The next that's whole but where that was drawn is shown with it,
+        // rather than waited past, as it's as of the same edit
+        let next = snapshot(2, vec![layer(-600, 1000, 900, 3, vec![])]);
+        let kept = kept_of(&shown, &pieces);
+        assert!(!goes_back(&kept, &next) && compose(&next, None, &out, size).2.is_some());
+        assert!(compose(&next, Some(&kept), &out, size).2.is_none(), "what's as of the same edit fills it");
+        // Not one of before that edit, nor is what's of before the next used
+        assert!(goes_back(&kept, &before));
+        let later = snapshot(3, vec![layer(-600, 1000, 900, 4, vec![])]);
+        assert!(compose(&later, Some(&kept), &out, size).2.is_some(), "it's out of date by then");
         // Where it has all that's in view, it's the last frame's alone
         let inside = extended(&before, &latest, &view(10.0, 1.25), size);
         assert!(Arc::ptr_eq(&inside.0, &before) && inside.2.is_none());

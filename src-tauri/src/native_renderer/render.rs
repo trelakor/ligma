@@ -3968,7 +3968,7 @@ impl Painter {
             Ok((tex, counts, stats, rough)) => {
                 let fence = self.gpu.signal();
                 let renders = self.vello.as_ref().map_or(0, |vello| vello.renders);
-                let last = self.unchecked.replace(Unchecked { layer: Layer { tex, x: ox - margin, y: oy - margin, phase: (0.0, 0.0), px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new() }, fence, at, renders, started, stats, rough, patch: Vec::new(), blurry: false, seq: self.seq });
+                let last = self.unchecked.replace(Unchecked { layer: Layer { tex, x: ox - margin, y: oy - margin, phase: (0.0, 0.0), px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new(), edits: None }, fence, at, renders, started, stats, rough, patch: Vec::new(), blurry: false, seq: self.seq });
                 if let Some(last) = last {
                     self.settle(last);
                 }
@@ -4003,7 +4003,7 @@ impl Painter {
                 let fence = self.gpu.signal();
                 let renders = self.vello.as_ref().map_or(0, |vello| vello.renders);
                 let at = (ox, oy, px.to_bits());
-                let last = self.unchecked.replace(Unchecked { layer: Layer { tex, x: ox, y: oy, phase, px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new() }, fence, at, renders, started, stats, rough: false, patch: Vec::new(), blurry: false, seq: self.seq });
+                let last = self.unchecked.replace(Unchecked { layer: Layer { tex, x: ox, y: oy, phase, px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new(), edits: None }, fence, at, renders, started, stats, rough: false, patch: Vec::new(), blurry: false, seq: self.seq });
                 if let Some(last) = last {
                     self.settle(last);
                 }
@@ -4109,7 +4109,7 @@ impl Painter {
         if chunked.next == chunked.parts.len() {
             let chunked = self.chunked.take()?;
             let fence = self.gpu.signal();
-            let layer = Layer { tex: chunked.tex, x: ox, y: oy, phase, px, counts: chunked.counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new() };
+            let layer = Layer { tex: chunked.tex, x: ox, y: oy, phase, px, counts: chunked.counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new(), edits: None };
             trace(|| format!("  whole vello chunked px={px:.3} {width}x{height} in {} parts {:.1}ms", chunked.parts.len(), chunked.started.elapsed().as_secs_f64() * 1000.0));
             vello::took_whole(true);
             self.hand_whole(layer, fence, at, false, true, chunked.seq);
@@ -4175,7 +4175,7 @@ impl Painter {
                 let fence = self.gpu.signal();
                 let renders = self.vello.as_ref().map_or(0, |vello| vello.renders);
                 self.kept_drawn = self.scene_kept.as_ref().map(|kept| (kept.id, at));
-                let last = self.unchecked.replace(Unchecked { layer: Layer { tex, x: ox, y: oy, phase: (0.0, 0.0), px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new() }, fence, at, renders, started, stats, rough: false, patch: behind, blurry: false, seq: self.seq });
+                let last = self.unchecked.replace(Unchecked { layer: Layer { tex, x: ox, y: oy, phase: (0.0, 0.0), px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new(), edits: None }, fence, at, renders, started, stats, rough: false, patch: behind, blurry: false, seq: self.seq });
                 if let Some(last) = last {
                     self.settle(last);
                 }
@@ -6120,7 +6120,7 @@ impl Painter {
                 }
             )
         });
-        self.hand_whole(Layer { tex, x: ox - margin, y: oy - margin, phase: (0.0, 0.0), px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new() }, fence, at, false, false, self.seq);
+        self.hand_whole(Layer { tex, x: ox - margin, y: oy - margin, phase: (0.0, 0.0), px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new(), edits: None }, fence, at, false, false, self.seq);
         self.whole_took = started.elapsed();
         stats().lock().unwrap().whole_ms = self.whole_took.as_secs_f64() * 1000.0;
         self.drew = true;
@@ -6819,7 +6819,7 @@ impl Painter {
             return false;
         }
         let fence = self.gpu.signal();
-        self.hand_whole(Layer { tex, x, y, phase: (0.0, 0.0), px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new() }, fence, (ox, oy, pxb), false, true, self.seq);
+        self.hand_whole(Layer { tex, x, y, phase: (0.0, 0.0), px, counts, kind: LayerKind::Whole, drawn: 0, dirt: Vec::new(), edits: None }, fence, (ox, oy, pxb), false, true, self.seq);
         if let Some(whole) = self.whole.as_mut() {
             whole.patch = areas;
         }
@@ -7300,6 +7300,7 @@ impl Painter {
                     LayerKind::Tile
                 },
                 dirt: Vec::new(),
+                edits: None,
             };
             if tile.stale {
                 layer.dirt = dirt_in(&tile.dirt, &layer);
