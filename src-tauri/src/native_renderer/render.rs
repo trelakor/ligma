@@ -1023,17 +1023,49 @@ const SPARE_PRESSED: usize = 4;
 
 /// Has Windows take back what the heap keeps of the memory let go of, which
 /// it otherwise holds on to for good: blocks of up to a megabyte, and pools
-/// of small ones for the next of their size. It takes a few milliseconds
-fn give_back() {
+/// of small ones for the next of their size. It takes a few milliseconds.
+/// Asked again while nothing comes of it, as at times, with other threads at
+/// the heap, it says it has and hasn't
+pub fn give_back() {
     use windows::Win32::System::Memory::{GetProcessHeap, HeapOptimizeResources, HeapSetInformation};
     // HEAP_OPTIMIZE_RESOURCES_INFORMATION: its version, then flags
     let how = [1u32, 0];
-    unsafe {
-        if let Ok(heap) = GetProcessHeap() {
-            let _ = HeapSetInformation(Some(heap), HeapOptimizeResources, Some(how.as_ptr().cast()), std::mem::size_of_val(&how));
+    let Ok(heap) = (unsafe { GetProcessHeap() }) else { return };
+    for again in 0..GIVE_BACK_TIMES {
+        if again > 0 {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        #[cfg(test)]
+        if SKIPPED_IN_TEST.load(std::sync::atomic::Ordering::SeqCst) > 0 && SKIPPED_IN_TEST.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) > 0 {
+            continue;
+        }
+        // Not told by what `HeapSummary` has as committed, which counts what
+        // Windows has back too
+        let before = private();
+        let _ = unsafe { HeapSetInformation(Some(heap), HeapOptimizeResources, Some(how.as_ptr().cast()), std::mem::size_of_val(&how)) };
+        if before.saturating_sub(private()) > GIVEN {
+            break;
         }
     }
 }
+
+const GIVE_BACK_TIMES: usize = 8;
+
+/// What's as good as all that was free
+const GIVEN: usize = 4 << 20;
+
+/// What the process has to itself
+fn private() -> usize {
+    use windows::Win32::System::{ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX}, Threading::GetCurrentProcess};
+    let mut held = PROCESS_MEMORY_COUNTERS_EX::default();
+    let size = std::mem::size_of_val(&held) as u32;
+    let _ = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut held).cast(), size) };
+    held.PrivateUsage
+}
+
+/// How many more times it's as if Windows did nothing when asked
+#[cfg(test)]
+pub static SKIPPED_IN_TEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Textures kept to use again once asleep
 #[cfg(test)]
@@ -8485,10 +8517,12 @@ impl Painter {
         super::pool::later(move || {
             drop(fragments);
             super::vello::pack_simple();
-            give_back();
-            // NVIDIA's driver gives Windows back what its own heap has had
-            // free for a second as a thread ends, and else not at rest
-            let _ = std::thread::Builder::new().name("ligma driver heap".into()).spawn(|| std::thread::sleep(Duration::from_millis(1200)));
+            let _ = std::thread::Builder::new().name("ligma heaps".into()).spawn(|| {
+                give_back();
+                // NVIDIA's driver gives Windows back what its own heap has had
+                // free for a second as a thread ends, and else not at rest
+                std::thread::sleep(Duration::from_millis(1200));
+            });
         });
         self.spare.retain(|tex| Arc::strong_count(tex) > 1);
         self.asleep = true;

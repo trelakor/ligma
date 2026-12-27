@@ -1581,6 +1581,40 @@ fn no_spares_asleep() {
     });
 }
 
+/// Turned off, what's free of the heap is given back too, as nothing draws
+/// that would do so asleep
+#[test]
+fn heap_given_back_off() {
+    let test = "memory::heap_given_back_off";
+    let look = Look { size: (1600, 1000), ..super::scenes::first("dense") };
+    let free = || {
+        let [_, used, committed] = super::heap::heaps();
+        committed.saturating_sub(used) >> 10
+    };
+    let mut before = 0;
+    open("scenes/dense", true, |open| {
+        let stage = open.start(look);
+        stage.still();
+        // As a file being opened lets go of
+        std::thread::scope(|scope| {
+            let made: Vec<_> = (0..8).map(|thread| scope.spawn(move || (0..4000).map(|at| vec![1u8; 200 + (at * 7919 + thread) % 9000]).collect::<Vec<_>>())).collect();
+            let made: Vec<_> = made.into_iter().map(|made| made.join().unwrap()).collect();
+            drop(made);
+        });
+        before = free();
+        // Which it's done at times, once each is as good as never
+        super::super::SKIPPED_IN_TEST.store(2, Ordering::SeqCst);
+    });
+    super::close();
+    let since = std::time::Instant::now();
+    while since.elapsed() < Duration::from_secs(5) && free() > before / 2 {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let after = free();
+    println!("{test}: {before} KB of the heap free, then {after} once off");
+    assert!(after <= before / 2, "{test}: {after} KB of the heap free once off, of {before}");
+}
+
 /// Asleep, the lines paths are simplified to are in a few blocks rather than
 /// thousands between what was let go of, what's free of the heap is given
 /// back, and what's drawn next is as it was

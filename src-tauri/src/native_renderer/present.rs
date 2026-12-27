@@ -120,6 +120,12 @@ pub fn done(renders: bool) {
     RENDERING.fetch_sub(renders as usize, std::sync::atomic::Ordering::SeqCst);
     if DRAWING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
         drop(buried());
+        // Once the threads that got images and ran effects have let go of
+        // theirs, as nothing's left that would sleep
+        let _ = std::thread::Builder::new().name("ligma heaps".into()).spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            super::render::give_back();
+        });
     }
 }
 
