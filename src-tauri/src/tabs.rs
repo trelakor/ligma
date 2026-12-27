@@ -324,11 +324,12 @@ const SUSPEND_AFTER: Duration = Duration::from_secs(5 * 60);
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 const PRESSURE_SLEEP_AFTER: Duration = Duration::from_secs(10 * 60);
 
-/// An AI tool with a task in a file
+/// An AI tool in a file
 #[derive(Clone, PartialEq, Serialize)]
 pub struct Agent {
     pub client: String,
-    /// "asking", "working" or "review", as in the file's window
+    /// "asking", "working" or "review", as in the file's window, or
+    /// "reading" when it has no task there
     pub phase: &'static str,
 }
 

@@ -70,6 +70,7 @@
   #detail { color: var(--text-secondary); }
 </style>
 <script src="font.js"></script>
+<script src="agents.js"></script>
 </head>
 <body>
 <div id="card">
@@ -139,8 +140,6 @@
     context.drawImage(source, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
   };
 
-  const agentSays = ({ client, phase }) => ({ asking: `${client} is asking you something`, working: `${client} is editing`, review: `${client}'s changes to review` })[phase];
-
   // Only the latest card is drawn, if they come quickly one after another
   let latest = 0;
   window.refresh = async () => {
@@ -149,7 +148,7 @@
     if (!card || asked !== latest) return;
     applyTheme(card.theme);
     $("title").textContent = card.title || "Loading…";
-    $("detail").textContent = [PRODUCTS[card.kind] ?? "Figma", card.agent ? agentSays(card.agent) : card.asleep && "Asleep"].filter(Boolean).join(" · ");
+    $("detail").textContent = [PRODUCTS[card.kind] ?? "Figma", card.agent ? ligmaAgents.says(card.agent) : card.asleep && "Asleep"].filter(Boolean).join(" · ");
     const image = $("image");
     image.hidden = !card.image;
     if (card.image) {

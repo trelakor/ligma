@@ -4,7 +4,8 @@
 // in its color runs along the canvas's edge while it works, strongest
 // towards where it is. As long as it glows, the cursor shows as well: out of
 // view, under a panel or on another page, its name stays on the canvas and
-// says where it is. Following one keeps the canvas on its cursor
+// says where it is, as does its page in Figma's list of them. Following one
+// keeps the canvas on its cursor
 //
 // window.js tells it of calls with `start` and `end`, and of tasks with
 // `tasks`, and edit.js of the layers a long edit gets to with `working`. It's
@@ -23,16 +24,8 @@
   // The glow is drawn this much smaller, as it's soft anyway
   const COARSE = 4;
 
-  // Hue, saturation and lightness of the cursor, dark enough for white text.
-  // Others get one by their name
-  const COLORS = { claude: [16, 54, 46], codex: [160, 84, 28], cursor: [250, 55, 58], gemini: [221, 70, 52], "visual studio code": [205, 100, 38], windsurf: [174, 80, 27], antigravity: [268, 55, 54] };
-  const HUES = [330, 205, 262, 28, 145, 190, 300];
-  const colorOf = (name) => {
-    const key = Object.keys(COLORS).find((one) => name.toLowerCase().startsWith(one));
-    if (key) return COLORS[key];
-    const sum = [...name].reduce((sum, letter) => sum + letter.codePointAt(0), 0);
-    return [HUES[sum % HUES.length], 60, 42];
-  };
+  // agents.js
+  const { colorOf, cursor: pointer, cursorImage } = window.ligmaAgents;
 
   const calm = matchMedia("(prefers-reduced-motion: reduce)");
   let on = true;
@@ -190,13 +183,12 @@
 
   // --- Agents ---
 
-  const POINTER = '<svg width="18" height="20" viewBox="0 0 18 20" aria-hidden="true"><path d="M1.6 1.3 16 8.2c.8.4.7 1.500-.1 1.800l-5.700 1.800a1.500 1.500 0 0 0-.9.8l-2.700 5.400c-.4.8-1.600.7-1.800-.2L.5 2.300c-.1-.7.5-1.300 1.100-1z" fill="var(--ai)" stroke="#fff" stroke-width="1.250" stroke-linejoin="round"/></svg>';
   const agentOf = (name) => {
     let agent = agents.get(name);
     if (agent) return agent;
     const [hue, saturation, lightness] = colorOf(name);
     const cursor = element("div", "ligma-ai-cursor");
-    cursor.innerHTML = POINTER;
+    cursor.innerHTML = pointer("var(--ai)");
     const label = element("div", "ligma-ai-name");
     const [arrow, title, status, where] = ["i", "b", "span", "span"].map((tag) => document.createElement(tag));
     arrow.innerHTML = '<svg width="8" height="8" viewBox="0 0 8 8" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 4h6M4.500 1.500 7 4 4.500 6.500"/></svg>';
@@ -510,7 +502,7 @@
     const on = here ? "" : `on ${agent.page.name}`;
     if (where.textContent !== on) where.textContent = on;
     const label = cursor.lastChild.offsetWidth;
-    const side = away ? "" : [x + label + 24 > wide && "left", y + 52 > high && "up"].filter(Boolean).join(" ");
+    const side = away ? "" : [(x + label + 24 > wide || (isCovered(x + label + 12, y + 28) && !isCovered(x - label, y + 28))) && "left", y + 52 > high && "up"].filter(Boolean).join(" ");
     if (cursor.dataset.side !== side) cursor.dataset.side = side;
     let [left, top] = [x, y];
     if (away) {
@@ -626,6 +618,7 @@
     }
     if (!agents.size) unfollow();
     drawFollow(now);
+    markRows(clock);
     if (at) {
       const page = pageNow()?.id;
       for (const { box, element: made, page: its } of marks) {
@@ -646,6 +639,26 @@
     lastView = place;
     wake(now - busy > QUIET ? 500 : now - busy > 1500 ? 80 : 0);
   };
+  // The pages they're on, in Figma's list of them, after the people there
+  // (page_avatars.rs). Only by CSS, as the rows are Figma's own
+  const rows = document.createElement("style");
+  const markRows = (now) => {
+    const pages = new Map();
+    for (const agent of agents.values()) {
+      if (agent.page?.id && !agent.page.removed && (activeOf(agent, now) || glows(agent))) pages.set(agent.page.id, [...(pages.get(agent.page.id) ?? []), agent.name]);
+    }
+    const css = [...pages].map(
+      ([id, names]) => `[data-page-row-id=${JSON.stringify(id)}]::after {
+        content: ""; position: absolute; z-index: 1; right: 10px; top: 50%; width: ${names.length * 16 - 2}px; height: 16px; margin-top: -8px; pointer-events: none;
+        background: ${names.map((name, at) => `${cursorImage(name)} ${at * 16}px 50% / auto 15px no-repeat`).join(", ")}; animation: ligma-ai-row 1.4s ease-in-out infinite alternate;
+      }
+      [data-page-row-id=${JSON.stringify(id)}] .ligma-page-people { margin-right: ${names.length * 16 + 2}px; }`,
+    );
+    const text = css.length ? `${css.join("\n")}\n@keyframes ligma-ai-row { from { transform: translate(1px, 1px); } to { transform: translate(-1px, -1px); } }\n@media (prefers-reduced-motion: reduce) { [data-page-row-id]::after { animation: none !important; } }` : "";
+    if (rows.textContent !== text) rows.textContent = text;
+    if (!text) rows.remove();
+    else if (!rows.isConnected) (document.head ?? document.documentElement).append(rows);
+  };
   let lastView = null;
   let busy = 0;
   let resting = 0;
@@ -662,6 +675,7 @@
     // Figma's page has few contexts to spare
     glow?.gl?.getExtension("WEBGL_lose_context")?.loseContext();
     layer?.remove();
+    rows.remove();
     layer = glow = bar = led = room = null;
     marks.clear();
     for (const agent of agents.values()) agent.cursor.remove();

@@ -175,14 +175,16 @@ Ligma has an MCP server, so AI tools such as Claude Code, Cursor and Codex can r
 
 - Each AI tool has a cursor with its name, in its own color, as other people have in Figma. It goes to the layers the AI tool reads and edits, and says what it's doing. Layers light up as it reads them and get an outline as they change.
 - The canvas's edge glows in that color while it works, strongest towards the cursor. The middle of the canvas stays clear.
-- Follow, in the window, moves the canvas along with it, also to other pages, until you move the canvas yourself. A cursor out of view leaves its name at the edge. Click that to go there.
+- As long as the canvas glows, the cursor shows too. Out of view or under a panel, its name stays at the edge with an arrow towards it, and on another page it says which. Click the name to follow it.
+- Follow, in the window, keeps the canvas on the cursor wherever it goes, also to other pages, as Figma's spotlight does with people. Moving the canvas yourself pauses it, and Keep following, at the top, picks it up again. Settings > AI Tools > Follow them automatically (`"ligmaMcpFollow"`, off by default) starts it each time an AI tool does.
+- In the list of pages, the page it's on has its cursor.
 - It only shows in the file being worked on and is gone when the AI tool is done. With Reduce motion on in your system, nothing travels or scans. Settings > AI Tools > Show them on the canvas (`"ligmaMcpCanvas"`, on by default) turns it off.
 
 ### The window
 
 - A bar floats over the canvas while AI tools work, the same in every editor, in the file's theme. It says who's doing what, with Stop, Undo and Keep. It opens by itself when an AI tool asks for something, and a click opens it for the rest: what each call did, other files with something to answer, and the file's guide. Clicking a call selects its layers.
 - Drag it to any corner, or move it with the arrow keys. It keeps clear of Figma's panels and toolbar. It goes away 10 minutes after the last call.
-- While you're elsewhere, a file's tab has a dot that pulses as an AI tool edits it, and a ring once there are changes to look at. When it asks you something, its tab lights up and the bar comes to the file you're in, with Go to take you there. Ligma's icon bounces or flashes if another app is in front.
+- While you're elsewhere, a file's tab has the AI tool's cursor as it reads or edits it, and a ring once there are changes to look at. When it asks you something, its tab lights up and the bar comes to the file you're in, with Go to take you there. Ligma's icon bounces or flashes if another app is in front.
 
 ### Guides
 
@@ -193,6 +195,8 @@ A file can have a guide, rules AI tools get with their first call for it: which 
 - Read layers, text, styles, variables, components, prototypes and animation, take screenshots, and export layers as SVG, PNG, JPG, PDF or the original images.
 - Make and change layers, auto layout and grids, text, components and variants, variables and styles, pages, prototype clicks and animation.
 - In FigJam: sticky notes, shapes, connectors, tables, code blocks and sections. In Slides: slides, rows, transitions and skipping. In Buzz: assets in each platform's size, and variants of them.
+- Use Ligma's own effects in design files, such as Halftone, Glitter or Extrude 3D, with their presets and settings, change them later or take them off, whether or not Effects is on. What they make is the same as what you'd make, so you can open and change it yourself.
+- Use the image tools that run on your computer: remove a background, upscale, vectorize, cut out or erase an object, heal, and adjust colors. If one needs a model that isn't downloaded yet, Ligma asks you first.
 - None of it runs code an AI tool wrote, as Figma's web editor would give that your whole account. Shaders, plugins' own data, publishing libraries and comments aren't covered.
 
 ## Updates

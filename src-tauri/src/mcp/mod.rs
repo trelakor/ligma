@@ -46,7 +46,7 @@ pub const WINDOW_JS: &str = include_str!("window.js");
 
 /// Shows on the canvas where AI tools read and edit. Before `WINDOW_JS`,
 /// which tells it
-pub const CANVAS_JS: &str = include_str!("canvas.js");
+pub const CANVAS_JS: &str = concat!(include_str!("../../../dist/agents.js"), include_str!("canvas.js"));
 
 /// Puts "Ligma MCP" in place of Figma's MCP section in the right panel
 pub const SIDEBAR_JS: &str = include_str!("sidebar.js");
