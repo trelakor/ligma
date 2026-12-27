@@ -336,8 +336,26 @@ fn big_edits_undone_over_and_over() {
     let mut page = cards.page;
     stage.tab("over and over").send(&page.whole(), |header| look.put(header));
     stage.still();
-    let mut held = Vec::new();
-    for round in 1..=20 {
+    let mut held: Vec<Vec<(&str, usize)>> = Vec::new();
+    let grown_by = |held: &[Vec<(&str, usize)>]| -> Vec<String> {
+        let after = held.len();
+        held[after - 15]
+            .iter()
+            .filter_map(|(name, early)| {
+                let of = |round: usize| held[round].iter().find(|(other, _)| other == name).map_or(0, |(_, count)| *count);
+                let late = (after - 3..after).map(of).min().unwrap();
+                let early = (after - 16..after - 12).map(of).max().unwrap().max(*early);
+                (late > early + early / 20 + if name.starts_with("KB") { 4096 } else { 8 }).then(|| format!("{name}: {early} after {}, {late} after {after}", after - 12))
+            })
+            .collect()
+    };
+    // Photos let go of at rest are drawn anew and at more sizes, which on a
+    // slow processor may come after the first rounds. What does pile up is
+    // more again 12 rounds on, and 12 after that
+    for round in 1..=44 {
+        if [21, 33].contains(&round) && grown_by(&held).is_empty() {
+            break;
+        }
         // Quickly at times, as with the keys held down
         let quick = round % 3 == 0;
         for (to, expected, what) in [(&was, &fresh_was, "undone"), (&now, &fresh_now, "redone")] {
@@ -355,16 +373,8 @@ fn big_edits_undone_over_and_over() {
         sizes.push(("KB of the GPU", gpu_used() as usize >> 10));
         held.push(sizes);
     }
-    let grown: Vec<String> = held[5]
-        .iter()
-        .filter_map(|(name, early)| {
-            let of = |round: usize| held[round].iter().find(|(other, _)| other == name).map_or(0, |(_, count)| *count);
-            let late = (17..20).map(of).min().unwrap();
-            let early = (4..8).map(of).max().unwrap().max(*early);
-            (late > early + early / 20 + if name.starts_with("KB") { 4096 } else { 8 }).then(|| format!("{name}: {early} after some, {late} after 20"))
-        })
-        .collect();
-    for (name, _) in &held[19] {
+    let grown = grown_by(&held);
+    for (name, _) in &held[held.len() - 1] {
         let each: Vec<usize> = held.iter().map(|round| round.iter().find(|(other, _)| other == name).map_or(0, |(_, count)| *count)).collect();
         if each.iter().any(|count| *count != each[0]) {
             println!("  {name:20} {each:?}");
