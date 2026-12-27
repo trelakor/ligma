@@ -346,13 +346,19 @@ fn gpu_times() {
             let mut draws: Vec<Draw> = Vec::new();
             let mut by: BTreeMap<String, (f64, usize)> = BTreeMap::new();
             let (mut whole, mut places) = (0.0, Vec::new());
+            // Only the first with `LIGMA_VISUAL_FIRST`, for a recording big
+            // enough to be drawn by its tiles, which are kept by the second
+            let first = std::env::var_os("LIGMA_VISUAL_FIRST").is_some();
+            if first {
+                *LINES.lock().unwrap() = Some(Vec::new());
+            }
             open.start(looks[0]);
             // Twice, the first time to have the images and buffers it needs
-            for pass in 0..2 {
+            for pass in if first { 1..2 } else { 0..2 } {
                 for (place, look) in looks.iter().enumerate().skip(from).step_by(every) {
                     let stage = if std::path::Path::new(&scene).is_absolute() { open.tab_shown() } else { open.start(*look) };
                     stage.look(*look);
-                    stage.rest(Till::Shown);
+                    stage.rest(if first { Till::Still } else { Till::Shown });
                     // What's shown last is still drawn
                     std::thread::sleep(std::time::Duration::from_millis(15));
                     let took = submissions();
