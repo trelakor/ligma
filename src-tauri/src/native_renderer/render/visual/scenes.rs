@@ -200,7 +200,7 @@ fn every_scene_is_tested() {
 fn brushes_along_strokes() {
     // How far to the right of each stroke it is as one shape, how far apart
     // the rows of them are, and how many there are
-    const APART: (usize, usize, usize) = (200, 60, 8);
+    const APART: (usize, usize, usize) = (200, 60, 11);
     open("scenes/brushes", true, |open| {
         let each_time = || super::super::super::vello::MADE_EACH_TIME.load(std::sync::atomic::Ordering::Relaxed);
         let before = each_time();

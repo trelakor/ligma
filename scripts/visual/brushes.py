@@ -123,9 +123,21 @@ def picture(wide, high):
     part = lambda name, data: struct.pack(">I", len(data)) + name + data + struct.pack(">I", zlib.crc32(name + data))
     return b"\x89PNG\r\n\x1a\n" + part(b"IHDR", struct.pack(">2I5B", wide, high, 8, 2, 0, 0, 0)) + part(b"IDAT", zlib.compress(rows, 9)) + part(b"IEND", b"")
 
-def image(data, wide, high):
+def within(contour, wide, high):
+    # What's left of a shape without hollows in a box so big
+    for axis, most in ((0, wide), (1, high)):
+        for end, way in ((0, 1), (most, -1)):
+            left = []
+            for a, b in zip(contour, contour[1:] + contour[:1]):
+                da, db = (a[axis] - end) * way, (b[axis] - end) * way
+                if da >= 0: left.append(a)
+                if da * db < 0: left.append(tuple(p + (q - p) * da / (da - db) for p, q in zip(a, b)))
+            contour = left
+    return contour
+
+def image(data, wide, high, opacity=1.0, mode="NORMAL"):
     key = {"hash": hashlib.sha1(data).digest()}
-    return {"type": "IMAGE", "blendMode": "NORMAL", "opacity": 1.0, "transform": matrix(1, 0, 0, 0, 1, 0), "thumbnail": key, "image": key, "imageScaleMode": "STRETCH",
+    return {"type": "IMAGE", "blendMode": mode, "opacity": opacity, "transform": matrix(1, 0, 0, 0, 1, 0), "thumbnail": key, "image": key, "imageScaleMode": "STRETCH",
             "imageRotationDeg": 0.0, "imageScalingFactor": 1.0, "originalImageWidth": wide, "originalImageHeight": high, "colorspaceConversion": "NO_CONVERSION"}
 
 def main():
@@ -141,6 +153,13 @@ def main():
         resources.append({"node": {"op": op, "transform": matrix(1, 0, x, 0, 1, y), "paintSize": {"x": 150.0, "y": 40.0}, "nodeId": next(ids), **more}})
         shown.append(resources[-1]["node"]["nodeId"])
 
+    def cast():
+        # A shadow of what was just drawn, in place of it
+        for node in ({"op": "HARD_MASK_WITH_COLOR", "alphaNodeIndex": shown.pop(), "color": color(0, 0, 0, 0.6)}, {"op": "BLUR", "radius": 2.0, "blurOpType": "NORMAL", "startRadius": 2.0}):
+            if node["op"] == "BLUR": node["childIndex"] = resources[-1]["node"]["nodeId"]
+            resources.append({"node": {**node, "nodeId": next(ids)}})
+        shown.append(resources[-1]["node"]["nodeId"])
+
     fine, coarse = specks(320, 6, 1), specks(120, 16, 2)
     strokes = [
         (fine, wave(11, 14), solid(0.15, 0.3, 0.7)),
@@ -150,26 +169,35 @@ def main():
         (coarse, wave(11, 14), gradient("RADIAL")),
         (coarse, wave(11, 14), gradient("DIAMOND")),
         (coarse, wave(11, 14), image(png, 150, 40)),
-        (coarse, wave(11, 14), solid(0.8, 0.1, 0.3, 0.7)),
-        (coarse, wave(11, 14), solid(0.8, 0.5, 0.3, 1.0, "MULTIPLY")),
+        # Stamps over each other, which show what's under them
+        (coarse, wave(24, 20), solid(0.8, 0.1, 0.3, 0.7)),
+        (coarse, wave(24, 20), image(png, 150, 40, 0.5)),
+        (coarse, wave(24, 20), solid(0.8, 0.5, 0.3, 1.0, "MULTIPLY")),
+        (coarse, wave(24, 20), image(png, 150, 40, 1.0, "MULTIPLY")),
+        # Its shadow alone, which ends where the image does
+        (coarse, wave(7, 30), image(png, 150, 40)),
     ]
+    paints = [paint for _, _, paint in strokes] + [solid(0.6, 0.8, 0.9), solid(0, 0, 0)]
+    for paint in paints: resources.append({"paint": paint})
     for row, (stamp, places, paint) in enumerate(strokes):
         x, y = 20, 16 + row * 60
-        resources.append({"paint": paint})
-        if row == len(strokes) - 1:
-            resources.append({"paint": solid(0.6, 0.8, 0.9)})
+        shadow = row == len(strokes) - 1
+        if paint["blendMode"] != "NORMAL":
             under = placed(path([[(0, 0), (150, 0), (150, 40), (0, 40)]]))
-            for beside in (0, APART): drawn("FILL", x + beside, y, {"geometry": {"pathIndex": under, "paintIndices": [row + 1]}})
+            for beside in (0, APART): drawn("FILL", x + beside, y, {"geometry": {"pathIndex": under, "paintIndices": [len(strokes)]}})
         drawn("SCATTER_BRUSH_FILL", x, y, {"fillGeometries": [{"pathIndex": placed(path(stamp)), "paintIndices": [row]}], "instanceTransforms": places})
-        # Those that show through each other one by one, as they do in stamps
-        apart = paint["opacity"] < 1 or paint["blendMode"] != "NORMAL"
+        if shadow: cast()
         moved = [[[(m["m00"] * px + m["m01"] * py + m["m02"], m["m10"] * px + m["m11"] * py + m["m12"]) for px, py in contour] for contour in stamp] for m in places]
-        for contours in moved if apart else [sum(moved, [])]:
-            drawn("FILL", x + APART, y, {"geometry": {"pathIndex": placed(path(contours)), "paintIndices": [row]}})
+        # Those that show what's under them do once, however many are over
+        # each other
+        contours = sum(moved, [])
+        if shadow: contours = [left for left in (within(contour, 150, 40) for contour in contours) if left]
+        drawn("FILL", x + APART, y, {"geometry": {"pathIndex": placed(path(contours)), "paintIndices": [len(strokes) + 1 if shadow else row]}})
+        if shadow: cast()
     resources.append({"node": {"op": "GROUP", "childIndices": shown, "nodeId": next(ids)}})
     with open(os.path.join(DATA, "schemas", SCHEMA + ".bkiwi"), "rb") as f: kinds = schema(f.read())
     header = ('{"session":"visual","seq":1,"mode":0,"root":%d,"released":[],"ox":0,"oy":0,"scale":1,"dpr":1.2,"bg":[0.93,0.93,0.95,1],"checker":3,"grid":true,"preview":0,"outline":-1,'
-              '"cx":0,"cy":0,"cw":400,"ch":500,"visible":true,"at":0,"ui":0}' % resources[-1]["node"]["nodeId"]).encode()
+              '"cx":0,"cy":0,"cw":400,"ch":680,"visible":true,"at":0,"ui":0}' % resources[-1]["node"]["nodeId"]).encode()
     body = struct.pack("<I", len(header)) + header + encoded(kinds, "Resources", {"paths": paths, "resources": resources})
     with zipfile.ZipFile(os.path.join(DATA, "scenes/brushes.zip"), "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for name, data in [("meta.json", b'{"schema": "%s"}' % SCHEMA.encode()), ("frames", struct.pack("<I", len(body)) + body), ("images/" + hashlib.sha1(png).hexdigest(), png)]:

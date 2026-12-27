@@ -2201,6 +2201,33 @@ pub(super) fn laid(paints: &[Arc<rt::Paint>]) -> bool {
     paints.iter().any(|paint| paint.kind.unwrap_or(PaintType::Solid) != PaintType::Solid)
 }
 
+/// Whether what's under `paint` shows through it, by what's known of its image
+pub(super) fn seen_through(images: &HashMap<String, Img>, paint: &rt::Paint) -> bool {
+    let kind = paint.kind.unwrap_or(PaintType::Solid);
+    blends(paint.blend_mode)
+        || paint.opacity.unwrap_or(1.0) < 1.0
+        || match kind {
+            PaintType::Solid => rgba(paint.color.unwrap_or_default()).a < 1.0,
+            PaintType::Image => image_key(paint).and_then(|key| images.get(&key)).is_some_and(|img| !img.opaque),
+            _ => paint.gradient.as_ref().is_some_and(|ramp| ramp.stops.iter().any(|stop| rgba(stop.color).a < 1.0)),
+        }
+}
+
+/// `paints` a shape has one over another, in those Figma cuts by its edge
+/// once: all of them, but where one blends each is on its own
+pub(super) fn sharing_an_edge(paints: &[Arc<rt::Paint>]) -> impl Iterator<Item = &[Arc<rt::Paint>]> {
+    let most = if paints.iter().any(|paint| blends(paint.blend_mode)) { 1 } else { paints.len().max(1) };
+    paints.chunks(most)
+}
+
+/// The stamps of brush stroke `node`, where any of its paints shows what's
+/// under it: Figma puts each of those on once over all the stamps, however
+/// many of them are over each other
+pub(super) fn stamped_as_one<'n>(images: &HashMap<String, Img>, node: &'n Node) -> Option<&'n rt::Geometry> {
+    let [geometry] = &node.fill_geometries[..] else { return None };
+    (node.op == Op::ScatterBrushFill && node.ext().instance_transforms.len() > 1 && geometry.paints.iter().any(|paint| seen_through(images, paint))).then_some(geometry)
+}
+
 /// A blend mode that reaches what's drawn before
 pub(super) fn blends(mode: Option<rt::BlendMode>) -> bool {
     !matches!(mode, None | Some(rt::BlendMode::None) | Some(rt::BlendMode::PassThrough) | Some(rt::BlendMode::Normal))
@@ -2484,6 +2511,9 @@ impl<'a> Drawer<'a> {
                 self.counts.native += 1;
                 let instances: Vec<Matrix> =
                     if ext.instance_transforms.is_empty() { vec![Matrix::default()] } else { ext.instance_transforms.iter().map(rt::to_matrix).collect() };
+                if let Some(geometry) = stamped_as_one(self.images, node).filter(|_| !self.cast) {
+                    return self.stamped(node, geometry, &instances);
+                }
                 for instance in instances {
                     self.canvas.save();
                     self.canvas.concat(&rt::to_matrix(&node.transform.unwrap_or(rt::IDENTITY)));
@@ -2882,6 +2912,35 @@ impl<'a> Drawer<'a> {
         }
         for paint in &geometry.paints {
             self.paint(node, paint, &path);
+        }
+        self.canvas.restore();
+    }
+
+    /// The paints of brush stroke `node` over all its stamps at once
+    fn stamped(&mut self, node: &Node, geometry: &rt::Geometry, stamps: &[Matrix]) {
+        let Some(path) = &geometry.path else { return };
+        let stamp = self.tree.skia_path(path);
+        let bounds = stamps.iter().map(|by| by.map_rect(*stamp.bounds()).0).reduce(Rect::join2).unwrap_or_default();
+        self.canvas.save();
+        self.canvas.concat(&rt::to_matrix(&node.transform.unwrap_or(rt::IDENTITY)));
+        let mut solid = Paint::default();
+        solid.set_anti_alias(self.smooth());
+        for paints in sharing_an_edge(&geometry.paints) {
+            let mut over = Paint::default();
+            self.set_blend(&mut over, paints[0].blend_mode);
+            self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds).paint(&over));
+            for by in stamps {
+                self.canvas.draw_path(&self.volatile(stamp.with_transform(by)), &solid);
+            }
+            let mut within = Paint::default();
+            within.set_blend_mode(skia_safe::BlendMode::SrcIn);
+            self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds).paint(&within));
+            for paint in paints {
+                let plain = rt::Paint { blend_mode: None, ..paint.as_ref().clone() };
+                self.paint(node, &plain, &Path::rect(bounds.with_outset((1.0, 1.0)), None));
+            }
+            self.canvas.restore();
+            self.canvas.restore();
         }
         self.canvas.restore();
     }

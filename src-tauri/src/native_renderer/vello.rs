@@ -3740,7 +3740,10 @@ impl<'a> Encoder<'a> {
             }
             None => {
                 #[cfg(test)]
-                MADE_EACH_TIME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // More than a box, which is no work
+                if shape.path_elements(0.1).nth(5).is_some() {
+                    MADE_EACH_TIME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 let made = match shape.as_path_slice() {
                     Some(parts) => simplified(parts, transform, tolerance, SIMPLIFY_MOST, false),
                     None => simplified(shape.to_path(0.1).elements(), transform, tolerance, SIMPLIFY_MOST, false),
@@ -4001,6 +4004,9 @@ impl<'a> Encoder<'a> {
                 self.counts.native += 1;
                 let instances: Vec<Matrix> =
                     if ext.instance_transforms.is_empty() { vec![Matrix::default()] } else { ext.instance_transforms.iter().map(rt::to_matrix).collect() };
+                if let Some(geometry) = tree::stamped_as_one(self.images, node).filter(|_| self.cast.is_none()) {
+                    return self.with(Some(&node.transform.unwrap_or(rt::IDENTITY)), |this| this.stamped(node, geometry, &instances));
+                }
                 for instance in instances {
                     self.with(Some(&node.transform.unwrap_or(rt::IDENTITY)), |this| {
                         this.m = Matrix::concat(&this.m, &instance);
@@ -4255,6 +4261,32 @@ impl<'a> Encoder<'a> {
         self.source = was;
     }
 
+    /// The paints of brush stroke `node` over all its stamps at once
+    fn stamped(&mut self, node: &Node, geometry: &rt::Geometry, stamps: &[Matrix]) {
+        let Some(path) = &geometry.path else { return };
+        let (stamp, bez) = (self.tree.skia_path(path), self.paths.path(path));
+        let bounds = stamps.iter().map(|by| by.map_rect(*stamp.bounds()).0).reduce(Rect::join2).unwrap_or_default();
+        let Some((cover_skia, cover)) = self.covering(&bounds) else { return };
+        for paints in tree::sharing_an_edge(&geometry.paints) {
+            if !self.push(mix(paints[0].blend_mode).unwrap_or_default(), 1.0, bounds) {
+                continue;
+            }
+            let was = (self.stamp.replace(Matrix::default()), self.source.replace(Source { path: path.clone(), bez: bez.clone(), moved: None }));
+            for by in stamps {
+                self.fill(fill_of(&stamp), affine(&Matrix::concat(&self.m, by)), color(Color4f::new(0.0, 0.0, 0.0, 1.0)), None, &*bez);
+            }
+            (self.stamp, self.source) = was;
+            if self.push(BlendMode::new(Mix::Normal, Compose::SrcIn), 1.0, bounds) {
+                for paint in paints {
+                    let plain = rt::Paint { blend_mode: None, ..paint.as_ref().clone() };
+                    self.paint(node, &plain, &cover_skia, &cover);
+                }
+                self.pop();
+            }
+            self.pop();
+        }
+    }
+
     fn fill_stroke(&mut self, node: &Node) {
         let fills = |this: &mut Self| {
             for geometry in &node.fill_geometries {
@@ -4365,7 +4397,7 @@ impl<'a> Encoder<'a> {
                     let kind = paint.kind.unwrap_or(PaintType::Solid);
                     let opacity = paint.opacity.unwrap_or(1.0).clamp(0.0, 1.0);
                     if cast {
-                        return self.silhouette(node, paint, kind, opacity) == Some(true);
+                        return g.path.as_ref().is_some_and(|path| self.silhouette(node, paint, kind, opacity, self.tree.skia_path(path).bounds()) == Some(true));
                     }
                     self.hides(paint)
                 })
@@ -4549,7 +4581,7 @@ impl<'a> Encoder<'a> {
             return;
         }
         if let Some(cast) = self.cast {
-            return match self.silhouette(node, paint, kind, opacity) {
+            return match self.silhouette(node, paint, kind, opacity, &self.shown(skia)) {
                 Some(true) => self.fill(fill_of(skia), affine(&self.m), color(cast), None, path),
                 Some(false) => {}
                 None if kind == PaintType::Image && self.image_silhouette(node, paint, skia, path, cast, opacity) => {}
@@ -4819,13 +4851,17 @@ impl<'a> Encoder<'a> {
         }
         let at = Matrix::concat(&m, &rt::to_matrix(&node.transform.unwrap_or(rt::IDENTITY)));
         // Whether paints draw their path solid, or none of it
-        let mut drawn = |paints: &[std::sync::Arc<rt::Paint>]| -> Option<bool> {
+        let mut drawn = |geometry: &rt::Geometry, inside: Option<Rect>| -> Option<bool> {
             let mut any = false;
-            for paint in paints {
+            let mut reach = geometry.path.as_ref().map(|path| *tree.skia_path(path).bounds()).unwrap_or_default();
+            if inside.is_some_and(|inside| !reach.intersect(inside)) {
+                return Some(false);
+            }
+            for paint in &geometry.paints {
                 let kind = paint.kind.unwrap_or(PaintType::Solid);
                 let opacity = paint.opacity.unwrap_or(1.0).clamp(0.0, 1.0);
                 let solid = if casting {
-                    self.silhouette(node, paint, kind, opacity)?
+                    self.silhouette(node, paint, kind, opacity, &reach)?
                 } else {
                     if kind != PaintType::Solid || tree::blends(paint.blend_mode) {
                         return None;
@@ -4848,18 +4884,20 @@ impl<'a> Encoder<'a> {
             Op::Fill => {
                 let geometry = node.geometry.as_ref()?;
                 let path = geometry.path.as_ref()?;
-                Some(Cover::Any(if drawn(&geometry.paints)? { vec![device(path)] } else { Vec::new() }))
+                Some(Cover::Any(if drawn(geometry, None)? { vec![device(path)] } else { Vec::new() }))
             }
             Op::FillStroke if node.ext().instance_transforms.is_empty() => {
                 let mut fills = Vec::new();
                 for geometry in &node.fill_geometries {
-                    if drawn(&geometry.paints)? {
+                    if drawn(geometry, None)? {
                         fills.push(geometry.path.as_ref()?);
                     }
                 }
                 let mut strokes = Vec::new();
+                let outline = node.fill_geometries.iter().filter_map(|g| g.path.as_ref()).map(|path| *tree.skia_path(path).bounds()).reduce(Rect::join2);
+                let inside = outline.filter(|_| node.stroke_mode == Some(rt::StrokeMask::Inside));
                 for geometry in &node.stroke_geometries {
-                    if drawn(&geometry.paints)? {
+                    if drawn(geometry, inside)? {
                         strokes.push(geometry.path.as_ref()?);
                     }
                 }
@@ -4921,9 +4959,9 @@ impl<'a> Encoder<'a> {
         Some(n)
     }
 
-    /// Whether `paint` casts a silhouette over all its path, or none of it,
-    /// or None where only Skia knows
-    fn silhouette(&mut self, node: &Node, paint: &rt::Paint, kind: PaintType, opacity: f32) -> Option<bool> {
+    /// Whether `paint` casts a silhouette over all its path, which is in
+    /// `reach`, or none of it, or None where only Skia knows
+    fn silhouette(&mut self, node: &Node, paint: &rt::Paint, kind: PaintType, opacity: f32, reach: &Rect) -> Option<bool> {
         if self.whole {
             return Some(true);
         }
@@ -4956,7 +4994,10 @@ impl<'a> Encoder<'a> {
                 let (w, h) = (size[0].max(1e-3), size[1].max(1e-3));
                 let (to_node, tile) = tree::image_layout(paint, w, h, img)?;
                 let covered = to_node.map_rect(Rect::from_wh(img.original.0 as f32, img.original.1 as f32)).0;
-                let covers = tile == skia_safe::TileMode::Repeat || skia_safe::Contains::contains(&covered, Rect::from_wh(w, h));
+                // A brush's stamps go past the box it's laid over, where
+                // there's none of it
+                let near = 0.01 * w.min(h);
+                let covers = tile == skia_safe::TileMode::Repeat || skia_safe::Contains::contains(&covered, Rect::from_wh(w, h)) && skia_safe::Contains::contains(&covered.with_outset((near, near)), *reach);
                 (img.opaque && covers).then_some(true)
             }
             _ => None,
