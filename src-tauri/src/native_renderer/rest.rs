@@ -107,6 +107,10 @@ const RESTS: usize = 2;
 /// How often a ring at rest is looked at all the same: three of Windows'
 /// ticks, which a wait's rounded up to
 const LOOK: Duration = Duration::from_millis(45);
+/// Where this few came within `LULL`, as with someone else's edits now and
+/// then, no more is about to once nothing has for `LONE`
+const FEW: usize = 4;
+const LONE: Duration = Duration::from_millis(50);
 
 /// What the reader of a ring does while nothing comes: it looks at it again
 /// and again, as there's no hearing of a write to it, till nothing has for a
@@ -116,6 +120,8 @@ pub struct Resting {
     base: *mut u8,
     /// When something last came, or it was told something would
     since: Instant,
+    /// When the last ones came, the latest first
+    lately: [Option<Instant>; FEW],
     /// It's said it rests, and looked again since
     said: bool,
     settled: bool,
@@ -126,14 +132,18 @@ pub struct Resting {
 
 impl Resting {
     pub fn new(base: *mut u8) -> Self {
-        let mut resting = Resting { base, since: Instant::now(), said: false, settled: false, untold: 0 };
+        let mut resting = Resting { base, since: Instant::now(), lately: [None; FEW], said: false, settled: false, untold: 0 };
         resting.say(false);
         resting
     }
 
+    fn number(&self) -> *mut f64 {
+        unsafe { (self.base as *mut f64).add(RESTS) }
+    }
+
     fn say(&mut self, rests: bool) {
         (self.said, self.settled) = (rests, false);
-        unsafe { std::ptr::write_volatile((self.base as *mut f64).add(RESTS), if rests { 1.0 } else { 0.0 }) };
+        unsafe { std::ptr::write_volatile(self.number(), if rests { 1.0 } else { 0.0 }) };
         // Before the ring's looked at again
         fence(Ordering::SeqCst);
     }
@@ -141,6 +151,8 @@ impl Resting {
     /// Something came
     pub fn came(&mut self) {
         self.since = Instant::now();
+        self.lately.rotate_right(1);
+        self.lately[0] = Some(self.since);
         if self.said {
             if self.settled {
                 self.untold += 1;
@@ -149,10 +161,17 @@ impl Resting {
         }
     }
 
+    /// How long nothing's to come before nothing's about to
+    fn lull(&self) -> Duration {
+        // Told of input, frames are about to follow it
+        let told = self.lately[0] != Some(self.since);
+        if told || self.lately[FEW - 1].is_some_and(|at| at.elapsed() < LULL) { LULL } else { LONE }
+    }
+
     /// Nothing did. `look` waits as long as it does between looks while
     /// frames come
     pub fn wait(&mut self, nudge: &Nudge, look: impl FnOnce()) {
-        if self.since.elapsed() < LULL || self.untold > 1 {
+        if self.since.elapsed() < self.lull() || self.untold > 1 {
             return look();
         }
         if !self.said {
@@ -163,6 +182,10 @@ impl Resting {
         self.settled = true;
         if nudge.wait(LOOK) {
             self.untold = 0;
+            // Of what it had already, as it looked just before it was told
+            if unsafe { std::ptr::read_volatile(self.number()) } != 0.0 {
+                return;
+            }
             self.since = Instant::now();
             self.say(false);
         }
@@ -274,6 +297,32 @@ mod tests {
             assert!(looks <= 15, "looked at {looks} times in half a second at rest");
             println!("rest::ring_rests: looked at {looks} times in half a second, then a frame taken after {:?}", reader.write(nth, true));
         }
+    }
+
+    /// Nor is one looked at thousands of times for each frame that comes on its
+    /// own, as while someone else edits something now and then. Told of input,
+    /// it's looked at as often as while frames come
+    #[test]
+    fn ring_rests_between_lone_frames() {
+        let reader = Reader::new(true);
+        reader.looks_at_rest();
+        let before = reader.looks.load(Ordering::SeqCst);
+        for nth in 1..=4 {
+            reader.write(nth, true);
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let looks = (reader.looks.load(Ordering::SeqCst) - before) / 4;
+        assert!(looks <= 140, "looked at {looks} times for each frame half a second apart");
+        unsafe { Reader::number(reader.base, RESTS).write_volatile(0.0) };
+        reader.nudge.tell();
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(unsafe { Reader::number(reader.base, RESTS).read_volatile() }, 0.0, "rests though it's told of input");
+        for nth in 5..=5 + FEW as u32 {
+            reader.write(nth, false);
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(unsafe { Reader::number(reader.base, RESTS).read_volatile() }, 0.0, "rests between frames that keep coming");
+        println!("rest::ring_rests_between_lone_frames: looked at {looks} times for each");
     }
 
     /// What reading a ring nothing's written to takes of the processor
