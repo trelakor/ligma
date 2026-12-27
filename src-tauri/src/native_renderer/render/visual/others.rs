@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use super::super::super::present::{COARSE_SHOWN, SHOWN};
 use super::super::super::rt::Value;
 use super::super::super::span::{Timed, PASSES};
-use super::super::{OPENING_MOST, TILES_DRAWN, UNSEEN_QUIET, WORK};
+use super::super::{OPENING_MOST, TILES_DRAWN, UNSEEN_QUIET, VELLO_PACE, WORK};
 use super::bursts::{Cards, ACROSS, APART, BLUE, GRAY, GREEN, RED, SQUARES};
 use super::editing::{boxed, set_geometry};
 use super::memory::gpu_used;
@@ -266,6 +266,59 @@ fn photos_past_the_room_come_once() {
     if widest.len() < 400 || again > 40 {
         fail(test, &[("shown", &shown)], &format!("{again} of {} photos were had again no bigger than before", widest.len()));
     }
+}
+
+/// Opens `count` photos of their own, seen from their corner at `scale`, with
+/// `room` MB for them, each as many ms to come and for Vello to draw with as
+/// `slow` says. Once that's still, no more are had at all, and none had been
+/// over and over
+fn settles(test: &str, stage: &mut Stage, cards: &mut Cards, cases: &[(usize, f64, usize, [u64; 2])]) {
+    for (at, &(count, scale, room, slow)) in cases.iter().enumerate() {
+        let name = format!("{count} at {scale} with {room} MB, {slow:?} ms slower");
+        let _budget = super::memory::Budget::of(room << 20);
+        let group = cards.group(count, 0, GRAY, at * 1000);
+        cards.show(&[group]);
+        PACE.store(slow[0], Ordering::Relaxed);
+        VELLO_PACE.store(slow[1], Ordering::Relaxed);
+        DECODED.lock().unwrap().replace(Vec::new());
+        let look = Look::new(-10.0, -10.0, scale, (1600, 1000));
+        stage.tab(&name).send(&cards.page.whole(), |header| look.put(header));
+        stage.still();
+        let had = DECODED.lock().unwrap().clone().unwrap();
+        std::thread::sleep(Duration::from_millis(2500) + 2 * Duration::from_millis(slow[0] + slow[1]));
+        let since = DECODED.lock().unwrap().take().unwrap().len() - had.len();
+        PACE.store(0, Ordering::Relaxed);
+        VELLO_PACE.store(0, Ordering::Relaxed);
+        let mut times: HashMap<(&str, u32), usize> = HashMap::new();
+        had.iter().for_each(|(key, side, ..)| *times.entry((key, *side)).or_default() += 1);
+        let most = times.values().copied().max().unwrap_or(0);
+        println!("{test}: {name}: {} had, one {most} times as big, and {since} at rest", had.len());
+        if since > 0 || most > 3 {
+            fail(test, &[], &format!("{name}: {since} photos were had at rest, and one {most} times as big before that"));
+        }
+    }
+}
+
+/// However many photos there are past the room for them, and wherever they're
+/// seen from, all's drawn at some point, and nothing's had again after
+#[test]
+fn photos_past_the_room_settle() {
+    let test = "others::photos_past_the_room_settle";
+    super::close();
+    let mut cards = Cards::new();
+    let mut stage = Stage::open(&cards.fixture, true, None);
+    settles(test, &mut stage, &mut cards, &[(400, 8.0, 128, [0, 0]), (400, 2.0, 128, [0, 0]), (400, 4.0, 64, [0, 0]), (150, 8.0, 32, [0, 0]), (150, 0.7, 16, [0, 0])]);
+}
+
+/// Nor where the levels take longer to be drawn, or photos to come, than
+/// anything waits for them
+#[test]
+fn photos_past_the_room_settle_slowly() {
+    let test = "others::photos_past_the_room_settle_slowly";
+    super::close();
+    let mut cards = Cards::new();
+    let mut stage = Stage::open(&cards.fixture, true, None);
+    settles(test, &mut stage, &mut cards, &[(400, 8.0, 128, [0, 250]), (100, 8.0, 16, [0, 1100]), (24, 8.0, 8, [1200, 0]), (24, 4.0, 8, [1200, 300])]);
 }
 
 /// After hundreds of edits here and there, as the view rests, pans and zooms,

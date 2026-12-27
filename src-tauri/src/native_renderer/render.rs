@@ -8812,9 +8812,10 @@ impl Painter {
 
     /// Notes in `need` how wide the furthest level and those between draw each
     /// image, and whether ones of them are yet to be drawn with it, or with
-    /// others around it, while images come. Let go of as they came, each was
-    /// had again as the next had what's around it drawn again, for good in a
-    /// file of photos past the budget. Returns whether there are any such
+    /// others around it. Let go of before that, each was had again as those
+    /// were drawn, and had the next drawn again, for good in a file of photos
+    /// past the budget. By what's left to do, not for how long, as drawing
+    /// and images can each take any time. Returns whether there are any such
     fn levels_draw(&self, need: &mut HashMap<String, (f64, bool)>) -> bool {
         let furthest = self.tiles.keys().map(TileKey::px).fold(f32::INFINITY, f32::min);
         if furthest.is_infinite() {
@@ -8822,8 +8823,10 @@ impl Painter {
         }
         let uses = || self.vello_uses.values().flat_map(|(drawn_px, uses)| uses.iter().map(move |(key, width, at)| (key, *width, *at, *drawn_px)));
         let mut areas: Vec<(Rect, f32)> = Vec::new();
-        if self.moved.elapsed() >= PAN_STILL && self.image_came_at.elapsed() < IMAGES_QUIET {
-            let levels = self.between.iter().chain(self.tiles.keys().filter(|key| key.px() == furthest)).map(|key| (key.area(), key.px(), self.tiles.get(key).is_none_or(|tile| tile.stale || tile.draft)));
+        if self.moved.elapsed() >= PAN_STILL {
+            // With nothing left to draw, those aren't to be, as there's no room
+            let yet = |key: &TileKey| self.unfinished && self.tiles.get(key).is_none_or(|tile| tile.stale || tile.draft || !tile.exact);
+            let levels = self.between.iter().chain(self.tiles.keys().filter(|key| key.px() == furthest)).map(|key| (key.area(), key.px(), yet(key)));
             let (yet, mut drawn): (Vec<_>, Vec<_>) = levels.partition(|(.., yet)| *yet);
             areas.extend(yet.into_iter().map(|(area, px, _)| (area, px)));
             // Those drawn that more images are coming for
