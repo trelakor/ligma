@@ -11,6 +11,7 @@ use ::vello::kurbo::{Affine, Circle, Rect, RoundedRect};
 use ::vello::peniko::{Color, Fill, Mix};
 
 use super::super::super::vello::COVERS;
+use super::super::super::vello_blur::SIDES_BY;
 use super::super::super::{present, vello as ours};
 use super::{fail, open, Look, Picture};
 
@@ -101,6 +102,40 @@ fn dealt_as_at_once(scene: &str) {
             }
         }
     });
+}
+
+/// What's blurred or under glass is read between the pixels of textures as big
+/// as all that was drawn before took, and is the same in one of any size
+fn read_alike(scene: &str) {
+    open(&format!("scenes/{scene}"), true, |open| {
+        for scale in [0.02, 0.13] {
+            let look = Look { size: (900, 700), ..super::scenes::first(scene).zoomed(scale) }.on_pixels();
+            let mut drawn = |by| {
+                SIDES_BY.store(by, Ordering::Relaxed);
+                open.stage.forget();
+                let drawn = open.start(look).still();
+                SIDES_BY.store(0, Ordering::Relaxed);
+                drawn
+            };
+            let one = drawn(256);
+            for by in [512, 300] {
+                let other = drawn(by);
+                if other.rgba != one.rgba {
+                    fail(&format!("rounds::read_alike::{scene}"), &[("one", &one), ("other", &other)], &format!("at {scale}, with textures' sides by {by}, it isn't what's drawn with them by 256"));
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn reads_glass_alike_in_textures_of_any_size() {
+    read_alike("glass");
+}
+
+#[test]
+fn reads_shadows_alike_in_textures_of_any_size() {
+    read_alike("shadows");
 }
 
 /// As a frame to show waits for all that's dealt out at once, which takes a

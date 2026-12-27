@@ -191,6 +191,13 @@ fn tent(p: vec2<i32>, rect: vec4<i32>, step: vec2<i32>, reach: f32, exact: u32) 
     return sum / weights;
 }
 
+// `at`, in pixels, as one of the 256 places between two that a texture's read
+// at, and a bit past it, so it's that one whichever way it's rounded once it's
+// divided by the texture's size, which goes by all that was drawn before
+fn placed(at: vec2<f32>) -> vec2<f32> {
+    return (floor(at * 256.0 + 0.5) + 0.25) / 256.0;
+}
+
 // `p` and the pixel `step` past it, weighted `near` and `far`, taken from
 // `toward` of the way from one to the other
 fn pair(rect: vec4<i32>, p: vec2<i32>, step: vec2<i32>, near: f32, far: f32, toward: f32, size: vec2<f32>) -> vec4<f32> {
@@ -199,7 +206,7 @@ fn pair(rect: vec4<i32>, p: vec2<i32>, step: vec2<i32>, near: f32, far: f32, tow
         return load(rect, p) * near + load(rect, next) * far;
     }
     let at = vec2<f32>(rect.xy + p) + 0.5 + vec2<f32>(step) * toward;
-    return textureSampleLevel(src, between, at / size, 0.0) * (near + far);
+    return textureSampleLevel(src, between, placed(at) / size, 0.0) * (near + far);
 }
 
 @compute @workgroup_size(16, 16)
@@ -535,7 +542,7 @@ fn seen(rect: vec4<i32>, level: u32, p: vec2<f32>) -> vec4<f32> {
     if any(i < vec2(0)) || any(i + 1 >= rect.zw) {
         return blurred(rect, level, p);
     }
-    return textureSampleLevel(src, between, (vec2<f32>(rect.xy) + u + 0.5) / vec2<f32>(textureDimensions(src)), 0.0);
+    return textureSampleLevel(src, between, placed(vec2<f32>(rect.xy) + u + 0.5) / vec2<f32>(textureDimensions(src)), 0.0);
 }
 
 // The glass is over what isn't blurred, taken from its slot as it was drawn,
@@ -555,7 +562,7 @@ fn beneath(b: Blur, p: vec2<f32>) -> vec4<f32> {
     // renderer too
     var c = vec4(0.0, 0.0, 0.0, 0.5);
     if all(i >= vec2(0)) && all(i + 1 < b.slot.zw) {
-        c = textureSampleLevel(drawn_in, between, (vec2<f32>(b.slot.xy) + p) / vec2<f32>(textureDimensions(drawn_in)), 0.0);
+        c = textureSampleLevel(drawn_in, between, placed(vec2<f32>(b.slot.xy) + p) / vec2<f32>(textureDimensions(drawn_in)), 0.0);
     }
     // All there, it's the same premultiplied
     if c.a >= 1.0 || c.a <= 0.0 {
@@ -1289,6 +1296,11 @@ pub struct Blurrer {
     pub timer: Option<vello::Timer>,
 }
 
+/// Tests: what the textures' sides are a multiple of, made again wherever
+/// they'd be another size, 0 for as they are otherwise
+#[cfg(test)]
+pub static SIDES_BY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// Pixels of a texture that's kept however little of it's needed
 const SMALL: u64 = 1 << 19;
 
@@ -1298,6 +1310,11 @@ const SMALL: u64 = 1 << 19;
 /// for `size` alone, as one wide and one high enough for all takes far more.
 /// Small ones are kept, as making one takes longer than its memory's worth
 pub fn remade(has: Option<(u32, u32)>, size: (u32, u32), lately: &mut Lately<2>) -> Option<(u32, u32)> {
+    #[cfg(test)]
+    if let by @ 1.. = SIDES_BY.load(std::sync::atomic::Ordering::Relaxed) {
+        let to = (size.0.max(1).next_multiple_of(by), size.1.max(1).next_multiple_of(by));
+        return (has != Some(to)).then_some(to);
+    }
     let step = |size: u32| size.max(1).div_ceil(256) * 256;
     let area = |(width, height): (u32, u32)| width as u64 * height as u64;
     let [width, height] = lately.most([size.0, size.1]);
