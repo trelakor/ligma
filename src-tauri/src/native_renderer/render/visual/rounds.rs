@@ -376,7 +376,8 @@ fn layers_that_hold_all() -> ::vello::Scene {
 /// drawn in it
 #[test]
 fn edges_of_layers_that_hold_all_are_left_out() {
-    let drawn = drawn_deep(layers_that_hold_all, (64, 64), &[(u32::MAX, 0), (u32::MAX, 256)]);
+    // With layers that change nothing kept, as those here would be left out whole
+    let drawn = drawn_deep(layers_that_hold_all, (64, 64), &[(u32::MAX, 8192), (u32::MAX, 8192 | 256)]);
     let [(without, _, few), (with, _, all)] = &drawn[..] else { unreachable!() };
     // Of `LAST_TOOK`, the segments drawn
     assert!(few[4] * 5 < all[4] * 4, "{} edges drawn of {}", few[4], all[4]);
