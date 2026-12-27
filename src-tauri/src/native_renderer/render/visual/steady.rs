@@ -671,6 +671,154 @@ fn images_are_copied_as_skia_does() {
     }
 }
 
+/// One of `size` with what's in `rows` of RGBA, its rows coming in seven goes
+fn interlaced((w, h): (usize, usize), rgba: &[u8]) -> Vec<u8> {
+    let mut rows = Vec::new();
+    for (x0, y0, dx, dy) in [(0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4), (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)] {
+        for y in (y0..h).step_by(dy).filter(|_| x0 < w) {
+            rows.push(0);
+            (x0..w).step_by(dx).for_each(|x| rows.extend_from_slice(&rgba[(y * w + x) * 4..][..4]));
+        }
+    }
+    let mut packed = vec![0x78, 1];
+    let blocks = rows.chunks(65535).count();
+    for (at, block) in rows.chunks(65535).enumerate() {
+        packed.push((at + 1 == blocks) as u8);
+        packed.extend((block.len() as u16).to_le_bytes());
+        packed.extend((!(block.len() as u16)).to_le_bytes());
+        packed.extend(block);
+    }
+    let (a, b) = rows.iter().fold((1u32, 0u32), |(a, b), &byte| ((a + byte as u32) % 65521, (b + a + byte as u32) % 65521));
+    packed.extend((b << 16 | a).to_be_bytes());
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let head = [&(w as u32).to_be_bytes()[..], &(h as u32).to_be_bytes(), &[8, 6, 0, 0, 1]].concat();
+    for (name, data) in [(b"IHDR", &head[..]), (b"IDAT", &packed), (b"IEND", &[])] {
+        let named = [&name[..], data].concat();
+        let crc = named.iter().fold(!0u32, |crc, &byte| (0..8).fold(crc ^ byte as u32, |crc, _| if crc & 1 == 1 { crc >> 1 ^ 0xedb8_8320 } else { crc >> 1 }));
+        png.extend((data.len() as u32).to_be_bytes());
+        png.extend(&named);
+        png.extend((!crc).to_be_bytes());
+    }
+    png
+}
+
+/// PNGs copied to the GPU as they're decoded are there to the byte as those
+/// decoded whole first, their smaller copies too, whatever they hold and
+/// however they're broken: every image of the scenes, and kinds of their own
+#[test]
+fn pngs_copied_by_rows() {
+    use super::super::super::{run, uploads};
+    use image::{DynamicImage, ImageEncoder};
+    let test = "steady::pngs_copied_by_rows";
+    let mut gpu = Gpu::new(&Device::open().unwrap(), 64, 64).unwrap();
+    let uploads = uploads::Uploads::default();
+    uploads.start(&gpu.device);
+    let small = uploads::BY_ROWS_IN_TEST.swap(0, Ordering::Relaxed);
+    let mut check = |name: &str, bytes: &[u8]| -> [usize; 2] {
+        let mut by_rows = [0; 2];
+        for width in [1e6, 150.0] {
+            let whole = run::ready_keeping(bytes, width, None, None, None);
+            let rows = run::ready_keeping(bytes, width, None, None, Some(&uploads));
+            let ((mut whole, all), (mut rows, all_too)) = match (whole, rows) {
+                (Ok(whole), Ok(rows)) => (whole, rows),
+                (Err(whole), Err(rows)) => {
+                    assert_eq!(whole, rows, "{name}");
+                    by_rows[1] += 1;
+                    continue;
+                }
+                (whole, rows) => panic!("{name}: {:?} whole, {:?} by rows", whole.err(), rows.err()),
+            };
+            by_rows[rows.uploaded.is_none() as usize] += 1;
+            assert_eq!((whole.original, whole.opaque, all, whole.image.dimensions()), (rows.original, rows.opaque, all_too, rows.image.dimensions()), "{name}");
+            let [whole, rows] = [&mut whole, &mut rows].map(|img| {
+                uploads.upload(img);
+                img.uploaded.take().expect("copied").wrap(&mut gpu.context).unwrap()
+            });
+            assert_eq!(whole.image_info(), rows.image_info(), "{name}");
+            let (whole, rows) = (levels(&mut gpu, &whole), levels(&mut gpu, &rows));
+            assert!(whole == rows, "{test}: {name} at {width} isn't the same by rows");
+        }
+        by_rows
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut count = [0; 2];
+    for scene in std::fs::read_dir(super::data().join("scenes")).unwrap() {
+        let path = scene.unwrap().path();
+        if path.extension().is_none_or(|kind| kind != "zip") {
+            continue;
+        }
+        let fixture = super::stage::Fixture::open(&path);
+        for hash in fixture.hashes().filter(|hash| seen.insert((*hash).clone())) {
+            let had = check(hash, fixture.image(hash).unwrap());
+            (0..2).for_each(|at| count[at] += had[at]);
+        }
+    }
+    println!("{test}: {} images, {} by rows and {} not", seen.len(), count[0], count[1]);
+    assert!(count[0] > 0, "{test}: none were copied by rows");
+    let noise = |w: u32, h: u32| {
+        image::ImageBuffer::from_fn(w, h, |x, y| {
+            let noise = |k: u32| (x.wrapping_mul(7919 + k) ^ y.wrapping_mul(104729 * (k + 1))).wrapping_mul(2654435761) as u16;
+            image::Rgba([noise(1), noise(2), noise(3), [u16::MAX, 0, noise(4)][(x * 3 / w) as usize]])
+        })
+    };
+    let written = |image: &DynamicImage| {
+        let mut bytes = Vec::new();
+        let mut encoder = image::codecs::png::PngEncoder::new(&mut bytes);
+        encoder.set_icc_profile(vec![7; 300]).unwrap();
+        encoder.write_image(image.as_bytes(), image.width(), image.height(), image.color().into()).unwrap();
+        bytes
+    };
+    // Past what's copied at once
+    for (w, h) in [(1801, 1203), (1800, 1204)] {
+        let whole = DynamicImage::ImageRgba16(noise(w, h));
+        for kind in [DynamicImage::from(whole.to_rgba8()), whole.to_rgb8().into()] {
+            assert_eq!(check(&format!("{w}x{h} {:?}", kind.color()), &written(&kind))[0], 2);
+        }
+    }
+    for (w, h) in [(1, 1), (1, 9), (9, 1), (301, 217), (302, 218)] {
+        let whole = DynamicImage::ImageRgba16(noise(w, h));
+        let kinds: [DynamicImage; 8] = [whole.to_rgba8().into(), whole.to_rgb8().into(), whole.to_luma8().into(), whole.to_luma_alpha8().into(), whole.to_rgb16().into(), whole.to_luma16().into(), whole.to_luma_alpha16().into(), whole.clone()];
+        for kind in kinds {
+            let name = format!("{w}x{h} {:?}", kind.color());
+            let had = check(&name, &written(&kind));
+            assert!(had[0] == 2 || matches!(kind, DynamicImage::ImageLuma16(_) | DynamicImage::ImageLumaA16(_)), "{test}: {name} wasn't copied by rows");
+        }
+        for depth in [png::BitDepth::Four, png::BitDepth::Eight] {
+            for clear in [false, true] {
+                let mut bytes = Vec::new();
+                let mut encoder = png::Encoder::new(&mut bytes, w, h);
+                encoder.set_color(png::ColorType::Indexed);
+                encoder.set_depth(depth);
+                encoder.set_palette((0..48).map(|at| at * 5).collect::<Vec<u8>>());
+                if clear {
+                    encoder.set_trns((0..16).map(|at| at * 17).collect::<Vec<u8>>());
+                }
+                let four = depth == png::BitDepth::Four;
+                let row = if four { w.div_ceil(2) } else { w } as usize;
+                let indices: Vec<u8> = (0..row * h as usize).map(|at| (at * 7 / 3) as u8 & if four { 0xff } else { 0xf }).collect();
+                encoder.write_header().unwrap().write_image_data(&indices).unwrap();
+                assert_eq!(check(&format!("{w}x{h} of a palette, {depth:?} {clear}"), &bytes)[0], 2, "{test}: one of a palette wasn't copied by rows");
+            }
+        }
+        let had = check(&format!("{w}x{h} interlaced"), &interlaced((w as usize, h as usize), &whole.to_rgba8()));
+        assert_eq!(had, [0, 2], "{test}: one interlaced was copied by rows");
+    }
+    let good = written(&DynamicImage::ImageRgba16(noise(701, 450)).to_rgba8().into());
+    for part in 1..12 {
+        check(&format!("cut short at {part} of 12"), &good[..good.len() * part / 12]);
+        let mut bytes = good.clone();
+        bytes[good.len() * part / 12] ^= 0x55;
+        check(&format!("wrong at {part} of 12"), &bytes);
+    }
+    for left in 1..40 {
+        check(&format!("{left} bytes short"), &good[..good.len() - left]);
+        let mut bytes = good.clone();
+        bytes[good.len() - left] ^= 0x55;
+        check(&format!("wrong {left} bytes from the end"), &bytes);
+    }
+    uploads::BY_ROWS_IN_TEST.store(small, Ordering::Relaxed);
+}
+
 /// An image's pixels are in ordinary memory no longer than till the GPU has
 /// them, though the render thread's still to take it in
 #[test]

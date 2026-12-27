@@ -2757,6 +2757,30 @@ fn photos_decoded_in_place() {
     }
 }
 
+/// Nor is a big PNG whole at any time, or its smaller copies, beside the
+/// texture it's copied into as it's decoded
+#[test]
+fn big_pngs_never_whole() {
+    let test = "memory::big_pngs_never_whole";
+    let gpu = Gpu::new(&super::super::super::present::Device::open().unwrap(), 64, 64).unwrap();
+    let uploads = super::super::super::uploads::Uploads::default();
+    uploads.start(&gpu.device);
+    let image = image::RgbaImage::from_fn(3000, 2000, |x, y| image::Rgba([(x / 9) as u8, (y / 7) as u8, ((x + y) / 11) as u8, (x / 5) as u8]));
+    for (image, name) in [(image::DynamicImage::ImageRgb8(image::DynamicImage::from(image.clone()).into_rgb8()), "opaque"), (image.into(), "clear")] {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        drop(image);
+        let before = HEAP.get();
+        HIGHEST.set(before);
+        let (mut img, _) = run::ready_keeping(bytes.get_ref(), 3000.0, None, None, Some(&uploads)).unwrap();
+        uploads.upload(&mut img);
+        let (most, whole) = (HIGHEST.get() - before, 3000 * 2000 * 4);
+        println!("{test}: {name}: {most} bytes held at most of {whole}");
+        assert!(img.uploaded.is_some(), "{test}: it wasn't copied");
+        assert!(most < whole / 3, "{test}: {name}: {most} bytes were held to decode and copy one of {whole}");
+    }
+}
+
 /// A texture let go of before the GPU cleared it keeps its memory till it
 /// has, as writing to memory that's freed loses the GPU, and no longer
 #[test]

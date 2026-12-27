@@ -22,6 +22,7 @@ use super::present::{Device, Hub, Output, Screen};
 use super::render::{Gpu, Msg, Offscreen, Painter, Request, View};
 use super::rest::{Nudge, Resting, LULL, TICKS};
 use super::scene::{Batch, Begin, Changes, Scene};
+use super::uploads::Uploads;
 use super::{percentile, stats, OVERLAY, WINDOW};
 
 const PAGE_JS: &str = include_str!("page.js");
@@ -563,7 +564,7 @@ fn take_frames(ctx: Arc<Ctx>) {
         if let Some((key, width)) = state.overlay.as_mut().and_then(super::overlay::Decoder::wanted) {
             if let Some((tab, webview)) = drawn.clone().zip(current(&ctx)) {
                 let ctx = ctx.clone();
-                std::thread::spawn(move || match fetch_image(&ctx, &webview, &key, width as f64, || true) {
+                std::thread::spawn(move || match fetch_image(&ctx, &webview, None, &key, width as f64, || true) {
                     Ok((fetched, _)) => {
                         *ctx.cropped.lock().unwrap() = Some((tab, key, fetched.image));
                         // Taken now, frames or not
@@ -2298,7 +2299,7 @@ fn fetch(ctx: Arc<Ctx>, requests: Arc<super::render::Requests>) {
             continue;
         }
         super::mark(|| format!("image {} asked", key.get(..8).unwrap_or(&key)));
-        let fetched = fetch_image(&ctx, &webview, &key, width, here);
+        let fetched = fetch_image(&ctx, &webview, Some(&requests.uploads), &key, width, here);
         requests.fetched(&key, width, fetched.as_ref().ok().map(|(img, _)| img.original));
         match fetched {
             // The next image is decoded only once this one's on the GPU, which
@@ -2656,10 +2657,11 @@ impl Encoded {
 
 /// Image fill `key` (its hash, then `#` and its adjustments if it has
 /// any), decoded at about `width` pixels wide, and its turn at that, held
-/// till its pixels are let go of. The page isn't waited on once its tab isn't
+/// till its pixels are let go of, copied with `uploads` already where it's a
+/// big one. The page isn't waited on once its tab isn't
 /// `here`: closed or resting it may not answer for minutes, with the images of
 /// the tab shown waiting behind it
-fn fetch_image(ctx: &Ctx, webview: &Webview, key: &str, width: f64, here: impl Fn() -> bool) -> Result<(Img, Option<Decoding>), String> {
+fn fetch_image(ctx: &Ctx, webview: &Webview, uploads: Option<&Uploads>, key: &str, width: f64, here: impl Fn() -> bool) -> Result<(Img, Option<Decoding>), String> {
     let (hash, adjust) = match key.split_once('#') {
         Some((hash, adjust)) => (hash, Adjust::parse(adjust)),
         None => (key, None),
@@ -2739,7 +2741,7 @@ fn fetch_image(ctx: &Ctx, webview: &Webview, key: &str, width: f64, here: impl F
     };
     let fetched = started.elapsed();
     let decoding = Decoding::start();
-    let (img, whole) = ready_keeping(&bytes, width, adjust, small.as_deref())?;
+    let (img, whole) = ready_keeping(&bytes, width, adjust, small.as_deref(), uploads)?;
     // As big as it's ever kept, it's never decoded again bigger
     if whole {
         ctx.encoded.lock().unwrap().remove(hash);
@@ -2763,7 +2765,7 @@ fn fetch_image(ctx: &Ctx, webview: &Webview, key: &str, width: f64, here: impl F
 /// `adjust`, and whether that's as big as it's ever kept
 #[cfg(test)]
 pub(super) fn ready(bytes: &[u8], width: f64, adjust: Option<Adjust>) -> Result<(Img, bool), String> {
-    ready_keeping(bytes, width, adjust, None)
+    ready_keeping(bytes, width, adjust, None, None)
 }
 
 /// The small copy the app keeps of an image had `width` wide, what's of it
@@ -2801,8 +2803,13 @@ pub(super) fn ready_from((image, original, level): &Small, width: f64, adjust: O
 }
 
 /// As `ready`, keeping at `small` the copy of it `from_small` has it again
-/// from
-fn ready_keeping(bytes: &[u8], width: f64, adjust: Option<Adjust>, small: Option<&std::path::Path>) -> Result<(Img, bool), String> {
+/// from, and copied with `uploads` already where it's big
+pub(super) fn ready_keeping(bytes: &[u8], width: f64, adjust: Option<Adjust>, small: Option<&std::path::Path>, uploads: Option<&Uploads>) -> Result<(Img, bool), String> {
+    let kept = |size: (u32, u32)| halvings(size.0.max(size.1), side(size, width));
+    if let Some(img) = uploads.filter(|_| adjust.is_none()).and_then(|uploads| uploads.png(bytes, kept)) {
+        let whole = kept(img.original) == halvings(img.original.0.max(img.original.1), f64::INFINITY);
+        return Ok((img, whole));
+    }
     let (mut image, original, halved) = decode(bytes, width)?;
     let longest = original.0.max(original.1);
     // Kept whole, or halved as many times as it can be and still be big
@@ -4080,7 +4087,7 @@ mod small_copies {
     /// Had from its small copy, an image is what decoding it again makes
     fn check(bytes: &[u8], first: f64, name: &str) {
         let path = std::env::temp_dir().join(format!("ligma-small-copy-test-{}-{name}", std::process::id()));
-        ready_keeping(bytes, first, None, Some(&path)).unwrap();
+        ready_keeping(bytes, first, None, Some(&path), None).unwrap();
         let mut served = 0;
         for width in [900.0, 500.0, 300.0, 200.0, 150.0, 100.0, 60.0, 30.0, 10.0, 1.0] {
             let (whole, _) = ready(bytes, width, None).unwrap();

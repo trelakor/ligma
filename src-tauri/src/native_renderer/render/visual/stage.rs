@@ -268,7 +268,7 @@ impl Images {
         let ready = fixture.image(hash).map(|bytes| {
             let _timed = super::super::super::span::alone("decode an image");
             let began = Instant::now();
-            let ready = run::ready(bytes, width, adjust);
+            let ready = run::ready_keeping(bytes, width, adjust, None, Some(&self.requests.uploads));
             if let (Some(decoded), Ok((img, _))) = (DECODED.lock().unwrap().as_mut(), &ready) {
                 decoded.push((key.to_string(), img.image.width().max(img.image.height()) as u32, img.original.0.max(img.original.1), began.elapsed()));
             }

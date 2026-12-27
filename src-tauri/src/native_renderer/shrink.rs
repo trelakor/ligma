@@ -57,29 +57,45 @@ struct Halving {
     out: Vec<u8>,
 }
 
-/// `row` halved through `halvings`, and what comes of it added to `done`
-fn feed(halvings: &mut [Halving], row: &[u8], done: &mut Vec<u8>) {
-    let Some((halving, rest)) = halvings.split_first_mut() else {
-        done.extend_from_slice(row);
-        return;
-    };
+/// `row` halved through `halvings`, and `done` told what comes of it
+fn feed(halvings: &mut [Halving], row: &[u8], done: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+    let Some((halving, rest)) = halvings.split_first_mut() else { return done(row) };
     let y = halving.rows;
     halving.rows += 1;
     if halving.height == 1 {
         halve_rows(row, row, &mut halving.out);
     } else if y % 2 == 0 {
         halving.upper.copy_from_slice(row);
-        return;
+        return true;
     } else {
         halve_rows(&halving.upper, row, &mut halving.out);
     }
-    feed(rest, &halving.out, done);
+    feed(rest, &halving.out, done)
 }
 
 /// PNG `bytes` halved as many times as `halved` has it for its size, with
 /// that size and count, the same as decoding it whole and halving that. None
 /// where it can't be, to be decoded whole
 pub fn png(bytes: &[u8], halved: impl Fn((u32, u32)) -> u32) -> Option<(RgbaImage, (u32, u32), u32)> {
+    let mut done = Vec::new();
+    let (size, count) = png_rows(bytes, |size| Some(halved(size)).filter(|count| *count > 0), |(w, h), row| {
+        done.reserve_exact(if done.is_empty() { w as usize * h as usize * 4 } else { 0 });
+        done.extend_from_slice(row);
+        true
+    })?;
+    let (w, h) = halved_by(size, count);
+    Some((RgbaImage::from_raw(w, h, done)?, size, count))
+}
+
+/// `size` halved `count` times
+pub fn halved_by((w, h): (u32, u32), count: u32) -> (u32, u32) {
+    ((w >> count).max(1), (h >> count).max(1))
+}
+
+/// As `png`, with `each` told every row of it as it's decoded, and how big
+/// it's to be, for as long as it says to go on. None too where decoding it
+/// whole would find something wrong with it, some rows told or not
+pub fn png_rows(bytes: &[u8], halved: impl Fn((u32, u32)) -> Option<u32>, mut each: impl FnMut((u32, u32), &[u8]) -> bool) -> Option<((u32, u32), u32)> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(Transformations::EXPAND);
     let mut reader = decoder.read_info().ok()?;
@@ -88,10 +104,8 @@ pub fn png(bytes: &[u8], halved: impl Fn((u32, u32)) -> u32) -> Option<(RgbaImag
     if reader.info().interlaced {
         return None;
     }
-    let count = halved(size);
-    if count == 0 {
-        return None;
-    }
+    let count = halved(size)?;
+    let mut each = |row: &[u8]| each(halved_by(size, count), row);
     let (mut w, mut h) = (size.0 as usize, size.1 as usize);
     let mut halvings = Vec::new();
     for _ in 0..count {
@@ -99,7 +113,6 @@ pub fn png(bytes: &[u8], halved: impl Fn((u32, u32)) -> u32) -> Option<(RgbaImag
         halvings.push(Halving { height: h, rows: 0, upper: vec![0; w * 4], out: vec![0; half * 4] });
         (w, h) = (half, (h / 2).max(1));
     }
-    let mut done = Vec::with_capacity(w * h * 4);
     let mut rgba = vec![255; size.0 as usize * 4];
     let format = reader.output_color_type();
     // As the image crate has 16 bits a channel in 8
@@ -109,19 +122,28 @@ pub fn png(bytes: &[u8], halved: impl Fn((u32, u32)) -> u32) -> Option<(RgbaImag
         let texels = rgba.chunks_exact_mut(4);
         match format {
             (ColorType::Rgba, BitDepth::Eight) => {
-                feed(&mut halvings, row, &mut done);
+                if !feed(&mut halvings, row, &mut each) {
+                    return None;
+                }
                 continue;
             }
-            (ColorType::Rgb, BitDepth::Eight) => texels.zip(row.chunks_exact(3)).for_each(|(to, from)| to[..3].copy_from_slice(from)),
-            (ColorType::Grayscale, BitDepth::Eight) => texels.zip(row).for_each(|(to, from)| to[..3].fill(*from)),
-            (ColorType::GrayscaleAlpha, BitDepth::Eight) => texels.zip(row.chunks_exact(2)).for_each(|(to, from)| to.copy_from_slice(&[from[0], from[0], from[0], from[1]])),
+            (ColorType::Rgb | ColorType::Grayscale | ColorType::GrayscaleAlpha, BitDepth::Eight) => {
+                rgba[..row.len()].copy_from_slice(row);
+                super::texels::to_rgba(&mut rgba, format.0.samples());
+            }
             (ColorType::Rgba, BitDepth::Sixteen) => texels.zip(row.chunks_exact(8)).for_each(|(to, from)| (0..4).for_each(|c| to[c] = high(&from[c * 2..]))),
             (ColorType::Rgb, BitDepth::Sixteen) => texels.zip(row.chunks_exact(6)).for_each(|(to, from)| (0..3).for_each(|c| to[c] = high(&from[c * 2..]))),
             _ => return None,
         }
-        feed(&mut halvings, &rgba, &mut done);
+        if !feed(&mut halvings, &rgba, &mut each) {
+            return None;
+        }
     }
-    Some((RgbaImage::from_raw(w as u32, h as u32, done)?, size, count))
+    // Decoded whole, it's looked at past its rows
+    if count == 0 {
+        reader.finish().ok()?;
+    }
+    Some((size, count))
 }
 
 #[cfg(test)]

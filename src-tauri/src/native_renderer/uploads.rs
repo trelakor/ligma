@@ -13,7 +13,7 @@ use skia_safe::gpu::d3d::TextureResourceInfo;
 use skia_safe::gpu::{self, Protected, SurfaceOrigin};
 use skia_safe::images::BitDepth;
 use skia_safe::surface::BackendHandleAccess;
-use skia_safe::{ColorSpace, ColorType, ISize, Image, ImageInfo, PictureRecorder, Rect, Surface};
+use skia_safe::{AlphaType, ColorSpace, ColorType, ISize, Image, ImageInfo, PictureRecorder, Rect, Surface};
 use windows::core::Interface;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -129,6 +129,19 @@ struct Engine {
 /// as big as it is, took as long to make and let go of as to copy through,
 /// and hundreds come as a file opens
 const THROUGH: usize = 4 << 20;
+
+/// Bytes past which a PNG's copied as it's decoded, as the biggest take 84 MB
+/// with their smaller copies, and as much again as a texture
+const BY_ROWS: usize = 8 << 20;
+#[cfg(test)]
+pub static BY_ROWS_IN_TEST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(BY_ROWS);
+
+fn by_rows() -> usize {
+    #[cfg(test)]
+    return BY_ROWS_IN_TEST.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(test))]
+    BY_ROWS
+}
 
 /// How long what copies images is kept after the last
 const KEPT_IDLE: Duration = Duration::from_secs(1);
@@ -276,6 +289,9 @@ impl Uploads {
     /// GPU has them, as hundreds can wait for the render thread while it's
     /// at a big scene
     pub fn upload(&self, img: &mut Img) {
+        if img.uploaded.is_some() {
+            return;
+        }
         img.uploaded = self.uploaded(&img.image);
         if img.uploaded.is_some() {
             if let Some(image) = without_pixels(img.image.dimensions()) {
@@ -308,8 +324,8 @@ impl Uploads {
             #[cfg(test)]
             let _timed = super::span::alone("copy an image");
             let pixels = image.peek_pixels()?;
-            let mut levels = vec![Level { bytes: pixels.bytes()?, row, height }];
-            levels.extend(smaller.iter().map(|(bytes, width, height)| Level { bytes, row: width * 4, height: *height }));
+            let mut levels = vec![Part { bytes: pixels.bytes()?, row, wide: width, level: 0, from: 0 }];
+            levels.extend(smaller.iter().zip(1..).map(|((bytes, width, _), level)| Part { bytes, row: width * 4, wide: *width, level, from: 0 }));
             Some(copier.copy((width, height), &levels))
         });
         match made?? {
@@ -323,6 +339,43 @@ impl Uploads {
 }
 
 impl Uploads {
+    /// PNG `bytes`, halved as often as `kept` has it for its size, on the GPU
+    /// as it was decoded, where that's big. None where it isn't or can't be, or
+    /// anything's wrong with it, to be decoded whole
+    pub fn png(&self, bytes: &[u8], kept: impl Fn((u32, u32)) -> u32) -> Option<Img> {
+        if !self.started() {
+            return None;
+        }
+        let big = |size: (u32, u32)| {
+            let (count, whole) = (kept(size), size.0 as usize * size.1 as usize * 4);
+            (whole >> (count * 2).min(63) >= by_rows()).then_some(count)
+        };
+        let mut rows = Rows::default();
+        let (original, _) = super::shrink::png_rows(bytes, big, |size, row| {
+            rows.come(size, row);
+            let made = &rows.levels[0].made;
+            made.len() + row.len() <= made.capacity() || self.copy_rows(&mut rows).is_some()
+        })?;
+        self.copy_rows(&mut rows)?;
+        let (width, height) = rows.levels[0].size;
+        let info = ImageInfo::new((width as i32, height as i32), ColorType::RGBA8888, AlphaType::Premul, None);
+        let uploaded = Uploaded { texture: rows.texture?, levels: rows.levels.len() as u32, info };
+        Some(Img { image: without_pixels(uploaded.info.dimensions())?, original, area: None, opaque: !rows.clear, stale: false, uploaded: Some(uploaded) })
+    }
+
+    fn copy_rows(&self, rows: &mut Rows) -> Option<()> {
+        let mut sent = std::mem::take(rows);
+        let (sent, copied) = self.done(Ask::Copy, move |copier| {
+            let _purpose = super::gpu_census::purpose("image");
+            #[cfg(test)]
+            let _timed = super::span::alone("copy an image");
+            let copied = copier.copy_rows(&mut sent);
+            (sent, copied)
+        })?;
+        *rows = sent;
+        copied.map_err(|error| log::warn!("native renderer: an image couldn't be copied to the GPU: {error}")).ok()
+    }
+
     /// The pixels of `drawn`, row by row, waiting for the GPU to draw them
     pub fn read(&self, drawn: Drawn) -> Result<Vec<u8>, String> {
         let (fence, value) = &drawn.done;
@@ -344,10 +397,45 @@ fn without_pixels(size: ISize) -> Option<Image> {
     skia_safe::images::deferred_from_picture(nothing, size, None, None, BitDepth::U8, ColorSpace::new_srgb(), None)
 }
 
-struct Level<'a> {
+/// Rows of an image's `level`, `row` bytes from one to the next, each `wide`
+/// pixels, from its row `from` on
+struct Part<'a> {
     bytes: &'a [u8],
     row: usize,
-    height: usize,
+    wide: usize,
+    level: u32,
+    from: usize,
+}
+
+/// An image that's copied as its rows come
+#[derive(Default)]
+struct Rows {
+    texture: Option<ID3D12Resource>,
+    levels: Vec<Level>,
+    /// Whether any of it isn't opaque
+    clear: bool,
+}
+
+impl Rows {
+    /// The next row, not premultiplied, of what's `size` big
+    fn come(&mut self, size: (u32, u32), row: &[u8]) {
+        if self.levels.is_empty() {
+            let size = (size.0 as usize, size.1 as usize);
+            self.levels.push(Level { size, ..Default::default() });
+            self.levels.extend(under(size));
+            // As many as the buffer takes, with their smaller copies
+            let most = (THROUGH / 4 * 3 / row.len()).clamp(1, size.1);
+            for (level, at) in self.levels.iter_mut().zip(0..) {
+                level.made.reserve_exact(((most >> at) + 1) * level.size.0 * 4);
+            }
+        }
+        self.clear = self.clear || row.chunks_exact(4).any(|texel| texel[3] != 255);
+        let (all, smaller) = self.levels.split_first_mut().unwrap();
+        let from = all.made.len();
+        all.made.extend_from_slice(row);
+        super::texels::premultiply(&mut all.made[from..]);
+        come(smaller, &all.made[from..]);
+    }
 }
 
 impl Engine {
@@ -396,15 +484,14 @@ impl Copier {
         made.ok_or_else(|| windows::Win32::Foundation::E_OUTOFMEMORY.into())
     }
 
-    /// A texture of `levels`, the first `size` big, once the GPU's copied
-    /// them into it
-    fn copy(&mut self, size: (usize, usize), levels: &[Level]) -> windows::core::Result<ID3D12Resource> {
+    /// A texture `size` big with `levels`, and whether it shares its memory
+    fn texture(&mut self, size: (usize, usize), levels: usize) -> windows::core::Result<(ID3D12Resource, bool)> {
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Width: size.0 as u64,
             Height: size.1 as u32,
             DepthOrArraySize: 1,
-            MipLevels: levels.len() as u16,
+            MipLevels: levels as u16,
             Format: DXGI_FORMAT_R8G8B8A8_UNORM,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
@@ -415,20 +502,50 @@ impl Copier {
         let shares = placed.is_some();
         let texture = placed.map_or_else(|| self.make(D3D12_HEAP_TYPE_DEFAULT, &desc, D3D12_RESOURCE_STATE_COMMON), Ok)?;
         let _ = unsafe { texture.SetName(windows::core::w!("Ligma image")) };
+        Ok((texture, shares))
+    }
+
+    /// A texture of `levels`, the first `size` big, once the GPU's copied
+    /// them into it
+    fn copy(&mut self, size: (usize, usize), levels: &[Part]) -> windows::core::Result<ID3D12Resource> {
+        let (texture, shares) = self.texture(size, levels.len())?;
+        self.fill(&texture, shares, levels)?;
+        Ok(texture)
+    }
+
+    /// Copies the rows that came since the last time
+    fn copy_rows(&mut self, rows: &mut Rows) -> windows::core::Result<()> {
+        let (texture, new) = match rows.texture.take() {
+            Some(texture) => (texture, false),
+            None => self.texture(rows.levels[0].size, rows.levels.len())?,
+        };
+        let parts: Vec<Part> = rows.levels.iter().zip(0..).map(|(made, level)| Part { bytes: &made.made, row: made.size.0 * 4, wide: made.size.0, level, from: made.gone }).collect();
+        self.fill(&texture, new, &parts)?;
+        for level in &mut rows.levels {
+            level.gone += level.made.len() / (level.size.0 * 4);
+            level.made.clear();
+        }
+        rows.texture = Some(texture);
+        Ok(())
+    }
+
+    /// Copies `parts` into `texture`, once the GPU has, which is the first to
+    /// of what shares its memory if it `shares` it
+    fn fill(&mut self, texture: &ID3D12Resource, shares: bool, parts: &[Part]) -> windows::core::Result<()> {
         unsafe {
             let through = self.through(D3D12_HEAP_TYPE_UPLOAD)?;
             let mut engine = self.engine()?;
             if shares {
-                engine.list.ResourceBarrier(&[super::committed::aliasing(&texture)]);
+                engine.list.ResourceBarrier(&[super::committed::aliasing(texture)]);
             }
             let mut used = 0usize;
-            for (index, level) in levels.iter().enumerate() {
-                let wide = (size.0 >> index).max(1);
+            for part in parts {
+                let (wide, high) = (part.wide, part.bytes.len().div_ceil(part.row));
                 let pitch = pitch(wide);
                 let mut y = 0;
-                while y < level.height {
+                while y < high {
                     let at = used.next_multiple_of(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT as usize);
-                    let rows = (THROUGH.saturating_sub(at) / pitch).min(level.height - y);
+                    let rows = (THROUGH.saturating_sub(at) / pitch).min(high - y);
                     if rows == 0 {
                         self.send(&engine)?;
                         engine = self.engine()?;
@@ -436,22 +553,21 @@ impl Copier {
                         continue;
                     }
                     for row in 0..rows {
-                        std::ptr::copy_nonoverlapping(level.bytes[(y + row) * level.row..][..wide * 4].as_ptr(), through.at.add(at + row * pitch), wide * 4);
+                        std::ptr::copy_nonoverlapping(part.bytes[(y + row) * part.row..][..wide * 4].as_ptr(), through.at.add(at + row * pitch), wide * 4);
                     }
                     // Both borrowed, not dropped
                     let to = D3D12_TEXTURE_COPY_LOCATION {
-                        pResource: std::mem::transmute_copy(&texture),
+                        pResource: std::mem::transmute_copy(texture),
                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: index as u32 },
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: part.level },
                     };
-                    engine.list.CopyTextureRegion(&to, 0, y as u32, 0, &through.rows(at, wide, rows), None);
+                    engine.list.CopyTextureRegion(&to, 0, (part.from + y) as u32, 0, &through.rows(at, wide, rows), None);
                     used = at + rows * pitch;
                     y += rows;
                 }
             }
-            self.send(&engine)?;
+            self.send(&engine)
         }
-        Ok(texture)
     }
 
     /// The pixels of `texture`, 4 bytes each, which has one level and is in
@@ -533,26 +649,58 @@ fn buffer(bytes: u64) -> D3D12_RESOURCE_DESC {
 /// of 2 by 2, or where a side's odd, of 3 with the middle one twice, each
 /// rounded down
 fn smaller(pixels: &[u8], row: usize, width: usize, height: usize) -> Vec<(Vec<u8>, usize, usize)> {
-    let mut levels: Vec<(Vec<u8>, usize, usize)> = Vec::new();
-    let (mut w, mut h) = (width, height);
+    let mut levels = under((width, height));
+    levels.iter_mut().for_each(|level| level.made.reserve_exact(level.size.0 * level.size.1 * 4));
+    pixels.chunks(row).take(height).for_each(|row| come(&mut levels, &row[..width * 4]));
+    levels.into_iter().map(|level| (level.made, level.size.0, level.size.1)).collect()
+}
+
+/// One of an image's smaller copies, made as the rows of the one before come
+#[derive(Default)]
+struct Level {
+    size: (usize, usize),
+    /// How high the one before is, how many rows of it came, and the last two
+    of: usize,
+    came: usize,
+    last: [Vec<u8>; 2],
+    made: Vec<u8>,
+    /// Rows copied already, no longer in `made`
+    gone: usize,
+}
+
+/// Every level under an image `size` big
+fn under((mut w, mut h): (usize, usize)) -> Vec<Level> {
+    let mut levels = Vec::new();
     while w > 1 || h > 1 {
-        let (from, row) = levels.last().map_or((pixels, row), |(level, w, _)| (&level[..], w * 4));
-        let (to_w, to_h) = ((w / 2).max(1), (h / 2).max(1));
-        let mut to = vec![0u8; to_w * to_h * 4];
-        let line = |y: usize| &from[y.min(h - 1) * row..][..w * 4];
-        for (y, to) in to.chunks_exact_mut(to_w * 4).enumerate() {
-            let (upper, lower) = (line(y * 2), line(y * 2 + 1));
-            // Both sides even, as nearly all of the big ones are
-            if w % 2 == 0 && h % 2 == 0 {
-                super::texels::mean(upper, lower, to, true);
-            } else {
-                super::texels::mean_of_three([upper, lower, if h % 2 == 0 { upper } else { line(y * 2 + 2) }], to);
-            }
-        }
-        levels.push((to, to_w, to_h));
-        (w, h) = (to_w, to_h);
+        let of = h;
+        (w, h) = ((w / 2).max(1), (h / 2).max(1));
+        levels.push(Level { size: (w, h), of, ..Default::default() });
     }
     levels
+}
+
+/// The next `row` of the one before `levels`
+fn come(levels: &mut [Level], row: &[u8]) {
+    let Some((level, rest)) = levels.split_first_mut() else { return };
+    let (y, odd) = (level.came, level.of % 2 == 1);
+    level.came += 1;
+    if level.of == 1 || y > 0 && (y % 2 == 0) == odd {
+        let from = level.made.len();
+        level.made.resize(from + level.size.0 * 4, 0);
+        let to = &mut level.made[from..];
+        let [upper, lower] = &level.last;
+        match (level.of, odd) {
+            (1, _) => super::texels::mean_of_three([row; 3], to),
+            (_, true) => super::texels::mean_of_three([upper, lower, row], to),
+            // Both sides even, as nearly all of the big ones are
+            _ if row.len() % 8 == 0 => super::texels::mean(upper, row, to, true),
+            _ => super::texels::mean_of_three([upper, row, upper], to),
+        }
+        come(rest, &level.made[from..]);
+    }
+    let last = &mut level.last[y % 2];
+    last.clear();
+    last.extend_from_slice(row);
 }
 
 #[cfg(test)]
