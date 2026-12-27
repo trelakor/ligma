@@ -2287,6 +2287,28 @@ fn closed_tab_images_let_go() {
     check(test, &stage.still(), "before the other", &shown, &near("photos"));
 }
 
+/// The interface font each tab opened hands over, the same one as the last's,
+/// isn't kept once more for each: what it's drawn with stays in Skia's caches,
+/// and it with it
+#[test]
+fn fonts_of_tabs_closed() {
+    let test = "memory::fonts_of_tabs_closed";
+    super::close();
+    let font = std::fs::read(data().join("inter.ttf")).unwrap();
+    let visits = |count: usize| {
+        for _ in 0..count {
+            overlay::add_font("Inter", &font).unwrap();
+            overlay::draw_in("Inter", "A frame's name");
+        }
+        super::heap::heaps()[1]
+    };
+    let before = visits(3);
+    let after = visits(40);
+    let more = after.saturating_sub(before);
+    println!("{test}: {} KB more of the heap in use after 40 more tabs, of a font of {} KB", more >> 10, font.len() >> 10);
+    assert!(more < 2 * font.len(), "{test}: {} KB more of the heap in use after 40 more tabs, of a font of {} KB", more >> 10, font.len() >> 10);
+}
+
 /// A hidden tab closed while the one shown has rested for long already has
 /// its images let go of then, not once the one shown is drawn again
 #[test]

@@ -1396,16 +1396,34 @@ fn section_names(v: &Value, canvas: &Canvas) {
 static FONTS: LazyLock<Mutex<HashMap<String, Faces>>> = LazyLock::new(Default::default);
 
 struct Faces {
+    /// The length and hash of the file it's from
+    file: (usize, u64),
     base: skia_safe::Typeface,
     by_weight: HashMap<u32, skia_safe::Typeface>,
 }
 
-/// Takes a font file, WOFF2 or not, for `family`
+/// Takes a font file, WOFF2 or not, for `family`. Each tab opened hands over the
+/// same one, and Skia's caches keep every typeface text was drawn with, its
+/// whole file too, so the one there is stays
 pub fn add_font(family: &str, bytes: &[u8]) -> Result<(), String> {
+    let mut hasher = std::hash::DefaultHasher::new();
+    std::hash::Hasher::write(&mut hasher, bytes);
+    let file = (bytes.len(), std::hash::Hasher::finish(&hasher));
+    if FONTS.lock().unwrap().get(family).is_some_and(|faces| faces.file == file) {
+        return Ok(());
+    }
     let bytes = if bytes.starts_with(b"wOF2") { wuff::decompress_woff2(bytes).map_err(|error| format!("{error:?}"))? } else { bytes.to_vec() };
     let typeface = FontMgr::new().new_from_data(skia_safe::Data::new_copy(&bytes), None).ok_or("not a font")?;
-    FONTS.lock().unwrap().insert(family.to_string(), Faces { base: typeface, by_weight: HashMap::new() });
+    FONTS.lock().unwrap().insert(family.to_string(), Faces { file, base: typeface, by_weight: HashMap::new() });
     Ok(())
+}
+
+/// Tests: has `text` drawn in each weight of `family` there is
+#[cfg(test)]
+pub fn draw_in(family: &str, text: &str) {
+    for attributes in [0, 1, 4] {
+        outlines(text, &font_named(family, 11.0, attributes).expect("the font's there"));
+    }
 }
 
 /// Figma's text attributes: bold, italic, medium
