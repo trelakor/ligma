@@ -1927,24 +1927,29 @@ fn heap_given_back_edited() {
     open("scenes/dense", true, |open| {
         let stage = open.start(look);
         stage.still();
+        let given = || super::super::GIVEN_BACK.load(Ordering::SeqCst);
+        // It's done before what's next, however long it takes here
+        let settled = |stage: &mut super::Stage| {
+            stage.still();
+            let since = Instant::now();
+            while super::super::GIVING.load(Ordering::SeqCst) > 0 && since.elapsed() < Duration::from_secs(20) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
         // Of edits a second apart, and how many times it was given back
         let edited = |stage: &mut super::Stage, seconds: usize| {
-            let before = super::super::GIVEN_BACK.load(Ordering::SeqCst);
+            let before = given();
             for _ in 0..seconds {
                 stage.later(Duration::from_secs(1));
                 stage.soil(look, &[[2.0, 2.0, 16.0, 16.0]]);
-                stage.still();
+                settled(stage);
             }
-            std::thread::sleep(Duration::from_millis(500));
-            super::super::GIVEN_BACK.load(Ordering::SeqCst) - before
+            given() - before
         };
-        // The driver's is each time the view's moved, however little of ours
-        // is free
-        let moved = edited(stage, 45);
-        // It's given back within seconds, here minutes of edits
-        std::thread::sleep(Duration::from_secs(6));
-        let moved = moved + edited(stage, 45);
-        assert!(moved == 1, "{test}: given back {moved} times once the view moved");
+        // Not only once after the view's moved, as what's in use just then is
+        // let go of later, and nothing tells of that
+        let times = edited(stage, 95);
+        assert!(times >= 2, "{test}: given back {times} times in a minute and a half of edits");
         // As files being opened let go of, till Windows has kept enough of it
         for _ in 0..60 {
             if free() > 64 << 10 {
@@ -1957,18 +1962,21 @@ fn heap_given_back_edited() {
             });
         }
         let before = free();
-        edited(stage, 60);
-        let since = Instant::now();
-        while since.elapsed() < Duration::from_secs(8) && free() > before / 2 {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        edited(stage, 35);
         let after = free();
-        println!("{test}: {before} KB of the heap free, then {after} after a minute of edits");
-        assert!(after <= before / 2, "{test}: {after} KB of the heap free after a minute of edits, of {before}");
-        // What it can't give back isn't asked for over and over
-        std::thread::sleep(Duration::from_secs(6));
-        let more = edited(stage, 90);
-        assert!(more == 0, "{test}: asked for {more} times more with nothing more taken");
+        println!("{test}: given back {times} times, {before} KB of the heap free, then {after} after more edits");
+        assert!(after <= before / 2, "{test}: {after} KB of the heap free after half a minute of edits, of {before}");
+        // Nor for good once nothing's edited any more
+        let mut left = |seconds: u64| {
+            let before = given();
+            stage.later(Duration::from_secs(seconds));
+            settled(stage);
+            given() - before
+        };
+        left(35);
+        left(35);
+        let more: usize = (0..3).map(|_| left(35)).sum();
+        assert!(more == 0, "{test}: given back {more} times more with nothing edited");
     });
 }
 

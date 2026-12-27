@@ -1083,7 +1083,7 @@ pub fn give_back(stopped: impl Fn() -> bool) -> bool {
             std::thread::sleep(Duration::from_millis(500));
         }
     }
-    true
+    little
 }
 
 const GIVE_BACK_TIMES: usize = 200;
@@ -1123,13 +1123,11 @@ fn give_heaps_back() {
         if !give_back(|| stirs() != since) {
             STOPPED.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        #[cfg(test)]
+        GIVING.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(1200));
     });
 }
-
-/// How much more the process has to take since for that to be worth doing
-/// again while the view's still, though what it shows is drawn now and then
-const MORE_TAKEN: usize = 32 << 20;
 
 /// What the process has to itself
 fn private() -> usize {
@@ -1139,6 +1137,10 @@ fn private() -> usize {
     let _ = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut held).cast(), size) };
     held.PrivateUsage
 }
+
+/// Times it's being given back, or about to be
+#[cfg(test)]
+pub static GIVING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// How many times what's free of the heaps was given back
 #[cfg(test)]
@@ -2546,9 +2548,9 @@ pub struct Painter {
     /// moved, and since an image last came, which it's been since `came`
     fitted_still: bool,
     came: Instant,
-    /// When what the process takes was last seen, and the least it's been
-    /// since what's free of the heaps was given back
-    heaps_seen: (Instant, Option<usize>),
+    /// When what's free of the heaps was last due to be given back, and what
+    /// had stirred by then
+    heaps_seen: (Instant, u64),
     freed: bool,
     /// Asleep since the view last moved, with no tiles' textures to spare
     asleep: bool,
@@ -2918,7 +2920,7 @@ impl Painter {
             refitted: true,
             fitted_still: true,
             came: Instant::now(),
-            heaps_seen: (Instant::now(), None),
+            heaps_seen: (Instant::now(), 0),
             freed: true,
             asleep: false,
             checker: skia_safe::RuntimeEffect::make_for_shader(CHECKER, None)
@@ -3292,19 +3294,23 @@ impl Painter {
                 self.requests.uploads.rest();
                 self.update_memory();
             }
-            // As is what's free of the heap and the driver's, once since it
-            // moved, then once more's taken, drawn or only taken in
+            // As is what's free of the heap and the driver's, now and then for
+            // as long as anything's drawn or taken in, as what's in use one
+            // time is free the next. How much is free takes 80 ms to add up in
+            // a big file, asking for it under one with nothing to give, and
+            // what the process takes doesn't tell, as the driver keeps more
             if !self.unfinished && self.moved.elapsed().min(self.came.elapsed()).min(self.heaps_seen.0.elapsed()) > FREE_AFTER {
-                let (seen, least) = self.heaps_seen;
-                let now = private();
+                let (seen, stirred) = self.heaps_seen;
+                let stirs = STIRS.load(std::sync::atomic::Ordering::Relaxed);
                 let stopped = STOPPED.swap(false, std::sync::atomic::Ordering::Relaxed);
-                let give = stopped || seen < self.moved.max(self.came) || least.is_some_and(|least| now > least + MORE_TAKEN);
+                let give = stopped || seen < self.moved.max(self.came).max(self.drawn) || stirs != stirred;
                 if give {
                     // Not started from here, which an edit would wait on
+                    #[cfg(test)]
+                    GIVING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     super::pool::later(give_heaps_back);
                 }
-                // What's left is known the next time
-                self.heaps_seen = (Instant::now(), if give { None } else { Some(least.map_or(now, |least| least.min(now))) });
+                self.heaps_seen = (Instant::now(), stirs);
             }
             // Where the time went while frames waited on this thread
             if let Some((took, steps)) = super::span::end(SLOW_STEP, idle) {
@@ -8769,6 +8775,8 @@ impl Painter {
         let fragments = std::mem::take(&mut self.fragments);
         self.vello_paths.rest();
         self.release();
+        #[cfg(test)]
+        GIVING.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         super::pool::later(move || {
             drop(fragments);
             super::vello::pack_simple();
@@ -8776,7 +8784,7 @@ impl Painter {
         });
         self.spare.retain(|tex| Arc::strong_count(tex) > 1);
         self.asleep = true;
-        self.heaps_seen = (Instant::now(), None);
+        self.heaps_seen = (Instant::now(), STIRS.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     /// Gives back the GPU memory an offscreen render took, whole views drawn
