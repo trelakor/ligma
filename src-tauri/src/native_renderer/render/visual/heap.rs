@@ -1332,6 +1332,135 @@ fn heap() {
     }
 }
 
+/// What stays of files opened in a tab beside one that rests and closed again:
+/// `LIGMA_VISUAL_VISITS` times, or 30, `LIGMA_VISUAL_SCENES="kept other"`, with
+/// `LIGMA_VISUAL_WHO=1` for who holds what there's more of and
+/// `LIGMA_VISUAL_OWN` as in `heap` for the one that rests
+#[test]
+#[ignore = "only says what it takes"]
+fn visits() {
+    let given = |name: &str, or: &str| std::env::var(name).unwrap_or(or.into());
+    let count: usize = given("LIGMA_VISUAL_VISITS", "30").parse().unwrap();
+    let scenes = given("LIGMA_VISUAL_SCENES", "dense interface");
+    let (kept, other) = scenes.split_once(' ').unwrap();
+    let file = |name: &str| super::stage::Fixture::open(&super::data().join(format!("scenes/{name}.zip")));
+    // The one that rests can be a recording of your own, as `heap` has it
+    let own = std::env::var("LIGMA_VISUAL_OWN").ok();
+    let own: Option<Vec<&str>> = own.as_ref().map(|own| own.split('|').collect());
+    let kept_file = own.as_ref().map_or_else(|| file(kept), |own| super::stage::Fixture::open(&super::data().join(format!("{}.zip", own[0]))));
+    let other_file = file(other);
+    let look = |name: &str| match &own {
+        Some(own) if name == kept => Look::new(own[1].parse().unwrap(), own[2].parse().unwrap(), own[3].parse().unwrap(), (1600, 1000)),
+        _ => Look { size: (1600, 1000), ..super::scenes::first(name) },
+    };
+    super::close();
+    let counting = counts();
+    let mut stage = super::Stage::open(&kept_file.with(&[other_file.clone()]), true, None);
+    stage.tab("kept").send(&kept_file.frames[0], |header| look(kept).put(header));
+    stage.still();
+    let (tab, last) = stage.here();
+    if counting {
+        hook();
+    }
+    let rests = |stage: &super::Stage| {
+        for _ in 0..12 {
+            stage.later(Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    };
+    let mut before: Option<(usize, Vec<(usize, i64, i64)>, Vec<(&str, usize)>)> = None;
+    let mut last_used = 0;
+    for visit in 0..=count {
+        if visit > 0 {
+            let name = format!("other {visit}");
+            stage.tab(&name).send(&other_file.frames[0], |header| look(other).put(header));
+            stage.still();
+            stage.back(tab.clone(), last.clone());
+            stage.look(look(kept));
+            stage.closed(&name);
+            stage.still();
+        }
+        rests(&stage);
+        let [private, used, committed] = heaps();
+        last_used = used;
+        println!("visits: after {visit}: {} KB of the heap in use, {} KB committed, private {} MB, {:?} MB on the GPU, driver {} MB", used >> 10, committed >> 10, private >> 20, super::opening::used(), drivers() >> 20);
+        if visit == count / 3 {
+            before = Some((used, if counting { now() } else { Vec::new() }, stage.sizes()));
+        }
+    }
+    let (used, held, sizes) = before.unwrap();
+    println!("visits: {} KB more a visit over the last {}", (last_used as f64 - used as f64) / 1024.0 / (count - count / 3) as f64, count - count / 3);
+    for ((what, was), (_, is)) in sizes.iter().zip(stage.sizes()).filter(|((_, was), (_, is))| was != is) {
+        println!("visits: {what}: {was}, then {is}");
+    }
+    if counting {
+        say_grown(&held);
+    }
+}
+
+/// What stays of tabs' webviews, opened beside one that rests and closed again
+/// as in Ligma itself, on an empty page, in a window that's never shown, with
+/// settings and a WebView2 profile of their own: `LIGMA_VISUAL_VISITS` times, or
+/// 30, with `LIGMA_VISUAL_WHO=1` for who holds what there's more of, and
+/// `LIGMA_VISUAL_PLAIN=1` for webviews with nothing of Ligma's
+#[test]
+#[ignore = "only says what it takes"]
+fn webviews() {
+    let count: usize = std::env::var("LIGMA_VISUAL_VISITS").map_or(30, |count| count.parse().unwrap());
+    let plain = std::env::var_os("LIGMA_VISUAL_PLAIN").is_some();
+    let mut context = tauri::generate_context!();
+    context.config_mut().identifier = "dev.ligma.visits".into();
+    let app = tauri::Builder::default().runtime(crate::engine()).any_thread().build(context).unwrap();
+    let handle = app.handle().clone();
+    let settings = crate::settings::load(&handle);
+    crate::appearance::init(&handle, &settings);
+    tauri::Manager::manage(&handle, crate::tabs::Tabs::new(&settings));
+    tauri::window::WindowBuilder::new(&handle, crate::tabs::MAIN).visible(false).inner_size(1200.0, 800.0).build().unwrap();
+    std::thread::spawn(move || {
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let blank: tauri::Url = "about:blank".parse().unwrap();
+            crate::tabs::open(&handle, blank.clone()).unwrap();
+            std::thread::sleep(Duration::from_secs(3));
+            let counting = counts();
+            if counting {
+                hook();
+            }
+            let mut before = None;
+            let mut last_used = 0;
+            for visit in 0..=count {
+                if visit > 0 && plain {
+                    let window = tauri::Manager::get_window(&handle, crate::tabs::MAIN).unwrap();
+                    let webview = tauri::webview::WebviewBuilder::new(format!("plain-{visit}"), tauri::WebviewUrl::External(blank.clone()));
+                    let webview = window.add_child(webview.bounds(tauri::Rect { position: tauri::LogicalPosition::new(0.0, 0.0).into(), size: tauri::LogicalSize::new(1200.0, 760.0).into() })).unwrap();
+                    std::thread::sleep(Duration::from_millis(900));
+                    webview.close().unwrap();
+                    drop(webview);
+                    std::thread::sleep(Duration::from_millis(600));
+                } else if visit > 0 {
+                    crate::tabs::open(&handle, blank.clone()).unwrap();
+                    std::thread::sleep(Duration::from_millis(900));
+                    crate::tabs::close(&handle, visit as u32).unwrap();
+                    std::thread::sleep(Duration::from_millis(600));
+                }
+                let [private, used, committed] = heaps();
+                last_used = used;
+                println!("webviews: after {visit}: {} KB of the heap in use, {} KB committed, private {} KB, {} webviews", used >> 10, committed >> 10, private >> 10, tauri::Manager::webviews(&handle).len());
+                if visit == count / 3 {
+                    before = Some((used, if counting { now() } else { Vec::new() }));
+                }
+            }
+            let (used, held) = before.unwrap();
+            println!("webviews: {:.1} KB more a visit over the last {}", (last_used as f64 - used as f64) / 1024.0 / (count - count / 3) as f64, count - count / 3);
+            if counting {
+                say_grown(&held);
+            }
+        }));
+        println!("webviews: {}", if done.is_ok() { "done" } else { "failed" });
+        handle.exit(0);
+    });
+    app.run_return(|_, _| {});
+}
+
 /// With `LIGMA_VISUAL_WHO=1`, what's allocated is counted from here on
 pub(super) fn counts() -> bool {
     let counting = std::env::var_os("LIGMA_VISUAL_WHO").is_some();
