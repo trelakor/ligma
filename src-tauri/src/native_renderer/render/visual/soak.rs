@@ -122,6 +122,7 @@ impl Painter {
         stamps.extend(self.needed.values_mut().map(|(_, at)| at));
         stamps.extend(self.grown.values_mut().chain(self.shrunk.values_mut()));
         stamps.extend(self.effect_images.values_mut().map(|on| &mut on.at));
+        stamps.extend(self.unseen.iter_mut().flat_map(|(first, last)| [first, last]));
         for at in stamps {
             *at = at.checked_sub(by).unwrap_or(*at);
         }

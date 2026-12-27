@@ -22,27 +22,27 @@ use super::{check, data, fail, Allow};
 const REDRAWN: Allow = Allow { most: 16, some: 1000, line: 2 };
 /// In squares, photos this small being drawn from copies as big as what was
 /// seen of them needed
-const SQUARES: Allow = Allow { most: 24, some: 100_000, line: 100 };
+pub(super) const SQUARES: Allow = Allow { most: 24, some: 100_000, line: 100 };
 /// Units a card is wide and high, and from one to the next
 const CARD: f32 = 40.0;
-const APART: f32 = 48.0;
-const ACROSS: usize = 20;
-const RED: [f32; 3] = [0.9, 0.1, 0.1];
-const GREEN: [f32; 3] = [0.1, 0.8, 0.1];
-const BLUE: [f32; 3] = [0.1, 0.1, 0.9];
-const GRAY: [f32; 3] = [0.6, 0.6, 0.6];
+pub(super) const APART: f32 = 48.0;
+pub(super) const ACROSS: usize = 20;
+pub(super) const RED: [f32; 3] = [0.9, 0.1, 0.1];
+pub(super) const GREEN: [f32; 3] = [0.1, 0.8, 0.1];
+pub(super) const BLUE: [f32; 3] = [0.1, 0.1, 0.9];
+pub(super) const GRAY: [f32; 3] = [0.6, 0.6, 0.6];
 
 /// Cards of one color, each with a photo of its own on it
-struct Cards {
-    fixture: Arc<Fixture>,
+pub(super) struct Cards {
+    pub fixture: Arc<Fixture>,
     hashes: Vec<Vec<u8>>,
-    page: Page,
+    pub page: Page,
     /// A node with a photo in it, and a paint of one color
     layer: u32,
-    solid: u32,
+    pub solid: u32,
     photos: Vec<u32>,
     /// A path of the card's outline, and of the photo's within it
-    outlines: [u32; 2],
+    pub outlines: [u32; 2],
 }
 
 impl Cards {

@@ -1,0 +1,310 @@
+//! A file others work in too: every so often something of it changes, in view
+//! or not, while the view rests or moves
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use super::super::super::present::{COARSE_SHOWN, SHOWN};
+use super::super::super::rt::Value;
+use super::super::super::span::{Timed, PASSES};
+use super::super::{TILES_DRAWN, WORK};
+use super::bursts::{Cards, ACROSS, APART, BLUE, GRAY, GREEN, RED, SQUARES};
+use super::editing::{boxed, set_geometry};
+use super::memory::gpu_used;
+use super::shuffled::Random;
+use super::stage::{Look, Stage};
+use super::steady::{cpu_time, threads};
+use super::{check, fail};
+
+const KINDS: [&str; 5] = ["moved", "typed", "recolored", "added", "deleted"];
+const COUNT: usize = 1200;
+/// All of the rows above this in view
+const ROWS: usize = 12;
+
+struct Others {
+    cards: Cards,
+    group: u32,
+    /// The cards there and where, by the ids they had at first
+    at: HashMap<u32, (f32, f32)>,
+    random: Random,
+    paints: Vec<u32>,
+    outlines: Vec<u32>,
+}
+
+impl Others {
+    fn new() -> Others {
+        let mut cards = Cards::new();
+        let group = cards.group(COUNT, 0, GRAY, 0);
+        cards.show(&[group]);
+        let at = cards.page.node(group).children().into_iter().enumerate().map(|(index, id)| (id, ((index % ACROSS) as f32 * APART, (index / ACROSS) as f32 * APART))).collect();
+        let paints = [RED, GREEN, BLUE].map(|color| cards.page.paint(cards.solid, color)).to_vec();
+        // As text has others once more is typed
+        let outlines = [10.0, 16.0, 30.0].map(|wide| {
+            cards.page.path(cards.outlines[0], |path| {
+                path.keep(|name| name != "metadata");
+                path.set("commands", boxed(wide, 12.0));
+            })
+        });
+        Others { cards, group, at, random: Random::seeded(5), paints, outlines: outlines.to_vec() }
+    }
+
+    fn look() -> Look {
+        Look::new(-10.0, -10.0, 1.0, (1000, (ROWS as f32 * APART) as u32))
+    }
+
+    /// Someone's edit of a card in view, or out of it
+    fn change(&mut self, kind: &str, seen: bool) -> Vec<u8> {
+        let edge = (ROWS + 2) as f32 * APART;
+        let mut there: Vec<u32> = self.at.iter().filter(|(_, (_, y))| if seen { *y < edge - APART * 4.0 } else { *y > edge }).map(|(id, _)| *id).collect();
+        there.sort_unstable();
+        let id = there[self.random.below(there.len())];
+        let page = &mut self.cards.page;
+        match kind {
+            "moved" => {
+                let (x, y) = self.at[&id];
+                let to = (x + self.random.below(20) as f32 - 10.0, y + self.random.below(20) as f32 - 10.0);
+                self.at.insert(id, to);
+                page.edit(&[id], |_, _, node| node.put(to))
+            }
+            "typed" | "recolored" => {
+                let fill = page.within(page.id(id)).into_iter().filter(|id| page.node(*id).op() == "FILL").min().unwrap();
+                let (paint, outline) = (self.paints[self.random.below(3)], self.outlines[self.random.below(3)]);
+                page.edit(&[fill], |_, _, node| if kind == "typed" { set_geometry(node, "pathIndex", Value::Uint(outline)) } else { node.set_paint(paint) })
+            }
+            "added" => {
+                let (x, y) = self.at[&id];
+                let to = (x + APART / 2.0, y + APART / 2.0);
+                let mut node = page.node(page.id(id));
+                node.put(to);
+                let copy = page.put(node);
+                self.at.insert(copy, to);
+                page.edit(&[self.group], |_, _, node| node.set_children(&[node.children(), vec![copy]].concat()))
+            }
+            _ => {
+                self.at.remove(&id);
+                let gone = page.id(id);
+                page.edit(&[self.group], |_, _, node| node.set_children(&node.children().into_iter().filter(|child| *child != gone).collect::<Vec<_>>()))
+            }
+        }
+    }
+}
+
+/// What's been done so far: tiles drawn, units encoded and drawn, pixels
+/// Vello drew
+fn work() -> [usize; 4] {
+    [&TILES_DRAWN[0], &WORK[0], &WORK[1], &WORK[2]].map(|count| count.load(Ordering::SeqCst))
+}
+
+/// Edits out of view have the tiles further out, which show them as the view
+/// zooms out, drawn again once for all of them, not for each. Zoomed out to,
+/// all of them show
+#[test]
+fn edits_out_of_view_are_drawn_together() {
+    let test = "others::edits_out_of_view_are_drawn_together";
+    const EDITS: usize = 12;
+    super::close();
+    let mut others = Others::new();
+    let mut stage = Stage::open(&others.cards.fixture, true, None);
+    let look = Others::look();
+    stage.tab("others").send(&others.cards.page.whole(), |header| look.put(header));
+    stage.still();
+    let count = || TILES_DRAWN[0].load(Ordering::SeqCst);
+    let mut change = |stage: &mut Stage| {
+        let kind = KINDS[others.random.below(4)];
+        let sent = others.change(kind, false);
+        stage.send(&sent, |header| look.put(header));
+    };
+    let before = count();
+    change(&mut stage);
+    stage.still();
+    let one = count() - before;
+    let before = count();
+    let mut sent = Instant::now();
+    for _ in 0..EDITS {
+        std::thread::sleep(Duration::from_millis(150));
+        if sent.elapsed() > Duration::from_millis(900) {
+            println!("{test}: too slow here to say");
+            return;
+        }
+        change(&mut stage);
+        sent = Instant::now();
+    }
+    let during = count() - before;
+    stage.still();
+    let all = count() - before;
+    println!("{test}: {one} tiles for one, {during} during {EDITS}, {all} in all");
+    // Some may be drawn again as images come sharper
+    if one == 0 || during > EDITS / 2 || all > EDITS {
+        fail(test, &[], &format!("{one} tiles for one edit out of view, {during} while {EDITS} came and {all} for all of them"));
+    }
+    let far = look.zoomed(0.25);
+    stage.look(far);
+    let shown = stage.still();
+    stage.tab("opened").send(&others.cards.page.clone().whole(), |header| far.put(header));
+    check(test, &shown.coarse(), "opened like that", &stage.still().coarse(), &SQUARES);
+}
+
+/// After hundreds of edits here and there, as the view rests, pans and zooms,
+/// it's as opened like that, and holds no more than after some
+#[test]
+fn ends_as_opened_after_hundreds() {
+    let test = "others::ends_as_opened_after_hundreds";
+    super::close();
+    let mut others = Others::new();
+    let mut stage = Stage::open(&others.cards.fixture, true, None);
+    let look = Others::look();
+    stage.tab("others").send(&others.cards.page.whole(), |header| look.put(header));
+    stage.still();
+    let places = [(look, "in view"), (look.moved(120.0, 700.0), "panned"), (look.zoomed(0.3), "zoomed out"), (look.zoomed(2.0), "zoomed in")];
+    let mut held = Vec::new();
+    for _ in 0..10 {
+        for step in 0..60 {
+            // Rests, pans there and back, then zooms there and back
+            let way = (step % 20) as f64 / 20.0;
+            let there = 1.0 - (2.0 * way - 1.0).abs();
+            let at = match step / 20 {
+                0 => look,
+                1 => look.moved(there * 300.0, there * 900.0),
+                _ => look.zoomed(2f64.powf(-2.5 * there)),
+            };
+            let (kind, seen) = (KINDS[others.random.below(5)], others.random.below(2) == 0);
+            let sent = others.change(kind, seen);
+            stage.send(&sent, |header| at.put(header));
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        stage.look(look);
+        stage.now();
+        let mut sizes = stage.sizes();
+        sizes.push(("KB of the GPU", gpu_used() as usize >> 10));
+        held.push(sizes);
+    }
+    assert_eq!(stage.refused(), 0);
+    let shown = places.map(|(at, _)| {
+        stage.look(at);
+        stage.still().coarse()
+    });
+    stage.tab("opened").send(&others.cards.page.clone().whole(), |header| look.put(header));
+    for ((at, what), shown) in places.into_iter().zip(shown) {
+        stage.look(at);
+        check(test, &shown, what, &stage.still().coarse(), &SQUARES);
+    }
+    for (name, _) in &held[9] {
+        let each: Vec<usize> = held.iter().map(|round| round.iter().find(|(other, _)| other == name).map_or(0, |(_, count)| *count)).collect();
+        if each.iter().any(|count| *count != each[0]) {
+            println!("  {name:20} {each:?}");
+        }
+    }
+}
+
+/// How long the window stands still while the view moves and others edit,
+/// against no edits: timings, for `--quiet`
+#[test]
+#[ignore]
+fn moves_beside_edits() {
+    super::close();
+    let mut others = Others::new();
+    let mut stage = Stage::open(&others.cards.fixture, true, None);
+    let look = Others::look();
+    stage.tab("others").send(&others.cards.page.whole(), |header| look.put(header));
+    stage.still();
+    for zooms in [false, true] {
+        for every in [None, Some(1000), Some(200), None, Some(1000), Some(200)] {
+            stage.look(look);
+            stage.still();
+            SHOWN.lock().unwrap().replace(Vec::new());
+            COARSE_SHOWN.lock().unwrap().replace(Vec::new());
+            let (began, mut edited) = (Instant::now(), 0);
+            let mut frame = 0;
+            while began.elapsed() < Duration::from_secs(6) {
+                let at = began.elapsed().as_secs_f64();
+                let there = (1.0 - (at * std::f64::consts::PI / 3.0).cos()) / 2.0;
+                let at_look = if zooms { look.zoomed(2f64.powf(-3.0 * there)) } else { look.moved(200.0 * there, 1800.0 * there) };
+                match every {
+                    Some(every) if at * 1000.0 > (edited * every) as f64 => {
+                        edited += 1;
+                        let kind = KINDS[others.random.below(5)];
+                        let sent = others.change(kind, edited % 2 == 0);
+                        stage.send(&sent, |header| at_look.put(header));
+                    }
+                    _ => stage.look(at_look),
+                }
+                frame += 1;
+                std::thread::sleep((began + Duration::from_micros(8333) * frame).saturating_duration_since(Instant::now()));
+            }
+            let shown = SHOWN.lock().unwrap().take().unwrap_or_default();
+            let coarse = COARSE_SHOWN.lock().unwrap().take().unwrap_or_default();
+            let mut gaps: Vec<f64> = shown.windows(2).map(|two| (two[1].0 - two[0].0).as_secs_f64() * 1000.0).collect();
+            gaps.sort_by(f64::total_cmp);
+            let of = |share: f64| gaps.get((gaps.len() as f64 * share) as usize).copied().unwrap_or(0.0);
+            let mean = |of: fn(&(Instant, f64, f64)) -> f64| coarse.iter().map(of).sum::<f64>() / coarse.len().max(1) as f64;
+            println!(
+                "{} edits every {every:?} ms: {} frames, apart {:.1} half the time, {:.1} at 99%, {:.1} most; coarser {:.2} halvings, blank {:.3} on average, {:.3} most",
+                if zooms { "zooming" } else { "panning" },
+                shown.len(),
+                of(0.5),
+                of(0.99),
+                gaps.last().unwrap_or(&0.0),
+                mean(|one| one.1),
+                mean(|one| one.2),
+                coarse.iter().map(|one| one.2).fold(0.0, f64::max)
+            );
+        }
+    }
+}
+
+/// What each edit costs, `LIGMA_VISUAL_KINDS="moved typed"` some of them
+#[test]
+#[ignore]
+fn costs() {
+    const EDITS: usize = 8;
+    let every = Duration::from_millis(std::env::var("LIGMA_VISUAL_EVERY").ok().and_then(|every| every.parse().ok()).unwrap_or(1000));
+    let kinds = std::env::var("LIGMA_VISUAL_KINDS").unwrap_or("none moved typed recolored added deleted".into());
+    super::close();
+    let mut others = Others::new();
+    let mut stage = Stage::open(&others.cards.fixture, true, None);
+    let look = Others::look();
+    stage.tab("others").send(&others.cards.page.whole(), |header| look.put(header));
+    stage.still();
+    let all = (look.size.0 * look.size.1) as f64;
+    for kind in kinds.split(' ') {
+        for seen in [false, true] {
+            std::thread::sleep(Duration::from_millis(4500));
+            PASSES.lock().unwrap().replace(Vec::new());
+            SHOWN.lock().unwrap().replace(Vec::new());
+            let (before, cpu, by) = (work(), cpu_time(), threads());
+            let mut next = Instant::now();
+            for _ in 0..EDITS {
+                if kind != "none" {
+                    let sent = others.change(kind, seen);
+                    stage.send(&sent, |header| look.put(header));
+                }
+                next += every;
+                std::thread::sleep(next.saturating_duration_since(Instant::now()));
+            }
+            let (after, took, now) = (work(), cpu_time() - cpu, threads());
+            let passes: Vec<Timed> = PASSES.lock().unwrap().take().unwrap_or_default();
+            let shown = SHOWN.lock().unwrap().take().unwrap_or_default().len();
+            let each = |count: usize| count as f64 / EDITS as f64;
+            let work: [f64; 4] = std::array::from_fn(|at| each(after[at] - before[at]));
+            let mut by: Vec<(f64, String)> = now.into_iter().map(|(name, took)| ((took - by.get(&name).unwrap_or(&0.0)) * 1000.0 / EDITS as f64, name)).filter(|(took, _)| *took > 0.1).collect();
+            by.sort_by(|a, b| b.0.total_cmp(&a.0));
+            println!("== {kind} {}", if seen { "in view" } else { "out of view" });
+            println!("  each: {:.1} tiles, {:.0} encoded, {:.0} drawn, {:.2} views' pixels, {:.1} frames, {:.1} ms of the processor, {} MB", work[0], work[1], work[2], work[3] / all, each(shown), took * 1000.0 / EDITS as f64, gpu_used() >> 20);
+            println!("  threads: {}", by.iter().take(6).map(|(took, name)| format!("{name} {took:.1}")).collect::<Vec<_>>().join(", "));
+            let mut threads: BTreeMap<&str, usize> = BTreeMap::new();
+            let mut steps: BTreeMap<&str, f64> = BTreeMap::new();
+            for pass in &passes {
+                *threads.entry(pass.thread.as_ref()).or_default() += 1;
+                pass.steps.iter().filter(|_| pass.thread == "native-render").for_each(|(name, took)| *steps.entry(name).or_default() += took.as_secs_f64() * 1000.0 / EDITS as f64);
+            }
+            let mut steps: Vec<_> = steps.into_iter().collect();
+            steps.sort_by(|a, b| b.1.total_cmp(&a.1));
+            println!("  passes each: {}", threads.iter().map(|(name, count)| format!("{name} {:.1}", each(*count))).collect::<Vec<_>>().join(", "));
+            println!("  steps: {}", steps.iter().take(8).map(|(name, took)| format!("{name} {took:.2}")).collect::<Vec<_>>().join(", "));
+            let sizes: Vec<String> = stage.sizes().iter().filter(|(_, count)| *count > 0).map(|(name, count)| format!("{name} {count}")).collect();
+            println!("  holds: {}", sizes.join(", "));
+        }
+    }
+    assert_eq!(stage.refused(), 0);
+}

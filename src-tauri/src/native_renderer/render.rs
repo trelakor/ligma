@@ -1282,6 +1282,11 @@ const LEVELS_COMING: usize = 1;
 /// drawn again for what changed anyway, as zooming out shows them, and as
 /// they were before images came they'd show the file as it was opening
 const FAR_EVERY: Duration = Duration::from_secs(2);
+/// How long after an edit out of view the levels standing in as the view
+/// zooms out are drawn again for it, and how long at most while more come, as
+/// others work in the file
+const UNSEEN_QUIET: Duration = Duration::from_secs(2);
+const UNSEEN_MOST: Duration = Duration::from_secs(10);
 
 /// What changes in a kept scene other than edits, images coming in and the
 /// like, builds it again no sooner than this after it was built, as they
@@ -2409,6 +2414,11 @@ pub struct Painter {
     /// When the furthest level's tiles were last drawn again for what
     /// changed
     far_redrawn: Instant,
+    /// When the first and the last edits out of view came that the levels
+    /// standing in are yet to be drawn again for
+    unseen: Option<(Instant, Instant)>,
+    /// Those levels are all there's left to draw, once that's due
+    only_unseen: bool,
     vello_starting: Option<std::sync::mpsc::Receiver<Result<super::vello::Vello, String>>>,
     /// When it's to be started again, as it didn't
     vello_again: Option<Instant>,
@@ -2799,6 +2809,8 @@ impl Painter {
             image_came_at: Instant::now(),
             levels_begun: false,
             far_redrawn: Instant::now(),
+            unseen: None,
+            only_unseen: false,
             vello_starting,
             vello_again: None,
             vello_uses: Default::default(),
@@ -3191,6 +3203,7 @@ impl Painter {
             // takes a while, and again with what's drawn
             self.dirty = false;
             self.publish();
+            self.only_unseen = false;
             next = self.fill();
             // With tiles it's done with meanwhile, there may be more to draw
             if self.settle_drawn() {
@@ -3198,7 +3211,7 @@ impl Painter {
             } else if !self.drawn_tiles.is_empty() {
                 next = Some(next.map_or(UNCHECKED_LOOK, |next| next.min(UNCHECKED_LOOK)));
             }
-            self.unfinished = next.is_some();
+            self.unfinished = next.is_some() && !(self.only_unseen && self.drawn_tiles.is_empty());
             // With nothing more to draw at once, or more changes to take in
             // first, the whole view Vello drew last is shown once it's drawn
             if (next != Some(Duration::ZERO) || enough) && self.unchecked.is_some() && !self.unchecked_busy() {
@@ -4410,9 +4423,11 @@ impl Painter {
             let shown = self.shown_tiles();
             self.tiles.keys().filter(|key| !self.is_blank(key)).filter(|key| Some(key.px) == furthest || keep.contains(key) || spare.contains(key) || shown.contains(key)).count() >= self.most_tiles
         };
+        let unseen_wait = self.unseen.map_or(Duration::ZERO, |(first, last)| UNSEEN_QUIET.saturating_sub(last.elapsed()).min(UNSEEN_MOST.saturating_sub(first.elapsed())));
+        let unseen = |tiles: &IdMap<TileKey, Tile>, key: &TileKey| !unseen_wait.is_zero() && tiles.get(key).is_some_and(|tile| tile.stale);
         let ahead_missing: Vec<TileKey> = if full { Vec::new() } else { ahead.iter().copied().filter(|key| !ready(&self.tiles, key)).collect() };
-        let between_missing: Vec<TileKey> = if full || zooming || self.moved.elapsed() < PAN_STILL { Vec::new() } else { levels.iter().copied().filter(|key| !ready(&self.tiles, key)).collect() };
-        let between_waits = !full && !zooming && levels.iter().any(|key| !ready(&self.tiles, key));
+        let between_missing: Vec<TileKey> = if full || zooming || self.moved.elapsed() < PAN_STILL { Vec::new() } else { levels.iter().copied().filter(|key| !ready(&self.tiles, key) && !unseen(&self.tiles, key)).collect() };
+        let between_waits = !full && !zooming && levels.iter().any(|key| !ready(&self.tiles, key) && !unseen(&self.tiles, key));
         let images_quiet = self.image_came_at.elapsed() >= IMAGES_QUIET || self.far_redrawn.elapsed() >= FAR_EVERY;
         // The furthest level changes as the zoom goes out, past which the
         // one there is stands in till it's still
@@ -4421,14 +4436,14 @@ impl Painter {
             // One there that's out of date waits till images stop coming
             // in, as a file opens, and the view's still, as each takes long
             // and stands in only while the zoom goes out
-            false => far.iter().copied().filter(|key| !ready(&self.tiles, key) && (!self.tiles.contains_key(key) || (images_quiet && self.moved.elapsed() >= VELLO_STILL))).collect(),
+            false => far.iter().copied().filter(|key| !ready(&self.tiles, key) && !unseen(&self.tiles, key) && (!self.tiles.contains_key(key) || (images_quiet && self.moved.elapsed() >= VELLO_STILL))).collect(),
         };
         // The furthest drawn while the zoom changed is drawn again exactly
         // once it's been still a while, as is one out of date, as units of
         // other levels standing in for its own can look wrong
         let far_rough: Vec<TileKey> = match zooming || !images_quiet || self.moved.elapsed() < VELLO_STILL {
             true => Vec::new(),
-            false => far.iter().copied().filter(|key| self.tiles.get(key).is_some_and(|tile| !tile.exact)).collect(),
+            false => far.iter().copied().filter(|key| self.tiles.get(key).is_some_and(|tile| !tile.exact) && !unseen(&self.tiles, key)).collect(),
         };
         // While the view moves, tiles it doesn't show yet take the GPU at
         // most half the time, as the browser drawing Figma's frames shares
@@ -4484,6 +4499,11 @@ impl Painter {
         if left_out {
             return Some(IMAGES_QUIET.saturating_sub(self.image_came_at.elapsed()).max(Duration::from_millis(1)));
         }
+        if far.iter().chain(&levels).any(|key| unseen(&self.tiles, key)) {
+            self.only_unseen = true;
+            return Some(unseen_wait);
+        }
+        self.unseen = None;
         // Back once images stop coming in, for those waiting on that
         let rough = far.iter().any(|key| self.tiles.get(key).is_some_and(|tile| !tile.exact));
         if far.iter().any(|key| !ready(&self.tiles, key)) || rough {
@@ -8563,6 +8583,12 @@ impl Painter {
                 areas.iter().any(|area| Rect::intersects2(area, &view))
             });
             let panning = self.moved.elapsed() < PAN_STILL;
+            if seen {
+                self.unseen = None;
+            } else if !areas.is_empty() {
+                let now = Instant::now();
+                self.unseen = Some((self.unseen.map_or(now, |(first, _)| first), now));
+            }
             if !areas.is_empty() && seen && !panning {
                 if self.since_edit() >= EDITING {
                     self.changing.clear();

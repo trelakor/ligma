@@ -23,6 +23,7 @@ mod lost;
 mod memory;
 mod moving;
 mod opening;
+mod others;
 mod overlays;
 mod page;
 mod picture;
