@@ -1054,6 +1054,22 @@ const GIVE_BACK_TIMES: usize = 8;
 /// What's as good as all that was free
 const GIVEN: usize = 4 << 20;
 
+/// `give_back` on a thread of its own, which NVIDIA's driver gives Windows
+/// back what its own heap has had free for a second as it ends, and else not
+/// at rest
+fn give_heaps_back() {
+    #[cfg(test)]
+    GIVEN_BACK.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let _ = std::thread::Builder::new().name("ligma heaps".into()).spawn(|| {
+        give_back();
+        std::thread::sleep(Duration::from_millis(1200));
+    });
+}
+
+/// How much more the process has to take since for that to be worth doing
+/// again while the view's still, though what it shows is drawn now and then
+const MORE_TAKEN: usize = 32 << 20;
+
 /// What the process has to itself
 fn private() -> usize {
     use windows::Win32::System::{ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX}, Threading::GetCurrentProcess};
@@ -1062,6 +1078,10 @@ fn private() -> usize {
     let _ = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut held).cast(), size) };
     held.PrivateUsage
 }
+
+/// How many times what's free of the heaps was given back
+#[cfg(test)]
+pub static GIVEN_BACK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// How many more times it's as if Windows did nothing when asked
 #[cfg(test)]
@@ -2426,6 +2446,9 @@ pub struct Painter {
     /// moved, and since an image last came, which it's been since `came`
     fitted_still: bool,
     came: Instant,
+    /// When what the process takes was last seen, and the least it's been
+    /// since what's free of the heaps was given back
+    heaps_seen: (Instant, Option<usize>),
     freed: bool,
     /// Asleep since the view last moved, with no tiles' textures to spare
     asleep: bool,
@@ -2773,6 +2796,7 @@ impl Painter {
             refitted: true,
             fitted_still: true,
             came: Instant::now(),
+            heaps_seen: (Instant::now(), None),
             freed: true,
             asleep: false,
             checker: skia_safe::RuntimeEffect::make_for_shader(CHECKER, None)
@@ -3142,6 +3166,18 @@ impl Painter {
                 self.fit_images_to(0, false);
                 self.requests.uploads.rest();
                 self.update_memory();
+            }
+            // As is what's free of the heap and the driver's, once since it
+            // moved, then once more's taken, drawn or only taken in
+            if !self.unfinished && self.moved.elapsed().min(self.came.elapsed()).min(self.heaps_seen.0.elapsed()) > FREE_AFTER {
+                let (seen, least) = self.heaps_seen;
+                let now = private();
+                let give = seen < self.moved.max(self.came) || least.is_some_and(|least| now > least + MORE_TAKEN);
+                if give {
+                    give_heaps_back();
+                }
+                // What's left is known the next time
+                self.heaps_seen = (Instant::now(), if give { None } else { Some(least.map_or(now, |least| least.min(now))) });
             }
             // Where the time went while frames waited on this thread
             if let Some((took, steps)) = super::span::end(SLOW_STEP, idle) {
@@ -8517,15 +8553,11 @@ impl Painter {
         super::pool::later(move || {
             drop(fragments);
             super::vello::pack_simple();
-            let _ = std::thread::Builder::new().name("ligma heaps".into()).spawn(|| {
-                give_back();
-                // NVIDIA's driver gives Windows back what its own heap has had
-                // free for a second as a thread ends, and else not at rest
-                std::thread::sleep(Duration::from_millis(1200));
-            });
+            give_heaps_back();
         });
         self.spare.retain(|tex| Arc::strong_count(tex) > 1);
         self.asleep = true;
+        self.heaps_seen = (Instant::now(), None);
     }
 
     /// Gives back the GPU memory an offscreen render took, whole views drawn

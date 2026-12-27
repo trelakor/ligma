@@ -1581,6 +1581,64 @@ fn no_spares_asleep() {
     });
 }
 
+/// So is it in a file others edit, drawn again every few seconds, which never
+/// sleeps for as long as they do
+#[test]
+fn heap_given_back_edited() {
+    let test = "memory::heap_given_back_edited";
+    let look = Look { size: (1600, 1000), ..super::scenes::first("dense") };
+    let free = || {
+        let [_, used, committed] = super::heap::heaps();
+        committed.saturating_sub(used) >> 10
+    };
+    open("scenes/dense", true, |open| {
+        let stage = open.start(look);
+        stage.still();
+        // Of edits a second apart, and how many times it was given back
+        let edited = |stage: &mut super::Stage, seconds: usize| {
+            let before = super::super::GIVEN_BACK.load(Ordering::SeqCst);
+            for _ in 0..seconds {
+                stage.later(Duration::from_secs(1));
+                stage.soil(look, &[[2.0, 2.0, 16.0, 16.0]]);
+                stage.still();
+            }
+            std::thread::sleep(Duration::from_millis(500));
+            super::super::GIVEN_BACK.load(Ordering::SeqCst) - before
+        };
+        // The driver's is each time the view's moved, however little of ours
+        // is free
+        let moved = edited(stage, 45);
+        // It's given back within seconds, here minutes of edits
+        std::thread::sleep(Duration::from_secs(6));
+        let moved = moved + edited(stage, 45);
+        assert!(moved == 1, "{test}: given back {moved} times once the view moved");
+        // As files being opened let go of, till Windows has kept enough of it
+        for _ in 0..60 {
+            if free() > 64 << 10 {
+                break;
+            }
+            std::thread::scope(|scope| {
+                let made: Vec<_> = (0..8).map(|thread| scope.spawn(move || (0..12000).map(|at| vec![1u8; 200 + (at * 7919 + thread) % 9000]).collect::<Vec<_>>())).collect();
+                let made: Vec<_> = made.into_iter().map(|made| made.join().unwrap()).collect();
+                drop(made);
+            });
+        }
+        let before = free();
+        edited(stage, 60);
+        let since = Instant::now();
+        while since.elapsed() < Duration::from_secs(8) && free() > before / 2 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let after = free();
+        println!("{test}: {before} KB of the heap free, then {after} after a minute of edits");
+        assert!(after <= before / 2, "{test}: {after} KB of the heap free after a minute of edits, of {before}");
+        // What it can't give back isn't asked for over and over
+        std::thread::sleep(Duration::from_secs(6));
+        let more = edited(stage, 90);
+        assert!(more == 0, "{test}: asked for {more} times more with nothing more taken");
+    });
+}
+
 /// Turned off, what's free of the heap is given back too, as nothing draws
 /// that would do so asleep
 #[test]
