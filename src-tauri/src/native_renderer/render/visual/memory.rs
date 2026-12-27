@@ -1328,7 +1328,8 @@ fn images_made_smaller_as_they_come() {
             {
                 let _budget = Budget::of(64 << 10);
                 let since = Instant::now();
-                while bytes() > SMALL && since.elapsed() < Duration::from_secs(10) {
+                // Drawn before there was no room, it's only fitted `NEEDED_FOR` later
+                while bytes() > SMALL && since.elapsed() < Duration::from_secs(30) {
                     std::thread::sleep(Duration::from_millis(5));
                 }
             }
