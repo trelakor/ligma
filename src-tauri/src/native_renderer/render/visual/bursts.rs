@@ -3,14 +3,14 @@
 //! pages of a file switched between before they've loaded
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::super::super::present::SHOWN;
+use super::super::super::present::{SHOWN, WHOLE_BY};
 use super::super::super::rt::Value;
-use super::super::SLICE_IN_TEST;
+use super::super::{SLICE_IN_TEST, VELLO_PACE};
 use super::editing::{boxed, path_of, set_geometry};
 use super::memory::gpu_used;
 use super::page::{Fields, Page};
@@ -46,7 +46,7 @@ struct Cards {
 }
 
 impl Cards {
-    fn new() -> Cards {
+    pub(super) fn new() -> Cards {
         let fixture = Fixture::open(&data().join("scenes/images.zip"));
         let hashes: Vec<Vec<u8>> = fixture.hashes().filter(|hash| hash.len() == 40).map(|hash| (0..20).map(|at| u8::from_str_radix(&hash[at * 2..at * 2 + 2], 16).unwrap()).collect()).collect();
         let mut page = Page::read(&fixture.frames[0]);
@@ -80,7 +80,7 @@ impl Cards {
 
     /// `count` cards in a group, the first in row `row`, with photos numbered
     /// from `number`
-    fn group(&mut self, count: usize, row: usize, color: [f32; 3], number: usize) -> u32 {
+    pub(super) fn group(&mut self, count: usize, row: usize, color: [f32; 3], number: usize) -> u32 {
         let paint = self.page.paint(self.solid, color);
         let cards: Vec<Value> = (0..count)
             .map(|index| {
@@ -97,7 +97,7 @@ impl Cards {
     }
 
     /// The page with these groups on it
-    fn show(&mut self, groups: &[u32]) {
+    pub(super) fn show(&mut self, groups: &[u32]) {
         self.page.root = self.page.add("GROUP", vec![("childIndices", Value::Array(groups.iter().map(|&id| Value::Uint(id)).collect()))]);
     }
 }
@@ -124,8 +124,10 @@ fn edge(index: usize, row: usize, look: &super::super::View, size: (u32, u32)) -
 }
 
 /// 200 photos pasted, then swapped for others on cards of another color, as the
-/// view pans: no card shown goes again, all are swapped at once, and where it
-/// ends is as if opened like that
+/// view pans: no card shown goes again, all those shown are swapped at once,
+/// and where it ends is as if opened like that. Those new to the view come as
+/// swapped before the rest, as there's nothing else of them to show, till all
+/// the view's drawn like that
 #[test]
 fn photos_pasted_and_swapped_while_panning() {
     let test = "bursts::photos_pasted_and_swapped_while_panning";
@@ -148,8 +150,12 @@ fn photos_pasted_and_swapped_while_panning() {
     let mut next = photos.into_iter();
     let outline = cards.outlines[0];
     let swap = cards.page.edit(&fills, |_, _, node| node.set_paint(if path_of(node) == outline { blue } else { next.next().unwrap() }));
-    for (name, pace) in [("as fast as they come", 0), ("slowly", 10)] {
+    let slow = [23, 26, 29, 32, 36, 40].map(|step| (format!("drawn slowly, swapped at {step}"), 0, 25, step));
+    let rounds = [("as fast as they come".to_string(), 0, 0, 55), ("slowly".to_string(), 10, 0, 55)].into_iter().chain(slow);
+    for (name, pace, drawing, swapped_at) in rounds {
+        let name = &name[..];
         PACE.store(pace, Ordering::Relaxed);
+        VELLO_PACE.store(drawing, Ordering::Relaxed);
         stage.forget();
         stage.tab(name).send(&first, |header| look.put(header));
         stage.still();
@@ -162,7 +168,7 @@ fn photos_pasted_and_swapped_while_panning() {
                         stage.send(&paste, |header| at(step).put(header));
                         sent.borrow_mut().0 = stage.sent();
                     }
-                    55 => {
+                    _ if step == swapped_at => {
                         stage.send(&swap, |header| at(step).put(header));
                         sent.borrow_mut().1 = stage.sent();
                     }
@@ -172,6 +178,9 @@ fn photos_pasted_and_swapped_while_panning() {
             }
         };
         let (mut frames, mut late, mut half, mut had, mut wrong) = (0, 0, 0, vec![0; PASTED], Vec::new());
+        // Frames with both, by which of those at that frame of Figma's it was
+        let (mut nth, mut both, mut behind): (HashMap<u64, usize>, Vec<(u64, usize)>, Vec<(u64, usize)>) = Default::default();
+        WHOLE_BY.lock().unwrap().replace(Vec::new());
         stage.watch(act, |shown| {
             let Some((seq, view, picture)) = shown else { fail(test, &[], &format!("{name}: the window showed nothing")) };
             frames += 1;
@@ -187,9 +196,17 @@ fn photos_pasted_and_swapped_while_panning() {
             // been shown stays, and what's swapped is, all at once
             half += usize::from(green > 0 && green < cards.len());
             let back = cards.iter().filter(|(index, is)| *is < had[*index]).count();
+            let changed = cards.iter().filter(|(index, is)| *is == 2 && had[*index] == 1).count();
             cards.iter().for_each(|&(index, is)| had[index] = is);
-            if back > 0 || green > 0 && blue > 0 {
-                wrong.push(format!("frame {seq} had {green} pasted and {blue} swapped of {}, {back} as they were before", cards.len()));
+            let at = *nth.entry(seq).and_modify(|nth| *nth += 1).or_default();
+            if green > 0 && blue > 0 {
+                both.push((seq, at));
+            }
+            if seq >= swap && swap > 0 && (green > 0 || blue == 0) {
+                behind.push((seq, at));
+            }
+            if back > 0 || green > 0 && changed > 0 {
+                wrong.push(format!("frame {seq} had {green} pasted and {blue} swapped of {}, {changed} of them shown as pasted before, {back} as they were before", cards.len()));
                 if wrong.len() == 1 {
                     super::left(&format!("{test} {name}"), &[("shown", &picture)], &wrong[0]);
                 }
@@ -197,7 +214,21 @@ fn photos_pasted_and_swapped_while_panning() {
             late += usize::from(seq >= paste && green + blue == 0 || seq >= swap && blue == 0);
             false
         });
-        println!("{test} {name}: {frames} frames, {late} of them behind the edits, {half} with part of the paste");
+        let mut whole: HashMap<u64, Vec<(u64, usize)>> = HashMap::new();
+        WHOLE_BY.lock().unwrap().take().unwrap_or_default().into_iter().for_each(|(seq, by, tiles)| whole.entry(seq).or_default().push((by, tiles)));
+        let of = |(seq, at): &(u64, usize)| whole.get(seq).and_then(|by| by.get(*at)).copied();
+        // Whatever photos come meanwhile, which the others waited for
+        let tiles: Vec<usize> = behind.iter().filter_map(of).map(|(_, tiles)| tiles).collect();
+        let waited = tiles.iter().max().zip(tiles.iter().min()).map_or(0, |(last, first)| last - first);
+        let swapped = sent.borrow().1;
+        let past: Vec<u64> = both.iter().filter(|one| of(one).is_some_and(|(by, _)| by >= swapped)).map(|(seq, _)| *seq).collect();
+        println!("{test} {name}: {frames} frames, {late} of them behind the edits, {half} with part of the paste, {} with what's new to the view swapped before the rest, all swapped after {waited} tiles", both.len());
+        if waited > 8 {
+            wrong.push(format!("all of it was swapped only {waited} tiles after the first frame that should have been"));
+        }
+        if !past.is_empty() {
+            wrong.push(format!("frames {past:?} had only what's new to the view swapped, though all of it was drawn like that"));
+        }
         let shown = stage.still();
         let last = at(90);
         stage.tab(&format!("{name} opened")).send(&cards.page.clone().whole(), |header| last.put(header));
@@ -205,6 +236,7 @@ fn photos_pasted_and_swapped_while_panning() {
         assert!(wrong.is_empty(), "{test} {name}:\n{}", wrong.join("\n"));
     }
     PACE.store(0, Ordering::Relaxed);
+    VELLO_PACE.store(0, Ordering::Relaxed);
 }
 
 /// How long the window stands still as that's done: timings, for `--quiet`
@@ -457,7 +489,10 @@ fn pages_switched_as_they_load() {
             if own == edges.len() {
                 there = of;
             }
-            if !still && others > 0 || own > 0 && own < edges.len() {
+            // Drawn slower than a view waits for what's new to it, what there
+            // is of the page shows, till all of it has
+            let part = super::software() && others == 0 && there < of;
+            if !still && others > 0 || own > 0 && own < edges.len() && !part {
                 wrong.push(format!("{name}: frame {seq} had {own} of its own page's cards and {others} of the other's, of {}", edges.len()));
                 super::left(&format!("{test} {name}"), &[("shown", &picture)], wrong.last().unwrap());
             }
@@ -471,7 +506,8 @@ fn pages_switched_as_they_load() {
         let last_own = after.iter().rposition(|number| *number > 1000).map_or(0, |at| at + 1);
         let others = after[..last_own].iter().filter(|number| **number <= 1000).count();
         println!("{test} {name}: {looked} frames, {} photos had, {} since the last page was shown, {others} of them of the page left", decoded.len(), after.len());
-        if others > 2 {
+        // More come in a pass where each takes as long as on the processor
+        if others > if super::software() { 16 } else { 2 } {
             wrong.push(format!("{name}: {others} photos of the page left were had among those of the one shown"));
         }
         stage.tab(&format!("{name} opened")).send(&page.whole(), |header| look.put(header));

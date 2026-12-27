@@ -1261,6 +1261,10 @@ pub struct Partway {
     /// What it found, and when, none where it was all drawn at once
     pub found: Option<(Arc<Snapshot>, Instant)>,
 }
+/// Of each presented, the frame of Figma's it's at, and the latest the GPU had
+/// drawn all of the view as of, and the tiles drawn by then
+#[cfg(test)]
+pub static WHOLE_BY: Mutex<Option<Vec<(u64, u64, usize)>>> = Mutex::new(None);
 /// The serial of the last drawn to be presented
 #[cfg(test)]
 pub static HANDED_OVER: AtomicU64 = AtomicU64::new(0);
@@ -2284,6 +2288,8 @@ impl Screen {
         // view moves on over this, all of it as it was a moment before,
         // rather than standing still till the render thread fills them
         let mut complete: Option<Arc<Snapshot>> = None;
+        #[cfg(test)]
+        let mut whole_by = 0;
         let mut complete_view: Option<View> = None;
         // The last shown whole of the tabs shown before, and their views,
         // shown the moment one's back till it's drawn again, not nothing
@@ -2357,6 +2363,10 @@ impl Screen {
             let clean = hub.clean.lock().unwrap().clone();
             if let Some(clean) = clean.filter(|clean| current_clean.as_ref().is_none_or(|had| had.serial != clean.serial) && clean.drawn()) {
                 current_clean = Some(clean);
+            }
+            #[cfg(test)]
+            if let Some(clean) = &current_clean {
+                whole_by = clean.seq;
             }
             // Of no use once something later's shown
             if current_clean.as_ref().is_some_and(|clean| complete.as_ref().is_some_and(|complete| complete.edits > clean.edits || complete.serial == clean.serial)) {
@@ -2612,6 +2622,8 @@ impl Screen {
             }
             PATH.store(path, Ordering::Relaxed);
             drop(choosing);
+            #[cfg(test)]
+            WHOLE_BY.lock().unwrap().iter_mut().for_each(|shown| shown.push((seq, whole_by, super::render::TILES_DRAWN[0].load(Ordering::Relaxed))));
             self.frame(&source, &pieces, &view, overlay.as_ref(), seq, gate.map(|gate| (&*hub, gate)));
             complete_view = Some(view.clone());
             room = false;

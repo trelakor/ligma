@@ -913,6 +913,10 @@ const BLANK_TILES: usize = 512;
 /// Whether it's always past its budget of GPU memory
 #[cfg(test)]
 static PRESSED_IN_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How much longer each of Vello's views takes, in ms, as where the computer's
+/// slow or busy, with a tile in each, as where they draw a lot
+#[cfg(test)]
+static VELLO_PACE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Has Vello stop, as after an error, with the next tiles it draws not yet
 /// checked
 #[cfg(test)]
@@ -929,7 +933,7 @@ static WHOLES_IN_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// Tiles Vello's drawn, and of those at the level the view's drawn at the ones
 /// let go of and drawn again
 #[cfg(test)]
-static TILES_DRAWN: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
+pub(super) static TILES_DRAWN: [std::sync::atomic::AtomicUsize; 2] = [const { std::sync::atomic::AtomicUsize::new(0) }; 2];
 /// When Vello began drawing tiles, and at which level, while a test watches
 #[cfg(test)]
 static LEVELS_DRAWN: std::sync::Mutex<Option<Vec<(Instant, f32)>>> = std::sync::Mutex::new(None);
@@ -1915,6 +1919,7 @@ struct DrawnTile {
     seen: bool,
     dirt: Vec<Rect>,
     draft: bool,
+    photos: bool,
     soft: Vec<Rect>,
     resized: Vec<Rect>,
     coarse: Coarse,
@@ -1932,7 +1937,7 @@ impl Coarse {
 
 impl DrawnTile {
     fn new(key: TileKey, tex: Arc<Tex>) -> DrawnTile {
-        DrawnTile { key, tex, stale: false, seen: false, dirt: Vec::new(), draft: false, soft: Vec::new(), resized: Vec::new(), coarse: Coarse::default(), #[cfg(test)] drew: Vec::new() }
+        DrawnTile { key, tex, stale: false, seen: false, dirt: Vec::new(), draft: false, photos: false, soft: Vec::new(), resized: Vec::new(), coarse: Coarse::default(), #[cfg(test)] drew: Vec::new() }
     }
 }
 
@@ -1959,6 +1964,8 @@ struct Tile {
     /// drawn before images in it came sharper. One the view itself needs is
     /// drawn again in full
     draft: bool,
+    /// Only as photos it was drawn without came since, not sharper ones
+    photos: bool,
     /// Where images in it came sharper, in units. All of it if none's noted
     soft: Vec<Rect>,
     /// Where images in it were swapped for other sizes, in units, drawn from
@@ -2695,6 +2702,9 @@ pub struct Painter {
     /// changed unless `units_rebuilt`, and where each unit's mark is in
     /// `checked`
     touched: Vec<(usize, bool)>,
+    /// Of those, the ones that changed only as photos they drew without came,
+    /// and those that changed otherwise too, which aren't
+    photos_came: super::rt::IdMap<(usize, bool), bool>,
     units_rebuilt: bool,
     checked_at: super::rt::IdMap<(usize, bool), usize>,
     /// Whether `pictures`, `thumbs`, `rasters`, `image_units`, `versions`
@@ -2718,6 +2728,10 @@ pub struct Painter {
 /// hash of its version and where it's placed (see `Painter::mark`), and
 /// when an image it drew last came sharper
 type Mark = ((usize, bool), [u32; 4], u64, u64);
+
+/// The zoom what draws a photo it had none of is drawn otherwise from, see
+/// `Painter::sharpen`: any
+const PHOTO_CAME: f32 = f32::NEG_INFINITY;
 
 /// Lets go of what `map` has of the units `gone`, each looked for where
 /// they're few, as going through it all for one took longer than the rest of
@@ -2947,6 +2961,7 @@ impl Painter {
             checked_revision: 0,
             checked: Vec::new(),
             touched: Vec::new(),
+            photos_came: Default::default(),
             units_rebuilt: true,
             checked_at: Default::default(),
             slot_strays: false,
@@ -4358,7 +4373,12 @@ impl Painter {
         // Where there's no tile at all first, nearest the middle first, then
         // those out of date or drawn roughly, which frames show meanwhile, so
         // the edge a pan uncovers isn't left blank behind them
-        let (mut missing, stale): (Vec<TileKey>, Vec<TileKey>) = here.iter().copied().filter(|key| !ready(&self.tiles, key)).partition(|key| !self.tiles.contains_key(key));
+        let (mut missing, mut stale): (Vec<TileKey>, Vec<TileKey>) = here.iter().copied().filter(|key| !ready(&self.tiles, key)).partition(|key| !self.tiles.contains_key(key));
+        // What changed goes before images that came, as with them coming one
+        // after another, the tile nearest the middle was drawn again for
+        // each, and an edit wasn't shown till they'd all come. The rest stay
+        // in order, as what's drawn from another corner is rounded otherwise
+        stale.sort_by_key(|key| self.tiles.get(key).is_some_and(|tile| tile.exact && !tile.stale));
         missing.extend(stale);
         // Drawn from the fraction of a pixel the view is at, it's sharper
         // than tiles moved there
@@ -4541,7 +4561,7 @@ impl Painter {
         }
         // Wrapped once, as Skia keeps track of a texture's state by the wrap
         let Some((tex, image)) = self.blank.clone() else { return false };
-        self.put_tile(key, Tile { image, tex, used: self.frame, counts: Counts::default(), stale: false, dirt: Vec::new(), seen: false, exact: true, draft: false, soft: Vec::new(), resized: Vec::new(), coarse: Coarse::default(), #[cfg(test)] drew: Vec::new(), vello: true, drawn: 0 });
+        self.put_tile(key, Tile { image, tex, used: self.frame, counts: Counts::default(), stale: false, dirt: Vec::new(), seen: false, exact: true, draft: false, photos: false, soft: Vec::new(), resized: Vec::new(), coarse: Coarse::default(), #[cfg(test)] drew: Vec::new(), vello: true, drawn: 0 });
         self.drew = true;
         self.dirty = true;
         true
@@ -4711,15 +4731,15 @@ impl Painter {
     /// small part of it, over a copy of it as it was: only the units over
     /// that part are drawn, where drawing all of it again after an edit took
     /// a tile of a level far out, with the whole page in it, a tenth of a
-    /// second, which the next edit waited for. In a target no bigger than
+    /// second, which the next edit waited for. So with a photo that came. In a target no bigger than
     /// that, which takes a fraction of `parts_of` in one of whole tiles. None
     /// where it's drawn otherwise
     fn patch_tile(&mut self, key: TileKey) -> Option<Result<(), (TileKey, String)>> {
-        let tile = self.tiles.get(&key).filter(|tile| tile.stale && tile.vello && tile.exact && !tile.draft && !tile.dirt.is_empty() && tile.coarse.at.is_empty())?;
+        let tile = self.tiles.get(&key).filter(|tile| (tile.stale || tile.draft) && tile.vello && tile.exact && (!tile.draft || tile.photos && !tile.soft.is_empty()) && !(tile.stale && tile.dirt.is_empty()) && tile.coarse.at.is_empty())?;
         let px = key.px();
         let (x0, y0) = (key.x * TILE, key.y * TILE);
         let mut part: Option<skia_safe::IRect> = None;
-        for area in &tile.dirt {
+        for area in tile.dirt.iter().filter(|_| tile.stale).chain(tile.soft.iter().filter(|_| tile.draft)) {
             let at = skia_safe::IRect::from_ltrb(
                 (area.left * px).floor() as i32 - x0 - PATCH_EDGE,
                 (area.top * px).floor() as i32 - y0 - PATCH_EDGE,
@@ -4991,13 +5011,13 @@ impl Painter {
         for drawn_tile in drawn.tiles {
             #[cfg(test)]
             let drew = drawn_tile.drew;
-            let DrawnTile { key, tex, stale, seen, dirt, draft, soft, resized, coarse, .. } = drawn_tile;
+            let DrawnTile { key, tex, stale, seen, dirt, draft, photos, soft, resized, coarse, .. } = drawn_tile;
             let Some(image) = gpu::images::borrow_texture_from(&mut self.gpu.context, &tex.backend(), SurfaceOrigin::TopLeft, ColorType::RGBA8888, AlphaType::Premul, None) else {
                 self.retire(tex);
                 continue;
             };
             self.vello_cant.remove(&key);
-            self.put_tile(key, Tile { image, tex, used: self.frame, counts: drawn.counts, stale, dirt, seen, exact, draft, soft, resized, coarse, #[cfg(test)] drew, vello: true, drawn: 0 });
+            self.put_tile(key, Tile { image, tex, used: self.frame, counts: drawn.counts, stale, dirt, seen, exact, draft, photos, soft, resized, coarse, #[cfg(test)] drew, vello: true, drawn: 0 });
         }
         self.drew = true;
         self.dirty = true;
@@ -5059,7 +5079,10 @@ impl Painter {
             }
         }
         wanted[cell(0, 0)] = true;
-        if wanted.iter().filter(|&&wanted| wanted).count() == 1 {
+        let alone = wanted.iter().filter(|&&wanted| wanted).count() == 1;
+        #[cfg(test)]
+        let alone = alone || VELLO_PACE.load(std::sync::atomic::Ordering::Relaxed) > 0;
+        if alone {
             return vec![first];
         }
         let column = |at: f32| tiles_from(at, px, first.x);
@@ -5433,6 +5456,8 @@ impl Painter {
     #[allow(clippy::too_many_arguments)]
     fn vello_render_at(&mut self, left: i32, top: i32, phase: (f32, f32), w: i32, h: i32, px: f32, reach: Rect, budget: Option<Duration>, copy: bool, kept: Option<(super::vello::Kept, i32, i32)>) -> Result<(Arc<Tex>, Counts, String, bool), String> {
         let _span = super::span::span("vello render at");
+        #[cfg(test)]
+        std::thread::sleep(Duration::from_millis(VELLO_PACE.load(std::sync::atomic::Ordering::Relaxed)));
         let started = Instant::now();
         let Some(mut vello) = self.vello.take() else { return Err("no Vello".into()) };
         let _ = self.gpu.context.flush_and_submit();
@@ -7630,7 +7655,7 @@ impl Painter {
                     !scene.changed(id, &changed)
                 });
                 self.kit.forget_patterns(None);
-                self.bump(changed_units);
+                self.bump(changed_units, false);
                 trace(|| format!("changes touched={} areas={}", touched.len(), areas.len()));
                 self.drop_tiles(&areas);
                 stats().lock().unwrap().nodes = self.scene.live_nodes();
@@ -7976,6 +8001,7 @@ impl Painter {
         let sharper = !key.starts_with(RENDER) && !key.starts_with(EFFECT) && self.images.get(&key).is_some_and(|kept| !kept.stale && kept.area == img.area);
         // Made smaller, from what's here or had again, all that's drawn stays
         // as it is, drawn with it as big or bigger
+        let photo = !key.starts_with(RENDER) && !key.starts_with(EFFECT) && !self.images.contains_key(&key);
         let smaller = self.for_next.remove(&key) || sharper && (!upload || self.images.get(&key).is_some_and(|kept| kept.image.width() > img.image.width()));
         if smaller {
             self.note_resized(&key);
@@ -7992,7 +8018,7 @@ impl Painter {
                 self.revision += 1;
             }
         } else {
-            self.bump(drew.into_keys());
+            self.bump(drew.into_keys(), photo);
         }
         let pictures_span = super::span::span("pictures with it");
         let waiting: Vec<(usize, bool, i32, bool)> =
@@ -8048,7 +8074,10 @@ impl Painter {
         self.fitted_still = false;
         {
             let _span = super::span::span("drop tiles");
-            self.drop_tiles(&areas);
+            match photo {
+                true => self.sharpen(&areas.iter().map(|area| (*area, PHOTO_CAME)).collect::<Vec<_>>()),
+                false => self.drop_tiles(&areas),
+            }
         }
         if couldnt {
             self.effects_again_on(&key);
@@ -8420,7 +8449,7 @@ impl Painter {
                     });
                 self.drop_tiles(drawn.as_slice());
             }
-            self.bump(blending);
+            self.bump(blending, false);
         }
         if same {
             trace(|| format!("frame {} mode={} new=0 applied={applied_ms:.1}ms units={} areas=0", frame.header.seq, frame.header.mode, self.units.len()));
@@ -9605,9 +9634,11 @@ impl Painter {
         }
     }
 
-    /// What units `keys` draw changed, though they're the same units
-    fn bump(&mut self, keys: impl IntoIterator<Item = (usize, bool)>) {
+    /// What units `keys` draw changed, though they're the same units, or a
+    /// `photo` they drew without came
+    fn bump(&mut self, keys: impl IntoIterator<Item = (usize, bool)>, photo: bool) {
         for key in keys {
+            *self.photos_came.entry(key).or_insert(true) &= photo;
             self.version_next += 1;
             self.versions.insert(key, self.version_next);
             self.touched.push(key);
@@ -9635,7 +9666,14 @@ impl Painter {
         // each, a millisecond a pass
         let touched = std::mem::take(&mut self.touched);
         let from = std::mem::take(&mut self.sharper_from);
-        let from = |key: &(usize, bool)| from.get(key).copied().unwrap_or(0.0);
+        let photos = std::mem::take(&mut self.photos_came);
+        // Where a unit's drawn only with photos that came or came sharper
+        // since, the zoom it's drawn otherwise from
+        let from = |old: &Mark, mark: &Mark| match old.1 == mark.1 {
+            true if old.2 == mark.2 => Some(from.get(&mark.0).copied().unwrap_or(0.0)),
+            true if photos.get(&mark.0) == Some(&true) => Some(PHOTO_CAME),
+            _ => None,
+        };
         let rebuilt = std::mem::take(&mut self.units_rebuilt) || self.checked.len() != self.units.len();
         // Made again, only those between the ones left as they were at either
         // end are compared otherwise, see `rebuild_units`
@@ -9659,8 +9697,8 @@ impl Painter {
                 if *old == mark {
                     continue;
                 }
-                if (old.1, old.2) == (mark.1, mark.2) {
-                    sharper.push((rect(&mark.1), from(&mark.0)));
+                if let Some(from) = from(old, &mark) {
+                    sharper.push((rect(&mark.1), from));
                 } else {
                     areas.push(rect(&old.1));
                     areas.push(rect(&mark.1));
@@ -9700,8 +9738,8 @@ impl Painter {
                 if old == mark {
                     continue;
                 }
-                if (old.1, old.2) == (mark.1, mark.2) {
-                    sharper.push((rect(&mark.1), from(&mark.0)));
+                if let Some(from) = from(old, mark) {
+                    sharper.push((rect(&mark.1), from));
                 } else {
                     areas.push(rect(&old.1));
                     areas.push(rect(&mark.1));
@@ -9735,11 +9773,13 @@ impl Painter {
         for mark in &now {
             match before(&mark.0) {
                 Some(old) if *old == *mark => {}
-                Some(old) if (old.1, old.2) == (mark.1, mark.2) => sharper.push((rect(&mark.1), from(&mark.0))),
-                Some(old) => {
-                    areas.push(rect(&old.1));
-                    areas.push(rect(&mark.1));
-                }
+                Some(old) => match from(old, mark) {
+                    Some(from) => sharper.push((rect(&mark.1), from)),
+                    None => {
+                        areas.push(rect(&old.1));
+                        areas.push(rect(&mark.1));
+                    }
+                },
                 None if split_into(&mark.0) => {}
                 None => areas.push(rect(&mark.1)),
             }
@@ -9770,6 +9810,7 @@ impl Painter {
             return;
         }
         let zoom = self.zoom.0;
+        let photos = areas.iter().all(|(_, from)| *from == PHOTO_CAME);
         let drawn_otherwise = |px: f32, from: f32| px >= from.min(zoom) * 0.999;
         let reaches = |at: &Rect, px: f32| areas.iter().any(|(area, from)| drawn_otherwise(px, *from) && Rect::intersects2(at, area));
         // Background blurs over an image see it as far as they reach
@@ -9789,12 +9830,14 @@ impl Painter {
         self.soil_resized(resized);
         for (key, new) in tiles {
             if let Some(tile) = self.tiles.get_mut(&key) {
+                tile.photos = photos && (!tile.draft || tile.photos);
                 soil_tile(&mut tile.soft, tile.draft, new, TILE_SOFT);
                 tile.draft = true;
             }
         }
         for tile in self.drawn_tiles.iter_mut().flat_map(|drawn| &mut drawn.tiles) {
             if let Some(new) = hit.remove(&tile.key) {
+                tile.photos = photos && (!tile.draft || tile.photos);
                 soil_tile(&mut tile.soft, tile.draft, new, TILE_SOFT);
                 tile.draft = true;
             }
@@ -9814,6 +9857,12 @@ impl Painter {
         }
         if let Some(chunked) = &mut self.chunked {
             chunked.blurry |= chunked.next > 0 && areas.iter().any(|(_, from)| drawn_otherwise(f32::from_bits(chunked.at.2), *from));
+        }
+        // Photos that came show in the whole view at once, not at rest
+        let photos: Vec<Rect> = seen.iter().filter(|(_, from)| *from == PHOTO_CAME).map(|(area, _)| *area).collect();
+        if !photos.is_empty() {
+            self.vello_cant.retain(|key, _| !photos.iter().any(|area| Rect::intersects2(&key.area(), area)));
+            self.soil_whole(&photos);
         }
         self.dirty = true;
     }
@@ -9905,6 +9954,12 @@ impl Painter {
                 self.pending = None;
             }
         }
+        self.soil_whole(areas);
+        self.drop_last_whole();
+    }
+
+    /// Has the whole view's parts in `areas` drawn again, over what there is
+    fn soil_whole(&mut self, areas: &[Rect]) {
         // Only what changed where they show, as one hidden for a change
         // off it would show tiles meanwhile, a fraction of a pixel off
         let over = |layer: &Layer| {
@@ -9927,7 +9982,6 @@ impl Painter {
                 self.kept_stale = true;
             }
         }
-        self.drop_last_whole();
     }
 
     /// Notes in `regrouped` and `regroups` the units just made split from
@@ -11270,7 +11324,7 @@ impl Painter {
         if margin == 0 {
             self.scratch.push((margin, if msaa { 0 } else { ss }, scratch));
         }
-        Some(Tile { image, tex, used: self.frame, counts, stale: false, dirt: Vec::new(), seen: false, exact, draft: draft || blurry, soft: Vec::new(), resized: Vec::new(), coarse: Coarse::default(), #[cfg(test)] drew: Vec::new(), vello: false, drawn: 0 })
+        Some(Tile { image, tex, used: self.frame, counts, stale: false, dirt: Vec::new(), seen: false, exact, draft: draft || blurry, photos: false, soft: Vec::new(), resized: Vec::new(), coarse: Coarse::default(), #[cfg(test)] drew: Vec::new(), vello: false, drawn: 0 })
     }
 
     /// The color of the page, which what's right on it and blends blends
