@@ -3420,6 +3420,29 @@ impl<'a> Drawer<'a> {
             self.fresh = fresh;
             return;
         }
+        // Under it once it's blurred, so nothing in it blends with the page
+        if let Some(page) = page {
+            self.canvas.draw_rect(bounds, &Paint::new(page, None));
+        }
+        self.canvas.save();
+        let mut within = bounds;
+        let back = clamp.map(|(_, back)| back).or_else(|| leaning(node)?.invert());
+        if let Some(back) = &back {
+            self.canvas.concat(&space);
+            within = back.map_rect(bounds).0;
+        }
+        // Without anti-aliasing 16 samples a pixel are taken, more than it has
+        if self.aa && draw::tent_layer(self.canvas, self.kit, sigma * 6f32.sqrt(), device, &within, clamp.map(|(area, _)| area)).is_some() {
+            if let Some(back) = &back {
+                self.canvas.concat(back);
+            }
+            self.blurred(node);
+            for _ in 0..3 {
+                self.canvas.restore();
+            }
+            self.fresh = fresh;
+            return;
+        }
         let filter = match clamp {
             // Figma blurs only what's inside, each pixel the weighted mean of
             // the part of the kernel inside it: the blur of what's inside
@@ -3433,17 +3456,6 @@ impl<'a> Drawer<'a> {
         };
         let mut paint = Paint::default();
         paint.set_image_filter(filter);
-        // Under it once it's blurred, so nothing in it blends with the page
-        if let Some(page) = page {
-            self.canvas.draw_rect(bounds, &Paint::new(page, None));
-        }
-        self.canvas.save();
-        let mut within = bounds;
-        let back = clamp.map(|(_, back)| back).or_else(|| leaning(node)?.invert());
-        if let Some(back) = &back {
-            self.canvas.concat(&space);
-            within = back.map_rect(bounds).0;
-        }
         self.canvas.save_layer(&SaveLayerRec::default().bounds(&within).paint(&paint));
         super::emit::layer(self.canvas, Some(&within));
         if let Some(back) = &back {
@@ -3467,9 +3479,10 @@ impl<'a> Drawer<'a> {
         }
     }
 
-    /// What `draw` draws over `area` of the plane, blurred by `sigma`, on
-    /// `base`, in an image as `like` is, as a shader in the plane's space
-    fn apart(&mut self, like: (Rect, f32), sigma: f32, base: Color4f, draw: impl FnOnce(&mut Drawer)) -> Option<skia_safe::Shader> {
+    /// What `draw` draws over `area` of the plane, blurred by `sigma`, as
+    /// Figma blurs or by a Gaussian, on `base`, in an image as `like` is, as a
+    /// shader in the plane's space
+    fn apart(&mut self, like: (Rect, f32), (sigma, gaussian): (f32, bool), base: Color4f, draw: impl FnOnce(&mut Drawer)) -> Option<skia_safe::Shader> {
         let (area, scale) = like;
         let size = ((area.width() * scale).ceil() as i32 + 1, (area.height() * scale).ceil() as i32 + 1);
         let mut surface = self.canvas.new_surface(&self.canvas.image_info().with_dimensions(size), None)?;
@@ -3478,11 +3491,14 @@ impl<'a> Drawer<'a> {
         let canvas = surface.canvas();
         canvas.clear(base);
         canvas.concat(&to_image);
-        let mut paint = Paint::default();
-        if sigma > 0.0 {
-            paint.set_image_filter(draw::wide_blur(sigma, scale, None, None));
+        let as_figma = if sigma > 0.0 && !gaussian && self.aa { draw::tent_layer(canvas, self.kit, sigma * 6f32.sqrt(), scale, &area, None) } else { None };
+        if as_figma.is_none() {
+            let mut paint = Paint::default();
+            if sigma > 0.0 {
+                paint.set_image_filter(draw::wide_blur(sigma, scale, None, None));
+            }
+            canvas.save_layer(&SaveLayerRec::default().bounds(&area).paint(&paint));
         }
-        canvas.save_layer(&SaveLayerRec::default().bounds(&area).paint(&paint));
         let from_screen = self.canvas.local_to_device_as_3x3().invert()?;
         let mut inner = Drawer::new(self.tree, self.images, self.kit, canvas, self.px);
         (inner.aa, inner.hard, inner.draft, inner.page) = (self.aa, self.hard, self.draft, self.page);
@@ -3496,7 +3512,7 @@ impl<'a> Drawer<'a> {
         self.approximate_reason = self.approximate_reason.take().or(inner.approximate_reason.take());
         self.counts += inner.counts;
         drop(inner);
-        canvas.restore();
+        canvas.restore_to_count(1);
         let linear = SamplingOptions::new(FilterMode::Linear, MipmapMode::None);
         surface.image_snapshot().to_shader((TileMode::Decal, TileMode::Decal), linear, &to_image.invert()?)
     }
@@ -3534,12 +3550,12 @@ impl<'a> Drawer<'a> {
         // so its colors are split there too
         let clear = Color4f::new(0.0, 0.0, 0.0, 0.0);
         let base = self.page.filter(|_| self.composited(node).is_some()).unwrap_or(clear);
-        let mut from = vec![self.apart((area, scale), sigma, base, |inner| inner.blurred(node))?.into()];
+        let mut from = vec![self.apart((area, scale), (sigma, false), base, |inner| inner.blurred(node))?.into()];
         if let Some(shape) = shape {
             // How high it is, and its bevel
             for reach in [look.distance * 0.5, look.bevel] {
                 let sigma = draw::tent_sigma((reach * stretch) as f64);
-                from.push(self.apart((area, scale), sigma, clear, |inner| inner.cast_with(shape))?.into());
+                from.push(self.apart((area, scale), (sigma, true), clear, |inner| inner.cast_with(shape))?.into());
             }
         }
 

@@ -178,6 +178,37 @@ half4 main(half4 src, half4 dst) {
 }
 "#;
 
+/// Pixels wide `TENT` blurs at most, each side: wider is blurred that much
+/// smaller, as nothing as fine as a pixel's left in it
+const TENT_MOST: f32 = 16.0;
+
+/// Figma's blur along `way`: a triangle as wide as `radius` each side, in
+/// pixels, of what's `inside` alone. Bars about as wide show through it a
+/// fifth fainter than through the Gaussian of the same spread
+const TENT: &str = r#"
+uniform shader content;
+uniform float2 way;
+uniform float radius;
+uniform float4 inside;
+
+half4 main(float2 p) {
+    float here = dot(p, way);
+    float from = dot(inside.xy, way);
+    float to = dot(inside.zw, way);
+    float4 sum = float4(0.0);
+    float weight = 0.0;
+    for (int i = -16; i <= 16; i++) {
+        float t = float(i);
+        float w = max(radius - abs(t), 0.0) * clamp(min(here + t - from, to - here - t) + 0.5, 0.0, 1.0);
+        if (w > 0.0) {
+            sum += w * float4(content.eval(p + way * t));
+            weight += w;
+        }
+    }
+    return weight > 0.0 ? half4(sum / weight) : half4(0.0);
+}
+"#;
+
 /// The least alpha, of 255, an image fill's texels cast a silhouette from,
 /// seen through its `opacity`. Figma's do where over 9/16 of a step is left
 /// of it, its canvas between 0.56 and 0.565. Past 255 none do
@@ -247,6 +278,37 @@ pub(super) fn wide_blur(sigma: f32, device: f32, input: Option<ImageFilter>, cro
     let blurred = image_filters::blur((sigma / k, sigma / k), TileMode::Decal, down, None);
     let up = image_filters::matrix_transform(&Matrix::scale((k, k)), linear, blurred);
     image_filters::offset((0.0, 0.0), up, crop)
+}
+
+/// Starts a layer of `canvas` that's blurred as Figma blurs by `radius`, in the
+/// canvas's units, where one is about `device` pixels, of what's in `inside`
+/// alone where there's one. What's in it shows within `bounds`. None where
+/// the blur's too little to differ from `wide_blur`, or can't be. Two are
+/// restored after it
+pub(super) fn tent_layer(canvas: &Canvas, kit: &Kit, radius: f32, device: f32, bounds: &Rect, inside: Option<Rect>) -> Option<()> {
+    let scale = device.min(TENT_MOST / radius);
+    let tent = kit.tent.as_ref().filter(|_| radius * device >= 3.0 && scale > 0.0 && scale.is_finite())?;
+    let scaled = |rect: &Rect| Rect::new(rect.left * scale, rect.top * scale, rect.right * scale, rect.bottom * scale);
+    let far = 1e9;
+    let inside = inside.map_or(Rect::new(-far, -far, far, far), |inside| scaled(&inside));
+    let along = |way: [f32; 2], input: Option<ImageFilter>| {
+        let mut builder = skia_safe::runtime_effect::RuntimeShaderBuilder::new(tent.clone());
+        builder.set_uniform_float("way", &way).ok()?;
+        builder.set_uniform_float("radius", &[radius * scale]).ok()?;
+        builder.set_uniform_float("inside", &[inside.left, inside.top, inside.right, inside.bottom]).ok()?;
+        image_filters::runtime_shader_with_options(&builder, TENT_MOST + 1.0, "content", input, false)
+    };
+    let filter = along([0.0, 1.0], Some(along([1.0, 0.0], None)?))?;
+    let mut paint = Paint::default();
+    paint.set_image_filter(filter);
+    canvas.save();
+    // A unit's a pixel of it, as shaders in filters have them
+    canvas.scale((1.0 / scale, 1.0 / scale));
+    let within = scaled(bounds).with_outset((2.0, 2.0));
+    canvas.save_layer(&skia_safe::canvas::SaveLayerRec::default().bounds(&within).paint(&paint));
+    super::emit::layer(canvas, Some(&within));
+    canvas.scale((scale, scale));
+    Some(())
 }
 
 /// Figma's fractal noise, which its noise and texture effects are made of:
@@ -691,6 +753,7 @@ pub struct Kit {
     pub(super) luminance: Option<skia_safe::ColorFilter>,
     /// Divides the source by the destination's alpha
     pub(super) divide: Option<Blender>,
+    tent: Option<RuntimeEffect>,
     pub(super) noise: Option<RuntimeEffect>,
     pub(super) noise_over: Option<Blender>,
     pub(super) texture: Option<RuntimeEffect>,
@@ -722,6 +785,7 @@ impl Kit {
             .map_err(|error| log::warn!("native renderer: divide: {error}"))
             .ok()
             .and_then(|effect| effect.make_blender(Data::new_copy(&[]), None));
+        let tent = RuntimeEffect::make_for_shader(TENT, None).map_err(|error| log::warn!("native renderer: tent: {error}")).ok();
         let noise = RuntimeEffect::make_for_shader(format!("{FBM}{NOISE}{NOISE_AT}"), None).map_err(|error| log::warn!("native renderer: noise: {error}")).ok();
         let texture = RuntimeEffect::make_for_shader(format!("{FBM}{TEXTURE}"), None).map_err(|error| log::warn!("native renderer: texture: {error}")).ok();
         let noise_over = RuntimeEffect::make_for_blender(NOISE_OVER, None)
@@ -730,7 +794,7 @@ impl Kit {
             .and_then(|effect| effect.make_blender(Data::new_copy(&[]), None));
         let sampled = |at: &str| [IN_A_PIXEL, IN_A_SAMPLE].map(|main| RuntimeEffect::make_for_shader(format!("{at}{main}"), None).map_err(|error| log::warn!("native renderer: sampling: {error}")).ok());
         let (nearest, smoothed) = (sampled(NEAREST), sampled(SMOOTHED));
-        Self { blenders, diamond, luminance, divide, noise, noise_over, texture, glass: Default::default(), noise_between: OnceCell::new(), nearest, smoothed, patterns: RefCell::new(HashMap::new()) }
+        Self { blenders, diamond, luminance, divide, tent, noise, noise_over, texture, glass: Default::default(), noise_between: OnceCell::new(), nearest, smoothed, patterns: RefCell::new(HashMap::new()) }
     }
 
     /// `GLASS`, made once something's drawn with it, as few pages have any.
