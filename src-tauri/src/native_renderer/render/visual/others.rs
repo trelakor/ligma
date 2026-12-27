@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use super::super::super::present::{COARSE_SHOWN, SHOWN};
 use super::super::super::rt::Value;
 use super::super::super::span::{Timed, PASSES};
-use super::super::{TILES_DRAWN, UNSEEN_QUIET, WORK};
+use super::super::{OPENING_MOST, TILES_DRAWN, UNSEEN_QUIET, WORK};
 use super::bursts::{Cards, ACROSS, APART, BLUE, GRAY, GREEN, RED, SQUARES};
 use super::editing::{boxed, set_geometry};
 use super::memory::gpu_used;
@@ -176,6 +176,35 @@ fn whats_out_of_view_is_drawn_as_it_opens() {
     println!("{test}: {took:?} till all was drawn as it opened, {:?} for an edit since", came.elapsed());
     if took[1] >= UNSEEN_QUIET || came.elapsed() < UNSEEN_QUIET {
         fail(test, &[], &format!("{:?} till all was drawn as it opened, and {:?} for an edit since", took[1], came.elapsed()));
+    }
+}
+
+/// Not for as long as others edit though, if that keeps it from ever being
+/// still
+#[test]
+fn a_page_opens_only_so_long() {
+    if super::software() {
+        return;
+    }
+    let test = "others::a_page_opens_only_so_long";
+    super::close();
+    let mut others = Others::new();
+    let mut stage = Stage::open(&others.cards.fixture, true, None);
+    let look = Others::look();
+    stage.tab("others").send(&others.cards.page.whole(), |header| look.put(header));
+    stage.now();
+    stage.later(OPENING_MOST);
+    for _ in 0..30 {
+        let sent = others.change("moved", false);
+        stage.send(&sent, |header| look.put(header));
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let came = Instant::now();
+    stage.still();
+    let took = came.elapsed();
+    println!("{test}: {took:?} from the last edit till all was drawn");
+    if took < UNSEEN_QUIET * 3 / 4 {
+        fail(test, &[], &format!("all was drawn {took:?} after the last edit, not once no more had come for {UNSEEN_QUIET:?}"));
     }
 }
 
