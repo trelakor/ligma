@@ -8807,35 +8807,45 @@ impl Painter {
         self.fitted_to = self.images.bytes();
     }
 
-    /// How wide the furthest level and those between draw each image, and
-    /// those that ones of them are yet to be drawn with, or with others
-    /// around them, while images come. Let go of as they came, each was had
-    /// again as the next had what's around it drawn again, for good in a file
-    /// of photos past the budget
-    fn levels_draw(&self) -> (HashMap<String, f64>, std::collections::HashSet<String>) {
-        let (mut draw, mut unfinished) = (HashMap::new(), std::collections::HashSet::new());
+    /// Notes in `need` how wide the furthest level and those between draw each
+    /// image, and whether ones of them are yet to be drawn with it, or with
+    /// others around it, while images come. Let go of as they came, each was
+    /// had again as the next had what's around it drawn again, for good in a
+    /// file of photos past the budget. Returns whether there are any such
+    fn levels_draw(&self, need: &mut HashMap<String, (f64, bool)>) -> bool {
         let furthest = self.tiles.keys().map(TileKey::px).fold(f32::INFINITY, f32::min);
         if furthest.is_infinite() {
-            return (draw, unfinished);
+            return false;
         }
+        let uses = || self.vello_uses.values().flat_map(|(drawn_px, uses)| uses.iter().map(move |(key, width, at)| (key, *width, *at, *drawn_px)));
         let mut areas: Vec<(Rect, f32)> = Vec::new();
         if self.moved.elapsed() >= PAN_STILL && self.image_came_at.elapsed() < IMAGES_QUIET {
+            let levels = self.between.iter().chain(self.tiles.keys().filter(|key| key.px() == furthest)).map(|key| (key.area(), key.px(), self.tiles.get(key).is_none_or(|tile| tile.stale || tile.draft)));
+            let (yet, mut drawn): (Vec<_>, Vec<_>) = levels.partition(|(.., yet)| *yet);
+            areas.extend(yet.into_iter().map(|(area, px, _)| (area, px)));
+            // Those drawn that more images are coming for
             let coming = |key: &str| self.asked.get(key).is_some_and(|width| self.images.get(key).is_none_or(|img| img.image.width().max(img.image.height()) < super::run::fitted(img.original, *width) as i32));
-            let on_way: Vec<Rect> = self.vello_uses.values().flat_map(|(_, uses)| uses).filter(|(key, ..)| coming(key)).map(|(.., at)| *at).collect();
-            let yet = |key: &&TileKey| self.tiles.get(key).is_none_or(|tile| tile.stale || tile.draft) || on_way.iter().any(|at| Rect::intersects2(at, &key.area()));
-            areas.extend(self.between.iter().chain(self.tiles.keys().filter(|key| key.px() == furthest)).filter(yet).map(|key| (key.area(), key.px())));
-        }
-        for (drawn_px, uses) in self.vello_uses.values() {
-            for (key, width, at) in uses {
-                let px = areas.iter().filter(|(area, _)| Rect::intersects2(at, area)).map(|(_, px)| *px).reduce(f32::max);
-                if px.is_some() {
-                    unfinished.insert(key.clone());
+            for (key, _, at, _) in uses() {
+                if drawn.is_empty() {
+                    break;
                 }
-                let entry = draw.entry(key.clone()).or_insert(0.0f64);
-                *entry = entry.max(width * (px.unwrap_or(furthest) / drawn_px.max(1e-6)).min(1.0) as f64);
+                if drawn.iter().any(|(area, ..)| Rect::intersects2(&at, area)) && coming(key) {
+                    areas.extend(drawn.extract_if(.., |(area, ..)| Rect::intersects2(&at, area)).map(|(area, px, _)| (area, px)));
+                }
             }
         }
-        (draw, unfinished)
+        let mut unfinished = false;
+        need.reserve(self.images.len());
+        for (key, width, at, drawn_px) in uses() {
+            let px = areas.iter().filter(|(area, _)| Rect::intersects2(&at, area)).map(|(_, px)| *px).reduce(f32::max);
+            unfinished |= px.is_some();
+            let width = width * (px.unwrap_or(furthest) / drawn_px.max(1e-6)).min(1.0) as f64;
+            match need.get_mut(key) {
+                Some(entry) => *entry = (entry.0.max(width), entry.1 || px.is_some()),
+                None => _ = need.insert(key.clone(), (width, px.is_some())),
+            }
+        }
+        unfinished
     }
 
     /// `fit_images` within `budget`, which with none is what the view and
@@ -8895,9 +8905,9 @@ impl Painter {
         let mut need: HashMap<String, f64> = HashMap::new();
         let mut in_view: std::collections::HashSet<String> = std::collections::HashSet::new();
         // Of those, what tiles of this zoom draw, and the most coarse tiles
-        // draw the others at
+        // draw the others at, with whether levels are yet to be drawn with them
         let mut fine_use: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut coarse_need: HashMap<String, f64> = HashMap::new();
+        let mut coarse_need: HashMap<String, (f64, bool)> = HashMap::new();
         for (&(slot, section, level, _), recorded) in &self.pictures {
             let Some(&(shown, close)) = near_units.get(&(slot, section)) else {
                 continue;
@@ -8916,7 +8926,7 @@ impl Painter {
                 if close && (this_zoom || is_draft(level)) {
                     fine_use.insert(key.clone());
                 } else if !this_zoom && !is_draft(level) {
-                    let entry = coarse_need.entry(key.clone()).or_insert(0.0);
+                    let entry = &mut coarse_need.entry(key.clone()).or_default().0;
                     *entry = entry.max(*width);
                 }
             }
@@ -8942,18 +8952,13 @@ impl Painter {
                 if close {
                     fine_use.insert(key.clone());
                 } else {
-                    let entry = coarse_need.entry(key.clone()).or_insert(0.0);
+                    let entry = &mut coarse_need.entry(key.clone()).or_default().0;
                     *entry = entry.max(width * (coarse_px / drawn_px.max(1e-6)).min(1.0) as f64);
                 }
             }
         }
         // Nor what the levels further out draw, wherever that is
-        let (levels_draw, unfinished) = if budget > 0 && self.images.bytes() > budget { self.levels_draw() } else { Default::default() };
-        self.kept_for_levels = !unfinished.is_empty();
-        for (key, width) in levels_draw {
-            let entry = coarse_need.entry(key).or_insert(0.0);
-            *entry = entry.max(width);
-        }
+        self.kept_for_levels = budget > 0 && self.images.bytes() > budget && self.levels_draw(&mut coarse_need);
         // What the view needs as it is now, without what it drew moments ago
         let mut need_now = need.clone();
         let in_view_now = in_view.clone();
@@ -9044,7 +9049,7 @@ impl Painter {
         if total > budget {
             // Those not in view, needed longest ago (or never) first, and of
             // those the biggest
-            let can_go = |key: &String, img: &Img| !key.starts_with(RENDER) && !yet_to_run_on.contains(key) && !in_view.contains(key.as_str()) && !unfinished.contains(key) && !((soon || budget == 0 || key.starts_with(EFFECT)) && need.contains_key(key.as_str())) && (budget == 0 || needed(key) == 0.0) && img.image.width().max(img.image.height()) > PLACEHOLDER;
+            let can_go = |key: &String, img: &Img| !key.starts_with(RENDER) && !yet_to_run_on.contains(key) && !in_view.contains(key.as_str()) && !coarse_need.get(key).is_some_and(|(_, unfinished)| *unfinished) && !((soon || budget == 0 || key.starts_with(EFFECT)) && need.contains_key(key.as_str())) && (budget == 0 || needed(key) == 0.0) && img.image.width().max(img.image.height()) > PLACEHOLDER;
             // What custom effects drew is kept under more than one key: a
             // texture kept under keys still in use stays as it is, and one
             // let go is let go under each, or making it smaller under one
@@ -9169,7 +9174,7 @@ impl Painter {
                 .iter()
                 .filter(|(key, _)| !key.starts_with(RENDER) && !key.starts_with(EFFECT) && !in_view.contains(key.as_str()) && !fine_use.contains(key.as_str()) && !self.floors.contains_key(*key))
                 .filter_map(|(key, img)| {
-                    let width = coarse_need.get(key.as_str()).filter(|width| **width > 0.0)?.max(needed(key));
+                    let width = coarse_need.get(key.as_str()).map(|(width, _)| *width).filter(|width| *width > 0.0)?.max(needed(key));
                     let kept = img.image.width().max(img.image.height()) as f64;
                     let fits = fitted(img.original, width) as f64;
                     (kept > fits).then(|| ((img.bytes() as f64 * (1.0 - (fits / kept).powi(2))) as usize, key.clone(), width))
@@ -9225,8 +9230,8 @@ impl Painter {
                 .filter(|(key, img)| !key.starts_with(RENDER) && !key.starts_with(EFFECT) && !img.stale && !self.floors.contains_key(*key))
                 .filter_map(|(key, img)| {
                     let shown = in_view_now.contains(key.as_str());
-                    let width = if shown || fine_use.contains(key.as_str()) { need_now.get(key.as_str()) } else { coarse_need.get(key.as_str()) };
-                    let width = width.copied().unwrap_or(0.0);
+                    let width = if shown || fine_use.contains(key.as_str()) { need_now.get(key.as_str()).copied() } else { coarse_need.get(key.as_str()).map(|(width, _)| *width) };
+                    let width = width.unwrap_or(0.0);
                     let kept = img.image.width().max(img.image.height()) as f64;
                     let fits = fitted(img.original, width) as f64;
                     (kept > if shown { fits * 2.0 } else { fits }).then(|| (shown, (img.bytes() as f64 * (1.0 - (fits / kept).powi(2))) as usize, key.clone(), width))
