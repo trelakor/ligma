@@ -376,7 +376,7 @@ impl Painter {
             let done = match rest.till {
                 Till::Drawn => !drawing && whole,
                 Till::Shown => !busy && whole,
-                Till::Still => !busy && whole && next.is_none(),
+                Till::Still => !busy && whole && next.is_none() && !self.smaller_left(),
             } && rest.images.idle();
             if done && rest.seen {
                 let _ = rest.reply.send(());

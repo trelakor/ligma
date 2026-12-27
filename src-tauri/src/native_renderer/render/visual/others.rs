@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use super::super::super::present::{COARSE_SHOWN, SHOWN};
 use super::super::super::rt::Value;
 use super::super::super::span::{Timed, PASSES};
-use super::super::{OPENING_MOST, TILES_DRAWN, UNSEEN_QUIET, VELLO_PACE, WORK};
+use super::super::{MADE_SMALLER, MADE_SMALLER_AT_ONCE, OPENING_MOST, TILES_DRAWN, UNSEEN_QUIET, VELLO_PACE, WORK};
 use super::bursts::{Cards, ACROSS, APART, BLUE, GRAY, GREEN, RED, SQUARES};
 use super::editing::{boxed, set_geometry};
 use super::memory::gpu_used;
@@ -318,6 +318,31 @@ fn photos_past_the_room_settle_slowly() {
     let mut cards = Cards::new();
     let mut stage = Stage::open(&cards.fixture, true, None);
     settles(test, &mut stage, &mut cards, &[(400, 8.0, 128, [0, 250])]);
+}
+
+/// Those past the room are made smaller a few at a time, as hundreds at once
+/// held up the view for frames, and all are
+#[test]
+fn photos_past_the_room_go_a_few_at_a_time() {
+    let test = "others::photos_past_the_room_go_a_few_at_a_time";
+    super::close();
+    let mut cards = Cards::new();
+    let group = cards.group(800, 0, GRAY, 0);
+    cards.show(&[group]);
+    let mut stage = Stage::open(&cards.fixture, true, None);
+    let _budget = super::memory::Budget::of(24 << 20);
+    MADE_SMALLER.no_time.store(true, Ordering::Relaxed);
+    MADE_SMALLER.most.store(0, Ordering::Relaxed);
+    MADE_SMALLER.all.store(0, Ordering::Relaxed);
+    let look = Others::look().moved(0.0, -700.0);
+    stage.tab("others").send(&cards.page.whole(), |header| look.put(header));
+    stage.still();
+    MADE_SMALLER.no_time.store(false, Ordering::Relaxed);
+    let [most, all] = [&MADE_SMALLER.most, &MADE_SMALLER.all].map(|count| count.load(Ordering::Relaxed));
+    println!("{test}: {all} made smaller, {most} at a time at most");
+    if all < 100 || most > MADE_SMALLER_AT_ONCE {
+        fail(test, &[], &format!("{all} photos were made smaller, {most} at a time at most"));
+    }
 }
 
 /// After hundreds of edits here and there, as the view rests, pans and zooms,
