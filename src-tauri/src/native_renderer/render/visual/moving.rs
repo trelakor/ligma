@@ -420,6 +420,11 @@ fn clocks_up_only_while_moving() {
             let since = Instant::now();
             stage.look(look);
             stage.now();
+            // The thread that shows frames sees the move for itself, a moment
+            // later where the processor's busy
+            while !moving() && since.elapsed() < Duration::from_millis(200) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
             assert!(held(since), "move {step} began without asking for them");
             // A moment's stop within a drag
             std::thread::sleep(Duration::from_millis(400));
