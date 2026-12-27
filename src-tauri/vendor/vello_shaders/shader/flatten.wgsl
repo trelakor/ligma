@@ -805,14 +805,34 @@ fn write_line_with_transform(line_ix: u32, path_ix: u32, p0: vec2f, p1: vec2f, t
     write_line(line_ix, path_ix, tp0, tp1);
 }
 
+// Ligma: whether a line from `p0` to `p1` as it's shown changes nothing: it's
+// above, below or right of all that's drawn, or it doesn't touch the sides of
+// the pixel it's in and all 16 of its samples are above or below it. Far out,
+// where shapes are a small part of a pixel, most are such
+fn leaves_all(p0: vec2f, p1: vec2f) -> bool {
+    if (config.ablate & 2048u) != 0u {
+        return false;
+    }
+    if max(p0.y, p1.y) < 0.0 || min(p0.y, p1.y) > f32(config.target_height) || min(p0.x, p1.x) > f32(config.target_width) + f32(TILE_WIDTH) {
+        return true;
+    }
+    let at = floor(p0);
+    return (config.premultiplied & 2u) != 0u && all(at == floor(p1)) && all(p0 > at) && all(p1 > at) && rows16(p0.y - at.y) == rows16(p1.y - at.y);
+}
+
 fn output_line(path_ix: u32, p0: vec2f, p1: vec2f) {
     let line_ix = atomicAdd(&bump.lines, 1u);
     write_line(line_ix, path_ix, p0, p1);
 }
 
 fn output_line_with_transform(path_ix: u32, p0: vec2f, p1: vec2f, transform: Transform) {
-    let line_ix = atomicAdd(&bump.lines, 1u);
-    write_line_with_transform(line_ix, path_ix, p0, p1, transform);
+    let tp0 = transform_apply(transform, p0);
+    let tp1 = transform_apply(transform, p1);
+    if leaves_all(tp0, tp1) {
+        bbox = vec4(min(bbox.xy, min(tp0, tp1)), max(bbox.zw, max(tp0, tp1)));
+        return;
+    }
+    output_line(path_ix, tp0, tp1);
 }
 
 fn output_two_lines_with_transform(
@@ -938,6 +958,13 @@ fn main(
                     draw_cap(path_ix, (style_flags & STYLE_FLAGS_END_CAP_MASK),
                              pts.p3, pts.p3 + n_prev, pts.p3 - n_prev, offset_tangent, transform);
                 }
+            }
+        } else if seg_type == PATH_TAG_LINETO && (config.ablate & 4096u) == 0u {
+            // Ligma: a straight line's the one its curve would be drawn as
+            let p0 = transform_apply(transform, pts.p0);
+            let p3 = transform_apply(transform, pts.p3);
+            if any(p0 != p3) {
+                output_line_with_transform(path_ix, p0, p3, transform_identity());
             }
         } else {
             let offset = 0.;
