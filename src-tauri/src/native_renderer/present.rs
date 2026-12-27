@@ -1276,7 +1276,8 @@ pub static HANDED_OVER: AtomicU64 = AtomicU64::new(0);
 pub enum Presented {
     /// Ligma's layer isn't there, and Figma's own canvas is
     Nothing,
-    Frame { seq: u64, view: View, rgba: Vec<u8>, size: (u32, u32) },
+    /// Shown at the view of frame `seq`, `drawn` from that or a later one
+    Frame { seq: u64, drawn: u64, view: View, rgba: Vec<u8>, size: (u32, u32) },
 }
 
 /// The view's pan between Figma's frames. Figma sends one on fewer than
@@ -2771,7 +2772,7 @@ impl Screen {
             let read = canvas.read_pixels(&info, &mut rgba, size.0 as usize * 4, (0, 0));
             assert!(read || removed(&self.queue), "the frame can't be read");
             if read {
-                tap(Presented::Frame { seq, view: view.clone(), rgba, size });
+                tap(Presented::Frame { seq, drawn: snapshot.seq, view: view.clone(), rgba, size });
             }
         }
         drop(painting);

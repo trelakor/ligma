@@ -308,6 +308,8 @@ pub struct Frame {
     pub header: Header,
     /// The tab it came from
     pub tab: String,
+    /// Has no images fetched till it's taken in, see `Requests::hold`
+    pub hold: Option<super::render::Hold>,
     body: Vec<u8>,
     start: usize,
 }
@@ -320,7 +322,7 @@ impl Frame {
         if header.ui > body.len() - end {
             return Err("overlay past the end".into());
         }
-        Ok(Frame { header, tab: String::new(), body, start: end })
+        Ok(Frame { header, tab: String::new(), hold: None, body, start: end })
     }
 
     /// The bytes it was parsed from

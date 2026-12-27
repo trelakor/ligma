@@ -321,6 +321,9 @@ pub static BUSY: Mutex<String> = Mutex::new(String::new());
 static GONE: AtomicBool = AtomicBool::new(false);
 /// How long each takes to come, in ms, as ones the page is asked for do
 pub static PACE: AtomicU64 = AtomicU64::new(0);
+/// The frame what's shown was drawn from, as `Stage::watch` hands it over,
+/// which can be later than the one whose view it's shown at
+pub static DRAWN_FROM: AtomicU64 = AtomicU64::new(0);
 
 /// Whether each comes once effects have run on those before it, however long
 /// that takes
@@ -711,6 +714,7 @@ impl Stage {
             self.resize(size);
         }
         self.hub.frame_view(self.seq, frame.view(), self.over.take(), frame.edits(), None, 0.0);
+        frame.hold = self.images.requests.hold(&frame);
         self.tell(Msg::Frame(Box::new(frame)));
     }
 
@@ -786,7 +790,10 @@ impl Stage {
         while !enough {
             enough = match self.presented.recv_timeout(STOPPED) {
                 Ok(Presented::Nothing) => each(None),
-                Ok(Presented::Frame { seq, view, rgba, size: (width, height) }) => each(Some((seq, view, Picture { width, height, rgba }))),
+                Ok(Presented::Frame { seq, drawn, view, rgba, size: (width, height) }) => {
+                    DRAWN_FROM.store(drawn, Ordering::Relaxed);
+                    each(Some((seq, view, Picture { width, height, rgba })))
+                }
                 // Once more after the answer, as what's drawn is shown after
                 Err(RecvTimeoutError::Timeout) if drawn.as_ref().is_some_and(|drawn| drawn.try_recv() != Err(TryRecvError::Disconnected)) && since.elapsed() < LONGEST * 2 => {
                     self.tell(Msg::Gpu);

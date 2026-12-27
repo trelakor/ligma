@@ -15,7 +15,7 @@ use super::editing::{boxed, path_of, set_geometry};
 use super::memory::gpu_used;
 use super::page::{Fields, Page};
 use super::shuffled::Random;
-use super::stage::{Fixture, Look, Stage, DECODED, PACE};
+use super::stage::{Fixture, Look, Stage, DECODED, DRAWN_FROM, PACE};
 use super::{check, data, fail, Allow};
 
 /// As `edits::REDRAWN`
@@ -449,7 +449,7 @@ fn pages_switched_as_they_load() {
     let look = Look::new(-10.0, -10.0, 1.0, (1000, 520));
     let mut stage = Stage::open(&cards.fixture, true, None);
     let mut wrong = Vec::new();
-    for (name, whole) in [("sent whole", true), ("sent as an edit", false)] {
+    for (name, whole, slow) in [("sent whole", true, 0), ("sent as an edit", false, 0), ("sent as an edit, drawn slowly", false, 1600)] {
         stage.forget();
         cards.page = library.clone();
         cards.show(&[red]);
@@ -464,6 +464,7 @@ fn pages_switched_as_they_load() {
         }
         let sent = RefCell::new(Vec::new());
         PACE.store(12, Ordering::Relaxed);
+        VELLO_PACE.store(slow, Ordering::Relaxed);
         DECODED.lock().unwrap().replace(Vec::new());
         stage.tab(name);
         let had = RefCell::new(0);
@@ -478,20 +479,22 @@ fn pages_switched_as_they_load() {
         let (mut looked, mut there) = (0, 0);
         stage.watch(act, |shown| {
             let Some((seq, view, picture)) = shown else { return false };
+            let seq = seq.max(DRAWN_FROM.load(Ordering::Relaxed));
             let Some(&(of, color)) = sent.borrow().iter().rev().find(|(first, _)| *first <= seq) else { return false };
             looked += 1;
             let other = if color == RED { BLUE } else { RED };
             let edges: Vec<[u8; 4]> = (0..COUNT).filter_map(|index| edge(index, 0, &view, (picture.width, picture.height))).map(|(x, y)| picture.at(x, y)).collect();
             let (own, others) = (edges.iter().filter(|edge| is(**edge, color)).count(), edges.iter().filter(|edge| is(**edge, other)).count());
             // The page before may show a frame more, whole, till this one's
-            // drawn, and not once it has been
-            let still = own == 0 && others == edges.len() && there < of;
+            // drawn, or as much of it as there was where that takes long,
+            // and not once it has been
+            let still = own == 0 && (others == edges.len() || slow > 0) && there < of;
             if own == edges.len() {
                 there = of;
             }
             // Drawn slower than a view waits for what's new to it, what there
             // is of the page shows, till all of it has
-            let part = super::software() && others == 0 && there < of;
+            let part = (super::software() || slow > 0) && others == 0 && there < of;
             if !still && others > 0 || own > 0 && own < edges.len() && !part {
                 wrong.push(format!("{name}: frame {seq} had {own} of its own page's cards and {others} of the other's, of {}", edges.len()));
                 super::left(&format!("{test} {name}"), &[("shown", &picture)], wrong.last().unwrap());
@@ -500,6 +503,7 @@ fn pages_switched_as_they_load() {
         });
         let shown = stage.still();
         PACE.store(0, Ordering::Relaxed);
+        VELLO_PACE.store(0, Ordering::Relaxed);
         let decoded: Vec<usize> = DECODED.lock().unwrap().take().unwrap().into_iter().map(|(key, ..)| number(&key)).collect();
         // Since the last page came, but for those on their way as it did
         let after = &decoded[(*had.borrow()).min(decoded.len())..];

@@ -634,7 +634,7 @@ fn answer_sample(ctx: &Ctx, body: &[u8]) {
 /// Hands `frame`, the next in order, to the render and present threads,
 /// the present thread unless it's `shown` already (see `show_ahead`).
 /// Frames sent before `since`, in ms since 1970, aren't timed
-fn pass_on(ctx: &Ctx, overlay: &mut Option<super::overlay::Decoder>, frame: super::tree::Frame, since: f64, shown: bool) {
+fn pass_on(ctx: &Ctx, overlay: &mut Option<super::overlay::Decoder>, mut frame: super::tree::Frame, since: f64, shown: bool) {
     if !ctx.tree.swap(true, Ordering::Relaxed) {
         super::mark(|| "drawing Figma's render tree".into());
         set_status("Drawing");
@@ -645,6 +645,7 @@ fn pass_on(ctx: &Ctx, overlay: &mut Option<super::overlay::Decoder>, frame: supe
     if !shown {
         show(ctx, drawn, &frame, since);
     }
+    frame.hold = ctx.requests.hold(&frame);
     let _ = ctx.messages.send(Msg::Frame(Box::new(frame)));
 }
 

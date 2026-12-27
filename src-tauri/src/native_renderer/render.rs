@@ -290,11 +290,42 @@ pub struct Requests {
     here: std::sync::Mutex<Option<Arc<str>>>,
     /// None are waited for any more
     stopped: std::sync::atomic::AtomicBool,
+    /// Frames on their way that may be of another page, see `hold`
+    holds: std::sync::atomic::AtomicUsize,
     /// What copies what's had to the GPU
     pub uploads: Arc<super::uploads::Uploads>,
 }
 
+/// None more are fetched till it's dropped, see `Requests::hold`
+pub struct Hold(Arc<Requests>);
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        // Locked so it's not missed between a look and a wait for it
+        let _queue = self.0.queue.lock().unwrap();
+        self.0.holds.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        self.0.added.notify_all();
+    }
+}
+
+/// Nodes a frame lets go of for it to be taken as another page's
+const PAGE_LEFT: usize = 100;
+
 impl Requests {
+    /// Has none more fetched till the render thread's taken `frame` in, if
+    /// that may be of another page. It does so only once it's done drawing,
+    /// and all of a page left could be had meanwhile, before any of the one
+    /// shown
+    pub fn hold(self: &Arc<Self>, frame: &Frame) -> Option<Hold> {
+        let queue = self.queue.lock().unwrap();
+        // Each image waited for is drawn by a node at least
+        let left = frame.header.mode == 0 || frame.header.released.len() >= PAGE_LEFT.max(queue.len() / 2);
+        left.then(|| {
+            self.holds.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Hold(self.clone())
+        })
+    }
+
     pub fn send(&self, request: Request) {
         let view = *self.view.lock().unwrap();
         let mut queue = self.queue.lock().unwrap();
@@ -350,6 +381,9 @@ impl Requests {
         let view = *self.view.lock().unwrap();
         let mut queue = self.queue.lock().unwrap();
         let free = |queue: &Vec<Request>| {
+            if self.holds.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+                return Vec::new();
+            }
             let fetching = self.fetching.lock().unwrap();
             (0..queue.len()).filter(|&i| !fetching.contains(&queue[i].key) && self.is_here(queue[i].tab.as_deref())).collect::<Vec<usize>>()
         };
@@ -914,7 +948,8 @@ const BLANK_TILES: usize = 512;
 #[cfg(test)]
 static PRESSED_IN_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// How much longer each of Vello's views takes, in ms, as where the computer's
-/// slow or busy, with a tile in each, as where they draw a lot
+/// slow or busy, with a tile in each, as where they draw a lot. Half of it
+/// once the images it draws with are asked for
 #[cfg(test)]
 static VELLO_PACE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Has Vello stop, as after an error, with the next tiles it draws not yet
@@ -2660,6 +2695,8 @@ pub struct Painter {
     tint: bool,
     dirty: bool,
     requests: Arc<Requests>,
+    /// Of the frames taken in this pass
+    holds: Vec<Hold>,
     /// Nodes' custom effects to run, see effects.rs
     effects: Sender<Job>,
     /// What effects drew, whole, kept on their thread
@@ -3008,6 +3045,7 @@ impl Painter {
             tint: false,
             dirty: true,
             requests,
+            holds: Vec::new(),
             effects,
             effects_waiting: Vec::new(),
             effects_running: HashMap::new(),
@@ -3211,8 +3249,12 @@ impl Painter {
                     self.handle(image);
                     on_images += started.elapsed();
                 }
-                while let Some(one) = message {
+                while let Some(mut one) = message {
                     if self.holds_up(&one) {
+                        // What it waits for may be waiting for images
+                        if let Msg::Frame(frame) = &mut one {
+                            frame.hold = None;
+                        }
                         self.held.push_back(one);
                         message = held.pop_front().or_else(|| if enough { None } else { messages.try_recv().ok() });
                         continue;
@@ -3261,6 +3303,7 @@ impl Painter {
                     message = held.pop_front().or_else(|| if enough { None } else { messages.try_recv().ok() });
                 }
                 self.settle_units();
+                self.holds.clear();
             }
             // Nothing drawn now would be shown. The present thread has it
             // started over
@@ -5562,7 +5605,7 @@ impl Painter {
     fn vello_render_at(&mut self, left: i32, top: i32, phase: (f32, f32), w: i32, h: i32, px: f32, reach: Rect, budget: Option<Duration>, copy: bool, kept: Option<(super::vello::Kept, i32, i32)>) -> Result<(Arc<Tex>, Counts, String, bool), String> {
         let _span = super::span::span("vello render at");
         #[cfg(test)]
-        std::thread::sleep(Duration::from_millis(VELLO_PACE.load(std::sync::atomic::Ordering::Relaxed)));
+        std::thread::sleep(Duration::from_millis(VELLO_PACE.load(std::sync::atomic::Ordering::Relaxed)) / 2);
         let started = Instant::now();
         let Some(mut vello) = self.vello.take() else { return Err("no Vello".into()) };
         let _ = self.gpu.context.flush_and_submit();
@@ -6095,6 +6138,8 @@ impl Painter {
             }
         }
         drop(asked_span);
+        #[cfg(test)]
+        std::thread::sleep(Duration::from_millis(VELLO_PACE.load(std::sync::atomic::Ordering::Relaxed)) / 2);
         let stats = format!(
             "{w}x{h} units={units} reused={reused} made={made_count} rough={rough} encoding={encoding:.1?} scene={scene_mb:.1}MB paths={} clips={} kinds={:?} sizes={:?} times={:?} blurs={blurs} skia_gpu={skia_gpu:?} inexact={inexact} pages={used_pages} fell_back={}k px encoded={:.1}ms (stamps {:.1} put {:.1} append {:.1}) skia={:.1}ms vello_cpu={:.1}ms (blurs {:.1}ms) vello={:.1}ms steps={steps:?} atlas={}k {}",
             paths,
@@ -7615,7 +7660,10 @@ impl Painter {
     /// False to stop
     fn handle(&mut self, message: Msg) -> bool {
         match message {
-            Msg::Frame(frame) => self.frame(*frame),
+            Msg::Frame(mut frame) => {
+                self.holds.extend(frame.hold.take());
+                self.frame(*frame)
+            }
             Msg::Unpark(tab) => {
                 trace(|| format!("{tab} unparked"));
                 let parked = self.parked.len();
