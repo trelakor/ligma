@@ -1,15 +1,20 @@
 //! Many things coming at once: hundreds of photos pasted and swapped as the
-//! view moves, and pages of a file switched between before they've loaded
+//! view moves, big edits undone over and over, text whose font comes late, and
+//! pages of a file switched between before they've loaded
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::super::super::present::SHOWN;
 use super::super::super::rt::Value;
+use super::super::SLICE_IN_TEST;
 use super::editing::{boxed, path_of, set_geometry};
+use super::memory::gpu_used;
 use super::page::{Fields, Page};
+use super::shuffled::Random;
 use super::stage::{Fixture, Look, Stage, DECODED, PACE};
 use super::{check, data, fail, Allow};
 
@@ -247,6 +252,155 @@ fn photos_pasted_and_swapped_waits() {
         let of = |at: f64| gaps[(gaps.len() as f64 * at) as usize].0;
         println!("round {round}: {} frames, half {:.1} ms apart, 1 in 100 {:.1}, the longest {:?}, edits at {:?}", shown.len(), of(0.5), of(0.01), gaps.iter().take(4).map(|(took, at)| format!("{took:.0} at {at:.0}")).collect::<Vec<_>>(), edits.iter().map(|at| (*at - began).as_millis()).collect::<Vec<_>>());
     }
+}
+
+/// A big edit undone and redone over and over looks right each time, and
+/// takes no more memory after 20 times than after a few
+#[test]
+fn big_edits_undone_over_and_over() {
+    let test = "bursts::big_edits_undone_over_and_over";
+    super::close();
+    let mut cards = Cards::new();
+    let all = cards.group(1000, 0, GREEN, 0);
+    cards.show(&[all]);
+    let look = Look::new(-10.0, -10.0, 0.4, (420, 1000));
+    let mut stage = Stage::open(&cards.fixture, true, None);
+    stage.tab("edited").send(&cards.page.whole(), |header| look.put(header));
+    let before = stage.still().coarse();
+    let was = cards.page.clone();
+    // All moved, half in another color and with another photo, and one in
+    // ten gone
+    let blue = cards.page.paint(cards.solid, BLUE);
+    let photos: Vec<u32> = (0..1000).map(|index| cards.photo(3000 + index)).collect();
+    let outline = cards.outlines[0];
+    let ids: Vec<u32> = cards.page.within(all).into_iter().filter(|id| ["FILL", "STATIC_TRANSFORM_BINDING"].contains(&cards.page.node(*id).op())).chain([all]).collect();
+    let mut index = 0;
+    let edit = cards.page.edit(&ids, |_, _, node| match node.op() {
+        "GROUP" => {
+            let left: Vec<u32> = node.children().into_iter().enumerate().filter(|(at, _)| at % 10 != 3).map(|(_, id)| id).collect();
+            node.set_children(&left);
+        }
+        "FILL" => {
+            index += 1;
+            if index % 4 < 2 {
+                node.set_paint(if path_of(node) == outline { blue } else { photos[index / 2 % photos.len()] });
+            }
+        }
+        _ => {
+            let (x, y) = node.place().unwrap();
+            node.put((x + 6.0, y + 3.0));
+        }
+    });
+    let now = cards.page.clone();
+    stage.send(&edit, |header| look.put(header));
+    let after = stage.still().coarse();
+    let mut opened = |page: &Page, name: &str| {
+        stage.tab(name).send(&page.clone().whole(), |header| look.put(header));
+        stage.still().coarse()
+    };
+    let (fresh_was, fresh_now) = (opened(&was, "before"), opened(&now, "after"));
+    check(test, &before, "opened before", &fresh_was, &SQUARES);
+    check(test, &after, "opened after", &fresh_now, &SQUARES);
+    let mut page = cards.page;
+    stage.tab("over and over").send(&page.whole(), |header| look.put(header));
+    stage.still();
+    let mut held = Vec::new();
+    for round in 1..=20 {
+        // Quickly at times, as with the keys held down
+        let quick = round % 3 == 0;
+        for (to, expected, what) in [(&was, &fresh_was, "undone"), (&now, &fresh_now, "redone")] {
+            let sent = page.back_to(to).unwrap();
+            stage.send(&sent, |header| look.put(header));
+            if quick {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            check(test, &stage.now().coarse(), &format!("{what} {round}"), expected, &SQUARES);
+        }
+        assert_eq!(stage.refused(), 0, "{test}: round {round} wasn't taken in");
+        check(test, &stage.still().coarse(), &format!("redone {round}, left alone"), &fresh_now, &SQUARES);
+        let mut sizes = stage.sizes();
+        sizes.push(("KB of the GPU", gpu_used() as usize >> 10));
+        held.push(sizes);
+    }
+    let grown: Vec<String> = held[5]
+        .iter()
+        .filter_map(|(name, early)| {
+            let of = |round: usize| held[round].iter().find(|(other, _)| other == name).map_or(0, |(_, count)| *count);
+            let late = (17..20).map(of).min().unwrap();
+            let early = (4..8).map(of).max().unwrap().max(*early);
+            (late > early + early / 20 + if name.starts_with("KB") { 4096 } else { 8 }).then(|| format!("{name}: {early} after some, {late} after 20"))
+        })
+        .collect();
+    for (name, _) in &held[19] {
+        let each: Vec<usize> = held.iter().map(|round| round.iter().find(|(other, _)| other == name).map_or(0, |(_, count)| *count)).collect();
+        if each.iter().any(|count| *count != each[0]) {
+            println!("  {name:20} {each:?}");
+        }
+    }
+    assert!(grown.is_empty(), "{test}: {}", grown.join("\n"));
+}
+
+/// Text Figma sends without its glyphs till its font's there, which changes to
+/// other fonts' before it's drawn, ends as if opened like that
+#[test]
+fn text_whose_font_comes_late() {
+    let test = "bursts::text_whose_font_comes_late";
+    super::close();
+    let mut off = Vec::new();
+    for (scene, seed) in [("text", 1), ("writing", 2)] {
+        let fixture = Fixture::open(&data().join(format!("scenes/{scene}.zip")));
+        let mut random = Random::seeded(seed);
+        let look = Look::new(0.0, 0.0, 1.0, (820, 720));
+        let mut stage = Stage::open(&fixture, true, None);
+        let page = Page::read(&fixture.frames[0]);
+        let texts: Vec<u32> = page.within(page.root).into_iter().filter(|id| page.node(*id).get("geometry").is_some_and(|geometry| geometry.get("glyphBatch").is_some())).collect();
+        assert!(texts.len() > 1, "{test}: no text in {scene}");
+        let geometry: Vec<Value> = texts.iter().map(|id| page.node(*id).get("geometry").unwrap().clone()).collect();
+        for time in 0..6 {
+            let mut page = page.clone();
+            stage.tab(&format!("typed {time}")).send(&page.whole(), |header| look.put(header));
+            // While it's still loading at times
+            if time % 2 == 0 {
+                stage.still();
+            }
+            SLICE_IN_TEST[0].store([1, 3, usize::MAX][random.below(3)], Ordering::Relaxed);
+            let changed: Vec<u32> = (0..1 + random.below(texts.len())).map(|_| texts[random.below(texts.len())]).collect::<HashSet<u32>>().into_iter().collect();
+            let nothing = page.path(path_of(&page.node(texts[0])), |path| {
+                path.keep(|name| name != "metadata");
+                path.set("commands", Value::Bytes(vec![0]));
+            });
+            // Nothing of it, then another's outlines a few times
+            for step in 0..2 + random.below(4) {
+                let sent = page.edit(&changed, |_, _, node| match step {
+                    0 => set_geometry(node, "pathIndex", Value::Uint(nothing)),
+                    _ => {
+                        let Value::Record(mut geometry) = geometry[random.below(geometry.len())].clone() else { return };
+                        // In its own color
+                        let own = node.get("geometry").unwrap().get("paintIndices").unwrap().clone();
+                        geometry.iter_mut().filter(|(name, _)| &**name == "paintIndices").for_each(|(_, paints)| *paints = own.clone());
+                        node.set("geometry", Value::Record(geometry));
+                    }
+                });
+                stage.send(&sent, |header| look.put(header));
+                std::thread::sleep(Duration::from_millis([0, 0, 5, 20][random.below(4)]));
+            }
+            let shown = [("at once", stage.now()), ("still", stage.still())];
+            SLICE_IN_TEST[0].store(usize::MAX, Ordering::Relaxed);
+            assert_eq!(stage.refused(), 0, "{test}: {scene} {time} wasn't taken in");
+            stage.tab(&format!("opened {time}")).send(&page.whole(), |header| look.put(header));
+            let fresh = stage.still();
+            for (when, shown) in shown {
+                let apart = shown.apart(&fresh, super::picture::LINE.min(REDRAWN.most));
+                println!("{test}: {scene} {time} {when}, {} changed: {apart}", changed.len());
+                if !apart.within(&super::near(scene)) {
+                    let seen = super::left(&format!("{test} {scene} {time} {when}"), &[("shown", &shown), ("opened like that", &fresh), ("differences", &shown.differences(&fresh))], &apart.to_string());
+                    off.push(format!("{scene} {time} {when}: {apart}, see {}", seen.display()));
+                }
+            }
+        }
+    }
+    assert!(off.is_empty(), "{}", off.join("\n"));
 }
 
 /// Pages of a file switched between as the first still loads: nothing of one
