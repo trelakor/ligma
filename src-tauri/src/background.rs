@@ -56,9 +56,14 @@ pub fn remove(app: &AppHandle, tab: u32, job: u64, bytes: &[u8]) -> Result<Strin
     }
 }
 
+/// Whether it takes BiRefNet, rather than Vision
+pub fn uses_model(app: &AppHandle) -> bool {
+    cfg!(birefnet) && (!cfg!(target_os = "macos") || crate::settings::current(app).use_background_model)
+}
+
 fn cut_out(app: &AppHandle, tab: u32, job: u64, bytes: &[u8]) -> Result<String, Failure> {
     #[cfg(target_os = "macos")]
-    if !(cfg!(birefnet) && crate::settings::current(app).use_background_model) {
+    if !uses_model(app) {
         return vision::remove(bytes);
     }
     #[cfg(birefnet)]

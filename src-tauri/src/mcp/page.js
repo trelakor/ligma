@@ -243,6 +243,7 @@
     if (node.isMask) out.mask = true;
     if (node.locked) out.locked = true;
     out.click = click(node);
+    out.ligma = LIGMA.effectOf(node) ?? undefined;
     motion(node, out);
     const modes = Object.entries(node.explicitVariableModes ?? {});
     if (modes.length) {
@@ -409,7 +410,9 @@
       "text, runs [{text, font, color, ...}] for parts that look different, case, decoration and link. To animate: " +
       'animate [{style "opacity", "position", "scale", "rotation", ' +
       '"size", "path" or "text_stagger", type "fadeIn", duration, delay, easing}] for Figma\'s animation styles, keyframes {"translation_x": [{at: 0, value: 0}, {at: 0.5, value: 80, ' +
-      'easing "ease_out"}]} (also opacity, rotation, scale_xy, width, fill, ...), both null to clear, and timeline, the seconds a frame on the page runs.',
+      'easing "ease_out"}]} (also opacity, rotation, scale_xy, width, fill, ...), both null to clear, and timeline, the seconds a frame on the page runs. ' +
+      'Ligma has over 30 effects of its own, such as Halftone, Glitter, Extrude 3D, Shape Fill and Displace, and image tools that remove a background, upscale, vectorize, isolate, erase, heal and adjust. ' +
+      'Prefer them to building the look by hand: {"op":"effect","node":id,"effect":"Halftone","preset","settings"} and {"op":"image","node":id,"do":"remove_background"}. get_design_system lists them with kinds ["effects"].',
     figjam:
       'Besides, edit makes in FigJam: STICKY (text, fills, wide true; 240 px square, or 416 by 240), SHAPE (shape "square", "ellipse", "diamond", ' +
       '"rounded_rectangle", "database", ...; text, fills, width, height), CONNECTOR (from and to: layer ids or "$ref"; line "elbowed", "straight" or ' +
@@ -427,6 +430,8 @@
       'For a variant, create type COPY of an asset with layers {"Headline": {text}, "Photo": {fills: [{"image": link}]}}. set takes fit [width, height] ' +
       "to resize an asset with what's in it.",
   };
+
+  const LIGMA = (__LIGMA__)({ Refused });
 
   const TOOLS = {
     async get_file(figma, { from = 0 }) {
@@ -627,12 +632,18 @@
         }
         list("components", items);
       }
+      // Ligma's own, only when asked for
+      if (kinds?.includes("effects")) Object.assign(out, LIGMA.catalog(query));
       return out;
     },
   };
 
   // Not tools of their own: Ligma calls them for a task (see tasks.rs)
-  const EDITING = (__EDITING__)({ Refused, breathe, nodesById, pageOf, isMixed });
+  const EDITING = (__EDITING__)({ Refused, breathe, nodesById, pageOf, isMixed, ligma: LIGMA });
+  // Whether a call needs the effects library, which only loads with its
+  // setting on otherwise
+  const usesEffects = (tool, args) =>
+    window.figma?.editorType === "figma" && ((tool === "edit" && args.changes?.some?.((change) => change?.op === "effect")) || (tool === "get_design_system" && args.kinds?.includes("effects")));
 
   // The window's list of calls (window.js), which mustn't get in the way of
   // the call itself
@@ -666,6 +677,7 @@
         return "unavailable";
       }
       if (!alive(figma)) return "closed";
+      if (usesEffects(tool, args) && !window.__ligmaEffects?.tools) return "effects";
       const run = Object.hasOwn(TOOLS, tool) ? TOOLS[tool] : Object.hasOwn(EDITING, tool) ? EDITING[tool] : null;
       const listed = tool === "edit" || run === TOOLS[tool];
       started.add(id);

@@ -9,7 +9,7 @@ use super::guides;
 use super::tasks::{self, Caller};
 use crate::tabs::FileTab;
 
-const TYPES: [&str; 3] = ["variables", "styles", "components"];
+const TYPES: [&str; 4] = ["variables", "styles", "components", "effects"];
 
 /// The changes `edit` takes, which edit.js reads
 const EDIT: &str = r##"Makes changes in a file, in order: all of them, or none if one fails. Each is one of:
@@ -17,6 +17,7 @@ const EDIT: &str = r##"Makes changes in a file, in order: all of them, or none i
 {"op":"set","node":id,...props}
 {"op":"move","node":id,"parent":id if another,"index":0}
 {"op":"delete","nodes":[id]}
+{"op":"effect"} and {"op":"image"}: Ligma's own effects and AI image tools, listed by get_design_system
 "$card" stands for a layer an earlier change in the call made with "as":"card".
 Props are as get_nodes shows them: name, x, y, width, height, rotation, opacity, hidden, absolute, sizing ["fill","hug"], layout {direction, gap, padding, align, wrap} or null, fills ["#RRGGBB", {"variable": name}, {"gradient":"linear","angle":180,"stops":["#RRGGBB 0%", ...]}, {"image": link or path}], fillStyle name, stroke {paint, weight, align}, radius, effects [{"kind":"drop_shadow", x, y, blur, spread, color}], clip, text "..." or {text, font "Inter Bold", size, lineHeight, letterSpacing, color, align, style}, properties {name: value} of an INSTANCE.
 Prefer auto layout to x and y."##;
@@ -132,11 +133,11 @@ pub fn list() -> Vec<Value> {
         tool(
             "get_design_system",
             "Get design system",
-            "The variables, styles and components defined in a file.",
+            "The variables, styles and components defined in a file, or Ligma's own effects and image tools with kinds [\"effects\"].",
             json!({
                 "file": read,
                 "query": { "type": "string", "description": "Part of the name, in any case" },
-                "kinds": { "type": "array", "items": { "enum": TYPES }, "description": "All of them if left out" },
+                "kinds": { "type": "array", "items": { "enum": TYPES }, "description": "All but effects if left out" },
             }),
             json!(["file"]),
         ),
@@ -301,6 +302,9 @@ pub fn call(app: &AppHandle, caller: &Caller, name: &str, args: &Value) -> Resul
         None => args.get("file").into_iter().collect::<Vec<_>>(),
     };
     let keys: Vec<String> = used.into_iter().filter_map(|file| Some(find_to_read(&files, file.as_str()?).ok()?.key.clone())).collect();
+    if !matches!(name, "propose_task" | "check_task" | "finish_task" | "edit") {
+        tasks::reading(app, caller, &keys);
+    }
     let mut content = run(app, caller, name, args, &files)?;
     // Where work begins, agents get it again: one may have lost it since, or
     // share its connection with others
@@ -497,9 +501,9 @@ mod tests {
 
     #[test]
     fn stays_small() {
-        // Some 2,400 tokens in every session. What only some files need goes in
+        // Some 2,500 tokens in every session. What only some files need goes in
         // get_file's answer instead (`EDITS` in page.js)
         let size = serde_json::to_string(&list()).unwrap().len();
-        assert!(size < 9600, "{size}");
+        assert!(size < 9900, "{size}");
     }
 }

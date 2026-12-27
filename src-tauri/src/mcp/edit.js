@@ -15,7 +15,7 @@
 //   plugin API can't bring a removed layer back
 //
 // Properties are written the way `get_nodes` shows them
-({ Refused, breathe, nodesById, pageOf, isMixed }) => {
+({ Refused, breathe, nodesById, pageOf, isMixed, ligma }) => {
   // Layers, those inside them included, a task may delete before it has to
   // ask about that alone. `deleted` counts those of its earlier edits, and
   // `deletes` has all those the user agreed to
@@ -343,6 +343,24 @@
 
   // Figma won't remove the page it shows, and the user may be on one a task
   // made
+  // Table cells don't say they're removed, but have no parent to give
+  const isThere = (node) => {
+    try {
+      return Boolean(node && !node.removed && node.parent);
+    } catch {
+      return false;
+    }
+  };
+  // The layers of `ids` still there, by id. All at once, as Figma takes a
+  // tenth of a second for each that's gone
+  const stillThere = async (figma, ids) => {
+    const nodes = await Promise.all(ids.map((id) => figma.getNodeByIdAsync(id)));
+    return new Map(ids.map((id, at) => [id, nodes[at]]).filter(([, node]) => isThere(node)));
+  };
+
+  // What undoing an edit looks at
+  const idsOf = ({ nodes, marks, made }) => [...new Set([...nodes.map(({ id }) => id), ...Object.keys(marks ?? {}), ...made])];
+
   const removeNode = async (figma, node) => {
     if (node === figma.currentPage) await figma.setCurrentPageAsync(figma.root.children.find((page) => page !== node));
     node.remove();
@@ -421,16 +439,17 @@
   // `id key`, and `failing` what Figma wouldn't put back for one, which so
   // isn't anyone's change. Returns what it left alone, and what Figma
   // wouldn't put back
-  const revert = async (figma, entry, careful, made = new Set(entry.made), kept = new Set(), failing = new Set()) => {
+  const revert = async (figma, entry, careful, made = new Set(entry.made), kept = new Set(), failing = new Set(), there = null) => {
     const left = new Map();
     const stuck = new Map();
     const nodes = new Map();
     // As undoing starts, before putting one layer back moves those in it
     const found = new Map();
+    there ??= await stillThere(figma, idsOf(entry));
     for (const { id, before, after, place } of entry.nodes) {
-      const node = await figma.getNodeByIdAsync(id);
+      const node = there.get(id);
       // Someone removed it since, which stands
-      if (!node || node.removed) continue;
+      if (!isThere(node)) continue;
       await pageOf(node)?.loadAsync?.();
       nodes.set(id, node);
       const was = snapshot(node);
@@ -450,8 +469,8 @@
     // Before anything is put back too, as that may change these
     const changed = new Set();
     for (const [id, mark] of careful ? Object.entries(entry.marks ?? {}) : []) {
-      const node = await figma.getNodeByIdAsync(id);
-      if (!node || node.removed) continue;
+      const node = there.get(id);
+      if (!isThere(node)) continue;
       await pageOf(node)?.loadAsync?.();
       if (markOf(node) !== mark) changed.add(id);
     }
@@ -487,6 +506,7 @@
       }
       await pageOf(parent)?.loadAsync?.();
       parent.appendChild(node);
+      ligma.release(node);
       moved.push({ node, parent, order: entry.orders[place.parent] });
     }
     // Someone may have changed what a later edit did to it, back to how this
@@ -496,9 +516,9 @@
       if (key && key !== "place" && !MOVES.includes(key)) changed.add(id);
     }
     for (const id of entry.made) {
-      const node = await figma.getNodeByIdAsync(id);
+      const node = there.get(id);
       // Goes with the layer it's in
-      if (!node || node.removed || made.has(node.parent?.id)) continue;
+      if (!isThere(node) || made.has(node.parent?.id)) continue;
       if (careful && within(node).some((one) => !made.has(one.id) || changed.has(one.id))) left.set(id, named(node));
       else await removeNode(figma, node);
     }
@@ -1167,7 +1187,9 @@
 
   const edit = async (figma, { changes, scope, created, marks: marked = {}, removed: earlier = [], deletes, deleted, time, client }) => {
     const find = finders(figma);
-    const deadline = Date.now() + time;
+    // Ligma's effects and image tools take a while each
+    const slow = changes.filter(({ op }) => op === "effect" || op === "image").length;
+    const deadline = Date.now() + time + Math.min(slow * 45, 270) * 1000;
     const inTime = () => {
       if (Date.now() > deadline) throw new Refused("That took too long. Send fewer changes at once.");
     };
@@ -1234,6 +1256,8 @@
       }
       for (const child of Array.isArray(op.children) ? op.children : []) await checkJoins(child, false);
     };
+    // Groups of effects made anew, which the old one gives way to
+    const replaced = new Set();
     // What a task's own layer would take with it that isn't its own
     const others = (node) => within(node).filter((one) => !own.has(one.id));
     const isRef = (id) => typeof id === "string" && id.startsWith("$");
@@ -1270,8 +1294,18 @@
               doomed.push(one);
             }
           }
+        } else if (op.op === "effect" || op.op === "image") {
+          for (const id of Array.isArray(op.with) ? op.with : []) if (!isRef(id)) await lookUp(id, "with");
+          if (isRef(op.node)) continue;
+          const node = await lookUp(op.node, "node");
+          check(node, "change");
+          if (op.op === "image") ligma.checkImage(node, op);
+          else {
+            const outer = ligma.checkEffect(node, op)?.outer;
+            if (outer && own.has(outer.id) && within(outer).some((one) => marked[one.id] && marked[one.id] !== markOf(one))) theirs.add(outer.id);
+          }
         } else {
-          throw new Refused(`op can be create, set, move or delete, not ${JSON.stringify(op.op)}`);
+          throw new Refused(`op can be create, set, move, delete, effect or image, not ${JSON.stringify(op.op)}`);
         }
       } catch (error) {
         throw error instanceof Refused ? new Refused(`Nothing was changed. Change ${i + 1}: ${error.message}`) : error;
@@ -1457,10 +1491,7 @@
       const placed = {};
       for (const [, { node, place }] of touched) if (place && !node.removed && node.parent) placed[node.parent.id] ??= node.parent.children.map((one) => one.id);
       const marks = {};
-      for (const id of [...made, ...[...touched.keys()].filter((id) => own.has(id))]) {
-        const node = await figma.getNodeByIdAsync(id);
-        if (node && !node.removed) marks[id] = markOf(node);
-      }
+      for (const [id, node] of await stillThere(figma, [...made, ...[...touched.keys()].filter((id) => own.has(id))])) marks[id] = markOf(node);
       return { orders, placed, made: [...made], marks, nodes, ...(await library.entry(figma, things, madeThings, own)) };
     };
 
@@ -1492,6 +1523,47 @@
         made: [...journal.made, ...madeThings],
         failed: `${why}. Taking the changes back didn't work for ${stayed.map((one) => `${one.name} (${one.id})`).slice(0, 10).join(", ")}, so look at the file with get_nodes before going on.`,
       };
+    };
+
+    // Something Ligma made of layers there already, which stay theirs
+    const claimMade = (op, node, replaces) => {
+      roots.push(node.id);
+      for (const one of within(node)) {
+        if (foreign.has(one.id)) continue;
+        made.add(one.id);
+        own.add(one.id);
+      }
+      if (op.as !== undefined) refs.set(`$${String(op.as).replace(/^\$/, "")}`, node);
+      answer.push({ ...(op.as !== undefined ? { as: op.as } : {}), ...named(node), ...(replaces ? { replaces } : {}) });
+    };
+    const useEffect = async (op) => {
+      const node = await lookUp(op.node, "node");
+      const wanted = op.with ? { ...op, with: await Promise.all(op.with.map(async (id) => (await lookUp(id, "with")).id)) } : op;
+      const change = ligma.checkEffect(node, op);
+      if (!change) {
+        find.join([node]);
+        const group = await ligma.makeEffect(figma, node, wanted);
+        claimMade(op, group);
+        return group;
+      }
+      const { group, outer } = change;
+      touch(outer);
+      ordered(outer.parent);
+      const { made: fresh } = await ligma.changeEffect(figma, group, wanted);
+      claimMade(op, fresh, outer.id);
+      outer.visible = false;
+      hidden.set(outer.id, outer);
+      replaced.add(outer.id);
+      return fresh;
+    };
+    const useImage = async (op) => {
+      const node = await lookUp(op.node, "node");
+      ligma.checkImage(node, op);
+      touch(node);
+      ordered(node.parent);
+      const layer = await ligma.image(node, op);
+      if (layer) claimMade(op, layer);
+      return layer ?? node;
     };
 
     // Shows on the canvas where it's got to, and lets that be drawn
@@ -1551,6 +1623,9 @@
           const { op: _, node: __, parent: ___, index: ____, ...props } = op;
           await setProps(figma, node, props, find);
           await shows(node);
+        } else if (op.op === "effect" || op.op === "image") {
+          window.__ligmaMcpCanvas?.working(client, await lookUp(op.node, "node"));
+          await shows(await (op.op === "effect" ? useEffect(op) : useImage(op)));
         } else {
           for (const id of op.nodes ?? [op.node]) {
             const node = await lookUp(id, "node");
@@ -1579,7 +1654,7 @@
     }
 
     // Moves in this edit may have put more in what it deletes
-    const deletedNow = [...hidden.values()].filter((node) => !node.removed);
+    const deletedNow = [...hidden.values()].filter((node) => !node.removed && !replaced.has(node.id));
     const taken = toll(deletedNow);
     const added = [...taken.ids].filter((id) => !planned.ids.has(id));
     if (added.length) {
@@ -1636,11 +1711,12 @@
   const rest = async (figma, journal, kept) => {
     const seen = new Set();
     const out = [];
+    const there = await stillThere(figma, [...new Set(journal.flatMap((entry) => entry.nodes.map(({ id }) => id)))]);
     for (const entry of journal) {
       const nodes = [];
       for (const { id, before, after, place, ...one } of entry.nodes) {
-        const node = await figma.getNodeByIdAsync(id);
-        const now = node && !node.removed ? snapshot(node) : {};
+        const node = there.get(id);
+        const now = node ? snapshot(node) : {};
         const [was, left] = [{ ...before }, { ...after }];
         for (const key of Object.keys(before)) {
           const tag = `${id} ${key}`;
@@ -1664,8 +1740,9 @@
     const made = new Set(journal.flatMap((entry) => entry.made));
     const kept = new Set();
     const failing = new Set();
+    const known = await stillThere(figma, [...new Set(journal.flatMap(idsOf))]);
     for (const entry of [...journal].reverse()) {
-      const result = await revert(figma, entry, true, made, kept, failing);
+      const result = await revert(figma, entry, true, made, kept, failing, known);
       for (const node of result.left) left.set(node.id, node);
       for (const node of result.stuck) stuck.set(node.id, node);
     }
@@ -1673,10 +1750,11 @@
     // the layer back as it was
     const first = new Map();
     for (const { nodes, orders } of journal) for (const one of nodes) if (!first.has(one.id)) first.set(one.id, { ...one, order: one.place && !one.place.follows ? orders[one.place.parent] : null });
+    const there = await stillThere(figma, [...left.keys(), ...stuck.keys()].filter((id) => !library.isOne(id)));
     for (const list of [left, stuck]) {
-      for (const id of list.keys()) {
+      for (const id of [...list.keys()]) {
         if (library.isOne(id)) continue;
-        const node = await figma.getNodeByIdAsync(id);
+        const node = there.get(id);
         const was = first.get(id);
         const back = node && was && same(snapshot(node), was.before) && (!was.place || was.place.parent === node.parent?.id) && (!was.order || inPlace(id, was.order, node.parent.children));
         if (!node || (back && !made.has(id))) list.delete(id);
@@ -1700,12 +1778,13 @@
       const known = inside[node.id] && new Set(inside[node.id]);
       return known && within(node).some((one) => !known.has(one.id));
     };
+    const there = await stillThere(figma, ids.filter((id) => !library.isOne(id)));
     for (const id of ids) {
       if (library.isOne(id)) {
         (await library.get(figma, id))?.remove();
         continue;
       }
-      const node = await figma.getNodeByIdAsync(id);
+      const node = there.get(id);
       if (!node || node.removed) continue;
       await pageOf(node)?.loadAsync?.();
       const more = grew(node);

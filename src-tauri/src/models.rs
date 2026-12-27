@@ -38,6 +38,18 @@ fn named(name: &str) -> Option<&'static Model> {
     ALL.into_iter().find(|model| model.name == name)
 }
 
+/// Whether the model named `name` is there for an AI tool to use, or what
+/// to tell it. Asks the person for it, without waiting for them, as AI
+/// tools give up on slow calls
+pub fn offer(app: &AppHandle, name: &str) -> Result<(), String> {
+    #[cfg(birefnet)]
+    if let Some(model) = named(name).filter(|_| supported()) {
+        return model.offer(app);
+    }
+    let _ = (app, name);
+    Ok(())
+}
+
 fn model_state(app: &AppHandle, name: &str) -> ModelState {
     #[cfg(birefnet)]
     if let Some(model) = named(name).filter(|_| supported()) {
@@ -106,6 +118,7 @@ mod download {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::{mpsc, Mutex, MutexGuard, OnceLock};
+    use std::time::{Duration, Instant};
 
     use ort::environment::Environment;
     use sha2::{Digest, Sha256};
@@ -313,6 +326,17 @@ mod download {
     /// Every model, for what they share
     pub const ALL: [&Model; 5] = [&BACKGROUND, &OBJECTS, &UPSCALE, &UPSCALE_FAST, &UPSCALE_ART];
 
+    /// The folder in the models folder with what Core ML made of them
+    #[cfg(target_os = "macos")]
+    pub const PREPARED: &str = "coreml";
+
+    /// How long an AI tool doesn't ask again for a model that was declined
+    const DECLINED: Duration = Duration::from_secs(10 * 60);
+
+    /// The models an AI tool asked the person for: when they declined, or
+    /// None until they answer
+    static OFFERED: Mutex<Vec<(&str, Option<Instant>)>> = Mutex::new(Vec::new());
+
     /// Why a model isn't there to use
     pub enum Missing {
         /// The person didn't want it downloaded, or cancelled it
@@ -395,7 +419,7 @@ mod download {
             }
             let folder = folder(app).map_err(|error| failed(self, error))?;
             if !self.installed(&folder) {
-                if self.cancels.load(Ordering::SeqCst) != cancels || !self.ask(app, &folder) || cancelled() {
+                if self.cancels.load(Ordering::SeqCst) != cancels || !self.ask(app, &folder, false) || cancelled() {
                     return Err(Missing::Cancelled);
                 }
                 match self.download(app, &folder, true) {
@@ -408,6 +432,42 @@ mod download {
                 }
             }
             Ok((held, folder))
+        }
+
+        /// See `super::offer`
+        pub fn offer(&'static self, app: &AppHandle) -> Result<(), String> {
+            let folder = folder(app)?;
+            if self.installed(&folder) {
+                return Ok(());
+            }
+            let (doing, name) = (self.doing, self.title.trim_start_matches("Download ").to_lowercase());
+            if let Some(percent) = *self.downloading.lock().unwrap() {
+                return Err(format!("{doing} needs the {name}, which Ligma is downloading: {percent}% so far. Nothing was changed. Do the rest, then try again."));
+            }
+            let mut offered = OFFERED.lock().unwrap();
+            offered.retain(|(_, declined)| declined.is_none_or(|at| at.elapsed() < DECLINED));
+            match offered.iter().find(|(offered, _)| *offered == self.name) {
+                Some((_, Some(_))) => return Err(format!("{doing} needs the {name}, which the user chose not to download. Nothing was changed. They can still get it in Ligma's Settings, under Images.")),
+                Some((_, None)) => {}
+                None => {
+                    offered.push((self.name, None));
+                    let app = app.clone();
+                    std::thread::spawn(move || {
+                        let held = lock();
+                        // Another job may have got it meanwhile
+                        let wanted = self.installed(&folder) || self.ask(&app, &folder, true);
+                        drop(held);
+                        let mut offered = OFFERED.lock().unwrap();
+                        offered.retain(|(offered, _)| *offered != self.name);
+                        if wanted {
+                            self.install(&app);
+                        } else {
+                            offered.push((self.name, Some(Instant::now())));
+                        }
+                    });
+                }
+            }
+            Err(format!("{doing} needs the {name}, which Ligma downloads once. The user is being asked in Ligma whether to. Nothing was changed. Do the rest, then try again."))
         }
 
         /// Downloads it, unless it's there or on its way
@@ -444,6 +504,9 @@ mod download {
                 }
                 let _held = lock();
                 if let Ok(folder) = folder(&app) {
+                    // Made again for the others when they're next used
+                    #[cfg(target_os = "macos")]
+                    let _ = std::fs::remove_dir_all(folder.join(PREPARED));
                     let others = ALL.into_iter().filter(|other| other.name != self.name);
                     let shared = others.filter(|other| other.installed(&folder)).flat_map(|other| other.downloads()).collect::<Vec<_>>();
                     for download in self.downloads().filter(|download| !shared.iter().any(|kept| kept.file == download.file)) {
@@ -467,8 +530,9 @@ mod download {
         }
 
         /// Whether the person agrees to download it, and ONNX Runtime with
-        /// it on macOS if it's not there yet
-        fn ask(&self, app: &AppHandle, folder: &Path) -> bool {
+        /// it on macOS if it's not there yet. `unasked` when it's an AI tool
+        /// that wants it
+        fn ask(&self, app: &AppHandle, folder: &Path, unasked: bool) -> bool {
             let megabytes = |bytes: u64| (bytes as f64 / 1e6).round();
             let own = megabytes(self.files.iter().map(|download| download.size).sum());
             let missing: u64 =
@@ -490,7 +554,8 @@ mod download {
                 format!("{doing} with {model} needs a {own} MB model that Ligma downloads once from {host}. You can remove it in Settings.")
             };
             let (send, receive) = mpsc::channel();
-            crate::prompt::show(app, self.title, message, &["Cancel", "Download"], move |choice| {
+            let show = if unasked { crate::prompt::show_unasked } else { crate::prompt::show };
+            show(app, self.title, message, &["Cancel", "Download"], move |choice| {
                 let _ = send.send(choice == Some(1));
             });
             receive.recv().unwrap_or(false)

@@ -3742,6 +3742,22 @@
     // For adjustments.rs: what a paint has, and putting it on another
     settingsOf: (node, paint) => (state.on ? settingsOf(node, paint) : null),
     apply: (node, list, index, settings) => (state.on ? apply(node, list, index, settings) : Promise.resolve()),
+    // For Ligma MCP (mcp/ligma.js), whether or not the picker shows them:
+    // each adjustment as it's added, and `wanted`, by their ids, put on the
+    // image shown, over those it has. Null takes one off
+    tools: {
+      list: () => CATALOG.map(({ id, name }) => ({ id, name, settings: fresh(id) })),
+      read: (node, index) => settingsOf(node, paintsOf(node, "fills")[index]).items,
+      async apply(node, index, wanted) {
+        const had = settingsOf(node, paintsOf(node, "fills")[index]);
+        const items = { ...had.items };
+        for (const [id, item] of Object.entries(wanted)) {
+          if (item === null) delete items[id];
+          else items[id] = { on: true, ...like(items[id] ?? fresh(id), item) };
+        }
+        return apply(node, "fills", index, { v: 2, items, order: [...had.order.filter((id) => items[id]), ...Object.keys(items).filter((id) => !had.order.includes(id))] });
+      },
+    },
     set: (next) => {
       try {
         localStorage.setItem(KEY, JSON.stringify(next));

@@ -44,6 +44,10 @@ const EDIT_TIME: Duration = Duration::from_secs(15);
 /// give one. What isn't done by then goes on without it
 const CHANGE_TIME: Duration = Duration::from_secs(50);
 
+/// How long a tab shows an AI tool after it read its file, as it thinks
+/// between calls. As `PAUSE` in canvas.js
+const READ_PAUSE: Duration = Duration::from_secs(5);
+
 /// How long a page that's loading has to open the window it was asked to
 const OPENING: Duration = Duration::from_secs(30);
 
@@ -176,6 +180,17 @@ struct State {
     /// during
     #[serde(skip)]
     calls: HashSet<Call>,
+    /// Reads, which need no task, for the tabs to show
+    #[serde(skip)]
+    reads: Vec<Read>,
+}
+
+/// An AI tool reading a file, or just done with it
+struct Read {
+    call: Call,
+    key: String,
+    client: String,
+    ended: Option<Instant>,
 }
 
 /// Who makes a call
@@ -647,7 +662,24 @@ pub fn began(caller: &Caller) {
 }
 
 pub fn ended(call: Call) {
-    lock().calls.remove(&call);
+    let mut state = lock();
+    state.calls.remove(&call);
+    for read in state.reads.iter_mut().filter(|read| read.call == call) {
+        read.ended = Some(Instant::now());
+    }
+}
+
+/// A call reads the files with these keys
+pub fn reading(app: &AppHandle, caller: &Caller, keys: &[String]) {
+    let mut state = lock();
+    let shown = keys.iter().all(|key| state.reads.iter().any(|read| read.key == *key));
+    let client = client_title(caller.client.as_deref());
+    state.reads.extend(keys.iter().map(|key| Read { call: caller.call(), key: key.clone(), client: client.clone(), ended: None }));
+    state.used = true;
+    drop(state);
+    if !shown {
+        push(app);
+    }
 }
 
 pub fn cancelled(app: &AppHandle, connection: u64, number: u64) {
@@ -710,6 +742,22 @@ fn edited(app: &AppHandle, id: &str, key: &str, mut result: Value) -> Result<Edi
     failed.map_or(Ok(Edited::Made(answer)), Err)
 }
 
+/// The models Ligma's image tools need for `changes`, as `models` names
+/// them
+fn models(app: &AppHandle, changes: &Value) -> Vec<&'static str> {
+    let named = changes.as_array().into_iter().flatten().filter(|change| change["op"] == "image").filter_map(|change| {
+        Some(match (change["do"].as_str()?, change["quality"].as_str()) {
+            ("remove_background", _) if crate::background::uses_model(app) => "background",
+            ("isolate" | "erase", _) => "objects",
+            ("upscale", Some("fast")) => "upscale-fast",
+            ("upscale", Some("illustration")) => "upscale-art",
+            ("upscale", _) => "upscale",
+            _ => return None,
+        })
+    });
+    named.collect()
+}
+
 /// `edit`
 pub fn edit(app: &AppHandle, caller: &Caller, id: &str, file: &FileTab, changes: &Value) -> Result<Value, String> {
     let started = Instant::now();
@@ -732,7 +780,7 @@ pub fn edit(app: &AppHandle, caller: &Caller, id: &str, file: &FileTab, changes:
             let removed: Vec<&Value> = file.removed.iter().map(|item| &item["id"]).collect();
             // How the task last left what it made, to tell what someone
             // changed before deleting it
-            let deletes = changes.as_array().is_some_and(|changes| changes.iter().any(|change| change["op"] == "delete"));
+            let deletes = changes.as_array().is_some_and(|changes| changes.iter().any(|change| change["op"] == "delete" || change["op"] == "effect"));
             let marks: Map<String, Value> =
                 if deletes { file.each("marks").chain(file.each("thingMarks")).map(|(id, mark)| (id.clone(), mark.clone())).collect() } else { Map::new() };
             json!({
@@ -740,6 +788,10 @@ pub fn edit(app: &AppHandle, caller: &Caller, id: &str, file: &FileTab, changes:
                 "client": task.client, "time": EDIT_TIME.as_millis() as u64, "marks": marks,
             })
         };
+        if let Some(Err(missing)) = models(app, changes).into_iter().map(|model| crate::models::offer(app, model)).find(Result::is_err) {
+            crate::tabs::ask_attention(app);
+            return Err(missing);
+        }
         args["changes"] = changes.clone();
         let (at, task, key) = (app.clone(), id.to_owned(), file.key.clone());
         let outcome = super::page::change(app, file, "edit", args, until, move |outcome| {
@@ -916,6 +968,7 @@ pub(super) fn push(app: &AppHandle) {
         if !state.used {
             return;
         }
+        state.reads.retain(|read| read.ended.is_none_or(|at| at.elapsed() < READ_PAUSE));
         // Each file's cards, the oldest first
         let cards: Vec<(&Task, &TaskFile, &'static str)> = state
             .tasks
@@ -947,6 +1000,12 @@ pub(super) fn push(app: &AppHandle) {
                 )
             })
             .collect();
+        // Changes to review can wait
+        for read in state.reads.iter().filter(|_| on) {
+            if agents.get(&read.key).is_none_or(|agent| agent.phase == "review") {
+                agents.insert(read.key.clone(), Agent { client: read.client.clone(), phase: "reading" });
+            }
+        }
         (sent, agents)
     };
     for (tab, shown) in sent {

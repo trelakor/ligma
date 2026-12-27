@@ -31,7 +31,7 @@ fn script() -> &'static str {
     static SCRIPT: OnceLock<String> = OnceLock::new();
     SCRIPT.get_or_init(|| {
         let editing = include_str!("edit.js").replace("__LIBRARY__", include_str!("library.js")).replace("__MOTION__", include_str!("motion.js"));
-        include_str!("page.js").replace("__FIND_HOST__", crate::plugins::FIND_HOST_JS).replace("__EDITING__", &editing)
+        include_str!("page.js").replace("__FIND_HOST__", crate::plugins::FIND_HOST_JS).replace("__LIGMA__", include_str!("ligma.js")).replace("__EDITING__", &editing)
     })
 }
 
@@ -132,6 +132,12 @@ fn start(app: &AppHandle, file: &FileTab, tool: &str, args: &Value, changes: boo
                     }
                     "closed" => {
                         return Err("Figma closed its plugin API in this tab. Ask the user to right-click the tab in Ligma, then Reload.".into());
+                    }
+                    "effects" => {
+                        if let Some(webview) = crate::tabs::scriptable(app, file.tab) {
+                            crate::effects::add(&webview, file.tab);
+                        }
+                        unavailable_since = None;
                     }
                     // Still loading
                     _ => unavailable_since = None,
