@@ -1712,12 +1712,41 @@ fn heap_given_back_off() {
     });
     super::close();
     let since = std::time::Instant::now();
-    while since.elapsed() < Duration::from_secs(5) && free() > before / 2 {
-        std::thread::sleep(Duration::from_millis(20));
+    let mut after = usize::MAX;
+    while since.elapsed() < Duration::from_secs(10) && after > before / 2 {
+        // Looking holds the heap, and none of it's given back meanwhile
+        std::thread::sleep(Duration::from_secs(2));
+        after = free();
     }
-    let after = free();
     println!("{test}: {before} KB of the heap free, then {after} once off");
     assert!(after <= before / 2, "{test}: {after} KB of the heap free once off, of {before}");
+}
+
+/// Nor asked for any more once it's on again, which it'd hold up
+#[test]
+fn heap_not_given_back_on_again() {
+    let test = "memory::heap_not_given_back_on_again";
+    let look = Look { size: (1600, 1000), ..super::scenes::first("dense") };
+    let asked = || super::super::ASKED.load(Ordering::SeqCst);
+    open("scenes/dense", true, |open| drop(open.start(look).still()));
+    super::super::SKIPPED_IN_TEST.store(usize::MAX, Ordering::SeqCst);
+    let before = asked();
+    super::close();
+    let since = Instant::now();
+    while asked() == before && since.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let off = asked() - before;
+    let on = open("scenes/dense", true, |open| {
+        open.start(look).still();
+        let before = asked();
+        std::thread::sleep(Duration::from_millis(300));
+        asked() - before
+    });
+    super::super::SKIPPED_IN_TEST.store(0, Ordering::SeqCst);
+    println!("{test}: asked for {off} times once off, and {on} once on again");
+    assert!(off > 0, "{test}: never asked for once off");
+    assert_eq!(on, 0, "{test}: asked for as it draws again");
 }
 
 /// Asleep, the lines paths are simplified to are in a few blocks rather than
