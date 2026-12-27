@@ -24,7 +24,7 @@ use skia_safe::{
 
 use super::adjust::Adjust;
 use super::draw::{self, Counts, Img, Kit, MAX_SIGMA};
-use super::rt::{self, Forest, HashWrite, IdMap, MaskOpType, Node, Op, PaintType, Schema};
+use super::rt::{self, Forest, IdMap, MaskOpType, Mix, Node, Op, PaintType, Schema};
 use super::scene::Rgba;
 use super::spatial;
 use super::vello_blur::GlassLook;
@@ -720,8 +720,7 @@ const SPLIT_POINTS: u32 = 50_000;
 /// nodes it refers to, see `Tree::contents`
 /// What `node` draws of itself, and that but for its matrix
 fn own_hash(node: &Node) -> (u64, u64) {
-    use std::fmt::Write;
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = rt::Mixer::new();
     // Each field, so one added to `Node` has to be thought of here
     let Node {
         id,
@@ -773,7 +772,7 @@ fn own_hash(node: &Node) -> (u64, u64) {
     rt::bits(color.map(|color| [color.r, color.g, color.b, color.a])).hash(&mut hasher);
     (ext.is_some(), extra.len()).hash(&mut hasher);
     if let Some(ext) = ext {
-        let _ = write!(HashWrite(&mut hasher), "{ext:?}");
+        ext.mix(&mut hasher);
     }
     rt::hash_extra(&mut hasher, extra);
     // How many of each kind first, so a fill
@@ -783,14 +782,14 @@ fn own_hash(node: &Node) -> (u64, u64) {
         let rt::Geometry { path, paints, glyphs, extra } = geometry;
         (path.as_deref().map(rt::Path::content), glyphs, paints.len(), extra.len()).hash(&mut hasher);
         for paint in paints {
-            paint.hash_all(&mut hasher);
+            paint.mix(&mut hasher);
         }
         rt::hash_extra(&mut hasher, extra);
         0xfeu8.hash(&mut hasher);
     }
     (children.len(), child.is_some(), alpha_node.is_some(), color_node.is_some()).hash(&mut hasher);
     let free = hasher.finish();
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = rt::Mixer::new();
     free.hash(&mut hasher);
     across.hash(&mut hasher);
     rt::bits(*transform).hash(&mut hasher);
@@ -827,7 +826,7 @@ fn own_hashes(todo: Vec<ToHash>) -> Vec<(u32, (u64, u64))> {
 /// `contents`, each after those, which a frame can send after it, as a
 /// pattern's source
 fn hash(forest: &Forest, nodes: &[u32], owns: &IdMap<u32, (u64, u64)>, contents: &mut IdMap<u32, u64>) {
-    let mut visiting = std::collections::HashSet::new();
+    let mut visiting = rt::IdSet::default();
     let mut stack = Vec::new();
     for &id in nodes {
         stack.push((id, false));
@@ -845,7 +844,7 @@ fn hash(forest: &Forest, nodes: &[u32], owns: &IdMap<u32, (u64, u64)>, contents:
                 stack.extend(node.refs().filter(|id| !contents.contains_key(id) && !visiting.contains(id)).map(|id| (id, false)));
                 continue;
             }
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            let mut hasher = rt::Mixer::new();
             owns.get(&id).map_or(0, |own| own.0).hash(&mut hasher);
             for id in node.refs() {
                 contents.get(&id).copied().unwrap_or(0).hash(&mut hasher);
@@ -1211,10 +1210,10 @@ impl Tree {
     /// Of a change's `new` nodes, those with some of their children, or
     /// theirs, sent before: the way from the root to what changed, not what
     /// the view pans to, which comes all new
-    fn hot_after(&self, new: &[u32]) -> std::collections::HashSet<u32> {
-        let new: std::collections::HashSet<u32> = new.iter().copied().collect();
-        let mut over_old: HashMap<u32, bool> = HashMap::with_capacity(new.len());
-        let (mut stack, mut visiting) = (Vec::new(), std::collections::HashSet::new());
+    fn hot_after(&self, new: &[u32]) -> rt::IdSet<u32> {
+        let new: rt::IdSet<u32> = new.iter().copied().collect();
+        let mut over_old: IdMap<u32, bool> = IdMap::with_capacity_and_hasher(new.len(), Default::default());
+        let (mut stack, mut visiting) = (Vec::new(), rt::IdSet::default());
         for &id in &new {
             stack.push((id, false));
             while let Some((id, ready)) = stack.pop() {
@@ -1704,7 +1703,7 @@ impl Tree {
                 }
                 std::collections::hash_map::Entry::Occupied(_) => {
                     let count = twice.entry(worked_out as u64).or_insert(1);
-                    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                    let mut hasher = rt::Mixer::new();
                     (unit.key, *count).hash(&mut hasher);
                     unit.key = hasher.finish() as usize;
                     *count += 1;
@@ -1718,7 +1717,7 @@ impl Tree {
 
     /// What a unit of node `id` drawn with `at` inside `clips` is known by
     fn key_of(&self, id: u32, at: &Matrix, clips: &[Clip]) -> u64 {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let mut hasher = rt::Mixer::new();
         self.content(id).hash(&mut hasher);
         let mut values = [0.0f32; 9];
         for m in std::iter::once(at).chain(clips.iter().map(|(_, m, _)| m)) {
@@ -1811,7 +1810,7 @@ impl Tree {
         out: &mut Vec<TreeUnit>,
     ) {
         let inner = |index: u64| {
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            let mut hasher = rt::Mixer::new();
             (place, index).hash(&mut hasher);
             hasher.finish()
         };
@@ -1922,7 +1921,7 @@ impl Tree {
             m.get_9(&mut values);
             [values[0], values[1], values[2], values[3], values[4], values[5]]
         };
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let mut hasher = rt::Mixer::new();
         let mut at = Vec::new();
         for (fill, m, alone) in place.clips.iter() {
             (self.content(*fill), alone).hash(&mut hasher);
@@ -2043,7 +2042,7 @@ impl Tree {
     /// how opaque that is or how far it's blurred, and what else of it there
     /// is. By the id of what's in it too, as some of it's drawn by its nodes
     pub fn worn(&self, place: &Place) -> Option<Worn> {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let mut hasher = rt::Mixer::new();
         bits(&place.at).hash(&mut hasher);
         for (fill, m, alone) in place.clips.iter() {
             (self.content(*fill), bits(m), alone).hash(&mut hasher);
@@ -3447,7 +3446,7 @@ impl<'a> Drawer<'a> {
         let tiny = hard.is_none() && scale < least;
         let scale = if tiny { least } else { scale };
         let tile = if hard.is_some() { laid.tile } else { laid.whole };
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let mut hasher = rt::Mixer::new();
         (format!("{:?}", laid.kind), laid.spacing[0].to_bits(), laid.spacing[1].to_bits(), frame.left.to_bits(), frame.top.to_bits(), fine.map(f32::to_bits), tiny).hash(&mut hasher);
         let key = (source, hasher.finish(), scale.to_bits());
         let cached = self.tree.patterns.lock().unwrap().get_mut(&key).map(|tile| {
@@ -4272,7 +4271,6 @@ mod tests {
         let node = Node { op: Op::Fill, transform: Some(rt::IDENTITY), paint_size: Some([10.0, 10.0]), geometry: shape(&[paint.clone()]), ..Node::default() };
         WRITTEN.set(0);
         let (all, free) = own_hash(&node);
-        assert_eq!(WRITTEN.get(), 0, "bytes written out as text");
         assert_eq!(own_hash(&Node { id: 7, ..node.clone() }), (all, free));
 
         // Whatever of it changes, it's another
@@ -4286,6 +4284,7 @@ mod tests {
             change(&mut paint);
             with(&|node| node.geometry = shape(&[paint.clone()]))
         };
+        let stop = |position| rt::ColorStop { color, position };
         let moved = with(&|node| node.transform = Some([1.0, 0.0, 0.5, 0.0, 1.0, 0.0]));
         assert_eq!(moved.1, free);
         let mut hashes = vec![(all, free), moved, with(&|node| node.transform = None)];
@@ -4317,7 +4316,15 @@ mod tests {
             painted(&|paint| paint.transform = Some(rt::IDENTITY)),
             painted(&|paint| paint.image_scaling_factor = Some(0.5)),
             painted(&|paint| paint.pattern_source_node_id = Some(1)),
+            painted(&|paint| paint.gradient = Some(rt::Gradient { stops: vec![stop(0.0), stop(1.0)], ..Default::default() })),
+            painted(&|paint| paint.gradient = Some(rt::Gradient { stops: vec![stop(0.0), stop(0.5)], ..Default::default() })),
+            painted(&|paint| paint.image = Some(rt::Image { hash: vec![1; 20], ..Default::default() })),
+            painted(&|paint| paint.thumbnail = Some(rt::Image { hash: vec![1; 20], ..Default::default() })),
+            painted(&|paint| paint.custom_effect_texture = Some(rt::EffectTexture { intra_layer_chain: vec![rt::ChainEntry { params_json: Some("{}".into()), ..Default::default() }], ..Default::default() })),
+            with(&|node| node.ext = Some(Box::new(NodeExt { instance_transforms: vec![rt::IDENTITY; 2], ..NodeExt::default() }))),
+            with(&|node| node.ext = Some(Box::new(NodeExt { spatial_transform: vec![1.0; 12], ..NodeExt::default() }))),
         ]);
+        assert_eq!(WRITTEN.get(), 0, "bytes written out as text");
         let all: std::collections::HashSet<_> = hashes.iter().map(|(all, _)| all).collect();
         assert_eq!(all.len(), hashes.len(), "some hash the same");
     }

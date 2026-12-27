@@ -25,7 +25,6 @@
 // Not wired into the renderer yet
 #![allow(dead_code)]
 
-use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::hash::{BuildHasherDefault, Hash, Hasher};
@@ -475,7 +474,7 @@ pub(super) fn bits<const N: usize>(values: Option<[f32; N]>) -> Option<[u32; N]>
 }
 
 /// Feeds what's written to a hasher
-pub(super) struct HashWrite<'a>(pub &'a mut DefaultHasher);
+struct HashWrite<'a>(&'a mut Mixer);
 
 impl std::fmt::Write for HashWrite<'_> {
     fn write_str(&mut self, s: &str) -> std::fmt::Result {
@@ -486,12 +485,12 @@ impl std::fmt::Write for HashWrite<'_> {
     }
 }
 
-fn hash_floats(hasher: &mut DefaultHasher, values: &[f32]) {
+fn hash_floats(hasher: &mut Mixer, values: &[f32]) {
     // SAFETY: any f32's bytes are 4 u8s
     hasher.write(unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), std::mem::size_of_val(values)) });
 }
 
-pub(super) fn hash_extra(hasher: &mut DefaultHasher, extra: &Extra) {
+pub(super) fn hash_extra(hasher: &mut Mixer, extra: &Extra) {
     if !extra.is_empty() {
         let _ = write!(HashWrite(hasher), "{extra:?}");
     }
@@ -968,6 +967,12 @@ macro_rules! kiwi_enum {
                 $name::Unknown(value)
             }
         }
+        impl Mix for $name {
+            #[inline]
+            fn mix(&self, to: &mut Mixer) {
+                self.hash(to);
+            }
+        }
     };
 }
 
@@ -1337,7 +1342,7 @@ impl Path {
             return hash;
         }
         let Path { fill_rule, outline, metadata, content_hash: _, extra } = self;
-        let mut hasher = DefaultHasher::new();
+        let mut hasher = Mixer::new();
         (fill_rule, metadata.is_some(), extra.len()).hash(&mut hasher);
         if let Some(PathMetadata { kind, values, bounds, extra }) = metadata {
             (kind, values.len(), bits(bounds.map(|at| [at.x, at.y, at.w, at.h])), extra.len()).hash(&mut hasher);
@@ -1483,31 +1488,15 @@ pub struct Glyph {
     pub extra: Extra,
 }
 
-impl Glyph {
-    fn hash_to(&self, hasher: &mut DefaultHasher) {
+impl Mix for Glyph {
+    fn mix(&self, hasher: &mut Mixer) {
         let Glyph { path, position, font_size, rotation, style_id, emoji_paints, preserve_fractional_y, extra } = self;
         path.as_deref().map(Path::content).hash(hasher);
         let [x, y] = position.unwrap_or([f32::NAN; 2]);
         hash_floats(hasher, &[x, y, font_size.unwrap_or(f32::NAN), rotation.unwrap_or(f32::NAN)]);
         (style_id, preserve_fractional_y).hash(hasher);
-        if !emoji_paints.is_empty() {
-            let _ = write!(HashWrite(hasher), "{emoji_paints:?}");
-        }
+        emoji_paints.mix(hasher);
         hash_extra(hasher, extra);
-    }
-}
-
-impl Paint {
-    /// Hashes all of it, a color alone, as most are, by its bits
-    pub(super) fn hash_all(&self, hasher: &mut DefaultHasher) {
-        let Paint { kind, blend_mode, opacity, color, .. } = self;
-        let plain = *self == Paint { kind: *kind, blend_mode: *blend_mode, opacity: *opacity, color: *color, ..Paint::default() };
-        plain.hash(hasher);
-        if plain {
-            (kind, blend_mode, opacity.map(f32::to_bits), bits(color.map(|color| [color.r, color.g, color.b, color.a]))).hash(hasher);
-        } else {
-            let _ = write!(HashWrite(hasher), "{self:?}");
-        }
     }
 }
 
@@ -1744,6 +1733,133 @@ pub struct NodeExt {
     pub custom_effect_backdrop_local_bounds: Option<Rect>,
 }
 
+// ---------------------------------------------------------------- hashing by bits
+
+/// Hashes all a value holds, numbers by their bits: what a paint or a rare
+/// field was written out as text was a kilobyte, and most of the time
+/// taking in a change took
+pub(super) trait Mix: Sized {
+    fn mix(&self, to: &mut Mixer);
+
+    fn mix_all(all: &[Self], to: &mut Mixer) {
+        to.write_usize(all.len());
+        all.iter().for_each(|one| one.mix(to));
+    }
+}
+
+macro_rules! mixed_as {
+    ($($what:ty: |$it:ident| $of:expr;)*) => {
+        $(impl Mix for $what {
+            #[inline]
+            fn mix(&self, to: &mut Mixer) {
+                let $it = self;
+                $of.hash(to);
+            }
+        })*
+    };
+}
+
+mixed_as! {
+    bool: |it| it;
+    i32: |it| it;
+    u32: |it| it;
+    i64: |it| it;
+    u64: |it| it;
+    f32: |it| it.to_bits();
+    String: |it| it;
+    Path: |it| it.content();
+}
+
+impl Mix for u8 {
+    fn mix(&self, to: &mut Mixer) {
+        to.write_u8(*self);
+    }
+
+    fn mix_all(all: &[Self], to: &mut Mixer) {
+        to.write(all);
+    }
+}
+
+impl Mix for Extra {
+    fn mix(&self, to: &mut Mixer) {
+        to.write_usize(self.len());
+        hash_extra(to, self);
+    }
+}
+
+impl<T: Mix> Mix for Option<T> {
+    #[inline]
+    fn mix(&self, to: &mut Mixer) {
+        to.write_u8(self.is_some() as u8);
+        if let Some(one) = self {
+            one.mix(to);
+        }
+    }
+}
+
+impl<T: Mix, const N: usize> Mix for [T; N] {
+    #[inline]
+    fn mix(&self, to: &mut Mixer) {
+        self.iter().for_each(|one| one.mix(to));
+    }
+}
+
+impl<T: Mix> Mix for Vec<T> {
+    fn mix(&self, to: &mut Mixer) {
+        T::mix_all(self, to);
+    }
+}
+
+impl<T: Mix> Mix for Arc<T> {
+    fn mix(&self, to: &mut Mixer) {
+        (**self).mix(to);
+    }
+}
+
+/// With every field, as one left out doesn't compile
+macro_rules! mixed {
+    ($name:ident { $($field:ident),* $(,)? }) => {
+        impl Mix for $name {
+            fn mix(&self, to: &mut Mixer) {
+                let $name { $($field),* } = self;
+                $($field.mix(to);)*
+            }
+        }
+    };
+}
+
+mixed!(Color { r, g, b, a });
+mixed!(Rect { x, y, w, h });
+mixed!(Guid { session_id, local_id });
+mixed!(RoundedRectInfo { top_left, top_right, bottom_left, bottom_right, corner_smoothing });
+mixed!(ColorAdjust { tint, vibrance, shadows, highlights, exposure, temperature, contrast });
+mixed!(ColorStop { color, position });
+mixed!(Gradient { kind, stops, extra });
+mixed!(Image { hash, extra });
+mixed!(EmojiId { code_points, image_set, extra });
+mixed!(ChainEntry { code_component_id, params_json, occurrence_id, timeline_offset_us, playback_duration_us, start_time_us, use_backdrop_input, extra });
+mixed!(EffectTexture { instance_id, intra_layer_chain, dispatch_revision, node_guid, initial_texture_fallback_instance_id, extra });
+mixed!(Paint {
+    kind, blend_mode, opacity, color, transform, gradient, thumbnail, image, filter_color_adjust, image_scale_mode, image_rotation_deg,
+    image_scaling_factor, original_image_width, original_image_height, colorspace_conversion, emoji_id, pattern_source_node_id, pattern_tile_type,
+    pattern_horizontal_alignment, pattern_vertical_alignment, pattern_scale, pattern_spacing, pattern_source_absolute_bounds, custom_effect_texture,
+    video_node_id, interpolation_color_space, interpolation_hue_method, gradient_color_profile, media_generation, video_fill_paint_id,
+    html_canvas_epoch, html_canvas_registration_id, extra,
+});
+mixed!(GlyphGeometry { glyphs, paints, extra });
+mixed!(StrokeRecipe { tags, data, half_width, miter_limit, cap_extent, cap_breadth, cap, join, extra });
+mixed!(GlassCorner { rect_size, corner_radii, corner_smoothings, corner_radii_independent, extra });
+mixed!(NodeExt {
+    clamp, offset, rounded_rect_info, is_ellipse, painted_glyph_geometry, inner_shadow_fill, inner_shadow_alpha_requires_hard_mask, blur_op_type,
+    start_offset, end_offset, start_radius, instance_transforms, noise_size, clip_to_shape, center_point, seed, noise_type, density, noise_color,
+    secondary_noise_color, blur_radius, splay, refraction_intensity, refraction_distance, tint_color, light_intensity, light_angle, bevel_size,
+    chromatic_aberration, glass_rect_corner_info, rect_center_point, node_to_canvas_space_transform, fill_index, metadata_type, expanded_bounds,
+    pattern_source_node_id, custom_effect_textures, custom_effect_render_target_local_bounds, uses_composited_backdrop,
+    composite_tile_grid_transform_handling, composite_tile_grid_enable_spatial_reuse_gate, composite_tile_grid_expand_bounds, gpu_stroke_recipe,
+    spatial_plane_content_id, spatial_plane_resets_facing, spatial_plane_blend_mode, spatial_plane_uses_parent_density, spatial_transform_child_id,
+    spatial_transform, spatial_composition_child_ids, volatile_max_transform_scale, local_backdrop, custom_effect_backdrop_local_bounds,
+});
+
 // ---------------------------------------------------------------- resident scene
 
 /// A map keyed by numbers: node ids, path hashes or tiles. They need no protection from
@@ -1788,6 +1904,68 @@ impl Hasher for IdHasher {
     #[inline]
     fn write_u64(&mut self, n: u64) {
         self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+/// Hashes what nodes draw. What's hashed is mostly numbers a few bytes long,
+/// which SipHash takes many times as long over, and needs no protection from
+/// crafted ones either
+#[derive(Clone, Copy)]
+pub struct Mixer(u64);
+
+impl Default for Mixer {
+    fn default() -> Self {
+        Mixer(0x9e37_79b9_7f4a_7c15)
+    }
+}
+
+impl Mixer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl Hasher for Mixer {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let (words, left) = bytes.as_chunks::<8>();
+        for word in words {
+            self.write_u64(u64::from_le_bytes(*word));
+        }
+        let mut last = [0; 8];
+        last[..left.len()].copy_from_slice(left);
+        self.write_u64(u64::from_le_bytes(last));
+        self.write_u64(bytes.len() as u64);
+    }
+
+    #[inline]
+    fn write_u8(&mut self, n: u8) {
+        self.write_u64(n as u64);
+    }
+
+    #[inline]
+    fn write_u16(&mut self, n: u16) {
+        self.write_u64(n as u64);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(n as u64);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+
+    /// Both halves of the product, so every bit in counts in every one out
+    #[inline]
+    fn write_u64(&mut self, n: u64) {
+        let product = u128::from(self.0 ^ n) * 0xa076_1d64_78bd_642f_u128;
+        self.0 = (product as u64 ^ (product >> 64) as u64).wrapping_add(0xe703_7ed1_a0b4_28db);
     }
 }
 
@@ -2573,8 +2751,8 @@ impl<'a> Frame<'a> {
     }
 
     /// Hashes a list, each by `f`, with how many there are
-    fn hashed(&mut self, mut f: impl FnMut(&mut Self, &mut DefaultHasher) -> R<()>) -> R<u64> {
-        let mut hasher = DefaultHasher::new();
+    fn hashed(&mut self, mut f: impl FnMut(&mut Self, &mut Mixer) -> R<()>) -> R<u64> {
+        let mut hasher = Mixer::new();
         let n = self.rd.uint()?;
         n.hash(&mut hasher);
         for _ in 0..n {
@@ -2583,7 +2761,7 @@ impl<'a> Frame<'a> {
         Ok(hasher.finish())
     }
 
-    fn glyph_metadata(&mut self, plan: u32, hasher: &mut DefaultHasher) -> R<()> {
+    fn glyph_metadata(&mut self, plan: u32, hasher: &mut Mixer) -> R<()> {
         let (mut of, mut extra) = ([f32::NAN; 2], Extra::default());
         self.record(plan, |fr, m| {
             match GlyphMetadataS::of(m) {
@@ -2604,7 +2782,7 @@ impl<'a> Frame<'a> {
             match GlyphBatchS::of(m) {
                 Some(GlyphBatchS::Glyphs) => {
                     glyphs = fr.hashed(|fr, hasher| {
-                        fr.glyph(m.sub)?.hash_to(hasher);
+                        fr.glyph(m.sub)?.mix(hasher);
                         Ok(())
                     })?
                 }
@@ -2620,7 +2798,7 @@ impl<'a> Frame<'a> {
             }
             Ok(())
         })?;
-        let mut hasher = DefaultHasher::new();
+        let mut hasher = Mixer::new();
         (glyphs, decorations, rounds).hash(&mut hasher);
         hash_extra(&mut hasher, &extra);
         Ok(hasher.finish())
@@ -2643,7 +2821,7 @@ impl<'a> Frame<'a> {
             Ok(())
         })?;
         if glyphs != [0; 2] {
-            let mut hasher = DefaultHasher::new();
+            let mut hasher = Mixer::new();
             glyphs.hash(&mut hasher);
             g.glyphs = hasher.finish();
         }
