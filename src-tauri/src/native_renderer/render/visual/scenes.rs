@@ -191,13 +191,16 @@ fn every_scene_is_tested() {
 
 /// A brush scattered along a stroke looks as the stroke's one shape would,
 /// painted over the length of it, and as dark from afar, where each of its
-/// specks is far smaller than a pixel
+/// specks is far smaller than a pixel. The lines of its stamps are kept, as
+/// thousands of them made again whenever they're encoded hold up an edit
 #[test]
 fn brushes_along_strokes() {
     // How far to the right of each stroke it is as one shape, how far apart
     // the rows of them are, and how many there are
     const APART: (usize, usize, usize) = (200, 60, 8);
     open("scenes/brushes", true, |open| {
+        let each_time = || super::super::super::vello::MADE_EACH_TIME.load(std::sync::atomic::Ordering::Relaxed);
+        let before = each_time();
         let mut rows = |at: &str| -> Vec<(usize, f64)> {
             let look = view("brushes", at);
             let shown = open.fresh(look);
@@ -215,6 +218,7 @@ fn brushes_along_strokes() {
             (0..APART.2).map(row).collect()
         };
         let [close, whole, afar] = ["x2", "x1", "small"].map(&mut rows);
+        assert_eq!(each_time() - before, 0, "stamps' lines aren't kept");
         for row in 0..APART.2 {
             println!("scenes::brushes_along_strokes: row {row}: {} and {} pixels off, {:.0} dark, {:.0} and {:.0} from afar", close[row].0, whole[row].0, close[row].1, whole[row].1, afar[row].1);
         }

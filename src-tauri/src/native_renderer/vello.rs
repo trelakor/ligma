@@ -2020,6 +2020,11 @@ static SWEEPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(
 /// own, so those of every zoom the view's been at would pile up
 const SIMPLE_KEPT: u32 = 15;
 
+/// Tests: paths simplified each time they're encoded, as none are kept of
+/// what's not a path of the tree's
+#[cfg(test)]
+pub static MADE_EACH_TIME: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Simplified paths kept in a shard at most, past which it starts over
 const SIMPLE_MOST: usize = 1 << 16;
 
@@ -2877,6 +2882,15 @@ impl Plan {
 const BLACK: Color4f = Color4f::new(0.0, 0.0, 0.0, 1.0);
 const WHITE: Color4f = Color4f::new(1.0, 1.0, 1.0, 1.0);
 
+/// A path of the tree's being painted
+struct Source {
+    path: Arc<rt::Path>,
+    bez: Arc<Outline>,
+    /// What's filled in its place, and by what it's that moved, for a
+    /// brush's stamp put where it is on the stroke its paint's laid over
+    moved: Option<(*const (), Affine)>,
+}
+
 /// Builds a Vello scene of units of the tree, in device pixels of the view
 pub struct Encoder<'a> {
     pub tree: &'a Tree,
@@ -2997,7 +3011,7 @@ pub struct Encoder<'a> {
     pub effects: Vec<Effect>,
     /// The tree's path being painted, and Vello's copy, which `fill`
     /// simplifies once for every place it's drawn alike
-    source: Option<(Arc<rt::Path>, Arc<Outline>)>,
+    source: Option<Source>,
     /// The text being painted: where its outline is, which `fill` draws as
     /// these lines instead, its glyphs each simplified, in device pixels,
     /// and how many parts the outline had
@@ -3313,9 +3327,9 @@ impl<'a> Encoder<'a> {
         }
         // A path of the tree's, simplified once for every place it's drawn
         // at this size and turn
-        let source = self.source.as_ref().filter(|(_, bez)| std::ptr::addr_eq(Arc::as_ptr(bez), shape_at)).cloned();
-        if let Some((path, bez)) = source {
-            let c = transform.as_coeffs();
+        let source = self.source.as_ref().filter(|source| source.moved.map_or(std::ptr::addr_eq(Arc::as_ptr(&source.bez), shape_at), |(at, _)| at == shape_at));
+        if let Some((path, bez, by)) = source.map(|source| (source.path.clone(), source.bez.clone(), source.moved.map_or(Affine::IDENTITY, |(_, by)| by))) {
+            let c = (transform * by).as_coeffs();
             let (linear, moved) = (Affine::new([c[0], c[1], c[2], c[3], 0.0, 0.0]), kurbo::Vec2::new(c[4], c[5]));
             let made = simple(&path, &*bez, linear, tolerance, style, false);
             drop(simple_timer);
@@ -3350,6 +3364,8 @@ impl<'a> Encoder<'a> {
             self.kind = 9;
             return;
         }
+        #[cfg(test)]
+        MADE_EACH_TIME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let lines = simplified(shape, transform, tolerance, style, cells, true, SIMPLIFY_MOST, false);
         drop(simple_timer);
         match lines {
@@ -3588,7 +3604,7 @@ impl<'a> Encoder<'a> {
                 let Some(geometry) = &node.geometry else { return };
                 let Some(path) = &geometry.path else { return };
                 let (skia, bez) = (self.tree.skia_path(path), self.paths.path(path));
-                let was = self.source.replace((path.clone(), bez.clone()));
+                let was = self.source.replace(Source { path: path.clone(), bez: bez.clone(), moved: None });
                 self.with(Some(&node.transform.unwrap_or(rt::IDENTITY)), |this| this.paints(node, &geometry.paints, &skia, &*bez));
                 self.source = was;
             }
@@ -3834,16 +3850,18 @@ impl<'a> Encoder<'a> {
         let laid = self.stamp.filter(|_| tree::laid(&geometry.paints)).and_then(|stamp| Some((stamp, stamp.invert()?)));
         if let Some((stamp, back)) = laid {
             let mut moved = kurbo::Shape::to_path(&*bez, 0.1);
-            moved.apply_affine(affine(&stamp));
+            let by = affine(&stamp);
+            moved.apply_affine(by);
             let inside = self.inside;
             self.inside = inside.map(|inside| stamp.map_rect(inside).0);
             let laid = Matrix::concat(&self.m, &back);
-            let (m, source) = (std::mem::replace(&mut self.m, laid), self.source.take());
+            let was = self.source.replace(Source { path: path.clone(), bez: bez.clone(), moved: Some((std::ptr::from_ref(&moved).cast(), by)) });
+            let m = std::mem::replace(&mut self.m, laid);
             self.paints(node, &geometry.paints, &skia.with_transform(&stamp), &moved);
-            (self.m, self.source, self.inside) = (m, source, inside);
+            (self.m, self.source, self.inside) = (m, was, inside);
             return;
         }
-        let was = self.source.replace((path.clone(), bez.clone()));
+        let was = self.source.replace(Source { path: path.clone(), bez: bez.clone(), moved: None });
         self.paints(node, &geometry.paints, &skia, &*bez);
         self.source = was;
     }
