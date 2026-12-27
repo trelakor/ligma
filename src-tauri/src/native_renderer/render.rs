@@ -1088,6 +1088,9 @@ pub fn stir() {
 fn give_heaps_back() {
     #[cfg(test)]
     GIVEN_BACK.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    // As nothing drawn waits for it either
+    #[cfg(test)]
+    super::clocks::THREADS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let stirs = || STIRS.load(std::sync::atomic::Ordering::Relaxed);
     let since = stirs();
     let _ = std::thread::Builder::new().name("ligma heaps".into()).spawn(move || {
@@ -3211,7 +3214,8 @@ impl Painter {
                 let stopped = STOPPED.swap(false, std::sync::atomic::Ordering::Relaxed);
                 let give = stopped || seen < self.moved.max(self.came) || least.is_some_and(|least| now > least + MORE_TAKEN);
                 if give {
-                    give_heaps_back();
+                    // Not started from here, which an edit would wait on
+                    super::pool::later(give_heaps_back);
                 }
                 // What's left is known the next time
                 self.heaps_seen = (Instant::now(), if give { None } else { Some(least.map_or(now, |least| least.min(now))) });

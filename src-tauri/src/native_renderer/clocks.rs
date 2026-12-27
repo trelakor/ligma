@@ -170,7 +170,8 @@ impl Drop for Clocks {
 #[cfg(test)]
 pub static MOVING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// How many threads were started to ask, which nothing drawn waits for
+/// How many threads were started to ask, and for the heaps, which nothing
+/// drawn waits for
 #[cfg(test)]
 pub static THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 

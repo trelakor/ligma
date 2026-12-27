@@ -847,6 +847,9 @@ fn an_edit_starts_no_threads() {
         let before = others();
         EDITS_LAST.lock().unwrap().replace(Instant::now());
         for frame in edit.first.iter().chain(&edit.steps).chain(edit.turns.iter().take(2)) {
+            // Edited on for half a minute without the view moving, by when
+            // what's free of the heaps is given back
+            stage.later(Duration::from_secs(31));
             stage.send(frame, |header| edit.near.put(header));
             stage.rest(Till::Shown);
         }
