@@ -38,6 +38,10 @@ impl Job {
 #[derive(Default)]
 pub struct Results {
     kept: HashMap<String, Full>,
+    /// Those of `kept` whose node has gone, there till the view's been left
+    /// alone for long. Figma sends nodes again as others as a file loads,
+    /// whose effects would run again on the same
+    gone: std::collections::HashSet<String>,
     clock: u64,
     /// Runs asked for of what's since changed or gone, not to be run
     pub stale: std::collections::HashSet<String>,
@@ -60,6 +64,8 @@ struct Full {
     data: Pixels,
     /// What it was drawn from, unless it could be drawn otherwise again
     from: Option<Arc<Source>>,
+    /// And as the tree has that, see `RanOn`
+    of: Option<Arc<RanOn>>,
     /// Times it's halved for the image last sent of it, and when that was
     /// made, 0 if it's one others share
     sent: (u32, u64),
@@ -82,6 +88,21 @@ struct Source {
     width: u32,
     height: u32,
     scale: f32,
+}
+
+/// What a node's effects run on, by what the tree has in it rather than
+/// its pixels, so another node that has the same needn't be drawn for them,
+/// nor any image in it had at its full size
+#[derive(PartialEq)]
+pub struct RanOn {
+    /// Its octaves of noise are its own
+    pub tab: Option<Arc<str>>,
+    /// See `Tree::content`
+    pub content: u64,
+    pub chain: Vec<(String, serde_json::Value)>,
+    /// The box they cover, and its place on the node, as bits
+    pub area: [u32; 4],
+    pub to: [u32; 9],
 }
 
 #[derive(Clone)]
@@ -131,6 +152,9 @@ impl Put {
 /// Compressed results kept, past which the longest unused go, to be run
 /// again if needed
 const KEPT_BUDGET: usize = 48 << 20;
+/// Of that, what's kept of nodes that have gone, as each step of an edit
+/// leaves one
+const GONE_BUDGET: usize = 16 << 20;
 
 impl Pixels {
     /// Whether these are the very bytes of `one`, not others alike
@@ -179,7 +203,7 @@ impl Results {
     /// Whether what `key`'s effects drew can be had at any size without
     /// running them again: it's kept, or will be once the run on its way ends
     pub fn has(&self, key: &str) -> bool {
-        self.kept.contains_key(key) || !self.stale.contains(key) && self.coming.get(key).is_some_and(|run| !self.is_outdated(key, *run))
+        self.kept.contains_key(key) && !self.gone.contains(key) || !self.stale.contains(key) && self.coming.get(key).is_some_and(|run| !self.is_outdated(key, *run))
     }
 
     fn is_outdated(&self, key: &str, run: u64) -> bool {
@@ -227,7 +251,7 @@ impl Results {
 
     #[cfg(test)]
     pub fn count(&self) -> usize {
-        self.kept.len()
+        self.kept.len() - self.gone.len()
     }
 
     /// `retain`, where what those draw has changed: nor is what runs on
@@ -244,6 +268,47 @@ impl Results {
     /// Drops what's kept for keys `keep` says no to
     pub fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
         self.kept.retain(|key, _| keep(key));
+        self.gone.retain(|key| self.kept.contains_key(key));
+    }
+
+    /// Keeps what those `gone` says went drew only for others that run on
+    /// the same, the first to be put out. Not what isn't compressed yet, as
+    /// an edit drew it just before
+    pub fn part(&mut self, gone: impl Fn(&str) -> bool) {
+        let mut shared = std::collections::HashSet::new();
+        let mut bytes = 0;
+        for (key, full) in self.kept.iter_mut().filter(|(key, _)| gone(key)) {
+            if shared.insert(full.data.at()) {
+                bytes += full.counted();
+            }
+            if full.from.is_some() && !matches!(full.data, Pixels::Raw(_)) && bytes <= GONE_BUDGET {
+                // Nor is there an image of it for others to share
+                (full.used, full.sent) = (0, (u32::MAX, 0));
+                self.gone.insert(key.clone());
+            }
+        }
+        let parted = std::mem::take(&mut self.gone);
+        self.retain(|key| parted.contains(key) || !gone(key));
+        self.gone = parted;
+    }
+
+    /// Whether what `key`'s effects would draw is kept of another node that
+    /// has the same in it, from now on kept for `key` too
+    pub fn has_as_another(&mut self, key: &str, of: &RanOn) -> bool {
+        let Some(mut full) = self.kept.values().find(|full| full.of.as_deref() == Some(of)).cloned() else {
+            return false;
+        };
+        full.sent = (u32::MAX, 0);
+        self.stale.remove(key);
+        self.put(key, full);
+        true
+    }
+
+    /// Drops those `part` kept
+    pub fn drop_gone(&mut self) {
+        for key in std::mem::take(&mut self.gone) {
+            self.kept.remove(&key);
+        }
     }
 
     /// What another node's effects drew from the same as `from`
@@ -278,6 +343,7 @@ impl Results {
     fn put(&mut self, key: &str, mut full: Full) {
         self.clock += 1;
         full.used = self.clock;
+        self.gone.remove(key);
         let own = full.data.at();
         self.kept.insert(key.to_string(), full);
         // Once each, however many nodes share it, as each counted for its own
@@ -318,6 +384,8 @@ pub struct Run {
     pub height: u32,
     /// Pixels a unit of the node's own space
     pub scale: f32,
+    /// What it runs on, unless what's drawn for that can change
+    pub of: Option<Arc<RanOn>>,
     /// Pixels wide it's shown at, which its result is kept about the size of
     pub shown: f64,
     /// Its input counted as in memory till it's run
@@ -596,7 +664,7 @@ fn one(hosted: &mut Hosted, fetch: &Fetch, missing: &mut HashMap<String, (String
     let drawn = kept.lock().unwrap().drawn_from(&from);
     if let Some((data, from)) = drawn {
         trace(|| format!("effects {} {}x{} {:.1}ms as another's", job.key, job.width, job.height, start.elapsed().as_secs_f64() * 1000.0));
-        return Ok(Full { data, from: Some(from), sent: (0, 0), width: job.width, height: job.height, scale: job.scale, used: 0 });
+        return Ok(Full { data, from: Some(from), of: job.of, sent: (0, 0), width: job.width, height: job.height, scale: job.scale, used: 0 });
     }
     let chain = &from.chain;
     #[cfg(test)]
@@ -606,7 +674,7 @@ fn one(hosted: &mut Hosted, fetch: &Fetch, missing: &mut HashMap<String, (String
     dump(&job, "out", &pixels);
     trace(|| format!("effects {} {}x{} {:.1}ms run={:.1} shown={:.0}", job.key, job.width, job.height, start.elapsed().as_secs_f64() * 1000.0, ran.as_secs_f64() * 1000.0, job.shown));
     let from = (!host.varies).then(|| Arc::new(from));
-    Ok(Full { data: Pixels::Raw(pixels.into()), from, sent: (0, 0), width: job.width, height: job.height, scale: job.scale, used: 0 })
+    Ok(Full { data: Pixels::Raw(pixels.into()), of: job.of.filter(|_| from.is_some()), from, sent: (0, 0), width: job.width, height: job.height, scale: job.scale, used: 0 })
 }
 
 /// Runs there have been on the GPU
@@ -824,7 +892,7 @@ mod tests {
     #[test]
     fn shared_counts_once() {
         let mut results = Results::default();
-        let put = |results: &mut Results, key: &str, data: &Pixels| results.put(key, Full { data: data.clone(), from: None, sent: (0, 0), width: 1, height: 1, scale: 1.0, used: 0 });
+        let put = |results: &mut Results, key: &str, data: &Pixels| results.put(key, Full { data: data.clone(), from: None, of: None, sent: (0, 0), width: 1, height: 1, scale: 1.0, used: 0 });
         let most = KEPT_BUDGET / 4;
         let drawn = |by: u8| Pixels::Compressed(Arc::new(vec![by; most]));
         put(&mut results, "first", &drawn(0));

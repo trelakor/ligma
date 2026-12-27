@@ -8454,7 +8454,7 @@ impl Painter {
         }
         if sweep {
             let mut kept = self.kept.lock().unwrap();
-            kept.retain(|key| !gone(key));
+            kept.part(gone);
             let asked: Vec<String> = self.asked.keys().filter(|key| gone(key)).cloned().collect();
             for key in asked {
                 self.asked.remove(&key);
@@ -8737,6 +8737,7 @@ impl Painter {
     fn sleep(&mut self) {
         self.fit_images_to(0, false);
         self.forget_effects_gone();
+        self.kept.lock().unwrap().drop_gone();
         if std::mem::take(&mut self.closed_since) {
             self.forget_images_closed();
         }
@@ -10988,7 +10989,7 @@ impl Painter {
         let vram = if tracing() { self.gpu.used() >> 20 } else { 0 };
         trace(|| format!("effect input {key} {pw}x{ph} vram={vram}"));
         let number = self.kept.lock().unwrap().ask(key);
-        self.read_for_effects(surface, Run { key: key.to_string(), number, tab: self.tab.clone(), node: id, chain, drawn: None, pixels: Vec::new(), width: pw as u32, height: ph as u32, scale, shown: width, _input: None });
+        self.read_for_effects(surface, Run { key: key.to_string(), number, tab: self.tab.clone(), node: id, chain, drawn: None, pixels: Vec::new(), width: pw as u32, height: ph as u32, scale, of: None, shown: width, _input: None });
     }
 
     /// Hands what's drawn on `surface` to the effects' thread, which reads it
@@ -11023,7 +11024,18 @@ impl Painter {
             self.asked.remove(key);
             return;
         };
-        if self.runs_as_before(&effect.node) && !self.kept.lock().unwrap().has(key) {
+        let of = std::sync::Arc::new(super::effects::RanOn {
+            tab: self.tab.clone(),
+            content: effect.child.map_or(0, |child| tree.content(child)),
+            chain: effect.chain.clone(),
+            area: [effect.area.left, effect.area.top, effect.area.right, effect.area.bottom].map(f32::to_bits),
+            to: super::tree::bits(&effect.to),
+        });
+        let kept = {
+            let mut kept = self.kept.lock().unwrap();
+            kept.has(key) || kept.has_as_another(key, &of)
+        };
+        if self.runs_as_before(&effect.node) && !kept {
             // Asked for again once it's done, so not asked for meanwhile
             self.effects_again.retain(|key, (node, _)| *node != effect.node || tree.runs(key));
             self.effects_again.insert(key.to_string(), (effect.node.clone(), width));
@@ -11032,7 +11044,7 @@ impl Painter {
         }
         self.effect_nodes.insert(key.to_string(), effect.stand_in.clone());
         self.effect_last.insert(key.to_string(), effect.last_drawn.clone());
-        if self.kept.lock().unwrap().has(key) {
+        if kept {
             let _ = self.effects.send(Job::Resize { key: key.to_string(), width, gone: 0 });
             return;
         }
@@ -11045,6 +11057,7 @@ impl Painter {
         if effect.child.is_some() && inputs_full(&self.inputs, (pw * ph * 4) as usize, self.inputs_took, &mut self.effects_later, key, width) {
             return;
         }
+        let mut same = true;
         // A shader fill runs on nothing
         let surface = match effect.child {
             None => None,
@@ -11096,6 +11109,8 @@ impl Painter {
                 // Those that couldn't be had aren't waited for, or it would
                 // never run. It runs again if they do come
                 let (lost, mut images): (Vec<_>, Vec<_>) = images.into_iter().partition(|(image, _)| self.failed.contains_key(image));
+                // What nodes and other effects drew can change under its key
+                same = lost.is_empty() && !used.iter().any(|(image, _)| image.starts_with(EFFECT) || image.starts_with(RENDER));
                 used.extend(lost);
                 // Nor does it run on copies smaller than it takes, as an
                 // image's thumbnail drew, to run again once those come
@@ -11129,7 +11144,7 @@ impl Painter {
         kept.stale.remove(key);
         let number = kept.ask(key);
         drop(kept);
-        let run = Run { key: key.to_string(), number, tab: self.tab.clone(), node: effect.node, chain: effect.chain, drawn: None, pixels: Vec::new(), width: pw as u32, height: ph as u32, scale, shown: width, _input: None };
+        let run = Run { key: key.to_string(), number, tab: self.tab.clone(), node: effect.node, chain: effect.chain, drawn: None, pixels: Vec::new(), width: pw as u32, height: ph as u32, scale, of: same.then_some(of), shown: width, _input: None };
         match surface {
             Some(surface) => self.read_for_effects(surface, run),
             None => {

@@ -23,7 +23,7 @@ use super::super::super::tree::{Frame, Tree};
 use super::super::super::vello::{gpus, luid, queue_of, Encoder, Paths, HELD};
 use super::super::{Gpu, EFFECTS_RUN, HOLDS, IMAGES_BUDGET, IMAGES_BUDGET_IN_TEST, INPUTS_HELD, LATER_HELD, LEVELS_DRAWN, PLACEHOLDERS, PLACEHOLDERS_IN_TEST, UNUSED_MOST, UPLOADED_HERE};
 use super::page::{Fields, Page};
-use super::stage::{Till, BUSY};
+use super::stage::{Till, BUSY, DECODED};
 use super::{check, data, fail, near, open, Allow, Fixture, Look};
 
 /// Bytes it may keep once nothing's drawn, as its atlases and what it
@@ -136,6 +136,46 @@ fn images_shaders_ran_on() {
         });
         println!("{test}: {frames} frames shown while they ran again");
         check(test, &stage.still(), "once they've run again", &shown, &same);
+    });
+}
+
+/// Nor do they run again as their nodes are sent again as others, as Figma
+/// does as a file loads, nor are those drawn for them, with their images had
+/// at full size again: a third of what a file decoded was for that
+#[test]
+fn shaders_of_nodes_sent_again_dont_run() {
+    if super::software() {
+        return;
+    }
+    let test = "memory::shaders_of_nodes_sent_again_dont_run";
+    open("scenes/shaders", true, |open| {
+        let look = Look::new(-10.0, -10.0, 0.05, (1100, 900));
+        let mut page = Page::read(&open.fixture.frames[0]);
+        let stage = open.tab();
+        stage.forget();
+        let ran = || [effects::RAN.swap(0, Ordering::SeqCst), EFFECTS_RUN.swap(0, Ordering::SeqCst)];
+        ran();
+        stage.send(&page.whole(), |header| look.put(header));
+        let was = stage.still();
+        let first = ran();
+        // Till their thread has put what they drew in files, and their images
+        // have gone
+        std::thread::sleep(Duration::from_millis(1500));
+        stage.lessen();
+        for time in 0..2 {
+            *DECODED.lock().unwrap() = Some(Vec::new());
+            page.root = page.copied(page.root);
+            stage.send(&page.whole(), |header| look.put(header));
+            let now = stage.still();
+            let sides: Vec<u32> = DECODED.lock().unwrap().take().unwrap().iter().map(|(_, side, ..)| *side).collect();
+            let again = ran();
+            println!("{test}: {first:?} ran and were drawn for, {again:?} again, images had again {sides:?} big");
+            assert!(first[0] >= 10, "{test}: only {} ran", first[0]);
+            // One runs on what others drew, which goes by their node
+            assert!(again[0] == 0 && again[1] <= 1, "{test}: {} ran again on the same, and {} nodes were drawn for them", again[0], again[1]);
+            assert!(sides.is_empty(), "{test}: images were had again {sides:?} big");
+            check(test, &now, &format!("sent again {time}"), &was, &Allow { most: 1, some: 0, line: 0 });
+        }
     });
 }
 

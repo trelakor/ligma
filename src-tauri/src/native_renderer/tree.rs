@@ -603,7 +603,7 @@ struct Subtree {
     keys: Vec<u64>,
 }
 
-fn bits(m: &Matrix) -> [u32; 9] {
+pub(super) fn bits(m: &Matrix) -> [u32; 9] {
     let mut values = [0.0f32; 9];
     m.get_9(&mut values);
     values.map(f32::to_bits)
