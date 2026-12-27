@@ -71,6 +71,7 @@ var<workgroup> sh_tile_width: array<u32, WG_SIZE>;
 var<workgroup> sh_tile_x0y0: array<u32, WG_SIZE>;
 var<workgroup> sh_tile_count: array<u32, WG_SIZE>;
 var<workgroup> sh_tile_base: array<u32, WG_SIZE>;
+var<workgroup> sh_tile_counts: array<u32, WG_SIZE / 16u>;
 // Ligma: what each tile needs to know of a draw object, read once for all of
 // them, as each read is a wait
 var<workgroup> sh_tag: array<u32, WG_SIZE>;
@@ -555,16 +556,22 @@ fn main(
             // TODO: there's a write_tile_alloc here in the source, not sure what it's supposed to do
         }
 
-        // Prefix sum of tile counts
+        // Prefix sum of tile counts. Ligma: within 16 each and then of those,
+        // as adding a few more up takes far less than waiting for one another
+        // twice for each doubling
         sh_tile_count[local_id.x] = tile_count;
-        for (var i = 0u; i < firstTrailingBit(N_TILE); i += 1u) {
-            workgroupBarrier();
-            if local_id.x >= (1u << i) {
-                tile_count += sh_tile_count[local_id.x - (1u << i)];
-            }
-            workgroupBarrier();
-            sh_tile_count[local_id.x] = tile_count;
+        workgroupBarrier();
+        for (var i = local_id.x & ~15u; i < local_id.x; i += 1u) {
+            tile_count += sh_tile_count[i];
         }
+        if (local_id.x & 15u) == 15u {
+            sh_tile_counts[local_id.x / 16u] = tile_count;
+        }
+        workgroupBarrier();
+        for (var i = 0u; i < local_id.x / 16u; i += 1u) {
+            tile_count += sh_tile_counts[i];
+        }
+        sh_tile_count[local_id.x] = tile_count;
         workgroupBarrier();
         let total_tile_count = sh_tile_count[N_TILE - 1u];
         // Parallel iteration over all tiles

@@ -884,21 +884,26 @@ fn hypot(a: f32, b: f32) -> f32 {
     return sqrt(a * a + b * b);
 }
 
-fn read_fill(cmd_ix: u32) -> CmdFill {
-    let size_and_rule = ptcl[cmd_ix + 1u];
-    let seg_data = ptcl[cmd_ix + 2u];
-    let backdrop = i32(ptcl[cmd_ix + 3u]);
+// Ligma: the words of a command, with room for the longest
+fn read_words(cmd_ix: u32) -> vec4<u32> {
+    return vec4(ptcl[cmd_ix], ptcl[cmd_ix + 1u], ptcl[cmd_ix + 2u], ptcl[cmd_ix + 3u]);
+}
+
+fn read_fill(words: vec4<u32>) -> CmdFill {
+    let size_and_rule = words.y;
+    let seg_data = words.z;
+    let backdrop = i32(words.w);
     return CmdFill(size_and_rule, seg_data, backdrop);
 }
 
-fn read_color(cmd_ix: u32) -> CmdColor {
-    let rgba_color = ptcl[cmd_ix + 1u];
+fn read_color(words: vec4<u32>) -> CmdColor {
+    let rgba_color = words.y;
     return CmdColor(rgba_color);
 }
 
-fn read_blur_rect(cmd_ix: u32) -> CmdBlurRect {
-    let info_offset = ptcl[cmd_ix + 1u];
-    let rgba_color = ptcl[cmd_ix + 2u];
+fn read_blur_rect(words: vec4<u32>) -> CmdBlurRect {
+    let info_offset = words.y;
+    let rgba_color = words.z;
 
     let m0 = bitcast<f32>(info[info_offset]);
     let m1 = bitcast<f32>(info[info_offset + 1u]);
@@ -914,11 +919,11 @@ fn read_blur_rect(cmd_ix: u32) -> CmdBlurRect {
     return CmdBlurRect(rgba_color, matrx, xlat, width, height, radius, std_dev);
 }
 
-fn read_lin_grad(cmd_ix: u32) -> CmdLinGrad {
-    let index_mode = ptcl[cmd_ix + 1u];
+fn read_lin_grad(words: vec4<u32>) -> CmdLinGrad {
+    let index_mode = words.y;
     let index = index_mode >> 2u;
     let extend_mode = index_mode & 0x3u;
-    let info_offset = ptcl[cmd_ix + 2u];
+    let info_offset = words.z;
     let line_x = bitcast<f32>(info[info_offset]);
     let line_y = bitcast<f32>(info[info_offset + 1u]);
     let line_c = bitcast<f32>(info[info_offset + 2u]);
@@ -926,11 +931,11 @@ fn read_lin_grad(cmd_ix: u32) -> CmdLinGrad {
     return CmdLinGrad(index, extend_mode, line_x, line_y, line_c, start);
 }
 
-fn read_rad_grad(cmd_ix: u32) -> CmdRadGrad {
-    let index_mode = ptcl[cmd_ix + 1u];
+fn read_rad_grad(words: vec4<u32>) -> CmdRadGrad {
+    let index_mode = words.y;
     let index = index_mode >> 2u;
     let extend_mode = index_mode & 0x3u;
-    let info_offset = ptcl[cmd_ix + 2u];
+    let info_offset = words.z;
     let m0 = bitcast<f32>(info[info_offset]);
     let m1 = bitcast<f32>(info[info_offset + 1u]);
     let m2 = bitcast<f32>(info[info_offset + 2u]);
@@ -945,11 +950,11 @@ fn read_rad_grad(cmd_ix: u32) -> CmdRadGrad {
     return CmdRadGrad(index, extend_mode, matrx, xlat, focal_x, radius, kind, flags);
 }
 
-fn read_sweep_grad(cmd_ix: u32) -> CmdSweepGrad {
-    let index_mode = ptcl[cmd_ix + 1u];
+fn read_sweep_grad(words: vec4<u32>) -> CmdSweepGrad {
+    let index_mode = words.y;
     let index = index_mode >> 2u;
     let extend_mode = index_mode & 0x3u;
-    let info_offset = ptcl[cmd_ix + 2u];
+    let info_offset = words.z;
     let m0 = bitcast<f32>(info[info_offset]);
     let m1 = bitcast<f32>(info[info_offset + 1u]);
     let m2 = bitcast<f32>(info[info_offset + 2u]);
@@ -961,8 +966,8 @@ fn read_sweep_grad(cmd_ix: u32) -> CmdSweepGrad {
     return CmdSweepGrad(index, extend_mode, matrx, xlat, t0, t1);
 }
 
-fn read_image(cmd_ix: u32) -> CmdImage {
-    let info_offset = ptcl[cmd_ix + 1u];
+fn read_image(words: vec4<u32>) -> CmdImage {
+    let info_offset = words.y;
     let m0 = bitcast<f32>(info[info_offset]);
     let m1 = bitcast<f32>(info[info_offset + 1u]);
     let m2 = bitcast<f32>(info[info_offset + 2u]);
@@ -996,9 +1001,9 @@ fn read_image(cmd_ix: u32) -> CmdImage {
     return CmdImage(matrx, xlat, vec2(x, y), vec2(width, height), gap, format, x_extend, y_extend, quality, alpha, alpha_type);
 }
 
-fn read_end_clip(cmd_ix: u32) -> CmdEndClip {
-    let blend = ptcl[cmd_ix + 1u];
-    let alpha = bitcast<f32>(ptcl[cmd_ix + 2u]);
+fn read_end_clip(words: vec4<u32>) -> CmdEndClip {
+    let blend = words.y;
+    let alpha = bitcast<f32>(words.z);
     return CmdEndClip(blend, alpha);
 }
 
@@ -2089,9 +2094,27 @@ fn main(
         }
     }
 #endif
+    // Ligma: a command's words are read at once, with those of the one after a
+    // fill, which is most often a color, as each read's a wait. How many
+    // commands' are read ahead, while what's drawn is a fill
+    var ahead = vec4(0u);
+    var after = vec4(0u);
+    var held = 0u;
     // main interpretation loop
     while true {
-        let tag = ptcl[cmd_ix];
+        var words = ahead;
+        if held == 0u {
+            words = read_words(cmd_ix);
+            ahead = read_words(cmd_ix + 4u);
+            held = 1u;
+        } else {
+            ahead = after;
+            held -= 1u;
+        }
+        let tag = words.x;
+        if tag != CMD_FILL && tag != CMD_FILL_WITHIN {
+            held = 0u;
+        }
         if tag == CMD_END {
             break;
         }
@@ -2128,7 +2151,7 @@ fn main(
         }
         work += 1u;
         if tag == CMD_FILL {
-            work += ptcl[cmd_ix + 1u] >> 7u;
+            work += words.y >> 7u;
         }
 #endif
         // Ligma: dev tools, kinds of command left out to time apart
@@ -2154,7 +2177,7 @@ fn main(
                 cmd_ix += 3u;
                 continue;
             }
-            if (ablate & 16u) != 0u && tag == CMD_FILL || (ablate & 32u) != 0u && tag == CMD_FILL && (ptcl[cmd_ix + 1u] >> 2u) <= (ablate >> 8u) || (ablate & 64u) != 0u && tag == CMD_FILL && (ptcl[cmd_ix + 1u] >> 2u) > (ablate >> 8u) {
+            if (ablate & 16u) != 0u && tag == CMD_FILL || (ablate & 32u) != 0u && tag == CMD_FILL && (words.y >> 2u) <= (ablate >> 8u) || (ablate & 64u) != 0u && tag == CMD_FILL && (words.y >> 2u) > (ablate >> 8u) {
                 for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
                     area[i] = 0.5;
 #ifdef msaa16
@@ -2179,7 +2202,7 @@ fn main(
 #endif
         switch tag {
             case CMD_FILL, CMD_FILL_WITHIN: {
-                let fill = read_fill(cmd_ix);
+                let fill = read_fill(words);
 #ifdef msaa16
                 var within = vec4(MS_ALL);
                 if tag == CMD_FILL_WITHIN {
@@ -2225,8 +2248,11 @@ fn main(
                 cmd_ix += 1u;
             }
             case CMD_COLOR: {
-                let color = read_color(cmd_ix);
+                let color = read_color(words);
 #ifdef apart
+                ahead = read_words(cmd_ix + 2u);
+                after = read_words(cmd_ix + 6u);
+                held = 2u;
                 if carries {
                     partly = false;
                     for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
@@ -2235,7 +2261,7 @@ fn main(
                         partly = partly || area[i] * (1.0 - area[i]) > 0.0;
                     }
                 }
-                carries = color.rgba_color >= 0xff000000u && ptcl[cmd_ix + 2u] == CMD_FILL && ptcl[cmd_ix + 6u] == CMD_COLOR && ptcl[cmd_ix + 7u] == color.rgba_color && (ablate & 1024u) == 0u;
+                carries = color.rgba_color >= 0xff000000u && ahead.x == CMD_FILL && after.x == CMD_COLOR && after.y == color.rgba_color && (ablate & 1024u) == 0u;
                 if carries {
                     carried = vec4(ms_mask[0], ms_mask[1], ms_mask[2], ms_mask[3]);
                     cmd_ix += 2u;
@@ -2306,7 +2332,7 @@ fn main(
                 cmd_ix += 1u;
             }
             case CMD_END_CLIP: {
-                let end_clip = read_end_clip(cmd_ix);
+                let end_clip = read_end_clip(words);
                 clip_depth -= 1u;
                 // Ligma: loaded before the solids are put back, so the load is
                 // in flight meanwhile
@@ -2418,14 +2444,14 @@ fn main(
                 cmd_ix += 1u;
             }
             case CMD_JUMP: {
-                cmd_ix = ptcl[cmd_ix + 1u];
+                cmd_ix = words.y;
             }
             case CMD_BLUR_RECT: {
                 /// Approximation for the convolution of a gaussian filter with a rounded rectangle.
                 ///
                 /// See https://raphlinus.github.io/graphics/2020/04/21/blurred-rounded-rects.html
 
-                let blur = read_blur_rect(cmd_ix);
+                let blur = read_blur_rect(words);
 
                 // Avoid division by 0
                 let std_dev = max(blur.std_dev, 1e-5);
@@ -2476,7 +2502,7 @@ fn main(
                 cmd_ix += 3u;
             }
             case CMD_LIN_GRAD: {
-                let lin = read_lin_grad(cmd_ix);
+                let lin = read_lin_grad(words);
                 // Ligma: from the pixels' middles, as Figma's are, here and below
                 let d = lin.line_x * (xy.x + 0.5) + lin.line_y * (xy.y + 0.5) + lin.line_c;
                 let row = i32(lin.index);
@@ -2514,7 +2540,7 @@ fn main(
                 cmd_ix += 3u;
             }
             case CMD_RAD_GRAD: {
-                let rad = read_rad_grad(cmd_ix);
+                let rad = read_rad_grad(words);
                 let is_swapped = (rad.flags & RAD_GRAD_SWAPPED) != 0u;
                 let row = i32(rad.index);
                 let anchor = origin_of(rad.matrx, rad.xlat);
@@ -2557,7 +2583,7 @@ fn main(
                 cmd_ix += 3u;
             }
             case CMD_SWEEP_GRAD: {
-                let sweep = read_sweep_grad(cmd_ix);
+                let sweep = read_sweep_grad(words);
                 let scale = 1.0 / (sweep.t1 - sweep.t0);
                 let row = i32(sweep.index);
                 let anchor = origin_of(sweep.matrx, sweep.xlat);
@@ -2594,9 +2620,9 @@ fn main(
                 cmd_ix += 3u;
             }
             case CMD_IMAGE_BLENDED: {
-                let image = read_image(cmd_ix);
-                let blend = ptcl[cmd_ix + 2u];
-                let alpha = image.alpha * bitcast<f32>(ptcl[cmd_ix + 3u]);
+                let image = read_image(words);
+                let blend = words.z;
+                let alpha = image.alpha * bitcast<f32>(words.w);
 #ifdef apart
                 // Along an edge, or over one, its average blends with each of
                 // the pixel's samples by itself, as a layer's does
@@ -2635,7 +2661,7 @@ fn main(
                 cmd_ix += 4u;
             }
             case CMD_IMAGE: {
-                let image = read_image(cmd_ix);
+                let image = read_image(words);
                 // Ligma: rounded to a texel of the image, and only then to
                 // where that is in the atlas, as which it is changed with
                 // where the image was packed
