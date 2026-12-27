@@ -2426,6 +2426,9 @@ pub struct Painter {
     unseen: Option<(Instant, Instant)>,
     /// Those levels are all there's left to draw, once that's due
     only_unseen: bool,
+    /// All of the page has been drawn since it was opened. Till then what
+    /// comes out of view is more of the page, not others' edits
+    been_still: bool,
     vello_starting: Option<std::sync::mpsc::Receiver<Result<super::vello::Vello, String>>>,
     /// When it's to be started again, as it didn't
     vello_again: Option<Instant>,
@@ -2829,6 +2832,7 @@ impl Painter {
             levels_redrawn: Instant::now(),
             unseen: None,
             only_unseen: false,
+            been_still: false,
             vello_starting,
             vello_again: None,
             vello_uses: Default::default(),
@@ -4539,6 +4543,7 @@ impl Painter {
         }
         let view = self.view.clone()?;
         self.update_reason(&view, px, width, height);
+        self.been_still = true;
         None
     }
 
@@ -8328,6 +8333,7 @@ impl Painter {
             } else {
                 // Its images are yet to come
                 self.levels_begun = false;
+                self.been_still = false;
                 self.image_came_at = Instant::now();
             }
         }
@@ -8613,7 +8619,7 @@ impl Painter {
             let panning = self.moved.elapsed() < PAN_STILL;
             if seen {
                 self.unseen = None;
-            } else if !areas.is_empty() {
+            } else if !areas.is_empty() && self.been_still {
                 let now = Instant::now();
                 self.unseen = Some((self.unseen.map_or(now, |(first, _)| first), now));
             }

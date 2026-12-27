@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use super::super::super::present::{COARSE_SHOWN, SHOWN};
 use super::super::super::rt::Value;
 use super::super::super::span::{Timed, PASSES};
-use super::super::{TILES_DRAWN, WORK};
+use super::super::{TILES_DRAWN, UNSEEN_QUIET, WORK};
 use super::bursts::{Cards, ACROSS, APART, BLUE, GRAY, GREEN, RED, SQUARES};
 use super::editing::{boxed, set_geometry};
 use super::memory::gpu_used;
@@ -143,6 +143,40 @@ fn edits_out_of_view_are_drawn_together() {
     let shown = stage.still();
     stage.tab("opened").send(&others.cards.page.clone().whole(), |header| far.put(header));
     check(test, &shown.coarse(), "opened like that", &stage.still().coarse(), &SQUARES);
+}
+
+/// What comes out of view as a page opens is drawn into the levels further
+/// out at once, as there's more of the page to come, not others' edits
+#[test]
+fn whats_out_of_view_is_drawn_as_it_opens() {
+    if super::software() {
+        return;
+    }
+    let test = "others::whats_out_of_view_is_drawn_as_it_opens";
+    super::close();
+    let mut others = Others::new();
+    let mut stage = Stage::open(&others.cards.fixture, true, None);
+    let look = Others::look();
+    let mut took = Vec::new();
+    for tab in ["cold", "others"] {
+        stage.tab(tab).send(&others.cards.page.clone().whole(), |header| look.put(header));
+        // As soon as what's in view shows
+        stage.now();
+        let sent = others.change("moved", false);
+        stage.send(&sent, |header| look.put(header));
+        let came = Instant::now();
+        stage.still();
+        took.push(came.elapsed());
+    }
+    // Once it's been still, another's edit does wait
+    let sent = others.change("moved", false);
+    stage.send(&sent, |header| look.put(header));
+    let came = Instant::now();
+    stage.still();
+    println!("{test}: {took:?} till all was drawn as it opened, {:?} for an edit since", came.elapsed());
+    if took[1] >= UNSEEN_QUIET || came.elapsed() < UNSEEN_QUIET {
+        fail(test, &[], &format!("{:?} till all was drawn as it opened, and {:?} for an edit since", took[1], came.elapsed()));
+    }
 }
 
 /// The levels further out are drawn again for photos out of view once they've
