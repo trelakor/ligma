@@ -367,6 +367,13 @@ impl Requests {
         Some(request)
     }
 
+    /// Has those of `keys` none's begun to fetch not fetched, and says which
+    /// they were
+    fn forget_only(&self, keys: &std::collections::HashSet<String>) -> Vec<String> {
+        let mut queue = self.queue.lock().unwrap();
+        queue.extract_if(.., |request| keys.contains(&request.key)).map(|request| request.key).collect()
+    }
+
     /// Has those none's begun to fetch not fetched, and says which they were
     /// and which are being fetched
     fn forget(&self) -> Vec<String> {
@@ -8494,13 +8501,21 @@ impl Painter {
                     let_go(&mut self.sharpened, &gone);
                     let_go(&mut self.vello_uses, &gone);
                 }
-                self.image_units.retain(|_, units| {
+                let mut unused = std::collections::HashSet::new();
+                self.image_units.retain(|key, units| {
+                    // What a unit was split into isn't drawn again, so it
+                    // waits on what that asked for
+                    let split = !self.regroups.is_empty() && units.keys().any(|(slot, _)| self.regroups.contains_key(slot));
                     match strays {
                         true => units.retain(|(slot, _), _| kept(slot)),
                         false => let_go(units, &gone),
                     }
+                    if units.is_empty() && !split {
+                        unused.insert(key.clone());
+                    }
                     !units.is_empty()
                 });
+                self.forget_unused(unused);
                 let gone: Vec<_> = self.rasters.keys().filter(|(slot, ..)| !kept(slot)).copied().collect();
                 for key in gone {
                     if let Some(raster) = self.rasters.remove(&key) {
@@ -8537,6 +8552,21 @@ impl Painter {
             }
             self.effects_new.clear();
             self.drop_tiles(&areas);
+        }
+    }
+
+    /// Has images only units gone drew, `keys`, not fetched where that's yet
+    /// to begin, as those of a page left are had before the next one's
+    /// otherwise. They're asked for again once drawn
+    fn forget_unused(&mut self, mut keys: std::collections::HashSet<String>) {
+        if keys.is_empty() {
+            return;
+        }
+        for key in self.effects_waiting.iter().flat_map(|(.., on)| on).chain(self.pictures.values().flat_map(|picture| &picture.missing)) {
+            keys.remove(key);
+        }
+        for key in self.requests.forget_only(&keys) {
+            self.asked.remove(&key);
         }
     }
 

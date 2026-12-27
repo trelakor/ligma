@@ -1,5 +1,5 @@
 //! Many things coming at once: hundreds of photos pasted and swapped as the
-//! view moves
+//! view moves, and pages of a file switched between before they've loaded
 
 use std::cell::RefCell;
 use std::sync::atomic::Ordering;
@@ -10,9 +10,11 @@ use super::super::super::present::SHOWN;
 use super::super::super::rt::Value;
 use super::editing::{boxed, path_of, set_geometry};
 use super::page::{Fields, Page};
-use super::stage::{Fixture, Look, Stage, PACE};
+use super::stage::{Fixture, Look, Stage, DECODED, PACE};
 use super::{check, data, fail, Allow};
 
+/// As `edits::REDRAWN`
+const REDRAWN: Allow = Allow { most: 16, some: 1000, line: 2 };
 /// In squares, photos this small being drawn from copies as big as what was
 /// seen of them needed
 const SQUARES: Allow = Allow { most: 24, some: 100_000, line: 100 };
@@ -20,6 +22,7 @@ const SQUARES: Allow = Allow { most: 24, some: 100_000, line: 100 };
 const CARD: f32 = 40.0;
 const APART: f32 = 48.0;
 const ACROSS: usize = 20;
+const RED: [f32; 3] = [0.9, 0.1, 0.1];
 const GREEN: [f32; 3] = [0.1, 0.8, 0.1];
 const BLUE: [f32; 3] = [0.1, 0.1, 0.9];
 const GRAY: [f32; 3] = [0.6, 0.6, 0.6];
@@ -92,6 +95,11 @@ impl Cards {
     fn show(&mut self, groups: &[u32]) {
         self.page.root = self.page.add("GROUP", vec![("childIndices", Value::Array(groups.iter().map(|&id| Value::Uint(id)).collect()))]);
     }
+}
+
+/// The number of the photo with this key, 0 for none of `Cards::photo`
+fn number(key: &str) -> usize {
+    key.get(32..40).and_then(|number| u32::from_str_radix(number, 16).ok()).map_or(0, |number| number.swap_bytes() as usize)
 }
 
 fn bytes([r, g, b]: [f32; 3]) -> [u8; 3] {
@@ -239,4 +247,81 @@ fn photos_pasted_and_swapped_waits() {
         let of = |at: f64| gaps[(gaps.len() as f64 * at) as usize].0;
         println!("round {round}: {} frames, half {:.1} ms apart, 1 in 100 {:.1}, the longest {:?}, edits at {:?}", shown.len(), of(0.5), of(0.01), gaps.iter().take(4).map(|(took, at)| format!("{took:.0} at {at:.0}")).collect::<Vec<_>>(), edits.iter().map(|at| (*at - began).as_millis()).collect::<Vec<_>>());
     }
+}
+
+/// Pages of a file switched between as the first still loads: nothing of one
+/// is drawn on the other, and once it's left, its photos aren't had before
+/// those of the one shown
+#[test]
+fn pages_switched_as_they_load() {
+    let test = "bursts::pages_switched_as_they_load";
+    const COUNT: usize = 200;
+    super::close();
+    let mut cards = Cards::new();
+    let (red, blue) = (cards.group(COUNT, 0, RED, 0), cards.group(COUNT, 0, BLUE, 1000));
+    let library = cards.page.clone();
+    let look = Look::new(-10.0, -10.0, 1.0, (1000, 520));
+    let mut stage = Stage::open(&cards.fixture, true, None);
+    let mut wrong = Vec::new();
+    for (name, whole) in [("sent whole", true), ("sent as an edit", false)] {
+        stage.forget();
+        cards.page = library.clone();
+        cards.show(&[red]);
+        let mut page = cards.page.clone();
+        let first = page.whole();
+        let mut frames = vec![(first, RED)];
+        for (group, color) in [(blue, BLUE), (red, RED), (blue, BLUE)] {
+            let copy = page.pasted(&library, group).unwrap();
+            let root = page.root;
+            let edit = page.edit(&[root], |_, _, node| node.set_children(&[copy]));
+            frames.push((if whole { page.whole() } else { edit }, color));
+        }
+        let sent = RefCell::new(Vec::new());
+        PACE.store(12, Ordering::Relaxed);
+        DECODED.lock().unwrap().replace(Vec::new());
+        stage.tab(name);
+        let had = RefCell::new(0);
+        let act = |stage: &mut Stage| {
+            for (frame, color) in &frames {
+                stage.send(frame, |header| look.put(header));
+                sent.borrow_mut().push((stage.sent(), *color));
+                std::thread::sleep(Duration::from_millis(180));
+            }
+            *had.borrow_mut() = DECODED.lock().unwrap().as_ref().unwrap().len();
+        };
+        let (mut looked, mut there) = (0, 0);
+        stage.watch(act, |shown| {
+            let Some((seq, view, picture)) = shown else { return false };
+            let Some(&(of, color)) = sent.borrow().iter().rev().find(|(first, _)| *first <= seq) else { return false };
+            looked += 1;
+            let other = if color == RED { BLUE } else { RED };
+            let edges: Vec<[u8; 4]> = (0..COUNT).filter_map(|index| edge(index, 0, &view, (picture.width, picture.height))).map(|(x, y)| picture.at(x, y)).collect();
+            let (own, others) = (edges.iter().filter(|edge| is(**edge, color)).count(), edges.iter().filter(|edge| is(**edge, other)).count());
+            // The page before may show a frame more, whole, till this one's
+            // drawn, and not once it has been
+            let still = own == 0 && others == edges.len() && there < of;
+            if own == edges.len() {
+                there = of;
+            }
+            if !still && others > 0 || own > 0 && own < edges.len() {
+                wrong.push(format!("{name}: frame {seq} had {own} of its own page's cards and {others} of the other's, of {}", edges.len()));
+                super::left(&format!("{test} {name}"), &[("shown", &picture)], wrong.last().unwrap());
+            }
+            false
+        });
+        let shown = stage.still();
+        PACE.store(0, Ordering::Relaxed);
+        let decoded: Vec<usize> = DECODED.lock().unwrap().take().unwrap().into_iter().map(|(key, ..)| number(&key)).collect();
+        // Since the last page came, but for those on their way as it did
+        let after = &decoded[(*had.borrow()).min(decoded.len())..];
+        let last_own = after.iter().rposition(|number| *number > 1000).map_or(0, |at| at + 1);
+        let others = after[..last_own].iter().filter(|number| **number <= 1000).count();
+        println!("{test} {name}: {looked} frames, {} photos had, {} since the last page was shown, {others} of them of the page left", decoded.len(), after.len());
+        if others > 2 {
+            wrong.push(format!("{name}: {others} photos of the page left were had among those of the one shown"));
+        }
+        stage.tab(&format!("{name} opened")).send(&page.whole(), |header| look.put(header));
+        check(test, &shown, "opened like that", &stage.still(), &REDRAWN);
+    }
+    assert!(wrong.is_empty(), "{test}:\n{}", wrong.join("\n"));
 }
