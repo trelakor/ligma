@@ -294,7 +294,7 @@ function whereabouts(pid) {
   const kept = /!(ligma|vello|wgpu|skia)|^(nv|d3d|dxgi)/;
   const threads = (stdout ?? "").split(/\r?\n(?=[ .#]+\d+ +Id: )/).slice(1).map((stack) => stack.trim().split(/\r?\n/));
   const told = threads.map(([thread, ...calls]) => [thread.replace(/^.*Unfrozen/, "thread"), ...calls.filter((call) => kept.test(call)).slice(0, 12)]);
-  return told.filter((stack) => stack.length > 1).map((stack) => stack.map((line) => line.replace(/^.*?!/, "    ").slice(0, 160)).join("\n")).join("\n");
+  return `${threads.length} threads\n` + told.filter((stack) => stack.length > 1).map((stack) => stack.map((line) => line.replace(/^.*?!/, "    ").slice(0, 160)).join("\n")).join("\n");
 }
 
 function run(group) {
@@ -353,7 +353,7 @@ function run(group) {
       const [first] = left;
       const crash = said.indexOf("crashed with ");
       const last = crash < 0 ? said.trim().split("\n").slice(-6).join("\n") : said.slice(crash).trim();
-      if (first && endless) report(left.has(current) ? current : first, endless);
+      if (first && endless) report(left.has(current) ? current : first, `${endless}\nIt last said:\n${last}`);
       else if (first) report(first, `the renderer stopped in it, or in the test after, with exit code ${code >>> 0}. ${left.size - 1} more didn't run\n${last}`);
       done += left.size;
       resolve();

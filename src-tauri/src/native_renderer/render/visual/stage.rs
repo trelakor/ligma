@@ -854,6 +854,12 @@ unsafe extern "system" fn crashed(exception: *const std::ffi::c_void) -> i32 {
     let code = unsafe { **exception.cast::<*const u32>() };
     let said = format!("crashed with {code:#x} in {}\n{}\n", thread.as_deref().unwrap_or("a thread of something else's"), std::backtrace::Backtrace::force_capture());
     let _ = std::io::Write::write_all(&mut std::io::stderr(), said.as_bytes());
+    // At once, as Windows' software renderer can wait forever for threads of
+    // its own that ended with the process
+    unsafe {
+        use windows::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+        let _ = TerminateProcess(GetCurrentProcess(), code);
+    }
     0
 }
 
