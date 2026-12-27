@@ -1777,6 +1777,39 @@ fn closed_tab_images_let_go() {
     check(test, &stage.still(), "before the other", &shown, &near("photos"));
 }
 
+/// A hidden tab closed while the one shown has rested for long already has
+/// its images let go of then, not once the one shown is drawn again
+#[test]
+fn closed_tab_let_go_at_rest() {
+    let test = "memory::closed_tab_let_go_at_rest";
+    super::close();
+    let open = |name: &str| Fixture::open(&data().join(format!("scenes/{name}.zip")));
+    let (kept, closed) = (open("photos"), open("images"));
+    let mut stage = super::Stage::open(&kept.with(&[closed.clone()]), true, None);
+    let size = (820, 720);
+    stage.tab("closed").send(&closed.frames[0], |header| Look { size, ..super::scenes::first("images") }.put(header));
+    stage.still();
+    stage.tab("kept").send(&kept.frames[0], |header| Look { size, ..super::scenes::first("photos") }.put(header));
+    stage.still();
+    // Rests as long as it takes to let go of all it does, one after another
+    let rest = |stage: &super::Stage, enough: &dyn Fn(usize) -> bool| {
+        let since = Instant::now();
+        loop {
+            stage.later(Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(100));
+            let images = left(stage, "images");
+            if since.elapsed() > Duration::from_secs(2) && enough(images) || since.elapsed() > Duration::from_secs(10) {
+                return images;
+            }
+        }
+    };
+    let both = rest(&stage, &|_| true);
+    stage.closed("closed");
+    let after = rest(&stage, &|images| images < both);
+    println!("{test}: {both} images at rest with the other hidden, {after} once it's closed");
+    assert!(after > 0 && after < both, "{test}: {both} images at rest with the other hidden, {after} once it's closed");
+}
+
 /// Images still to be fetched for a tab aren't once another's shown, whose page
 /// may not have them and whose own would wait behind them, and are again as it's
 /// come back to

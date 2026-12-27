@@ -7321,9 +7321,14 @@ impl Painter {
             Msg::Frame(frame) => self.frame(*frame),
             Msg::Unpark(tab) => {
                 trace(|| format!("{tab} unparked"));
+                let parked = self.parked.len();
                 self.parked.retain(|parked| parked.tab != tab);
                 if self.tab.as_ref() == Some(&tab) {
                     self.park = false;
+                }
+                // Its scene's memory is given back too, see `Msg::Closed`
+                if self.parked.len() < parked {
+                    self.freed = false;
                 }
             }
             Msg::Closed(tab) => {
@@ -7341,6 +7346,9 @@ impl Painter {
                 }
                 self.closed.push(tab);
                 self.closed_since = true;
+                // What it had goes though the tab shown rests already, which
+                // it otherwise would only after it's next drawn
+                self.freed = false;
             }
             Msg::Seeded(seeded) => {
                 let seeded: HashMap<i32, Vec<f32>> = seeded.into_iter().filter(|(seed, octaves)| octaves.len() >= 36 && self.seeded.get(seed) != Some(octaves)).collect();
