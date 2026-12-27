@@ -1341,6 +1341,29 @@ pub fn glass_level(reach: f32) -> u32 {
     (reach / GLASS_REACH).log2().ceil().clamp(0.0, LEVELS as f32) as u32
 }
 
+/// How far to blur at a level, in its pixels, to come out as wide as one of
+/// `reach` of those is without a level: averaging to the level and taking
+/// what's blurred from between its pixels spread it too, which made wide
+/// blurs up to 3% wider than Figma's
+fn within_level(reach: f32) -> f32 {
+    // How far a tent spreads, squared, and what those two add
+    let spread = |reach: f32| {
+        let steps = (1..).map(|i| i as f32).take_while(|i| *i < reach).map(|i| (i * i, 1.0 - i / reach));
+        let (sum, weights) = steps.fold((0.0, 0.5), |(sum, weights), (far, weight)| (sum + far * weight, weights + weight));
+        sum / weights
+    };
+    const LEVEL: f32 = 1.0 / 12.0 + 1.0 / 6.0;
+    let wanted = reach * reach / 6.0 - LEVEL;
+    let (mut low, mut high) = (0.0, reach);
+    for _ in 0..12 {
+        let middle = 0.5 * (low + high);
+        // As narrow as `tent` takes on its own
+        let spreads = if middle < 1.2 { middle * middle / 6.0 } else { spread(middle) };
+        *(if spreads < wanted { &mut low } else { &mut high }) = middle;
+    }
+    0.5 * (low + high)
+}
+
 /// How far past `reach` a blur takes from, in pixels: a pixel and a half of
 /// its level each way, as it's taken from between them
 pub fn past_reach(reach: f32) -> f32 {
@@ -1468,7 +1491,8 @@ impl Blurrer {
                     infos.extend(v.to_le_bytes());
                 }
                 let clamp = job.clamp.filter(|_| own);
-                for v in [reach.0 / scale, reach.1 / scale, reach.0, reach.1].into_iter().chain(clamp.unwrap_or([0.0; 4])) {
+                let at_level = |reach: f32| if *level > 0 && !glass { within_level(reach / scale) } else { reach / scale };
+                for v in [at_level(reach.0), at_level(reach.1), reach.0, reach.1].into_iter().chain(clamp.unwrap_or([0.0; 4])) {
                     infos.extend(v.to_le_bytes());
                 }
                 let octaves = match &job.effect {
@@ -1674,6 +1698,38 @@ impl Blurrer {
 #[cfg(test)]
 mod tests {
     use vello::wgpu::naga;
+
+    #[test]
+    fn blurs_as_wide_at_a_level_as_without() {
+        // A line blurred as the shader does: averaged to the level, weighted
+        // by a tent, and taken from between
+        let spread = |reach: f32| {
+            let level = super::level(reach);
+            let size = 1usize << level;
+            let r = if level > 0 { super::within_level(reach / size as f32) } else { reach };
+            let tent = |far: usize| (1.0 - far as f32 / r).max(0.0);
+            let weights: f32 = 1.0 + 2.0 * (1..64).map(tent).sum::<f32>();
+            let (mut sum, mut far) = (0.0, 0.0);
+            // Wherever in a pixel of the level it is
+            for at in 0..size {
+                let line = 64 * size + at;
+                let work: Vec<f32> = (0..128).map(|x: usize| tent(x.abs_diff(64)) / weights / size as f32).collect();
+                for x in 0..127 * size {
+                    let p = ((x as f32 + 0.5) / size as f32 - 0.5).max(0.0);
+                    let (low, toward) = (p.floor() as usize, p.fract());
+                    let here = work[low] * (1.0 - toward) + work[low + 1] * toward;
+                    sum += here;
+                    far += here * (x as f32 - line as f32).powi(2);
+                }
+            }
+            // And the pixel's own width
+            (6.0 * (far / sum + 1.0 / 12.0)).sqrt()
+        };
+        for reach in [8.0, 10.5, 12.0, 14.0, 18.5, 20.5, 24.0, 28.0, 35.0, 50.0, 100.0, 173.0] {
+            let is = spread(reach);
+            assert!((is / reach - 1.0).abs() < 0.01, "blurred by {reach} it's as wide as by {is}");
+        }
+    }
 
     #[test]
     fn shader_is_valid() {
