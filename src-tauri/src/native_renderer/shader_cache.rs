@@ -259,6 +259,7 @@ unsafe extern "system" fn cached(
     code: *mut *mut c_void,
     errors: *mut *mut c_void,
 ) -> HRESULT {
+    let _span = super::span::span("compile a program");
     ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let started = Instant::now();
     let result = cached_inner(source, size, name, defines, include, entry, target, flags1, flags2, code, errors);

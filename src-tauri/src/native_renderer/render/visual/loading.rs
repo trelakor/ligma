@@ -103,6 +103,9 @@ fn loading() {
     if stamped {
         gpu_times::hook(&super::super::super::present::Device::open().expect("a GPU").device, 64);
     }
+    if std::env::var_os("LIGMA_VISUAL_CALLS").is_some() {
+        super::calls::in_steps();
+    }
     let own = std::env::var("LIGMA_VISUAL_OWN").expect("LIGMA_VISUAL_OWN");
     open(own.split('|').next().unwrap(), true, |open| {
         std::thread::sleep(Duration::from_secs(4));

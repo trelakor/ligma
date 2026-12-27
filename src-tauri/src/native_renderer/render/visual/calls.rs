@@ -72,6 +72,7 @@ const MOST: usize = 64;
 
 static REAL: [AtomicUsize; MOST] = [const { AtomicUsize::new(0) }; MOST];
 static COUNTING: AtomicBool = AtomicBool::new(false);
+static IN_STEPS: AtomicBool = AtomicBool::new(false);
 
 type Args = [usize; 10];
 
@@ -80,6 +81,7 @@ type Args = [usize; 10];
 unsafe extern "system" fn counted<const N: usize>(a: usize, b: usize, c: usize, d: usize, e: usize, f: usize, g: usize, h: usize, i: usize, j: usize) -> usize {
     let real: unsafe extern "system" fn(usize, usize, usize, usize, usize, usize, usize, usize, usize, usize) -> usize = std::mem::transmute(REAL[N].load(Ordering::Relaxed));
     if !COUNTING.load(Ordering::Relaxed) {
+        let _span = (CALLS[N].3 == As::Asked && IN_STEPS.load(Ordering::Relaxed)).then(|| super::super::super::span::span(CALLS[N].1));
         return real(a, b, c, d, e, f, g, h, i, j);
     }
     before(N, &[a, b, c, d, e, f, g, h, i, j]);
@@ -164,6 +166,12 @@ fn after(n: usize, took: Duration) {
     if how == As::Asked {
         add(found.by.entry((thread(), name, STACK.with(|stack| std::mem::take(&mut *stack.borrow_mut())))).or_default());
     }
+}
+
+/// Has those asked of the driver be steps of the passes they're in
+pub fn in_steps() {
+    wrap();
+    IN_STEPS.store(true, Ordering::Relaxed);
 }
 
 /// Wraps them, once: all of a kind share a table
