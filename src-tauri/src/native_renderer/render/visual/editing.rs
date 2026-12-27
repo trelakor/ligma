@@ -60,19 +60,19 @@ fn paints(node: &Fields) -> Vec<u32> {
     geometry.and_then(|geometry| geometry.get("paintIndices")).map_or(&[][..], Value::items).iter().map(|paint| paint.num().unwrap() as u32).collect()
 }
 
-fn set_geometry(node: &mut Fields, name: &str, value: Value) {
+pub(super) fn set_geometry(node: &mut Fields, name: &str, value: Value) {
     let Some(Value::Record(fields)) = node.get_mut("geometry") else { panic!("draws no path") };
     // The outline alone
     fields.retain(|(is, _)| name != "pathIndex" || !is.starts_with("glyph"));
     fields.iter_mut().find(|(is, _)| &**is == name).unwrap().1 = value;
 }
 
-fn path_of(node: &Fields) -> u32 {
+pub(super) fn path_of(node: &Fields) -> u32 {
     node.get("geometry").unwrap().get("pathIndex").unwrap().num().unwrap() as u32
 }
 
 /// A path's bytes for a box
-fn boxed(w: f32, h: f32) -> Value {
+pub(super) fn boxed(w: f32, h: f32) -> Value {
     let mut out = Vec::new();
     for (verb, x, y) in [(1, 0.0, 0.0), (2, w, 0.0), (2, w, h), (2, 0.0, h)] {
         out.push(verb);

@@ -2275,6 +2275,8 @@ impl Screen {
         // view moves on over this, all of it as it was a moment before,
         // rather than standing still till the render thread fills them
         let mut complete: Option<Arc<Snapshot>> = None;
+        // The edits the newest layer of it is as of, see `extended`
+        let mut newest_edits = 0;
         let mut complete_view: Option<View> = None;
         // The last shown whole of the tabs shown before, and their views,
         // shown the moment one's back till it's drawn again, not nothing
@@ -2350,7 +2352,7 @@ impl Screen {
                 current_clean = Some(clean);
             }
             // Of no use once something later's shown
-            if current_clean.as_ref().is_some_and(|clean| complete.as_ref().is_some_and(|complete| complete.edits > clean.edits || complete.serial == clean.serial)) {
+            if current_clean.as_ref().is_some_and(|clean| complete.as_ref().is_some_and(|complete| newest_edits > clean.edits || complete.serial == clean.serial)) {
                 current_clean = None;
             }
             drop(taking);
@@ -2415,6 +2417,7 @@ impl Screen {
                     room = false;
                     shown = Some((kept.serial, kept_view.clone(), None, self.size));
                     look = None;
+                    newest_edits = kept.edits;
                     complete = Some(kept);
                     complete_view = Some(kept_view);
                     continue;
@@ -2478,7 +2481,7 @@ impl Screen {
                 // was, as the latest may have had something change since,
                 // before the GPU drew that one. Never one older than what
                 // was shown
-                let clean = current_clean.clone().filter(|clean| clean.serial != snapshot.serial && clean.tab == snapshot.tab && before.as_ref().is_none_or(|before| clean.edits >= before.edits));
+                let clean = current_clean.clone().filter(|clean| clean.serial != snapshot.serial && clean.tab == snapshot.tab && (before.is_none() || clean.edits >= newest_edits));
                 if let Some(clean) = clean {
                     let composed = compose(&clean, before.as_ref(), &view, self.size);
                     if !lacks(&composed.2) {
@@ -2596,6 +2599,7 @@ impl Screen {
                     look = Some((looks.clone(), then.clone()));
                     shown = Some(then);
                     complete_view = Some(view.clone());
+                    newest_edits = source.edits;
                     complete = Some(kept_of(&source, &pieces));
                     seen = hub.wait(seen, self.longest(wait.into_iter().chain(wake).min()));
                     continue;
@@ -2609,8 +2613,15 @@ impl Screen {
             look = looks.map(|looks| (looks, then.clone()));
             shown = Some(then);
             if again {
+                // With what it was extended by, which the next frame has to
+                // show too, or it'd go and come back
+                if before.as_ref().is_none_or(|before| !Arc::ptr_eq(before, &source)) {
+                    newest_edits = newest_edits.max(snapshot.edits);
+                    complete = Some(kept_of(&source, &pieces));
+                }
                 continue;
             }
+            newest_edits = source.edits;
             let mut whole_tab = hub.whole_tab.lock().unwrap();
             if *whole_tab != source.tab {
                 whole_tab.clone_from(&source.tab);

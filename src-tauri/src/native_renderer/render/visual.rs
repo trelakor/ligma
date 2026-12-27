@@ -6,6 +6,7 @@
 //! come out the same. `npm run test:renderer` runs them, see
 //! docs/DEVELOPMENT.md. What's off is left in target/visual
 
+mod bursts;
 mod editing;
 mod edits;
 mod calls;

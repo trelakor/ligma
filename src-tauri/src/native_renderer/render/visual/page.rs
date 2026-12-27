@@ -161,6 +161,18 @@ fn record<'a>(fields: impl IntoIterator<Item = (&'a str, f32)>) -> Value {
     Value::Record(fields.into_iter().map(|(name, value)| (name.into(), Value::Float(value))).collect())
 }
 
+/// `bytes` with the images in it copy `number` of what they are, if there are
+/// any
+fn renumbered(bytes: &[u8], images: &[Vec<u8>], number: u32) -> Option<Vec<u8>> {
+    let mut now: Option<Vec<u8>> = None;
+    for hash in images {
+        for (at, _) in bytes.windows(hash.len()).enumerate().filter(|(_, at)| *at == hash) {
+            now.get_or_insert_with(|| bytes.to_vec())[at + COPY_OF / 2..at + hash.len()].copy_from_slice(&number.to_le_bytes());
+        }
+    }
+    now
+}
+
 #[derive(Clone)]
 pub struct Page {
     schema: &'static Schema,
@@ -402,15 +414,18 @@ impl Page {
     /// `number` of many
     pub fn another(&mut self, images: &[Vec<u8>], number: u32) {
         for bytes in self.paints.iter_mut().chain(self.nodes.values_mut()) {
-            for hash in images {
-                let places: Vec<usize> = bytes.windows(hash.len()).enumerate().filter(|(_, at)| *at == hash).map(|(at, _)| at).collect();
-                for at in places {
-                    let mut now = bytes.to_vec();
-                    now[at + COPY_OF / 2..at + hash.len()].copy_from_slice(&number.to_le_bytes());
-                    *bytes = now.into();
-                }
+            if let Some(now) = renumbered(bytes, images, number) {
+                *bytes = now.into();
             }
         }
+    }
+
+    /// Another paint like `like`, with image `number` that looks the same as
+    /// its own
+    pub fn renamed(&mut self, like: u32, images: &[Vec<u8>], number: u32) -> u32 {
+        let paint = renumbered(&self.paints[like as usize], images, number).expect("an image in it");
+        self.paints.push(paint.into());
+        self.paints.len() as u32 - 1
     }
 
     /// The whole scene, as a frame of it

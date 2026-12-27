@@ -1,0 +1,242 @@
+//! Many things coming at once: hundreds of photos pasted and swapped as the
+//! view moves
+
+use std::cell::RefCell;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use super::super::super::present::SHOWN;
+use super::super::super::rt::Value;
+use super::editing::{boxed, path_of, set_geometry};
+use super::page::{Fields, Page};
+use super::stage::{Fixture, Look, Stage, PACE};
+use super::{check, data, fail, Allow};
+
+/// In squares, photos this small being drawn from copies as big as what was
+/// seen of them needed
+const SQUARES: Allow = Allow { most: 24, some: 100_000, line: 100 };
+/// Units a card is wide and high, and from one to the next
+const CARD: f32 = 40.0;
+const APART: f32 = 48.0;
+const ACROSS: usize = 20;
+const GREEN: [f32; 3] = [0.1, 0.8, 0.1];
+const BLUE: [f32; 3] = [0.1, 0.1, 0.9];
+const GRAY: [f32; 3] = [0.6, 0.6, 0.6];
+
+/// Cards of one color, each with a photo of its own on it
+struct Cards {
+    fixture: Arc<Fixture>,
+    hashes: Vec<Vec<u8>>,
+    page: Page,
+    /// A node with a photo in it, and a paint of one color
+    layer: u32,
+    solid: u32,
+    photos: Vec<u32>,
+    /// A path of the card's outline, and of the photo's within it
+    outlines: [u32; 2],
+}
+
+impl Cards {
+    fn new() -> Cards {
+        let fixture = Fixture::open(&data().join("scenes/images.zip"));
+        let hashes: Vec<Vec<u8>> = fixture.hashes().filter(|hash| hash.len() == 40).map(|hash| (0..20).map(|at| u8::from_str_radix(&hash[at * 2..at * 2 + 2], 16).unwrap()).collect()).collect();
+        let mut page = Page::read(&fixture.frames[0]);
+        let photos = page.painted("IMAGE");
+        let first = |node: &Fields| Some(node.get("geometry")?.get("paintIndices")?.items().first()?.num()? as u32);
+        let layer = page.within(page.root).into_iter().find(|id| page.node(*id).place().is_some() && first(&page.node(*id)).is_some_and(|paint| photos.contains(&paint))).expect("a photo");
+        let path = path_of(&page.node(layer));
+        let outlines = [CARD, CARD - 16.0].map(|size| {
+            page.path(path, |path| {
+                path.keep(|name| name != "metadata");
+                path.set("commands", boxed(size, size));
+            })
+        });
+        let solid = *page.solid().iter().min().expect("a color");
+        Cards { fixture, hashes, page, layer, solid, photos, outlines }
+    }
+
+    fn fill(&mut self, outline: usize, paint: u32, at: f32) -> u32 {
+        let mut node = self.page.node(self.layer);
+        set_geometry(&mut node, "pathIndex", Value::Uint(self.outlines[outline]));
+        set_geometry(&mut node, "paintIndices", Value::Array(vec![Value::Uint(paint)]));
+        node.put((at, at));
+        self.page.put(node)
+    }
+
+    /// Photo `number`, like no other
+    fn photo(&mut self, number: usize) -> u32 {
+        let like = self.photos[number % self.photos.len()];
+        self.page.renamed(like, &self.hashes, number as u32 + 1)
+    }
+
+    /// `count` cards in a group, the first in row `row`, with photos numbered
+    /// from `number`
+    fn group(&mut self, count: usize, row: usize, color: [f32; 3], number: usize) -> u32 {
+        let paint = self.page.paint(self.solid, color);
+        let cards: Vec<Value> = (0..count)
+            .map(|index| {
+                let photo = self.photo(number + index);
+                let fills = [self.fill(0, paint, 0.0), self.fill(1, photo, 8.0)];
+                let within = self.page.add("GROUP", vec![("childIndices", Value::Array(fills.map(Value::Uint).into()))]);
+                let (x, y) = ((index % ACROSS) as f32 * APART, (row + index / ACROSS) as f32 * APART);
+                let mut at = Fields::default();
+                at.put((x, y));
+                Value::Uint(self.page.add("STATIC_TRANSFORM_BINDING", vec![("childIndex", Value::Uint(within)), ("transform", at.get("transform").unwrap().clone())]))
+            })
+            .collect();
+        self.page.add("GROUP", vec![("childIndices", Value::Array(cards))])
+    }
+
+    /// The page with these groups on it
+    fn show(&mut self, groups: &[u32]) {
+        self.page.root = self.page.add("GROUP", vec![("childIndices", Value::Array(groups.iter().map(|&id| Value::Uint(id)).collect()))]);
+    }
+}
+
+fn bytes([r, g, b]: [f32; 3]) -> [u8; 3] {
+    [r, g, b].map(|part| (part * 255.0).round() as u8)
+}
+
+fn is(color: [u8; 4], of: [f32; 3]) -> bool {
+    bytes(of).iter().zip(color).all(|(a, b)| a.abs_diff(b) < 40)
+}
+
+/// Where the edge of card `index`, the first in row `row`, is in the window
+fn edge(index: usize, row: usize, look: &super::super::View, size: (u32, u32)) -> Option<(u32, u32)> {
+    let scale = size.0 as f64 / look.w;
+    let (x, y) = ((index % ACROSS) as f64 * APART as f64 + 4.0, (row + index / ACROSS) as f64 * APART as f64 + 4.0);
+    let (x, y) = ((x - look.x) * scale, (y - look.y) * scale);
+    (x > 2.0 && y > 2.0 && x < size.0 as f64 - 2.0 && y < size.1 as f64 - 2.0).then_some((x as u32, y as u32))
+}
+
+/// 200 photos pasted, then swapped for others on cards of another color, as the
+/// view pans: no card shown goes again, all are swapped at once, and where it
+/// ends is as if opened like that
+#[test]
+fn photos_pasted_and_swapped_while_panning() {
+    let test = "bursts::photos_pasted_and_swapped_while_panning";
+    const PASTED: usize = 200;
+    super::close();
+    let mut cards = Cards::new();
+    let there = cards.group(60, 0, GRAY, 0);
+    cards.show(&[there]);
+    let look = Look::new(-20.0, -20.0, 1.0, (1000, 700));
+    let mut stage = Stage::open(&cards.fixture, true, None);
+    let at = |step: usize| look.moved(step as f64 * 2.0, step as f64);
+    let first = cards.page.whole();
+    let pasted = cards.group(PASTED, 3, GREEN, 1000);
+    let root = cards.page.root;
+    let paste = cards.page.edit(&[root], |page, _, node| node.set_children(&[node.children(), vec![page.id(pasted)]].concat()));
+    // As their colors change with them
+    let blue = cards.page.paint(cards.solid, BLUE);
+    let photos: Vec<u32> = (0..PASTED).map(|index| cards.photo(2000 + index)).collect();
+    let fills: Vec<u32> = cards.page.within(pasted).into_iter().filter(|id| cards.page.node(*id).op() == "FILL").collect();
+    let mut next = photos.into_iter();
+    let outline = cards.outlines[0];
+    let swap = cards.page.edit(&fills, |_, _, node| node.set_paint(if path_of(node) == outline { blue } else { next.next().unwrap() }));
+    for (name, pace) in [("as fast as they come", 0), ("slowly", 10)] {
+        PACE.store(pace, Ordering::Relaxed);
+        stage.forget();
+        stage.tab(name).send(&first, |header| look.put(header));
+        stage.still();
+        let sent = RefCell::new((0, 0));
+        let act = |stage: &mut Stage| {
+            for step in 1..=90 {
+                stage.look(at(step));
+                match step {
+                    20 => {
+                        stage.send(&paste, |header| at(step).put(header));
+                        sent.borrow_mut().0 = stage.sent();
+                    }
+                    55 => {
+                        stage.send(&swap, |header| at(step).put(header));
+                        sent.borrow_mut().1 = stage.sent();
+                    }
+                    _ => {}
+                }
+                std::thread::sleep(Duration::from_millis(8));
+            }
+        };
+        let (mut frames, mut late, mut half, mut had, mut wrong) = (0, 0, 0, vec![0; PASTED], Vec::new());
+        stage.watch(act, |shown| {
+            let Some((seq, view, picture)) = shown else { fail(test, &[], &format!("{name}: the window showed nothing")) };
+            frames += 1;
+            let (paste, swap) = *sent.borrow();
+            // 0 for none of the card there, 1 as pasted, 2 as swapped
+            let cards: Vec<(usize, usize)> = (0..PASTED)
+                .filter_map(|index| edge(index, 3, &view, (picture.width, picture.height)).map(|(x, y)| (index, picture.at(x, y))))
+                .map(|(index, color)| (index, if is(color, GREEN) { 1 } else { 2 * usize::from(is(color, BLUE)) }))
+                .collect();
+            let of = |kind| cards.iter().filter(|(_, is)| *is == kind).count();
+            let (green, blue) = (of(1), of(2));
+            // The paste comes in as it's drawn, where nothing was. What's
+            // been shown stays, and what's swapped is, all at once
+            half += usize::from(green > 0 && green < cards.len());
+            let back = cards.iter().filter(|(index, is)| *is < had[*index]).count();
+            cards.iter().for_each(|&(index, is)| had[index] = is);
+            if back > 0 || green > 0 && blue > 0 {
+                wrong.push(format!("frame {seq} had {green} pasted and {blue} swapped of {}, {back} as they were before", cards.len()));
+                if wrong.len() == 1 {
+                    super::left(&format!("{test} {name}"), &[("shown", &picture)], &wrong[0]);
+                }
+            }
+            late += usize::from(seq >= paste && green + blue == 0 || seq >= swap && blue == 0);
+            false
+        });
+        println!("{test} {name}: {frames} frames, {late} of them behind the edits, {half} with part of the paste");
+        let shown = stage.still();
+        let last = at(90);
+        stage.tab(&format!("{name} opened")).send(&cards.page.clone().whole(), |header| last.put(header));
+        check(test, &shown.coarse(), "opened like that", &stage.still().coarse(), &SQUARES);
+        assert!(wrong.is_empty(), "{test} {name}:\n{}", wrong.join("\n"));
+    }
+    PACE.store(0, Ordering::Relaxed);
+}
+
+/// How long the window stands still as that's done: timings, for `--quiet`
+#[test]
+#[ignore]
+fn photos_pasted_and_swapped_waits() {
+    super::close();
+    let mut cards = Cards::new();
+    let there = cards.group(60, 0, GRAY, 0);
+    cards.show(&[there]);
+    let look = Look::new(-20.0, -20.0, 1.0, (1600, 1000));
+    let first = cards.page.whole();
+    let pasted = cards.group(200, 3, GREEN, 1000);
+    let root = cards.page.root;
+    let paste = cards.page.edit(&[root], |page, _, node| node.set_children(&[node.children(), vec![page.id(pasted)]].concat()));
+    let photos: Vec<u32> = (0..200).map(|index| cards.photo(2000 + index)).collect();
+    let outline = cards.outlines[1];
+    let fills: Vec<u32> = cards.page.within(pasted).into_iter().filter(|id| cards.page.node(*id).op() == "FILL" && path_of(&cards.page.node(*id)) == outline).collect();
+    let mut next = photos.into_iter();
+    let swap = cards.page.edit(&fills, |_, _, node| node.set_paint(next.next().unwrap()));
+    let mut stage = Stage::open(&cards.fixture, true, None);
+    for round in 0..4 {
+        stage.forget();
+        stage.tab(&format!("{round}")).send(&first, |header| look.put(header));
+        stage.still();
+        SHOWN.lock().unwrap().replace(Vec::new());
+        let began = Instant::now();
+        let mut edits = Vec::new();
+        for step in 0..500 {
+            // There and back
+            let by = 250 - (step as i32 - 250).abs();
+            let look = look.moved(by as f64 * 2.0, by as f64);
+            match step {
+                60 | 260 => {
+                    edits.push(Instant::now());
+                    stage.send(if step == 60 { &paste } else { &swap }, |header| look.put(header));
+                }
+                _ => stage.look(look),
+            }
+            std::thread::sleep((began + Duration::from_millis(5) * (step + 1)).saturating_duration_since(Instant::now()));
+        }
+        let shown = SHOWN.lock().unwrap().take().unwrap();
+        let mut gaps: Vec<(f64, f64)> = shown.windows(2).map(|two| ((two[1].0 - two[0].0).as_secs_f64() * 1000.0, (two[1].0 - began).as_secs_f64() * 1000.0)).collect();
+        gaps.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let of = |at: f64| gaps[(gaps.len() as f64 * at) as usize].0;
+        println!("round {round}: {} frames, half {:.1} ms apart, 1 in 100 {:.1}, the longest {:?}, edits at {:?}", shown.len(), of(0.5), of(0.01), gaps.iter().take(4).map(|(took, at)| format!("{took:.0} at {at:.0}")).collect::<Vec<_>>(), edits.iter().map(|at| (*at - began).as_millis()).collect::<Vec<_>>());
+    }
+}
