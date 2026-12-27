@@ -953,6 +953,10 @@ const ENCODE_SLICE: Duration = Duration::from_millis(4);
 /// In tests, the most units a pass encodes, and how many passes stopped there
 #[cfg(test)]
 static SLICE_IN_TEST: [std::sync::atomic::AtomicUsize; 2] = [std::sync::atomic::AtomicUsize::new(usize::MAX), std::sync::atomic::AtomicUsize::new(0)];
+/// In tests, bytes of path data tiles' scenes were given room for, past what
+/// the one before had
+#[cfg(test)]
+static SCENES_GREW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// Most bytes of path data a unit's encoded at two or more levels finer
 /// than a tile's has to stand in for it
 const STAND_IN_MOST: usize = 256 << 10;
@@ -5612,10 +5616,14 @@ impl Painter {
                         open.push((fill, m, alone));
                     }
                 };
+                #[cfg(test)]
+                let had = encoder.scene.encoding().path_data.capacity();
                 encoder.scene.encoding_mut().reserve(shown.iter().filter_map(|(_, key)| match &*fragments.get(key.as_ref()?)?.made {
                     Ok(fragment) => Some(fragment.scene.encoding()),
                     Err(_) => None,
                 }));
+                #[cfg(test)]
+                SCENES_GREW.fetch_add((encoder.scene.encoding().path_data.capacity() - had) * 4, std::sync::atomic::Ordering::Relaxed);
                 for &(index, key) in &shown {
                     if encoder.failed.is_some() {
                         break;
@@ -5743,6 +5751,7 @@ impl Painter {
         lap(&mut steps);
         self.fine_glass = plan.drew_fine;
         if let Some(why) = failed {
+            vello.spare = scene;
             self.vello = Some(vello);
             return Err(why);
         }
@@ -5754,6 +5763,7 @@ impl Painter {
         #[cfg(test)]
         ATLAS_IN_TEST[1].fetch_max(area, std::sync::atomic::Ordering::Relaxed);
         if area > atlas_most() {
+            vello.spare = scene;
             self.vello = Some(vello);
             return Err(format!("images need {}M px of Vello's atlas", area >> 20));
         }

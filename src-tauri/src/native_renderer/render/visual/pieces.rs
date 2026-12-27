@@ -3,7 +3,7 @@
 //! apart, which the scenes are too small to be, so they're split here as
 //! small as they can be
 
-use super::{super::SLICE_IN_TEST, check, near, open, open_split, picture::Allow, scenes, view};
+use super::{super::{SCENES_GREW, SLICE_IN_TEST}, check, near, open, open_split, picture::Allow, scenes, view};
 use std::{
     sync::atomic::Ordering,
     time::{Duration, Instant},
@@ -76,5 +76,31 @@ fn images_between_passes() {
         }
         println!("pieces::images_between_passes: {between} came between passes");
         assert!(between > 1, "pieces::images_between_passes: images came between passes only {between} times");
+    });
+}
+
+/// What a pass that stops partway made room for is kept for the next, as
+/// it's made again for each of a level's tiles otherwise, MB each
+#[test]
+fn scenes_kept_between_passes() {
+    let test = "pieces::scenes_kept_between_passes";
+    let scene = "dense";
+    let look = view(scene, scenes::TESTED.iter().find(|(name, _)| *name == scene).unwrap().1[0]);
+    let [most, stopped] = &SLICE_IN_TEST;
+    open_split(&format!("scenes/{scene}"), true, Some(0), |open| {
+        let grew: Vec<(usize, usize)> = (0..5)
+            .map(|_| {
+                open.stage.forget();
+                let before = [&SCENES_GREW, stopped].map(|count| count.load(Ordering::Relaxed));
+                most.store(20, Ordering::Relaxed);
+                open.start(look).still();
+                most.store(usize::MAX, Ordering::Relaxed);
+                (SCENES_GREW.load(Ordering::Relaxed) - before[0], stopped.load(Ordering::Relaxed) - before[1])
+            })
+            .collect();
+        println!("{test}: bytes of room made, and passes stopped, each time: {grew:?}");
+        assert!(grew.iter().all(|(_, stopped)| *stopped > 1), "{test}: passes weren't stopped: {grew:?}");
+        let later: usize = grew[1..].iter().map(|(bytes, _)| bytes).sum();
+        assert!(later <= grew[0].0 / 2, "{test}: room made over and over: {grew:?}");
     });
 }
