@@ -218,6 +218,50 @@ fn deals_out_layers_open_between_rounds() {
     }
 }
 
+/// A soft mask over what's see-through, in more and more layers from left to
+/// right: up to 8 are kept where they're quick to come by, and the rest aren't
+#[test]
+fn masks_as_soft_however_deep() {
+    const CELL: usize = 64;
+    const LAYERS: [usize; 10] = [0, 4, 5, 6, 7, 8, 9, 10, 14, 40];
+    let mut scene = ::vello::Scene::new();
+    for (index, layers) in LAYERS.into_iter().enumerate() {
+        let at = |x: f64, y: f64| ((index * CELL) as f64 + x, y);
+        let cell = Rect::from_points(at(0.0, 0.0), at(CELL as f64, CELL as f64));
+        for _ in 0..layers {
+            scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, Affine::IDENTITY, &cell);
+        }
+        scene.fill(Fill::NonZero, Affine::IDENTITY, Color::from_rgba8(20, 90, 200, 120), None, &Circle::new(at(24.0, 32.0), 20.3));
+        scene.push_layer(Fill::NonZero, ours::REPLACE_COPY, 1.0, Affine::IDENTITY, &cell);
+        scene.fill(Fill::NonZero, Affine::IDENTITY, Color::from_rgba8(230, 60, 30, 180), None, &cell.inset(-6.0));
+        scene.push_layer(Fill::NonZero, ours::KEEP_COPY, 1.0, Affine::IDENTITY, &cell);
+        scene.fill(Fill::NonZero, Affine::IDENTITY, Color::from_rgba8(0, 0, 0, 100), None, &Circle::new(at(38.0, 32.0), 20.6));
+        for _ in 0..layers + 2 {
+            scene.pop_layer();
+        }
+    }
+    let size = ((LAYERS.len() * CELL) as u32, CELL as u32);
+    // Its shaders are made here, which goes deep
+    let drawing = std::thread::Builder::new().stack_size(64 << 20).spawn(move || drawn_by_vello(&scene, size, &[u32::MAX])).unwrap();
+    let (shown, _) = drawing.join().unwrap().remove(0);
+    let pixel = |index: usize, x: usize, y: usize| <[u8; 4]>::try_from(&shown.rgba[(y * LAYERS.len() * CELL + index * CELL + x) * 4..][..4]).unwrap();
+    // Under it alone, under and masked, masked alone, and neither
+    let close = |a: [u8; 4], b: [u8; 4], by: u8| a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= by);
+    for ((x, y), wanted) in [((8, 32), [144, 177, 229, 255]), ((30, 32), [168, 145, 174, 255]), ((54, 32), [248, 201, 193, 255]), ((60, 4), [255; 4])] {
+        assert!(close(pixel(0, x, y), wanted, 2), "{:?} at {x},{y}, not {wanted:?}", pixel(0, x, y));
+    }
+    for (index, layers) in LAYERS.into_iter().enumerate() {
+        for (x, y) in (0..CELL * CELL).map(|at| (at % CELL, at / CELL)) {
+            // Layers round what's in them, and one very deep has no parts of a
+            // pixel, so its edges may be off by some
+            let by = if layers < 14 { 3 } else { 40 };
+            if !close(pixel(index, x, y), pixel(0, x, y), by) {
+                fail("rounds::masks_as_soft_however_deep", &[("shown", &shown)], &format!("in {layers} layers {:?} is at {x},{y}, not {:?}", pixel(index, x, y), pixel(0, x, y)));
+            }
+        }
+    }
+}
+
 mod dealt {
     macro_rules! scenes {
         ($($scene:ident)+) => {

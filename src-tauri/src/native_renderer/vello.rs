@@ -1502,12 +1502,12 @@ const PAST_MASK: f64 = 6.0;
 const REPLACE: BlendMode = BlendMode { mix: Mix::Normal, compose: Compose::Copy };
 
 /// The same, for a layer that starts as a copy of what's under it
-const REPLACE_COPY: BlendMode = BlendMode { mix: Mix::Normal, compose: Compose::Dest };
+pub(super) const REPLACE_COPY: BlendMode = BlendMode { mix: Mix::Normal, compose: Compose::Dest };
 
 /// A mask over a layer that started as a copy of what's under it: the copy as
 /// it was where the mask isn't, for `REPLACE_COPY` to put in place. Ligma's
 /// Vello shaders take this compose mode, otherwise unused, for that
-const KEEP_COPY: BlendMode = BlendMode { mix: Mix::Normal, compose: Compose::SrcOut };
+pub(super) const KEEP_COPY: BlendMode = BlendMode { mix: Mix::Normal, compose: Compose::SrcOut };
 
 /// Whether a layer put down by `mode` starts as a copy of what's under it
 fn copies(mode: BlendMode) -> bool {
