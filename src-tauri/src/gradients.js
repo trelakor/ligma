@@ -532,14 +532,14 @@
     const picker = document.querySelector(PICKER);
     return !!picker && [...document.getElementsByClassName(picker.className)].some((box) => box !== picker && box.getClientRects().length > 0);
   };
-  // Opens it for a stop. Figma drops a press made while it's still taking
-  // the last one, and one on an open picker's own chit closes it, so it's
-  // pressed until it shows
-  const openColor = (i, tries = 4) => {
-    const chit = stopRows()[i]?.querySelector('[class*="color_controls--chitWrapper"] button');
-    if (!chit) return;
-    press(chit);
-    setTimeout(() => !dragging && tries > 1 && !colorShown() && openColor(i, tries - 1), 90);
+  // Opens it for a point, or leaves it open, as it follows the picked row.
+  // Figma drops a press made while it's still taking the last one, but one
+  // on an open picker's own chit closes it, so it's only pressed again once
+  // the picker's had ample time to show
+  const openColor = (i, tries = 3) => {
+    if (dragging || !tries || colorShown()) return;
+    press(stopRows()[i]?.querySelector('[class*="color_controls--chitWrapper"] button'));
+    setTimeout(() => openColor(i, tries - 1), 300);
   };
 
   const S = OURS;
@@ -1668,20 +1668,12 @@
   // Figma's page code, so first
   const inside = (event) => event.target instanceof Element && !!event.target.closest(OURS);
   const only = (event) => event.stopImmediatePropagation();
-  // A stop above the ramp opens its color when it's clicked, not dragged
-  let stopPress = null;
-  const stopIndex = (stop) => {
-    const { x } = stop.getBoundingClientRect();
-    return [...document.querySelectorAll(`${PICKER} [class*="gradient_control--stopNewUI"]`)].filter((each) => each !== stop && each.getClientRects().length && each.getBoundingClientRect().x < x).length;
-  };
   addEventListener(
     "pointerdown",
     (event) => {
       if (!(event.target instanceof Element)) return;
       if (!inside(event)) {
         if (event.button !== 0 || !event.isTrusted) return;
-        const stop = edit?.base.kind === "grain" && event.target.closest(`${PICKER} [class*="gradient_control--stopNewUI"]`);
-        stopPress = stop ? { x: event.clientX, y: event.clientY, i: stopIndex(stop) } : null;
         // The row of one of Ligma's: its gradient's put in before Figma
         // opens the picker, so that opens on its gradient editor
         const row = event.target.closest(`${ROW} button`)?.closest(ROW);
@@ -1715,12 +1707,6 @@
     addEventListener(
       type,
       (event) => {
-        if (type === "pointerup" && stopPress && event.isTrusted) {
-          const { x, y, i } = stopPress;
-          stopPress = null;
-          // Once Figma's done with the click, which picks the stop
-          if (Math.hypot(event.clientX - x, event.clientY - y) < 3) setTimeout(() => openColor(i), 60);
-        }
         if (!dragging && !inside(event)) return;
         if (!event.isTrusted) return;
         if (type === "pointerup" || type === "pointercancel") dragging?.end();
