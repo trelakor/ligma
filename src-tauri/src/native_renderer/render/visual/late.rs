@@ -252,6 +252,20 @@ fn say(what: &str, seen: &Seen, refresh: Duration, a_ms: f64) {
     for ((ours, kind), (count, worst)) in by {
         println!("cause|{what}|{}|{kind}|{count}|worst {worst:.1}", if ours { "ours" } else { "other" });
     }
+    // How long the GPU was at each kind of work, what ran side by side once
+    let mut on: BTreeMap<&str, Vec<(Instant, Instant)>> = BTreeMap::new();
+    for (from, to, what) in &seen.stamps {
+        on.entry(what.as_str()).or_default().push((*from, *to));
+    }
+    for (what_on, mut spans) in on {
+        spans.sort();
+        let (mut all, mut till) = (Duration::ZERO, spans[0].0);
+        for (from, to) in &spans {
+            all += to.saturating_duration_since((*from).max(till));
+            till = till.max(*to);
+        }
+        println!("gpu|{what}|{what_on}|{} times|{:.1} ms|{:.3} ms a frame", spans.len(), ms(all), ms(all) / gaps.len().max(1) as f64);
+    }
     // Each of Vello's stages, with `LIGMA_NATIVE_VELLO_TIMES`
     let mut stages: BTreeMap<String, (usize, usize, f64, f64)> = BTreeMap::new();
     for line in RENDER_TIMES.lock().unwrap().drain(..) {
