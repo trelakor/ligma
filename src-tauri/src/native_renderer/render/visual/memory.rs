@@ -1639,6 +1639,53 @@ fn heap_given_back_edited() {
     });
 }
 
+/// It's no longer asked for once something stirs, as nothing's allocated
+/// while it's given back, which a frame drawn just then would wait for, and
+/// asked for again at the next rest
+#[test]
+fn heap_not_given_back_moving() {
+    let test = "memory::heap_not_given_back_moving";
+    let look = Look { size: (1600, 1000), ..super::scenes::first("dense") };
+    let asked = || super::super::ASKED.load(Ordering::SeqCst);
+    open("scenes/dense", true, |open| {
+        let stage = open.start(look);
+        for (what, moved) in [("input", false), ("the view", true)] {
+            stage.still();
+            // As it's skipped for as long as others are at the heap
+            super::super::SKIPPED_IN_TEST.store(usize::MAX, Ordering::SeqCst);
+            let before = asked();
+            stage.sleep();
+            let since = Instant::now();
+            while asked() < before + 3 && since.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let tries = asked() - before;
+            if moved {
+                stage.look(look.moved(20.0, 0.0));
+            } else {
+                super::super::stir();
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            let stopped = asked();
+            std::thread::sleep(Duration::from_millis(400));
+            let after = asked() - stopped;
+            super::super::SKIPPED_IN_TEST.store(0, Ordering::SeqCst);
+            stage.still();
+            let given = super::super::GIVEN_BACK.load(Ordering::SeqCst);
+            stage.later(Duration::from_secs(31));
+            let since = Instant::now();
+            while super::super::GIVEN_BACK.load(Ordering::SeqCst) == given && since.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let again = super::super::GIVEN_BACK.load(Ordering::SeqCst) - given;
+            println!("{test}: asked for {tries} times, {after} once {what} stirred, and given back {again} times at the next rest");
+            assert!(tries >= 3, "{test}: only asked for {tries} times while it's skipped");
+            assert!(after == 0, "{test}: asked for {after} times once {what} stirred");
+            assert!(again > 0, "{test}: not asked for again after {what} stirred");
+        }
+    });
+}
+
 /// Turned off, what's free of the heap is given back too, as nothing draws
 /// that would do so asleep
 #[test]

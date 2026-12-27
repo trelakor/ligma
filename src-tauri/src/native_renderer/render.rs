@@ -1023,36 +1023,64 @@ const SPARE_PRESSED: usize = 4;
 
 /// Has Windows take back what the heap keeps of the memory let go of, which
 /// it otherwise holds on to for good: blocks of up to a megabyte, and pools
-/// of small ones for the next of their size. It takes a few milliseconds.
-/// Asked again while nothing comes of it, as at times, with other threads at
-/// the heap, it says it has and hasn't
-pub fn give_back() {
+/// of small ones for the next of their size. Nothing's allocated meanwhile,
+/// a millisecond for each 10 MB or so. It's skipped if another thread's at the
+/// heap just then, so it's asked again till it's done, unless `stopped`, and
+/// once more if little came of it. Whether it was
+pub fn give_back(stopped: impl Fn() -> bool) -> bool {
     use windows::Win32::System::Memory::{GetProcessHeap, HeapOptimizeResources, HeapSetInformation};
     // HEAP_OPTIMIZE_RESOURCES_INFORMATION: its version, then flags
     let how = [1u32, 0];
-    let Ok(heap) = (unsafe { GetProcessHeap() }) else { return };
+    let Ok(heap) = (unsafe { GetProcessHeap() }) else { return true };
+    let mut little = false;
     for again in 0..GIVE_BACK_TIMES {
         if again > 0 {
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if stopped() {
+            return false;
         }
         #[cfg(test)]
-        if SKIPPED_IN_TEST.load(std::sync::atomic::Ordering::SeqCst) > 0 && SKIPPED_IN_TEST.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) > 0 {
-            continue;
+        {
+            use std::sync::atomic::Ordering::SeqCst;
+            ASKED.fetch_add(1, SeqCst);
+            if SKIPPED_IN_TEST.load(SeqCst) > 0 && SKIPPED_IN_TEST.fetch_sub(1, SeqCst) > 0 {
+                continue;
+            }
         }
-        // Not told by what `HeapSummary` has as committed, which counts what
-        // Windows has back too
-        let before = private();
+        let (before, began) = (private(), Instant::now());
         let _ = unsafe { HeapSetInformation(Some(heap), HeapOptimizeResources, Some(how.as_ptr().cast()), std::mem::size_of_val(&how)) };
-        if before.saturating_sub(private()) > GIVEN {
-            break;
+        // It says it's done either way
+        if began.elapsed() > SKIPPED {
+            if little || before.saturating_sub(private()) > GIVEN {
+                return true;
+            }
+            little = true;
+            std::thread::sleep(Duration::from_millis(500));
         }
     }
+    true
 }
 
-const GIVE_BACK_TIMES: usize = 8;
+const GIVE_BACK_TIMES: usize = 200;
 
 /// What's as good as all that was free
 const GIVEN: usize = 4 << 20;
+
+/// Longer than being skipped takes, which is a microsecond or so. With
+/// nothing to give back it's a hundred and more
+const SKIPPED: Duration = Duration::from_micros(30);
+
+/// Counts what's told of: input, frames and the view moving
+static STIRS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// What's free of the heap wasn't given back, as something stirred
+static STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Something's about to be drawn, which nothing's to hold up
+pub fn stir() {
+    STIRS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// `give_back` on a thread of its own, which NVIDIA's driver gives Windows
 /// back what its own heap has had free for a second as it ends, and else not
@@ -1060,8 +1088,12 @@ const GIVEN: usize = 4 << 20;
 fn give_heaps_back() {
     #[cfg(test)]
     GIVEN_BACK.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let _ = std::thread::Builder::new().name("ligma heaps".into()).spawn(|| {
-        give_back();
+    let stirs = || STIRS.load(std::sync::atomic::Ordering::Relaxed);
+    let since = stirs();
+    let _ = std::thread::Builder::new().name("ligma heaps".into()).spawn(move || {
+        if !give_back(|| stirs() != since) {
+            STOPPED.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         std::thread::sleep(Duration::from_millis(1200));
     });
 }
@@ -1082,6 +1114,10 @@ fn private() -> usize {
 /// How many times what's free of the heaps was given back
 #[cfg(test)]
 pub static GIVEN_BACK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many times Windows was asked for it
+#[cfg(test)]
+pub static ASKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// How many more times it's as if Windows did nothing when asked
 #[cfg(test)]
@@ -3172,7 +3208,8 @@ impl Painter {
             if !self.unfinished && self.moved.elapsed().min(self.came.elapsed()).min(self.heaps_seen.0.elapsed()) > FREE_AFTER {
                 let (seen, least) = self.heaps_seen;
                 let now = private();
-                let give = seen < self.moved.max(self.came) || least.is_some_and(|least| now > least + MORE_TAKEN);
+                let stopped = STOPPED.swap(false, std::sync::atomic::Ordering::Relaxed);
+                let give = stopped || seen < self.moved.max(self.came) || least.is_some_and(|least| now > least + MORE_TAKEN);
                 if give {
                     give_heaps_back();
                 }
@@ -7787,6 +7824,7 @@ impl Painter {
         self.requests.set_view(Rect::from_xywh(view.x as f32, view.y as f32, view.w as f32, view.h as f32));
         self.view = Some(view);
         self.moved = now;
+        stir();
         self.halve_later.clear();
         // As many as were let go of, while the first tiles are drawn
         if std::mem::take(&mut self.asleep) {

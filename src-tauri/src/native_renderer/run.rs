@@ -356,6 +356,7 @@ impl Frames {
         waiting.push((tab.to_string(), body));
         self.arrived.notify_all();
         drop(waiting);
+        super::render::stir();
         TICKS.lock().unwrap().frame_came();
     }
 
@@ -1940,6 +1941,7 @@ static READING: Mutex<Vec<(String, Arc<Nudge>)>> = Mutex::new(Vec::new());
 
 /// Tab `tab`'s about to write to its ring, or has, which its reader rests on
 fn wake_reader(tab: &str) {
+    super::render::stir();
     if let Some((_, nudge)) = READING.lock().unwrap().iter().find(|(reading, _)| reading == tab) {
         nudge.tell();
     }

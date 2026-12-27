@@ -124,7 +124,7 @@ pub fn done(renders: bool) {
         // theirs, as nothing's left that would sleep
         let _ = std::thread::Builder::new().name("ligma heaps".into()).spawn(|| {
             std::thread::sleep(std::time::Duration::from_secs(1));
-            super::render::give_back();
+            super::render::give_back(|| false);
         });
     }
 }
