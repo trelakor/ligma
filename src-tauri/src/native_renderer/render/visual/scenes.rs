@@ -109,6 +109,7 @@ scenes! {
     outlines [x1 x2 small]
     dashes [x1 x2 small]
     brushes [x1 x2 small]
+    specks [x1 x2 half small tiny]
     shapes [x1 x2 small]
     writing [x1 x2 small]
     emoji [x1 x2 small]

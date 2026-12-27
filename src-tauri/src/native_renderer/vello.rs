@@ -1273,6 +1273,12 @@ impl Paths {
         made
     }
 
+    /// Lets go of what they were simplified by, worked out again in a
+    /// fraction of what drawing them takes
+    pub fn rest(&self) {
+        self.0.lock().unwrap().values().for_each(|(_, outline)| *outline.contours.lock().unwrap() = None);
+    }
+
     /// Dev tools: the copies and what they take, and the same of the
     /// simplified paths
     pub fn bytes(&self) -> ((usize, usize), (usize, usize)) {
@@ -1364,13 +1370,15 @@ pub struct Outline {
     path: rt::Outline,
     /// Its parts, where Skia's has conics, which are quads here
     quads: Option<(Box<[PathVerb]>, Box<[Point]>)>,
+    /// Its contours, from when `simplified` goes by them till at rest
+    contours: std::sync::Mutex<Option<Arc<[Contour]>>>,
 }
 
 impl Outline {
     pub fn of(path: rt::Outline) -> Self {
         use kurbo::PathEl;
         if path.conic_weights().is_empty() {
-            return Self { path, quads: None };
+            return Self { path, quads: None, contours: Default::default() };
         }
         let (mut verbs, mut points) = (Vec::new(), Vec::new());
         // Back from the f64s made of the f32s, as they were
@@ -1399,7 +1407,7 @@ impl Outline {
                 PathEl::ClosePath => PathVerb::Close,
             })
         });
-        Self { path, quads: Some((verbs.into(), points.into())) }
+        Self { path, quads: Some((verbs.into(), points.into())), contours: Default::default() }
     }
 
     fn parts(&self) -> (&[PathVerb], &[Point]) {
@@ -1416,7 +1424,7 @@ impl Outline {
 
     /// Dev tools: what it takes besides Skia's
     pub fn bytes(&self) -> usize {
-        std::mem::size_of::<Self>() + self.quads.as_ref().map_or(0, |(verbs, points)| std::mem::size_of_val(&**verbs) + std::mem::size_of_val(&**points))
+        std::mem::size_of::<Self>() + self.quads.as_ref().map_or(0, |(verbs, points)| std::mem::size_of_val(&**verbs) + std::mem::size_of_val(&**points)) + self.contours.lock().unwrap().as_ref().map_or(0, |contours| std::mem::size_of_val(&**contours))
     }
 }
 
@@ -1757,144 +1765,396 @@ const SMOOTHED: u32 = 1 << 17;
 pub(super) const COVERS: u32 = 1 << 17;
 /// Points of one of its lines, flattened, past which it's left as it is
 const SIMPLIFY_POINTS: usize = 16384;
-/// Parts of a shape past which `simplified` thins it however thin it is
+/// Parts of a shape past which `simplified` goes by how thick each contour
+/// of it is, rather than all of it
 const THIN_MOST: usize = 64;
 
-/// `shape` drawn by `transform`, as lines no further than `tolerance` from
-/// it, where it's small enough that's fewer than it has, or as the cells
-/// of a grid `cells` to a pixel it covers, filled by `style`, where that's
-/// fewer still and `runs_too`, with how many parts it had. Without
-/// `runs_too` the lines come whether they're fewer or not. A shape of a
-/// few parts thinner than the tolerance, unless it's a `glyph`, keeps its
-/// thickness
-fn simplified(shape: &impl kurbo::Shape, transform: Affine, tolerance: f64, style: Fill, cells: f64, runs_too: bool, most: usize, glyph: bool) -> Option<(BezPath, usize)> {
-    // Its control points' bounds, which hold it, how many parts it has, and
-    // about how thick it is, from its area and how far it is around
-    let mut had = 0;
-    let (mut low, mut high) = (kurbo::Point::new(f64::MAX, f64::MAX), kurbo::Point::new(f64::MIN, f64::MIN));
-    let (mut area, mut around, mut first, mut last) = (0.0, 0.0, kurbo::Point::ZERO, kurbo::Point::ZERO);
-    let mut side = |a: kurbo::Point, b: kurbo::Point| {
-        area += a.x * b.y - b.x * a.y;
-        around += (b - a).hypot();
-    };
-    for element in shape.path_elements(0.1) {
-        had += 1;
-        let element = transform * element;
+/// Times the tolerance a contour's across at most to be drawn as a box of
+/// its area, of which more can't be told
+const SPECK: f64 = 4.0;
+
+/// A contour as it's gone around
+struct Around {
+    first: kurbo::Point,
+    last: kurbo::Point,
+    low: kurbo::Point,
+    high: kurbo::Point,
+    /// Twice its area by its control points, wound one way or the other,
+    /// how far those are around, and twice its area exactly
+    area: f64,
+    around: f64,
+    filled: f64,
+}
+
+impl Around {
+    fn from(first: kurbo::Point) -> Self {
+        Self { first, last: first, low: first, high: first, area: 0.0, around: 0.0, filled: 0.0 }
+    }
+
+    /// `controls` and what's after them, as a line, a quad or a cubic
+    fn by<const N: usize>(&mut self, to: [kurbo::Point; N]) {
+        // From where it starts, as the area's a small part of what it'd be
+        // from far off
+        let cross = |a: kurbo::Point, b: kurbo::Point| (a - self.first).cross(b - self.first);
+        let mut from = self.last;
+        for point in to {
+            self.area += cross(from, point);
+            self.around += (point - from).hypot();
+            self.low = kurbo::Point::new(self.low.x.min(point.x), self.low.y.min(point.y));
+            self.high = kurbo::Point::new(self.high.x.max(point.x), self.high.y.max(point.y));
+            from = point;
+        }
+        self.filled += match to[..] {
+            [p] => cross(self.last, p),
+            [c, p] => (2.0 * (cross(self.last, c) + cross(c, p)) + cross(self.last, p)) / 3.0,
+            [c1, c2, p] => (6.0 * (cross(self.last, c1) + cross(c2, p)) + 3.0 * (cross(self.last, c2) + cross(c1, c2) + cross(c1, p)) + cross(self.last, p)) / 10.0,
+            _ => unreachable!("three at most"),
+        };
+        self.last = from;
+    }
+
+    fn add(&mut self, element: kurbo::PathEl) {
+        match element {
+            kurbo::PathEl::LineTo(p) => self.by([p]),
+            kurbo::PathEl::QuadTo(c, p) => self.by([c, p]),
+            kurbo::PathEl::CurveTo(c1, c2, p) => self.by([c1, c2, p]),
+            kurbo::PathEl::MoveTo(_) | kurbo::PathEl::ClosePath => {}
+        }
+    }
+
+    fn closed(&self) -> f64 {
+        self.around + (self.first - self.last).hypot()
+    }
+}
+
+/// What `simplified` goes by of a contour of an outline of many: the same
+/// at every zoom but for its size, so worked out once
+#[derive(Clone, Copy)]
+struct Contour {
+    /// Its middle, and how far it's across
+    at: [f32; 2],
+    size: [f32; 2],
+    /// How much of `size` a box of its area is each way, below nothing where
+    /// it's wound the other way
+    part: f32,
+    /// About how thick it is, from its area and how far it is around
+    thick: f32,
+    /// Where it ends among the outline's parts, and among their points
+    end: (u32, u32),
+}
+
+impl Contour {
+    fn of(around: &Around, end: (u32, u32)) -> Self {
+        let (size, at) = (around.high - around.low, around.low.midpoint(around.high));
+        let part = (around.filled.abs() / 2.0 / (size.x * size.y).max(1e-30)).min(1.0).sqrt().copysign(around.filled);
+        Self { at: [at.x as f32, at.y as f32], size: [size.x as f32, size.y as f32], part: part as f32, thick: (around.area.abs() / around.closed().max(1e-30)) as f32, end }
+    }
+
+    /// Whether it's a speck drawn by `linear`, no further than `most` across
+    fn speck(&self, linear: [f64; 4], most: f64) -> bool {
+        let ([a, b, c, d], [w, h]) = (linear, self.size.map(f64::from));
+        (a.abs() * w + c.abs() * h).max(b.abs() * w + d.abs() * h) <= most
+    }
+
+    /// About how thick it is drawn by `linear`: how much bigger it gets by how
+    /// much further around
+    fn thick(&self, [a, b, c, d]: [f64; 4]) -> f64 {
+        let [w, h] = self.size.map(f64::from);
+        self.thick as f64 * (a * d - b * c).abs() * (w + h) / (a.hypot(b) * w + c.hypot(d) * h).max(1e-30)
+    }
+
+    /// Its middle drawn by `transform`, and the halves of a box of its area,
+    /// its way around, from there to its side and to its top
+    fn boxed(&self, transform: Affine) -> (kurbo::Point, kurbo::Vec2, kurbo::Vec2) {
+        let [a, b, c, d, ..] = transform.as_coeffs();
+        let ([w, h], part) = (self.size.map(f64::from), self.part as f64 / 2.0);
+        (transform * kurbo::Point::new(self.at[0] as f64, self.at[1] as f64), kurbo::Vec2::new(a, b) * (w * part.abs()), kurbo::Vec2::new(c, d) * (h * part))
+    }
+}
+
+/// The contours of `elements`
+fn contours(elements: impl Iterator<Item = kurbo::PathEl>) -> Vec<Contour> {
+    let mut out = Vec::new();
+    let mut on: Option<Around> = None;
+    let mut end = (0, 0);
+    for element in elements {
+        if let kurbo::PathEl::MoveTo(p) = element {
+            out.extend(on.replace(Around::from(p)).map(|around| Contour::of(&around, end)));
+        }
+        end.0 += 1;
         element_points(&element, |point| {
-            (low.x, low.y, high.x, high.y) = (low.x.min(point.x), low.y.min(point.y), high.x.max(point.x), high.y.max(point.y));
+            end.1 += 1;
+            on.get_or_insert_with(|| Around::from(point));
         });
         match element {
-            kurbo::PathEl::MoveTo(p) => {
-                side(last, first);
-                (first, last) = (p, p);
-            }
-            kurbo::PathEl::LineTo(p) => side(last, p),
-            kurbo::PathEl::QuadTo(c, p) => {
-                side(last, c);
-                side(c, p);
-            }
-            kurbo::PathEl::CurveTo(c1, c2, p) => {
-                side(last, c1);
-                side(c1, c2);
-                side(c2, p);
-            }
-            kurbo::PathEl::ClosePath => side(last, first),
-        }
-        if let kurbo::PathEl::LineTo(p) | kurbo::PathEl::QuadTo(_, p) | kurbo::PathEl::CurveTo(_, _, p) = element {
-            last = p;
-        } else if matches!(element, kurbo::PathEl::ClosePath) {
-            last = first;
+            kurbo::PathEl::ClosePath => out.extend(on.take().map(|around| Contour::of(&around, end))),
+            _ => on.iter_mut().for_each(|around| around.add(element)),
         }
     }
-    side(last, first);
+    out.extend(on.map(|around| Contour::of(&around, end)));
+    out
+}
+
+/// What `simplified` reads, a contour at a time
+trait Parts {
+    type Read<'a>: Iterator<Item = kurbo::PathEl>
+    where
+        Self: 'a;
+
+    /// How many parts it has
+    fn many(&self) -> usize;
+    /// Those between two of its contours' ends
+    fn read(&self, from: (u32, u32), to: u32) -> Self::Read<'_>;
+    fn contours<R>(&self, with: impl FnOnce(&[Contour]) -> R) -> R;
+}
+
+impl Parts for [kurbo::PathEl] {
+    type Read<'a> = std::iter::Copied<std::slice::Iter<'a, kurbo::PathEl>>;
+
+    fn many(&self) -> usize {
+        self.len()
+    }
+
+    fn read(&self, from: (u32, u32), to: u32) -> Self::Read<'_> {
+        self[from.0 as usize..to as usize].iter().copied()
+    }
+
+    fn contours<R>(&self, with: impl FnOnce(&[Contour]) -> R) -> R {
+        with(&contours(self.iter().copied()))
+    }
+}
+
+impl Parts for Outline {
+    type Read<'a> = OutlineElements<'a>;
+
+    fn many(&self) -> usize {
+        self.len()
+    }
+
+    fn read(&self, from: (u32, u32), to: u32) -> Self::Read<'_> {
+        let (verbs, points) = self.parts();
+        OutlineElements { verbs: verbs[from.0 as usize..to as usize].iter(), points: &points[from.1 as usize..] }
+    }
+
+    fn contours<R>(&self, with: impl FnOnce(&[Contour]) -> R) -> R {
+        let kept = self.contours.lock().unwrap().clone();
+        let kept = kept.unwrap_or_else(|| {
+            let made: Arc<[Contour]> = contours(kurbo::Shape::path_elements(self, 0.1)).into();
+            *self.contours.lock().unwrap() = Some(made.clone());
+            made
+        });
+        with(&kept)
+    }
+}
+
+/// How near its lines keep to a contour, half of it flattening and half
+/// leaving points out: half the tolerance, but no more than an eighth of how
+/// thick it is, as a line or a ring thinner than the tolerance would
+/// otherwise be thinned to nothing in places, and shows broken where Figma's
+/// is whole
+fn nearness(tolerance: f64, thick: f64, around: f64) -> f64 {
+    (tolerance / 2.0).min(thick / 8.0).max((tolerance / 16.0).min(around / 64.0))
+}
+
+/// `shape` drawn by `transform`, as lines no further than `tolerance` from
+/// it, where it's small enough that's fewer than it has, with how many parts
+/// it had. What's thinner than the tolerance, unless it's a `glyph`, keeps
+/// its thickness
+fn simplified<S: Parts + ?Sized>(shape: &S, transform: Affine, tolerance: f64, most: usize, glyph: bool) -> Option<(Lines, usize)> {
+    let had = shape.many();
     // One of very many parts, as a traced or scanned vector is, takes far
     // longer to make fewer of than Vello takes to draw as it is
-    if had == 0 || had > most || (high.x - low.x).max(high.y - low.y) > 64.0 {
+    if had == 0 || had > most {
         return None;
     }
-    // Half the tolerance flattening, half leaving points out, but no more
-    // than an eighth of how thick it is, as a line or a ring thinner than
-    // the tolerance would otherwise be thinned to nothing in places, and
-    // shows broken where Figma's is whole. Text, and shapes of many parts
-    // as text made a vector is, that small are thinned as they were, which
-    // is nearer how faint Figma draws them far out
-    let thick = if glyph || had > THIN_MOST { f64::MAX } else { area.abs() / around.max(1e-12) };
-    let half = (tolerance / 2.0).min(thick / 8.0).max(tolerance / 16.0);
-    SCRATCH.with_borrow_mut(|(line, keep, kept, spans)| {
-        let mut out = BezPath::new();
-        let mut close = |line: &mut Vec<kurbo::Point>, out: &mut BezPath| {
-            if line.len() >= 3 {
-                let first = line[0];
-                if line.last() != Some(&first) {
-                    line.push(first);
-                }
-                fewer(line, half, keep, kept, spans);
-                if keep.len() >= 4 {
-                    out.move_to(line[keep[0]]);
-                    for &index in &keep[1..keep.len() - 1] {
-                        out.line_to(line[index]);
+    let whole = |low: kurbo::Point, high: kurbo::Point| (high.x - low.x).max(high.y - low.y) <= 64.0;
+    MAKING.with_borrow_mut(|making| {
+        making.start();
+        if glyph || had <= THIN_MOST {
+            let parts = || shape.read((0, 0), had as u32).map(|element| transform * element);
+            // Its control points' bounds, which hold it, and about how thick
+            // it is
+            let (mut low, mut high) = (kurbo::Point::new(f64::MAX, f64::MAX), kurbo::Point::new(f64::MIN, f64::MIN));
+            let (mut area, mut around) = (0.0, 0.0);
+            if glyph {
+                parts().for_each(|element| {
+                    element_points(&element, |point| (low.x, low.y, high.x, high.y) = (low.x.min(point.x), low.y.min(point.y), high.x.max(point.x), high.y.max(point.y)));
+                });
+            } else {
+                let mut on: Option<Around> = None;
+                let mut ended = |on: Around| {
+                    (area, around) = (area + on.area, around + on.closed());
+                    (low.x, low.y, high.x, high.y) = (low.x.min(on.low.x), low.y.min(on.low.y), high.x.max(on.high.x), high.y.max(on.high.y));
+                };
+                for element in parts() {
+                    if let kurbo::PathEl::MoveTo(p) = element {
+                        on.replace(Around::from(p)).into_iter().for_each(&mut ended);
                     }
-                    out.close_path();
+                    element_points(&element, |point| {
+                        on.get_or_insert_with(|| Around::from(point));
+                    });
+                    match element {
+                        kurbo::PathEl::ClosePath => on.take().into_iter().for_each(&mut ended),
+                        _ => on.iter_mut().for_each(|on| on.add(element)),
+                    }
+                }
+                on.into_iter().for_each(&mut ended);
+            }
+            // Text that small is thinned however thin it is, which is nearer
+            // how faint Figma draws it far out
+            let near = if glyph { tolerance / 2.0 } else { nearness(tolerance, f64::abs(area) / around.max(1e-12), around) };
+            return (whole(low, high) && making.go(parts(), near, glyph)).then(|| (making.lines(), had));
+        }
+        // Of many parts, as grain, halftones and text made a vector are, each
+        // contour goes by its own, as all of those smaller than the tolerance
+        // would be gone
+        shape.contours(|contours| {
+            let [a, b, c, d, ..] = transform.as_coeffs();
+            let (mut low, mut high) = ([f32::MAX; 2], [f32::MIN; 2]);
+            for contour in contours {
+                for side in 0..2 {
+                    low[side] = low[side].min(contour.at[side] - contour.size[side] / 2.0);
+                    high[side] = high[side].max(contour.at[side] + contour.size[side] / 2.0);
                 }
             }
-            line.clear();
-        };
-        line.clear();
-        let mut last = kurbo::Point::ZERO;
-        for element in shape.path_elements(0.1) {
-            // Making fewer of a line takes up to the square of its points
-            if line.len() > SIMPLIFY_POINTS {
+            let [w, h] = [0, 1].map(|side| (high[side] - low[side]) as f64);
+            if (a.abs() * w + c.abs() * h).max(b.abs() * w + d.abs() * h) > 64.0 {
                 return None;
             }
-            let element = transform * element;
-            match element {
+            let mut from = (0, 0);
+            for contour in contours {
+                if contour.speck([a, b, c, d], tolerance * SPECK) {
+                    if contour.part != 0.0 {
+                        making.speck(contour.boxed(transform));
+                    }
+                } else {
+                    let near = nearness(tolerance, contour.thick([a, b, c, d]), f64::MAX);
+                    if !making.go(shape.read(from, contour.end.0).map(|element| transform * element), near, false) {
+                        return None;
+                    }
+                }
+                from = contour.end;
+            }
+            Some((making.lines(), had))
+        })
+    })
+}
+
+/// What `simplified` works in, kept for the next
+#[derive(Default)]
+struct Making {
+    line: Vec<kurbo::Point>,
+    keep: Vec<usize>,
+    kept: Vec<bool>,
+    spans: Vec<(usize, usize)>,
+    /// The lines so far, each contour's end among their points, and boxes, by
+    /// two corners across
+    points: Vec<[f32; 2]>,
+    ends: Vec<u32>,
+    boxes: Vec<[[f32; 2]; 2]>,
+}
+
+impl Making {
+    fn start(&mut self) {
+        self.line.clear();
+        self.points.clear();
+        self.ends.clear();
+        self.boxes.clear();
+    }
+
+    /// A box more, by its middle and from there to its side and to its top
+    fn speck(&mut self, (at, x, y): (kurbo::Point, kurbo::Vec2, kurbo::Vec2)) {
+        if x.y == 0.0 && y.x == 0.0 {
+            self.boxes.push([[at.x - x.x, at.y - y.y], [at.x + x.x, at.y + y.y]].map(|corner| corner.map(|at| at as f32)));
+        } else if x.x == 0.0 && y.y == 0.0 {
+            self.boxes.push([[at.x - y.x, at.y + x.y], [at.x + y.x, at.y - x.y]].map(|corner| corner.map(|at| at as f32)));
+        } else {
+            self.points.extend([at - x - y, at + x - y, at + x + y, at - x + y].map(|point| [point.x as f32, point.y as f32]));
+            self.ends.push(self.points.len() as u32);
+        }
+    }
+
+    /// The lines of `elements`, flattened as `near` as that and those points
+    /// left out that are. Not where one's of too many, as making fewer of a
+    /// line takes up to the square of its points
+    fn go(&mut self, elements: impl Iterator<Item = kurbo::PathEl>, near: f64, glyph: bool) -> bool {
+        let mut last = kurbo::Point::ZERO;
+        for element in elements {
+            if self.line.len() > SIMPLIFY_POINTS {
+                return false;
+            }
+            let (controls, to): (&[kurbo::Point], _) = match &element {
                 kurbo::PathEl::MoveTo(p) => {
-                    close(line, &mut out);
-                    line.push(p);
-                    last = p;
+                    self.close(near, glyph);
+                    (&[], *p)
                 }
-                kurbo::PathEl::LineTo(p) => {
-                    line.push(p);
-                    last = p;
+                kurbo::PathEl::LineTo(p) => (&[], *p),
+                kurbo::PathEl::QuadTo(c, p) => (std::slice::from_ref(c), *p),
+                kurbo::PathEl::CurveTo(c1, c2, p) => (&[*c1, *c2], *p),
+                kurbo::PathEl::ClosePath => {
+                    self.close(near, glyph);
+                    continue;
                 }
-                kurbo::PathEl::QuadTo(c, p) => {
-                    // Mostly far under a pixel, so as near as its chord
-                    if !flat(last, &[c], p, half) {
-                        kurbo::flatten([kurbo::PathEl::MoveTo(last), element], half, |part| {
-                            if let kurbo::PathEl::LineTo(q) = part {
-                                line.push(q);
-                            }
-                        });
+            };
+            // Mostly far under a pixel, so as near as its chord
+            if !controls.is_empty() && !flat(last, controls, to, near) {
+                kurbo::flatten([kurbo::PathEl::MoveTo(last), element], near, |part| {
+                    if let kurbo::PathEl::LineTo(q) = part {
+                        self.line.push(q);
                     }
-                    line.push(p);
-                    last = p;
-                }
-                kurbo::PathEl::CurveTo(c1, c2, p) => {
-                    if !flat(last, &[c1, c2], p, half) {
-                        kurbo::flatten([kurbo::PathEl::MoveTo(last), element], half, |part| {
-                            if let kurbo::PathEl::LineTo(q) = part {
-                                line.push(q);
-                            }
-                        });
-                    }
-                    line.push(p);
-                    last = p;
-                }
-                kurbo::PathEl::ClosePath => close(line, &mut out),
+                });
+            }
+            self.line.push(to);
+            last = to;
+        }
+        self.close(near, glyph);
+        true
+    }
+
+    fn close(&mut self, near: f64, glyph: bool) {
+        let Self { line, keep, kept, spans, points, ends, .. } = self;
+        if line.len() >= 3 {
+            let first = line[0];
+            if line.last() != Some(&first) {
+                line.push(first);
+            }
+            fewer(line, near, keep, kept, spans);
+            // A thin line or a speck of as few points as can be
+            if keep.len() < 4 && !glyph && (4..=5).contains(&line.len()) {
+                keep.clear();
+                keep.extend(0..line.len());
+            }
+            if keep.len() >= 4 {
+                points.extend(keep[..keep.len() - 1].iter().map(|&index| [line[index].x as f32, line[index].y as f32]));
+                ends.push(points.len() as u32);
             }
         }
-        close(line, &mut out);
-        if !runs_too {
-            return Some((out, had));
+        line.clear();
+    }
+
+    fn lines(&self) -> Lines {
+        let (mut low, mut high) = ([f32::MAX; 2], [f32::MIN; 2]);
+        for point in self.points.iter().chain(self.boxes.as_flattened()) {
+            for side in 0..2 {
+                low[side] = low[side].min(point[side]);
+                high[side] = high[side].max(point[side]);
+            }
         }
-        // Small with many contours, as text far out is, each takes lines
-        // however small, which what covers the grid's cells doesn't
-        let out = match out.elements().len() > RUNS_FROM && (high.x - low.x).max(high.y - low.y) <= RUNS_MOST {
-            true => runs(&out, style, cells).filter(|(_, boxes)| boxes * 5 < out.elements().len()).map_or(out, |(runs, _)| runs),
-            false => out,
+        if self.points.is_empty() && self.boxes.is_empty() {
+            (low, high) = ([0.0; 2], [0.0; 2]);
+        }
+        let steps = [0, 1].map(|side| STEPS / (high[side] - low[side]).max(f32::MIN_POSITIVE) as f64);
+        let step = |point: &[f32; 2]| {
+            let [x, y] = [0, 1].map(|side| ((point[side] - low[side]) as f64 * steps[side] + 0.5) as u32);
+            x | y << 16
         };
-        (out.elements().len() < had).then_some((out, had))
-    })
+        let mut all = Vec::with_capacity(self.points.len() + self.ends.len() + self.boxes.len() * 2);
+        all.extend(self.points.iter().map(step));
+        all.extend(&self.ends);
+        all.extend(self.boxes.as_flattened().iter().map(step));
+        let bounds = kurbo::Rect::new(low[0] as f64, low[1] as f64, high[0] as f64, high[1] as f64);
+        Lines { all: all.into(), from: 0, points: self.points.len() as u32, ends: self.ends.len() as u32, boxes: self.boxes.len() as u32, bounds }
+    }
 }
 
 /// Paths of the tree's made fewer lines by `simplified`, each at a size and
@@ -1907,50 +2167,63 @@ type SimpleKey = (usize, [u32; 4], u32, bool);
 /// made fewer
 type Simple = Option<(Lines, usize)>;
 
-/// Closed contours of lines alone, in a sixth or less of the memory kurbo's
-/// path of them takes, as thousands are kept. They're a few pixels big and
-/// Vello takes f32s, so nothing's lost of where they're drawn
+/// How many steps across its bounds a point of `Lines` is kept in
+const STEPS: f64 = u16::MAX as f64;
+
+/// Closed contours of lines alone, in a twelfth or less of the memory kurbo's
+/// path of them takes, as thousands are kept. They're 64 pixels big at most,
+/// so where they're drawn is kept to under a thousandth of one
 #[derive(Clone)]
 struct Lines {
-    /// Its points, as bits, then where in them each contour ends, from
-    /// `from` on, with others' around them once packed (see `pack_simple`)
+    /// Its points, each side's steps in 16 bits, then where in them each
+    /// contour ends, then those that are upright boxes, by two corners
+    /// across, from `from` on, with others' around them once packed (see
+    /// `pack_simple`)
     all: Arc<[u32]>,
     from: usize,
     points: u32,
     ends: u32,
+    boxes: u32,
     bounds: kurbo::Rect,
 }
 
 impl Lines {
     /// Those of `path`, of closed contours of lines alone
+    #[cfg(test)]
     fn of(path: &BezPath) -> Self {
-        let (mut all, mut ends) = (Vec::with_capacity(path.elements().len() * 2), Vec::new());
+        let mut making = Making::default();
         for element in path.elements() {
             match *element {
-                kurbo::PathEl::MoveTo(p) | kurbo::PathEl::LineTo(p) => all.extend([p.x as f32, p.y as f32].map(f32::to_bits)),
-                kurbo::PathEl::ClosePath => ends.push(all.len() as u32 / 2),
+                kurbo::PathEl::MoveTo(p) | kurbo::PathEl::LineTo(p) => making.points.push([p.x as f32, p.y as f32]),
+                kurbo::PathEl::ClosePath => making.ends.push(making.points.len() as u32),
                 kurbo::PathEl::QuadTo(..) | kurbo::PathEl::CurveTo(..) => unreachable!("lines alone"),
             }
         }
-        let points = all.len() as u32 / 2;
-        all.extend(&ends);
-        Self { all: all.into(), from: 0, points, ends: ends.len() as u32, bounds: kurbo::Shape::bounding_box(path) }
+        making.lines()
     }
 
     /// How many parts the path of them has
     fn len(&self) -> usize {
-        self.points as usize + self.ends as usize
+        self.points as usize + self.ends as usize + self.boxes as usize * 5
     }
 
     /// Its own of `all`
     fn own(&self) -> &[u32] {
-        &self.all[self.from..][..self.points as usize * 2 + self.ends as usize]
+        &self.all[self.from..][..self.points as usize + self.ends as usize + self.boxes as usize * 2]
     }
 
     /// The path of them, moved by `by`
     fn elements(&self, by: kurbo::Vec2) -> LineElements<'_> {
-        let (points, ends) = self.own().split_at(self.points as usize * 2);
-        LineElements { points: bytemuck::cast_slice(points), ends: ends.iter(), at: 0, end: None, by }
+        let (contours, boxes) = self.apart(by);
+        LineElements { boxes, ..contours }
+    }
+
+    /// The same without the boxes, and those as they are
+    fn apart(&self, by: kurbo::Vec2) -> (LineElements<'_>, &[[u32; 2]]) {
+        let (points, rest) = self.own().split_at(self.points as usize);
+        let (ends, boxes) = rest.split_at(self.ends as usize);
+        let place = Spot { from: self.bounds.origin() + by, step: self.bounds.size().to_vec2() / STEPS };
+        (LineElements { points, ends: ends.iter(), at: 0, end: None, boxes: &[], corner: 0, place }, bytemuck::cast_slice(boxes))
     }
 
     fn path(&self, by: kurbo::Vec2) -> BezPath {
@@ -1960,13 +2233,41 @@ impl Lines {
     }
 }
 
+/// Where a point kept in steps is
+#[derive(Clone, Copy)]
+struct Spot {
+    from: kurbo::Point,
+    step: kurbo::Vec2,
+}
+
+impl Spot {
+    const NONE: Self = Self { from: kurbo::Point::ZERO, step: kurbo::Vec2::ZERO };
+
+    #[inline(always)]
+    fn of(self, point: u32) -> kurbo::Point {
+        kurbo::Point::new(self.from.x + (point & 0xffff) as f64 * self.step.x, self.from.y + (point >> 16) as f64 * self.step.y)
+    }
+}
+
+#[derive(Clone)]
 struct LineElements<'a> {
-    points: &'a [[f32; 2]],
+    points: &'a [u32],
     ends: std::slice::Iter<'a, u32>,
     at: usize,
     /// Where the contour it's in ends, none between two
     end: Option<usize>,
-    by: kurbo::Vec2,
+    /// The boxes after those, and the corner it's at of the first
+    boxes: &'a [[u32; 2]],
+    corner: usize,
+    place: Spot,
+}
+
+impl LineElements<'_> {
+    /// The box `corners`, around from the first
+    fn around(&self, corners: [u32; 2]) -> [kurbo::PathEl; 5] {
+        let [a, c] = corners.map(|corner| self.place.of(corner));
+        [kurbo::PathEl::MoveTo(a), kurbo::PathEl::LineTo((c.x, a.y).into()), kurbo::PathEl::LineTo(c), kurbo::PathEl::LineTo((a.x, c.y).into()), kurbo::PathEl::ClosePath]
+    }
 }
 
 impl Iterator for LineElements<'_> {
@@ -1975,15 +2276,39 @@ impl Iterator for LineElements<'_> {
     fn next(&mut self) -> Option<kurbo::PathEl> {
         let starts = self.end.is_none();
         if starts {
-            self.end = Some(*self.ends.next()? as usize);
+            let Some(&end) = self.ends.next() else {
+                let element = self.around(*self.boxes.first()?)[self.corner];
+                self.corner = (self.corner + 1) % 5;
+                if self.corner == 0 {
+                    self.boxes = &self.boxes[1..];
+                }
+                return Some(element);
+            };
+            self.end = Some(end as usize);
         } else if self.end == Some(self.at) {
             self.end = None;
             return Some(kurbo::PathEl::ClosePath);
         }
-        let [x, y] = self.points[self.at];
-        let p = kurbo::Point::new(x as f64, y as f64) + self.by;
+        let p = self.place.of(self.points[self.at]);
         self.at += 1;
         Some(if starts { kurbo::PathEl::MoveTo(p) } else { kurbo::PathEl::LineTo(p) })
+    }
+
+    /// As `next` would, without finding where it is at each
+    fn fold<B, F: FnMut(B, kurbo::PathEl) -> B>(mut self, mut to: B, mut f: F) -> B {
+        while self.end.is_some() || self.corner > 0 {
+            let Some(element) = self.next() else { return to };
+            to = f(to, element);
+        }
+        for &end in self.ends.clone() {
+            for (index, &point) in self.points[self.at..end as usize].iter().enumerate() {
+                let p = self.place.of(point);
+                to = f(to, if index == 0 { kurbo::PathEl::MoveTo(p) } else { kurbo::PathEl::LineTo(p) });
+            }
+            self.at = end as usize;
+            to = f(to, kurbo::PathEl::ClosePath);
+        }
+        self.boxes.iter().fold(to, |to, &corners| self.around(corners).into_iter().fold(to, &mut f))
     }
 }
 
@@ -2037,7 +2362,7 @@ const SIMPLE_MOST: usize = 1 << 16;
 /// `path`, Vello's copy `bez`, drawn by `linear`, a transform that doesn't
 /// move it, made fewer lines no further than `tolerance` from it, as a
 /// `glyph` or not
-fn simple(path: &Arc<rt::Path>, bez: &impl kurbo::Shape, linear: Affine, tolerance: f64, style: Fill, glyph: bool) -> Simple {
+fn simple<S: Parts + ?Sized>(path: &Arc<rt::Path>, bez: &S, linear: Affine, tolerance: f64, glyph: bool) -> Simple {
     let c = linear.as_coeffs();
     let key: SimpleKey = (Arc::as_ptr(path) as usize, [c[0] as f32, c[1] as f32, c[2] as f32, c[3] as f32].map(f32::to_bits), (tolerance as f32).to_bits(), glyph);
     let shard = &SIMPLE[((key.0 >> 4) ^ key.1[0] as usize ^ (key.1[3] as usize >> 3)) % SIMPLE.len()];
@@ -2048,7 +2373,7 @@ fn simple(path: &Arc<rt::Path>, bez: &impl kurbo::Shape, linear: Affine, toleran
             return simple.clone();
         }
     }
-    let made = simplified(bez, linear, tolerance, style, 0.0, false, SIMPLIFY_KEPT_MOST, glyph).map(|(path, had)| (Lines::of(&path), had));
+    let made = simplified(bez, linear, tolerance, SIMPLIFY_KEPT_MOST, glyph);
     let mut shard = shard.lock().unwrap();
     if shard.len() >= SIMPLE_MOST {
         shard.clear();
@@ -2112,97 +2437,143 @@ pub fn simple_blocks() -> (usize, usize) {
 /// Lines past which a small shape's drawn as the cells it covers
 const RUNS_FROM: usize = 96;
 
-/// `lines`, in device pixels, as the cells of the grid `cells` to a pixel
-/// it covers where it's small with many contours and they're fewer, as
-/// `simplified` does
-fn small_runs(lines: &BezPath, style: Fill, cells: f64) -> Option<BezPath> {
-    if lines.elements().len() <= RUNS_FROM || kurbo::Shape::bounding_box(lines).size().max_side() > RUNS_MOST {
+/// `lines`, closed contours of lines alone in device pixels, and `boxes`, their
+/// corners at `place`, `many` parts within `bounds`, as the cells of the grid `cells` to a pixel they cover
+/// where that's small with many contours and they're fewer
+fn small_runs(lines: impl Iterator<Item = kurbo::PathEl>, boxes: &[[u32; 2]], place: Spot, many: usize, bounds: kurbo::Rect, style: Fill, cells: f64) -> Option<BezPath> {
+    if many <= RUNS_FROM || bounds.size().max_side() > RUNS_MOST {
         return None;
     }
-    runs(lines, style, cells).filter(|(_, boxes)| boxes * 5 < lines.elements().len()).map(|(runs, _)| runs)
+    runs(lines, boxes, place, bounds, style, cells, many.div_ceil(5))
 }
 
 /// Pixels across a shape's at most to be drawn as the cells it covers
 const RUNS_MOST: f64 = 8.0;
 
-/// What `lines`, closed contours of lines alone, covers filled by `style`,
-/// as the outline of the cells of a grid `cells` to a pixel whose centres
-/// it covers, as Vello's samples take them. And how many boxes they'd be,
-/// with rows alike merged, which says whether it's worth it
-fn runs(lines: &BezPath, style: Fill, cells: f64) -> Option<(BezPath, usize)> {
-    let bounds = kurbo::Shape::bounding_box(lines);
-    let (x0, y0) = ((bounds.x0 * cells).floor() / cells, (bounds.y0 * cells).floor() / cells);
-    let rows = ((bounds.y1 - y0) * cells).ceil().max(1.0) as usize;
-    let columns = ((bounds.x1 - x0) * cells).ceil().max(1.0) as i32;
-    if rows > 256 || columns > 256 {
+/// What `lines`, closed contours of lines alone, and `boxes`, their corners at
+/// `place`, cover filled by `style`, as the outline of the cells of a grid `cells` to a pixel whose centres
+/// it covers, as Vello's samples take them. Not where they'd be `most` boxes
+/// or more, with rows alike merged, as then it's not worth it
+fn runs(lines: impl Iterator<Item = kurbo::PathEl>, boxes: &[[u32; 2]], place: Spot, bounds: kurbo::Rect, style: Fill, cells: f64, most: usize) -> Option<BezPath> {
+    let (x0, y0) = ((bounds.x0 * cells).floor(), (bounds.y0 * cells).floor());
+    let rows = (bounds.y1 * cells - y0).ceil().max(1.0) as usize;
+    let columns = (bounds.x1 * cells - x0).ceil().max(1.0);
+    if rows > 256 || columns >= CELLS_ACROSS as f64 {
         return None;
     }
-    // Where each edge crosses each row's centre, and which way
-    let mut crossings: Vec<Vec<(f64, i32)>> = vec![Vec::new(); rows];
-    let mut edge = |a: kurbo::Point, b: kurbo::Point| {
-        if a.y == b.y {
-            return;
-        }
-        let (low, high, way) = if a.y < b.y { (a, b, 1) } else { (b, a, -1) };
-        let first = (((low.y - y0) * cells - 0.5).ceil().max(0.0)) as usize;
-        let last = (((high.y - y0) * cells - 0.5).ceil().max(0.0) as usize).min(rows);
-        for row in first..last {
-            let y = y0 + (row as f64 + 0.5) / cells;
-            crossings[row].push((low.x + (y - low.y) / (high.y - low.y) * (high.x - low.x), way));
-        }
-    };
-    let (mut start, mut last) = (kurbo::Point::ZERO, kurbo::Point::ZERO);
-    for element in lines.elements() {
-        match *element {
-            kurbo::PathEl::MoveTo(p) => {
-                edge(last, start);
-                (start, last) = (p, p);
+    CROSSINGS.with_borrow_mut(|(turns, crossed)| {
+        turns.resize(turns.len().max(rows * CELLS_ACROSS), 0);
+        crossed.clear();
+        crossed.resize(rows, 0u128);
+        // Where each edge crosses each row's centre, as the first cell whose
+        // centre's past it, and which way. Most are of specks and cross none
+        let mut edge = |a: (kurbo::Point, usize), b: (kurbo::Point, usize)| {
+            let ((low, first), (high, last), way) = match a.1.cmp(&b.1) {
+                std::cmp::Ordering::Equal => return,
+                std::cmp::Ordering::Less => (a, b, 1),
+                std::cmp::Ordering::Greater => (b, a, -1),
+            };
+            let slope = (high.x - low.x) / (high.y - low.y);
+            for row in first..last {
+                let cell = centre_past(low.x + (row as f64 + 0.5 - low.y) * slope).min(columns as usize);
+                turns[row * CELLS_ACROSS + cell] += way;
+                crossed[row] |= 1 << cell;
             }
-            kurbo::PathEl::LineTo(p) => {
-                edge(last, p);
-                last = p;
+        };
+        let mut start = (kurbo::Point::ZERO, 0);
+        let mut last = start;
+        lines.for_each(|element| match element {
+            kurbo::PathEl::MoveTo(p) | kurbo::PathEl::LineTo(p) => {
+                let p = kurbo::Point::new(p.x * cells - x0, p.y * cells - y0);
+                let to = (p, centre_past(p.y).min(rows));
+                if let kurbo::PathEl::MoveTo(_) = element {
+                    edge(last, start);
+                    start = to;
+                } else {
+                    edge(last, to);
+                }
+                last = to;
             }
             kurbo::PathEl::ClosePath => {
                 edge(last, start);
                 last = start;
             }
-            _ => return None,
-        }
-    }
-    edge(last, start);
-    // Each row's covered cells, as runs from one to before another
-    let cell = |x: f64| (((x - x0) * cells - 0.5).ceil() as i32).clamp(0, columns);
-    let mut outline = Outlined::default();
-    let (mut open, mut spans): (Vec<(i32, i32)>, Vec<(i32, i32)>) = Default::default();
-    let mut boxes = 0;
-    for (row, list) in crossings.iter_mut().enumerate() {
-        list.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        spans.clear();
-        let mut winding = 0;
-        for pair in list.windows(2) {
-            winding += pair[0].1;
-            let inside = match style {
-                Fill::NonZero => winding != 0,
-                Fill::EvenOdd => winding % 2 != 0,
-            };
-            let (from, to) = (cell(pair[0].0), cell(pair[1].0));
-            if inside && to > from {
-                match spans.last_mut() {
-                    Some((_, end)) if *end == from => *end = to,
-                    _ => spans.push((from, to)),
+            _ => unreachable!("lines alone"),
+        });
+        edge(last, start);
+        // Of a box only its sides count, each from its top row to its bottom
+        let place = Spot { from: ((place.from.to_vec2() * cells) - kurbo::Vec2::new(x0, y0)).to_point(), step: place.step * cells };
+        for &corners in boxes {
+            let [a, c] = corners.map(|corner| place.of(corner));
+            let [left, right] = [a.x, c.x].map(|x| centre_past(x).min(columns as usize));
+            let [top, bottom] = [a.y, c.y].map(|y| centre_past(y).min(rows));
+            if left != right {
+                let way = if top < bottom { 1 } else { -1 };
+                for row in top.min(bottom)..top.max(bottom) {
+                    turns[row * CELLS_ACROSS + left] -= way;
+                    turns[row * CELLS_ACROSS + right] += way;
+                    crossed[row] |= 1 << left | 1 << right;
                 }
             }
         }
-        if spans != open {
-            boxes += open.len();
-            outline.row(row as i32, &spans);
-            std::mem::swap(&mut open, &mut spans);
+        // Each row's covered cells, from where they start or end to the next
+        let (mut boxes, mut above) = (0, 0u128);
+        for (row, crossed) in crossed.iter_mut().enumerate() {
+            let (mut left, mut edges, mut winding, mut inside) = (std::mem::take(crossed), 0u128, 0, false);
+            while left != 0 {
+                let cell = left.trailing_zeros() as usize;
+                left &= left - 1;
+                winding += std::mem::take(&mut turns[row * CELLS_ACROSS + cell]);
+                let now = match style {
+                    Fill::NonZero => winding != 0,
+                    Fill::EvenOdd => winding % 2 != 0,
+                };
+                if now != inside {
+                    edges |= 1 << cell;
+                    inside = now;
+                }
+            }
+            if edges != above {
+                boxes += edges.count_ones() as usize / 2;
+                above = edges;
+            }
+            *crossed = edges;
         }
-    }
-    boxes += open.len();
-    outline.row(rows as i32, &[]);
-    Some((outline.path(|x, y| kurbo::Point::new(x0 + x as f64 / cells, y0 + y as f64 / cells)), boxes))
+        if boxes >= most {
+            return None;
+        }
+        let mut outline = Outlined::default();
+        let (mut above, mut spans) = (0, Vec::new());
+        for (row, &edges) in crossed.iter().enumerate() {
+            if edges != above {
+                spans.clear();
+                let mut left = edges;
+                while left != 0 {
+                    let from = left.trailing_zeros() as i32;
+                    left &= left - 1;
+                    spans.push((from, left.trailing_zeros() as i32));
+                    left &= left - 1;
+                }
+                outline.row(row as i32, &spans);
+                above = edges;
+            }
+        }
+        outline.row(rows as i32, &[]);
+        Some(outline.path(|x, y| kurbo::Point::new((x0 + x as f64) / cells, (y0 + y as f64) / cells)))
+    })
 }
+
+/// The first cell whose centre's at or past `at`, none before the first.
+/// `ceil` would be a call, as not every processor has it
+#[inline(always)]
+fn centre_past(at: f64) -> usize {
+    let past = at + 0.5;
+    let cell = past as i32;
+    (cell - (cell as f64 == past) as i32).max(0) as usize
+}
+
+/// Cells across a shape `runs` takes, fewer than the bits its rows are of
+const CELLS_ACROSS: usize = 128;
 
 /// The outline of cells covered row by row, down: wound one way around
 /// what's covered and the other around holes
@@ -2286,8 +2657,10 @@ impl Outlined {
 }
 
 thread_local! {
-    /// What `simplified` works in, kept for the next
-    static SCRATCH: std::cell::RefCell<(Vec<kurbo::Point>, Vec<usize>, Vec<bool>, Vec<(usize, usize)>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new())) };
+    static MAKING: std::cell::RefCell<Making> = std::cell::RefCell::default();
+    /// What `runs` works in, kept for the next: how much the winding turns at
+    /// each cell, none between two, and at which of a row's it does
+    static CROSSINGS: std::cell::RefCell<(Vec<i32>, Vec<u128>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
 }
 
 fn element_points(element: &kurbo::PathEl, mut f: impl FnMut(kurbo::Point)) {
@@ -3345,7 +3718,9 @@ impl<'a> Encoder<'a> {
         // pixels
         if let Some((outline, lines, had)) = self.glyph_lines.take() {
             if outline == shape_at as usize {
-                let small = small_runs(&lines, style, cells);
+                let many = lines.elements().len();
+                let bounds = if many > RUNS_FROM { kurbo::Shape::bounding_box(&lines) } else { kurbo::Rect::ZERO };
+                let small = small_runs(lines.elements().iter().copied(), &[], Spot::NONE, many, bounds, style, cells);
                 drop(simple_timer);
                 self.kind = if small.is_some() { 2 } else { 1 };
                 self.fill_shape(style, Affine::IDENTITY, brush, brush_at(Affine::IDENTITY), small.as_ref().unwrap_or(&lines));
@@ -3358,53 +3733,38 @@ impl<'a> Encoder<'a> {
         // A path of the tree's, simplified once for every place it's drawn
         // at this size and turn
         let source = self.source.as_ref().filter(|source| source.moved.map_or(std::ptr::addr_eq(Arc::as_ptr(&source.bez), shape_at), |(at, _)| at == shape_at));
-        if let Some((path, bez, by)) = source.map(|source| (source.path.clone(), source.bez.clone(), source.moved.map_or(Affine::IDENTITY, |(_, by)| by))) {
-            let c = (transform * by).as_coeffs();
-            let (linear, moved) = (Affine::new([c[0], c[1], c[2], c[3], 0.0, 0.0]), kurbo::Vec2::new(c[4], c[5]));
-            let made = simple(&path, &*bez, linear, tolerance, style, false);
-            drop(simple_timer);
-            match made {
-                Some(made) if made.0.len() > RUNS_FROM && made.0.bounds.size().max_side() <= RUNS_MOST => {
-                    let lines = made.0.path(moved);
-                    match small_runs(&lines, style, cells) {
-                        Some(runs) if runs.elements().len() < made.1 => {
-                            self.kind = 3;
-                            self.fill_shape(style, Affine::IDENTITY, brush, brush_at(Affine::IDENTITY), &runs)
-                        }
-                        _ if made.0.len() < made.1 => {
-                            self.kind = 4;
-                            self.fill_shape(style, Affine::IDENTITY, brush, brush_at(Affine::IDENTITY), &lines)
-                        }
-                        _ => {
-                            self.kind = 5;
-                            self.fill_shape(style, transform, brush, brush_transform, shape)
-                        }
-                    }
-                }
-                Some(made) if made.0.len() < made.1 => {
-                    self.kind = 4;
-                    let moved = Affine::translate(moved);
-                    self.fill_shape(style, moved, brush, brush_at(moved), &made.0)
-                }
-                _ => {
-                    self.kind = 5;
-                    self.fill_shape(style, transform, brush, brush_transform, shape)
-                }
-            }
-            self.kind = 9;
-            return;
-        }
-        #[cfg(test)]
-        MADE_EACH_TIME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let lines = simplified(shape, transform, tolerance, style, cells, true, SIMPLIFY_MOST, false);
-        drop(simple_timer);
-        match lines {
-            Some((lines, _)) => {
-                self.kind = 6;
-                self.fill_shape(style, Affine::IDENTITY, brush, brush_at(Affine::IDENTITY), &lines)
+        let (made, moved, kinds) = match source {
+            Some(source) => {
+                let c = (transform * source.moved.map_or(Affine::IDENTITY, |(_, by)| by)).as_coeffs();
+                (simple(&source.path, &*source.bez, Affine::new([c[0], c[1], c[2], c[3], 0.0, 0.0]), tolerance, false), kurbo::Vec2::new(c[4], c[5]), [3, 4, 5])
             }
             None => {
-                self.kind = 7;
+                #[cfg(test)]
+                MADE_EACH_TIME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let made = match shape.as_path_slice() {
+                    Some(parts) => simplified(parts, transform, tolerance, SIMPLIFY_MOST, false),
+                    None => simplified(shape.to_path(0.1).elements(), transform, tolerance, SIMPLIFY_MOST, false),
+                };
+                (made, kurbo::Vec2::ZERO, [6, 6, 7])
+            }
+        };
+        let small = made.as_ref().and_then(|(lines, had)| {
+            let (contours, boxes) = lines.apart(moved);
+            small_runs(contours.clone(), boxes, contours.place, lines.len(), lines.bounds + moved, style, cells).filter(|small| small.elements().len() < *had)
+        });
+        drop(simple_timer);
+        match (small, made) {
+            (Some(small), _) => {
+                self.kind = kinds[0];
+                self.fill_shape(style, Affine::IDENTITY, brush, brush_at(Affine::IDENTITY), &small)
+            }
+            (None, Some((lines, had))) if lines.len() < had => {
+                self.kind = kinds[1];
+                let moved = Affine::translate(moved);
+                self.fill_shape(style, moved, brush, brush_at(moved), &lines)
+            }
+            _ => {
+                self.kind = kinds[2];
                 self.fill_shape(style, transform, brush, brush_transform, shape)
             }
         }
@@ -3440,8 +3800,7 @@ impl<'a> Encoder<'a> {
             let bez = self.paths.path(path);
             let parts = bez.len();
             had += parts;
-            let fill = fill_of(&self.tree.skia_path(path));
-            match simple(path, &*bez, linear, tolerance, fill, true) {
+            match simple(path, &*bez, linear, tolerance, true) {
                 Some(made) if made.0.len() < parts => out.extend(made.0.elements(moved)),
                 _ => out.extend(kurbo::Shape::path_elements(&*bez, 0.1).map(|element| at * element)),
             }
@@ -6450,6 +6809,72 @@ mod tests {
         assert!(made <= 10, "the atlas is made {made} times as 96 images come: {sizes:?}");
     }
 
+    /// Letters far under a pixel, thinner than what's simplified is off by,
+    /// keep their ink and their holes, and are fewer lines than they had
+    /// parts where they're specks
+    #[test]
+    fn specks_keep_their_ink() {
+        use kurbo::Shape;
+        let mut page = BezPath::new();
+        for index in 0..80 {
+            let at = (40.0 * (index % 10) as f64, 40.0 * (index / 10) as f64);
+            page.extend(kurbo::Circle::new(at, 8.0).path_elements(0.01));
+            page.extend(kurbo::Circle::new(at, 6.0).to_path(0.01).reverse_subpaths());
+        }
+        for scale in [0.005, 0.02, 0.028, 0.05, 0.1] {
+            let (made, had) = simplified(page.elements(), Affine::scale(scale), KEPT_TOLERANCE, SIMPLIFY_MOST, false).unwrap();
+            let (ink, whole) = (made.area() / scale / scale, page.area());
+            assert!((ink / whole - 1.0).abs() < 0.12, "at {scale} it has {ink:.0} of {whole:.0}");
+            assert!(scale > 0.03 || made.len() < had, "at {scale} {} lines of {had}", made.len());
+        }
+    }
+
+    /// Slivers drawn stretched, far thinner than they'd be were they stretched
+    /// as much both ways, keep their ink
+    #[test]
+    fn slivers_drawn_stretched_keep_their_ink() {
+        use kurbo::Shape;
+        let mut page = BezPath::new();
+        for index in 0..40 {
+            page.extend(kurbo::Ellipse::new((30.0, 25.0 * index as f64), (30.0, 10.0), 0.0).path_elements(0.01));
+        }
+        for by in [0.05, 0.02, 0.01] {
+            let (made, _) = simplified(page.elements(), Affine::scale_non_uniform(1.0, by), KEPT_TOLERANCE, SIMPLIFY_MOST, false).unwrap();
+            let (ink, whole) = (made.area() / by, page.area());
+            assert!((ink / whole - 1.0).abs() < 0.2, "at {by} it has {ink:.0} of {whole:.0}");
+        }
+    }
+
+    /// Specks kept as boxes cover the cells their four sides would, whichever
+    /// way the shape's turned, and take less than those would
+    #[test]
+    fn specks_as_boxes_cover_what_their_sides_do() {
+        let mut page = BezPath::new();
+        for index in 0..400 {
+            let at = (((index * 37) % 101) as f64, ((index * 53) % 97) as f64);
+            let speck = kurbo::Ellipse::new(at, (2.0 + (index % 5) as f64, 1.0 + (index % 3) as f64), 0.0).to_path(0.01);
+            page.extend(if index % 4 == 0 { speck.reverse_subpaths() } else { speck });
+        }
+        for turned in [Affine::IDENTITY, Affine::FLIP_Y, Affine::rotate(std::f64::consts::FRAC_PI_2), Affine::new([0.0, 1.0, 1.0, 0.0, 0.0, 0.0]), Affine::rotate(0.3)] {
+            let (made, _) = simplified(page.elements(), Affine::scale(0.03) * turned, KEPT_TOLERANCE, SIMPLIFY_MOST, false).unwrap();
+            let ink = made.area();
+            assert!((ink.abs() / (page.area().abs() * 0.0009) - 1.0).abs() < 1e-3, "{turned:?} has {ink} of {}", page.area() * 0.0009);
+            assert_eq!(made.elements(kurbo::Vec2::ZERO).count(), made.len());
+            for by in [kurbo::Vec2::ZERO, kurbo::Vec2::new(311.37, -42.61)] {
+                let (sides, (contours, boxes)) = (made.path(by), made.apart(by));
+                let mut folded = Vec::new();
+                made.elements(by).for_each(|element| folded.push(element));
+                assert_eq!(folded, sides.elements());
+                for style in [Fill::NonZero, Fill::EvenOdd] {
+                    let of_sides = runs(sides.elements().iter().copied(), &[], Spot::NONE, made.bounds + by, style, 8.0, usize::MAX).unwrap();
+                    let of_boxes = runs(contours.clone(), boxes, contours.place, made.bounds + by, style, 8.0, usize::MAX).unwrap();
+                    assert!(of_boxes.elements().len() > 50);
+                    assert_eq!(of_boxes.elements(), of_sides.elements(), "{turned:?} moved {by:?}");
+                }
+            }
+        }
+    }
+
     /// What covers some of a grid's cells, whichever they are, is outlined
     /// once around, corners that touch and holes too
     #[test]
@@ -6483,7 +6908,12 @@ mod tests {
             if lines.elements().is_empty() {
                 continue;
             }
-            let (outline, boxes) = runs(&lines, Fill::NonZero, 4.0).unwrap();
+            // How many boxes they're of, rows alike merged
+            let starts = |y: usize| (0..columns).filter(|&x| covered[y][x] && (x == 0 || !covered[y][x - 1])).count();
+            let boxes: usize = (0..rows).filter(|&y| y == 0 || covered[y] != covered[y - 1]).map(starts).sum();
+            let made = |most| runs(lines.elements().iter().copied(), &[], Spot::NONE, lines.bounding_box(), Fill::NonZero, 4.0, most);
+            assert!(made(boxes).is_none(), "{round}: not worth it at {boxes} boxes");
+            let outline = made(boxes + 1).unwrap();
             assert!(outline.elements().len() <= boxes * 5, "{round}: {} parts for {boxes} boxes", outline.elements().len());
             for y in 0..rows {
                 for x in 0..columns {
@@ -6553,9 +6983,18 @@ mod tests {
         }
         let lines = Lines::of(&path);
         assert_eq!(lines.len(), path.elements().len());
-        assert_eq!(lines.path(kurbo::Vec2::ZERO), path);
         assert_eq!(lines.bounding_box(), path.bounding_box());
-        assert_eq!(lines.path(kurbo::Vec2::new(0.3, -7.1)), Affine::translate((0.3, -7.1)) * path);
+        let points = |path: &BezPath| {
+            let mut points = Vec::new();
+            path.elements().iter().for_each(|element| element_points(element, |point| points.push(point)));
+            points
+        };
+        for by in [kurbo::Vec2::ZERO, kurbo::Vec2::new(0.3, -7.1)] {
+            let (kept, made) = (lines.path(by), Affine::translate(by) * path.clone());
+            assert!(kept.elements().iter().zip(made.elements()).all(|(a, b)| std::mem::discriminant(a) == std::mem::discriminant(b)));
+            let off = points(&kept).iter().zip(points(&made)).map(|(a, b)| a.distance(b)).fold(0.0, f64::max);
+            assert!(off <= path.bounding_box().size().max_side() / STEPS, "off by {off}");
+        }
         assert_eq!(Lines::of(&BezPath::new()).elements(kurbo::Vec2::ZERO).count(), 0);
     }
 
@@ -6568,7 +7007,7 @@ mod tests {
             shape.quad_to((step as f64, 40.0), (step as f64 + 0.5, (step % 7) as f64));
         }
         shape.close_path();
-        let at = |zoom: f64| simple(&path, &shape, Affine::scale(zoom), 0.1, Fill::NonZero, false);
+        let at = |zoom: f64| simple(&path, shape.elements(), Affine::scale(zoom), 0.1, false);
         let kept = || SIMPLE.iter().map(|shard| shard.lock().unwrap().keys().filter(|key| key.0 == Arc::as_ptr(&path) as usize).count()).sum::<usize>();
         for step in 0..200 {
             at(1.0 + step as f64 * 0.01);

@@ -8758,6 +8758,7 @@ impl Painter {
         // Units encoded for the last views: the next view after a rest this
         // long would encode again most of them anyway
         let fragments = std::mem::take(&mut self.fragments);
+        self.vello_paths.rest();
         self.release();
         super::pool::later(move || {
             drop(fragments);

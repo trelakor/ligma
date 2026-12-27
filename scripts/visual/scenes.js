@@ -1141,6 +1141,45 @@ const SCENES = {
     }
   },
 
+  // Vectors of hundreds of small parts, as traced pictures, halftones and
+  // outlined text are, which far out are each far smaller than a pixel
+  async specks() {
+    let seed = 5; const random = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+    const dots = (size, gap, w = 120, h = 100) => { let d = ""; for (let y = 0; y < h; y += gap) for (let x = 0; x < w; x += gap) d += `M ${x} ${y} L ${x + size} ${y} L ${x + size} ${y + size} L ${x} ${y + size} Z `; return d; };
+    const round = (r, gap, w = 120, h = 100) => { let d = ""; for (let y = r; y < h; y += gap) for (let x = r; x < w; x += gap) { const k = r * 0.5523; d += `M ${x - r} ${y} C ${x - r} ${y - k} ${x - k} ${y - r} ${x} ${y - r} C ${x + k} ${y - r} ${x + r} ${y - k} ${x + r} ${y} C ${x + r} ${y + k} ${x + k} ${y + r} ${x} ${y + r} C ${x - k} ${y + r} ${x - r} ${y + k} ${x - r} ${y} Z `; } return d; };
+    const grain = (count, size, w = 120, h = 100) => { let d = ""; for (let i = 0; i < count; i++) { const x = random() * w, y = random() * h, a = random() * 6.28, p = [0, 2.1, 4.2].map((t) => `${(x + size * Math.cos(a + t)).toFixed(3)} ${(y + size * Math.sin(a + t)).toFixed(3)}`); d += `M ${p[0]} L ${p[1]} L ${p[2]} Z `; } return d; };
+    const lines = (thick, gap, w = 120, h = 100) => { let d = ""; for (let y = 0; y < h; y += gap) d += `M 0 ${y} L ${w} ${y + 6} L ${w} ${y + 6 + thick} L 0 ${y + thick} Z `; return d; };
+    const v = (data, fills = solid(0.1, 0.1, 0.3), rule = "NONZERO", more = {}) => (x, y, p) => vector(p, x + 10, y + 10, data, fills, more, rule);
+    const outlined = (size, more = {}) => (x, y, p) => { const t = text(p, x, y, LOREM, size, { textAutoResize: "HEIGHT", ...more }); t.resize(140, 100); figma.flatten([t], p); };
+    await cells({
+      "dots of 2": v(dots(2, 4)),
+      "dots of 1": v(dots(1, 2.5)),
+      "dots of a half": v(dots(0.5, 1.5, 90, 75)),
+      "dots of a quarter": v(dots(0.25, 1, 60, 50)),
+      "few dots of a half": v(dots(0.5, 5)),
+      "round of 2": v(round(1, 4)),
+      "round of 1": v(round(0.5, 3)),
+      "round of a half": v(round(0.25, 2, 90, 75)),
+      "small, of dots of a half": v(dots(0.5, 1.5, 18, 15)),
+      "small, of round of 1": v(round(0.5, 1.6, 16, 16)),
+      "grain of 1": v(grain(1200, 1)),
+      "grain of a half": v(grain(1600, 0.5)),
+      "grain of a quarter": v(grain(1600, 0.25, 60, 50)),
+      "lines of a half": v(lines(0.5, 2.5)),
+      "lines of a tenth": v(lines(0.1, 1)),
+      "text made a vector": outlined(12),
+      "small text made a vector": outlined(6),
+      "tiny text made a vector": outlined(3),
+      "tiny text": (x, y, p) => text(p, x, y, LOREM, 3, { textAutoResize: "HEIGHT" }).resize(140, 100),
+      "a word made a vector": (x, y, p) => { const t = text(p, x + 10, y + 10, "Word", 8); figma.flatten([t], p); },
+      "dots in a gradient": v(dots(1, 2.5), gradient("LINEAR", RAINBOW)),
+      "holes in a box": v("M 0 0 L 120 0 L 120 100 L 0 100 Z " + dots(1, 2.5), solid(0.1, 0.1, 0.3), "EVENODD"),
+      "dots half there": v(dots(1, 2.5), solid(0.1, 0.1, 0.3, 0.5)),
+      "strokes of a tenth": (x, y, p) => { let d = ""; for (let i = 0; i < 90; i++) d += `M 0 ${i} L 120 ${i + 5} `; vector(p, x + 10, y + 10, d, [], { strokes: solid(0.1), strokeWeight: 0.1 }); },
+      "crosses": (x, y, p) => { let d = ""; for (let i = 0; i < 24; i++) for (let j = 0; j < 20; j++) d += `M ${i * 5} ${j * 5} L ${i * 5 + 3} ${j * 5 + 3} M ${i * 5 + 3} ${j * 5} L ${i * 5} ${j * 5 + 3} `; vector(p, x + 10, y + 10, d, [], { strokes: solid(0.1), strokeWeight: 0.5 }); },
+    });
+  },
+
   async sections() {
     const make = (parent, x, y, w, h, name, fills) => { const s = figma.createSection(); parent.appendChild(s); s.resizeWithoutConstraints(w, h); return Object.assign(s, { x, y, name, fills }); };
     const p = figma.currentPage;
