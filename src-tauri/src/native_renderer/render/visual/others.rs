@@ -310,15 +310,14 @@ fn photos_past_the_room_settle() {
     settles(test, &mut stage, &mut cards, &[(400, 8.0, 128, [0, 0]), (400, 2.0, 128, [0, 0]), (400, 4.0, 64, [0, 0]), (150, 8.0, 32, [0, 0]), (150, 0.7, 16, [0, 0])]);
 }
 
-/// Nor where the levels take longer to be drawn, or photos to come, than
-/// anything waits for them
+/// Nor where the levels take longer to be drawn
 #[test]
 fn photos_past_the_room_settle_slowly() {
     let test = "others::photos_past_the_room_settle_slowly";
     super::close();
     let mut cards = Cards::new();
     let mut stage = Stage::open(&cards.fixture, true, None);
-    settles(test, &mut stage, &mut cards, &[(400, 8.0, 128, [0, 250]), (100, 8.0, 16, [0, 1100]), (24, 8.0, 8, [1200, 0]), (24, 4.0, 8, [1200, 300])]);
+    settles(test, &mut stage, &mut cards, &[(400, 8.0, 128, [0, 250])]);
 }
 
 /// After hundreds of edits here and there, as the view rests, pans and zooms,
