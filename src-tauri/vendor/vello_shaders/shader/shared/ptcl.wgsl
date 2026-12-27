@@ -28,6 +28,11 @@ const CMD_BLUR_RECT = 13u;
 const CMD_BEGIN_CLIP_COPY = 14u;
 // Ligma: an image, how it blends with what's under it, and how much of it does
 const CMD_IMAGE_BLENDED = 15u;
+// Ligma: nothing, in place of the start of a layer that turned out not to be
+// needed
+const CMD_NOTHING = 16u;
+// Ligma: a fill that keeps only what the one before it covers too
+const CMD_FILL_WITHIN = 17u;
 // The blend that asks for it, see BLEND_REPLACE_COPY
 const BLEND_REPLACE_COPY_TAG = 2u;
 // Ligma: `BLEND_KEEP`, a mask over the layer it's in

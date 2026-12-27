@@ -2041,6 +2041,10 @@ fn main(
     var levels = 0u;
     var under_apart = 0u;
     var under_at = 0u;
+    // Which samples shapes cover that are yet to be drawn, as the next is of
+    // the same full color, and so drawn with them
+    var carried = vec4(0u);
+    var carries = false;
     // Where this thread's parts start in each level
     let part_at = (local_id.y * 4u + local_id.x) * PIXELS_PER_THREAD;
 #endif
@@ -2093,7 +2097,7 @@ fn main(
         }
 #ifdef apart
         // Ligma: only where what the last fill covers isn't needed anymore
-        if pauses && work >= pause_after && (tag == CMD_FILL || tag == CMD_SOLID) {
+        if pauses && !carries && work >= pause_after && (tag == CMD_FILL || tag == CMD_SOLID) {
             if !resumes {
                 if all(local_id == vec3(0u)) {
                     sh_paused.x = atomicAdd(&paused.count, 1u);
@@ -2174,8 +2178,14 @@ fn main(
         var mode = 0u;
 #endif
         switch tag {
-            case CMD_FILL: {
+            case CMD_FILL, CMD_FILL_WITHIN: {
                 let fill = read_fill(cmd_ix);
+#ifdef msaa16
+                var within = vec4(MS_ALL);
+                if tag == CMD_FILL_WITHIN {
+                    within = vec4(ms_mask[0], ms_mask[1], ms_mask[2], ms_mask[3]);
+                }
+#endif
 #ifdef msaa
                 fill_path_ms(fill, local_id.xy, &area);
 #else
@@ -2190,6 +2200,14 @@ fn main(
 #endif
                     }
                 }
+#ifdef msaa16
+                if tag == CMD_FILL_WITHIN {
+                    for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
+                        ms_mask[i] &= within[i];
+                        area[i] = f32(countOneBits(ms_mask[i])) * 0.0625;
+                    }
+                }
+#endif
                 partly = false;
                 for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
                     partly = partly || area[i] * (1.0 - area[i]) > 0.0;
@@ -2208,6 +2226,22 @@ fn main(
             }
             case CMD_COLOR: {
                 let color = read_color(cmd_ix);
+#ifdef apart
+                if carries {
+                    partly = false;
+                    for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
+                        ms_mask[i] |= carried[i];
+                        area[i] = f32(countOneBits(ms_mask[i])) * 0.0625;
+                        partly = partly || area[i] * (1.0 - area[i]) > 0.0;
+                    }
+                }
+                carries = color.rgba_color >= 0xff000000u && ptcl[cmd_ix + 2u] == CMD_FILL && ptcl[cmd_ix + 6u] == CMD_COLOR && ptcl[cmd_ix + 7u] == color.rgba_color && (ablate & 1024u) == 0u;
+                if carries {
+                    carried = vec4(ms_mask[0], ms_mask[1], ms_mask[2], ms_mask[3]);
+                    cmd_ix += 2u;
+                    continue;
+                }
+#endif
                 let solid = unpack4x8unorm(color.rgba_color);
                 for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
                     fg[i] = solid;
@@ -2379,6 +2413,9 @@ fn main(
                     }
                 }
                 cmd_ix += 3u;
+            }
+            case CMD_NOTHING: {
+                cmd_ix += 1u;
             }
             case CMD_JUMP: {
                 cmd_ix = ptcl[cmd_ix + 1u];
