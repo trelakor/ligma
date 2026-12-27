@@ -477,6 +477,7 @@ impl Stage {
                     tree::SPLIT_AT.set(split);
                 }
                 let mut gpu = Gpu::new(&device, size.0, size.1).expect("Skia on the GPU");
+                run::behind();
                 gpu.watch(wake, hub.clone());
                 // Never started, rather than let go of: finding GPUs while
                 // Skia draws can deadlock NVIDIA's driver
@@ -508,6 +509,7 @@ impl Stage {
                     }
                 }));
                 let _ = opened.send(());
+                run::ahead();
                 screen.run(hub);
             })
         };

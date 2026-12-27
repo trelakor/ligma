@@ -28,7 +28,7 @@ const LATE: Duration = Duration::from_micros(7500);
 const QUIET: Duration = Duration::from_millis(1500);
 /// How long it goes on for past that
 const AFTER: Duration = Duration::from_secs(5);
-const LONGEST: Duration = Duration::from_secs(45);
+const LONGEST: Duration = Duration::from_secs(90);
 const OPENED: Duration = Duration::from_secs(10);
 
 /// The frames of a recorded opening, and how long after the first each came,

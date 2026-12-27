@@ -1153,12 +1153,7 @@ fn open(app: &AppHandle) -> Result<(), String> {
         .name("native-render".into())
         .spawn(move || match render_device.and_then(|device| Gpu::new(&device, size.width, size.height)) {
             Ok(mut gpu) => {
-                // Behind the browser's threads, which Figma's frames wait on.
-                // The present thread, which shows frames, stays as it is
-                unsafe {
-                    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
-                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                }
+                behind();
                 gpu.watch(wake, hub.clone());
                 let _ = started.send(Ok(gpu.adapter.clone()));
                 Painter::new(gpu, asks, jobs, kept, hub).run(receive);
@@ -1846,10 +1841,19 @@ pub(super) fn sleep_fine(duration: Duration) {
     }
 }
 
+/// Puts this thread, the one that draws, behind the browser's, which Figma's
+/// frames wait on
+pub(super) fn behind() {
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
 /// Puts this thread, one each frame goes through, ahead of others: those
 /// decoding and fetching images, and other programs' when they keep the
 /// processor busy
-fn ahead() {
+pub(super) fn ahead() {
     use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL};
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
