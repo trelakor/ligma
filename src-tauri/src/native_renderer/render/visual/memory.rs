@@ -345,17 +345,7 @@ fn shaders_of_a_group_stand_in_for_themselves() {
         stage.forget();
         stage.send(&page.whole(), |header| look.put(header));
         let shown = stage.still();
-        // Something in each moved too little to see
-        let turned = |node: &Fields| node.get("transform").is_some_and(|transform| transform.get("m01").and_then(Value::num) != Some(0.0) || transform.get("m00").and_then(Value::num) != Some(1.0));
-        let moved: Vec<u32> = on.iter().filter_map(|&id| {
-            let id = page.id(id);
-            page.within(id).into_iter().find(|&within| within != id && page.node(within).get("customEffectTextures").is_none() && page.node(within).place().is_some() && !turned(&page.node(within)))
-        }).collect();
-        assert!(moved.len() > 2, "{test}: only {} changed, too few to tell", moved.len());
-        let edit = page.edit(&moved, |_, _, node| {
-            let (x, y) = node.place().unwrap();
-            node.put((x + 0.001, y));
-        });
+        let edit = nudged(&mut page, &on);
         effects::HELD.store(true, Ordering::SeqCst);
         stage.send(&edit, |header| look.put(header));
         // Past what an edit waits for them
@@ -370,6 +360,74 @@ fn shaders_of_a_group_stand_in_for_themselves() {
         let moved = Allow { most: 32, some: 1000, line: 2 };
         check(test, &meanwhile, "before they ran again", &shown, &moved);
         check(test, &now, "once they had", &shown, &moved);
+    });
+}
+
+/// Something in each of nodes `on` moved too little to see
+fn nudged(page: &mut Page, on: &[u32]) -> Vec<u8> {
+    let turned = |node: &Fields| node.get("transform").is_some_and(|transform| transform.get("m01").and_then(Value::num) != Some(0.0) || transform.get("m00").and_then(Value::num) != Some(1.0));
+    let moved: Vec<u32> = on.iter().filter_map(|&id| {
+        let id = page.id(id);
+        page.within(id).into_iter().find(|&within| within != id && page.node(within).get("customEffectTextures").is_none() && page.node(within).place().is_some() && !turned(&page.node(within)))
+    }).collect();
+    assert!(moved.len() > 2, "only {} changed, too few to tell", moved.len());
+    page.edit(&moved, |_, _, node| {
+        let (x, y) = node.place().unwrap();
+        node.put((x + 0.001, y));
+    })
+}
+
+/// What's shown for a node till its shaders have run on what's changed in it
+/// isn't asked for sharper zoomed in on, as nothing runs for that, and it'd
+/// be waited for for good. What they drew is as sharp as the page opens, and
+/// memory's given back at rest all the same
+#[test]
+fn stand_ins_are_not_asked_for() {
+    if super::software() {
+        return;
+    }
+    let test = "memory::stand_ins_are_not_asked_for";
+    let (out, close) = (Look::new(-10.0, -10.0, 0.13, (1100, 900)), Look::new(-10.0, -10.0, 1.0, (1100, 900)));
+    open("scenes/shaders", true, |open| {
+        let mut page = Page::read(&open.fixture.frames[0]);
+        shown_small(&mut page);
+        let on: Vec<u32> = page.ids().into_iter().filter(|&id| page.node(id).get("customEffectTextures").is_some()).collect();
+        let stage = open.tab();
+        stage.forget();
+        stage.send(&page.whole(), |header| out.put(header));
+        stage.still();
+        effects::HELD.store(true, Ordering::SeqCst);
+        stage.send(&nudged(&mut page, &on), |header| close.put(header));
+        // Past what an edit waits for them
+        std::thread::sleep(Duration::from_millis(600));
+        stage.rest(Till::Drawn);
+        let running = left(stage, "effects running");
+        effects::HELD.store(false, Ordering::SeqCst);
+        assert!(running > 2, "{test}: only {running} ran again, too few to tell");
+        down_to(stage, "effects running", 0);
+        // Tiles ahead begin a second after the last came
+        std::thread::sleep(Duration::from_secs(3));
+        let shown = stage.shown();
+        // As it's rested, and as it sleeps
+        let given = || super::super::GIVEN_BACK.load(Ordering::SeqCst);
+        let before = given();
+        stage.later(Duration::from_secs(31));
+        let since = Instant::now();
+        while given() < before + 2 && since.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let given = given() - before;
+        let still = stage.ask(Till::Still).recv_timeout(Duration::from_secs(20));
+        println!("{test}: given back {given} times, still {}, with {:?} left", still.is_ok(), BUSY.lock().unwrap());
+        let whole = page.whole();
+        let stage = open.tab();
+        stage.forget();
+        stage.send(&whole, |header| close.put(header));
+        let opened = stage.still();
+        // As `edits::REDRAWN`, and by another sample for what's moved
+        check(test, &shown, "as the page opens", &opened, &Allow { most: 32, some: 1000, line: 2 });
+        assert!(given >= 2, "{test}: memory was given back {given} times at rest, not 2");
+        assert!(still.is_ok(), "{test}: never still");
     });
 }
 
@@ -650,23 +708,7 @@ fn shaders_made_smaller_as_they_run() {
     let (out, close) = (Look::new(-10.0, -10.0, 0.13, (1100, 900)), Look::new(-10.0, -10.0, 2.0, (1100, 900)));
     open("scenes/shaders", true, |open| {
         let mut page = Page::read(&open.fixture.frames[0]);
-        let shaders: Vec<u32> = page.ids().into_iter().filter(|&id| page.node(id).get("customEffectTextures").is_some()).collect();
-        // Over more around them, as what's 64 pixels is made no smaller
-        page.edit(&shaders, |_, _, node| {
-            let Some(Value::Record(bounds)) = node.get_mut("customEffectRenderTargetLocalBounds") else { return };
-            for (name, value) in bounds {
-                if ["w", "h"].contains(&&**name) {
-                    *value = Value::Float(value.num().unwrap() as f32 * 8.0);
-                }
-            }
-        });
-        // And something far away, or all of the page is drawn close up too,
-        // which asks for them bigger again
-        let shape = page.ids().into_iter().find(|&id| page.node(id).path().is_some() && page.node(id).place().is_some()).unwrap();
-        let mut away = page.node(shape);
-        away.put((60000.0, 60000.0));
-        let both = vec![Value::Uint(page.root), Value::Uint(page.put(away))];
-        page.root = page.add("GROUP", vec![("childIndices", Value::Array(both))]);
+        shown_small(&mut page);
         let stage = open.tab();
         stage.forget();
         stage.send(&page.whole(), |header| close.put(header));
@@ -683,6 +725,27 @@ fn shaders_made_smaller_as_they_run() {
         let still = stage.ask(Till::Still).recv_timeout(Duration::from_secs(20));
         assert!(still.is_ok(), "{test}: never still, with {} left", BUSY.lock().unwrap());
     });
+}
+
+/// Has shaders of `page` drawn smaller as it's zoomed out
+fn shown_small(page: &mut Page) {
+    let shaders: Vec<u32> = page.ids().into_iter().filter(|&id| page.node(id).get("customEffectTextures").is_some()).collect();
+    // Over more around them, as what's 64 pixels is made no smaller
+    page.edit(&shaders, |_, _, node| {
+        let Some(Value::Record(bounds)) = node.get_mut("customEffectRenderTargetLocalBounds") else { return };
+        for (name, value) in bounds {
+            if ["w", "h"].contains(&&**name) {
+                *value = Value::Float(value.num().unwrap() as f32 * 8.0);
+            }
+        }
+    });
+    // And something far away, or all of the page is drawn close up too,
+    // which asks for them bigger again
+    let shape = page.ids().into_iter().find(|&id| page.node(id).path().is_some() && page.node(id).place().is_some()).unwrap();
+    let mut away = page.node(shape);
+    away.put((60000.0, 60000.0));
+    let both = vec![Value::Uint(page.root), Value::Uint(page.put(away))];
+    page.root = page.add("GROUP", vec![("childIndices", Value::Array(both))]);
 }
 
 /// `change` made to each field of what says which effects are on `ids`

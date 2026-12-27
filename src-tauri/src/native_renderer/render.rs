@@ -613,6 +613,12 @@ fn picture_level(px: f32) -> i32 {
     px.log2().round().clamp(-12.0, 8.0) as i32
 }
 
+/// Whether image `key` is one of those, shown till what's asked for in its
+/// place comes. Nothing runs for it, so asked for itself it's never had
+pub(super) fn stands_in(key: &str) -> bool {
+    key.strip_prefix(EFFECT).is_some_and(|name| name.starts_with(['g', 'n']))
+}
+
 /// Whether image `key` is kept by Figma's id of a node, which nodes of
 /// other files have too
 fn by_node_id(key: &str) -> bool {

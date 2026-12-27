@@ -5900,7 +5900,7 @@ impl<'a> Encoder<'a> {
                     let texels = img.image.width() as f32 / (*width * scale as f32).max(1e-6);
                     // A fragment drawn bigger than when it was encoded
                     let wants = (*width * scale as f32 * ASKED as f32).max(if *casts { casting(img.original, *width as f64 * scale) as f32 } else { 0.0 });
-                    if (img.image.width() as f32) < wants && (img.original.0 as f32) > img.image.width() as f32 && img.image.width() < 4096 && !self.asked.sharper.iter().any(|(sharper, _)| sharper == key) {
+                    if (img.image.width() as f32) < wants && (img.original.0 as f32) > img.image.width() as f32 && img.image.width() < 4096 && !super::render::stands_in(key) && !self.asked.sharper.iter().any(|(sharper, _)| sharper == key) {
                         self.asked.sharper.push((key.clone(), wants as f64));
                     }
                     if texels < 2.0 && img.original.0 as f32 > img.image.width() as f32 && !self.asked.finer.contains(key) {
