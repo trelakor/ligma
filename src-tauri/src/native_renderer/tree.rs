@@ -3392,7 +3392,10 @@ impl<'a> Drawer<'a> {
             self.canvas.save();
             if let Some((area, back)) = &clamp {
                 self.canvas.concat(&space);
-                self.canvas.clip_rect(*area, ClipOp::Intersect, self.smooth());
+                // Past the pixels its edge is in, which the shape it shows in
+                // cuts: cut here too, what's under them would show through
+                let pixel = 1.0 / device.max(1e-6);
+                self.canvas.clip_rect(area.with_outset((pixel, pixel)), ClipOp::Intersect, self.smooth());
                 self.canvas.concat(back);
             }
             super::emit::clip(self.canvas);
@@ -3683,6 +3686,7 @@ impl<'a> Drawer<'a> {
         let (p0, p1) = faded_along(node, point(ext.start_offset, [0.0, 0.0]), point(ext.end_offset, [0.0, 1.0]));
         let (start, end) = (finite(ext.start_radius), finite(node.radius));
         let levels = progressive_levels(start, end, self.device_scale());
+        let pixel = 2.0 / self.device_scale().max(1e-6);
         let mut plus = Paint::default();
         plus.set_blend_mode(BlendMode::Plus);
         let mut dest_in = Paint::default();
@@ -3706,7 +3710,9 @@ impl<'a> Drawer<'a> {
             } else {
                 self.blurred(node);
             }
-            self.canvas.draw_rect(bounds, &dest_in);
+            // All of the pixels its edge is in: one left out would have all of
+            // each blur there, which add up to white
+            self.canvas.draw_rect(bounds.with_outset((pixel, pixel)), &dest_in);
             super::emit::fill_rect(self.canvas, &bounds, Color4f::new(0.5, 0.5, 0.5, 1.0));
             self.canvas.restore();
         }
