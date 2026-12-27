@@ -266,7 +266,7 @@ if __name__ == "__main__":
     keys = [key for key in looks if not args or key.rsplit("-", 1)[0] in args]
     drawn = os.path.join(OUT, "drawn")
     os.makedirs(drawn, exist_ok=True)
-    asked = lambda look, key: {"recording": os.path.join(DATA, "scenes", key.rsplit("-", 1)[0]), "look": look, "to": os.path.join(drawn, key + ".png")}
+    asked = lambda look, key: {"recording": os.path.join(DATA, "scenes", key.rsplit("-", 1)[0]), "look": look, "to": os.path.join(drawn, key + ".png"), "preview": 2 if key.endswith("-previewed") else 0}
     ours([asked(looks[key], key) for key in keys])
     every = report([(key, cv2.imread(os.path.join(DATA, "figma", key + ".png")), cv2.imread(os.path.join(drawn, key + ".png"))) for key in keys])
     if checking and not check(every, keys, accept): sys.exit(1)

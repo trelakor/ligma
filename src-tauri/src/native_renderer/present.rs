@@ -776,8 +776,10 @@ fn cover_over(layers: &[Layer], behind: usize, content: Option<Rect>, view: &Vie
         } else {
             let scale = (px / layer.px) as f64;
             // A preview's squares are placed from the whole pixel the view
-            // lands on, as Figma places them
-            let (ox, oy) = if preview && layer.px == drawn { (rx as f64, ry as f64) } else { (ox, oy) };
+            // lands on, as Figma places them, and a pixel whose middle is right
+            // between two shows the one before it. Told apart by rounding
+            // alone it'd be either
+            let (ox, oy) = if preview && layer.px == drawn { (rx as f64 - 0.01, ry as f64 - 0.01) } else { (ox, oy) };
             // Each edge from where it is on the grid, so neighbors' meet
             // exactly, as one's right edge worked out from its width can
             // round to another pixel than the next one's left, and leave a

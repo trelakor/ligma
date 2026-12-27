@@ -5,11 +5,30 @@
 use std::collections::HashMap;
 
 use super::picture::Picture;
-use super::{data, no_further, open, open_split, Look};
+use super::{data, no_further, open, open_split, Look, Open};
 
 /// Where Figma's picture of each view is from, to a part of a pixel
 fn looks() -> HashMap<String, (f64, f64, f64, u32, u32)> {
     serde_json::from_slice(&std::fs::read(data().join("figma/looks.json")).unwrap()).unwrap()
+}
+
+/// Pixels a unit in Figma's pixel preview, on in the views named for it
+fn preview(at: &str) -> u32 {
+    if at == "previewed" { 2 } else { 0 }
+}
+
+/// `look` drawn from nothing
+fn drawn(open: &mut Open, look: Look, preview: u32) -> Picture {
+    if preview == 0 {
+        return open.fresh(look);
+    }
+    let fixture = open.fixture.clone();
+    let stage = open.tab();
+    stage.send(&fixture.frames[0], |header| {
+        look.put(header);
+        header["preview"] = preview.into();
+    });
+    stage.still()
 }
 
 /// No further from Figma's own render than it's been
@@ -17,7 +36,10 @@ fn like_figma(scene: &str, at: &str) {
     let name = format!("{scene}-{at}");
     let (x, y, scale, w, h) = looks()[&name];
     let figma = Picture::read(&data().join(format!("figma/{name}.png"))).unwrap();
-    let shown = open(&format!("scenes/{scene}"), true, |open| open.fresh(Look { dpr: open.fixture.dpr(), ..Look::new(x, y, scale, (w, h)) }));
+    let shown = open(&format!("scenes/{scene}"), true, |open| {
+        let look = Look { dpr: open.fixture.dpr(), ..Look::new(x, y, scale, (w, h)) };
+        drawn(open, look, preview(at))
+    });
     no_further(&format!("figma::{scene}::{at}"), "figma", &name, &shown, "Figma", &figma);
 }
 
@@ -37,11 +59,11 @@ figma! {
     fills [x1 x2 small]
     gradients [x1 x2 small]
     steps [x1 x2 small]
-    images [x1 x2 small]
+    images [x1 x2 small previewed]
     strokes [x1 x2 small]
     corners [x1 x2 small]
     vectors [x1 x2 small]
-    text [x1 x2 small close]
+    text [x1 x2 small close previewed]
     shadows [x1 x2 small]
     cut [x1 x2 half small]
     blurs [x1 x2 small]
@@ -127,10 +149,17 @@ fn draws() {
         /// See `open_split`
         #[serde(default)]
         split: Option<u32>,
+        /// Pixels a unit Figma's pixel preview shows
+        #[serde(default)]
+        preview: u32,
     }
     let asked: Vec<Asked> = serde_json::from_slice(&std::fs::read(std::env::var_os("LIGMA_VISUAL_DRAW").unwrap()).unwrap()).unwrap();
-    for Asked { recording, look: (x, y, scale, w, h), to, split } in asked {
-        open_split(&recording, true, split, |open| open.fresh(Look { dpr: open.fixture.dpr(), ..Look::new(x, y, scale, (w, h)) })).write(&to);
+    for Asked { recording, look: (x, y, scale, w, h), to, split, preview } in asked {
+        open_split(&recording, true, split, |open| {
+            let look = Look { dpr: open.fixture.dpr(), ..Look::new(x, y, scale, (w, h)) };
+            drawn(open, look, preview)
+        })
+        .write(&to);
     }
 }
 
