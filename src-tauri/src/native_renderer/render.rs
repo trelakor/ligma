@@ -1282,6 +1282,11 @@ const LEVELS_COMING: usize = 1;
 /// drawn again for what changed anyway, as zooming out shows them, and as
 /// they were before images came they'd show the file as it was opening
 const FAR_EVERY: Duration = Duration::from_secs(2);
+/// How long after an image the levels between, which show for a moment as the
+/// view zooms, are drawn again for it, and how long at most while more come:
+/// photos had again come one after another, and each had them drawn again
+const LEVELS_QUIET: Duration = Duration::from_millis(100);
+const LEVELS_EVERY: Duration = Duration::from_secs(1);
 /// How long after an edit out of view the levels standing in as the view
 /// zooms out are drawn again for it, and how long at most while more come, as
 /// others work in the file
@@ -2414,6 +2419,8 @@ pub struct Painter {
     /// When the furthest level's tiles were last drawn again for what
     /// changed
     far_redrawn: Instant,
+    /// When a level between's were
+    levels_redrawn: Instant,
     /// When the first and the last edits out of view came that the levels
     /// standing in are yet to be drawn again for
     unseen: Option<(Instant, Instant)>,
@@ -2809,6 +2816,7 @@ impl Painter {
             image_came_at: Instant::now(),
             levels_begun: false,
             far_redrawn: Instant::now(),
+            levels_redrawn: Instant::now(),
             unseen: None,
             only_unseen: false,
             vello_starting,
@@ -4425,9 +4433,11 @@ impl Painter {
         };
         let unseen_wait = self.unseen.map_or(Duration::ZERO, |(first, last)| UNSEEN_QUIET.saturating_sub(last.elapsed()).min(UNSEEN_MOST.saturating_sub(first.elapsed())));
         let unseen = |tiles: &IdMap<TileKey, Tile>, key: &TileKey| !unseen_wait.is_zero() && tiles.get(key).is_some_and(|tile| tile.stale);
+        let photos_wait = LEVELS_QUIET.saturating_sub(self.image_came_at.elapsed()).min(LEVELS_EVERY.saturating_sub(self.levels_redrawn.elapsed()));
+        let photos = |tiles: &IdMap<TileKey, Tile>, key: &TileKey| !photos_wait.is_zero() && tiles.get(key).is_some_and(|tile| tile.draft && !tile.stale);
         let ahead_missing: Vec<TileKey> = if full { Vec::new() } else { ahead.iter().copied().filter(|key| !ready(&self.tiles, key)).collect() };
-        let between_missing: Vec<TileKey> = if full || zooming || self.moved.elapsed() < PAN_STILL { Vec::new() } else { levels.iter().copied().filter(|key| !ready(&self.tiles, key) && !unseen(&self.tiles, key)).collect() };
-        let between_waits = !full && !zooming && levels.iter().any(|key| !ready(&self.tiles, key) && !unseen(&self.tiles, key));
+        let between_missing: Vec<TileKey> = if full || zooming || self.moved.elapsed() < PAN_STILL { Vec::new() } else { levels.iter().copied().filter(|key| !ready(&self.tiles, key) && !unseen(&self.tiles, key) && !photos(&self.tiles, key)).collect() };
+        let between_waits = !full && !zooming && levels.iter().any(|key| !ready(&self.tiles, key) && !unseen(&self.tiles, key) && !photos(&self.tiles, key));
         let images_quiet = self.image_came_at.elapsed() >= IMAGES_QUIET || self.far_redrawn.elapsed() >= FAR_EVERY;
         // The furthest level changes as the zoom goes out, past which the
         // one there is stands in till it's still
@@ -4476,6 +4486,9 @@ impl Painter {
             if keys.iter().any(|key| Some(key.px) == furthest && self.tiles.contains_key(key)) {
                 self.far_redrawn = Instant::now();
             }
+            if keys.iter().any(|key| levels.contains(key) && self.tiles.contains_key(key)) {
+                self.levels_redrawn = Instant::now();
+            }
             let started = Instant::now();
             self.vello_or_skia(&keys, exact);
             self.evict_vello(&keep, &spare, furthest);
@@ -4492,6 +4505,9 @@ impl Painter {
         }
         if between_waits {
             return Some(PAN_STILL.saturating_sub(self.moved.elapsed()).max(Duration::from_millis(1)));
+        }
+        if !full && levels.iter().any(|key| photos(&self.tiles, key)) {
+            return Some(photos_wait);
         }
         if let Some(next) = self.fill_again(here.iter().chain(&far).chain(&levels)) {
             return Some(next);
@@ -4856,7 +4872,8 @@ impl Painter {
     /// The images in tile `key` as it's just been drawn, from `corner`: all
     /// of it, or only `parts` of that view, where one that's in the rest of
     /// it has to be the very one the rest was drawn with, or in what's still
-    /// `noted` of it, to be drawn again with it
+    /// `noted` of it, to be drawn again with it. Or let go of since, as small
+    /// copies far off are: it's drawn again once that's back
     #[cfg(test)]
     fn drew_in(&self, key: &TileKey, corner: (i32, i32), parts: Option<&Vec<skia_safe::IRect>>, noted: &[Rect]) -> Vec<(Rect, String, u32)> {
         let (px, area) = (key.px(), key.area());
@@ -4872,7 +4889,7 @@ impl Painter {
                 }
                 let now = self.images.get(image).map(|img| (img.image.unique_id(), img.image.width(), img.stale));
                 let slack = 0.01 / px;
-                if now.is_none_or(|(now, ..)| now != *id) && !noted.iter().any(|area| area.left <= at.left + slack && area.top <= at.top + slack && area.right >= at.right - slack && area.bottom >= at.bottom - slack) {
+                if now.is_some_and(|(now, ..)| now != *id) && !noted.iter().any(|area| area.left <= at.left + slack && area.top <= at.top + slack && area.right >= at.right - slack && area.bottom >= at.bottom - slack) {
                     let why = format!("tile {},{} at {px} was drawn in parts {parts:?} from {corner:?}, and still has image {id} of {image} at {on:?}, now {now:?}", key.x, key.y);
                     println!("OUTDATED {why}");
                     OUTDATED.lock().unwrap().push(why);

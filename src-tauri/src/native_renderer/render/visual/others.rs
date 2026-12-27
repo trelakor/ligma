@@ -13,7 +13,7 @@ use super::bursts::{Cards, ACROSS, APART, BLUE, GRAY, GREEN, RED, SQUARES};
 use super::editing::{boxed, set_geometry};
 use super::memory::gpu_used;
 use super::shuffled::Random;
-use super::stage::{Look, Stage};
+use super::stage::{Look, Stage, DECODED, PACE};
 use super::steady::{cpu_time, threads};
 use super::{check, fail};
 
@@ -143,6 +143,38 @@ fn edits_out_of_view_are_drawn_together() {
     let shown = stage.still();
     stage.tab("opened").send(&others.cards.page.clone().whole(), |header| far.put(header));
     check(test, &shown.coarse(), "opened like that", &stage.still().coarse(), &SQUARES);
+}
+
+/// The levels further out are drawn again for photos out of view once they've
+/// come, not for each
+#[test]
+fn levels_wait_for_photos() {
+    let test = "others::levels_wait_for_photos";
+    super::close();
+    let mut others = Others::new();
+    let mut stage = Stage::open(&others.cards.fixture, true, None);
+    // All of the cards are below
+    let look = Others::look().moved(0.0, -700.0);
+    let (drawn, came) = (TILES_DRAWN[0].load(Ordering::SeqCst), Instant::now());
+    PACE.store(4, Ordering::Relaxed);
+    DECODED.lock().unwrap().replace(Vec::new());
+    stage.tab("others").send(&others.cards.page.whole(), |header| look.put(header));
+    let shown = stage.still();
+    PACE.store(0, Ordering::Relaxed);
+    let (drawn, photos) = (TILES_DRAWN[0].load(Ordering::SeqCst) - drawn, DECODED.lock().unwrap().take().unwrap().len());
+    let took = came.elapsed();
+    println!("{test}: {drawn} tiles for {photos} photos in {took:?}");
+    // Each level a few times at first and as they've come, and once a second
+    // while they do
+    let most = 20 + 10 * took.as_secs() as usize;
+    if photos < 100 || drawn > most {
+        fail(test, &[("shown", &shown)], &format!("{drawn} tiles were drawn, over {most}, as {photos} photos came out of view"));
+    }
+    let far = look.zoomed(0.25);
+    stage.look(far);
+    let shown = stage.still();
+    stage.tab("opened").send(&others.cards.page.clone().whole(), |header| far.put(header));
+    check(test, &shown.coarse(), "opened zoomed out", &stage.still().coarse(), &SQUARES);
 }
 
 /// After hundreds of edits here and there, as the view rests, pans and zooms,
