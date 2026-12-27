@@ -152,9 +152,6 @@ impl Put {
 /// Compressed results kept, past which the longest unused go, to be run
 /// again if needed
 const KEPT_BUDGET: usize = 48 << 20;
-/// Of that, what's kept of nodes that have gone, as each step of an edit
-/// leaves one
-const GONE_BUDGET: usize = 16 << 20;
 
 impl Pixels {
     /// Whether these are the very bytes of `one`, not others alike
@@ -272,16 +269,12 @@ impl Results {
     }
 
     /// Keeps what those `gone` says went drew only for others that run on
-    /// the same, the first to be put out. Not what isn't compressed yet, as
-    /// an edit drew it just before
+    /// the same, the first to be put out. As much of it as there's room for,
+    /// as a whole page's nodes go and come again as others as it loads. Not
+    /// what isn't compressed yet, as an edit drew it just before
     pub fn part(&mut self, gone: impl Fn(&str) -> bool) {
-        let mut shared = std::collections::HashSet::new();
-        let mut bytes = 0;
         for (key, full) in self.kept.iter_mut().filter(|(key, _)| gone(key)) {
-            if shared.insert(full.data.at()) {
-                bytes += full.counted();
-            }
-            if full.from.is_some() && !matches!(full.data, Pixels::Raw(_)) && bytes <= GONE_BUDGET {
+            if full.from.is_some() && !matches!(full.data, Pixels::Raw(_)) {
                 // Nor is there an image of it for others to share
                 (full.used, full.sent) = (0, (u32::MAX, 0));
                 self.gone.insert(key.clone());
@@ -909,6 +902,28 @@ mod tests {
         put(&mut results, "last", &drawn(5));
         assert!((0..20).all(|node| !results.has(&format!("copy {node}"))), "some of the copies stayed");
         assert_eq!((results.count(), results.bytes()[0]), (4, KEPT_BUDGET));
+    }
+
+    /// What a page's nodes drew stays as they go, to come again as others:
+    /// the page of a file recorded as it opened takes 32 MB, and what of that
+    /// was past 16 was run again. Those still there keep theirs, and once
+    /// it's been still long enough only those do
+    #[test]
+    fn a_page_of_them_stays() {
+        let mut results = Results::default();
+        const EACH: usize = 1 << 20;
+        let here = 4;
+        let all = KEPT_BUDGET / EACH;
+        for by in 0..all {
+            let from = Source { input: [by as u64, 0], chain: Vec::new(), width: 1, height: 1, scale: 1.0 };
+            let data = Pixels::Compressed(Arc::new(vec![by as u8; EACH]));
+            let key = if by < here { format!("here {by}") } else { format!("gone {by}") };
+            results.put(&key, Full { data, from: Some(Arc::new(from)), of: None, sent: (0, 0), width: 1, height: 1, scale: 1.0, used: 0 });
+        }
+        results.part(|key| key.starts_with("gone"));
+        assert_eq!((results.count(), results.bytes()[0] / EACH), (here, all), "some of what the page's nodes drew went with them");
+        results.drop_gone();
+        assert_eq!((results.count(), results.bytes()[0] / EACH), (here, here));
     }
 
     /// One bit off anywhere, or one byte longer, it's another
