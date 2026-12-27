@@ -246,6 +246,7 @@ fn load(stage: &mut Stage, bodies: &[(Duration, Vec<u8>)], look: Look, still: bo
         (count(to) - count(to - Duration::from_secs(1))).to_string()
     }).collect();
     println!("  images asked for each second: {}", each.join(" "));
+    say_slow(&passes, began, all_in);
     if still {
         // Drawing tiles till there's nothing more to for half a second
         let drew = passes.iter().filter(|pass| pass.thread == "native-render" && pass.took.as_millis() >= 2 && pass.began > second_shown);
@@ -298,6 +299,43 @@ fn load(stage: &mut Stage, bodies: &[(Duration, Vec<u8>)], look: Look, still: bo
     causes.sort_by_key(|(_, (_, lost, _))| std::cmp::Reverse(*lost));
     for (what, (count, lost, longest)) in causes {
         println!("cause|{what}|{count} frames|{:.0} ms lost|longest {:.1}", ms(lost), ms(longest));
+    }
+}
+
+/// The passes over `SLOW` of the thread that draws, from `began` till `till`:
+/// when, how long, how long the thread ran in it, and its longest steps. Then
+/// by the step that was the longest
+fn say_slow(passes: &[Timed], began: Instant, till: Instant) {
+    const SLOW: Duration = Duration::from_millis(8);
+    let ms = |took: Duration| took.as_secs_f64() * 1e3;
+    let drew: Vec<_> = passes.iter().filter(|pass| pass.thread == "native-render" && pass.began >= began && pass.began < till && pass.took.as_micros() >= 500).collect();
+    // Cycles go at one rate however fast the processor runs, had whole by the
+    // passes that waited for nothing
+    let mut rates: Vec<f64> = drew.iter().map(|pass| pass.cycles.iter().sum::<u64>() as f64 / ms(pass.took)).collect();
+    rates.sort_by(f64::total_cmp);
+    let rate = rates.get(rates.len() * 9 / 10).copied().unwrap_or(1.0);
+    let ran = |cycles: u64| cycles as f64 / rate;
+    let took: Vec<f64> = drew.iter().map(|pass| ms(pass.took)).collect();
+    let over = |least: f64| took.iter().filter(|took| **took > least).count();
+    println!("slow|{} passes, {:.0} ms in all, {}|over 8 ms {}, over 16 ms {}, over 33 ms {}", took.len(), took.iter().sum::<f64>(), spread(took.clone()), over(8.0), over(16.0), over(33.0));
+    let mut by: BTreeMap<&str, (usize, f64, f64, f64, f64)> = BTreeMap::new();
+    for pass in drew.iter().filter(|pass| pass.took > SLOW) {
+        let mut sums: BTreeMap<&str, (f64, f64)> = BTreeMap::new();
+        for ((name, took), cycles) in pass.steps.iter().zip(&pass.cycles) {
+            let sum = sums.entry(name).or_default();
+            *sum = (sum.0 + ms(*took), sum.1 + ran(*cycles));
+        }
+        let mut sums: Vec<_> = sums.into_iter().collect();
+        sums.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+        let (longest, (step, step_ran)) = sums[0];
+        let row = by.entry(longest).or_default();
+        *row = (row.0 + 1, row.1 + ms(pass.took), row.2 + step, row.3 + step_ran, row.4.max(ms(pass.took)));
+        println!("slow|{:.3} s|{:.1} ms, ran {:.1}|{}", (pass.began - began).as_secs_f64(), ms(pass.took), ran(pass.cycles.iter().sum()), sums.iter().take(5).filter(|(_, (took, _))| *took >= 0.7).map(|(name, (took, ran))| format!("{name} {took:.1} ({ran:.1})")).collect::<Vec<_>>().join(", "));
+    }
+    let mut by: Vec<_> = by.into_iter().collect();
+    by.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+    for (what, (count, all, step, ran, most)) in by {
+        println!("slow by|{what}|{count} passes|{all:.0} ms|{step:.0} of it in that, {ran:.0} run|longest {most:.1}");
     }
 }
 
