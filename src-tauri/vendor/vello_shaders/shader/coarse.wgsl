@@ -627,6 +627,14 @@ fn main(
                                 alloc_cmd(1u);
                                 ptcl[cmd_offset] = CMD_SOLID;
                                 cmd_offset += 1u;
+                            } else if (scene[dd] & BLEND_COVERS) != 0u && blend == 3u && (config.ablate & 256u) == 0u {
+                                // Ligma: nothing's drawn past it, and over
+                                // what's under it that leaves it as it is, so
+                                // which pixels it covers needn't be worked out
+                                edges += u32(touches(tile_ix));
+                                alloc_cmd(1u);
+                                ptcl[cmd_offset] = CMD_SOLID;
+                                cmd_offset += 1u;
                             } else {
                                 by_samples = by_samples || blend == LUMINANCE_MASK_TAG || mixes(blend) && (clip_depth >= EMPTY_DEPTHS || (layer_edges[clip_depth] & LAYER_EDGES) > 0u);
                                 write_path(tile, tile_ix, draw_flags);

@@ -1752,8 +1752,9 @@ const SIMPLIFY_KEPT_MOST: usize = 1 << 17;
 /// into each other, as Figma does those of patterns and what effects drew
 const SMOOTHED: u32 = 1 << 17;
 /// Of how a layer blends, as encoded: it covers all that's drawn in it, so
-/// Ligma's shaders may blend an image that's all there is by itself
-const COVERS: u32 = 1 << 17;
+/// Ligma's shaders may blend an image that's all there is by itself, and
+/// needn't work out where one that goes over what's under it as it is covers
+pub(super) const COVERS: u32 = 1 << 17;
 /// Points of one of its lines, flattened, past which it's left as it is
 const SIMPLIFY_POINTS: usize = 16384;
 /// Parts of a shape past which `simplified` thins it however thin it is
@@ -3205,15 +3206,39 @@ impl<'a> Encoder<'a> {
                 let rect = kurbo::Rect::new(device.left as f64, device.top as f64, device.right as f64, device.bottom as f64);
                 self.scene.push_layer(Fill::NonZero, mode, alpha, Affine::IDENTITY, &rect);
                 if mode.mix != Mix::Normal {
-                    if let [.., blend, _] = self.scene.encoding_mut().draw_data.as_mut_slice() {
-                        *blend |= COVERS;
-                    }
+                    self.covers();
                 }
                 self.saved.push((None, true, self.fresh));
             }
         }
         self.fresh |= !copies(mode);
         true
+    }
+
+    /// Has it known that the layer just begun covers all that's drawn in it
+    fn covers(&mut self) {
+        if let [.., blend, _] = self.scene.encoding_mut().draw_data.as_mut_slice() {
+            *blend |= COVERS;
+        }
+    }
+
+    /// A layer over `bounds` that goes over what's under it as it is, for
+    /// something that draws no further than `reach`
+    #[track_caller]
+    fn push_over(&mut self, bounds: Rect, reach: Option<Rect>) -> bool {
+        let covers = self.soft.is_none() && !switches().nolayers && reach.and_then(|reach| self.device(reach)).is_some_and(|reach| self.device(bounds).is_some_and(|bounds| skia_safe::Contains::contains(&bounds, reach)));
+        let pushed = self.push(BlendMode::default(), 1.0, bounds);
+        if pushed && covers {
+            self.covers();
+        }
+        pushed
+    }
+
+    /// How far node `id` draws at most, where that's known: blurs in it draw
+    /// a little further than they're told to
+    fn reach(&self, id: u32) -> Option<Rect> {
+        let info = Some(self.tree.info(id)).filter(|info| !info.spreads)?;
+        info.bounds.into_iter().chain(info.reach).reduce(Rect::join2)
     }
 
     /// A layer over `shape`, a path in device pixels, whose edge is smoothed
@@ -3728,7 +3753,7 @@ impl<'a> Encoder<'a> {
                     return;
                 }
                 SIZES[10].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if !self.push(BlendMode::default(), 1.0, bounds) {
+                if !self.push_over(bounds, self.reach(alpha)) {
                     return;
                 }
                 self.cast = Some(BLACK);
@@ -4372,7 +4397,7 @@ impl<'a> Encoder<'a> {
         SIZES[9].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // Where only its alpha's taken, it's drawn white without a layer
         let tinted = !self.alpha_only;
-        if tinted && !self.push(BlendMode::default(), 1.0, bounds) {
+        if tinted && !self.push_over(bounds, Some(bounds)) {
             return true;
         }
         let patches = self.scene.encoding().resources.patches.len();
@@ -4708,7 +4733,11 @@ impl<'a> Encoder<'a> {
                         return;
                     }
                 }
-                if !self.push(mode, opacity, bounds) {
+                let pushed = match mode == BlendMode::default() && opacity == 1.0 {
+                    true => self.push_over(bounds, self.reach(color)),
+                    false => self.push(mode, opacity, bounds),
+                };
+                if !pushed {
                     return;
                 }
                 self.draw(color);
@@ -4864,7 +4893,7 @@ impl<'a> Encoder<'a> {
                 return;
             }
         }
-        if !self.push(if blends { REPLACE_COPY } else { BlendMode::default() }, 1.0, bounds) {
+        if !(if blends { self.push(REPLACE_COPY, 1.0, bounds) } else { self.push_over(bounds, self.reach(color)) }) {
             return;
         }
         self.fresh |= alone;

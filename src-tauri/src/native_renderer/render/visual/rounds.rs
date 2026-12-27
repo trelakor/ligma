@@ -10,6 +10,7 @@ use ::vello::{COARSE_EACH, COARSE_ROUNDS, PAUSE_AFTER, PAUSE_DRAWS};
 use ::vello::kurbo::{Affine, Circle, Rect, RoundedRect};
 use ::vello::peniko::{Color, Fill, Mix};
 
+use super::super::super::vello::COVERS;
 use super::super::super::{present, vello as ours};
 use super::{fail, open, Look, Picture};
 
@@ -311,6 +312,41 @@ fn edges_between_samples_are_left_out() {
     assert!(few[3] * 2 < all[3], "{} edges in tiles of {}", few[3], all[3]);
     if without.rgba != with.rgba {
         fail("rounds::edges_between_samples_are_left_out", &[("without", without), ("with", with)], "without the edges between samples it isn't what's drawn with them");
+    }
+}
+
+/// Layers told to hold all that's drawn in them, with what's in them up to
+/// their edges, one over another and in each other
+fn layers_that_hold_all() -> ::vello::Scene {
+    let mut scene = ::vello::Scene::new();
+    scene.fill(Fill::NonZero, Affine::IDENTITY, Color::from_rgba8(200, 210, 230, 255), None, &Rect::new(3.3, 3.3, 60.7, 60.7));
+    for count in 0..120u8 {
+        let at = Rect::from_origin_size((2.0 + (count % 11) as f64, 1.0 + (count % 7) as f64), (41.0, 45.0));
+        let hold = |scene: &mut ::vello::Scene, at: &Rect| {
+            scene.push_layer(Fill::NonZero, Mix::Normal, 1.0, Affine::IDENTITY, at);
+            let [.., blend, _] = scene.encoding_mut().draw_data.as_mut_slice() else { unreachable!() };
+            *blend |= COVERS;
+        };
+        hold(&mut scene, &at);
+        scene.fill(Fill::NonZero, Affine::IDENTITY, Color::from_rgba8(90, count, 200, 40), None, &at);
+        hold(&mut scene, &at.inset(-9.0));
+        scene.fill(Fill::NonZero, Affine::IDENTITY, Color::from_rgba8(200, 60, count, 60), None, &Circle::new(at.center(), 10.3));
+        scene.pop_layer();
+        scene.pop_layer();
+    }
+    scene
+}
+
+/// Which pixels a layer covers is only worked out where that's not all that's
+/// drawn in it
+#[test]
+fn edges_of_layers_that_hold_all_are_left_out() {
+    let drawn = drawn_deep(layers_that_hold_all, (64, 64), &[(u32::MAX, 0), (u32::MAX, 256)]);
+    let [(without, _, few), (with, _, all)] = &drawn[..] else { unreachable!() };
+    // Of `LAST_TOOK`, the segments drawn
+    assert!(few[4] * 5 < all[4] * 4, "{} edges drawn of {}", few[4], all[4]);
+    if without.rgba != with.rgba {
+        fail("rounds::edges_of_layers_that_hold_all_are_left_out", &[("without", without), ("with", with)], "without the edges of layers that hold all in them it isn't what's drawn with them");
     }
 }
 
