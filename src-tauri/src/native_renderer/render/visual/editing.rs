@@ -22,11 +22,12 @@ use super::super::super::present::{CHANGES_SHOWN, HANDED_OVER, SHOWN};
 use super::super::super::rt::Value;
 use super::super::super::span::{Timed, PASSES};
 use super::super::super::tree::{HASHED_ALONE, TOLD_APART};
-use super::super::{Counted, Painter, COUNTED, EDITS_LAST, FRAGMENTS_KEPT, FRAMES_FOR_DRAWING, TILES_DRAWN, WORK};
+use super::super::super::validation::EXPECTED;
+use super::super::{Counted, Painter, COUNTED, EDITS_LAST, FRAGMENTS_KEPT, FRAMES_FOR_DRAWING, MAKING_HELD, TILES_DRAWN, WHOLE_AHEAD, WORK};
 use super::memory::gpu_used;
 use super::page::{Fields, Page};
 use super::picture::Picture;
-use super::stage::{Fixture, Stage, Till};
+use super::stage::{Fixture, Stage, Till, BUSY};
 use super::{check, data, Allow, Look, RAN_OUT};
 
 const STEP: Duration = Duration::from_millis(5);
@@ -921,4 +922,88 @@ fn changes_that_pile_up_are_shown_meanwhile() {
             assert!(all && passes.len() <= steps.div_ceil(each as usize) + 1, "{}: changes each pass took in, and whether they were handed over before more were: {passes:?}", edit.name);
         }
     }
+}
+
+/// A big page sent whole again as it opens held up the thread that draws for
+/// over a tenth of a second. It's made elsewhere, with what's sent after it
+/// taken in after it, whatever becomes of it
+#[test]
+fn a_big_page_sent_again_holds_nothing_up() {
+    let test = "editing::a_big_page_sent_again_holds_nothing_up";
+    super::close();
+    let fixture: Arc<Fixture> = Fixture::open(&data().join("scenes/dense.zip"));
+    let scene = Scene::big(&fixture, 1, 9000);
+    let look = Look::new(-100.0, -2800.0, 0.2, SIZE).on_pixels();
+    let there = look.moved(0.1, 0.1);
+    let mut stage = Stage::open(&fixture, true, None);
+    let (_, cells) = scene.grid.as_ref().unwrap();
+    // As it's sent again, and with what's sent after it
+    let mut now = scene.page.clone();
+    now.edit(&cells[..300], |page, _, node| {
+        let paint = page.paint(paints(node)[0], [0.9, 0.2, 0.1]);
+        node.set_paint(paint);
+    });
+    let again = now.whole();
+    assert!(again.len() >= WHOLE_AHEAD, "too small to be made elsewhere");
+    let after = now.edit(&cells[300..400], |_, _, node| {
+        let (x, y) = node.place().unwrap();
+        node.put((x + 30.0, y + 20.0));
+    });
+    let expected = {
+        stage.tab("fresh").send(&now.clone().whole(), |header| there.put(header));
+        stage.still()
+    };
+    // Another page of the file, sent whole in the same tab
+    let page = &fixture.frames[0];
+    let other = {
+        stage.tab("fresh page").send(page, |header| there.put(header));
+        stage.still()
+    };
+    // Broken off, it's not taken in, nor is what's sent after
+    let broken = &again[..again.len() - 1000];
+    for (name, first, then) in [("sent again", None, None), ("sent again broken off first", Some(broken), None), ("sent again, then another page", None, Some(page))] {
+        stage.tab(name).send(&scene.page.clone().whole(), |header| look.put(header));
+        stage.still();
+        *EXPECTED.lock().unwrap() = first.map(|_| Vec::new());
+        let held = MAKING_HELD.lock().unwrap();
+        let before = stage.sent();
+        BUSY.lock().unwrap().clear();
+        CHANGES_SHOWN.lock().unwrap().replace(Vec::new());
+        for whole in first.into_iter().chain([&again[..]]) {
+            stage.send(whole, |header| look.put(header));
+        }
+        stage.send(&after, |header| look.put(header));
+        if let Some(page) = then {
+            stage.send(page, |header| look.put(header));
+        }
+        stage.look(there);
+        let began = Instant::now();
+        while !BUSY.lock().unwrap().contains("messages held") {
+            assert!(began.elapsed() < Duration::from_secs(20), "{test}: nothing's drawn while it's made, {name}");
+            let _ = stage.ask(Till::Still).recv_timeout(Duration::from_millis(2));
+        }
+        // Nor is what a page left has fetched, while the one after waits
+        assert!(stage.images.requests.holds.load(Ordering::Relaxed) > 0, "{test}: images fetched while it's made, {name}");
+        let early = CHANGES_SHOWN.lock().unwrap().take().unwrap().into_iter().find(|(_, changes, _)| *changes > before);
+        assert!(early.is_none(), "{test}: what's sent after it is shown before it, {name}");
+        drop(held);
+        let shown = stage.still();
+        let said = EXPECTED.lock().unwrap().take().unwrap_or_default();
+        assert!(said.len() == first.iter().len() && said.iter().all(|said| said.contains("not applied")), "{test}: {said:?}");
+        check(test, &shown, name, if then.is_some() { &other } else { &expected }, &super::NEAR);
+    }
+    // Closed while it's made, it's not waited for
+    stage.tab("closed").send(&scene.page.clone().whole(), |header| look.put(header));
+    stage.still();
+    let held = MAKING_HELD.lock().unwrap();
+    stage.send(&again, |header| look.put(header));
+    stage.send(&after, |header| look.put(header));
+    stage.tab("after").send(page, |header| there.put(header));
+    stage.closed("closed");
+    check(test, &stage.still(), "the tab after", &other, &super::NEAR);
+    // Nor taken in once it's made
+    drop(held);
+    stage.look(look);
+    stage.look(there);
+    check(test, &stage.still(), "the tab after, once it's made", &other, &super::NEAR);
 }

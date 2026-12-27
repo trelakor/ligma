@@ -312,6 +312,40 @@ pub struct Frame {
     pub hold: Option<super::render::Hold>,
     body: Vec<u8>,
     start: usize,
+    /// What was made of it before it's taken in, see `Ahead`
+    pub ahead: Option<Ahead>,
+}
+
+/// What's made of a frame with a whole scene away from the thread that
+/// draws, which a big one held up for over a tenth of a second
+#[derive(Default)]
+pub struct Ahead {
+    /// As told whether it's the last one again
+    pub sum: Option<(usize, u64)>,
+    /// None where it's that, or can't be made without the scene before
+    pub whole: Option<WholeScene>,
+}
+
+/// A whole scene's nodes, and hashes of what they draw
+pub struct WholeScene {
+    forest: Forest,
+    applied: rt::Applied,
+    owns: IdMap<u32, (u64, u64)>,
+    contents: IdMap<u32, u64>,
+    schema: &'static Schema,
+}
+
+impl WholeScene {
+    pub fn of(frame: &Frame) -> Result<WholeScene, String> {
+        let schema = Schema::current();
+        let mut forest = Forest::new();
+        let applied = forest.apply(frame.forest(), 0, &frame.header.released, schema)?;
+        let (mut owns, mut contents) = (IdMap::default(), IdMap::default());
+        let made = own_hashes(applied.new_nodes.iter().filter_map(|&id| Some((id, forest.get(id)?, None))).collect());
+        owns.extend(made);
+        hash(&forest, &applied.new_nodes, &owns, &mut contents);
+        Ok(WholeScene { forest, applied, owns, contents, schema })
+    }
 }
 
 impl Frame {
@@ -322,7 +356,7 @@ impl Frame {
         if header.ui > body.len() - end {
             return Err("overlay past the end".into());
         }
-        Ok(Frame { header, tab: String::new(), hold: None, body, start: end })
+        Ok(Frame { header, tab: String::new(), hold: None, body, start: end, ahead: None })
     }
 
     /// The bytes it was parsed from
@@ -763,6 +797,64 @@ fn own_hash(node: &Node) -> (u64, u64) {
     (hasher.finish(), free)
 }
 
+/// A node to hash, and the one its id was with that one's hash
+type ToHash<'a> = (u32, &'a Arc<Node>, Option<(&'a Arc<Node>, (u64, u64))>);
+
+/// `own_hash` of each, by its id
+fn own_hashes(todo: Vec<ToHash>) -> Vec<(u32, (u64, u64))> {
+    let own = |(id, node, old): &ToHash| match old {
+        Some((old, own)) if Arc::ptr_eq(old, node) || ***old == ***node => (*id, *own),
+        _ => (*id, own_hash(node)),
+    };
+    // Ten thousand nodes take a few milliseconds. Threads started for them
+    // took tens to begin with other programs keeping the computer busy
+    if todo.len() < HASHED_ALONE {
+        return todo.iter().map(own).collect();
+    }
+    const PART: usize = 1024;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let parts = super::pool::run(super::cores().min(super::pool::MOST), &|| {
+        let mut done = Vec::new();
+        while let Some(part) = todo.get(next.fetch_add(PART, std::sync::atomic::Ordering::Relaxed)..).filter(|part| !part.is_empty()) {
+            done.extend(part.iter().take(PART).map(own));
+        }
+        done
+    });
+    parts.into_iter().flatten().collect()
+}
+
+/// A hash of what each of `nodes` draws with what it refers to into
+/// `contents`, each after those, which a frame can send after it, as a
+/// pattern's source
+fn hash(forest: &Forest, nodes: &[u32], owns: &IdMap<u32, (u64, u64)>, contents: &mut IdMap<u32, u64>) {
+    let mut visiting = std::collections::HashSet::new();
+    let mut stack = Vec::new();
+    for &id in nodes {
+        stack.push((id, false));
+        while let Some((id, ready)) = stack.pop() {
+            if contents.contains_key(&id) {
+                continue;
+            }
+            let Some(node) = forest.get(id) else { continue };
+            if !ready {
+                // One that refers back to itself hashes without that
+                if !visiting.insert(id) {
+                    continue;
+                }
+                stack.push((id, true));
+                stack.extend(node.refs().filter(|id| !contents.contains_key(id) && !visiting.contains(id)).map(|id| (id, false)));
+                continue;
+            }
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            owns.get(&id).map_or(0, |own| own.0).hash(&mut hasher);
+            for id in node.refs() {
+                contents.get(&id).copied().unwrap_or(0).hash(&mut hasher);
+            }
+            contents.insert(id, hasher.finish());
+        }
+    }
+}
+
 /// Nodes hashed by the thread that takes them in alone
 pub(super) const HASHED_ALONE: usize = 16_384;
 
@@ -963,18 +1055,28 @@ impl Tree {
         seeds
     }
 
+    /// Whether a whole scene can be made without this one's paths
+    pub fn stands_alone(&self) -> bool {
+        !self.forest.relied()
+    }
+
     pub fn apply(&mut self, frame: &Frame) -> Result<rt::Applied, String> {
+        self.apply_made(frame, None)
+    }
+
+    /// `apply`, of a whole scene that's been made already
+    pub fn apply_made(&mut self, frame: &Frame, whole: Option<WholeScene>) -> Result<rt::Applied, String> {
         let header = &frame.header;
         if header.mode != 0 && self.roots.is_empty() && !self.empty {
             return Err("a change before the whole scene".into());
         }
         if header.mode == 0 {
-            self.schema = Schema::current();
+            self.schema = whole.as_ref().map_or_else(Schema::current, |whole| whole.schema);
         }
         // What a whole scene's nodes were, to know those sent again the same
         let previous = {
             let _span = super::span::span("keep tree");
-            (header.mode == 0).then(|| self.forest.nodes.clone())
+            (header.mode == 0 && whole.is_none()).then(|| self.forest.nodes.clone())
         };
         // With the nodes made for parts over the scene that aren't as they
         // were, which a whole scene lets go of itself
@@ -987,9 +1089,13 @@ impl Tree {
             let _span = super::span::span("parts let go");
             self.note_parts(released);
         }
-        let mut applied = {
-            let _span = super::span::span("decode tree");
-            self.forest.apply(frame.forest(), header.mode, released, self.schema)?
+        // And the hashes of one made already, with what was before it
+        let (mut applied, mut made) = match whole {
+            Some(WholeScene { forest, applied, owns, contents, .. }) => (applied, Some((std::mem::replace(&mut self.forest, forest), owns, contents))),
+            None => {
+                let _span = super::span::span("decode tree");
+                (self.forest.apply(frame.forest(), header.mode, released, self.schema)?, None)
+            }
         };
         if header.mode == 0 {
             self.layers.clear();
@@ -1003,9 +1109,16 @@ impl Tree {
         self.empty = root.is_none();
         self.roots.extend(root);
         self.layer(&header.layers, &mut applied.new_nodes);
-        let before = {
-            let _span = super::span::span("hash nodes");
-            self.renew(&applied, previous.as_ref(), released)
+        let before = match &mut made {
+            Some((_, owns, contents)) => {
+                std::mem::swap(&mut self.owns, owns);
+                std::mem::swap(&mut self.contents, contents);
+                Some(std::mem::take(contents))
+            }
+            None => {
+                let _span = super::span::span("hash nodes");
+                self.renew(&applied, previous.as_ref(), released)
+            }
         };
         let mut info = self.info.write().unwrap();
         match before {
@@ -1013,7 +1126,13 @@ impl Tree {
             // they did stays, as it's of them and what they refer to alone,
             // which is most of them, as working it out again for all is
             // much of taking a scene
-            Some(before) => info.retain(|id, _| before.get(id).is_some_and(|content| self.contents.get(id) == Some(content))),
+            Some(before) => {
+                info.retain(|id, _| before.get(id).is_some_and(|content| self.contents.get(id) == Some(content)));
+                // Tens of thousands of nodes take milliseconds to let go of
+                if let Some((forest, owns, _)) = made {
+                    super::pool::later(move || drop((forest, owns, before)));
+                }
+            }
             None => {
                 for id in released {
                     info.remove(id);
@@ -1190,7 +1309,7 @@ impl Tree {
         // What each draws of itself, on every core, as a file's whole scene
         // is a hundred thousand nodes or so. One the same as the node its id
         // was keeps its hash, which telling takes about as long
-        let todo: Vec<(u32, &Arc<Node>, Option<(&Arc<Node>, (u64, u64))>)> = applied
+        let todo: Vec<ToHash> = applied
             .new_nodes
             .iter()
             .filter_map(|&id| {
@@ -1199,71 +1318,16 @@ impl Tree {
                 Some((id, node, old))
             })
             .collect();
-        let own = |(_, node, old): &(u32, &Arc<Node>, Option<(&Arc<Node>, (u64, u64))>)| match old {
-            Some((old, own)) if Arc::ptr_eq(old, node) || ***old == ***node => *own,
-            _ => own_hash(node),
-        };
-        // Ten thousand nodes take a few milliseconds. Threads started for them
-        // took tens to begin with other programs keeping the computer busy
-        let owns: Vec<(u64, u64)> = if todo.len() < HASHED_ALONE {
-            todo.iter().map(own).collect()
-        } else {
-            const PART: usize = 1024;
-            let next = std::sync::atomic::AtomicUsize::new(0);
-            let parts = super::pool::run(super::cores().min(super::pool::MOST), &|| {
-                let mut done = Vec::new();
-                loop {
-                    let at = next.fetch_add(PART, std::sync::atomic::Ordering::Relaxed);
-                    let Some(part) = todo.get(at..) else { return done };
-                    done.push((at, part.iter().take(PART).map(own).collect::<Vec<_>>()));
-                }
-            });
-            let mut owns = vec![(0, 0); todo.len()];
-            for (at, part) in parts.into_iter().flatten() {
-                owns[at..at + part.len()].copy_from_slice(&part);
-            }
-            owns
-        };
         // A change that sends a node again under its id leaves what those
         // it's in draw as it was, which what units made of them goes by
         if previous.is_none() && todo.iter().any(|(id, ..)| self.owns.contains_key(id)) {
             self.made.get_mut().unwrap().subtrees.clear();
         }
-        for ((id, ..), own) in todo.iter().zip(owns) {
-            self.owns.insert(*id, own);
-        }
-        // Then with what they refer to, each after those, which a frame
-        // can send after it, as a pattern's source
+        self.owns.extend(own_hashes(todo));
         for &id in &applied.new_nodes {
             self.contents.remove(&id);
         }
-        let (forest, owns, contents_now) = (&self.forest, &self.owns, &mut self.contents);
-        let mut visiting = std::collections::HashSet::new();
-        let mut stack = Vec::new();
-        for &id in &applied.new_nodes {
-            stack.push((id, false));
-            while let Some((id, ready)) = stack.pop() {
-                if contents_now.contains_key(&id) {
-                    continue;
-                }
-                let Some(node) = forest.get(id) else { continue };
-                if !ready {
-                    // One that refers back to itself hashes without that
-                    if !visiting.insert(id) {
-                        continue;
-                    }
-                    stack.push((id, true));
-                    stack.extend(node.refs().filter(|id| !contents_now.contains_key(id) && !visiting.contains(id)).map(|id| (id, false)));
-                    continue;
-                }
-                let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                owns.get(&id).map_or(0, |own| own.0).hash(&mut hasher);
-                for id in node.refs() {
-                    contents_now.get(&id).copied().unwrap_or(0).hash(&mut hasher);
-                }
-                contents_now.insert(id, hasher.finish());
-            }
-        }
+        hash(&self.forest, &applied.new_nodes, &self.owns, &mut self.contents);
         contents
     }
 

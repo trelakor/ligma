@@ -156,7 +156,7 @@ fn load(stage: &mut Stage, bodies: &[(Duration, Vec<u8>)], look: Look, still: bo
     gpu_times::timed(true);
     let (images, stop) = (stage.images.clone(), AtomicBool::new(false));
     let coming = Mutex::new(Coming { images: Vec::new(), programs: Vec::new(), holds: Vec::new() });
-    let (mut sent, mut whole, mut stamps) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut sent, mut whole, mut changed, mut stamps) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let began = Instant::now();
     let mut last_sent = began;
     let (mut moves_from, mut all_in): (Option<Instant>, Option<Instant>) = (None, None);
@@ -189,6 +189,8 @@ fn load(stage: &mut Stage, bodies: &[(Duration, Vec<u8>)], look: Look, still: bo
                 last_sent = Instant::now();
                 if is_whole {
                     whole.push((stage.sent(), Instant::now()));
+                } else {
+                    changed.push((stage.sent(), Instant::now()));
                 }
             } else if let Some(here) = here {
                 stage.look(here);
@@ -247,6 +249,8 @@ fn load(stage: &mut Stage, bodies: &[(Duration, Vec<u8>)], look: Look, still: bo
     }).collect();
     println!("  images asked for each second: {}", each.join(" "));
     say_slow(&passes, began, all_in);
+    let shown_after = |(seq, at): &(u64, Instant)| changes.iter().find(|(_, changes, _)| changes >= seq).map(|(on, ..)| on.saturating_duration_since(*at).as_secs_f64() * 1e3);
+    println!("  each change shown after {}", spread(changed.iter().filter_map(shown_after).collect()));
     if still {
         // Drawing tiles till there's nothing more to for half a second
         let drew = passes.iter().filter(|pass| pass.thread == "native-render" && pass.took.as_millis() >= 2 && pass.began > second_shown);

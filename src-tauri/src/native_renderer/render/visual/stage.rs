@@ -355,7 +355,7 @@ impl Painter {
         let busy = [
             ("something to draw", self.dirty || self.whole_busy() || !self.drawn_tiles.is_empty()),
             ("effects due", !self.effects_due.is_empty()),
-            ("messages held", !self.held.is_empty()),
+            ("messages held", !self.held.is_empty() || self.making.is_some()),
             ("Vello starting", self.vello_starting.is_some() || self.vello_again.is_some()),
             ("units due", self.units_due.is_some()),
             ("images for later", !self.images_later.is_empty()),

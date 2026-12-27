@@ -1838,6 +1838,10 @@ impl Forest {
         self.nodes.get(&id)
     }
 
+    pub fn relied(&self) -> bool {
+        self.relied
+    }
+
     /// Lets go of paths no node has anymore
     pub fn sweep(&mut self) {
         if !self.relied {

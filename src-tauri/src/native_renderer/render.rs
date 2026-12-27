@@ -44,7 +44,7 @@ use super::images::Images;
 use super::present::{checker_paint, cover, grid_paint, view_at, Device, Fence, Hub, Layer, LayerKind, Patterns, Snapshot, Tex, CHECKER, GRID_COLOR, GRID_LINES};
 use super::rt::{IdMap, IdSet};
 use super::scene::{Kind, Prepared, Scene};
-use super::tree::{Drawer, Fitted, Frame, Place, Tree};
+use super::tree::{Ahead, Drawer, Fitted, Frame, Place, Tree, WholeScene};
 use super::stats;
 
 mod matching;
@@ -148,6 +148,10 @@ pub enum Msg {
     /// A frame of Figma's render tree, which once it comes is drawn in place
     /// of the scene read through the plugin API
     Frame(Box<Frame>),
+    /// One sent before with a whole scene, as much of it made as can be away
+    /// from the thread that draws, and whether it's still wanted, see
+    /// `Painter::makes_ahead`
+    Made(Box<Frame>, Arc<std::sync::atomic::AtomicBool>),
     /// Tab `0` is no longer parked, so its render tree isn't kept
     Unpark(Arc<str>),
     /// Tab `0` is closed for good, so nothing of it's kept
@@ -883,6 +887,10 @@ pub static INPUTS_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// Whether effects put off stay so
 #[cfg(test)]
 pub static LATER_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Whole scenes being made away from the thread that draws wait while a test
+/// has this
+#[cfg(test)]
+pub static MAKING_HELD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Whether effects' inputs not run yet take as much as they may with one of
 /// `bytes` more, or this pass has `spent` as long as it may drawing them, and
@@ -1649,6 +1657,10 @@ struct Smaller {
     asked: Option<f64>,
 }
 
+/// Bytes of a whole scene from which it's made on another thread, as less
+/// takes a couple of milliseconds
+const WHOLE_AHEAD: usize = 512 << 10;
+
 /// Time a pass of the render thread spends at most taking in images that
 /// came, past the first, the rest left for the passes after
 const IMAGES_A_PASS: Duration = Duration::from_millis(6);
@@ -2084,6 +2096,8 @@ pub struct Gpu {
     /// Set as the GPU passes each fence signalled, waking the render thread
     /// (see `watch`)
     done: Option<(windows::Win32::Foundation::HANDLE, Arc<std::sync::atomic::AtomicBool>)>,
+    /// To the thread that draws, for work it has done elsewhere
+    wake: Option<Sender<Msg>>,
     /// The window's size in pixels
     size: (u32, u32),
     pub adapter: String,
@@ -2204,6 +2218,7 @@ impl Gpu {
             fence,
             signalled: 0,
             done: None,
+            wake: None,
             size: (width.max(1), height.max(1)),
             adapter: format!("{} (D3D12)", device.name),
             memory,
@@ -2222,6 +2237,7 @@ impl Gpu {
     /// Waiting a millisecond and looking again would be up to 16, as
     /// Windows wakes threads that sleep
     pub fn watch(&mut self, wake: Sender<Msg>, hub: Arc<Hub>) {
+        self.wake = Some(wake.clone());
         use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
         let Ok(event) = (unsafe { CreateEventW(None, false, false, None) }) else {
             return;
@@ -2746,6 +2762,9 @@ pub struct Painter {
     /// When effects last took longer than `EFFECTS_SOON`
     effects_slow: Option<Instant>,
     held: std::collections::VecDeque<Msg>,
+    /// A whole scene's being made, see `makes_ahead`, and what's sent after
+    /// it is held till it's in: its tab, and whether it's still wanted
+    making: Option<(Arc<str>, Arc<std::sync::atomic::AtomicBool>)>,
     /// The images each effect's node draws, and how wide, kept while the
     /// effect is, as it runs again on them whenever the node changes
     effect_images: HashMap<String, EffectImages>,
@@ -3055,6 +3074,7 @@ impl Painter {
             effects_later: Vec::new(),
             effects_new: Vec::new(),
             effects_due: Vec::new(),
+            making: None,
             effects_since: Instant::now(),
             effects_slow: None,
             held: Default::default(),
@@ -3200,7 +3220,7 @@ impl Painter {
                 }
             }
             let waiting = Instant::now();
-            let mut held = if self.effects_due.is_empty() { std::mem::take(&mut self.held) } else { Default::default() };
+            let mut held = if self.effects_due.is_empty() && self.making.is_none() { std::mem::take(&mut self.held) } else { Default::default() };
             let resting = self.resting(next);
             let most = if resting { super::rest::LULL } else { Duration::from_millis(100) };
             let wait = if self.dirty || !self.images_later.is_empty() || self.smaller_left() || !held.is_empty() { Duration::ZERO } else { next.unwrap_or(most).min(most) };
@@ -3249,11 +3269,33 @@ impl Painter {
                     self.handle(image);
                     on_images += started.elapsed();
                 }
-                while let Some(mut one) = message {
+                while let Some(one) = message {
+                    // It came before all that's held
+                    let mut one = match one {
+                        Msg::Made(frame, wanted) => {
+                            if wanted.load(std::sync::atomic::Ordering::Relaxed) {
+                                self.making = None;
+                                self.held.push_front(Msg::Frame(frame));
+                                if self.effects_due.is_empty() {
+                                    let mut first = std::mem::take(&mut self.held);
+                                    first.append(&mut held);
+                                    held = first;
+                                }
+                            } else {
+                                super::pool::later(move || drop(frame));
+                            }
+                            message = held.pop_front().or_else(|| if enough { None } else { messages.try_recv().ok() });
+                            continue;
+                        }
+                        one => one,
+                    };
                     if self.holds_up(&one) {
-                        // What it waits for may be waiting for images
+                        // What it waits for may be waiting for images, but
+                        // a scene being made isn't
                         if let Msg::Frame(frame) = &mut one {
-                            frame.hold = None;
+                            if self.making.is_none() {
+                                frame.hold = None;
+                            }
                         }
                         self.held.push_back(one);
                         message = held.pop_front().or_else(|| if enough { None } else { messages.try_recv().ok() });
@@ -3261,7 +3303,7 @@ impl Painter {
                     }
                     // What waited till now came before it, such as the last
                     // frames of the tab before
-                    if !self.held.is_empty() && self.effects_due.is_empty() {
+                    if !self.held.is_empty() && self.effects_due.is_empty() && self.making.is_none() {
                         let mut first = std::mem::take(&mut self.held);
                         first.push_back(one);
                         first.append(&mut held);
@@ -7660,10 +7702,7 @@ impl Painter {
     /// False to stop
     fn handle(&mut self, message: Msg) -> bool {
         match message {
-            Msg::Frame(mut frame) => {
-                self.holds.extend(frame.hold.take());
-                self.frame(*frame)
-            }
+            Msg::Frame(frame) | Msg::Made(frame, _) => self.frame(*frame),
             Msg::Unpark(tab) => {
                 trace(|| format!("{tab} unparked"));
                 let parked = self.parked.len();
@@ -8246,6 +8285,20 @@ impl Painter {
     /// Whether `message` is taken in only once the edit before it is drawn,
     /// as its effects are being waited for (see `effects_due`)
     fn holds_up(&mut self, message: &Msg) -> bool {
+        if let Some((tab, wanted)) = &self.making {
+            // Closed, it's not waited for, nor is what's sent of it drawn
+            if matches!(message, Msg::Closed(closed) if closed == tab) {
+                wanted.store(false, std::sync::atomic::Ordering::Relaxed);
+                self.held.retain(|held| !matches!(held, Msg::Frame(frame) if *frame.tab == **tab));
+                self.making = None;
+                return true;
+            }
+            #[cfg(test)]
+            if matches!(message, Msg::Rest(..)) {
+                return false;
+            }
+            return !matches!(message, Msg::Gpu | Msg::Image(..) | Msg::Shared { .. } | Msg::Failed(..) | Msg::Skipped(..));
+        }
         if self.effects_due.is_empty() {
             return false;
         }
@@ -8394,6 +8447,41 @@ impl Painter {
         }
     }
 
+    /// Has a big whole scene made on another thread, which brings it back as
+    /// `Msg::Made`, where there's one to draw meanwhile. Else it's for this
+    /// one to take in
+    fn makes_ahead(&mut self, mut frame: Frame) -> Option<Frame> {
+        let Some(wake) = &self.gpu.wake else { return Some(frame) };
+        let ahead = frame.ahead.is_none()
+            && frame.header.mode == 0
+            && frame.header.layers.is_empty()
+            && frame.forest().len() >= WHOLE_AHEAD
+            && self.tab.as_deref() == Some(frame.tab.as_str())
+            && self.tree.as_ref().is_some_and(|tree| tree.stands_alone());
+        if !ahead {
+            return Some(frame);
+        }
+        let (wake, last) = (wake.clone(), self.whole_sum);
+        let wanted = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        self.making = Some((frame.tab.as_str().into(), wanted.clone()));
+        super::pool::later(move || {
+            #[cfg(test)]
+            drop(MAKING_HELD.lock());
+            let is_wanted = || wanted.load(std::sync::atomic::Ordering::Relaxed);
+            if !is_wanted() {
+                return;
+            }
+            // Taken in as it came if this fails, by the thread that draws
+            let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let sum = whole_sum(&frame);
+                Ahead { sum, whole: (sum != last && is_wanted()).then(|| WholeScene::of(&frame).ok()).flatten() }
+            }));
+            frame.ahead = Some(made.unwrap_or_default());
+            let _ = wake.send(Msg::Made(Box::new(frame), wanted));
+        });
+        None
+    }
+
     /// A frame of Figma's render tree: the units it changed are drawn
     /// again, the rest kept, as a node that changes is a new node. The view
     /// comes with it, as Figma drew it
@@ -8403,6 +8491,8 @@ impl Painter {
         if self.closed.iter().any(|tab| **tab == *frame.tab) {
             return;
         }
+        let Some(mut frame) = self.makes_ahead(frame) else { return };
+        self.holds.extend(frame.hold.take());
         if self.tab.as_deref() != Some(frame.tab.as_str()) {
             self.settle_units();
         }
@@ -8442,10 +8532,8 @@ impl Painter {
         // A whole scene sent again as it was, as Figma does for a new worker
         // of its own, isn't taken in again, a third of a second of a big one
         // Nor compared where parts of it are drawn apart, which move
-        let whole_sum = (frame.header.mode == 0 && frame.header.layers.is_empty()).then(|| {
-            let (length, sum) = forest_sum(frame.forest(), frame.header.root);
-            (length, frame.header.bg.iter().fold(sum ^ frame.header.checker as u64, |sum, part| sum.rotate_left(7) ^ part.to_bits() as u64))
-        });
+        let ahead = frame.ahead.take().unwrap_or_default();
+        let whole_sum = ahead.sum.or_else(|| whole_sum(&frame));
         let again = whole_sum.is_some() && whole_sum == self.whole_sum && self.tree.is_some();
         let page = self.page_color();
         if again && !restored {
@@ -8469,7 +8557,7 @@ impl Painter {
         }
         let start = Instant::now();
         let roots = tree.roots.clone();
-        let applied = match if again { Ok(Default::default()) } else { tree.apply(&frame) } {
+        let applied = match if again { Ok(Default::default()) } else { tree.apply_made(&frame, ahead.whole) } {
             Ok(applied) => applied,
             Err(error) => {
                 log::warn!("native renderer: frame {} not applied: {error}", frame.header.seq);
@@ -12736,6 +12824,15 @@ struct Parked {
     tab: Arc<str>,
     tree: Tree,
     whole_sum: Option<(usize, u64)>,
+}
+
+/// `forest_sum` of a whole scene with the page's color, but of one that has
+/// parts drawn apart, which move
+fn whole_sum(frame: &Frame) -> Option<(usize, u64)> {
+    (frame.header.mode == 0 && frame.header.layers.is_empty()).then(|| {
+        let (length, sum) = forest_sum(frame.forest(), frame.header.root);
+        (length, frame.header.bg.iter().fold(sum ^ frame.header.checker as u64, |sum, part| sum.rotate_left(7) ^ part.to_bits() as u64))
+    })
 }
 
 /// A whole scene's forest and root, summed, a word at a time, as hashing it
