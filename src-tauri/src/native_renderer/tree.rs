@@ -5157,7 +5157,7 @@ mod tests {
             let ext = clamp.then(|| Box::new(rt::NodeExt { clamp: Some(rt::Rect { x: 0.0, y: 0.0, w: 9.0, h: 9.0 }), ..Default::default() }));
             put(4, Node { op: Op::Blur, child: Some(3), ext, ..Node::default() });
             put(5, Node { op: Op::Group, children: [1, 2, 4].into(), ..Node::default() });
-            tree.look(&Place { id: 5, at: Matrix::default(), clips: [].into() })
+            tree.look(&Place { id: 5, at: Matrix::default(), clips: Clips::of(&[]) })
         };
         let by = |to: Look, from: Look| to.moved(&from).map(|((x, _), _)| x);
         assert_eq!(by(look(23.0, 3.0, false), look(20.0, 0.0, false)), Some(3.0), "all of it");
@@ -5184,7 +5184,7 @@ mod tests {
         put(6, placed(5, [1e30, 0.0, 0.0, 0.0, 1e30, 0.0]));
         put(7, placed(2, [1.0, 0.0, 50.0, 0.0, 1.0, 0.0]));
         tree.roots = vec![3, 4, 6, 7];
-        let units = tree.units();
+        let units = tree.units().0;
         let at: Vec<Rect> = units.iter().map(|unit| unit.bounds).collect();
         assert_eq!(at, [Rect::from_xywh(40.0, -10.0, 30.0, 30.0); 2]);
     }
