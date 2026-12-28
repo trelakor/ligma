@@ -39,14 +39,19 @@ const tell = (type, event = {}) => {
 const timers = [];
 
 const byId = new Map();
+// Whether the page is to be styled and laid out again, and how often that was
+// for where something is, in the middle of a script
+let unstyled = false;
 class Element {
   style = { setProperty() {} };
   dataset = {};
   append(element) {
     if (element.id) byId.set(element.id, element);
+    unstyled = true;
   }
   remove() {
     byId.delete(this.id);
+    unstyled = true;
   }
   querySelector() {
     return null;
@@ -56,6 +61,8 @@ class Element {
   }
   getBoundingClientRect() {
     count("layouts");
+    if (unstyled) count("forced layouts");
+    unstyled = false;
     return { left: 40, top: 40, width: 1600, height: 1000, right: 1640, bottom: 1040 };
   }
 }
@@ -335,7 +342,16 @@ await check("nothing's worked out for a trace unless Ligma traces", async () => 
 });
 await check("the page is styled again only as the canvas moves, not each time the window's said to change size", async () => {
   hook.replace(false);
+  unstyled = false;
+  const forced = counts["forced layouts"] ?? 0;
+  // Figma's worker swapped for a fresh one as Ligma draws, and its canvas
+  hook.workerScene = true;
+  hook.canvasWorker = { _canvasRecoveryRestarts: 0, _canvasRecoveryTimer: null, _canvasRecoveryExhausted: false, _currentState: "started", restartWorker: () => count("workers") };
+  const { now } = performance;
+  performance.now = () => now.call(performance) + 2000;
   hook.replace(true);
+  delete performance.now;
+  is([counts.workers, (counts["forced layouts"] ?? 0) - forced], [1, 0], "laid out again as Ligma takes over");
   const style = byId.get("ligma-native-under");
   let [css, sets] = [style.textContent, 0];
   Object.defineProperty(style, "textContent", { get: () => css, set: (value) => (sets++, (css = value)) });

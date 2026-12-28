@@ -1249,9 +1249,9 @@ onmessage = async (event) => {
   // of the window with the canvas cut out of it took 30 MB of video memory
   const STYLE = "ligma-native-under";
   let watcher = null;
+  let style = null;
   const hole = () => {
     const canvas = document.querySelector(".gpu-view-content canvas") ?? document.querySelector("canvas");
-    const style = document.getElementById(STYLE);
     if (!canvas || !style) return;
     const own = canvas.getBoundingClientRect();
     // What holds the canvas, while it's a canvas Figma's made again and
@@ -1279,16 +1279,26 @@ onmessage = async (event) => {
     // and Ligma has Figma draw by telling it the window's changed size
     if (style.textContent !== css) style.textContent = css;
   };
+  // Again while it's on where Figma's put another canvas in
   const under = (on) => {
-    document.getElementById(STYLE)?.remove();
     watcher?.disconnect();
     watcher = null;
     removeEventListener("resize", hole);
-    if (!on) return;
-    const style = document.createElement("style");
-    style.id = STYLE;
-    document.head.append(style);
-    hole();
+    if (!on) {
+      style?.remove();
+      style = null;
+      return;
+    }
+    if (!style) {
+      // Measured before it's put in, as after it all of the page would be
+      // styled and laid out again for that, 40 ms as a file opens, and once
+      // more as it's told where the canvas is. One that's already in is only
+      // told that by the watcher, once the page has been laid out anyway
+      style = document.createElement("style");
+      style.id = STYLE;
+      hole();
+      document.head.append(style);
+    }
     const canvas = document.querySelector(".gpu-view-content canvas");
     if (canvas) {
       watcher = new ResizeObserver(hole);
