@@ -5996,8 +5996,6 @@ impl Painter {
             None => (vello::Scene::new(), Some("not a tree".to_string()), 0, Vec::new()),
             Some(tree) => {
                 let now = Instant::now();
-                // Dev tools: every unit encoded for the view
-                let fresh = super::switched!("LIGMA_NATIVE_VELLO_FRESH");
                 let (images, units_all) = (&self.images, &self.units);
                 // The units in view, by index, with the fragment each draws,
                 // where there's one of use yet
@@ -6020,29 +6018,27 @@ impl Painter {
                         break;
                     }
                     let key = (unit.slot, unit.section, level);
-                    if !fresh && fragments.get(&key).is_some_and(|encoded| usable(encoded, stamp, true, images, tree)) {
+                    if fragments.get(&key).is_some_and(|encoded| usable(encoded, stamp, true, images, tree)) {
                         shown.push((index, Some(key)));
                         continue;
                     }
-                    if !fresh {
-                        let near = budget.and_then(|_| {
-                            // Those levels finer than the next only where
-                            // they draw little, as zooming out past them
-                            // drew far tiles from tens of megabytes of what
-                            // a level coarser would make in a few
-                            [(level + 1, true), (level + 2, false), (level + 3, false), (level - 1, true), (level - 2, true)]
-                                .into_iter()
-                                .map(|(other, any)| ((unit.slot, unit.section, other), any))
-                                .find(|(other, any)| {
-                                    fragments.get(other).is_some_and(|encoded| {
-                                        usable(encoded, stamp, false, images, tree) && (*any || matches!(&*encoded.made, Ok(fragment) if fragment.scene.encoding().path_data.len() <= STAND_IN_MOST))
-                                    })
+                    let near = budget.and_then(|_| {
+                        // Those levels finer than the next only where
+                        // they draw little, as zooming out past them
+                        // drew far tiles from tens of megabytes of what
+                        // a level coarser would make in a few
+                        [(level + 1, true), (level + 2, false), (level + 3, false), (level - 1, true), (level - 2, true)]
+                            .into_iter()
+                            .map(|(other, any)| ((unit.slot, unit.section, other), any))
+                            .find(|(other, any)| {
+                                fragments.get(other).is_some_and(|encoded| {
+                                    usable(encoded, stamp, false, images, tree) && (*any || matches!(&*encoded.made, Ok(fragment) if fragment.scene.encoding().path_data.len() <= STAND_IN_MOST))
                                 })
-                                .map(|(other, _)| other)
-                        });
-                        let short = fragments.get(&(unit.slot, unit.section, level - 1)).is_some_and(|encoded| usable(encoded, stamp, true, images, tree));
-                        jobs.push((shown.len(), near, short));
-                    }
+                            })
+                            .map(|(other, _)| other)
+                    });
+                    let short = fragments.get(&(unit.slot, unit.section, level - 1)).is_some_and(|encoded| usable(encoded, stamp, true, images, tree));
+                    jobs.push((shown.len(), near, short));
                     shown.push((index, None));
                 }
                 // Standing in from the start, those with a fragment to stand
@@ -6063,7 +6059,7 @@ impl Painter {
                         false
                     });
                 }
-                let drawable = !jobs.is_empty() || fresh;
+                let drawable = !jobs.is_empty();
                 // Encoded by threads at once, each taking the next unit until
                 // there are none
                 let (paths, begun, next, slice) = (&self.vello_paths, Instant::now(), std::sync::atomic::AtomicUsize::new(0), self.slice);
@@ -6203,26 +6199,7 @@ impl Painter {
                         let [l, t, r, b] = [unit.bounds.left * px - left as f32, unit.bounds.top * px - top as f32, unit.bounds.right * px - left as f32, unit.bounds.bottom * px - top as f32].map(f64::from);
                         move |drew: &mut Vec<(vello::kurbo::Rect, String, u32)>| drew[from..].iter_mut().for_each(|(at, ..)| *at = at.intersect(vello::kurbo::Rect::new(l, t, r, b)))
                     };
-                    let Some(key) = key else {
-                        if !fresh {
-                            continue;
-                        }
-                        clip_to(&mut encoder.scene, &mut open, &[]);
-                        encoder.place(place, &post);
-                        let (mut effects, mut scene) = (std::mem::take(&mut encoder.effects), std::mem::take(&mut encoder.scene));
-                        if let Err(why) = encoder.put(&mut plan, &mut effects, scene.encoding_mut(), vello::kurbo::Affine::IDENTITY, whole, 0) {
-                            encoder.failed = Some(why);
-                        }
-                        #[cfg(test)]
-                        shows(&mut encoder.drew);
-                        encoder.scene = scene;
-                        encoder.pictures.clear();
-                        pictures.extend(encoder.drawn.drain(..));
-                        widths.extend(encoder.shown.drain(..));
-                        asked.push(((unit.slot, unit.section), unit.bounds, None, std::mem::take(&mut encoder.asked)));
-                        units += 1;
-                        continue;
-                    };
+                    let Some(key) = key else { continue };
                     let Some(encoded) = fragments.get_mut(&key) else { continue };
                     encoded.used = now;
                     match &mut *encoded.made {
