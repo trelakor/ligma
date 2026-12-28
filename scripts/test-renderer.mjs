@@ -216,7 +216,7 @@ const shares = Array.from({ length: parts }, () => []);
 // How long each takes next to one of Figma's pictures, 1.5 s with a GPU and 4 s
 // without, from what "Longest" said
 const WEIGHTS = software
-  ? [[/^close::seen.*layers/, 120], [/^close::seen.*glass::(glass|glass_settings)::/, 60], [/^close::seen/, 25], [/^shuffled::images/, 10], [/^shuffled::looks/, 50], [/^shuffled::/, 100], [/^close::/, 25], [/^editing::/, 30], [/^rounds::/, 8], [/^lost::/, 5], [/^pieces::.*glass/, 5], [/^figma::glass/, 4], [/^settings::/, 3], [/^memory::/, 2.5]]
+  ? [[/^close::seen.*(layers|groups)/, 75], [/^close::seen/, 55], [/^close::/, 25], [/^shuffled::images/, 10], [/^shuffled::looks/, 60], [/^shuffled::/, 150], [/^editing::/, 40], [/^bursts::/, 30], [/^lost::/, 25], [/^others::/, 20], [/^moving::resized/, 12], [/^memory::/, 11], [/^rounds::/, 8], [/^pieces::.*glass/, 5], [/^figma::(in_patterns|glass_(groups|layers|settings)|glass)::/, 5], [/^figma::(fading|blurs)::/, 4], [/^figma::(glass|dense|faraway|blends|interface)/, 2], [/^settings::/, 3]]
   : [[/^close::deep/, 45], [/^close::seen/, 7], [/^close::/, 25], [/^shuffled::images/, 4], [/^shuffled::/, 20], [/^editing::/, 6], [/^rounds::/, 5], [/^memory::/, 5]];
 const weight = (group) => group.length * (WEIGHTS.find(([which]) => which.test(group[0].slice(PREFIX.length)))?.[1] ?? 1);
 const size = (share) => share.reduce((sum, group) => sum + weight(group), 0);
