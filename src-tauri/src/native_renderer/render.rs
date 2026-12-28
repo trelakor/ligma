@@ -50,7 +50,7 @@ mod pace;
 #[cfg(test)]
 mod visual;
 #[cfg(test)]
-pub(super) use visual::{allocated, bare, made};
+pub(super) use visual::{allocated, bare, made, units_checked};
 
 /// Figma's viewport, from `view()` in page.js
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize, PartialEq)]
@@ -10699,7 +10699,7 @@ impl Painter {
             let (first, last) = if !whole && page && self.units_of == since.of { (since.first, since.last) } else { (0, 0) };
             self.units_of = if page { since.serial } else { 0 };
             #[cfg(test)]
-            if !visual::bare() {
+            if visual::units_checked() {
                 let same = |(unit, old): (&super::tree::TreeUnit, &Unit)| {
                     let place = (old.place.id, old.place.at) == (unit.place.id, unit.place.at) && old.place.clips.shares(&unit.place.clips);
                     let drawn = (old.custom, old.on_page, old.content, old.blends) == (unit.custom, unit.on_page, unit.content, unit.blends || unit.on_page && clear);
@@ -10897,7 +10897,7 @@ impl Painter {
             let same = if in_place { (start, end) } else { (0, 0) };
             self.runs.update(units.len(), |at| units[at].bounds, same.0, same.1);
             #[cfg(test)]
-            if !visual::bare() {
+            if visual::units_checked() {
                 assert!(self.runs.are_of(units.len(), |at| units[at].bounds), "units aren't where they're said to be");
             }
             self.content = self.runs.content();

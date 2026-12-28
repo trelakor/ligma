@@ -288,6 +288,14 @@ pub fn bare() -> bool {
     BARE.load(Ordering::Relaxed)
 }
 
+/// Whether what's kept of the page's units is checked after each edit
+/// against all of them made again, which takes longer than the edit on a big
+/// page: not in the ignored tests, which say how long things take
+pub fn units_checked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    !bare() && *ON.get_or_init(|| !std::env::args().any(|arg| arg == "--ignored" || arg == "--include-ignored"))
+}
+
 /// Each line of the renderer's trace, traced or not, as it's otherwise only
 /// the log that says why Skia draws what Vello should
 pub(super) fn heard(line: String) -> impl FnOnce() -> String {

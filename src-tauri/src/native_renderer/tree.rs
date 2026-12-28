@@ -1848,7 +1848,7 @@ impl Tree {
             }
         }
         #[cfg(test)]
-        let from_nothing = (!super::render::bare()).then(|| self.units_from_nothing(&last));
+        let from_nothing = super::render::units_checked().then(|| self.units_from_nothing(&last));
         let Regrouping { broken, made: Made { twice, serial: of, mut ids, .. }, subtrees, .. } = regrouping;
         let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let resplit = std::mem::take(&mut *self.resplit.lock().unwrap());
