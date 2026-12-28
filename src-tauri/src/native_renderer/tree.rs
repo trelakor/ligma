@@ -5074,9 +5074,10 @@ pub(super) fn image_place(paint: &rt::Paint, w: f32, h: f32) -> Rect {
 /// How wide all of image fill `paint` is in a `w` by `h` node before it's come,
 /// by the size Figma says it has, for one that's cropped or tiled to be asked
 /// for as big as it's needed at once, not again once it has. As big as where
-/// it goes if it doesn't say
+/// it goes if it doesn't say. Figma says it's twice as big as it is, turned as
+/// its file says, which only a tiled one's size goes by
 pub(super) fn image_width(paint: &rt::Paint, w: f32, h: f32) -> f32 {
-    let side = |side: Option<i32>| side.and_then(|side| u32::try_from(side).ok()).filter(|side| *side > 0);
+    let side = |side: Option<i32>| side.and_then(|side| u32::try_from(side).ok()).map(|side| side / 2).filter(|side| *side > 0);
     let original = side(paint.original_image_width).zip(side(paint.original_image_height)).filter(|_| paint.emoji_id.is_none());
     let laid = original.and_then(|original| Some(draw::image_scale(&image_layout(paint, w, h, original)?.0) * original.0 as f32));
     laid.filter(|wide| wide.is_finite() && *wide > 0.0).unwrap_or_else(|| {
@@ -5169,11 +5170,12 @@ mod tests {
                 original_image_height: height,
                 ..Paint::default()
             };
-            let said = paint(Some(size.0), Some(size.1));
+            let told = (size.0 * 2, size.1 * 2);
+            let said = paint(Some(told.0), Some(told.1));
             let (to_node, _) = image_layout(&said, 200.0, 100.0, (size.0 as u32, size.1 as u32)).unwrap();
             let here = draw::image_scale(&to_node) * size.0 as f32;
             assert_eq!(image_width(&said, 200.0, 100.0), here, "{size:?} turned {degrees}");
-            for unsaid in [paint(None, None), paint(Some(0), Some(size.1)), paint(Some(size.0), Some(-1)), paint(Some(size.0), None)] {
+            for unsaid in [paint(None, None), paint(Some(0), Some(told.1)), paint(Some(told.0), Some(-1)), paint(Some(told.0), None)] {
                 assert_eq!(image_width(&unsaid, 200.0, 100.0), 200.0);
             }
         }
