@@ -4249,6 +4249,38 @@ mod tests {
         assert_eq!(said.join().unwrap(), (true, true, true));
     }
 
+    /// The WebView2 started after one ended has longer, as it's to start, but
+    /// not as long as a first
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "starts WebView2, out of sight"]
+    fn gives_up_on_a_webview_the_next_webview2_never_makes() {
+        use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+        let _alone = ENDS_WEBVIEW2.lock().unwrap_or_else(|held| held.into_inner());
+        let app = crate::test_app::build(|_| {});
+        build_window(app.handle(), MAIN, LogicalSize::new(900.0, 700.0), false).unwrap();
+        let handle = app.handle().clone();
+        let said = std::thread::spawn(move || {
+            let browser = browser_of(&handle, MAIN).unwrap();
+            // Open, as WebView2 may have it, it can still be found by its id
+            let _open = unsafe {
+                let open = windows_core::Owned::new(OpenProcess(PROCESS_SYNCHRONIZE, false, browser).unwrap());
+                end(browser);
+                WaitForSingleObject(*open, 5000);
+                std::mem::ManuallyDrop::new(open).0 as usize
+            };
+            let (_answer, answered) = std::sync::mpsc::channel::<()>();
+            let began = Instant::now();
+            let gave_up = make_webview(&handle, || webview2_com::wait_with_pump(answered).map_err(|_| tauri::Error::WebviewNotFound)).is_err();
+            let took = began.elapsed().as_secs();
+            handle.exit(0);
+            (gave_up, took)
+        });
+        app.run_return(|_, _| {});
+        let (gave_up, took) = said.join().unwrap();
+        assert!(gave_up && (25..40).contains(&took), "gave up {gave_up} after {took} s");
+    }
+
     /// Windows webviews are in, in window `MAIN`
     #[cfg(windows)]
     fn holders(app: &AppHandle) -> usize {

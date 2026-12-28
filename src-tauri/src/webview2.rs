@@ -99,6 +99,10 @@ pub static BROWSER: AtomicU32 = AtomicU32::new(0);
 /// without one
 const MAKING: Duration = Duration::from_secs(120);
 
+/// And longest where the WebView2 there was had ended before. The one started
+/// since may end too, which nothing tells of, but has started here before
+const MAKING_AGAIN: Duration = Duration::from_secs(30);
+
 /// And longest once the WebView2 there was has ended, from which an answer
 /// may never come
 const MAKING_AFTER_END: Duration = Duration::from_secs(5);
@@ -106,6 +110,7 @@ const MAKING_AFTER_END: Duration = Duration::from_secs(5);
 /// The webview being made on the main thread
 struct Making {
     since: Instant,
+    most: Duration,
     browser: Option<Owned<HANDLE>>,
     ended: Option<Instant>,
     given_up: bool,
@@ -115,16 +120,20 @@ thread_local! {
     static BEING_MADE: RefCell<Option<Making>> = const { RefCell::new(None) };
 }
 
+fn ended(process: &Owned<HANDLE>) -> bool {
+    unsafe { WaitForSingleObject(**process, 0) == WAIT_OBJECT_0 }
+}
+
 /// Ends the wait for the webview being made once that's taken too long. wry
 /// handles messages till WebView2 answers, and stops with an error at the
 /// one to quit
 unsafe extern "system" fn check_making(_: HWND, _: u32, _: usize, _: u32) {
     BEING_MADE.with_borrow_mut(|making| {
         let Some(making) = making else { return };
-        if making.ended.is_none() && making.browser.as_ref().is_some_and(|browser| unsafe { WaitForSingleObject(**browser, 0) } == WAIT_OBJECT_0) {
+        if making.ended.is_none() && making.browser.as_ref().is_some_and(ended) {
             making.ended = Some(Instant::now());
         }
-        if making.since.elapsed() >= MAKING || making.ended.is_some_and(|at| at.elapsed() >= MAKING_AFTER_END) {
+        if making.since.elapsed() >= making.most || making.ended.is_some_and(|at| at.elapsed() >= MAKING_AFTER_END) {
             making.given_up = true;
             unsafe { PostQuitMessage(0) };
         }
@@ -137,9 +146,12 @@ unsafe extern "system" fn check_making(_: HWND, _: u32, _: usize, _: u32) {
 pub fn make_webview<T: Send>(app: &AppHandle, make: impl FnOnce() -> tauri::Result<T> + Send) -> tauri::Result<T> {
     let (send, receive) = std::sync::mpsc::channel();
     let run: Box<dyn FnOnce() + Send + '_> = Box::new(move || {
-        let browser = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, BROWSER.load(Ordering::Relaxed)) };
-        let browser = browser.ok().map(|browser| unsafe { Owned::new(browser) });
-        BEING_MADE.set(Some(Making { since: Instant::now(), browser, ended: None, given_up: false }));
+        let known = BROWSER.load(Ordering::Relaxed);
+        let browser = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, known) };
+        // One that's ended can still be opened while anything else has it open
+        let browser = browser.ok().map(|browser| unsafe { Owned::new(browser) }).filter(|browser| !ended(browser));
+        let most = if known != 0 && browser.is_none() { MAKING_AGAIN } else { MAKING };
+        BEING_MADE.set(Some(Making { since: Instant::now(), most, browser, ended: None, given_up: false }));
         let timer = unsafe { SetTimer(None, 0, 500, Some(check_making)) };
         let made = make();
         let _ = unsafe { KillTimer(None, timer) };
