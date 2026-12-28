@@ -569,6 +569,13 @@ static APPLIED: Mutex<Option<HashMap<u32, Region>>> = Mutex::new(None);
 /// be, asked with the regions held, as the split may be ended meanwhile,
 /// which unclips it
 fn clip(id: u32, webview: &Webview, region: Option<Region>, still: impl Fn() -> bool) {
+    // In pixels, for one that's the same on a screen of another scale to be
+    // set again
+    #[cfg(windows)]
+    let region = {
+        let factor = if region.is_some() { webview.window().scale_factor().unwrap_or(1.0) } else { 1.0 };
+        region.map(|region| region.scaled(factor))
+    };
     // Held till it's asked for, so two threads' come in the order they're kept
     let mut applied = APPLIED.lock().unwrap();
     let applied = applied.get_or_insert_with(HashMap::new);
@@ -580,10 +587,7 @@ fn clip(id: u32, webview: &Webview, region: Option<Region>, still: impl Fn() -> 
         None => applied.remove(&id),
     };
     #[cfg(windows)]
-    {
-        let factor = webview.window().scale_factor().unwrap_or(1.0);
-        crate::webview2::clip(webview, region.map(|region| region.scaled(factor)));
-    }
+    crate::webview2::clip(webview, region);
     #[cfg(target_os = "macos")]
     crate::wkwebview::clip(webview, region.map(|region| region.rects()));
     #[cfg(target_os = "linux")]

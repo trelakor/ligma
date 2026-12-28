@@ -3518,7 +3518,8 @@ pub fn build_window(app: &AppHandle, label: &str, size: LogicalSize<f64>, visibl
     let handle = app.clone();
     let label = label.to_owned();
     window.on_window_event(move |event| match event {
-        WindowEvent::Resized(_) => {
+        // On a screen of another scale it may be as many pixels as before
+        WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
             crate::preview::hide(&handle);
             layout(&handle);
         }
