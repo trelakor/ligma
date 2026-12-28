@@ -941,7 +941,8 @@ mod tests {
                 const answer = await fetch('/__ligma_native/test/files-back', { method: 'POST', body: JSON.stringify(hashes) }), bytes = new Uint8Array(await answer.arrayBuffer());
                 const took = performance.now() - from; clearInterval(timer);
                 window.all = [answer.status, bytes.length, bytes.length > 0 && [0, bytes.length - 1].map((at) => bytes[at] === last70[at % 70000]).join(), Math.round(took * 10) / 10, Math.round(still * 10) / 10]; }");
-        page.run("read('image70', 70e3); window.last70 = last");
+        // Not given back: a list of 70,000 holds the browser up for 2 s
+        page.run("read('image70', 70e3); window.last70 = last; 0");
         for _ in 0..3 {
             page.run("window.all = null; back(Array(58).fill('image70'))");
             till("window.all?.slice(0, 3)", "[200,4060000,\"true,true\"]");
