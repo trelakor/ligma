@@ -15,7 +15,7 @@ use super::memory::gpu_used;
 use super::shuffled::Random;
 use super::stage::{Look, Stage, DECODED, PACE};
 use super::steady::{cpu_time, threads};
-use super::{check, fail, Set};
+use super::{check, fail, Allow, Set};
 
 const KINDS: [&str; 5] = ["moved", "typed", "recolored", "added", "deleted"];
 const COUNT: usize = 1200;
@@ -306,6 +306,41 @@ fn photos_past_the_room_settle() {
     let mut cards = Cards::new();
     let mut stage = Stage::open(&cards.fixture, true, None);
     settles(test, &mut stage, &mut cards, &[(400, 8.0, 128, [0, 0]), (400, 2.0, 128, [0, 0]), (400, 4.0, 64, [0, 0]), (150, 8.0, 32, [0, 0]), (150, 0.7, 16, [0, 0])]);
+}
+
+/// What a pass has no more time for is left to the next, rather than all it
+/// does going on up to its own most: images taken in, then tiles drawn. The
+/// next doesn't leave it again, and all of it's still drawn, as it is with
+/// time for it
+#[test]
+fn passes_take_on_only_so_much() {
+    struct Back;
+    impl Drop for Back {
+        fn drop(&mut self) {
+            *super::super::PASS_BEGINS_IN_TEST.lock().unwrap_or_else(|held| held.into_inner()) = None;
+        }
+    }
+    let _back = Back;
+    let test = "others::passes_take_on_only_so_much";
+    let cards = Others::new().cards;
+    let look = Others::look();
+    let cut = &super::super::PASSES_CUT;
+    let mut drawn = Vec::new();
+    for begins in [Duration::from_secs(9), Duration::ZERO] {
+        super::close();
+        *super::super::PASS_BEGINS_IN_TEST.lock().unwrap() = Some(begins);
+        let mut stage = Stage::open(&cards.fixture, true, None);
+        cut.iter().for_each(|cut| cut.store(0, Ordering::Relaxed));
+        stage.tab("others").send(&cards.page.clone().whole(), |header| look.put(header));
+        let picture = stage.still();
+        let counts = cut.each_ref().map(|cut| cut.load(Ordering::Relaxed));
+        println!("{test}: beginning more for {begins:?}, {} passes left some to the next, {} took in images and drew, {} left it once more", counts[0], counts[1], counts[2]);
+        drawn.push((counts, picture));
+    }
+    let [(all, one), (few, other)] = &drawn[..] else { unreachable!() };
+    assert!(all[0] == 0 && all[1] > 0 && few[0] > 0 && few[1] == 0 && few[2] == 0, "{test}: {all:?} with time for all, {few:?} with none");
+    // The GPU has a few pixels one off from an opening to the next as it is
+    check(test, other, "with time for all", one, &Allow { most: 1, some: 0, line: 0 });
 }
 
 /// Nor where the levels take longer to be drawn

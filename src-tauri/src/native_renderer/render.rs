@@ -1041,6 +1041,25 @@ const UNFINISHED: &str = "units encoded in part";
 /// are kept and the tile's drawn in a later pass, so a level with thousands
 /// of units new to it, as one far out is, never holds frames back
 const ENCODE_SLICE: Duration = Duration::from_millis(4);
+const ENCODE_LEAST: Duration = Duration::from_millis(1);
+/// How long into a pass more is begun: past it, what's still to be encoded
+/// or drawn, and effects' inputs, are left to the next, as each up to its
+/// own most came to tens of milliseconds together as a page opens, for which
+/// tiles the GPU was done with and changes waited
+const PASS_BEGINS: Duration = Duration::from_millis(4);
+
+fn pass_begins() -> Duration {
+    #[cfg(test)]
+    return PASS_BEGINS_IN_TEST.lock().unwrap().unwrap_or(PASS_BEGINS);
+    #[cfg(not(test))]
+    PASS_BEGINS
+}
+#[cfg(test)]
+static PASS_BEGINS_IN_TEST: std::sync::Mutex<Option<Duration>> = std::sync::Mutex::new(None);
+/// In tests, passes that left something to the next, those that took in
+/// images and drew as well, and those that left it to the next once more
+#[cfg(test)]
+static PASSES_CUT: [std::sync::atomic::AtomicUsize; 3] = [const { std::sync::atomic::AtomicUsize::new(0) }; 3];
 /// In tests, the most units a pass encodes, and how many passes stopped there
 #[cfg(test)]
 static SLICE_IN_TEST: [std::sync::atomic::AtomicUsize; 2] = [std::sync::atomic::AtomicUsize::new(usize::MAX), std::sync::atomic::AtomicUsize::new(0)];
@@ -2616,6 +2635,12 @@ pub struct Painter {
     vello_too_big: Option<Instant>,
     /// Tiles Vello couldn't draw, which Skia draws
     vello_cant: IdMap<TileKey, Cant>,
+    /// When this pass began to do anything, whether it may leave things to
+    /// the next, and whether it has
+    pass_began: Instant,
+    may_cut: bool,
+    cut: bool,
+    filling: bool,
     /// The scene Vello keeps on the GPU, drawn again for each view inside
     /// it at its zoom
     scene_kept: Option<KeptScene>,
@@ -3054,6 +3079,10 @@ impl Painter {
             vello_restarts: Vec::new(),
             vello_too_big: None,
             vello_cant: Default::default(),
+            pass_began: Instant::now(),
+            may_cut: false,
+            cut: false,
+            filling: false,
             scene_kept: None,
             kept_stale: false,
             kept_serial: 0,
@@ -3346,7 +3375,13 @@ impl Painter {
                 self.watch_images(gone);
             }
             self.inputs_took = Duration::ZERO;
-            if self.later_due() {
+            // One that goes on from the last takes in what changed, but does
+            // nothing else first
+            let goes_on = std::mem::take(&mut self.cut);
+            self.pass_began = Instant::now();
+            let mut took_in = false;
+            if !goes_on && self.later_due() {
+                took_in = true;
                 for (key, width) in std::mem::take(&mut self.effects_later) {
                     // Another of these may have asked for it bigger since
                     let width = self.asked.get(&key).copied().unwrap_or(width);
@@ -3378,6 +3413,7 @@ impl Painter {
             };
             let idle = waiting.elapsed();
             let busy = Instant::now();
+            self.pass_began += idle;
             // Changes that take longer to take in than to come had it take
             // them in till they stopped, and none shown till then. So past
             // a while of them, those yet to come wait till those here are
@@ -3397,12 +3433,13 @@ impl Painter {
                 // Images are taken in a few milliseconds' worth a pass, as
                 // a page's worth coming at once would hold up all else
                 let mut on_images = Duration::ZERO;
-                while on_images < IMAGES_A_PASS {
+                while on_images < IMAGES_A_PASS && !goes_on {
                     let Some(image) = self.images_later.pop_front() else { break };
                     let started = Instant::now();
                     self.handle(image);
                     on_images += started.elapsed();
                 }
+                took_in |= !on_images.is_zero();
                 while let Some(one) = message {
                     // It came before all that's held
                     let mut one = match one {
@@ -3445,6 +3482,8 @@ impl Painter {
                         message = held.pop_front();
                         continue;
                     }
+                    // Only woken, there's nothing to take in
+                    took_in |= !matches!(one, Msg::Gpu);
                     // What else comes is handled with the units as of the
                     // frames before it, but for the GPU waking it, the view,
                     // and images, which only mark where they're drawn
@@ -3452,7 +3491,7 @@ impl Painter {
                         self.settle_units();
                     }
                     if matches!(one, Msg::Image(..) | Msg::Shared { .. }) {
-                        if on_images >= IMAGES_A_PASS || !self.images_later.is_empty() {
+                        if goes_on || on_images >= IMAGES_A_PASS || !self.images_later.is_empty() {
                             self.images_later.push_back(one);
                         } else {
                             let started = Instant::now();
@@ -3495,7 +3534,25 @@ impl Painter {
             self.dirty = false;
             self.publish();
             self.only_unseen = false;
-            next = self.fill();
+            // A change is drawn by the pass that takes it in
+            self.may_cut = !goes_on && on_frames.is_zero();
+            next = if took_in && self.is_pass_full() {
+                self.cut = true;
+                Some(Duration::ZERO)
+            } else {
+                self.filling = true;
+                let next = self.fill();
+                self.filling = false;
+                next
+            };
+            #[cfg(test)]
+            {
+                PASSES_CUT[0].fetch_add(self.cut as usize, std::sync::atomic::Ordering::Relaxed);
+                let drew = self.drawn_tiles.back().is_some_and(|drawn| drawn.started >= self.pass_began);
+                let both = drew && on_frames.is_zero() && self.image_came_at >= self.pass_began;
+                PASSES_CUT[1].fetch_add(both as usize, std::sync::atomic::Ordering::Relaxed);
+                PASSES_CUT[2].fetch_add((self.cut && goes_on) as usize, std::sync::atomic::Ordering::Relaxed);
+            }
             // With tiles it's done with meanwhile, there may be more to draw
             if self.settle_drawn() {
                 next = Some(Duration::ZERO);
@@ -4394,7 +4451,7 @@ impl Painter {
         };
         let reach = Rect::from_xywh((ox + x) as f32 / px, (oy + y) as f32 / px, w as f32 / px, h as f32 / px);
         let started = Instant::now();
-        self.slice = Some(ENCODE_SLICE);
+        self.slice = Some(self.encode_slice());
         let mut cant = String::new();
         let mut drawn = None;
         for _ in 0..8 {
@@ -5001,7 +5058,7 @@ impl Painter {
         }
         let vello: Vec<TileKey> = keys.iter().copied().filter(|key| self.vello_cant.get(key).is_none_or(|cant| cant.trying)).collect();
         if !vello.is_empty() {
-            self.slice = Some(ENCODE_SLICE);
+            self.slice = Some(self.encode_slice());
             let drawn = self.vello_tiles(&vello, exact);
             self.slice = None;
             if let Err((key, why)) = drawn {
@@ -6105,6 +6162,11 @@ impl Painter {
                 reused += shown.len() - jobs.len();
                 let finished: usize = worked.iter().map(|(done, ..)| done.len()).sum();
                 // Those made are kept for the pass that draws it
+                let full = self.slice.is_some() && finished > 0 && self.may_cut && self.pass_began.elapsed() >= pass_begins();
+                if finished == jobs.len() && full {
+                    self.cut = true;
+                    encoder.failed = Some(UNFINISHED.into());
+                }
                 if finished < jobs.len() {
                     #[cfg(test)]
                     SLICE_IN_TEST[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -8626,6 +8688,22 @@ impl Painter {
         }
         self.ask(&asked, None);
         (!asked.is_empty()).then(|| soon.filter(|_| !bare).unwrap_or(left))
+    }
+
+    /// Whether what's still to be done waits for the next pass
+    fn is_pass_full(&self) -> bool {
+        self.may_cut && self.pass_began.elapsed() >= pass_begins()
+    }
+
+    /// How long this pass may go on encoding units
+    fn encode_slice(&self) -> Duration {
+        if self.may_cut { ENCODE_SLICE.saturating_sub(self.pass_began.elapsed()).max(ENCODE_LEAST) } else { ENCODE_SLICE }
+    }
+
+    /// How long effects' inputs have taken this pass, or all they may where
+    /// it's drawn for as long as it begins more
+    fn inputs_spent(&self) -> Duration {
+        if self.filling && self.is_pass_full() { INPUTS_A_PASS } else { self.inputs_took }
     }
 
     /// Whether effects put off for others' inputs can go on
@@ -11596,7 +11674,7 @@ impl Painter {
         // A pixel a unit, unless that's more than a GPU texture takes
         let scale = (RENDER_LIMIT as f32 / w.max(h)).min(1.0);
         let (pw, ph) = ((w * scale).ceil().max(1.0) as i32, (h * scale).ceil().max(1.0) as i32);
-        if inputs_full(&self.inputs, (pw * ph * 4) as usize, self.inputs_took, &mut self.effects_later, key, width) {
+        if inputs_full(&self.inputs, (pw * ph * 4) as usize, self.inputs_spent(), &mut self.effects_later, key, width) {
             return;
         }
         // Its own memory, given back as soon as it's read
@@ -11690,7 +11768,7 @@ impl Painter {
         let area = effect.area;
         let scale = (RENDER_LIMIT as f32 / area.width().max(area.height())).min(1.0);
         let (pw, ph) = ((area.width() * scale).ceil().max(1.0) as i32, (area.height() * scale).ceil().max(1.0) as i32);
-        if effect.child.is_some() && inputs_full(&self.inputs, (pw * ph * 4) as usize, self.inputs_took, &mut self.effects_later, key, width) {
+        if effect.child.is_some() && inputs_full(&self.inputs, (pw * ph * 4) as usize, self.inputs_spent(), &mut self.effects_later, key, width) {
             return;
         }
         let mut same = true;
