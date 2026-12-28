@@ -2273,8 +2273,9 @@ const FILE_CHECKS = async (part, parts) => {
   });
   // The tab closed as the file is now, and the file opened again: what's
   // open is cancelled, or ended with `end`, and the file put back as it was
-  // before that, with what Ligma kept as another page's that's gone
-  const reopened = async (end = () => say("Cancel")) => {
+  // before that, with what Ligma kept as another page's that's gone. `since`
+  // is what someone else does before it is
+  const reopened = async (end = () => say("Cancel"), since = () => {}) => {
     const PREFIX = "ligma-unfinished:";
     const ours = () => Object.keys(localStorage).filter((key) => key.startsWith(PREFIX));
     const stored = ours().map((key) => localStorage.getItem(key));
@@ -2283,6 +2284,7 @@ const FILE_CHECKS = async (part, parts) => {
     is(ours(), [], "kept once it's cancelled");
     for (const page of file.pages) page.selection = [];
     for (const [node, was] of nodes) Object.assign(node, was);
+    since();
     stored.forEach((what, i) => localStorage.setItem(`${PREFIX}test:gone:${i}`, what));
     document.dispatchEvent(new Event("visibilitychange"));
     await until(() => !ours().length, "it's never put back");
@@ -2319,6 +2321,30 @@ const FILE_CHECKS = async (part, parts) => {
       is(tree(group), `${name}(${role} 0, source 1)`, `${name} changed`);
       group.remove();
     }
+  });
+  await check("a tab closed with an effect open takes back nothing someone's applied since", async () => {
+    const [page] = file.pages;
+    for (const [id, name, settings, role] of [["repeater", "Repeater", { copies: 2 }, "copy"], ["longShadow", "Long Shadow", { length: 40 }, "made"], ["bitcrush", "Bitcrush", {}, "result"]])
+      for (const again of ["with other settings", "as it was"]) {
+        // The picture's the same layer, so only what's saved tells
+        if (id === "bitcrush" && again === "as it was") continue;
+        const { group, source, layers } = effect(id, name, settings, [role, "source"]);
+        page.selection = [group];
+        await press(`Edit ${name}`);
+        await button((each) => each.textContent === "Cancel", "Cancel");
+        await wait(500);
+        await reopened(undefined, () => {
+          if (again !== "as it was") group.data[id] = JSON.stringify({ ...settings, changed: 1 });
+          if (id === "bitcrush") layers[0].fills = [{ type: "IMAGE", imageHash: "new", visible: true }];
+          else {
+            for (const each of [...group.children]) if (each !== source) each.remove();
+            for (const each of ["new", "newer"]) file.layer(each, group, { data: { "repeater-role": role } });
+          }
+          Object.assign(source, { visible: false });
+        });
+        is([tree(group), layers[0].fills[0].imageHash], id === "bitcrush" ? [`Bitcrush(result 0, source 1 hidden)`, "new"] : [`${name}(source 1 hidden, new, newer)`, undefined], `${name} ${again}`);
+        group.remove();
+      }
   });
   await check("a tab closed once an effect's been given another shape or path has both back where they were", async () => {
     const [page] = file.pages;

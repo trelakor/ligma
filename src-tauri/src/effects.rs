@@ -1776,7 +1776,10 @@ const PAGE_JS: &str = r##"(() => {
   const keepUnfinished = (current, temp = []) => {
     const holder = current.wrap ?? current.group ?? current.source.parent;
     if (!holder) return;
-    current.unfinished ??= { holder: holder.id, wrapped: Boolean(current.wrap), name: holder.name, made: madeIn(holder, current.source).map(({ id }) => id), temp };
+    // Applied again since, by someone else, it's left as they have it
+    const effect = current.group ? effectOf(holder)?.id : undefined;
+    const saved = effect && holder.getSharedPluginData(PLUGIN, effect);
+    current.unfinished ??= { holder: holder.id, wrapped: Boolean(current.wrap), name: holder.name, made: madeIn(holder, current.source).map(({ id }) => id), effect, saved, temp };
     window.__ligmaUnfinished?.keep(current, { ...current.unfinished, layers: current.was, places: current.places });
   };
   const doneUnfinished = (current) => {

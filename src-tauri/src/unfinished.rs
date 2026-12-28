@@ -74,7 +74,7 @@ pub const PAGE_JS: &str = r#"(() => {
   const UPSCALE = ["Put back an image whose upscale wasn't kept when this file was closed", (count) => `Put back ${count} images whose upscales weren't kept when this file was closed`];
   const AGAIN = ["Effects were being made again when this file was closed, change one of them to finish", () => AGAIN[0]];
   // What to say was put back, if anything
-  const putBack = async (figma, { temp = [], model: modelled, upscaled, image, larger, stray, beside, holder: id, wrapped, name, layers, made, places = [] }) => {
+  const putBack = async (figma, { temp = [], model: modelled, upscaled, image, larger, stray, beside, holder: id, wrapped, name, layers, made, effect, saved, places = [] }) => {
     for (const each of temp) (await figma.getNodeByIdAsync(each))?.remove();
     const model = modelled && (await figma.getNodeByIdAsync(modelled));
     const hidden = model && model.getSharedPluginData(PLUGIN, "3d-hidden");
@@ -100,6 +100,10 @@ pub const PAGE_JS: &str = r#"(() => {
     // Its group taken apart or used since, it's been seen to
     if (!holder || (wrapped && holder.getSharedPluginDataKeys(PLUGIN).length)) return null;
     const children = [...holder.children];
+    // As has one that's been applied again since, by someone else or their
+    // Ligma, with what it's made of new or its settings others
+    if (effect && holder.getSharedPluginData(PLUGIN, effect) !== saved) return null;
+    if (made.length && !children.some((child) => made.includes(child.id))) return null;
     for (const { id, visible, fills, width, height, transform } of layers) {
       const node = children.find((child) => child.id === id);
       if (!node) continue;
