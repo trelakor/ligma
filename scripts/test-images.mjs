@@ -760,6 +760,16 @@ const CHECKS = async () => {
     ok(hook.skipped.has(publisher), "not kept to hand over later");
     is(real(bitmap), [1024, 614], "the page's own");
   });
+  await check("one Figma's done with isn't held for its images", async () => {
+    const publishers = Array.from({ length: 5 }, () => {
+      const publisher = new Publisher("gone");
+      publisher._attemptPublish(1, 2, { kind: "pixels", decoded: {} });
+      return new WeakRef(publisher);
+    });
+    const held = () => publishers.filter((publisher) => publisher.deref()).length;
+    for (let i = 0; i < 20 && held(); i++) await wait(20), gc();
+    is(held(), 0, "held");
+  });
   await check("switched to Figma's renderer, it's only given whole images", async () => {
     const early = (await decode(await picture(1500, 900))).bitmap;
     const waiting = copies.publishDecodedImage(0, true, early);

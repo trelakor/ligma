@@ -33,6 +33,35 @@
     return precise + drift;
   };
 
+  // A set that doesn't keep what's in it alive
+  class WeakRefs {
+    refs = new Set();
+    known = new WeakMap();
+    gone = new FinalizationRegistry((ref) => this.refs.delete(ref));
+    get size() {
+      return this.refs.size;
+    }
+    has(value) {
+      return this.refs.has(this.known.get(value));
+    }
+    add(value) {
+      if (this.has(value)) return;
+      const ref = new WeakRef(value);
+      this.known.set(value, ref);
+      this.refs.add(ref);
+      this.gone.register(value, ref);
+    }
+    clear() {
+      this.refs.clear();
+    }
+    *[Symbol.iterator]() {
+      for (const ref of this.refs) {
+        const value = ref.deref();
+        if (value) yield value;
+      }
+    }
+  }
+
   let edits = 0;
   const hook = (window.__ligmaHook = {
     // Ligma draws frames, Figma's worker gets none
@@ -65,8 +94,8 @@
     // hands drawing back (`worker`), or never asks (`HAND_BACK`)
     toWorker: false,
     // Figma's image publishers that left images for its worker undecoded
-    // meanwhile
-    skipped: new Set(),
+    // meanwhile. One Figma's done with has none left to hand over
+    skipped: new WeakRefs(),
     // One given an image made smaller as Ligma handed drawing back has Figma
     // decode it again
     again: (publisher) =>
@@ -942,6 +971,9 @@ onmessage = async (event) => {
   const told = () => {
     try {
       const info = window._fullscreen_?.getViewportInfo?.();
+      // Till Figma's app is there, and on pages without one, asked for at
+      // each frame, where throwing takes many times as long as the rest
+      if (!info) return null;
       for (const name of PLACED) if (typeof info[name] !== "number") return null;
       return info;
     } catch {
