@@ -2475,6 +2475,9 @@ pub struct Painter {
     units: Vec<Unit>,
     /// Where they are, see `units_over`
     runs: super::runs::Runs,
+    /// Which of the tree's units they are, see `tree::Since`, and 0 where
+    /// the page had no color, as what's alone goes by the rest then
+    units_of: u64,
     /// Where there's anything drawn, in units, all `units` cover
     content: Option<Rect>,
     /// By unit, zoom level and whether edges are anti-aliased
@@ -3078,6 +3081,7 @@ impl Painter {
             phase: (0.0, 0.0),
             units: Vec::new(),
             runs: Default::default(),
+            units_of: 0,
             content: None,
             pictures: Default::default(),
             unrecorded: Default::default(),
@@ -10706,11 +10710,14 @@ impl Painter {
     }
 
     /// Notes in `regrouped` and `regroups` the units just made split from
-    /// one of `olds` that draw all it drew the same (see
+    /// one before that draw all it drew the same (see
     /// `TreeUnit::regroups`), `owners` that one's slot for each: where it's
     /// gone, all it's split into new, beside each other where it was among
     /// the rest. What's drawn there is the same, though the units aren't
-    fn regroup(&mut self, olds: &[Unit], owners: &[Option<usize>]) {
+    /// `gone` are those of the units before that aren't as they were, between
+    /// as many at either `end` that are
+    fn regroup(&mut self, gone: &[Unit], ends: (usize, usize), owners: &[Option<usize>]) {
+        let olds: Vec<&Unit> = self.units[..ends.0].iter().chain(gone).chain(&self.units[self.units.len() - ends.1..]).collect();
         let old_at: IdMap<usize, usize> = olds.iter().enumerate().filter(|(_, old)| old.place.is_some() && !old.section).map(|(index, old)| (old.slot, index)).collect();
         let now: IdSet<usize> = self.units.iter().map(|unit| unit.slot).collect();
         // By the slot of the one split, the first and last index of what
@@ -10745,7 +10752,7 @@ impl Painter {
             self.units.iter().zip(owners).filter_map(|(unit, owner)| owner.filter(|owner| blocks.contains_key(owner)).map(|owner| (unit.slot, (owner, self.mark(unit))))).collect();
         let split: Vec<(usize, (u64, Option<u64>, usize))> = blocks
             .iter()
-            .map(|(&owner, &(first, last, _))| (owner, (self.mark(&olds[old_at[&owner]]), self.sharpened.get(&(owner, false)).copied(), last + 1 - first)))
+            .map(|(&owner, &(first, last, _))| (owner, (self.mark(olds[old_at[&owner]]), self.sharpened.get(&(owner, false)).copied(), last + 1 - first)))
             .collect();
         trace(|| format!("  {} units split into {} that draw the same", split.len(), parts.len()));
         self.regrouped.extend(parts);
@@ -10771,10 +10778,12 @@ impl Painter {
             // new and drawn again, so a unit that draws the same as one before
             // keeps being that one
             let olds = std::mem::take(&mut self.units);
-            let tree_units = {
+            let (tree_units, since) = {
                 let _span = super::span::span("tree units");
                 tree.units()
             };
+            let page = self.page_color().is_some();
+            let clear = !page;
             let slot_of = |key: usize| if self.aliases.is_empty() { key } else { self.aliases.get(&key).copied().unwrap_or(key) };
             // Those the same as before at either end, nearly all of a big
             // file's as something small in it is edited, go on as they were,
@@ -10782,8 +10791,24 @@ impl Painter {
             // Not where one of those is known by what one outside is
             let as_was = |(unit, old): &(&super::tree::TreeUnit, &Unit)| unit.regroups.is_none() && !old.section && old.place.is_some() && slot_of(unit.key) == old.slot;
             let whole = self.repeats || self.looks.len() != olds.len();
-            let start = if whole { 0 } else { tree_units.iter().zip(&olds).take_while(as_was).count() };
-            let end = if whole { 0 } else { tree_units[start..].iter().rev().zip(olds[start..].iter().rev()).take_while(as_was).count() };
+            // Of those, the ones the tree left as they were needn't be looked at
+            let (first, last) = if !whole && page && self.units_of == since.of { (since.first, since.last) } else { (0, 0) };
+            self.units_of = if page { since.serial } else { 0 };
+            #[cfg(test)]
+            if !visual::bare() {
+                let same = |(unit, old): (&super::tree::TreeUnit, &Unit)| {
+                    let place = old.place.as_ref().is_some_and(|place| (place.id, place.at) == (unit.place.id, unit.place.at) && place.clips.shares(&unit.place.clips));
+                    let drawn = (old.custom, old.on_page, old.content, old.blends) == (unit.custom, unit.on_page, unit.content, unit.blends || unit.on_page && clear);
+                    as_was(&(unit, old)) && place && drawn && old.alone != old.blends && (old.slot != unit.key || old.bounds == unit.bounds)
+                };
+                assert!(tree_units[..first].iter().zip(&olds).all(same) && tree_units.iter().rev().zip(olds.iter().rev()).take(last).all(same), "units said to be as they were aren't");
+            }
+            #[cfg(test)]
+            super::tree::UNITS_GONE_THROUGH.fetch_add(tree_units.len() - first - last, std::sync::atomic::Ordering::Relaxed);
+            let (between, were) = (&tree_units[first..tree_units.len() - last], &olds[first..olds.len() - last]);
+            let start = if whole { 0 } else { between.iter().zip(were).take_while(as_was).count() };
+            let end = if whole { 0 } else { between[start..].iter().rev().zip(were[start..].iter().rev()).take_while(as_was).count() };
+            let (start, end) = (first + start, last + end);
             let apart = {
                 let was: IdSet<usize> = olds[start..olds.len() - end].iter().map(|old| old.slot).collect();
                 tree_units[start..tree_units.len() - end].iter().all(|unit| {
@@ -10814,16 +10839,13 @@ impl Painter {
             // takes its look too, so it's never an alias after
             let mut was_at: Option<IdMap<usize, Rect>> = None;
             let mut aliases = IdMap::default();
-            let mut units: Vec<Unit> = Vec::with_capacity(tree_units.len());
-            let clear = tree.background().is_none_or(|(color, ..)| color.is_none());
+            let mut units: Vec<Unit> = Vec::with_capacity(middle.len());
             // Over nothing but the page, glass and background blurs are put
             // in place of what's under them, see `Drawer::replaced`
             let made = |unit: &super::tree::TreeUnit, slot: usize, bounds: Rect| {
                 let blends = unit.blends || unit.on_page && clear;
                 Unit { slot, section: false, bounds, custom: unit.custom, alone: !blends, place: Some(unit.place.clone()), blends, on_page: unit.on_page, content: unit.content }
             };
-            let as_before = |(unit, old): (&super::tree::TreeUnit, &Unit)| made(unit, old.slot, if old.slot == unit.key { unit.bounds } else { old.bounds });
-            units.extend(tree_units[..start].iter().zip(&olds).map(as_before));
             // Of each, the slot of the unit before it's split from, see
             // `regroup`, and whether it draws what part of one gone drew
             let mut owners: Vec<Option<usize>> = Vec::with_capacity(middle.len());
@@ -10880,12 +10902,12 @@ impl Painter {
                         }
                         Some((from, _, Some(by))) => {
                             taken.insert(from);
-                            moved.push((units.len(), from, by));
+                            moved.push((start + units.len(), from, by));
                             self.looks.insert(slot, look);
                         }
                         None => {
                             self.looks.insert(slot, look);
-                            new.push(units.len());
+                            new.push(start + units.len());
                         }
                     }
                 }
@@ -10895,7 +10917,36 @@ impl Painter {
                 units.push(made(unit, slot, bounds));
             }
             drop(looks_span);
-            units.extend(tree_units[middle.end..].iter().zip(&olds[olds.len() - end..]).map(as_before));
+            // Those at either end stay where they are, tens of thousands of a
+            // big file's, each with what's new of it
+            let was_many = olds.len();
+            let mut all = olds;
+            let gone = super::tree::put_between(&mut all, start..was_many - end, units);
+            let mut units = all;
+            let (from, tail) = (units.len() - end, tree_units.len() - end);
+            let mut in_place = true;
+            let (first, last) = (first.min(start), last.min(end));
+            for (range, of) in [(first..start, first..start), (from..units.len() - last, tail..tree_units.len() - last)] {
+                for (old, unit) in units[range].iter_mut().zip(&tree_units[of]) {
+                    match &mut old.place {
+                        // What's shared by many is counted by each holding it
+                        Some(place) if place.clips.shares(&unit.place.clips) => (place.id, place.at) = (unit.place.id, unit.place.at),
+                        place => {
+                            #[cfg(test)]
+                            super::tree::UNITS_COPIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            *place = Some(unit.place.clone());
+                        }
+                    }
+                    if old.slot == unit.key {
+                        in_place &= old.bounds == unit.bounds;
+                        old.bounds = unit.bounds;
+                    }
+                    (old.custom, old.on_page, old.content) = (unit.custom, unit.on_page, unit.content);
+                    old.blends = unit.blends || unit.on_page && clear;
+                    old.alone = !old.blends;
+                }
+            }
+            let gone = &gone[..];
             {
                 let _span = super::span::span("drop looks");
                 // The looks of old units none took go, and of keys whose
@@ -10929,19 +10980,23 @@ impl Painter {
                 self.aliases = aliases;
             }
             self.repeats = repeats;
-            self.unmatched = checked.then_some((start, end, olds.len()));
+            self.unmatched = checked.then_some((start, end, was_many));
             self.replaced = Replaced { start, end, units: gone.iter().map(|old| (old.slot, old.bounds)).collect() };
             let alone_span = super::span::span("units alone");
-            let page = self.page_color().is_some();
-            for i in 0..units.len() {
-                if !units[i].alone && !page {
+            for i in 0..if page { 0 } else { units.len() } {
+                if !units[i].alone {
                     let area = units[i].bounds;
                     // Nearest first, as what's under a unit is mostly just below it
                     units[i].alone = !units[..i].iter().rev().any(|lower| Rect::intersects2(&lower.bounds, &area));
                 }
             }
             drop(alone_span);
-            self.runs.update(units.len(), |at| units[at].bounds, 0, 0);
+            let same = if in_place { (start, end) } else { (0, 0) };
+            self.runs.update(units.len(), |at| units[at].bounds, same.0, same.1);
+            #[cfg(test)]
+            if !visual::bare() {
+                assert!(self.runs.are_of(units.len(), |at| units[at].bounds), "units aren't where they're said to be");
+            }
             self.content = self.runs.content();
             self.units = units;
             self.take_moved(gone, &moved);
@@ -10952,12 +11007,13 @@ impl Painter {
             }
             if owners.iter().any(Option::is_some) {
                 let owners: Vec<Option<usize>> = std::iter::repeat_n(None, start).chain(owners).chain(std::iter::repeat_n(None, end)).collect();
-                self.regroup(&olds, &owners);
+                self.regroup(gone, (start, end), &owners);
             }
             self.regroups_checked = checked;
             return;
         }
         self.unmatched = None;
+        self.units_of = 0;
         self.replaced = Replaced { start: 0, end: 0, units: self.units.iter().map(|unit| (unit.slot, unit.bounds)).collect() };
         let mut units = Vec::new();
         fn add(scene: &Scene, slot: usize, units: &mut Vec<Unit>) {

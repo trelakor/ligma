@@ -21,7 +21,7 @@ use super::super::super::clocks::{THREADS, THREADS_BEGUN};
 use super::super::super::present::{CHANGES_SHOWN, HANDED_OVER, SHOWN};
 use super::super::super::rt::Value;
 use super::super::super::span::{Timed, PASSES};
-use super::super::super::tree::{HASHED_ALONE, TOLD_APART};
+use super::super::super::tree::{HASHED_ALONE, TOLD_APART, UNITS_CHANGED, UNITS_COPIED, UNITS_GONE_THROUGH};
 use super::super::super::validation::EXPECTED;
 use super::super::{Counted, Painter, COUNTED, EDITS_LAST, FRAGMENTS_KEPT, FRAMES_FOR_DRAWING, MAKING_HELD, TILES_DRAWN, UNITS_LOOKED_AT, WHOLE_AHEAD, WORK};
 use super::memory::gpu_used;
@@ -824,6 +824,40 @@ fn a_faded_or_blurred_frame_isnt_encoded_again() {
     for name in ["opacity", "blur"] {
         let [.., encoded, _] = work_of(name, 20);
         assert_eq!(encoded, 0, "units encoded for each step of {name}");
+    }
+}
+
+/// Every unit of the page was copied three times for each step, and gone
+/// through as often, though all but a few stay where they are: those of the
+/// frame that's changed are made again, and matched where they're moved
+#[test]
+fn an_edit_leaves_units_where_they_are() {
+    super::close();
+    let (fixture, scene) = small();
+    let mut stage = Stage::open(&fixture, true, None);
+    for (mut page, edit) in edits(&scene, "", 20) {
+        stage.tab(edit.name).send(&page.whole(), |header| scene.look.put(header));
+        stage.still();
+        let units = stage.sizes().iter().find(|(name, _)| *name == "units").unwrap().1;
+        for (what, frames) in [("begun", &edit.first), ("steps", &edit.steps), ("undone and redone", &edit.turns)] {
+            let before = [&UNITS_COPIED, &UNITS_GONE_THROUGH, &UNITS_CHANGED].map(|count| count.load(Ordering::SeqCst));
+            for frame in frames {
+                stage.send(frame, |header| scene.look.put(header));
+                stage.rest(Till::Shown);
+            }
+            let after = [&UNITS_COPIED, &UNITS_GONE_THROUGH, &UNITS_CHANGED].map(|count| count.load(Ordering::SeqCst));
+            let [copied, through, changed] = std::array::from_fn(|at| (after[at] - before[at]) / frames.len().max(1));
+            // Three times over those changed, and those of the frame it's in,
+            // or of all it's between where what changes is far apart
+            let around = match (edit.name, what) {
+                ("a component's copies" | "delete and paste", _) | ("reorder", "undone and redone") => units * 3,
+                ("drag a layer" | "type" | "drag a frame" | "reorder", _) => units / 3,
+                _ => 8,
+            };
+            let most = changed * 3 + around;
+            println!("{}, {what}: of {units} units {changed} changed, {copied} copied and {through} gone through each time", edit.name);
+            assert!(copied == 0 && through <= most, "{}, {what}: of {units} units {copied} copied and {through} gone through each time", edit.name);
+        }
     }
 }
 

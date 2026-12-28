@@ -476,8 +476,33 @@ pub(super) struct Info {
 pub struct Place {
     pub id: u32,
     pub at: Matrix,
-    /// What it's clipped to, shared by those in the same clips
-    pub clips: Arc<[Clip]>,
+    pub clips: Clips,
+}
+
+/// What a unit's clipped to, shared by those in the same clips. Nothing's
+/// counted for one in none, as tens of thousands of a big file's are
+#[derive(Clone, Default)]
+pub struct Clips(Option<Arc<[Clip]>>);
+
+impl Clips {
+    fn of(clips: &[Clip]) -> Self {
+        Clips((!clips.is_empty()).then(|| clips.into()))
+    }
+
+    /// Whether `other`'s are these, not only the same
+    pub fn shares(&self, other: &Clips) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        }
+    }
+}
+
+impl std::ops::Deref for Clips {
+    type Target = [Clip];
+    fn deref(&self) -> &[Clip] {
+        self.0.as_deref().unwrap_or_default()
+    }
 }
 
 /// A clip units are drawn in: the fill node whose outline it is, where it's
@@ -602,7 +627,7 @@ struct Regrouping<'a> {
     owned: usize,
     keys: Vec<u64>,
     /// The clips units are made in now, once a unit's made in them
-    shared: Option<Arc<[Clip]>>,
+    shared: Option<Clips>,
 }
 
 /// What `Tree::units` made last of each subtree split into units, by its
@@ -611,10 +636,15 @@ struct Regrouping<'a> {
 /// milliseconds each frame of an edit
 #[derive(Default)]
 struct Made {
+    /// The node each of `units` is of, apart from them, as they're all looked
+    /// through for the few an edit lets go of
+    ids: Vec<u32>,
     /// The units made, before those drawn twice were told apart, and
     /// whether any were
     units: Arc<Vec<TreeUnit>>,
     twice: bool,
+    /// See `Since`
+    serial: u64,
     subtrees: IdMap<u64, Subtree>,
     /// Nodes let go of since whose units `resplit` has the parts of
     noted: rt::IdSet<u32>,
@@ -624,6 +654,137 @@ struct Made {
 /// either end
 #[cfg(test)]
 pub static TOLD_APART: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// How the units made, `serial`, are as those made before them, `of`
+pub struct Since {
+    pub of: u64,
+    pub serial: u64,
+    /// How many of the first are the very same, and of the last
+    pub first: usize,
+    pub last: usize,
+}
+
+/// Units as they're made, among those made before
+#[derive(Default)]
+struct Making {
+    /// `Made::units`
+    was: Vec<TreeUnit>,
+    new: Vec<TreeUnit>,
+    parts: Vec<Part>,
+    len: usize,
+}
+
+enum Part {
+    /// Of `Making::was`, none of them twice
+    Was(std::ops::Range<usize>),
+    /// So many more of `Making::new`
+    New(usize),
+}
+
+impl Making {
+    fn push(&mut self, unit: TreeUnit) {
+        self.new.push(unit);
+        self.len += 1;
+        match self.parts.last_mut() {
+            Some(Part::New(many)) => *many += 1,
+            _ => self.parts.push(Part::New(1)),
+        }
+    }
+
+    fn again(&mut self, units: std::ops::Range<usize>) {
+        self.len += units.len();
+        match self.parts.last_mut() {
+            _ if units.is_empty() => {}
+            Some(Part::Was(before)) if before.end == units.start => before.end = units.end,
+            _ => self.parts.push(Part::Was(units)),
+        }
+    }
+
+    /// How many of the first units made before are the first still, how many
+    /// of the last the last, and those between them now, which are taken.
+    /// Those made again as they were are too, as what's too small to be made
+    /// again only where it changes is, which would leave few at either end
+    fn between(&mut self) -> (usize, usize, Vec<TreeUnit>) {
+        let mut parts = std::collections::VecDeque::from(std::mem::take(&mut self.parts));
+        let mut new = std::collections::VecDeque::from(std::mem::take(&mut self.new));
+        let (mut first, mut last) = (0, 0);
+        while let Some(part) = parts.front_mut() {
+            match part {
+                Part::Was(units) if units.start == first => first = units.end,
+                Part::New(many) => {
+                    let same = new.iter().take(*many).zip(&self.was[first..]).take_while(|(new, was)| new.same(was)).count();
+                    new.drain(..same);
+                    first += same;
+                    *many -= same;
+                    if *many > 0 {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+            parts.pop_front();
+        }
+        while let Some(part) = parts.back_mut() {
+            let end = self.was.len() - last;
+            match part {
+                Part::Was(units) if units.end == end && units.start >= first => last += units.len(),
+                Part::New(many) => {
+                    let same = new.iter().rev().take(*many).zip(self.was[first..end].iter().rev()).take_while(|(new, was)| new.same(was)).count();
+                    new.truncate(new.len() - same);
+                    last += same;
+                    *many -= same;
+                    if *many > 0 {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+            parts.pop_back();
+        }
+        let mut between = Vec::with_capacity(self.len - first - last);
+        for part in parts {
+            match part {
+                Part::Was(units) => between.extend_from_slice(&self.was[units]),
+                Part::New(many) => between.extend(new.drain(..many)),
+            }
+        }
+        (first, last, between)
+    }
+}
+
+impl TreeUnit {
+    /// Whether it draws just what `was` did, for `was` to stay
+    fn same(&self, was: &TreeUnit) -> bool {
+        let of = |unit: &TreeUnit| (unit.key, unit.place.id, unit.place.at, unit.bounds, unit.blends, unit.on_page, unit.custom, unit.content);
+        of(self) == of(was) && self.regroups.is_none() && was.regroups.is_none() && self.place.clips[..] == was.place.clips[..]
+    }
+}
+
+/// Puts `new` in place of those at `at` in `all`, which are returned, with
+/// little more room than that takes, as there are tens of thousands
+pub(super) fn put_between<T>(all: &mut Vec<T>, at: std::ops::Range<usize>, new: Vec<T>) -> Vec<T> {
+    let many = all.len() - at.len() + new.len();
+    if many > all.capacity() {
+        all.reserve_exact(many + many / 16 - all.len());
+    }
+    let gone = all.splice(at, new).collect();
+    if all.capacity() / 2 > many {
+        all.shrink_to(many + many / 16);
+    }
+    gone
+}
+
+/// Units made or looked at to know those that are as they were, and those
+/// copied, for those holding them before to go on doing so
+#[cfg(test)]
+pub static UNITS_GONE_THROUGH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Of the units made, those there were none like before
+#[cfg(test)]
+pub static UNITS_CHANGED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+pub static UNITS_COPIED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// A subtree as it was split, and the units it made in `Made::units`
 struct Subtree {
@@ -1259,8 +1420,9 @@ impl Tree {
     fn note_parts(&mut self, released: &[u32]) {
         let released: rt::IdSet<u32> = released.iter().copied().collect();
         let made = self.made.get_mut().unwrap();
-        let of = |unit: &&TreeUnit| released.contains(&unit.place.id) && !made.noted.contains(&unit.place.id);
-        let roots: Vec<(u32, Matrix, Arc<[Clip]>)> = made.units.iter().filter(of).map(|unit| (unit.place.id, unit.place.at, unit.place.clips.clone())).collect();
+        let of = |id: &u32| released.contains(id) && !made.noted.contains(id);
+        let roots: Vec<(u32, Matrix, Clips)> =
+            made.ids.iter().enumerate().filter(|(_, id)| of(id)).map(|(index, _)| &made.units[index].place).map(|place| (place.id, place.at, place.clips.clone())).collect();
         if roots.is_empty() {
             return;
         }
@@ -1642,11 +1804,16 @@ impl Tree {
         (*path.outline).clone()
     }
 
-    /// The units to draw tiles from, bottom first
-    pub fn units(&self) -> Arc<Vec<TreeUnit>> {
-        let mut out = Vec::new();
+    /// The units to draw tiles from, bottom first, and which of them are as
+    /// they were
+    pub fn units(&self) -> (Arc<Vec<TreeUnit>>, Since) {
         let last = std::mem::take(&mut *self.last_units.lock().unwrap());
-        let made = std::mem::take(&mut *self.made.lock().unwrap());
+        let mut made = std::mem::take(&mut *self.made.lock().unwrap());
+        #[cfg(test)]
+        if Arc::strong_count(&made.units) > 1 {
+            UNITS_COPIED.fetch_add(made.units.len(), std::sync::atomic::Ordering::Relaxed);
+        }
+        let mut out = Making { was: Arc::unwrap_or_clone(std::mem::take(&mut made.units)), ..Default::default() };
         let mut regrouping = Regrouping { last: &last, broken: Default::default(), made, subtrees: IdMap::default(), hot: 0, owned: 0, keys: Vec::new(), shared: None };
         if !self.roots.is_empty() {
             let mut places = self.hot_places.lock().unwrap();
@@ -1658,38 +1825,65 @@ impl Tree {
                 self.expand(root, index as u64, &mut places, Matrix::default(), &mut Vec::new(), 0, None, &mut regrouping, &mut out);
             }
         }
-        let Regrouping { broken, made: was, subtrees, .. } = regrouping;
+        #[cfg(test)]
+        let from_nothing = (!super::render::bare()).then(|| self.units_from_nothing(&last));
+        let Regrouping { broken, made: Made { twice, serial: of, mut ids, .. }, subtrees, .. } = regrouping;
+        let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let resplit = std::mem::take(&mut *self.resplit.lock().unwrap());
         if !broken.is_empty() {
-            for unit in out.iter_mut().filter(|unit| unit.regroups.is_some_and(|key| broken.contains(&key))) {
+            for unit in out.new.iter_mut().filter(|unit| unit.regroups.is_some_and(|key| broken.contains(&key))) {
                 unit.regroups = None;
             }
         }
+        // Those made before at either end stay where they are, and only
+        // those between are put in place of what was there
+        #[cfg(test)]
+        UNITS_GONE_THROUGH.fetch_add(out.new.len(), std::sync::atomic::Ordering::Relaxed);
+        let (first, end_first, between) = out.between();
+        #[cfg(test)]
+        UNITS_GONE_THROUGH.fetch_add(between.len(), std::sync::atomic::Ordering::Relaxed);
+        let mut out = out.was;
+        #[cfg(test)]
+        UNITS_CHANGED.fetch_add(between.iter().filter(|unit| !last.contains_key(&(unit.key as u64))).count(), std::sync::atomic::Ordering::Relaxed);
         // Those the same as before at either end keep their keys, which is
         // nearly all of a big file's as something small in it is edited
         let mut keys = last;
-        let (start, end) = match was.twice || keys.len() != was.units.len() {
+        let (start, end) = match twice || keys.len() != out.len() {
             true => (0, 0),
             false => {
-                let start = was.units.iter().zip(&out).take_while(|(was, now)| was.key == now.key).count();
-                (start, was.units[start..].iter().rev().zip(out[start..].iter().rev()).take_while(|(was, now)| was.key == now.key).count())
+                let was = &out[first..out.len() - end_first];
+                let start = was.iter().zip(&between).take_while(|(was, now)| was.key == now.key).count();
+                let end = was[start..].iter().rev().zip(between[start..].iter().rev()).take_while(|(was, now)| was.key == now.key).count();
+                (first + start, end_first + end)
             }
         };
         if (start, end) == (0, 0) {
             // In the room the keys before took, unless that's far more
+            let many = first + between.len() + end_first;
             keys.clear();
-            if keys.capacity() / 4 > out.len() {
-                keys.shrink_to(out.len());
+            if keys.capacity() / 4 > many {
+                keys.shrink_to(many);
             }
-            keys.reserve(out.len());
+            keys.reserve(many);
         } else {
-            for unit in &was.units[start..was.units.len() - end] {
+            for unit in &out[start..out.len() - end] {
                 keys.remove(&(unit.key as u64));
+            }
+        }
+        let replaced = first..out.len() - end_first;
+        put_between(&mut ids, replaced.clone(), between.iter().map(|unit| unit.place.id).collect());
+        put_between(&mut out, replaced, between);
+        #[cfg(test)]
+        if let Some(from_nothing) = from_nothing {
+            assert!(ids.iter().copied().eq(out.iter().map(|unit| unit.place.id)), "units aren't of the nodes noted");
+            let what = |unit: &TreeUnit| format!("{:?}", (unit.key, unit.place.id, unit.place.at, &unit.place.clips[..], unit.bounds, unit.blends, unit.on_page, unit.custom, unit.regroups, unit.content));
+            assert_eq!(out.len(), from_nothing.len(), "units aren't as many as made from nothing");
+            for (index, (unit, other)) in out.iter().zip(&from_nothing).enumerate() {
+                assert_eq!(what(unit), what(other), "unit {index} of {} isn't as made from nothing, {first} and {end_first} left at the ends", out.len());
             }
         }
         #[cfg(test)]
         TOLD_APART.fetch_add(out.len() - start - end, std::sync::atomic::Ordering::Relaxed);
-        drop(was);
         let middle = start..out.len() - end;
         let mut same = false;
         for unit in &mut out[middle.clone()] {
@@ -1697,12 +1891,14 @@ impl Tree {
             same |= keys.insert(unit.key as u64, unit.key).is_some();
         }
         if !same {
+            // All were looked at again where none stayed
+            let (first, last) = if (start, end) == (0, 0) { (0, 0) } else { (first, end_first) };
             let out = Arc::new(out);
-            *self.made.lock().unwrap() = Made { units: out.clone(), twice: false, subtrees, noted: Default::default() };
+            *self.made.lock().unwrap() = Made { ids, units: out.clone(), twice: false, serial, subtrees, noted: Default::default() };
             *self.last_units.lock().unwrap() = keys;
-            return out;
+            return (out, Since { of, serial, first, last });
         }
-        *self.made.lock().unwrap() = Made { units: Arc::new(out.clone()), twice: true, subtrees, noted: Default::default() };
+        *self.made.lock().unwrap() = Made { ids, units: Arc::new(out.clone()), twice: true, serial, subtrees, noted: Default::default() };
         // The same drawn twice in the same place is two units, for either
         // to go on its own: those after the first, told apart by how many
         // came before them
@@ -1725,7 +1921,22 @@ impl Tree {
         }
         keys.retain(|key, _| !twice.contains_key(key));
         *self.last_units.lock().unwrap() = keys;
-        Arc::new(out)
+        (Arc::new(out), Since { of, serial, first: 0, last: 0 })
+    }
+
+    /// The units as `units` makes them where it's made none before, but for
+    /// what tells those drawn twice apart, `last` the keys of those before
+    #[cfg(test)]
+    fn units_from_nothing(&self, last: &IdMap<u64, usize>) -> Vec<TreeUnit> {
+        let (mut out, mut places) = (Making::default(), self.hot_places.lock().unwrap().clone());
+        let mut regrouping = Regrouping { last, broken: Default::default(), made: Made::default(), subtrees: IdMap::default(), hot: 0, owned: 0, keys: Vec::new(), shared: None };
+        for (index, &root) in self.roots.iter().enumerate() {
+            self.expand(root, index as u64, &mut places, Matrix::default(), &mut Vec::new(), 0, None, &mut regrouping, &mut out);
+        }
+        for unit in out.new.iter_mut().filter(|unit| unit.regroups.is_some_and(|key| regrouping.broken.contains(&key))) {
+            unit.regroups = None;
+        }
+        out.new
     }
 
     /// What a unit of node `id` drawn with `at` inside `clips` is known by
@@ -1759,7 +1970,7 @@ impl Tree {
         depth: u8,
         owner: Option<usize>,
         regrouping: &mut Regrouping,
-        out: &mut Vec<TreeUnit>,
+        out: &mut Making,
     ) {
         let Some(node) = self.forest.get(id) else {
             return;
@@ -1787,19 +1998,19 @@ impl Tree {
         let same_clips = |was: &[(u32, [u32; 9], u64, bool)]| was.len() == clips.len() && was.iter().zip(clips.iter()).all(|((fill, at, content, alone), (now, m, now_alone))| fill == now && *at == bits(m) && *content == self.content(*now) && alone == now_alone);
         if let Some(was) = regrouping.made.subtrees.remove(&place) {
             if was.id == id && was.content == content && was.depth == depth && was.at == bits(&at) && same_clips(&was.clips) && !was.keys.iter().any(|key| regrouping.last.contains_key(key)) {
-                let start = out.len();
-                out.extend_from_slice(&regrouping.made.units[was.units.clone()]);
+                let start = out.len;
+                out.again(was.units.clone());
                 regrouping.keys.extend_from_slice(&was.keys);
-                regrouping.subtrees.insert(place, Subtree { units: start..out.len(), ..was });
+                regrouping.subtrees.insert(place, Subtree { units: start..out.len, ..was });
                 return;
             }
         }
-        let (start, hot_before, owned_before, keys_before) = (out.len(), regrouping.hot, regrouping.owned, regrouping.keys.len());
+        let (start, hot_before, owned_before, keys_before) = (out.len, regrouping.hot, regrouping.owned, regrouping.keys.len());
         self.split(id, node, info, big, hot, place, places, at, clips, depth, owner, regrouping, out);
         if regrouping.hot == hot_before && regrouping.owned == owned_before {
             let clips = clips.iter().map(|(fill, m, alone)| (*fill, bits(m), self.content(*fill), *alone)).collect();
             let keys = regrouping.keys[keys_before..].to_vec();
-            regrouping.subtrees.insert(place, Subtree { id, content, depth, at: bits(&at), clips, units: start..out.len(), keys });
+            regrouping.subtrees.insert(place, Subtree { id, content, depth, at: bits(&at), clips, units: start..out.len, keys });
         }
     }
 
@@ -1820,7 +2031,7 @@ impl Tree {
         depth: u8,
         owner: Option<usize>,
         regrouping: &mut Regrouping,
-        out: &mut Vec<TreeUnit>,
+        out: &mut Making,
     ) {
         let inner = |index: u64| {
             let mut hasher = rt::Mixer::new();
@@ -1910,7 +2121,7 @@ impl Tree {
                 return;
             }
         }
-        let shared = regrouping.shared.get_or_insert_with(|| clips.as_slice().into()).clone();
+        let shared = regrouping.shared.get_or_insert_with(|| Clips::of(clips)).clone();
         out.push(TreeUnit {
             key: self.key_of(id, &at, clips) as usize,
             place: Place { id, at, clips: shared },

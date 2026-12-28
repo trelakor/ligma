@@ -1542,7 +1542,7 @@ fn scene() {
     drop(frame);
     say("without the frame");
     let began = Instant::now();
-    let units = tree.units();
+    let units = tree.units().0;
     println!("heap: {} units after {:.0} ms", units.len(), began.elapsed().as_secs_f64() * 1000.0);
     say("units");
     let mut seen = vec![("the tree and units".to_string(), now())];
@@ -1606,7 +1606,7 @@ fn decoding() {
             let (had, paths) = (Default::default(), Paths::default());
             let mut encoder = Encoder::worker(&tree, &had, &paths, true, 4000, 4000);
             encoder.px = Some(2f32.powi(level));
-            drawn = tree.units().iter().map(|unit| encoder.fragment(&unit.place, (unit.bounds.left, unit.bounds.top), level)).collect::<Vec<_>>();
+            drawn = tree.units().0.iter().map(|unit| encoder.fragment(&unit.place, (unit.bounds.left, unit.bounds.top), level)).collect::<Vec<_>>();
         }
         let took: Duration = threads.into_iter().map(|thread| thread.join().unwrap()).sum();
         stop.store(true, Ordering::Relaxed);

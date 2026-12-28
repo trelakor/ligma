@@ -2794,7 +2794,7 @@ fn paths_held_once() {
         let mut tree = Tree::new(Schema::current());
         tree.apply(&frame).unwrap();
         let scene = HEAP.get() - before;
-        let units = tree.units();
+        let units = tree.units().0;
         let before = HEAP.get();
         let mut encoder = Encoder::worker(&tree, &images, &paths, true, 4000, 4000);
         encoder.px = Some(1.0);
