@@ -377,26 +377,30 @@ const left = figma.root.children.filter((page) => page.name.startsWith(%s)).leng
 return left || wrong.length ? `${left} of its pages left, ${wrong.join(", ")}` : null;
 """
 
-# What's left of a layer held from an API that a plugin's run has put another
-# in place of, and of what's been asked of it. Only looks
+# A layer held as Ligma's scripts do while a plugin's run puts another API in
+# place of the one it's from, and what's been asked of it. Only looks
 RENEWED = r"""
+if (!window.__ligmaFigma) return { absent: true };
 const host = (%s)();
 if (!host?.isConsole()) return null;
 const had = window.figma;
-const page = had.currentPage;
+const figma = window.__ligmaFigma();
+const page = figma.currentPage;
 const node = page.children[0] ?? page;
+const { id } = node;
 const small = { format: "PNG", constraint: { type: "WIDTH", value: 16 } };
 const outcome = (what) => {
   let asked;
   try { asked = what(); } catch (error) { asked = Promise.reject(error); }
-  return Promise.race([asked.then(() => "answered", (error) => "threw " + String(error?.message ?? error).slice(0, 80)), new Promise((done) => setTimeout(done, 3000, "never answered"))]);
+  return Promise.race([asked.then(() => "answered", (error) => "threw " + String(error?.message ?? error).slice(0, 80)), new Promise((done) => setTimeout(done, 10000, "never answered"))]);
 };
 const under = outcome(() => node.exportAsync(small));
 host.close();
 host.reset();
-const read = () => { try { return node.id && node.type && node.removed === false ? "answered" : "wrong"; } catch (error) { return "threw " + String(error?.message ?? error).slice(0, 80); } };
-const [asked, picture, found, fresh] = await Promise.all([under, outcome(() => node.exportAsync(small)), outcome(() => had.getNodeByIdAsync(node.id)), outcome(() => window.figma.getNodeByIdAsync(node.id))]);
-return { another: window.figma !== had, "its picture, asked for before": asked, "after": picture, "a layer by its ID": found, "of the new one": fresh, "read": read() };
+const read = outcome(async () => { if (node.id !== id || !node.type || node.removed !== false) throw new Error("read wrong"); });
+const same = outcome(async () => { if ((page.children[0] ?? page) !== node || figma.getNodeById(id) !== node) throw new Error("another object"); });
+const [asked, picture, found, was, kept] = await Promise.all([under, outcome(() => node.exportAsync(small)), outcome(() => figma.getNodeByIdAsync(id)), read, same]);
+return { another: window.figma !== had, "its picture, asked for before": asked, "after": picture, "a layer by its ID": found, "read": was, "the same layer": kept };
 """
 
 was = next((t[0] for t in tabs() if t[2]), None)
@@ -505,8 +509,9 @@ finally:
         # Last, as what's above holds layers itself
         try:
             source = open(os.path.join(os.path.dirname(os.path.abspath(cdp.__file__)), "../../src-tauri/src/plugins.rs"), encoding="utf8").read()
-            told("a layer held while a plugin's run", None, short(page.eval(RENEWED % re.search(r'const FIND_HOST_JS: &str = r#"(.*?)"#;', source, re.S)[1])))
-        except Exception as error: told("a layer held while a plugin's run", None, f"{type(error).__name__}")
+            r = page.eval(RENEWED % re.search(r'const FIND_HOST_JS: &str = r#"(.*?)"#;', source, re.S)[1])
+            told("a layer held while a plugin's run", None if not r or "absent" in r else all(value in (True, "answered") for value in r.values()), "not in this build" if r and "absent" in r else short(r))
+        except Exception as error: told("a layer held while a plugin's run", False, f"{type(error).__name__}")
         # Saved before it's closed
         time.sleep(4)
         # Without what was added, as Ligma has it
