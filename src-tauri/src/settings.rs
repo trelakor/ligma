@@ -336,7 +336,12 @@ pub fn load(app: &AppHandle) -> Settings {
     };
     let path = dir.join("settings.json");
     let settings = match std::fs::read_to_string(&path) {
-        Ok(json) => serde_json::from_str(&json).unwrap_or_default(),
+        Ok(json) => read(&json),
+        // There, but not to be read now: not written over
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            log::warn!("Couldn't read the settings: {error}");
+            Settings::default()
+        }
         Err(_) => {
             let settings = Settings::default();
             let _ = std::fs::create_dir_all(&dir);
@@ -346,6 +351,16 @@ pub fn load(app: &AppHandle) -> Settings {
     };
     app.manage(Current(Mutex::new(settings.clone())));
     settings
+}
+
+/// The settings in `json`, each it can't take left at its default, as one
+/// from a newer Ligma, rather than all of them
+fn read(json: &str) -> Settings {
+    serde_json::from_str(json).unwrap_or_else(|error| {
+        log::warn!("Couldn't read all of the settings: {error}");
+        let all: serde_json::Map<String, serde_json::Value> = serde_json::from_str(json).unwrap_or_default();
+        all.into_iter().fold(Settings::default(), |settings, one| merged(&settings, [one].into_iter().collect()).unwrap_or(settings))
+    })
 }
 
 fn save(app: &AppHandle, settings: &Settings) -> Result<(), String> {
@@ -669,5 +684,13 @@ mod tests {
     #[test]
     fn merged_turns_down_a_wrong_value() {
         assert!(merged(&Settings::default(), changes(serde_json::json!({ "threeD": "yes" }))).is_err());
+    }
+
+    /// As a newer Ligma leaves behind
+    #[test]
+    fn a_value_it_does_not_know_loses_only_itself() {
+        let out = read(r#"{ "colorScheme": "sepia", "interfaceScale": 125, "discordRichPresence": false, "madeUp": 3 }"#);
+        assert_eq!((out.interface_scale, out.discord_rich_presence), (125, false));
+        assert!(out.color_scheme == Settings::default().color_scheme);
     }
 }
