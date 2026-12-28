@@ -130,6 +130,7 @@ scenes! {
     clear [x1 x2]
     turned3d [x1 x2 small]
     frosted [x1 x2 half small]
+    stickers [x1 x2 half]
     glass_corners [x1 x2]
     ties [x1 x2 half]
     panes [x1 x2 half]

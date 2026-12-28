@@ -1892,18 +1892,22 @@ struct Pending {
 const SUPERSAMPLE_UNTIL: f32 = 2.0;
 /// Frames a quick tile of another zoom is kept after it was last shown
 const PASSING: u64 = 30;
-/// Picture levels from this on are exact zooms, in steps of 1/EXACT_STEPS
-/// of a pixel a unit
+/// Picture levels from this on are exact zooms, see `exact_level`
 const EXACT_LEVEL: i32 = 1 << 24;
 /// Levels from this up, below `EXACT_LEVEL`, are drafts of the level as
 /// much lower: see `Drawer::draft`
 const DRAFT_LEVEL: i32 = 1 << 20;
-const EXACT_STEPS: f32 = 4096.0;
+
+/// The picture level that's `px` pixels a unit just so: its bits, which
+/// numbers above 0 are in order by
+fn exact_level(px: f32) -> i32 {
+    (px.max(1e-6).to_bits() as i32).max(EXACT_LEVEL)
+}
 
 /// Pixels per unit of picture level `level`
 fn level_px(level: i32) -> f32 {
     if level >= EXACT_LEVEL {
-        (level - EXACT_LEVEL) as f32 / EXACT_STEPS
+        f32::from_bits(level as u32)
     } else if is_draft(level) {
         2f32.powi(level - DRAFT_LEVEL)
     } else {
@@ -9235,7 +9239,7 @@ impl Painter {
         // images at the size those zooms took
         let px = self.zoom.0;
         let current = picture_level(px.max(1e-6));
-        let exact = EXACT_LEVEL + (px * EXACT_STEPS).round() as i32;
+        let exact = exact_level(px);
         if px > 0.0 {
             let unrecorded = &mut self.unrecorded;
             self.pictures.retain(|&(slot, level, _), recorded| {
@@ -10861,12 +10865,12 @@ impl Painter {
     /// The zoom level unit `unit` is recorded at for tiles of `px` pixels a
     /// unit: the nearest power of two, or for exact tiles `px` itself where
     /// it matters: custom effects work in whole pixels, a pattern's tile has 2
-    /// texels for each, and without 16 samples a pixel images average their
-    /// texels under each pixel, which needs to know just where it falls
+    /// texels for each, and images take the texels at just where Figma does in
+    /// each pixel
     fn level(&self, unit: &Unit, px: f32, exact: bool) -> i32 {
-        let patterns = || self.tree.as_ref().is_some_and(|tree| tree.draws_patterns(unit.place.id));
-        if exact && (unit.custom || px > SUPERSAMPLE_UNTIL || patterns()) {
-            EXACT_LEVEL + (px * EXACT_STEPS).round().min((i32::MAX - EXACT_LEVEL) as f32) as i32
+        let placed = || self.tree.as_ref().is_some_and(|tree| tree.draws_patterns(unit.place.id) || tree.draws_images(unit.place.id));
+        if exact && (unit.custom || px > SUPERSAMPLE_UNTIL || placed()) {
+            exact_level(px)
         } else {
             picture_level(px)
         }
@@ -10898,6 +10902,7 @@ impl Painter {
             drawer.page = self.page_color().filter(|_| !self.off_page);
             drawer.draft = is_draft(level);
             drawer.aa = aa;
+            drawer.exact = level >= EXACT_LEVEL;
             drawer.place(place);
             let counts = drawer.counts;
             let drew: Vec<String> = drawer.used_images.iter().chain(&drawer.missing_images).chain(&drawer.sharper_images).map(|(key, _)| key.clone()).collect();
@@ -11980,7 +11985,7 @@ impl Painter {
         }
         // Thumbs stay as they are only while the pictures they're of do
         let thumbed: std::collections::HashSet<(usize, i32)> = self.thumbs.iter().map(|(&(slot, _), thumb)| (slot, thumb.picture_level)).collect();
-        let exact: Vec<i32> = self.tiles.keys().map(|key| EXACT_LEVEL + (key.px() * EXACT_STEPS).round() as i32).collect();
+        let exact: Vec<i32> = self.tiles.keys().map(|key| exact_level(key.px())).collect();
         self.pictures.retain(|&(slot, level, aa), _| {
             if aa && thumbed.contains(&(slot, level)) {
                 return true;

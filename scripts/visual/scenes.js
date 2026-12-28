@@ -1545,6 +1545,30 @@ const SCENES = {
     });
   },
 
+  // Cut-out pictures with thin outlines, shown smaller than they are
+  async stickers() {
+    // A wavy shape with a white line around it `line` texels wide and thin
+    // dark ones across it, see-through around that
+    const sticker = async (w, h, line, kind = "png") => {
+      const canvas = new OffscreenCanvas(w, h), g = canvas.getContext("2d");
+      const shape = () => { g.beginPath(); for (let i = 0; i <= 240; i++) { const a = i / 120 * Math.PI, r = 0.4 + 0.045 * Math.sin(a * 9); g.lineTo(w * (0.5 + r * Math.cos(a)), h * (0.5 + r * Math.sin(a))); } g.closePath(); };
+      if (kind != "png") { g.fillStyle = "rgb(40,60,120)"; g.fillRect(0, 0, w, h); }
+      shape(); const fade = g.createLinearGradient(0, 0, w, h); fade.addColorStop(0, "rgb(220,60,70)"); fade.addColorStop(1, "rgb(60,30,140)");
+      g.fillStyle = fade; g.fill(); g.save(); g.clip(); g.strokeStyle = "rgb(25,20,30)"; g.lineWidth = 2;
+      for (let i = -h; i < w; i += 23) { g.beginPath(); g.moveTo(i, h); g.lineTo(i + h * 0.7, 0); g.stroke(); }
+      g.restore(); shape(); g.strokeStyle = "white"; g.lineWidth = line; g.lineJoin = "round"; g.stroke();
+      return figma.createImage(new Uint8Array(await (await canvas.convertToBlob({ type: "image/" + kind })).arrayBuffer())).hash;
+    };
+    const small = await sticker(280, 240, 2), mid = await sticker(400, 340, 3), big = await sticker(900, 760, 5), huge = await sticker(1800, 1500, 9), photo = await sticker(600, 500, 4, "jpeg");
+    const on = (of, w, h, angle = 0, more = {}) => (x, y, p) => { rect(p, x, y, 140, 120, solid(0.13, 0.15, 0.2)); const n = rect(p, x + (140 - w) / 2, y + (120 - h) / 2, w, h, image(of, more.mode), more.with); if (angle) { const a = angle / 180 * Math.PI, c = Math.cos(a), s = Math.sin(a); n.relativeTransform = [[c, s, x + 70 - (c * w + s * h) / 2], [-s, c, y + 60 - (c * h - s * w) / 2]]; } return n; };
+    await cells({
+      "half": on(small, 130, 111), "half, turned": on(small, 120, 103, 14), "half, turned more": on(small, 100, 86, -38), "half, on its side": on(small, 120, 103, 90), "fitted": on(small, 130, 80, 0, { mode: "FIT" }),
+      "a third": on(mid, 133, 113), "a third, turned": on(mid, 120, 102, 8), "a third, turned more": on(mid, 100, 85, 51), "a quarter": on(mid, 98, 83), "a quarter, turned": on(mid, 98, 83, -20),
+      "a seventh": on(big, 130, 110), "a seventh, turned": on(big, 116, 98, 11), "far smaller": on(huge, 120, 100), "far smaller, turned": on(huge, 110, 92, -27), "tiny": on(big, 40, 34, 30),
+      "a photo": on(photo, 130, 108), "a photo, turned": on(photo, 110, 92, 19), "with a shadow": on(mid, 120, 102, 0, { with: { effects: [shadow({ offset: { x: 4, y: 4 }, radius: 3 })] } }), "half there": on(mid, 120, 102, 12, { with: { opacity: 0.5 } }), "nearly all of it": on(small, 260 / 2, 223 / 2, 3),
+    });
+  },
+
   // Many layers turned in 3D that each blur or bend what's behind them
   async panes() {
     const turn = (n, rotateX, rotateY, translateZ = 0, more = {}) => Object.assign(n, { transform3d: { type: "FIXED_ORDER", translateZ, rotateX, rotateY, rotateZ: 0 }, ...more });

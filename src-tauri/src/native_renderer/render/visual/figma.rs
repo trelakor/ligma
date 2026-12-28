@@ -92,6 +92,7 @@ figma! {
     clear [x1 x2]
     turned3d [x1 x2 small]
     frosted [x1 x2 half small]
+    stickers [x1 x2 half]
     glass_corners [x1 x2]
     ties [x1 x2 half]
     panes [x1 x2 half]
@@ -156,10 +157,13 @@ fn draws() {
         /// Pixels a unit Figma's pixel preview shows
         #[serde(default)]
         preview: u32,
+        /// As where Vello can't start
+        #[serde(default)]
+        skia: bool,
     }
     let asked: Vec<Asked> = serde_json::from_slice(&std::fs::read(std::env::var_os("LIGMA_VISUAL_DRAW").unwrap()).unwrap()).unwrap();
-    for Asked { recording, look: (x, y, scale, w, h), to, split, preview } in asked {
-        open_split(&recording, true, split, |open| {
+    for Asked { recording, look: (x, y, scale, w, h), to, split, preview, skia } in asked {
+        open_split(&recording, !skia, split, |open| {
             let look = Look { dpr: open.fixture.dpr(), ..Look::new(x, y, scale, (w, h)) };
             drawn(open, look, preview)
         })

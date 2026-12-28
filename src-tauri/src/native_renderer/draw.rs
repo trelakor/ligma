@@ -745,6 +745,19 @@ half4 main(float2 p) {
 }
 "#;
 
+/// How many times over each way a pixel's drawn where edges aren't smoothed
+const SAMPLES: f32 = 4.0;
+
+/// As `IN_A_PIXEL` where each pixel's drawn 4 times 4 times over: at the one
+/// of its 16 places that's in each. `shown` is from texels to samples
+const IN_ITS_PLACE: &str = r#"
+uniform float3x3 shown;
+half4 main(float2 p) {
+    float2 odd = mod(floor((shown * float3(p, 1.0)).xy), 2.0);
+    return at(p + footprint * float2(0.25 - 0.5 * odd.y, 0.5 * odd.x - 0.25));
+}
+"#;
+
 /// Where an image is seen in perspective, each pixel has a footprint of its
 /// own, worked out from where in the image it's of. `shown` is from texels to
 /// pixels
@@ -764,6 +777,16 @@ uniform shader image;
 uniform float2x2 footprint;
 half4 at(float2 t) {
     return image.eval(t);
+}
+"#;
+
+/// Those of an image's copy half as big, each the average of 4 of its own, as
+/// where they meet has them smoothed. `image` is twice its size, see `SMOOTHED`
+const HALVED: &str = r#"
+uniform shader image;
+uniform float2x2 footprint;
+half4 at(float2 t) {
+    return image.eval((floor(t * 0.5) * 2.0 + 1.0) * 2.0);
 }
 "#;
 
@@ -807,6 +830,9 @@ pub struct Kit {
     /// An image's texels as they are, in a pixel and in a sample of one, and
     /// smoothed into each other
     pub(super) nearest: [Option<RuntimeEffect>; 2],
+    /// As they are, and those of its copy half as big, at the one place in
+    /// each sample Figma takes
+    placed: [Option<RuntimeEffect>; 2],
     pub(super) smoothed: [Option<RuntimeEffect>; 2],
     /// The same where they're seen in perspective
     seen: [[OnceCell<Option<RuntimeEffect>>; 2]; 2],
@@ -839,7 +865,8 @@ impl Kit {
             .and_then(|effect| effect.make_blender(Data::new_copy(&[]), None));
         let sampled = |at: &str| [IN_A_PIXEL, IN_A_SAMPLE].map(|main| RuntimeEffect::make_for_shader(format!("{at}{main}"), None).map_err(|error| log::warn!("native renderer: sampling: {error}")).ok());
         let (nearest, smoothed) = (sampled(NEAREST), sampled(SMOOTHED));
-        Self { blenders, diamond, luminance, divide, tent, noise, noise_over, texture, glass: Default::default(), noise_seen: OnceCell::new(), noise_by_hand: OnceCell::new(), texture_by_hand: OnceCell::new(), nearest, smoothed, seen: Default::default() }
+        let placed = [NEAREST, HALVED].map(|at| RuntimeEffect::make_for_shader(format!("{at}{IN_ITS_PLACE}"), None).map_err(|error| log::warn!("native renderer: sampling: {error}")).ok());
+        Self { blenders, diamond, luminance, divide, tent, noise, noise_over, texture, glass: Default::default(), noise_seen: OnceCell::new(), noise_by_hand: OnceCell::new(), texture_by_hand: OnceCell::new(), nearest, placed, smoothed, seen: Default::default() }
     }
 
     /// `GLASS`, made once something's drawn with it, as few pages have any.
@@ -888,7 +915,7 @@ impl Kit {
         let all = [
             ("a diamond", self.diamond.as_ref()), ("a blur along", self.tent.as_ref()), ("noise", self.noise.as_ref()), ("noise in 3D", self.noise_seen()), ("texture", self.texture.as_ref()),
             ("glass, a box", self.glass(Some(true))), ("glass, a box of any corners", self.glass(Some(false))), ("glass, a shape", self.glass(None)),
-            ("an image", self.nearest[0].as_ref()), ("an image in a sample", self.nearest[1].as_ref()),
+            ("an image", self.nearest[0].as_ref()), ("an image in a sample", self.nearest[1].as_ref()), ("an image in its place", self.placed[0].as_ref()), ("an image, halved, in its place", self.placed[1].as_ref()),
             ("a pattern", self.smoothed[0].as_ref()), ("a pattern in a sample", self.smoothed[1].as_ref()),
             ("an image in 3D", self.seen(false, true)), ("an image in a sample in 3D", self.seen(false, false)), ("a pattern in 3D", self.seen(true, true)), ("a pattern in a sample in 3D", self.seen(true, false)),
         ];
@@ -942,9 +969,10 @@ pub(super) fn image_scale(to_node: &Matrix) -> f32 {
 /// original's pixels to the node's own coordinates, in a node `transform`
 /// maps to the canvas, drawn at `px` pixels a unit where the whole image
 /// shows `shown` pixels wide, or isn't to be smoothed where that's None.
-/// `cast`, a fill's opacity, draws the silhouette it casts
+/// `cast`, a fill's opacity, draws the silhouette it casts. `placed` if `px`
+/// is just what it's drawn at, `SAMPLES` times over each way
 #[allow(clippy::too_many_arguments)]
-pub(super) fn image_shader(kit: &Kit, img: &Img, to_node: Matrix, tile: TileMode, transform: &Matrix, px: f32, shown: Option<f32>, aa: bool, cast: Option<f32>) -> Option<Shader> {
+pub(super) fn image_shader(kit: &Kit, img: &Img, to_node: Matrix, tile: TileMode, transform: &Matrix, px: f32, shown: Option<f32>, aa: bool, placed: bool, cast: Option<f32>) -> Option<Shader> {
     let cast = cast.map(|opacity| cut_out(casts_from(opacity)));
     let (iw, ih) = (img.original.0 as f32, img.original.1 as f32);
     let kept = img.image.width() as f32;
@@ -956,10 +984,12 @@ pub(super) fn image_shader(kit: &Kit, img: &Img, to_node: Matrix, tile: TileMode
     // than samples, where mipmaps keep it from shimmering. Quick tiles
     // take one sample and smooth it
     let texels = shown.map_or(0.0, |shown| kept / shown.max(1e-3));
+    // It never takes a smaller copy of a small one
+    let whole = shown.is_some_and(|shown| shown > 0.0) && super::run::always_whole(img.original);
     let sampling = if aa && shown.is_some() {
         // One sample a pixel: the 16 nearest ones exact tiles take are
         // averaged here instead, over where the pixel falls on the image
-        if texels <= 4.0 {
+        if texels <= 4.0 || whole {
             let mut to_device = *transform;
             to_device.post_scale((px, px), None);
             to_device.pre_concat(&local);
@@ -968,9 +998,26 @@ pub(super) fn image_shader(kit: &Kit, img: &Img, to_node: Matrix, tile: TileMode
             }
         }
         sampled(&img.image, FilterMode::Linear, MipmapMode::Linear)
-    } else if texels > 4.0 {
+    } else if texels > 4.0 && !whole && !(placed && texels <= 8.0) {
         sampled(&img.image, FilterMode::Linear, MipmapMode::Linear)
     } else {
+        // Each of the 16 samples Skia takes has one of the places Figma's
+        // are at in it, but not in its middle. With 4 to 8 texels a pixel
+        // Figma takes those of the copy half as big
+        if placed && shown.is_some() {
+            let mut to_samples = *transform;
+            to_samples.post_scale((px * SAMPLES, px * SAMPLES), None);
+            to_samples.pre_concat(&local);
+            let halved = texels > 4.0 && !whole;
+            if let (Some(effect), Some(back)) = (&kit.placed[halved as usize], to_samples.invert()) {
+                if !halved {
+                    return averaged(effect, &img.image, tile, cast, &local, &back, Some(&to_samples));
+                }
+                // Twice its size, see `SMOOTHED`
+                let child = img.image.to_shader((tile, tile), SamplingOptions::new(FilterMode::Linear, MipmapMode::None), &Matrix::scale((2.0, 2.0)))?;
+                return averaged_of(effect, child, cast, &local, &back, Some(&to_samples));
+            }
+        }
         SamplingOptions::new(FilterMode::Nearest, MipmapMode::None)
     };
     let shader = img.image.to_shader((tile, tile), sampling, &local)?;
@@ -983,7 +1030,12 @@ pub(super) fn image_shader(kit: &Kit, img: &Img, to_node: Matrix, tile: TileMode
 /// `image`, placed by `local`, its texels as they are, taken by `effect` at 16
 /// places in each pixel or 2 in each sample. `back` is from pixels to its texels
 fn averaged(effect: &RuntimeEffect, image: &Image, tile: TileMode, cast: Option<skia_safe::ColorFilter>, local: &Matrix, back: &Matrix, shown: Option<&Matrix>) -> Option<Shader> {
-    let mut child = image.to_shader((tile, tile), SamplingOptions::new(FilterMode::Nearest, MipmapMode::None), None)?;
+    let child = image.to_shader((tile, tile), SamplingOptions::new(FilterMode::Nearest, MipmapMode::None), None)?;
+    averaged_of(effect, child, cast, local, back, shown)
+}
+
+/// `averaged` of what `child` has of it
+fn averaged_of(effect: &RuntimeEffect, mut child: Shader, cast: Option<skia_safe::ColorFilter>, local: &Matrix, back: &Matrix, shown: Option<&Matrix>) -> Option<Shader> {
     if let Some(cast) = cast {
         child = child.with_color_filter(cast);
     }
