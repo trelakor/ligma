@@ -27,6 +27,7 @@
 //   npm run test:renderer -- --part 1/4       a quarter of them, for four computers
 //                                             to do all between them
 //   npm run test:renderer -- --no-build       with the last build
+//   npm run test:renderer -- --no-run         only builds them
 //   npm run programs                          compiles the programs the app has
 //                                             ready anew
 import { spawn, spawnSync } from "node:child_process";
@@ -51,6 +52,7 @@ const waits = flag("--waits");
 const steady = flag("--steady");
 const programs = flag("--programs");
 const build = !flag("--no-build");
+const onlyBuild = flag("--no-run");
 let jobs = 3;
 if (args.includes("--jobs")) jobs = Math.max(1, Number(args.splice(args.indexOf("--jobs"), 2)[1]) || jobs);
 let [part, parts] = [1, 1];
@@ -118,6 +120,8 @@ if ((software || programs) && !fs.existsSync(warp)) {
   if (createHash("sha256").update(bytes).digest("hex") !== WARP.sha256) fail("Microsoft's software renderer isn't the one expected");
   fs.writeFileSync(warp, unzip(bytes, "build/native/bin/x64/d3d10warp.dll"));
 }
+
+if (onlyBuild) process.exit();
 
 function unzip(zip, name) {
   let at = zip.readUInt32LE(zip.lastIndexOf(Buffer.from("PK\x05\x06")) + 16);
