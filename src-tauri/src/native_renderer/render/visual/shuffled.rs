@@ -330,11 +330,25 @@ fn drawn_once_sent_again() {
 /// Those that draw things from others, or from what's under them
 const SCENES: [&str; 12] = ["patterns", "past", "clips", "transforms", "layouts", "masks", "blends", "blurs", "glass", "shadows", "emoji", "writing"];
 
-#[test]
-fn looks_as_opened() {
+fn edited(scenes: &[&str]) {
     super::close();
-    let off: Vec<String> = SCENES.iter().flat_map(|name| shuffle(name, 1, 6, None)).collect();
+    let off: Vec<String> = scenes.iter().flat_map(|name| shuffle(name, 1, 6, None)).collect();
     assert!(off.is_empty(), "{}", off.join("\n"));
+}
+
+#[test]
+fn looks_as_opened_first() {
+    edited(&SCENES[..4]);
+}
+
+#[test]
+fn looks_as_opened_second() {
+    edited(&SCENES[4..8]);
+}
+
+#[test]
+fn looks_as_opened_third() {
+    edited(&SCENES[8..]);
 }
 
 fn in_pieces(scenes: &[&str]) {

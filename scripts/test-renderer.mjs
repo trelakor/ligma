@@ -205,7 +205,7 @@ if (!names.length) fail(`no test has ${args.join(" or ")} in its name`);
 // what's drawn of it. The longest first, so the last to finish is short
 const groups = new Map();
 // Those that draw their own, some for a minute and more, a few to a process
-const FEW = { editing: 2, lost: 3, memory: 6, rounds: 3, settings: 7 };
+const FEW = { editing: 2, lost: 3, memory: 6, others: 3, rounds: 3, settings: 7 };
 const nth = {};
 for (const name of names) {
   const [kind, recording] = name.slice(PREFIX.length).split("::");
@@ -216,7 +216,7 @@ const shares = Array.from({ length: parts }, () => []);
 // How long each takes next to one of Figma's pictures, 1.5 s with a GPU and 4 s
 // without, from what "Longest" said
 const WEIGHTS = software
-  ? [[/^close::seen.*layers/, 120], [/^close::seen.*glass::(glass|glass_settings)::/, 60], [/^close::seen/, 25], [/^shuffled::images/, 10], [/^shuffled::.*pieces/, 50], [/^shuffled::/, 100], [/^close::/, 25], [/^editing::/, 30], [/^rounds::/, 8], [/^lost::/, 5], [/^pieces::.*glass/, 5], [/^figma::glass/, 4], [/^settings::/, 3], [/^memory::/, 2.5]]
+  ? [[/^close::seen.*layers/, 120], [/^close::seen.*glass::(glass|glass_settings)::/, 60], [/^close::seen/, 25], [/^shuffled::images/, 10], [/^shuffled::looks/, 50], [/^shuffled::/, 100], [/^close::/, 25], [/^editing::/, 30], [/^rounds::/, 8], [/^lost::/, 5], [/^pieces::.*glass/, 5], [/^figma::glass/, 4], [/^settings::/, 3], [/^memory::/, 2.5]]
   : [[/^close::deep/, 45], [/^close::seen/, 7], [/^close::/, 25], [/^shuffled::images/, 4], [/^shuffled::/, 20], [/^editing::/, 6], [/^rounds::/, 5], [/^memory::/, 5]];
 const weight = (group) => group.length * (WEIGHTS.find(([which]) => which.test(group[0].slice(PREFIX.length)))?.[1] ?? 1);
 const size = (share) => share.reduce((sum, group) => sum + weight(group), 0);

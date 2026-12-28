@@ -661,30 +661,49 @@ fn small() -> (Arc<Fixture>, Scene) {
 }
 
 /// Each edit played, then left alone, looks as the page opened like that,
-/// whatever was kept of how it was
-#[test]
-fn ends_as_opened() {
+/// whatever was kept of how it was. Every second edit from `first` on, seen
+/// from afar or `near`
+fn ends_as_opened(near: bool, first: usize) {
     // As `edits::REDRAWN`
     const ALLOW: Allow = Allow { most: 16, some: 1000, line: 2 };
     super::close();
     let (fixture, scene) = small();
     let mut stage = Stage::open(&fixture, true, None);
-    for (number, (mut page, mut edit)) in edits(&scene, "", 30).into_iter().enumerate() {
-        for (view, look) in [("far", scene.look), ("near", edit.near.moved(0.2, 0.4))] {
-            stage.tab(&format!("{view} {number}")).send(&page.whole(), |header| look.put(header));
-            stage.still();
-            for frame in edit.first.iter().chain(&edit.steps).chain(&edit.turns) {
-                stage.send(frame, |header| look.put(header));
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            let (now, still) = (stage.now(), stage.still());
-            stage.tab(&format!("{view} {number} again")).send(&edit.after.whole(), |header| look.put(header));
-            let opened = stage.still();
-            for (when, shown) in [("at once", &now), ("still", &still)] {
-                check(&format!("editing::ends_as_opened {} {view} {when}", edit.name), shown, "opened like that", &opened, &ALLOW);
-            }
+    for (number, (mut page, mut edit)) in edits(&scene, "", 30).into_iter().enumerate().skip(first).step_by(2) {
+        let (view, look) = if near { ("near", edit.near.moved(0.2, 0.4)) } else { ("far", scene.look) };
+        stage.tab(&format!("{view} {number}")).send(&page.whole(), |header| look.put(header));
+        stage.still();
+        for frame in edit.first.iter().chain(&edit.steps).chain(&edit.turns) {
+            stage.send(frame, |header| look.put(header));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let (now, still) = (stage.now(), stage.still());
+        stage.tab(&format!("{view} {number} again")).send(&edit.after.whole(), |header| look.put(header));
+        let opened = stage.still();
+        for (when, shown) in [("at once", &now), ("still", &still)] {
+            check(&format!("editing::ends_as_opened {} {view} {when}", edit.name), shown, "opened like that", &opened, &ALLOW);
         }
     }
+}
+
+#[test]
+fn ends_as_opened_far_first() {
+    ends_as_opened(false, 0);
+}
+
+#[test]
+fn ends_as_opened_far_second() {
+    ends_as_opened(false, 1);
+}
+
+#[test]
+fn ends_as_opened_near_first() {
+    ends_as_opened(true, 0);
+}
+
+#[test]
+fn ends_as_opened_near_second() {
+    ends_as_opened(true, 1);
 }
 
 /// Nothing keeps the page's color as it was, though what blended with it, and
