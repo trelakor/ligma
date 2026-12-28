@@ -13,6 +13,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
+import { changed, lean } from "./lean.mjs";
 
 const root = path.join(import.meta.dirname, "..");
 const ref = process.argv[2];
@@ -86,7 +87,7 @@ const scriptsOf = (all, states = statesOf(all)) => [
     source = hasty;
   }
   // As `lean` in tabs.rs leaves them
-  if (read("src-tauri/src/tabs.rs").includes("fn lean(")) source = source.replace(/^[ \t]*\/\/(?!#).*$/gm, "").replace(/[^\0-\x7f]/g, (c) => `\\u${c.charCodeAt().toString(16).padStart(4, "0")}`);
+  if (read("src-tauri/src/tabs.rs").includes("fn lean(")) source = lean(source);
   return `${source};\n//# sourceURL=ligma/${name && name !== "PANEL_JS" && name !== "PAGE_JS" ? `${module}.${name}` : module}.js`;
 }).concat(
   !ref || execFileSync("git", ["ls-tree", ref, "src-tauri/src/native_renderer/rows.js"], { cwd: root, encoding: "utf8" })
@@ -991,6 +992,10 @@ try {
     ...(after.nodes > opened.nodes + 5 || after.listeners > opened.listeners ? [`${after.nodes - opened.nodes} nodes and ${after.listeners - opened.listeners} listeners more after`] : []),
   ]);
   check("no script failed there either", [...ours.errors]);
+  if (!ref) {
+    const { wrong, count } = changed(root, read);
+    check(`each of the ${count} scripts means the same without its comments and in ASCII`, wrong);
+  }
 
   for (const [name, error, said] of checks) {
     if (error) failed++;
