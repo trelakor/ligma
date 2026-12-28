@@ -1185,6 +1185,8 @@ once! {
     webview2_ended_with_home_shown: "renderer 1; open 0; home; webview2; select 0";
     /// And as it slept
     slept_with_home_shown: "renderer 1; open 0; home; later 1; select 0";
+    /// The halves of no room were less than none
+    split_while_minimized: "panels 0; open 0; open 1; minimize 0; split 0 1";
 }
 
 #[test]

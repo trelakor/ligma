@@ -535,11 +535,11 @@ pub fn halves(canvas: Rect, ratio: f64, gap: f64) -> ([Rect; 2], Rect) {
     let ratio = ratio.clamp(RATIO.0, RATIO.1);
     if side_by_side(canvas) {
         let mid = l + (r - l) * ratio;
-        let (a, z) = (mid - gap / 2.0, mid + gap / 2.0);
+        let (a, z) = ((mid - gap / 2.0).max(l), (mid + gap / 2.0).min(r));
         ([[l, t, a, b], [z, t, r, b]], [a, t, z, b])
     } else {
         let mid = t + (b - t) * ratio;
-        let (a, z) = (mid - gap / 2.0, mid + gap / 2.0);
+        let (a, z) = ((mid - gap / 2.0).max(t), (mid + gap / 2.0).min(b));
         ([[l, t, r, a], [l, z, r, b]], [l, a, r, z])
     }
 }
