@@ -152,6 +152,9 @@ pub enum Msg {
     Unpark(Arc<str>),
     /// Tab `0` is closed for good, so nothing of it's kept
     Closed(Arc<str>),
+    /// Frames of tab `0` are to come, which may be one that was let go of as
+    /// it went to sleep
+    Back(Arc<str>),
     /// Figma's noise octaves, see `OCTAVES` in run.rs
     Octaves(Vec<f32>),
     /// Those of other seeds, as the page worked them out, see `Tree::seeded`
@@ -2742,7 +2745,7 @@ pub struct Painter {
     /// The render trees of tabs drawn before, kept while they're parked,
     /// the latest last
     parked: Vec<Parked>,
-    /// The tabs closed last. No tab's named as one before it was
+    /// The tabs closed last, or let go of while they sleep
     closed: Vec<Arc<str>>,
     /// One closed since what only those had was let go of
     closed_since: bool,
@@ -7928,6 +7931,7 @@ impl Painter {
                 // it otherwise would only after it's next drawn
                 self.freed = false;
             }
+            Msg::Back(tab) => self.closed.retain(|closed| *closed != tab),
             Msg::Seeded(seeded) => {
                 let seeded: HashMap<i32, Vec<f32>> = seeded.into_iter().filter(|(seed, octaves)| octaves.len() >= 36 && self.seeded.get(seed) != Some(octaves)).collect();
                 self.seeded.extend(seeded.iter().map(|(seed, octaves)| (*seed, octaves.clone())));

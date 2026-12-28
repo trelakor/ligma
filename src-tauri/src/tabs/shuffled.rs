@@ -1181,6 +1181,10 @@ once! {
     closed_as_it_is_dragged_out: "open 0; open 1; + out 0; + close 0; + close 0";
     /// Figma's renderer drew the hidden one, and Ligma was sent it too
     gpu_lost_with_a_tab_hidden: "renderer 1; open 0; open 1; lost";
+    /// Its scene and tiles were kept while Home showed, for no tab
+    webview2_ended_with_home_shown: "renderer 1; open 0; home; webview2; select 0";
+    /// And as it slept
+    slept_with_home_shown: "renderer 1; open 0; home; later 1; select 0";
 }
 
 #[test]

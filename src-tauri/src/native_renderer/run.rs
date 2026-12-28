@@ -868,7 +868,7 @@ fn release_tab(ctx: &Ctx, label: &str, loaded: bool) {
     }
 }
 
-/// Tab `label` is closed for good, so nothing's kept of it: the render
+/// Tab `label` is closed, or its page is gone, so nothing's kept of it: the render
 /// thread kept what it drew last till another tab was drawn
 fn let_go_of_tab(ctx: &Ctx, label: &str) {
     super::mark(|| format!("{label} closed"));
@@ -960,6 +960,7 @@ fn start_framing(ctx: &Ctx, webview: &Webview) -> bool {
     if framing.is_some() {
         stop_framing(ctx, Stop::Left);
     }
+    let _ = ctx.messages.send(Msg::Back(label.as_str().into()));
     let path = serde_json::to_string(&format!("/__ligma_native/{}/", pushed().secret)).unwrap();
     // With Figma's noise octaves, asked for here rather than as the first
     // frame comes, which waited on the page for as long as Figma kept it
@@ -1436,6 +1437,12 @@ fn sync(ctx: Arc<Ctx>) {
         let closed: Vec<String> = ctx.parked.lock().unwrap().iter().filter(|tab| ctx.app.get_webview(tab).is_none()).cloned().collect();
         for tab in closed {
             release_tab(&ctx, &tab, false);
+        }
+        // Drawn last, and gone to sleep since with none drawn in its place, as
+        // with Home shown
+        let slept = ctx.framing.lock().unwrap().as_ref().map(|(tab, _)| tab.clone()).filter(|tab| ctx.app.get_webview(tab).is_none());
+        if let Some(tab) = slept {
+            let_go_of_tab(&ctx, &tab);
         }
         let_go_of_closed(&crate::tabs::open_files(&ctx.app), Instant::now(), CLOSED_MOST);
         pushed().tidy(Instant::now());
