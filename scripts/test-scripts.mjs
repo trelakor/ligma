@@ -28,9 +28,8 @@ const constant = (module, name = "PAGE_JS") => {
   return found[2] ?? read(path.posix.join("src-tauri/src", found[3]));
 };
 
-const all = !!process.env.ALL;
 const toggled = (on = true) => ({ on, rev: 1 });
-const states = {
+const statesOf = (all) => ({
   adjustments: { ...toggled(), bar: true },
   ai_actions: { ...toggled(), local: true, vectorize: true, objects: true, heal: true, upscale: true, icons: all },
   appearance: { rev: 1 },
@@ -46,9 +45,9 @@ const states = {
   plugins: "token",
   three_d: { ...toggled(), session: 1 },
   toolbar: { hidden: [], rev: 1 },
-};
+});
 // As `tabs.rs` adds them
-const scripts = [
+const scriptsOf = (all, states = statesOf(all)) => [
   ["tabs", "BEFOREUNLOAD_JS"],
   ...(ref && !read("src-tauri/src/main.rs").includes("mod dom;") ? [] : [["dom"]]),
   ["file_load"],
@@ -86,11 +85,14 @@ const scripts = [
     if (hasty === source && !ref) throw new Error("LOOK_AGAIN isn't where it was in three_d.js");
     source = hasty;
   }
+  // As `lean` in tabs.rs leaves them
+  if (read("src-tauri/src/tabs.rs").includes("fn lean(")) source = source.replace(/^[ \t]*\/\/(?!#).*$/gm, "").replace(/[^\0-\x7f]/g, (c) => `\\u${c.charCodeAt().toString(16).padStart(4, "0")}`);
   return `${source};\n//# sourceURL=ligma/${name && name !== "PANEL_JS" && name !== "PAGE_JS" ? `${module}.${name}` : module}.js`;
-});
-if (!ref || execFileSync("git", ["ls-tree", ref, "src-tauri/src/native_renderer/rows.js"], { cwd: root, encoding: "utf8" })) {
-  scripts.push(`${read("src-tauri/src/native_renderer/rows.js")};\n//# sourceURL=ligma/rows.js`);
-}
+}).concat(
+  !ref || execFileSync("git", ["ls-tree", ref, "src-tauri/src/native_renderer/rows.js"], { cwd: root, encoding: "utf8" })
+    ? `${read("src-tauri/src/native_renderer/rows.js")};\n//# sourceURL=ligma/rows.js`
+    : [],
+);
 
 const browser = [
   process.env.BROWSER,
@@ -107,13 +109,51 @@ if (!browser) throw new Error("no Chromium browser found, set BROWSER to one");
 const BEFORE = () => {
   const counts = (window.__counts = { on: false, by: {} });
   // The last of Ligma's to be called, by the name each is given below
-  const caller = () => /ligma\/([\w.]+)\.js/.exec(new Error().stack)?.[1];
+  const caller = () => [...new Error().stack.matchAll(/ligma\/([\w.]+)\.js/g)].map(([, script]) => script).find((script, i, all) => script !== "tabs.BEFOREUNLOAD_JS" || i === all.length - 1);
   const add = (what, script) => {
     if (!counts.on || !script) return;
     const by = (counts.by[what] ??= {});
     by[script] = (by[script] ?? 0) + 1;
   };
   const count = (what) => counts.on && add(what, caller());
+  // What each of Ligma's listeners and observers is run for, and the longest
+  // any of its runs took
+  const runs = (what, script, run) =>
+    function (...args) {
+      if (!counts.on) return run.apply(this, args);
+      add(what, script);
+      const start = performance.now();
+      try {
+        return run.apply(this, args);
+      } finally {
+        const most = (counts.by.longest ??= {});
+        most[script] = Math.max(most[script] ?? 0, performance.now() - start);
+      }
+    };
+  const listeners = new WeakMap();
+  const { addEventListener, removeEventListener } = EventTarget.prototype;
+  EventTarget.prototype.addEventListener = function (type, run, options) {
+    const script = typeof run === "function" && caller();
+    if (script && !listeners.has(run)) listeners.set(run, runs("events", script, run));
+    return addEventListener.call(this ?? window, type, listeners.get(run) ?? run, options);
+  };
+  EventTarget.prototype.removeEventListener = function (type, run, options) {
+    return removeEventListener.call(this ?? window, type, listeners.get(run) ?? run, options);
+  };
+  for (const name of ["MutationObserver", "ResizeObserver"]) {
+    const Observer = window[name];
+    window[name] = class extends Observer {
+      constructor(run) {
+        const script = caller();
+        super(script ? runs("observers", script, run) : run);
+      }
+    };
+  }
+  const { requestAnimationFrame } = window;
+  window.requestAnimationFrame = (run) => {
+    const script = counts.on && caller();
+    return requestAnimationFrame.call(window, script ? runs("frames", script, run) : run);
+  };
   for (const name of ["setTimeout", "setInterval"]) {
     const set = window[name];
     window[name] = (run, ...rest) => {
@@ -363,6 +403,49 @@ const CHECKS = async () => {
     await wait(50);
   });
 
+  await check("Pencil's panel has the lasso's looks while that's picked, and no longer", async () => {
+    const item = (name) => `<div role="menuitemradio" tabindex="0"><span><svg data-fpl-icon-size="24"></svg></span><div>${name}</div></div>`;
+    spot.innerHTML = `<div><div role="group"><button data-testid="Pencil-tool" aria-pressed="false"><svg></svg></button><button data-testid="PenTools-chevron" id="creation"></button></div></div>
+      <div role="menu" aria-labelledby="creation">${item("Pen")}${item("Pencil")}</div>
+      <div data-testid="non-consumed-style-panel"><div><h2>Stroke</h2><button data-testid="pencilToolPanel.addButton"></button></div><div role="grid"></div></div>`;
+    const chevron = document.getElementById("creation");
+    const pencil = spot.querySelector('[data-testid="Pencil-tool"]');
+    const looks = () => [document.documentElement.getAttribute("data-ligma-lasso"), getComputedStyle(spot.querySelector("h2")).visibility, getComputedStyle(spot.querySelector("h2"), "::after").content];
+    chevron.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    await until(() => spot.querySelector("[role=menu] [data-ligma-lasso]"), "it isn't in the menu");
+    [...spot.querySelectorAll("[role=menuitemradio]")].find((item) => item.textContent === "Pencil").addEventListener("click", () => pencil.setAttribute("aria-pressed", "true"));
+    is(looks(), [null, "visible", "none"], "before");
+    spot.querySelector("[role=menu] [data-ligma-lasso]").click();
+    await until(() => document.documentElement.getAttribute("data-ligma-lasso") === "active", "it isn't on");
+    is(looks(), ["active", "hidden", '"Fill"'], "with the lasso");
+    pencil.setAttribute("aria-pressed", "false");
+    await null;
+    is(looks(), ["picked", "visible", "none"], "with another tool");
+    pencil.setAttribute("aria-pressed", "true");
+    await null;
+    is(looks(), ["active", "hidden", '"Fill"'], "with the lasso again");
+    [...spot.querySelectorAll("[role=menuitemradio]")].find((item) => item.textContent === "Pen").click();
+    is(looks(), [null, "visible", "none"], "with Pen picked");
+    spot.replaceChildren();
+  });
+  await check("the page has the panels' color behind it as soon as there's a canvas, till it's gone", async () => {
+    const view = document.querySelector(".gpu-view-content");
+    const place = view.nextSibling;
+    const editor = () => document.body.hasAttribute("data-ligma-editor");
+    is(editor(), true, "with one");
+    view.remove();
+    await null;
+    is(editor(), false, "without");
+    const holder = document.createElement("div");
+    holder.append(view);
+    place.before(holder);
+    await null;
+    is(editor(), true, "with one put in inside another");
+    holder.replaceWith(view);
+    await null;
+    is(editor(), true, "with it moved");
+  });
+
   await check("the rail shows a plugin, and is put back as Figma draws its own again", async () => {
     const top = () => document.querySelector('[data-testid="navigation-bar-top-section"]');
     const shown = () => [...(document.getElementById("ligma-rail")?.querySelectorAll("button") ?? [])].map((button) => button.getAttribute("aria-label"));
@@ -541,27 +624,230 @@ const CHECKS = async () => {
   return { checks, did };
 };
 
-const profile = fs.mkdtempSync(path.join(os.tmpdir(), "ligma-scripts-"));
-const running = spawn(
-  browser,
-  [
-    "--headless=new",
-    `--user-data-dir=${profile}`,
-    "--remote-debugging-port=0",
-    "--no-first-run",
-    "--disable-extensions",
-    "--disable-background-networking",
-    "--disable-component-update",
-    "--host-resolver-rules=MAP * ~NOTFOUND",
-    "--disable-gpu",
-    "--js-flags=--expose-gc",
-    "about:blank",
-  ],
-  { stdio: "ignore" },
-);
+// What ordinary edits do to the page, stood in for in a big file made up here:
+// 6 pages of 40 boards, each of 5 frames of 20 layers, and 1,500 loose layers.
+// Only the rows in view are in the layers panel, as in Figma's. Read of its
+// layers, each `parent` counts one and `children` as many as it has, as each
+// is made for whoever asks
+const ACTIONS = () => {
+  const counts = window.__counts;
+  const read = (n) => counts.on && ((counts.by.reads ??= {}).all = (counts.by.reads.all ?? 0) + n);
+  class Layer {
+    #parent; #children;
+    constructor(id, type, parent) {
+      Object.assign(this, { id, type, name: `${type} ${id}`, fills: [], expanded: true, visible: true, layoutMode: "NONE", width: 100, height: 100 });
+      this.#parent = parent;
+      this.#children = [];
+      parent?.add(this);
+      window.__nodes.set(id, this);
+    }
+    add(child) { this.#children.push(child); }
+    get parent() { return read(1), this.#parent; }
+    get children() { return read(this.#children.length), [...this.#children]; }
+    getSharedPluginData() { return ""; }
+    getPluginData() { return ""; }
+    findAllWithCriteria() { return []; }
+  }
+  const root = { type: "DOCUMENT", children: [], add(page) { this.children.push(page); } };
+  const lists = [];
+  for (let p = 0; p < 6; p++) {
+    const page = Object.assign(new Layer(`0:${p + 1}`, "PAGE", root), { selection: [] });
+    const list = [];
+    let n = 0;
+    const layer = (type, parent, depth) => (list.push([`${p + 2}:${n}`, depth]), new Layer(`${p + 2}:${n++}`, type, parent));
+    for (let b = 0; b < 40; b++) {
+      const board = layer("FRAME", page, 0);
+      for (let f = 0; f < 5; f++) {
+        const frame = layer("FRAME", board, 1);
+        for (let i = 0; i < 20; i++) layer(["TEXT", "RECTANGLE", "VECTOR"][i % 3], frame, 2);
+      }
+    }
+    for (let i = 0; i < 1500; i++) layer("RECTANGLE", page, 0);
+    lists.push(list);
+  }
+  const { figma } = window;
+  Object.assign(figma, { root, currentPage: root.children[0] });
+
+  const frame = () => new Promise(requestAnimationFrame);
+  const panel = document.querySelector('[data-testid="objects-panel"]');
+  const properties = document.querySelector('[class*="properties_panel--propertiesPanel--"]');
+  const spot = document.getElementById("spot");
+  const canvas = document.querySelector("canvas");
+  document.head.insertAdjacentHTML("beforeend", "<style>.layer_row--row--a { position: relative; height: 32px; display: flex } .layer_row--box--a { position: absolute; inset: 0 } .layer_row--hovered--a { background: #eee } .layer_row--content--a { position: relative; display: flex; flex: 1 } [data-testid=objects-panel] { width: 240px; height: 1280px; overflow: hidden }</style>");
+  const SHOWN = 40;
+  let page = 0;
+  let top = 0;
+  const holder = document.createElement("template");
+  const rowOf = ([id, depth]) => {
+    holder.innerHTML = `<div data-testid="layer-row${depth < 2 ? "-with-children" : ""}" class="layer_row--row--a" aria-level="${depth + 1}"><div class="layer_row--box--a"></div><div class="layer_row--content--a" data-testid="${id}-layers-panel-row"><span style="width:${depth * 24}px"></span>${depth < 2 ? '<button data-testid="layers-panel-expand-caret"><svg width="8" height="8"></svg></button>' : ""}<span role="img" aria-label="Frame" data-tooltip="Frame"><svg width="16" height="16"><path d="M0 0h9"/></svg></span><span data-testid="tree-grid-row-content"><span>Layer ${id}</span></span></div></div>`;
+    return holder.content.firstElementChild;
+  };
+  const fill = () => {
+    top = 0;
+    panel.replaceChildren(...lists[page].slice(0, SHOWN).map(rowOf));
+  };
+  const field = (i) => `<div class="field"><label>F${i}</label><input value="${i}" aria-label="Field ${i}"><button aria-label="More ${i}"><svg width="8" height="8"></svg></button></div>`;
+  const select = (n) => {
+    properties.querySelector("#fields")?.remove();
+    properties.insertAdjacentHTML("beforeend", `<div id="fields">${Array.from({ length: n }, (_, i) => field(i)).join("")}</div>`);
+    figma.currentPage.selection = [window.__nodes.get(lists[page][top + 3][0])];
+  };
+  const tell = (target, type, more = {}) => target.dispatchEvent(new (type.startsWith("key") ? KeyboardEvent : type.startsWith("pointer") ? PointerEvent : type.startsWith("mouse") ? MouseEvent : Event)(type, { bubbles: true, cancelable: true, composed: true, ...more }));
+  const each = async (times, step) => {
+    for (let i = 0; i < times; i++) {
+      step(i);
+      await frame();
+    }
+  };
+  fill();
+  select(40);
+  window.__actions = {
+    // The text's row takes its words for its name, and its size shows
+    "typing 60 letters": () => each(60, (i) => {
+      tell(document.body, "keydown", { key: "a", code: "KeyA" });
+      tell(document.body, "input");
+      panel.children[3].querySelector("[data-testid=tree-grid-row-content] > span").textContent = "a".repeat(i);
+      properties.querySelector("input").setAttribute("value", i);
+      tell(document.body, "keyup", { key: "a", code: "KeyA" });
+    }),
+    "dragging in a color picker": async () => {
+      spot.innerHTML = `<div data-testid="paint-picker-v2-modal"><fieldset value="SOLID"></fieldset><div class="area" style="width:200px;height:200px"><i class="thumb"></i></div>${Array.from({ length: 6 }, (_, i) => field(i)).join("")}</div>`;
+      const thumb = spot.querySelector(".thumb");
+      await each(120, (i) => {
+        tell(thumb, "pointermove", { buttons: 1, clientX: i, clientY: i });
+        thumb.style.transform = `translate(${i}px, ${i}px)`;
+        for (const input of spot.querySelectorAll("input")) input.setAttribute("value", i), (input.value = i);
+        properties.querySelector("button").style.backgroundColor = `rgb(${i}, 0, 0)`;
+      });
+      spot.replaceChildren();
+      await frame();
+    },
+    "dragging a number's label": () => each(120, (i) => {
+      const input = properties.querySelectorAll("input")[2];
+      tell(input, "pointermove", { buttons: 1, clientX: i });
+      input.value = i;
+      input.setAttribute("value", i);
+    }),
+    "scrolling the layers panel": () => each(120, () => {
+      for (let i = 0; i < 2; i++) panel.firstElementChild.remove();
+      panel.append(...lists[page].slice(top + SHOWN, top + SHOWN + 2).map(rowOf));
+      top += 2;
+      tell(panel, "wheel");
+      tell(panel, "scroll");
+    }),
+    "pointing at layers": () => each(120, (i) => {
+      const [from, to] = [panel.children[(i + 39) % 40], panel.children[i % 40]];
+      tell(from, "pointerout"), tell(from, "mouseout");
+      from.firstElementChild.className = "layer_row--box--a";
+      tell(to, "pointerover"), tell(to, "mouseover"), tell(to, "pointermove"), tell(to, "mousemove");
+      to.firstElementChild.className = "layer_row--box--a layer_row--hovered--a";
+    }),
+    "opening 15 menus": async () => {
+      for (let i = 0; i < 15; i++) {
+        tell(canvas, "pointerdown"), tell(canvas, "contextmenu");
+        spot.innerHTML = `<div role="menu"><ul>${Array.from({ length: 30 }, (_, i) => `<li role="menuitem" data-testid="menu-item-${i}"><span>Item ${i}</span><kbd>⌘${i}</kbd></li>`).join("")}</ul></div>`;
+        await frame();
+        await frame();
+        await frame();
+        spot.replaceChildren();
+        await frame();
+      }
+    },
+    "undoing 40 times": () => each(40, (i) => {
+      tell(document.body, "keydown", { key: "z", code: "KeyZ", ctrlKey: true });
+      select(30 + (i % 2) * 10);
+      panel.children[5].replaceWith(rowOf(lists[page][top + 5]));
+    }),
+    "switching page 20 times": async () => {
+      for (let i = 0; i < 20; i++) {
+        page = (page + 1) % 6;
+        figma.currentPage = root.children[page];
+        history.pushState(null, "", `/design/test?node-id=0-${page + 1}`);
+        panel.replaceChildren();
+        await frame();
+        fill();
+        select(10);
+        for (let j = 0; j < 12; j++) await frame();
+      }
+    },
+  };
+  // Runs one, with what's asked for by it counted or not, as counting takes
+  // longer than most of it
+  window.__act = async (name, counted) => {
+    counts.by = {};
+    counts.on = counted;
+    await window.__actions[name]();
+    // What's put off till after
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    counts.on = false;
+    return counts.by;
+  };
+  // How frame colors have the rows look, and how they do once every row's
+  // been done over, after the panel's changed as it does for each of these
+  window.__colors = async () => {
+    const looks = () => [...panel.querySelectorAll("[style], [data-ligma-frame-color]")].map((node) => `${node.className} ${node.getAttribute("style")} ${node.hasAttribute("data-ligma-frame-color")}`).join("\n");
+    const settle = async () => { for (let i = 0; i < 3; i++) await frame(); };
+    const icons = (row) => row.querySelector('[role="img"]');
+    const changes = {
+      "a layer's pointed at": () => (panel.children[2].firstElementChild.className = "layer_row--box--a layer_row--hovered--a"),
+      "an icon's drawn again": () => icons(panel.children[4]).replaceWith(rowOf(lists[page][top + 4]).querySelector('[role="img"]')),
+      "a row's another layer's": () => (panel.children[6].querySelector("[data-testid$=-layers-panel-row]").dataset.testid = `${lists[page][0][0]}-layers-panel-row`),
+      "it's scrolled": () => (panel.firstElementChild.remove(), panel.append(rowOf(lists[page][top + SHOWN]))),
+      "a frame's closed": () => {
+        const row = panel.querySelector('[data-testid="layer-row-with-children"]');
+        window.__nodes.get(row.querySelector("[data-testid$=-layers-panel-row]").dataset.testid.replace("-layers-panel-row", "")).expanded = false;
+        row.querySelector("button").className = "closed";
+      },
+      "a layer's gone, and its row not yet": () => {
+        const row = panel.children[8];
+        window.__nodes.delete(row.querySelector("[data-testid$=-layers-panel-row]").dataset.testid.replace("-layers-panel-row", ""));
+        row.querySelector("[data-testid$=-layers-panel-row]").className += " going";
+      },
+      "a frame's added": () => {
+        const [id, depth] = ["99:1", 0];
+        new Layer(id, "FRAME", figma.currentPage);
+        panel.prepend(rowOf([id, depth]));
+      },
+    };
+    const wrong = [];
+    for (const [name, change] of Object.entries(changes)) {
+      // Past the second for which how many frames there are is kept
+      await new Promise((resolve) => setTimeout(resolve, 1300));
+      change();
+      await settle();
+      const now = looks();
+      window.__ligmaFrameColors(JSON.parse(localStorage.getItem("ligma-frame-colors")) ?? { on: true, tint: true, palette: "rainbow", rev: 2 });
+      await settle();
+      if (now !== looks() || !now.includes("oklch")) wrong.push(name);
+    }
+    return wrong;
+  };
+  return Object.keys(window.__actions);
+};
+
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-let failed = 0;
-try {
+const launched = [];
+// A browser of its own with a page of `html`, `sources` run in it before it
+const launch = async (html, sources) => {
+  const profile = fs.mkdtempSync(path.join(os.tmpdir(), "ligma-scripts-"));
+  const running = spawn(
+    browser,
+    [
+      "--headless=new",
+      `--user-data-dir=${profile}`,
+      "--remote-debugging-port=0",
+      "--no-first-run",
+      "--disable-extensions",
+      "--disable-background-networking",
+      "--disable-component-update",
+      "--host-resolver-rules=MAP * ~NOTFOUND",
+      "--disable-gpu",
+      "--js-flags=--expose-gc",
+      "about:blank",
+    ],
+    { stdio: "ignore" },
+  );
+  launched.push({ profile, running });
   const portFile = path.join(profile, "DevToolsActivePort");
   for (let i = 0; i < 150 && !fs.existsSync(portFile); i++) await wait(100);
   const port = fs.readFileSync(portFile, "utf8").split("\n")[0];
@@ -578,6 +864,8 @@ try {
   let loaded;
   const load = new Promise((resolve) => (loaded = resolve));
   const errors = new Set();
+  let events = [];
+  let traceEnded;
   socket.onmessage = ({ data }) => {
     const { id, method, params, result, error } = JSON.parse(data);
     if (id) {
@@ -586,11 +874,13 @@ try {
       return error ? reject(new Error(error.message)) : resolve(result);
     }
     if (method === "Page.loadEventFired") loaded();
+    if (method === "Tracing.dataCollected") events.push(...params.value);
+    if (method === "Tracing.tracingComplete") traceEnded();
     if (method === "Runtime.exceptionThrown") errors.add((params.exceptionDetails.exception?.description ?? params.exceptionDetails.text).split("\n").slice(0, 2).join(" "));
     if (method !== "Fetch.requestPaused") return;
     const { requestId, request } = params;
     if (new URL(request.url).pathname !== "/design/test") return send("Fetch.failRequest", { requestId, errorReason: "Aborted" });
-    send("Fetch.fulfillRequest", { requestId, responseCode: 200, responseHeaders: [{ name: "content-type", value: "text/html" }], body: Buffer.from(PAGE).toString("base64") });
+    send("Fetch.fulfillRequest", { requestId, responseCode: 200, responseHeaders: [{ name: "content-type", value: "text/html" }], body: Buffer.from(html).toString("base64") });
   };
   const evaluate = async (expression) => {
     const { result, exceptionDetails } = await send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
@@ -600,20 +890,16 @@ try {
   await send("Page.enable");
   await send("Runtime.enable");
   await send("Fetch.enable", { patterns: [{ urlPattern: "*" }] });
-  for (const source of [`(${BEFORE})()`, `window.__row = ${JSON.stringify(row(0))}`, ...scripts]) await send("Page.addScriptToEvaluateOnNewDocument", { source });
+  for (const source of sources) await send("Page.addScriptToEvaluateOnNewDocument", { source });
   await send("Page.navigate", { url: "https://www.figma.com/design/test" });
   await load;
-  const { checks, did } = await evaluate(`(${CHECKS})()`);
-  checks.push(["no script failed", errors.size ? [...errors].join("\n        ") : null]);
-
-  // The time each script takes, the browser's own work for it with it
-  await send("Profiler.enable");
-  await send("Profiler.setSamplingInterval", { interval: 200 });
-  const times = {};
-  for (const [name, run] of [["editing", "window.__edit(240)"], ["still", "new Promise((r) => setTimeout(r, 4000))"], ["panning", "window.__pan(4000)"]]) {
-    await wait(name === "still" ? 2500 : 0);
+  // The time each script takes while `run` does, the browser's own work for
+  // it with it
+  const timed = async (run) => {
+    await send("Profiler.enable");
+    await send("Profiler.setSamplingInterval", { interval: 200 });
     await send("Profiler.start");
-    await evaluate(run);
+    await run();
     const { profile } = await send("Profiler.stop");
     const nodes = new Map(profile.nodes.map((node) => [node.id, node]));
     for (const node of profile.nodes) for (const child of node.children ?? []) nodes.get(child).parent = node;
@@ -625,8 +911,86 @@ try {
       const script = node.callFrame.url.slice(6, -3);
       spent[script] = (spent[script] ?? 0) + profile.timeDeltas[i] / 1000;
     });
-    times[name] = spent;
+    return spent;
+  };
+  const traced = async (run) => {
+    events = [];
+    const ended = new Promise((resolve) => (traceEnded = resolve));
+    await send("Tracing.start", { transferMode: "ReportEvents", traceConfig: { includedCategories: ["blink", "devtools.timeline"] } });
+    await run();
+    await send("Tracing.end");
+    await ended;
+    return events;
+  };
+  return { send, evaluate, errors, timed, traced };
+};
+
+// What each action costs the page with `sources` in it: what's counted by
+// script, how many elements are styled again, and the time the page's main
+// thread is busy, by script too. And its memory, once opened and after them all
+const acted = async (sources) => {
+  const { send, evaluate, timed, traced, errors } = await launch(PAGE, [`(${BEFORE})()`, ...sources]);
+  const metrics = async () => Object.fromEntries((await send("Performance.getMetrics")).metrics.map(({ name, value }) => [name, value]));
+  const held = async () => {
+    for (let i = 0; i < 3; i++) await send("HeapProfiler.collectGarbage");
+    const { JSHeapUsedSize, Nodes, JSEventListeners } = await metrics();
+    return { kb: JSHeapUsedSize / 1024, nodes: Nodes, listeners: JSEventListeners };
+  };
+  await send("Performance.enable");
+  const names = await evaluate(`(${ACTIONS})()`);
+  await wait(3500);
+  const memory = [await held()];
+  const actions = {};
+  for (const name of names) {
+    const act = (counted) => evaluate(`window.__act(${JSON.stringify(name)}, ${counted})`);
+    let by;
+    const events = await traced(async () => (by = await act(true)));
+    const styled = events.filter((event) => event.name === "UpdateLayoutTree").reduce((sum, { args }) => sum + (args.elementCount ?? 0), 0);
+    const before = await metrics();
+    const ms = await timed(() => act(false));
+    actions[name] = { by, styled, ms, busy: ((await metrics()).TaskDuration - before.TaskDuration) * 1000 };
   }
+  await wait(1500);
+  memory.push(await held());
+  const colors = sources.length ? await evaluate("window.__colors()") : [];
+  return { actions, memory, errors, colors };
+};
+
+let failed = 0;
+try {
+  const costs = Promise.all([acted([]), acted(scriptsOf(true))]);
+  costs.catch(() => {});
+  const { send, evaluate, errors, timed } = await launch(PAGE, [`(${BEFORE})()`, `window.__row = ${JSON.stringify(row(0))}`, ...scriptsOf(!!process.env.ALL)]);
+  const { checks, did } = await evaluate(`(${CHECKS})()`);
+  checks.push(["no script failed", errors.size ? [...errors].join("\n        ") : null]);
+
+  const times = {};
+  for (const [name, run] of [["editing", "window.__edit(240)"], ["still", "new Promise((r) => setTimeout(r, 4000))"], ["panning", "window.__pan(4000)"]]) {
+    await wait(name === "still" ? 2500 : 0);
+    times[name] = await timed(() => evaluate(run));
+  }
+
+  const [alone, ours] = await costs;
+  const total = (counts = {}) => Object.values(counts).reduce((sum, n) => sum + n, 0);
+  const rows = Object.entries(ours.actions).map(([name, { by, styled, ms, busy }]) => {
+    const page = alone.actions[name];
+    const longest = Object.entries(by.longest ?? {}).sort((a, b) => b[1] - a[1])[0] ?? ["", 0];
+    return { name, by, ms, styled, more: styled - page.styled, counts: ["events", "observers", "layouts", "lookups", "reads"].map((what) => total(by[what])), busy: [page.busy, busy], longest };
+  });
+
+  const check = (name, wrong) => checks.push([name, wrong.length ? wrong.join("\n        ") : null]);
+  // Frame colors style the rows that come into view, the rest nothing
+  const few = rows.filter(({ name }) => !/scrolling|undoing|switching/.test(name));
+  check("typing, dragging, pointing at layers and menus have no more of the page styled again than without Ligma", few.filter(({ more }) => more > 10).map(({ name, more }) => `${name}: ${more} more elements`));
+  check("only layers whose rows change are measured and looked up", rows.filter(({ name, counts: [, , layouts, lookups] }) => /typing|pointing|scrolling|undoing/.test(name) && (layouts > 1000 || lookups > 1000)).map(({ name, counts }) => `${name}: ${counts[2]} measured, ${counts[3]} looked up`));
+  check("frame colors look as they would with every row done over", ours.colors);
+  const [opened, after] = ours.memory.map((memory, i) => ({ mb: (memory.kb - alone.memory[i].kb) / 1024, nodes: memory.nodes - alone.memory[i].nodes, listeners: memory.listeners }));
+  check("Ligma's scripts hold little in a big file, and no more after 20 page switches", [
+    ...(opened.mb > 3.2 ? [`${opened.mb.toFixed(1)} MB once opened`] : []),
+    ...(after.mb > opened.mb + 0.8 ? [`${(after.mb - opened.mb).toFixed(1)} MB more after`] : []),
+    ...(after.nodes > opened.nodes + 5 || after.listeners > opened.listeners ? [`${after.nodes - opened.nodes} nodes and ${after.listeners - opened.listeners} listeners more after`] : []),
+  ]);
+  check("no script failed there either", [...ours.errors]);
 
   for (const [name, error, said] of checks) {
     if (error) failed++;
@@ -641,13 +1005,22 @@ try {
     const most = Object.entries(times[name]).sort((a, b) => b[1] - a[1]).slice(0, 6);
     console.log(`  ${most.map(([script, value]) => `${script} ${value.toFixed(1)}`).join(", ")}`);
   }
+  console.log(`\nWith all settings on, over a page without Ligma\n${"".padEnd(28)}${["events", "observers", "layouts", "lookups", "reads", "restyled", "alone", "page ms", "alone", "longest"].map((name) => wide(name)).join("")}`);
+  for (const { name, ms, styled, more, counts, busy, longest } of rows) {
+    console.log(name.padEnd(28) + [...counts, styled, styled - more, ...[busy[1], busy[0], longest[1]].map((value) => value.toFixed(1))].map((value) => wide(value)).join(""));
+    const most = Object.entries(ms).sort((a, b) => b[1] - a[1]).slice(0, 6);
+    console.log(`  ${most.map(([script, value]) => `${script} ${value.toFixed(1)}`).join(", ")}`);
+  }
+  for (const [name, { mb, nodes, listeners }] of Object.entries({ "Held once opened": opened, "Held after": after })) console.log(`${name.padEnd(28)}${mb.toFixed(1)} MB of JS, ${nodes} nodes, ${listeners} listeners`);
   console.log(`\n${failed ? `${failed} of ${checks.length} failed` : `all ${checks.length} passed`}`);
   await send("Browser.close").catch(() => {});
 } finally {
-  running.kill();
+  for (const { running } of launched) running.kill();
   await wait(300);
-  try {
-    fs.rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
-  } catch {}
+  for (const { profile } of launched) {
+    try {
+      fs.rmSync(profile, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    } catch {}
+  }
 }
 process.exit(failed ? 1 : 0);
