@@ -15040,7 +15040,16 @@ const PAGE_JS: &str = r##"(() => {
     if (busy()) return refuse(figma);
     restacking = true;
     showSection();
+    let why = "";
     try {
+      // Made again without them, the copies of layers that are gone would
+      // go too, with nothing to show it
+      for (const { effect, settings } of layers)
+        for (const seed of settings.seeds ?? [])
+          if (!(await seedOf(figma, settings, seed.id ?? seed))) {
+            why = `, layers ${effect.name} is made of are gone`;
+            throw new Error("gone");
+          }
       const stack = stackOf(outer);
       const end = stack.includes(base) ? stack.indexOf(base) : stack.length;
       const starts = [0];
@@ -15062,7 +15071,7 @@ const PAGE_JS: &str = r##"(() => {
       try {
         if (!outer.removed) selectOwn([outer]);
       } catch {}
-      figma.notify("Couldn't change the effects", { timeout: 2000 });
+      figma.notify(`Couldn't change the effects${why}`, { timeout: why ? 4000 : 2000 });
     }
     restacking = false;
     handedOn = null;

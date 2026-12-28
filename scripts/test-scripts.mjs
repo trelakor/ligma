@@ -2575,6 +2575,31 @@ const FILE_CHECKS = async (part, parts) => {
     await wait(200);
     is([over.group.parent === set, set.children.length, source.parent === over.group, source.absoluteTransform[0][2], page.children.length], [true, 2, true, place, 1], "once it's removed");
   });
+  await check("an effect whose layers are gone keeps its copies as one under it is taken out", async () => {
+    const [page] = file.pages;
+    const [said, { notify }] = [[], figma];
+    figma.notify = (text) => said.push(text);
+    try {
+      for (const [id, name, role] of [["scatterBrush", "Scatter Brush", "made"], ["shapeFill", "Shape Fill", "fill-copy"]])
+        for (const gone of ["all", "one", "none"]) {
+          const seed = file.layer("seed", page, { width: 4, height: 4 });
+          const ids = gone === "all" ? ["9:9"] : gone === "one" ? [seed.id, "9:9"] : [seed.id];
+          const { group, layers, source } = effect(id, name, { seeds: id === "shapeFill" ? ids.map((id) => ({ id, weight: 1 })) : ids }, [role, "source"]);
+          source.remove();
+          const under = effect("repeater", "Repeater", { copies: 1 }, ["copy", "source"], group);
+          under.group.data["repeater-role"] = "source";
+          under.source.width = 60;
+          page.selection = [group];
+          await press("Remove Repeater");
+          await until(() => said.length || group.removed, `${name}: nothing's done`);
+          await wait(100);
+          is([layers[0].removed, said.splice(0)], gone === "none" ? [true, []] : [false, [`Couldn't change the effects, layers ${name} is made of are gone`]], `${name}, ${gone} gone`);
+          for (const each of [...page.children]) each.remove();
+        }
+    } finally {
+      figma.notify = notify;
+    }
+  });
   await check("a shape in something hidden, as under another effect, is still filled", async () => {
     const [page] = file.pages;
     const copies = (group) => group.children.filter((each) => each.data["repeater-role"] === "fill-copy" && each.visible).length;
