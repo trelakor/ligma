@@ -6549,7 +6549,7 @@ impl Painter {
             }
             let at = Instant::now();
             let level = self.level(&self.units[unit], px, false);
-            if let Some((drawn, drawn_counts)) = self.drawn(unit, level, true, px, true) {
+            if let Some((drawn, drawn_counts)) = self.drawn(unit, level, true, px) {
                 counts += drawn_counts;
                 pictures.push(drawn);
             }
@@ -6859,7 +6859,7 @@ impl Painter {
             if !self.pictures.contains_key(&(self.units[unit].slot, self.units[unit].section, level, true)) {
                 recorded += 1;
             }
-            if let Some((drawn, _)) = self.drawn(unit, level, true, px, true) {
+            if let Some((drawn, _)) = self.drawn(unit, level, true, px) {
                 pictures.push((self.units[unit].bounds, drawn));
             }
         }
@@ -11153,15 +11153,14 @@ impl Painter {
     /// Unit `unit` as drawn at `scale` device pixels a unit, with its
     /// picture for `level`: an image of it drawn once for that scale where
     /// that comes out the same, so a unit over several tiles, or tiles and
-    /// whole views, is drawn once rather than for each. `on_grid` if it's
-    /// drawn with the page's origin on a whole device pixel
-    fn drawn(&mut self, unit: usize, level: i32, aa: bool, scale: f32, on_grid: bool) -> Option<(Drawn, Counts)> {
+    /// whole views, is drawn once rather than for each
+    fn drawn(&mut self, unit: usize, level: i32, aa: bool, scale: f32) -> Option<(Drawn, Counts)> {
         let recorded = self.picture(unit, level, aa)?;
         let (picture, counts) = (recorded.picture.clone(), recorded.counts);
         let (slot, section, bounds, alone) = (self.units[unit].slot, self.units[unit].section, self.units[unit].bounds, self.units[unit].alone);
         let device: skia_safe::IRect = Rect::from_ltrb(bounds.left * scale, bounds.top * scale, bounds.right * scale, bounds.bottom * scale).round_out();
         let device = device.with_outset((1, 1));
-        if self.rasters_off || !on_grid || !alone || device.width() > RASTER_SIDE || device.height() > RASTER_SIDE || device.width().max(device.height()) < RASTER_MIN {
+        if self.rasters_off || !alone || device.width() > RASTER_SIDE || device.height() > RASTER_SIDE || device.width().max(device.height()) < RASTER_MIN {
             return Some((Drawn::Picture(picture), counts));
         }
         let key = (slot, section, level, aa, scale.to_bits());
@@ -11859,7 +11858,7 @@ impl Painter {
             }
             let level = self.level(&self.units[unit], px, exact);
             let level = if draft { DRAFT_LEVEL + level } else { level };
-            if let Some((drawn, drawn_counts)) = self.drawn(unit, level, aa, px * ss as f32, true) {
+            if let Some((drawn, drawn_counts)) = self.drawn(unit, level, aa, px * ss as f32) {
                 counts += drawn_counts;
                 pictures.push(drawn);
             }
@@ -12832,7 +12831,7 @@ impl Painter {
                     post.pre_scale((px, px), None);
                     super::emit::unit(post);
                 }
-                if let Some((drawn, _)) = self.drawn(unit, level, true, px, true) {
+                if let Some((drawn, _)) = self.drawn(unit, level, true, px) {
                     pictures.push(drawn);
                     units.push(unit);
                 }
