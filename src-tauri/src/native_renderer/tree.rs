@@ -2447,6 +2447,11 @@ pub struct Drawer<'a> {
     /// Whether anything it's drawn in a pattern's tile has a shader that takes
     /// long without a GPU
     slow: bool,
+    /// How much smaller than its source what's drawn is, in a pattern's tile
+    factor: f32,
+    /// How many times rounder and more blurred than they are boxes are drawn,
+    /// see `Drawer::shadow_inside`
+    swollen: f32,
     /// The color a silhouette's drawn in, rather than in a layer of it
     shade: Option<skia_safe::ColorFilter>,
     /// The page's color, under what a background blur blurs: it shows none
@@ -2520,6 +2525,8 @@ impl<'a> Drawer<'a> {
             lit: false,
             whole: false,
             slow: false,
+            factor: 1.0,
+            swollen: 1.0,
             shade: None,
             page: None,
             on_page: false,
@@ -2684,7 +2691,13 @@ impl<'a> Drawer<'a> {
                 self.counts.native += 1;
                 let Some(geometry) = &node.geometry else { return };
                 let Some(path) = &geometry.path else { return };
-                let mut path = self.tree.skia_path(path);
+                let mut path = match path.metadata.as_ref().map(|metadata| metadata.shape()) {
+                    Some(rt::Shape::RoundedRect { radii, .. }) if self.swollen != 1.0 => {
+                        let radius = radii[0] * self.swollen;
+                        Path::rrect(RRect::new_rect_xy(self.tree.skia_path(path).bounds(), radius, radius), None)
+                    }
+                    _ => self.tree.skia_path(path),
+                };
                 self.canvas.save();
                 self.canvas.concat(&rt::to_matrix(&node.transform.unwrap_or(rt::IDENTITY)));
                 if !patterned(&geometry.paints) {
@@ -2782,7 +2795,8 @@ impl<'a> Drawer<'a> {
                 if ext.blur_op_type == Some(rt::BlurOpType::Progressive) {
                     return self.progressive(node, bounds);
                 }
-                let sigma = draw::tent_sigma(finite(node.radius) as f64);
+                let sigma = draw::tent_sigma((finite(node.radius) * self.swollen) as f64);
+                let bounds = if self.swollen > 1.0 { bounds.with_outset((3.0 * sigma, 3.0 * sigma)) } else { bounds };
                 if (sigma <= 0.0 && !(self.on_page && self.page.is_some())) || skip(4) || self.flat(bounds) {
                     self.on_page = false;
                     return self.blurred(node);
@@ -3302,6 +3316,12 @@ impl<'a> Drawer<'a> {
     /// and blurred, isn't, `kept` inside `alpha`
     fn shadow_inside(&mut self, node: &Node, alpha: u32, color: u32, bounds: Rect, kept: bool) {
         let ext = node.ext();
+        // Figma's own mistake, which its exports have too: in a pattern
+        // that's scaled, a box's shadow is as round and as blurred as if it
+        // weren't, though as far away and as spread as it should be
+        if self.factor != 1.0 && self.tree.boxed_shadow(alpha, color, &self.canvas.local_to_device_as_3x3()) {
+            self.swollen = 1.0 / self.factor;
+        }
         self.canvas.save_layer(&SaveLayerRec::default().bounds(&bounds));
         super::emit::layer(self.canvas, Some(&bounds));
         if !self.cast {
@@ -3335,6 +3355,7 @@ impl<'a> Drawer<'a> {
             self.canvas.restore();
         }
         self.canvas.restore();
+        self.swollen = 1.0;
     }
 
     fn masked(&mut self, node: &Node, mut bounds: Rect) {
@@ -3687,7 +3708,7 @@ impl<'a> Drawer<'a> {
         let scale = if tiny { least } else { scale };
         let tile = if hard.is_some() { laid.tile } else { laid.whole };
         let mut hasher = rt::Mixer::new();
-        (format!("{:?}", laid.kind), laid.spacing[0].to_bits(), laid.spacing[1].to_bits(), frame.left.to_bits(), frame.top.to_bits(), fine.map(f32::to_bits), tiny).hash(&mut hasher);
+        (format!("{:?}", laid.kind), laid.spacing[0].to_bits(), laid.spacing[1].to_bits(), frame.left.to_bits(), frame.top.to_bits(), fine.map(f32::to_bits), tiny, (self.factor * laid.factor).to_bits()).hash(&mut hasher);
         let key = (source, hasher.finish(), scale.to_bits());
         let cached = self.tree.patterns.lock().unwrap().get_mut(&key).map(|tile| {
             tile.used = std::time::Instant::now();
@@ -3711,6 +3732,7 @@ impl<'a> Drawer<'a> {
                 let canvas = recorder.begin_recording(Rect::from_size(drawn.size()), false);
                 let mut inner = Drawer::new(self.tree, self.images, self.kit, canvas, scale);
                 inner.patterns = self.patterns + 1;
+                inner.factor = self.factor * laid.factor;
                 inner.aa = self.aa || tiny || hard.is_some();
                 inner.hard = hard.is_some();
                 let start = laid.start;
@@ -3869,7 +3891,7 @@ impl<'a> Drawer<'a> {
         let from_screen = self.canvas.local_to_device_as_3x3().invert()?;
         let mut inner = Drawer::new(self.tree, self.images, self.kit, canvas, self.px);
         (inner.aa, inner.hard, inner.draft, inner.page) = (self.aa, self.hard, self.draft, self.page);
-        (inner.depth, inner.patterns, inner.facing, inner.fitted) = (self.depth, self.patterns, self.facing, self.fitted);
+        (inner.depth, inner.patterns, inner.factor, inner.facing, inner.fitted) = (self.depth, self.patterns, self.factor, self.facing, self.fitted);
         inner.behind = self.behind.clone().map(|behind| spatial::Behind { m: Matrix::concat(&Matrix::concat(&to_image, &from_screen), &behind.m), ..behind });
         draw(&mut inner);
         self.missing_images.append(&mut inner.missing_images);
