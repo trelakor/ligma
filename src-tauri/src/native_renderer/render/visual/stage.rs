@@ -454,7 +454,7 @@ impl Stage {
         unsafe { SetUnhandledExceptionFilter(Some(crashed)) };
         super::BY_VELLO.store(vello, Ordering::SeqCst);
         // Not held by a test that failed
-        for held in [&effects::HELD, &super::super::INPUTS_HELD] {
+        for held in [&effects::HELD, &super::super::INPUTS_HELD, &super::super::LATER_HELD] {
             held.store(false, Ordering::SeqCst);
         }
         effects::HELD_RUNNING.store(0, Ordering::SeqCst);

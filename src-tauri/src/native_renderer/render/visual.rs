@@ -180,6 +180,41 @@ fn open_split<R>(name: &str, vello: bool, split: Option<u32>, test: impl FnOnce(
     out
 }
 
+/// Something of the renderer's that tests change
+trait Setting: 'static {
+    type Is: Copy;
+    fn put(&self, to: Self::Is) -> Self::Is;
+}
+
+macro_rules! settings {
+    ($($kind:ident: $is:ty),*) => {
+        $(impl Setting for std::sync::atomic::$kind {
+            type Is = $is;
+            fn put(&self, to: $is) -> $is {
+                self.swap(to, Ordering::SeqCst)
+            }
+        })*
+    };
+}
+
+settings!(AtomicBool: bool, AtomicI32: i32, AtomicU32: u32, AtomicU64: u64, AtomicUsize: usize);
+
+/// A setting changed till this goes, however the test ends: left as it was by
+/// one that failed, it failed those after it too
+struct Set<S: Setting>(&'static S, S::Is);
+
+impl<S: Setting> Set<S> {
+    fn to(setting: &'static S, to: S::Is) -> Set<S> {
+        Set(setting, setting.put(to))
+    }
+}
+
+impl<S: Setting> Drop for Set<S> {
+    fn drop(&mut self) {
+        self.0.put(self.1);
+    }
+}
+
 /// Fails with the pictures left to look at where `shown` isn't as `expected`
 fn check(test: &str, shown: &Picture, what: &str, expected: &Picture, allow: &Allow) {
     if (shown.width, shown.height) != (expected.width, expected.height) {

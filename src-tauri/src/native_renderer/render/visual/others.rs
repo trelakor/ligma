@@ -15,7 +15,7 @@ use super::memory::gpu_used;
 use super::shuffled::Random;
 use super::stage::{Look, Stage, DECODED, PACE};
 use super::steady::{cpu_time, threads};
-use super::{check, fail};
+use super::{check, fail, Set};
 
 const KINDS: [&str; 5] = ["moved", "typed", "recolored", "added", "deleted"];
 const COUNT: usize = 1200;
@@ -219,11 +219,11 @@ fn levels_wait_for_photos() {
     // All of the cards are below
     let look = Others::look().moved(0.0, -700.0);
     let (drawn, came) = (TILES_DRAWN[0].load(Ordering::SeqCst), Instant::now());
-    PACE.store(4, Ordering::Relaxed);
+    let slower = Set::to(&PACE, 4);
     DECODED.lock().unwrap().replace(Vec::new());
     stage.tab("others").send(&others.cards.page.whole(), |header| look.put(header));
     let shown = stage.still();
-    PACE.store(0, Ordering::Relaxed);
+    drop(slower);
     let (drawn, photos) = (TILES_DRAWN[0].load(Ordering::SeqCst) - drawn, DECODED.lock().unwrap().take().unwrap().len());
     let took = came.elapsed();
     println!("{test}: {drawn} tiles for {photos} photos in {took:?}");
@@ -254,11 +254,11 @@ fn photos_past_the_room_come_once() {
     let _budget = super::memory::Budget::of(24 << 20);
     // All of the cards are below
     let look = Others::look().moved(0.0, -700.0);
-    PACE.store(4, Ordering::Relaxed);
+    let slower = Set::to(&PACE, 4);
     DECODED.lock().unwrap().replace(Vec::new());
     stage.tab("others").send(&cards.page.whole(), |header| look.put(header));
     let shown = stage.still();
-    PACE.store(0, Ordering::Relaxed);
+    drop(slower);
     let decoded = DECODED.lock().unwrap().take().unwrap();
     let mut widest: HashMap<&str, u32> = HashMap::new();
     let again = decoded.iter().filter(|(key, side, ..)| widest.insert(key, (*side).max(widest.get(key.as_str()).copied().unwrap_or(0))).is_some_and(|had| had >= *side)).count();
@@ -278,8 +278,7 @@ fn settles(test: &str, stage: &mut Stage, cards: &mut Cards, cases: &[(usize, f6
         let _budget = super::memory::Budget::of(room << 20);
         let group = cards.group(count, 0, GRAY, at * 1000);
         cards.show(&[group]);
-        PACE.store(slow[0], Ordering::Relaxed);
-        VELLO_PACE.store(slow[1], Ordering::Relaxed);
+        let slower = (Set::to(&PACE, slow[0]), Set::to(&VELLO_PACE, slow[1]));
         DECODED.lock().unwrap().replace(Vec::new());
         let look = Look::new(-10.0, -10.0, scale, (1600, 1000));
         stage.tab(&name).send(&cards.page.whole(), |header| look.put(header));
@@ -287,8 +286,7 @@ fn settles(test: &str, stage: &mut Stage, cards: &mut Cards, cases: &[(usize, f6
         let had = DECODED.lock().unwrap().clone().unwrap();
         std::thread::sleep(Duration::from_millis(2500) + 2 * Duration::from_millis(slow[0] + slow[1]));
         let since = DECODED.lock().unwrap().take().unwrap().len() - had.len();
-        PACE.store(0, Ordering::Relaxed);
-        VELLO_PACE.store(0, Ordering::Relaxed);
+        drop(slower);
         let mut times: HashMap<(&str, u32), usize> = HashMap::new();
         had.iter().for_each(|(key, side, ..)| *times.entry((key, *side)).or_default() += 1);
         let most = times.values().copied().max().unwrap_or(0);
@@ -331,13 +329,12 @@ fn photos_past_the_room_go_a_few_at_a_time() {
     cards.show(&[group]);
     let mut stage = Stage::open(&cards.fixture, true, None);
     let _budget = super::memory::Budget::of(24 << 20);
-    MADE_SMALLER.no_time.store(true, Ordering::Relaxed);
+    let _no_time = Set::to(&MADE_SMALLER.no_time, true);
     MADE_SMALLER.most.store(0, Ordering::Relaxed);
     MADE_SMALLER.all.store(0, Ordering::Relaxed);
     let look = Others::look().moved(0.0, -700.0);
     stage.tab("others").send(&cards.page.whole(), |header| look.put(header));
     stage.still();
-    MADE_SMALLER.no_time.store(false, Ordering::Relaxed);
     let [most, all] = [&MADE_SMALLER.most, &MADE_SMALLER.all].map(|count| count.load(Ordering::Relaxed));
     println!("{test}: {all} made smaller, {most} at a time at most");
     if all < 100 || most > MADE_SMALLER_AT_ONCE {
@@ -351,8 +348,6 @@ fn photos_past_the_room_go_a_few_at_a_time() {
 #[test]
 fn photos_are_as_fine_as_fits() {
     let test = "others::photos_are_as_fine_as_fits";
-    let most = &super::super::ATLAS_IN_TEST[0];
-    let room = most.load(Ordering::Relaxed);
     let mut cards = Cards::new();
     let group = cards.group(400, 0, GRAY, 0);
     cards.show(&[group]);
@@ -361,7 +356,7 @@ fn photos_are_as_fine_as_fits() {
         let look = Look::new(-10.0, -10.0, 1.07, (1060, 1060)).on_pixels().moved(part, part);
         let at = |room: u64| {
             super::close();
-            most.store(room, Ordering::Relaxed);
+            let _room = Set::to(&super::super::ATLAS_IN_TEST[0], room);
             let mut stage = Stage::open(&cards.fixture, true, None);
             stage.tab("photos").send(&cards.page.clone().whole(), |header| look.put(header));
             let shown = stage.still();
@@ -371,7 +366,6 @@ fn photos_are_as_fine_as_fits() {
             (shown, drawn() - before)
         };
         let (all, tight, past) = (at(8192 * 8192), at(12 << 20), at(1 << 18));
-        most.store(room, Ordering::Relaxed);
         println!("{test} {what}: with room for a few {}, {} drawn at rest past it", past.0.apart(&all.0, 16), past.1);
         check(test, &tight.0, &format!("with room for all {what}"), &all.0, &SQUARES);
         if past.1 > 0 {
@@ -415,8 +409,7 @@ fn photos_past_the_room_rest_zoomed_back() {
 fn finer_only_so_many_times() {
     let test = "others::finer_only_so_many_times";
     super::close();
-    let most = &super::super::ATLAS_IN_TEST[0];
-    let room = most.swap(12 << 20, Ordering::Relaxed);
+    let _room = Set::to(&super::super::ATLAS_IN_TEST[0], 12 << 20);
     let mut cards = Cards::new();
     let group = cards.group(400, 0, GRAY, 0);
     cards.show(&[group]);
@@ -435,7 +428,6 @@ fn finer_only_so_many_times() {
         stage.still();
         shown.push(begun.load(Ordering::Relaxed));
     }
-    most.store(room, Ordering::Relaxed);
     println!("{test}: a tile begun {first} times opened, then {shown:?} as its photos came again and again");
     if first == 0 || shown[0] == 0 || begun.load(Ordering::Relaxed) > FINER_TIMES {
         fail(test, &[], &format!("a tile was begun {first} times opened, then {shown:?}"));

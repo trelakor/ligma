@@ -19,7 +19,7 @@ use super::super::super::validation::EXPECTED;
 use super::super::super::vello::FAIL_START;
 use super::super::{Gpu, FAIL_VELLO, LOSE_VELLO, STOP_VELLO};
 use super::stage::{Fixture, Stage};
-use super::{data, near, Look};
+use super::{data, near, Look, Set};
 
 /// The GPU this process draws with, which there's one of however often it's
 /// opened
@@ -215,10 +215,10 @@ fn needs_more_constants() {
         idle();
     }
     *EXPECTED.lock().unwrap() = Some(Vec::new());
-    LOSE.store(256 << 10, Ordering::SeqCst);
+    let _lose = Set::to(&LOSE, 256 << 10);
     // Each takes 256 bytes or more, and there are 128 KiB to begin with
     draw(&mut on.context, 700);
-    assert_eq!(LOSE.swap(0, Ordering::SeqCst), 0, "no more room was asked for");
+    assert_eq!(LOSE.load(Ordering::SeqCst), 0, "no more room was asked for");
     drop(surface);
     drop(on);
     EXPECTED.lock().unwrap().take();
@@ -246,6 +246,7 @@ fn troubled(test: &str, scene: &str, left: usize, trouble: impl FnOnce()) {
 /// Vello stops with tiles not yet checked, which Skia draws meanwhile
 #[test]
 fn vello_stopped() {
+    let _stops = Set::to(&STOP_VELLO, false);
     troubled("lost::vello_stopped", "interface", 0, || STOP_VELLO.store(true, Ordering::SeqCst));
     assert!(!STOP_VELLO.load(Ordering::SeqCst), "lost::vello_stopped: it never stopped");
 }
@@ -255,6 +256,7 @@ fn vello_stopped() {
 #[test]
 fn vello_lost() {
     for scene in ["blurs", "patterns", "images", "glass_layers", "gradients"] {
+        let _lost = Set::to(&LOSE_VELLO, false);
         troubled(&format!("lost::vello_lost::{scene}"), scene, 0, || LOSE_VELLO.store(true, Ordering::SeqCst));
         assert!(!LOSE_VELLO.load(Ordering::SeqCst), "lost::vello_lost::{scene}: it never was");
     }
@@ -277,7 +279,7 @@ fn vello_never_could() {
 #[test]
 fn vello_didnt_start() {
     super::close();
-    FAIL_START.store(1, Ordering::SeqCst);
+    let _fails = Set::to(&FAIL_START, 1);
     troubled("lost::vello_didnt_start", "interface", 0, || {});
     assert_eq!(FAIL_START.load(Ordering::SeqCst), 0, "lost::vello_didnt_start: it started");
 }

@@ -15,7 +15,7 @@ use super::super::{super::rt::Value, SLICE_IN_TEST};
 use super::page::{Fields, Page};
 use super::picture::LINE;
 use super::stage::{Fixture, Stage, PACE};
-use super::{data, left, Allow, Look, MADE_OF};
+use super::{data, left, Allow, Look, Set, MADE_OF};
 
 /// The scenes things are pasted from
 const PASTED: [&str; 5] = ["text", "blurs", "photos", "masks", "layouts"];
@@ -255,7 +255,7 @@ fn shuffle(name: &str, seed: u64, steps: usize, split: Option<u32>) -> Vec<Strin
         }
         stage.tab("edited");
         let units = if split.is_some() { [1, 3, usize::MAX][random.below(3)] } else { usize::MAX };
-        SLICE_IN_TEST[0].store(units, Ordering::Relaxed);
+        let slice = Set::to(&SLICE_IN_TEST[0], units);
         for (what, sent) in changes {
             done.push(what);
             stage.send(&sent, |header| look.put(header));
@@ -269,7 +269,7 @@ fn shuffle(name: &str, seed: u64, steps: usize, split: Option<u32>) -> Vec<Strin
         }
         let now = (!zoomed).then(|| stage.now());
         let still = stage.still();
-        SLICE_IN_TEST[0].store(usize::MAX, Ordering::Relaxed);
+        drop(slice);
         assert_eq!(stage.refused(), 0, "{name} {seed}: step {step}'s frames weren't taken in, after {done:?}");
         let mut opened = edited.page.clone();
         stage.tab(&format!("opened {step}")).send(&opened.whole(), |header| look.put(header));
@@ -400,8 +400,7 @@ fn arriving(name: &str, seed: u64, times: usize, split: Option<u32>) -> Vec<Stri
     for time in 0..times {
         stage.forget();
         let units = [1, 1, 3, usize::MAX][random.below(4)];
-        SLICE_IN_TEST[0].store(units, Ordering::Relaxed);
-        PACE.store([0, 0, 4, 15][random.below(4)], Ordering::Relaxed);
+        let slower = (Set::to(&SLICE_IN_TEST[0], units), Set::to(&PACE, [0, 0, 4, 15][random.below(4)]));
         let mut held = random.below(4) > 0;
         stage.images.hold(held);
         let mut at = random.below(looks.len());
@@ -465,8 +464,7 @@ fn arriving(name: &str, seed: u64, times: usize, split: Option<u32>) -> Vec<Stri
         }
         stage.images.hold(false);
         let shown = stage.still();
-        SLICE_IN_TEST[0].store(usize::MAX, Ordering::Relaxed);
-        PACE.store(0, Ordering::Relaxed);
+        drop(slower);
         // All of them are here by now, and nothing drawn before is
         let expected = truths.entry(at).or_insert_with(|| {
             stage.tab(&format!("opened {time}")).send(&fixture.frames[0], |header| looks[at].put(header));
@@ -525,7 +523,7 @@ fn images_come_as_edited() {
         for time in 0..4 {
             stage.forget();
             stage.images.hold(true);
-            PACE.store([0, 4, 15][random.below(3)], Ordering::Relaxed);
+            let slower = Set::to(&PACE, [0, 4, 15][random.below(3)]);
             let mut edited = Edited::new(Page::read(&fixture.frames[0]));
             stage.tab(&format!("edited {time}")).send(&edited.page.whole(), |header| look.put(header));
             let since = Instant::now();
@@ -559,7 +557,7 @@ fn images_come_as_edited() {
             }
             stage.images.hold(false);
             let shown = stage.still();
-            PACE.store(0, Ordering::Relaxed);
+            drop(slower);
             assert_eq!(stage.refused(), 0, "{name} {time}: frames weren't taken in, after {done:?}");
             stage.tab(&format!("opened {time}")).send(&edited.page.whole(), |header| look.put(header));
             let expected = stage.still();

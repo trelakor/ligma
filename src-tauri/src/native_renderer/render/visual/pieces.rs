@@ -3,7 +3,7 @@
 //! apart, which the scenes are too small to be, so they're split here as
 //! small as they can be
 
-use super::{super::{SCENES_GREW, SLICE_IN_TEST, VELLO_PACE}, check, near, open, open_split, picture::Allow, scenes, view};
+use super::{super::{SCENES_GREW, SLICE_IN_TEST, VELLO_PACE}, check, near, open, open_split, picture::Allow, scenes, view, Set};
 use std::{
     sync::atomic::Ordering,
     time::{Duration, Instant},
@@ -55,7 +55,7 @@ fn images_between_passes() {
             open.stage.forget();
             open.stage.images.hold(true);
             // One each, by one thread or another
-            most.store(1, Ordering::Relaxed);
+            let slice = Set::to(most, 1);
             let stage = open.start(look);
             let begun = Instant::now();
             while stage.images.requests.queue.lock().unwrap().is_empty() && begun.elapsed() < Duration::from_secs(20) {
@@ -71,7 +71,7 @@ fn images_between_passes() {
             between += (last.0 >= after) as usize;
             stage.images.hold(false);
             let shown = stage.still();
-            most.store(usize::MAX, Ordering::Relaxed);
+            drop(slice);
             check(&format!("pieces::images_between_passes::{after}"), &shown, "drawn whole", &whole, &allow);
         }
         println!("pieces::images_between_passes: {between} came between passes");
@@ -92,9 +92,8 @@ fn scenes_kept_between_passes() {
             .map(|_| {
                 open.stage.forget();
                 let before = [&SCENES_GREW, stopped].map(|count| count.load(Ordering::Relaxed));
-                most.store(20, Ordering::Relaxed);
+                let _slice = Set::to(most, 20);
                 open.start(look).still();
-                most.store(usize::MAX, Ordering::Relaxed);
                 (SCENES_GREW.load(Ordering::Relaxed) - before[0], stopped.load(Ordering::Relaxed) - before[1])
             })
             .collect();
@@ -117,17 +116,17 @@ fn slow_drawing_isnt_idle() {
         open.start(look).still();
         open.stage.forget();
         let before = [&SCENES_GREW, stopped].map(|count| count.load(Ordering::Relaxed));
-        most.store(20, Ordering::Relaxed);
+        let slice = Set::to(most, 20);
         // A pass that stops partway takes half this
-        VELLO_PACE.store(2000, Ordering::Relaxed);
+        let pace = Set::to(&VELLO_PACE, 2000);
         let stage = open.start(look);
         let begun = Instant::now();
         while stopped.load(Ordering::Relaxed) < before[1] + 6 && begun.elapsed() < Duration::from_secs(60) {
             std::thread::sleep(Duration::from_millis(20));
         }
-        VELLO_PACE.store(0, Ordering::Relaxed);
+        drop(pace);
         stage.still();
-        most.store(usize::MAX, Ordering::Relaxed);
+        drop(slice);
         let [grew, stopped] = [SCENES_GREW.load(Ordering::Relaxed) - before[0], stopped.load(Ordering::Relaxed) - before[1]];
         println!("{test}: {grew} bytes of room made in {stopped} passes that stopped, over {:.1?}", begun.elapsed());
         assert!(stopped >= 6, "{test}: only {stopped} passes were stopped");

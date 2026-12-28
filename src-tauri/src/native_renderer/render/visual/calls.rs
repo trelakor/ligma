@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Dxgi::*;
 use super::super::super::present::SHOWN;
 use super::super::super::shader_cache::replace;
 use super::stage::Till;
-use super::{open, Look, BARE};
+use super::{open, Look, Set, BARE};
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -275,7 +275,7 @@ pub fn memory_asked(goes: impl FnOnce()) -> i64 {
 }
 
 /// How often each thread made each call from here on, till it's `ended`
-pub struct Counted(Instant);
+pub struct Counted(Instant, Set<AtomicBool>);
 
 /// Calls by thread and name, how long it was, and frames shown meanwhile
 pub struct Calls {
@@ -289,12 +289,11 @@ impl Counted {
         wrap();
         *FOUND.lock().unwrap() = Some(Found::default());
         SHOWN.lock().unwrap().replace(Vec::new());
-        COUNTING.store(true, Ordering::SeqCst);
-        Counted(Instant::now())
+        Counted(Instant::now(), Set::to(&COUNTING, true))
     }
 
     pub fn end(self) -> Calls {
-        COUNTING.store(false, Ordering::SeqCst);
+        drop(self.1);
         let frames = SHOWN.lock().unwrap().take().unwrap_or_default().len();
         Calls { found: FOUND.lock().unwrap().take().unwrap_or_default(), took: self.0.elapsed(), frames }
     }

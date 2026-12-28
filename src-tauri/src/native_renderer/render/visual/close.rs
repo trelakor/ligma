@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 
 use super::super::super::vello::{BLURRED_MOST, BLURRED_PIXELS, BLURS_HELD, BLUR_ROOM_IN_TEST, DEEP, LOOSE};
 use super::picture::Picture;
-use super::{fail, open, view, Look};
+use super::{fail, open, view, Look, Set};
 
 /// How far off a square of 10 pixels may be from the step before scaled up,
 /// which is softer
@@ -113,7 +113,7 @@ fn seen_through(scene: &str, quarter: usize) {
             let middle = (whole.x + at(0.7548776662466927) * whole.size.0 as f64, whole.y + at(0.5698402909980532) * whole.size.1 as f64);
             let look = Look::new(middle.0 - size.0 as f64 / scale / 2.0, middle.1 - size.1 as f64 / scale / 2.0, scale, size);
             let mut draw = |loose: bool| {
-                LOOSE.store(loose, Ordering::Relaxed);
+                let _loose = Set::to(&LOOSE, loose);
                 BLURRED_MOST.store(0, Ordering::Relaxed);
                 // Without Figma's pixel grid, whose lines are light or dark by
                 // what's under them, which the least rounding turns over
@@ -124,7 +124,6 @@ fn seen_through(scene: &str, quarter: usize) {
                     header["grid"] = false.into();
                 });
                 let shown = stage.still();
-                LOOSE.store(false, Ordering::Relaxed);
                 (shown, BLURRED_MOST.load(Ordering::Relaxed) as f64 / (size.0 * size.1) as f64)
             };
             let ((shown, few), (expected, many)) = (draw(false), draw(true));
@@ -191,7 +190,7 @@ fn deep_glass_over_more() {
     let size = (1280, 800);
     let mut most = (0.0, String::new());
     for (deep, scales) in [(100, [36.0, 120.0, 250.0]), (15, [250.0; 3])] {
-        DEEP.store(deep, Ordering::Relaxed);
+        let _deep = Set::to(&DEEP, deep);
         for scene in ["glass_clear", "glass_checker", "glass_groups"] {
             open(&format!("scenes/{scene}"), true, |open| {
                 let whole = view(scene, "x1");
@@ -216,7 +215,6 @@ fn deep_glass_over_more() {
             });
         }
     }
-    DEEP.store(0, Ordering::Relaxed);
     println!("at most {:.0} bytes a pixel, {}", most.0, most.1);
     assert!(most.0 <= MOST_HELD, "{}: blurs held {:.0} bytes a pixel of the view, where {MOST_HELD} is the most", most.1, most.0);
 }
@@ -231,7 +229,7 @@ fn deep_glass_far_out() {
     let room = BLUR_ROOM_IN_TEST.load(Ordering::Relaxed);
     open("scenes/glass_settings", true, |open| {
         let mut draw = |room: i32| {
-            BLUR_ROOM_IN_TEST.store(room, Ordering::Relaxed);
+            let _room = Set::to(&BLUR_ROOM_IN_TEST, room);
             BLURRED_MOST.store(0, Ordering::Relaxed);
             (open.start(look).still(), BLURRED_MOST.load(Ordering::Relaxed))
         };
@@ -240,7 +238,6 @@ fn deep_glass_far_out() {
         assert!(least > 0, "{test}: with little room it wasn't drawn as blurs");
         assert!(most > 2 * least, "{test}: what's under it wasn't drawn finer, {most} pixels rather than {least}");
     });
-    BLUR_ROOM_IN_TEST.store(room, Ordering::Relaxed);
 }
 
 /// Whichever way what's under deep glass is drawn for the room there is, the
@@ -251,12 +248,11 @@ fn deep_glass_drawn_once() {
     const STEPS: usize = 12;
     let test = "close::deep_glass_drawn_once";
     let look = view("glass_settings", "small");
-    let whole = BLUR_ROOM_IN_TEST.load(Ordering::Relaxed);
     let drawn = || [0, 1].map(|at| super::super::DRAWN_IN_TEST[at].load(Ordering::Relaxed));
     let mut most = (0, 0);
     open("scenes/glass_settings", true, |open| {
         for room in [256, 1024, 4096] {
-            BLUR_ROOM_IN_TEST.store(room, Ordering::Relaxed);
+            let _room = Set::to(&BLUR_ROOM_IN_TEST, room);
             let stage = open.start(look);
             stage.still();
             let before = drawn();
@@ -273,6 +269,5 @@ fn deep_glass_drawn_once() {
             most = most.max((again, room));
         }
     });
-    BLUR_ROOM_IN_TEST.store(whole, Ordering::Relaxed);
     assert!(most.0 <= 2, "{test}: {} views drawn again with {} rows of room", most.0, most.1);
 }

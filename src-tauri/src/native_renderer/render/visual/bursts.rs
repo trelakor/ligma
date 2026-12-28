@@ -16,7 +16,7 @@ use super::memory::gpu_used;
 use super::page::{Fields, Page};
 use super::shuffled::Random;
 use super::stage::{Fixture, Look, Stage, DECODED, DRAWN_FROM, PACE};
-use super::{check, data, fail, Allow};
+use super::{check, data, fail, Allow, Set};
 
 /// As `edits::REDRAWN`
 const REDRAWN: Allow = Allow { most: 16, some: 1000, line: 2 };
@@ -154,8 +154,7 @@ fn photos_pasted_and_swapped_while_panning() {
     let rounds = [("as fast as they come".to_string(), 0, 0, 55), ("slowly".to_string(), 10, 0, 55)].into_iter().chain(slow);
     for (name, pace, drawing, swapped_at) in rounds {
         let name = &name[..];
-        PACE.store(pace, Ordering::Relaxed);
-        VELLO_PACE.store(drawing, Ordering::Relaxed);
+        let _slower = (Set::to(&PACE, pace), Set::to(&VELLO_PACE, drawing));
         stage.forget();
         stage.tab(name).send(&first, |header| look.put(header));
         stage.still();
@@ -235,8 +234,6 @@ fn photos_pasted_and_swapped_while_panning() {
         check(test, &shown.coarse(), "opened like that", &stage.still().coarse(), &SQUARES);
         assert!(wrong.is_empty(), "{test} {name}:\n{}", wrong.join("\n"));
     }
-    PACE.store(0, Ordering::Relaxed);
-    VELLO_PACE.store(0, Ordering::Relaxed);
 }
 
 /// How long the window stands still as that's done: timings, for `--quiet`
@@ -406,7 +403,7 @@ fn text_whose_font_comes_late() {
             if time % 2 == 0 {
                 stage.still();
             }
-            SLICE_IN_TEST[0].store([1, 3, usize::MAX][random.below(3)], Ordering::Relaxed);
+            let slice = Set::to(&SLICE_IN_TEST[0], [1, 3, usize::MAX][random.below(3)]);
             let changed: Vec<u32> = (0..1 + random.below(texts.len())).map(|_| texts[random.below(texts.len())]).collect::<HashSet<u32>>().into_iter().collect();
             let nothing = page.path(path_of(&page.node(texts[0])), |path| {
                 path.keep(|name| name != "metadata");
@@ -428,7 +425,7 @@ fn text_whose_font_comes_late() {
                 std::thread::sleep(Duration::from_millis([0, 0, 5, 20][random.below(4)]));
             }
             let shown = [("at once", stage.now()), ("still", stage.still())];
-            SLICE_IN_TEST[0].store(usize::MAX, Ordering::Relaxed);
+            drop(slice);
             assert_eq!(stage.refused(), 0, "{test}: {scene} {time} wasn't taken in");
             stage.tab(&format!("opened {time}")).send(&page.whole(), |header| look.put(header));
             let fresh = stage.still();
@@ -473,8 +470,7 @@ fn pages_switched_as_they_load() {
             frames.push((if whole { page.whole() } else { edit }, color));
         }
         let sent = RefCell::new(Vec::new());
-        PACE.store(12, Ordering::Relaxed);
-        VELLO_PACE.store(slow, Ordering::Relaxed);
+        let slower = (Set::to(&PACE, 12), Set::to(&VELLO_PACE, slow));
         DECODED.lock().unwrap().replace(Vec::new());
         stage.tab(name);
         let had = RefCell::new(0);
@@ -512,8 +508,7 @@ fn pages_switched_as_they_load() {
             false
         });
         let shown = stage.still();
-        PACE.store(0, Ordering::Relaxed);
-        VELLO_PACE.store(0, Ordering::Relaxed);
+        drop(slower);
         let decoded: Vec<usize> = DECODED.lock().unwrap().take().unwrap().into_iter().map(|(key, ..)| number(&key)).collect();
         // Since the last page came, but for those on their way as it did
         let after = &decoded[(*had.borrow()).min(decoded.len())..];

@@ -13,9 +13,9 @@ use super::super::super::shader_cache::ASKED;
 use super::super::super::span::{Timed, PASSES};
 use super::super::super::vello::WAITS_FOR_GPU;
 use super::memory::gpu_used;
-use super::super::{Device, Gpu, Img, ATLAS_IN_TEST, ATLAS_MOST, DRAWN_AGAIN, TILE, TILES_DRAWN, UPLOADED_HERE, WAITED_FOR_TILES};
+use super::super::{Device, Gpu, Img, ATLAS_IN_TEST, DRAWN_AGAIN, TILE, TILES_DRAWN, UPLOADED_HERE, WAITED_FOR_TILES};
 use super::stage::{Stage, Till, DECODED, FETCHES, SMALLS};
-use super::{check, near, open, Allow, Look, RAN_OUT};
+use super::{check, near, open, Allow, Look, Set, RAN_OUT};
 
 const STEP: Duration = Duration::from_millis(5);
 /// A pan, a zoom in, a pan, a zoom back out and a rest take this long
@@ -384,7 +384,7 @@ fn opened_cold(test: impl FnOnce(&mut super::Open, Look)) {
     let at = |index: usize| parts[index].parse::<f64>().unwrap();
     let look = Look::new(at(1), at(2), at(3), (1600, 1000));
     // As many as the app decodes at once
-    FETCHES.store(8, Ordering::Relaxed);
+    let _fetches = Set::to(&FETCHES, 8);
     open(parts[0], true, |open| {
         if std::env::var_os("LIGMA_VISUAL_WARM").is_some() {
             std::thread::sleep(Duration::from_secs(4));
@@ -713,7 +713,7 @@ fn pngs_copied_by_rows() {
     let mut gpu = Gpu::new(&Device::open().unwrap(), 64, 64).unwrap();
     let uploads = uploads::Uploads::default();
     uploads.start(&gpu.device);
-    let small = uploads::BY_ROWS_IN_TEST.swap(0, Ordering::Relaxed);
+    let _all = Set::to(&uploads::BY_ROWS_IN_TEST, 0);
     let mut check = |name: &str, bytes: &[u8]| -> [usize; 2] {
         let mut by_rows = [0; 2];
         for width in [1e6, 150.0] {
@@ -816,7 +816,6 @@ fn pngs_copied_by_rows() {
         bytes[good.len() - left] ^= 0x55;
         check(&format!("wrong {left} bytes from the end"), &bytes);
     }
-    uploads::BY_ROWS_IN_TEST.store(small, Ordering::Relaxed);
 }
 
 /// An image's pixels are in ordinary memory no longer than till the GPU has
@@ -1101,20 +1100,13 @@ fn sharp_again_with_room() {
     if super::software() {
         return;
     }
-    struct Room;
-    impl Drop for Room {
-        fn drop(&mut self) {
-            ATLAS_IN_TEST[0].store(ATLAS_MOST, Ordering::Relaxed);
-        }
-    }
     let test = "steady::sharp_again_with_room";
     let look = super::scenes::first("photos").on_pixels();
     open("scenes/photos", true, |open| {
         ATLAS_IN_TEST[1].store(0, Ordering::Relaxed);
         let whole = open.start(look).still();
         let took = ATLAS_IN_TEST[1].load(Ordering::Relaxed);
-        let _room = Room;
-        ATLAS_IN_TEST[0].store(took / 2, Ordering::Relaxed);
+        let room = Set::to(&ATLAS_IN_TEST[0], took / 2);
         let stage = open.start(look);
         let (w, h) = (look.size.0 as f64, look.size.1 as f64);
         // One in each tile
@@ -1129,7 +1121,7 @@ fn sharp_again_with_room() {
         println!("{test}: a part drawn again {}", apart(&stage.still()));
         let [tiles, pixels] = [0, 1].map(|at| DRAWN_AGAIN[at].load(Ordering::Relaxed) - before[at]);
         assert!(tiles > 0 && pixels * 4 < tiles * (TILE * TILE) as usize, "{test}: {pixels} pixels of {tiles} tiles drawn again without room, where more is no better");
-        ATLAS_IN_TEST[0].store(ATLAS_MOST, Ordering::Relaxed);
+        drop(room);
         // Each finds there's room for a level finer, for the one after it
         for at in [70.0, 100.0, 130.0] {
             stage.sharpen(look, &corner(at));

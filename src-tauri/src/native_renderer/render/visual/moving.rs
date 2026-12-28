@@ -8,7 +8,7 @@ use super::super::super::clocks::{ASKED, MOVING};
 use super::super::super::vello::{SHARED_MADE, SKIA_DREW};
 use super::picture::Picture;
 use super::stage::{Stage, Till};
-use super::{check, fail, near, open, Allow, Look, Open};
+use super::{check, fail, near, open, Allow, Look, Open, Set};
 
 fn start(scene: &str) -> Look {
     Look { size: (700, 500), ..super::scenes::first(scene) }.on_pixels()
@@ -247,9 +247,8 @@ fn back_and_forth_on_a_big_screen() {
 /// it's moved in a big file
 #[test]
 fn back_and_forth_past_the_budget() {
-    PRESSED_IN_TEST.store(true, Ordering::Relaxed);
+    let _pressed = Set::to(&PRESSED_IN_TEST, true);
     laps("moving::back_and_forth_past_the_budget", (1920, 1200), 1);
-    PRESSED_IN_TEST.store(false, Ordering::Relaxed);
 }
 
 /// Nor does going round in circles, where what's drawn ahead of the pan is
@@ -262,7 +261,7 @@ fn round_and_round() {
     let test = "moving::round_and_round";
     let look = Look { size: (1600, 1000), ..super::scenes::first("dense") };
     let look = look.zoomed(look.scale * 1.2).on_pixels();
-    PRESSED_IN_TEST.store(true, Ordering::Relaxed);
+    let _pressed = Set::to(&PRESSED_IN_TEST, true);
     open("scenes/dense", true, |open| {
         let drawn = || TILES_DRAWN.each_ref().map(|count| count.load(Ordering::Relaxed));
         let stage = open.start(look);
@@ -283,7 +282,6 @@ fn round_and_round() {
             fail(test, &[], &format!("tiles drawn in each lap, and of those again at the view's level, which after the first should be none: {laps:?}"));
         }
     });
-    PRESSED_IN_TEST.store(false, Ordering::Relaxed);
 }
 
 /// Zooming in and out over the same again, tiles are drawn a few at once and

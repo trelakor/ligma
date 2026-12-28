@@ -13,7 +13,7 @@ use ::vello::peniko::{Color, Fill, Gradient, Mix};
 use super::super::super::vello::COVERS;
 use super::super::super::vello_blur::SIDES_BY;
 use super::super::super::{present, vello as ours};
-use super::{fail, open, Look, Picture};
+use super::{fail, open, Look, Picture, Set};
 
 /// Tiles put down in scenes of any size, `after` as much work, or never,
 /// while it's there
@@ -111,11 +111,9 @@ fn read_alike(scene: &str) {
         for scale in [0.02, 0.13] {
             let look = Look { size: (900, 700), ..super::scenes::first(scene).zoomed(scale) }.on_pixels();
             let mut drawn = |by| {
-                SIDES_BY.store(by, Ordering::Relaxed);
+                let _sides = Set::to(&SIDES_BY, by);
                 open.stage.forget();
-                let drawn = open.start(look).still();
-                SIDES_BY.store(0, Ordering::Relaxed);
-                drawn
+                open.start(look).still()
             };
             let one = drawn(256);
             for by in [512, 300] {

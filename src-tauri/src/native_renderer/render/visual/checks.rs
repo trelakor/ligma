@@ -22,6 +22,17 @@ use super::super::Gpu;
 use super::picture::Picture;
 use super::stage::Fixture;
 
+/// What a test changes is as it was after it, though it fails
+#[test]
+fn settings_put_back() {
+    static ROOM: AtomicUsize = AtomicUsize::new(48);
+    let failed = std::panic::catch_unwind(|| {
+        let _room = super::Set::to(&ROOM, 12);
+        assert_eq!(ROOM.load(Ordering::Relaxed), 48, "as it's meant to fail");
+    });
+    assert!(failed.is_err() && ROOM.load(Ordering::Relaxed) == 48, "checks::settings_put_back: left at {ROOM:?}");
+}
+
 /// Something asked wrong of the device of any thread is heard of: Skia's,
 /// which the present thread and what copies images have too, Vello's and
 /// that of effects
@@ -179,7 +190,7 @@ fn pattern_made_quickly() {
     let mut gpu = Gpu::new(&Device::open().unwrap(), 64, 64).unwrap();
     let info = skia_safe::ImageInfo::new((4, 4), skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
     let tile = skia_safe::images::raster_from_data(&info, skia_safe::Data::new_copy(&[200; 64]), 16).unwrap();
-    KEEPS.store(false, Ordering::Relaxed);
+    let keeps = super::Set::to(&KEEPS, false);
     let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_micros() as u64;
     // The least of a few, as the computer's at other things too
     let mut least = [f64::MAX; 2];
@@ -212,7 +223,7 @@ fn pattern_made_quickly() {
             *least = least.min(began.elapsed().as_secs_f64() * 1e3 - (ASKED_NS.load(Ordering::Relaxed) - compiled) as f64 / 1e6);
         }
     }
-    KEEPS.store(true, Ordering::Relaxed);
+    drop(keeps);
     let [image, pattern] = least;
     println!("checks::pattern_made_quickly: an image's {image:.1} ms, a pattern's {pattern:.1}");
     assert!(pattern < image * 4.0, "checks::pattern_made_quickly: {pattern:.1} ms, against {image:.1} for an image's");

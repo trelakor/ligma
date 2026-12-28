@@ -21,10 +21,10 @@ use super::super::super::run;
 use super::super::super::stats;
 use super::super::super::tree::{Frame, Tree};
 use super::super::super::vello::{gpus, luid, queue_of, Encoder, Paths, HELD};
-use super::super::{Gpu, EFFECTS_RUN, HOLDS, IMAGES_BUDGET, IMAGES_BUDGET_IN_TEST, INPUTS_HELD, LATER_HELD, LEVELS_DRAWN, PLACEHOLDERS, PLACEHOLDERS_IN_TEST, UNUSED_MOST, UPLOADED_HERE};
+use super::super::{Gpu, EFFECTS_RUN, HOLDS, IMAGES_BUDGET, IMAGES_BUDGET_IN_TEST, INPUTS_HELD, LATER_HELD, LEVELS_DRAWN, PLACEHOLDERS_IN_TEST, UNUSED_MOST, UPLOADED_HERE};
 use super::page::{Fields, Page};
 use super::stage::{Till, BUSY, DECODED};
-use super::{check, data, fail, near, open, Allow, Fixture, Look, SAMPLED};
+use super::{check, data, fail, near, open, Allow, Fixture, Look, Set, SAMPLED};
 
 /// Bytes it may keep once nothing's drawn, as its atlases and what it
 /// uploads through stay
@@ -824,15 +824,13 @@ fn opened_at_most(test: &str, effects: bool, others: u32, pace: u64) -> i64 {
     EFFECTS_RUN.store(0, Ordering::Relaxed);
     let most = super::calls::memory_asked(|| {
         let mut stage = super::Stage::open(&shaders.with(&[photos.clone()]), true, None);
-        super::stage::PACE.store(pace, Ordering::Relaxed);
-        super::stage::AFTER_EFFECTS.store(effects && others == COUNT, Ordering::Relaxed);
+        let slower = (Set::to(&super::stage::PACE, pace), Set::to(&super::stage::AFTER_EFFECTS, effects && others == COUNT));
         stage.images.hold(true);
         stage.send(&page.whole(), |header| Look::new(-10.0, -10.0, 0.15, (1300, 900)).put(header));
         std::thread::sleep(Duration::from_millis(500));
         stage.images.hold(false);
         stage.still();
-        super::stage::PACE.store(0, Ordering::Relaxed);
-        super::stage::AFTER_EFFECTS.store(false, Ordering::Relaxed);
+        drop(slower);
         let missing = stage.images.missing.lock().unwrap().clone();
         assert!(missing.is_empty(), "{test}: images asked for that aren't there: {missing:?}");
     });
@@ -965,7 +963,7 @@ fn nothing_left_of_edits() {
     let look = Look::new(0.0, 0.0, 1.0, (780, 680));
     let mut left = Vec::new();
     // Copies kept in case an edit's undone go at once
-    PLACEHOLDERS_IN_TEST.store(0, Ordering::Relaxed);
+    let _placeholders = Set::to(&PLACEHOLDERS_IN_TEST, 0);
     for name in ["shader-settings", "resize-a-shader", "shader-fill", "edit-under-a-shader"] {
         open(&format!("edits/{name}"), true, |open| {
             let fixture = open.fixture.clone();
@@ -992,7 +990,6 @@ fn nothing_left_of_edits() {
             }
         });
     }
-    PLACEHOLDERS_IN_TEST.store(PLACEHOLDERS, Ordering::Relaxed);
     assert!(left.is_empty(), "{test}: once undone, these are left:\n  {}", left.join("\n  "));
 }
 
@@ -1724,7 +1721,7 @@ fn no_room_for_images() {
 fn images_far_off() {
     let test = "memory::images_far_off";
     let size = (820, 720);
-    PLACEHOLDERS_IN_TEST.store(1 << 10, Ordering::Relaxed);
+    let _placeholders = Set::to(&PLACEHOLDERS_IN_TEST, 1 << 10);
     open("scenes/images", true, |open| {
         open.stage.forget();
         let stage = open.start(Look::new(9000.0, 9000.0, 1.0, size));
@@ -1741,7 +1738,6 @@ fn images_far_off() {
             fail(test, &[], &format!("{} images were asked for again with nothing changing", after - before));
         }
     });
-    PLACEHOLDERS_IN_TEST.store(PLACEHOLDERS, Ordering::Relaxed);
 }
 
 /// Tiles kept while the view moves, to be soon back over, go once it's rested
@@ -2048,7 +2044,7 @@ fn heap_not_given_back_moving() {
         for (what, moved) in [("input", false), ("the view", true)] {
             stage.still();
             // As it's skipped for as long as others are at the heap
-            super::super::SKIPPED_IN_TEST.store(usize::MAX, Ordering::SeqCst);
+            let skipped = Set::to(&super::super::SKIPPED_IN_TEST, usize::MAX);
             let before = asked();
             stage.sleep();
             let since = Instant::now();
@@ -2065,7 +2061,7 @@ fn heap_not_given_back_moving() {
             let stopped = asked();
             std::thread::sleep(Duration::from_millis(400));
             let after = asked() - stopped;
-            super::super::SKIPPED_IN_TEST.store(0, Ordering::SeqCst);
+            drop(skipped);
             stage.still();
             let given = super::super::GIVEN_BACK.load(Ordering::SeqCst);
             stage.later(Duration::from_secs(31));
@@ -2093,6 +2089,7 @@ fn heap_given_back_off() {
         committed.saturating_sub(used) >> 10
     };
     let mut before = 0;
+    let skipped = Set::to(&super::super::SKIPPED_IN_TEST, 0);
     open("scenes/dense", true, |open| {
         let stage = open.start(look);
         stage.still();
@@ -2104,7 +2101,7 @@ fn heap_given_back_off() {
         });
         before = free();
         // Which it's done at times, once each is as good as never
-        super::super::SKIPPED_IN_TEST.store(2, Ordering::SeqCst);
+        skipped.0.store(2, Ordering::SeqCst);
     });
     super::close();
     let since = std::time::Instant::now();
@@ -2125,7 +2122,7 @@ fn heap_not_given_back_on_again() {
     let look = Look { size: (1600, 1000), ..super::scenes::first("dense") };
     let asked = || super::super::ASKED.load(Ordering::SeqCst);
     open("scenes/dense", true, |open| drop(open.start(look).still()));
-    super::super::SKIPPED_IN_TEST.store(usize::MAX, Ordering::SeqCst);
+    let _skipped = Set::to(&super::super::SKIPPED_IN_TEST, usize::MAX);
     let before = asked();
     super::close();
     let since = Instant::now();
@@ -2139,7 +2136,6 @@ fn heap_not_given_back_on_again() {
         std::thread::sleep(Duration::from_millis(300));
         asked() - before
     });
-    super::super::SKIPPED_IN_TEST.store(0, Ordering::SeqCst);
     println!("{test}: asked for {off} times once off, and {on} once on again");
     assert!(off > 0, "{test}: never asked for once off");
     assert_eq!(on, 0, "{test}: asked for as it draws again");
@@ -2531,7 +2527,7 @@ fn views_too_big_drawn_once() {
     use crate::native_renderer::vello::BLUR_ROOM_IN_TEST;
     let look = Look { size: (1600, 1000), ..super::scenes::first("dense") };
     let look = look.zoomed(look.scale * 0.7).on_pixels();
-    let room = BLUR_ROOM_IN_TEST.swap(256, Ordering::Relaxed);
+    let _room = Set::to(&BLUR_ROOM_IN_TEST, 256);
     open("scenes/dense", true, |open| {
         let stage = open.start(look);
         stage.still();
@@ -2547,7 +2543,6 @@ fn views_too_big_drawn_once() {
         // 8 to 15 when tiles had it forgotten
         assert!(views > 40 && again <= 3, "{test}: {again} of {views} views drawn again");
     });
-    BLUR_ROOM_IN_TEST.store(room, Ordering::Relaxed);
 }
 
 /// Skia and Vello draw on one queue, as each takes 15 MB of the process's
