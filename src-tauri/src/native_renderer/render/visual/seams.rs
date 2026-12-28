@@ -4,7 +4,9 @@
 use std::sync::atomic::Ordering;
 
 use super::super::{tiles_from, TILE, WHOLES_IN_TEST};
+use super::bursts::{Cards, GRAY};
 use super::picture::Picture;
+use super::stage::Stage;
 use super::{check, fail, near, open, Look};
 
 /// Has Vello draw all of the view at once while it's there, with no tiles
@@ -135,6 +137,40 @@ fn what_touches_on_the_pixels_has_no_line() {
             }
         }
     });
+}
+
+/// The view drawn in parts from half a pixel in shows what's only in the last
+/// half pixel of a part: looked for from the whole pixel, a line of it was
+/// gone where parts meet
+#[test]
+fn whats_in_the_last_of_a_part_shows() {
+    let test = "seams::whats_in_the_last_of_a_part_shows";
+    super::close();
+    let mut cards = Cards::new();
+    let group = cards.group(1200, 0, GRAY, 0);
+    cards.show(&[group]);
+    let mut stage = Stage::open(&cards.fixture, true, None);
+    let look = Look::new(2.0, 0.0, 0.25, (900, 300));
+    // Panned to, with that further into the view than its parts end
+    let aside = look.moved(-100.0, 0.0);
+    stage.tab("cards").send(&cards.page.whole(), |header| aside.put(header));
+    stage.still();
+    // Cards from just before where the first part ends, 512 pixels into the
+    // view, each a little further. Put there by an edit, which has them drawn
+    // on their own
+    let ids: Vec<u32> = cards.page.node(group).children().into_iter().take(8).collect();
+    let place = |index: usize| ((TILE * 4) as f32 + index as f32 / 4.0, index as f32 * 64.0 + 8.0);
+    let edit = cards.page.edit(&ids, |_, id, node| node.put(place(ids.iter().position(|card| *card == id).unwrap())));
+    stage.send(&edit, |header| aside.put(header));
+    let elsewhere = stage.still();
+    stage.look(look);
+    let there = stage.still();
+    let around = |picture: &Picture, from: u32| picture.part((from + 480, 0, 64, 300));
+    let apart = around(&there, 0).apart(&around(&elsewhere, 100), 16);
+    println!("{test}: {apart}");
+    if apart.pixels > 0 {
+        fail(test, &[("where a part ends", &there), ("further in", &elsewhere)], &format!("{apart}"));
+    }
 }
 
 /// Units with no end, or nothing in them, are over the tiles they would be

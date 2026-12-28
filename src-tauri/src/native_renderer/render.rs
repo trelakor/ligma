@@ -5693,6 +5693,10 @@ impl Painter {
         #[cfg(test)]
         std::thread::sleep(Duration::from_millis(VELLO_PACE.load(std::sync::atomic::Ordering::Relaxed)) / 2);
         let started = Instant::now();
+        // Drawn from a fraction of a pixel in, it ends that much further too.
+        // What's only there was left out, a line of it gone where a part of
+        // the view meets the next
+        let reach = reach.with_offset((phase.0 / px, phase.1 / px));
         let Some(mut vello) = self.vello.take() else { return Err("no Vello".into()) };
         let _ = self.gpu.context.flush_and_submit();
         let only = self.only;
