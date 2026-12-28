@@ -163,6 +163,9 @@ pub fn tabs_placed() {
 #[cfg(windows)]
 pub use {present::Canvas, run::canvas_shown};
 
+#[cfg(all(test, windows))]
+pub use run::{lose_gpu, now};
+
 /// Call as a tab's page loads and once it has, for the renderer to find it
 pub fn page_loads() {
     #[cfg(windows)]

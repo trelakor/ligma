@@ -353,6 +353,14 @@ pub fn load(app: &AppHandle) -> Settings {
     settings
 }
 
+/// Has `settings` be those in effect, neither saved nor applied
+#[cfg(all(test, windows))]
+pub fn put(app: &AppHandle, settings: &Settings) {
+    if !app.manage(Current(Mutex::new(settings.clone()))) {
+        app.state::<Current>().0.lock().unwrap().clone_from(settings);
+    }
+}
+
 /// The settings in `json`, each it can't take left at its default, as one
 /// from a newer Ligma, rather than all of them
 fn read(json: &str) -> Settings {

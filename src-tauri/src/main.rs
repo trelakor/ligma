@@ -285,8 +285,13 @@ mod test_app {
 
     /// `asked` hears each command a page of Ligma's runs
     pub fn build(asked: impl Fn(&str) + Send + Sync + 'static) -> tauri::App {
+        named("dev.ligma.tests", asked)
+    }
+
+    /// With a data folder of its own by that name
+    pub fn named(name: &str, asked: impl Fn(&str) + Send + Sync + 'static) -> tauri::App {
         let mut context = crate::context();
-        context.config_mut().identifier = "dev.ligma.tests".into();
+        context.config_mut().identifier = name.into();
         let app = tauri::Builder::default()
             .runtime(crate::engine())
             .any_thread()

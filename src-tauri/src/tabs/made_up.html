@@ -1,0 +1,101 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>__NAME__ – Figma</title>
+<style>
+  html,
+  body {
+    margin: 0;
+  }
+  .gpu-view-content {
+    position: fixed;
+    inset: 0 0 0 60px;
+  }
+  canvas {
+    width: 100%;
+    height: 100%;
+  }
+</style>
+<body>
+  <script>
+    // As much of Figma's page as Ligma talks to: its canvas, and a main thread
+    // that sends a worker, on the other end of a port, a recorded scene
+    (() => {
+      const SCENE = "__SCENE__";
+      const ROOT = Number("__ROOT__");
+      const page = (window.madeUp = { born: Math.random().toString(36).slice(2, 10), scene: false, asked: 0 });
+      if (!SCENE) return;
+      const content = document.createElement("div");
+      content.className = "gpu-view-content";
+      content.append(document.createElement("canvas"));
+      document.body.append(content);
+
+      const whole = Uint8Array.from(atob(SCENE), (c) => c.charCodeAt(0));
+      const varint = (n) => {
+        const bytes = [];
+        for (; n > 127; n = Math.floor(n / 128)) bytes.push((n % 128) | 128);
+        return [...bytes, n];
+      };
+      // Its root, as it was
+      const same = () => new Uint8Array([2, 1, 2, 0x38, ...varint(ROOT), 0x3a, 1, 0, 0, 0]);
+      let full = true;
+      let revision = 0;
+      let x = 0;
+      let soon = false;
+      const ask = () => {
+        if (soon) return;
+        soon = true;
+        setTimeout(send);
+      };
+      window.RenderWorkerCanvasCppBindings = {
+        requestFullFrameAfterTransportFailure() {
+          full = true;
+          page.asked++;
+          ask();
+        },
+      };
+      const { port1, port2 } = new MessageChannel();
+      // The worker, which shows what it has a whole scene of
+      port2.onmessage = ({ data }) => {
+        const { updateMode } = data.params.frame;
+        if (updateMode === 0) page.scene = true;
+        port2.postMessage({ id: data.id, result: { frameApplied: page.scene } });
+      };
+      port1.addEventListener("message", ({ data }) => {
+        if (data.result?.frameApplied !== false) return;
+        full = true;
+        ask();
+      });
+      port1.start();
+      const send = () => {
+        soon = false;
+        const mode = full ? 0 : 1;
+        full = false;
+        revision++;
+        const frame = {
+          renderTreeForest: [mode ? same() : whole.slice()],
+          renderLayers: { staticLayer: { treeRootId: ROOT }, dynamicLayers: [] },
+          updateMode: mode,
+          canvasRootNodeId: ROOT,
+          releasedNodeIds: [],
+          canvasToPixels: { scale: devicePixelRatio, offset: { x, y: 0 } },
+          devicePixelRatio,
+          backgroundColor: { red: 0.9, green: 0.9, blue: 0.95, alpha: 1 },
+          checkerboardStyle: 3,
+          pixelGrid: true,
+          uiCommands: new Uint8Array(0),
+          transportRevision: BigInt(revision),
+          sceneGeneration: BigInt(revision),
+        };
+        port1.postMessage({ jsonrpc: "2.0", id: revision, method: "sendCanvasFrameToRenderWorker", params: { frame } });
+      };
+      page.pan = (left) => {
+        x += 7;
+        send();
+        if (left > 1) setTimeout(page.pan, 8, left - 1);
+      };
+      addEventListener("resize", ask);
+      // Figma's worker starts a while after its page has
+      setTimeout(send, 120);
+    })();
+  </script>
+</body>

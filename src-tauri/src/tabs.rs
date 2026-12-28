@@ -44,6 +44,9 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::preview::Cut;
 
+#[cfg(all(test, windows))]
+mod shuffled;
+
 /// At 100% interface scale; it grows with the scale
 pub const TAB_BAR_HEIGHT: f64 = 38.0;
 pub const HOME_URL: &str = "https://www.figma.com/files";
@@ -1091,6 +1094,8 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
         // Gone as Ligma quits
         .ok_or(tauri::Error::WindowNotFound)?;
     let made = starting(id);
+    #[cfg(all(test, windows))]
+    let (url, made_up) = shuffled::made_up(url);
     let (nav_app, popup_app, title_app) = (app.clone(), app.clone(), app.clone());
     // Ligma's home page, which Home may load whatever the setting was when
     // it was made, as may a new tab
@@ -1213,6 +1218,10 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
         crate::webview2::allow_downloads(&webview);
         let gone_app = app.clone();
         crate::webview2::on_process_failed(&webview, move || remake(&gone_app, id, "lost WebView2"));
+    }
+    #[cfg(all(test, windows))]
+    if let Some(page) = made_up {
+        shuffled::load(&webview, page);
     }
     watch_start(app, id, made);
     Ok(())
@@ -4060,7 +4069,7 @@ mod tests {
     static ENDS_WEBVIEW2: Mutex<()> = Mutex::new(());
 
     #[cfg(windows)]
-    fn end(process: u32) {
+    pub fn end(process: u32) {
         use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
         unsafe {
@@ -4072,7 +4081,7 @@ mod tests {
 
     /// The process WebView2 itself runs in under `webview`, if it's there
     #[cfg(windows)]
-    fn browser_of(app: &AppHandle, webview: &str) -> Option<u32> {
+    pub fn browser_of(app: &AppHandle, webview: &str) -> Option<u32> {
         let (send, receive) = std::sync::mpsc::channel();
         app.get_webview(webview)?
             .with_webview(move |platform| unsafe {

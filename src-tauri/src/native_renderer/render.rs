@@ -2163,7 +2163,7 @@ fn tiles_from(at: f32, px: f32, from: i32) -> i32 {
     ((at * px / TILE as f32).floor() as i32).saturating_sub(from)
 }
 
-fn hardware_adapter(factory: &IDXGIFactory4) -> windows::core::Result<(IDXGIAdapter1, ID3D12Device)> {
+pub(super) fn hardware_adapter(factory: &IDXGIFactory4) -> windows::core::Result<(IDXGIAdapter1, ID3D12Device)> {
     // Windows' own, which the processor draws for, as tests use where
     // there's no GPU
     #[cfg(test)]

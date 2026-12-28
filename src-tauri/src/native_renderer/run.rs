@@ -2030,6 +2030,47 @@ pub fn page_loads() {
     }
 }
 
+/// Which tabs the renderer has to do with, by label, for tests of the app
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub struct Now {
+    pub framing: Option<String>,
+    /// The tab the last frame shown whole was drawn from
+    pub whole: Option<String>,
+    /// The tab what's drawn is shown under, and where that is
+    pub under: Option<(String, (i32, i32))>,
+    pub replaced: Vec<String>,
+    pub parked: Vec<String>,
+    /// Those whose memory it reads, on or off
+    pub reading: Vec<String>,
+}
+
+/// None while it's off, but for the tabs still read
+#[cfg(test)]
+pub fn now() -> (bool, Now) {
+    let reading = READING.lock().unwrap().iter().map(|(tab, _)| tab.clone()).collect();
+    let Some(ctx) = CTX.lock().unwrap().clone() else { return (false, Now { reading, ..Now::default() }) };
+    let now = Now {
+        framing: ctx.framing.lock().unwrap().as_ref().map(|(tab, _)| tab.clone()),
+        whole: ctx.hub.whole_tab.lock().unwrap().as_deref().map(str::to_string),
+        under: ctx.hub.origin.lock().unwrap().clone(),
+        replaced: ctx.replaced.lock().unwrap().iter().map(|webview| webview.label().to_string()).collect(),
+        parked: ctx.parked.lock().unwrap().clone(),
+        reading,
+    };
+    (true, now)
+}
+
+/// Has the renderer lose its GPU as a driver update does, without the GPU
+/// being any the wiser: D3D12 has one device an adapter in each process
+#[cfg(test)]
+pub fn lose_gpu() -> bool {
+    use windows::core::Interface;
+    use windows::Win32::Graphics::{Direct3D12::ID3D12Device5, Dxgi::CreateDXGIFactory1};
+    let device = unsafe { CreateDXGIFactory1() }.and_then(|factory| super::render::hardware_adapter(&factory)).and_then(|(_, device)| device.cast::<ID3D12Device5>());
+    device.map(|device| unsafe { device.RemoveDevice() }).is_ok()
+}
+
 /// The GPU's gone, and the renderer's to start over
 pub(super) fn gpu_lost() {
     if let Some(ctx) = &*CTX.lock().unwrap() {
