@@ -951,9 +951,21 @@ fn remake(app: &AppHandle, id: u32, why: &str) {
             tab.window.clone()
         });
         let Some(window) = window else { return };
-        let shown = app.state::<Tabs>().inner().0.lock().unwrap().actives.get(&window) == Some(&id);
+        // One at a time, as each half of a split view selects itself and then
+        // the active one again
+        static WAKING: Mutex<()> = Mutex::new(());
+        let _waking = WAKING.lock().unwrap();
+        let (active, shown) = {
+            let state = app.state::<Tabs>();
+            let state = state.inner().0.lock().unwrap();
+            let active = state.active_in(&window);
+            (active, active == id || state.splits.get(&window).is_some_and(|pair| pair.contains(&id)))
+        };
         if shown && again {
             let _ = select(&app, id);
+            if active != id {
+                let _ = select(&app, active);
+            }
         } else {
             push_state(&app);
         }
@@ -4027,12 +4039,82 @@ mod tests {
         assert!(state.tabs[0].asleep, "it would stay blank when selected");
     }
 
+    /// Tests that end WebView2 run one at a time, as they share it
+    #[cfg(windows)]
+    static ENDS_WEBVIEW2: Mutex<()> = Mutex::new(());
+
+    #[cfg(windows)]
+    fn end(process: u32) {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+        unsafe {
+            let process = OpenProcess(PROCESS_TERMINATE, false, process).unwrap();
+            TerminateProcess(process, 1).unwrap();
+            let _ = CloseHandle(process);
+        }
+    }
+
+    /// The process WebView2 itself runs in under `webview`, if it's there
+    #[cfg(windows)]
+    fn browser_of(app: &AppHandle, webview: &str) -> Option<u32> {
+        let (send, receive) = std::sync::mpsc::channel();
+        app.get_webview(webview)?
+            .with_webview(move |platform| unsafe {
+                let mut browser = 0;
+                let platform = platform.downcast_ref::<tauri_runtime_wry::Webview>().unwrap();
+                if platform.controller().CoreWebView2().and_then(|core| core.BrowserProcessId(&mut browser)).is_ok() {
+                    let _ = send.send(browser);
+                }
+            })
+            .ok()?;
+        receive.recv_timeout(Duration::from_secs(5)).ok()
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "starts WebView2, out of sight"]
+    fn both_halves_back_after_webview2_ends() {
+        let _alone = ENDS_WEBVIEW2.lock().unwrap_or_else(|held| held.into_inner());
+        let app = crate::test_app::build(|_| {});
+        build_window(app.handle(), MAIN, LogicalSize::new(900.0, 700.0), false).unwrap();
+        let handle = app.handle().clone();
+        let said = std::thread::spawn(move || {
+            // Home, and a tab for each half
+            for _ in 0..3 {
+                open(&handle, "about:blank".parse().unwrap()).unwrap();
+            }
+            let pair: [u32; 2] = {
+                let state = handle.state::<Tabs>();
+                let mut state = state.inner().0.lock().unwrap();
+                let pair: Vec<u32> = state.tabs.iter().map(|tab| tab.id).filter(|&id| id != HOME_ID).collect();
+                let pair = pair.try_into().unwrap();
+                state.splits.insert(MAIN.into(), pair);
+                pair
+            };
+            select(&handle, pair[0]).unwrap();
+            let browser = browser_of(&handle, &label(pair[0])).unwrap();
+            end(browser);
+            let until = Instant::now() + Duration::from_secs(20);
+            let back = || pair.map(|id| browser_of(&handle, &label(id)).is_some_and(|now| now != browser));
+            while back() != [true, true] && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            // The other half's still to be selected, and then this one again
+            std::thread::sleep(Duration::from_secs(1));
+            let active = handle.state::<Tabs>().inner().0.lock().unwrap().active_in(MAIN);
+            let said = (back(), active == pair[0]);
+            handle.exit(0);
+            said
+        });
+        app.run_return(|_, _| {});
+        assert_eq!(said.join().unwrap(), ([true, true], true));
+    }
+
     #[cfg(windows)]
     #[test]
     #[ignore = "starts WebView2, out of sight"]
     fn tab_bar_back_after_webview2_ends() {
-        use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
-        use windows::Win32::Foundation::CloseHandle;
+        let _alone = ENDS_WEBVIEW2.lock().unwrap_or_else(|held| held.into_inner());
         static READY: AtomicU64 = AtomicU64::new(0);
         let app = crate::test_app::build(|command| {
             if command == "tab_bar_ready" {
@@ -4051,19 +4133,7 @@ mod tests {
             };
             let mut said = vec![ready(1)];
             for times in 2..4 {
-                let (send, receive) = std::sync::mpsc::channel();
-                handle.get_webview(MAIN).unwrap().with_webview(move |platform| unsafe {
-                    let mut browser = 0;
-                    let platform = platform.downcast_ref::<tauri_runtime_wry::Webview>().unwrap();
-                    platform.controller().CoreWebView2().unwrap().BrowserProcessId(&mut browser).unwrap();
-                    let _ = send.send(browser);
-                }).unwrap();
-                let browser = receive.recv_timeout(Duration::from_secs(5)).unwrap();
-                unsafe {
-                    let process = OpenProcess(PROCESS_TERMINATE, false, browser).unwrap();
-                    TerminateProcess(process, 1).unwrap();
-                    let _ = CloseHandle(process);
-                }
+                end(browser_of(&handle, MAIN).unwrap());
                 said.push(ready(times));
             }
             handle.exit(0);
