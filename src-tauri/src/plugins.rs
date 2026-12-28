@@ -556,11 +556,16 @@ const RUNNER_JS: &str = r#"(spec, main) => {
   window.__ligmaClosePlugin?.();
   if (isStandIn(api)) {
     if (!host) return "unavailable";
-    // Its closing finishes later; then a new API takes its place
+    // Its closing finishes later; then a new API takes its place. Of those
+    // started meanwhile, only the last has it, as one more made would leave
+    // the first's running for good
+    window.__ligmaStarting = spec;
     (async () => {
       try {
-        await host.close({});
+        await (window.__ligmaClosing ??= host.close({}));
       } catch {}
+      window.__ligmaClosing = null;
+      if (window.__ligmaStarting !== spec) return console.warn(`Ligma: ${spec.name} didn't start, as another plugin was started after it`);
       host.reset();
       const fresh = window.figma;
       if (alive(fresh) && !isStandIn(fresh)) begin(fresh);

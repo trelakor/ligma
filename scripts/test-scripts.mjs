@@ -1699,6 +1699,40 @@ const FILE_CHECKS = async (part, parts) => {
         is([held[1].removed, held[1].id], [true, gone.id], "one that's gone");
       }, { menu });
   });
+  await check("of two development plugins started as a saved one closes, only the last runs", async () => {
+    const { figma: was, __ligmaPluginHost: host } = window;
+    const { warn } = console;
+    let made = 0;
+    const api = (saved) => ({ made: made++, editorType: "figma", currentPage: {}, notify() {}, off() {}, ui: { close() {}, get onmessage() { if (saved) throw new Error('Cannot use "onmessage" from the developer tools console'); } } });
+    let closing = false;
+    const begun = [];
+    try {
+      console.warn = () => {};
+      window.figma = api(true);
+      window.__ligmaPluginHost = {
+        isConsole: () => false,
+        // Its own API is there till it's closed, and it's only closed once
+        close: async () => {
+          if (closing) return;
+          closing = true;
+          await wait(100);
+          window.figma = undefined;
+        },
+        reset: () => (window.figma = api()),
+      };
+      for (const name of ["first", "last"]) {
+        const says = (0, eval)(window.__runner)({ name, storage: name, editorTypes: ["figma"] }, (figma) => begun.push([name, figma.made]));
+        is(says, "ok", `what ${name} says`);
+        await wait(20);
+      }
+      await wait(200);
+      is([begun, made], [[["last", 1]], 2], "what ran, on which API, and how many there were");
+      window.__ligmaClosePlugin();
+    } finally {
+      console.warn = warn;
+      Object.assign(window, { figma: was, __ligmaPluginHost: host });
+    }
+  });
   await check("what Figma never answers fails", async () => {
     const node = file.layer("held");
     node.exportAsync = () => new Promise(() => {});
@@ -2791,8 +2825,10 @@ const FILE_CHECKS = async (part, parts) => {
   return checks;
 };
 const FILE_PAGES = 4;
+// What runs a development plugin
+const RUNNER = read("src-tauri/src/plugins.rs").replace(/\r\n/g, "\n").match(/const RUNNER_JS: &str = r#"([^]*?)"#;/)[1].replace("__FIND_HOST__", "() => null");
 const fileChecks = async (part) => {
-  const { evaluate, errors } = await launch(PAGE, [`(${BEFORE})()`, `(${FILE})()`, ...scriptsOf(true)]);
+  const { evaluate, errors } = await launch(PAGE, [`(${BEFORE})()`, `(${FILE})()`, `window.__runner = ${JSON.stringify(RUNNER)}`, ...scriptsOf(true)]);
   const checks = await evaluate(`(${FILE_CHECKS})(${part}, ${FILE_PAGES})`);
   return [...checks, ["no script failed while the file's edited", errors.size ? [...errors].join("\n        ") : null]];
 };
