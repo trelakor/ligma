@@ -14770,6 +14770,7 @@ const PAGE_JS: &str = r##"(() => {
     let swapped = false;
     try {
       top = copy = base.clone();
+      window.__ligmaUnfinished?.keep(copy, { stray: copy.id, beside: parent.id });
       // Paired now, as they're copied, so a change to the original while
       // the stack's made can't pair them otherwise
       const mains = mainsOf(base, copy);
@@ -14870,6 +14871,8 @@ const PAGE_JS: &str = r##"(() => {
         if (top && !top.removed && top !== outer && !(swapped && !base.removed)) top.remove();
       } catch {}
       throw error;
+    } finally {
+      if (copy) window.__ligmaUnfinished?.done(copy);
     }
   };
 

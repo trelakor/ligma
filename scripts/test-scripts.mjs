@@ -1779,6 +1779,35 @@ const FILE_CHECKS = async (half) => {
       }
     }
   });
+  await check("a tab closed while effects are made again leaves them as they were, with nothing beside them", async () => {
+    const [page] = file.pages;
+    for (const type of ["GROUP", "FRAME"]) {
+      const { group, source } = effect("bitcrush", "Bitcrush", {}, ["result", "source"], undefined, type);
+      source.remove();
+      const under = effect("repeater", "Repeater", { copies: 1 }, ["copy", "source"], group);
+      under.group.data["repeater-role"] = "source";
+      // What's made again waits for its original to be read
+      const { exportAsync } = under.source;
+      let read;
+      const held = new Promise((resolve) => (read = resolve));
+      under.source.exportAsync = async function (...args) { await held; return exportAsync.apply(this, args); };
+      page.selection = [group];
+      const before = tree(page);
+      await press("Remove Repeater");
+      await until(() => page.children.length > 1, `${type}: not made again`);
+      await wait(100);
+      const [said, { notify }] = [[], figma];
+      figma.notify = (text) => said.push(text);
+      await reopened(async () => {
+        read();
+        await until(() => under.group.removed, `${type}: never made again`);
+        await wait(300);
+      });
+      figma.notify = notify;
+      is([tree(page), said.length], [before, 1], type);
+      for (const node of [...page.children]) node.remove();
+    }
+  });
   await check("what another tab has open is left alone, and what one that's gone read from is taken out", async () => {
     const [page] = file.pages;
     const source = file.layer("source");

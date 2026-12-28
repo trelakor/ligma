@@ -20,7 +20,9 @@
 ///   and goes too, what others put in it left in its place. `places` are
 ///   layers moved into or out of it, `from` the one they're to be found in. `model` is a 3D
 ///   layer whose image is hidden while its model's drawn over it, and
-///   `upscaled` one whose `image` is compared with a `larger` one
+///   `upscaled` one whose `image` is compared with a `larger` one. `stray`
+///   is a layer effects are made again from, `beside` the layer that and
+///   what it's in by now goes from
 pub const PAGE_JS: &str = r#"(() => {
   if (location.hostname !== "www.figma.com" || window.top !== window || !navigator.locks) return;
   const PREFIX = "ligma-unfinished:";
@@ -69,8 +71,9 @@ pub const PAGE_JS: &str = r#"(() => {
   };
   const EFFECT = ["Undid an effect that was open when this file was closed", (count) => `Undid ${count} effects that were open when this file was closed`];
   const UPSCALE = ["Put back an image whose upscale wasn't kept when this file was closed", (count) => `Put back ${count} images whose upscales weren't kept when this file was closed`];
+  const AGAIN = ["Effects were being made again when this file was closed, change one of them to finish", () => AGAIN[0]];
   // What to say was put back, if anything
-  const putBack = async (figma, { temp = [], model: modelled, upscaled, image, larger, holder: id, wrapped, name, layers, made, places = [] }) => {
+  const putBack = async (figma, { temp = [], model: modelled, upscaled, image, larger, stray, beside, holder: id, wrapped, name, layers, made, places = [] }) => {
     for (const each of temp) (await figma.getNodeByIdAsync(each))?.remove();
     const model = modelled && (await figma.getNodeByIdAsync(modelled));
     const hidden = model && model.getSharedPluginData(PLUGIN, "3d-hidden");
@@ -84,6 +87,13 @@ pub const PAGE_JS: &str = r#"(() => {
       if (at < 0) return null;
       compared.fills = compared.fills.map((paint, i) => (i === at - 1 && paint.imageHash === image ? { ...paint, visible: true } : paint)).filter((_, i) => i !== at);
       return UPSCALE;
+    }
+    let again = stray && (await figma.getNodeByIdAsync(stray));
+    if (again) {
+      while (again.parent && again.parent.id !== beside) again = again.parent;
+      if (!again.parent) return null;
+      again.remove();
+      return AGAIN;
     }
     const holder = id && (await figma.getNodeByIdAsync(id));
     // Its group taken apart or used since, it's been seen to
@@ -145,7 +155,7 @@ pub const PAGE_JS: &str = r#"(() => {
           localStorage.removeItem(key);
         }
         if (keys.length) figma.commitUndo();
-        for (const what of [EFFECT, UPSCALE]) {
+        for (const what of [EFFECT, UPSCALE, AGAIN]) {
           const count = told.filter((each) => each === what).length;
           if (count) figma.notify(count === 1 ? what[0] : what[1](count), { timeout: 5000 });
         }
