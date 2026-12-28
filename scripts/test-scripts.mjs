@@ -735,6 +735,21 @@ const CHECKS = async () => {
           page.selection = [ours];
           is([ending(keep), ours.removed, ours.x !== 7, was(), other.selection.length], [...ends, true, before, 1], `${how}, once it's landed there`);
         }
+        // Figma pastes into the page shown, so there if it's shown by then
+        {
+          const { page, was } = start();
+          const before = was();
+          const other = (window.figma.currentPage = pageOf("0:8"));
+          const theirs = add(other, layer(50));
+          other.selection = [theirs];
+          // Seen by itself, with the pointer still
+          await frame();
+          await frame();
+          const ours = add(other, layer(7));
+          other.selection = [ours];
+          move();
+          is([ending(keep), ours.removed, ours.x !== 7, theirs.x, theirs.removed, was(), page.selection.length], [...ends, true, 50, false, before, 0], `${how}, landed on the page shown`);
+        }
       }
     } finally {
       delete performance.now;

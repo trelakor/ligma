@@ -256,7 +256,8 @@ pub const CARRY_JS: &str = r#"(() => {
   // In: pasted, then kept under the pointer at the top level. What came in
   // is as many as were carried that are selected, as Figma selects what it
   // pastes, and weren't there before. Others may add layers meanwhile, so
-  // with any doubt nothing on the page is touched
+  // with any doubt nothing on the page is touched. Figma pastes into the
+  // page that's shown by then, so each one shown meanwhile is looked at
   let carried = null;
   // The ids in the page and in each layer Figma may paste into, those at
   // one of `points`
@@ -283,19 +284,33 @@ pub const CARRY_JS: &str = r#"(() => {
       data.setData("text/html", html);
       data.setData("text/plain", "");
       const page = figma.currentPage;
-      const before = within(page, [figma.viewport.center, world(figma, ...at)]);
+      const pages = new Map([[page, within(page, [figma.viewport.center, world(figma, ...at)])]]);
       // Figma doesn't always mark the paste as handled: what lands tells
       clipboard("paste", data);
-      carried = { offset, page, before, count, nodes: null, at: null, started: performance.now() };
+      const now = (carried = { offset, page, pages, count, nodes: null, at: null, started: performance.now() });
+      const look = () => {
+        if (carried !== now || now.nodes) return;
+        if (api()) landed();
+        requestAnimationFrame(look);
+      };
+      look();
     },
   });
   // Pasting can take a moment, and another page can be shown meanwhile
   const landed = () => {
     if (!carried.nodes) {
-      const { page, before, count } = carried;
-      const fresh = page.selection.filter((n) => before.has(n.parent?.id) && !before.get(n.parent.id).has(n.id));
+      const { pages, count } = carried;
+      const { currentPage: shown, viewport } = api();
+      if (![...pages.keys()].some(({ id }) => id === shown.id)) pages.set(shown, within(shown, [viewport.center]));
+      let fresh = [];
+      let page;
+      for (const [each, before] of pages) {
+        page = each;
+        fresh = page.selection.filter((n) => before.has(n.parent?.id) && !before.get(n.parent.id).has(n.id));
+        if (fresh.length === count) break;
+      }
       if (fresh.length !== count) return null;
-      carried.nodes = fresh;
+      Object.assign(carried, { page, nodes: fresh });
       for (const node of fresh) {
         if (node.parent.id === page.id) continue;
         try {
