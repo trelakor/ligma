@@ -297,7 +297,7 @@ mod test_app {
             })
             .build(context)
             .unwrap();
-        let settings = crate::settings::Settings::default();
+        let settings = crate::settings::load(app.handle());
         crate::appearance::init(app.handle(), &settings);
         app.manage(crate::tabs::Tabs::new(&settings));
         app.manage(crate::updater::Pending::default());
