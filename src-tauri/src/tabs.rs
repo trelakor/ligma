@@ -3646,7 +3646,6 @@ impl TabDrag {
 /// where it would go (`tabDragging` in index.html). A tab that wasn't
 /// `was_active` was only selected by pressing it
 #[tauri::command]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub async fn drag_tab_started(app: AppHandle, webview: Webview, id: u32, was_active: bool) {
     if !from_tab_bar(&webview) {
         return;
@@ -3671,7 +3670,6 @@ pub async fn drag_tab_started(app: AppHandle, webview: Webview, id: u32, was_act
 /// Dragged tab `id` was dropped in the tab bar of `webview`'s window, at
 /// `index` among its group
 #[tauri::command]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub async fn drop_tab_on_bar(app: AppHandle, webview: Webview, id: u32, index: usize) {
     if !from_tab_bar(&webview) {
         return;
@@ -3692,7 +3690,6 @@ pub async fn drop_tab_on_bar(app: AppHandle, webview: Webview, id: u32, index: u
 /// A drop on a tab's page comes from that page's renderer, so it may be
 /// heard after this, and ends the drag itself
 #[tauri::command]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub async fn drag_tab_ended(app: AppHandle, webview: Webview, id: u32, dropped: bool) {
     if !from_tab_bar(&webview) {
         return;
