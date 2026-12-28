@@ -1472,6 +1472,14 @@ struct Whole {
     patched: bool,
 }
 
+impl Whole {
+    /// It's of `at`, and has all of a view `width` by `height` in it, as a
+    /// window's made bigger with its corner and zoom as they were
+    fn covers(&self, at: (i32, i32, u32), width: i32, height: i32) -> bool {
+        self.at == at && self.layer.covers(at, width, height)
+    }
+}
+
 /// How far past what changed drawing it again reaches, in pixels
 const DIRT_REACH: i32 = 3;
 
@@ -3922,7 +3930,7 @@ impl Painter {
             self.changing.clear();
         }
         if !editing.is_zero() && settle.is_zero() && (behind || missing > 0 || self.whole.is_some()) {
-            let current = self.whole.as_ref().filter(|whole| whole.at == (ox, oy, pxb) && !whole.stale && !whole.rough).map(|whole| (whole.patch.is_empty(), whole.vello));
+            let current = self.whole.as_ref().filter(|whole| whole.covers((ox, oy, pxb), width, height) && !whole.stale && !whole.rough).map(|whole| (whole.patch.is_empty(), whole.vello));
             // One drawn at a time, what changes meanwhile drawn together
             // once the GPU's done
             if self.whole_busy() {
@@ -3992,14 +4000,14 @@ impl Painter {
         // and drawing all of it can take the GPU hundreds of milliseconds
         let still = self.moved.elapsed() >= PHASE_STILL && !super::present::pointer_held();
         let sharp = in_view.iter().all(|key| self.tiles.get(key).is_some_and(|tile| !tile.stale && tile.exact));
-        let whole_at = self.whole.as_ref().is_some_and(|whole| whole.at == (ox, oy, pxb) && whole.layer.phase == phase && !whole.stale && whole.patch.is_empty() && !whole.rough && whole.vello && !whole.patched);
-        let unchecked_at = self.unchecked.as_ref().is_some_and(|unchecked| unchecked.at == (ox, oy, pxb) && unchecked.layer.phase == phase);
+        let whole_at = self.whole.as_ref().is_some_and(|whole| whole.covers((ox, oy, pxb), width, height) && whole.layer.phase == phase && !whole.stale && whole.patch.is_empty() && !whole.rough && whole.vello && !whole.patched);
+        let unchecked_at = self.unchecked.as_ref().is_some_and(|unchecked| unchecked.at == (ox, oy, pxb) && unchecked.layer.covers(unchecked.at, width, height) && unchecked.layer.phase == phase);
         // Tiles land on whole pixels, so where Figma draws the view from a
         // fraction of one, it's drawn from there too once it's still
         let between = phase != (0.0, 0.0);
         // Drawn a part at a time once tiles show it all exactly, as they
         // draw what's missing sooner, and would be drawn twice
-        if self.chunked.as_ref().is_some_and(|chunked| chunked.at != (ox, oy, pxb) || chunked.phase != phase || self.since_edit() < chunked.started.elapsed() || chunked.edits != self.edits || !still) {
+        if self.chunked.as_ref().is_some_and(|chunked| chunked.at != (ox, oy, pxb) || (chunked.tex.width, chunked.tex.height) != (width, height) || chunked.phase != phase || self.since_edit() < chunked.started.elapsed() || chunked.edits != self.edits || !still) {
             if let Some(chunked) = self.chunked.take() {
                 self.retire(chunked.tex);
             }
@@ -4041,7 +4049,7 @@ impl Painter {
                 (next, later) => next.or(later),
             };
         }
-        let whole_here = self.whole.as_ref().is_some_and(|whole| whole.at == (ox, oy, pxb) && !whole.stale && whole.patch.is_empty() && !whole.rough);
+        let whole_here = self.whole.as_ref().is_some_and(|whole| whole.covers((ox, oy, pxb), width, height) && !whole.stale && whole.patch.is_empty() && !whole.rough);
         // While the zoom changes, tiles of it are of no use a moment later,
         // so the whole view is drawn instead, as Figma draws every frame
         if !settle.is_zero() {
@@ -7735,7 +7743,8 @@ impl Painter {
     /// The whole view is drawn for `view` itself, up to date
     fn whole_at(&self, view: &View) -> bool {
         let at = view_at(view, self.gpu.size);
-        self.whole.as_ref().is_some_and(|whole| whole.at == at && !whole.stale && whole.patch.is_empty() && !whole.rough)
+        let (_, _, width, height) = view.drawn(self.gpu.size);
+        self.whole.as_ref().is_some_and(|whole| whole.covers(at, width, height) && !whole.stale && whole.patch.is_empty() && !whole.rough)
     }
 
     /// What's drawn, with tiles being drawn again as they were if `stale`

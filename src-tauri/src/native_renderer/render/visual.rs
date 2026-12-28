@@ -29,6 +29,7 @@ mod page;
 mod picture;
 mod pieces;
 mod programs;
+mod resized;
 mod resting;
 mod rounds;
 mod scenes;

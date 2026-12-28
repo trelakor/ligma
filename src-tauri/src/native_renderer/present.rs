@@ -254,6 +254,20 @@ pub struct Layer {
     pub edits: Option<u64>,
 }
 
+impl Layer {
+    /// All of a view `width` by `height` from (`x`, `y`) device pixels, at the
+    /// zoom `pxb` as bits, is in it
+    pub fn covers(&self, (x, y, pxb): (i32, i32, u32), width: i32, height: i32) -> bool {
+        // One drawn while the zoom changes is at the half octave past it
+        let scale = self.px as f64 / f32::from_bits(pxb) as f64;
+        let along = |from: i32, size: i32, start: i32, length: i32| {
+            let end = (from as f64 + size as f64) * scale;
+            start as f64 <= from as f64 * scale && end <= start as f64 + length as f64
+        };
+        along(x, width, self.x, self.tex.width) && along(y, height, self.y, self.tex.height)
+    }
+}
+
 /// Tells a layer from others: its texture, where it is and its zoom
 fn key_of(layer: &Layer) -> (usize, i32, i32, u32) {
     (Arc::as_ptr(&layer.tex) as usize, layer.x, layer.y, layer.px.to_bits())

@@ -74,3 +74,18 @@ fn one_slice_at_a_time() {
     assert!(slices > 3, "{slices} slices");
     assert_eq!(ahead, 0, "of {slices}");
 }
+
+/// Nor is what a window made wider shows past where it ended
+#[test]
+fn sharp_in_a_window_made_bigger() {
+    let look = Look::new(-20.0, -20.0, SCALE, SIZE).on_pixels().moved(0.37, 0.41);
+    // With all its photos there, as any that come have all of it drawn again
+    let mut stage = stage(true, look.moved(-9.0, 0.0));
+    stage.look(Look { size: (SIZE.0 - 503, SIZE.1 - 277), ..look });
+    stage.still();
+    stage.look(look);
+    let (soft, edges) = soft(&stage.still(), look);
+    println!("edges soft: {soft} of {edges}");
+    assert!(edges > 60);
+    assert_eq!(soft, 0, "of {edges}");
+}
