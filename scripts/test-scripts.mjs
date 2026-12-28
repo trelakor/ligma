@@ -592,6 +592,46 @@ const CHECKS = async () => {
       window.figma.currentPage = had;
     }
   });
+  await check("what's carried out of a split is taken away only as it was carried", async () => {
+    const { currentPage: had, viewport } = window.figma;
+    viewport.center = { x: 0, y: 0 };
+    const target = document.body.appendChild(Object.assign(document.createElement("input"), { className: "focus-target" }));
+    target.addEventListener("copy", (event) => (event.preventDefault(), event.clipboardData.setData("text/html", "<p>")));
+    window.__ligmaSplit(false, { mine: [0, 0, 600, 900], theirs: [600, 0, 1200, 900] });
+    const press = (type, x, buttons) => canvas.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: 300, buttons }));
+    try {
+      for (const [what, meanwhile, left] of [
+        ["as it was", () => {}, 0],
+        ["moved, as the drag does", (frame) => (frame.x += 50), 0],
+        ["with a layer someone's put in it", (frame) => frame.children.push({ id: "6:3", type: "RECTANGLE", width: 1, height: 1 }), 1],
+        ["with its text changed", (frame) => (frame.children[0].characters = "new"), 1],
+      ]) {
+        const box = canvas.getBoundingClientRect();
+        const text = { id: "6:2", type: "TEXT", characters: "old", width: 5, height: 5 };
+        const frame = {
+          id: "6:1", type: "FRAME", x: -1e5, y: -1e5, width: 2e5, height: 2e5, removed: false, children: [text],
+          get absoluteBoundingBox() { return { x: this.x, y: this.y, width: this.width, height: this.height }; },
+          findAll() { return this.children; }, remove() { this.removed = true; },
+        };
+        window.figma.currentPage = { id: "0:9", type: "PAGE", selection: [frame], children: [frame] };
+        press("pointerdown", box.left + 50, 1);
+        press("pointermove", box.left + 60, 1);
+        press("pointermove", 700, 1);
+        press("pointerup", 700, 0);
+        is([window.__ligmaCarryOut()?.html, window.__ligmaCarryOut()?.count], ["<p>", 1], `${what}: carried`);
+        meanwhile(frame);
+        window.__ligmaCarryDone(true);
+        await wait(120);
+        is(frame.removed, !left, `${what}: taken away`);
+      }
+    } finally {
+      window.__ligmaSplit(false);
+      window.__ligmaSplitTake();
+      target.remove();
+      delete viewport.center;
+      window.figma.currentPage = had;
+    }
+  });
   await check("Pencil's panel has the lasso's looks while that's picked, and no longer", async () => {
     const item = (name) => `<div role="menuitemradio" tabindex="0"><span><svg data-fpl-icon-size="24"></svg></span><div>${name}</div></div>`;
     spot.innerHTML = `<div><div role="group"><button data-testid="Pencil-tool" aria-pressed="false"><svg></svg></button><button data-testid="PenTools-chevron" id="creation"></button></div></div>

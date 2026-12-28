@@ -148,6 +148,9 @@ pub const CARRY_JS: &str = r#"(() => {
   // pointer first moves, once Figma has selected what was pressed on and
   // before it moves it
   let press = null;
+  // What's in a layer that someone else may change while it's carried, but
+  // for where it is, which the drag does
+  const contents = (node) => JSON.stringify([node, ...(node.findAll?.(() => true) ?? [])].map((n) => [n.id, n.characters, n.width, n.height]));
   let out = null;
   let held = false;
   addEventListener("pointerdown", (e) => {
@@ -187,7 +190,7 @@ pub const CARRY_JS: &str = r#"(() => {
     const data = new DataTransfer();
     if (!clipboard("copy", data) || !data.getData("text/html")) return;
     // Where it was grabbed, from where it was when pressed
-    out = { nodes, html: data.getData("text/html"), offset: { x: press.at.x - press.pointer.x, y: press.at.y - press.pointer.y }, at: [e.clientX, e.clientY] };
+    out = { nodes, was: nodes.map(contents), html: data.getData("text/html"), offset: { x: press.at.x - press.pointer.x, y: press.at.y - press.pointer.y }, at: [e.clientX, e.clientY] };
     press = null;
     window.__ligmaSplitAsk?.("carry");
   }, true);
@@ -223,7 +226,7 @@ pub const CARRY_JS: &str = r#"(() => {
   // it won't take them away mid-drag
   Object.defineProperty(window, "__ligmaCarryDone", {
     value: (moved) => {
-      const nodes = out?.nodes ?? [];
+      const { nodes = [], was = [] } = out ?? {};
       out = null;
       if (!moved) {
         const figma = api();
@@ -237,11 +240,12 @@ pub const CARRY_JS: &str = r#"(() => {
       const remove = () => {
         const waiting = held && performance.now() - started < 1500;
         if (!waiting) {
-          for (const node of nodes) {
+          nodes.forEach((node, i) => {
             try {
-              if (!node.removed) node.remove();
+              // One changed since it was copied stays, as that's only here
+              if (!node.removed && contents(node) === was[i]) node.remove();
             } catch {}
-          }
+          });
         }
         if (nodes.some((n) => !n.removed) && performance.now() - started < 5000) setTimeout(remove, 100);
       };
