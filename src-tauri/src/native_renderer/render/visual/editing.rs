@@ -883,6 +883,17 @@ fn whats_drawn_looks_at_the_units_near_it() {
     // Over what's drawn already, then onto more
     let (nudged, panned) = (looked(2.0, 20), looked(60.0, 20));
     println!("of {units} units, {nudged} looked at each time it's nudged and {panned} as it's panned");
+    // All of it in view and drawn already
+    stage.look(scene.look);
+    stage.still();
+    let before = UNITS_LOOKED_AT.load(Ordering::SeqCst);
+    for at in 1..=20 {
+        stage.look(scene.look.moved(at as f64 * 2.0, 0.0));
+        stage.rest(Till::Drawn);
+    }
+    let whole = (UNITS_LOOKED_AT.load(Ordering::SeqCst) - before) / 20;
+    println!("{whole} looked at each time all of it's nudged");
+    assert!(whole < units / 4, "{whole} of {units} units looked at each time all of it's nudged");
     assert!(nudged < units / 4, "{nudged} of {units} units looked at each time it's nudged");
 }
 
