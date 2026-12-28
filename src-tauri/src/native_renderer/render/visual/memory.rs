@@ -11,6 +11,7 @@ use windows::Win32::Graphics::{Direct3D12::*, Dxgi::{Common::*, *}};
 
 use skia_safe::{Color4f, Paint, PaintStyle, Path, PathBuilder, Picture, PictureRecorder, Point, Rect};
 
+use super::super::super::broken_images;
 use super::super::super::committed;
 use super::super::super::effect_host::{Host, MOST};
 use super::super::super::effects::{self, HELD_RUNNING, HELD_TIMES, HOSTS};
@@ -2835,6 +2836,32 @@ fn photos_decoded_in_place() {
         assert_eq!((img.image.width(), img.image.height()), (1600, 1200));
         assert!(most < whole * 3 / 2, "{format:?}: {most} bytes to decode one of {whole}");
     }
+}
+
+/// A broken one saying it's huge takes no memory for that, which there may
+/// be too little of, closing the app
+#[test]
+fn broken_sizes() {
+    let mut failed = Vec::new();
+    for (name, bytes) in broken_images::files() {
+        let mut sizes = vec![(12000, 6000), (6000, 12000)];
+        if name.ends_with(".png") {
+            sizes.push((80_000_000, 1));
+        }
+        for (w, h) in sizes {
+            let bytes = broken_images::sized(&bytes, w, h);
+            for width in [1.0, f64::INFINITY] {
+                let before = HEAP.get();
+                HIGHEST.set(before);
+                let made = run::ready(&bytes, width, None).is_ok();
+                let most = HIGHEST.get() - before;
+                if made || most > 4 << 20 {
+                    failed.push(format!("{name} of {w} by {h} shown {width} wide: {} MB, made: {made}", most >> 20));
+                }
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
 }
 
 /// Nor is a big PNG whole at any time, or its smaller copies, beside the

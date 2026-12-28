@@ -2959,6 +2959,9 @@ fn decode(bytes: &[u8], width: f64) -> Result<(image::RgbaImage, (u32, u32), u32
         let mut decoder = jpeg_decoder::Decoder::new(bytes);
         if let Some(info) = decoder.read_info().ok().and_then(|()| decoder.info()) {
             let original = (info.width as u32, info.height as u32);
+            if super::shrink::too_big(original) {
+                return Err(format!("{} by {} pixels", original.0, original.1));
+            }
             let halved = halvings(original.0.max(original.1), side(original, width)).min(3);
             let gray = matches!(info.pixel_format, jpeg_decoder::PixelFormat::L8);
             if halved > 0 && (gray || matches!(info.pixel_format, jpeg_decoder::PixelFormat::RGB24)) {

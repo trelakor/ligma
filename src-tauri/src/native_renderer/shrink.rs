@@ -3,7 +3,8 @@
 //! wide one took 64 MB, and most of its time went to memory out of reach of
 //! the processor's caches
 
-use image::{ColorType as Colors, DynamicImage, ImageDecoder, ImageReader, ImageResult, Limits, RgbaImage};
+use image::error::{LimitError, LimitErrorKind};
+use image::{ColorType as Colors, DynamicImage, ImageDecoder, ImageError, ImageReader, ImageResult, Limits, RgbaImage};
 use png::{BitDepth, ColorType, Transformations};
 
 /// `image` half the size, each pixel the mean of 2 by 2, weighted by alpha
@@ -18,12 +19,25 @@ pub fn halve(image: &RgbaImage) -> RgbaImage {
     RgbaImage::from_raw(half_w as u32, half_h as u32, half).unwrap()
 }
 
+/// The most pixels an image may have, 4 times what Figma keeps of one. A
+/// broken one can say it has any number, which memory's taken for before any
+/// are read, and with too little left for that the app closes
+const MOST: u64 = 1 << 26;
+
+pub fn too_big((w, h): (u32, u32)) -> bool {
+    w as u64 * h as u64 > MOST
+}
+
 /// Image `bytes` decoded whole. One without alpha gets it where it was
 /// decoded, as made anew a big photo was in memory almost twice over
 pub fn whole(bytes: &[u8]) -> ImageResult<RgbaImage> {
-    let decoder = ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?.into_decoder()?;
+    let mut decoder = ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?.into_decoder()?;
+    if too_big(decoder.dimensions()) {
+        return Err(ImageError::Limits(LimitError::from_kind(LimitErrorKind::DimensionError)));
+    }
     // As it's held to where it's decoded with nothing said of them
     Limits::default().reserve(decoder.total_bytes())?;
+    decoder.set_limits(Limits::default())?;
     let (w, h) = decoder.dimensions();
     let channels = match decoder.color_type() {
         Colors::L8 => 1,
@@ -101,7 +115,7 @@ pub fn png_rows(bytes: &[u8], halved: impl Fn((u32, u32)) -> Option<u32>, mut ea
     let mut reader = decoder.read_info().ok()?;
     let size = (reader.info().width, reader.info().height);
     // Its rows don't come in order
-    if reader.info().interlaced {
+    if reader.info().interlaced || too_big(size) {
         return None;
     }
     let count = halved(size)?;

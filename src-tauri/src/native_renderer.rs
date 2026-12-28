@@ -41,6 +41,8 @@ use crate::settings::Settings;
 
 #[cfg(windows)]
 mod adjust;
+#[cfg(all(test, windows))]
+mod broken_images;
 #[cfg(windows)]
 mod clocks;
 #[cfg(windows)]

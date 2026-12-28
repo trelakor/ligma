@@ -177,6 +177,12 @@ unsafe impl Send for Copier {}
 #[cfg(test)]
 static FAIL_SEND: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+/// What's never let go of, for a test to, as the GPU's there for as long
+#[cfg(test)]
+type Kept = (Engine, [Option<Through>; 2], ID3D12Resource);
+#[cfg(test)]
+thread_local!(static KEPT: std::cell::RefCell<Vec<Kept>> = const { std::cell::RefCell::new(Vec::new()) });
+
 /// `result`, failed where a test has it `step` fail
 fn tried(step: u8, result: impl FnOnce() -> windows::core::Result<()>) -> windows::core::Result<()> {
     #[cfg(test)]
@@ -259,7 +265,11 @@ pub fn copied_in_test(device: &ID3D12Device, fails: u8) -> (Option<bool>, usize)
     assert!(left == 0 || left == 2, "{fails} never failed");
     let same = copied.is_ok().then(|| copier.read(&texture).unwrap() == pixels);
     drop((copier, texture));
-    (same, GONE.load(SeqCst))
+    let gone = GONE.load(SeqCst);
+    // Long done by then
+    std::thread::sleep(Duration::from_millis(200));
+    KEPT.take();
+    (same, gone)
 }
 
 impl Uploads {
@@ -681,7 +691,11 @@ impl Copier {
             // There's no telling when the GPU's done with these, so they're
             // never let go of. One that's gone is, and has to be let go of
             if self.device.GetDeviceRemovedReason().is_ok() {
-                std::mem::forget((engine.clone(), self.through.clone(), texture.clone()));
+                let kept = (engine.clone(), self.through.clone(), texture.clone());
+                #[cfg(not(test))]
+                std::mem::forget(kept);
+                #[cfg(test)]
+                KEPT.with_borrow_mut(|all| all.push(kept));
             }
             self.rest();
             return Err(error);
