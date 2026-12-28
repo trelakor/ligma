@@ -568,16 +568,61 @@ fn over(page: &image::RgbaImage, canvas: &Canvas, y: u32, to: &mut [u8]) {
     }
 }
 
-/// An image `size` pixels large, whose rows of RGB `row` writes, as a JPEG
-fn jpeg(size: (u32, u32), row: impl Fn(u32, &mut [u8])) -> Option<Vec<u8>> {
-    let wide = size.0 as usize * 3;
-    let mut rgb = vec![0; wide * size.1 as usize];
-    for (y, to) in (0..).zip(rgb.chunks_exact_mut(wide)) {
-        row(y, to);
+/// An image `size` pixels large, whose rows of RGB `row` writes, as a JPEG.
+/// It's encoded in strips side by side, each what's between two restart
+/// markers, which is most of the wait for the launcher's image otherwise
+fn jpeg(size: (u32, u32), row: impl Fn(u32, &mut [u8]) + Sync) -> Option<Vec<u8>> {
+    let (width, height) = size;
+    let blocks = width.div_ceil(8);
+    let threads = std::thread::available_parallelism().map_or(1, |count| count.get().min(8)) as u32;
+    // Restart markers come at most this many blocks apart
+    let rows = height.div_ceil(8).div_ceil(threads).min(65535 / blocks) * 8;
+    let strip = |top: u32| {
+        let tall = rows.min(height - top);
+        let mut rgb = vec![0; width as usize * tall as usize * 3];
+        for (y, to) in (top..).zip(rgb.chunks_exact_mut(width as usize * 3)) {
+            row(y, to);
+        }
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85).encode(&rgb, width, tall, image::ExtendedColorType::Rgb8).ok()?;
+        Some(jpeg)
+    };
+    let strips: Vec<Option<Vec<u8>>> = std::thread::scope(|scope| {
+        let strip = &strip;
+        let running: Vec<_> = (0..height).step_by(rows as usize).map(|top| scope.spawn(move || strip(top))).collect();
+        running.into_iter().map(|strip| strip.join().ok().flatten()).collect()
+    });
+    let mut whole = Vec::new();
+    for (nth, strip) in strips.into_iter().enumerate() {
+        let strip = strip?;
+        // Past the first strip's, headers go: they're the same but for the height
+        let mut at = 2;
+        loop {
+            let (marker, long) = (*strip.get(at + 1)?, u16::from_be_bytes([*strip.get(at + 2)?, *strip.get(at + 3)?]) as usize);
+            if nth == 0 {
+                if marker == 0xDA {
+                    whole.extend([0xFF, 0xDD, 0, 4]);
+                    whole.extend(((blocks * rows / 8) as u16).to_be_bytes());
+                }
+                let kept = if at == 2 { 0 } else { at };
+                whole.extend(strip.get(kept..at + 2 + long)?);
+                if marker == 0xC0 {
+                    let tall = whole.len() - long + 3;
+                    whole[tall..tall + 2].copy_from_slice(&(height as u16).to_be_bytes());
+                }
+            }
+            at += 2 + long;
+            if marker == 0xDA {
+                break;
+            }
+        }
+        if nth > 0 {
+            whole.extend([0xFF, 0xD0 + ((nth - 1) % 8) as u8]);
+        }
+        whole.extend(strip.get(at..strip.len() - 2)?);
     }
-    let mut jpeg = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 85).encode(&rgb, size.0, size.1, image::ExtendedColorType::Rgb8).ok()?;
-    Some(jpeg)
+    whole.extend([0xFF, 0xD9]);
+    Some(whole)
 }
 
 /// What a capture wrote to `stream`
@@ -675,6 +720,29 @@ mod tests {
                 true => Ok(shared),
                 false => Err("Ligma doesn't see it".into()),
             }
+        }
+    }
+
+    /// Encoded in strips, a picture is the very one it is encoded in one
+    #[test]
+    fn strips_make_the_same_picture() {
+        for size in [(1u32, 1u32), (333, 70), (640, 129), (2560, 1440)] {
+            let row = |y: u32, to: &mut [u8]| {
+                for (x, to) in to.chunks_exact_mut(3).enumerate() {
+                    let noise = (x as u32 * 7919 + y * 104729) % 61;
+                    to.copy_from_slice(&[(x as u32 / 3 + noise) as u8, (y + noise) as u8, (x as u32 ^ y) as u8]);
+                }
+            };
+            let mut rgb = vec![0; (size.0 * size.1 * 3) as usize];
+            (0..).zip(rgb.chunks_exact_mut(size.0 as usize * 3)).for_each(|(y, to)| row(y, to));
+            let mut one = Vec::new();
+            let started = Instant::now();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut one, 85).encode(&rgb, size.0, size.1, image::ExtendedColorType::Rgb8).unwrap();
+            let (in_one, started) = (started.elapsed(), Instant::now());
+            let strips = jpeg(size, row).unwrap();
+            println!("{size:?}: {in_one:?} in one, {:?} in strips", started.elapsed());
+            let decoded = |jpeg: &[u8]| image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg).unwrap().into_rgb8();
+            assert!(decoded(&one) == decoded(&strips), "{size:?}");
         }
     }
 
