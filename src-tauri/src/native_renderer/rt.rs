@@ -1,7 +1,7 @@
 //! Figma's render tree, the "forest": the scene Figma's main thread sends
 //! its render worker every frame, as the `renderTreeForest` bytes of
 //! `sendCanvasFrameToRenderWorker`. It's one Kiwi `Resources` message in the
-//! schema `render.bkiwi`, which Figma's wasm carries
+//! schema `render.bkiwi`, which Figma's wasm carries (see `rt_schema.js`)
 //!
 //! - `Schema` parses a binary Kiwi schema and binds its fields to the types
 //!   below by name, so a schema taken from a newer Figma build still decodes
@@ -9,21 +9,16 @@
 //!   doesn't know are kept as raw `Value`s in each type's `extra`
 //! - `Forest` keeps the scene resident across frames. Figma sends a full
 //!   scene, then only new nodes, referring to untouched subtrees by id
-//! - `schema_from_wasm` takes the schema out of Figma's wasm, as
-//!   `rt_schema.js` does in the page
 //!
 //! Transforms are `[m00, m01, m02, m10, m11, m12]`, row-major 2×3 matrices
 //! that map (x, y) to (m00·x + m01·y + m02, m10·x + m11·y + m12), as Figma's
 //! plugin API writes them. A drawable's absolute transform is the product of
 //! its STATIC_TRANSFORM_BINDING ancestors' transforms, outermost first, then
-//! its own: `concat(&concat(&stb1, &stb2), &node)`
+//! its own
 //!
 //! Optional fields are `None` when the frame doesn't carry them. Figma's
 //! defaults for those: paint and node opacity 1, blend mode NORMAL, paint
 //! transform identity, NaN floats for unset effect parameters
-
-// Not wired into the renderer yet
-#![allow(dead_code)]
 
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -81,6 +76,7 @@ impl Def {
         self.index.get(value).map(|i| &self.fields[i])
     }
 
+    #[cfg(test)]
     pub fn field_named(&self, name: &str) -> Option<&Field> {
         self.fields.iter().find(|f| &*f.name == name)
     }
@@ -1051,18 +1047,6 @@ pub type Transform = [f32; 6];
 
 pub const IDENTITY: Transform = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
 
-/// `a · b`: `b` applied first, then `a`
-pub fn concat(a: &Transform, b: &Transform) -> Transform {
-    [
-        a[0] * b[0] + a[1] * b[3],
-        a[0] * b[1] + a[1] * b[4],
-        a[0] * b[2] + a[1] * b[5] + a[2],
-        a[3] * b[0] + a[4] * b[3],
-        a[3] * b[1] + a[4] * b[4],
-        a[3] * b[2] + a[4] * b[5] + a[5],
-    ]
-}
-
 pub fn to_matrix(t: &Transform) -> skia_safe::Matrix {
     skia_safe::Matrix::new_all(t[0], t[1], t[2], t[3], t[4], t[5], 0.0, 0.0, 1.0)
 }
@@ -1085,12 +1069,6 @@ pub struct Color {
     pub g: f32,
     pub b: f32,
     pub a: f32,
-}
-
-impl Color {
-    pub fn to_skia(self) -> skia_safe::Color4f {
-        skia_safe::Color4f::new(self.r, self.g, self.b, self.a)
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -2028,12 +2006,6 @@ impl Forest {
         self.swept = self.paths.len();
     }
 
-    /// Drops everything, the path cache too, as for a new render worker
-    pub fn clear(&mut self) {
-        self.nodes.clear();
-        self.paths.clear();
-    }
-
     /// Applies one frame's forest. `update_mode` 0 is a full scene and
     /// replaces the resident nodes, and the paths, as in every recording
     /// Figma sent all of those again with it. In other frames none of the
@@ -2427,13 +2399,6 @@ impl<'a> Frame<'a> {
 
     fn paint_ref(&self, i: u32) -> R<Arc<Paint>> {
         self.paints.get(i as usize).cloned().ok_or_else(|| format!("paint index {i} isn't decoded yet, {} paints so far", self.paints.len()))
-    }
-
-    fn paths_of(&mut self, ty: Type) -> R<Vec<Arc<Path>>> {
-        self.array(|fr| {
-            let i = fr.u32_of(ty)?;
-            fr.path_ref(i)
-        })
     }
 
     fn paints_of(&mut self, ty: Type) -> R<Vec<Arc<Paint>>> {
@@ -3024,10 +2989,6 @@ impl<'a> Raw<'a> {
         self.rd.p >= self.rd.b.len()
     }
 
-    pub fn byte(&mut self) -> R<u8> {
-        self.rd.byte()
-    }
-
     pub fn uint(&mut self) -> R<u32> {
         self.rd.uint()
     }
@@ -3159,187 +3120,6 @@ impl Value {
     }
 }
 
-// ---------------------------------------------------------------- schema from Figma's wasm
-
-/// The `render.bkiwi` asset of an Emscripten build of Figma, found by name
-/// in its asset table (`{namePtr, dataPtr, size}`, u32 little-endian) in the
-/// wasm's data segments
-pub fn schema_from_wasm(wasm: &[u8]) -> Option<Vec<u8>> {
-    let memory = Memory(wasm_data(wasm)?);
-    const NAME: &[u8] = b"render.bkiwi\0";
-    for &(addr, data) in &memory.0 {
-        let mut from = 0;
-        while let Some(i) = find(&data[from..], NAME) {
-            let pos = from + i;
-            from = pos + 1;
-            if pos > 0 && data[pos - 1] != 0 {
-                continue;
-            }
-            let Ok(name_ptr) = u32::try_from(addr + pos as u64) else { continue };
-            if let Some(schema) = memory.asset(name_ptr) {
-                return Some(schema);
-            }
-        }
-    }
-    None
-}
-
-fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    let first = needle[0];
-    let mut at = 0;
-    while let Some(i) = hay[at..].iter().position(|&b| b == first) {
-        let start = at + i;
-        if hay[start..].starts_with(needle) {
-            return Some(start);
-        }
-        at = start + 1;
-    }
-    None
-}
-
-/// Active data segments: memory address and bytes
-struct Memory<'a>(Vec<(u64, &'a [u8])>);
-
-impl Memory<'_> {
-    fn asset(&self, name_ptr: u32) -> Option<Vec<u8>> {
-        let needle = name_ptr.to_le_bytes();
-        for &(addr, data) in &self.0 {
-            let mut off = ((4 - addr % 4) % 4) as usize;
-            while off + 4 <= data.len() {
-                if data[off..off + 4] == needle {
-                    if let Some(entry) = self.read(addr + off as u64, 12) {
-                        let data_ptr = u32::from_le_bytes(entry[4..8].try_into().unwrap());
-                        let size = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as usize;
-                        if size > 0 && size <= 64 << 20 {
-                            if let Some(bytes) = self.read(data_ptr as u64, size) {
-                                if parse_defs(&bytes).is_ok() {
-                                    return Some(bytes);
-                                }
-                            }
-                        }
-                    }
-                }
-                off += 4;
-            }
-        }
-        None
-    }
-
-    /// Memory as initialized, zeros between segments. None unless a segment
-    /// holds the first byte
-    fn read(&self, addr: u64, len: usize) -> Option<Vec<u8>> {
-        let end = addr + len as u64;
-        let mut out = vec![0; len];
-        let mut starts = false;
-        for &(a, d) in &self.0 {
-            let (s, e) = (a.max(addr), (a + d.len() as u64).min(end));
-            if s < e {
-                out[(s - addr) as usize..(e - addr) as usize].copy_from_slice(&d[(s - a) as usize..(e - a) as usize]);
-                starts |= s == addr;
-            }
-        }
-        starts.then_some(out)
-    }
-}
-
-fn wasm_data(w: &[u8]) -> Option<Vec<(u64, &[u8])>> {
-    if w.get(0..4)? != b"\0asm" {
-        return None;
-    }
-    let mut p = 8;
-    let mut out = Vec::new();
-    while p < w.len() {
-        let id = w[p];
-        p += 1;
-        let size = leb(w, &mut p)? as usize;
-        let end = p.checked_add(size)?;
-        let section = w.get(p..end)?;
-        if id == 11 {
-            data_section(section, &mut out)?;
-        }
-        p = end;
-    }
-    Some(out)
-}
-
-fn data_section<'a>(s: &'a [u8], out: &mut Vec<(u64, &'a [u8])>) -> Option<()> {
-    let mut p = 0;
-    let count = leb(s, &mut p)?;
-    for _ in 0..count {
-        let addr = match leb(s, &mut p)? {
-            0 => offset_expr(s, &mut p)?,
-            1 => None,
-            2 => {
-                leb(s, &mut p)?;
-                offset_expr(s, &mut p)?
-            }
-            _ => return None,
-        };
-        let size = leb(s, &mut p)? as usize;
-        let bytes = s.get(p..p.checked_add(size)?)?;
-        p += size;
-        if let Some(addr) = addr {
-            out.push((addr, bytes));
-        }
-    }
-    Some(())
-}
-
-/// An active segment's offset: Some(None) when it isn't a constant
-fn offset_expr(s: &[u8], p: &mut usize) -> Option<Option<u64>> {
-    let op = *s.get(*p)?;
-    *p += 1;
-    let addr = match op {
-        0x41 => Some(sleb(s, p)? as u32 as u64),
-        0x42 => Some(sleb(s, p)? as u64),
-        0x23 => {
-            leb(s, p)?;
-            None
-        }
-        _ => return None,
-    };
-    (*s.get(*p)? == 0x0b).then_some(())?;
-    *p += 1;
-    Some(addr)
-}
-
-fn leb(s: &[u8], p: &mut usize) -> Option<u64> {
-    let mut v = 0u64;
-    let mut shift = 0;
-    loop {
-        let b = *s.get(*p)?;
-        *p += 1;
-        v |= ((b & 127) as u64) << shift;
-        if b & 128 == 0 {
-            return Some(v);
-        }
-        shift += 7;
-        if shift > 63 {
-            return None;
-        }
-    }
-}
-
-fn sleb(s: &[u8], p: &mut usize) -> Option<i64> {
-    let mut v = 0i64;
-    let mut shift = 0;
-    loop {
-        let b = *s.get(*p)?;
-        *p += 1;
-        v |= ((b & 127) as i64) << shift;
-        shift += 7;
-        if b & 128 == 0 {
-            if shift < 64 && b & 64 != 0 {
-                v |= -1i64 << shift;
-            }
-            return Some(v);
-        }
-        if shift > 63 {
-            return None;
-        }
-    }
-}
-
 // ---------------------------------------------------------------- tests
 
 #[cfg(test)]
@@ -3369,6 +3149,18 @@ mod tests {
 
     fn close(a: f32, b: f32, tol: f32) -> bool {
         (a - b).abs() <= tol
+    }
+
+    /// `a · b`: `b` applied first, then `a`
+    fn concat(a: &Transform, b: &Transform) -> Transform {
+        [
+            a[0] * b[0] + a[1] * b[3],
+            a[0] * b[1] + a[1] * b[4],
+            a[0] * b[2] + a[1] * b[5] + a[2],
+            a[3] * b[0] + a[4] * b[3],
+            a[3] * b[1] + a[4] * b[4],
+            a[3] * b[2] + a[4] * b[5] + a[5],
+        ]
     }
 
     /// Absolute transforms of every visit of each node from the root, and
@@ -3459,24 +3251,6 @@ mod tests {
         assert_eq!(s.unbound_fields(), Vec::<String>::new());
         assert_eq!(s.unbound_core(), Vec::<&str>::new());
         assert_eq!(Schema::parse(include_bytes!("render.bkiwi")).unwrap().defs.len(), s.defs.len());
-    }
-
-    #[test]
-    fn schema_from_figma_wasm() {
-        let Some(wasm) = capture(r"wasm\fig.wasm") else { return };
-        let t = Instant::now();
-        let schema = schema_from_wasm(&wasm).expect("fig.wasm has render.bkiwi");
-        eprintln!("schema_from_wasm(fig.wasm): {} bytes in {:?}", schema.len(), t.elapsed());
-        assert_eq!(&schema[..], &include_bytes!("render.bkiwi")[..]);
-        Schema::parse(&schema).unwrap();
-        if let Some(worker) = capture(r"rww\compiled_wasm.wasm") {
-            match schema_from_wasm(&worker) {
-                Some(s) => eprintln!("render worker wasm: {} bytes, same as fig.wasm's: {}", s.len(), s == schema),
-                None => eprintln!("render worker wasm: no render.bkiwi"),
-            }
-        }
-        assert_eq!(schema_from_wasm(b"\0asm\x01\0\0\0"), None);
-        assert_eq!(schema_from_wasm(b"not wasm"), None);
     }
 
     /// Paths taken by Skia as they are come out as its builder makes them,

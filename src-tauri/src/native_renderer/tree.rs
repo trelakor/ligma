@@ -1063,6 +1063,7 @@ impl Tree {
         !self.forest.relied()
     }
 
+    #[cfg(test)]
     pub fn apply(&mut self, frame: &Frame) -> Result<rt::Applied, String> {
         self.apply_made(frame, None)
     }

@@ -322,7 +322,6 @@ pub struct Stats {
     pub encode_ms: f64,
     pub frame_ms: f64,
     /// Over the last 120 frames
-    pub frame_p50: f64,
     pub frame_p95: f64,
     pub frames: u64,
     /// Parts of the view still being encoded
@@ -402,7 +401,6 @@ impl Stats {
     fn timed(mut self) -> Self {
         let mut sorted: Vec<f64> = self.recent.iter().copied().collect();
         sorted.sort_by(f64::total_cmp);
-        self.frame_p50 = percentile(&sorted, 0.5);
         self.frame_p95 = percentile(&sorted, 0.95);
         self
     }
