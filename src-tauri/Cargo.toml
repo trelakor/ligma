@@ -90,9 +90,6 @@ vello = { version = "=0.11.0", default-features = false, features = ["wgpu"] }
 # Blurs' sources hashed as bytes, to draw each again only once it changes
 # (src/native_renderer/vello.rs)
 bytemuck = "1"
-# The native renderer's layer, stretched as the browser stretches Figma's
-# canvas (src/native_renderer/present.rs)
-windows-numerics = "0.3"
 # The experimental native renderer (src/native_renderer): Skia on D3D12,
 # and the GPU memory counters it shows (PDH, above)
 skia-safe = { version = "0.157", features = ["d3d"] }

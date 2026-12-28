@@ -2513,7 +2513,6 @@ dependencies = [
  "wgpu",
  "windows",
  "windows-core",
- "windows-numerics",
  "windows-registry",
  "wuff",
  "x11rb",
