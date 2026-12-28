@@ -4279,11 +4279,15 @@
     current.timer = setTimeout(() => commit(current), 450);
   };
 
-  // The paint showing the model's image: the one last made, else the top
-  // image
-  const paintIndex = (fills, hash) => {
-    const index = fills.findIndex((paint) => paint.type === "IMAGE" && paint.imageHash === hash);
-    return index < 0 ? fills.findLastIndex((paint) => paint.type === "IMAGE") : index;
+  // The paint showing the model's image: the one last made, as the editor
+  // or the layer has it, else the top one an editor may have hidden. One
+  // that shows was put there by hand, and is left alone
+  const paintIndex = (node, hash) => {
+    for (const each of [hash, settingsOf(node)?.hash, hiddenMark(node)]) {
+      const index = each ? node.fills.findIndex((paint) => paint.type === "IMAGE" && paint.imageHash === each) : -1;
+      if (index >= 0) return index;
+    }
+    return node.fills.findLastIndex((paint) => paint.type === "IMAGE" && (!hash || paint.visible === false));
   };
   // While the model's drawn over its layer, the image it was is hidden, so
   // it doesn't show through around the model as it turns. It's shown again
@@ -4292,7 +4296,7 @@
     const { node } = current;
     try {
       if (node.removed || !Array.isArray(node.fills)) return false;
-      const index = paintIndex(node.fills, current.hash);
+      const index = paintIndex(node, current.hash);
       if (index < 0 || (node.fills[index].visible !== false) !== visible) return false;
       node.fills = node.fills.map((paint, i) => (i === index ? { ...paint, visible: !visible } : paint));
       return true;
@@ -4371,7 +4375,7 @@
       }
       current.settings.fitScale = settings.fitScale;
       const fills = Array.isArray(node.fills) ? node.fills.map((paint) => ({ ...paint })) : [];
-      const index = paintIndex(fills, current.hash);
+      const index = fills.length ? paintIndex(node, current.hash) : -1;
       // Still hidden while it's being changed again, so the image doesn't
       // flash up under the model drawn over it
       const busy = current.dirty || current.dragging;
@@ -6060,8 +6064,10 @@
       }
       return;
     }
-    // Resized without the editor open, tried once for each size
+    // Resized without the editor open, tried once for each size. Not with
+    // the model's image taken out, which it would put back
     if (resizing === node.id || failedSize === size) return;
+    if (!Array.isArray(node.fills) || paintIndex(node, saved.hash) < 0) return;
     resizing = node.id;
     sceneOf(node, saved)
       .then((scene) => {

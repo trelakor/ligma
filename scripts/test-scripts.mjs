@@ -91,7 +91,9 @@ const scriptsOf = (all, states = statesOf(all)) => [
     // Without the wait before a layer's looked at again
     const hasty = source.replace("const LOOK_AGAIN = 4000;", "const LOOK_AGAIN = 1500;");
     if (hasty === source && !ref) throw new Error("LOOK_AGAIN isn't where it was in three_d.js");
-    source = hasty;
+    // An image can be given in place of the one it draws, as a browser without
+    // a GPU has none
+    source = hasty.replace("await renderer.png(scene, settings, ...imageSize(width", "window.__modelImage ?? $&");
   }
   // As `lean` in tabs.rs leaves them
   if (read("src-tauri/src/tabs.rs").includes("fn lean(")) source = lean(source);
@@ -1747,6 +1749,57 @@ const FILE_CHECKS = async () => {
     vector.fills = [{ ...red, opacity: 0.5 }];
     mode("BLACK_AND_WHITE");
     is(vector.fills, [{ ...red, opacity: 0.5, color: { r: 0, g: 0, b: 0 } }], "in black and white once that's undone");
+  });
+  await check("a 3D layer's image leaves one put there by hand alone", async () => {
+    const bytes = new TextEncoder().encode("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
+    const header = new TextEncoder().encode(JSON.stringify({ main: "a.obj", files: [["a.obj", bytes.length]] }));
+    const size = new Uint8Array(4);
+    new DataView(size.buffer).setUint32(0, header.length, true);
+    const packed = new Uint8Array(await new Response(new Blob([size, header, bytes]).stream().pipeThrough(new CompressionStream("gzip"))).arrayBuffer());
+    window.__modelImage = new Uint8Array(4);
+    // Its shaders hold a browser without a GPU up for many seconds
+    for (const { prototype } of [HTMLCanvasElement, OffscreenCanvas]) {
+      const { getContext } = prototype;
+      prototype.getContext = function (kind, ...rest) { return kind === "webgl2" ? null : getContext.call(this, kind, ...rest); };
+    }
+    const model = (fills, more) => {
+      const node = file.layer("model", undefined, { fills, width: 100, height: 100, data: { "3d": JSON.stringify({ model: "m", file: "a.obj", rx: 12, hash: "a", size: [100, 100] }), "3d-model": "1", "3d-model-0": btoa(String.fromCharCode(...packed)), ...more } });
+      figma.currentPage.selection = [node];
+      // The bar drawn for it
+      document.getElementById("spot").append(document.querySelector("[data-secondary-toolbelt]"));
+      return node;
+    };
+    const hashes = (node) => node.fills.map(({ imageHash, visible = true }) => [imageHash.split(" ")[0], visible]);
+    const turn = async (node) => {
+      await until(() => document.querySelector("[data-ligma-3d-bar]"), "no Edit 3D");
+      document.querySelector("[data-ligma-3d-bar]").click();
+      await until(() => document.querySelector('[data-ligma-3d="panel"]'), "its editor isn't open");
+      const was = node.data["3d"];
+      document.querySelector('[data-ligma-3d="panel"] [aria-label="X Rotation (°)"]').dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true }));
+      await until(() => node.data["3d"] !== was, "its image isn't made again");
+      figma.currentPage.selection = [];
+      await until(() => !document.querySelector('[data-ligma-3d="panel"]'), "its editor's still open");
+      await wait(100);
+    };
+    for (const [what, fills, more, expected] of [
+      ["with its own", [own("a"), own("photo")], {}, [["image", true], ["photo", true]]],
+      ["with its own taken out for a photo", [own("photo")], {}, [["photo", true], ["image", true]]],
+      ["with one its editor left hidden", [own("photo"), own("older", { visible: false })], { "3d-hidden": "older" }, [["photo", true], ["image", true]]],
+    ]) {
+      const node = model(fills, more);
+      await turn(node);
+      is(hashes(node), expected, what);
+    }
+    // Resized without its editor open
+    for (const [what, fills, expected] of [["resized", [own("a")], "image"], ["resized with a photo in its place", [own("photo")], "photo"]]) {
+      const node = model(fills);
+      node.resize(120, 90);
+      dispatchEvent(new PointerEvent("pointerup"));
+      if (expected === "image") await until(() => node.fills[0].imageHash !== "a", "its image isn't made again");
+      else await wait(1500);
+      is(hashes(node), [[expected, true]], what);
+    }
+    delete window.__modelImage;
   });
   return checks;
 };
