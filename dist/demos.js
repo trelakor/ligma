@@ -1294,7 +1294,6 @@
   // shade in the creases, then under the Studio and Sunset presets. Drawn a
   // piece at a time, once a page, and copied into each scene that shows it
   const MUG = (() => {
-    const length3 = (x, y, z) => Math.sqrt(x * x + y * y + z * z);
     // The mug, glazed, with coffee in it: the distance to it and what's there
     const field = (x, y, z) => {
       const q = Math.hypot(x, z);

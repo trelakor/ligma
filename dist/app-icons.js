@@ -373,7 +373,7 @@ const LIGMA_APP_ICONS = [
   {
     id: "marble", name: "Marble", collection: "materials",
     art() {
-      const { clips, linear, shadow, parts } = ligmaSvg;
+      const { linear, shadow, parts } = ligmaSvg;
       // Mostly `base`, with a thin band of `vein` where the noise crosses the middle
       const table = (base, vein) => Array.from({ length: 40 }, (_, i) => (i === 19 ? vein : i === 23 ? (base + vein) / 2 : base)).join(" ");
       const veins = (id, table, seed) => `<filter id="${id}" x="0" y="0" width="1024" height="1024" filterUnits="userSpaceOnUse"><feTurbulence type="fractalNoise" baseFrequency="0.003" numOctaves="6" seed="${seed}"/><feColorMatrix type="matrix" values="1 0 0 0 0  1 0 0 0 0  1 0 0 0 0  0 0 0 0 1"/><feComponentTransfer><feFuncR type="table" tableValues="${table}"/><feFuncG type="table" tableValues="${table}"/><feFuncB type="table" tableValues="${table}"/></feComponentTransfer></filter>`;

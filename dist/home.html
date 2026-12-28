@@ -940,11 +940,6 @@
   .dpeople .mem { margin: 0 -8px; }
   .ib.seat .cost { margin-left: 4px; color: var(--text2); font-variant-numeric: tabular-nums; }
   .ib.seat:hover .cost { color: inherit; }
-  .prow { padding: 6px 0; }
-  .pgo { display: flex; flex: 1; align-items: center; gap: 10px; min-width: 0; margin: -4px 0 -4px -8px; padding: 4px 8px; border-radius: 6px; text-align: left; }
-  .pgo:hover { background: var(--hover); }
-  .pgo .st { min-width: 0; }
-  .pgo small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .dhero.sk { grid-template-columns: 72px minmax(0, 1fr); }
   .dhero.sk .tm { background: var(--bg2); animation: pulse 1.1s ease-in-out infinite alternate; }
   .dhero.sk .bar { height: 12px; margin: 10px 0 0; border-radius: 3px; background: var(--bg2); animation: pulse 1.1s ease-in-out infinite alternate; }
@@ -978,7 +973,6 @@
   .flow.danger .fwhat { background: color-mix(in srgb, var(--danger) 9%, var(--menu)); }
   .flow .fhint.ok { color: var(--text); }
   .flow .ff { display: flex; justify-content: flex-end; gap: 8px; padding: 16px 20px 18px; }
-  .snote { padding: 10px 0 0; color: var(--text2); }
   /* Account settings: a window over the page, sections down the left */
   #acs {
     width: min(760px, calc(100vw - 32px));
@@ -1021,7 +1015,6 @@
   .sl > span.wrap { white-space: normal; }
   .sl > em { color: var(--text2); font-style: normal; }
   .sact { display: flex; flex: none; align-items: center; gap: 8px; }
-  .sact .note-txt { color: var(--text2); }
   .btn.sm .i { width: 12px; height: 12px; }
   .btn.sm .fi { width: 18px; height: 18px; margin: -3px -4px -3px -2px; }
   .btn:disabled, .btn[aria-disabled="true"] { opacity: 0.45; pointer-events: none; }
@@ -1069,7 +1062,6 @@
   .prefix .field { padding-left: 22px; }
   .form { display: flex; flex-direction: column; gap: 12px; width: 100%; padding: 4px 0 6px; }
   .form label { display: flex; flex-direction: column; gap: 4px; color: var(--text2); }
-  .form .row2 { display: flex; align-items: center; gap: 8px; }
   .form .msg { min-height: 16px; color: var(--text2); }
   .form .msg.ok { color: var(--ok); }
   .form .msg.bad { color: var(--danger); }
@@ -5494,7 +5486,6 @@ const teamColor = (name) => Object.values(PROJECTS).find((p) => p.team.name === 
 const NOTE_KINDS = { AtMentionCommentNotif: "mention", FileCommentReplyNotifV2: "reply", FileCommentNotifV2: "comment", BatchedFileCommentNotif: "comment" };
 const ENTITIES = { amp: "&", lt: "<", gt: ">", quot: '"', "#39": "'", apos: "'", nbsp: " " };
 const strip = (html) => String(html ?? "").replace(/<br\s*\/?>/gi, " ").replace(/<[^>]+>/g, "").replace(/&(amp|lt|gt|quot|#39|apos|nbsp);/g, (_, e) => ENTITIES[e]);
-const boldOnly = (html) => esc(strip(String(html ?? "").replace(/<b>/gi, "\u0001").replace(/<\/b>/gi, "\u0002"))).replace(/\u0001/g, "<b>").replace(/\u0002/g, "</b>");
 let notesTimer = 0;
 // Figma can't mark a notification unread again, so Ligma remembers which
 // ones you did
