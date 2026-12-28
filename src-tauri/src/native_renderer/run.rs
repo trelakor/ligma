@@ -2886,10 +2886,14 @@ fn decode(bytes: &[u8], width: f64) -> Result<(image::RgbaImage, (u32, u32), u32
                 let at = |size: u32| size.div_ceil(1 << halved).min(u16::MAX as u32) as u16;
                 if let Ok((w, h)) = decoder.scale(at(original.0), at(original.1)) {
                     let pixels = decoder.decode().map_err(|error| error.to_string())?;
-                    let (w, h) = (w as u32, h as u32);
+                    // Without the column and row it has of less than a whole
+                    // pixel, which halving leaves out
+                    let row = w as usize * if gray { 1 } else { 3 };
+                    let (w, h) = ((original.0 >> halved).clamp(1, w as u32), (original.1 >> halved).clamp(1, h as u32));
+                    let rows = pixels.chunks_exact(row).take(h as usize);
                     let rgba: Vec<u8> = match gray {
-                        true => pixels.iter().flat_map(|&l| [l, l, l, 255]).collect(),
-                        false => pixels.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect(),
+                        true => rows.flat_map(|row| row[..w as usize].iter().flat_map(|&l| [l, l, l, 255])).collect(),
+                        false => rows.flat_map(|row| row[..w as usize * 3].chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255])).collect(),
                     };
                     if let Some(image) = image::RgbaImage::from_raw(w, h, rgba) {
                         return Ok((image, original, halved));
@@ -4113,6 +4117,20 @@ mod small_copies {
         let mut jpeg = Vec::new();
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 90).encode_image(&rgb).unwrap();
         check(&jpeg, 60.0, "jpeg");
+    }
+
+    /// However its sides halve, a JPEG comes as big as it's taken in at: one
+    /// of any other size is turned down as asked for before the last
+    #[test]
+    fn as_big_as_asked_for() {
+        for (w, h) in [(1023, 701), (1250, 833), (701, 1366), (2000, 1500)] {
+            let mut jpeg = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode_image(&image::RgbImage::from_fn(w, h, |x, y| image::Rgb([x as u8, y as u8, 90]))).unwrap();
+            for width in [2000.0, 600.0, 300.0, 150.0, 70.0, 20.0] {
+                let (img, _) = ready(&jpeg, width, None).unwrap();
+                assert_eq!(img.image.width().max(img.image.height()) as u32, fitted((w, h), width), "{w} by {h} had {width} wide");
+            }
+        }
     }
 
     /// A decoded image is never held twice over, tens of MB for a big one

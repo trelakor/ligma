@@ -110,6 +110,17 @@ impl Fixture {
         self.frames.iter().chain(self.images.values()).map(Vec::capacity).sum()
     }
 
+    /// Its images as JPEGs `longest` pixels on their longer side
+    pub fn jpegs(&self, longest: u32) -> Fixture {
+        let resized = |bytes: &Vec<u8>| {
+            let image = image::load_from_memory(bytes).unwrap().resize(longest, longest, image::imageops::FilterType::Triangle).to_rgb8();
+            let mut out = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 95).encode_image(&image).unwrap();
+            out
+        };
+        Fixture { meta: Value::Null, frames: Vec::new(), images: self.images.iter().map(|(hash, bytes)| (hash.clone(), resized(bytes))).collect(), code: HashMap::new() }
+    }
+
     /// With its images `by` times as big, shown the same size
     pub fn enlarged(&self, by: u32) -> Fixture {
         let enlarged = |bytes: &Vec<u8>| {

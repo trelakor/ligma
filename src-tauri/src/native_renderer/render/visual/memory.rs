@@ -24,7 +24,7 @@ use super::super::super::vello::{gpus, luid, queue_of, Encoder, Paths, HELD};
 use super::super::{Gpu, EFFECTS_RUN, HOLDS, IMAGES_BUDGET, IMAGES_BUDGET_IN_TEST, INPUTS_HELD, LATER_HELD, LEVELS_DRAWN, PLACEHOLDERS, PLACEHOLDERS_IN_TEST, UNUSED_MOST, UPLOADED_HERE};
 use super::page::{Fields, Page};
 use super::stage::{Till, BUSY, DECODED};
-use super::{check, data, fail, near, open, Allow, Fixture, Look};
+use super::{check, data, fail, near, open, Allow, Fixture, Look, SAMPLED};
 
 /// Bytes it may keep once nothing's drawn, as its atlases and what it
 /// uploads through stay
@@ -1509,6 +1509,32 @@ fn images_come_bigger() {
         println!("{test}: at most {gone} KB of images replaced kept by Vello, of {} KB", stats().lock().unwrap().image_bytes >> 10);
         assert!(gone <= 10 << 10, "{test}: Vello keeps {gone} KB of images bigger ones replaced");
     });
+}
+
+/// JPEGs whose sides don't halve evenly come as sharp zoomed in on as opened
+/// there: a pixel bigger than they're taken in at, they were turned down, and
+/// stayed blurry
+#[test]
+fn odd_jpegs_sharp_zoomed_in() {
+    let test = "memory::odd_jpegs_sharp_zoomed_in";
+    super::close();
+    open("scenes/images", true, |open| {
+        let jpegs = open.fixture.jpegs(1023);
+        open.stage.add_images(&jpegs);
+        let near = super::scenes::first("images");
+        let fresh = open.fresh(near);
+        let kept = || stats().lock().unwrap().image_bytes >> 10;
+        let needs = kept();
+        open.stage.forget();
+        let stage = open.start(near.zoomed(near.scale * 0.1));
+        stage.still();
+        stage.look(near);
+        let shown = stage.still();
+        println!("{test}: {} KB of images, {needs} KB opened there", kept());
+        assert!(kept() >= needs, "{test}: {} KB of images zoomed in, where opened there has {needs} KB", kept());
+        check(test, &shown, "opened there", &fresh, &SAMPLED);
+    });
+    super::close();
 }
 
 /// Images fetched for a view gone by are turned down once what's here of them
