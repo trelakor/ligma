@@ -590,20 +590,33 @@ float to_smoothed(float2 p, float2 h, float radius, float smoothing) {
     return -nearest;
 }
 
-float to_uneven(float2 p, float4 r, float4 s) {
-    float2 all = 2.0 * half_size;
-    float d = to_box(p, half_size);
-    d = max(d, to_smoothed(half_size + p, all, r.x, s.x));
-    d = max(d, to_smoothed(float2(half_size.x - p.x, half_size.y + p.y), all, r.y, s.y));
-    d = max(d, to_smoothed(half_size - p, all, r.z, s.z));
-    return max(d, to_smoothed(float2(half_size.x + p.x, half_size.y - p.y), all, r.w, s.w));
+// The corner of the box `nth` is of, at `p` from its middle
+float2 from_corner(float2 p, int nth) {
+    return half_size + p * float2(nth == 0 || nth == 3 ? 1.0 : -1.0, nth < 2 ? 1.0 : -1.0);
 }
 
 float to_edge(float2 p) {
-    if (PLAIN || even > 0.0) {
+    if (PLAIN) {
         return to_smoothed(p, half_size, radii.x, smoothings.x);
     }
-    return to_uneven(p, radii, smoothings);
+    bool alike = even > 0.0;
+    float d = alike ? -1e9 : to_box(p, half_size);
+    for (int i = 0; i < 4; i++) {
+        d = max(d, to_smoothed(alike ? p : from_corner(p, i), alike ? half_size : 2.0 * half_size, radii[i], smoothings[i]));
+        if (alike) {
+            break;
+        }
+    }
+    return d;
+}
+
+float to_rounded(float2 p, float4 r) {
+    float d = to_box(p, half_size);
+    for (int i = 0; i < 4; i++) {
+        float radius = max(min(r[i], 2.0 * min(half_size.x, half_size.y)), 0.0);
+        d = max(d, to_box(from_corner(p, i), 2.0 * half_size - radius) - radius);
+    }
+    return d;
 }
 
 float2 outward(float2 p, float4 r) {
@@ -615,8 +628,8 @@ float2 outward(float2 p, float4 r) {
         }
         return unit(d - min(min(d.x, d.y), 0.0)) * sign(p);
     }
-    float at = to_uneven(p, r, float4(0.0));
-    return (float2(to_uneven(p + float2(0.1, 0.0), r, float4(0.0)), to_uneven(p + float2(0.0, 0.1), r, float4(0.0))) - at) / 0.1;
+    float at = to_rounded(p, r);
+    return (float2(to_rounded(p + float2(0.1, 0.0), r), to_rounded(p + float2(0.0, 0.1), r)) - at) / 0.1;
 }
 
 float along(float low, float high, float x) {
@@ -652,19 +665,23 @@ float3 seen(float2 here) {
     float2 p = linear() * here + to_layer_at;
     float2x2 one_pixel = pixel(here);
     float d = to_edge(p);
-    if (d <= -bevel - 0.71 * max(length(one_pixel[0]), length(one_pixel[1]))) {
-        return bend(p, d);
-    }
+    // All in one loop, and each corner in one, as the compiler has all they
+    // do in the program again wherever they're called from, and took over a
+    // minute for it
+    bool far_in = d <= -bevel - 0.71 * max(length(one_pixel[0]), length(one_pixel[1]));
     // Bent and lit as the middle of what's inside the edge
     float4 all = float4(0.0);
     float4 inside = float4(0.0);
     for (int i = 0; i < 16; i++) {
         float row = floor(float(i) / 4.0);
-        float2 q = p + one_pixel * (float2(float(i) - 4.0 * row, row) / 4.0 - 0.375);
+        float2 q = far_in ? p : p + one_pixel * (float2(float(i) - 4.0 * row, row) / 4.0 - 0.375);
         float e = to_edge(q);
         float4 one = float4(bend(q, e), 1.0);
         all += one;
         inside += one * step(e, 0.0);
+        if (far_in) {
+            break;
+        }
     }
     return inside.w > 0.0 ? inside.xyz / inside.w : all.xyz / 16.0;
 }

@@ -14,7 +14,7 @@ use super::super::super::committed;
 use super::super::super::draw::{pattern_shader, Img, Kit, IN_A_PIXEL, NEAREST, SMOOTHED};
 use super::super::super::present::Device;
 use super::super::super::rt;
-use super::super::super::shader_cache::{ASKED_NS, KEEPS};
+use super::super::super::shader_cache::{ASKED_NS, KEEPS, MADE, SLOWEST};
 use super::super::super::tree::{Drawer, Frame, Tree};
 use super::super::super::validation;
 use super::super::super::vello::{start, Kept, Plan, Vello};
@@ -373,4 +373,28 @@ fn textures_of_the_renderer_before() {
     done(true);
     assert_eq!(buried().len(), 1, "checks::textures_of_the_renderer_before: not freed once one's stopped");
     done(true);
+}
+
+/// Each kind of glass is compiled in well under a second. Of a box with
+/// corners that differ it once took over a minute, with nothing drawn meanwhile
+#[test]
+fn glass_compiled_quickly() {
+    let mut gpu = Gpu::new(&Device::open().unwrap(), 64, 64).unwrap();
+    let kit = Kit::new();
+    for (name, plain) in [("a box", Some(true)), ("a box with corners that differ", Some(false)), ("a shape", None)] {
+        let effect = kit.glass(plain).unwrap();
+        let from: Vec<_> = effect.children().iter().map(|_| skia_safe::shaders::color(skia_safe::Color::RED).into()).collect();
+        let mut paint = skia_safe::Paint::default();
+        paint.set_shader(effect.make_shader(skia_safe::Data::new_copy(&vec![0; effect.uniform_size()]), &from, None).unwrap());
+        let mut surface = gpu.surface(64, 64, 1).unwrap();
+        MADE.lock().unwrap().replace(Vec::new());
+        surface.canvas().draw_rect(skia_safe::Rect::from_wh(60.0, 50.0), &paint);
+        let _ = gpu.context.flush_submit_and_sync_cpu();
+        let made = MADE.lock().unwrap().take().unwrap();
+        assert!(!made.is_empty(), "nothing's compiled for {name}");
+        for one in made {
+            println!("checks::glass_compiled_quickly: {name}: {} of {} bytes, {:.2} s on {}", one.what, one.bytes, one.cpu.as_secs_f64(), one.thread);
+            assert!(one.cpu < SLOWEST, "{name} takes {:.1} s to compile", one.cpu.as_secs_f64());
+        }
+    }
 }

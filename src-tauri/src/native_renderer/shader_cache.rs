@@ -271,6 +271,50 @@ unsafe extern "system" fn cached(
 #[cfg(test)]
 pub static KEEPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
+/// A program compiled while a test watches, which has none read back
+#[cfg(test)]
+pub struct Made {
+    /// The processor time it took, whatever else the computer's at
+    pub cpu: std::time::Duration,
+    pub bytes: usize,
+    pub what: String,
+    pub thread: String,
+}
+
+#[cfg(test)]
+pub static MADE: std::sync::Mutex<Option<Vec<Made>>> = std::sync::Mutex::new(None);
+
+/// The most processor time a program may take to compile, and those that took
+/// longer in any test, see `made`
+#[cfg(test)]
+pub const SLOWEST: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(test)]
+pub static SLOW: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Notes a program of `bytes`, compiled since this thread had `had`. False
+/// where that took too long, which isn't to be kept, or what asks for it next
+/// would never be found out
+#[cfg(test)]
+pub fn made(what: &str, bytes: usize, had: std::time::Duration) -> bool {
+    let cpu = thread_time().saturating_sub(had);
+    let thread = std::thread::current().name().unwrap_or("a thread").to_string();
+    if cpu > SLOWEST {
+        SLOW.lock().unwrap().push(format!("{what}, {bytes} bytes, took {:.1} s to compile on {thread}", cpu.as_secs_f64()));
+    }
+    if let Some(all) = MADE.lock().unwrap().as_mut() {
+        all.push(Made { cpu, bytes, what: what.to_string(), thread });
+    }
+    cpu <= SLOWEST
+}
+
+/// The processor time this thread has had
+#[cfg(test)]
+pub fn thread_time() -> std::time::Duration {
+    let [mut made, mut ended, mut kernel, mut user] = [windows::Win32::Foundation::FILETIME::default(); 4];
+    let _ = unsafe { windows::Win32::System::Threading::GetThreadTimes(windows::Win32::System::Threading::GetCurrentThread(), &mut made, &mut ended, &mut kernel, &mut user) };
+    [kernel, user].iter().map(|time| std::time::Duration::from_nanos((((time.dwHighDateTime as u64) << 32) | time.dwLowDateTime as u64) * 100)).sum()
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn cached_inner(
     source: *const c_void,
@@ -305,6 +349,8 @@ unsafe fn cached_inner(
     }
     let key = key(text, string(entry), string(target), (flags1, flags2), &macros);
     let file = cache.dir.as_ref().map(|dir| dir.join(format!("{key:032x}.dxbc")));
+    #[cfg(test)]
+    let file = file.filter(|_| MADE.lock().unwrap().is_none());
     if let Some(made) = file.as_ref().and_then(|file| blob(&kept(file)?)) {
         *code = made;
         if !errors.is_null() {
@@ -313,8 +359,12 @@ unsafe fn cached_inner(
         return HRESULT(0);
     }
     let start = Instant::now();
+    #[cfg(test)]
+    let had = thread_time();
     let result = compile();
     let took = start.elapsed();
+    #[cfg(test)]
+    let file = Some(made("a program", text.len(), had)).filter(|quick| *quick).and(file);
     if result.is_ok() && !(*code).is_null() {
         let made = ID3DBlob::from_raw_borrowed(&*code).unwrap();
         let bytes = std::slice::from_raw_parts(made.GetBufferPointer() as *const u8, made.GetBufferSize());
