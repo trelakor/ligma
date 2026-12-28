@@ -2780,6 +2780,46 @@ const FILE_CHECKS = async (part, parts) => {
       node.fills = [own("before")];
     }
   });
+  await check("cancelling an effect made as a picture leaves what someone's done to it meanwhile", async () => {
+    const [page] = file.pages;
+    const { createImage } = figma;
+    try {
+      let made = 0;
+      figma.createImage = () => ({ hash: `ours ${made++}` });
+      for (const [what, meanwhile, expected] of [
+        ["as it was", () => {}, [own("before")]],
+        ["with a fill on it", (node) => (node.fills = [...node.fills, theirs]), [own("before"), theirs]],
+        ["with its image adjusted", (node) => (node.fills = [{ ...node.fills[0], filters: { contrast: 1 } }]), [own("before", { filters: { contrast: 1 } })]],
+        ["with another's picture in it", (node) => (node.fills = [own("another's")]), [own("another's")]],
+      ])
+        for (const [id, name] of [["bitcrush", "Bitcrush"], ["disintegrate", "Disintegrate"], ["dither", "Dither"]])
+          for (const again of [false, true]) {
+            const { group, layers: [result] } = effect(id, name, {}, ["result", "source"]);
+            Object.assign(result, { fills: [own("before")], width: 41 });
+            page.selection = [group];
+            await press(`Edit ${name}`);
+            const change = async () => {
+              const was = made;
+              const [slider] = [...document.querySelectorAll('[data-ligma-effects-ui] input[type="range"]')];
+              slider.value = slider.value === slider.max ? slider.min : slider.max;
+              slider.dispatchEvent(new Event("input", { bubbles: true }));
+              await until(() => made > was && result.fills.some(({ imageHash }) => imageHash === `ours ${made - 1}`), `${name} ${what}: no picture`);
+              await wait(50);
+            };
+            await button((each) => each.textContent === "Cancel", "Cancel");
+            await change();
+            meanwhile(result);
+            // Drawn again over what they did
+            if (again) await change();
+            await say("Cancel");
+            is([result.fills, result.visible], [expected, true], `${name} ${what}${again ? ", drawn again" : ""}`);
+            if (expected[0].imageHash === "before") is(result.width, 41, `${name} ${what}, its size`);
+            group.remove();
+          }
+    } finally {
+      figma.createImage = createImage;
+    }
+  });
   await check("a layer vectorized and undone while the next is, leaves the bar for the rest", async () => {
     const page = figma.currentPage;
     const both = ["one", "two"].map((name) => file.layer(name, page, { fills: [own(name)] }));

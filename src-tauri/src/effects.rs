@@ -3493,6 +3493,40 @@ const PAGE_JS: &str = r##"(() => {
     } catch {}
   };
 
+  // The picture in an effect's layer, which someone may have put more on, or
+  // another in place of
+  const hashIn = (result) => {
+    try {
+      return result.fills.find((paint) => paint.type === "IMAGE")?.imageHash ?? null;
+    } catch {
+      return null;
+    }
+  };
+  const lookOfResult = (result) => ({ fills: JSON.stringify(result.fills), width: result.width, height: result.height, transform: result.relativeTransform });
+  // The picture `hash` in place of the one last put in, and what's been
+  // done to it since kept. Null where it isn't there any more
+  const pictureSwapped = (current, hash) => {
+    const { fills } = current.result;
+    const was = current.shown ?? (current.kept && hashIn({ fills: JSON.parse(current.kept.fills) }));
+    if (!was || !Array.isArray(fills) || !fills.some((paint) => paint.imageHash === was)) return null;
+    return fills.map((paint) => (paint.imageHash === was ? { ...paint, imageHash: hash } : paint));
+  };
+  // Cancelled, what an effect had made is as it was before: its picture,
+  // size and place. Where someone's put another there since, as they do by
+  // applying it too, that's what stays
+  const putBackPicture = (current) => {
+    const { kept, result, shown } = current;
+    const there = kept && !result.removed;
+    const fills = there && shown && pictureSwapped(current, hashIn({ fills: JSON.parse(kept.fills) }));
+    if (there && shown && !fills) return (result.visible = true);
+    putBackSource(current);
+    if (!there) return;
+    result.resizeWithoutConstraints(kept.width, kept.height);
+    result.relativeTransform = kept.transform;
+    if (fills) result.fills = fills;
+    result.visible = true;
+  };
+
   // The layer an effect's picture is put in, over the original
   const addResult = (current) => {
     const { figma, source } = current;
@@ -3531,12 +3565,16 @@ const PAGE_JS: &str = r##"(() => {
       [0, h, bounds.y + drawn.y / k],
     ]);
     const [W, H] = [Math.max(0.01, Math.hypot(a, b)), Math.max(0.01, Math.hypot(c, d))];
+    const fills = pictureSwapped(current, fill.imageHash);
+    // Someone's put another there since, so that's what Cancel puts back
+    if (!fills && current.kept) Object.assign(current, { kept: lookOfResult(result), sourceFrom: null });
     result.resizeWithoutConstraints(W, H);
     result.relativeTransform = relativeFor(result.parent, [
       [a / W, c / H, e],
       [b / W, d / H, f],
     ]);
-    result.fills = [fill];
+    result.fills = fills ?? [fill];
+    current.shown = fill.imageHash;
     result.visible = true;
     // The original's hidden once there's something in its place, so the
     // layer never shows empty
@@ -3634,7 +3672,7 @@ const PAGE_JS: &str = r##"(() => {
       settings,
       unit: Math.max(1, Math.max(source.width ?? 100, source.height ?? 100)),
       result,
-      kept: result ? { fills: JSON.stringify(result.fills), width: result.width, height: result.height, transform: result.relativeTransform } : null,
+      kept: result ? lookOfResult(result) : null,
       levels: {},
       wasVisible: source.visible,
       run: Boolean(run),
@@ -3900,13 +3938,7 @@ const PAGE_JS: &str = r##"(() => {
       if (current.group) {
         // What it was before: its image, size and place
         try {
-          putBackSource(current);
-          if (current.kept && !result.removed) {
-            result.resizeWithoutConstraints(current.kept.width, current.kept.height);
-            result.relativeTransform = current.kept.transform;
-            result.fills = JSON.parse(current.kept.fills);
-            result.visible = true;
-          }
+          putBackPicture(current);
           // One that was hidden stays hidden
           if (!current.group.removed && isOff(current.group)) setOff(current.group, true);
         } catch {}
@@ -4511,7 +4543,7 @@ const PAGE_JS: &str = r##"(() => {
       settings,
       unit: Math.max(1, Math.max(source.width ?? 100, source.height ?? 100)),
       result,
-      kept: result ? { fills: JSON.stringify(result.fills), width: result.width, height: result.height, transform: result.relativeTransform } : null,
+      kept: result ? lookOfResult(result) : null,
       levels: {},
       wasVisible: source.visible,
       run: Boolean(run),
@@ -4673,13 +4705,7 @@ const PAGE_JS: &str = r##"(() => {
       if (current.group) {
         // What it was before: its image, size and place
         try {
-          putBackSource(current);
-          if (current.kept && !result.removed) {
-            result.resizeWithoutConstraints(current.kept.width, current.kept.height);
-            result.relativeTransform = current.kept.transform;
-            result.fills = JSON.parse(current.kept.fills);
-            result.visible = true;
-          }
+          putBackPicture(current);
           // One that was hidden stays hidden
           if (!current.group.removed && isOff(current.group)) setOff(current.group, true);
         } catch {}
@@ -5750,7 +5776,7 @@ const PAGE_JS: &str = r##"(() => {
       settings,
       unit: Math.max(1, Math.max(source.width ?? 100, source.height ?? 100)),
       result,
-      kept: result ? { fills: JSON.stringify(result.fills), width: result.width, height: result.height, transform: result.relativeTransform } : null,
+      kept: result ? lookOfResult(result) : null,
       levels: {},
       wasVisible: source.visible,
       run: Boolean(run),
@@ -5910,13 +5936,7 @@ const PAGE_JS: &str = r##"(() => {
       const { figma, source, result, home, wrap } = current;
       if (current.group) {
         try {
-          putBackSource(current);
-          if (current.kept && !result.removed) {
-            result.resizeWithoutConstraints(current.kept.width, current.kept.height);
-            result.relativeTransform = current.kept.transform;
-            result.fills = JSON.parse(current.kept.fills);
-            result.visible = true;
-          }
+          putBackPicture(current);
           if (!current.group.removed && isOff(current.group)) setOff(current.group, true);
         } catch {}
       } else {
