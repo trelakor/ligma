@@ -2844,7 +2844,7 @@ fn photos_decoded_in_place() {
 fn broken_sizes() {
     let mut failed = Vec::new();
     for (name, bytes) in broken_images::files() {
-        let mut sizes = vec![(12000, 6000), (6000, 12000)];
+        let mut sizes = vec![(16000, 15000), (15000, 16000)];
         if name.ends_with(".png") {
             sizes.push((80_000_000, 1));
         }
