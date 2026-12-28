@@ -189,7 +189,7 @@ This removes worktrees and local branches whose commits are all on `origin/main`
 
 - stops if the changelog section is missing or the tag doesn't match the version,
 - writes the release notes from the changelog section with `scripts/release-notes.mjs` (run it locally to preview),
-- builds both platforms, attaches the installers and writes the `latest.json` that installed apps check.
+- builds all three platforms, attaches the installers and writes the `latest.json` that installed apps check.
 
 ### Update signing
 

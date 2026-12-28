@@ -1,32 +1,33 @@
 //! Experimental native renderer (`nativeRenderer`, off by default, Windows
-//! only for now): Ligma draws the open file's current page itself, with
-//! Skia on D3D12, in a window of its own that follows Figma's viewport. Figma's web app still does everything else. It's a spike to
-//! find out whether drawing the canvas natively uses less GPU memory and
-//! draws faster than Figma's own renderer, and how close it gets
+//! only): Ligma draws the canvas of Figma Design files itself, in place of
+//! Figma's renderer, under the tab in Ligma's window. Figma's web app still
+//! does everything else
 //!
-//! - `page.js` reads the page's scene through the plugin API Figma's editor
-//!   offers on the page, `window.figma`, streaming it in nearest the view
-//!   first, and its changes, in bulk strings read back in slices, as `eval`
-//!   can't wait or carry much at once
-//! - `scene.rs` mirrors it: transforms, outlines (`fillGeometry`,
-//!   `strokeGeometry`, glyph outlines for text), paints, effects, masks
-//! - `draw.rs` draws it with Skia, effects included. What it only gets
-//!   close to is counted as approximate
+//! - `page_hook.js` takes over as a Figma tab starts: each frame Figma's
+//!   main thread sends its render worker comes to Ligma instead, the scene
+//!   and what goes over it. Where it can't, Figma draws as always
+//! - `rt.rs` reads the scene, Figma's render tree, and `tree.rs` keeps it
+//!   and draws its nodes. `overlay.rs` draws what goes over it: selection,
+//!   handles, labels, rulers
+//! - `render.rs` draws the view on the GPU, all of it at once with Vello
+//!   (`vello.rs`), or in tiles with Skia on D3D12 where Vello can't
+//! - `present.rs` shows it every frame, wherever the view is
 //! - `effects.rs` runs custom effects, the file's own code, natively:
 //!   `effect_host.rs` runs that code in QuickJS and its WebGPU calls
 //!   (`effect_host.js`) through wgpu
 //! - `adjust.rs` applies image adjustments (exposure, contrast and so on)
-//! - `render.rs` draws the view in tiles kept on the GPU, 16 samples a pixel
-//! - `present.rs` shows them in the window every frame, wherever the view is
-//! - `shader_cache.rs` keeps the GPU programs Skia and wgpu compile on disk
-//! - `gpu_memory.rs` reads Windows' GPU memory counters for the overlay
-//! - `run.rs` ties it together, and holds the parity harness and benchmark
+//! - `shader_cache.rs` and `dxc_cache.rs` keep compiled GPU programs on disk
+//! - `hud.rs` is Settings' Show stats, with `gpu_memory.rs` reading Windows'
+//!   GPU memory counters
+//! - `run.rs` ties it together
 //!
-//! The overlay (`dist/native.html`) shows frame time, GPU memory and what's
-//! drawn natively. With `LIGMA_NATIVE_DEV=1` it also runs the parity harness
-//! and benchmark, and `LIGMA_NATIVE_AUTORUN=1` runs both once the page has
-//! loaded and writes the results to Ligma's log folder.
-//! `LIGMA_NATIVE_RENDERER=1` turns it on whatever the setting
+//! For development, `LIGMA_NATIVE_RENDERER=1` turns it on whatever the
+//! setting. `LIGMA_NATIVE_WINDOW=1` draws in a window of its own beside
+//! Figma's canvas, from the scene `page.js` reads through the plugin API
+//! (`scene.rs`, `draw.rs`), with frame times, memory and approximations along
+//! its top (`dist/native.html`). There `LIGMA_NATIVE_DEV=1` offers a parity
+//! harness and benchmark, and `LIGMA_NATIVE_AUTORUN=1` runs both once the page
+//! has loaded and writes the results to Ligma's log folder
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
@@ -115,7 +116,8 @@ mod vello_blur;
 #[cfg(windows)]
 mod vello_glass;
 
-/// The native renderer's window, and the overlay webview in it
+/// The window of its own `LIGMA_NATIVE_WINDOW=1` draws in, and the overlay
+/// webview in it
 pub const WINDOW: &str = "native-renderer";
 pub const OVERLAY: &str = "native-overlay";
 
@@ -300,7 +302,7 @@ fn start(_app: &AppHandle) {
 #[cfg(not(windows))]
 fn stop(_app: &AppHandle) {}
 
-/// For the overlay
+/// For Show stats and the overlay
 #[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Stats {

@@ -44,9 +44,7 @@ const PAGE_JS: &str = r##"(() => {
   // Figma's modules `install` wraps, as seen on 2026-12-10, by what their
   // source contains
   const MODULES = {
-    // Picks Figma's newer layers panel. It used to sit behind the
-    // `exp_layers_panel_v2` experiment, now it's whenever the file is in
-    // Design mode
+    // Picks Figma's newer layers panel, whenever the file is in Design mode
     choice: [".selectedView)===", ".DESIGN&&", /\{return!0===[\w$]+\(\)\}/],
     // How the older layers panel builds its rows
     rows: ["orderedLayersPanelChildren", '"0:-2"==='],

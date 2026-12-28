@@ -2,7 +2,8 @@
 // by view, and lists where they differ and which layers are there.
 //
 // Needs a dev build with the native renderer on and WebView2's remote
-// debugging open, as `LIGMA_NATIVE_RENDERER=1 LIGMA_NATIVE_DEV=1` and
+// debugging open, as `LIGMA_NATIVE_RENDERER=1 LIGMA_NATIVE_WINDOW=1
+// LIGMA_NATIVE_DEV=1` and
 // `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9222`, with
 // a Figma Design file open. It moves Figma's view and clears the selection
 // while it runs, and puts both back after
