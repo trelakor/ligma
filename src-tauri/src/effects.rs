@@ -567,6 +567,19 @@ const PAGE_JS: &str = r##"(() => {
     }
   };
 
+  // An effect knows the layers it's made of by ID, which in another file it's
+  // been copied to may be of others. So it's kept what they were, and of
+  // which file, one that's a duplicate having them as they were
+  const fileKey = () => location.pathname.split("/")[/\/branch\//.test(location.pathname) ? 4 : 2];
+  const looksLike = (node) => `${node.type} ${node.name}`;
+  const seedsFrom = (nodes) => ({ file: fileKey(), layers: Object.fromEntries(nodes.filter((node) => !node.removed).map((node) => [node.id, looksLike(node)])) });
+  const seedOf = async (figma, { from }, id) => {
+    const node = await figma.getNodeByIdAsync(id);
+    if (!node || node.removed || !("clone" in node)) return null;
+    const was = from?.file !== fileKey() && from?.layers?.[id];
+    return was && was !== looksLike(node) ? null : node;
+  };
+
   // The effects the library lists
   const EFFECTS = [
     {
@@ -10221,8 +10234,8 @@ const PAGE_JS: &str = r##"(() => {
       current.seeds = (
         await Promise.all(
           settings.seeds.map(async ({ id, weight }) => {
-            const node = await figma.getNodeByIdAsync(id);
-            return node && !node.removed && "clone" in node && node !== container ? readSeed(node, weight) : null;
+            const node = await seedOf(figma, settings, id);
+            return node && node !== container ? readSeed(node, weight) : null;
           }),
         )
       ).filter(Boolean);
@@ -10287,7 +10300,7 @@ const PAGE_JS: &str = r##"(() => {
         result.name = `Shape Fill · ${plainName(container.name)}`;
       } else for (const node of nodes) if (node.parent !== result) result.appendChild(node);
       container.setSharedPluginData(PLUGIN, ROLE, "source");
-      result.setSharedPluginData(PLUGIN, FILL, JSON.stringify(settings));
+      result.setSharedPluginData(PLUGIN, FILL, JSON.stringify({ ...settings, from: seedsFrom(current.seeds.map(({ node }) => node)) }));
       result.setSharedPluginData(PLUGIN, OFF, "");
       fitHolder(result);
       selectOwn([result]);
@@ -11389,8 +11402,8 @@ const PAGE_JS: &str = r##"(() => {
         current.seeds = (
           await Promise.all(
             settings.seeds.map(async (id) => {
-              const node = await figma.getNodeByIdAsync(id);
-              return node && !node.removed && "clone" in node && node !== source ? readVectorSeed(node) : null;
+              const node = await seedOf(figma, settings, id);
+              return node && node !== source ? readVectorSeed(node) : null;
             }),
           )
         ).filter(Boolean);
@@ -11498,7 +11511,7 @@ const PAGE_JS: &str = r##"(() => {
         result.name = `${spec.name} · ${plainName(source.name)}`;
       } else for (const node of made) if (node.parent !== result) result.appendChild(node);
       source.setSharedPluginData(PLUGIN, ROLE, "source");
-      result.setSharedPluginData(PLUGIN, spec.id, JSON.stringify(settings));
+      result.setSharedPluginData(PLUGIN, spec.id, JSON.stringify(spec.seeds ? { ...settings, from: seedsFrom(current.seeds.map(({ node }) => node)) } : settings));
       result.setSharedPluginData(PLUGIN, OFF, "");
       fitHolder(result);
       forgetFollowed(result);

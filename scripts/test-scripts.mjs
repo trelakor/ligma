@@ -2240,6 +2240,37 @@ const FILE_CHECKS = async (part, parts) => {
       is([layers[0].visible, group.children.length], [true, 2], `${name} cancelled`);
     }
   });
+  await check("an effect copied to another file isn't made of what has its layers' IDs there", async () => {
+    const page = figma.currentPage;
+    const { href } = location;
+    try {
+      for (const [name, id, copies] of [["Shape Fill", "shapeFill", "fill-copy"], ["Scatter Brush", "scatterBrush", "made"]])
+        for (const [where, there, changed] of [["its file", "test", "renamed"], ["a duplicate of it", "other", "seed"], ["another", "other", "someone else's"]]) {
+          window.history.replaceState(null, "", "/design/test/x");
+          const [source, seed] = [file.layer("source", page, { width: 60 }), file.layer("seed", page, { width: 4, height: 4 })];
+          page.selection = [source, seed];
+          await press("Add a Ligma effect");
+          await say(name);
+          await button((each) => each.textContent === "Cancel", "Cancel");
+          await wait(300);
+          await apply();
+          await until(() => !document.querySelector("[data-ligma-effects-ui]"), "it's not applied");
+          const group = page.children.find((each) => each.data[id]);
+          window.history.replaceState(null, "", `/design/${there}/x`);
+          seed.name = changed;
+          page.selection = [group];
+          await press(`Edit ${name}`);
+          await button((each) => each.textContent === "Cancel", "Cancel");
+          await wait(300);
+          is(!!document.querySelector("[data-ligma-effects-ui] .button.primary:not(:disabled)"), changed !== "someone else's", `${name} in ${where}, whether it can be updated`);
+          await say("Cancel");
+          is(group.children.some((each) => each.visible && each.data["repeater-role"] === copies), true, `${name} in ${where}, cancelled`);
+          for (const each of [...page.children]) each.remove();
+        }
+    } finally {
+      window.history.replaceState(null, "", href);
+    }
+  });
   // The tab closed as the file is now, and the file opened again: what's
   // open is cancelled, or ended with `end`, and the file put back as it was
   // before that, with what Ligma kept as another page's that's gone
