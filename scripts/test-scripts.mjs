@@ -1522,6 +1522,43 @@ const FILE_CHECKS = async () => {
     await settled();
     is([undone, source.width], [1, 40], "steps undone once what's made is undone");
   });
+  await check("a shadow two people's Ligma follow is made again by one of them", async () => {
+    const { random } = Math;
+    Math.random = () => 0;
+    try {
+      const page = (figma.currentPage = file.pages[1]);
+      const { group, source, layers } = effect("longShadow", "Shadow", { length: 40 }, ["made", "source"]);
+      const made = () => group.children.filter((each) => each.data["repeater-role"] === "made");
+      const theirs = (id) => file.layer("theirs", group, { id, data: { "repeater-role": "made" } });
+      page.selection = [source];
+      await settled();
+      // Changed by someone whose Ligma makes it again, with this one's
+      // selection elsewhere
+      page.selection = [];
+      await wait(2100);
+      source.width = 90;
+      layers[0].remove();
+      const first = theirs("9:1");
+      await wait(6000);
+      is(made().map(({ id }) => id), [first.id], "what's made once they've made it again");
+      // By someone without it
+      source.width = 60;
+      await until(() => first.removed, "it's not made again for someone without Ligma", 10000);
+      // Both at once, each with it selected
+      page.selection = [source];
+      for (const [width, id, left] of [[70, "9:2", 2], [80, "3:1", 1]]) {
+        const before = made();
+        source.width = width;
+        dispatchEvent(new Event("pointerdown"));
+        await until(() => before.every((each) => each.removed), "it's not made again");
+        const other = theirs(id);
+        await settled();
+        is([made().length, other.removed], [left, false], `made by both, theirs ${left === 2 ? "later" : "first"}`);
+      }
+    } finally {
+      Math.random = random;
+    }
+  });
   for (const [id, name, settings, role] of [["repeater", "Repeater", { copies: 2 }, "copy"], ["longShadow", "Long Shadow", { length: 40 }, "made"]]) {
     await check(`changing ${name} leaves what's been put in its group`, async () => {
       for (const how of ["Update", "Cancel"]) {

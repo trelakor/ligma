@@ -14452,6 +14452,7 @@ const PAGE_JS: &str = r##"(() => {
     return h;
   };
   const followed = new Map();
+  const follows = (group, sig, made) => followed.set(group.id, { sig, changed: 0, wait: 0, built: null, undos: 0, made: new Map([[sig, made]]), last: made, lastAt: 0 });
   // Once Ligma makes an effect again itself, in its panel or by making the
   // stack again, what it made is new to the follower, which would otherwise
   // take its new layers, under the same group, frame or component, for an
@@ -14462,8 +14463,7 @@ const PAGE_JS: &str = r##"(() => {
     try {
       const source = effectOf(group)?.spec?.follows ? sourceOf(group) : null;
       if (!source) return followed.delete(group.id);
-      const sig = shapeSignature(source, group);
-      followed.set(group.id, { sig, changed: 0, built: null, undos: 0, made: new Map([[sig, madeSignature(group, source)]]) });
+      follows(group, shapeSignature(source, group), madeSignature(group, source));
     } catch {
       followed.delete(group.id);
     }
@@ -14491,12 +14491,14 @@ const PAGE_JS: &str = r##"(() => {
       const seen = firstSeen.get(group.id);
       if (seen?.sig === sig && seen.made === made) {
         firstSeen.delete(group.id);
-        followed.set(group.id, { sig, changed: 0, built: null, undos: 0, made: new Map([[sig, made]]) });
+        follows(group, sig, made);
         return false;
       }
       firstSeen.set(group.id, { sig, made });
       return true;
     }
+    const now = performance.now();
+    if (known.last !== made) Object.assign(known, { last: made, lastAt: now });
     if (known.made.get(sig) === made) {
       // As made for the original as it is
       known.sig = sig;
@@ -14517,28 +14519,59 @@ const PAGE_JS: &str = r##"(() => {
       } catch {}
       return true;
     }
-    if (known.built === sig) return false;
-    const now = performance.now();
+    if (known.built === sig) {
+      // Made by another's Ligma at once too, one of the two takes back its
+      // own: the one with the later layers, as both can tell
+      if (now - known.builtAt < 15000) {
+        const all = madeIn(group, source);
+        const [own, rest] = [true, false].map((ours) => all.filter((child) => known.own.has(child.id) === ours));
+        if (own.length && rest.length && earlier(rest[0], own[0])) {
+          for (const node of own) node.remove();
+          known.builtAt = -Infinity;
+          known.last = madeSignature(group, source);
+          known.made.set(sig, known.last);
+        }
+      }
+      return false;
+    }
     if (known.sig !== sig) {
-      Object.assign(known, { sig, changed: now });
+      // Changed by someone else, their Ligma makes it again if they've got
+      // it, so it's given the time to. Not all others at once after that
+      const ours = now - (pickedAt.get(group.id) ?? -Infinity) < 2000 || selectedGroups(figma).has(group.id);
+      Object.assign(known, { sig, changed: now, wait: ours ? 450 : 4000 + Math.random() * 4000 });
       return true;
     }
     if (!known.changed) return false;
+    if (known.wait > 450 && known.lastAt >= known.changed) {
+      known.changed = 0;
+      known.made.set(sig, made);
+      return false;
+    }
     // Once it's stopped changing for a moment
-    if (now - known.changed <= 450) return true;
+    if (now - known.changed <= known.wait) return true;
     known.changed = 0;
     known.before = new Set(madeIn(group, source).map((child) => child.id));
     refreshVector(figma, group, effect, settings);
     // As it is now, the group fitted to what's made again
     const after = shapeSignature(source, group);
-    known.made.set(sig, madeSignature(group, source));
-    known.made.set(after, madeSignature(group, source));
+    known.last = madeSignature(group, source);
+    known.made.set(sig, known.last);
+    known.made.set(after, known.last);
     known.sig = after;
     known.built = after;
+    known.builtAt = performance.now();
+    known.own = new Set(madeIn(group, source).map((child) => child.id));
     known.undos = 0;
     return false;
   };
   const firstSeen = new Map();
+  // When each group was last the selection's
+  const pickedAt = new Map();
+  // Ids are the session that made a layer, then its number in it
+  const earlier = (a, b) => {
+    const [[session, i], [other, j]] = [a, b].map((node) => node.id.split(":").map(Number));
+    return session < other || (session === other && i < j);
+  };
   const LOOK_AGAIN = 300;
   const LOOK_AT_ALL = 4000;
   // Finding them all takes a big page a tenth of a second, which can't be
@@ -14581,6 +14614,7 @@ const PAGE_JS: &str = r##"(() => {
       yield;
     }
     const groups = now - touched < 1500 || lookSoon.size ? selectedGroups(figma) : new Map();
+    for (const id of groups.keys()) pickedAt.set(id, now);
     const all = now - lookedAtAll > LOOK_AT_ALL;
     if (all) lookedAtAll = now;
     const ids = new Set([...groups.keys(), ...lookSoon, ...(all ? following : [])]);
