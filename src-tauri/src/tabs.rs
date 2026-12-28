@@ -1106,14 +1106,25 @@ pub fn lean(script: &str) -> String {
     lean
 }
 
-trait PageScript {
-    /// `initialization_script` with a script that's `lean`
-    fn page_script(self, script: impl AsRef<str>) -> Self;
-}
+/// What a tab's page runs as it starts, in order, each `lean`
+#[derive(Default)]
+struct PageScripts(Vec<String>);
 
-impl<R: tauri::Runtime> PageScript for WebviewBuilder<R> {
-    fn page_script(self, script: impl AsRef<str>) -> Self {
-        self.initialization_script(lean(script.as_ref()))
+impl PageScripts {
+    fn page_script(mut self, script: impl AsRef<str>) -> Self {
+        self.0.push(lean(script.as_ref()));
+        self
+    }
+
+    /// As one on Windows, where each is a round trip to WebView2 the main
+    /// thread waits on, seconds in all on a slow or busy computer. One that
+    /// fails leaves the others be, as it does on its own
+    fn add_to<R: tauri::Runtime>(self, builder: WebviewBuilder<R>) -> WebviewBuilder<R> {
+        #[cfg(windows)]
+        let scripts = [self.0.iter().map(|script| format!("try {{\n{script}\n}} catch (error) {{ reportError(error) }}\n")).collect::<String>()];
+        #[cfg(not(windows))]
+        let scripts = self.0;
+        scripts.into_iter().fold(builder, |builder, script| builder.initialization_script(script))
     }
 }
 
@@ -1158,7 +1169,8 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
                 crate::effects::on_page_load(&webview, id);
                 finish_loading(webview.app_handle(), id);
             }
-        })
+        });
+    let mut scripts = PageScripts::default()
         .page_script(BEFOREUNLOAD_JS)
         .page_script(crate::dom::PAGE_JS)
         .page_script(crate::plugin_api::PAGE_JS)
@@ -1194,38 +1206,35 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
         .page_script(crate::split::CARRY_JS)
         .page_script(crate::view_state::PAGE_JS);
     if home_page {
-        builder = builder.page_script(crate::new_home::page_js());
+        scripts = scripts.page_script(crate::new_home::page_js());
     }
     // Figma's canvas drawn by Ligma, under a transparent page
     #[cfg(windows)]
     if crate::settings::current(app).experimental {
-        builder = builder.page_script(crate::native_renderer::GPU_COUNT_JS);
+        scripts = scripts.page_script(crate::native_renderer::GPU_COUNT_JS);
     }
     #[cfg(windows)]
     let hooked = crate::native_renderer::hooks_tabs(app);
     #[cfg(windows)]
     if hooked {
         if crate::native_renderer::leaves_worker_idle() {
-            builder = builder.page_script(crate::native_renderer::IDLE_WORKER_JS);
+            scripts = scripts.page_script(crate::native_renderer::IDLE_WORKER_JS);
         }
-        builder = builder.page_script(crate::native_renderer::PAGE_HOOK_JS).transparent(true);
+        scripts = scripts.page_script(crate::native_renderer::PAGE_HOOK_JS);
         if crate::native_renderer::lets_go_of_image_files() {
-            builder = builder.page_script(crate::native_renderer::IMAGE_FILES_JS);
+            scripts = scripts.page_script(crate::native_renderer::IMAGE_FILES_JS);
         }
+        builder = builder.transparent(true);
     }
     #[cfg(target_os = "macos")]
     {
-        builder = builder
-            .user_agent(USER_AGENT)
-            .page_script(NEW_TAB_JS)
-            .page_script(TEXT_UNDO_JS);
+        builder = builder.user_agent(USER_AGENT);
+        scripts = scripts.page_script(NEW_TAB_JS).page_script(TEXT_UNDO_JS);
     }
     // Chromium on Windows (WebView2) and Linux (Electron)
     #[cfg(not(target_os = "macos"))]
     {
-        builder = builder
-            .page_script(LOCAL_NETWORK_ACCESS_JS)
-            .page_script(TITLE_EMOJI_JS);
+        scripts = scripts.page_script(LOCAL_NETWORK_ACCESS_JS).page_script(TITLE_EMOJI_JS);
     }
     #[cfg(target_os = "linux")]
     {
@@ -1238,7 +1247,7 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
         builder = builder.background_color(background);
     }
     let size = content_size(app, &window)?;
-    let builder = builder.bounds(tab_bounds(app, &window)?);
+    let builder = scripts.add_to(builder).bounds(tab_bounds(app, &window)?);
     let webview = add_child(&window, builder)?;
     crate::split::made_again(id);
     // The window may have been sized meanwhile, which laid out only those there
