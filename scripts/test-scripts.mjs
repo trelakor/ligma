@@ -161,7 +161,12 @@ const BEFORE = () => {
       get bounds() { return { x: window.__view.x, y: window.__view.y, width: 1000, height: 800 }; },
       get zoom() { return window.__view.zoom; },
     },
-    getNodeByIdAsync: async (id) => (count("lookups"), looks.set(id, (looks.get(id) ?? 0) + 1), nodes.get(id) ?? null),
+    getNodeByIdAsync: async (id) => {
+      count("lookups");
+      // Frame colors looks them up too, for its own part
+      if (caller() === "three_d") looks.set(id, (looks.get(id) ?? 0) + 1);
+      return nodes.get(id) ?? null;
+    },
     getNodeById: (id) => (count("lookups"), nodes.get(id) ?? null),
     on() {},
     off() {},
@@ -197,6 +202,8 @@ const CHECKS = async () => {
       checks.push([name, null, (await run()) ?? ""]);
     } catch (error) {
       checks.push([name, String(error?.message ?? error), ""]);
+      // The rest would all fail in a tab one left hidden
+      if (document.hidden) window.__hide(false);
     }
   };
   const counted = async (run) => {
