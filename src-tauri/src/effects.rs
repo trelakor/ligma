@@ -945,10 +945,10 @@ const PAGE_JS: &str = r##"(() => {
     g.arc(cx, cy, r, 0, Math.PI * 2);
     g.fill();
   };
-  const starPath = (cx, cy, outer, inner, points = 5, turn = -Math.PI / 2) => {
+  const starPath = (cx, cy, outer, inner) => {
     const path = new Path2D();
-    for (let i = 0; i < points * 2; i++) {
-      const a = turn + (i / (points * 2)) * Math.PI * 2;
+    for (let i = 0; i < 10; i++) {
+      const a = -Math.PI / 2 + (i / 10) * Math.PI * 2;
       const r = i % 2 ? inner : outer;
       path.lineTo(cx + Math.cos(a) * r, cy + Math.sin(a) * r);
     }
@@ -1491,10 +1491,10 @@ const PAGE_JS: &str = r##"(() => {
   // giving its ends from `unit`, the layer's larger side; `limits` bound
   // typing and dragging; `scrub` is how much a pixel's drag changes it;
   // `fresh` says whether a change has to make things again
-  const makeSlider = ({ s, unit, rows, change, limits = {}, scrub = {}, fresh = () => false, digits = 0 }) => ([key, label, suffix, range]) => {
+  const makeSlider = ({ s, unit, rows, change, limits = {}, scrub = {}, fresh = () => false }) => ([key, label, suffix, range]) => {
     const shape = range(unit);
     const [floor, ceiling] = limits[key] ?? [-Infinity, Infinity];
-    const places = shape.digits ?? digits;
+    const places = shape.digits ?? 0;
     const round = (number) => (places ? Math.round(number * 10 ** places) / 10 ** places : Math.round(number));
     const clamp = (number) => Math.min(ceiling, Math.max(floor, round(number)));
     const input = element("input", { type: "range", min: 0, max: 1000, step: 1 });
@@ -4264,8 +4264,8 @@ const PAGE_JS: &str = r##"(() => {
     const dh = H / k;
     // A pixel, premultiplied, 0 to 1, nearest to where `ux`, `uy` falls,
     // or nothing outside the picture with `zero`
-    const sample = (ux, uy, zero, into) => {
-      if (zero && (ux < 0 || uy < 0 || ux > 1 || uy > 1)) {
+    const sample = (ux, uy, into) => {
+      if (ux < 0 || uy < 0 || ux > 1 || uy > 1) {
         into[0] = into[1] = into[2] = into[3] = 0;
         return into;
       }
@@ -4308,9 +4308,9 @@ const PAGE_JS: &str = r##"(() => {
         const oy = Math.floor(qy / ch) * ch;
         const ux = (ox + Math.min(cw, Math.max(dw - ox, 0)) * 0.5) / dw;
         const uy = (oy + Math.min(ch, Math.max(dh - oy, 0)) * 0.5) / dh;
-        sample(ux, uy, true, center);
-        sample(ux + sx, uy + sy, true, red);
-        sample(ux - sx, uy - sy, true, blue);
+        sample(ux, uy, center);
+        sample(ux + sx, uy + sy, red);
+        sample(ux - sx, uy - sy, blue);
         let r = red[0] / Math.max(red[3], 0.00001);
         let g = center[1] / Math.max(center[3], 0.00001);
         let b = blue[2] / Math.max(blue[3], 0.00001);
@@ -9501,15 +9501,13 @@ const PAGE_JS: &str = r##"(() => {
       // flap's shadow, then the flap
       const out = new Float32Array(n * 4);
       const shadowColor = hexRgb(s.shadowColor);
-      const under = (mask, blur, dx, dy, opacity) => {
+      const under = (mask, blur, dy, opacity) => {
         const blurred = blurChannel(mask, W, H, blur / 2);
         for (let y = 0; y < H; y++) {
           const sy = Math.round(y - dy);
           if (sy < 0 || sy >= H) continue;
           for (let x = 0; x < W; x++) {
-            const sx = Math.round(x - dx);
-            if (sx < 0 || sx >= W) continue;
-            const a = blurred[sy * W + sx] * opacity;
+            const a = blurred[sy * W + x] * opacity;
             if (a <= 0) continue;
             const p = (y * W + x) * 4;
             const keep = 1 - a;
@@ -9535,7 +9533,7 @@ const PAGE_JS: &str = r##"(() => {
       if (s.shadow && s.shadowOpacity > 0) {
         const mask = new Float32Array(n);
         for (let i = 0; i < n; i++) mask[i] = front ? Math.max(body[i * 4 + 3], front[i * 4 + 3], rear[i * 4 + 3]) : body[i * 4 + 3];
-        under(mask, s.shadowBlur * k, 0, s.shadowY * k, s.shadowOpacity / 100);
+        under(mask, s.shadowBlur * k, s.shadowY * k, s.shadowOpacity / 100);
       }
       over2(body);
       if (front) {
@@ -9555,7 +9553,7 @@ const PAGE_JS: &str = r##"(() => {
           }
           const soft = blurChannel(cast, W, H, spread);
           for (let i = 0; i < n; i++) soft[i] = Math.min(1, soft[i] * 1.6) * Math.max(body[i * 4 + 3], front[i * 4 + 3]);
-          under(soft, 0, 0, 0, s.peelShadow / 100);
+          under(soft, 0, 0, s.peelShadow / 100);
         }
         over2(rear);
       }
@@ -11633,12 +11631,11 @@ const PAGE_JS: &str = r##"(() => {
     };
   };
 
-  const applyVector = async (current, quiet = false) => {
+  const applyVector = async (current) => {
     try {
-      await finishVector(current, quiet);
+      await finishVector(current, false);
     } catch (error) {
       if (vectoring === current) closeVector(current, false);
-      if (quiet) throw error;
       current.figma.notify(`Couldn't make the ${current.spec.name.toLowerCase()}`, { timeout: 2000 });
     }
   };
@@ -13825,18 +13822,18 @@ const PAGE_JS: &str = r##"(() => {
     return clockwise(out);
   };
   // Points through a smooth closed curve, each piece as Catmull-Rom's
-  const smoothThrough = (points, closed = true) => {
+  const smoothThrough = (points) => {
     const n = points.length / 2;
     const p = (i) => {
-      const k = closed ? ((i % n) + n) % n : Math.min(n - 1, Math.max(0, i));
+      const k = ((i % n) + n) % n;
       return [points[k * 2], points[k * 2 + 1]];
     };
     const segs = [];
-    for (let i = 0; i < (closed ? n : n - 1); i++) {
+    for (let i = 0; i < n; i++) {
       const [a, b, c, d] = [p(i - 1), p(i), p(i + 1), p(i + 2)];
       segs.push([b[0] + (c[0] - a[0]) / 6, b[1] + (c[1] - a[1]) / 6, c[0] - (d[0] - b[0]) / 6, c[1] - (d[1] - b[1]) / 6, c[0], c[1]]);
     }
-    return { x: points[0], y: points[1], closed, segs };
+    return { x: points[0], y: points[1], closed: true, segs };
   };
   const centreOf = (points) => {
     let [x, y] = [0, 0];

@@ -562,14 +562,14 @@
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
-    const texture = (filter = gl.LINEAR) => {
+    const texture = () => {
       const made = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D, made);
       for (const [key, value] of [
         [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE],
         [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE],
-        [gl.TEXTURE_MIN_FILTER, filter],
-        [gl.TEXTURE_MAG_FILTER, filter],
+        [gl.TEXTURE_MIN_FILTER, gl.LINEAR],
+        [gl.TEXTURE_MAG_FILTER, gl.LINEAR],
       ])
         gl.texParameteri(gl.TEXTURE_2D, key, value);
       return made;
@@ -1386,9 +1386,9 @@
     }
     return out;
   };
-  const gradientCss = (stops, method = "perceptual", reverse = false) => {
+  const gradientCss = (stops, method = "perceptual") => {
     const space = { perceptual: "in oklab ", linear: "in srgb-linear ", classic: "" }[method] ?? "";
-    return `linear-gradient(${space}${reverse ? 270 : 90}deg, ${stops.map(([at, color]) => `${color} ${at}%`).join(", ")})`;
+    return `linear-gradient(${space}90deg, ${stops.map(([at, color]) => `${color} ${at}%`).join(", ")})`;
   };
 
   const hex = (color) => {
@@ -2680,26 +2680,26 @@
         const x = atFrom(event, input);
         const v = values();
         const which = [v[0], gammaAt(v), v[2]].map((at, i) => [Math.abs(at - x), i]).sort((a, b) => a[0] - b[0])[0][1];
-        const move = (event, done) => {
+        const move = (event) => {
           const at = atFrom(event, input);
           c.update((item) => {
             const next = item[channel];
             if (which === 0) next[0] = clamp(at, 0, next[2] - 2);
             else if (which === 2) next[2] = clamp(at, next[0] + 2, 255);
             else next[1] = Math.round(clamp(Math.log(clamp((at - next[0]) / Math.max(1, next[2] - next[0]), 0.002, 0.998)) / Math.log(0.5), 0.1, 9.99) * 100) / 100;
-          }, done);
+          }, false);
         };
-        move(event, false);
-        drag(event, (event) => move(event, false), () => c.update(() => {}, true));
+        move(event);
+        drag(event, move, () => c.update(() => {}, true));
       };
       output.press = (event) => {
         if (event.button !== 0) return;
         const x = atFrom(event, output);
         const v = values();
         const which = Math.abs(v[3] - x) <= Math.abs(v[4] - x) ? 3 : 4;
-        const move = (event, done) => c.update((item) => (item[channel][which] = atFrom(event, output)), done);
-        move(event, false);
-        drag(event, (event) => move(event, false), () => c.update(() => {}, true));
+        const move = (event) => c.update((item) => (item[channel][which] = atFrom(event, output)), false);
+        move(event);
+        drag(event, move, () => c.update(() => {}, true));
       };
       // Auto, as Photoshop's: each channel's darkest and lightest tenth of
       // a percent made black and white

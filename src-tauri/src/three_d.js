@@ -1388,7 +1388,7 @@
       if (each.name === "C" || each.name === "Connect") links.push({ child: fbxId(each.props[1]), parent: fbxId(each.props[2]), property: String(each.props[3] ?? "") });
     }
     const childrenOf = (id, type) => links.filter((link) => link.parent === id && objects.get(link.child)?.node.name === type);
-    const parentsOf = (id, type) => links.filter((link) => link.child === id && objects.get(link.parent)?.node.name === type);
+    const modelsOver = (id) => links.filter((link) => link.child === id && objects.get(link.parent)?.node.name === "Model");
 
     // The file's axes turned to Y up, X right and Z toward the viewer
     const globals = fbxProps(section("GlobalSettings"));
@@ -1429,7 +1429,7 @@
         scaling(...vector(props, "Lcl Scaling", [1, 1, 1])),
         back("ScalingPivot"),
       ].reduce(multiply);
-      const parent = parentsOf(id, "Model")[0];
+      const parent = modelsOver(id)[0];
       const world = multiply(parent && depth < 100 ? worldOf(parent.parent, depth + 1) : axes, local);
       worlds.set(id, world);
       return world;
@@ -1437,7 +1437,7 @@
     const hidden = (id, depth = 0) => {
       const props = fbxProps(objects.get(id).node);
       if (number(props, "Visibility", 1) === 0 || Number(props.get("Show")?.[0]) === 0) return true;
-      const parent = parentsOf(id, "Model")[0];
+      const parent = modelsOver(id)[0];
       return !!parent && depth < 100 && hidden(parent.parent, depth + 1);
     };
 
@@ -2810,41 +2810,24 @@
       gl.uniform1i(edge[1].scene, 0);
       gl.uniform1i(edge[1].normals, 4);
       empty = gl.createVertexArray();
-      blank = { shadow: depthTexture(1, false), depth: depthTexture(1, false), color: colorTarget(1, 1).texture };
+      blank = { shadow: depthTexture(1, 1), depth: depthTexture(1, 1), color: colorTarget(1, 1).texture };
       return true;
     };
 
-    // A depth texture `size` pixels square, compared for shadows or read as
-    // it is
-    const depthTexture = (size, compare) => {
-      gl.activeTexture(gl.TEXTURE0);
-      const texture = gl.createTexture();
-      gl.bindTexture(gl.TEXTURE_2D, texture);
-      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, size, Array.isArray(size) ? size[1] : size);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, compare ? gl.LINEAR : gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, compare ? gl.LINEAR : gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      if (compare) {
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL);
-      }
-      return texture;
-    };
-    // A framebuffer drawing depth into a new texture
-    const depthTarget = (width, height, compare) => {
+    const depthTexture = (width, height) => {
       gl.activeTexture(gl.TEXTURE0);
       const texture = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D, texture);
       gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, width, height);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, compare ? gl.LINEAR : gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, compare ? gl.LINEAR : gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      if (compare) {
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL);
-      }
+      return texture;
+    };
+    // A framebuffer drawing depth into a new texture
+    const depthTarget = (width, height) => {
+      const texture = depthTexture(width, height);
       const framebuffer = gl.createFramebuffer();
       gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, texture, 0);
@@ -3238,7 +3221,7 @@
       tile = Math.min(tile, Math.floor(largest / columns), Math.floor(largest / rows));
       if (atlas?.gl === gl && atlas.columns === columns && atlas.rows === rows && atlas.tile === tile) return atlas;
       if (atlas?.gl === gl) freeDepthTarget(atlas);
-      atlas = { ...depthTarget(columns * tile, rows * tile, false), gl, columns, rows, tile, key: "" };
+      atlas = { ...depthTarget(columns * tile, rows * tile), gl, columns, rows, tile, key: "" };
       return atlas;
     };
 
@@ -3397,7 +3380,7 @@
       }
       // The depth the camera sees, for ambient occlusion
       if (enhanced) {
-        frame.prepass ??= depthTarget(inner, innerHeight, false);
+        frame.prepass ??= depthTarget(inner, innerHeight);
         drawDepth(parts, frame.prepass, projection, model, distance, turn3, cutOf);
       }
       gl.useProgram(program);
