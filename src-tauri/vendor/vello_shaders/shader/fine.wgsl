@@ -2435,6 +2435,12 @@ fn main(
                             rgba[i] = bg * (1.0 - area[i] * end_clip.alpha) + top;
                         } else {
                             rgba[i] = blend_mix_compose(bg, top, end_clip.blend);
+                            // Ligma: what's under it was rounded, so parts that
+                            // make up all of a pixel can add up to a little less,
+                            // which would show what's beneath them
+                            if end_clip.blend == COMPOSE_PLUS {
+                                rgba[i] = unpack4x8unorm(pack4x8unorm(rgba[i]));
+                            }
                         }
                     }
                 }
