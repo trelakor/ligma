@@ -2952,11 +2952,14 @@ fn decode(bytes: &[u8], width: f64) -> Result<(image::RgbaImage, (u32, u32), u32
                     // pixel, which halving leaves out
                     let row = w as usize * if gray { 1 } else { 3 };
                     let (w, h) = ((original.0 >> halved).clamp(1, w as u32), (original.1 >> halved).clamp(1, h as u32));
-                    let rows = pixels.chunks_exact(row).take(h as usize);
-                    let rgba: Vec<u8> = match gray {
-                        true => rows.flat_map(|row| row[..w as usize].iter().flat_map(|&l| [l, l, l, 255])).collect(),
-                        false => rows.flat_map(|row| row[..w as usize * 3].chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255])).collect(),
-                    };
+                    // Made as big as it gets, as what's to spare is kept with it
+                    let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
+                    for row in pixels.chunks_exact(row).take(h as usize) {
+                        match gray {
+                            true => rgba.extend(row[..w as usize].iter().flat_map(|&l| [l, l, l, 255])),
+                            false => rgba.extend(row[..w as usize * 3].chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255])),
+                        }
+                    }
                     if let Some(image) = image::RgbaImage::from_raw(w, h, rgba) {
                         return Ok((image, original, halved));
                     }
@@ -4191,6 +4194,23 @@ mod small_copies {
             for width in [1.0, 0.5, 0.25, 0.12, 0.06, 0.02].map(|by| w as f64 * by) {
                 let (img, _) = ready(&jpeg, width, None).unwrap();
                 assert_eq!(img.image.width().max(img.image.height()) as u32, fitted((w, h), width), "{w} by {h} had {width} wide");
+            }
+        }
+    }
+
+    /// Nor does it take more than it is, which it would for as long as it's
+    /// kept
+    #[test]
+    fn no_more_than_its_pixels() {
+        for (w, h) in [(1023, 701), (2000, 1500)] {
+            let image = image::RgbImage::from_fn(w, h, |x, y| image::Rgb([x as u8, y as u8, 90]));
+            let (mut color, mut gray) = (Vec::new(), Vec::new());
+            image::codecs::jpeg::JpegEncoder::new(&mut color).encode_image(&image).unwrap();
+            image::codecs::jpeg::JpegEncoder::new(&mut gray).encode_image(&image::DynamicImage::ImageRgb8(image).to_luma8()).unwrap();
+            for (jpeg, width) in [&color, &gray].into_iter().flat_map(|jpeg| [600.0, 300.0, 150.0].map(|width| (jpeg, width))) {
+                let (image, ..) = decode(jpeg, width).unwrap();
+                let (w, h) = image.dimensions();
+                assert_eq!(image.into_raw().capacity(), w as usize * h as usize * 4, "{w} by {h}");
             }
         }
     }
