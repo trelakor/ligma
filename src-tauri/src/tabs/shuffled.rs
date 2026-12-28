@@ -1187,6 +1187,8 @@ once! {
     slept_with_home_shown: "renderer 1; open 0; home; later 1; select 0";
     /// The halves of no room were less than none
     split_while_minimized: "panels 0; open 0; open 1; minimize 0; split 0 1";
+    /// It stayed as large as the window was
+    sized_as_a_tab_opens: "open 0; open 1; + size 0 430 320; + size 0 460 340; + size 0 490 360; + size 0 520 380; + size 0 550 400; + size 0 580 420; + size 0 610 440; + size 0 640 460; + size 0 670 480; + size 0 700 500; + size 0 730 520; + size 0 760 540";
 }
 
 #[test]

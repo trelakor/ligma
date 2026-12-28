@@ -1201,9 +1201,17 @@ fn create_webview(app: &AppHandle, id: u32, url: Url) -> tauri::Result<()> {
     if !crate::native_renderer::hooks_tabs(app) {
         builder = builder.background_color(background);
     }
+    let size = content_size(app, &window)?;
     let builder = builder.bounds(tab_bounds(app, &window)?);
     let webview = add_child(&window, builder)?;
     crate::split::made_again(id);
+    // The window may have been sized meanwhile, which laid out only those there
+    let (fitted, fitted_app, in_window) = (webview.clone(), app.clone(), window.clone());
+    app.run_on_main_thread(move || {
+        if content_size(&fitted_app, &in_window).is_ok_and(|now| now != size) {
+            let _ = tab_bounds(&fitted_app, &in_window).and_then(|bounds| fitted.set_bounds(bounds));
+        }
+    })?;
     #[cfg(target_os = "macos")]
     crate::wkwebview::set_background(&webview, background);
     webview.set_zoom(scale(app))?;
