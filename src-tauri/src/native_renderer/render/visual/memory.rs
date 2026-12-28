@@ -776,7 +776,7 @@ fn shaders_made_smaller_as_they_run() {
 fn opened_at_most(test: &str, effects: bool, others: u32, pace: u64) -> i64 {
     const COUNT: u32 = 16;
     let (w, h) = (1800.0, 1200.0);
-    let [shaders, photos] = ["shaders", "images"].map(|name| Fixture::open(&super::data().join(format!("scenes/{name}.zip"))));
+    let [shaders, photos] = ["shaders", "images"].map(|name| Fixture::open(&data().join(format!("scenes/{name}.zip"))));
     let bytes = |hash: &String| -> Vec<u8> { (0..hash.len() / 2).map(|at| u8::from_str_radix(&hash[at * 2..at * 2 + 2], 16).unwrap()).collect() };
     let area = |hash: &&String| skia_safe::Image::from_encoded(skia_safe::Data::new_copy(photos.image(hash).unwrap())).map_or(0, |image| image.width() * image.height());
     let big = bytes(photos.hashes().filter(|hash| hash.len() == 40).max_by_key(area).unwrap());
@@ -1269,7 +1269,7 @@ fn shaders_on_images_that_never_come() {
 #[test]
 fn photos_are_asked_for_once() {
     let test = "memory::photos_are_asked_for_once";
-    for scene in ["images", "photos", "turned_things"] {
+    for scene in ["images", "photos", "turned_things", "formats"] {
         open(&format!("scenes/{scene}"), true, |open| {
             open.stage.forget();
             DECODED.lock().unwrap().replace(Vec::new());
@@ -1282,6 +1282,30 @@ fn photos_are_asked_for_once() {
             assert_eq!(keys.len(), had.len(), "{test}: some of {scene}'s images were had again: {:?}", had.iter().map(|one| (&one.0[..one.0.len().min(6)], one.1, one.2)).collect::<Vec<_>>());
         });
     }
+}
+
+/// The size Figma says a photo has, which it's asked for by, is the size it's
+/// decoded at, its sides swapped for one its file has turned on its side
+#[test]
+fn photos_are_as_big_as_figma_says() {
+    let test = "memory::photos_are_as_big_as_figma_says";
+    let mut turned = 0;
+    for scene in ["images", "photos", "formats"] {
+        let fixture = Fixture::open(&data().join(format!("scenes/{scene}.zip")));
+        let page = Page::read(&fixture.frames[0]);
+        for paint in page.painted("IMAGE") {
+            let paint = page.painted_with(paint);
+            let side = |name: &str| paint.get(name).and_then(Value::num).map(|side| side as u32);
+            let Some(Value::Bytes(hash)) = paint.get("image").and_then(|image| image.get("hash")) else { continue };
+            let hash: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+            let Some(bytes) = fixture.image(&hash) else { continue };
+            let (img, _) = run::ready(bytes, 1e6, None).unwrap();
+            let said = side("originalImageWidth").zip(side("originalImageHeight"));
+            assert_eq!(said, Some(img.original), "{test}: {scene}'s {hash}");
+            turned += (img.original == (36, 48)) as usize;
+        }
+    }
+    assert!(turned > 0, "{test}: none was turned");
 }
 
 /// Images made smaller at rest are noted in the tiles that drew them, to be

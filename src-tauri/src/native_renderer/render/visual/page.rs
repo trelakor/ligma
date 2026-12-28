@@ -384,6 +384,10 @@ impl Page {
         self.paints.len() as u32 - 1
     }
 
+    pub fn painted_with(&self, paint: u32) -> Fields {
+        self.value("paint", &self.paints[paint as usize])
+    }
+
     /// The paints there were at first of one color each
     pub fn solid(&self) -> HashSet<u32> {
         self.painted("SOLID").into_iter().collect()
