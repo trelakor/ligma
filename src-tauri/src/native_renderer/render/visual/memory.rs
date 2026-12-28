@@ -2848,8 +2848,15 @@ fn broken_sizes() {
         if name.ends_with(".png") {
             sizes.push((80_000_000, 1));
         }
+        // As a photo of 8 MB would
+        if !name.ends_with(".webp") {
+            sizes.push((60000, 60000));
+        }
         for (w, h) in sizes {
-            let bytes = broken_images::sized(&bytes, w, h);
+            let mut bytes = broken_images::sized(&bytes, w, h);
+            if w == h {
+                bytes.resize(8 << 20, 0);
+            }
             for width in [1.0, f64::INFINITY] {
                 let before = HEAP.get();
                 HIGHEST.set(before);

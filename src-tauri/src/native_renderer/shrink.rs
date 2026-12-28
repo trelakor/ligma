@@ -19,20 +19,21 @@ pub fn halve(image: &RgbaImage) -> RgbaImage {
     RgbaImage::from_raw(half_w as u32, half_h as u32, half).unwrap()
 }
 
-/// The most pixels an image may have, 4 times what Figma keeps of one. A
+/// Whether `bytes` can't be the image `w` by `h` pixels they say they are. A
 /// broken one can say it has any number, which memory's taken for before any
-/// are read, and with too little left for that the app closes
-const MOST: u64 = 1 << 26;
-
-pub fn too_big((w, h): (u32, u32)) -> bool {
-    w as u64 * h as u64 > MOST
+/// are read, and with too little left for that the app closes. Photos of 200
+/// million come as they were taken, till Figma's made them smaller, but none
+/// has a thousand to a byte, nor anything else that's more than Figma keeps
+pub fn too_big(bytes: &[u8], (w, h): (u32, u32)) -> bool {
+    let pixels = w as u64 * h as u64;
+    pixels > (bytes.len() as u64 * 1024).clamp(1 << 26, 1 << 28)
 }
 
 /// Image `bytes` decoded whole. One without alpha gets it where it was
 /// decoded, as made anew a big photo was in memory almost twice over
 pub fn whole(bytes: &[u8]) -> ImageResult<RgbaImage> {
     let mut decoder = ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?.into_decoder()?;
-    if too_big(decoder.dimensions()) {
+    if too_big(bytes, decoder.dimensions()) {
         return Err(ImageError::Limits(LimitError::from_kind(LimitErrorKind::DimensionError)));
     }
     // As it's held to where it's decoded with nothing said of them
@@ -115,7 +116,7 @@ pub fn png_rows(bytes: &[u8], halved: impl Fn((u32, u32)) -> Option<u32>, mut ea
     let mut reader = decoder.read_info().ok()?;
     let size = (reader.info().width, reader.info().height);
     // Its rows don't come in order
-    if reader.info().interlaced || too_big(size) {
+    if reader.info().interlaced || too_big(bytes, size) {
         return None;
     }
     let count = halved(size)?;
@@ -221,6 +222,15 @@ mod tests {
         assert!(png(&bytes[..bytes.len() / 2], |_| 1).is_none());
         assert!(png(b"not one", |_| 1).is_none());
         assert!(whole(&bytes).is_ok() && whole(&bytes[..bytes.len() / 2]).is_err() && whole(b"not one").is_err());
+    }
+
+    /// Photos as phones take them are let through, and ones Figma keeps
+    /// however few bytes they take
+    #[test]
+    fn real_sizes() {
+        assert!(!too_big(&vec![0; 12 << 20], (16320, 12240)) && !too_big(&vec![0; 2 << 20], (12000, 9000)));
+        assert!(!too_big(&[0; 100], (8192, 8192)) && !too_big(&vec![0; 400_000], (10000, 10000)));
+        assert!(too_big(&[0; 5000], (12000, 9000)) && too_big(&vec![0; 12 << 20], (16320, 65535)));
     }
 
     /// Photos too, whose colors are decoded otherwise
