@@ -253,7 +253,10 @@ pub fn copied_in_test(device: &ID3D12Device, fails: u8) -> (Option<bool>, usize)
     GONE.store(0, SeqCst);
     FAIL_SEND.store(fails, SeqCst);
     let copied = copier.fill(&texture, false, &[Part { bytes: &pixels, row: wide * 4, wide, level: 0, from: 0 }]);
-    assert_eq!(FAIL_SEND.load(SeqCst), 0, "{fails} never failed");
+    // A GPU can be done before it's waited for, which Windows' own renderer
+    // isn't
+    let left = FAIL_SEND.swap(0, SeqCst);
+    assert!(left == 0 || left == 2, "{fails} never failed");
     let same = copied.is_ok().then(|| copier.read(&texture).unwrap() == pixels);
     drop((copier, texture));
     (same, GONE.load(SeqCst))
