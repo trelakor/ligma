@@ -39,6 +39,7 @@ const tell = (type, event = {}) => {
   for (const run of listeners[type] ?? []) run({ type, ...event });
 };
 const timers = [];
+const patches = [];
 
 const byId = new Map();
 // Whether the page is to be styled and laid out again, and how often that was
@@ -181,7 +182,7 @@ Object.assign(page, {
   },
   figma: { currentPage: { id: "0:1", selection: [] }, viewport: { zoom: 1, bounds: { x: 0, y: 0, width: 100, height: 100 } } },
   __ligmaModules: {
-    patch() {},
+    patch: (more) => patches.push(...more),
     // Figma's run all of them already
     taken: new Map(),
     take(markers) {
