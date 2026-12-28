@@ -256,6 +256,11 @@ pub fn copied_in_test(device: &ID3D12Device, fails: u8) -> (Option<bool>, usize)
         unsafe { held.cast::<ID3DDestructionNotifier>().unwrap().RegisterDestructionCallback(Some(gone), std::ptr::null()) }.unwrap();
     }
     drop(through);
+    // Where it isn't told when that's done, it's sure not to be
+    let held: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    if fails == 1 {
+        unsafe { copier.engine.insert(Engine::new(device).unwrap()).queue.Wait(&held, 1) }.unwrap();
+    }
     GONE.store(0, SeqCst);
     FAIL_SEND.store(fails, SeqCst);
     let copied = copier.fill(&texture, false, &[Part { bytes: &pixels, row: wide * 4, wide, level: 0, from: 0 }]);
@@ -266,9 +271,15 @@ pub fn copied_in_test(device: &ID3D12Device, fails: u8) -> (Option<bool>, usize)
     let same = copied.is_ok().then(|| copier.read(&texture).unwrap() == pixels);
     drop((copier, texture));
     let gone = GONE.load(SeqCst);
-    // Long done by then
-    std::thread::sleep(Duration::from_millis(200));
-    KEPT.take();
+    if fails == 1 {
+        unsafe { held.Signal(1) }.unwrap();
+    }
+    for kept in KEPT.take() {
+        let done: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        unsafe { kept.0.queue.Signal(&done, 1) }.unwrap();
+        // Without an event it returns once it's there
+        unsafe { done.SetEventOnCompletion(1, HANDLE::default()) }.unwrap();
+    }
     (same, gone)
 }
 
