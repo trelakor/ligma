@@ -794,7 +794,7 @@ const PAGE_JS: &str = r##"(() => {
         try {
           canvas.setPointerCapture(event.pointerId);
         } catch {}
-        drawing = { canvas, figma, pointer: event.pointerId, points: [toCanvas(figma, canvas, event)], view: overlay(canvas) };
+        drawing = { canvas, figma, page: figma.currentPage, pointer: event.pointerId, points: [toCanvas(figma, canvas, event)], view: overlay(canvas) };
         draw();
       },
       true,
@@ -812,8 +812,8 @@ const PAGE_JS: &str = r##"(() => {
     const v = (a * (y - f) - b * (x - e)) / det;
     return u >= 0 && v >= 0 && u <= node.width && v <= node.height;
   };
-  const parentAt = (figma, point) => {
-    let parent = figma.currentPage;
+  const parentAt = (page, point) => {
+    let parent = page;
     for (;;) {
       const next = [...parent.children]
         .reverse()
@@ -824,7 +824,7 @@ const PAGE_JS: &str = r##"(() => {
   };
 
   const finish = async (done) => {
-    const { figma, points } = done;
+    const { figma, page, points } = done;
     try {
       const zoom = figma.viewport.zoom;
       // A click, or a line, has nothing inside it
@@ -851,7 +851,7 @@ const PAGE_JS: &str = r##"(() => {
           return paint;
         }
       };
-      const parent = parentAt(figma, points[0]);
+      const parent = parentAt(page, points[0]);
       // Into the parent's own space, which may be rotated
       let local = points;
       if (parent.type !== "PAGE") {

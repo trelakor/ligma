@@ -1700,6 +1700,34 @@ const FILE_CHECKS = async () => {
     is(page.children.length, 2, "its layers");
     await until(() => document.querySelector("[data-ligma-vectorize]:not([disabled])"), "Vectorize stays off");
   });
+  await check("the lasso fills on the page it was drawn on", async () => {
+    const [page, other] = file.pages;
+    const spot = document.getElementById("spot");
+    const was = spot.innerHTML;
+    const item = (name) => `<div role="menuitemradio" tabindex="0"><span><svg data-fpl-icon-size="24"></svg></span><div>${name}</div></div>`;
+    spot.innerHTML = `<div role="group"><button data-testid="Pencil-tool" aria-pressed="true"><svg></svg></button><button data-testid="PenTools-chevron" id="creation"></button></div><div role="menu" aria-labelledby="creation">${item("Pen")}${item("Pencil")}</div>`;
+    document.getElementById("creation").dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    await until(() => spot.querySelector("[role=menu] [data-ligma-lasso]"), "it isn't in the menu");
+    spot.querySelector("[role=menu] [data-ligma-lasso]").click();
+    await until(() => document.documentElement.getAttribute("data-ligma-lasso") === "active", "it isn't on");
+    const canvas = document.querySelector("canvas");
+    const send = (type, clientX, clientY) => canvas.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 1, clientX, clientY }));
+    localStorage.setItem("ligma-lasso-last", JSON.stringify({ fills: [{ color: { r: 0, g: 0, b: 0 }, opacity: 1, style: "Ink" }], strokes: [], weight: 1 }));
+    // Another page shown while it's drawn, or as its style's looked up
+    for (const during of [true, false]) {
+      figma.currentPage = page;
+      figma.getLocalPaintStylesAsync = async () => ((figma.currentPage = other), []);
+      send("pointerdown", 400, 200);
+      for (const [x, y] of [[500, 200], [500, 300], [400, 300]]) send("pointermove", x, y);
+      if (during) figma.currentPage = other;
+      send("pointerup", 400, 210);
+      await until(() => page.children.length + other.children.length === (during ? 1 : 2), "nothing's filled");
+    }
+    localStorage.removeItem("ligma-lasso-last");
+    [...spot.querySelectorAll("[role=menuitemradio]")].find((each) => each.textContent === "Pen").click();
+    spot.innerHTML = was;
+    is([page.children.length, other.children.length], [2, 0], "fills on its page, and the other");
+  });
   return checks;
 };
 const fileChecks = async () => {
