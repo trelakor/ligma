@@ -529,15 +529,6 @@ pub(super) fn trace(line: impl FnOnce() -> String) {
     }
 }
 
-/// In a dev build with LIGMA_NATIVE_FRAC=1, the view is drawn where it is
-/// to a fraction of a pixel, as Figma draws it, rather than snapped to whole
-/// pixels, so audits compare how things are drawn, not where. Tiles then
-/// can't be reused once the view moves by part of a pixel
-fn fractional() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| super::dev() && std::env::var("LIGMA_NATIVE_FRAC").is_ok_and(|value| value == "1"))
-}
-
 struct Unit {
     slot: usize,
     /// A section's own drawing, without what's in it, or, for a mask in a
@@ -2729,8 +2720,6 @@ pub struct Painter {
     last_whole: Option<Layer>,
     hub: Arc<Hub>,
     /// When the view was last drawn, and whether anything was since
-    /// Part of a pixel the view is drawn off the pixel grid by, see `fractional`
-    frac: (f32, f32),
     /// An image came since the last frame, for the dev timeline
     fresh: bool,
     /// When images were last fitted to what's drawn
@@ -3147,7 +3136,6 @@ impl Painter {
             live: None,
             fitted: Instant::now(),
             fresh: false,
-            frac: (0.0, 0.0),
             average: skia_safe::RuntimeEffect::make_for_shader(AVERAGE, None)
                 .map_err(|error| log::warn!("native renderer: average: {error}"))
                 .ok(),
@@ -11886,7 +11874,6 @@ impl Painter {
         let units: Vec<usize> = (0..self.units.len()).filter(|&i| Rect::intersects2(&self.units[i].bounds, &reach)).collect();
         let mut counts = Counts::default();
         let mut pictures: Vec<Drawn> = Vec::new();
-        let on_grid = self.frac == (0.0, 0.0);
         // Timing waits for the GPU, so only some tiles are timed
         self.made += 1;
         let timing = super::dev() && (self.made % 8 == 0 || tracing());
@@ -11913,7 +11900,7 @@ impl Painter {
             }
             let level = self.level(&self.units[unit], px, exact);
             let level = if draft { DRAFT_LEVEL + level } else { level };
-            if let Some((drawn, drawn_counts)) = self.drawn(unit, level, aa, px * ss as f32, on_grid) {
+            if let Some((drawn, drawn_counts)) = self.drawn(unit, level, aa, px * ss as f32, true) {
                 counts += drawn_counts;
                 pictures.push(drawn);
             }
@@ -11926,7 +11913,7 @@ impl Painter {
             // Outside Skia's cache, so its memory goes as soon as it does
             None => self.gpu.own_surface((TILE + margin * 2) * ss, (TILE + margin * 2) * ss, samples)?,
         };
-        let offset = (((margin - key.x * TILE) * ss) as f32 - self.frac.0 * ss as f32, ((margin - key.y * TILE) * ss) as f32 - self.frac.1 * ss as f32);
+        let offset = (((margin - key.x * TILE) * ss) as f32, ((margin - key.y * TILE) * ss) as f32);
         let mut pending = Pending {
             key,
             exact,
@@ -12169,15 +12156,6 @@ impl Painter {
         // Tiles land on whole pixels, as Figma's do, which keeps them sharp
         let ox = (view.x * px as f64).round() as i32;
         let oy = (view.y * px as f64).round() as i32;
-        let frac = if fractional() {
-            ((view.x * px as f64 - ox as f64) as f32, (view.y * px as f64 - oy as f64) as f32)
-        } else {
-            (0.0, 0.0)
-        };
-        if (frac.0 - self.frac.0).abs() > 0.01 || (frac.1 - self.frac.1).abs() > 0.01 {
-            self.clear_tiles();
-            self.frac = frac;
-        }
         let pxb = px.to_bits();
         let mut needed: Vec<TileKey> = Vec::new();
         for y in oy.div_euclid(TILE)..=(oy + height).div_euclid(TILE) {
@@ -12274,7 +12252,7 @@ impl Painter {
                 }
             }
             let play = |canvas: &skia_safe::Canvas, x: i32, y: i32| {
-                canvas.translate((x as f32 - frac.0, y as f32 - frac.1));
+                canvas.translate((x as f32, y as f32));
                 canvas.scale((px, px));
                 for picture in &pictures {
                     canvas.draw_picture(picture, None, None);
