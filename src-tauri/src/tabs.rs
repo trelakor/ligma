@@ -865,12 +865,17 @@ const START_TIMEOUT: Duration = Duration::from_secs(15);
 /// WebView2 ending under it
 const REMAKES: u32 = 3;
 
-/// Each tab's last webview: how many have been made for it, whether the
-/// last has started loading, and how many times in a row it's been made
+/// A webview that lasted this long isn't made again in a row with the ones
+/// before. One that starts loading may still end each time it does
+const LASTED: Duration = Duration::from_secs(60);
+
+/// Each tab's last webview: how many have been made for it, when, whether
+/// the last has started loading, and how many times in a row it's been made
 /// again
 #[derive(Default)]
 struct Start {
     made: u64,
+    at: Option<Instant>,
     started: bool,
     remade: u32,
 }
@@ -882,16 +887,28 @@ fn starting(id: u32) -> u64 {
     let mut starts = STARTS.lock().unwrap();
     let start = starts.entry(id).or_default();
     start.made += 1;
+    start.at = Some(Instant::now());
     start.started = false;
     start.made
 }
 
 /// Tab `id`'s webview has started loading
 fn started(id: u32) {
-    if let Some(start) = STARTS.lock().unwrap().get_mut(&id).filter(|start| !start.started) {
+    if let Some(start) = STARTS.lock().unwrap().get_mut(&id) {
         start.started = true;
-        start.remade = 0;
     }
+}
+
+/// Whether tab `id`'s webview, which can't show anything, is made again,
+/// rather than having been too many times in a row
+fn may_remake(id: u32) -> bool {
+    STARTS.lock().unwrap().get_mut(&id).is_none_or(|start| {
+        if start.started && start.at.is_some_and(|at| at.elapsed() >= LASTED) {
+            start.remade = 0;
+        }
+        start.remade += 1;
+        start.remade <= REMAKES
+    })
 }
 
 /// Makes tab `id`'s webview again if the one made as `made` hasn't
@@ -916,27 +933,13 @@ fn remake(app: &AppHandle, id: u32, why: &str) {
     // Off the main thread, where WebView2's events come, as making a
     // webview there would block on itself
     std::thread::spawn(move || {
-        let remade = STARTS.lock().unwrap().get_mut(&id).map(|start| {
-            start.remade += 1;
-            start.remade
-        });
-        if remade.is_some_and(|remade| remade > REMAKES) {
-            log::warn!("tab {id} {why} again, so it's left as it is");
-            return;
+        let again = may_remake(id);
+        match again {
+            true => log::warn!("tab {id} {why}, so its webview is made again"),
+            false => log::warn!("tab {id} {why} again, so it's asleep till it's selected"),
         }
-        log::warn!("tab {id} {why}, so its webview is made again");
-        let url = app.get_webview(&label(id)).and_then(|webview| {
-            let url = webview.url().ok().filter(is_figma);
-            let _ = webview.close();
-            url
-        });
-        // Its label's taken till it's gone
-        for _ in 0..50 {
-            if app.get_webview(&label(id)).is_none() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        let url = app.get_webview(&label(id)).and_then(|webview| webview.url().ok()).filter(is_figma);
+        close_webview(&app, &label(id));
         let window = with_tab(&app, id, |tab| {
             tab.asleep = true;
             tab.loading = false;
@@ -949,12 +952,25 @@ fn remake(app: &AppHandle, id: u32, why: &str) {
         });
         let Some(window) = window else { return };
         let shown = app.state::<Tabs>().inner().0.lock().unwrap().actives.get(&window) == Some(&id);
-        if shown {
+        if shown && again {
             let _ = select(&app, id);
         } else {
             push_state(&app);
         }
     });
+}
+
+/// Closes webview `label`, and waits for it to be gone, as its label's taken
+/// till then
+fn close_webview(app: &AppHandle, label: &str) {
+    let Some(webview) = app.get_webview(label) else { return };
+    let _ = webview.close();
+    for _ in 0..50 {
+        if app.get_webview(label).is_none() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// A page's script as it's given to the page, which holds on to the text of
@@ -3896,6 +3912,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// As a page that takes WebView2 with it each time it loads
+    #[test]
+    fn a_tab_that_keeps_ending_is_not_made_again_forever() {
+        let id = u32::MAX;
+        let made: Vec<bool> = (0..6)
+            .map(|_| {
+                starting(id);
+                started(id);
+                may_remake(id)
+            })
+            .collect();
+        STARTS.lock().unwrap().remove(&id);
+        assert_eq!(made, [true, true, true, false, false, false]);
     }
 
     /// As one a click opens while Ligma's quitting, which would be reported as
