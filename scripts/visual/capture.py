@@ -71,10 +71,17 @@ return btoa(s)
 
 # What Figma's canvas has in a rectangle of it once it's drawn all it's going
 # to, taken as it draws, as the canvas holds it only till it's on screen.
-# Not from the screen, where it's put between pixels
+# Not from the screen, where it's put between pixels. The page is under a sheet
+# meanwhile, as Figma draws an outline round the layer the pointer's over, on
+# the canvas or in the layers panel, and round those selected: false if any was
 DRAWN = r"""
 const [x, y, w, h] = [%d, %d, %d, %d], canvas = document.querySelector(".gpu-view-content canvas");
 const copy = new OffscreenCanvas(w, h), ctx = copy.getContext("2d", { willReadFrequently: true });
+const sheet = document.body.appendChild(document.createElement("div"));
+sheet.style.cssText = "position: fixed; inset: 0; z-index: 2147483647";
+await new Promise((done) => setTimeout(done, 300));
+const alone = () => !figma.currentPage.selection.length && [...document.querySelectorAll(":hover")].every((over) => over.contains(sheet));
+const before = alone();
 const box = document.body.appendChild(document.createElement("div"));
 box.style.cssText = "position: fixed; width: 1px; height: 1px; visibility: hidden";
 const c = figma.viewport.center;
@@ -96,8 +103,11 @@ await new Promise((done) => {
   figma.viewport.center = { x: c.x + 20 / figma.viewport.zoom, y: c.y };
   setTimeout(() => { figma.viewport.center = c; }, 100);
 });
+const clean = before && alone();
 box.remove();
+sheet.remove();
 if (!last) return null;
+if (!clean) return false;
 ctx.putImageData(new ImageData(new Uint8ClampedArray(last.buffer), w, h), 0, 0);
 const bytes = new Uint8Array(await (await copy.convertToBlob({ type: "image/png" })).arrayBuffer());
 let s = ""; for (let i = 0; i < bytes.length; i += 8192) s += String.fromCharCode(...bytes.subarray(i, i + 8192));
@@ -377,7 +387,12 @@ def drawn(tab, x, y, scale, w, h):
     x0, y0 = round(to["x"] + x * to["scale"]), round(to["y"] + y * to["scale"])
     # As far out as it goes from there
     if abs(cx - x - w / 2 / scale) > 4 / scale or abs(cy - y - h / 2 / scale) > 4 / scale: return None
-    png = tab.p.eval(DRAWN % (x0, y0, w, h))
+    for _ in range(5):
+        png = tab.p.eval(DRAWN % (x0, y0, w, h))
+        if png is not False: break
+        print("  a layer was hovered or selected, taken again")
+        tab.p.eval("figma.currentPage.selection = []; return 1")
+    if png is False: raise SystemExit("A layer stays hovered or selected, whose outline would be in Figma's picture")
     if not png: raise SystemExit("Figma drew nothing: is Ligma's renderer on?")
     picture = cv2.imdecode(np.frombuffer(base64.b64decode(png), np.uint8), cv2.IMREAD_COLOR)
     return picture, [round((x0 - to["x"]) / to["scale"], 6), round((y0 - to["y"]) / to["scale"], 6), round(to["scale"], 7), w, h]
