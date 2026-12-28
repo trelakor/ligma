@@ -135,14 +135,7 @@ fn show(app: &AppHandle, tab: u32, left: f64, current: String) -> tauri::Result<
     #[cfg(windows)]
     crate::frame::refresh(&window);
     #[cfg(target_os = "macos")]
-    {
-        let ns_window = window.clone();
-        window.run_on_main_thread(move || {
-            if let Ok(ns_window) = ns_window.ns_window() {
-                unsafe { crate::tab_menu::round_corners(ns_window.cast()) };
-            }
-        })?;
-    }
+    crate::tab_menu::round_corners(&window)?;
     let handle = app.clone();
     let picker = window.clone();
     window.on_window_event(move |event| {

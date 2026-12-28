@@ -130,14 +130,7 @@ pub fn show(app: &AppHandle, tab: u32, items: Vec<Item>, extras: Extras, pick: P
     #[cfg(windows)]
     crate::frame::refresh(&window);
     #[cfg(target_os = "macos")]
-    {
-        let ns_window = window.clone();
-        window.run_on_main_thread(move || {
-            if let Ok(ns_window) = ns_window.ns_window() {
-                unsafe { round_corners(ns_window.cast()) };
-            }
-        })?;
-    }
+    round_corners(&window)?;
     let handle = app.clone();
     let menu = window.clone();
     window.on_window_event(move |event| {
@@ -205,7 +198,17 @@ pub fn close(app: &AppHandle) {
 /// Clips a borderless window to Figma's menu radius; AppKit gives it a
 /// matching shadow once it's see-through outside the corners
 #[cfg(target_os = "macos")]
-pub unsafe fn round_corners(ns_window: *mut objc2::runtime::AnyObject) {
+pub fn round_corners(window: &WebviewWindow) -> tauri::Result<()> {
+    let popup = window.clone();
+    window.run_on_main_thread(move || {
+        if let Ok(ns_window) = popup.ns_window() {
+            unsafe { round_native(ns_window.cast()) };
+        }
+    })
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn round_native(ns_window: *mut objc2::runtime::AnyObject) {
     use objc2::runtime::AnyObject;
     use objc2::{class, msg_send};
     let _: () = msg_send![ns_window, setOpaque: false];

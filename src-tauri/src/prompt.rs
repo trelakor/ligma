@@ -136,14 +136,7 @@ fn build(app: &AppHandle, label: &str) -> tauri::Result<()> {
         crate::frame::match_theme(&window);
     }
     #[cfg(target_os = "macos")]
-    {
-        let ns_window = window.clone();
-        window.run_on_main_thread(move || {
-            if let Ok(ns_window) = ns_window.ns_window() {
-                unsafe { crate::tab_menu::round_corners(ns_window.cast()) };
-            }
-        })?;
-    }
+    crate::tab_menu::round_corners(&window)?;
     let label = label.to_owned();
     window.on_window_event(move |event| {
         if let WindowEvent::Destroyed = event {
