@@ -1553,7 +1553,7 @@ fn take_over(ctx: &Ctx, webview: &Webview) {
         let answer = eval_while(webview, "window.__ligmaHook ? window.__ligmaHook.replace(true) : null", Duration::from_secs(30), || !ctx.stop.load(Ordering::SeqCst));
         serde_json::from_str(&answer?).ok()
     };
-    let (answer, kept) = ask_as_listed(&ctx.replaced, webview.clone(), |tab| tab.label() == label, ask);
+    let (answer, kept) = ask_as_listed(&ctx.replaced, webview.clone(), |tab| tab.label() == label, || ctx.stop.load(Ordering::SeqCst), ask);
     // Handed back while the page was asked, which it may only do after
     let mut gone = if kept { Vec::new() } else { vec![webview.clone()] };
     match answer {
@@ -1587,12 +1587,16 @@ fn take_over(ctx: &Ctx, webview: &Webview) {
 
 /// What `ask` answers with `tab` in `list` meanwhile, and whether it's in it
 /// still. The list isn't held as it asks, as a page can take long to answer
-/// and the renderer stopping goes through the list
-fn ask_as_listed<T, R>(list: &Mutex<Vec<T>>, tab: T, is: impl Fn(&T) -> bool, ask: impl FnOnce() -> R) -> (R, bool) {
+/// and the renderer stopping goes through the list. Where that was before
+/// `tab` was in it, it's taken out here, as no one else will
+fn ask_as_listed<T, R>(list: &Mutex<Vec<T>>, tab: T, is: impl Fn(&T) -> bool, stopped: impl Fn() -> bool, ask: impl FnOnce() -> R) -> (R, bool) {
     list.lock().unwrap().push(tab);
     let answer = ask();
-    let kept = list.lock().unwrap().iter().any(is);
-    (answer, kept)
+    let mut list = list.lock().unwrap();
+    if stopped() {
+        list.retain(|tab| !is(tab));
+    }
+    (answer, list.iter().any(is))
 }
 
 /// Webviews whose pages all start with Ligma's hook. WebView2 keeps a script
@@ -3409,9 +3413,12 @@ mod other_tabs {
     fn stopped_while_a_page_is_asked() {
         let list = Mutex::new(vec!["before"]);
         let is = |tab: &&str| *tab == "asked";
-        assert_eq!(ask_as_listed(&list, "asked", is, || list.try_lock().is_ok()), (true, true));
-        let (handed_back, kept) = ask_as_listed(&list, "asked", is, || list.try_lock().map(|mut list| std::mem::take(&mut *list).len()).ok());
+        assert_eq!(ask_as_listed(&list, "asked", is, || false, || list.try_lock().is_ok()), (true, true));
+        let (handed_back, kept) = ask_as_listed(&list, "asked", is, || true, || list.try_lock().map(|mut list| std::mem::take(&mut *list).len()).ok());
         assert_eq!((handed_back, kept), (Some(3), false));
+        // Gone through before it was listed
+        assert_eq!(ask_as_listed(&list, "asked", is, || true, || ()), ((), false));
+        assert!(list.lock().unwrap().is_empty());
     }
 
     /// A page that's busy isn't waited for once another tab's shown
