@@ -199,6 +199,9 @@ Object.defineProperty(page, "navigator", { value: {} });
 const hook = page.__ligmaHook;
 
 const checks = [];
+// What Figma's page would have logged as errors
+const uncaught = [];
+for (const type of ["uncaughtException", "unhandledRejection"]) process.on(type, (error) => uncaught.push(String(error?.stack ?? error).split("\n").slice(0, 2).join(" ")));
 const check = async (name, run) => {
   try {
     checks.push([name, null, (await run()) ?? ""]);
@@ -687,6 +690,228 @@ await check("Show stats times what Figma's renderer draws, and doesn't wake the 
   await shown(20);
   is(await shown(5), 0, "woken once it's gone");
 });
+// Another tab's page with its own page_hook.js, `at` the start of it changed
+// to stand for another version of Figma. What Ligma's sent, and what Figma's
+// worker is
+const anotherTab = async (run, { start = () => {}, ask = true, answer = 204 } = {}) => {
+  const protos = [MessagePort, Worker, ImageBitmap, GPUDevice, GPUTexture, GPUQueue, GPUCommandEncoder, GPURenderPassEncoder, GPUComputePassEncoder, GPURenderBundleEncoder].map(({ prototype }) => [prototype, Object.getOwnPropertyDescriptors(prototype)]);
+  const had = { fetch: page.fetch, requestAnimationFrame: page.requestAnimationFrame, _fullscreen_: page._fullscreen_, __ligmaNative: page.__ligmaNative, listeners: { ...listeners } };
+  const { warn } = console;
+  const tab = { posts: [], toWorker: [], asked: 0, warned: 0, answer };
+  const run1 = (times = 1) => {
+    for (let i = 0; i < times; i++) for (const callback of page.frames.splice(0)) callback((page.document.timeline.currentTime += 8));
+  };
+  tab.rendered = run1;
+  for (const type in listeners) listeners[type] = [];
+  delete page.__ligmaHook;
+  delete page.INITIAL_OPTIONS;
+  delete page.RenderWorkerCanvasCppBindings;
+  MessagePort.prototype.postMessage = (message) => tab.toWorker.push(message);
+  console.warn = () => tab.warned++;
+  page._fullscreen_ = { getViewportInfo: () => info, updateViewportInfo(x, y, w, h, ox, oy, zoom, isZooming, isPanning) {}, onFrame() {} };
+  page.fetch = async (url, { body } = {}) => {
+    const key = String(url).split("/").pop();
+    if (/^f\w+-\d+$/.test(key)) body = new Uint8Array(await body.arrayBuffer());
+    tab.posts.push([key, body]);
+    return { ok: true, status: tab.answer };
+  };
+  try {
+    start(tab);
+    (0, eval)(`(() => {\nconst findSchema = null;\n${hookCode}\n})();`);
+    tab.hook = page.__ligmaHook;
+    tab.port = new MessagePort();
+    let id = 0;
+    tab.post = async (method, params) => {
+      tab.port.postMessage({ jsonrpc: "2.0", id: ++id, method, params });
+      await wait(1);
+      return tab.port.answers?.find((answer) => answer.id === id)?.result;
+    };
+    tab.send = (frame, method = "sendCanvasFrameToRenderWorker") => tab.post(method, { frame });
+    tab.frames = () => tab.posts.filter(([key]) => /^f\w+-\d+$/.test(key)).map(([, body]) => JSON.parse(Buffer.from(body.subarray(4, 4 + new DataView(body.buffer).getUint32(0, true)))));
+    // As Ligma does: asks for frames once there's one, and draws them
+    if (ask) {
+      await tab.send(frame({ updateMode: 0 }));
+      tab.hook.push("/other/");
+      is(tab.hook.replace(true), true, "drawn by Ligma");
+      await tab.send(frame({ updateMode: 0 }));
+      is(tab.frames().length, 1, "frames Ligma got");
+    }
+    return await run(tab);
+  } finally {
+    byId.delete("ligma-native-under");
+    console.warn = warn;
+    for (const [prototype, properties] of protos) Object.defineProperties(prototype, properties);
+    delete page.INITIAL_OPTIONS;
+    delete page.RenderWorkerCanvasCppBindings;
+    for (const type in listeners) delete listeners[type];
+    Object.assign(listeners, had.listeners);
+    delete had.listeners;
+    Object.assign(page, had, { __ligmaHook: hook });
+  }
+};
+// Figma's renderer draws the tab, all of it asked for, and Ligma's told once
+const handedBack = async ({ hook, posts, toWorker, warned, send }, what) => {
+  is([typeof hook.error, hook.replacing, hook.toWorker, hook.pushTo, hook.ready()], ["string", false, true, null, false], `${what}: how it's left`);
+  is([byId.has("ligma-native-under"), posts.filter(([key]) => key === "failed").length, warned], [false, 1, 1], `${what}: canvas left hidden, times Ligma's told, and warnings`);
+  const before = toWorker.length;
+  const whole = frame({ updateMode: 0 });
+  await send(whole);
+  is([toWorker.length - before, toWorker.at(-1).params.frame === whole], [1, true], `${what}: the whole scene to Figma's worker`);
+  is([hook.push("/other/"), hook.replace(true), hook.rest(), hook.toWorker], [false, false, true, true], `${what}: asked for again`);
+};
+await check("frames that aren't as expected have Figma's renderer draw the tab again, from the first or later", async () => {
+  const odd = {
+    "no scene": { renderTreeForest: undefined },
+    "a scene of something else": { renderTreeForest: [new Float32Array(3)] },
+    "no layers": { renderLayers: undefined },
+    "layers of something else": { renderLayers: [] },
+    "no kind": { updateMode: "whole" },
+  };
+  for (const [what, more] of Object.entries(odd)) {
+    await anotherTab(async (tab) => {
+      const one = frame(more);
+      await tab.send(one);
+      is(tab.toWorker.at(-1)?.params.frame === one, true, `${what}: left with Figma's worker`);
+      await handedBack(tab, what);
+    });
+    // Of a version of Figma where all of them are
+    await anotherTab(
+      async ({ send, hook, toWorker }) => {
+        for (let i = 0; i < 3; i++) await send(frame(more));
+        is([toWorker.length, hook.toWorker, hook.ready(), hook.skipped.size], [3, true, false, 0], `${what}, from the first`);
+      },
+      { ask: false },
+    );
+  }
+  await anotherTab(async ({ post, hook, toWorker }) => {
+    await post("sendCanvasFrameToRenderWorker");
+    is([toWorker.length, hook.toWorker], [1, true], "with nothing at all");
+  });
+});
+await check("frames sent by another name, or none, leave Figma's worker all it's sent", async () => {
+  await anotherTab(
+    async ({ send, hook, toWorker }) => {
+      await send(frame({ updateMode: 0 }), "sendFrame");
+      is([toWorker.length, hook.toWorker], [1, true], "by another name");
+    },
+    { ask: false },
+  );
+  const { setTimeout } = page;
+  let due = null;
+  page.setTimeout = (run, ms, ...rest) => (ms === 30000 ? ((due = run), 0) : setTimeout(run, ms, ...rest));
+  try {
+    await anotherTab(
+      async ({ post, hook, toWorker }) => {
+        // One of its fonts isn't as expected either
+        await post("init", { fonts: [null, { family: 1 }, { family: "Inter" }] });
+        is([toWorker.length, hook.toWorker, hook.error], [1, false, null], "as its worker starts");
+        page.document.hidden = true;
+        due();
+        is(hook.toWorker, false, "none come while it's hidden");
+        page.document.hidden = false;
+        due();
+        is([hook.toWorker, hook.error], [true, null], "none come");
+        is(await post("getCanvasPresentedSceneGeneration"), undefined, "Ligma's answer for Figma's worker");
+      },
+      { ask: false },
+    );
+  } finally {
+    Object.assign(page, { setTimeout });
+    page.document.hidden = false;
+  }
+});
+await check("a frame that can't be handed over has the whole scene sent, and Figma's renderer draws if none can for a second", async () => {
+  const { now } = performance;
+  let later = 0;
+  performance.now = () => now.call(performance) + later;
+  try {
+    for (const how of ["in making it", "on its way"]) {
+      await anotherTab(async (tab) => {
+        const { hook, send, frames } = tab;
+        const bad = how === "on its way" ? {} : { get canvasToPixels() { throw new Error("changed"); } };
+        const fail = async (more) => {
+          if (how === "on its way") tab.answer = 500;
+          // Read as it's made, not copied by the test
+          const one = frame(more);
+          if (how !== "on its way") Object.defineProperty(one, "canvasToPixels", Object.getOwnPropertyDescriptor(bad, "canvasToPixels"));
+          const result = await send(one);
+          await wait(2);
+          tab.answer = 204;
+          return result;
+        };
+        // Figma, told a frame wasn't taken, sends the whole scene
+        for (const updateMode of [1, 0]) {
+          let { frameApplied } = await fail({ updateMode });
+          is([hook.error, hook.replacing], [null, true], `${how}: after one`);
+          if (frameApplied) ({ frameApplied } = await send(frame()));
+          is(frameApplied, false, `${how}: whether it's asked for`);
+          await send(frame({ updateMode: 0 }));
+          is([hook.wantFull, frames().at(-1).mode], [false, 0], `${how}: the whole scene`);
+        }
+        for (let i = 0; i < 6; i++) await fail();
+        is(hook.error, null, `${how}: after a few in a moment`);
+        later += 1100;
+        await fail();
+        await handedBack(tab, how);
+      });
+    }
+  } finally {
+    delete performance.now;
+  }
+});
+await check("with Figma's app, its bindings or its settings gone or changed, frames still come as they are", async () => {
+  const changed = {
+    "no app": () => delete page._fullscreen_,
+    "an app without its view": () => (page._fullscreen_ = {}),
+    "a view of something else": () => (page._fullscreen_.getViewportInfo = () => ({ left: 0, top: 0, zoom: 1 })),
+    "a view that can't be read": () => (page._fullscreen_.getViewportInfo = () => { throw new Error("changed"); }),
+    "an app that can't be changed": () => Object.freeze(page._fullscreen_),
+    "no settings": () => (page.__ligmaNative = { settings() { throw new Error("changed"); }, guides() { throw new Error("changed"); } }),
+    "nothing of page.js": () => delete page.__ligmaNative,
+    "bindings that fail": () => (page.RenderWorkerCanvasCppBindings = { requestFullFrameAfterTransportFailure() { throw new Error("changed"); } }),
+  };
+  for (const [what, start] of Object.entries(changed)) {
+    await anotherTab(async (tab) => {
+      const { hook, send, frames, rendered } = tab;
+      start();
+      hook.resync();
+      const first = await send(frame());
+      // Not one it asks for again from bindings it hasn't
+      is(first.frameApplied, false, `${what}: a frame turned down for the whole scene`);
+      await send(frame({ updateMode: 0 }));
+      for (let i = 0; i < 5; i++) await send(frame()), rendered(2);
+      is([hook.error, frames().length, frames().map(({ seq }) => seq).join()], [null, 8, "1,2,3,4,5,6,7,8"], what);
+    });
+  }
+  let asked = 0;
+  await anotherTab(async ({ hook, send }) => {
+    page.RenderWorkerCanvasCppBindings = { requestFullFrameAfterTransportFailure: () => asked++ };
+    hook.resync();
+    is([asked, (await send(frame())).frameApplied], [1, true], "as Figma is, it's asked for the whole scene and no frame's turned down");
+  });
+});
+await check("frames that come twice, out of order or of 60 MB get to Ligma as they came", async () => {
+  await anotherTab(async ({ send, frames, hook, posts }) => {
+    const [one, two] = [frame(), frame()];
+    for (const each of [two, one, one, two]) is((await send(each)).frameApplied, true, "taken");
+    is([frames().length, hook.error], [5, null], "all of them");
+    const whole = frame({ updateMode: 0, renderTreeForest: Array.from({ length: 60 }, () => new Uint8Array(1 << 20)) });
+    is((await send(whole)).frameApplied, true, "a large one");
+    is([frames().at(-1).mode, posts.at(-1)[1].length > 60 << 20, hook.error], [0, true, null], "as it came");
+  });
+});
+await check("memory the browser takes back has frames come as requests", async () => {
+  await anotherTab(async ({ send, frames, hook, rendered }) => {
+    const buffer = new ArrayBuffer(65536 + 64);
+    tell("sharedbufferreceived", { additionalData: { ligmaFrames: true }, getBuffer: () => buffer });
+    await send(frame());
+    is([frames().length, new Float64Array(buffer, 0, 1)[0] > 0], [1, true], "through the memory");
+    structuredClone(buffer, { transfer: [buffer] });
+    rendered(3);
+    await send(frame());
+    is([frames().length, hook.error], [2, null], "as a request");
+  });
+});
 // What each frame costs the page by what's going on, with layout guides shown,
 // as they are at first: reads of Figma's plugin API and the layers it makes for
 // them, both slow, searches and layouts, bytes copied and made, and time.
@@ -883,7 +1108,7 @@ await check("no frames are handed over once Ligma's given up, by what it has eve
   (0, eval)(script);
   window.__ligmaHook = hook;
 });
-await check("nothing went wrong", async () => is(hook.error, null, "the hook's error"));
+await check("nothing went wrong", async () => is([hook.error, uncaught], [null, []], "the hook's error, and the page's"));
 
 const failed = checks.filter(([, error]) => error).length;
 for (const [name, error, said] of checks) console.log(`${error ? "FAILED" : "passed"}  ${name}${error ? `\n        ${error}` : said ? ` (${said})` : ""}`);

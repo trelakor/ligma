@@ -273,6 +273,10 @@ fn start_pushing(webview: &Webview) -> bool {
                     frames().sample(&tab, body);
                 } else if key == "wake" {
                     wake_reader(&tab);
+                } else if key == "failed" {
+                    log::warn!("native renderer: {tab} can't hand over frames: {}", String::from_utf8_lossy(&body[..body.len().min(200)]));
+                    frames().failed.lock().unwrap().push(tab.clone());
+                    frames().tell();
                 } else if key == "octaves" {
                     frames().seeded.lock().unwrap().push(body);
                     frames().tell();
@@ -326,6 +330,9 @@ struct Frames {
     seeds: Mutex<Vec<i32>>,
     /// Octaves the tab worked out, by seed, as it sent them
     seeded: Mutex<Vec<Vec<u8>>>,
+    /// Tabs whose page gave up on handing them over, as Figma sent what's not
+    /// as expected (see `giveUp` in page_hook.js): Figma's renderer draws them
+    failed: Mutex<Vec<String>>,
     /// There's something else for the thread that takes them
     told: AtomicBool,
 }
@@ -397,9 +404,43 @@ fn use_schema(bytes: &[u8]) {
     }
 }
 
-/// Times in a row Figma's whole scene is asked for again before Figma's
-/// renderer is left to draw the tab
+/// Times Figma's whole scene is asked for as a frame couldn't be read or
+/// applied, each within `CALM` of the one before, before Figma's renderer is
+/// left to draw the tab. Over `FAILING` at least, as the schema of the Figma
+/// build running may be yet to come
 const TREE_FAILURES: u32 = 4;
+const CALM: Duration = Duration::from_secs(30);
+const FAILING: Duration = Duration::from_secs(10);
+
+/// How often in a row the scene had to be asked for again
+#[derive(Default)]
+struct Resyncs {
+    failed: bool,
+    times: u32,
+    /// When the first and the last of them were
+    over: Option<(Instant, Instant)>,
+}
+
+impl Resyncs {
+    /// The whole scene's about to be asked for, `now`. True if Figma's
+    /// renderer is to draw the tab instead, as what came since the times
+    /// before couldn't be read or applied either
+    fn given_up(&mut self, now: Instant) -> bool {
+        if !std::mem::take(&mut self.failed) {
+            return false;
+        }
+        let since = match self.over {
+            Some((first, last)) if now.duration_since(last) <= CALM => first,
+            _ => {
+                self.times = 0;
+                now
+            }
+        };
+        self.times += 1;
+        self.over = Some((since, now));
+        self.times > TREE_FAILURES && now.duration_since(since) >= FAILING
+    }
+}
 
 /// Passes the current tab's frames to the render thread in the order Figma
 /// sent them, starting from a whole scene. A frame missing, or one the render
@@ -440,7 +481,9 @@ fn take_frames(ctx: Arc<Ctx>) {
     let mut tabs: HashMap<String, Tab> = HashMap::new();
     let mut drawn: Option<String> = None;
     let mut asked: Option<Instant> = None;
-    let mut resyncs = 0u32;
+    let mut resyncs = Resyncs::default();
+    // Said before the renderer was off, of pages that have loaded again since
+    frames().failed.lock().unwrap().clear();
     // Whether something's waited for that isn't told of
     let mut waits = true;
     while !ctx.stop.load(Ordering::Relaxed) {
@@ -463,6 +506,7 @@ fn take_frames(ctx: Arc<Ctx>) {
                 Ok(frame) => frame,
                 Err(error) => {
                     log::warn!("native renderer: a frame couldn't be read: {error}");
+                    resyncs.failed |= Some(&from) == tab.as_ref();
                     continue;
                 }
             };
@@ -486,7 +530,15 @@ fn take_frames(ctx: Arc<Ctx>) {
         if let Some(record) = record.as_mut() {
             record.flush();
         }
-        let Some(tab) = tab else {
+        let failed = std::mem::take(&mut *frames().failed.lock().unwrap());
+        for label in failed.iter().filter(|label| parked.contains(label)) {
+            release_tab(&ctx, label, false);
+        }
+        let failed = tab.as_ref().is_some_and(|tab| failed.contains(tab));
+        if failed {
+            give_up("What Figma sends isn't as expected");
+        }
+        let Some(tab) = tab.filter(|_| !failed) else {
             drawn = None;
             continue;
         };
@@ -497,11 +549,12 @@ fn take_frames(ctx: Arc<Ctx>) {
         }
         if ctx.hub.tree_failures.swap(0, Ordering::Relaxed) > 0 {
             state.next = None;
-            resyncs += 1;
+            resyncs.failed = true;
         }
         if RESCHEMA.swap(false, Ordering::Relaxed) {
             state.next = None;
             asked = None;
+            resyncs = Resyncs::default();
         }
         if state.next.is_none() {
             // Starts from the first whole scene
@@ -515,11 +568,11 @@ fn take_frames(ctx: Arc<Ctx>) {
                     state.pending.clear();
                     if asked.is_none_or(|at| at.elapsed() > Duration::from_millis(1000)) {
                         asked = Some(Instant::now());
-                        if resyncs > TREE_FAILURES {
+                        if resyncs.given_up(Instant::now()) {
                             // Not as expected, so Figma's renderer keeps
                             // drawing the tab
                             give_up("Figma's render tree couldn't be followed");
-                            resyncs = 0;
+                            resyncs = Resyncs::default();
                         } else if let Some(webview) = current(&ctx) {
                             let _ = webview.eval("window.__ligmaHook?.resync(); dispatchEvent(new Event('resize'))");
                         }
@@ -554,9 +607,6 @@ fn take_frames(ctx: Arc<Ctx>) {
             let Some(frame) = state.pending.remove(&seq) else { break };
             state.next = Some(seq + 1);
             state.gap = None;
-            if frame.header.mode == 0 {
-                resyncs = resyncs.saturating_sub(1);
-            }
             let shown = seq <= state.ahead;
             pass_on(&ctx, &mut state.overlay, frame, state.since, shown);
         }
@@ -4146,6 +4196,27 @@ mod small_copies {
         let at = decoded.as_ptr() as usize;
         let image = premultiplied(decoded).unwrap();
         assert_eq!(image.peek_pixels().unwrap().addr() as usize, at, "copied to hand it to Skia");
+    }
+
+    /// Figma's renderer draws a tab whose scenes can't be read one after the
+    /// other, however many come whole in between, and none that has one now
+    /// and then, or that's only slow to send the scene
+    #[test]
+    fn unreadable_scenes_given_up() {
+        let start = Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let after = |every: u64, failed: fn(u64) -> bool| {
+            let mut resyncs = Resyncs::default();
+            (0..2000).step_by(every as usize).find(|&seconds| {
+                resyncs.failed |= failed(seconds);
+                resyncs.given_up(at(seconds))
+            })
+        };
+        assert_eq!(after(1, |_| true), Some(10), "each second's");
+        assert_eq!(after(8, |_| true), Some(32), "each of a large file's");
+        assert_eq!(after(1, |seconds| seconds < 5), None, "till the schema's there");
+        assert_eq!(after(40, |_| true), None, "one now and then");
+        assert_eq!(after(1, |_| false), None, "none, but slow to come");
     }
 
     /// Asked for while it's being fetched, an image waits for that, and is

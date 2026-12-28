@@ -54,6 +54,7 @@
     askedFull: false,
     // Frames turned down for it, as Figma couldn't be asked
     turnedDown: 0,
+    // Why Figma's renderer draws the tab till it loads again (`giveUp`)
     error: null,
     // Memory Ligma shares with the page (see page.js)
     shared: null,
@@ -177,6 +178,39 @@
     worker(true);
     wantWhole();
   };
+  // What Figma sends isn't as expected, as after it's changed, so its own
+  // renderer draws the tab from here on, till it loads again. Whatever Ligma
+  // was at is undone as it is when it's Ligma that hands it back, and Ligma's
+  // told, as nothing more comes
+  function giveUp(why) {
+    if (hook.error) return;
+    hook.error = String(why);
+    console.warn(`Ligma: Figma's renderer draws this tab, as what it sends isn't as expected: ${hook.error}`);
+    const to = hook.pushTo;
+    hook.pushTo = null;
+    hook.resting = false;
+    clearTimeout(handBack);
+    clearTimeout(unasked);
+    if (hook.replacing) {
+      hook.replacing = false;
+      under(false);
+    }
+    handBackNow();
+    dispatchEvent(new Event("resize"));
+    if (to) fetch(location.origin + to + "failed", { method: "POST", body: hook.error, cache: "no-store", credentials: "omit" }).catch(() => {});
+  }
+  // A frame that couldn't be handed over: the whole scene's sent for it. Given
+  // up on once `LOST` in a row can't, over a second or more, as frames of a
+  // moment may all fail for one reason
+  const LOST = 3;
+  const LOST_FOR = 1000;
+  const lost = { frames: 0, since: 0 };
+  function lostFrame(why) {
+    if (!lost.frames++) lost.since = performance.now();
+    if (lost.frames >= LOST && performance.now() - lost.since >= LOST_FOR) giveUp(why);
+    else wantWhole();
+  }
+
   // Figma draws the tab should Ligma not ask for its frames, as when it
   // couldn't start. Not while it's hidden, as Ligma asks for a tab's frames
   // once it's shown: till then neither renderer draws it
@@ -187,6 +221,18 @@
       if (document.hidden) document.addEventListener("visibilitychange", handBackUnasked, { once: true });
       else handBackNow();
     }, HAND_BACK);
+  };
+  // With its worker started but no frame sent by this long after, Figma may
+  // draw some other way, so its worker's no longer kept from what Figma hands
+  // it, till Ligma asks for frames. While the tab's hidden none are due
+  const NO_FRAMES = 30000;
+  const framesDue = () => {
+    clearTimeout(unasked);
+    unasked = setTimeout(() => {
+      if (hook.frames || hook.toWorker) return;
+      if (document.hidden) document.addEventListener("visibilitychange", framesDue, { once: true });
+      else worker(true);
+    }, NO_FRAMES);
   };
 
   // Figma's threaded renderer, behind a gate it reads once as it starts
@@ -301,9 +347,11 @@
   // Figma talks to its worker in JSON-RPC over a MessagePort
   const post = MessagePort.prototype.postMessage;
   MessagePort.prototype.postMessage = function (message) {
+    let method;
     try {
-      const method = message?.method;
+      method = message?.method;
       if (method === "init" && Array.isArray(message.params?.fonts)) {
+        if (!hook.frames && !hook.toWorker) framesDue();
         hook.fonts = message.params.fonts;
         sendFonts();
         sendSchema();
@@ -320,19 +368,22 @@
           reply(this, message, {});
           return;
         }
-      } else if (method === "getCanvasPresentedSceneGeneration" && !hook.toWorker) {
+      } else if (method === "getCanvasPresentedSceneGeneration" && !hook.toWorker && lastTaken) {
         // Asked after Figma's worker restarts or a frame isn't taken, as
         // when Ligma asks for the whole scene, till what's shown has caught
         // up with what was taken, or Figma restarts its worker again. While
         // Ligma takes the frames, it's what shows them
-        reply(this, message, lastTaken?.generation ?? "0");
+        reply(this, message, lastTaken.generation);
         return;
       } else if (method === "sampleColorRegionFromRenderTree" && hook.pushTo && !hook.toWorker) {
         sample(this, message);
         return;
+      } else if (method && !hook.toWorker && message.params?.frame?.renderTreeForest) {
+        giveUp(`frames come as ${method}`);
       }
     } catch (error) {
-      hook.error = String(error);
+      // Figma's worker gets what's passed on, and with it all it needs
+      if (method === "sendCanvasFrameToRenderWorker") giveUp(error);
     }
     return post.apply(this, arguments);
   };
@@ -347,8 +398,8 @@
     const f = message.params.frame;
     const taken = hook.toWorker || !turnDown(message.params);
     if (taken) lastTaken = { revision: String(f.transportRevision ?? "0"), generation: String(f.sceneGeneration ?? "0") };
-    // A whole scene, asked for or not, is what's wanted
-    if (!taken || f.updateMode === 0) hadWhole();
+    // A whole scene, asked for or not, is what's wanted, but for one lost
+    if (!taken || (f.updateMode === 0 && !lost.frames)) hadWhole();
     const last = lastTaken ?? { revision: "0", generation: "0" };
     const result = {
       frameApplied: taken,
@@ -365,13 +416,7 @@
   }
   function reply(port, message, result) {
     const data = { jsonrpc: "2.0", id: message.id, result };
-    queueMicrotask(() => {
-      try {
-        port.dispatchEvent(new MessageEvent("message", { data }));
-      } catch (error) {
-        hook.error = String(error);
-      }
-    });
+    queueMicrotask(() => port.dispatchEvent(new MessageEvent("message", { data })));
   }
 
   // The eyedropper asks Figma's worker for the pixels around the pointer,
@@ -383,6 +428,8 @@
   let sampled = 0;
   let unsampled = [];
   function sample(port, message) {
+    const { canvasSpacePosition, viewportSpacePosition } = message.params?.input ?? {};
+    if (!canvasSpacePosition || !viewportSpacePosition) return reply(port, message, { pixels: new ArrayBuffer(0), width: 0, height: 0 });
     unsampled.push({ port, message });
     if (!sampling) askSample();
   }
@@ -426,7 +473,7 @@
     if (f.updateMode === 0) opened = performance.now();
     if (length < 16384 || performance.now() - opened > OPENING) return;
     clearTimeout(settling);
-    settling = setTimeout(askBounds, SETTLED);
+    settling = setTimeout(() => askBounds().catch(() => {}), SETTLED);
     sceneGraph();
   }
   // What's read of Figma's own modules, here and in page.js, which comes too
@@ -514,7 +561,7 @@
   function frame(params) {
     const f = params?.frame;
     if (!looksLikeFrame(f)) {
-      if (hook.replacing) hook.error = "unexpected frame";
+      if (!hook.toWorker || hook.pushTo) giveUp("unexpected frame");
       return false;
     }
     hook.frames++;
@@ -524,13 +571,17 @@
     }
     const length = forestLength(f.renderTreeForest);
     const edited = changes(f, length);
-    if (!hook.toWorker) loading(f, length);
+    if (!hook.toWorker) {
+      try {
+        loading(f, length);
+      } catch {}
+    }
     if (!hook.panels?.dragging && edited) edits++;
     if (hook.pushTo) {
       try {
         send(f, edited);
       } catch (error) {
-        hook.error = String(error);
+        lostFrame(error);
       }
     }
     if (!hook.toWorker) {
@@ -561,7 +612,8 @@
   const fontsSent = new Set();
   function sendFonts() {
     if (!hook.fonts || !hook.pushTo) return;
-    for (const { family, url } of hook.fonts) {
+    for (const font of hook.fonts) {
+      const { family, url } = font ?? {};
       if (typeof url !== "string" || typeof family !== "string" || fontsSent.has(family)) continue;
       fontsSent.add(family);
       fetch(url)
@@ -761,9 +813,10 @@ onmessage = async (event) => {
     const dpr = f.devicePixelRatio ?? devicePixelRatio;
     const ui = f.uiCommands instanceof Uint8Array ? f.uiCommands : new Uint8Array(0);
     const color = f.backgroundColor ?? {};
-    const settings = window.__ligmaNative?.settings?.() ?? null;
+    let settings = null;
     let guides;
     try {
+      settings = window.__ligmaNative?.settings?.() ?? null;
       const { scale = 1, offset } = f.canvasToPixels ?? {};
       guides = window.__ligmaNative?.guides?.([-(offset?.x ?? 0) / scale, -(offset?.y ?? 0) / scale, (whole[2] * dpr) / scale, (whole[3] * dpr) / scale], edited || f.canvasRootNodeId !== canvasRoot, f.updateMode === 0);
       canvasRoot = f.canvasRootNodeId;
@@ -815,14 +868,20 @@ onmessage = async (event) => {
     const chunks = [header, ...forestParts(f.renderTreeForest), ui];
     hook.sent++;
     if (ring(chunks)) {
-      sentFrame(seq, viewOf(f, whole, dpr));
+      lost.frames = 0;
+      // Handed over by now, whatever comes of this
+      try {
+        sentFrame(seq, viewOf(f, whole, dpr));
+      } catch {}
       return;
     }
     fetch(location.origin + hook.pushTo + `f${session}-${seq}`, { method: "POST", body: new Blob(chunks), cache: "no-store", credentials: "omit" })
       .then((response) => {
         if (response.status !== 204) throw new Error(`${response.status}`);
+        lost.frames = 0;
       })
-      .catch(() => wantWhole());
+      // Those on their way as it's let go of aren't lost
+      .catch((error) => hook.pushTo && lostFrame(error));
   }
 
   // What Figma puts over the canvas as HTML, comment pins, cursors and the
@@ -840,10 +899,14 @@ onmessage = async (event) => {
   //
   // The view Figma's interface was last told of: the canvas's part of the
   // page, the point of the canvas in the middle of it and the zoom. A new
-  // object each time it's told
+  // object each time it's told. Null where it's not as expected, as no frame
+  // would ever be found at it, and Ligma would hold each for it
+  const PLACED = ["x", "y", "width", "height", "offsetX", "offsetY", "zoomScale"];
   const told = () => {
     try {
-      return window._fullscreen_?.getViewportInfo?.() ?? null;
+      const info = window._fullscreen_?.getViewportInfo?.();
+      for (const name of PLACED) if (typeof info[name] !== "number") return null;
+      return info;
     } catch {
       return null;
     }
@@ -925,9 +988,9 @@ onmessage = async (event) => {
       tell.call(app, info.x, info.y, info.width, info.height, view.x, view.y, zoom, info.isZooming, info.isPanning);
       led = view;
       ledTo = told();
-    } catch (error) {
+    } catch {
+      // Told by Figma alone, as late as it does
       tell = null;
-      hook.error = String(error);
     }
   }
 
@@ -1074,6 +1137,9 @@ onmessage = async (event) => {
   for (const type of ["pointermove", "pointerdown", "wheel", "keydown"]) addEventListener(type, wake, { capture: true, passive: true });
   function ring(chunks, flags = 0) {
     if (!shared || (ringRest && performance.now() < ringRest)) return false;
+    // Taken back by the browser
+    if (!shared.positions.length) shared = null;
+    if (!shared) return false;
     wake();
     const { positions, bytes, view, capacity } = shared;
     let length = 0;
@@ -3137,7 +3203,7 @@ onmessage = async (event) => {
       manager.restartWorker();
       hook.freshWorkers = (hook.freshWorkers ?? 0) + 1;
     } catch (error) {
-      hook.error = String(error);
+      console.warn(`Ligma: Figma's canvas worker couldn't be started anew: ${error}`);
     }
     // Figma puts a new canvas in for the new worker
     if (hook.replacing) under(true);
@@ -3188,6 +3254,7 @@ onmessage = async (event) => {
   // reads the page another way
   let handBack = 0;
   hook.push = (path, traced = false) => {
+    if (hook.error) return !path;
     try {
       if (traced && !tracing) trace();
     } catch {}
@@ -3210,6 +3277,7 @@ onmessage = async (event) => {
   // free what it holds. Shown again, Ligma asks for its frames (`push`)
   // and draws it from the whole scene Figma then sends
   hook.rest = () => {
+    if (hook.error) return true;
     clearTimeout(handBack);
     clearTimeout(unasked);
     hook.pushTo = null;
