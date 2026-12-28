@@ -932,7 +932,8 @@
     };
   };
 
-  const WORKER = [
+  // Put together as the worker starts, as most tabs never need one
+  const workerCode = () => [
     `const renderer = ${renderer};`,
     `const prepare = ${prepare};`,
     `const encode = ${encode};`,
@@ -972,7 +973,7 @@
         resolve(null);
       };
       try {
-        started = new Worker(URL.createObjectURL(new Blob([WORKER], { type: "text/javascript" })));
+        started = new Worker(URL.createObjectURL(new Blob([workerCode()], { type: "text/javascript" })));
         const late = setTimeout(stop, 3000);
         started.onmessage = ({ data }) => {
           if ("ready" in data) {

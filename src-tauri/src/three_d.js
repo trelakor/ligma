@@ -1889,10 +1889,13 @@
 
   // ---------- The renderer ----------
 
+  // The shaders' code, each put together as it's compiled, as most tabs
+  // never show a model
+
   // Noise for clay, the same in the vertex shader, which moves its surface,
   // as in the fragment shader, which shades it. Its broad lumps go from 0
   // to 1
-  const NOISE = `
+  const NOISE = () => `
     float hash3(vec3 p) {
       p = fract(p * 0.3183099 + 0.1);
       p *= 17.0;
@@ -1917,7 +1920,7 @@
     vec3 warpAt(vec3 p) {
       return vec3(lumpsAt(p), lumpsAt(p + vec3(17.3, 3.1, 9.7)), lumpsAt(p + vec3(5.9, 23.4, 13.1))) - 0.5;
     }`;
-  const VERTEX = `#version 300 es
+  const VERTEX = () => `#version 300 es
     in vec3 position;
     in vec3 normal;
     in vec2 uv;
@@ -1934,7 +1937,7 @@
     out vec2 vUv;
     out vec4 vColor;
     out vec3 vLocal;
-    ${NOISE}
+    ${NOISE()}
     void main() {
       vLocal = position;
       vec3 moved = position;
@@ -1957,7 +1960,7 @@
   // Points spread evenly over a disc, turned a different way at each pixel,
   // for soft shadows without bands
   const DISK = [[-0.613, 0.617], [0.17, -0.04], [-0.299, -0.792], [0.646, 0.494], [-0.651, -0.212], [0.421, 0.028], [0.193, 0.966], [-0.193, 0.317], [0.791, -0.597], [-0.947, 0.14], [0.304, -0.428], [-0.033, -0.33], [0.94, 0.18], [-0.48, 0.21], [0.08, 0.56], [-0.11, -0.97]];
-  const FRAGMENT = `#version 300 es
+  const FRAGMENT = () => `#version 300 es
     precision highp float;
     precision highp int;
     precision highp sampler2D;
@@ -2011,7 +2014,7 @@
     uniform float shadowTint;
     uniform float pattern;
     uniform float clayGloss;
-    ${NOISE}
+    ${NOISE()}
     // Clay's surface: broad lumps where it was pressed and rolled, here
     // and there a fingerprint, its ridges in rings round its own middle,
     // and a fine grain. The finest fade out where they'd be smaller than
@@ -2496,7 +2499,7 @@
     }`;
   // Depth only, for shadows and ambient occlusion, cut out where the part
   // is clear when `limit` is 0 or more
-  const DEPTH_FRAGMENT = `#version 300 es
+  const DEPTH_FRAGMENT = () => `#version 300 es
     precision mediump float;
     in vec2 vUv;
     in vec4 vColor;
@@ -2512,7 +2515,7 @@
     }`;
   // The model's normals, facing the camera, and how near it is, for the
   // edge light
-  const NORMAL_FRAGMENT = `#version 300 es
+  const NORMAL_FRAGMENT = () => `#version 300 es
     precision highp float;
     in vec3 vPosition;
     in vec3 vNormal;
@@ -2526,7 +2529,7 @@
   // The edge light: bright only along the model's ridges, creases and
   // outline, where its normals turn sharply or it ends, not across its
   // faces, as a thin bright line round every edge
-  const EDGE_FRAGMENT = `#version 300 es
+  const EDGE_FRAGMENT = () => `#version 300 es
     precision highp float;
     uniform sampler2D scene;
     uniform sampler2D normals;
@@ -2586,7 +2589,7 @@
     }`;
   // After the model's drawn: a triangle over the whole frame, for the glow
   // and for the image read back
-  const POST_VERTEX = `#version 300 es
+  const POST_VERTEX = () => `#version 300 es
     out vec2 uv;
     void main() {
       vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
@@ -2595,7 +2598,7 @@
     }`;
   // Half the size, a 4 × 4 box each, keeping only what's bright the first
   // time
-  const DOWN_FRAGMENT = `#version 300 es
+  const DOWN_FRAGMENT = () => `#version 300 es
     precision highp float;
     in vec2 uv;
     uniform sampler2D source;
@@ -2611,7 +2614,7 @@
       outColor = c;
     }`;
   // Twice the size, spread by a tent, added to the level above
-  const UP_FRAGMENT = `#version 300 es
+  const UP_FRAGMENT = () => `#version 300 es
     precision highp float;
     in vec2 uv;
     uniform sampler2D source;
@@ -2626,7 +2629,7 @@
   // The image as it's read back: each pixel the mean of the factor ×
   // factor drawn for it, with the glow, top row first and straight, as
   // ImageData takes them, so nothing's left to do to it after
-  const COMPOSITE_FRAGMENT = `#version 300 es
+  const COMPOSITE_FRAGMENT = () => `#version 300 es
     precision highp float;
     uniform sampler2D scene;
     uniform sampler2D bloom;
@@ -2731,8 +2734,8 @@
       };
       const link = (fragment, vertex = VERTEX) => {
         const made = gl.createProgram();
-        gl.attachShader(made, shader(gl.VERTEX_SHADER, vertex));
-        gl.attachShader(made, shader(gl.FRAGMENT_SHADER, fragment));
+        gl.attachShader(made, shader(gl.VERTEX_SHADER, vertex()));
+        gl.attachShader(made, shader(gl.FRAGMENT_SHADER, fragment()));
         gl.bindAttribLocation(made, 0, "position");
         gl.bindAttribLocation(made, 1, "normal");
         gl.bindAttribLocation(made, 2, "uv");
