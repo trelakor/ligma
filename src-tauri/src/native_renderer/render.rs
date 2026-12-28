@@ -1,11 +1,10 @@
-//! The render thread: Skia on D3D12, drawing the mirrored scene for the
-//! native renderer's window as Figma's viewport moves. Each frame it composes
-//! the view whole from what it's drawn, all of it as of the same frame of
-//! Figma's render tree, and hands that to the present thread (see
-//! present.rs), which shows it as it is
+//! The render thread: Vello, and Skia where Vello can't, drawing Figma's
+//! render tree as its viewport moves. Each frame it composes the view whole
+//! from what it's drawn, all of it as of the same frame of the tree, and
+//! hands that to the present thread (see present.rs), which shows it as it is
 //!
-//! The page is cut into units, its top-level layers and each layer right in
-//! a section, and each unit is recorded once as a Skia picture for a zoom
+//! The page is cut into units (see `Tree::units`). Where Skia draws, each
+//! unit is recorded once as a picture for a zoom
 //! level (a power of two), which sets its level of detail. The view is drawn
 //! in tiles of 512 pixels at its exact zoom, each the pictures over it
 //! played back 4 times bigger each way without anti-aliasing and averaged
@@ -515,10 +514,9 @@ pub(super) fn trace(line: impl FnOnce() -> String) {
 }
 
 struct Unit {
+    /// Its key in Figma's render tree, or that of one before that draws the
+    /// same
     slot: usize,
-    /// A section's own drawing, without what's in it, or, for a mask in a
-    /// section, the section's children from it on, which it masks
-    section: bool,
     bounds: Rect,
     /// Has a node in it drawn as Figma renders it, which its exact tiles
     /// want at their exact zoom
@@ -526,8 +524,7 @@ struct Unit {
     /// Drawn the same alone as over what's drawn before it, so it can be
     /// drawn once into an image of its own (see `Painter::drawn`)
     alone: bool,
-    /// Of Figma's render tree, where `slot` is the unit's key
-    place: Option<Place>,
+    place: Place,
     /// Draws other than over what's under it, see `TreeUnit::blends`
     blends: bool,
     /// The page's color may show in it
@@ -2405,12 +2402,12 @@ pub struct Painter {
     /// Where there's anything drawn, in units, all `units` cover
     content: Option<Rect>,
     /// By unit, zoom level and whether edges are anti-aliased
-    pictures: IdMap<(usize, bool, i32, bool), Recorded>,
+    pictures: IdMap<(usize, i32, bool), Recorded>,
     /// The images of units whose pictures were let go of, as the view zoomed
     /// or an image of theirs came, and the zoom those were for, till they're
     /// recorded again: with nothing saying they're in view, they were made
     /// small past the budget only to be asked for again, without end
-    unrecorded: IdMap<(usize, bool), (f32, Vec<(String, f64)>)>,
+    unrecorded: IdMap<usize, (f32, Vec<(String, f64)>)>,
     images: Images,
     /// Widths images were asked for at
     asked: HashMap<String, f64>,
@@ -2453,7 +2450,7 @@ pub struct Painter {
     made: u64,
     /// Units drawn into images of their own, by unit, picture level, whether
     /// anti-aliased and scale (as bits), and the bytes they take
-    rasters: IdMap<(usize, bool, i32, bool, u32), Raster>,
+    rasters: IdMap<(usize, i32, bool, u32), Raster>,
     raster_bytes: usize,
     rasters_off: bool,
     /// Draws the whole view (see vello.rs) once it's started, unless
@@ -2573,7 +2570,7 @@ pub struct Painter {
     vello_again: Option<Instant>,
     /// Images units drew with when Vello last drew them, and where, and at
     /// what pixels a unit, by unit, as pictures keep them
-    vello_uses: IdMap<(usize, bool), (f32, Vec<(String, f64, Rect)>)>,
+    vello_uses: IdMap<usize, (f32, Vec<(String, f64, Rect)>)>,
     /// How wide Vello showed each image it drew since images were last
     /// fitted, the widest
     vello_shown: HashMap<String, f32>,
@@ -2586,7 +2583,7 @@ pub struct Painter {
     /// Whether there was more to draw as it last looked
     unfinished: bool,
     /// Units encoded for Vello, by unit and level, see `Encoded`
-    fragments: IdMap<(usize, bool, i32), Encoded>,
+    fragments: IdMap<(usize, i32), Encoded>,
     /// When fragments unused for `FRAGMENTS_KEPT` were last let go
     swept: Instant,
     /// Images of units made for the tile or view being drawn
@@ -2732,7 +2729,7 @@ pub struct Painter {
     park: bool,
     /// Units drawn small at powers of two, on pages of their own, for the
     /// view while it moves: by unit and power
-    thumbs: IdMap<(usize, bool, i32), Thumb>,
+    thumbs: IdMap<(usize, i32), Thumb>,
     thumb_pages: Vec<ThumbPage>,
     thumbs_made: usize,
     /// Thumbs are being made ahead, and there's no room left for them
@@ -2855,18 +2852,18 @@ pub struct Painter {
     /// drawn again once it comes, and the least and the most zoom any was
     /// drawn at since it last did that it bigger would have drawn otherwise,
     /// or infinity and none
-    image_units: HashMap<String, HashMap<(usize, bool), (f32, f32)>>,
+    image_units: HashMap<String, HashMap<usize, (f32, f32)>>,
     /// Units drawn with images that have come sharper since, by the least
     /// and the most zoom drawn again for them: what's further out had them
     /// big enough, as did what's closer, before they were made smaller
-    sharper_from: super::rt::IdMap<(usize, bool), (f32, f32)>,
+    sharper_from: super::rt::IdMap<usize, (f32, f32)>,
     /// Counts up for a unit when what it draws changes but what it is
     /// doesn't, as when an image it drew comes
-    versions: super::rt::IdMap<(usize, bool), u64>,
+    versions: super::rt::IdMap<usize, u64>,
     /// Counts up for a unit when an image it drew comes sharper: what's
     /// drawn of it is out of date for tiles, but thumbs, which are drawn
     /// small anyway, show the same thing
-    sharpened: super::rt::IdMap<(usize, bool), u64>,
+    sharpened: super::rt::IdMap<usize, u64>,
     version_next: u64,
     /// Changes with units or their versions, so `check` knows when to look
     revision: u64,
@@ -2877,12 +2874,12 @@ pub struct Painter {
     /// Units whose version changed since the last check, which is all that
     /// changed unless `units_rebuilt`, and where each unit's mark is in
     /// `checked`
-    touched: Vec<(usize, bool)>,
+    touched: Vec<usize>,
     /// Of those, the ones that changed only as photos they drew without came,
     /// and those that changed otherwise too, which aren't
-    photos_came: super::rt::IdMap<(usize, bool), bool>,
+    photos_came: super::rt::IdMap<usize, bool>,
     units_rebuilt: bool,
-    checked_at: super::rt::IdMap<(usize, bool), usize>,
+    checked_at: super::rt::IdMap<usize, usize>,
     /// Whether `pictures`, `thumbs`, `rasters`, `image_units`, `versions`
     /// or `sharpened` may hold slots no unit has, since `settle_units` last
     /// let go of those. Only units going and `bump` put them there, as all
@@ -2900,10 +2897,10 @@ pub struct Painter {
     maker: Option<Maker>,
 }
 
-/// A unit as `check` knows it: its slot and section, bounds as bits, a
-/// hash of its version and where it's placed (see `Painter::mark`), and
-/// when an image it drew last came sharper
-type Mark = ((usize, bool), [u32; 4], u64, u64);
+/// A unit as `check` knows it: its slot, bounds as bits, a hash of its
+/// version and where it's placed (see `Painter::mark`), and when an image it
+/// drew last came sharper
+type Mark = (usize, [u32; 4], u64, u64);
 
 /// The zooms what draws a photo it had none of is drawn otherwise from and
 /// to, see `Painter::sharpen`: any
@@ -2917,17 +2914,16 @@ const DREW_WHOLE: (f32, f32) = (f32::INFINITY, 0.0);
 /// Lets go of what `map` has of the units `gone`, each looked for where
 /// they're few, as going through it all for one took longer than the rest of
 /// an edit to it
-fn let_go<V, S: std::hash::BuildHasher>(map: &mut HashMap<(usize, bool), V, S>, gone: &IdSet<usize>) {
+fn let_go<V, S: std::hash::BuildHasher>(map: &mut HashMap<usize, V, S>, gone: &IdSet<usize>) {
     let few = gone.len() * 4 < map.len();
     #[cfg(test)]
     WORK[6].fetch_add(if few { gone.len() } else { map.len() }, std::sync::atomic::Ordering::Relaxed);
     if few {
         for &slot in gone {
-            map.remove(&(slot, false));
-            map.remove(&(slot, true));
+            map.remove(&slot);
         }
     } else {
-        map.retain(|(slot, _), _| !gone.contains(slot));
+        map.retain(|slot, _| !gone.contains(slot));
     }
 }
 
@@ -5480,7 +5476,7 @@ impl Painter {
             if (top..=bottom).all(|y| (left..=right).all(|x| !wanted[cell(x, y)])) {
                 continue;
             }
-            match self.vello_uses.get(&(unit.slot, unit.section)) {
+            match self.vello_uses.get(&unit.slot) {
                 Some((drawn_px, uses)) => {
                     for (key, width, at) in uses {
                         let (from, to) = (column(at.left).max(left), column(at.right).min(right));
@@ -5502,8 +5498,8 @@ impl Painter {
                         }
                     }
                 }
-                None if unit.custom || unit.place.as_ref().is_none_or(|place| self.tree.as_ref().is_none_or(|tree| tree.draws_images(place.id))) => {
-                    let image = (hash(&|hasher| (unit.slot, unit.section).hash(hasher)), BATCH_IMAGES, BATCH_IMAGES);
+                None if unit.custom || self.tree.as_ref().is_none_or(|tree| tree.draws_images(unit.place.id)) => {
+                    let image = (hash(&|hasher| unit.slot.hash(hasher)), BATCH_IMAGES, BATCH_IMAGES);
                     for y in top..=bottom {
                         for x in left..=right {
                             images[cell(x, y)].push(image);
@@ -5833,7 +5829,7 @@ impl Painter {
         let stamped_units: Vec<(usize, u64)> = self
             .units_over(reach)
             .filter(|(index, unit)| within(*index) && unit.bounds.width().max(unit.bounds.height()) * px >= 0.5)
-            .map(|(index, unit)| (index, self.stamp(unit, self.tree.as_ref().zip(unit.place.as_ref()).map(|(tree, place)| tree.content(place.id)))))
+            .map(|(index, unit)| (index, self.stamp(unit, self.tree.as_ref().map(|tree| tree.content(unit.place.id)))))
             .collect();
         let stamped = started.elapsed();
         let (mut put_took, mut append_took) = (Duration::ZERO, Duration::ZERO);
@@ -5864,23 +5860,18 @@ impl Painter {
                 let (images, units_all) = (&self.images, &self.units);
                 // The units in view, by index, with the fragment each draws,
                 // where there's one of use yet
-                let mut shown: Vec<(usize, Option<(usize, bool, i32)>)> = Vec::with_capacity(stamped_units.len());
+                let mut shown: Vec<(usize, Option<(usize, i32)>)> = Vec::with_capacity(stamped_units.len());
                 // Dev tools: the units drawn with the most paths
                 let mut biggest: Vec<(u32, u32, u32, Rect)> = Vec::new();
                 // Those to encode, by where they're shown, with what stands
                 // in past the time to encode: one of a level near, more
                 // detailed first, or else one a level coarser, which has less
                 // to it, and whether that's encoded already
-                let mut jobs: Vec<(usize, Option<(usize, bool, i32)>, bool)> = Vec::new();
-                let mut whole_tree = true;
+                let mut jobs: Vec<(usize, Option<(usize, i32)>, bool)> = Vec::new();
                 let finding = super::span::span("find fragments");
                 for &(index, stamp) in &stamped_units {
                     let unit = &units_all[index];
-                    if unit.place.is_none() {
-                        whole_tree = false;
-                        break;
-                    }
-                    let key = (unit.slot, unit.section, level);
+                    let key = (unit.slot, level);
                     if fragments.get(&key).is_some_and(|encoded| usable(encoded, stamp, true, images, tree)) {
                         shown.push((index, Some(key)));
                         continue;
@@ -5892,7 +5883,7 @@ impl Painter {
                         // a level coarser would make in a few
                         [(level + 1, true), (level + 2, false), (level + 3, false), (level - 1, true), (level - 2, true)]
                             .into_iter()
-                            .map(|(other, any)| ((unit.slot, unit.section, other), any))
+                            .map(|(other, any)| ((unit.slot, other), any))
                             .find(|(other, any)| {
                                 fragments.get(other).is_some_and(|encoded| {
                                     usable(encoded, stamp, false, images, tree) && (*any || matches!(&*encoded.made, Ok(fragment) if fragment.scene.encoding().path_data.len() <= STAND_IN_MOST))
@@ -5900,7 +5891,7 @@ impl Painter {
                             })
                             .map(|(other, _)| other)
                     });
-                    let short = fragments.get(&(unit.slot, unit.section, level - 1)).is_some_and(|encoded| usable(encoded, stamp, true, images, tree));
+                    let short = fragments.get(&(unit.slot, level - 1)).is_some_and(|encoded| usable(encoded, stamp, true, images, tree));
                     jobs.push((shown.len(), near, short));
                     shown.push((index, None));
                 }
@@ -5908,14 +5899,14 @@ impl Painter {
                 // in need nothing encoded, nor threads to encode it, which
                 // took a millisecond or more to start for each tile
                 drop(finding);
-                type Done = Vec<(usize, (usize, bool, i32), bool, Option<Result<super::vello::Fragment, String>>)>;
+                type Done = Vec<(usize, (usize, i32), bool, Option<Result<super::vello::Fragment, String>>)>;
                 let mut quick: Done = Vec::new();
                 if budget.is_some_and(|budget| budget.is_zero()) {
                     jobs.retain(|&(at, near, short)| {
                         let unit = &units_all[shown[at].0];
                         let key = match (near, short) {
                             (Some(near), _) => near,
-                            (None, true) => (unit.slot, unit.section, level - 1),
+                            (None, true) => (unit.slot, level - 1),
                             (None, false) => return true,
                         };
                         quick.push((at, key, true, None));
@@ -5942,15 +5933,15 @@ impl Painter {
                                         break;
                                     }
                                     let unit = &units_all[shown[at].0];
-                                    let Some(place) = &unit.place else { continue };
+                                    let place = &unit.place;
                                     let over = budget.is_some_and(|budget| begun.elapsed() >= budget);
                                     let key = match (over, near) {
-                                        (false, _) => (unit.slot, unit.section, level),
+                                        (false, _) => (unit.slot, level),
                                         (true, Some(near)) => near,
-                                        (true, None) => (unit.slot, unit.section, level - 1),
+                                        (true, None) => (unit.slot, level - 1),
                                     };
                                     let made = (!over || (near.is_none() && !short)).then(|| {
-                                        let fragment = encoder.fragment(place, (unit.bounds.left, unit.bounds.top), key.2);
+                                        let fragment = encoder.fragment(place, (unit.bounds.left, unit.bounds.top), key.1);
                                         match encoder.failed.take() {
                                             Some(why) => Err(why),
                                             None => Ok(fragment),
@@ -5982,9 +5973,6 @@ impl Painter {
                 }
                 if let Some((None, ..)) = mid {
                     encoder.failed = Some("nothing kept between".into());
-                }
-                if !whole_tree {
-                    encoder.failed = Some("not a tree".into());
                 }
                 reused += shown.len() - jobs.len();
                 let finished: usize = worked.iter().map(|(done, ..)| done.len()).sum();
@@ -6054,7 +6042,7 @@ impl Painter {
                         mid = None;
                     }
                     let unit = &units_all[index];
-                    let Some(place) = &unit.place else { break };
+                    let place = &unit.place;
                     // As far as it shows: what it's drawn over is cut to its layer
                     #[cfg(test)]
                     let shows = {
@@ -6089,7 +6077,7 @@ impl Painter {
                             pictures.extend(encoder.drawn.drain(..));
                             widths.extend(encoder.shown.drain(..));
                             encoder.counts += fragment.counts;
-                            asked.push(((unit.slot, unit.section), unit.bounds, Some(fragment.asked.clone()), std::mem::take(&mut encoder.asked)));
+                            asked.push((unit.slot, unit.bounds, Some(fragment.asked.clone()), std::mem::take(&mut encoder.asked)));
                         }
                         Err(why) => encoder.failed = Some(why.clone()),
                     }
@@ -6721,7 +6709,7 @@ impl Painter {
         let mut pictures: Vec<(Rect, Drawn)> = Vec::new();
         for unit in under {
             let level = self.level(&self.units[unit], px, self.units[unit].custom);
-            if !self.pictures.contains_key(&(self.units[unit].slot, self.units[unit].section, level, true)) {
+            if !self.pictures.contains_key(&(self.units[unit].slot, level, true)) {
                 recorded += 1;
             }
             if let Some((drawn, _)) = self.drawn(unit, level, true, px) {
@@ -6879,8 +6867,8 @@ impl Painter {
     fn members(&self, (from, to): (usize, usize), reach: Rect) -> Vec<Member> {
         self.units[from..=to]
             .iter()
-            .filter(|unit| unit.place.is_some() && Rect::intersects2(&unit.bounds, &reach))
-            .map(|unit| (unit.slot, self.mark(unit), self.sharpened.get(&(unit.slot, unit.section)).copied()))
+            .filter(|unit| Rect::intersects2(&unit.bounds, &reach))
+            .map(|unit| (unit.slot, self.mark(unit), self.sharpened.get(&unit.slot).copied()))
             .collect()
     }
 
@@ -6892,7 +6880,7 @@ impl Painter {
     /// as it was, in the same order. `sharper` is as `fill_strata` has it
     fn regroup_strata(&mut self, at: (i32, i32, u32), phase: (f32, f32), layers: &[Option<(usize, usize, u64)>; 3], sharper: &[u64; 3], reach: Rect) {
         let Some(strata) = self.strata.as_ref().filter(|strata| strata.at == at && strata.phase == phase) else { return };
-        let shown = |unit: &Unit| unit.place.is_some() && Rect::intersects2(&unit.bounds, &reach);
+        let shown = |unit: &Unit| Rect::intersects2(&unit.bounds, &reach);
         // Of each split, how many of what it's split into show
         let mut shown_parts: IdMap<usize, usize> = IdMap::default();
         for unit in self.units.iter().filter(|unit| shown(unit)) {
@@ -6959,7 +6947,7 @@ impl Painter {
         let _span = super::span::span("fill strata");
         let started = Instant::now();
         let reach = Rect::from_xywh(ox as f32 / px, oy as f32 / px, width as f32 / px, height as f32 / px);
-        let shown = |unit: &Unit| unit.place.is_some() && Rect::intersects2(&unit.bounds, &reach);
+        let shown = |unit: &Unit| Rect::intersects2(&unit.bounds, &reach);
         let mut range: Option<(usize, usize)> = None;
         for (index, unit) in self.units.iter().enumerate() {
             if shown(unit) && self.changing.get(&unit.slot).is_some_and(|at| at.elapsed() < CHANGED_LATELY) {
@@ -6974,14 +6962,14 @@ impl Painter {
                 for unit in units.iter().filter(|unit| shown(unit)) {
                     any = true;
                     self.mark(unit).hash(&mut hasher);
-                    self.sharpened.get(&(unit.slot, unit.section)).hash(&mut sharper);
+                    self.sharpened.get(&unit.slot).hash(&mut sharper);
                 }
                 (any.then(|| hasher.finish()), sharper.finish())
             };
             let (under, under_sharper) = of(&self.units[..first]);
             // Kept apart from those that draw the same over what's under
             // them as over nothing, then put over that, after any that don't
-            let apart = |unit: &Unit| shown(unit) && (unit.blends || unit.custom || unit.section);
+            let apart = |unit: &Unit| shown(unit) && (unit.blends || unit.custom);
             let from = self.units[last + 1..].iter().rposition(apart).map_or(last + 1, |index| last + 2 + index);
             let (over, over_sharper) = of(&self.units[from..]);
             // Those between, up to the first that doesn't, kept as well, as
@@ -8252,11 +8240,11 @@ impl Painter {
             self.bump(drew.into_keys(), photo);
         }
         let pictures_span = super::span::span("pictures with it");
-        let waiting: Vec<(usize, bool, i32, bool)> =
+        let waiting: Vec<(usize, i32, bool)> =
             self.pictures.iter().filter(|(_, recorded)| recorded.missing.contains(&key)).map(|(&key, _)| key).collect();
         let mut areas: Vec<Rect> = waiting
             .iter()
-            .filter_map(|&(slot, _, _, _)| self.units.iter().find(|unit| unit.slot == slot).map(|unit| unit.bounds))
+            .filter_map(|&(slot, _, _)| self.units.iter().find(|unit| unit.slot == slot).map(|unit| unit.bounds))
             .collect();
         for area in self.waiting_areas.remove(&key).unwrap_or_default() {
             if !areas.contains(&area) {
@@ -8268,8 +8256,8 @@ impl Painter {
         let unrecorded = &mut self.unrecorded;
         self.pictures.retain(|at, recorded| {
             let goes = waiting.contains(at) || recorded.uses.iter().any(|(used, _)| *used == key);
-            if goes && !is_draft(at.2) {
-                unrecorded.insert((at.0, at.1), (level_px(at.2), std::mem::take(&mut recorded.uses)));
+            if goes && !is_draft(at.1) {
+                unrecorded.insert(at.0, (level_px(at.1), std::mem::take(&mut recorded.uses)));
             }
             !goes
         });
@@ -8733,7 +8721,7 @@ impl Painter {
         }
         // What the page's color shows in is drawn again as that changes
         if repainted {
-            let blending: Vec<(usize, bool)> = self.units.iter().filter(|unit| unit.place.is_some() && (unit.blends || unit.on_page)).map(|unit| (unit.slot, unit.section)).collect();
+            let blending: Vec<usize> = self.units.iter().filter(|unit| unit.blends || unit.on_page).map(|unit| unit.slot).collect();
             // What's drawn with something that blends has the color under
             // all of it, not only where that is, and keeps it around what's
             // drawn again once that blends no more
@@ -8819,12 +8807,12 @@ impl Painter {
                 let gone: IdSet<usize> = went.iter().map(|(slot, _)| *slot).collect();
                 let all: Option<IdSet<usize>> = strays.then(|| self.units.iter().map(|unit| unit.slot).collect());
                 let kept = |slot: &usize| all.as_ref().map_or_else(|| !gone.contains(slot), |all| all.contains(slot));
-                self.pictures.retain(|(slot, _, _, _), _| kept(slot));
-                self.thumbs.retain(|(slot, _, _), _| kept(slot));
+                self.pictures.retain(|(slot, _, _), _| kept(slot));
+                self.thumbs.retain(|(slot, _), _| kept(slot));
                 if strays {
-                    self.versions.retain(|(slot, _), _| kept(slot));
-                    self.sharpened.retain(|(slot, _), _| kept(slot));
-                    self.vello_uses.retain(|(slot, _), _| kept(slot));
+                    self.versions.retain(|slot, _| kept(slot));
+                    self.sharpened.retain(|slot, _| kept(slot));
+                    self.vello_uses.retain(|slot, _| kept(slot));
                 } else {
                     let_go(&mut self.versions, &gone);
                     let_go(&mut self.sharpened, &gone);
@@ -8834,9 +8822,9 @@ impl Painter {
                 self.image_units.retain(|key, units| {
                     // What a unit was split into isn't drawn again, so it
                     // waits on what that asked for
-                    let split = !self.regroups.is_empty() && units.keys().any(|(slot, _)| self.regroups.contains_key(slot));
+                    let split = !self.regroups.is_empty() && units.keys().any(|slot| self.regroups.contains_key(slot));
                     match strays {
-                        true => units.retain(|(slot, _), _| kept(slot)),
+                        true => units.retain(|slot, _| kept(slot)),
                         false => let_go(units, &gone),
                     }
                     if units.is_empty() && !split {
@@ -9135,7 +9123,7 @@ impl Painter {
         let exact = EXACT_LEVEL + (px * EXACT_STEPS).round() as i32;
         if px > 0.0 {
             let unrecorded = &mut self.unrecorded;
-            self.pictures.retain(|&(slot, section, level, _), recorded| {
+            self.pictures.retain(|&(slot, level, _), recorded| {
                 let stays = if level >= EXACT_LEVEL {
                     level == exact
                 } else if is_draft(level) {
@@ -9144,7 +9132,7 @@ impl Painter {
                     (level - current).abs() <= 1
                 };
                 if !stays && !is_draft(level) {
-                    unrecorded.insert((slot, section), (level_px(level), std::mem::take(&mut recorded.uses)));
+                    unrecorded.insert(slot, (level_px(level), std::mem::take(&mut recorded.uses)));
                 }
                 stays
             });
@@ -9169,13 +9157,13 @@ impl Painter {
         });
         // Units near the view, whether they're in it, and whether tiles of
         // this zoom draw them
-        let near_units: IdMap<(usize, bool), (bool, bool)> = self
+        let near_units: IdMap<usize, (bool, bool)> = self
             .units
             .iter()
             .filter(|unit| near.is_none_or(|near| Rect::intersects2(&unit.bounds, &near)))
             .map(|unit| {
                 let shown = seen.is_none_or(|seen| Rect::intersects2(&unit.bounds, &seen));
-                ((unit.slot, unit.section), (shown, shown || fine.is_none_or(|fine| Rect::intersects2(&unit.bounds, &fine))))
+                (unit.slot, (shown, shown || fine.is_none_or(|fine| Rect::intersects2(&unit.bounds, &fine))))
             })
             .collect();
         // What pictures of this zoom draw them at, those of the zooms either
@@ -9186,14 +9174,14 @@ impl Painter {
         // draw the others at, with whether levels are yet to be drawn with them
         let mut fine_use: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut coarse_need: HashMap<String, (f64, bool)> = HashMap::new();
-        let mut at_this_zoom: std::collections::HashSet<(usize, bool)> = Default::default();
-        for (&(slot, section, level, _), recorded) in &self.pictures {
-            let Some(&(shown, close)) = near_units.get(&(slot, section)) else {
+        let mut at_this_zoom: std::collections::HashSet<usize> = Default::default();
+        for (&(slot, level, _), recorded) in &self.pictures {
+            let Some(&(shown, close)) = near_units.get(&slot) else {
                 continue;
             };
             let this_zoom = level == current || level == exact;
             if this_zoom {
-                at_this_zoom.insert((slot, section));
+                at_this_zoom.insert(slot);
             }
             for (key, width) in &recorded.uses {
                 let entry = need.entry(key.clone()).or_insert(0.0);
@@ -9998,8 +9986,8 @@ impl Painter {
     }
 
     /// Unit `unit`'s version, see `versions`
-    fn version(&self, slot: usize, section: bool) -> u64 {
-        self.versions.get(&(slot, section)).copied().unwrap_or(0)
+    fn version(&self, slot: usize) -> u64 {
+        self.versions.get(&slot).copied().unwrap_or(0)
     }
 
     /// Unit `unit`'s version, with where it's drawn and what clips it, as
@@ -10007,13 +9995,11 @@ impl Painter {
     /// which is what it draws itself
     fn mark(&self, unit: &Unit) -> u64 {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        self.version(unit.slot, unit.section).hash(&mut hasher);
-        // A unit of the tree is keyed by what its nodes draw and where, not
-        // their ids, as Figma sends what's over an edit again under new ids
-        // each frame, the same otherwise
-        if unit.place.is_some() {
-            unit.slot.hash(&mut hasher);
-        }
+        self.version(unit.slot).hash(&mut hasher);
+        // By what its nodes draw and where, not their ids, as Figma sends
+        // what's over an edit again under new ids each frame, the same
+        // otherwise
+        unit.slot.hash(&mut hasher);
         hasher.finish()
     }
 
@@ -10022,7 +10008,7 @@ impl Painter {
     fn stamp(&self, unit: &Unit, content: Option<u64>) -> u64 {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.mark(unit).hash(&mut hasher);
-        self.sharpened.get(&(unit.slot, unit.section)).hash(&mut hasher);
+        self.sharpened.get(&unit.slot).hash(&mut hasher);
         if let Some(content) = content {
             content.hash(&mut hasher);
         }
@@ -10047,23 +10033,23 @@ impl Painter {
             return;
         }
         let Some(tree) = &self.tree else { return };
-        let old_at: super::rt::IdMap<usize, usize> = olds.iter().enumerate().filter(|(_, old)| !old.section).map(|(index, old)| (old.slot, index)).collect();
+        let old_at: super::rt::IdMap<usize, usize> = olds.iter().enumerate().map(|(index, old)| (old.slot, index)).collect();
         let mut handed = Vec::new();
         for &(index, from, by) in moved {
             let (Some(unit), Some(&old)) = (self.units.get(index), old_at.get(&from)) else { continue };
-            let Some(place) = &unit.place else { continue };
+            let place = &unit.place;
             handed.push((from, unit.slot, by, place.clips.len(), self.stamp(&olds[old], Some(olds[old].content)), self.stamp(unit, Some(tree.content(place.id)))));
         }
         let levels = self.levels_for(handed.len());
         let mut count = 0;
         for (from, to, ((x, y), stays), clips, was, now) in handed {
             for &level in &levels {
-                let Some(encoded) = self.fragments.get(&(from, false, level)) else { continue };
+                let Some(encoded) = self.fragments.get(&(from, level)) else { continue };
                 // One that blends has the clips it's in drawn in it
                 if encoded.stamp != was || encoded.made.as_ref().as_ref().map_or(true, |fragment| stays && fragment.soft) {
                     continue;
                 }
-                let Some(mut encoded) = self.fragments.remove(&(from, false, level)) else { continue };
+                let Some(mut encoded) = self.fragments.remove(&(from, level)) else { continue };
                 if let Ok(fragment) = &mut *encoded.made {
                     fragment.origin = (fragment.origin.0 + x, fragment.origin.1 + y);
                     for (_, place) in &mut Arc::make_mut(&mut fragment.asked).places {
@@ -10075,7 +10061,7 @@ impl Painter {
                     }
                 }
                 encoded.stamp = now;
-                self.fragments.insert((to, false, level), encoded);
+                self.fragments.insert((to, level), encoded);
                 count += 1;
             }
         }
@@ -10088,7 +10074,7 @@ impl Painter {
     /// for each step
     fn take_worn(&mut self, gone: &[Unit], new: &[usize]) {
         let Some(tree) = &self.tree else { return };
-        let worn: Vec<_> = new.iter().filter_map(|&index| Some((index, tree.worn(self.units[index].place.as_ref()?)?))).collect();
+        let worn: Vec<_> = new.iter().filter_map(|&index| Some((index, tree.worn(&self.units[index].place)?))).collect();
         if worn.is_empty() {
             return;
         }
@@ -10096,19 +10082,19 @@ impl Painter {
         let mut olds: IdMap<(u64, i32), usize> = IdMap::default();
         for (index, old) in gone.iter().enumerate() {
             for &level in &levels {
-                let was = self.fragments.get(&(old.slot, false, level)).and_then(|encoded| encoded.made.as_ref().as_ref().ok()?.worn);
+                let was = self.fragments.get(&(old.slot, level)).and_then(|encoded| encoded.made.as_ref().as_ref().ok()?.worn);
                 olds.extend(was.map(|(what, _)| ((what, level), index)));
             }
         }
         for (index, worn) in worn {
             let unit = &self.units[index];
-            let clips = unit.place.as_ref().map_or(0, |place| place.clips.len());
+            let clips = unit.place.clips.len();
             let bounds = tree.info(worn.node).bounds;
             for &level in &levels {
                 let Some(old) = olds.get(&(worn.what, level)).map(|&old| &gone[old]) else { continue };
                 let was = self.stamp(old, Some(old.content));
                 let now = self.stamp(unit, Some(unit.content));
-                let Some(mut encoded) = self.fragments.remove(&(old.slot, false, level)).filter(|encoded| encoded.stamp == was) else { continue };
+                let Some(mut encoded) = self.fragments.remove(&(old.slot, level)).filter(|encoded| encoded.stamp == was) else { continue };
                 let Ok(fragment) = &mut *encoded.made else { continue };
                 if !fragment.wear(&worn, bounds) {
                     continue;
@@ -10118,14 +10104,14 @@ impl Painter {
                     fragment.cuts = (0..clips).collect();
                 }
                 encoded.stamp = now;
-                self.fragments.insert((unit.slot, false, level), encoded);
+                self.fragments.insert((unit.slot, level), encoded);
             }
         }
     }
 
     /// What units `keys` draw changed, though they're the same units, or a
     /// `photo` they drew without came
-    fn bump(&mut self, keys: impl IntoIterator<Item = (usize, bool)>, photo: bool) {
+    fn bump(&mut self, keys: impl IntoIterator<Item = usize>, photo: bool) {
         for key in keys {
             *self.photos_came.entry(key).or_insert(true) &= photo;
             self.version_next += 1;
@@ -10180,7 +10166,7 @@ impl Painter {
                     _ => continue,
                 };
                 let unit = &self.units[at];
-                let mark = ((unit.slot, unit.section), bits(&unit.bounds), self.mark(unit), self.sharpened.get(&(unit.slot, unit.section)).copied().unwrap_or(0));
+                let mark = (unit.slot, bits(&unit.bounds), self.mark(unit), self.sharpened.get(&unit.slot).copied().unwrap_or(0));
                 let old_at = if at < start { at } else { at + self.checked.len() - self.units.len() };
                 let old = &self.checked[old_at];
                 if *old == mark {
@@ -10204,7 +10190,7 @@ impl Painter {
         }
         let now: Vec<Mark> = self.units[start..self.units.len() - end]
             .iter()
-            .map(|unit| ((unit.slot, unit.section), bits(&unit.bounds), self.mark(unit), self.sharpened.get(&(unit.slot, unit.section)).copied().unwrap_or(0)))
+            .map(|unit| (unit.slot, bits(&unit.bounds), self.mark(unit), self.sharpened.get(&unit.slot).copied().unwrap_or(0)))
             .collect();
         #[cfg(test)]
         WORK[4].fetch_add(now.len(), std::sync::atomic::Ordering::Relaxed);
@@ -10240,25 +10226,25 @@ impl Painter {
             self.sharpen(&sharper);
             return;
         }
-        let before_at: IdMap<(usize, bool), usize> = was.iter().enumerate().map(|(at, mark)| (mark.0, at)).collect();
-        let before = |key: &(usize, bool)| before_at.get(key).map(|&at| &was[at]);
-        let after: IdSet<(usize, bool)> = now.iter().map(|mark| mark.0).collect();
+        let before_at: IdMap<usize, usize> = was.iter().enumerate().map(|(at, mark)| (mark.0, at)).collect();
+        let before = |key: &usize| before_at.get(key).map(|&at| &was[at]);
+        let after: IdSet<usize> = now.iter().map(|mark| mark.0).collect();
         // Units split into others that draw all they did the same, where
         // they were, change nothing there (see `regroup`), when the check
         // before saw them as they were then, and what they're split into is
         // as it was then too
         let mut split: super::rt::IdMap<usize, usize> = Default::default();
         if self.regroups_checked {
-            for mark in now.iter().filter(|mark| !mark.0 .1) {
-                let Some(&(owner, part)) = self.regrouped.get(&mark.0 .0) else { continue };
-                let same = self.regroups.get(&owner).is_some_and(|(owner_mark, ..)| before(&(owner, false)).is_some_and(|old| old.2 == *owner_mark));
-                if same && mark.2 == part && !after.contains(&(owner, false)) {
+            for mark in &now {
+                let Some(&(owner, part)) = self.regrouped.get(&mark.0) else { continue };
+                let same = self.regroups.get(&owner).is_some_and(|(owner_mark, ..)| before(&owner).is_some_and(|old| old.2 == *owner_mark));
+                if same && mark.2 == part && !after.contains(&owner) {
                     *split.entry(owner).or_default() += 1;
                 }
             }
             split.retain(|owner, parts| self.regroups.get(owner).is_some_and(|regroup| regroup.2 == *parts));
         }
-        let split_into = |slot: &(usize, bool)| !slot.1 && self.regrouped.get(&slot.0).is_some_and(|(owner, _)| split.contains_key(owner));
+        let split_into = |slot: &usize| self.regrouped.get(slot).is_some_and(|(owner, _)| split.contains_key(owner));
         for mark in &now {
             match before(&mark.0) {
                 Some(old) if *old == *mark => {}
@@ -10274,7 +10260,7 @@ impl Painter {
             }
         }
         for mark in &was {
-            if !after.contains(&mark.0) && !(!mark.0 .1 && split.contains_key(&mark.0 .0)) {
+            if !after.contains(&mark.0) && !split.contains_key(&mark.0) {
                 areas.push(rect(&mark.1));
             }
         }
@@ -10454,7 +10440,7 @@ impl Painter {
     /// as many at either `end` that are
     fn regroup(&mut self, gone: &[Unit], ends: (usize, usize), owners: &[Option<usize>]) {
         let olds: Vec<&Unit> = self.units[..ends.0].iter().chain(gone).chain(&self.units[self.units.len() - ends.1..]).collect();
-        let old_at: IdMap<usize, usize> = olds.iter().enumerate().filter(|(_, old)| old.place.is_some() && !old.section).map(|(index, old)| (old.slot, index)).collect();
+        let old_at: IdMap<usize, usize> = olds.iter().enumerate().map(|(index, old)| (old.slot, index)).collect();
         let now: IdSet<usize> = self.units.iter().map(|unit| unit.slot).collect();
         // By the slot of the one split, the first and last index of what
         // it's split into, and whether that can stand for it
@@ -10488,7 +10474,7 @@ impl Painter {
             self.units.iter().zip(owners).filter_map(|(unit, owner)| owner.filter(|owner| blocks.contains_key(owner)).map(|owner| (unit.slot, (owner, self.mark(unit))))).collect();
         let split: Vec<(usize, (u64, Option<u64>, usize))> = blocks
             .iter()
-            .map(|(&owner, &(first, last, _))| (owner, (self.mark(olds[old_at[&owner]]), self.sharpened.get(&(owner, false)).copied(), last + 1 - first)))
+            .map(|(&owner, &(first, last, _))| (owner, (self.mark(olds[old_at[&owner]]), self.sharpened.get(&owner).copied(), last + 1 - first)))
             .collect();
         trace(|| format!("  {} units split into {} that draw the same", split.len(), parts.len()));
         self.regrouped.extend(parts);
@@ -10522,7 +10508,7 @@ impl Painter {
             // file's as something small in it is edited, go on as they were,
             // and only those between are matched with those between before.
             // Not where one of those is known by what one outside is
-            let as_was = |(unit, old): &(&super::tree::TreeUnit, &Unit)| unit.regroups.is_none() && !old.section && old.place.is_some() && slot_of(unit.key) == old.slot;
+            let as_was = |(unit, old): &(&super::tree::TreeUnit, &Unit)| unit.regroups.is_none() && slot_of(unit.key) == old.slot;
             let whole = self.repeats || self.looks.len() != olds.len();
             // Of those, the ones the tree left as they were needn't be looked at
             let (first, last) = if !whole && page && self.units_of == since.of { (since.first, since.last) } else { (0, 0) };
@@ -10530,7 +10516,7 @@ impl Painter {
             #[cfg(test)]
             if !visual::bare() {
                 let same = |(unit, old): (&super::tree::TreeUnit, &Unit)| {
-                    let place = old.place.as_ref().is_some_and(|place| (place.id, place.at) == (unit.place.id, unit.place.at) && place.clips.shares(&unit.place.clips));
+                    let place = (old.place.id, old.place.at) == (unit.place.id, unit.place.at) && old.place.clips.shares(&unit.place.clips);
                     let drawn = (old.custom, old.on_page, old.content, old.blends) == (unit.custom, unit.on_page, unit.content, unit.blends || unit.on_page && clear);
                     as_was(&(unit, old)) && place && drawn && old.alone != old.blends && (old.slot != unit.key || old.bounds == unit.bounds)
                 };
@@ -10577,7 +10563,7 @@ impl Painter {
             // in place of what's under them, see `Drawer::replaced`
             let made = |unit: &super::tree::TreeUnit, slot: usize, bounds: Rect| {
                 let blends = unit.blends || unit.on_page && clear;
-                Unit { slot, section: false, bounds, custom: unit.custom, alone: !blends, place: Some(unit.place.clone()), blends, on_page: unit.on_page, content: unit.content }
+                Unit { slot, bounds, custom: unit.custom, alone: !blends, place: unit.place.clone(), blends, on_page: unit.on_page, content: unit.content }
             };
             // Of each, the slot of the unit before it's split from, see
             // `regroup`, and whether it draws what part of one gone drew
@@ -10661,14 +10647,13 @@ impl Painter {
             let (first, last) = (first.min(start), last.min(end));
             for (range, of) in [(first..start, first..start), (from..units.len() - last, tail..tree_units.len() - last)] {
                 for (old, unit) in units[range].iter_mut().zip(&tree_units[of]) {
-                    match &mut old.place {
-                        // What's shared by many is counted by each holding it
-                        Some(place) if place.clips.shares(&unit.place.clips) => (place.id, place.at) = (unit.place.id, unit.place.at),
-                        place => {
-                            #[cfg(test)]
-                            super::tree::UNITS_COPIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            *place = Some(unit.place.clone());
-                        }
+                    // What's shared by many is counted by each holding it
+                    if old.place.clips.shares(&unit.place.clips) {
+                        (old.place.id, old.place.at) = (unit.place.id, unit.place.at);
+                    } else {
+                        #[cfg(test)]
+                        super::tree::UNITS_COPIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        old.place = unit.place.clone();
                     }
                     if old.slot == unit.key {
                         in_place &= old.bounds == unit.bounds;
@@ -10764,7 +10749,7 @@ impl Painter {
     /// texels for each, and without 16 samples a pixel images average their
     /// texels under each pixel, which needs to know just where it falls
     fn level(&self, unit: &Unit, px: f32, exact: bool) -> i32 {
-        let patterns = || unit.place.as_ref().is_some_and(|place| self.tree.as_ref().is_some_and(|tree| tree.draws_patterns(place.id)));
+        let patterns = || self.tree.as_ref().is_some_and(|tree| tree.draws_patterns(unit.place.id));
         if exact && (unit.custom || px > SUPERSAMPLE_UNTIL || patterns()) {
             EXACT_LEVEL + (px * EXACT_STEPS).round().min((i32::MAX - EXACT_LEVEL) as f32) as i32
         } else {
@@ -10776,56 +10761,54 @@ impl Painter {
     /// with anti-aliased edges if `aa`
     fn picture(&mut self, unit: usize, level: i32, aa: bool) -> Option<&Recorded> {
         let _span = super::span::span("record picture");
-        let (slot, section, bounds) = (self.units[unit].slot, self.units[unit].section, self.units[unit].bounds);
-        let key = (slot, section, level, aa);
+        let (slot, bounds) = (self.units[unit].slot, self.units[unit].bounds);
+        let key = (slot, level, aa);
         if !self.pictures.contains_key(&key) {
             let started = Instant::now();
             let slow = |pictures: &IdMap<_, Recorded>| {
                 let took = started.elapsed();
                 if took > Duration::from_millis(15) {
                     let counts = pictures.get(&key).map(|recorded: &Recorded| recorded.counts).unwrap_or_default();
-                    trace(|| format!("  picture slot={slot} section={section} level={level} took {:.1}ms native={} approximate={} {:.0}x{:.0}", took.as_secs_f64() * 1000.0, counts.native, counts.approximate, bounds.width(), bounds.height()));
+                    trace(|| format!("  picture slot={slot} level={level} took {:.1}ms native={} approximate={} {:.0}x{:.0}", took.as_secs_f64() * 1000.0, counts.native, counts.approximate, bounds.width(), bounds.height()));
                 }
             };
-            if let (Some(tree), Some(place)) = (&self.tree, &self.units[unit].place) {
-                let mut recorder = PictureRecorder::new();
-                // Skia's index of where each call draws, which a tile plays
-                // only its own by, leaves out what's clipped in a plane with
-                // a perspective, so a unit with one is played whole
-                let canvas = recorder.begin_recording(bounds.with_outset((1.0, 1.0)), !tree.has_perspective(place.id));
-                let mut drawer = Drawer::new(tree, &self.images, &self.kit, canvas, level_px(level));
-                drawer.page = self.page_color().filter(|_| !self.off_page);
-                drawer.draft = is_draft(level);
-                drawer.aa = aa;
-                drawer.place(place);
-                let counts = drawer.counts;
-                let drew: Vec<String> = drawer.used_images.iter().chain(&drawer.missing_images).chain(&drawer.sharper_images).map(|(key, _)| key.clone()).collect();
-                if drawer.draft {
-                    drawer.missing_images.clear();
-                    drawer.sharper_images.clear();
-                }
-                let waiting = drawer.missing_images.len();
-                let images: Vec<(String, f64)> = drawer.missing_images.drain(..).chain(drawer.sharper_images.drain(..)).collect();
-                let mut uses = std::mem::take(&mut drawer.used_images);
-                uses.extend(images.iter().cloned());
-                drop(drawer);
-                let picture = recorder.finish_recording_as_picture(None)?;
-                self.ask(&images, Some(bounds));
-                let missing: Vec<String> = images.into_iter().map(|(key, _)| key).collect();
-                self.wait_for(missing.iter().map(String::as_str), bounds);
-                self.drew_with(drew.iter().map(String::as_str), (slot, section), ANY_ZOOM);
-                self.pictures.insert(key, Recorded { picture, counts, missing, waiting, uses });
-                slow(&self.pictures);
-                return self.pictures.get(&key);
+            let tree = self.tree.as_ref()?;
+            let place = &self.units[unit].place;
+            let mut recorder = PictureRecorder::new();
+            // Skia's index of where each call draws, which a tile plays
+            // only its own by, leaves out what's clipped in a plane with
+            // a perspective, so a unit with one is played whole
+            let canvas = recorder.begin_recording(bounds.with_outset((1.0, 1.0)), !tree.has_perspective(place.id));
+            let mut drawer = Drawer::new(tree, &self.images, &self.kit, canvas, level_px(level));
+            drawer.page = self.page_color().filter(|_| !self.off_page);
+            drawer.draft = is_draft(level);
+            drawer.aa = aa;
+            drawer.place(place);
+            let counts = drawer.counts;
+            let drew: Vec<String> = drawer.used_images.iter().chain(&drawer.missing_images).chain(&drawer.sharper_images).map(|(key, _)| key.clone()).collect();
+            if drawer.draft {
+                drawer.missing_images.clear();
+                drawer.sharper_images.clear();
             }
-            return None;
+            let waiting = drawer.missing_images.len();
+            let images: Vec<(String, f64)> = drawer.missing_images.drain(..).chain(drawer.sharper_images.drain(..)).collect();
+            let mut uses = std::mem::take(&mut drawer.used_images);
+            uses.extend(images.iter().cloned());
+            drop(drawer);
+            let picture = recorder.finish_recording_as_picture(None)?;
+            self.ask(&images, Some(bounds));
+            let missing: Vec<String> = images.into_iter().map(|(key, _)| key).collect();
+            self.wait_for(missing.iter().map(String::as_str), bounds);
+            self.drew_with(drew.iter().map(String::as_str), slot, ANY_ZOOM);
+            self.pictures.insert(key, Recorded { picture, counts, missing, waiting, uses });
+            slow(&self.pictures);
         }
         self.pictures.get(&key)
     }
 
     /// Notes that unit `unit` drew with images `keys`, which bigger would be
     /// drawn otherwise from zoom `from` to `to`, see `image_units`
-    fn drew_with<'a>(&mut self, keys: impl IntoIterator<Item = &'a str>, unit: (usize, bool), (from, to): (f32, f32)) {
+    fn drew_with<'a>(&mut self, keys: impl IntoIterator<Item = &'a str>, unit: usize, (from, to): (f32, f32)) {
         for key in keys {
             let span = noted(&mut self.image_units, key, HashMap::new).entry(unit).or_insert(DREW_WHOLE);
             *span = (span.0.min(from), span.1.max(to));
@@ -10850,13 +10833,13 @@ impl Painter {
     fn drawn(&mut self, unit: usize, level: i32, aa: bool, scale: f32) -> Option<(Drawn, Counts)> {
         let recorded = self.picture(unit, level, aa)?;
         let (picture, counts) = (recorded.picture.clone(), recorded.counts);
-        let (slot, section, bounds, alone) = (self.units[unit].slot, self.units[unit].section, self.units[unit].bounds, self.units[unit].alone);
+        let (slot, bounds, alone) = (self.units[unit].slot, self.units[unit].bounds, self.units[unit].alone);
         let device: skia_safe::IRect = Rect::from_ltrb(bounds.left * scale, bounds.top * scale, bounds.right * scale, bounds.bottom * scale).round_out();
         let device = device.with_outset((1, 1));
         if self.rasters_off || !alone || device.width() > RASTER_SIDE || device.height() > RASTER_SIDE || device.width().max(device.height()) < RASTER_MIN {
             return Some((Drawn::Picture(picture), counts));
         }
-        let key = (slot, section, level, aa, scale.to_bits());
+        let key = (slot, level, aa, scale.to_bits());
         let frame = self.frame;
         if let Some(raster) = self.rasters.get_mut(&key).filter(|raster| raster.picture == picture.unique_id()) {
             raster.used = frame;
@@ -10911,7 +10894,7 @@ impl Painter {
         if self.rasters_off || !(scale > 0.0) {
             return None;
         }
-        let (slot, section, bounds) = (self.units[unit].slot, self.units[unit].section, self.units[unit].bounds);
+        let (slot, bounds) = (self.units[unit].slot, self.units[unit].bounds);
         let power = scale.log2().ceil() as i32;
         let side = 2f32.powi(power);
         let (width, height) = ((bounds.width() * side).ceil() as i32 + 2, (bounds.height() * side).ceil() as i32 + 2);
@@ -10921,13 +10904,13 @@ impl Painter {
         if let Some(found) = self.kept_thumb(unit, power) {
             return Some(found);
         }
-        let key = (slot, section, power);
+        let key = (slot, power);
         // From a sharper one drawn before this draw, halved
         for sharper in power + 1..=power + 3 {
             if self.kept_thumb(unit, sharper).is_none() {
                 continue;
             }
-            let Some(source) = self.thumbs.get(&(slot, section, sharper)) else { continue };
+            let Some(source) = self.thumbs.get(&(slot, sharper)) else { continue };
             let (source_page, source_from, serial) = (source.page, source.from, source.serial);
             let (picture, picture_level, waiting, counts, under, version) = (source.picture, source.picture_level, source.waiting, source.counts, source.under, source.version);
             let Some(image) = self.page_image(source_page, serial) else { continue };
@@ -10961,7 +10944,7 @@ impl Painter {
         }
         // Any picture of it kept will do, the more detailed the better
         let level = self.level(&self.units[unit], side, false);
-        let kept = (level..=level + 4).chain((level - 2..level).rev()).find(|&other| self.pictures.contains_key(&(slot, section, other, true)));
+        let kept = (level..=level + 4).chain((level - 2..level).rev()).find(|&other| self.pictures.contains_key(&(slot, other, true)));
         let picture_level = kept.unwrap_or(level);
         // One not drawn the same alone is drawn over the thumbs of what's
         // under it, made before this draw
@@ -10972,7 +10955,7 @@ impl Painter {
                 if !Rect::intersects2(&self.units[lower].bounds, &bounds) {
                     continue;
                 }
-                let lower_key = (self.units[lower].slot, self.units[lower].section, power);
+                let lower_key = (self.units[lower].slot, power);
                 let found = self.kept_thumb(lower, power).is_some().then(|| self.thumbs.get(&lower_key)).flatten().map(|thumb| (thumb.page, thumb.serial, thumb.from, thumb.to, thumb.under != 0));
                 let Some((lower_page, serial, from, to, over)) = found else {
                     // Later, once that has a thumb, unless it can't have one
@@ -11033,7 +11016,7 @@ impl Painter {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         for lower in &self.units[..unit] {
             if Rect::intersects2(&lower.bounds, &bounds) {
-                (lower.slot, lower.section, lower.bounds.left.to_bits(), lower.bounds.top.to_bits(), lower.bounds.right.to_bits(), lower.bounds.bottom.to_bits()).hash(&mut hasher);
+                (lower.slot, lower.bounds.left.to_bits(), lower.bounds.top.to_bits(), lower.bounds.right.to_bits(), lower.bounds.bottom.to_bits()).hash(&mut hasher);
                 self.mark(lower).hash(&mut hasher);
             }
         }
@@ -11043,8 +11026,8 @@ impl Painter {
     /// Unit `unit`'s thumb for `power`, if it's kept and still as the unit
     /// is drawn
     fn kept_thumb(&mut self, unit: usize, power: i32) -> Option<(Drawn, Counts)> {
-        let (slot, section, bounds) = (self.units[unit].slot, self.units[unit].section, self.units[unit].bounds);
-        let thumb = self.thumbs.get(&(slot, section, power))?;
+        let (slot, bounds) = (self.units[unit].slot, self.units[unit].bounds);
+        let thumb = self.thumbs.get(&(slot, power))?;
         let page = self.thumb_pages.get(thumb.page)?;
         if page.generation != thumb.generation || thumb.to != bounds || thumb.version != self.mark(&self.units[unit]) {
             return None;
@@ -11052,7 +11035,7 @@ impl Painter {
         if thumb.under != 0 && thumb.under != self.under(unit) {
             return None;
         }
-        let fine = match self.pictures.get(&(slot, section, thumb.picture_level, true)) {
+        let fine = match self.pictures.get(&(slot, thumb.picture_level, true)) {
             Some(recorded) => recorded.picture.unique_id() == thumb.picture,
             None => !thumb.waiting,
         };
@@ -11102,7 +11085,7 @@ impl Painter {
             let power = scale.log2().ceil() as i32;
             let mut near: Vec<(f32, usize)> = (0..self.units.len())
                 .filter(|&unit| Rect::intersects2(&self.units[unit].bounds, &area))
-                .filter(|&unit| !self.thumbs.contains_key(&(self.units[unit].slot, self.units[unit].section, power)))
+                .filter(|&unit| !self.thumbs.contains_key(&(self.units[unit].slot, power)))
                 .map(|unit| {
                     let center = self.units[unit].bounds.center();
                     ((center.x - cx).hypot(center.y - cy), unit)
@@ -11627,7 +11610,7 @@ impl Painter {
     /// what's drawn as it's shown
     fn page_under<'a>(&self, shown: impl IntoIterator<Item = &'a Unit>) -> Option<Color4f> {
         let page = self.page_color().filter(|_| !self.off_page)?;
-        let blends = shown.into_iter().any(|unit| unit.place.is_some() && unit.blends);
+        let blends = shown.into_iter().any(|unit| unit.blends);
         self.page_drawn.set(self.page_drawn.get() || blends);
         blends.then_some(page)
     }
@@ -11870,10 +11853,10 @@ impl Painter {
             levels.push(picture_level(whole.layer.px));
         }
         // Thumbs stay as they are only while the pictures they're of do
-        let thumbed: std::collections::HashSet<(usize, bool, i32)> = self.thumbs.iter().map(|(&(slot, section, _), thumb)| (slot, section, thumb.picture_level)).collect();
+        let thumbed: std::collections::HashSet<(usize, i32)> = self.thumbs.iter().map(|(&(slot, _), thumb)| (slot, thumb.picture_level)).collect();
         let exact: Vec<i32> = self.tiles.keys().map(|key| EXACT_LEVEL + (key.px() * EXACT_STEPS).round() as i32).collect();
-        self.pictures.retain(|&(slot, section, level, aa), _| {
-            if aa && thumbed.contains(&(slot, section, level)) {
+        self.pictures.retain(|&(slot, level, aa), _| {
+            if aa && thumbed.contains(&(slot, level)) {
                 return true;
             }
             if level >= EXACT_LEVEL {
@@ -11966,7 +11949,7 @@ impl Painter {
             .units
             .iter()
             .filter(|unit| Rect::intersects2(&unit.bounds, &area))
-            .filter_map(|unit| self.pictures.get(&(unit.slot, unit.section, self.level(unit, px, true), aa)))
+            .filter_map(|unit| self.pictures.get(&(unit.slot, self.level(unit, px, true), aa)))
             .map(|recorded| recorded.waiting)
             .sum();
         let info = ImageInfo::new((width as i32, height as i32), ColorType::RGBA8888, AlphaType::Unpremul, None);
@@ -12043,10 +12026,7 @@ impl Painter {
                     }
                     best = best.min(ms);
                 }
-                let name = match (&self.units[unit].place, &self.tree) {
-                    (Some(place), Some(tree)) => tree.census(place.id),
-                    _ => String::new(),
-                };
+                let name = self.tree.as_ref().map_or_else(String::new, |tree| tree.census(self.units[unit].place.id));
                 rows.push((best, name, picture.approximate_op_count(), first, made));
             }
             rows.sort_by(|a, b| b.3.total_cmp(&a.3));
@@ -12306,11 +12286,10 @@ impl Painter {
                     let mut post = skia_safe::Matrix::translate(offset);
                     post.pre_scale((px, px), None);
                     for &unit in &units {
-                        let Some(place) = &self.units[unit].place else { continue };
                         canvas.save();
                         canvas.concat(&post);
                         let mut drawer = Drawer::new(tree, &self.images, &self.kit, canvas, 1.0);
-                        drawer.place(place);
+                        drawer.place(&self.units[unit].place);
                         drop(drawer);
                         canvas.restore();
                     }
@@ -12417,10 +12396,7 @@ impl Painter {
                 .iter()
                 .map(|(took, unit, made)| {
                     let u = &self.units[*unit];
-                    let id = match (&u.place, &self.tree) {
-                        (Some(place), Some(tree)) => tree.census(place.id),
-                        _ => String::new(),
-                    };
+                    let id = self.tree.as_ref().map_or_else(String::new, |tree| tree.census(u.place.id));
                     format!("{{\"ms\":{:.2},\"made\":{made},\"node\":\"{id}\",\"px\":\"{}x{}\",\"alone\":{}}}", ms(*took), (u.bounds.width() * px) as i32, (u.bounds.height() * px) as i32, u.alone)
                 })
                 .collect();
