@@ -917,7 +917,7 @@ await check("memory the browser takes back has frames come as requests", async (
 // them, both slow, searches and layouts, bytes copied and made, and time.
 // Counted as at 125 frames a second, but for the last two
 const costs = [];
-const cost = async (name, count, { selected = 0, dragging = false, each }) => {
+const cost = async (name, count, { selected = 0, dragging = false, each, first = () => {} }) => {
   let [reads, made, copied] = [0, 0, 0];
   const read = (object, values) => {
     for (const key in values) Object.defineProperty(object, key, { configurable: true, enumerable: true, get: () => (reads++, values[key]) });
@@ -941,6 +941,7 @@ const cost = async (name, count, { selected = 0, dragging = false, each }) => {
     for (const one of some) {
       clock();
       const time = (page.document.timeline.currentTime += 8);
+      first();
       tell("pointermove", { timeStamp: performance.now(), target: page.document.body, buttons: dragging ? 1 : 0 });
       requestAnimationFrame(() => (page._fullscreen_.onFrame(), send(one)));
       for (let i = 0; i < 4; i++) requestAnimationFrame(() => {});
@@ -989,6 +990,12 @@ await cost("drag of a layer", COUNT, { selected: 1, dragging: true, each: () => 
 const lot = await cost("drag of 500", COUNT, { selected: 500, dragging: true, each: () => edit(40_000) });
 await cost("typing", COUNT, { selected: 1, each: () => edit(3000) });
 await cost("a frame of what's as it was", COUNT, { each: () => still });
+await cost("opening a big page", COUNT, { each: (i) => ({ ...edit(200_000), updateMode: i ? 1 : 0 }) });
+const show = (visibilityState) => {
+  Object.assign(page.document, { hidden: visibilityState === "hidden", visibilityState });
+  tell("visibilitychange");
+};
+await cost("switching to the tab", COUNT, { first: () => (show("hidden"), show("visible"), tell("resize")), each: () => still });
 await check("nothing's asked of the plugin API as only the view moves, but for guides of a page shown since", async () => {
   ok(pan.reads < 0.1 && !pan.made, `${pan.reads} read a frame, ${pan.made} made`);
   const told = (more) => (send(frame({ ...still, ...more })), taken().header.guides);
