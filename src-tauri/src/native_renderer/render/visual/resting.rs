@@ -4,12 +4,13 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use super::super::pace::{self, HELD_TO};
-use super::super::{EXACT_DRAWN, FITS, NO_SLICE, SEEMS_SLOW, SLICES, TILE};
+use super::super::{EXACT_DRAWN, FITS, FITS_ALWAYS, NO_SLICE, SEEMS_SLOW, SLICES, TILE};
 use super::bursts::{Cards, ACROSS, APART, GRAY};
 use super::open;
 use super::picture::Picture;
 use super::resized::Editing;
 use super::stage::{Look, Stage, Till};
+use super::Set;
 
 const SIZE: (u32, u32) = (900, 500);
 /// Cards' edges are between whole pixels at it, wherever the view is
@@ -160,20 +161,31 @@ fn ends_however_slow() {
 #[test]
 fn photos_over_the_budget() {
     let whole = Look::new(-20.0, -20.0, SCALE, SIZE).on_pixels();
-    let mut stage = stage(false, whole);
-    for held in [&NO_SLICE, &SEEMS_SLOW] {
-        held.store(true, Ordering::Relaxed);
-    }
+    zoomed_over_the_budget(stage(false, whole), whole, 60);
+}
+
+/// Nor where they're gone over before any of them is drawn at the zoom the
+/// view's gone to, when nothing said they're needed there
+#[test]
+fn photos_over_the_budget_not_drawn_yet() {
+    let whole = Look::new(-20.0, -20.0, SCALE, SIZE).on_pixels();
+    let mut stage = stage(false, whole.zoomed(SCALE * 0.9));
+    // Drawn with all its photos there
+    stage.look(whole);
+    stage.still();
+    let _always = Set::to(&FITS_ALWAYS, true);
+    // 14 are at best, and up to 46 were before, though not each time
+    zoomed_over_the_budget(stage, whole, 20);
+}
+
+fn zoomed_over_the_budget(mut stage: Stage, whole: Look, most: usize) {
+    let _slow = [&NO_SLICE, &SEEMS_SLOW].map(|held| Set::to(held, true));
     let asked = stage.images.asked.load(Ordering::SeqCst);
     stage.look(whole.zoomed(SCALE * 1.31));
-    let still = stage.ask(Till::Still).recv_timeout(Duration::from_secs(40));
-    for held in [&NO_SLICE, &SEEMS_SLOW] {
-        held.store(false, Ordering::Relaxed);
-    }
+    stage.rest(Till::Still);
     let asked = stage.images.asked.load(Ordering::SeqCst) - asked;
     println!("{asked} asked for");
-    assert!(still.is_ok(), "still drawing after 40s, {asked} photos asked for");
-    assert!(asked < 60, "{asked} photos of 300 asked for again");
+    assert!(asked < most, "{asked} photos of 300 asked for again");
 }
 
 /// Images are gone over for ones to let go of as the view moves, not each

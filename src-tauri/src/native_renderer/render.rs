@@ -1231,6 +1231,9 @@ fn private() -> usize {
 /// Times images have been gone over for ones to let go of while drawing
 #[cfg(test)]
 pub(super) static FITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Has them gone over as often as they ever may be
+#[cfg(test)]
+static FITS_ALWAYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Times it's being given back, or about to be
 #[cfg(test)]
@@ -9126,6 +9129,10 @@ impl Painter {
             return false;
         }
         let (held, budget) = (self.images.bytes(), self.images_budget());
+        #[cfg(test)]
+        if FITS_ALWAYS.load(std::sync::atomic::Ordering::Relaxed) {
+            return held > budget;
+        }
         held > budget && (since > FIT_SOON || self.kept_for_levels || held > budget.max(seen_most()) && held > self.fitted_to + FIT_GREW)
     }
 
@@ -9392,8 +9399,12 @@ impl Painter {
             }
         }
         self.unrecorded.retain(|unit, _| near_units.contains_key(unit) && !at_this_zoom.contains(unit));
-        for (unit, (drawn_px, uses)) in &self.unrecorded {
-            let (shown, close) = near_units[unit];
+        // Till a unit's drawn at this zoom, what it's drawn with at others,
+        // or photos in view would be made small just before that
+        let other_zooms = self.pictures.iter().filter(|(&(slot, level, _), _)| !is_draft(level) && near_units.contains_key(&slot) && !at_this_zoom.contains(&slot));
+        let other_zooms = other_zooms.map(|(&(slot, level, _), recorded)| (slot, level_px(level), &recorded.uses));
+        for (unit, drawn_px, uses) in other_zooms.chain(self.unrecorded.iter().map(|(&unit, (drawn_px, uses))| (unit, *drawn_px, uses))) {
+            let (shown, close) = near_units[&unit];
             for (key, width) in uses {
                 let entry = need.entry(key.clone()).or_insert(0.0);
                 *entry = entry.max(width * (px / drawn_px.max(1e-6)) as f64);
