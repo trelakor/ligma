@@ -653,21 +653,24 @@ fn shaders_of_copies_run_once() {
             }
         });
 
+        let all = copies.len();
         counts();
         let stage = open.tab();
         stage.forget();
         stage.send(&alone, |header| both.put(header));
         stage.still();
-        let ((asked, once, _), least) = (counts(), held());
+        let ((asked, once, within), least) = (counts(), held());
         let stage = open.tab();
         stage.forget();
         stage.send(&page.whole(), |header| both.put(header));
         stage.still();
         let ((nodes, ran, shared), most) = (counts(), held());
-        println!("{test}: {once} runs for {asked} nodes, {least} KB of images, and with a copy of each {ran} for {nodes}, {shared} images shared, {most} KB");
-        assert!(asked >= 19 && nodes == asked * 2, "{test}: {nodes} nodes had their shaders run, {asked} without the copies");
-        assert!(ran == once && once + 3 <= asked, "{test}: {ran} runs for {nodes} nodes, {once} without the copies");
-        assert!(shared >= nodes - ran && most <= least + 64, "{test}: {shared} images were shared, {most} KB in all, {least} without the copies");
+        println!("{test}: {all} nodes, {once} runs for {asked} drawn for them, {within} images shared, {least} KB, and with a copy of each {ran} for {nodes}, {shared} shared, {most} KB");
+        // One whose other's was done by then takes that, with nothing drawn
+        // for it to run on, as many do where the renderer's held up
+        assert!(all >= 19 && asked <= all && nodes <= all * 2, "{test}: {asked} drawn for {all} nodes, and {nodes} with the copies");
+        assert!(ran == once && once + 3 <= all, "{test}: {ran} runs with the copies, {once} without them");
+        assert!(within >= all - once && shared >= all * 2 - ran && most <= least + 64, "{test}: {shared} images were shared, {most} KB in all, {least} without the copies");
 
         // As sharp closer up, from the same runs, and shared again once
         // they've been let go of
