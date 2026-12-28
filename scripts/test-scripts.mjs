@@ -477,30 +477,119 @@ const CHECKS = async () => {
     spot.replaceChildren();
     await until(() => !document.querySelector('[data-ligma-3d="panel"]'), "its editor's still open");
   });
-  await check("what's carried across a split is what's pasted there, whatever page is shown since", async () => {
-    const page = window.figma.currentPage;
-    window.figma.viewport.center = { x: 0, y: 0 };
-    const layer = (id, at) => ({ id, x: at, y: at, width: 10, height: 10, removed: false, remove() { this.removed = true; } });
-    const other = { id: "0:2", type: "PAGE", selection: [], children: [layer("2:1", 5), layer("2:2", 50)] };
-    const { children } = page;
+  await check("what's carried across a split is only what was pasted, whoever else adds to the page or shows another", async () => {
+    const { currentPage: had, viewport } = window.figma;
+    const { now } = performance;
+    let later = 0;
+    performance.now = () => now.call(performance) + later;
+    viewport.center = { x: 0, y: 0 };
+    let made = 0;
+    const layer = (at, more) => {
+      const node = {
+        id: `5:${made++}`, type: "RECTANGLE", x: at, y: at, width: 10, height: 10, removed: false, parent: null,
+        get absoluteBoundingBox() { return { x: this.x + (this.parent?.x ?? 0), y: this.y + (this.parent?.y ?? 0), width: this.width, height: this.height }; },
+        remove() { this.removed = true; this.parent.children = this.parent.children.filter((each) => each !== this); },
+        appendChild(child) { if (child.parent) child.parent.children = child.parent.children.filter((each) => each !== child); child.parent = this; this.children = [...this.children, child]; },
+        ...more,
+      };
+      return node;
+    };
+    // As it lands: not under the pointer yet
+    const add = (to, node) => (to.appendChild(node), node);
+    const pageOf = (id) => layer(undefined, { id, type: "PAGE", selection: [], children: [], absoluteBoundingBox: undefined });
+    const start = (count = 1) => {
+      const page = (window.figma.currentPage = pageOf("0:7"));
+      const theirs = [add(page, layer(3))];
+      const frame = add(page, layer(-200, { type: "FRAME", width: 400, height: 400, children: [] }));
+      theirs.push(frame, add(frame, layer(4)));
+      window.__ligmaCarryIn({ html: "<p>", offset: { x: 0, y: 0 }, count, at: [500, 300] });
+      const was = () => theirs.map(({ id, x, y, removed, parent }) => [id, x, y, removed, parent.id].join());
+      return { page, frame, theirs, was };
+    };
+    const move = () => window.__ligmaCarryMove(700, 400);
+    // How it ends, asked till it's told as Ligma does
+    const ending = (keep) => {
+      for (let i = 0; i < 200; i++) {
+        const answer = window.__ligmaCarryEnd(keep);
+        if (answer !== null) return answer;
+        later += 50;
+      }
+      return "never";
+    };
     try {
-      for (const keep of [false, true]) {
-        window.figma.currentPage = page;
-        page.children = [layer("1:1000", 1)];
-        window.__ligmaCarryIn({ html: "<p>", offset: { x: 0, y: 0 } });
-        window.figma.currentPage = other;
-        window.__ligmaCarryMove(700, 400);
-        is([window.__ligmaCarryEnd(keep), other.children.map(({ x, removed }) => [x, removed])], [null, [[5, false], [50, false]]], "another page's layers, before it's landed");
-        const pasted = layer("1:1001", 1);
-        page.children.push(pasted);
-        is([window.__ligmaCarryEnd(keep), pasted.removed, pasted.x !== 1, page.children[0].x], [keep, !keep, true, 1], "once it has");
-        is([page.selection.length, other.selection.length], [keep ? 1 : 0, 0], "what's selected");
-        page.selection = [];
+      for (const keep of [true, false]) {
+        const ends = [keep, !keep];
+        const how = keep ? "dropped there" : "dropped back";
+        // Someone else's layer before ours, with it and after it
+        {
+          const { page, theirs, was } = start();
+          theirs.push(add(page, layer(5)));
+          const before = was();
+          move();
+          is([window.__ligmaCarryEnd(keep), was()], [null, before], `${how}, theirs first`);
+          theirs.push(add(page, layer(6)));
+          const ours = add(page, layer(7));
+          // Selected a moment after it's there
+          before.push(...was().slice(-1));
+          move();
+          is([was(), ours.x], [before, 7], `${how}, before ours is selected`);
+          page.selection = [ours];
+          move();
+          theirs.push(add(page, layer(8)));
+          before.push(...was().slice(-1));
+          is([ending(keep), ours.removed, ours.x !== 7, was()], [...ends, true, before], `${how}, theirs around ours`);
+        }
+        // Never selected, so not known to be ours
+        {
+          const { page, theirs, was } = start();
+          theirs.push(add(page, layer(5)));
+          const before = was();
+          move();
+          is([ending(keep), was(), page.selection.length], [false, before, 0], `${how}, none selected`);
+        }
+        // Fewer than were carried, or one there before that's been clicked
+        {
+          const { page, theirs, was } = start(2);
+          const ours = add(page, layer(7));
+          theirs.push(ours);
+          page.selection = [ours];
+          const before = was();
+          move();
+          is([ending(keep), was()], [false, before], `${how}, one of two`);
+          const other = start();
+          other.page.selection = [other.theirs[2]];
+          const there = other.was();
+          move();
+          is([ending(keep), other.was()], [false, there], `${how}, one that was there selected`);
+        }
+        // Pasted into the frame under the pointer: brought out of it
+        {
+          const { page, frame, theirs, was } = start();
+          theirs.push(add(frame, layer(5)));
+          const before = was();
+          const ours = add(frame, layer(7));
+          page.selection = [ours];
+          move();
+          is([ending(keep), ours.removed, ours.parent === page, was()], [...ends, true, before], `${how}, into a frame`);
+        }
+        // Another page shown before it's landed
+        {
+          const { page, was } = start();
+          const before = was();
+          const other = (window.figma.currentPage = pageOf("0:8"));
+          const [one, two] = [add(other, layer(5)), add(other, layer(50))];
+          other.selection = [two];
+          move();
+          is([window.__ligmaCarryEnd(keep), one.x, two.x, one.removed, two.removed], [null, 5, 50, false, false], `${how}, with another page shown`);
+          const ours = add(page, layer(7));
+          page.selection = [ours];
+          is([ending(keep), ours.removed, ours.x !== 7, was(), other.selection.length], [...ends, true, before, 1], `${how}, once it's landed there`);
+        }
       }
     } finally {
-      page.children = children;
-      window.figma.currentPage = page;
-      delete window.figma.viewport.center;
+      delete performance.now;
+      delete viewport.center;
+      window.figma.currentPage = had;
     }
   });
   await check("Pencil's panel has the lasso's looks while that's picked, and no longer", async () => {

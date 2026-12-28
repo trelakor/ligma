@@ -187,7 +187,7 @@ pub const CARRY_JS: &str = r#"(() => {
     const data = new DataTransfer();
     if (!clipboard("copy", data) || !data.getData("text/html")) return;
     // Where it was grabbed, from where it was when pressed
-    out = { nodes, html: data.getData("text/html"), offset: { x: press.at.x - press.pointer.x, y: press.at.y - press.pointer.y } };
+    out = { nodes, html: data.getData("text/html"), offset: { x: press.at.x - press.pointer.x, y: press.at.y - press.pointer.y }, at: [e.clientX, e.clientY] };
     press = null;
     window.__ligmaSplitAsk?.("carry");
   }, true);
@@ -196,7 +196,7 @@ pub const CARRY_JS: &str = r#"(() => {
     held = false;
   }, true);
   Object.defineProperty(window, "__ligmaCarryOut", {
-    value: () => out && { html: out.html, offset: out.offset },
+    value: () => out && { html: out.html, offset: out.offset, count: out.nodes.length, at: out.at },
   });
   // Puts `nodes` with `offset` from the point of the canvas at `x`, `y`
   const follow = (figma, nodes, offset, x, y) => {
@@ -249,11 +249,28 @@ pub const CARRY_JS: &str = r#"(() => {
     },
   });
 
-  // In: pasted at the top level, then kept under the pointer. What came
-  // in is what's new at the top level
+  // In: pasted, then kept under the pointer at the top level. What came in
+  // is as many as were carried that are selected, as Figma selects what it
+  // pastes, and weren't there before. Others may add layers meanwhile, so
+  // with any doubt nothing on the page is touched
   let carried = null;
+  // The ids in the page and in each layer Figma may paste into, those at
+  // one of `points`
+  const within = (page, points) => {
+    const known = new Map();
+    const look = (parent) => {
+      known.set(parent.id, new Set(parent.children.map((n) => n.id)));
+      for (const n of parent.children) {
+        if (!("children" in n) || n.type === "INSTANCE") continue;
+        const b = n.absoluteBoundingBox;
+        if (!b || points.some((p) => p && p.x >= b.x && p.x <= b.x + b.width && p.y >= b.y && p.y <= b.y + b.height)) look(n);
+      }
+    };
+    look(page);
+    return known;
+  };
   Object.defineProperty(window, "__ligmaCarryIn", {
-    value: ({ html, offset }) => {
+    value: ({ html, offset, count, at }) => {
       const figma = api();
       carried = null;
       if (!figma) return;
@@ -262,17 +279,25 @@ pub const CARRY_JS: &str = r#"(() => {
       data.setData("text/html", html);
       data.setData("text/plain", "");
       const page = figma.currentPage;
-      const before = new Set(page.children.map((n) => n.id));
+      const before = within(page, [figma.viewport.center, world(figma, ...at)]);
       // Figma doesn't always mark the paste as handled: what lands tells
       clipboard("paste", data);
-      carried = { offset, page, before, nodes: null, at: null, started: performance.now() };
+      carried = { offset, page, before, count, nodes: null, at: null, started: performance.now() };
     },
   });
   // Pasting can take a moment, and another page can be shown meanwhile
   const landed = () => {
     if (!carried.nodes) {
-      const fresh = carried.page.children.filter((n) => !carried.before.has(n.id));
-      if (fresh.length) carried.nodes = fresh;
+      const { page, before, count } = carried;
+      const fresh = page.selection.filter((n) => before.has(n.parent?.id) && !before.get(n.parent.id).has(n.id));
+      if (fresh.length !== count) return null;
+      carried.nodes = fresh;
+      for (const node of fresh) {
+        if (node.parent.id === page.id) continue;
+        try {
+          page.appendChild(node);
+        } catch {}
+      }
     }
     return carried.nodes;
   };
@@ -285,15 +310,19 @@ pub const CARRY_JS: &str = r#"(() => {
     },
   });
   // With `keep`, true if what was carried came in, false if not; without,
-  // it's deleted again. Null while the paste is still landing, for a while
+  // it's deleted again, not undone, as the last to undo may be the user's.
+  // Null while the paste is still landing, for a while
   Object.defineProperty(window, "__ligmaCarryEnd", {
     value: (keep) => {
       const figma = api();
       if (!carried) return false;
+      // Its layers may be selected a moment after they're there, and
       // Figma's API can be out of reach for a moment while it pastes
-      if (!figma) return performance.now() - carried.started < 3000 ? null : ((carried = null), false);
+      carried.ended ??= performance.now();
+      const waiting = performance.now() - carried.started < 3000 || performance.now() - carried.ended < 500;
+      if (!figma) return waiting ? null : ((carried = null), false);
       if (!landed()) {
-        if (performance.now() - carried.started < 3000) return null;
+        if (waiting) return null;
       } else if (carried.at) {
         window.__ligmaCarryMove(...carried.at);
       }
@@ -301,7 +330,11 @@ pub const CARRY_JS: &str = r#"(() => {
       const nodes = carried.nodes?.filter((n) => !n.removed) ?? [];
       carried = null;
       if (!keep) {
-        for (const node of nodes) node.remove();
+        for (const node of nodes) {
+          try {
+            node.remove();
+          } catch {}
+        }
         return false;
       }
       if (nodes.length) page.selection = nodes;
