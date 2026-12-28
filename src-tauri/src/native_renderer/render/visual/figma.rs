@@ -101,6 +101,7 @@ figma! {
     letters [x1 x2 half small]
     turned_things [x1 x2 half small]
     patterned [x1 x2 half small]
+    in_patterns [x1 x2 half small]
     striped_glass [x1 x2 half small tiny]
     glass [x1 x2 small]
     glass_settings [x1 x2 close small tiny lit text rim]

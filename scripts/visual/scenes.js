@@ -1328,6 +1328,53 @@ const SCENES = {
     });
   },
 
+  // Effects on what a pattern repeats, by itself and shown at another size
+  async in_patterns() {
+    let made = 0;
+    const noise = (more) => ({ type: "NOISE", visible: true, noiseType: "MONOTONE", noiseSize: 2, density: 0.5, color: { r: 0.1, g: 0, b: 0.2, a: 1 }, ...more });
+    const texture = (more) => ({ type: "TEXTURE", visible: true, noiseSize: 3, radius: 5, clipToShape: false, ...more });
+    const glass = (more) => ({ type: "GLASS", visible: true, lightIntensity: 0.9, lightAngle: 45, refraction: 0.8, depth: 14, dispersion: 0.3, radius: 3, splay: 0.3, ...more });
+    const red = (more) => inner({ color: { r: 0.8, g: 0.1, b: 0.1, a: 0.6 }, ...more });
+    const bars = (f) => { for (let i = 0; i < 6; i++) rect(f, 5 + i * 20, 5, 10, 80, i % 2 ? solid(0.1, 0.5, 0.2) : solid(0.6, 0.1, 0.5)); };
+    const card = (effects, more = {}) => (f) => rect(f, 11, 11, 88, 68, solid(0.4, 0.5, 0.95), { cornerRadius: 12, effects: [].concat(effects), ...more });
+    const pane = (effects, more = {}) => (f) => { bars(f); rect(f, 17, 17, 76, 56, solid(1, 1, 1, 0.1), { cornerRadius: 24, effects: [].concat(effects), ...more }); };
+    const over = (scalingFactor, make, more = {}) => async (x, y, p) => {
+      const f = frame(p, 2000 + (made % 6) * 140, 120 * Math.floor(made++ / 6), 110, 90, [], { clipsContent: true });
+      make(f);
+      group([f]);
+      const n = rect(p, x, y, 140, 120);
+      await n.setFillsAsync([{ type: "PATTERN", sourceNodeId: f.id, tileType: "RECTANGULAR", scalingFactor, spacing: { x: 0, y: 0 }, horizontalAlignment: "START", ...more }]);
+      return n;
+    };
+    await cells({
+      "glass": over(0.5, pane(glass())),
+      "glass, as big": over(1, pane(glass())),
+      "glass, bigger": over(1.6, pane(glass())),
+      "clear glass, tiny": over(0.25, pane(glass({ radius: 0 }))),
+      "a star of glass": over(0.7, (f) => { bars(f); star(f, 15, 5, 80, 80, solid(1, 1, 1, 0.1), { effects: [glass({ depth: 8 })] }); }),
+      "noise": over(0.5, card(noise())),
+      "noise, bigger": over(1.4, card(noise({ noiseType: "DUOTONE", secondaryColor: { r: 1, g: 0.9, b: 0.2, a: 1 } }))),
+      "noise, tiny": over(0.25, card(noise({ noiseType: "MULTITONE", opacity: 0.8 }))),
+      "texture": over(0.5, card(texture())),
+      "texture and noise": over(0.5, card([texture({ radius: 6 }), noise()])),
+      "texture and noise, tiny": over(0.25, card([texture(), noise()])),
+      "a shadow inside": over(0.5, card(red())),
+      "a shadow inside, as big": over(1, card(red())),
+      "a shadow inside, bigger": over(1.5, card(red())),
+      "one that spreads": over(0.5, card(red({ spread: 6, offset: { x: 4, y: 0 } }), { cornerRadius: 0 })),
+      "one in a circle": over(0.5, (f) => oval(f, 11, 11, 88, 68, solid(1), { effects: [red()] })),
+      "shadows": over(0.5, card([shadow({ spread: 3 }), shadow({ offset: { x: 0, y: 1 }, radius: 2 })])),
+      "blurring what's behind": over(0.5, pane({ type: "BACKGROUND_BLUR", radius: 8, visible: true })),
+      "blurred": over(0.5, card(blur(5))),
+      "blurred more as it goes": over(0.5, card(blur(12, { blurType: "PROGRESSIVE", startRadius: 0, startOffset: { x: 0, y: 0.5 }, endOffset: { x: 1, y: 0.5 } }))),
+      "glass, every other moved": over(0.5, pane(glass()), { tileType: "HORIZONTAL_HEXAGONAL" }),
+      "glass on what's turned": async (x, y, p) => { const n = await over(0.5, pane(glass()))(x, y, p); n.resize(90, 80); n.rotation = -20; n.x = x + 10; n.y = y + 35; },
+      "glass on 3D": async (x, y, p) => { const f = frame(p, x, y, 140, 120, solid(0.93, 0.95, 1), { clipsContent: false }); f.scene3d = { perspective: 400, preserve3d: true }; const n = await over(0.5, pane(glass()))(20, 20, f); n.resize(100, 80); n.transform3d = { type: "FIXED_ORDER", translateZ: 0, rotateX: 20, rotateY: 35, rotateZ: 0 }; },
+      "noise on 3D": async (x, y, p) => { const f = frame(p, x, y, 140, 120, solid(0.93, 0.95, 1), { clipsContent: false }); f.scene3d = { perspective: 400, preserve3d: true }; const n = await over(0.5, card(noise()))(20, 20, f); n.resize(100, 80); n.transform3d = { type: "FIXED_ORDER", translateZ: 0, rotateX: 20, rotateY: 35, rotateZ: 0 }; },
+      "noise over a pattern of noise": async (x, y, p) => { const n = await over(0.5, card(noise()))(x + 10, y + 10, p); n.resize(120, 100); n.effects = [noise({ noiseSize: 5, color: { r: 1, g: 1, b: 1, a: 0.7 } })]; },
+    });
+  },
+
   // Whatever a layer can have, on ones turned in three dimensions, which
   // Skia draws rather than Vello
   async turned_things() {

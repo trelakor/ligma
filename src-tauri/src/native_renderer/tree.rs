@@ -3841,7 +3841,9 @@ impl<'a> Drawer<'a> {
     fn apart(&mut self, like: (Rect, f32), (sigma, gaussian): (f32, bool), base: Color4f, draw: impl FnOnce(&mut Drawer)) -> Option<skia_safe::Shader> {
         let (area, scale) = like;
         let size = ((area.width() * scale).ceil() as i32 + 1, (area.height() * scale).ceil() as i32 + 1);
-        let mut surface = self.canvas.new_surface(&self.canvas.image_info().with_dimensions(size), None)?;
+        // What's recorded, as a pattern's tile is, has none of its own
+        let plain = skia_safe::ImageInfo::new(size, skia_safe::ColorType::RGBA8888, skia_safe::AlphaType::Premul, None);
+        let mut surface = if self.patterns > 0 { skia_safe::surfaces::raster(&plain, None, None) } else { self.canvas.new_surface(&self.canvas.image_info().with_dimensions(size), None) }?;
         let mut to_image = Matrix::scale((scale, scale));
         to_image.pre_translate((-area.left, -area.top));
         let canvas = surface.canvas();

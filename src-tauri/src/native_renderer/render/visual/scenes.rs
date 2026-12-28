@@ -134,6 +134,7 @@ scenes! {
     letters [x1 x2 half small]
     turned_things [x1 x2 half small]
     patterned [x1 x2 half small]
+    in_patterns [x1 x2 half small]
     striped_glass [x1 x2 half small tiny]
     shaders [x1 x2 small]
 }
