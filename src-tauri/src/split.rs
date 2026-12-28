@@ -229,9 +229,11 @@ pub const CARRY_JS: &str = r#"(() => {
       const { nodes = [], was = [] } = out ?? {};
       out = null;
       if (!moved) {
-        const figma = api();
+        // On the page they're on, as another may be shown since
         const kept = nodes.filter((n) => !n.removed);
-        if (figma && kept.length) figma.currentPage.selection = kept;
+        let page = kept[0];
+        while (page && page.type !== "PAGE") page = page.parent;
+        if (page) page.selection = kept;
         return;
       }
       // Tried until they're gone: once the drag here has ended, or after a

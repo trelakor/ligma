@@ -2085,6 +2085,28 @@ const FILE_CHECKS = async (half) => {
     is([there.removed, tree(page)], [false, open.replace(/\)$/, ", copy)")], "the rest");
     for (const key of ["test:there", "other:gone"]) localStorage.removeItem(`ligma-unfinished:${key}:0`);
   });
+  await check("a layer carried over a split and back is selected on its own page, with another shown", async () => {
+    const [page, other] = file.pages;
+    const node = file.layer("carried", page, { width: 400, height: 400, relativeTransform: [[1, 0, -200], [0, 1, -200]] });
+    page.selection = [node];
+    const field = document.body.appendChild(Object.assign(document.createElement("input"), { className: "focus-target" }));
+    field.addEventListener("copy", (event) => (event.preventDefault(), event.clipboardData.setData("text/html", "<p>")));
+    const box = [...document.querySelectorAll("canvas")].map((each) => each.getBoundingClientRect()).sort((a, b) => b.width * b.height - a.width * a.height)[0];
+    const [x, y] = [box.left + box.width / 2, box.top + box.height / 2];
+    window.__ligmaSplit(false, { mine: [0, -9999, x + 50, 9999], theirs: [x + 50, -9999, 9999, 9999] });
+    try {
+      for (const [type, to] of [["pointerdown", x], ["pointermove", x + 10], ["pointermove", x + 90]]) document.body.dispatchEvent(new PointerEvent(type, { bubbles: true, button: 0, buttons: 1, clientX: to, clientY: y }));
+      is(window.__ligmaCarryOut()?.count, 1, "carried");
+      page.selection = [];
+      figma.currentPage = other;
+      window.__ligmaCarryDone(false);
+      is([page.selection.length, other.selection.length], [1, 0], "selected");
+    } finally {
+      window.__ligmaSplit(false);
+      dispatchEvent(new PointerEvent("pointerup"));
+      field.remove();
+    }
+  });
   // Figma's bar for an image, for Ligma's tools in it, and what Ligma sends
   // back for each image handed to it
   document.getElementById("spot").insertAdjacentHTML("beforeend", '<div data-secondary-toolbelt="true"><div><button><svg><path d="M0 0.5.5V15h6V9"/></svg><span>Crop</span></button></div></div>');
