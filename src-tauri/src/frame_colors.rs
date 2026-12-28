@@ -229,6 +229,7 @@ const PAGE_JS: &str = r##"(() => {
     const figma = window.figma;
     if (!state.on || !figma || !panel) {
       for (const row of document.querySelectorAll(`:is(${ROW})[${MARKED}]`)) clear(row);
+      all = true;
       return;
     }
     let nodes;

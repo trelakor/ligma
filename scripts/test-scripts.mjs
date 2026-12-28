@@ -826,6 +826,14 @@ const ACTIONS = () => {
         window.__nodes.delete(row.querySelector("[data-testid$=-layers-panel-row]").dataset.testid.replace("-layers-panel-row", ""));
         row.querySelector("[data-testid$=-layers-panel-row]").className += " going";
       },
+      "the plugin API's gone a while": async () => {
+        const { figma } = window;
+        window.figma = undefined;
+        icons(panel.children[4]).className = "gone";
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        window.figma = figma;
+        icons(panel.children[4]).className = "back";
+      },
       "a frame's added": () => {
         const [id, depth] = ["99:1", 0];
         new Layer(id, "FRAME", figma.currentPage);
@@ -836,7 +844,7 @@ const ACTIONS = () => {
     for (const [name, change] of Object.entries(changes)) {
       // Past the second for which how many frames there are is kept
       await new Promise((resolve) => setTimeout(resolve, 1300));
-      change();
+      await change();
       await settle();
       const now = looks();
       window.__ligmaFrameColors(JSON.parse(localStorage.getItem("ligma-frame-colors")) ?? { on: true, tint: true, palette: "rainbow", rev: 2 });
