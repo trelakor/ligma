@@ -1517,9 +1517,18 @@ struct Strata {
     /// drawn again alone
     sharper: [u64; 3],
     built: [Instant; 3],
+    /// Of each, which borders in another end what's in it, see `Under`
+    borders: [u64; 3],
     /// The units each shows, as of when it was drawn, see `Member`
     members: [Vec<Member>; 3],
 }
+
+/// What a unit's cut to besides its own edge, where an opaque border's over
+/// that in another of the pictures `Strata` keeps, or in none: which of its
+/// clips has that edge, none for its own, an outline under the border and
+/// where that is. Each picture has pixels partly covered, so what's in one
+/// shows past the border in another through the edge both are cut at
+type Under = (Option<usize>, skia_safe::Path, skia_safe::Matrix);
 
 /// A unit a layer `Strata` keeps shows: its slot, mark (see
 /// `Painter::mark`) and when an image it drew last came sharper
@@ -2501,6 +2510,8 @@ pub struct Painter {
     /// drawn, what part of a unit gone drew, see `TreeUnit::kept_part`
     unchanged: std::collections::HashSet<usize, std::hash::BuildHasherDefault<super::rt::IdHasher>>,
     strata: Option<Strata>,
+    /// What units end under, by index, as of when `Strata` was last looked at
+    unders: IdMap<usize, Vec<Under>>,
     /// The first and last units by index Vello draws, while a part of
     /// what's in the view is drawn
     only: Option<(usize, usize)>,
@@ -2952,6 +2963,7 @@ impl Painter {
             regroups_checked: false,
             unchanged: Default::default(),
             strata: None,
+            unders: IdMap::default(),
             only: None,
             under_at: None,
             over_at: None,
@@ -3872,6 +3884,7 @@ impl Painter {
         let settle = SETTLE.saturating_sub(self.zoom.1.elapsed());
         if editing.is_zero() {
             self.drop_strata();
+            self.unders.clear();
             self.changing.clear();
         }
         if !editing.is_zero() && settle.is_zero() && (behind || missing > 0 || self.whole.is_some()) {
@@ -6081,7 +6094,11 @@ impl Painter {
                             shows(&mut encoder.drew);
                             put_took += timer.elapsed();
                             let timer = Instant::now();
+                            let unders = only.and(self.unders.get(&index)).map_or(&[][..], Vec::as_slice);
+                            let ends = unders.iter().filter(|(clip, ..)| clip.is_none_or(|clip| fragment.cuts.contains(&clip)));
+                            let ends = ends.map(|(_, under, m)| super::vello::push_clip(&mut encoder.scene, under, view * super::vello::affine(m))).count();
                             encoder.scene.append(&fragment.scene, Some(at));
+                            (0..ends).for_each(|_| encoder.scene.pop_layer());
                             append_took += timer.elapsed();
                             if sizing() {
                                 biggest.push((fragment.scene.encoding().path_data.len() as u32, place.id, tree.info(place.id).count, unit.bounds));
@@ -6890,7 +6907,7 @@ impl Painter {
     /// each unit they show now one they showed, as it was, or with the
     /// rest it's split into that show, beside each other, one they showed
     /// as it was, in the same order. `sharper` is as `fill_strata` has it
-    fn regroup_strata(&mut self, at: (i32, i32, u32), phase: (f32, f32), layers: &[Option<(usize, usize, u64)>; 3], sharper: &[u64; 3], reach: Rect) {
+    fn regroup_strata(&mut self, at: (i32, i32, u32), phase: (f32, f32), layers: &[Option<(usize, usize, u64)>; 3], sharper: &[u64; 3], borders: &[u64; 3], reach: Rect) {
         let Some(strata) = self.strata.as_ref().filter(|strata| strata.at == at && strata.phase == phase) else { return };
         let shown = |unit: &Unit| Rect::intersects2(&unit.bounds, &reach);
         // Of each split, how many of what it's split into show
@@ -6903,7 +6920,7 @@ impl Painter {
         let mut kept: Vec<(usize, Vec<Member>, bool)> = Vec::new();
         for index in 0..3 {
             let (Some(was), Some((from, to, now))) = (strata.layers[index], layers[index]) else { continue };
-            if was == (from, to, now) {
+            if was == (from, to, now) || strata.borders[index] != borders[index] {
                 continue;
             }
             let members = self.members((from, to), reach);
@@ -6941,6 +6958,38 @@ impl Painter {
         }
     }
 
+    /// What each unit that's shown ends under, see `Under`, and by what of
+    /// that, where the units are drawn in the pictures `picture` says
+    fn unders(&self, px: f32, shown: impl Fn(&Unit) -> bool, picture: impl Fn(usize) -> usize) -> (IdMap<usize, Vec<Under>>, [u64; 3]) {
+        let (mut unders, mut keys) = (IdMap::default(), [0; 3]);
+        let Some(tree) = self.tree.as_ref() else { return (unders, keys) };
+        let shown = || self.units.iter().enumerate().filter(|(_, unit)| shown(unit)).map(|(index, unit)| (index, &unit.place));
+        let mut borders: HashMap<u64, Vec<(usize, super::tree::Border)>> = HashMap::new();
+        for (index, place) in shown() {
+            if let Some(border) = tree.border(&self.images, place, px) {
+                borders.entry(border.of).or_default().push((index, border));
+            }
+        }
+        if borders.is_empty() {
+            return (unders, keys);
+        }
+        let mut seen = std::collections::HashSet::new();
+        // Cut in a layer, what blends would with nothing
+        for (index, place) in shown().filter(|(index, _)| !self.units[*index].blends) {
+            let within = picture(index);
+            for (clip, of, at) in tree.edges(place) {
+                let over = |(above, border): &&(usize, super::tree::Border)| *above > index && picture(*above) != within && super::tree::same_place(&border.at, &at);
+                let Some((_, border)) = borders.get(&of).and_then(|borders| borders.iter().find(over)) else { continue };
+                unders.entry(index).or_insert_with(Vec::new).push((clip, border.under.clone(), border.at));
+                // Added up whichever comes first, as units come apart
+                if within < keys.len() && seen.insert((within, border.key)) {
+                    keys[within] = u64::wrapping_add(keys[within], border.key);
+                }
+            }
+        }
+        (unders, keys)
+    }
+
     /// The units an edit changes and those over them drawn again where they
     /// change in the whole view, over what's under them, kept from when
     /// they started changing (see `Strata`). False where it can't, or,
@@ -6967,8 +7016,21 @@ impl Painter {
             }
         }
         let Some((first, last)) = range else { return false };
-        let (layers, sharper) = {
-            let of = |units: &[Unit]| {
+        let (layers, sharper, unders, borders) = {
+            // Kept apart from those that draw the same over what's under
+            // them as over nothing, then put over that, after any that don't
+            let apart = |unit: &Unit| shown(unit) && (unit.blends || unit.custom);
+            let from = self.units[last + 1..].iter().rposition(apart).map_or(last + 1, |index| last + 2 + index);
+            // Those between, up to the first that doesn't, kept as well, as
+            // drawing them each frame took most of it
+            let before = self.units[last + 1..from].iter().position(apart).map(|index| last + 1 + index).filter(|before| *before > last + 1);
+            let (unders, borders) = self.unders(px, shown, |index| match index {
+                _ if index < first => 0,
+                _ if index >= from => 1,
+                _ if index > last && before.is_some_and(|before| index < before) => 2,
+                _ => 3,
+            });
+            let of = |units: &[Unit], borders: u64| {
                 let (mut hasher, mut sharper) = (std::collections::hash_map::DefaultHasher::new(), std::collections::hash_map::DefaultHasher::new());
                 let mut any = false;
                 for unit in units.iter().filter(|unit| shown(unit)) {
@@ -6976,29 +7038,23 @@ impl Painter {
                     self.mark(unit).hash(&mut hasher);
                     self.sharpened.get(&unit.slot).hash(&mut sharper);
                 }
+                borders.hash(&mut hasher);
                 (any.then(|| hasher.finish()), sharper.finish())
             };
-            let (under, under_sharper) = of(&self.units[..first]);
-            // Kept apart from those that draw the same over what's under
-            // them as over nothing, then put over that, after any that don't
-            let apart = |unit: &Unit| shown(unit) && (unit.blends || unit.custom);
-            let from = self.units[last + 1..].iter().rposition(apart).map_or(last + 1, |index| last + 2 + index);
-            let (over, over_sharper) = of(&self.units[from..]);
-            // Those between, up to the first that doesn't, kept as well, as
-            // drawing them each frame took most of it
-            let before = self.units[last + 1..from].iter().position(apart).map(|index| last + 1 + index);
+            let (under, under_sharper) = of(&self.units[..first], borders[0]);
+            let (over, over_sharper) = of(&self.units[from..], borders[1]);
             let (mid, mid_sharper) = match before {
-                Some(before) if before > last + 1 => {
-                    let (mid, sharper) = of(&self.units[last + 1..before]);
+                Some(before) => {
+                    let (mid, sharper) = of(&self.units[last + 1..before], borders[2]);
                     (mid.map(|mid| (last + 1, before - 1, mid)), sharper)
                 }
-                _ => (None, 0),
+                None => (None, 0),
             };
-            ([under.map(|under| (0, first - 1, under)), over.map(|over| (from, self.units.len() - 1, over)), mid], [under_sharper, over_sharper, mid_sharper])
+            ([under.map(|under| (0, first - 1, under)), over.map(|over| (from, self.units.len() - 1, over)), mid], [under_sharper, over_sharper, mid_sharper], unders, borders)
         };
         let over = layers[1].map(|(from, _, over)| (from, over));
         if !self.regroups.is_empty() {
-            self.regroup_strata(at, phase, &layers, &sharper, reach);
+            self.regroup_strata(at, phase, &layers, &sharper, &borders, reach);
         }
         let old = self.strata.as_ref().filter(|strata| strata.at == at && strata.phase == phase).map(|strata| (strata.layers, strata.sharper, strata.built));
         let keep: [bool; 3] = std::array::from_fn(|index| old.is_some_and(|(was, was_sharper, built)| was[index] == layers[index] && (was_sharper[index] == sharper[index] || built[index].elapsed() < STRATA_SHARPER)));
@@ -7007,6 +7063,7 @@ impl Painter {
             return false;
         }
         self.settle_shown();
+        self.unders = unders;
         // What's drawn of it takes no more than all of it did, so Vello's
         // room shrunk by tiles drawn since doesn't run out at the start of
         // a drag
@@ -7108,7 +7165,7 @@ impl Painter {
                 (sharp[index], built_at[index]) = (sharper[index], Instant::now());
             }
             built = timer.elapsed();
-            self.strata = Some(Strata { at, phase, layers, sharper: sharp, built: built_at, members });
+            self.strata = Some(Strata { at, phase, layers, sharper: sharp, built: built_at, borders, members });
         }
         // Where they were and are
         let mut areas = self.whole.as_ref().map_or_else(Vec::new, |whole| whole.patch.clone());

@@ -509,6 +509,17 @@ impl std::ops::Deref for Clips {
 /// of its own, see `Tree::clips_as_box`
 pub type Clip = (u32, Matrix, bool);
 
+/// An opaque border inside a shape, see `Tree::border`
+pub struct Border {
+    /// The shape's outline, by its content, and where it is
+    pub of: u64,
+    pub at: Matrix,
+    /// The outline that far in, in the shape's space
+    pub under: Path,
+    /// What of it shows in what's under it
+    pub key: u64,
+}
+
 /// See `Tree::look`
 pub struct Look {
     pub what: u64,
@@ -1050,9 +1061,9 @@ pub struct Tree {
     owns: IdMap<u32, (u64, u64)>,
     /// Pattern tiles, by source, tiling and scale
     patterns: Mutex<HashMap<(u32, u64, u32), PatternTile>>,
-    /// Outlines halfway under borders, by those of the shape and border,
-    /// whether that's outside and their scale, see `Drawer::bordered`
-    rings: Mutex<HashMap<(u64, u64, bool, i32), Option<rt::Outline>>>,
+    /// Outlines under borders, by those of the shape and border, how far
+    /// under it and their scale, see `Drawer::bordered` and `Tree::border`
+    rings: Mutex<HashMap<(u64, u64, Ring, i32), Option<rt::Outline>>>,
     /// Figma's noise octaves, see `OCTAVES` in run.rs
     pub octaves: Vec<f32>,
     /// Those of each other seed noise and grain have, as the page worked
@@ -2421,6 +2432,54 @@ impl Tree {
         node.geometry.as_ref()?.path.as_ref().map(|path| self.skia_path(path))
     }
 
+    /// The one node `id` draws, with nothing else done to it, and where
+    fn alone(&self, mut id: u32, mut at: Matrix) -> Option<(&Node, Matrix)> {
+        for _ in 0..8 {
+            let node = self.forest.get(id)?;
+            match node.op {
+                Op::StaticTransformBinding => at = Matrix::concat(&at, &rt::to_matrix(&node.transform?)),
+                Op::Group if node.children.len() == 1 => {
+                    id = node.children[0];
+                    continue;
+                }
+                Op::OcclusionScope => {}
+                _ => return Some((node, Matrix::concat(&at, &rt::to_matrix(&node.transform.unwrap_or(rt::IDENTITY))))),
+            }
+            id = node.child?;
+        }
+        None
+    }
+
+    /// Where unit `place` is an opaque border all around inside a shape, that
+    /// shape and how far what's in it may end under the border, drawn at `px`
+    pub fn border(&self, images: &HashMap<String, Img>, place: &Place, px: f32) -> Option<Border> {
+        let (node, at) = self.alone(place.id, place.at)?;
+        let (outline, stroke, false) = framed(images, node)? else { return None };
+        let scale = (px * at.scale_x().hypot(at.skew_y()).max(at.skew_x().hypot(at.scale_y()))).max(1e-6).log2().ceil().exp2();
+        let (shape, stroke) = (self.skia_path(outline), self.skia_path(stroke));
+        // No further than clears its smoothed edge, for a border made wider
+        // to leave what's under it as it is
+        let by = half_of_ring(&shape, &stroke)?.min(1.5 / scale);
+        let mut rings = self.rings.lock().unwrap();
+        if rings.len() > 256 {
+            rings.clear();
+        }
+        let under = rings.entry((shape.generation_id(), stroke.generation_id(), Ring::Edge, scale.log2() as i32)).or_insert_with(|| under_ring(&shape, &stroke, by, scale).map(rt::Outline::new)).as_deref().cloned()?;
+        let mut hasher = rt::Mixer::new();
+        (outline.content(), bits(&at), by.to_bits()).hash(&mut hasher);
+        Some(Border { of: outline.content(), at, under, key: hasher.finish() })
+    }
+
+    /// The outlines unit `place` may end at: those of its clips, by which of
+    /// them each is, and its own where it's no more than a fill, each with
+    /// where it is
+    pub fn edges(&self, place: &Place) -> impl Iterator<Item = (Option<usize>, u64, Matrix)> + '_ {
+        let of = |node: &Node| Some(node.geometry.as_ref()?.path.as_ref()?.content());
+        let clips = place.clips.clone();
+        let own = self.alone(place.id, place.at).filter(|(node, _)| node.op == Op::Fill).and_then(|(node, at)| Some((None, of(node)?, at)));
+        (0..clips.len()).filter_map(move |index| Some((Some(index), of(self.forest.get(clips[index].0)?)?, clips[index].1))).chain(own)
+    }
+
     /// Ids of nodes under the absolute `point`, from the top-level one down
     pub fn hit(&self, point: (f32, f32)) -> Vec<String> {
         let mut out = Vec::new();
@@ -2502,11 +2561,37 @@ struct Edge {
 }
 
 /// Whether `a` and `b` put things in the same place, but for how they round
-fn same_place(a: &Matrix, b: &Matrix) -> bool {
+pub fn same_place(a: &Matrix, b: &Matrix) -> bool {
     let (mut p, mut q) = ([0.0f32; 9], [0.0f32; 9]);
     a.get_9(&mut p);
     b.get_9(&mut q);
     p.iter().zip(&q).enumerate().all(|(n, (p, q))| (p - q).abs() <= if matches!(n, 2 | 5) { 1e-2 } else { 1e-7 + p.abs() * 1e-4 })
+}
+
+/// Which of the outlines under a border, in `Tree::rings`: halfway under one
+/// inside or outside, or only as far in as clears the shape's edge
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Ring {
+    Under,
+    Over,
+    Edge,
+}
+
+/// The outline of `node` and that of its border, where it has an opaque one
+/// inside or outside it, and whether that's outside
+fn framed<'n>(images: &HashMap<String, Img>, node: &'n Node) -> Option<(&'n rt::Path, &'n rt::Path, bool)> {
+    if node.op != Op::FillStroke || !node.ext().instance_transforms.is_empty() {
+        return None;
+    }
+    let out = match node.stroke_mode? {
+        rt::StrokeMask::Inside => false,
+        rt::StrokeMask::Outside => true,
+        _ => return None,
+    };
+    let ([fill], [stroke]) = (&node.fill_geometries[..], &node.stroke_geometries[..]) else { return None };
+    let hides = |paint: &Arc<rt::Paint>| paint.kind.unwrap_or(PaintType::Solid) == PaintType::Solid && !seen_through(images, paint);
+    stroke.paints.iter().any(hides).then_some(())?;
+    Some((fill.path.as_ref()?, stroke.path.as_ref()?, out))
 }
 
 /// The convex `outline` as far out as the middle of `stroke`, the part of it
@@ -2534,11 +2619,11 @@ fn half_of_ring(outline: &Path, stroke: &Path) -> Option<f32> {
     (outline.is_convex() && by > 0.0).then_some(by)
 }
 
-/// The convex `outline` as far in as the middle of `stroke`, the part of it
-/// kept inside, in lines. None unless that goes all the way around
-fn under_ring(outline: &Path, stroke: &Path, scale: f32) -> Option<Path> {
+/// The convex `outline` moved in `by`, up to halfway under `stroke`, the part
+/// of it kept inside, in lines. None unless that goes all the way around
+fn under_ring(outline: &Path, stroke: &Path, by: f32, scale: f32) -> Option<Path> {
     use skia_safe::PathVerb;
-    let by = half_of_ring(outline, stroke)? as f64;
+    let by = by as f64;
     let mut corners: Vec<[f64; 2]> = Vec::new();
     for rec in flat(outline, scale).iter() {
         if let Some(&at) = rec.points().last().filter(|_| matches!(rec.verb(), PathVerb::Move | PathVerb::Line)) {
@@ -3433,27 +3518,17 @@ impl<'a> Drawer<'a> {
     /// Figma, has each sample of a pixel in a shape or not, so what's under a
     /// border doesn't show past it
     fn bordered(&self, node: &Node, by: &Matrix) -> Option<Edge> {
-        if self.lens.is_none() || !self.aa || self.cast || node.op != Op::FillStroke || !node.ext().instance_transforms.is_empty() {
+        if self.lens.is_none() || !self.aa || self.cast {
             return None;
         }
-        let out = match node.stroke_mode? {
-            rt::StrokeMask::Inside => false,
-            rt::StrokeMask::Outside => true,
-            _ => return None,
-        };
-        let ([fill], [stroke]) = (&node.fill_geometries[..], &node.stroke_geometries[..]) else { return None };
-        let hides = |paint: &Arc<rt::Paint>| paint.kind.unwrap_or(PaintType::Solid) == PaintType::Solid && !seen_through(self.images, paint);
-        if !stroke.paints.iter().any(hides) {
-            return None;
-        }
-        let outline = self.tree.skia_path(fill.path.as_ref()?);
-        let stroke = self.tree.skia_path(stroke.path.as_ref()?);
+        let (outline, stroke, out) = framed(self.images, node)?;
+        let (outline, stroke) = (self.tree.skia_path(outline), self.tree.skia_path(stroke));
         let scale = self.device_scale().max(1e-6).log2().ceil();
         let mut rings = self.tree.rings.lock().unwrap();
         if rings.len() > 256 {
             rings.clear();
         }
-        let instead = rings.entry((outline.generation_id(), stroke.generation_id(), out, scale as i32)).or_insert_with(|| if out { over_ring(&outline, &stroke, scale.exp2()) } else { under_ring(&outline, &stroke, scale.exp2()) }.map(rt::Outline::new)).as_deref().cloned()?;
+        let instead = rings.entry((outline.generation_id(), stroke.generation_id(), if out { Ring::Over } else { Ring::Under }, scale as i32)).or_insert_with(|| if out { over_ring(&outline, &stroke, scale.exp2()) } else { half_of_ring(&outline, &stroke).and_then(|by| under_ring(&outline, &stroke, by, scale.exp2())) }.map(rt::Outline::new)).as_deref().cloned()?;
         Some(Edge { outline, at: Matrix::concat(&self.canvas.local_to_device_as_3x3(), by), instead })
     }
 
