@@ -14,6 +14,11 @@ const code = fs.readFileSync(file, "utf8").replace(/\r\n/g, "\n");
 const from = code.indexOf("  const roughly = (m)");
 const to = code.indexOf("  // ---------- Ligma effects in the right panel ----------");
 assert(from > 0 && to > from, "the follower isn't where it was");
+// What of an effect's group it made, as effects.rs tells it, by its mark
+const madeIn = code.match(/^  const madeIn = .*;$/m)?.[0];
+const ROLE = code.match(/^  const ROLE = "(.*)";$/m)?.[1];
+const MADE = code.match(/^  const VECTOR_ROLE_MADE = "(.*)";$/m)?.[1];
+assert(madeIn && ROLE && MADE, "what tells what an effect made isn't where it was");
 
 const LAYERS = 400;
 const spin = (ms) => {
@@ -30,22 +35,23 @@ const make = (type, more = {}) => {
   byId.set(node.id, node);
   return node;
 };
-const layer = (data) => {
-  const node = make("VECTOR", { data, vectorPaths: [{ data }], strokeGeometry: [], strokes: [] });
+const marked = (role) => ({ getSharedPluginData: (_, key) => (key === ROLE ? role : "") });
+const layer = (data, more) => {
+  const node = make("VECTOR", { ...more, data, vectorPaths: [{ data }], strokeGeometry: [], strokes: [] });
   Object.defineProperty(node, "fillGeometry", { get: () => (spin(0.14), [{ data: node.data }]) });
   Object.defineProperty(node, "fills", { get: () => (spin(0.09), []) });
   return node;
 };
 const group = (layers) => {
-  const source = make("GROUP", { children: Array.from({ length: layers }, (_, i) => layer(`M${i}`)), getSharedPluginData: () => "source" });
-  return make("GROUP", { children: [source, layer("made")], follows: true });
+  const source = make("GROUP", { children: Array.from({ length: layers }, (_, i) => layer(`M${i}`)), ...marked("source") });
+  return make("GROUP", { children: [source, layer("made", marked(MADE))], follows: true });
 };
 const big = group(LAYERS);
 const small = group(3);
 const page = { id: "0:1", type: "PAGE", selection: [], findAllWithCriteria: () => (spin(5), [big, small]) };
 for (const node of [big, small]) node.parent = page;
 const undone = [];
-const figma = { currentPage: page, viewport: { center: { x: 0, y: 0 }, zoom: 1 }, getNodeById: (id) => byId.get(id) ?? null, triggerUndo: () => undone.pop()?.() };
+const figma = { currentPage: page, activeUsers: [{}], viewport: { center: { x: 0, y: 0 }, zoom: 1 }, getNodeById: (id) => byId.get(id) ?? null, triggerUndo: () => undone.pop()?.() };
 
 // How long each part of it ran for
 let ran = [];
@@ -58,28 +64,34 @@ const remade = [];
 const spec = { follows: true, defaults: { follow: true } };
 const effect = { id: "extrude", spec, of: (node) => (node?.follows ? node : null), saved: () => ({}) };
 const listeners = {};
+const tell = (type, event = {}) => listeners[type]?.forEach((run) => run(event));
+let committed = 0;
 const scope = {
   window: { figma, requestIdleCallback: true },
   document: { visibilityState: "visible" },
-  addEventListener: (type, run) => (listeners[type] = run),
+  addEventListener: (type, run) => (listeners[type] ??= []).push(run),
   requestIdleCallback: (run) => setTimeout(timed(() => run({ timeRemaining: () => 40 })), 1),
   setInterval: (run, ms) => setInterval(timed(run), ms),
-  api: () => figma, state: { on: true }, HOLDERS: ["GROUP", "FRAME", "COMPONENT"], PLUGIN: "ligma", EFFECTS: [effect],
+  api: () => figma, state: { on: true }, HOLDERS: ["GROUP", "FRAME", "COMPONENT"], PLUGIN: "ligma", ROLE, EFFECTS: [effect],
   repeating: null, disintegrating: null, crushing: null, filtering: null, filling: null, vectoring: null, restacking: null,
-  invert: (m) => m, multiply: (_, m) => m, isOff: () => false, effectOf: (node) => (effect.of(node) ? effect : null), sourceOf: (node) => node.children.find((child) => child.getSharedPluginData() === "source") ?? null,
-  shapesOf: () => [], fitHolder: () => {}, stackOf: () => [], restackAbove: () => {},
+  invert: (m) => m, multiply: (_, m) => m, isOff: () => false, effectOf: (node) => (effect.of(node) ? effect : null), sourceOf: (node) => node.children.find((child) => child.getSharedPluginData("ligma", ROLE) === "source") ?? null,
+  commitUndo: () => committed++, underOthers: () => false, shapesOf: () => [], fitHolder: () => {}, stackOf: () => [], restackAbove: () => {},
   syncMade: (current) => {
     const { group } = current;
     const was = [...group.children];
     remade.push(group.id);
-    group.children = [was[0], layer(`made ${remade.length}`)];
+    group.children = [was[0], layer(`made ${remade.length}`, marked(MADE))];
     undone.push(() => (group.children = was));
   },
 };
 spec.make = () => [];
 // Those made before are let go of by syncMade here
 for (const node of byId.values()) node.remove ??= () => {};
-new Function(...Object.keys(scope), code.slice(from, to))(...Object.values(scope));
+// What it asks for that isn't here, which it would take for a layer that
+// can't be read and go on without
+const missing = new Set();
+const all = new Proxy(scope, { has: (_, name) => name in scope || !(name in globalThis), get: (_, name) => (name === Symbol.unscopables || name in scope ? scope[name] : (missing.add(name), undefined)) });
+new Function("scope", `with (scope) {${madeIn}\n${code.slice(from, to)}}`)(all);
 
 const results = [];
 const check = (name, good, found) => {
@@ -108,31 +120,38 @@ await wait(500);
 for (const [name, node] of [["small", small], ["big", big]]) {
   const source = node.children[0];
   page.selection = [source.children[0]];
-  listeners.pointerdown?.();
+  tell("pointerdown");
+  tell("pointerup");
   const was = source.children[0].data;
   remade.length = 0;
   undone.length = 0;
+  committed = 0;
   source.children[0].data = "edited";
   const since = performance.now();
   while (!remade.length && performance.now() - since < 6000) await wait(10);
   const took = performance.now() - since;
   check(`makes a ${name} one again soon after an edit`, remade.length === 1 && took < 2500, `${remade.length} made in ${took.toFixed(0)} ms`);
   await wait(1200);
-  check("and once", remade.length === 1, `${remade.length} made`);
+  check("and once, undone by itself", remade.length === 1 && committed === 1, `${remade.length} made, ${committed} to undo`);
   // Undo brings back what was made before, then takes back the edit
   const [madeBefore] = undone.splice(0);
   undone.push(() => (source.children[0].data = was));
-  listeners.keydown?.();
-  madeBefore();
+  tell("keydown", { key: "z", code: "KeyZ", ctrlKey: true });
+  madeBefore?.();
   await wait(2500);
   check("undone with its original", source.children[0].data === was && remade.length === 1, `${source.children[0].data}, ${remade.length} made`);
 }
 remade.length = 0;
 page.selection = [];
 await wait(1600);
+// Theirs first, where they have Ligma: 4 to 8 s, and up to 4 s to look
+figma.activeUsers.push({});
 small.children[0].children[1].data = "edited by someone else";
-await wait(6500);
+await wait(3500);
+check("leaves what others edit to them first", !remade.length, `${remade.length} made`);
+await wait(9500);
 check("follows what others edit", remade.length === 1, `${remade.length} made`);
+check("has all it asks for", !missing.size, [...missing].join(", ") || "nothing missing");
 const failed = results.filter((good) => !good).length;
 console.log(failed ? `${failed} of ${results.length} failed` : `All ${results.length} passed`);
 process.exit(failed ? 1 : 0);
