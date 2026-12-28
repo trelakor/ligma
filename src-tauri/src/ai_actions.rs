@@ -2420,8 +2420,17 @@ const PAGE_JS: &str = r##"(() => {
         if (at >= 0) node.fills = fills.map((fill, i) => (i === at - 1 && fill.imageHash === original.imageHash ? { ...fill, visible: true } : fill)).filter((_, i) => i !== at);
       } catch {}
     }
-    if (keep) {
+    // Undone while it was compared, it's put there again
+    let kept = keep && !node.removed;
+    if (kept) {
       try {
+        const [original, larger] = compare.images;
+        const fills = fillsOf(node);
+        if (!fills.some((fill) => fill.imageHash === larger.imageHash)) {
+          const at = [current.index, ...fills.keys()].find((i) => fills[i]?.imageHash === original.imageHash);
+          if (at === undefined) kept = false;
+          else node.fills = [...fills.slice(0, at), { ...original, visible: false }, larger, ...fills.slice(at + 1)];
+        }
         figma.commitUndo();
       } catch {}
     }
@@ -2433,7 +2442,7 @@ const PAGE_JS: &str = r##"(() => {
     // where the layer was, as nothing moves the pointer to clear it
     document.documentElement.removeAttribute("data-ligma-compare-pointer");
     closeUpscaling();
-    if (keep) figma.notify(`Upscaled to ${compare.width} × ${compare.height} px`, { timeout: 2000 });
+    if (keep) figma.notify(kept ? `Upscaled to ${compare.width} × ${compare.height} px` : "Couldn't upscale the image", { timeout: 2000 });
     tidy();
   };
 

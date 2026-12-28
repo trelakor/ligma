@@ -2271,6 +2271,11 @@ const FILE_CHECKS = async (part, parts) => {
     await until(() => (found = document.querySelector(`[${attribute}]:not([disabled])`)), `no ${attribute}`);
     found.click();
   };
+  const barButton = async (test, what) => {
+    let found;
+    await until(() => (found = [...document.querySelectorAll("[data-ligma-upscale] button, [data-ligma-recolor] button, [data-ligma-objects] button")].find((each) => !each.hidden && !each.disabled && test(each))), `no ${what}`);
+    return found;
+  };
   const own = (hash, more) => ({ type: "IMAGE", imageHash: hash, scaleMode: "FILL", ...more });
   const theirs = { type: "SOLID", color: { r: 0, g: 1, b: 0 }, opacity: 1 };
   await check("an upscale not kept, or closed on, leaves what someone's done to the layer's fills meanwhile", async () => {
@@ -2296,6 +2301,22 @@ const FILE_CHECKS = async (part, parts) => {
       is(node.fills, [own("before", { visible: true }), theirs, theirs], "its fills");
     });
     is(node.fills, [own("before", { visible: true }), theirs, theirs], "its fills, closed on the comparison");
+  });
+  await check("an upscale undone while it's compared is there all the same once it's applied", async () => {
+    const node = file.layer("photo", undefined, { fills: [own("before")] });
+    figma.currentPage.selection = [node];
+    answer = (kind, job) => window.__ligmaJob.done(job, JSON.stringify({ png: btoa("png"), width: 80, height: 60 }));
+    const go = async (text) => (await barButton((each) => each.textContent === text, text)).click();
+    for (const more of [[], [theirs]]) {
+      await tool("data-ligma-upscale-image");
+      await go("Upscale");
+      await until(() => document.querySelector('[data-ligma-upscale="compare"]'), "it's not upscaled");
+      const larger = node.fills.at(-1);
+      node.fills = [own("before"), ...more];
+      await go("Apply");
+      is(node.fills, [own("before", { visible: false }), larger, ...more], "its fills");
+      node.fills = [own("before")];
+    }
   });
   await check("vectorizing with another page shown leaves Ligma's tools working", async () => {
     const [page, other] = file.pages;
